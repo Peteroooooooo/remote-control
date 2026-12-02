@@ -358,6 +358,8 @@ async fn stream(
         Ok(c) => Some(c),
         Err(e) => {
             log!("clipboard sharing off: {e:#}");
+            // Dropped files do not need the clipboard: keep serving them.
+            tokio::spawn(crate::clipsync::serve_loop(conn.clone(), None, service));
             None
         }
     };

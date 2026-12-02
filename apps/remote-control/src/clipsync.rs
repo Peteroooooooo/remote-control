@@ -32,7 +32,7 @@ use crate::{
     clipboard::{Clipboard, Content, FORMAT_FILES, MAX_TRANSFER, Remote},
     clipfiles::{self, Source},
     log,
-    proto::{Msg, STREAM_AUDIO, STREAM_CLIPBOARD, STREAM_FILE},
+    proto::{Msg, STREAM_AUDIO, STREAM_CLIPBOARD, STREAM_FILE, STREAM_PUSH},
 };
 
 /// Copies of files here whose files the other side may still read (a paste
@@ -119,7 +119,7 @@ impl ClipSync {
             service,
         });
         tokio::spawn(send_loop(conn.clone(), ctrl, changed_rx, Arc::downgrade(&sync)));
-        tokio::spawn(serve_loop(conn.clone(), Arc::downgrade(&sync)));
+        tokio::spawn(serve_loop(conn.clone(), Some(Arc::downgrade(&sync)), service));
         Ok(sync)
     }
 
@@ -294,8 +294,10 @@ pub async fn accept_uni_loop(
     }
 }
 
-/// The other side pasting files copied here asks for them one by one.
-async fn serve_loop(conn: Connection, sync: Weak<ClipSync>) {
+/// The other side pasting files copied here asks for them one by one, and a
+/// dropped file lands from the viewer's window. Both use bidirectional
+/// streams, so one loop owns `accept_bi`, whichever of the two it carries.
+pub(crate) async fn serve_loop(conn: Connection, sync: Option<Weak<ClipSync>>, service: bool) {
     loop {
         let (send, mut recv) = tokio::select! {
             _ = conn.closed() => break,
@@ -307,19 +309,32 @@ async fn serve_loop(conn: Connection, sync: Weak<ClipSync>) {
         let sync = sync.clone();
         tokio::spawn(async move {
             let mut kind = [0u8; 1];
-            if recv.read_exact(&mut kind).await.is_err() || kind[0] != STREAM_FILE {
-                let _ = recv.stop(0u32.into());
+            if recv.read_exact(&mut kind).await.is_err() {
                 return;
             }
-            let Some(sync) = sync.upgrade() else {
-                let _ = recv.stop(0u32.into());
-                return;
-            };
-            let t0 = Instant::now();
-            let lookup = |seq, index| sync.served_path(seq, index);
-            match clipfiles::serve(send, recv, lookup, sync.service).await {
-                Ok(n) => log!("clipboard: sent a pasted file ({} KB in {} ms)", n.div_ceil(1024), t0.elapsed().as_millis()),
-                Err(e) => log!("clipboard: sending a pasted file failed: {e:#}"),
+            match kind[0] {
+                STREAM_FILE => {
+                    let Some(sync) = sync.and_then(|s| s.upgrade()) else {
+                        let _ = recv.stop(0u32.into());
+                        return;
+                    };
+                    let t0 = Instant::now();
+                    let lookup = |seq, index| sync.served_path(seq, index);
+                    match clipfiles::serve(send, recv, lookup, sync.service).await {
+                        Ok(n) => {
+                            log!("clipboard: sent a pasted file ({} KB in {} ms)", n.div_ceil(1024), t0.elapsed().as_millis())
+                        }
+                        Err(e) => log!("clipboard: sending a pasted file failed: {e:#}"),
+                    }
+                }
+                STREAM_PUSH => {
+                    // Logs its own failure with the folder it targeted.
+                    let _ = crate::pushfiles::receive(send, recv, service).await;
+                }
+                other => {
+                    let _ = recv.stop(0u32.into());
+                    log!("bi stream: unknown kind {other}");
+                }
             }
         });
     }

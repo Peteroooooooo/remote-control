@@ -69,6 +69,9 @@ pub const STREAM_FILE: u8 = 2;
 pub const STREAM_AUDIO: u8 = 3;
 /// First byte of a unidirectional auxiliary stream: low-priority `AppIcon` / `WindowThumb` frames.
 pub const STREAM_AUX: u8 = 4;
+/// First byte of a bidirectional stream: files dropped on the viewer's window,
+/// saved by the host under its Downloads folder (`pushfiles`).
+pub const STREAM_PUSH: u8 = 5;
 
 /// Video payload header: flags, stream width, stream height, host time from
 /// the screen update to the encoded frame in microseconds.

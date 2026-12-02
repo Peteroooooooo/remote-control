@@ -49,7 +49,7 @@ use crate::{log, proto::STREAM_FILE};
 /// Most entries (files and folders) in one copy; Explorer's list of them is 592 bytes each.
 pub const MAX_ENTRIES: usize = 50_000;
 /// Explorer's names of virtual files are at most 259 UTF-16 units, folders included.
-const MAX_NAME: usize = 259;
+pub(crate) const MAX_NAME: usize = 259;
 /// A stalled transfer fails instead of hanging Explorer's copy.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const CHUNK: usize = 256 * 1024;
@@ -74,7 +74,7 @@ fn filetime(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map_or(0, |d| (d.as_nanos() / 100) as u64 + 116_444_736_000_000_000)
 }
 
-fn name_ok(rel: &str) -> bool {
+pub(crate) fn name_ok(rel: &str) -> bool {
     rel.encode_utf16().count() <= MAX_NAME
         && rel.split('/').all(|p| !p.is_empty() && p != "." && p != ".." && !p.contains([':', '\\', '\0']))
 }

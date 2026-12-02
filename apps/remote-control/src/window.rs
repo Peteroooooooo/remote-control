@@ -13,6 +13,8 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    ffi::OsString,
+    os::windows::ffi::OsStringExt,
     path::PathBuf,
     sync::{
         Arc, LazyLock, Mutex, OnceLock,
@@ -24,10 +26,10 @@ use anyhow::{Result, bail};
 use tokio::sync::mpsc::UnboundedSender;
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{
-            BLACK_BRUSH, GetMonitorInfoW, GetStockObject, HBRUSH, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-            MonitorFromWindow, ScreenToClient,
+            BLACK_BRUSH, ClientToScreen, GetMonitorInfoW, GetStockObject, HBRUSH, InvalidateRect, MONITOR_DEFAULTTONEAREST,
+            MONITORINFO, MonitorFromWindow, ScreenToClient,
         },
         System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
         UI::{
@@ -37,6 +39,7 @@ use windows::{
                 SetCapture, SetFocus, VK_CONTROL, VK_END, VK_MENU, VK_SHIFT,
             },
             WindowsAndMessaging::*,
+            Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, HDROP},
         },
     },
     core::{HSTRING, w},
@@ -51,8 +54,17 @@ use crate::{
     vp::letterbox,
 };
 
+/// A drop on the window: its paths and where on the host's screen it landed
+/// (host virtual-screen pixels; `None` when the drop missed the picture).
+pub struct Dropped {
+    pub paths: Vec<PathBuf>,
+    pub target: Option<(i32, i32)>,
+}
+
 pub struct WindowState {
     pub ctrl: UnboundedSender<Msg>,
+    /// Drops on the window, for the session to send to the host.
+    pub push: UnboundedSender<Dropped>,
     /// Size of the streamed picture, for mapping the pointer.
     pub stream: Mutex<(u32, u32)>,
     pub closed: AtomicBool,
@@ -68,10 +80,23 @@ pub struct WindowState {
 /// `dwExtraInfo` of injected key events that `--hook-test` treats as real ones.
 pub const HOOK_TEST_MARK: usize = 0x5243_4B54;
 
+/// `WM_COPYGLOBALDATA`, which Explorer's drag source needs to cross integrity levels.
+const WM_COPYGLOBALDATA: u32 = 0x0049;
+
+/// A drop or send in progress, shown after the host's name (any thread).
+static TRANSFER: Mutex<Option<String>> = Mutex::new(None);
+
 impl WindowState {
-    pub fn new(ctrl: UnboundedSender<Msg>, stream: (u32, u32), input: bool, hook_test: bool) -> Arc<WindowState> {
+    pub fn new(
+        ctrl: UnboundedSender<Msg>,
+        stream: (u32, u32),
+        input: bool,
+        hook_test: bool,
+        push: UnboundedSender<Dropped>,
+    ) -> Arc<WindowState> {
         Arc::new(WindowState {
             ctrl,
+            push,
             stream: Mutex::new(stream),
             closed: AtomicBool::new(false),
             input,
@@ -327,6 +352,89 @@ pub fn send_ctrl(msg: Msg) {
     }
 }
 
+/// A drop's paths and screen point, for the session thread to send. Called by
+/// the window thread.
+fn take_drop(hwnd: HWND, wparam: WPARAM) {
+    let hdrop = HDROP(wparam.0 as *mut _);
+    let (paths, target) = unsafe {
+        let mut pt = POINT::default();
+        let has_point = DragQueryPoint(hdrop, &mut pt).as_bool();
+        let n = DragQueryFileW(hdrop, u32::MAX, None);
+        let mut paths = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let len = DragQueryFileW(hdrop, i, None);
+            if len == 0 {
+                continue;
+            }
+            let mut buf = vec![0u16; len as usize + 1];
+            let got = DragQueryFileW(hdrop, i, Some(&mut buf));
+            if got != 0 {
+                paths.push(PathBuf::from(OsString::from_wide(&buf[..got as usize])));
+            }
+        }
+        DragFinish(hdrop);
+        (paths, has_point.then(|| drop_target(hwnd, pt.x, pt.y)).flatten())
+    };
+    if !paths.is_empty()
+        && let Some(s) = STATE.get()
+    {
+        let _ = s.push.send(Dropped { paths, target });
+    }
+}
+
+/// The drop point in the host's virtual-screen pixels, through the picture's
+/// letterbox and the streamed display's position. `None` outside the picture.
+fn drop_target(hwnd: HWND, x: i32, y: i32) -> Option<(i32, i32)> {
+    let pic = picture();
+    if pic.is_invalid() {
+        return None;
+    }
+    let mut p = POINT { x, y };
+    unsafe {
+        if !ClientToScreen(hwnd, &mut p).as_bool() {
+            return None;
+        }
+        if !ScreenToClient(pic, &mut p).as_bool() {
+            return None;
+        }
+    }
+    let mut c = RECT::default();
+    unsafe {
+        let _ = GetClientRect(pic, &mut c);
+    }
+    let (sw, sh) = STATE.get().map(|s| *s.stream.lock().unwrap())?;
+    if sw == 0 || sh == 0 {
+        return None;
+    }
+    let r = letterbox((sw, sh), (c.right.max(1) as u32, c.bottom.max(1) as u32));
+    if p.x < r.left || p.x >= r.right || p.y < r.top || p.y >= r.bottom {
+        return None;
+    }
+    let sx = (p.x - r.left) as i64 * sw as i64 / (r.right - r.left).max(1) as i64;
+    let sy = (p.y - r.top) as i64 * sh as i64 / (r.bottom - r.top).max(1) as i64;
+    let (index, monitors) = monitors_list();
+    let m = monitors.get(index)?;
+    if m.width == 0 || m.height == 0 {
+        return None;
+    }
+    // The stream can be scaled from the display's own pixels.
+    let x = m.x as i64 + sx * m.width as i64 / sw as i64;
+    let y = m.y as i64 + sy * m.height as i64 / sh as i64;
+    Some((x.clamp(i32::MIN as i64 + 1, i32::MAX as i64) as i32, y.clamp(i32::MIN as i64 + 1, i32::MAX as i64) as i32))
+}
+
+/// "正在发送 3/10" after the host's name, or `None` (any thread).
+pub fn set_transfer_status(status: Option<String>) {
+    *TRANSFER.lock().unwrap() = status;
+    let hwnd = hwnd();
+    if !hwnd.is_invalid() {
+        unsafe {
+            let _ = SetWindowTextW(hwnd, &HSTRING::from(name()));
+        }
+    }
+    crate::toolbar::refresh();
+}
+
 pub fn monitors_list() -> (usize, Vec<MonitorDesc>) {
     MONITORS.lock().unwrap().clone()
 }
@@ -546,6 +654,16 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
             None,
         )?;
         PICTURE.store(pic.0 as isize, Ordering::Relaxed);
+        // Explorer's drops arrive as WM_DROPFILES. Both windows take them, so
+        // a drop lands anywhere in the session window, caption included.
+        DragAcceptFiles(hwnd, true);
+        DragAcceptFiles(pic, true);
+        // A viewer started elevated would otherwise never see Explorer's
+        // drops (UIPI), nor the data behind them.
+        let _ = ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, None);
+        let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYGLOBALDATA, MSGFLT_ALLOW, None);
+        let _ = ChangeWindowMessageFilterEx(pic, WM_DROPFILES, MSGFLT_ALLOW, None);
+        let _ = ChangeWindowMessageFilterEx(pic, WM_COPYGLOBALDATA, MSGFLT_ALLOW, None);
         // Coloured while still hidden, so the wrong frame tone never flashes.
         theme::viewer_frame(hwnd, crate::toolbar::caption_bg());
         theme::system_corners(hwnd);
@@ -582,9 +700,13 @@ pub fn picture() -> HWND {
     HWND(PICTURE.load(Ordering::Relaxed) as *mut _)
 }
 
-/// The host's name, as the title bar shows it.
+/// The host's name, as the title bar shows it, plus any file transfer.
 pub fn name() -> String {
-    STATE.get().map(|s| s.title.lock().unwrap().clone()).unwrap_or_default()
+    let title = STATE.get().map(|s| s.title.lock().unwrap().clone()).unwrap_or_default();
+    match TRANSFER.lock().unwrap().as_deref() {
+        Some(status) => format!("{title} · {status}"),
+        None => title,
+    }
 }
 
 /// A client size that fits 85% of the screen's work area with the stream's aspect.
@@ -1286,6 +1408,7 @@ unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             destroy_cursors(drain_evicted_built(&leftover));
         }
         WM_ERASEBKGND => return LRESULT(1),
+        WM_DROPFILES => take_drop(hwnd, wparam),
         _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
     LRESULT(0)
@@ -1407,6 +1530,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         },
         WM_APP_RELEASE => release(),
         WM_APP_FULLSCREEN => toggle_fullscreen_on_ui(hwnd),
+        WM_DROPFILES => take_drop(hwnd, wparam),
         WM_SIZE => {
             place_picture(hwnd);
             invalidate_caption(hwnd);

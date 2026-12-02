@@ -46,6 +46,8 @@ mod pipeline;
 mod power;
 mod present;
 mod proto;
+mod pushfiles;
+mod pushtarget;
 mod qsv;
 mod quality;
 mod service;

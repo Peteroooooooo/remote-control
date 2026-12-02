@@ -32,7 +32,7 @@ use crate::{
     stats::{now_us, percentile},
     toolbar,
     video_rx::{self, Delivered, FrameQueue, RxCounters},
-    window::{self, WindowState},
+    window::{self, Dropped, WindowState},
 };
 
 #[derive(Args)]
@@ -269,7 +269,8 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
     window::set_preview_mode();
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
-    let state = window::WindowState::new(tx.clone(), (1920, 1080), true, false);
+    let (push_tx, _push_rx) = tokio::sync::mpsc::unbounded_channel::<Dropped>();
+    let state = window::WindowState::new(tx.clone(), (1920, 1080), true, false, push_tx);
     crate::quality::start("preview-device", None, None);
     crate::quality::connect(tx.clone());
     crate::quality::set_streaming(
@@ -777,6 +778,49 @@ fn spawn_watchdog(rt: &tokio::runtime::Handle, sh: Arc<Shared>, conn: Connection
     .abort_handle()
 }
 
+/// Sends files dropped on the session window to the host, one drop after
+/// another, over whichever connection is current.
+async fn push_jobs(sh: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Dropped>) {
+    while let Some(drop) = rx.recv().await {
+        log!("push: {} dropped paths at {:?}", drop.paths.len(), drop.target);
+        let conn = sh.active_conn.lock().unwrap().clone();
+        window::set_transfer_status(Some(tr("正在准备文件…", "Preparing files…").to_string()));
+        let res = crate::pushfiles::send(&conn, drop.paths, drop.target, |done, total| {
+            window::set_transfer_status(Some(format!("{} {done}/{total}", tr("正在发送", "Sending"))));
+        })
+        .await;
+        match res {
+            Ok(sent) => {
+                log!("push: sent {}{}", sent.stats.describe(), if sent.path.is_empty() { String::new() } else { format!(" to {}", sent.path) });
+                let note = if sent.path.is_empty() {
+                    format!(
+                        "{} {} {}（{}）",
+                        tr("已发送", "Sent"),
+                        sent.stats.files,
+                        tr("个文件", "files"),
+                        tr("对方未返回保存路径", "the other side did not report its folder")
+                    )
+                } else {
+                    format!(
+                        "{} {} {} → {}",
+                        tr("已发送", "Sent"),
+                        sent.stats.files,
+                        tr("个文件", "files"),
+                        sent.path
+                    )
+                };
+                window::set_transfer_status(Some(note));
+            }
+            Err(e) => {
+                log!("push: sending files failed: {e:#}");
+                window::set_transfer_status(Some(format!("{}: {e}", tr("发送失败", "Send failed"))));
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        window::set_transfer_status(None);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_connected(
     rt: &tokio::runtime::Runtime,
@@ -1079,7 +1123,8 @@ fn run_connected(
 
     log!("stream {sw}x{sh_}, host encoder {encoder}");
     status("connected");
-    let wstate = WindowState::new(ctrl_tx.clone(), (sw, sh_), !a.view_only, a.hook_test);
+    let (push_tx, push_rx) = mpsc::unbounded_channel::<Dropped>();
+    let wstate = WindowState::new(ctrl_tx.clone(), (sw, sh_), !a.view_only, a.hook_test, push_tx);
     let title = a.name.clone().unwrap_or_else(|| a.id.fmt_short().to_string());
     let hwnd = window::create(wstate.clone(), &title, window::initial_client_size((sw, sh_)))?;
     let hwnd_raw = hwnd.0 as isize;
@@ -1109,6 +1154,10 @@ fn run_connected(
                 let _ = sh.ctrl.send(Msg::Ping { t_us: now_us() });
             }
         });
+    }
+    {
+        let sh = sh.clone();
+        rt.spawn(push_jobs(sh, push_rx));
     }
     {
         let (sh, wstate, counters) = (sh.clone(), wstate.clone(), counters.clone());
