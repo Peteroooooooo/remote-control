@@ -98,6 +98,14 @@ impl ProxyStream {
             Self::Proxied(s) => s.get_ref().1.as_ref().peer_addr(),
         }
     }
+
+    /// Returns the relay server's peer address only when connected directly (not via an HTTP proxy).
+    pub(super) fn direct_peer_addr(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Raw(s) => s.peer_addr().ok(),
+            Self::Proxied(_) => None,
+        }
+    }
 }
 
 #[derive(Debug)]

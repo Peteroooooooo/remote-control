@@ -3,11 +3,8 @@ target/
 /measurements-raw
 /docs/*
 !/docs/index.html
+!/docs/guides/
 !/docs/images/
-!/docs/home-relay.md
-!/docs/home-relay.en.md
-!/docs/android.md
-!/docs/android.en.md
 /scripts/
 *.csv
 *.key

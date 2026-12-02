@@ -1,0 +1,52 @@
+# Remote Control on the Windows host of this console: installs Peteroooooooo/remote-control (Apache-2.0, a
+# single-exe P2P remote desktop for Windows 10/11) and keeps it online, so a phone app or another Windows PC can
+# control this computer. The console reaches Windows through WSL interop; on plain Linux the page says so.
+id: remote_control
+api: 1
+version: 0.2.1
+name: {zh: 远程控制, en: Remote control}
+description:
+  zh: 在运行控制台的这台 Windows 电脑上安装并管理 Remote Control（P2P 远程桌面，Apache-2.0），让手机 App 或其他 Windows 电脑远程控制这台电脑：一键下载安装、打开窗口、安装后台服务、生成连接码和二维码、查看设备、修改设置。需要控制台运行在 Windows 10/11 的 WSL 里。
+  en: 'Installs and manages Remote Control (P2P remote desktop, Apache-2.0) on the Windows PC this console runs on, so a phone app or another Windows PC can control this computer: download and install, open its window, install the background service, generate connection codes with a QR code, list devices and change settings. Needs the console in WSL on Windows 10/11.'
+author: Leonhart999
+license: Apache-2.0
+homepage: https://github.com/Leonhart999/remote-control/tree/main/robot_console_plugin/remote_control
+upstream: https://github.com/Peteroooooooo/remote-control
+backend:
+  module: backend
+frontend:
+  dir: ui
+  script: plugin.js
+  style: plugin.css
+settings:
+  - key: exe_path
+    type: string
+    label: {zh: remote-control.exe 路径, en: Path to remote-control.exe}
+    help:
+      zh: Windows 路径（如 D:\Tools\remote-control.exe）或 WSL 路径。留空时自动查找：安装文件夹、PATH、正在运行的 Remote Control。
+      en: 'A Windows path (e.g. D:\Tools\remote-control.exe) or a WSL path. Empty: found automatically in the install folder, on PATH or from the running Remote Control.'
+    default: ''
+    max_length: 400
+  - key: install_dir
+    type: string
+    label: {zh: 安装文件夹, en: Install folder}
+    help:
+      zh: 新安装时放 remote-control.exe 的 Windows 文件夹。留空为 %LOCALAPPDATA%\Programs\remote-control。
+      en: 'Windows folder that a new install puts remote-control.exe into. Empty: %LOCALAPPDATA%\Programs\remote-control.'
+    default: ''
+    max_length: 400
+  - key: proxy
+    type: string
+    label: {zh: 下载代理, en: Download proxy}
+    help:
+      zh: 下载安装包和检查更新时用的 HTTP 代理，如 http://127.0.0.1:7890。留空则使用环境变量里的代理。
+      en: 'HTTP proxy for downloading and checking for updates, e.g. http://127.0.0.1:7890. Empty: the proxy from the environment.'
+    default: ''
+    max_length: 400
+  - key: allow_non_local
+    type: boolean
+    label: {zh: 允许其他电脑操作, en: Allow other computers}
+    help:
+      zh: 默认只接受来自本机浏览器的安装、设置和连接码操作。控制台对局域网开放且没有登录时，不要打开。
+      en: Changes (install, settings, connection codes) are accepted only from a browser on this PC by default. Do not turn this on while the console is open to the network without a login.
+    default: false

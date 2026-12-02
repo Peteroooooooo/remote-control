@@ -757,7 +757,7 @@ private fun AppleGroupedSection(
                         when {
                             device.ask == "in" -> onAgreeRemember(device)
                             device.isOnline || device.status == "checking" -> onSelectDevice(device)
-                            device.status == "refused" -> onRetryDevice(device)
+                            device.status == "refused" || device.status == "unreachable" -> onRetryDevice(device)
                         }
                     },
                     onRemember = { onRememberDevice(device) },
@@ -785,10 +785,10 @@ private fun DeviceGroupedRow(
     onOpenMenu: () -> Unit,
 ) {
     val c = RcThemeColors.current
-    val clickable = device.isOnline || device.status == "checking" || device.status == "refused" || device.ask == "in"
+    val clickable = device.isOnline || device.status == "checking" || device.status == "refused" || device.status == "unreachable" || device.ask == "in"
     val askIn = device.ask == "in"
     val askOut = device.ask == "out"
-    val showMenu = !askIn && (device.remembered || device.isOnline || device.status == "refused" || device.status == "offline")
+    val showMenu = !askIn && (device.remembered || device.isOnline || device.status == "refused" || device.status == "unreachable" || device.status == "offline")
 
     Box(
         modifier = Modifier
@@ -846,17 +846,23 @@ private fun DeviceGroupedRow(
                     StatusDot(
                         color = when {
                             askIn -> c.warn
+                            device.isOnline && device.path == "public" -> c.warn
                             device.isOnline -> c.green
                             device.status == "checking" -> c.warn
+                            device.status == "unreachable" -> c.warn
                             device.status == "refused" -> c.warn
                             else -> c.label3
                         },
-                        breathing = device.status == "checking" || askIn,
+                        breathing = device.status == "checking" || askIn || (device.isOnline && device.path == "public"),
                         size = 6.dp,
                     )
                     val sub = when {
                         askIn -> "想记住这台手机 · 同意后可随时连接"
                         askOut -> "已发送记住请求 · 等待电脑端同意"
+                        device.isOnline && device.path == "public" -> buildString {
+                            append("正在尝试直连")
+                            if (device.remembered) append(" · 已记住")
+                        }
                         device.isOnline -> buildString {
                             val p = device.pathLabel
                             if (p.isNotEmpty()) append(p)
@@ -871,6 +877,7 @@ private fun DeviceGroupedRow(
                             if (isEmpty()) append("在线")
                         }
                         device.status == "checking" -> "检测连接中…"
+                        device.status == "unreachable" -> "无法连接（点此重试）"
                         device.status == "refused" -> {
                             val base = device.error.ifEmpty { "对方拒绝连接" }
                             "$base（点此重试）"
@@ -881,6 +888,7 @@ private fun DeviceGroupedRow(
                         text = sub,
                         color = when {
                             askIn -> c.warn
+                            device.status == "unreachable" -> c.warn
                             device.status == "refused" && device.error.isNotEmpty() -> c.warn
                             else -> c.label2
                         },

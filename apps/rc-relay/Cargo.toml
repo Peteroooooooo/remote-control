@@ -9,7 +9,7 @@ publish.workspace = true
 # guest-list client and the request codes, which add nothing to iroh's tree.
 [features]
 default = ["server"]
-server = ["iroh-relay/server", "dep:bytes", "dep:clap", "dep:http-body-util", "dep:hyper", "dep:netdev", "dep:ratatui", "dep:rcgen", "dep:serde", "dep:toml", "dep:tracing-subscriber"]
+server = ["iroh-relay/server", "dep:arc-swap", "dep:bytes", "dep:clap", "dep:http-body-util", "dep:hyper", "dep:netdev", "dep:ratatui", "dep:rcgen", "dep:serde", "dep:toml", "dep:tracing-subscriber"]
 
 [[bin]]
 name = "rc-relay"
@@ -33,6 +33,7 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 url = "2.5"
 
+arc-swap = { version = "1.9", optional = true }
 bytes = { version = "1.12.1", optional = true }
 clap = { version = "4.6.7", features = ["derive", "env"], optional = true }
 http-body-util = { version = "0.1", features = ["channel"], optional = true }

@@ -1676,6 +1676,18 @@ impl Endpoint {
         self.inner.network_change().await;
     }
 
+    /// remote-control patch: checks every relay connection now, and makes relays
+    /// that are waiting out a reconnect backoff retry at once. Unlike
+    /// [`Self::network_change`] this does not depend on the local interfaces
+    /// having changed; call it when the app knows its network was cut off,
+    /// e.g. an Android app returning to the foreground.
+    pub async fn check_relays(&self) {
+        if self.is_closed() {
+            return;
+        }
+        self.inner.check_relays().await;
+    }
+
     // # Methods to update internal state.
 
     /// Sets the initial user-defined data to be published in Address Lookups for this endpoint.
@@ -2038,6 +2050,18 @@ impl RelayMode {
         let m = RelayMap::from_iter(map);
         Self::Custom(m)
     }
+}
+
+/// remote-control patch (see PATCHES.md): connections negotiated with one of these ALPNs
+/// get fast direct-path failover, process-wide.
+///
+/// Their direct (IP) paths are pinged every 500 ms and abandoned after 2 s without a
+/// packet, so a dead selected direct path hands its traffic to a relay path at once
+/// instead of after the 15 s path idle timeout. Meant for interactive sessions; all
+/// other connections keep the defaults (15 s, 5 s keep-alive), which cost far less
+/// on an idle phone. Replaces the previous list; empty by default.
+pub fn set_fast_failover_alpns(alpns: impl IntoIterator<Item = Vec<u8>>) {
+    crate::socket::set_fast_failover_alpns(alpns.into_iter().collect());
 }
 
 /// Environment variable to force the use of staging relays.

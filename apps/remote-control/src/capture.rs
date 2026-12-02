@@ -106,7 +106,7 @@ impl Capture {
     /// and tone-mapped on the GPU without clipping or washed-out colors.
     pub fn dxgi(gpu: &Gpu, output: &IDXGIOutput1) -> Result<Capture> {
         let hdr_info = device_name(output)
-            .map(|n| crate::hdr::query_display_hdr(&n))
+            .map(|n| crate::hdr::query_display_hdr(&n, output))
             .unwrap_or_else(|_| crate::hdr::DisplayHdrInfo::sdr());
         unsafe {
             let dupl = if hdr_info.hdr_enabled
@@ -138,7 +138,7 @@ impl Capture {
     /// WGC in this process (it must not be SYSTEM).
     pub fn wgc(gpu: &Gpu, output: &IDXGIOutput1) -> Result<Capture> {
         let hdr_info = device_name(output)
-            .map(|n| crate::hdr::query_display_hdr(&n))
+            .map(|n| crate::hdr::query_display_hdr(&n, output))
             .unwrap_or_else(|_| crate::hdr::DisplayHdrInfo::sdr());
         let monitor = unsafe { output.GetDesc()? }.Monitor;
         let w = Wgc::start(gpu, monitor, hdr_info.hdr_enabled)?;
@@ -159,7 +159,7 @@ impl Capture {
     /// `prev`: the last capture's agent, moved to this display when it still runs.
     pub fn agent(gpu: &Gpu, output: &IDXGIOutput1, prev: Option<Agent>) -> Result<Capture> {
         let dev = device_name(output)?;
-        let hdr_info = crate::hdr::query_display_hdr(&dev);
+        let hdr_info = crate::hdr::query_display_hdr(&dev, output);
         let a = Agent::open(gpu, &dev, prev)?;
         let (width, height, fp16) = (a.width, a.height, a.fp16);
         Ok(Capture {

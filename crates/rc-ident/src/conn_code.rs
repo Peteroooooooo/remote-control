@@ -2,15 +2,13 @@
 //! computers meet. It says whom to meet (a key of the sender's: its device
 //! key, or the key it meets new devices with), proves the sender asked (a
 //! random token the sender keeps in memory) and where to find it: the
-//! public relay it is connected to, or its self-hosted relay (all of that
-//! relay's addresses, so IPv4 and IPv6 both), and up to three addresses to
+//! public relay it is connected to, or its self-hosted relays (every one,
+//! the primary first: the receiver tries them all at once), and up to three addresses to
 //! try directly.
 //!
 //! Payload: version 2, key, 8-byte token, where to find it (0 nowhere,
 //! 1 relay: URL count, per URL length + UTF-8, 2 public relay number),
 //! address count, per address 4 or 6, the IP and the port (big endian).
-//! Version 1 had a single relay URL (length + UTF-8) after the 1; it is
-//! still read.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -21,13 +19,13 @@ use crate::{Error, text, wire::Reader};
 pub const PREFIX: &str = "rc1";
 const VERSION: u8 = 2;
 pub const MAX_ADDRS: usize = 3;
-/// A self-hosted relay reachable at an IPv4 and an IPv6 address has two.
-pub const MAX_RELAY_URLS: usize = 2;
+/// Every address of every self-hosted relay of the sender.
+pub const MAX_RELAY_URLS: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Find {
     Nowhere,
-    /// The sender's own relay: its addresses (1 to [`MAX_RELAY_URLS`]).
+    /// The sender's own relays: all their addresses (1 to [`MAX_RELAY_URLS`]).
     Relay(Vec<RelayUrl>),
     /// The number of the public relay the sender is connected to.
     Public(u8),
@@ -81,16 +79,16 @@ impl ConnCode {
     pub fn decode(code: &str) -> Result<ConnCode, Error> {
         let payload = text::decode(PREFIX, code)?;
         let mut r = Reader::new(&payload);
-        let version = match r.u8()? {
-            v @ (1 | VERSION) => v,
+        match r.u8()? {
+            VERSION => {}
             v => return Err(Error::Version(v)),
-        };
+        }
         let device = PublicKey::from_bytes(&r.array()?).map_err(|_| Error::Field("device key"))?;
         let token = r.array()?;
         let find = match r.u8()? {
             0 => Find::Nowhere,
             1 => {
-                let count = if version == 1 { 1 } else { r.u8()? as usize };
+                let count = r.u8()? as usize;
                 if count == 0 || count > MAX_RELAY_URLS {
                     return Err(Error::Field("relay URL count"));
                 }
@@ -177,7 +175,7 @@ mod tests {
         let mut c = sample(Find::Nowhere);
         c.addrs.push("10.0.0.1:1".parse().unwrap());
         assert_eq!(ConnCode::decode(&c.encode()).unwrap().addrs.len(), MAX_ADDRS);
-        let urls = (1..=3).map(|i| format!("https://203.0.113.{i}:7843").parse().unwrap()).collect();
+        let urls = (1..=10).map(|i| format!("https://203.0.113.{i}:7843").parse().unwrap()).collect();
         let c = sample(Find::Relay(urls));
         let Find::Relay(back) = ConnCode::decode(&c.encode()).unwrap().find else { panic!() };
         assert_eq!(back.len(), MAX_RELAY_URLS);
@@ -185,25 +183,11 @@ mod tests {
     }
 
     #[test]
-    fn reads_version_1() {
-        let device = SecretKey::from_bytes(&[9; 32]).public();
-        let url = "https://203.0.113.7:7843/";
-        let mut v = vec![1];
-        v.extend_from_slice(device.as_bytes());
-        v.extend_from_slice(&[5; 8]);
-        v.extend_from_slice(&[1, url.len() as u8]);
-        v.extend_from_slice(url.as_bytes());
-        v.extend_from_slice(&[1, 4, 192, 168, 1, 19, 0xc8, 0xdc]);
-        let c = ConnCode::decode(&text::encode(PREFIX, &v)).unwrap();
-        assert_eq!(c.find, Find::Relay(vec![url.parse().unwrap()]));
-        assert_eq!(c.addrs, vec!["192.168.1.19:51420".parse().unwrap()]);
-    }
-
-    #[test]
     fn rejects_other_codes() {
         assert_eq!(ConnCode::decode("rcd1abc"), Err(Error::WrongPrefix));
         let bad = text::encode(PREFIX, &[3]);
         assert_eq!(ConnCode::decode(&bad), Err(Error::Version(3)));
+        assert_eq!(ConnCode::decode(&text::encode(PREFIX, &[1])), Err(Error::Version(1)));
         let mut v = vec![2];
         v.extend_from_slice(SecretKey::from_bytes(&[9; 32]).public().as_bytes());
         v.extend_from_slice(&[0; 8]);

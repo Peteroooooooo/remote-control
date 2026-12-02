@@ -7,7 +7,10 @@ publish.workspace = true
 
 [dependencies]
 anyhow = "1.0.104"
+bytes = "1.12.1"
 iroh = { version = "1.4.1", default-features = false, features = ["tls-ring", "unstable-custom-transports"] }
 iroh-base = { version = "1.4.1", default-features = false, features = ["key"] }
+noq-proto = { version = "1.4.0", default-features = false }
 rc-stream = { path = "../rc-stream" }
+rusty-opus = "1.2"
 tokio = { version = "1", features = ["net", "time", "io-util"] }

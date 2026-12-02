@@ -344,7 +344,7 @@ fn open_target(target: &str, gpu: &mut Option<Gpu>) -> Result<Wgc> {
         Wgc::start_window(gpu.as_ref().expect("set by find_output"), HWND(hwnd_raw as usize as *mut _))
     } else {
         let output = find_output(target, gpu)?;
-        let hdr_info = crate::hdr::query_display_hdr(target);
+        let hdr_info = crate::hdr::query_display_hdr(target, &output);
         let monitor = unsafe { output.GetDesc()? }.Monitor;
         Wgc::start(gpu.as_ref().expect("set by find_output"), monitor, hdr_info.hdr_enabled)
     }
@@ -391,10 +391,24 @@ pub fn serve(first: &str) -> Result<()> {
     }
 }
 
+/// Owns a DXGI shared NT handle in the capture-agent process so switching
+/// targets (`retarget`) or exiting closes the handle instead of leaking VRAM.
+struct SharedHandle(HANDLE);
+
+impl Drop for SharedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 /// Streams one target until the helper names another (returned) or the
 /// capture or the helper is gone (`None`).
 fn serve_target(gpu: &Gpu, wgc: &Wgc, out: &mut impl Write, cmds: &mpsc::Receiver<String>) -> Result<Option<String>> {
-    let mut ring = Vec::new();
+    let mut ring = Vec::with_capacity(RING);
     for slot in 0..RING {
         let misc = (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0) as u32;
         let t = if wgc.fp16 {
@@ -404,12 +418,14 @@ fn serve_target(gpu: &Gpu, wgc: &Wgc, out: &mut impl Write, cmds: &mpsc::Receive
         };
         let access = DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0;
         let h = unsafe { t.cast::<IDXGIResource1>()?.CreateSharedHandle(None, access, PCWSTR::null())? };
+        let shared = SharedHandle(h);
         let size = wgc.width as u64 | (wgc.height as u64) << 32;
-        Msg { kind: TEXTURE, slot: slot as u32, a: h.0 as u64, b: size }.write(out)?;
+        Msg { kind: TEXTURE, slot: slot as u32, a: shared.0.0 as u64, b: size }.write(out)?;
         let km = t.cast::<IDXGIKeyedMutex>()?;
-        ring.push((t, km));
+        ring.push((t, km, shared));
     }
     let mut next = 0;
+    let mut last_slot: Option<usize> = None;
     loop {
         // The newest target asked for, if any.
         if let Some(t) = cmds.try_iter().last() {
@@ -417,13 +433,30 @@ fn serve_target(gpu: &Gpu, wgc: &Wgc, out: &mut impl Write, cmds: &mpsc::Receive
         }
         let mut sent_slot = None;
         let at = match wgc.grab_with(COMMAND_POLL_MS, |tex| {
-            // A slot the helper is done with; none: it is behind, skip this frame.
+            // Prefer a free slot the helper has returned (key 0).
             if let Some(slot) = (0..RING).map(|k| (next + k) % RING).find(|&s| acquire(&ring[s].1, 0, 0)) {
                 unsafe {
                     gpu.ctx.CopyResource(&ring[slot].0, tex);
                     let _ = ring[slot].1.ReleaseSync(1);
                 }
                 sent_slot = Some(slot);
+            } else if let Some(slot) = last_slot {
+                // Ring is full (helper paused or behind): overwrite the newest
+                // pending slot in-place under key 1 without emitting a duplicate
+                // FRAME message so resuming immediately encodes the live frame.
+                if acquire(&ring[slot].1, 1, 0) {
+                    unsafe {
+                        gpu.ctx.CopyResource(&ring[slot].0, tex);
+                        let _ = ring[slot].1.ReleaseSync(1);
+                    }
+                } else if acquire(&ring[slot].1, 0, 0) {
+                    // Helper finished draining `slot` just after our free-slot scan.
+                    unsafe {
+                        gpu.ctx.CopyResource(&ring[slot].0, tex);
+                        let _ = ring[slot].1.ReleaseSync(1);
+                    }
+                    sent_slot = Some(slot);
+                }
             }
             Ok(())
         })? {
@@ -435,6 +468,7 @@ fn serve_target(gpu: &Gpu, wgc: &Wgc, out: &mut impl Write, cmds: &mpsc::Receive
             }
         };
         let Some(slot) = sent_slot else { continue };
+        last_slot = Some(slot);
         next = (slot + 1) % RING;
         if (Msg { kind: FRAME, slot: slot as u32, a: at as u64, b: 0 }).write(out).is_err() {
             return Ok(None);

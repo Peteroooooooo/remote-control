@@ -539,17 +539,20 @@ impl Client {
             }
         }
 
-        // We set _pending to true if at least one report was started for each category.
-        // If we did not start any report for either category, _pending is set to false right away
-        // (it "completed" in the sense that nothing will ever run). If we did start at least one report,
-        // _pending is set to true, and will be set to false further down once the first task
-        // completed.
-        let mut ipv4_pending = !v4_buf.is_empty();
-        let mut ipv6_pending = !v6_buf.is_empty();
+        // Wait until each started address family either receives enough successful
+        // replies (up to 2 so mapping_varies_by_dest can be determined) or exhausts
+        // all of its tasks. A fast failure on one relay must not clear `_pending`
+        // and cancel remaining probes of that family.
+        let v4_target = v4_buf.len().min(2);
+        let v6_target = v6_buf.len().min(2);
+        let mut v4_ok = 0usize;
+        let mut v6_ok = 0usize;
+        let mut ipv4_pending = v4_target > 0;
+        let mut ipv6_pending = v6_target > 0;
 
         while !v4_buf.is_empty() || !v6_buf.is_empty() {
             // We early-abort the tasks once we have at least `enough_relays` reports,
-            // and at least one ipv4 and one ipv6 report completed (if they were started, see comment above).
+            // and both IPv4 and IPv6 have satisfied their target (or finished all tasks).
 
             if reports.len() >= enough_relays && !ipv4_pending && !ipv6_pending {
                 debug!("enough probes: {}", reports.len());
@@ -569,7 +572,6 @@ impl Client {
                 val = v4_buf.join_next(), if !v4_buf.is_empty() => {
                     let span = info_span!("QADv4");
                     let _guard = span.enter();
-                    ipv4_pending = false;
                     match val {
                         Some(Ok(Some(Ok(res)))) => {
                             match res {
@@ -577,6 +579,7 @@ impl Client {
                                     debug!(?r, "probe report");
                                     let url = r.relay.clone();
                                     reports.push(ProbeReport::QadIpv4(r));
+                                    v4_ok += 1;
                                     if self.qad_conns.v4.is_none() {
                                         self.qad_conns.v4.replace((url, conn));
                                     } else {
@@ -604,11 +607,11 @@ impl Client {
                             trace!("report canceled");
                         }
                     }
+                    ipv4_pending = v4_ok < v4_target && !v4_buf.is_empty();
                 }
                 val = v6_buf.join_next(), if !v6_buf.is_empty() => {
                     let span = info_span!("QADv6");
                     let _guard = span.enter();
-                    ipv6_pending = false;
                     match val {
                         Some(Ok(Some(Ok(res)))) => {
                             match res {
@@ -616,6 +619,7 @@ impl Client {
                                     debug!(?r, "probe report");
                                     let url = r.relay.clone();
                                     reports.push(ProbeReport::QadIpv6(r));
+                                    v6_ok += 1;
                                     if self.qad_conns.v6.is_none() {
                                         self.qad_conns.v6.replace((url, conn));
                                     } else {
@@ -643,6 +647,7 @@ impl Client {
                             trace!("report canceled");
                         }
                     }
+                    ipv6_pending = v6_ok < v6_target && !v6_buf.is_empty();
                 }
                 else => {
                     break;

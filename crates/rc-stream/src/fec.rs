@@ -135,7 +135,9 @@ struct Partial {
     parity: u16,
     frame_len: u32,
     shard_len: usize,
-    shards: Vec<Option<Vec<u8>>>,
+    /// Every shard's payload at `index * shard_len`, data shards first, so
+    /// the frame is the start of it and is handed out without a copy.
+    slab: Vec<u8>,
     /// Shards here, sent first or again.
     seen: Vec<bool>,
     /// Shards that came the first time they were sent: what the loss report counts.
@@ -151,22 +153,20 @@ struct Partial {
 
 impl Partial {
     fn assemble(&mut self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.data as usize * self.shard_len);
-        for s in self.shards.iter().take(self.data as usize) {
-            out.extend_from_slice(s.as_deref().unwrap_or_default());
-        }
-        out.truncate(self.frame_len as usize);
-        self.shards.iter_mut().for_each(|s| *s = None);
+        let mut out = std::mem::take(&mut self.slab);
+        out.truncate((self.frame_len as usize).min(self.data as usize * self.shard_len));
         out
     }
 
     fn try_recover(&mut self) -> Option<Vec<u8>> {
-        let k = self.data as usize;
-        let originals = self.shards[..k].iter().enumerate().filter_map(|(i, s)| s.as_deref().map(|s| (i, s)));
-        let parity = self.shards[k..].iter().enumerate().filter_map(|(i, s)| s.as_deref().map(|s| (i, s)));
+        let (k, sl) = (self.data as usize, self.shard_len);
+        let here = self.slab.chunks_exact(sl).zip(&self.seen).enumerate();
+        let here = here.filter(|(_, (_, seen))| **seen).map(|(i, (s, _))| (i, s));
+        let originals = here.clone().filter(|&(i, _)| i < k);
+        let parity = here.filter(|&(i, _)| i >= k).map(|(i, s)| (i - k, s));
         let restored = reed_solomon_simd::decode(k, self.parity as usize, originals, parity).ok()?;
         for (i, s) in restored {
-            self.shards[i] = Some(s);
+            self.slab[i * sl..(i + 1) * sl].copy_from_slice(&s);
         }
         Some(self.assemble())
     }
@@ -196,6 +196,11 @@ impl Assembler {
         self.linger = linger;
     }
 
+    /// Whether some frame is still kept (see `new`) and will go into a report.
+    pub fn has_partials(&self) -> bool {
+        !self.frames.is_empty()
+    }
+
     pub fn push(&mut self, datagram: &[u8], now: Instant) -> Option<Completed> {
         let (h, body) = ShardHeader::parse(datagram)?;
         if self.retired.contains(&h.frame) {
@@ -208,7 +213,7 @@ impl Assembler {
             parity: h.parity,
             frame_len: h.frame_len,
             shard_len: body.len(),
-            shards: vec![None; total],
+            slab: vec![0; total * body.len()],
             seen: vec![false; total],
             first: vec![false; total],
             received: 0,
@@ -237,7 +242,7 @@ impl Assembler {
             return None;
         }
         p.resent_used |= resent;
-        p.shards[i] = Some(body.to_vec());
+        p.slab[i * p.shard_len..(i + 1) * p.shard_len].copy_from_slice(body);
         let (data, recovered) = if p.data_received == p.data {
             (p.assemble(), false)
         } else if p.parity > 0 && p.received >= p.data {

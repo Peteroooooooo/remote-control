@@ -12,7 +12,6 @@ use bytes::Bytes;
 use clap::Args;
 use iroh::{EndpointId, RelayUrl, SecretKey, endpoint::Connection};
 use rc_stream::{
-    budget::{Budget, Frame},
     fec::encode_frame,
     pacer,
     rate::{RateConfig, RateController},
@@ -27,6 +26,35 @@ const FRAME_TIMEOUT: Duration = Duration::from_millis(500);
 const PACE_GAP: Duration = Duration::from_millis(1);
 /// Parity shards added even to one-datagram frames when FEC is on.
 const MIN_PARITY: u16 = 2;
+
+/// What to do with the next frame while earlier ones are still queued.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Frame {
+    /// Encode it with at most this many bytes.
+    Send(usize),
+    Skip,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Budget {
+    /// Queued bytes allowed right after this frame is handed over, in frames.
+    queue_limit: f64,
+    /// Smallest frame worth sending, as a share of a normal frame. 1.0 = never shrink.
+    min_share: f64,
+}
+
+impl Budget {
+    /// `normal`: bytes the current bitrate gives one frame. `queued`: bytes not sent yet.
+    fn decide(&self, normal: usize, queued: usize) -> Frame {
+        let limit = (normal as f64 * self.queue_limit) as usize;
+        let size = limit.saturating_sub(queued).min(normal);
+        if size == 0 || (size as f64) < normal as f64 * self.min_share - 0.5 {
+            Frame::Skip
+        } else {
+            Frame::Send(size)
+        }
+    }
+}
 
 #[derive(Args)]
 pub struct DialArgs {

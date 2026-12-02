@@ -7,6 +7,8 @@ struct SessionToast: View {
     let message: String?
     /// True while the scroll wheel is on screen; lifts the toast above it so the two glass shapes never overlap.
     var clearsWheel = false
+    /// Height covered at the bottom (the software keyboard); the toast sits above it.
+    var bottomObstruction: CGFloat = 0
 
     var body: some View {
         GlassGroup {
@@ -28,7 +30,7 @@ struct SessionToast: View {
             UIAccessibility.post(notification: .announcement, argument: newValue)
         }
         .padding(.horizontal, Theme.Spacing.xl)
-        .padding(.bottom, clearsWheel ? Self.wheelClearance : Self.bottomInset)
+        .padding(.bottom, (clearsWheel ? Self.wheelClearance : Self.bottomInset) + bottomObstruction)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         .allowsHitTesting(false)
     }

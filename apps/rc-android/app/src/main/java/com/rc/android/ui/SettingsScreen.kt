@@ -1,10 +1,13 @@
 package com.rc.android.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,10 +19,12 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -47,6 +52,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.rc.android.model.NetworkCheckItem
+import com.rc.android.model.NetworkCheckLevel
+import com.rc.android.model.NetworkCheckPhase
+import com.rc.android.model.OwnRelay
 import com.rc.android.update.UpdatePhase
 import kotlinx.coroutines.delay
 
@@ -56,6 +65,11 @@ fun SettingsScreen(
     modelName: String,
     maxNameLen: Int,
     onSetName: (String) -> Unit,
+    ownRelays: List<OwnRelay>,
+    onSetPrimaryRelay: (String) -> Unit,
+    networkCheck: NetworkCheckPhase,
+    onRunNetworkCheck: () -> Unit,
+    onCopyNetworkReport: () -> Unit,
     version: String,
     update: UpdatePhase,
     onCheckUpdate: () -> Unit,
@@ -107,11 +121,46 @@ fun SettingsScreen(
                 }
                 Footnote("电脑上看到的这台手机的名称，留空则使用手机型号")
 
+                if (ownRelays.isNotEmpty()) {
+                    Spacer(Modifier.height(22.dp))
+                    SectionHead("首选中转")
+                    SettingsGroup {
+                        val none = ownRelays.none { it.primary }
+                        ChoiceRow("不设首选（自动）", selected = none) { if (!none) onSetPrimaryRelay("") }
+                        ownRelays.forEach { r ->
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 16.dp)
+                                    .height(0.5.dp)
+                                    .background(RcThemeColors.current.separator),
+                            )
+                            ChoiceRow(r.host, selected = r.primary) { if (!r.primary) onSetPrimaryRelay(r.url) }
+                        }
+                    }
+                    Footnote(
+                        if (ownRelays.any { it.primary }) "走中转时固定走首选；它不可用时自动换到别的中转，恢复后再换回"
+                        else "每次连接自动选最快的自建中转，变慢时中途换",
+                    )
+                }
+
+                Spacer(Modifier.height(22.dp))
+                SectionHead("网络")
+                SettingsGroup {
+                    NetworkCheckGroup(
+                        phase = networkCheck,
+                        onRun = onRunNetworkCheck,
+                        onCopy = onCopyNetworkReport,
+                    )
+                }
+                Footnote("仅作只读检测，不会修改手机网络设置；连不上或延迟高时可复制报告排查")
+
                 Spacer(Modifier.height(22.dp))
                 SectionHead("关于")
                 SettingsGroup {
                     AboutRow(version, update, onCheckUpdate, onUpdateNow, onRetryUpdate, onInstall)
                 }
+                Spacer(Modifier.height(24.dp))
             }
         }
     }
@@ -219,6 +268,189 @@ private fun NameRow(customName: String, modelName: String, maxLen: Int, onSetNam
         }
     }
 }
+
+@Composable
+private fun ChoiceRow(text: String, selected: Boolean, onClick: () -> Unit) {
+    val c = RcThemeColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .liquidPress(pressedScale = 0.98f, onClick = onClick)
+            .padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = text,
+            color = c.label,
+            fontSize = 16.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (selected) Text(text = "✓", color = c.accent, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
+private fun NetworkCheckGroup(
+    phase: NetworkCheckPhase,
+    onRun: () -> Unit,
+    onCopy: () -> Unit,
+) {
+    val c = RcThemeColors.current
+    var collapsed by remember { mutableStateOf(false) }
+    LaunchedEffect(phase) {
+        if (phase is NetworkCheckPhase.Running) {
+            collapsed = false
+        }
+    }
+    val hasItems = phase is NetworkCheckPhase.Done && phase.report.checks.isNotEmpty()
+    val desc = when (phase) {
+        NetworkCheckPhase.Idle -> "检测当前网络、IPv6、NAT 与中转连通性"
+        NetworkCheckPhase.Running -> "正在检测，约 3~5 秒…"
+        is NetworkCheckPhase.Done -> {
+            val sec = "%.1f".format(phase.report.elapsedMs / 1000.0)
+            "${phase.report.summary} · ${sec}s"
+        }
+        is NetworkCheckPhase.Failed -> "检测失败：${phase.message}"
+    }
+    val descColor = when (phase) {
+        is NetworkCheckPhase.Failed -> c.red
+        is NetworkCheckPhase.Done -> levelColor(phase.report.level, c, neutral = c.label2)
+        else -> c.label2
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(
+                if (hasItems) Modifier.clickable { collapsed = !collapsed } else Modifier,
+            )
+            .heightIn(min = 64.dp)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(text = "网络检测", color = c.label, fontSize = 16.sp)
+            Text(
+                text = desc,
+                color = descColor,
+                fontSize = 12.5.sp,
+                lineHeight = 17.sp,
+            )
+        }
+        Spacer(Modifier.width(10.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            when (phase) {
+                NetworkCheckPhase.Idle -> PillButton("开始检测", onClick = onRun)
+                NetworkCheckPhase.Running -> PillButton("检测中…", enabled = false, onClick = {})
+                is NetworkCheckPhase.Done -> {
+                    if (hasItems) {
+                        PillButton(if (collapsed) "展开 ▾" else "收起 ▴", onClick = { collapsed = !collapsed })
+                    }
+                    PillButton("重测", onClick = onRun)
+                }
+                is NetworkCheckPhase.Failed -> PillButton("重试", onClick = onRun)
+            }
+        }
+    }
+
+    AnimatedVisibility(
+        visible = hasItems && !collapsed,
+        enter = expandVertically(animationSpec = tween(200)) + fadeIn(animationSpec = tween(160)),
+        exit = shrinkVertically(animationSpec = tween(180)) + fadeOut(animationSpec = tween(120)),
+    ) {
+        val checks = (phase as? NetworkCheckPhase.Done)?.report?.checks.orEmpty()
+        Column(modifier = Modifier.fillMaxWidth()) {
+            checks.forEach { item ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp)
+                        .height(0.5.dp)
+                        .background(c.separator),
+                )
+                NetworkCheckItemRow(item)
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp)
+                    .height(0.5.dp)
+                    .background(c.separator),
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                PillButton("复制诊断报告", onClick = onCopy)
+            }
+        }
+    }
+}
+
+@Composable
+private fun NetworkCheckItemRow(item: NetworkCheckItem) {
+    val c = RcThemeColors.current
+    val dotColor = levelColor(item.level, c, neutral = c.accent)
+    val valColor = levelColor(item.level, c, neutral = c.label2)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 11.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(dotColor),
+            )
+            Spacer(Modifier.width(9.dp))
+            Text(
+                text = item.title,
+                color = c.label,
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = item.value,
+                color = valColor,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+            )
+        }
+        if (item.detail.isNotEmpty()) {
+            Text(
+                text = item.detail,
+                color = c.label2,
+                fontSize = 12.5.sp,
+                lineHeight = 17.sp,
+                modifier = Modifier.padding(start = 16.dp, top = 3.dp),
+            )
+        }
+    }
+}
+
+private fun levelColor(level: NetworkCheckLevel, c: RcColorPalette, neutral: Color): Color =
+    when (level) {
+        NetworkCheckLevel.Ok -> c.green
+        NetworkCheckLevel.Info -> neutral
+        NetworkCheckLevel.Warn -> c.warn
+        NetworkCheckLevel.Error -> c.red
+    }
 
 @Composable
 private fun AboutRow(

@@ -4,8 +4,9 @@ import UIKit
 /// Bottom-right four-way wheel: a tap is one notch, holding scrolls at a steady speed.
 ///
 /// On iOS 26 and later it is an interactive Liquid Glass disc; the active direction is a
-/// plain accent fill on top of the glass. Earlier systems keep the dark translucent disc,
-/// which dims while idle.
+/// plain accent fill on top of the glass, and the glyphs use the primary label colour so they
+/// read in light and dark appearance. Earlier systems keep the dark translucent disc, which
+/// dims while idle.
 struct ScrollWheel: View {
     let onStart: () -> Void
     let onStep: (_ delta: Int, _ horizontal: Bool) -> Void
@@ -46,6 +47,8 @@ struct ScrollWheel: View {
 
     @State private var dir: Dir?
     @State private var repeater = WheelRepeater()
+    /// Resets when the drag ends or the system cancels it; `onEnded` is skipped on cancel.
+    @GestureState private var touching = false
     @Environment(\.accessibilityShowButtonShapes) private var showButtonShapes
 
     /// Inner ring diameter as a fraction of the wheel.
@@ -65,11 +68,18 @@ struct ScrollWheel: View {
                 .contentShape(Circle())
                 .gesture(drag(size: size))
         }
-        // A drag cancelled by removal never calls onEnded; stop the repeat timer here.
+        // A drag cancelled by the system never calls onEnded: stop the repeat timer here.
+        .onChange(of: touching) { down in
+            if !down { change(to: nil) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            change(to: nil)
+        }
+        // Removal ends the drag without onEnded as well.
         .onDisappear { repeater.stop() }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("滚轮")
-        .accessibilityHint("按住方向键滚动；使用读屏时上下轻扫，或在操作菜单中选择方向")
+        .accessibilityHint("按住方向键滚动；使用旁白时上下轻扫，或在操作菜单中选择方向")
         .accessibilityAdjustableAction { direction in
             switch direction {
             case .increment: stepOnce(120, horizontal: false)   // swipe up = scroll up
@@ -100,15 +110,15 @@ struct ScrollWheel: View {
                 highlight(d, size: size)
             }
             Circle()
-                .stroke(Color.white.opacity(0.3), lineWidth: 1)
+                .stroke(Color.primary.opacity(0.3), lineWidth: 1)
                 .frame(width: size * Self.hubRatio, height: size * Self.hubRatio)
             ForEach(Dir.allCases, id: \.self) { d in
-                arrow(d, size: size, idle: Color.white)
+                arrow(d, size: size, idle: Color.primary)
             }
             // Visible rim when Button Shapes / Show Borders is on.
             if showButtonShapes {
                 Circle()
-                    .strokeBorder(Color.white.opacity(0.6), lineWidth: 1)
+                    .strokeBorder(Color.primary.opacity(0.6), lineWidth: 1)
                     .accessibilityHidden(true)
             }
         }
@@ -162,6 +172,7 @@ struct ScrollWheel: View {
 
     private func drag(size: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 0)
+            .updating($touching) { _, state, _ in state = true }
             .onChanged { v in
                 let next = resolve(v.location, size: size)
                 if next != dir { change(to: next) }

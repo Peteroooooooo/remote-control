@@ -672,7 +672,7 @@ pub async fn connect(id: iroh::EndpointId, mut open: Open) -> Result<Session> {
     let public = f.get(3) != Some(&"0");
     let key = iroh::SecretKey::generate();
     let proof = ask(&format!("proof\t{}", key.public()))?;
-    let relays = net::Relays { own: own.clone(), public, theirs: via.clone(), token: Some(proof.clone()) };
+    let relays = net::Relays { own: own.clone(), public, theirs: via.clone(), token: Some(proof.clone()), keep: false };
     let ep = net::endpoint(key, &relays, true).await?;
     let mut via = via;
     if via.is_empty() {

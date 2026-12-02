@@ -26,6 +26,17 @@ fn http_with_timeout(ca: &CaTlsConfig, timeout: Duration) -> Result<reqwest::Cli
     reqwest::Client::builder().tls_backend_preconfigured(tls).no_proxy().timeout(timeout).build().context("HTTP client")
 }
 
+fn http_pinned(ca: &CaTlsConfig, timeout: Duration, host: &str, addr: std::net::SocketAddr) -> Result<reqwest::Client> {
+    let tls = ca.client_config(iroh_relay::tls::default_provider()).context("TLS setup")?;
+    reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
+        .no_proxy()
+        .resolve(host, addr)
+        .timeout(timeout)
+        .build()
+        .context("HTTP client")
+}
+
 fn http(ca: &CaTlsConfig) -> Result<reqwest::Client> {
     http_with_timeout(ca, TIMEOUT)
 }
@@ -271,33 +282,80 @@ pub async fn ping(relay: &[RelayUrl], ca: &CaTlsConfig) -> Result<RelayUrl> {
     Ok(race(relay, probe).await?.0)
 }
 
+async fn ping_one_client(client: reqwest::Client, u: RelayUrl) -> Result<Duration> {
+    let target = api_url(&u, "/ping");
+    let r1 = client.get(&target).send().await.with_context(|| format!("{u}"))?;
+    if !r1.status().is_success() {
+        bail!("{u}: answered {}", r1.status());
+    }
+    let _ = r1.bytes().await.with_context(|| format!("{u}"))?;
+    let t0 = std::time::Instant::now();
+    let r2 = client.get(&target).send().await.with_context(|| format!("{u}"))?;
+    if !r2.status().is_success() {
+        bail!("{u}: answered {}", r2.status());
+    }
+    let _ = r2.bytes().await.with_context(|| format!("{u}"))?;
+    Ok(t0.elapsed())
+}
+
 /// Measures a warm HTTP `/ping` round-trip time against one of the relay's
 /// addresses (IPv6 first via `race`), using two sequential requests over the
 /// same keep-alive connection so TCP/TLS handshake and transparent proxy
-/// TCP-ack shortcuts do not skew the result.
-pub async fn ping_rtt(relay: &[RelayUrl], ca: &CaTlsConfig, timeout: Duration) -> Result<Duration> {
-    let client = http_with_timeout(ca, timeout)?;
+/// TCP-ack shortcuts do not skew the result. For a dual-stack domain, races
+/// IPv4 and IPv6 in parallel so a slower first-ranked address family (e.g. IPv4
+/// ranked ahead of ULA IPv6 on Windows) does not skew the measured latency.
+/// Returns both the winning [`RelayUrl`] and its measured RTT.
+pub async fn ping_rtt_url(relay: &[RelayUrl], ca: &CaTlsConfig, timeout: Duration) -> Result<(RelayUrl, Duration)> {
+    let ca = ca.clone();
     let probe = |u: RelayUrl| {
-        let client = client.clone();
+        let ca = ca.clone();
         async move {
-            let target = api_url(&u, "/ping");
-            let r1 = client.get(&target).send().await.with_context(|| format!("{u}"))?;
-            if !r1.status().is_success() {
-                bail!("{u}: answered {}", r1.status());
+            if let Some(url::Host::Domain(host)) = u.host() {
+                let host = host.to_owned();
+                let port = u.port_or_known_default().unwrap_or(443);
+                if let Ok(Ok(addrs)) = tokio::time::timeout(timeout, tokio::net::lookup_host((host.as_str(), port))).await {
+                    let mut v4 = None;
+                    let mut v6 = None;
+                    for a in addrs {
+                        if a.is_ipv4() && v4.is_none() {
+                            v4 = Some(a);
+                        } else if a.is_ipv6() && v6.is_none() {
+                            v6 = Some(a);
+                        }
+                    }
+                    if let (Some(a4), Some(a6)) = (v4, v6) {
+                        let mut set = tokio::task::JoinSet::new();
+                        for addr in [a6, a4] {
+                            let client = http_pinned(&ca, timeout, &host, addr)?;
+                            let u = u.clone();
+                            set.spawn(async move { ping_one_client(client, u).await });
+                        }
+                        let mut last_err = None;
+                        while let Some(res) = set.join_next().await {
+                            match res {
+                                Ok(Ok(rtt)) => {
+                                    set.abort_all();
+                                    return Ok(Ok(rtt));
+                                }
+                                Ok(Err(e)) => last_err = Some(e),
+                                Err(e) => last_err = Some(e.into()),
+                            }
+                        }
+                        return Err(last_err.unwrap_or_else(|| anyhow!("{u}: probe failed")));
+                    }
+                }
             }
-            let _ = r1.bytes().await.with_context(|| format!("{u}"))?;
-            let t0 = std::time::Instant::now();
-            let r2 = client.get(&target).send().await.with_context(|| format!("{u}"))?;
-            if !r2.status().is_success() {
-                bail!("{u}: answered {}", r2.status());
-            }
-            let _ = r2.bytes().await.with_context(|| format!("{u}"))?;
-            let rtt = t0.elapsed();
-            Ok(Ok(rtt))
+            let client = http_with_timeout(&ca, timeout)?;
+            Ok(Ok(ping_one_client(client, u).await?))
         }
     };
-    let rtt = race(relay, probe).await?.1?;
-    Ok(rtt)
+    let (url, rtt) = race(relay, probe).await?;
+    Ok((url, rtt?))
+}
+
+/// Like [`ping_rtt_url`], returning only the measured round-trip duration.
+pub async fn ping_rtt(relay: &[RelayUrl], ca: &CaTlsConfig, timeout: Duration) -> Result<Duration> {
+    Ok(ping_rtt_url(relay, ca, timeout).await?.1)
 }
 
 #[cfg(test)]

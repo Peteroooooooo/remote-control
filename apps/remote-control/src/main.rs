@@ -46,7 +46,6 @@ mod pipeline;
 mod power;
 mod present;
 mod proto;
-mod qprate;
 mod qsv;
 mod quality;
 mod service;
@@ -61,6 +60,7 @@ mod torgb;
 mod trace;
 mod update;
 mod vdisplay;
+mod vdisplay_driver;
 mod video_rx;
 mod video_tx;
 mod view;
@@ -163,6 +163,8 @@ enum Cmd {
     },
     /// Show whether the service is installed and running, and its device id.
     ServiceStatus,
+    /// Manage the SudoVDA virtual display driver and local virtual displays.
+    Vdisplay(cli::VdisplayArgs),
     /// Check for a newer release and optionally download and install it.
     Update(update::UpdateArgs),
     /// Diagnose P2P hole-punching, IPv6, proxy/TUN, firewall and relay connectivity.
@@ -252,11 +254,11 @@ fn main() -> Result<()> {
     if needs_parent_console() {
         attach_parent_console();
     }
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
-        )
-        .init();
+    let level = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|s| s.parse::<tracing_subscriber::filter::LevelFilter>().ok())
+        .unwrap_or(tracing_subscriber::filter::LevelFilter::WARN);
+    tracing_subscriber::fmt().with_max_level(level).init();
     stats::now_us();
     setup_process();
     if std::env::args_os().nth(1).and_then(|s| s.into_string().ok()).as_deref() != Some("apply-update") {
@@ -301,6 +303,7 @@ fn main() -> Result<()> {
             install::uninstall(from_lobby.as_deref(), lobby_pid)
         }
         Cmd::ServiceStatus => install::status(),
+        Cmd::Vdisplay(a) => cli::vdisplay(a),
         Cmd::Update(a) => update::run_cli(a),
         Cmd::Doctor(a) => doctor::run_cli(a),
         Cmd::FixNet(a) => doctor::run_fix_net(a),

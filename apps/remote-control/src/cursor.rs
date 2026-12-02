@@ -13,67 +13,97 @@ use std::{
 
 use anyhow::{Result, bail};
 use tokio::sync::mpsc::UnboundedSender;
-use windows::Win32::{
-    Graphics::Gdi::{
-        BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateCompatibleDC, CreateDIBSection,
-        DIB_RGB_COLORS, DeleteDC, DeleteObject, GetBitmapBits, GetDC, GetDIBits, GetObjectW, HBITMAP, HGDIOBJ,
-        ReleaseDC, SelectObject,
-    },
-    UI::{
-        Accessibility::{
-            CUIAutomation, IUIAutomation, IUIAutomationValuePattern, UIA_EditControlTypeId, UIA_ValuePatternId,
+use windows::{
+    Win32::{
+        Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree, POINT},
+        Graphics::Gdi::{
+            BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateCompatibleDC, CreateDIBSection,
+            DIB_RGB_COLORS, DeleteDC, DeleteObject, GetBitmapBits, GetDC, GetDIBits, GetObjectW, HBITMAP, HGDIOBJ,
+            MONITOR_DEFAULTTONEAREST, MonitorFromPoint, ReleaseDC, SelectObject,
         },
-        WindowsAndMessaging::{
-            CURSOR_SHOWING, CURSORINFO, CreateIconIndirect, DI_NORMAL, DrawIconEx, GUITHREADINFO, GetCursorInfo,
-            GetGUIThreadInfo, GetIconInfo, HCURSOR, HICON, ICONINFO, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
-            IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, LoadCursorW,
+        Security::{
+            Authorization::ConvertSidToStringSidW,
+            GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        },
+        System::{
+            LibraryLoader::{GetModuleHandleW, GetProcAddress},
+            RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken},
+            Threading::{GetCurrentProcess, OpenProcessToken},
+        },
+        UI::{
+            HiDpi::{GetDpiForMonitor, GetDpiForSystem, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI},
+            WindowsAndMessaging::{
+                CURSOR_CREATION_SCALING_NONE, CURSOR_SHOWING, CURSORINFO, CreateIconIndirect, DI_NORMAL, DrawIconEx,
+                GetCursorInfo, GetIconInfo, HCURSOR, HICON, ICONINFO, IDC_CROSS,
+                IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, LoadCursorW,
+                SM_CXCURSOR,
+            },
         },
     },
-    System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx},
+    core::{PWSTR, s, w},
+};
+use winreg::{
+    RegKey,
+    enums::{HKEY_CURRENT_USER, HKEY_USERS},
 };
 
 use crate::{log, pipeline::PipeShared, proto::Msg};
 
-/// Largest cursor side sent (256 × 256 × 4 bytes is 256 KB on the control stream).
-pub const MAX_SIDE: u16 = 256;
+/// The cursor image and its size limit are shared with the Android viewer.
+pub use rc_proto::proto::{CursorImage, MAX_CURSOR_SIDE as MAX_SIDE};
 const POLL: Duration = Duration::from_millis(20);
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct CursorImage {
-    pub width: u16,
-    pub height: u16,
-    pub hot_x: u16,
-    pub hot_y: u16,
-    /// 32-bit BGRA rows, top-down; empty for a monochrome cursor.
-    pub color: Vec<u8>,
-    /// 1-bit AND mask rows, each padded to 16 bits as CreateBitmap wants.
-    /// A monochrome cursor has its XOR mask rows after them (2 × height rows).
-    pub mask: Vec<u8>,
-}
-
-impl CursorImage {
-    pub fn stride(width: u16) -> usize {
-        (width as usize).div_ceil(16) * 2
+/// Converts either a color or monochrome cursor into top-down premultiplied
+/// 32-bit BGRA pixels for the D3D11 overlay (blended with `ONE`, see `torgb`).
+pub fn to_bgra(img: &CursorImage) -> Vec<u8> {
+    let (w, h) = (img.width as usize, img.height as usize);
+    let stride = CursorImage::stride(img.width);
+    let bit = |row: usize, x: usize| -> bool {
+        img.mask
+            .get(row * stride + x / 8)
+            .is_some_and(|b| (b & (0x80 >> (x % 8))) != 0)
+    };
+    if img.is_color() {
+        let mut out = img.color.clone();
+        let has_alpha = out.chunks_exact(4).any(|px| px[3] != 0);
+        if !has_alpha {
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y * w + x) * 4;
+                    if bit(y, x) {
+                        out[i..i + 4].fill(0);
+                    } else {
+                        out[i + 3] = 255;
+                    }
+                }
+            }
+        } else if out.chunks_exact(4).any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3]) {
+            // A color above its alpha: straight alpha, premultiply it.
+            for px in out.chunks_exact_mut(4) {
+                let a = px[3] as u16;
+                for c in &mut px[..3] {
+                    *c = ((*c as u16 * a + 127) / 255) as u8;
+                }
+            }
+        }
+        return out;
     }
-
-    pub fn is_color(&self) -> bool {
-        !self.color.is_empty()
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let and_b = bit(y, x);
+            let xor_b = bit(h + y, x);
+            let i = (y * w + x) * 4;
+            let px = match (and_b, xor_b) {
+                (false, false) => [0, 0, 0, 255],
+                (false, true) => [255, 255, 255, 255],
+                (true, false) => [0, 0, 0, 0],
+                (true, true) => [220, 220, 220, 220],
+            };
+            out[i..i + 4].copy_from_slice(&px);
+        }
     }
-
-    pub fn mask_rows(&self) -> usize {
-        if self.is_color() { self.height as usize } else { self.height as usize * 2 }
-    }
-
-    /// Sizes agree and are within limits (the image comes from the network).
-    pub fn valid(&self) -> bool {
-        let (w, h) = (self.width as usize, self.height as usize);
-        (1..=MAX_SIDE as usize).contains(&w)
-            && (1..=MAX_SIDE as usize).contains(&h)
-            && self.hot_x < self.width
-            && self.hot_y < self.height
-            && (self.color.is_empty() || self.color.len() == w * h * 4)
-            && self.mask.len() == Self::stride(self.width) * self.mask_rows()
-    }
+    out
 }
 
 struct Bitmaps(ICONINFO);
@@ -155,11 +185,253 @@ pub fn read(cursor: HCURSOR) -> Option<CursorImage> {
             height: h,
             hot_x: ii.0.xHotspot.min((w - 1) as u32) as u16,
             hot_y: ii.0.yHotspot.min((h - 1) as u32) as u16,
+            disp_w: w,
+            disp_h: h,
             color: bgra,
             mask,
         };
         img.valid().then_some(img)
     }
+}
+
+/// Computes the cursor's true physical pixel dimensions on the host monitor,
+/// factoring in Windows Accessibility `CursorBaseSize` (default `32`) and
+/// per-monitor DPI cursor scaling buckets (`SM_CXCURSOR`).
+pub fn compute_host_physical_cursor_size(
+    raw_w: u16,
+    raw_h: u16,
+    sys_metric: u32,
+    mon_metric: u32,
+    cursor_base_size: u32,
+) -> (u16, u16) {
+    let sys_m = sys_metric.max(1);
+    let mon_m = mon_metric.max(1);
+    let base = cursor_base_size.clamp(32, 256);
+    if raw_w as u32 == sys_m && raw_h as u32 == sys_m {
+        let scale = (base as f64 / 32.0) * (mon_m as f64 / sys_m as f64);
+        let disp_w = (raw_w as f64 * scale).round().clamp(1.0, 2048.0) as u16;
+        let disp_h = (raw_h as f64 * scale).round().clamp(1.0, 2048.0) as u16;
+        (disp_w, disp_h)
+    } else {
+        (raw_w, raw_h)
+    }
+}
+
+fn token_user_sid_string(tok: HANDLE) -> Option<String> {
+    unsafe {
+        let mut need = 0u32;
+        let _ = GetTokenInformation(tok, TokenUser, None, 0, &mut need);
+        if need == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; need as usize];
+        GetTokenInformation(tok, TokenUser, Some(buf.as_mut_ptr() as *mut _), need, &mut need).ok()?;
+        let tu = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut ps = PWSTR::null();
+        ConvertSidToStringSidW(tu.User.Sid, &mut ps).ok()?;
+        let mut len = 0usize;
+        while *ps.0.add(len) != 0 {
+            len += 1;
+        }
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(ps.0, len));
+        let _ = LocalFree(Some(HLOCAL(ps.0 as *mut _)));
+        Some(sid)
+    }
+}
+
+/// Reads the active console user's `CursorBaseSize` (32..=256, default 32).
+/// Works both from SYSTEM service `helper` (via `WTSQueryUserToken` -> `HKEY_USERS\<SID>`)
+/// and from a regular user process (`HKEY_CURRENT_USER`).
+pub fn read_console_cursor_base_size() -> u32 {
+    let reg_read = |root: winreg::HKEY, path: &str| -> Option<u32> {
+        let key = RegKey::predef(root).open_subkey(path).ok()?;
+        let v: u32 = key.get_value("CursorBaseSize").ok()?;
+        Some(v.clamp(32, 256))
+    };
+
+    unsafe {
+        let mut tok = HANDLE::default();
+        if WTSQueryUserToken(WTSGetActiveConsoleSessionId(), &mut tok).is_ok() {
+            let sid = token_user_sid_string(tok);
+            let _ = CloseHandle(tok);
+            if let Some(sid) = sid
+                && let Some(v) = reg_read(HKEY_USERS, &format!(r"{sid}\Control Panel\Cursors"))
+            {
+                return v;
+            }
+        }
+        let mut own = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut own).is_ok() {
+            let sid = token_user_sid_string(own);
+            let _ = CloseHandle(own);
+            if let Some(sid) = sid
+                && let Some(v) = reg_read(HKEY_USERS, &format!(r"{sid}\Control Panel\Cursors"))
+            {
+                return v;
+            }
+        }
+    }
+
+    reg_read(HKEY_CURRENT_USER, r"Control Panel\Cursors").unwrap_or(32)
+}
+
+fn cursor_dpi_metrics(pt: POINT) -> (u32, u32) {
+    unsafe {
+        let sys_dpi = GetDpiForSystem().max(96);
+        let sys_metric = GetSystemMetricsForDpi(SM_CXCURSOR, sys_dpi).max(1) as u32;
+        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut dx = 0u32;
+        let mut dy = 0u32;
+        let mon_dpi = if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() && dx > 0 {
+            dx.max(96)
+        } else {
+            sys_dpi
+        };
+        let mon_metric = GetSystemMetricsForDpi(SM_CXCURSOR, mon_dpi).max(1) as u32;
+        (sys_metric, mon_metric)
+    }
+}
+
+/// Resizes `img` to `target_w x target_h` pixels (preserving hotspot, alpha, and
+/// monochrome/XOR masks) so the Windows viewer can display it at strict host proportion.
+pub fn scale_image(img: &CursorImage, target_w: u16, target_h: u16) -> CursorImage {
+    let tw = target_w.clamp(1, MAX_SIDE);
+    let th = target_h.clamp(1, MAX_SIDE);
+    if tw == img.width && th == img.height {
+        return img.clone();
+    }
+    let (sw, sh) = (img.width as usize, img.height as usize);
+    let (dw, dh) = (tw as usize, th as usize);
+    let hot_x = ((img.hot_x as u32 * tw as u32 + img.width as u32 / 2) / img.width as u32).min((tw - 1) as u32) as u16;
+    let hot_y = ((img.hot_y as u32 * th as u32 + img.height as u32 / 2) / img.height as u32).min((th - 1) as u32) as u16;
+
+    let src_stride = CursorImage::stride(img.width);
+    let dst_stride = CursorImage::stride(tw);
+    let src_mask_bit = |row: usize, x: usize| -> bool {
+        let b = img.mask.get(row * src_stride + (x >> 3)).copied().unwrap_or(0);
+        (b & (0x80 >> (x & 7))) != 0
+    };
+    let set_mask_bit = |mask: &mut [u8], row: usize, x: usize| {
+        mask[row * dst_stride + (x >> 3)] |= 0x80 >> (x & 7);
+    };
+
+    if img.is_color() {
+        let has_alpha = img.color.chunks_exact(4).any(|p| p[3] != 0);
+        let mut color = vec![0u8; dw * dh * 4];
+        let mut mask = vec![0u8; dst_stride * dh];
+        if has_alpha {
+            let is_premul = img.color.chunks_exact(4).all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]);
+            let px = |x: usize, y: usize| -> [f64; 4] {
+                let i = (y * sw + x) * 4;
+                let a = img.color[i + 3] as f64;
+                if is_premul {
+                    [img.color[i] as f64, img.color[i + 1] as f64, img.color[i + 2] as f64, a]
+                } else {
+                    let s = a / 255.0;
+                    [img.color[i] as f64 * s, img.color[i + 1] as f64 * s, img.color[i + 2] as f64 * s, a]
+                }
+            };
+            for y in 0..dh {
+                let sy = ((y as f64 + 0.5) * sh as f64 / dh as f64 - 0.5).clamp(0.0, (sh - 1) as f64);
+                let y0 = sy.floor() as usize;
+                let y1 = (y0 + 1).min(sh - 1);
+                let fy = sy - y0 as f64;
+                for x in 0..dw {
+                    let sx = ((x as f64 + 0.5) * sw as f64 / dw as f64 - 0.5).clamp(0.0, (sw - 1) as f64);
+                    let x0 = sx.floor() as usize;
+                    let x1 = (x0 + 1).min(sw - 1);
+                    let fx = sx - x0 as f64;
+                    let c00 = px(x0, y0);
+                    let c10 = px(x1, y0);
+                    let c01 = px(x0, y1);
+                    let c11 = px(x1, y1);
+                    let mut out = [0.0f64; 4];
+                    for k in 0..4 {
+                        let top = c00[k] * (1.0 - fx) + c10[k] * fx;
+                        let bot = c01[k] * (1.0 - fx) + c11[k] * fx;
+                        out[k] = top * (1.0 - fy) + bot * fy;
+                    }
+                    let a = out[3].round().clamp(0.0, 255.0) as u8;
+                    let (b, g, r) = if a == 0 {
+                        (0, 0, 0)
+                    } else if is_premul {
+                        (
+                            out[0].round().clamp(0.0, a as f64) as u8,
+                            out[1].round().clamp(0.0, a as f64) as u8,
+                            out[2].round().clamp(0.0, a as f64) as u8,
+                        )
+                    } else {
+                        let inv = 255.0 / out[3].max(1.0);
+                        (
+                            (out[0] * inv).round().clamp(0.0, 255.0) as u8,
+                            (out[1] * inv).round().clamp(0.0, 255.0) as u8,
+                            (out[2] * inv).round().clamp(0.0, 255.0) as u8,
+                        )
+                    };
+                    let di = (y * dw + x) * 4;
+                    color[di] = b;
+                    color[di + 1] = g;
+                    color[di + 2] = r;
+                    color[di + 3] = a;
+                    if a == 0 {
+                        set_mask_bit(&mut mask, y, x);
+                    }
+                }
+            }
+        } else {
+            for y in 0..dh {
+                let sy = ((y * sh + dh / 2) / dh).min(sh - 1);
+                for x in 0..dw {
+                    let sx = ((x * sw + dw / 2) / dw).min(sw - 1);
+                    let si = (sy * sw + sx) * 4;
+                    let di = (y * dw + x) * 4;
+                    color[di..di + 4].copy_from_slice(&img.color[si..si + 4]);
+                    if src_mask_bit(sy, sx) {
+                        set_mask_bit(&mut mask, y, x);
+                    }
+                }
+            }
+        }
+        CursorImage { width: tw, height: th, hot_x, hot_y, disp_w: tw, disp_h: th, color, mask }
+    } else {
+        let mut mask = vec![0u8; dst_stride * dh * 2];
+        for y in 0..dh {
+            let sy = ((y * sh + dh / 2) / dh).min(sh - 1);
+            for x in 0..dw {
+                let sx = ((x * sw + dw / 2) / dw).min(sw - 1);
+                if src_mask_bit(sy, sx) {
+                    set_mask_bit(&mut mask, y, x);
+                }
+                if src_mask_bit(sh + sy, sx) {
+                    set_mask_bit(&mut mask, dh + y, x);
+                }
+            }
+        }
+        CursorImage { width: tw, height: th, hot_x, hot_y, disp_w: tw, disp_h: th, color: Vec::new(), mask }
+    }
+}
+
+/// Calls Windows 11's `SetThreadCursorCreationScaling` (Build 22000+) if present,
+/// returning the previous value so custom pre-scaled bitmaps aren't double-scaled.
+fn set_thread_cursor_creation_scaling(dpi: u32) -> Option<u32> {
+    type FnType = unsafe extern "system" fn(u32) -> u32;
+    unsafe {
+        let user32 = GetModuleHandleW(w!("user32.dll")).ok()?;
+        let proc = GetProcAddress(user32, s!("SetThreadCursorCreationScaling"))?;
+        let func: FnType = std::mem::transmute(proc);
+        Some(func(dpi))
+    }
+}
+
+/// Builds a cursor scaled to `target_w x target_h` physical pixels (viewer side).
+pub fn build_scaled(img: &CursorImage, target_w: u16, target_h: u16) -> Result<HCURSOR> {
+    let scaled = scale_image(img, target_w, target_h);
+    let prev = set_thread_cursor_creation_scaling(CURSOR_CREATION_SCALING_NONE);
+    let res = build(&scaled);
+    if let Some(p) = prev {
+        let _ = set_thread_cursor_creation_scaling(p);
+    }
+    res
 }
 
 /// Builds a cursor from an image (viewer side). Destroy it with DestroyCursor.
@@ -258,13 +530,23 @@ pub fn watch(out: UnboundedSender<Msg>, sh: Arc<PipeShared>) {
     let mut ids: HashMap<u64, (u32, u64)> = HashMap::new();
     let mut next_id = 1u32;
     let mut tick = 0u64;
-    let mut last: Option<(bool, isize)> = None;
+    let mut poll_ticks = 0u32;
+    let mut base_size = read_console_cursor_base_size();
+    let mut last: Option<(bool, isize, u32, u32)> = None;
     let mut last_meta: Option<u8> = None;
+    let mut last_screen_pos: Option<(i32, i32)> = None;
+    let mut host_cursor_shown = false;
+    let mut last_sent_norm: Option<(u16, u16)> = None;
     let mut shapes_sent = 0u64;
     let mut repeats = 0u32;
     let mut follow_failed = 0u64;
     while !sh.stop.load(Ordering::Relaxed) {
-        std::thread::sleep(POLL);
+        // Nothing to show while the viewer is in the background: look less often.
+        std::thread::sleep(if sh.viewer_away.load(Ordering::Relaxed) { Duration::from_millis(250) } else { POLL });
+        poll_ticks = poll_ticks.wrapping_add(1);
+        if poll_ticks.is_multiple_of(50) {
+            base_size = read_console_cursor_base_size();
+        }
         // In service mode the cursor of the UAC prompt or lock screen is only
         // visible from a thread on that desktop.
         if let Err(e) = crate::desktop::follow() {
@@ -278,7 +560,58 @@ pub fn watch(out: UnboundedSender<Msg>, sh: Arc<PipeShared>) {
             continue;
         }
         let showing = ci.flags.0 & CURSOR_SHOWING.0 != 0 && !ci.hCursor.is_invalid();
-        let key = (showing, if showing { ci.hCursor.0 as isize } else { 0 });
+
+        let pt_now = (ci.ptScreenPos.x, ci.ptScreenPos.y);
+        let pt_changed = last_screen_pos.is_some_and(|p| p != pt_now);
+        last_screen_pos = Some(pt_now);
+        let disp = *sh.display.lock().unwrap();
+        let has_disp = disp.right > disp.left && disp.bottom > disp.top;
+        let inside = showing
+            && has_disp
+            && pt_now.0 >= disp.left
+            && pt_now.0 < disp.right
+            && pt_now.1 >= disp.top
+            && pt_now.1 < disp.bottom;
+        let recently_injected = sh.ms_since_pointer_inject() < 150;
+        if recently_injected {
+            if host_cursor_shown {
+                host_cursor_shown = false;
+                last_sent_norm = None;
+                if out.send(Msg::CursorPos { visible: false, x: 0, y: 0 }).is_err() {
+                    break;
+                }
+            }
+        } else if pt_changed {
+            if inside {
+                let (nx, ny) = crate::inject::desktop_to_stream(&disp, pt_now.0, pt_now.1);
+                if !host_cursor_shown || last_sent_norm != Some((nx, ny)) {
+                    host_cursor_shown = true;
+                    last_sent_norm = Some((nx, ny));
+                    if out.send(Msg::CursorPos { visible: true, x: nx, y: ny }).is_err() {
+                        break;
+                    }
+                }
+            } else if host_cursor_shown {
+                host_cursor_shown = false;
+                last_sent_norm = None;
+                if out.send(Msg::CursorPos { visible: false, x: 0, y: 0 }).is_err() {
+                    break;
+                }
+            }
+        } else if host_cursor_shown && !inside {
+            host_cursor_shown = false;
+            last_sent_norm = None;
+            if out.send(Msg::CursorPos { visible: false, x: 0, y: 0 }).is_err() {
+                break;
+            }
+        }
+
+        let (sys_metric, mon_metric, key) = if !showing {
+            (0, 0, (false, 0, 0, 0))
+        } else {
+            let (sm, mm) = cursor_dpi_metrics(ci.ptScreenPos);
+            (sm, mm, (true, ci.hCursor.0 as isize, mm, base_size))
+        };
         if last == Some(key) {
             continue;
         }
@@ -286,7 +619,16 @@ pub fn watch(out: UnboundedSender<Msg>, sh: Arc<PipeShared>) {
         let (msg, meta_kind) = if !showing {
             (Msg::CursorHidden, 0u8)
         } else {
-            let Some(img) = read(ci.hCursor) else { continue };
+            let Some(mut img) = read(ci.hCursor) else { continue };
+            let (disp_w, disp_h) = compute_host_physical_cursor_size(
+                img.width,
+                img.height,
+                sys_metric,
+                mon_metric,
+                base_size,
+            );
+            img.disp_w = disp_w;
+            img.disp_h = disp_h;
             let is_ibeam = ibeam_cursor.is_some_and(|h| h == ci.hCursor)
                 || ibeam_img.as_ref().is_some_and(|ref_img| *ref_img == img);
             let is_interactive = interactive_cursors.iter().any(|&h| h == ci.hCursor);
@@ -335,67 +677,6 @@ pub fn watch(out: UnboundedSender<Msg>, sh: Arc<PipeShared>) {
     log!("cursor watch stopped: {shapes_sent} shapes sent, {repeats} repeats sent as ids");
 }
 
-/// Returns the foreground thread's active Win32 caret `(hwnd, left, top)` if present.
-pub fn caret_snapshot() -> Option<(isize, i32, i32)> {
-    let mut gti = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
-    unsafe {
-        if GetGUIThreadInfo(0, &mut gti).is_err() {
-            return None;
-        }
-    }
-    if !gti.hwndCaret.is_invalid()
-        && (gti.rcCaret.right > gti.rcCaret.left || gti.rcCaret.bottom > gti.rcCaret.top)
-    {
-        Some((gti.hwndCaret.0 as isize, gti.rcCaret.left, gti.rcCaret.top))
-    } else {
-        None
-    }
-}
-
-/// Checks via UI Automation whether the currently focused control is an editable
-/// text field (covers Chrome/Electron/Edge/WeChat inputs even when Windows
-/// hides the mouse cursor during Touch input).
-pub fn is_uia_editable_now() -> bool {
-    use std::cell::RefCell;
-    use windows::core::Interface;
-
-    thread_local! {
-        static UIA_AUTO: RefCell<Option<IUIAutomation>> = const { RefCell::new(None) };
-    }
-
-    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    let auto: Option<IUIAutomation> = UIA_AUTO.with(|slot| {
-        let mut borrow = slot.borrow_mut();
-        if borrow.is_none() {
-            *borrow = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok();
-        }
-        borrow.clone()
-    });
-    let Some(auto) = auto else {
-        return false;
-    };
-    let Ok(elem) = (unsafe { auto.GetFocusedElement() }) else {
-        return false;
-    };
-    if let Ok(enabled) = unsafe { elem.CurrentIsEnabled() }
-        && !enabled.as_bool()
-    {
-        return false;
-    }
-    if let Ok(unk) = unsafe { elem.GetCurrentPattern(UIA_ValuePatternId) }
-        && let Ok(vp) = unk.cast::<IUIAutomationValuePattern>()
-        && let Ok(ro) = unsafe { vp.CurrentIsReadOnly() }
-    {
-        return !ro.as_bool();
-    }
-    if let Ok(ct) = unsafe { elem.CurrentControlType() }
-        && ct == UIA_EditControlTypeId
-    {
-        return true;
-    }
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,7 +691,7 @@ mod tests {
         for x in 0..w as usize {
             mask[h as usize * stride + x / 8] |= 0x80 >> (x % 8);
         }
-        CursorImage { width: w, height: h, hot_x: 1, hot_y: 2, color: vec![], mask }
+        CursorImage { width: w, height: h, hot_x: 1, hot_y: 2, disp_w: w, disp_h: h, color: vec![], mask }
     }
 
     #[test]
@@ -455,5 +736,57 @@ mod tests {
         let mut big = mono(MAX_SIDE, 1);
         big.width = MAX_SIDE + 1;
         assert!(!big.valid());
+    }
+
+    #[test]
+    fn host_physical_cursor_size_accounts_for_base_size_and_dpi() {
+        // The first two cases match what Windows draws, measured with DXGI Desktop
+        // Duplication (GetFramePointerShape) on 2026-11-29: the arrow box is 48x48 on
+        // the 96 DPI PC and 72x72 on PETERBOOK at 168 DPI, both with CursorBaseSize=48.
+        // Local PC: 96 DPI (sys=32, mon=32), CursorBaseSize=48 -> 32 * 1.5 = 48
+        assert_eq!(compute_host_physical_cursor_size(32, 32, 32, 32, 48), (48, 48));
+        // PETERBOOK: 168 DPI 175% (sys=48, mon=48), CursorBaseSize=48 -> 48 * 1.5 = 72
+        assert_eq!(compute_host_physical_cursor_size(48, 48, 48, 48, 48), (72, 72));
+        // PETERBOOK default CursorBaseSize=32 -> 48
+        assert_eq!(compute_host_physical_cursor_size(48, 48, 48, 48, 32), (48, 48));
+        // Secondary 200% monitor (mon=64) when primary is 100% (sys=32), CursorBaseSize=32 -> 64
+        assert_eq!(compute_host_physical_cursor_size(32, 32, 32, 64, 32), (64, 64));
+        // Custom pre-scaled cursor (raw 64x64 != sys 32) keeps its literal pixels
+        assert_eq!(compute_host_physical_cursor_size(64, 64, 32, 32, 48), (64, 64));
+    }
+
+    #[test]
+    fn scale_image_preserves_validity_hotspot_and_alpha() {
+        let mut color = vec![0u8; 32 * 32 * 4];
+        for y in 0..32 {
+            for x in 0..32 {
+                let i = (y * 32 + x) * 4;
+                if x < 16 && y < 16 {
+                    color[i..i + 4].copy_from_slice(&[200, 150, 255, 255]);
+                }
+            }
+        }
+        let img = CursorImage {
+            width: 32,
+            height: 32,
+            hot_x: 8,
+            hot_y: 8,
+            disp_w: 48,
+            disp_h: 48,
+            color,
+            mask: vec![0; CursorImage::stride(32) * 32],
+        };
+        let scaled = scale_image(&img, 72, 72);
+        assert!(scaled.valid());
+        assert_eq!((scaled.width, scaled.height), (72, 72));
+        assert_eq!((scaled.hot_x, scaled.hot_y), (18, 18));
+        assert_eq!(scaled.color[3], 255);
+        assert_eq!(scaled.color[(71 * 72 + 71) * 4 + 3], 0);
+
+        let m = mono(32, 32);
+        let sm = scale_image(&m, 48, 48);
+        assert!(sm.valid());
+        assert_eq!((sm.width, sm.height), (48, 48));
+        assert_eq!((sm.hot_x, sm.hot_y), (2, 3));
     }
 }

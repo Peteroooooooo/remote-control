@@ -6,7 +6,7 @@ exclude = ["vendor/iroh-relay", "vendor/iroh", "vendor/netdev"]
 [workspace.package]
 edition = "2024"
 license = "AGPL-3.0-only"
-version = "0.5.0"
+version = "0.5.7"
 publish = false
 
 [profile.release]
@@ -31,15 +31,58 @@ opt-level = 3
 [profile.release.package.rc-ident]
 opt-level = 3
 
+# Third-party crates on the per-packet / per-frame path: QUIC and socket, relay framing, FEC, Opus.
+[profile.release.package.iroh]
+opt-level = 3
+
+[profile.release.package.iroh-relay]
+opt-level = 3
+
+[profile.release.package.noq-proto]
+opt-level = 3
+
+[profile.release.package.reed-solomon-simd]
+opt-level = 3
+
+[profile.release.package.rusty-opus]
+opt-level = 3
+
 # Size-optimized profile for Android `librc_android.so` (leaves Windows release untouched).
 # Keep default `panic = "unwind"` because transitive Android TLS crates use `catch_unwind`
 # around `ndk_context::android_context()`.
 [profile.android-dist]
 inherits = "release"
-opt-level = "s"
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
+
+[profile.android-dist.package."*"]
+opt-level = "z"
+
+[profile.android-dist.package.rc-android]
+opt-level = 3
+
+[profile.android-dist.package.rc-stream]
+opt-level = 3
+
+[profile.android-dist.package.rc-proto]
+opt-level = 3
+
+[profile.android-dist.package.iroh]
+opt-level = 3
+
+[profile.android-dist.package.iroh-relay]
+opt-level = 3
+
+[profile.android-dist.package.noq-proto]
+opt-level = 3
+
+[profile.android-dist.package.reed-solomon-simd]
+opt-level = 3
+
+[profile.android-dist.package.rusty-opus]
+opt-level = 3
 
 # iOS static library `librc_ios.a` (apps/rc-ios). Xcode links and strips the app, so symbols
 # stay in the archive (`strip` on a static library would remove what the linker needs).

@@ -5,14 +5,14 @@
 //!   Indexes `0..data` are data shards, `data..data + parity` are parity shards.
 //!   A shard sent again on request has type `T_SHARD_RESENT`, otherwise the same.
 //! - Ack (receiver -> sender): type, frame, flags (bit 0: parity was needed,
-//!   bit 1: shards sent again were needed), and an optional 4-byte `prev_mask`
-//!   bitmap of recent prior frames already assembled. Sent as soon as a frame
-//!   can be decoded.
+//!   bit 1: shards sent again were needed), and a 4-byte `prev_mask` bitmap
+//!   of recent prior frames already assembled. Sent as soon as a frame can be
+//!   decoded.
 //! - Resend request (receiver -> sender): type, frame, then the shard indexes
 //!   wanted, 2 bytes each; none means all data shards (nothing of the frame came).
 //! - Report (receiver -> sender, every 100 ms): shard and frame counts for frames
-//!   the receiver has finished with since the last report, and optionally the
-//!   longest run of consecutive shards missing from any one of them.
+//!   the receiver has finished with since the last report, and the longest run
+//!   of consecutive shards missing from any one of them.
 //! - Probe (sender -> receiver): type, probe number, then padding (see `probe`).
 //! - Probe result (receiver -> sender): type, probe number, bytes received
 //!   after the probe's first datagram up to its last one, and the time between
@@ -37,10 +37,8 @@ pub const PROBE_HDR: usize = 3;
 pub const PROBE_RESULT_LEN: usize = 1 + 2 + 4 + 4;
 
 pub const SHARD_HDR: usize = 1 + 4 + 2 + 2 + 2 + 4;
-pub const ACK_LEN: usize = 6;
-pub const ACK_EXT_LEN: usize = 10;
-pub const REPORT_LEN: usize = 1 + 4 + 4 + 2 + 2 + 2;
-pub const REPORT_EXT_LEN: usize = REPORT_LEN + 1;
+pub const ACK_LEN: usize = 10;
+pub const REPORT_LEN: usize = 1 + 4 + 4 + 2 + 2 + 2 + 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShardHeader {
@@ -100,15 +98,15 @@ pub struct Ack {
     /// The frame needed parity shards to decode.
     pub recovered: bool,
     /// The frame needed shards sent again (its ack says nothing about the
-    /// path's delay). An older receiver never says so.
+    /// path's delay).
     pub resent: bool,
     /// Bit `i` (`0..32`) is 1 if `frame.wrapping_sub(i + 1)` has already been assembled.
     pub prev_mask: u32,
 }
 
 impl Ack {
-    pub fn encode(&self) -> [u8; ACK_EXT_LEN] {
-        let mut out = [0u8; ACK_EXT_LEN];
+    pub fn encode(&self) -> [u8; ACK_LEN] {
+        let mut out = [0u8; ACK_LEN];
         out[0] = T_ACK;
         out[1..5].copy_from_slice(&self.frame.to_be_bytes());
         out[5] = self.recovered as u8 | (self.resent as u8) << 1;
@@ -120,16 +118,11 @@ impl Ack {
         if b.len() < ACK_LEN || b[0] != T_ACK {
             return None;
         }
-        let prev_mask = if b.len() >= ACK_EXT_LEN {
-            u32::from_be_bytes(b[6..10].try_into().unwrap())
-        } else {
-            0
-        };
         Some(Ack {
             frame: u32::from_be_bytes(b[1..5].try_into().ok()?),
             recovered: b[5] & 1 != 0,
             resent: b[5] & 2 != 0,
-            prev_mask,
+            prev_mask: u32::from_be_bytes(b[6..10].try_into().ok()?),
         })
     }
 }
@@ -174,14 +167,13 @@ pub struct Report {
     pub frames_recovered: u16,
     /// Frames that never had enough shards.
     pub frames_failed: u16,
-    /// Longest run of consecutive shards missing from one frame (0 from an
-    /// older receiver).
+    /// Longest run of consecutive shards missing from one frame.
     pub max_run: u8,
 }
 
 impl Report {
     pub fn encode(&self) -> Vec<u8> {
-        let mut v = Vec::with_capacity(REPORT_EXT_LEN);
+        let mut v = Vec::with_capacity(REPORT_LEN);
         v.push(T_REPORT);
         v.extend_from_slice(&self.shards_expected.to_be_bytes());
         v.extend_from_slice(&self.shards_received.to_be_bytes());
@@ -202,7 +194,7 @@ impl Report {
             frames_ok: u16::from_be_bytes(b[9..11].try_into().ok()?),
             frames_recovered: u16::from_be_bytes(b[11..13].try_into().ok()?),
             frames_failed: u16::from_be_bytes(b[13..15].try_into().ok()?),
-            max_run: b.get(REPORT_LEN).copied().unwrap_or(0),
+            max_run: b[15],
         })
     }
 
@@ -293,7 +285,6 @@ mod tests {
 
         let r = Report { shards_expected: 100, shards_received: 90, frames_ok: 2, frames_recovered: 1, frames_failed: 0, max_run: 4 };
         assert_eq!(Report::parse(&r.encode()), Some(r));
-        assert_eq!(Report::parse(&r.encode()[..REPORT_LEN]), Some(Report { max_run: 0, ..r }), "an older receiver");
         assert!((r.shard_loss() - 0.1).abs() < 1e-9);
     }
 
@@ -313,27 +304,16 @@ mod tests {
     }
 
     #[test]
-    fn ack_parses_legacy_and_extended_formats() {
-        let mut legacy = [0u8; ACK_LEN];
-        legacy[0] = T_ACK;
-        legacy[1..5].copy_from_slice(&42u32.to_be_bytes());
-        legacy[5] = 1;
-        assert_eq!(Ack::parse(&legacy), Some(Ack { frame: 42, recovered: true, resent: false, prev_mask: 0 }));
-
-        // Packets between ACK_LEN and ACK_EXT_LEN ignore partial trailing bytes.
-        let mut mid = [0u8; ACK_LEN + 2];
-        mid[..ACK_LEN].copy_from_slice(&legacy);
-        mid[5] = 0;
-        assert_eq!(Ack::parse(&mid), Some(Ack { frame: 42, recovered: false, resent: false, prev_mask: 0 }));
-
-        let ext = Ack { frame: 42, recovered: true, resent: false, prev_mask: 0b1010_0101 };
-        let encoded = ext.encode();
-        assert_eq!(encoded.len(), ACK_EXT_LEN);
-        assert_eq!(Ack::parse(&encoded), Some(ext));
-
-        assert!(Ack::parse(&legacy[..ACK_LEN - 1]).is_none());
-        let mut wrong = legacy;
+    fn acks_and_reports_need_their_full_length() {
+        let a = Ack { frame: 42, recovered: true, resent: false, prev_mask: 0b1010_0101 }.encode();
+        assert_eq!(a.len(), ACK_LEN);
+        assert!(Ack::parse(&a[..ACK_LEN - 1]).is_none());
+        let mut wrong = a;
         wrong[0] = T_REPORT;
         assert!(Ack::parse(&wrong).is_none());
+
+        let r = Report { shards_expected: 10, ..Default::default() }.encode();
+        assert_eq!(r.len(), REPORT_LEN);
+        assert!(Report::parse(&r[..REPORT_LEN - 1]).is_none());
     }
 }

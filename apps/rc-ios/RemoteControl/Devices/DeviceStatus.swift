@@ -33,7 +33,10 @@ struct DeviceStatus {
     /// We asked the computer to remember us and wait for its answer.
     var askOut: Bool { device.ask == "out" }
     var isChecking: Bool { device.status == "checking" }
+    var isUnreachable: Bool { device.status == "unreachable" }
     var isRefused: Bool { device.status == "refused" }
+    /// Online via public relay while waiting for a direct path to form.
+    var isTryingDirect: Bool { device.isOnline && device.path == "public" }
 
     /// Listed under "可用电脑" (otherwise under "离线").
     var isAvailable: Bool { device.isOnline || isChecking || askIn }
@@ -42,17 +45,20 @@ struct DeviceStatus {
     var isConnectable: Bool { device.isOnline || isChecking }
 
     /// The status line carries a warning and is drawn in orange.
-    var warnText: Bool { askIn || (isRefused && !device.error.isEmpty) }
+    var warnText: Bool { askIn || isUnreachable || (isRefused && !device.error.isEmpty) }
+
+    /// Status dot pulses while checking, waiting for approval, or upgrading from public relay.
+    var isBreathing: Bool { isChecking || askIn || isTryingDirect }
 
     var tone: Tone {
-        if askIn || isChecking || isRefused { return .attention }
+        if askIn || isChecking || isUnreachable || isRefused || isTryingDirect { return .attention }
         return device.isOnline ? .online : .offline
     }
 
     var tapAction: TapAction {
         if askIn { return .agree }
         if isConnectable { return .connect }
-        if isRefused { return .retry }
+        if isRefused || isUnreachable { return .retry }
         return .nothing
     }
 
@@ -73,10 +79,13 @@ struct DeviceStatus {
     var subtitle: String {
         if askIn { return "想记住这台设备 · 同意后可随时连接" }
         if askOut { return "已发送记住请求 · 等待电脑端同意" }
+        if isTryingDirect { return "正在尝试直连" }
         if device.isOnline { return "在线" }
         switch device.status {
         case "checking":
             return "检测连接中…"
+        case "unreachable":
+            return "无法连接（点此重试）"
         case "refused":
             let reason = device.error.isEmpty ? "对方拒绝连接" : device.error
             return "\(reason)（点此重试）"
@@ -104,9 +113,9 @@ struct DeviceStatus {
 
     // MARK: - Chips
 
-    /// Connection path chip, shown while the computer is online.
+    /// Connection path chip, shown online when the subtitle does not already describe the path.
     var pathChip: Chip? {
-        guard device.isOnline else { return nil }
+        guard device.isOnline && (!isTryingDirect || askIn || askOut) else { return nil }
         let label = device.pathLabel
         guard !label.isEmpty else { return nil }
         return Chip(text: label, systemImage: pathSymbol)

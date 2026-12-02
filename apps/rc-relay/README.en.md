@@ -27,7 +27,7 @@ volumes:
   rc-relay:
 ```
 
-1. Open `7843/TCP` (relay & control) and `7842/UDP` (hole-punch assist).
+1. Open `7843/TCP` + `7843/UDP` (relay & control; UDP data acceleration with seamless TCP fallback) and `7842/UDP` (hole-punch assist).
 2. Copy the relay code from `docker logs rc-relay` or `docker exec -it rc-relay ui` and paste it into **Settings → Private Relays** on each client.
 
 Persistent state (relay codes, members, self-signed certificate) is stored in `/var/lib/rc-relay`.
@@ -38,7 +38,7 @@ Persistent state (relay codes, members, self-signed certificate) is stored in `/
 
 - **Default (Static Public IPv4 / IPv6)**: Zero config. Automatically detects public IPs, generates a self-signed certificate, and encodes the address and certificate fingerprint into the relay code (re-paste the code if the server IP changes).
 - **Dynamic IP / Custom Domain**: Set environment variable `RC_RELAY_PUBLIC: "relay.example.com"` (use DNS-only gray cloud if on Cloudflare).
-- **Non-`host` Network Mode**: Map `7843:7843/tcp` and `7842:7842/udp`, and set `RC_RELAY_PUBLIC` to your public IP or domain.
+- **Non-`host` Network Mode**: Map `7843:7843/tcp`, `7843:7843/udp`, and `7842:7842/udp`, and set `RC_RELAY_PUBLIC` to your public IP or domain.
 - **Custom TLS Certificate**: Mount `/etc/rc-relay/config.toml` (see [deploy/config.example.toml](deploy/config.example.toml)) and your certificate directory (container runs as `uid 10001` by default and needs read access to the private key):
 
   ```toml

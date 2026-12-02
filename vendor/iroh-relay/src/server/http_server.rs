@@ -368,6 +368,7 @@ pub(super) struct ServerBuilder {
     access: Arc<dyn DynAccessControl>,
     metrics: Option<Arc<Metrics>>,
     establish_timeout: Duration,
+    enable_udp_relay: bool,
 }
 
 impl ServerBuilder {
@@ -383,7 +384,14 @@ impl ServerBuilder {
             access: Arc::new(AllowAll),
             metrics: None,
             establish_timeout: ESTABLISH_TIMEOUT,
+            enable_udp_relay: false,
         }
+    }
+
+    /// Enables or disables the UDP relay data channel on the same port.
+    pub(super) fn enable_udp_relay(mut self, enabled: bool) -> Self {
+        self.enable_udp_relay = enabled;
+        self
     }
 
     /// Sets the metrics collector.
@@ -480,10 +488,35 @@ impl ServerBuilder {
         let http_str = tls_config.as_ref().map_or("HTTP/WS", |_| "HTTPS/WSS");
         info!("[{http_str}] relay: serving on {addr}");
 
+        let udp_task = if self.enable_udp_relay {
+            match crate::udp_relay::hub::UdpRelayHub::bind(addr) {
+                Ok(hub) => {
+                    service.0.clients.set_udp_hub(hub.clone());
+                    let handle = hub.spawn_recv_loop(
+                        service.0.clients.clone(),
+                        service.0.access.clone(),
+                        service.0.key_cache.clone(),
+                        service.0.metrics.clone(),
+                        cancel_token.clone(),
+                    );
+                    Some(AbortOnDropHandle::new(handle))
+                }
+                Err(err) => {
+                    warn!(
+                        "failed to bind UDP relay on {addr}: {err}; continuing with TCP-only relay"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         let cancel = cancel_token.clone();
         let loop_service = service.clone();
         let task = tokio::task::spawn(
             async move {
+                let _udp_task = udp_task;
                 let service = loop_service;
                 // create a join set to track all our connection tasks
                 let mut set = tokio::task::JoinSet::new();
@@ -635,6 +668,14 @@ impl RelayServiceWithNotify {
                 })
             })?;
 
+        let udp_issued = self
+            .service
+            .0
+            .clients
+            .udp_hub()
+            .map(|hub| hub.issue_token());
+        let udp_token = udp_issued.as_ref().map(|(tok, _)| *tok);
+
         // Setup a future that will eventually receive the upgraded
         // connection and talk a new protocol, and spawn the future
         // into the runtime.
@@ -651,7 +692,7 @@ impl RelayServiceWithNotify {
                         if let Err(err) = this
                             .service
                             .0
-                            .relay_connection_handler(upgraded, parts, protocol_version)
+                            .relay_connection_handler(upgraded, parts, protocol_version, udp_token)
                             .await
                         {
                             warn!("error accepting upgraded connection: {err:#}",);
@@ -671,7 +712,7 @@ impl RelayServiceWithNotify {
 
         // Now return a 101 Response saying we agree to the upgrade to the
         // websocket upgrade protocol
-        Ok(self
+        let mut res = self
             .build_response()
             .status(StatusCode::SWITCHING_PROTOCOLS)
             .header(
@@ -680,7 +721,11 @@ impl RelayServiceWithNotify {
             )
             .header(SEC_WEBSOCKET_ACCEPT, derive_accept_key(&key))
             .header(SEC_WEBSOCKET_PROTOCOL, protocol_version.to_header_value())
-            .header(CONNECTION, "upgrade")
+            .header(CONNECTION, "upgrade");
+        if let Some((_, header_val)) = udp_issued {
+            res = res.header(crate::udp_relay::UDP_RELAY_HEADER, header_val);
+        }
+        Ok(res
             .body(body_full("switching to websocket protocol"))
             .expect("valid body"))
     }
@@ -838,6 +883,7 @@ impl Inner {
         upgraded: Upgraded,
         request_parts: http::request::Parts,
         protocol_version: ProtocolVersion,
+        udp_token: Option<[u8; crate::udp_relay::TOKEN_LEN]>,
     ) -> Result<(), ConnectionHandlerError> {
         debug!("relay_connection upgraded");
         let (io, read_buf) = downcast_upgrade(upgraded)?;
@@ -845,7 +891,8 @@ impl Inner {
             return Err(e!(ConnectionHandlerError::BufferNotEmpty { buf: read_buf }));
         }
 
-        self.accept(io, request_parts, protocol_version).await?;
+        self.accept(io, request_parts, protocol_version, udp_token)
+            .await?;
         Ok(())
     }
 
@@ -864,6 +911,7 @@ impl Inner {
         io: MaybeTlsStream,
         request_parts: http::request::Parts,
         protocol_version: ProtocolVersion,
+        udp_token: Option<[u8; crate::udp_relay::TOKEN_LEN]>,
     ) -> Result<(), AcceptError> {
         trace!("accept: start");
 
@@ -907,6 +955,12 @@ impl Inner {
         client_conn_builder.write_timeout = self.write_timeout;
         client_conn_builder.rate_limited = Some(limited_watcher);
         trace!(endpoint_id = %request.endpoint_id().fmt_short(), "create client");
+
+        // Activate the connection's UDP session token right before registering the client
+        // so that disconnect/unregister is guaranteed to clean it up.
+        if let (Some(token), Some(hub)) = (udp_token, self.clients.udp_hub()) {
+            hub.register_session(token, request.endpoint_id(), request.connection_id());
+        }
 
         // build and register client, starting up read & write loops for the client
         // connection

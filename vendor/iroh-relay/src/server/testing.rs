@@ -58,6 +58,7 @@ pub fn relay_config() -> RelayConfig {
         key_cache_capacity: Some(1024),
         access: Arc::new(AllowAll),
         handlers: Vec::new(),
+        enable_udp_relay: false,
     }
 }
 

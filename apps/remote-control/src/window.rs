@@ -46,7 +46,7 @@ use crate::{
     cursor::{self, CursorImage},
     keys::{self, KeyRouter, Mods, Route},
     log,
-    proto::Msg,
+    proto::{MonitorDesc, Msg, VDRIVER_NOT_INSTALLED},
     theme,
     vp::letterbox,
 };
@@ -161,12 +161,38 @@ thread_local! {
     static SKIP_UP: Cell<u8> = const { Cell::new(0) };
     /// Suppresses WM_CAPTURECHANGED when we call ReleaseCapture ourselves.
     static RELEASING_CAPTURE: Cell<bool> = const { Cell::new(false) };
-    /// Cursors built from the host's images, by id.
-    static BUILT: RefCell<HashMap<u32, HCURSOR>> = RefCell::default();
+    /// Cursors built from the host's images, by id (`(scaled_w, scaled_h, HCURSOR)`).
+    static BUILT: RefCell<HashMap<u32, (u16, u16, HCURSOR)>> = RefCell::default();
 }
 
-/// The host's displays: (streamed one, how many), from its latest list.
-static MONITORS: Mutex<(usize, usize)> = Mutex::new((0, 0));
+/// The host's displays: (streamed index, full list), from its latest list.
+static MONITORS: Mutex<(usize, Vec<MonitorDesc>)> = Mutex::new((0, Vec::new()));
+/// Host virtual display driver status (`VDRIVER_*`, error message).
+static VDRIVER: Mutex<(u8, String)> = Mutex::new((VDRIVER_NOT_INSTALLED, String::new()));
+/// Last virtual display error sent by host (`Msg::VirtualDisplayError`).
+static VDISP_ERR: Mutex<Option<String>> = Mutex::new(None);
+/// True when host has no display (`HINT_NO_DISPLAY`).
+static NO_DISPLAY: AtomicBool = AtomicBool::new(false);
+/// Host-local cursor position in normalized stream coordinates (0..=65535), when not driven by controller.
+static HOST_CURSOR: Mutex<Option<(u16, u16)>> = Mutex::new(None);
+static HOST_CURSOR_DIRTY: AtomicBool = AtomicBool::new(false);
+static CURSOR_WAKE: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+/// Cached BGRA pixels for the currently active remote cursor shape `(shape_id, w, h, dw, dh, hx, hy, bgra)`.
+static CURSOR_BGRA_CACHE: Mutex<Option<(u32, u16, u16, u16, u16, u16, u16, Arc<Vec<u8>>)>> = Mutex::new(None);
+
+pub struct HostCursorOverlay {
+    pub x_norm: u16,
+    pub y_norm: u16,
+    pub shape_id: u32,
+    pub width: u16,
+    pub height: u16,
+    pub disp_w: u16,
+    pub disp_h: u16,
+    pub hot_x: u16,
+    pub hot_y: u16,
+    pub monitor_wh: Option<(u32, u32)>,
+    pub bgra: Arc<Vec<u8>>,
+}
 
 pub fn set_cursor_dump(dir: PathBuf) {
     let _ = CURSOR_DUMP.set(dir);
@@ -177,28 +203,206 @@ pub fn set_resize_wake(cb: Arc<dyn Fn() + Send + Sync>) {
     *RESIZE_WAKE.lock().unwrap() = Some(cb);
 }
 
+/// Registers a callback invoked when the host-local cursor moves.
+pub fn set_cursor_wake(cb: Arc<dyn Fn() + Send + Sync>) {
+    *CURSOR_WAKE.lock().unwrap() = Some(cb);
+}
+
+pub fn set_host_cursor(pos: Option<(u16, u16)>) {
+    let changed = {
+        let mut g = HOST_CURSOR.lock().unwrap();
+        if *g == pos {
+            false
+        } else {
+            *g = pos;
+            true
+        }
+    };
+    if changed {
+        HOST_CURSOR_DIRTY.store(true, Ordering::Relaxed);
+        if let Some(cb) = CURSOR_WAKE.lock().unwrap().clone() {
+            cb();
+        }
+    }
+}
+
+pub fn take_host_cursor_dirty() -> bool {
+    HOST_CURSOR_DIRTY.swap(false, Ordering::Relaxed)
+}
+
+pub fn host_cursor_overlay() -> Option<HostCursorOverlay> {
+    let (x_norm, y_norm) = (*HOST_CURSOR.lock().unwrap())?;
+    let (shown_id, img_opt) = {
+        let c = CURSORS.lock().unwrap();
+        match c.shown {
+            Shown::Hidden => return None,
+            Shown::Local => (0u32, None),
+            Shown::Remote(id) => (id, c.images.get(&id).map(|(img, _)| img.clone())),
+        }
+    };
+    if let Some(img) = img_opt {
+        let monitor_wh = current_monitor_wh();
+        let mut cache = CURSOR_BGRA_CACHE.lock().unwrap();
+        if let Some((cid, w, h, dw, dh, hx, hy, ref px)) = *cache
+            && cid == shown_id
+        {
+            return Some(HostCursorOverlay {
+                x_norm,
+                y_norm,
+                shape_id: cid,
+                width: w,
+                height: h,
+                disp_w: dw,
+                disp_h: dh,
+                hot_x: hx,
+                hot_y: hy,
+                monitor_wh,
+                bgra: px.clone(),
+            });
+        }
+        let (disp_w, disp_h) = img.display_size();
+        let px = Arc::new(cursor::to_bgra(&img));
+        *cache = Some((shown_id, img.width, img.height, disp_w, disp_h, img.hot_x, img.hot_y, px.clone()));
+        return Some(HostCursorOverlay {
+            x_norm,
+            y_norm,
+            shape_id: shown_id,
+            width: img.width,
+            height: img.height,
+            disp_w,
+            disp_h,
+            hot_x: img.hot_x,
+            hot_y: img.hot_y,
+            monitor_wh,
+            bgra: px,
+        });
+    }
+    None
+}
+
+pub fn set_vdriver_status(status: u8, error: String) {
+    *VDRIVER.lock().unwrap() = (status, error);
+    crate::toolbar::refresh();
+}
+
+pub fn vdriver_status() -> (u8, String) {
+    VDRIVER.lock().unwrap().clone()
+}
+
+pub fn set_vdisplay_error(msg: String) {
+    *VDISP_ERR.lock().unwrap() = Some(msg);
+    crate::toolbar::refresh();
+}
+
+pub fn vdisplay_error() -> Option<String> {
+    VDISP_ERR.lock().unwrap().clone()
+}
+
+pub fn clear_vdisplay_error() {
+    *VDISP_ERR.lock().unwrap() = None;
+}
+
+pub fn set_no_display(on: bool) {
+    if NO_DISPLAY.swap(on, Ordering::SeqCst) != on {
+        crate::toolbar::on_no_display_changed(on);
+    }
+}
+
+pub fn no_display() -> bool {
+    NO_DISPLAY.load(Ordering::SeqCst)
+}
+
+pub fn send_ctrl(msg: Msg) {
+    if let Some(s) = STATE.get() {
+        let _ = s.ctrl.send(msg);
+    }
+}
+
+pub fn monitors_list() -> (usize, Vec<MonitorDesc>) {
+    MONITORS.lock().unwrap().clone()
+}
+
+pub fn select_monitor_index(index: usize) {
+    let id_to_save = {
+        let g = MONITORS.lock().unwrap();
+        g.1.get(index).map(|m| m.id.clone())
+    };
+    if let (Some(dev), Some(id)) = (crate::quality::current_device_id(), id_to_save) {
+        crate::quality::save_vdisp_pref(&dev, |p| p.last_display_id = id);
+    }
+    if let Some(s) = STATE.get() {
+        let _ = s.ctrl.send(Msg::SelectMonitor { index: index.min(255) as u8 });
+    }
+}
+
 /// The host sent its display list (any thread, also before the window exists).
-pub fn set_monitors(current: usize, count: usize) {
-    *MONITORS.lock().unwrap() = (current, count);
+pub fn set_monitors(current: usize, list: &[MonitorDesc]) {
+    *MONITORS.lock().unwrap() = (current, list.to_vec());
+    if !list.is_empty() {
+        NO_DISPLAY.store(false, Ordering::SeqCst);
+        if let (Some(dev), Some(m)) = (crate::quality::current_device_id(), list.get(current)) {
+            let id = m.id.clone();
+            crate::quality::save_vdisp_pref(&dev, |p| p.last_display_id = id);
+        }
+    }
     let h = WINDOW.load(Ordering::Relaxed);
     if h != 0 {
         show_title(HWND(h as *mut _));
     }
+    let pic = PICTURE.load(Ordering::Relaxed);
+    if pic != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(pic as *mut _)), WM_APP_CURSOR, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn current_monitor_wh() -> Option<(u32, u32)> {
+    let m = MONITORS.lock().unwrap();
+    m.1.get(m.0).map(|d| (d.width, d.height))
+}
+
+/// Target viewer cursor size in physical pixels so the cursor keeps the exact
+/// proportion it has on the host's physical display inside the letterboxed picture.
+pub fn viewer_cursor_target_size(
+    disp_w: u16,
+    disp_h: u16,
+    stream: (u32, u32),
+    client: (u32, u32),
+    monitor_wh: Option<(u32, u32)>,
+) -> (u16, u16) {
+    let r = letterbox(stream, (client.0.max(1), client.1.max(1)));
+    let pic_w = (r.right - r.left).max(1) as f64;
+    let stream_w = stream.0.max(1) as f64;
+    let stream_h = stream.1.max(1) as f64;
+    let stream_aspect = stream_w / stream_h;
+    let desktop_w = monitor_wh
+        .filter(|&(mw, mh)| mw > 0 && mh > 0)
+        .filter(|&(mw, mh)| {
+            let ma = mw as f64 / mh as f64;
+            (ma - stream_aspect).abs() <= stream_aspect * 0.03
+        })
+        .map_or(stream_w, |(mw, _)| mw as f64);
+    let scale = (pic_w / desktop_w).max(0.01);
+    let tw = ((disp_w.max(1) as f64) * scale).round().clamp(8.0, cursor::MAX_SIDE as f64) as u16;
+    let th = ((disp_h.max(1) as f64) * scale).round().clamp(8.0, cursor::MAX_SIDE as f64) as u16;
+    (tw, th)
 }
 
 /// Asks the host for another display (hotkeys and `--script`). Works in
 /// watch-only mode too: it is not input for the host's desktop.
 pub fn pick_monitor(key: keys::MonitorKey) {
-    let (current, count) = *MONITORS.lock().unwrap();
+    let (current, count) = {
+        let g = MONITORS.lock().unwrap();
+        (g.0, g.1.len())
+    };
     let index = match key {
         keys::MonitorKey::Pick(i) => i as usize,
         keys::MonitorKey::Prev => crate::monitors::cycle(current, count, -1),
         keys::MonitorKey::Next => crate::monitors::cycle(current, count, 1),
     };
     log!("asking for display {} of {count} ({key:?})", index + 1);
-    if let Some(s) = STATE.get() {
-        let _ = s.ctrl.send(Msg::SelectMonitor { index: index.min(255) as u8 });
-    }
+    select_monitor_index(index);
 }
 
 /// The stream changed size (another display, or the host's resolution
@@ -220,10 +424,13 @@ pub fn remote_cursor(m: Msg) {
         let mut c = CURSORS.lock().unwrap();
         match m {
             Msg::CursorShape { id, image } => {
+                let (dw, dh) = image.display_size();
                 log!(
-                    "cursor {id}: {}x{} {}, hotspot ({}, {})",
+                    "cursor {id}: {}x{} (host {}x{}) {}, hotspot ({}, {})",
                     image.width,
                     image.height,
+                    dw,
+                    dh,
                     if image.is_color() { "colour" } else { "monochrome" },
                     image.hot_x,
                     image.hot_y
@@ -337,6 +544,7 @@ fn place_picture(hwnd: HWND) {
         let top = if fullscreen() { 0 } else { caption_px(hwnd) };
         let _ = MoveWindow(pic, 0, top, c.right, (c.bottom - top).max(1), true);
     }
+    refresh_cursor(pic);
 }
 
 fn caption_px(hwnd: HWND) -> i32 {
@@ -369,6 +577,9 @@ pub fn run_loop() {
     unsafe {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if crate::toolbar::wants_keyboard() {
+                let _ = TranslateMessage(&msg);
+            }
             DispatchMessageW(&msg);
         }
     }
@@ -392,7 +603,8 @@ fn show_title(hwnd: HWND) {
 
 /// The host's displays: (streamed one, how many).
 pub fn monitors() -> (usize, usize) {
-    *MONITORS.lock().unwrap()
+    let m = MONITORS.lock().unwrap();
+    (m.0, m.1.len())
 }
 
 /// Keyboard and mouse may go to the host (not watching only).
@@ -598,7 +810,7 @@ fn drain_evicted_built(evicted: &[u32]) -> Vec<HCURSOR> {
     let mut out = Vec::new();
     BUILT.with_borrow_mut(|built| {
         for id in evicted {
-            if let Some(h) = built.remove(id) {
+            if let Some((_, _, h)) = built.remove(id) {
                 out.push(h);
             }
         }
@@ -615,30 +827,47 @@ fn destroy_cursors(list: Vec<HCURSOR>) {
 }
 
 /// The cursor to show over the picture: None for the local arrow, Some(None) for no cursor.
-/// Shown at the size the host shows it, whatever the picture's scale (as RDP and Parsec do).
+/// Scaled strictly to the host's physical screen proportion inside the displayed video frame.
 fn remote_hcursor() -> (Option<Option<HCURSOR>>, Vec<HCURSOR>) {
     let mut c = CURSORS.lock().unwrap();
     let evicted = std::mem::take(&mut c.evicted);
-    let to_destroy = drain_evicted_built(&evicted);
+    let mut to_destroy = drain_evicted_built(&evicted);
     let id = match c.shown {
         Shown::Local => return (None, to_destroy),
         Shown::Hidden => return (Some(None), to_destroy),
         Shown::Remote(id) => id,
     };
-    let res = BUILT.with_borrow_mut(|built| {
-        if let Some(h) = built.get(&id) {
-            return Some(Some(*h));
+    let stream = STATE.get().map(|s| *s.stream.lock().unwrap()).unwrap_or((1, 1));
+    let mut pic_rect = RECT::default();
+    let pic = picture();
+    if !pic.is_invalid() {
+        unsafe {
+            let _ = GetClientRect(pic, &mut pic_rect);
         }
+    }
+    let client = (pic_rect.right.max(1) as u32, pic_rect.bottom.max(1) as u32);
+    let mon_wh = current_monitor_wh();
+    let res = BUILT.with_borrow_mut(|built| {
         let (img, _) = c.images.get(&id)?;
-        match cursor::build(img) {
+        let (disp_w, disp_h) = img.display_size();
+        let (tw, th) = viewer_cursor_target_size(disp_w, disp_h, stream, client, mon_wh);
+        if let Some(&(cw, ch, h)) = built.get(&id)
+            && (cw, ch) == (tw, th)
+        {
+            return Some(Some(h));
+        }
+        match cursor::build_scaled(img, tw, th) {
             Ok(h) => {
                 if let Some(dir) = CURSOR_DUMP.get() {
-                    match cursor::dump(h, img, &dir.join(format!("cursor-{id}.png"))) {
-                        Ok(()) => log!("cursor {id} built at {}x{}, saved", img.width, img.height),
+                    let scaled = cursor::scale_image(img, tw, th);
+                    match cursor::dump(h, &scaled, &dir.join(format!("cursor-{id}.png"))) {
+                        Ok(()) => log!("cursor {id} built at {}x{}, saved", scaled.width, scaled.height),
                         Err(e) => log!("cursor {id}: dump failed: {e:#}"),
                     }
                 }
-                built.insert(id, h);
+                if let Some((_, _, old)) = built.insert(id, (tw, th, h)) {
+                    to_destroy.push(old);
+                }
                 Some(Some(h))
             }
             Err(e) => {
@@ -665,7 +894,7 @@ fn set_cursor(lparam: LPARAM) -> bool {
     // Inactive or released input means the pointer is the local one again; watching
     // only (no input) still shows the host's cursor.
     let local = STATE.get().is_some_and(|s| s.input) && !active();
-    if (lparam.0 & 0xffff) as u32 != HTCLIENT || local {
+    if (lparam.0 & 0xffff) as u32 != HTCLIENT || local || crate::toolbar::has_modal_popup() {
         return false;
     }
     let (res, to_destroy) = remote_hcursor();
@@ -694,6 +923,9 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
 /// True to keep the event from the local system.
 fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
     let hwnd = hwnd();
+    if crate::toolbar::wants_keyboard() {
+        return false;
+    }
     let test = STATE.get().is_some_and(|s| s.hook_test) && kb.dwExtraInfo == HOOK_TEST_MARK;
     // Injected events include a host on this same computer replaying our own
     // keys; sending them again would loop.
@@ -762,6 +994,7 @@ fn mouse_move(hwnd: HWND, lparam: LPARAM) {
         }
         *last = (x, y);
     }
+    set_host_cursor(None);
     send(Msg::MouseMove { x, y });
 }
 
@@ -860,6 +1093,12 @@ unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         | WM_XBUTTONDOWN | WM_XBUTTONUP => {
             if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
                 crate::toolbar::dismiss();
+                if crate::toolbar::has_modal_popup() {
+                    return LRESULT(0);
+                }
+            }
+            if crate::toolbar::has_modal_popup() {
+                return LRESULT(0);
             }
             button(hwnd, msg, wparam, lparam);
             if matches!(msg, WM_XBUTTONDOWN | WM_XBUTTONUP) {
@@ -867,12 +1106,27 @@ unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             }
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-            if active() {
+            if active() && !crate::toolbar::has_modal_popup() {
                 let delta = ((wparam.0 >> 16) & 0xffff) as u16 as i16;
                 send(Msg::Wheel { delta, horizontal: msg == WM_MOUSEHWHEEL });
             }
         }
+        WM_CHAR => {
+            if crate::toolbar::wants_keyboard() {
+                if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                    crate::toolbar::on_char(ch);
+                }
+                return LRESULT(0);
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
         WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
+            if crate::toolbar::wants_keyboard() {
+                if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
+                    crate::toolbar::on_key(wparam.0 as u32);
+                }
+                return LRESULT(0);
+            }
             if !key(wparam, lparam, matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN)) {
                 return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
             }
@@ -1001,6 +1255,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_NCHITTEST => return hit_test(hwnd, lparam),
         WM_PAINT => crate::toolbar::paint_caption(hwnd),
         WM_ERASEBKGND => return LRESULT(1),
+        WM_CHAR => {
+            if crate::toolbar::wants_keyboard() {
+                if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                    crate::toolbar::on_char(ch);
+                }
+                return LRESULT(0);
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            if crate::toolbar::wants_keyboard() {
+                crate::toolbar::on_key(wparam.0 as u32);
+                return LRESULT(0);
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
         WM_ACTIVATE => {
             if (wparam.0 & 0xffff) as u32 == WA_INACTIVE {
                 deactivate();
@@ -1058,7 +1328,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             WINDOW.store(0, Ordering::Relaxed);
             PICTURE.store(0, Ordering::Relaxed);
             BUILT.with_borrow_mut(|built| {
-                for (_, h) in built.drain() {
+                for (_, (_, _, h)) in built.drain() {
                     unsafe {
                         let _ = DestroyCursor(h);
                     }
@@ -1072,4 +1342,34 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
     LRESULT(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::viewer_cursor_target_size;
+
+    #[test]
+    fn cursor_target_size_matches_host_physical_screen_proportion() {
+        // PETERBOOK (2880x1920, 175% DPI, CursorBaseSize=48 -> disp=72x72)
+        // viewed fullscreen on 2560x1440 monitor -> letterboxed picture is 2160x1440 (0.75x) -> 54x54.
+        assert_eq!(
+            viewer_cursor_target_size(72, 72, (2880, 1920), (2560, 1440), Some((2880, 1920))),
+            (54, 54)
+        );
+        // Same host streamed at 720p (1080x720) in 2560x1440 fullscreen still uses 2880 monitor width -> 54x54.
+        assert_eq!(
+            viewer_cursor_target_size(72, 72, (1080, 720), (2560, 1440), Some((2880, 1920))),
+            (54, 54)
+        );
+        // Local PC (2560x1440, 100% DPI, CursorBaseSize=48 -> disp=48x48) viewed fullscreen on 2560x1440 -> 48x48.
+        assert_eq!(
+            viewer_cursor_target_size(48, 48, (2560, 1440), (2560, 1440), Some((2560, 1440))),
+            (48, 48)
+        );
+        // Windowed 85% (2176x1180 -> letterbox 1770x1180) of 2880x1920 -> 72 * 1770 / 2880 = 44.25 -> 44x44.
+        assert_eq!(
+            viewer_cursor_target_size(72, 72, (2880, 1920), (2176, 1180), Some((2880, 1920))),
+            (44, 44)
+        );
+    }
 }

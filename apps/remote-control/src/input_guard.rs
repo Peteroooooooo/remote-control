@@ -28,15 +28,6 @@ pub enum InputVerdict {
     Drop { release_all: bool },
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct GuardStats {
-    pub accepted: u64,
-    pub dropped: u64,
-    pub releases_triggered: u64,
-    pub baseline_resets: u64,
-    pub max_age_seen_ms: u64,
-}
-
 pub struct InputGuard {
     max_age_ms: u64,
     reset_after_ms: u64,
@@ -52,25 +43,13 @@ pub struct InputGuard {
     late_first_send: Option<u64>,
     late_min_obs: Option<i64>,
     released_in_episode: bool,
-
-    stats: GuardStats,
-}
-
-impl Default for InputGuard {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl InputGuard {
     pub fn new() -> Self {
-        Self::with_config(DEFAULT_MAX_AGE_MS, DEFAULT_RESET_AFTER_MS)
-    }
-
-    pub fn with_config(max_age_ms: u64, reset_after_ms: u64) -> Self {
         Self {
-            max_age_ms,
-            reset_after_ms,
+            max_age_ms: DEFAULT_MAX_AGE_MS,
+            reset_after_ms: DEFAULT_RESET_AFTER_MS,
             last_send_u32: None,
             last_send_u64: 0,
             baseline: None,
@@ -80,31 +59,6 @@ impl InputGuard {
             late_first_send: None,
             late_min_obs: None,
             released_in_episode: false,
-            stats: GuardStats::default(),
-        }
-    }
-
-    #[cfg(test)]
-    pub fn reset(&mut self) {
-        *self = Self::with_config(self.max_age_ms, self.reset_after_ms);
-    }
-
-    #[cfg(test)]
-    pub fn stats(&self) -> &GuardStats {
-        &self.stats
-    }
-
-    /// Convenience helper for protocol messages where older viewers omit the
-    /// sender timestamp (`None`). Always returns `Accept` without mutating
-    /// baseline state when `send_ms` is `None`.
-    #[cfg(test)]
-    pub fn check_opt(&mut self, send_ms: Option<u32>, recv_ms: u64) -> InputVerdict {
-        match send_ms {
-            Some(ts) => self.check(ts, recv_ms),
-            None => {
-                self.stats.accepted += 1;
-                InputVerdict::Accept
-            }
         }
     }
 
@@ -115,7 +69,6 @@ impl InputGuard {
         let Some(mut base_offset) = self.baseline else {
             self.baseline = Some(obs);
             self.last_recv_ms = recv_ms;
-            self.stats.accepted += 1;
             return InputVerdict::Accept;
         };
 
@@ -137,11 +90,9 @@ impl InputGuard {
         self.baseline = Some(base_offset);
 
         let age_ms = obs.saturating_sub(base_offset).max(0) as u64;
-        self.stats.max_age_seen_ms = self.stats.max_age_seen_ms.max(age_ms);
 
         if age_ms <= self.max_age_ms {
             self.clear_late_episode();
-            self.stats.accepted += 1;
             return InputVerdict::Accept;
         }
 
@@ -161,12 +112,10 @@ impl InputGuard {
             let new_base = min_obs;
             self.baseline = Some(new_base);
             self.drift_acc = 0;
-            self.stats.baseline_resets += 1;
 
             let new_age = obs.saturating_sub(new_base).max(0) as u64;
             if new_age <= self.max_age_ms {
                 self.clear_late_episode();
-                self.stats.accepted += 1;
                 return InputVerdict::Accept;
             }
 
@@ -179,10 +128,6 @@ impl InputGuard {
 
         let release_all = !self.released_in_episode;
         self.released_in_episode = true;
-        self.stats.dropped += 1;
-        if release_all {
-            self.stats.releases_triggered += 1;
-        }
         InputVerdict::Drop { release_all }
     }
 
@@ -219,28 +164,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn older_viewer_none_always_accepted_without_mutating_baseline() {
-        let mut guard = InputGuard::new();
-
-        // None before baseline initialization must not initialize baseline.
-        for t in (0..10_000).step_by(500) {
-            assert_eq!(guard.check_opt(None, t), InputVerdict::Accept);
-        }
-        assert!(guard.baseline.is_none());
-        assert_eq!(guard.stats().accepted, 20);
-        assert_eq!(guard.stats().dropped, 0);
-
-        // First timestamped sample establishes baseline cleanly at its own offset.
-        assert_eq!(guard.check_opt(Some(1_000), 50_000), InputVerdict::Accept);
-        assert_eq!(guard.baseline, Some(49_000));
-
-        // None after baseline initialization must not drift or shift baseline.
-        assert_eq!(guard.check_opt(None, 60_000), InputVerdict::Accept);
-        assert_eq!(guard.baseline, Some(49_000));
-        assert_eq!(guard.last_recv_ms, 50_000);
-    }
-
-    #[test]
     fn normal_jitter_never_dropped() {
         let mut guard = InputGuard::new();
         // Unsynchronized clocks: host is +10_000 ms ahead; network jitter varies 50..800 ms.
@@ -250,12 +173,6 @@ mod tests {
             let recv = 10_000 + send as u64 + jitter;
             assert_eq!(guard.check(send, recv), InputVerdict::Accept);
         }
-        assert_eq!(guard.stats().accepted, jitters.len() as u64);
-        assert_eq!(guard.stats().dropped, 0);
-        assert_eq!(guard.stats().releases_triggered, 0);
-        assert_eq!(guard.stats().baseline_resets, 0);
-        // 1050 ms elapsed between i=0 and i=3 drifts baseline upward by 1 ms.
-        assert_eq!(guard.stats().max_age_seen_ms, 749);
     }
 
     #[test]
@@ -282,11 +199,6 @@ mod tests {
         // Fresh input immediately after burst drain is accepted.
         assert_eq!(guard.check(7_050, 7_070), InputVerdict::Accept);
 
-        assert_eq!(guard.stats().dropped, 50);
-        assert_eq!(guard.stats().releases_triggered, 1);
-        assert_eq!(guard.stats().baseline_resets, 0);
-        assert_eq!(guard.stats().accepted, 3);
-
         // A subsequent separate stale episode triggers release_all=true once again.
         assert_eq!(
             guard.check(7_100, 11_000),
@@ -296,7 +208,6 @@ mod tests {
             guard.check(7_120, 11_001),
             InputVerdict::Drop { release_all: false }
         );
-        assert_eq!(guard.stats().releases_triggered, 2);
     }
 
     #[test]
@@ -324,7 +235,7 @@ mod tests {
         // At send=6000, recv=9020 (5000 ms since first late packet at recv=4020),
         // baseline resets to the new route minimum and this input is accepted.
         assert_eq!(guard.check(6_000, 9_020), InputVerdict::Accept);
-        assert_eq!(guard.stats().baseline_resets, 1);
+        assert_eq!(guard.baseline, Some(3_020));
 
         // Subsequent inputs on the new route continue to be accepted.
         for step in 1..=10u32 {
@@ -332,8 +243,6 @@ mod tests {
             let recv = send as u64 + 3_020;
             assert_eq!(guard.check(send, recv), InputVerdict::Accept);
         }
-        assert_eq!(guard.stats().dropped, 25);
-        assert_eq!(guard.stats().releases_triggered, 1);
     }
 
     #[test]
@@ -352,7 +261,6 @@ mod tests {
             guard.check(501, recv + 3_000),
             InputVerdict::Drop { release_all: true }
         );
-        assert_eq!(guard.stats().dropped, 1);
     }
 
     #[test]
@@ -370,10 +278,9 @@ mod tests {
                 "false drop at sec={sec} with +500ppm host skew"
             );
         }
-        assert_eq!(guard.stats().dropped, 0);
 
         // Case 2: Viewer clock runs +500 ppm faster than host.
-        guard.reset();
+        let mut guard = InputGuard::new();
         for sec in 0..=3_600u64 {
             let send = (sec * 1_000 + sec / 2) as u32;
             let recv = 50_000 + sec * 1_000;
@@ -383,6 +290,5 @@ mod tests {
                 "false drop at sec={sec} with +500ppm viewer skew"
             );
         }
-        assert_eq!(guard.stats().dropped, 0);
     }
 }

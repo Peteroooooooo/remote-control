@@ -11,25 +11,27 @@
 //!
 //! An endpoint counts as the device it is, or as the device its device
 //! proof speaks for (`Authorization: Bearer rcd1…`: a session window's own
-//! key). The roster is looked up for every datagram, so removing an owner
-//! or blocking a guest stops its traffic at once.
+//! key). The roster is looked up for every datagram via lock-free `ArcSwap`
+//! snapshots, so packet forwarding never blocks on writers while removing an
+//! owner or blocking a guest takes effect immediately.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    sync::RwLock,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    sync::{Arc, Mutex},
 };
 
+use arc_swap::ArcSwap;
 use iroh_base::EndpointId;
 use iroh_relay::server::{Access, AccessControl, ClientRequest, ConnectionId};
 use rc_ident::proof::{DeviceProof, unix_now};
 use tracing::info;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Roster {
     /// Each owner and the code it joined with.
     owners: HashMap<EndpointId, u32>,
     /// Each owner's guests, as the owner sent them.
-    guests: BTreeMap<EndpointId, HashSet<EndpointId>>,
+    guests: HashMap<EndpointId, HashSet<EndpointId>>,
     /// Guests kicked on the relay (`kicked.txt`), waiting for the owner's
     /// client to sync the drop notice.
     kicked: HashSet<(EndpointId, EndpointId)>,
@@ -37,15 +39,17 @@ struct Roster {
     met: HashMap<(EndpointId, EndpointId), (u64, String)>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Peer {
     conns: Vec<(ConnectionId, Option<EndpointId>)>,
 }
 
 #[derive(Debug)]
 pub struct Policy {
-    roster: RwLock<Roster>,
-    peers: RwLock<HashMap<EndpointId, Peer>>,
+    roster: ArcSwap<Roster>,
+    roster_write: Mutex<()>,
+    peers: ArcSwap<HashMap<EndpointId, Peer>>,
+    peers_write: Mutex<()>,
 }
 
 /// Checks `f(x, y)` across `src` / `dst` and any devices their proofs speak for,
@@ -75,7 +79,26 @@ impl Policy {
             kicked: kicked.into_iter().collect(),
             met: HashMap::new(),
         };
-        Policy { roster: RwLock::new(r), peers: RwLock::default() }
+        Policy {
+            roster: ArcSwap::from_pointee(r),
+            roster_write: Mutex::new(()),
+            peers: ArcSwap::from_pointee(HashMap::new()),
+            peers_write: Mutex::new(()),
+        }
+    }
+
+    fn update_roster(&self, f: impl FnOnce(&mut Roster)) {
+        let _g = self.roster_write.lock().unwrap();
+        let mut next = (**self.roster.load()).clone();
+        f(&mut next);
+        self.roster.store(Arc::new(next));
+    }
+
+    fn update_peers(&self, f: impl FnOnce(&mut HashMap<EndpointId, Peer>)) {
+        let _g = self.peers_write.lock().unwrap();
+        let mut next = (**self.peers.load()).clone();
+        f(&mut next);
+        self.peers.store(Arc::new(next));
     }
 
     pub fn set_roster(
@@ -84,12 +107,16 @@ impl Policy {
         guests: BTreeMap<EndpointId, Vec<EndpointId>>,
         kicked: impl IntoIterator<Item = (EndpointId, EndpointId)>,
     ) {
+        let owners_map: HashMap<EndpointId, u32> = owners.into_iter().collect();
+        let guests_map: HashMap<EndpointId, HashSet<EndpointId>> =
+            guests.into_iter().map(|(o, gs)| (o, gs.into_iter().collect())).collect();
         let kicked_set: HashSet<(EndpointId, EndpointId)> = kicked.into_iter().collect();
-        let mut r = self.roster.write().unwrap();
-        r.met.retain(|k, _| !kicked_set.contains(k));
-        r.owners = owners.into_iter().collect();
-        r.guests = guests.into_iter().map(|(o, gs)| (o, gs.into_iter().collect())).collect();
-        r.kicked = kicked_set;
+        self.update_roster(|r| {
+            r.met.retain(|k, _| !kicked_set.contains(k));
+            r.owners = owners_map;
+            r.guests = guests_map;
+            r.kicked = kicked_set;
+        });
     }
 
     /// A device the owner lists no longer needs the grant from its invite
@@ -97,38 +124,72 @@ impl Policy {
     /// (the owner's lobby closed) stops the forwarding.
     pub fn set_guests(&self, owner: EndpointId, guests: Vec<EndpointId>) {
         let set: HashSet<EndpointId> = guests.into_iter().collect();
-        let mut r = self.roster.write().unwrap();
-        r.met.retain(|(o, d), _| *o != owner || !set.contains(d));
-        if set.is_empty() {
-            r.guests.remove(&owner);
-        } else {
-            r.guests.insert(owner, set);
-        }
+        self.update_roster(|r| {
+            r.met.retain(|(o, d), _| *o != owner || !set.contains(d));
+            if set.is_empty() {
+                r.guests.remove(&owner);
+            } else {
+                r.guests.insert(owner, set);
+            }
+        });
+    }
+
+    /// Updates `owner`'s guest list and prunes any reconciled `kicked` entries
+    /// for `owner` not present in `still_kicked` in a single atomic swap.
+    pub fn sync_guests_and_kicks(
+        &self,
+        owner: EndpointId,
+        guests: Vec<EndpointId>,
+        still_kicked: &[EndpointId],
+    ) {
+        let set: HashSet<EndpointId> = guests.into_iter().collect();
+        let keep_kicked: HashSet<EndpointId> = still_kicked.iter().copied().collect();
+        self.update_roster(|r| {
+            r.met.retain(|(o, d), _| *o != owner || !set.contains(d));
+            if set.is_empty() {
+                r.guests.remove(&owner);
+            } else {
+                r.guests.insert(owner, set);
+            }
+            r.kicked.retain(|(o, g)| *o != owner || keep_kicked.contains(g));
+        });
     }
 
     /// `device` brought one of `owner`'s invites: the two may reach each
     /// other until `until` (Unix seconds).
     pub fn admit(&self, owner: EndpointId, device: EndpointId, name: &str, until: u64) {
         let now = unix_now();
-        let mut r = self.roster.write().unwrap();
-        r.met.retain(|_, (t, _)| *t > now);
-        r.met.insert((owner, device), (until, name.to_string()));
+        let name = name.to_string();
+        self.update_roster(|r| {
+            r.met.retain(|_, (t, _)| *t > now);
+            r.met.insert((owner, device), (until, name));
+        });
     }
 
     /// Whether `device` was admitted to `owner` and still is.
     pub fn admitted(&self, owner: &EndpointId, device: &EndpointId) -> bool {
-        self.roster.read().unwrap().met.get(&(*owner, *device)).is_some_and(|(t, _)| *t > unix_now())
+        self.roster.load().met.get(&(*owner, *device)).is_some_and(|(t, _)| *t > unix_now())
     }
 
     /// Active temporary guests (`(owner, guest, name)`) for `status.txt`.
+    /// Completely lock-free unless expired entries actually need pruning.
     pub fn admitted_list(&self) -> Vec<(EndpointId, EndpointId, String)> {
         let now = unix_now();
-        let mut r = self.roster.write().unwrap();
-        r.met.retain(|_, (t, _)| *t > now);
+        let r = self.roster.load();
+        if r.met.is_empty() {
+            return Vec::new();
+        }
+        let has_expired = r.met.values().any(|(t, _)| *t <= now);
+        let r = if has_expired {
+            self.update_roster(|next| next.met.retain(|_, (t, _)| *t > now));
+            self.roster.load()
+        } else {
+            r
+        };
         let mut v: Vec<_> = r
             .met
             .iter()
-            .filter(|((o, d), _)| r.owners.contains_key(o) && !r.kicked.contains(&(*o, *d)))
+            .filter(|((o, d), (t, _))| *t > now && r.owners.contains_key(o) && !r.kicked.contains(&(*o, *d)))
             .map(|((o, d), (_, n))| (*o, *d, n.clone()))
             .collect();
         v.sort_by_key(|(o, d, _)| (*o, *d));
@@ -136,16 +197,35 @@ impl Policy {
     }
 
     pub fn is_kicked(&self, owner: &EndpointId, guest: &EndpointId) -> bool {
-        self.roster.read().unwrap().kicked.contains(&(*owner, *guest))
+        self.roster.load().kicked.contains(&(*owner, *guest))
+    }
+
+    /// Guests currently kicked under `owner` (lock-free in-memory lookup).
+    pub fn kicks_of(&self, owner: &EndpointId) -> BTreeSet<EndpointId> {
+        self.roster
+            .load()
+            .kicked
+            .iter()
+            .filter(|(o, _)| o == owner)
+            .map(|(_, g)| *g)
+            .collect()
+    }
+
+    pub fn is_owner(&self, id: &EndpointId) -> bool {
+        self.roster.load().owners.contains_key(id)
+    }
+
+    pub fn owner_count(&self) -> usize {
+        self.roster.load().owners.len()
     }
 
     pub fn owners(&self) -> HashSet<EndpointId> {
-        self.roster.read().unwrap().owners.keys().copied().collect()
+        self.roster.load().owners.keys().copied().collect()
     }
 
     /// The devices connected now (by key, and by what their proofs speak for).
     pub fn online(&self) -> HashSet<EndpointId> {
-        let peers = self.peers.read().unwrap();
+        let peers = self.peers.load();
         peers
             .iter()
             .flat_map(|(id, p)| std::iter::once(*id).chain(p.conns.iter().filter_map(|(_, s)| *s)))
@@ -167,7 +247,7 @@ impl AccessControl for Policy {
             },
         };
         let what = {
-            let r = self.roster.read().unwrap();
+            let r = self.roster.load();
             let dev = speaks.unwrap_or(id);
             let kind = if r.owners.contains_key(&id) || r.owners.contains_key(&dev) {
                 "an owner"
@@ -186,24 +266,28 @@ impl AccessControl for Policy {
             }
         };
         info!("{} connected ({}): {what}", id.fmt_short(), req.connection_id());
-        self.peers.write().unwrap().entry(id).or_default().conns.push((req.connection_id(), speaks));
+        let cid = req.connection_id();
+        self.update_peers(|peers| {
+            peers.entry(id).or_default().conns.push((cid, speaks));
+        });
         Access::Allow
     }
 
     fn on_disconnect(&self, id: EndpointId, conn: ConnectionId) {
-        let mut peers = self.peers.write().unwrap();
-        if let Some(p) = peers.get_mut(&id) {
-            p.conns.retain(|(c, _)| *c != conn);
-            if p.conns.is_empty() {
-                peers.remove(&id);
+        self.update_peers(|peers| {
+            if let Some(p) = peers.get_mut(&id) {
+                p.conns.retain(|(c, _)| *c != conn);
+                if p.conns.is_empty() {
+                    peers.remove(&id);
+                }
             }
-        }
+        });
         info!("{} disconnected ({conn})", id.fmt_short());
     }
 
     fn allow_forward(&self, src: EndpointId, dst: EndpointId, _len: usize) -> bool {
-        let r = self.roster.read().unwrap();
-        let peers = self.peers.read().unwrap();
+        let r = self.roster.load();
+        let peers = self.peers.load();
         let src_conns = peers.get(&src).map(|p| p.conns.as_slice()).unwrap_or(&[]);
         let dst_conns = peers.get(&dst).map(|p| p.conns.as_slice()).unwrap_or(&[]);
         if any_device_pair(&src, src_conns, &dst, dst_conns, |x, y| {
@@ -278,6 +362,11 @@ mod tests {
         p.set_roster([(id(1), 1), (id(2), 1)], BTreeMap::from([(id(1), vec![id(3)]), (id(2), vec![id(3)])]), [(id(1), id(3))]);
         assert!(!p.allow_forward(id(3), id(1), 0), "kicked under id(1)");
         assert!(p.allow_forward(id(3), id(2), 0), "still allowed under id(2)");
+        assert_eq!(p.kicks_of(&id(1)), BTreeSet::from([id(3)]));
+        assert!(p.kicks_of(&id(2)).is_empty());
+        // Reconciling kicks clears acknowledged kicks without affecting other owners.
+        p.sync_guests_and_kicks(id(1), vec![], &[]);
+        assert!(p.kicks_of(&id(1)).is_empty());
         // Unkicked: works again.
         p.set_roster([(id(1), 1), (id(2), 1)], BTreeMap::from([(id(1), vec![id(3)])]), []);
         assert!(p.allow_forward(id(3), id(1), 0));
@@ -286,6 +375,9 @@ mod tests {
         assert!(!p.allow_forward(id(3), id(1), 0));
         assert!(!p.allow_forward(id(1), id(2), 0));
         assert_eq!(p.owners(), HashSet::from([id(2)]));
+        assert!(p.is_owner(&id(2)));
+        assert!(!p.is_owner(&id(1)));
+        assert_eq!(p.owner_count(), 1);
     }
 
     #[test]
@@ -307,5 +399,15 @@ mod tests {
         assert!(p.allow_forward(id(5), id(1), 0));
         p.set_roster([], BTreeMap::new(), []);
         assert!(!p.allow_forward(id(5), id(1), 0), "no owner any more, so no grant either");
+    }
+
+    #[test]
+    fn admitted_list_prunes_expired_entries_lazily() {
+        let p = Policy::new([(id(1), 1)], BTreeMap::new(), []);
+        p.admit(id(1), id(5), "expired", 1);
+        p.admit(id(1), id(6), "active", unix_now() + 600);
+        assert_eq!(p.admitted_list(), vec![(id(1), id(6), "active".to_string())]);
+        assert!(!p.admitted(&id(1), &id(5)));
+        assert!(p.admitted(&id(1), &id(6)));
     }
 }

@@ -5,8 +5,8 @@ struct DeviceMenuItems: View {
     let model: AppModel
     let device: DeviceItem
 
-    private var isRefusedOrOffline: Bool {
-        device.status == "refused" || device.status == "offline"
+    private var isRetryableOrOffline: Bool {
+        device.status == "refused" || device.status == "unreachable" || device.status == "offline"
     }
 
     var body: some View {
@@ -21,12 +21,12 @@ struct DeviceMenuItems: View {
                 Label("取消记住请求", systemImage: "xmark")
             }
         }
-        if isRefusedOrOffline {
+        if isRetryableOrOffline {
             Button(action: retry) {
                 Label("重新连接检测", systemImage: "arrow.clockwise")
             }
         }
-        if device.remembered || isRefusedOrOffline {
+        if device.remembered || isRetryableOrOffline {
             Button(role: .destructive, action: forget) {
                 Label(device.remembered ? "忘记并删除这台电脑" : "从列表移除", systemImage: "trash")
             }

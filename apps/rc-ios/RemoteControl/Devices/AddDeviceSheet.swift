@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// Paste a connection code (rc1…) or a self-hosted relay code (rcr1…).
 struct AddDeviceSheet: View {
@@ -42,18 +43,28 @@ struct AddDeviceSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     if model.pasteBusy {
                         ProgressView()
+                            .accessibilityLabel("正在添加")
                     } else {
                         Button("添加", action: add)
                             .disabled(isCodeEmpty)
                     }
                 }
             }
-            .onAppear { model.pasteFeedback = nil }
+            // A late result from a paste made in an earlier sheet must not land here.
+            .onAppear { model.beginPasteSession() }
             // One-parameter onChange: the iOS 17 variants are unavailable on the iOS 16 target.
             .onChange(of: model.pasteFeedback) { feedback in
-                if feedback?.ok == true {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { dismiss() }
-                }
+                guard let feedback else { return }
+                UIAccessibility.post(notification: .announcement, argument: feedback.message)
+            }
+            .task(id: model.pasteFeedback) {
+                guard model.pasteFeedback?.ok == true else { return }
+                // Cancel a pending auto-dismiss if the user adds another code or closes the sheet.
+                do {
+                    try await Task.sleep(nanoseconds: UIAccessibility.isVoiceOverRunning ? 3_000_000_000 : 800_000_000)
+                } catch { return }
+                guard !Task.isCancelled else { return }
+                dismiss()
             }
         }
         .presentationDetents([.medium, .large])

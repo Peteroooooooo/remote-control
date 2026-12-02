@@ -46,10 +46,18 @@ use crate::{
     audio,
     gdi::{self, Canvas, coverage, rect, rgb},
     i18n::{is_en, tr},
-    keys, log,
-    proto::AudioCfg,
+    log,
+    proto::{
+        AudioCfg, MonitorDesc, Msg, VDISP_KIND_AUTO, VDISP_KIND_PERSISTENT, VDRIVER_FAILED, VDRIVER_INSTALLED,
+        VDRIVER_INSTALLING, VDRIVER_NOT_INSTALLED,
+    },
     quality::{self, Res},
-    theme, window,
+    theme,
+    vdisplay::{
+        DEFAULT_HEIGHT, DEFAULT_HZ, DEFAULT_WIDTH, MAX_HZ, MAX_LONG_SIDE, MAX_SHORT_SIDE, MAX_VIRTUAL_DISPLAYS,
+        MIN_HZ, MIN_LONG_SIDE, MIN_SHORT_SIDE,
+    },
+    window,
 };
 
 /// The title bar's height (window units, 96 DPI, as below).
@@ -138,7 +146,6 @@ enum Chip {
     RelayOnly(bool),
     AudioLossless(bool),
     AudioCh(u8),
-    AudioMuteHost(bool),
 }
 
 impl Chip {
@@ -151,7 +158,6 @@ impl Chip {
             Chip::RelayOnly(r) => q.relay_only == r,
             Chip::AudioLossless(l) => a.lossless == l,
             Chip::AudioCh(ch) => a.channels == ch,
-            Chip::AudioMuteHost(m) => a.mute_host == m,
         }
     }
 
@@ -164,9 +170,44 @@ impl Chip {
             Chip::RelayOnly(r) => quality::choose(|c| c.relay_only = r),
             Chip::AudioLossless(l) => audio::config::choose(|c| c.lossless = l),
             Chip::AudioCh(ch) => audio::config::choose(|c| c.channels = ch),
-            Chip::AudioMuteHost(m) => audio::config::choose(|c| c.mute_host = m),
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MonAction {
+    SelectMonitor(usize),
+    CloseVirtual(String),
+    OpenCreate,
+    BackToList,
+    SetPreset(MonPreset),
+    PickRes(u16, u16),
+    PickHz(u16),
+    FocusField(CreateField),
+    CreateSubmit,
+    InstallDriver,
+    DismissErr,
+    OpenNoDisplayCreate,
+    CancelNoDisplayCreate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MonPreset {
+    Follow,
+    Custom,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MonView {
+    List,
+    Create,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CreateField {
+    Width,
+    Height,
+    Hz,
 }
 
 /// Something under the pointer that reacts to it.
@@ -201,7 +242,12 @@ struct Look {
     input: bool,
     released: bool,
     full: bool,
-    monitors: usize,
+    monitor_idx: usize,
+    monitor_list: Vec<MonitorDesc>,
+    vdriver_status: u8,
+    vdriver_error: String,
+    vdisplay_error: Option<String>,
+    no_display: bool,
     audio_enabled: bool,
     audio_mute_host: bool,
 }
@@ -210,6 +256,8 @@ fn look() -> Look {
     let i = INFO.lock().unwrap();
     let badge = if i.badge.is_empty() { tr("正在连接…", "Connecting…").to_string() } else { i.badge.clone() };
     let input = window::input();
+    let (monitor_idx, monitor_list) = window::monitors_list();
+    let (vdriver_status, vdriver_error) = window::vdriver_status();
     Look {
         tone: i.tone,
         badge,
@@ -218,10 +266,21 @@ fn look() -> Look {
         input,
         released: input && !window::captured(),
         full: window::fullscreen(),
-        monitors: window::monitors().1,
+        monitor_idx,
+        monitor_list,
+        vdriver_status,
+        vdriver_error,
+        vdisplay_error: window::vdisplay_error(),
+        no_display: window::no_display(),
         audio_enabled: audio::config::viewer_enabled(),
         audio_mute_host: audio::config::host_muted(),
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SliderId {
+    Viewer,
+    Host,
 }
 
 #[derive(Clone, Copy)]
@@ -247,13 +306,26 @@ struct State {
     menu: bool,
     /// The 声音 menu is open.
     audio_menu: bool,
+    /// The 屏幕 / 虚拟屏 dropdown menu is open.
+    monitor_menu: bool,
+    mon_view: MonView,
+    no_disp_create_open: bool,
+    mon_preset: MonPreset,
+    mon_w_buf: String,
+    mon_h_buf: String,
+    mon_hz_buf: String,
+    mon_field: Option<CreateField>,
+    mon_synced_dev: String,
+    mon_hits: Vec<(MonAction, RECT)>,
+    mon_hover: Option<usize>,
+    mon_pressed: Option<usize>,
     chips: Vec<(Chip, RECT)>,
     chip_hover: Option<Chip>,
     chip_pressed: Option<Chip>,
-    /// The 声音 menu's volume slider in this window's pixels.
-    slider: Option<SliderRects>,
-    slider_hover: bool,
-    slider_drag: bool,
+    /// The 声音 menu's volume sliders in this window's pixels.
+    sliders: Vec<(SliderId, SliderRects)>,
+    slider_hover: Option<SliderId>,
+    slider_drag: Option<SliderId>,
     hover: Option<(Hot, Instant)>,
     pressed: Option<Hot>,
     r_pressed: Option<Hot>,
@@ -306,16 +378,115 @@ pub fn follow() {
 /// The picture was clicked: the numbers and the menu close (session window's thread).
 pub fn dismiss() {
     if with(|s| {
-        let closed = std::mem::take(&mut s.stats) | std::mem::take(&mut s.menu) | std::mem::take(&mut s.audio_menu);
+        let closed = std::mem::take(&mut s.stats)
+            | std::mem::take(&mut s.menu)
+            | std::mem::take(&mut s.audio_menu)
+            | std::mem::take(&mut s.monitor_menu);
         if closed {
-            s.slider = None;
-            s.slider_hover = false;
-            s.slider_drag = false;
+            s.sliders.clear();
+            s.slider_hover = None;
+            s.slider_drag = None;
+            s.mon_view = MonView::List;
+            s.mon_field = None;
+            s.mon_hover = None;
+            s.mon_pressed = None;
         }
         closed
     })
     .unwrap_or(false)
     {
+        changed();
+    }
+}
+
+pub fn on_no_display_changed(on: bool) {
+    if !on {
+        with(|s| {
+            s.no_disp_create_open = false;
+            s.mon_field = None;
+        });
+    }
+    post(WM_APP_UPDATE);
+}
+
+pub fn wants_keyboard() -> bool {
+    with(|s| {
+        ((s.monitor_menu && s.mon_view == MonView::Create)
+            || (window::no_display() && s.no_disp_create_open))
+            && s.mon_preset == MonPreset::Custom
+            && s.mon_field.is_some()
+    })
+    .unwrap_or(false)
+}
+
+pub fn has_modal_popup() -> bool {
+    window::no_display()
+}
+
+pub fn on_char(ch: char) {
+    if !ch.is_ascii_digit() {
+        return;
+    }
+    let updated = with(|s| {
+        let Some(field) = s.mon_field else { return false };
+        let (buf, max_len) = match field {
+            CreateField::Width => (&mut s.mon_w_buf, 4),
+            CreateField::Height => (&mut s.mon_h_buf, 4),
+            CreateField::Hz => (&mut s.mon_hz_buf, 3),
+        };
+        if buf.len() < max_len {
+            buf.push(ch);
+            true
+        } else {
+            false
+        }
+    })
+    .unwrap_or(false);
+    if updated {
+        changed();
+    }
+}
+
+pub fn on_key(vk: u32) {
+    let handled = with(|s| {
+        let Some(field) = s.mon_field else { return false };
+        match vk {
+            0x08 => {
+                // VK_BACK
+                let buf = match field {
+                    CreateField::Width => &mut s.mon_w_buf,
+                    CreateField::Height => &mut s.mon_h_buf,
+                    CreateField::Hz => &mut s.mon_hz_buf,
+                };
+                buf.pop();
+                true
+            }
+            0x09 => {
+                // VK_TAB
+                s.mon_field = Some(match field {
+                    CreateField::Width => CreateField::Height,
+                    CreateField::Height => CreateField::Hz,
+                    CreateField::Hz => CreateField::Width,
+                });
+                true
+            }
+            0x0D => {
+                // VK_RETURN
+                if validate_mon_draft(s).is_none() {
+                    submit_mon_create(s);
+                }
+                true
+            }
+            0x1B => {
+                // VK_ESCAPE
+                s.mon_field = None;
+                true
+            }
+            _ => false,
+        }
+    })
+    .unwrap_or(false);
+    if handled {
         changed();
     }
 }
@@ -367,12 +538,24 @@ fn open(owner: HWND) -> windows::core::Result<()> {
             stats: false,
             menu: false,
             audio_menu: false,
+            monitor_menu: false,
+            mon_view: MonView::List,
+            no_disp_create_open: false,
+            mon_preset: MonPreset::Follow,
+            mon_w_buf: DEFAULT_WIDTH.to_string(),
+            mon_h_buf: DEFAULT_HEIGHT.to_string(),
+            mon_hz_buf: DEFAULT_HZ.to_string(),
+            mon_field: None,
+            mon_synced_dev: String::new(),
+            mon_hits: Vec::new(),
+            mon_hover: None,
+            mon_pressed: None,
             chips: Vec::new(),
             chip_hover: None,
             chip_pressed: None,
-            slider: None,
-            slider_hover: false,
-            slider_drag: false,
+            sliders: Vec::new(),
+            slider_hover: None,
+            slider_drag: None,
             hover: None,
             pressed: None,
             r_pressed: None,
@@ -387,6 +570,9 @@ fn open(owner: HWND) -> windows::core::Result<()> {
         }));
         TOOLBAR.store(hwnd.0 as isize, Ordering::Relaxed);
         SetTimer(Some(hwnd), TIMER_WATCH, 50, None);
+        if window::no_display() {
+            post(WM_APP_UPDATE);
+        }
         Ok(())
     }
 }
@@ -430,10 +616,12 @@ fn tip(part: Part, look: &Look) -> Option<String> {
         Part::Badge | Part::Disconnect => return None,
         Part::Monitor => {
             let (current, count) = window::monitors();
-            if is_en() {
-                format!("Display {}/{count} (Ctrl+Alt+Shift+→)", current + 1)
+            if count == 0 {
+                tr("屏幕：无可用屏幕", "Displays: none available").into()
+            } else if is_en() {
+                format!("Display {}/{count} (click to switch or add virtual)", current + 1)
             } else {
-                format!("显示器 {}/{count}（Ctrl+Alt+Shift+→）", current + 1)
+                format!("屏幕 {}/{count}（点开切换或新建虚拟屏）", current + 1)
             }
         }
         Part::Cad => tr("发送 Ctrl+Alt+Del（Ctrl+Alt+End）", "Send Ctrl+Alt+Del (Ctrl+Alt+End)").into(),
@@ -497,9 +685,7 @@ fn layout(px: &dyn Fn(i32) -> i32, m: &Metrics, h: i32, x0: i32, badge_w: i32, e
     seps.push(x);
     x += px(6);
     let mut icons = Vec::new();
-    if look.monitors > 1 {
-        icons.push(Part::Monitor);
-    }
+    icons.push(Part::Monitor);
     if look.input {
         icons.push(Part::Cad);
     }
@@ -555,6 +741,7 @@ struct Paint<'a> {
     stats: bool,
     menu: bool,
     audio_menu: bool,
+    monitor_menu: bool,
     /// The controls react (the bar is down).
     live: bool,
 }
@@ -585,7 +772,9 @@ fn paint_parts(c: &Canvas, lay: &Layout, dy: i32, h: i32, m: &Metrics, look: &Lo
                 c.text(&r, disconnect_label(), p.font, rgb(DANGER), true);
             }
             _ => {
-                let open = (*part == Part::Quality && p.menu) || (*part == Part::AudioMenu && p.audio_menu);
+                let open = (*part == Part::Quality && p.menu)
+                    || (*part == Part::AudioMenu && p.audio_menu)
+                    || (*part == Part::Monitor && p.monitor_menu);
                 if open && !hot {
                     c.round(&r, px(6), Some(rgb(theme::BUTTON_HOVER)), None);
                 }
@@ -637,9 +826,11 @@ pub fn paint_caption(hwnd: HWND) {
     let controls_left = lay.parts.first().map_or(w - cw * 3 - px(8), |(_, r)| r.left);
     let name_max_w = (controls_left - left - px(12)).max(px(32));
     c.text(&rect(left, 0, left + (name_w + 2).min(name_max_w), h), &name, bold, if active { gdi::TEXT } else { gdi::DIM }, false);
-    let (hover, pressed, stats, menu, audio_menu) =
-        with(|s| (s.hover.map(|h| h.0), s.pressed, s.stats, s.menu, s.audio_menu)).unwrap_or((None, None, false, false, false));
-    let paint = Paint { px: &px, pf: &pf, font: f, hover, pressed, stats, menu, audio_menu, live: true };
+    let (hover, pressed, stats, menu, audio_menu, monitor_menu) = with(|s| {
+        (s.hover.map(|h| h.0), s.pressed, s.stats, s.menu, s.audio_menu, s.monitor_menu)
+    })
+    .unwrap_or((None, None, false, false, false, false));
+    let paint = Paint { px: &px, pf: &pf, font: f, hover, pressed, stats, menu, audio_menu, monitor_menu, live: true };
     paint_parts(&c, &lay, 0, h, &IN_CAPTION, &look, &paint);
 
     let caps = [(Hot::Min, rect(w - cw * 3, 0, w - cw * 2, h)), (Hot::Max, rect(w - cw * 2, 0, w - cw, h)), (Hot::Close, rect(w - cw, 0, w, h))];
@@ -655,7 +846,7 @@ pub fn paint_caption(hwnd: HWND) {
     let need_follow = with(|s| {
         let changed = s.caption != hits;
         s.caption = hits;
-        changed && (s.stats || s.menu || s.audio_menu || s.tip_shown)
+        changed && (s.stats || s.menu || s.audio_menu || s.monitor_menu || s.tip_shown || window::no_display())
     })
     .unwrap_or(false);
     if need_follow {
@@ -877,7 +1068,9 @@ fn measure(px: &dyn Fn(i32) -> i32, m: &Metrics, look: &Look, tip_text: Option<&
 
 fn due_tip(st: &State, look: &Look) -> Option<(Part, String)> {
     match st.hover {
-        Some((Hot::Part(p), since)) if since.elapsed() >= TIP_DELAY && !st.stats && !st.menu && !st.audio_menu => {
+        Some((Hot::Part(p), since))
+            if since.elapsed() >= TIP_DELAY && !st.stats && !st.menu && !st.audio_menu && !st.monitor_menu =>
+        {
             tip(p, look).map(|t| (p, t))
         }
         _ => None,
@@ -899,6 +1092,7 @@ fn paint_panel(c: &Canvas, r: &RECT, px: &dyn Fn(i32) -> i32, f: HFONT, look: &L
 }
 
 struct Slider {
+    id: SliderId,
     hit: RECT,
     track: RECT,
     value: RECT,
@@ -908,7 +1102,7 @@ struct Slider {
 struct Menu {
     size: (i32, i32),
     labels: Vec<(&'static str, RECT)>,
-    slider: Option<Slider>,
+    sliders: Vec<Slider>,
     chips: Vec<(Chip, String, RECT)>,
     line: i32,
     footer: (String, RECT),
@@ -923,12 +1117,7 @@ fn mbps_text(kbps: u32) -> String {
 fn menu_footer() -> String {
     match quality::streaming() {
         None => tr("等对方发来画面…", "Waiting for remote display…").into(),
-        Some((_, None)) => tr(
-            "对方的软件较旧，更新后这些设置才生效",
-            "Remote version is older; update it to apply these settings",
-        )
-        .into(),
-        Some(((w, h), Some(s))) => {
+        Some(((w, h), s)) => {
             if is_en() {
                 format!(
                     "Now {w}×{h} · {} fps · max {} Mbps{}",
@@ -971,7 +1160,7 @@ fn menu_layout(px: &dyn Fn(i32) -> i32) -> Menu {
         ),
     ];
     // Only when both computers can (YUV 4:4:4: HEVC on the graphics cards of both).
-    if matches!(quality::streaming(), Some((_, Some(s))) if s.can444) {
+    if matches!(quality::streaming(), Some((_, s)) if s.can444) {
         rows.push((
             tr("文字", "Text"),
             vec![
@@ -987,13 +1176,14 @@ fn menu_layout(px: &dyn Fn(i32) -> i32) -> Menu {
             vec![(Chip::RelayOnly(false), auto.into()), (Chip::RelayOnly(true), tr("只走中转", "Relay only").into())],
         ));
     }
-    build_menu(px, None, rows, menu_footer())
+    build_menu(px, Vec::new(), rows, menu_footer())
 }
 
 fn audio_menu_footer() -> String {
     let c = audio::config::choice();
+    let host_muted = audio::config::host_muted();
     if !c.enabled {
-        return if c.mute_host {
+        return if host_muted {
             tr("未传回本机 · 对方已静音", "Remote audio off · Host muted").into()
         } else {
             tr("未传回本机", "Remote audio off").into()
@@ -1007,19 +1197,16 @@ fn audio_menu_footer() -> String {
         format!("{:.1} kHz", rate_hz as f32 / 1000.0)
     };
     let q = if c.lossless { tr("无损 PCM", "Lossless PCM") } else { "Opus" };
-    let mute = if c.mute_host { tr(" · 对方已静音", " · Host muted") } else { "" };
+    let mute = if host_muted { tr(" · 对方已静音", " · Host muted") } else { "" };
     format!("{q} · {ch} · {rate_str}{mute}")
 }
 
 fn audio_menu_layout(px: &dyn Fn(i32) -> i32) -> Menu {
+    let sliders = vec![
+        (SliderId::Viewer, tr("传回音量", "Volume")),
+        (SliderId::Host, tr("对方扬声器", "Host speakers")),
+    ];
     let rows = vec![
-        (
-            tr("对方扬声器", "Host speakers"),
-            vec![
-                (Chip::AudioMuteHost(false), tr("正常出声", "Unmuted").into()),
-                (Chip::AudioMuteHost(true), tr("静音", "Muted").into()),
-            ],
-        ),
         (
             tr("音质", "Quality"),
             vec![
@@ -1035,12 +1222,12 @@ fn audio_menu_layout(px: &dyn Fn(i32) -> i32) -> Menu {
             ],
         ),
     ];
-    build_menu(px, Some(tr("传回音量", "Volume")), rows, audio_menu_footer())
+    build_menu(px, sliders, rows, audio_menu_footer())
 }
 
 fn build_menu(
     px: &dyn Fn(i32) -> i32,
-    slider_label: Option<&'static str>,
+    slider_specs: Vec<(SliderId, &'static str)>,
     rows: Vec<(&'static str, Vec<(Chip, String)>)>,
     footer_text: String,
 ) -> Menu {
@@ -1050,7 +1237,7 @@ fn build_menu(
     let max_label_w = rows
         .iter()
         .map(|(l, _)| *l)
-        .chain(slider_label)
+        .chain(slider_specs.iter().map(|(_, l)| *l))
         .map(|l| c.text_width(l, f))
         .max()
         .unwrap_or(0);
@@ -1059,12 +1246,13 @@ fn build_menu(
     let (mut labels, mut chips) = (Vec::new(), Vec::new());
     let mut y = px(8);
     let mut right = 0;
-    let slider_y = slider_label.map(|label| {
+    let mut slider_ys = Vec::with_capacity(slider_specs.len());
+    for (id, label) in slider_specs {
         let sy = y;
         labels.push((label, rect(pad, sy, x0, sy + px(MENU_ROW))));
+        slider_ys.push((id, sy));
         y += px(MENU_ROW);
-        sy
-    });
+    }
     for (label, row) in rows {
         labels.push((label, rect(pad, y, x0, y + px(MENU_ROW))));
         let mut x = x0;
@@ -1084,24 +1272,28 @@ fn build_menu(
     let footer = (footer_text, rect(pad, y, pad + fw + 2, y + px(ROW_H)));
     y += px(ROW_H) + px(8);
     let val_w = c.text_width("100%", f) + px(4);
-    let min_slider_right = if slider_y.is_some() { x0 + px(120) + px(10) + val_w } else { 0 };
+    let min_slider_right = if !slider_ys.is_empty() { x0 + px(120) + px(10) + val_w } else { 0 };
     let content_right = right.max(pad + fw + 2).max(min_slider_right);
-    let slider = slider_y.map(|sy| {
-        let cy = sy + px(MENU_ROW) / 2;
-        let track_l = x0 + px(6);
-        let track_r = (content_right - val_w - px(10)).max(track_l + px(40));
-        let half_h = px(2).max(1);
-        Slider {
-            hit: rect(track_l - px(6), sy + px(3), track_r + px(6), sy + px(MENU_ROW) - px(3)),
-            track: rect(track_l, cy - half_h, track_r, cy + half_h),
-            value: rect(content_right - val_w, sy, content_right + 2, sy + px(MENU_ROW)),
-        }
-    });
+    let sliders = slider_ys
+        .into_iter()
+        .map(|(id, sy)| {
+            let cy = sy + px(MENU_ROW) / 2;
+            let track_l = x0 + px(6);
+            let track_r = (content_right - val_w - px(10)).max(track_l + px(40));
+            let half_h = px(2).max(1);
+            Slider {
+                id,
+                hit: rect(track_l - px(6), sy + px(3), track_r + px(6), sy + px(MENU_ROW) - px(3)),
+                track: rect(track_l, cy - half_h, track_r, cy + half_h),
+                value: rect(content_right - val_w, sy, content_right + 2, sy + px(MENU_ROW)),
+            }
+        })
+        .collect();
     let w = content_right + pad;
-    Menu { size: (w, y), labels, slider, chips, line, footer }
+    Menu { size: (w, y), labels, sliders, chips, line, footer }
 }
 
-/// Paints the menu at `at` (its top left in `c`); returns its chips and optional slider there.
+/// Paints the menu at `at` (its top left in `c`); returns its chips and sliders there.
 fn paint_menu(
     c: &Canvas,
     m: &Menu,
@@ -1109,15 +1301,19 @@ fn paint_menu(
     px: &dyn Fn(i32) -> i32,
     f: HFONT,
     st: &State,
-) -> (Vec<(Chip, RECT)>, Option<SliderRects>) {
+) -> (Vec<(Chip, RECT)>, Vec<(SliderId, SliderRects)>) {
     let (dx, dy) = (at.x, at.y);
     let r = rect(dx, dy, dx + m.size.0, dy + m.size.1);
     c.round(&r, px(10), Some(rgb(FILL)), Some((rgb(EDGE), 1)));
     for (label, lr) in &m.labels {
         c.text(&moved(lr, dx, dy), label, f, gdi::DIM, false);
     }
-    let slider_hit = m.slider.as_ref().map(|s| {
-        let vol = audio::config::display_volume();
+    let mut slider_hits = Vec::with_capacity(m.sliders.len());
+    for s in &m.sliders {
+        let vol = match s.id {
+            SliderId::Viewer => audio::config::display_volume(),
+            SliderId::Host => audio::config::display_host_volume(),
+        };
         let hit = moved(&s.hit, dx, dy);
         let tr = moved(&s.track, dx, dy);
         let vr = moved(&s.value, dx, dy);
@@ -1127,19 +1323,31 @@ fn paint_menu(
         if fill_x > tr.left {
             c.round(&rect(tr.left, tr.top, fill_x, tr.bottom), px(2), Some(rgb(theme::ACCENT)), None);
         }
-        let active = st.slider_drag || st.slider_hover;
+        let dragging = st.slider_drag == Some(s.id);
+        let hovering = st.slider_hover == Some(s.id);
+        let active = dragging || hovering;
         let knob_r = if active { px(7) } else { px(6) };
-        let knob_fill = if st.slider_drag {
+        let host_muted = s.id == SliderId::Host && vol == 0;
+        let knob_fill = if dragging {
             rgb(theme::ACCENT_HOVER)
+        } else if host_muted {
+            rgb(AMBER)
         } else if vol > 0 || active {
             rgb(0xffffff)
         } else {
             gdi::DIM
         };
         c.circle(fill_x, cy, knob_r, Some(knob_fill), Some((rgb(FILL), 1)));
-        c.text(&vr, &format!("{vol}%"), f, if vol > 0 { gdi::TEXT } else { gdi::DIM }, false);
-        SliderRects { hit, track: tr }
-    });
+        let val_col = if host_muted {
+            rgb(AMBER)
+        } else if vol > 0 {
+            gdi::TEXT
+        } else {
+            gdi::DIM
+        };
+        c.text(&vr, &format!("{vol}%"), f, val_col, false);
+        slider_hits.push((s.id, SliderRects { hit, track: tr }));
+    }
     let q_choice = quality::choice();
     let a_choice = audio::config::choice();
     let mut hits = Vec::new();
@@ -1161,7 +1369,1124 @@ fn paint_menu(
     }
     c.fill(&rect(dx + px(14), dy + m.line, dx + m.size.0 - px(14), dy + m.line + 1), rgb(EDGE));
     c.text(&moved(&m.footer.1, dx, dy), &m.footer.0, f, gdi::DIM, false);
-    (hits, slider_hit)
+    (hits, slider_hits)
+}
+
+const VD_BORDER: u32 = 0x404246; // rgba(255,255,255,.09) over RAISED (#2d2f34)
+const VD_SEP: u32 = 0x3a3c40;    // rgba(255,255,255,.06) over RAISED
+const VD_FAINT: u32 = 0x6b6f77;
+const VD_LINK: u32 = 0x8db6f0;
+const VD_RADIO_OFF: u32 = 0x6b6f78;
+const VD_ROW_HOVER: u32 = 0x3d3e43; // rgba(255,255,255,.075) over RAISED
+const VD_CHIP_BG: u32 = 0x3a3b40;   // rgba(255,255,255,.06) over RAISED
+const VD_CHIP_HOVER: u32 = 0x424448; // rgba(255,255,255,.10) over RAISED
+const VD_INPUT_BG: u32 = 0x35373c;   // rgba(255,255,255,.04) over RAISED
+const VD_INPUT_FOCUS_BG: u32 = 0x383a3f; // rgba(255,255,255,.055) over RAISED
+const VD_INPUT_EDGE: u32 = 0x3a3c41; // rgba(255,255,255,.063) over RAISED
+const VD_GHOST_HOVER: u32 = 0x3b3d42; // rgba(255,255,255,.068) over RAISED
+const VD_DANGER_BG: u32 = 0x4a3538;  // rgba(229,83,75,.16) over RAISED
+const VD_DANGER_HOVER: u32 = 0x5d393a; // rgba(229,83,75,.26) over RAISED
+const VD_DANGER_DOWN: u32 = 0x432f32;
+const VD_TAG_HOST_BG: u32 = 0x303d53;
+const VD_TAG_TEMP_BG: u32 = 0x3e3c57;
+const VD_TAG_TEMP_FG: u32 = 0xc3b6ff;
+const VD_TAG_AUTO_BG: u32 = 0x304438;
+const VD_TAG_AUTO_FG: u32 = 0x8fe39c;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MonFont {
+    Regular,
+    Bold,
+    Small,
+    Tiny,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BtnStyle {
+    Row,
+    Chip,
+    Ghost,
+    Primary,
+    Danger,
+}
+
+enum MonElem {
+    Fill { r: RECT, radius: i32, fill: Option<u32>, outline: Option<(u32, i32)> },
+    Radio { cx: i32, cy: i32, r: i32, active: bool },
+    PlusIcon { cx: i32, cy: i32, half: i32, color: u32 },
+    Line { l: i32, r: i32, y: i32 },
+    Text { r: RECT, text: String, color: u32, center: bool, font: MonFont },
+    Button {
+        r: RECT,
+        radius: i32,
+        text: String,
+        action: MonAction,
+        style: BtnStyle,
+        active: bool,
+        disabled: bool,
+        font: MonFont,
+    },
+    Input { r: RECT, text: String, field: CreateField },
+}
+
+struct MonLayout {
+    size: (i32, i32),
+    radius: i32,
+    elems: Vec<MonElem>,
+}
+
+fn sync_mon_pref(st: &mut State) {
+    let Some(dev) = quality::current_device_id() else { return };
+    if st.mon_synced_dev == dev {
+        return;
+    }
+    st.mon_synced_dev = dev.clone();
+    let pref = quality::vdisp_pref(&dev);
+    st.mon_preset = if pref.auto_mode { MonPreset::Follow } else { MonPreset::Custom };
+    st.mon_w_buf = pref.custom_w.to_string();
+    st.mon_h_buf = pref.custom_h.to_string();
+    st.mon_hz_buf = pref.custom_hz.to_string();
+}
+
+fn validate_mon_draft(st: &State) -> Option<String> {
+    if st.mon_preset == MonPreset::Follow {
+        return None;
+    }
+    let w = st.mon_w_buf.trim().parse::<u16>().ok();
+    let h = st.mon_h_buf.trim().parse::<u16>().ok();
+    let hz = st.mon_hz_buf.trim().parse::<u16>().ok();
+    let res_ok = matches!((w, h), (Some(w), Some(h)) if {
+        let (long, short) = if w >= h { (w, h) } else { (h, w) };
+        (MIN_LONG_SIDE..=MAX_LONG_SIDE).contains(&long) && (MIN_SHORT_SIDE..=MAX_SHORT_SIDE).contains(&short)
+    });
+    if !res_ok {
+        return Some(
+            tr(
+                "分辨率范围：1280×720 到 3840×2160（横竖都可以）",
+                "Resolution: 1280×720 to 3840×2160 (landscape or portrait)",
+            )
+            .into(),
+        );
+    }
+    if !matches!(hz, Some(v) if (MIN_HZ..=MAX_HZ).contains(&v)) {
+        return Some(tr("刷新率范围：60 到 240 Hz", "Refresh rate: 60 to 240 Hz").into());
+    }
+    None
+}
+
+fn append_vd_create_panel(
+    c: &Canvas,
+    f_sm: HFONT,
+    f_xs: HFONT,
+    px: &dyn Fn(i32) -> i32,
+    st: &State,
+    w: i32,
+    pad_x: i32,
+    y: &mut i32,
+    cancel_action: MonAction,
+    elems: &mut Vec<MonElem>,
+) {
+    let row_l = pad_x + px(6);
+    let lb_w = px(50);
+    let lb_r = row_l + lb_w;
+    let val_l = lb_r + px(6);
+    let val_r = w - pad_x - px(6);
+    let ch = px(26);
+
+    // Row 1: 规格 (自动 + 分辨率·刷新率 | 自定义)
+    *y += px(4);
+    elems.push(MonElem::Text {
+        r: rect(row_l, *y, lb_r, *y + ch),
+        text: tr("规格", "Spec").into(),
+        color: theme::DIM,
+        center: false,
+        font: MonFont::Small,
+    });
+    let follow = quality::follow_vdisplay_spec();
+    let auto_lbl = tr("自动", "Auto");
+    let auto_spec = format!("{}×{} · {}Hz", follow.width, follow.height, follow.hz);
+    let auto_lbl_w = c.text_width(auto_lbl, f_sm);
+    let auto_spec_w = c.text_width(&auto_spec, f_xs);
+    let auto_w = px(9) + auto_lbl_w + px(5) + auto_spec_w + px(9);
+    let follow_on = st.mon_preset == MonPreset::Follow;
+    elems.push(MonElem::Button {
+        r: rect(val_l, *y, val_l + auto_w, *y + ch),
+        radius: px(6),
+        text: String::new(),
+        action: MonAction::SetPreset(MonPreset::Follow),
+        style: BtnStyle::Chip,
+        active: follow_on,
+        disabled: false,
+        font: MonFont::Small,
+    });
+    elems.push(MonElem::Text {
+        r: rect(val_l + px(9), *y, val_l + px(9) + auto_lbl_w + 2, *y + ch),
+        text: auto_lbl.into(),
+        color: if follow_on { 0xffffff } else { theme::TEXT },
+        center: false,
+        font: MonFont::Small,
+    });
+    elems.push(MonElem::Text {
+        r: rect(val_l + px(9) + auto_lbl_w + px(5), *y, val_l + auto_w - px(6), *y + ch),
+        text: auto_spec,
+        color: if follow_on { 0xc8dcfa } else { 0xb3b5ba },
+        center: false,
+        font: MonFont::Tiny,
+    });
+
+    let cust_lbl = tr("自定义", "Custom");
+    let cust_w = c.text_width(cust_lbl, f_sm) + px(18);
+    let cx = val_l + auto_w + px(4);
+    elems.push(MonElem::Button {
+        r: rect(cx, *y, cx + cust_w, *y + ch),
+        radius: px(6),
+        text: cust_lbl.into(),
+        action: MonAction::SetPreset(MonPreset::Custom),
+        style: BtnStyle::Chip,
+        active: !follow_on,
+        disabled: false,
+        font: MonFont::Small,
+    });
+    *y += ch + px(4);
+
+    if !follow_on {
+        let cur_w = st.mon_w_buf.trim().parse::<u16>().ok();
+        let cur_h = st.mon_h_buf.trim().parse::<u16>().ok();
+        let cur_hz = st.mon_hz_buf.trim().parse::<u16>().ok();
+
+        // Row 2: 分辨率 presets
+        *y += px(4);
+        elems.push(MonElem::Text {
+            r: rect(row_l, *y, lb_r, *y + ch),
+            text: tr("分辨率", "Size").into(),
+            color: theme::DIM,
+            center: false,
+            font: MonFont::Small,
+        });
+        let res_presets: [(u16, u16); 5] = [
+            (1280, 720),
+            (1920, 1080),
+            (2560, 1440),
+            (2560, 1600),
+            (3840, 2160),
+        ];
+        let mut rx = val_l;
+        for (pw, ph) in res_presets {
+            let lbl = format!("{pw}×{ph}");
+            let cw = c.text_width(&lbl, f_sm) + px(18);
+            if rx > val_l && rx + cw > val_r {
+                rx = val_l;
+                *y += ch + px(4);
+            }
+            elems.push(MonElem::Button {
+                r: rect(rx, *y, rx + cw, *y + ch),
+                radius: px(6),
+                text: lbl,
+                action: MonAction::PickRes(pw, ph),
+                style: BtnStyle::Chip,
+                active: cur_w == Some(pw) && cur_h == Some(ph),
+                disabled: false,
+                font: MonFont::Small,
+            });
+            rx += cw + px(4);
+        }
+        *y += ch + px(4);
+
+        // Row 3: [W] × [H]
+        *y += px(4);
+        let nw = px(62);
+        let xw = px(18);
+        elems.push(MonElem::Input {
+            r: rect(val_l, *y, val_l + nw, *y + ch),
+            text: st.mon_w_buf.clone(),
+            field: CreateField::Width,
+        });
+        elems.push(MonElem::Text {
+            r: rect(val_l + nw, *y, val_l + nw + xw, *y + ch),
+            text: "×".into(),
+            color: theme::DIM,
+            center: true,
+            font: MonFont::Small,
+        });
+        elems.push(MonElem::Input {
+            r: rect(val_l + nw + xw, *y, val_l + nw * 2 + xw, *y + ch),
+            text: st.mon_h_buf.clone(),
+            field: CreateField::Height,
+        });
+        *y += ch + px(4);
+
+        // Row 4: 刷新率 presets
+        *y += px(4);
+        elems.push(MonElem::Text {
+            r: rect(row_l, *y, lb_r, *y + ch),
+            text: tr("刷新率", "Refresh").into(),
+            color: theme::DIM,
+            center: false,
+            font: MonFont::Small,
+        });
+        let hz_presets: [u16; 5] = [60, 120, 144, 165, 240];
+        let mut hx = val_l;
+        for hz in hz_presets {
+            let lbl = hz.to_string();
+            let cw = c.text_width(&lbl, f_sm) + px(18);
+            if hx > val_l && hx + cw > val_r {
+                hx = val_l;
+                *y += ch + px(4);
+            }
+            elems.push(MonElem::Button {
+                r: rect(hx, *y, hx + cw, *y + ch),
+                radius: px(6),
+                text: lbl,
+                action: MonAction::PickHz(hz),
+                style: BtnStyle::Chip,
+                active: cur_hz == Some(hz),
+                disabled: false,
+                font: MonFont::Small,
+            });
+            hx += cw + px(4);
+        }
+        *y += ch + px(4);
+
+        // Row 5: [Hz] Hz
+        *y += px(4);
+        elems.push(MonElem::Input {
+            r: rect(val_l, *y, val_l + nw, *y + ch),
+            text: st.mon_hz_buf.clone(),
+            field: CreateField::Hz,
+        });
+        elems.push(MonElem::Text {
+            r: rect(val_l + nw + px(6), *y, val_l + nw + px(28), *y + ch),
+            text: "Hz".into(),
+            color: theme::DIM,
+            center: false,
+            font: MonFont::Small,
+        });
+        *y += ch + px(4);
+
+        // Row 6: live validation error
+        if let Some(err) = validate_mon_draft(st) {
+            elems.push(MonElem::Text {
+                r: rect(val_l, *y, val_r, *y + px(16)),
+                text: err,
+                color: DANGER,
+                center: false,
+                font: MonFont::Tiny,
+            });
+        }
+        *y += px(16);
+    }
+
+    // Bottom button row (.vd-btns)
+    let form_err = validate_mon_draft(st);
+    *y += px(8);
+    let bh = px(28);
+    let cancel_txt = tr("取消", "Cancel");
+    let create_txt = tr("创建", "Create");
+    let cancel_w = c.text_width(cancel_txt, f_sm) + px(22);
+    let create_w = c.text_width(create_txt, f_sm) + px(24);
+    let foot_r = val_r - cancel_w - px(8) - create_w - px(8);
+    elems.push(MonElem::Text {
+        r: rect(row_l, *y, foot_r, *y + bh),
+        text: tr("断开 2 分钟后删除", "Removed 2 min after disconnect").into(),
+        color: theme::DIM,
+        center: false,
+        font: MonFont::Tiny,
+    });
+    elems.push(MonElem::Button {
+        r: rect(val_r - create_w - px(8) - cancel_w, *y, val_r - create_w - px(8), *y + bh),
+        radius: px(6),
+        text: cancel_txt.into(),
+        action: cancel_action,
+        style: BtnStyle::Ghost,
+        active: false,
+        disabled: false,
+        font: MonFont::Small,
+    });
+    elems.push(MonElem::Button {
+        r: rect(val_r - create_w, *y, val_r, *y + bh),
+        radius: px(6),
+        text: create_txt.into(),
+        action: MonAction::CreateSubmit,
+        style: BtnStyle::Primary,
+        active: false,
+        disabled: form_err.is_some(),
+        font: MonFont::Small,
+    });
+    *y += bh + px(2);
+}
+
+fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look) -> MonLayout {
+    let mut c = Canvas::offscreen(1, 1, rgb(theme::RAISED));
+    let f = c.font(px(13), false);
+    let f_sm = c.font(px(12), false);
+    let f_xs = c.font(px(11), false);
+    let pad = px(6);
+    let close_txt = tr("关闭", "Close");
+    let close_w = c.text_width(close_txt, f_xs) + px(16);
+
+    struct RowInfo {
+        idx: usize,
+        name: String,
+        tag: Option<(&'static str, u32, u32)>,
+        spec: String,
+        is_virtual: bool,
+    }
+
+    let mut rows: Vec<RowInfo> = Vec::new();
+    let mut phys_n = 0usize;
+    let mut virt_n = 0usize;
+    let mut need_w = px(370);
+    for (idx, mon) in look.monitor_list.iter().enumerate() {
+        let (name, tag) = if mon.is_virtual {
+            virt_n += 1;
+            let name = if is_en() {
+                format!("Virtual {virt_n}")
+            } else {
+                format!("虚拟屏 {virt_n}")
+            };
+            let tag = match mon.kind {
+                VDISP_KIND_AUTO => (tr("自动", "Auto"), VD_TAG_AUTO_BG, VD_TAG_AUTO_FG),
+                VDISP_KIND_PERSISTENT => (tr("常驻", "Pinned"), VD_TAG_HOST_BG, VD_LINK),
+                _ => (tr("临时", "Temp"), VD_TAG_TEMP_BG, VD_TAG_TEMP_FG),
+            };
+            (name, Some(tag))
+        } else {
+            phys_n += 1;
+            let name = if phys_n == 1 {
+                tr("主屏 1", "Primary 1").into()
+            } else if is_en() {
+                format!("Display {phys_n}")
+            } else {
+                format!("屏幕 {phys_n}")
+            };
+            (name, None)
+        };
+        let spec = format!("{}×{} · {}Hz", mon.width, mon.height, mon.hz);
+        let tag_w = tag.map_or(0, |(t, _, _)| px(6) + c.text_width(t, f_xs) + px(12));
+        let close_need = if mon.is_virtual && look.input { px(10) + close_w } else { 0 };
+        let row_need = pad * 2
+            + px(10)
+            + px(13)
+            + px(10)
+            + c.text_width(&name, f)
+            + tag_w
+            + px(16)
+            + c.text_width(&spec, f_sm)
+            + close_need
+            + px(8);
+        need_w = need_w.max(row_need);
+        rows.push(RowInfo { idx, name, tag, spec, is_virtual: mon.is_virtual });
+    }
+    let w = need_w.min(px(440));
+    let mut elems = Vec::new();
+    let mut y = pad;
+
+    if let Some(err) = &look.vdisplay_error {
+        let bh = px(26);
+        let dismiss_w = px(22);
+        elems.push(MonElem::Fill {
+            r: rect(pad + px(4), y, w - pad - px(4), y + bh),
+            radius: px(6),
+            fill: Some(0x3a2022),
+            outline: Some((RED, 1)),
+        });
+        elems.push(MonElem::Text {
+            r: rect(pad + px(12), y, w - pad - dismiss_w - px(6), y + bh),
+            text: err.clone(),
+            color: DANGER,
+            center: false,
+            font: MonFont::Small,
+        });
+        elems.push(MonElem::Button {
+            r: rect(w - pad - dismiss_w - px(4), y + px(2), w - pad - px(6), y + bh - px(2)),
+            radius: px(4),
+            text: "×".into(),
+            action: MonAction::DismissErr,
+            style: BtnStyle::Danger,
+            active: false,
+            disabled: false,
+            font: MonFont::Small,
+        });
+        y += bh + px(6);
+    }
+
+    let virt_count = look.monitor_list.iter().filter(|m| m.is_virtual).count();
+
+    if st.mon_view == MonView::Create {
+        match look.vdriver_status {
+            VDRIVER_INSTALLED if look.input => {
+                // Header: ‹  新建虚拟屏
+                let mh_h = px(26);
+                let back_w = px(22);
+                elems.push(MonElem::Button {
+                    r: rect(pad + px(6), y + px(2), pad + px(6) + back_w, y + mh_h - px(2)),
+                    radius: px(4),
+                    text: String::new(),
+                    action: MonAction::BackToList,
+                    style: BtnStyle::Row,
+                    active: false,
+                    disabled: false,
+                    font: MonFont::Bold,
+                });
+                elems.push(MonElem::Text {
+                    r: rect(pad + px(6), y + px(1), pad + px(6) + back_w, y + mh_h - px(3)),
+                    text: "‹".into(),
+                    color: theme::TEXT,
+                    center: true,
+                    font: MonFont::Bold,
+                });
+                elems.push(MonElem::Text {
+                    r: rect(pad + px(6) + back_w + px(4), y, w - pad - px(8), y + mh_h),
+                    text: tr("新建虚拟屏", "New virtual display").into(),
+                    color: VD_FAINT,
+                    center: false,
+                    font: MonFont::Small,
+                });
+                y += mh_h + px(2);
+                append_vd_create_panel(&c, f_sm, f_xs, px, st, w, pad, &mut y, MonAction::BackToList, &mut elems);
+            }
+            VDRIVER_INSTALLING => {
+                let mh_h = px(26);
+                elems.push(MonElem::Text {
+                    r: rect(pad + px(8), y, w - pad - px(8), y + mh_h),
+                    text: tr("新建虚拟屏", "New virtual display").into(),
+                    color: VD_FAINT,
+                    center: false,
+                    font: MonFont::Small,
+                });
+                y += mh_h + px(4);
+                elems.push(MonElem::Text {
+                    r: rect(pad + px(10), y, w - pad - px(10), y + px(22)),
+                    text: tr("正在远程安装虚拟屏驱动…", "Installing virtual display driver…").into(),
+                    color: theme::TEXT,
+                    center: false,
+                    font: MonFont::Regular,
+                });
+                y += px(24);
+                elems.push(MonElem::Text {
+                    r: rect(pad + px(10), y, w - pad - px(10), y + px(18)),
+                    text: tr("对方电脑上不会弹窗", "No prompt on remote PC").into(),
+                    color: VD_FAINT,
+                    center: false,
+                    font: MonFont::Tiny,
+                });
+                y += px(24);
+            }
+            _ => {
+                // nodriver or failed
+                let mh_h = px(26);
+                let back_w = px(22);
+                elems.push(MonElem::Button {
+                    r: rect(pad + px(6), y + px(2), pad + px(6) + back_w, y + mh_h - px(2)),
+                    radius: px(4),
+                    text: String::new(),
+                    action: MonAction::BackToList,
+                    style: BtnStyle::Row,
+                    active: false,
+                    disabled: false,
+                    font: MonFont::Bold,
+                });
+                elems.push(MonElem::Text {
+                    r: rect(pad + px(6), y + px(1), pad + px(6) + back_w, y + mh_h - px(3)),
+                    text: "‹".into(),
+                    color: theme::TEXT,
+                    center: true,
+                    font: MonFont::Bold,
+                });
+                elems.push(MonElem::Text {
+                    r: rect(pad + px(6) + back_w + px(4), y, w - pad - px(8), y + mh_h),
+                    text: tr("新建虚拟屏", "New virtual display").into(),
+                    color: VD_FAINT,
+                    center: false,
+                    font: MonFont::Small,
+                });
+                y += mh_h + px(4);
+                let hint = if look.vdriver_status == VDRIVER_FAILED && !look.vdriver_error.is_empty() {
+                    look.vdriver_error.clone()
+                } else if look.vdriver_status == VDRIVER_FAILED {
+                    tr("虚拟屏驱动安装失败", "Virtual display driver install failed").into()
+                } else {
+                    tr("对方未安装虚拟屏驱动", "Virtual display driver not installed").into()
+                };
+                elems.push(MonElem::Text {
+                    r: rect(pad + px(10), y, w - pad - px(10), y + px(22)),
+                    text: hint,
+                    color: if look.vdriver_status == VDRIVER_FAILED { DANGER } else { theme::TEXT },
+                    center: false,
+                    font: MonFont::Regular,
+                });
+                y += px(28);
+                let btxt = if look.vdriver_status == VDRIVER_FAILED {
+                    tr("重试安装", "Retry install")
+                } else {
+                    tr("远程安装", "Install driver")
+                };
+                let bw = c.text_width(btxt, f_sm) + px(24);
+                let bh = px(28);
+                elems.push(MonElem::Text {
+                    r: rect(pad + px(10), y, w - pad - bw - px(16), y + bh),
+                    text: tr("安装后即可新建虚拟屏", "Install to add virtual displays").into(),
+                    color: theme::DIM,
+                    center: false,
+                    font: MonFont::Tiny,
+                });
+                if look.input {
+                    elems.push(MonElem::Button {
+                        r: rect(w - pad - px(6) - bw, y, w - pad - px(6), y + bh),
+                        radius: px(6),
+                        text: btxt.into(),
+                        action: MonAction::InstallDriver,
+                        style: BtnStyle::Primary,
+                        active: false,
+                        disabled: false,
+                        font: MonFont::Small,
+                    });
+                }
+                y += bh + px(4);
+            }
+        }
+        return MonLayout { size: (w, y + pad), radius: px(8), elems };
+    }
+
+    // List view
+    let mh_h = px(26);
+    elems.push(MonElem::Text {
+        r: rect(pad + px(8), y, w - pad - px(8), y + mh_h),
+        text: tr("显示器", "Displays").into(),
+        color: VD_FAINT,
+        center: false,
+        font: MonFont::Small,
+    });
+    y += mh_h;
+
+    if rows.is_empty() {
+        elems.push(MonElem::Text {
+            r: rect(pad + px(10), y, w - pad - px(10), y + px(28)),
+            text: tr("当前没有可用屏幕", "No displays available").into(),
+            color: theme::DIM,
+            center: false,
+            font: MonFont::Regular,
+        });
+        y += px(30);
+    } else {
+        for row in rows {
+            let rh = px(34);
+            let active = row.idx == look.monitor_idx;
+            elems.push(MonElem::Button {
+                r: rect(pad, y, w - pad, y + rh),
+                radius: px(5),
+                text: String::new(),
+                action: MonAction::SelectMonitor(row.idx),
+                style: BtnStyle::Row,
+                active: false,
+                disabled: false,
+                font: MonFont::Regular,
+            });
+            let radio_cx = pad + px(10) + px(6);
+            let radio_cy = y + rh / 2;
+            elems.push(MonElem::Radio { cx: radio_cx, cy: radio_cy, r: px(6), active });
+
+            let name_l = pad + px(10) + px(13) + px(10);
+            let name_w = c.text_width(&row.name, f);
+            elems.push(MonElem::Text {
+                r: rect(name_l, y, name_l + name_w + 2, y + rh),
+                text: row.name,
+                color: theme::TEXT,
+                center: false,
+                font: MonFont::Regular,
+            });
+            if let Some((tag_txt, tag_bg, tag_fg)) = row.tag {
+                let tw = c.text_width(tag_txt, f_xs) + px(12);
+                let th = px(18);
+                let tl = name_l + name_w + px(6);
+                let tt = y + (rh - th) / 2;
+                elems.push(MonElem::Fill {
+                    r: rect(tl, tt, tl + tw, tt + th),
+                    radius: px(4),
+                    fill: Some(tag_bg),
+                    outline: None,
+                });
+                elems.push(MonElem::Text {
+                    r: rect(tl, tt, tl + tw, tt + th),
+                    text: tag_txt.into(),
+                    color: tag_fg,
+                    center: true,
+                    font: MonFont::Tiny,
+                });
+            }
+
+            let right_edge = if row.is_virtual && look.input {
+                let ch = px(22);
+                let cl = w - pad - px(8) - close_w;
+                let ct = y + (rh - ch) / 2;
+                let id = look.monitor_list[row.idx].id.clone();
+                elems.push(MonElem::Button {
+                    r: rect(cl, ct, cl + close_w, ct + ch),
+                    radius: px(6),
+                    text: close_txt.into(),
+                    action: MonAction::CloseVirtual(id),
+                    style: BtnStyle::Danger,
+                    active: false,
+                    disabled: false,
+                    font: MonFont::Tiny,
+                });
+                cl - px(10)
+            } else {
+                w - pad - px(8)
+            };
+            let spec_w = c.text_width(&row.spec, f_sm);
+            elems.push(MonElem::Text {
+                r: rect(right_edge - spec_w - 2, y, right_edge, y + rh),
+                text: row.spec,
+                color: theme::DIM,
+                center: false,
+                font: MonFont::Small,
+            });
+            y += rh;
+        }
+    }
+
+    y += px(4);
+    elems.push(MonElem::Line { l: pad + px(6), r: w - pad - px(6), y });
+    y += px(5);
+
+    // + 新建虚拟屏 row
+    let add_h = px(34);
+    let full = virt_count >= MAX_VIRTUAL_DISPLAYS;
+    let can_add = look.input && !full;
+    let add_txt = tr("新建虚拟屏", "New virtual display");
+    let add_col = if can_add { VD_LINK } else { VD_FAINT };
+    elems.push(MonElem::Button {
+        r: rect(pad, y, w - pad, y + add_h),
+        radius: px(5),
+        text: String::new(),
+        action: MonAction::OpenCreate,
+        style: BtnStyle::Row,
+        active: false,
+        disabled: !can_add,
+        font: MonFont::Regular,
+    });
+    elems.push(MonElem::PlusIcon {
+        cx: pad + px(10) + px(6),
+        cy: y + add_h / 2,
+        half: px(5),
+        color: add_col,
+    });
+    let add_l = pad + px(10) + px(13) + px(10);
+    let aux_txt = if !look.input {
+        Some(tr("仅观看模式", "View-only"))
+    } else if full {
+        Some(tr("最多 4 块虚拟屏", "Max 4 virtual displays"))
+    } else {
+        None
+    };
+    let aux_w = aux_txt.map_or(0, |t| c.text_width(t, f_xs) + px(12));
+    elems.push(MonElem::Text {
+        r: rect(add_l, y, w - pad - px(8) - aux_w, y + add_h),
+        text: add_txt.into(),
+        color: add_col,
+        center: false,
+        font: MonFont::Regular,
+    });
+    if let Some(aux) = aux_txt {
+        let tw = c.text_width(aux, f_xs);
+        elems.push(MonElem::Text {
+            r: rect(w - pad - px(8) - tw - 2, y, w - pad - px(8), y + add_h),
+            text: aux.into(),
+            color: VD_FAINT,
+            center: false,
+            font: MonFont::Tiny,
+        });
+    }
+    y += add_h;
+
+    // Footer shortcut hint (.ft)
+    let ft_txt = tr("Ctrl+Alt+Shift+→ 切到下一块", "Ctrl+Alt+Shift+→ Next display");
+    elems.push(MonElem::Text {
+        r: rect(pad + px(10), y + px(2), w - pad - px(10), y + px(20)),
+        text: ft_txt.into(),
+        color: VD_FAINT,
+        center: false,
+        font: MonFont::Tiny,
+    });
+    y += px(22);
+
+    MonLayout { size: (w, y + pad), radius: px(8), elems }
+}
+
+fn no_display_card_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look) -> MonLayout {
+    let mut c = Canvas::offscreen(1, 1, rgb(theme::RAISED));
+    let f_sm = c.font(px(12), false);
+    let f_xs = c.font(px(11), false);
+    let f_bold = c.font(px(14), true);
+
+    if look.vdriver_status == VDRIVER_INSTALLED && look.input && st.no_disp_create_open {
+        let w = px(430);
+        let pad_x = px(14);
+        let mut elems = Vec::new();
+        let mut y = px(16);
+        elems.push(MonElem::Text {
+            r: rect(pad_x + px(6), y, w - pad_x - px(6), y + px(22)),
+            text: tr("对方没有显示器，新建一块虚拟屏", "Remote PC has no display — create one").into(),
+            color: theme::TEXT,
+            center: false,
+            font: MonFont::Bold,
+        });
+        y += px(28);
+        if let Some(err) = &look.vdisplay_error {
+            elems.push(MonElem::Text {
+                r: rect(pad_x + px(6), y, w - pad_x - px(6), y + px(18)),
+                text: err.clone(),
+                color: DANGER,
+                center: false,
+                font: MonFont::Tiny,
+            });
+            y += px(20);
+        }
+        append_vd_create_panel(
+            &c,
+            f_sm,
+            f_xs,
+            px,
+            st,
+            w,
+            pad_x,
+            &mut y,
+            MonAction::CancelNoDisplayCreate,
+            &mut elems,
+        );
+        return MonLayout { size: (w, y + px(12)), radius: px(10), elems };
+    }
+
+    // Centered hint card (.vd-card.hint)
+    let w = px(340);
+    let pad = px(20);
+    let mut elems = Vec::new();
+    let mut y = pad;
+
+    let (title, sub, btn): (&str, &str, Option<(&str, MonAction)>) = match look.vdriver_status {
+        VDRIVER_INSTALLED if look.input => (
+            tr("对方没有可用显示器", "No display available on remote PC"),
+            tr("新建一块虚拟屏即可远程查看", "Create a virtual display to continue"),
+            Some((tr("新建虚拟屏", "New virtual display"), MonAction::OpenNoDisplayCreate)),
+        ),
+        VDRIVER_NOT_INSTALLED if look.input => (
+            tr("对方没有可用显示器", "No display available on remote PC"),
+            tr("安装虚拟屏驱动后即可远程查看", "Install the virtual display driver to continue"),
+            Some((tr("远程安装", "Install driver"), MonAction::InstallDriver)),
+        ),
+        VDRIVER_FAILED if look.input => (
+            tr("虚拟屏驱动安装失败", "Virtual display driver install failed"),
+            if look.vdriver_error.is_empty() {
+                tr("请重试安装虚拟屏驱动", "Please retry installing the driver")
+            } else {
+                look.vdriver_error.as_str()
+            },
+            Some((tr("重试安装", "Retry install"), MonAction::InstallDriver)),
+        ),
+        VDRIVER_INSTALLING => (
+            tr("正在远程安装虚拟屏驱动…", "Installing virtual display driver…"),
+            tr("对方电脑上不会弹窗", "No prompt on remote PC"),
+            None,
+        ),
+        _ => (
+            tr("对方没有可用显示器", "No display available on remote PC"),
+            tr("仅观看模式下无法创建虚拟屏", "Read-only mode: cannot create a virtual display"),
+            None,
+        ),
+    };
+
+    elems.push(MonElem::Text {
+        r: rect(pad, y, w - pad, y + px(22)),
+        text: title.into(),
+        color: theme::TEXT,
+        center: true,
+        font: MonFont::Bold,
+    });
+    y += px(26);
+    elems.push(MonElem::Text {
+        r: rect(pad, y, w - pad, y + px(18)),
+        text: sub.into(),
+        color: if look.vdriver_status == VDRIVER_FAILED { DANGER } else { theme::DIM },
+        center: true,
+        font: MonFont::Small,
+    });
+    y += px(22);
+
+    if let Some(err) = &look.vdisplay_error {
+        elems.push(MonElem::Text {
+            r: rect(pad, y, w - pad, y + px(18)),
+            text: err.clone(),
+            color: DANGER,
+            center: true,
+            font: MonFont::Tiny,
+        });
+        y += px(20);
+    }
+
+    if let Some((btxt, action)) = btn {
+        y += px(10);
+        let bh = px(32);
+        let is_add = matches!(action, MonAction::OpenNoDisplayCreate);
+        let plus_space = if is_add { px(18) } else { 0 };
+        let bw = (c.text_width(btxt, f_bold) + px(26) + plus_space).min(w - pad * 2);
+        let bl = (w - bw) / 2;
+        elems.push(MonElem::Button {
+            r: rect(bl, y, bl + bw, y + bh),
+            radius: px(6),
+            text: if is_add { String::new() } else { btxt.into() },
+            action,
+            style: BtnStyle::Primary,
+            active: false,
+            disabled: false,
+            font: MonFont::Regular,
+        });
+        if is_add {
+            elems.push(MonElem::PlusIcon {
+                cx: bl + px(16),
+                cy: y + bh / 2,
+                half: px(4),
+                color: 0xffffff,
+            });
+            elems.push(MonElem::Text {
+                r: rect(bl + px(24), y, bl + bw - px(8), y + bh),
+                text: btxt.into(),
+                color: 0xffffff,
+                center: false,
+                font: MonFont::Regular,
+            });
+        }
+        y += bh;
+    }
+
+    MonLayout { size: (w, y + pad), radius: px(10), elems }
+}
+
+fn paint_mon_layout(
+    c: &mut Canvas,
+    m: &MonLayout,
+    at: POINT,
+    px: &dyn Fn(i32) -> i32,
+    f: HFONT,
+    f_sm: HFONT,
+    st: &State,
+    hits_out: &mut Vec<(MonAction, RECT)>,
+) {
+    let f_bold = c.font(px(14), true);
+    let f_xs = c.font(px(11), false);
+    let pick_font = |mf: MonFont| match mf {
+        MonFont::Regular => f,
+        MonFont::Bold => f_bold,
+        MonFont::Small => f_sm,
+        MonFont::Tiny => f_xs,
+    };
+    let (dx, dy) = (at.x, at.y);
+    let r = rect(dx, dy, dx + m.size.0, dy + m.size.1);
+    c.round(&r, m.radius, Some(rgb(theme::RAISED)), Some((rgb(VD_BORDER), 1)));
+    for elem in &m.elems {
+        match elem {
+            MonElem::Fill { r: er, radius, fill, outline } => {
+                c.round(&moved(er, dx, dy), *radius, fill.map(rgb), outline.map(|(col, w)| (rgb(col), w)));
+            }
+            MonElem::Radio { cx, cy, r: cr, active } => {
+                let ring = if *active { theme::ACCENT } else { VD_RADIO_OFF };
+                c.circle(dx + cx, dy + cy, *cr, None, Some((rgb(ring), px(2).max(1))));
+                if *active {
+                    c.circle(dx + cx, dy + cy, px(2).max(2), Some(rgb(theme::ACCENT)), None);
+                }
+            }
+            MonElem::PlusIcon { cx, cy, half, color } => {
+                let (x, y, h) = ((dx + cx) as f32, (dy + cy) as f32, *half as f32);
+                let sw = (px(16) as f32 / 16.0) * 1.6;
+                c.lines(&[(x - h, y), (x + h, y)], sw, rgb(*color));
+                c.lines(&[(x, y - h), (x, y + h)], sw, rgb(*color));
+            }
+            MonElem::Line { l, r: lr, y } => {
+                c.fill(&rect(dx + l, dy + y, dx + lr, dy + y + 1), rgb(VD_SEP));
+            }
+            MonElem::Text { r: tr_, text, color, center, font } => {
+                c.text(&moved(tr_, dx, dy), text, pick_font(*font), rgb(*color), *center);
+            }
+            MonElem::Button { r: br, radius, text, action, style, active, disabled, font } => {
+                let dr = moved(br, dx, dy);
+                let idx = hits_out.len();
+                let hot = !*disabled && st.mon_hover == Some(idx);
+                let down = hot && st.mon_pressed == Some(idx);
+                let (fill, text_col): (Option<u32>, u32) = match style {
+                    BtnStyle::Row => (if hot { Some(VD_ROW_HOVER) } else { None }, theme::TEXT),
+                    BtnStyle::Chip => {
+                        let bg = match (*active, hot, down) {
+                            (true, _, true) => theme::ACCENT_PRESSED,
+                            (true, true, _) => theme::ACCENT_HOVER,
+                            (true, false, _) => theme::ACCENT,
+                            (false, true, _) => VD_CHIP_HOVER,
+                            (false, false, _) => VD_CHIP_BG,
+                        };
+                        (Some(bg), if *active { 0xffffff } else { theme::TEXT })
+                    }
+                    BtnStyle::Ghost => {
+                        let bg = if hot { Some(VD_GHOST_HOVER) } else { None };
+                        let tc = if hot { theme::TEXT } else { theme::DIM };
+                        (bg, tc)
+                    }
+                    BtnStyle::Primary => {
+                        if *disabled {
+                            (Some(mix(theme::RAISED, theme::ACCENT, 0.40)), mix(theme::RAISED, 0xffffff, 0.40))
+                        } else {
+                            let bg = match (hot, down) {
+                                (_, true) => theme::ACCENT_PRESSED,
+                                (true, false) => theme::ACCENT_HOVER,
+                                _ => theme::ACCENT,
+                            };
+                            (Some(bg), 0xffffff)
+                        }
+                    }
+                    BtnStyle::Danger => {
+                        let bg = match (hot, down) {
+                            (_, true) => VD_DANGER_DOWN,
+                            (true, false) => VD_DANGER_HOVER,
+                            _ => VD_DANGER_BG,
+                        };
+                        (Some(bg), DANGER)
+                    }
+                };
+                if fill.is_some() {
+                    c.round(&dr, *radius, fill.map(rgb), None);
+                }
+                if !text.is_empty() {
+                    c.text(&dr, text, pick_font(*font), rgb(text_col), true);
+                }
+                if !*disabled {
+                    hits_out.push((action.clone(), dr));
+                }
+            }
+            MonElem::Input { r: ir, text, field } => {
+                let dr = moved(ir, dx, dy);
+                let focused = st.mon_field == Some(*field);
+                let bg = if focused { VD_INPUT_FOCUS_BG } else { VD_INPUT_BG };
+                let outline = if focused { (theme::ACCENT, 1) } else { (VD_INPUT_EDGE, 1) };
+                if focused {
+                    c.round(
+                        &rect(dr.left - 2, dr.top - 2, dr.right + 2, dr.bottom + 2),
+                        px(8),
+                        None,
+                        Some((rgb(mix(theme::RAISED, theme::ACCENT, 0.25)), 2)),
+                    );
+                }
+                c.round(&dr, px(6), Some(rgb(bg)), Some((rgb(outline.0), outline.1)));
+                let shown = if focused { format!("{text}|") } else { text.clone() };
+                c.text(&dr, &shown, f_sm, rgb(theme::TEXT), true);
+                hits_out.push((MonAction::FocusField(*field), dr));
+            }
+        }
+    }
+}
+
+fn submit_mon_create(st: &mut State) {
+    if validate_mon_draft(st).is_some() {
+        return;
+    }
+    let follow = quality::follow_vdisplay_spec();
+    let follow_controller = st.mon_preset == MonPreset::Follow;
+    let is_no_display = window::no_display();
+    let (w, h, hz) = if follow_controller {
+        (follow.width, follow.height, follow.hz)
+    } else {
+        let Ok(pw) = st.mon_w_buf.trim().parse::<u16>() else { return };
+        let Ok(ph) = st.mon_h_buf.trim().parse::<u16>() else { return };
+        let Ok(phz) = st.mon_hz_buf.trim().parse::<u16>() else { return };
+        (pw & !1, ph & !1, phz)
+    };
+    st.mon_field = None;
+    st.monitor_menu = false;
+    st.mon_view = MonView::List;
+    st.no_disp_create_open = false;
+    if let Some(dev) = quality::current_device_id() {
+        quality::save_vdisp_pref(&dev, |p| {
+            p.auto_mode = follow_controller;
+            if is_no_display {
+                p.has_auto = true;
+            }
+            if !follow_controller {
+                p.custom_w = w;
+                p.custom_h = h;
+                p.custom_hz = hz;
+            }
+        });
+    }
+    window::clear_vdisplay_error();
+    window::send_ctrl(Msg::VirtualDisplayCreate {
+        width: w,
+        height: h,
+        hz,
+        dpi_percent: follow.dpi_percent,
+        auto: is_no_display,
+    });
+}
+
+fn run_mon_action(st: &mut State, action: MonAction) {
+    match action {
+        MonAction::SelectMonitor(idx) => {
+            window::select_monitor_index(idx);
+            st.monitor_menu = false;
+            st.mon_view = MonView::List;
+            st.mon_field = None;
+        }
+        MonAction::CloseVirtual(id) => {
+            window::clear_vdisplay_error();
+            window::send_ctrl(Msg::VirtualDisplayClose { id });
+        }
+        MonAction::OpenCreate => {
+            st.mon_view = MonView::Create;
+            st.mon_field = None;
+            st.mon_hover = None;
+            st.mon_pressed = None;
+        }
+        MonAction::BackToList => {
+            st.mon_view = MonView::List;
+            st.mon_field = None;
+            st.mon_hover = None;
+            st.mon_pressed = None;
+        }
+        MonAction::SetPreset(p) => {
+            st.mon_preset = p;
+            if p == MonPreset::Follow {
+                st.mon_field = None;
+            }
+        }
+        MonAction::PickRes(w, h) => {
+            st.mon_w_buf = w.to_string();
+            st.mon_h_buf = h.to_string();
+        }
+        MonAction::PickHz(hz) => {
+            st.mon_hz_buf = hz.to_string();
+        }
+        MonAction::FocusField(f) => {
+            st.mon_field = Some(f);
+        }
+        MonAction::CreateSubmit => {
+            submit_mon_create(st);
+        }
+        MonAction::InstallDriver => {
+            window::clear_vdisplay_error();
+            window::send_ctrl(Msg::VirtualDisplayDriverInstall);
+        }
+        MonAction::DismissErr => {
+            window::clear_vdisplay_error();
+        }
+        MonAction::OpenNoDisplayCreate => {
+            st.no_disp_create_open = true;
+            st.mon_field = None;
+            st.mon_hover = None;
+            st.mon_pressed = None;
+        }
+        MonAction::CancelNoDisplayCreate => {
+            st.no_disp_create_open = false;
+            st.mon_field = None;
+            st.mon_hover = None;
+            st.mon_pressed = None;
+        }
+    }
 }
 
 fn paint_tip(c: &Canvas, r: &RECT, px: &dyn Fn(i32) -> i32, f: HFONT, text: &str) {
@@ -1191,6 +2516,7 @@ fn owner_geom(owner: HWND) -> (i32, i32, i32, i32) {
 }
 
 fn draw(hwnd: HWND, st: &mut State) {
+    sync_mon_pref(st);
     let look = look();
     if st.stats && look.rows.is_empty() {
         st.stats = false;
@@ -1213,8 +2539,10 @@ fn draw(hwnd: HWND, st: &mut State) {
         let is_collapsed = st.t == 0.0
             && !look.hold
             && !look.released
+            && !look.no_display
             && !st.menu
             && !st.audio_menu
+            && !st.monitor_menu
             && !st.stats
             && st.hover.is_none();
         let geom = owner_geom(st.owner);
@@ -1228,7 +2556,7 @@ fn draw(hwnd: HWND, st: &mut State) {
         } else {
             st.collapsed_drawn = false;
         }
-        if (look.hold || look.released) && !st.open {
+        if (look.hold || look.released || look.no_display) && !st.open {
             st.open = true;
             start_animation(hwnd, st);
         }
@@ -1310,6 +2638,35 @@ fn draw_popups(hwnd: HWND, st: &mut State, look: &Look) {
         let r = clamp_rect(rect(l, b.bottom + px(6), l + w, b.bottom + px(6) + h), &work, px(6));
         (r, m)
     });
+    let mon_menu = if st.monitor_menu {
+        find(Hot::Part(Part::Monitor)).map(|b| {
+            let m = monitor_menu_layout(&px, st, look);
+            let (w, h) = m.size;
+            let (origin, client_w) = owner_top(owner);
+            let l = (b.left - px(6)).min(origin.x + client_w - w - px(6)).max(origin.x + px(6));
+            let r = clamp_rect(rect(l, b.bottom + px(6), l + w, b.bottom + px(6) + h), &work, px(6));
+            (r, m)
+        })
+    } else {
+        None
+    };
+    let no_disp_card = if look.no_display {
+        let mut p = POINT::default();
+        let mut cr = RECT::default();
+        unsafe {
+            let _ = ClientToScreen(owner, &mut p);
+            let _ = GetClientRect(owner, &mut cr);
+        }
+        let card = no_display_card_layout(&px, st, look);
+        let (cw, ch) = card.size;
+        let cap_h = px(CAPTION);
+        let cx = p.x + ((cr.right - cw) / 2).max(0);
+        let cy = p.y + cap_h + (((cr.bottom - cap_h) - ch) / 2).max(px(24));
+        let r = clamp_rect(rect(cx, cy, cx + cw, cy + ch), &work, px(6));
+        Some((r, card))
+    } else {
+        None
+    };
     let tip = tip_due.and_then(|(p, text)| {
         let r = find(Hot::Part(p))?;
         let w = tip_w + px(16);
@@ -1321,8 +2678,16 @@ fn draw_popups(hwnd: HWND, st: &mut State, look: &Look) {
     st.parts.clear();
     st.panel = None;
     st.chips.clear();
-    st.slider = None;
-    let boxes: Vec<RECT> = panel.iter().copied().chain(menu.iter().map(|m| m.0)).chain(tip.iter().map(|t| t.0)).collect();
+    st.sliders.clear();
+    st.mon_hits.clear();
+    let boxes: Vec<RECT> = panel
+        .iter()
+        .copied()
+        .chain(menu.iter().map(|m| m.0))
+        .chain(mon_menu.iter().map(|m| m.0))
+        .chain(no_disp_card.iter().map(|m| m.0))
+        .chain(tip.iter().map(|t| t.0))
+        .collect();
     if boxes.is_empty() {
         show(hwnd, false);
         return;
@@ -1331,6 +2696,7 @@ fn draw_popups(hwnd: HWND, st: &mut State, look: &Look) {
     let at = POINT { x: area.left - 1, y: area.top - 1 };
     let mut c = Canvas::offscreen(area.right - area.left + 2, area.bottom - area.top + 2, rgb(FILL));
     let f = c.font(px(13), false);
+    let f_sm = c.font(px(12), false);
     let mut shapes = Vec::new();
     if let Some(p) = panel {
         let r = moved(&p, -at.x, -at.y);
@@ -1339,10 +2705,24 @@ fn draw_popups(hwnd: HWND, st: &mut State, look: &Look) {
     }
     if let Some((r, m)) = &menu {
         let r = moved(r, -at.x, -at.y);
-        let (chips, slider) = paint_menu(&c, m, POINT { x: r.left, y: r.top }, &px, f, st);
+        let (chips, sliders) = paint_menu(&c, m, POINT { x: r.left, y: r.top }, &px, f, st);
         st.chips = chips;
-        st.slider = slider;
+        st.sliders = sliders;
         shapes.push(shape(&r, px(10)));
+    }
+    if let Some((r, m)) = &no_disp_card {
+        let r = moved(r, -at.x, -at.y);
+        let mut hits = std::mem::take(&mut st.mon_hits);
+        paint_mon_layout(&mut c, m, POINT { x: r.left, y: r.top }, &px, f, f_sm, st, &mut hits);
+        st.mon_hits = hits;
+        shapes.push(shape(&r, m.radius));
+    }
+    if let Some((r, m)) = &mon_menu {
+        let r = moved(r, -at.x, -at.y);
+        let mut hits = std::mem::take(&mut st.mon_hits);
+        paint_mon_layout(&mut c, m, POINT { x: r.left, y: r.top }, &px, f, f_sm, st, &mut hits);
+        st.mon_hits = hits;
+        shapes.push(shape(&r, m.radius));
     }
     if let Some((t, text)) = &tip {
         let r = moved(t, -at.x, -at.y);
@@ -1373,13 +2753,30 @@ fn draw_bar(hwnd: HWND, st: &mut State, look: &Look) {
     } else {
         None
     };
-    let show_stats = st.stats && !look.rows.is_empty();
-    let (panel_w, panel_h) = match &menu {
-        Some(m) => m.size,
-        None if show_stats => panel_size(&px, look, key_w, value_w),
-        None => (0, 0),
+    let mon_menu = if st.monitor_menu {
+        Some(monitor_menu_layout(&px, st, look))
+    } else {
+        None
     };
-    let panel_h = if show_stats || st.menu || st.audio_menu { panel_h } else { 0 };
+    let no_disp_card = if look.no_display && !st.monitor_menu {
+        Some(no_display_card_layout(&px, st, look))
+    } else {
+        None
+    };
+    let show_stats = st.stats && !look.rows.is_empty();
+    let (panel_w, panel_h) = if let Some(m) = &menu {
+        m.size
+    } else if let Some(m) = &mon_menu {
+        m.size
+    } else if let Some(m) = &no_disp_card {
+        m.size
+    } else if show_stats {
+        panel_size(&px, look, key_w, value_w)
+    } else {
+        (0, 0)
+    };
+    let has_panel = show_stats || st.menu || st.audio_menu || st.monitor_menu || no_disp_card.is_some();
+    let panel_h = if has_panel { panel_h } else { 0 };
     let win_w = bar_w.max(panel_w).max(tip_w + px(40)) + 2;
     let win_h = h + px(8) + panel_h.max(px(30)) + 2;
     let left = (win_w - bar_w) / 2;
@@ -1388,6 +2785,7 @@ fn draw_bar(hwnd: HWND, st: &mut State, look: &Look) {
     let off = ((1.0 - eased(st.t)) * (h - px(HANDLE)) as f32).round() as i32;
     let mut c = Canvas::offscreen(win_w, win_h, rgb(FILL));
     let f = c.font(px(IN_BAR.font), false);
+    let f_sm = c.font(px(12), false);
     let r = px(RADIUS);
     let bar = rect(left, -off - r, left + bar_w, h - off);
     c.round(&bar, r, Some(rgb(FILL)), Some((rgb(EDGE), 1)));
@@ -1407,6 +2805,7 @@ fn draw_bar(hwnd: HWND, st: &mut State, look: &Look) {
         stats: st.stats,
         menu: st.menu,
         audio_menu: st.audio_menu,
+        monitor_menu: st.monitor_menu,
         live: st.t > 0.9,
     };
     paint_parts(&c, &lay, -off, h, &IN_BAR, look, &paint);
@@ -1414,20 +2813,26 @@ fn draw_bar(hwnd: HWND, st: &mut State, look: &Look) {
     let mut shapes = vec![shape(&bar, r)];
     let mut panel = None;
     st.chips.clear();
-    st.slider = None;
-    if (show_stats || st.menu || st.audio_menu) && st.t > 0.0 {
+    st.sliders.clear();
+    st.mon_hits.clear();
+    if has_panel && st.t > 0.0 {
         let pl = (win_w - panel_w) / 2;
         let pt = h - off + px(8);
         let pr = rect(pl, pt, pl + panel_w, pt + panel_h);
-        match &menu {
-            Some(m) => {
-                let (chips, slider) = paint_menu(&c, m, POINT { x: pl, y: pt }, &px, f, st);
-                st.chips = chips;
-                st.slider = slider;
-            }
-            None => paint_panel(&c, &pr, &px, f, look, value_w),
+        let mut panel_r = px(10);
+        if let Some(m) = &menu {
+            let (chips, sliders) = paint_menu(&c, m, POINT { x: pl, y: pt }, &px, f, st);
+            st.chips = chips;
+            st.sliders = sliders;
+        } else if let Some(m) = mon_menu.as_ref().or(no_disp_card.as_ref()) {
+            let mut hits = std::mem::take(&mut st.mon_hits);
+            paint_mon_layout(&mut c, m, POINT { x: pl, y: pt }, &px, f, f_sm, st, &mut hits);
+            st.mon_hits = hits;
+            panel_r = m.radius;
+        } else {
+            paint_panel(&c, &pr, &px, f, look, value_w);
         }
-        shapes.push(shape(&pr, px(10)));
+        shapes.push(shape(&pr, panel_r));
         panel = Some(pr);
     }
     if let Some((p, text)) = &tip_due
@@ -1575,10 +2980,12 @@ fn watch(hwnd: HWND, st: &mut State) {
         let look = look();
         let open = look.hold
             || look.released
+            || look.no_display
             || st.stats
             || st.menu
             || st.audio_menu
-            || st.slider_drag
+            || st.monitor_menu
+            || st.slider_drag.is_some()
             || now - st.started < FIRST_SHOW
             || now - st.last_near < LINGER;
         if open != st.open {
@@ -1592,7 +2999,7 @@ fn watch(hwnd: HWND, st: &mut State) {
         }
     }
     let tip_due = st.hover.is_some_and(|(k, since)| matches!(k, Hot::Part(p) if has_tip(p)) && since.elapsed() >= TIP_DELAY);
-    if tip_due && !st.tip_shown && !st.stats && !st.menu && !st.audio_menu {
+    if tip_due && !st.tip_shown && !st.stats && !st.menu && !st.audio_menu && !st.monitor_menu {
         draw(hwnd, st);
     }
 }
@@ -1627,9 +3034,30 @@ fn chip_at(st: &State, lp: LPARAM) -> Option<Chip> {
     st.chips.iter().find(|(_, r)| gdi::inside(r, x, y)).map(|(c, _)| *c)
 }
 
-fn slider_at(st: &State, lp: LPARAM) -> bool {
+fn slider_at(st: &State, lp: LPARAM) -> Option<(SliderId, RECT)> {
     let (x, y) = ((lp.0 & 0xffff) as i16 as i32, ((lp.0 >> 16) & 0xffff) as i16 as i32);
-    st.slider.is_some_and(|sr| gdi::inside(&sr.hit, x, y))
+    st.sliders
+        .iter()
+        .find(|(_, sr)| gdi::inside(&sr.hit, x, y))
+        .map(|(id, sr)| (*id, sr.track))
+}
+
+fn slider_track(st: &State, id: SliderId) -> Option<RECT> {
+    st.sliders.iter().find(|(sid, _)| *sid == id).map(|(_, sr)| sr.track)
+}
+
+fn apply_slider_live(id: SliderId, vol: u8) {
+    match id {
+        SliderId::Viewer => audio::config::set_volume_live(vol),
+        SliderId::Host => audio::config::set_host_volume_live(vol),
+    }
+}
+
+fn commit_slider(id: SliderId) {
+    match id {
+        SliderId::Viewer => audio::config::commit_volume(),
+        SliderId::Host => audio::config::commit_host_volume(),
+    }
 }
 
 fn slider_vol(track: &RECT, x: i32) -> u8 {
@@ -1638,15 +3066,23 @@ fn slider_vol(track: &RECT, x: i32) -> u8 {
     ((t * 100 + w / 2) / w) as u8
 }
 
+fn mon_hit_at(st: &State, lp: LPARAM) -> Option<usize> {
+    let (x, y) = ((lp.0 & 0xffff) as i16 as i32, ((lp.0 >> 16) & 0xffff) as i16 as i32);
+    st.mon_hits.iter().rposition(|(_, r)| gdi::inside(r, x, y))
+}
+
 fn toggle_audio_menu() {
     with(|s| {
         s.audio_menu = !s.audio_menu;
         s.stats = false;
         s.menu = false;
+        s.monitor_menu = false;
+        s.mon_view = MonView::List;
+        s.mon_field = None;
         s.chip_hover = None;
-        s.slider = None;
-        s.slider_hover = false;
-        s.slider_drag = false;
+        s.sliders.clear();
+        s.slider_hover = None;
+        s.slider_drag = None;
     });
     changed();
 }
@@ -1659,9 +3095,12 @@ fn act(part: Part) {
                 s.stats = if s.stats { false } else { has_rows };
                 s.menu = false;
                 s.audio_menu = false;
-                s.slider = None;
-                s.slider_hover = false;
-                s.slider_drag = false;
+                s.monitor_menu = false;
+                s.mon_view = MonView::List;
+                s.mon_field = None;
+                s.sliders.clear();
+                s.slider_hover = None;
+                s.slider_drag = None;
             });
             changed();
         }
@@ -1670,16 +3109,35 @@ fn act(part: Part) {
                 s.menu = !s.menu;
                 s.stats = false;
                 s.audio_menu = false;
+                s.monitor_menu = false;
+                s.mon_view = MonView::List;
+                s.mon_field = None;
                 s.chip_hover = None;
-                s.slider = None;
-                s.slider_hover = false;
-                s.slider_drag = false;
+                s.sliders.clear();
+                s.slider_hover = None;
+                s.slider_drag = None;
             });
             changed();
         }
         Part::Audio => audio::config::toggle_enabled(),
         Part::AudioMenu => toggle_audio_menu(),
-        Part::Monitor => window::pick_monitor(keys::MonitorKey::Next),
+        Part::Monitor => {
+            with(|s| {
+                s.monitor_menu = !s.monitor_menu;
+                s.mon_view = MonView::List;
+                s.stats = false;
+                s.menu = false;
+                s.audio_menu = false;
+                s.mon_field = None;
+                s.mon_hover = None;
+                s.mon_pressed = None;
+                s.chip_hover = None;
+                s.sliders.clear();
+                s.slider_hover = None;
+                s.slider_drag = None;
+            });
+            changed();
+        }
         Part::Cad => window::send_sas(),
         Part::Terminal => crate::term::open_for_session(),
         Part::Full => window::toggle_fullscreen(),
@@ -1711,8 +3169,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_SETCURSOR => {
-                let hand = with(|s| s.hover.is_some() && s.full || s.chip_hover.is_some() || s.slider_hover || s.slider_drag)
-                    .unwrap_or(false);
+                let hand = with(|s| {
+                    (s.hover.is_some() && s.full)
+                        || s.chip_hover.is_some()
+                        || s.mon_hover.is_some()
+                        || s.slider_hover.is_some()
+                        || s.slider_drag.is_some()
+                })
+                .unwrap_or(false);
                 if let Ok(c) = LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }) {
                     SetCursor(Some(c));
                 }
@@ -1720,18 +3184,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_MOUSEMOVE => {
                 let dragging_vol = with(|s| {
-                    if s.slider_drag
-                        && let Some(sr) = s.slider
+                    if let Some(id) = s.slider_drag
+                        && let Some(track) = slider_track(s, id)
                     {
                         let x = (lp.0 & 0xffff) as i16 as i32;
-                        return Some(slider_vol(&sr.track, x));
+                        return Some((id, slider_vol(&track, x)));
                     }
                     let on = part_at(s, lp).map(Hot::Part);
                     let chip = chip_at(s, lp);
-                    let s_hover = slider_at(s, lp);
-                    let mut again = chip != s.chip_hover || s_hover != s.slider_hover;
+                    let mon_h = mon_hit_at(s, lp);
+                    let s_hover = slider_at(s, lp).map(|(id, _)| id);
+                    let mut again = chip != s.chip_hover || mon_h != s.mon_hover || s_hover != s.slider_hover;
                     s.chip_hover = chip;
                     s.chip_pressed = s.chip_pressed.filter(|c| Some(*c) == chip);
+                    s.mon_hover = mon_h;
+                    s.mon_pressed = s.mon_pressed.filter(|i| Some(*i) == mon_h);
                     s.slider_hover = s_hover;
                     if s.full {
                         s.r_pressed = s.r_pressed.filter(|p| Some(*p) == on);
@@ -1747,8 +3214,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     None
                 })
                 .flatten();
-                if let Some(vol) = dragging_vol {
-                    audio::config::set_volume_live(vol);
+                if let Some((id, vol)) = dragging_vol {
+                    apply_slider_live(id, vol);
                     redraw(hwnd);
                 }
                 track(hwnd, false);
@@ -1756,12 +3223,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_MOUSELEAVE => {
                 with(|s| {
-                    if s.slider_drag {
+                    if s.slider_drag.is_some() {
                         return;
                     }
                     if s.full && (s.hover.is_some() || s.pressed.is_some() || s.r_pressed.is_some())
                         || s.chip_hover.is_some()
-                        || s.slider_hover
+                        || s.mon_hover.is_some()
+                        || s.slider_hover.is_some()
                     {
                         if s.full {
                             s.hover = None;
@@ -1770,7 +3238,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         }
                         s.chip_hover = None;
                         s.chip_pressed = None;
-                        s.slider_hover = false;
+                        s.mon_hover = None;
+                        s.mon_pressed = None;
+                        s.slider_hover = None;
                         draw(hwnd, s);
                     }
                 });
@@ -1778,48 +3248,46 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 let start_vol = with(|s| {
-                    if slider_at(s, lp)
-                        && let Some(sr) = s.slider
-                    {
-                        s.slider_drag = true;
-                        s.slider_hover = true;
+                    if let Some((id, track)) = slider_at(s, lp) {
+                        s.slider_drag = Some(id);
+                        s.slider_hover = Some(id);
                         s.pressed = None;
                         s.chip_pressed = None;
+                        s.mon_pressed = None;
                         let x = (lp.0 & 0xffff) as i16 as i32;
-                        return Some(slider_vol(&sr.track, x));
+                        return Some((id, slider_vol(&track, x)));
                     }
                     s.pressed = part_at(s, lp).map(Hot::Part);
                     s.chip_pressed = chip_at(s, lp);
+                    s.mon_pressed = mon_hit_at(s, lp);
                     draw(hwnd, s);
                     None
                 })
                 .flatten();
-                if let Some(vol) = start_vol {
+                if let Some((id, vol)) = start_vol {
                     SetCapture(hwnd);
-                    audio::config::set_volume_live(vol);
+                    apply_slider_live(id, vol);
                     redraw(hwnd);
                 }
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
-                let drag_vol = with(|s| {
-                    if !s.slider_drag {
-                        return None;
-                    }
-                    s.slider_drag = false;
-                    s.slider_hover = slider_at(s, lp);
+                let drag_end = with(|s| {
+                    let id = s.slider_drag.take()?;
+                    s.slider_hover = slider_at(s, lp).map(|(hid, _)| hid);
                     let x = (lp.0 & 0xffff) as i16 as i32;
-                    Some(s.slider.map(|sr| slider_vol(&sr.track, x)))
+                    let vol = slider_track(s, id).map(|track| slider_vol(&track, x));
+                    Some((id, vol))
                 })
                 .flatten();
-                if let Some(vol_opt) = drag_vol {
+                if let Some((id, vol_opt)) = drag_end {
                     if GetCapture() == hwnd {
                         let _ = ReleaseCapture();
                     }
                     if let Some(vol) = vol_opt {
-                        audio::config::set_volume_live(vol);
+                        apply_slider_live(id, vol);
                     }
-                    audio::config::commit_volume();
+                    commit_slider(id);
                     changed();
                     return LRESULT(0);
                 }
@@ -1827,6 +3295,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let was = s.pressed.take();
                     let hit = was.filter(|p| part_at(s, lp).map(Hot::Part) == Some(*p));
                     let chip = s.chip_pressed.take().filter(|c| chip_at(s, lp) == Some(*c));
+                    let mon = s
+                        .mon_pressed
+                        .take()
+                        .filter(|i| mon_hit_at(s, lp) == Some(*i))
+                        .and_then(|i| s.mon_hits.get(i).map(|(a, _)| a.clone()));
+                    if let Some(action) = mon {
+                        run_mon_action(s, action);
+                    }
                     draw(hwnd, s);
                     (hit, chip)
                 });
@@ -1842,9 +3318,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_CAPTURECHANGED => {
-                let was_drag = with(|s| std::mem::take(&mut s.slider_drag)).unwrap_or(false);
-                if was_drag {
-                    audio::config::commit_volume();
+                let was_drag = with(|s| s.slider_drag.take()).flatten();
+                if let Some(id) = was_drag {
+                    commit_slider(id);
                     changed();
                 }
                 LRESULT(0)
@@ -1872,6 +3348,194 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_state() -> State {
+        let now = Instant::now();
+        State {
+            owner: HWND::default(),
+            full: false,
+            started: now,
+            t: 1.0,
+            open: true,
+            last_frame: now,
+            last_near: now,
+            stats: false,
+            menu: false,
+            audio_menu: false,
+            monitor_menu: true,
+            mon_view: MonView::List,
+            no_disp_create_open: false,
+            mon_preset: MonPreset::Custom,
+            mon_w_buf: "1920".into(),
+            mon_h_buf: "1080".into(),
+            mon_hz_buf: "60".into(),
+            mon_field: None,
+            mon_synced_dev: String::new(),
+            mon_hits: Vec::new(),
+            mon_hover: None,
+            mon_pressed: None,
+            chips: Vec::new(),
+            chip_hover: None,
+            chip_pressed: None,
+            sliders: Vec::new(),
+            slider_hover: None,
+            slider_drag: None,
+            hover: None,
+            pressed: None,
+            r_pressed: None,
+            tip_shown: false,
+            caption: Vec::new(),
+            parts: Vec::new(),
+            bar: RECT::default(),
+            panel: None,
+            origin: POINT::default(),
+            collapsed_drawn: false,
+            collapsed_geom: (0, 0, 0, 0),
+        }
+    }
+
+    fn test_look() -> Look {
+        Look {
+            tone: Tone::Good,
+            badge: "局域网直连 · 3 ms".into(),
+            rows: Vec::new(),
+            hold: false,
+            input: true,
+            released: false,
+            full: false,
+            monitor_idx: 0,
+            monitor_list: vec![
+                MonitorDesc {
+                    name: "DISPLAY1".into(),
+                    id: "phys-1".into(),
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    primary: true,
+                    rotation: 0,
+                    hz: 60,
+                    is_virtual: false,
+                    kind: 0,
+                    slot: 0,
+                },
+                MonitorDesc {
+                    name: "DISPLAY2".into(),
+                    id: "virt-1".into(),
+                    x: 1920,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    primary: false,
+                    rotation: 0,
+                    hz: 60,
+                    is_virtual: true,
+                    kind: crate::proto::VDISP_KIND_TEMP,
+                    slot: 1,
+                },
+                MonitorDesc {
+                    name: "DISPLAY3".into(),
+                    id: "virt-2".into(),
+                    x: 3840,
+                    y: 0,
+                    width: 2560,
+                    height: 1440,
+                    primary: false,
+                    rotation: 0,
+                    hz: 144,
+                    is_virtual: true,
+                    kind: crate::proto::VDISP_KIND_PERSISTENT,
+                    slot: 2,
+                },
+            ],
+            vdriver_status: crate::proto::VDRIVER_INSTALLED,
+            vdriver_error: String::new(),
+            vdisplay_error: None,
+            no_display: false,
+            audio_enabled: true,
+            audio_mute_host: false,
+        }
+    }
+
+    fn paint_hits(layout: &MonLayout, st: &State) -> Vec<(MonAction, RECT)> {
+        let px = |v: i32| v;
+        let mut c = Canvas::offscreen(layout.size.0 + 16, layout.size.1 + 16, rgb(theme::RAISED));
+        let f = c.font(13, false);
+        let f_sm = c.font(12, false);
+        let mut hits = Vec::new();
+        paint_mon_layout(&mut c, layout, POINT { x: 8, y: 8 }, &px, f, f_sm, st, &mut hits);
+        hits
+    }
+
+    #[test]
+    fn mon_hit_prefers_close_over_row() {
+        let mut st = test_state();
+        let look = test_look();
+        let px = |v: i32| v;
+        let layout = monitor_menu_layout(&px, &st, &look);
+        let hits = paint_hits(&layout, &st);
+        let close_rect = hits
+            .iter()
+            .find_map(|(a, r)| matches!(a, MonAction::CloseVirtual(id) if id == "virt-1").then_some(*r))
+            .expect("close button hit rect");
+        st.mon_hits = hits;
+        let cx = (close_rect.left + close_rect.right) / 2;
+        let cy = (close_rect.top + close_rect.bottom) / 2;
+        let lp = LPARAM(((cy & 0xffff) << 16) as isize | (cx & 0xffff) as isize);
+        let idx = mon_hit_at(&st, lp).expect("hit");
+        assert!(matches!(st.mon_hits[idx].0, MonAction::CloseVirtual(ref id) if id == "virt-1"));
+    }
+
+    #[test]
+    fn validate_mon_draft_accepts_portrait_and_rejects_out_of_range() {
+        let mut st = test_state();
+        assert!(validate_mon_draft(&st).is_none());
+        st.mon_w_buf = "1080".into();
+        st.mon_h_buf = "1920".into();
+        st.mon_hz_buf = "120".into();
+        assert!(validate_mon_draft(&st).is_none());
+        st.mon_w_buf = "900".into();
+        st.mon_h_buf = "720".into();
+        assert!(validate_mon_draft(&st).is_some());
+        st.mon_w_buf = "1920".into();
+        st.mon_h_buf = "1080".into();
+        st.mon_hz_buf = "300".into();
+        assert!(validate_mon_draft(&st).is_some());
+    }
+
+    #[test]
+    fn audio_menu_sliders_hit_test() {
+        let mut st = test_state();
+        let px = |v: i32| v;
+        let menu = audio_menu_layout(&px);
+        assert_eq!(menu.sliders.len(), 2);
+        assert_eq!(menu.sliders[0].id, SliderId::Viewer);
+        assert_eq!(menu.sliders[1].id, SliderId::Host);
+        assert_eq!(menu.chips.len(), 4);
+
+        let mut c = Canvas::offscreen(menu.size.0 + 16, menu.size.1 + 16, rgb(FILL));
+        let f = c.font(13, false);
+        let (_chips, sliders) = paint_menu(&c, &menu, POINT { x: 8, y: 8 }, &px, f, &st);
+        assert_eq!(sliders.len(), 2);
+        st.sliders = sliders;
+
+        for (expected_id, sr) in &st.sliders {
+            let cx = (sr.track.left + sr.track.right) / 2;
+            let cy = (sr.hit.top + sr.hit.bottom) / 2;
+            let lp = LPARAM(((cy & 0xffff) << 16) as isize | (cx & 0xffff) as isize);
+            let (hit_id, hit_track) = slider_at(&st, lp).expect("slider hit");
+            assert_eq!(hit_id, *expected_id);
+            assert_eq!(hit_track.left, sr.track.left);
+            assert_eq!(hit_track.right, sr.track.right);
+            assert_eq!(slider_vol(&hit_track, hit_track.left), 0);
+            assert_eq!(slider_vol(&hit_track, hit_track.right), 100);
         }
     }
 }

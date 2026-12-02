@@ -1,10 +1,14 @@
 use std::collections::VecDeque;
 
-use bytes::Bytes;
 use rc_stream::wire::{T_AUDIO, T_AUDIO_RED};
 
+pub use rc_proto::audio::decode_audio_datagram;
+
 /// Maximum total datagram size (in bytes) when attaching redundant audio copies.
-pub const MAX_RED_DATAGRAM: usize = 1150;
+///
+/// Fits comfortably inside a single QUIC datagram over the 1380-byte UDP relay ceiling
+/// (`max_datagram_size <= ~1342` bytes) while giving room for bitrate transition frames.
+pub const MAX_RED_DATAGRAM: usize = 1280;
 
 /// Duration (in ms) that a path switch holds redundancy at level 2.
 pub const PATH_BOOST_MS: u64 = 3000;
@@ -13,16 +17,6 @@ const SILENCE_GAP_MS: u64 = 100;
 const DECAY_2_TO_1_MS: u64 = 8000;
 const DECAY_1_TO_0_MS: u64 = 6000;
 const TIMEOUT_ESCALATE_MS: u64 = 2000;
-
-/// A single decoded Opus frame extracted from an audio datagram.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RedFrame {
-    pub seq: u16,
-    pub ch: u8,
-    pub payload: Bytes,
-    /// `false` for the primary (newest) frame in the datagram, `true` for historical copies.
-    pub is_redundant: bool,
-}
 
 /// Stateful encoder that bundles up to 2 prior Opus frames into `T_AUDIO_RED` datagrams,
 /// falling back to plain `T_AUDIO` when redundancy is 0, unavailable, or exceeds MTU.
@@ -47,6 +41,7 @@ impl RedEncoder {
         self.last_ch = None;
     }
 
+    #[cfg(test)]
     pub fn encode(
         &mut self,
         seq: u16,
@@ -54,6 +49,18 @@ impl RedEncoder {
         payload: &[u8],
         level: u8,
         now_ms: u64,
+    ) -> Vec<u8> {
+        self.encode_with_limit(seq, ch, payload, level, now_ms, MAX_RED_DATAGRAM)
+    }
+
+    pub fn encode_with_limit(
+        &mut self,
+        seq: u16,
+        ch: u8,
+        payload: &[u8],
+        level: u8,
+        now_ms: u64,
+        max_datagram: usize,
     ) -> Vec<u8> {
         let discontinuity = self.last_seq.is_some_and(|prev| seq != prev.wrapping_add(1))
             || self.last_ms.is_some_and(|prev| now_ms.saturating_sub(prev) > SILENCE_GAP_MS)
@@ -72,7 +79,7 @@ impl RedEncoder {
                     break;
                 }
                 let next_len = red_len.saturating_add(2).saturating_add(copy.len());
-                if next_len > MAX_RED_DATAGRAM {
+                if next_len > max_datagram {
                     break;
                 }
                 red_len = next_len;
@@ -116,65 +123,6 @@ impl RedEncoder {
         self.last_ch = Some(ch);
 
         out
-    }
-}
-
-/// Decodes a `T_AUDIO` or `T_AUDIO_RED` datagram into frames ordered oldest-to-newest.
-pub fn decode_audio_datagram(d: &Bytes) -> Option<Vec<RedFrame>> {
-    let tag = *d.first()?;
-    match tag {
-        T_AUDIO => {
-            if d.len() < 4 {
-                return None;
-            }
-            let seq = u16::from_be_bytes([d[1], d[2]]);
-            let ch = d[3].clamp(1, 2);
-            Some(vec![RedFrame {
-                seq,
-                ch,
-                payload: d.slice(4..),
-                is_redundant: false,
-            }])
-        }
-        T_AUDIO_RED => {
-            if d.len() < 5 {
-                return None;
-            }
-            let seq = u16::from_be_bytes([d[1], d[2]]);
-            let ch = d[3].clamp(1, 2);
-            let count = d[4];
-            if count == 0 || count > 3 {
-                return None;
-            }
-
-            let mut frames = Vec::with_capacity(count as usize);
-            let mut cursor = 5usize;
-            for i in 0..count as usize {
-                if d.len() - cursor < 2 {
-                    return None;
-                }
-                let len = u16::from_be_bytes([d[cursor], d[cursor + 1]]) as usize;
-                cursor += 2;
-                if len == 0 || d.len() - cursor < len {
-                    return None;
-                }
-                frames.push(RedFrame {
-                    seq: seq.wrapping_sub(i as u16),
-                    ch,
-                    payload: d.slice(cursor..cursor + len),
-                    is_redundant: i > 0,
-                });
-                cursor += len;
-            }
-
-            if cursor != d.len() {
-                return None;
-            }
-
-            frames.reverse();
-            Some(frames)
-        }
-        _ => None,
     }
 }
 
@@ -277,6 +225,9 @@ impl RedLevelCtrl {
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
+    use rc_proto::audio::RedFrame;
+
     use super::*;
 
     #[test]
@@ -458,43 +409,6 @@ mod tests {
     }
 
     #[test]
-    fn malformed_packets_return_none() {
-        assert!(decode_audio_datagram(&Bytes::new()).is_none());
-        assert!(decode_audio_datagram(&Bytes::from_static(&[0x00, 0, 1, 2])).is_none());
-        assert!(decode_audio_datagram(&Bytes::from_static(&[T_AUDIO, 0, 1])).is_none());
-        assert!(decode_audio_datagram(&Bytes::from_static(&[T_AUDIO_RED, 0, 1, 2])).is_none());
-
-        // count == 0 and count == 4
-        assert!(decode_audio_datagram(&Bytes::from_static(&[T_AUDIO_RED, 0, 1, 2, 0])).is_none());
-        assert!(
-            decode_audio_datagram(&Bytes::from_static(&[
-                T_AUDIO_RED, 0, 1, 2, 4, 0, 1, 1, 0, 1, 2, 0, 1, 3, 0, 1, 4
-            ]))
-            .is_none()
-        );
-
-        // Zero-length frame inside RED
-        assert!(
-            decode_audio_datagram(&Bytes::from_static(&[T_AUDIO_RED, 0, 1, 2, 1, 0, 0])).is_none()
-        );
-
-        // Truncated length prefix / truncated payload
-        assert!(
-            decode_audio_datagram(&Bytes::from_static(&[T_AUDIO_RED, 0, 1, 2, 1, 0])).is_none()
-        );
-        assert!(
-            decode_audio_datagram(&Bytes::from_static(&[T_AUDIO_RED, 0, 1, 2, 1, 0, 3, 1, 2]))
-                .is_none()
-        );
-
-        // Trailing junk bytes after valid RED frames
-        assert!(
-            decode_audio_datagram(&Bytes::from_static(&[T_AUDIO_RED, 0, 1, 2, 1, 0, 1, 9, 99]))
-                .is_none()
-        );
-    }
-
-    #[test]
     fn level_ctrl_escalation_hysteresis_and_path_boost() {
         let mut ctrl = RedLevelCtrl::new();
         assert_eq!(ctrl.level(), 0);
@@ -539,5 +453,76 @@ mod tests {
         assert_eq!(ctrl.tick(49_499), 2);
         assert_eq!(ctrl.tick(49_500), 1);
         assert_eq!(ctrl.tick(55_500), 0);
+    }
+
+    #[test]
+    fn stereo_opus_dynamic_bitrate_enables_red_copies() {
+        use super::super::codec::{Encoder, FRAME_SAMPLES, MAX_PACKET_BYTES, SAMPLE_RATE};
+
+        let mut opus = Encoder::new(2).unwrap();
+        let mut red = RedEncoder::new();
+        let mut out = [0u8; MAX_PACKET_BYTES];
+
+        // Rich stereo audio (different multi-tone frequencies per channel) so Opus uses
+        // its full target bitrate rather than compressing silence.
+        let mut pcm = vec![0.0f32; FRAME_SAMPLES * 2];
+        let fill_frame = |idx: u32, pcm: &mut [f32]| {
+            let base = idx as usize * FRAME_SAMPLES;
+            for i in 0..FRAME_SAMPLES {
+                let t = (base + i) as f32 / SAMPLE_RATE as f32;
+                let l = 0.35 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+                    + 0.25 * (2.0 * std::f32::consts::PI * 3310.0 * t).sin()
+                    + 0.20 * (2.0 * std::f32::consts::PI * 9870.0 * t).sin();
+                let r = 0.35 * (2.0 * std::f32::consts::PI * 660.0 * t).sin()
+                    + 0.25 * (2.0 * std::f32::consts::PI * 5120.0 * t).sin()
+                    + 0.20 * (2.0 * std::f32::consts::PI * 12450.0 * t).sin();
+                pcm[2 * i] = l;
+                pcm[2 * i + 1] = r;
+            }
+        };
+
+        // Level 0: full 256 kbps stereo, plain T_AUDIO.
+        assert_eq!(opus.bitrate_bps(), 256_000);
+        for i in 0..5u32 {
+            fill_frame(i, &mut pcm);
+            let n = opus.encode(2, &pcm, &mut out).unwrap();
+            let pkt = red.encode(i as u16, 2, &out[..n], 0, i as u64 * 20);
+            assert_eq!(pkt[0], T_AUDIO);
+        }
+
+        // Level 1: dynamically drops to 160 kbps so primary + 1 redundant copy fits.
+        opus.set_red_level(1);
+        assert_eq!(opus.bitrate_bps(), 160_000);
+        for i in 5..12u32 {
+            fill_frame(i, &mut pcm);
+            let n = opus.encode(2, &pcm, &mut out).unwrap();
+            let pkt = red.encode(i as u16, 2, &out[..n], 1, i as u64 * 20);
+            assert!(pkt.len() <= MAX_RED_DATAGRAM);
+            assert_eq!(pkt[0], T_AUDIO_RED, "frame {i} should carry RED1 copy");
+            let frames = decode_audio_datagram(&Bytes::from(pkt)).unwrap();
+            assert_eq!(frames.len(), 2, "frame {i} must carry primary + 1 redundant copy");
+        }
+
+        // Level 2: dynamically drops to 112 kbps so primary + 2 redundant copies fit
+        // even under a conservative 1150-byte QUIC initial-MTU datagram limit.
+        opus.set_red_level(2);
+        assert_eq!(opus.bitrate_bps(), 112_000);
+        for i in 12..20u32 {
+            fill_frame(i, &mut pcm);
+            let n = opus.encode(2, &pcm, &mut out).unwrap();
+            let pkt = red.encode(i as u16, 2, &out[..n], 2, i as u64 * 20);
+            let pkt_len = pkt.len();
+            assert!(pkt_len <= MAX_RED_DATAGRAM);
+            assert_eq!(pkt[0], T_AUDIO_RED, "frame {i} should carry RED2 copies");
+            let frames = decode_audio_datagram(&Bytes::from(pkt)).unwrap();
+            if i >= 14 {
+                assert!(pkt_len <= 1150, "steady RED2 packet ({pkt_len} B) should fit 1200-MTU floor");
+                assert_eq!(frames.len(), 3, "frame {i} must carry primary + 2 redundant copies");
+            }
+        }
+
+        // Recovery to level 0 restores full 256 kbps stereo.
+        opus.set_red_level(0);
+        assert_eq!(opus.bitrate_bps(), 256_000);
     }
 }

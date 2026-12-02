@@ -137,6 +137,19 @@ pub fn show(name: &str, on_click: impl Fn() + Send + 'static) -> Bar {
     let gone = Arc::new(AtomicBool::new(false));
     let (h, g) = (hwnd.clone(), gone.clone());
     let r = std::thread::Builder::new().name("control-bar".into()).spawn(move || {
+        let mut st = st;
+        // A window stays on the desktop it was made on: a bar made on the
+        // lock screen would stay there after a remote unlock, unseen by the
+        // person at this computer. So wait for their desktop, then show it.
+        if crate::desktop::enabled() {
+            while !crate::desktop::user_desktop_shown() {
+                if g.load(Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            st.last_near = Instant::now();
+        }
         if let Err(e) = crate::desktop::follow() {
             log!("control bar: {e:#}");
         }

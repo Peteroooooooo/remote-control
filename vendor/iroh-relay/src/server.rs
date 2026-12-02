@@ -148,6 +148,8 @@ pub struct RelayConfig {
     /// rc-relay patch: extra HTTP routes served next to `/relay`.
     #[debug(skip)]
     pub handlers: Vec<(Method, &'static str, http_server::HyperHandler)>,
+    /// rc-relay patch: also bind a UDP relay data channel on the same port as `/relay`.
+    pub enable_udp_relay: bool,
 }
 
 impl RelayConfig {
@@ -164,6 +166,7 @@ impl RelayConfig {
             key_cache_capacity: None,
             access: Arc::new(AllowAll),
             handlers: Vec::new(),
+            enable_udp_relay: false,
         }
     }
 }
@@ -753,6 +756,7 @@ impl Server {
                     .headers(headers)
                     .key_cache_capacity(key_cache_capacity)
                     .access(relay_config.access)
+                    .enable_udp_relay(relay_config.enable_udp_relay)
                     .request_handler(Method::GET, "/", Box::new(root_handler))
                     .request_handler(Method::GET, "/index.html", Box::new(root_handler))
                     .request_handler(Method::GET, RELAY_PROBE_PATH, Box::new(probe_handler))

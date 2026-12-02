@@ -7,10 +7,10 @@
 //! Two lightweight fullscreen-triangle passes (R8 Y plane + R8G8 UV plane) run
 //! in sub-millisecond time on any D3D11 GPU while freeing VEBOX completely.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use windows::{
     Win32::Graphics::{
-        Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, Fxc::D3DCompile, ID3DBlob},
+        Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
         Direct3D11::{
             D3D11_BIND_CONSTANT_BUFFER, D3D11_BUFFER_DESC, D3D11_CULL_NONE, D3D11_FILL_SOLID,
             D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_VIEW_DESC,
@@ -25,9 +25,10 @@ use windows::{
     core::{PCSTR, s},
 };
 
-use crate::gpu::Gpu;
+use crate::gpu::{Gpu, compile_hlsl};
 
-const HLSL: &str = r#"
+const HLSL: &str = concat!(
+    r#"
 Texture2D<float4> src : register(t0);
 SamplerState smp : register(s0);
 
@@ -49,21 +50,9 @@ VsOut vs_main(uint id : SV_VertexID) {
     o.pos = float4(o.uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
     return o;
 }
-
-float3 hdr_to_srgb(float3 c) {
-    c = max(c, 0.0) * inv_sdr_white;
-    float l = dot(c, float3(0.2126, 0.7152, 0.0722));
-    if (l > 0.85) {
-        float over = l - 0.85;
-        float l_new = 0.85 + 0.15 * (over / (over + 0.15));
-        c *= (l_new / l);
-    }
-    c = saturate(c);
-    float3 lo = c * 12.92;
-    float3 hi = 1.055 * pow(max(c, 0.0031308), 1.0 / 2.4) - 0.055;
-    return lerp(lo, hi, step(0.0031308, c));
-}
-
+"#,
+    crate::hdr::hdr_to_srgb_hlsl!(),
+    r#"
 float ps_y(VsOut i) : SV_Target {
     float3 c = src.Sample(smp, i.uv).rgb;
     float y = dot(c, float3(0.2126, 0.7152, 0.0722));
@@ -83,7 +72,7 @@ static const float DEFRINGE_T2 = (6.0 / 255.0) * (6.0 / 255.0);
 float3 load_px(int2 p, int2 dims, bool hdr) {
     p = clamp(p, int2(0, 0), dims - 1);
     float3 c = src.Load(int3(p, 0)).rgb;
-    return hdr ? hdr_to_srgb(c) : c;
+    return hdr ? hdr_to_srgb(c, inv_sdr_white) : c;
 }
 
 float3 defringe_at(float3 ch[7], int j) {
@@ -103,10 +92,14 @@ float3 defringe_at(float3 ch[7], int j) {
 // Chroma (rgb - luma) for one source row at column x0, left-sited [1 2 1] downsample.
 float3 row_chroma(int x0, int y, int2 dims, bool hdr) {
     float3 ch[7];
+    float strongest = 0.0;
     [unroll] for (int k = 0; k < 7; k++) {
         float3 c = load_px(int2(x0 - 3 + k, y), dims, hdr);
         ch[k] = c - dot(c, LUMA_W);
+        strongest = max(strongest, dot(ch[k], ch[k]));
     }
+    // No strong chroma anywhere (most of a desktop): nothing to defringe.
+    if (strongest <= DEFRINGE_T2) return 0.25 * ch[2] + 0.5 * ch[3] + 0.25 * ch[4];
     return 0.25 * defringe_at(ch, 2) + 0.5 * defringe_at(ch, 3) + 0.25 * defringe_at(ch, 4);
 }
 
@@ -139,11 +132,17 @@ float ps_y_down(VsOut i) : SV_Target {
 
 float2 ps_uv_down(VsOut i) : SV_Target {
     float2 base = i.uv + float2(uv_shift_x, 0.0);
+    // UV runs at half the output luma dimensions; 2x the luma tap spacing
+    // (0.5 / out_w, 0.5 / out_h) places the four bilinear taps on pixel midpoints
+    // so a 2x downscale covers 100% of the 4x4 source footprint uniformly with
+    // BT.709 left-sited phase (instead of skipping 75% of source pixels).
+    float uv_step_x = 2.0 * step_x;
+    float uv_step_y = 2.0 * step_y;
     float3 c = 0.25 * (
-        src.Sample(smp, base + float2(-step_x, -step_y)).rgb +
-        src.Sample(smp, base + float2( step_x, -step_y)).rgb +
-        src.Sample(smp, base + float2(-step_x,  step_y)).rgb +
-        src.Sample(smp, base + float2( step_x,  step_y)).rgb
+        src.Sample(smp, base + float2(-uv_step_x, -uv_step_y)).rgb +
+        src.Sample(smp, base + float2( uv_step_x, -uv_step_y)).rgb +
+        src.Sample(smp, base + float2(-uv_step_x,  uv_step_y)).rgb +
+        src.Sample(smp, base + float2( uv_step_x,  uv_step_y)).rgb
     );
     float y = dot(c, float3(0.2126, 0.7152, 0.0722));
     float u = (c.b - y) / 1.8556;
@@ -152,7 +151,7 @@ float2 ps_uv_down(VsOut i) : SV_Target {
 }
 
 float ps_y_hdr(VsOut i) : SV_Target {
-    float3 c = hdr_to_srgb(src.Sample(smp, i.uv).rgb);
+    float3 c = hdr_to_srgb(src.Sample(smp, i.uv).rgb, inv_sdr_white);
     float y = dot(c, float3(0.2126, 0.7152, 0.0722));
     return (y * 219.0 + 16.0) / 255.0;
 }
@@ -167,25 +166,28 @@ float ps_y_down_hdr(VsOut i) : SV_Target {
         src.Sample(smp, i.uv + float2( step_x, -step_y)).rgb +
         src.Sample(smp, i.uv + float2(-step_x,  step_y)).rgb +
         src.Sample(smp, i.uv + float2( step_x,  step_y)).rgb
-    ));
+    ), inv_sdr_white);
     float y = dot(c, float3(0.2126, 0.7152, 0.0722));
     return (y * 219.0 + 16.0) / 255.0;
 }
 
 float2 ps_uv_down_hdr(VsOut i) : SV_Target {
     float2 base = i.uv + float2(uv_shift_x, 0.0);
+    float uv_step_x = 2.0 * step_x;
+    float uv_step_y = 2.0 * step_y;
     float3 c = hdr_to_srgb(0.25 * (
-        src.Sample(smp, base + float2(-step_x, -step_y)).rgb +
-        src.Sample(smp, base + float2( step_x, -step_y)).rgb +
-        src.Sample(smp, base + float2(-step_x,  step_y)).rgb +
-        src.Sample(smp, base + float2( step_x,  step_y)).rgb
-    ));
+        src.Sample(smp, base + float2(-uv_step_x, -uv_step_y)).rgb +
+        src.Sample(smp, base + float2( uv_step_x, -uv_step_y)).rgb +
+        src.Sample(smp, base + float2(-uv_step_x,  uv_step_y)).rgb +
+        src.Sample(smp, base + float2( uv_step_x,  uv_step_y)).rgb
+    ), inv_sdr_white);
     float y = dot(c, float3(0.2126, 0.7152, 0.0722));
     float u = (c.b - y) / 1.8556;
     float v = (c.r - y) / 1.5748;
     return float2((u * 224.0 + 128.0) / 255.0, (v * 224.0 + 128.0) / 255.0);
 }
-"#;
+"#
+);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -197,47 +199,6 @@ struct Consts {
 }
 
 const _: () = assert!(std::mem::size_of::<Consts>() == 16);
-
-/// The compiled shader: compiled once per process (nine of them took about
-/// 0.23 s on every new picture, e.g. each display switch, 2026-11-28).
-fn compile(entry: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
-    static CACHE: std::sync::Mutex<Vec<(String, Vec<u8>)>> = std::sync::Mutex::new(Vec::new());
-    let key = unsafe { format!("{}/{}", entry.display(), target.display()) };
-    if let Some((_, code)) = CACHE.lock().unwrap().iter().find(|(k, _)| *k == key) {
-        return Ok(code.clone());
-    }
-    let code = compile_now(entry, target)?;
-    let bytes = unsafe { std::slice::from_raw_parts(code.GetBufferPointer() as *const u8, code.GetBufferSize()) }.to_vec();
-    CACHE.lock().unwrap().push((key, bytes.clone()));
-    Ok(bytes)
-}
-
-fn compile_now(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
-    unsafe {
-        let mut code: Option<ID3DBlob> = None;
-        let mut errors: Option<ID3DBlob> = None;
-        if let Err(e) = D3DCompile(
-            HLSL.as_ptr() as *const _,
-            HLSL.len(),
-            PCSTR::null(),
-            None,
-            None,
-            entry,
-            target,
-            0,
-            0,
-            &mut code,
-            Some(&mut errors),
-        ) {
-            let msg = errors.map(|b| {
-                let p = std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize());
-                String::from_utf8_lossy(p).into_owned()
-            });
-            bail!("nv12 shader: {e} {}", msg.unwrap_or_default());
-        }
-        code.context("no shader code")
-    }
-}
 
 pub struct Nv12Views {
     srv: ID3D11ShaderResourceView,
@@ -269,14 +230,14 @@ impl ToNv12 {
     pub fn new_with_hdr(gpu: &Gpu, out: (u32, u32), inv_sdr_white: f32) -> Result<ToNv12> {
         unsafe {
             let create_ps = |entry: PCSTR, label: &str| -> Result<ID3D11PixelShader> {
-                let bytes = compile(entry, s!("ps_5_0"))?;
+                let bytes = compile_hlsl(HLSL, entry, s!("ps_5_0"))?;
                 let mut ps = None;
                 gpu.device
                     .CreatePixelShader(&bytes, None, Some(&mut ps))
                     .with_context(|| format!("CreatePixelShader({label})"))?;
                 ps.with_context(|| format!("no {label}"))
             };
-            let vs_bytes = compile(s!("vs_main"), s!("vs_5_0"))?;
+            let vs_bytes = compile_hlsl(HLSL, s!("vs_main"), s!("vs_5_0"))?;
             let mut vs = None;
             gpu.device.CreateVertexShader(&vs_bytes, None, Some(&mut vs)).context("CreateVertexShader")?;
 
@@ -387,8 +348,8 @@ impl ToNv12 {
             let mut dst_desc = D3D11_TEXTURE2D_DESC::default();
             dst_nv12.GetDesc(&mut dst_desc);
             if dst_desc.Width > self.out.0 || dst_desc.Height > self.out.1 {
-                // Pre-fill alignment padding with black (Y=0, UV=0.5) so edges stay dark instead of green.
-                gpu.ctx.ClearRenderTargetView(&rtv_y, &[0.0, 0.0, 0.0, 1.0]);
+                // Pre-fill alignment padding with black (Y=16, UV=128) so edges stay dark instead of green.
+                gpu.ctx.ClearRenderTargetView(&rtv_y, &[16.0 / 255.0, 0.0, 0.0, 1.0]);
                 gpu.ctx.ClearRenderTargetView(&rtv_uv, &[0.5, 0.5, 0.0, 1.0]);
             }
             Ok(Nv12Views { srv: srv.context("no srv")?, rtv_y, rtv_uv, downscale, hdr })
@@ -451,7 +412,7 @@ mod tests {
             (s!("ps_y_down_hdr"), s!("ps_5_0")),
             (s!("ps_uv_down_hdr"), s!("ps_5_0")),
         ] {
-            let blob = compile(entry, target).expect("nv12 HLSL compile failed");
+            let blob = compile_hlsl(HLSL, entry, target).expect("nv12 HLSL compile failed");
             assert!(!blob.is_empty());
         }
     }
@@ -472,5 +433,97 @@ mod tests {
         let views_sdr = conv.make_views(&gpu, &src_sdr, &dst).expect("make_views for BGRA");
         assert!(!views_sdr.hdr, "BGRA8 source texture must stay on SDR shader path");
         conv.run(&gpu, &views_sdr);
+    }
+
+    #[test]
+    fn uv_downscale_samples_all_source_pixels_uniformly() {
+        use windows::Win32::Graphics::{
+            Direct3D11::{
+                D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ,
+                D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+            },
+            Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
+        };
+
+        let Ok(gpu) = Gpu::default_adapter() else { return };
+        let (src_w, src_h) = (16u32, 16u32);
+        let (out_w, out_h) = (8u32, 8u32);
+        let conv = ToNv12::new_with_hdr(&gpu, (out_w, out_h), 1.0).expect("ToNv12");
+        let dst = crate::pipeline::nv12_texture(&gpu, out_w, out_h).expect("nv12_texture");
+
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Width: out_w,
+            Height: out_h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..Default::default()
+        };
+        let mut staging: Option<ID3D11Texture2D> = None;
+        unsafe { gpu.device.CreateTexture2D(&staging_desc, None, Some(&mut staging)) }.expect("staging");
+        let staging = staging.unwrap();
+
+        let run_pattern = |fill: &dyn Fn(u32, u32) -> [u8; 4]| -> (u8, u8) {
+            let mut pixels = vec![0u8; (src_w * src_h * 4) as usize];
+            for y in 0..src_h {
+                for x in 0..src_w {
+                    let off = ((y * src_w + x) * 4) as usize;
+                    pixels[off..off + 4].copy_from_slice(&fill(x, y));
+                }
+            }
+            let src_desc = D3D11_TEXTURE2D_DESC {
+                Width: src_w,
+                Height: src_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                ..Default::default()
+            };
+            let init = D3D11_SUBRESOURCE_DATA {
+                pSysMem: pixels.as_ptr() as *const _,
+                SysMemPitch: src_w * 4,
+                SysMemSlicePitch: 0,
+            };
+            let mut src: Option<ID3D11Texture2D> = None;
+            unsafe { gpu.device.CreateTexture2D(&src_desc, Some(&init), Some(&mut src)) }.expect("src");
+            let src = src.unwrap();
+            let views = conv.make_views(&gpu, &src, &dst).expect("make_views");
+            assert!(views.downscale);
+            conv.run(&gpu, &views);
+
+            unsafe {
+                gpu.ctx.CopyResource(&staging, &dst);
+                let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+                gpu.ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map)).expect("Map");
+                let pitch = map.RowPitch as usize;
+                // Sample interior UV texel (px=1, py=1) from the interleaved UV plane below Y.
+                let uv_base = (map.pData as *const u8).add(out_h as usize * pitch);
+                let row = std::slice::from_raw_parts(uv_base.add(pitch), out_w as usize);
+                let uv = (row[2], row[3]);
+                gpu.ctx.Unmap(&staging, 0);
+                uv
+            }
+        };
+
+        // Pure red on rows {4k+0, 4k+3} (50% of pixels; previously received 0.0 weight).
+        // Expected 50% red average: R=0.5 -> Y=0.1063, V=round((0.5-0.1063)/1.5748*224 + 128)=184.
+        let (_, v_rows) = run_pattern(&|_, y| if y % 4 == 0 || y % 4 == 3 { [0, 0, 255, 255] } else { [0, 0, 0, 255] });
+        assert!(
+            (180..=188).contains(&v_rows),
+            "previously skipped rows (y % 4 == 0 || 3) must contribute 50% chroma (got V={v_rows}, expected ~184)"
+        );
+
+        // Pure red on cols {4k+2, 4k+3} (50% of pixels; previously received 0.0 weight).
+        let (_, v_cols) = run_pattern(&|x, _| if x % 4 == 2 || x % 4 == 3 { [0, 0, 255, 255] } else { [0, 0, 0, 255] });
+        assert!(
+            (180..=188).contains(&v_cols),
+            "previously skipped cols (x % 4 == 2 || 3) must contribute 50% chroma (got V={v_cols}, expected ~184)"
+        );
     }
 }

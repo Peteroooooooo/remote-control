@@ -34,7 +34,11 @@ use tokio::sync::mpsc::UnboundedSender;
 use windows::Win32::{
     Foundation::RECT,
     Graphics::{
-        Direct3D11::{D3D11_BIND_RENDER_TARGET, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Texture2D},
+        Direct3D11::{
+            D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_FLAG, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE,
+            D3D11_MAP_READ, D3D11_MAP_WRITE, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+            D3D11_USAGE_STAGING, ID3D11Texture2D,
+        },
         Dxgi::{
             Common::{DXGI_FORMAT_AYUV, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
             IDXGIOutput1,
@@ -66,8 +70,6 @@ pub struct PipeConfig {
     /// 0 = encode at the display's size.
     pub max_width: u32,
     pub enc: EncOptions,
-    /// Ask for a smaller single frame instead of skipping (see `video_tx::SHRINKING`).
-    pub shrink: bool,
     /// Encode HEVC if this adapter has a hardware HEVC encoder (the viewer
     /// can decode it); H.264 otherwise or if it fails to start.
     pub hevc: bool,
@@ -75,7 +77,6 @@ pub struct PipeConfig {
     pub viewer444: bool,
 }
 
-#[derive(Default)]
 pub struct PipeShared {
     pub want_key: Arc<AtomicBool>,
     pub stop: AtomicBool,
@@ -92,9 +93,79 @@ pub struct PipeShared {
     /// Optional lightweight capture FPS cap from `Msg::Throttle` (`0` = full
     /// chosen fps, `>0` = throttle pacing without rebuilding the encoder).
     pub throttle_fps: AtomicU8,
+    /// The viewer is in the background (`Msg::Throttle` with `THROTTLE_AWAY`):
+    /// the picture pauses as for a public relay (`host::watch_path`).
+    pub viewer_away: AtomicBool,
     /// Optional single-window exclusive capture HWND (`0` = stream full monitor).
     pub target_window: AtomicU64,
     pub target_window_changed: AtomicBool,
+    /// Session start timestamp + last controller pointer-injection timestamp (ms since epoch),
+    /// so `cursor::watch` can distinguish host-local mouse motion from controller-driven moves.
+    pub session_epoch: Instant,
+    pub last_inject_ms: AtomicU64,
+    /// On-demand window-watcher mode (`proto::WIN_WATCH_*`), woken immediately on change/stop.
+    pub win_watch_mode: AtomicU8,
+    pub win_watch_wake: (Mutex<u64>, std::sync::Condvar),
+    pub pause_wake: (Mutex<u64>, std::sync::Condvar),
+}
+
+impl Default for PipeShared {
+    fn default() -> Self {
+        Self {
+            want_key: Arc::new(AtomicBool::new(false)),
+            stop: AtomicBool::new(false),
+            display: Mutex::new(RECT::default()),
+            monitors: crate::monitors::Selection::default(),
+            no_display: AtomicBool::new(false),
+            quality: Mutex::new(Quality::default()),
+            quality_changed: AtomicBool::new(false),
+            throttle_fps: AtomicU8::new(0),
+            viewer_away: AtomicBool::new(false),
+            target_window: AtomicU64::new(0),
+            target_window_changed: AtomicBool::new(false),
+            session_epoch: Instant::now(),
+            last_inject_ms: AtomicU64::new(0),
+            win_watch_mode: AtomicU8::new(crate::proto::WIN_WATCH_FULL),
+            win_watch_wake: (Mutex::new(0), std::sync::Condvar::new()),
+            pause_wake: (Mutex::new(0), std::sync::Condvar::new()),
+        }
+    }
+}
+
+impl PipeShared {
+    pub fn mark_pointer_inject(&self) {
+        let ms = self.session_epoch.elapsed().as_millis() as u64;
+        self.last_inject_ms.store(ms.max(1), Ordering::Relaxed);
+    }
+
+    pub fn set_win_watch_mode(&self, mode: u8) {
+        self.win_watch_mode.store(mode, Ordering::Relaxed);
+        self.wake_win_watch();
+    }
+
+    pub fn wake_win_watch(&self) {
+        let (lock, cv) = &self.win_watch_wake;
+        let mut seq = lock.lock().unwrap();
+        *seq = seq.wrapping_add(1);
+        cv.notify_all();
+    }
+
+    /// Wakes the capture loop out of a paused picture (see `stream`).
+    pub fn notify_wake(&self) {
+        let (lock, cv) = &self.pause_wake;
+        let mut seq = lock.lock().unwrap();
+        *seq = seq.wrapping_add(1);
+        cv.notify_all();
+    }
+
+    pub fn ms_since_pointer_inject(&self) -> u64 {
+        let last = self.last_inject_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            u64::MAX
+        } else {
+            (self.session_epoch.elapsed().as_millis() as u64).saturating_sub(last)
+        }
+    }
 }
 
 /// After a screen change, the same picture is encoded again for at most this
@@ -105,10 +176,10 @@ const REFINE: Duration = Duration::from_secs(4);
 /// scroll and steals its encode slot.
 const REFINE_IDLE: Duration = Duration::from_millis(80);
 /// ...or until ~330 ms of consecutive frames came out nearly empty
-/// (`refine_done`). The NVIDIA encoder above paused for up to 10 nearly
-/// empty frames before it went on refining.
+/// (`refine_done`), at most 15 frames at high frame rates. The NVIDIA encoder
+/// above paused for up to 10 nearly empty frames before it went on refining.
 fn refine_tiny_run(fps: u32) -> u32 {
-    (fps / 3).max(10)
+    (fps / 3).clamp(10, 15)
 }
 
 /// How long to wait in `cap.grab` given whether a frame is already pending and
@@ -132,6 +203,25 @@ fn capture_wait(has_pending: bool, refine_armed: bool, since_new: Duration, next
 fn refine_done(bytes: usize, budget: usize) -> bool {
     bytes < (budget / 10).max(250)
 }
+
+/// A refine frame of at least a quarter of its budget and within 10% of the
+/// one before. Intel QSV HEVC does this on a still picture even under VBR
+/// (~29 KB, half its budget, every frame, PSNR flat, ROG 2026-12-01): it pads
+/// to the rate instead of adding detail. Checked on QSV only, as the Media
+/// Foundation encoders (CBR) also give even frames while they still sharpen.
+fn refine_flat(bytes: usize, prev: usize, budget: usize) -> bool {
+    prev > 0 && bytes >= budget / 4 && bytes.abs_diff(prev) * 10 <= prev
+}
+
+/// That many such frames in a row end the refining.
+const REFINE_FLAT_RUN: u32 = 8;
+
+/// How long one frame may take in the encoder. 100 ms failed a single slow
+/// frame of Intel UHD (Tiger Lake) HEVC at 2560x1440 and dropped HEVC for the
+/// session (ROG, 2026-12-01).
+const ENCODE_TIMEOUT: Duration = Duration::from_millis(250);
+/// HEVC encoders built before H.264 takes over for the session.
+const HEVC_TRIES: u32 = 2;
 
 fn qpc() -> i64 {
     let mut v = 0;
@@ -324,6 +414,46 @@ pub fn yuv_texture(gpu: &Gpu, w: u32, h: u32, yuv444: bool) -> Result<ID3D11Text
     t.context("CreateTexture2D for the encoder")
 }
 
+fn nv12_staging_texture(gpu: &Gpu, w: u32, h: u32, cpu_access: D3D11_CPU_ACCESS_FLAG) -> Result<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_NV12,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: cpu_access.0 as u32,
+        MiscFlags: 0,
+    };
+    let mut t = None;
+    unsafe { gpu.device.CreateTexture2D(&desc, None, Some(&mut t))? };
+    t.context("CreateTexture2D NV12 staging")
+}
+
+/// Copies an NV12 surface (`height` luma rows + `height / 2` interleaved UV
+/// rows, each `width` active bytes) between buffers with arbitrary row pitches.
+unsafe fn copy_nv12_planes(
+    src: *const u8,
+    src_pitch: usize,
+    dst: *mut u8,
+    dst_pitch: usize,
+    width: usize,
+    height: usize,
+) {
+    let rows = height + height / 2;
+    if src_pitch == dst_pitch && src_pitch >= width {
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, rows * src_pitch) };
+    } else {
+        for r in 0..rows {
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.add(r * src_pitch), dst.add(r * dst_pitch), width);
+            }
+        }
+    }
+}
+
 /// Raises process priority, disables Windows 11 EcoQoS power throttling, and
 /// opts out of Windows 11 background timer-resolution ignoring while a
 /// streaming session is active, restoring defaults on drop.
@@ -439,6 +569,9 @@ struct RateQuirks {
     dies: bool,
     /// The HEVC encoder failed: H.264 for the rest of the session.
     no_hevc: bool,
+    /// HEVC encode failures so far; a single slow frame (sync timeout) gets a
+    /// fresh HEVC encoder before H.264 takes over for good.
+    hevc_failures: u32,
     /// 4:4:4 failed: 4:2:0 for the rest of the session.
     no_444: bool,
     /// WGC failed: DXGI duplication until then (see `open_capture`).
@@ -497,18 +630,62 @@ fn can_encode_444(gpu: &Gpu) -> bool {
     ok
 }
 
+/// Number of encoder input textures rotated in a ring so an async encoder
+/// (e.g. Intel Quick Sync MFT) never races with a capture shader overwriting the
+/// texture it is still encoding.
+const PIC_RING: usize = 4;
+
+struct PicRingSlots {
+    len: usize,
+    write_idx: usize,
+    ready_idx: Option<usize>,
+    generation: u64,
+    slot_gen: Vec<u64>,
+}
+
+impl PicRingSlots {
+    fn new(len: usize) -> Self {
+        let len = len.max(1);
+        Self { len, write_idx: 0, ready_idx: None, generation: 0, slot_gen: vec![0; len] }
+    }
+
+    fn write_slot(&self) -> usize {
+        self.write_idx
+    }
+
+    fn mark_written(&mut self) {
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.slot_gen[self.write_idx] = self.generation;
+        self.ready_idx = Some(self.write_idx);
+    }
+
+    fn encode_slot(&self) -> usize {
+        self.ready_idx.unwrap_or(self.write_idx)
+    }
+
+    fn slot_generation(&self, slot: usize) -> u64 {
+        self.slot_gen.get(slot).copied().unwrap_or(0)
+    }
+
+    fn after_encode(&mut self, encoded_slot: usize) {
+        if encoded_slot == self.write_idx {
+            self.write_idx = (self.write_idx + 1) % self.len;
+        }
+    }
+}
+
 /// The picture for the encoder, made from the captured image.
 enum Convert {
     /// Zero-copy path for `wgc::Agent`: runs `ToNv12` straight from the
-    /// acquired shared ring texture into `pic` during grab (no intermediate
-    /// 22 MB BGRA copy into `cap.image`).
-    Nv12Agent(crate::nv12::ToNv12, Vec<crate::nv12::Nv12Views>),
-    Nv12(crate::nv12::ToNv12, crate::nv12::Nv12Views),
-    Vp(Vp, vp::VpViews),
+    /// acquired shared ring texture into `pics[pic_idx]` during grab (no
+    /// intermediate 22 MB BGRA copy into `cap.image`).
+    Nv12Agent(crate::nv12::ToNv12, Vec<Vec<crate::nv12::Nv12Views>>),
+    Nv12(crate::nv12::ToNv12, Vec<crate::nv12::Nv12Views>),
+    Vp(Vp, Vec<vp::VpViews>),
     /// Zero-copy 4:4:4 path for `wgc::Agent`: runs `ToAyuv` straight from the
-    /// acquired shared ring texture into `pic` during grab.
-    AyuvAgent(crate::yuv444::ToAyuv, Vec<crate::yuv444::AyuvViews>),
-    Ayuv(crate::yuv444::ToAyuv, crate::yuv444::AyuvViews),
+    /// acquired shared ring texture into `pics[pic_idx]` during grab.
+    AyuvAgent(crate::yuv444::ToAyuv, Vec<Vec<crate::yuv444::AyuvViews>>),
+    Ayuv(crate::yuv444::ToAyuv, Vec<crate::yuv444::AyuvViews>),
 }
 
 /// Computes the active capture pacing FPS given the encoder's configured `fps`
@@ -558,6 +735,13 @@ impl Pace {
             _ => now + self.guard,
         }
     }
+
+    /// Next slot for still-frame refining: there is no display VSync pacing
+    /// idle refines, so always space by a full frame interval (never the loose
+    /// `0.5 / fps` VSync guard, which ran 60 Hz still refines at ~102–120 fps).
+    fn next_refine(&self, now: Instant) -> Instant {
+        now + self.interval
+    }
 }
 
 /// Whether to use this HEVC encoder when both ends can. Intel's Media
@@ -571,7 +755,7 @@ fn hevc_trusted(encoder: &str) -> bool {
 /// `bitrate` is the starting rate; the rate buffer is sized for it. With
 /// `yuv444` only HEVC 4:4:4: the picture is AYUV, which H.264 does not take.
 #[allow(clippy::too_many_arguments)]
-fn new_encoder(
+fn new_hw_encoder(
     gpu: &Gpu,
     w: u32,
     h: u32,
@@ -603,6 +787,215 @@ fn new_encoder(
     let mut e = make(Codec::H264)?;
     e.rekeys_on_rate_change |= quirks.rekeys;
     Ok(e)
+}
+
+/// How captured NV12 frames on `gpu` reach the active encoder.
+enum EncodeBridge {
+    /// Same adapter as the capture GPU: zero-copy direct encode.
+    Direct,
+    /// Cross-adapter hardware encode (e.g. display on NVIDIA dGPU in a hybrid
+    /// Optimus laptop where NVIDIA MFT fails under SYSTEM, encoded by Intel QSV).
+    CrossGpu {
+        alt_gpu: Gpu,
+        src_staging: ID3D11Texture2D,
+        dst_staging: ID3D11Texture2D,
+        dst_pics: Vec<ID3D11Texture2D>,
+        dst_gen: Vec<u64>,
+        width: u32,
+        height: u32,
+    },
+    /// Last-resort CPU software H.264 MFT when no hardware encoder works on any GPU.
+    Software {
+        src_staging: ID3D11Texture2D,
+        nv12_buf: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
+}
+
+impl EncodeBridge {
+    fn tag(&self) -> String {
+        match self {
+            EncodeBridge::Direct => String::new(),
+            EncodeBridge::CrossGpu { alt_gpu, .. } => format!(" [cross-GPU: {}]", alt_gpu.name),
+            EncodeBridge::Software { .. } => " [CPU fallback]".into(),
+        }
+    }
+
+    fn is_direct(&self) -> bool {
+        matches!(self, EncodeBridge::Direct)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rebuild_encoder(
+        &self,
+        gpu: &Gpu,
+        w: u32,
+        h: u32,
+        fps: u32,
+        cfg: &PipeConfig,
+        quirks: &RateQuirks,
+        bitrate: u32,
+        yuv444: bool,
+    ) -> Result<Encoder> {
+        match self {
+            EncodeBridge::Direct => new_hw_encoder(gpu, w, h, fps, cfg, quirks, bitrate, yuv444),
+            EncodeBridge::CrossGpu { alt_gpu, .. } => new_hw_encoder(alt_gpu, w, h, fps, cfg, quirks, bitrate, false),
+            EncodeBridge::Software { .. } => Encoder::new_software(w, h, fps, bitrate),
+        }
+    }
+
+    fn encode(
+        &mut self,
+        gpu: &Gpu,
+        enc: &mut Encoder,
+        pic: &ID3D11Texture2D,
+        slot: usize,
+        slot_gen: u64,
+        timeout: Duration,
+    ) -> Result<Option<crate::encode::Encoded>> {
+        match self {
+            EncodeBridge::Direct => enc.encode(pic, timeout),
+            EncodeBridge::CrossGpu { alt_gpu, src_staging, dst_staging, dst_pics, dst_gen, width, height } => {
+                if slot_gen == 0 || dst_gen.get(slot).copied() != Some(slot_gen) {
+                    unsafe {
+                        gpu.ctx.CopyResource(&*src_staging, pic);
+                        let mut src_map = D3D11_MAPPED_SUBRESOURCE::default();
+                        gpu.ctx
+                            .Map(&*src_staging, 0, D3D11_MAP_READ, 0, Some(&mut src_map))
+                            .context("Map cross-GPU src staging")?;
+                        let mut dst_map = D3D11_MAPPED_SUBRESOURCE::default();
+                        let map_dst = alt_gpu.ctx.Map(&*dst_staging, 0, D3D11_MAP_WRITE, 0, Some(&mut dst_map));
+                        match map_dst {
+                            Ok(()) => {
+                                copy_nv12_planes(
+                                    src_map.pData as *const u8,
+                                    src_map.RowPitch as usize,
+                                    dst_map.pData as *mut u8,
+                                    dst_map.RowPitch as usize,
+                                    *width as usize,
+                                    *height as usize,
+                                );
+                                alt_gpu.ctx.Unmap(&*dst_staging, 0);
+                                gpu.ctx.Unmap(&*src_staging, 0);
+                            }
+                            Err(e) => {
+                                gpu.ctx.Unmap(&*src_staging, 0);
+                                return Err(e).context("Map cross-GPU dst staging");
+                            }
+                        }
+                        alt_gpu.ctx.CopyResource(&dst_pics[slot], &*dst_staging);
+                        alt_gpu.ctx.Flush();
+                    }
+                    if let Some(g) = dst_gen.get_mut(slot) {
+                        *g = slot_gen;
+                    }
+                }
+                enc.encode(&dst_pics[slot], timeout)
+            }
+            EncodeBridge::Software { src_staging, nv12_buf, width, height } => {
+                unsafe {
+                    gpu.ctx.CopyResource(&*src_staging, pic);
+                    let mut src_map = D3D11_MAPPED_SUBRESOURCE::default();
+                    gpu.ctx
+                        .Map(&*src_staging, 0, D3D11_MAP_READ, 0, Some(&mut src_map))
+                        .context("Map software encoder src staging")?;
+                    copy_nv12_planes(
+                        src_map.pData as *const u8,
+                        src_map.RowPitch as usize,
+                        nv12_buf.as_mut_ptr(),
+                        *width as usize,
+                        *width as usize,
+                        *height as usize,
+                    );
+                    gpu.ctx.Unmap(&*src_staging, 0);
+                }
+                enc.encode_nv12(nv12_buf)
+            }
+        }
+    }
+}
+
+/// Opens the best available encoder for frames captured on `gpu`:
+/// 1. Same-adapter hardware encoder (zero-copy `EncodeBridge::Direct`).
+/// 2. Another hardware GPU adapter on the machine via NV12 staging transfer.
+/// 3. Windows built-in synchronous software H.264 MFT.
+#[allow(clippy::too_many_arguments)]
+fn open_encoder_with_fallback(
+    gpu: &Gpu,
+    w: u32,
+    h: u32,
+    fps: u32,
+    cfg: &PipeConfig,
+    quirks: &RateQuirks,
+    bitrate: u32,
+    yuv444: bool,
+) -> Result<(Encoder, EncodeBridge, (u32, u32))> {
+    if yuv444 {
+        let enc = new_hw_encoder(gpu, w, h, fps, cfg, quirks, bitrate, true)?;
+        return Ok((enc, EncodeBridge::Direct, (w, h)));
+    }
+    let primary_err = match new_hw_encoder(gpu, w, h, fps, cfg, quirks, bitrate, false) {
+        Ok(enc) => {
+            let pic_size = enc.preferred_input_size().unwrap_or((w, h));
+            return Ok((enc, EncodeBridge::Direct, pic_size));
+        }
+        Err(e) => e,
+    };
+
+    log!("hardware encoder on {} failed ({primary_err:#}); trying fallback adapters", gpu.name);
+    for adapter in Gpu::fallback_hardware_adapters(gpu.luid) {
+        let alt_gpu = match Gpu::new(adapter) {
+            Ok(g) => g,
+            Err(e) => {
+                log!("fallback adapter D3D11 init failed: {e:#}");
+                continue;
+            }
+        };
+        let enc = match new_hw_encoder(&alt_gpu, w, h, fps, cfg, quirks, bitrate, false) {
+            Ok(e) => e,
+            Err(e) => {
+                log!("fallback encoder on {} failed: {e:#}", alt_gpu.name);
+                continue;
+            }
+        };
+        let (pic_w, pic_h) = enc.preferred_input_size().unwrap_or((w, h));
+        let bridge_res = (|| -> Result<EncodeBridge> {
+            let src_staging = nv12_staging_texture(gpu, pic_w, pic_h, D3D11_CPU_ACCESS_READ)?;
+            let dst_staging = nv12_staging_texture(&alt_gpu, pic_w, pic_h, D3D11_CPU_ACCESS_WRITE)?;
+            let dst_pics = (0..PIC_RING)
+                .map(|_| yuv_texture(&alt_gpu, pic_w, pic_h, false))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(EncodeBridge::CrossGpu {
+                alt_gpu,
+                src_staging,
+                dst_staging,
+                dst_pics,
+                dst_gen: vec![0; PIC_RING],
+                width: pic_w,
+                height: pic_h,
+            })
+        })();
+        match bridge_res {
+            Ok(bridge) => {
+                log!("cross-adapter fallback active: {} on {} for display on {}", enc.name, match &bridge { EncodeBridge::CrossGpu { alt_gpu, .. } => alt_gpu.name.as_str(), _ => "" }, gpu.name);
+                return Ok((enc, bridge, (pic_w, pic_h)));
+            }
+            Err(e) => {
+                log!("cross-adapter staging bridge failed: {e:#}");
+            }
+        }
+    }
+
+    match Encoder::new_software(w, h, fps, bitrate) {
+        Ok(enc) => {
+            let src_staging = nv12_staging_texture(gpu, w, h, D3D11_CPU_ACCESS_READ)?;
+            let nv12_buf = vec![0u8; (w as usize) * (h as usize) * 3 / 2];
+            log!("no hardware encoder available; using {}", enc.name);
+            Ok((enc, EncodeBridge::Software { src_staging, nv12_buf, width: w, height: h }, (w, h)))
+        }
+        Err(sw_err) => Err(primary_err.context(format!("all hardware and software encoders failed (software: {sw_err:#})"))),
+    }
 }
 
 /// Why the stream of one picture ended.
@@ -711,21 +1104,23 @@ fn stream(
     // Mid-session (another picture) at the rate the link carries, not the
     // highest: the encoder's first frame is a key frame.
     let start_bps = (tx.bitrate() as u32).clamp(1_000_000, max_bps);
-    let mut enc = match new_encoder(gpu, w, h, fps, &cfg, quirks, start_bps, yuv444) {
-        Err(e) if yuv444 => {
-            log!("4:4:4 encoder: {e:#}; 4:2:0 from now on");
-            quirks.no_444 = true;
-            return Ok(Next::Picture);
-        }
-        r => r?,
-    };
-    if !yuv444 && cfg.hevc && enc.format != Codec::Hevc {
-        // HEVC encoder was unavailable or refused on this adapter; don't advertise 4:4:4 HEVC.
+    let (mut enc, mut bridge, (pic_w, pic_h)) =
+        match open_encoder_with_fallback(gpu, w, h, fps, &cfg, quirks, start_bps, yuv444) {
+            Err(e) if yuv444 => {
+                log!("4:4:4 encoder: {e:#}; 4:2:0 from now on");
+                quirks.no_444 = true;
+                return Ok(Next::Picture);
+            }
+            r => r?,
+        };
+    if !bridge.is_direct() || (!yuv444 && cfg.hevc && enc.format != Codec::Hevc) {
+        // HEVC 4:4:4 is only supported on the direct same-adapter hardware path.
         can444 = false;
     }
     let setup_t0 = Instant::now();
-    let (pic_w, pic_h) = if yuv444 { (w, h) } else { enc.preferred_input_size().unwrap_or((w, h)) };
-    let pic = yuv_texture(gpu, pic_w, pic_h, yuv444)?;
+    let pics = (0..PIC_RING)
+        .map(|_| yuv_texture(gpu, pic_w, pic_h, yuv444))
+        .collect::<Result<Vec<_>>>()?;
     let inv_sdr_white = cap.hdr_info.inv_sdr_white();
     let vp_in_cs = if cap.fp16 { vp::RGB_SCRGB } else { vp::RGB_FULL };
     let conv = if yuv444 {
@@ -733,12 +1128,12 @@ fn stream(
             if let Some(ring) = cap.agent_ring() {
                 let views = ring
                     .iter()
-                    .map(|t| shader.make_views(gpu, t, &pic))
+                    .map(|t| pics.iter().map(|p| shader.make_views(gpu, t, p)).collect::<Result<Vec<_>>>())
                     .collect::<Result<Vec<_>>>()?;
                 Ok(Convert::AyuvAgent(shader, views))
             } else {
                 let img = cap.image(gpu)?;
-                let views = shader.make_views(gpu, img, &pic)?;
+                let views = pics.iter().map(|p| shader.make_views(gpu, img, p)).collect::<Result<Vec<_>>>()?;
                 Ok(Convert::Ayuv(shader, views))
             }
         });
@@ -755,12 +1150,12 @@ fn stream(
             if let Some(ring) = cap.agent_ring() {
                 let views = ring
                     .iter()
-                    .map(|t| shader.make_views(gpu, t, &pic))
+                    .map(|t| pics.iter().map(|p| shader.make_views(gpu, t, p)).collect::<Result<Vec<_>>>())
                     .collect::<Result<Vec<_>>>()?;
                 Ok(Convert::Nv12Agent(shader, views))
             } else {
                 let img = cap.image(gpu)?;
-                let views = shader.make_views(gpu, img, &pic)?;
+                let views = pics.iter().map(|p| shader.make_views(gpu, img, p)).collect::<Result<Vec<_>>>()?;
                 Ok(Convert::Nv12(shader, views))
             }
         });
@@ -770,7 +1165,7 @@ fn stream(
                 log!("nv12 shader: {e:#}; falling back to VideoProcessor");
                 let vp = Vp::new(gpu, (cap.width, cap.height), (w, h), vp_in_cs, vp::YUV_709)?;
                 let img = cap.image(gpu)?;
-                let views = vp.make_views(img, 0, &pic)?;
+                let views = pics.iter().map(|p| vp.make_views(img, 0, p)).collect::<Result<Vec<_>>>()?;
                 Convert::Vp(vp, views)
             }
         }
@@ -780,7 +1175,7 @@ fn stream(
             log!("this video processor cannot rotate: the {}° display is sent sideways", cap.rotation);
         }
         let img = cap.image(gpu)?;
-        let views = vp.make_views(img, 0, &pic)?;
+        let views = pics.iter().map(|p| vp.make_views(img, 0, p)).collect::<Result<Vec<_>>>()?;
         Convert::Vp(vp, views)
     };
     log!("picture setup took {} ms", setup_t0.elapsed().as_millis());
@@ -790,20 +1185,21 @@ fn stream(
         String::new()
     };
     log!(
-        "capturing {}x{} at {refresh} Hz on {} with {}{hdr_tag}, encoding {w}x{h} {} at up to {fps} fps and {:.1} Mbps with {} ({quality:?})",
+        "capturing {}x{} at {refresh} Hz on {} with {}{hdr_tag}, encoding {w}x{h} {} at up to {fps} fps and {:.1} Mbps with {}{} ({quality:?})",
         cap.width,
         cap.height,
         gpu.name,
         cap.kind(),
         if yuv444 { "4:4:4" } else { "4:2:0" },
         max_bps as f64 / 1e6,
-        enc.name
+        enc.name,
+        bridge.tag(),
     );
     let info_msg = |enc: &Encoder, can444: bool| Msg::Info {
         width: w as u16,
         height: h as u16,
         encoder: enc.name.clone(),
-        streaming: Some(Streaming { fps: fps.min(255) as u8, max_kbps: max_bps / 1000, can444, yuv444, resends: true }),
+        streaming: Streaming { fps: fps.min(255) as u8, max_kbps: max_bps / 1000, can444, yuv444 },
     };
     let _ = info.send(info_msg(&enc, can444));
     if let Some(name) = desktop {
@@ -816,24 +1212,33 @@ fn stream(
     let mut cur_pace_fps = effective_pace_fps(fps, sh.throttle_fps.load(Ordering::Relaxed));
     let mut pace = Pace::new(cur_pace_fps, refresh);
     let full = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
+    let mut pic_slots = PicRingSlots::new(pics.len());
     // A capture that goes on from the last picture brings no new image while
     // the screen is still: start from the last one.
     let again = match &conv {
-        Convert::Nv12Agent(shader, views) => cap.again(|slot| shader.run(gpu, &views[slot])),
-        Convert::AyuvAgent(shader, views) => cap.again(|slot| shader.run_views(gpu, &views[slot])),
+        Convert::Nv12Agent(shader, views) => cap.again(|slot| shader.run(gpu, &views[slot][pic_slots.write_slot()])),
+        Convert::AyuvAgent(shader, views) => cap.again(|slot| shader.run_views(gpu, &views[slot][pic_slots.write_slot()])),
         _ => cap.has_image(),
     };
     if again {
+        if matches!(&conv, Convert::Nv12Agent(_, _) | Convert::AyuvAgent(_, _)) {
+            pic_slots.mark_written();
+        }
         log!("the new picture starts from the last image");
     }
     let mut pending: Option<i64> = again.then(qpc);
     let mut have_image = again;
-    let mut pic_dirty = again;
+    let mut pic_dirty = again && !matches!(&conv, Convert::Nv12Agent(_, _) | Convert::AyuvAgent(_, _));
     // Encoding the still picture again until then (see the module notes),
     // and how many nearly empty frames came out of that in a row.
     let mut refine_until: Option<Instant> = None;
     let mut tiny_run = 0u32;
     let mut refining = false;
+    // Earliest start of the next still-picture refine (a frame interval apart).
+    let mut refine_next: Option<Instant> = None;
+    // QSV refine frames in a row that came out large and about the same size.
+    let mut flat_run = 0u32;
+    let mut last_refine_bytes = 0usize;
     // This round of refining so far: frames, bytes, since when (for the log).
     let mut refined = (0u32, 0usize, Instant::now());
     let mut due: Option<Instant> = None;
@@ -900,7 +1305,12 @@ fn stream(
             refine_until = None;
             no_output_since = None;
             due = None;
-            std::thread::sleep(Duration::from_millis(50));
+            // Nothing to capture until the picture goes on (`notify_wake`).
+            let (lock, cv) = &sh.pause_wake;
+            let g = lock.lock().unwrap();
+            let _ = cv.wait_timeout_while(g, Duration::from_secs(1), |_| {
+                tx.is_paused() && !sh.stop.load(Ordering::Relaxed)
+            });
             continue;
         }
         if throttle > 0 {
@@ -913,17 +1323,19 @@ fn stream(
         let refine_armed = refine_until.is_some();
         let since_new = last_new_frame.elapsed();
         let next_slot = || due.map_or(Duration::ZERO, |d| d.saturating_duration_since(Instant::now()));
-        let wait = capture_wait(pending.is_some(), refine_armed, since_new, next_slot());
+        let refine_slot = || refine_next.map_or(Duration::ZERO, |d| d.saturating_duration_since(Instant::now()));
+        let slot = if pending.is_some() { next_slot() } else { next_slot().max(refine_slot()) };
+        let wait = capture_wait(pending.is_some(), refine_armed, since_new, slot);
         // Cap grab wait while throttled so unminimizing wakes and restores full FPS promptly.
         let wait = if throttle > 0 { wait.min(Duration::from_millis(50)) } else { wait };
         let wait_ms = wait.as_micros().div_ceil(1000) as u32;
         let grab_res = match &conv {
-            Convert::Nv12Agent(shader, views) => cap
-                .grab_agent_with(wait_ms, |slot| shader.run(gpu, &views[slot]))
-                .expect("Nv12Agent is only constructed for Agent capture"),
-            Convert::AyuvAgent(shader, views) => cap
-                .grab_agent_with(wait_ms, |slot| shader.run_views(gpu, &views[slot]))
-                .expect("AyuvAgent is only constructed for Agent capture"),
+            // The agent's slot is converted when it is encoded (below), not on
+            // every captured frame: a 144 Hz screen streamed at 60 fps brings
+            // more than twice as many.
+            Convert::Nv12Agent(_, _) | Convert::AyuvAgent(_, _) => cap
+                .grab_agent_with(wait_ms, |_| {})
+                .expect("agent conversions are only constructed for Agent capture"),
             _ => cap.grab(gpu, wait_ms),
         };
         let grab = match grab_res {
@@ -961,7 +1373,12 @@ fn stream(
             // A key frame was asked for while the screen is still: send the last image again.
             pending = Some(qpc());
         }
-        if pending.is_none() && have_image && refine_armed && last_new_frame.elapsed() >= REFINE_IDLE {
+        if pending.is_none()
+            && have_image
+            && refine_armed
+            && last_new_frame.elapsed() >= REFINE_IDLE
+            && refine_next.is_none_or(|t| Instant::now() >= t)
+        {
             pending = Some(qpc());
             refining = true;
         }
@@ -970,19 +1387,25 @@ fn stream(
             continue;
         }
         let expensive = enc.rekeys_on_rate_change || quirks.dies;
-        let shrink = cfg.shrink && !expensive;
-        let Plan::Encode { chosen, bitrate, normal, shrunk } = tx.plan(enc.bitrate, shrink) else {
-            // Drop this frame slot and pace to the next frame interval so we
-            // don't spin-call tx.plan() while the send buffer drains.
-            pending = None;
+        let Plan::Encode { chosen, normal } = tx.plan(enc.bitrate) else {
+            // Pace to the next frame slot so we don't spin-call tx.plan() while
+            // the send buffer drains. A real screen update stays pending: it
+            // may be the last one before the screen goes still.
+            if refining {
+                pending = None;
+                refine_next = Some(pace.next_refine(Instant::now()));
+            }
             due = Some(pace.next(due, Instant::now()));
             continue;
         };
         due = Some(pace.next(due, Instant::now()));
+        if refining {
+            refine_next = Some(pace.next_refine(Instant::now()));
+        }
         if enc.rekeys_on_rate_change && !quirks.rekeys {
             quirks.rekeys = true;
-            // Possibly found on a frame shrunk for that frame only: back to
-            // the chosen rate now rather than after the 3 s wait.
+            // Found on a rate change, such as the 2% test below: back to the
+            // chosen rate now rather than after the 3 s wait.
             if should_change(enc.bitrate, chosen, Duration::MAX, false) {
                 enc.set_bitrate(chosen);
             }
@@ -995,16 +1418,16 @@ fn stream(
             changed_at = Some(Instant::now());
             tried = true;
         } else if rate_cooldown_until.is_none_or(|t| Instant::now() >= t)
-            && should_change(enc.bitrate, if shrunk { bitrate } else { chosen }, last_change.elapsed(), expensive)
+            && should_change(enc.bitrate, chosen, last_change.elapsed(), expensive)
         {
-            let rate = if shrunk { bitrate } else { chosen };
+            let rate = chosen;
             if quirks.dies {
                 // A new encoder starts with a key frame, like a change on an
                 // encoder that rekeys anyway.
-                enc = new_encoder(gpu, w, h, fps, &cfg, quirks, rate, yuv444)?;
+                enc = bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, rate, yuv444)?;
                 no_output_since = None;
             } else if let Some(top) =
-                enc.max_bitrate().filter(|&top| !shrunk && rate > top && should_change(top, rate, last_change.elapsed(), true))
+                enc.max_bitrate().filter(|&top| rate > top && should_change(top, rate, last_change.elapsed(), true))
             {
                 // QSV goes no higher than the rate it was made with, and one
                 // made mid-session starts at the link's rate then (see above):
@@ -1013,7 +1436,7 @@ fn stream(
                 // rate. Room for twice the rate, so a climbing rate needs few of them.
                 let room = (rate as u64 * 2).min(max_bps as u64) as u32;
                 log!("encoder tops out at {:.1} Mbps, the rate is {:.1}: new encoder for up to {:.1}", top as f64 / 1e6, rate as f64 / 1e6, room as f64 / 1e6);
-                enc = new_encoder(gpu, w, h, fps, &cfg, quirks, room, yuv444)?;
+                enc = bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, room, yuv444)?;
                 if room > rate {
                     enc.set_bitrate(rate);
                 }
@@ -1042,24 +1465,57 @@ fn stream(
         }
         let t_enc = Instant::now();
         let enc_start_qpc = qpc();
+        let mut just_converted = false;
         match &conv {
-            Convert::Nv12Agent(_, _) | Convert::AyuvAgent(_, _) => pic_dirty = false,
-            Convert::Nv12(s, views) if pic_dirty => {
-                s.run(gpu, views);
+            // The slot grabbed last. When the agent took it back, a newer
+            // frame is on its way and is encoded next.
+            Convert::Nv12Agent(s, views) if pic_dirty => {
+                if cap.again(|slot| s.run(gpu, &views[slot][pic_slots.write_slot()])) {
+                    pic_slots.mark_written();
+                    just_converted = true;
+                }
                 pic_dirty = false;
+            }
+            Convert::AyuvAgent(a, views) if pic_dirty => {
+                if cap.again(|slot| a.run_views(gpu, &views[slot][pic_slots.write_slot()])) {
+                    pic_slots.mark_written();
+                    just_converted = true;
+                }
+                pic_dirty = false;
+            }
+            Convert::Nv12(s, views) if pic_dirty => {
+                s.run(gpu, &views[pic_slots.write_slot()]);
+                pic_slots.mark_written();
+                pic_dirty = false;
+                just_converted = true;
             }
             Convert::Vp(v, views) if pic_dirty => {
-                v.blt_views(views, full)?;
+                v.blt_views(&views[pic_slots.write_slot()], full)?;
+                pic_slots.mark_written();
                 pic_dirty = false;
+                just_converted = true;
             }
             Convert::Ayuv(a, views) if pic_dirty => {
-                a.run_views(gpu, views);
+                a.run_views(gpu, &views[pic_slots.write_slot()]);
+                pic_slots.mark_written();
                 pic_dirty = false;
+                just_converted = true;
             }
-            Convert::Nv12(_, _) | Convert::Vp(_, _) | Convert::Ayuv(_, _) => {}
+            Convert::Nv12Agent(_, _)
+            | Convert::AyuvAgent(_, _)
+            | Convert::Nv12(_, _)
+            | Convert::Vp(_, _)
+            | Convert::Ayuv(_, _) => {}
+        }
+        if just_converted {
+            unsafe { gpu.ctx.Flush() };
         }
         pending = None;
-        let r = match enc.encode(&pic, Duration::from_millis(100), None) {
+        let encode_idx = pic_slots.encode_slot();
+        let enc_res =
+            bridge.encode(gpu, &mut enc, &pics[encode_idx], encode_idx, pic_slots.slot_generation(encode_idx), ENCODE_TIMEOUT);
+        pic_slots.after_encode(encode_idx);
+        let r = match enc_res {
             Ok(None) if no_output_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(1) => {
                 Err(anyhow!("the encoder gave no frame for 1 s"))
             }
@@ -1074,14 +1530,19 @@ fn stream(
                 return Ok(Next::Picture);
             }
             Err(err) if enc.format == Codec::Hevc => {
-                log!("HEVC encoder failed ({err:#}); using H.264 from now on");
-                quirks.no_hevc = true;
+                quirks.hevc_failures += 1;
+                if quirks.hevc_failures < HEVC_TRIES {
+                    log!("HEVC encoder failed ({err:#}); trying a new HEVC encoder");
+                } else {
+                    log!("HEVC encoder failed ({err:#}); using H.264 from now on");
+                    quirks.no_hevc = true;
+                }
                 changed_at = None;
                 rate_cooldown_until = None;
                 no_output_since = None;
                 let prev_bitrate = enc.bitrate;
                 let init_bitrate = if quirks.dies { prev_bitrate } else { max_bps };
-                enc = new_encoder(gpu, w, h, fps, &cfg, quirks, init_bitrate, false)?;
+                enc = bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, init_bitrate, false)?;
                 if !quirks.dies && prev_bitrate < max_bps {
                     enc.set_bitrate(prev_bitrate);
                 }
@@ -1092,7 +1553,11 @@ fn stream(
                 pending = Some(shown_at);
                 continue;
             }
-            Err(err) if changed_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) => {
+            // Not QSV: it takes rate changes in place (a failed reset keeps the
+            // old rate), so its errors, such as one slow frame's sync timeout,
+            // say nothing about rate changes. Marking it would rebuild it, with
+            // a key frame, on every later change.
+            Err(err) if !enc.is_qsv() && changed_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) => {
                 log!("encoder died after a bitrate change ({err:#}); changing the bitrate by rebuilding it from now on");
                 quirks.dies = true;
                 changed_at = None;
@@ -1100,7 +1565,7 @@ fn stream(
                 no_output_since = None;
                 tried = true;
                 let prev_bitrate = enc.bitrate;
-                enc = new_encoder(gpu, w, h, fps, &cfg, quirks, prev_bitrate, yuv444)?;
+                enc = bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, prev_bitrate, yuv444)?;
                 if !yuv444 && enc.preferred_input_size().unwrap_or((w, h)) != (pic_w, pic_h) {
                     return Ok(Next::Picture);
                 }
@@ -1124,8 +1589,14 @@ fn stream(
             tiny_run = if refine_done(e.data.len(), budget) { tiny_run + 1 } else { 0 };
             refined.0 += 1;
             refined.1 += e.data.len();
+            let len = e.data.len();
+            flat_run = if enc.is_qsv() && refine_flat(len, last_refine_bytes, budget) { flat_run + 1 } else { 0 };
+            last_refine_bytes = len;
             if tiny_run >= refine_tiny_run(fps) {
                 log_refined(&refined, "nothing left to add");
+                refine_until = None;
+            } else if flat_run >= REFINE_FLAT_RUN {
+                log_refined(&refined, "the encoder pads instead of adding detail");
                 refine_until = None;
             }
         } else if !refine_done(e.data.len(), budget) {
@@ -1136,12 +1607,14 @@ fn stream(
             }
             refine_until = Some(Instant::now() + REFINE);
             tiny_run = 0;
+            flat_run = 0;
+            last_refine_bytes = 0;
         }
         let mut payload = Vec::with_capacity(e.data.len() + crate::proto::FRAME_HDR);
         let hevc = enc.format == Codec::Hevc;
         FrameHeader { key: e.key, hevc, yuv444: enc.yuv444, width: w as u16, height: h as u16, host_us }.write(&mut payload);
         payload.extend_from_slice(&e.data);
-        let f = tx.submit(&payload, normal, budget, shrunk, host_us, encode_us);
+        let f = tx.submit(&payload, normal, budget, host_us, encode_us);
         if crate::trace::on() {
             // The encoder hands frames out in order, one in flight, so the
             // start time belongs to this frame unless it came late (rare).
@@ -1326,9 +1799,9 @@ mod tests {
         // still refine; only frames under 250 B count as empty.
         assert!(!super::refine_done(500, 2_083));
         assert!(super::refine_done(200, 2_083));
-        assert_eq!(super::refine_tiny_run(60), 20);
-        assert_eq!(super::refine_tiny_run(120), 40);
-        assert_eq!(super::refine_tiny_run(144), 48);
+        assert_eq!(super::refine_tiny_run(60), 15);
+        assert_eq!(super::refine_tiny_run(120), 15);
+        assert_eq!(super::refine_tiny_run(144), 15);
         assert_eq!(super::refine_tiny_run(15), 10);
     }
 
@@ -1345,6 +1818,26 @@ mod tests {
         assert_eq!(super::capture_wait(false, true, ms(120), ms(12)), ms(12));
         // Pending real frames always honor next_slot directly.
         assert_eq!(super::capture_wait(true, true, ms(5), ms(4)), ms(4));
+    }
+
+    #[test]
+    fn still_refines_run_at_the_frame_rate() {
+        // 60 fps on a 60 Hz display: live frames keep the loose VSync guard,
+        // refines are a full frame apart (they ran at ~102-120 fps).
+        let pace = super::Pace::new(60, 60);
+        let now = Instant::now();
+        assert!(pace.next(None, now) - now < Duration::from_millis(9));
+        let gap = pace.next_refine(now) - now;
+        assert!(gap > Duration::from_millis(16) && gap < Duration::from_millis(17));
+    }
+
+    #[test]
+    fn padded_refines_stop() {
+        let budget = 62_000;
+        assert!(super::refine_flat(29_300, 29_300, budget), "QSV HEVC padding: big and flat");
+        assert!(!super::refine_flat(29_300, 0, budget), "nothing to compare with yet");
+        assert!(!super::refine_flat(20_000, 29_300, budget), "still shrinking");
+        assert!(!super::refine_flat(9_000, 9_100, budget), "small frames end by refine_done");
     }
 
     #[test]
@@ -1397,5 +1890,65 @@ mod tests {
             let got = sent_per_second(fps, hz);
             assert!((got - want).abs() <= 1.0, "{fps} fps from a {hz} Hz display: {got} a second");
         }
+    }
+
+    #[test]
+    fn pic_ring_slots_never_overwrite_in_flight_texture() {
+        let mut s = super::PicRingSlots::new(4);
+        assert_eq!(s.write_slot(), 0);
+        // Frame 1 captured and skipped before encode: stays on write slot 0.
+        s.mark_written();
+        assert_eq!(s.write_slot(), 0);
+        s.mark_written();
+        assert_eq!(s.encode_slot(), 0);
+        // Submitting slot 0 advances write_slot to 1 while slot 0 stays ready for refines.
+        s.after_encode(0);
+        assert_eq!(s.write_slot(), 1);
+        assert_eq!(s.encode_slot(), 0);
+        // Still-screen refine re-encodes slot 0 without moving write_slot off idle slot 1.
+        s.after_encode(s.encode_slot());
+        assert_eq!(s.write_slot(), 1);
+        assert_eq!(s.encode_slot(), 0);
+        // Next motion frame writes to slot 1 (distinct from slot 0), encodes it, advances to 2.
+        assert_eq!(s.write_slot(), 1);
+        s.mark_written();
+        let idx = s.encode_slot();
+        assert_eq!(idx, 1);
+        s.after_encode(idx);
+        assert_eq!(s.write_slot(), 2);
+        // Wraps cleanly around the 4-slot ring.
+        for expected in [2, 3, 0] {
+            assert_eq!(s.write_slot(), expected);
+            s.mark_written();
+            let e = s.encode_slot();
+            assert_eq!(e, expected);
+            s.after_encode(e);
+        }
+        assert_eq!(s.write_slot(), 1);
+    }
+
+    #[test]
+    fn copy_nv12_planes_handles_matching_and_mismatched_pitches() {
+        let (w, h) = (4usize, 4usize);
+        let rows = h + h / 2; // 4 Y + 2 UV = 6 rows
+        let src_pitch = 8usize;
+        let mut src = vec![0xAAu8; rows * src_pitch];
+        for r in 0..rows {
+            for c in 0..w {
+                src[r * src_pitch + c] = (r * 16 + c + 1) as u8;
+            }
+        }
+        // 1. Mismatched pitch -> tightly packed (dst_pitch == w)
+        let mut packed = vec![0u8; rows * w];
+        unsafe { super::copy_nv12_planes(src.as_ptr(), src_pitch, packed.as_mut_ptr(), w, w, h) };
+        for r in 0..rows {
+            for c in 0..w {
+                assert_eq!(packed[r * w + c], (r * 16 + c + 1) as u8);
+            }
+        }
+        // 2. Matching pitch -> bulk copy preserves active pixels
+        let mut same = vec![0u8; rows * src_pitch];
+        unsafe { super::copy_nv12_planes(src.as_ptr(), src_pitch, same.as_mut_ptr(), src_pitch, w, h) };
+        assert_eq!(same, src);
     }
 }

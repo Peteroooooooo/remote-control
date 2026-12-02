@@ -7,7 +7,6 @@
 use anyhow::{Context, Result, bail};
 use windows::{
     Win32::Graphics::{
-        Direct3D::{Fxc::D3DCompile, ID3DBlob},
         Direct3D11::{
             D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_UNORDERED_ACCESS, D3D11_BUFFER_DESC,
             D3D11_FEATURE_DATA_FORMAT_SUPPORT2, D3D11_FEATURE_FORMAT_SUPPORT2, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
@@ -22,9 +21,10 @@ use windows::{
     core::{PCSTR, s},
 };
 
-use crate::gpu::Gpu;
+use crate::gpu::{Gpu, compile_hlsl};
 
-const SHADER: &str = r#"
+const SHADER: &str = concat!(
+    r#"
 Texture2D<float4> src : register(t0);
 SamplerState smp : register(s0);
 RWTexture2D<unorm float4> dst : register(u0);
@@ -34,21 +34,9 @@ cbuffer size : register(b0) {
     float inv_sdr_white;
     float3 _pad;
 };
-
-float3 hdr_to_srgb(float3 c) {
-    c = max(c, 0.0) * inv_sdr_white;
-    float l = dot(c, float3(0.2126, 0.7152, 0.0722));
-    if (l > 0.85) {
-        float over = l - 0.85;
-        float l_new = 0.85 + 0.15 * (over / (over + 0.15));
-        c *= (l_new / l);
-    }
-    c = saturate(c);
-    float3 lo = c * 12.92;
-    float3 hi = 1.055 * pow(max(c, 0.0031308), 1.0 / 2.4) - 0.055;
-    return lerp(lo, hi, step(0.0031308, c));
-}
-
+"#,
+    crate::hdr::hdr_to_srgb_hlsl!(),
+    r#"
 float4 to_ayuv(float3 c) {
     float y = dot(c, float3(0.2126, 0.7152, 0.0722));
     float u = (c.b - y) / 1.8556;
@@ -86,7 +74,7 @@ void main_hdr(uint3 id : SV_DispatchThreadID) {
     uint w, h;
     dst.GetDimensions(w, h);
     if (id.x >= w || id.y >= h) return;
-    float3 c = hdr_to_srgb(src.SampleLevel(smp, (float2(id.xy) + 0.5) * inv_out, 0).rgb);
+    float3 c = hdr_to_srgb(src.SampleLevel(smp, (float2(id.xy) + 0.5) * inv_out, 0).rgb, inv_sdr_white);
     dst[id.xy] = to_ayuv(c);
 }
 
@@ -101,10 +89,11 @@ void main_down_hdr(uint3 id : SV_DispatchThreadID) {
         src.SampleLevel(smp, uv + float2( uv_step.x, -uv_step.y), 0).rgb +
         src.SampleLevel(smp, uv + float2(-uv_step.x,  uv_step.y), 0).rgb +
         src.SampleLevel(smp, uv + float2( uv_step.x,  uv_step.y), 0).rgb
-    ));
+    ), inv_sdr_white);
     dst[id.xy] = to_ayuv(c);
 }
-"#;
+"#
+);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -116,46 +105,6 @@ struct Consts {
 }
 
 const _: () = assert!(std::mem::size_of::<Consts>() == 32);
-
-/// The compiled shader: compiled once per process, not for every new picture.
-fn compile(entry: PCSTR) -> Result<Vec<u8>> {
-    static CACHE: std::sync::Mutex<Vec<(String, Vec<u8>)>> = std::sync::Mutex::new(Vec::new());
-    let key = unsafe { entry.display() }.to_string();
-    if let Some((_, code)) = CACHE.lock().unwrap().iter().find(|(k, _)| *k == key) {
-        return Ok(code.clone());
-    }
-    let code = compile_now(entry)?;
-    let bytes = unsafe { std::slice::from_raw_parts(code.GetBufferPointer() as *const u8, code.GetBufferSize()) }.to_vec();
-    CACHE.lock().unwrap().push((key, bytes.clone()));
-    Ok(bytes)
-}
-
-fn compile_now(entry: PCSTR) -> Result<ID3DBlob> {
-    unsafe {
-        let mut code: Option<ID3DBlob> = None;
-        let mut errors: Option<ID3DBlob> = None;
-        if let Err(e) = D3DCompile(
-            SHADER.as_ptr() as *const _,
-            SHADER.len(),
-            PCSTR::null(),
-            None,
-            None,
-            entry,
-            s!("cs_5_0"),
-            0,
-            0,
-            &mut code,
-            Some(&mut errors),
-        ) {
-            let msg = errors.map(|b| {
-                let p = std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize());
-                String::from_utf8_lossy(p).into_owned()
-            });
-            bail!("4:4:4 shader: {e} {}", msg.unwrap_or_default());
-        }
-        code.context("no shader code")
-    }
-}
 
 pub struct AyuvViews {
     srv: ID3D11ShaderResourceView,
@@ -197,7 +146,7 @@ impl ToAyuv {
         }
         unsafe {
             let create_cs = |entry: PCSTR, label: &str| -> Result<ID3D11ComputeShader> {
-                let bytes = compile(entry)?;
+                let bytes = compile_hlsl(SHADER, entry, s!("cs_5_0"))?;
                 let mut cs = None;
                 gpu.device.CreateComputeShader(&bytes, None, Some(&mut cs))?;
                 cs.with_context(|| format!("no {label}"))
@@ -333,7 +282,7 @@ mod tests {
     #[test]
     fn hlsl_444_sdr_and_hdr_shaders_compile() {
         for entry in [s!("main"), s!("main_down"), s!("main_hdr"), s!("main_down_hdr")] {
-            let blob = compile(entry).expect("yuv444 HLSL compile failed");
+            let blob = compile_hlsl(SHADER, entry, s!("cs_5_0")).expect("yuv444 HLSL compile failed");
             assert!(!blob.is_empty());
         }
     }

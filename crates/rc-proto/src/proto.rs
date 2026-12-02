@@ -1,54 +1,96 @@
-//! Wire protocol shared between desktop host/viewer and mobile controllers.
-//! All integers are big-endian. Byte-for-byte compatible with `apps/remote-control/src/proto.rs`.
+//! Messages on the control stream and the header in front of each video frame.
+//! All integers are big-endian.
+//!
+//! Control stream (reliable, opened by the viewer): each message is
+//! `u32 length` + `u8 type` + body, where length counts the type byte and body.
+//! Type numbers: 1-19 core, 20-29 clipboard, 30-39 cursor, 40-49 keyboard,
+//! 50-59 service mode, 60-69 meeting (on its own ALPN, see `meet`), 70-79 displays,
+//! 80-89 audio.
 
 use anyhow::{Result, bail};
 
+/// 3: the hello carries a device proof; the host may ask its user first.
 pub const ALPN: &[u8] = b"rc/desktop/3";
+/// Meeting between the cores of two devices (`Msg::MeetHi` and its answers).
 pub const MEET_ALPN: &[u8] = b"rc/meet/1";
 
+pub const EVENT_NONE: u8 = 0;
+/// I put you in my device list.
+pub const EVENT_REMEMBER: u8 = 1;
+/// I deleted you from my device list.
+pub const EVENT_FORGET: u8 = 2;
+/// I want us to remember each other (you are not in my list yet).
+pub const EVENT_ASK: u8 = 3;
+/// I did not agree to remember each other.
+pub const EVENT_NO: u8 = 4;
+
+/// I have not met you (no code, not on my LAN, not in my list).
+pub const REFUSE_UNKNOWN: u8 = 1;
+/// I deleted you from my device list.
+pub const REFUSE_FORGOTTEN: u8 = 2;
+/// The connection code is over an hour old and was never used.
+pub const REFUSE_CODE_EXPIRED: u8 = 3;
+/// Another device used the connection code first.
+pub const REFUSE_CODE_USED: u8 = 4;
+/// The code was revoked, or its sender restarted since.
+pub const REFUSE_CODE_UNKNOWN: u8 = 5;
+
+/// Application close codes on the desktop connection (0 is a normal end).
+/// The host has not met the viewer (no connection code, not on its LAN, not
+/// in its device list).
+pub const CLOSE_NOT_MET: u32 = 1;
+pub const CLOSE_BUSY: u32 = 2;
+/// The host's computer is restarting, shutting down or signing out.
+pub const CLOSE_SHUTDOWN: u32 = 3;
+/// The host program was closed or stopped (the service, the lobby, Ctrl+C).
+pub const CLOSE_STOPPED: u32 = 4;
+/// The host's user said no (now or earlier in this run).
+pub const CLOSE_DENIED: u32 = 5;
+/// Nobody answered the host's confirmation within 30 s.
+pub const CLOSE_NO_ANSWER: u32 = 6;
+/// The host is locked or at the login screen and the viewer is not one of its own computers.
+pub const CLOSE_LOCKED: u32 = 7;
+/// Only a public relay was left between the two for too long.
+pub const CLOSE_NO_DIRECT: u32 = 8;
+/// The host's user clicked "disconnect".
+pub const CLOSE_DISCONNECTED: u32 = 9;
+/// The host node is handing off to/from the background service and will be back shortly.
+pub const CLOSE_HANDOFF: u32 = 10;
+
+
+/// Largest control message accepted. Bulk data (clipboard) goes on its own streams.
 pub const MAX_MSG: usize = 1 << 20;
 
+/// First byte of a unidirectional stream: what it carries.
 pub const STREAM_CLIPBOARD: u8 = 1;
+/// First byte of a bidirectional stream: a file of the other side's copied files (`clipfiles`).
 pub const STREAM_FILE: u8 = 2;
+/// First byte of a unidirectional stream: lossless PCM audio frames (`audio`).
 pub const STREAM_AUDIO: u8 = 3;
+/// First byte of a unidirectional auxiliary stream: low-priority `AppIcon` / `WindowThumb` frames.
+pub const STREAM_AUX: u8 = 4;
 
+/// Video payload header: flags, stream width, stream height, host time from
+/// the screen update to the encoded frame in microseconds.
 pub const FRAME_HDR: usize = 1 + 2 + 2 + 4;
 const F_KEY: u8 = 1;
 const F_HEVC: u8 = 2;
 const F_444: u8 = 4;
 
+/// Hello capability bits: what the viewer can decode besides H.264.
 pub const CAN_HEVC: u8 = 1;
+/// HEVC Main 4:4:4, decoded to AYUV and drawn (文字清晰).
 pub const CAN_HEVC444: u8 = 2;
+/// Viewer never consumes host window list/thumbnails (desktop PC viewer);
+/// host skips spawning `watch_windows` entirely.
+pub const CAN_NO_WINDOWS: u8 = 4;
 
-pub const EVENT_NONE: u8 = 0;
-pub const EVENT_REMEMBER: u8 = 1;
-pub const EVENT_FORGET: u8 = 2;
-pub const EVENT_ASK: u8 = 3;
-pub const EVENT_NO: u8 = 4;
+/// `Msg::WatchWindows` modes: off, window list + icons only, or full (with live thumbnails).
+pub const WIN_WATCH_OFF: u8 = 0;
+pub const WIN_WATCH_LIST: u8 = 1;
+pub const WIN_WATCH_FULL: u8 = 2;
 
-pub const REFUSE_UNKNOWN: u8 = 1;
-pub const REFUSE_FORGOTTEN: u8 = 2;
-pub const REFUSE_CODE_EXPIRED: u8 = 3;
-pub const REFUSE_CODE_USED: u8 = 4;
-pub const REFUSE_CODE_UNKNOWN: u8 = 5;
-
-pub const CLOSE_NOT_MET: u32 = 1;
-pub const CLOSE_BUSY: u32 = 2;
-pub const CLOSE_SHUTDOWN: u32 = 3;
-pub const CLOSE_STOPPED: u32 = 4;
-pub const CLOSE_DENIED: u32 = 5;
-pub const CLOSE_NO_ANSWER: u32 = 6;
-pub const CLOSE_LOCKED: u32 = 7;
-pub const CLOSE_NO_DIRECT: u32 = 8;
-pub const CLOSE_DISCONNECTED: u32 = 9;
-pub const CLOSE_HANDOFF: u32 = 10;
-
-pub const HINT_NONE: u8 = 0;
-pub const HINT_NO_DISPLAY: u8 = 1;
-pub const HINT_UAC: u8 = 2;
-pub const HINT_LOCKED: u8 = 3;
-pub const HINT_NO_SAS: u8 = 10;
-
+/// Largest cursor side sent (256 × 256 × 4 bytes is 256 KB on the control stream).
 pub const MAX_CURSOR_SIDE: u16 = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -57,7 +99,14 @@ pub struct CursorImage {
     pub height: u16,
     pub hot_x: u16,
     pub hot_y: u16,
+    /// True physical size rendered on the host monitor (accounts for Windows
+    /// Accessibility `CursorBaseSize` and monitor DPI bucket scaling).
+    pub disp_w: u16,
+    pub disp_h: u16,
+    /// 32-bit BGRA rows, top-down; empty for a monochrome cursor.
     pub color: Vec<u8>,
+    /// 1-bit AND mask rows, each padded to 16 bits as CreateBitmap wants.
+    /// A monochrome cursor has its XOR mask rows after them (2 × height rows).
     pub mask: Vec<u8>,
 }
 
@@ -71,36 +120,45 @@ impl CursorImage {
     }
 
     pub fn mask_rows(&self) -> usize {
-        if self.is_color() {
-            self.height as usize
-        } else {
-            self.height as usize * 2
-        }
+        if self.is_color() { self.height as usize } else { self.height as usize * 2 }
     }
 
+    pub fn display_size(&self) -> (u16, u16) {
+        let w = if self.disp_w > 0 { self.disp_w } else { self.width };
+        let h = if self.disp_h > 0 { self.disp_h } else { self.height };
+        (w, h)
+    }
+
+    /// Sizes agree and are within limits (the image comes from the network).
     pub fn valid(&self) -> bool {
-        if self.width == 0
-            || self.height == 0
-            || self.width > MAX_CURSOR_SIDE
-            || self.height > MAX_CURSOR_SIDE
-        {
-            return false;
-        }
-        let mask_ok = self.mask.len() == Self::stride(self.width) * self.mask_rows();
-        let color_ok =
-            self.color.is_empty() || self.color.len() == self.width as usize * self.height as usize * 4;
-        mask_ok && color_ok
+        let (w, h) = (self.width as usize, self.height as usize);
+        (1..=MAX_CURSOR_SIDE as usize).contains(&w)
+            && (1..=MAX_CURSOR_SIDE as usize).contains(&h)
+            && self.hot_x < self.width
+            && self.hot_y < self.height
+            && self.disp_w <= 2048
+            && self.disp_h <= 2048
+            && (self.color.is_empty() || self.color.len() == w * h * 4)
+            && self.mask.len() == Self::stride(self.width) * self.mask_rows()
     }
 }
 
+/// What the viewer wants the picture to be (its 画面 menu). The host picks
+/// the largest picture within every limit set, never larger than its display.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Quality {
+    /// Fit inside this many pixels (the viewer's screen, for 自动); 0 = no box.
     pub fit_w: u16,
     pub fit_h: u16,
+    /// The shorter side at most this (1440, 1080, 720); 0 = no limit.
     pub short: u16,
+    /// Frames per second; 0 = 60.
     pub fps: u8,
+    /// Highest bitrate in kbit/s; 0 = by picture size and frame rate.
     pub kbps: u32,
+    /// YUV 4:4:4 if both ends can (sharp coloured text).
     pub yuv444: bool,
+    /// The frame rate is 自动: the host may lower it on a slow link.
     pub auto_fps: bool,
 }
 
@@ -116,49 +174,54 @@ impl Quality {
     }
 
     fn read(r: &mut R) -> Result<Quality> {
-        let mut q = Quality {
+        Ok(Quality {
             fit_w: r.u16()?,
             fit_h: r.u16()?,
             short: r.u16()?,
             fps: r.u8()?,
             kbps: r.u32()?,
-            yuv444: false,
-            auto_fps: false,
-        };
-        q.yuv444 = r.u8()? != 0;
-        if let Ok(b) = r.u8() {
-            q.auto_fps = b != 0;
-        }
-        Ok(q)
+            yuv444: r.u8()? != 0,
+            auto_fps: r.u8()? != 0,
+        })
     }
 }
 
+/// What the host streams now, after the viewer's `Quality`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Streaming {
     pub fps: u8,
+    /// The highest bitrate, kbit/s.
     pub max_kbps: u32,
+    /// Both ends can do 4:4:4 (the menu offers it).
     pub can444: bool,
     pub yuv444: bool,
-    pub resends: bool,
 }
+
+/// `AudioCfg::host_volume` sentinel: leave the host's speaker volume untouched
+/// (or restore the original volume if this session previously overrode it).
+pub const HOST_VOL_UNCHANGED: u8 = 255;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AudioCfg {
     pub enabled: bool,
+    /// 1 = mono, 2 = stereo.
     pub channels: u8,
-    pub mute_host: bool,
+    /// false = Opus 48 kHz, true = Lossless 24-bit PCM at min(host, viewer) sample rate.
     pub lossless: bool,
+    /// Viewer's output device native sample rate in Hz (0 = unspecified / no cap).
     pub max_rate_hz: u32,
+    /// Target host speaker volume (`0..=100`, 0 mutes the speakers), or `HOST_VOL_UNCHANGED` (`255`).
+    pub host_volume: u8,
 }
 
 impl Default for AudioCfg {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             channels: 2,
-            mute_host: false,
             lossless: false,
-            max_rate_hz: 48_000,
+            max_rate_hz: 0,
+            host_volume: HOST_VOL_UNCHANGED,
         }
     }
 }
@@ -166,7 +229,9 @@ impl Default for AudioCfg {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameHeader {
     pub key: bool,
+    /// HEVC instead of H.264.
     pub hevc: bool,
+    /// HEVC Main 4:4:4 (a new decoder for it).
     pub yuv444: bool,
     pub width: u16,
     pub height: u16,
@@ -175,11 +240,7 @@ pub struct FrameHeader {
 
 impl FrameHeader {
     pub fn write(&self, out: &mut Vec<u8>) {
-        out.push(
-            if self.key { F_KEY } else { 0 }
-                | if self.hevc { F_HEVC } else { 0 }
-                | if self.yuv444 { F_444 } else { 0 },
-        );
+        out.push(if self.key { F_KEY } else { 0 } | if self.hevc { F_HEVC } else { 0 } | if self.yuv444 { F_444 } else { 0 });
         out.extend_from_slice(&self.width.to_be_bytes());
         out.extend_from_slice(&self.height.to_be_bytes());
         out.extend_from_slice(&self.host_us.to_be_bytes());
@@ -201,36 +262,109 @@ impl FrameHeader {
     }
 }
 
+/// Once a second from host to viewer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HostStats {
     pub fps: u16,
     pub kbps: u32,
+    /// Per mille of due frames.
     pub skipped_pm: u16,
-    pub shrunk_pm: u16,
     pub frame_rtt_p50_us: u32,
     pub frame_rtt_p95_us: u32,
+    /// Screen update to encoded frame.
     pub host_p50_us: u32,
     pub host_p95_us: u32,
+    /// Of that: colour conversion plus encoding.
     pub encode_p50_us: u32,
     pub encode_p95_us: u32,
+    /// 0 = none, 1 = direct, 2 = relay.
     pub path: u8,
     pub path_rtt_us: u32,
+    /// The bitrate the rate controller allows right now (what is sent can be
+    /// far lower when the screen is still).
     pub rate_kbps: u32,
+    /// Encoded frame size as a percentage of the size asked for: median and largest.
     pub size_p50_pct: u16,
     pub size_max_pct: u16,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VdisplaySpec {
+    pub width: u16,
+    pub height: u16,
+    pub hz: u16,
+    pub dpi_percent: u16,
+}
+
+impl VdisplaySpec {
+    fn write(&self, w: &mut W) {
+        w.u16(self.width).u16(self.height).u16(self.hz).u16(self.dpi_percent);
+    }
+
+    fn read(r: &mut R) -> Result<Self> {
+        Ok(Self {
+            width: r.u16()?,
+            height: r.u16()?,
+            hz: r.u16()?,
+            dpi_percent: r.u16()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VdisplayHello {
+    pub auto_spec: VdisplaySpec,
+    /// `0` = first time (prompt if no displays), `1` = use `auto_spec`, `2` = use `saved_spec`.
+    pub auto_mode: u8,
+    pub saved_spec: VdisplaySpec,
+    pub last_display_id: String,
+    pub read_only: bool,
+}
+
+impl VdisplayHello {
+    fn write(&self, w: &mut W) {
+        self.auto_spec.write(w);
+        w.u8(self.auto_mode);
+        self.saved_spec.write(w);
+        w.str(&self.last_display_id).u8(self.read_only as u8);
+    }
+
+    fn read(r: &mut R) -> Result<Self> {
+        Ok(Self {
+            auto_spec: VdisplaySpec::read(r)?,
+            auto_mode: r.u8()?,
+            saved_spec: VdisplaySpec::read(r)?,
+            last_display_id: r.str()?,
+            read_only: r.u8()? != 0,
+        })
+    }
+}
+
+/// One of the host's displays, as placed on its virtual desktop.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MonitorDesc {
+    /// The DXGI device name, e.g. `\\.\DISPLAY2`.
     pub name: String,
+    /// Stable display ID: virtual display UUID, or DXGI device name for physical displays.
+    pub id: String,
     pub x: i32,
     pub y: i32,
     pub width: u32,
     pub height: u32,
     pub primary: bool,
+    /// Degrees clockwise: 0, 90, 180 or 270.
     pub rotation: u16,
+    /// Refresh rate in Hz (e.g. 60, 120, 144).
+    pub hz: u16,
+    /// True if this is a virtual display managed by SudoVDA.
+    pub is_virtual: bool,
+    /// Virtual display kind (`VDISP_KIND_*`).
+    pub kind: u8,
+    /// 1-based virtual display slot (`虚拟屏 1`, ...); 0 for physical displays.
+    pub slot: u8,
 }
 
+/// One visible top-level window running on the host desktop.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WindowDesc {
     pub hwnd: u64,
@@ -248,175 +382,137 @@ pub struct WindowDesc {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Msg {
-    Hello {
-        max_kbps: u32,
-        fps: u8,
-        caps: u8,
-        proof: String,
-        quality: Option<Quality>,
-    },
+    /// Viewer -> host, first message. caps: CAN_HEVC. `proof`: an `rcd1`
+    /// device proof when the viewer connects with a session key of its own
+    /// (see `ident`), empty when it connects with its device key.
+    Hello { caps: u8, proof: String, quality: Quality, vdisplay: VdisplayHello },
+    /// Viewer -> host: the picture should be like this from now on.
     Quality(Quality),
+    /// Host -> viewer: the host's user is being asked to allow this session.
     Waiting,
-    Paused {
-        on: bool,
-    },
-    MouseMove {
-        x: u16,
-        y: u16,
-    },
-    MouseButton {
-        button: u8,
-        down: bool,
-    },
-    Wheel {
-        delta: i16,
-        horizontal: bool,
-    },
-    Key {
-        scan: u16,
-        down: bool,
-    },
-    TextInput {
-        text: String,
-    },
-    TextFocus {
-        editable: bool,
-    },
-    Touch {
-        id: u8,
-        phase: u8,
-        x: u16,
-        y: u16,
-    },
-    /// Precision touchpad gesture (`phase`: 0 scroll_start, 1 scroll_move, 2 scroll_end,
-    /// 3 pinch_start, 4 pinch_update, 5 pinch_end).
-    Touchpad {
-        phase: u8,
-        dx: i16,
-        dy: i16,
-        scale_milli: u16,
-    },
-    /// Stylus/pen input (`phase`: 0 hover, 1 down, 2 move, 3 up, 4 cancel; `flags`: bit0 barrel, bit1 eraser).
-    Pen {
-        phase: u8,
-        x: u16,
-        y: u16,
-        pressure: u16,
-        tilt_x: i8,
-        tilt_y: i8,
-        flags: u8,
-    },
-    /// External physical mouse relative delta (Android `requestPointerCapture`).
-    MouseDelta {
-        dx: i16,
-        dy: i16,
-    },
+    /// Host -> viewer: the picture stops (on) because the only way left goes
+    /// through a public relay, or goes on again (off).
+    Paused { on: bool },
+    /// Viewer -> host. Position over the whole stream, 0..=65535 on each axis.
+    MouseMove { x: u16, y: u16 },
+    /// 0 left, 1 right, 2 middle, 3 back, 4 forward.
+    MouseButton { button: u8, down: bool },
+    /// Wheel delta in WHEEL_DELTA units (120 per notch).
+    Wheel { delta: i16, horizontal: bool },
+    /// Set-1 scan code; 0xE0xx for extended keys.
+    Key { scan: u16, down: bool },
+    /// Viewer -> host: direct UTF-8 text input (Chinese/voice IME), injected via KEYEVENTF_UNICODE.
+    TextInput { text: String },
+    /// Viewer -> host: stylus/pen input (`phase`: 0 hover, 1 down, 2 move, 3 up, 4 cancel).
+    Pen { phase: u8, x: u16, y: u16, pressure: u16, tilt_x: i8, tilt_y: i8, flags: u8 },
+    /// Viewer -> host: external physical mouse relative motion.
+    MouseDelta { dx: i16, dy: i16 },
+    /// Viewer lost focus: let go of every key and button.
     ReleaseAll,
     RequestKeyframe,
-    Ping {
-        t_us: u64,
-    },
-    Pong {
-        t_us: u64,
-    },
-    Info {
-        width: u16,
-        height: u16,
-        encoder: String,
-        streaming: Option<Streaming>,
-    },
+    Ping { t_us: u64 },
+    Pong { t_us: u64 },
+    /// Host -> viewer, sent before the first frame and whenever the stream changes.
+    Info { width: u16, height: u16, encoder: String, streaming: Streaming },
     Stats(HostStats),
-    Probe {
-        x: u16,
-        y: u16,
-    },
-    ProbeReply {
-        x: u16,
-        y: u16,
-    },
+    /// Viewer -> host: move the cursor here and report where it ended up.
+    Probe { x: u16, y: u16 },
+    ProbeReply { x: u16, y: u16 },
+    /// Viewer -> host: press Ctrl+Alt+Del (service mode only).
     SendSas,
-    Desktop {
-        name: String,
-    },
-    CursorShape {
-        id: u32,
-        image: CursorImage,
-    },
-    CursorUse {
-        id: u32,
-    },
+    /// Host -> viewer: the input desktop the host now shows ("Default", or
+    /// "Winlogon" for the UAC prompt, lock, login and Ctrl+Alt+Del screens).
+    Desktop { name: String },
+    /// Host -> viewer: a new cursor image, shown from now on and kept under `id`.
+    CursorShape { id: u32, image: CursorImage },
+    /// Host -> viewer: show the image sent earlier under `id`.
+    CursorUse { id: u32 },
     CursorHidden,
     /// Host -> viewer: semantic cursor kind (`0` normal, `1` interactive/hand/resize, `2` text/ibeam).
-    CursorMeta {
-        kind: u8,
-    },
-    ClipOffer {
-        seq: u32,
-        seen: u32,
-        format: u8,
-        bytes: u32,
-    },
-    MeetHi {
-        name: String,
-        home: String,
-        token: Option<[u8; 8]>,
-        event: u8,
-        grant: Option<String>,
-        /// What the sender is ([`PLATFORM_PC`] when not said).
-        platform: u8,
-    },
-    MeetWelcome {
-        name: String,
-        home: String,
-        grant: Option<String>,
-        event: u8,
-        /// What the sender is ([`PLATFORM_PC`] when not said).
-        platform: u8,
-    },
-    MeetRefuse {
-        reason: u8,
-    },
-    Monitors {
-        list: Vec<MonitorDesc>,
-        current: u8,
-    },
-    SelectMonitor {
-        index: u8,
-    },
-    Windows {
-        list: Vec<WindowDesc>,
-    },
-    FocusWindow {
-        hwnd: u64,
-        vw: u16,
-        vh: u16,
-    },
-    AppIcon {
-        app_key: String,
-        png: Vec<u8>,
-    },
-    WindowThumb {
-        hwnd: u64,
-        png: Vec<u8>,
-    },
-    /// Bidirectional: request (client -> host) or report (host -> client) phone virtual display state.
-    VirtualDisplay {
-        active: bool,
-        width: u16,
-        height: u16,
-        dpi_percent: u16,
-    },
-    Hint {
-        what: u8,
-    },
+    CursorMeta { kind: u8 },
+    /// Host -> viewer: host physical cursor moved locally on the streamed display (`0..=65535`).
+    CursorPos { visible: bool, x: u16, y: u16 },
+    /// Either way: the sender's clipboard changed (its copy `seq`, made after
+    /// hearing of the receiver's copy `seen`); the data follows on its own stream.
+    ClipOffer { seq: u32, seen: u32, format: u8, bytes: u32 },
+    /// On the meet ALPN, from the one who connected: who I am, where I am
+    /// reachable (my home relay), the token of the other side's connection
+    /// code if I am redeeming one, a change to its place in my device
+    /// list (`meet::EVENT_*`), and what I am (`PLATFORM_*`).
+    MeetHi { name: String, home: String, token: Option<[u8; 8]>, event: u8, platform: u8 },
+    /// The answer: the other side knows me, and where I stand in its device
+    /// list (`meet::EVENT_*`, as in a hello), and what it is (`PLATFORM_*`).
+    MeetWelcome { name: String, home: String, event: u8, platform: u8 },
+    /// The answer: it does not (`meet::REFUSE_*`).
+    MeetRefuse { reason: u8 },
+    /// Host -> viewer, on connect and whenever the displays or the streamed one
+    /// change: all displays, left to right, and the index of the streamed one.
+    Monitors { list: Vec<MonitorDesc>, current: u8 },
+    /// Viewer -> host: stream display `index` of the latest list.
+    SelectMonitor { index: u8 },
+    /// Host -> viewer: visible top-level application windows on the host desktop.
+    Windows { list: Vec<WindowDesc> },
+    /// Viewer -> host: stream only window `hwnd`, restored and focused (0 = the whole display again).
+    FocusWindow { hwnd: u64 },
+    /// Host -> viewer: real Windows process/window icon as PNG bytes, keyed by `app_key`.
+    AppIcon { app_key: String, png: Vec<u8> },
+    /// Host -> viewer: real live thumbnail screenshot of `hwnd` as PNG bytes.
+    WindowThumb { hwnd: u64, png: Vec<u8> },
+    /// Controller -> host: create a remote virtual display and switch to it.
+    VirtualDisplayCreate { width: u16, height: u16, hz: u16, dpi_percent: u16, auto: bool },
+    /// Controller -> host: close the virtual display with `id`.
+    VirtualDisplayClose { id: String },
+    /// Controller -> host: silently install the SudoVDA virtual display driver.
+    VirtualDisplayDriverInstall,
+    /// Host -> controller: SudoVDA driver state (`VDRIVER_*`) and error reason if failed.
+    VirtualDisplayDriverStatus { status: u8, error: String },
+    /// Host -> controller: user-visible error from virtual display creation/removal.
+    VirtualDisplayError { message: String },
+    /// Host -> viewer: why there is no picture now, or what did not work
+    /// (`HINT_*`); `HINT_NONE` when the picture is back.
+    Hint { what: u8 },
+    /// Viewer -> host: audio capture/mute preference.
     Audio(AudioCfg),
-    InputTick {
-        ms: u32,
-    },
-    Throttle {
-        fps: u8,
-    },
+    /// Viewer -> host: monotonic millisecond timestamp prefixed before a batch
+    /// of input events so the host can discard stale buffered inputs (>2 s late).
+    /// Older hosts ignore unknown message tags cleanly.
+    InputTick { ms: u32 },
+    /// Viewer -> host: lightweight capture FPS throttle (`0` = full chosen fps,
+    /// `>0` = cap pacing to this fps without rebuilding the encoder, e.g. 5 fps
+    /// while the viewer window is minimized). Older hosts ignore unknown tags.
+    Throttle { fps: u8 },
+    /// Viewer -> host: on-demand window list / thumbnail capture mode (`WIN_WATCH_*`).
+    /// Older hosts ignore unknown tags cleanly.
+    WatchWindows { mode: u8 },
+    /// Host -> viewer: current host speaker volume (`0..=100`) and mute flag.
+    /// Older viewers ignore unknown tags cleanly.
+    HostAudioState { volume: u8, muted: bool },
 }
+
+/// `Msg::Throttle` value: the viewer is in the background (a phone app left
+/// the screen). No video, no audio, no probing until a `Throttle` with any
+/// other value; the picture then starts with a key frame.
+pub const THROTTLE_AWAY: u8 = 255;
+
+pub const HINT_NONE: u8 = 0;
+/// No display to capture (a laptop with its lid closed and no screen attached).
+pub const HINT_NO_DISPLAY: u8 = 1;
+/// No service: a UAC prompt is up, which only the host's user can answer.
+pub const HINT_UAC: u8 = 2;
+/// No service: the host is locked (or at another secure screen).
+pub const HINT_LOCKED: u8 = 3;
+/// No service: Ctrl+Alt+Del cannot be sent.
+pub const HINT_NO_SAS: u8 = 10;
+
+pub const VDISP_KIND_NONE: u8 = 0;
+pub const VDISP_KIND_PERSISTENT: u8 = 1;
+pub const VDISP_KIND_TEMP: u8 = 2;
+pub const VDISP_KIND_AUTO: u8 = 3;
+
+pub const VDRIVER_NOT_INSTALLED: u8 = 0;
+pub const VDRIVER_INSTALLING: u8 = 1;
+pub const VDRIVER_INSTALLED: u8 = 2;
+pub const VDRIVER_FAILED: u8 = 3;
 
 struct W(Vec<u8>);
 
@@ -437,6 +533,7 @@ impl W {
         self.0.extend_from_slice(&v.to_be_bytes());
         self
     }
+    /// `u8 length` + UTF-8, cut at 200 bytes on a character boundary.
     fn str(&mut self, v: &str) -> &mut Self {
         let mut n = v.len().min(200);
         while !v.is_char_boundary(n) {
@@ -446,6 +543,7 @@ impl W {
         self.0.extend_from_slice(&v.as_bytes()[..n]);
         self
     }
+    /// `u16 length` + UTF-8, for longer text (codes).
     fn long_str(&mut self, v: &str) -> &mut Self {
         let mut n = v.len().min(u16::MAX as usize);
         while !v.is_char_boundary(n) {
@@ -455,31 +553,11 @@ impl W {
         self.0.extend_from_slice(&v.as_bytes()[..n]);
         self
     }
-    fn grant(&mut self, g: &Option<String>) -> &mut Self {
-        if let Some(g) = g {
-            self.u8(GRANT_MARK).long_str(g);
-        }
-        self
-    }
-    fn platform(&mut self, p: u8) -> &mut Self {
-        if p != PLATFORM_PC {
-            self.u8(PLATFORM_MARK).u8(p);
-        }
-        self
-    }
 }
 
-const GRANT_MARK: u8 = 0xA7;
-const EVENT_MARK: u8 = 0xA8;
-const QUALITY_MARK: u8 = 0xA9;
-const STREAMING_MARK: u8 = 0xAA;
-/// Starts the platform byte at the very end of a meet hello or welcome.
-/// Older versions stop reading before it.
-const PLATFORM_MARK: u8 = 0xAB;
-
-/// A computer, or a sender too old to say.
+/// A computer.
 pub const PLATFORM_PC: u8 = 0;
-/// An Android phone.
+/// An Android phone (`crates/rc-proto` sends it).
 pub const PLATFORM_ANDROID: u8 = 1;
 
 struct R<'a>(&'a [u8]);
@@ -505,6 +583,7 @@ impl R<'_> {
     fn u64(&mut self) -> Result<u64> {
         Ok(u64::from_be_bytes(self.take()?))
     }
+    /// A u32 length, then that many bytes.
     fn bytes(&mut self) -> Result<Vec<u8>> {
         let n = self.u32()? as usize;
         if self.0.len() < n {
@@ -521,24 +600,6 @@ impl R<'_> {
     fn long_str(&mut self) -> Result<String> {
         let n = self.u16()? as usize;
         self.text(n)
-    }
-    fn grant(&mut self) -> Result<Option<String>> {
-        if self.0.first() != Some(&GRANT_MARK) {
-            return Ok(None);
-        }
-        self.u8()?;
-        Ok(Some(self.long_str()?))
-    }
-    /// The platform at the end of a meet message; [`PLATFORM_PC`] without one.
-    fn platform(&mut self) -> u8 {
-        match self.0 {
-            [PLATFORM_MARK, p, rest @ ..] => {
-                let p = *p;
-                self.0 = rest;
-                p
-            }
-            _ => PLATFORM_PC,
-        }
     }
     fn text(&mut self, n: usize) -> Result<String> {
         if self.0.len() < n {
@@ -568,23 +629,17 @@ impl Msg {
             Msg::ProbeReply { .. } => 13,
             Msg::Waiting => 14,
             Msg::Paused { .. } => 15,
-            Msg::Hint { .. } => 16,
-            Msg::Quality(_) => 17,
-            Msg::InputTick { .. } => 18,
-            Msg::Throttle { .. } => 19,
-            Msg::ClipOffer { .. } => 20,
+            Msg::SendSas => 50,
+            Msg::Desktop { .. } => 51,
             Msg::CursorShape { .. } => 30,
             Msg::CursorUse { .. } => 31,
             Msg::CursorHidden => 32,
             Msg::CursorMeta { .. } => 33,
+            Msg::CursorPos { .. } => 34,
             Msg::TextInput { .. } => 40,
-            Msg::TextFocus { .. } => 41,
-            Msg::Touch { .. } => 42,
-            Msg::Touchpad { .. } => 43,
             Msg::Pen { .. } => 44,
             Msg::MouseDelta { .. } => 45,
-            Msg::SendSas => 50,
-            Msg::Desktop { .. } => 51,
+            Msg::ClipOffer { .. } => 20,
             Msg::MeetHi { .. } => 60,
             Msg::MeetWelcome { .. } => 61,
             Msg::MeetRefuse { .. } => 62,
@@ -594,26 +649,29 @@ impl Msg {
             Msg::FocusWindow { .. } => 73,
             Msg::AppIcon { .. } => 74,
             Msg::WindowThumb { .. } => 75,
-            Msg::VirtualDisplay { .. } => 76,
+            Msg::VirtualDisplayCreate { .. } => 76,
+            Msg::VirtualDisplayClose { .. } => 77,
+            Msg::VirtualDisplayDriverInstall => 78,
+            Msg::VirtualDisplayDriverStatus { .. } => 79,
+            Msg::Hint { .. } => 16,
+            Msg::Quality(_) => 17,
+            Msg::InputTick { .. } => 18,
+            Msg::Throttle { .. } => 19,
             Msg::Audio(_) => 80,
+            Msg::VirtualDisplayError { .. } => 81,
+            Msg::WatchWindows { .. } => 82,
+            Msg::HostAudioState { .. } => 83,
         }
     }
 
+    /// The full framed message, length prefix included.
     pub fn encode(&self) -> Vec<u8> {
         let mut w = W(vec![0, 0, 0, 0, self.tag()]);
         match self {
-            Msg::Hello {
-                max_kbps,
-                fps,
-                caps,
-                proof,
-                quality,
-            } => {
-                w.u32(*max_kbps).u8(*fps).u8(*caps).long_str(proof);
-                if let Some(q) = quality {
-                    w.u8(QUALITY_MARK);
-                    q.write(&mut w);
-                }
+            Msg::Hello { caps, proof, quality, vdisplay } => {
+                w.u8(*caps).long_str(proof);
+                quality.write(&mut w);
+                vdisplay.write(&mut w);
             }
             Msg::Quality(q) => q.write(&mut w),
             Msg::Waiting => {}
@@ -635,32 +693,7 @@ impl Msg {
             Msg::TextInput { text } => {
                 w.long_str(text);
             }
-            Msg::TextFocus { editable } => {
-                w.u8(*editable as u8);
-            }
-            Msg::Touch { id, phase, x, y } => {
-                w.u8(*id).u8(*phase).u16(*x).u16(*y);
-            }
-            Msg::Touchpad {
-                phase,
-                dx,
-                dy,
-                scale_milli,
-            } => {
-                w.u8(*phase)
-                    .u16(*dx as u16)
-                    .u16(*dy as u16)
-                    .u16(*scale_milli);
-            }
-            Msg::Pen {
-                phase,
-                x,
-                y,
-                pressure,
-                tilt_x,
-                tilt_y,
-                flags,
-            } => {
+            Msg::Pen { phase, x, y, pressure, tilt_x, tilt_y, flags } => {
                 w.u8(*phase)
                     .u16(*x)
                     .u16(*y)
@@ -675,109 +708,65 @@ impl Msg {
             Msg::CursorMeta { kind } => {
                 w.u8(*kind);
             }
-            Msg::ReleaseAll | Msg::RequestKeyframe | Msg::SendSas | Msg::CursorHidden => {}
+            Msg::CursorPos { visible, x, y } => {
+                w.u8(*visible as u8).u16(*x).u16(*y);
+            }
+            Msg::ReleaseAll | Msg::RequestKeyframe | Msg::SendSas | Msg::CursorHidden | Msg::VirtualDisplayDriverInstall => {}
             Msg::Ping { t_us } | Msg::Pong { t_us } => {
                 w.u64(*t_us);
             }
-            Msg::Info {
-                width,
-                height,
-                encoder,
-                streaming,
-            } => {
-                let name = &encoder.as_bytes()[..encoder.len().min(200)];
-                w.u16(*width).u16(*height).u8(name.len() as u8);
-                w.0.extend_from_slice(name);
-                if let Some(s) = streaming {
-                    w.u8(STREAMING_MARK)
-                        .u8(s.fps)
-                        .u32(s.max_kbps)
-                        .u8(s.can444 as u8 | (s.yuv444 as u8) << 1 | (s.resends as u8) << 2);
-                }
+            Msg::Info { width, height, encoder, streaming: s } => {
+                w.u16(*width).u16(*height).str(encoder);
+                w.u8(s.fps).u32(s.max_kbps).u8(s.can444 as u8 | (s.yuv444 as u8) << 1);
             }
             Msg::Desktop { name } => {
-                let name = &name.as_bytes()[..name.len().min(200)];
-                w.u8(name.len() as u8);
-                w.0.extend_from_slice(name);
+                w.str(name);
             }
-            Msg::MeetHi {
-                name,
-                home,
-                token,
-                event,
-                grant,
-                platform,
-            } => {
-                w.str(name)
-                    .long_str(home)
-                    .u8(*event)
-                    .u8(token.is_some() as u8);
+            Msg::MeetHi { name, home, token, event, platform } => {
+                w.str(name).long_str(home).u8(*event).u8(token.is_some() as u8);
                 if let Some(t) = token {
                     w.0.extend_from_slice(t);
                 }
-                w.grant(grant).platform(*platform);
+                w.u8(*platform);
             }
-            Msg::MeetWelcome {
-                name,
-                home,
-                grant,
-                event,
-                platform,
-            } => {
-                w.str(name).long_str(home).grant(grant);
-                if *event != 0 {
-                    w.u8(EVENT_MARK).u8(*event);
-                }
-                w.platform(*platform);
+            Msg::MeetWelcome { name, home, event, platform } => {
+                w.str(name).long_str(home).u8(*event).u8(*platform);
             }
             Msg::MeetRefuse { reason } => {
                 w.u8(*reason);
             }
             Msg::Stats(s) => {
-                w.u16(s.fps)
-                    .u32(s.kbps)
-                    .u16(s.skipped_pm)
-                    .u16(s.shrunk_pm);
-                w.u32(s.frame_rtt_p50_us)
-                    .u32(s.frame_rtt_p95_us)
-                    .u32(s.host_p50_us)
-                    .u32(s.host_p95_us);
+                w.u16(s.fps).u32(s.kbps).u16(s.skipped_pm);
+                w.u32(s.frame_rtt_p50_us).u32(s.frame_rtt_p95_us).u32(s.host_p50_us).u32(s.host_p95_us);
                 w.u32(s.encode_p50_us).u32(s.encode_p95_us);
-                w.u8(s.path)
-                    .u32(s.path_rtt_us)
-                    .u32(s.rate_kbps)
-                    .u16(s.size_p50_pct)
-                    .u16(s.size_max_pct);
+                w.u8(s.path).u32(s.path_rtt_us).u32(s.rate_kbps).u16(s.size_p50_pct).u16(s.size_max_pct);
             }
             Msg::CursorShape { id, image: i } => {
-                w.u32(*id)
-                    .u16(i.width)
-                    .u16(i.height)
-                    .u16(i.hot_x)
-                    .u16(i.hot_y);
+                w.u32(*id).u16(i.width).u16(i.height).u16(i.hot_x).u16(i.hot_y);
                 w.u32(i.mask.len() as u32).0.extend_from_slice(&i.mask);
                 w.u32(i.color.len() as u32).0.extend_from_slice(&i.color);
+                let (dw, dh) = i.display_size();
+                w.u16(dw).u16(dh);
             }
             Msg::CursorUse { id } => {
                 w.u32(*id);
             }
-            Msg::ClipOffer {
-                seq,
-                seen,
-                format,
-                bytes,
-            } => {
+            Msg::ClipOffer { seq, seen, format, bytes } => {
                 w.u32(*seq).u32(*seen).u8(*format).u32(*bytes);
             }
             Msg::Monitors { list, current } => {
                 let list = &list[..list.len().min(255)];
                 w.u8(*current).u8(list.len() as u8);
                 for m in list {
-                    w.u32(m.x as u32)
-                        .u32(m.y as u32)
-                        .u32(m.width)
-                        .u32(m.height);
-                    w.u8(m.primary as u8).u16(m.rotation).str(&m.name);
+                    w.u32(m.x as u32).u32(m.y as u32).u32(m.width).u32(m.height);
+                    w.u8(m.primary as u8)
+                        .u16(m.rotation)
+                        .str(&m.name)
+                        .str(&m.id)
+                        .u16(m.hz)
+                        .u8(m.is_virtual as u8)
+                        .u8(m.kind)
+                        .u8(m.slot);
                 }
             }
             Msg::SelectMonitor { index } | Msg::Hint { what: index } => {
@@ -799,8 +788,8 @@ impl Msg {
                         .u16(win.rh);
                 }
             }
-            Msg::FocusWindow { hwnd, vw, vh } => {
-                w.u64(*hwnd).u16(*vw).u16(*vh);
+            Msg::FocusWindow { hwnd } => {
+                w.u64(*hwnd);
             }
             Msg::AppIcon { app_key, png } => {
                 w.str(app_key).u32(png.len() as u32).0.extend_from_slice(png);
@@ -808,23 +797,25 @@ impl Msg {
             Msg::WindowThumb { hwnd, png } => {
                 w.u64(*hwnd).u32(png.len() as u32).0.extend_from_slice(png);
             }
-            Msg::VirtualDisplay {
-                active,
-                width,
-                height,
-                dpi_percent,
-            } => {
-                w.u8(*active as u8)
-                    .u16(*width)
-                    .u16(*height)
-                    .u16(*dpi_percent);
+            Msg::VirtualDisplayCreate { width, height, hz, dpi_percent, auto } => {
+                w.u16(*width).u16(*height).u16(*hz).u16(*dpi_percent).u8(*auto as u8);
+            }
+            Msg::VirtualDisplayClose { id } => {
+                w.str(id);
+            }
+            Msg::VirtualDisplayDriverStatus { status, error } => {
+                w.u8(*status).long_str(error);
+            }
+            Msg::VirtualDisplayError { message } => {
+                w.long_str(message);
             }
             Msg::Audio(c) => {
+                let host_vol = if c.host_volume <= 100 { c.host_volume } else { HOST_VOL_UNCHANGED };
                 w.u8(c.enabled as u8)
                     .u8(c.channels.clamp(1, 2))
-                    .u8(c.mute_host as u8)
                     .u8(c.lossless as u8)
-                    .u32(c.max_rate_hz);
+                    .u32(c.max_rate_hz)
+                    .u8(host_vol);
             }
             Msg::InputTick { ms } => {
                 w.u32(*ms);
@@ -832,82 +823,49 @@ impl Msg {
             Msg::Throttle { fps } => {
                 w.u8(*fps);
             }
+            Msg::WatchWindows { mode } => {
+                w.u8(*mode);
+            }
+            Msg::HostAudioState { volume, muted } => {
+                w.u8((*volume).min(100)).u8(*muted as u8);
+            }
         }
         let len = (w.0.len() - 4) as u32;
         w.0[..4].copy_from_slice(&len.to_be_bytes());
         w.0
     }
 
+    /// Parses one message without its length prefix (type byte first).
     pub fn decode(b: &[u8]) -> Result<Msg> {
-        let (&tag, body) = b
-            .split_first()
-            .ok_or_else(|| anyhow::anyhow!("empty message"))?;
+        let (&tag, body) = b.split_first().ok_or_else(|| anyhow::anyhow!("empty message"))?;
         let mut r = R(body);
         Ok(match tag {
-            1 => {
-                let (max_kbps, fps, caps, proof) = (r.u32()?, r.u8()?, r.u8()?, r.long_str()?);
-                let quality = if r.0.first() == Some(&QUALITY_MARK) {
-                    r.u8()?;
-                    Some(Quality::read(&mut r)?)
-                } else {
-                    None
-                };
-                Msg::Hello {
-                    max_kbps,
-                    fps,
-                    caps,
-                    proof,
-                    quality,
-                }
-            }
-            2 => Msg::MouseMove {
-                x: r.u16()?,
-                y: r.u16()?,
+            1 => Msg::Hello {
+                caps: r.u8()?,
+                proof: r.long_str()?,
+                quality: Quality::read(&mut r)?,
+                vdisplay: VdisplayHello::read(&mut r)?,
             },
-            3 => Msg::MouseButton {
-                button: r.u8()?,
-                down: r.u8()? != 0,
-            },
-            4 => Msg::Wheel {
-                delta: r.u16()? as i16,
-                horizontal: r.u8()? != 0,
-            },
-            5 => Msg::Key {
-                scan: r.u16()?,
-                down: r.u8()? != 0,
-            },
+            17 => Msg::Quality(Quality::read(&mut r)?),
+            18 => Msg::InputTick { ms: r.u32()? },
+            19 => Msg::Throttle { fps: r.u8()? },
+            2 => Msg::MouseMove { x: r.u16()?, y: r.u16()? },
+            3 => Msg::MouseButton { button: r.u8()?, down: r.u8()? != 0 },
+            4 => Msg::Wheel { delta: r.u16()? as i16, horizontal: r.u8()? != 0 },
+            5 => Msg::Key { scan: r.u16()?, down: r.u8()? != 0 },
             6 => Msg::ReleaseAll,
             7 => Msg::RequestKeyframe,
             8 => Msg::Ping { t_us: r.u64()? },
             9 => Msg::Pong { t_us: r.u64()? },
             10 => {
-                let (width, height, n) = (r.u16()?, r.u16()?, r.u8()? as usize);
-                let encoder = r.text(n)?;
-                let streaming = if r.0.first() == Some(&STREAMING_MARK) {
-                    r.u8()?;
-                    let (fps, max_kbps, f) = (r.u8()?, r.u32()?, r.u8()?);
-                    Some(Streaming {
-                        fps,
-                        max_kbps,
-                        can444: f & 1 != 0,
-                        yuv444: f & 2 != 0,
-                        resends: f & 4 != 0,
-                    })
-                } else {
-                    None
-                };
-                Msg::Info {
-                    width,
-                    height,
-                    encoder,
-                    streaming,
-                }
+                let (width, height, encoder) = (r.u16()?, r.u16()?, r.str()?);
+                let (fps, max_kbps, f) = (r.u8()?, r.u32()?, r.u8()?);
+                Msg::Info { width, height, encoder, streaming: Streaming { fps, max_kbps, can444: f & 1 != 0, yuv444: f & 2 != 0 } }
             }
             11 => Msg::Stats(HostStats {
                 fps: r.u16()?,
                 kbps: r.u32()?,
                 skipped_pm: r.u16()?,
-                shrunk_pm: r.u16()?,
                 frame_rtt_p50_us: r.u32()?,
                 frame_rtt_p95_us: r.u32()?,
                 host_p50_us: r.u32()?,
@@ -920,39 +878,19 @@ impl Msg {
                 size_p50_pct: r.u16()?,
                 size_max_pct: r.u16()?,
             }),
-            12 => Msg::Probe {
-                x: r.u16()?,
-                y: r.u16()?,
-            },
-            13 => Msg::ProbeReply {
-                x: r.u16()?,
-                y: r.u16()?,
-            },
+            12 => Msg::Probe { x: r.u16()?, y: r.u16()? },
+            13 => Msg::ProbeReply { x: r.u16()?, y: r.u16()? },
             14 => Msg::Waiting,
             15 => Msg::Paused { on: r.u8()? != 0 },
-            16 => Msg::Hint { what: r.u8()? },
-            17 => Msg::Quality(Quality::read(&mut r)?),
-            18 => Msg::InputTick { ms: r.u32()? },
-            19 => Msg::Throttle { fps: r.u8()? },
-            20 => Msg::ClipOffer {
-                seq: r.u32()?,
-                seen: r.u32()?,
-                format: r.u8()?,
-                bytes: r.u32()?,
-            },
+            50 => Msg::SendSas,
+            51 => Msg::Desktop { name: r.str()? },
             30 => {
                 let id = r.u32()?;
                 let (width, height, hot_x, hot_y) = (r.u16()?, r.u16()?, r.u16()?, r.u16()?);
                 let mask = r.bytes()?;
                 let color = r.bytes()?;
-                let image = CursorImage {
-                    width,
-                    height,
-                    hot_x,
-                    hot_y,
-                    color,
-                    mask,
-                };
+                let (disp_w, disp_h) = (r.u16()?, r.u16()?);
+                let image = CursorImage { width, height, hot_x, hot_y, disp_w, disp_h, color, mask };
                 if !image.valid() {
                     bail!("bad cursor image {width}x{height}");
                 }
@@ -961,24 +899,8 @@ impl Msg {
             31 => Msg::CursorUse { id: r.u32()? },
             32 => Msg::CursorHidden,
             33 => Msg::CursorMeta { kind: r.u8()? },
-            40 => Msg::TextInput {
-                text: r.long_str()?,
-            },
-            41 => Msg::TextFocus {
-                editable: r.u8()? != 0,
-            },
-            42 => Msg::Touch {
-                id: r.u8()?,
-                phase: r.u8()?,
-                x: r.u16()?,
-                y: r.u16()?,
-            },
-            43 => Msg::Touchpad {
-                phase: r.u8()?,
-                dx: r.u16()? as i16,
-                dy: r.u16()? as i16,
-                scale_milli: r.u16()?,
-            },
+            34 => Msg::CursorPos { visible: r.u8()? != 0, x: r.u16()?, y: r.u16()? },
+            40 => Msg::TextInput { text: r.long_str()? },
             44 => Msg::Pen {
                 phase: r.u8()?,
                 x: r.u16()?,
@@ -988,64 +910,23 @@ impl Msg {
                 tilt_y: r.u8()? as i8,
                 flags: r.u8()?,
             },
-            45 => Msg::MouseDelta {
-                dx: r.u16()? as i16,
-                dy: r.u16()? as i16,
-            },
-            50 => Msg::SendSas,
-            51 => {
-                let n = r.u8()? as usize;
-                Msg::Desktop { name: r.text(n)? }
-            }
+            45 => Msg::MouseDelta { dx: r.u16()? as i16, dy: r.u16()? as i16 },
+            20 => Msg::ClipOffer { seq: r.u32()?, seen: r.u32()?, format: r.u8()?, bytes: r.u32()? },
             60 => {
                 let (name, home, event) = (r.str()?, r.long_str()?, r.u8()?);
                 let token = if r.u8()? != 0 { Some(r.take()?) } else { None };
-                let grant = r.grant()?;
-                Msg::MeetHi {
-                    name,
-                    home,
-                    token,
-                    event,
-                    grant,
-                    platform: r.platform(),
-                }
+                Msg::MeetHi { name, home, token, event, platform: r.u8()? }
             }
-            61 => {
-                let (name, home) = (r.str()?, r.long_str()?);
-                let grant = r.grant()?;
-                let event = match r.0 {
-                    [EVENT_MARK, e, rest @ ..] => {
-                        let e = *e;
-                        r.0 = rest;
-                        e
-                    }
-                    _ => 0,
-                };
-                Msg::MeetWelcome {
-                    name,
-                    home,
-                    grant,
-                    event,
-                    platform: r.platform(),
-                }
-            }
+            61 => Msg::MeetWelcome { name: r.str()?, home: r.long_str()?, event: r.u8()?, platform: r.u8()? },
             62 => Msg::MeetRefuse { reason: r.u8()? },
             70 => {
                 let (current, n) = (r.u8()?, r.u8()?);
                 let mut list = Vec::with_capacity(n as usize);
                 for _ in 0..n {
-                    let (x, y, width, height) =
-                        (r.u32()? as i32, r.u32()? as i32, r.u32()?, r.u32()?);
+                    let (x, y, width, height) = (r.u32()? as i32, r.u32()? as i32, r.u32()?, r.u32()?);
                     let (primary, rotation, name) = (r.u8()? != 0, r.u16()?, r.str()?);
-                    list.push(MonitorDesc {
-                        name,
-                        x,
-                        y,
-                        width,
-                        height,
-                        primary,
-                        rotation,
-                    });
+                    let (id, hz, is_virtual, kind, slot) = (r.str()?, r.u16()?, r.u8()? != 0, r.u8()?, r.u8()?);
+                    list.push(MonitorDesc { name, id, x, y, width, height, primary, rotation, hz, is_virtual, kind, slot });
                 }
                 Msg::Monitors { list, current }
             }
@@ -1064,67 +945,54 @@ impl Msg {
                     let ry = r.u16()?;
                     let rw = r.u16()?;
                     let rh = r.u16()?;
-                    list.push(WindowDesc {
-                        hwnd,
-                        app_key,
-                        app_name,
-                        title,
-                        monitor,
-                        minimized,
-                        rx,
-                        ry,
-                        rw,
-                        rh,
-                    });
+                    list.push(WindowDesc { hwnd, app_key, app_name, title, monitor, minimized, rx, ry, rw, rh });
                 }
                 Msg::Windows { list }
             }
-            73 => Msg::FocusWindow {
-                hwnd: r.u64()?,
-                vw: r.u16().unwrap_or(0),
-                vh: r.u16().unwrap_or(0),
-            },
-            74 => Msg::AppIcon {
-                app_key: r.str()?,
-                png: r.bytes()?,
-            },
-            75 => Msg::WindowThumb {
-                hwnd: r.u64()?,
-                png: r.bytes()?,
-            },
-            76 => Msg::VirtualDisplay {
-                active: r.u8()? != 0,
+            73 => Msg::FocusWindow { hwnd: r.u64()? },
+            74 => Msg::AppIcon { app_key: r.str()?, png: r.bytes()? },
+            75 => Msg::WindowThumb { hwnd: r.u64()?, png: r.bytes()? },
+            76 => Msg::VirtualDisplayCreate {
                 width: r.u16()?,
                 height: r.u16()?,
+                hz: r.u16()?,
                 dpi_percent: r.u16()?,
+                auto: r.u8()? != 0,
             },
-            80 => Msg::Audio(AudioCfg {
-                enabled: r.u8()? != 0,
-                channels: r.u8()?.clamp(1, 2),
-                mute_host: r.u8()? != 0,
-                lossless: r.u8().unwrap_or(0) != 0,
-                max_rate_hz: r.u32().unwrap_or(0),
-            }),
+            77 => Msg::VirtualDisplayClose { id: r.str()? },
+            78 => Msg::VirtualDisplayDriverInstall,
+            79 => Msg::VirtualDisplayDriverStatus { status: r.u8()?, error: r.long_str()? },
+            16 => Msg::Hint { what: r.u8()? },
+            80 => {
+                let enabled = r.u8()? != 0;
+                let channels = r.u8()?.clamp(1, 2);
+                let lossless = r.u8()? != 0;
+                let max_rate_hz = r.u32()?;
+                let host_volume = match r.u8()? {
+                    v if v <= 100 => v,
+                    _ => HOST_VOL_UNCHANGED,
+                };
+                Msg::Audio(AudioCfg { enabled, channels, lossless, max_rate_hz, host_volume })
+            }
+            81 => Msg::VirtualDisplayError { message: r.long_str()? },
+            82 => Msg::WatchWindows { mode: r.u8()? },
+            83 => Msg::HostAudioState { volume: r.u8()?.min(100), muted: r.u8()? != 0 },
             t => bail!("unknown message type {t}"),
         })
     }
 }
 
+/// Reads one message from the control stream.
 pub async fn read_msg(recv: &mut iroh::endpoint::RecvStream) -> Result<Msg> {
-    loop {
-        let mut len = [0u8; 4];
-        recv.read_exact(&mut len).await?;
-        let len = u32::from_be_bytes(len) as usize;
-        if len > MAX_MSG {
-            bail!("control message of {len} bytes is too large");
-        }
-        let mut buf = vec![0u8; len];
-        recv.read_exact(&mut buf).await?;
-        match Msg::decode(&buf) {
-            Err(e) if e.to_string().starts_with("unknown message type") => continue,
-            r => return r,
-        }
+    let mut len = [0u8; 4];
+    recv.read_exact(&mut len).await?;
+    let len = u32::from_be_bytes(len) as usize;
+    if len > MAX_MSG {
+        bail!("control message of {len} bytes is too large");
     }
+    let mut buf = vec![0u8; len];
+    recv.read_exact(&mut buf).await?;
+    Msg::decode(&buf)
 }
 
 #[cfg(test)]
@@ -1132,53 +1000,77 @@ mod tests {
     use super::*;
 
     #[test]
-    fn round_trip_core_messages() {
-        let msgs = [
+    fn messages_round_trip() {
+        let all = [
+            Msg::Hello { caps: CAN_HEVC, proof: String::new(), quality: Quality::default(), vdisplay: VdisplayHello::default() },
+            Msg::Hello { caps: 0, proof: format!("rcd1{}", "x".repeat(300)), quality: Quality::default(), vdisplay: VdisplayHello::default() },
             Msg::Hello {
-                max_kbps: 20_000,
-                fps: 60,
-                caps: CAN_HEVC,
-                proof: String::new(),
-                quality: Some(Quality {
-                    fit_w: 1080,
-                    fit_h: 2412,
-                    short: 0,
-                    fps: 60,
-                    kbps: 0,
-                    yuv444: false,
-                    auto_fps: true,
-                }),
+                caps: CAN_HEVC | CAN_HEVC444,
+                proof: "rcd1x".into(),
+                quality: Quality { fit_w: 2560, fit_h: 1600, short: 0, fps: 144, kbps: 0, yuv444: true, auto_fps: true },
+                vdisplay: VdisplayHello {
+                    auto_spec: VdisplaySpec { width: 2560, height: 1440, hz: 144, dpi_percent: 150 },
+                    auto_mode: 2,
+                    saved_spec: VdisplaySpec { width: 3440, height: 1440, hz: 100, dpi_percent: 100 },
+                    last_display_id: r"\\.\DISPLAY1".into(),
+                    read_only: true,
+                },
             },
+            Msg::Quality(Quality { fit_w: 0, fit_h: 0, short: 1080, fps: 30, kbps: 5_000, yuv444: false, auto_fps: false }),
             Msg::Waiting,
             Msg::Paused { on: true },
-            Msg::Info {
-                width: 2560,
-                height: 1440,
-                encoder: "NVIDIA HEVC".into(),
-                streaming: Some(Streaming {
-                    fps: 60,
-                    max_kbps: 20_000,
-                    can444: true,
-                    yuv444: false,
-                    resends: true,
-                }),
+            Msg::Paused { on: false },
+            Msg::MouseMove { x: 1, y: 65535 },
+            Msg::MouseButton { button: 2, down: true },
+            Msg::Wheel { delta: -120, horizontal: false },
+            Msg::Key { scan: 0xE01D, down: false },
+            Msg::ReleaseAll,
+            Msg::RequestKeyframe,
+            Msg::Ping { t_us: 1 << 40 },
+            Msg::Pong { t_us: 7 },
+            Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false } },
+            Msg::Info { width: 1920, height: 1080, encoder: "Intel® H.264".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true } },
+            Msg::Stats(HostStats { fps: 60, kbps: 19_000, path: 1, host_p95_us: 9_000, rate_kbps: 20_000, size_max_pct: 340, ..Default::default() }),
+            Msg::Probe { x: 100, y: 200 },
+            Msg::ProbeReply { x: 101, y: 199 },
+            Msg::SendSas,
+            Msg::Desktop { name: "Winlogon".into() },
+            Msg::CursorShape {
+                id: 3,
+                image: CursorImage { width: 2, height: 1, hot_x: 1, hot_y: 0, disp_w: 4, disp_h: 2, color: vec![1; 8], mask: vec![0x40, 0] },
             },
+            Msg::CursorUse { id: 3 },
+            Msg::CursorHidden,
+            Msg::CursorMeta { kind: 2 },
+            Msg::CursorPos { visible: true, x: 1024, y: 2048 },
+            Msg::CursorPos { visible: false, x: 0, y: 0 },
+            Msg::ClipOffer { seq: 9, seen: 4, format: 2, bytes: 1 << 24 },
+            Msg::MeetHi { name: "书房".into(), home: "https://aps1-1.relay.n0.iroh.link./".into(), token: None, event: 0, platform: PLATFORM_PC },
+            Msg::MeetHi { name: "x".repeat(200), home: String::new(), token: Some([7; 8]), event: 2, platform: PLATFORM_ANDROID },
+            Msg::MeetHi { name: "y".into(), home: String::new(), token: None, event: 0, platform: PLATFORM_PC },
+            Msg::MeetWelcome { name: "laptop".into(), home: String::new(), event: 0, platform: PLATFORM_PC },
+            Msg::MeetWelcome { name: "书房".into(), home: "https://a/,https://b/".into(), event: 0, platform: PLATFORM_PC },
+            Msg::MeetWelcome { name: "书房".into(), home: String::new(), event: 3, platform: PLATFORM_ANDROID },
+            Msg::MeetWelcome { name: "x".into(), home: String::new(), event: 1, platform: PLATFORM_PC },
+            Msg::Hint { what: HINT_LOCKED },
+            Msg::MeetRefuse { reason: 3 },
             Msg::Monitors {
-                current: 0,
-                list: vec![MonitorDesc {
-                    name: r"\\.\DISPLAY1".into(),
-                    x: 0,
-                    y: 0,
-                    width: 2560,
-                    height: 1440,
-                    primary: true,
-                    rotation: 0,
-                }],
+                list: vec![
+                    MonitorDesc { name: r"\\.\DISPLAY2".into(), id: r"\\.\DISPLAY2".into(), x: -1080, y: -200, width: 1080, height: 1920, primary: false, rotation: 90, hz: 60, is_virtual: false, kind: VDISP_KIND_NONE, slot: 0 },
+                    MonitorDesc { name: r"\\.\DISPLAY1".into(), id: r"\\.\DISPLAY1".into(), x: 0, y: 0, width: 2560, height: 1440, primary: true, rotation: 0, hz: 144, is_virtual: false, kind: VDISP_KIND_NONE, slot: 0 },
+                    MonitorDesc { name: r"\\.\DISPLAY5".into(), id: "uuid-1".into(), x: 2560, y: 0, width: 2400, height: 1080, primary: false, rotation: 0, hz: 120, is_virtual: true, kind: VDISP_KIND_TEMP, slot: 1 },
+                ],
+                current: 1,
             },
-            Msg::SelectMonitor { index: 1 },
-            Msg::TextInput {
-                text: "你好世界 👋 hello\nline2".into(),
-            },
+            Msg::Monitors { list: vec![], current: 0 },
+            Msg::SelectMonitor { index: 7 },
+            Msg::VirtualDisplayCreate { width: 2560, height: 1440, hz: 120, dpi_percent: 150, auto: true },
+            Msg::VirtualDisplayClose { id: "uuid-1".into() },
+            Msg::VirtualDisplayDriverInstall,
+            Msg::VirtualDisplayDriverStatus { status: VDRIVER_INSTALLED, error: String::new() },
+            Msg::VirtualDisplayDriverStatus { status: VDRIVER_FAILED, error: "denied".into() },
+            Msg::VirtualDisplayError { message: "最多 4 块虚拟屏".into() },
+            Msg::TextInput { text: "你好世界 👋 hello\nline2".into() },
             Msg::Windows {
                 list: vec![WindowDesc {
                     hwnd: 0x0012_3456,
@@ -1186,106 +1078,61 @@ mod tests {
                     app_name: "VS Code".into(),
                     title: "rc-android - Visual Studio Code".into(),
                     monitor: 1,
-                    minimized: false,
+                    minimized: true,
                     rx: 6554,
                     ry: 3277,
                     rw: 39321,
                     rh: 52428,
                 }],
             },
-            Msg::FocusWindow {
-                hwnd: 0x0012_3456,
-                vw: 1080,
-                vh: 2412,
-            },
-            Msg::AppIcon {
-                app_key: "code".into(),
-                png: vec![0x89, b'P', b'N', b'G', 1, 2, 3],
-            },
-            Msg::WindowThumb {
-                hwnd: 0x0012_3456,
-                png: vec![0x89, b'P', b'N', b'G', 4, 5, 6],
-            },
-            Msg::MeetHi {
-                name: "OPPO Find X5 Pro".into(),
-                home: String::new(),
-                token: Some([1, 2, 3, 4, 5, 6, 7, 8]),
-                event: EVENT_ASK,
-                grant: Some(String::new()),
-                platform: PLATFORM_ANDROID,
-            },
-            Msg::MeetWelcome {
-                name: "DESKTOP".into(),
-                home: "https://aps1-1.relay.n0.iroh.link./".into(),
-                grant: None,
-                event: EVENT_REMEMBER,
-                platform: PLATFORM_PC,
-            },
+            Msg::FocusWindow { hwnd: 0x0012_3456 },
+            Msg::AppIcon { app_key: "code".into(), png: vec![0x89, b'P', b'N', b'G', 1, 2, 3] },
+            Msg::WindowThumb { hwnd: 0x0012_3456, png: vec![0x89, b'P', b'N', b'G', 4, 5, 6] },
+            Msg::Audio(AudioCfg::default()),
+            Msg::Audio(AudioCfg {
+                enabled: false,
+                channels: 1,
+                lossless: true,
+                max_rate_hz: 96_000,
+                host_volume: 0,
+            }),
+            Msg::Audio(AudioCfg {
+                enabled: true,
+                channels: 2,
+                lossless: false,
+                max_rate_hz: 48_000,
+                host_volume: 35,
+            }),
+            Msg::HostAudioState { volume: 65, muted: false },
+            Msg::HostAudioState { volume: 0, muted: true },
+            Msg::InputTick { ms: 0xDEAD_BEEF },
+            Msg::Throttle { fps: 5 },
+            Msg::Throttle { fps: 0 },
+            Msg::WatchWindows { mode: WIN_WATCH_OFF },
+            Msg::WatchWindows { mode: WIN_WATCH_LIST },
+            Msg::WatchWindows { mode: WIN_WATCH_FULL },
         ];
-        for m in msgs {
-            let enc = m.encode();
-            let dec = Msg::decode(&enc[4..]).unwrap();
-            assert_eq!(m, dec);
-        }
-    }
-
-    fn meets(platform: u8) -> Vec<Msg> {
-        let hi = |token, grant: Option<&str>, event| Msg::MeetHi {
-            name: "OPPO PFEM10".into(),
-            home: "https://203.0.113.7:7843/?rc-cert=abc".into(),
-            token,
-            event,
-            grant: grant.map(String::from),
-            platform,
-        };
-        let welcome = |grant: Option<&str>, event| Msg::MeetWelcome {
-            name: "OPPO PFEM10".into(),
-            home: String::new(),
-            grant: grant.map(String::from),
-            event,
-            platform,
-        };
-        vec![
-            hi(None, None, EVENT_NONE),
-            hi(Some([9; 8]), Some(""), EVENT_ASK),
-            hi(None, Some("https://a/,https://b/"), EVENT_REMEMBER),
-            welcome(None, EVENT_NONE),
-            welcome(Some(""), EVENT_NONE),
-            welcome(None, EVENT_FORGET),
-            welcome(Some("https://a/"), EVENT_REMEMBER),
-        ]
-    }
-
-    /// Body bytes as an older version wrote them: the same message without
-    /// any platform tail.
-    fn body(m: &Msg) -> Vec<u8> {
-        m.encode()[4..].to_vec()
-    }
-
-    #[test]
-    fn meet_platform_round_trips_and_is_only_a_tail() {
-        for (phone, pc) in meets(PLATFORM_ANDROID).into_iter().zip(meets(PLATFORM_PC)) {
-            assert_eq!(Msg::decode(&body(&phone)).unwrap(), phone);
-            // A computer writes exactly what older versions wrote, and reads as one.
-            assert_eq!(Msg::decode(&body(&pc)).unwrap(), pc);
-            // A phone adds the mark and the platform at the very end, so an
-            // older reader, which stops before it, sees the same message.
-            let (p, c) = (body(&phone), body(&pc));
-            assert_eq!(p.len(), c.len() + 2, "{phone:?}");
-            assert_eq!(&p[..c.len()], &c[..]);
-            assert_eq!(&p[c.len()..], &[PLATFORM_MARK, PLATFORM_ANDROID]);
+        for m in all {
+            let e = m.encode();
+            assert_eq!(u32::from_be_bytes([e[0], e[1], e[2], e[3]]) as usize, e.len() - 4);
+            assert_eq!(Msg::decode(&e[4..]).unwrap(), m);
         }
     }
 
     #[test]
-    fn meet_platform_unknown_value_and_cut_tail() {
-        // A newer platform number is kept as it came.
-        let mut b = body(&meets(PLATFORM_PC)[0]);
-        b.extend_from_slice(&[PLATFORM_MARK, 7]);
-        assert!(matches!(Msg::decode(&b).unwrap(), Msg::MeetHi { platform: 7, .. }));
-        // A mark without its byte is no platform.
-        let mut b = body(&meets(PLATFORM_PC)[5]);
-        b.push(PLATFORM_MARK);
-        assert!(matches!(Msg::decode(&b).unwrap(), Msg::MeetWelcome { platform: PLATFORM_PC, event: EVENT_FORGET, .. }));
+    fn long_names_are_cut_on_a_character_boundary() {
+        let e = Msg::MeetWelcome { name: "设".repeat(100), home: String::new(), event: 0, platform: PLATFORM_PC }.encode();
+        let Msg::MeetWelcome { name, .. } = Msg::decode(&e[4..]).unwrap() else { panic!() };
+        assert_eq!(name, "设".repeat(66));
+    }
+
+    #[test]
+    fn frame_header_round_trips() {
+        let h = FrameHeader { key: true, hevc: true, yuv444: true, width: 3840, height: 2160, host_us: 4_321 };
+        let mut v = Vec::new();
+        h.write(&mut v);
+        v.push(9);
+        assert_eq!(FrameHeader::parse(&v), Some((h, &[9u8][..])));
+        assert!(FrameHeader::parse(&v[..4]).is_none());
     }
 }

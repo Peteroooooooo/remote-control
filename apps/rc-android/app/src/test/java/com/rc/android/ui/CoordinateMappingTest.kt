@@ -119,4 +119,46 @@ class CoordinateMappingTest {
         assertEquals(cw * 0.5f, center.x, 1.5f)
         assertEquals(ch * 0.5f, center.y, 1.5f)
     }
+
+    @Test
+    fun cursorOverlayScalesByHostDisplaySizeAndProportionalHotspot() {
+        // PETERBOOK (2880x1920, 175% DPI, CursorBaseSize=48): raw=48x48, disp=72x72, hot=(12, 6).
+        // Viewed on 2412x1080 landscape phone at 1.0x zoom -> video rect is 1620x1080, hostToScreen = 1620/2880 = 0.5625.
+        val hostToScreen = hostDesktopToScreenScale(
+            cw = 2412f,
+            ch = 1080f,
+            sw = 1080,
+            sh = 720,
+            monitor = com.rc.android.model.MonitorInfo(
+                index = 0,
+                name = "DISPLAY1",
+                x = 0,
+                y = 0,
+                width = 2880,
+                height = 1920,
+                primary = true,
+                rotation = 0,
+            ),
+            zoom = 1.0f,
+        )
+        assertEquals(1620f / 2880f, hostToScreen, 1e-4f)
+
+        val rect = computeCursorOverlayRect(
+            cursorX = 500f,
+            cursorY = 300f,
+            rawW = 48,
+            rawH = 48,
+            dispW = 72,
+            dispH = 72,
+            hotX = 12,
+            hotY = 6,
+            hostToScreen = hostToScreen,
+            minCursorSidePx = 32f,
+        )
+        // 72 * 0.5625 = 40.5 -> 41 px; hotX = 12 * (41 / 48) = 10.25 -> 10 px; hotY = 6 * (41 / 48) = 5.125 -> 5 px.
+        assertEquals(41, rect.drawW)
+        assertEquals(41, rect.drawH)
+        assertEquals(490, rect.offX)
+        assertEquals(295, rect.offY)
+    }
 }

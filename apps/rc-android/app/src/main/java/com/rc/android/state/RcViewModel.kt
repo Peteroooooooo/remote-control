@@ -1,10 +1,16 @@
 package com.rc.android.state
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.AudioManager
+import android.media.AudioTrack
 import android.net.ConnectivityManager
 import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -12,53 +18,90 @@ import android.util.Log
 import android.view.Surface
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.rc.android.audio.AudioPlayer
 import com.rc.android.model.AppLayer
+import com.rc.android.model.AudioState
 import com.rc.android.model.CursorGlyph
 import com.rc.android.model.DeviceItem
+import com.rc.android.model.HINT_NO_DISPLAY
+import com.rc.android.model.HostCursor
 import com.rc.android.model.LiveStats
 import com.rc.android.model.MonitorInfo
+import com.rc.android.model.NetworkCheckItem
+import com.rc.android.model.NetworkCheckLevel
+import com.rc.android.model.NetworkCheckPhase
+import com.rc.android.model.NetworkCheckReport
+import com.rc.android.model.OwnRelay
 import com.rc.android.model.PasteFeedback
+import com.rc.android.model.PhoneDisplaySpec
 import com.rc.android.model.QualityPrefs
 import com.rc.android.model.RcUiState
 import com.rc.android.model.RunningWindowItem
 import com.rc.android.model.SessionPhase
 import com.rc.android.model.StreamMeta
 import com.rc.android.model.TouchMode
-import com.rc.android.model.VirtualDisplayState
+import com.rc.android.model.VDRIVER_INSTALLED
+import com.rc.android.model.VdisplayPref
+import com.rc.android.model.normalizePhoneDisplaySpec
 import com.rc.android.nativebridge.NativeCallback
 import com.rc.android.nativebridge.RcNative
 import com.rc.android.update.AppUpdater
 import com.rc.android.video.VideoDecoder
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.update
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 class RcViewModel : ViewModel(), NativeCallback {
     private val _ui = MutableStateFlow(RcUiState())
     val ui: StateFlow<RcUiState> = _ui.asStateFlow()
 
+    // Updated at 4–60 Hz, so they live outside [ui]: only the views showing them recompose.
+    private val _liveStats = MutableStateFlow(LiveStats())
+    val liveStats: StateFlow<LiveStats> = _liveStats.asStateFlow()
+    private val _hostCursor = MutableStateFlow(HostCursor())
+    val hostCursor: StateFlow<HostCursor> = _hostCursor.asStateFlow()
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newCachedThreadPool { r ->
         Thread(r, "rc-ui-io").apply { isDaemon = true }
     }
+    /** Foreground/background reach the engine in the order they happened. */
+    private val lifecycleExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "rc-lifecycle").apply { isDaemon = true }
+    }
+    /** Serializes audio control JNI calls so rapid volume drags and option taps stay ordered. */
+    private val audioExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "rc-audio-ctrl").apply { isDaemon = true }
+    }
+    /** Decodes icon/thumbnail PNGs: the native thread that delivers them also forwards input. */
+    private val imageExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "rc-image-decode").apply { isDaemon = true }
+    }
+
+    private val audioPlayer = AudioPlayer()
+    private val pendingLiveVolume = AtomicInteger(-1)
+    private val pendingLiveHostVolume = AtomicInteger(-1)
+
+    @Volatile
+    private var appInForeground = true
 
     @Volatile
     private var initialized = false
 
-    @Volatile
-    private var viewportWidthPx: Int = 1080
-
-    @Volatile
-    private var viewportHeightPx: Int = 2400
-
-    private var physicalTouchMode: TouchMode = TouchMode.Trackpad
-    private var virtualTouchMode: TouchMode = TouchMode.Direct
     private var appContext: Context? = null
     private var appUpdater: AppUpdater? = null
 
@@ -105,27 +148,154 @@ class RcViewModel : ViewModel(), NativeCallback {
         _ui.update { it.copy(quality = savedQuality, customName = customName, modelName = modelName) }
         val deviceName = customName.ifEmpty { modelName }
         val broadcasts = collectBroadcastAddresses(appCtx)
+        val subnets = collectLocalSubnets(appCtx)
         ioExecutor.execute {
-            val err = RcNative.nativeInit(appCtx.filesDir.absolutePath, deviceName, this)
+            val err = RcNative.nativeInit(appCtx, appCtx.filesDir.absolutePath, deviceName, this)
             if (err.isNotEmpty()) {
                 Log.e(TAG, "nativeInit failed: $err")
                 _ui.update { it.copy(initError = err) }
                 return@execute
             }
+            val nativeRate = runCatching {
+                AudioTrack.getNativeOutputSampleRate(AudioManager.STREAM_MUSIC)
+            }.getOrDefault(48_000).takeIf { it > 0 } ?: 48_000
+            RcNative.nativeSetAudioDeviceRate(nativeRate)
             if (broadcasts.isNotEmpty()) {
                 RcNative.nativeSetBroadcasts(broadcasts.joinToString(","))
             }
+            RcNative.nativeSetLocalSubnets(subnets.joinToString(","))
             RcNative.nativeTriggerScan()
+        }
+        watchNetwork(appCtx)
+        watchSessionService(appCtx)
+    }
+
+    /** Set by the activity: asks for the notification permission (Android 13+) once a session starts. */
+    var askNotificationPermission: (() -> Unit)? = null
+
+    /** What 断开 in the notification does while this view model lives. */
+    private val serviceDisconnect: () -> Unit = { mainHandler.post { disconnectAndReturnToDevices() } }
+
+    /** Set once the activity is gone for good (e.g. swiped away); a session may still go on. */
+    @Volatile
+    private var cleared = false
+
+    /** The foreground service runs exactly while a control session exists (see [SessionService]). */
+    private fun watchSessionService(appCtx: Context) {
+        SessionService.onDisconnect = serviceDisconnect
+        viewModelScope.launch {
+            ui.map { serviceDeviceName(it) }.distinctUntilChanged().collectLatest { name ->
+                if (name != null) {
+                    askNotificationPermission?.invoke()
+                    SessionService.start(appCtx, name)
+                } else {
+                    // Keep the network a moment longer: in the background Android blocks it
+                    // as soon as the service stops, and the session's close would be lost
+                    // (the computer then waits for a timeout and keeps the permission).
+                    delay(SessionService.STOP_DELAY_MS)
+                    SessionService.stop(appCtx)
+                }
+            }
         }
     }
 
-    fun refreshBroadcasts(context: Context) {
-        val broadcasts = collectBroadcastAddresses(context)
-        if (broadcasts.isNotEmpty()) {
-            ioExecutor.execute {
-                RcNative.nativeSetBroadcasts(broadcasts.joinToString(","))
-            }
+    /** The computer the foreground service is for, or null when no session is live. */
+    private fun serviceDeviceName(st: RcUiState): String? {
+        val live = st.sessionPhase == SessionPhase.Connecting ||
+            st.sessionPhase == SessionPhase.WaitingConsent ||
+            st.sessionPhase == SessionPhase.Connected ||
+            st.sessionPhase == SessionPhase.Paused
+        return st.activeDevice?.name?.takeIf { live }
+    }
+
+    /** The phone tells the native engine itself when the network changes (netwatch on Android can't). */
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var lastNetworkKey: String? = null
+    private val networkSettled = Runnable { onNetworkSettled() }
+
+    private fun watchNetwork(appCtx: Context) {
+        if (networkCallback != null) return
+        val cm = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        lastNetworkKey = networkKey(appCtx)
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) = networkMaybeChanged()
+            override fun onLost(network: Network) = networkMaybeChanged()
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) =
+                networkMaybeChanged()
+            override fun onLinkPropertiesChanged(network: Network, props: LinkProperties) =
+                networkMaybeChanged()
         }
+        try {
+            cm.registerDefaultNetworkCallback(cb, mainHandler)
+            networkCallback = cb
+        } catch (e: Throwable) {
+            Log.w(TAG, "registerDefaultNetworkCallback failed: ${e.message}")
+        }
+    }
+
+    /** Callbacks come in bursts during a switch; act once it has settled. */
+    private fun networkMaybeChanged() {
+        mainHandler.removeCallbacks(networkSettled)
+        mainHandler.postDelayed(networkSettled, NETWORK_SETTLE_MS)
+    }
+
+    private fun onNetworkSettled() {
+        val ctx = appContext ?: return
+        val key = networkKey(ctx)
+        // Capability callbacks also fire for signal strength and the like: skip those.
+        if (key == lastNetworkKey) return
+        lastNetworkKey = key
+        val broadcasts = collectBroadcastAddresses(ctx)
+        val subnets = collectLocalSubnets(ctx)
+        ioExecutor.execute {
+            // Empty too: the old Wi-Fi's broadcast address is no use on mobile data.
+            RcNative.nativeSetBroadcasts(broadcasts.joinToString(","))
+            RcNative.nativeSetLocalSubnets(subnets.joinToString(","))
+            RcNative.nativeNetworkChanged()
+        }
+    }
+
+    /** What the engine cares about: which network, how it is reached, and its addresses. */
+    private fun networkKey(context: Context): String {
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return ""
+            val net = cm.activeNetwork ?: return "none"
+            val caps = cm.getNetworkCapabilities(net)
+            val props = cm.getLinkProperties(net)
+            val transports = listOf(
+                NetworkCapabilities.TRANSPORT_WIFI,
+                NetworkCapabilities.TRANSPORT_CELLULAR,
+                NetworkCapabilities.TRANSPORT_ETHERNET,
+                NetworkCapabilities.TRANSPORT_VPN,
+            ).filter { caps?.hasTransport(it) == true }
+            val addrs = props?.linkAddresses.orEmpty()
+                .mapNotNull { it.address?.hostAddress }
+                .sorted()
+            "$net|$transports|${props?.interfaceName}|$addrs"
+        } catch (e: Throwable) {
+            Log.w(TAG, "networkKey error: ${e.message}")
+            ""
+        }
+    }
+
+    /** The app came back to the foreground: computers waiting out a redial backoff are tried now. */
+    fun onForeground(context: Context) {
+        appInForeground = true
+        val broadcasts = collectBroadcastAddresses(context.applicationContext)
+        val subnets = collectLocalSubnets(context.applicationContext)
+        lifecycleExecutor.execute {
+            RcNative.nativeSetBroadcasts(broadcasts.joinToString(","))
+            RcNative.nativeSetLocalSubnets(subnets.joinToString(","))
+            RcNative.nativeOnForeground()
+        }
+    }
+
+    /** The app left the screen: the picture pauses; after 3 minutes the engine ends the session. */
+    fun onBackground() {
+        appInForeground = false
+        audioPlayer.stopAndRelease()
+        lifecycleExecutor.execute { RcNative.nativeOnBackground() }
     }
 
     fun triggerScan(context: Context) {
@@ -200,61 +370,80 @@ class RcViewModel : ViewModel(), NativeCallback {
         ioExecutor.execute { RcNative.nativeRetryDevice(idHex) }
     }
 
-    fun setTouchMode(mode: TouchMode) {
-        val isVirtual = _ui.value.virtualDisplay.active
-        if (isVirtual) {
-            virtualTouchMode = mode
-        } else {
-            physicalTouchMode = mode
+    /** `url` = "" clears the primary relay. */
+    fun setPrimaryRelay(url: String) {
+        ioExecutor.execute { RcNative.nativeSetPrimaryRelay(url) }
+    }
+
+    fun runNetworkCheck(context: Context, appVersion: String) {
+        if (_ui.value.networkCheck is NetworkCheckPhase.Running) return
+        val appCtx = context.applicationContext
+        _ui.update { it.copy(networkCheck = NetworkCheckPhase.Running) }
+        ioExecutor.execute {
+            try {
+                val envJson = collectNetworkEnvJson(appCtx, appVersion)
+                val raw = RcNative.nativeDiagnoseNetwork(envJson)
+                val report = parseNetworkCheckReport(raw)
+                _ui.update { it.copy(networkCheck = NetworkCheckPhase.Done(report)) }
+            } catch (e: Throwable) {
+                Log.w(TAG, "runNetworkCheck failed", e)
+                _ui.update {
+                    it.copy(networkCheck = NetworkCheckPhase.Failed(e.message ?: "未知错误"))
+                }
+            }
         }
+    }
+
+    fun copyNetworkReport(context: Context) {
+        val done = _ui.value.networkCheck as? NetworkCheckPhase.Done ?: return
+        val text = done.report.plainText
+        if (text.isBlank()) return
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText("network-report", text))
+        showToast("已复制网络检测报告")
+    }
+
+    fun setTouchMode(mode: TouchMode) {
         _ui.update { it.copy(touchMode = mode) }
     }
 
-    fun updateViewport(widthPx: Int, heightPx: Int, imeVisible: Boolean = false) {
-        if (widthPx <= 0 || heightPx <= 0 || imeVisible) return
-        if (widthPx == viewportWidthPx && heightPx == viewportHeightPx) return
-        viewportWidthPx = widthPx
-        viewportHeightPx = heightPx
-    }
-
-    fun connectToDevice(device: DeviceItem, screenWidthPx: Int, screenHeightPx: Int) {
+    fun connectToDevice(
+        device: DeviceItem,
+        screenWidthPx: Int,
+        screenHeightPx: Int,
+        screenHz: Int = 60,
+    ) {
         decoder.resetSession()
-        viewportWidthPx = screenWidthPx.coerceAtLeast(1)
-        viewportHeightPx = screenHeightPx.coerceAtLeast(1)
+        audioPlayer.stopAndRelease()
+        val phoneSpec = normalizePhoneDisplaySpec(screenWidthPx, screenHeightPx, screenHz)
         // Mobile users routinely zoom in to inspect desktop text: start at native resolution
         // up to 4K (avoiding blurry non-integer downscaling like 2560x1440 -> 2260x1272) while
         // keeping fit_w/fit_h > 0 so the host's AutoSize can still step down on slow links.
         val initFitW = 3840
         val initFitH = 2160
         _ui.update {
-            it.copy(
+            it.withoutSession().copy(
                 layer = AppLayer.Hub,
                 activeDevice = device,
                 sessionPhase = SessionPhase.Connecting,
                 sessionMessage = "正在连接 ${device.name}…",
-                monitors = emptyList(),
-                currentMonitorIndex = 0,
-                windows = emptyList(),
-                activeWindow = null,
-                virtualDisplay = VirtualDisplayState(),
-                appIcons = emptyMap(),
-                windowThumbs = emptyMap(),
-                liveStats = LiveStats(),
-                hintCode = 0,
-                hintMessage = "",
-                hasFirstFrame = false,
-                touchMode = physicalTouchMode,
-                cursorGlyphs = emptyMap(),
-                currentCursorId = 0,
-                cursorVisible = true,
-                cursorMetaKind = 0,
-                remoteEditable = false,
-                remoteEditableTick = 0L,
+                phoneSpec = phoneSpec,
             )
         }
+        _liveStats.value = LiveStats()
+        _hostCursor.value = HostCursor()
         val initRelayOnly = _ui.value.quality.relayOnly
         ioExecutor.execute {
-            val err = RcNative.nativeConnect(device.id, initFitW, initFitH, 60, initRelayOnly)
+            val err = RcNative.nativeConnect(
+                device.id,
+                initFitW,
+                initFitH,
+                60,
+                initRelayOnly,
+                screenWidthPx,
+                screenHeightPx,
+                screenHz,
+            )
             if (err.isEmpty()) {
                 // Before the handshake goes out: the Hub preview starts at its low preset.
                 sendHostQualityNow()
@@ -269,22 +458,24 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    fun reconnectActive(screenWidthPx: Int, screenHeightPx: Int) {
+    fun reconnectActive(screenWidthPx: Int, screenHeightPx: Int, screenHz: Int = 60) {
         val dev = _ui.value.activeDevice ?: return
-        connectToDevice(dev, screenWidthPx, screenHeightPx)
+        connectToDevice(dev, screenWidthPx, screenHeightPx, screenHz)
     }
 
     fun enterFullscreen() {
         val st = _ui.value
         if (st.layer == AppLayer.Hub) {
-            if (st.activeWindow != null || st.virtualDisplay.active) {
-                ioExecutor.execute { RcNative.nativeFocusWindow(0L, 0, 0) }
+            ioExecutor.execute {
+                if (st.activeWindow != null) {
+                    RcNative.nativeFocusWindow(0L)
+                }
+                RcNative.nativeSetWatchWindows(RcNative.WIN_WATCH_OFF)
             }
             _ui.update {
                 it.copy(
                     layer = AppLayer.Fullscreen,
                     activeWindow = null,
-                    touchMode = physicalTouchMode,
                 )
             }
             syncHostQuality()
@@ -294,18 +485,18 @@ class RcViewModel : ViewModel(), NativeCallback {
     fun returnToHub() {
         val st = _ui.value
         if (st.layer == AppLayer.Fullscreen) {
-            val needRestore = st.activeWindow != null || st.virtualDisplay.active
+            val needRestore = st.activeWindow != null
             ioExecutor.execute {
                 RcNative.nativeReleaseAll()
                 if (needRestore) {
-                    RcNative.nativeFocusWindow(0L, 0, 0)
+                    RcNative.nativeFocusWindow(0L)
                 }
+                RcNative.nativeSetWatchWindows(RcNative.WIN_WATCH_FULL)
             }
             _ui.update {
                 it.copy(
                     layer = AppLayer.Hub,
                     activeWindow = null,
-                    virtualDisplay = VirtualDisplayState(),
                 )
             }
             syncHostQuality()
@@ -314,72 +505,92 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     fun disconnectAndReturnToDevices() {
         decoder.resetSession()
+        audioPlayer.stopAndRelease()
+        pendingLiveVolume.set(-1)
+        pendingLiveHostVolume.set(-1)
         ioExecutor.execute { RcNative.nativeDisconnect() }
+        _ui.update { it.withoutSession() }
+        _liveStats.value = LiveStats()
+        _hostCursor.value = HostCursor()
+    }
+
+    fun openCreateVirtualDisplay(forNoDisplay: Boolean = false) {
         _ui.update {
             it.copy(
-                layer = AppLayer.Devices,
-                activeDevice = null,
-                sessionPhase = SessionPhase.Idle,
-                sessionMessage = "",
-                monitors = emptyList(),
-                currentMonitorIndex = 0,
-                windows = emptyList(),
-                activeWindow = null,
-                virtualDisplay = VirtualDisplayState(),
-                appIcons = emptyMap(),
-                windowThumbs = emptyMap(),
-                liveStats = LiveStats(),
-                hintCode = 0,
-                hintMessage = "",
-                hasFirstFrame = false,
-                touchMode = physicalTouchMode,
-                cursorGlyphs = emptyMap(),
-                currentCursorId = 0,
-                cursorVisible = true,
-                cursorMetaKind = 0,
-                remoteEditable = false,
-                remoteEditableTick = 0L,
+                createDisplayOpen = true,
+                createDisplayForNoDisplay = forNoDisplay,
+                vdisplayError = null,
             )
         }
     }
 
-    fun selectMonitor(index: Int) {
-        val st = _ui.value
-        val targetMon = st.monitors.getOrNull(index)
-        val curMon = st.monitors.getOrNull(st.currentMonitorIndex)
-        if (targetMon != null && targetMon.width > 0 && targetMon.height > 0) {
-            val targetWide = targetMon.width >= targetMon.height
-            val curWide = if (curMon != null && curMon.width > 0 && curMon.height > 0) {
-                curMon.width >= curMon.height
-            } else {
-                st.streamMeta.width >= st.streamMeta.height
-            }
-            if (targetWide != curWide) {
-                decoder.awaitMonitorOrientation(targetWide)
-            } else {
-                decoder.clearExpectedOrientation()
-            }
+    fun dismissCreateVirtualDisplay() {
+        _ui.update { st ->
+            st.copy(
+                createDisplayOpen = false,
+                noDisplayDismissed = if (st.createDisplayForNoDisplay) true else st.noDisplayDismissed,
+            )
         }
+    }
+
+    fun createVirtualDisplay(
+        followController: Boolean,
+        customWidth: Int,
+        customHeight: Int,
+        customHz: Int,
+    ) {
+        val st = _ui.value
+        val devId = st.activeDevice?.id ?: return
+        val spec = if (followController) {
+            st.phoneSpec
+        } else {
+            PhoneDisplaySpec(
+                width = (customWidth and 1.inv()).coerceAtLeast(2),
+                height = (customHeight and 1.inv()).coerceAtLeast(2),
+                hz = customHz.coerceIn(60, 240),
+            )
+        }
+        val forNoDisp = st.createDisplayForNoDisplay
+        _ui.update {
+            it.copy(
+                createDisplayOpen = false,
+                vdisplayError = null,
+                noDisplayDismissed = false,
+            )
+        }
+        ioExecutor.execute {
+            RcNative.nativeCreateVirtualDisplay(
+                devId,
+                followController,
+                spec.width,
+                spec.height,
+                spec.hz,
+                forNoDisp,
+                forNoDisp,
+            )
+        }
+    }
+
+    fun closeVirtualDisplay(id: String) {
+        if (id.isEmpty()) return
+        _ui.update { it.copy(vdisplayError = null) }
+        ioExecutor.execute { RcNative.nativeCloseVirtualDisplay(id) }
+    }
+
+    fun installVirtualDisplayDriver() {
+        _ui.update { it.copy(vdisplayError = null) }
+        ioExecutor.execute { RcNative.nativeInstallVirtualDisplayDriver() }
+    }
+
+    fun selectMonitor(index: Int) {
         _ui.update { it.copy(currentMonitorIndex = index, activeWindow = null) }
         ioExecutor.execute { RcNative.nativeSelectMonitor(index) }
     }
 
     fun focusWindow(window: RunningWindowItem) {
-        val vw = viewportWidthPx
-        val vh = viewportHeightPx
         val stNow = _ui.value
         val alreadyPreviewing = stNow.layer == AppLayer.Hub && stNow.activeWindow?.hwnd == window.hwnd
-        val targetMon = stNow.monitors.getOrNull(window.monitor)
-        if (targetMon != null && targetMon.width > 0 && targetMon.height > 0) {
-            val targetWide = targetMon.width >= targetMon.height
-            val curWide = stNow.streamMeta.width >= stNow.streamMeta.height
-            if (targetWide != curWide) {
-                decoder.awaitMonitorOrientation(targetWide)
-            } else {
-                decoder.clearExpectedOrientation()
-            }
-        }
-        ioExecutor.execute { RcNative.nativeFocusWindow(window.hwnd, vw, vh) }
+        ioExecutor.execute { RcNative.nativeFocusWindow(window.hwnd) }
         _ui.update { st ->
             val nextMonitor = if (window.monitor in st.monitors.indices) {
                 window.monitor
@@ -397,14 +608,12 @@ class RcViewModel : ViewModel(), NativeCallback {
                 activeWindow = window,
                 currentMonitorIndex = nextMonitor,
                 layer = nextLayer,
-                touchMode = physicalTouchMode,
             )
         }
+        if (_ui.value.layer == AppLayer.Fullscreen) {
+            ioExecutor.execute { RcNative.nativeSetWatchWindows(RcNative.WIN_WATCH_OFF) }
+        }
         syncHostQuality()
-    }
-
-    fun requestKeyframe() {
-        ioExecutor.execute { RcNative.nativeRequestKeyframe() }
     }
 
     fun setQuality(transform: (QualityPrefs) -> QualityPrefs) {
@@ -418,11 +627,125 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
         if (next.resPreset != prev.resPreset ||
             next.fpsPreset != prev.fpsPreset ||
-            next.mbpsPreset != prev.mbpsPreset ||
-            next.sharpText != prev.sharpText
+            next.mbpsPreset != prev.mbpsPreset
         ) {
             syncHostQuality()
         }
+    }
+
+    fun toggleAudioEnabled() {
+        val cur = _ui.value.audio
+        val currentlyActive = cur.enabled && cur.volume > 0
+        val nextEnabled = !currentlyActive
+        val nextVol = if (nextEnabled) {
+            if (cur.volume > 0) cur.volume else cur.lastNonzeroVol.coerceIn(1, 100)
+        } else {
+            cur.volume
+        }
+        _ui.update { st ->
+            st.copy(audio = st.audio.copy(enabled = nextEnabled, volume = nextVol))
+        }
+        if (!nextEnabled) {
+            audioPlayer.stopAndRelease()
+        }
+        audioExecutor.execute { RcNative.nativeToggleAudioEnabled() }
+    }
+
+    fun setAudioVolume(volume: Int, commit: Boolean) {
+        val v = volume.coerceIn(0, 100)
+        _ui.update { st ->
+            val cur = st.audio
+            val nextEnabled = v > 0
+            val nextLastNz = if (v > 0) v else cur.lastNonzeroVol
+            st.copy(
+                audio = cur.copy(
+                    enabled = nextEnabled,
+                    volume = v,
+                    lastNonzeroVol = nextLastNz,
+                ),
+            )
+        }
+        if (v == 0) {
+            audioPlayer.stopAndRelease()
+        }
+        if (commit) {
+            pendingLiveVolume.set(-1)
+            audioExecutor.execute { RcNative.nativeSetAudioVolume(v, true) }
+        } else {
+            pendingLiveVolume.set(v)
+            // One task per drag step on the FIFO executor: it sends the latest value, or
+            // nothing when an earlier task already sent it.
+            audioExecutor.execute {
+                val latest = pendingLiveVolume.getAndSet(-1)
+                if (latest >= 0) RcNative.nativeSetAudioVolume(latest, false)
+            }
+        }
+    }
+
+    fun setHostAudioVolume(volume: Int, commit: Boolean) {
+        val v = volume.coerceIn(0, 100)
+        _ui.update { st ->
+            val cur = st.audio
+            val nextLastNz = if (v > 0) v else cur.hostLastNonzeroVol
+            st.copy(
+                audio = cur.copy(
+                    hostVolume = v,
+                    hostLastNonzeroVol = nextLastNz,
+                ),
+            )
+        }
+        if (commit) {
+            pendingLiveHostVolume.set(-1)
+            audioExecutor.execute { RcNative.nativeSetHostAudioVolume(v, true) }
+        } else {
+            pendingLiveHostVolume.set(v)
+            audioExecutor.execute {
+                val latest = pendingLiveHostVolume.getAndSet(-1)
+                if (latest >= 0) RcNative.nativeSetHostAudioVolume(latest, false)
+            }
+        }
+    }
+
+    fun toggleHostAudioMute() {
+        pendingLiveHostVolume.set(-1)
+        _ui.update { st ->
+            val cur = st.audio
+            val curDisp = cur.displayHostVolume
+            if (curDisp > 0) {
+                st.copy(
+                    audio = cur.copy(
+                        hostVolume = 0,
+                        hostLastNonzeroVol = curDisp,
+                    ),
+                )
+            } else {
+                val restore = cur.hostLastNonzeroVol.coerceIn(1, 100)
+                st.copy(
+                    audio = cur.copy(
+                        hostVolume = restore,
+                        hostLastNonzeroVol = restore,
+                    ),
+                )
+            }
+        }
+        audioExecutor.execute { RcNative.nativeToggleHostAudioMute() }
+    }
+
+    fun setAudioLossless(lossless: Boolean) {
+        val cur = _ui.value.audio
+        if (cur.lossless == lossless) return
+        val next = cur.copy(lossless = lossless)
+        _ui.update { it.copy(audio = next) }
+        audioExecutor.execute { RcNative.nativeSetAudioOptions(next.lossless, next.channels) }
+    }
+
+    fun setAudioChannels(channels: Int) {
+        val ch = if (channels == 1) 1 else 2
+        val cur = _ui.value.audio
+        if (cur.channels == ch) return
+        val next = cur.copy(channels = ch)
+        _ui.update { it.copy(audio = next) }
+        audioExecutor.execute { RcNative.nativeSetAudioOptions(next.lossless, next.channels) }
     }
 
     private val hostQualityLock = Any()
@@ -467,7 +790,6 @@ class RcViewModel : ViewModel(), NativeCallback {
             resPreset = if (rawRes in setOf(0, 1, 1440, 1080, 720)) rawRes else 0,
             fpsPreset = if (rawFps in setOf(0, 30, 60, 120, 144)) rawFps else 0,
             mbpsPreset = if (rawMbps in setOf(0, 10, 20, 40, 80)) rawMbps else 0,
-            sharpText = false,
             relayOnly = rawRelayOnly,
             showStatsHud = rawShowStatsHud,
         )
@@ -483,7 +805,13 @@ class RcViewModel : ViewModel(), NativeCallback {
             .apply()
     }
 
+    /** Local input moves the cursor: draw the phone's own until the computer reports again. */
+    private fun hideHostCursor() {
+        _hostCursor.update { it.copy(visible = false) }
+    }
+
     fun sendMouseMove(normX: Float, normY: Float) {
+        hideHostCursor()
         val x = (normX.coerceIn(0f, 1f) * 65535f).toInt()
         val y = (normY.coerceIn(0f, 1f) * 65535f).toInt()
         RcNative.nativeSendMouseMove(x, y)
@@ -491,22 +819,13 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     fun sendMouseDelta(dx: Int, dy: Int) {
         if (dx != 0 || dy != 0) {
+            hideHostCursor()
             RcNative.nativeSendMouseDelta(dx, dy)
         }
     }
 
     fun sendMouseButton(button: Int, down: Boolean) {
         RcNative.nativeSendMouseButton(button, down)
-    }
-
-    fun sendTouch(id: Int, phase: Int, normX: Float, normY: Float) {
-        val x = (normX.coerceIn(0f, 1f) * 65535f).toInt()
-        val y = (normY.coerceIn(0f, 1f) * 65535f).toInt()
-        RcNative.nativeSendTouch(id, phase, x, y)
-    }
-
-    fun sendTouchpad(phase: Int, dxTenthDp: Int, dyTenthDp: Int, scaleMilli: Int = 1000) {
-        RcNative.nativeSendTouchpad(phase, dxTenthDp, dyTenthDp, scaleMilli)
     }
 
     fun sendPen(
@@ -518,6 +837,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         tiltYDeg: Int = 0,
         flags: Int = 0,
     ) {
+        hideHostCursor()
         val x = (normX.coerceIn(0f, 1f) * 65535f).toInt()
         val y = (normY.coerceIn(0f, 1f) * 65535f).toInt()
         val p = (pressure.coerceIn(0f, 1f) * 1024f).toInt()
@@ -528,13 +848,15 @@ class RcViewModel : ViewModel(), NativeCallback {
         RcNative.nativeSendWheel(delta, horizontal)
     }
 
+    // Input calls only queue a message: they run right here so keys, text and
+    // sticky-modifier releases reach the host in the order they were made.
     fun releaseAllInput() {
-        ioExecutor.execute { RcNative.nativeReleaseAll() }
+        RcNative.nativeReleaseAll()
     }
 
     fun sendText(text: String) {
         if (text.isNotEmpty()) {
-            ioExecutor.execute { RcNative.nativeSendText(text) }
+            RcNative.nativeSendText(text)
         }
     }
 
@@ -543,19 +865,15 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     fun tapKey(scan: Int) {
-        ioExecutor.execute {
-            RcNative.nativeSendKey(scan, true)
-            RcNative.nativeSendKey(scan, false)
-        }
+        RcNative.nativeSendKey(scan, true)
+        RcNative.nativeSendKey(scan, false)
     }
 
     fun tapChord(modScan: Int, keyScan: Int) {
-        ioExecutor.execute {
-            RcNative.nativeSendKey(modScan, true)
-            RcNative.nativeSendKey(keyScan, true)
-            RcNative.nativeSendKey(keyScan, false)
-            RcNative.nativeSendKey(modScan, false)
-        }
+        RcNative.nativeSendKey(modScan, true)
+        RcNative.nativeSendKey(keyScan, true)
+        RcNative.nativeSendKey(keyScan, false)
+        RcNative.nativeSendKey(modScan, false)
     }
 
     fun attachSurface(surface: Surface) {
@@ -582,6 +900,10 @@ class RcViewModel : ViewModel(), NativeCallback {
         val parsed = runCatching { JSONObject(devicesJson) }.getOrNull() ?: return
         val localId = parsed.optString("device_id", "")
         val ownRelayCount = parsed.optInt("own_relay_count", 0)
+        val relayArr = parsed.optJSONArray("own_relays") ?: JSONArray()
+        val ownRelays = (0 until relayArr.length()).mapNotNull { i ->
+            relayArr.optJSONObject(i)?.let { OwnRelay(it.optString("url"), it.optString("host"), it.optBoolean("primary")) }
+        }
         val arr = parsed.optJSONArray("devices") ?: JSONArray()
         val list = ArrayList<DeviceItem>(arr.length())
         for (i in 0 until arr.length()) {
@@ -607,9 +929,24 @@ class RcViewModel : ViewModel(), NativeCallback {
             st.copy(
                 localDeviceId = localId,
                 ownRelayCount = ownRelayCount,
+                ownRelays = ownRelays,
                 devices = list,
                 activeDevice = updatedActive,
             )
+        }
+    }
+
+    private fun maybeAutoOpenNoDisplay(st: RcUiState): RcUiState {
+        val shouldOpen = st.sessionPhase == SessionPhase.Connected &&
+            st.hintCode == HINT_NO_DISPLAY &&
+            st.vdriverStatus == VDRIVER_INSTALLED &&
+            !st.vdisplayPref.hasAuto &&
+            !st.noDisplayDismissed &&
+            !st.createDisplayOpen
+        return if (shouldOpen) {
+            st.copy(createDisplayOpen = true, createDisplayForNoDisplay = true)
+        } else {
+            st
         }
     }
 
@@ -623,18 +960,38 @@ class RcViewModel : ViewModel(), NativeCallback {
             "error" -> SessionPhase.Error
             else -> SessionPhase.Idle
         }
-        _ui.update {
-            it.copy(
-                sessionPhase = phase,
-                sessionMessage = message,
+        // Fullscreen shows nothing about a lost session: the hub says why and offers to reconnect.
+        val leave = (phase == SessionPhase.Disconnected || phase == SessionPhase.Error) &&
+            _ui.value.layer == AppLayer.Fullscreen
+        _ui.update { st ->
+            maybeAutoOpenNoDisplay(
+                st.copy(
+                    sessionPhase = phase,
+                    sessionMessage = message,
+                    layer = if (leave) AppLayer.Hub else st.layer,
+                    activeWindow = if (leave) null else st.activeWindow,
+                ),
             )
+        }
+        if (phase != SessionPhase.Connected && phase != SessionPhase.Paused) {
+            _liveStats.value = LiveStats()
+        }
+        if (cleared) {
+            // Nothing shows this session any more: once it ends, only its service is left.
+            if (serviceDeviceName(_ui.value) == null) {
+                appContext?.let { SessionService.stopOrphaned(it) }
+            }
+            return
         }
         if (phase == SessionPhase.Connected) {
             syncHostQuality()
+        } else {
+            audioPlayer.stopAndRelease()
         }
     }
 
     override fun onStreamInfo(width: Int, height: Int, encoder: String, fps: Int, maxKbps: Int) {
+        decoder.onStreamInfo()
         _ui.update { st ->
             // Once video is live, let VideoDecoder.onOutputSizeChanged drive rendered width/height
             // atomically when the new monitor's decoded frame hits SurfaceTexture (prevents
@@ -662,12 +1019,17 @@ class RcViewModel : ViewModel(), NativeCallback {
                 MonitorInfo(
                     index = o.optInt("index", i),
                     name = o.optString("name"),
+                    id = o.optString("id"),
                     x = o.optInt("x"),
                     y = o.optInt("y"),
                     width = o.optInt("width"),
                     height = o.optInt("height"),
                     primary = o.optBoolean("primary"),
                     rotation = o.optInt("rotation"),
+                    hz = o.optInt("hz", 60),
+                    isVirtual = o.optBoolean("is_virtual", false),
+                    kind = o.optInt("kind", 0),
+                    slot = o.optInt("slot", 0),
                 ),
             )
         }
@@ -717,39 +1079,39 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     override fun onAppIcon(appKey: String, pngBytes: ByteArray) {
         if (pngBytes.isEmpty()) return
-        val bmp = runCatching {
-            BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)?.asImageBitmap()
-        }.getOrNull() ?: return
-        _ui.update { it.copy(appIcons = it.appIcons + (appKey to bmp)) }
+        imageExecutor.execute {
+            val bmp = runCatching {
+                BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)?.asImageBitmap()
+            }.getOrNull() ?: return@execute
+            _ui.update { it.copy(appIcons = it.appIcons + (appKey to bmp)) }
+        }
     }
 
     override fun onWindowThumb(hwnd: Long, pngBytes: ByteArray) {
         if (pngBytes.isEmpty()) return
-        val bmp = runCatching {
-            BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)?.asImageBitmap()
-        }.getOrNull() ?: return
-        _ui.update { it.copy(windowThumbs = it.windowThumbs + (hwnd to bmp)) }
-    }
-
-    override fun onStats(fps: Int, kbps: Int, rttMs: Int, pathKind: String) {
-        _ui.update {
-            it.copy(
-                liveStats = LiveStats(
-                    fps = fps,
-                    kbps = kbps,
-                    rttMs = rttMs,
-                    pathKind = pathKind,
-                ),
-            )
+        imageExecutor.execute {
+            val bmp = runCatching {
+                BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)?.asImageBitmap()
+            }.getOrNull() ?: return@execute
+            _ui.update { it.copy(windowThumbs = it.windowThumbs + (hwnd to bmp)) }
         }
     }
 
+    override fun onStats(fps: Int, kbps: Int, rttMs: Int, pathKind: String) {
+        _liveStats.value = LiveStats(fps = fps, kbps = kbps, rttMs = rttMs, pathKind = pathKind)
+    }
+
     override fun onHint(code: Int, message: String) {
-        _ui.update {
-            it.copy(
+        _ui.update { st ->
+            val cleared = code != HINT_NO_DISPLAY
+            val next = st.copy(
                 hintCode = code,
                 hintMessage = message,
+                noDisplayDismissed = if (cleared) false else st.noDisplayDismissed,
+                createDisplayOpen = if (cleared && st.createDisplayForNoDisplay) false else st.createDisplayOpen,
+                createDisplayForNoDisplay = if (cleared) false else st.createDisplayForNoDisplay,
             )
+            maybeAutoOpenNoDisplay(next)
         }
     }
 
@@ -763,11 +1125,15 @@ class RcViewModel : ViewModel(), NativeCallback {
         id: Int,
         width: Int,
         height: Int,
+        dispWidth: Int,
+        dispHeight: Int,
         hotX: Int,
         hotY: Int,
         rgba: ByteArray,
     ) {
         if (width <= 0 || height <= 0 || rgba.size < width * height * 4) return
+        val effectiveDispW = if (dispWidth > 0) dispWidth else width
+        val effectiveDispH = if (dispHeight > 0) dispHeight else height
         val glyph = runCatching {
             val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
             bmp.copyPixelsFromBuffer(ByteBuffer.wrap(rgba))
@@ -775,6 +1141,8 @@ class RcViewModel : ViewModel(), NativeCallback {
                 bitmap = bmp.asImageBitmap(),
                 width = width,
                 height = height,
+                displayWidth = effectiveDispW,
+                displayHeight = effectiveDispH,
                 hotX = hotX.coerceIn(0, width - 1),
                 hotY = hotY.coerceIn(0, height - 1),
             )
@@ -811,32 +1179,44 @@ class RcViewModel : ViewModel(), NativeCallback {
         _ui.update { it.copy(cursorMetaKind = kind) }
     }
 
-    override fun onTextFocus(editable: Boolean) {
+    override fun onCursorPos(visible: Boolean, x: Int, y: Int) {
+        _hostCursor.value = HostCursor(
+            visible = visible,
+            normX = x.coerceIn(0, 65535) / 65535f,
+            normY = y.coerceIn(0, 65535) / 65535f,
+        )
+    }
+
+    override fun onVdriverStatus(status: Int, error: String) {
         _ui.update { st ->
-            st.copy(
-                remoteEditable = editable,
-                remoteEditableTick = if (editable) st.remoteEditableTick + 1L else st.remoteEditableTick,
+            maybeAutoOpenNoDisplay(
+                st.copy(
+                    vdriverStatus = status,
+                    vdriverError = error,
+                ),
             )
         }
     }
 
-    override fun onVirtualDisplay(active: Boolean, width: Int, height: Int, dpiPercent: Int) {
+    override fun onVdisplayError(message: String) {
+        if (message.isNotEmpty()) {
+            _ui.update { it.copy(vdisplayError = message) }
+            mainHandler.post { showToast(message) }
+        }
+    }
+
+    override fun onVdisplayPref(prefJson: String) {
+        val o = runCatching { JSONObject(prefJson) }.getOrNull() ?: return
+        val pref = VdisplayPref(
+            lastDisplayId = o.optString("last_display_id"),
+            hasAuto = o.optBoolean("has_auto", false),
+            autoMode = o.optBoolean("auto_mode", true),
+            customW = o.optInt("custom_w", 1920),
+            customH = o.optInt("custom_h", 1080),
+            customHz = o.optInt("custom_hz", 60),
+        )
         _ui.update { st ->
-            val wasActive = st.virtualDisplay.active
-            val nextMode = when {
-                active && !wasActive -> virtualTouchMode
-                !active && wasActive -> physicalTouchMode
-                else -> st.touchMode
-            }
-            st.copy(
-                virtualDisplay = VirtualDisplayState(
-                    active = active,
-                    width = width,
-                    height = height,
-                    dpiPercent = dpiPercent,
-                ),
-                touchMode = nextMode,
-            )
+            maybeAutoOpenNoDisplay(st.copy(vdisplayPref = pref))
         }
     }
 
@@ -859,21 +1239,71 @@ class RcViewModel : ViewModel(), NativeCallback {
         hostUs: Long,
         data: ByteArray,
     ) {
-        if (width > 0 && height > 0) {
-            val cur = _ui.value.streamMeta
-            if (cur.width != width || cur.height != height) {
-                _ui.update {
-                    it.copy(streamMeta = it.streamMeta.copy(width = width, height = height))
-                }
-            }
-        }
+        // The shown size follows the decoder (onOutputSizeChanged), not the
+        // packet, so a new monitor's aspect never stretches the old picture.
         decoder.submitFrame(codec, key, width, height, data)
+    }
+
+    override fun onAudioState(audioJson: String) {
+        val o = runCatching { JSONObject(audioJson) }.getOrNull() ?: return
+        val enabled = o.optBoolean("enabled", true)
+        val volume = o.optInt("volume", 100).coerceIn(0, 100)
+        val lastNonzeroVol = o.optInt("lastNonzeroVol", 100).coerceIn(1, 100)
+        val channels = if (o.optInt("channels", 2) == 1) 1 else 2
+        val lossless = o.optBoolean("lossless", false)
+        val activeRateHz = o.optInt("activeRateHz", 48_000).coerceAtLeast(0)
+        val hostVolume = o.optInt("hostVolume", 100).coerceIn(0, 100)
+        val hostLastNonzeroVol = o.optInt("hostLastNonzeroVol", 100).coerceIn(1, 100)
+        val next = AudioState(
+            enabled = enabled,
+            volume = volume,
+            lastNonzeroVol = lastNonzeroVol,
+            channels = channels,
+            lossless = lossless,
+            activeRateHz = activeRateHz,
+            hostVolume = hostVolume,
+            hostLastNonzeroVol = hostLastNonzeroVol,
+        )
+        _ui.update { it.copy(audio = next) }
+        if (!enabled || volume <= 0) {
+            audioPlayer.stopAndRelease()
+        }
+    }
+
+    override fun onAudioPcm(sampleRate: Int, channels: Int, pcm16: ByteArray) {
+        val st = _ui.value
+        if (appInForeground &&
+            st.sessionPhase == SessionPhase.Connected &&
+            st.audio.enabled &&
+            st.audio.volume > 0
+        ) {
+            audioPlayer.writePcm(sampleRate, channels, pcm16)
+        }
     }
 
     override fun onCleared() {
         super.onCleared()
+        // The activity is gone for good, but a session in the background goes on until the
+        // engine ends it (3 minutes) or 断开 in the notification does: both then stop the
+        // service without this view model. With no session left the service stops now
+        // (its watcher ended with viewModelScope).
+        cleared = true
+        if (SessionService.onDisconnect === serviceDisconnect) SessionService.onDisconnect = null
+        if (serviceDeviceName(_ui.value) == null) {
+            appContext?.let { SessionService.stopOrphaned(it) }
+        }
+        mainHandler.removeCallbacks(networkSettled)
+        networkCallback?.let { cb ->
+            val cm = appContext?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            runCatching { cm?.unregisterNetworkCallback(cb) }
+        }
+        networkCallback = null
+        audioPlayer.stopAndRelease()
         decoder.destroy()
         ioExecutor.shutdown()
+        lifecycleExecutor.shutdown()
+        audioExecutor.shutdown()
+        imageExecutor.shutdown()
     }
 
     private fun buildDeviceName(): String {
@@ -885,6 +1315,141 @@ class RcViewModel : ViewModel(), NativeCallback {
             model.isNotEmpty() -> model
             else -> "Android 手机"
         }
+    }
+
+    private fun collectNetworkEnvJson(context: Context, appVersion: String): String {
+        var transport = "none"
+        var hasVpn = false
+        var hasInternet = false
+        val localV4 = LinkedHashSet<String>()
+        val localV6 = LinkedHashSet<String>()
+
+        fun transportOf(caps: NetworkCapabilities): String = when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+            else -> "other"
+        }
+
+        fun collectAddrs(props: LinkProperties?) {
+            props?.linkAddresses?.forEach { la ->
+                val addr = la.address
+                when (addr) {
+                    is Inet4Address -> {
+                        if (!addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
+                            addr.hostAddress?.let { localV4.add(it) }
+                        }
+                    }
+                    is Inet6Address -> {
+                        if (!addr.isLoopbackAddress &&
+                            !addr.isLinkLocalAddress &&
+                            !addr.isSiteLocalAddress &&
+                            !addr.isMulticastAddress
+                        ) {
+                            val b0 = addr.address.firstOrNull()?.toInt()?.and(0xFF) ?: 0
+                            val isUla = (b0 and 0xFE) == 0xFC
+                            if (!isUla) {
+                                addr.hostAddress?.substringBefore('%')?.let { localV6.add(it) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val active = cm?.activeNetwork
+            val activeCaps = if (active != null) cm.getNetworkCapabilities(active) else null
+            if (active != null && activeCaps != null) {
+                hasInternet = activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                hasVpn = activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                transport = transportOf(activeCaps)
+                collectAddrs(cm.getLinkProperties(active))
+                // Only inspect underlying networks when the active default network for this app
+                // is itself a VPN tunnel (so we can report the physical transport & local IPs).
+                // When activeNetwork is not a VPN (including split-tunnel bypass), do not mark
+                // hasVpn=true or pull addresses from unrelated/connecting networks.
+                if (hasVpn) {
+                    @Suppress("DEPRECATION")
+                    val all = runCatching { cm.allNetworks }.getOrNull().orEmpty()
+                    for (net in all) {
+                        val caps = cm.getNetworkCapabilities(net) ?: continue
+                        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+                        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+                        val props = cm.getLinkProperties(net)
+                        if (props?.linkAddresses.isNullOrEmpty()) continue
+                        if (transport == "none" || transport == "other") {
+                            val t = transportOf(caps)
+                            if (t != "other") transport = t
+                        }
+                        collectAddrs(props)
+                    }
+                }
+            } else {
+                // No active default network right now (offline or mid-switch while e.g. 5G is
+                // still CONNECTING). Keep hasInternet=false; only peek at allNetworks to tell
+                // the doctor which transport is currently connecting.
+                @Suppress("DEPRECATION")
+                val all = runCatching { cm?.allNetworks }.getOrNull().orEmpty()
+                for (net in all) {
+                    val caps = cm?.getNetworkCapabilities(net) ?: continue
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+                    if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                        val t = transportOf(caps)
+                        if (t != "other") {
+                            transport = t
+                            break
+                        }
+                    }
+                }
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "collectNetworkEnvJson error: ${e.message}")
+        }
+
+        return JSONObject().apply {
+            put("transport", transport)
+            put("has_vpn", hasVpn)
+            put("has_internet", hasInternet)
+            put("local_v4", JSONArray(localV4.toList()))
+            put("local_v6", JSONArray(localV6.toList()))
+            put("device_model", buildDeviceName())
+            put("android_version", Build.VERSION.RELEASE ?: Build.VERSION.SDK_INT.toString())
+            put("app_version", appVersion)
+        }.toString()
+    }
+
+    private fun parseNetworkCheckReport(raw: String): NetworkCheckReport {
+        val obj = JSONObject(raw)
+        fun parseLevel(s: String): NetworkCheckLevel = when (s) {
+            "ok" -> NetworkCheckLevel.Ok
+            "info" -> NetworkCheckLevel.Info
+            "warn" -> NetworkCheckLevel.Warn
+            else -> NetworkCheckLevel.Error
+        }
+        val arr = obj.optJSONArray("checks") ?: JSONArray()
+        val checks = ArrayList<NetworkCheckItem>(arr.length())
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            checks.add(
+                NetworkCheckItem(
+                    id = item.optString("id"),
+                    level = parseLevel(item.optString("level")),
+                    title = item.optString("title"),
+                    value = item.optString("value"),
+                    detail = item.optString("detail"),
+                ),
+            )
+        }
+        return NetworkCheckReport(
+            ok = obj.optBoolean("ok", false),
+            level = parseLevel(obj.optString("level")),
+            summary = obj.optString("summary", "检测完成"),
+            elapsedMs = obj.optLong("elapsed_ms", 0L),
+            checks = checks,
+            plainText = obj.optString("plain_text", ""),
+        )
     }
 
     private fun collectBroadcastAddresses(context: Context): List<String> {
@@ -912,10 +1477,23 @@ class RcViewModel : ViewModel(), NativeCallback {
         return result.toList()
     }
 
+    /** The active network's IPv4 addresses as "a.b.c.d/prefix": which LAN addresses can answer here. */
+    private fun collectLocalSubnets(context: Context): List<String> = try {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val props = cm?.activeNetwork?.let { cm.getLinkProperties(it) }
+        props?.linkAddresses.orEmpty()
+            .filter { it.address is Inet4Address }
+            .map { "${it.address.hostAddress}/${it.prefixLength}" }
+    } catch (e: Throwable) {
+        Log.w(TAG, "collectLocalSubnets error: ${e.message}")
+        emptyList()
+    }
+
     companion object {
         private const val TAG = "RcViewModel"
         private const val SETTINGS_PREFS = "rc_settings"
         const val MAX_NAME_LEN = 32
+        private const val NETWORK_SETTLE_MS = 1000L
 
         // Hub live preview: about the size the TV frame shows it at, kept cheap on the
         // phone's WiFi and battery. Fullscreen switches back to the user's choice.

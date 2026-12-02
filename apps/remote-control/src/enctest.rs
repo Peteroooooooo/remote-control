@@ -32,7 +32,6 @@ use crate::{
     log,
     mf::{self, Codec},
     pipeline::{encode_size, nv12_texture},
-    qprate::QpRate,
     stats::percentile,
     vp::{self, Vp},
 };
@@ -63,9 +62,6 @@ pub struct EncTestArgs {
     /// Leave out the "desktop streaming" hint to the encoder.
     #[arg(long)]
     no_scenario_hint: bool,
-    /// Pick the quantiser for every frame ourselves instead of setting bitrates.
-    #[arg(long)]
-    qp: bool,
     /// List the codec API settings this encoder supports, then exit.
     #[arg(long)]
     probe: bool,
@@ -99,13 +95,6 @@ pub struct EncTestArgs {
     image: Option<std::path::PathBuf>,
     #[arg(long)]
     save_image: Option<std::path::PathBuf>,
-    /// With --qp: instead of following bitrates, ask for these quantisers in
-    /// turn, each for `--qp-hold` frames (1 = a different one every frame),
-    /// and report size and quality per quantiser asked for.
-    #[arg(long, value_delimiter = ',')]
-    qp_sweep: Vec<u32>,
-    #[arg(long, default_value_t = 20)]
-    qp_hold: u32,
     /// Bitrate change test: for each interval (in frames), change the bitrate
     /// by `--churn-step` every that many frames for `--seconds`, and count
     /// encoder errors (the encoder is rebuilt after one) and unasked key frames.
@@ -402,7 +391,6 @@ pub fn run(a: EncTestArgs) -> Result<()> {
         vbv_frames: a.vbv,
         layers_hint: !a.no_layers_hint,
         scenario_hint: !a.no_scenario_hint,
-        qp_control: a.qp,
         yuv444: false,
         allow_untrusted_hevc: true,
     };
@@ -423,13 +411,6 @@ pub fn run(a: EncTestArgs) -> Result<()> {
         drop(enc);
         let mk = || Encoder::new_with(&gpu.device, gpu.luid, w, h, a.fps, max, opts, &a.settings);
         return run_churn(&a, &gpu, &mut cap, &src, &conv, &nv12, &mk, full);
-    }
-    if !a.qp_sweep.is_empty() {
-        if !a.qp {
-            bail!("--qp-sweep needs --qp");
-        }
-        let src = Source { live: a.live, scroll: a.scroll, cw, ch, moving: &moving };
-        return run_qp_sweep(&a, &gpu, &mut cap, &src, &conv, &nv12, &mut enc, (w, h), full);
     }
     if a.keys {
         let src = Source { live: a.live, scroll: a.scroll, cw, ch, moving: &moving };
@@ -454,14 +435,11 @@ pub fn run(a: EncTestArgs) -> Result<()> {
     ];
     let mut warm = true;
     let mut n = 0u32;
-    let mut qr = QpRate::default();
     for (name, share, dips) in steps {
         let rate = (max as f64 * share) as u32;
-        if !a.qp {
-            enc.set_bitrate(rate);
-        }
+        enc.set_bitrate(rate);
         let t0 = Instant::now();
-        let (mut normal, mut dipped, mut after, mut enc_ms, mut qps) = (vec![], vec![], vec![], vec![], vec![]);
+        let (mut normal, mut dipped, mut after, mut enc_ms) = (vec![], vec![], vec![], vec![]);
         let (mut i, mut keys) = (0u32, 0u32);
         while t0.elapsed().as_secs_f64() < a.step_seconds {
             let src = if a.live {
@@ -478,19 +456,14 @@ pub fn run(a: EncTestArgs) -> Result<()> {
             };
             let dip = dips && i % 10 == 5;
             let r = if dip { rate / 4 } else { rate };
-            if r != enc.bitrate && !a.qp {
+            if r != enc.bitrate {
                 enc.set_bitrate(r);
             }
             let budget = r as f64 / 8.0 / a.fps as f64;
-            let qp = a.qp.then(|| qr.next_qp(budget));
             let t = Instant::now();
             conv.blt(src, 0, &nv12, full)?;
-            let Some(e) = enc.encode(&nv12, Duration::from_millis(200), qp)? else { continue };
+            let Some(e) = enc.encode(&nv12, Duration::from_millis(200))? else { continue };
             enc_ms.push(t.elapsed().as_secs_f64() * 1000.0);
-            if let Some(q) = qp {
-                qr.update(q, e.data.len(), e.key);
-                qps.push(q as f64);
-            }
             let pct = e.data.len() as f64 / budget * 100.0;
             if e.key || warm {
                 keys += e.key as u32;
@@ -505,13 +478,12 @@ pub fn run(a: EncTestArgs) -> Result<()> {
             i += 1;
         }
         log!(
-            "{name:>7} {:>5.1} Mbps: {i:>3} frames ({keys} key), size of budget p50 {:>4.0}% p90 {:>4.0}% max {:>5.0}%, encode p50 {:.1} ms{}",
+            "{name:>7} {:>5.1} Mbps: {i:>3} frames ({keys} key), size of budget p50 {:>4.0}% p90 {:>4.0}% max {:>5.0}%, encode p50 {:.1} ms",
             rate as f64 / 1e6,
             percentile(&normal, 50.0),
             percentile(&normal, 90.0),
             normal.iter().copied().fold(0.0, f64::max),
             percentile(&enc_ms, 50.0),
-            if a.qp { format!(", QP p50 {:.0}", percentile(&qps, 50.0)) } else { String::new() },
         );
         if dips {
             log!(
@@ -607,7 +579,7 @@ fn run_keys(
         let y = if measure { Some(luma(gpu, nv12, 0, w, h, &mut st_src)?) } else { None };
         pending.push_back((i, y));
         i += 1;
-        let out = enc.encode(nv12, Duration::from_millis(200), None)?;
+        let out = enc.encode(nv12, Duration::from_millis(200))?;
         if forced && a.key_mbps.is_some() {
             enc.set_bitrate((a.mbps * 1e6) as u32);
         }
@@ -726,7 +698,15 @@ fn run_yuv444(a: &EncTestArgs, gpu: &Gpu, cap: &mut Capture, (w, h): (u32, u32))
     let frames = (a.seconds * a.fps as f64).max(1.0) as u32;
     for yuv444 in [false, true] {
         let name = if yuv444 { "444" } else { "420" };
-        let opts = EncOptions { codec: Codec::Hevc, yuv444, allow_untrusted_hevc: true, ..Default::default() };
+        let opts = EncOptions {
+            codec: Codec::Hevc,
+            speed: a.speed,
+            vbv_frames: a.vbv,
+            layers_hint: !a.no_layers_hint,
+            scenario_hint: !a.no_scenario_hint,
+            yuv444,
+            allow_untrusted_hevc: true,
+        };
         let mut enc = Encoder::new_with(&gpu.device, gpu.luid, w, h, a.fps, (a.mbps * 1e6) as u32, opts, &a.settings)?;
         let tex = crate::pipeline::yuv_texture(gpu, w, h, yuv444)?;
         if yuv444 {
@@ -743,7 +723,7 @@ fn run_yuv444(a: &EncTestArgs, gpu: &Gpu, cap: &mut Capture, (w, h): (u32, u32))
         for _ in 0..frames {
             let t = Instant::now();
             let e = loop {
-                if let Some(e) = enc.encode(&tex, Duration::from_millis(200), None)? {
+                if let Some(e) = enc.encode(&tex, Duration::from_millis(200))? {
                     break e;
                 }
             };
@@ -888,7 +868,7 @@ fn run_refine(
         let measure_moving = i + 1 == frames;
         let y = if measure_moving { Some(luma(gpu, nv12, 0, w, h, &mut st_src)?) } else { None };
         let e = loop {
-            if let Some(e) = enc.encode(nv12, Duration::from_millis(200), None)? {
+            if let Some(e) = enc.encode(nv12, Duration::from_millis(200))? {
                 break e;
             }
         };
@@ -926,73 +906,6 @@ fn run_refine(
                 (Some(v), Some(m)) => format!(" ({:+.2})", v - m),
                 _ => String::new(),
             }
-        );
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_qp_sweep(
-    a: &EncTestArgs,
-    gpu: &Gpu,
-    cap: &mut Capture,
-    src: &Source,
-    conv: &Vp,
-    nv12: &ID3D11Texture2D,
-    enc: &mut Encoder,
-    (w, h): (u32, u32),
-    full: RECT,
-) -> Result<()> {
-    let hold = a.qp_hold.max(1);
-    let mut dec = Decoder::new(&gpu.device, w, h, enc.format)?;
-    let (mut st_src, mut st_dec) = (None, None);
-    let mut pending: VecDeque<(u32, u32, Option<Vec<u8>>)> = VecDeque::new();
-    type QpSample = (usize, Option<u32>, Option<f64>);
-    // Per QP asked for: (bytes, reported QP, PSNR) of frames not right after a change.
-    let mut by_qp: std::collections::BTreeMap<u32, Vec<QpSample>> = Default::default();
-    let mut first_after: std::collections::BTreeMap<u32, Vec<usize>> = Default::default();
-    let (mut i, mut n) = (0u32, 0u32);
-    let t0 = Instant::now();
-    while t0.elapsed().as_secs_f64() < a.seconds {
-        let Some(tex) = src.next(gpu, cap, &mut n)? else { continue };
-        let qp = a.qp_sweep[((i / hold) as usize) % a.qp_sweep.len()];
-        conv.blt(&tex, 0, nv12, full)?;
-        let y = if i % 4 == 0 { Some(luma(gpu, nv12, 0, w, h, &mut st_src)?) } else { None };
-        pending.push_back((i, qp, y));
-        i += 1;
-        let Some(e) = enc.encode(nv12, Duration::from_millis(200), Some(qp))? else { continue };
-        let (idx, asked, y) = pending.pop_front().unwrap_or((u32::MAX, 0, None));
-        let pic = dec.decode(&e.data)?;
-        if e.key || idx == u32::MAX {
-            continue;
-        }
-        let psnr = match (pic, y) {
-            (Some(p), Some(y)) => Some(psnr(&y, &luma(gpu, &p.tex, p.slice, w, h, &mut st_dec)?)),
-            _ => None,
-        };
-        let bytes = e.data.len() - mf::filler_bytes(&e.data);
-        if hold > 1 && idx % hold == 0 {
-            first_after.entry(asked).or_default().push(bytes);
-        } else {
-            by_qp.entry(asked).or_default().push((bytes, e.qp, psnr));
-        }
-    }
-    log!("QP sweep {:?}, each held {hold} frame(s), {i} frames in {:.1} s", a.qp_sweep, t0.elapsed().as_secs_f64());
-    let fmt = |v: f64, d: usize| if v.is_nan() { "-".to_string() } else { format!("{v:.d$}") };
-    for (q, v) in &by_qp {
-        let kb: Vec<f64> = v.iter().map(|r| r.0 as f64 / 1000.0).collect();
-        let rep: Vec<f64> = v.iter().filter_map(|r| r.1.map(|x| x as f64)).collect();
-        let ps: Vec<f64> = v.iter().filter_map(|r| r.2).collect();
-        let first: Vec<f64> = first_after.get(q).map_or(vec![], |f| f.iter().map(|&b| b as f64 / 1000.0).collect());
-        log!(
-            "asked QP {q:>2}: {:>4} frames, size p50 {:>7.1} KB (p10 {:.1}, p90 {:.1}), reported QP p50 {}, PSNR p50 {} dB; first frame after the change p50 {} KB",
-            v.len(),
-            percentile(&kb, 50.0),
-            percentile(&kb, 10.0),
-            percentile(&kb, 90.0),
-            fmt(percentile(&rep, 50.0), 0),
-            fmt(percentile(&ps, 50.0), 2),
-            fmt(percentile(&first, 50.0), 1),
         );
     }
     Ok(())
@@ -1051,7 +964,7 @@ fn run_churn(
             }
             i += 1;
             conv.blt(&tex, 0, nv12, full)?;
-            match enc.encode(nv12, Duration::from_millis(200), None) {
+            match enc.encode(nv12, Duration::from_millis(200)) {
                 Ok(Some(e)) => {
                     frames += 1;
                     if since_change >= 1 && !e.key {

@@ -19,30 +19,37 @@ use windows::{
     Win32::{
         Foundation::RECT,
         Graphics::{
-            Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D11_SRV_DIMENSION_TEXTURE2DARRAY, Fxc::D3DCompile, ID3DBlob},
+            Direct3D::{
+                D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D11_SRV_DIMENSION_TEXTURE2D,
+                D3D11_SRV_DIMENSION_TEXTURE2DARRAY,
+            },
             Direct3D11::{
-                D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC, D3D11_CULL_NONE,
-                D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_RASTERIZER_DESC, D3D11_SAMPLER_DESC,
-                D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_ARRAY_SRV,
-                D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT, ID3D11Buffer,
+                D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA,
+                D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BUFFER_DESC,
+                D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC,
+                D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_SUBRESOURCE_DATA,
+                D3D11_TEX2D_ARRAY_SRV, D3D11_TEX2D_SRV, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
+                D3D11_USAGE_DEFAULT, D3D11_USAGE_IMMUTABLE, D3D11_VIEWPORT, ID3D11BlendState, ID3D11Buffer,
                 ID3D11PixelShader, ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
                 ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
             },
             Dxgi::Common::{
-                DXGI_FORMAT, DXGI_FORMAT_AYUV, DXGI_FORMAT_NV12, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM,
-                DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+                DXGI_FORMAT, DXGI_FORMAT_AYUV, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R8_UNORM,
+                DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
             },
         },
     },
-    core::{Interface, PCSTR, s},
+    core::{Interface, s},
 };
 
-use crate::{decode::Picture, gpu::Gpu};
+use crate::{decode::Picture, gpu::{Gpu, compile_hlsl}};
 
 const HLSL: &str = r#"
-Texture2DArray<float>  t_y    : register(t0);
-Texture2DArray<float2> t_uv   : register(t1);
-Texture2DArray<float4> t_ayuv : register(t2);
+Texture2DArray<float>  t_y      : register(t0);
+Texture2DArray<float2> t_uv     : register(t1);
+Texture2DArray<float4> t_ayuv   : register(t2);
+Texture2D<float4>      t_cursor : register(t3);
 SamplerState smp : register(s0);
 
 cbuffer consts : register(b0) {
@@ -152,6 +159,10 @@ float4 ps_ayuv(float4 pos : SV_Position) : SV_Target {
     }
     return float4(to_rgb(yuv), 1.0);
 }
+
+float4 ps_cursor(float4 pos : SV_Position) : SV_Target {
+    return t_cursor.SampleLevel(smp, (pos.xy - dst_off) * scale, 0);
+}
 "#;
 
 #[repr(C)]
@@ -182,41 +193,23 @@ pub struct ToRgb {
     vs: ID3D11VertexShader,
     ps_nv12: ID3D11PixelShader,
     ps_ayuv: ID3D11PixelShader,
+    ps_cursor: ID3D11PixelShader,
     sampler: ID3D11SamplerState,
     rast: ID3D11RasterizerState,
+    blend_alpha: ID3D11BlendState,
     consts: ID3D11Buffer,
     last: Option<Consts>,
     /// Views of the decoder's textures: (texture, slice, the draw that last used them, views).
     cache: Vec<(usize, u32, u64, Views)>,
     draws: u64,
     copy: Option<Readable>,
+    cursor_tex: Option<(u32, u16, u16, ID3D11ShaderResourceView)>,
 }
 
 /// Views unused for this many draws go: the decoder that made the texture is
 /// gone (it cycles through its few textures much faster), and the views
 /// would keep its textures alive.
 const UNUSED_DRAWS: u64 = 64;
-
-fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
-    unsafe {
-        let mut code: Option<ID3DBlob> = None;
-        let mut errors: Option<ID3DBlob> = None;
-        if let Err(e) =
-            D3DCompile(HLSL.as_ptr() as *const _, HLSL.len(), PCSTR::null(), None, None, entry, target, 0, 0, &mut code, Some(&mut errors))
-        {
-            let msg = errors.map(|b| {
-                let p = std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize());
-                String::from_utf8_lossy(p).into_owned()
-            });
-            bail!("picture shader: {e} {}", msg.unwrap_or_default());
-        }
-        code.context("no shader code")
-    }
-}
-
-fn bytes(b: &ID3DBlob) -> &[u8] {
-    unsafe { std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()) }
-}
 
 /// How to sample: exact at 1:1, Catmull-Rom when enlarging or shrinking mildly
 /// (> 0.70, covering windowed/maximized scaling without box-blurring text),
@@ -236,15 +229,18 @@ fn mode(ratio: f64) -> f32 {
 impl ToRgb {
     pub fn new(gpu: &Gpu) -> Result<ToRgb> {
         unsafe {
-            let vs_blob = compile(s!("vs_main"), s!("vs_5_0"))?;
-            let nv12_blob = compile(s!("ps_nv12"), s!("ps_5_0"))?;
-            let ayuv_blob = compile(s!("ps_ayuv"), s!("ps_5_0"))?;
+            let vs_blob = compile_hlsl(HLSL, s!("vs_main"), s!("vs_5_0"))?;
+            let nv12_blob = compile_hlsl(HLSL, s!("ps_nv12"), s!("ps_5_0"))?;
+            let ayuv_blob = compile_hlsl(HLSL, s!("ps_ayuv"), s!("ps_5_0"))?;
+            let cur_blob = compile_hlsl(HLSL, s!("ps_cursor"), s!("ps_5_0"))?;
             let mut vs = None;
-            gpu.device.CreateVertexShader(bytes(&vs_blob), None, Some(&mut vs)).context("CreateVertexShader")?;
+            gpu.device.CreateVertexShader(&vs_blob, None, Some(&mut vs)).context("CreateVertexShader")?;
             let mut ps_nv12 = None;
-            gpu.device.CreatePixelShader(bytes(&nv12_blob), None, Some(&mut ps_nv12)).context("CreatePixelShader(NV12)")?;
+            gpu.device.CreatePixelShader(&nv12_blob, None, Some(&mut ps_nv12)).context("CreatePixelShader(NV12)")?;
             let mut ps_ayuv = None;
-            gpu.device.CreatePixelShader(bytes(&ayuv_blob), None, Some(&mut ps_ayuv)).context("CreatePixelShader(AYUV)")?;
+            gpu.device.CreatePixelShader(&ayuv_blob, None, Some(&mut ps_ayuv)).context("CreatePixelShader(AYUV)")?;
+            let mut ps_cursor = None;
+            gpu.device.CreatePixelShader(&cur_blob, None, Some(&mut ps_cursor)).context("CreatePixelShader(Cursor)")?;
             let sd = D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
                 AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -263,6 +259,19 @@ impl ToRgb {
             };
             let mut rast = None;
             gpu.device.CreateRasterizerState(&rd, Some(&mut rast)).context("CreateRasterizerState")?;
+            let mut bd_alpha = D3D11_BLEND_DESC::default();
+            bd_alpha.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: true.into(),
+                SrcBlend: D3D11_BLEND_ONE,
+                DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+                BlendOp: D3D11_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D11_BLEND_ONE,
+                DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+                BlendOpAlpha: D3D11_BLEND_OP_ADD,
+                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            };
+            let mut blend_alpha = None;
+            gpu.device.CreateBlendState(&bd_alpha, Some(&mut blend_alpha)).context("CreateBlendState")?;
             let bd = D3D11_BUFFER_DESC {
                 ByteWidth: size_of::<Consts>() as u32,
                 Usage: D3D11_USAGE_DEFAULT,
@@ -275,13 +284,16 @@ impl ToRgb {
                 vs: vs.context("no vs")?,
                 ps_nv12: ps_nv12.context("no ps")?,
                 ps_ayuv: ps_ayuv.context("no ps")?,
+                ps_cursor: ps_cursor.context("no ps_cursor")?,
                 sampler: sampler.context("no sampler")?,
                 rast: rast.context("no rast")?,
+                blend_alpha: blend_alpha.context("no blend")?,
                 consts: consts.context("no buffer")?,
                 last: None,
                 cache: Vec::new(),
                 draws: 0,
                 copy: None,
+                cursor_tex: None,
             })
         }
     }
@@ -432,6 +444,111 @@ impl ToRgb {
             c.Draw(3, 0);
             // Let go of the picture, so the decoder may write it again.
             c.PSSetShaderResources(first, Some(&NONE_SRVS[..count]));
+            c.OMSetRenderTargets(Some(&[None]), None);
+        }
+        Ok(())
+    }
+
+    /// Alpha-blends a BGRA cursor image onto `rtv` at `(dst_x, dst_y)` with size `(dst_w, dst_h)`,
+    /// clipped to `clip_dest`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_cursor(
+        &mut self,
+        gpu: &Gpu,
+        rtv: &ID3D11RenderTargetView,
+        shape_id: u32,
+        src_w: u16,
+        src_h: u16,
+        bgra: &[u8],
+        dst_x: f32,
+        dst_y: f32,
+        dst_w: f32,
+        dst_h: f32,
+        clip_dest: RECT,
+    ) -> Result<()> {
+        if src_w == 0 || src_h == 0 || dst_w <= 0.0 || dst_h <= 0.0 || bgra.len() < src_w as usize * src_h as usize * 4 {
+            return Ok(());
+        }
+        let vx0 = dst_x.floor().max(clip_dest.left as f32);
+        let vy0 = dst_y.floor().max(clip_dest.top as f32);
+        let vx1 = (dst_x + dst_w).ceil().min(clip_dest.right as f32);
+        let vy1 = (dst_y + dst_h).ceil().min(clip_dest.bottom as f32);
+        if vx1 <= vx0 || vy1 <= vy0 {
+            return Ok(());
+        }
+        let need_new = self
+            .cursor_tex
+            .as_ref()
+            .is_none_or(|(id, w, h, _)| *id != shape_id || *w != src_w || *h != src_h);
+        if need_new {
+            let td = D3D11_TEXTURE2D_DESC {
+                Width: src_w as u32,
+                Height: src_h as u32,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_IMMUTABLE,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                ..Default::default()
+            };
+            let init = D3D11_SUBRESOURCE_DATA {
+                pSysMem: bgra.as_ptr() as *const _,
+                SysMemPitch: src_w as u32 * 4,
+                SysMemSlicePitch: 0,
+            };
+            let mut tex = None;
+            unsafe { gpu.device.CreateTexture2D(&td, Some(&init), Some(&mut tex)) }.context("cursor CreateTexture2D")?;
+            let tex = tex.context("no cursor tex")?;
+            let sdesc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1 },
+                },
+            };
+            let mut srv = None;
+            unsafe { gpu.device.CreateShaderResourceView(&tex, Some(&sdesc), Some(&mut srv)) }.context("cursor SRV")?;
+            self.cursor_tex = Some((shape_id, src_w, src_h, srv.context("no cursor SRV")?));
+        }
+        let srv = &self.cursor_tex.as_ref().expect("set above").3;
+        let consts = Consts {
+            src_px: [src_w as f32, src_h as f32],
+            inv_tex: [1.0, 1.0],
+            dst_off: [dst_x, dst_y],
+            scale: [1.0 / dst_w, 1.0 / dst_h],
+            mode: 0.0,
+            pad: [0.0; 3],
+        };
+        if self.last != Some(consts) {
+            unsafe { gpu.ctx.UpdateSubresource(&self.consts, 0, None, &consts as *const _ as *const _, 0, 0) };
+            self.last = Some(consts);
+        }
+        const NONE_SRV: [Option<ID3D11ShaderResourceView>; 1] = [None];
+        unsafe {
+            let c = &gpu.ctx;
+            c.IASetInputLayout(None);
+            c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            c.VSSetShader(&self.vs, None);
+            c.RSSetState(&self.rast);
+            c.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                TopLeftX: vx0,
+                TopLeftY: vy0,
+                Width: vx1 - vx0,
+                Height: vy1 - vy0,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]));
+            c.OMSetBlendState(&self.blend_alpha, None, u32::MAX);
+            c.OMSetDepthStencilState(None, 0);
+            c.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            c.PSSetShader(&self.ps_cursor, None);
+            c.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            c.PSSetConstantBuffers(0, Some(&[Some(self.consts.clone())]));
+            c.PSSetShaderResources(3, Some(&[Some(srv.clone())]));
+            c.Draw(3, 0);
+            c.PSSetShaderResources(3, Some(&NONE_SRV));
+            c.OMSetBlendState(None, None, u32::MAX);
             c.OMSetRenderTargets(Some(&[None]), None);
         }
         Ok(())

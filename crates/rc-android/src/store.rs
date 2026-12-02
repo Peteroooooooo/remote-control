@@ -1,15 +1,126 @@
 //! Persistent device key, saved computers, and claimed self-hosted relays on Android.
 
 use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::{ErrorKind, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result};
 use iroh::{EndpointId, RelayUrl, SecretKey};
+use rc_proto::proto::HOST_VOL_UNCHANGED;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+fn default_vdisp_w() -> u16 {
+    1920
+}
+fn default_vdisp_h() -> u16 {
+    1080
+}
+fn default_vdisp_hz() -> u16 {
+    60
+}
+fn default_audio_vol() -> u8 {
+    100
+}
+fn default_audio_ch() -> u8 {
+    2
+}
+fn default_host_volume() -> u8 {
+    HOST_VOL_UNCHANGED
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioPref {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_audio_vol")]
+    pub volume: u8,
+    #[serde(default = "default_audio_ch")]
+    pub channels: u8,
+    #[serde(default)]
+    pub lossless: bool,
+    #[serde(default = "default_host_volume")]
+    pub host_volume: u8,
+}
+
+impl Default for AudioPref {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            volume: 100,
+            channels: 2,
+            lossless: false,
+            host_volume: HOST_VOL_UNCHANGED,
+        }
+    }
+}
+
+impl AudioPref {
+    pub fn normalized(mut self) -> Self {
+        self.volume = if self.volume == 0 {
+            100
+        } else {
+            self.volume.min(100)
+        };
+        self.channels = self.channels.clamp(1, 2);
+        if self.host_volume > 100 {
+            self.host_volume = HOST_VOL_UNCHANGED;
+        }
+        self
+    }
+
+    pub fn to_cfg(&self, max_rate_hz: u32) -> rc_proto::proto::AudioCfg {
+        let host_volume = if self.host_volume <= 100 {
+            self.host_volume
+        } else {
+            HOST_VOL_UNCHANGED
+        };
+        rc_proto::proto::AudioCfg {
+            enabled: self.enabled,
+            channels: self.channels.clamp(1, 2),
+            lossless: self.lossless,
+            max_rate_hz,
+            host_volume,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VdisplayPref {
+    #[serde(default)]
+    pub last_display_id: String,
+    #[serde(default)]
+    pub has_auto: bool,
+    #[serde(default = "default_true")]
+    pub auto_mode: bool,
+    #[serde(default = "default_vdisp_w")]
+    pub custom_w: u16,
+    #[serde(default = "default_vdisp_h")]
+    pub custom_h: u16,
+    #[serde(default = "default_vdisp_hz")]
+    pub custom_hz: u16,
+}
+
+impl Default for VdisplayPref {
+    fn default() -> Self {
+        Self {
+            last_display_id: String::new(),
+            has_auto: false,
+            auto_mode: true,
+            custom_w: 1920,
+            custom_h: 1080,
+            custom_hz: 60,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedDevice {
     pub id: String,
     pub name: String,
@@ -30,8 +141,16 @@ pub struct StoreData {
     /// Each entry is one self-hosted relay (1..=4 URLs: IPv4 / IPv6 / domain).
     #[serde(default)]
     pub own_relays: Vec<Vec<String>>,
+    /// The primary relay (its first URL, one of `own_relays`), or none: then
+    /// every connection takes the best relay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_relay: Option<String>,
     #[serde(default)]
     pub forgotten: Vec<String>,
+    #[serde(default)]
+    pub vdisplay_prefs: BTreeMap<String, VdisplayPref>,
+    #[serde(default)]
+    pub audio_prefs: BTreeMap<String, AudioPref>,
 }
 
 pub struct Store {
@@ -40,8 +159,13 @@ pub struct Store {
 }
 
 impl Store {
+    #[cfg(test)]
     pub fn load(dir: &Path) -> Result<(SecretKey, Self)> {
-        std::fs::create_dir_all(dir)
+        Self::load_with_notice(dir, |message| panic!("{message}"))
+    }
+
+    pub fn load_with_notice(dir: &Path, notice: impl FnOnce(&str)) -> Result<(SecretKey, Self)> {
+        fs::create_dir_all(dir)
             .with_context(|| format!("create files dir {}", dir.display()))?;
         let key_path = dir.join("device.key");
         let key = if let Ok(bytes) = std::fs::read(&key_path) {
@@ -58,9 +182,24 @@ impl Store {
         };
 
         let store_path = dir.join("store.json");
-        let data = match std::fs::read_to_string(&store_path) {
-            Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
-            Err(_) => StoreData::default(),
+        let data = match fs::read(&store_path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(data) => data,
+                Err(err) => {
+                    let mut backup = dir.join("store.json.bad");
+                    let mut suffix = 1;
+                    while backup.try_exists()? {
+                        backup = dir.join(format!("store.json.bad.{suffix}"));
+                        suffix += 1;
+                    }
+                    fs::rename(&store_path, &backup)
+                        .with_context(|| format!("preserve unreadable store as {}", backup.display()))?;
+                    notice(&format!("Could not read saved devices and relays ({err}). The original file is at {}.", backup.display()));
+                    StoreData::default()
+                }
+            },
+            Err(err) if err.kind() == ErrorKind::NotFound => StoreData::default(),
+            Err(err) => return Err(err).with_context(|| format!("read {}", store_path.display())),
         };
 
         Ok((
@@ -72,11 +211,26 @@ impl Store {
         ))
     }
 
+    /// Written to a temporary file and renamed over `store.json`, so the app
+    /// being killed mid-write never leaves an empty or cut-off store behind.
     pub fn save(&self) {
-        let store_path = self.dir.join("store.json");
-        if let Ok(json) = serde_json::to_string_pretty(&self.data) {
-            let _ = std::fs::write(store_path, json);
+        if let Err(err) = self.write_atomic() {
+            tracing::error!("Could not save {}: {err:#}", self.dir.join("store.json").display());
         }
+    }
+
+    // The engine holds its store mutex through the write and rename.
+    fn write_atomic(&self) -> Result<()> {
+        let tmp = self.dir.join("store.json.tmp");
+        let bytes = serde_json::to_vec_pretty(&self.data)?;
+        let mut file = File::create(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(tmp, self.dir.join("store.json"))?;
+        #[cfg(unix)]
+        File::open(&self.dir)?.sync_all()?;
+        Ok(())
     }
 
     pub fn own_relay_urls(&self) -> Vec<RelayUrl> {
@@ -88,16 +242,117 @@ impl Store {
             .collect()
     }
 
+    /// One URL per self-hosted relay group, matching Windows `own_map`, so
+    /// iroh never opens duplicate connections with the same device key to a
+    /// multi-URL relay: the address `active` holds for it (see
+    /// [`active_url`]), else its first URL.
+    pub fn own_relay_map_urls(&self, active: &BTreeMap<String, RelayUrl>) -> Vec<RelayUrl> {
+        self.own_relay_groups()
+            .iter()
+            .filter_map(|g| active_url(g, active))
+            .collect()
+    }
+
+    pub fn own_relay_groups(&self) -> Vec<Vec<RelayUrl>> {
+        self.data
+            .own_relays
+            .iter()
+            .map(|g| {
+                g.iter()
+                    .filter_map(|s| s.parse::<RelayUrl>().ok())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|g| !g.is_empty())
+            .collect()
+    }
+
+    fn group_matches(group: &[String], target: &str) -> bool {
+        if group.iter().any(|s| s == target) {
+            return true;
+        }
+        let Ok(t) = target.parse::<RelayUrl>() else {
+            return false;
+        };
+        group.iter().any(|s| {
+            s.parse::<RelayUrl>()
+                .is_ok_and(|u| crate::net_util::same_relay(&u, &t))
+        })
+    }
+
+    /// The primary relay's addresses, if one is set and still listed.
+    pub fn primary_group(&self) -> Option<Vec<RelayUrl>> {
+        let p = self.data.primary_relay.as_ref()?;
+        let g = self
+            .data
+            .own_relays
+            .iter()
+            .find(|g| Self::group_matches(g, p))?;
+        Some(g.iter().filter_map(|s| s.parse::<RelayUrl>().ok()).collect())
+    }
+
+    /// Whether `group` is the current primary relay.
+    pub fn is_primary_group(&self, group: &[String]) -> bool {
+        self.data
+            .primary_relay
+            .as_deref()
+            .is_some_and(|p| Self::group_matches(group, p))
+    }
+
+    /// Sets the primary relay to the own relay `url` belongs to, or clears it.
+    /// Returns whether the setting changed.
+    pub fn set_primary(&mut self, url: Option<&str>) -> bool {
+        let next = url.and_then(|u| {
+            self.data
+                .own_relays
+                .iter()
+                .find(|g| Self::group_matches(g, u))
+                .and_then(|g| g.first().cloned())
+        });
+        if next == self.data.primary_relay {
+            return false;
+        }
+        self.data.primary_relay = next;
+        self.save();
+        true
+    }
+
     pub fn add_own_relay(&mut self, urls: &[RelayUrl]) {
         if urls.is_empty() {
             return;
         }
         let strings: Vec<String> = urls.iter().map(ToString::to_string).collect();
+        let was_primary = self
+            .data
+            .own_relays
+            .iter()
+            .any(|g| self.is_primary_group(g) && strings.iter().any(|s| Self::group_matches(g, s)));
         self.data
             .own_relays
-            .retain(|g| !g.iter().any(|u| strings.contains(u)));
+            .retain(|g| !strings.iter().any(|s| Self::group_matches(g, s)));
+        if was_primary {
+            self.data.primary_relay = strings.first().cloned();
+        }
         self.data.own_relays.insert(0, strings);
         self.save();
+    }
+
+    /// Removes a self-hosted relay group by any of its URLs and clears its primary designation.
+    pub fn remove_own_relay(&mut self, url: &str) -> bool {
+        let before = self.data.own_relays.len();
+        let removed_primary = self
+            .data
+            .own_relays
+            .iter()
+            .any(|g| Self::group_matches(g, url) && self.is_primary_group(g));
+        self.data.own_relays.retain(|g| !Self::group_matches(g, url));
+        if self.data.own_relays.len() == before {
+            return false;
+        }
+        if removed_primary {
+            self.data.primary_relay = None;
+        }
+        self.save();
+        true
     }
 
     pub fn upsert_device(
@@ -109,8 +364,12 @@ impl Store {
         remembered: Option<bool>,
     ) {
         let id_str = id.to_string();
-        let entry = match self.data.devices.iter_mut().find(|d| d.id == id_str) {
-            Some(d) => d,
+        // A new entry counts as changed.
+        let (entry, before) = match self.data.devices.iter_mut().find(|d| d.id == id_str) {
+            Some(d) => {
+                let before = Some(d.clone());
+                (d, before)
+            }
             None => {
                 self.data.devices.push(SavedDevice {
                     id: id_str,
@@ -120,7 +379,7 @@ impl Store {
                     remembered: false,
                     tell_remember: false,
                 });
-                self.data.devices.last_mut().unwrap()
+                (self.data.devices.last_mut().unwrap(), None)
             }
         };
         if let Some(n) = name
@@ -143,9 +402,15 @@ impl Store {
                 entry.tell_remember = false;
             }
         }
+        let changed = before.as_ref() != Some(&*entry);
         let id_check = id.to_string();
+        let forgotten_before = self.data.forgotten.len();
         self.data.forgotten.retain(|x| x != &id_check);
-        self.save();
+        // An online computer reports the same details again and again: only a real
+        // change rewrites (and syncs) the file.
+        if changed || self.data.forgotten.len() != forgotten_before {
+            self.save();
+        }
     }
 
     pub fn is_remembered(&self, id: &EndpointId) -> bool {
@@ -194,5 +459,174 @@ impl Store {
         self.data.devices.retain(|d| d.id != id_str);
         self.data.forgotten.retain(|x| x != &id_str);
         self.save();
+    }
+
+    pub fn vdisplay_pref(&self, device_id: &str) -> VdisplayPref {
+        self.data
+            .vdisplay_prefs
+            .get(device_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn save_vdisplay_pref(
+        &mut self,
+        device_id: &str,
+        f: impl FnOnce(&mut VdisplayPref),
+    ) -> VdisplayPref {
+        let mut p = self.vdisplay_pref(device_id);
+        let before = p.clone();
+        f(&mut p);
+        if p != before {
+            self.data.vdisplay_prefs.insert(device_id.to_string(), p.clone());
+            self.save();
+        }
+        p
+    }
+
+    pub fn audio_pref(&self, id: &str) -> AudioPref {
+        self.data
+            .audio_prefs
+            .get(id)
+            .cloned()
+            .unwrap_or_default()
+            .normalized()
+    }
+
+    pub fn save_audio_pref(
+        &mut self,
+        id: &str,
+        f: impl FnOnce(&mut AudioPref),
+    ) -> AudioPref {
+        let mut p = self.audio_pref(id);
+        let before = p.clone();
+        f(&mut p);
+        p = p.normalized();
+        if p != before {
+            self.data.audio_prefs.insert(id.to_string(), p.clone());
+            self.save();
+        }
+        p
+    }
+}
+
+/// The address a self-hosted relay group `g` is used at: the one
+/// `fallback_loop` found answering (`active`, keyed by the group's first URL)
+/// while it is still in the group, else the first (matching Windows `active_url`).
+pub fn active_url(g: &[RelayUrl], active: &BTreeMap<String, RelayUrl>) -> Option<RelayUrl> {
+    let first = g.first()?;
+    match active.get(&first.to_string()) {
+        Some(u) if g.contains(u) => Some(u.clone()),
+        _ => Some(first.clone()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_url_honors_override_in_group_only() {
+        let u_v6: RelayUrl = "https://[240e::1]:8443/".parse().unwrap();
+        let u_v4: RelayUrl = "https://1.2.3.4:8443/".parse().unwrap();
+        let u_stale: RelayUrl = "https://9.9.9.9:8443/".parse().unwrap();
+        let g = vec![u_v6.clone(), u_v4.clone()];
+        let mut active = BTreeMap::new();
+        assert_eq!(active_url(&g, &active), Some(u_v6.clone()));
+        active.insert(u_v6.to_string(), u_v4.clone());
+        assert_eq!(active_url(&g, &active), Some(u_v4));
+        active.insert(u_v6.to_string(), u_stale);
+        assert_eq!(active_url(&g, &active), Some(u_v6));
+    }
+
+    #[test]
+    fn save_is_atomic_and_leaves_no_tmp_file() {
+        let dir = std::env::temp_dir().join(format!("rc_android_atomic_store_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let (_, mut store) = Store::load(&dir).unwrap();
+            let u: RelayUrl = "https://1.2.3.4:8443/".parse().unwrap();
+            store.add_own_relay(&[u]);
+            store.save();
+            assert!(!dir.join("store.json.tmp").exists());
+            assert!(dir.join("store.json").exists());
+        }
+        let (_, reloaded) = Store::load(&dir).unwrap();
+        assert_eq!(reloaded.own_relay_urls().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_store_is_preserved_and_a_failed_save_leaves_the_last_good_file() {
+        let dir = std::env::temp_dir().join(format!("rc-store-{}", SecretKey::generate().public()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("store.json");
+        let tmp = dir.join("store.json.tmp");
+        let bad = dir.join("store.json.bad");
+        fs::write(&path, [0xff]).unwrap();
+        let mut notice = String::new();
+        let (_, mut store) = Store::load_with_notice(&dir, |msg| notice = msg.to_owned()).unwrap();
+        assert!(notice.contains("store.json.bad"));
+        assert_eq!(fs::read(&bad).unwrap(), [0xff]);
+        assert!(!path.exists());
+        fs::write(&tmp, b"interrupted write").unwrap();
+        store.data.forgotten.push("one".into());
+        store.write_atomic().unwrap();
+        assert!(!tmp.exists());
+        fs::create_dir(&tmp).unwrap();
+        store.data.forgotten.push("two".into());
+        assert!(store.write_atomic().is_err());
+        let (_, saved) = Store::load(&dir).unwrap();
+        assert_eq!(saved.data.forgotten, ["one"]);
+        assert_eq!(fs::read(&bad).unwrap(), [0xff]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn remove_own_relay_deletes_matching_group_and_clears_primary() {
+        let dir = std::env::temp_dir().join(format!("rc-store-relay-{}", SecretKey::generate().public()));
+        let (_, mut store) = Store::load(&dir).unwrap();
+        let a: RelayUrl = "https://relay-a.example.com:7843/".parse().unwrap();
+        let a_alt: RelayUrl = "https://198.51.100.10:7843/".parse().unwrap();
+        let b: RelayUrl = "https://relay-b.example.com:7843/".parse().unwrap();
+        store.add_own_relay(&[a.clone(), a_alt.clone()]);
+        store.add_own_relay(std::slice::from_ref(&b));
+        assert!(store.set_primary(Some(a.as_str())));
+        assert!(!store.remove_own_relay("https://missing.example.com:7843/"));
+        assert!(store.remove_own_relay(a_alt.as_str()));
+        let (_, reloaded) = Store::load(&dir).unwrap();
+        assert_eq!(reloaded.data.own_relays, [vec![b.to_string()]]);
+        assert!(reloaded.primary_group().is_none());
+        assert!(store.remove_own_relay(b.as_str()));
+        assert!(store.data.own_relays.is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn upsert_device_saves_only_changes() {
+        let dir = std::env::temp_dir().join(format!("rc_android_upsert_store_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (_, mut store) = Store::load(&dir).unwrap();
+        let id = SecretKey::generate().public();
+        let a: SocketAddr = "192.168.1.5:7000".parse().unwrap();
+        let file = dir.join("store.json");
+
+        store.upsert_device(&id, Some("PC"), Some(a), &[], Some(true));
+        assert!(file.exists(), "a new entry is saved");
+
+        std::fs::remove_file(&file).unwrap();
+        store.upsert_device(&id, Some("PC"), Some(a), &[], None);
+        assert!(!file.exists(), "the same details again are not saved");
+
+        store.upsert_device(&id, None, Some("192.168.1.6:7000".parse().unwrap()), &[], None);
+        assert!(file.exists(), "a new address is saved");
+
+        std::fs::remove_file(&file).unwrap();
+        store.mark_forgotten(&id);
+        std::fs::remove_file(&file).unwrap();
+        store.data.devices.push(SavedDevice { id: id.to_string(), ..Default::default() });
+        store.upsert_device(&id, None, None, &[], None);
+        assert!(file.exists(), "leaving the forgotten list is saved");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

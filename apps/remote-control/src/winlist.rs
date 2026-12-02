@@ -33,12 +33,10 @@ use windows::{
                 BringWindowToTop, DI_NORMAL, DestroyIcon, DrawIconEx, EnumChildWindows,
                 EnumWindows, GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE, GW_OWNER, GetClassLongPtrW,
                 GetClassNameW, GetForegroundWindow, GetIconInfo, GetWindow, GetWindowLongPtrW,
-                GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-                GetWindowThreadProcessId, HICON, ICONINFO, ICON_BIG, ICON_SMALL2, IsIconic,
-                IsWindow, IsWindowVisible, IsZoomed, PrivateExtractIconsW, SMTO_ABORTIFHUNG,
-                SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SWP_NOZORDER, SendMessageTimeoutW,
-                SetForegroundWindow, SetWindowPlacement, SetWindowPos, ShowWindow, WINDOWPLACEMENT,
-                WM_GETICON, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+                GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+                GetWindowPlacement, HICON, ICONINFO, ICON_BIG, ICON_SMALL2, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
+                PrivateExtractIconsW, SMTO_ABORTIFHUNG, SW_RESTORE, SW_SHOW, SendMessageTimeoutW,
+                SetForegroundWindow, ShowWindowAsync, WINDOWPLACEMENT, WM_GETICON, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
             },
         },
     },
@@ -53,16 +51,6 @@ const ICON_FETCH_SIZE: i32 = 256;
 const ICON_OUT_SIZE: u32 = 128;
 const THUMB_MAX_W: i32 = 360;
 const THUMB_MAX_H: i32 = 225;
-
-#[derive(Clone, Copy)]
-pub struct SavedWindow {
-    pub hwnd: u64,
-    placement: WINDOWPLACEMENT,
-}
-
-// `WINDOWPLACEMENT` is plain Win32 POD structs/ints.
-unsafe impl Send for SavedWindow {}
-unsafe impl Sync for SavedWindow {}
 
 /// Enumerates visible top-level application windows in Z-order (most recent first).
 pub fn enumerate(monitors: &[MonitorDesc]) -> Vec<WindowDesc> {
@@ -186,44 +174,6 @@ pub fn window_rect_matching_size(hwnd_raw: u64, cap_w: u32, cap_h: u32) -> Optio
     None
 }
 
-/// Captures the original placement of `hwnd_raw` before single-window resizing.
-#[allow(dead_code)]
-pub fn capture_placement(hwnd_raw: u64) -> Option<SavedWindow> {
-    if hwnd_raw == 0 {
-        return None;
-    }
-    let _ = crate::desktop::follow();
-    let hwnd = HWND(hwnd_raw as usize as *mut _);
-    unsafe {
-        if !IsWindow(Some(hwnd)).as_bool() {
-            return None;
-        }
-        let mut wp = WINDOWPLACEMENT {
-            length: size_of::<WINDOWPLACEMENT>() as u32,
-            ..Default::default()
-        };
-        if GetWindowPlacement(hwnd, &mut wp).is_ok() {
-            Some(SavedWindow { hwnd: hwnd_raw, placement: wp })
-        } else {
-            None
-        }
-    }
-}
-
-/// Restores a window back to its pre-teleport desktop position/maximized state.
-pub fn restore_placement(saved: SavedWindow) {
-    let _ = crate::desktop::follow();
-    let hwnd = HWND(saved.hwnd as usize as *mut _);
-    unsafe {
-        if IsWindow(Some(hwnd)).as_bool() {
-            if IsZoomed(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-            }
-            let _ = SetWindowPlacement(hwnd, &saved.placement);
-        }
-    }
-}
-
 /// Brings `hwnd_raw` to foreground without resizing or moving it.
 pub fn bring_to_front(hwnd_raw: u64) -> bool {
     let _ = crate::desktop::follow();
@@ -232,10 +182,15 @@ pub fn bring_to_front(hwnd_raw: u64) -> bool {
         if !IsWindow(Some(hwnd)).as_bool() {
             return false;
         }
+        // A hung window would block this thread (the control loop waits on it)
+        // until it answers; ShowWindowAsync does not wait either.
+        if IsHungAppWindow(hwnd).as_bool() {
+            return false;
+        }
         if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
         } else {
-            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = ShowWindowAsync(hwnd, SW_SHOW);
         }
 
         let fg = GetForegroundWindow();
@@ -275,43 +230,6 @@ pub fn focus_window_only(hwnd_raw: u64, monitors: &[MonitorDesc]) -> Option<u8> 
     window_capture_rect(hwnd_raw)
         .or_else(|| window_rect(hwnd, false))
         .map(|r| monitor_for_rect(&r, monitors))
-}
-
-/// Teleports `hwnd_raw` onto `target_rect` (typically the per-session phone virtual
-/// display) and maximizes it so the entire virtual monitor cleanly houses the window
-/// plus all its child menus/dialogs/tooltips. Returns the window's resulting visible
-/// `(width, height)` so callers can detect `WM_GETMINMAXINFO` overflow.
-pub fn teleport_window_to_monitor(hwnd_raw: u64, target_rect: RECT) -> Option<(u32, u32)> {
-    if !bring_to_front(hwnd_raw) {
-        return None;
-    }
-    let hwnd = HWND(hwnd_raw as usize as *mut _);
-    let mon_w = (target_rect.right - target_rect.left).max(320);
-    let mon_h = (target_rect.bottom - target_rect.top).max(320);
-    unsafe {
-        if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-        }
-        // Move into target monitor first so WM_DPICHANGED fires and Windows associates
-        // the window with the virtual display before maximizing.
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            target_rect.left,
-            target_rect.top,
-            mon_w,
-            mon_h,
-            SWP_NOZORDER,
-        );
-        std::thread::sleep(std::time::Duration::from_millis(45));
-        let _ = ShowWindow(hwnd, SW_MAXIMIZE);
-        let _ = BringWindowToTop(hwnd);
-        let _ = SetForegroundWindow(hwnd);
-        std::thread::sleep(std::time::Duration::from_millis(45));
-    }
-    window_capture_rect(hwnd_raw)
-        .or_else(|| window_rect(hwnd, false))
-        .map(|r| ((r.right - r.left).max(0) as u32, (r.bottom - r.top).max(0) as u32))
 }
 
 /// Extracts a sharp high-DPI Windows icon for `hwnd_raw` (preferring 256×256
@@ -588,7 +506,12 @@ pub fn capture_window_thumb_png(hwnd_raw: u64) -> Option<Vec<u8>> {
     let _ = crate::desktop::follow();
     let hwnd = HWND(hwnd_raw as usize as *mut _);
     unsafe {
-        if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        // PrintWindow has the window paint itself: a hung one never returns.
+        if !IsWindow(Some(hwnd)).as_bool()
+            || !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+            || IsHungAppWindow(hwnd).as_bool()
+        {
             return None;
         }
         let mut wr = RECT::default();
@@ -1287,8 +1210,8 @@ mod tests {
     #[test]
     fn maps_window_center_to_correct_monitor() {
         let mons = vec![
-            MonitorDesc { name: "L".into(), x: -1920, y: 0, width: 1920, height: 1080, primary: false, rotation: 0 },
-            MonitorDesc { name: "R".into(), x: 0, y: 0, width: 2560, height: 1440, primary: true, rotation: 0 },
+            MonitorDesc { name: "L".into(), x: -1920, y: 0, width: 1920, height: 1080, primary: false, rotation: 0, ..Default::default() },
+            MonitorDesc { name: "R".into(), x: 0, y: 0, width: 2560, height: 1440, primary: true, rotation: 0, ..Default::default() },
         ];
         assert_eq!(monitor_for_rect(&RECT { left: -1200, top: 100, right: -200, bottom: 900 }, &mons), 0);
         assert_eq!(monitor_for_rect(&RECT { left: 200, top: 100, right: 1600, bottom: 1000 }, &mons), 1);
@@ -1312,6 +1235,7 @@ mod tests {
             height: 1440,
             primary: true,
             rotation: 0,
+            ..Default::default()
         };
         assert_eq!(
             normalize_rect_on_monitor((0, 0, 2560, 1440), &primary),
@@ -1330,6 +1254,7 @@ mod tests {
             height: 1080,
             primary: false,
             rotation: 0,
+            ..Default::default()
         };
         assert_eq!(
             normalize_rect_on_monitor((2560, -666, 3520, -126), &secondary),

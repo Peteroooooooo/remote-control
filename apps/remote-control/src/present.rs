@@ -47,6 +47,7 @@ pub struct Presenter {
     swap: IDXGISwapChain1,
     waitable: Option<HANDLE>,
     wait_acquired: bool,
+    cur_latency: u32,
     size: (u32, u32),
     /// None once it failed: the video processor draws from then on.
     shader: Option<ToRgb>,
@@ -87,7 +88,7 @@ impl Presenter {
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
+                BufferCount: 3,
                 Scaling: DXGI_SCALING_NONE,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 AlphaMode: DXGI_ALPHA_MODE_IGNORE,
@@ -109,7 +110,7 @@ impl Presenter {
                 None
             };
             let shader = ToRgb::new(gpu).inspect_err(|e| crate::log!("picture shader: {e:#}; the video processor draws")).ok();
-            Ok(Presenter { hwnd, swap, waitable, wait_acquired: false, size, shader, rtv: None, vp: None })
+            Ok(Presenter { hwnd, swap, waitable, wait_acquired: false, cur_latency: 1, size, shader, rtv: None, vp: None })
         }
     }
 
@@ -175,6 +176,13 @@ impl Presenter {
             }
             drop(back);
             let own_refresh = !crate::window::fullscreen() && crate::quality::frames_fit_screen();
+            let want_latency = if own_refresh { 1 } else { 2 };
+            if want_latency != self.cur_latency {
+                if let Ok(sc2) = self.swap.cast::<IDXGISwapChain2>() {
+                    let _ = sc2.SetMaximumFrameLatency(want_latency);
+                }
+                self.cur_latency = want_latency;
+            }
             self.wait_acquired = false;
             self.swap.Present(u32::from(own_refresh), DXGI_PRESENT(0)).ok().context("Present")?;
             Ok(Some(()))
@@ -184,13 +192,41 @@ impl Presenter {
     /// Draws with the shader; false if there is none (any more).
     fn shade(&mut self, gpu: &Gpu, pic: &Picture, stream: (u32, u32), back: &ID3D11Texture2D, dest: RECT) -> bool {
         let Some(shader) = self.shader.as_mut() else { return false };
-        let r = (|| {
+        let r: Result<()> = (|| {
             if self.rtv.is_none() {
                 let mut v = None;
                 unsafe { gpu.device.CreateRenderTargetView(back, None, Some(&mut v)) }.context("CreateRenderTargetView")?;
                 self.rtv = v;
             }
-            shader.draw_target(gpu, pic, stream, self.rtv.as_ref().context("no render target")?, dest, self.size)
+            let rtv = self.rtv.as_ref().context("no render target")?;
+            shader.draw_target(gpu, pic, stream, rtv, dest, self.size)?;
+            if let Some(cur) = crate::window::host_cursor_overlay() {
+                let (tw, th) = crate::window::viewer_cursor_target_size(
+                    cur.disp_w,
+                    cur.disp_h,
+                    stream,
+                    self.size,
+                    cur.monitor_wh,
+                );
+                let hx = cur.hot_x as f32 * tw as f32 / cur.width.max(1) as f32;
+                let hy = cur.hot_y as f32 * th as f32 / cur.height.max(1) as f32;
+                let cx = dest.left as f32 + (cur.x_norm as f32 / 65535.0) * (dest.right - dest.left).max(1) as f32;
+                let cy = dest.top as f32 + (cur.y_norm as f32 / 65535.0) * (dest.bottom - dest.top).max(1) as f32;
+                shader.draw_cursor(
+                    gpu,
+                    rtv,
+                    cur.shape_id,
+                    cur.width,
+                    cur.height,
+                    &cur.bgra,
+                    cx - hx,
+                    cy - hy,
+                    tw as f32,
+                    th as f32,
+                    dest,
+                )?;
+            }
+            Ok(())
         })();
         if let Err(e) = r {
             crate::log!("picture shader: {e:#}; the video processor draws");

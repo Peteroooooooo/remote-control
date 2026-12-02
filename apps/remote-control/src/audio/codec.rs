@@ -1,110 +1,74 @@
 //! Opus codec wrapper, downmix/resampling, and silence gate.
 
 use anyhow::{Result, bail};
-use rusty_opus::{Application, Bandwidth, OpusDecoder, OpusEncoder, SignalType};
+use rusty_opus::{Application, Bandwidth, OpusEncoder, SignalType};
 
-pub const SAMPLE_RATE: u32 = 48_000;
-/// 20 ms at 48 kHz.
-pub const FRAME_SAMPLES: usize = 960;
+pub use rc_proto::audio::{CODEC_OPUS, CODEC_PCM24, Decoder, FRAME_SAMPLES, SAMPLE_RATE, decode_pcm24, encode_pcm24, normalize_lossless_rate};
+
 /// Largest Opus packet expected for a 20 ms frame.
 pub const MAX_PACKET_BYTES: usize = 1500;
-pub const CODEC_OPUS: u8 = 0;
-pub const CODEC_PCM24: u8 = 1;
 
-/// Snaps a device sample rate to a clean standard PCM rate for lossless transport.
-pub fn normalize_lossless_rate(rate: u32) -> u32 {
-    match rate {
-        44_100 | 48_000 | 88_200 | 96_000 | 176_400 | 192_000 => rate,
-        _ => SAMPLE_RATE,
-    }
-}
-
-/// Encodes interleaved f32 samples (-1.0..=1.0) into packed 24-bit signed little-endian PCM.
-pub fn encode_pcm24(pcm: &[f32], out: &mut Vec<u8>) {
-    out.clear();
-    out.reserve(pcm.len() * 3);
-    for &s in pcm {
-        let q = (s.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32;
-        let b = q.to_le_bytes();
-        out.extend_from_slice(&b[..3]);
-    }
-}
-
-/// Decodes packed 24-bit signed little-endian PCM into f32 samples.
-pub fn decode_pcm24(bytes: &[u8], out: &mut Vec<f32>) {
-    out.clear();
-    out.reserve(bytes.len() / 3);
-    for tri in bytes.chunks_exact(3) {
-        let sign = if tri[2] & 0x80 != 0 { 0xFF } else { 0x00 };
-        let q = i32::from_le_bytes([tri[0], tri[1], tri[2], sign]);
-        out.push(q as f32 / 8_388_608.0);
+/// Target Opus bitrate (bps) for the given channel count and RED redundancy level.
+///
+/// Stereo at 256 kbps averages ~693 bytes per 20 ms frame, which causes even RED level 1
+/// (primary + 1 copy = ~1395 bytes) to exceed `MAX_RED_DATAGRAM` and degrade to 0 copies.
+/// Scaling down while RED is active keeps all redundant copies inside a single datagram
+/// (even at the 1200-byte QUIC initial MTU floor) and restores full bitrate when clean.
+pub fn target_bitrate_bps(channels: u8, red_level: u8) -> i32 {
+    match (channels.clamp(1, 2), red_level) {
+        (1, 0) => 128_000,
+        (1, 1) => 96_000,
+        (1, _) => 80_000,
+        (_, 0) => 256_000,
+        (_, 1) => 160_000,
+        (_, _) => 112_000,
     }
 }
 
 pub struct Encoder {
     enc: OpusEncoder,
     channels: u8,
+    red_level: u8,
 }
 
 impl Encoder {
     pub fn new(channels: u8) -> Result<Self> {
         let channels = channels.clamp(1, 2);
         let mut enc = OpusEncoder::new(SAMPLE_RATE as i32, channels as usize, Application::Audio)?;
-        enc.bitrate_bps = if channels == 1 { 128_000 } else { 256_000 };
+        enc.bitrate_bps = target_bitrate_bps(channels, 0);
         enc.complexity = 10;
         enc.max_bandwidth = Bandwidth::Fullband;
         enc.force_bandwidth = Some(Bandwidth::Fullband);
         enc.signal_type = Some(SignalType::Music);
-        Ok(Self { enc, channels })
+        Ok(Self { enc, channels, red_level: 0 })
+    }
+
+    /// Adjusts Opus target bitrate to match the active RED redundancy level (`0..=2`).
+    pub fn set_red_level(&mut self, level: u8) {
+        let level = level.min(2);
+        if self.red_level != level {
+            self.red_level = level;
+            self.enc.bitrate_bps = target_bitrate_bps(self.channels, level);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn bitrate_bps(&self) -> i32 {
+        self.enc.bitrate_bps
     }
 
     pub fn encode(&mut self, channels: u8, pcm: &[f32], out: &mut [u8]) -> Result<usize> {
         let channels = channels.clamp(1, 2);
         if self.channels != channels {
+            let level = self.red_level;
             *self = Self::new(channels)?;
+            self.set_red_level(level);
         }
         let need = FRAME_SAMPLES * channels as usize;
         if pcm.len() < need {
             bail!("pcm frame too short ({} < {need})", pcm.len());
         }
         Ok(self.enc.encode(&pcm[..need], FRAME_SAMPLES, out)?)
-    }
-}
-
-pub struct Decoder {
-    dec: OpusDecoder,
-    channels: u8,
-}
-
-impl Decoder {
-    pub fn new(channels: u8) -> Result<Self> {
-        let channels = channels.clamp(1, 2);
-        let dec = OpusDecoder::new(SAMPLE_RATE as i32, channels as usize)?;
-        Ok(Self { dec, channels })
-    }
-
-    pub fn channels(&self) -> u8 {
-        self.channels
-    }
-
-    pub fn decode(&mut self, channels: u8, packet: &[u8], out: &mut [f32]) -> Result<usize> {
-        let channels = channels.clamp(1, 2);
-        if self.channels != channels {
-            *self = Self::new(channels)?;
-        }
-        let need = FRAME_SAMPLES * channels as usize;
-        if out.len() < need {
-            bail!("pcm output buffer too small");
-        }
-        Ok(self.dec.decode(packet, FRAME_SAMPLES, &mut out[..need])?)
-    }
-
-    pub fn decode_plc(&mut self, out: &mut [f32]) -> Result<usize> {
-        let need = FRAME_SAMPLES * self.channels as usize;
-        if out.len() < need {
-            bail!("pcm output buffer too small");
-        }
-        Ok(self.dec.decode(&[], FRAME_SAMPLES, &mut out[..need])?)
     }
 }
 
@@ -560,20 +524,6 @@ mod tests {
         assert!((4795..=4805).contains(&out_frames), "out_frames={out_frames}");
         for (a, b) in whole.iter().zip(chunked.iter()) {
             assert!((a - b).abs() < 1e-5, "chunked mismatch: {a} vs {b}");
-        }
-    }
-
-    #[test]
-    fn pcm24_round_trip_precision() {
-        let src = [-1.0f32, -0.5, -0.0001, 0.0, 0.0001, 0.25, 0.75, 1.0];
-        let mut encoded = Vec::new();
-        encode_pcm24(&src, &mut encoded);
-        assert_eq!(encoded.len(), src.len() * 3);
-        let mut decoded = Vec::new();
-        decode_pcm24(&encoded, &mut decoded);
-        assert_eq!(decoded.len(), src.len());
-        for (&a, &b) in src.iter().zip(decoded.iter()) {
-            assert!((a - b).abs() < 3e-7, "pcm24 mismatch: {a} vs {b}");
         }
     }
 

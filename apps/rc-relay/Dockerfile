@@ -27,7 +27,7 @@ ENV LANG=C.UTF-8
 USER rc-relay
 # Owners, guest lists, claim codes and the relay's own certificate.
 VOLUME /var/lib/rc-relay
-# HTTPS (relay, claim, guest lists) and QUIC address discovery.
-EXPOSE 7843/tcp 7842/udp
+# HTTPS (relay, claim, guest lists), UDP relay data channel, and QUIC address discovery.
+EXPOSE 7843/tcp 7843/udp 7842/udp
 ENTRYPOINT ["rc-relay"]
 CMD ["serve"]

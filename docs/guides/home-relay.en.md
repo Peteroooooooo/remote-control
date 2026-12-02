@@ -40,4 +40,4 @@ volumes:
   rc-relay:
 ```
 
-See [apps/rc-relay/README.en.md](../apps/rc-relay/README.en.md) for custom TLS certificates and management commands.
+See [apps/rc-relay/README.en.md](../../apps/rc-relay/README.en.md) for custom TLS certificates and management commands.

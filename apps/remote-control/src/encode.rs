@@ -99,6 +99,8 @@ struct MfEncoder {
     seq_header: Vec<u8>,
     format: Codec,
     fps: u32,
+    vbv_frames: f64,
+    is_intel: bool,
     index: i64,
     key_next: bool,
     rate_changed: bool,
@@ -107,9 +109,26 @@ struct MfEncoder {
     inputs: std::collections::VecDeque<(bool, bool)>,
 }
 
+/// Synchronous CPU software H.264 Media Foundation encoder (Windows built-in
+/// `H264 Encoder MFT`), used only as a last-resort fallback when no hardware
+/// encoder works on any GPU adapter.
+struct SwMfEncoder {
+    mft: IMFTransform,
+    codec: Option<ICodecAPI>,
+    seq_header: Vec<u8>,
+    provides_samples: bool,
+    out_buf_size: u32,
+    width: u32,
+    height: u32,
+    fps: u32,
+    index: i64,
+    key_next: bool,
+}
+
 enum Backend {
     Mf(MfEncoder),
     Qsv(Box<crate::qsv::QsvEncoder>),
+    SwMf(SwMfEncoder),
 }
 
 pub struct Encoder {
@@ -136,12 +155,24 @@ fn find_encoders(luid: LUID, codec: Codec) -> Result<Vec<IMFActivate>> {
     )
 }
 
+/// Synchronous software H.264 encoders (Windows built-in Microsoft H264 Encoder MFT).
+fn find_software_h264_encoders() -> Result<Vec<IMFActivate>> {
+    mf::find_mfts(
+        MFT_CATEGORY_VIDEO_ENCODER,
+        MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+        MFVideoFormat_NV12,
+        MFVideoFormat_H264,
+        None,
+    )
+}
+
 /// The name of the hardware encoder for `codec` on that adapter, if it has one.
 pub fn encoder_name(luid: LUID, codec: Codec) -> Option<String> {
-    let mf_name = find_encoders(luid, codec).ok()?.first().map(mf::friendly_name)?;
     if crate::qsv::is_available(luid) {
         return Some(format!("Intel QSV {} (oneVPL)", codec.name()));
     }
+    let _ = mf::init_thread();
+    let mf_name = find_encoders(luid, codec).ok()?.first().map(mf::friendly_name)?;
     Some(mf_name)
 }
 
@@ -160,9 +191,6 @@ pub struct EncOptions {
     pub layers_hint: bool,
     /// Tell the encoder this is desktop streaming (Chromium does this for Intel).
     pub scenario_hint: bool,
-    /// Choose the quantiser for every frame ourselves (see `qprate`) instead
-    /// of letting the encoder hold a bitrate.
-    pub qp_control: bool,
     /// HEVC only: full colour resolution (Main 4:4:4 profile, AYUV input)
     /// instead of 4:2:0 (NV12), so coloured text stays sharp.
     pub yuv444: bool,
@@ -179,21 +207,27 @@ impl Default for EncOptions {
             vbv_frames: None,
             layers_hint: true,
             scenario_hint: true,
-            qp_control: false,
             yuv444: false,
             allow_untrusted_hevc: false,
         }
     }
 }
 
-/// Intel Quick Sync encodes key frames at a quantiser set by the rate buffer
-/// alone (QP 17 at one frame; the bitrate does not move it), so its key frames
-/// are 4-6 times a frame's budget. Three quarters of a frame makes them a
-/// quarter smaller for 0.3 dB on the frames between. Half a frame halves
-/// them, but then the encoder dies after bitrate changes in sessions. NVIDIA
-/// loses 2 dB on its key frames at three quarters, so it keeps one frame.
-fn default_vbv_frames(encoder: &str) -> f64 {
-    if encoder.contains("Intel") { 0.75 } else { 1.0 }
+/// Legacy Intel Quick Sync MFTs (used when oneVPL is unavailable, e.g. Haswell)
+/// clamp/truncate the encoded bitstream when `CODECAPI_AVEncCommonBufferSize`
+/// is too small (at 10 Mbps / 30 fps, 0.75–2 frames hard-truncates full-screen
+/// scene changes at 84 KB, leaving the bottom half corrupted until a keyframe).
+/// Half a second of buffer with a 250 KB floor prevents truncation across low
+/// and high bitrates while keeping key frames ~60–85 KB and eliminating idle
+/// CBR filler padding. NVIDIA/AMD keep one frame.
+const INTEL_MF_MIN_VBV_BITS: u32 = 2_000_000;
+
+fn default_vbv_frames(encoder: &str, fps: u32) -> f64 {
+    if encoder.contains("Intel") {
+        (fps.max(1) as f64 * 0.5).max(15.0)
+    } else {
+        1.0
+    }
 }
 
 /// Auto quality-vs-speed preset when `EncOptions::speed` is `None`.
@@ -238,7 +272,7 @@ impl Encoder {
         opts: EncOptions,
         extra: &[(&'static str, GUID, u64)],
     ) -> Result<Encoder> {
-        if extra.is_empty() && !opts.yuv444 && !opts.qp_control && crate::qsv::is_available(luid) {
+        if extra.is_empty() && !opts.yuv444 && crate::qsv::is_available(luid) {
             match crate::qsv::QsvEncoder::try_new(device, luid, width, height, fps, bitrate, opts) {
                 Ok(qsv) => {
                     let name = qsv.name.clone();
@@ -272,7 +306,8 @@ impl Encoder {
             bail!("refusing untrusted Intel Media Foundation HEVC MFT");
         };
         let name = mf::friendly_name(act);
-        let vbv_frames = opts.vbv_frames.unwrap_or_else(|| default_vbv_frames(&name));
+        let vbv_frames = opts.vbv_frames.unwrap_or_else(|| default_vbv_frames(&name, fps));
+        let intel_default_vbv = opts.vbv_frames.is_none() && name.contains("Intel");
         unsafe {
             let mft: IMFTransform = act.ActivateObject().context("ActivateObject")?;
             let attrs = mft.GetAttributes()?;
@@ -285,20 +320,20 @@ impl Encoder {
             let codec: ICodecAPI = mft.cast().context("no ICodecAPI")?;
             // Not every encoder takes every setting; the essential ones are the
             // rate control mode, the bitrate and low latency.
-            let mode = if opts.qp_control { eAVEncCommonRateControlMode_Quality } else { eAVEncCommonRateControlMode_CBR };
-            mf::set_u32(&codec, &CODECAPI_AVEncCommonRateControlMode, mode.0 as u32).context("rate control mode")?;
+            mf::set_u32(&codec, &CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR.0 as u32)
+                .context("rate control mode")?;
             mf::set_u32(&codec, &CODECAPI_AVEncCommonMeanBitRate, bitrate).context("bitrate")?;
             mf::set_bool(&codec, &CODECAPI_AVLowLatencyMode, true).context("low latency mode")?;
             // A small rate buffer keeps every frame near its share of the
             // bitrate. With the default (often a second's worth) one frame
             // after a still period can be hundreds of kilobytes, which a slow
             // link needs a long time to carry.
-            match mf::set_u32(&codec, &CODECAPI_AVEncCommonBufferSize, vbv_bits(bitrate, fps, vbv_frames)) {
+            match mf::set_u32(&codec, &CODECAPI_AVEncCommonBufferSize, vbv_bits(bitrate, fps, vbv_frames, intel_default_vbv)) {
                 Ok(()) => crate::log!("encoder rate buffer: {vbv_frames} frame(s)"),
                 Err(e) => crate::log!("encoder ignores the rate buffer size: {e}"),
             }
             let _ = mf::set_u32(&codec, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
-            let _ = mf::set_u32(&codec, &CODECAPI_AVEncMPVGOPSize, fps * 60);
+            let _ = mf::set_u32(&codec, &CODECAPI_AVEncMPVGOPSize, u16::MAX as u32);
             let hint = |on: bool, key, v: u32| match on {
                 false => "not set",
                 true if mf::set_u32(&codec, key, v).is_ok() => "taken",
@@ -339,6 +374,8 @@ impl Encoder {
             out.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
             out.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
             out.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
+            let _ = out.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+            let _ = out.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
             mft.SetOutputType(0, &out, 0).context("SetOutputType")?;
 
             let format = if yuv444 { MFVideoFormat_AYUV } else { MFVideoFormat_NV12 };
@@ -369,6 +406,8 @@ impl Encoder {
                 seq_header,
                 format: opts.codec,
                 fps,
+                vbv_frames,
+                is_intel: name.contains("Intel"),
                 index: 0,
                 key_next: true,
                 rate_changed: false,
@@ -379,6 +418,83 @@ impl Encoder {
                 name,
                 format: opts.codec,
                 yuv444,
+                bitrate,
+                rekeys_on_rate_change: false,
+            })
+        }
+    }
+
+    /// Software H.264 encoder using Windows' built-in synchronous Media Foundation
+    /// H.264 MFT (no D3D11 device required; takes tightly-packed NV12 CPU bytes).
+    pub fn new_software(width: u32, height: u32, fps: u32, bitrate: u32) -> Result<Encoder> {
+        mf::init_thread()?;
+        let list = find_software_h264_encoders()?;
+        let act = list.first().context("no software H.264 encoder available")?;
+        let name = format!("{} (software)", mf::friendly_name(act));
+        unsafe {
+            let mft: IMFTransform = act.ActivateObject().context("ActivateObject (software H.264)")?;
+            let codec: Option<ICodecAPI> = mft.cast().ok();
+            if let Some(c) = codec.as_ref() {
+                let _ = mf::set_u32(c, &CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR.0 as u32);
+                let _ = mf::set_u32(c, &CODECAPI_AVEncCommonMeanBitRate, bitrate);
+                let _ = mf::set_bool(c, &CODECAPI_AVLowLatencyMode, true);
+                let _ = mf::set_u32(c, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
+                let _ = mf::set_u32(c, &CODECAPI_AVEncMPVGOPSize, u16::MAX as u32);
+                let _ = mf::set_u32(c, &CODECAPI_AVEncCommonQualityVsSpeed, 0);
+            }
+
+            let out = MFCreateMediaType()?;
+            out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            out.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+            out.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
+            out.SetUINT64(&MF_MT_FRAME_SIZE, pack(width, height))?;
+            out.SetUINT64(&MF_MT_FRAME_RATE, pack(fps.max(1), 1))?;
+            out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
+            out.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32)?;
+            let _ = out.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+            let _ = out.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+            let _ = out.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+            let _ = out.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+            mft.SetOutputType(0, &out, 0).context("SetOutputType (software H.264)")?;
+
+            let input = (0..)
+                .map_while(|i| mft.GetInputAvailableType(0, i).ok())
+                .find(|t| mf::subtype(t) == Some(MFVideoFormat_NV12))
+                .context("software H.264 encoder does not accept NV12")?;
+            input.SetUINT64(&MF_MT_FRAME_SIZE, pack(width, height))?;
+            input.SetUINT64(&MF_MT_FRAME_RATE, pack(fps.max(1), 1))?;
+            input.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
+            input.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            let _ = input.SetUINT32(&MF_MT_DEFAULT_STRIDE, width);
+            mft.SetInputType(0, &input, 0).context("SetInputType (software H.264)")?;
+
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+
+            let info = mft.GetOutputStreamInfo(0).context("GetOutputStreamInfo (software H.264)")?;
+            let provides_samples = (info.dwFlags
+                & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32))
+                != 0;
+            let out_buf_size = info.cbSize.max(512 * 1024);
+            let seq_header = sequence_header(&mft);
+
+            Ok(Encoder {
+                backend: Backend::SwMf(SwMfEncoder {
+                    mft,
+                    codec,
+                    seq_header,
+                    provides_samples,
+                    out_buf_size,
+                    width,
+                    height,
+                    fps: fps.max(1),
+                    index: 0,
+                    key_next: true,
+                }),
+                name,
+                format: Codec::H264,
+                yuv444: false,
                 bitrate,
                 rekeys_on_rate_change: false,
             })
@@ -396,6 +512,23 @@ impl Encoder {
                 if mf::set_u32(&m.codec, &CODECAPI_AVEncCommonMeanBitRate, bps).is_ok() {
                     self.bitrate = bps;
                     m.rate_changed = true;
+                    // The rate buffer is in frames at the bitrate: one frame at a
+                    // 2 Mbps start would hold a link grown to 30 Mbps to ~4 KB a frame.
+                    // Intel's is half a second or more (`default_vbv_frames`).
+                    if !m.is_intel {
+                        let _ = mf::set_u32(
+                            &m.codec,
+                            &CODECAPI_AVEncCommonBufferSize,
+                            vbv_bits(bps, m.fps, m.vbv_frames, false),
+                        );
+                    }
+                }
+            }
+            Backend::SwMf(s) => {
+                if let Some(c) = s.codec.as_ref()
+                    && mf::set_u32(c, &CODECAPI_AVEncCommonMeanBitRate, bps).is_ok()
+                {
+                    self.bitrate = bps;
                 }
             }
         }
@@ -405,6 +538,7 @@ impl Encoder {
         match &mut self.backend {
             Backend::Qsv(q) => q.request_key(),
             Backend::Mf(m) => m.key_next = true,
+            Backend::SwMf(s) => s.key_next = true,
         }
     }
 
@@ -412,6 +546,7 @@ impl Encoder {
     pub fn codec_api(&self) -> Option<&ICodecAPI> {
         match &self.backend {
             Backend::Mf(m) => Some(&m.codec),
+            Backend::SwMf(s) => s.codec.as_ref(),
             Backend::Qsv(_) => None,
         }
     }
@@ -420,8 +555,8 @@ impl Encoder {
     /// (QSV: the rate it was made with). None: any.
     pub fn max_bitrate(&self) -> Option<u32> {
         match &self.backend {
-            Backend::Qsv(q) => q.max_bitrate(),
-            Backend::Mf(_) => None,
+            Backend::Qsv(q) => Some(q.max_bitrate()),
+            Backend::Mf(_) | Backend::SwMf(_) => None,
         }
     }
 
@@ -429,17 +564,31 @@ impl Encoder {
     pub fn preferred_input_size(&self) -> Option<(u32, u32)> {
         match &self.backend {
             Backend::Qsv(q) => Some(q.aligned_size()),
-            Backend::Mf(_) => None,
+            Backend::Mf(_) | Backend::SwMf(_) => None,
         }
+    }
+
+    /// Intel oneVPL (QSV) rather than a Media Foundation encoder.
+    pub fn is_qsv(&self) -> bool {
+        matches!(self.backend, Backend::Qsv(_))
     }
 
     /// Encodes one NV12 (AYUV if `yuv444`) frame and waits up to `timeout` for the result.
     /// `None` means the encoder has not produced it yet; it comes with a later call.
-    /// `qp`: the quantiser for this frame, in QP-control mode.
-    pub fn encode(&mut self, nv12: &ID3D11Texture2D, timeout: Duration, qp: Option<u32>) -> Result<Option<Encoded>> {
+    pub fn encode(&mut self, nv12: &ID3D11Texture2D, timeout: Duration) -> Result<Option<Encoded>> {
         match &mut self.backend {
-            Backend::Qsv(q) => q.encode(nv12, timeout, qp, &mut self.rekeys_on_rate_change),
-            Backend::Mf(m) => m.encode(nv12, timeout, qp, &mut self.rekeys_on_rate_change),
+            Backend::Qsv(q) => q.encode(nv12, timeout, &mut self.rekeys_on_rate_change),
+            Backend::Mf(m) => m.encode(nv12, timeout, &mut self.rekeys_on_rate_change),
+            Backend::SwMf(_) => bail!("software H.264 encoder requires CPU NV12 bytes via encode_nv12"),
+        }
+    }
+
+    /// Encodes one tightly-packed NV12 CPU frame (`width * height * 3 / 2` bytes)
+    /// using the synchronous software H.264 encoder backend.
+    pub fn encode_nv12(&mut self, nv12_packed: &[u8]) -> Result<Option<Encoded>> {
+        match &mut self.backend {
+            Backend::SwMf(s) => s.encode(nv12_packed),
+            _ => bail!("encode_nv12 is only supported on the software H.264 backend"),
         }
     }
 }
@@ -449,7 +598,6 @@ impl MfEncoder {
         &mut self,
         nv12: &ID3D11Texture2D,
         timeout: Duration,
-        qp: Option<u32>,
         rekeys_on_rate_change: &mut bool,
     ) -> Result<Option<Encoded>> {
         let deadline = Instant::now() + timeout;
@@ -464,10 +612,6 @@ impl MfEncoder {
         }
         let dur = 10_000_000 / self.fps as i64;
         let sample = mf::sample_from_texture(nv12, self.index * dur, dur)?;
-        if let Some(qp) = qp {
-            let _ = mf::set_u64(&self.codec, &CODECAPI_AVEncVideoEncodeQP, qp as u64);
-            unsafe { sample.SetUINT64(&MFSampleExtension_VideoEncodeQP, qp as u64)? };
-        }
         self.index += 1;
         loop {
             match unsafe { self.mft.ProcessInput(0, &sample, 0) } {
@@ -581,11 +725,12 @@ impl MfEncoder {
                 crate::log!("encoder starts a key frame on every bitrate change; changing the bitrate rarely from now on");
             }
             let mut data = mf::bytes_from_sample(&sample)?;
-            // Intel's CBR pads every frame with zero bytes up to its share of
-            // the bitrate (trailing_zero_8bits after the last NAL unit). They
-            // carry nothing, and no NAL unit ends in a zero byte.
-            let padding = data.iter().rev().take_while(|&&b| b == 0).count();
-            data.truncate(data.len() - padding);
+            // CBR encoders may pad frames with trailing zero bytes or filler data
+            // NAL units (H.264 type 12 / HEVC type 38); decoders ignore both.
+            let trailing_zeros = data.iter().rev().take_while(|&&b| b == 0).count();
+            data.truncate(data.len() - trailing_zeros);
+            let filler = mf::strip_filler_nalus(&mut data, self.format);
+            let padding = trailing_zeros + filler;
             let has_header = mf::nal_types(&data, self.format).iter().any(|&t| self.format.is_stream_header(t));
             if key && !has_header && !self.seq_header.is_empty() {
                 let mut v = self.seq_header.clone();
@@ -594,6 +739,105 @@ impl MfEncoder {
             }
             self.ready.push_back(Encoded { data, key, qp, padding });
             Ok(())
+        }
+    }
+}
+
+impl SwMfEncoder {
+    fn encode(&mut self, nv12_packed: &[u8]) -> Result<Option<Encoded>> {
+        let expected = (self.width as usize) * (self.height as usize) * 3 / 2;
+        if nv12_packed.len() < expected {
+            bail!("NV12 buffer too small: got {}, need {expected}", nv12_packed.len());
+        }
+        if std::mem::take(&mut self.key_next)
+            && let Some(c) = self.codec.as_ref()
+        {
+            let _ = mf::set_u32(c, &CODECAPI_AVEncVideoForceKeyFrame, 1);
+        }
+        let dur = 10_000_000 / self.fps as i64;
+        let sample = mf::sample_from_bytes(&nv12_packed[..expected], self.index * dur)?;
+        unsafe {
+            sample.SetSampleDuration(dur)?;
+        }
+        self.index += 1;
+
+        match unsafe { self.mft.ProcessInput(0, &sample, 0) } {
+            Ok(()) => {}
+            Err(e) if e.code() == MF_E_NOTACCEPTING => {
+                let first = self.pull()?;
+                unsafe { self.mft.ProcessInput(0, &sample, 0) }.context("ProcessInput (software H.264)")?;
+                if first.is_some() {
+                    return Ok(first);
+                }
+            }
+            Err(e) => return Err(e).context("ProcessInput (software H.264)"),
+        }
+        self.pull()
+    }
+
+    fn pull(&mut self) -> Result<Option<Encoded>> {
+        loop {
+            unsafe {
+                let alloc_sample = if self.provides_samples {
+                    None
+                } else {
+                    let s = MFCreateSample()?;
+                    let b = MFCreateMemoryBuffer(self.out_buf_size)?;
+                    s.AddBuffer(&b)?;
+                    Some(s)
+                };
+                let mut buf = [MFT_OUTPUT_DATA_BUFFER {
+                    dwStreamID: 0,
+                    pSample: std::mem::ManuallyDrop::new(alloc_sample),
+                    ..Default::default()
+                }];
+                let mut status = 0u32;
+                let r = self.mft.ProcessOutput(0, &mut buf, &mut status);
+                let sample = std::mem::ManuallyDrop::take(&mut buf[0].pSample);
+                drop(std::mem::ManuallyDrop::take(&mut buf[0].pEvents));
+                match r {
+                    Ok(()) => {
+                        let sample = sample.context("software H.264 encoder gave no sample")?;
+                        let mut data = mf::bytes_from_sample(&sample)?;
+                        let trailing_zeros = data.iter().rev().take_while(|&&b| b == 0).count();
+                        data.truncate(data.len() - trailing_zeros);
+                        let filler = mf::strip_filler_nalus(&mut data, Codec::H264);
+                        let padding = trailing_zeros + filler;
+                        let nals = mf::nal_types(&data, Codec::H264);
+                        let key = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0
+                            || nals.contains(&5);
+                        let has_header = nals.iter().any(|&t| Codec::H264.is_stream_header(t));
+                        if key && !has_header && !self.seq_header.is_empty() {
+                            let mut v = self.seq_header.clone();
+                            v.append(&mut data);
+                            data = v;
+                        }
+                        return Ok(Some(Encoded { data, key, qp: None, padding }));
+                    }
+                    Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                        let t = self.mft.GetOutputAvailableType(0, 0)?;
+                        self.mft.SetOutputType(0, &t, 0)?;
+                        self.seq_header = sequence_header(&self.mft);
+                        let info = self.mft.GetOutputStreamInfo(0)?;
+                        self.out_buf_size = self.out_buf_size.max(info.cbSize);
+                        continue;
+                    }
+                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
+                    Err(e) => return Err(e).context("ProcessOutput (software H.264)"),
+                }
+            }
+        }
+    }
+}
+
+impl Drop for SwMfEncoder {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            if let Ok(s) = self.mft.cast::<IMFShutdown>() {
+                let _ = s.Shutdown();
+            }
         }
     }
 }
@@ -610,8 +854,9 @@ impl Drop for MfEncoder {
     }
 }
 
-fn vbv_bits(bitrate: u32, fps: u32, frames: f64) -> u32 {
-    (bitrate as f64 / fps.max(1) as f64 * frames).max(8_000.0) as u32
+fn vbv_bits(bitrate: u32, fps: u32, frames: f64, intel_default: bool) -> u32 {
+    let min = if intel_default { INTEL_MF_MIN_VBV_BITS as f64 } else { 8_000.0 };
+    (bitrate as f64 / fps.max(1) as f64 * frames).max(min) as u32
 }
 
 /// SPS/PPS the encoder publishes on its output type, if any.
@@ -629,7 +874,7 @@ fn sequence_header(mft: &IMFTransform) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::default_speed;
+    use super::{INTEL_MF_MIN_VBV_BITS, default_speed, default_vbv_frames, vbv_bits};
 
     #[test]
     fn default_speed_balances_quality_and_high_refresh() {
@@ -638,5 +883,46 @@ mod tests {
         assert_eq!(default_speed("NVIDIA H.264 Encoder MFT", 60), 50);
         assert_eq!(default_speed("NVIDIA H.264 Encoder MFT", 90), 33);
         assert_eq!(default_speed("NVIDIA H.264 Encoder MFT", 144), 20);
+    }
+
+    #[test]
+    fn intel_mf_vbv_avoids_legacy_truncation_floor() {
+        let intel = "Intel® Quick Sync Video H.264 Encoder MFT";
+        assert_eq!(default_vbv_frames(intel, 30), 15.0);
+        assert_eq!(default_vbv_frames(intel, 60), 30.0);
+        assert_eq!(default_vbv_frames("NVIDIA H.264 Encoder MFT", 60), 1.0);
+        // Low bitrate still respects the 250 KB (2 Mbit) floor on Intel MF.
+        assert_eq!(vbv_bits(2_000_000, 30, default_vbv_frames(intel, 30), true), INTEL_MF_MIN_VBV_BITS);
+        // Normal bitrate scales to half a second of buffer.
+        assert_eq!(vbv_bits(10_000_000, 30, default_vbv_frames(intel, 30), true), 5_000_000);
+        // Explicit override or non-Intel stays unfloored.
+        assert_eq!(vbv_bits(10_000_000, 30, 1.0, false), 333_333);
+    }
+
+    #[test]
+    fn software_h264_encoder_produces_valid_annex_b_frames() {
+        let mut enc = super::Encoder::new_software(320, 180, 30, 1_000_000)
+            .expect("Windows built-in software H.264 MFT should initialize");
+        assert_eq!(enc.format, crate::mf::Codec::H264);
+        assert!(enc.name.contains("software"));
+        let mut nv12 = vec![128u8; 320 * 180 * 3 / 2];
+        let mut got_key = false;
+        let mut got_frames = 0usize;
+        for i in 0..10u8 {
+            // Vary luma slightly each frame so encoder emits real slices.
+            nv12[..320 * 180].fill(64u8.wrapping_add(i * 12));
+            if let Some(frame) = enc.encode_nv12(&nv12).expect("software encode frame") {
+                assert!(!frame.data.is_empty());
+                let nals = crate::mf::nal_types(&frame.data, crate::mf::Codec::H264);
+                assert!(!nals.is_empty(), "expected H.264 NAL units");
+                if frame.key {
+                    assert!(nals.contains(&7), "key frame must include SPS");
+                    got_key = true;
+                }
+                got_frames += 1;
+            }
+        }
+        assert!(got_key, "software H.264 MFT should emit at least one key frame");
+        assert!(got_frames >= 2, "software H.264 MFT should emit multiple frames");
     }
 }

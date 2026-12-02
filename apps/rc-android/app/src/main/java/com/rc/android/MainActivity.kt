@@ -1,16 +1,21 @@
 package com.rc.android
 
+import android.Manifest
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
+import android.os.Build
 import android.content.res.Configuration
 import android.os.Bundle
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.WindowManager
+import android.widget.EditText
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedContent
@@ -63,7 +68,10 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.rc.android.model.AppLayer
+import com.rc.android.model.SessionPhase
+import com.rc.android.model.backLeavesAtOnce
 import com.rc.android.state.RcViewModel
+import com.rc.android.ui.CreateVirtualDisplayOverlay
 import com.rc.android.ui.DevicesScreen
 import com.rc.android.ui.FloatingGlass
 import com.rc.android.ui.FullscreenScreen
@@ -75,6 +83,8 @@ import com.rc.android.ui.liquidPress
 
 class MainActivity : ComponentActivity() {
     private val vm: RcViewModel by viewModels()
+    private val notificationPermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -89,9 +99,20 @@ class MainActivity : ComponentActivity() {
             ),
         )
         vm.ensureInitialized(this)
+        // The "正在控制 X" notification (its 断开 button) needs this on Android 13+.
+        vm.askNotificationPermission = {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
 
         setContent {
             val state by vm.ui.collectAsState()
+            // Passed down as State and read only where shown, so 4–60 Hz updates skip this tree.
+            val liveStats = vm.liveStats.collectAsState()
+            val hostCursor = vm.hostCursor.collectAsState()
             val updater = remember { vm.updater(this@MainActivity) }
             val updatePhase by updater.phase.collectAsState()
             var settingsOpen by remember { mutableStateOf(false) }
@@ -106,15 +127,19 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            LaunchedEffect(state.layer, config.orientation, config.smallestScreenWidthDp, isDark) {
+            LaunchedEffect(state.layer, state.sessionPhase, config.orientation, config.smallestScreenWidthDp, isDark) {
                 applySystemBars(state.layer, isDark)
                 if (state.layer != AppLayer.Fullscreen) {
                     fullscreenMenuOpen = false
                 }
-                if (state.layer == AppLayer.Devices) {
-                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                } else {
+                val liveSession = state.sessionPhase == SessionPhase.Connecting ||
+                    state.sessionPhase == SessionPhase.WaitingConsent ||
+                    state.sessionPhase == SessionPhase.Connected ||
+                    state.sessionPhase == SessionPhase.Paused
+                if (state.layer != AppLayer.Devices && liveSession) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 }
             }
 
@@ -129,7 +154,10 @@ class MainActivity : ComponentActivity() {
                     }
                     AppLayer.Hub -> {
                         val now = System.currentTimeMillis()
-                        if (now - lastHubBackMs <= 2_500L) {
+                        if (state.sessionPhase.backLeavesAtOnce()) {
+                            lastHubBackMs = 0L
+                            vm.disconnectAndReturnToDevices()
+                        } else if (now - lastHubBackMs <= 2_500L) {
                             lastHubBackMs = 0L
                             vm.disconnectAndReturnToDevices()
                         } else {
@@ -145,14 +173,12 @@ class MainActivity : ComponentActivity() {
                 settingsOpen = false
             }
 
+            BackHandler(enabled = state.createDisplayOpen) {
+                vm.dismissCreateVirtualDisplay()
+            }
+
             RcTheme(darkTheme = isDark) {
                 val c = RcThemeColors.current
-                LaunchedEffect(config.orientation, config.screenWidthDp, config.screenHeightDp) {
-                    val (w, h) = currentScreenPixels()
-                    if (w > 0 && h > 0) {
-                        vm.updateViewport(w, h, imeVisible = false)
-                    }
-                }
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -188,7 +214,7 @@ class MainActivity : ComponentActivity() {
                                     onClearPasteFeedback = { vm.clearPasteFeedback() },
                                     onSelectDevice = { dev ->
                                         val (w, h) = currentScreenPixels()
-                                        vm.connectToDevice(dev, w, h)
+                                        vm.connectToDevice(dev, w, h, currentScreenHz())
                                     },
                                     onRememberDevice = { vm.rememberDevice(it.id) },
                                     onAgreeRemember = { vm.agreeRemember(it.id) },
@@ -210,6 +236,11 @@ class MainActivity : ComponentActivity() {
                                         modelName = state.modelName,
                                         maxNameLen = RcViewModel.MAX_NAME_LEN,
                                         onSetName = { vm.setDeviceName(it) },
+                                        ownRelays = state.ownRelays,
+                                        onSetPrimaryRelay = { vm.setPrimaryRelay(it) },
+                                        networkCheck = state.networkCheck,
+                                        onRunNetworkCheck = { vm.runNetworkCheck(this@MainActivity, updater.currentVersion) },
+                                        onCopyNetworkReport = { vm.copyNetworkReport(this@MainActivity) },
                                         version = updater.currentVersion,
                                         update = updatePhase,
                                         onCheckUpdate = { updater.check() },
@@ -224,13 +255,17 @@ class MainActivity : ComponentActivity() {
                             AppLayer.Hub -> {
                                 HubScreen(
                                     state = state,
+                                    liveStats = liveStats,
                                     onBackToDevices = { vm.disconnectAndReturnToDevices() },
                                     onEnterFullscreen = { vm.enterFullscreen() },
                                     onFocusWindow = { vm.focusWindow(it) },
                                     onSelectMonitor = { vm.selectMonitor(it) },
+                                    onOpenCreateVirtualDisplay = { vm.openCreateVirtualDisplay(forNoDisplay = false) },
+                                    onCloseVirtualDisplay = { vm.closeVirtualDisplay(it) },
+                                    onInstallVirtualDisplayDriver = { vm.installVirtualDisplayDriver() },
                                     onReconnect = {
                                         val (w, h) = currentScreenPixels()
-                                        vm.reconnectActive(w, h)
+                                        vm.reconnectActive(w, h, currentScreenHz())
                                     },
                                     onToggleOrientation = { toggleOrientation() },
                                     onSurfaceReady = { vm.attachSurface(it) },
@@ -241,6 +276,8 @@ class MainActivity : ComponentActivity() {
                             AppLayer.Fullscreen -> {
                                 FullscreenScreen(
                                     state = state,
+                                    liveStats = liveStats,
+                                    hostCursor = hostCursor,
                                     menuExpanded = fullscreenMenuOpen,
                                     onMenuExpandedChange = { fullscreenMenuOpen = it },
                                     onReturnToHub = { vm.returnToHub() },
@@ -248,11 +285,18 @@ class MainActivity : ComponentActivity() {
                                     onToggleOrientation = { toggleOrientation() },
                                     onSetTouchMode = { vm.setTouchMode(it) },
                                     onUpdateQuality = { vm.setQuality(it) },
-                                    onRequestKeyframe = { vm.requestKeyframe() },
+                                    onToggleAudioEnabled = { vm.toggleAudioEnabled() },
+                                    onSetAudioVolume = { vol, commit -> vm.setAudioVolume(vol, commit) },
+                                    onToggleHostAudioMute = { vm.toggleHostAudioMute() },
+                                    onSetHostAudioVolume = { vol, commit -> vm.setHostAudioVolume(vol, commit) },
+                                    onSetAudioLossless = { vm.setAudioLossless(it) },
+                                    onSetAudioChannels = { vm.setAudioChannels(it) },
+                                    onSelectMonitor = { vm.selectMonitor(it) },
+                                    onOpenCreateVirtualDisplay = { vm.openCreateVirtualDisplay(forNoDisplay = false) },
+                                    onCloseVirtualDisplay = { vm.closeVirtualDisplay(it) },
+                                    onInstallVirtualDisplayDriver = { vm.installVirtualDisplayDriver() },
                                     onMouseMove = { x, y -> vm.sendMouseMove(x, y) },
                                     onMouseButton = { b, d -> vm.sendMouseButton(b, d) },
-                                    onTouch = { id, phase, x, y -> vm.sendTouch(id, phase, x, y) },
-                                    onTouchpad = { phase, dx, dy, scale -> vm.sendTouchpad(phase, dx, dy, scale) },
                                     onPen = { phase, x, y, p, tx, ty, fl -> vm.sendPen(phase, x, y, p, tx, ty, fl) },
                                     onWheel = { d, h -> vm.sendWheel(d, h) },
                                     onSendText = { vm.sendText(it) },
@@ -338,6 +382,21 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
+                    CreateVirtualDisplayOverlay(
+                        visible = state.createDisplayOpen && state.layer != AppLayer.Devices,
+                        forNoDisplay = state.createDisplayForNoDisplay,
+                        vdriverStatus = state.vdriverStatus,
+                        vdriverError = state.vdriverError,
+                        virtualCount = state.monitors.count { it.isVirtual },
+                        phoneSpec = state.phoneSpec,
+                        pref = state.vdisplayPref,
+                        onDismiss = { vm.dismissCreateVirtualDisplay() },
+                        onInstallDriver = { vm.installVirtualDisplayDriver() },
+                        onCreate = { autoMode, w, h, hz ->
+                            vm.createVirtualDisplay(autoMode, w, h, hz)
+                        },
+                    )
+
                     // Floating Liquid Glass Toast
                     AnimatedVisibility(
                         visible = state.toastMessage != null,
@@ -375,9 +434,17 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        vm.triggerScan(this)
+        // Also scans the LAN; computers waiting out a redial backoff are tried now.
+        vm.onForeground(this)
         vm.updater(this).onResume()
         applySystemBars(vm.ui.value.layer, true)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // Left the screen or the screen went off (not a rotation): the computer
+        // pauses the picture, and after 3 minutes the session ends.
+        if (!isChangingConfigurations) vm.onBackground()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -413,12 +480,17 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (vm.ui.value.layer == AppLayer.Fullscreen &&
-            event.device != null &&
-            !event.device.isVirtual &&
-            event.keyCode != KeyEvent.KEYCODE_BACK &&
-            event.keyCode != KeyEvent.KEYCODE_VOLUME_UP &&
-            event.keyCode != KeyEvent.KEYCODE_VOLUME_DOWN
+        val device = event.device
+        if (com.rc.android.ui.shouldForwardHardwareKeyToRemote(
+                isFullscreen = vm.ui.value.layer == AppLayer.Fullscreen,
+                editTextFocused = currentFocus is EditText,
+                deviceId = event.deviceId,
+                hasDevice = device != null,
+                isVirtualDevice = device?.isVirtual ?: true,
+                isKeyboardSource = event.isFromSource(InputDevice.SOURCE_KEYBOARD),
+                flags = event.flags,
+                keyCode = event.keyCode,
+            )
         ) {
             val scan = androidKeyToWindowsScan(event.keyCode)
             if (scan != 0) {
@@ -523,11 +595,6 @@ class MainActivity : ComponentActivity() {
         else -> 0
     }
 
-    private fun isNightModeActive(): Boolean {
-        val uiMode = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
-        return uiMode == Configuration.UI_MODE_NIGHT_YES
-    }
-
     private fun currentScreenPixels(): Pair<Int, Int> {
         return if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
             val bounds = windowManager.currentWindowMetrics.bounds
@@ -536,6 +603,12 @@ class MainActivity : ComponentActivity() {
             val dm = resources.displayMetrics
             dm.widthPixels to dm.heightPixels
         }
+    }
+
+    private fun currentScreenHz(): Int {
+        val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else null
+        val hz = disp?.refreshRate ?: @Suppress("DEPRECATION") windowManager.defaultDisplay?.refreshRate ?: 60f
+        return kotlin.math.round(hz).toInt().coerceIn(60, 240)
     }
 
     private fun toggleOrientation() {

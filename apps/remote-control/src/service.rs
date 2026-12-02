@@ -43,7 +43,7 @@ use windows::{
 use windows_service::{
     define_windows_service,
     service::{ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType},
-    service_control_handler::{self, ServiceControlHandlerResult},
+    service_control_handler::{self, ServiceControlHandlerResult, ServiceStatusHandle},
     service_dispatcher,
 };
 
@@ -151,31 +151,49 @@ const RUN: u8 = 0;
 const STOP: u8 = 1;
 const SHUTDOWN: u8 = 2;
 
+static STATUS: OnceLock<ServiceStatusHandle> = OnceLock::new();
+
+fn status(state: ServiceState, accept: ServiceControlAccept) -> ServiceStatus {
+    let pending = state == ServiceState::StopPending;
+    ServiceStatus {
+        service_type: ServiceType::OWN_PROCESS,
+        current_state: state,
+        controls_accepted: accept,
+        exit_code: ServiceExitCode::Win32(0),
+        checkpoint: u32::from(pending),
+        // Stopping takes up to ~8.5 s (500 ms poll, 3 s for the helper, 5 s after a kill).
+        wait_hint: Duration::from_secs(if pending { 10 } else { 5 }),
+        process_id: None,
+    }
+}
+
+/// Said at once on a stop request: a caller like `Restart-Service` that sees
+/// the service still running after 2 s reports a failure and never starts it again.
+fn stop_pending() {
+    if let Some(h) = STATUS.get() {
+        let _ = h.set_service_status(status(ServiceState::StopPending, ServiceControlAccept::empty()));
+    }
+}
+
 fn run_service() -> Result<()> {
     let stop = Arc::new(AtomicU8::new(RUN));
     let stop2 = stop.clone();
     let handle = service_control_handler::register(SERVICE_NAME, move |ev| match ev {
         ServiceControl::Stop => {
             let _ = stop2.compare_exchange(RUN, STOP, Ordering::SeqCst, Ordering::SeqCst);
+            stop_pending();
             ServiceControlHandlerResult::NoError
         }
         // Preshutdown comes first, while the network still works.
         ServiceControl::Preshutdown | ServiceControl::Shutdown => {
             stop2.store(SHUTDOWN, Ordering::SeqCst);
+            stop_pending();
             ServiceControlHandlerResult::NoError
         }
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
         _ => ServiceControlHandlerResult::NotImplemented,
     })?;
-    let status = |state, accept| ServiceStatus {
-        service_type: ServiceType::OWN_PROCESS,
-        current_state: state,
-        controls_accepted: accept,
-        exit_code: ServiceExitCode::Win32(0),
-        checkpoint: 0,
-        wait_hint: Duration::from_secs(5),
-        process_id: None,
-    };
+    let _ = STATUS.set(handle);
     let accept = ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN | ServiceControlAccept::PRESHUTDOWN;
     handle.set_service_status(status(ServiceState::Running, accept))?;
 

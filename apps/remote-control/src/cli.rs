@@ -5,12 +5,13 @@
 use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, anyhow, bail};
-use clap::Args;
+use clap::{Args, Subcommand};
 use rc_ident::relay_code::RelayCode;
 
 use crate::{
     log, net, node,
     store::{self, Settings, Store},
+    vdisplay, vdisplay_driver,
 };
 
 #[derive(Args)]
@@ -179,6 +180,7 @@ pub fn set(a: SetArgs) -> Result<()> {
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
         let mut opts = crate::host::HostArgs::defaults().node_options(false);
         opts.lan = false;
+        opts.manage_vdisplays = false;
         if let Some(k) = a.key {
             opts.key = k;
         }
@@ -218,6 +220,274 @@ pub fn set(a: SetArgs) -> Result<()> {
     match failed {
         Some(e) => Err(e),
         None => Ok(()),
+    }
+}
+
+#[derive(Args)]
+pub struct VdisplayArgs {
+    /// Device key file (default: %APPDATA%\remote-control\device.key); used when no node is running.
+    #[arg(long)]
+    key: Option<PathBuf>,
+    #[command(subcommand)]
+    cmd: VdisplayCmd,
+}
+
+#[derive(Subcommand)]
+enum VdisplayCmd {
+    /// Show whether the SudoVDA driver is installed and how many virtual displays are active.
+    Status,
+    /// Install the SudoVDA virtual display driver (admin or background service).
+    Install,
+    /// Close all virtual displays and uninstall the SudoVDA driver.
+    Uninstall,
+    /// Create a persistent virtual display (default 60 Hz).
+    Add {
+        width: u16,
+        height: u16,
+        #[arg(default_value_t = vdisplay::DEFAULT_HZ)]
+        hz: u16,
+    },
+    /// List all virtual displays (slot, name, spec, type).
+    List,
+    /// Close the virtual display with the given slot number from `list`.
+    Close {
+        slot: u8,
+    },
+}
+
+fn parse_node_reply(reply: &str) -> Result<&str> {
+    if reply == "ok" {
+        return Ok("");
+    }
+    if let Some(rest) = reply.strip_prefix("ok\t") {
+        return Ok(rest);
+    }
+    if let Some(err) = reply.strip_prefix("err\t") {
+        bail!("{err}");
+    }
+    bail!("unexpected node reply: {reply:?}")
+}
+
+pub fn vdisplay(a: VdisplayArgs) -> Result<()> {
+    let cfg_path = vdisplay::config_path(&a.key.unwrap_or_else(net::default_key_path));
+    match a.cmd {
+        VdisplayCmd::Status => vdisplay_status(&cfg_path),
+        VdisplayCmd::Install => vdisplay_install(),
+        VdisplayCmd::Uninstall => vdisplay_uninstall(&cfg_path),
+        VdisplayCmd::Add { width, height, hz } => vdisplay_add(&cfg_path, width, height, hz),
+        VdisplayCmd::List => vdisplay_list(&cfg_path),
+        VdisplayCmd::Close { slot } => vdisplay_close(&cfg_path, slot),
+    }
+}
+
+fn vdisplay_status(cfg_path: &std::path::Path) -> Result<()> {
+    if let Ok(raw) = node::call("vdisplay-status")
+        && let Ok(body) = parse_node_reply(&raw)
+    {
+        let f: Vec<&str> = body.split('\t').collect();
+        let state = f.first().copied().unwrap_or("not_installed");
+        let count: usize = f.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let err = f.get(5).copied().unwrap_or("");
+        let state_label = match state {
+            "installed" => "已安装 (SudoVDA)",
+            "installing" => "安装中",
+            "failed" => "安装失败",
+            _ => "未安装",
+        };
+        println!("虚拟屏驱动: {state_label}");
+        if state == "failed" && !err.is_empty() {
+            println!("失败原因:   {err}");
+        }
+        println!("当前虚拟屏: {count} / {}", vdisplay::MAX_VIRTUAL_DISPLAYS);
+        return Ok(());
+    }
+
+    let installed = vdisplay_driver::driver_installed();
+    let cfg = vdisplay::PersistentConfig::load(cfg_path);
+    println!(
+        "虚拟屏驱动: {}",
+        if installed { "已安装 (SudoVDA)" } else { "未安装" }
+    );
+    println!("当前虚拟屏: 0 / {}（后台服务或主程序未运行）", vdisplay::MAX_VIRTUAL_DISPLAYS);
+    if !cfg.displays.is_empty() {
+        println!("已保存常驻屏: {} 块（启动后自动恢复）", cfg.displays.len());
+    }
+    Ok(())
+}
+
+fn vdisplay_install() -> Result<()> {
+    if vdisplay_driver::driver_installed() {
+        let _ = node::call("vdisplay-status");
+        println!("虚拟屏驱动已安装 (SudoVDA)");
+        return Ok(());
+    }
+    if let Ok(raw) = node::call("vdisplay-install") {
+        if parse_node_reply(&raw).is_ok() {
+            println!("虚拟屏驱动安装成功 (SudoVDA)");
+            return Ok(());
+        }
+        if !vdisplay_driver::is_elevated() {
+            parse_node_reply(&raw)?;
+        }
+    }
+    if vdisplay_driver::is_elevated() {
+        vdisplay_driver::install_driver()?;
+        let _ = node::call("vdisplay-status");
+        println!("虚拟屏驱动安装成功 (SudoVDA)");
+        return Ok(());
+    }
+    bail!("安装虚拟屏驱动需要管理员权限（请以管理员身份运行，或先安装后台服务）")
+}
+
+fn vdisplay_uninstall(cfg_path: &std::path::Path) -> Result<()> {
+    // Try delegating to the running node first (works directly when the background service runs as SYSTEM).
+    if let Ok(raw) = node::call("vdisplay-uninstall") {
+        if parse_node_reply(&raw).is_ok() {
+            println!("虚拟屏驱动已卸载");
+            return Ok(());
+        }
+        // Running node may be a non-elevated lobby; if we are elevated, ask it to close
+        // displays first, then uninstall directly.
+        if vdisplay_driver::is_elevated() {
+            if let Ok(list_raw) = node::call("vdisplay-list")
+                && let Ok(body) = parse_node_reply(&list_raw)
+            {
+                for line in body.lines() {
+                    let f: Vec<&str> = line.split('\t').collect();
+                    if f.first() == Some(&"vdisp")
+                        && let Some(slot) = f.get(1)
+                    {
+                        let _ = node::call(&format!("vdisplay-close\t{slot}"));
+                    }
+                }
+            }
+            vdisplay_driver::uninstall_driver()?;
+            clear_saved_persistent_displays(cfg_path);
+            println!("虚拟屏驱动已卸载");
+            return Ok(());
+        }
+        parse_node_reply(&raw)?;
+    }
+
+    vdisplay_driver::uninstall_driver()?;
+    clear_saved_persistent_displays(cfg_path);
+    println!("虚拟屏驱动已卸载");
+    Ok(())
+}
+
+fn clear_saved_persistent_displays(cfg_path: &std::path::Path) {
+    let mut cfg = vdisplay::PersistentConfig::load(cfg_path);
+    if !cfg.displays.is_empty() {
+        cfg.displays.clear();
+        let _ = cfg.save(cfg_path);
+    }
+}
+
+fn vdisplay_add(cfg_path: &std::path::Path, width: u16, height: u16, hz: u16) -> Result<()> {
+    let (w, h, hz) = vdisplay::validate_spec(width, height, hz)?;
+    match node::call(&format!("vdisplay-add\t{w}\t{h}\t{hz}")) {
+        Ok(raw) => {
+            let body = parse_node_reply(&raw)?;
+            let f: Vec<&str> = body.split('\t').collect();
+            let slot = f.first().copied().unwrap_or("?");
+            let dev = f.get(2).copied().unwrap_or("");
+            let aw = f.get(3).copied().unwrap_or("");
+            let ah = f.get(4).copied().unwrap_or("");
+            let ahz = f.get(5).copied().unwrap_or("");
+            println!("已创建 虚拟屏 {slot}（{aw}×{ah} · {ahz}Hz，常驻，{dev}）");
+            Ok(())
+        }
+        Err(_) => {
+            if !vdisplay_driver::driver_installed() {
+                bail!("未安装虚拟屏驱动（请先运行 remote-control vdisplay install）");
+            }
+            let mut cfg = vdisplay::PersistentConfig::load(cfg_path);
+            let Some(slot) = cfg.next_free_slot() else {
+                bail!("最多 {} 块虚拟屏", vdisplay::MAX_VIRTUAL_DISPLAYS);
+            };
+            cfg.last_width = w;
+            cfg.last_height = h;
+            cfg.last_hz = hz;
+            cfg.displays.push(vdisplay::SavedPersistentDisplay {
+                slot,
+                width: w,
+                height: h,
+                hz,
+                dpi_percent: 0,
+            });
+            cfg.displays.sort_by_key(|d| d.slot);
+            cfg.save(cfg_path)?;
+            println!("已保存 虚拟屏 {slot}（{w}×{h} · {hz}Hz，常驻）");
+            println!("提示：当前未运行后台服务或主程序，启动 remote-control 后将自动创建该屏幕。");
+            Ok(())
+        }
+    }
+}
+
+fn vdisplay_list(cfg_path: &std::path::Path) -> Result<()> {
+    match node::call("vdisplay-list") {
+        Ok(raw) => {
+            let body = parse_node_reply(&raw)?;
+            let rows: Vec<Vec<&str>> = body
+                .lines()
+                .filter(|l| l.starts_with("vdisp\t"))
+                .map(|l| l.split('\t').collect())
+                .collect();
+            if rows.is_empty() {
+                println!("当前没有虚拟屏");
+                return Ok(());
+            }
+            println!("{:<4} {:<10} {:<18} {}", "序号", "名字", "规格", "类型");
+            for f in rows {
+                let slot = f.get(1).copied().unwrap_or("?");
+                let w = f.get(4).copied().unwrap_or("0");
+                let h = f.get(5).copied().unwrap_or("0");
+                let hz = f.get(6).copied().unwrap_or("60");
+                let kind = f
+                    .get(8)
+                    .and_then(|k| vdisplay::DisplayKind::from_str(k))
+                    .map_or("未知", |k| k.label_zh());
+                let name = format!("虚拟屏 {slot}");
+                let spec = format!("{w}×{h} · {hz}Hz");
+                println!("{:<4} {:<10} {:<18} {}", slot, name, spec, kind);
+            }
+            Ok(())
+        }
+        Err(_) => {
+            let cfg = vdisplay::PersistentConfig::load(cfg_path);
+            if cfg.displays.is_empty() {
+                println!("当前没有虚拟屏（后台服务或主程序未运行）");
+                return Ok(());
+            }
+            println!("{:<4} {:<10} {:<18} {}", "序号", "名字", "规格", "类型");
+            for d in &cfg.displays {
+                let name = format!("虚拟屏 {}", d.slot);
+                let spec = format!("{}×{} · {}Hz", d.width, d.height, d.hz);
+                println!("{:<4} {:<10} {:<18} 常驻（待启动恢复）", d.slot, name, spec);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn vdisplay_close(cfg_path: &std::path::Path, slot: u8) -> Result<()> {
+    match node::call(&format!("vdisplay-close\t{slot}")) {
+        Ok(raw) => {
+            parse_node_reply(&raw)?;
+            println!("已关闭 虚拟屏 {slot}");
+            Ok(())
+        }
+        Err(_) => {
+            let mut cfg = vdisplay::PersistentConfig::load(cfg_path);
+            let before = cfg.displays.len();
+            cfg.displays.retain(|d| d.slot != slot);
+            if cfg.displays.len() == before {
+                bail!("没有序号为 {slot} 的虚拟屏");
+            }
+            cfg.save(cfg_path)?;
+            println!("已移除已保存的 虚拟屏 {slot}");
+            Ok(())
+        }
     }
 }
 

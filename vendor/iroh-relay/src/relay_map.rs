@@ -243,6 +243,11 @@ pub struct RelayConfig {
     /// Set via [`RelayConfig::with_auth_token`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_token: Option<String>,
+    /// remote-control patch (see PATCHES.md): keep a connection to this relay
+    /// open at all times, not only while it is the home relay or carries
+    /// traffic, so other devices can reach this endpoint through it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep: bool,
 }
 
 impl RelayConfig {
@@ -252,7 +257,14 @@ impl RelayConfig {
             url,
             quic,
             auth_token: None,
+            keep: false,
         }
+    }
+
+    /// Keeps a connection to this relay open at all times (see [`RelayConfig::keep`]).
+    pub fn keep_connected(mut self) -> Self {
+        self.keep = true;
+        self
     }
 
     /// Sets an authorization token for this relay.
@@ -275,6 +287,7 @@ impl From<RelayUrl> for RelayConfig {
             url: value,
             quic: quic_config(),
             auth_token: None,
+            keep: false,
         }
     }
 }

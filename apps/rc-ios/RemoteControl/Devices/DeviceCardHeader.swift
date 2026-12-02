@@ -5,6 +5,10 @@ struct DeviceCardHeader: View {
     let status: DeviceStatus
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pulse = false
+
+    private var shouldPulse: Bool { status.isBreathing && !reduceMotion }
 
     /// Diameter of the status dot.
     private let dotSize: CGFloat = 6
@@ -57,6 +61,16 @@ struct DeviceCardHeader: View {
                 Circle()
                     .fill(status.dotStyle)
                     .frame(width: dotSize, height: dotSize)
+                    .opacity(shouldPulse && pulse ? 0.32 : 1)
+                    .animation(
+                        shouldPulse
+                            ? .easeInOut(duration: 0.95).repeatForever(autoreverses: true)
+                            : nil,
+                        value: pulse
+                    )
+                    .onAppear { pulse = shouldPulse }
+                    .onChange(of: shouldPulse) { pulse = $0 }
+                    .accessibilityHidden(true)
                 Text(status.subtitle)
                     .font(.subheadline)
                     .foregroundStyle(subtitleColor)

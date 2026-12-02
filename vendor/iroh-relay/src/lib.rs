@@ -43,6 +43,7 @@ pub mod server;
 #[cfg(test)]
 pub(crate) mod test_utils;
 pub mod tls;
+pub mod udp_relay;
 
 pub use crate::{
     key_cache::KeyCache,

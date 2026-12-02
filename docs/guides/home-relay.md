@@ -40,4 +40,4 @@ volumes:
   rc-relay:
 ```
 
-其余证书与管理命令见 [apps/rc-relay/README.md](../apps/rc-relay/README.md)。
+其余证书与管理命令见 [apps/rc-relay/README.md](../../apps/rc-relay/README.md)。

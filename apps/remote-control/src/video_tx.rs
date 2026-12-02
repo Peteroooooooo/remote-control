@@ -14,7 +14,6 @@ use std::{
 use bytes::Bytes;
 use iroh::endpoint::Connection;
 use rc_stream::{
-    budget::{Budget, Frame},
     fec::{FrameEncoder, parity_count},
     pacer,
     rate::{RateConfig, RateController},
@@ -53,26 +52,15 @@ const PROBE_QUIET: Duration = Duration::from_millis(300);
 
 pub enum Plan {
     Skip,
-    /// Encode at `bitrate` bits/s. `chosen` is the rate controller's bitrate,
-    /// `normal` the frame size the encoder's rate gives, and `shrunk` means
-    /// `bitrate` is lowered for this frame only.
-    Encode { chosen: u32, bitrate: u32, normal: usize, shrunk: bool },
+    /// Encode it. `chosen` is the rate controller's bitrate, `normal` the
+    /// frame size the encoder's rate gives.
+    Encode { chosen: u32, normal: usize },
 }
-
-/// Shrinking frames: while up to 1.25 frames are queued, ask the encoder for
-/// a smaller frame instead of skipping. Off by default (host `--shrink`):
-/// neither NVIDIA's nor Intel's Media Foundation encoder makes a single frame
-/// smaller when the bitrate is lowered for that frame only (enc-test,
-/// 2026-11-06), so the shrunk frame came out full size and only lengthened the queue.
-const SHRINKING: Budget = Budget { queue_limit: 1.5, min_share: 0.25 };
-/// Whole frames: send while at most one frame is queued, otherwise skip.
-const WHOLE_FRAMES: Budget = Budget { queue_limit: 2.0, min_share: 1.0 };
 
 #[derive(Default)]
 struct Second {
     sent: u64,
     skipped: u64,
-    shrunk: u64,
     bytes: u64,
     frame_rtt: Vec<f64>,
     host_us: Vec<f64>,
@@ -133,7 +121,7 @@ struct State {
     sec: Second,
     /// Until then the queue is explained by a frame we sent well over its
     /// budget (a key frame, the first frame after a still screen): frames
-    /// skipped or shrunk meanwhile say nothing about the link.
+    /// skipped meanwhile say nothing about the link.
     own_backlog_until: Option<Instant>,
     /// Recent frames' size over the size the rate gives them; a skipped frame
     /// is offered at that share. Frames are 35-60% of it on a desktop (phone
@@ -145,6 +133,8 @@ struct State {
     last_key_frame: Option<u32>,
     /// Last time a timed-out tail frame triggered an automatic keyframe.
     last_timeout_rekey: Option<Instant>,
+    /// Last time frames timed out, before the current check.
+    last_frame_timeout: Option<Instant>,
     /// Frame datagram bytes handed to the pacer so far, and the rate they
     /// went at lately (bits/s, over a few updates).
     wire_sent: u64,
@@ -237,6 +227,7 @@ impl VideoTx {
                 typical: 1.0,
                 last_key_frame: None,
                 last_timeout_rekey: None,
+                last_frame_timeout: None,
                 wire_sent: 0,
                 wire_seen: 0,
                 wire_bps: 0.0,
@@ -308,8 +299,8 @@ impl VideoTx {
     /// `encoder_bps`: the bitrate the encoder runs at now; frame sizes are
     /// measured against it, since an encoder that changes its rate only
     /// rarely (`Encoder::rekeys_on_rate_change`) may lag the chosen rate.
-    /// `shrink`: see `SHRINKING`.
-    pub fn plan(&self, encoder_bps: u32, shrink: bool) -> Plan {
+    /// The frame is skipped while more than one frame is queued.
+    pub fn plan(&self, encoder_bps: u32) -> Plan {
         let max_datagram = self.conn.max_datagram_size().unwrap_or(1200).min(MAX_DATAGRAM);
         let mut s = self.st.lock().unwrap();
         let chosen = s.rc.bitrate();
@@ -319,34 +310,21 @@ impl VideoTx {
         let queued = SEND_BUFFER.saturating_sub(self.conn.datagram_send_buffer_space())
             + self.pacer_bytes.load(Ordering::Relaxed);
         s.sec.queued_max = s.sec.queued_max.max(queued);
-        let link_signal = s.own_backlog_until.is_none_or(|t| Instant::now() >= t);
-        let budget = if shrink { SHRINKING } else { WHOLE_FRAMES };
-        match budget.decide(wire_normal, queued) {
-            Frame::Skip => {
-                s.sec.skipped += 1;
-                if link_signal {
-                    s.rc.on_backlog();
-                    let typical = (normal as f64 * s.typical.clamp(MIN_TYPICAL, 1.5)) as u64;
-                    s.rc.on_frame_offered(typical);
-                }
-                Plan::Skip
-            }
-            Frame::Send(n) if n < wire_normal => {
-                s.sec.shrunk += 1;
-                if link_signal {
-                    s.rc.on_backlog();
-                }
-                let bitrate = (bits * n as f64 / wire_normal as f64) as u32;
-                Plan::Encode { chosen: chosen as u32, bitrate, normal, shrunk: true }
-            }
-            Frame::Send(_) => Plan::Encode { chosen: chosen as u32, bitrate: bits as u32, normal, shrunk: false },
+        if queued <= wire_normal {
+            return Plan::Encode { chosen: chosen as u32, normal };
         }
+        s.sec.skipped += 1;
+        if s.own_backlog_until.is_none_or(|t| Instant::now() >= t) {
+            s.rc.on_backlog();
+            let typical = (normal as f64 * s.typical.clamp(MIN_TYPICAL, 1.5)) as u64;
+            s.rc.on_frame_offered(typical);
+        }
+        Plan::Skip
     }
 
     /// Hands an encoded frame (header included) to the network. `budget` is
-    /// the size the encoder was asked for (after any shrinking). Returns the
-    /// frame's number on the wire.
-    pub fn submit(&self, payload: &[u8], normal: usize, budget: usize, shrunk: bool, host_us: u32, encode_us: u32) -> u32 {
+    /// the size the encoder was asked for. Returns the frame's number on the wire.
+    pub fn submit(&self, payload: &[u8], normal: usize, budget: usize, host_us: u32, encode_us: u32) -> u32 {
         if self.paused.load(Ordering::Relaxed) {
             return 0;
         }
@@ -355,14 +333,19 @@ impl VideoTx {
             let mut s = self.st.lock().unwrap();
             let f = s.frame;
             s.frame = s.frame.wrapping_add(1);
-            s.rc.on_frame_offered(if shrunk { normal } else { payload.len() } as u64);
+            s.rc.on_frame_offered(payload.len() as u64);
             let is_key = crate::proto::FrameHeader::parse(payload).is_some_and(|(h, _)| h.key);
-            if payload.len() > 2 * budget {
-                // Time the extra bytes need at the chosen rate.
+            if payload.len() > budget + budget / 2 {
+                // Time the extra bytes need at the chosen rate, and the
+                // pacer's spread. Only frames over twice their budget counted:
+                // a LAN at 100 Mbps fell to 5-16 when frames 1.6-2.5 times
+                // their budget filled the queue and read as a full link
+                // (ROG over Wi-Fi, 2026-12-01).
                 let extra = (payload.len() - budget) as f64 * 8.0 / s.rc.bitrate().max(1.0);
-                let until = Instant::now() + Duration::from_secs_f64(extra);
+                let until = Instant::now() + Duration::from_secs_f64(extra) + PACE_MAX;
                 s.own_backlog_until = Some(s.own_backlog_until.map_or(until, |t| t.max(until)));
-            } else if !shrunk && !is_key {
+            }
+            if payload.len() <= 2 * budget && !is_key {
                 s.typical = 0.9 * s.typical + 0.1 * payload.len() as f64 / normal.max(1) as f64;
             }
             if is_key {
@@ -426,10 +409,9 @@ impl VideoTx {
             .map(|(b, budget, key)| format!("{}{}/{} KB", if *key { "key " } else { "" }, b / 1000, budget / 1000))
             .collect();
         crate::log!(
-            "tx {} sent {} skipped {} shrunk, rate {:.1} Mbps, link {}, queue max {} KB, window {} KB, BBR estimate {:.1} Mbps, lost pkts {lost}, cc events {events}{}{}",
+            "tx {} sent {} skipped, rate {:.1} Mbps, link {}, queue max {} KB, window {} KB, BBR estimate {:.1} Mbps, lost pkts {lost}, cc events {events}{}{}",
             sec.sent,
             sec.skipped,
-            sec.shrunk,
             rate / 1e6,
             link.map_or("?".to_string(), |l| format!("{:.1}", l / 1e6)),
             sec.queued_max / 1000,
@@ -448,7 +430,6 @@ impl VideoTx {
             fps: sec.sent as u16,
             kbps: (sec.bytes * 8 / 1000) as u32,
             skipped_pm: (sec.skipped * 1000 / due) as u16,
-            shrunk_pm: (sec.shrunk * 1000 / due) as u16,
             frame_rtt_p50_us: (percentile(&sec.frame_rtt, 50.0) * 1000.0) as u32,
             frame_rtt_p95_us: (percentile(&sec.frame_rtt, 95.0) * 1000.0) as u32,
             host_p50_us: percentile(&sec.host_us, 50.0) as u32,
@@ -545,7 +526,11 @@ impl VideoTx {
             let before = s.in_flight.len();
             let last_sent = (s.frame > 0).then(|| s.frame.wrapping_sub(1));
             let last_was_in_flight = last_sent.is_some_and(|f| s.in_flight.contains_key(&f));
-            s.in_flight.retain(|_, (at, _)| now.duration_since(*at) < timeout);
+            // Plus the frame's own time to leave at the current rate: a 140 KB
+            // key frame takes ~700 ms at 1.5 Mbps and is not lost at 500 ms.
+            let rate = s.rc.bitrate().max(1.0);
+            s.in_flight
+                .retain(|_, (at, b)| now.duration_since(*at) < timeout + Duration::from_secs_f64(*b as f64 * 8.0 / rate));
             let now_ms = now.saturating_duration_since(s.started_at).as_millis() as u64;
             let timed_out = before - s.in_flight.len();
             if timed_out > 0 {
@@ -556,11 +541,23 @@ impl VideoTx {
             }
             // If the very last frame sent before the screen went still lost all
             // its shards, the viewer never saw a shard or a later frame number
-            // and cannot ask for a keyframe. Recover automatically once.
+            // and cannot ask for a keyframe. Recover automatically once, but
+            // only when that frame is the one lost lately: when frames before
+            // it failed too, the path itself is gone, and a key frame then
+            // waits in our queue at the old path's rate. On a LAN cut
+            // (netshape, 2026-11-29) that was 217 KB at 75 Mbps, which the
+            // new relay path took 2.5 s to send while the viewer's own
+            // requests were refused. The viewer asks for one as soon as
+            // frames reach it again.
+            let alone = timed_out == 1 && s.last_frame_timeout.is_none_or(|t| now.duration_since(t) >= timeout);
+            if timed_out > 0 {
+                s.last_frame_timeout = Some(now);
+            }
             if last_was_in_flight
                 && let Some(f) = last_sent
                 && !s.in_flight.contains_key(&f)
                 && !self.paused.load(Ordering::Relaxed)
+                && alone
                 && s.last_key_frame != Some(f)
                 && s.last_timeout_rekey.is_none_or(|t| now.duration_since(t) >= timeout)
             {
@@ -593,12 +590,14 @@ impl VideoTx {
                 let max = self.conn.max_datagram_size().unwrap_or(1200).min(MAX_DATAGRAM);
                 let normal = (rate / 8.0 / self.fps.load(Ordering::Relaxed).max(1) as f64) as usize;
                 // Under one frame queued, a frame is never skipped behind the
-                // padding (`WHOLE_FRAMES`). The padding sent per `PROBE_STEP`
-                // is at most this, so with half a frame a probe could not go
-                // past about 0.8 times the rate at 120 fps, and a rate read
-                // low on a LAN (3.8 Mbps on one carrying 40, 2026-11-24)
-                // never climbed back.
-                let max_queue = (wire_frame_bytes(normal, fec, max, s.rc.min_parity()) * 9 / 10).max(2 * max);
+                // padding (`WHOLE_FRAMES`). At high refresh rates (120-240 fps)
+                // a single frame can be smaller than one 5 ms `PROBE_STEP` of
+                // padding, which would cap probes below `PROBE_GAIN * link`;
+                // ensure at least 1.5 probe steps fit so high-fps links can climb.
+                let min_probe_queue = (pad / 8.0 * PROBE_STEP.as_secs_f64() * 1.5) as usize;
+                let max_queue = (wire_frame_bytes(normal, fec, max, s.rc.min_parity()) * 9 / 10)
+                    .max(min_probe_queue)
+                    .max(2 * max);
                 s.probe_floor = Some((p.bps, now + PROBE_TIME + REPORT_EVERY));
                 let quiet = now + PROBE_TIME + PROBE_QUIET;
                 s.own_backlog_until = Some(s.own_backlog_until.map_or(quiet, |t| t.max(quiet)));
@@ -666,10 +665,19 @@ impl VideoTx {
                 last = Some((Instant::now(), wire_now(sent)));
             }
         }
+        // Padding that all left within one step spans microseconds and reads
+        // as Gbit/s; such probes use the whole run instead.
         let bps = match (first, last) {
-            (Some((t0, b0)), Some((t1, b1))) if t1 > t0 => (b1 - b0) as f64 * 8.0 / (t1 - t0).as_secs_f64(),
+            (Some((t0, b0)), Some((t1, b1))) if t1.duration_since(t0) >= PROBE_STEP => {
+                (b1 - b0) as f64 * 8.0 / (t1 - t0).as_secs_f64()
+            }
             _ => (wire_now(sent) - wire0) as f64 * 8.0 / start.elapsed().as_secs_f64().max(1e-3),
         };
+        // Cut short (a Wi-Fi round trip that jumped for a moment) or sent at
+        // under half the padding rate: what got through says little about the
+        // link, so it must not lower it (such probes read a 100 Mbps LAN at
+        // 5-16, ROG over Wi-Fi, 2026-12-01).
+        held |= probe_inconclusive(start.elapsed(), bps, pad_bps);
         let mut s = self.st.lock().unwrap();
         if s.probe_running != Some(id) {
             // A newer probe started meanwhile.
@@ -681,6 +689,11 @@ impl VideoTx {
             probe_answered(&mut s, r);
         }
     }
+}
+
+/// A probe that ran under half its time or sent under half its padding rate.
+fn probe_inconclusive(ran: Duration, sent_bps: f64, pad_bps: f64) -> bool {
+    ran < PROBE_TIME / 2 || sent_bps < 0.5 * pad_bps
 }
 
 /// The viewer answered the probe in `s.probe_sent` with `r`.
@@ -808,6 +821,15 @@ async fn pace(
 mod tests {
     use super::*;
     use rc_stream::rate::MIN_PARITY;
+
+    #[test]
+    fn short_or_starved_probes_do_not_lower_the_link() {
+        let ms = Duration::from_millis;
+        assert!(probe_inconclusive(ms(40), 50e6, 50e6), "cut short by a round-trip spike");
+        assert!(probe_inconclusive(ms(200), 20e6, 50e6), "padding sent at under half its rate");
+        assert!(!probe_inconclusive(ms(200), 48e6, 50e6));
+        assert!(!probe_inconclusive(ms(120), 30e6, 50e6));
+    }
 
     #[test]
     fn pace_spread_is_fast_on_lan_and_smooth_on_wifi_and_wan() {

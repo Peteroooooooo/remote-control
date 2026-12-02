@@ -11,8 +11,7 @@ import android.opengl.EGLSurface
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.os.Handler
-import android.os.Looper
-import android.os.SystemClock
+import android.os.HandlerThread
 import android.util.Log
 import android.view.Surface
 import android.view.SurfaceHolder
@@ -21,7 +20,6 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
@@ -38,7 +36,6 @@ class GlVideoSurfaceView(
     private val onDecoderSurfaceReady: (Surface) -> Unit,
     private val onDecoderSurfaceDestroyed: (Surface) -> Unit,
     ambient: Boolean = false,
-    onAmbientColors: ((top: Int, right: Int, bottom: Int, left: Int) -> Unit)? = null,
 ) : SurfaceView(context), SurfaceHolder.Callback {
 
     @Volatile private var streamWidth: Int = 1920
@@ -51,10 +48,7 @@ class GlVideoSurfaceView(
     @Volatile private var bgG: Float = 0f
     @Volatile private var bgB: Float = 0f
     @Volatile private var ambientEnabled: Boolean = ambient
-    @Volatile private var ambientColorsCallback: ((top: Int, right: Int, bottom: Int, left: Int) -> Unit)? =
-        onAmbientColors
 
-    private val mainHandler = Handler(Looper.getMainLooper())
     private var renderThread: RenderThread? = null
 
     init {
@@ -72,7 +66,6 @@ class GlVideoSurfaceView(
         outsideG: Float = 0f,
         outsideB: Float = 0f,
         ambient: Boolean = ambientEnabled,
-        onAmbientColors: ((top: Int, right: Int, bottom: Int, left: Int) -> Unit)? = ambientColorsCallback,
     ) {
         val changed = streamWidth != streamW ||
             streamHeight != streamH ||
@@ -94,7 +87,6 @@ class GlVideoSurfaceView(
         bgG = outsideG.coerceIn(0f, 1f)
         bgB = outsideB.coerceIn(0f, 1f)
         ambientEnabled = ambient
-        ambientColorsCallback = onAmbientColors
         if (changed) {
             renderThread?.requestRender()
         }
@@ -123,7 +115,6 @@ class GlVideoSurfaceView(
         val rt = renderThread
         renderThread = null
         rt?.shutdownAndJoin()
-        mainHandler.removeCallbacksAndMessages(null)
     }
 
     private inner class RenderThread(
@@ -134,7 +125,7 @@ class GlVideoSurfaceView(
 
         private val lock = Object()
         private val running = AtomicBoolean(true)
-        private var frameAvailable = false
+        private var pendingFrames = 0
         private var renderRequested = true
         private var viewportW = initW
         private var viewportH = initH
@@ -171,14 +162,7 @@ class GlVideoSurfaceView(
         private var ambientTexId = 0
         private var ambientFboW = 0
         private var ambientFboH = 0
-        private var ambientReadBuffer: ByteBuffer? = null
         private var ambientInitFailed = false
-        private var lastAmbientSampleMs = 0L
-        private var hasLastAmbientColors = false
-        private var lastTopColor = 0
-        private var lastRightColor = 0
-        private var lastBottomColor = 0
-        private var lastLeftColor = 0
 
         private val quadBuffer: FloatBuffer = ByteBuffer
             .allocateDirect(4 * 4 * 4)
@@ -225,6 +209,10 @@ class GlVideoSurfaceView(
         }
 
         override fun run() {
+            // As the decoder thread: a late wake here shows the frame late.
+            runCatching {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
+            }
             if (!initGl()) {
                 // Ensure EGL is completely detached from windowSurface BEFORE handing it to
                 // MediaCodec, otherwise native_window_api_connect fails with EINVAL (-22).
@@ -245,14 +233,21 @@ class GlVideoSurfaceView(
                 return
             }
 
+            // Deliver SurfaceTexture frame-available callbacks on a dedicated background
+            // Looper instead of Android's UI MainLooper so UI/IME/gesture work never jitters video.
+            val frameCbThread = HandlerThread(
+                "rc-gl-frame-cb",
+                android.os.Process.THREAD_PRIORITY_DISPLAY,
+            ).apply { start() }
+            val frameCbHandler = Handler(frameCbThread.looper)
             val st = SurfaceTexture(oesTexId)
-            st.setOnFrameAvailableListener {
+            st.setOnFrameAvailableListener({
                 synchronized(lock) {
-                    frameAvailable = true
+                    pendingFrames += 1
                     renderRequested = true
                     lock.notifyAll()
                 }
-            }
+            }, frameCbHandler)
             val decSurf = Surface(st)
             surfaceTexture = st
             decoderSurface = decSurf
@@ -263,12 +258,12 @@ class GlVideoSurfaceView(
             var latchedH = 0
 
             while (running.get()) {
-                var doUpdateTex = false
+                var drainCount = 0
                 var vw = 0
                 var vh = 0
                 var keepGoing = true
                 synchronized(lock) {
-                    while (running.get() && !renderRequested && !frameAvailable) {
+                    while (running.get() && !renderRequested && pendingFrames == 0) {
                         try {
                             lock.wait()
                         } catch (_: InterruptedException) {
@@ -279,8 +274,8 @@ class GlVideoSurfaceView(
                     if (!running.get() || !keepGoing) {
                         keepGoing = false
                     } else {
-                        doUpdateTex = frameAvailable
-                        frameAvailable = false
+                        drainCount = pendingFrames
+                        pendingFrames = 0
                         renderRequested = false
                         vw = viewportW
                         vh = viewportH
@@ -288,9 +283,12 @@ class GlVideoSurfaceView(
                 }
                 if (!keepGoing) break
 
-                if (doUpdateTex) {
+                if (drainCount > 0) {
                     try {
-                        st.updateTexImage()
+                        // One latch per queued frame: the last one is the newest picture.
+                        repeat(drainCount) {
+                            st.updateTexImage()
+                        }
                         st.getTransformMatrix(stMatrix)
                         val packed = DecodedFrameSizeLedger.lookupPacked(st.timestamp)
                         if (packed != 0L) {
@@ -312,6 +310,7 @@ class GlVideoSurfaceView(
 
             onDecoderSurfaceDestroyed(decSurf)
             releaseGl()
+            frameCbThread.quitSafely()
         }
 
         private fun drawFrame(
@@ -381,9 +380,6 @@ class GlVideoSurfaceView(
                     coverScaleX = viewAspect / streamAspect
                     coverScaleY = 1f
                 }
-            } else {
-                hasLastAmbientColors = false
-                lastAmbientSampleMs = 0L
             }
 
             GLES20.glViewport(0, 0, vw, vh)
@@ -514,7 +510,6 @@ class GlVideoSurfaceView(
                 }
                 ambientFboW = targetW
                 ambientFboH = targetH
-                ambientReadBuffer = ByteBuffer.allocateDirect(targetW * targetH * 4).order(ByteOrder.nativeOrder())
             }
             return true
         }
@@ -546,96 +541,8 @@ class GlVideoSurfaceView(
             GLES20.glDisableVertexAttribArray(ambATexLoc)
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
 
-            maybeSampleAmbientEdges(targetW, targetH)
-
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
             return true
-        }
-
-        private fun maybeSampleAmbientEdges(w: Int, h: Int) {
-            if (ambientColorsCallback == null) {
-                hasLastAmbientColors = false
-                return
-            }
-            val now = SystemClock.uptimeMillis()
-            if (hasLastAmbientColors && now - lastAmbientSampleMs < AMBIENT_SAMPLE_INTERVAL_MS) {
-                return
-            }
-            val buf = ambientReadBuffer ?: return
-            buf.position(0)
-            GLES20.glReadPixels(0, 0, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
-            lastAmbientSampleMs = now
-
-            val bandY = AMBIENT_EDGE_BAND.coerceAtMost(h)
-            val bandX = AMBIENT_EDGE_BAND.coerceAtMost(w)
-
-            // FBO is OpenGL bottom-left origin: y = 0 is video bottom, y = h - 1 is video top.
-            val topColor = averageRegionColor(buf, w, 0, w, h - bandY, h)
-            val bottomColor = averageRegionColor(buf, w, 0, w, 0, bandY)
-            val leftColor = averageRegionColor(buf, w, 0, bandX, 0, h)
-            val rightColor = averageRegionColor(buf, w, w - bandX, w, 0, h)
-
-            val changed = !hasLastAmbientColors ||
-                colorChangedNoticeably(topColor, lastTopColor) ||
-                colorChangedNoticeably(rightColor, lastRightColor) ||
-                colorChangedNoticeably(bottomColor, lastBottomColor) ||
-                colorChangedNoticeably(leftColor, lastLeftColor)
-            if (!changed) return
-
-            lastTopColor = topColor
-            lastRightColor = rightColor
-            lastBottomColor = bottomColor
-            lastLeftColor = leftColor
-            hasLastAmbientColors = true
-
-            mainHandler.post {
-                ambientColorsCallback?.invoke(topColor, rightColor, bottomColor, leftColor)
-            }
-        }
-
-        private fun averageRegionColor(
-            buf: ByteBuffer,
-            strideW: Int,
-            x0: Int,
-            x1: Int,
-            y0: Int,
-            y1: Int,
-        ): Int {
-            var sumR = 0L
-            var sumG = 0L
-            var sumB = 0L
-            var count = 0
-            for (y in y0 until y1) {
-                var off = (y * strideW + x0) * 4
-                for (x in x0 until x1) {
-                    sumR += (buf.get(off).toInt() and 0xFF)
-                    sumG += (buf.get(off + 1).toInt() and 0xFF)
-                    sumB += (buf.get(off + 2).toInt() and 0xFF)
-                    off += 4
-                    count++
-                }
-            }
-            if (count == 0) return 0xFF000000.toInt()
-            val inv = 1f / (count * 255f)
-            return boostSaturationToArgb(sumR * inv, sumG * inv, sumB * inv)
-        }
-
-        private fun boostSaturationToArgb(rIn: Float, gIn: Float, bIn: Float): Int {
-            val luma = 0.2126f * rIn + 0.7152f * gIn + 0.0722f * bIn
-            val r = (luma + (rIn - luma) * AMBIENT_SATURATION).coerceIn(0f, 1f)
-            val g = (luma + (gIn - luma) * AMBIENT_SATURATION).coerceIn(0f, 1f)
-            val b = (luma + (bIn - luma) * AMBIENT_SATURATION).coerceIn(0f, 1f)
-            val ri = (r * 255f + 0.5f).toInt().coerceIn(0, 255)
-            val gi = (g * 255f + 0.5f).toInt().coerceIn(0, 255)
-            val bi = (b * 255f + 0.5f).toInt().coerceIn(0, 255)
-            return (0xFF shl 24) or (ri shl 16) or (gi shl 8) or bi
-        }
-
-        private fun colorChangedNoticeably(a: Int, b: Int): Boolean {
-            val dr = abs(((a ushr 16) and 0xFF) - ((b ushr 16) and 0xFF))
-            val dg = abs(((a ushr 8) and 0xFF) - ((b ushr 8) and 0xFF))
-            val db = abs((a and 0xFF) - (b and 0xFF))
-            return dr >= 6 || dg >= 6 || db >= 6 || (dr + dg + db) >= 12
         }
 
         private fun releaseAmbientGl() {
@@ -653,10 +560,7 @@ class GlVideoSurfaceView(
             }
             ambientFboW = 0
             ambientFboH = 0
-            ambientReadBuffer = null
             ambientInitFailed = false
-            hasLastAmbientColors = false
-            lastAmbientSampleMs = 0L
         }
 
         private fun initGl(): Boolean {
@@ -772,9 +676,6 @@ class GlVideoSurfaceView(
     companion object {
         private const val TAG = "GlVideoSurfaceView"
         private const val AMBIENT_LONG_EDGE = 32
-        private const val AMBIENT_EDGE_BAND = 3
-        private const val AMBIENT_SAMPLE_INTERVAL_MS = 300L
-        private const val AMBIENT_SATURATION = 1.4f
 
         private const val AMBIENT_VERTEX_SHADER = """
             precision mediump float;
@@ -926,10 +827,62 @@ class GlVideoSurfaceView(
                 return 0.0;
             }
 
+            // Merges two adjacent same-sign taps into one exact hardware bilinear fetch.
+            void mergePair(float wa, float sa, float wb, float sb, out float w, out float s) {
+                w = wa + wb;
+                s = (abs(w) > 1e-6) ? (wa * sa + wb * sb) / w : sa;
+            }
+
+            // Compacts a 6-tap widened Catmull-Rom 1D kernel (k in [1.03, 1.5]) into
+            // 3 or 4 exact hardware-bilinear taps with zero quality loss. Since
+            // (1 + frac) + (2 - frac) = 3.0 >= 2*k, w[1] and w[4] are never both positive,
+            // so at least 2 (and in the common center case all 3) adjacent pairs share sign.
+            void compactAxis6(
+                float p,
+                float c0,
+                float k,
+                float invSize,
+                float texSize,
+                float lo,
+                float hi,
+                out float ow0, out float os0,
+                out float ow1, out float os1,
+                out float ow2, out float os2,
+                out float ow3, out float os3
+            ) {
+                float w0 = catmullRom((c0 + 0.5 - p) / k);
+                float w1 = catmullRom((c0 + 1.5 - p) / k);
+                float w2 = catmullRom((c0 + 2.5 - p) / k);
+                float w3 = catmullRom((c0 + 3.5 - p) / k);
+                float w4 = catmullRom((c0 + 4.5 - p) / k);
+                float w5 = catmullRom((c0 + 5.5 - p) / k);
+                float s0 = clamp((c0 + 0.5) * invSize, lo, hi) * texSize - c0;
+                float s1 = clamp((c0 + 1.5) * invSize, lo, hi) * texSize - c0;
+                float s2 = clamp((c0 + 2.5) * invSize, lo, hi) * texSize - c0;
+                float s3 = clamp((c0 + 3.5) * invSize, lo, hi) * texSize - c0;
+                float s4 = clamp((c0 + 4.5) * invSize, lo, hi) * texSize - c0;
+                float s5 = clamp((c0 + 5.5) * invSize, lo, hi) * texSize - c0;
+                if (w1 > 0.0) {
+                    ow0 = w0; os0 = s0;
+                    mergePair(w1, s1, w2, s2, ow1, os1);
+                    ow2 = w3; os2 = s3;
+                    mergePair(w4, s4, w5, s5, ow3, os3);
+                } else if (w4 > 0.0) {
+                    mergePair(w0, s0, w1, s1, ow0, os0);
+                    ow1 = w2; os1 = s2;
+                    mergePair(w3, s3, w4, s4, ow2, os2);
+                    ow3 = w5; os3 = s5;
+                } else {
+                    mergePair(w0, s0, w1, s1, ow0, os0);
+                    mergePair(w2, s2, w3, s3, ow1, os1);
+                    mergePair(w4, s4, w5, s5, ow2, os2);
+                    ow3 = 0.0; os3 = 0.0;
+                }
+            }
+
             // Mild shrink (e.g. 2560x1440 on a 1920x1080 view, 1.33 texels per px): Catmull-Rom
-            // with its kernel widened by the shrink factor, i.e. a proper bicubic downscale.
-            // Every stroke keeps the same weight wherever it lands on the screen grid, so thin
-            // text stops alternating between crisp and doubled. Supports up to 1.5 texels/px.
+            // with its kernel widened by the shrink factor, compacted via hardware bilinear tap
+            // merging from 36 OES fetches down to 9-16 mathematically identical fetches.
             vec3 sampleScaledCatmullRom(vec2 stNorm) {
                 float k = uTexelsPerPx;
                 vec2 p = stNorm * uTexSize;
@@ -942,23 +895,28 @@ class GlVideoSurfaceView(
                 vec2 dv = (uStMatrix * vec4(0.0, invSize.y, 0.0, 0.0)).xy;
                 vec2 lo = halfTexel;
                 vec2 hi = vec2(1.0) - halfTexel;
-                float wx[6];
-                float sx[6];
-                for (int i = 0; i < 6; i++) {
-                    float tx = c0.x + float(i) + 0.5;
-                    wx[i] = catmullRom((tx - p.x) / k);
-                    // Taps past the video edge reuse the edge texel (clamp in st space).
-                    sx[i] = clamp(tx * invSize.x, lo.x, hi.x) * uTexSize.x - c0.x;
-                }
+                float wx[4];
+                float sx[4];
+                float wy[4];
+                float sy[4];
+                compactAxis6(
+                    p.x, c0.x, k, invSize.x, uTexSize.x, lo.x, hi.x,
+                    wx[0], sx[0], wx[1], sx[1], wx[2], sx[2], wx[3], sx[3]
+                );
+                compactAxis6(
+                    p.y, c0.y, k, invSize.y, uTexSize.y, lo.y, hi.y,
+                    wy[0], sy[0], wy[1], sy[1], wy[2], sy[2], wy[3], sy[3]
+                );
                 vec3 acc = vec3(0.0);
                 float ws = 0.0;
-                for (int j = 0; j < 6; j++) {
-                    float ty = c0.y + float(j) + 0.5;
-                    float wy = catmullRom((ty - p.y) / k);
-                    float sy = clamp(ty * invSize.y, lo.y, hi.y) * uTexSize.y - c0.y;
-                    vec2 rowUv = uv0 + dv * sy;
-                    for (int i = 0; i < 6; i++) {
-                        float w = wx[i] * wy;
+                for (int j = 0; j < 4; j++) {
+                    float wj = wy[j];
+                    if (abs(wj) < 1e-5) continue;
+                    vec2 rowUv = uv0 + dv * sy[j];
+                    for (int i = 0; i < 4; i++) {
+                        float wi = wx[i];
+                        if (abs(wi) < 1e-5) continue;
+                        float w = wi * wj;
                         acc += w * texture2D(uTex, rowUv + du * sx[i]).rgb;
                         ws += w;
                     }

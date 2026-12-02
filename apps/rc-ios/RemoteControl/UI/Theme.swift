@@ -40,7 +40,7 @@ enum Theme {
         /// Solid surface of a device card.
         static let surface = Color("Surface")
         /// Fill for keys and fields placed on a glass or material panel.
-        static let onGlassFill = Color.white.opacity(0.14)
+        static let onGlassFill = Color.primary.opacity(0.14)
         /// Fill for an armed modifier key or the active scroll-wheel direction.
         static let onGlassActive = Color.accentColor.opacity(0.55)
     }

@@ -4,13 +4,14 @@
 name: RemoteControl
 options:
   bundleIdPrefix: com.rc
+  developmentLanguage: zh-Hans
   deploymentTarget:
     iOS: "16.0"
   createIntermediateGroups: true
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.2.0"
+    MARKETING_VERSION: "0.5.1"
     CURRENT_PROJECT_VERSION: "1"
     ENABLE_USER_SCRIPT_SANDBOXING: YES
 targets:
@@ -23,6 +24,9 @@ targets:
       path: RemoteControl/Info.plist
       properties:
         CFBundleDisplayName: Remote Control
+        CFBundleDevelopmentRegion: zh-Hans
+        CFBundleLocalizations:
+          - zh-Hans
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSRequiresIPhoneOS: true
@@ -30,7 +34,6 @@ targets:
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UIApplicationSupportsIndirectInputEvents: true
-        UIRequiresFullScreen: true
         UIStatusBarHidden: false
         UIViewControllerBasedStatusBarAppearance: true
         NSLocalNetworkUsageDescription: 用于发现并连接同一局域网里运行 Remote Control 的电脑。
@@ -72,11 +75,19 @@ targets:
     sources:
       - path: RemoteControlTests
       - path: RemoteControl/Logic
+      - path: RemoteControl/Session/KeyBarTopRowLayout.swift
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
         PRODUCT_BUNDLE_IDENTIFIER: com.rc.ios.tests
 schemes:
+  RemoteControlLogicTests:
+    build:
+      targets:
+        RemoteControlTests: [test]
+    test:
+      targets:
+        - RemoteControlTests
   RemoteControl:
     build:
       targets:

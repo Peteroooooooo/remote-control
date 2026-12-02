@@ -298,6 +298,7 @@ impl ClientBuilder {
             .as_ref()
             .local_addr()
             .map_err(|_| e!(ConnectError::NoLocalAddr))?;
+        let direct_peer_addr = stream.as_ref().direct_peer_addr();
 
         let mut builder = tokio_websockets::ClientBuilder::new()
             .uri(dial_url.as_str())
@@ -354,6 +355,14 @@ impl ClientBuilder {
                 })
             })?;
 
+        let udp_relay = direct_peer_addr.and_then(|peer| {
+            response
+                .headers()
+                .get(crate::udp_relay::UDP_RELAY_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| crate::udp_relay::parse_header_value(s, peer.ip()))
+        });
+
         let conn = Conn::new(
             conn,
             self.key_cache.clone(),
@@ -367,6 +376,7 @@ impl ClientBuilder {
         Ok(Client {
             conn,
             local_addr: Some(local_addr),
+            udp_relay,
         })
     }
 
@@ -439,6 +449,7 @@ impl ClientBuilder {
         Ok(Client {
             conn,
             local_addr: None,
+            udp_relay: None,
         })
     }
 }
@@ -448,9 +459,27 @@ impl ClientBuilder {
 pub struct Client {
     conn: Conn,
     local_addr: Option<SocketAddr>,
+    udp_relay: Option<crate::udp_relay::UdpRelayInfo>,
 }
 
 impl Client {
+    /// Returns the server-advertised UDP relay data channel details, if supported.
+    pub fn udp_relay(&self) -> Option<crate::udp_relay::UdpRelayInfo> {
+        self.udp_relay
+    }
+
+    /// Sends and flushes a single relay message over the WebSocket stream.
+    pub async fn send_msg(&mut self, msg: ClientToRelayMsg) -> Result<(), SendError> {
+        use n0_future::SinkExt;
+        self.send(msg).await
+    }
+
+    /// Receives the next relay message from the WebSocket stream.
+    pub async fn recv_msg(&mut self) -> Option<Result<RelayToClientMsg, RecvError>> {
+        use n0_future::StreamExt;
+        self.next().await
+    }
+
     /// Splits the client into a sink and a stream.
     pub fn split(self) -> (ClientStream, ClientSink) {
         let (sink, stream) = split(self.conn);

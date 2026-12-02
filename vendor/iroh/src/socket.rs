@@ -128,6 +128,66 @@ pub(crate) const PATH_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 /// as long as the connection itself.
 pub(crate) const RELAY_PATH_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// remote-control patch (see PATCHES.md): how long [`EndpointInner::close`] waits for
+/// connections to drain before stopping the relay actors and the runtime anyway.
+const DRAIN_LIMIT: Duration = Duration::from_secs(1);
+
+/// remote-control patch (see PATCHES.md): ALPNs whose connections get fast direct-path
+/// failover, see [`crate::endpoint::set_fast_failover_alpns`].
+static FAST_FAILOVER_ALPNS: std::sync::RwLock<Vec<Vec<u8>>> = std::sync::RwLock::new(Vec::new());
+
+pub(crate) fn set_fast_failover_alpns(alpns: Vec<Vec<u8>>) {
+    *FAST_FAILOVER_ALPNS.write().unwrap_or_else(|e| e.into_inner()) = alpns;
+}
+
+/// remote-control patch: how many fast-failover connections (sessions) are open in this
+/// process. While none is, the relay UDP data channel keeps no 1 s keepalive
+/// (`relay::actor::UdpFastPath`).
+static FAST_CONNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Notified when [`FAST_CONNS`] goes from 0 to 1 or back; receivers re-read the count.
+static FAST_CONNS_CHANGED: std::sync::LazyLock<tokio::sync::watch::Sender<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(()).0);
+
+pub(crate) fn subscribe_fast_conns() -> tokio::sync::watch::Receiver<()> {
+    FAST_CONNS_CHANGED.subscribe()
+}
+
+/// Counts one open fast-failover connection in [`FAST_CONNS`] while it lives.
+#[derive(Debug)]
+pub(crate) struct FastConnGuard(());
+
+impl FastConnGuard {
+    pub(crate) fn new() -> Self {
+        if FAST_CONNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            FAST_CONNS_CHANGED.send_replace(());
+        }
+        Self(())
+    }
+}
+
+impl Drop for FastConnGuard {
+    fn drop(&mut self) {
+        if FAST_CONNS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            FAST_CONNS_CHANGED.send_replace(());
+        }
+    }
+}
+
+/// Whether any fast-failover connection is open in this process.
+pub(crate) fn fast_conns_open() -> bool {
+    FAST_CONNS.load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+
+/// Whether a connection negotiated with `alpn` gets fast direct-path failover.
+pub(crate) fn is_fast_failover_alpn(alpn: Option<&[u8]>) -> bool {
+    let Some(alpn) = alpn else { return false };
+    FAST_FAILOVER_ALPNS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|a| a == alpn)
+}
+
 /// Maximum number of concurrent QUIC multipath paths per connection.
 ///
 /// We expect 1 relay path, and then leave space for ~3 IP and custom transport paths.
@@ -222,9 +282,13 @@ impl Drop for EndpointInner {
         if self.sock.is_closed() {
             return;
         }
-        tracing::error!(
-            "Endpoint dropped without calling `Endpoint::close`. Aborting ungracefully."
-        );
+        if self.sock.is_closing() {
+            tracing::debug!("Endpoint dropped while its close was unfinished. Aborting.");
+        } else {
+            tracing::error!(
+                "Endpoint dropped without calling `Endpoint::close`. Aborting ungracefully."
+            );
+        }
         self.abort();
     }
 }
@@ -1159,8 +1223,17 @@ impl EndpointInner {
         // connection close codes, and close the endpoint properly.
         // If this call is skipped, then connections that protocols close just shortly before the
         // call to `Endpoint::close` will in most cases cause connection time-outs on remote ends.
+        // rc patch: bound the drain. Half-open dials and peers that vanished can only time
+        // out (3 × PTO, seconds on bad paths), and until the drain ends the relay actors
+        // keep this endpoint registered at its relays. The close frames have been queued
+        // and sent by now; one second is plenty for peers that can still answer.
         trace!("wait_all_draining start");
-        self.noq_endpoint().wait_all_draining().await;
+        if time::timeout(DRAIN_LIMIT, self.noq_endpoint().wait_all_draining())
+            .await
+            .is_err()
+        {
+            debug!("wait_all_draining hit {DRAIN_LIMIT:?}, stopping anyway");
+        }
         trace!("wait_all_draining done");
 
         // Start cancellation of all actors.
@@ -1210,7 +1283,10 @@ impl EndpointInner {
     /// `iroh::Endpoint` is dropped without first calling `Endpoint::close`.
     #[instrument(skip_all, parent = self.sock.span.clone())]
     pub(crate) fn abort(&self) {
-        if self.sock.is_closed() || self.sock.is_closing() {
+        // rc patch: only a finished close makes this a no-op. A close that was started and
+        // then cut off (its future dropped by a timeout) leaves the socket "closing" with
+        // relay actors and the runtime still alive; tear those down here.
+        if self.sock.is_closed() {
             return;
         }
         trace!("socket aborting...");
@@ -1290,6 +1366,14 @@ impl EndpointInner {
             .send(ActorMessage::NetworkChange)
             .await
             .ok();
+    }
+
+    /// remote-control patch: checks every relay connection now and lets relays
+    /// that are waiting out a reconnect backoff retry at once, without a
+    /// change of local interfaces (e.g. an Android app back in the foreground
+    /// after the OS blocked its network in the background).
+    pub(crate) async fn check_relays(&self) {
+        self.actor_sender.send(ActorMessage::CheckRelays).await.ok();
     }
 
     #[cfg(all(test, with_crypto_provider))]
@@ -1391,6 +1475,8 @@ enum ActorMessage {
     ),
     /// Re-evaluate direct addresses, e.g. after configured external addresses changed.
     DirectAddrRefresh,
+    /// Check all relay connections now (see [`Socket::check_relays`]).
+    CheckRelays,
     #[cfg(all(test, with_crypto_provider))]
     ForceNetworkChange(bool),
 }
@@ -1806,6 +1892,11 @@ impl Actor {
                     let (report, _reason) = self.sock.net_report.get();
                     self.update_direct_addresses(report.as_ref());
                 }
+            }
+            ActorMessage::CheckRelays => {
+                self.transports_network_change.check_relay_connection();
+                #[cfg(not(wasm_browser))]
+                self.sock.dns_resolver.reset();
             }
             #[cfg(all(test, with_crypto_provider))]
             ActorMessage::ForceNetworkChange(is_major) => {

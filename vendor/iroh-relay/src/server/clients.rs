@@ -1,7 +1,10 @@
 //! The "Server" side of the client. Uses the `ClientConnManager`.
 // Based on tailscale/derp/derp_server.go
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::HashSet,
+    sync::{Arc, OnceLock},
+};
 
 use dashmap::DashMap;
 use iroh_base::EndpointId;
@@ -19,6 +22,7 @@ use crate::{
         streams::BytesStreamSink,
     },
     server::{client::SendError, metrics::Metrics},
+    udp_relay::hub::UdpRelayHub,
 };
 
 /// Registry of connected relay clients.
@@ -34,6 +38,8 @@ struct Inner {
     clients: DashMap<EndpointId, ClientState>,
     /// Map of which client has sent where
     sent_to: DashMap<EndpointId, HashSet<EndpointId>>,
+    /// Optional UDP forwarding hub shared with the HTTP relay server.
+    udp_hub: OnceLock<UdpRelayHub>,
 }
 
 #[derive(Debug)]
@@ -82,6 +88,9 @@ impl Clients {
             dashmap::Entry::Occupied(mut entry) => {
                 let state = entry.get_mut();
                 let old_client = std::mem::replace(&mut state.active, client);
+                if let Some(hub) = self.0.udp_hub.get() {
+                    hub.deactivate_endpoint(endpoint_id, old_client.connection_id());
+                }
                 debug!(
                     remote_endpoint = %endpoint_id.fmt_short(),
                     "multiple connections found, deactivating old connection",
@@ -109,6 +118,9 @@ impl Clients {
     pub(super) fn unregister(&self, guard: OnDisconnectGuard, metrics: &Metrics) {
         let endpoint_id = guard.endpoint_id;
         let connection_id = guard.connection_id;
+        if let Some(hub) = self.0.udp_hub.get() {
+            hub.unregister_session(endpoint_id, connection_id);
+        }
         trace!(
             endpoint_id = %endpoint_id.fmt_short(),
             %connection_id, "unregistering client"
@@ -196,8 +208,73 @@ impl Clients {
         true
     }
 
+    /// Attaches a UDP forwarding hub to this client registry.
+    pub(crate) fn set_udp_hub(&self, hub: UdpRelayHub) {
+        let _ = self.0.udp_hub.set(hub);
+    }
+
+    /// Returns the attached UDP forwarding hub, if enabled.
+    pub(crate) fn udp_hub(&self) -> Option<&UdpRelayHub> {
+        self.0.udp_hub.get()
+    }
+
+    /// Returns `true` if `endpoint_id` currently has an active connection.
+    pub(crate) fn is_connected(&self, endpoint_id: &EndpointId) -> bool {
+        self.0.clients.contains_key(endpoint_id)
+    }
+
+    /// Returns `true` if `connection_id` is currently the active connection for `endpoint_id`.
+    pub(crate) fn is_active_connection(
+        &self,
+        endpoint_id: EndpointId,
+        connection_id: ConnectionId,
+    ) -> bool {
+        self.0
+            .clients
+            .get(&endpoint_id)
+            .is_some_and(|s| s.active.connection_id() == connection_id)
+    }
+
+    /// Records that `src` has forwarded data to `dst` (for `EndpointGone` notifications).
+    pub(crate) fn record_sent_to(&self, src: EndpointId, dst: EndpointId) {
+        if self
+            .0
+            .sent_to
+            .get(&src)
+            .is_some_and(|peers| peers.contains(&dst))
+        {
+            return;
+        }
+        self.0.sent_to.entry(src).or_default().insert(dst);
+    }
+
     /// Attempt to send a packet to client with [`EndpointId`] `dst`.
+    ///
+    /// Prefers the destination's active UDP channel when available, falling back to its
+    /// authenticated TCP WebSocket queue.
     pub(super) fn send_packet(
+        &self,
+        dst: EndpointId,
+        data: Datagrams,
+        src: EndpointId,
+        metrics: &Metrics,
+    ) -> Result<(), ForwardPacketError> {
+        if let Some(hub) = self.0.udp_hub.get()
+            && self.is_connected(&dst)
+            && hub.try_send_datagrams(dst, src, &data)
+        {
+            self.record_sent_to(src, dst);
+            metrics.send_packets_sent.inc();
+            if let Ok(len) = data.contents.len().try_into() {
+                metrics.bytes_sent.inc_by(len);
+            }
+            return Ok(());
+        }
+        self.send_packet_tcp(dst, data, src, metrics)
+    }
+
+    /// Sends a packet to `dst` via its TCP WebSocket queue.
+    pub(crate) fn send_packet_tcp(
         &self,
         dst: EndpointId,
         data: Datagrams,
@@ -211,8 +288,7 @@ impl Clients {
         };
         match client.active.try_send_packet(src, data) {
             Ok(_) => {
-                // Record sent_to relationship
-                self.0.sent_to.entry(src).or_default().insert(dst);
+                self.record_sent_to(src, dst);
                 Ok(())
             }
             Err(TrySendError::Full(_)) => {

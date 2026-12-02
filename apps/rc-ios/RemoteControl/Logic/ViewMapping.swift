@@ -57,6 +57,22 @@ enum ViewMapping {
         return CGPoint(x: min(max(pan.x, -maxX), maxX), y: min(max(pan.y, -maxY), maxY))
     }
 
+    /// Keeps the stream point under the previous pinch centroid under the new centroid,
+    /// unless it would move the picture past a viewport edge.
+    static func pinchPan(
+        currentPan: CGPoint, scale: CGFloat, newScale: CGFloat, centroid: CGPoint,
+        prevCentroid: CGPoint?, container: CGSize, stream: CGSize
+    ) -> CGPoint {
+        let old = prevCentroid ?? centroid
+        let center = CGPoint(x: container.width * 0.5, y: container.height * 0.5)
+        let factor = scale > 0 ? newScale / scale : 1
+        let raw = CGPoint(
+            x: (centroid.x - center.x) + (currentPan.x - (old.x - center.x)) * factor,
+            y: (centroid.y - center.y) + (currentPan.y - (old.y - center.y)) * factor
+        )
+        return clampPan(raw, scale: newScale, container: container, stream: stream)
+    }
+
     /// View points per host desktop pixel, so the cursor image is drawn as large as on the PC.
     /// Uses the monitor width when its aspect matches the stream, else the stream width.
     static func hostToScreenScale(container: CGSize, stream: CGSize, monitor: CGSize?, zoom: CGFloat) -> CGFloat {
@@ -71,7 +87,36 @@ enum ViewMapping {
         return max(base.width * zoom / desktopW, 0.01)
     }
 
+    /// Zoom and pan that frame one window, as Android's computeWindowAutoFocus: the window
+    /// (`window` = its bounds on the monitor as fractions 0…1) fills the view with a 2 % margin,
+    /// at most `maxZoom`, centred as far as the picture edges allow. `stream` is the monitor's
+    /// pixel size (or the picture size). nil when the window is too small to have bounds.
+    static func windowAutoFocus(
+        window: CGRect,
+        container: CGSize,
+        stream: CGSize,
+        maxZoom: CGFloat = 6
+    ) -> WindowFocus? {
+        guard window.width > 0.02, window.height > 0.02,
+              let base = fittedSize(container: container, stream: stream),
+              base.width > 0, base.height > 0 else { return nil }
+        let fitX = container.width / (window.width * base.width)
+        let fitY = container.height / (window.height * base.height)
+        let scale = min(max(min(fitX, fitY) * 0.98, 1), maxZoom)
+        let cx = clamp01(window.minX + window.width * 0.5)
+        let cy = clamp01(window.minY + window.height * 0.5)
+        let raw = CGPoint(x: (0.5 - cx) * base.width * scale, y: (0.5 - cy) * base.height * scale)
+        let pan = clampPan(raw, scale: scale, container: container, stream: stream)
+        return WindowFocus(scale: scale, pan: pan)
+    }
+
     static func clamp01(_ v: CGFloat) -> CGFloat { min(max(v, 0), 1) }
+}
+
+/// Local zoom and pan for `ViewMapping.windowAutoFocus`.
+struct WindowFocus: Equatable {
+    var scale: CGFloat
+    var pan: CGPoint
 }
 
 /// Pointer acceleration for trackpad mode (same curve as Android): slow moves are precise

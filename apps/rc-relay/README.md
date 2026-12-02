@@ -27,7 +27,7 @@ volumes:
   rc-relay:
 ```
 
-1. 放行 `7843/TCP`（中转与控制）和 `7842/UDP`（辅助打洞）。
+1. 放行 `7843/TCP` + `7843/UDP`（中转与控制，UDP 数据通道加速，不通自动回退 TCP）和 `7842/UDP`（辅助打洞）。
 2. 从 `docker logs rc-relay` 或 `docker exec -it rc-relay ui` 复制中转码，粘贴到客户端 **「设置 → 自建中转」**。
 
 持久化数据（中转码、成员列表、自签证书）保存在 `/var/lib/rc-relay`。
@@ -38,7 +38,7 @@ volumes:
 
 - **默认（固定公网 IPv4 / IPv6）**：零配置。自动探测公网 IP 并生成自签证书，地址与证书指纹编码在中转码中（服务器 IP 变更后需重新贴码）。
 - **动态 IP / 绑定域名**：添加环境变量 `RC_RELAY_PUBLIC: "relay.example.com"`（若使用 Cloudflare DNS，需设为仅 DNS 灰云）。
-- **非 `host` 网络模式**：映射 `7843:7843/tcp` 与 `7842:7842/udp`，并通过 `RC_RELAY_PUBLIC` 指定公网 IP 或域名。
+- **非 `host` 网络模式**：映射 `7843:7843/tcp`、`7843:7843/udp` 与 `7842:7842/udp`，并通过 `RC_RELAY_PUBLIC` 指定公网 IP 或域名。
 - **自定义 TLS 证书**：创建 `/etc/rc-relay/config.toml`（参考 [deploy/config.example.toml](deploy/config.example.toml)）并挂载证书目录（容器默认以 `uid 10001` 运行，需具备私钥读取权限）：
 
   ```toml

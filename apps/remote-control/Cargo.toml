@@ -11,7 +11,8 @@ clap = { version = "4.6.7", features = ["derive"] }
 # The lobby: egui + winit + our own D3D11 renderer (`DXGI_SWAP_EFFECT_SEQUENTIAL`)
 # so DWM synchronizes window resize frames atomically with zero stretch/gap; 0.36+ needs Rust 1.95.
 egui = { version = "0.35", default-features = false, features = [] }
-egui-winit = { version = "0.35", default-features = false, features = ["clipboard", "links", "accesskit"] }
+egui-winit = { version = "0.35", default-features = false, features = ["clipboard", "links"] }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 getrandom = "0.4"
 # unstable-custom-transports: only for `path_selector` (see `net::Prefer`).
 # unstable-net-report: only for `doctor` network diagnostics (`Endpoint::net_report`).
@@ -26,6 +27,8 @@ png = "0.17"
 # The lobby window's HWND, to colour its frame; the version eframe uses.
 raw-window-handle = "0.6"
 rc-ident = { path = "../../crates/rc-ident" }
+# The path selector shared with Android.
+rc-proto = { path = "../../crates/rc-proto" }
 # Claiming the own relay and asking it for a code for another computer.
 rc-relay = { path = "../rc-relay", default-features = false }
 rc-stream = { path = "../../crates/rc-stream" }
@@ -35,7 +38,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "ansi"] }
 windows-service = "0.8"
 # `#[implement]` (the clipboard's file data object) names this crate.
 windows-core = "0.62"
@@ -70,6 +73,7 @@ features = [
     "Win32_Networking_NetworkListManager",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_Storage_Xps",
     "Win32_System_Com",

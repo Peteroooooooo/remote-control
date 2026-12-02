@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicI32, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -153,10 +153,6 @@ struct Shared {
     hint: std::sync::atomic::AtomicU8,
     /// When the host said Ctrl+Alt+Del did not go through.
     no_sas: Mutex<Option<Instant>>,
-    /// Currently streamed host monitor index (-1 if unknown).
-    current_monitor: AtomicI32,
-    /// Monitor index to restore after a handoff reconnect (-1 if none pending).
-    restore_monitor: AtomicI32,
 }
 
 /// How long "Ctrl+Alt+Del did not go through" stays up.
@@ -280,14 +276,23 @@ impl Link {
                 via.extend(net::public_relays());
             }
         }
-        let relays = net::Relays { own: a.relay.clone(), public: !a.no_public, theirs: a.via.clone(), token: Some(proof) };
+        let relays = net::Relays { own: a.relay.clone(), public: !a.no_public, theirs: a.via.clone(), token: Some(proof), keep: false };
+        // 只走中转 with a primary relay set tests that relay alone (no rollover).
+        let settings = crate::store::Settings::load(&crate::store::settings_path(&a.key.clone().unwrap_or_else(net::default_key_path)));
+        if settings.primary {
+            net::set_primary(settings.relays.first().cloned().unwrap_or_default());
+        }
         Link { id: a.id, secret, relays, addrs: a.addr.clone(), via }
     }
 
     /// The self-hosted relays to the host: what 只走中转 goes through (a
-    /// public relay carries no session, see `net::choose`).
+    /// public relay carries no session, see `rc_proto::select`). With a
+    /// primary relay set and offered by the host, only that one.
     fn own(&self) -> Vec<RelayUrl> {
-        self.via.iter().filter(|u| net::public_index(u).is_none()).cloned().collect()
+        let own: Vec<RelayUrl> = self.via.iter().filter(|u| net::public_index(u).is_none()).cloned().collect();
+        let primary = rc_proto::select::primary();
+        let only: Vec<RelayUrl> = own.iter().filter(|u| primary.iter().any(|p| rc_proto::select::same_relay(p, u))).cloned().collect();
+        if only.is_empty() { own } else { only }
     }
 
     /// A new endpoint and the host's address. An endpoint with IP transports
@@ -306,8 +311,14 @@ impl Link {
     }
 }
 
-/// How long 只走中转 tries the relay before it goes 自动 again.
+/// How long 只走中转 tries the relay before it goes 自动 again; never with a
+/// primary relay set: 只走中转 then tests that relay (see [`testing_relay`]).
 const RELAY_TRY: Duration = Duration::from_secs(10);
+
+/// 只走中转 with a primary relay: a test of that relay, which stays on it.
+fn testing_relay() -> bool {
+    !rc_proto::select::primary().is_empty()
+}
 
 fn run_inner(a: &ViewArgs) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
@@ -328,10 +339,15 @@ fn run_inner(a: &ViewArgs) -> Result<()> {
     let (mut ep, mut target) = rt.block_on(link.open(relay_only))?;
     let dial = |ep: &Endpoint, target: &EndpointAddr, limit: Duration| {
         let (ep, target) = (ep.clone(), target.clone());
-        async move { tokio::time::timeout(limit, ep.connect(target, crate::proto::ALPN)).await }
+        let has_direct = target.ip_addrs().next().is_some();
+        let has_relay = target.relay_urls().next().is_some();
+        async move {
+            net::wait_relay_if_needed(&ep, has_direct, has_relay).await;
+            tokio::time::timeout(limit, ep.connect(target, crate::proto::ALPN)).await
+        }
     };
-    let mut first = rt.block_on(dial(&ep, &target, if relay_only && !a.relay_only { RELAY_TRY } else { Duration::from_secs(15) }));
-    if relay_only && !a.relay_only && !matches!(first, Ok(Ok(_))) {
+    let mut first = rt.block_on(dial(&ep, &target, if relay_only && !a.relay_only && !testing_relay() { RELAY_TRY } else { Duration::from_secs(15) }));
+    if relay_only && !a.relay_only && !testing_relay() && !matches!(first, Ok(Ok(_))) {
         log!("no connection through the relay in {} s: 自动 instead", RELAY_TRY.as_secs());
         rt.block_on(async {
             let _ = tokio::time::timeout(Duration::from_millis(1500), ep.close()).await;
@@ -359,7 +375,7 @@ fn run_inner(a: &ViewArgs) -> Result<()> {
                 0
             }
             Err(_) => 0,
-        };
+        } | crate::proto::CAN_NO_WINDOWS;
         run_connected(&rt, a, Route { link, ep: ep.clone(), target, relay_only }, &conn, t_start, caps, proof)
     });
     rt.block_on(async {
@@ -405,6 +421,9 @@ fn terminal_close_code(reason: &ConnectionError) -> Option<u32> {
                 | net::CLOSE_LOCKED
                 | net::CLOSE_DISCONNECTED
                 | net::CLOSE_STOPPED
+                // Asked its user again and got no answer: asking once more
+                // would only pop the question up again.
+                | net::CLOSE_NO_ANSWER
         ) {
             return Some(code);
         }
@@ -417,6 +436,40 @@ async fn check_terminal_refusal(conn: &Connection) -> Option<u32> {
         let _ = tokio::time::timeout(Duration::from_millis(300), conn.closed()).await;
     }
     conn.close_reason().as_ref().and_then(terminal_close_code)
+}
+
+/// Why a running session is dialed again by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rejoin {
+    /// The host is moving the session to its background service (`CLOSE_HANDOFF`).
+    Handoff,
+    /// The host went silent or the connection broke without the host saying why.
+    Lost,
+}
+
+/// Whether a session that ended with `reason` is dialed again. A host that
+/// closed with a reason of its own (refused, busy, locked, 断开, stopped,
+/// shutting down...) is not, and neither is a close from this side.
+fn rejoin_for(reason: &ConnectionError, silent: bool) -> Option<Rejoin> {
+    if silent {
+        return Some(Rejoin::Lost);
+    }
+    match reason {
+        ConnectionError::ApplicationClosed(c) if c.error_code.into_inner() == u64::from(net::CLOSE_HANDOFF) => Some(Rejoin::Handoff),
+        ConnectionError::TimedOut | ConnectionError::Reset | ConnectionError::ConnectionClosed(_) | ConnectionError::TransportError(_) => {
+            Some(Rejoin::Lost)
+        }
+        _ => None,
+    }
+}
+
+/// How long a session is dialed again before the window gives up.
+const REJOIN_FOR: Duration = Duration::from_secs(45);
+
+/// Wait before redial `tries` (1-based) after the connection was lost:
+/// 0.5, 1, 2, 2... s.
+fn rejoin_backoff(tries: u32) -> Duration {
+    Duration::from_millis(500u64 << tries.saturating_sub(1).min(2))
 }
 
 fn make_sim(a: &ViewArgs) -> Option<crate::lossim::LossSim> {
@@ -434,17 +487,14 @@ fn spawn_ctrl_read(
         while let Ok(m) = read_msg(&mut recv).await {
             *sh.last_heard.lock().unwrap() = Instant::now();
             match m {
-                Msg::Info { width, height, encoder, streaming } => {
-                    if let Some(s) = streaming {
-                        log!(
-                            "host streams {width}x{height} at up to {} fps and {:.1} Mbps, {}",
-                            s.fps,
-                            s.max_kbps as f64 / 1000.0,
-                            if s.yuv444 { "4:4:4" } else if s.can444 { "4:2:0 (4:4:4 on offer)" } else { "4:2:0" }
-                        );
-                    }
-                    crate::video_rx::HOST_RESENDS.store(streaming.is_some_and(|s| s.resends), Ordering::Relaxed);
-                    crate::quality::set_streaming((width as u32, height as u32), streaming);
+                Msg::Info { width, height, encoder, streaming: s } => {
+                    log!(
+                        "host streams {width}x{height} at up to {} fps and {:.1} Mbps, {}",
+                        s.fps,
+                        s.max_kbps as f64 / 1000.0,
+                        if s.yuv444 { "4:4:4" } else if s.can444 { "4:2:0 (4:4:4 on offer)" } else { "4:2:0" }
+                    );
+                    crate::quality::set_streaming((width as u32, height as u32), s);
                     let _ = info_tx.send((width as u32, height as u32, encoder));
                 }
                 Msg::Stats(s) => *sh.host.lock().unwrap() = Some(s),
@@ -465,6 +515,7 @@ fn spawn_ctrl_read(
                 Msg::Hint { what } => {
                     log!("host hint: {}", hint_text(what).map_or("picture back", |t| t.0));
                     sh.hint.store(what, Ordering::SeqCst);
+                    window::set_no_display(what == crate::proto::HINT_NO_DISPLAY);
                 }
                 Msg::Pong { t_us } => {
                     sh.input_rtt.lock().unwrap().push(now_us().saturating_sub(t_us) as f64 / 1000.0)
@@ -477,18 +528,26 @@ fn spawn_ctrl_read(
                         .map(|m| format!("{} {}x{} at ({}, {})", m.name, m.width, m.height, m.x, m.y))
                         .collect();
                     log!("host displays: {} (streaming {})", names.join("; "), current as u32 + 1);
-                    sh.current_monitor.store(current as i32, Ordering::SeqCst);
-                    window::set_monitors(current as usize, list.len());
-                    let want = sh.restore_monitor.swap(-1, Ordering::SeqCst);
-                    if want >= 0 && want as usize != current as usize && (want as usize) < list.len() {
-                        let _ = sh.ctrl.send(Msg::SelectMonitor { index: want as u8 });
-                    }
+                    window::set_monitors(current as usize, &list);
                 }
                 m @ (Msg::CursorShape { .. } | Msg::CursorUse { .. } | Msg::CursorHidden) => window::remote_cursor(m),
+                Msg::CursorPos { visible, x, y } => {
+                    window::set_host_cursor(if visible { Some((x, y)) } else { None });
+                }
+                Msg::VirtualDisplayDriverStatus { status, error } => {
+                    window::set_vdriver_status(status, error);
+                }
+                Msg::VirtualDisplayError { message } => {
+                    log!("virtual display error: {message}");
+                    window::set_vdisplay_error(message);
+                }
                 Msg::ClipOffer { seq, .. } => {
                     if let Some(c) = &clip {
                         c.on_offer(seq);
                     }
+                }
+                Msg::HostAudioState { volume, muted } => {
+                    crate::audio::config::on_host_audio_state(volume, muted);
                 }
                 _ => {}
             }
@@ -646,11 +705,9 @@ fn run_connected(
         paused: AtomicBool::new(false),
         hint: Default::default(),
         no_sas: Mutex::default(),
-        current_monitor: AtomicI32::new(-1),
-        restore_monitor: AtomicI32::new(-1),
     });
     let id = a.id.to_string();
-    let (_, init_quality) = crate::quality::start(&id, a.fps, a.mbps);
+    crate::quality::start(&id, a.fps, a.mbps);
     crate::quality::line_used(route.relay_only, !a.relay_only);
     let (line_tx, mut line_rx) = mpsc::unbounded_channel::<bool>();
     if !route.link.own().is_empty() {
@@ -687,14 +744,11 @@ fn run_connected(
         let streams = match rt.block_on(conn.open_bi()) {
             Ok((mut send, recv)) => {
                 let choice = crate::quality::choice();
-                // Hosts before the 画面 menu read only the first two: 自动 was their 20 Mbps.
-                let old_kbps = if choice.mbps == 0 { 20_000 } else { choice.mbps as u32 * 1000 };
                 let hello = Msg::Hello {
-                    max_kbps: old_kbps,
-                    fps: init_quality.fps,
                     caps,
                     proof: proof.clone(),
-                    quality: Some(choice.quality(init_screen)),
+                    quality: choice.quality(init_screen),
+                    vdisplay: crate::quality::build_vdisp_hello(&id, a.view_only),
                 };
                 match rt.block_on(async {
                     send.write_all(&hello.encode()).await?;
@@ -828,6 +882,10 @@ fn run_connected(
         let frames_wake = frames.clone();
         window::set_resize_wake(Arc::new(move || frames_wake.wake()));
     }
+    {
+        let frames_wake = frames.clone();
+        window::set_cursor_wake(Arc::new(move || frames_wake.wake()));
+    }
 
     let render = {
         let (sh, frames) = (sh.clone(), frames.clone());
@@ -870,6 +928,8 @@ fn run_connected(
         );
         let sim_loss = a.sim_loss;
         let sim_burst = a.sim_burst;
+        let view_only = a.view_only;
+        let dev_id = id.clone();
         let rt_handle = rt.handle().clone();
         rt.spawn(async move {
             let mut watchdog_handle = spawn_watchdog(&rt_handle, sh.clone(), conn.clone());
@@ -878,8 +938,8 @@ fn run_connected(
                     reason = conn.closed() => Err(reason),
                     Some(want) = line_rx.recv() => Ok(want),
                 };
-                let prev_monitor = sh.current_monitor.load(Ordering::SeqCst);
                 let handoff_wait = switch_to.is_err();
+                let mut rejoin: Option<Rejoin> = None;
                 match switch_to {
                     Ok(want) if want == route.relay_only => continue,
                     Ok(want) => {
@@ -915,14 +975,8 @@ fn run_connected(
                     }
                     Err(reason) => {
                         let silent = sh.silent.load(Ordering::SeqCst);
-                        let handoff = !silent
-                            && !sh.quit.load(Ordering::Relaxed)
-                            && !wstate.closed.load(Ordering::Relaxed)
-                            && matches!(
-                                &reason,
-                                ConnectionError::ApplicationClosed(c) if c.error_code.into_inner() == u64::from(net::CLOSE_HANDOFF)
-                            );
-                        if !handoff {
+                        let leaving = sh.quit.load(Ordering::Relaxed) || wstate.closed.load(Ordering::Relaxed);
+                        let Some(why_rejoin) = (if leaving { None } else { rejoin_for(&reason, silent) }) else {
                             let why = if silent { Some(silent_text()) } else { why_closed(&reason) };
                             let Some(why) = why else { return };
                             let since = sh.last_picture.lock().unwrap().map_or(f64::NAN, |t| t.elapsed().as_secs_f64());
@@ -932,17 +986,21 @@ fn run_connected(
                             tokio::time::sleep(CLOSED_NOTICE).await;
                             window::close();
                             return;
-                        }
-
-                        log!("host is handing off (CLOSE_HANDOFF); reconnecting...");
+                        };
+                        rejoin = Some(why_rejoin);
+                        let text = match why_rejoin {
+                            Rejoin::Handoff => {
+                                log!("host is handing off (CLOSE_HANDOFF); reconnecting...");
+                                tr("对方正在切换后台服务，正在重连…", "Remote PC switching to service, reconnecting…")
+                            }
+                            Rejoin::Lost => {
+                                log!("connection lost ({}); reconnecting...", if silent { "host silent".to_string() } else { reason.to_string() });
+                                tr("连接中断，正在重连…", "Connection lost, reconnecting…")
+                            }
+                        };
                         sh.reconnecting.store(true, Ordering::SeqCst);
                         status("connecting");
-                        crate::toolbar::update(
-                            crate::toolbar::Tone::Fair,
-                            tr("对方正在切换后台服务，正在重连…", "Remote PC switching to service, reconnecting…").into(),
-                            vec![],
-                            true,
-                        );
+                        crate::toolbar::update(crate::toolbar::Tone::Fair, text.into(), vec![], true);
                         let _ = writer_tx.send(None);
                         read_handle.abort();
                         video_handle.abort();
@@ -952,7 +1010,7 @@ fn run_connected(
                 }
 
                 let started = Instant::now();
-                let deadline = started + Duration::from_secs(45);
+                let deadline = started + REJOIN_FOR;
                 let mut tries = 0u32;
                 let mut terminal_code: Option<u32> = None;
                 let mut reconnected: Option<(Connection, SendStream, AbortHandle, AbortHandle, AbortHandle)> = None;
@@ -964,7 +1022,7 @@ fn run_connected(
                     if now >= deadline {
                         break;
                     }
-                    if route.relay_only && started.elapsed() >= RELAY_TRY {
+                    if route.relay_only && !testing_relay() && started.elapsed() >= RELAY_TRY {
                         log!("no connection through the relay in {} s: 自动 instead", RELAY_TRY.as_secs());
                         crate::toolbar::update(
                             crate::toolbar::Tone::Fair,
@@ -979,10 +1037,15 @@ fn run_connected(
                         *sh.active_ep.lock().unwrap() = route.ep.clone();
                         crate::quality::line_used(false, true);
                     }
-                    // The first try at once after a 线路 change; the host
-                    // handing off needs a moment first.
-                    if tries > 0 || handoff_wait {
-                        tokio::time::sleep(Duration::from_secs(1).min(deadline - now)).await;
+                    // The first try at once after a 线路 change or a lost
+                    // connection (then 0.5, 1, 2 s apart); the host handing
+                    // off needs a moment first.
+                    let wait = match rejoin {
+                        Some(Rejoin::Lost) => rejoin_backoff(tries),
+                        _ => Duration::from_secs(1),
+                    };
+                    if tries > 0 || rejoin == Some(Rejoin::Handoff) {
+                        tokio::time::sleep(wait.min(deadline - now)).await;
                     }
                     tries += 1;
                     if sh.quit.load(Ordering::Relaxed) || wstate.closed.load(Ordering::Relaxed) {
@@ -1019,18 +1082,16 @@ fn run_connected(
                     };
 
                     let choice = crate::quality::choice();
-                    let old_kbps = if choice.mbps == 0 { 20_000 } else { choice.mbps as u32 * 1000 };
                     let screen = match crate::quality::screen() {
                         s if s.size == (0, 0) => init_screen,
                         s => s,
                     };
                     let quality = choice.quality(screen);
                     let hello = Msg::Hello {
-                        max_kbps: old_kbps,
-                        fps: quality.fps,
                         caps,
                         proof: proof.clone(),
-                        quality: Some(quality),
+                        quality,
+                        vdisplay: crate::quality::build_vdisp_hello(&dev_id, view_only),
                     };
                     if let Err(e) = async {
                         new_send.write_all(&hello.encode()).await?;
@@ -1050,7 +1111,6 @@ fn run_connected(
                     sh.hint.store(crate::proto::HINT_NONE, Ordering::SeqCst);
                     sh.waiting.store(false, Ordering::SeqCst);
                     sh.paused.store(false, Ordering::SeqCst);
-                    sh.restore_monitor.store(prev_monitor, Ordering::SeqCst);
                     let (info_tx, mut info_rx) = mpsc::unbounded_channel::<(u32, u32, String)>();
                     let new_clip = match ClipSync::start_clip(&new_conn, ctrl_tx.clone(), false, false) {
                         Ok(c) => Some(c),
@@ -1090,7 +1150,10 @@ fn run_connected(
                             break true;
                         }
                         let rem = info_deadline.saturating_duration_since(Instant::now());
-                        if rem.is_zero() {
+                        // While the host asks its user, its answer (a picture
+                        // or a close code) ends the wait, not this timer:
+                        // redialing would pop the question up again.
+                        if rem.is_zero() && !sh.waiting.load(Ordering::SeqCst) {
                             break false;
                         }
                         tokio::select! {
@@ -1100,7 +1163,7 @@ fn run_connected(
                             _ = new_conn.closed() => {
                                 break false;
                             }
-                            _ = tokio::time::sleep(rem.min(Duration::from_millis(100))) => {}
+                            _ = tokio::time::sleep(if rem.is_zero() { Duration::from_millis(100) } else { rem.min(Duration::from_millis(100)) }) => {}
                         }
                     };
                     if ready {
@@ -1128,7 +1191,7 @@ fn run_connected(
                 }
                 let Some((new_conn, new_send, new_read, new_video, new_uni)) = reconnected else {
                     if !sh.quit.load(Ordering::Relaxed) && !wstate.closed.load(Ordering::Relaxed) {
-                        log!("reconnect timed out after 45 s");
+                        log!("reconnect timed out after {} s", REJOIN_FOR.as_secs());
                         status(&format!("closed\t{}", tr("重连超时", "Reconnect timed out")));
                         crate::toolbar::closed(tr("重连超时，连接已断开", "Reconnect timed out; disconnected"));
                         tokio::time::sleep(CLOSED_NOTICE).await;
@@ -1275,9 +1338,8 @@ fn decode_batch(
     dec: &mut Option<(Decoder, (u32, u32), Codec, bool)>,
     last_size: Option<(u32, u32)>,
     last_key_req: &mut Option<Instant>,
-) -> (Option<DecodedFrame>, bool) {
+) -> Option<DecodedFrame> {
     let mut newest = None;
-    let mut switched = false;
     for f in batch {
         let size = (f.header.width as u32, f.header.height as u32);
         let codec = if f.header.hevc { Codec::Hevc } else { Codec::H264 };
@@ -1291,7 +1353,6 @@ fn decode_batch(
             match Decoder::new(&gpu.device, size.0, size.1, codec) {
                 Ok(d) => {
                     *dec = Some((d, size, codec, f.header.yuv444));
-                    switched = true;
                     if last_size.is_some_and(|l| l != size) {
                         log!("stream now {}x{}", size.0, size.1);
                     }
@@ -1326,7 +1387,20 @@ fn decode_batch(
             }
         }
     }
-    (newest, switched)
+    newest
+}
+
+/// After a failed present: a new device and swap chain (the old ones may be
+/// lost); the caller drops its decoder and asks for a key frame.
+fn rebuild(gpu: &mut Gpu, pres: &mut Presenter, hwnd: HWND) {
+    if let Ok(g) = Gpu::default_adapter()
+        && let Ok(np) = Presenter::new(&g, hwnd)
+    {
+        *gpu = g;
+        *pres = np;
+    } else {
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Decodes every frame (delta frames depend on each other) and presents the newest.
@@ -1340,7 +1414,6 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
     let mut last: Option<(Picture, (u32, u32))> = None;
     let mut last_shown: Option<Instant> = None;
     let mut last_key_req: Option<Instant> = None;
-    let mut dec_switched = false;
     let mut pending_present = false;
     const MINIMIZE_THROTTLE_AFTER: Duration = Duration::from_secs(2);
     const MINIMIZE_THROTTLE_FPS: u8 = 5;
@@ -1385,44 +1458,26 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
 
         let mut newest = None;
         if !batch.is_empty() {
-            let (d, switched) = decode_batch(batch, sh, &gpu, &mut pres, &mut dec, last.as_ref().map(|l| l.1), &mut last_key_req);
-            if switched {
-                dec_switched = true;
-            }
-            newest = d;
+            newest = decode_batch(batch, sh, &gpu, &mut pres, &mut dec, last.as_ref().map(|l| l.1), &mut last_key_req);
         }
 
         if let Some(mut f) = newest {
             if minimized {
                 last = Some((f.pic, f.size));
                 pending_present = true;
-                if dec_switched {
-                    pres.clear_cache();
-                    dec_switched = false;
-                }
                 continue;
             }
             if !pres.wait_ready(100) {
                 last = Some((f.pic, f.size));
                 pending_present = true;
-                if dec_switched {
-                    pres.clear_cache();
-                    dec_switched = false;
-                }
                 continue;
             }
             // Swapchain is ready now; drain any newer frames that arrived during the wait.
             if let Some(more) = frames.take_wait(Duration::ZERO)
                 && !more.is_empty()
+                && let Some(n) = decode_batch(more, sh, &gpu, &mut pres, &mut dec, last.as_ref().map(|l| l.1), &mut last_key_req)
             {
-                let (newer, switched) =
-                    decode_batch(more, sh, &gpu, &mut pres, &mut dec, last.as_ref().map(|l| l.1), &mut last_key_req);
-                if switched {
-                    dec_switched = true;
-                }
-                if let Some(n) = newer {
-                    f = n;
-                }
+                f = n;
             }
             match show(&mut pres, &gpu, &f.pic, f.size, hwnd) {
                 Ok(Show::Shown) => {
@@ -1455,29 +1510,15 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
                     dec = None;
                     last = None;
                     pending_present = false;
-                    dec_switched = false;
-                    pres.clear_cache();
-                    if let Ok(g) = Gpu::default_adapter()
-                        && let Ok(np) = Presenter::new(&g, hwnd)
-                    {
-                        gpu = g;
-                        pres = np;
-                    } else {
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
+                    rebuild(&mut gpu, &mut pres, hwnd);
                     maybe_request_key(sh, &mut last_key_req, Instant::now());
                     continue;
                 }
             }
             last = Some((f.pic, f.size));
-            if dec_switched {
-                // Drop SRVs cached for the previous decoder's `last` picture.
-                pres.clear_cache();
-                dec_switched = false;
-            }
         } else if !minimized
             && let Some((p, s)) = &last
-            && (pending_present || pres.resized())
+            && (pending_present || pres.resized() || window::take_host_cursor_dirty())
         {
             match show(&mut pres, &gpu, p, *s, hwnd) {
                 Ok(Show::Shown) => {
@@ -1495,17 +1536,8 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
                     dec = None;
                     last = None;
                     pending_present = false;
-                    dec_switched = false;
-                    pres.clear_cache();
-                    if let Ok(g) = Gpu::default_adapter()
-                        && let Ok(np) = Presenter::new(&g, hwnd)
-                    {
-                        gpu = g;
-                        pres = np;
-                        maybe_request_key(sh, &mut last_key_req, Instant::now());
-                    } else {
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
+                    rebuild(&mut gpu, &mut pres, hwnd);
+                    maybe_request_key(sh, &mut last_key_req, Instant::now());
                 }
             }
         }
@@ -1513,7 +1545,7 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
     Ok(())
 }
 
-const CSV_HEADER: &str = "t_s,fps,mbps,rate_mbps,path,path_rtt_ms,frame_rtt_p50_ms,frame_rtt_p95_ms,host_p50_ms,host_p95_ms,encode_p50_ms,decode_p50_ms,local_p50_ms,local_p95_ms,total_est_ms,input_p50_ms,input_p95_ms,skipped_pct,shrunk_pct,size_p50_pct,size_max_pct,key_requests,lost,decode_errors,recovered,failed,sim_dropped,fec_pct,max_gap_ms,resend_asked,resend_saved";
+const CSV_HEADER: &str = "t_s,fps,mbps,rate_mbps,path,path_rtt_ms,frame_rtt_p50_ms,frame_rtt_p95_ms,host_p50_ms,host_p95_ms,encode_p50_ms,decode_p50_ms,local_p50_ms,local_p95_ms,total_est_ms,input_p50_ms,input_p95_ms,skipped_pct,size_p50_pct,size_max_pct,key_requests,lost,decode_errors,recovered,failed,sim_dropped,fec_pct,max_gap_ms,resend_asked,resend_saved";
 
 #[allow(clippy::too_many_arguments)]
 async fn stats_loop(
@@ -1538,6 +1570,7 @@ async fn stats_loop(
         None => None,
     };
     let mut probe_done = !probe;
+    let mut last_path = String::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.tick().await;
     for t in 1u64.. {
@@ -1549,9 +1582,10 @@ async fn stats_loop(
             continue;
         }
         let conn = sh.active_conn.lock().unwrap().clone();
-        // The task waiting on `closed()` shows why and closes the window.
-        if conn.close_reason().is_some() {
-            if is_handoff_close(&conn) {
+        // The task waiting on `closed()` shows why and closes the window, or
+        // rejoins: then keep going even if it has not set `reconnecting` yet.
+        if let Some(reason) = conn.close_reason() {
+            if rejoin_for(&reason, sh.silent.load(Ordering::SeqCst)).is_some() {
                 continue;
             }
             return Ok(());
@@ -1560,7 +1594,11 @@ async fn stats_loop(
         let host = sh.host.lock().unwrap().take().unwrap_or_default();
         let inp = std::mem::take(&mut *sh.input_rtt.lock().unwrap());
         let k = std::mem::take(&mut *counters.lock().unwrap());
-        let (path, _, path_rtt) = net::selected_path(&conn);
+        let (path, path_addr, path_rtt) = net::selected_path(&conn);
+        if path_addr != last_path {
+            log!("path now {path_addr} ({path_rtt:.0} ms); open: {}", net::describe_paths(&conn));
+            last_path = path_addr;
+        }
         let ms = |us: u32| us as f64 / 1000.0;
         let (host_ms, local_ms) = (percentile(&r.host_ms, 50.0), percentile(&r.local_ms, 50.0));
         // One way for a whole frame: its round trip minus the ack's way back.
@@ -1569,7 +1607,6 @@ async fn stats_loop(
         let total = host_ms + net_ms + local_ms;
         let (in50, in95) = (percentile(&inp, 50.0), percentile(&inp, 95.0));
         let skipped = host.skipped_pm as f64 / 10.0;
-        let shrunk = host.shrunk_pm as f64 / 10.0;
         let mbps = k.bytes as f64 * 8.0 / 1e6;
         let rate_mbps = host.rate_kbps as f64 / 1000.0;
         let decode_ms = percentile(&r.decode_ms, 50.0);
@@ -1621,7 +1658,7 @@ async fn stats_loop(
         }
         let my_window = net::path_congestion(&conn).map_or(0, |c| c.0 / 1000);
         println!(
-            "{t:>4}s {:>3} fps {mbps:>5.1}/{rate_mbps:>4.1} Mbps {} {path_rtt:>5.1} ms | host {host_ms:>5.1} (enc {:>4.1}) net {net_ms:>5.1} local {local_ms:>5.1} = {total:>5.1} ms | decode {decode_ms:>4.1} ms | input {in50:>5.1}/{in95:>5.1} ms | skip {skipped:>4.1}% shrunk {shrunk:>4.1}% | size {:>3}/{:>4}% | lost {} keyreq {} resent {}/{} | fec {} rec {} fail {} gap {:.0} ms | own window {my_window} KB",
+            "{t:>4}s {:>3} fps {mbps:>5.1}/{rate_mbps:>4.1} Mbps {} {path_rtt:>5.1} ms | host {host_ms:>5.1} (enc {:>4.1}) net {net_ms:>5.1} local {local_ms:>5.1} = {total:>5.1} ms | decode {decode_ms:>4.1} ms | input {in50:>5.1}/{in95:>5.1} ms | skip {skipped:>4.1}% | size {:>3}/{:>4}% | lost {} keyreq {} resent {}/{} | fec {} rec {} fail {} gap {:.0} ms | own window {my_window} KB",
             r.presented,
             path.label(),
             ms(host.encode_p50_us),
@@ -1639,7 +1676,7 @@ async fn stats_loop(
         if let Some(f) = file.as_mut() {
             writeln!(
                 f,
-                "{t},{},{mbps:.2},{rate_mbps:.2},{},{path_rtt:.2},{frame_rtt:.2},{:.2},{host_ms:.2},{:.2},{:.2},{decode_ms:.2},{local_ms:.2},{:.2},{total:.2},{in50:.2},{in95:.2},{skipped:.1},{shrunk:.1},{},{},{},{},{},{},{},{},{},{:.1},{},{}",
+                "{t},{},{mbps:.2},{rate_mbps:.2},{},{path_rtt:.2},{frame_rtt:.2},{:.2},{host_ms:.2},{:.2},{:.2},{decode_ms:.2},{local_ms:.2},{:.2},{total:.2},{in50:.2},{in95:.2},{skipped:.1},{},{},{},{},{},{},{},{},{},{:.1},{},{}",
                 r.presented,
                 path.label(),
                 ms(host.frame_rtt_p95_us),
@@ -1862,6 +1899,48 @@ mod tests {
         assert!(matches!(batch[2], Msg::MouseMove { x: 50, y: 50 }));
         assert!(matches!(batch[3], Msg::MouseButton { button: 0, down: false }));
         assert!(matches!(batch[4], Msg::MouseMove { x: 60, y: 60 }));
+    }
+
+    fn app_close(code: u32) -> ConnectionError {
+        ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {
+            error_code: code.into(),
+            reason: Default::default(),
+        })
+    }
+
+    #[test]
+    fn rejoins_on_loss_and_handoff_but_not_on_the_hosts_reasons() {
+        assert_eq!(rejoin_for(&ConnectionError::TimedOut, false), Some(Rejoin::Lost));
+        assert_eq!(rejoin_for(&ConnectionError::Reset, false), Some(Rejoin::Lost));
+        // The watchdog closes a silent connection itself.
+        assert_eq!(rejoin_for(&ConnectionError::LocallyClosed, true), Some(Rejoin::Lost));
+        assert_eq!(rejoin_for(&ConnectionError::LocallyClosed, false), None);
+        assert_eq!(rejoin_for(&app_close(net::CLOSE_HANDOFF), false), Some(Rejoin::Handoff));
+        for code in [
+            net::CLOSE_DENIED,
+            net::CLOSE_NOT_MET,
+            net::CLOSE_BUSY,
+            net::CLOSE_LOCKED,
+            net::CLOSE_DISCONNECTED,
+            net::CLOSE_STOPPED,
+            net::CLOSE_SHUTDOWN,
+            net::CLOSE_NO_ANSWER,
+            0,
+        ] {
+            assert_eq!(rejoin_for(&app_close(code), false), None, "code {code}");
+        }
+        for code in [net::CLOSE_DENIED, net::CLOSE_BUSY, net::CLOSE_LOCKED, net::CLOSE_NO_ANSWER] {
+            assert_eq!(terminal_close_code(&app_close(code)), Some(code));
+        }
+        assert_eq!(terminal_close_code(&app_close(net::CLOSE_HANDOFF)), None);
+    }
+
+    #[test]
+    fn rejoin_backoff_is_short_and_bounded() {
+        let ms: Vec<u128> = (1..=6).map(|t| rejoin_backoff(t).as_millis()).collect();
+        assert_eq!(ms, [500, 1000, 2000, 2000, 2000, 2000]);
+        assert_eq!(rejoin_backoff(u32::MAX), Duration::from_secs(2));
+        assert!(REJOIN_FOR >= Duration::from_secs(30) && REJOIN_FOR <= Duration::from_secs(60));
     }
 }
 

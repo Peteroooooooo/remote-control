@@ -23,6 +23,9 @@ struct DevicesView: View {
                     if let err = model.initError {
                         InitErrorBanner(message: err)
                     }
+                    if model.localNetworkDenied {
+                        LocalNetworkBanner(onOpenSettings: model.openAppSettings)
+                    }
                     availableSection
                     if !offline.isEmpty {
                         offlineSection
@@ -45,7 +48,7 @@ struct DevicesView: View {
                         Label("扫描局域网", systemImage: "arrow.clockwise")
                     }
                     Button(action: openAdd) {
-                        Label("添加电脑", systemImage: "plus")
+                        Label("添加电脑或中转", systemImage: "plus")
                     }
                     .accessibilityHint("粘贴连接码或中转码")
                     Button(action: openSettings) {
@@ -53,9 +56,15 @@ struct DevicesView: View {
                     }
                 }
             }
-            .sheet(isPresented: $showAdd) { AddDeviceSheet(model: model) }
-            .sheet(isPresented: $showSettings) { SettingsSheet(model: model) }
+            .sheet(isPresented: $showAdd) {
+                AddDeviceSheet(model: model).modifier(AppAppearanceModifier())
+            }
+            .sheet(isPresented: $showSettings) {
+                SettingsSheet(model: model).modifier(AppAppearanceModifier())
+            }
         }
+        // Engine notices (remember refused, removed by a computer…) also show on this layer.
+        .overlay { SessionToast(message: model.toast) }
     }
 
     // A handful of section helpers that belong to `body`; each is a header plus one view.
@@ -64,7 +73,7 @@ struct DevicesView: View {
         VStack(alignment: .leading, spacing: Theme.Spacing.m) {
             DeviceSectionHeader(title: "可用电脑", count: available.count)
             if available.isEmpty {
-                ScanningCard(hint: emptyHint, onAdd: openAdd)
+                ScanningCard(state: emptyState, hint: emptyHint, onAdd: openAdd)
             } else {
                 DeviceGrid(model: model, devices: available)
             }
@@ -79,6 +88,14 @@ struct DevicesView: View {
     }
 
     // MARK: - Text
+
+    /// Scanning only when a scan can find something; otherwise a static empty state.
+    private var emptyState: ScanningCard.Kind {
+        if model.initError != nil { return .engineDown }
+        if !model.hasLanTargets { return .noLan }
+        if model.localNetworkDenied { return .lanDenied }
+        return offline.isEmpty ? .scanning : .nothingOnline
+    }
 
     private var emptyHint: String {
         let extra = model.ownRelayCount > 0 ? " · 已配置 \(model.ownRelayCount) 个自建中转" : ""

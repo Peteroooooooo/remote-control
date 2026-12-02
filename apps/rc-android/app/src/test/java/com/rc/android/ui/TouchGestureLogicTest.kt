@@ -1,0 +1,615 @@
+package com.rc.android.ui
+
+import androidx.compose.ui.geometry.Offset
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class TouchGestureLogicTest {
+
+    private class FakeTrackpadHost {
+        var cursorX = 0.5f
+        var cursorY = 0.5f
+        val events = mutableListOf<String>()
+        var scheduledToken: Long? = null
+        var scheduledDelayMs: Long? = null
+        var buzzCount = 0
+        var tapDragHapticCount = 0
+        var pinchPanCount = 0
+        var keyboardToggleCount = 0
+        val wheels = mutableListOf<Pair<Int, Boolean>>()
+
+        val callbacks = object : TrackpadCallbacks {
+            override fun currentCursor(): Pair<Float, Float> = cursorX to cursorY
+            override fun sendMouseMove(nx: Float, ny: Float) {
+                events.add("move(%.2f,%.2f)".format(nx, ny))
+            }
+            override fun sendMouseButton(button: Int, down: Boolean) {
+                val b = if (button == 0) "L" else "R"
+                events.add("$b:${if (down) "down" else "up"}")
+            }
+            override fun applyTrackpadDelta(dx: Float, dy: Float, dtMs: Float, forceSend: Boolean) {
+                cursorX = (cursorX + dx / 1000f).coerceIn(0f, 1f)
+                cursorY = (cursorY + dy / 1000f).coerceIn(0f, 1f)
+                events.add("delta(%.1f,%.1f,force=$forceSend)".format(dx, dy))
+            }
+            override fun onLocalPinchPan(centroid: Offset, prevCentroid: Offset?, span: Float, prevSpan: Float) {
+                pinchPanCount++
+            }
+            override fun sendWheel(delta: Int, horizontal: Boolean) {
+                wheels.add(delta to horizontal)
+            }
+            override fun onTapDragArmedHaptic() {
+                tapDragHapticCount++
+            }
+            override fun onLongPressRightBuzz() {
+                buzzCount++
+            }
+            override fun onRightClickHaptic() {
+                events.add("rHaptic")
+            }
+            override fun onThreeFingerHaptic() {}
+            override fun onRippleAtCursor(isRight: Boolean) {
+                events.add(if (isRight) "rippleR" else "rippleL")
+            }
+            override fun onReleaseModifiers() {
+                events.add("relMod")
+            }
+            override fun onToggleKeyboard() {
+                keyboardToggleCount++
+            }
+            override fun schedulePendingTapFlush(token: Long, delayMs: Long) {
+                scheduledToken = token
+                scheduledDelayMs = delayMs
+            }
+            override fun cancelPendingTapFlush() {
+                scheduledToken = null
+                scheduledDelayMs = null
+            }
+        }
+
+        fun newController(
+            touchSlop: Float = 24f,
+            densityScale: Float = 1f,
+        ): TrackpadGestureController = TrackpadGestureController(
+            touchSlop = touchSlop,
+            dragMicroSlopPx = 18f,
+            doubleTapMaxDistPx = 120f,
+            pinchSlopPx = 54f,
+            callbacks = callbacks,
+            densityScale = densityScale,
+        )
+    }
+
+    private class FakeDirectHost {
+        val events = mutableListOf<String>()
+        var dragActive = false
+        var buzzCount = 0
+        var pinchPanCount = 0
+        var keyboardToggleCount = 0
+        val wheels = mutableListOf<Pair<Int, Boolean>>()
+
+        val callbacks = object : DirectCallbacks {
+            override fun onMouseTo(pos: Offset) {
+                events.add("to(${pos.x.toInt()},${pos.y.toInt()})")
+            }
+            override fun sendMouseButton(button: Int, down: Boolean) {
+                val b = if (button == 0) "L" else "R"
+                events.add("$b:${if (down) "down" else "up"}")
+            }
+            override fun onLocalPinchPan(centroid: Offset, prevCentroid: Offset?, span: Float, prevSpan: Float) {
+                pinchPanCount++
+            }
+            override fun sendWheel(delta: Int, horizontal: Boolean) {
+                wheels.add(delta to horizontal)
+                events.add("wheel($delta,${if (horizontal) "H" else "V"})")
+            }
+            override fun onDragStarted(pos: Offset) {
+                dragActive = true
+                events.add("dragStart")
+            }
+            override fun onDragMoved(pos: Offset) {
+                events.add("dragMove")
+            }
+            override fun onDragEnded() {
+                dragActive = false
+                events.add("dragEnd")
+            }
+            override fun onHoldBuzz() {
+                buzzCount++
+            }
+            override fun onThreeFingerHaptic() {}
+            override fun onRipple(pos: Offset, isRight: Boolean) {
+                events.add(if (isRight) "rippleR" else "rippleL")
+            }
+            override fun onReleaseModifiers() {
+                events.add("relMod")
+            }
+            override fun onToggleKeyboard() {
+                keyboardToggleCount++
+            }
+        }
+
+        fun newController(
+            touchSlop: Float = 24f,
+            densityScale: Float = 1f,
+        ): DirectGestureController = DirectGestureController(
+            touchSlop = touchSlop,
+            pinchSlopPx = 54f,
+            callbacks = callbacks,
+            densityScale = densityScale,
+        )
+    }
+
+    @Test
+    fun trackpadSingleTapFlushesAfter190ms() {
+        val host = FakeTrackpadHost()
+        val ctrl = host.newController()
+
+        ctrl.onFirstDown(Offset(500f, 500f), 100L)
+        assertTrue(ctrl.onPointerUpdate(emptyList(), 140L))
+        // Not sent yet — waiting for potential tap-2
+        assertEquals(listOf("rippleL"), host.events)
+        assertTrue(ctrl.hasPendingTap())
+        assertEquals(TRACKPAD_DOUBLE_TAP_WINDOW_MS, host.scheduledDelayMs)
+
+        ctrl.onPendingTapTimeout(host.scheduledToken!!)
+        assertFalse(ctrl.hasPendingTap())
+        assertEquals(listOf("rippleL", "move(0.50,0.50)", "L:down", "L:up", "relMod"), host.events)
+    }
+
+    @Test
+    fun trackpadFarTouchImmediatelyFlushesPendingTap() {
+        val host = FakeTrackpadHost()
+        val ctrl = host.newController()
+
+        ctrl.onFirstDown(Offset(500f, 500f), 100L)
+        ctrl.onPointerUpdate(emptyList(), 140L)
+        assertTrue(ctrl.hasPendingTap())
+
+        // Touch down 300px away within 190ms: flushes tap-1 immediately and starts a fresh Pending
+        ctrl.onFirstDown(Offset(800f, 500f), 200L)
+        assertFalse(ctrl.hasPendingTap())
+        assertEquals(PadGesture.Pending, ctrl.mode)
+        assertFalse(ctrl.leftButtonDown)
+        assertEquals(listOf("rippleL", "move(0.50,0.50)", "L:down", "L:up", "relMod"), host.events)
+    }
+
+    @Test
+    fun trackpadDoubleTapLiftFiresCleanDoubleClickOnLift() {
+        val host = FakeTrackpadHost()
+        val ctrl = host.newController()
+
+        // Tap 1: down & up (held back)
+        ctrl.onFirstDown(Offset(500f, 500f), 100L)
+        ctrl.onPointerUpdate(emptyList(), 140L)
+        assertEquals(listOf("rippleL"), host.events)
+
+        // Tap 2 down within 190ms: sends ONLY the 1st LeftDown (no double-click yet)
+        ctrl.onFirstDown(Offset(506f, 502f), 240L)
+        assertEquals(PadGesture.TapDragArmed, ctrl.mode)
+        assertTrue(ctrl.leftButtonDown)
+        assertNull(ctrl.longPressRemainingMs(240L))
+        assertEquals(1, host.tapDragHapticCount)
+        assertEquals(listOf("rippleL", "move(0.50,0.50)", "L:down"), host.events)
+
+        // Tap 2 lifts quickly without moving past dragMicroSlopPx -> completes double-click ON LIFT
+        assertTrue(ctrl.onPointerUpdate(emptyList(), 310L))
+        assertFalse(ctrl.leftButtonDown)
+        assertEquals(
+            listOf(
+                "rippleL",
+                "move(0.50,0.50)",
+                "L:down",
+                "L:up",
+                "rippleL",
+                "move(0.50,0.50)",
+                "L:down",
+                "L:up",
+                "relMod",
+            ),
+            host.events,
+        )
+    }
+
+    @Test
+    fun trackpadDoubleTapAndHoldDragNeverSendsDoubleClick() {
+        val host = FakeTrackpadHost()
+        val ctrl = host.newController()
+
+        // Tap 1
+        ctrl.onFirstDown(Offset(500f, 500f), 100L)
+        ctrl.onPointerUpdate(emptyList(), 140L)
+
+        // Tap 2 down -> immediately holds LeftDown (single press, NO click 1 was ever sent)
+        ctrl.onFirstDown(Offset(504f, 502f), 250L)
+        assertEquals(PadGesture.TapDragArmed, ctrl.mode)
+        assertTrue(ctrl.leftButtonDown)
+
+        // Small wobble inside dragMicroSlopPx (18px) stays TapDragArmed
+        ctrl.onPointerUpdate(listOf(Offset(510f, 502f)), 270L)
+        assertEquals(PadGesture.TapDragArmed, ctrl.mode)
+
+        // Move past 18px -> enters Dragging smoothly
+        ctrl.onPointerUpdate(listOf(Offset(540f, 502f)), 300L)
+        assertEquals(PadGesture.Dragging, ctrl.mode)
+        ctrl.onPointerUpdate(listOf(Offset(620f, 520f)), 350L)
+
+        // Lift -> releases LeftUp only (ZERO double-click!)
+        assertTrue(ctrl.onPointerUpdate(emptyList(), 420L))
+        assertFalse(ctrl.leftButtonDown)
+        assertEquals(1, host.events.count { it == "L:down" })
+        assertEquals(1, host.events.count { it == "L:up" })
+        assertEquals(0, host.events.count { it.startsWith("R:") })
+    }
+
+    @Test
+    fun trackpadDoubleTapLongStationaryHoldReleasesSinglePress() {
+        val host = FakeTrackpadHost()
+        val ctrl = host.newController()
+
+        ctrl.onFirstDown(Offset(500f, 500f), 100L)
+        ctrl.onPointerUpdate(emptyList(), 140L)
+        ctrl.onFirstDown(Offset(500f, 500f), 240L)
+
+        // Held 400ms (> 260ms) without moving, then lifted -> single LeftUp only, no double-click
+        assertTrue(ctrl.onPointerUpdate(emptyList(), 640L))
+        assertEquals(1, host.events.count { it == "L:down" })
+        assertEquals(1, host.events.count { it == "L:up" })
+    }
+
+    @Test
+    fun trackpadLongPressIsStrictlyRightClickNeverDrag() {
+        val host = FakeTrackpadHost()
+        val ctrl = host.newController()
+
+        ctrl.onFirstDown(Offset(500f, 500f), 100L)
+        assertEquals(GESTURE_LONG_PRESS_MS, ctrl.longPressRemainingMs(100L))
+        ctrl.onLongPressTimeout()
+
+        assertEquals(PadGesture.LongPressed, ctrl.mode)
+        assertFalse(ctrl.leftButtonDown)
+        assertEquals(1, host.buzzCount)
+        assertEquals(listOf("rippleR"), host.events)
+
+        // Moving finger after long-press must NOT start left-drag
+        ctrl.onPointerUpdate(listOf(Offset(620f, 560f)), 500L)
+        assertEquals(PadGesture.LongPressed, ctrl.mode)
+        assertFalse(ctrl.leftButtonDown)
+        assertEquals(0, host.events.count { it.startsWith("L:") })
+
+        // Lifting fires right-click
+        assertTrue(ctrl.onPointerUpdate(emptyList(), 550L))
+        assertEquals(
+            listOf("rippleR", "move(0.50,0.50)", "R:down", "R:up", "relMod"),
+            host.events,
+        )
+    }
+
+    @Test
+    fun trackpadLongPressCancelledBySecondFinger() {
+        val host = FakeTrackpadHost()
+        val ctrl = host.newController()
+
+        ctrl.onFirstDown(Offset(500f, 500f), 100L)
+        ctrl.onLongPressTimeout()
+        assertEquals(PadGesture.LongPressed, ctrl.mode)
+
+        // Second finger lands and drags in parallel -> 2-finger scroll, NO right-click
+        ctrl.onPointerUpdate(listOf(Offset(500f, 500f), Offset(600f, 500f)), 480L)
+        assertEquals(PadGesture.TwoPending, ctrl.mode)
+        ctrl.onPointerUpdate(listOf(Offset(500f, 600f), Offset(600f, 600f)), 540L)
+        assertEquals(PadGesture.TwoScroll, ctrl.mode)
+        assertTrue(ctrl.onPointerUpdate(emptyList(), 600L))
+        assertEquals(0, host.events.count { it.startsWith("R:") })
+        assertTrue(host.wheels.isNotEmpty())
+        assertEquals(0, host.pinchPanCount)
+    }
+
+    @Test
+    fun trackpadTwoFingerTapFiresRightClick() {
+        val host = FakeTrackpadHost()
+        val ctrl = host.newController()
+
+        ctrl.onFirstDown(Offset(500f, 500f), 100L)
+        ctrl.onPointerUpdate(listOf(Offset(500f, 500f), Offset(600f, 500f)), 110L)
+        assertTrue(ctrl.onPointerUpdate(emptyList(), 180L))
+
+        assertEquals(
+            listOf("rHaptic", "rippleR", "move(0.50,0.50)", "R:down", "R:up", "relMod"),
+            host.events,
+        )
+        assertTrue(host.wheels.isEmpty())
+    }
+
+    @Test
+    fun trackpadTwoFingerParallelSwipeUpScrollsDown() {
+        val host = FakeTrackpadHost()
+        val ctrl = host.newController(touchSlop = 24f, densityScale = 3f)
+
+        ctrl.onFirstDown(Offset(400f, 500f), 100L)
+        ctrl.onPointerUpdate(listOf(Offset(400f, 500f), Offset(520f, 500f)), 110L)
+        assertEquals(PadGesture.TwoPending, ctrl.mode)
+
+        // Parallel swipe UP by 60px (= 20dp -> -90 wheel units)
+        ctrl.onPointerUpdate(listOf(Offset(400f, 440f), Offset(520f, 440f)), 140L)
+        assertEquals(PadGesture.TwoScroll, ctrl.mode)
+        assertEquals(0, host.pinchPanCount)
+        assertTrue(host.wheels.isNotEmpty())
+        assertTrue(host.wheels.all { (delta, horizontal) -> delta < 0 && !horizontal })
+
+        // Continue swiping UP
+        val prevCount = host.wheels.size
+        ctrl.onPointerUpdate(listOf(Offset(400f, 380f), Offset(520f, 380f)), 170L)
+        assertTrue(host.wheels.size > prevCount)
+        assertTrue(host.wheels.all { (delta, horizontal) -> delta < 0 && !horizontal })
+
+        // One finger lifts -> Done cleanly
+        assertFalse(ctrl.onPointerUpdate(listOf(Offset(400f, 380f)), 190L))
+        assertEquals(PadGesture.Done, ctrl.mode)
+        assertTrue(ctrl.onPointerUpdate(emptyList(), 210L))
+        assertEquals(0, host.pinchPanCount)
+    }
+
+    @Test
+    fun trackpadTwoFingerParallelSwipeLeftScrollsRight() {
+        val host = FakeTrackpadHost()
+        val ctrl = host.newController(touchSlop = 24f, densityScale = 3f)
+
+        ctrl.onFirstDown(Offset(500f, 400f), 100L)
+        ctrl.onPointerUpdate(listOf(Offset(500f, 400f), Offset(500f, 520f)), 110L)
+        ctrl.onPointerUpdate(listOf(Offset(440f, 400f), Offset(440f, 520f)), 140L)
+
+        assertEquals(PadGesture.TwoScroll, ctrl.mode)
+        assertEquals(0, host.pinchPanCount)
+        assertTrue(host.wheels.isNotEmpty())
+        assertTrue(host.wheels.all { (delta, horizontal) -> delta > 0 && horizontal })
+        assertTrue(ctrl.onPointerUpdate(emptyList(), 180L))
+    }
+
+    @Test
+    fun trackpadTwoFingerPinchSpreadEntersPinchWithoutWheel() {
+        val host = FakeTrackpadHost()
+        val ctrl = host.newController(touchSlop = 24f, densityScale = 3f)
+
+        ctrl.onFirstDown(Offset(400f, 500f), 100L)
+        ctrl.onPointerUpdate(listOf(Offset(400f, 500f), Offset(520f, 500f)), 110L)
+        ctrl.onPointerUpdate(listOf(Offset(350f, 500f), Offset(570f, 500f)), 150L)
+
+        assertEquals(PadGesture.TwoPinchLocal, ctrl.mode)
+        assertTrue(host.pinchPanCount > 0)
+        assertTrue(host.wheels.isEmpty())
+        assertTrue(ctrl.onPointerUpdate(emptyList(), 200L))
+    }
+
+    @Test
+    fun trackpadThumbAnchoredPinchEntersPinchWithoutWheel() {
+        val host = FakeTrackpadHost()
+        // 1px == 1dp, touchSlop = 8dp, twoDecisionSlop = 12dp
+        val ctrl = host.newController(touchSlop = 8f, densityScale = 1f)
+
+        ctrl.onFirstDown(Offset(100f, 100f), 100L)
+        ctrl.onPointerUpdate(listOf(Offset(100f, 100f), Offset(160f, 100f)), 110L)
+        assertEquals(PadGesture.TwoPending, ctrl.mode)
+
+        // Finger 0 stationary (thumb), finger 1 slides out by +20dp (spanDiff = 20, moveDist = 10)
+        ctrl.onPointerUpdate(listOf(Offset(100f, 100f), Offset(180f, 100f)), 150L)
+        assertEquals(PadGesture.TwoPinchLocal, ctrl.mode)
+        assertTrue(host.pinchPanCount > 0)
+        assertTrue(host.wheels.isEmpty())
+
+        // Once locked into TwoPinchLocal, moving in parallel must NOT switch to TwoScroll
+        ctrl.onPointerUpdate(listOf(Offset(100f, 140f), Offset(180f, 140f)), 190L)
+        assertEquals(PadGesture.TwoPinchLocal, ctrl.mode)
+        assertTrue(host.wheels.isEmpty())
+        assertTrue(ctrl.onPointerUpdate(emptyList(), 220L))
+    }
+
+    @Test
+    fun trackpadSloppyParallelScrollEntersScrollWithoutPinch() {
+        val host = FakeTrackpadHost()
+        // 1px == 1dp, touchSlop = 8dp, twoDecisionSlop = 12dp
+        val ctrl = host.newController(touchSlop = 8f, densityScale = 1f)
+
+        ctrl.onFirstDown(Offset(100f, 100f), 100L)
+        ctrl.onPointerUpdate(listOf(Offset(100f, 100f), Offset(100f, 160f)), 110L)
+        assertEquals(PadGesture.TwoPending, ctrl.mode)
+
+        // Sloppy parallel scroll: finger 0 moves +14dp, finger 1 moves +17dp (moveDist = 15.5, spanDiff = 3)
+        ctrl.onPointerUpdate(listOf(Offset(100f, 114f), Offset(100f, 177f)), 150L)
+        assertEquals(PadGesture.TwoScroll, ctrl.mode)
+        assertEquals(0, host.pinchPanCount)
+        assertTrue(host.wheels.isNotEmpty())
+        assertTrue(host.wheels.all { (delta, horizontal) -> delta > 0 && !horizontal })
+
+        // Once locked into TwoScroll, spreading fingers must NOT switch to pinch
+        ctrl.onPointerUpdate(listOf(Offset(100f, 100f), Offset(100f, 220f)), 190L)
+        assertEquals(PadGesture.TwoScroll, ctrl.mode)
+        assertEquals(0, host.pinchPanCount)
+        assertTrue(ctrl.onPointerUpdate(emptyList(), 220L))
+    }
+
+    @Test
+    fun directTapFiresLeftClickAtPosition() {
+        val host = FakeDirectHost()
+        val ctrl = host.newController()
+
+        ctrl.onFirstDown(Offset(320f, 440f), 100L)
+        assertTrue(ctrl.onPointerUpdate(emptyList(), 160L))
+        assertEquals(listOf("rippleL", "to(320,440)", "L:down", "L:up", "relMod"), host.events)
+    }
+
+    @Test
+    fun directSingleFingerImmediateDragNeedsNoLongPress() {
+        val host = FakeDirectHost()
+        val ctrl = host.newController()
+
+        ctrl.onFirstDown(Offset(300f, 400f), 100L)
+        // Move immediately at +20ms (> 24px touchSlop) -> immediate left-button drag!
+        ctrl.onPointerUpdate(listOf(Offset(340f, 400f)), 120L)
+        assertEquals(DirectGesture.Drag, ctrl.mode)
+        assertTrue(ctrl.leftButtonDown)
+        assertTrue(host.dragActive)
+
+        ctrl.onPointerUpdate(listOf(Offset(500f, 420f)), 180L)
+        assertTrue(ctrl.onPointerUpdate(emptyList(), 220L))
+        assertFalse(ctrl.leftButtonDown)
+        assertFalse(host.dragActive)
+        assertEquals(
+            listOf(
+                "to(300,400)",
+                "L:down",
+                "to(340,400)",
+                "dragStart",
+                "to(500,420)",
+                "dragMove",
+                "to(500,420)",
+                "L:up",
+                "dragEnd",
+                "relMod",
+            ),
+            host.events,
+        )
+    }
+
+    @Test
+    fun directLongPressIsStrictlyRightClickNeverDrag() {
+        val host = FakeDirectHost()
+        val ctrl = host.newController()
+
+        ctrl.onFirstDown(Offset(300f, 400f), 100L)
+        ctrl.onLongPressTimeout()
+        assertEquals(DirectGesture.Hold, ctrl.mode)
+        assertEquals(1, host.buzzCount)
+
+        // Move after hold -> ignored, never switches to left-drag
+        ctrl.onPointerUpdate(listOf(Offset(450f, 400f)), 500L)
+        assertEquals(DirectGesture.Hold, ctrl.mode)
+        assertFalse(ctrl.leftButtonDown)
+
+        assertTrue(ctrl.onPointerUpdate(emptyList(), 540L))
+        assertEquals(listOf("rippleR", "to(300,400)", "R:down", "R:up", "relMod"), host.events)
+    }
+
+    @Test
+    fun directTwoFingerTapFiresRightClickAtMidpoint() {
+        val host = FakeDirectHost()
+        val ctrl = host.newController()
+
+        ctrl.onFirstDown(Offset(200f, 400f), 100L)
+        ctrl.onPointerUpdate(listOf(Offset(200f, 400f), Offset(400f, 400f)), 110L)
+        assertTrue(ctrl.onPointerUpdate(emptyList(), 190L))
+        assertEquals(1, host.buzzCount)
+        assertEquals(listOf("rippleR", "to(300,400)", "R:down", "R:up", "relMod"), host.events)
+        assertTrue(host.wheels.isEmpty())
+    }
+
+    @Test
+    fun directTwoFingerPinchPansCanvasWithoutClicking() {
+        val host = FakeDirectHost()
+        val ctrl = host.newController()
+
+        ctrl.onFirstDown(Offset(200f, 400f), 100L)
+        ctrl.onPointerUpdate(listOf(Offset(200f, 400f), Offset(400f, 400f)), 110L)
+        ctrl.onPointerUpdate(listOf(Offset(150f, 400f), Offset(450f, 400f)), 150L)
+        assertEquals(DirectGesture.TwoPinch, ctrl.mode)
+        assertTrue(ctrl.onPointerUpdate(emptyList(), 200L))
+        assertTrue(host.pinchPanCount > 0)
+        assertTrue(host.wheels.isEmpty())
+        assertTrue(host.events.isEmpty())
+    }
+
+    @Test
+    fun directTwoFingerParallelSwipeUpScrollsDownAndMovesCursorFirst() {
+        val host = FakeDirectHost()
+        val ctrl = host.newController(touchSlop = 24f, densityScale = 3f)
+
+        ctrl.onFirstDown(Offset(200f, 400f), 100L)
+        ctrl.onPointerUpdate(listOf(Offset(200f, 400f), Offset(400f, 400f)), 110L)
+        assertEquals(DirectGesture.TwoPending, ctrl.mode)
+
+        // Parallel swipe UP by 60px (= 20dp -> -90 wheel units); midpoint was (300, 400)
+        ctrl.onPointerUpdate(listOf(Offset(200f, 340f), Offset(400f, 340f)), 140L)
+        assertEquals(DirectGesture.TwoScroll, ctrl.mode)
+        assertEquals(0, host.pinchPanCount)
+        assertTrue(host.wheels.isNotEmpty())
+        assertTrue(host.wheels.all { (delta, horizontal) -> delta < 0 && !horizontal })
+        // Cursor must be moved to initial midpoint ONCE, before the first wheel event
+        assertEquals("to(300,400)", host.events.first())
+        assertTrue(host.events[1].startsWith("wheel(-"))
+        assertEquals(1, host.events.count { it.startsWith("to(") })
+        assertEquals(0, host.events.count { it.startsWith("L:") || it.startsWith("R:") })
+
+        // One finger lifts -> transitions cleanly to Done
+        assertFalse(ctrl.onPointerUpdate(listOf(Offset(200f, 340f)), 170L))
+        assertEquals(DirectGesture.Done, ctrl.mode)
+        assertTrue(ctrl.onPointerUpdate(emptyList(), 190L))
+    }
+
+    @Test
+    fun directTwoFingerParallelSwipeLeftScrollsRight() {
+        val host = FakeDirectHost()
+        val ctrl = host.newController(touchSlop = 24f, densityScale = 3f)
+
+        ctrl.onFirstDown(Offset(400f, 300f), 100L)
+        ctrl.onPointerUpdate(listOf(Offset(400f, 300f), Offset(400f, 420f)), 110L)
+        ctrl.onPointerUpdate(listOf(Offset(340f, 300f), Offset(340f, 420f)), 140L)
+
+        assertEquals(DirectGesture.TwoScroll, ctrl.mode)
+        assertEquals(0, host.pinchPanCount)
+        assertTrue(host.wheels.isNotEmpty())
+        assertTrue(host.wheels.all { (delta, horizontal) -> delta > 0 && horizontal })
+        assertEquals("to(400,360)", host.events.first())
+        assertTrue(ctrl.onPointerUpdate(emptyList(), 180L))
+    }
+
+    @Test
+    fun directThumbAnchoredPinchEntersPinchWithoutWheel() {
+        val host = FakeDirectHost()
+        // 1px == 1dp, touchSlop = 8dp, twoDecisionSlop = 12dp
+        val ctrl = host.newController(touchSlop = 8f, densityScale = 1f)
+
+        ctrl.onFirstDown(Offset(100f, 100f), 100L)
+        ctrl.onPointerUpdate(listOf(Offset(100f, 100f), Offset(160f, 100f)), 110L)
+        assertEquals(DirectGesture.TwoPending, ctrl.mode)
+
+        // Finger 0 stationary (thumb), finger 1 slides out by +20dp (spanDiff = 20, moveDist = 10)
+        ctrl.onPointerUpdate(listOf(Offset(100f, 100f), Offset(180f, 100f)), 150L)
+        assertEquals(DirectGesture.TwoPinch, ctrl.mode)
+        assertTrue(host.pinchPanCount > 0)
+        assertTrue(host.wheels.isEmpty())
+        assertTrue(host.events.isEmpty())
+
+        // Once locked into TwoPinch, moving in parallel must NOT switch to TwoScroll
+        ctrl.onPointerUpdate(listOf(Offset(100f, 140f), Offset(180f, 140f)), 190L)
+        assertEquals(DirectGesture.TwoPinch, ctrl.mode)
+        assertTrue(host.wheels.isEmpty())
+        assertTrue(ctrl.onPointerUpdate(emptyList(), 220L))
+    }
+
+    @Test
+    fun directSloppyParallelScrollEntersScrollWithoutPinch() {
+        val host = FakeDirectHost()
+        // 1px == 1dp, touchSlop = 8dp, twoDecisionSlop = 12dp
+        val ctrl = host.newController(touchSlop = 8f, densityScale = 1f)
+
+        ctrl.onFirstDown(Offset(100f, 100f), 100L)
+        ctrl.onPointerUpdate(listOf(Offset(100f, 100f), Offset(100f, 160f)), 110L)
+        assertEquals(DirectGesture.TwoPending, ctrl.mode)
+
+        // Sloppy parallel scroll: finger 0 moves +14dp, finger 1 moves +17dp (moveDist = 15.5, spanDiff = 3)
+        ctrl.onPointerUpdate(listOf(Offset(100f, 114f), Offset(100f, 177f)), 150L)
+        assertEquals(DirectGesture.TwoScroll, ctrl.mode)
+        assertEquals(0, host.pinchPanCount)
+        assertTrue(host.wheels.isNotEmpty())
+        assertTrue(host.wheels.all { (delta, horizontal) -> delta > 0 && !horizontal })
+
+        // Once locked into TwoScroll, spreading fingers must NOT switch to pinch
+        ctrl.onPointerUpdate(listOf(Offset(100f, 100f), Offset(100f, 220f)), 190L)
+        assertEquals(DirectGesture.TwoScroll, ctrl.mode)
+        assertEquals(0, host.pinchPanCount)
+        assertTrue(ctrl.onPointerUpdate(emptyList(), 220L))
+    }
+}

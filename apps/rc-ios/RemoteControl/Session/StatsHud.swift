@@ -3,7 +3,8 @@ import SwiftUI
 /// Small live-stats chip under the toolbar: frame rate, round-trip time and connection path.
 /// A dark fill rather than glass, since it is read-only status and never touched.
 struct StatsHud: View {
-    let stats: LiveStats
+    @ObservedObject var telemetry: SessionTelemetry
+    private var stats: LiveStats { telemetry.stats }
 
     var body: some View {
         Text(summary)

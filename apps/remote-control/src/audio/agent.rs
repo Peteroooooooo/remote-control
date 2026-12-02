@@ -18,26 +18,35 @@ use iroh::endpoint::{Connection, SendStream};
 
 use super::{
     codec::{CODEC_OPUS, CODEC_PCM24},
-    red::RedEncoder,
-    wasapi::{CaptureLoop, CaptureState},
+    red::{MAX_RED_DATAGRAM, RedEncoder},
+    wasapi::{CaptureEvent, CaptureLoop, CaptureState},
 };
 use crate::{
     log,
-    proto::{AudioCfg, STREAM_AUDIO},
+    proto::{AudioCfg, HOST_VOL_UNCHANGED, Msg, STREAM_AUDIO},
     term_proc,
 };
 
 const CMD_CONFIG: u8 = 1;
 const CMD_STOP: u8 = 2;
+const CMD_RED_LEVEL: u8 = 3;
+const EVT_HOST_AUDIO_STATE: u8 = 0xFE;
 
 fn encode_cmd(cmd: u8, cfg: AudioCfg) -> [u8; 9] {
     let mut pkt = [0u8; 9];
     pkt[0] = cmd;
     pkt[1] = cfg.enabled as u8;
     pkt[2] = cfg.channels.clamp(1, 2);
-    pkt[3] = cfg.mute_host as u8;
-    pkt[4] = cfg.lossless as u8;
-    pkt[5..9].copy_from_slice(&cfg.max_rate_hz.to_be_bytes());
+    pkt[3] = cfg.lossless as u8;
+    pkt[4..8].copy_from_slice(&cfg.max_rate_hz.to_be_bytes());
+    pkt[8] = if cfg.host_volume <= 100 { cfg.host_volume } else { HOST_VOL_UNCHANGED };
+    pkt
+}
+
+fn encode_red_cmd(level: u8) -> [u8; 9] {
+    let mut pkt = [0u8; 9];
+    pkt[0] = CMD_RED_LEVEL;
+    pkt[1] = level.min(2);
     pkt
 }
 
@@ -45,7 +54,7 @@ fn encode_cmd(cmd: u8, cfg: AudioCfg) -> [u8; 9] {
 /// session and writes framed audio packets to stdout.
 pub fn serve() -> Result<()> {
     crate::stats::QUIET.store(true, Ordering::Relaxed);
-    let shared = Arc::new(CaptureState::new(false, 2, false, false));
+    let shared = Arc::new(CaptureState::new(false, 2, false));
     {
         let shared = shared.clone();
         std::thread::Builder::new()
@@ -56,12 +65,19 @@ pub fn serve() -> Result<()> {
                 while stdin.read_exact(&mut cmd).is_ok() {
                     match cmd[0] {
                         CMD_CONFIG => {
-                            shared.enabled.store(cmd[1] != 0, Ordering::Relaxed);
+                            let host_volume = if cmd[8] <= 100 { cmd[8] } else { HOST_VOL_UNCHANGED };
                             shared.channels.store(cmd[2].clamp(1, 2), Ordering::Relaxed);
-                            shared.mute_host.store(cmd[3] != 0, Ordering::Relaxed);
-                            shared.lossless.store(cmd[4] != 0, Ordering::Relaxed);
-                            let max_rate = u32::from_be_bytes([cmd[5], cmd[6], cmd[7], cmd[8]]);
+                            shared.lossless.store(cmd[3] != 0, Ordering::Relaxed);
+                            let max_rate = u32::from_be_bytes([cmd[4], cmd[5], cmd[6], cmd[7]]);
                             shared.max_rate_hz.store(max_rate, Ordering::Relaxed);
+                            shared.host_volume.store(host_volume, Ordering::Relaxed);
+                            if host_volume <= 100 {
+                                shared.host_volume_gen.fetch_add(1, Ordering::Relaxed);
+                            }
+                            shared.enabled.store(cmd[1] != 0, Ordering::Relaxed);
+                        }
+                        CMD_RED_LEVEL => {
+                            shared.red_level.store(cmd[1].min(2), Ordering::Relaxed);
                         }
                         CMD_STOP => break,
                         _ => {}
@@ -73,19 +89,27 @@ pub fn serve() -> Result<()> {
 
     let mut out = std::io::stdout().lock();
     let mut frame = Vec::with_capacity(4 + 8 + 16_384);
-    CaptureLoop::run(&shared, |codec, seq, ch, rate, payload| {
-        let body_len = 8 + payload.len();
-        if body_len > 65_536 {
-            return true;
+    CaptureLoop::run(&shared, |evt| match evt {
+        CaptureEvent::Packet { codec, seq, ch, rate, payload } => {
+            let body_len = 8 + payload.len();
+            if body_len > 65_536 {
+                return true;
+            }
+            frame.clear();
+            frame.extend_from_slice(&(body_len as u32).to_le_bytes());
+            frame.push(codec);
+            frame.extend_from_slice(&seq.to_be_bytes());
+            frame.push(ch);
+            frame.extend_from_slice(&rate.to_be_bytes());
+            frame.extend_from_slice(payload);
+            out.write_all(&frame).is_ok() && out.flush().is_ok()
         }
-        frame.clear();
-        frame.extend_from_slice(&(body_len as u32).to_le_bytes());
-        frame.push(codec);
-        frame.extend_from_slice(&seq.to_be_bytes());
-        frame.push(ch);
-        frame.extend_from_slice(&rate.to_be_bytes());
-        frame.extend_from_slice(payload);
-        out.write_all(&frame).is_ok() && out.flush().is_ok()
+        CaptureEvent::HostState { volume, muted } => {
+            frame.clear();
+            frame.extend_from_slice(&8u32.to_le_bytes());
+            frame.extend_from_slice(&[EVT_HOST_AUDIO_STATE, volume.min(100), muted as u8, 0, 0, 0, 0, 0]);
+            out.write_all(&frame).is_ok() && out.flush().is_ok()
+        }
     })
 }
 
@@ -103,15 +127,16 @@ impl AudioHost {
         rt: tokio::runtime::Handle,
         paused: Arc<AtomicBool>,
         red_level: Arc<AtomicU8>,
+        ctrl_tx: tokio::sync::mpsc::UnboundedSender<Msg>,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let state = Arc::new(CaptureState::new(false, 2, false, false));
+        let state = Arc::new(CaptureState::new_with_red_level(false, 2, false, red_level.clone()));
         let cfg = Arc::new(Mutex::new(AudioCfg {
             enabled: false,
             channels: 2,
-            mute_host: false,
             lossless: false,
             max_rate_hz: 0,
+            host_volume: HOST_VOL_UNCHANGED,
         }));
         let agent_stdin = Arc::new(Mutex::new(None));
 
@@ -121,9 +146,9 @@ impl AudioHost {
                 .name("audio-host".into())
                 .spawn(move || {
                     if crate::desktop::enabled() {
-                        run_service_agent(conn, rt, paused, red_level, stop, cfg, agent_stdin);
+                        run_service_agent(conn, rt, paused, red_level, ctrl_tx, stop, cfg, agent_stdin);
                     } else {
-                        run_in_process(conn, rt, paused, red_level, stop, state);
+                        run_in_process(conn, rt, paused, red_level, ctrl_tx, stop, state);
                     }
                 })
                 .ok()
@@ -133,13 +158,17 @@ impl AudioHost {
     }
 
     pub fn configure(&self, new_cfg: AudioCfg) {
-        let new_cfg = AudioCfg { channels: new_cfg.channels.clamp(1, 2), ..new_cfg };
+        let host_volume = if new_cfg.host_volume <= 100 { new_cfg.host_volume } else { HOST_VOL_UNCHANGED };
+        let new_cfg = AudioCfg { channels: new_cfg.channels.clamp(1, 2), host_volume, ..new_cfg };
         *self.cfg.lock().unwrap() = new_cfg;
-        self.state.enabled.store(new_cfg.enabled, Ordering::Relaxed);
         self.state.channels.store(new_cfg.channels, Ordering::Relaxed);
-        self.state.mute_host.store(new_cfg.mute_host, Ordering::Relaxed);
         self.state.lossless.store(new_cfg.lossless, Ordering::Relaxed);
         self.state.max_rate_hz.store(new_cfg.max_rate_hz, Ordering::Relaxed);
+        self.state.host_volume.store(new_cfg.host_volume, Ordering::Relaxed);
+        if new_cfg.host_volume <= 100 {
+            self.state.host_volume_gen.fetch_add(1, Ordering::Relaxed);
+        }
+        self.state.enabled.store(new_cfg.enabled, Ordering::Relaxed);
 
         let mut guard = self.agent_stdin.lock().unwrap();
         if let Some(stdin) = guard.as_mut() {
@@ -216,7 +245,8 @@ impl AudioSender {
             self.close_stream();
             let level = self.red_level.load(Ordering::Relaxed);
             let now_ms = self.started_at.elapsed().as_millis() as u64;
-            let pkt = self.red_enc.encode(seq, ch, payload, level, now_ms);
+            let max_red = self.conn.max_datagram_size().unwrap_or(MAX_RED_DATAGRAM).min(MAX_RED_DATAGRAM);
+            let pkt = self.red_enc.encode_with_limit(seq, ch, payload, level, now_ms, max_red);
             let _ = self.conn.send_datagram(Bytes::from(pkt));
         } else if codec == CODEC_PCM24 {
             self.red_enc.reset();
@@ -264,21 +294,27 @@ fn run_in_process(
     rt: tokio::runtime::Handle,
     paused: Arc<AtomicBool>,
     red_level: Arc<AtomicU8>,
+    ctrl_tx: tokio::sync::mpsc::UnboundedSender<Msg>,
     stop: Arc<AtomicBool>,
     state: Arc<CaptureState>,
 ) {
     let mut sender = AudioSender::new(conn.clone(), rt, paused, red_level);
     while !stop.load(Ordering::Relaxed) && conn.close_reason().is_none() {
-        if !state.enabled.load(Ordering::Relaxed) && !state.mute_host.load(Ordering::Relaxed) {
-            sender.close_stream();
-            std::thread::sleep(Duration::from_millis(50));
-            continue;
-        }
-        let r = CaptureLoop::run(&state, |codec, seq, ch, rate, payload| {
+        let r = CaptureLoop::run(&state, |evt| {
             if stop.load(Ordering::Relaxed) || conn.close_reason().is_some() {
                 return false;
             }
-            sender.send(codec, seq, ch, rate, payload);
+            match evt {
+                CaptureEvent::Packet { codec, seq, ch, rate, payload } => {
+                    sender.send(codec, seq, ch, rate, payload);
+                }
+                CaptureEvent::HostState { volume, muted } => {
+                    if !state.enabled.load(Ordering::Relaxed) {
+                        sender.close_stream();
+                    }
+                    let _ = ctrl_tx.send(Msg::HostAudioState { volume, muted });
+                }
+            }
             true
         });
         sender.close_stream();
@@ -296,24 +332,19 @@ fn run_in_process(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_service_agent(
     conn: Connection,
     rt: tokio::runtime::Handle,
     paused: Arc<AtomicBool>,
     red_level: Arc<AtomicU8>,
+    ctrl_tx: tokio::sync::mpsc::UnboundedSender<Msg>,
     stop: Arc<AtomicBool>,
     cfg: Arc<Mutex<AudioCfg>>,
     agent_stdin: Arc<Mutex<Option<File>>>,
 ) {
-    let mut sender = AudioSender::new(conn.clone(), rt, paused, red_level);
+    let mut sender = AudioSender::new(conn.clone(), rt, paused, red_level.clone());
     while !stop.load(Ordering::Relaxed) && conn.close_reason().is_none() {
-        let cur = *cfg.lock().unwrap();
-        if !cur.enabled && !cur.mute_host {
-            sender.close_stream();
-            std::thread::sleep(Duration::from_millis(50));
-            continue;
-        }
-
         let exec = match term_proc::self_piped("audio-agent") {
             Ok(e) => e,
             Err(e) => {
@@ -332,7 +363,9 @@ fn run_service_agent(
 
         let latest = *cfg.lock().unwrap();
         let init_pkt = encode_cmd(CMD_CONFIG, latest);
-        if stdin.write_all(&init_pkt).is_err() || stdin.flush().is_err() {
+        let mut last_red = red_level.load(Ordering::Relaxed).min(2);
+        let red_pkt = encode_red_cmd(last_red);
+        if stdin.write_all(&init_pkt).is_err() || stdin.write_all(&red_pkt).is_err() || stdin.flush().is_err() {
             drop(stdin);
             let _ = proc.wait();
             sleep_interruptible(&stop, Duration::from_secs(2));
@@ -354,11 +387,32 @@ fn run_service_agent(
             if stdout.read_exact(&mut body).is_err() {
                 break;
             }
-            let codec = body[0];
-            let seq = u16::from_be_bytes([body[1], body[2]]);
-            let ch = body[3].clamp(1, 2);
-            let rate = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
-            sender.send(codec, seq, ch, rate, &body[8..]);
+            let cur_red = red_level.load(Ordering::Relaxed).min(2);
+            if cur_red != last_red {
+                last_red = cur_red;
+                let mut guard = agent_stdin.lock().unwrap();
+                if let Some(stdin) = guard.as_mut() {
+                    let pkt = encode_red_cmd(cur_red);
+                    if stdin.write_all(&pkt).is_err() || stdin.flush().is_err() {
+                        *guard = None;
+                    }
+                }
+            }
+            if body[0] == EVT_HOST_AUDIO_STATE {
+                let _ = ctrl_tx.send(Msg::HostAudioState {
+                    volume: body[1].min(100),
+                    muted: body[2] != 0,
+                });
+                if !cfg.lock().unwrap().enabled {
+                    sender.close_stream();
+                }
+            } else {
+                let codec = body[0];
+                let seq = u16::from_be_bytes([body[1], body[2]]);
+                let ch = body[3].clamp(1, 2);
+                let rate = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
+                sender.send(codec, seq, ch, rate, &body[8..]);
+            }
         }
 
         sender.close_stream();
@@ -368,7 +422,7 @@ fn run_service_agent(
             let _ = s.write_all(&encode_cmd(CMD_STOP, AudioCfg::default()));
             let _ = s.flush();
         }
-        // Let the agent exit cleanly and drop HostMuteGuard before dropping `proc` (job).
+        // Let the agent exit cleanly and drop HostVolumeGuard before dropping `proc` (job).
         let proc = Arc::new(proc);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let waiter = {
@@ -387,8 +441,9 @@ fn run_service_agent(
                 true
             }
         };
+        let cur = *cfg.lock().unwrap();
         if needs_unmute
-            && cfg.lock().unwrap().mute_host
+            && cur.host_volume == 0
             && term_proc::as_user(true, super::wasapi::force_unmute_default_render).is_err()
         {
             super::wasapi::force_unmute_default_render();
@@ -407,5 +462,40 @@ fn sleep_interruptible(stop: &AtomicBool, total: Duration) {
             return;
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_cmd_carries_host_volume_in_last_byte() {
+        let cfg = AudioCfg {
+            enabled: true,
+            channels: 1,
+            lossless: true,
+            max_rate_hz: 96_000,
+            host_volume: 42,
+        };
+        let pkt = encode_cmd(CMD_CONFIG, cfg);
+        assert_eq!(pkt.len(), 9);
+        assert_eq!(pkt[0], CMD_CONFIG);
+        assert_eq!(pkt[1], 1);
+        assert_eq!(pkt[2], 1);
+        assert_eq!(pkt[3], 1);
+        assert_eq!(u32::from_be_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]), 96_000);
+        assert_eq!(pkt[8], 42);
+
+        let unchanged = encode_cmd(CMD_CONFIG, AudioCfg::default());
+        assert_eq!(unchanged[8], HOST_VOL_UNCHANGED);
+
+        let out_of_range = encode_cmd(CMD_CONFIG, AudioCfg { host_volume: 150, ..AudioCfg::default() });
+        assert_eq!(out_of_range[8], HOST_VOL_UNCHANGED);
+
+        let red = encode_red_cmd(5);
+        assert_eq!(red.len(), 9);
+        assert_eq!(red[0], CMD_RED_LEVEL);
+        assert_eq!(red[1], 2);
     }
 }

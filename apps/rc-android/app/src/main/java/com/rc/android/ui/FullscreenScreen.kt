@@ -81,6 +81,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
@@ -94,6 +96,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
@@ -107,9 +110,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -131,9 +132,14 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.rc.android.model.HostCursor
+import com.rc.android.model.HINT_NO_DISPLAY
+import com.rc.android.model.LiveStats
+import com.rc.android.model.MAX_VIRTUAL_DISPLAYS
 import com.rc.android.model.MonitorInfo
 import com.rc.android.model.QualityPrefs
 import com.rc.android.model.RcUiState
+import com.rc.android.model.SessionPhase
 import com.rc.android.model.TouchMode
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -144,30 +150,6 @@ import kotlin.math.hypot
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
-private enum class PadGesture {
-    Pending,
-    TrackpadMove,
-    Dragging,
-    LongPressed,
-    LongPressDragging,
-    TwoPending,
-    TwoPinchRemote,
-    TwoPinchLocal,
-    ThreePending,
-    Done,
-}
-
-/** One-finger direct mode on a physical desktop (see the gesture table in the handler). */
-private enum class DirectGesture {
-    Pending,
-    Pan,
-    Hold,
-    HoldDrag,
-    TwoPinch,
-    Three,
-    Done,
-}
-
 private enum class ScrollWheelDir {
     Up,
     Down,
@@ -177,10 +159,12 @@ private enum class ScrollWheelDir {
 
 private typealias ModState = KeyBarModState
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class)
 @Composable
 fun FullscreenScreen(
     state: RcUiState,
+    liveStats: State<LiveStats>,
+    hostCursor: State<HostCursor>,
     menuExpanded: Boolean,
     onMenuExpandedChange: (Boolean) -> Unit,
     onReturnToHub: () -> Unit,
@@ -188,11 +172,18 @@ fun FullscreenScreen(
     onToggleOrientation: () -> Unit,
     onSetTouchMode: (TouchMode) -> Unit,
     onUpdateQuality: ((QualityPrefs) -> QualityPrefs) -> Unit,
-    onRequestKeyframe: () -> Unit,
+    onToggleAudioEnabled: () -> Unit,
+    onSetAudioVolume: (Int, Boolean) -> Unit,
+    onToggleHostAudioMute: () -> Unit,
+    onSetHostAudioVolume: (Int, Boolean) -> Unit,
+    onSetAudioLossless: (Boolean) -> Unit,
+    onSetAudioChannels: (Int) -> Unit,
+    onSelectMonitor: (Int) -> Unit,
+    onOpenCreateVirtualDisplay: () -> Unit,
+    onCloseVirtualDisplay: (String) -> Unit,
+    onInstallVirtualDisplayDriver: () -> Unit,
     onMouseMove: (Float, Float) -> Unit,
     onMouseButton: (Int, Boolean) -> Unit,
-    onTouch: (Int, Int, Float, Float) -> Unit,
-    onTouchpad: (Int, Int, Int, Int) -> Unit,
     onPen: (Int, Float, Float, Float, Int, Int, Int) -> Unit,
     onWheel: (Int, Boolean) -> Unit,
     onSendText: (String) -> Unit,
@@ -223,18 +214,13 @@ fun FullscreenScreen(
     var lastCapsuleTouchMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var capsuleDimmed by remember { mutableStateOf(false) }
     var inputBarOpen by remember { mutableStateOf(initialInputBarOpen) }
-    var imeWanted by remember { mutableStateOf(initialInputBarOpen) }
+    var imeWanted by remember { mutableStateOf(false) }
     var pcKeyboardOpen by remember { mutableStateOf(false) }
 
-    /** Capsule keyboard button / 3-finger tap: open the bar + phone keyboard, or close everything. */
+    /** Capsule keyboard button / 3-finger tap: open the bar (the user picks a keyboard on it), or close everything. */
     fun toggleKeyboard() {
-        if (inputBarOpen) {
-            inputBarOpen = false
-            imeWanted = false
-        } else {
-            inputBarOpen = true
-            imeWanted = !hasHardwareKeyboard
-        }
+        inputBarOpen = !inputBarOpen
+        imeWanted = false
     }
     var imeEverShownForBar by remember { mutableStateOf(false) }
     var keyBarBottomPx by remember { mutableIntStateOf(0) }
@@ -330,14 +316,11 @@ fun FullscreenScreen(
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var panX by remember { mutableFloatStateOf(0f) }
     var panY by remember { mutableFloatStateOf(0f) }
-    var trackpadTouchActive by remember { mutableStateOf(false) }
 
     var cursorNormX by remember { mutableFloatStateOf(0.5f) }
     var cursorNormY by remember { mutableFloatStateOf(0.5f) }
-    var isDraggingVisual by remember { mutableStateOf(false) }
 
     val scope = rememberCoroutineScope()
-    var flingJob by remember { mutableStateOf<Job?>(null) }
 
     var tapPos by remember { mutableStateOf<Offset?>(null) }
     var tapIsRight by remember { mutableStateOf(false) }
@@ -439,7 +422,7 @@ fun FullscreenScreen(
         applyInitialWindowFocus(videoContainerSize)
     }
 
-    LaunchedEffect(state.activeWindow?.hwnd, state.virtualDisplay.active) {
+    LaunchedEffect(state.activeWindow?.hwnd) {
         val win = state.activeWindow
         if (win != null && win.hasBounds) {
             cursorNormX = (win.rx + win.rw * 0.5f).coerceIn(0f, 1f)
@@ -512,34 +495,45 @@ fun FullscreenScreen(
 
     // Move the picture so the spot being typed into stays between the key bar (under the
     // capsule at the top) and the phone keyboard (at the bottom).
+    // Wrapped in derivedStateOf so cursorNormX/Y, lastTapNormX/Y and viewport states are
+    // never read in FullscreenScreen's root composition scope while the keyboard/bar is closed.
     val liftMarginPx = with(density) { 20.dp.toPx() }
-    val focusNormX = if (state.touchMode == TouchMode.Direct) lastTapNormX else cursorNormX
-    val focusNormY = if (state.touchMode == TouchMode.Direct) lastTapNormY else cursorNormY
     val coveredPx = if (imeVisible) imeBottomPx else 0
     val topCoveredPx = if (inputBarOpen) keyBarBottomPx else 0
-    val rawImeLiftY = remember(coveredPx, topCoveredPx, focusNormX, focusNormY, videoContainerSize, zoomScale, panX, panY) {
-        if ((coveredPx <= 0 && topCoveredPx <= 0) || videoContainerSize.height <= 0) {
-            0f
-        } else {
-            val ch = videoContainerSize.height.toFloat()
-            val curScreen = mapStreamToScreen(
-                nx = focusNormX,
-                ny = focusNormY,
-                cw = videoContainerSize.width.toFloat(),
-                ch = ch,
-                sw = state.streamMeta.width,
-                sh = state.streamMeta.height,
-                scale = zoomScale,
-                px = panX,
-                py = panY,
-            )
-            val visibleTop = topCoveredPx + liftMarginPx
-            val visibleBottom = (ch - coveredPx - liftMarginPx).coerceAtLeast(visibleTop)
-            when {
-                curScreen == null -> 0f
-                curScreen.y > visibleBottom -> -(curScreen.y - visibleBottom).coerceAtMost(coveredPx.toFloat())
-                curScreen.y < visibleTop -> (visibleTop - curScreen.y).coerceAtMost(topCoveredPx.toFloat())
-                else -> 0f
+    val rawImeLiftY by remember(
+        coveredPx,
+        topCoveredPx,
+        liftMarginPx,
+        state.touchMode,
+        state.streamMeta.width,
+        state.streamMeta.height,
+    ) {
+        derivedStateOf {
+            if ((coveredPx <= 0 && topCoveredPx <= 0) || videoContainerSize.height <= 0) {
+                0f
+            } else {
+                val focusNormX = if (state.touchMode == TouchMode.Direct) lastTapNormX else cursorNormX
+                val focusNormY = if (state.touchMode == TouchMode.Direct) lastTapNormY else cursorNormY
+                val ch = videoContainerSize.height.toFloat()
+                val curScreen = mapStreamToScreen(
+                    nx = focusNormX,
+                    ny = focusNormY,
+                    cw = videoContainerSize.width.toFloat(),
+                    ch = ch,
+                    sw = state.streamMeta.width,
+                    sh = state.streamMeta.height,
+                    scale = zoomScale,
+                    px = panX,
+                    py = panY,
+                )
+                val visibleTop = topCoveredPx + liftMarginPx
+                val visibleBottom = (ch - coveredPx - liftMarginPx).coerceAtLeast(visibleTop)
+                when {
+                    curScreen == null -> 0f
+                    curScreen.y > visibleBottom -> -(curScreen.y - visibleBottom).coerceAtMost(coveredPx.toFloat())
+                    curScreen.y < visibleTop -> (visibleTop - curScreen.y).coerceAtMost(topCoveredPx.toFloat())
+                    else -> 0f
+                }
             }
         }
     }
@@ -550,12 +544,12 @@ fun FullscreenScreen(
     )
 
     val currentState by rememberUpdatedState(state)
+    // Only a show/hide change recomposes; the position is read at placement / draw time.
+    val hostCursorVisible by remember(hostCursor) { derivedStateOf { hostCursor.value.visible } }
     val currentMenuExpanded by rememberUpdatedState(menuExpanded)
     val currentOnMenuExpandedChange by rememberUpdatedState(onMenuExpandedChange)
     val currentOnMouseMove by rememberUpdatedState(onMouseMove)
     val currentOnMouseButton by rememberUpdatedState(onMouseButton)
-    val currentOnTouch by rememberUpdatedState(onTouch)
-    val currentOnTouchpad by rememberUpdatedState(onTouchpad)
     val currentOnPen by rememberUpdatedState(onPen)
     val currentOnWheel by rememberUpdatedState(onWheel)
 
@@ -725,804 +719,360 @@ fun FullscreenScreen(
         allowDirectMultiTouch: Boolean,
     ): Modifier = this.pointerInput(allowDirectMultiTouch) {
         val touchSlop = viewConfiguration.touchSlop
-        val longPressTimeoutMs = 380L
-        val doubleTapWindowMs = 260L
-        var lastTapUpMs = 0L
-        var lastTapUpPos = Offset.Zero
+        val dragMicroSlopPx = with(density) { 6.dp.toPx() }
+        var pendingTapJob: Job? = null
 
-        awaitEachGesture {
-            val firstDown = awaitFirstDown(requireUnconsumed = false)
-            firstDown.consume()
-            // Touching the picture puts the capsule away at once (small + faded).
-            capsuleDimmed = true
-            userAdjustedViewport = true
-            flingJob?.cancel()
-            flingJob = null
-
-            if (currentMenuExpanded) {
-                currentOnMenuExpandedChange(false)
-                do {
-                    val ev = awaitPointerEvent()
-                    ev.changes.forEach { it.consume() }
-                } while (ev.changes.any { it.pressed })
-                return@awaitEachGesture
-            }
-
-            // 1. Hardware Stylus / Pen path (PT_PEN with pressure in BOTH modes)
-            if (allowDirectMultiTouch && (firstDown.type == PointerType.Stylus || firstDown.type == PointerType.Eraser)) {
-                val flags = if (firstDown.type == PointerType.Eraser) 2 else 0
-                liveMapToStream(firstDown.position)?.let { (nx, ny) ->
-                    currentOnPen(1, nx, ny, firstDown.pressure, 0, 0, flags)
+        lateinit var trackpadCtrl: TrackpadGestureController
+        trackpadCtrl = TrackpadGestureController(
+            touchSlop = touchSlop,
+            dragMicroSlopPx = dragMicroSlopPx,
+            doubleTapMaxDistPx = doubleTapMaxDistPx,
+            pinchSlopPx = pinchSlopPx,
+            densityScale = density.density,
+            callbacks = object : TrackpadCallbacks {
+                override fun currentCursor(): Pair<Float, Float> = cursorNormX to cursorNormY
+                override fun sendMouseMove(nx: Float, ny: Float) {
+                    currentOnMouseMove(nx, ny)
                 }
-                var lastNorm = liveMapToStream(firstDown.position) ?: (0.5f to 0.5f)
-                try {
-                    while (true) {
+                override fun sendMouseButton(button: Int, down: Boolean) {
+                    currentOnMouseButton(button, down)
+                }
+                override fun applyTrackpadDelta(dx: Float, dy: Float, dtMs: Float, forceSend: Boolean) {
+                    applyVentoTrackpadDelta(dx, dy, dtMs) { nx, ny ->
+                        currentOnMouseMove(nx, ny)
+                    }
+                }
+                override fun onLocalPinchPan(centroid: Offset, prevCentroid: Offset?, span: Float, prevSpan: Float) {
+                    applyLocalPinchPan(centroid, prevCentroid, span, prevSpan, recenterCursor = true)
+                }
+                override fun sendWheel(delta: Int, horizontal: Boolean) {
+                    currentOnWheel(delta, horizontal)
+                }
+                override fun onTapDragArmedHaptic() {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                }
+                override fun onLongPressRightBuzz() {
+                    holdBuzz()
+                }
+                override fun onRightClickHaptic() {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                }
+                override fun onThreeFingerHaptic() {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                }
+                override fun onRippleAtCursor(isRight: Boolean) {
+                    val rPos = liveStreamToScreen(cursorNormX, cursorNormY) ?: return
+                    triggerRipple(rPos, isRight = isRight)
+                }
+                override fun onReleaseModifiers() {
+                    releaseArmedModifiers()
+                }
+                override fun onToggleKeyboard() {
+                    toggleKeyboard()
+                }
+                override fun schedulePendingTapFlush(token: Long, delayMs: Long) {
+                    pendingTapJob?.cancel()
+                    pendingTapJob = scope.launch {
+                        delay(delayMs)
+                        trackpadCtrl.onPendingTapTimeout(token)
+                    }
+                }
+                override fun cancelPendingTapFlush() {
+                    pendingTapJob?.cancel()
+                    pendingTapJob = null
+                }
+            },
+        )
+
+        try {
+            awaitEachGesture {
+                val firstDown = awaitFirstDown(requireUnconsumed = false)
+                firstDown.consume()
+                // Touching the picture puts the capsule away at once (small + faded).
+                capsuleDimmed = true
+                userAdjustedViewport = true
+
+                if (currentMenuExpanded) {
+                    trackpadCtrl.cancelPendingTap()
+                    currentOnMenuExpandedChange(false)
+                    do {
                         val ev = awaitPointerEvent()
                         ev.changes.forEach { it.consume() }
-                        val pen = ev.changes.firstOrNull { it.id == firstDown.id } ?: ev.changes.firstOrNull()
-                        if (pen == null || !pen.pressed) {
-                            val endNorm = pen?.let { liveMapToStream(it.position) } ?: lastNorm
-                            currentOnPen(3, endNorm.first, endNorm.second, 0f, 0, 0, flags)
-                            break
+                    } while (ev.changes.any { it.pressed })
+                    return@awaitEachGesture
+                }
+
+                // 1. Hardware Stylus / Pen path (PT_PEN with pressure in BOTH modes)
+                if (allowDirectMultiTouch && (firstDown.type == PointerType.Stylus || firstDown.type == PointerType.Eraser)) {
+                    trackpadCtrl.flushPendingTap()
+                    val flags = if (firstDown.type == PointerType.Eraser) 2 else 0
+                    liveMapToStream(firstDown.position)?.let { (nx, ny) ->
+                        currentOnPen(1, nx, ny, firstDown.pressure, 0, 0, flags)
+                    }
+                    var lastNorm = liveMapToStream(firstDown.position) ?: (0.5f to 0.5f)
+                    try {
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            ev.changes.forEach { it.consume() }
+                            val pen = ev.changes.firstOrNull { it.id == firstDown.id } ?: ev.changes.firstOrNull()
+                            if (pen == null || !pen.pressed) {
+                                val endNorm = pen?.let { liveMapToStream(it.position) } ?: lastNorm
+                                currentOnPen(3, endNorm.first, endNorm.second, 0f, 0, 0, flags)
+                                break
+                            }
+                            for (h in pen.historical) {
+                                liveMapToStream(h.position)?.let { (nx, ny) ->
+                                    lastNorm = nx to ny
+                                    currentOnPen(2, nx, ny, pen.pressure, 0, 0, flags)
+                                }
+                            }
+                            liveMapToStream(pen.position)?.let { (nx, ny) ->
+                                lastNorm = nx to ny
+                                currentOnPen(2, nx, ny, pen.pressure, 0, 0, flags)
+                            }
                         }
-                        liveMapToStream(pen.position)?.let { (nx, ny) ->
-                            lastNorm = nx to ny
-                            currentOnPen(2, nx, ny, pen.pressure, 0, 0, flags)
+                    } finally {
+                        // Nothing lingering
+                    }
+                    return@awaitEachGesture
+                }
+
+                // 2. Direct Touch Mode
+                //    1-finger tap = left-click, 1-finger drag = immediate left-drag,
+                //    1-finger long-press (350ms) / 2-finger tap = right-click, 2-finger pinch/drag = zoom & pan.
+                val useDirect = allowDirectMultiTouch && currentState.touchMode == TouchMode.Direct
+
+                if (useDirect) {
+                    trackpadCtrl.flushPendingTap()
+                    var edgeJob: Job? = null
+                    var dragPos = firstDown.position
+
+                    fun moveMouseTo(pos: Offset) {
+                        liveMapToStream(pos)?.let { (x, y) ->
+                            lastTapNormX = x
+                            lastTapNormY = y
+                            currentOnMouseMove(x, y)
                         }
                     }
-                } finally {
-                    // Nothing lingering
+
+                    val directCtrl = DirectGestureController(
+                        touchSlop = touchSlop,
+                        pinchSlopPx = pinchSlopPx,
+                        densityScale = density.density,
+                        callbacks = object : DirectCallbacks {
+                            override fun onMouseTo(pos: Offset) = moveMouseTo(pos)
+                            override fun sendMouseButton(button: Int, down: Boolean) {
+                                currentOnMouseButton(button, down)
+                            }
+                            override fun onLocalPinchPan(
+                                centroid: Offset,
+                                prevCentroid: Offset?,
+                                span: Float,
+                                prevSpan: Float,
+                            ) {
+                                applyLocalPinchPan(centroid, prevCentroid, span, prevSpan, recenterCursor = false)
+                            }
+                            override fun sendWheel(delta: Int, horizontal: Boolean) {
+                                currentOnWheel(delta, horizontal)
+                            }
+                            override fun onDragStarted(pos: Offset) {
+                                dragPos = pos
+                                edgeJob?.cancel()
+                                edgeJob = scope.launch {
+                                    while (true) {
+                                        delay(16L)
+                                        if (edgeAutoPan(dragPos)) moveMouseTo(dragPos)
+                                    }
+                                }
+                            }
+                            override fun onDragMoved(pos: Offset) {
+                                dragPos = pos
+                            }
+                            override fun onDragEnded() {
+                                edgeJob?.cancel()
+                                edgeJob = null
+                            }
+                            override fun onHoldBuzz() = holdBuzz()
+                            override fun onThreeFingerHaptic() {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
+                            override fun onRipple(pos: Offset, isRight: Boolean) {
+                                triggerRipple(pos, isRight = isRight)
+                            }
+                            override fun onReleaseModifiers() = releaseArmedModifiers()
+                            override fun onToggleKeyboard() = toggleKeyboard()
+                        },
+                    )
+
+                    directCtrl.onFirstDown(firstDown.position, SystemClock.uptimeMillis())
+                    try {
+                        while (true) {
+                            val remaining = directCtrl.longPressRemainingMs(SystemClock.uptimeMillis())
+                            val event = if (remaining != null) {
+                                withTimeoutOrNull(remaining) { awaitPointerEvent() }
+                            } else {
+                                awaitPointerEvent()
+                            }
+                            if (event == null) {
+                                directCtrl.onLongPressTimeout()
+                                continue
+                            }
+                            event.changes.forEach { it.consume() }
+                            val pressed = event.changes.filter { it.pressed }.map { it.position }
+                            if (directCtrl.onPointerUpdate(pressed, SystemClock.uptimeMillis())) {
+                                break
+                            }
+                        }
+                    } finally {
+                        edgeJob?.cancel()
+                        directCtrl.onGestureFinally()
+                    }
+                    return@awaitEachGesture
                 }
-                return@awaitEachGesture
-            }
 
-            // 2. Direct Touch Mode — 100% genuine Windows native multi-touch (PT_TOUCH)
-            //    NEVER converts touches into mouse clicks or jumps the mouse cursor!
-            //    - Virtual Phone Display: pure 10-finger Windows native multi-touch passthrough
-            //      (native tap, inertial scroll, long-press right-click, 2-finger pinch/pan/rotate in apps).
-            //    - Physical Desktop: 1-finger goes straight to Windows native PT_TOUCH at exact zoomed
-            //      coordinates; 2-finger cancels any pending 1st touch cleanly (PT_TOUCH CANCEL) and
-            //      performs smooth local GPU pinch-zoom & 2-finger pan.
-            val useDirect = allowDirectMultiTouch && currentState.touchMode == TouchMode.Direct
-
-            // Direct mode on a physical desktop: the phone screen is a window onto the PC.
-            //   tap = touch tap where the finger went down
-            //   1-finger drag = move the zoomed picture (any direction)
-            //   hold still, buzz, then drag = left-button drag (select text, drag files/windows)
-            //   hold still, buzz, lift = right click
-            //   2-finger pinch / drag = zoom & pan the picture (scrolling uses the bottom-right wheel)
-            //   3-finger tap = keyboard
-            // Nothing is sent until the gesture is known, so a pan or a hold never leaves a
-            // half-made touch on the PC.
-            if (useDirect && !currentState.virtualDisplay.active) {
-                val startPos = firstDown.position
-                val downMs = SystemClock.uptimeMillis()
-                val holdMoveSlop = touchSlop * 0.35f
-                var mode = DirectGesture.Pending
-                var prevPos = startPos
-                var lastDragPos = startPos
-                var edgeJob: Job? = null
-                var prevCentroid: Offset? = null
-                var prevSpan = 0f
-                var threeDownMs = 0L
-
-                fun mouseTo(pos: Offset) {
-                    liveMapToStream(pos)?.let { (x, y) -> currentOnMouseMove(x, y) }
+                // 3. Precision Trackpad Mode (laptop Precision Touchpad: deferred Tap 1 for tap-and-drag,
+                //    no cursor fling, long-press / 2-finger tap = right-click, 2-finger pinch/pan canvas)
+                // The mouse at the computer may have moved the cursor: start from where it shows.
+                hostCursor.value.takeIf { it.visible }?.let {
+                    cursorNormX = it.normX
+                    cursorNormY = it.normY
                 }
-
+                trackpadCtrl.onFirstDown(firstDown.position, SystemClock.uptimeMillis())
                 try {
                     while (true) {
-                        val event = if (mode == DirectGesture.Pending) {
-                            val remaining = (longPressTimeoutMs - (SystemClock.uptimeMillis() - downMs)).coerceAtLeast(1L)
+                        val remaining = trackpadCtrl.longPressRemainingMs(SystemClock.uptimeMillis())
+                        val event = if (remaining != null) {
                             withTimeoutOrNull(remaining) { awaitPointerEvent() }
                         } else {
                             awaitPointerEvent()
                         }
                         if (event == null) {
-                            mode = DirectGesture.Hold
-                            holdBuzz()
-                            triggerRipple(startPos, isRight = true)
+                            trackpadCtrl.onLongPressTimeout()
                             continue
                         }
                         event.changes.forEach { it.consume() }
-                        val pressed = event.changes.filter { it.pressed }
-
-                        if (pressed.isEmpty()) {
-                            val upMs = SystemClock.uptimeMillis()
-                            when (mode) {
-                                DirectGesture.Pending -> {
-                                    liveMapToStream(startPos)?.let { (tx, ty) ->
-                                        lastTapNormX = tx
-                                        lastTapNormY = ty
-                                        currentOnTouch(0, 0, tx, ty)
-                                        scope.launch {
-                                            delay(25L)
-                                            currentOnTouch(0, 2, tx, ty)
-                                        }
-                                    }
-                                    releaseArmedModifiers()
-                                }
-                                DirectGesture.Hold -> {
-                                    mouseTo(startPos)
-                                    currentOnMouseButton(1, true)
-                                    currentOnMouseButton(1, false)
-                                    releaseArmedModifiers()
-                                }
-                                DirectGesture.HoldDrag -> {
-                                    mouseTo(lastDragPos)
-                                    currentOnMouseButton(0, false)
-                                    releaseArmedModifiers()
-                                }
-                                DirectGesture.Three -> if (upMs - threeDownMs <= 300L) {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    toggleKeyboard()
-                                }
-                                else -> {}
-                            }
-                            mode = DirectGesture.Done
+                        val pressed = event.changes.filter { it.pressed }.map { it.position }
+                        if (trackpadCtrl.onPointerUpdate(pressed, SystemClock.uptimeMillis())) {
                             break
                         }
+                    }
+                } finally {
+                    trackpadCtrl.onGestureFinally()
+                }
+            }
+        } finally {
+            trackpadCtrl.cancelPendingTap()
+        }
+    }
 
-                        // Hold modes belong to the first finger; extra fingers are ignored.
-                        if (mode == DirectGesture.Hold || mode == DirectGesture.HoldDrag) {
-                            val f = event.changes.firstOrNull { it.id == firstDown.id } ?: continue
-                            if (!f.pressed) continue
-                            if (mode == DirectGesture.Hold && (f.position - startPos).getDistance() > holdMoveSlop) {
-                                mouseTo(startPos)
-                                currentOnMouseButton(0, true)
-                                mode = DirectGesture.HoldDrag
-                                edgeJob = scope.launch {
-                                    while (true) {
-                                        delay(16L)
-                                        if (edgeAutoPan(lastDragPos)) mouseTo(lastDragPos)
-                                    }
-                                }
-                            }
-                            if (mode == DirectGesture.HoldDrag && f.position != lastDragPos) {
-                                lastDragPos = f.position
-                                mouseTo(f.position)
-                            }
-                            continue
-                        }
-
-                        if (pressed.size >= 3) {
-                            if (mode != DirectGesture.Three && mode != DirectGesture.Done) {
-                                mode = DirectGesture.Three
-                                threeDownMs = SystemClock.uptimeMillis()
-                            }
-                            continue
-                        }
-
-                        if (pressed.size == 2) {
-                            val centroid = Offset(
-                                (pressed[0].position.x + pressed[1].position.x) * 0.5f,
-                                (pressed[0].position.y + pressed[1].position.y) * 0.5f,
+    @Composable
+    fun CursorOverlay() {
+        val showLocalCursor = state.cursorVisible && state.touchMode == TouchMode.Trackpad
+        val showHostCursor = hostCursorVisible
+        val showCursor = showLocalCursor || showHostCursor
+        val hasContainer = videoContainerSize.width > 0 && videoContainerSize.height > 0
+        if (!showCursor || !hasContainer) return
+        val glyph = state.cursorGlyphs[state.currentCursorId]
+        // Phone px per host desktop px: the cursor image arrives at the size the host shows it,
+        // so drawing it at this scale makes it as large as on the remote screen, zoom included.
+        val hostToScreen = hostDesktopToScreenScale(
+            cw = videoContainerSize.width.toFloat(),
+            ch = videoContainerSize.height.toFloat(),
+            sw = state.streamMeta.width,
+            sh = state.streamMeta.height,
+            monitor = state.monitors.getOrNull(state.currentMonitorIndex),
+            zoom = zoomScale,
+        )
+        val minCursorSidePx = with(density) { MIN_CURSOR_BOX_DP.dp.toPx() }
+        if (glyph != null) {
+            // Size depends only on glyph & zoom; read cursor coordinates inside Modifier.offset { ... }
+            // so trackpad motion skips Compose recomposition completely (placement phase only).
+            val baseRect = computeCursorOverlayRect(
+                cursorX = 0f,
+                cursorY = 0f,
+                rawW = glyph.width,
+                rawH = glyph.height,
+                dispW = glyph.displayWidth,
+                dispH = glyph.displayHeight,
+                hotX = glyph.hotX,
+                hotY = glyph.hotY,
+                hostToScreen = hostToScreen,
+                minCursorSidePx = minCursorSidePx,
+            )
+            val hotShiftX = glyph.hotX * (baseRect.drawW.toFloat() / glyph.width.coerceAtLeast(1))
+            val hotShiftY = glyph.hotY * (baseRect.drawH.toFloat() / glyph.height.coerceAtLeast(1))
+            Image(
+                bitmap = glyph.bitmap,
+                contentDescription = null,
+                contentScale = ContentScale.FillBounds,
+                filterQuality = FilterQuality.Medium,
+                modifier = Modifier
+                    .offset {
+                        val hc = hostCursor.value
+                        val curX = if (hc.visible) hc.normX else cursorNormX
+                        val curY = if (hc.visible) hc.normY else cursorNormY
+                        val pos = liveStreamToScreen(curX, curY)
+                        if (pos != null) {
+                            IntOffset(
+                                (pos.x - hotShiftX).roundToInt(),
+                                (pos.y - hotShiftY).roundToInt(),
                             )
-                            val span = (pressed[0].position - pressed[1].position).getDistance()
-                            when (mode) {
-                                DirectGesture.Pending, DirectGesture.Pan -> {
-                                    mode = DirectGesture.TwoPinch
-                                    prevCentroid = centroid
-                                    prevSpan = span
-                                }
-                                DirectGesture.TwoPinch -> {
-                                    applyLocalPinchPan(centroid, prevCentroid, span, prevSpan, recenterCursor = false)
-                                    prevCentroid = centroid
-                                    prevSpan = span
-                                }
-                                else -> {}
-                            }
-                            continue
-                        }
-
-                        // One finger down.
-                        val p = pressed[0]
-                        when (mode) {
-                            DirectGesture.Pending -> if ((p.position - startPos).getDistance() > touchSlop) {
-                                mode = DirectGesture.Pan
-                                prevPos = p.position
-                            }
-                            DirectGesture.Pan -> {
-                                applyLocalPinchPan(p.position, prevPos, 1f, 1f, recenterCursor = false)
-                                prevPos = p.position
-                            }
-                            DirectGesture.TwoPinch -> mode = DirectGesture.Done
-                            else -> {}
+                        } else {
+                            IntOffset.Zero
                         }
                     }
-                } finally {
-                    edgeJob?.cancel()
-                    // Cancelled mid-gesture (e.g. the screen went away): never leave a button held.
-                    if (mode == DirectGesture.HoldDrag) currentOnMouseButton(0, false)
-                }
-                return@awaitEachGesture
-            }
-
-            if (useDirect) {
-                val isVirtualDisplay = currentState.virtualDisplay.active
-                val activeSlots = HashMap<PointerId, Int>()
-                val lastNormBySlot = HashMap<Int, Pair<Float, Float>>()
-                val usedSlots = BooleanArray(10)
-
-                fun allocSlot(pid: PointerId): Int? {
-                    activeSlots[pid]?.let { return it }
-                    for (i in 0 until 10) {
-                        if (!usedSlots[i]) {
-                            usedSlots[i] = true
-                            activeSlots[pid] = i
-                            return i
-                        }
-                    }
-                    return null
-                }
-
-                fun cancelAllNativeTouches() {
-                    if (activeSlots.isEmpty()) return
-                    val entries = activeSlots.entries.toList()
-                    for ((pid, slot) in entries) {
-                        val (lx, ly) = lastNormBySlot[slot] ?: (0.5f to 0.5f)
-                        currentOnTouch(slot, 3, lx, ly) // POINTER_FLAG_UP | POINTER_FLAG_CANCELED
-                        usedSlots[slot] = false
-                        lastNormBySlot.remove(slot)
-                        activeSlots.remove(pid)
-                    }
-                }
-
-                val startPos = firstDown.position
-                val downMs = SystemClock.uptimeMillis()
-                var maxSingleTravel = 0f
-                var sawMultiFinger = false
-                var localPinchActive = false
-                var threeFingerDownMs = 0L
-                var threeFingerTapEligible = false
-                var prevCentroid: Offset? = null
-                var prevPinchSpan = 0f
-
-                // Send immediate 1st finger PT_TOUCH DOWN with zero latency
-                liveMapToStream(firstDown.position)?.let { (nx, ny) ->
-                    val slot = allocSlot(firstDown.id)
-                    if (slot != null) {
-                        lastNormBySlot[slot] = nx to ny
-                        currentOnTouch(slot, 0, nx, ny)
-                    }
-                }
-
-                try {
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        event.changes.forEach { it.consume() }
-                        val pressed = event.changes.filter { it.pressed }
-
-                        // All fingers lifted: finalize any active native touches or 3-finger tap
-                        if (pressed.isEmpty()) {
-                            val upMs = SystemClock.uptimeMillis()
-                            if (threeFingerTapEligible && upMs - threeFingerDownMs <= 280L) {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                toggleKeyboard()
-                            }
-                            if (!localPinchActive) {
-                                // A tap lifts where it went down: finger jitter must not turn it into a pan.
-                                val stillTap = !sawMultiFinger && maxSingleTravel <= touchSlop
-                                for (change in event.changes) {
-                                    val slot = activeSlots.remove(change.id) ?: continue
-                                    val endNorm = (if (stillTap) lastNormBySlot[slot] else null)
-                                        ?: liveMapToStream(change.position)
-                                        ?: lastNormBySlot[slot]
-                                        ?: (0.5f to 0.5f)
-                                    currentOnTouch(slot, 2, endNorm.first, endNorm.second)
-                                    usedSlots[slot] = false
-                                    lastNormBySlot.remove(slot)
-                                }
-                                cancelAllNativeTouches()
-                                if (!sawMultiFinger && maxSingleTravel <= touchSlop && (upMs - downMs) <= 350L) {
-                                    liveMapToStream(startPos)?.let { (tx, ty) ->
-                                        lastTapNormX = tx
-                                        lastTapNormY = ty
-                                    }
-                                    releaseArmedModifiers()
-                                }
-                            }
-                            break
-                        }
-
-                        // Physical desktop: 2+ fingers switch cleanly to local GPU pinch-zoom & pan
-                        // (3-finger quick tap toggles keyboard)
-                        if (!isVirtualDisplay && pressed.size >= 2) {
-                            sawMultiFinger = true
-                            if (!localPinchActive) {
-                                cancelAllNativeTouches()
-                                localPinchActive = true
-                            }
-                            if (pressed.size >= 3) {
-                                if (threeFingerDownMs == 0L) {
-                                    threeFingerDownMs = SystemClock.uptimeMillis()
-                                    threeFingerTapEligible = true
-                                }
-                                prevCentroid = null
-                            } else {
-                                threeFingerTapEligible = false
-                                val centroid = Offset(
-                                    (pressed[0].position.x + pressed[1].position.x) * 0.5f,
-                                    (pressed[0].position.y + pressed[1].position.y) * 0.5f,
-                                )
-                                val span = (pressed[0].position - pressed[1].position).getDistance()
-                                if (prevCentroid != null) {
-                                    applyLocalPinchPan(centroid, prevCentroid, span, prevPinchSpan)
-                                }
-                                prevCentroid = centroid
-                                prevPinchSpan = span
-                            }
-                            continue
-                        }
-
-                        if (localPinchActive) {
-                            // Once a gesture entered local pinch-zoom on physical desktop, ignore the
-                            // trailing single finger lift so lifting one finger first never triggers a tap.
-                            prevCentroid = null
-                            continue
-                        }
-
-                        // Pure native Windows PT_TOUCH forwarding (1-finger on physical desktop,
-                        // or 1..10 simultaneous fingers on Virtual Phone Display)
-                        if (pressed.size >= 2) {
-                            sawMultiFinger = true
-                        } else if (!sawMultiFinger) {
-                            val dist = (pressed[0].position - startPos).getDistance()
-                            if (dist > maxSingleTravel) maxSingleTravel = dist
-                        }
-
-                        for (change in event.changes) {
-                            val wasActive = activeSlots.containsKey(change.id)
-                            if (change.pressed && !wasActive) {
-                                val slot = allocSlot(change.id) ?: continue
-                                val norm = liveMapToStream(change.position) ?: continue
-                                lastNormBySlot[slot] = norm
-                                currentOnTouch(slot, 0, norm.first, norm.second)
-                            } else if (change.pressed && wasActive) {
-                                // One finger still inside the touch slop: hold the contact where it
-                                // went down so the PC sees a clean tap, not a tiny drag.
-                                if (!sawMultiFinger && maxSingleTravel <= touchSlop) continue
-                                val slot = activeSlots[change.id] ?: continue
-                                val norm = liveMapToStream(change.position) ?: continue
-                                val prev = lastNormBySlot[slot]
-                                if (prev == null || abs(norm.first - prev.first) > 1e-5f || abs(norm.second - prev.second) > 1e-5f) {
-                                    lastNormBySlot[slot] = norm
-                                    currentOnTouch(slot, 1, norm.first, norm.second)
-                                }
-                            } else if (!change.pressed && wasActive) {
-                                val slot = activeSlots.remove(change.id) ?: continue
-                                val endNorm = liveMapToStream(change.position)
-                                    ?: lastNormBySlot[slot]
-                                    ?: (0.5f to 0.5f)
-                                currentOnTouch(slot, 2, endNorm.first, endNorm.second)
-                                usedSlots[slot] = false
-                                lastNormBySlot.remove(slot)
-                            }
-                        }
-                    }
-                } finally {
-                    cancelAllNativeTouches()
-                }
-                return@awaitEachGesture
-            }
-
-            // 3. Precision Trackpad Mode (Vento curve + Hover Assist; 2-finger pinch/pan canvas; bottom-right wheel scrolls)
-            val startPos = firstDown.position
-            val downTime = SystemClock.uptimeMillis()
-            val isDoubleTapCandidate =
-                (downTime - lastTapUpMs) <= doubleTapWindowMs &&
-                (startPos - lastTapUpPos).getDistance() <= doubleTapMaxDistPx
-
-            var mode = PadGesture.Pending
-            var prevSinglePos = startPos
-            var prevMoveMs = downTime
-            var lastMouseSentMs = 0L
-            var leftButtonDown = false
-            var ptpPinchActive = false
-
-            var velPxPerMsX = 0f
-            var velPxPerMsY = 0f
-
-            var multiDownMs = 0L
-            var multiStartCentroid = Offset.Zero
-            var multiStartSpan = 0f
-            var prevCentroid: Offset? = null
-            var prevPinchSpan = 0f
-
-            fun sendMouseMoveThrottled(nx: Float, ny: Float, force: Boolean = false) {
-                val now = SystemClock.uptimeMillis()
-                if (force || now - lastMouseSentMs >= 7L) {
-                    currentOnMouseMove(nx, ny)
-                    lastMouseSentMs = now
-                }
-            }
-
-            fun startCursorFling(upMs: Long) {
-                if (upMs - prevMoveMs > 60L) return
-                val speedDpPerMs = hypot(velPxPerMsX, velPxPerMsY) / density.density
-                if (speedDpPerMs < 0.72f) return
-                var vx = velPxPerMsX * 12f
-                var vy = velPxPerMsY * 12f
-                flingJob = scope.launch {
-                    repeat(12) {
-                        delay(12L)
-                        if (hypot(vx, vy) < 1.5f) return@launch
-                        applyVentoTrackpadDelta(vx, vy, 12f) { nx, ny ->
-                            currentOnMouseMove(nx, ny)
-                        }
-                        vx *= 0.80f
-                        vy *= 0.80f
-                    }
-                }
-            }
-
-            fun endPtpIfActive() {
-                if (ptpPinchActive) {
-                    currentOnTouchpad(5, 0, 0, 1000)
-                    ptpPinchActive = false
-                }
-            }
-
-            try {
-                trackpadTouchActive = true
-                while (true) {
-                    val event = when (mode) {
-                        PadGesture.Pending -> {
-                            val elapsed = SystemClock.uptimeMillis() - downTime
-                            val remaining = (longPressTimeoutMs - elapsed).coerceAtLeast(1L)
-                            withTimeoutOrNull(remaining) { awaitPointerEvent() }
-                        }
-                        else -> awaitPointerEvent()
-                    }
-
-                    if (event == null) {
-                        mode = PadGesture.LongPressed
-                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                        val rPos = liveStreamToScreen(cursorNormX, cursorNormY) ?: startPos
-                        triggerRipple(rPos, isRight = true)
-                        continue
-                    }
-
-                    val pressed = event.changes.filter { it.pressed }
-                    event.changes.forEach { it.consume() }
-
-                    if (pressed.isEmpty()) {
-                        val upMs = SystemClock.uptimeMillis()
-                        when (mode) {
-                            PadGesture.Pending -> {
-                                val rPos = liveStreamToScreen(cursorNormX, cursorNormY) ?: startPos
-                                triggerRipple(rPos, isRight = false)
-                                currentOnMouseMove(cursorNormX, cursorNormY)
-                                currentOnMouseButton(0, true)
-                                currentOnMouseButton(0, false)
-                                releaseArmedModifiers()
-                                lastTapUpMs = upMs
-                                lastTapUpPos = startPos
-                            }
-                            PadGesture.TrackpadMove -> {
-                                sendMouseMoveThrottled(cursorNormX, cursorNormY, force = true)
-                                startCursorFling(upMs)
-                                lastTapUpMs = 0L
-                            }
-                            PadGesture.TwoPinchRemote -> {
-                                endPtpIfActive()
-                                lastTapUpMs = 0L
-                            }
-                            PadGesture.LongPressed -> {
-                                currentOnMouseMove(cursorNormX, cursorNormY)
-                                currentOnMouseButton(1, true)
-                                currentOnMouseButton(1, false)
-                                releaseArmedModifiers()
-                                lastTapUpMs = 0L
-                            }
-                            PadGesture.Dragging, PadGesture.LongPressDragging -> {
-                                if (leftButtonDown) {
-                                    sendMouseMoveThrottled(cursorNormX, cursorNormY, force = true)
-                                    currentOnMouseButton(0, false)
-                                    leftButtonDown = false
-                                    isDraggingVisual = false
-                                    releaseArmedModifiers()
-                                }
-                                lastTapUpMs = 0L
-                            }
-                            PadGesture.TwoPending -> {
-                                if (upMs - multiDownMs <= 270L) {
-                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    val rPos = liveStreamToScreen(cursorNormX, cursorNormY) ?: multiStartCentroid
-                                    triggerRipple(rPos, isRight = true)
-                                    currentOnMouseMove(cursorNormX, cursorNormY)
-                                    currentOnMouseButton(1, true)
-                                    currentOnMouseButton(1, false)
-                                    releaseArmedModifiers()
-                                }
-                                lastTapUpMs = 0L
-                            }
-                            PadGesture.ThreePending -> {
-                                if (upMs - multiDownMs <= 280L) {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    toggleKeyboard()
-                                }
-                                lastTapUpMs = 0L
-                            }
-                            PadGesture.TwoPinchLocal, PadGesture.Done -> {
-                                endPtpIfActive()
-                                lastTapUpMs = 0L
-                            }
-                        }
-                        break
-                    }
-
-                    // 3+ fingers: quick 3-finger tap = toggle keyboard
-                    if (pressed.size >= 3) {
-                        if (leftButtonDown) {
-                            currentOnMouseButton(0, false)
-                            leftButtonDown = false
-                            isDraggingVisual = false
-                        }
-                        endPtpIfActive()
-                        val nowMs = SystemClock.uptimeMillis()
-                        val cx = pressed.sumOf { it.position.x.toDouble() }.toFloat() / pressed.size
-                        val cy = pressed.sumOf { it.position.y.toDouble() }.toFloat() / pressed.size
-                        val centroid = Offset(cx, cy)
-
-                        if (mode != PadGesture.ThreePending && mode != PadGesture.Done) {
-                            mode = PadGesture.ThreePending
-                            multiDownMs = nowMs
-                            multiStartCentroid = centroid
-                        } else if (mode == PadGesture.ThreePending &&
-                            (centroid - multiStartCentroid).getDistance() > touchSlop * 1.2f
-                        ) {
-                            mode = PadGesture.Done
-                        }
-                        continue
-                    }
-
-                    // 2 fingers: quick tap = right click; pinch/drag = zoom & pan canvas
-                    if (pressed.size == 2) {
-                        if (leftButtonDown) {
-                            currentOnMouseButton(0, false)
-                            leftButtonDown = false
-                            isDraggingVisual = false
-                        }
-                        val nowMs = SystemClock.uptimeMillis()
-                        val centroid = Offset(
-                            (pressed[0].position.x + pressed[1].position.x) * 0.5f,
-                            (pressed[0].position.y + pressed[1].position.y) * 0.5f,
-                        )
-                        val span = (pressed[0].position - pressed[1].position).getDistance()
-
-                        when (mode) {
-                            PadGesture.Pending,
-                            PadGesture.TrackpadMove,
-                            PadGesture.LongPressed,
-                            PadGesture.Dragging,
-                            PadGesture.LongPressDragging -> {
-                                endPtpIfActive()
-                                mode = PadGesture.TwoPending
-                                multiDownMs = nowMs
-                                multiStartCentroid = centroid
-                                multiStartSpan = span
-                                prevCentroid = centroid
-                                prevPinchSpan = span
-                            }
-                            PadGesture.TwoPending -> {
-                                val spanDiff = abs(span - multiStartSpan)
-                                val moveDist = (centroid - multiStartCentroid).getDistance()
-                                if (spanDiff > pinchSlopPx || moveDist > touchSlop) {
-                                    if (currentState.virtualDisplay.active &&
-                                        spanDiff > pinchSlopPx && spanDiff > moveDist * 0.7f
-                                    ) {
-                                        mode = PadGesture.TwoPinchRemote
-                                        currentOnTouchpad(3, 0, 0, 1000)
-                                        ptpPinchActive = true
-                                    } else {
-                                        mode = PadGesture.TwoPinchLocal
-                                        applyLocalPinchPan(centroid, prevCentroid, span, prevPinchSpan)
-                                    }
-                                    prevCentroid = centroid
-                                    prevPinchSpan = span
-                                }
-                            }
-                            PadGesture.TwoPinchRemote -> {
-                                val ratio = if (multiStartSpan > 1f) {
-                                    (span / multiStartSpan).coerceIn(0.25f, 4.0f)
-                                } else {
-                                    1f
-                                }
-                                currentOnTouchpad(4, 0, 0, (ratio * 1000f).roundToInt())
-                                prevCentroid = centroid
-                                prevPinchSpan = span
-                            }
-                            PadGesture.TwoPinchLocal -> {
-                                applyLocalPinchPan(centroid, prevCentroid, span, prevPinchSpan)
-                                prevCentroid = centroid
-                                prevPinchSpan = span
-                            }
-                            PadGesture.ThreePending, PadGesture.Done -> {}
-                        }
-                        continue
-                    }
-
-                    // Single finger remaining
-                    val p = pressed[0]
-                    val nowMs = SystemClock.uptimeMillis()
-                    when (mode) {
-                        PadGesture.TwoPending, PadGesture.ThreePending -> {
-                            // Let the last finger lift cleanly so tap-count completes accurately
-                        }
-                        PadGesture.TwoPinchRemote -> {
-                            endPtpIfActive()
-                            mode = PadGesture.Done
-                        }
-                        PadGesture.TwoPinchLocal -> {
-                            mode = PadGesture.Done
-                        }
-                        PadGesture.Done -> {}
-                        PadGesture.Pending -> {
-                            if ((p.position - startPos).getDistance() > touchSlop) {
-                                if (isDoubleTapCandidate) {
-                                    mode = PadGesture.Dragging
-                                    currentOnMouseMove(cursorNormX, cursorNormY)
-                                    currentOnMouseButton(0, true)
-                                    leftButtonDown = true
-                                    isDraggingVisual = true
-                                    prevSinglePos = p.position
-                                    prevMoveMs = nowMs
-                                    applyVentoTrackpadDelta(
-                                        p.position.x - startPos.x,
-                                        p.position.y - startPos.y,
-                                        (nowMs - downTime).coerceAtLeast(1L).toFloat(),
-                                    ) { nx, ny -> sendMouseMoveThrottled(nx, ny) }
-                                } else {
-                                    mode = PadGesture.TrackpadMove
-                                    prevSinglePos = p.position
-                                    prevMoveMs = nowMs
-                                    applyVentoTrackpadDelta(
-                                        p.position.x - startPos.x,
-                                        p.position.y - startPos.y,
-                                        (nowMs - downTime).coerceAtLeast(1L).toFloat(),
-                                    ) { nx, ny -> sendMouseMoveThrottled(nx, ny) }
-                                }
-                            }
-                        }
-                        PadGesture.TrackpadMove -> {
-                            val dx = p.position.x - prevSinglePos.x
-                            val dy = p.position.y - prevSinglePos.y
-                            val dt = (nowMs - prevMoveMs).coerceAtLeast(1L).toFloat()
-                            velPxPerMsX = velPxPerMsX * 0.45f + (dx / dt) * 0.55f
-                            velPxPerMsY = velPxPerMsY * 0.45f + (dy / dt) * 0.55f
-                            prevSinglePos = p.position
-                            prevMoveMs = nowMs
-                            applyVentoTrackpadDelta(dx, dy, dt) { nx, ny ->
-                                sendMouseMoveThrottled(nx, ny)
-                            }
-                        }
-                        PadGesture.LongPressed -> {
-                            if ((p.position - startPos).getDistance() > touchSlop) {
-                                mode = PadGesture.LongPressDragging
-                                currentOnMouseMove(cursorNormX, cursorNormY)
-                                currentOnMouseButton(0, true)
-                                leftButtonDown = true
-                                isDraggingVisual = true
-                                prevSinglePos = p.position
-                                prevMoveMs = nowMs
-                                applyVentoTrackpadDelta(
-                                    p.position.x - startPos.x,
-                                    p.position.y - startPos.y,
-                                    (nowMs - downTime).coerceAtLeast(1L).toFloat(),
-                                ) { nx, ny -> sendMouseMoveThrottled(nx, ny) }
-                            }
-                        }
-                        PadGesture.Dragging, PadGesture.LongPressDragging -> {
-                            val dx = p.position.x - prevSinglePos.x
-                            val dy = p.position.y - prevSinglePos.y
-                            val dt = (nowMs - prevMoveMs).coerceAtLeast(1L).toFloat()
-                            prevSinglePos = p.position
-                            prevMoveMs = nowMs
-                            applyVentoTrackpadDelta(dx, dy, dt) { nx, ny ->
-                                sendMouseMoveThrottled(nx, ny)
-                            }
-                        }
-                    }
-                }
-            } finally {
-                trackpadTouchActive = false
-                if (leftButtonDown) {
-                    currentOnMouseButton(0, false)
-                    isDraggingVisual = false
-                }
-                endPtpIfActive()
+                    .size(
+                        width = with(density) { baseRect.drawW.toDp() },
+                        height = with(density) { baseRect.drawH.toDp() },
+                    ),
+            )
+        } else {
+            val arrowPath = remember { Path() }
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val hc = hostCursor.value
+                val curX = if (hc.visible) hc.normX else cursorNormX
+                val curY = if (hc.visible) hc.normY else cursorNormY
+                val pos = liveStreamToScreen(curX, curY) ?: return@Canvas
+                // No shape from the host yet: a Windows arrow is ~17 px tall at 100% scale
+                // (path height is 1.12 × s).
+                val s = maxOf(17f * hostToScreen, minCursorSidePx * 0.6f) / 1.12f
+                arrowPath.reset()
+                arrowPath.moveTo(pos.x, pos.y)
+                arrowPath.lineTo(pos.x, pos.y + s)
+                arrowPath.lineTo(pos.x + s * 0.28f, pos.y + s * 0.74f)
+                arrowPath.lineTo(pos.x + s * 0.50f, pos.y + s * 1.12f)
+                arrowPath.lineTo(pos.x + s * 0.66f, pos.y + s * 1.04f)
+                arrowPath.lineTo(pos.x + s * 0.44f, pos.y + s * 0.66f)
+                arrowPath.lineTo(pos.x + s * 0.76f, pos.y + s * 0.62f)
+                arrowPath.close()
+                drawPath(
+                    path = arrowPath,
+                    color = Color(0xCC0D0D12),
+                    style = Stroke(width = 2.6.dp.toPx(), join = StrokeJoin.Round),
+                )
+                drawPath(path = arrowPath, color = Color.White)
             }
         }
     }
 
     @Composable
-    fun CursorAndRippleOverlay() {
-        val showCursor = state.cursorVisible && state.touchMode == TouchMode.Trackpad
-        val rawCursorPos = liveStreamToScreen(cursorNormX, cursorNormY)
-        if (isDraggingVisual && rawCursorPos != null) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                drawCircle(
-                    color = Color(0xFF0A84FF).copy(alpha = 0.82f),
-                    radius = 14.dp.toPx(),
-                    center = rawCursorPos,
-                    style = Stroke(width = 2.dp.toPx()),
-                )
-            }
+    fun TapRippleOverlay() {
+        val showRipple by remember {
+            derivedStateOf { tapPos != null && rippleProgress.value < 1f }
         }
-        val cursorScreenPos = if (showCursor) rawCursorPos else null
-        if (cursorScreenPos != null) {
-            val glyph = state.cursorGlyphs[state.currentCursorId]
-            // Phone px per host desktop px: the cursor image arrives at the size the host shows it,
-            // so drawing it at this scale makes it as large as on the remote screen, zoom included.
-            val hostToScreen = hostDesktopToScreenScale(
-                cw = videoContainerSize.width.toFloat(),
-                ch = videoContainerSize.height.toFloat(),
-                sw = state.streamMeta.width,
-                sh = state.streamMeta.height,
-                monitor = state.monitors.getOrNull(state.currentMonitorIndex),
-                zoom = zoomScale,
+        if (!showRipple) return
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val rPos = tapPos ?: return@Canvas
+            val rp = rippleProgress.value
+            if (rp >= 1f) return@Canvas
+            val radius = (6.dp + 16.dp * rp).toPx()
+            val alpha = (1f - rp).coerceIn(0f, 1f)
+            drawCircle(
+                color = (if (tapIsRight) Color(0xFFFFD60A) else Color.White).copy(alpha = alpha * 0.72f),
+                radius = radius,
+                center = rPos,
+                style = Stroke(width = 1.75.dp.toPx()),
             )
-            val minCursorSidePx = with(density) { MIN_CURSOR_BOX_DP.dp.toPx() }
-            if (glyph != null) {
-                val cursorScale = maxOf(
-                    hostToScreen,
-                    minCursorSidePx / maxOf(glyph.width, glyph.height).coerceAtLeast(1),
-                )
-                val drawW = (glyph.width * cursorScale).roundToInt().coerceAtLeast(1)
-                val drawH = (glyph.height * cursorScale).roundToInt().coerceAtLeast(1)
-                val offX = (cursorScreenPos.x - glyph.hotX * cursorScale).roundToInt()
-                val offY = (cursorScreenPos.y - glyph.hotY * cursorScale).roundToInt()
-                Image(
-                    bitmap = glyph.bitmap,
-                    contentDescription = null,
-                    contentScale = ContentScale.FillBounds,
-                    filterQuality = FilterQuality.Medium,
-                    modifier = Modifier
-                        .offset { IntOffset(offX, offY) }
-                        .size(
-                            width = with(density) { drawW.toDp() },
-                            height = with(density) { drawH.toDp() },
-                        ),
-                )
-            } else {
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    // No shape from the host yet: a Windows arrow is ~17 px tall at 100% scale
-                    // (path height is 1.12 × s).
-                    val s = maxOf(17f * hostToScreen, minCursorSidePx * 0.6f) / 1.12f
-                    val path = Path().apply {
-                        moveTo(cursorScreenPos.x, cursorScreenPos.y)
-                        lineTo(cursorScreenPos.x, cursorScreenPos.y + s)
-                        lineTo(cursorScreenPos.x + s * 0.28f, cursorScreenPos.y + s * 0.74f)
-                        lineTo(cursorScreenPos.x + s * 0.50f, cursorScreenPos.y + s * 1.12f)
-                        lineTo(cursorScreenPos.x + s * 0.66f, cursorScreenPos.y + s * 1.04f)
-                        lineTo(cursorScreenPos.x + s * 0.44f, cursorScreenPos.y + s * 0.66f)
-                        lineTo(cursorScreenPos.x + s * 0.76f, cursorScreenPos.y + s * 0.62f)
-                        close()
-                    }
-                    drawPath(
-                        path = path,
-                        color = Color(0xCC0D0D12),
-                        style = Stroke(width = 2.6.dp.toPx(), join = StrokeJoin.Round),
-                    )
-                    drawPath(path = path, color = Color.White)
-                }
-            }
-        }
-
-        val rPos = tapPos
-        val rp = rippleProgress.value
-        if (rPos != null && rp < 1f) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val radius = (6.dp + 16.dp * rp).toPx()
-                val alpha = (1f - rp).coerceIn(0f, 1f)
-                drawCircle(
-                    color = (if (tapIsRight) Color(0xFFFFD60A) else Color.White).copy(alpha = alpha * 0.72f),
-                    radius = radius,
-                    center = rPos,
-                    style = Stroke(width = 1.75.dp.toPx()),
-                )
-            }
         }
     }
 
@@ -1558,42 +1108,30 @@ fun FullscreenScreen(
                         allowDirectMultiTouch = true,
                     ),
             )
-            CursorAndRippleOverlay()
+            CursorOverlay()
+            TapRippleOverlay()
+
+            if (state.hintCode == HINT_NO_DISPLAY) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0xCC0B0C10)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    NoDisplayHintContent(
+                        vdriverStatus = state.vdriverStatus,
+                        vdriverError = state.vdriverError,
+                        compact = false,
+                        onInstallDriver = onInstallVirtualDisplayDriver,
+                        onOpenCreate = onOpenCreateVirtualDisplay,
+                    )
+                }
+            }
         }
 
         // Optional lightweight live FPS + RTT HUD badge in Fullscreen (never intercepts touch)
         if (state.quality.showStatsHud) {
-            val stats = state.liveStats
-            val hudText = buildString {
-                if (stats.fps > 0) append("${stats.fps} fps")
-                if (stats.rttMs > 0) {
-                    if (isNotEmpty()) append(" · ")
-                    append("${stats.rttMs} ms")
-                }
-            }
-            if (hudText.isNotEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .displayCutoutPadding()
-                        .padding(start = 12.dp, top = 12.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(Color(0x730E1014))
-                        .border(0.5.dp, Color(0x2BFFFFFF), RoundedCornerShape(999.dp))
-                        .padding(horizontal = 9.dp, vertical = 4.dp),
-                ) {
-                    Text(
-                        text = hudText,
-                        color = Color(0xE6FFFFFF),
-                        style = TextStyle(
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            fontFeatureSettings = "tnum",
-                        ),
-                        maxLines = 1,
-                    )
-                }
-            }
+            StatsHudBadge(liveStats, Modifier.align(Alignment.TopStart))
         }
 
         // Tap-outside scrim for floating menu
@@ -1754,7 +1292,7 @@ fun FullscreenScreen(
                     transformOrigin = TransformOrigin(0.5f, 0f),
                 ),
             ) {
-                val stats = state.liveStats
+                val stats = liveStats.value
                 val curMon = state.monitors.getOrNull(state.currentMonitorIndex)?.displayTitle ?: "主屏 1"
                 val activeWin = state.activeWindow
                 val headerTitle = if (activeWin != null) {
@@ -1834,6 +1372,27 @@ fun FullscreenScreen(
                         }
 
                         MenuHairline()
+                        MonitorManagementSection(
+                            monitors = state.monitors,
+                            currentIndex = state.currentMonitorIndex,
+                            canCreate = state.sessionPhase == SessionPhase.Connected &&
+                                state.monitors.count { it.isVirtual } < MAX_VIRTUAL_DISPLAYS,
+                            onSelectMonitor = { idx ->
+                                onSelectMonitor(idx)
+                                onMenuExpandedChange(false)
+                            },
+                            onCloseVirtualDisplay = onCloseVirtualDisplay,
+                            onOpenCreateVirtualDisplay = {
+                                onMenuExpandedChange(false)
+                                onOpenCreateVirtualDisplay()
+                            },
+                            modifier = Modifier.padding(
+                                horizontal = 16.dp,
+                                vertical = if (compactPopover) 10.dp else 14.dp,
+                            ),
+                        )
+
+                        MenuHairline()
                         QualitySettingsSection(
                             quality = state.quality,
                             onUpdateQuality = onUpdateQuality,
@@ -1845,20 +1404,37 @@ fun FullscreenScreen(
                                 vertical = if (compactPopover) 10.dp else 14.dp,
                             ),
                         )
+
+                        MenuHairline()
+                        AudioSettingsSection(
+                            audio = state.audio,
+                            onToggleEnabled = onToggleAudioEnabled,
+                            onSetVolume = onSetAudioVolume,
+                            onToggleHostMute = onToggleHostAudioMute,
+                            onSetHostVolume = onSetHostAudioVolume,
+                            onSetLossless = onSetAudioLossless,
+                            onSetChannels = onSetAudioChannels,
+                            compact = compactPopover,
+                            modifier = Modifier.padding(
+                                horizontal = 16.dp,
+                                vertical = if (compactPopover) 10.dp else 14.dp,
+                            ),
+                        )
                     }
                 }
             }
         }
 
-        // Ultra-clean Left-Thumb Pan Joystick (Trackpad mode only, when zoomed in):
-        // Moves the zoomed viewport smoothly AND keeps the mouse cursor riding cleanly in the
-        // visible screen so touching the screen never jumps back to an old corner.
+        // Ultra-clean Left-Thumb Pan Joystick (both Direct and Trackpad modes, when zoomed in):
+        // Moves the zoomed viewport smoothly. In Trackpad mode it also keeps the mouse cursor
+        // riding cleanly in the visible screen so touching the screen never jumps back to an old
+        // corner; in Direct mode it pans the viewport without moving the PC cursor.
         val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
         val wheelSizeDp = if (isLandscape) 104f else 96f
         val wheelSidePad = if (isLandscape) 22.dp else 16.dp
         val wheelBottomPad = if (isLandscape) 24.dp else 32.dp
         AnimatedVisibility(
-            visible = state.touchMode == TouchMode.Trackpad && zoomScale > 1.05f && !inputBarOpen && !imeVisible && !menuExpanded,
+            visible = zoomScale > 1.05f && !menuExpanded,
             enter = fadeIn(tween(150)) + scaleIn(
                 initialScale = 0.82f,
                 animationSpec = spring(
@@ -1890,29 +1466,33 @@ fun FullscreenScreen(
                         panX = cx
                         panY = cy
 
-                        // The cursor keeps its spot on the phone screen: the PC desktop slides
-                        // under it, so it moves across the desktop by the same amount as the view.
-                        val nowMs = SystemClock.uptimeMillis()
-                        val actualDx = cx - prevPanX
-                        val actualDy = cy - prevPanY
                         val st = currentState
-                        val (vidW, vidH) = computeVideoRect(cw, ch, st.streamMeta.width, st.streamMeta.height)
-                            ?: (cw to ch)
-                        val effW = (vidW * zoomScale).coerceAtLeast(1f)
-                        val effH = (vidH * zoomScale).coerceAtLeast(1f)
-                        val shiftedX = (cursorNormX - actualDx / effW).coerceIn(0f, 1f)
-                        val shiftedY = (cursorNormY - actualDy / effH).coerceIn(0f, 1f)
-                        cursorNormX = shiftedX
-                        cursorNormY = shiftedY
-                        if (nowMs - lastJoyMouseSyncMs >= 16L) {
-                            currentOnMouseMove(shiftedX, shiftedY)
-                            lastJoyMouseSyncMs = nowMs
+                        if (st.touchMode == TouchMode.Trackpad) {
+                            // The cursor keeps its spot on the phone screen: the PC desktop slides
+                            // under it, so it moves across the desktop by the same amount as the view.
+                            val nowMs = SystemClock.uptimeMillis()
+                            val actualDx = cx - prevPanX
+                            val actualDy = cy - prevPanY
+                            val (vidW, vidH) = computeVideoRect(cw, ch, st.streamMeta.width, st.streamMeta.height)
+                                ?: (cw to ch)
+                            val effW = (vidW * zoomScale).coerceAtLeast(1f)
+                            val effH = (vidH * zoomScale).coerceAtLeast(1f)
+                            val shiftedX = (cursorNormX - actualDx / effW).coerceIn(0f, 1f)
+                            val shiftedY = (cursorNormY - actualDy / effH).coerceIn(0f, 1f)
+                            cursorNormX = shiftedX
+                            cursorNormY = shiftedY
+                            if (nowMs - lastJoyMouseSyncMs >= 16L) {
+                                currentOnMouseMove(shiftedX, shiftedY)
+                                lastJoyMouseSyncMs = nowMs
+                            }
                         }
                     }
                 },
                 onRelease = {
-                    // Send the final position that throttling may have skipped.
-                    currentOnMouseMove(cursorNormX, cursorNormY)
+                    if (currentState.touchMode == TouchMode.Trackpad) {
+                        // Send the final position that throttling may have skipped.
+                        currentOnMouseMove(cursorNormX, cursorNormY)
+                    }
                 },
             )
         }
@@ -1920,7 +1500,7 @@ fun FullscreenScreen(
         // Hollow Concentric Scroll Wheel (Click-Wheel style) anchored at Bottom-Right in both modes:
         // Tap = 1 scroll step, hold = steady constant-speed continuous scroll (up/down/left/right).
         AnimatedVisibility(
-            visible = !inputBarOpen && !imeVisible && !menuExpanded,
+            visible = !menuExpanded,
             enter = fadeIn(tween(150)) + scaleIn(
                 initialScale = 0.84f,
                 animationSpec = spring(
@@ -2387,6 +1967,40 @@ private fun CapsuleDivider() {
     )
 }
 
+/** Live FPS + RTT badge (never intercepts touch). Reads [liveStats] here so its 4 Hz updates recompose only the badge. */
+@Composable
+private fun StatsHudBadge(liveStats: State<LiveStats>, modifier: Modifier = Modifier) {
+    val stats = liveStats.value
+    val hudText = buildString {
+        if (stats.fps > 0) append("${stats.fps} fps")
+        if (stats.rttMs > 0) {
+            if (isNotEmpty()) append(" · ")
+            append("${stats.rttMs} ms")
+        }
+    }
+    if (hudText.isEmpty()) return
+    Box(
+        modifier = modifier
+            .displayCutoutPadding()
+            .padding(start = 12.dp, top = 12.dp)
+            .clip(RoundedCornerShape(999.dp))
+            .background(Color(0x730E1014))
+            .border(0.5.dp, Color(0x2BFFFFFF), RoundedCornerShape(999.dp))
+            .padding(horizontal = 9.dp, vertical = 4.dp),
+    ) {
+        Text(
+            text = hudText,
+            color = Color(0xE6FFFFFF),
+            style = TextStyle(
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+                fontFeatureSettings = "tnum",
+            ),
+            maxLines = 1,
+        )
+    }
+}
+
 @Composable
 private fun MenuHairline() {
     Box(
@@ -2395,37 +2009,6 @@ private fun MenuHairline() {
             .height(0.5.dp)
             .background(RcInk.hairline),
     )
-}
-
-@Composable
-private fun FloatingMenuRow(
-    icon: ImageVector,
-    label: String,
-    danger: Boolean = false,
-    onClick: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .liquidPress(pressedScale = 0.97f, onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 9.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = if (danger) Color(0xFFFF453A) else Color.White,
-            modifier = Modifier.size(17.dp),
-        )
-        Text(
-            text = label,
-            color = if (danger) Color(0xFFFF453A) else Color.White,
-            fontSize = 13.5.sp,
-            fontWeight = FontWeight.Normal,
-        )
-    }
 }
 
 internal data class AutoFocusViewport(
@@ -2476,6 +2059,40 @@ internal fun computeVideoRect(cw: Float, ch: Float, sw: Int, sh: Int): Pair<Floa
  * arrow about 60% of its height, so the arrow itself stays near 10dp when zoomed far out.
  */
 private const val MIN_CURSOR_BOX_DP = 16f
+
+internal data class CursorOverlayRect(
+    val offX: Int,
+    val offY: Int,
+    val drawW: Int,
+    val drawH: Int,
+)
+
+internal fun computeCursorOverlayRect(
+    cursorX: Float,
+    cursorY: Float,
+    rawW: Int,
+    rawH: Int,
+    dispW: Int,
+    dispH: Int,
+    hotX: Int,
+    hotY: Int,
+    hostToScreen: Float,
+    minCursorSidePx: Float,
+): CursorOverlayRect {
+    val safeRawW = rawW.coerceAtLeast(1)
+    val safeRawH = rawH.coerceAtLeast(1)
+    val safeDispW = (if (dispW > 0) dispW else safeRawW).coerceAtLeast(1)
+    val safeDispH = (if (dispH > 0) dispH else safeRawH).coerceAtLeast(1)
+    val dispScale = maxOf(
+        hostToScreen,
+        minCursorSidePx / maxOf(safeDispW, safeDispH),
+    )
+    val drawW = (safeDispW * dispScale).roundToInt().coerceAtLeast(1)
+    val drawH = (safeDispH * dispScale).roundToInt().coerceAtLeast(1)
+    val offX = (cursorX - hotX * (drawW.toFloat() / safeRawW)).roundToInt()
+    val offY = (cursorY - hotY * (drawH.toFloat() / safeRawH)).roundToInt()
+    return CursorOverlayRect(offX = offX, offY = offY, drawW = drawW, drawH = drawH)
+}
 
 /**
  * Phone pixels per host desktop pixel for the video as currently shown: displayed video width

@@ -58,7 +58,7 @@ pub fn clean(name: &str) -> String {
     name.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().trim().chars().take(64).collect()
 }
 
-fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
+pub fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -231,6 +231,9 @@ pub struct Settings {
     /// This computer's own (self-hosted) relays, each with its addresses
     /// (an IPv4 and an IPv6 one, or a name).
     pub relays: Vec<Vec<RelayUrl>>,
+    /// The first of `relays` is the primary one: it carries the data whenever
+    /// a relay does, while it works. Off: every connection takes the best relay.
+    pub primary: bool,
     /// Use the free public relays to meet and to find a direct way.
     pub public_relays: bool,
     /// Answer LAN discovery for strangers and accept incoming LAN connections from them.
@@ -252,6 +255,7 @@ impl Default for Settings {
         Settings {
             name: String::new(),
             relays: Vec::new(),
+            primary: false,
             public_relays: true,
             lan_visible: true,
             boot_online: true,
@@ -281,6 +285,7 @@ impl Settings {
                     }
                     Some(("granted", v)) => given.push(relay_urls(v.split_once(' ').map_or(v, |(u, _)| u))),
                     Some(("public_relays", v)) => s.public_relays = v.trim() != "0",
+                    Some(("relay_primary", v)) => s.primary = v.trim() == "1",
                     Some(("lan_visible", v)) => s.lan_visible = v.trim() != "0",
                     Some(("boot_online", v)) => s.boot_online = v.trim() != "0",
                     Some(("lock_control", v)) => s.lock_control = v.trim() != "0",
@@ -300,6 +305,7 @@ impl Settings {
         for r in &self.relays {
             text += &format!("relay={}\n", url_list(r));
         }
+        text += &format!("relay_primary={}\n", self.primary as u8);
         text += &format!(
             "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nstay_awake={}\nlanguage={}\nhost_only={}\n",
             self.public_relays as u8,
@@ -471,6 +477,7 @@ mod tests {
                 vec!["https://203.0.113.7:7843".parse().unwrap(), "https://[2001:db8::7]:7843".parse().unwrap()],
                 vec!["https://203.0.113.8:7843".parse().unwrap()],
             ],
+            primary: true,
             public_relays: false,
             lan_visible: false,
             boot_online: true,

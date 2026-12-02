@@ -12,13 +12,11 @@ struct ConnectingOverlay: View {
 
     var body: some View {
         ZStack {
-            if model.hasFirstFrame {
-                // Paused or reconnecting over the last frame: dim it so the card reads clearly.
-                Color.black.opacity(0.35)
-                    .ignoresSafeArea()
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
+            // Keep the last frame visible while paused, but block touches to the changed desktop.
+            Color.black.opacity(model.hasFirstFrame ? 0.35 : 0.001)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .accessibilityHidden(true)
 
             // Scroll only when the card does not fit (landscape iPhone, large Dynamic Type).
             ViewThatFits(in: .vertical) {
@@ -75,7 +73,7 @@ struct ConnectingOverlay: View {
         default:
             ProgressView()
                 .controlSize(.large)
-                .tint(.white)
+                .tint(.primary)
                 .frame(width: Self.iconSize, height: Self.iconSize)
                 .background(Theme.Colors.onGlassFill, in: Circle())
         }
@@ -111,9 +109,23 @@ struct ConnectingOverlay: View {
             }
             .buttonStyle(.borderedProminent)
         }
-        Button(isFailure ? "返回" : "取消", action: disconnect)
-            .buttonStyle(.bordered)
-            .tint(.white)
+        switch model.phase {
+        case .connecting, .waitingConsent:
+            Button("取消连接", action: disconnect)
+                .buttonStyle(.bordered)
+                .tint(.primary)
+        case .error, .disconnected:
+            Button("返回电脑列表", action: disconnect)
+                .buttonStyle(.bordered)
+                .tint(.primary)
+        case .paused, .connected:
+            // The session is still up: leave it running and go back to the preview.
+            Button("返回桌面预览", action: returnToHub)
+                .buttonStyle(.bordered)
+                .tint(.primary)
+        case .idle:
+            EmptyView()
+        }
     }
 
     // MARK: - State
@@ -124,7 +136,7 @@ struct ConnectingOverlay: View {
 
     private var title: String {
         switch model.phase {
-        case .waitingConsent: return "等待电脑端同意…"
+        case .waitingConsent: return "等待电脑允许…"
         case .connected: return "正在接收画面…"
         case .paused: return "画面已暂停"
         case .disconnected: return "连接已断开"
@@ -152,5 +164,9 @@ struct ConnectingOverlay: View {
 
     private func disconnect() {
         model.disconnect()
+    }
+
+    private func returnToHub() {
+        model.returnToHub()
     }
 }

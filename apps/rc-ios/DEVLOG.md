@@ -86,3 +86,26 @@ Android 端向子网广播地址和 `255.255.255.255` 发 UDP 查询包（端口
 - **会话画面**（功能层，用玻璃）：顶部的断开、触控模式、恢复原大小、键盘、更多这几个按钮各自是一块玻璃，放在同一个 `GlassEffectContainer` 里，恢复原大小按钮出现时会从相邻按钮里长出来；键盘栏打开时，键盘按钮用强调色着色。键盘栏是一整块玻璃面板，按键按功能分组，用 SF Symbols 显示。滚轮是一个玻璃圆盘，按下的方向会高亮。连接状态卡和提示条也改成了玻璃。
 - **无障碍**：图标按钮都有中文标签；滚轮支持 VoiceOver 的调节和命名动作；提示条会朗读出来；开启「减弱动态效果」时只做淡入淡出；开启「按钮形状」时玻璃按钮会显示描边。
 - linter `check_glass.py --target 16.0` 报 0 个错误、0 个警告。剩下 3 条 info 都是 27.2 SDK 的改名提示，因为要兼容 iOS 16，所以没改。
+
+## 2026-11-29 v0.5.5 引擎 + Android 功能移植（分支 `ios-v0.5.5`，版本 0.3.0）
+
+用 triad-dev 流程完成：Claude 主写，Gemini 出第二份方案并审文案，Codex 移植手势状态机并审 PR。
+
+- **合并上游 v0.5.5**（`6860e1d`）：只在 `Cargo.toml`（保留 iOS profile 和 netdev 补丁，加上游的 android-dist 包覆盖）和 `crates/rc-android/src/lib.rs`（`doctor`、`engine`、`session` 改成 `pub`）冲突。依赖版本除 libc 外没变，0.2.189 的锁定继续有效。
+- **C 接口**：`on_cursor_shape` 加了显示尺寸 `disp_w/disp_h`（高 DPI 显示器上光标图比显示尺寸小，热点按比例缩放，同 Android `FullscreenScreen.kt`）；新增 `rc_set_primary_relay`、`rc_network_changed`、`rc_on_foreground`、`rc_on_background`、`rc_diagnose_network`。检测报告是给 Android 写的，`rc_diagnose_network` 把标题和设备行里的 Android 换成 iOS / iPadOS，上游 `doctor.rs` 不改；有 Rust 单元测试，CI 新增 `cargo test -p rc-ios`。
+- **手势**：Codex 把 `TouchGestureLogic.kt`（739 行）和 22 个测试 1:1 移植成 Swift，阈值、回调顺序、单精度中间值都照搬。`RemoteScreenView` 只负责收集触点、定时器和回调实现，旧的内联状态机、惯性甩尾和蓝色拖拽圈删掉。直触 + 虚拟显示器时最多 10 指原样作为 Windows 触控发出（同 Android）。虚拟显示器只在客户端发 `Msg::VirtualDisplay` 时由电脑创建，Android 界面没有发它的入口，iOS 也没加。
+- **导播台**：连上后先进导播台，布局规则移植自 `HubLayout.kt`（并排或上下，看哪种预览更大）。预览和全屏共用一个 `AVSampleBufferDisplayLayer`，哪个视图显示就把层接过去。窗口卡片、Dock 置顶某个应用、显示器切换、点卡片聚焦窗口、再点进全屏；导播台预览固定 720p / 15 fps / 1.5 Mbps，全屏用用户选的画质。
+- **键盘**：打开键盘栏不再自动弹系统键盘；「系统键盘」「电脑键盘」两个开关；完整电脑键盘行布局同 Android，方向键、退格、Delete 按住连发（400 ms 后每 45 ms）。修饰键改成 Android 的粘滞逻辑：点一下按下并在下一个键后松开，380 ms 内连点两次锁定（`Logic/ModifierLatch.swift`，有单测）。
+- **其他**：放大后左下角移动轮盘（6% 死区、1.4 次方响应，同 Android）；首选中转；网络检测（`NWPathMonitor` 取网络类型，`getifaddrs` 取地址，VPN 用 `CFNetworkCopySystemProxySettings` 的 `__SCOPED__` 判断，避免把系统自带的 utun 当成 VPN）；网络变化去抖 1 秒后通知引擎；⟳ 锁定方向。
+- **后台**：只在 `.background` 暂停画面（`.inactive` 也包括分屏、控制中心，画面还在屏幕上）。申请约 30 秒后台时间；回来时如果实际离开超过 3 分钟就断开，因为引擎的计时器在挂起期间可能不走。
+- **声音**：Android 端也没有，没做。
+- **CI**：第一次推送（`160c96e`，run 46263685434）全部通过。
+
+## 2026-11-30 – 2026-12-01 v0.4.0–0.4.3 与 0.4.4 全量审查修复
+
+- **0.4.0–0.4.3**：合入上游 v0.5.6 引擎（`dfac93e`）；补齐网络状态（`unreachable`/`public`）、可折叠网络检测、手动检查 GitHub `ios-v*` 更新、导播台记住请求横幅、返回二次确认、全屏自动淡出工具栏、键盘栏视图抬升、UIKit 草稿框、Apple Pencil 倾角与双击橡皮擦、主线程串行化 `displayLayer`、旋转布局修复、实时统计读数与持久化外观设置（跟随系统 / 浅色 / 深色）。
+- **0.4.4 全量审查修复（分支 `ios-v0.4.4`）**：对 0.4.3 做全量静态审查后集中修复：
+  - **后端 / 共享引擎（兼容已发布 v0.5.6 主机）**：修复 `Engine::on_foreground` 未进入 Tokio 运行时导致只走中转回前台直接 abort 的严重崩溃；为全部 37 个 `rc_*` 导出加 `catch_unwind`；移植上游帧队列满丢 P 帧请求关键帧与传输层修复（恢复关键帧分片补发、loss 衰减与去重、BBRv3）；`Msg::Monitors` 解码同时兼容 v0.5.6 与上游扩展格式；新增 `Msg::WatchWindows`（全屏停抓窗口缩略图）；`store.json` 原子写盘与损坏备份；修复 `Cargo.lock` 中 `rc-ios` 版本漂移并为 `RcCallbacks` 加编译期大小断言与字段偏移单测；新增可选的 48 kHz Opus→PCM16 声音流（纯 Rust `rusty-opus`，默认关闭）。
+  - **输入与视频**：修复 `paused` 状态清掉本地粘滞修饰键、`ScrollWheel` 手势取消不停滚动、外接键盘 Cmd→Win 泄露与按住不连发、草稿框失焦后硬件键丢失、电脑键盘展开时顶部 ⌫ 删隐藏草稿、拼音组字修饰键组合、Apple Pencil 手掌误触/240 Hz 合并采样/取消发 phase 4/悬停隔离、外接鼠标中侧键映射与缩放贴边平移、触控板系统指针隐藏与备用箭头、窗口卡片进全屏自动缩放；视频管线加在途帧背压、`AVSampleBufferDisplayLayer` 失败通知监听、1.5 s 关键帧定时重试、单调时钟节流与解码失败提示。
+  - **界面、无障碍与构建**：修复 0.4.3 浅色外观下白色写死控件、全屏状态卡按钮误导与无首帧拦截盲点、窗口卡片稳定排序、设备列表全局 toast 与本地网络权限检测引导、设置改名下滑保存、Network Doctor iOS 措辞适配、中文本地化、VoiceOver 页面与状态播报、智能反转豁免、`AudioPlayer`（`AVAudioEngine`）播放电脑声音；CI 固定 Rust 1.100.1 与 XcodeGen 2.42.0、独立逻辑测试 scheme、自动选配 SDK 模拟器并输出 IPA 元数据摘要。
+

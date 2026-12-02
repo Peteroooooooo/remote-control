@@ -13,7 +13,7 @@ use n0_future::{
     boxed::BoxStream,
     future::{Boxed, now_or_never},
     task::JoinSet,
-    time::{self, Duration, Instant},
+    time::{self, Duration, Instant, MissedTickBehavior},
 };
 use n0_watcher::Watcher;
 use noq::{Closed, PathStats, PathStatus, WeakConnectionHandle};
@@ -35,7 +35,7 @@ use crate::{
     address_lookup::{AddressLookupFailed, AddressLookupServices, Item as AddressLookupItem},
     endpoint::DirectAddr,
     socket::{
-        Metrics as SocketMetrics, RELAY_PATH_MAX_IDLE_TIMEOUT,
+        Metrics as SocketMetrics, RELAY_PATH_MAX_IDLE_TIMEOUT, is_fast_failover_alpn,
         remote_map::remote_state::path_watcher::PathStateSender,
         transports::{self, OwnedTransmit, TransportsSender},
     },
@@ -72,6 +72,48 @@ const UPGRADE_INTERVAL: Duration = Duration::from_secs(60);
 /// is not an issue; a timeout here serves the purpose of not stopping-and-recreating actors
 /// in a high frequency, and to keep data about previous path around for subsequent connections.
 const ACTOR_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// remote-control patch (see PATCHES.md): idle timeout for direct (IP) paths of
+/// connections with fast failover ([`crate::endpoint::set_fast_failover_alpns`]).
+///
+/// noq only sends data on a backup path while no validated available path exists, so a
+/// selected direct path that went dark held all traffic until it idled out (15 s). With
+/// this, a direct path that receives nothing for this long is abandoned and the relay
+/// path takes over. noq raises it to 3 * PTO on slow links. Other connections (an idle
+/// lobby link on a phone) keep the default, which costs far less data and battery.
+const DIRECT_PATH_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// remote-control patch (see PATCHES.md): how often each path (direct and relay) of a
+/// connection with fast failover is pinged.
+///
+/// The path idle timer only resets on packets received *on that path*, and noq puts ACKs
+/// on the sender's selected path. When the two sides select different paths, the side
+/// receiving data never sends anything back on the direct path by itself, so each side
+/// pings its paths on a fixed beat to feed the other side's idle timer. Relay paths are
+/// pinged too: a backup relay path otherwise only carries the 5 s heartbeat, and the path
+/// selector (`rc_proto::select`) tells a dead path from a quiet one by packets received
+/// on it within 1.5 s.
+const PATH_PING_INTERVAL: Duration = Duration::from_millis(500);
+
+/// remote-control patch (see PATCHES.md): how often the path selector is asked
+/// again while a session connection (fast failover ALPN) exists
+/// ([`RemoteStateActor::reselect`]). It only re-reads the stats already there
+/// (ACK round trips, loss, the 500 ms direct path pings): no probes of its own.
+const RESELECT_INTERVAL: Duration = Duration::from_secs(1);
+
+/// remote-control patch: every this many [`RESELECT_INTERVAL`]s, client
+/// connections reopen paths to relays of the remote they lost.
+const RELAY_REOPEN_TICKS: u32 = 10;
+
+/// remote-control patch: a path of a session (fast failover ALPN) that received
+/// nothing for this long, while another of its paths did, is closed by the client
+/// ([`RemoteStateActor::close_dead_paths`]). Each path is pinged every
+/// [`PATH_PING_INTERVAL`], so it is dead. Closing it is what moves the packets that
+/// were in flight on it to the other paths: noq declares them lost only when the path
+/// goes (a relay path idles out after 30 s), and until then the streams stall behind
+/// them although the data already goes another way. The relay path comes back with
+/// the next [`RELAY_REOPEN_TICKS`] once the relay works again.
+const DEAD_PATH_AFTER: Duration = Duration::from_secs(2);
 
 // QUIC retransmits dropped Initials; a blocked transport must not retain them indefinitely.
 const DATAGRAM_SEND_TIMEOUT: Duration = Duration::from_secs(3);
@@ -251,6 +293,16 @@ impl RemoteStateActor {
         let check_connections = time::interval(UPGRADE_INTERVAL);
         n0_future::pin!(check_connections);
 
+        let mut path_ping = time::interval(PATH_PING_INTERVAL);
+        // Only ticks while a connection has fast failover: no burst after a quiet spell.
+        path_ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        n0_future::pin!(path_ping);
+
+        let mut reselect = time::interval(RESELECT_INTERVAL);
+        reselect.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        n0_future::pin!(reselect);
+        let mut reselect_ticks: u32 = 0;
+
         loop {
             let scheduled_path_open = match self.state.scheduled_open_path {
                 Some(when) => MaybeFuture::Some(time::sleep_until(when)),
@@ -319,6 +371,14 @@ impl RemoteStateActor {
                 }
                 _ = check_connections.tick() => {
                     self.check_connections();
+                }
+                _ = path_ping.tick(), if self.connections.values().any(|c| c.fast_failover) => {
+                    self.ping_paths();
+                }
+                // Sessions only: a lobby-only remote keeps event-driven selection.
+                _ = reselect.tick(), if self.connections.values().any(|c| c.fast_failover) => {
+                    reselect_ticks = reselect_ticks.wrapping_add(1);
+                    self.reselect(reselect_ticks);
                 }
                 _ = &mut idle_timeout => {
                     if self.is_idle(&inbox) {
@@ -409,6 +469,7 @@ impl RemoteStateActor {
         update_qnt_candidates(&conn, &local_addrs);
 
         // Store the connection
+        let fast = is_fast_failover_alpn(alpn_of(&conn).as_deref());
         let conn_state = self
             .connections
             .entry(conn_id)
@@ -417,6 +478,9 @@ impl RemoteStateActor {
                 path_state: path_state_sender,
                 paths: Default::default(),
                 has_been_direct: false,
+                heard: Default::default(),
+                fast_failover: fast,
+                _fast_guard: fast.then(crate::socket::FastConnGuard::new),
             })
             .into_mut();
 
@@ -450,6 +514,121 @@ impl RemoteStateActor {
         self.trigger_holepunching();
         self.select_path();
         tx.send(path_state_receiver).ok();
+    }
+
+    /// remote-control patch (see PATCHES.md): asks the path selector again on a
+    /// fixed beat, not only when a path opens or closes, so a path whose round
+    /// trip or loss changed (a direct path that just opened and has few samples,
+    /// a relay that got slow) wins or loses within a second.
+    ///
+    /// Every [`RELAY_REOPEN_TICKS`] ticks a client connection also reopens paths
+    /// to the remote's relays it has none to (a relay that was down and is back),
+    /// and a connection with fast failover that has no direct path tries
+    /// holepunching again (rate-limited by [`HOLEPUNCH_ATTEMPTS_INTERVAL`]).
+    fn reselect(&mut self, tick: u32) {
+        self.close_dead_paths();
+        let picked = {
+            let ctx = PathSelectionContext::new(
+                self.state.selected_path.as_ref(),
+                &self.connections,
+                self.state.endpoint_id,
+            );
+            self.state.path_selector.select(&ctx).selected().cloned()
+        };
+        if let Some(addr) = picked
+            && self.state.selected_path.as_ref() != Some(&addr)
+        {
+            let prev_remote = self.state.selected_path.replace(addr.clone());
+            event!(
+                target: "iroh::_events::path::selected",
+                Level::DEBUG,
+                remote = %self.state.endpoint_id.fmt_short(),
+                network_path = %addr,
+                prev_network_path = %prev_remote.map(|p| format!("{p}")).unwrap_or("None".to_string()),
+            );
+            self.apply_selected_path();
+        }
+        if tick % RELAY_REOPEN_TICKS == 0 {
+            let relays = self
+                .state
+                .paths
+                .addrs()
+                .filter(|addr| addr.is_relay())
+                .map(|addr| transports::FourTuple::from_remote(addr.clone()))
+                .collect::<Vec<_>>();
+            // Sessions only: an idle lobby link does not keep knocking on a relay.
+            for (conn_id, conn_state) in self.connections.iter().filter(|(_, c)| c.fast_failover) {
+                let Some(conn) = conn_state.handle.upgrade() else {
+                    continue;
+                };
+                for open_addr in &relays {
+                    self.state
+                        .open_path_on_conn(*conn_id, conn_state, &conn, open_addr);
+                }
+            }
+        }
+        let no_direct = self
+            .connections
+            .values()
+            .any(|c| c.fast_failover && !c.paths.values().any(|a| a.is_ip()));
+        if no_direct {
+            self.trigger_holepunching();
+        }
+    }
+
+    /// Closes the dead paths of session connections; see [`DEAD_PATH_AFTER`].
+    /// Never the last path that heard something: with nothing else alive the
+    /// connection waits for its idle timeout as before.
+    fn close_dead_paths(&mut self) {
+        let now = Instant::now();
+        for conn_state in self.connections.values_mut().filter(|c| c.fast_failover) {
+            let Some(conn) = conn_state.handle.upgrade() else {
+                continue;
+            };
+            let mut dead = Vec::new();
+            let mut alive = 0usize;
+            for path_id in conn_state.paths.keys() {
+                let Some(stats) = conn.path_stats(*path_id) else {
+                    continue;
+                };
+                let rx = stats.udp_rx.datagrams;
+                let seen = conn_state.heard.entry(*path_id).or_insert((rx, now));
+                if seen.0 != rx {
+                    *seen = (rx, now);
+                }
+                if now.duration_since(seen.1) >= DEAD_PATH_AFTER {
+                    dead.push(*path_id);
+                } else {
+                    alive += 1;
+                }
+            }
+            let paths = &conn_state.paths;
+            conn_state.heard.retain(|id, _| paths.contains_key(id));
+            if alive == 0 || !conn.side().is_client() {
+                continue;
+            }
+            for path_id in dead {
+                if let Some(path) = conn.path(path_id) {
+                    debug!(%path_id, network_path = ?conn_state.paths.get(&path_id), "closing a dead path");
+                    path.close().ok();
+                }
+            }
+        }
+    }
+
+    /// Pings every open path of the connections with fast failover; see
+    /// [`PATH_PING_INTERVAL`].
+    fn ping_paths(&self) {
+        for conn in self.connections.values().filter(|c| c.fast_failover) {
+            let Some(noq_conn) = conn.handle.upgrade() else {
+                continue;
+            };
+            for path_id in conn.paths.keys() {
+                if let Some(path) = noq_conn.path(*path_id) {
+                    path.ping().ok();
+                }
+            }
+        }
     }
 
     /// Handles [`RemoteStateMessage::NetworkChange`].
@@ -654,7 +833,7 @@ impl RemoteStateActor {
     fn select_path(&mut self) {
         let current_path = self.state.selected_path.as_ref();
         let selected_addr = {
-            let ctx = PathSelectionContext::new(current_path, &self.connections);
+            let ctx = PathSelectionContext::new(current_path, &self.connections, self.state.endpoint_id);
             self.state.path_selector.select(&ctx).selected().cloned()
         };
 
@@ -1017,6 +1196,12 @@ impl State {
         {
             debug!(?e, "failed to set relay path idle timeout");
         }
+        if conn_state.fast_failover
+            && network_path.is_ip()
+            && let Err(e) = path.set_max_idle_timeout(Some(DIRECT_PATH_MAX_IDLE_TIMEOUT))
+        {
+            debug!(?e, "failed to set direct path idle timeout");
+        }
 
         self.set_path_status(conn_id, path, &network_path);
         self.paths
@@ -1280,6 +1465,23 @@ struct ConnectionState {
     ///
     /// Used for recording metrics.
     has_been_direct: bool,
+    /// remote-control patch: its ALPN asks for fast direct-path failover
+    /// ([`DIRECT_PATH_MAX_IDLE_TIMEOUT`], [`PATH_PING_INTERVAL`]).
+    fast_failover: bool,
+    /// Keeps the relay UDP keepalive on while this session lives
+    /// ([`crate::socket::fast_conns_open`]).
+    _fast_guard: Option<crate::socket::FastConnGuard>,
+    /// remote-control patch: per open path, its received datagram count and when it
+    /// last changed ([`DEAD_PATH_AFTER`]).
+    heard: FxHashMap<PathId, (u64, Instant)>,
+}
+
+/// The ALPN `conn` negotiated.
+fn alpn_of(conn: &noq::Connection) -> Option<Vec<u8>> {
+    conn.handshake_data()?
+        .downcast::<noq::crypto::rustls::HandshakeData>()
+        .ok()?
+        .protocol
 }
 
 impl ConnectionState {
@@ -1330,6 +1532,7 @@ impl ConnectionState {
 pub struct PathSelectionContext<'a> {
     current: Option<&'a transports::FourTuple>,
     source: PathsSource<'a>,
+    remote_id: Option<EndpointId>,
 }
 
 /// Either a reference to live connection state, or a synthesized list of paths
@@ -1346,10 +1549,12 @@ impl<'a> PathSelectionContext<'a> {
     fn new(
         current: Option<&'a transports::FourTuple>,
         connections: &'a FxHashMap<ConnId, ConnectionState>,
+        remote_id: EndpointId,
     ) -> Self {
         Self {
             current,
             source: PathsSource::Live(connections),
+            remote_id: Some(remote_id),
         }
     }
 
@@ -1362,7 +1567,13 @@ impl<'a> PathSelectionContext<'a> {
         Self {
             current,
             source: PathsSource::Test(paths),
+            remote_id: None,
         }
+    }
+
+    /// The remote peer's `EndpointId` when constructed for a live remote state.
+    pub fn remote_endpoint_id(&self) -> Option<EndpointId> {
+        self.remote_id
     }
 
     /// The path currently considered the preferred path to the remote endpoint, if any.
@@ -1448,6 +1659,32 @@ impl<'a> PathSelectionData<'a> {
     /// The network path of the candidate path.
     pub fn network_path(&self) -> &transports::FourTuple {
         self.network_path
+    }
+
+    /// remote-control patch (see PATCHES.md): a key for this path on its
+    /// connection, the same across selector calls while the path lives, so a
+    /// selector can keep a history per path (loss over the last seconds).
+    pub fn path_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        match &self.source {
+            StatsSource::Live { path_id, conn } => (conn.stable_id(), *path_id).hash(&mut h),
+            #[cfg(test)]
+            StatsSource::Test(_) => self.network_path.hash(&mut h),
+        }
+        h.finish()
+    }
+
+    /// remote-control patch: whether the connection of this path is one with
+    /// fast failover (a session), see [`crate::endpoint::set_fast_failover_alpns`].
+    pub fn fast_failover(&self) -> bool {
+        match &self.source {
+            StatsSource::Live { conn, .. } => {
+                crate::socket::is_fast_failover_alpn(alpn_of(conn).as_deref())
+            }
+            #[cfg(test)]
+            StatsSource::Test(_) => false,
+        }
     }
 
     /// Returns path statistics if available.

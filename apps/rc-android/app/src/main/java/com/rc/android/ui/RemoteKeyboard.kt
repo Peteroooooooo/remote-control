@@ -5,6 +5,7 @@ import android.graphics.Color
 import android.os.SystemClock
 import android.text.Editable
 import android.text.InputType
+import android.text.Selection
 import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
@@ -77,6 +78,87 @@ internal fun charToScan(ch: Char): Int {
     }
 }
 
+/** Half-open UTF-16 deletion span `[start, end)` inside the local draft buffer. */
+internal data class DraftDeleteSpan(val start: Int, val end: Int)
+
+/**
+ * Whether `Activity.dispatchKeyEvent` should intercept a hardware keyboard event and send it
+ * straight to the remote PC. Soft-keyboard / IME synthesized key events (`FLAG_SOFT_KEYBOARD`,
+ * `deviceId <= 0`, or non-keyboard sources) and any event while a local `EditText` (such as
+ * `RemoteDraftEditText`) has focus must never be hijacked.
+ */
+internal fun shouldForwardHardwareKeyToRemote(
+    isFullscreen: Boolean,
+    editTextFocused: Boolean,
+    deviceId: Int,
+    hasDevice: Boolean,
+    isVirtualDevice: Boolean,
+    isKeyboardSource: Boolean,
+    flags: Int,
+    keyCode: Int,
+): Boolean {
+    if (!isFullscreen || editTextFocused) return false
+    if (deviceId <= 0 || !hasDevice || isVirtualDevice || !isKeyboardSource) return false
+    if ((flags and KeyEvent.FLAG_SOFT_KEYBOARD) != 0) return false
+    return keyCode != KeyEvent.KEYCODE_BACK &&
+        keyCode != KeyEvent.KEYCODE_VOLUME_UP &&
+        keyCode != KeyEvent.KEYCODE_VOLUME_DOWN
+}
+
+/**
+ * Computes the UTF-16 `[start, end)` range to remove inside a non-empty draft on Backspace
+ * (`forward = false`) or Forward-Delete (`forward = true`), or `null` if nothing can be deleted.
+ *
+ * - Deletes the active selection if `rawSelStart != rawSelEnd`.
+ * - Falls back to deleting from the end/start if selection indices are invalid (`< 0`).
+ * - Steps by full Unicode code points so surrogate pairs (emoji) are deleted cleanly.
+ */
+internal fun computeDraftDeleteRange(
+    text: CharSequence,
+    rawSelStart: Int,
+    rawSelEnd: Int,
+    forward: Boolean,
+): DraftDeleteSpan? {
+    val len = text.length
+    if (len == 0) return null
+    val hasValidSel = rawSelStart in 0..len && rawSelEnd in 0..len
+    if (hasValidSel) {
+        val start = minOf(rawSelStart, rawSelEnd)
+        val end = maxOf(rawSelStart, rawSelEnd)
+        if (end > start) return DraftDeleteSpan(start, end)
+        return if (forward) {
+            if (start >= len) null else DraftDeleteSpan(start, Character.offsetByCodePoints(text, start, 1))
+        } else {
+            if (start <= 0) null else DraftDeleteSpan(Character.offsetByCodePoints(text, start, -1), start)
+        }
+    }
+    return if (forward) {
+        DraftDeleteSpan(0, Character.offsetByCodePoints(text, 0, 1))
+    } else {
+        DraftDeleteSpan(Character.offsetByCodePoints(text, len, -1), len)
+    }
+}
+
+/**
+ * If an IME calls `deleteSurroundingText(before, after)` while text is selected (e.g. OEM IMEs
+ * pressing Backspace with `"12#"` highlighted), Android's `BaseInputConnection` only deletes
+ * characters outside the selection (doing nothing when `selectionStart == 0`). Returns the
+ * selected `[start, end)` span to delete instead, or `null` to let the standard implementation run.
+ */
+internal fun selectedRangeForDeleteSurrounding(
+    textLength: Int,
+    rawSelStart: Int,
+    rawSelEnd: Int,
+    beforeLength: Int,
+    afterLength: Int,
+): DraftDeleteSpan? {
+    if (textLength <= 0 || (beforeLength <= 0 && afterLength <= 0)) return null
+    if (rawSelStart !in 0..textLength || rawSelEnd !in 0..textLength) return null
+    val start = minOf(rawSelStart, rawSelEnd)
+    val end = maxOf(rawSelStart, rawSelEnd)
+    return if (end > start) DraftDeleteSpan(start, end) else null
+}
+
 /**
  * Visible single-line draft input box mounted in the top key bar.
  * Lets the user compose, inspect, and edit text locally (including Chinese IME candidates)
@@ -107,6 +189,7 @@ internal class RemoteDraftEditText(context: Context) : EditText(context) {
     var listener: Listener? = null
     private val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
     private var lastImeSubmitMs = 0L
+    private var lastCompact: Boolean? = null
 
     init {
         background = null
@@ -158,7 +241,21 @@ internal class RemoteDraftEditText(context: Context) : EditText(context) {
     }
 
     fun setCompactStyle(compact: Boolean) {
+        if (lastCompact == compact) return
+        lastCompact = compact
         setTextSize(TypedValue.COMPLEX_UNIT_SP, if (compact) 13f else 14f)
+    }
+
+    private fun deleteDraftLocally(forward: Boolean): Boolean {
+        val e = editableText ?: return false
+        val span = computeDraftDeleteRange(
+            text = e,
+            rawSelStart = Selection.getSelectionStart(e),
+            rawSelEnd = Selection.getSelectionEnd(e),
+            forward = forward,
+        ) ?: return false
+        e.delete(span.start, span.end)
+        return true
     }
 
     fun submitDraft(withEnter: Boolean, sendEnterWhenEmpty: Boolean = withEnter, fromIme: Boolean = false) {
@@ -203,12 +300,20 @@ internal class RemoteDraftEditText(context: Context) : EditText(context) {
                 submitDraft(withEnter = false, sendEnterWhenEmpty = true, fromIme = true)
                 return true
             }
-            KeyEvent.KEYCODE_DEL -> if (text.isNullOrEmpty()) {
-                listener?.onKey(Scan.BACKSPACE)
+            KeyEvent.KEYCODE_DEL -> {
+                if (text.isNullOrEmpty()) {
+                    listener?.onKey(Scan.BACKSPACE)
+                } else {
+                    deleteDraftLocally(forward = false)
+                }
                 return true
             }
-            KeyEvent.KEYCODE_FORWARD_DEL -> if (text.isNullOrEmpty()) {
-                listener?.onKey(Scan.DELETE)
+            KeyEvent.KEYCODE_FORWARD_DEL -> {
+                if (text.isNullOrEmpty()) {
+                    listener?.onKey(Scan.DELETE)
+                } else {
+                    deleteDraftLocally(forward = true)
+                }
                 return true
             }
             KeyEvent.KEYCODE_ESCAPE -> {
@@ -231,23 +336,63 @@ internal class RemoteDraftEditText(context: Context) : EditText(context) {
             EditorInfo.IME_FLAG_NO_EXTRACT_UI or
             EditorInfo.IME_FLAG_NO_FULLSCREEN
         return object : InputConnectionWrapper(base, true) {
-            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+            private var consumedLocalDeleteDown = false
+
+            private fun handleDeleteSurrounding(
+                beforeLength: Int,
+                afterLength: Int,
+                fallback: () -> Boolean,
+            ): Boolean {
                 if (text.isNullOrEmpty()) {
                     repeat(beforeLength.coerceIn(0, 64)) { listener?.onKey(Scan.BACKSPACE) }
                     repeat(afterLength.coerceIn(0, 64)) { listener?.onKey(Scan.DELETE) }
                     return true
                 }
-                return super.deleteSurroundingText(beforeLength, afterLength)
+                val e = editableText
+                if (e != null) {
+                    val selStart = Selection.getSelectionStart(e)
+                    val selEnd = Selection.getSelectionEnd(e)
+                    val selSpan = selectedRangeForDeleteSurrounding(
+                        textLength = e.length,
+                        rawSelStart = selStart,
+                        rawSelEnd = selEnd,
+                        beforeLength = beforeLength,
+                        afterLength = afterLength,
+                    )
+                    if (selSpan != null) {
+                        beginBatchEdit()
+                        try {
+                            e.delete(selSpan.start, selSpan.end)
+                        } finally {
+                            endBatchEdit()
+                        }
+                        return true
+                    }
+                    if (selStart !in 0..e.length || selEnd !in 0..e.length) {
+                        Selection.setSelection(e, e.length)
+                    }
+                }
+                return fallback()
             }
 
-            override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
-                if (text.isNullOrEmpty()) {
-                    repeat(beforeLength.coerceIn(0, 64)) { listener?.onKey(Scan.BACKSPACE) }
-                    repeat(afterLength.coerceIn(0, 64)) { listener?.onKey(Scan.DELETE) }
-                    return true
+            private fun deleteInDraftBatched(forward: Boolean) {
+                beginBatchEdit()
+                try {
+                    deleteDraftLocally(forward)
+                } finally {
+                    endBatchEdit()
                 }
-                return super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
             }
+
+            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean =
+                handleDeleteSurrounding(beforeLength, afterLength) {
+                    super.deleteSurroundingText(beforeLength, afterLength)
+                }
+
+            override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean =
+                handleDeleteSurrounding(beforeLength, afterLength) {
+                    super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
+                }
 
             override fun commitText(txt: CharSequence?, newCursorPosition: Int): Boolean {
                 val l = listener
@@ -270,28 +415,52 @@ internal class RemoteDraftEditText(context: Context) : EditText(context) {
             }
 
             override fun sendKeyEvent(event: KeyEvent): Boolean {
-                if (event.action == KeyEvent.ACTION_DOWN) {
-                    when (event.keyCode) {
-                        KeyEvent.KEYCODE_DEL -> if (text.isNullOrEmpty()) {
-                            listener?.onKey(Scan.BACKSPACE)
-                            return true
+                when (event.keyCode) {
+                    KeyEvent.KEYCODE_DEL -> {
+                        if (event.action == KeyEvent.ACTION_DOWN) {
+                            if (!text.isNullOrEmpty()) {
+                                consumedLocalDeleteDown = true
+                                deleteInDraftBatched(forward = false)
+                            } else if (!consumedLocalDeleteDown || event.repeatCount == 0) {
+                                consumedLocalDeleteDown = false
+                                listener?.onKey(Scan.BACKSPACE)
+                            }
+                        } else if (event.action == KeyEvent.ACTION_UP) {
+                            consumedLocalDeleteDown = false
                         }
-                        KeyEvent.KEYCODE_FORWARD_DEL -> if (text.isNullOrEmpty()) {
-                            listener?.onKey(Scan.DELETE)
-                            return true
+                        return true
+                    }
+                    KeyEvent.KEYCODE_FORWARD_DEL -> {
+                        if (event.action == KeyEvent.ACTION_DOWN) {
+                            if (!text.isNullOrEmpty()) {
+                                consumedLocalDeleteDown = true
+                                deleteInDraftBatched(forward = true)
+                            } else if (!consumedLocalDeleteDown || event.repeatCount == 0) {
+                                consumedLocalDeleteDown = false
+                                listener?.onKey(Scan.DELETE)
+                            }
+                        } else if (event.action == KeyEvent.ACTION_UP) {
+                            consumedLocalDeleteDown = false
                         }
-                        KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                        return true
+                    }
+                    KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                        if (event.action == KeyEvent.ACTION_DOWN) {
                             submitDraft(withEnter = false, sendEnterWhenEmpty = true, fromIme = true)
-                            return true
                         }
-                        KeyEvent.KEYCODE_ESCAPE -> {
+                        return true
+                    }
+                    KeyEvent.KEYCODE_ESCAPE -> {
+                        if (event.action == KeyEvent.ACTION_DOWN) {
                             listener?.onKey(Scan.ESC)
-                            return true
                         }
-                        KeyEvent.KEYCODE_TAB -> {
+                        return true
+                    }
+                    KeyEvent.KEYCODE_TAB -> {
+                        if (event.action == KeyEvent.ACTION_DOWN) {
                             listener?.onKey(Scan.TAB)
-                            return true
                         }
+                        return true
                     }
                 }
                 return super.sendKeyEvent(event)

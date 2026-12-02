@@ -19,11 +19,11 @@
 
 - **AI Agent 跨设备控制**：一键安装 Skill（`~/.claude/skills`、`~/.agents/skills`），供 Claude Code / Codex 调用 `devices`、`exec`、`cp` 操作其它 Windows 电脑，直接复用大厅连接与权限。
 - **远程桌面**：GPU 硬件编解码与 DXGI 渲染（最高 144 fps、4:4:4 文字清晰模式、FEC 抗丢包）；支持多显示器切换、剪贴板同步（文字/图片/文件/文件夹）、`Ctrl+Alt+Del` 及锁屏控制。
-- **Android 控制端（约 5.6 MB）**：手机 / 平板控制电脑，连上先看实时桌面预览与运行窗口导播台，支持触控板与直触双模式、镂空滚轮、放大摇杆与完整电脑键盘，见 [Android 使用指南](docs/android.md)。
+- **Android 控制端（约 5.2 MB）**：手机 / 平板控制电脑，连上先看实时桌面预览与运行窗口导播台；支持笔记本式触控板与直触双模式、双指平行滚动（放大状态下同样可用）、左下角移动摇杆与右下角滚轮，以及前台服务 3 分钟后台保活（3 分钟内切回秒续连，超时自动断开），见 [Android 使用指南](docs/guides/android.md)。
 - **远程声音**：支持 Opus 与 24-bit PCM 无损两档，可独立调节音量或一键静音被控端扬声器。
 - **远程终端与文件传输**：无需开启桌面画面，直接通过 CLI 进入远程 PowerShell、执行命令或互传文件。
-- **网络自检与私有中转（可选）**：内置一键 **网络诊断**（`设置 → 网络诊断` 或 `remote-control doctor`）排查 IPv6 / NAT / 防火墙 / 中转状态；受限网络可用单 Docker 镜像自建中转（内置自签证书，仅转发端到端加密流量）。
-- **极致轻量与无打扰更新**：Windows 单 `.exe` 约 21 MB，免安装即用；支持在「设置 → 检查更新」手动更新（GitHub + CNB 国内源），平时不弹提示。
+- **网络自检与多中转容灾（可选）**：内置一键 **网络诊断**（`设置 → 网络诊断` 或 `remote-control doctor`）排查 IPv6 / NAT / 防火墙 / 中转状态；支持单 Docker 镜像部署多台自建中转，走 UDP 快速通道（`7842/UDP`，被屏蔽时自动回退 `7843/TCP`），默认按延迟与丢包自动择优，也可在设置里指定首选中转并在故障时秒级无感切换。
+- **极致轻量与无打扰更新**：Windows 单 `.exe` 约 20 MB，免安装即用；支持在「设置 → 检查更新」手动更新（GitHub + CNB 国内源），平时不弹提示。
 
 ---
 
@@ -52,7 +52,12 @@
 | 防火墙屏蔽所有 UDP                      | **需自建中转**（自动走 TCP） |
 
 - **公网辅助连接**：默认使用 iroh 官方免费节点交换地址协助打洞，**不转发画面与键鼠**（可在「设置 → 网络与发现 → 公网辅助连接」关闭）。
-- **私有中转**：仅在无法直连时负责转发端到端加密流量；部署前可先在 **「设置 → 网络诊断」**（或命令行运行 `remote-control doctor`）一键检查 IPv6、防火墙、代理网卡与中转连通性，支持一键修复与脱敏复制诊断报告。
+- **私有中转与多中转选路**：
+  - 电脑端会同时保持连接到所有已配置的自建中转，并在连接码里一并发布全部中转地址；无活跃会话时中转保持静默，不占带宽。
+  - 自建中转优先通过 **UDP 快速通道（`7842/UDP`）** 低延迟转发 QUIC 流量，UDP 被屏蔽时自动回退 **`7843/TCP`**。
+  - 选路默认按延迟与丢包自动择优（直连始终优先于中转）；也可在「设置」中指定一台**首选中转**——主选断开或丢包 ≥ 20% 时在约 2.5~3 秒内切到备用中转，恢复稳定 30 秒后自动切回；「首选中转」与「只走中转」组合使用时可将流量锁定到该中转便于测试。
+  - 活跃会话每 500 ms 探测全部可用路径，约 2 秒内踢出失效路径并无缝切换，无需重连。
+- **网络诊断**：部署中转前可先在 **「设置 → 网络诊断」**（或命令行运行 `remote-control doctor`）一键检查 IPv6、防火墙、代理网卡与中转连通性，支持一键修复与脱敏复制诊断报告。
 
 ---
 
@@ -68,10 +73,10 @@
 
 ### 2. 用手机 / 平板控制电脑
 
-从 [Releases](https://github.com/Peteroooooooo/remote-control/releases)（或国内镜像 [CNB](https://cnb.cool/peteroooooooo/remote-control/-/releases)）下载最新 `remote-control.apk` 安装（约 5.6 MB，Android 10+，arm64）。同一局域网的电脑会自动出现，点一下即可连接；跨网络时点右上角 **+** 粘贴电脑的连接码。
+从 [Releases](https://github.com/Peteroooooooo/remote-control/releases)（或国内镜像 [CNB](https://cnb.cool/peteroooooooo/remote-control/-/releases)）下载最新 `remote-control.apk` 安装（约 5.2 MB，Android 10+，arm64）。同一局域网的电脑会自动出现，点一下即可连接；跨网络时点右上角 **+** 粘贴电脑的连接码。
 
 - 连上先进入**电脑导播台**：上方显示实时桌面缩略图，下方列出正在运行的窗口卡片——点一次把窗口切到前台，再点一次全屏进入。
-- 全屏支持**触控板 / 直触**双模式、右下角**镂空滚轮**、放大后左下角**摇杆**与**完整电脑键盘**；具体手势见 [Android 使用指南](docs/android.md)。
+- 全屏支持笔记本式**触控板 / 直触**双模式、双指平行滚动（放大状态下同样可用）、左下角**移动摇杆**、右下角**滚轮**与**完整电脑键盘**，并带有前台服务 3 分钟后台保活（3 分钟内切回秒续连，超时自动断开）；具体手势见 [Android 使用指南](docs/guides/android.md)。
 
 <p align="center">
   <img src="docs/images/android-hub.jpg" width="760" alt="Android 电脑导播台" />
@@ -137,7 +142,7 @@ volumes:
 
    ![中转管理界面](docs/images/relay-tui.png)
 
-不想买云服务器，也可以跑在家里的树莓派、Linux 开发板或小服务器上（**注**：多数公司内网没有 IPv6，这类环境仍需带公网 IPv4 的中转；折腾成本与适用情况见 [家宽自建中转说明](docs/home-relay.md)）。动态 IP 绑定域名、自定义 TLS 证书及更多配置见 [apps/rc-relay/README.md](apps/rc-relay/README.md)。
+不想买云服务器，也可以跑在家里的树莓派、Linux 开发板或小服务器上（**注**：多数公司内网没有 IPv6，这类环境仍需带公网 IPv4 的中转；折腾成本与适用情况见 [家宽自建中转说明](docs/guides/home-relay.md)）。动态 IP 绑定域名、自定义 TLS 证书及更多配置见 [apps/rc-relay/README.md](apps/rc-relay/README.md)。
 
 ### 6. 命令行配置与批量部署
 
@@ -145,7 +150,7 @@ volumes:
 
 ```powershell
 remote-control set relay rcr1… public off host-only on   # 加入自建中转、关闭公网辅助、只被控
-remote-control set relay rcr1A… relay rcr1B…             # 两个中转：平时走 A，A 连不上时自动切到 B
+remote-control set relay rcr1A… relay rcr1B…             # 多个中转：默认按延迟与丢包自动择优，也可在设置里指定首选中转
 remote-control install-service                           # 安装后台服务（需管理员）
 ```
 

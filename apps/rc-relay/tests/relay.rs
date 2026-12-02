@@ -44,8 +44,13 @@ impl Setup {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         // The port is picked before the relay binds it; another test may take it first.
-        for _ in 0..5 {
-            let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
+        // UDP picks it: Windows reserves UDP port ranges (Hyper-V/WinNAT) that often cover
+        // the TCP ephemeral ports, while a UDP ephemeral port is always usable for UDP.
+        for _ in 0..10 {
+            let port = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
+            if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err() {
+                continue;
+            }
             let cfg = Config {
                 state_dir: dir.join("state"),
                 http_bind_addr: "127.0.0.1:0".parse().unwrap(),
@@ -86,7 +91,12 @@ impl Setup {
 
     /// An endpoint that uses only this relay, optionally with a device proof.
     async fn endpoint(&self, key: SecretKey, token: Option<String>) -> Endpoint {
-        let mut rc = RelayConfig::new(self.url.clone(), None);
+        self.endpoint_at(&self.url.clone(), key, token).await
+    }
+
+    /// Like [`Self::endpoint`], but reaching the relay at `url` (e.g. through a [`Middlebox`]).
+    async fn endpoint_at(&self, url: &RelayUrl, key: SecretKey, token: Option<String>) -> Endpoint {
+        let mut rc = RelayConfig::new(url.clone(), None);
         if let Some(t) = token {
             rc = rc.with_auth_token(t);
         }
@@ -501,3 +511,607 @@ async fn the_watch_stays_open_past_half_a_minute() {
 async fn got(rx: &mut tokio::sync::mpsc::UnboundedReceiver<()>, secs: u64) -> bool {
     tokio::time::timeout(Duration::from_secs(secs), rx.recv()).await.ok().flatten().is_some()
 }
+
+/// Verifies the UDP relay data channel end to end:
+/// - `x-rc-udp` header is advertised on `/relay` upgrade
+/// - Forged tokens are ignored
+/// - UDP -> UDP forwarding works directly
+/// - Cross-protocol TCP -> UDP and UDP -> TCP forwarding work
+/// - `allow_forward` policy is enforced on UDP packets
+/// - Disconnecting the TCP control channel immediately revokes the UDP token
+#[tokio::test]
+async fn udp_data_channel_forwarding_policy_and_cleanup() {
+    use iroh_relay::{
+        client::ClientBuilder,
+        protos::relay::{ClientToRelayMsg, Datagrams, RelayToClientMsg},
+        udp_relay::{
+            MAX_UDP_FRAME_LEN, ServerUdpMsg, bind_client_udp_socket, decode_server_msg,
+            encode_bye, encode_ping, encode_ready, encode_send_into,
+        },
+    };
+
+    let s = Setup::new("udp-data").await;
+    let owner_a = key();
+    let owner_b = key();
+    let owner_c = key();
+    let stranger = key();
+    s.claim(&owner_a).await;
+    s.claim(&owner_b).await;
+    s.claim(&owner_c).await;
+
+    let dns = iroh::dns::DnsResolver::new();
+    let tls_cfg = s
+        .ca()
+        .client_config(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+        .expect("tls client config");
+    let connect_raw = |k: &SecretKey| {
+        let url = s.url.clone();
+        let tls_cfg = tls_cfg.clone();
+        let dns = dns.clone();
+        let k = k.clone();
+        async move {
+            ClientBuilder::new(url, k, dns)
+                .tls_client_config(tls_cfg)
+                .connect()
+                .await
+                .expect("relay websocket connect")
+        }
+    };
+
+    let ca = connect_raw(&owner_a).await;
+    let mut cb = connect_raw(&owner_b).await;
+    let mut cc = connect_raw(&owner_c).await; // TCP-only client (never sends UDP READY)
+    let cs = connect_raw(&stranger).await;
+
+    let info_a = ca.udp_relay().expect("rc-relay advertises x-rc-udp");
+    let info_b = cb.udp_relay().expect("rc-relay advertises x-rc-udp");
+    let info_c = cc.udp_relay().expect("rc-relay advertises x-rc-udp");
+    let info_s = cs.udp_relay().expect("rc-relay advertises x-rc-udp");
+    assert_eq!(info_a.addr, info_b.addr);
+    assert_ne!(info_a.token, info_b.token);
+
+    let sock_a = bind_client_udp_socket(info_a.addr).await.unwrap();
+    let sock_b = bind_client_udp_socket(info_b.addr).await.unwrap();
+    let sock_c = bind_client_udp_socket(info_c.addr).await.unwrap();
+    let sock_s = bind_client_udp_socket(info_s.addr).await.unwrap();
+    let mut buf = [0u8; 2048];
+
+    // 1. Forged token gets no PONG.
+    let bad_ping = encode_ping(&[0xFF; 16], [1, 2, 3, 4, 5, 6, 7, 8]);
+    sock_a.send(&bad_ping).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), sock_a.recv(&mut buf))
+            .await
+            .is_err(),
+        "forged UDP token must receive no reply"
+    );
+
+    // 2. Probe-only PING returns PONG, but must NOT activate UDP downlink (protects asymmetric/one-way UDP).
+    async fn send_and_expect_pong(sock: &tokio::net::UdpSocket, frame: [u8; 25], nonce: [u8; 8]) {
+        let mut rbuf = [0u8; 256];
+        for _ in 0..5 {
+            sock.send(&frame).await.unwrap();
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_millis(200), sock.recv(&mut rbuf)).await
+                && decode_server_msg(&rbuf[..n]) == Some(ServerUdpMsg::Pong { nonce })
+            {
+                return;
+            }
+        }
+        panic!("did not receive matching UDP PONG");
+    }
+    send_and_expect_pong(&sock_c, encode_ping(&info_c.token, [11; 8]), [11; 8]).await;
+    // Even after C sent probe-only PING, packets to C still go to C's TCP WebSocket, NOT UDP!
+    let mut tx = [0u8; MAX_UDP_FRAME_LEN];
+    send_and_expect_pong(&sock_a, encode_ready(&info_a.token, [1; 8]), [1; 8]).await;
+    send_and_expect_pong(&sock_b, encode_ready(&info_b.token, [2; 8]), [2; 8]).await;
+    send_and_expect_pong(&sock_s, encode_ready(&info_s.token, [3; 8]), [3; 8]).await;
+
+    // 3. UDP -> UDP forwarding (A -> B).
+    let n = encode_send_into(&mut tx, &info_a.token, &owner_b.public(), None, b"udp-to-udp").unwrap();
+    sock_a.send(&tx[..n]).await.unwrap();
+    let got_n = tokio::time::timeout(Duration::from_secs(2), sock_b.recv(&mut buf))
+        .await
+        .expect("UDP->UDP recv timeout")
+        .unwrap();
+    assert_eq!(
+        decode_server_msg(&buf[..got_n]),
+        Some(ServerUdpMsg::Recv {
+            src_bytes: *owner_a.public().as_bytes(),
+            segment_size: None,
+            payload: b"udp-to-udp",
+        })
+    );
+
+    // 4. Cross-protocol TCP -> UDP (C sends on WebSocket, B receives on UDP).
+    cc.send_msg(ClientToRelayMsg::Datagrams {
+        dst_endpoint_id: owner_b.public(),
+        datagrams: Datagrams::from(b"tcp-to-udp"),
+    })
+    .await
+    .unwrap();
+    let got_n = tokio::time::timeout(Duration::from_secs(2), sock_b.recv(&mut buf))
+        .await
+        .expect("TCP->UDP recv timeout")
+        .unwrap();
+    assert_eq!(
+        decode_server_msg(&buf[..got_n]),
+        Some(ServerUdpMsg::Recv {
+            src_bytes: *owner_c.public().as_bytes(),
+            segment_size: None,
+            payload: b"tcp-to-udp",
+        })
+    );
+
+    // 5. Cross-protocol UDP -> TCP (A sends on UDP, C only sent probe PING so C receives on TCP).
+    let n = encode_send_into(&mut tx, &info_a.token, &owner_c.public(), None, b"udp-to-tcp").unwrap();
+    sock_a.send(&tx[..n]).await.unwrap();
+    let tcp_got = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match cc.recv_msg().await.expect("tcp stream open").expect("tcp frame") {
+                RelayToClientMsg::Datagrams { remote_endpoint_id, datagrams } => {
+                    return (remote_endpoint_id, datagrams.contents);
+                }
+                _ => continue,
+            }
+        }
+    })
+    .await
+    .expect("UDP->TCP recv timeout");
+    assert_eq!(tcp_got.0, owner_a.public());
+    assert_eq!(&tcp_got.1[..], b"udp-to-tcp");
+
+    // 5b. MSG_BYE immediately reverts B's downlink to TCP without waiting for TTL.
+    sock_b.send(&encode_bye(&info_b.token)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let n = encode_send_into(&mut tx, &info_a.token, &owner_b.public(), None, b"after-bye").unwrap();
+    sock_a.send(&tx[..n]).await.unwrap();
+    let b_tcp = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match cb.recv_msg().await.expect("tcp stream open").expect("tcp frame") {
+                RelayToClientMsg::Datagrams { remote_endpoint_id, datagrams } => {
+                    return (remote_endpoint_id, datagrams.contents);
+                }
+                _ => continue,
+            }
+        }
+    })
+    .await
+    .expect("after-bye TCP fallback timeout");
+    assert_eq!(b_tcp.0, owner_a.public());
+    assert_eq!(&b_tcp.1[..], b"after-bye");
+
+    // 6. Access policy enforced on UDP: stranger -> A is dropped.
+    let n = encode_send_into(&mut tx, &info_s.token, &owner_a.public(), None, b"unauth").unwrap();
+    sock_s.send(&tx[..n]).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), sock_a.recv(&mut buf))
+            .await
+            .is_err(),
+        "unauthorized peer must not forward over UDP"
+    );
+
+    // 7. Dropping A's WebSocket immediately revokes A's UDP token.
+    drop(ca);
+    let mut revoked = false;
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let p = encode_ping(&info_a.token, [9; 8]);
+        sock_a.send(&p).await.unwrap();
+        if tokio::time::timeout(Duration::from_millis(150), sock_a.recv(&mut buf))
+            .await
+            .is_err()
+        {
+            revoked = true;
+            break;
+        }
+    }
+    assert!(revoked, "UDP session token must be revoked after TCP disconnect");
+
+    drop(cb);
+    drop(cc);
+    drop(cs);
+}
+
+/// A loopback middlebox between one client and the relay, like a phone network.
+///
+/// It forwards TCP and UDP from 127.0.0.2:<relay port> to the relay on 127.0.0.1, so a
+/// client given [`Middlebox::url`] runs its relay UDP fast path through it. UDP can be
+/// black-holed and every TCP connection cut on demand.
+struct Middlebox {
+    url: RelayUrl,
+    udp_blocked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    seen: std::sync::Arc<std::sync::Mutex<Seen>>,
+    tcp: std::sync::Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
+    tasks: std::sync::Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
+}
+
+/// What the middlebox forwarded from the client over UDP.
+#[derive(Default)]
+struct Seen {
+    /// SEND (data) frames.
+    sends: u64,
+    /// Session tokens in PING/SEND/READY frames, in order of first use.
+    tokens: Vec<[u8; 16]>,
+}
+
+impl Middlebox {
+    /// Fronts the relay on 127.0.0.2.
+    async fn new(relay: &RelayUrl) -> Middlebox {
+        Self::at(relay, std::net::IpAddr::from([127, 0, 0, 2]), "127.0.0.2").await
+    }
+
+    /// Fronts the relay on `front_ip`; [`Self::url`] names the relay by `host`.
+    async fn at(relay: &RelayUrl, front_ip: std::net::IpAddr, host: &str) -> Middlebox {
+        use std::sync::{Arc, Mutex, atomic::AtomicBool};
+        use tokio::net::UdpSocket;
+
+        let port = relay.port().expect("relay URL has a port");
+        let upstream = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let front = SocketAddr::new(front_ip, port);
+        let url: RelayUrl = relay.to_string().replace("127.0.0.1", host).parse().unwrap();
+        rc_relay::tls::learn(&url);
+        let mb = Middlebox {
+            url,
+            udp_blocked: Arc::new(AtomicBool::new(false)),
+            seen: Arc::new(Mutex::new(Seen::default())),
+            tcp: Arc::new(Mutex::new(Vec::new())),
+            tasks: Arc::new(Mutex::new(Vec::new())),
+        };
+
+        let listener = tokio::net::TcpListener::bind(front).await.expect("bind 127.0.0.2 TCP");
+        let conns = mb.tcp.clone();
+        let tcp_task = tokio::spawn(async move {
+            while let Ok((mut down, _)) = listener.accept().await {
+                let Ok(mut up) = tokio::net::TcpStream::connect(upstream).await else { continue };
+                let h = tokio::spawn(async move {
+                    let _ = tokio::io::copy_bidirectional(&mut down, &mut up).await;
+                });
+                conns.lock().unwrap().push(h.abort_handle());
+            }
+        });
+
+        let sock = Arc::new(UdpSocket::bind(front).await.expect("bind 127.0.0.2 UDP"));
+        let (blocked, seen, tasks) = (mb.udp_blocked.clone(), mb.seen.clone(), mb.tasks.clone());
+        let udp_task = tokio::spawn(async move {
+            let mut ups: std::collections::HashMap<SocketAddr, Arc<UdpSocket>> = Default::default();
+            let mut buf = vec![0u8; 2048];
+            loop {
+                // Windows reports ICMP port unreachable as a recv error; keep going.
+                let Ok((n, from)) = sock.recv_from(&mut buf).await else { continue };
+                if n == 0 || blocked.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let frame = &buf[..n];
+                {
+                    let mut s = seen.lock().unwrap();
+                    if frame[0] == 0x03 {
+                        s.sends += 1;
+                    }
+                    if matches!(frame[0], 0x01 | 0x03 | 0x05) && n >= 17 {
+                        let t: [u8; 16] = frame[1..17].try_into().unwrap();
+                        if !s.tokens.contains(&t) {
+                            s.tokens.push(t);
+                        }
+                    }
+                }
+                let up = match ups.get(&from) {
+                    Some(u) => u.clone(),
+                    None => {
+                        let u = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+                        u.connect(upstream).await.unwrap();
+                        let (u2, down, blocked) = (u.clone(), sock.clone(), blocked.clone());
+                        let back = tokio::spawn(async move {
+                            let mut b = vec![0u8; 2048];
+                            loop {
+                                let Ok(n) = u2.recv(&mut b).await else { continue };
+                                if !blocked.load(Ordering::Relaxed) {
+                                    let _ = down.send_to(&b[..n], from).await;
+                                }
+                            }
+                        });
+                        tasks.lock().unwrap().push(back.abort_handle());
+                        ups.insert(from, u.clone());
+                        u
+                    }
+                };
+                let _ = up.send(frame).await;
+            }
+        });
+        mb.tasks.lock().unwrap().extend([tcp_task.abort_handle(), udp_task.abort_handle()]);
+        mb
+    }
+
+    fn block_udp(&self, on: bool) {
+        self.udp_blocked.store(on, Ordering::Relaxed);
+    }
+
+    fn sends(&self) -> u64 {
+        self.seen.lock().unwrap().sends
+    }
+
+    fn tokens(&self) -> usize {
+        self.seen.lock().unwrap().tokens.len()
+    }
+
+    /// Closes every TCP connection through the middlebox, as a carrier NAT reset would.
+    fn cut_tcp(&self) {
+        for h in self.tcp.lock().unwrap().drain(..) {
+            h.abort();
+        }
+    }
+}
+
+impl Drop for Middlebox {
+    fn drop(&mut self) {
+        self.cut_tcp();
+        for h in self.tasks.lock().unwrap().drain(..) {
+            h.abort();
+        }
+    }
+}
+
+/// One "ping" round trip on `conn`, given up after `wait`.
+async fn echo(conn: &iroh::endpoint::Connection, wait: Duration) -> bool {
+    let attempt = async {
+        let (mut s, mut r) = conn.open_bi().await.ok()?;
+        s.write_all(b"ping").await.ok()?;
+        s.finish().ok()?;
+        let back = r.read_to_end(16).await.ok()?;
+        (back == b"ping").then_some(())
+    };
+    tokio::time::timeout(wait, attempt).await.ok().flatten().is_some()
+}
+
+/// Keeps traffic flowing on `conn` until `done` holds; returns how long that took.
+async fn traffic_until(
+    conn: &iroh::endpoint::Connection,
+    limit: Duration,
+    what: &str,
+    mut done: impl FnMut() -> bool,
+) -> Duration {
+    let start = std::time::Instant::now();
+    loop {
+        let _ = echo(conn, Duration::from_millis(500)).await;
+        if done() {
+            return start.elapsed();
+        }
+        assert!(start.elapsed() < limit, "{what}: not within {limit:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The client side of the relay UDP fast path, end to end through a lossy middlebox:
+/// - it comes up and carries data; packets too big for it still get through over TCP
+/// - when UDP goes dark, traffic moves to TCP within seconds (dead after ~2.5 s on the
+///   client, downlink route expiry after 3 s on the server)
+/// - when UDP comes back, data returns to it
+/// - when TCP is reset, the new connection's token is on UDP right after the reconnect
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn udp_fast_path_fails_over_quickly_and_survives_tcp_resets() {
+    // The UDP path runs only while a session (a fast-failover connection) is open, as
+    // `rc/desktop/3` is in the apps.
+    iroh::endpoint::set_fast_failover_alpns([ALPN.to_vec()]);
+    let s = Setup::new("udp-failover").await;
+    let (ka, kb) = (key(), key());
+    s.claim(&ka).await;
+    s.claim(&kb).await;
+    let mb = Middlebox::new(&s.url).await;
+    let b = s.endpoint(kb, None).await;
+    let a = s.endpoint_at(&mb.url, ka, None).await;
+    let conn = tokio::time::timeout(
+        Duration::from_secs(10),
+        a.connect(EndpointAddr::from_parts(b.id(), [TransportAddr::Relay(mb.url.clone())]), ALPN),
+    )
+    .await
+    .expect("connect in time")
+    .expect("connect");
+    assert!(echo(&conn, Duration::from_secs(5)).await, "first round trip");
+
+    // 1. The UDP fast path comes up and carries data, including full-size QUIC datagrams.
+    let sends = mb.sends();
+    traffic_until(&conn, Duration::from_secs(5), "UDP fast path up", || mb.sends() > sends + 2).await;
+    // PLPMTUD climbs above the 1200-byte initial floor, but stays capped at MAX_UDP_PAYLOAD
+    // (1380 B) so max-size datagrams (video shards / probes) stay on UDP instead of silently
+    // spilling onto TCP WebSocket.
+    let max_udp = iroh_relay::udp_relay::MAX_UDP_PAYLOAD;
+    traffic_until(&conn, Duration::from_secs(10), "path MTU climbed on UDP", || {
+        conn.max_datagram_size().is_some_and(|n| n > 1250)
+    })
+    .await;
+    let max_dg = conn.max_datagram_size().expect("datagrams enabled");
+    assert!(
+        max_dg <= max_udp,
+        "max_datagram_size ({max_dg}) must stay <= MAX_UDP_PAYLOAD ({max_udp}) to stay on UDP"
+    );
+    let sends_before_dg = mb.sends();
+    let payload = bytes::Bytes::from(vec![0x5au8; max_dg]);
+    for _ in 0..10 {
+        conn.send_datagram(payload.clone()).expect("send max-size datagram");
+    }
+    traffic_until(&conn, Duration::from_secs(5), "max-size datagrams on UDP", || {
+        mb.sends() >= sends_before_dg + 10
+    })
+    .await;
+
+    // 2. UDP goes dark: round trips work again within seconds, over TCP.
+    mb.block_udp(true);
+    let dark = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut recovered = None;
+    while dark.elapsed() < Duration::from_secs(20) {
+        if echo(&conn, Duration::from_secs(1)).await {
+            recovered = Some(dark.elapsed());
+            break;
+        }
+    }
+    let recovered = recovered.expect("traffic moved to TCP");
+    eprintln!("UDP black hole: traffic back after {recovered:?}");
+    assert!(recovered < Duration::from_secs(8), "fallback to TCP took {recovered:?}");
+
+    // 3. UDP comes back: data returns to it.
+    mb.block_udp(false);
+    let sends = mb.sends();
+    let back = traffic_until(&conn, Duration::from_secs(10), "UDP fast path back", || mb.sends() > sends).await;
+    eprintln!("UDP restored: data on UDP again after {back:?}");
+
+    // 4. TCP reset: the reconnect brings a new token, which is in use on UDP quickly.
+    let tokens = mb.tokens();
+    mb.cut_tcp();
+    let rekeyed = traffic_until(&conn, Duration::from_secs(8), "new token on UDP", || mb.tokens() > tokens).await;
+    eprintln!("TCP reset: new UDP token after {rekeyed:?}");
+    let sends = mb.sends();
+    traffic_until(&conn, Duration::from_secs(5), "UDP data after the reconnect", || mb.sends() > sends + 2).await;
+    assert!(echo(&conn, Duration::from_secs(5)).await, "round trip after the reconnect");
+}
+
+/// With a relay host name that resolves to both IP families, the client probes the relay's
+/// UDP port on the family its TCP connection did not use, too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn udp_fast_path_probes_the_other_ip_family() {
+    let s = Setup::new("udp-dual").await;
+    let ka = key();
+    s.claim(&ka).await;
+    // "localhost" resolves to 127.0.0.1 and ::1. The relay listens on 127.0.0.1 only; the
+    // middlebox fronts it on [::1], so whichever family TCP uses, the other one is the box.
+    let mb = Middlebox::at(&s.url, std::net::IpAddr::from(std::net::Ipv6Addr::LOCALHOST), "localhost").await;
+    let _a = s.endpoint_at(&mb.url, ka, None).await;
+    let start = std::time::Instant::now();
+    while mb.tokens() == 0 {
+        assert!(start.elapsed() < Duration::from_secs(10), "no UDP probe reached the [::1] side");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    eprintln!("[::1] UDP probe after {:?}", start.elapsed());
+}
+
+/// The server stops pushing a client's downlink over UDP 3 s after its last READY/SEND,
+/// so a dead UDP path (whose BYE got lost) costs at most that long.
+#[tokio::test]
+async fn udp_downlink_route_expires_without_ready() {
+    use iroh_relay::{
+        client::ClientBuilder,
+        protos::relay::{ClientToRelayMsg, Datagrams, RelayToClientMsg},
+        udp_relay::{ServerUdpMsg, bind_client_udp_socket, decode_server_msg, encode_ready},
+    };
+
+    let s = Setup::new("udp-ttl").await;
+    let (ka, kb) = (key(), key());
+    s.claim(&ka).await;
+    s.claim(&kb).await;
+    let tls_cfg = s
+        .ca()
+        .client_config(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+        .expect("tls client config");
+    let dns = iroh::dns::DnsResolver::new();
+    let connect = |k: &SecretKey| {
+        ClientBuilder::new(s.url.clone(), k.clone(), dns.clone()).tls_client_config(tls_cfg.clone())
+    };
+    let mut ca = connect(&ka).connect().await.unwrap();
+    let mut cb = connect(&kb).connect().await.unwrap();
+    let info_b = cb.udp_relay().expect("x-rc-udp");
+    let sock_b = bind_client_udp_socket(info_b.addr).await.unwrap();
+    let mut buf = [0u8; 2048];
+
+    let mut ready = false;
+    for i in 0..5u8 {
+        sock_b.send(&encode_ready(&info_b.token, [i; 8])).await.unwrap();
+        if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(200), sock_b.recv(&mut buf)).await
+            && decode_server_msg(&buf[..n]) == Some(ServerUdpMsg::Pong { nonce: [i; 8] })
+        {
+            ready = true;
+            break;
+        }
+    }
+    assert!(ready, "READY answered");
+
+    let to_b = |what: &'static [u8]| ClientToRelayMsg::Datagrams {
+        dst_endpoint_id: kb.public(),
+        datagrams: Datagrams::from(what),
+    };
+    ca.send_msg(to_b(b"fresh")).await.unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(2), sock_b.recv(&mut buf)).await.expect("UDP downlink").unwrap();
+    assert!(matches!(decode_server_msg(&buf[..n]), Some(ServerUdpMsg::Recv { payload: b"fresh", .. })));
+
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    ca.send_msg(to_b(b"stale")).await.unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let RelayToClientMsg::Datagrams { datagrams, .. } = cb.recv_msg().await.expect("open").expect("frame") {
+                return datagrams.contents;
+            }
+        }
+    })
+    .await
+    .expect("TCP downlink after the UDP route expired");
+    assert_eq!(&got[..], b"stale");
+}
+
+/// A device that reconnects over TCP with the same key (e.g. after a silent network
+/// switch) gets its downlink on the new connection at once, not sent to the old UDP
+/// address until that route expires.
+#[tokio::test]
+async fn udp_downlink_moves_to_a_replacing_connection_at_once() {
+    use iroh_relay::{
+        client::ClientBuilder,
+        protos::relay::{ClientToRelayMsg, Datagrams, RelayToClientMsg},
+        udp_relay::{ServerUdpMsg, bind_client_udp_socket, decode_server_msg, encode_ready},
+    };
+
+    let s = Setup::new("udp-reconn").await;
+    let (ka, kb) = (key(), key());
+    s.claim(&ka).await;
+    s.claim(&kb).await;
+    let tls_cfg = s
+        .ca()
+        .client_config(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+        .expect("tls client config");
+    let dns = iroh::dns::DnsResolver::new();
+    let connect = |k: &SecretKey| {
+        ClientBuilder::new(s.url.clone(), k.clone(), dns.clone()).tls_client_config(tls_cfg.clone())
+    };
+    let mut ca = connect(&ka).connect().await.unwrap();
+    let cb_old = connect(&kb).connect().await.unwrap();
+    let info_b = cb_old.udp_relay().expect("x-rc-udp");
+    let sock_b = bind_client_udp_socket(info_b.addr).await.unwrap();
+    let mut buf = [0u8; 2048];
+
+    let mut ready = false;
+    for i in 0..5u8 {
+        sock_b.send(&encode_ready(&info_b.token, [i; 8])).await.unwrap();
+        if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(200), sock_b.recv(&mut buf)).await
+            && decode_server_msg(&buf[..n]) == Some(ServerUdpMsg::Pong { nonce: [i; 8] })
+        {
+            ready = true;
+            break;
+        }
+    }
+    assert!(ready, "READY answered");
+
+    let datagram = |to: &SecretKey, what: &'static [u8]| ClientToRelayMsg::Datagrams {
+        dst_endpoint_id: to.public(),
+        datagrams: Datagrams::from(what),
+    };
+    ca.send_msg(datagram(&kb, b"old")).await.unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(2), sock_b.recv(&mut buf)).await.expect("UDP downlink").unwrap();
+    assert!(matches!(decode_server_msg(&buf[..n]), Some(ServerUdpMsg::Recv { payload: b"old", .. })));
+
+    // `cb_old` stays open, so the relay replaces it instead of unregistering it.
+    // Once `ca` hears from `cb_new`, the relay has registered it.
+    let mut cb_new = connect(&kb).connect().await.unwrap();
+    cb_new.send_msg(datagram(&ka, b"hi")).await.unwrap();
+    let recv_datagram = async |c: &mut iroh_relay::client::Client| loop {
+        if let RelayToClientMsg::Datagrams { datagrams, .. } = c.recv_msg().await.expect("open").expect("frame") {
+            return datagrams.contents;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(2), recv_datagram(&mut ca)).await.expect("cb_new registered");
+
+    // Well within the 3 s UDP route lifetime and with no READY from `cb_new`.
+    ca.send_msg(datagram(&kb, b"new")).await.unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(1), recv_datagram(&mut cb_new))
+        .await
+        .expect("TCP downlink on the new connection");
+    assert_eq!(&got[..], b"new");
+    drop(cb_old);
+}
+

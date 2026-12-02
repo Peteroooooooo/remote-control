@@ -11,14 +11,27 @@ interface NativeCallback {
     fun onStats(fps: Int, kbps: Int, rttMs: Int, pathKind: String)
     fun onHint(code: Int, message: String)
     fun onNotice(message: String)
-    fun onCursorShape(id: Int, width: Int, height: Int, hotX: Int, hotY: Int, rgba: ByteArray)
+    fun onCursorShape(
+        id: Int,
+        width: Int,
+        height: Int,
+        dispWidth: Int,
+        dispHeight: Int,
+        hotX: Int,
+        hotY: Int,
+        rgba: ByteArray,
+    )
     fun onCursorUse(id: Int)
     fun onCursorHidden()
     fun onCursorMeta(kind: Int)
-    fun onTextFocus(editable: Boolean)
-    fun onVirtualDisplay(active: Boolean, width: Int, height: Int, dpiPercent: Int)
+    fun onCursorPos(visible: Boolean, x: Int, y: Int)
+    fun onVdriverStatus(status: Int, error: String)
+    fun onVdisplayError(message: String)
+    fun onVdisplayPref(prefJson: String)
     fun onRouteChanged(relayOnly: Boolean)
     fun onVideoFrame(codec: Int, key: Boolean, width: Int, height: Int, hostUs: Long, data: ByteArray)
+    fun onAudioState(audioJson: String)
+    fun onAudioPcm(sampleRate: Int, channels: Int, pcm16: ByteArray)
 }
 
 object RcNative {
@@ -26,18 +39,50 @@ object RcNative {
         System.loadLibrary("rc_android")
     }
 
-    external fun nativeInit(filesDir: String, deviceName: String, callback: NativeCallback): String
+    /** [appContext]: the application context; iroh reads the system DNS servers through it. */
+    external fun nativeInit(appContext: android.content.Context, filesDir: String, deviceName: String, callback: NativeCallback): String
     external fun nativeSetBroadcasts(csv: String)
+    /** [csv]: the current network's IPv4 addresses as "a.b.c.d/prefix" (which LAN addresses are reachable). */
+    external fun nativeSetLocalSubnets(csv: String)
     external fun nativeSetDeviceName(name: String)
     external fun nativeTriggerScan()
+    external fun nativeNetworkChanged()
+    /** Sets the primary relay by URL; "" clears it (each connection picks the best relay). */
+    external fun nativeSetPrimaryRelay(url: String)
+    external fun nativeOnForeground()
+    external fun nativeOnBackground()
     external fun nativePasteCode(text: String): String
-    external fun nativeConnect(idHex: String, fitW: Int, fitH: Int, fps: Int, relayOnly: Boolean): String
+    external fun nativeConnect(
+        idHex: String,
+        fitW: Int,
+        fitH: Int,
+        fps: Int,
+        relayOnly: Boolean,
+        screenW: Int,
+        screenH: Int,
+        screenHz: Int,
+    ): String
     external fun nativeSetRelayOnly(relayOnly: Boolean)
     external fun nativeDisconnect()
     external fun nativeSelectMonitor(index: Int)
-    external fun nativeFocusWindow(hwnd: Long, viewWidth: Int, viewHeight: Int)
-    external fun nativeSetVirtualDisplay(active: Boolean, width: Int, height: Int, dpiPercent: Int)
+    external fun nativeFocusWindow(hwnd: Long)
+    external fun nativeCreateVirtualDisplay(
+        idHex: String,
+        followController: Boolean,
+        width: Int,
+        height: Int,
+        hz: Int,
+        markHasAuto: Boolean,
+        isAutoKind: Boolean,
+    )
+    external fun nativeCloseVirtualDisplay(id: String)
+    external fun nativeInstallVirtualDisplayDriver()
+    const val WIN_WATCH_OFF = 0
+    const val WIN_WATCH_LIST = 1
+    const val WIN_WATCH_FULL = 2
+
     external fun nativeRequestKeyframe()
+    external fun nativeSetWatchWindows(mode: Int)
     external fun nativeSetQuality(
         fitW: Int,
         fitH: Int,
@@ -50,8 +95,6 @@ object RcNative {
     external fun nativeSendMouseMove(x: Int, y: Int)
     external fun nativeSendMouseDelta(dx: Int, dy: Int)
     external fun nativeSendMouseButton(button: Int, down: Boolean)
-    external fun nativeSendTouch(id: Int, phase: Int, x: Int, y: Int)
-    external fun nativeSendTouchpad(phase: Int, dx: Int, dy: Int, scaleMilli: Int)
     external fun nativeSendPen(
         phase: Int,
         x: Int,
@@ -71,4 +114,11 @@ object RcNative {
     external fun nativeRefuseRemember(idHex: String)
     external fun nativeCancelRemember(idHex: String)
     external fun nativeRetryDevice(idHex: String)
+    external fun nativeDiagnoseNetwork(netInfoJson: String): String
+    external fun nativeSetAudioDeviceRate(rateHz: Int)
+    external fun nativeToggleAudioEnabled()
+    external fun nativeSetAudioVolume(volume: Int, commit: Boolean)
+    external fun nativeSetAudioOptions(lossless: Boolean, channels: Int)
+    external fun nativeSetHostAudioVolume(volume: Int, commit: Boolean)
+    external fun nativeToggleHostAudioMute()
 }

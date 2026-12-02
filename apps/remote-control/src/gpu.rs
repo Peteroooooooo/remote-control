@@ -1,20 +1,55 @@
-//! D3D11 device setup shared by capture, encode, decode and display.
+//! D3D11 device setup shared by capture, encode, decode and display, and the
+//! HLSL compiler the shaders share.
 
 use anyhow::{Context, Result, bail};
 use windows::{
     Win32::{
         Foundation::{HMODULE, LUID, RECT},
         Graphics::{
-            Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1},
+            Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, Fxc::D3DCompile, ID3DBlob},
             Direct3D11::{
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
                 D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
             },
-            Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1},
+            Dxgi::{
+                CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
+                IDXGIOutput1,
+            },
         },
     },
-    core::Interface,
+    core::{Interface, PCSTR},
 };
+
+/// Compiles entry point `entry` of the HLSL `src` for `target` (e.g. `ps_5_0`).
+/// Each one is compiled once per process: nine of them took about 0.23 s on
+/// every new picture, e.g. each display switch (2026-11-28). `src` is static,
+/// so its address and length tell the sources apart.
+pub fn compile_hlsl(src: &'static str, entry: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
+    type Key = (usize, usize, String);
+    static CACHE: std::sync::Mutex<Vec<(Key, Vec<u8>)>> = std::sync::Mutex::new(Vec::new());
+    let name = unsafe { format!("{}/{}", entry.display(), target.display()) };
+    let key = (src.as_ptr() as usize, src.len(), name);
+    if let Some((_, code)) = CACHE.lock().unwrap().iter().find(|(k, _)| *k == key) {
+        return Ok(code.clone());
+    }
+    let bytes = unsafe {
+        let mut code: Option<ID3DBlob> = None;
+        let mut errors: Option<ID3DBlob> = None;
+        if let Err(e) =
+            D3DCompile(src.as_ptr() as *const _, src.len(), PCSTR::null(), None, None, entry, target, 0, 0, &mut code, Some(&mut errors))
+        {
+            let msg = errors.map(|b| {
+                let p = std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize());
+                String::from_utf8_lossy(p).into_owned()
+            });
+            bail!("shader {}: {e} {}", key.2, msg.unwrap_or_default());
+        }
+        let code = code.context("no shader code")?;
+        std::slice::from_raw_parts(code.GetBufferPointer() as *const u8, code.GetBufferSize()).to_vec()
+    };
+    CACHE.lock().unwrap().push((key, bytes.clone()));
+    Ok(bytes)
+}
 
 pub struct Gpu {
     pub device: ID3D11Device,
@@ -84,6 +119,34 @@ impl Gpu {
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
             Gpu::new(factory.EnumAdapters1(0).context("no graphics adapter")?)
+        }
+    }
+
+    /// Other hardware DXGI adapters on this machine (excluding `exclude_luid`
+    /// and software/WARP adapters such as Microsoft Basic Render Driver).
+    pub fn fallback_hardware_adapters(exclude_luid: LUID) -> Vec<IDXGIAdapter1> {
+        unsafe {
+            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            let mut i = 0u32;
+            while let Ok(adapter) = factory.EnumAdapters1(i) {
+                i += 1;
+                let Ok(desc) = adapter.GetDesc1() else {
+                    continue;
+                };
+                if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                    continue;
+                }
+                if desc.AdapterLuid.LowPart == exclude_luid.LowPart
+                    && desc.AdapterLuid.HighPart == exclude_luid.HighPart
+                {
+                    continue;
+                }
+                out.push(adapter);
+            }
+            out
         }
     }
 }

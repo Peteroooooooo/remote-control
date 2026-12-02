@@ -5,10 +5,10 @@
 //! and which devices are connected, for the management screen to show.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
+    convert::Infallible,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
-    convert::Infallible,
 };
 
 use anyhow::{Result, anyhow};
@@ -22,6 +22,7 @@ use iroh_relay::server::{
     http_server::{BytesBody, Established, HyperHandler, HyperResult},
 };
 use rc_ident::{proof::unix_now, relay_code::RelayCode};
+use tokio::runtime::{Handle, RuntimeFlavor};
 use tracing::{info, warn};
 
 use crate::{
@@ -53,11 +54,6 @@ impl Shared {
         Ok(())
     }
 
-    /// The guests kicked under `owner` and not dropped by it yet.
-    fn kicks_of(&self, owner: &EndpointId) -> BTreeSet<EndpointId> {
-        self.store.kicked().unwrap_or_default().into_iter().filter(|k| k.owner == *owner).map(|k| k.guest).collect()
-    }
-
     /// An owner's watch (see `api`): `sync` at once and whenever a guest is
     /// newly kicked under it, an empty line every `WATCH_BEAT` otherwise. It
     /// ends when the owner is deleted or goes away.
@@ -69,7 +65,7 @@ impl Shared {
         let sh = self.clone();
         tokio::spawn(async move {
             let mut roster = sh.roster.subscribe();
-            let mut kicks = sh.kicks_of(&owner);
+            let mut kicks = sh.policy.kicks_of(&owner);
             let mut line: &'static [u8] = b"sync\n";
             loop {
                 if tx.send_data(Bytes::from_static(line)).await.is_err() {
@@ -83,11 +79,11 @@ impl Shared {
                         r = roster.changed() => if r.is_err() { return },
                         _ = &mut beat => break,
                     }
-                    if !sh.policy.owners().contains(&owner) {
+                    if !sh.policy.is_owner(&owner) {
                         info!("watch of {}: no longer an owner", owner.fmt_short());
                         return;
                     }
-                    let now = sh.kicks_of(&owner);
+                    let now = sh.policy.kicks_of(&owner);
                     let new = now.difference(&kicks).next().is_some();
                     kicks = now;
                     if new {
@@ -107,7 +103,7 @@ impl Shared {
             info!("{what} by {}: clock off by {} s", device.fmt_short(), time.abs_diff(now));
             return Err(Refusal::Clock);
         }
-        if !self.policy.owners().contains(device) {
+        if !self.policy.is_owner(device) {
             info!("{what} by {}: not an owner", device.fmt_short());
             return Err(Refusal::NotOwner);
         }
@@ -151,7 +147,11 @@ impl Shared {
             Refusal::Server
         })?;
         info!("{} lists {} guest(s)", req.device.fmt_short(), kept.len());
-        self.policy.set_guests(req.device, kept.into_iter().map(|g| g.id).collect());
+        self.policy.sync_guests_and_kicks(
+            req.device,
+            kept.into_iter().map(|g| g.id).collect(),
+            &dropped,
+        );
         if dropped.is_empty() {
             Ok("ok".into())
         } else {
@@ -184,7 +184,7 @@ impl Shared {
         if self.policy.admitted(&req.owner, &req.device) {
             return Ok("ok".into());
         }
-        if !self.policy.owners().contains(&req.owner) {
+        if !self.policy.is_owner(&req.owner) {
             info!("{d} brought a connection code of {o}: not an owner");
             return Err(Refusal::UnknownInvite);
         }
@@ -241,7 +241,15 @@ fn route(sh: &Arc<Shared>, f: fn(&Shared, &str) -> Result<String, Refusal>) -> H
     let sh = sh.clone();
     Box::new(move |req: Request<Incoming>, res: Builder| {
         let r = match req.headers().get(api::HEADER).and_then(|v| v.to_str().ok()) {
-            Some(h) => f(&sh, h),
+            Some(h) => {
+                if Handle::try_current()
+                    .is_ok_and(|rt| rt.runtime_flavor() == RuntimeFlavor::MultiThread)
+                {
+                    tokio::task::block_in_place(|| f(&sh, h))
+                } else {
+                    f(&sh, h)
+                }
+            }
             None => Err(Refusal::BadRequest),
         };
         reply(res, r)
@@ -276,6 +284,7 @@ impl Relay {
         let mut rc = RelayConfig::new(cfg.http_bind_addr);
         rc.tls = Some(TlsConfig::new(cfg.tls.https_bind_addr, CertConfig::Manual { server_config: tls }));
         rc.access = policy;
+        rc.enable_udp_relay = true;
         rc.handlers = vec![
             (Method::POST, api::CLAIM_PATH, route(&shared, Shared::claim)),
             (Method::POST, api::GUESTS_PATH, route(&shared, Shared::set_guests)),
@@ -331,30 +340,47 @@ fn guest_ids(m: BTreeMap<EndpointId, Vec<crate::api::Guest>>) -> BTreeMap<Endpoi
 /// `guests.txt` within a quarter second (a kick on the management screen reaches
 /// the owner's watch at once), and writes `status.txt` (connected devices and
 /// temporary guests) when they change, looked at every 2 s.
+/// All filesystem metadata polls, reloads, and `sync_all()` writes run on
+/// Tokio's blocking pool so async relay packet forwarding never stalls.
 async fn watch_owners(sh: Arc<Shared>, started: u64) {
     let op = sh.store.owners_path();
     let kp = sh.store.kicked_path();
     let gp = sh.store.guests_path();
-    let stamps = || {
+    let read_stamps = |op: &std::path::Path, kp: &std::path::Path, gp: &std::path::Path| {
         (
-            std::fs::metadata(&op).and_then(|m| m.modified()).ok(),
-            std::fs::metadata(&kp).and_then(|m| m.modified()).ok(),
-            std::fs::metadata(&gp).and_then(|m| m.modified()).ok(),
+            std::fs::metadata(op).and_then(|m| m.modified()).ok(),
+            std::fs::metadata(kp).and_then(|m| m.modified()).ok(),
+            std::fs::metadata(gp).and_then(|m| m.modified()).ok(),
         )
     };
-    let mut last: (Option<SystemTime>, Option<SystemTime>, Option<SystemTime>) = stamps();
+    let mut last: (Option<SystemTime>, Option<SystemTime>, Option<SystemTime>) = {
+        let (op_c, kp_c, gp_c) = (op.clone(), kp.clone(), gp.clone());
+        tokio::task::spawn_blocking(move || read_stamps(&op_c, &kp_c, &gp_c))
+            .await
+            .unwrap_or((None, None, None))
+    };
     let mut shown: Option<(Vec<EndpointId>, Vec<ActiveMeet>)> = None;
     let mut written = 0;
     let mut tick = 0u32;
     loop {
         tokio::time::sleep(Duration::from_millis(250)).await;
         tick = tick.wrapping_add(1);
-        let now = stamps();
-        if now != last {
+        let (op_c, kp_c, gp_c) = (op.clone(), kp.clone(), gp.clone());
+        let sh_bg = sh.clone();
+        let prev = last;
+        if let Ok((now, reloaded)) = tokio::task::spawn_blocking(move || {
+            let now = read_stamps(&op_c, &kp_c, &gp_c);
+            let reloaded = (now != prev).then(|| sh_bg.reload());
+            (now, reloaded)
+        })
+        .await
+        {
             last = now;
-            match sh.reload() {
-                Ok(()) => info!("roster changed: {} owner(s)", sh.policy.owners().len()),
-                Err(e) => warn!("roster reload: {e:#}; keeping the previous list"),
+            if let Some(res) = reloaded {
+                match res {
+                    Ok(()) => info!("roster changed: {} owner(s)", sh.policy.owner_count()),
+                    Err(e) => warn!("roster reload: {e:#}; keeping the previous list"),
+                }
             }
         }
         if !tick.is_multiple_of(8) {
@@ -371,19 +397,32 @@ async fn watch_owners(sh: Arc<Shared>, started: u64) {
         let snap = (online, meets);
         // Again every minute even unchanged: the management screen reads its age.
         if shown.as_ref() != Some(&snap) || unix_now() >= written + 60 {
-            let seen = sh.store.status().map(|s| s.seen).unwrap_or_default();
-            let mut seen: BTreeMap<EndpointId, u64> = seen;
+            let sh_bg = sh.clone();
+            let snap_bg = snap.clone();
             let now = unix_now();
-            for id in &snap.0 {
-                seen.insert(*id, now);
-            }
-            let status = Status { started, written: now, online: snap.0.clone(), seen, meets: snap.1.clone() };
-            match sh.store.set_status(&status) {
-                Ok(()) => {
+            match tokio::task::spawn_blocking(move || {
+                let mut seen: BTreeMap<EndpointId, u64> =
+                    sh_bg.store.status().map(|s| s.seen).unwrap_or_default();
+                for id in &snap_bg.0 {
+                    seen.insert(*id, now);
+                }
+                let status = Status {
+                    started,
+                    written: now,
+                    online: snap_bg.0,
+                    seen,
+                    meets: snap_bg.1,
+                };
+                sh_bg.store.set_status(&status)
+            })
+            .await
+            {
+                Ok(Ok(())) => {
                     shown = Some(snap);
                     written = now;
                 }
-                Err(e) => warn!("status.txt: {e:#}"),
+                Ok(Err(e)) => warn!("status.txt: {e:#}"),
+                Err(e) => warn!("status.txt task: {e:#}"),
             }
         }
     }

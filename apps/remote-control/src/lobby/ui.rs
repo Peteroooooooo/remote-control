@@ -9,7 +9,6 @@
 //! `backend::Snap` and calls `Backend`.
 
 use std::{
-    collections::HashMap,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -21,11 +20,8 @@ use egui::{
 };
 use iroh::EndpointId;
 use rc_ident::conn_code::ConnCode;
-use windows::Win32::{
-    Foundation::HWND,
-    UI::WindowsAndMessaging::{
-        IsWindowVisible, SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
-    },
+use windows::Win32::UI::WindowsAndMessaging::{
+    SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
 
 use super::{
@@ -140,6 +136,7 @@ enum SettingsTarget {
     SelfName,
     NetCheck,
     Relays,
+    Vdisplay,
 }
 
 struct Toast {
@@ -151,6 +148,9 @@ struct Toast {
     life: f32,
     /// Seconds shown without the pointer on it.
     shown: f32,
+    /// The frame that last counted `shown`, and whether the pointer was on it then.
+    last_tick: Instant,
+    hovered: bool,
     born: Instant,
     closing: Option<Instant>,
     /// 撤回 was used (the deletion is not carried out then).
@@ -173,149 +173,6 @@ struct Confirm {
     name: String,
     /// The other side can be told now.
     there: bool,
-}
-
-const RELAY_PROBE_INTERVAL: Duration = Duration::from_secs(5);
-const RELAY_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ProbeState {
-    Probing,
-    Ok(Duration),
-    Fail,
-}
-
-#[derive(Default)]
-struct ProbeShared {
-    wave: u64,
-    in_flight: bool,
-    results: HashMap<String, ProbeState>,
-}
-
-#[derive(Default)]
-struct RelayProbe {
-    shared: Arc<Mutex<ProbeShared>>,
-    last_started: Option<Instant>,
-    last_urls: Vec<String>,
-    active: bool,
-    cancel: Option<tokio::sync::watch::Sender<bool>>,
-}
-
-impl RelayProbe {
-    fn stop(&mut self) {
-        if let Some(tx) = self.cancel.take() {
-            let _ = tx.send(true);
-        }
-        if !self.active && self.last_started.is_none() && self.last_urls.is_empty() {
-            return;
-        }
-        self.active = false;
-        self.last_started = None;
-        self.last_urls.clear();
-        let mut sh = self.shared.lock().unwrap();
-        sh.wave += 1;
-        sh.in_flight = false;
-        sh.results.clear();
-    }
-
-    fn snapshot(&self) -> (bool, HashMap<String, ProbeState>) {
-        let sh = self.shared.lock().unwrap();
-        (sh.in_flight, sh.results.clone())
-    }
-
-    fn start_wave(&mut self, ctx: &egui::Context, urls: &[String]) {
-        if let Some(tx) = self.cancel.take() {
-            let _ = tx.send(true);
-        }
-        let wave_id = {
-            let mut sh = self.shared.lock().unwrap();
-            sh.wave += 1;
-            sh.in_flight = true;
-            sh.results.retain(|k, _| urls.iter().any(|u| u == k));
-            for u in urls {
-                sh.results.entry(u.clone()).or_insert(ProbeState::Probing);
-            }
-            sh.wave
-        };
-        self.active = true;
-        self.last_started = Some(Instant::now());
-        self.last_urls = urls.to_vec();
-
-        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
-        self.cancel = Some(cancel_tx);
-
-        let shared = self.shared.clone();
-        let ctx = ctx.clone();
-        let targets = urls.to_vec();
-        let spawned = std::thread::Builder::new().name("relay-probe".into()).spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
-                let mut sh = shared.lock().unwrap();
-                if sh.wave == wave_id {
-                    sh.in_flight = false;
-                    for u in targets {
-                        sh.results.insert(u, ProbeState::Fail);
-                    }
-                    ctx.request_repaint();
-                }
-                return;
-            };
-            rt.block_on(async move {
-                let ca = rc_relay::tls::ca();
-                let mut set = tokio::task::JoinSet::new();
-                for raw_url in targets {
-                    let ca = ca.clone();
-                    set.spawn(async move {
-                        let parsed: Vec<iroh::RelayUrl> = raw_url
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .filter_map(|s| s.parse().ok())
-                            .collect();
-                        let res = rc_relay::client::ping_rtt(&parsed, &ca, RELAY_PROBE_TIMEOUT).await;
-                        (raw_url, res)
-                    });
-                }
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = cancel_rx.changed() => {
-                            set.abort_all();
-                            break;
-                        }
-                        res = set.join_next() => {
-                            let Some(res) = res else { break };
-                            if let Ok((raw_url, ping_res)) = res {
-                                let state = match ping_res {
-                                    Ok(d) => ProbeState::Ok(d),
-                                    Err(_) => ProbeState::Fail,
-                                };
-                                let mut sh = shared.lock().unwrap();
-                                if sh.wave != wave_id {
-                                    break;
-                                }
-                                sh.results.insert(raw_url, state);
-                                ctx.request_repaint();
-                            }
-                        }
-                    }
-                }
-                let mut sh = shared.lock().unwrap();
-                if sh.wave == wave_id {
-                    sh.in_flight = false;
-                    ctx.request_repaint();
-                }
-            });
-        });
-        if spawned.is_err() {
-            let mut sh = self.shared.lock().unwrap();
-            if sh.wave == wave_id {
-                sh.in_flight = false;
-                for u in urls {
-                    sh.results.insert(u.clone(), ProbeState::Fail);
-                }
-            }
-        }
-    }
 }
 
 #[derive(Default)]
@@ -516,13 +373,11 @@ impl SelfUpdate {
 
 pub struct App {
     b: Backend,
-    hwnd: Option<isize>,
     page: Page,
     paste: String,
     copied: Option<Instant>,
     toasts: Vec<Toast>,
     next_id: u64,
-    last_frame: Instant,
     /// The node's notice already shown.
     seen_notice: Option<String>,
     cards: Cards,
@@ -537,7 +392,7 @@ pub struct App {
     saved: Option<Instant>,
     adding_relay: bool,
     relay_paste: String,
-    relay_probe: RelayProbe,
+    relay_probe_at: Option<Instant>,
     page_anim: Option<Instant>,
     scroll_to_dev: Option<EndpointId>,
     highlight_dev: Option<(EndpointId, Instant)>,
@@ -549,6 +404,13 @@ pub struct App {
     net_check: NetCheck,
     /// 只被控 in this frame's snapshot: no way of controlling other devices.
     host_only: bool,
+    vdisp_info_open: bool,
+    vdisp_err_open: bool,
+    vdisp_add_open: bool,
+    vdisp_w: String,
+    vdisp_h: String,
+    vdisp_hz: String,
+    vdisp_form_init: bool,
 }
 
 /// `hidden`: started at sign-in, with only the icon in the tray.
@@ -560,19 +422,17 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
             min_inner_size: [720.0, 460.0],
             hidden,
         },
-        move |ctx, hwnd| {
+        move |ctx, _hwnd| {
             setup(ctx);
             let repaint_ctx = ctx.clone();
             b.on_change(move || repaint_ctx.request_repaint());
             App {
                 b,
-                hwnd: Some(hwnd.0 as isize),
                 page: Page::Devices,
                 paste: String::new(),
                 copied: None,
                 toasts: Vec::new(),
                 next_id: 1,
-                last_frame: Instant::now(),
                 seen_notice: None,
                 cards: Cards::default(),
                 renaming: None,
@@ -583,7 +443,7 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 adding_relay: false,
                 relay_paste: String::new(),
                 update_later: false,
-                relay_probe: RelayProbe::default(),
+                relay_probe_at: None,
                 page_anim: None,
                 scroll_to_dev: None,
                 highlight_dev: None,
@@ -594,6 +454,13 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 self_update: SelfUpdate::default(),
                 net_check: NetCheck::default(),
                 host_only: false,
+                vdisp_info_open: false,
+                vdisp_err_open: false,
+                vdisp_add_open: false,
+                vdisp_w: "1920".into(),
+                vdisp_h: "1080".into(),
+                vdisp_hz: "60".into(),
+                vdisp_form_init: false,
             }
         },
     )
@@ -744,7 +611,7 @@ fn spin(ui: &egui::Ui, at: Pos2, r: f32, width: f32, color: Color32) {
         })
         .collect();
     p.add(egui::Shape::line(points, Stroke::new(width, color)));
-    ui.ctx().request_repaint();
+    ui.ctx().request_repaint_after(Duration::from_millis(33));
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1039,6 +906,7 @@ fn group_highlighted(ui: &mut egui::Ui, hi: f32, add: impl FnOnce(&mut egui::Ui)
 struct Item<'a> {
     title: &'a str,
     title_font: FontId,
+    title_badge: Option<(&'a str, Color32, Color32)>,
     desc: Option<(&'a str, Color32)>,
     desc_suffix: Option<(String, Color32)>,
     lead: Lead,
@@ -1050,7 +918,12 @@ struct Item<'a> {
 
 impl<'a> Item<'a> {
     fn new(lead: Lead, title: &'a str) -> Self {
-        Item { title, title_font: font(14.0), desc: None, desc_suffix: None, lead, first: false, enabled: true, right_width: 260.0 }
+        Item { title, title_font: font(14.0), title_badge: None, desc: None, desc_suffix: None, lead, first: false, enabled: true, right_width: 260.0 }
+    }
+
+    fn title_badge(mut self, text: &'a str, bg: Color32, fg: Color32) -> Self {
+        self.title_badge = Some((text, bg, fg));
+        self
     }
 
     fn desc(mut self, d: &'a str) -> Self {
@@ -1081,6 +954,8 @@ impl<'a> Item<'a> {
         let text_w = (w - 2.0 * PAD.x - right_w - indent).max(160.0);
         let fade = if self.enabled { 1.0 } else { 0.45 };
         let title = ui.painter().layout(self.title.to_string(), self.title_font, TEXT.gamma_multiply(fade), text_w);
+        let title_w = title.size().x;
+        let title_h = title.size().y;
         let desc = self.desc.map(|(d, c)| {
             let mut job = LayoutJob::default();
             job.wrap.max_width = text_w;
@@ -1090,7 +965,7 @@ impl<'a> Item<'a> {
             }
             ui.painter().layout_job(job)
         });
-        let text_h = title.size().y + desc.as_ref().map_or(0.0, |g| g.size().y + 1.0);
+        let text_h = title_h + desc.as_ref().map_or(0.0, |g| g.size().y + 1.0);
         let h = (text_h + 2.0 * PAD.y).max(62.0);
         let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
         let p = ui.painter();
@@ -1107,9 +982,18 @@ impl<'a> Item<'a> {
             }
             Lead::Spin => spin(ui, lead_at, 6.0, 1.5, DIM),
         }
-        p.galley(pos2(x + indent, y), title.clone(), TEXT);
+        p.galley(pos2(x + indent, y), title, TEXT);
+        if let Some((tag, bg, fg)) = self.title_badge {
+            let g = p.layout_no_wrap(tag.to_string(), font(10.5), fg.gamma_multiply(fade));
+            let bw = g.size().x + 12.0;
+            let bh = 17.0;
+            let bx = x + indent + title_w + 6.0;
+            let by = y + (title_h - bh) / 2.0;
+            p.rect_filled(Rect::from_min_size(pos2(bx, by), vec2(bw, bh)), 4.0, bg.gamma_multiply(fade));
+            p.galley(pos2(bx + 6.0, by + (bh - g.size().y) / 2.0), g, fg);
+        }
         if let Some(g) = desc {
-            p.galley(pos2(x + indent, y + title.size().y + 1.0), g, DIM);
+            p.galley(pos2(x + indent, y + title_h + 1.0), g, DIM);
         }
         let right_rect = Rect::from_min_max(pos2(rect.right() - PAD.x - right_w, rect.top()), pos2(rect.right() - PAD.x, rect.bottom()));
         ui.scope_builder(UiBuilder::new().max_rect(right_rect).layout(Layout::right_to_left(Align::Center)), |ui| {
@@ -1286,8 +1170,7 @@ fn sub_line(d: &Dev, session: Option<SessionInfo>) -> (String, Color32, bool) {
         Status::Unreachable => (tr("无法连接", "Unable to connect").into(), AMBER_TEXT, false),
         Status::Refused(r) => (meet::refusal_text(r).into(), AMBER_TEXT, false),
     };
-    let prefix = if d.phone { tr("移动端 · ", "Mobile · ") } else { "" };
-    (format!("{prefix}{s}{via}"), color, busy)
+    (format!("{s}{via}"), color, busy)
 }
 
 fn tone_look(t: Tone) -> (char, Color32) {
@@ -1322,7 +1205,6 @@ impl host::LobbyApp for App {
     }
 
     fn on_exit(&mut self) {
-        self.relay_probe.stop();
         self.b.flush_undoables();
     }
 
@@ -1419,9 +1301,6 @@ impl host::LobbyApp for App {
             })
             .response
             .rect;
-        if self.page != Page::Settings || !self.is_visible(&ctx) {
-            self.relay_probe.stop();
-        }
         self.toasts(&ctx, content);
         self.confirm_dialog(&ctx);
         ctx.request_repaint_after(Duration::from_secs(1));
@@ -1429,14 +1308,8 @@ impl host::LobbyApp for App {
 }
 
 impl App {
-    fn is_visible(&self, ctx: &egui::Context) -> bool {
-        let shown = self.hwnd.is_none_or(|h| unsafe { IsWindowVisible(HWND(h as *mut _)).as_bool() });
-        shown && !ctx.input(|i| i.viewport().minimized.unwrap_or(false))
-    }
-
     /// Closing the window: it goes to the tray, and counts as closed.
     fn hide_to_tray(&mut self) {
-        self.relay_probe.stop();
         self.b.flush_undoables();
         self.toasts.clear();
         self.renaming = None;
@@ -1464,7 +1337,19 @@ impl App {
         }
         let id = self.new_id();
         let life = if undo.is_some() { TOAST_UNDO_LIFE } else { TOAST_LIFE };
-        self.toasts.push(Toast { id, tone, text, undo, life, shown: 0.0, born: Instant::now(), closing: None, acted: false });
+        self.toasts.push(Toast {
+            id,
+            tone,
+            text,
+            undo,
+            life,
+            shown: 0.0,
+            last_tick: Instant::now(),
+            hovered: false,
+            born: Instant::now(),
+            closing: None,
+            acted: false,
+        });
     }
 
     /// Hides `what` at once and carries it out when its toast is gone,
@@ -1680,54 +1565,102 @@ impl App {
         }
 
         let relays: Vec<_> = snap.relays.iter().filter(|r| !self.hidden_relay(&r.url)).collect();
-        if relays.is_empty() {
+        if relays.is_empty() && snap.vdisplays.is_empty() {
             return;
         }
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            let h = 16.0 + 18.0 + 4.0 + (relays.len() as f32) * 22.0;
-            let (card, r) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
-            r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, tr("管理自建中转", "Manage private relays")));
-            let ht = ui.ctx().animate_bool_with_time(r.id.with("hot"), r.hovered(), 0.14);
-            let p = ui.painter();
-            if ht > 0.0 {
-                p.rect_filled(card, 8.0, veil((12.0 * ht).round() as u8));
-            }
-            let head_y = card.top() + 8.0 + 9.0;
-            p.text(pos2(card.left() + 8.0, head_y), Align2::LEFT_CENTER, tr("自建中转", "Private Relays"), font(12.0), DIM);
-            if ht > 0.02 {
-                p.text(
-                    pos2(card.right() - 8.0, head_y),
-                    Align2::RIGHT_CENTER,
-                    tr("管理", "Manage"),
-                    font(11.0),
-                    LINK.gamma_multiply(ht),
-                );
-            }
-            let mut ry = card.top() + 8.0 + 18.0 + 4.0;
-            for relay in &relays {
-                let row_rect = Rect::from_min_size(pos2(card.left(), ry), vec2(card.width(), 22.0));
-                let (color, state) = match relay.state.as_str() {
-                    "home" => (GREEN, tr("已连接", "Connected")),
-                    "temp" => (GREEN, tr("临时接管", "Fallback")),
-                    "fail" => (AMBER, tr("连接失败", "Unreachable")),
-                    "idle" => (GONE, tr("备用", "Standby")),
-                    _ => (GONE, "…"),
-                };
+            if !relays.is_empty() {
+                let h = 16.0 + 18.0 + 4.0 + (relays.len() as f32) * 22.0;
+                let (card, r) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
+                r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, tr("管理自建中转", "Manage private relays")));
+                let ht = ui.ctx().animate_bool_with_time(r.id.with("hot"), r.hovered(), 0.14);
                 let p = ui.painter();
-                p.circle_filled(pos2(row_rect.left() + 11.5, row_rect.center().y), 3.5, color);
-                let right = p.layout_no_wrap(state.to_string(), font(12.0), DIM);
-                let rw = right.size().x;
-                p.galley(pos2(row_rect.right() - 8.0 - rw, row_rect.center().y - right.size().y / 2.0), right, DIM);
-                let host = one_line(ui, &short_host(&relay.url), font(12.0), TEXT, row_rect.width() - 23.0 - rw - 16.0);
-                let hy = row_rect.center().y - host.size().y / 2.0;
-                ui.painter().galley(pos2(row_rect.left() + 23.0, hy), host, TEXT);
-                ry += 22.0;
+                if ht > 0.0 {
+                    p.rect_filled(card, 8.0, veil((12.0 * ht).round() as u8));
+                }
+                let head_y = card.top() + 8.0 + 9.0;
+                p.text(pos2(card.left() + 8.0, head_y), Align2::LEFT_CENTER, tr("自建中转", "Private Relays"), font(12.0), DIM);
+                if ht > 0.02 {
+                    p.text(
+                        pos2(card.right() - 8.0, head_y),
+                        Align2::RIGHT_CENTER,
+                        tr("管理", "Manage"),
+                        font(11.0),
+                        LINK.gamma_multiply(ht),
+                    );
+                }
+                let mut ry = card.top() + 8.0 + 18.0 + 4.0;
+                for relay in &relays {
+                    let row_rect = Rect::from_min_size(pos2(card.left(), ry), vec2(card.width(), 22.0));
+                    let (color, state) = match relay.state.as_str() {
+                        "home" => (GREEN, tr("首选 · 已连接", "Primary · Connected")),
+                        "on" => (GREEN, tr("已连接", "Connected")),
+                        "pdown" => (AMBER, tr("首选不可用", "Primary down")),
+                        "down" => (AMBER, tr("未连接", "Not connected")),
+                        "fail" => (AMBER, tr("连接失败", "Unreachable")),
+                        _ => (GONE, "…"),
+                    };
+                    let p = ui.painter();
+                    p.circle_filled(pos2(row_rect.left() + 11.5, row_rect.center().y), 3.5, color);
+                    let right = p.layout_no_wrap(state.to_string(), font(12.0), DIM);
+                    let rw = right.size().x;
+                    p.galley(pos2(row_rect.right() - 8.0 - rw, row_rect.center().y - right.size().y / 2.0), right, DIM);
+                    let host = one_line(ui, &short_host(&relay.url), font(12.0), TEXT, row_rect.width() - 23.0 - rw - 16.0);
+                    let hy = row_rect.center().y - host.size().y / 2.0;
+                    ui.painter().galley(pos2(row_rect.left() + 23.0, hy), host, TEXT);
+                    ry += 22.0;
+                }
+                if r.on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(tr("前往设置管理自建中转", "Manage private relays in Settings"))
+                    .clicked()
+                {
+                    self.jump_settings(SettingsTarget::Relays);
+                }
+                if !snap.vdisplays.is_empty() {
+                    ui.add_space(6.0);
+                }
             }
-            if r.on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(tr("前往设置管理自建中转", "Manage private relays in Settings"))
-                .clicked()
-            {
-                self.jump_settings(SettingsTarget::Relays);
+            if !snap.vdisplays.is_empty() {
+                let h = 16.0 + 18.0 + 4.0 + (snap.vdisplays.len() as f32) * 22.0;
+                let (card, r) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
+                r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, tr("管理虚拟屏", "Manage virtual displays")));
+                let ht = ui.ctx().animate_bool_with_time(r.id.with("vdhot"), r.hovered(), 0.14);
+                let p = ui.painter();
+                if ht > 0.0 {
+                    p.rect_filled(card, 8.0, veil((12.0 * ht).round() as u8));
+                }
+                let head_y = card.top() + 8.0 + 9.0;
+                p.text(pos2(card.left() + 8.0, head_y), Align2::LEFT_CENTER, tr("虚拟屏", "Virtual Displays"), font(12.0), DIM);
+                if ht > 0.02 {
+                    p.text(
+                        pos2(card.right() - 8.0, head_y),
+                        Align2::RIGHT_CENTER,
+                        tr("管理", "Manage"),
+                        font(11.0),
+                        LINK.gamma_multiply(ht),
+                    );
+                }
+                let mut ry = card.top() + 8.0 + 18.0 + 4.0;
+                for vd in &snap.vdisplays {
+                    let row_rect = Rect::from_min_size(pos2(card.left(), ry), vec2(card.width(), 22.0));
+                    let name = if is_en() { format!("Virtual {}", vd.slot) } else { format!("虚拟屏 {}", vd.slot) };
+                    let res = format!("{}×{}", vd.width, vd.height);
+                    let p = ui.painter();
+                    p.circle_filled(pos2(row_rect.left() + 11.5, row_rect.center().y), 3.5, ACCENT);
+                    let right = p.layout_no_wrap(res, font(12.0), DIM);
+                    let rw = right.size().x;
+                    p.galley(pos2(row_rect.right() - 8.0 - rw, row_rect.center().y - right.size().y / 2.0), right, DIM);
+                    let label = one_line(ui, &name, font(12.0), TEXT, row_rect.width() - 23.0 - rw - 16.0);
+                    let ly = row_rect.center().y - label.size().y / 2.0;
+                    ui.painter().galley(pos2(row_rect.left() + 23.0, ly), label, TEXT);
+                    ry += 22.0;
+                }
+                if r.on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(tr("本机当前开启了虚拟屏，点击管理", "Virtual displays are active on this PC — click to manage"))
+                    .clicked()
+                {
+                    self.jump_settings(SettingsTarget::Vdisplay);
+                }
             }
         });
     }
@@ -2641,6 +2574,9 @@ impl App {
         });
 
         ui.add_space(12.0);
+        self.vdisplays(ui, snap);
+
+        ui.add_space(12.0);
         enum SkillAct {
             Install,
             Update,
@@ -3086,38 +3022,23 @@ impl App {
             self.b.clear_job();
         }
         let relays: Vec<_> = snap.relays.iter().filter(|r| !self.hidden_relay(&r.url)).cloned().collect();
-        let urls: Vec<String> = relays.iter().map(|r| r.url.clone()).collect();
-        let visible = self.is_visible(ui.ctx());
-        let (mut in_flight, _) = self.relay_probe.snapshot();
-        if visible && !urls.is_empty() {
-            let need_now = !self.relay_probe.active
-                || self.relay_probe.last_urls != urls
-                || (!in_flight && self.relay_probe.last_started.is_none_or(|t| t.elapsed() >= RELAY_PROBE_INTERVAL));
-            if need_now {
-                self.relay_probe.start_wave(ui.ctx(), &urls);
-            } else if !in_flight && let Some(t) = self.relay_probe.last_started {
-                ui.ctx().request_repaint_after(RELAY_PROBE_INTERVAL.saturating_sub(t.elapsed()));
-            }
-            in_flight = self.relay_probe.snapshot().0;
-        } else {
-            self.relay_probe.stop();
-            in_flight = false;
-        }
+        // The node probes the relays every few seconds; 重新测速 asks it to now.
+        let probing = self.relay_probe_at.is_some_and(|t| t.elapsed() < Duration::from_secs(1));
 
         let mut manual_refresh = false;
         section_head_with(
             ui,
             tr("自建中转", "Private Relays"),
             Some(tr(
-                "按顺序优先使用，直连受阻时自动接管",
-                "Tried in order; takes over automatically when direct P2P fails",
+                "直连受阻时走中转；未设首选时每次连接自动选最快的",
+                "Used when direct P2P fails; without a primary, each connection takes the fastest",
             )),
             |ui| {
-                if urls.is_empty() {
+                if relays.is_empty() {
                     return;
                 }
                 let tip = tr("重新测速", "Re-test latency");
-                if in_flight {
+                if probing {
                     let (rect, r) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
                     r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, false, tip));
                     glyph(ui.painter(), rect.center(), ic::REFRESH, 13.0, FAINT);
@@ -3130,74 +3051,77 @@ impl App {
                 }
             },
         );
-        if manual_refresh && visible && !urls.is_empty() && !in_flight {
-            self.relay_probe.start_wave(ui.ctx(), &urls);
+        if manual_refresh && !relays.is_empty() && !probing {
+            self.relay_probe_at = Some(Instant::now());
+            self.b.act("relay-probe");
         }
-        let (_, probe_results) = self.relay_probe.snapshot();
         let relay_hi = self.settings_highlight(ui.ctx(), SettingsTarget::Relays);
         let relay_resp = group_highlighted(ui, relay_hi, |ui| {
             for (i, r) in relays.iter().enumerate() {
-                let (state, color) = match r.state.as_str() {
-                    "home" => (tr("已连接（首选）", "Connected (Primary)"), GREEN),
-                    "temp" => (tr("临时接管（首选不可用）", "Fallback (Primary unavailable)"), GREEN),
-                    "fail" => (tr("连接失败", "Connection failed"), AMBER),
-                    "idle" => (tr("备用 · 首选不可用时接管", "Standby · takes over if primary fails"), GONE),
-                    _ => (tr("正在连接…", "Connecting…"), GONE),
+                let primary = matches!(r.state.as_str(), "home" | "pdown");
+                let via = host_of(&r.via);
+                let (state, color): (String, _) = match r.state.as_str() {
+                    "home" => (tr("首选 · 已连接", "Primary · Connected").into(), GREEN),
+                    "on" => (tr("已连接", "Connected").into(), GREEN),
+                    "pdown" if !r.via.is_empty() => (
+                        if is_en() { format!("Primary unavailable, using {via} for now") } else { format!("首选不可用，临时走 {via}") },
+                        AMBER,
+                    ),
+                    "pdown" => (tr("首选不可用", "Primary unavailable").into(), AMBER),
+                    "down" => (tr("未连接", "Not connected").into(), AMBER),
+                    "fail" => (tr("连接失败", "Connection failed").into(), AMBER),
+                    _ => (tr("正在连接…", "Connecting…").into(), GONE),
                 };
-                let desc_suffix = match probe_results.get(&r.url).copied() {
-                    Some(ProbeState::Probing) | None => Some((tr(" · 测速中…", " · Testing…").to_string(), DIM)),
-                    Some(ProbeState::Ok(d)) => {
-                        let ms = d.as_millis().max(1);
+                let desc_suffix = match r.rtt_ms {
+                    Some(ms) => {
+                        let ms = ms.max(1);
                         let sc = if ms >= 200 { AMBER_TEXT } else { DIM };
                         Some((format!(" · {ms} ms"), sc))
                     }
-                    Some(ProbeState::Fail) => {
-                        if r.state == "fail" {
-                            None
-                        } else {
-                            Some((tr(" · 超时", " · Timed out").to_string(), AMBER_TEXT))
-                        }
-                    }
+                    None if r.state == "wait" => Some((tr(" · 测速中…", " · Testing…").to_string(), DIM)),
+                    None if matches!(r.state.as_str(), "down" | "pdown") => Some((tr(" · 超时", " · Timed out").to_string(), AMBER_TEXT)),
+                    None => None,
                 };
                 let host = host_of(&r.url);
-                let (mut remove, mut pick) = (false, false);
+                let (mut remove, mut pick, mut unpick) = (false, false, false);
                 let line = Item {
                     title_font: FontId::monospace(13.0),
-                    desc: Some((state, if color == AMBER { AMBER_TEXT } else { DIM })),
+                    desc: Some((&state, if color == AMBER { AMBER_TEXT } else { DIM })),
                     desc_suffix,
                     ..Item::new(Lead::Dot(color), &host).first(i == 0)
                 };
                 line.show(ui, |ui| {
                     let rem_acc = if is_en() { format!("Remove {host}") } else { format!("移除 {host}") };
                     remove = icon_button(ui, ic::DEL, 32.0, 16.0, &rem_acc, true).clicked();
-                    if i != 0 {
+                    if primary {
+                        let acc = if is_en() { format!("Clear {host} as primary") } else { format!("取消首选 {host}") };
+                        unpick = Btn::new(tr("取消首选", "Clear Primary"))
+                            .look(Look::Ghost)
+                            .name(acc)
+                            .show(ui)
+                            .on_hover_text(tr("不设首选：每次连接自动选最快的中转", "No primary: each connection takes the fastest relay"))
+                            .clicked();
+                    } else {
                         let pick_acc = if is_en() { format!("Set {host} as primary") } else { format!("设为首选 {host}") };
                         pick = Btn::new(tr("设为首选", "Set as Primary"))
                             .look(Look::Ghost)
                             .name(pick_acc)
                             .show(ui)
-                            .on_hover_text(tr("将此中转服务器设为首选", "Use this relay first"))
+                            .on_hover_text(tr(
+                                "走中转时固定走它；它不可用时自动换到别的中转",
+                                "Relayed traffic goes through it; another relay takes over while it is down",
+                            ))
                             .clicked();
                     }
                 });
                 if pick {
                     self.b.act(&format!("relay-use\t{}", r.url));
-                    let msg = if is_en() {
-                        let note = if snap.codes.is_empty() || r.state == "temp" {
-                            ""
-                        } else {
-                            "; unused connection codes are now void"
-                        };
-                        format!("Set {host} as primary{note}")
-                    } else {
-                        let note = if snap.codes.is_empty() || r.state == "temp" {
-                            ""
-                        } else {
-                            "，未使用的连接码已失效"
-                        };
-                        format!("已将 {host} 设为首选{note}")
-                    };
+                    let msg = if is_en() { format!("Set {host} as primary") } else { format!("已将 {host} 设为首选") };
                     self.toast(Tone::Ok, msg);
+                }
+                if unpick {
+                    self.b.act("relay-no-primary");
+                    self.toast(Tone::Ok, tr("已取消首选：每次连接自动选最快的中转", "Primary cleared: each connection takes the fastest relay"));
                 }
                 if remove {
                     let msg = if is_en() { format!("Removed relay {host}") } else { format!("已移除中转 {host}") };
@@ -3278,22 +3202,365 @@ impl App {
         }
     }
 
+    /// 设置 → 虚拟屏: SudoVDA driver state, active virtual displays, and local persistent display form.
+    fn vdisplays(&mut self, ui: &mut egui::Ui, snap: &Snap) {
+        section_head(ui, tr("虚拟屏", "Virtual Displays"), None);
+        let vd_hi = self.settings_highlight(ui.ctx(), SettingsTarget::Vdisplay);
+        let vd = snap.vdriver.as_ref();
+        let status = vd.map_or("not_installed", |v| v.status.as_str());
+        let busy = self.b.vdisplay_busy() || status == "installing";
+        let installed = status == "installed";
+        let failed = status == "failed";
+        let fail_err = vd.map(|v| v.error.as_str()).unwrap_or("");
+        if !installed {
+            self.vdisp_add_open = false;
+            self.vdisp_form_init = false;
+        }
+
+        let vd_resp = group_highlighted(ui, vd_hi, |ui| {
+            // Driver row
+            let drv_title = tr("虚拟屏驱动", "Virtual Display Driver");
+            let drv_desc: String = if installed {
+                "SudoVDA".into()
+            } else if failed {
+                tr("安装失败", "Installation failed").into()
+            } else if busy {
+                tr("正在配置 SudoVDA 驱动…", "Configuring SudoVDA driver…").into()
+            } else {
+                tr("安装后支持无显示器远程控制与扩展副屏", "Required for headless control and extra displays").into()
+            };
+            Item::new(Lead::Icon(ic::DESKTOP), drv_title)
+                .desc(&drv_desc)
+                .first(true)
+                .right_width(300.0)
+                .show(ui, |ui| {
+                    if busy {
+                        Btn::new(tr("处理中…", "Working…")).enabled(false).show(ui);
+                    } else if installed {
+                        if Btn::new(tr("卸载", "Uninstall"))
+                            .look(Look::Ghost)
+                            .show(ui)
+                            .clicked()
+                        {
+                            self.b.vdisplay_driver(false, snap.service);
+                        }
+                        ui.label(RichText::new(tr("已安装", "Installed")).font(font(13.0)).color(GREEN));
+                        if icon_button(
+                            ui,
+                            ic::INFO,
+                            28.0,
+                            14.0,
+                            tr("虚拟屏说明", "About virtual displays"),
+                            false,
+                        )
+                        .clicked()
+                        {
+                            self.vdisp_info_open = !self.vdisp_info_open;
+                        }
+                    } else if failed {
+                        let mut btn = Btn::new(tr("重试", "Retry")).look(Look::Primary);
+                        if !snap.service {
+                            btn = btn.icon(ic::SHIELD);
+                        }
+                        if btn.show(ui).clicked() {
+                            self.b.vdisplay_driver(true, snap.service);
+                        }
+                        if icon_button(
+                            ui,
+                            ic::INFO,
+                            28.0,
+                            14.0,
+                            tr("查看失败原因", "Show failure details"),
+                            false,
+                        )
+                        .clicked()
+                        {
+                            self.vdisp_err_open = !self.vdisp_err_open;
+                        }
+                        ui.label(RichText::new(tr("安装失败", "Failed")).font(font(13.0)).color(DANGER));
+                    } else {
+                        let mut btn = Btn::new(tr("安装", "Install")).look(Look::Primary);
+                        if !snap.service {
+                            btn = btn.icon(ic::SHIELD);
+                        }
+                        if btn.show(ui).clicked() {
+                            self.b.vdisplay_driver(true, snap.service);
+                        }
+                        if icon_button(
+                            ui,
+                            ic::INFO,
+                            28.0,
+                            14.0,
+                            tr("虚拟屏说明", "About virtual displays"),
+                            false,
+                        )
+                        .clicked()
+                        {
+                            self.vdisp_info_open = !self.vdisp_info_open;
+                        }
+                    }
+                });
+
+            if self.vdisp_info_open && !failed {
+                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 82.0), Sense::hover());
+                ui.painter().rect_filled(rect, 0.0, veil(6));
+                let tx = rect.left() + 48.0;
+                let info_text = tr(
+                    "安装后支持：\n· 未连接显示器或笔记本合盖时，仍可远程查看桌面\n· 为电脑添加虚拟屏，将其他设备用作副屏\n如无需要，可不安装",
+                    "Enables:\n· Remote desktop even with no monitor or laptop lid closed\n· Extra virtual displays for phones or other PCs as side screens\nOptional if you don't need it",
+                );
+                ui.painter().text(pos2(tx, rect.top() + 8.0), Align2::LEFT_TOP, info_text, font(12.0), DIM);
+                let btn_area = Rect::from_min_max(pos2(rect.right() - 90.0, rect.bottom() - 34.0), pos2(rect.right() - 14.0, rect.bottom() - 8.0));
+                ui.scope_builder(UiBuilder::new().max_rect(btn_area).layout(Layout::right_to_left(Align::Center)), |ui| {
+                    if Btn::new(tr("收起", "Hide")).look(Look::Ghost).show(ui).clicked() {
+                        self.vdisp_info_open = false;
+                    }
+                });
+            }
+
+            if failed && self.vdisp_err_open {
+                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
+                ui.painter().rect_filled(rect, 0.0, veil(6));
+                let msg = if fail_err.is_empty() {
+                    tr("安装未完成，可尝试以管理员身份运行 remote-control vdisplay install", "Install did not complete; try running remote-control vdisplay install as administrator").to_string()
+                } else {
+                    fail_err.to_string()
+                };
+                let g = ui.painter().layout(msg, font(12.0), DANGER, (rect.width() - 140.0).max(120.0));
+                ui.painter().galley(pos2(rect.left() + 48.0, rect.center().y - g.size().y / 2.0), g, DANGER);
+                let btn_area = Rect::from_min_max(pos2(rect.right() - 90.0, rect.top()), pos2(rect.right() - 14.0, rect.bottom()));
+                ui.scope_builder(UiBuilder::new().max_rect(btn_area).layout(Layout::right_to_left(Align::Center)), |ui| {
+                    if Btn::new(tr("收起", "Hide")).look(Look::Ghost).show(ui).clicked() {
+                        self.vdisp_err_open = false;
+                    }
+                });
+            }
+
+            if !installed {
+                return;
+            }
+
+            for d in &snap.vdisplays {
+                let (kind_tag, tag_bg, tag_fg) = match d.kind.as_str() {
+                    "persistent" => (tr("常驻", "Pinned"), hex(0x303d53), hex(0x8db6f0)),
+                    "auto" => (tr("自动", "Auto"), hex(0x304438), hex(0x8fe39c)),
+                    _ => (tr("临时", "Temp"), hex(0x3e3c57), hex(0xc3b6ff)),
+                };
+                let title = if is_en() {
+                    format!("Virtual {}", d.slot)
+                } else {
+                    format!("虚拟屏 {}", d.slot)
+                };
+                let src_desc = if d.kind == "persistent" {
+                    tr("本机新建，手动关闭前一直保留", "Created locally; kept until closed").to_string()
+                } else {
+                    let who = if d.source_name.is_empty() {
+                        tr("控制端", "Controller").to_string()
+                    } else {
+                        d.source_name.clone()
+                    };
+                    match (d.kind.as_str(), d.expires_in_secs) {
+                        ("auto", Some(s)) => {
+                            if is_en() {
+                                format!("Auto-created by {who}, removing in {s}s")
+                            } else {
+                                format!("{who}自动创建，{s} 秒后删除")
+                            }
+                        }
+                        ("auto", None) => {
+                            if is_en() {
+                                format!("Auto-created by {who}, removed on physical display or 2 min after disconnect")
+                            } else {
+                                format!("{who}自动创建，接上物理屏或断开 2 分钟后删除")
+                            }
+                        }
+                        (_, Some(s)) => {
+                            if is_en() {
+                                format!("Created by {who}, removing in {s}s")
+                            } else {
+                                format!("{who}新建，{s} 秒后删除")
+                            }
+                        }
+                        (_, None) => {
+                            if is_en() {
+                                format!("Created by {who}, removed 2 min after disconnect")
+                            } else {
+                                format!("{who}新建，断开 2 分钟后删除")
+                            }
+                        }
+                    }
+                };
+                let desc = format!("{}×{} · {}Hz · {src_desc}", d.width, d.height, d.hz);
+                Item::new(Lead::Dot(ACCENT), &title)
+                    .title_badge(kind_tag, tag_bg, tag_fg)
+                    .desc(&desc)
+                    .right_width(120.0)
+                    .show(ui, |ui| {
+                        if Btn::new(tr("关闭", "Close")).look(Look::Normal).enabled(!busy).show(ui).clicked() {
+                            self.b.vdisplay_close(d.id.clone());
+                        }
+                    });
+            }
+
+            let at_limit = snap.vdisplays.len() >= crate::vdisplay::MAX_VIRTUAL_DISPLAYS;
+            if self.vdisp_add_open && !at_limit {
+                if !self.vdisp_form_init {
+                    let (lw, lh, lhz) = vd
+                        .map(|v| (v.last_width, v.last_height, v.last_hz))
+                        .unwrap_or((crate::vdisplay::DEFAULT_WIDTH, crate::vdisplay::DEFAULT_HEIGHT, crate::vdisplay::DEFAULT_HZ));
+                    self.vdisp_w = lw.to_string();
+                    self.vdisp_h = lh.to_string();
+                    self.vdisp_hz = lhz.to_string();
+                    self.vdisp_form_init = true;
+                }
+                let top_y = ui.cursor().top();
+                let xr = ui.max_rect().x_range();
+                ui.painter().hline(xr, top_y, Stroke::new(1.0, veil(13)));
+                Frame::NONE.inner_margin(Margin { left: 48, right: 14, top: 12, bottom: 12 }).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
+                    let parsed_w = self.vdisp_w.trim().parse::<u16>().ok();
+                    let parsed_h = self.vdisp_h.trim().parse::<u16>().ok();
+                    let parsed_hz = self.vdisp_hz.trim().parse::<u16>().ok();
+
+                    // Resolution presets + numeric inputs
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_sized([60.0, 24.0], egui::Label::new(RichText::new(tr("分辨率", "Size")).font(font(12.5)).color(DIM)));
+                        for &(pw, ph, label) in &[
+                            (1280u16, 720u16, "1280×720"),
+                            (1920, 1080, "1920×1080"),
+                            (2560, 1440, "2560×1440"),
+                            (2560, 1600, "2560×1600"),
+                            (3840, 2160, "3840×2160"),
+                        ] {
+                            let active = parsed_w == Some(pw) && parsed_h == Some(ph);
+                            let r = Btn::new(label)
+                                .look(if active { Look::Primary } else { Look::Normal })
+                                .show(ui);
+                            if r.clicked() {
+                                self.vdisp_w = pw.to_string();
+                                self.vdisp_h = ph.to_string();
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_space(66.0);
+                        ui.add(TextEdit::singleline(&mut self.vdisp_w).desired_width(62.0).margin(FIELD_MARGIN));
+                        self.vdisp_w.retain(|c| c.is_ascii_digit());
+                        ui.label(RichText::new("×").font(font(13.0)).color(DIM));
+                        ui.add(TextEdit::singleline(&mut self.vdisp_h).desired_width(62.0).margin(FIELD_MARGIN));
+                        self.vdisp_h.retain(|c| c.is_ascii_digit());
+                    });
+
+                    // Refresh rate presets + numeric input on next row
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_sized([60.0, 24.0], egui::Label::new(RichText::new(tr("刷新率", "Refresh")).font(font(12.5)).color(DIM)));
+                        for &phz in &[60u16, 120, 144, 165, 240] {
+                            let active = parsed_hz == Some(phz);
+                            let label = phz.to_string();
+                            let r = Btn::new(&label)
+                                .look(if active { Look::Primary } else { Look::Normal })
+                                .show(ui);
+                            if r.clicked() {
+                                self.vdisp_hz = phz.to_string();
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_space(66.0);
+                        ui.add(TextEdit::singleline(&mut self.vdisp_hz).desired_width(62.0).margin(FIELD_MARGIN));
+                        self.vdisp_hz.retain(|c| c.is_ascii_digit());
+                        ui.label(RichText::new("Hz").font(font(12.5)).color(DIM));
+                    });
+
+                    let spec_ok = match (parsed_w, parsed_h, parsed_hz) {
+                        (Some(w), Some(h), Some(hz)) => crate::vdisplay::validate_spec(w, h, hz),
+                        (Some(_), Some(_), None) => Err(anyhow::anyhow!("{}", tr("刷新率范围：60 到 240 Hz", "Refresh rate: 60 to 240 Hz"))),
+                        _ => Err(anyhow::anyhow!("{}", tr("分辨率范围：1280×720 到 3840×2160（横竖都可以）", "Resolution: 1280×720 to 3840×2160 (landscape or portrait)"))),
+                    };
+                    if let Err(err) = &spec_ok {
+                        ui.horizontal(|ui| {
+                            ui.add_space(66.0);
+                            ui.label(RichText::new(format!("{err}")).font(font(12.0)).color(DANGER));
+                        });
+                    }
+
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(tr("手动关闭前一直保留，重启后自动恢复", "Kept until closed; auto-restored on reboot"))
+                                .font(font(12.0))
+                                .color(DIM),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if Btn::new(tr("创建", "Create")).look(Look::Primary).enabled(!busy && spec_ok.is_ok()).show(ui).clicked()
+                                && let Ok((w, h, hz)) = spec_ok
+                            {
+                                self.b.vdisplay_add(w, h, hz);
+                                self.vdisp_add_open = false;
+                                self.vdisp_form_init = false;
+                            }
+                            if Btn::new(tr("取消", "Cancel")).look(Look::Ghost).show(ui).clicked() {
+                                self.vdisp_add_open = false;
+                                self.vdisp_form_init = false;
+                            }
+                        });
+                    });
+                });
+            } else {
+                let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), if at_limit { Sense::hover() } else { Sense::click() });
+                let label = tr("新建虚拟屏", "New virtual display");
+                if !at_limit {
+                    r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+                }
+                ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, veil(13)));
+                if !at_limit && r.hovered() {
+                    let corners = CornerRadius { nw: 0, ne: 0, sw: GROUP_RADIUS, se: GROUP_RADIUS };
+                    ui.painter().rect_filled(rect, corners, veil(6));
+                }
+                let color = if at_limit { GONE } else { LINK };
+                glyph(ui.painter(), pos2(rect.left() + 24.0, rect.center().y), ic::PLUS, 16.0, color);
+                ui.painter().text(pos2(rect.left() + 48.0, rect.center().y), Align2::LEFT_CENTER, label, font(14.0), color);
+                if at_limit {
+                    ui.painter().text(
+                        pos2(rect.right() - 14.0, rect.center().y),
+                        Align2::RIGHT_CENTER,
+                        tr("最多 4 块虚拟屏", "Max 4 virtual displays"),
+                        font(12.0),
+                        FAINT,
+                    );
+                }
+                if !at_limit && r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    self.vdisp_add_open = true;
+                    self.vdisp_form_init = false;
+                }
+            }
+        });
+        if self.scroll_to_settings == Some(SettingsTarget::Vdisplay) {
+            self.scroll_to_settings = None;
+            ui.scroll_to_rect(vd_resp.rect, Some(Align::Center));
+        }
+    }
+
     /// The toasts, centred at the top of the page: they slide in, stay a
     /// few seconds (longer with 撤回, the clock stopped while the pointer is
     /// on one), and slide out; the ones below move up.
     fn toasts(&mut self, ctx: &egui::Context, area: Rect) {
-        let now = Instant::now();
-        let dt = (now - self.last_frame).as_secs_f32().min(0.1);
-        self.last_frame = now;
         if self.toasts.is_empty() {
             return;
         }
-        ctx.request_repaint();
+        let now = Instant::now();
+        // Repaint at full rate only while sliding; a still toast wakes when its time is up.
+        let mut animating = false;
+        let mut next_due: Option<Duration> = None;
         let max_text = (area.width() - 180.0).clamp(80.0, 420.0);
         let mut y = area.top() + 14.0;
         let mut undone = Vec::new();
         for t in &mut self.toasts {
-            let enter = easing::cubic_out((t.born.elapsed().as_secs_f32() / TOAST_IN).min(1.0));
+            // Frames come at least once a second while shown; a longer gap was minimized.
+            let dt = now.saturating_duration_since(t.last_tick).as_secs_f32().min(1.0);
+            t.last_tick = now;
+            let enter_t = t.born.elapsed().as_secs_f32() / TOAST_IN;
+            animating |= enter_t < 1.0 || t.closing.is_some();
+            let enter = easing::cubic_out(enter_t.min(1.0));
             let exit = t.closing.map_or(0.0, |c| easing::cubic_in((c.elapsed().as_secs_f32() / TOAST_OUT).min(1.0)));
             let ty = ctx.animate_value_with_time(Id::new(("toast-y", t.id)), y, 0.22);
             let pos = pos2(area.center().x, ty - 10.0 * (1.0 - enter) - 10.0 * exit);
@@ -3332,9 +3599,12 @@ impl App {
                 });
             let hovered = r.response.contains_pointer();
             if t.closing.is_none() {
-                if !hovered {
+                // Frames come with pointer moves: the pointer on it at the last
+                // frame stayed until this one.
+                if !t.hovered {
                     t.shown += dt;
                 }
+                t.hovered = hovered;
                 if undo {
                     t.acted = true;
                     if let Some(id) = t.undo.take() {
@@ -3343,6 +3613,10 @@ impl App {
                 }
                 if close || undo || t.shown >= t.life {
                     t.closing = Some(now);
+                    animating = true;
+                } else if !hovered {
+                    let rem = Duration::from_secs_f32(t.life - t.shown);
+                    next_due = Some(next_due.map_or(rem, |m| m.min(rem)));
                 }
             }
             y += (r.response.rect.height() + 8.0) * (1.0 - exit);
@@ -3364,6 +3638,11 @@ impl App {
         });
         for id in gone {
             self.b.commit_undoable(id);
+        }
+        if animating {
+            ctx.request_repaint();
+        } else if let Some(d) = next_due {
+            ctx.request_repaint_after(d);
         }
     }
 }
@@ -3387,5 +3666,32 @@ mod tests {
         assert_eq!(short_host("https://relay-a.example.com:7843/,https://203.0.113.7:7843/"), "relay-a");
         assert_eq!(short_host("https://203.0.113.7:7843/"), "203.0.113.7");
         assert_eq!(short_host("https://[2001:db8::7]:7843/"), "2001:db8::7");
+    }
+
+    #[test]
+    fn sub_line_matches_between_phone_and_desktop() {
+        let id = iroh::SecretKey::from_bytes(&[7u8; 32]).public();
+        let make = |phone: bool, status: Status| Dev {
+            id,
+            listed: true,
+            auto: true,
+            met: "-".into(),
+            status,
+            on_lan: false,
+            name: "Device".into(),
+            ask: Ask::None,
+            phone,
+        };
+        for status in [
+            Status::Online { rtt_ms: 12.0, path: PathKind::Direct },
+            Status::Offline,
+            Status::Checking,
+            Status::Unreachable,
+        ] {
+            let desktop = sub_line(&make(false, status), None);
+            let phone = sub_line(&make(true, status), None);
+            assert_eq!(phone, desktop);
+            assert!(!phone.0.contains("移动端") && !phone.0.contains("Mobile"));
+        }
     }
 }

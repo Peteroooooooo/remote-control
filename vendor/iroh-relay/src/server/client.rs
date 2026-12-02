@@ -412,6 +412,16 @@ where
                     self.send_packet(packet)
                         .await
                         .map_err(|err| e!(RunError::PacketSend, err))?;
+                    // rc-relay patch: also write up to 15 more already-queued packets,
+                    // so they go out in one flush below.
+                    for _ in 0..15 {
+                        let Ok(packet) = self.packet_send_queue.try_recv() else {
+                            break;
+                        };
+                        self.send_packet(packet)
+                            .await
+                            .map_err(|err| e!(RunError::PacketSend, err))?;
+                    }
                 }
                 // Last priority, sending other message
                 message = self.message_send_queue.recv() => {
@@ -436,19 +446,21 @@ where
                 }
             }
 
-            self.stream
-                .flush()
+            // rc-relay patch: `write_frame` only buffers, so this is the one flush per
+            // round; it gets the write timeout that `send` used to give each frame.
+            tokio::time::timeout(self.timeout, self.stream.flush())
                 .await
+                .map_err(|_| e!(RunError::TickFlush))?
                 .map_err(|_| e!(RunError::TickFlush))?;
         }
         Ok(())
     }
 
-    /// Writes the given frame to the connection.
+    /// Buffers the given frame on the connection; the run loop flushes it.
     ///
     /// Errors if the send does not happen within the `timeout` duration
     async fn write_frame(&mut self, frame: RelayToClientMsg) -> Result<(), WriteFrameError> {
-        tokio::time::timeout(self.timeout, self.stream.send(frame)).await??;
+        tokio::time::timeout(self.timeout, self.stream.feed(frame)).await??;
         Ok(())
     }
 

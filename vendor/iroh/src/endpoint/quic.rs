@@ -160,6 +160,12 @@ impl QuicTransportConfigBuilder {
         cfg.max_concurrent_multipath_paths(MAX_MULTIPATH_PATHS);
         cfg.max_remote_nat_traversal_addresses(MAX_QNT_ADDRESSES);
         cfg.server_handshake_migration(true);
+        // rc patch: cap PLPMTUD to the UDP relay payload ceiling (1380 B) so
+        // MTU probes do not silently succeed over the TCP WebSocket fallback
+        // and push full-size QUIC datagrams/streams off the UDP fast path.
+        let mut mtud = noq::MtuDiscoveryConfig::default();
+        mtud.upper_bound(iroh_relay::udp_relay::MAX_UDP_PAYLOAD as u16);
+        cfg.mtu_discovery_config(Some(mtud));
         Self(cfg)
     }
 

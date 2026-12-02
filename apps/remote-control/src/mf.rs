@@ -195,6 +195,14 @@ impl Codec {
             Codec::Hevc => nal_type == 32,
         }
     }
+
+    /// Whether `nal_type` is a CBR filler data NAL unit (H.264 type 12, HEVC FD_NUT type 38).
+    pub fn is_filler(self, nal_type: u8) -> bool {
+        match self {
+            Codec::H264 => nal_type == 12,
+            Codec::Hevc => nal_type == 38,
+        }
+    }
 }
 
 /// MFTs of `category` that take `input` and give `output`, best first;
@@ -237,6 +245,59 @@ pub fn friendly_name(a: &IMFActivate) -> String {
         CoTaskMemFree(Some(p.0 as *const _));
         s
     }
+}
+
+/// Removes CBR filler data NAL units (H.264 type 12, HEVC type 38) from an Annex B
+/// stream in-place, returning the number of bytes removed (start codes included).
+/// Fast path does zero allocations when no filler NAL unit is present.
+pub fn strip_filler_nalus(data: &mut Vec<u8>, codec: Codec) -> usize {
+    let b = data.as_slice();
+    let mut has_filler = false;
+    let mut i = 0;
+    while i + 3 < b.len() {
+        if b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1 {
+            if codec.is_filler(codec.nal_type(b[i + 3])) {
+                has_filler = true;
+                break;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    if !has_filler {
+        return 0;
+    }
+    // Collect `(start_code_begin, header_byte)` for each NAL unit.
+    let mut units: Vec<(usize, u8)> = Vec::new();
+    let mut prev_body = 0usize;
+    let mut j = 0;
+    while j + 3 < b.len() {
+        if b[j] == 0 && b[j + 1] == 0 && b[j + 2] == 1 {
+            let sc_start = if j > prev_body && b[j - 1] == 0 { j - 1 } else { j };
+            units.push((sc_start, b[j + 3]));
+            j += 3;
+            prev_body = j;
+        } else {
+            j += 1;
+        }
+    }
+    let old_len = b.len();
+    let mut out = Vec::with_capacity(old_len);
+    if let Some(&(first_sc, _)) = units.first()
+        && first_sc > 0
+    {
+        out.extend_from_slice(&b[..first_sc]);
+    }
+    for (idx, &(sc_start, hdr)) in units.iter().enumerate() {
+        let end = units.get(idx + 1).map_or(old_len, |&(next_sc, _)| next_sc);
+        if !codec.is_filler(codec.nal_type(hdr)) {
+            out.extend_from_slice(&b[sc_start..end]);
+        }
+    }
+    let removed = old_len.saturating_sub(out.len());
+    *data = out;
+    removed
 }
 
 /// Bytes taken by filler data NAL units (type 12), start codes included.
@@ -304,5 +365,29 @@ mod tests {
         let units: Vec<&[u8]> = super::nal_units(&b).collect();
         assert_eq!(units, vec![&[0x65, 9, 9][..], &[0x0c, 0xff, 0xff, 0x80][..]]);
         assert_eq!(super::filler_bytes(&b), 7);
+    }
+
+    #[test]
+    fn strips_h264_and_hevc_filler_nalus() {
+        use super::Codec;
+        let mut h264 = vec![
+            0, 0, 0, 1, 0x67, 1, 2, // SPS (type 7)
+            0, 0, 1, 0x0c, 0xff, 0xff, 0x80, // Filler (type 12, 3-byte start code)
+            0, 0, 0, 1, 0x65, 9, 8, // IDR (type 5)
+            0, 0, 0, 1, 0x0c, 0xff, 0x80, // Filler (type 12, 4-byte start code)
+        ];
+        let removed = super::strip_filler_nalus(&mut h264, Codec::H264);
+        assert_eq!(removed, 14);
+        assert_eq!(h264, vec![0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x65, 9, 8]);
+        assert_eq!(super::strip_filler_nalus(&mut h264, Codec::H264), 0);
+
+        let mut hevc = vec![
+            0, 0, 0, 1, 0x40, 0x01, 0xaa, // VPS (type 32)
+            0, 0, 0, 1, 0x4c, 0x01, 0xff, 0xff, 0x80, // FD_NUT (type 38 = 0x4c >> 1)
+            0, 0, 1, 0x26, 0x01, 0xbb, // IDR_W_RADL (type 19)
+        ];
+        let removed = super::strip_filler_nalus(&mut hevc, Codec::Hevc);
+        assert_eq!(removed, 9);
+        assert_eq!(hevc, vec![0, 0, 0, 1, 0x40, 0x01, 0xaa, 0, 0, 1, 0x26, 0x01, 0xbb]);
     }
 }

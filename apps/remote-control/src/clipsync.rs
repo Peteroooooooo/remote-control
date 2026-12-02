@@ -63,6 +63,13 @@ impl Order {
         (self.local, self.local_seen)
     }
 
+    /// The copy just numbered was not sent: the next one takes its seq, or the
+    /// other side's `seen` could never reach `local` and the host would drop
+    /// every copy from the viewer.
+    pub fn unsent(&mut self) {
+        self.local -= 1;
+    }
+
     pub fn heard(&mut self, seq: u32) {
         self.remote = self.remote.max(seq);
     }
@@ -164,32 +171,41 @@ async fn send_loop(
                 match listed {
                     Ok(Ok((entries, paths))) => {
                         what = clipfiles::describe(&entries);
-                        let Some(s) = sync.upgrade() else { break };
-                        let mut served = s.served.lock().unwrap();
-                        served.push_back((seq, Arc::new(paths)));
-                        if served.len() > SERVED {
-                            served.pop_front();
-                        }
-                        Ok(Ok((FORMAT_FILES, clipfiles::encode_list(&entries))))
+                        Ok(Ok((FORMAT_FILES, clipfiles::encode_list(&entries), Some(paths))))
                     }
                     Ok(Err(e)) => Ok(Err(e)),
                     Err(e) => Err(e),
                 }
             }
-            content => tokio::task::spawn_blocking(move || content.encode()).await,
+            content => tokio::task::spawn_blocking(move || content.encode().map(|(f, d)| (f, d, None))).await,
         };
-        let (format, data) = match encoded {
-            Ok(Ok(e)) => e,
+        let encoded = match encoded {
+            Ok(Ok(e)) if e.1.len() > MAX_TRANSFER => {
+                log!("clipboard: {what} not sent: {} MB is over the {} MB limit", e.1.len() >> 20, MAX_TRANSFER >> 20);
+                None
+            }
+            Ok(Ok(e)) => Some(e),
             Ok(Err(e)) => {
                 log!("clipboard: {what} not sent: {e:#}");
-                continue;
+                None
             }
-            Err(_) => continue,
+            Err(_) => None,
         };
-        if data.len() > MAX_TRANSFER {
-            log!("clipboard: {what} not sent: {} MB is over the {} MB limit", data.len() >> 20, MAX_TRANSFER >> 20);
-            continue;
-        }
+        let (format, data) = {
+            let Some(s) = sync.upgrade() else { break };
+            let Some((format, data, paths)) = encoded else {
+                s.order.lock().unwrap().unsent();
+                continue;
+            };
+            if let Some(paths) = paths {
+                let mut served = s.served.lock().unwrap();
+                served.push_back((seq, Arc::new(paths)));
+                if served.len() > SERVED {
+                    served.pop_front();
+                }
+            }
+            (format, data)
+        };
         if ctrl.send(Msg::ClipOffer { seq, seen, format, bytes: data.len() as u32 }).is_err() {
             break;
         }
@@ -391,6 +407,16 @@ mod tests {
         // Neither knew of the other: the host keeps its own, the viewer takes it.
         assert!(!h.apply(vs, vseen));
         assert!(v.apply(hs, hseen));
+    }
+
+    #[test]
+    fn a_copy_that_was_not_sent_does_not_block_the_other_side() {
+        let (mut h, mut v) = (Order::new(true), Order::new(false));
+        // The host's copy was too large to send: the viewer never hears of it.
+        h.local_copy();
+        h.unsent();
+        let (s, seen) = v.local_copy();
+        assert!(h.apply(s, seen));
     }
 
     #[test]

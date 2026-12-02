@@ -15,28 +15,10 @@ use iroh::endpoint::{Connection, RecvStream, SendStream};
 
 use crate::proto::{Msg, read_msg};
 
-pub const ALPN: &[u8] = b"rc/meet/1";
-
-pub const EVENT_NONE: u8 = 0;
-/// I put you in my device list.
-pub const EVENT_REMEMBER: u8 = 1;
-/// I deleted you from my device list.
-pub const EVENT_FORGET: u8 = 2;
-/// I want us to remember each other (you are not in my list yet).
-pub const EVENT_ASK: u8 = 3;
-/// I did not agree to remember each other.
-pub const EVENT_NO: u8 = 4;
-
-/// I have not met you (no code, not on my LAN, not in my list).
-pub const REFUSE_UNKNOWN: u8 = 1;
-/// I deleted you from my device list.
-pub const REFUSE_FORGOTTEN: u8 = 2;
-/// The connection code is over an hour old and was never used.
-pub const REFUSE_CODE_EXPIRED: u8 = 3;
-/// Another device used the connection code first.
-pub const REFUSE_CODE_USED: u8 = 4;
-/// The code was revoked, or its sender restarted since.
-pub const REFUSE_CODE_UNKNOWN: u8 = 5;
+pub use rc_proto::proto::{
+    EVENT_ASK, EVENT_FORGET, EVENT_NO, EVENT_NONE, EVENT_REMEMBER, MEET_ALPN as ALPN, REFUSE_CODE_EXPIRED,
+    REFUSE_CODE_UNKNOWN, REFUSE_CODE_USED, REFUSE_FORGOTTEN, REFUSE_UNKNOWN,
+};
 
 pub fn refusal_text(reason: u8) -> &'static str {
     match reason {
