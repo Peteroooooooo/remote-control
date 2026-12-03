@@ -563,7 +563,8 @@ pub unsafe extern "C" fn rc_paste_code(text: *const c_char) -> *mut c_char {
 /// Returns an empty string on success, otherwise the error text.
 ///
 /// # Safety
-/// `id_hex` must be a valid NUL-terminated string.
+/// `id_hex` must be a valid NUL-terminated string. `display_override` may be null
+/// (use the saved display) or a valid NUL-terminated display ID for this connection.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rc_connect(
     id_hex: *const c_char,
@@ -576,13 +577,15 @@ pub unsafe extern "C" fn rc_connect(
     screen_hz: i32,
     watch_windows: u8,
     session_token: u64,
+    display_override: *const c_char,
 ) -> *mut c_char {
     ffi(|| out("Engine connection panicked"), || {
         let id = unsafe { rstr(id_hex) };
+        let display = (!display_override.is_null()).then(|| unsafe { rstr(display_override) });
         let res = match get_engine() {
-            Some(eng) => eng.connect_with_watch_windows_token(
+            Some(eng) => eng.connect_with_initial_display(
                 &id, u16c(fit_w), u16c(fit_h), fps.clamp(0, 120) as u8, relay_only,
-                u16c(screen_w), u16c(screen_h), u16c(screen_hz), watch_windows, session_token,
+                u16c(screen_w), u16c(screen_h), u16c(screen_hz), watch_windows, session_token, display,
             ),
             None => Err(anyhow::anyhow!("引擎尚未初始化")),
         };
@@ -591,6 +594,11 @@ pub unsafe extern "C" fn rc_connect(
             Err(e) => out(&format!("{e:#}")),
         }
     })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rc_confirm_initial_display(session_token: u64) -> bool {
+    ffi(|| false, || get_engine().is_some_and(|eng| eng.confirm_initial_display(session_token)))
 }
 
 #[unsafe(no_mangle)]
@@ -634,6 +642,15 @@ pub extern "C" fn rc_set_watch_windows(mode: u8) {
     ffi(|| (), || {
         if let Some(eng) = get_engine() {
             eng.set_watch_windows(mode.min(2));
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rc_focus_window_for_preview(session_token: u64, hwnd: u64) {
+    ffi(|| (), || {
+        if hwnd != 0 && let Some(eng) = get_engine() {
+            eng.focus_window_for_preview(session_token, hwnd);
         }
     })
 }

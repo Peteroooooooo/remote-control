@@ -5,7 +5,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -139,8 +139,35 @@ struct SessionViewState {
 /// read again at each dial (they change with the network).
 pub type PeerCandidates = Arc<dyn Fn() -> (Vec<SocketAddr>, Vec<RelayUrl>, Vec<RelayUrl>) + Send + Sync>;
 
+/// Tracks a requested initial capture before input is permitted on this session.
+struct InitialDisplay {
+    id: String,
+    reported: bool,
+    failed: bool,
+}
+
+impl InitialDisplay {
+    /// A legacy connection that started on the wrong display cannot subsequently
+    /// prove that all of its in-flight frames came from the requested display.
+    fn observe(&mut self, active: Option<&str>) {
+        self.reported = active == Some(self.id.as_str());
+        self.failed |= !self.reported;
+    }
+}
+
+type DisplaySelection = Arc<Mutex<Option<InitialDisplay>>>;
+
+fn fail_pending_display(selection: &DisplaySelection) -> bool {
+    let mut pending = selection.lock().unwrap();
+    let Some(display) = pending.as_mut() else { return false };
+    display.failed = true;
+    true
+}
+
 pub struct ActiveSession {
     pub(crate) token: u64,
+    pub(crate) target: EndpointId,
+    initial_display: DisplaySelection,
     pub(crate) generation: u64,
     ctrl_tx: mpsc::UnboundedSender<Msg>,
     route_tx: mpsc::UnboundedSender<bool>,
@@ -151,9 +178,11 @@ pub struct ActiveSession {
     ep: Arc<Mutex<Option<Endpoint>>>,
     /// Network changed: a redial waiting out its backoff tries at once.
     net_change: Arc<tokio::sync::Notify>,
-    /// The app is in the background: the host pauses the picture
-    /// (`THROTTLE_AWAY`) and the pings slow down. Sent again after a redial.
-    away: Arc<AtomicBool>,
+    /// Latest requested wire throttle, including the special background pause value.
+    throttle: Arc<AtomicU8>,
+    // Set once before a preliminary focus. Its delayed reports may arrive even after
+    // the UI abandons the operation, so only a new session re-enables automatic saves.
+    suppress_display_save: AtomicBool,
     audio_runtime: Arc<crate::audio::AudioRuntime>,
     start_instant: Instant,
     task: tokio::task::JoinHandle<()>,
@@ -161,7 +190,7 @@ pub struct ActiveSession {
 
 impl ActiveSession {
     #[allow(clippy::too_many_arguments)]
-    pub fn start(
+    pub(crate) fn start(
         device_secret: SecretKey,
         target: EndpointId,
         candidates: PeerCandidates,
@@ -176,6 +205,8 @@ impl ActiveSession {
         watch_windows: u8,
         token: u64,
         generation: u64,
+        display_override: Option<String>,
+        on_finished: impl FnOnce() + Send + 'static,
         ready: tokio::sync::oneshot::Receiver<()>,
     ) -> Self {
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<Msg>();
@@ -198,9 +229,14 @@ impl ActiveSession {
         let conn_slot: Arc<Mutex<Option<Connection>>> = Arc::new(Mutex::new(None));
         let ep_slot: Arc<Mutex<Option<Endpoint>>> = Arc::new(Mutex::new(None));
         let net_change = Arc::new(tokio::sync::Notify::new());
-        let away = Arc::new(AtomicBool::new(audio.runtime.is_away()));
+        let throttle = Arc::new(AtomicU8::new(if audio.runtime.is_away() { THROTTLE_AWAY } else { 0 }));
         let audio_runtime = audio.runtime.clone();
         let start_instant = Instant::now();
+        let initial_display = Arc::new(Mutex::new(display_override.map(|id| InitialDisplay {
+            id,
+            reported: false,
+            failed: false,
+        })));
 
         let run = run_session(
             Peer {
@@ -212,8 +248,9 @@ impl ActiveSession {
                 lobby,
                 vdisplay,
                 audio,
-                away: away.clone(),
+                throttle: throttle.clone(),
             },
+            initial_display.clone(),
             relay_only,
             ctrl_tx.clone(),
             ctrl_rx,
@@ -228,11 +265,14 @@ impl ActiveSession {
         let task = tokio::spawn(async move {
             if ready.await.is_ok() {
                 run.await;
+                on_finished();
             }
         });
 
         Self {
             token,
+            target,
+            initial_display,
             generation,
             ctrl_tx,
             route_tx,
@@ -241,7 +281,8 @@ impl ActiveSession {
             conn: conn_slot,
             ep: ep_slot,
             net_change,
-            away,
+            throttle,
+            suppress_display_save: AtomicBool::new(false),
             audio_runtime,
             start_instant,
             task,
@@ -269,9 +310,8 @@ impl ActiveSession {
 
     pub fn send(&self, msg: Msg) {
         if let Msg::Throttle { fps } = &msg {
-            let away = *fps == THROTTLE_AWAY;
-            self.away.store(away, Ordering::Relaxed);
-            self.audio_runtime.set_away(away);
+            self.throttle.store(*fps, Ordering::Relaxed);
+            self.audio_runtime.set_away(*fps == THROTTLE_AWAY);
         }
         {
             let mut st = self.view_state.lock().unwrap();
@@ -294,7 +334,30 @@ impl ActiveSession {
         let _ = self.route_tx.send(relay_only);
     }
 
+    /// Monitor reports caused by a preliminary focus command are not preferences.
+    pub(crate) fn focus_window_for_preview(&self, hwnd: u64) {
+        self.suppress_display_save.store(true, Ordering::Release);
+        // This is a one-shot raise, not a focus command to replay on future dials.
+        let _ = self.ctrl_tx.send(Msg::FocusWindow { hwnd });
+    }
+
+    pub(crate) fn can_commit_display(&self) -> bool {
+        !self.suppress_display_save.load(Ordering::Acquire)
+    }
+
+    /// Release the input gate only after a matching report on a still-open transport.
+    pub(crate) fn confirm_initial_display(&self) -> Option<String> {
+        let mut initial = self.initial_display.lock().unwrap();
+        initial.as_ref().filter(|d| d.reported && !d.failed)?;
+        let conn = self.conn.lock().unwrap();
+        if conn.as_ref()?.close_reason().is_some() { return None; }
+        initial.take().map(|display| display.id)
+    }
+
     pub fn send_input(&self, msg: Msg) {
+        if self.initial_display.lock().unwrap().is_some() {
+            return;
+        }
         let ms = self.start_instant.elapsed().as_millis() as u32;
         let _ = self.ctrl_tx.send(Msg::InputTick { ms });
         let _ = self.ctrl_tx.send(msg);
@@ -359,7 +422,7 @@ struct Peer {
     lobby: LobbyEndpoint,
     vdisplay: VdisplayHook,
     audio: AudioHook,
-    away: Arc<AtomicBool>,
+    throttle: Arc<AtomicU8>,
 }
 
 /// The lobby's endpoint as it is now (it is rebuilt now and then).
@@ -435,14 +498,14 @@ impl Peer {
 
     /// A new 线路 and the host dialed over it. The endpoint is closed (not
     /// just dropped) on failure: the next one has the same key.
-    async fn connect(&self, relay_only: bool) -> Result<(Line, Connection, SendStream, RecvStream), String> {
+    async fn connect(&self, relay_only: bool, display_override: Option<&str>) -> Result<(Line, Connection, SendStream, RecvStream), String> {
         let line = self.open(relay_only).await?;
         let limit = if relay_only {
             Duration::from_secs(10)
         } else {
             Duration::from_secs(12)
         };
-        match self.dial(&line, limit).await {
+        match self.dial(&line, limit, display_override).await {
             Ok((conn, send, recv)) => Ok((line, conn, send, recv)),
             Err(e) => {
                 line.close().await;
@@ -452,7 +515,7 @@ impl Peer {
     }
 
     /// Dials the host over `line` and sends the hello; `line` stays open on failure.
-    async fn dial(&self, line: &Line, limit: Duration) -> Result<(Connection, SendStream, RecvStream), DialErr> {
+    async fn dial(&self, line: &Line, limit: Duration, display_override: Option<&str>) -> Result<(Connection, SendStream, RecvStream), DialErr> {
         let (addrs, own_relays, extra_relays) = (self.candidates)();
         let (own_relays, extra_relays) = (&own_relays, &extra_relays);
         let (dial_addrs, dial_relays): (Vec<SocketAddr>, Vec<RelayUrl>) = if line.relay_only {
@@ -526,11 +589,17 @@ impl Peer {
         };
 
         let vs = self.view_state.lock().unwrap().clone();
+        let mut vdisplay = (self.vdisplay.build_hello)();
+        if let Some(id) = display_override {
+            vdisplay.last_display_id = id.to_owned();
+            // An explicit selection is not a request to create a replacement if it disappears.
+            vdisplay.auto_mode = 0;
+        }
         let hello = Msg::Hello {
             caps: CAN_HEVC,
             proof: line.proof.clone(),
             quality: vs.quality,
-            vdisplay: (self.vdisplay.build_hello)(),
+            vdisplay,
         };
         if let Err(e) = send.write_all(&hello.encode()).await {
             let reason = conn.close_reason();
@@ -553,8 +622,9 @@ impl Peer {
                 .write_all(&Msg::FocusWindow { hwnd }.encode())
                 .await;
         }
-        if self.away.load(Ordering::Relaxed) {
-            let _ = send.write_all(&Msg::Throttle { fps: THROTTLE_AWAY }.encode()).await;
+        let fps = self.throttle.load(Ordering::Relaxed);
+        if fps != 0 {
+            let _ = send.write_all(&Msg::Throttle { fps }.encode()).await;
         }
 
         Ok((conn, send, recv))
@@ -663,7 +733,7 @@ async fn rejoin(
             return Err(String::new());
         }
         line.refresh(peer);
-        match peer.dial(line, REDIAL_LIMIT).await {
+        match peer.dial(line, REDIAL_LIMIT, None).await {
             Ok(parts) => return Ok(parts),
             Err(DialErr::Fatal(e)) => return Err(e),
             Err(DialErr::Retry(e)) => tracing::info!("rejoin try {tries}: {e}"),
@@ -689,6 +759,12 @@ impl ConnTasks {
         self.pinger.abort();
         self.video.abort();
         self.uni_tasks.abort();
+    }
+}
+
+impl Drop for ConnTasks {
+    fn drop(&mut self) {
+        self.abort_all();
     }
 }
 
@@ -813,7 +889,7 @@ fn spawn_conn_tasks(
     ctrl_tx: &mpsc::UnboundedSender<Msg>,
     frame_q: &Arc<FrameQueue>,
     audio_tx: &std::sync::mpsc::Sender<crate::audio::AudioPacket>,
-    away: &Arc<AtomicBool>,
+    throttle: &Arc<AtomicU8>,
 ) -> ConnTasks {
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Msg>();
     let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<Msg>();
@@ -838,7 +914,7 @@ fn spawn_conn_tasks(
     let ping_tx = out_tx.clone();
     let ping_conn = conn.clone();
     let ping_epoch = Instant::now();
-    let ping_away = away.clone();
+    let ping_throttle = throttle.clone();
     let pinger = tokio::spawn(async move {
         let _ = ping_tx.send(Msg::Ping { t_us: 0 });
         for _ in 0..8u8 {
@@ -862,7 +938,7 @@ fn spawn_conn_tasks(
             // In the background one ping a second keeps the silence check
             // (`HOST_SILENT`) happy; the picture is paused anyway.
             n = n.wrapping_add(1);
-            if ping_away.load(Ordering::Relaxed) && n % 4 != 0 {
+            if ping_throttle.load(Ordering::Relaxed) == THROTTLE_AWAY && n % 4 != 0 {
                 continue;
             }
             let t_us = ping_epoch.elapsed().as_micros() as u64;
@@ -900,6 +976,7 @@ fn spawn_conn_tasks(
 #[allow(clippy::too_many_arguments)]
 async fn run_session(
     peer: Peer,
+    initial_display: DisplaySelection,
     initial_relay_only: bool,
     ctrl_tx: mpsc::UnboundedSender<Msg>,
     mut ctrl_rx: mpsc::UnboundedReceiver<Msg>,
@@ -920,7 +997,10 @@ async fn run_session(
         cb.on_route_changed(token, false);
     }
 
-    let first = peer.connect(cur_relay_only).await;
+    // The explicit target applies to this first connection (including its dial fallback),
+    // not to normal route changes or redials after the picture is confirmed.
+    let display_override = initial_display.lock().unwrap().as_ref().map(|d| d.id.clone());
+    let first = peer.connect(cur_relay_only, display_override.as_deref()).await;
 
     let (mut line, mut conn, send, recv) = match first {
         Ok(parts) => parts,
@@ -929,7 +1009,7 @@ async fn run_session(
             // fall back automatically to Auto route so the user is never locked out.
             cb.on_route_changed(token, false);
             cb.on_notice(token, "中转连接失败，已自动切回自动线路");
-            match peer.connect(false).await {
+            match peer.connect(false, display_override.as_deref()).await {
                 Ok(parts) => parts,
                 Err(err2) => {
                     if !cancel.load(Ordering::Relaxed) {
@@ -1000,8 +1080,9 @@ async fn run_session(
         &ctrl_tx,
         &frame_q,
         &audio_tx,
-        &peer.away,
+        &peer.throttle,
     );
+    sync_viewer_lifecycle(&peer.throttle, &tasks.out_tx);
     let mut connected_notified = false;
     let mut fast_rtt = net_util::FastRtt::default();
     let mut last_fps: i32 = 0;
@@ -1038,6 +1119,9 @@ async fn run_session(
         let mut lost: Option<Rejoin> = None;
         let mut fresh = None;
         match ev {
+            LoopEvent::Outbound(Some(Msg::Throttle { .. })) => {
+                sync_viewer_lifecycle(&peer.throttle, &tasks.out_tx);
+            }
             LoopEvent::Outbound(Some(msg)) => {
                 let _ = tasks.out_tx.send(msg);
             }
@@ -1069,6 +1153,13 @@ async fn run_session(
                     cb.on_notice(token, "当前没有可用的自建中转服务器");
                     continue;
                 }
+                if fail_pending_display(&initial_display) {
+                    tasks.abort_all();
+                    conn.close(0u32.into(), b"display switch interrupted");
+                    cb.on_session_state(token, "disconnected", "The route changed before the selected display was ready.");
+                    line.close().await;
+                    return;
+                }
                 cb.on_notice(token, if want {
                     "正在切换到只走中转…"
                 } else {
@@ -1080,7 +1171,7 @@ async fn run_session(
                 // Closed first: a 只走中转 line's next endpoint has the same key.
                 line.close().await;
 
-                let parts = match peer.connect(want).await {
+                let parts = match peer.connect(want, None).await {
                     Ok(parts) => {
                         cb.on_route_changed(token, want);
                         cb.on_notice(token, if want {
@@ -1101,7 +1192,7 @@ async fn run_session(
                         let fallback = !want;
                         cb.on_route_changed(token, fallback);
                         cb.on_notice(token, "切换线路失败，正在恢复原线路…");
-                        peer.connect(fallback).await
+                        peer.connect(fallback, None).await
                     }
                 };
                 match parts {
@@ -1123,6 +1214,17 @@ async fn run_session(
                 }
             }
             LoopEvent::Inbound(None) => {
+                if fail_pending_display(&initial_display) {
+                    tasks.abort_all();
+                    let reason = conn.close_reason().as_ref().map(close_reason_text)
+                        .unwrap_or_else(|| "The connection ended before the selected display was ready.".into());
+                    conn.close(0u32.into(), b"display switch interrupted");
+                    if !cancel.load(Ordering::Relaxed) {
+                        cb.on_session_state(token, "disconnected", &reason);
+                    }
+                    line.close().await;
+                    return;
+                }
                 if conn.close_reason().is_none() {
                     let _ = tokio::time::timeout(Duration::from_secs(1), conn.closed()).await;
                 }
@@ -1144,6 +1246,13 @@ async fn run_session(
                 }
             }
             LoopEvent::Inbound(Some(msg)) => match msg {
+                Msg::Hint { what: HINT_NO_DISPLAY } if fail_pending_display(&initial_display) => {
+                    tasks.abort_all();
+                    conn.close(0u32.into(), b"display unavailable");
+                    cb.on_session_state(token, "disconnected", "The selected display is no longer available.");
+                    line.close().await;
+                    return;
+                }
                 Msg::Waiting => {
                     consent = true;
                     cb.on_session_state(token, "waiting_consent", "等待对方在电脑上点击「允许」…");
@@ -1168,11 +1277,26 @@ async fn run_session(
                     }
                 }
                 Msg::Monitors { list, current } => {
+                    let active = list.get(current as usize).map(|m| m.id.as_str()).filter(|id| !id.is_empty());
+                    let (awaiting_display, display_failed) = {
+                        let mut pending = initial_display.lock().unwrap();
+                        if let Some(initial) = pending.as_mut() {
+                            initial.observe(active);
+                            (true, initial.failed)
+                        } else {
+                            (false, false)
+                        }
+                    };
+                    if display_failed {
+                        tasks.abort_all();
+                        conn.close(0u32.into(), b"display unavailable");
+                        cb.on_session_state(token, "disconnected", "The selected display is no longer available.");
+                        line.close().await;
+                        return;
+                    }
                     (peer.vdisplay.on_monitors)(&list);
-                    if let Some(cur) = list.get(current as usize)
-                        && !cur.id.is_empty()
-                    {
-                        (peer.vdisplay.on_active_display_id)(&cur.id);
+                    if !awaiting_display && let Some(id) = active {
+                        (peer.vdisplay.on_active_display_id)(id);
                     }
                     let items: Vec<MonitorJson<'_>> = list
                         .iter()
@@ -1304,6 +1428,16 @@ async fn run_session(
 
         if let Some(why) = lost {
             tasks.abort_all();
+            // Do not reuse a token and frame queue while that token is still proving
+            // the initial display on the original connection.
+            if fail_pending_display(&initial_display) {
+                conn.close(0u32.into(), b"display switch interrupted");
+                if !cancel.load(Ordering::Relaxed) {
+                    cb.on_session_state(token, "disconnected", "The connection was interrupted before the selected display was ready.");
+                }
+                line.close().await;
+                return;
+            }
             let since = *rejoin_since.get_or_insert_with(Instant::now);
             cb.on_session_state(
                 token,
@@ -1341,7 +1475,7 @@ async fn run_session(
         fast_rtt.reset();
         last_emitted_rtt = 0;
         peer.audio.runtime.request_reset();
-        tasks = spawn_conn_tasks(&conn, new_send, new_recv, &ctrl_tx, &frame_q, &audio_tx, &peer.away);
+        tasks = spawn_conn_tasks(&conn, new_send, new_recv, &ctrl_tx, &frame_q, &audio_tx, &peer.throttle);
         flush_takeover_ctrl(&mut ctrl_rx, &peer, &tasks.out_tx, &cb, token);
         last_heard = Instant::now();
         live = false;
@@ -1359,6 +1493,14 @@ async fn run_session(
         cb.on_session_state(token, "disconnected", &reason);
     }
     line.close().await;
+}
+
+/// Throttle messages in the mobile command queue wake the writer; their
+/// payload may predate a newer lifecycle transition or the last dial snapshot.
+fn sync_viewer_lifecycle(throttle: &AtomicU8, out_tx: &mpsc::UnboundedSender<Msg>) -> bool {
+    let fps = throttle.load(Ordering::Relaxed);
+    let _ = out_tx.send(Msg::Throttle { fps });
+    fps == THROTTLE_AWAY
 }
 
 /// Filters queued messages across a route switch or redial takeover: drops stale pointer/key
@@ -1440,7 +1582,9 @@ fn flush_takeover_ctrl(
             hwnd: vs.focus_window.unwrap_or(0),
         });
     }
-    if resync_keyframe {
+    // Reconcile with the new stream even if no lifecycle message was queued.
+    let away = sync_viewer_lifecycle(&peer.throttle, out_tx);
+    if resync_keyframe && !away {
         let _ = out_tx.send(Msg::RequestKeyframe);
     }
 }
@@ -1741,7 +1885,7 @@ mod tests {
                 on_active_rate: Arc::new(|_| {}),
                 on_host_audio_state: Arc::new(|_, _| {}),
             },
-            away: Arc::new(AtomicBool::new(false)),
+            throttle: Arc::new(AtomicU8::new(0)),
         };
         let first = lobby_slot.lock().unwrap().clone().unwrap();
 
@@ -1789,16 +1933,42 @@ mod tests {
             let conn = host.accept().await.unwrap().await.unwrap();
             let (_, mut recv) = conn.accept_bi().await.unwrap();
             assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::Hello { vdisplay, .. }
-                if vdisplay.auto_mode == 1));
+                if vdisplay.auto_mode == 0 && vdisplay.last_display_id == "screen-B"));
             assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::WatchWindows { mode: 0 }));
             assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::Audio(_)));
+            assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::Throttle { fps: THROTTLE_AWAY }));
+            // Resume after the actual dial wrote AWAY, but before handing the writer to the session.
+            (conn, recv)
         };
-        let (dial, ()) = tokio::time::timeout(Duration::from_secs(12), async {
-            tokio::join!(peer.connect(false), read_initial)
+        peer.throttle.store(THROTTLE_AWAY, Ordering::Relaxed);
+        let (dial, (_host_conn, mut recv)) = tokio::time::timeout(Duration::from_secs(12), async {
+            tokio::join!(peer.connect(false, Some("screen-B")), read_initial)
         }).await.unwrap();
-        assert!(dial.is_ok());
+        let (_line, _conn, mut send, _recv) = dial.unwrap();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        peer.throttle.store(0, Ordering::Relaxed);
+        assert!(!sync_viewer_lifecycle(&peer.throttle, &out_tx));
+        send.write_all(&out_rx.try_recv().unwrap().encode()).await.unwrap();
+        assert!(matches!(tokio::time::timeout(Duration::from_secs(5), read_msg(&mut recv)).await.unwrap().unwrap(),
+            Msg::Throttle { fps: 0 }));
         host.close().await;
         rebuilt.close().await;
+    }
+
+    #[test]
+    fn initial_display_rejects_an_observed_fallback_or_transport_loss() {
+        for active in [Some("screen-A"), None] {
+            let mut display = InitialDisplay { id: "screen-B".into(), reported: false, failed: false };
+            display.observe(Some("screen-B"));
+            assert!(display.reported && !display.failed);
+            display.observe(active);
+            display.observe(Some("screen-B"));
+            assert!(display.failed, "a later matching report must not undo an observed fallback");
+        }
+        let pending = Arc::new(Mutex::new(Some(InitialDisplay { id: "screen-B".into(), reported: true, failed: false })));
+        assert!(fail_pending_display(&pending));
+        assert!(pending.lock().unwrap().as_ref().unwrap().failed);
+        assert!(!fail_pending_display(&Arc::new(Mutex::new(None))));
     }
 
     #[test]
@@ -1946,7 +2116,7 @@ mod tests {
                 on_active_rate: Arc::new(|_| {}),
                 on_host_audio_state: Arc::new(|_, _| {}),
             },
-            away: Arc::new(AtomicBool::new(false)),
+            throttle: Arc::new(AtomicU8::new(0)),
         };
 
         let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
@@ -1978,5 +2148,22 @@ mod tests {
         assert!(sent.iter().any(|m| matches!(m, Msg::WatchWindows { mode: 1 })));
         assert_eq!(rec.driver_statuses.lock().unwrap().as_slice(), &[(99, 3, "线路切换中，请重试安装驱动".to_string())]);
         assert_eq!(rec.errors.lock().unwrap().len(), 2);
+
+        for expected in [THROTTLE_AWAY, 0, 5] {
+            let away = expected == THROTTLE_AWAY;
+            // Commands in the queue may describe an earlier lifecycle or FPS state.
+            peer.throttle.store(expected, Ordering::Relaxed);
+            ctrl_tx.send(Msg::Throttle { fps: if away { 0 } else { THROTTLE_AWAY } }).unwrap();
+            ctrl_tx.send(Msg::RequestKeyframe).unwrap();
+            flush_takeover_ctrl(&mut ctrl_rx, &peer, &out_tx, &cb, 99);
+            assert!(matches!(out_rx.try_recv(), Ok(Msg::Throttle { fps }) if fps == expected));
+            if !away {
+                assert!(matches!(out_rx.try_recv(), Ok(Msg::RequestKeyframe)));
+            }
+            assert!(out_rx.try_recv().is_err());
+        }
+        flush_takeover_ctrl(&mut ctrl_rx, &peer, &out_tx, &cb, 99);
+        assert!(matches!(out_rx.try_recv(), Ok(Msg::Throttle { fps: 5 })));
+        assert!(out_rx.try_recv().is_err());
     }
 }

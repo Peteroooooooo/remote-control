@@ -86,9 +86,12 @@ char *rc_paste_code(const char *text);
 /// Returns "" on success, otherwise the error text.
 /// screen_w/screen_h are physical pixels; screen_hz is the screen's refresh-rate limit.
 /// watch_windows: 0 off, 1 list and icons, 2 list, icons and thumbnails.
+/// display_override: NULL for the saved preference, or a nonempty ID with a nonzero session token.
 char *rc_connect(const char *id_hex, int32_t fit_w, int32_t fit_h, int32_t fps, bool relay_only,
                  int32_t screen_w, int32_t screen_h, int32_t screen_hz, uint8_t watch_windows,
-                 uint64_t session_token);
+                 uint64_t session_token, const char *display_override);
+/// Confirms a presented picture from the requested initial display and releases the input gate.
+bool rc_confirm_initial_display(uint64_t session_token);
 void rc_set_relay_only(bool relay_only);
 void rc_disconnect(void);
 void rc_select_monitor(int32_t index);
@@ -104,6 +107,8 @@ void rc_toggle_host_audio_mute(void);
 void rc_set_audio_options(bool lossless, int32_t channels);
 /// hwnd 0 returns to the entire desktop.
 void rc_focus_window(uint64_t hwnd);
+/// One-shot raise on the matching session; its monitor reports do not update the saved display.
+void rc_focus_window_for_preview(uint64_t session_token, uint64_t hwnd);
 void rc_create_virtual_display(const char *id_hex, bool follow_controller, int32_t width, int32_t height,
                                int32_t hz, bool mark_has_auto, bool is_auto_kind);
 void rc_close_virtual_display(const char *id);

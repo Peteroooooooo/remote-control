@@ -114,10 +114,10 @@ struct SessionToolbar: View {
             onTouch()
             model.returnToHub()
         } label: {
-            iconLabel("返回桌面预览", systemImage: "chevron.left")
+            iconLabel(model.canCancelDisplaySwitch ? "取消切换显示器" : "返回桌面预览", systemImage: "chevron.left")
         }
         .buttonStyle(.plain)
-        .accessibilityHint("保持连接，回到桌面预览和窗口列表")
+        .accessibilityHint(model.canCancelDisplaySwitch ? "取消连接并返回电脑列表" : "保持连接，回到桌面预览和窗口列表")
     }
 
     private var touchModeButton: some View {

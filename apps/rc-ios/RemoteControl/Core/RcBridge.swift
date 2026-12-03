@@ -153,13 +153,21 @@ final class RcBridge {
     /// Returns an error text, or nil on success.
     func connect(id: String, fitW: Int, fitH: Int, fps: Int, relayOnly: Bool,
                  screenW: Int = 1920, screenH: Int = 1080, screenHz: Int = 60,
-                 watchWindows: Int = 2, sessionToken: UInt64 = 0) -> String? {
-        let err = RcBridge.take(rc_connect(
-            id, Int32(clamping: fitW), Int32(clamping: fitH), Int32(clamping: fps), relayOnly,
-            Int32(clamping: screenW), Int32(clamping: screenH), Int32(clamping: screenHz),
-            UInt8(min(max(watchWindows, 0), 2)), sessionToken
-        ))
-        return err.isEmpty ? nil : err
+                 watchWindows: Int = 2, sessionToken: UInt64 = 0, displayOverride: String? = nil) -> String? {
+        func open(_ display: UnsafePointer<CChar>?) -> String? {
+            let err = RcBridge.take(rc_connect(
+                id, Int32(clamping: fitW), Int32(clamping: fitH), Int32(clamping: fps), relayOnly,
+                Int32(clamping: screenW), Int32(clamping: screenH), Int32(clamping: screenHz),
+                UInt8(min(max(watchWindows, 0), 2)), sessionToken, display
+            ))
+            return err.isEmpty ? nil : err
+        }
+        if let displayOverride { return displayOverride.withCString { open($0) } }
+        return open(nil)
+    }
+
+    func confirmInitialDisplay(sessionToken: UInt64) -> Bool {
+        rc_confirm_initial_display(sessionToken)
     }
 
     func setRelayOnly(_ on: Bool) { rc_set_relay_only(on) }
@@ -184,6 +192,10 @@ final class RcBridge {
 
     /// `hwnd` 0 goes back to the whole desktop.
     func focusWindow(_ hwnd: UInt64) { rc_focus_window(hwnd) }
+
+    func focusWindowForPreview(_ hwnd: UInt64, sessionToken: UInt64) {
+        rc_focus_window_for_preview(sessionToken, hwnd)
+    }
 
     func createVirtualDisplay(id: String, followController: Bool, width: Int, height: Int,
                               hz: Int, markHasAuto: Bool, isAutoKind: Bool) {

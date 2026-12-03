@@ -461,10 +461,18 @@ struct HubDesktopTile: View {
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.7))
             }
+            if model.canCancelDisplaySwitch {
+                Button("Cancel display switch", action: model.disconnect)
+                    .glassButtonStyle()
+            }
         case .paused:
             Text(model.sessionMessage.isEmpty ? "等待直连恢复…" : model.sessionMessage)
                 .font(.footnote)
                 .foregroundStyle(.orange)
+            if model.canCancelDisplaySwitch {
+                Button("Cancel display switch", action: model.disconnect)
+                    .glassButtonStyle()
+            }
         case .disconnected, .error:
             Text(model.sessionMessage.isEmpty ? "连接已断开" : model.sessionMessage)
                 .font(.footnote)

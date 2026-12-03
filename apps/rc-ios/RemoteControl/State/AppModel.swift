@@ -101,6 +101,7 @@ final class AppModel: ObservableObject {
     private var localAudioVolume = LocalAudioVolume()
     @Published private var monitorSwitch = MonitorSwitchGate()
     private var monitorSwitchTimeout: DispatchWorkItem?
+    private var previewNeedsFreshCapture = false
     private var hasReportedMonitors = false
     private var sessionGeneration: UInt64 = 0
     func matchesSessionToken(_ token: UInt64) -> Bool { token != 0 && token == sessionGeneration && sessionIsAlive && inSession }
@@ -170,11 +171,20 @@ final class AppModel: ObservableObject {
             self?.audioPlayer.enqueue(sampleRate: rate, channels: channels, samples: samples, sessionToken: token)
         }
         bridge.video.onFirstFrame = { [weak self] in
-            guard let self, self.sessionIsAlive, !self.monitorSwitch.isPending, !self.hasNoDisplay, !(self.hasReportedMonitors && self.monitors.isEmpty) else { return }
+            guard let self, self.sessionIsAlive, !self.hasNoDisplay,
+                  !(self.hasReportedMonitors && self.monitors.isEmpty) else { return }
+            if self.monitorSwitch.isPending {
+                guard self.monitorSwitch.awaitsFreshPicture, self.hintCode == 0, self.backgroundSince == nil else { return }
+                guard self.bridge.confirmInitialDisplay(sessionToken: self.sessionGeneration) else {
+                    self.failMonitorSwitch("The selected display could no longer be confirmed.")
+                    return
+                }
+                self.resetMonitorSwitch()
+            }
             self.hasFirstFrame = true
         }
         bridge.video.onSizeChange = { [weak self] size in
-            guard let self, !self.monitorSwitch.isPending else { return }
+            guard let self, !self.monitorSwitch.isPending || self.monitorSwitch.awaitsFreshPicture else { return }
             self.streamSize = size
         }
         bridge.video.onDecodeError = { [weak self] message in self?.showToast(message) }
@@ -192,10 +202,11 @@ final class AppModel: ObservableObject {
 
     /// The default touch mode for new sessions (Settings).
     var defaultTouchMode: TouchMode { preferredTouchMode }
+    var canCancelDisplaySwitch: Bool { monitorSwitch.isPending && monitorSwitch.step != .waitingForFocus }
     var currentDisplayIsVirtual: Bool { monitors.contains { $0.index == currentMonitor && $0.isVirtual } }
     var virtualDisplayCount: Int { monitors.filter(\.isVirtual).count }
     var canOpenVirtualDisplay: Bool {
-        (phase == .connected || hasNoDisplay) && virtualDisplayCount < Self.maxVirtualDisplays
+        !monitorSwitch.isPending && (phase == .connected || hasNoDisplay) && virtualDisplayCount < Self.maxVirtualDisplays
     }
     // A headless host can send the hint after consent but before it can send stream metadata.
     var hasNoDisplay: Bool {
@@ -300,6 +311,10 @@ final class AppModel: ObservableObject {
         io.async { self.bridge.onBackground() }
         guard live else { return }
         backgroundSince = Date()
+        if monitorSwitch.awaitsFreshPicture {
+            monitorSwitchTimeout?.cancel()
+            monitorSwitchTimeout = nil
+        }
         syncAudioPlayback()
         if backgroundTask == .invalid {
             backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "rc.session") { [weak self] in
@@ -329,7 +344,12 @@ final class AppModel: ObservableObject {
             self.bridge.setLanTargets(lan.csv)
             self.bridge.onForeground()
         }
-        if inSession && sessionIsAlive && wasBackground && !monitorSwitch.isPending { awaitNewPicture() }
+        if inSession && sessionIsAlive && wasBackground && monitorSwitch.awaitsFreshPicture {
+            armMonitorSwitchTimeout(seconds: 15)
+        }
+        if inSession && sessionIsAlive && wasBackground && (!monitorSwitch.isPending || monitorSwitch.awaitsFreshPicture) {
+            awaitNewPicture()
+        }
         syncAudioPlayback()
         if playingAudio { audioPlayer.retryPlaybackIfNeeded() }
     }
@@ -507,26 +527,38 @@ final class AppModel: ObservableObject {
     // MARK: - Session
 
     func connect(_ device: DeviceItem) {
+        connect(device, initialDisplay: nil)
+    }
+
+    private func connect(_ device: DeviceItem, initialDisplay: MonitorInfo?, window: RunningWindowItem? = nil) {
+        let targetLayer: AppLayer = initialDisplay == nil ? .hub : layer
+        let watchMode: WindowWatchMode = targetLayer == .hub ? .full : (window == nil ? .off : .list)
+        let request = targetLayer == .fullscreen ? quality.hostRequest : QualityPrefs.hubPreview
         sessionGeneration += 1
         let generation = sessionGeneration
         if device.id != activeDevice?.id { sessionDrafts.removeAll() }
         resetMonitorSwitch()
+        if let initialDisplay { monitorSwitch.requestFreshConnection(initialDisplay) }
         hasReportedMonitors = false
         localAudioVolume = LocalAudioVolume()
         volumeCommands.cancelAll()
-        bridge.video.reset(sessionToken: generation)
+        // For an explicit switch, discard video until this connection confirms the target.
+        bridge.video.reset(sessionToken: initialDisplay == nil ? generation : 0)
         audioPlayer.reset(sessionToken: generation)
-        layer = .hub
+        layer = targetLayer
         activeDevice = device
         phase = .connecting
-        sessionMessage = "正在连接 \(device.displayName)…"
+        sessionMessage = initialDisplay == nil ? "正在连接 \(device.displayName)…" : "正在连接所选显示器…"
         syncAudioPlayback()
         audio = SessionAudioState()
         monitors = []
         currentMonitor = 0
         streamWindowList = []
         hubWindows = []
-        activeWindow = nil
+        // v0.5.7 raises the HWND and streams the whole monitor. Keep the HWND and
+        // bounds in Swift for local framing; replaying FocusWindow after Hello could
+        // change the capture again if the window moved while dialing.
+        activeWindow = window
         resetVirtualDisplayControls()
         appIcons = [:]
         windowThumbs = [:]
@@ -543,6 +575,8 @@ final class AppModel: ObservableObject {
         hostCursor.update(nil)
         UIApplication.shared.isIdleTimerDisabled = true
         let relay = relayOnly && (ownRelayCount > 0 || device.hasSelfHostedRelay)
+        let displayOverride = initialDisplay?.displayID
+        if initialDisplay != nil { armMonitorSwitchTimeout(seconds: 45) }
         let spec = Self.controllerScreenSpec()
         controllerSpec = VirtualDisplaySpec.followingController(width: spec.width, height: spec.height, hz: spec.hz)
         io.async {
@@ -550,14 +584,14 @@ final class AppModel: ObservableObject {
             if let err = self.bridge.connect(
                 id: device.id, fitW: 3840, fitH: 2160, fps: 60, relayOnly: relay,
                 screenW: spec.width, screenH: spec.height, screenHz: spec.hz,
-                watchWindows: WindowWatchMode.full.rawValue, sessionToken: generation
+                watchWindows: watchMode.rawValue, sessionToken: generation, displayOverride: displayOverride
             ) {
                 DispatchQueue.main.async {
                     guard self.sessionGeneration == generation else { return }
                     self.onSessionState("error", err)
                 }
             } else {
-                self.sendHostQuality(QualityPrefs.hubPreview)
+                self.sendHostQuality(request)
             }
         }
     }
@@ -612,7 +646,16 @@ final class AppModel: ObservableObject {
 
     /// Hub -> fullscreen on the whole desktop.
     func enterFullscreen() {
-        guard layer == .hub, phase == .connected, !hasNoDisplay else { return }
+        guard layer == .hub, phase == .connected, !monitorSwitch.isPending, !hasNoDisplay else { return }
+        if previewNeedsFreshCapture {
+            guard let target = monitors.first(where: { $0.index == currentMonitor }), !target.displayID.isEmpty else {
+                showToast("The host did not provide a display ID. Reconnect to control the desktop.")
+                return
+            }
+            layer = .fullscreen
+            reconnectForDisplay(target)
+            return
+        }
         let clearWindow = activeWindow != nil
         activeWindow = nil
         layer = .fullscreen
@@ -626,6 +669,10 @@ final class AppModel: ObservableObject {
     /// Fullscreen -> hub; restore the desktop and resume window list and thumbnails.
     func returnToHub() {
         guard layer == .fullscreen else { return }
+        if canCancelDisplaySwitch {
+            disconnect()
+            return
+        }
         let restore = activeWindow != nil
         bridge.releaseAll()
         onReleasedAll()
@@ -645,50 +692,96 @@ final class AppModel: ObservableObject {
         guard layer == .hub, phase == .connected else { return }
         let alreadyPreviewing = activeWindow?.hwnd == window.hwnd
         guard !monitorSwitch.isPending else { return }
-        if let target = monitors.first(where: { $0.index == window.monitor }), target.index != currentMonitor {
-            beginMonitorSwitch(to: target)
+        if alreadyPreviewing, hasFirstFrame, window.monitor == currentMonitor {
+            layer = .fullscreen
+            io.async { self.bridge.setWatchWindows(WindowWatchMode.list.rawValue) }
+            syncHostQuality()
+            return
         }
+        guard let target = monitors.first(where: { $0.index == window.monitor }), !target.displayID.isEmpty else {
+            showToast("The host did not provide a display ID for this window.")
+            return
+        }
+        // Raise the window on the old connection. Its Monitors report only tells us
+        // where to start the new connection; it never authorizes input on the old one.
         activeWindow = window
-        if alreadyPreviewing { layer = .fullscreen }
-        io.async {
-            self.bridge.focusWindow(window.hwnd)
-            if alreadyPreviewing { self.bridge.setWatchWindows(WindowWatchMode.list.rawValue) }
-        }
-        syncHostQuality()
+        releaseAllInput()
+        onPictureChange()
+        monitorSwitch.requestFocus(target)
+        hasFirstFrame = false
+        hostCursor.update(nil)
+        bridge.video.reset(sessionToken: 0)
+        armMonitorSwitchTimeout(seconds: 5)
+        let token = sessionGeneration
+        io.async { self.bridge.focusWindowForPreview(window.hwnd, sessionToken: token) }
     }
 
     func selectMonitor(_ index: Int) {
         guard phase == .connected, !monitorSwitch.isPending, let target = monitors.first(where: { $0.index == index }) else { return }
-        if index != currentMonitor { beginMonitorSwitch(to: target) }
+        if index != currentMonitor {
+            guard !target.displayID.isEmpty else {
+                showToast("电脑未提供显示器标识，无法安全切换")
+                return
+            }
+            reconnectForDisplay(target)
+            return
+        }
         let stopWatching = layer == .fullscreen && activeWindow != nil
         activeWindow = nil
         io.async {
-            self.bridge.selectMonitor(index)
             if stopWatching { self.bridge.setWatchWindows(WindowWatchMode.off.rawValue) }
+            self.bridge.focusWindow(0)
         }
     }
 
     private func resetMonitorSwitch() {
         monitorSwitchTimeout?.cancel()
         monitorSwitchTimeout = nil
+        previewNeedsFreshCapture = false
         monitorSwitch.reset()
     }
 
-    private func beginMonitorSwitch(to target: MonitorInfo) {
-        releaseAllInput()
-        onPictureChange()
-        monitorSwitch.request(target)
-        hasFirstFrame = false
-        hostCursor.update(nil)
-        bridge.video.reset()
+    private func armMonitorSwitchTimeout(seconds: TimeInterval) {
+        monitorSwitchTimeout?.cancel()
         let generation = sessionGeneration
         let timeout = DispatchWorkItem { [weak self] in
-            guard let self, self.matchesSessionToken(generation), self.monitorSwitch.isPending else { return }
-            self.io.async { self.bridge.disconnect() }
-            self.onSessionState("disconnected", "电脑未确认显示器切换，请重新连接")
+            guard let self, self.sessionGeneration == generation, self.monitorSwitch.isPending else { return }
+            guard !self.monitorSwitch.awaitsFreshPicture || self.backgroundSince == nil else { return }
+            if self.monitorSwitch.step == .waitingForFocus {
+                self.recoverPreviewAfterFocusFailure("The selected window is no longer available.")
+            } else {
+                self.failMonitorSwitch("Timed out waiting for the selected display and its picture.")
+            }
         }
         monitorSwitchTimeout = timeout
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: timeout)
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: timeout)
+    }
+
+    private func recoverPreviewAfterFocusFailure(_ message: String) {
+        guard monitorSwitch.step == .waitingForFocus else { return }
+        resetMonitorSwitch()
+        activeWindow = nil
+        // The old host does not acknowledge a failed raise. The hub can recover
+        // its read-only preview, but fullscreen must start on a fresh capture.
+        previewNeedsFreshCapture = true
+        bridge.video.reset(sessionToken: sessionGeneration, replaceRenderer: true)
+        bridge.video.noteStreamInfo()
+        showToast(message)
+    }
+
+    private func failMonitorSwitch(_ message: String) {
+        guard monitorSwitch.isPending else { return }
+        io.async { self.bridge.disconnect() }
+        onSessionState("disconnected", message)
+    }
+
+    /// The legacy host's reliable monitor report does not order its video datagrams.
+    /// Start capture on the selected display of a fresh connection with a new callback token.
+    private func reconnectForDisplay(_ target: MonitorInfo, window: RunningWindowItem? = nil) {
+        guard let device = activeDevice, !target.displayID.isEmpty else { return }
+        releaseAllInput()
+        onPictureChange()
+        connect(device, initialDisplay: target, window: window)
     }
 
     func setTouchMode(_ mode: TouchMode) { setDefaultTouchMode(mode) }
@@ -701,7 +794,7 @@ final class AppModel: ObservableObject {
     }
 
     func setRelayOnly(_ on: Bool) {
-        guard on != relayOnly else { return }
+        guard !monitorSwitch.isPending, on != relayOnly else { return }
         relayOnly = on
         defaults.set(on, forKey: "relay_only")
         if sessionIsAlive { io.async { self.bridge.setRelayOnly(on) } }
@@ -820,7 +913,7 @@ final class AppModel: ObservableObject {
     }
 
     func createVirtualDisplay(followController: Bool, custom: VirtualDisplaySpec?) {
-        guard canOpenVirtualDisplay, createVirtualDisplayOpen, vdriverStatus == .installed,
+        guard !monitorSwitch.isPending, canOpenVirtualDisplay, createVirtualDisplayOpen, vdriverStatus == .installed,
               let spec = followController ? controllerSpec : custom, spec.isValid,
               let id = activeDevice?.id else { return }
         let specToSend = spec.evenDimensions
@@ -837,7 +930,7 @@ final class AppModel: ObservableObject {
     }
 
     func closeVirtualDisplay(_ monitor: MonitorInfo) {
-        guard phase == .connected, monitor.isVirtual, !monitor.displayID.isEmpty else { return }
+        guard !monitorSwitch.isPending, phase == .connected, monitor.isVirtual, !monitor.displayID.isEmpty else { return }
         vdisplayError = nil
         io.async { self.bridge.closeVirtualDisplay(monitor.displayID) }
     }
@@ -927,7 +1020,7 @@ final class AppModel: ObservableObject {
     // computer in the order they were made: a modifier release cannot land after the next click.
 
     /// Keyboard and pointer actions can only target a decoded frame for a live display.
-    var canSendSessionInput: Bool { layer == .fullscreen && phase == .connected && !monitorSwitch.isPending && hasFirstFrame && hintCode == 0 && !(hasReportedMonitors && monitors.isEmpty) }
+    var canSendSessionInput: Bool { layer == .fullscreen && phase == .connected && !previewNeedsFreshCapture && !monitorSwitch.isPending && hasFirstFrame && hintCode == 0 && !(hasReportedMonitors && monitors.isEmpty) }
 
     func tapKey(_ scan: Int) {
         guard canSendSessionInput else { return }
@@ -1035,13 +1128,20 @@ final class AppModel: ObservableObject {
         }
         let previous = phase
         let redialing = p == .connecting && (previous == .connected || previous == .paused || hasNoDisplay)
+        if redialing && monitorSwitch.isPending {
+            if monitorSwitch.step == .waitingForFocus {
+                recoverPreviewAfterFocusFailure("The connection changed before the window could be focused.")
+            } else {
+                failMonitorSwitch("The connection changed before the selected display was ready. Reconnect to try again.")
+                return
+            }
+        }
         if previous == .connected && p != .connected {
             if !redialing { releaseAllInput() }
             if p == .paused || redialing { volumeCommands.flushAll() }
             hostCursor.update(nil)
         }
         if redialing {
-            resetMonitorSwitch()
             // A redial opens a new control stream. Wait for its picture (or a fresh headless hint).
             awaitNewPicture()
             hintCode = 0
@@ -1049,7 +1149,17 @@ final class AppModel: ObservableObject {
             if createVirtualDisplayOpen { dismissCreateVirtualDisplay() }
             autoDisplayPromptHandled = false
         }
-        if previous == .paused && p == .connected { awaitNewPicture() }
+        if p == .connected && previous == .paused && (!monitorSwitch.isPending || monitorSwitch.awaitsFreshPicture) {
+            awaitNewPicture()
+        }
+        if monitorSwitch.isPending && monitorSwitch.step != .waitingForFocus && p != previous {
+            if p == .waitingConsent {
+                // v0.5.7 allows 30 seconds to accept, plus a short cleanup interval.
+                armMonitorSwitchTimeout(seconds: 36)
+            } else if p == .connected && !monitorSwitch.awaitsFreshPicture {
+                armMonitorSwitchTimeout(seconds: 15)
+            }
+        }
         phase = p
         if !(previous == .disconnected && p == .disconnected && message.isEmpty) {
             sessionMessage = Self.forThisDevice(message)
@@ -1091,8 +1201,10 @@ final class AppModel: ObservableObject {
     }
 
     func onStreamInfo(width: Int, height: Int, encoder: String, fps: Int, maxKbps: Int) {
-        guard sessionIsAlive, !monitorSwitch.isPending else { return }
-        if !hasFirstFrame && hintCode == 0 { bridge.video.noteStreamInfo() }
+        guard sessionIsAlive else { return }
+        if !hasFirstFrame && hintCode == 0 && (!monitorSwitch.isPending || monitorSwitch.awaitsFreshPicture) {
+            bridge.video.noteStreamInfo()
+        }
         self.encoder = encoder
         // Once video is live the decoder reports the real picture size; before that, use this.
         if !hasFirstFrame, width > 0, height > 0 {
@@ -1103,24 +1215,50 @@ final class AppModel: ObservableObject {
     func onMonitors(_ json: String, current: Int) {
         guard sessionIsAlive, let list = try? JSONDecoder().decode([MonitorInfo].self, from: Data(json.utf8)) else { return }
         let previous = monitors.first { $0.index == currentMonitor }
-        let selected = list.first(where: { $0.index == current })
-        let hadMonitors = !monitors.isEmpty
-        let confirmed = monitorSwitch.confirm(selected)
+        let selected = list.first { $0.index == current }
         let captureChanged = hasReportedMonitors && (selected?.id != previous?.id || selected?.width != previous?.width || selected?.height != previous?.height || selected?.rotation != previous?.rotation || selected?.x != previous?.x || selected?.y != previous?.y)
+        let hadMonitors = !monitors.isEmpty
         hasReportedMonitors = true
-        if confirmed { resetMonitorSwitch() }
-        if selected == nil {
-            if hadMonitors || hasFirstFrame { awaitNewPicture() }
-        } else if !monitorSwitch.isPending && (confirmed || captureChanged) {
-            awaitNewPicture()
-        }
         if monitors != list { monitors = list }
         let nextIndex = selected?.index ?? 0
         if currentMonitor != nextIndex { currentMonitor = nextIndex }
+
+        switch monitorSwitch.step {
+        case .waitingForFocus:
+            guard let selected, monitorSwitch.canReconnectAfterFocus(selected) else { return }
+            reconnectForDisplay(selected, window: activeWindow)
+        case .waitingForDisplay, .waitingForPicture:
+            guard monitorSwitch.matches(selected) else {
+                failMonitorSwitch("The host did not select the requested display.")
+                return
+            }
+            if monitorSwitch.confirmFreshDisplay(selected) {
+                armMonitorSwitchTimeout(seconds: 15)
+                // Video may arrive before Monitors. Begin accepting it now and ask for a
+                // keyframe even if Info already arrived or the first keyframe was dropped.
+                bridge.video.reset(sessionToken: sessionGeneration, replaceRenderer: true)
+                bridge.video.noteStreamInfo()
+            } else if captureChanged {
+                awaitNewPicture()
+            }
+        case nil:
+            if captureChanged || (selected == nil && (hadMonitors || hasFirstFrame)) {
+                awaitNewPicture()
+            }
+        }
     }
 
     func onWindows(_ json: String) {
         guard sessionIsAlive, let list = try? JSONDecoder().decode([RunningWindowItem].self, from: Data(json.utf8)) else { return }
+        if monitorSwitch.step == .waitingForFocus, let hwnd = activeWindow?.hwnd,
+           let window = list.first(where: { $0.hwnd == hwnd }),
+           let target = monitors.first(where: { $0.index == window.monitor }), !target.displayID.isEmpty {
+            // A window-list update does not acknowledge the raise. Recover the preview
+            // and let the user select the window again at its new location.
+            if !monitorSwitch.matches(target) {
+                recoverPreviewAfterFocusFailure("The selected window moved to another display. Select it again to preview it there.")
+            }
+        }
         streamWindowList = list
         if layer == .hub {
             let ordered = WindowCardOrder.reconcile(shown: hubWindows, incoming: list)
@@ -1131,10 +1269,15 @@ final class AppModel: ObservableObject {
             windowThumbs = windowThumbs.filter { live.contains($0.key) }
         }
         if let cur = activeWindow {
-            let fresh = list.first { $0.hwnd == cur.hwnd }
-            if fresh != cur { activeWindow = fresh }
-            if fresh == nil && layer == .fullscreen {
-                io.async { self.bridge.focusWindow(0); self.bridge.setWatchWindows(WindowWatchMode.off.rawValue) }
+            if let current = list.first(where: { $0.hwnd == cur.hwnd }) {
+                if current != cur { activeWindow = current }
+            } else {
+                activeWindow = nil
+                if monitorSwitch.step == .waitingForFocus {
+                    recoverPreviewAfterFocusFailure("The selected window was closed.")
+                } else if layer == .fullscreen {
+                    io.async { self.bridge.focusWindow(0); self.bridge.setWatchWindows(WindowWatchMode.off.rawValue) }
+                }
             }
         }
     }
@@ -1187,11 +1330,21 @@ final class AppModel: ObservableObject {
 
     func onHint(code: Int, message: String) {
         guard sessionIsAlive else { return }
-        if hintCode == 0 && code != 0 && canSendSessionInput {
+        let lostDisplay = hintCode != code && (code == Self.noDisplayHintCode || hintCode == Self.noDisplayHintCode)
+        let switchCanResume = hintCode != 0 && code == 0 && monitorSwitch.awaitsFreshPicture
+        if hintCode == 0 && code != 0 && canSendSessionInput && !lostDisplay {
             releaseAllInput()
             onPictureChange()
         }
-        if hintCode != code && (code == Self.noDisplayHintCode || hintCode == Self.noDisplayHintCode) { awaitNewPicture() }
+        if code == Self.noDisplayHintCode && monitorSwitch.isPending {
+            if monitorSwitch.step == .waitingForFocus {
+                recoverPreviewAfterFocusFailure("The selected display is no longer available.")
+            } else {
+                failMonitorSwitch("The selected display is no longer available.")
+                return
+            }
+        }
+        if lostDisplay || switchCanResume { awaitNewPicture() }
         hintCode = code
         hintMessage = Self.forThisDevice(message)
         if code != Self.noDisplayHintCode {

@@ -119,10 +119,15 @@ struct ConnectingOverlay: View {
                 .buttonStyle(.bordered)
                 .tint(.primary)
         case .paused, .connected:
-            // The session is still up: leave it running and go back to the preview.
-            Button("返回桌面预览", action: returnToHub)
-                .buttonStyle(.bordered)
-                .tint(.primary)
+            if model.canCancelDisplaySwitch {
+                Button("Cancel display switch", action: disconnect)
+                    .buttonStyle(.bordered)
+                    .tint(.primary)
+            } else {
+                Button("返回桌面预览", action: returnToHub)
+                    .buttonStyle(.bordered)
+                    .tint(.primary)
+            }
         case .idle:
             EmptyView()
         }
