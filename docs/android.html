@@ -645,6 +645,23 @@ html[data-theme="glass-light"] .dock .t.all .ap { background: linear-gradient(16
 .mseg .thumb { top: 2px; height: calc(100% - 4px); border-radius: 8px; background: rgba(255,255,255,.22); }
 .mlab { font-size: 11.5px; opacity: .6; margin: 2px 2px 5px; }
 .menu .addv { height: 24px; padding: 0 9px; font-size: 11.5px; border-radius: 99px; background: rgba(255,255,255,.14); color: #fff; display: inline-flex; align-items: center; gap: 3px; cursor: pointer; font-weight: 600; }
+.pv-card { margin-bottom: 10px; border-radius: 12px; background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.12); overflow: hidden; }
+.pv-card.on { background: rgba(52,199,89,.16); border-color: rgba(52,199,89,.45); }
+.pv-card.locked { opacity: .82; }
+.pv-top { display: flex; align-items: center; gap: 8px; padding: 9px 10px; }
+.pv-meta { flex: 1; min-width: 0; }
+.pv-t { font-size: 13px; font-weight: 650; color: #fff; line-height: 1.3; }
+.pv-card.on .pv-t { color: #4ade80; }
+.pv-sub { font-size: 11px; color: rgba(255,255,255,.62); margin-top: 2px; line-height: 1.35; }
+.pv-btn { height: 26px; padding: 0 11px; border-radius: 99px; font-size: 11.5px; font-weight: 650; color: #fff; background: #0a84ff; cursor: pointer; flex: none; display: inline-flex; align-items: center; }
+.pv-card.on .pv-btn { background: rgba(255,69,58,.24); color: #ff6961; box-shadow: inset 0 0 0 1px rgba(255,69,58,.45); }
+.pv-btn.dis { opacity: .4; cursor: default; pointer-events: none; }
+.pv-auto { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 10px; border-top: 1px solid rgba(255,255,255,.1); cursor: pointer; font-size: 12px; color: rgba(255,255,255,.84); }
+.pv-auto .sw { width: 38px; height: 22px; flex: none; }
+.pv-auto .sw::after { width: 18px; height: 18px; }
+.pv-auto .sw.on::after { left: 18px; }
+.hud-priv { display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 99px; background: rgba(52,199,89,.24); color: #4ade80; font-weight: 600; }
+.hud-priv.solo { margin-left: 0; }
 
 /* 声音区（同真机 Models.kt / DesignSystem.kt） */
 .menu .sec-aud .asum { flex: 1; min-width: 0; margin-left: 8px; text-align: right; font-size: 11.5px; font-weight: 400; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -1942,6 +1959,10 @@ const I18N_A = {
     qAuto: '自动', qNative: '原生', qStd: '标准', qLossless: '无损', qStereo: '立体声', qMono: '单声道',
     audNone: '未传回本机', audHostMuted: '对方已静音', audLosslessPcm: '无损 PCM',
     noDispLabel: '无显示器', desktopLabel: '桌面', dispSection: '显示器', noAvailDisp: '当前没有可用显示器',
+    pvTitle: '隐私屏', pvActive: '隐私屏已开启', pvOffDesc: '开启后，对方屏幕不再显示桌面', pvOnDesc: '断开 12 秒未重连，将锁定对方电脑',
+    pvNoPerm: '仅免确认设备（我的设备）可用', pvTurnOn: '开启', pvTurnOff: '关闭', pvAutoLabel: '连接此电脑时自动开启',
+    pvToastOn: '隐私屏已开启（对方物理屏已熄灭）', pvToastOff: '隐私屏已关闭（对方屏幕已恢复）',
+    pvToastAutoOn: '已按偏好自动开启隐私屏', pvToastNeedDriver: '请先在对方电脑安装虚拟屏驱动', pvToastNoPerm: '仅免确认设备可用隐私屏',
     qualSection: '画质', resLab: '分辨率', fpsLab: '帧率', brLab: '码率上限',
     relayOnly: '只走中转', curMode: r => `当前：${r ? '中转' : '直连'}`, hudLab: '显示帧率与延迟',
     audSection: '声音', audBack: '传回本机', audSpkr: '对方扬声器', aqLab: '音质', chLab: '声道',
@@ -2047,6 +2068,10 @@ const I18N_A = {
     qAuto: 'Auto', qNative: 'Native', qStd: 'Standard', qLossless: 'Lossless', qStereo: 'Stereo', qMono: 'Mono',
     audNone: 'Muted locally', audHostMuted: 'Host muted', audLosslessPcm: 'Lossless PCM',
     noDispLabel: 'No Display', desktopLabel: 'Desktop', dispSection: 'Display', noAvailDisp: 'No display available',
+    pvTitle: 'Privacy screen', pvActive: 'Privacy screen on', pvOffDesc: 'Hides the desktop on the remote screen', pvOnDesc: 'Locks PC after 12 s without reconnecting',
+    pvNoPerm: 'Available only for auto-accept devices', pvTurnOn: 'Turn on', pvTurnOff: 'Turn off', pvAutoLabel: 'Auto-enable on connect',
+    pvToastOn: 'Privacy screen on (remote displays hidden)', pvToastOff: 'Privacy screen off (remote displays restored)',
+    pvToastAutoOn: 'Privacy screen auto-enabled', pvToastNeedDriver: 'Install the virtual display driver first', pvToastNoPerm: 'Auto-accept permission required',
     qualSection: 'Quality', resLab: 'Resolution', fpsLab: 'Frame Rate', brLab: 'Bitrate',
     relayOnly: 'Relay Only', curMode: r => `Active: ${r ? 'Relay' : 'Direct'}`, hudLab: 'Stats Overlay',
     audSection: 'Audio', audBack: 'Device Audio', audSpkr: 'Host Volume', aqLab: 'Quality', chLab: 'Channels',
@@ -2527,7 +2552,7 @@ function fullHtml(anim) {
         <div id="curwrap" style="position:absolute;left:${f.cx}px;top:${f.cy}px;transform:scale(${(1 / ff.s).toFixed(3)});transform-origin:0 0;z-index:50">${CURSOR.replace('class="cursor"', 'class="cursor" style="position:static"')}</div>
       </div>
     </div>
-    ${f.hud ? `<div class="hud" id="hud">60 fps · 8 ms</div>` : ''}
+    ${f.hud || c.privacy ? `<div class="hud" id="hud">${f.hud ? '60 fps · 8 ms' : ''}${c.privacy ? `<span class="hud-priv ${f.hud ? '' : 'solo'}">${t('pvTitle')}</span>` : ''}</div>` : ''}
     <div class="cap glass dk ${f.idle ? 'idle' : ''}" data-k="cap" id="cap">
       <div class="b lp ic" title="${esc(t('back'))}" onclick="goHub()">${ic('back')}</div><span class="dv"></span>
       <div class="b wide lp" onclick="toggleMode()">${f.mode === 'pad' ? ic('mouse') + t('trackpad') : ic('touch') + t('directTouch')}</div>
@@ -2560,7 +2585,17 @@ function menuHtml() {
   const vol = (k, lbl) => { const on = audOn(k), v = audShown(k); return `<div class="aud"><div class="mlab">${lbl}</div><div class="vol" data-aud="${k}"><span class="spk lp ${on ? '' : 'off'}" onclick="audToggle('${k}')">${ic(on ? 'spk' : 'spkOff')}</span><input type="range" min="0" max="100" value="${v}" style="--p:${v}" oninput="audVol('${k}',+this.value)"><span class="pct">${v}%</span></div></div>`; };
   return `<div class="menu glass dk" data-k="menu">
     <div class="hd"><span class="dot g"></span><div><b>${top ? appName(top.app) : esc(devName(c.dev))} · ${m ? esc(monTitle(m)) : t('noDispLabel')}</b><small>${top ? esc(winTitle(top)) : t('desktopLabel')}</small><div class="spec">${m ? `${m.w}×${m.h}` : '—'} · 60 fps · 8 ms · ${c.dev.path === 'direct' ? t('direct') : t('relay')}</div></div></div>
-    <div class="sec"><div class="h">${t('dispSection')}<span class="addv" onclick="openVd()">${ic('plus').replace('class="i ', 'style="width:12px;height:12px" class="i ')}${t('newVd')}</span></div>
+    <div class="sec">${(() => {
+      const allowed = !!c.dev.remembered, on = !!c.privacy;
+      const sub = !allowed ? t('pvNoPerm') : on ? t('pvOnDesc') : t('pvOffDesc');
+      return `<div class="pv-card ${on ? 'on' : ''} ${allowed ? '' : 'locked'}">
+        <div class="pv-top">
+          <div class="pv-meta"><div class="pv-t">${t(on ? 'pvActive' : 'pvTitle')}</div><div class="pv-sub">${sub}</div></div>
+          <div class="pv-btn lp ${allowed ? '' : 'dis'}" onclick="togglePrivacy()">${t(on ? 'pvTurnOff' : 'pvTurnOn')}</div>
+        </div>
+        ${allowed ? `<div class="pv-auto" onclick="toggleAutoPrivacy()"><span>${t('pvAutoLabel')}</span><div class="sw ${c.dev.autoPrivacy ? 'on' : ''}"></div></div>` : ''}
+      </div>`;
+    })()}<div class="h">${t('dispSection')}<span class="addv" onclick="openVd()">${ic('plus').replace('class="i ', 'style="width:12px;height:12px" class="i ')}${t('newVd')}</span></div>
       ${c.mons.length ? c.mons.map((x, i) => `<div class="mrow ${i === c.cur ? 'on' : ''}" onclick="pickMon(${i})"><span class="dot ${i === c.cur ? 'g' : ''}"></span><span class="nm">${esc(monTitle(x))}${monTag(x) ? `<span class="tag" style="font-size:10px;padding:1px 6px;border-radius:99px;background:rgba(255,255,255,.14);color:#ddd">${esc(monTag(x))}</span>` : ''}</span><span class="sp">${x.w}×${x.h} · ${x.hz}Hz</span>${x.virt ? `<span class="cx" onclick="event.stopPropagation();closeMon(${i})">${ic('x')}</span>` : ''}</div>`).join('') : `<div class="mlab">${t('noAvailDisp')}</div>`}</div>
     <div class="sec"><div class="h">${t('qualSection')}</div>
       <div class="mlab">${t('resLab')}</div>${mseg('res')}<div class="mlab">${t('fpsLab')}</div>${mseg('fps')}<div class="mlab">${t('brLab')}</div>${mseg('br')}
@@ -2929,7 +2964,19 @@ function makeConn(d) {
   const mons = d.mons === 3 ? [M1(), M2(), M3()] : d.mons === 2 ? [M1(), M2()] : d.mons === 1 ? [M1()] : [];
   let wins = d.mons ? WINS0().map(w => ({ ...w, mon: Math.min(w.mon, mons.length - 1) })) : [];
   if (d.mons === 1) wins = wins.filter(w => w.kind !== 'ntp' && w.kind !== 'ggl' && w.id !== 'w9');
-  return { dev: d, phase: 'connecting', mons, cur: 0, wins, z: wins.map(w => w.id), sel: null, pin: null, t0: Date.now(), tok: Math.random() };
+  return { dev: d, phase: 'connecting', mons, cur: 0, wins, z: wins.map(w => w.id), sel: null, pin: null, t0: Date.now(), tok: Math.random(), privacy: false };
+}
+function togglePrivacy() {
+  if (!C) return;
+  if (!C.dev.remembered) return toast(t('pvToastNoPerm'));
+  if (!C.privacy && C.dev.driver !== 'ok') return toast(t('pvToastNeedDriver'));
+  C.privacy = !C.privacy;
+  toast(t(C.privacy ? 'pvToastOn' : 'pvToastOff'));
+}
+function toggleAutoPrivacy() {
+  if (!C || !C.dev.remembered) return;
+  C.dev.autoPrivacy = !C.dev.autoPrivacy;
+  render();
 }
 function connect(id) {
   const d = dev(id);
@@ -2945,7 +2992,19 @@ function runConnect() {
     if (!d.remembered) { C.phase = 'consent'; render(); later(2000, () => alive() && load()); }
     else load();
   });
-  function load() { C.phase = 'loading'; render(); later(750, () => { if (!alive()) return; C.phase = 'ok'; C.t0 = Date.now(); A.sweepKey = Date.now(); render(); }); }
+  function load() {
+    C.phase = 'loading'; render();
+    later(750, () => {
+      if (!alive()) return;
+      C.phase = 'ok'; C.t0 = Date.now(); A.sweepKey = Date.now();
+      if (d.remembered && d.autoPrivacy && d.driver === 'ok' && C.mons.length) {
+        C.privacy = true;
+        toast(t('pvToastAutoOn'));
+      } else {
+        render();
+      }
+    });
+  }
 }
 function reconnect() { C.phase = 'connecting'; C.tok = Math.random(); render(); runConnect(); }
 function disconnect() { C = null; A.prompt = null; A.vd = null; go('devices', true); }

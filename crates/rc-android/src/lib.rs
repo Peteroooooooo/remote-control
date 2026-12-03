@@ -298,14 +298,18 @@ impl Callback for JniCallback {
         });
     }
 
-    fn on_privacy_screen_state(&self, _token: u64, on: bool, error: &str) {
+    fn on_privacy_screen_state(&self, _token: u64, on: bool, error: &str, allowed: bool) {
         self.with_env(|env, obj| {
             if let Ok(err) = env.new_string(error) {
                 let _ = env.call_method(
                     obj,
                     "onPrivacyScreenState",
-                    "(ZLjava/lang/String;)V",
-                    &[JValue::Bool(if on { 1 } else { 0 }), JValue::Object(&err)],
+                    "(ZLjava/lang/String;Z)V",
+                    &[
+                        JValue::Bool(if on { 1 } else { 0 }),
+                        JValue::Object(&err),
+                        JValue::Bool(if allowed { 1 } else { 0 }),
+                    ],
                 );
             }
         });
@@ -950,6 +954,19 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetPrivac
 ) {
     if let Some(eng) = get_engine() {
         eng.set_privacy_screen(on != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetAutoPrivacy(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    id_hex: JString<'_>,
+    on: jboolean,
+) {
+    let id = jstr(&mut env, id_hex);
+    if let Some(eng) = get_engine() {
+        eng.set_auto_privacy(&id, on != 0);
     }
 }
 

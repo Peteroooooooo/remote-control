@@ -1120,6 +1120,7 @@ impl Engine {
                     },
                     last_display_id: pref.last_display_id,
                     read_only: false,
+                    auto_privacy: pref.auto_privacy,
                 }
             }),
             on_active_display_id: Arc::new(move |disp_id| {
@@ -1705,6 +1706,25 @@ impl Engine {
     pub fn set_privacy_screen(&self, on: bool) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
             s.send(Msg::SetPrivacyScreen { on });
+        }
+    }
+
+    pub fn set_auto_privacy(&self, id_hex: &str, on: bool) {
+        let Ok(target) = id_hex.trim().parse::<EndpointId>() else {
+            return;
+        };
+        let target_str = target.to_string();
+        let pref = self
+            .inner
+            .store
+            .lock()
+            .unwrap()
+            .save_vdisplay_pref(&target_str, |p| {
+                p.auto_privacy = on;
+            });
+        let token = self.inner.session.lock().unwrap().as_ref().map(|s| s.token).unwrap_or(0);
+        if let Ok(json) = serde_json::to_string(&pref) {
+            self.inner.cb.on_vdisplay_pref(token, &json);
         }
     }
 

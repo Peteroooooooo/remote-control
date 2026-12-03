@@ -263,6 +263,7 @@ data class VdisplayPref(
     val customW: Int = 1920,
     val customH: Int = 1080,
     val customHz: Int = 60,
+    val autoPrivacy: Boolean = false,
 )
 
 data class PhoneDisplaySpec(
@@ -346,6 +347,7 @@ data class RcUiState(
     val vdriverError: String = "",
     val vdisplayError: String? = null,
     val privacyScreen: Boolean = false,
+    val privacyAllowed: Boolean = true,
     val pendingPrivacy: Boolean? = null,
     val vdisplayPref: VdisplayPref = VdisplayPref(),
     val phoneSpec: PhoneDisplaySpec = PhoneDisplaySpec(),
@@ -388,6 +390,7 @@ data class RcUiState(
         vdriverError = "",
         vdisplayError = null,
         privacyScreen = false,
+        privacyAllowed = true,
         pendingPrivacy = null,
         vdisplayPref = VdisplayPref(),
         createDisplayOpen = false,

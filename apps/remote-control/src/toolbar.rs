@@ -425,6 +425,7 @@ enum MonAction {
     OpenNoDisplayCreate,
     CancelNoDisplayCreate,
     TogglePrivacy,
+    ToggleAutoPrivacy,
     MoreSendSas,
     MoreTerminal,
 }
@@ -487,6 +488,8 @@ struct Look {
     vdriver_error: String,
     vdisplay_error: Option<String>,
     privacy_screen: bool,
+    privacy_allowed: bool,
+    privacy_auto: bool,
     privacy_pending: Option<bool>,
     privacy_error: Option<String>,
     no_display: bool,
@@ -515,6 +518,8 @@ fn look() -> Look {
         vdriver_error,
         vdisplay_error: window::vdisplay_error(),
         privacy_screen: window::privacy_screen(),
+        privacy_allowed: window::privacy_allowed(),
+        privacy_auto: quality::auto_privacy(),
         privacy_pending: window::pending_privacy(),
         privacy_error: window::privacy_error(),
         no_display: window::no_display(),
@@ -2539,7 +2544,9 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &P
     // List view
     // Privacy screen toggle section at top of Displays menu.
     if look.input {
-        let pv_h = px(44);
+        let pv_top_h = px(44);
+        let pv_auto_h = if look.privacy_allowed { px(30) } else { 0 };
+        let pv_h = pv_top_h + pv_auto_h;
         let btn_txt = match look.privacy_pending {
             Some(true) => tr("正在开启…", "Turning on…"),
             Some(false) => tr("正在关闭…", "Turning off…"),
@@ -2549,7 +2556,7 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &P
         let btn_w = c.text_width(btn_txt, f_xs) + px(22);
         let btn_h = px(24);
         let btn_l = w - pad - px(8) - btn_w;
-        let btn_t = y + (pv_h - btn_h) / 2;
+        let btn_t = y + (pv_top_h - btn_h) / 2;
         elems.push(MonElem::Fill {
             r: rect(pad + px(4), y, w - pad - px(4), y + pv_h),
             radius: px(8),
@@ -2559,11 +2566,13 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &P
         elems.push(MonElem::Text {
             r: rect(pad + px(12), y + px(5), btn_l - px(8), y + px(23)),
             text: if look.privacy_screen { tr("隐私屏已开启", "Privacy screen on") } else { tr("隐私屏", "Privacy screen") }.into(),
-            color: if look.privacy_screen { pal.green_fg } else { pal.text },
+            color: if look.privacy_screen { pal.green_fg } else if look.privacy_allowed { pal.text } else { pal.text2 },
             center: false,
             font: MonFont::Bold,
         });
-        let pv_sub = if look.privacy_screen {
+        let pv_sub = if !look.privacy_allowed {
+            tr("仅免确认设备（我的设备）可用", "Only auto-accept devices (My devices)")
+        } else if look.privacy_screen {
             tr("断开 12 秒未重连，将锁定对方电脑", "Locks PC after 12 s without reconnecting")
         } else {
             tr("开启后，对方屏幕不再显示桌面", "Hides the desktop on the remote screen")
@@ -2582,9 +2591,50 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &P
             action: MonAction::TogglePrivacy,
             style: if look.privacy_screen { BtnStyle::Danger } else { BtnStyle::Primary },
             active: false,
-            disabled: look.privacy_pending.is_some(),
+            disabled: !look.privacy_allowed || look.privacy_pending.is_some(),
             font: MonFont::Tiny,
         });
+        if look.privacy_allowed {
+            let ay = y + pv_top_h;
+            elems.push(MonElem::Line { l: pad + px(12), r: w - pad - px(12), y: ay });
+            elems.push(MonElem::Button {
+                r: rect(pad + px(4), ay, w - pad - px(4), y + pv_h),
+                radius: px(6),
+                text: String::new(),
+                action: MonAction::ToggleAutoPrivacy,
+                style: BtnStyle::Row,
+                active: false,
+                disabled: false,
+                font: MonFont::Tiny,
+            });
+            let sw_w = px(28);
+            let sw_h = px(16);
+            let sw_r = w - pad - px(12);
+            let sw_l = sw_r - sw_w;
+            let sw_t = ay + (pv_auto_h - sw_h) / 2;
+            elems.push(MonElem::Text {
+                r: rect(pad + px(12), ay + px(6), sw_l - px(8), y + pv_h - px(6)),
+                text: tr("连接此电脑时自动开启", "Auto-enable on connect").into(),
+                color: pal.text2,
+                center: false,
+                font: MonFont::Tiny,
+            });
+            elems.push(MonElem::Fill {
+                r: rect(sw_l, sw_t, sw_r, sw_t + sw_h),
+                radius: sw_h / 2,
+                fill: Some(if look.privacy_auto { pal.primary } else { pal.slider_track }),
+                outline: None,
+            });
+            let knob_d = px(12);
+            let knob_x = if look.privacy_auto { sw_r - px(2) - knob_d } else { sw_l + px(2) };
+            let knob_y = sw_t + px(2);
+            elems.push(MonElem::Fill {
+                r: rect(knob_x, knob_y, knob_x + knob_d, knob_y + knob_d),
+                radius: knob_d / 2,
+                fill: Some(pal.slider_knob),
+                outline: None,
+            });
+        }
         y += pv_h + px(6);
         elems.push(MonElem::Line { l: pad + px(6), r: w - pad - px(6), y });
         y += px(4);
@@ -3429,6 +3479,9 @@ fn run_mon_action(st: &mut State, action: MonAction) {
             window::clear_privacy_error();
         }
         MonAction::TogglePrivacy => {
+            if !window::privacy_allowed() {
+                return;
+            }
             if !window::privacy_screen() && window::vdriver_status().0 != VDRIVER_INSTALLED {
                 st.mon_view = MonView::Create;
                 st.mon_hover = None;
@@ -3437,6 +3490,12 @@ fn run_mon_action(st: &mut State, action: MonAction) {
                 window::clear_vdisplay_error();
                 window::request_privacy_screen(!window::privacy_screen());
             }
+        }
+        MonAction::ToggleAutoPrivacy => {
+            if !window::privacy_allowed() {
+                return;
+            }
+            quality::toggle_auto_privacy();
         }
         MonAction::OpenNoDisplayCreate => {
             st.no_disp_create_open = true;
@@ -4829,6 +4888,8 @@ mod tests {
             vdriver_error: String::new(),
             vdisplay_error: None,
             privacy_screen: false,
+            privacy_allowed: true,
+            privacy_auto: false,
             privacy_pending: None,
             privacy_error: None,
             no_display: false,
@@ -4884,11 +4945,20 @@ mod tests {
         let idx = mon_hit_at(&st, lp).expect("privacy hit");
         assert_eq!(st.mon_hits[idx].0, MonAction::TogglePrivacy);
 
-        // Active state also keeps toggle hit-testable.
+        // Active state also keeps toggle hit-testable, plus auto-enable row is present when allowed.
         look.privacy_screen = true;
         let layout_on = monitor_menu_layout(&px, &st, &look, &PAL_DARK);
         let hits_on = paint_hits(&layout_on, &st);
         assert!(hits_on.iter().any(|(a, _)| matches!(a, MonAction::TogglePrivacy)));
+        assert!(hits_on.iter().any(|(a, _)| matches!(a, MonAction::ToggleAutoPrivacy)));
+
+        // Disallowed state disables toggle and hides auto-enable row.
+        look.privacy_allowed = false;
+        look.privacy_screen = false;
+        let layout_denied = monitor_menu_layout(&px, &st, &look, &PAL_DARK);
+        let hits_denied = paint_hits(&layout_denied, &st);
+        assert!(!hits_denied.iter().any(|(a, _)| matches!(a, MonAction::TogglePrivacy)));
+        assert!(!hits_denied.iter().any(|(a, _)| matches!(a, MonAction::ToggleAutoPrivacy)));
     }
 
     #[test]

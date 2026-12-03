@@ -327,6 +327,8 @@ pub struct VdisplayHello {
     pub saved_spec: VdisplaySpec,
     pub last_display_id: String,
     pub read_only: bool,
+    /// Controller prefers entering privacy screen automatically on connect (honored only for auto-accept peers).
+    pub auto_privacy: bool,
 }
 
 impl VdisplayHello {
@@ -335,15 +337,25 @@ impl VdisplayHello {
         w.u8(self.auto_mode);
         self.saved_spec.write(w);
         w.str(&self.last_display_id).u8(self.read_only as u8);
+        if self.auto_privacy {
+            w.u8(1);
+        }
     }
 
     fn read(r: &mut R) -> Result<Self> {
+        let auto_spec = VdisplaySpec::read(r)?;
+        let auto_mode = r.u8()?;
+        let saved_spec = VdisplaySpec::read(r)?;
+        let last_display_id = r.str()?;
+        let read_only = r.u8()? != 0;
+        let auto_privacy = !r.0.is_empty() && r.u8()? != 0;
         Ok(Self {
-            auto_spec: VdisplaySpec::read(r)?,
-            auto_mode: r.u8()?,
-            saved_spec: VdisplaySpec::read(r)?,
-            last_display_id: r.str()?,
-            read_only: r.u8()? != 0,
+            auto_spec,
+            auto_mode,
+            saved_spec,
+            last_display_id,
+            read_only,
+            auto_privacy,
         })
     }
 }
@@ -501,8 +513,8 @@ pub enum Msg {
     MoveWindowToMonitor { hwnd: u64, monitor: u8 },
     /// Viewer -> host: turn privacy screen on or off (exclusive virtual display + physical displays off).
     SetPrivacyScreen { on: bool },
-    /// Host -> viewer: current privacy screen active state and optional error message if toggle failed.
-    PrivacyScreenState { on: bool, error: String },
+    /// Host -> viewer: current privacy screen active state, optional error message, and whether this peer is allowed to toggle it.
+    PrivacyScreenState { on: bool, error: String, allowed: bool },
 }
 
 /// `Msg::Throttle` value: the viewer is in the background (a phone app left
@@ -906,8 +918,8 @@ impl Msg {
             Msg::SetPrivacyScreen { on } => {
                 w.u8(*on as u8);
             }
-            Msg::PrivacyScreenState { on, error } => {
-                w.u8(*on as u8).long_str(error);
+            Msg::PrivacyScreenState { on, error, allowed } => {
+                w.u8(*on as u8).long_str(error).u8(*allowed as u8);
             }
         }
         let len = (w.0.len() - 4) as u32;
@@ -1065,7 +1077,12 @@ impl Msg {
             83 => Msg::HostAudioState { volume: r.u8()?.min(100), muted: r.u8()? != 0 },
             84 => Msg::MoveWindowToMonitor { hwnd: r.u64()?, monitor: r.u8()? },
             85 => Msg::SetPrivacyScreen { on: r.u8()? != 0 },
-            86 => Msg::PrivacyScreenState { on: r.u8()? != 0, error: r.long_str()? },
+            86 => {
+                let on = r.u8()? != 0;
+                let error = r.long_str()?;
+                let allowed = if r.0.is_empty() { true } else { r.u8()? != 0 };
+                Msg::PrivacyScreenState { on, error, allowed }
+            }
             t => bail!("unknown message type {t}"),
         })
     }
@@ -1103,6 +1120,7 @@ mod tests {
                     saved_spec: VdisplaySpec { width: 3440, height: 1440, hz: 100, dpi_percent: 100 },
                     last_display_id: r"\\.\DISPLAY1".into(),
                     read_only: true,
+                    auto_privacy: false,
                 },
             },
             Msg::Quality(Quality { fit_w: 0, fit_h: 0, short: 1080, fps: 30, kbps: 5_000, yuv444: false, auto_fps: false }),
@@ -1161,8 +1179,15 @@ mod tests {
             Msg::VirtualDisplayError { message: "最多 4 块虚拟屏".into() },
             Msg::SetPrivacyScreen { on: true },
             Msg::SetPrivacyScreen { on: false },
-            Msg::PrivacyScreenState { on: true, error: String::new() },
-            Msg::PrivacyScreenState { on: false, error: "需要先安装虚拟屏驱动".into() },
+            Msg::PrivacyScreenState { on: true, error: String::new(), allowed: true },
+            Msg::PrivacyScreenState { on: false, error: "需要先安装虚拟屏驱动".into(), allowed: true },
+            Msg::PrivacyScreenState { on: false, error: String::new(), allowed: false },
+            Msg::Hello {
+                caps: CAN_HEVC,
+                proof: String::new(),
+                quality: Quality::default(),
+                vdisplay: VdisplayHello { auto_privacy: true, ..VdisplayHello::default() },
+            },
             Msg::TextInput { text: "你好世界 👋 hello\nline2".into() },
             Msg::Windows {
                 list: vec![WindowDesc {

@@ -3359,8 +3359,8 @@ async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crate::cc::Floo
             return;
         }
     };
-    let name = match admit(&sh, device, &conn, &mut send, &Msg::Waiting.encode()).await {
-        Ok(n) => n,
+    let Admitted { name, auto_accept } = match admit(&sh, device, &conn, &mut send, &Msg::Waiting.encode()).await {
+        Ok(a) => a,
         Err(code) => {
             log!("refused a session from {} (close code {code})", device.fmt_short());
             conn.close(code.into(), b"refused");
@@ -3380,6 +3380,7 @@ async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crate::cc::Floo
         name.clone(),
         sh.vdisplay.clone(),
         sh.privacy.clone(),
+        auto_accept,
         floor,
     )
     .await;
@@ -3426,8 +3427,8 @@ async fn serve_term(sh: Arc<Shared>, conn: Connection) {
             return conn.close(net::CLOSE_NOT_MET.into(), b"bad proof");
         }
     };
-    let name = match admit(&sh, device, &conn, &mut send, &term::frame(term::WAITING, &[])).await {
-        Ok(n) => n,
+    let Admitted { name, .. } = match admit(&sh, device, &conn, &mut send, &term::frame(term::WAITING, &[])).await {
+        Ok(a) => a,
         Err(code) => {
             log!("refused a terminal request from {} (close code {code})", device.fmt_short());
             return conn.close(code.into(), b"refused");
@@ -3448,11 +3449,17 @@ async fn serve_term(sh: Arc<Shared>, conn: Connection) {
     sh.changed();
 }
 
+struct Admitted {
+    name: String,
+    /// True only when the peer is saved as an auto-accept ("my computer") device.
+    auto_accept: bool,
+}
+
 /// Whether `device` may control this computer now (`target-plan` 2, 6):
 /// "my computer" goes in; otherwise the user is asked (one popup at a time,
 /// not on the lock screen). On success the
 /// session is marked as hosted and its bar shows. Errors are close codes.
-async fn admit(sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &mut iroh::endpoint::SendStream, waiting: &[u8]) -> Result<String, u32> {
+async fn admit(sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &mut iroh::endpoint::SendStream, waiting: &[u8]) -> Result<Admitted, u32> {
     let (kind, name) = {
         let mut st = sh.st.lock().unwrap();
         if device == sh.me {
@@ -3477,12 +3484,12 @@ async fn admit(sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &m
                 );
                 st.hosting = None;
                 start_hosting(sh, &mut st, device, &name);
-                return Ok(name);
+                return Ok(Admitted { name, auto_accept });
             }
             // Already let in: one more window, shell or command.
             Some(_) => {
                 start_hosting(sh, &mut st, device, &name);
-                return Ok(name);
+                return Ok(Admitted { name, auto_accept });
             }
             None => {}
         }
@@ -3491,14 +3498,14 @@ async fn admit(sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &m
             let shown = if hname.is_empty() { name } else { hname };
             start_hosting(sh, &mut st, device, &shown);
             log!("resumed hosting {shown} ({}) after service handoff", device.fmt_short());
-            return Ok(shown);
+            return Ok(Admitted { name: shown, auto_accept });
         }
         if !st.settings.lock_control && !desktop::user_desktop_shown() {
             return Err(net::CLOSE_LOCKED);
         }
         if auto_accept {
             start_hosting(sh, &mut st, device, &name);
-            return Ok(name);
+            return Ok(Admitted { name, auto_accept: true });
         }
         if !desktop::user_desktop_shown() {
             return Err(net::CLOSE_LOCKED);
@@ -3556,8 +3563,9 @@ async fn admit(sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &m
     if st.hosting.as_ref().is_some_and(|h| h.id != device) {
         return Err(net::CLOSE_BUSY);
     }
+    let auto_accept = st.store.get(&device).is_some_and(|d| d.auto_accept);
     start_hosting(sh, &mut st, device, &name);
-    Ok(name)
+    Ok(Admitted { name, auto_accept })
 }
 
 /// Whether an incoming `remember` request (`meet::EVENT_ASK`) should pop up a

@@ -694,7 +694,7 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     fun togglePrivacyScreen() {
         val st = _ui.value
-        if (st.pendingPrivacy != null) return
+        if (!st.privacyAllowed || st.pendingPrivacy != null) return
         if (!st.privacyScreen && st.vdriverStatus != VDRIVER_INSTALLED) {
             openCreateVirtualDisplay(forNoDisplay = false)
             return
@@ -704,6 +704,15 @@ class RcViewModel : ViewModel(), NativeCallback {
         mainHandler.removeCallbacks(privacyTimeout)
         mainHandler.postDelayed(privacyTimeout, 15_000L)
         ioExecutor.execute { RcNative.nativeSetPrivacyScreen(next) }
+    }
+
+    fun toggleAutoPrivacy() {
+        val st = _ui.value
+        if (!st.privacyAllowed) return
+        val devId = st.activeDevice?.id ?: return
+        val next = !st.vdisplayPref.autoPrivacy
+        _ui.update { it.copy(vdisplayPref = it.vdisplayPref.copy(autoPrivacy = next)) }
+        ioExecutor.execute { RcNative.nativeSetAutoPrivacy(devId, next) }
     }
 
     fun selectMonitor(index: Int) {
@@ -1391,9 +1400,9 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    override fun onPrivacyScreenState(on: Boolean, error: String) {
+    override fun onPrivacyScreenState(on: Boolean, error: String, allowed: Boolean) {
         mainHandler.removeCallbacks(privacyTimeout)
-        _ui.update { it.copy(privacyScreen = on, pendingPrivacy = null) }
+        _ui.update { it.copy(privacyScreen = on, privacyAllowed = allowed, pendingPrivacy = null) }
         if (error.isNotEmpty()) {
             mainHandler.post { showToast(error) }
         }
@@ -1408,6 +1417,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             customW = o.optInt("custom_w", 1920),
             customH = o.optInt("custom_h", 1080),
             customHz = o.optInt("custom_hz", 60),
+            autoPrivacy = o.optBoolean("auto_privacy", false),
         )
         _ui.update { st ->
             maybeAutoOpenNoDisplay(st.copy(vdisplayPref = pref))

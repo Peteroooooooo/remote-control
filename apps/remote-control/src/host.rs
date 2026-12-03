@@ -187,6 +187,7 @@ pub async fn session(
     peer_name: String,
     vdisplay: Option<VirtualDisplayManager>,
     privacy: crate::privacy::PrivacyController,
+    allow_privacy: bool,
     floor: crate::cc::Floor,
 ) -> Result<()> {
     for old in replace_session(&mut SESSIONS.lock().unwrap(), &conn) {
@@ -206,6 +207,7 @@ pub async fn session(
         peer_name,
         vdisplay.clone(),
         privacy.clone(),
+        allow_privacy,
         floor,
     )
     .await;
@@ -257,6 +259,7 @@ async fn stream(
     peer_name: String,
     vdisplay: Option<VirtualDisplayManager>,
     privacy: crate::privacy::PrivacyController,
+    allow_privacy: bool,
     floor: crate::cc::Floor,
 ) -> Result<()> {
     let hevc = cfg.hevc && hello.caps & CAN_HEVC != 0;
@@ -265,12 +268,37 @@ async fn stream(
     *sh.quality.lock().unwrap() = hello.quality;
     let vdisp_hello = hello.vdisplay;
     let read_only = vdisp_hello.read_only;
+    let allow_privacy = allow_privacy && !read_only;
 
     crate::monitors::set_vdisplay_manager(&sh.monitors, vdisplay.clone());
     if let Some(vd) = &vdisplay {
         vd.on_peer_connected(&peer_id);
     }
-    let privacy_active = privacy.on_peer_connected(&peer_id);
+    let mut privacy_active = privacy.on_peer_connected(&peer_id);
+    let mut privacy_err = if privacy_active { privacy.lock_error() } else { String::new() };
+    let mut privacy_target_id: Option<String> = None;
+
+    // Auto-enable privacy screen before capture starts if requested by an auto-accept peer.
+    if allow_privacy && vdisp_hello.auto_privacy && !privacy_active {
+        let p = privacy.clone();
+        let cid = peer_id.clone();
+        let pname = peer_name.clone();
+        match tokio::task::spawn_blocking(move || p.enable(&cid, &pname)).await {
+            Ok(Ok(target_id)) => {
+                privacy_active = true;
+                privacy_err.clear();
+                privacy_target_id = Some(target_id);
+            }
+            Ok(Err(e)) => {
+                log!("privacy: auto-enable on connect failed: {e:#}");
+                privacy_err = format!("{e:#}");
+            }
+            Err(e) => {
+                log!("privacy: auto-enable task panicked: {e}");
+                privacy_err = format!("internal error: {e}");
+            }
+        }
+    }
 
     // Plan §3.7 initial monitor selection (rules 1-6) before capture starts.
     let init_driver_state = match &vdisplay {
@@ -293,7 +321,9 @@ async fn stream(
         log!("vdisplay: active Windows RDP session detected; skipping auto virtual display creation");
     }
     let last_id = vdisp_hello.last_display_id.as_str();
-    if !last_id.is_empty()
+    if let Some(target_id) = privacy_target_id {
+        crate::monitors::set_wanted_id(&sh.monitors, Some(target_id), false);
+    } else if !last_id.is_empty()
         && initial_mons.iter().any(|m| m.id == last_id || m.name == last_id)
     {
         // Rule 1: controller's previously viewed display on this host is still present.
@@ -346,9 +376,7 @@ async fn stream(
     // Send initial virtual display driver status right away so the viewer knows whether
     // rule 5 (create popup) or rule 6 (remote install prompt) applies if no display exists.
     let _ = wtx.send(driver_status_msg(init_driver_state));
-    if privacy_active {
-        let _ = wtx.send(Msg::PrivacyScreenState { on: true, error: privacy.lock_error() });
-    }
+    let _ = wtx.send(Msg::PrivacyScreenState { on: privacy_active, error: privacy_err, allowed: allow_privacy });
     let pipe = {
         let (tx, sh, info) = (tx.clone(), sh.clone(), wtx.clone());
         std::thread::Builder::new().name("capture".into()).spawn(move || pipeline::run(cfg, tx, sh, info))?
@@ -422,6 +450,7 @@ async fn stream(
         &privacy,
         &peer_id,
         &peer_name,
+        allow_privacy,
         read_only,
         want_windows,
     )
@@ -684,6 +713,7 @@ async fn control_loop(
     privacy: &crate::privacy::PrivacyController,
     peer_id: &str,
     peer_name: &str,
+    allow_privacy: bool,
     read_only: bool,
     want_windows: bool,
 ) -> Result<()> {
@@ -991,6 +1021,19 @@ async fn control_loop(
                     let _ = wtx.send(Msg::PrivacyScreenState {
                         on: privacy.is_active(),
                         error: crate::i18n::tr("只读连接无法开关隐私屏", "Read-only connection cannot toggle privacy screen").into(),
+                        allowed: false,
+                    });
+                    continue;
+                }
+                if on && !allow_privacy {
+                    let _ = wtx.send(Msg::PrivacyScreenState {
+                        on: privacy.is_active(),
+                        error: crate::i18n::tr(
+                            "仅免确认设备（我的设备）可开启隐私屏",
+                            "Only auto-accept devices (My devices) can enable privacy screen",
+                        )
+                        .into(),
+                        allowed: false,
                     });
                     continue;
                 }
@@ -1003,7 +1046,7 @@ async fn control_loop(
                         Ok(Ok(target_id)) => {
                             sh.target_window.store(0, Ordering::Release);
                             crate::monitors::set_wanted_id(&sh.monitors, Some(target_id), true);
-                            let _ = wtx.send(Msg::PrivacyScreenState { on: true, error: String::new() });
+                            let _ = wtx.send(Msg::PrivacyScreenState { on: true, error: String::new(), allowed: allow_privacy });
                             tokio::time::sleep(Duration::from_millis(150)).await;
                             let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));
                         }
@@ -1011,12 +1054,14 @@ async fn control_loop(
                             let _ = wtx.send(Msg::PrivacyScreenState {
                                 on: privacy.is_active(),
                                 error: format!("{e:#}"),
+                                allowed: allow_privacy,
                             });
                         }
                         Err(e) => {
                             let _ = wtx.send(Msg::PrivacyScreenState {
                                 on: privacy.is_active(),
                                 error: format!("internal error: {e}"),
+                                allowed: allow_privacy,
                             });
                         }
                     }
@@ -1026,19 +1071,21 @@ async fn control_loop(
                         Ok(Ok(())) => {
                             sh.target_window.store(0, Ordering::Release);
                             crate::monitors::set_wanted_id(&sh.monitors, None, true);
-                            let _ = wtx.send(Msg::PrivacyScreenState { on: false, error: String::new() });
+                            let _ = wtx.send(Msg::PrivacyScreenState { on: false, error: String::new(), allowed: allow_privacy });
                             let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));
                         }
                         Ok(Err(e)) => {
                             let _ = wtx.send(Msg::PrivacyScreenState {
                                 on: privacy.is_active(),
                                 error: format!("{e:#}"),
+                                allowed: allow_privacy,
                             });
                         }
                         Err(e) => {
                             let _ = wtx.send(Msg::PrivacyScreenState {
                                 on: privacy.is_active(),
                                 error: format!("internal error: {e}"),
+                                allowed: allow_privacy,
                             });
                         }
                     }
