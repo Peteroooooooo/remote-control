@@ -687,7 +687,7 @@ html[data-theme="glass-dark"] .dialog.consent { box-shadow: inset 0 0 0 1px var(
 .rd-bar .caps { justify-self: end; margin-left: 0; height: 100%; }
 .rd-bar .caps span { width: 46px; cursor: default; }
 .rd-tools { display: flex; align-items: center; gap: 2px; height: 34px; padding: 0; border-radius: 0; background: none; box-shadow: none; }
-.rd-badge { display: inline-flex; align-items: center; gap: 7px; height: 24px; padding: 0 10px 0 9px; border-radius: 99px; font-size: 12px; font-weight: 550;
+.rd-badge { display: inline-flex; align-items: center; gap: 7px; height: 24px; min-width: 108px; padding: 0 10px 0 9px; border-radius: 99px; font-size: 12px; font-weight: 550;
   cursor: pointer; color: var(--text); white-space: nowrap; font-variant-numeric: tabular-nums; transition: background .15s; }
 .rd-badge:hover, .rd-badge.on { background: var(--fill-hover); }
 .rd-badge .pdot { width: 7px; height: 7px; }
@@ -716,7 +716,7 @@ html[data-theme="glass-light"] { --rd-bar-bg: #f3f4f7; --rd-full-bg: rgba(247, 2
 .rd-win.full .rd-bar button.tb { height: 26px; width: 30px; border-radius: 5px; color: var(--rd-full-fg2); }
 .rd-win.full .rd-bar button.tb:hover { background: var(--rd-full-hover); color: var(--rd-full-fg); }
 .rd-win.full .rd-bar button.tb.on-mon { background: var(--rd-full-open); color: var(--rd-full-fg); }
-.rd-win.full .rd-badge { height: 26px; font-size: 12px; border-radius: 5px; color: var(--rd-full-fg); padding: 0 9px; }
+.rd-win.full .rd-badge { height: 26px; min-width: 72px; font-size: 12px; border-radius: 5px; color: var(--rd-full-fg); padding: 0 9px; }
 .rd-win.full .rd-badge:hover { background: var(--rd-full-hover); }
 .rd-win.full .rd-badge.on { background: var(--rd-full-open); }
 .rd-win.full .rd-badge .pdot:not(.amber):not(.red) { box-shadow: 0 0 0 3px rgba(48, 209, 88, .22); }
@@ -775,6 +775,9 @@ html[data-theme="glass-light"] { --rd-bar-bg: #f3f4f7; --rd-full-bg: rgba(247, 2
 .pv-chk.on { background: var(--accent, #2563eb); }
 .pv-chk.on::after { transform: translateX(14px); }
 #rd-mon.on-pv { color: #22c55e; }
+.dev-id-copy { display: inline-flex; align-items: center; gap: 5px; font: 12px var(--mono); color: var(--text-2); cursor: pointer; transition: color .15s; }
+.dev-id-copy:hover { color: var(--accent-text); }
+.dev-id-copy svg { width: 12px; height: 12px; }
 .vd-btns { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 10px 6px 2px; }
 .vd-btns .fn { margin-right: auto; font-size: 11.5px; color: var(--text-2); }
 .vd-btns button { height: 30px; font-size: 12.5px; }
@@ -2640,7 +2643,7 @@ function npHtml() {
 const EX_FILES = () => ({
   home: [['desktop', 'folder'], ['downloads', 'folder'], ['documents', 'folder'], ['pictures', 'folder'], ['music', 'folder'], ['videos', 'folder']],
   desktop: [['README.md', 'txt', '2026/11/30 21:10', 2], ['Windows PowerShell', 'lnk', '2026/11/02 09:12', 2]],
-  downloads: [['remote-control.exe', 'exe', '2026/12/02 18:30', 23540], ['RemoteControl-1.0.0.zip', 'zip', '2026/12/02 18:28', 23120], ['SudoVDA-setup.exe', 'exe', '2026/11/21 18:02', 3302]],
+  downloads: [['remote-control.exe', 'exe', '2026/12/04 02:30', 25058], ['RemoteControl-1.0.3.zip', 'zip', '2026/12/04 02:30', 24610], ['SudoVDA-setup.exe', 'exe', '2026/11/21 18:02', 3302]],
   documents: [['Projects', 'folder', '2026/11/28 19:40'], ['会议纪要.txt', 'txt', '2026/11/26 10:15', 4], ['budget-2027.txt', 'txt', '2026/11/20 16:42', 3]],
   pictures: [['Screenshots', 'folder', '2026/11/30 20:01'], ['wallpaper.png', 'png', '2026/11/12 12:30', 2480], ['team.png', 'png', '2026/10/03 18:22', 1910]],
   music: [], videos: [], bin: [],
@@ -3198,6 +3201,8 @@ const I18N = {
     pvToastAutoOn: '已按偏好自动开启隐私屏',
     pvToastNeedDriver: '请先在对方电脑安装虚拟屏驱动',
     pvToastNoPerm: '仅免确认设备（我的设备）可开启隐私屏',
+    selfIdTip: '点击复制完整设备 ID，用于批量部署授权',
+    selfIdCopied: '已复制本机设备 ID',
     rdTermTitle: '终端：在对方电脑上开 PowerShell',
     rdCadTitle: '发送 Ctrl+Alt+Del',
     rdCadToast: n => `已向 ${n} 发送 Ctrl+Alt+Del`,
@@ -3512,6 +3517,8 @@ const I18N = {
     pvToastAutoOn: 'Privacy screen auto-enabled',
     pvToastNeedDriver: 'Install the virtual display driver first',
     pvToastNoPerm: 'Only auto-accept devices (My devices) can use privacy screen',
+    selfIdTip: 'Copy the full device ID to authorize this controller during deployment',
+    selfIdCopied: 'Device ID copied',
     rdTermTitle: 'Terminal: Open PowerShell on peer',
     rdCadTitle: 'Send Ctrl+Alt+Del',
     rdCadToast: n => `Sent Ctrl+Alt+Del to ${n}`,
@@ -5264,8 +5271,9 @@ function settingsHtml() {
   const saved = Date.now() - ui.saved < 1800 ? `<span class="saved">${t('savedBadge')}</span>` : '';
   const curSelfName = selfName();
   let h = `<div class="head"><h1>${t('settingsTitle')}</h1></div>`;
+  const selfIdBtn = `<span class="dev-id-copy" title="${esc(t('selfIdTip'))}" onclick="navigator.clipboard?.writeText('a1b2c3d4e5f678901234567890abcdef9f8e').catch(()=>{});toast(t('selfIdCopied'))">ID: a1b2…9f8e ${ic('copy')}</span>`;
   h += `<div class="sec" id="sec-self"><div class="sh"><b>${t('secSelf')}</b></div><div class="group">
-    ${item('rename', t('deviceName'), t('deviceNameDesc'), `${saved}<input id="device-name-in" name="device-name" class="field" style="width:200px" placeholder="${esc(t('defaultHostPrefix') + DEFAULT_HOST)}" value="${esc(curSelfName)}" onkeydown="if(event.key==='Enter')this.blur();if(event.key==='Escape'){this.value=selfName();this.blur()}" onblur="saveName(this.value)">`)}
+    ${item('rename', t('deviceName'), selfIdBtn, `${saved}<input id="device-name-in" name="device-name" class="field" style="width:200px" placeholder="${esc(t('defaultHostPrefix') + DEFAULT_HOST)}" value="${esc(curSelfName)}" onkeydown="if(event.key==='Enter')this.blur();if(event.key==='Escape'){this.value=selfName();this.blur()}" onblur="saveName(this.value)">`)}
     ${item('globe', t('lang'), t('langDesc'), `<div class="seg">${[['en', 'langEn'], ['zh', 'langZh'], ['auto', 'langAuto']].map(([p, k]) =>
       `<button class="${st.langPref === p ? 'on' : ''}" onclick="setLangPref('${p}')">${t(k)}</button>`).join('')}</div>`)}
     ${item('theme', t('theme'), t('themeDesc'), `<div class="seg">${[['light', 'themeLight'], ['dark', 'themeDark'], ['auto', 'themeAuto']].map(([p, k]) =>
@@ -5341,7 +5349,7 @@ function settingsHtml() {
   const updRight = upd === 'checking' ? `<button disabled>${t('checkingShort')}</button>`
     : `<button onclick="checkUpdate()">${t(upd === 'latest' ? 'recheck' : 'checkUpd')}</button>`;
   h += `<div class="sec"><div class="sh"><b>${t('secAbout')}</b></div><div class="group">
-    ${item('info', 'Remote Control v1.0.0', t(upd === 'checking' ? 'updChecking' : upd === 'latest' ? 'updLatest' : 'updIdle'), updRight)}
+    ${item('info', 'Remote Control v1.0.3', t(upd === 'checking' ? 'updChecking' : upd === 'latest' ? 'updLatest' : 'updIdle'), updRight)}
   </div></div>`;
   return h;
 }

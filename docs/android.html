@@ -1488,8 +1488,8 @@ function wxwHtml(live) {
 const PS0 = [
   'Windows PowerShell', '版权所有（C） Microsoft Corporation。保留所有权利。', '', '安装最新的 PowerShell，了解新功能和改进！https://aka.ms/PSWindows', '',
   '<span class="y">PS C:\\Users\\Demo&gt;</span> cargo build --release',
-  '<span class="g">   Compiling</span> rc-core v0.9.0 (D:\\src\\remote-control\\crates\\rc-core)',
-  '<span class="g">   Compiling</span> remote-control v0.9.0 (D:\\src\\remote-control\\apps\\remote-control)',
+  '<span class="g">   Compiling</span> rc-proto v1.0.3 (D:\\src\\remote-control\\crates\\rc-proto)',
+  '<span class="g">   Compiling</span> remote-control v1.0.3 (D:\\src\\remote-control\\apps\\remote-control)',
   '<span class="g">    Finished</span> `release` profile [optimized] target(s) in 41.27s',
 ];
 function psExec(cmd) {
@@ -1939,7 +1939,7 @@ const I18N_A = {
     netReach: ms => `可达 · ${ms} ms`,
     secAbout: '关于',
     updIdle: '手动检查，不会主动打扰', updCheck: '正在检查更新…', updLatest: '已是最新版本',
-    updFound: '发现新版本 v1.0.0', updDl: (p, mb) => `正在下载 v1.0.0 · ${p}%（${mb} / 18.6 MB）`, updReady: 'v1.0.0 已下载',
+    updFound: '发现新版本 v1.0.3', updDl: (p, mb) => `正在下载 v1.0.3 · ${p}%（${mb} / 18.6 MB）`, updReady: 'v1.0.3 已下载',
     updCheckBtn: '检查更新', updCheckingBtn: '检查中…', updRecheckBtn: '再次检查', updNowBtn: '立即更新', updUpdatingBtn: '更新中…', updInstallBtn: '安装',
     updDemoToast: '演示：这里会打开系统的安装界面',
     // Hub & Fullscreen
@@ -2049,7 +2049,7 @@ const I18N_A = {
     netReach: ms => `OK · ${ms} ms`,
     secAbout: 'About',
     updIdle: 'Manual check only', updCheck: 'Checking for updates…', updLatest: 'Up to date',
-    updFound: 'Update available v1.0.0', updDl: (p, mb) => `Downloading v1.0.0 · ${p}% (${mb} / 18.6 MB)`, updReady: 'v1.0.0 ready',
+    updFound: 'Update available v1.0.3', updDl: (p, mb) => `Downloading v1.0.3 · ${p}% (${mb} / 18.6 MB)`, updReady: 'v1.0.3 ready',
     updCheckBtn: 'Check Update', updCheckingBtn: 'Checking…', updRecheckBtn: 'Check Again', updNowBtn: 'Update Now', updUpdatingBtn: 'Updating…', updInstallBtn: 'Install',
     updDemoToast: 'Demo: this opens the system package installer',
     back: 'Back', rotate: 'Rotate',
@@ -2336,7 +2336,7 @@ function settingsHtml() {
       </div>
       <div class="sfoot">${t('netFoot')}</div>
       <div class="sh">${t('secAbout')}</div>
-      <div class="group flat"><div class="srow"><div class="tx">Remote Control v0.9.0<small>${updDesc}</small></div>${updBtn}</div>
+      <div class="group flat"><div class="srow"><div class="tx">Remote Control v1.0.3<small>${updDesc}</small></div>${updBtn}</div>
         ${U.st === 'dl' ? `<div class="chk"><div class="prog"><i style="width:${U.pct}%"></i></div></div>` : ''}</div>
     </div></div>
   </div>`;
