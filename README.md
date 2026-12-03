@@ -3,8 +3,7 @@
   <h1>Remote Control</h1>
   <p><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
   <p>
-    <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><img src="https://img.shields.io/github/v/release/Peteroooooooo/remote-control?style=flat-square&color=3b82f6&label=Release" alt="Latest Release" /></a>
-    <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20Android%2010%2B-475569?style=flat-square" alt="Platform" />
+    <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20Android%2010%2B%20%7C%20iOS%2016%2B%20(Beta)-475569?style=flat-square" alt="Platform" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-64748b?style=flat-square" alt="License" /></a>
   </p>
   <p><strong>单 exe、P2P 直连优先的 Windows 远程桌面、终端与 AI Agent 跨设备控制工具</strong></p>
@@ -56,7 +55,7 @@
 | **账号与开源** | 免账号 · 开源 | 免账号 · 开源 | 免账号 · 开源 | 需手机号登录 · 闭源 | 需注册 · 闭源 / 免费版有限制 |
 | **连接与中转** | 直连优先 · **仅自建 `rc-relay`（无免费中转）** | 直连优先 · 公共或自建 `hbbs`+`hbbr` | 局域网 / 端口转发 / 组网 | 厂商服务器中转 | 厂商服务器中转 |
 | **传输与弱网** | **QUIC + 动态 FEC / 拥塞控制 + UDP 中转** | TCP / KCP / WebRTC，无 FEC（`hbbr` 仅 TCP） | 裸 UDP + 固定 FEC（无拥塞控制，偏局域网） | 私有协议 | 私有协议 |
-| **平台支持** | 仅 Win 10/11 + Android 10+（仅主控） | **全平台** | **全平台** | **全平台** | **全平台** |
+| **平台支持** | Win 10/11 + Android 10+ / iOS 16+（测试，仅主控） | **全平台** | **全平台** | **全平台** | **全平台** |
 
 ---
 
