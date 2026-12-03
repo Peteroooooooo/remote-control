@@ -1062,6 +1062,20 @@ fn badge_text(look: &Look) -> &str {
     }
 }
 
+/// Reserves at least 3-digit latency width ("888 ms") so the top bar does not
+/// jump horizontally when RTT fluctuates across 1/2/3 digits (e.g. 99 ms <-> 100 ms).
+fn stable_badge_width(c: &Canvas, text: &str, font: HFONT) -> i32 {
+    let w = c.text_width(text, font);
+    if let Some(before_ms) = text.strip_suffix(" ms") {
+        let prefix = before_ms.trim_end_matches(|ch: char| ch.is_ascii_digit());
+        if prefix.len() < before_ms.len() {
+            let sample = format!("{prefix}888 ms");
+            return w.max(c.text_width(&sample, font));
+        }
+    }
+    w
+}
+
 fn has_tip(part: Part) -> bool {
     !matches!(part, Part::Badge | Part::Disconnect)
 }
@@ -1342,7 +1356,7 @@ pub fn paint_caption(hwnd: HWND) {
     let f = c.font(px(IN_CAPTION.font), false);
     let name = window::name();
     let name_w = c.text_width(&name, name_f);
-    let badge_w = c.text_width(&look.badge, f);
+    let badge_w = stable_badge_width(&c, &look.badge, f);
     let end_w = px(IN_CAPTION.min_end_w).max(c.text_width(disconnect_label(), f) + px(22));
     let note_w = c.text_width(released_note(), f);
     let active = unsafe { GetForegroundWindow() } == hwnd;
@@ -1592,7 +1606,7 @@ fn measure(px: &dyn Fn(i32) -> i32, m: &Metrics, look: &Look, tip_text: Option<&
     let key_w = look.rows.iter().map(|r| c.text_width(&r.0, tf)).max().unwrap_or(0);
     let value_w = look.rows.iter().map(|r| c.text_width(&r.1, tf)).max().unwrap_or(0);
     Measured {
-        badge_w: c.text_width(badge_text(look), f),
+        badge_w: stable_badge_width(&c, badge_text(look), f),
         end_w: px(m.min_end_w).max(c.text_width(disconnect_label(), f) + px(22)),
         note_w: c.text_width(released_note(), f),
         tip_w: tip_text.map_or(0, |t| c.text_width(t, tf)),
@@ -4959,6 +4973,23 @@ mod tests {
         let hits_denied = paint_hits(&layout_denied, &st);
         assert!(!hits_denied.iter().any(|(a, _)| matches!(a, MonAction::TogglePrivacy)));
         assert!(!hits_denied.iter().any(|(a, _)| matches!(a, MonAction::ToggleAutoPrivacy)));
+    }
+
+    #[test]
+    fn badge_width_stays_stable_across_1_2_3_digit_latency() {
+        let mut c = Canvas::offscreen(1, 1, rgb(PAL_DARK.bar_bg));
+        let f = c.font(IN_CAPTION.font, false);
+        let w1 = stable_badge_width(&c, "中转 · 9 ms", f);
+        let w2 = stable_badge_width(&c, "中转 · 99 ms", f);
+        let w3 = stable_badge_width(&c, "中转 · 100 ms", f);
+        assert_eq!(w1, w2);
+        assert_eq!(w2, w3);
+
+        let f1 = stable_badge_width(&c, "8 ms", f);
+        let f2 = stable_badge_width(&c, "99 ms", f);
+        let f3 = stable_badge_width(&c, "100 ms", f);
+        assert_eq!(f1, f2);
+        assert_eq!(f2, f3);
     }
 
     #[test]
