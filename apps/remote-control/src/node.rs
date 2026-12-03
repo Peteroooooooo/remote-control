@@ -1921,6 +1921,23 @@ impl Node {
             "snapshot" => Ok(self.snapshot(true, f.get(1).copied())),
             "peek" => Ok(self.snapshot(false, None)),
             "relay-probe" => {
+                let failed: Vec<Vec<RelayUrl>> = {
+                    let st = self.sh.st.lock().unwrap();
+                    st.settings
+                        .relays
+                        .iter()
+                        .filter(|g| st.relay_ok.get(&g[0].to_string()) == Some(&false))
+                        .cloned()
+                        .collect()
+                };
+                if !failed.is_empty() {
+                    let mut resync = self.sh.resync.lock().unwrap();
+                    for g in failed {
+                        resync.insert(g);
+                    }
+                    drop(resync);
+                    self.sh.guests_wake.notify_one();
+                }
                 self.sh.fallback_wake.notify_one();
                 Ok(String::new())
             }
@@ -3779,8 +3796,8 @@ impl<T: Clone + PartialEq> Track<T> {
     /// Whether `list` should go out now (`refresh` also re-syncs periodically
     /// when unchanged so relay-side kicks reach this computer).
     fn due(&self, list: &T, refresh: Option<Duration>) -> bool {
-        if self.retry_at.is_some_and(|at| Instant::now() < at) {
-            return false;
+        if let Some(at) = self.retry_at {
+            return Instant::now() >= at;
         }
         self.sent.as_ref() != Some(list)
             || refresh.is_some_and(|every| self.synced_at.is_none_or(|at| at.elapsed() >= every))
@@ -3962,8 +3979,10 @@ async fn watch_relay(sh: Arc<Shared>, relay: Vec<RelayUrl>) {
 /// them as always. They leave again once an own relay answers.
 async fn fallback_loop(sh: Arc<Shared>) {
     use std::sync::atomic::Ordering::SeqCst;
+    const FAIL_RESYNC_COOLDOWN: Duration = Duration::from_secs(15);
     let mut down_since: Option<Instant> = None;
     let mut pending_switch: BTreeMap<String, RelayUrl> = BTreeMap::new();
+    let mut last_fail_resync: BTreeMap<String, Instant> = BTreeMap::new();
     loop {
         if sh.is_stopped() {
             return;
@@ -4030,6 +4049,7 @@ async fn fallback_loop(sh: Arc<Shared>) {
         }
         pending_switch.retain(|k, _| seen.contains_key(k));
         let any_up = seen.values().any(Option::is_some);
+        let mut resync_relays: Vec<Vec<RelayUrl>> = Vec::new();
         let relay_swap = {
             let mut st = sh.st.lock().unwrap();
             let was: Vec<bool> = st.relay_up.values().map(Option::is_some).collect();
@@ -4040,6 +4060,27 @@ async fn fallback_loop(sh: Arc<Shared>) {
                 let up = seen.get(p).is_some_and(Option::is_some);
                 log!("the primary relay {p} {}", if up { "answers again" } else { "does not answer: connections take the best other relay" });
             }
+            let now = Instant::now();
+            for g in &st.settings.relays {
+                let key = g[0].to_string();
+                let now_up = seen.get(&key).is_some_and(Option::is_some);
+                let was_up = st.relay_up.get(&key).is_some_and(Option::is_some);
+                let guest_failed = st.relay_ok.get(&key) == Some(&false);
+                if !guest_failed {
+                    last_fail_resync.remove(&key);
+                }
+                if now_up && !was_up {
+                    last_fail_resync.remove(&key);
+                    resync_relays.push(g.clone());
+                } else if now_up
+                    && guest_failed
+                    && last_fail_resync.get(&key).is_none_or(|t| now.saturating_duration_since(*t) >= FAIL_RESYNC_COOLDOWN)
+                {
+                    last_fail_resync.insert(key, now);
+                    resync_relays.push(g.clone());
+                }
+            }
+            last_fail_resync.retain(|k, _| seen.contains_key(k));
             st.relay_up = seen;
             let swap = if !switches.is_empty() {
                 let before = relays_of(&st.settings, &st.relay_active);
@@ -4066,6 +4107,14 @@ async fn fallback_loop(sh: Arc<Shared>) {
             }
             swap
         };
+        if !resync_relays.is_empty() {
+            let mut resync = sh.resync.lock().unwrap();
+            for g in resync_relays {
+                resync.insert(g);
+            }
+            drop(resync);
+            sh.guests_wake.notify_one();
+        }
         if let Some((before, after)) = relay_swap {
             apply_relays(&sh.ep(), &before, &after).await;
             wake_all(&sh);
@@ -5628,5 +5677,27 @@ mod handoff_tests {
 
         rt.block_on(node.stop());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn track_retries_after_failure_even_when_list_unchanged_and_watch_active() {
+        let relay = vec!["https://203.0.113.7:7843/".parse::<RelayUrl>().unwrap()];
+        let list = vec![1u32, 2u32];
+        let mut tr = Track::new(None);
+        assert!(tr.due(&list, None));
+        assert!(tr.note(Ok(()), &relay, "guest list", &list));
+        assert!(!tr.due(&list, None));
+
+        // A transient failure while watch is active (refresh = None) must wait
+        // during the retry backoff, then force a retry once retry_at elapses
+        // even though `list` did not change since the earlier success.
+        assert!(!tr.note(Err(anyhow!("temporary network drop")), &relay, "guest list", &list));
+        assert!(!tr.due(&list, None));
+        tr.retry_at = Some(Instant::now() - Duration::from_millis(1));
+        assert!(tr.due(&list, None));
+
+        // Once the retry succeeds, retry_at clears and unchanged list is no longer due.
+        assert!(tr.note(Ok(()), &relay, "guest list", &list));
+        assert!(!tr.due(&list, None));
     }
 }

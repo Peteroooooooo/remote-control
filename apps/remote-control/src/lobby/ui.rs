@@ -381,6 +381,8 @@ mod ic {
     pub const TABLET: char = '\u{E70A}';
     pub const THEME: char = '\u{E790}';
     pub const BRUSH: char = '\u{E771}';
+    pub const CHEVRON_DOWN: char = '\u{E70D}';
+    pub const CHEVRON_UP: char = '\u{E70E}';
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1305,6 +1307,7 @@ enum Look {
 struct Btn<'a> {
     text: &'a str,
     icon: Option<char>,
+    trail_icon: Option<char>,
     look: Look,
     small: bool,
     min_width: f32,
@@ -1318,7 +1321,7 @@ struct Btn<'a> {
 
 impl<'a> Btn<'a> {
     fn new(text: &'a str) -> Self {
-        Btn { text, icon: None, look: Look::Normal, small: false, min_width: 0.0, enabled: true, color: None, name: None, height: None, busy: false }
+        Btn { text, icon: None, trail_icon: None, look: Look::Normal, small: false, min_width: 0.0, enabled: true, color: None, name: None, height: None, busy: false }
     }
 
     /// A turning ring before the text (`<span class="spin">`): it is at it.
@@ -1334,6 +1337,11 @@ impl<'a> Btn<'a> {
 
     fn icon(mut self, c: char) -> Self {
         self.icon = Some(c);
+        self
+    }
+
+    fn trail_icon(mut self, c: char) -> Self {
+        self.trail_icon = Some(c);
         self
     }
 
@@ -1379,7 +1387,8 @@ impl<'a> Btn<'a> {
         } else {
             14.0
         };
-        let icon_size = if h >= 30.0 { 14.0 } else { 13.0 };
+        let icon_size: f32 = if h >= 30.0 { 14.0 } else { 13.0 };
+        let trail_size = (icon_size - 2.0).max(10.0);
         let g = ui.painter().layout_no_wrap(self.text.to_string(), font(size), Color32::PLACEHOLDER);
         let icon_w = if self.busy {
             13.0 + 6.0
@@ -1388,7 +1397,8 @@ impl<'a> Btn<'a> {
         } else {
             0.0
         };
-        let w = (g.size().x + icon_w + 2.0 * pad).max(self.min_width);
+        let trail_w = if self.trail_icon.is_some() { trail_size + 5.0 } else { 0.0 };
+        let w = (g.size().x + icon_w + trail_w + 2.0 * pad).max(self.min_width);
         let on = self.enabled && ui.is_enabled();
         let (rect, r) = ui.allocate_exact_size(vec2(w, h), if on { Sense::click() } else { Sense::hover() });
         let name = self.name.unwrap_or_else(|| self.text.to_string());
@@ -1455,7 +1465,8 @@ impl<'a> Btn<'a> {
         let text = self.color.unwrap_or(text);
         let g = if scale == 1.0 { g } else { p.layout_no_wrap(self.text.to_string(), font(size * scale), Color32::PLACEHOLDER) };
         let icon_w = icon_w * scale;
-        let mut x = br.center().x - (icon_w + g.size().x) / 2.0;
+        let trail_w = trail_w * scale;
+        let mut x = br.center().x - (icon_w + g.size().x + trail_w) / 2.0;
         if self.busy {
             w_spin(&p, pos2(x + 6.5 * scale, br.center().y), 5.5 * scale, 2.0, w_accent_text());
             x += icon_w;
@@ -1463,7 +1474,12 @@ impl<'a> Btn<'a> {
             glyph(&p, pos2(x + icon_size * scale / 2.0, br.center().y), ch, icon_size * scale, text);
             x += icon_w;
         }
+        let text_w = g.size().x;
         p.galley(pos2(x, br.center().y - g.size().y / 2.0), g, text);
+        if let Some(ch) = self.trail_icon {
+            let tx = x + text_w + 5.0 * scale + trail_size * scale / 2.0;
+            glyph(&p, pos2(tx, br.center().y + 0.5 * scale), ch, trail_size * scale, text);
+        }
         if on { r.on_hover_cursor(egui::CursorIcon::PointingHand) } else { r }
     }
 }
@@ -5963,12 +5979,20 @@ impl App {
                 .desc(&ambient_desc)
                 .right_width(280.0)
                 .show(ui, |ui| {
-                    let toggle_label = if *theme_diy_open {
-                        tr("收起 ▴", "Hide ▴")
-                    } else {
-                        tr("自定义 ▾", "Customize ▾")
+                    let open_lbl = tr("自定义", "Customize");
+                    let close_lbl = tr("收起", "Hide");
+                    let toggle_min_w = {
+                        let w1 = ui.painter().layout_no_wrap(open_lbl.into(), font(12.0), Color32::PLACEHOLDER).size().x;
+                        let w2 = ui.painter().layout_no_wrap(close_lbl.into(), font(12.0), Color32::PLACEHOLDER).size().x;
+                        // Match Btn::height(28.0) metrics: trail_icon (11 + 5) + horizontal padding (2 * 10).
+                        w1.max(w2) + 36.0
                     };
-                    if Btn::new(toggle_label).height(28.0).show(ui).clicked() {
+                    let (toggle_label, toggle_icon) = if *theme_diy_open {
+                        (close_lbl, ic::CHEVRON_UP)
+                    } else {
+                        (open_lbl, ic::CHEVRON_DOWN)
+                    };
+                    if Btn::new(toggle_label).trail_icon(toggle_icon).min_width(toggle_min_w).height(28.0).show(ui).clicked() {
                         *theme_diy_open = !*theme_diy_open;
                     }
                     ui.add_space(4.0);
