@@ -7,7 +7,7 @@
 //! goes to all of them, IPv6 first and each next one a moment later, and
 //! the first answer counts (see [`race`]).
 
-use std::{future::Future, time::Duration};
+use std::{future::Future, net::SocketAddr, time::Duration};
 
 use anyhow::{Context, Result, anyhow, bail};
 use iroh_base::{PublicKey, RelayUrl, SecretKey};
@@ -20,25 +20,69 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// The head start of each address over the next one (Happy Eyeballs).
 const HEAD_START: Duration = Duration::from_millis(250);
 
-fn http_with_timeout(ca: &CaTlsConfig, timeout: Duration) -> Result<reqwest::Client> {
+fn http_builder(ca: &CaTlsConfig) -> Result<reqwest::ClientBuilder> {
     let tls = ca.client_config(iroh_relay::tls::default_provider()).context("TLS setup")?;
     // iroh reaches relays without the system proxy; these calls go the same way.
-    reqwest::Client::builder().tls_backend_preconfigured(tls).no_proxy().timeout(timeout).build().context("HTTP client")
+    Ok(reqwest::Client::builder().tls_backend_preconfigured(tls).no_proxy())
 }
 
-fn http_pinned(ca: &CaTlsConfig, timeout: Duration, host: &str, addr: std::net::SocketAddr) -> Result<reqwest::Client> {
-    let tls = ca.client_config(iroh_relay::tls::default_provider()).context("TLS setup")?;
-    reqwest::Client::builder()
-        .tls_backend_preconfigured(tls)
-        .no_proxy()
-        .resolve(host, addr)
-        .timeout(timeout)
-        .build()
-        .context("HTTP client")
+fn http_with_timeout(ca: &CaTlsConfig, timeout: Duration) -> Result<reqwest::Client> {
+    http_builder(ca)?.timeout(timeout).build().context("HTTP client")
 }
 
-fn http(ca: &CaTlsConfig) -> Result<reqwest::Client> {
-    http_with_timeout(ca, TIMEOUT)
+async fn race_dual_stack<T, F, Fut>(relay: &RelayUrl, timeout: Duration, attempt: F) -> Result<Option<T>>
+where
+    T: Send + 'static,
+    F: Fn(&str, SocketAddr) -> Result<Fut>,
+    Fut: Future<Output = Result<T>> + Send + 'static,
+{
+    let Some(url::Host::Domain(host)) = relay.host() else { return Ok(None) };
+    let port = relay.port_or_known_default().unwrap_or(443);
+    let Ok(Ok(addrs)) = tokio::time::timeout(timeout, tokio::net::lookup_host((host, port))).await else {
+        return Ok(None);
+    };
+    let mut addrs: Vec<_> = addrs.collect();
+    if !addrs.iter().any(SocketAddr::is_ipv4) || !addrs.iter().any(SocketAddr::is_ipv6) {
+        return Ok(None);
+    }
+    addrs.sort_unstable();
+    addrs.dedup();
+    let mut attempts = tokio::task::JoinSet::new();
+    for addr in addrs {
+        let future = attempt(host, addr)?;
+        attempts.spawn(async move { future.await.with_context(|| format!("{addr}")) });
+    }
+    let mut errors = Vec::new();
+    while let Some(res) = attempts.join_next().await {
+        match res {
+            Ok(Ok(value)) => return Ok(Some(value)),
+            Ok(Err(err)) => errors.push(format!("{err:#}")),
+            Err(err) => errors.push(err.to_string()),
+        }
+    }
+    bail!("{relay}: {}", errors.join("; "))
+}
+
+async fn ready_http(
+    relay: &RelayUrl,
+    builder: impl Fn() -> Result<reqwest::ClientBuilder>,
+) -> Result<reqwest::Client> {
+    let target = api_url(relay, "/ping");
+    // Only the read-only probe races. The authenticated request uses the
+    // winning client and can reuse its already verified connection.
+    let client = race_dual_stack(relay, TIMEOUT, |host, addr| {
+        let client = builder()?.resolve(host, addr).build().context("HTTP client")?;
+        let target = target.clone();
+        Ok(async move {
+            client.get(target).timeout(TIMEOUT).send().await?.error_for_status()?.bytes().await?;
+            Ok(client)
+        })
+    })
+    .await?;
+    match client {
+        Some(client) => Ok(client),
+        None => builder()?.build().context("HTTP client"),
+    }
 }
 
 /// `relay` with `path` (its query, the certificate pin, stays).
@@ -111,8 +155,9 @@ where
 }
 
 /// `Err` only if the relay could not be reached; its answer is the inner result.
-async fn call(client: reqwest::Client, relay: RelayUrl, path: &'static str, request: String) -> Result<Result<String, Refusal>> {
+async fn call(ca: CaTlsConfig, relay: RelayUrl, path: &'static str, request: String) -> Result<Result<String, Refusal>> {
     let url = api_url(&relay, path);
+    let client = ready_http(&relay, || Ok(http_builder(&ca)?.timeout(TIMEOUT))).await?;
     let res = client.post(&url).header(api::HEADER, request).send().await.with_context(|| format!("{relay}"))?;
     let ok = res.status().is_success();
     let body = res.text().await.with_context(|| format!("{relay}"))?;
@@ -128,9 +173,8 @@ async fn call(client: reqwest::Client, relay: RelayUrl, path: &'static str, requ
 /// Makes `device` (named `name`) an owner of the relay in `code`. Returns
 /// the relay's addresses, the one that answered first.
 pub async fn claim(code: &RelayCode, device: &SecretKey, name: &str, ca: &CaTlsConfig) -> Result<Vec<RelayUrl>> {
-    let client = http(ca)?;
     let req = ClaimRequest::new(code.claim_key, device, name).encode();
-    let (url, r) = race(&code.urls, |u| call(client.clone(), u, api::CLAIM_PATH, req.clone())).await?;
+    let (url, r) = race(&code.urls, |u| call(ca.clone(), u, api::CLAIM_PATH, req.clone())).await?;
     r?;
     let mut urls = vec![url.clone()];
     urls.extend(code.urls.iter().filter(|u| **u != url).cloned());
@@ -143,11 +187,9 @@ pub async fn claim(code: &RelayCode, device: &SecretKey, name: &str, ca: &CaTlsC
 /// An older relay that does not take phone marks gets the list without them;
 /// one that does not take guest names either gets the keys alone.
 pub async fn set_guests(relay: &[RelayUrl], device: &SecretKey, ca: &CaTlsConfig, guests: &[Guest]) -> Result<Vec<PublicKey>> {
-    let client = http(ca)?;
     let send = |guests: &[Guest]| {
         let req = GuestsRequest::new(device, unix_now(), guests).encode();
-        let client = client.clone();
-        async move { race(relay, |u| call(client.clone(), u, api::GUESTS_PATH, req.clone())).await }
+        async move { race(relay, |u| call(ca.clone(), u, api::GUESTS_PATH, req.clone())).await }
     };
     let mut r = send(guests).await?.1;
     if r == Err(Refusal::BadRequest) && guests.iter().any(|g| g.phone) {
@@ -174,20 +216,17 @@ fn parse_dropped(body: &str) -> Vec<PublicKey> {
 /// Tells the relay, as its owner `device`, its connection codes not used
 /// yet (replaces the ones sent before).
 pub async fn set_invites(relay: &[RelayUrl], device: &SecretKey, ca: &CaTlsConfig, invites: &[Invite]) -> Result<()> {
-    let client = http(ca)?;
     let req = InvitesRequest::new(device, unix_now(), invites).encode();
-    race(relay, |u| call(client.clone(), u, api::INVITES_PATH, req.clone())).await?.1?;
+    race(relay, |u| call(ca.clone(), u, api::INVITES_PATH, req.clone())).await?.1?;
     Ok(())
 }
 
 /// Brings `owner`'s connection code (its token) to the owner's relay, so
 /// that relay lets `device` (named `name`) and the owner reach each other.
 pub async fn meet(relay: &[RelayUrl], device: &SecretKey, name: &str, ca: &CaTlsConfig, owner: PublicKey, token: [u8; 8]) -> Result<()> {
-    let client = http(ca)?;
     let send = |name: &str| {
         let req = MeetRequest::new(device, owner, token, name).encode();
-        let client = client.clone();
-        async move { race(relay, |u| call(client.clone(), u, api::MEET_PATH, req.clone())).await }
+        async move { race(relay, |u| call(ca.clone(), u, api::MEET_PATH, req.clone())).await }
     };
     match send(name).await?.1 {
         Err(Refusal::BadRequest) if !name.is_empty() => {
@@ -218,18 +257,16 @@ impl std::error::Error for NoWatch {}
 /// relay or the network ends it, or nothing came for twice the beat. The
 /// error is a [`Refusal`] or [`NoWatch`] when the relay said so.
 pub async fn watch(relay: &[RelayUrl], device: &SecretKey, ca: &CaTlsConfig, sync: impl Fn()) -> Result<()> {
-    let tls = ca.client_config(iroh_relay::tls::default_provider()).context("TLS setup")?;
-    let client = reqwest::Client::builder()
-        .tls_backend_preconfigured(tls)
-        .no_proxy()
-        .connect_timeout(TIMEOUT)
-        .read_timeout(Duration::from_secs(2 * api::WATCH_BEAT + 5))
-        .build()
-        .context("HTTP client")?;
     let req = api::WatchRequest::new(device, unix_now()).encode();
     let open = |u: RelayUrl| {
-        let (client, req) = (client.clone(), req.clone());
+        let (ca, req) = (ca.clone(), req.clone());
         async move {
+            let client = ready_http(&u, || {
+                Ok(http_builder(&ca)?
+                    .connect_timeout(TIMEOUT)
+                    .read_timeout(Duration::from_secs(2 * api::WATCH_BEAT + 5)))
+            })
+            .await?;
             let res = client.post(api_url(&u, api::WATCH_PATH)).header(api::HEADER, req).send().await.with_context(|| format!("{u}"))?;
             if res.status().is_success() {
                 return Ok(Ok(Some(res)));
@@ -268,10 +305,10 @@ pub async fn watch(relay: &[RelayUrl], device: &SecretKey, ca: &CaTlsConfig, syn
 
 /// Whether the relay answers its probe (`/ping`) at one of its addresses.
 pub async fn ping(relay: &[RelayUrl], ca: &CaTlsConfig) -> Result<RelayUrl> {
-    let client = http(ca)?;
     let probe = |u: RelayUrl| {
-        let client = client.clone();
+        let ca = ca.clone();
         async move {
+            let client = ready_http(&u, || Ok(http_builder(&ca)?.timeout(TIMEOUT))).await?;
             let res = client.get(api_url(&u, "/ping")).send().await.with_context(|| format!("{u}"))?;
             if !res.status().is_success() {
                 bail!("{u}: answered {}", res.status());
@@ -310,40 +347,13 @@ pub async fn ping_rtt_url(relay: &[RelayUrl], ca: &CaTlsConfig, timeout: Duratio
     let probe = |u: RelayUrl| {
         let ca = ca.clone();
         async move {
-            if let Some(url::Host::Domain(host)) = u.host() {
-                let host = host.to_owned();
-                let port = u.port_or_known_default().unwrap_or(443);
-                if let Ok(Ok(addrs)) = tokio::time::timeout(timeout, tokio::net::lookup_host((host.as_str(), port))).await {
-                    let mut v4 = None;
-                    let mut v6 = None;
-                    for a in addrs {
-                        if a.is_ipv4() && v4.is_none() {
-                            v4 = Some(a);
-                        } else if a.is_ipv6() && v6.is_none() {
-                            v6 = Some(a);
-                        }
-                    }
-                    if let (Some(a4), Some(a6)) = (v4, v6) {
-                        let mut set = tokio::task::JoinSet::new();
-                        for addr in [a6, a4] {
-                            let client = http_pinned(&ca, timeout, &host, addr)?;
-                            let u = u.clone();
-                            set.spawn(async move { ping_one_client(client, u).await });
-                        }
-                        let mut last_err = None;
-                        while let Some(res) = set.join_next().await {
-                            match res {
-                                Ok(Ok(rtt)) => {
-                                    set.abort_all();
-                                    return Ok(Ok(rtt));
-                                }
-                                Ok(Err(e)) => last_err = Some(e),
-                                Err(e) => last_err = Some(e.into()),
-                            }
-                        }
-                        return Err(last_err.unwrap_or_else(|| anyhow!("{u}: probe failed")));
-                    }
-                }
+            let rtt = race_dual_stack(&u, timeout, |host, addr| {
+                let client = http_builder(&ca)?.resolve(host, addr).timeout(timeout).build().context("HTTP client")?;
+                Ok(ping_one_client(client, u.clone()))
+            })
+            .await?;
+            if let Some(rtt) = rtt {
+                return Ok(Ok(rtt));
             }
             let client = http_with_timeout(&ca, timeout)?;
             Ok(Ok(ping_one_client(client, u).await?))
