@@ -39,17 +39,18 @@ use crate::net_util;
 /// Callbacks from Rust engine/session into Kotlin (or tests).
 pub trait Callback: Send + Sync + 'static {
     fn on_devices_updated(&self, devices_json: &str);
-    fn on_session_state(&self, state: &str, message: &str);
-    fn on_stream_info(&self, width: i32, height: i32, encoder: &str, fps: i32, max_kbps: i32);
-    fn on_monitors(&self, monitors_json: &str, current_index: i32);
-    fn on_windows(&self, windows_json: &str);
-    fn on_app_icon(&self, app_key: &str, png: &[u8]);
-    fn on_window_thumb(&self, hwnd: u64, png: &[u8]);
-    fn on_stats(&self, fps: i32, kbps: i32, rtt_ms: i32, path_kind: &str);
-    fn on_hint(&self, code: i32, message: &str);
-    fn on_notice(&self, message: &str);
+    fn on_session_state(&self, session_token: u64, state: &str, message: &str);
+    fn on_stream_info(&self, session_token: u64, width: i32, height: i32, encoder: &str, fps: i32, max_kbps: i32);
+    fn on_monitors(&self, session_token: u64, monitors_json: &str, current_index: i32);
+    fn on_windows(&self, session_token: u64, windows_json: &str);
+    fn on_app_icon(&self, session_token: u64, app_key: &str, png: &[u8]);
+    fn on_window_thumb(&self, session_token: u64, hwnd: u64, png: &[u8]);
+    fn on_stats(&self, session_token: u64, fps: i32, kbps: i32, rtt_ms: i32, path_kind: &str);
+    fn on_hint(&self, session_token: u64, code: i32, message: &str);
+    fn on_notice(&self, session_token: u64, message: &str);
     fn on_cursor_shape(
         &self,
+        session_token: u64,
         id: i32,
         width: i32,
         height: i32,
@@ -59,20 +60,21 @@ pub trait Callback: Send + Sync + 'static {
         hot_y: i32,
         rgba: &[u8],
     );
-    fn on_cursor_use(&self, id: i32);
-    fn on_cursor_hidden(&self);
-    fn on_cursor_meta(&self, kind: i32);
-    fn on_cursor_pos(&self, visible: bool, x: i32, y: i32);
-    fn on_vdriver_status(&self, status: i32, error: &str);
-    fn on_vdisplay_error(&self, message: &str);
-    fn on_privacy_screen_state(&self, on: bool, error: &str);
-    fn on_vdisplay_pref(&self, pref_json: &str);
-    fn on_audio_state(&self, audio_json: &str);
-    fn on_audio_pcm(&self, sample_rate: i32, channels: i32, pcm16: &[u8]);
-    fn on_route_changed(&self, relay_only: bool);
+    fn on_cursor_use(&self, session_token: u64, id: i32);
+    fn on_cursor_hidden(&self, session_token: u64);
+    fn on_cursor_meta(&self, session_token: u64, kind: i32);
+    fn on_cursor_pos(&self, session_token: u64, visible: bool, x: i32, y: i32);
+    fn on_vdriver_status(&self, session_token: u64, status: i32, error: &str);
+    fn on_vdisplay_error(&self, session_token: u64, message: &str);
+    fn on_vdisplay_pref(&self, session_token: u64, pref_json: &str);
+    fn on_audio_state(&self, session_token: u64, audio_json: &str);
+    fn on_audio_pcm(&self, session_token: u64, sample_rate: i32, channels: i32, pcm16: &[u8]);
+    fn on_route_changed(&self, session_token: u64, relay_only: bool);
+    fn on_privacy_screen_state(&self, _token: u64, _on: bool, _error: &str) {}
     /// `codec`: 0 = H.264, 1 = HEVC
     fn on_video_frame(
         &self,
+        session_token: u64,
         codec: i32,
         key: bool,
         width: i32,
@@ -85,6 +87,8 @@ pub trait Callback: Send + Sync + 'static {
 pub struct VdisplayHook {
     pub build_hello: Arc<dyn Fn() -> VdisplayHello + Send + Sync>,
     pub on_active_display_id: Arc<dyn Fn(&str) + Send + Sync>,
+    pub on_monitors: Arc<dyn Fn(&[rc_proto::proto::MonitorDesc]) + Send + Sync>,
+    pub on_vdisplay_error: Arc<dyn Fn() + Send + Sync>,
 }
 
 pub struct AudioHook {
@@ -137,6 +141,8 @@ struct SessionViewState {
 pub type PeerCandidates = Arc<dyn Fn() -> (Vec<SocketAddr>, Vec<RelayUrl>, Vec<RelayUrl>) + Send + Sync>;
 
 pub struct ActiveSession {
+    pub(crate) token: u64,
+    pub(crate) generation: u64,
     ctrl_tx: mpsc::UnboundedSender<Msg>,
     route_tx: mpsc::UnboundedSender<bool>,
     view_state: Arc<Mutex<SessionViewState>>,
@@ -169,6 +175,10 @@ impl ActiveSession {
         vdisplay: VdisplayHook,
         audio: AudioHook,
         cb: Arc<dyn Callback>,
+        watch_windows: u8,
+        token: u64,
+        generation: u64,
+        ready: tokio::sync::oneshot::Receiver<()>,
     ) -> Self {
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<Msg>();
         let (route_tx, route_rx) = mpsc::unbounded_channel::<bool>();
@@ -184,7 +194,7 @@ impl ActiveSession {
                 auto_fps: true,
             },
             focus_window: None,
-            watch_windows: WIN_WATCH_FULL,
+            watch_windows: watch_windows.min(WIN_WATCH_FULL),
         }));
         let cancel = Arc::new(AtomicBool::new(false));
         let conn_slot: Arc<Mutex<Option<Connection>>> = Arc::new(Mutex::new(None));
@@ -194,7 +204,7 @@ impl ActiveSession {
         let audio_runtime = audio.runtime.clone();
         let start_instant = Instant::now();
 
-        let task = tokio::spawn(run_session(
+        let run = run_session(
             Peer {
                 device_secret,
                 session_key: SecretKey::generate(),
@@ -216,9 +226,17 @@ impl ActiveSession {
             ep_slot.clone(),
             net_change.clone(),
             cb,
-        ));
+            token,
+        );
+        let task = tokio::spawn(async move {
+            if ready.await.is_ok() {
+                run.await;
+            }
+        });
 
         Self {
+            token,
+            generation,
             ctrl_tx,
             route_tx,
             view_state,
@@ -543,15 +561,15 @@ impl Peer {
             }
             return Err(DialErr::Retry(format!("发送握手失败: {e:#}")));
         }
+        if vs.watch_windows != WIN_WATCH_FULL {
+            let _ = send
+                .write_all(&Msg::WatchWindows { mode: vs.watch_windows }.encode())
+                .await;
+        }
         let _ = send.write_all(&Msg::Audio((self.audio.build_cfg)()).encode()).await;
         if let Some(hwnd) = vs.focus_window {
             let _ = send
                 .write_all(&Msg::FocusWindow { hwnd }.encode())
-                .await;
-        }
-        if vs.watch_windows != WIN_WATCH_FULL {
-            let _ = send
-                .write_all(&Msg::WatchWindows { mode: vs.watch_windows }.encode())
                 .await;
         }
         let is_away = *self.away.borrow();
@@ -640,6 +658,7 @@ async fn rejoin(
     ep_slot: &Mutex<Option<Endpoint>>,
     wake: &tokio::sync::Notify,
     cb: &Arc<dyn Callback>,
+    token: u64,
 ) -> Result<(Connection, SendStream, RecvStream), String> {
     let started = Instant::now();
     let mut tries = 0u32;
@@ -656,8 +675,8 @@ async fn rejoin(
             line.close().await;
             *line = peer.open(false).await?;
             *ep_slot.lock().unwrap() = line.own_ep();
-            cb.on_route_changed(false);
-            cb.on_notice("中转连不上，已改回自动线路");
+            cb.on_route_changed(token, false);
+            cb.on_notice(token, "中转连不上，已改回自动线路");
         }
         let wait = match why {
             Rejoin::Lost => rejoin_backoff(tries),
@@ -927,14 +946,15 @@ async fn run_session(
     ep_slot: Arc<Mutex<Option<Endpoint>>>,
     net_change: Arc<tokio::sync::Notify>,
     cb: Arc<dyn Callback>,
+    token: u64,
 ) {
-    cb.on_session_state("connecting", "正在连接电脑…");
+    cb.on_session_state(token, "connecting", "正在连接电脑…");
 
     let (_, init_own, init_extra) = (peer.candidates)();
     let can_relay_only = net_util::has_self_hosted_relay(&init_own, &init_extra);
     let cur_relay_only = initial_relay_only && can_relay_only;
     if initial_relay_only && !can_relay_only {
-        cb.on_route_changed(false);
+        cb.on_route_changed(token, false);
     }
 
     let first = peer.connect(cur_relay_only).await;
@@ -944,13 +964,13 @@ async fn run_session(
         Err(_err) if cur_relay_only && !testing_relay() => {
             // Just like Windows viewer (`RELAY_TRY`): if saved relay-only fails at initial connect,
             // fall back automatically to Auto route so the user is never locked out.
-            cb.on_route_changed(false);
-            cb.on_notice("中转连接失败，已自动切回自动线路");
+            cb.on_route_changed(token, false);
+            cb.on_notice(token, "中转连接失败，已自动切回自动线路");
             match peer.connect(false).await {
                 Ok(parts) => parts,
                 Err(err2) => {
                     if !cancel.load(Ordering::Relaxed) {
-                        cb.on_session_state("error", &err2);
+                        cb.on_session_state(token, "error", &err2);
                     }
                     return;
                 }
@@ -958,7 +978,7 @@ async fn run_session(
         }
         Err(err) => {
             if !cancel.load(Ordering::Relaxed) {
-                cb.on_session_state("error", &err);
+                cb.on_session_state(token, "error", &err);
             }
             return;
         }
@@ -987,6 +1007,7 @@ async fn run_session(
                 }
                 let codec = if d.header.hevc { 1 } else { 0 };
                 cb_frame.on_video_frame(
+                    token,
                     codec,
                     d.header.key,
                     d.header.width as i32,
@@ -1006,6 +1027,7 @@ async fn run_session(
         cancel.clone(),
         cb.clone(),
         peer.audio.on_active_rate.clone(),
+        token,
     );
 
     let mut tasks = spawn_conn_tasks(
@@ -1082,11 +1104,11 @@ async fn run_session(
                     continue;
                 }
                 if want && !can_relay_only {
-                    cb.on_route_changed(false);
-                    cb.on_notice("当前没有可用的自建中转服务器");
+                    cb.on_route_changed(token, false);
+                    cb.on_notice(token, "当前没有可用的自建中转服务器");
                     continue;
                 }
-                cb.on_notice(if want {
+                cb.on_notice(token, if want {
                     "正在切换到只走中转…"
                 } else {
                     "正在切换到自动线路…"
@@ -1099,8 +1121,8 @@ async fn run_session(
 
                 let parts = match peer.connect(want).await {
                     Ok(parts) => {
-                        cb.on_route_changed(want);
-                        cb.on_notice(if want {
+                        cb.on_route_changed(token, want);
+                        cb.on_notice(token, if want {
                             "已切到只走中转"
                         } else {
                             "已切到自动线路"
@@ -1110,14 +1132,14 @@ async fn run_session(
                     Err(err1) if want && testing_relay() => {
                         // Primary relay + 只走中转 is an explicit test of that relay:
                         // never fall back to direct/auto (matching Windows `view.rs`).
-                        cb.on_route_changed(true);
-                        cb.on_notice("首选自建中转连接失败，未回退直连");
+                        cb.on_route_changed(token, true);
+                        cb.on_notice(token, "首选自建中转连接失败，未回退直连");
                         Err(err1)
                     }
                     Err(_) => {
                         let fallback = !want;
-                        cb.on_route_changed(fallback);
-                        cb.on_notice("切换线路失败，正在恢复原线路…");
+                        cb.on_route_changed(token, fallback);
+                        cb.on_notice(token, "切换线路失败，正在恢复原线路…");
                         peer.connect(fallback).await
                     }
                 };
@@ -1133,7 +1155,7 @@ async fn run_session(
                     }
                     Err(err2) => {
                         if !cancel.load(Ordering::Relaxed) {
-                            cb.on_session_state("disconnected", &err2);
+                            cb.on_session_state(token, "disconnected", &err2);
                         }
                         return;
                     }
@@ -1163,28 +1185,29 @@ async fn run_session(
             LoopEvent::Inbound(Some(msg)) => match msg {
                 Msg::Waiting => {
                     consent = true;
-                    cb.on_session_state("waiting_consent", "等待对方在电脑上点击「允许」…");
+                    cb.on_session_state(token, "waiting_consent", "等待对方在电脑上点击「允许」…");
                 }
                 Msg::Paused { on } => {
                     if on {
-                        cb.on_session_state("paused", "正在尝试建立直连，画面已暂停…");
+                        cb.on_session_state(token, "paused", "正在尝试建立直连，画面已暂停…");
                     } else if connected_notified {
-                        cb.on_session_state("connected", "");
+                        cb.on_session_state(token, "connected", "");
                     }
                 }
                 Msg::Info { width, height, encoder, streaming: s } => {
-                    cb.on_stream_info(width as i32, height as i32, &encoder, s.fps as i32, s.max_kbps as i32);
+                    cb.on_stream_info(token, width as i32, height as i32, &encoder, s.fps as i32, s.max_kbps as i32);
                     live = true;
                     consent = false;
                     if rejoin_since.take().is_some() {
-                        cb.on_notice("已重连");
+                        cb.on_notice(token, "已重连");
                     }
                     if !connected_notified {
                         connected_notified = true;
-                        cb.on_session_state("connected", "");
+                        cb.on_session_state(token, "connected", "");
                     }
                 }
                 Msg::Monitors { list, current } => {
+                    (peer.vdisplay.on_monitors)(&list);
                     if let Some(cur) = list.get(current as usize)
                         && !cur.id.is_empty()
                     {
@@ -1210,7 +1233,7 @@ async fn run_session(
                         })
                         .collect();
                     if let Ok(json) = serde_json::to_string(&items) {
-                        cb.on_monitors(&json, current as i32);
+                        cb.on_monitors(token, &json, current as i32);
                     }
                 }
                 Msg::Windows { list } => {
@@ -1230,17 +1253,17 @@ async fn run_session(
                         })
                         .collect();
                     if let Ok(json) = serde_json::to_string(&items) {
-                        cb.on_windows(&json);
+                        cb.on_windows(token, &json);
                     }
                 }
                 Msg::AppIcon { app_key, png } => {
                     if !png.is_empty() {
-                        cb.on_app_icon(&app_key, &png);
+                        cb.on_app_icon(token, &app_key, &png);
                     }
                 }
                 Msg::WindowThumb { hwnd, png } => {
                     if !png.is_empty() {
-                        cb.on_window_thumb(hwnd, &png);
+                        cb.on_window_thumb(token, hwnd, &png);
                     }
                 }
                 Msg::Stats(s) => {
@@ -1255,15 +1278,16 @@ async fn run_session(
                     last_kbps = s.kbps as i32;
                     last_path_kind = kind.as_str().to_string();
                     last_emitted_rtt = rtt;
-                    cb.on_stats(last_fps, last_kbps, rtt, &last_path_kind);
+                    cb.on_stats(token, last_fps, last_kbps, rtt, &last_path_kind);
                 }
                 Msg::Hint { what } => {
-                    cb.on_hint(what as i32, hint_text(what));
+                    cb.on_hint(token, what as i32, hint_text(what));
                 }
                 Msg::CursorShape { id, image } => {
                     if let Some(rgba) = cursor_to_rgba(&image) {
                         let (dw, dh) = image.display_size();
                         cb.on_cursor_shape(
+                            token,
                             id as i32,
                             image.width as i32,
                             image.height as i32,
@@ -1276,25 +1300,26 @@ async fn run_session(
                     }
                 }
                 Msg::CursorUse { id } => {
-                    cb.on_cursor_use(id as i32);
+                    cb.on_cursor_use(token, id as i32);
                 }
                 Msg::CursorHidden => {
-                    cb.on_cursor_hidden();
+                    cb.on_cursor_hidden(token);
                 }
                 Msg::CursorMeta { kind } => {
-                    cb.on_cursor_meta(kind as i32);
+                    cb.on_cursor_meta(token, kind as i32);
                 }
                 Msg::CursorPos { visible, x, y } => {
-                    cb.on_cursor_pos(visible, x as i32, y as i32);
+                    cb.on_cursor_pos(token, visible, x as i32, y as i32);
                 }
                 Msg::VirtualDisplayDriverStatus { status, error } => {
-                    cb.on_vdriver_status(status as i32, &error);
+                    cb.on_vdriver_status(token, status as i32, &error);
                 }
                 Msg::VirtualDisplayError { message } => {
-                    cb.on_vdisplay_error(&message);
+                    (peer.vdisplay.on_vdisplay_error)();
+                    cb.on_vdisplay_error(token, &message);
                 }
                 Msg::PrivacyScreenState { on, error } => {
-                    cb.on_privacy_screen_state(on, &error);
+                    cb.on_privacy_screen_state(token, on, &error);
                 }
                 Msg::HostAudioState { volume, muted } => {
                     (peer.audio.on_host_audio_state)(volume, muted);
@@ -1312,7 +1337,7 @@ async fn run_session(
                             last_path_kind = kind.as_str().to_string();
                         }
                         last_emitted_rtt = rtt;
-                        cb.on_stats(last_fps, last_kbps, rtt, &last_path_kind);
+                        cb.on_stats(token, last_fps, last_kbps, rtt, &last_path_kind);
                     }
                 }
                 _ => {}
@@ -1330,13 +1355,14 @@ async fn run_session(
             tasks.abort_all();
             let since = *rejoin_since.get_or_insert_with(Instant::now);
             cb.on_session_state(
+                token,
                 "connecting",
                 match why {
                     Rejoin::Handoff => "对方正在切换后台服务，重连中…",
                     Rejoin::Lost => "连接中断，重连中…",
                 },
             );
-            let rejoined = rejoin(&peer, &mut line, why, since + REJOIN_FOR, &cancel, &ep_slot, &net_change, &cb).await;
+            let rejoined = rejoin(&peer, &mut line, why, since + REJOIN_FOR, &cancel, &ep_slot, &net_change, &cb, token).await;
             match rejoined {
                 Ok(parts) => {
                     if cancel.load(Ordering::Relaxed) {
@@ -1348,7 +1374,7 @@ async fn run_session(
                 }
                 Err(e) => {
                     if !cancel.load(Ordering::Relaxed) {
-                        cb.on_session_state("disconnected", &e);
+                        cb.on_session_state(token, "disconnected", &e);
                     }
                     line.close().await;
                     return;
@@ -1358,9 +1384,6 @@ async fn run_session(
 
         // A new connection (redialed or another line).
         let Some((new_conn, new_send, new_recv)) = fresh else { continue };
-        // Taps and keys from while it was down or switching are stale; the
-        // view settings went along in the hello.
-        while ctrl_rx.try_recv().is_ok() {}
         conn = new_conn;
         *conn_slot.lock().unwrap() = Some(conn.clone());
         *ep_slot.lock().unwrap() = line.own_ep();
@@ -1368,6 +1391,7 @@ async fn run_session(
         last_emitted_rtt = 0;
         peer.audio.runtime.request_reset();
         tasks = spawn_conn_tasks(&conn, new_send, new_recv, &ctrl_tx, &frame_q, &audio_tx, &peer.away);
+        flush_takeover_ctrl(&mut ctrl_rx, &peer, &tasks.out_tx, &cb, token);
         last_heard = tokio::time::Instant::now();
         live = false;
         consent = false;
@@ -1382,9 +1406,93 @@ async fn run_session(
             Some(err) => close_reason_text(&err),
             None => "连接已断开".into(),
         };
-        cb.on_session_state("disconnected", &reason);
+        cb.on_session_state(token, "disconnected", &reason);
     }
     line.close().await;
+}
+
+/// Filters queued messages across a route switch or redial takeover: drops stale pointer/key
+/// input, rejects buffered one-shot virtual-display actions with an explicit error, and
+/// re-synchronizes the latest desired audio/view state onto the fresh connection.
+fn flush_takeover_ctrl(
+    ctrl_rx: &mut mpsc::UnboundedReceiver<Msg>,
+    peer: &Peer,
+    out_tx: &mpsc::UnboundedSender<Msg>,
+    cb: &Arc<dyn Callback>,
+    token: u64,
+) {
+    let mut dropped_vdisplay_op = false;
+    let mut dropped_driver_install = false;
+    let mut resync_audio = false;
+    let mut resync_quality = false;
+    let mut resync_watch = false;
+    let mut resync_focus = false;
+    let mut pending_select_monitor: Option<u8> = None;
+    let mut resync_keyframe = false;
+
+    while let Ok(msg) = ctrl_rx.try_recv() {
+        match msg {
+            Msg::InputTick { .. }
+            | Msg::MouseMove { .. }
+            | Msg::MouseDelta { .. }
+            | Msg::MouseButton { .. }
+            | Msg::Pen { .. }
+            | Msg::Wheel { .. }
+            | Msg::Key { .. }
+            | Msg::TextInput { .. }
+            | Msg::ReleaseAll => {}
+            Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. } => {
+                dropped_vdisplay_op = true;
+            }
+            Msg::VirtualDisplayDriverInstall => {
+                dropped_driver_install = true;
+            }
+            Msg::Audio(_) => resync_audio = true,
+            Msg::Quality(_) => resync_quality = true,
+            Msg::WatchWindows { .. } => resync_watch = true,
+            Msg::FocusWindow { .. } => {
+                pending_select_monitor = None;
+                resync_focus = true;
+            }
+            Msg::SelectMonitor { index } => {
+                resync_focus = false;
+                pending_select_monitor = Some(index);
+            }
+            Msg::RequestKeyframe => resync_keyframe = true,
+            Msg::Throttle { .. } => {}
+            other => {
+                let _ = out_tx.send(other);
+            }
+        }
+    }
+
+    if dropped_driver_install {
+        cb.on_vdriver_status(token, 3, "线路切换中，请重试安装驱动");
+        cb.on_vdisplay_error(token, "线路切换中，请重试安装驱动");
+    }
+    if dropped_vdisplay_op {
+        cb.on_vdisplay_error(token, "线路切换中，请重试显示操作");
+    }
+    if resync_audio {
+        let _ = out_tx.send(Msg::Audio((peer.audio.build_cfg)()));
+    }
+    let vs = peer.view_state.lock().unwrap().clone();
+    if resync_quality {
+        let _ = out_tx.send(Msg::Quality(vs.quality));
+    }
+    if resync_watch {
+        let _ = out_tx.send(Msg::WatchWindows { mode: vs.watch_windows });
+    }
+    if let Some(index) = pending_select_monitor {
+        let _ = out_tx.send(Msg::SelectMonitor { index });
+    } else if resync_focus {
+        let _ = out_tx.send(Msg::FocusWindow {
+            hwnd: vs.focus_window.unwrap_or(0),
+        });
+    }
+    if resync_keyframe {
+        let _ = out_tx.send(Msg::RequestKeyframe);
+    }
 }
 
 fn cursor_to_rgba(img: &CursorImage) -> Option<Vec<u8>> {
@@ -1675,6 +1783,8 @@ mod tests {
             vdisplay: VdisplayHook {
                 build_hello: Arc::new(VdisplayHello::default),
                 on_active_display_id: Arc::new(|_| {}),
+                on_monitors: Arc::new(|_| {}),
+                on_vdisplay_error: Arc::new(|| {}),
             },
             audio: AudioHook {
                 build_cfg: Arc::new(AudioCfg::default),
@@ -1703,6 +1813,42 @@ mod tests {
         assert_eq!(own.ep.id(), peer.session_key.public());
         own.close().await;
         assert!(own.ep.is_closed() && !rebuilt.is_closed());
+
+        // The iOS connect option changes the first subscription message on the shared line.
+        let host = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let port = host.bound_sockets().into_iter().find(|addr| addr.is_ipv4()).unwrap().port();
+        let host_addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let vdisplay_hello = VdisplayHello { auto_mode: 1, ..VdisplayHello::default() };
+        let peer = Peer {
+            target: host.id(),
+            candidates: Arc::new(move || (vec![host_addr], Vec::new(), Vec::new())),
+            vdisplay: VdisplayHook {
+                build_hello: Arc::new(move || vdisplay_hello.clone()),
+                on_active_display_id: Arc::new(|_| {}),
+                on_monitors: Arc::new(|_| {}),
+                on_vdisplay_error: Arc::new(|| {}),
+            },
+            ..peer
+        };
+        peer.view_state.lock().unwrap().watch_windows = 0;
+        let read_initial = async {
+            let conn = host.accept().await.unwrap().await.unwrap();
+            let (_, mut recv) = conn.accept_bi().await.unwrap();
+            assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::Hello { vdisplay, .. }
+                if vdisplay.auto_mode == 1));
+            assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::WatchWindows { mode: 0 }));
+            assert!(matches!(read_msg(&mut recv).await.unwrap(), Msg::Audio(_)));
+        };
+        let (dial, ()) = tokio::time::timeout(Duration::from_secs(12), async {
+            tokio::join!(peer.connect(false), read_initial)
+        }).await.unwrap();
+        assert!(dial.is_ok());
+        host.close().await;
         rebuilt.close().await;
     }
 
@@ -1797,5 +1943,100 @@ mod tests {
         assert_eq!(silence_limit(false, true), WAITING_INFO_WAIT);
         assert_eq!(silence_limit(true, false), HOST_SILENT);
         assert_eq!(silence_limit(true, true), HOST_SILENT);
+    }
+
+    #[tokio::test]
+    async fn takeover_filters_stale_input_and_resyncs_config() {
+        struct RecordingCb {
+            errors: Mutex<Vec<(u64, String)>>,
+            driver_statuses: Mutex<Vec<(u64, i32, String)>>,
+        }
+        impl Callback for RecordingCb {
+            fn on_devices_updated(&self, _: &str) {}
+            fn on_session_state(&self, _: u64, _: &str, _: &str) {}
+            fn on_stream_info(&self, _: u64, _: i32, _: i32, _: &str, _: i32, _: i32) {}
+            fn on_monitors(&self, _: u64, _: &str, _: i32) {}
+            fn on_windows(&self, _: u64, _: &str) {}
+            fn on_app_icon(&self, _: u64, _: &str, _: &[u8]) {}
+            fn on_window_thumb(&self, _: u64, _: u64, _: &[u8]) {}
+            fn on_stats(&self, _: u64, _: i32, _: i32, _: i32, _: &str) {}
+            fn on_hint(&self, _: u64, _: i32, _: &str) {}
+            fn on_notice(&self, _: u64, _: &str) {}
+            fn on_cursor_shape(&self, _: u64, _: i32, _: i32, _: i32, _: i32, _: i32, _: i32, _: i32, _: &[u8]) {}
+            fn on_cursor_use(&self, _: u64, _: i32) {}
+            fn on_cursor_hidden(&self, _: u64) {}
+            fn on_cursor_meta(&self, _: u64, _: i32) {}
+            fn on_cursor_pos(&self, _: u64, _: bool, _: i32, _: i32) {}
+            fn on_vdriver_status(&self, t: u64, s: i32, e: &str) {
+                self.driver_statuses.lock().unwrap().push((t, s, e.to_string()));
+            }
+            fn on_vdisplay_error(&self, t: u64, m: &str) {
+                self.errors.lock().unwrap().push((t, m.to_string()));
+            }
+            fn on_vdisplay_pref(&self, _: u64, _: &str) {}
+            fn on_audio_state(&self, _: u64, _: &str) {}
+            fn on_audio_pcm(&self, _: u64, _: i32, _: i32, _: &[u8]) {}
+            fn on_route_changed(&self, _: u64, _: bool) {}
+            fn on_video_frame(&self, _: u64, _: i32, _: bool, _: i32, _: i32, _: i64, _: &[u8]) {}
+        }
+
+        let lobby: LobbyEndpoint = Arc::new(|| None);
+        let quality = Quality { fit_w: 0, fit_h: 0, short: 1080, fps: 60, kbps: 0, yuv444: false, auto_fps: false };
+        let peer = Peer {
+            device_secret: SecretKey::generate(),
+            session_key: SecretKey::generate(),
+            target: SecretKey::generate().public(),
+            candidates: Arc::new(|| (Vec::new(), Vec::new(), Vec::new())),
+            on_poisoned_addrs: Arc::new(|| {}),
+            view_state: Arc::new(Mutex::new(SessionViewState {
+                quality: quality.clone(),
+                focus_window: Some(42),
+                watch_windows: 1,
+            })),
+            lobby,
+            vdisplay: VdisplayHook {
+                build_hello: Arc::new(VdisplayHello::default),
+                on_active_display_id: Arc::new(|_| {}),
+                on_monitors: Arc::new(|_| {}),
+                on_vdisplay_error: Arc::new(|| {}),
+            },
+            audio: AudioHook {
+                build_cfg: Arc::new(|| AudioCfg { enabled: true, channels: 1, lossless: true, max_rate_hz: 48000, host_volume: 55 }),
+                runtime: Arc::new(crate::audio::AudioRuntime::new(true, 100)),
+                on_active_rate: Arc::new(|_| {}),
+                on_host_audio_state: Arc::new(|_, _| {}),
+            },
+            away: Arc::new(watch::channel(false).0),
+        };
+
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        ctrl_tx.send(Msg::InputTick { ms: 100 }).unwrap();
+        ctrl_tx.send(Msg::MouseButton { button: 0, down: true }).unwrap();
+        ctrl_tx.send(Msg::Key { scan: 0x1E, down: true }).unwrap();
+        ctrl_tx.send(Msg::TextInput { text: "stale".into() }).unwrap();
+        ctrl_tx.send(Msg::VirtualDisplayCreate { width: 1920, height: 1080, hz: 60, dpi_percent: 100, auto: false }).unwrap();
+        ctrl_tx.send(Msg::VirtualDisplayDriverInstall).unwrap();
+        ctrl_tx.send(Msg::Audio(AudioCfg::default())).unwrap();
+        ctrl_tx.send(Msg::Quality(quality.clone())).unwrap();
+        ctrl_tx.send(Msg::WatchWindows { mode: 1 }).unwrap();
+
+        let rec = Arc::new(RecordingCb {
+            errors: Mutex::new(Vec::new()),
+            driver_statuses: Mutex::new(Vec::new()),
+        });
+        let cb: Arc<dyn Callback> = rec.clone();
+        flush_takeover_ctrl(&mut ctrl_rx, &peer, &out_tx, &cb, 99);
+
+        let mut sent = Vec::new();
+        while let Ok(m) = out_rx.try_recv() {
+            sent.push(m);
+        }
+        assert!(!sent.iter().any(|m| matches!(m, Msg::MouseButton { .. } | Msg::Key { .. } | Msg::TextInput { .. } | Msg::InputTick { .. } | Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayDriverInstall)));
+        assert!(sent.iter().any(|m| matches!(m, Msg::Audio(a) if a.channels == 1 && a.host_volume == 55)));
+        assert!(sent.iter().any(|m| matches!(m, Msg::Quality(q) if q.short == 1080)));
+        assert!(sent.iter().any(|m| matches!(m, Msg::WatchWindows { mode: 1 })));
+        assert_eq!(rec.driver_statuses.lock().unwrap().as_slice(), &[(99, 3, "线路切换中，请重试安装驱动".to_string())]);
+        assert_eq!(rec.errors.lock().unwrap().len(), 2);
     }
 }

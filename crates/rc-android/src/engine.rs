@@ -2,7 +2,7 @@
 //! connection codes (`rc1...`), self-hosted relay codes (`rcr1...`), and desktop sessions.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::{
@@ -26,7 +26,7 @@ use rc_proto::{
         FORM_TABLET, FORM_UNKNOWN, HOST_VOL_UNCHANGED, MEET_ALPN, Msg, PLATFORM_ANDROID,
         REFUSE_CODE_EXPIRED, REFUSE_CODE_UNKNOWN, REFUSE_CODE_USED, REFUSE_FORGOTTEN,
         REFUSE_UNKNOWN, THROTTLE_AWAY, VdisplayHello, VdisplaySpec, form_word, normalize_form,
-        read_msg,
+        MonitorDesc, VDISP_KIND_AUTO, WIN_WATCH_FULL, read_msg,
     },
 };
 use rc_relay::api::{Guest, Kind as GuestKind};
@@ -347,7 +347,10 @@ struct AudioStateJson {
 }
 
 struct AudioEngineState {
+    session_token: u64,
     device_id: Option<String>,
+    /// App-wide playback gate (always open on Android, opt-in on iOS).
+    allowed: bool,
     enabled: bool,
     volume: u8,
     last_nonzero_vol: u8,
@@ -368,7 +371,9 @@ struct AudioEngineState {
 impl Default for AudioEngineState {
     fn default() -> Self {
         Self {
+            session_token: 0,
             device_id: None,
+            allowed: true,
             enabled: true,
             volume: 100,
             last_nonzero_vol: 100,
@@ -414,8 +419,14 @@ impl AudioEngineState {
         }
     }
 
+    fn playback_enabled(&self) -> bool {
+        self.allowed && self.enabled
+    }
+
     fn to_cfg(&self) -> AudioCfg {
-        self.to_pref().to_cfg(self.device_max_rate_hz)
+        let mut cfg = self.to_pref().to_cfg(self.device_max_rate_hz);
+        cfg.enabled = self.playback_enabled();
+        cfg
     }
 
     fn to_json(&self) -> AudioStateJson {
@@ -432,6 +443,18 @@ impl AudioEngineState {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingAutoVdisplay {
+    session_token: u64,
+    device_id: String,
+    known_virtual_ids: HashSet<String>,
+    mark_has_auto: bool,
+    auto_mode: bool,
+    custom_w: u16,
+    custom_h: u16,
+    custom_hz: u16,
+}
+
 struct Inner {
     secret: SecretKey,
     me: EndpointId,
@@ -441,10 +464,14 @@ struct Inner {
     relay_active: Mutex<BTreeMap<String, RelayUrl>>,
     fallback: AtomicBool,
     endpoint: Mutex<Option<Endpoint>>,
+    rebuild_lock: tokio::sync::Mutex<()>,
     peers: Mutex<BTreeMap<EndpointId, PeerState>>,
     broadcasts: Mutex<Vec<Ipv4Addr>>,
     last_lan_ifaces: Mutex<Option<Vec<(Ipv4Addr, u8)>>>,
     session: Mutex<Option<ActiveSession>>,
+    session_gen: AtomicU64,
+    known_virtual_ids: Mutex<HashSet<String>>,
+    pending_vdisplay: Mutex<Option<PendingAutoVdisplay>>,
     audio: Mutex<AudioEngineState>,
     audio_runtime: Arc<AudioRuntime>,
     cb: Arc<dyn Callback>,
@@ -482,13 +509,39 @@ fn refusal_text(reason: u8) -> String {
 
 impl Engine {
     pub fn start(files_dir: PathBuf, device_name: String, cb: Arc<dyn Callback>) -> Result<Self> {
+        Self::start_with_audio_allowed(files_dir, device_name, cb, true)
+    }
+
+    pub fn start_with_audio_allowed(
+        files_dir: PathBuf,
+        device_name: String,
+        cb: Arc<dyn Callback>,
+        audio_allowed: bool,
+    ) -> Result<Self> {
+        let (eng, notices) = Self::start_deferred(files_dir, device_name, cb.clone(), audio_allowed)?;
+        for msg in notices {
+            cb.on_notice(0, &msg);
+        }
+        emit_devices(&eng.inner);
+        Ok(eng)
+    }
+
+    pub fn start_deferred(
+        files_dir: PathBuf,
+        device_name: String,
+        cb: Arc<dyn Callback>,
+        audio_allowed: bool,
+    ) -> Result<(Self, Vec<String>)> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .worker_threads(4)
             .thread_name("rc-android-rt")
             .build()?;
 
-        let (secret, store) = Store::load(&files_dir)?;
+        let mut startup_notices = Vec::new();
+        let (secret, store) = Store::load_with_notice(&files_dir, |message| {
+            startup_notices.push(message.to_string());
+        })?;
         let me = secret.public();
         let own_relays = store.own_relay_map_urls(&BTreeMap::new());
         rc_proto::select::set_primary(store.primary_group().unwrap_or_default());
@@ -532,12 +585,16 @@ impl Engine {
             relay_active: Mutex::new(BTreeMap::new()),
             fallback: AtomicBool::new(false),
             endpoint: Mutex::new(Some(ep.clone())),
+            rebuild_lock: tokio::sync::Mutex::new(()),
             peers: Mutex::new(initial_peers),
             broadcasts: Mutex::new(Vec::new()),
             last_lan_ifaces: Mutex::new(None),
             session: Mutex::new(None),
-            audio: Mutex::new(AudioEngineState::default()),
-            audio_runtime: Arc::new(AudioRuntime::new(true, 100)),
+            session_gen: AtomicU64::new(0),
+            known_virtual_ids: Mutex::new(HashSet::new()),
+            pending_vdisplay: Mutex::new(None),
+            audio: Mutex::new(AudioEngineState { allowed: audio_allowed, ..Default::default() }),
+            audio_runtime: Arc::new(AudioRuntime::new(audio_allowed, 100)),
             cb,
             detoured: AtomicBool::new(detoured),
             bg_tx: watch::channel(false).0,
@@ -562,9 +619,11 @@ impl Engine {
         rt.spawn(guests_loop(inner.clone()));
         rt.spawn(fallback_loop(inner.clone()));
 
-        emit_devices(&inner);
+        Ok((Self { rt, inner }, startup_notices))
+    }
 
-        Ok(Self { rt, inner })
+    pub fn emit_notice(&self, message: &str) {
+        self.inner.cb.on_notice(0, message);
     }
 
     /// A recreated ViewModel took over the callback. It starts on the device
@@ -575,12 +634,31 @@ impl Engine {
             tracing::info!("the app was reopened: ending the session its old screen left running");
         }
         self.disconnect();
+        self.refresh_devices();
+    }
+
+    /// Publishes the current lobby state after the app has swapped its callback table.
+    pub fn refresh_devices(&self) {
         emit_devices(&self.inner);
         self.trigger_scan();
     }
 
     pub fn set_broadcast_addrs(&self, addrs: Vec<Ipv4Addr>) {
         *self.inner.broadcasts.lock().unwrap() = addrs;
+    }
+
+    /// Updates IPv4 reachability hints from the current mobile interface addresses.
+    pub fn set_local_subnets(&self, csv: &str) {
+        let subnets = csv
+            .split(',')
+            .filter_map(|s| {
+                let (ip, prefix) = s.trim().split_once('/')?;
+                let (ip, prefix) = (ip.parse::<Ipv4Addr>().ok()?, prefix.parse::<u8>().ok()?);
+                // Wider than /16 is no LAN (carrier NAT); /31 and /32 have no neighbors.
+                (16..=30).contains(&prefix).then_some((ip, prefix))
+            })
+            .collect();
+        net_util::set_local_v4_subnets(subnets);
     }
 
     pub fn trigger_scan(&self) {
@@ -602,6 +680,32 @@ impl Engine {
         rc_proto::select::set_primary(group.unwrap_or_default());
         redial_all(&self.inner);
         emit_devices(&self.inner);
+    }
+
+    /// Removes a self-hosted relay by any URL in its group and rebuilds the lobby endpoint.
+    pub fn remove_own_relay(&self, url: &str) {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let (removed, primary_group) = {
+            let mut st = self.inner.store.lock().unwrap();
+            let removed = st.remove_own_relay(trimmed);
+            (removed, st.primary_group())
+        };
+        if !removed {
+            return;
+        }
+        rc_proto::select::set_primary(primary_group.unwrap_or_default());
+        emit_devices(&self.inner);
+        let inner = self.inner.clone();
+        self.rt.spawn(async move {
+            if let Err(err) = rebuild_endpoint(&inner).await {
+                tracing::warn!("rebuild endpoint after removing own relay failed: {err:#}");
+            }
+            inner.guests_wake.notify_one();
+            emit_devices(&inner);
+        });
     }
 
     /// The phone's default network changed (Wi-Fi ⇄ mobile data, VPN on/off,
@@ -682,6 +786,7 @@ impl Engine {
             s.send(Msg::Throttle { fps: THROTTLE_AWAY });
         }
         let mut bg_rx = inner.bg_tx.subscribe();
+        let bg_sess_gen = inner.session.lock().unwrap().as_ref().map(|s| s.generation);
         self.rt.spawn(async move {
             tokio::select! {
                 _ = tokio::time::sleep(BACKGROUND_LIMIT) => {}
@@ -692,13 +797,20 @@ impl Engine {
             {
                 return;
             }
-            let sess = inner.session.lock().unwrap().take();
+            let sess = {
+                let mut guard = inner.session.lock().unwrap();
+                match (guard.as_ref(), bg_sess_gen) {
+                    (Some(s), Some(g)) if s.generation == g => guard.take(),
+                    _ => None,
+                }
+            };
             if let Some(sess) = sess {
+                let token = sess.token;
                 tracing::info!("in the background for {} s: ending the session", BACKGROUND_LIMIT.as_secs());
                 sess.close();
                 inner
                     .cb
-                    .on_session_state("disconnected", "手机在后台超过 3 分钟，已断开连接");
+                    .on_session_state(token, "disconnected", "手机在后台超过 3 分钟，已断开连接");
             }
         });
     }
@@ -879,12 +991,50 @@ impl Engine {
         screen_h: u16,
         screen_hz: u16,
     ) -> Result<()> {
+        self.connect_with_watch_windows(
+            id_hex, fit_w, fit_h, fps, relay_only, screen_w, screen_h, screen_hz, WIN_WATCH_FULL,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_with_watch_windows(
+        &self,
+        id_hex: &str,
+        fit_w: u16,
+        fit_h: u16,
+        fps: u8,
+        relay_only: bool,
+        screen_w: u16,
+        screen_h: u16,
+        screen_hz: u16,
+        watch_windows: u8,
+    ) -> Result<()> {
+        self.connect_with_watch_windows_token(
+            id_hex, fit_w, fit_h, fps, relay_only, screen_w, screen_h, screen_hz, watch_windows, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_with_watch_windows_token(
+        &self,
+        id_hex: &str,
+        fit_w: u16,
+        fit_h: u16,
+        fps: u8,
+        relay_only: bool,
+        screen_w: u16,
+        screen_h: u16,
+        screen_hz: u16,
+        watch_windows: u8,
+        session_token: u64,
+    ) -> Result<()> {
         let target: EndpointId = id_hex
             .trim()
             .parse()
             .map_err(|_| anyhow!("无效的设备 ID"))?;
         self.disconnect();
 
+        let generation = self.inner.session_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let target_str = target.to_string();
         let (initial_pref, initial_audio) = {
             let st = self.inner.store.lock().unwrap();
@@ -894,10 +1044,11 @@ impl Engine {
             )
         };
         if let Ok(json) = serde_json::to_string(&initial_pref) {
-            self.inner.cb.on_vdisplay_pref(&json);
+            self.inner.cb.on_vdisplay_pref(session_token, &json);
         }
         let audio_json = {
             let mut a = self.inner.audio.lock().unwrap();
+            a.session_token = session_token;
             a.device_id = Some(target_str.clone());
             a.enabled = initial_audio.enabled;
             a.volume = initial_audio.volume;
@@ -917,7 +1068,7 @@ impl Engine {
             a.last_host_vol_sent = None;
             a.last_host_vol_sent_val = None;
             a.last_host_vol_cmd_at = None;
-            self.inner.audio_runtime.set_enabled(a.enabled);
+            self.inner.audio_runtime.set_enabled(a.playback_enabled());
             self.inner.audio_runtime.set_volume(a.volume);
             self.inner.audio_runtime.set_active_rate_hz(SAMPLE_RATE);
             self.inner
@@ -927,7 +1078,7 @@ impl Engine {
             serde_json::to_string(&a.to_json()).ok()
         };
         if let Some(json) = audio_json {
-            self.inner.cb.on_audio_state(&json);
+            self.inner.cb.on_audio_state(session_token, &json);
         }
 
         {
@@ -946,6 +1097,8 @@ impl Engine {
         let target_hello = target_str.clone();
         let inner_active = self.inner.clone();
         let target_active = target_str;
+        let inner_mon = self.inner.clone();
+        let inner_vd_err = self.inner.clone();
         let vdisplay = VdisplayHook {
             build_hello: Arc::new(move || {
                 let pref = inner_hello.store.lock().unwrap().vdisplay_pref(&target_hello);
@@ -984,7 +1137,16 @@ impl Engine {
                 if let Some(pref) = updated
                     && let Ok(json) = serde_json::to_string(&pref)
                 {
-                    inner_active.cb.on_vdisplay_pref(&json);
+                    inner_active.cb.on_vdisplay_pref(session_token, &json);
+                }
+            }),
+            on_monitors: Arc::new(move |list| {
+                apply_vdisplay_monitors(&inner_mon, session_token, list);
+            }),
+            on_vdisplay_error: Arc::new(move || {
+                let mut pending = inner_vd_err.pending_vdisplay.lock().unwrap();
+                if pending.as_ref().is_some_and(|p| p.session_token == session_token) {
+                    *pending = None;
                 }
             }),
         };
@@ -998,6 +1160,9 @@ impl Engine {
             on_active_rate: Arc::new(move |rate_hz| {
                 let json = {
                     let mut a = inner_audio_rate.audio.lock().unwrap();
+                    if a.session_token != session_token || a.device_id.is_none() {
+                        return;
+                    }
                     let clamped = rate_hz.clamp(44_100, 192_000);
                     if a.active_rate_hz == clamped {
                         None
@@ -1007,13 +1172,16 @@ impl Engine {
                     }
                 };
                 if let Some(json) = json {
-                    inner_audio_rate.cb.on_audio_state(&json);
+                    inner_audio_rate.cb.on_audio_state(session_token, &json);
                 }
             }),
             on_host_audio_state: Arc::new(move |volume, muted| {
                 let vol = volume.min(100);
                 let json = {
                     let mut a = inner_host_audio.audio.lock().unwrap();
+                    if a.session_token != session_token || a.device_id.is_none() {
+                        return;
+                    }
                     let prev_display = a.display_host_volume();
                     let prev_muted = a.is_host_muted();
                     let prev_last_nz = a.last_nonzero_host_vol;
@@ -1047,7 +1215,7 @@ impl Engine {
                     }
                 };
                 if let Some(json) = json {
-                    inner_host_audio.cb.on_audio_state(&json);
+                    inner_host_audio.cb.on_audio_state(session_token, &json);
                 }
             }),
         };
@@ -1093,6 +1261,7 @@ impl Engine {
                 purge_cached_addrs(&i, &target);
             }
         });
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let sess = ActiveSession::start(
             self.inner.secret.clone(),
             target,
@@ -1106,8 +1275,13 @@ impl Engine {
             vdisplay,
             audio,
             self.inner.cb.clone(),
+            watch_windows,
+            session_token,
+            generation,
+            ready_rx,
         );
         *self.inner.session.lock().unwrap() = Some(sess);
+        let _ = ready_tx.send(());
         Ok(())
     }
 
@@ -1121,8 +1295,11 @@ impl Engine {
         // Called from a Java thread: closing spawns the endpoint shutdown on the runtime.
         let _guard = self.rt.enter();
         let had = self.inner.session.lock().unwrap().take();
+        *self.inner.pending_vdisplay.lock().unwrap() = None;
+        self.inner.known_virtual_ids.lock().unwrap().clear();
         {
             let mut a = self.inner.audio.lock().unwrap();
+            a.session_token = 0;
             a.device_id = None;
             a.host_vol_dragging = false;
         }
@@ -1136,38 +1313,59 @@ impl Engine {
         }
     }
 
+    /// Serializes `Msg::Audio` construction and session send under `session -> audio` lock
+    /// order so concurrent route-rate updates and option/volume setters cannot revert each other.
+    fn send_current_audio_cfg(&self) {
+        let sess = self.inner.session.lock().unwrap();
+        if let Some(s) = sess.as_ref() {
+            let cfg = self.inner.audio.lock().unwrap().to_cfg();
+            s.send(Msg::Audio(cfg));
+        }
+    }
+
+    /// Sets the app-wide playback gate without rewriting any device's audio preferences.
+    pub fn set_audio_allowed(&self, allowed: bool) {
+        {
+            let mut a = self.inner.audio.lock().unwrap();
+            if a.allowed == allowed {
+                return;
+            }
+            a.allowed = allowed;
+            self.inner.audio_runtime.set_enabled(a.playback_enabled());
+            self.inner.audio_runtime.request_reset();
+        }
+        self.send_current_audio_cfg();
+    }
+
     pub fn set_audio_device_rate(&self, rate_hz: i32) {
         let rate = if rate_hz <= 0 {
             0
         } else {
             normalize_lossless_rate(rate_hz as u32)
         };
-        let cfg = {
+        {
             let mut a = self.inner.audio.lock().unwrap();
             if a.device_max_rate_hz == rate {
                 return;
             }
             a.device_max_rate_hz = rate;
-            a.to_cfg()
-        };
-        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
-            s.send(Msg::Audio(cfg));
         }
+        self.send_current_audio_cfg();
     }
 
     pub fn toggle_audio_enabled(&self) {
-        let (device_id, pref, cfg, json) = {
+        let (token, device_id, pref, json) = {
             let mut a = self.inner.audio.lock().unwrap();
             a.enabled = !a.enabled;
             if a.enabled && a.volume == 0 {
                 a.volume = a.last_nonzero_vol.max(1);
             }
-            self.inner.audio_runtime.set_enabled(a.enabled);
+            self.inner.audio_runtime.set_enabled(a.playback_enabled());
             self.inner.audio_runtime.set_volume(a.volume);
             (
+                a.session_token,
                 a.device_id.clone(),
                 a.to_pref(),
-                a.to_cfg(),
                 serde_json::to_string(&a.to_json()).ok(),
             )
         };
@@ -1176,17 +1374,15 @@ impl Engine {
                 *p = pref;
             });
         }
-        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
-            s.send(Msg::Audio(cfg));
-        }
+        self.send_current_audio_cfg();
         if let Some(json) = json {
-            self.inner.cb.on_audio_state(&json);
+            self.inner.cb.on_audio_state(token, &json);
         }
     }
 
     pub fn set_audio_volume(&self, volume: i32, commit: bool) {
         let vol = volume.clamp(0, 100) as u8;
-        let (device_id, persist_pref, send_cfg, cfg, changed, json) = {
+        let (token, device_id, persist_pref, send_cfg, changed, json) = {
             let mut a = self.inner.audio.lock().unwrap();
             let prev_vol = a.volume;
             let prev_en = a.enabled;
@@ -1198,7 +1394,7 @@ impl Engine {
                 a.last_nonzero_vol = vol;
                 if !a.enabled {
                     a.enabled = true;
-                    self.inner.audio_runtime.set_enabled(true);
+                    self.inner.audio_runtime.set_enabled(a.playback_enabled());
                     send_cfg = true;
                 }
             }
@@ -1216,10 +1412,10 @@ impl Engine {
             let changed = commit || a.volume != prev_vol || a.enabled != prev_en;
             let persist_pref = if commit { Some(a.to_pref()) } else { None };
             (
+                a.session_token,
                 a.device_id.clone(),
                 persist_pref,
                 send_cfg,
-                a.to_cfg(),
                 changed,
                 if changed {
                     serde_json::to_string(&a.to_json()).ok()
@@ -1234,22 +1430,20 @@ impl Engine {
                 *p = pref;
             });
         }
-        if send_cfg
-            && let Some(s) = self.inner.session.lock().unwrap().as_ref()
-        {
-            s.send(Msg::Audio(cfg));
+        if send_cfg {
+            self.send_current_audio_cfg();
         }
         if changed
             && let Some(json) = json
         {
-            self.inner.cb.on_audio_state(&json);
+            self.inner.cb.on_audio_state(token, &json);
         }
     }
 
     pub fn set_host_audio_volume(&self, volume: i32, commit: bool) {
         let vol = volume.clamp(0, 100) as u8;
         let now = Instant::now();
-        let (device_id, persist_pref, send_cfg, cfg, json) = {
+        let (token, device_id, persist_pref, send_cfg, json) = {
             let mut a = self.inner.audio.lock().unwrap();
             let prev_display = a.display_host_volume();
             let prev_muted = a.is_host_muted();
@@ -1278,10 +1472,10 @@ impl Engine {
                 || a.last_nonzero_host_vol != prev_last_nz;
             let persist_pref = if commit { Some(a.to_pref()) } else { None };
             (
+                a.session_token,
                 a.device_id.clone(),
                 persist_pref,
                 should_send,
-                a.to_cfg(),
                 if changed {
                     serde_json::to_string(&a.to_json()).ok()
                 } else {
@@ -1295,19 +1489,17 @@ impl Engine {
                 *p = pref;
             });
         }
-        if send_cfg
-            && let Some(s) = self.inner.session.lock().unwrap().as_ref()
-        {
-            s.send(Msg::Audio(cfg));
+        if send_cfg {
+            self.send_current_audio_cfg();
         }
         if let Some(json) = json {
-            self.inner.cb.on_audio_state(&json);
+            self.inner.cb.on_audio_state(token, &json);
         }
     }
 
     pub fn toggle_host_audio_mute(&self) {
         let now = Instant::now();
-        let (device_id, pref, cfg, json) = {
+        let (token, device_id, pref, json) = {
             let mut a = self.inner.audio.lock().unwrap();
             let cur = a.display_host_volume();
             if cur > 0 {
@@ -1321,9 +1513,9 @@ impl Engine {
             a.last_host_vol_sent = Some(now);
             a.last_host_vol_sent_val = Some(a.host_volume);
             (
+                a.session_token,
                 a.device_id.clone(),
                 a.to_pref(),
-                a.to_cfg(),
                 serde_json::to_string(&a.to_json()).ok(),
             )
         };
@@ -1332,17 +1524,15 @@ impl Engine {
                 *p = pref;
             });
         }
-        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
-            s.send(Msg::Audio(cfg));
-        }
+        self.send_current_audio_cfg();
         if let Some(json) = json {
-            self.inner.cb.on_audio_state(&json);
+            self.inner.cb.on_audio_state(token, &json);
         }
     }
 
     pub fn set_audio_options(&self, lossless: bool, channels: i32) {
         let ch = channels.clamp(1, 2) as u8;
-        let (device_id, pref, cfg, json) = {
+        let (token, device_id, pref, json) = {
             let mut a = self.inner.audio.lock().unwrap();
             if a.lossless == lossless && a.channels == ch {
                 return;
@@ -1350,9 +1540,9 @@ impl Engine {
             a.lossless = lossless;
             a.channels = ch;
             (
+                a.session_token,
                 a.device_id.clone(),
                 a.to_pref(),
-                a.to_cfg(),
                 serde_json::to_string(&a.to_json()).ok(),
             )
         };
@@ -1361,11 +1551,9 @@ impl Engine {
                 *p = pref;
             });
         }
-        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
-            s.send(Msg::Audio(cfg));
-        }
+        self.send_current_audio_cfg();
         if let Some(json) = json {
-            self.inner.cb.on_audio_state(&json);
+            self.inner.cb.on_audio_state(token, &json);
         }
     }
 
@@ -1474,32 +1662,32 @@ impl Engine {
         let w = (width & !1).max(2);
         let h = (height & !1).max(2);
         let hz = hz.clamp(60, 240);
-        if let Ok(target) = id_hex.trim().parse::<EndpointId>() {
-            let key = target.to_string();
-            let pref = self.inner.store.lock().unwrap().save_vdisplay_pref(&key, |p| {
-                if mark_has_auto {
-                    p.has_auto = true;
-                }
-                p.auto_mode = follow_controller;
-                if !follow_controller {
-                    p.custom_w = w;
-                    p.custom_h = h;
-                    p.custom_hz = hz;
-                }
-            });
-            if let Ok(json) = serde_json::to_string(&pref) {
-                self.inner.cb.on_vdisplay_pref(&json);
-            }
-        }
-        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
-            s.send(Msg::VirtualDisplayCreate {
-                width: w,
-                height: h,
-                hz,
-                dpi_percent: 100,
-                auto: is_auto_kind,
+        let sess = self.inner.session.lock().unwrap();
+        let Some(s) = sess.as_ref() else {
+            return;
+        };
+        if (mark_has_auto || is_auto_kind)
+            && let Ok(target) = id_hex.trim().parse::<EndpointId>()
+        {
+            let known = self.inner.known_virtual_ids.lock().unwrap().clone();
+            *self.inner.pending_vdisplay.lock().unwrap() = Some(PendingAutoVdisplay {
+                session_token: s.token,
+                device_id: target.to_string(),
+                known_virtual_ids: known,
+                mark_has_auto,
+                auto_mode: follow_controller,
+                custom_w: w,
+                custom_h: h,
+                custom_hz: hz,
             });
         }
+        s.send(Msg::VirtualDisplayCreate {
+            width: w,
+            height: h,
+            hz,
+            dpi_percent: 100,
+            auto: is_auto_kind,
+        });
     }
 
     pub fn close_virtual_display(&self, id: &str) {
@@ -1573,7 +1761,7 @@ impl Engine {
         match act {
             Act::Both => {
                 let name = shown_name(&self.inner, &target);
-                self.inner.cb.on_notice(&format!("已和「{name}」互相记住"));
+                self.inner.cb.on_notice(0, &format!("已和「{name}」互相记住"));
                 emit_devices(&self.inner);
             }
             Act::Asked(wake) => {
@@ -1598,7 +1786,7 @@ impl Engine {
         if has_in {
             befriend(&self.inner, target, true);
             let name = shown_name(&self.inner, &target);
-            self.inner.cb.on_notice(&format!("已和「{name}」互相记住"));
+            self.inner.cb.on_notice(0, &format!("已和「{name}」互相记住"));
             emit_devices(&self.inner);
         }
     }
@@ -1796,16 +1984,17 @@ fn own_map_urls(inner: &Inner) -> Vec<RelayUrl> {
 }
 
 async fn rebuild_endpoint(inner: &Arc<Inner>) -> Result<()> {
-    let own = own_map_urls(inner);
-    let detoured = inner.detoured.load(Ordering::SeqCst);
-    // The new endpoint starts without the public relays `fallback_loop` may have added.
-    inner.fallback.store(false, Ordering::SeqCst);
+    let _rebuild_guard = inner.rebuild_lock.lock().await;
     // Close the old endpoint BEFORE binding the new one (matching Windows `renew`)
     // so the relay never sees two endpoints with the same device key at once.
     let old = inner.endpoint.lock().unwrap().take();
     if let Some(ep) = old {
         let _ = tokio::time::timeout(Duration::from_millis(1500), ep.close()).await;
     }
+    let own = own_map_urls(inner);
+    let detoured = inner.detoured.load(Ordering::SeqCst);
+    // The new endpoint starts without the public relays `fallback_loop` may have added.
+    inner.fallback.store(false, Ordering::SeqCst);
     let new_ep = net_util::create_endpoint(inner.secret.clone(), &own, detoured).await?;
     let ep_for_loops = new_ep.clone();
     *inner.endpoint.lock().unwrap() = Some(new_ep);
@@ -2634,7 +2823,7 @@ fn forget_peer_local(inner: &Arc<Inner>, id: &EndpointId, notice: Option<String>
     }
     inner.guests_wake.notify_one();
     if let Some(msg) = notice {
-        inner.cb.on_notice(&msg);
+        inner.cb.on_notice(0, &msg);
     }
 }
 
@@ -2680,7 +2869,7 @@ fn heard(inner: &Arc<Inner>, from: EndpointId, event: u8) {
             } else {
                 format!("「{name}」同意了，已互相记住")
             };
-            inner.cb.on_notice(&msg);
+            inner.cb.on_notice(0, &msg);
         }
         EVENT_ASK | EVENT_REMEMBER if !listed && ask == Ask::None => {
             let mut changed = false;
@@ -2694,7 +2883,7 @@ fn heard(inner: &Arc<Inner>, from: EndpointId, event: u8) {
                 }
             }
             if changed {
-                inner.cb.on_notice(&format!("「{name}」想记住这台手机"));
+                inner.cb.on_notice(0, &format!("「{name}」想记住这台手机"));
             }
         }
         EVENT_NO => {
@@ -2710,7 +2899,7 @@ fn heard(inner: &Arc<Inner>, from: EndpointId, event: u8) {
                         p.tell_remember = false;
                     }
                 }
-                inner.cb.on_notice(&format!("「{name}」没有同意"));
+                inner.cb.on_notice(0, &format!("「{name}」没有同意"));
             }
         }
         EVENT_FORGET => {
@@ -3472,6 +3661,56 @@ fn emit_devices(inner: &Arc<Inner>) {
     }
 }
 
+/// Tracks virtual display IDs on the session and commits a pending headless auto-display
+/// preference only once the host confirms a new `Auto` virtual display in `Msg::Monitors`.
+fn apply_vdisplay_monitors(inner: &Inner, session_token: u64, list: &[MonitorDesc]) {
+    let current_virtual_ids: HashSet<String> = list
+        .iter()
+        .filter(|m| m.is_virtual && !m.id.is_empty())
+        .map(|m| m.id.clone())
+        .collect();
+    *inner.known_virtual_ids.lock().unwrap() = current_virtual_ids;
+
+    let confirmed = {
+        let mut pending_slot = inner.pending_vdisplay.lock().unwrap();
+        match pending_slot.as_ref() {
+            Some(pending)
+                if pending.session_token == session_token
+                    && list.iter().any(|m| {
+                        m.is_virtual
+                            && m.kind == VDISP_KIND_AUTO
+                            && !m.id.is_empty()
+                            && !pending.known_virtual_ids.contains(&m.id)
+                    }) =>
+            {
+                pending_slot.take()
+            }
+            _ => None,
+        }
+    };
+    let Some(pending) = confirmed else {
+        return;
+    };
+    let pref = inner
+        .store
+        .lock()
+        .unwrap()
+        .save_vdisplay_pref(&pending.device_id, |p| {
+            if pending.mark_has_auto {
+                p.has_auto = true;
+            }
+            p.auto_mode = pending.auto_mode;
+            if !pending.auto_mode {
+                p.custom_w = pending.custom_w;
+                p.custom_h = pending.custom_h;
+                p.custom_hz = pending.custom_hz;
+            }
+        });
+    if let Ok(json) = serde_json::to_string(&pref) {
+        inner.cb.on_vdisplay_pref(session_token, &json);
+    }
+}
+
 /// Plan §3.5: Phone's "Auto" virtual display spec is always landscape (`long × short`),
 /// clamped to 1280..=3840 × 720..=2160 (even), refresh rate 60..=240 Hz, DPI 100%.
 fn normalize_phone_spec(screen_w: u16, screen_h: u16, screen_hz: u16) -> VdisplaySpec {
@@ -3581,7 +3820,9 @@ mod keep_tests {
     #[test]
     fn audio_state_json_uses_exact_camel_case_keys() {
         let st = AudioEngineState {
+            session_token: 0,
             device_id: Some("dev".into()),
+            allowed: true,
             enabled: true,
             volume: 75,
             last_nonzero_vol: 75,
@@ -3603,6 +3844,17 @@ mod keep_tests {
             json,
             r#"{"enabled":true,"volume":75,"lastNonzeroVol":75,"channels":2,"lossless":true,"activeRateHz":96000,"hostVolume":0,"hostLastNonzeroVol":65}"#
         );
+    }
+
+    #[test]
+    fn playback_opt_in_does_not_overwrite_device_audio_preference() {
+        let mut st = AudioEngineState { allowed: false, ..Default::default() };
+        assert!(!st.to_cfg().enabled);
+        assert!(st.to_pref().enabled);
+        st.allowed = true;
+        assert!(st.to_cfg().enabled);
+        st.enabled = false;
+        assert!(!st.to_cfg().enabled);
     }
 
     #[test]
@@ -3705,5 +3957,129 @@ mod keep_tests {
         assert!(!should_upgrade_public_relay(PathKind::Relay, false, s10, true, true, true));
         assert!(!should_upgrade_public_relay(PathKind::Public, false, s10, true, true, false));
         assert!(!should_upgrade_public_relay(PathKind::Public, false, s10, false, false, true));
+    }
+
+    #[test]
+    fn temporary_virtual_display_does_not_overwrite_headless_auto_pref() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct NoopCb(AtomicUsize);
+        impl Callback for NoopCb {
+            fn on_devices_updated(&self, _: &str) {}
+            fn on_session_state(&self, _: u64, _: &str, _: &str) {}
+            fn on_stream_info(&self, _: u64, _: i32, _: i32, _: &str, _: i32, _: i32) {}
+            fn on_monitors(&self, _: u64, _: &str, _: i32) {}
+            fn on_windows(&self, _: u64, _: &str) {}
+            fn on_app_icon(&self, _: u64, _: &str, _: &[u8]) {}
+            fn on_window_thumb(&self, _: u64, _: u64, _: &[u8]) {}
+            fn on_stats(&self, _: u64, _: i32, _: i32, _: i32, _: &str) {}
+            fn on_hint(&self, _: u64, _: i32, _: &str) {}
+            fn on_notice(&self, _: u64, _: &str) {}
+            fn on_cursor_shape(&self, _: u64, _: i32, _: i32, _: i32, _: i32, _: i32, _: i32, _: i32, _: &[u8]) {}
+            fn on_cursor_use(&self, _: u64, _: i32) {}
+            fn on_cursor_hidden(&self, _: u64) {}
+            fn on_cursor_meta(&self, _: u64, _: i32) {}
+            fn on_cursor_pos(&self, _: u64, _: bool, _: i32, _: i32) {}
+            fn on_vdriver_status(&self, _: u64, _: i32, _: &str) {}
+            fn on_vdisplay_error(&self, _: u64, _: &str) {}
+            fn on_vdisplay_pref(&self, _: u64, _: &str) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+            fn on_audio_state(&self, _: u64, _: &str) {}
+            fn on_audio_pcm(&self, _: u64, _: i32, _: i32, _: &[u8]) {}
+            fn on_route_changed(&self, _: u64, _: bool) {}
+            fn on_video_frame(&self, _: u64, _: i32, _: bool, _: i32, _: i32, _: i64, _: &[u8]) {}
+        }
+
+        let dir = std::env::temp_dir().join(format!("rc-vdisp-pref-{}", SecretKey::generate().public()));
+        let (secret, mut store) = Store::load(&dir).unwrap();
+        let dev_id = SecretKey::generate().public().to_string();
+        store.save_vdisplay_pref(&dev_id, |p| {
+            p.has_auto = true;
+            p.auto_mode = true;
+        });
+
+        let cb = Arc::new(NoopCb(AtomicUsize::new(0)));
+        let inner = Inner {
+            secret: secret.clone(),
+            me: secret.public(),
+            device_name: Mutex::new("iPad".into()),
+            self_form: AtomicU8::new(FORM_TABLET),
+            last_lan_ifaces: Mutex::new(None),
+            store: Mutex::new(store),
+            relay_active: Mutex::new(BTreeMap::new()),
+            fallback: AtomicBool::new(false),
+            endpoint: Mutex::new(None),
+            rebuild_lock: tokio::sync::Mutex::new(()),
+            peers: Mutex::new(BTreeMap::new()),
+            broadcasts: Mutex::new(Vec::new()),
+            session: Mutex::new(None),
+            session_gen: AtomicU64::new(0),
+            known_virtual_ids: Mutex::new(HashSet::new()),
+            pending_vdisplay: Mutex::new(None),
+            audio: Mutex::new(AudioEngineState::default()),
+            audio_runtime: Arc::new(AudioRuntime::new(false, 100)),
+            cb: cb.clone(),
+            detoured: AtomicBool::new(false),
+            bg_tx: watch::channel(false).0,
+            background_gen: AtomicU64::new(0),
+            guests_wake: Arc::new(Notify::new()),
+        };
+
+        // Temporary display creation does not stage or save headless preferences.
+        let temp_mon = MonitorDesc {
+            name: "TEMP".into(),
+            id: "virtual-temp".into(),
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+            primary: false,
+            rotation: 0,
+            hz: 60,
+            is_virtual: true,
+            kind: rc_proto::proto::VDISP_KIND_TEMP,
+            slot: 1,
+        };
+        apply_vdisplay_monitors(&inner, 10, &[temp_mon]);
+        let saved = inner.store.lock().unwrap().vdisplay_pref(&dev_id);
+        assert!(saved.auto_mode && saved.has_auto);
+        assert_eq!(cb.0.load(Ordering::Relaxed), 0);
+
+        // Pending custom auto-display stays uncommitted until host confirms a new Auto monitor.
+        *inner.pending_vdisplay.lock().unwrap() = Some(PendingAutoVdisplay {
+            session_token: 10,
+            device_id: dev_id.clone(),
+            known_virtual_ids: HashSet::from(["virtual-temp".to_string()]),
+            mark_has_auto: true,
+            auto_mode: false,
+            custom_w: 1080,
+            custom_h: 1920,
+            custom_hz: 90,
+        });
+        // Unrelated monitor list or error leaves saved pref untouched.
+        apply_vdisplay_monitors(&inner, 10, &[]);
+        assert!(inner.store.lock().unwrap().vdisplay_pref(&dev_id).auto_mode);
+        // Confirmed new Auto monitor persists the staged custom spec.
+        let auto_mon = MonitorDesc {
+            name: "AUTO".into(),
+            id: "virtual-auto".into(),
+            x: 0,
+            y: 0,
+            width: 1080,
+            height: 1920,
+            primary: false,
+            rotation: 0,
+            hz: 90,
+            is_virtual: true,
+            kind: VDISP_KIND_AUTO,
+            slot: 2,
+        };
+        apply_vdisplay_monitors(&inner, 10, &[auto_mon]);
+        let committed = inner.store.lock().unwrap().vdisplay_pref(&dev_id);
+        assert!(committed.has_auto && !committed.auto_mode);
+        assert_eq!((committed.custom_w, committed.custom_h, committed.custom_hz), (1080, 1920, 90));
+        assert_eq!(cb.0.load(Ordering::Relaxed), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

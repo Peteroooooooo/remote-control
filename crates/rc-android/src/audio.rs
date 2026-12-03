@@ -196,11 +196,12 @@ pub fn spawn_audio_worker(
     stop: Arc<AtomicBool>,
     cb: Arc<dyn Callback>,
     on_rate_changed: Arc<dyn Fn(u32) + Send + Sync>,
+    session_token: u64,
 ) {
     let _ = std::thread::Builder::new()
         .name("rc-audio-worker".into())
         .spawn(move || {
-            run_audio_worker(rx, runtime, stop, cb, on_rate_changed);
+            run_audio_worker(rx, runtime, stop, cb, on_rate_changed, session_token);
         });
 }
 
@@ -210,6 +211,7 @@ fn run_audio_worker(
     stop: Arc<AtomicBool>,
     cb: Arc<dyn Callback>,
     on_rate_changed: Arc<dyn Fn(u32) + Send + Sync>,
+    session_token: u64,
 ) {
     let Ok(mut decoder) = Decoder::new(2) else {
         tracing::warn!("failed to initialize Opus decoder");
@@ -487,7 +489,7 @@ fn run_audio_worker(
                             pcm24_f32.truncate(n_frames * ch);
                             apply_gain_ramp(&mut pcm24_f32, ch, active_rate, &mut cur_gain, target_gain);
                             pcm_f32_to_i16_le(&pcm24_f32, &mut pcm16_out);
-                            cb.on_audio_pcm(active_rate as i32, pkt.ch as i32, &pcm16_out);
+                            cb.on_audio_pcm(session_token, active_rate as i32, pkt.ch as i32, &pcm16_out);
                             let dur = Duration::from_secs_f64(n_frames as f64 / active_rate as f64);
                             let base = playout_end.filter(|&t| t > now).unwrap_or(now);
                             playout_end = Some(base + dur);
@@ -497,7 +499,7 @@ fn run_audio_worker(
                         let samples = &mut decode_buf[..n_frames * ch];
                         apply_gain_ramp(samples, ch, SAMPLE_RATE, &mut cur_gain, target_gain);
                         pcm_f32_to_i16_le(samples, &mut pcm16_out);
-                        cb.on_audio_pcm(SAMPLE_RATE as i32, pkt.ch as i32, &pcm16_out);
+                        cb.on_audio_pcm(session_token, SAMPLE_RATE as i32, pkt.ch as i32, &pcm16_out);
                         let dur = Duration::from_secs_f64(n_frames as f64 / SAMPLE_RATE as f64);
                         let base = playout_end.filter(|&t| t > now).unwrap_or(now);
                         playout_end = Some(base + dur);
@@ -521,7 +523,7 @@ fn run_audio_worker(
                             let samples = &mut decode_buf[..FRAME_SAMPLES * ch];
                             apply_gain_ramp(samples, ch, SAMPLE_RATE, &mut cur_gain, target_gain);
                             pcm_f32_to_i16_le(samples, &mut pcm16_out);
-                            cb.on_audio_pcm(SAMPLE_RATE as i32, dec_ch as i32, &pcm16_out);
+                            cb.on_audio_pcm(session_token, SAMPLE_RATE as i32, dec_ch as i32, &pcm16_out);
                             let dur = Duration::from_secs_f64(FRAME_SAMPLES as f64 / SAMPLE_RATE as f64);
                             let base = playout_end.filter(|&t| t > now).unwrap_or(now);
                             playout_end = Some(base + dur);

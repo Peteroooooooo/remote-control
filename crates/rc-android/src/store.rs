@@ -2,6 +2,8 @@
 
 use std::{
     collections::BTreeMap,
+    fs::{self, File},
+    io::{ErrorKind, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
 };
@@ -163,8 +165,13 @@ pub struct Store {
 }
 
 impl Store {
+    #[cfg(test)]
     pub fn load(dir: &Path) -> Result<(SecretKey, Self)> {
-        std::fs::create_dir_all(dir)
+        Self::load_with_notice(dir, |message| panic!("{message}"))
+    }
+
+    pub fn load_with_notice(dir: &Path, notice: impl FnOnce(&str)) -> Result<(SecretKey, Self)> {
+        fs::create_dir_all(dir)
             .with_context(|| format!("create files dir {}", dir.display()))?;
         let key_path = dir.join("device.key");
         let key = if let Ok(bytes) = std::fs::read(&key_path) {
@@ -181,9 +188,24 @@ impl Store {
         };
 
         let store_path = dir.join("store.json");
-        let data = match std::fs::read_to_string(&store_path) {
-            Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
-            Err(_) => StoreData::default(),
+        let data = match fs::read(&store_path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(data) => data,
+                Err(err) => {
+                    let mut backup = dir.join("store.json.bad");
+                    let mut suffix = 1;
+                    while backup.try_exists()? {
+                        backup = dir.join(format!("store.json.bad.{suffix}"));
+                        suffix += 1;
+                    }
+                    fs::rename(&store_path, &backup)
+                        .with_context(|| format!("preserve unreadable store as {}", backup.display()))?;
+                    notice(&format!("Could not read saved devices and relays ({err}). The original file is at {}.", backup.display()));
+                    StoreData::default()
+                }
+            },
+            Err(err) if err.kind() == ErrorKind::NotFound => StoreData::default(),
+            Err(err) => return Err(err).with_context(|| format!("read {}", store_path.display())),
         };
 
         Ok((
@@ -198,16 +220,23 @@ impl Store {
     /// Written to a temporary file and renamed over `store.json`, so the app
     /// being killed mid-write never leaves an empty or cut-off store behind.
     pub fn save(&self) {
-        use std::io::Write;
-        let Ok(json) = serde_json::to_string_pretty(&self.data) else {
-            return;
-        };
-        let tmp = self.dir.join("store.json.tmp");
-        let written = std::fs::File::create(&tmp)
-            .and_then(|mut f| f.write_all(json.as_bytes()).and_then(|()| f.sync_all()));
-        if written.is_ok() {
-            let _ = std::fs::rename(&tmp, self.dir.join("store.json"));
+        if let Err(err) = self.write_atomic() {
+            tracing::error!("Could not save {}: {err:#}", self.dir.join("store.json").display());
         }
+    }
+
+    // The engine holds its store mutex through the write and rename.
+    fn write_atomic(&self) -> Result<()> {
+        let tmp = self.dir.join("store.json.tmp");
+        let bytes = serde_json::to_vec_pretty(&self.data)?;
+        let mut file = File::create(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(tmp, self.dir.join("store.json"))?;
+        #[cfg(unix)]
+        File::open(&self.dir)?.sync_all()?;
+        Ok(())
     }
 
     pub fn own_relay_urls(&self) -> Vec<RelayUrl> {
@@ -311,6 +340,25 @@ impl Store {
         }
         self.data.own_relays.insert(0, strings);
         self.save();
+    }
+
+    /// Removes a self-hosted relay group by any of its URLs and clears its primary designation.
+    pub fn remove_own_relay(&mut self, url: &str) -> bool {
+        let before = self.data.own_relays.len();
+        let removed_primary = self
+            .data
+            .own_relays
+            .iter()
+            .any(|g| Self::group_matches(g, url) && self.is_primary_group(g));
+        self.data.own_relays.retain(|g| !Self::group_matches(g, url));
+        if self.data.own_relays.len() == before {
+            return false;
+        }
+        if removed_primary {
+            self.data.primary_relay = None;
+        }
+        self.save();
+        true
     }
 
     pub fn upsert_device(
@@ -564,6 +612,52 @@ mod tests {
         let (_, reloaded) = Store::load(&dir).unwrap();
         assert_eq!(reloaded.own_relay_urls().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_store_is_preserved_and_a_failed_save_leaves_the_last_good_file() {
+        let dir = std::env::temp_dir().join(format!("rc-store-{}", SecretKey::generate().public()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("store.json");
+        let tmp = dir.join("store.json.tmp");
+        let bad = dir.join("store.json.bad");
+        fs::write(&path, [0xff]).unwrap();
+        let mut notice = String::new();
+        let (_, mut store) = Store::load_with_notice(&dir, |msg| notice = msg.to_owned()).unwrap();
+        assert!(notice.contains("store.json.bad"));
+        assert_eq!(fs::read(&bad).unwrap(), [0xff]);
+        assert!(!path.exists());
+        fs::write(&tmp, b"interrupted write").unwrap();
+        store.data.forgotten.push("one".into());
+        store.write_atomic().unwrap();
+        assert!(!tmp.exists());
+        fs::create_dir(&tmp).unwrap();
+        store.data.forgotten.push("two".into());
+        assert!(store.write_atomic().is_err());
+        let (_, saved) = Store::load(&dir).unwrap();
+        assert_eq!(saved.data.forgotten, ["one"]);
+        assert_eq!(fs::read(&bad).unwrap(), [0xff]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn remove_own_relay_deletes_matching_group_and_clears_primary() {
+        let dir = std::env::temp_dir().join(format!("rc-store-relay-{}", SecretKey::generate().public()));
+        let (_, mut store) = Store::load(&dir).unwrap();
+        let a: RelayUrl = "https://relay-a.example.com:7843/".parse().unwrap();
+        let a_alt: RelayUrl = "https://198.51.100.10:7843/".parse().unwrap();
+        let b: RelayUrl = "https://relay-b.example.com:7843/".parse().unwrap();
+        store.add_own_relay(&[a.clone(), a_alt.clone()]);
+        store.add_own_relay(std::slice::from_ref(&b));
+        assert!(store.set_primary(Some(a.as_str())));
+        assert!(!store.remove_own_relay("https://missing.example.com:7843/"));
+        assert!(store.remove_own_relay(a_alt.as_str()));
+        let (_, reloaded) = Store::load(&dir).unwrap();
+        assert_eq!(reloaded.data.own_relays, [vec![b.to_string()]]);
+        assert!(reloaded.primary_group().is_none());
+        assert!(store.remove_own_relay(b.as_str()));
+        assert!(store.data.own_relays.is_empty());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
