@@ -67,6 +67,23 @@ const FALLBACK_AFTER: Duration = Duration::from_secs(10);
 const FALLBACK_EVERY: Duration = Duration::from_secs(5);
 const GUESTS_RETRY: Duration = Duration::from_secs(30);
 
+fn pairing_feedback(meet: Result<()>, has_direct: bool) -> Result<&'static str> {
+    match meet {
+        Ok(()) => Ok("连接码已识别，正在与对方握手…"),
+        Err(e) if e.is::<rc_relay::client::RelayUnreachable>() => {
+            if has_direct {
+                Ok("连接码已识别。中转未响应，正在尝试直连电脑…")
+            } else {
+                Err(anyhow!("连接码已识别，但中转未响应，也没有可用的直连地址。请让两台设备连同一 Wi-Fi，或检查中转网络后重试。"))
+            }
+        }
+        Err(e) if e.downcast_ref::<rc_relay::api::Refusal>() == Some(&rc_relay::api::Refusal::UnknownInvite) => {
+            Err(anyhow!("中转未找到有效邀请，连接码可能已用过或过期。请在电脑上生成新码。"))
+        }
+        Err(e) => Err(anyhow!("连接码已识别，但中转握手失败：{e:#}")),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ask {
     None,
@@ -886,10 +903,11 @@ impl Engine {
             let res = self.rt.block_on(async move {
                 let mut invite_relays = Vec::new();
                 let mut home_relays = Vec::new();
+                let mut meet = Ok(());
                 match &cc.find {
                     Find::Relay(urls) => {
                         rc_relay::tls::learn_all(urls);
-                        tokio::time::timeout(
+                        meet = tokio::time::timeout(
                             CODE_NET_TIMEOUT,
                             rc_relay::client::meet(
                                 urls,
@@ -901,7 +919,7 @@ impl Engine {
                             ),
                         )
                         .await
-                        .map_err(|_| anyhow!("中转握手超时，请检查网络"))??;
+                        .unwrap_or_else(|_| Err(rc_relay::client::RelayUnreachable.into()));
                         invite_relays = urls.clone();
                         home_relays = urls.clone();
                     }
@@ -913,6 +931,11 @@ impl Engine {
                     Find::Nowhere => {}
                 }
 
+                let has_direct = meet.is_err() && (
+                    inner.peers.lock().unwrap().get(&target).and_then(PeerState::lan_addr).is_some()
+                    || !net_util::usable_here(cc.addrs.clone()).is_empty()
+                );
+                let feedback = pairing_feedback(meet, has_direct)?;
                 let wake = {
                     let mut peers = inner.peers.lock().unwrap();
                     let p = peers.entry(target).or_insert_with(PeerState::new);
@@ -948,20 +971,22 @@ impl Engine {
                 inner.guests_wake.notify_one();
                 emit_devices(&inner);
                 wake.notify_one();
-                Ok::<(), anyhow::Error>(())
+                Ok::<_, anyhow::Error>(feedback)
             });
-            ensure_peer_loop(&self.rt, self.inner.clone(), target);
             return match res {
-                Ok(()) => PasteResult {
-                    ok: true,
-                    kind: "conn".into(),
-                    message: "连接码已识别，正在与对方握手…".into(),
-                    device_id: Some(target.to_string()),
-                },
+                Ok(message) => {
+                    ensure_peer_loop(&self.rt, self.inner.clone(), target);
+                    PasteResult {
+                        ok: true,
+                        kind: "conn".into(),
+                        message: message.into(),
+                        device_id: Some(target.to_string()),
+                    }
+                }
                 Err(e) => PasteResult {
                     ok: false,
                     kind: "conn".into(),
-                    message: format!("连接码处理失败: {e:#}"),
+                    message: e.to_string(),
                     device_id: None,
                 },
             };
@@ -3446,6 +3471,27 @@ mod keep_tests {
 
     fn url(s: &str) -> RelayUrl {
         s.parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn pairing_with_an_unreachable_relay_needs_a_direct_candidate() {
+        // 只完成 TCP 建连，不应答 TLS；验证真实 HTTP 超时经过 race 之后仍可分类。
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay = url(&format!("https://{}/", socket.local_addr().unwrap()));
+        let device = SecretKey::generate();
+        let error = rc_relay::client::meet(&[relay], &device, "test", &rc_relay::tls::ca(),
+            SecretKey::generate().public(), [0; 8]).await.unwrap_err();
+        assert!(error.is::<rc_relay::client::RelayUnreachable>(), "{error:#}");
+        assert!(pairing_feedback(Err(error), true).unwrap().contains("尝试直连"));
+        assert!(pairing_feedback(Err(rc_relay::client::RelayUnreachable.into()), false).is_err());
+    }
+
+    #[test]
+    fn pairing_does_not_override_a_relay_answer() {
+        assert!(pairing_feedback(Ok(()), false).is_ok());
+        for error in [rc_relay::api::Refusal::UnknownInvite.into(), rc_relay::api::Refusal::NotOwner.into(), anyhow!("unexpected response")] {
+            assert!(pairing_feedback(Err(error), true).is_err());
+        }
     }
 
     #[test]
