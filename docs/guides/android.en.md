@@ -44,7 +44,7 @@ You land on the PC's home page (**Liquid Glass PC Hub**): the top bar shows the 
 | `1.0×` | Current zoom; appears when zoomed, tap to reset |
 | ⌨ | Opens the shortcut bar and input box without automatically popping up the phone IME (tap **Phone KB** / **PC KB** or the input box as needed); both wheels remain visible while typing |
 | ⟳ | Rotate between landscape and portrait |
-| `…` | Connection stats (latency, fps, Direct/Relay), quality (resolution / fps / bitrate cap), Relay only, and "Show FPS & latency" (persistent corner HUD) |
+| `…` | Connection stats (latency, fps, Direct/Relay), quality (resolution / fps / bitrate cap), Displays & **Privacy Screen** (**My Devices** only, with auto-enable on connect), Relay only, and "Show FPS & latency" (persistent corner HUD) |
 
 ## 4. Trackpad mode
 

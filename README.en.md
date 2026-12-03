@@ -36,9 +36,9 @@
 
 - **Native AI Agent & CLI**: One-click Skill install lets Claude Code / Codex call `devices`, `shell`, `exec`, and `cp` across your Windows PCs, reusing lobby connections and permissions.
 - **High-FPS Desktop & Virtual Displays**: GPU hardware codec, up to 144 fps, HEVC 4:4:4 crisp text (Windows), and lossless 24-bit PCM audio; built-in SudoVDA virtual display driver (one-click install when needed), cross-display window pulling, clipboard file/folder sync, and lock-screen / UAC control.
-- **Privacy Screen**: One click blanks the host's physical monitors and locks out local mouse and keyboard input so nobody nearby can see or touch your session. If the connection drops for more than 12 seconds, Windows locks itself before turning the screens back on; crashes or reboots also recover displays automatically, and desktop icons stay where you left them.
+- **Privacy Screen**: One click blanks the host's physical monitors and locks out local mouse and keyboard input so nobody nearby can see or touch your session (available to **My Devices** only, with optional per-PC auto-enable on connect). If the connection drops for more than 12 seconds, Windows locks itself before turning the screens back on; crashes or reboots also recover displays automatically, and desktop icons stay where you left them.
 - **Android PC Hub (~7.2 MB)**: Liquid Glass hub + macOS-style Dock + display switcher; supports **Trackpad & Direct-Touch modes**, two-finger scroll, stylus input, and 3-minute background keep-alive. See [Android Guide](docs/guides/android.en.md).
-- **Native Glass UI, Portable Single Exe**: Native Windows 11 Acrylic / Mica Light & Dark themes + QR share card; ~23 MB single `.exe`, zero accounts, no update nags.
+- **Native Glass UI, Portable Single Exe**: Native Windows 11 Acrylic / Mica Light, Dark, and custom ambient themes + QR share card; ~23 MB single `.exe`, zero accounts, no update nags.
 - **Weak-Network Resilience & Multi-Relay Failover**: Built on QUIC with floored BBRv3 congestion control plus FEC and fast retransmission for steadier streams over mobile hotspots and cross-border links; self-hosted `rc-relay` adds a UDP fast path and fast multi-relay failover.
 - **End-to-End Encrypted + Built-in Doctor**: QUIC TLS with local Ed25519 keys everywhere; built-in **Network Diagnostics** (`remote-control doctor`) inspects IPv6, NAT, firewall, and relays in one click.
 
@@ -62,7 +62,7 @@
 
 ## Current Limitations
 
-- **Narrow platform coverage**: Desktop only supports **Windows 10/11 (x86_64)** — no macOS, Linux desktop, Windows ARM64, or web client (Linux is server-only for `rc-relay`). Mobile only supports **Android 10+ (arm64) as a controller** (cannot be controlled), with no iOS / iPadOS app.
+- **Narrow platform coverage**: Desktop only supports **Windows 10/11 (x86_64)** — no macOS, Linux desktop, Windows ARM64, or web client (Linux is server-only for `rc-relay`). Mobile officially supports **Android 10+ (arm64) as a controller** (cannot be controlled), with no official iOS / iPadOS release (a sideload-only test build is maintained on the `ios` branch).
 - **No free public relay**: Public iroh nodes only exchange hole-punching addresses and never forward video or input. If both sides sit behind symmetric NAT or block all UDP, **you must self-host `rc-relay`**.
 - **Limited gaming & peripheral support**: No gamepad passthrough, no true HDR passthrough (HDR hosts are tone-mapped to SDR), no AV1 encoding, and no USB or printer redirection; HEVC 4:4:4 currently requires hardware support on both Windows ends.
 - **One-way audio & single-window view**: Audio streams host → controller only (no mic passthrough); only one controller can drive a host at a time, and each viewer window shows one screen at a time (no tiled multi-monitor windows), with no Wake-on-LAN.
@@ -96,11 +96,11 @@ Download `remote-control.exe` from [GitHub Releases](https://github.com/Peterooo
 - **Across Networks**: Click **Copy Connection Code** (or the split QR button to show a QR code / copy a share card), then press `Ctrl+V` on the controller. Codes are single-use and valid for 1 hour.
 - **Frequent Devices**: Click **Remember** to pair as **Trusted Devices**; promote to **My Devices** (`···` menu) for prompt-free double-click access.
 - **Virtual Displays & Window Pulling**: Install the driver and create virtual screens on headless PCs in **Settings → Virtual Displays** or the viewer toolbar's display menu, and pull windows from other displays with one click.
-- **Privacy Screen**: Toggle it in one click from the **Displays** menu in the desktop toolbar or Android menu (requires the SudoVDA virtual display driver). Turning it on blanks the host's physical monitors and blocks local mouse/keyboard input while you keep working normally, then restores the screens and desktop icon positions when you turn it off. If you disconnect unexpectedly and don't reconnect within 12 seconds, the host locks Windows first before bringing the monitors back—and even after a crash or reboot, displays come back automatically.
+- **Privacy Screen**: Available for **My Devices** only. Toggle it in one click from the **Displays** menu in the desktop toolbar or Android menu (requires the SudoVDA virtual display driver), or turn on **Auto-enable on connect** per PC so it blanks the host screen automatically every time you connect. Turning it on hides the desktop and blocks local mouse/keyboard input, then restores screens and desktop icon positions when turned off; if you disconnect for more than 12 seconds, Windows locks first before bringing the monitors back—and crashes or reboots recover displays automatically too.
 
 ### 2. Control a PC from Your Phone / Tablet
 
-Install `remote-control.apk` (~7.2 MB, Android 10+, arm64). LAN PCs appear automatically; across networks, tap **+** to paste a code or **scan a QR code / pick a QR image from your gallery** (long-press **+** for direct scan).
+Install `remote-control.apk` (~7.2 MB, Android 10+, arm64). LAN PCs appear automatically; across networks, tap **+** to paste a code or **scan a QR code offline / pick a QR image from your gallery** (no Google Play Services required; long-press **+** for direct scan).
 
 - Connects into the **PC Hub** (live preview + display switcher + running window cards + bottom Dock): tap once to focus, tap again for full screen. Full screen includes **Trackpad & Direct-Touch modes**, two-finger scroll, and stylus support — see the [Android Guide](docs/guides/android.en.md) for all gestures.
 
