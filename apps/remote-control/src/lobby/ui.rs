@@ -1933,6 +1933,7 @@ struct Item<'a> {
     title_badge: Option<(&'a str, Color32, Color32)>,
     desc: Option<(&'a str, Color32)>,
     desc_suffix: Option<(String, Color32)>,
+    device_id: Option<&'a str>,
     lead: Lead,
     /// The card's first line: no divider above.
     first: bool,
@@ -1952,6 +1953,7 @@ impl<'a> Item<'a> {
             title_badge: None,
             desc: None,
             desc_suffix: None,
+            device_id: None,
             lead,
             first: false,
             enabled: true,
@@ -1996,7 +1998,7 @@ impl<'a> Item<'a> {
         self
     }
 
-    /// Returns the "?" after the title, if it has one.
+    /// Returns the interactive subtitle or title info button, when present.
     fn show(self, ui: &mut egui::Ui, right: impl FnOnce(&mut egui::Ui)) -> Option<egui::Response> {
         // padding 10 14 10 16, an 18px icon, 14px to the text.
         const LEFT: f32 = 16.0;
@@ -2024,7 +2026,14 @@ impl<'a> Item<'a> {
             }
             ui.painter().layout_job(job)
         });
-        let text_h = title_h + desc.as_ref().map_or(0.0, |g| g.size().y);
+        let id_label = self.device_id.map(|id| {
+            let short = match (id.get(..4), id.get(id.len().saturating_sub(4)..)) {
+                (Some(first), Some(last)) if id.len() > 8 => format!("{first}…{last}"),
+                _ => id.to_owned(),
+            };
+            ui.painter().layout_no_wrap(format!("ID: {short}"), FontId::monospace(12.0), c.text2)
+        });
+        let text_h = title_h + if id_label.is_some() { 18.0 } else { desc.as_ref().map_or(0.0, |g| g.size().y) };
         let h = (text_h + 20.0).max(if self.sub { 54.0 } else { 60.0 });
         let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
         if !self.first {
@@ -2055,6 +2064,19 @@ impl<'a> Item<'a> {
             p.rect_filled(Rect::from_min_size(pos2(bx, by), vec2(bw, bh)), bh / 2.0, bg);
             p.galley(pos2(bx + 7.0, by + 1.0), g, fg);
         }
+        let id_response = id_label.map(|g| {
+            let at = Rect::from_min_size(pos2(x, y + title_h), vec2(g.size().x + 21.0, 18.0));
+            let r = ui.interact(at, resp.id.with("device-id"), Sense::click());
+            let label = tr("复制完整设备 ID", "Copy full device ID");
+            r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+            let color = if r.hovered() || r.has_focus() { w_accent_text() } else { c.text2 };
+            p.galley_with_override_text_color(pos2(x, at.center().y - g.size().y / 2.0), g, color);
+            glyph(&p, pos2(at.right() - 9.0, at.center().y), ic::COPY, 12.0, color);
+            r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr(
+                "点击复制完整设备 ID，用于批量部署授权",
+                "Copy the full device ID to authorize this controller during deployment",
+            ))
+        });
         if let Some(g) = desc {
             p.galley(pos2(x, y + title_h), g, c.text2);
         }
@@ -2085,7 +2107,7 @@ impl<'a> Item<'a> {
         // The scope moves the cursor to below what it holds, which sits in
         // the middle of the line (or is nothing): the next line starts below this one.
         ui.advance_cursor_after_rect(rect);
-        info
+        id_response.or(info)
     }
 }
 
@@ -5847,8 +5869,13 @@ impl App {
         let self_resp = group_highlighted(ui, self_hi, |ui| {
             let name = &mut self.name;
             let saved = &mut self.saved;
-            Item::new(Lead::Icon(ic::RENAME), tr("设备名称", "Device Name"))
-                .desc(tr("其他设备看到的本机名称", "Name shown to other devices"))
+            let mut name_row = Item::new(Lead::Icon(ic::RENAME), tr("设备名称", "Device Name"));
+            if snap.me.is_empty() {
+                name_row = name_row.desc(tr("其他设备看到的本机名称", "Name shown to other devices"));
+            } else {
+                name_row.device_id = Some(&snap.me);
+            }
+            let copy_id = name_row
                 .first(true)
                 .right_width(276.0)
                 .show(ui, |ui| {
@@ -5886,27 +5913,9 @@ impl App {
                         ui.painter().galley(at, g, pal().green.gamma_multiply(k.clamp(0.0, 1.0)));
                     }
                 });
-            if !snap.me.is_empty() {
-                let short_id = if snap.me.len() > 16 {
-                    format!("{}…{}", &snap.me[..8], &snap.me[snap.me.len() - 8..])
-                } else {
-                    snap.me.clone()
-                };
-                Item::new(Lead::Icon(ic::COPY), tr("设备 ID", "Device ID"))
-                    .desc(tr(
-                        "用于批量部署免确认授权（remote-control set allow <ID>）",
-                        "For batch deployment auto-accept (remote-control set allow <ID>)",
-                    ))
-                    .right_width(276.0)
-                    .show(ui, |ui| {
-                        if Btn::new(tr("复制", "Copy")).height(28.0).show(ui).clicked() {
-                            ui.ctx().copy_text(snap.me.clone());
-                            theme_toast = Some(tr("已复制本机设备 ID", "Device ID copied").into());
-                        }
-                        ui.add_space(6.0);
-                        ui.label(RichText::new(&short_id).font(FontId::monospace(12.5)).color(pal().text2))
-                            .on_hover_text(&snap.me);
-                    });
+            if copy_id.is_some_and(|r| r.clicked()) {
+                ui.ctx().copy_text(snap.me.clone());
+                theme_toast = Some(tr("已复制本机设备 ID", "Device ID copied").into());
             }
             let cur_lang = i18n::pref();
             Item::new(Lead::Icon(ic::GLOBE), tr("语言", "Language"))
