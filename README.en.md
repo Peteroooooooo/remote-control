@@ -10,7 +10,7 @@
   <p><strong>Single-exe, P2P-first Windows remote desktop, terminal &amp; AI Agent cross-device control tool</strong></p>
   <p>
     Built with Rust &amp; iroh. No accounts, native frosted-glass UI;<br />
-    144 fps / 4:4:4 / SudoVDA virtual displays, Android Hub (Trackpad &amp; Direct-Touch modes), and <strong>Claude Code / Codex</strong> cross-device command &amp; file control.<br />
+    144 fps / 4:4:4 / SudoVDA virtual displays &amp; privacy screen, Android Hub (Trackpad &amp; Direct-Touch modes), and <strong>Claude Code / Codex</strong> cross-device command &amp; file control.<br />
     Direct P2P first, tuned for packet loss on weak networks; when hole-punching fails, <strong>self-hosted relay only (no free public relay)</strong>.
   </p>
   <p>
@@ -36,6 +36,7 @@
 
 - **Native AI Agent & CLI**: One-click Skill install lets Claude Code / Codex call `devices`, `shell`, `exec`, and `cp` across your Windows PCs, reusing lobby connections and permissions.
 - **High-FPS Desktop & Virtual Displays**: GPU hardware codec, up to 144 fps, HEVC 4:4:4 crisp text (Windows), and lossless 24-bit PCM audio; built-in SudoVDA virtual display driver (one-click install when needed), cross-display window pulling, clipboard file/folder sync, and lock-screen / UAC control.
+- **Privacy Screen**: One click blanks the host's physical monitors and locks out local mouse and keyboard input so nobody nearby can see or touch your session. If the connection drops for more than 12 seconds, Windows locks itself before turning the screens back on; crashes or reboots also recover displays automatically, and desktop icons stay where you left them.
 - **Android PC Hub (~7.2 MB)**: Liquid Glass hub + macOS-style Dock + display switcher; supports **Trackpad & Direct-Touch modes**, two-finger scroll, stylus input, and 3-minute background keep-alive. See [Android Guide](docs/guides/android.en.md).
 - **Native Glass UI, Portable Single Exe**: Native Windows 11 Acrylic / Mica Light & Dark themes + QR share card; ~23 MB single `.exe`, zero accounts, no update nags.
 - **Weak-Network Resilience & Multi-Relay Failover**: Built on QUIC with floored BBRv3 congestion control plus FEC and fast retransmission for steadier streams over mobile hotspots and cross-border links; self-hosted `rc-relay` adds a UDP fast path and fast multi-relay failover.
@@ -49,7 +50,7 @@
 | --- | --- | --- | --- | --- | --- |
 | **AI Agent / CLI** | **Native `devices`/`shell`/`exec`/`cp` + Skill** | None | None | None | None |
 | **Video & Audio** | 144 fps · 4:4:4 · 24-bit lossless | Up to 120 fps · 4:4:4 | **120+ fps · 4:4:4 · True HDR** | Up to 4K 144 fps (paid tier) | Free tier caps quality / FPS |
-| **Virtual & Multi-Display** | Built-in SudoVDA (on-demand install) + window pulling | Supported (IDD) | Supported (Apollo bundles SudoVDA; stock Sunshine needs driver) | Supported (paid tier) | Paid tier only |
+| **Virtual & Multi-Display** | Built-in SudoVDA (on-demand install) + Privacy Screen + window pulling | Supported (IDD) | Supported (Apollo bundles SudoVDA; stock Sunshine needs driver) | Supported (paid tier) | Paid tier only |
 | **Mobile UX** | PC Hub + Dock + **Trackpad / Direct-Touch modes** | Standard full-screen | Standard full-screen | Full-screen + game overlay | Standard full-screen |
 | **Gamepad Support** | No | No | **Native multi-gamepad** | **Native gamepad / virtual pad** | Paid tier only |
 | **Account & License** | No account · Open-source | No account · Open-source | No account · Open-source | Phone login · Closed-source | Account required · Closed-source / free limits |
@@ -64,7 +65,7 @@
 - **Narrow platform coverage**: Desktop only supports **Windows 10/11 (x86_64)** — no macOS, Linux desktop, Windows ARM64, or web client (Linux is server-only for `rc-relay`). Mobile only supports **Android 10+ (arm64) as a controller** (cannot be controlled), with no iOS / iPadOS app.
 - **No free public relay**: Public iroh nodes only exchange hole-punching addresses and never forward video or input. If both sides sit behind symmetric NAT or block all UDP, **you must self-host `rc-relay`**.
 - **Limited gaming & peripheral support**: No gamepad passthrough, no true HDR passthrough (HDR hosts are tone-mapped to SDR), no AV1 encoding, and no USB or printer redirection; HEVC 4:4:4 currently requires hardware support on both Windows ends.
-- **One-way audio & single-window view**: Audio streams host → controller only (no mic passthrough); only one controller can drive a host at a time, and each viewer window shows one screen at a time (no tiled multi-monitor windows), with no privacy black-screen or Wake-on-LAN.
+- **One-way audio & single-window view**: Audio streams host → controller only (no mic passthrough); only one controller can drive a host at a time, and each viewer window shows one screen at a time (no tiled multi-monitor windows), with no Wake-on-LAN.
 
 ---
 
@@ -95,6 +96,7 @@ Download `remote-control.exe` from [GitHub Releases](https://github.com/Peterooo
 - **Across Networks**: Click **Copy Connection Code** (or the split QR button to show a QR code / copy a share card), then press `Ctrl+V` on the controller. Codes are single-use and valid for 1 hour.
 - **Frequent Devices**: Click **Remember** to pair as **Trusted Devices**; promote to **My Devices** (`···` menu) for prompt-free double-click access.
 - **Virtual Displays & Window Pulling**: Install the driver and create virtual screens on headless PCs in **Settings → Virtual Displays** or the viewer toolbar's display menu, and pull windows from other displays with one click.
+- **Privacy Screen**: Toggle it in one click from the **Displays** menu in the desktop toolbar or Android menu (requires the SudoVDA virtual display driver). Turning it on blanks the host's physical monitors and blocks local mouse/keyboard input while you keep working normally, then restores the screens and desktop icon positions when you turn it off. If you disconnect unexpectedly and don't reconnect within 12 seconds, the host locks Windows first before bringing the monitors back—and even after a crash or reboot, displays come back automatically.
 
 ### 2. Control a PC from Your Phone / Tablet
 
