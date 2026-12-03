@@ -181,6 +181,7 @@ static VDRIVER: Mutex<(u8, String)> = Mutex::new((VDRIVER_NOT_INSTALLED, String:
 static VDISP_ERR: Mutex<Option<String>> = Mutex::new(None);
 /// True when host privacy screen is active (`Msg::PrivacyScreenState`).
 static PRIVACY_SCREEN: AtomicBool = AtomicBool::new(false);
+static PRIVACY_ALLOWED: AtomicBool = AtomicBool::new(true);
 static PRIVACY_REQUEST: Mutex<Option<(bool, std::time::Instant)>> = Mutex::new(None);
 /// Last privacy screen error sent by host (`Msg::PrivacyScreenState`).
 static PRIVACY_ERR: Mutex<Option<String>> = Mutex::new(None);
@@ -335,15 +336,20 @@ pub fn no_display() -> bool {
     NO_DISPLAY.load(Ordering::SeqCst)
 }
 
-pub fn set_privacy_screen(on: bool, error: String) {
+pub fn set_privacy_screen(on: bool, error: String, allowed: bool) {
     *PRIVACY_REQUEST.lock().unwrap() = None;
     PRIVACY_SCREEN.store(on, Ordering::SeqCst);
+    PRIVACY_ALLOWED.store(allowed, Ordering::SeqCst);
     *PRIVACY_ERR.lock().unwrap() = (!error.is_empty()).then_some(error);
     crate::toolbar::on_privacy_changed();
 }
 
 pub fn privacy_screen() -> bool {
     PRIVACY_SCREEN.load(Ordering::SeqCst)
+}
+
+pub fn privacy_allowed() -> bool {
+    PRIVACY_ALLOWED.load(Ordering::SeqCst)
 }
 
 pub fn privacy_error() -> Option<String> {
@@ -540,8 +546,6 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
         bail!("only one session window per process");
     }
     HAS_FRAME.store(false, Ordering::Release);
-    PRIVACY_SCREEN.store(false, Ordering::SeqCst);
-    *PRIVACY_ERR.lock().unwrap() = None;
     unsafe {
         let inst = GetModuleHandleW(None)?;
         let class = w!("remote-control-session");

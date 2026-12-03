@@ -311,6 +311,7 @@ pub struct VdisplayPref {
     pub custom_w: u16,
     pub custom_h: u16,
     pub custom_hz: u16,
+    pub auto_privacy: bool,
 }
 
 impl Default for VdisplayPref {
@@ -322,6 +323,7 @@ impl Default for VdisplayPref {
             custom_w: crate::vdisplay::DEFAULT_WIDTH,
             custom_h: crate::vdisplay::DEFAULT_HEIGHT,
             custom_hz: crate::vdisplay::DEFAULT_HZ,
+            auto_privacy: false,
         }
     }
 }
@@ -348,6 +350,7 @@ fn parse_vdisp_pref_line(line: &str) -> Option<(&str, VdisplayPref)> {
             custom_w: f[4].parse().unwrap_or(crate::vdisplay::DEFAULT_WIDTH),
             custom_h: f[5].parse().unwrap_or(crate::vdisplay::DEFAULT_HEIGHT),
             custom_hz: f.get(6).and_then(|s| s.parse().ok()).unwrap_or(crate::vdisplay::DEFAULT_HZ),
+            auto_privacy: f.get(7).is_some_and(|s| *s == "1"),
         },
     ))
 }
@@ -386,8 +389,8 @@ pub fn save_vdisp_pref(device: &str, f: impl FnOnce(&mut VdisplayPref)) {
         .collect();
     let clean_id = p.last_display_id.replace(['\t', '\r', '\n'], "");
     out += &format!(
-        "{device}\t{clean_id}\t{}\t{}\t{}\t{}\t{}\n",
-        p.has_auto as u8, p.auto_mode as u8, p.custom_w, p.custom_h, p.custom_hz
+        "{device}\t{clean_id}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+        p.has_auto as u8, p.auto_mode as u8, p.custom_w, p.custom_h, p.custom_hz, p.auto_privacy as u8
     );
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -420,7 +423,24 @@ pub fn build_vdisp_hello(device: &str, read_only: bool) -> VdisplayHello {
         saved_spec: custom,
         last_display_id: pref.last_display_id,
         read_only,
+        auto_privacy: pref.auto_privacy,
     }
+}
+
+pub fn auto_privacy() -> bool {
+    current_device_id().is_some_and(|dev| vdisp_pref(&dev).auto_privacy)
+}
+
+pub fn toggle_auto_privacy() -> bool {
+    let Some(dev) = current_device_id() else {
+        return false;
+    };
+    let mut next = false;
+    save_vdisp_pref(&dev, |p| {
+        p.auto_privacy = !p.auto_privacy;
+        next = p.auto_privacy;
+    });
+    next
 }
 
 /// The menu changed the choice: keep it and tell the host, or for 线路 the

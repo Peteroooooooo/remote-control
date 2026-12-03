@@ -147,6 +147,8 @@ data class RcStrings(
     val privacyOffDesc: String,
     val privacyActiveBtn: String,
     val privacyTurnOnBtn: String,
+    val privacyNoPerm: String,
+    val privacyAutoEnable: String,
     val createVirtualDisplay: String,
 
     // Fullscreen
@@ -337,6 +339,8 @@ val ZhRcStrings = RcStrings(
     privacyOffDesc = "开启后，对方屏幕不再显示桌面",
     privacyActiveBtn = "关闭",
     privacyTurnOnBtn = "开启",
+    privacyNoPerm = "仅免确认设备（我的设备）可用",
+    privacyAutoEnable = "连接此电脑时自动开启",
     createVirtualDisplay = "新建虚拟屏",
 
     fsTrackpad = "触控板",
@@ -510,6 +514,8 @@ val EnRcStrings = RcStrings(
     privacyOffDesc = "Hides the desktop on the remote screen",
     privacyActiveBtn = "Turn off",
     privacyTurnOnBtn = "Turn On",
+    privacyNoPerm = "Available only for auto-accept devices",
+    privacyAutoEnable = "Auto-enable on connect",
     createVirtualDisplay = "New virtual display",
 
     fsTrackpad = "Trackpad",

@@ -27,7 +27,7 @@ interface NativeCallback {
     fun onCursorPos(visible: Boolean, x: Int, y: Int)
     fun onVdriverStatus(status: Int, error: String)
     fun onVdisplayError(message: String)
-    fun onPrivacyScreenState(on: Boolean, error: String)
+    fun onPrivacyScreenState(on: Boolean, error: String, allowed: Boolean)
     fun onVdisplayPref(prefJson: String)
     fun onRouteChanged(relayOnly: Boolean)
     fun onVideoFrame(codec: Int, key: Boolean, width: Int, height: Int, hostUs: Long, data: ByteArray)
@@ -83,6 +83,7 @@ object RcNative {
     external fun nativeCloseVirtualDisplay(id: String)
     external fun nativeInstallVirtualDisplayDriver()
     external fun nativeSetPrivacyScreen(on: Boolean)
+    external fun nativeSetAutoPrivacy(idHex: String, on: Boolean)
     const val WIN_WATCH_OFF = 0
     const val WIN_WATCH_LIST = 1
     const val WIN_WATCH_FULL = 2

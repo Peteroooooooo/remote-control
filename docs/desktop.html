@@ -758,6 +758,23 @@ html[data-theme="glass-light"] { --rd-bar-bg: #f3f4f7; --rd-full-bg: rgba(247, 2
 .vd-it.add.dis:hover { background: none; }
 .vd-it .aux { margin-left: auto; font-size: 11px; color: var(--text-3); }
 .vd-menu .ft { padding: 5px 10px 3px; font-size: 11.5px; color: var(--text-3); }
+.pv-card { margin: 4px 4px 6px; border-radius: 10px; background: var(--fill); border: 1px solid var(--stroke); overflow: hidden; transition: background .2s, border-color .2s; }
+.pv-card.on { background: rgba(34, 197, 94, .12); border-color: rgba(34, 197, 94, .42); }
+.pv-card.locked { opacity: .82; }
+.pv-top { display: flex; align-items: center; gap: 10px; padding: 9px 10px; }
+.pv-meta { flex: 1; min-width: 0; }
+.pv-t { font-size: 13px; font-weight: 600; color: var(--text); line-height: 1.3; }
+.pv-card.on .pv-t { color: #22c55e; }
+.pv-sub { font-size: 11.5px; color: var(--text-3); margin-top: 2px; line-height: 1.35; }
+.pv-btn { height: 26px; padding: 0 12px; border-radius: 99px; font-size: 11.5px; font-weight: 600; flex: none; }
+.pv-btn:disabled { opacity: .42; cursor: not-allowed; }
+.pv-auto { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 7px 10px; border-top: 1px solid var(--sep); cursor: pointer; font-size: 12px; color: var(--text-2); transition: background .12s; }
+.pv-auto:hover { background: var(--fill); }
+.pv-chk { width: 32px; height: 18px; border-radius: 99px; background: rgba(128, 128, 128, .34); position: relative; flex: none; transition: background .18s; }
+.pv-chk::after { content: ''; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.25); transition: transform .18s var(--spring, ease); }
+.pv-chk.on { background: var(--accent, #2563eb); }
+.pv-chk.on::after { transform: translateX(14px); }
+#rd-mon.on-pv { color: #22c55e; }
 .vd-btns { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 10px 6px 2px; }
 .vd-btns .fn { margin-right: auto; font-size: 11.5px; color: var(--text-2); }
 .vd-btns button { height: 30px; font-size: 12.5px; }
@@ -3168,6 +3185,19 @@ const I18N = {
     rdInputReleased: '键鼠已释放，点画面继续',
     rdMonitorTitle: '显示器',
     rdMonitorToast: n => `已切换到${n}`,
+    pvTitle: '隐私屏',
+    pvActive: '隐私屏已开启',
+    pvOffDesc: '开启后，对方屏幕不再显示桌面',
+    pvOnDesc: '断开 12 秒未重连，将锁定对方电脑',
+    pvNoPerm: '仅免确认设备（我的设备）可用',
+    pvTurnOn: '开启',
+    pvTurnOff: '关闭',
+    pvAutoLabel: '连接此电脑时自动开启',
+    pvToastOn: '隐私屏已开启（对方物理屏已熄灭）',
+    pvToastOff: '隐私屏已关闭（对方屏幕已恢复）',
+    pvToastAutoOn: '已按偏好自动开启隐私屏',
+    pvToastNeedDriver: '请先在对方电脑安装虚拟屏驱动',
+    pvToastNoPerm: '仅免确认设备（我的设备）可开启隐私屏',
     rdTermTitle: '终端：在对方电脑上开 PowerShell',
     rdCadTitle: '发送 Ctrl+Alt+Del',
     rdCadToast: n => `已向 ${n} 发送 Ctrl+Alt+Del`,
@@ -3469,6 +3499,19 @@ const I18N = {
     rdInputReleased: 'Input released — click screen to resume',
     rdMonitorTitle: 'Displays',
     rdMonitorToast: n => `Switched to ${n}`,
+    pvTitle: 'Privacy screen',
+    pvActive: 'Privacy screen on',
+    pvOffDesc: 'Hides the desktop on the remote screen',
+    pvOnDesc: 'Locks PC after 12 s without reconnecting',
+    pvNoPerm: 'Available only for auto-accept devices (My devices)',
+    pvTurnOn: 'Turn on',
+    pvTurnOff: 'Turn off',
+    pvAutoLabel: 'Auto-enable on connect',
+    pvToastOn: 'Privacy screen on (remote displays hidden)',
+    pvToastOff: 'Privacy screen off (remote displays restored)',
+    pvToastAutoOn: 'Privacy screen auto-enabled',
+    pvToastNeedDriver: 'Install the virtual display driver first',
+    pvToastNoPerm: 'Only auto-accept devices (My devices) can use privacy screen',
     rdTermTitle: 'Terminal: Open PowerShell on peer',
     rdCadTitle: 'Send Ctrl+Alt+Del',
     rdCadToast: n => `Sent Ctrl+Alt+Del to ${n}`,
@@ -5460,14 +5503,14 @@ const VD_KEEP_MS = 120000;
 let vdTimers = {}, vdSeq = 0;
 
 function vdMakeHost(driver, phys) {
-  return { driver, phys: phys.map(([w, h, hz], i) => ({ id: 'p' + i, idx: i + 1, w, h, hz, virtual: false })), virt: [], last: null, pref: null };
+  return { driver, phys: phys.map(([w, h, hz], i) => ({ id: 'p' + i, idx: i + 1, w, h, hz, virtual: false })), virt: [], last: null, pref: null, autoPrivacy: false };
 }
 function vdResetState() {
   Object.values(vdTimers).forEach(clearTimeout);
   vdTimers = {};
   S.vd = {
     self: vdMakeHost('none', [[2560, 1440, 144]]),
-    laptop: vdMakeHost('none', [[2560, 1600, 165]]),
+    laptop: vdMakeHost('ok', [[2560, 1600, 165]]),
     desk: vdMakeHost('ok', [[2560, 1440, 144], [1920, 1080, 60]]),
     server: vdMakeHost('none', []),
   };
@@ -5502,15 +5545,36 @@ function vdSpecError(d) {
 }
 function vdDefaultDraft(h, variant) { return { mode: 'auto', w: 1920, h: 1080, hz: 60, ...(h.pref || {}), variant }; }
 
+function pvCanUse(id) { return dev(id)?.kind === 'mine'; }
+function pvToggle() {
+  if (!remote) return;
+  const h = vdHost(remote.id);
+  if (!pvCanUse(remote.id)) { vdRdToast(t('pvToastNoPerm')); renderOverlay(); return; }
+  if (!remote.privacy && h.driver !== 'ok') { vdRdToast(t('pvToastNeedDriver')); renderOverlay(); return; }
+  remote.privacy = !remote.privacy;
+  vdRdToast(t(remote.privacy ? 'pvToastOn' : 'pvToastOff'));
+  renderOverlay();
+}
+function pvToggleAuto() {
+  if (!remote || !pvCanUse(remote.id)) return;
+  const h = vdHost(remote.id);
+  h.autoPrivacy = !h.autoPrivacy;
+  renderOverlay();
+}
+
 /* Connect: last viewed screen → main physical screen → first virtual screen → no display */
 function vdConnect() {
   const h = vdHost(remote.id);
   clearTimeout(vdTimers[remote.id]);
-  Object.assign(remote, { vmenu: null, draft: null, noDisplay: false, needDriver: false, installing: false });
+  Object.assign(remote, { vmenu: null, draft: null, noDisplay: false, needDriver: false, installing: false, privacy: false });
   if (h.last && vdScreen(remote.id, h.last)) remote.cur = h.last;
   else if (h.phys.length) remote.cur = h.phys[0].id;
   else if (h.virt.length) remote.cur = h.virt[0].id;
   else vdNoDisplay();
+  if (pvCanUse(remote.id) && h.autoPrivacy && h.driver === 'ok' && remote.cur) {
+    remote.privacy = true;
+    vdRdToast(t('pvToastAutoOn'));
+  }
 }
 function vdNoDisplay() {
   const h = vdHost(remote.id);
@@ -5684,7 +5748,19 @@ function vdMenuHtml() {
   const back = `<span class="back" onclick="remote.vmenu='list';remote.draft=null;renderOverlay()">‹</span>`;
   let body = '';
   if (remote.vmenu === 'list') {
-    body = `<div class="mh">${t('rdMonitorTitle')}</div>` + list.map(s =>
+    const allowed = pvCanUse(remote.id), pvOn = !!remote.privacy;
+    const pvSub = !allowed ? t('pvNoPerm') : pvOn ? t('pvOnDesc') : t('pvOffDesc');
+    const pvCard = `<div class="pv-card ${pvOn ? 'on' : ''} ${allowed ? '' : 'locked'}">
+      <div class="pv-top">
+        <div class="pv-meta">
+          <div class="pv-t">${t(pvOn ? 'pvActive' : 'pvTitle')}</div>
+          <div class="pv-sub">${pvSub}</div>
+        </div>
+        <button class="pv-btn ${pvOn ? 'danger' : 'primary'}" ${allowed ? '' : 'disabled'} onclick="pvToggle()">${t(pvOn ? 'pvTurnOff' : 'pvTurnOn')}</button>
+      </div>
+      ${allowed ? `<div class="pv-auto" onclick="pvToggleAuto()"><span>${t('pvAutoLabel')}</span><span class="pv-chk ${h.autoPrivacy ? 'on' : ''}"></span></div>` : ''}
+    </div><div class="sep"></div>`;
+    body = pvCard + `<div class="mh">${t('rdMonitorTitle')}</div>` + list.map(s =>
       `<div class="vd-it ${s.id === remote.cur ? 'cur' : ''}" onclick="vdSelect('${s.id}')"><span class="radio"></span>
         <span class="nm2">${esc(vdName(s))}${vdTag(s)}</span><span class="spec">${vdFmt(s)}</span>
         ${s.virtual ? `<button class="danger" onclick="vdCloseScreen('${s.id}',event)">${t('vdClose')}</button>` : ''}</div>`).join('');
@@ -5965,7 +6041,7 @@ function renderOverlay() {
           <div class="rd-tools">
             <span class="rd-badge ${remote.pop === 'stats' ? 'on' : ''} ${remote.drop ? 'drop ' + remote.drop : ''}" id="rd-stats" title="${esc(t('tipStats'))}" onclick="rdPop('stats')">${remote.drop === 'lost' ? '<span class="spin"></span>' : `<span class="pdot ${remote.drop === 'fail' ? 'red' : remote.drop === 'ok' ? '' : relay ? 'amber' : ''}"></span>`}<span id="rd-stat">${rdBadgeText()}</span></span>
             <span class="rd-sep"></span>
-            ${tb('rd-mon', ic('monitor'), t('tipMonitor'), 'vdToggleMenu()', remote.vmenu ? 'on-mon' : '', remote.cur ? '' : 'disabled')}
+            ${tb('rd-mon', ic('monitor'), t('tipMonitor'), 'vdToggleMenu()', [remote.vmenu ? 'on-mon' : '', remote.privacy ? 'on-pv' : ''].filter(Boolean).join(' '), remote.cur ? '' : 'disabled')}
             ${tb('rd-quality', ic('sliders'), t('tipQuality'), "rdPop('quality')", remote.pop === 'quality' ? 'on-mon' : '')}
             ${tb('rd-audio', ic(a.on ? 'spk' : 'spkoff') + (a.hvol ? '' : '<span class="mdot"></span>'), t(a.on ? 'tipAudioOn' : 'tipAudioOff') + (a.hvol ? '' : t('tipSpkMuted')), "rdPop('audio')", remote.pop === 'audio' ? 'on-mon' : '', 'oncontextmenu="event.preventDefault();rdAudioToggle()"')}
             ${tb('rd-more', ic('more'), t('tipMore'), "rdPop('more')", remote.pop === 'more' ? 'on-mon' : '')}

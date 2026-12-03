@@ -70,7 +70,7 @@ pub trait Callback: Send + Sync + 'static {
     fn on_audio_state(&self, session_token: u64, audio_json: &str);
     fn on_audio_pcm(&self, session_token: u64, sample_rate: i32, channels: i32, pcm16: &[u8]);
     fn on_route_changed(&self, session_token: u64, relay_only: bool);
-    fn on_privacy_screen_state(&self, _token: u64, _on: bool, _error: &str) {}
+    fn on_privacy_screen_state(&self, _token: u64, _on: bool, _error: &str, _allowed: bool) {}
     /// `codec`: 0 = H.264, 1 = HEVC
     fn on_video_frame(
         &self,
@@ -1318,8 +1318,8 @@ async fn run_session(
                     (peer.vdisplay.on_vdisplay_error)();
                     cb.on_vdisplay_error(token, &message);
                 }
-                Msg::PrivacyScreenState { on, error } => {
-                    cb.on_privacy_screen_state(token, on, &error);
+                Msg::PrivacyScreenState { on, error, allowed } => {
+                    cb.on_privacy_screen_state(token, on, &error, allowed);
                 }
                 Msg::HostAudioState { volume, muted } => {
                     (peer.audio.on_host_audio_state)(volume, muted);

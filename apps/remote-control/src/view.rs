@@ -1055,13 +1055,13 @@ fn spawn_ctrl_read(
                     log!("virtual display error: {message}");
                     window::set_vdisplay_error(message);
                 }
-                Msg::PrivacyScreenState { on, error } => {
+                Msg::PrivacyScreenState { on, error, allowed } => {
                     if !error.is_empty() {
                         log!("privacy screen error: {error}");
                     } else {
-                        log!("privacy screen: {}", if on { "on" } else { "off" });
+                        log!("privacy screen: {} (allowed={allowed})", if on { "on" } else { "off" });
                     }
-                    window::set_privacy_screen(on, error);
+                    window::set_privacy_screen(on, error, allowed);
                 }
                 Msg::ClipOffer { seq, .. } => {
                     if let Some(c) = &clip {
@@ -1323,6 +1323,7 @@ fn run_connected(
             sh.hint.store(crate::proto::HINT_NONE, Ordering::SeqCst);
             sh.waiting.store(false, Ordering::SeqCst);
             sh.paused.store(false, Ordering::SeqCst);
+            window::set_privacy_screen(false, String::new(), true);
             let (info_tx, mut info_rx) = mpsc::unbounded_channel::<(u32, u32, String)>();
             let clip = {
                 let _rt = rt.enter();
@@ -1668,7 +1669,7 @@ fn run_connected(
                     sh.hint.store(crate::proto::HINT_NONE, Ordering::SeqCst);
                     sh.waiting.store(false, Ordering::SeqCst);
                     sh.paused.store(false, Ordering::SeqCst);
-                    window::set_privacy_screen(false, String::new());
+                    window::set_privacy_screen(false, String::new(), true);
                     let (info_tx, mut info_rx) = mpsc::unbounded_channel::<(u32, u32, String)>();
                     let new_clip = match ClipSync::start_clip(&new_conn, plain_tx.clone(), false, false) {
                         Ok(c) => Some(c),

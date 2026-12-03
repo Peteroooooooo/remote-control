@@ -105,6 +105,8 @@ pub struct VdisplayPref {
     pub custom_h: u16,
     #[serde(default = "default_vdisp_hz")]
     pub custom_hz: u16,
+    #[serde(default)]
+    pub auto_privacy: bool,
 }
 
 impl Default for VdisplayPref {
@@ -116,6 +118,7 @@ impl Default for VdisplayPref {
             custom_w: 1920,
             custom_h: 1080,
             custom_hz: 60,
+            auto_privacy: false,
         }
     }
 }

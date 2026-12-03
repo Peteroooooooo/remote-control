@@ -196,6 +196,7 @@ fun FullscreenScreen(
     onCloseVirtualDisplay: (String) -> Unit,
     onInstallVirtualDisplayDriver: () -> Unit,
     onTogglePrivacyScreen: () -> Unit = {},
+    onToggleAutoPrivacy: () -> Unit = {},
     onMouseMove: (Float, Float) -> Unit,
     onMouseButton: (Int, Boolean) -> Unit,
     onPen: (Int, Float, Float, Float, Int, Int, Int) -> Unit,
@@ -1474,9 +1475,12 @@ fun FullscreenScreen(
                             canCreate = state.sessionPhase == SessionPhase.Connected &&
                                 state.monitors.count { it.isVirtual } < MAX_VIRTUAL_DISPLAYS,
                             privacyScreen = state.privacyScreen,
+                            privacyAllowed = state.privacyAllowed,
+                            autoPrivacy = state.vdisplayPref.autoPrivacy,
                             pendingPrivacy = state.pendingPrivacy,
-                            canTogglePrivacy = state.sessionPhase == SessionPhase.Connected,
+                            canTogglePrivacy = state.sessionPhase == SessionPhase.Connected && state.privacyAllowed,
                             onTogglePrivacyScreen = onTogglePrivacyScreen,
+                            onToggleAutoPrivacy = onToggleAutoPrivacy,
                             onSelectMonitor = { idx ->
                                 onSelectMonitor(idx)
                                 onMenuExpandedChange(false)
