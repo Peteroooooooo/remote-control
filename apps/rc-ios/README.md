@@ -6,16 +6,17 @@ controls a Windows PC running `remote-control.exe`; the phone or tablet is only 
 The network engine is the same Rust code as on Android: `crates/rc-ios` puts a C ABI over the
 engine in `crates/rc-android` (LAN discovery, `rc/meet/1` handshake, QUIC session, input). The UI
 is SwiftUI + UIKit, video is decoded by VideoToolbox through `AVSampleBufferDisplayLayer`.
-Use the **v0.5.7 Windows host** with iOS 0.5.1. Upstream removed legacy message layouts and
+Use the **v0.5.7 Windows host** with iOS 0.5.3. Upstream removed legacy message layouts and
 native touch injection in this protocol revision. Compatibility with v0.5.6 or older hosts
 is not guaranteed; upgrading the iOS app does not upgrade the PC.
 
-## What works (iOS 0.5.1, host v0.5.7)
+## What works (iOS 0.5.3, host v0.5.7)
 
 - Computer list: LAN computers show up by themselves (with a Local Network permission check
   and Settings shortcut if access was denied); `rc1…` connection codes and `rcr1…` relay codes
-  can be pasted; remember / agree / refuse / forget, retry (including `unreachable` and live
-  direct-upgrade status).
+  can be scanned with the camera or pasted, then confirmed with Add. The scanner has a
+  framing guide and a torch control on supported devices. Device actions include remember,
+  agree, refuse, forget, and retry (including `unreachable` and live direct-upgrade status).
 - Hub after connecting: live desktop preview, stable-order cards for the PC's running windows
   with thumbnails and app icons, a dock that floats one app's windows to the top, monitor
   switch, floating remember-request banner, and double-tap back guard while live. Tap a card to
@@ -76,8 +77,9 @@ open RemoteControl.xcodeproj               # pick your team under Signing, then 
 The `iOS` GitHub Actions workflow runs Rust tests, runs Swift logic tests (`RemoteControlLogicTests`
 scheme) on a simulator, builds `RcCore.xcframework`, and uploads an unsigned `remote-control.ipa`
 as the `remote-control-ios-unsigned` artifact. Verify the downloaded file with
-`python3 -I scripts/verify-ipa.py <ipa> 0.5.1 <run-number>` from this directory.
-For device/host acceptance scenarios, see [the 0.5.0 test checklist](TESTING-0.5.0.md).
+`python3 -I scripts/verify-ipa.py <ipa> 0.5.3 <run-number>` from this directory.
+For device/host acceptance scenarios, see [the 0.5.0 test checklist](TESTING-0.5.0.md) and
+[the QR scanner checklist](TESTING-QR.md).
 
 ## Installing without a Mac
 

@@ -50,7 +50,7 @@ struct DevicesView: View {
                     Button(action: openAdd) {
                         Label("添加电脑或中转", systemImage: "plus")
                     }
-                    .accessibilityHint("粘贴连接码或中转码")
+                    .accessibilityHint("扫描二维码或粘贴连接码、中转码")
                     Button(action: openSettings) {
                         Label("设置", systemImage: "gearshape")
                     }

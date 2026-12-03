@@ -11,7 +11,7 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.5.1"
+    MARKETING_VERSION: "0.5.3"
     CURRENT_PROJECT_VERSION: "1"
     ENABLE_USER_SCRIPT_SANDBOXING: YES
 targets:
@@ -36,6 +36,7 @@ targets:
         UIApplicationSupportsIndirectInputEvents: true
         UIStatusBarHidden: false
         UIViewControllerBasedStatusBarAppearance: true
+        NSCameraUsageDescription: 用于扫描电脑上的连接码或中转码二维码。
         NSLocalNetworkUsageDescription: 用于发现并连接同一局域网里运行 Remote Control 的电脑。
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
