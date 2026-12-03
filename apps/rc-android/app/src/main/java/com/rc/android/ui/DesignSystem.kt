@@ -446,9 +446,8 @@ fun LiquidGlassGroup(
         1.0f to c.rimLo,
     )
     val shadowElevation = when {
-        muted && c.isDark -> 0.dp
+        c.isDark -> 0.dp
         muted -> 2.dp
-        c.isDark -> 10.dp
         else -> 8.dp
     }
     val shadowColor = if (c.isDark) Color(0x7A000000) else Color(0x28192644)

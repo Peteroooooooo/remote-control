@@ -4,15 +4,27 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.ImageDecoder
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CaptureRequest
 import android.net.Uri
+import android.util.Range
+import android.util.Size as AndroidSize
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.OptIn
+import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.CaptureRequestOptions
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
@@ -30,7 +42,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -78,17 +89,18 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -110,6 +122,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import zxingcpp.BarcodeReader
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -140,12 +153,12 @@ internal fun extractValidRcCode(raw: String?): String? {
     return trimmed.split(Regex("\\s+")).firstOrNull { RC_CODE_REGEX.matches(it) }
 }
 
-private fun createQrReader(): BarcodeReader = BarcodeReader(
+private fun createQrReader(tryInvert: Boolean): BarcodeReader = BarcodeReader(
     BarcodeReader.Options(
         formats = setOf(BarcodeReader.Format.QR_CODE),
         tryHarder = true,
         tryRotate = true,
-        tryInvert = true,
+        tryInvert = tryInvert,
         tryDownscale = true,
         maxNumberOfSymbols = 1,
     ),
@@ -245,7 +258,7 @@ fun QrScannerScreen(
                         shakeOffset.animateTo(0f, tween(60))
                     }
                 }
-                delay(620L)
+                delay(220L)
                 if (!flow.closing) {
                     currentOnDecoded(valid)
                 }
@@ -306,7 +319,7 @@ fun QrScannerScreen(
                         }
                     }
                     try {
-                        createQrReader()
+                        createQrReader(tryInvert = true)
                             .read(bitmap)
                             .firstNotNullOfOrNull { it.text?.takeIf(String::isNotBlank) }
                     } finally {
@@ -436,49 +449,61 @@ fun QrScannerScreen(
             )
             val density = LocalDensity.current
             val vfCenterShiftPx = with(density) { if (isLandscape) 0f else (-26).dp.toPx() }
+            val scrimColor = Color(0x9105070C)
 
-            // Translucent dark surround with crisp rounded cutout
-            Canvas(
+            // Translucent dark surround with crisp rounded cutout (EvenOdd path, no offscreen layer)
+            Spacer(
                 modifier = Modifier
                     .fillMaxSize()
-                    .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen),
-            ) {
-                drawRect(color = Color(0x9105070C))
-                val side = vfSizeDp.toPx() * vfScaleState.value
-                val left = (size.width - side) * 0.5f + shakeOffset.value
-                val top = (size.height - side) * 0.5f + vfCenterShiftPx
-                val r = vfCornerDp.toPx()
-                drawRoundRect(
-                    color = Color.Transparent,
-                    topLeft = Offset(left, top),
-                    size = Size(side, side),
-                    cornerRadius = CornerRadius(r, r),
-                    blendMode = BlendMode.Clear,
-                )
-            }
+                    .drawWithCache {
+                        val maskPath = Path().apply { fillType = PathFillType.EvenOdd }
+                        val fullRect = Rect(0f, 0f, size.width, size.height)
+                        val baseSide = vfSizeDp.toPx()
+                        val baseCorner = vfCornerDp.toPx()
 
-            // Viewfinder brackets, scanning beam, lock-on badge, and status pill
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
+                        onDrawBehind {
+                            val scale = vfScaleState.value
+                            val side = baseSide * scale
+                            val r = baseCorner * scale
+                            val left = (size.width - side) * 0.5f + shakeOffset.value
+                            val top = (size.height - side) * 0.5f + vfCenterShiftPx
+
+                            maskPath.rewind()
+                            maskPath.fillType = PathFillType.EvenOdd
+                            maskPath.addRect(fullRect, Path.Direction.Clockwise)
+                            maskPath.addRoundRect(
+                                RoundRect(
+                                    left = left,
+                                    top = top,
+                                    right = left + side,
+                                    bottom = top + side,
+                                    cornerRadius = CornerRadius(r, r),
+                                ),
+                                Path.Direction.CounterClockwise,
+                            )
+                            drawPath(path = maskPath, color = scrimColor)
+                        }
+                    },
+            )
+
+            // Viewfinder brackets, scanning beam, and lock-on badge aligned 1:1 with cutout center
+            Box(
                 modifier = Modifier
                     .align(Alignment.Center)
                     .offset {
                         IntOffset(
                             shakeOffset.value.roundToInt(),
-                            if (isLandscape) 0 else (-26.dp).roundToPx(),
+                            vfCenterShiftPx.roundToInt(),
                         )
+                    }
+                    .size(vfSizeDp)
+                    .graphicsLayer {
+                        val scale = vfScaleState.value
+                        scaleX = scale
+                        scaleY = scale
                     },
+                contentAlignment = Alignment.Center,
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(vfSizeDp)
-                        .graphicsLayer {
-                            val scale = vfScaleState.value
-                            scaleX = scale
-                            scaleY = scale
-                        },
-                    contentAlignment = Alignment.Center,
-                ) {
                     Spacer(
                         modifier = Modifier
                             .fillMaxSize()
@@ -584,48 +609,54 @@ fun QrScannerScreen(
                     }
                 }
 
-                Spacer(Modifier.height(18.dp))
-
-                // Status hint pill below viewfinder (`.vf-hint`)
-                val pillBg = when (scanState) {
-                    ScanVisualState.Locked -> Color(0xC718482A)
-                    ScanVisualState.Invalid -> Color(0xD14E340E)
-                    ScanVisualState.Idle -> Color(0xA8181C26)
-                }
-                val pillBorder = when (scanState) {
-                    ScanVisualState.Locked -> Color(0x7334C759)
-                    ScanVisualState.Invalid -> Color(0x73FFB340)
-                    ScanVisualState.Idle -> Color(0x2EFFFFFF)
-                }
-                val pillFg = when (scanState) {
-                    ScanVisualState.Locked -> Color(0xFFA7F3D0)
-                    ScanVisualState.Invalid -> Color(0xFFFDE68A)
-                    ScanVisualState.Idle -> Color(0xEBFFFFFF)
-                }
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(pillBg)
-                        .border(0.8.dp, pillBorder, RoundedCornerShape(999.dp))
-                        .padding(horizontal = 14.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    if (scanState == ScanVisualState.Locked) {
-                        Icon(
-                            imageVector = Icons.Rounded.Check,
-                            contentDescription = null,
-                            tint = pillFg,
-                            modifier = Modifier.size(14.dp),
-                        )
+            // Status hint pill positioned 18.dp below viewfinder without shifting the viewfinder center
+            val pillBg = when (scanState) {
+                ScanVisualState.Locked -> Color(0xC718482A)
+                ScanVisualState.Invalid -> Color(0xD14E340E)
+                ScanVisualState.Idle -> Color(0xA8181C26)
+            }
+            val pillBorder = when (scanState) {
+                ScanVisualState.Locked -> Color(0x7334C759)
+                ScanVisualState.Invalid -> Color(0x73FFB340)
+                ScanVisualState.Idle -> Color(0x2EFFFFFF)
+            }
+            val pillFg = when (scanState) {
+                ScanVisualState.Locked -> Color(0xFFA7F3D0)
+                ScanVisualState.Invalid -> Color(0xFFFDE68A)
+                ScanVisualState.Idle -> Color(0xEBFFFFFF)
+            }
+            Row(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .layout { measurable, constraints ->
+                        val placeable = measurable.measure(constraints)
+                        layout(placeable.width, placeable.height) {
+                            val topFromCenterPx = vfCenterShiftPx + (vfSizeDp / 2 + 18.dp).toPx()
+                            val y = (topFromCenterPx + placeable.height * 0.5f).roundToInt()
+                            placeable.placeRelative(shakeOffset.value.roundToInt(), y)
+                        }
                     }
-                    Text(
-                        text = hintMessage,
-                        color = pillFg,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.Medium,
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(pillBg)
+                    .border(0.8.dp, pillBorder, RoundedCornerShape(999.dp))
+                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (scanState == ScanVisualState.Locked) {
+                    Icon(
+                        imageVector = Icons.Rounded.Check,
+                        contentDescription = null,
+                        tint = pillFg,
+                        modifier = Modifier.size(14.dp),
                     )
                 }
+                Text(
+                    text = hintMessage,
+                    color = pillFg,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                )
             }
         }
 
@@ -880,6 +911,7 @@ private fun ScanBeamOverlay(modifier: Modifier = Modifier) {
     )
 }
 
+@OptIn(ExperimentalCamera2Interop::class)
 @Composable
 private fun CameraPreviewAndAnalyzer(
     lifecycleOwner: androidx.lifecycle.LifecycleOwner,
@@ -895,14 +927,16 @@ private fun CameraPreviewAndAnalyzer(
     val previewView = remember(context) {
         PreviewView(context).apply {
             scaleType = PreviewView.ScaleType.FILL_CENTER
-            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+            implementationMode = PreviewView.ImplementationMode.PERFORMANCE
         }
     }
 
     DisposableEffect(lifecycleOwner, previewView) {
         val analysisExecutor = Executors.newSingleThreadExecutor()
         val mainExecutor = ContextCompat.getMainExecutor(context)
-        val qrReader = createQrReader()
+        val fastReader = createQrReader(tryInvert = false)
+        val invertReader = createQrReader(tryInvert = true)
+        var frameCount = 0
         var disposed = false
         val disposedAtomic = AtomicBoolean(false)
         var boundProvider: ProcessCameraProvider? = null
@@ -919,15 +953,25 @@ private fun CameraPreviewAndAnalyzer(
             val preview = Preview.Builder().build().also {
                 it.surfaceProvider = previewView.surfaceProvider
             }
+            val resolutionSelector = ResolutionSelector.Builder()
+                .setResolutionStrategy(
+                    ResolutionStrategy(
+                        AndroidSize(1280, 720),
+                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
+                    ),
+                )
+                .build()
             val analyzer = ImageAnalysis.Builder()
+                .setResolutionSelector(resolutionSelector)
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .build()
                 .also { analysis ->
                     analysis.setAnalyzer(analysisExecutor) { imageProxy ->
                         imageProxy.use { proxy ->
                             if (disposedAtomic.get() || analysisPaused.get()) return@setAnalyzer
+                            val reader = if (frameCount++ % 4 == 3) invertReader else fastReader
                             val raw = runCatching {
-                                qrReader.read(proxy)
+                                reader.read(proxy)
                                     .firstNotNullOfOrNull { it.text?.takeIf(String::isNotBlank) }
                             }.getOrNull()
                             if (!raw.isNullOrBlank() && !disposedAtomic.get() && !analysisPaused.get()) {
@@ -953,6 +997,44 @@ private fun CameraPreviewAndAnalyzer(
                 boundAnalysis = analyzer
                 boundCamera = cam
                 currentOnCamera(cam)
+
+                runCatching {
+                    val fpsRanges = Camera2CameraInfo.from(cam.cameraInfo)
+                        .getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                    val variableRanges = fpsRanges
+                        ?.filter { it.upper in 24..30 && it.lower < it.upper }
+                        .orEmpty()
+                    val bestVariableFps = variableRanges
+                        .filter { it.lower >= 10 }
+                        .minWithOrNull(compareBy<Range<Int>> { it.lower }.thenByDescending { it.upper })
+                        ?: variableRanges.minWithOrNull(compareBy<Range<Int>> { it.lower }.thenByDescending { it.upper })
+                    if (bestVariableFps != null) {
+                        Camera2CameraControl.from(cam.cameraControl).setCaptureRequestOptions(
+                            CaptureRequestOptions.Builder()
+                                .setCaptureRequestOption(
+                                    CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
+                                    bestVariableFps,
+                                )
+                                .build(),
+                        )
+                    }
+                }
+                previewView.post {
+                    if (disposed || previewView.width <= 0 || previewView.height <= 0) return@post
+                    runCatching {
+                        val point = previewView.meteringPointFactory.createPoint(
+                            previewView.width * 0.5f,
+                            previewView.height * 0.5f,
+                        )
+                        val action = FocusMeteringAction.Builder(
+                            point,
+                            FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE,
+                        )
+                            .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                            .build()
+                        cam.cameraControl.startFocusAndMetering(action)
+                    }
+                }
             }.onFailure {
                 runCatching { analyzer.clearAnalyzer() }
             }

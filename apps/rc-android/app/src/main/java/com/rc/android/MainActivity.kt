@@ -276,11 +276,8 @@ class MainActivity : ComponentActivity() {
                                 }
                                 qrTransition.AnimatedVisibility(
                                     visible = { it },
-                                    enter = fadeIn(tween(200)) + scaleIn(
-                                        initialScale = 1.04f,
-                                        animationSpec = spring(dampingRatio = 0.84f, stiffness = 380f),
-                                    ),
-                                    exit = fadeOut(tween(160)) + scaleOut(targetScale = 0.96f, animationSpec = tween(160)),
+                                    enter = fadeIn(tween(200)),
+                                    exit = fadeOut(tween(160)),
                                 ) {
                                     QrScannerScreen(
                                         onDecodedCode = { code ->
