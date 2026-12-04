@@ -37,7 +37,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, anyhow};
+use std::collections::HashMap;
+use anyhow::{Context, Result, anyhow, bail};
 use iroh::{Endpoint, EndpointId, RelayConfig, RelayUrl, SecretKey, Watcher, endpoint::Connection};
 use rc_ident::{
     conn_code::{ConnCode, Find},
@@ -309,6 +310,10 @@ struct Shared {
     vdisplay: Option<crate::vdisplay::VirtualDisplayManager>,
     /// Host privacy screen controller (exclusive virtual display + physical displays off).
     privacy: crate::privacy::PrivacyController,
+    /// Local loopback proxy for pooled `rc/term/1` CLI connections (`(addr, token)`).
+    term_proxy: Mutex<Option<(SocketAddr, [u8; 32])>>,
+    /// Pooled outbound `rc/term/1` QUIC connections keyed by target device, with last-used timestamp.
+    term_pool: Arc<tokio::sync::Mutex<HashMap<EndpointId, (Connection, Instant)>>>,
 }
 
 #[derive(Clone)]
@@ -1788,6 +1793,8 @@ impl Node {
             fallback_wake: Notify::new(),
             vdisplay,
             privacy,
+            term_proxy: Mutex::default(),
+            term_pool: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         });
         if let Some(vd) = &sh.vdisplay {
             let weak = Arc::downgrade(&sh);
@@ -2022,6 +2029,7 @@ impl Node {
             "retry" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.retry(i)),
             "proof" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| ident::issue(&self.sh.secret, i)),
             "dial" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.dial(i)),
+            "term-proxy" => self.ensure_term_proxy(),
             "clear-addrs" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.clear_addrs(i)),
             "set" => {
                 let key = f.get(1).copied().unwrap_or("");
@@ -2035,6 +2043,7 @@ impl Node {
                     "host-only" => Ok(self.settings(|s| s.host_only = on)),
                     "hide-trans-tip" => Ok(self.settings(|s| s.hide_trans_tip = on)),
                     "fleet" => Ok(self.settings(|s| s.fleet_mode = on)),
+                    "ai-admin" => Ok(self.settings(|s| s.ai_admin = on)),
                     _ => Err(anyhow!("unknown settings key {key}")),
                 }
             }
@@ -2705,6 +2714,46 @@ impl Node {
             Ok(body) => format!("ok\n{body}"),
             Err(e) => format!("err\t{}\n", format!("{e:#}").replace(['\t', '\n'], " ")),
         }
+    }
+
+    fn ensure_term_proxy(&self) -> Result<String> {
+        let mut guard = self.sh.term_proxy.lock().unwrap();
+        if let Some((addr, token)) = *guard {
+            return Ok(format!("{addr}\t{}", term::encode_hex_32(&token)));
+        }
+        let mut token = [0u8; 32];
+        getrandom::fill(&mut token).map_err(|e| anyhow!("getrandom: {e}"))?;
+        let listener = self
+            .sh
+            .rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .context("bind term-proxy")?;
+        let addr = listener.local_addr()?;
+        *guard = Some((addr, token));
+        let sh = self.sh.clone();
+        self.sh.rt.spawn(async move {
+            term_proxy_loop(sh, listener, token).await;
+        });
+        // Periodic idle evictor for pooled term connections (3 min idle TTL).
+        let sh_reap = self.sh.clone();
+        self.sh.rt.spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                tick.tick().await;
+                if sh_reap.is_stopped() {
+                    return;
+                }
+                let mut pool = sh_reap.term_pool.lock().await;
+                pool.retain(|_, (conn, last)| {
+                    let alive = conn.close_reason().is_none() && last.elapsed() < Duration::from_secs(180);
+                    if !alive {
+                        conn.close(0u32.into(), b"idle");
+                    }
+                    alive
+                });
+            }
+        });
+        Ok(format!("{addr}\t{}", term::encode_hex_32(&token)))
     }
 
     fn admin_call(&self, id: EndpointId, kind: u8, payload: String, wait: Duration) -> Result<String> {
@@ -3696,7 +3745,241 @@ fn transport_lost(reason: Option<&iroh::endpoint::ConnectionError>) -> bool {
     matches!(reason, Some(ConnectionError::TimedOut | ConnectionError::Reset))
 }
 
-/// A shell, command or copy (`term`): who it is, whether it may (as for a desktop session), then the request.
+/// Local loopback proxy loop for pooled CLI `exec`/`cp` streams.
+async fn term_proxy_loop(sh: Arc<Shared>, listener: tokio::net::TcpListener, token: [u8; 32]) {
+    loop {
+        if sh.is_stopped() {
+            return;
+        }
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let sh = sh.clone();
+        tokio::spawn(async move {
+            let _ = handle_term_proxy_conn(sh, stream, token).await;
+        });
+    }
+}
+
+/// Dials a fresh `term::ALPN` QUIC connection using this node's already-warm endpoint.
+async fn dial_term_fresh(sh: &Arc<Shared>, target: EndpointId) -> Result<Connection> {
+    let (addrs, relays) = {
+        let st = sh.st.lock().unwrap();
+        let (mut addrs, mut relays) = sh.dial_plan(&st, &target, 0);
+        if let Some(live) = st.peers.get(&target).and_then(|p| p.conn.as_ref()).and_then(net::direct_addr) {
+            let lan = st.peers.get(&target).and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a));
+            addrs.clear();
+            addrs.push(live);
+            if let Some(lan) = lan
+                && lan != live
+            {
+                addrs.push(lan);
+            }
+        }
+        let home = st.peers.get(&target).map(|p| p.home.clone()).filter(|h| !h.is_empty());
+        let home = home.or_else(|| st.store.get(&target).map(|d| d.relays.clone())).unwrap_or_default();
+        if home.iter().any(|r| net::public_index(r).is_none()) {
+            relays.retain(|r| net::public_index(r).is_none());
+        }
+        if relays.is_empty() {
+            relays = own_map(&st.settings, &st.relay_active).unwrap_or_default();
+            if st.settings.public_relays && relays.is_empty() {
+                relays.extend(net::public_relays());
+            }
+        }
+        (addrs, relays)
+    };
+    rc_relay::tls::learn_all(&relays);
+    let ep = sh.ep();
+    let outcome = net::connect_with_fallback(&ep, target, &addrs, &relays, &[], term::ALPN, Duration::from_secs(15), || None).await;
+    if outcome.poisoned_addrs {
+        let mut st = sh.st.lock().unwrap();
+        if let Some(d) = st.store.get_mut(&target) {
+            d.addrs.clear();
+            let _ = st.store.save();
+        }
+    }
+    match outcome.result {
+        net::DialResult::Connected(c) => Ok(c),
+        net::DialResult::Failed(e) if format!("{e:#}").contains("no application protocol") || format!("{e:#}").contains("ALPN") => {
+            bail!(
+                "{}",
+                crate::i18n::tr(
+                    "对方的 remote-control 版本太旧，没有终端功能，请对方更新",
+                    "The remote peer's remote-control version is too old and lacks terminal support; ask them to update",
+                )
+            )
+        }
+        net::DialResult::Failed(e) if !format!("{e:#}").contains("timed out") => {
+            bail!("{}{e:#}", crate::i18n::tr("连不上对方：", "Could not connect to peer: "))
+        }
+        _ => bail!(
+            "{}",
+            crate::i18n::tr(
+                "连不上对方：没有回应（对方没开机、没联网、睡着了，或者找不到通路）",
+                "Could not connect to peer: no response (device may be powered off, offline, asleep, or unreachable)",
+            )
+        ),
+    }
+}
+
+/// Acquires a pooled `term::ALPN` connection to `target` and opens a bi-stream; if the
+/// cached connection was closed (e.g. older v1 host that closes after 1 stream), redials once.
+async fn open_pooled_term_stream(
+    sh: &Arc<Shared>,
+    target: EndpointId,
+) -> Result<(Connection, iroh::endpoint::SendStream, iroh::endpoint::RecvStream)> {
+    let cached = {
+        let mut pool = sh.term_pool.lock().await;
+        pool.get_mut(&target).and_then(|(c, last)| {
+            if c.close_reason().is_none() {
+                *last = Instant::now();
+                Some(c.clone())
+            } else {
+                None
+            }
+        })
+    };
+    if let Some(conn) = cached {
+        if let Ok((send, recv)) = conn.open_bi().await {
+            return Ok((conn, send, recv));
+        }
+        let mut pool = sh.term_pool.lock().await;
+        pool.remove(&target);
+    }
+    let conn = dial_term_fresh(sh, target).await?;
+    let (send, recv) = conn.open_bi().await.context("open pooled term stream")?;
+    {
+        let mut pool = sh.term_pool.lock().await;
+        pool.insert(target, (conn.clone(), Instant::now()));
+    }
+    Ok((conn, send, recv))
+}
+
+async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, expected_token: [u8; 32]) -> Result<()> {
+    use tokio::io::AsyncReadExt;
+    let _ = stream.set_nodelay(true);
+    let (mut tcp_r, mut tcp_w) = stream.into_split();
+    let mut tok = [0u8; 32];
+    tcp_r.read_exact(&mut tok).await?;
+    if tok != expected_token {
+        return Ok(());
+    }
+    let mut id_bytes = [0u8; 32];
+    tcp_r.read_exact(&mut id_bytes).await?;
+    let target = EndpointId::from_bytes(&id_bytes)?;
+    let Some((term::OPEN, open_payload)) = term::read_frame_io(&mut tcp_r).await? else {
+        return Ok(());
+    };
+    let mut open = match term::Open::decode(&open_payload) {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e:#}").as_bytes()).await;
+            return Ok(());
+        }
+    };
+    // Connected from this node's own device key: empty proof authenticates directly as `sh.me`.
+    open.proof.clear();
+
+    let (conn, mut q_send, mut q_recv) = match open_pooled_term_stream(&sh, target).await {
+        Ok(x) => x,
+        Err(e) => {
+            let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e:#}").as_bytes()).await;
+            return Ok(());
+        }
+    };
+    if let Err(e) = term::write_frame(&mut q_send, term::OPEN, &open.encode()).await {
+        // Stale pooled connection: evict and retry once on a fresh connection.
+        sh.term_pool.lock().await.remove(&target);
+        match open_pooled_term_stream(&sh, target).await {
+            Ok((c2, mut s2, r2)) => {
+                if let Err(e2) = term::write_frame(&mut s2, term::OPEN, &open.encode()).await {
+                    let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e2:#}").as_bytes()).await;
+                    return Ok(());
+                }
+                q_send = s2;
+                q_recv = r2;
+                let _ = c2;
+            }
+            Err(_) => {
+                let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e:#}").as_bytes()).await;
+                return Ok(());
+            }
+        }
+    }
+
+    // Pump frames bidirectionally between local CLI TCP and remote QUIC bi-stream.
+    let up = tokio::spawn(async move {
+        while let Ok(Some((k, p))) = term::read_frame_io(&mut tcp_r).await {
+            if term::write_frame(&mut q_send, k, &p).await.is_err() {
+                break;
+            }
+        }
+        let _ = q_send.finish();
+    });
+    let down = tokio::spawn(async move {
+        while let Ok(Some((k, p))) = term::read_frame(&mut q_recv).await {
+            if term::write_frame_io(&mut tcp_w, k, &p).await.is_err() {
+                break;
+            }
+        }
+    });
+    let _ = down.await;
+    up.abort();
+    // Refresh last-used timestamp if still alive.
+    if conn.close_reason().is_none() {
+        let mut pool = sh.term_pool.lock().await;
+        if let Some((_, last)) = pool.get_mut(&target) {
+            *last = Instant::now();
+        }
+    } else {
+        sh.term_pool.lock().await.remove(&target);
+    }
+    Ok(())
+}
+
+/// Appends one compact JSONL audit record to `agent-audit.jsonl` next to `device.key`.
+fn append_agent_audit(
+    key_path: &Path,
+    device: EndpointId,
+    name: &str,
+    open: &term::Open,
+    outcome: &Result<term::ServeOutcome>,
+    duration_ms: u64,
+) {
+    use std::io::Write;
+    let path = key_path.with_file_name("agent-audit.jsonl");
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let summary: String = open.text.chars().take(160).collect();
+    let (exit_code, timed_out, err_str) = match outcome {
+        Ok(o) => (o.exit_code, o.timed_out, None),
+        Err(e) => (None, false, Some(format!("{e:#}"))),
+    };
+    let rec = serde_json::json!({
+        "ts": ts,
+        "peer_id": device.fmt_short().to_string(),
+        "peer_name": name,
+        "what": format!("{:?}", open.what),
+        "shell": open.shell.as_str(),
+        "elevated": open.is_elevated(),
+        "detach": open.is_detach(),
+        "cwd": open.cwd,
+        "summary": summary,
+        "exit_code": exit_code,
+        "timed_out": timed_out,
+        "error": err_str,
+        "duration_ms": duration_ms,
+    });
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{rec}");
+    }
+}
+
+/// A shell, command or copy (`term`): supports both single-stream v1 clients and
+/// pooled multi-stream v2 clients reusing one QUIC connection.
 async fn serve_term(sh: Arc<Shared>, conn: Connection) {
     let remote = conn.remote_id();
     let Ok(Ok((mut send, mut recv))) = tokio::time::timeout(Duration::from_secs(5), conn.accept_bi()).await else {
@@ -3716,25 +3999,82 @@ async fn serve_term(sh: Arc<Shared>, conn: Connection) {
             return conn.close(net::CLOSE_NOT_MET.into(), b"bad proof");
         }
     };
-    let Admitted { name, .. } = match admit(&sh, device, &conn, &mut send, &term::frame(term::WAITING, &[])).await {
-        Ok(a) => a,
-        Err(code) => {
-            log!("refused a terminal request from {} (close code {code})", device.fmt_short());
-            return conn.close(code.into(), b"refused");
-        }
+    let allow_locked = open.what != term::What::Shell;
+    let Admitted { name, .. } =
+        match admit_inner(&sh, device, &conn, &mut send, &term::frame(term::WAITING, &[]), allow_locked).await {
+            Ok(a) => a,
+            Err(code) => {
+                log!("refused a terminal request from {} (close code {code})", device.fmt_short());
+                return conn.close(code.into(), b"refused");
+            }
+        };
+
+    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let spawn_stream = |sh: Arc<Shared>,
+                        conn: Connection,
+                        open: term::Open,
+                        send: iroh::endpoint::SendStream,
+                        recv: iroh::endpoint::RecvStream,
+                        name: String,
+                        active: Arc<std::sync::atomic::AtomicUsize>| {
+        active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let what = open.what;
+            let ai_admin = sh.st.lock().unwrap().settings.ai_admin;
+            log!(
+                "{name} ({}): {what:?}{}",
+                device.fmt_short(),
+                if what == term::What::Exec { format!(" {:?}", open.text) } else { String::new() }
+            );
+            sh.changed();
+            host::track(&conn);
+            let r = term::serve(open.clone(), conn.clone(), send, recv, sh.opts.service, ai_admin).await;
+            host::untrack(&conn);
+            if let Err(e) = &r {
+                log!("{what:?} for {name}: {e:#}");
+            }
+            append_agent_audit(&sh.opts.key, device, &name, &open, &r, started.elapsed().as_millis() as u64);
+            active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        });
     };
-    let what = open.what;
-    log!("{name} ({}): {what:?}{}", device.fmt_short(), if what == term::What::Exec { format!(" {:?}", open.text) } else { String::new() });
-    sh.changed();
-    host::track(&conn);
-    let r = term::serve(open, conn.clone(), send, recv, sh.opts.service).await;
-    host::untrack(&conn);
-    if let Err(e) = r {
-        log!("{what:?} for {name}: {e:#}");
+
+    let first_what = open.what;
+    spawn_stream(sh.clone(), conn.clone(), open, send, recv, name.clone(), active.clone());
+
+    // Keep accepting additional bi-streams on this admitted connection (pooled CLI reuse).
+    // Old v1 clients close `conn` immediately after 1 stream, which terminates this loop at once.
+    loop {
+        let wait = if active.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            Duration::from_secs(180)
+        } else {
+            Duration::from_secs(3600)
+        };
+        tokio::select! {
+            _ = conn.closed() => break,
+            res = tokio::time::timeout(wait, conn.accept_bi()) => {
+                match res {
+                    Ok(Ok((s2, mut r2))) => {
+                        let open2 = match tokio::time::timeout(Duration::from_secs(5), term::read_frame(&mut r2)).await {
+                            Ok(Ok(Some((term::OPEN, b)))) => term::Open::decode(&b).ok(),
+                            _ => None,
+                        };
+                        if let Some(open2) = open2 {
+                            spawn_stream(sh.clone(), conn.clone(), open2, s2, r2, name.clone(), active.clone());
+                        }
+                    }
+                    Ok(Err(_)) => break,
+                    Err(_) => {
+                        if active.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                            conn.close(0u32.into(), b"idle");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
-    // The client closes once it has everything; the stream's end is not that.
-    let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
-    end_use(&mut sh.st.lock().unwrap(), what != term::What::Shell);
+    end_use(&mut sh.st.lock().unwrap(), first_what != term::What::Shell);
     sh.changed();
 }
 
@@ -3749,6 +4089,19 @@ struct Admitted {
 /// not on the lock screen). On success the
 /// session is marked as hosted and its bar shows. Errors are close codes.
 async fn admit(sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &mut iroh::endpoint::SendStream, waiting: &[u8]) -> Result<Admitted, u32> {
+    admit_inner(sh, device, conn, send, waiting, false).await
+}
+
+/// When `allow_locked_auto` is true (non-desktop `exec`/`cp` from an `auto_accept`
+/// "my computer" peer), admission succeeds even when the host is locked or headless.
+async fn admit_inner(
+    sh: &Arc<Shared>,
+    device: EndpointId,
+    conn: &Connection,
+    send: &mut iroh::endpoint::SendStream,
+    waiting: &[u8],
+    allow_locked_auto: bool,
+) -> Result<Admitted, u32> {
     let (kind, name) = {
         let mut st = sh.st.lock().unwrap();
         if device == sh.me {
@@ -3763,7 +4116,7 @@ async fn admit(sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &m
                 if !can_yield_idle_hosting(h.id, h.uses, device, auto_accept) {
                     return Err(net::CLOSE_BUSY);
                 }
-                if !st.settings.lock_control && !desktop::user_desktop_shown() {
+                if !(allow_locked_auto && auto_accept) && !st.settings.lock_control && !desktop::user_desktop_shown() {
                     return Err(net::CLOSE_LOCKED);
                 }
                 log!(
@@ -3789,7 +4142,7 @@ async fn admit(sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &m
             log!("resumed hosting {shown} ({}) after service handoff", device.fmt_short());
             return Ok(Admitted { name: shown, auto_accept });
         }
-        if !st.settings.lock_control && !desktop::user_desktop_shown() {
+        if !(allow_locked_auto && auto_accept) && !st.settings.lock_control && !desktop::user_desktop_shown() {
             return Err(net::CLOSE_LOCKED);
         }
         if auto_accept {
@@ -6044,5 +6397,162 @@ mod handoff_tests {
 
         rt.block_on(node.stop());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_cli_v2_pooled_multistream_e2e() {
+        use tokio::io::AsyncWriteExt;
+
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("rc-v2-e2e-{}-{nanos}", std::process::id()));
+        let host_dir = root.join("host");
+        let ctrl_dir = root.join("ctrl");
+        std::fs::create_dir_all(&host_dir).unwrap();
+        std::fs::create_dir_all(&ctrl_dir).unwrap();
+
+        let make_opts = |dir: &Path| {
+            let mut o = crate::host::HostArgs::defaults().node_options(false);
+            o.key = dir.join("device.key");
+            o.lan = false;
+            o.manage_vdisplays = false;
+            o
+        };
+
+        let host_node = rt.block_on(Node::start(make_opts(&host_dir))).unwrap();
+        let ctrl_node = rt.block_on(Node::start(make_opts(&ctrl_dir))).unwrap();
+        let host_id = host_node.sh.me;
+        let ctrl_id = ctrl_node.sh.me;
+        let host_addr = host_node.sh.ep().bound_sockets()[0];
+
+        // Host pre-authorizes ctrl as "My PC"; ctrl records host's loopback socket addr.
+        assert!(host_node.request(&format!("allow-device\t{ctrl_id}\t\t")).starts_with("ok"));
+        assert!(ctrl_node.request(&format!("allow-device\t{host_id}\t\t{host_addr}")).starts_with("ok"));
+
+        // Start local term-proxy on ctrl_node.
+        let proxy_reply = ctrl_node.request("term-proxy");
+        let rest = proxy_reply.strip_prefix("ok\t").expect("term-proxy ok").trim().to_string();
+        let (proxy_addr, tok_hex) = rest.split_once('\t').unwrap();
+        let token = term::decode_hex_32(tok_hex).unwrap();
+
+        let run_via_proxy = |open: term::Open, script: Option<Vec<u8>>| {
+            let proxy_addr = proxy_addr.to_string();
+            rt.block_on(async move {
+                let stream = tokio::net::TcpStream::connect(&proxy_addr).await.unwrap();
+                let (mut r, mut w) = stream.into_split();
+                w.write_all(&token).await.unwrap();
+                w.write_all(host_id.as_bytes()).await.unwrap();
+                term::write_frame_io(&mut w, term::OPEN, &open.encode()).await.unwrap();
+                let (k, ready_payload) = term::read_frame_io(&mut r).await.unwrap().unwrap();
+                assert_eq!(k, term::READY);
+                assert_eq!(ready_payload, term::READY_V2);
+                if let Some(bytes) = script {
+                    for chunk in bytes.chunks(64 * 1024) {
+                        term::write_frame_io(&mut w, term::SCRIPT, chunk).await.unwrap();
+                    }
+                    term::write_frame_io(&mut w, term::SCRIPT_END, &[]).await.unwrap();
+                }
+                term::write_frame_io(&mut w, term::INPUT_END, &[]).await.unwrap();
+                let mut out = Vec::new();
+                let mut err = Vec::new();
+                let mut timed_out = false;
+                let mut exit_code = -1i32;
+                while let Ok(Some((k, p))) = term::read_frame_io(&mut r).await {
+                    match k {
+                        term::OUTPUT => out.extend_from_slice(&p),
+                        term::STDERR => err.extend_from_slice(&p),
+                        term::TIMEOUT => timed_out = true,
+                        term::EXIT => {
+                            exit_code = term::Fields::new(&p).u32().unwrap() as i32;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                (exit_code, timed_out, String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned())
+            })
+        };
+
+        // 1. Fast cmd shell + establishes pooled QUIC connection.
+        let mut o1 = term::Open::basic(term::What::Exec, "echo pooled-1-你好".into(), String::new());
+        o1.shell = crate::term_proc::ShellKind::Cmd;
+        let (ec1, to1, out1, _) = run_via_proxy(o1, None);
+        assert_eq!(ec1, 0);
+        assert!(!to1);
+        assert!(out1.contains("pooled-1-你好"), "out1={out1:?}");
+
+        let pooled_id_1 = rt.block_on(async {
+            ctrl_node.sh.term_pool.lock().await.get(&host_id).map(|(c, _)| c.stable_id())
+        }).expect("connection must be pooled");
+
+        // 2. --stdin >15KB PowerShell script with quotes, $vars, Chinese, and stderr.
+        let mut o2 = term::Open::basic(term::What::Exec, String::new(), String::new());
+        o2.flags = term::FLAG_SCRIPT_STDIN;
+        let big_script = format!(
+            "# {}\n$s = '单引号\"双引号\"$不展开-中文ok'\nWrite-Output $s\nWrite-Error 'err-ch'\nexit 0\n",
+            "a".repeat(15_000)
+        );
+        let (ec2, to2, out2, err2) = run_via_proxy(o2, Some(big_script.into_bytes()));
+        assert_eq!(ec2, 0);
+        assert!(!to2);
+        assert!(out2.contains("单引号\"双引号\"$不展开-中文ok"), "out2={out2:?}");
+        assert!(err2.contains("err-ch"), "err2={err2:?}");
+
+        // 3. Server-side timeout kills remote process tree and preserves partial stdout.
+        let mut o3 = term::Open::basic(
+            term::What::Exec,
+            "Write-Output 'before-timeout'; [Console]::Out.Flush(); Start-Sleep -Seconds 15".into(),
+            String::new(),
+        );
+        o3.timeout_ms = 1_500;
+        let t3 = Instant::now();
+        let (ec3, to3, out3, _) = run_via_proxy(o3, None);
+        assert_eq!(ec3, term::EXIT_TIMEOUT);
+        assert!(to3);
+        assert!(out3.contains("before-timeout"), "out3={out3:?}");
+        assert!(t3.elapsed() < Duration::from_secs(6));
+
+        // 4. --detach returns pid + log immediately and survives stream close.
+        let mut o4 = term::Open::basic(term::What::Exec, "echo bg-存活-ok".into(), String::new());
+        o4.shell = crate::term_proc::ShellKind::Cmd;
+        o4.flags = term::FLAG_DETACH;
+        let (ec4, _, out4, _) = run_via_proxy(o4, None);
+        assert_eq!(ec4, 0);
+        let log_path = out4
+            .lines()
+            .find_map(|l| l.strip_prefix("log="))
+            .expect("detached output has log=")
+            .trim()
+            .to_string();
+        let mut bg_body = String::new();
+        for _ in 0..30 {
+            if let Ok(b) = std::fs::read(&log_path) {
+                bg_body = String::from_utf8_lossy(&b).into_owned();
+                if bg_body.contains("bg-存活-ok") {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = std::fs::remove_file(&log_path);
+        assert!(bg_body.contains("bg-存活-ok"), "bg_body={bg_body:?}");
+
+        // 5. Verify ALL 4 commands reused the EXACT same pooled QUIC connection!
+        let pooled_id_2 = rt.block_on(async {
+            ctrl_node.sh.term_pool.lock().await.get(&host_id).map(|(c, _)| c.stable_id())
+        }).expect("connection must still be pooled");
+        assert_eq!(pooled_id_1, pooled_id_2, "all streams must reuse the same QUIC connection");
+
+        // 6. Verify structured agent-audit.jsonl was written on host.
+        let audit_path = host_dir.join("agent-audit.jsonl");
+        let audit_text = std::fs::read_to_string(&audit_path).expect("agent-audit.jsonl exists");
+        let audit_lines: Vec<&str> = audit_text.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert!(audit_lines.len() >= 4, "expected >=4 audit lines, got {}", audit_lines.len());
+        let last: serde_json::Value = serde_json::from_str(audit_lines.last().unwrap()).unwrap();
+        assert_eq!(last["what"], "Exec");
+
+        rt.block_on(ctrl_node.stop());
+        rt.block_on(host_node.stop());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

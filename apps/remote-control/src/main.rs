@@ -115,7 +115,7 @@ enum Cmd {
         /// Device name (exact or partial match from the lobby) or device id.
         device: String,
     },
-    /// Run a single PowerShell command on a remote device and return its output and exit code.
+    /// Run a single command or script on a remote device and return its output and exit code.
     #[command(after_help = term::EXEC_HELP)]
     Exec {
         /// Device name (exact or partial match) or device id.
@@ -123,13 +123,46 @@ enum Cmd {
         /// Working directory on the remote device (default: remote user's home folder).
         #[arg(long)]
         cwd: Option<String>,
-        /// Command to run (passing the full command as one quoted argument is safest).
-        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        /// Target shell: pwsh (default), cmd, or wsl.
+        #[arg(long, default_value = "pwsh")]
+        shell: String,
+        /// Read the script body from stdin (zero quoting/escaping; bypasses 12KB command-line limit).
+        #[arg(long)]
+        stdin: bool,
+        /// Read the script body from a local file and stream it to the remote device.
+        #[arg(short = 'f', long)]
+        file: Option<std::path::PathBuf>,
+        /// Timeout in seconds (default: 120; 0 = unlimited). Exits with 124 on timeout.
+        #[arg(long, default_value_t = 120)]
+        timeout: u64,
+        /// Start detached in the background; returns remote PID and log file path immediately.
+        #[arg(long)]
+        detach: bool,
+        /// Request Administrator elevation in service mode (default: standard logged-in user).
+        #[arg(long)]
+        admin: bool,
+        /// Cap output bytes per stream (keeps head + tail with truncation marker; 0 = unlimited).
+        #[arg(long, default_value_t = 0)]
+        max_output: usize,
+        /// Print structured JSON result to stdout.
+        #[arg(long)]
+        json: bool,
+        /// Command to run (omit when using --stdin or --file).
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
     /// Copy files or folders between this computer and a remote device (use `device:path` for the remote side).
     #[command(after_help = term::CP_HELP)]
     Cp {
+        /// Exclude file/folder names or globs (repeatable, e.g. --exclude .git --exclude target).
+        #[arg(long)]
+        exclude: Vec<String>,
+        /// Abort transfer if total size exceeds this limit in MB (0 = unlimited).
+        #[arg(long, default_value_t = 0)]
+        max_size: u64,
+        /// Request Administrator elevation on the remote host in service mode.
+        #[arg(long)]
+        admin: bool,
         from: String,
         to: String,
     },
@@ -325,8 +358,45 @@ fn main() -> Result<()> {
         }
         Cmd::Devices(a) => cli::devices(a),
         Cmd::Shell { device } => exit_with(term::shell(&device)),
-        Cmd::Exec { device, cwd, command } => exit_with(term::exec(&device, &command.join(" "), cwd.as_deref())),
-        Cmd::Cp { from, to } => term::cp(&from, &to),
+        Cmd::Exec {
+            device,
+            cwd,
+            shell,
+            stdin,
+            file,
+            timeout,
+            detach,
+            admin,
+            max_output,
+            json,
+            command,
+        } => {
+            let shell = match term_proc::ShellKind::parse(&shell) {
+                Ok(s) => s,
+                Err(e) => return exit_with(Err(e)),
+            };
+            let opts = term::ExecCliOpts {
+                cwd,
+                shell,
+                stdin_script: stdin,
+                script_file: file,
+                timeout_secs: timeout,
+                detach,
+                admin,
+                max_output,
+                json,
+            };
+            exit_with(term::exec_with_opts(&device, &command.join(" "), opts))
+        }
+        Cmd::Cp { exclude, max_size, admin, from, to } => term::cp_with_opts(
+            &from,
+            &to,
+            term::CpCliOpts {
+                excludes: exclude,
+                max_bytes: max_size.saturating_mul(1024 * 1024),
+                admin,
+            },
+        ),
         Cmd::Set(a) => cli::set(a),
         Cmd::Ctl(a) => cli::ctl(a),
         Cmd::EncTest(a) => enctest::run(a),
