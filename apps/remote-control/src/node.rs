@@ -3166,10 +3166,37 @@ fn is_lan_temp(st: &St, id: &EndpointId) -> bool {
         && st.peers.get(id).is_some_and(|p| p.met == Some(Met::Lan))
 }
 
+/// Accepts incoming `AdminReq` streams on an outgoing meet connection so remote
+/// management works regardless of which peer initiated the meet connection.
+async fn serve_admin_on_outgoing(sh: Arc<Shared>, conn: Connection) {
+    let from = conn.remote_id();
+    loop {
+        match meet::next_hi(&conn).await {
+            Ok(Some((Msg::AdminReq { kind, payload }, send))) => {
+                let reply = sh.handle_admin(from, kind, payload).await;
+                if let Err(e) = meet::answer(send, &reply).await {
+                    log!("outgoing admin answer to {}: {e:#}", from.fmt_short());
+                    break;
+                }
+            }
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => break,
+        }
+    }
+}
+
 /// Says hello on `conn` (again whenever woken, and every `HELLO_AGAIN`
 /// status rounds, or `LAN_HELLO_AGAIN` for LAN-only temporary peers), keeping
 /// the status fresh, until the connection ends. Returns whether the other side refused.
 async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify) -> bool {
+    let admin_task = tokio::spawn(serve_admin_on_outgoing(sh.clone(), conn.clone()));
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _admin_guard = AbortOnDrop(admin_task);
     // When `conn` last answered a hello.
     let mut answered: Option<Instant> = None;
     let mut warmup = 8u32;

@@ -285,7 +285,8 @@ fn parse_allow_entry(raw: &str) -> Result<(EndpointId, Vec<RelayUrl>, Vec<std::n
     if let Some((code, _)) = ConnCode::find(s) {
         let relays = match code.find {
             Find::Relay(urls) => urls,
-            Find::Public(_) | Find::Nowhere => Vec::new(),
+            Find::Public(n) => net::public_relay(n).into_iter().collect(),
+            Find::Nowhere => Vec::new(),
         };
         return Ok((code.device, relays, code.addrs));
     }
