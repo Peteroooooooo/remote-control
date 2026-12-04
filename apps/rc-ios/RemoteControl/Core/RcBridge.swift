@@ -232,7 +232,7 @@ final class RcBridge {
 
     func mouseButton(_ button: Int, down: Bool) { rc_send_mouse_button(Int32(clamping: button), down) }
 
-    /// `phase`: 1 down, 2 move, 3 up. `pressure` 0…1.
+    /// phase：0 悬停、1 落笔、2 移动、3 抬笔、4 取消；悬停压力始终为零。
     func pen(phase: Int, _ nx: CGFloat, _ ny: CGFloat, pressure: CGFloat,
              tiltX: Int = 0, tiltY: Int = 0, flags: Int = 0) {
         let normalizedPressure = pressure.isFinite ? min(max(pressure, 0), 1) : 0

@@ -95,6 +95,10 @@ final class RemoteScreenView: UIView {
     private var cursorNorm = CGPoint(x: 0.5, y: 0.5)
     private var lastTapNorm = CGPoint(x: 0.5, y: 0.5)
     private var pendingDirectFocus: CGPoint?
+    private let pencilIndicator = PencilHoverIndicator()
+    private var pendingHover: PencilHoverSample?
+    private var hoverFrame: CGRect?
+    private var hoverTick: CADisplayLink?
     private var pencilEraserMode = false
     private var pencilStrokeFlags = 0
     private var lastPenNorm = CGPoint(x: 0.5, y: 0.5)
@@ -204,6 +208,7 @@ final class RemoteScreenView: UIView {
         fallbackCursorLayer.addSublayer(fallbackCursorFill)
         fallbackCursorLayer.isHidden = true
         layer.addSublayer(fallbackCursorLayer)
+        layer.addSublayer(pencilIndicator.layer)
 
         // Cursor updates can arrive every frame. Update the layer without invalidating SwiftUI.
         hostCursorObservation = model.hostCursor.$position.sink { [weak self] position in
@@ -230,6 +235,9 @@ final class RemoteScreenView: UIView {
         let hover = UIHoverGestureRecognizer(target: self, action: #selector(onHover(_:)))
         hover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
         addGestureRecognizer(hover)
+        let pencilHover = UIHoverGestureRecognizer(target: self, action: #selector(onPencilHover(_:)))
+        pencilHover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
+        addGestureRecognizer(pencilHover)
         let scroll = UIPanGestureRecognizer(target: self, action: #selector(onScroll(_:)))
         scroll.allowedScrollTypesMask = .all
         scroll.maximumNumberOfTouches = 0 // trackpad / mouse wheel only, never fingers
@@ -299,6 +307,7 @@ final class RemoteScreenView: UIView {
             bottomCovered: bottomCoveredInset
         )
         drawPan = CGPoint(x: pan.x, y: pan.y + lift)
+        if let hoverFrame, hoverFrame != hoverVideoFrame { endPencilHover() }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if isActive, model?.layer == .fullscreen, video.isHost(self) {
@@ -351,6 +360,7 @@ final class RemoteScreenView: UIView {
     /// in its middle; window updates re-frame it until the screen is touched (as on Android).
     func setWindowFocus(_ target: WindowFocusTarget?, currentMonitor: Int) {
         if target?.hwnd != windowTarget?.hwnd || currentMonitor != focusMonitor {
+            endPencilHover()
             userAdjustedViewport = false
         }
         if target?.hwnd != windowTarget?.hwnd {
@@ -439,7 +449,7 @@ final class RemoteScreenView: UIView {
             systemPointerHidden = hideSystemPointer
             pointerInteraction?.invalidate()
         }
-        guard let position, let pos = toScreen(position) else {
+        guard hoverFrame == nil, let position, let pos = toScreen(position) else {
             cursorLayer.isHidden = true
             fallbackCursorLayer.isHidden = true
             return
@@ -704,6 +714,7 @@ final class RemoteScreenView: UIView {
     // MARK: - UIKit touches
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        endPencilHover()
         guard canSendInput else { return }
         stopScrollMomentum()
         onScreenInteraction()
@@ -855,6 +866,7 @@ final class RemoteScreenView: UIView {
     /// The picture changes or the view goes away: every gesture, pen stroke, pointer button and
     /// hardware key in progress ends.
     func cancelInput() {
+        endPencilHover()
         stopScrollMomentum()
         directCursorFadeTimer?.invalidate()
         directCursorFadeTimer = nil
@@ -970,6 +982,71 @@ final class RemoteScreenView: UIView {
     }
 
     // MARK: - Apple Pencil (pen input with pressure, tilt, and double-tap eraser toggle)
+
+    private var hoverVideoFrame: CGRect? {
+        ViewMapping.videoFrame(container: container, stream: streamSize, scale: zoom, pan: drawPan)
+    }
+
+    private var canHover: Bool {
+        guard canSendInput, isActive, window != nil, video.isHost(self), penTouch == nil,
+              route == .none, pointerTouch == nil, pointerButtons.isEmpty else { return false }
+        if #available(iOS 17.5, *) { return UIPencilInteraction.prefersHoverToolPreview }
+        return true
+    }
+
+    @objc private func onPencilHover(_ gesture: UIHoverGestureRecognizer) {
+        let point = gesture.location(in: self)
+        guard gesture.state == .began || gesture.state == .changed,
+              canHover, bounds.contains(point), let frame = hoverVideoFrame else {
+            endPencilHover()
+            return
+        }
+        var altitude: CGFloat = .pi / 2, azimuth: CGFloat = 0
+        if #available(iOS 16.4, *) {
+            altitude = gesture.altitudeAngle
+            azimuth = gesture.azimuthAngle(in: self)
+        }
+        guard let sample = PencilHoverSample(point: point, frame: frame, altitude: altitude, azimuth: azimuth) else {
+            endPencilHover()
+            return
+        }
+        let entering = hoverFrame == nil
+        hoverFrame = frame
+        pencilIndicator.show(sample)
+        if entering { updateCursor() }
+        pendingHover = sample
+        if hoverTick == nil {
+            let tick = CADisplayLink(target: self, selector: #selector(flushPencilHover))
+            tick.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 30, preferred: 30)
+            hoverTick = tick
+            tick.add(to: .main, forMode: .common)
+        }
+    }
+
+    @objc private func flushPencilHover() {
+        guard canHover, let hoverFrame, hoverFrame == hoverVideoFrame else {
+            endPencilHover()
+            return
+        }
+        guard let sample = pendingHover else {
+            hoverTick?.invalidate()
+            hoverTick = nil
+            return
+        }
+        pendingHover = nil
+        bridge.pen(phase: 0, sample.normalized.x, sample.normalized.y, pressure: 0,
+                   tiltX: sample.tiltX, tiltY: sample.tiltY, flags: pencilEraserMode ? 2 : 0)
+    }
+
+    private func endPencilHover() {
+        hoverTick?.invalidate()
+        hoverTick = nil
+        pendingHover = nil
+        guard hoverFrame != nil else { return }
+        hoverFrame = nil
+        pencilIndicator.hide()
+        updateCursor()
+    }
 
     private func penPressure(_ t: UITouch) -> CGFloat {
         t.maximumPossibleForce > 0 ? t.force / t.maximumPossibleForce : 0.5
@@ -1150,6 +1227,7 @@ final class RemoteScreenView: UIView {
         switch g.state {
         case .began, .changed:
             guard canSendInput else { return }
+            endPencilHover()
             pointerHovering = true
             onScreenInteraction()
             pointerAt(g.location(in: self))
@@ -1528,16 +1606,25 @@ extension RemoteScreenView: DirectCallbacks {
 
 extension RemoteScreenView: UIPencilInteractionDelegate {
     func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
+        guard UIPencilInteraction.preferredTapAction != .ignore else { return }
         togglePencilEraser()
     }
 
     @available(iOS 17.5, *)
     func pencilInteraction(_ interaction: UIPencilInteraction, didReceiveTap tap: UIPencilInteraction.Tap) {
+        guard UIPencilInteraction.preferredTapAction != .ignore else { return }
+        togglePencilEraser()
+    }
+
+    @available(iOS 17.5, *)
+    func pencilInteraction(_ interaction: UIPencilInteraction, didReceiveSqueeze squeeze: UIPencilInteraction.Squeeze) {
+        let action = UIPencilInteraction.preferredSqueezeAction
+        guard squeeze.phase == .ended, action != .ignore, action != .runSystemShortcut else { return }
         togglePencilEraser()
     }
 
     private func togglePencilEraser() {
-        guard UIPencilInteraction.preferredTapAction != .ignore else { return }
+        guard isActive, canSendInput else { return }
         pencilEraserMode.toggle()
         selectionHaptic.selectionChanged()
         onScreenInteraction()
