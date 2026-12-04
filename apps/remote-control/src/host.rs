@@ -196,6 +196,8 @@ pub async fn session(
     }
     let id = conn.stable_id();
     ACTIVE_PEERS.lock().unwrap().push((id, peer_id.clone()));
+    let mut disconnect_grace = crate::privacy::RECONNECT_GRACE;
+    let mut lock_on_disconnect = false;
     let r = stream(
         &conn,
         send,
@@ -209,6 +211,8 @@ pub async fn session(
         privacy.clone(),
         allow_privacy,
         floor,
+        &mut disconnect_grace,
+        &mut lock_on_disconnect,
     )
     .await;
     SESSIONS.lock().unwrap().retain(|c| c.stable_id() != id);
@@ -218,12 +222,41 @@ pub async fn session(
         peers.iter().any(|(_, p)| p == &peer_id)
     };
     if !still_active {
-        privacy.on_peer_disconnected(&peer_id);
+        let protected = privacy.protected_display();
+        if privacy.is_active() {
+            privacy.on_peer_disconnected(&peer_id, disconnect_grace);
+        } else if allow_privacy && lock_on_disconnect {
+            privacy.lock_on_disconnect(&peer_id, disconnect_grace);
+        }
         if let Some(vd) = &vdisplay {
-            vd.on_peer_disconnected(&peer_id, privacy.protected_display().as_deref());
+            vd.on_peer_disconnected(&peer_id, protected.as_deref());
         }
     }
     r
+}
+
+/// Whether the remote viewer intentionally closed the session (closing the
+/// viewer window or tapping Disconnect) rather than dropping due to a network
+/// outage, route switch, or retry.
+fn is_clean_viewer_close(reason: Option<&iroh::endpoint::ConnectionError>) -> bool {
+    matches!(
+        reason,
+        Some(iroh::endpoint::ConnectionError::ApplicationClosed(ac))
+            if ac.error_code.into_inner() == 0
+                && matches!(ac.reason.as_ref(), b"bye" | b"viewer disconnected" | b"cancelled")
+    )
+}
+
+/// How long privacy screen should wait before locking & restoring physical
+/// displays after a session ends.
+fn disconnect_grace_for(reason: Option<&iroh::endpoint::ConnectionError>) -> Duration {
+    if is_clean_viewer_close(reason) {
+        Duration::ZERO
+    } else if matches!(reason, Some(iroh::endpoint::ConnectionError::TimedOut)) {
+        crate::privacy::TIMEOUT_RECONNECT_GRACE
+    } else {
+        crate::privacy::RECONNECT_GRACE
+    }
 }
 
 /// Adds `conn` and takes out the sessions it replaces: a viewer window keeps
@@ -261,6 +294,8 @@ async fn stream(
     privacy: crate::privacy::PrivacyController,
     allow_privacy: bool,
     floor: crate::cc::Floor,
+    disconnect_grace: &mut Duration,
+    lock_on_disconnect: &mut bool,
 ) -> Result<()> {
     let hevc = cfg.hevc && hello.caps & CAN_HEVC != 0;
     let cfg = PipeConfig { hevc, viewer444: hevc && hello.caps & CAN_HEVC444 != 0, ..cfg };
@@ -453,8 +488,24 @@ async fn stream(
         allow_privacy,
         read_only,
         want_windows,
+        lock_on_disconnect,
     )
     .await;
+    // Inspect the peer's close reason BEFORE calling `conn.close()` locally,
+    // because calling `conn.close()` first would record `LocallyClosed` and hide
+    // a clean viewer disconnect (`b"bye"` / `b"viewer disconnected"`).
+    let mut peer_close = conn.close_reason();
+    if peer_close.is_none() {
+        let _ = tokio::time::timeout(Duration::from_millis(100), conn.closed()).await;
+        peer_close = conn.close_reason();
+    }
+    *disconnect_grace = disconnect_grace_for(peer_close.as_ref());
+    if privacy.is_active() {
+        log!(
+            "privacy: session stream ended (peer_close={peer_close:?}, grace={}s)",
+            disconnect_grace.as_secs()
+        );
+    }
     // Close first: writes still waiting on the link (lossless audio) end at once.
     conn.close(0u32.into(), b"bye");
     let _ = tokio::task::spawn_blocking(move || drop(audio_host)).await;
@@ -716,6 +767,7 @@ async fn control_loop(
     allow_privacy: bool,
     read_only: bool,
     want_windows: bool,
+    lock_on_disconnect: &mut bool,
 ) -> Result<()> {
     let init_display = *sh.display.lock().unwrap();
     let (inj_tx, inj_rx) = std::sync::mpsc::channel::<InjectCmd>();
@@ -1091,6 +1143,12 @@ async fn control_loop(
                     }
                 }
             }
+            Msg::SetLockOnDisconnect { on } => {
+                if allow_privacy {
+                    *lock_on_disconnect = on;
+                    log!("privacy: lock-on-disconnect set to {on}");
+                }
+            }
             Msg::ReleaseAll => {
                 let _ = inj_tx.send(InjectCmd::ReleaseAll { display });
             }
@@ -1236,5 +1294,33 @@ mod tests {
         let third = SecretKey::from_bytes(&[3; 32]).public();
         assert!(replace_session(&mut s, &Fake(third, 4)).is_empty());
         assert_eq!(s.len(), 3);
+    }
+
+    #[test]
+    fn clean_viewer_close_distinguishes_intentional_disconnect_from_drops() {
+        use iroh::endpoint::{ApplicationClose, ConnectionError, VarInt};
+
+        let app_close = |code: u32, reason: &'static [u8]| {
+            ConnectionError::ApplicationClosed(ApplicationClose {
+                error_code: VarInt::from_u32(code),
+                reason: reason.into(),
+            })
+        };
+
+        assert!(super::is_clean_viewer_close(Some(&app_close(0, b"bye"))));
+        assert!(super::is_clean_viewer_close(Some(&app_close(0, b"viewer disconnected"))));
+        assert!(super::is_clean_viewer_close(Some(&app_close(0, b"cancelled"))));
+        assert!(!super::is_clean_viewer_close(Some(&app_close(0, b"route"))));
+        assert!(!super::is_clean_viewer_close(Some(&app_close(0, b"retry"))));
+        assert!(!super::is_clean_viewer_close(Some(&app_close(0, b"host silent"))));
+        assert!(!super::is_clean_viewer_close(Some(&app_close(1, b"bye"))));
+        assert!(!super::is_clean_viewer_close(Some(&ConnectionError::TimedOut)));
+        assert!(!super::is_clean_viewer_close(Some(&ConnectionError::LocallyClosed)));
+        assert!(!super::is_clean_viewer_close(None));
+
+        assert_eq!(super::disconnect_grace_for(Some(&app_close(0, b"viewer disconnected"))), std::time::Duration::ZERO);
+        assert_eq!(super::disconnect_grace_for(Some(&ConnectionError::TimedOut)), crate::privacy::TIMEOUT_RECONNECT_GRACE);
+        assert_eq!(super::disconnect_grace_for(Some(&app_close(0, b"route"))), crate::privacy::RECONNECT_GRACE);
+        assert_eq!(super::disconnect_grace_for(None), crate::privacy::RECONNECT_GRACE);
     }
 }

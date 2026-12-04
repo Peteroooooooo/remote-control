@@ -1728,6 +1728,39 @@ impl Engine {
         }
     }
 
+    pub fn set_lock_on_disconnect(&self, id_hex: &str, on: bool) {
+        let Ok(target) = id_hex.trim().parse::<EndpointId>() else {
+            return;
+        };
+        let target_str = target.to_string();
+        let pref = self
+            .inner
+            .store
+            .lock()
+            .unwrap()
+            .save_vdisplay_pref(&target_str, |p| {
+                p.lock_on_disconnect = on;
+            });
+        let token = {
+            let guard = self.inner.session.lock().unwrap();
+            if let Some(s) = guard.as_ref() {
+                s.send(Msg::SetLockOnDisconnect { on });
+                s.token
+            } else {
+                0
+            }
+        };
+        if let Ok(json) = serde_json::to_string(&pref) {
+            self.inner.cb.on_vdisplay_pref(token, &json);
+        }
+    }
+
+    pub fn send_lock_on_disconnect(&self, on: bool) {
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
+            s.send(Msg::SetLockOnDisconnect { on });
+        }
+    }
+
     pub fn send_wheel(&self, delta: i16, horizontal: bool) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
             s.send_input(Msg::Wheel { delta, horizontal });

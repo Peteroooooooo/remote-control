@@ -339,6 +339,7 @@ class MainActivity : ComponentActivity() {
                                     onInstallVirtualDisplayDriver = { vm.installVirtualDisplayDriver() },
                                     onTogglePrivacyScreen = { vm.togglePrivacyScreen() },
                                     onToggleAutoPrivacy = { vm.toggleAutoPrivacy() },
+                                    onToggleLockOnDisconnect = { vm.toggleLockOnDisconnect() },
                                     onMouseMove = { x, y -> vm.sendMouseMove(x, y) },
                                     onMouseButton = { b, d -> vm.sendMouseButton(b, d) },
                                     onPen = { phase, x, y, p, tx, ty, fl -> vm.sendPen(phase, x, y, p, tx, ty, fl) },

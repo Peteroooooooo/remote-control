@@ -264,6 +264,7 @@ data class VdisplayPref(
     val customH: Int = 1080,
     val customHz: Int = 60,
     val autoPrivacy: Boolean = false,
+    val lockOnDisconnect: Boolean = false,
 )
 
 data class PhoneDisplaySpec(

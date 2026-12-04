@@ -971,6 +971,30 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetAutoPr
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetLockOnDisconnect(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    id_hex: JString<'_>,
+    on: jboolean,
+) {
+    let id = jstr(&mut env, id_hex);
+    if let Some(eng) = get_engine() {
+        eng.set_lock_on_disconnect(&id, on != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendLockOnDisconnect(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    on: jboolean,
+) {
+    if let Some(eng) = get_engine() {
+        eng.send_lock_on_disconnect(on != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendWheel(
     _env: JNIEnv<'_>,
     _cls: JClass<'_>,

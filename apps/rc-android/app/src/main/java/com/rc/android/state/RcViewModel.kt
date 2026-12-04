@@ -715,6 +715,15 @@ class RcViewModel : ViewModel(), NativeCallback {
         ioExecutor.execute { RcNative.nativeSetAutoPrivacy(devId, next) }
     }
 
+    fun toggleLockOnDisconnect() {
+        val st = _ui.value
+        if (!st.privacyAllowed || st.privacyScreen) return
+        val devId = st.activeDevice?.id ?: return
+        val next = !st.vdisplayPref.lockOnDisconnect
+        _ui.update { it.copy(vdisplayPref = it.vdisplayPref.copy(lockOnDisconnect = next)) }
+        ioExecutor.execute { RcNative.nativeSetLockOnDisconnect(devId, next) }
+    }
+
     fun selectMonitor(index: Int) {
         if (_ui.value.currentMonitorIndex != index) {
             decoder.markStreamSwitch()
@@ -1403,6 +1412,10 @@ class RcViewModel : ViewModel(), NativeCallback {
     override fun onPrivacyScreenState(on: Boolean, error: String, allowed: Boolean) {
         mainHandler.removeCallbacks(privacyTimeout)
         _ui.update { it.copy(privacyScreen = on, privacyAllowed = allowed, pendingPrivacy = null) }
+        if (allowed) {
+            val lockOn = _ui.value.vdisplayPref.lockOnDisconnect
+            ioExecutor.execute { RcNative.nativeSendLockOnDisconnect(lockOn) }
+        }
         if (error.isNotEmpty()) {
             mainHandler.post { showToast(error) }
         }
@@ -1418,6 +1431,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             customH = o.optInt("custom_h", 1080),
             customHz = o.optInt("custom_hz", 60),
             autoPrivacy = o.optBoolean("auto_privacy", false),
+            lockOnDisconnect = o.optBoolean("lock_on_disconnect", false),
         )
         _ui.update { st ->
             maybeAutoOpenNoDisplay(st.copy(vdisplayPref = pref))
