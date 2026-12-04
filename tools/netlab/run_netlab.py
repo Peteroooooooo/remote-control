@@ -278,6 +278,121 @@ print('small64=' + try_sz(64) + ' | quic1380=' + try_sz(1380))
 """)
         ok6 = ("small64=OK:" in mtu_out and "quic1380=DROP:" in mtu_out)
         results.append(("6. MTU 1280 Blackhole (64B OK, 1380B Drop)", ok6, mtu_out))
+        ns_exec("rclab_rtr", "ip link set wan0 mtu 1500")
+        ns_exec("rclab_rtr", "iptables -F")
+
+        # 7. Double NAT / CGNAT (192.168.31.2 -> home_rtr -> 100.64.0.2 -> isp_cgnat -> 198.51.100.20)
+        for ns in ("rclab_cgnat_cli", "rclab_cgnat_home", "rclab_cgnat_isp"):
+            sh(f"ip netns add {ns}")
+            ns_exec(ns, "ip link set lo up")
+        def add_link(ns_a, if_a, ns_b, if_b, tmp_a, tmp_b):
+            sh(f"ip link add {tmp_a} type veth peer name {tmp_b}")
+            sh(f"ip link set {tmp_a} netns {ns_a}")
+            sh(f"ip link set {tmp_b} netns {ns_b}")
+            ns_exec(ns_a, f"ip link set {tmp_a} name {if_a}")
+            ns_exec(ns_b, f"ip link set {tmp_b} name {if_b}")
+            ns_exec(ns_a, f"ip link set {if_a} up")
+            ns_exec(ns_b, f"ip link set {if_b} up")
+        add_link("rclab_cgnat_cli", "eth0", "rclab_cgnat_home", "lan0", "rclab_v5a", "rclab_v5b")
+        add_link("rclab_cgnat_home", "wan0", "rclab_cgnat_isp", "lan0", "rclab_v6a", "rclab_v6b")
+        add_link("rclab_cgnat_isp", "wan0", "rclab_wan", "p_cgnat", "rclab_v7a", "rclab_v7b")
+        ns_exec("rclab_wan", "ip link set p_cgnat master br0")
+
+        ns_exec("rclab_cgnat_cli", "ip addr add 192.168.31.2/24 dev eth0")
+        ns_exec("rclab_cgnat_cli", "ip route add default via 192.168.31.1")
+        ns_exec("rclab_cgnat_home", "ip addr add 192.168.31.1/24 dev lan0")
+        ns_exec("rclab_cgnat_home", "ip addr add 100.64.0.2/24 dev wan0")
+        ns_exec("rclab_cgnat_home", "ip route add default via 100.64.0.1")
+        ns_exec("rclab_cgnat_home", "sysctl -q -w net.ipv4.ip_forward=1")
+        ns_exec("rclab_cgnat_home", "iptables -t nat -A POSTROUTING -o wan0 -j MASQUERADE")
+
+        ns_exec("rclab_cgnat_isp", "ip addr add 100.64.0.1/24 dev lan0")
+        ns_exec("rclab_cgnat_isp", "ip addr add 198.51.100.20/24 dev wan0")
+        ns_exec("rclab_cgnat_isp", "sysctl -q -w net.ipv4.ip_forward=1")
+        ns_exec("rclab_cgnat_isp", "iptables -t nat -A POSTROUTING -o wan0 -j MASQUERADE --random-fully")
+
+        _, cgnat_out, _ = run_in_ns_py("rclab_cgnat_cli", """
+import socket, subprocess
+# Hop-2 ping reveals 100.64.0.1 CGNAT gateway; UDP QAD hits outer symmetric NAT
+p = subprocess.run(["ping", "-c", "1", "-t", "2", "-W", "1", "198.51.100.101"], capture_output=True, text=True)
+hop2 = "100.64.0.1" in (p.stdout + p.stderr)
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(1.5)
+s.bind(('0.0.0.0', 0))
+r = []
+for dst in ('198.51.100.101', '198.51.100.102'):
+    s.sendto(b'qad', (dst, 7842))
+    data, _ = s.recvfrom(256)
+    r.append(data.decode())
+print(f"hop2_cgnat={hop2} s1={r[0]} s2={r[1]}")
+""")
+        ok7 = ("hop2_cgnat=True" in cgnat_out and "198.51.100.20:" in cgnat_out)
+        results.append(("7. Double NAT + ISP CGNAT (100.64.0.1 + Symmetric)", ok7, cgnat_out))
+
+        # 8. Side-Router IPv4 Split-Exit Transparent Proxy (no TUN, no Fake-IP)
+        ns_exec("rclab_rtr", "ip addr add 198.51.100.99/24 dev wan0")
+        ns_exec("rclab_rtr", "iptables -t nat -F")
+        ns_exec("rclab_rtr", "iptables -t nat -A POSTROUTING -o wan0 -d 198.51.100.101 -j SNAT --to-source 198.51.100.10")
+        ns_exec("rclab_rtr", "iptables -t nat -A POSTROUTING -o wan0 -d 198.51.100.102 -j SNAT --to-source 198.51.100.99")
+        r1, r2 = probe_nat_mapping()
+        ip1, ip2 = r1.split(":")[0], r2.split(":")[0]
+        ok8 = (ip1 == "198.51.100.10" and ip2 == "198.51.100.99")
+        results.append(("8. Side-Router Split-Exit Proxy (2 Public IPs)", ok8, f"s1={r1}, s2={r2} (split_ip={ip1 != ip2})"))
+        ns_exec("rclab_rtr", "iptables -t nat -F")
+        ns_exec("rclab_rtr", "ip addr del 198.51.100.99/24 dev wan0")
+
+        # 9. IPv6 Symmetric NAT66 (ip6tables MASQUERADE --random-fully)
+        ns_exec("rclab_cli", "ip -6 addr add fd00:10::2/64 dev eth0 nodad")
+        ns_exec("rclab_cli", "ip -6 route add default via fd00:10::1")
+        ns_exec("rclab_rtr", "ip -6 addr add fd00:10::1/64 dev lan0 nodad")
+        ns_exec("rclab_rtr", "ip -6 addr add 2001:db8:100::10/64 dev wan0 nodad")
+        ns_exec("rclab_rtr", "sysctl -q -w net.ipv6.conf.all.forwarding=1")
+        ns_exec("rclab_s1", "ip -6 addr add 2001:db8:100::101/64 dev eth0 nodad")
+        ns_exec("rclab_s2", "ip -6 addr add 2001:db8:100::102/64 dev eth0 nodad")
+        ns_exec("rclab_rtr", "ip6tables -t nat -F")
+        ns_exec("rclab_rtr", "ip6tables -t nat -A POSTROUTING -o wan0 -j MASQUERADE --random-fully")
+
+        def spawn_udp6_echo(ns, ip, port):
+            code = f"""
+import socket
+s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(('{ip}', {port}))
+while True:
+    data, addr = s.recvfrom(4096)
+    s.sendto(f'[{{addr[0]}}]:{{addr[1]}}'.encode(), addr)
+"""
+            return subprocess.Popen(
+                ["ip", "netns", "exec", ns, "python3", "-c", code],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        procs.append(spawn_udp6_echo("rclab_s1", "2001:db8:100::101", 7842))
+        procs.append(spawn_udp6_echo("rclab_s2", "2001:db8:100::102", 7842))
+        time.sleep(0.3)
+
+        nat66_sym = False
+        nat66_sample = ""
+        for _ in range(3):
+            _, v6_out, _ = run_in_ns_py("rclab_cli", """
+import socket
+s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+s.settimeout(1.5)
+s.bind(('::', 0))
+out = []
+for dst in ('2001:db8:100::101', '2001:db8:100::102'):
+    s.sendto(b'qad6', (dst, 7842))
+    data, _ = s.recvfrom(256)
+    out.append(data.decode())
+print('|'.join(out))
+""")
+            if "|" in v6_out:
+                a6, b6 = v6_out.split("|")
+                nat66_sample = f"s1={a6}, s2={b6}"
+                if a6.rsplit(":", 1)[1] != b6.rsplit(":", 1)[1]:
+                    nat66_sym = True
+                    break
+        results.append(("9. IPv6 Symmetric NAT66 (--random-fully)", nat66_sym, f"{nat66_sample} (port varies={nat66_sym})"))
 
         print("\n=== WSL2 REAL KERNEL NETWORK TOPOLOGY LAB RESULTS ===")
         all_ok = True

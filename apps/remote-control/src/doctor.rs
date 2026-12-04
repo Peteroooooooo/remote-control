@@ -376,6 +376,7 @@ struct AdapterSummary {
     has_link_local_v6: bool,
     global_v6s: Vec<Ipv6Addr>,
     gateway_v4: Option<Ipv4Addr>,
+    mtu: Option<u32>,
     is_tun: bool,
     is_vlan: bool,
 }
@@ -430,6 +431,8 @@ struct OwnRelayProbe {
     /// Set when `/ping` succeeded over HTTPS, but `/relay` WebSocket Upgrade did not return 101
     /// (typically a reverse proxy missing `Upgrade` / `Connection` headers).
     ws_upgrade_err: Option<String>,
+    /// External IPv4 observed by this own relay's dedicated QAD probe (if run).
+    observed_v4: Option<Ipv4Addr>,
     /// True when the relay resolves to a LAN/private IP (e.g. home Pi on 192.168.x.x).
     is_lan_relay: bool,
     /// True when the relay only resolves to IPv6 while local IPv6 UDP was disabled due to detour.
@@ -578,6 +581,7 @@ pub async fn diagnose(input: DoctorInput) -> DoctorReport {
 
             // Dedicated QAD re-check if this relay was reachable via HTTPS but got no QAD reply
             // in the shared multi-relay net_report (which caps/aborts probes early).
+            let mut observed_v4: Option<Ipv4Addr> = None;
             if https_ms.is_some()
                 && qad_v4_ms.is_none()
                 && qad_v6_ms.is_none()
@@ -586,6 +590,7 @@ pub async fn diagnose(input: DoctorInput) -> DoctorReport {
                 && all_probe_urls_len > group_owned.len()
                 && let Some(sub_rep) = run_iroh_net_report(&group_owned, has_v6_detour).await
             {
+                observed_v4 = sub_rep.global_v4.map(|g| *g.ip());
                 for (probe, url, dur) in sub_rep.relay_latency.iter() {
                     if group_owned.contains(url) {
                         let ms = dur.as_millis().max(1) as u64;
@@ -615,6 +620,7 @@ pub async fn diagnose(input: DoctorInput) -> DoctorReport {
                 qad_v6_ms,
                 https_err,
                 ws_upgrade_err,
+                observed_v4,
                 is_lan_relay,
                 v6_only_skipped_udp,
                 v6_only_no_local_v6,
@@ -1194,6 +1200,7 @@ fn inspect_local_env() -> LocalEnv {
             has_link_local_v6,
             global_v6s,
             gateway_v4,
+            mtu: iface.mtu,
             is_tun,
             is_vlan,
         };
@@ -1298,6 +1305,11 @@ fn inspect_local_env() -> LocalEnv {
 fn is_fake_ip(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     o[0] == 198 && (o[1] & 0xfe) == 18 // 198.18.0.0/15
+}
+
+fn is_cgnat_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 100 && (o[1] & 0xc0) == 64 // 100.64.0.0/10 (RFC 6598)
 }
 
 fn is_public_v6(ip: Ipv6Addr) -> bool {
@@ -2058,13 +2070,13 @@ fn build_report(
         };
         let guidance = if fake_ip.is_some() {
             tr(
-                "中转域名已命中 Fake-IP，会导致 UDP 穿透与中转流量强制走代理。请在代理软件中为 remote-control.exe 添加直连规则，并将 *.relay.n0.iroh.link（及自建中转域名）加入 fake-ip-filter。",
-                "Relay domains resolved to Fake-IP, forcing P2P/relay traffic through the proxy. Exclude remote-control.exe and add *.relay.n0.iroh.link (and your private relay domain) to fake-ip-filter.",
+                "最简单通用解法（无需写任何规则）：在 Clash / v2rayN 等代理软件中关闭「TUN 模式 / 虚拟网卡」，只保留「系统代理」——本软件会自动绕过系统代理，上网与远程控制互不干扰。若必须开 TUN，请为 remote-control.exe 添加进程直连，并将 *.relay.n0.iroh.link 及自建中转域名加入 fake-ip-filter。",
+                "Simplest zero-rule fix: turn OFF TUN / Virtual NIC mode in Clash/v2rayN and keep only System Proxy — Remote Control bypasses system proxies automatically. If you must keep TUN on, exclude remote-control.exe and add *.relay.n0.iroh.link (and your private relay domain) to fake-ip-filter.",
             )
         } else {
             tr(
-                "本程序默认绕过系统代理，但 TUN / VPN 网卡可能接管 UDP 穿透与中转流量。请在代理软件中将 remote-control.exe 设为直连（Clash/Mihomo 可点击下方复制规则；v2rayN 请在「设置 → 路由设置」添加进程直连）。若你已配好进程直连且下方直连/中转结果正常，可忽略此提示。",
-                "Remote Control ignores system HTTP proxies, but TUN/VPN adapters may hijack UDP hole-punching and relay traffic. Exclude remote-control.exe in your proxy app. If you already configured process bypass and the results below look good, you can ignore this.",
+                "最简单通用解法（无需写任何规则）：在代理软件中关闭「TUN 模式 / 虚拟网卡」，只保留「系统代理」——本软件会自动绕过系统代理，上网与远程控制互不干扰。若必须开 TUN，请将 remote-control.exe 设为进程直连（Clash/Mihomo 可点击下方复制规则；v2rayN 在「设置 → 路由设置」添加进程直连）；若已配好直连且下方检测正常可忽略。",
+                "Simplest zero-rule fix: turn OFF TUN / Virtual NIC mode in your proxy app and keep System Proxy only — Remote Control bypasses system proxies automatically. If you must keep TUN on, exclude remote-control.exe (ignore this if process bypass is already set and checks below pass).",
             )
         };
         items.push(CheckItem {
@@ -2157,7 +2169,92 @@ fn build_report(
         });
     }
 
+    // 2b. Side-router IPv4 transparent proxy / multi-WAN split-exit detection
+    if let Some(g4) = global_v4 {
+        let g4_ip = *g4.ip();
+        let g4_public = !g4_ip.is_private()
+            && !g4_ip.is_loopback()
+            && !is_cgnat_v4(g4_ip)
+            && !is_fake_ip(g4_ip);
+        if g4_public
+            && let Some(diff_probe) = own_probes.iter().find(|p| {
+                p.observed_v4.is_some_and(|obs| {
+                    obs != g4_ip
+                        && !obs.is_private()
+                        && !obs.is_loopback()
+                        && !is_cgnat_v4(obs)
+                        && !is_fake_ip(obs)
+                })
+            })
+            && let Some(obs_ip) = diff_probe.observed_v4
+        {
+            items.push(CheckItem {
+                id: "split-exit",
+                level: Level::Warn,
+                title: tr(
+                    "检测到多出口 / 旁路由 IPv4 透明代理分流",
+                    "Split-exit IPv4 or side-router transparent proxy detected",
+                )
+                .into(),
+                detail: if is_en() {
+                    format!(
+                        "Different probes saw different public IPv4 exits ({g4_ip} vs {obs_ip} via {})",
+                        diff_probe.display_host
+                    )
+                } else {
+                    format!(
+                        "不同节点看到的外网 IPv4 出口不一致（{g4_ip} vs {} 看到的 {obs_ip}）",
+                        diff_probe.display_host
+                    )
+                },
+                guidance: tr(
+                    "不同目标走了不同的公网出口，常见于旁路由（OpenWrt/软路由）透明代理接管了部分 UDP 或宽带多拨分流，会导致 P2P 穿透地址错乱。建议在旁路由将本机 IP 或中转域名设为直连绕过透明代理。",
+                    "Outbound UDP hits different public exits depending on destination (typical of side-router transparent UDP proxies or multi-WAN load balancing), which breaks P2P hole-punching. Bypass this PC or your relay domains on the side router.",
+                )
+                .into(),
+                actions: Vec::new(),
+            });
+        }
+    }
+
+    // 2c. Low MTU warning (< 1300 risks QUIC/video blackholes if PMTUD is blocked)
+    if let Some(adapter) = local.egress_adapter.as_ref().or(local.primary_physical.as_ref())
+        && let Some(mtu) = adapter.mtu.filter(|&m| m > 0 && m < 1300)
+    {
+        items.push(CheckItem {
+            id: "mtu",
+            level: Level::Warn,
+            title: if is_en() {
+                format!("Low network adapter MTU ({mtu})")
+            } else {
+                format!("当前出口网卡 MTU 偏小（{mtu}）")
+            },
+            detail: if is_en() {
+                format!(
+                    "Adapter \"{}\" has MTU {mtu} (< 1300), which may fragment or stall QUIC video packets",
+                    adapter.friendly_name
+                )
+            } else {
+                format!(
+                    "网卡「{}」MTU 为 {mtu}（低于 1300），若路径中丢弃 ICMP 分片提示可能导致 QUIC 画面卡死",
+                    adapter.friendly_name
+                )
+            },
+            guidance: tr(
+                "通常由隧道 VPN、PPPoE 嵌套或手动改小 MTU 导致。如非必要请保持默认 MTU（1500/1492），或关闭多余的虚拟网卡隧道。",
+                "Usually caused by nested VPN/PPPoE tunnels or manual MTU overrides. Restore default MTU (1500/1492) or disable extra tunnel adapters if video stalls.",
+            )
+            .into(),
+            actions: vec![FixAction::OpenNetworkAdapters],
+        });
+    }
+
     // 3. UDP & NAT hole-punching qualification
+    let egress_is_vlan = local.egress_adapter.as_ref().is_some_and(|a| a.is_vlan);
+    let cgnat_detected = !egress_is_vlan
+        && (local.egress_v4.is_some_and(is_cgnat_v4)
+            || global_v4.is_some_and(|g| is_cgnat_v4(*g.ip())));
+    let side_router_present = local.ipv6_detour.is_some() && local.ipv6_detour_tun.is_none();
     if !remote_configured {
         items.push(CheckItem {
             id: "nat",
@@ -2354,11 +2451,26 @@ fn build_report(
                         "IPv4 为对称 NAT，对端同为严格网络时无法通过 IPv4 建立 P2P 直连。本机 IPv6 当前可用，若对端同样具备 IPv6 即可直接连接；否则需借助自建中转。",
                         "IPv4 is Symmetric NAT, which fails against another strict NAT. Your IPv6 works, so you can connect directly if the peer also has IPv6; otherwise use a private relay.",
                     )
+                } else if cgnat_detected {
+                    tr(
+                        "检测到运营商级大内网 CGNAT（100.64.0.0/10）叠加对称 NAT，仅把光猫改桥接通常无法消除。建议开启 IPv6 直连、使用虚拟局域网（Tailscale/EasyTier）或配置自建中转。",
+                        "Carrier-grade NAT (CGNAT 100.64.0.0/10) with Symmetric NAT detected — router bridge mode alone cannot bypass ISP CGNAT. Enable IPv6, use Tailscale/EasyTier, or deploy a private relay.",
+                    )
+                } else if side_router_present {
+                    tr(
+                        "检测到局域网存在旁路由，IPv4 对称 NAT 可能是旁路由的 UDP 透明代理或上游宽带策略所致。可先在旁路由为本机放行 UDP 直连，或在主路由开启原生 IPv6 / 配置自建中转。",
+                        "A LAN side router is active; IPv4 Symmetric NAT may be caused by side-router UDP transparent proxying or ISP NAT. Try bypassing UDP transparent proxy for this PC, enabling native IPv6, or using a private relay.",
+                    )
                 } else {
                     tr(
                         "此为路由器或运营商 NAT 策略限制，本地软件无法修改。家庭宽带可在路由器开启 IPv6 或将光猫改为桥接模式；企业或校园网通常无法调整策略，建议在对端启用 IPv6、使用虚拟局域网（Tailscale/EasyTier）或配置自建中转。",
                         "Controlled by your router/ISP NAT — local tweaks cannot change it. On home broadband, enable IPv6 or router bridge mode; on corporate/campus networks, use IPv6 on both ends, Tailscale/EasyTier, or a private relay.",
                     )
+                };
+                let cgnat_tag = if cgnat_detected {
+                    tr(" · 处于运营商 CGNAT 大内网", " · ISP CGNAT 100.64.0.0/10")
+                } else {
+                    ""
                 };
                 items.push(CheckItem {
                     id: "nat",
@@ -2371,9 +2483,9 @@ fn build_report(
                     detail: global_v4
                         .map(|g| {
                             if is_en() {
-                                format!("External port changes per destination (sample: {g})")
+                                format!("External port changes per destination (sample: {g}{cgnat_tag})")
                             } else {
-                                format!("访问不同服务器时外网端口会变化（示例：{g}）")
+                                format!("访问不同服务器时外网端口会变化（示例：{g}{cgnat_tag}）")
                             }
                         })
                         .unwrap_or_default(),
@@ -2496,8 +2608,8 @@ fn build_report(
                     format!("出网 IPv6 经过虚拟网卡 {tun_name}（{src}），非本机公网地址")
                 },
                 guidance: tr(
-                    "本机代理软件开启了 TUN IPv6 接管，会导致 IPv6 直连握手失败，程序已自动回退到 IPv4。如需恢复 IPv6 直连，可在代理软件中关闭 TUN 的 IPv6，或为 remote-control.exe 配置直连规则。",
-                    "Your proxy TUN adapter hijacks IPv6 routing, which breaks direct IPv6 handshakes, so IPv6 was disabled automatically. Disable IPv6 in TUN settings or exclude remote-control.exe to restore IPv6 direct.",
+                    "最简单通用解法：在代理软件中关闭「TUN 模式」只留「系统代理」（本程序自动绕过系统代理）。若需保留 TUN，请在 TUN 设置中关闭 IPv6，或为 remote-control.exe 添加直连规则。",
+                    "Simplest fix: turn OFF TUN mode and keep System Proxy only (Remote Control bypasses system proxies). To keep TUN on, disable IPv6 in TUN settings or exclude remote-control.exe.",
                 )
                 .into(),
                 actions: vec![FixAction::CopyText {
@@ -3110,9 +3222,10 @@ fn build_report(
     }
     if let Some(p) = &local.primary_physical {
         raw_lines.push(format!(
-            "physical={} gw={:?} fe80={} global_v6={}",
+            "physical={} gw={:?} mtu={:?} fe80={} global_v6={}",
             p.friendly_name,
             p.gateway_v4,
+            p.mtu,
             p.has_link_local_v6,
             p.global_v6s.len()
         ));
@@ -3216,6 +3329,7 @@ mod tests {
                 has_link_local_v6: true,
                 global_v6s: vec![],
                 gateway_v4: Some(Ipv4Addr::new(192, 168, 1, 1)),
+                mtu: Some(1500),
                 is_tun: false,
                 is_vlan: false,
             }),
@@ -3247,6 +3361,7 @@ mod tests {
             qad_v6_ms: None,
             https_err: None,
             ws_upgrade_err: None,
+            observed_v4: None,
             is_lan_relay: false,
             v6_only_skipped_udp: false,
             v6_only_no_local_v6: false,
@@ -3264,6 +3379,7 @@ mod tests {
             qad_v6_ms: None,
             https_err: None,
             ws_upgrade_err: None,
+            observed_v4: None,
             is_lan_relay: true,
             v6_only_skipped_udp: false,
             v6_only_no_local_v6: false,
@@ -3285,6 +3401,7 @@ mod tests {
                 has_link_local_v6: false,
                 global_v6s: vec![],
                 gateway_v4: Some(Ipv4Addr::new(192, 168, 1, 1)),
+                mtu: Some(1500),
                 is_tun: false,
                 is_vlan: false,
             }),
@@ -3368,6 +3485,7 @@ mod tests {
                 has_link_local_v6: true,
                 global_v6s: vec![v6],
                 gateway_v4: Some(Ipv4Addr::new(192, 168, 1, 1)),
+                mtu: Some(1500),
                 is_tun: false,
                 is_vlan: false,
             }),
@@ -3427,6 +3545,7 @@ mod tests {
                 has_link_local_v6: true,
                 global_v6s: vec![local_v6],
                 gateway_v4: Some(Ipv4Addr::new(192, 168, 1, 1)),
+                mtu: Some(1500),
                 is_tun: false,
                 is_vlan: false,
             }),
@@ -3486,6 +3605,7 @@ mod tests {
             qad_v6_ms: None,
             https_err: Some("IPv6 only".into()),
             ws_upgrade_err: None,
+            observed_v4: None,
             is_lan_relay: false,
             v6_only_skipped_udp: false,
             v6_only_no_local_v6: true,
@@ -3570,6 +3690,7 @@ mod tests {
                 has_link_local_v6: true,
                 global_v6s: vec![],
                 gateway_v4: Some(Ipv4Addr::new(192, 168, 1, 1)),
+                mtu: Some(1500),
                 is_tun: false,
                 is_vlan: false,
             }),
@@ -3601,6 +3722,7 @@ mod tests {
             qad_v6_ms: None,
             https_err: None,
             ws_upgrade_err: Some("/relay 返回 HTTP 400（期望 101 WebSocket 升级）".into()),
+            observed_v4: None,
             is_lan_relay: false,
             v6_only_skipped_udp: false,
             v6_only_no_local_v6: false,
@@ -3618,5 +3740,80 @@ mod tests {
         let relay = rep.items.iter().find(|i| i.id == "relay-own").unwrap();
         assert_eq!(relay.level, Level::Err);
         assert!(relay.detail.contains("400"));
+    }
+
+    #[test]
+    fn split_exit_cgnat_low_mtu_and_zero_rule_tun_guidance() {
+        assert!(is_cgnat_v4(Ipv4Addr::new(100, 64, 0, 1)));
+        assert!(is_cgnat_v4(Ipv4Addr::new(100, 127, 255, 254)));
+        assert!(!is_cgnat_v4(Ipv4Addr::new(100, 128, 0, 1)));
+
+        let low_mtu_adapter = AdapterSummary {
+            friendly_name: "PPPoE".into(),
+            description: "WAN Miniport".into(),
+            ipv4s: vec![Ipv4Addr::new(100, 64, 12, 34)],
+            has_link_local_v6: true,
+            global_v6s: vec![],
+            gateway_v4: Some(Ipv4Addr::new(100, 64, 0, 1)),
+            mtu: Some(1280),
+            is_tun: false,
+            is_vlan: false,
+        };
+        let local = LocalEnv {
+            egress_v4: Some(Ipv4Addr::new(100, 64, 12, 34)),
+            egress_adapter: Some(low_mtu_adapter.clone()),
+            primary_physical: Some(low_mtu_adapter),
+            all_local_v4: vec![Ipv4Addr::new(100, 64, 12, 34)],
+            all_global_v6: vec![],
+            virtual_lans: vec![],
+            tun_adapter_name: Some("Clash Meta (Wintun)".into()),
+            split_tun_adapter_name: None,
+            ipv6_reg_disabled: false,
+            ipv6_detour: None,
+            ipv6_detour_tun: None,
+            system_proxy: None,
+            firewall: FirewallState::Allowed,
+            net_profile: NetProfileState::PrivateOrDomain,
+            router_url: None,
+        };
+        let input = DoctorInput {
+            public_relays: true,
+            lan_visible: true,
+            own_relays: vec![vec!["https://sg-relay.example.com:7843/".parse().unwrap()]],
+        };
+        let mut nr = NetReport::default();
+        nr.udp_v4 = true;
+        nr.mapping_varies_by_dest_ipv4 = Some(true);
+        nr.global_v4 = Some("198.51.100.10:40001".parse().unwrap());
+        let own = vec![OwnRelayProbe {
+            display_host: "sg-relay.example.com:7843".into(),
+            https_ms: Some(35),
+            qad_v4_ms: Some(36),
+            qad_v6_ms: None,
+            https_err: None,
+            ws_upgrade_err: None,
+            observed_v4: Some(Ipv4Addr::new(203, 0, 113, 99)),
+            is_lan_relay: false,
+            v6_only_skipped_udp: false,
+            v6_only_no_local_v6: false,
+        }];
+        let rep = build_report(&input, &local, None, Some(&nr), 4, &own, None, None, 150);
+
+        let proxy = rep.items.iter().find(|i| i.id == "proxy").unwrap();
+        assert!(
+            proxy.guidance.contains("系统代理") || proxy.guidance.contains("System Proxy"),
+            "TUN guidance should lead with zero-rule System Proxy switch"
+        );
+
+        let split = rep.items.iter().find(|i| i.id == "split-exit").expect("split-exit item");
+        assert_eq!(split.level, Level::Warn);
+        assert!(split.detail.contains("198.51.100.10") && split.detail.contains("203.0.113.99"));
+
+        let mtu = rep.items.iter().find(|i| i.id == "mtu").expect("mtu item");
+        assert_eq!(mtu.level, Level::Warn);
+        assert!(mtu.title.contains("1280"));
+
+        let nat = rep.items.iter().find(|i| i.id == "nat").unwrap();
+        assert!(nat.detail.contains("CGNAT") || nat.guidance.contains("CGNAT"));
     }
 }
