@@ -448,9 +448,17 @@ pub fn execute(req: GuiReq, vdisplay: Option<VirtualDisplayManager>) -> Result<G
                 std::thread::sleep(std::time::Duration::from_millis(60));
             }
             let mut inj = Injector::new(virtual_screen_rect());
-            inj.text(&text);
+            // Chunk Unicode SendInput bursts so WinUI3 / Electron apps (e.g. Win11 Notepad) never drop characters.
+            let chars: Vec<char> = text.chars().collect();
+            for (i, chunk) in chars.chunks(16).enumerate() {
+                if i > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(18));
+                }
+                let s: String = chunk.iter().collect();
+                inj.text(&s);
+            }
             if enter {
-                std::thread::sleep(std::time::Duration::from_millis(20));
+                std::thread::sleep(std::time::Duration::from_millis(25));
                 send_key_combo(&mut inj, "enter")?;
             }
             Ok(GuiResp {
