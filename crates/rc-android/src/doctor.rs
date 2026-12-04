@@ -370,7 +370,7 @@ fn build_report(
 
     // Short-circuit remaining checks when offline or mid-switch.
     if !env.has_internet || env.transport == "none" {
-        return finalize_report(env, dns_anomaly, net_report, checks, elapsed_ms);
+        return finalize_report(env, dns_anomaly, net_report, own_probes, pub_summary, checks, elapsed_ms);
     }
 
     if let Some((host, ip)) = &dns_sinkhole {
@@ -692,13 +692,15 @@ fn build_report(
         }
     }
 
-    finalize_report(env, dns_anomaly, net_report, checks, elapsed_ms)
+    finalize_report(env, dns_anomaly, net_report, own_probes, pub_summary, checks, elapsed_ms)
 }
 
 fn finalize_report(
     env: &AndroidNetInfo,
     dns_anomaly: Option<&DnsAnomaly>,
     net_report: Option<&IrohNetReport>,
+    own_probes: &[OwnRelayProbe],
+    pub_summary: &PublicRelaySummary,
     checks: Vec<CheckItem>,
     elapsed_ms: u64,
 ) -> DoctorReport {
@@ -718,7 +720,16 @@ fn finalize_report(
         (Level::Ok, "网络状态良好，适合直连".into())
     };
 
-    let plain_text = format_plain_text(env, dns_anomaly, net_report, &summary, elapsed_ms, &checks);
+    let plain_text = format_plain_text(
+        env,
+        dns_anomaly,
+        net_report,
+        own_probes,
+        pub_summary,
+        &summary,
+        elapsed_ms,
+        &checks,
+    );
 
     DoctorReport {
         ok: errors == 0,
@@ -730,10 +741,13 @@ fn finalize_report(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_plain_text(
     env: &AndroidNetInfo,
     dns_anomaly: Option<&DnsAnomaly>,
     net_report: Option<&IrohNetReport>,
+    own_probes: &[OwnRelayProbe],
+    pub_summary: &PublicRelaySummary,
     summary: &str,
     elapsed_ms: u64,
     checks: &[CheckItem],
@@ -763,39 +777,58 @@ fn format_plain_text(
             c.detail
         ));
     }
-    out.push_str("---\n");
+    out.push_str("\n--- AI 诊断上下文（直接复制发给 AI 即可精准定位） ---\n");
     out.push_str(&format!(
-        "环境: transport={} vpn={} local_v4=[{}] local_v6=[{}]\n",
+        "app=Remote Control Android v{ver} (controller; iroh QUIC P2P + optional rc-relay TCP/7843 WebSocket & UDP/7842 QAD)\n"
+    ));
+    out.push_str(&format!(
+        "network=transport:{} has_internet:{} vpn:{} vpn_default_route:{:?} local_v4:[{}] local_v6:[{}]\n",
         if env.transport.is_empty() { "unknown" } else { &env.transport },
+        env.has_internet,
         env.has_vpn,
+        env.vpn_default_route,
         env.local_v4.join(", "),
         env.local_v6.join(", "),
     ));
     match dns_anomaly {
         Some(DnsAnomaly::FakeIp { host, ip }) => {
-            out.push_str(&format!("DNS Fake-IP: {host} -> {ip}\n"));
+            out.push_str(&format!("dns=fake_ip:{host}->{ip}\n"));
         }
         Some(DnsAnomaly::Sinkhole { host, ip }) => {
-            out.push_str(&format!("DNS Sinkhole: {host} -> {ip}\n"));
+            out.push_str(&format!("dns=sinkhole:{host}->{ip}\n"));
         }
-        None => {}
+        None => {
+            out.push_str("dns=ok\n");
+        }
     }
     if let Some(rep) = net_report {
         out.push_str(&format!(
-            "探测: udp_v4={} udp_v6={} nat_v4={:?} nat_v6={:?} captive={:?}\n",
+            "nat_and_udp=udp_v4:{} udp_v6:{} sym_v4:{:?} sym_v6:{:?} global_v4:{:?} global_v6:{:?} captive:{:?}\n",
             rep.udp_v4,
             rep.udp_v6,
             rep.mapping_varies_by_dest_ipv4,
             rep.mapping_varies_by_dest_ipv6,
+            rep.global_v4,
+            rep.global_v6,
             rep.captive_portal,
         ));
-        if let Some(v4) = rep.global_v4 {
-            out.push_str(&format!("公网映射 IPv4: {v4}\n"));
-        }
-        if let Some(v6) = rep.global_v6 {
-            out.push_str(&format!("公网映射 IPv6: {v6}\n"));
-        }
     }
+    for (i, p) in own_probes.iter().enumerate() {
+        let ws = match &p.ws_upgrade_err {
+            None if p.https_ms.is_some() => "ok".to_string(),
+            None => "skipped".to_string(),
+            Some(e) => format!("err({e})"),
+        };
+        out.push_str(&format!(
+            "relay[{i}]={} https_ms={:?} qad_v4_ms={:?} qad_v6_ms={:?} ws_upgrade={} lan={}\n",
+            p.label, p.https_ms, p.qad_v4_ms, p.qad_v6_ms, ws, p.is_lan_relay
+        ));
+    }
+    out.push_str(&format!(
+        "public_relay=best_https:{:?} best_qad:{:?}\n",
+        pub_summary.best_https, pub_summary.best_qad
+    ));
+    out.push_str("\n提示：如看不懂以上结果，直接把整段报告复制发给任意 AI，即可获得针对你当前网络的一步步修复方法。\n");
     out
 }
 

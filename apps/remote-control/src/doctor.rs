@@ -160,12 +160,25 @@ impl DoctorReport {
             }
         }
         if !self.raw_lines.is_empty() {
-            out.push_str(&format!("\n--- {} ---\n", tr("技术详情", "Details")));
+            out.push_str(&format!(
+                "\n--- {} ---\n",
+                tr(
+                    "AI 诊断上下文（直接复制发给 AI 即可精准定位）",
+                    "AI Diagnostic Context (paste directly to any AI for tailored help)"
+                )
+            ));
             for line in &self.raw_lines {
                 out.push_str(line);
                 out.push('\n');
             }
         }
+        out.push_str(&format!(
+            "\n{}\n",
+            tr(
+                "提示：如看不懂以上结果，直接把整段报告复制发给任意 AI，即可获得针对你当前网络的一步步修复方法。",
+                "Tip: Copy this entire report to any AI assistant for step-by-step troubleshooting tailored to your network."
+            )
+        ));
         out
     }
 }
@@ -3325,36 +3338,50 @@ fn build_report(
     let summary = summary_parts.join(" · ");
 
     let mut raw_lines = Vec::new();
-    if let Some(ev4) = local.egress_v4 {
-        let aname = local
-            .egress_adapter
-            .as_ref()
-            .map(|a| a.friendly_name.as_str())
-            .unwrap_or("?");
-        raw_lines.push(format!("egress_v4={ev4} adapter={aname}"));
-    }
-    if let Some(p) = &local.primary_physical {
-        raw_lines.push(format!(
-            "physical={} gw={:?} mtu={:?} fe80={} global_v6={}",
-            p.friendly_name,
-            p.gateway_v4,
-            p.mtu,
-            p.has_link_local_v6,
-            p.global_v6s.len()
-        ));
-    }
-    if let Some(sp) = &local.system_proxy {
-        raw_lines.push(format!("system_proxy={sp} (ignored)"));
-    }
-    if let Some((h, ip)) = &fake_ip {
-        raw_lines.push(format!("fake_ip={h}->{ip}"));
-    }
-    if let Some((h, ip)) = &dns_sinkhole {
-        raw_lines.push(format!("dns_sinkhole={h}->{ip}"));
-    }
+    raw_lines.push(format!(
+        "app=Remote Control v{} (Windows; iroh QUIC P2P + optional rc-relay TCP/7843 WebSocket & UDP/7842 QAD; auto-bypasses Windows System Proxy)",
+        crate::update::APP_VERSION
+    ));
+    raw_lines.push(format!(
+        "config=public_relays:{} lan_visible:{} own_relays:{}",
+        input.public_relays,
+        input.lan_visible,
+        own_probes.len()
+    ));
+    let egress_adapter_name = local
+        .egress_adapter
+        .as_ref()
+        .map(|a| a.friendly_name.as_str())
+        .unwrap_or("none");
+    let phys_mtu = local
+        .egress_adapter
+        .as_ref()
+        .or(local.primary_physical.as_ref())
+        .and_then(|a| a.mtu);
+    let phys_gw = local.primary_physical.as_ref().and_then(|a| a.gateway_v4);
+    raw_lines.push(format!(
+        "egress=v4:{:?} adapter:{} gw:{:?} mtu:{:?} cgnat:{} side_router:{} local_v6_count:{}",
+        local.egress_v4,
+        egress_adapter_name,
+        phys_gw,
+        phys_mtu,
+        cgnat_detected,
+        side_router_present,
+        local.all_global_v6.len()
+    ));
+    raw_lines.push(format!(
+        "proxy=sys_proxy:{:?} sys_brand:{:?} tun:{:?} split_tun:{:?} fake_ip:{:?} dns_sinkhole:{:?} vlans:[{}]",
+        local.system_proxy,
+        local.system_proxy.as_deref().and_then(identify_system_proxy_brand),
+        local.tun_adapter_name,
+        local.split_tun_adapter_name,
+        fake_ip.as_ref().map(|(h, ip)| format!("{h}->{ip}")),
+        dns_sinkhole.as_ref().map(|(h, ip)| format!("{h}->{ip}")),
+        local.virtual_lans.join(",")
+    ));
     if let Some(rep) = net_report {
         raw_lines.push(format!(
-            "iroh udp_v4={} udp_v6={} symmetric_v4={:?} symmetric_v6={:?} global_v4={:?} global_v6={:?} portal={:?}",
+            "nat_and_udp=udp_v4:{} udp_v6:{} sym_v4:{:?} sym_v6:{:?} global_v4:{:?} global_v6:{:?} captive:{:?}",
             rep.udp_v4,
             rep.udp_v6,
             rep.mapping_varies_by_dest_ipv4,
@@ -3365,13 +3392,36 @@ fn build_report(
         ));
     }
     raw_lines.push(format!(
-        "firewall={:?} profile={:?} ipv6_reg_disabled={} ipv6_detour={:?} split_tun={:?}",
+        "security=firewall:{:?} profile:{:?} ipv6_reg_disabled:{} ipv6_detour:{:?} ipv6_detour_tun:{:?}",
         local.firewall,
         local.net_profile,
         local.ipv6_reg_disabled,
         local.ipv6_detour,
-        local.split_tun_adapter_name
+        local.ipv6_detour_tun
     ));
+    for (i, p) in own_probes.iter().enumerate() {
+        let ws = match &p.ws_upgrade_err {
+            None if p.https_ms.is_some() => "ok".to_string(),
+            None => "skipped".to_string(),
+            Some(e) => format!("err({e})"),
+        };
+        raw_lines.push(format!(
+            "relay[{i}]={} https_ms={:?} qad_v4_ms={:?} qad_v6_ms={:?} ws_upgrade={} observed_v4={:?} lan={}",
+            p.display_host,
+            p.https_ms,
+            p.qad_v4_ms,
+            p.qad_v6_ms,
+            ws,
+            p.observed_v4,
+            p.is_lan_relay
+        ));
+    }
+    if input.public_relays {
+        raw_lines.push(format!(
+            "public_relay=best_https:{:?} best_qad_ms:{:?}",
+            pub_https_best, pub_qad_best
+        ));
+    }
 
     DoctorReport {
         level,
