@@ -6,6 +6,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
+mod agent_gui;
 mod audio;
 mod capture;
 mod cc;
@@ -115,7 +116,7 @@ enum Cmd {
         /// Device name (exact or partial match from the lobby) or device id.
         device: String,
     },
-    /// Run a single PowerShell command on a remote device and return its output and exit code.
+    /// Run a single command or script on a remote device and return its output and exit code.
     #[command(after_help = term::EXEC_HELP)]
     Exec {
         /// Device name (exact or partial match) or device id.
@@ -123,15 +124,98 @@ enum Cmd {
         /// Working directory on the remote device (default: remote user's home folder).
         #[arg(long)]
         cwd: Option<String>,
-        /// Command to run (passing the full command as one quoted argument is safest).
-        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        /// Target shell: pwsh (default), cmd, or wsl.
+        #[arg(long, default_value = "pwsh")]
+        shell: String,
+        /// Read the script body from stdin (zero quoting/escaping; bypasses 12KB command-line limit).
+        #[arg(long)]
+        stdin: bool,
+        /// Read the script body from a local file and stream it to the remote device.
+        #[arg(short = 'f', long)]
+        file: Option<std::path::PathBuf>,
+        /// Timeout in seconds (default: 120; 0 = unlimited). Exits with 124 on timeout.
+        #[arg(long, default_value_t = 120)]
+        timeout: u64,
+        /// Start detached in the background; returns remote PID and log file path immediately.
+        #[arg(long)]
+        detach: bool,
+        /// Request Administrator elevation in service mode (default: standard logged-in user).
+        #[arg(long)]
+        admin: bool,
+        /// Cap output bytes per stream (keeps head + tail with truncation marker; 0 = unlimited).
+        #[arg(long, default_value_t = 0)]
+        max_output: usize,
+        /// Print structured JSON result to stdout.
+        #[arg(long)]
+        json: bool,
+        /// Command to run (omit when using --stdin or --file).
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
     /// Copy files or folders between this computer and a remote device (use `device:path` for the remote side).
     #[command(after_help = term::CP_HELP)]
     Cp {
+        /// Exclude file/folder names or globs (repeatable, e.g. --exclude .git --exclude target).
+        #[arg(long)]
+        exclude: Vec<String>,
+        /// Abort transfer if total size exceeds this limit in MB (0 = unlimited).
+        #[arg(long, default_value_t = 0)]
+        max_size: u64,
+        /// Request Administrator elevation on the remote host in service mode.
+        #[arg(long)]
+        admin: bool,
         from: String,
         to: String,
+    },
+    /// List monitors, desktop environment state, and visible windows on a remote device.
+    Windows {
+        /// Device name (exact or partial match) or device id.
+        device: String,
+        /// Optional substring filter on window title or app name.
+        #[arg(long)]
+        filter: Option<String>,
+        /// Wait up to N seconds for a matching window to appear (eliminates blind sleep).
+        #[arg(long, default_value_t = 0.0)]
+        wait: f64,
+        /// Print structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Capture a fast JPEG (default) or PNG screenshot of a remote screen, monitor, region, or window.
+    Shot {
+        /// Device name (exact or partial match) or device id.
+        device: String,
+        /// Output image path (default: a unique `.jpg` in %TEMP%).
+        out: Option<std::path::PathBuf>,
+        /// Capture a specific window by HWND (from `windows`).
+        #[arg(long, default_value_t = 0)]
+        hwnd: u64,
+        /// Capture a specific monitor index (from `windows`).
+        #[arg(long)]
+        monitor: Option<u8>,
+        /// Capture a specific desktop rectangle `x,y,w,h`.
+        #[arg(long)]
+        region: Option<String>,
+        /// Max output width in pixels (default: 1280; 0 = original resolution).
+        #[arg(long, default_value_t = 1280)]
+        max_width: u32,
+        /// Use active SudoVDA virtual display (and move `--hwnd` there if specified).
+        #[arg(long)]
+        vdisplay: bool,
+        /// Image format: `jpg` (default, 4-6x smaller) or `png` (lossless).
+        #[arg(long)]
+        format: Option<String>,
+        /// JPEG quality 10..=100 (default: 82).
+        #[arg(long, default_value_t = 82)]
+        quality: u8,
+        /// Print structured JSON metadata.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect UI Automation (UIA) control trees and perform GUI actions on a remote device.
+    Ui {
+        #[command(subcommand)]
+        action: UiCmd,
     },
     /// Change settings as the Settings page does, e.g. `set relay rcr1… public off`.
     #[command(after_help = cli::SET_HELP)]
@@ -220,6 +304,120 @@ enum Cmd {
     PreviewCtlbar {
         #[arg(long, default_value = "台式机")]
         name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum UiCmd {
+    /// Dump the UI Automation control tree for a remote window.
+    Tree {
+        device: String,
+        #[arg(long)]
+        hwnd: u64,
+        #[arg(long, default_value_t = 6)]
+        max_depth: usize,
+        #[arg(long, default_value_t = 120)]
+        max_nodes: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Invoke/toggle/select a UIA control (zero-focus preferred; falls back to center click).
+    Invoke {
+        device: String,
+        #[arg(long)]
+        hwnd: u64,
+        #[arg(long, default_value = "")]
+        name: String,
+        #[arg(long, default_value = "")]
+        auto_id: String,
+        #[arg(long, default_value = "")]
+        control_type: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set text on a UIA Edit/ComboBox control via ValuePattern (zero-focus).
+    SetValue {
+        device: String,
+        #[arg(long)]
+        hwnd: u64,
+        #[arg(long, default_value = "")]
+        name: String,
+        #[arg(long, default_value = "")]
+        auto_id: String,
+        value: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Click at (x, y) on the remote screen (or window-relative when `--hwnd` is passed).
+    Click {
+        device: String,
+        x: i32,
+        y: i32,
+        /// Mouse button: left (default), right, or middle.
+        #[arg(long, default_value = "left")]
+        button: String,
+        #[arg(long)]
+        double: bool,
+        #[arg(long, default_value_t = 0)]
+        hwnd: u64,
+        /// Send background zero-focus WM_LBUTTONDOWN/UP (requires `--hwnd`).
+        #[arg(long)]
+        bg: bool,
+        /// Isolate target `--hwnd` onto SudoVDA virtual display first.
+        #[arg(long)]
+        vdisplay: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Type Unicode text into the focused window (or `--hwnd`); uses fast clipboard paste for long text.
+    Type {
+        device: String,
+        text: String,
+        #[arg(long, default_value_t = 0)]
+        hwnd: u64,
+        /// Press Enter after typing.
+        #[arg(long)]
+        enter: bool,
+        #[arg(long)]
+        vdisplay: bool,
+        /// Force raw keystroke injection instead of clipboard paste.
+        #[arg(long)]
+        raw_keys: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Send a key combination (e.g. `ctrl+s`, `alt+f4`, `enter`).
+    Key {
+        device: String,
+        combo: String,
+        #[arg(long, default_value_t = 0)]
+        hwnd: u64,
+        #[arg(long)]
+        vdisplay: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Scroll mouse wheel at (x, y) by `delta` (negative = scroll down).
+    Scroll {
+        device: String,
+        x: i32,
+        y: i32,
+        #[arg(allow_hyphen_values = true)]
+        delta: i16,
+        #[arg(long)]
+        horizontal: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Bring a window to the foreground (and optionally move to SudoVDA virtual display).
+    Focus {
+        device: String,
+        #[arg(long)]
+        hwnd: u64,
+        #[arg(long)]
+        vdisplay: bool,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -325,8 +523,81 @@ fn main() -> Result<()> {
         }
         Cmd::Devices(a) => cli::devices(a),
         Cmd::Shell { device } => exit_with(term::shell(&device)),
-        Cmd::Exec { device, cwd, command } => exit_with(term::exec(&device, &command.join(" "), cwd.as_deref())),
-        Cmd::Cp { from, to } => term::cp(&from, &to),
+        Cmd::Exec {
+            device,
+            cwd,
+            shell,
+            stdin,
+            file,
+            timeout,
+            detach,
+            admin,
+            max_output,
+            json,
+            command,
+        } => {
+            let shell = match term_proc::ShellKind::parse(&shell) {
+                Ok(s) => s,
+                Err(e) => return exit_with(Err(e)),
+            };
+            let opts = term::ExecCliOpts {
+                cwd,
+                shell,
+                stdin_script: stdin,
+                script_file: file,
+                timeout_secs: timeout,
+                detach,
+                admin,
+                max_output,
+                json,
+            };
+            exit_with(term::exec_with_opts(&device, &command.join(" "), opts))
+        }
+        Cmd::Cp { exclude, max_size, admin, from, to } => term::cp_with_opts(
+            &from,
+            &to,
+            term::CpCliOpts {
+                excludes: exclude,
+                max_bytes: max_size.saturating_mul(1024 * 1024),
+                admin,
+            },
+        ),
+        Cmd::Windows { device, filter, wait, json } => term::windows(&device, filter.as_deref(), wait, json),
+        Cmd::Shot { device, out, hwnd, monitor, region, max_width, vdisplay, format, quality, json } => {
+            term::shot(&device, out, hwnd, monitor, region.as_deref(), max_width, vdisplay, format.as_deref(), quality, json)
+        }
+        Cmd::Ui { action } => match action {
+            UiCmd::Tree { device, hwnd, max_depth, max_nodes, json } => {
+                term::ui(&device, agent_gui::GuiReq::UiTree { hwnd, max_depth, max_nodes }, json)
+            }
+            UiCmd::Invoke { device, hwnd, name, auto_id, control_type, json } => {
+                term::ui(&device, agent_gui::GuiReq::UiInvoke { hwnd, name, auto_id, control_type }, json)
+            }
+            UiCmd::SetValue { device, hwnd, name, auto_id, value, json } => {
+                term::ui(&device, agent_gui::GuiReq::UiSetValue { hwnd, name, auto_id, value }, json)
+            }
+            UiCmd::Click { device, x, y, button, double, hwnd, bg, vdisplay, json } => {
+                let btn = match button.to_ascii_lowercase().as_str() {
+                    "left" | "l" => 0,
+                    "right" | "r" => 1,
+                    "middle" | "m" => 2,
+                    other => anyhow::bail!("unknown button `{other}` (expected left, right, or middle)"),
+                };
+                term::ui(&device, agent_gui::GuiReq::UiClick { x, y, button: btn, double, hwnd, bg, vdisplay }, json)
+            }
+            UiCmd::Type { device, text, hwnd, enter, vdisplay, raw_keys, json } => {
+                term::ui(&device, agent_gui::GuiReq::UiType { text, hwnd, enter, vdisplay, raw_keys }, json)
+            }
+            UiCmd::Key { device, combo, hwnd, vdisplay, json } => {
+                term::ui(&device, agent_gui::GuiReq::UiKey { combo, hwnd, vdisplay }, json)
+            }
+            UiCmd::Scroll { device, x, y, delta, horizontal, json } => {
+                term::ui(&device, agent_gui::GuiReq::UiScroll { x, y, delta, horizontal }, json)
+            }
+            UiCmd::Focus { device, hwnd, vdisplay, json } => {
+                term::ui(&device, agent_gui::GuiReq::UiFocus { hwnd, vdisplay }, json)
+            }
+        },
         Cmd::Set(a) => cli::set(a),
         Cmd::Ctl(a) => cli::ctl(a),
         Cmd::EncTest(a) => enctest::run(a),

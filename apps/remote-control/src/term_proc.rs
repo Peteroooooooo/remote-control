@@ -10,16 +10,25 @@
 
 use std::{
     ffi::c_void,
-    fs::File,
-    os::windows::io::FromRawHandle,
+    fs::{File, OpenOptions},
+    os::windows::{
+        fs::OpenOptionsExt,
+        io::{AsRawHandle, FromRawHandle},
+    },
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use anyhow::{Context, Result, anyhow};
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0},
+        Foundation::{
+            CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation,
+            WAIT_OBJECT_0,
+        },
         Security::{
             DuplicateTokenEx, GetTokenInformation, ImpersonateLoggedOnUser, RevertToSelf, SecurityImpersonation,
             TOKEN_ALL_ACCESS, TOKEN_ELEVATION_TYPE, TOKEN_LINKED_TOKEN, TokenElevationType, TokenElevationTypeLimited,
@@ -36,12 +45,12 @@ use windows::{
             Pipes::CreatePipe,
             RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken},
             Threading::{
-                CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, CreateProcessW,
-                DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess,
-                INFINITE, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken,
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-                PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
-                WaitForSingleObject,
+                CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+                CreateProcessAsUserW, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+                GetCurrentProcess, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
+                LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
+                STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
             },
         },
         UI::Shell::GetUserProfileDirectoryW,
@@ -66,22 +75,85 @@ impl Drop for Owned {
     }
 }
 
-/// The token of the user signed in at the console, elevated when it is a
-/// split admin token; SYSTEM's own when nobody is signed in.
-fn console_token() -> Result<Owned> {
+/// Target shell for `exec`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ShellKind {
+    #[default]
+    Pwsh,
+    Cmd,
+    Wsl,
+}
+
+impl ShellKind {
+    pub fn to_u8(self) -> u8 {
+        match self {
+            ShellKind::Pwsh => 0,
+            ShellKind::Cmd => 1,
+            ShellKind::Wsl => 2,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            0 => Ok(ShellKind::Pwsh),
+            1 => Ok(ShellKind::Cmd),
+            2 => Ok(ShellKind::Wsl),
+            _ => Err(anyhow!("unknown shell kind {v}")),
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pwsh" | "powershell" | "ps" => Ok(ShellKind::Pwsh),
+            "cmd" => Ok(ShellKind::Cmd),
+            "wsl" | "bash" => Ok(ShellKind::Wsl),
+            other => Err(anyhow!("unknown shell `{other}` (expected pwsh, cmd, or wsl)")),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ShellKind::Pwsh => "pwsh",
+            ShellKind::Cmd => "cmd",
+            ShellKind::Wsl => "wsl",
+        }
+    }
+}
+
+/// Describes the current host desktop environment for `devices` reporting.
+pub fn env_state() -> &'static str {
+    if crate::desktop::user_desktop_shown() {
+        return "desktop";
+    }
+    unsafe {
+        let mut t = HANDLE::default();
+        if WTSQueryUserToken(WTSGetActiveConsoleSessionId(), &mut t).is_ok() {
+            let _ = CloseHandle(t);
+            return "locked";
+        }
+    }
+    "headless"
+}
+
+/// The token of the user signed in at the console; upgraded to its linked
+/// elevated token when `elevated` is true. Falls back to SYSTEM's own token
+/// when nobody is signed in (headless Session 0).
+fn console_token(elevated: bool) -> Result<Owned> {
     unsafe {
         let mut t = HANDLE::default();
         if WTSQueryUserToken(WTSGetActiveConsoleSessionId(), &mut t).is_ok() {
             let t = Owned(t);
-            let mut ty = TOKEN_ELEVATION_TYPE(0);
-            let mut len = 0u32;
-            let limited = GetTokenInformation(t.0, TokenElevationType, Some(&mut ty as *mut _ as *mut c_void), 4, &mut len).is_ok()
-                && ty == TokenElevationTypeLimited;
-            if limited {
-                let mut linked = TOKEN_LINKED_TOKEN::default();
-                let size = size_of::<TOKEN_LINKED_TOKEN>() as u32;
-                if GetTokenInformation(t.0, TokenLinkedToken, Some(&mut linked as *mut _ as *mut c_void), size, &mut len).is_ok() {
-                    return Ok(Owned(linked.LinkedToken));
+            if elevated {
+                let mut ty = TOKEN_ELEVATION_TYPE(0);
+                let mut len = 0u32;
+                let limited = GetTokenInformation(t.0, TokenElevationType, Some(&mut ty as *mut _ as *mut c_void), 4, &mut len).is_ok()
+                    && ty == TokenElevationTypeLimited;
+                if limited {
+                    let mut linked = TOKEN_LINKED_TOKEN::default();
+                    let size = size_of::<TOKEN_LINKED_TOKEN>() as u32;
+                    if GetTokenInformation(t.0, TokenLinkedToken, Some(&mut linked as *mut _ as *mut c_void), size, &mut len).is_ok() {
+                        return Ok(Owned(linked.LinkedToken));
+                    }
                 }
             }
             return Ok(t);
@@ -100,6 +172,7 @@ struct Who {
     token: Option<Owned>,
     env: *mut c_void,
     home: PathBuf,
+    temp: PathBuf,
     path: String,
 }
 
@@ -113,16 +186,26 @@ impl Drop for Who {
     }
 }
 
-fn who(service: bool) -> Result<Who> {
+fn who(service: bool, elevated: bool) -> Result<Who> {
     if !service {
-        return Ok(Who { token: None, env: std::ptr::null_mut(), home: home(false)?, path: std::env::var("PATH").unwrap_or_default() });
+        return Ok(Who {
+            token: None,
+            env: std::ptr::null_mut(),
+            home: home(false)?,
+            temp: std::env::temp_dir(),
+            path: std::env::var("PATH").unwrap_or_default(),
+        });
     }
-    let token = console_token()?;
+    let token = console_token(elevated)?;
     let mut env: *mut c_void = std::ptr::null_mut();
     unsafe { CreateEnvironmentBlock(&mut env, Some(token.0), false) }.context("CreateEnvironmentBlock")?;
     let path = env_var(env, "PATH").unwrap_or_default();
     let home = profile_dir(&token)?;
-    Ok(Who { token: Some(token), env, home, path })
+    let temp = env_var(env, "TEMP")
+        .or_else(|| env_var(env, "TMP"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join("AppData\\Local\\Temp"));
+    Ok(Who { token: Some(token), env, home, temp, path })
 }
 
 /// A variable from an environment block (UTF-16 `NAME=value` strings ending with an empty one).
@@ -159,13 +242,18 @@ fn profile_dir(token: &Owned) -> Result<PathBuf> {
 /// That user's profile folder (relative paths in file copies start there).
 pub fn home(service: bool) -> Result<PathBuf> {
     if service {
-        return profile_dir(&console_token()?);
+        return profile_dir(&console_token(false)?);
     }
     std::env::var_os("USERPROFILE").map(PathBuf::from).ok_or_else(|| anyhow!("no USERPROFILE"))
 }
 
-/// Runs `f` on this thread as the user `exec` runs as, for file copies.
+/// Runs `f` on this thread as the user `exec` runs as (elevated in service mode).
 pub fn as_user<T>(service: bool, f: impl FnOnce() -> T) -> Result<T> {
+    as_user_with(service, true, f)
+}
+
+/// Runs `f` on this thread as the console user, with explicit elevation control.
+pub fn as_user_with<T>(service: bool, elevated: bool, f: impl FnOnce() -> T) -> Result<T> {
     if !service {
         return Ok(f());
     }
@@ -177,7 +265,7 @@ pub fn as_user<T>(service: bool, f: impl FnOnce() -> T) -> Result<T> {
             }
         }
     }
-    let token = console_token()?;
+    let token = console_token(elevated)?;
     unsafe { ImpersonateLoggedOnUser(token.0) }.context("ImpersonateLoggedOnUser")?;
     let _revert = Revert;
     Ok(f())
@@ -351,7 +439,7 @@ impl Pty {
 
     /// `cmdline` instead of the shell (for tests).
     pub fn spawn_with(service: bool, cmdline: Option<&str>, cols: u16, rows: u16) -> Result<(Pty, PtyIo)> {
-        let who = who(service)?;
+        let who = who(service, true)?;
         let (in_r, in_w) = pipe()?;
         let (out_r, out_w) = pipe()?;
         let size = COORD { X: cols.max(1) as i16, Y: rows.max(1) as i16 };
@@ -402,12 +490,138 @@ impl Drop for Pty {
     }
 }
 
+/// Options for `exec_with` / `exec_detached`.
+#[derive(Clone, Debug, Default)]
+pub struct ExecOptions {
+    pub cwd: Option<PathBuf>,
+    pub shell: ShellKind,
+    pub elevated: bool,
+}
+
+/// RAII cleanup for a temporary script file created for long/multiline `exec`.
+pub struct TempScript(PathBuf);
+
+impl Drop for TempScript {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// One command for an agent: its own stdout and stderr, and its exit code.
 pub struct Exec {
     pub proc: Proc,
     pub stdin: File,
     pub stdout: File,
     pub stderr: File,
+    _temp_script: Option<TempScript>,
+}
+
+/// A detached background command started with `exec --detach`.
+pub struct Detached {
+    pub pid: u32,
+    pub log_path: PathBuf,
+}
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_temp_path(dir: &Path, prefix: &str, ext: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    dir.join(format!("{prefix}-{}-{ts}-{seq}.{ext}", std::process::id()))
+}
+
+fn cmd_exe() -> PathBuf {
+    std::env::var_os("ComSpec")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| {
+            let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+            root.join(r"System32\cmd.exe")
+        })
+}
+
+fn wsl_exe() -> PathBuf {
+    let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join(r"System32\wsl.exe")
+}
+
+/// Builds the command line and optional temp script file for `shell` + `command`.
+/// When `self_delete` is true (detached mode), the script deletes itself on exit.
+fn build_command(who: &Who, shell_kind: ShellKind, command: &str, self_delete: bool) -> Result<(String, Option<TempScript>)> {
+    let _ = std::fs::create_dir_all(&who.temp);
+    match shell_kind {
+        ShellKind::Pwsh => {
+            let script = format!("{PRELUDE}{command}{EPILOGUE}");
+            let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+            let encoded_cmd = format!(
+                "\"{}\" -NoLogo -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand {}",
+                shell(&who.path).display(),
+                base64(&utf16)
+            );
+            // Use fast -EncodedCommand when well below Windows' 32KB command-line limit.
+            if !self_delete && encoded_cmd.len() <= 28_000 {
+                return Ok((encoded_cmd, None));
+            }
+            // Write UTF-8 with BOM so both Windows PowerShell 5.1 and PowerShell 7 decode UTF-8/CJK accurately.
+            let path = unique_temp_path(&who.temp, "rc-exec", "ps1");
+            let mut body = Vec::with_capacity(3 + script.len() + 128);
+            body.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+            if self_delete {
+                let escaped = path.to_string_lossy().replace('\'', "''");
+                let wrapped = format!(
+                    "{PRELUDE}try {{\n{command}\n}} finally {{ Remove-Item -LiteralPath '{escaped}' -Force -ErrorAction SilentlyContinue }}\n{EPILOGUE}"
+                );
+                body.extend_from_slice(wrapped.as_bytes());
+            } else {
+                body.extend_from_slice(script.as_bytes());
+            }
+            std::fs::write(&path, &body).with_context(|| format!("write temp script {}", path.display()))?;
+            let cmd = format!(
+                "\"{}\" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\"",
+                shell(&who.path).display(),
+                path.display()
+            );
+            Ok((cmd, (!self_delete).then(|| TempScript(path))))
+        }
+        ShellKind::Cmd => {
+            let single_line = !command.contains('\n') && !command.contains('\r');
+            // Inline `cmd /c` converts non-ASCII args to the system OEM codepage (e.g. GBK) when
+            // running without a console; routing non-ASCII commands via a UTF-8 `.cmd` file keeps UTF-8 intact.
+            if !self_delete && single_line && command.is_ascii() && command.len() <= 6_000 {
+                let cmd = format!("\"{}\" /d /c \"chcp 65001 >nul 2>&1 & {command}\"", cmd_exe().display());
+                return Ok((cmd, None));
+            }
+            let path = unique_temp_path(&who.temp, "rc-exec", "cmd");
+            let mut content = format!("@echo off\r\nchcp 65001 >nul 2>&1\r\n{command}\r\n");
+            if self_delete {
+                content.push_str("set \"_rc_ec=%ERRORLEVEL%\"\r\n(goto) 2>nul & del \"%~f0\" & exit /b %_rc_ec%\r\n");
+            }
+            std::fs::write(&path, content.as_bytes()).with_context(|| format!("write temp script {}", path.display()))?;
+            let cmd = format!("\"{}\" /d /c \"{}\"", cmd_exe().display(), path.display());
+            Ok((cmd, (!self_delete).then(|| TempScript(path))))
+        }
+        ShellKind::Wsl => {
+            // Write script with LF endings and execute via `wslpath -u` so quotes, `$var`, and >12KB scripts never break.
+            let path = unique_temp_path(&who.temp, "rc-exec", "sh");
+            let lf = command.replace("\r\n", "\n");
+            let mut content = lf;
+            if !content.ends_with('\n') {
+                content.push('\n');
+            }
+            std::fs::write(&path, content.as_bytes()).with_context(|| format!("write temp script {}", path.display()))?;
+            let win_path = path.to_string_lossy().replace('\'', "'\\''");
+            let bash_cmd = if self_delete {
+                format!("p=$(wslpath -u '{win_path}'); bash \"$p\"; ec=$?; rm -f \"$p\"; exit $ec")
+            } else {
+                format!("bash \"$(wslpath -u '{win_path}')\"")
+            };
+            let cmd = format!("\"{}\" -- bash -lc \"{}\"", wsl_exe().display(), bash_cmd.replace('"', "\\\""));
+            Ok((cmd, (!self_delete).then(|| TempScript(path))))
+        }
+    }
 }
 
 /// UTF-8 in and out, also for native programs (they share the hidden console's code page).
@@ -419,17 +633,23 @@ $ProgressPreference='SilentlyContinue'\nif ($PSStyle) { $PSStyle.OutputRendering
 const EPILOGUE: &str = "\n$rc_ok=$?\nif (-not $rc_ok) { if ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }\nexit 0\n";
 
 /// Runs `command` in PowerShell (pwsh when installed), in `cwd` or the user's profile folder.
+#[allow(dead_code)]
 pub fn exec(service: bool, command: &str, cwd: Option<&Path>) -> Result<Exec> {
-    let mut who = who(service)?;
-    if let Some(c) = cwd {
-        who.home = if c.is_absolute() { c.to_path_buf() } else { who.home.join(c) };
+    let opts = ExecOptions {
+        cwd: cwd.map(Path::to_path_buf),
+        shell: ShellKind::Pwsh,
+        elevated: false,
+    };
+    exec_with(service, command, &opts)
+}
+
+/// Runs `command` with explicit shell, cwd, and elevation options.
+pub fn exec_with(service: bool, command: &str, opts: &ExecOptions) -> Result<Exec> {
+    let mut who = who(service, opts.elevated)?;
+    if let Some(c) = &opts.cwd {
+        who.home = if c.is_absolute() { c.clone() } else { who.home.join(c) };
     }
-    let script = format!("{PRELUDE}{command}{EPILOGUE}");
-    let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-    let cmd = format!("\"{}\" -NoLogo -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand {}", shell(&who.path).display(), base64(&utf16));
-    if cmd.len() > 32_000 {
-        return Err(anyhow!("command too long ({} characters; at most about 12000)", command.chars().count()));
-    }
+    let (cmd, temp_script) = build_command(&who, opts.shell, command, false)?;
     let (in_r, in_w) = pipe()?;
     let (out_r, out_w) = pipe()?;
     let (err_r, err_w) = pipe()?;
@@ -439,13 +659,123 @@ pub fn exec(service: bool, command: &str, cwd: Option<&Path>) -> Result<Exec> {
     }
     let proc = spawn(&who, &cmd, &Stdio::Pipes(theirs))?;
     drop((in_r, out_w, err_w));
-    Ok(Exec { proc, stdin: file(in_w), stdout: file(out_r), stderr: file(err_r) })
+    Ok(Exec { proc, stdin: file(in_w), stdout: file(out_r), stderr: file(err_r), _temp_script: temp_script })
+}
+
+/// Starts `command` detached from any kill-on-close job, redirecting stdout/stderr
+/// to a shared log file in the user's temp directory, and returns its PID and log path.
+pub fn exec_detached(service: bool, command: &str, opts: &ExecOptions) -> Result<Detached> {
+    let mut who = who(service, opts.elevated)?;
+    if let Some(c) = &opts.cwd {
+        who.home = if c.is_absolute() { c.clone() } else { who.home.join(c) };
+    }
+    let _ = std::fs::create_dir_all(&who.temp);
+    let log_path = unique_temp_path(&who.temp, "rc-bg", "log");
+    let (cmd, _) = build_command(&who, opts.shell, command, true)?;
+
+    // Open log with full sharing so the caller/agent can read it while the child writes.
+    let log_file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .share_mode(0x07)
+        .open(&log_path)
+        .with_context(|| format!("create detached log {}", log_path.display()))?;
+    let nul_file = OpenOptions::new().read(true).open("NUL").context("open NUL")?;
+
+    unsafe {
+        let cur = GetCurrentProcess();
+        let dup_inheritable = |raw: HANDLE| -> Result<Owned> {
+            let mut out = HANDLE::default();
+            DuplicateHandle(cur, raw, cur, &mut out, 0, true, DUPLICATE_SAME_ACCESS).context("DuplicateHandle")?;
+            Ok(Owned(out))
+        };
+        let h_in = dup_inheritable(HANDLE(nul_file.as_raw_handle() as *mut c_void))?;
+        let h_out = dup_inheritable(HANDLE(log_file.as_raw_handle() as *mut c_void))?;
+        let h_err = dup_inheritable(HANDLE(log_file.as_raw_handle() as *mut c_void))?;
+        let handles = [h_in.0, h_out.0, h_err.0];
+
+        let mut size = 0usize;
+        let _ = InitializeProcThreadAttributeList(None, 1, None, &mut size);
+        let mut buf = vec![0usize; size.div_ceil(size_of::<usize>())];
+        let list = LPPROC_THREAD_ATTRIBUTE_LIST(buf.as_mut_ptr() as *mut c_void);
+        InitializeProcThreadAttributeList(Some(list), 1, None, &mut size).context("InitializeProcThreadAttributeList")?;
+        struct List(LPPROC_THREAD_ATTRIBUTE_LIST);
+        impl Drop for List {
+            fn drop(&mut self) {
+                unsafe { DeleteProcThreadAttributeList(self.0) }
+            }
+        }
+        let _list = List(list);
+        UpdateProcThreadAttribute(
+            list,
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+            Some(handles.as_ptr() as *const c_void),
+            size_of_val(&handles),
+            None,
+            None,
+        )
+        .context("UpdateProcThreadAttribute(handle list)")?;
+
+        let mut si = STARTUPINFOEXW::default();
+        si.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdInput = h_in.0;
+        si.StartupInfo.hStdOutput = h_out.0;
+        si.StartupInfo.hStdError = h_err.0;
+        si.lpAttributeList = list;
+
+        let mut flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
+        let mut desktop = wide("winsta0\\default");
+        let env = (!who.env.is_null()).then_some(who.env as *const c_void);
+        if env.is_some() {
+            flags |= CREATE_UNICODE_ENVIRONMENT;
+            si.StartupInfo.lpDesktop = PWSTR(desktop.as_mut_ptr());
+        }
+        let mut cmd_w = wide(&cmd);
+        let cwd_w = wide(&who.home.to_string_lossy());
+        let mut pi = PROCESS_INFORMATION::default();
+        let si_ptr = &si.StartupInfo as *const _;
+        let r = match &who.token {
+            Some(t) => CreateProcessAsUserW(
+                Some(t.0),
+                PCWSTR::null(),
+                Some(PWSTR(cmd_w.as_mut_ptr())),
+                None,
+                None,
+                true,
+                flags,
+                env,
+                PCWSTR(cwd_w.as_ptr()),
+                si_ptr,
+                &mut pi,
+            ),
+            None => CreateProcessW(
+                PCWSTR::null(),
+                Some(PWSTR(cmd_w.as_mut_ptr())),
+                None,
+                None,
+                true,
+                flags,
+                env,
+                PCWSTR(cwd_w.as_ptr()),
+                si_ptr,
+                &mut pi,
+            ),
+        };
+        r.context("CreateProcess (detached)")?;
+        let pid = pi.dwProcessId;
+        let _ = CloseHandle(pi.hThread);
+        let _ = CloseHandle(pi.hProcess);
+        Ok(Detached { pid, log_path })
+    }
 }
 
 /// Starts this exe with `args` as the console user (SYSTEM when nobody is
 /// signed in), with pipes for its standard handles.
 pub fn self_piped(args: &str) -> Result<Exec> {
-    let who = who(true)?;
+    let who = who(true, true)?;
     let cmd = format!("\"{}\" {args}", crate::install::live_exe()?.display());
     let (in_r, in_w) = pipe()?;
     let (out_r, out_w) = pipe()?;
@@ -456,13 +786,13 @@ pub fn self_piped(args: &str) -> Result<Exec> {
     }
     let proc = spawn(&who, &cmd, &Stdio::Pipes(theirs))?;
     drop((in_r, out_w, err_w));
-    Ok(Exec { proc, stdin: file(in_w), stdout: file(out_r), stderr: file(err_r) })
+    Ok(Exec { proc, stdin: file(in_w), stdout: file(out_r), stderr: file(err_r), _temp_script: None })
 }
 
 /// Runs this exe with `args` as the console user and returns what it wrote
 /// to stdout; killed after `timeout`.
 pub fn self_as_user(args: &str, timeout: std::time::Duration) -> Result<Vec<u8>> {
-    let Exec { proc, stdin, stdout: mut out, stderr } = self_piped(args)?;
+    let Exec { proc, stdin, stdout: mut out, stderr, .. } = self_piped(args)?;
     drop((stdin, stderr));
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -600,5 +930,63 @@ mod tests {
         assert_eq!(base64(b"Man"), "TWFu");
         assert_eq!(base64(b"Ma"), "TWE=");
         assert_eq!(base64(b"M"), "TQ==");
+    }
+
+    #[test]
+    fn exec_long_script_over_12kb_and_utf8() {
+        // Exceeds Windows 32KB CreateProcess command-line limit when base64-encoded.
+        let padding = "# ".to_string() + &"a".repeat(15_000) + "\n";
+        let script = format!("{padding}Write-Output '长脚本成功-UTF8'\nexit 0\n");
+        let (out, err, code) = run(&script);
+        assert_eq!(code, 0, "stderr: {err}");
+        assert!(out.contains("长脚本成功-UTF8"), "stdout: {out:?}");
+    }
+
+    #[test]
+    fn exec_cmd_shell_fast_and_multiline() {
+        let opts = ExecOptions { cwd: None, shell: ShellKind::Cmd, elevated: false };
+        let e = exec_with(false, "echo hello-cmd-你好", &opts).unwrap();
+        drop(e.stdin);
+        let mut out = String::new();
+        let mut so = e.stdout;
+        so.read_to_string(&mut out).unwrap();
+        assert_eq!(e.proc.wait(), 0);
+        assert!(out.contains("hello-cmd-你好"), "out={out:?}");
+
+        let e2 = exec_with(false, "set X=42\r\necho val=%X%", &opts).unwrap();
+        drop(e2.stdin);
+        let mut out2 = String::new();
+        let mut so2 = e2.stdout;
+        so2.read_to_string(&mut out2).unwrap();
+        assert_eq!(e2.proc.wait(), 0);
+        assert!(out2.contains("val=42"), "out2={out2:?}");
+    }
+
+    #[test]
+    fn exec_detached_writes_log_and_survives() {
+        let opts = ExecOptions { cwd: None, shell: ShellKind::Cmd, elevated: false };
+        let d = exec_detached(false, "echo detached-ok-你好", &opts).unwrap();
+        assert!(d.pid > 0);
+        let mut content = String::new();
+        for _ in 0..30 {
+            if let Ok(b) = std::fs::read(&d.log_path) {
+                content = String::from_utf8_lossy(&b).into_owned();
+                if content.contains("detached-ok-你好") {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = std::fs::remove_file(&d.log_path);
+        assert!(content.contains("detached-ok-你好"), "log content={content:?}");
+    }
+
+    #[test]
+    fn shell_kind_round_trip() {
+        for s in [ShellKind::Pwsh, ShellKind::Cmd, ShellKind::Wsl] {
+            assert_eq!(ShellKind::from_u8(s.to_u8()).unwrap(), s);
+            assert_eq!(ShellKind::parse(s.as_str()).unwrap(), s);
+        }
+        assert!(ShellKind::parse("fish").is_err());
     }
 }

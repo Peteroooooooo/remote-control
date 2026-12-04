@@ -354,7 +354,7 @@ fn run_service_agent(
             }
         };
 
-        let term_proc::Exec { proc, mut stdin, mut stdout, stderr } = exec;
+        let term_proc::Exec { proc, mut stdin, mut stdout, stderr, .. } = exec;
         let _ = std::thread::Builder::new().name("audio-agent-err".into()).spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 log!("audio agent: {line}");
