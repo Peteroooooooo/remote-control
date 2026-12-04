@@ -316,9 +316,8 @@ impl Capture {
         }
         let image = self.image.as_ref().expect("created above");
         let expected_fp16 = self.fp16;
-        let need_initial = !self.grabbed;
         let g = match &self.src {
-            Source::Dxgi(dupl) => grab_dxgi(dupl, image, expected_fp16, need_initial, gpu, timeout_ms),
+            Source::Dxgi(dupl) => grab_dxgi(dupl, image, expected_fp16, gpu, timeout_ms),
             Source::Wgc(w) => w.grab(gpu, image, timeout_ms),
             Source::Agent(a) => a.grab(gpu, image, timeout_ms),
         };
@@ -339,11 +338,19 @@ impl Drop for FrameGuard<'_> {
     }
 }
 
+/// Per Microsoft's `IDXGIOutputDuplication::AcquireNextFrame` contract, a
+/// desktop image update is present only when `LastPresentTime != 0`. Accepting
+/// `LastPresentTime == 0` on a fresh duplication (e.g. idle Winlogon right
+/// after RDP disconnect) copies an uninitialized all-black surface and blocks
+/// composition-nudge recovery.
+fn dxgi_frame_is_fresh(last_present_time: i64) -> bool {
+    last_present_time != 0
+}
+
 fn grab_dxgi(
     dupl: &IDXGIOutputDuplication,
     image: &ID3D11Texture2D,
     expected_fp16: bool,
-    need_initial: bool,
     gpu: &Gpu,
     timeout_ms: u32,
 ) -> Result<Grab> {
@@ -363,10 +370,7 @@ fn grab_dxgi(
         // released before `ReleaseFrame()` runs—including on error return.
         let _guard = FrameGuard(dupl);
         let (info, res) = acquired;
-        // LastPresentTime 0 normally means only the mouse pointer moved, EXCEPT on
-        // a fresh duplication of a static desktop (e.g. Winlogon right after RDP
-        // disconnect) where the desktop surface is still valid in `res`.
-        let fresh = info.LastPresentTime != 0 || (need_initial && res.is_some());
+        let fresh = dxgi_frame_is_fresh(info.LastPresentTime);
         if fresh && let Some(r) = res {
             let tex: ID3D11Texture2D = r.cast()?;
             let mut td = D3D11_TEXTURE2D_DESC::default();
@@ -380,13 +384,18 @@ fn grab_dxgi(
             }
             gpu.ctx.CopyResource(image, &tex);
         }
-        let present_qpc = if info.LastPresentTime != 0 {
-            info.LastPresentTime
-        } else {
-            let mut q = 0i64;
-            let _ = windows::Win32::System::Performance::QueryPerformanceCounter(&mut q);
-            q
-        };
-        Ok(if fresh { Grab::New { present_qpc } } else { Grab::Timeout })
+        Ok(if fresh { Grab::New { present_qpc: info.LastPresentTime } } else { Grab::Timeout })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dxgi_frame_is_fresh;
+
+    #[test]
+    fn dxgi_zero_last_present_time_is_never_treated_as_fresh() {
+        assert!(!dxgi_frame_is_fresh(0));
+        assert!(dxgi_frame_is_fresh(1));
+        assert!(dxgi_frame_is_fresh(123_456_789));
     }
 }

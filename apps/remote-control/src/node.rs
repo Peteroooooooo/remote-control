@@ -4320,8 +4320,11 @@ async fn discovery_loop(sh: Arc<Shared>) {
                 {
                     try_direct.push((f.id, f.addr));
                 }
-                // Just appeared or moved to a new port: try it now rather than at the next round.
+                // Just appeared or moved to a new port: abort any stale dial and try now.
                 let kick = ((!was_seen || addr_changed) && !matches!(p.status, Status::Online { .. })) || !p.running;
+                if addr_changed && !matches!(p.status, Status::Online { .. }) {
+                    p.redial = p.redial.wrapping_add(1);
+                }
                 if kick {
                     sh.ensure(&mut st, f.id);
                 }
