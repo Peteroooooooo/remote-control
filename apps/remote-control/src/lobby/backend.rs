@@ -137,6 +137,8 @@ pub struct Dev {
     pub ask: Ask,
     pub phone: bool,
     pub form: u8,
+    /// App version reported by the peer in MeetHi/MeetWelcome (empty for older peers).
+    pub version: String,
 }
 
 /// A request to remember each other, while it waits for an answer.
@@ -277,6 +279,7 @@ fn parse_snap(text: &str) -> (Snap, bool, bool, bool) {
                     },
                     phone: g(11) == "1",
                     form: g(12).parse().unwrap_or(0),
+                    version: g(13),
                 });
             }
             "vdriver" => {
@@ -1172,8 +1175,17 @@ impl Backend {
 
     pub fn prepare_for_self_update(&self) {
         self.flush_undoables();
-        self.goodbye(net::CLOSE_STOPPED);
-        self.sh.stop_local();
+        let is_remote = matches!(*self.sh.mode.lock().unwrap(), Mode::Remote);
+        if is_remote {
+            // Ask the background service helper to close hosted sessions with
+            // `CLOSE_HANDOFF` so viewers automatically reconnect once the
+            // updated service comes back up.
+            if crate::pipe::call(node::PIPE, "prepare-update", Duration::from_secs(3)).is_err() {
+                let _ = crate::pipe::call(node::PIPE, &format!("lobby-closed\t{}", self.sh.window_id()), Duration::from_secs(1));
+            }
+        } else {
+            self.sh.stop_local_handoff();
+        }
     }
 
     /// The window closes: sessions hosted here end with `code` (the

@@ -325,17 +325,62 @@ fn wait_pid_exit(pid: u32, timeout_ms: u32) {
     }
 }
 
-fn move_aside_old(target: &Path) -> io::Result<()> {
+pub fn can_apply_unattended(service_mode: bool) -> Result<()> {
+    let exe = crate::install::live_exe().context("locate current executable")?;
+    let probe = with_suffix(&exe, &format!(".probe.{}", std::process::id()));
+    match std::fs::File::create(&probe) {
+        Ok(f) => {
+            drop(f);
+            let _ = std::fs::remove_file(&probe);
+        }
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            bail!(
+                "{}",
+                crate::i18n::tr(
+                    "当前安装目录需要管理员权限（会弹出 UAC），远控中无法无人值守更新，请在本机手动更新",
+                    "Current install directory requires administrator permission (UAC); unattended remote update is unavailable",
+                )
+            );
+        }
+        Err(e) => return Err(e).with_context(|| format!("check write access to {}", exe.display())),
+    }
+    if service_mode && !crate::install::can_control_service() {
+        bail!(
+            "{}",
+            crate::i18n::tr(
+                "当前用户无法免 UAC 控制后台服务，远控中无法无人值守更新，请在本机手动更新或重新安装后台服务",
+                "Current user cannot control the background service without UAC; update locally or reinstall the service",
+            )
+        );
+    }
+    Ok(())
+}
+
+fn move_aside_old(target: &Path) -> io::Result<PathBuf> {
     for idx in 0..5 {
         let suffix = if idx == 0 { ".old".to_string() } else { format!(".old.{idx}") };
         let old = with_suffix(target, &suffix);
         if old.exists() && std::fs::remove_file(&old).is_err() {
             continue;
         }
-        return std::fs::rename(target, &old);
+        std::fs::rename(target, &old)?;
+        return Ok(old);
     }
     let old = with_suffix(target, ".old");
-    std::fs::rename(target, &old)
+    std::fs::rename(target, &old)?;
+    Ok(old)
+}
+
+fn rollback_old(target: &Path, old: Option<&Path>, tmp: &Path) {
+    let _ = std::fs::remove_file(tmp);
+    if let Some(backup) = old
+        && backup.exists()
+    {
+        if target.exists() {
+            let _ = std::fs::remove_file(target);
+        }
+        let _ = std::fs::rename(backup, target);
+    }
 }
 
 fn run_elevated_apply(target: &Path, service: bool) -> Result<()> {
@@ -401,6 +446,7 @@ pub fn apply_update(args: ApplyUpdateArgs) -> Result<()> {
     let self_exe = crate::install::live_exe().context("locate staged executable")?;
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut moved = false;
+    let mut old_backup: Option<PathBuf> = None;
     let mut last_err = None;
 
     if !args.target.exists() {
@@ -408,7 +454,8 @@ pub fn apply_update(args: ApplyUpdateArgs) -> Result<()> {
     } else {
         loop {
             match move_aside_old(&args.target) {
-                Ok(()) => {
+                Ok(backup) => {
+                    old_backup = Some(backup);
                     moved = true;
                     break;
                 }
@@ -440,17 +487,34 @@ pub fn apply_update(args: ApplyUpdateArgs) -> Result<()> {
             return Ok(());
         }
         let e = last_err.unwrap_or_else(|| io::Error::other("unknown rename failure"));
+        if args.service {
+            let _ = crate::install::start_service();
+        }
         return Err(e).with_context(|| format!("replace {}", args.target.display()));
     }
 
     let tmp = with_suffix(&args.target, ".tmp");
-    let _ = std::fs::remove_file(&tmp);
-    std::fs::copy(&self_exe, &tmp).with_context(|| format!("copy update to {}", tmp.display()))?;
-    std::fs::rename(&tmp, &args.target).with_context(|| format!("install {}", args.target.display()))?;
+    let install_res = (|| -> Result<()> {
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::copy(&self_exe, &tmp).with_context(|| format!("copy update to {}", tmp.display()))?;
+        std::fs::rename(&tmp, &args.target).with_context(|| format!("install {}", args.target.display()))?;
+        if args.service {
+            crate::install::start_service().context("restart service after update")?;
+        }
+        Ok(())
+    })();
 
-    if args.service {
-        crate::install::start_service().context("restart service after update")?;
+    if let Err(e) = install_res {
+        rollback_old(&args.target, old_backup.as_deref(), &tmp);
+        if args.service {
+            let _ = crate::install::start_service();
+        }
+        if args.open_lobby && args.target.exists() {
+            let _ = Command::new(&args.target).spawn();
+        }
+        return Err(e);
     }
+
     if args.open_lobby {
         Command::new(&args.target).spawn().context("relaunch lobby")?;
     }
@@ -565,5 +629,28 @@ mod tests {
         let mut http_only = m.clone();
         http_only.urls = vec!["http://example.com/rc.exe".into()];
         assert!(verify_manifest_with_key(&http_only, UPDATE_PUBLIC_KEY_HEX).is_err());
+    }
+
+    #[test]
+    fn move_aside_and_rollback_restores_original_binary() {
+        let dir = std::env::temp_dir().join(format!("rc-update-rollback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("remote-control.exe");
+        let tmp = with_suffix(&target, ".tmp");
+        std::fs::write(&target, b"old-binary-v057").unwrap();
+
+        let backup = move_aside_old(&target).expect("move aside");
+        assert!(!target.exists());
+        assert_eq!(std::fs::read(&backup).unwrap(), b"old-binary-v057");
+
+        std::fs::write(&tmp, b"partial-new").unwrap();
+        std::fs::write(&target, b"broken-new").unwrap();
+        rollback_old(&target, Some(&backup), &tmp);
+
+        assert!(!tmp.exists());
+        assert!(!backup.exists());
+        assert_eq!(std::fs::read(&target).unwrap(), b"old-binary-v057");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

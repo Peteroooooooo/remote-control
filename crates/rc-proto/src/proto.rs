@@ -460,13 +460,18 @@ pub enum Msg {
     /// code if I am redeeming one, a change to its place in my device
     /// list (`meet::EVENT_*`), what I am (`PLATFORM_*`), and optional hardware
     /// form factor (`FORM_*`, trailing byte ignored by older peers).
-    MeetHi { name: String, home: String, token: Option<[u8; 8]>, event: u8, platform: u8, form: u8 },
+    MeetHi { name: String, home: String, token: Option<[u8; 8]>, event: u8, platform: u8, form: u8, version: String },
     /// The answer: the other side knows me, where I stand in its device
     /// list (`meet::EVENT_*`, as in a hello), what it is (`PLATFORM_*`), and
     /// optional hardware form factor (`FORM_*`, trailing byte ignored by older peers).
-    MeetWelcome { name: String, home: String, event: u8, platform: u8, form: u8 },
+    MeetWelcome { name: String, home: String, event: u8, platform: u8, form: u8, version: String },
     /// The answer: it does not (`meet::REFUSE_*`).
     MeetRefuse { reason: u8 },
+    /// On the meet ALPN, from an `auto_accept`-authorized controller: remote
+    /// management request (`ADMIN_*`) with UTF-8 payload.
+    AdminReq { kind: u8, payload: String },
+    /// Answer to `AdminReq`.
+    AdminResp { ok: bool, payload: String },
     /// Host -> viewer, on connect and whenever the displays or the streamed one
     /// change: all displays, left to right, and the index of the streamed one.
     Monitors { list: Vec<MonitorDesc>, current: u8 },
@@ -599,6 +604,12 @@ pub const FORM_LAPTOP: u8 = 2;
 pub const FORM_PHONE: u8 = 3;
 pub const FORM_TABLET: u8 = 4;
 
+/// Remote management requests sent on the meet ALPN (`Msg::AdminReq`).
+pub const ADMIN_GET_CONFIG: u8 = 1;
+pub const ADMIN_SET_CONFIG: u8 = 2;
+pub const ADMIN_TRIGGER_UPDATE: u8 = 3;
+pub const ADMIN_CHECK_UPDATE: u8 = 4;
+
 /// True when the peer is a mobile device (Android phone or tablet).
 pub fn is_mobile(platform: u8, form: u8) -> bool {
     platform == PLATFORM_ANDROID || matches!(form, FORM_PHONE | FORM_TABLET)
@@ -717,6 +728,8 @@ impl Msg {
             Msg::MeetHi { .. } => 60,
             Msg::MeetWelcome { .. } => 61,
             Msg::MeetRefuse { .. } => 62,
+            Msg::AdminReq { .. } => 63,
+            Msg::AdminResp { .. } => 64,
             Msg::Monitors { .. } => 70,
             Msg::SelectMonitor { .. } => 71,
             Msg::Windows { .. } => 72,
@@ -799,24 +812,36 @@ impl Msg {
             Msg::Desktop { name } => {
                 w.str(name);
             }
-            Msg::MeetHi { name, home, token, event, platform, form } => {
+            Msg::MeetHi { name, home, token, event, platform, form, version } => {
                 w.str(name).long_str(home).u8(*event).u8(token.is_some() as u8);
                 if let Some(t) = token {
                     w.0.extend_from_slice(t);
                 }
                 w.u8(*platform);
-                if *form != FORM_UNKNOWN {
+                if *form != FORM_UNKNOWN || !version.is_empty() {
                     w.u8(*form);
                 }
+                if !version.is_empty() {
+                    w.str(version);
+                }
             }
-            Msg::MeetWelcome { name, home, event, platform, form } => {
+            Msg::MeetWelcome { name, home, event, platform, form, version } => {
                 w.str(name).long_str(home).u8(*event).u8(*platform);
-                if *form != FORM_UNKNOWN {
+                if *form != FORM_UNKNOWN || !version.is_empty() {
                     w.u8(*form);
+                }
+                if !version.is_empty() {
+                    w.str(version);
                 }
             }
             Msg::MeetRefuse { reason } => {
                 w.u8(*reason);
+            }
+            Msg::AdminReq { kind, payload } => {
+                w.u8(*kind).long_str(payload);
+            }
+            Msg::AdminResp { ok, payload } => {
+                w.u8(*ok as u8).long_str(payload);
             }
             Msg::Stats(s) => {
                 w.u16(s.fps).u32(s.kbps).u16(s.skipped_pm);
@@ -1009,14 +1034,18 @@ impl Msg {
                 let token = if r.u8()? != 0 { Some(r.take()?) } else { None };
                 let platform = r.u8()?;
                 let form = r.u8().unwrap_or(FORM_UNKNOWN);
-                Msg::MeetHi { name, home, token, event, platform, form }
+                let version = r.str().unwrap_or_default();
+                Msg::MeetHi { name, home, token, event, platform, form, version }
             }
             61 => {
                 let (name, home, event, platform) = (r.str()?, r.long_str()?, r.u8()?, r.u8()?);
                 let form = r.u8().unwrap_or(FORM_UNKNOWN);
-                Msg::MeetWelcome { name, home, event, platform, form }
+                let version = r.str().unwrap_or_default();
+                Msg::MeetWelcome { name, home, event, platform, form, version }
             }
             62 => Msg::MeetRefuse { reason: r.u8()? },
+            63 => Msg::AdminReq { kind: r.u8()?, payload: r.long_str()? },
+            64 => Msg::AdminResp { ok: r.u8()? != 0, payload: r.long_str()? },
             70 => {
                 let (current, n) = (r.u8()?, r.u8()?);
                 let mut list = Vec::with_capacity(n as usize);
@@ -1152,13 +1181,17 @@ mod tests {
             Msg::CursorPos { visible: true, x: 1024, y: 2048 },
             Msg::CursorPos { visible: false, x: 0, y: 0 },
             Msg::ClipOffer { seq: 9, seen: 4, format: 2, bytes: 1 << 24 },
-            Msg::MeetHi { name: "书房".into(), home: "https://aps1-1.relay.n0.iroh.link./".into(), token: None, event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP },
-            Msg::MeetHi { name: "x".repeat(200), home: String::new(), token: Some([7; 8]), event: 2, platform: PLATFORM_ANDROID, form: FORM_TABLET },
-            Msg::MeetHi { name: "y".into(), home: String::new(), token: None, event: 0, platform: PLATFORM_PC, form: FORM_UNKNOWN },
-            Msg::MeetWelcome { name: "laptop".into(), home: String::new(), event: 0, platform: PLATFORM_PC, form: FORM_LAPTOP },
-            Msg::MeetWelcome { name: "书房".into(), home: "https://a/,https://b/".into(), event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP },
-            Msg::MeetWelcome { name: "书房".into(), home: String::new(), event: 3, platform: PLATFORM_ANDROID, form: FORM_PHONE },
-            Msg::MeetWelcome { name: "x".into(), home: String::new(), event: 1, platform: PLATFORM_PC, form: FORM_UNKNOWN },
+            Msg::MeetHi { name: "书房".into(), home: "https://aps1-1.relay.n0.iroh.link./".into(), token: None, event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP, version: "1.0.4".into() },
+            Msg::MeetHi { name: "x".repeat(200), home: String::new(), token: Some([7; 8]), event: 2, platform: PLATFORM_ANDROID, form: FORM_TABLET, version: String::new() },
+            Msg::MeetHi { name: "y".into(), home: String::new(), token: None, event: 0, platform: PLATFORM_PC, form: FORM_UNKNOWN, version: String::new() },
+            Msg::MeetWelcome { name: "laptop".into(), home: String::new(), event: 0, platform: PLATFORM_PC, form: FORM_LAPTOP, version: "1.0.5".into() },
+            Msg::MeetWelcome { name: "书房".into(), home: "https://a/,https://b/".into(), event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP, version: String::new() },
+            Msg::MeetWelcome { name: "书房".into(), home: String::new(), event: 3, platform: PLATFORM_ANDROID, form: FORM_PHONE, version: String::new() },
+            Msg::MeetWelcome { name: "x".into(), home: String::new(), event: 1, platform: PLATFORM_PC, form: FORM_UNKNOWN, version: String::new() },
+            Msg::AdminReq { kind: ADMIN_GET_CONFIG, payload: String::new() },
+            Msg::AdminReq { kind: ADMIN_SET_CONFIG, payload: "public_relays=0\nhost_only=1\n".into() },
+            Msg::AdminResp { ok: true, payload: "version=1.0.5\n".into() },
+            Msg::AdminResp { ok: false, payload: "unauthorized".into() },
             Msg::Hint { what: HINT_LOCKED },
             Msg::MeetRefuse { reason: 3 },
             Msg::Monitors {
@@ -1240,7 +1273,7 @@ mod tests {
 
     #[test]
     fn long_names_are_cut_on_a_character_boundary() {
-        let e = Msg::MeetWelcome { name: "设".repeat(100), home: String::new(), event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP }.encode();
+        let e = Msg::MeetWelcome { name: "设".repeat(100), home: String::new(), event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP, version: String::new() }.encode();
         let Msg::MeetWelcome { name, form, .. } = Msg::decode(&e[4..]).unwrap() else { panic!() };
         assert_eq!(name, "设".repeat(66));
         assert_eq!(form, FORM_DESKTOP);
@@ -1256,6 +1289,7 @@ mod tests {
             event: 0,
             platform: PLATFORM_PC,
             form: FORM_UNKNOWN,
+            version: String::new(),
         }.encode();
         let with_form = Msg::MeetHi {
             name: "old-pc".into(),
@@ -1264,14 +1298,16 @@ mod tests {
             event: 0,
             platform: PLATFORM_PC,
             form: FORM_LAPTOP,
+            version: String::new(),
         }.encode();
         assert_eq!(with_form.len(), legacy_hi.len() + 1);
         assert_eq!(&with_form[4..with_form.len() - 1], &legacy_hi[4..]);
         assert_eq!(*with_form.last().unwrap(), FORM_LAPTOP);
-        // Decoding legacy bytes yields FORM_UNKNOWN cleanly.
-        let Msg::MeetHi { form, platform, .. } = Msg::decode(&legacy_hi[4..]).unwrap() else { panic!() };
+        // Decoding legacy bytes yields FORM_UNKNOWN and empty version cleanly.
+        let Msg::MeetHi { form, platform, version, .. } = Msg::decode(&legacy_hi[4..]).unwrap() else { panic!() };
         assert_eq!(platform, PLATFORM_PC);
         assert_eq!(form, FORM_UNKNOWN);
+        assert!(version.is_empty());
         assert!(!is_mobile(PLATFORM_PC, FORM_LAPTOP));
         assert!(is_mobile(PLATFORM_ANDROID, FORM_TABLET));
         assert_eq!(normalize_form(PLATFORM_ANDROID, FORM_UNKNOWN), FORM_PHONE);

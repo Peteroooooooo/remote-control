@@ -17,6 +17,7 @@ mod clipfiles;
 mod clipsync;
 mod cursor;
 mod decode;
+mod deploy;
 mod desktop;
 mod desktop_icons;
 mod discovery;
@@ -169,6 +170,8 @@ enum Cmd {
     Vdisplay(cli::VdisplayArgs),
     /// Check for a newer release and optionally download and install it.
     Update(update::UpdateArgs),
+    /// Provision this computer from a deploy.toml config file (batch deployment).
+    Deploy(deploy::DeployArgs),
     /// Diagnose P2P hole-punching, IPv6, proxy/TUN, firewall and relay connectivity.
     Doctor(doctor::DoctorArgs),
     /// Elevated network fix helper invoked by the lobby.
@@ -302,7 +305,10 @@ fn main() -> Result<()> {
     let parsed = Cli::parse();
     let cmd = parsed.cmd.unwrap_or(Cmd::Lobby(Default::default()));
     match cmd {
-        Cmd::Lobby(a) => lobby::run(a),
+        Cmd::Lobby(a) => {
+            deploy::maybe_apply_adjacent_deploy_toml();
+            lobby::run(a)
+        }
         Cmd::Id { key } => {
             let k = net::load_key(&key.unwrap_or_else(net::default_key_path))?;
             println!("{}", k.public());
@@ -340,6 +346,7 @@ fn main() -> Result<()> {
         Cmd::ServiceStatus => install::status(),
         Cmd::Vdisplay(a) => cli::vdisplay(a),
         Cmd::Update(a) => update::run_cli(a),
+        Cmd::Deploy(a) => deploy::run_cli(a),
         Cmd::Doctor(a) => doctor::run_cli(a),
         Cmd::FixNet(a) => doctor::run_fix_net(a),
         Cmd::ApplyUpdate(a) => update::apply_update(a),

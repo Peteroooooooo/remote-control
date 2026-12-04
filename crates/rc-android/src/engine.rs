@@ -2643,6 +2643,7 @@ async fn next_hi(
             event,
             platform,
             form,
+            ..
         } => Ok(Some(((name, home, token, event, platform, form), send))),
         _ => Err(anyhow!("unexpected meet message")),
     }
@@ -2959,6 +2960,7 @@ fn on_hi(
             event: EVENT_NONE,
             platform: PLATFORM_ANDROID,
             form: my_form,
+            version: env!("CARGO_PKG_VERSION").into(),
         };
     }
 
@@ -3062,6 +3064,7 @@ fn on_hi(
         event: mine,
         platform: PLATFORM_ANDROID,
         form: my_form,
+        version: env!("CARGO_PKG_VERSION").into(),
     }
 }
 
@@ -3218,6 +3221,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
             event,
             platform: PLATFORM_ANDROID,
             form: inner.self_form.load(Ordering::Relaxed),
+            version: env!("CARGO_PKG_VERSION").into(),
         };
 
         match meet_ask(&conn, &hi).await {
@@ -3227,6 +3231,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                 event: reply_ev,
                 platform,
                 form,
+                ..
             }) => {
                 if event == EVENT_FORGET {
                     {

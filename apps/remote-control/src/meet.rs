@@ -66,7 +66,21 @@ pub async fn ask_within(conn: &Connection, hi: &Msg, wait: Duration) -> Result<M
     }
 }
 
-/// The next hello on an incoming meet connection.
+/// Sends an authenticated remote management request on a meet connection.
+pub async fn ask_admin(conn: &Connection, kind: u8, payload: String, wait: Duration) -> Result<(bool, String)> {
+    let (mut send, mut recv) = conn.open_bi().await?;
+    send.write_all(&Msg::AdminReq { kind, payload }.encode()).await?;
+    let _ = send.finish();
+    let m = tokio::time::timeout(wait, read_msg(&mut recv)).await;
+    match m {
+        Ok(Ok(Msg::AdminResp { ok, payload })) => Ok((ok, payload)),
+        Ok(Ok(m)) => bail!("unexpected admin answer {m:?}"),
+        Ok(Err(e)) => Err(e),
+        Err(_) => bail!("no admin answer within {} s", wait.as_secs()),
+    }
+}
+
+/// The next hello or admin request on an incoming meet connection.
 pub async fn next_hi(conn: &Connection) -> Result<Option<(Msg, SendStream)>> {
     let (send, mut recv): (SendStream, RecvStream) = match conn.accept_bi().await {
         Ok(s) => s,
@@ -74,8 +88,8 @@ pub async fn next_hi(conn: &Connection) -> Result<Option<(Msg, SendStream)>> {
     };
     let m = tokio::time::timeout(Duration::from_secs(5), read_msg(&mut recv)).await;
     match m {
-        Ok(Ok(m @ Msg::MeetHi { .. })) => Ok(Some((m, send))),
-        Ok(Ok(m)) => bail!("expected a hello, got {m:?}"),
+        Ok(Ok(m @ (Msg::MeetHi { .. } | Msg::AdminReq { .. }))) => Ok(Some((m, send))),
+        Ok(Ok(m)) => bail!("expected a hello or admin request, got {m:?}"),
         Ok(Err(e)) => Err(e),
         Err(_) => bail!("no hello within 5 s"),
     }

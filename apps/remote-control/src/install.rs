@@ -377,6 +377,14 @@ pub fn set_auto_start(auto: bool) -> Result<()> {
     Ok(())
 }
 
+/// Whether the current user can stop and start the installed service without UAC.
+pub fn can_control_service() -> bool {
+    let Ok(mgr) = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT) else {
+        return false;
+    };
+    mgr.open_service(SERVICE_NAME, ServiceAccess::STOP | ServiceAccess::START | ServiceAccess::QUERY_STATUS).is_ok()
+}
+
 /// Starts the service. Works for an interactive non-admin user once SDDL is set.
 pub fn start_service() -> Result<()> {
     let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
