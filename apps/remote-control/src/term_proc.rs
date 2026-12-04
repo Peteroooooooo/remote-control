@@ -588,7 +588,9 @@ fn build_command(who: &Who, shell_kind: ShellKind, command: &str, self_delete: b
         }
         ShellKind::Cmd => {
             let single_line = !command.contains('\n') && !command.contains('\r');
-            if !self_delete && single_line && command.len() <= 6_000 {
+            // Inline `cmd /c` converts non-ASCII args to the system OEM codepage (e.g. GBK) when
+            // running without a console; routing non-ASCII commands via a UTF-8 `.cmd` file keeps UTF-8 intact.
+            if !self_delete && single_line && command.is_ascii() && command.len() <= 6_000 {
                 let cmd = format!("\"{}\" /d /c \"chcp 65001 >nul 2>&1 & {command}\"", cmd_exe().display());
                 return Ok((cmd, None));
             }

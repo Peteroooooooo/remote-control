@@ -4029,7 +4029,7 @@ async fn serve_term(sh: Arc<Shared>, conn: Connection) {
             );
             sh.changed();
             host::track(&conn);
-            let r = term::serve(open.clone(), conn.clone(), send, recv, sh.opts.service, ai_admin).await;
+            let r = term::serve(open.clone(), conn.clone(), send, recv, sh.opts.service, ai_admin, sh.vdisplay.clone()).await;
             host::untrack(&conn);
             if let Err(e) = &r {
                 log!("{what:?} for {name}: {e:#}");
@@ -6537,19 +6537,31 @@ mod handoff_tests {
         let _ = std::fs::remove_file(&log_path);
         assert!(bg_body.contains("bg-存活-ok"), "bg_body={bg_body:?}");
 
-        // 5. Verify ALL 4 commands reused the EXACT same pooled QUIC connection!
+        // 5. GUI primitives over the EXACT SAME pooled QUIC connection (windows + shot PNG).
+        let o5 = term::Open::basic(
+            term::What::Gui,
+            serde_json::to_string(&crate::agent_gui::GuiReq::Windows { filter: String::new() }).unwrap(),
+            String::new(),
+        );
+        let (ec5, _, out5, _) = run_via_proxy(o5, None);
+        assert_eq!(ec5, 0);
+        let win_json: serde_json::Value = serde_json::from_str(&out5).expect("valid windows json");
+        assert!(win_json.get("env").is_some());
+        assert!(win_json.get("windows").is_some());
+
+        // 6. Verify ALL 5 commands (Exec + Gui) reused the EXACT same pooled QUIC connection!
         let pooled_id_2 = rt.block_on(async {
             ctrl_node.sh.term_pool.lock().await.get(&host_id).map(|(c, _)| c.stable_id())
         }).expect("connection must still be pooled");
         assert_eq!(pooled_id_1, pooled_id_2, "all streams must reuse the same QUIC connection");
 
-        // 6. Verify structured agent-audit.jsonl was written on host.
+        // 7. Verify structured agent-audit.jsonl was written on host.
         let audit_path = host_dir.join("agent-audit.jsonl");
         let audit_text = std::fs::read_to_string(&audit_path).expect("agent-audit.jsonl exists");
         let audit_lines: Vec<&str> = audit_text.lines().filter(|l| !l.trim().is_empty()).collect();
-        assert!(audit_lines.len() >= 4, "expected >=4 audit lines, got {}", audit_lines.len());
+        assert!(audit_lines.len() >= 5, "expected >=5 audit lines, got {}", audit_lines.len());
         let last: serde_json::Value = serde_json::from_str(audit_lines.last().unwrap()).unwrap();
-        assert_eq!(last["what"], "Exec");
+        assert_eq!(last["what"], "Gui");
 
         rt.block_on(ctrl_node.stop());
         rt.block_on(host_node.stop());

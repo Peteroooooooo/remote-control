@@ -166,6 +166,8 @@ pub enum What {
     Put,
     /// A file or folder from the host.
     Get,
+    /// Agent GUI primitives (`windows`, `shot`, `ui tree/invoke/set-value/click/type/key/scroll/focus`).
+    Gui,
 }
 
 /// The client's first frame. Trailing extension fields are backward-compatible with v1 hosts.
@@ -232,7 +234,8 @@ impl Open {
 
     /// True if the request cannot be faithfully executed by a v1 host.
     pub fn requires_v2(&self) -> bool {
-        self.is_script_stdin()
+        self.what == What::Gui
+            || self.is_script_stdin()
             || self.is_detach()
             || self.shell != term_proc::ShellKind::Pwsh
             || (self.what == What::Get && (!self.excludes.is_empty() || self.max_bytes != 0))
@@ -288,6 +291,7 @@ impl Open {
             What::Exec => 2,
             What::Put => 3,
             What::Get => 4,
+            What::Gui => 5,
         });
         v.extend_from_slice(&self.cols.to_be_bytes());
         v.extend_from_slice(&self.rows.to_be_bytes());
@@ -316,6 +320,7 @@ impl Open {
             2 => What::Exec,
             3 => What::Put,
             4 => What::Get,
+            5 => What::Gui,
             w => bail!("unknown request {w}"),
         };
         let cols = f.u16()?;
@@ -648,6 +653,7 @@ pub async fn serve(
     recv: RecvStream,
     service: bool,
     ai_admin: bool,
+    vdisplay: Option<crate::vdisplay::VirtualDisplayManager>,
 ) -> Result<ServeOutcome> {
     let out = writer(send);
     out.send((READY, READY_V2.to_vec())).await?;
@@ -664,6 +670,43 @@ pub async fn serve(
         What::Get => {
             serve_get(open, out, service, ai_admin).await?;
             Ok(ServeOutcome::default())
+        }
+        What::Gui => serve_gui(open, out, vdisplay).await,
+    }
+}
+
+async fn serve_gui(
+    open: Open,
+    out: Sender<Frame>,
+    vdisplay: Option<crate::vdisplay::VirtualDisplayManager>,
+) -> Result<ServeOutcome> {
+    let req: crate::agent_gui::GuiReq = match serde_json::from_str(&open.text) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = out.send((STDERR, format!("bad gui request: {e}\n").into_bytes())).await;
+            let _ = out.send(exit_frame(1)).await;
+            return Ok(ServeOutcome { exit_code: Some(1), timed_out: false });
+        }
+    };
+    let res = tokio::task::spawn_blocking(move || crate::agent_gui::execute(req, vdisplay)).await?;
+    match res {
+        Ok(resp) => {
+            let meta = serde_json::to_vec(&resp.json)?;
+            for chunk in meta.chunks(CHUNK) {
+                out.send((OUTPUT, chunk.to_vec())).await?;
+            }
+            if let Some(bin) = resp.binary {
+                for chunk in bin.chunks(CHUNK) {
+                    out.send((DATA, chunk.to_vec())).await?;
+                }
+            }
+            out.send(exit_frame(0)).await?;
+            Ok(ServeOutcome { exit_code: Some(0), timed_out: false })
+        }
+        Err(e) => {
+            let _ = out.send((STDERR, format!("{e:#}\n").into_bytes())).await;
+            let _ = out.send(exit_frame(1)).await;
+            Ok(ServeOutcome { exit_code: Some(1), timed_out: false })
         }
     }
 }
@@ -1630,6 +1673,179 @@ pub fn cp_with_opts(from: &str, to: &str, opts: CpCliOpts) -> Result<()> {
     Ok(())
 }
 
+/// Executes one `GuiReq` on `device` over the pooled `rc/term/1` connection.
+fn gui_call(device: &str, req: &crate::agent_gui::GuiReq) -> Result<(serde_json::Value, Vec<u8>)> {
+    crate::i18n::init_from_key(&net::default_key_path());
+    let payload = serde_json::to_string(req)?;
+    let rt = runtime()?;
+    rt.block_on(async {
+        let (id, _) = find(device)?;
+        let open = Open::basic(What::Gui, payload, String::new());
+        let mut tr_conn = connect_session(id, open).await?;
+        if !tr_conn.is_v2() {
+            tr_conn.close().await;
+            bail!(
+                "{}",
+                tr(
+                    "对方的 remote-control 版本较旧，不支持 GUI 远控命令（windows/shot/ui），请更新对方客户端",
+                    "Remote peer is running an older version without GUI agent commands (windows/shot/ui); please update the remote peer",
+                )
+            );
+        }
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut bin = Vec::new();
+        let code = loop {
+            match tr_conn.read_frame().await {
+                Ok(Some((OUTPUT, b))) => out.extend_from_slice(&b),
+                Ok(Some((STDERR, b))) => err.extend_from_slice(&b),
+                Ok(Some((DATA, b))) => bin.extend_from_slice(&b),
+                Ok(Some((EXIT, b))) => break Fields::new(&b).u32()? as i32,
+                Ok(Some(_)) => {}
+                _ => bail!("{}", tr("连接断开了", "Connection lost")),
+            }
+        };
+        tr_conn.close().await;
+        if code != 0 {
+            let msg = String::from_utf8_lossy(&err).trim().to_string();
+            bail!("{}", if msg.is_empty() { format!("gui command failed (exit {code})") } else { msg });
+        }
+        let val: serde_json::Value = serde_json::from_slice(&out).map_err(|e| anyhow!("invalid gui json: {e}"))?;
+        Ok((val, bin))
+    })
+}
+
+/// `remote-control windows <device>`
+pub fn windows(device: &str, filter: Option<&str>, json: bool) -> Result<()> {
+    let req = crate::agent_gui::GuiReq::Windows { filter: filter.unwrap_or("").to_string() };
+    let (val, _) = gui_call(device, &req)?;
+    if json {
+        println!("{}", serde_json::to_string(&val)?);
+        return Ok(());
+    }
+    let env = val["env"].as_str().unwrap_or("unknown");
+    println!("env: {env}");
+    if let Some(mons) = val["monitors"].as_array()
+        && !mons.is_empty()
+    {
+        for m in mons {
+            let idx = m["index"].as_u64().unwrap_or(0);
+            let w = m["width"].as_u64().unwrap_or(0);
+            let h = m["height"].as_u64().unwrap_or(0);
+            let x = m["x"].as_i64().unwrap_or(0);
+            let y = m["y"].as_i64().unwrap_or(0);
+            let tag = if m["is_virtual"].as_bool().unwrap_or(false) {
+                format!("virtual#{}", m["slot"].as_u64().unwrap_or(0))
+            } else if m["primary"].as_bool().unwrap_or(false) {
+                "primary".to_string()
+            } else {
+                "display".to_string()
+            };
+            println!("monitor[{idx}] {w}x{h} @({x},{y}) [{tag}]");
+        }
+    }
+    if let Some(wins) = val["windows"].as_array() {
+        if wins.is_empty() {
+            println!("(no visible windows)");
+        } else {
+            for w in wins {
+                let hwnd = w["hwnd"].as_u64().unwrap_or(0);
+                let mon = w["monitor"].as_u64().unwrap_or(0);
+                let x = w["x"].as_i64().unwrap_or(0);
+                let y = w["y"].as_i64().unwrap_or(0);
+                let width = w["width"].as_i64().unwrap_or(0);
+                let height = w["height"].as_i64().unwrap_or(0);
+                let min = if w["minimized"].as_bool().unwrap_or(false) { " [min]" } else { "" };
+                let app = w["app_name"].as_str().unwrap_or("");
+                let title = w["title"].as_str().unwrap_or("");
+                println!("hwnd={hwnd:<10} m={mon} ({x},{y} {width}x{height}){min} [{app}] {title}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parses `x,y,w,h` into `[i32; 4]`.
+pub fn parse_region(s: &str) -> Result<[i32; 4]> {
+    let parts: Vec<i32> = s
+        .split(',')
+        .map(|p| p.trim().parse::<i32>())
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| anyhow!("invalid --region `{s}` (expected x,y,w,h)"))?;
+    if parts.len() != 4 || parts[2] <= 0 || parts[3] <= 0 {
+        bail!("invalid --region `{s}` (expected x,y,w,h with w>0, h>0)");
+    }
+    Ok([parts[0], parts[1], parts[2], parts[3]])
+}
+
+/// `remote-control shot <device>`
+#[allow(clippy::too_many_arguments)]
+pub fn shot(
+    device: &str,
+    out_path: Option<PathBuf>,
+    hwnd: u64,
+    monitor: Option<u8>,
+    region: Option<&str>,
+    max_width: u32,
+    vdisplay: bool,
+    json: bool,
+) -> Result<()> {
+    let region = match region {
+        Some(r) => Some(parse_region(r)?),
+        None => None,
+    };
+    let req = crate::agent_gui::GuiReq::Shot { hwnd, monitor, region, max_width, vdisplay };
+    let (mut val, png_bytes) = gui_call(device, &req)?;
+    let path = match out_path {
+        Some(p) => p,
+        None => {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let safe_dev: String = device.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).take(16).collect();
+            std::env::temp_dir().join(format!("rc-shot-{safe_dev}-{ts}.png"))
+        }
+    };
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(&path, &png_bytes).map_err(|e| anyhow!("{}: {e}", path.display()))?;
+    val["path"] = serde_json::json!(path.display().to_string());
+    if json {
+        println!("{}", serde_json::to_string(&val)?);
+    } else {
+        println!(
+            "saved: {} ({}x{}, src={}x{}, origin={},{}, {})",
+            path.display(),
+            val["width"].as_u64().unwrap_or(0),
+            val["height"].as_u64().unwrap_or(0),
+            val["src_width"].as_u64().unwrap_or(0),
+            val["src_height"].as_u64().unwrap_or(0),
+            val["origin_x"].as_i64().unwrap_or(0),
+            val["origin_y"].as_i64().unwrap_or(0),
+            size_text(png_bytes.len() as u64),
+        );
+    }
+    Ok(())
+}
+
+/// `remote-control ui <device> ...`
+pub fn ui(device: &str, req: crate::agent_gui::GuiReq, json: bool) -> Result<()> {
+    let is_tree = matches!(req, crate::agent_gui::GuiReq::UiTree { .. });
+    let (val, _) = gui_call(device, &req)?;
+    if json {
+        println!("{}", serde_json::to_string(&val)?);
+    } else if is_tree {
+        print!("{}", crate::agent_gui::format_ui_tree(&val));
+    } else {
+        println!("{}", serde_json::to_string(&val)?);
+    }
+    Ok(())
+}
+
 fn size_text(b: u64) -> String {
     match b {
         b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
@@ -1783,7 +1999,28 @@ remote-control cp --exclude '*.log' --max-size 200 '<device>:D:\logs' .\logs
 
 Specify the remote side as `device:path` (relative paths start from remote user's home). Always pass `--exclude` when copying repositories or project folders to avoid transferring build artifacts.
 
-## 4. Efficiency & Safety Rules
+## 4. GUI & Screen Control (`windows`, `ui`, `shot`)
+
+When interacting with GUI apps (no CLI available) or inspecting visual errors:
+
+```
+remote-control windows <device> [--filter Chrome] [--json]
+remote-control ui tree <device> --hwnd <HWND> [--max-depth 6] [--json]
+remote-control ui invoke <device> --hwnd <HWND> --name 'Save'
+remote-control ui set-value <device> --hwnd <HWND> --auto-id 'txtPath' 'D:\out.txt'
+remote-control shot <device> [out.png] [--hwnd <HWND> | --monitor 0 | --region x,y,w,h] [--vdisplay]
+remote-control ui click <device> <x> <y> [--hwnd <HWND>] [--bg] [--double] [--vdisplay]
+remote-control ui type <device> 'hello 你好' [--hwnd <HWND>] [--enter]
+remote-control ui key <device> 'ctrl+s' [--hwnd <HWND>]
+remote-control ui scroll <device> <x> <y> -360
+remote-control ui focus <device> --hwnd <HWND> [--vdisplay]
+```
+
+- **UIA first, screenshot as fallback**: Always run `windows` -> `ui tree` first (fast, low-token, exact coordinates & zero-focus `ui invoke` / `ui set-value`). Use `shot` only when UIA lacks labels (Electron/Canvas/popups) or to visually verify results, then inspect the saved PNG with your local image reader.
+- **Virtual display isolation (`--vdisplay`)**: Pass `--vdisplay` on `shot` / `ui` when a SudoVDA virtual display exists to move and operate the target window without disturbing the remote user's physical screen.
+- **Headless / locked hosts**: `exec` and `cp` work even when locked or headless; `windows` reports `env: locked|headless` cleanly without hanging.
+
+## 5. Efficiency & Safety Rules
 
 - **Batch read-only checks**: Combine related read-only inspections (e.g., git status + branch + last log, or service status + port check) into a single `exec` call to minimize turns.
 - **Confirm destructive actions**: Ask the user before deleting data, rebooting, modifying network/proxy settings, or passing `--admin` for system changes.

@@ -6,6 +6,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
+mod agent_gui;
 mod audio;
 mod capture;
 mod cc;
@@ -166,6 +167,47 @@ enum Cmd {
         from: String,
         to: String,
     },
+    /// List monitors, desktop environment state, and visible windows on a remote device.
+    Windows {
+        /// Device name (exact or partial match) or device id.
+        device: String,
+        /// Optional substring filter on window title or app name.
+        #[arg(long)]
+        filter: Option<String>,
+        /// Print structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Capture a PNG screenshot of a remote screen, monitor, region, or window.
+    Shot {
+        /// Device name (exact or partial match) or device id.
+        device: String,
+        /// Output PNG path (default: a unique file in %TEMP%).
+        out: Option<std::path::PathBuf>,
+        /// Capture a specific window by HWND (from `windows`).
+        #[arg(long, default_value_t = 0)]
+        hwnd: u64,
+        /// Capture a specific monitor index (from `windows`).
+        #[arg(long)]
+        monitor: Option<u8>,
+        /// Capture a specific desktop rectangle `x,y,w,h`.
+        #[arg(long)]
+        region: Option<String>,
+        /// Max output width in pixels (default: 1280; 0 = original resolution).
+        #[arg(long, default_value_t = 1280)]
+        max_width: u32,
+        /// Use active SudoVDA virtual display (and move `--hwnd` there if specified).
+        #[arg(long)]
+        vdisplay: bool,
+        /// Print structured JSON metadata.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect UI Automation (UIA) control trees and perform GUI actions on a remote device.
+    Ui {
+        #[command(subcommand)]
+        action: UiCmd,
+    },
     /// Change settings as the Settings page does, e.g. `set relay rcr1… public off`.
     #[command(after_help = cli::SET_HELP)]
     Set(cli::SetArgs),
@@ -253,6 +295,117 @@ enum Cmd {
     PreviewCtlbar {
         #[arg(long, default_value = "台式机")]
         name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum UiCmd {
+    /// Dump the UI Automation control tree for a remote window.
+    Tree {
+        device: String,
+        #[arg(long)]
+        hwnd: u64,
+        #[arg(long, default_value_t = 6)]
+        max_depth: usize,
+        #[arg(long, default_value_t = 120)]
+        max_nodes: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Invoke/toggle/select a UIA control (zero-focus preferred; falls back to center click).
+    Invoke {
+        device: String,
+        #[arg(long)]
+        hwnd: u64,
+        #[arg(long, default_value = "")]
+        name: String,
+        #[arg(long, default_value = "")]
+        auto_id: String,
+        #[arg(long, default_value = "")]
+        control_type: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set text on a UIA Edit/ComboBox control via ValuePattern (zero-focus).
+    SetValue {
+        device: String,
+        #[arg(long)]
+        hwnd: u64,
+        #[arg(long, default_value = "")]
+        name: String,
+        #[arg(long, default_value = "")]
+        auto_id: String,
+        value: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Click at (x, y) on the remote screen (or window-relative when `--hwnd` is passed).
+    Click {
+        device: String,
+        x: i32,
+        y: i32,
+        /// Mouse button: left (default), right, or middle.
+        #[arg(long, default_value = "left")]
+        button: String,
+        #[arg(long)]
+        double: bool,
+        #[arg(long, default_value_t = 0)]
+        hwnd: u64,
+        /// Send background zero-focus WM_LBUTTONDOWN/UP (requires `--hwnd`).
+        #[arg(long)]
+        bg: bool,
+        /// Isolate target `--hwnd` onto SudoVDA virtual display first.
+        #[arg(long)]
+        vdisplay: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Type Unicode text into the focused window (or `--hwnd`).
+    Type {
+        device: String,
+        text: String,
+        #[arg(long, default_value_t = 0)]
+        hwnd: u64,
+        /// Press Enter after typing.
+        #[arg(long)]
+        enter: bool,
+        #[arg(long)]
+        vdisplay: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Send a key combination (e.g. `ctrl+s`, `alt+f4`, `enter`).
+    Key {
+        device: String,
+        combo: String,
+        #[arg(long, default_value_t = 0)]
+        hwnd: u64,
+        #[arg(long)]
+        vdisplay: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Scroll mouse wheel at (x, y) by `delta` (negative = scroll down).
+    Scroll {
+        device: String,
+        x: i32,
+        y: i32,
+        #[arg(allow_hyphen_values = true)]
+        delta: i16,
+        #[arg(long)]
+        horizontal: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Bring a window to the foreground (and optionally move to SudoVDA virtual display).
+    Focus {
+        device: String,
+        #[arg(long)]
+        hwnd: u64,
+        #[arg(long)]
+        vdisplay: bool,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -397,6 +550,42 @@ fn main() -> Result<()> {
                 admin,
             },
         ),
+        Cmd::Windows { device, filter, json } => term::windows(&device, filter.as_deref(), json),
+        Cmd::Shot { device, out, hwnd, monitor, region, max_width, vdisplay, json } => {
+            term::shot(&device, out, hwnd, monitor, region.as_deref(), max_width, vdisplay, json)
+        }
+        Cmd::Ui { action } => match action {
+            UiCmd::Tree { device, hwnd, max_depth, max_nodes, json } => {
+                term::ui(&device, agent_gui::GuiReq::UiTree { hwnd, max_depth, max_nodes }, json)
+            }
+            UiCmd::Invoke { device, hwnd, name, auto_id, control_type, json } => {
+                term::ui(&device, agent_gui::GuiReq::UiInvoke { hwnd, name, auto_id, control_type }, json)
+            }
+            UiCmd::SetValue { device, hwnd, name, auto_id, value, json } => {
+                term::ui(&device, agent_gui::GuiReq::UiSetValue { hwnd, name, auto_id, value }, json)
+            }
+            UiCmd::Click { device, x, y, button, double, hwnd, bg, vdisplay, json } => {
+                let btn = match button.to_ascii_lowercase().as_str() {
+                    "left" | "l" => 0,
+                    "right" | "r" => 1,
+                    "middle" | "m" => 2,
+                    other => anyhow::bail!("unknown button `{other}` (expected left, right, or middle)"),
+                };
+                term::ui(&device, agent_gui::GuiReq::UiClick { x, y, button: btn, double, hwnd, bg, vdisplay }, json)
+            }
+            UiCmd::Type { device, text, hwnd, enter, vdisplay, json } => {
+                term::ui(&device, agent_gui::GuiReq::UiType { text, hwnd, enter, vdisplay }, json)
+            }
+            UiCmd::Key { device, combo, hwnd, vdisplay, json } => {
+                term::ui(&device, agent_gui::GuiReq::UiKey { combo, hwnd, vdisplay }, json)
+            }
+            UiCmd::Scroll { device, x, y, delta, horizontal, json } => {
+                term::ui(&device, agent_gui::GuiReq::UiScroll { x, y, delta, horizontal }, json)
+            }
+            UiCmd::Focus { device, hwnd, vdisplay, json } => {
+                term::ui(&device, agent_gui::GuiReq::UiFocus { hwnd, vdisplay }, json)
+            }
+        },
         Cmd::Set(a) => cli::set(a),
         Cmd::Ctl(a) => cli::ctl(a),
         Cmd::EncTest(a) => enctest::run(a),
