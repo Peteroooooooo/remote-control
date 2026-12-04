@@ -299,13 +299,11 @@ fn main() -> Result<()> {
     tracing_subscriber::fmt().with_max_level(level).init();
     stats::now_us();
     setup_process();
-    if std::env::args_os().nth(1).and_then(|s| s.into_string().ok()).as_deref() != Some("apply-update") {
-        update::cleanup_stale_files();
-    }
     let parsed = Cli::parse();
     let cmd = parsed.cmd.unwrap_or(Cmd::Lobby(Default::default()));
     match cmd {
         Cmd::Lobby(a) => {
+            update::schedule_stale_cleanup();
             deploy::maybe_apply_adjacent_deploy_toml();
             lobby::run(a)
         }
@@ -315,6 +313,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Host(a) => {
+            update::schedule_stale_cleanup();
             trace::init("host");
             goaway::install(false);
             let r = runtime()?.block_on(node::run_headless(a.node_options(false)));
@@ -350,7 +349,10 @@ fn main() -> Result<()> {
         Cmd::Doctor(a) => doctor::run_cli(a),
         Cmd::FixNet(a) => doctor::run_fix_net(a),
         Cmd::ApplyUpdate(a) => update::apply_update(a),
-        Cmd::Service { key } => service::run(key),
+        Cmd::Service { key } => {
+            update::schedule_stale_cleanup();
+            service::run(key)
+        }
         Cmd::Helper(mut a) => {
             service::set_key(a.key.clone());
             service::redirect_output("helper")?;
