@@ -7,7 +7,7 @@
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-64748b?style=flat-square" alt="License" /></a>
   </p>
   <p><strong>Single-exe, P2P-first Windows remote desktop, terminal &amp; AI Agent control tool</strong></p>
-  <p>Rust &amp; iroh · No accounts · 144 fps / 4:4:4 · Virtual &amp; Privacy Display · Self-hosted relay only</p>
+  <p>Rust &amp; iroh · No accounts · 144 fps / 4:4:4 · Virtual &amp; Privacy Display · Self-hosted relay supported</p>
   <p>
     <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><strong>Download (GitHub)</strong></a> ·
     <a href="https://cnb.cool/peteroooooooo/remote-control/-/releases"><strong>CNB Mirror</strong></a>
@@ -29,13 +29,13 @@
 
 ## Key Highlights
 
-- **Native AI Agent & CLI**: One-click Skill install lets Claude Code / Codex run commands and copy files across Windows PCs (even when locked or headless), plus inspect windows, capture screenshots, and drive desktop apps directly via `windows`, `shot`, and `ui` — with pooled connection reuse for fast calls, normal-user permissions by default, and opt-in elevation.
-- **High-FPS Desktop & Virtual Displays**: GPU hardware codec, up to 144 fps, HEVC 4:4:4 crisp text (Windows), and lossless 24-bit PCM audio; built-in SudoVDA virtual display driver (one-click install when needed), cross-display window pulling, clipboard file/folder sync, and lock-screen / UAC control.
-- **Privacy Screen**: One click blanks the host's physical monitors and locks out local mouse and keyboard input so nobody nearby can see or touch your session (available to **My Devices** only, with optional per-PC auto-enable on connect). If the connection drops for more than 12 seconds, Windows locks itself before turning the screens back on; crashes or reboots also recover displays automatically, and desktop icons stay where you left them.
-- **Android PC Hub (~7.2 MB)**: Liquid Glass hub + macOS-style Dock + display switcher; supports **Trackpad & Direct-Touch modes**, two-finger scroll, stylus input, and 3-minute background keep-alive. See [Android Guide](docs/guides/android.en.md).
-- **Native Glass UI, Portable Single Exe**: Native Windows 11 Acrylic / Mica Light, Dark, and custom ambient themes + QR share card; ~23 MB single `.exe`, zero accounts, no update nags.
-- **Weak-Network Resilience & Multi-Relay Failover**: Built on QUIC with floored BBRv3 congestion control plus FEC and fast retransmission for steadier streams over mobile hotspots and cross-border links; self-hosted `rc-relay` adds a UDP fast path and fast multi-relay failover.
-- **End-to-End Encrypted + Built-in Doctor**: QUIC TLS with local Ed25519 keys everywhere; built-in **Network Diagnostics** (`remote-control doctor`) inspects IPv6, NAT, firewall, and relays in one click.
+- **Let AI control your other PC**: Install the built-in skill once and assistants like Claude Code or Codex can run commands, move files, view the screen, and click through apps on another Windows PC—even when it's locked or has no monitor attached.
+- **Crisp, smooth remote desktop**: Up to 144 fps with razor-sharp text and clear audio; create virtual screens in one click for headless PCs, pull windows across monitors, copy-paste files and folders directly, and control lock screens seamlessly.
+- **Privacy Screen**: Blank the remote monitor and lock out its local mouse and keyboard with one click so nobody nearby can watch or interfere. You can turn it on automatically on connect; if the connection drops, Windows locks itself for safety and restores screens and desktop icons cleanly.
+- **Comfortable control from your phone**: A lightweight Android app (~7.2 MB) lets you preview and switch displays and windows from a hub view, with both laptop-style trackpad and direct-touch controls. See the [Android Guide](docs/guides/android.en.md).
+- **Single portable file, zero accounts**: One ~23 MB `.exe`—no sign-ups, no background nags, native light/dark/custom glass themes, and QR code sharing for quick connections.
+- **Steady on shaky networks, with optional self-hosted relays**: Connects directly between devices first and stays responsive on mobile hotspots or unstable networks; when direct connections are blocked, you can run your own relay servers with automatic best-route switching.
+- **Private & easy to troubleshoot**: End-to-end encrypted without third-party video servers, plus a built-in one-click Network Diagnostics tool to pinpoint connection issues fast.
 
 ---
 
