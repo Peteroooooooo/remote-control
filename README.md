@@ -112,7 +112,7 @@
 
 ### 4. AI Agent 与 CLI
 
-主控端打开 **「设置 → AI 集成 → 配置 AI Skills → 安装」**，Claude Code / Codex 就能直接跨设备写代码、排查故障或操作桌面软件（「我的设备」免确认，锁屏或无显示器也能后台跑命令）。为避免误操作，即使装了后台服务也默认按普通用户权限执行，需要管理员权限时可在被控端开启 `remote-control set ai-admin on` 并配合 `--admin` 使用；所有调用都会自动记录到本地审计日志。
+主控端打开 **「设置 → AI 集成 → 配置 AI Skills → 安装」**，Claude Code / Codex 就能直接跨设备写代码、排查故障或操作桌面软件（「我的设备」免确认，锁屏或无显示器也能后台跑命令）。为避免误操作，即使装了后台服务也默认按普通用户权限执行，仅在命令显式加 `--admin` 时提权（可在被控端用 `remote-control set ai-admin off` 彻底禁用提权）；所有调用都会自动记录到本地审计日志。
 
 程序默认不加入 PATH，命令行需写 exe 完整路径（PowerShell 带空格写成 `& "D:\路径\remote-control.exe" devices`）：
 
@@ -196,7 +196,7 @@ remote-control install-service                           # 安装后台服务（
 | `boot` / `lock` / `awake` | `on` / `off`                                | 开机自启 / 锁屏控制 / 接通电源不睡眠（需后台服务）                         |
 | `host-only`                   | `on` / `off`                                | 只被控（仅命令行可开关，隐藏主控入口）                                     |
 | `fleet`                       | `on` / `off`                                | 显示 / 隐藏设置页「远程运维与批量部署」及右键「远程配置」                  |
-| `ai-admin`                    | `on` / `off`                                | 允许 AI / CLI 使用 `--admin` 提权执行（默认关闭，需后台服务）            |
+| `ai-admin`                    | `on` / `off`                                | 允许 AI / CLI 使用 `--admin` 提权执行（默认开启，需后台服务）            |
 
 > 在主控电脑或手机的 **「设置 → 本机 → 设备 ID」** 点击复制（或在主控电脑运行 `remote-control id`），即可获取 64 位设备 ID；也可直接粘贴主控端生成的 `rc1…` 连接码。
 

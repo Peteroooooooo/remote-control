@@ -101,6 +101,7 @@ boot_online = true        # 开机自动上线
 lock_control = true       # 锁屏控制
 stay_awake = true         # 插电防休眠
 host_only = true          # 仅被控模式
+ai_admin = true           # 允许 AI / CLI 使用 --admin 提权（默认开启，设为 false 可禁用）
 
 # 部署动作
 install_service = true    # 安装 Windows 后台服务
@@ -128,12 +129,15 @@ remote-control.exe uninstall-service
 remote-control.exe service-status
 
 # 修改本机设置
-remote-control.exe set relay rcr1... public off host-only on fleet on
+remote-control.exe set relay rcr1... public off host-only on fleet on ai-admin off
 
-# 远程设备管理 / 终端 / 传文件
-remote-control.exe devices
+# 远程设备管理 / 命令 / 传文件 / 界面操控
+remote-control.exe devices --json
 remote-control.exe exec <设备名或ID> "hostname"
-remote-control.exe cp .\file.zip <设备名或ID>:C:\Temp\file.zip
+remote-control.exe cp .\file.zip <设备名或ID>:C:\Temp\file.zip --exclude target
+remote-control.exe windows <设备名或ID> --filter 记事本 --wait 5
+remote-control.exe shot <设备名或ID>
+remote-control.exe ui tree <设备名或ID> --hwnd <HWND>
 
 # 远程管理接口（适合脚本批量调用）
 remote-control.exe ctl admin-get-config <目标设备ID>

@@ -47,6 +47,7 @@ pub struct DeployConfig {
     pub lock_control: Option<bool>,
     pub stay_awake: Option<bool>,
     pub host_only: Option<bool>,
+    pub ai_admin: Option<bool>,
     pub install_service: bool,
     pub open_lobby: bool,
 }
@@ -64,6 +65,7 @@ impl Default for DeployConfig {
             lock_control: Some(true),
             stay_awake: Some(true),
             host_only: None,
+            ai_admin: None,
             install_service: true,
             open_lobby: false,
         }
@@ -215,6 +217,7 @@ pub fn parse_deploy_toml(text: &str) -> Result<DeployConfig> {
             "lock_control" => cfg.lock_control = Some(parse_bool(&val, key)?),
             "stay_awake" => cfg.stay_awake = Some(parse_bool(&val, key)?),
             "host_only" => cfg.host_only = Some(parse_bool(&val, key)?),
+            "ai_admin" => cfg.ai_admin = Some(parse_bool(&val, key)?),
             "install_service" => cfg.install_service = parse_bool(&val, key)?,
             "open_lobby" => cfg.open_lobby = parse_bool(&val, key)?,
             _ => {}
@@ -262,6 +265,9 @@ pub fn render_deploy_toml(cfg: &DeployConfig) -> String {
     }
     if let Some(v) = cfg.host_only {
         out.push_str(&format!("host_only = {v}\n"));
+    }
+    if let Some(v) = cfg.ai_admin {
+        out.push_str(&format!("ai_admin = {v}\n"));
     }
     out.push_str(&format!("install_service = {}\n", cfg.install_service));
     out.push_str(&format!("open_lobby = {}\n", cfg.open_lobby));
@@ -352,6 +358,9 @@ pub fn apply_config(cfg: &DeployConfig, key_path: &Path) -> Result<ApplySummary>
     }
     if let Some(v) = cfg.host_only {
         settings.host_only = v;
+    }
+    if let Some(v) = cfg.ai_admin {
+        settings.ai_admin = v;
     }
     settings.save(&settings_path)?;
 

@@ -112,7 +112,7 @@ Enable in **Settings → Background Service → Install** (admin): adds boot aut
 
 ### 4. AI Agent & CLI
 
-Install via **Settings → AI Integration → AI Skills → Install** on the controller PC so Claude Code / Codex can write code, troubleshoot, or drive desktop apps across your Windows PCs (**My Devices** run without prompts, and commands still work while locked or headless). For safety, even with the background service installed, commands run as a standard user by default — opt in to admin elevation on the host with `remote-control set ai-admin on` and pass `--admin`. Every call is logged locally for auditing.
+Install via **Settings → AI Integration → AI Skills → Install** on the controller PC so Claude Code / Codex can write code, troubleshoot, or drive desktop apps across your Windows PCs (**My Devices** run without prompts, and commands still work while locked or headless). For safety, even with the background service installed, commands run as a standard user by default and only elevate when `--admin` is passed (disable elevation on a host with `remote-control set ai-admin off`). Every call is logged locally for auditing.
 
 The exe is not added to PATH; pass its full path on the CLI (in PowerShell: `& "D:\path\remote-control.exe" devices`):
 
@@ -196,7 +196,7 @@ remote-control install-service                           # Install background se
 | `boot` / `lock` / `awake` | `on` / `off` | Auto-start / Lock-screen / Keep awake (service) |
 | `host-only` | `on` / `off` | Host Only (CLI-only, hides controller UI) |
 | `fleet` | `on` / `off` | Show / hide Fleet & remote-config UI in Settings |
-| `ai-admin` | `on` / `off` | Allow AI / CLI `--admin` elevation (off by default, requires service) |
+| `ai-admin` | `on` / `off` | Allow AI / CLI `--admin` elevation (on by default, requires service) |
 
 > Copy your controller's 64-char Device ID under **Settings → This Device → Device ID** (PC or Android), run `remote-control id` on the controller PC, or pass its `rc1…` connection code.
 
