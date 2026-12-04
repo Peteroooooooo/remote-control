@@ -2,11 +2,17 @@ import Combine
 import SwiftUI
 import UIKit
 
+/// Only the numeric label observes pinch updates, not the session overlay and video view.
+@MainActor
+final class ZoomBadgeState: ObservableObject {
+    @Published var scale: CGFloat = 1
+}
+
 /// Lets SwiftUI controls reach the UIKit screen view (zoom reset, wheels, keyboard focus).
 @MainActor
 final class ScreenController: ObservableObject {
     @Published var zoomed = false
-    @Published var zoomScale: CGFloat = 1
+    let zoomBadge = ZoomBadgeState()
     weak var view: RemoteScreenView?
 
     func resetZoom() { view?.resetZoom() }
@@ -310,8 +316,8 @@ final class RemoteScreenView: UIView {
         let z = zoom > 1.02
         if controller?.zoomed != z { controller?.zoomed = z }
         let badgeScale = (zoom * 10).rounded() / 10
-        if let ctrl = controller, ctrl.zoomScale != badgeScale {
-            ctrl.zoomScale = badgeScale
+        if let badge = controller?.zoomBadge, badge.scale != badgeScale {
+            badge.scale = badgeScale
         }
     }
 

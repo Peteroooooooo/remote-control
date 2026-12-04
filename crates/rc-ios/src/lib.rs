@@ -689,6 +689,15 @@ pub extern "C" fn rc_focus_window_for_preview(session_token: u64, hwnd: u64) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn rc_finish_live_preview_focus(session_token: u64) {
+    ffi(|| (), || {
+        if let Some(eng) = get_engine() {
+            eng.finish_live_preview_focus(session_token);
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn rc_focus_window(hwnd: u64) {
     ffi(|| (), || {
         if let Some(eng) = get_engine() {

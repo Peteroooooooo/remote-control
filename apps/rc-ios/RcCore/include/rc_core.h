@@ -114,6 +114,8 @@ void rc_set_audio_options(bool lossless, int32_t channels);
 void rc_focus_window(uint64_t hwnd);
 /// One-shot raise on the matching session; its monitor reports do not update the saved display.
 void rc_focus_window_for_preview(uint64_t session_token, uint64_t hwnd);
+/// Resume normal preference tracking after a same-capture raise has been confirmed.
+void rc_finish_live_preview_focus(uint64_t session_token);
 void rc_create_virtual_display(const char *id_hex, bool follow_controller, int32_t width, int32_t height,
                                int32_t hz, bool mark_has_auto, bool is_auto_kind);
 void rc_close_virtual_display(const char *id);

@@ -204,6 +204,10 @@ final class RcBridge {
         rc_focus_window_for_preview(sessionToken, hwnd)
     }
 
+    func finishLivePreviewFocus(sessionToken: UInt64) {
+        rc_finish_live_preview_focus(sessionToken)
+    }
+
     func createVirtualDisplay(id: String, followController: Bool, width: Int, height: Int,
                               hz: Int, markHasAuto: Bool, isAutoKind: Bool) {
         rc_create_virtual_display(id, followController, Int32(clamping: width), Int32(clamping: height),

@@ -26,18 +26,36 @@ final class SessionIsolationRegressionTests: XCTestCase {
         XCTAssertFalse(gate.awaitsFreshPicture)
     }
 
-    func testFocusReportCanOnlyStartFreshConnection() throws {
+    func testCrossDisplayFocusRequiresFreshConnection() throws {
         var gate = MonitorSwitchGate()
         let target = try monitor("screen-B", index: 1)
         gate.requestFocus(target)
-        XCTAssertFalse(gate.canReconnectAfterFocus(try monitor("screen-A", index: 1)))
-        XCTAssertTrue(gate.canReconnectAfterFocus(target))
+        XCTAssertEqual(gate.focusReport(try monitor("screen-A", index: 1), captureChanged: false), .wait)
+        XCTAssertEqual(gate.focusReport(target, captureChanged: true), .reconnect)
         XCTAssertFalse(gate.confirmFreshDisplay(target))
         XCTAssertFalse(gate.awaitsFreshPicture)
         gate.requestFreshConnection(target)
-        XCTAssertFalse(gate.canReconnectAfterFocus(target))
+        XCTAssertEqual(gate.focusReport(target, captureChanged: false), .wait)
         XCTAssertTrue(gate.confirmFreshDisplay(target))
         XCTAssertTrue(gate.awaitsFreshPicture)
+    }
+
+    func testLiveFocusKeepsOnlyAnUnchangedCapture() throws {
+        var gate = MonitorSwitchGate()
+        let a = try monitor("A", index: 0)
+        let b = try monitor("B", index: 0) // An index alone does not identify a display.
+        gate.requestFocus(a, liveDisplay: a)
+        XCTAssertTrue(gate.isPending)
+        XCTAssertEqual(gate.focusReport(a, captureChanged: false), .keepStream)
+        gate.reset()
+        XCTAssertFalse(gate.keepsLivePreview)
+        gate.requestFocus(a, liveDisplay: a)
+        XCTAssertEqual(gate.focusReport(a, captureChanged: true), .reconnect)
+        gate.requestFocus(a, liveDisplay: a)
+        XCTAssertEqual(gate.focusReport(b, captureChanged: false), .wait)
+        XCTAssertEqual(gate.focusReport(a, captureChanged: false), .reconnect)
+        gate.requestFocus(b, liveDisplay: a)
+        XCTAssertEqual(gate.focusReport(b, captureChanged: false), .reconnect)
     }
 
     func testMuteCommandIsZeroAndLateSnapshotDoesNotUnmute() {

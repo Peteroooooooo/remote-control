@@ -360,6 +360,10 @@ impl ActiveSession {
         let _ = self.ctrl_tx.send(Msg::FocusWindow { hwnd });
     }
 
+    pub(crate) fn finish_live_preview_focus(&self) {
+        self.suppress_display_save.store(false, Ordering::Release);
+    }
+
     pub(crate) fn can_commit_display(&self) -> bool {
         !self.suppress_display_save.load(Ordering::Acquire)
     }

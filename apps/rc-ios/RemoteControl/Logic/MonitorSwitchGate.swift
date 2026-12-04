@@ -20,17 +20,27 @@ struct MonitorSwitchGate {
     private(set) var step: Step?
     var isPending: Bool { step != nil }
 
-    mutating func requestFocus(_ monitor: MonitorInfo) {
+    private(set) var keepsLivePreview = false
+
+    mutating func requestFocus(_ monitor: MonitorInfo, liveDisplay: MonitorInfo? = nil) {
+        keepsLivePreview = liveDisplay.map { Target(monitor).matches($0) } ?? false
         target = Target(monitor)
         step = .waitingForFocus
     }
 
-    func canReconnectAfterFocus(_ monitor: MonitorInfo?) -> Bool {
-        step == .waitingForFocus && matches(monitor)
+    enum FocusResult { case wait, keepStream, reconnect }
+
+    mutating func focusReport(_ monitor: MonitorInfo?, captureChanged: Bool) -> FocusResult {
+        guard step == .waitingForFocus else { return .wait }
+        // Once capture changed, later reports cannot make queued datagrams safe again.
+        if captureChanged || !matches(monitor) { keepsLivePreview = false }
+        guard matches(monitor) else { return .wait }
+        return keepsLivePreview ? .keepStream : .reconnect
     }
 
     mutating func requestFreshConnection(_ monitor: MonitorInfo) {
         target = Target(monitor)
+        keepsLivePreview = false
         step = .waitingForDisplay
     }
 
@@ -49,6 +59,7 @@ struct MonitorSwitchGate {
 
     mutating func reset() {
         target = nil
+        keepsLivePreview = false
         step = nil
     }
 }

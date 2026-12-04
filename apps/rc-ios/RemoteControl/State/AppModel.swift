@@ -344,6 +344,9 @@ final class AppModel: ObservableObject {
         volumeCommands.flushAll()
         io.async { self.bridge.onBackground() }
         guard live else { return }
+        if monitorSwitch.keepsLivePreview {
+            recoverPreviewAfterFocusFailure("Window selection interrupted. Select the window again after returning.")
+        }
         backgroundSince = Date()
         if monitorSwitch.awaitsFreshPicture {
             monitorSwitchTimeout?.cancel()
@@ -734,7 +737,7 @@ final class AppModel: ObservableObject {
         guard layer == .hub, phase == .connected else { return }
         let alreadyPreviewing = activeWindow?.hwnd == window.hwnd
         guard !monitorSwitch.isPending else { return }
-        if alreadyPreviewing, hasFirstFrame, window.monitor == currentMonitor {
+        if alreadyPreviewing, !previewNeedsFreshCapture, hasFirstFrame, hintCode == 0, window.monitor == currentMonitor {
             layer = .fullscreen
             io.async { self.bridge.setWatchWindows(WindowWatchMode.list.rawValue) }
             syncHostQuality()
@@ -744,15 +747,19 @@ final class AppModel: ObservableObject {
             showToast("The host did not provide a display ID for this window.")
             return
         }
-        // Raise the window on the old connection. Its Monitors report only tells us
-        // where to start the new connection; it never authorizes input on the old one.
+        // Raising a window on the live display does not change what the host captures.
+        // Keep that picture playing, but block fullscreen until the host reports the target.
         activeWindow = window
         releaseAllInput()
         onPictureChange()
-        monitorSwitch.requestFocus(target)
-        hasFirstFrame = false
-        hostCursor.update(nil)
-        bridge.video.reset(sessionToken: 0)
+        let liveDisplay = hasFirstFrame && hintCode == 0 && !previewNeedsFreshCapture
+            ? monitors.first(where: { $0.index == currentMonitor }) : nil
+        monitorSwitch.requestFocus(target, liveDisplay: liveDisplay)
+        if !monitorSwitch.keepsLivePreview {
+            hasFirstFrame = false
+            hostCursor.update(nil)
+            bridge.video.reset(sessionToken: 0)
+        }
         armMonitorSwitchTimeout(seconds: 5)
         let token = sessionGeneration
         io.async { self.bridge.focusWindowForPreview(window.hwnd, sessionToken: token) }
@@ -806,6 +813,7 @@ final class AppModel: ObservableObject {
         // The old host does not acknowledge a failed raise. The hub can recover
         // its read-only preview, but fullscreen must start on a fresh capture.
         previewNeedsFreshCapture = true
+        hasFirstFrame = false
         bridge.video.reset(sessionToken: sessionGeneration, replaceRenderer: true)
         bridge.video.noteStreamInfo()
         showToast(message)
@@ -1303,8 +1311,20 @@ final class AppModel: ObservableObject {
 
         switch monitorSwitch.step {
         case .waitingForFocus:
-            guard let selected, monitorSwitch.canReconnectAfterFocus(selected) else { return }
-            reconnectForDisplay(selected, window: activeWindow)
+            let wasLive = monitorSwitch.keepsLivePreview
+            switch monitorSwitch.focusReport(selected, captureChanged: captureChanged || !hasFirstFrame || hintCode != 0) {
+            case .keepStream:
+                let token = sessionGeneration
+                io.async { self.bridge.finishLivePreviewFocus(sessionToken: token) }
+                resetMonitorSwitch()
+            case .reconnect:
+                if let selected { reconnectForDisplay(selected, window: activeWindow) }
+            case .wait:
+                if wasLive && !monitorSwitch.keepsLivePreview {
+                    hasFirstFrame = false
+                    bridge.video.reset(sessionToken: 0)
+                }
+            }
         case .waitingForDisplay, .waitingForPicture:
             guard monitorSwitch.matches(selected) else {
                 failMonitorSwitch("The host did not select the requested display.")

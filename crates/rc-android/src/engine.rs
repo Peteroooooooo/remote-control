@@ -1715,6 +1715,12 @@ impl Engine {
         }
     }
 
+    pub fn finish_live_preview_focus(&self, token: u64) {
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref().filter(|s| s.token == token) {
+            s.finish_live_preview_focus();
+        }
+    }
+
     pub fn focus_window(&self, hwnd: u64) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
             s.send(Msg::FocusWindow { hwnd });
