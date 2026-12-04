@@ -1897,14 +1897,38 @@ fn decode_batch_start(batch: &[Delivered]) -> usize {
 }
 
 const MAX_DECODER_INIT_FAILS: u32 = 10;
+const MAX_HW_DECODE_FAILS: u32 = 5;
 
 #[derive(Default)]
 struct DecodeState {
     prefer_software: bool,
     use_warp: bool,
     hw_device_losses: u32,
+    hw_decode_fails: u32,
     init_fails: u32,
     needs_rebuild: bool,
+}
+
+impl DecodeState {
+    fn note_decode_ok(&mut self) {
+        self.init_fails = 0;
+        self.hw_decode_fails = 0;
+    }
+
+    /// Records a runtime `decode()` error while running on the hardware decoder.
+    /// Returns `true` on the transition that enables `prefer_software`.
+    fn note_decode_err(&mut self) -> bool {
+        if self.prefer_software {
+            return false;
+        }
+        self.hw_decode_fails += 1;
+        if self.hw_decode_fails >= MAX_HW_DECODE_FAILS {
+            self.prefer_software = true;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1994,7 +2018,7 @@ fn decode_batch(
         let r = dec.as_mut().expect("created above").0.decode(&f.data);
         match r {
             Ok(Some(pic)) => {
-                state.init_fails = 0;
+                state.note_decode_ok();
                 crate::trace::mark(f.frame, "decoded", None);
                 let mut rs = sh.render.lock().unwrap();
                 rs.decoded += 1;
@@ -2012,6 +2036,12 @@ fn decode_batch(
                 if gpu.device_removed_reason().is_some() {
                     state.needs_rebuild = true;
                     break;
+                }
+                if state.note_decode_err() {
+                    log!(
+                        "hardware decoder failed {} consecutive times; switching to software decoder",
+                        state.hw_decode_fails
+                    );
                 }
                 maybe_request_key(sh, last_key_req, Instant::now());
             }
@@ -2905,6 +2935,26 @@ mod tests {
         assert_eq!(ms, [500, 1000, 2000, 2000, 2000, 2000]);
         assert_eq!(rejoin_backoff(u32::MAX), Duration::from_secs(2));
         assert!(REJOIN_FOR >= Duration::from_secs(30) && REJOIN_FOR <= Duration::from_secs(60));
+    }
+
+    #[test]
+    fn consecutive_hw_decode_errors_fall_back_to_software() {
+        let mut st = DecodeState::default();
+        for _ in 0..(MAX_HW_DECODE_FAILS - 1) {
+            assert!(!st.note_decode_err());
+            assert!(!st.prefer_software);
+        }
+        // A successful frame resets the consecutive failure counter.
+        st.note_decode_ok();
+        assert_eq!(st.hw_decode_fails, 0);
+
+        for _ in 0..(MAX_HW_DECODE_FAILS - 1) {
+            assert!(!st.note_decode_err());
+        }
+        assert!(st.note_decode_err());
+        assert!(st.prefer_software);
+        // Already on software: subsequent errors do not re-trigger the transition.
+        assert!(!st.note_decode_err());
     }
 }
 
