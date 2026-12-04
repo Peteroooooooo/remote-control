@@ -9,11 +9,12 @@
 
 use std::{
     ffi::OsString,
-    fs::OpenOptions,
+    fs::{File, OpenOptions},
+    io::Write,
     os::windows::io::AsRawHandle,
     path::{Path, PathBuf},
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU8, Ordering},
     },
     time::{Duration, Instant},
@@ -109,9 +110,32 @@ pub fn redirect_output(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Sends stdout and stderr to the end of `path`.
+static LOG_FILE: Mutex<Option<File>> = Mutex::new(None);
+
+/// Writes `line` directly to the active log file (flushing immediately) when
+/// [`redirect_to`] has been called, avoiding reliance on `SetStdHandle` alone
+/// for GUI (`windows_subsystem = "windows"`) processes. Returns `true` if written.
+pub fn write_log_line(line: &str) -> bool {
+    let Ok(mut guard) = LOG_FILE.lock() else {
+        return false;
+    };
+    let Some(f) = guard.as_mut() else {
+        return false;
+    };
+    let _ = writeln!(f, "{line}");
+    let _ = f.flush();
+    true
+}
+
+/// Sends stdout and stderr to the end of `path`, and registers an explicit
+/// file sink for `log!(...)` so output is flushed reliably even in GUI processes.
 pub fn redirect_to(path: &std::path::Path) -> Result<()> {
     let f = OpenOptions::new().create(true).append(true).open(path)?;
+    if let Ok(cloned) = f.try_clone()
+        && let Ok(mut guard) = LOG_FILE.lock()
+    {
+        *guard = Some(cloned);
+    }
     unsafe {
         let h = HANDLE(f.as_raw_handle());
         SetStdHandle(STD_OUTPUT_HANDLE, h)?;

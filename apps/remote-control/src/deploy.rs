@@ -427,9 +427,18 @@ pub fn run_cli(args: DeployArgs) -> Result<()> {
     Ok(())
 }
 
+/// Outcome of applying an adjacent `deploy.toml` during lobby startup.
+#[derive(Clone, Debug, Default)]
+pub struct AdjacentDeployOutcome {
+    /// `deploy.toml` requested `install_service = true`, but the lobby was
+    /// launched without administrator privileges so it should trigger a UAC
+    /// `install-service` flow once the lobby backend is ready.
+    pub need_elevated_service: bool,
+}
+
 /// Checks for an adjacent `deploy.toml` next to `remote-control.exe` on startup.
 /// If present, applies it once and renames it to `deploy.toml.applied`.
-pub fn maybe_apply_adjacent_deploy_toml() -> Option<String> {
+pub fn maybe_apply_adjacent_deploy_toml() -> Option<AdjacentDeployOutcome> {
     let exe = crate::install::live_exe().ok()?;
     let cfg_path = exe.with_file_name("deploy.toml");
     if !cfg_path.exists() {
@@ -446,7 +455,7 @@ pub fn maybe_apply_adjacent_deploy_toml() -> Option<String> {
         Ok(c) => c,
         Err(e) => {
             log!("deploy.toml parse failed: {e:#}");
-            return Some(format!("deploy.toml parse failed: {e:#}"));
+            return None;
         }
     };
     let key_path = net::default_key_path();
@@ -458,15 +467,22 @@ pub fn maybe_apply_adjacent_deploy_toml() -> Option<String> {
                 log!("rename deploy.toml -> deploy.toml.applied failed: {e:#}");
             }
             let svc_state = crate::install::service_running();
+            let is_admin = unsafe { windows::Win32::UI::Shell::IsUserAnAdmin() }.as_bool();
+            let mut need_elevated_service = false;
             if cfg.install_service {
-                if let Err(e) = crate::install::install(&summary.allowed_ids, Some(&key_path), None) {
-                    log!("deploy.toml auto install_service skipped (non-admin or error): {e:#}");
-                    if svc_state == Some(true) && crate::install::can_control_service() {
-                        let _ = crate::install::stop_service_now();
-                        if let Err(re) = crate::install::start_service() {
-                            log!("deploy.toml service restart failed: {re:#}");
+                if is_admin {
+                    if let Err(e) = crate::install::install(&summary.allowed_ids, Some(&key_path), None) {
+                        log!("deploy.toml auto install_service failed: {e:#}");
+                        if svc_state == Some(true) && crate::install::can_control_service() {
+                            let _ = crate::install::stop_service_now();
+                            if let Err(re) = crate::install::start_service() {
+                                log!("deploy.toml service restart failed: {re:#}");
+                            }
                         }
                     }
+                } else {
+                    log!("deploy.toml requests install_service without admin privileges; scheduling UAC install in lobby");
+                    need_elevated_service = true;
                 }
             } else if svc_state == Some(true) && crate::install::can_control_service() {
                 let _ = crate::install::stop_service_now();
@@ -474,17 +490,16 @@ pub fn maybe_apply_adjacent_deploy_toml() -> Option<String> {
                     log!("deploy.toml service reload restart failed: {re:#}");
                 }
             }
-            let msg = format!(
-                "Applied deploy.toml ({} controller(s), {} relay(s))",
+            log!(
+                "Applied deploy.toml ({} controller(s), {} relay(s), need_elevated_service={need_elevated_service})",
                 summary.allowed_ids.len(),
                 summary.relay_count
             );
-            log!("{msg}");
-            Some(msg)
+            Some(AdjacentDeployOutcome { need_elevated_service })
         }
         Err(e) => {
             log!("deploy.toml apply failed: {e:#}");
-            Some(format!("deploy.toml apply failed: {e:#}"))
+            None
         }
     }
 }

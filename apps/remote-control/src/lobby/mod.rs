@@ -175,12 +175,17 @@ pub fn run(a: LobbyArgs) -> Result<()> {
             std::process::id()
         );
     }
-    if !backend::PREVIEW {
-        crate::deploy::maybe_apply_adjacent_deploy_toml();
-    }
+    let deploy_outcome = if !backend::PREVIEW {
+        crate::deploy::maybe_apply_adjacent_deploy_toml()
+    } else {
+        None
+    };
     crate::goaway::install(false);
     let view_args = a.view_args.map(|s| s.split_whitespace().map(String::from).collect()).unwrap_or_default();
     let b = backend::Backend::start(key, view_args, !a.no_lan, !a.hidden, a.own_node)?;
+    if deploy_outcome.is_some_and(|o| o.need_elevated_service) {
+        b.service(true);
+    }
     // No tray icon in the preview: the real lobby finds its window by the
     // tray's class. Closing the preview's window quits it.
     if !backend::PREVIEW {
