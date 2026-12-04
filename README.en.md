@@ -62,7 +62,7 @@
 ## Current Limitations
 
 - **Narrow platform coverage**: Desktop only supports **Windows 10/11 (x86_64)** — no macOS, Linux desktop, Windows ARM64, or web client (Linux is server-only for `rc-relay`). Mobile officially supports **Android 10+ (arm64) as a controller** (cannot be controlled), with no official iOS / iPadOS release (a sideload-only test build is maintained on the `ios` branch).
-- **No free public relay**: Public iroh nodes only exchange hole-punching addresses and never forward video or input. If both sides sit behind symmetric NAT or block all UDP, **you must self-host `rc-relay`**.
+- **Basic hole-punching only, no free public relay**: Built-in `iroh` NAT traversal is kept intentionally lightweight, and public nodes only exchange addresses without forwarding media. On restrictive networks, try [EasyTier](https://github.com/EasyTier/EasyTier) first; if it still cannot punch through, **self-host `rc-relay`**.
 - **Limited gaming & peripheral support**: No gamepad passthrough, no true HDR passthrough (HDR hosts are tone-mapped to SDR), no AV1 encoding, and no USB or printer redirection; HEVC 4:4:4 currently requires hardware support on both Windows ends.
 - **One-way audio & single-window view**: Audio streams host → controller only (no mic passthrough); only one controller can drive a host at a time, and each viewer window shows one screen at a time (no tiled multi-monitor windows), with no Wake-on-LAN.
 
@@ -74,9 +74,13 @@
 | --- | --- |
 | Same LAN / Wi-Fi | Direct LAN (1–5 ms) |
 | Both IPv6 / Either public IP / Home broadband | Direct / NAT hole-punching |
-| EasyTier / Tailscale / virtual LAN | Direct over virtual adapter |
-| Strict symmetric NAT on both sides | **Self-hosted relay required** (no free public relay) |
+| [EasyTier](https://github.com/EasyTier/EasyTier) / Tailscale / virtual LAN | Direct over virtual adapter |
+| Strict symmetric NAT on both sides | **Try EasyTier first; self-host relay if still blocked** |
 | Firewall blocks all UDP | **Self-hosted relay required** (auto TCP fallback) |
+
+> [!TIP]
+> **Recommended order for complex networks: Built-in P2P → [EasyTier](https://github.com/EasyTier/EasyTier) → Self-hosted Relay**
+> To keep Remote Control clean and lightweight, it only bundles **basic NAT hole-punching** via `iroh` rather than a full mesh VPN stack. If direct connection fails on a restrictive network, **try the open-source [EasyTier](https://github.com/EasyTier/EasyTier) first** (once linked, Remote Control connects directly over the virtual adapter); if even EasyTier cannot punch through, deploy a self-hosted `rc-relay`.
 
 - **Public nodes never relay traffic — private relay must be self-hosted**: Default public iroh nodes only exchange addresses for hole-punching (can be disabled in Settings) and never touch video or input. When P2P fails, **there is no free public media relay — you must run `rc-relay` yourself**.
 - **Built for weak & cross-border links**: Everything runs over QUIC to avoid TCP head-of-line blocking, using floored BBRv3 (prevents rate collapse on a still desktop) and active probing to distinguish random packet loss from real congestion. Under hotspot or cross-border loss, it raises video Reed-Solomon FEC and audio RED redundancy instead of blindly tanking bitrate, and drops stale frames rather than queueing latency.
