@@ -6027,6 +6027,7 @@ impl App {
             lock_control: Some(snap.lock),
             stay_awake: Some(snap.awake),
             host_only: Some(self.deploy_opts.host_only),
+            ai_admin: None,
             install_service: self.deploy_opts.install_service,
             open_lobby: self.deploy_opts.open_lobby,
         }

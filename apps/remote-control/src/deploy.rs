@@ -496,6 +496,7 @@ mod tests {
             lock_control: Some(true),
             stay_awake: Some(false),
             host_only: Some(true),
+            ai_admin: Some(false),
             install_service: true,
             open_lobby: false,
         };
@@ -523,6 +524,7 @@ mod tests {
             lock_control: Some(false),
             stay_awake: Some(true),
             host_only: Some(true),
+            ai_admin: Some(false),
             install_service: false,
             open_lobby: false,
         };
@@ -534,6 +536,7 @@ mod tests {
         assert_eq!(settings.name, "Office-01");
         assert!(!settings.public_relays);
         assert!(settings.host_only);
+        assert!(!settings.ai_admin);
         assert!(!settings.lock_control);
         assert!(settings.primary);
 
