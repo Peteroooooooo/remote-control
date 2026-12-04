@@ -1094,14 +1094,17 @@ impl Shared {
                             if still_pending {
                                 match answer {
                                     Answer::Allow => sh.befriend(&mut st, from, true),
-                                    Answer::Deny | Answer::NoAnswer => {
+                                    Answer::Deny => {
                                         if let Some(p) = st.peers.get_mut(&from) {
                                             p.ask = Ask::None;
                                             p.say_no = true;
                                         }
                                         sh.ensure(&mut st, from);
                                     }
-                                    Answer::Cancelled => {}
+                                    // Timeout / missed popup: keep `Ask::In` pending for the lobby
+                                    // UI without sending EVENT_NO, so batch-deployed hosts are not
+                                    // rejected when nobody is at the controller screen.
+                                    Answer::NoAnswer | Answer::Cancelled => {}
                                 }
                             }
                         }
@@ -1113,7 +1116,22 @@ impl Shared {
                 if let Some(p) = st.peers.get_mut(&from) {
                     p.ask = Ask::None;
                 }
-                if ask == Ask::Out || listed {
+                let auto_allowed = st.store.get(&from).is_some_and(|d| d.auto_accept);
+                if auto_allowed {
+                    // Preserve pre-authorized ("My PC" / deploy.toml `allow`) entries
+                    // even if the peer declined a remember prompt; only stop pushing
+                    // EVENT_REMEMBER. Explicit removal still goes through revoke/forget.
+                    if let Some(d) = st.store.get_mut(&from)
+                        && d.tell
+                    {
+                        d.tell = false;
+                        self.save(st);
+                    }
+                    log!(
+                        "{} ({name}) declined remember prompt; keeping local auto-accept authorization",
+                        from.fmt_short()
+                    );
+                } else if ask == Ask::Out || listed {
                     log!("{} ({name}) did not agree to remember each other", from.fmt_short());
                     if listed && st.store.remove(&from) {
                         self.save(st);
@@ -5978,5 +5996,53 @@ mod handoff_tests {
         // Once the retry succeeds, retry_at clears and unchanged list is no longer due.
         assert!(tr.note(Ok(()), &relay, "guest list", &list));
         assert!(!tr.due(&list, None));
+    }
+
+    #[test]
+    fn event_no_preserves_auto_accept_allow_but_removes_normal_listed_peer() {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "rc-event-no-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("device.key");
+        let mut opts = crate::host::HostArgs::defaults().node_options(false);
+        opts.key = key.clone();
+        opts.lan = false;
+        opts.manage_vdisplays = false;
+        let node = rt.block_on(Node::start(opts)).unwrap();
+        let allowed_peer = SecretKey::from_bytes(&[43u8; 32]).public();
+        let normal_peer = SecretKey::from_bytes(&[44u8; 32]).public();
+
+        // Pre-authorized controller (`auto_accept = true`, `tell = true`).
+        assert!(node.request(&format!("allow-device\t{allowed_peer}\t\t")).starts_with("ok\t"));
+        // Normal remembered peer (`auto_accept = false`, `tell = true`).
+        {
+            let mut st = node.sh.st.lock().unwrap();
+            let d = st.store.add(normal_peer);
+            d.auto_accept = false;
+            d.tell = true;
+            node.sh.save(&mut st);
+        }
+
+        // Receiving EVENT_NO from both peers:
+        // - `allowed_peer` must stay in devices.txt with `auto_accept = true` and `tell = false`.
+        // - `normal_peer` must be removed as before.
+        {
+            let mut st = node.sh.st.lock().unwrap();
+            node.sh.heard(&mut st, allowed_peer, meet::EVENT_NO);
+            node.sh.heard(&mut st, normal_peer, meet::EVENT_NO);
+        }
+
+        let saved = Store::load(&store::devices_path(&key)).unwrap();
+        let kept = saved.get(&allowed_peer).expect("auto_accept allow entry must be preserved on EVENT_NO");
+        assert!(kept.auto_accept);
+        assert!(!kept.tell, "tell should be cleared so host stops pushing EVENT_REMEMBER");
+        assert!(saved.get(&normal_peer).is_none(), "normal non-auto_accept peer should still be removed on EVENT_NO");
+
+        rt.block_on(node.stop());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
