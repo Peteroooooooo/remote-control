@@ -49,8 +49,8 @@
 | **手机操控**       | 导播台 + Dock + **触控板 / 直触双模式**                                               | 传统全屏                                      | 传统全屏                                  | 传统全屏 + 游戏键位           | 传统全屏                      |
 | **手柄支持**       | 不支持                                                                                      | 不支持                                        | **原生多手柄直通**                  | **原生手柄 / 虚拟按键** | 仅付费版                      |
 | **账号与开源**     | 免账号 · 开源                                                                              | 免账号 · 开源                                | 免账号 · 开源                            | 需手机号登录 · 闭源          | 需注册 · 闭源 / 免费版有限制 |
-| **连接与中转**     | 直连优先 · **支持自建 `rc-relay`（无免费公共中转）**                                     | 直连优先 · 公共或自建 `hbbs`+`hbbr`      | 局域网 / 端口转发 / 组网                  | 厂商服务器中转                | 厂商服务器中转                |
-| **传输与弱网**     | **QUIC + BBRv3 / FEC 抗丢包 + UDP 中转**                                             | TCP / KCP / WebRTC，无 FEC（`hbbr` 仅 TCP） | 裸 UDP + 固定 FEC（无拥塞控制，偏局域网） | 私有协议                      | 私有协议                      |
+| **连接与中转**     | 直连优先 · **支持自建 `rc-relay`（无免费公共中转）**                               | 直连优先 · 公共或自建 `hbbs`+`hbbr`      | 局域网 / 端口转发 / 组网                  | 厂商服务器中转                | 厂商服务器中转                |
+| **传输与弱网**     | **QUIC + BBRv3 / FEC 抗丢包 + UDP 中转**                                              | TCP / KCP / WebRTC，无 FEC（`hbbr` 仅 TCP） | 裸 UDP + 固定 FEC（无拥塞控制，偏局域网） | 私有协议                      | 私有协议                      |
 | **平台支持**       | Win 10/11 + Android 10+ / iOS 16+（测试，仅主控）                                           | **全平台**                              | **全平台**                          | **全平台**              | **全平台**              |
 
 ---
@@ -123,7 +123,7 @@ remote-control exec laptop "git status"                 # 跑命令（支持 --s
 remote-control cp .\src laptop:Desktop --exclude target # 传文件或目录（可排除目录，参数对调即下载）
 remote-control windows laptop --filter 记事本 --wait 5   # 查窗口或等待窗口出现
 remote-control shot laptop                              # 截屏保存（默认 JPEG，支持按窗口 / 区域 / 虚拟屏截）
-remote-control ui laptop tree --hwnd 12345              # 读界面控件树，并用 invoke / click / type 操作软件
+remote-control ui tree laptop --hwnd 12345              # 读界面控件树，并用 invoke / click / type 操作软件
 ```
 
 <details>
@@ -138,7 +138,7 @@ remote-control ui laptop tree --hwnd 12345              # 读界面控件树，�
 | `cp <源> <目标>`                          | 传文件或文件夹（支持 `--exclude`、`--max-size`，远程侧写 `设备:路径`）                                    |
 | `windows <设备>`                          | 列出远程窗口（支持 `--filter`、`--wait`、`--json`）                                                       |
 | `shot <设备> [输出路径]`                  | 远程截屏（默认 JPEG，支持 `--hwnd`、`--monitor`、`--region`、`--vdisplay`、`--format`）               |
-| `ui <设备> <子命令>`                      | 远程操控界面（`tree` / `invoke` / `set-value` / `click` / `type` / `key` / `scroll` / `focus`） |
+| `ui <子命令> <设备>`                      | 远程操控界面（`tree` / `invoke` / `set-value` / `click` / `type` / `key` / `scroll` / `focus`） |
 | `set <设置> <值> …`                      | 修改设置，见[第 6 节](#6-命令行配置与批量部署)                                                                   |
 | `install-service` / `uninstall-service` | 安装 / 卸载后台服务（需管理员）                                                                                 |
 | `service-status`                          | 查看后台服务状态                                                                                                |
@@ -172,7 +172,7 @@ volumes:
 
 ### 6. 命令行配置与批量部署
 
-支持通过 `deploy.toml` 配置文件一键装机、远程改配置与远程升级，完整流程见 [批量部署、远程配置与远程升级说明](docs/guides/remote-deploy.md)（设置页里的批量部署面板默认隐藏，执行 `remote-control set fleet on` 即可打开）。
+支持通过 `deploy.toml` 配置文件一键装机、远程改配置与远程升级，完整流程见 [批量部署、远程配置与远程升级说明](docs/guides/remote-deploy.md)（设置页里的批量部署面板**默认隐藏**，执行 `remote-control set fleet on` 即可打开）。
 
 ```powershell
 remote-control deploy --config .\deploy.toml              # 按配置文件一键部署并安装服务

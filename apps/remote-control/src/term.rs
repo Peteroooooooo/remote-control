@@ -2024,19 +2024,19 @@ Specify the remote side as `device:path` (relative paths start from remote user'
 When interacting with GUI apps (no CLI available) or inspecting visual errors:
 
 ```
-remote-control windows <device> [--filter Chrome] [--json]
+remote-control windows <device> [--filter Chrome] [--wait 5] [--json]
 remote-control ui tree <device> --hwnd <HWND> [--max-depth 6] [--json]
 remote-control ui invoke <device> --hwnd <HWND> --name 'Save'
 remote-control ui set-value <device> --hwnd <HWND> --auto-id 'txtPath' 'D:\out.txt'
-remote-control shot <device> [out.png] [--hwnd <HWND> | --monitor 0 | --region x,y,w,h] [--vdisplay]
+remote-control shot <device> [out.jpg] [--hwnd <HWND> | --monitor 0 | --region x,y,w,h] [--format jpg|png --quality 82] [--vdisplay]
 remote-control ui click <device> <x> <y> [--hwnd <HWND>] [--bg] [--double] [--vdisplay]
-remote-control ui type <device> 'hello 你好' [--hwnd <HWND>] [--enter]
+remote-control ui type <device> 'hello 你好' [--hwnd <HWND>] [--enter] [--raw-keys]
 remote-control ui key <device> 'ctrl+s' [--hwnd <HWND>]
 remote-control ui scroll <device> <x> <y> -360
 remote-control ui focus <device> --hwnd <HWND> [--vdisplay]
 ```
 
-- **UIA first, screenshot as fallback**: Always run `windows` -> `ui tree` first (fast, low-token, exact coordinates & zero-focus `ui invoke` / `ui set-value`). Use `shot` only when UIA lacks labels (Electron/Canvas/popups) or to visually verify results, then inspect the saved PNG with your local image reader.
+- **UIA first, screenshot as fallback**: Always run `windows` (with `--wait` after launching an app instead of sleeping) -> `ui tree` first (fast, low-token, exact coordinates & zero-focus `ui invoke` / `ui set-value`). Use `shot` (JPEG by default, ~4× smaller than PNG) only when UIA lacks labels (Electron/Canvas/popups) or to visually verify results, then inspect the saved image with your local image reader. `ui type` automatically uses clipboard paste + restore for long or multiline text (`--raw-keys` forces per-key input).
 - **Virtual display isolation (`--vdisplay`)**: Pass `--vdisplay` on `shot` / `ui` when a SudoVDA virtual display exists to move and operate the target window without disturbing the remote user's physical screen.
 - **Headless / locked hosts**: `exec` and `cp` work even when locked or headless; `windows` reports `env: locked|headless` cleanly without hanging.
 

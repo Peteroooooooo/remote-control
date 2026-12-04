@@ -123,7 +123,7 @@ remote-control exec laptop "git status"                 # Run a command (--shell
 remote-control cp .\src laptop:Desktop --exclude target # Copy files/folders (with excludes; reverse to download)
 remote-control windows laptop --filter Notepad --wait 5 # List windows or wait for one to appear
 remote-control shot laptop                              # Capture screenshot (JPEG by default; window/region/vdisplay)
-remote-control ui laptop tree --hwnd 12345              # Inspect UI tree and drive apps via invoke/click/type
+remote-control ui tree laptop --hwnd 12345              # Inspect UI tree and drive apps via invoke/click/type
 ```
 
 <details>
@@ -138,7 +138,7 @@ remote-control ui laptop tree --hwnd 12345              # Inspect UI tree and dr
 | `cp <from> <to>` | Copy files/folders (`--exclude`, `--max-size`, `device:path` for remote side) |
 | `windows <device>` | List remote windows (`--filter`, `--wait`, `--json`) |
 | `shot <device> [out]` | Capture remote screen (JPEG by default; `--hwnd`, `--monitor`, `--region`, `--vdisplay`, `--format`) |
-| `ui <device> <action>` | Drive remote GUI (`tree` / `invoke` / `set-value` / `click` / `type` / `key` / `scroll` / `focus`) |
+| `ui <action> <device>` | Drive remote GUI (`tree` / `invoke` / `set-value` / `click` / `type` / `key` / `scroll` / `focus`) |
 | `set <setting> <value> …` | Change settings, see [section 6](#6-command-line-setup--batch-deployment) |
 | `install-service` / `uninstall-service` | Install / remove background service (admin) |
 | `service-status` | Show background service status |
