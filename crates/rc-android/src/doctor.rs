@@ -27,6 +27,10 @@ pub struct AndroidNetInfo {
     pub transport: String,
     #[serde(default)]
     pub has_vpn: bool,
+    /// True when the active VPN claims the default route (`0.0.0.0/0`, typical proxy VPN),
+    /// false when it only installs subnet routes (typical virtual LAN like EasyTier/Tailscale).
+    #[serde(default)]
+    pub vpn_default_route: Option<bool>,
     #[serde(default)]
     pub has_internet: bool,
     #[serde(default)]
@@ -87,6 +91,7 @@ struct OwnRelayProbe {
     qad_v4_ms: Option<u64>,
     qad_v6_ms: Option<u64>,
     https_err: Option<String>,
+    ws_upgrade_err: Option<String>,
     is_lan_relay: bool,
 }
 
@@ -209,12 +214,19 @@ pub async fn diagnose(env: AndroidNetInfo, own_relays: Vec<Vec<RelayUrl>>) -> Do
                 }
             }
 
+            let ws_upgrade_err = if https_ms.is_some() {
+                probe_own_relay_ws_upgrade(&group_owned).await.err()
+            } else {
+                None
+            };
+
             OwnRelayProbe {
                 label,
                 https_ms,
                 qad_v4_ms,
                 qad_v6_ms,
                 https_err,
+                ws_upgrade_err,
                 is_lan_relay,
             }
         }));
@@ -310,6 +322,14 @@ fn build_report(
                 "检测到代理 Fake-IP（{host} → {ip}），VPN 可能接管 UDP 流量导致打洞失败；如连接慢建议将本应用加入分应用白名单（绕过代理）"
             ),
         });
+    } else if env.has_vpn && env.vpn_default_route == Some(false) {
+        checks.push(CheckItem {
+            id: "network".into(),
+            level: Level::Ok,
+            title: "当前网络".into(),
+            value: format!("{transport_label} · 虚拟局域网"),
+            detail: "检测到分网段 VPN（如 EasyTier / Tailscale 虚拟局域网），未接管默认外网路由，同组设备可直接直连".into(),
+        });
     } else if env.has_vpn {
         checks.push(CheckItem {
             id: "network".into(),
@@ -340,7 +360,8 @@ fn build_report(
     }
 
     let has_local_v6 = !env.local_v6.is_empty();
-    let vpn_active = env.has_vpn || fake_ip.is_some();
+    let is_virtual_lan_vpn = env.has_vpn && env.vpn_default_route == Some(false) && fake_ip.is_none();
+    let vpn_active = (env.has_vpn && !is_virtual_lan_vpn) || fake_ip.is_some();
     let udp_v4 = net_report.is_some_and(|r| r.udp_v4);
     let udp_v6 = net_report.is_some_and(|r| r.udp_v6);
     let any_https_ok = pub_summary.best_https.is_some()
@@ -492,6 +513,21 @@ fn build_report(
             (None, Some(b)) => Some(b),
             (None, None) => None,
         };
+        if let Some(ws_err) = &p.ws_upgrade_err
+            && p.https_ms.is_some()
+        {
+            checks.push(CheckItem {
+                id: format!("relay-own-{idx}"),
+                level: Level::Error,
+                title,
+                value: "反代异常".into(),
+                detail: format!(
+                    "HTTPS /ping 正常（{}），但 {ws_err}；请检查反代（Nginx/Caddy/宝塔）是否放行 /relay 的 WebSocket Upgrade 头",
+                    format_rtt(p.https_ms.unwrap_or(0))
+                ),
+            });
+            continue;
+        }
         match (p.https_ms, best_udp) {
             (Some(h), Some(u)) => {
                 let lan_note = if p.is_lan_relay { "（局域网）" } else { "" };
@@ -754,6 +790,57 @@ async fn probe_one_https_target(
     }
 }
 
+fn build_ws_upgrade_client() -> Result<reqwest::Client, String> {
+    let tls = rc_relay::tls::ca()
+        .client_config(iroh_relay::tls::default_provider())
+        .map_err(|e| format!("{e}"))?;
+    reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
+        .http1_only()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(4))
+        .build()
+        .map_err(|e| format!("{e:#}"))
+}
+
+async fn probe_one_ws_upgrade(client: reqwest::Client, target: String) -> Result<(), String> {
+    let resp = client
+        .get(&target)
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Protocol", "iroh-relay-v2, iroh-relay-v1")
+        .send()
+        .await
+        .map_err(|e| classify_reqwest_error(&e))?;
+    let status = resp.status().as_u16();
+    if status == 101 {
+        Ok(())
+    } else {
+        Err(format!("/relay 返回 HTTP {status}（期望 101 WebSocket 升级）"))
+    }
+}
+
+async fn probe_own_relay_ws_upgrade(urls: &[RelayUrl]) -> Result<(), String> {
+    let client = build_ws_upgrade_client()?;
+    let mut last_err = String::new();
+    for u in urls {
+        let mut target = u.to_string();
+        if let Some((base, q)) = target.split_once('?') {
+            target = format!("{}/relay?{q}", base.trim_end_matches('/'));
+        } else {
+            target = format!("{}/relay", target.trim_end_matches('/'));
+        }
+        match probe_one_ws_upgrade(client.clone(), target).await {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
 async fn probe_own_relay_https(urls: &[RelayUrl]) -> Result<u64, String> {
     let default_client = build_https_probe_client(None)?;
     let mut last_err = String::new();
@@ -991,6 +1078,7 @@ mod tests {
         AndroidNetInfo {
             transport: transport.into(),
             has_vpn: false,
+            vpn_default_route: None,
             has_internet: transport != "none",
             local_v4: vec!["192.168.1.74".into()],
             local_v6: vec!["240e:3b0:1234::5".into()],
@@ -1014,6 +1102,7 @@ mod tests {
             qad_v4_ms: Some(62),
             qad_v6_ms: None,
             https_err: None,
+            ws_upgrade_err: None,
             is_lan_relay: false,
         }];
         let pub_sum = PublicRelaySummary {
@@ -1150,5 +1239,31 @@ mod tests {
             err.contains("端口拒绝连接"),
             "closed port should classify via source chain, got: {err}"
         );
+    }
+
+    #[test]
+    fn virtual_lan_vpn_does_not_false_alarm_and_broken_ws_upgrade_errors() {
+        let mut env = sample_env("wifi");
+        env.has_vpn = true;
+        env.vpn_default_route = Some(false);
+        let mut nr = IrohNetReport::default();
+        nr.udp_v4 = true;
+        nr.mapping_varies_by_dest_ipv4 = Some(false);
+        let own = vec![OwnRelayProbe {
+            label: "relay.example.com:7843".into(),
+            https_ms: Some(22),
+            qad_v4_ms: Some(25),
+            qad_v6_ms: None,
+            https_err: None,
+            ws_upgrade_err: Some("/relay 返回 HTTP 502（期望 101 WebSocket 升级）".into()),
+            is_lan_relay: false,
+        }];
+        let rep = build_report(&env, None, Some(&nr), &own, &PublicRelaySummary::default(), 300);
+        let net = rep.checks.iter().find(|c| c.id == "network").unwrap();
+        assert_eq!(net.level, Level::Ok);
+        assert!(net.value.contains("虚拟局域网"));
+        let relay = rep.checks.iter().find(|c| c.id == "relay-own-0").unwrap();
+        assert_eq!(relay.level, Level::Error);
+        assert!(relay.detail.contains("502"));
     }
 }
