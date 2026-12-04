@@ -6,7 +6,10 @@ use windows::{
     Win32::{
         Foundation::{HMODULE, LUID, RECT},
         Graphics::{
-            Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, Fxc::D3DCompile, ID3DBlob},
+            Direct3D::{
+                D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+                Fxc::D3DCompile, ID3DBlob,
+            },
             Direct3D11::{
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
                 D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
@@ -120,6 +123,40 @@ impl Gpu {
             let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
             Gpu::new(factory.EnumAdapters1(0).context("no graphics adapter")?)
         }
+    }
+
+    /// Software WARP D3D11 device fallback when hardware GPUs are unavailable
+    /// or repeatedly fail with `DXGI_ERROR_DEVICE_REMOVED`.
+    pub fn warp() -> Result<Gpu> {
+        unsafe {
+            let mut device = None;
+            let mut ctx = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut ctx),
+            )
+            .context("D3D11CreateDevice(WARP)")?;
+            let device: ID3D11Device = device.context("no WARP device")?;
+            let ctx = ctx.context("no WARP context")?;
+            let _ = device.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
+            let adapter: IDXGIAdapter1 = device.cast::<IDXGIDevice>()?.GetAdapter()?.cast()?;
+            let desc = adapter.GetDesc1()?;
+            let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+            let name = format!("{} (WARP)", String::from_utf16_lossy(&desc.Description[..len]));
+            Ok(Gpu { device, ctx, adapter, luid: desc.AdapterLuid, name })
+        }
+    }
+
+    /// Returns the device-removed reason if this D3D11 device has been lost.
+    pub fn device_removed_reason(&self) -> Option<windows::core::Error> {
+        unsafe { self.device.GetDeviceRemovedReason().err() }
     }
 
     /// Other hardware DXGI adapters on this machine (excluding `exclude_luid`

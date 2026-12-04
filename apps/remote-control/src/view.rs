@@ -1896,14 +1896,51 @@ fn decode_batch_start(batch: &[Delivered]) -> usize {
     batch.iter().rposition(|f| f.header.key).unwrap_or(0)
 }
 
+const MAX_DECODER_INIT_FAILS: u32 = 10;
+const MAX_HW_DECODE_FAILS: u32 = 5;
+
+#[derive(Default)]
+struct DecodeState {
+    prefer_software: bool,
+    use_warp: bool,
+    hw_device_losses: u32,
+    hw_decode_fails: u32,
+    init_fails: u32,
+    needs_rebuild: bool,
+}
+
+impl DecodeState {
+    fn note_decode_ok(&mut self) {
+        self.init_fails = 0;
+        self.hw_decode_fails = 0;
+    }
+
+    /// Records a runtime `decode()` error while running on the hardware decoder.
+    /// Returns `true` on the transition that enables `prefer_software`.
+    fn note_decode_err(&mut self) -> bool {
+        if self.prefer_software {
+            return false;
+        }
+        self.hw_decode_fails += 1;
+        if self.hw_decode_fails >= MAX_HW_DECODE_FAILS {
+            self.prefer_software = true;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn decode_batch(
     batch: Vec<Delivered>,
     sh: &Shared,
     gpu: &Gpu,
-    pres: &mut Presenter,
+    pres: &mut Option<Presenter>,
     dec: &mut Option<(Decoder, (u32, u32), Codec, bool)>,
     last_size: Option<(u32, u32)>,
     last_key_req: &mut Option<Instant>,
+    state: &mut DecodeState,
 ) -> Option<DecodedFrame> {
     let start = decode_batch_start(&batch);
     let mut newest = None;
@@ -1915,10 +1952,45 @@ fn decode_batch(
                 maybe_request_key(sh, last_key_req, Instant::now());
                 continue;
             }
+            if let Some(reason) = gpu.device_removed_reason() {
+                log!("GPU device lost before decoder init ({reason}); rebuilding renderer");
+                state.needs_rebuild = true;
+                break;
+            }
             *dec = None;
-            pres.clear_cache();
-            match Decoder::new(&gpu.device, size.0, size.1, codec) {
+            if let Some(p) = pres.as_mut() {
+                p.clear_cache();
+            }
+            let created = if state.prefer_software {
+                Decoder::new_software(gpu, size.0, size.1, codec)
+            } else {
+                match Decoder::new(&gpu.device, size.0, size.1, codec) {
+                    Ok(d) => Ok(d),
+                    Err(hw_err) => {
+                        if let Some(reason) = gpu.device_removed_reason() {
+                            log!("decoder init ({}x{} {codec:?}) failed on lost device ({reason}): {hw_err:#}; rebuilding renderer", size.0, size.1);
+                            state.needs_rebuild = true;
+                            break;
+                        }
+                        log!(
+                            "hardware decoder init ({}x{} {codec:?}) failed ({hw_err:#}); trying software decoder",
+                            size.0,
+                            size.1
+                        );
+                        match Decoder::new_software(gpu, size.0, size.1, codec) {
+                            Ok(sw) => {
+                                state.prefer_software = true;
+                                log!("decoding {}x{} {} in software", size.0, size.1, codec.name());
+                                Ok(sw)
+                            }
+                            Err(sw_err) => Err(sw_err.context(format!("hardware: {hw_err:#}; software"))),
+                        }
+                    }
+                }
+            };
+            match created {
                 Ok(d) => {
+                    state.init_fails = 0;
                     *dec = Some((d, size, codec, f.header.yuv444));
                     if last_size.is_some_and(|l| l != size) {
                         log!("stream now {}x{}", size.0, size.1);
@@ -1926,8 +1998,16 @@ fn decode_batch(
                     window::set_stream(size);
                 }
                 Err(e) => {
-                    log!("decoder init ({}x{} {codec:?}): {e:#}", size.0, size.1);
+                    state.init_fails += 1;
+                    log!("decoder init ({}x{} {codec:?}, attempt {}/{}): {e:#}", size.0, size.1, state.init_fails, MAX_DECODER_INIT_FAILS);
                     sh.render.lock().unwrap().errors += 1;
+                    if gpu.device_removed_reason().is_some() {
+                        state.needs_rebuild = true;
+                        break;
+                    }
+                    if state.init_fails >= MAX_DECODER_INIT_FAILS {
+                        break;
+                    }
                     maybe_request_key(sh, last_key_req, Instant::now());
                     std::thread::sleep(Duration::from_millis(50));
                     continue;
@@ -1938,6 +2018,7 @@ fn decode_batch(
         let r = dec.as_mut().expect("created above").0.decode(&f.data);
         match r {
             Ok(Some(pic)) => {
+                state.note_decode_ok();
                 crate::trace::mark(f.frame, "decoded", None);
                 let mut rs = sh.render.lock().unwrap();
                 rs.decoded += 1;
@@ -1949,7 +2030,19 @@ fn decode_batch(
                 log!("decode: {e:#}");
                 sh.render.lock().unwrap().errors += 1;
                 *dec = None;
-                pres.clear_cache();
+                if let Some(p) = pres.as_mut() {
+                    p.clear_cache();
+                }
+                if gpu.device_removed_reason().is_some() {
+                    state.needs_rebuild = true;
+                    break;
+                }
+                if state.note_decode_err() {
+                    log!(
+                        "hardware decoder failed {} consecutive times; switching to software decoder",
+                        state.hw_decode_fails
+                    );
+                }
                 maybe_request_key(sh, last_key_req, Instant::now());
             }
         }
@@ -1957,16 +2050,26 @@ fn decode_batch(
     newest
 }
 
-/// After a failed present: a new device and swap chain (the old ones may be
-/// lost); the caller drops its decoder and asks for a key frame.
-fn rebuild(gpu: &mut Gpu, pres: &mut Presenter, hwnd: HWND) {
-    if let Ok(g) = Gpu::default_adapter()
-        && let Ok(np) = Presenter::new(&g, hwnd)
-    {
-        *gpu = g;
-        *pres = np;
-    } else {
-        std::thread::sleep(Duration::from_millis(100));
+/// After a failed present or device loss: drop the old flip-model swap chain
+/// first (DXGI rejects a second flip swap chain on the same HWND), then build
+/// a fresh D3D11 device and presenter.
+fn rebuild(gpu: &mut Gpu, pres: &mut Option<Presenter>, hwnd: HWND, use_warp: bool) -> bool {
+    *pres = None;
+    let build_hw = || Gpu::default_adapter().and_then(|g| Presenter::new(&g, hwnd).map(|p| (g, p)));
+    let build_warp = || Gpu::warp().and_then(|g| Presenter::new(&g, hwnd).map(|p| (g, p)));
+    let res = if use_warp { build_warp() } else { build_hw().or_else(|_| build_warp()) };
+    match res {
+        Ok((g, p)) => {
+            log!("renderer rebuilt on {}", g.name);
+            *gpu = g;
+            *pres = Some(p);
+            true
+        }
+        Err(e) => {
+            log!("renderer rebuild failed: {e:#}");
+            std::thread::sleep(Duration::from_millis(100));
+            false
+        }
     }
 }
 
@@ -1974,9 +2077,14 @@ fn rebuild(gpu: &mut Gpu, pres: &mut Presenter, hwnd: HWND) {
 fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
     mf::init_thread()?;
     let _wlan = crate::wlan::LowLatency::enter();
-    let mut gpu = Gpu::default_adapter()?;
-    let mut pres = Presenter::new(&gpu, hwnd)?;
+    let mut gpu = Gpu::default_adapter().or_else(|_| Gpu::warp())?;
+    let mut pres = Some(Presenter::new(&gpu, hwnd)?);
     log!("decoding on {}", gpu.name);
+    let mut dstate = DecodeState::default();
+    if gpu.name.contains("(WARP)") {
+        dstate.prefer_software = true;
+        dstate.use_warp = true;
+    }
     let mut dec: Option<(Decoder, (u32, u32), Codec, bool)> = None;
     let mut last: Option<(Picture, (u32, u32))> = None;
     let mut last_shown: Option<Instant> = None;
@@ -1989,6 +2097,55 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
     let mut throttled = false;
     let mut was_reconnecting = false;
     while !sh.quit.load(Ordering::Relaxed) {
+        if dstate.needs_rebuild || pres.is_none() {
+            let was_hw_dec = dec.as_ref().is_some_and(|d| !d.0.is_software()) || !dstate.prefer_software;
+            let device_lost = gpu.device_removed_reason().is_some();
+            dec = None;
+            last = None;
+            pending_present = false;
+            dstate.needs_rebuild = false;
+            if device_lost {
+                if was_hw_dec {
+                    dstate.hw_device_losses += 1;
+                    if dstate.hw_device_losses >= 2 {
+                        dstate.prefer_software = true;
+                        log!("repeated GPU device loss; switching to software decoding");
+                    }
+                } else if !dstate.use_warp {
+                    dstate.use_warp = true;
+                    log!("GPU device lost in software decode mode; switching renderer to WARP");
+                }
+            }
+            if rebuild(&mut gpu, &mut pres, hwnd, dstate.use_warp) {
+                if gpu.name.contains("(WARP)") {
+                    dstate.prefer_software = true;
+                    dstate.use_warp = true;
+                }
+                maybe_request_key(sh, &mut last_key_req, Instant::now());
+            }
+            continue;
+        }
+        if dstate.init_fails >= MAX_DECODER_INIT_FAILS {
+            if !dstate.use_warp {
+                log!("decoder failed {MAX_DECODER_INIT_FAILS} times; retrying with WARP + software decoding");
+                dstate.prefer_software = true;
+                dstate.use_warp = true;
+                dstate.init_fails = 0;
+                dstate.needs_rebuild = true;
+                continue;
+            }
+            let why = tr(
+                "本机视频解码失败，请更新显卡驱动后重试",
+                "Video decoding failed on this PC; please update your graphics driver",
+            );
+            log!("fatal: decoder failed {MAX_DECODER_INIT_FAILS} times even on WARP; closing session");
+            status(&format!("closed\t{why}"));
+            crate::toolbar::closed(why);
+            sh.quit.store(true, Ordering::Relaxed);
+            std::thread::sleep(CLOSED_NOTICE);
+            window::close();
+            break;
+        }
         if let Some((p, s)) = &last
             && let Some(path) = sh.shot.lock().unwrap().take()
         {
@@ -2025,7 +2182,19 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
 
         let mut newest = None;
         if !batch.is_empty() {
-            newest = decode_batch(batch, sh, &gpu, &mut pres, &mut dec, last.as_ref().map(|l| l.1), &mut last_key_req);
+            newest = decode_batch(
+                batch,
+                sh,
+                &gpu,
+                &mut pres,
+                &mut dec,
+                last.as_ref().map(|l| l.1),
+                &mut last_key_req,
+                &mut dstate,
+            );
+            if dstate.needs_rebuild || dstate.init_fails >= MAX_DECODER_INIT_FAILS {
+                continue;
+            }
         }
 
         if let Some(mut f) = newest {
@@ -2034,7 +2203,7 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
                 pending_present = true;
                 continue;
             }
-            if !pres.wait_ready(100) {
+            if !pres.as_mut().expect("present above").wait_ready(100) {
                 last = Some((f.pic, f.size));
                 pending_present = true;
                 continue;
@@ -2042,11 +2211,23 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
             // Swapchain is ready now; drain any newer frames that arrived during the wait.
             if let Some(more) = frames.take_wait(Duration::ZERO)
                 && !more.is_empty()
-                && let Some(n) = decode_batch(more, sh, &gpu, &mut pres, &mut dec, last.as_ref().map(|l| l.1), &mut last_key_req)
+                && let Some(n) = decode_batch(
+                    more,
+                    sh,
+                    &gpu,
+                    &mut pres,
+                    &mut dec,
+                    last.as_ref().map(|l| l.1),
+                    &mut last_key_req,
+                    &mut dstate,
+                )
             {
                 f = n;
             }
-            match show(&mut pres, &gpu, &f.pic, f.size, hwnd) {
+            if dstate.needs_rebuild || dstate.init_fails >= MAX_DECODER_INIT_FAILS {
+                continue;
+            }
+            match show(pres.as_mut().expect("present above"), &gpu, &f.pic, f.size, hwnd) {
                 Ok(Show::Shown) => {
                     pending_present = false;
                     crate::trace::mark(f.frame, "shown", None);
@@ -2073,22 +2254,22 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
                 }
                 Ok(Show::Closed) => break,
                 Err(e) => {
-                    log!("present failed ({e:#}); rebuilding renderer");
+                    if let Some(reason) = gpu.device_removed_reason() {
+                        log!("present failed ({e:#}; device removed reason: {reason}); rebuilding renderer");
+                    } else {
+                        log!("present failed ({e:#}); rebuilding renderer");
+                    }
                     sh.render.lock().unwrap().errors += 1;
-                    dec = None;
-                    last = None;
-                    pending_present = false;
-                    rebuild(&mut gpu, &mut pres, hwnd);
-                    maybe_request_key(sh, &mut last_key_req, Instant::now());
+                    dstate.needs_rebuild = true;
                     continue;
                 }
             }
             last = Some((f.pic, f.size));
         } else if !minimized
             && let Some((p, s)) = &last
-            && (pending_present || pres.resized() || window::take_host_cursor_dirty())
+            && (pending_present || pres.as_ref().is_some_and(Presenter::resized) || window::take_host_cursor_dirty())
         {
-            match show(&mut pres, &gpu, p, *s, hwnd) {
+            match show(pres.as_mut().expect("present above"), &gpu, p, *s, hwnd) {
                 Ok(Show::Shown) => {
                     if pending_present {
                         sh.render.lock().unwrap().presented += 1;
@@ -2100,12 +2281,12 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
                 }
                 Ok(Show::Closed) => break,
                 Err(e) => {
-                    log!("present on resize failed ({e:#}); rebuilding renderer");
-                    dec = None;
-                    last = None;
-                    pending_present = false;
-                    rebuild(&mut gpu, &mut pres, hwnd);
-                    maybe_request_key(sh, &mut last_key_req, Instant::now());
+                    if let Some(reason) = gpu.device_removed_reason() {
+                        log!("present on resize failed ({e:#}; device removed reason: {reason}); rebuilding renderer");
+                    } else {
+                        log!("present on resize failed ({e:#}); rebuilding renderer");
+                    }
+                    dstate.needs_rebuild = true;
                 }
             }
         }
@@ -2754,6 +2935,26 @@ mod tests {
         assert_eq!(ms, [500, 1000, 2000, 2000, 2000, 2000]);
         assert_eq!(rejoin_backoff(u32::MAX), Duration::from_secs(2));
         assert!(REJOIN_FOR >= Duration::from_secs(30) && REJOIN_FOR <= Duration::from_secs(60));
+    }
+
+    #[test]
+    fn consecutive_hw_decode_errors_fall_back_to_software() {
+        let mut st = DecodeState::default();
+        for _ in 0..(MAX_HW_DECODE_FAILS - 1) {
+            assert!(!st.note_decode_err());
+            assert!(!st.prefer_software);
+        }
+        // A successful frame resets the consecutive failure counter.
+        st.note_decode_ok();
+        assert_eq!(st.hw_decode_fails, 0);
+
+        for _ in 0..(MAX_HW_DECODE_FAILS - 1) {
+            assert!(!st.note_decode_err());
+        }
+        assert!(st.note_decode_err());
+        assert!(st.prefer_software);
+        // Already on software: subsequent errors do not re-trigger the transition.
+        assert!(!st.note_decode_err());
     }
 }
 
