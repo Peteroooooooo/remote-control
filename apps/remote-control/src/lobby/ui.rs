@@ -642,6 +642,44 @@ impl SelfUpdate {
     }
 }
 
+struct RemoteConfigModal {
+    id: EndpointId,
+    name: String,
+    loading: bool,
+    saving: bool,
+    version: String,
+    service: bool,
+    relays: Vec<String>,
+    relay_primary: bool,
+    public_relays: bool,
+    lan_visible: bool,
+    boot_online: bool,
+    lock_control: bool,
+    stay_awake: bool,
+    host_only: bool,
+    sync_local_relays: bool,
+    error: Option<String>,
+}
+
+enum RemoteAdminEvent {
+    ConfigLoaded { id: EndpointId, result: Result<String, String> },
+    ConfigSaved { id: EndpointId, result: Result<String, String> },
+    Toast { tone: Tone, text: String },
+}
+
+#[derive(Clone, Copy)]
+struct DeployExportOpts {
+    host_only: bool,
+    install_service: bool,
+    open_lobby: bool,
+}
+
+impl Default for DeployExportOpts {
+    fn default() -> Self {
+        Self { host_only: false, install_service: true, open_lobby: false }
+    }
+}
+
 struct QrPop {
     code: String,
     matrix: qr::QrCode,
@@ -691,6 +729,8 @@ pub struct App {
     net_check: NetCheck,
     /// 只被控 in this frame's snapshot: no way of controlling other devices.
     host_only: bool,
+    /// 远程运维与批量部署 UI 开关（默认隐藏，通过 `remote-control set fleet on` 开启）。
+    fleet_mode: bool,
     vdisp_info_open: bool,
     vdisp_err_open: bool,
     vdisp_add_open: bool,
@@ -701,6 +741,9 @@ pub struct App {
     theme_diy_open: bool,
     theme_save_due: Option<(theme::ThemeAxes, Instant)>,
     hosting_active: bool,
+    remote_cfg: Option<RemoteConfigModal>,
+    admin_events: Arc<Mutex<Vec<RemoteAdminEvent>>>,
+    deploy_opts: DeployExportOpts,
 }
 
 /// `hidden`: started at sign-in, with only the icon in the tray.
@@ -749,6 +792,7 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 self_update: SelfUpdate::default(),
                 net_check: NetCheck::default(),
                 host_only: false,
+                fleet_mode: false,
                 vdisp_info_open: false,
                 vdisp_err_open: false,
                 vdisp_add_open: false,
@@ -759,6 +803,9 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 theme_diy_open: false,
                 theme_save_due: None,
                 hosting_active: false,
+                remote_cfg: None,
+                admin_events: Arc::new(Mutex::new(Vec::new())),
+                deploy_opts: DeployExportOpts::default(),
             }
         },
     )
@@ -3004,10 +3051,15 @@ fn sub_line(d: &Dev, session: Option<SessionInfo>) -> (String, Color32, bool) {
                 PathKind::Public => tr(" · 正在尝试直连", " · Finding Direct"),
                 PathKind::None => "",
             };
-            let label = if is_en() {
-                format!("Online · {:.0} ms{way}", rtt_ms.max(1.0))
+            let ver = if d.version.is_empty() {
+                String::new()
             } else {
-                format!("在线 · {:.0} ms{way}", rtt_ms.max(1.0))
+                format!(" · v{}", d.version)
+            };
+            let label = if is_en() {
+                format!("Online · {:.0} ms{way}{ver}", rtt_ms.max(1.0))
+            } else {
+                format!("在线 · {:.0} ms{way}{ver}", rtt_ms.max(1.0))
             };
             (label, pal().text3, false)
         }
@@ -3886,6 +3938,7 @@ impl host::LobbyApp for App {
         }
         let snap = self.b.snap();
         self.host_only = snap.host_only;
+        self.fleet_mode = snap.fleet_mode;
         self.hosting_active = snap.hosting.is_some();
         self.take_notices(&snap);
         if let Some(res) = self.net_check.take_fix_done() {
@@ -3899,19 +3952,85 @@ impl host::LobbyApp for App {
                 }
             }
         }
+        let drained: Vec<_> = self
+            .admin_events
+            .lock()
+            .map(|mut evs| evs.drain(..).collect())
+            .unwrap_or_default();
+        for ev in drained {
+            match ev {
+                RemoteAdminEvent::Toast { tone, text } => self.toast(tone, text),
+                RemoteAdminEvent::ConfigLoaded { id, result } => {
+                    if let Some(m) = self.remote_cfg.as_mut().filter(|m| m.id == id) {
+                        m.loading = false;
+                        match result {
+                            Ok(text) => {
+                                m.error = None;
+                                m.relays.clear();
+                                for line in text.lines() {
+                                    let Some((k, v)) = line.split_once('=') else { continue };
+                                    let v = v.trim();
+                                    match k.trim() {
+                                        "version" => m.version = v.to_string(),
+                                        "service" => m.service = v == "1",
+                                        "relay" if !v.is_empty() => m.relays.push(v.to_string()),
+                                        "relay_primary" => m.relay_primary = v == "1",
+                                        "public_relays" => m.public_relays = v != "0",
+                                        "lan_visible" => m.lan_visible = v != "0",
+                                        "boot_online" => m.boot_online = v != "0",
+                                        "lock_control" => m.lock_control = v != "0",
+                                        "stay_awake" => m.stay_awake = v != "0",
+                                        "host_only" => m.host_only = v == "1",
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            Err(err) => m.error = Some(err),
+                        }
+                    }
+                }
+                RemoteAdminEvent::ConfigSaved { id, result } => {
+                    if let Some(m) = self.remote_cfg.as_mut().filter(|m| m.id == id) {
+                        m.saving = false;
+                        match result {
+                            Ok(_) => {
+                                let dev_name = m.name.clone();
+                                self.remote_cfg = None;
+                                let msg = if is_en() {
+                                    format!("Updated remote config for \"{dev_name}\"")
+                                } else {
+                                    format!("已更新「{dev_name}」的远程配置")
+                                };
+                                self.toast(Tone::Ok, msg);
+                            }
+                            Err(err) => m.error = Some(err),
+                        }
+                    }
+                }
+            }
+        }
         if let Some(stage) = self.self_update.take_ready() {
-            let active = !self.b.sessions().is_empty() || snap.hosting.is_some() || snap.asking.is_some();
-            if active {
-                let msg = tr("当前有远控连接，请先断开后再更新", "Disconnect active remote sessions before updating");
+            let controlling_others = !self.b.sessions().is_empty();
+            let being_controlled = snap.hosting.is_some();
+            if controlling_others {
+                let msg = tr("当前正在远控其他设备，请先关闭远控窗口后再更新", "Close active viewer windows before updating");
                 self.self_update.fail(msg.into());
                 self.toast(Tone::Warn, msg);
             } else {
                 let svc = self.b.service_installed() && !self.b.service_other();
-                self.b.prepare_for_self_update();
-                if let Err(e) = crate::update::launch_apply_and_exit(&stage, svc, true) {
+                if being_controlled
+                    && let Err(e) = crate::update::can_apply_unattended(svc)
+                {
                     let msg = format!("{e:#}");
                     self.self_update.fail(msg.clone());
-                    self.toast(Tone::Err, msg);
+                    self.toast(Tone::Warn, msg);
+                } else {
+                    self.b.prepare_for_self_update();
+                    if let Err(e) = crate::update::launch_apply_and_exit(&stage, svc, true) {
+                        let msg = format!("{e:#}");
+                        self.self_update.fail(msg.clone());
+                        self.toast(Tone::Err, msg);
+                    }
                 }
             }
         }
@@ -3919,7 +4038,9 @@ impl host::LobbyApp for App {
             self.paste_anywhere(&ctx);
         }
         let esc = ctx.memory(|m| m.focused().is_none()) && ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        if esc && self.confirm.is_some() {
+        if esc && self.remote_cfg.is_some() {
+            self.remote_cfg = None;
+        } else if esc && self.confirm.is_some() {
             self.confirm = None;
         } else if esc && self.qr.is_some() {
             self.qr = None;
@@ -4005,6 +4126,7 @@ impl host::LobbyApp for App {
         self.qr_popover(&ctx, &snap);
         self.toasts(&ctx, content);
         self.confirm_dialog(&ctx);
+        self.remote_config_dialog(&ctx, &snap);
         ctx.request_repaint_after(Duration::from_secs(1));
     }
 }
@@ -5733,6 +5855,25 @@ impl App {
                 self.toast(Tone::Err, msg);
             }
         }
+        if can_term && d.listed {
+            let upd_sub = if d.version.is_empty() {
+                None
+            } else if crate::update::is_newer(crate::update::APP_VERSION, &d.version) {
+                Some(tr("有新版", "Outdated"))
+            } else {
+                None
+            };
+            if menu_item_enabled(ui, Some(ic::REFRESH), tr("远程升级", "Remote Update"), upd_sub, false, false, online).clicked() {
+                ui.close();
+                self.trigger_remote_update(ui.ctx(), d.id, d.name.clone());
+            }
+            if self.fleet_mode
+                && menu_item_enabled(ui, Some(ic::GEAR), tr("远程配置", "Remote Config"), None, false, false, online).clicked()
+            {
+                ui.close();
+                self.open_remote_config(ui.ctx(), d.id, d.name.clone());
+            }
+        }
         if d.listed {
             if menu_item(ui, Some(ic::RENAME), tr("重命名", "Rename"), None, false, false).clicked() {
                 self.renaming = Some((d.id, d.name.clone()));
@@ -5864,6 +6005,350 @@ impl App {
             self.delete(c);
         } else if cancel {
             self.confirm = None;
+        }
+    }
+
+    fn build_deploy_config(&self, snap: &Snap) -> crate::deploy::DeployConfig {
+        let mut relays = Vec::new();
+        for r in &snap.relays {
+            if !r.url.is_empty() {
+                relays.push(r.url.clone());
+            }
+        }
+        let relay_primary = snap.relays.first().is_some_and(|r| r.state == "home" || r.state == "pdown");
+        crate::deploy::DeployConfig {
+            name: None,
+            allow: if snap.me.is_empty() { Vec::new() } else { vec![snap.me.clone()] },
+            relays,
+            relay_primary: if snap.relays.is_empty() { None } else { Some(relay_primary) },
+            public_relays: Some(snap.public),
+            lan_visible: Some(snap.lan),
+            boot_online: Some(true),
+            lock_control: Some(snap.lock),
+            stay_awake: Some(snap.awake),
+            host_only: Some(self.deploy_opts.host_only),
+            install_service: self.deploy_opts.install_service,
+            open_lobby: self.deploy_opts.open_lobby,
+        }
+    }
+
+    fn push_admin_event(events: &Arc<Mutex<Vec<RemoteAdminEvent>>>, ctx: &egui::Context, ev: RemoteAdminEvent) {
+        if let Ok(mut q) = events.lock() {
+            q.push(ev);
+        }
+        ctx.request_repaint();
+    }
+
+    fn trigger_remote_update(&mut self, ctx: &egui::Context, id: EndpointId, name: String) {
+        if super::backend::PREVIEW {
+            self.b.preview_only();
+            return;
+        }
+        let msg = if is_en() {
+            format!("Requesting update on \"{name}\"…")
+        } else {
+            format!("正在通知「{name}」检查并更新…")
+        };
+        self.toast(Tone::Info, msg);
+        let b = self.b.clone();
+        let events = self.admin_events.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let res = b.request(&format!("admin-trigger-update\t{id}"));
+            let (tone, text) = match res {
+                Ok(body) => {
+                    let line = body.trim();
+                    if let Some(ver) = line.strip_prefix("updating\t") {
+                        let t = if is_en() {
+                            format!("\"{name}\" is updating to v{ver} and will reconnect automatically")
+                        } else {
+                            format!("「{name}」正在更新至 v{ver}，完成后将自动恢复在线")
+                        };
+                        (Tone::Ok, t)
+                    } else if let Some(ver) = line.strip_prefix("up_to_date\t") {
+                        let t = if is_en() {
+                            format!("\"{name}\" is already up to date (v{ver})")
+                        } else {
+                            format!("「{name}」已是最新版本（v{ver}）")
+                        };
+                        (Tone::Info, t)
+                    } else {
+                        (Tone::Ok, format!("「{name}」: {line}"))
+                    }
+                }
+                Err(e) => {
+                    let t = if is_en() {
+                        format!("Remote update for \"{name}\" failed: {e:#}")
+                    } else {
+                        format!("「{name}」远程升级失败：{e:#}")
+                    };
+                    (Tone::Warn, t)
+                }
+            };
+            Self::push_admin_event(&events, &ctx, RemoteAdminEvent::Toast { tone, text });
+        });
+    }
+
+    fn trigger_batch_remote_update(&mut self, ctx: &egui::Context, targets: Vec<(EndpointId, String)>) {
+        if super::backend::PREVIEW {
+            self.b.preview_only();
+            return;
+        }
+        let count = targets.len();
+        let msg = if is_en() {
+            format!("Triggering remote update on {count} online device(s)…")
+        } else {
+            format!("正在向 {count} 台在线设备下发更新指令…")
+        };
+        self.toast(Tone::Info, msg);
+        let b = self.b.clone();
+        let events = self.admin_events.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut ok = 0usize;
+            let mut up_to_date = 0usize;
+            let mut failed = 0usize;
+            for (id, _) in targets {
+                match b.request(&format!("admin-trigger-update\t{id}")) {
+                    Ok(body) if body.trim().starts_with("up_to_date\t") => up_to_date += 1,
+                    Ok(_) => ok += 1,
+                    Err(_) => failed += 1,
+                }
+            }
+            let tone = if failed > 0 && ok == 0 { Tone::Warn } else { Tone::Ok };
+            let text = if is_en() {
+                format!("Batch update: {ok} updating, {up_to_date} up to date, {failed} failed")
+            } else {
+                format!("批量升级完成：{ok} 台更新中，{up_to_date} 台已是最新，{failed} 台失败")
+            };
+            Self::push_admin_event(&events, &ctx, RemoteAdminEvent::Toast { tone, text });
+        });
+    }
+
+    fn sync_relays_to_all(&mut self, ctx: &egui::Context, snap: &Snap, targets: Vec<(EndpointId, String)>) {
+        if super::backend::PREVIEW {
+            self.b.preview_only();
+            return;
+        }
+        let mut lines = vec![
+            "clear_relays=1".to_string(),
+            format!("public_relays={}", snap.public as u8),
+        ];
+        let primary = snap.relays.first().is_some_and(|r| r.state == "home" || r.state == "pdown");
+        lines.push(format!("relay_primary={}", primary as u8));
+        for r in &snap.relays {
+            if !r.url.is_empty() {
+                lines.push(format!("relay={}", r.url));
+            }
+        }
+        let encoded_payload = lines.join("\\n");
+        let count = targets.len();
+        let msg = if is_en() {
+            format!("Syncing relay config to {count} online device(s)…")
+        } else {
+            format!("正在同步中转配置到 {count} 台在线设备…")
+        };
+        self.toast(Tone::Info, msg);
+        let b = self.b.clone();
+        let events = self.admin_events.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut ok = 0usize;
+            let mut failed = 0usize;
+            for (id, _) in targets {
+                match b.request(&format!("admin-set-config\t{id}\t{encoded_payload}")) {
+                    Ok(_) => ok += 1,
+                    Err(_) => failed += 1,
+                }
+            }
+            let tone = if failed > 0 && ok == 0 { Tone::Warn } else { Tone::Ok };
+            let text = if is_en() {
+                format!("Relay sync finished: {ok} succeeded, {failed} failed")
+            } else {
+                format!("中转配置同步完成：{ok} 台成功，{failed} 台失败")
+            };
+            Self::push_admin_event(&events, &ctx, RemoteAdminEvent::Toast { tone, text });
+        });
+    }
+
+    fn open_remote_config(&mut self, ctx: &egui::Context, id: EndpointId, name: String) {
+        if super::backend::PREVIEW {
+            self.b.preview_only();
+            return;
+        }
+        self.remote_cfg = Some(RemoteConfigModal {
+            id,
+            name,
+            loading: true,
+            saving: false,
+            version: String::new(),
+            service: false,
+            relays: Vec::new(),
+            relay_primary: false,
+            public_relays: true,
+            lan_visible: true,
+            boot_online: true,
+            lock_control: true,
+            stay_awake: true,
+            host_only: false,
+            sync_local_relays: false,
+            error: None,
+        });
+        let b = self.b.clone();
+        let events = self.admin_events.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = b.request(&format!("admin-get-config\t{id}")).map_err(|e| format!("{e:#}"));
+            Self::push_admin_event(&events, &ctx, RemoteAdminEvent::ConfigLoaded { id, result });
+        });
+    }
+
+    fn remote_config_dialog(&mut self, ctx: &egui::Context, snap: &Snap) {
+        if self.remote_cfg.is_none() {
+            return;
+        }
+        let screen = ctx.content_rect();
+        let scrim = if theme::light() { rgba(0xe4e5e9, 0.38) } else { rgba(0x020308, 0.48) };
+        egui::Area::new(Id::new("remote-cfg-veil"))
+            .order(Order::Foreground)
+            .fixed_pos(screen.min)
+            .fade_in(false)
+            .show(ctx, |ui| {
+                let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(r, 0.0, scrim);
+            });
+
+        let width = 440.0f32.min(screen.width() * 0.92);
+        let mut close_modal = false;
+        let mut do_save = false;
+        let mut save_payload: Option<(EndpointId, String)> = None;
+
+        egui::Area::new(Id::new("remote-cfg-dlg"))
+            .order(Order::Tooltip)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .fade_in(false)
+            .show(ctx, |ui| {
+                let bg = ui.painter().add(egui::Shape::Noop);
+                let frame = Frame::new().inner_margin(22).show(ui, |ui| {
+                    ui.set_width(width - 44.0);
+                    let m = self.remote_cfg.as_mut().unwrap();
+                    let title = if is_en() {
+                        format!("Remote Config · {}", m.name)
+                    } else {
+                        format!("远程配置 · {}", m.name)
+                    };
+                    ui.add(egui::Label::new(RichText::new(title).font(bold(16.0)).color(pal().text)).wrap());
+                    let meta = if m.loading {
+                        tr("正在读取对方配置…", "Loading remote config…").to_string()
+                    } else {
+                        let svc = if m.service { tr("后台服务运行中", "Service running") } else { tr("普通模式", "User mode") };
+                        let ver = if m.version.is_empty() { "?" } else { m.version.as_str() };
+                        format!("v{ver} · {svc} · {} {}", m.relays.len(), tr("个自建中转", "private relay(s)"))
+                    };
+                    ui.add(egui::Label::new(RichText::new(meta).size(12.5).color(pal().text2)).wrap());
+                    ui.add_space(12.0);
+
+                    if let Some(err) = &m.error {
+                        ui.add(egui::Label::new(RichText::new(err).size(12.5).color(pal().danger)).wrap());
+                        ui.add_space(10.0);
+                    }
+
+                    if !m.loading && m.error.is_none() {
+                        let rows: [(&str, &str, &mut bool); 7] = [
+                            ("rc-pub", tr("公网中转辅助", "Public relay assist"), &mut m.public_relays),
+                            ("rc-lan", tr("局域网发现", "LAN discovery"), &mut m.lan_visible),
+                            ("rc-boot", tr("开机自动上线", "Start with Windows"), &mut m.boot_online),
+                            ("rc-lock", tr("锁屏状态允许控制", "Control on lock screen"), &mut m.lock_control),
+                            ("rc-awake", tr("插电时保持唤醒", "Keep awake on AC power"), &mut m.stay_awake),
+                            ("rc-host", tr("仅被控模式（隐藏主控入口）", "Host-only mode"), &mut m.host_only),
+                            ("rc-sync", tr("同时把本机中转列表同步过去", "Also sync this PC's relay list"), &mut m.sync_local_relays),
+                        ];
+                        for (id_tag, label, val) in rows {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(label).size(13.0).color(pal().text));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    switch(ui, val, !m.saving, id_tag);
+                                });
+                            });
+                            ui.add_space(6.0);
+                        }
+                    }
+
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.add_space(ui.available_width() - 2.0 * 96.0 - 8.0);
+                        if Btn::new(tr("取消", "Cancel")).height(36.0).min_width(96.0).show(ui).clicked() {
+                            close_modal = true;
+                        }
+                        let save_lbl = if m.saving { tr("保存中…", "Saving…") } else { tr("保存配置", "Save") };
+                        if Btn::new(save_lbl)
+                            .look(Look::Primary)
+                            .enabled(!m.loading && !m.saving && m.error.is_none())
+                            .height(36.0)
+                            .min_width(96.0)
+                            .show(ui)
+                            .clicked()
+                        {
+                            do_save = true;
+                        }
+                    });
+
+                    if do_save {
+                        m.saving = true;
+                        let mut lines = vec![
+                            format!("public_relays={}", m.public_relays as u8),
+                            format!("lan_visible={}", m.lan_visible as u8),
+                            format!("boot_online={}", m.boot_online as u8),
+                            format!("lock_control={}", m.lock_control as u8),
+                            format!("stay_awake={}", m.stay_awake as u8),
+                            format!("host_only={}", m.host_only as u8),
+                        ];
+                        if m.sync_local_relays {
+                            lines.push("clear_relays=1".into());
+                            let primary = snap.relays.first().is_some_and(|r| r.state == "home" || r.state == "pdown");
+                            lines.push(format!("relay_primary={}", primary as u8));
+                            for r in &snap.relays {
+                                if !r.url.is_empty() {
+                                    lines.push(format!("relay={}", r.url));
+                                }
+                            }
+                        }
+                        save_payload = Some((m.id, lines.join("\\n")));
+                    }
+                });
+                let rect = frame.response.rect;
+                let (far, near) = if theme::light() {
+                    (
+                        chrome_shadow(rect.shrink(24.0).translate(vec2(0.0, 40.0)), 22.0, 200.0, rgba(0x282c36, 0.32)),
+                        chrome_shadow(rect.translate(vec2(0.0, 10.0)), 22.0, 60.0, rgba(0x282c36, 0.1)),
+                    )
+                } else {
+                    (
+                        chrome_shadow(rect.shrink(20.0).translate(vec2(0.0, 40.0)), 22.0, 200.0, rgba(0x000000, 0.7)),
+                        chrome_shadow(rect.translate(vec2(0.0, 12.0)), 22.0, 64.0, rgba(0x000000, 0.35)),
+                    )
+                };
+                let fill = egui::Shape::Rect(egui::epaint::RectShape::new(
+                    rect,
+                    22.0,
+                    pal().pop,
+                    Stroke::new(1.0, pal().stroke),
+                    StrokeKind::Inside,
+                ));
+                ui.painter().set(bg, egui::Shape::Vec(vec![far, near, fill, chrome_top_light(rect, 22.0, pal().btn_rim)]));
+            });
+
+        if close_modal {
+            self.remote_cfg = None;
+        } else if let Some((id, payload)) = save_payload {
+            let b = self.b.clone();
+            let events = self.admin_events.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let result = b.request(&format!("admin-set-config\t{id}\t{payload}")).map_err(|e| format!("{e:#}"));
+                Self::push_admin_event(&events, &ctx, RemoteAdminEvent::ConfigSaved { id, result });
+            });
         }
     }
 
@@ -6340,8 +6825,116 @@ impl App {
             self.skill_state = crate::term::skill_state();
         }
 
+        if !self.host_only && snap.fleet_mode {
+            let online_pcs: Vec<(EndpointId, String, String)> = snap
+                .devs
+                .iter()
+                .filter(|d| d.listed && !d.phone && matches!(d.status, Status::Online { .. }))
+                .map(|d| (d.id, d.name.clone(), d.version.clone()))
+                .collect();
+            let outdated_count = online_pcs
+                .iter()
+                .filter(|(_, _, v)| v.is_empty() || crate::update::is_newer(crate::update::APP_VERSION, v))
+                .count();
+            set_head(
+                ui,
+                tr("远程运维与批量部署", "Fleet Management & Batch Deploy"),
+                Some(tr(
+                    "仅对已设本机为「我的设备」（免确认）的在线电脑生效，升级均为手动触发",
+                    "Applies only to online PCs that auto-accept this computer; updates are strictly manual",
+                )),
+            );
+            group(ui, |ui| {
+                let batch_desc = if is_en() {
+                    format!("{} online PC(s), {} older/unknown version", online_pcs.len(), outdated_count)
+                } else {
+                    format!("当前 {} 台在线电脑，其中 {} 台版本较旧或未知", online_pcs.len(), outdated_count)
+                };
+                Item::new(Lead::Icon(ic::REFRESH), tr("批量远程升级", "Batch Remote Update"))
+                    .desc(&batch_desc)
+                    .first(true)
+                    .show(ui, |ui| {
+                        let targets: Vec<(EndpointId, String)> = online_pcs
+                            .iter()
+                            .filter(|(_, _, v)| v.is_empty() || crate::update::is_newer(crate::update::APP_VERSION, v))
+                            .map(|(id, name, _)| (*id, name.clone()))
+                            .collect();
+                        if Btn::new(tr("升级旧版设备", "Update Outdated"))
+                            .enabled(!targets.is_empty())
+                            .show(ui)
+                            .clicked()
+                        {
+                            self.trigger_batch_remote_update(ui.ctx(), targets);
+                        }
+                    });
+                let sync_desc = if snap.relays.is_empty() {
+                    tr("同步本机公网中转开关到全部在线设备", "Sync public relay setting to all online PCs")
+                } else {
+                    tr("把本机自建中转列表和策略同步到全部在线设备", "Sync this PC's private relays and policy to all online PCs")
+                };
+                Item::new(Lead::Icon(ic::SERVER), tr("批量同步中转配置", "Sync Relay Config"))
+                    .desc(sync_desc)
+                    .show(ui, |ui| {
+                        let targets: Vec<(EndpointId, String)> =
+                            online_pcs.iter().map(|(id, name, _)| (*id, name.clone())).collect();
+                        if Btn::new(tr("同步到全部在线设备", "Sync to Online PCs"))
+                            .enabled(!targets.is_empty())
+                            .show(ui)
+                            .clicked()
+                        {
+                            self.sync_relays_to_all(ui.ctx(), snap, targets);
+                        }
+                    });
+                Item::new(Lead::Icon(ic::SHIELD), tr("批量部署：仅被控模式", "Batch Deploy: Host-Only"))
+                    .desc(tr("部署后的电脑隐藏主控入口，只接受远控", "Provisioned PCs hide viewer UI and only accept control"))
+                    .show(ui, |ui| {
+                        switch(ui, &mut self.deploy_opts.host_only, true, "deploy-host-only");
+                    });
+                Item::new(Lead::Icon(ic::SERVICE), tr("批量部署：安装后台服务", "Batch Deploy: Install Service"))
+                    .desc(tr("自动安装系统服务，支持开机上线与锁屏/UAC 远控", "Install Windows service for boot-online, lock screen & UAC"))
+                    .show(ui, |ui| {
+                        switch(ui, &mut self.deploy_opts.install_service, true, "deploy-install-svc");
+                    });
+                Item::new(Lead::Icon(ic::COPY), tr("导出批量部署配置", "Export Batch Deploy Config"))
+                    .desc(tr(
+                        "生成含本机免确认授权与当前中转的 deploy.toml，放 exe 同目录双击或运行 deploy 命令即可",
+                        "Generate deploy.toml with this PC pre-authorized and current relays; place next to exe or run `deploy`",
+                    ))
+                    .show(ui, |ui| {
+                        if Btn::new(tr("导出 deploy.toml", "Export deploy.toml")).show(ui).clicked() {
+                            let cfg = self.build_deploy_config(snap);
+                            let content = crate::deploy::render_deploy_toml(&cfg);
+                            match crate::install::live_exe()
+                                .map(|e| e.with_file_name("deploy.toml"))
+                                .and_then(|p| std::fs::write(&p, content).map(|_| p).map_err(Into::into))
+                            {
+                                Ok(path) => {
+                                    let msg = if is_en() {
+                                        format!("Saved {}", path.display())
+                                    } else {
+                                        format!("已导出至 {}", path.display())
+                                    };
+                                    self.toast(Tone::Ok, msg);
+                                }
+                                Err(e) => self.toast(Tone::Err, format!("{e:#}")),
+                            }
+                        }
+                        if Btn::new(tr("复制 PowerShell 命令", "Copy PowerShell")).look(Look::Primary).show(ui).clicked() {
+                            let cfg = self.build_deploy_config(snap);
+                            let ps = crate::deploy::render_powershell_command(&cfg);
+                            ui.ctx().copy_text(ps);
+                            self.toast(
+                                Tone::Ok,
+                                tr("已复制 PowerShell 部署命令", "Copied PowerShell deploy command"),
+                            );
+                        }
+                    });
+            });
+        }
+
         let phase = self.self_update.snapshot();
-        let active_session = !self.b.sessions().is_empty() || snap.hosting.is_some() || snap.asking.is_some();
+        let controlling_others = !self.b.sessions().is_empty();
+        let being_controlled = snap.hosting.is_some();
         let title = format!("Remote Control v{}", crate::update::APP_VERSION);
         let desc = match &phase {
             UpdatePhase::Idle => tr("仅支持手动检查更新，不在后台自动弹窗", "Check for updates manually; never prompts in background").to_string(),
@@ -6409,13 +7002,26 @@ impl App {
                         self.self_update.start_check(ui.ctx());
                     }
                     if Btn::new(tr("立即更新", "Update Now")).look(Look::Primary).show(ui).clicked() {
-                        if active_session {
+                        if controlling_others {
                             self.toast(
                                 Tone::Warn,
-                                tr("当前有远控连接，请先断开后再更新", "Disconnect active remote sessions before updating"),
+                                tr("当前正在远控其他设备，请先关闭远控窗口后再更新", "Close active viewer windows before updating"),
                             );
                         } else {
-                            self.self_update.start_download(ui.ctx(), m.clone());
+                            let svc = self.b.service_installed() && !self.b.service_other();
+                            if being_controlled
+                                && let Err(e) = crate::update::can_apply_unattended(svc)
+                            {
+                                self.toast(Tone::Warn, format!("{e:#}"));
+                            } else {
+                                if being_controlled {
+                                    self.toast(
+                                        Tone::Info,
+                                        tr("正在下载更新，完成后将短暂断开并自动重连", "Downloading update; remote session will reconnect automatically"),
+                                    );
+                                }
+                                self.self_update.start_download(ui.ctx(), m.clone());
+                            }
                         }
                     }
                 }
@@ -7772,6 +8378,7 @@ mod tests {
             ask: Ask::None,
             phone,
             form: 0,
+            version: String::new(),
         };
         for status in [
             Status::Online { rtt_ms: 12.0, path: PathKind::Direct },

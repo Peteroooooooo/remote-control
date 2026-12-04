@@ -136,6 +136,8 @@ struct Peer {
     phone: bool,
     /// Hardware form factor (`proto::FORM_*`), from hello/welcome or LAN discovery.
     form: u8,
+    /// App version reported in the peer's last hello or welcome (empty for older peers).
+    version: String,
     /// When its newest own meet connection to this computer was welcomed:
     /// one later than the last answer on this computer's connection means it
     /// may have given that one up (`talk`).
@@ -181,6 +183,7 @@ impl Peer {
             redial: 0,
             phone: false,
             form: proto::FORM_UNKNOWN,
+            version: String::new(),
             called: None,
             last_relay_upgrade: None,
         }
@@ -1091,14 +1094,17 @@ impl Shared {
                             if still_pending {
                                 match answer {
                                     Answer::Allow => sh.befriend(&mut st, from, true),
-                                    Answer::Deny | Answer::NoAnswer => {
+                                    Answer::Deny => {
                                         if let Some(p) = st.peers.get_mut(&from) {
                                             p.ask = Ask::None;
                                             p.say_no = true;
                                         }
                                         sh.ensure(&mut st, from);
                                     }
-                                    Answer::Cancelled => {}
+                                    // Timeout / missed popup: keep `Ask::In` pending for the lobby
+                                    // UI without sending EVENT_NO, so batch-deployed hosts are not
+                                    // rejected when nobody is at the controller screen.
+                                    Answer::NoAnswer | Answer::Cancelled => {}
                                 }
                             }
                         }
@@ -1110,7 +1116,22 @@ impl Shared {
                 if let Some(p) = st.peers.get_mut(&from) {
                     p.ask = Ask::None;
                 }
-                if ask == Ask::Out || listed {
+                let auto_allowed = st.store.get(&from).is_some_and(|d| d.auto_accept);
+                if auto_allowed {
+                    // Preserve pre-authorized ("My PC" / deploy.toml `allow`) entries
+                    // even if the peer declined a remember prompt; only stop pushing
+                    // EVENT_REMEMBER. Explicit removal still goes through revoke/forget.
+                    if let Some(d) = st.store.get_mut(&from)
+                        && d.tell
+                    {
+                        d.tell = false;
+                        self.save(st);
+                    }
+                    log!(
+                        "{} ({name}) declined remember prompt; keeping local auto-accept authorization",
+                        from.fmt_short()
+                    );
+                } else if ask == Ask::Out || listed {
                     log!("{} ({name}) did not agree to remember each other", from.fmt_short());
                     if listed && st.store.remove(&from) {
                         self.save(st);
@@ -1162,6 +1183,7 @@ impl Shared {
                 event,
                 platform: proto::PLATFORM_PC,
                 form: discovery::local_device_form(),
+                version: crate::update::APP_VERSION.to_string(),
             },
             event,
         )
@@ -1219,7 +1241,7 @@ impl Shared {
 
     /// `event`: where this computer stands in its list (see `heard`).
     #[allow(clippy::too_many_arguments)]
-    fn welcomed(self: &Arc<Self>, st: &mut St, id: &EndpointId, conn: &Connection, name: String, home: String, sent: u8, event: u8, platform: u8, form: u8) {
+    fn welcomed(self: &Arc<Self>, st: &mut St, id: &EndpointId, conn: &Connection, name: String, home: String, sent: u8, event: u8, platform: u8, form: u8, version: String) {
         if sent == meet::EVENT_FORGET {
             // Re-added (e.g. a freshly pasted connection code) while this delete
             // was in flight: keep the new peer state intact.
@@ -1251,6 +1273,9 @@ impl Shared {
             }
             if !home.is_empty() {
                 p.home = home.clone();
+            }
+            if !version.is_empty() {
+                p.version = version;
             }
             if p.conn.as_ref().is_none_or(|c| c.stable_id() != conn.stable_id()) {
                 p.conn = Some(conn.clone());
@@ -1350,7 +1375,7 @@ impl Shared {
 
     /// The answer to a hello from `from` (see `meet`).
     #[allow(clippy::too_many_arguments)]
-    fn on_hi(self: &Arc<Self>, from: EndpointId, conn: &Connection, name: String, home: String, token: Option<[u8; 8]>, event: u8, platform: u8, form: u8) -> Msg {
+    fn on_hi(self: &Arc<Self>, from: EndpointId, conn: &Connection, name: String, home: String, token: Option<[u8; 8]>, event: u8, platform: u8, form: u8, version: String) -> Msg {
         let mut st = self.st.lock().unwrap();
         let welcome = |st: &St, event: u8| Msg::MeetWelcome {
             name: st.settings.shown_name(),
@@ -1358,6 +1383,7 @@ impl Shared {
             event,
             platform: proto::PLATFORM_PC,
             form: discovery::local_device_form(),
+            version: crate::update::APP_VERSION.to_string(),
         };
         let name = clean(&name);
         if event == meet::EVENT_FORGET && token.is_none() {
@@ -1449,6 +1475,9 @@ impl Shared {
             let h = relay_urls(&home);
             if !h.is_empty() {
                 p.home = h;
+            }
+            if !version.is_empty() {
+                p.version = version;
             }
         }
         self.said_platform(&mut st, &from, platform, form);
@@ -1914,8 +1943,41 @@ impl Node {
 
     /// One request from the lobby (see the module comment and `lobby`).
     pub fn request(&self, line: &str) -> String {
-        let _rt = self.sh.rt.enter();
         let f: Vec<&str> = line.split('\t').collect();
+        let parse_id = |i: usize| f.get(i).and_then(|s| s.trim().parse::<EndpointId>().ok());
+        match f[0] {
+            "prepare-update" => {
+                self.sh.rt.block_on(self.stop_for_handoff());
+                return "ok\n".into();
+            }
+            "admin-get-config" => {
+                return match parse_id(1) {
+                    Some(id) => self.format_admin_res(self.admin_call(id, proto::ADMIN_GET_CONFIG, String::new(), Duration::from_secs(10))),
+                    None => "err\tbad id\n".into(),
+                };
+            }
+            "admin-set-config" => {
+                let payload = f.get(2).copied().unwrap_or("").replace("\\n", "\n");
+                return match parse_id(1) {
+                    Some(id) => self.format_admin_res(self.admin_call(id, proto::ADMIN_SET_CONFIG, payload, Duration::from_secs(15))),
+                    None => "err\tbad id\n".into(),
+                };
+            }
+            "admin-check-update" => {
+                return match parse_id(1) {
+                    Some(id) => self.format_admin_res(self.admin_call(id, proto::ADMIN_CHECK_UPDATE, String::new(), Duration::from_secs(20))),
+                    None => "err\tbad id\n".into(),
+                };
+            }
+            "admin-trigger-update" => {
+                return match parse_id(1) {
+                    Some(id) => self.format_admin_res(self.admin_call(id, proto::ADMIN_TRIGGER_UPDATE, String::new(), Duration::from_secs(190))),
+                    None => "err\tbad id\n".into(),
+                };
+            }
+            _ => {}
+        }
+        let _rt = self.sh.rt.enter();
         let id = |i: usize| f.get(i).and_then(|s| s.trim().parse::<EndpointId>().ok());
         let r = match f[0] {
             "snapshot" => Ok(self.snapshot(true, f.get(1).copied())),
@@ -1972,6 +2034,7 @@ impl Node {
                     "awake" => Ok(self.settings(|s| s.stay_awake = on)),
                     "host-only" => Ok(self.settings(|s| s.host_only = on)),
                     "hide-trans-tip" => Ok(self.settings(|s| s.hide_trans_tip = on)),
+                    "fleet" => Ok(self.settings(|s| s.fleet_mode = on)),
                     _ => Err(anyhow!("unknown settings key {key}")),
                 }
             }
@@ -2088,7 +2151,7 @@ impl Node {
         );
         let s = &st.settings;
         out += &format!(
-            "settings\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "settings\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             s.shown_name(),
             s.name,
             s.public_relays as u8,
@@ -2101,6 +2164,7 @@ impl Node {
             s.theme.as_str(),
             s.hide_trans_tip as u8,
             s.theme_axes.as_str(),
+            s.fleet_mode as u8,
         );
         // In the order of the list. home: the primary, answering; pdown: the
         // primary, not answering (the 4th field: the relay with the shortest
@@ -2635,6 +2699,196 @@ impl Node {
         self.sh.settings_changed(&mut st, before);
         String::new()
     }
+
+    fn format_admin_res(&self, r: Result<String>) -> String {
+        match r {
+            Ok(body) => format!("ok\n{body}"),
+            Err(e) => format!("err\t{}\n", format!("{e:#}").replace(['\t', '\n'], " ")),
+        }
+    }
+
+    fn admin_call(&self, id: EndpointId, kind: u8, payload: String, wait: Duration) -> Result<String> {
+        let conn = {
+            let st = self.sh.st.lock().unwrap();
+            st.peers
+                .get(&id)
+                .and_then(|p| p.conn.as_ref().filter(|c| c.close_reason().is_none()).cloned())
+        }
+        .ok_or_else(|| anyhow!("{}", crate::i18n::tr("目标设备当前不在线", "Target device is offline")))?;
+        let (ok, resp) = self.sh.rt.block_on(meet::ask_admin(&conn, kind, payload, wait))?;
+        if ok {
+            Ok(resp)
+        } else {
+            Err(anyhow!("{resp}"))
+        }
+    }
+}
+
+impl Shared {
+    fn admin_config_text(&self) -> String {
+        let st = self.st.lock().unwrap();
+        let s = &st.settings;
+        let mut out = String::new();
+        out += &format!("version={}\n", crate::update::APP_VERSION);
+        out += &format!("service={}\n", self.opts.service as u8);
+        out += &format!("name={}\n", clean(&s.name));
+        out += &format!("shown_name={}\n", s.shown_name());
+        for r in &s.relays {
+            out += &format!("relay={}\n", url_list(r));
+        }
+        out += &format!("relay_primary={}\n", s.primary as u8);
+        out += &format!("public_relays={}\n", s.public_relays as u8);
+        out += &format!("lan_visible={}\n", s.lan_visible as u8);
+        out += &format!("boot_online={}\n", s.boot_online as u8);
+        out += &format!("lock_control={}\n", s.lock_control as u8);
+        out += &format!("stay_awake={}\n", s.stay_awake as u8);
+        out += &format!("host_only={}\n", s.host_only as u8);
+        out
+    }
+
+    async fn apply_admin_config(self: &Arc<Self>, payload: &str) -> Result<String> {
+        let mut relay_codes: Vec<String> = Vec::new();
+        let mut clear_relays = false;
+        {
+            let mut st = self.st.lock().unwrap();
+            let before = relays_of(&st.settings, &st.relay_active);
+            let before_boot = st.settings.boot_online;
+            for line in payload.lines() {
+                let Some((k, v)) = line.split_once('=') else { continue };
+                let v = v.trim();
+                match k.trim() {
+                    "name" => st.settings.name = clean(v),
+                    "public_relays" => st.settings.public_relays = v != "0" && v != "false",
+                    "lan_visible" => st.settings.lan_visible = v != "0" && v != "false",
+                    "boot_online" => st.settings.boot_online = v != "0" && v != "false",
+                    "lock_control" => st.settings.lock_control = v != "0" && v != "false",
+                    "stay_awake" => st.settings.stay_awake = v != "0" && v != "false",
+                    "host_only" => st.settings.host_only = v == "1" || v == "true",
+                    "relay_primary" => st.settings.primary = v == "1" || v == "true",
+                    "clear_relays" if v == "1" || v == "true" => clear_relays = true,
+                    "relay_code" if !v.is_empty() => relay_codes.push(v.to_string()),
+                    "relay" => {
+                        let urls = relay_urls(v);
+                        if !urls.is_empty() && !st.settings.relays.iter().flatten().any(|u| urls.contains(u)) {
+                            st.settings.relays.push(urls);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if clear_relays {
+                st.settings.relays.clear();
+                st.settings.primary = false;
+            }
+            crate::power::STAY_AWAKE.store(st.settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
+            if self.opts.service
+                && before_boot != st.settings.boot_online
+                && let Err(e) = crate::install::set_auto_start(st.settings.boot_online)
+            {
+                log!("remote admin set_auto_start: {e:#}");
+            }
+            self.settings_changed(&mut st, before);
+        }
+        // Join any supplied `rcr1...` relay codes asynchronously.
+        for code in relay_codes {
+            let parsed = rc_ident::relay_code::RelayCode::decode(&code).context("invalid relay code")?;
+            let urls: Vec<RelayUrl> = parsed.urls;
+            if urls.is_empty() {
+                return Err(anyhow!("relay code has no valid URLs"));
+            }
+            rc_relay::tls::learn_all(&urls);
+            let mut st = self.st.lock().unwrap();
+            let before = relays_of(&st.settings, &st.relay_active);
+            if !st.settings.relays.iter().flatten().any(|u| urls.contains(u)) {
+                st.settings.relays.push(urls);
+            }
+            self.settings_changed(&mut st, before);
+        }
+        Ok(self.admin_config_text())
+    }
+
+    async fn handle_admin(self: &Arc<Self>, from: EndpointId, kind: u8, payload: String) -> Msg {
+        let authorized = {
+            let st = self.st.lock().unwrap();
+            st.store.get(&from).is_some_and(|d| d.auto_accept)
+        };
+        if !authorized {
+            return Msg::AdminResp {
+                ok: false,
+                payload: crate::i18n::tr(
+                    "无权限：仅允许「我的电脑」（免确认）设备执行远程管理",
+                    "Unauthorized: only auto-accept (My PC) controllers may run remote management",
+                )
+                .into(),
+            };
+        }
+        match kind {
+            proto::ADMIN_GET_CONFIG => Msg::AdminResp { ok: true, payload: self.admin_config_text() },
+            proto::ADMIN_SET_CONFIG => match self.apply_admin_config(&payload).await {
+                Ok(cfg) => Msg::AdminResp { ok: true, payload: cfg },
+                Err(e) => Msg::AdminResp { ok: false, payload: format!("{e:#}") },
+            },
+            proto::ADMIN_CHECK_UPDATE => match crate::update::check().await {
+                Ok(crate::update::CheckResult::UpToDate { current }) => {
+                    Msg::AdminResp { ok: true, payload: format!("up_to_date\t{current}") }
+                }
+                Ok(crate::update::CheckResult::Available(m)) => {
+                    let note = m.notes.lines().next().unwrap_or("").trim();
+                    Msg::AdminResp { ok: true, payload: format!("available\t{}\t{note}", m.version) }
+                }
+                Err(e) => Msg::AdminResp { ok: false, payload: format!("{e:#}") },
+            },
+            proto::ADMIN_TRIGGER_UPDATE => {
+                let svc = crate::update::service_uses_current_exe();
+                if let Err(e) = crate::update::can_apply_unattended(svc) {
+                    return Msg::AdminResp { ok: false, payload: format!("{e:#}") };
+                }
+                match crate::update::check().await {
+                    Ok(crate::update::CheckResult::UpToDate { current }) => {
+                        Msg::AdminResp { ok: true, payload: format!("up_to_date\t{current}") }
+                    }
+                    Ok(crate::update::CheckResult::Available(manifest)) => {
+                        let next_ver = manifest.version.trim().trim_start_matches('v').to_string();
+                        match crate::update::download_and_stage(&manifest, |_, _| {}).await {
+                            Ok(stage) => {
+                                let sh = self.clone();
+                                let open_lobby = !svc || {
+                                    let st = self.st.lock().unwrap();
+                                    self.lobby_open(&st)
+                                };
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(Duration::from_millis(250)).await;
+                                    {
+                                        let st = sh.st.lock().unwrap();
+                                        let _ = save_handoff(&handoff_path(&sh.opts.key), &st);
+                                    }
+                                    sh.close_meets(net::CLOSE_HANDOFF, b"handoff");
+                                    sh.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    for p in sh.st.lock().unwrap().peers.values() {
+                                        p.wake.notify_one();
+                                    }
+                                    host::close_sessions(net::CLOSE_HANDOFF);
+                                    sh.close_endpoint(HANDOFF_CLOSE_WAIT).await;
+                                    sh.privacy.shutdown(false);
+                                    if let Some(vd) = &sh.vdisplay {
+                                        vd.shutdown(true);
+                                    }
+                                    sh.lock.lock().unwrap().take();
+                                    if let Err(e) = crate::update::launch_apply_and_exit(&stage, svc, open_lobby) {
+                                        log!("remote trigger update launch failed: {e:#}");
+                                    }
+                                });
+                                Msg::AdminResp { ok: true, payload: format!("updating\t{next_ver}") }
+                            }
+                            Err(e) => Msg::AdminResp { ok: false, payload: format!("{e:#}") },
+                        }
+                    }
+                    Err(e) => Msg::AdminResp { ok: false, payload: format!("{e:#}") },
+                }
+            }
+            _ => Msg::AdminResp { ok: false, payload: format!("unknown admin kind {kind}") },
+        }
+    }
 }
 
 async fn apply_relays(ep: &Endpoint, before: &net::Relays, after: &net::Relays) {
@@ -2744,7 +2998,8 @@ fn row(st: &St, id: &EndpointId, listed: bool, auto: bool, name: &str) -> String
         .filter(|&f| f != proto::FORM_UNKNOWN)
         .or_else(|| st.store.get(id).map(|d| d.form))
         .unwrap_or(proto::FORM_UNKNOWN);
-    format!("dev\t{id}\t{}\t{}\t{met}\t{status}\t{rtt:.1}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\n", listed as u8, auto as u8)
+    let version = p.map(|p| p.version.as_str()).unwrap_or("");
+    format!("dev\t{id}\t{}\t{}\t{met}\t{status}\t{rtt:.1}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\t{version}\n", listed as u8, auto as u8)
 }
 
 /// Keeps a meet connection to `id` while it should have a card (see the module comment).
@@ -2931,10 +3186,37 @@ fn is_lan_temp(st: &St, id: &EndpointId) -> bool {
         && st.peers.get(id).is_some_and(|p| p.met == Some(Met::Lan))
 }
 
+/// Accepts incoming `AdminReq` streams on an outgoing meet connection so remote
+/// management works regardless of which peer initiated the meet connection.
+async fn serve_admin_on_outgoing(sh: Arc<Shared>, conn: Connection) {
+    let from = conn.remote_id();
+    loop {
+        match meet::next_hi(&conn).await {
+            Ok(Some((Msg::AdminReq { kind, payload }, send))) => {
+                let reply = sh.handle_admin(from, kind, payload).await;
+                if let Err(e) = meet::answer(send, &reply).await {
+                    log!("outgoing admin answer to {}: {e:#}", from.fmt_short());
+                    break;
+                }
+            }
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => break,
+        }
+    }
+}
+
 /// Says hello on `conn` (again whenever woken, and every `HELLO_AGAIN`
 /// status rounds, or `LAN_HELLO_AGAIN` for LAN-only temporary peers), keeping
 /// the status fresh, until the connection ends. Returns whether the other side refused.
 async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify) -> bool {
+    let admin_task = tokio::spawn(serve_admin_on_outgoing(sh.clone(), conn.clone()));
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _admin_guard = AbortOnDrop(admin_task);
     // When `conn` last answered a hello.
     let mut answered: Option<Instant> = None;
     let mut warmup = 8u32;
@@ -2967,11 +3249,11 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
             answered = Some(Instant::now());
         }
         match reply {
-            Ok(Msg::MeetWelcome { name, home, event, platform, form }) => {
+            Ok(Msg::MeetWelcome { name, home, event, platform, form, version }) => {
                 let (first, done) = {
                     let mut st = sh.st.lock().unwrap();
                     let first = sent != meet::EVENT_FORGET && st.peers.get(&id).is_none_or(|p| p.conn.is_none());
-                    sh.welcomed(&mut st, &id, conn, name.clone(), home, sent, event, platform, form);
+                    sh.welcomed(&mut st, &id, conn, name.clone(), home, sent, event, platform, form, version);
                     (first, sent == meet::EVENT_FORGET || !sh.wanted(&st, &id))
                 };
                 if first {
@@ -3157,7 +3439,7 @@ async fn serve_meet(sh: Arc<Shared>, conn: Connection) {
     let mut watching = false;
     loop {
         match meet::next_hi(&conn).await {
-            Ok(Some((Msg::MeetHi { name, home, token, event, platform, form }, send))) => {
+            Ok(Some((Msg::MeetHi { name, home, token, event, platform, form, version }, send))) => {
                 let forget = event == meet::EVENT_FORGET && token.is_none();
                 // A device met only on the LAN is let in for its LAN path;
                 // when its handshake finished over a relay, that path opens
@@ -3169,7 +3451,7 @@ async fn serve_meet(sh: Arc<Shared>, conn: Connection) {
                 if wait_lan && net::wait_lan_addr(&conn, Duration::from_millis(1500)).await.is_none() {
                     log!("{} ({name}) is not on this LAN yet: {}", from.fmt_short(), net::describe_paths(&conn));
                 }
-                let reply = sh.on_hi(from, &conn, name, home, token, event, platform, form);
+                let reply = sh.on_hi(from, &conn, name, home, token, event, platform, form, version);
                 let welcomed = matches!(reply, Msg::MeetWelcome { .. });
                 let refused_forgotten = matches!(reply, Msg::MeetRefuse { reason } if reason == meet::REFUSE_FORGOTTEN);
                 if let Err(e) = meet::answer(send, &reply).await {
@@ -3201,6 +3483,13 @@ async fn serve_meet(sh: Arc<Shared>, conn: Connection) {
                 if welcomed && !watching {
                     watching = true;
                     tokio::spawn(watch_incoming(sh.clone(), conn.clone()));
+                }
+            }
+            Ok(Some((Msg::AdminReq { kind, payload }, send))) => {
+                let reply = sh.handle_admin(from, kind, payload).await;
+                if let Err(e) = meet::answer(send, &reply).await {
+                    log!("admin answer to {}: {e:#}", from.fmt_short());
+                    break;
                 }
             }
             Ok(_) => break,
@@ -5707,5 +5996,53 @@ mod handoff_tests {
         // Once the retry succeeds, retry_at clears and unchanged list is no longer due.
         assert!(tr.note(Ok(()), &relay, "guest list", &list));
         assert!(!tr.due(&list, None));
+    }
+
+    #[test]
+    fn event_no_preserves_auto_accept_allow_but_removes_normal_listed_peer() {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "rc-event-no-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("device.key");
+        let mut opts = crate::host::HostArgs::defaults().node_options(false);
+        opts.key = key.clone();
+        opts.lan = false;
+        opts.manage_vdisplays = false;
+        let node = rt.block_on(Node::start(opts)).unwrap();
+        let allowed_peer = SecretKey::from_bytes(&[43u8; 32]).public();
+        let normal_peer = SecretKey::from_bytes(&[44u8; 32]).public();
+
+        // Pre-authorized controller (`auto_accept = true`, `tell = true`).
+        assert!(node.request(&format!("allow-device\t{allowed_peer}\t\t")).starts_with("ok\t"));
+        // Normal remembered peer (`auto_accept = false`, `tell = true`).
+        {
+            let mut st = node.sh.st.lock().unwrap();
+            let d = st.store.add(normal_peer);
+            d.auto_accept = false;
+            d.tell = true;
+            node.sh.save(&mut st);
+        }
+
+        // Receiving EVENT_NO from both peers:
+        // - `allowed_peer` must stay in devices.txt with `auto_accept = true` and `tell = false`.
+        // - `normal_peer` must be removed as before.
+        {
+            let mut st = node.sh.st.lock().unwrap();
+            node.sh.heard(&mut st, allowed_peer, meet::EVENT_NO);
+            node.sh.heard(&mut st, normal_peer, meet::EVENT_NO);
+        }
+
+        let saved = Store::load(&store::devices_path(&key)).unwrap();
+        let kept = saved.get(&allowed_peer).expect("auto_accept allow entry must be preserved on EVENT_NO");
+        assert!(kept.auto_accept);
+        assert!(!kept.tell, "tell should be cleared so host stops pushing EVENT_REMEMBER");
+        assert!(saved.get(&normal_peer).is_none(), "normal non-auto_accept peer should still be removed on EVENT_NO");
+
+        rt.block_on(node.stop());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

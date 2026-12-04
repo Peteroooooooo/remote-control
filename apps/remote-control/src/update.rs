@@ -325,17 +325,62 @@ fn wait_pid_exit(pid: u32, timeout_ms: u32) {
     }
 }
 
-fn move_aside_old(target: &Path) -> io::Result<()> {
+pub fn can_apply_unattended(service_mode: bool) -> Result<()> {
+    let exe = crate::install::live_exe().context("locate current executable")?;
+    let probe = with_suffix(&exe, &format!(".probe.{}", std::process::id()));
+    match std::fs::File::create(&probe) {
+        Ok(f) => {
+            drop(f);
+            let _ = std::fs::remove_file(&probe);
+        }
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            bail!(
+                "{}",
+                crate::i18n::tr(
+                    "当前安装目录需要管理员权限（会弹出 UAC），远控中无法无人值守更新，请在本机手动更新",
+                    "Current install directory requires administrator permission (UAC); unattended remote update is unavailable",
+                )
+            );
+        }
+        Err(e) => return Err(e).with_context(|| format!("check write access to {}", exe.display())),
+    }
+    if service_mode && !crate::install::can_control_service() {
+        bail!(
+            "{}",
+            crate::i18n::tr(
+                "当前用户无法免 UAC 控制后台服务，远控中无法无人值守更新，请在本机手动更新或重新安装后台服务",
+                "Current user cannot control the background service without UAC; update locally or reinstall the service",
+            )
+        );
+    }
+    Ok(())
+}
+
+fn move_aside_old(target: &Path) -> io::Result<PathBuf> {
     for idx in 0..5 {
         let suffix = if idx == 0 { ".old".to_string() } else { format!(".old.{idx}") };
         let old = with_suffix(target, &suffix);
         if old.exists() && std::fs::remove_file(&old).is_err() {
             continue;
         }
-        return std::fs::rename(target, &old);
+        std::fs::rename(target, &old)?;
+        return Ok(old);
     }
     let old = with_suffix(target, ".old");
-    std::fs::rename(target, &old)
+    std::fs::rename(target, &old)?;
+    Ok(old)
+}
+
+fn rollback_old(target: &Path, old: Option<&Path>, tmp: &Path) {
+    let _ = std::fs::remove_file(tmp);
+    if let Some(backup) = old
+        && backup.exists()
+    {
+        if target.exists() {
+            let _ = std::fs::remove_file(target);
+        }
+        let _ = std::fs::rename(backup, target);
+    }
 }
 
 fn run_elevated_apply(target: &Path, service: bool) -> Result<()> {
@@ -379,6 +424,68 @@ fn run_elevated_apply(target: &Path, service: bool) -> Result<()> {
     Ok(())
 }
 
+fn verify_binary_runnable(exe: &Path) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let mut child = Command::new(exe)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .with_context(|| format!("launch {} --version", exe.display()))?;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait().context("poll update sanity check")? {
+            Some(status) if status.success() => return Ok(()),
+            Some(status) => bail!("new binary sanity check exited with {status}"),
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("new binary sanity check timed out");
+            }
+            None => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+fn verify_service_healthy(hold: Duration) -> Result<()> {
+    let start_deadline = Instant::now() + Duration::from_secs(6);
+    while crate::install::service_running() != Some(true) {
+        if Instant::now() >= start_deadline {
+            bail!("service failed to reach running state after update");
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let stable_deadline = Instant::now() + hold;
+    while Instant::now() < stable_deadline {
+        std::thread::sleep(Duration::from_millis(250));
+        if crate::install::service_running() != Some(true) {
+            bail!("service exited unexpectedly during post-update health check");
+        }
+    }
+    Ok(())
+}
+
+fn spawn_lobby_checked(exe: &Path) -> Result<()> {
+    let mut child = Command::new(exe).spawn().context("relaunch lobby")?;
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(150));
+        if let Some(status) = child.try_wait().context("poll relaunched lobby")? {
+            if !status.success() {
+                bail!("relaunched lobby exited immediately with {status}");
+            }
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
 pub fn apply_update(args: ApplyUpdateArgs) -> Result<()> {
     wait_pid_exit(args.pid, 15_000);
 
@@ -401,6 +508,7 @@ pub fn apply_update(args: ApplyUpdateArgs) -> Result<()> {
     let self_exe = crate::install::live_exe().context("locate staged executable")?;
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut moved = false;
+    let mut old_backup: Option<PathBuf> = None;
     let mut last_err = None;
 
     if !args.target.exists() {
@@ -408,7 +516,8 @@ pub fn apply_update(args: ApplyUpdateArgs) -> Result<()> {
     } else {
         loop {
             match move_aside_old(&args.target) {
-                Ok(()) => {
+                Ok(backup) => {
+                    old_backup = Some(backup);
                     moved = true;
                     break;
                 }
@@ -440,21 +549,57 @@ pub fn apply_update(args: ApplyUpdateArgs) -> Result<()> {
             return Ok(());
         }
         let e = last_err.unwrap_or_else(|| io::Error::other("unknown rename failure"));
+        if args.service {
+            let _ = crate::install::start_service();
+        }
         return Err(e).with_context(|| format!("replace {}", args.target.display()));
     }
 
     let tmp = with_suffix(&args.target, ".tmp");
-    let _ = std::fs::remove_file(&tmp);
-    std::fs::copy(&self_exe, &tmp).with_context(|| format!("copy update to {}", tmp.display()))?;
-    std::fs::rename(&tmp, &args.target).with_context(|| format!("install {}", args.target.display()))?;
+    let install_res = (|| -> Result<()> {
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::copy(&self_exe, &tmp).with_context(|| format!("copy update to {}", tmp.display()))?;
+        std::fs::rename(&tmp, &args.target).with_context(|| format!("install {}", args.target.display()))?;
+        verify_binary_runnable(&args.target)?;
+        if args.service {
+            crate::install::start_service().context("restart service after update")?;
+            verify_service_healthy(Duration::from_secs(3))?;
+        } else if args.open_lobby {
+            spawn_lobby_checked(&args.target)?;
+        }
+        Ok(())
+    })();
 
-    if args.service {
-        crate::install::start_service().context("restart service after update")?;
+    if let Err(e) = install_res {
+        if args.service {
+            let _ = crate::install::stop_service_now();
+            if args.elevated {
+                crate::install::kill_helpers_for(&args.target);
+            }
+        }
+        rollback_old(&args.target, old_backup.as_deref(), &tmp);
+        if args.service {
+            let _ = crate::install::start_service();
+        }
+        if args.open_lobby && args.target.exists() {
+            let _ = Command::new(&args.target).spawn();
+        }
+        return Err(e);
     }
-    if args.open_lobby {
+
+    if args.service && args.open_lobby {
         Command::new(&args.target).spawn().context("relaunch lobby")?;
     }
     Ok(())
+}
+
+/// Schedules stale update artifact cleanup after a short boot-health grace
+/// window so `.old` backups stay intact while `apply-update` verifies startup.
+pub fn schedule_stale_cleanup() {
+    let _ = std::thread::Builder::new().name("rc-update-cleanup".into()).spawn(|| {
+        std::thread::sleep(Duration::from_secs(10));
+        cleanup_stale_files();
+    });
 }
 
 pub fn cleanup_stale_files() {
@@ -465,7 +610,21 @@ pub fn cleanup_stale_files() {
     if name.ends_with(".new") {
         return;
     }
-    for suffix in [".new", ".tmp", ".old", ".old.1", ".old.2", ".old.3", ".old.4"] {
+    let now = std::time::SystemTime::now();
+    for suffix in [".new", ".tmp"] {
+        let candidate = with_suffix(&exe, suffix);
+        if let Ok(meta) = std::fs::metadata(&candidate) {
+            let recent = meta
+                .modified()
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .is_some_and(|age| age < Duration::from_secs(600));
+            if !recent {
+                let _ = std::fs::remove_file(candidate);
+            }
+        }
+    }
+    for suffix in [".old", ".old.1", ".old.2", ".old.3", ".old.4"] {
         let candidate = with_suffix(&exe, suffix);
         if candidate.exists() {
             let _ = std::fs::remove_file(candidate);
@@ -565,5 +724,39 @@ mod tests {
         let mut http_only = m.clone();
         http_only.urls = vec!["http://example.com/rc.exe".into()];
         assert!(verify_manifest_with_key(&http_only, UPDATE_PUBLIC_KEY_HEX).is_err());
+    }
+
+    #[test]
+    fn move_aside_and_rollback_restores_original_binary() {
+        let dir = std::env::temp_dir().join(format!("rc-update-rollback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("remote-control.exe");
+        let tmp = with_suffix(&target, ".tmp");
+        std::fs::write(&target, b"old-binary-v057").unwrap();
+
+        let backup = move_aside_old(&target).expect("move aside");
+        assert!(!target.exists());
+        assert_eq!(std::fs::read(&backup).unwrap(), b"old-binary-v057");
+
+        std::fs::write(&tmp, b"partial-new").unwrap();
+        std::fs::write(&target, b"broken-new").unwrap();
+        rollback_old(&target, Some(&backup), &tmp);
+
+        assert!(!tmp.exists());
+        assert!(!backup.exists());
+        assert_eq!(std::fs::read(&target).unwrap(), b"old-binary-v057");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_binary_runnable_rejects_corrupt_file() {
+        let dir = std::env::temp_dir().join(format!("rc-update-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("broken.exe");
+        std::fs::write(&bad, b"not-a-valid-pe-binary").unwrap();
+        assert!(verify_binary_runnable(&bad).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

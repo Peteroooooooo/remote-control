@@ -167,7 +167,10 @@ volumes:
 
 ### 6. 命令行配置与批量部署
 
+支持通过 `deploy.toml` 配置文件一键装机、远程改配置与远程升级，完整流程见 [批量部署、远程配置与远程升级说明](docs/guides/remote-deploy.md)（设置页里的批量部署面板默认隐藏，执行 `remote-control set fleet on` 即可打开）。
+
 ```powershell
+remote-control deploy --config .\deploy.toml              # 按配置文件一键部署并安装服务
 remote-control set relay rcr1… public off host-only on   # 加入自建中转、关公网辅助、只被控
 remote-control set allow <主控设备ID或连接码>              # 授权主控机免确认连接（可重复多次添加多台运维机）
 remote-control set relay rcr1A… relay rcr1B…             # 多中转自动择优
@@ -187,6 +190,7 @@ remote-control install-service                           # 安装后台服务（
 | `language` | `auto` / `zh` / `en` | 语言 |
 | `boot` / `lock` / `awake` | `on` / `off` | 开机自启 / 锁屏控制 / 接通电源不睡眠（需后台服务） |
 | `host-only` | `on` / `off` | 只被控（仅命令行可开关，隐藏主控入口） |
+| `fleet` | `on` / `off` | 显示 / 隐藏设置页「远程运维与批量部署」及右键「远程配置」 |
 
 > 在主控电脑或手机的 **「设置 → 本机 → 设备 ID」** 点击复制（或在主控电脑运行 `remote-control id`），即可获取 64 位设备 ID；也可直接粘贴主控端生成的 `rc1…` 连接码。
 

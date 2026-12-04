@@ -275,6 +275,8 @@ pub struct Settings {
     pub host_only: bool,
     /// User dismissed the lobby banner suggesting enabling Windows transparency effects.
     pub hide_trans_tip: bool,
+    /// Show fleet management & batch deployment UI in Settings and device menus (enabled via `set fleet on`).
+    pub fleet_mode: bool,
 }
 
 impl Default for Settings {
@@ -293,6 +295,7 @@ impl Default for Settings {
             theme_axes: crate::theme::ThemeAxes::default(),
             host_only: false,
             hide_trans_tip: false,
+            fleet_mode: false,
         }
     }
 }
@@ -329,6 +332,7 @@ impl Settings {
                     }
                     Some(("host_only", v)) => s.host_only = v.trim() == "1",
                     Some(("hide_trans_tip", v)) => s.hide_trans_tip = v.trim() == "1",
+                    Some(("fleet_mode", v)) => s.fleet_mode = v.trim() == "1",
                     _ => {}
                 }
             }
@@ -344,7 +348,7 @@ impl Settings {
         }
         text += &format!("relay_primary={}\n", self.primary as u8);
         text += &format!(
-            "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nstay_awake={}\nlanguage={}\ntheme={}\ntheme_axis={}\nhost_only={}\nhide_trans_tip={}\n",
+            "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nstay_awake={}\nlanguage={}\ntheme={}\ntheme_axis={}\nhost_only={}\nhide_trans_tip={}\nfleet_mode={}\n",
             self.public_relays as u8,
             self.lan_visible as u8,
             self.boot_online as u8,
@@ -355,6 +359,7 @@ impl Settings {
             self.theme_axes.as_str(),
             self.host_only as u8,
             self.hide_trans_tip as u8,
+            self.fleet_mode as u8,
         );
         write_atomic(path, text.as_bytes())
     }
@@ -536,6 +541,7 @@ mod tests {
             },
             host_only: true,
             hide_trans_tip: true,
+            fleet_mode: true,
         };
         s.save(&p).unwrap();
         assert_eq!(Settings::load(&p), s);
