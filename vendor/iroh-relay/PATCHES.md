@@ -27,3 +27,4 @@
 | `src/relay_map.rs` | `RelayConfig` 加 `keep` 字段（serde 默认 false、为 false 时不序列化）和 `keep_connected()`（2026-11-29） | 让 iroh 常连这台中转，见 `vendor/iroh/PATCHES.md` 同日条目；只是客户端配置，中转服务端不用重新部署 |
 | `src/udp_relay.rs`、`src/server/clients.rs` | 加 `UdpRelayHub::deactivate_endpoint`；`Clients::register` 用新连接顶掉同一 `EndpointId` 的旧连接时，立即删掉旧连接的 UDP 下行路由（token 保留）（2026-12-01） | 客户端切网后重连 TCP，原来服务端最多 3 秒（`UDP_PEER_TTL`）还把下行往旧的 UDP 地址发，全部丢掉；现在马上改走新的 TCP 连接。测试 `udp_downlink_moves_to_a_replacing_connection_at_once` |
 | `src/server/client.rs` | `write_frame` 由 `send` 改成 `feed`（只写缓冲）；发包分支顺手再取最多 15 个已排队的包；每轮末尾的 flush 加上写超时（2026-12-01） | 原来每个包都单独 flush 一次（一个 TLS 记录、一次 write 系统调用）。现在一轮最多 16 个包合成一次 flush，TCP 回退路径上中转的系统调用和 TLS 开销更少 |
+| `Cargo.toml` | `[lib]` 的 `crate-type` 由 `["lib", "cdylib"]` 改为 `["lib"]`（2026-12-02） | `rc-android` 已将 `iroh-relay` 静态链接进 `librc_android.so`；保留 `cdylib` 会让 `cargo ndk` 多编译并拷贝一份无人加载的 `libiroh_relay.so`（约 1.04 MB）进 APK |

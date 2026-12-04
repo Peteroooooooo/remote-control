@@ -29,7 +29,8 @@ use windows::{
     Win32::{
         Devices::Display::{
             DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
-            DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+            DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_MODE_INFO,
+            DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO,
             DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TOPOLOGY_CLONE,
             DISPLAYCONFIG_TOPOLOGY_ID, DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo,
             GetDisplayConfigBufferSizes, QDC_DATABASE_CURRENT, QDC_ONLY_ACTIVE_PATHS,
@@ -39,8 +40,8 @@ use windows::{
         },
         Foundation::{ERROR_SUCCESS, LUID, POINTL, RECT},
         Graphics::Gdi::{
-            CDS_NORESET, CDS_TYPE, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW, DEVMODEW,
-            DEVMODEW_0, DEVMODEW_0_1, DISP_CHANGE_SUCCESSFUL, DISPLAYCONFIG_PATH_ACTIVE,
+            CDS_NORESET, CDS_SET_PRIMARY, CDS_TYPE, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW,
+            DEVMODEW, DISP_CHANGE_SUCCESSFUL, DISPLAYCONFIG_PATH_ACTIVE,
             DISPLAYCONFIG_PATH_MODE_IDX_INVALID, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT,
             DM_PELSWIDTH, DM_POSITION, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW,
         },
@@ -740,10 +741,12 @@ impl VirtualDisplayManager {
             item
         };
 
+        let icon_snap = crate::desktop_icons::capture();
         if let Err(e) = sudo_remove_display(removed.guid) {
             log!("vdisplay: SudoVDA remove {} failed: {e:#}", removed.id);
         } else {
             wait_path_removed(removed.adapter_luid, removed.target_id, Duration::from_millis(1500));
+            crate::desktop_icons::schedule_restore(icon_snap);
             log!(
                 "vdisplay: closed slot {} ({}) {}",
                 removed.slot,
@@ -776,7 +779,7 @@ impl VirtualDisplayManager {
     }
 
     /// Starts the 2-minute deletion grace timer for temporary/auto displays owned by `peer_id`.
-    pub fn on_peer_disconnected(&self, peer_id: &str) {
+    pub fn on_peer_disconnected(&self, peer_id: &str, protected_display: Option<&str>) {
         let mut changed = false;
         let deadline = Instant::now() + TEMP_GRACE_DURATION;
         {
@@ -784,7 +787,7 @@ impl VirtualDisplayManager {
             for d in &mut st.displays {
                 if d.kind != DisplayKind::Persistent
                     && let DisplaySource::Remote { peer_id: owner, .. } = &d.source
-                    && owner == peer_id
+                    && owner == peer_id && Some(d.id.as_str()) != protected_display
                 {
                     d.expires_at = Some(deadline);
                     changed = true;
@@ -970,13 +973,36 @@ fn attach_sudo_display(
     dpi_percent: u16,
     guid: GUID,
 ) -> Result<AttachedDisplay> {
-    let before = list_active_paths();
+    let before = snapshot_active_displays();
+    let icon_snap = (!before.is_empty()).then(crate::desktop_icons::capture).flatten();
     let out = sudo_add_display(w as u32, h as u32, hz as u32, guid)?;
 
-    let Some(mut path) = wait_for_target_path(out.adapter_luid, out.target_id, Duration::from_secs(3)) else {
-        // Remove it, or the driver keeps an orphan display nobody tracks.
-        let _ = sudo_remove_display(guid);
-        bail!("SudoVDA 虚拟屏未在系统显示路径中出现");
+    let mut path = match wait_for_target_path(out.adapter_luid, out.target_id, Duration::from_millis(1200)) {
+        Some(p) => p,
+        None => {
+            // Windows CCD may remember this SudoVDA target as inactive (e.g. after
+            // privacy screen restored physical-only topology or user chose "PC screen only").
+            let _ = sudo_ping();
+            log!(
+                "vdisplay: target {} did not appear active within 1.2 s; switching to Extend topology",
+                out.target_id
+            );
+            unsafe {
+                let rc = SetDisplayConfig(None, None, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
+                if rc != ERROR_SUCCESS.0 as i32 {
+                    log!("vdisplay: SetDisplayConfig(SDC_TOPOLOGY_EXTEND) returned {rc}");
+                }
+            }
+            let _ = sudo_ping();
+            match wait_for_target_path(out.adapter_luid, out.target_id, Duration::from_secs(3)) {
+                Some(p) => p,
+                None => {
+                    // Remove it, or the driver keeps an orphan display nobody tracks.
+                    let _ = sudo_remove_display(guid);
+                    bail!("SudoVDA 虚拟屏未在系统显示路径中出现");
+                }
+            }
+        }
     };
     // SudoVDA drops every display when no IOCTL comes for ~3 s, and the
     // watchdog only pings once this display is listed: ping along the way.
@@ -1014,22 +1040,44 @@ fn attach_sudo_display(
         path = find_target_path(out.adapter_luid, out.target_id).unwrap_or(path);
     }
 
-    // Apply requested resolution/refresh rate if Windows picked a different mode,
-    // or move to rightmost top-aligned edge if overlapping another monitor.
+    // Reconcile display layout and requested virtual display mode in one atomic
+    // commit: preserve the pre-attach primary monitor and physical coordinates,
+    // prevent the virtual display from stealing (0, 0) or shifting the virtual
+    // desktop origin into negative space, and apply requested resolution/Hz.
+    let before_rects: Vec<(TargetKey, RECT)> = before
+        .iter()
+        .filter_map(|b| b.mode.map(|m| (TargetKey::from_path(&b.path), m.rect)))
+        .collect();
+    let vdisp_key = TargetKey::from_parts(out.adapter_luid, out.target_id);
+    let current_others = collect_other_displays(&before_rects, vdisp_key, &path.device_name);
     let mode = query_display_mode(&path.device_name);
-    let overlaps = mode.is_some_and(|m| overlaps_other_display(&path.device_name, m.rect));
-    let mode_mismatch = mode.is_none_or(|m| {
-        m.width != w as u32 || m.height != h as u32 || m.hz.abs_diff(hz as u32) > 1
-    });
-    if mode_mismatch || overlaps {
-        let (x, y) = if overlaps || mode.is_none() {
-            (rightmost_other_display_x(&path.device_name), 0)
-        } else {
-            let m = mode.unwrap();
-            (m.rect.left, m.rect.top)
-        };
-        if let Err(e) = apply_display_mode(&path.device_name, w as u32, h as u32, hz as u32, x, y) {
-            log!("vdisplay: apply_display_mode on {} failed: {e:#}", path.device_name);
+    let plan = plan_display_layout(
+        &before_rects,
+        &current_others,
+        mode,
+        w as u32,
+        h as u32,
+        hz as u32,
+    );
+    if !plan.is_empty() {
+        if !plan.other_moves.is_empty() {
+            let moved: Vec<String> = plan
+                .other_moves
+                .iter()
+                .map(|m| {
+                    format!(
+                        "{}->({},{}){}",
+                        m.device_name,
+                        m.x,
+                        m.y,
+                        if m.set_primary { " [primary]" } else { "" }
+                    )
+                })
+                .collect();
+            log!("vdisplay: restoring pre-attach display layout: {}", moved.join(", "));
+        }
+        if let Err(e) = apply_layout_plan(&path.device_name, w as u32, h as u32, hz as u32, &plan) {
+            log!("vdisplay: apply_layout_plan on {} failed: {e:#}", path.device_name);
         }
         thread::sleep(Duration::from_millis(120));
         let _ = sudo_ping();
@@ -1038,14 +1086,18 @@ fn attach_sudo_display(
     let settled = find_target_path(out.adapter_luid, out.target_id).unwrap_or(path);
     let applied_dpi = if dpi_percent > 0 {
         let snapped = snap_dpi(dpi_percent);
-        let ok = set_monitor_dpi(settled.adapter_luid, settled.source_id, snapped);
-        if !ok {
-            log!(
-                "vdisplay: set_monitor_dpi({snapped}%) returned false on {}",
-                settled.device_name
-            );
+        match apply_monitor_dpi(settled.source_adapter_luid, settled.source_id, snapped) {
+            DpiApply::Applied => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            DpiApply::Unchanged => {}
+            DpiApply::Failed => {
+                log!(
+                    "vdisplay: set_monitor_dpi({snapped}%) returned false on {}",
+                    settled.device_name
+                );
+            }
         }
-        thread::sleep(Duration::from_millis(50));
         snapped
     } else {
         100
@@ -1065,6 +1117,8 @@ fn attach_sudo_display(
             hz
         }
     });
+
+    crate::desktop_icons::schedule_restore(icon_snap);
 
     Ok(AttachedDisplay {
         device_name: settled.device_name,
@@ -1141,13 +1195,51 @@ fn sudo_remove_display(guid: GUID) -> Result<()> {
 #[derive(Clone, Debug)]
 struct ActivePath {
     device_name: String,
+    source_adapter_luid: LUID,
     adapter_luid: LUID,
     source_id: u32,
     target_id: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TargetKey {
+    luid_low: u32,
+    luid_high: i32,
+    target_id: u32,
+}
+
+impl TargetKey {
+    fn from_parts(luid: LUID, target_id: u32) -> Self {
+        Self {
+            luid_low: luid.LowPart,
+            luid_high: luid.HighPart,
+            target_id,
+        }
+    }
+
+    fn from_path(p: &ActivePath) -> Self {
+        Self::from_parts(p.adapter_luid, p.target_id)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct BeforeDisplay {
+    path: ActivePath,
+    mode: Option<DisplayModeInfo>,
+}
+
 fn same_luid(a: LUID, b: LUID) -> bool {
     a.LowPart == b.LowPart && a.HighPart == b.HighPart
+}
+
+fn snapshot_active_displays() -> Vec<BeforeDisplay> {
+    list_active_paths()
+        .into_iter()
+        .map(|path| {
+            let mode = query_display_mode(&path.device_name);
+            BeforeDisplay { path, mode }
+        })
+        .collect()
 }
 
 fn list_active_paths() -> Vec<ActivePath> {
@@ -1195,6 +1287,7 @@ fn list_active_paths() -> Vec<ActivePath> {
             let device_name = String::from_utf16_lossy(&src_name.viewGdiDeviceName[..len]);
             out.push(ActivePath {
                 device_name,
+                source_adapter_luid: p.sourceInfo.adapterId,
                 adapter_luid: p.targetInfo.adapterId,
                 source_id: p.sourceInfo.id,
                 target_id: p.targetInfo.id,
@@ -1207,11 +1300,15 @@ fn list_active_paths() -> Vec<ActivePath> {
 /// Turns off the screens that came on with the new display (`keep_*`) but were
 /// off `before`: Windows gives a new monitor combination its default "extend
 /// all", which also lights up screens the user turned off (ROG's own panel).
-/// Saved to the database, so the same combination comes up this way next time.
-fn turn_off_woken(before: &[ActivePath], keep_luid: LUID, keep_target: u32) -> bool {
-    let was_on = |luid: LUID, id: u32| {
-        before.iter().any(|b| same_luid(b.adapter_luid, luid) && b.target_id == id)
+/// Preserves the pre-attach primary monitor and physical screen positions in the
+/// same `SetDisplayConfig` call and saves the clean layout to Windows' database.
+fn turn_off_woken(before: &[BeforeDisplay], keep_luid: LUID, keep_target: u32) -> bool {
+    let find_before = |luid: LUID, id: u32| {
+        before
+            .iter()
+            .find(|b| same_luid(b.path.adapter_luid, luid) && b.path.target_id == id)
     };
+    let was_on = |luid: LUID, id: u32| find_before(luid, id).is_some();
     let woken = |luid: LUID, id: u32| {
         !(same_luid(luid, keep_luid) && id == keep_target) && !was_on(luid, id)
     };
@@ -1259,11 +1356,80 @@ fn turn_off_woken(before: &[ActivePath], keep_luid: LUID, keep_target: u32) -> b
         if count == 0 {
             return false;
         }
-        let rc = SetDisplayConfig(
+
+        // Restore pre-attach source positions (especially primary at (0, 0))
+        // and place the new virtual display flush on the right edge so Windows
+        // does not arbitrarily promote a woken or virtual display to primary.
+        let orig_modes = modes.clone();
+        let mut restored_positions = false;
+        let mut planned_sources: Vec<(usize, RECT)> = Vec::new();
+        let mut keep_src_idx: Option<usize> = None;
+        for p in &paths {
+            if (p.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0 {
+                continue;
+            }
+            let src_idx = p.sourceInfo.Anonymous.modeInfoIdx as usize;
+            if src_idx >= modes.len() || modes[src_idx].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+                continue;
+            }
+            if same_luid(p.targetInfo.adapterId, keep_luid) && p.targetInfo.id == keep_target {
+                keep_src_idx = Some(src_idx);
+                continue;
+            }
+            if planned_sources.iter().any(|(idx, _)| *idx == src_idx) {
+                continue;
+            }
+            let sm = modes[src_idx].Anonymous.sourceMode;
+            let pos = find_before(p.targetInfo.adapterId, p.targetInfo.id)
+                .and_then(|b| b.mode)
+                .map(|m| POINTL { x: m.rect.left, y: m.rect.top })
+                .unwrap_or(sm.position);
+            planned_sources.push((
+                src_idx,
+                RECT {
+                    left: pos.x,
+                    top: pos.y,
+                    right: pos.x + sm.width as i32,
+                    bottom: pos.y + sm.height as i32,
+                },
+            ));
+        }
+        let has_primary = planned_sources
+            .iter()
+            .filter(|(_, r)| r.left == 0 && r.top == 0)
+            .count()
+            == 1;
+        let no_overlaps = !planned_sources.iter().enumerate().any(|(i, (_, a))| {
+            planned_sources[i + 1..].iter().any(|(_, b)| rects_overlap(*a, *b))
+        });
+        if has_primary && no_overlaps {
+            for (src_idx, r) in &planned_sources {
+                modes[*src_idx].Anonymous.sourceMode.position = POINTL { x: r.left, y: r.top };
+            }
+            if let Some(kidx) = keep_src_idx
+                && !planned_sources.iter().any(|(idx, _)| *idx == kidx)
+            {
+                let max_right = planned_sources.iter().map(|(_, r)| r.right).max().unwrap_or(0);
+                modes[kidx].Anonymous.sourceMode.position = POINTL { x: max_right, y: 0 };
+            }
+            restored_positions = true;
+        }
+
+        let mut rc = SetDisplayConfig(
             Some(&paths),
             Some(&modes),
             SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE,
         );
+        if rc != ERROR_SUCCESS.0 as i32 && restored_positions {
+            log!(
+                "vdisplay: position-preserving turn_off_woken returned {rc}; retrying with default positions"
+            );
+            rc = SetDisplayConfig(
+                Some(&paths),
+                Some(&orig_modes),
+                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE,
+            );
+        }
         if rc == ERROR_SUCCESS.0 as i32 {
             log!("vdisplay: turned {} back off ({count} screen(s) Windows switched on with the new display)", names.join(", "));
         } else {
@@ -1357,12 +1523,16 @@ fn wait_path_removed(adapter_luid: LUID, target_id: u32, timeout: Duration) {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct DisplayModeInfo {
     rect: RECT,
     width: u32,
     height: u32,
     hz: u32,
+}
+
+fn rects_overlap(a: RECT, b: RECT) -> bool {
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
 }
 
 fn query_display_mode(device_name: &str) -> Option<DisplayModeInfo> {
@@ -1389,76 +1559,296 @@ fn query_display_mode(device_name: &str) -> Option<DisplayModeInfo> {
     })
 }
 
-fn overlaps_other_display(exclude_name: &str, rect: RECT) -> bool {
+/// Collects currently attached non-virtual-target displays, deduplicated by GDI
+/// device name (preferring targets that were active before attach).
+fn collect_other_displays(
+    before: &[(TargetKey, RECT)],
+    exclude_key: TargetKey,
+    exclude_name: &str,
+) -> Vec<(TargetKey, String, RECT)> {
+    let mut others: Vec<(TargetKey, String, RECT)> = Vec::new();
     for p in list_active_paths() {
-        if p.device_name.eq_ignore_ascii_case(exclude_name) {
+        let key = TargetKey::from_path(&p);
+        if key == exclude_key || p.device_name.eq_ignore_ascii_case(exclude_name) {
             continue;
         }
-        if let Some(other) = query_display_mode(&p.device_name) {
-            let r = other.rect;
-            if rect.left < r.right && rect.right > r.left && rect.top < r.bottom && rect.bottom > r.top {
-                return true;
+        let Some(m) = query_display_mode(&p.device_name) else {
+            continue;
+        };
+        if let Some(existing) = others
+            .iter_mut()
+            .find(|(_, name, _)| name.eq_ignore_ascii_case(&p.device_name))
+        {
+            let existing_known = before.iter().any(|(bk, _)| *bk == existing.0);
+            let cur_known = before.iter().any(|(bk, _)| *bk == key);
+            if !existing_known && cur_known {
+                *existing = (key, p.device_name, m.rect);
+            }
+            continue;
+        }
+        others.push((key, p.device_name, m.rect));
+    }
+    others
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DisplayMove {
+    device_name: String,
+    x: i32,
+    y: i32,
+    set_primary: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VirtualDisplayChange {
+    x: i32,
+    y: i32,
+    set_primary: bool,
+    apply_mode: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct LayoutPlan {
+    other_moves: Vec<DisplayMove>,
+    vdisp_change: Option<VirtualDisplayChange>,
+}
+
+impl LayoutPlan {
+    fn is_empty(&self) -> bool {
+        self.other_moves.is_empty() && self.vdisp_change.is_none()
+    }
+}
+
+/// Computes the minimal atomic display layout adjustment needed after attaching
+/// a virtual display:
+/// - Restores pre-attach physical display coordinates and primary `(0, 0)` if
+///   Windows topology/clone switching moved them (and the restored layout is
+///   still non-overlapping with a unique primary).
+/// - Moves the virtual display flush to the rightmost edge when it would
+///   overlap another display, steal `(0, 0)` from existing displays, shift the
+///   virtual desktop origin further negative, or become disconnected after
+///   restoring pre-attach physical displays.
+/// - Preserves valid positive/remembered placements when no mode change or
+///   reposition is needed.
+fn plan_display_layout(
+    before: &[(TargetKey, RECT)],
+    current_others: &[(TargetKey, String, RECT)],
+    vdisp_mode: Option<DisplayModeInfo>,
+    wanted_w: u32,
+    wanted_h: u32,
+    wanted_hz: u32,
+) -> LayoutPlan {
+    let before_primary_present = before.iter().any(|(bk, br)| {
+        br.left == 0
+            && br.top == 0
+            && current_others.iter().any(|(ck, _, _)| ck == bk)
+    });
+
+    let mut planned_others: Vec<(String, RECT, RECT)> = current_others
+        .iter()
+        .map(|(k, name, cur)| {
+            let target = if before_primary_present
+                && let Some((_, br)) = before.iter().find(|(bk, _)| bk == k)
+            {
+                let cur_w = cur.right - cur.left;
+                let cur_h = cur.bottom - cur.top;
+                RECT {
+                    left: br.left,
+                    top: br.top,
+                    right: br.left + cur_w,
+                    bottom: br.top + cur_h,
+                }
+            } else {
+                *cur
+            };
+            (name.clone(), *cur, target)
+        })
+        .collect();
+
+    if before_primary_present {
+        let primary_count = planned_others
+            .iter()
+            .filter(|(_, _, t)| t.left == 0 && t.top == 0)
+            .count();
+        let has_overlap = planned_others.iter().enumerate().any(|(i, (_, _, a))| {
+            planned_others[i + 1..].iter().any(|(_, _, b)| rects_overlap(*a, *b))
+        });
+        if primary_count != 1 || has_overlap {
+            for (_, cur, target) in &mut planned_others {
+                *target = *cur;
             }
         }
     }
-    false
+
+    let other_moves: Vec<DisplayMove> = planned_others
+        .iter()
+        .filter(|(_, cur, target)| cur.left != target.left || cur.top != target.top)
+        .map(|(name, _, target)| DisplayMove {
+            device_name: name.clone(),
+            x: target.left,
+            y: target.top,
+            set_primary: target.left == 0 && target.top == 0,
+        })
+        .collect();
+
+    let mode_mismatch = vdisp_mode.is_none_or(|m| {
+        m.width != wanted_w || m.height != wanted_h || m.hz.abs_diff(wanted_hz) > 1
+    });
+
+    let vdisp_change = if planned_others.is_empty() {
+        let needs_reposition = vdisp_mode.is_none_or(|m| m.rect.left != 0 || m.rect.top != 0);
+        if mode_mismatch || needs_reposition {
+            Some(VirtualDisplayChange {
+                x: 0,
+                y: 0,
+                set_primary: needs_reposition,
+                apply_mode: mode_mismatch,
+            })
+        } else {
+            None
+        }
+    } else {
+        let min_left = planned_others.iter().map(|(_, _, t)| t.left).min().unwrap_or(0);
+        let min_top = planned_others.iter().map(|(_, _, t)| t.top).min().unwrap_or(0);
+        let max_right = planned_others.iter().map(|(_, _, t)| t.right).max().unwrap_or(0);
+        let candidate_rect = vdisp_mode.map(|m| RECT {
+            left: m.rect.left,
+            top: m.rect.top,
+            right: m.rect.left + wanted_w as i32,
+            bottom: m.rect.top + wanted_h as i32,
+        });
+        let needs_reposition = match candidate_rect {
+            None => true,
+            Some(r) => {
+                !other_moves.is_empty()
+                    || (r.left == 0 && r.top == 0)
+                    || r.left < min_left
+                    || r.top < min_top
+                    || planned_others.iter().any(|(_, _, t)| rects_overlap(r, *t))
+            }
+        };
+        if mode_mismatch || needs_reposition {
+            let (x, y) = if needs_reposition {
+                (max_right, 0)
+            } else {
+                let m = vdisp_mode.unwrap();
+                (m.rect.left, m.rect.top)
+            };
+            Some(VirtualDisplayChange {
+                x,
+                y,
+                set_primary: false,
+                apply_mode: mode_mismatch,
+            })
+        } else {
+            None
+        }
+    };
+
+    LayoutPlan {
+        other_moves,
+        vdisp_change,
+    }
 }
 
-fn rightmost_other_display_x(exclude_name: &str) -> i32 {
-    let mut max_right: Option<i32> = None;
-    for p in list_active_paths() {
-        if p.device_name.eq_ignore_ascii_case(exclude_name) {
-            continue;
+fn stage_and_commit_layout(
+    vdisp_name: &str,
+    w: u32,
+    h: u32,
+    hz: u32,
+    plan: &LayoutPlan,
+    include_hz: bool,
+) -> std::result::Result<(), String> {
+    for mv in &plan.other_moves {
+        let wide = HSTRING::from(mv.device_name.as_str());
+        let mut dm = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        if !unsafe { EnumDisplaySettingsW(&wide, ENUM_CURRENT_SETTINGS, &mut dm) }.as_bool() {
+            return Err(format!("EnumDisplaySettingsW({}) failed", mv.device_name));
         }
-        if let Some(m) = query_display_mode(&p.device_name) {
-            max_right = Some(max_right.map_or(m.rect.right, |cur| cur.max(m.rect.right)));
+        dm.dmSize = size_of::<DEVMODEW>() as u16;
+        dm.dmFields = DM_POSITION;
+        dm.Anonymous1.Anonymous2.dmPosition = POINTL { x: mv.x, y: mv.y };
+        let mut flags = CDS_UPDATEREGISTRY | CDS_NORESET;
+        if mv.set_primary {
+            flags |= CDS_SET_PRIMARY;
+        }
+        let r = unsafe { ChangeDisplaySettingsExW(&wide, Some(&dm), None, flags, None) };
+        if r != DISP_CHANGE_SUCCESSFUL {
+            return Err(format!("stage {} at ({}, {}) failed: {r:?}", mv.device_name, mv.x, mv.y));
         }
     }
-    max_right.unwrap_or(0)
-}
 
-fn apply_display_mode(device_name: &str, w: u32, h: u32, hz: u32, x: i32, y: i32) -> Result<()> {
-    let wide = HSTRING::from(device_name);
-    let mut dm = DEVMODEW {
-        dmSize: size_of::<DEVMODEW>() as u16,
-        ..Default::default()
-    };
-    let _ = unsafe { EnumDisplaySettingsW(&wide, ENUM_CURRENT_SETTINGS, &mut dm) };
-    dm.dmSize = size_of::<DEVMODEW>() as u16;
-    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_POSITION;
-    dm.dmPelsWidth = w;
-    dm.dmPelsHeight = h;
-    dm.dmDisplayFrequency = hz;
-    dm.Anonymous1 = DEVMODEW_0 {
-        Anonymous2: DEVMODEW_0_1 {
-            dmPosition: POINTL { x, y },
-            dmDisplayOrientation: Default::default(),
-            dmDisplayFixedOutput: Default::default(),
-        },
-    };
-
-    let r1 = unsafe {
-        ChangeDisplaySettingsExW(&wide, Some(&dm), None, CDS_UPDATEREGISTRY | CDS_NORESET, None)
-    };
-    let r2 = unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None) };
-    if r1 != DISP_CHANGE_SUCCESSFUL || r2 != DISP_CHANGE_SUCCESSFUL {
-        dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_POSITION;
-        let r3 = unsafe {
-            ChangeDisplaySettingsExW(&wide, Some(&dm), None, CDS_UPDATEREGISTRY | CDS_NORESET, None)
+    if let Some(vc) = &plan.vdisp_change {
+        let wide = HSTRING::from(vdisp_name);
+        let mut dm = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            ..Default::default()
         };
-        let r4 = unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None) };
-        if r3 != DISP_CHANGE_SUCCESSFUL || r4 != DISP_CHANGE_SUCCESSFUL {
-            bail!(
-                "ChangeDisplaySettingsExW({device_name} {w}x{h}@{hz}) failed: {r1:?}/{r2:?} retry {r3:?}/{r4:?}"
-            );
+        let _ = unsafe { EnumDisplaySettingsW(&wide, ENUM_CURRENT_SETTINGS, &mut dm) };
+        dm.dmSize = size_of::<DEVMODEW>() as u16;
+        if vc.apply_mode {
+            dm.dmFields = if include_hz {
+                DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_POSITION
+            } else {
+                DM_PELSWIDTH | DM_PELSHEIGHT | DM_POSITION
+            };
+            dm.dmPelsWidth = w;
+            dm.dmPelsHeight = h;
+            dm.dmDisplayFrequency = hz;
+        } else {
+            dm.dmFields = DM_POSITION;
         }
+        dm.Anonymous1.Anonymous2.dmPosition = POINTL { x: vc.x, y: vc.y };
+        let mut flags = CDS_UPDATEREGISTRY | CDS_NORESET;
+        if vc.set_primary {
+            flags |= CDS_SET_PRIMARY;
+        }
+        let r = unsafe { ChangeDisplaySettingsExW(&wide, Some(&dm), None, flags, None) };
+        if r != DISP_CHANGE_SUCCESSFUL {
+            return Err(format!("stage {vdisp_name} at ({}, {}) failed: {r:?}", vc.x, vc.y));
+        }
+    }
+
+    let commit = unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None) };
+    if commit != DISP_CHANGE_SUCCESSFUL {
+        return Err(format!("commit ChangeDisplaySettingsExW failed: {commit:?}"));
     }
     Ok(())
 }
 
-/// Immediately sets per-monitor DPI scaling (`target_percent` in `DPI_SCALE_STEPS`)
-/// using Windows' `DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE` packet.
-pub fn set_monitor_dpi(adapter_luid: LUID, source_id: u32, target_percent: u16) -> bool {
+fn apply_layout_plan(vdisp_name: &str, w: u32, h: u32, hz: u32, plan: &LayoutPlan) -> Result<()> {
+    match stage_and_commit_layout(vdisp_name, w, h, hz, plan, true) {
+        Ok(()) => Ok(()),
+        Err(first_err) if plan.vdisp_change.as_ref().is_some_and(|v| v.apply_mode) => {
+            stage_and_commit_layout(vdisp_name, w, h, hz, plan, false).map_err(|retry_err| {
+                anyhow!(
+                    "ChangeDisplaySettingsExW({vdisp_name} {w}x{h}@{hz}) failed: {first_err}; retry: {retry_err}"
+                )
+            })
+        }
+        Err(first_err) => bail!("ChangeDisplaySettingsExW({vdisp_name}) failed: {first_err}"),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DpiApply {
+    Unchanged,
+    Applied,
+    Failed,
+}
+
+fn dpi_percent_from_rel(min_scale_rel: i32, cur_scale_rel: i32) -> Option<u16> {
+    let recommended_idx = min_scale_rel.unsigned_abs() as i32;
+    let cur_idx = recommended_idx.checked_add(cur_scale_rel)?;
+    usize::try_from(cur_idx).ok().and_then(|i| DPI_SCALE_STEPS.get(i).copied())
+}
+
+/// Queries the current per-monitor DPI scaling percentage (e.g. `100`, `125`, `150`, `175`)
+/// for a display source via `DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE`.
+pub(crate) fn query_monitor_dpi(adapter_luid: LUID, source_id: u32) -> Option<u16> {
     let mut get_pkt = DisplayConfigDpiGet {
         header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
             r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE),
@@ -1471,19 +1861,66 @@ pub fn set_monitor_dpi(adapter_luid: LUID, source_id: u32, target_percent: u16) 
         max_scale_rel: 0,
     };
     if unsafe { DisplayConfigGetDeviceInfo(&mut get_pkt.header) } != ERROR_SUCCESS.0 as i32 {
-        return false;
+        return None;
     }
+    dpi_percent_from_rel(get_pkt.min_scale_rel, get_pkt.cur_scale_rel)
+}
 
-    let recommended_idx = get_pkt.min_scale_rel.unsigned_abs() as i32;
-    let Some(target_idx) = DPI_SCALE_STEPS
+/// Applies per-monitor DPI scaling (`target_percent`, snapped to the nearest valid
+/// Windows DPI step) to a display source. Returns `true` if already at that scale or applied.
+pub(crate) fn set_monitor_dpi(adapter_luid: LUID, source_id: u32, target_percent: u16) -> bool {
+    if target_percent == 0 {
+        return true;
+    }
+    apply_monitor_dpi(adapter_luid, source_id, snap_dpi(target_percent)) != DpiApply::Failed
+}
+
+fn compute_dpi_scale_rel(
+    min_scale_rel: i32,
+    cur_scale_rel: i32,
+    max_scale_rel: i32,
+    target_percent: u16,
+) -> Option<(i32, bool)> {
+    let recommended_idx = min_scale_rel.unsigned_abs() as i32;
+    let target_idx = DPI_SCALE_STEPS
         .iter()
         .position(|&v| v == target_percent)
-        .map(|i| i as i32)
-    else {
-        return false;
-    };
+        .map(|i| i as i32)?;
+    let rel = (target_idx - recommended_idx).clamp(min_scale_rel, max_scale_rel);
+    Some((rel, rel != cur_scale_rel))
+}
 
-    let rel = (target_idx - recommended_idx).clamp(get_pkt.min_scale_rel, get_pkt.max_scale_rel);
+/// Immediately sets per-monitor DPI scaling (`target_percent` in `DPI_SCALE_STEPS`)
+/// using Windows' `DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE` packet. Skips the
+/// write when the monitor is already at the requested scale.
+fn apply_monitor_dpi(adapter_luid: LUID, source_id: u32, target_percent: u16) -> DpiApply {
+    let mut get_pkt = DisplayConfigDpiGet {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE),
+            size: size_of::<DisplayConfigDpiGet>() as u32,
+            adapterId: adapter_luid,
+            id: source_id,
+        },
+        min_scale_rel: 0,
+        cur_scale_rel: 0,
+        max_scale_rel: 0,
+    };
+    if unsafe { DisplayConfigGetDeviceInfo(&mut get_pkt.header) } != ERROR_SUCCESS.0 as i32 {
+        return DpiApply::Failed;
+    }
+
+    let Some((rel, needs_change)) = compute_dpi_scale_rel(
+        get_pkt.min_scale_rel,
+        get_pkt.cur_scale_rel,
+        get_pkt.max_scale_rel,
+        target_percent,
+    ) else {
+        return DpiApply::Failed;
+    };
+    if !needs_change {
+        return DpiApply::Unchanged;
+    }
+
     let mut set_pkt = DisplayConfigDpiSet {
         header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
             r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE),
@@ -1493,12 +1930,42 @@ pub fn set_monitor_dpi(adapter_luid: LUID, source_id: u32, target_percent: u16) 
         },
         scale_rel: rel,
     };
-    unsafe { DisplayConfigSetDeviceInfo(&mut set_pkt.header) == ERROR_SUCCESS.0 as i32 }
+    if unsafe { DisplayConfigSetDeviceInfo(&mut set_pkt.header) } == ERROR_SUCCESS.0 as i32 {
+        DpiApply::Applied
+    } else {
+        DpiApply::Failed
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rect(left: i32, top: i32, width: i32, height: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        }
+    }
+
+    fn key(id: u32) -> TargetKey {
+        TargetKey {
+            luid_low: 1,
+            luid_high: 0,
+            target_id: id,
+        }
+    }
+
+    fn mode(left: i32, top: i32, width: u32, height: u32, hz: u32) -> DisplayModeInfo {
+        DisplayModeInfo {
+            rect: rect(left, top, width as i32, height as i32),
+            width,
+            height,
+            hz,
+        }
+    }
 
     #[test]
     fn validate_spec_checks_ranges_and_rounds_odd_down() {
@@ -1567,5 +2034,168 @@ mod tests {
         assert_eq!(loaded, cfg);
         assert_eq!(loaded.next_free_slot(), Some(2));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dpi_scale_rel_skips_redundant_writes() {
+        // Recommended 100% (min=0), currently 100% (cur=0): asking for 100% is a no-op.
+        assert_eq!(compute_dpi_scale_rel(0, 0, 4, 100), Some((0, false)));
+        // Asking for 150% (index 2) needs change to rel=2.
+        assert_eq!(compute_dpi_scale_rel(0, 0, 4, 150), Some((2, true)));
+        // Recommended 150% (min=-2), currently 100% (cur=-2): asking for 100% is a no-op.
+        assert_eq!(compute_dpi_scale_rel(-2, -2, 2, 100), Some((-2, false)));
+        // Recommended 150% (min=-2), currently 150% (cur=0): asking for 100% changes to -2.
+        assert_eq!(compute_dpi_scale_rel(-2, 0, 2, 100), Some((-2, true)));
+        // Clamped to max_scale_rel and compared against cur_scale_rel.
+        assert_eq!(compute_dpi_scale_rel(0, 2, 2, 300), Some((2, false)));
+        // Invalid step returns None.
+        assert_eq!(compute_dpi_scale_rel(0, 0, 4, 110), None);
+    }
+
+    #[test]
+    fn dpi_percent_from_rel_decodes_steps() {
+        // Recommended 100% (min=0), current 100% (cur=0) -> 100.
+        assert_eq!(dpi_percent_from_rel(0, 0), Some(100));
+        // Recommended 175% (min=-3), current 175% (cur=0) -> 175.
+        assert_eq!(dpi_percent_from_rel(-3, 0), Some(175));
+        // Recommended 175% (min=-3), current 150% (cur=-1) -> 150.
+        assert_eq!(dpi_percent_from_rel(-3, -1), Some(150));
+        // Recommended 175% (min=-3), current 200% (cur=1) -> 200.
+        assert_eq!(dpi_percent_from_rel(-3, 1), Some(200));
+        // Out of bounds returns None.
+        assert_eq!(dpi_percent_from_rel(0, -1), None);
+        assert_eq!(dpi_percent_from_rel(0, 99), None);
+    }
+
+    #[test]
+    fn layout_plan_keeps_valid_remembered_placement() {
+        let p1 = rect(0, 0, 2560, 1440);
+        let p2 = rect(2560, -666, 1440, 2560);
+        let before = vec![(key(1), p1), (key(2), p2)];
+        let others = vec![
+            (key(1), r"\\.\DISPLAY1".into(), p1),
+            (key(2), r"\\.\DISPLAY2".into(), p2),
+        ];
+        // Virtual display arrived at (4000, 0) matching requested mode -> no-op.
+        let plan = plan_display_layout(&before, &others, Some(mode(4000, 0, 1920, 1080, 60)), 1920, 1080, 60);
+        assert!(plan.is_empty());
+        // Remembered alignment with vertical monitor P2 (top=-300 >= min_top=-666) -> also no-op.
+        let plan = plan_display_layout(&before, &others, Some(mode(4000, -300, 1920, 1080, 60)), 1920, 1080, 60);
+        assert!(plan.is_empty());
+    }
+
+    #[test]
+    fn layout_plan_moves_virtual_display_out_of_negative_origin() {
+        let p1 = rect(0, 0, 1920, 1080);
+        let before = vec![(key(1), p1)];
+        let others = vec![(key(1), r"\\.\DISPLAY1".into(), p1)];
+
+        // Virtual display placed left of primary at (-2400, 0): reposition without touching P1.
+        let plan = plan_display_layout(&before, &others, Some(mode(-2400, 0, 2400, 1080, 120)), 2400, 1080, 120);
+        assert!(plan.other_moves.is_empty());
+        assert_eq!(
+            plan.vdisp_change,
+            Some(VirtualDisplayChange {
+                x: 1920,
+                y: 0,
+                set_primary: false,
+                apply_mode: false,
+            })
+        );
+
+        // Virtual display placed above primary at (0, -1080): reposition to right edge.
+        let plan = plan_display_layout(&before, &others, Some(mode(0, -1080, 1920, 1080, 60)), 1920, 1080, 60);
+        assert!(plan.other_moves.is_empty());
+        assert_eq!(
+            plan.vdisp_change,
+            Some(VirtualDisplayChange {
+                x: 1920,
+                y: 0,
+                set_primary: false,
+                apply_mode: false,
+            })
+        );
+    }
+
+    #[test]
+    fn layout_plan_restores_primary_when_virtual_display_steals_origin() {
+        let before = vec![(key(1), rect(0, 0, 2560, 1440))];
+        // Windows put the virtual display at (0, 0) and pushed physical primary to (2400, 0).
+        let others = vec![(key(1), r"\\.\DISPLAY1".into(), rect(2400, 0, 2560, 1440))];
+        let plan = plan_display_layout(&before, &others, Some(mode(0, 0, 2400, 1080, 120)), 2400, 1080, 120);
+        assert_eq!(
+            plan.other_moves,
+            vec![DisplayMove {
+                device_name: r"\\.\DISPLAY1".into(),
+                x: 0,
+                y: 0,
+                set_primary: true,
+            }]
+        );
+        assert_eq!(
+            plan.vdisp_change,
+            Some(VirtualDisplayChange {
+                x: 2560,
+                y: 0,
+                set_primary: false,
+                apply_mode: false,
+            })
+        );
+    }
+
+    #[test]
+    fn layout_plan_restores_shifted_physical_and_closes_gap() {
+        let before = vec![(key(1), rect(0, 0, 2560, 1440))];
+        // Suppose a woken screen temporarily took (0,0) and pushed P1 to (1920,0) and V1 to (4480,0).
+        let others = vec![(key(1), r"\\.\DISPLAY1".into(), rect(1920, 0, 2560, 1440))];
+        let plan = plan_display_layout(&before, &others, Some(mode(4480, 0, 1920, 1080, 60)), 1920, 1080, 60);
+        assert_eq!(
+            plan.other_moves,
+            vec![DisplayMove {
+                device_name: r"\\.\DISPLAY1".into(),
+                x: 0,
+                y: 0,
+                set_primary: true,
+            }]
+        );
+        // V1 is pulled flush to P1's restored right edge (2560, 0) rather than left floating at 4480.
+        assert_eq!(
+            plan.vdisp_change,
+            Some(VirtualDisplayChange {
+                x: 2560,
+                y: 0,
+                set_primary: false,
+                apply_mode: false,
+            })
+        );
+    }
+
+    #[test]
+    fn layout_plan_handles_headless_host() {
+        // Headless host with matching mode at (0, 0): no-op.
+        let plan = plan_display_layout(&[], &[], Some(mode(0, 0, 1920, 1080, 60)), 1920, 1080, 60);
+        assert!(plan.is_empty());
+        // Headless host with wrong resolution at (0, 0): apply mode only, stay at (0, 0).
+        let plan = plan_display_layout(&[], &[], Some(mode(0, 0, 1024, 768, 60)), 1920, 1080, 60);
+        assert_eq!(
+            plan.vdisp_change,
+            Some(VirtualDisplayChange {
+                x: 0,
+                y: 0,
+                set_primary: false,
+                apply_mode: true,
+            })
+        );
+        // Headless host where virtual display arrived unattached: set primary at (0, 0).
+        let plan = plan_display_layout(&[], &[], None, 1920, 1080, 60);
+        assert_eq!(
+            plan.vdisp_change,
+            Some(VirtualDisplayChange {
+                x: 0,
+                y: 0,
+                set_primary: true,
+                apply_mode: true,
+            })
+        );
     }
 }

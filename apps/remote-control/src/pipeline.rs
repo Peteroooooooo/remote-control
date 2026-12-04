@@ -517,6 +517,28 @@ impl Drop for StreamingBoost {
     }
 }
 
+/// Sends a benign zero-delta relative mouse move so DWM / Winlogon composes a
+/// fresh frame when DXGI Desktop Duplication starts on an idle post-RDP screen.
+fn nudge_desktop_composition() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput,
+    };
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                dwFlags: MOUSEEVENTF_MOVE,
+                ..Default::default()
+            },
+        },
+    };
+    unsafe {
+        let _ = SendInput(&[input], size_of::<INPUT>() as i32);
+    }
+}
+
 /// Runs until `sh.stop` is set. Rebuilds everything after a desktop switch,
 /// mode change or error.
 pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: UnboundedSender<Msg>) {
@@ -546,7 +568,8 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
                 cached_gpu = None;
                 parked = None;
                 let s = format!("{e:#}");
-                sh.no_display.store(s.contains(crate::monitors::NO_DISPLAY), Ordering::Relaxed);
+                let no_disp = s.contains(crate::monitors::NO_DISPLAY) || crate::monitors::probe(&sh.monitors).is_empty();
+                sh.no_display.store(no_disp, Ordering::Relaxed);
                 if s != last_err {
                     log!("capture: {s} (retrying)");
                     last_err = s;
@@ -576,10 +599,22 @@ struct RateQuirks {
     no_444: bool,
     /// WGC failed: DXGI duplication until then (see `open_capture`).
     wgc_after: Option<Instant>,
+    /// Suppress DXGI FP16 capture for this `(desktop_name, display_device_name)`
+    /// after `AcquireNextFrame` delivered SDR frames on an HDR output.
+    dxgi_no_fp16_for: Option<(Option<String>, String)>,
 }
 
 /// After WGC fails, how long to capture with DXGI before trying it again.
 const WGC_RETRY: Duration = Duration::from_secs(30);
+
+/// Whether DXGI duplication may request FP16 HDR surfaces on this `(desktop, display)`.
+fn allow_dxgi_fp16(
+    users_desktop: bool,
+    current_key: &(Option<String>, String),
+    suppressed: Option<&(Option<String>, String)>,
+) -> bool {
+    users_desktop && suppressed != Some(current_key)
+}
 
 /// WGC where it can be used, so the pointer stays out of the image; DXGI
 /// duplication on the Winlogon desktop and for a while after WGC failed.
@@ -589,21 +624,26 @@ fn open_capture(
     gpu: &Gpu,
     output: &IDXGIOutput1,
     desktop: Option<&str>,
-    wgc_after: &mut Option<Instant>,
+    quirks: &mut RateQuirks,
     prev: Option<crate::wgc::Agent>,
 ) -> Result<Capture> {
     let users_desktop = desktop.is_none_or(|d| d.eq_ignore_ascii_case("Default"));
-    if users_desktop && wgc_after.is_none_or(|t| Instant::now() >= t) {
+    let display_name = crate::capture::device_name(output).unwrap_or_default();
+    let key = (desktop.map(str::to_owned), display_name);
+    if quirks.dxgi_no_fp16_for.as_ref() != Some(&key) {
+        quirks.dxgi_no_fp16_for = None;
+    }
+    if users_desktop && quirks.wgc_after.is_none_or(|t| Instant::now() >= t) {
         let r = if desktop.is_some() { Capture::agent(gpu, output, prev) } else { Capture::wgc(gpu, output) };
         match r {
             Ok(c) => return Ok(c),
             Err(e) => {
                 log!("WGC: {e:#}; DXGI duplication for at least {} s", WGC_RETRY.as_secs());
-                *wgc_after = Some(Instant::now() + WGC_RETRY);
+                quirks.wgc_after = Some(Instant::now() + WGC_RETRY);
             }
         }
     }
-    Capture::dxgi(gpu, output)
+    Capture::dxgi_with_hdr(gpu, output, allow_dxgi_fp16(users_desktop, &key, quirks.dxgi_no_fp16_for.as_ref()))
 }
 
 /// Whether this graphics card encodes HEVC 4:4:4 from AYUV and can make the
@@ -808,9 +848,14 @@ enum EncodeBridge {
     Software {
         src_staging: ID3D11Texture2D,
         nv12_buf: Vec<u8>,
+        cached_slot_gen: Option<(usize, u64)>,
         width: u32,
         height: u32,
     },
+}
+
+fn should_readback_nv12(cached: Option<(usize, u64)>, slot: usize, slot_gen: u64) -> bool {
+    slot_gen == 0 || cached != Some((slot, slot_gen))
 }
 
 impl EncodeBridge {
@@ -824,6 +869,14 @@ impl EncodeBridge {
 
     fn is_direct(&self) -> bool {
         matches!(self, EncodeBridge::Direct)
+    }
+
+    fn has_pending_output(&self, enc: &Encoder) -> bool {
+        enc.has_pending_output()
+    }
+
+    fn poll_output(&mut self, enc: &mut Encoder, timeout: Duration) -> Result<Option<crate::encode::Encoded>> {
+        enc.poll_output(timeout)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -893,22 +946,25 @@ impl EncodeBridge {
                 }
                 enc.encode(&dst_pics[slot], timeout)
             }
-            EncodeBridge::Software { src_staging, nv12_buf, width, height } => {
-                unsafe {
-                    gpu.ctx.CopyResource(&*src_staging, pic);
-                    let mut src_map = D3D11_MAPPED_SUBRESOURCE::default();
-                    gpu.ctx
-                        .Map(&*src_staging, 0, D3D11_MAP_READ, 0, Some(&mut src_map))
-                        .context("Map software encoder src staging")?;
-                    copy_nv12_planes(
-                        src_map.pData as *const u8,
-                        src_map.RowPitch as usize,
-                        nv12_buf.as_mut_ptr(),
-                        *width as usize,
-                        *width as usize,
-                        *height as usize,
-                    );
-                    gpu.ctx.Unmap(&*src_staging, 0);
+            EncodeBridge::Software { src_staging, nv12_buf, cached_slot_gen, width, height } => {
+                if should_readback_nv12(*cached_slot_gen, slot, slot_gen) {
+                    unsafe {
+                        gpu.ctx.CopyResource(&*src_staging, pic);
+                        let mut src_map = D3D11_MAPPED_SUBRESOURCE::default();
+                        gpu.ctx
+                            .Map(&*src_staging, 0, D3D11_MAP_READ, 0, Some(&mut src_map))
+                            .context("Map software encoder src staging")?;
+                        copy_nv12_planes(
+                            src_map.pData as *const u8,
+                            src_map.RowPitch as usize,
+                            nv12_buf.as_mut_ptr(),
+                            *width as usize,
+                            *width as usize,
+                            *height as usize,
+                        );
+                        gpu.ctx.Unmap(&*src_staging, 0);
+                    }
+                    *cached_slot_gen = (slot_gen != 0).then_some((slot, slot_gen));
                 }
                 enc.encode_nv12(nv12_buf)
             }
@@ -992,7 +1048,11 @@ fn open_encoder_with_fallback(
             let src_staging = nv12_staging_texture(gpu, w, h, D3D11_CPU_ACCESS_READ)?;
             let nv12_buf = vec![0u8; (w as usize) * (h as usize) * 3 / 2];
             log!("no hardware encoder available; using {}", enc.name);
-            Ok((enc, EncodeBridge::Software { src_staging, nv12_buf, width: w, height: h }, (w, h)))
+            Ok((
+                enc,
+                EncodeBridge::Software { src_staging, nv12_buf, cached_slot_gen: None, width: w, height: h },
+                (w, h),
+            ))
         }
         Err(sw_err) => Err(primary_err.context(format!("all hardware and software encoders failed (software: {sw_err:#})"))),
     }
@@ -1024,6 +1084,7 @@ fn run_once(
     let desktop = crate::desktop::follow()?;
     let (output, rect) = crate::monitors::open_with_gpu(&sh.monitors, cached_gpu)?;
     let gpu = cached_gpu.as_ref().expect("gpu initialized by open_with_gpu");
+    let display_name = crate::capture::device_name(&output).unwrap_or_default();
     sh.no_display.store(false, Ordering::Relaxed);
     *sh.display.lock().unwrap() = rect;
     let _ = info.send(crate::monitors::message(&sh.monitors));
@@ -1047,24 +1108,36 @@ fn run_once(
                 Err(e) => {
                     log!("single-window WGC 0x{target_hwnd:x} failed: {e:#}; falling back to full display");
                     sh.target_window.store(0, Ordering::Release);
-                    open_capture(gpu, &output, desktop.as_deref(), &mut quirks.wgc_after, parked.take())?
+                    open_capture(gpu, &output, desktop.as_deref(), quirks, parked.take())?
                 }
             }
         } else {
             log!("target window 0x{target_hwnd:x} is no longer capturable; falling back to full display");
             sh.target_window.store(0, Ordering::Release);
-            open_capture(gpu, &output, desktop.as_deref(), &mut quirks.wgc_after, parked.take())?
+            open_capture(gpu, &output, desktop.as_deref(), quirks, parked.take())?
         }
     } else {
-        open_capture(gpu, &output, desktop.as_deref(), &mut quirks.wgc_after, parked.take())?
+        open_capture(gpu, &output, desktop.as_deref(), quirks, parked.take())?
     };
     while !sh.stop.load(Ordering::Relaxed) {
-        if let Next::Capture = stream(cfg, tx, sh, info, quirks, auto, gpu, &mut cap, desktop.as_deref())? {
+        if let Next::Capture = stream(cfg, tx, sh, info, quirks, auto, gpu, &mut cap, desktop.as_deref(), &display_name)? {
             break;
         }
     }
     *parked = cap.into_agent();
     Ok(())
+}
+
+/// Per-frame timing and rate metadata retained across async `MfEncoder`
+/// `poll_output` drains so `host_us`, `encode_us`, and refine accounting stay
+/// tied to the frame that entered the encoder.
+#[derive(Clone, Copy)]
+struct InFlightFrame {
+    shown_at: i64,
+    t_enc: Instant,
+    enc_start_qpc: i64,
+    normal: usize,
+    refining: bool,
 }
 
 /// Streams one picture from `cap` until something asks for another one.
@@ -1079,6 +1152,7 @@ fn stream(
     gpu: &Gpu,
     cap: &mut Capture,
     desktop: Option<&str>,
+    display_name: &str,
 ) -> Result<Next> {
     let (cw, ch) = cap.upright_size();
     let mut quality = {
@@ -1251,7 +1325,10 @@ fn stream(
     let mut rate_cooldown_until: Option<Instant> = None;
     // Since when the encoder has been handing back nothing.
     let mut no_output_since: Option<Instant> = None;
+    let mut inflight: Option<InFlightFrame> = None;
     let mut frames = 0u64;
+    let stream_start = Instant::now();
+    let mut nudged_display = false;
     let mut desktop_checked = Instant::now();
     while !sh.stop.load(Ordering::Relaxed) {
         // The viewer picked another display: at once, not at the next 200 ms check.
@@ -1301,10 +1378,12 @@ fn stream(
             }
         }
         if tx.is_paused() {
+            cap.set_paused(true);
             pending = None;
             refine_until = None;
             no_output_since = None;
             due = None;
+            inflight = None;
             // Nothing to capture until the picture goes on (`notify_wake`).
             let (lock, cv) = &sh.pause_wake;
             let g = lock.lock().unwrap();
@@ -1313,6 +1392,7 @@ fn stream(
             });
             continue;
         }
+        cap.set_paused(false);
         if throttle > 0 {
             refine_until = None;
         }
@@ -1320,14 +1400,19 @@ fn stream(
             log_refined(&refined, "time up");
             refine_until = None;
         }
+        let draining = bridge.has_pending_output(&enc);
         let refine_armed = refine_until.is_some();
         let since_new = last_new_frame.elapsed();
         let next_slot = || due.map_or(Duration::ZERO, |d| d.saturating_duration_since(Instant::now()));
         let refine_slot = || refine_next.map_or(Duration::ZERO, |d| d.saturating_duration_since(Instant::now()));
-        let slot = if pending.is_some() { next_slot() } else { next_slot().max(refine_slot()) };
-        let wait = capture_wait(pending.is_some(), refine_armed, since_new, slot);
-        // Cap grab wait while throttled so unminimizing wakes and restores full FPS promptly.
-        let wait = if throttle > 0 { wait.min(Duration::from_millis(50)) } else { wait };
+        let wait = if draining {
+            Duration::ZERO
+        } else {
+            let slot = if pending.is_some() { next_slot() } else { next_slot().max(refine_slot()) };
+            let wait = capture_wait(pending.is_some(), refine_armed, since_new, slot);
+            // Cap grab wait while throttled so unminimizing wakes and restores full FPS promptly.
+            if throttle > 0 { wait.min(Duration::from_millis(50)) } else { wait }
+        };
         let wait_ms = wait.as_micros().div_ceil(1000) as u32;
         let grab_res = match &conv {
             // The agent's slot is converted when it is encoded (below), not on
@@ -1362,159 +1447,223 @@ fn stream(
                 last_new_frame = Instant::now();
                 refining = false;
             }
-            Grab::Timeout => {}
+            Grab::Timeout => {
+                if frames == 0 && !have_image {
+                    let elapsed = stream_start.elapsed();
+                    if !nudged_display && elapsed >= Duration::from_millis(1500) {
+                        nudged_display = true;
+                        log!("no initial frame after 1.5 s; waking display to prompt desktop composition");
+                        crate::power::wake_screen();
+                        nudge_desktop_composition();
+                    } else if elapsed >= Duration::from_secs(4) {
+                        log!("no initial frame after 4 s; reopening capture");
+                        return Ok(Next::Capture);
+                    }
+                }
+            }
             Grab::Lost => return Ok(Next::Capture),
+            Grab::FormatMismatch { actual_fp16 } => {
+                if !actual_fp16 {
+                    quirks.dxgi_no_fp16_for = Some((desktop.map(str::to_owned), display_name.to_owned()));
+                    log!("DXGI delivered SDR frames on an HDR output; falling back to SDR");
+                } else {
+                    quirks.dxgi_no_fp16_for = None;
+                }
+                return Ok(Next::Capture);
+            }
         }
-        if sh.want_key.load(Ordering::Relaxed) && tx.key_frame_queued() {
-            sh.want_key.store(false, Ordering::Relaxed);
-            log!("a key frame was asked for while the last one is still on its way: not sending another");
-        }
-        if pending.is_none() && have_image && sh.want_key.load(Ordering::Relaxed) {
-            // A key frame was asked for while the screen is still: send the last image again.
-            pending = Some(qpc());
-        }
-        if pending.is_none()
-            && have_image
-            && refine_armed
-            && last_new_frame.elapsed() >= REFINE_IDLE
-            && refine_next.is_none_or(|t| Instant::now() >= t)
-        {
-            pending = Some(qpc());
-            refining = true;
-        }
-        let Some(shown_at) = pending else { continue };
-        if due.is_some_and(|d| Instant::now() < d) {
-            continue;
-        }
-        let expensive = enc.rekeys_on_rate_change || quirks.dies;
-        let Plan::Encode { chosen, normal } = tx.plan(enc.bitrate) else {
-            // Pace to the next frame slot so we don't spin-call tx.plan() while
-            // the send buffer drains. A real screen update stays pending: it
-            // may be the last one before the screen goes still.
-            if refining {
-                pending = None;
-                refine_next = Some(pace.next_refine(Instant::now()));
+        let (enc_res, frame_meta) = if draining {
+            let meta = inflight.unwrap_or_else(|| InFlightFrame {
+                shown_at: qpc(),
+                t_enc: Instant::now(),
+                enc_start_qpc: qpc(),
+                normal: (enc.bitrate as usize / 8 / fps as usize).max(1),
+                refining: false,
+            });
+            let res = bridge.poll_output(&mut enc, ENCODE_TIMEOUT);
+            (res, meta)
+        } else {
+            if sh.want_key.load(Ordering::Relaxed) && tx.key_frame_queued() {
+                sh.want_key.store(false, Ordering::Relaxed);
+                log!("a key frame was asked for while the last one is still on its way: not sending another");
+            }
+            if pending.is_none() && have_image && sh.want_key.load(Ordering::Relaxed) {
+                // A key frame was asked for while the screen is still: send the last image again.
+                pending = Some(qpc());
+                refining = false;
+            }
+            if pending.is_none()
+                && have_image
+                && refine_armed
+                && last_new_frame.elapsed() >= REFINE_IDLE
+                && refine_next.is_none_or(|t| Instant::now() >= t)
+            {
+                pending = Some(qpc());
+                refining = true;
+            }
+            let Some(shown_at) = pending else { continue };
+            if due.is_some_and(|d| Instant::now() < d) {
+                continue;
+            }
+            let expensive = enc.rekeys_on_rate_change || quirks.dies;
+            let Plan::Encode { chosen, normal } = tx.plan(enc.bitrate) else {
+                // Pace to the next frame slot so we don't spin-call tx.plan() while
+                // the send buffer drains. A real screen update stays pending: it
+                // may be the last one before the screen goes still.
+                if refining {
+                    pending = None;
+                    refining = false;
+                    no_output_since = None;
+                    refine_next = Some(pace.next_refine(Instant::now()));
+                }
+                due = Some(pace.next(due, Instant::now()));
+                continue;
+            };
+            if enc.rekeys_on_rate_change && !quirks.rekeys {
+                quirks.rekeys = true;
+                // Found on a rate change, such as the 2% test below: back to the
+                // chosen rate now rather than after the 3 s wait.
+                if should_change(enc.bitrate, chosen, Duration::MAX, false) {
+                    enc.set_bitrate(chosen);
+                }
+                last_change = Instant::now();
+            } else if !tried && frames > 0 {
+                // A 2% change on the second frame shows whether this encoder
+                // starts a key frame on every change. Better to find out now,
+                // while the first picture is still arriving, than mid-session.
+                enc.set_bitrate((enc.bitrate as f64 * 0.98) as u32);
+                changed_at = Some(Instant::now());
+                tried = true;
+            } else if rate_cooldown_until.is_none_or(|t| Instant::now() >= t)
+                && should_change(enc.bitrate, chosen, last_change.elapsed(), expensive)
+            {
+                let rate = chosen;
+                if quirks.dies {
+                    // A new encoder starts with a key frame, like a change on an
+                    // encoder that rekeys anyway.
+                    enc = bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, rate, yuv444)?;
+                    no_output_since = None;
+                    inflight = None;
+                } else if let Some(top) =
+                    enc.max_bitrate().filter(|&top| rate > top && should_change(top, rate, last_change.elapsed(), true))
+                {
+                    // QSV goes no higher than the rate it was made with, and one
+                    // made mid-session starts at the link's rate then (see above):
+                    // once the link carries more, only a new encoder can follow.
+                    // It starts with a key frame, so only for a clearly higher
+                    // rate. Room for twice the rate, so a climbing rate needs few of them.
+                    let room = (rate as u64 * 2).min(max_bps as u64) as u32;
+                    log!("encoder tops out at {:.1} Mbps, the rate is {:.1}: new encoder for up to {:.1}", top as f64 / 1e6, rate as f64 / 1e6, room as f64 / 1e6);
+                    enc = bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, room, yuv444)?;
+                    if room > rate {
+                        enc.set_bitrate(rate);
+                    }
+                    no_output_since = None;
+                    inflight = None;
+                    changed_at = None;
+                    rate_cooldown_until = None;
+                    if !yuv444 && enc.preferred_input_size().unwrap_or((w, h)) != (pic_w, pic_h) {
+                        return Ok(Next::Picture);
+                    }
+                } else {
+                    let prev = enc.bitrate;
+                    enc.set_bitrate(rate);
+                    if enc.bitrate != prev {
+                        changed_at = Some(Instant::now());
+                    }
+                    if should_change(enc.bitrate, rate, Duration::MAX, false) {
+                        rate_cooldown_until = Some(Instant::now() + Duration::from_secs(3));
+                    } else {
+                        rate_cooldown_until = None;
+                    }
+                }
+                last_change = Instant::now();
+            }
+            let t_enc = Instant::now();
+            let enc_start_qpc = qpc();
+            let mut just_converted = false;
+            match &conv {
+                // The slot grabbed last. When the agent took it back, a newer
+                // frame is on its way: skip this encode without advancing `due`
+                // or consuming `want_key`.
+                Convert::Nv12Agent(s, views) if pic_dirty => {
+                    if cap.again(|slot| s.run(gpu, &views[slot][pic_slots.write_slot()])) {
+                        pic_slots.mark_written();
+                        just_converted = true;
+                        pic_dirty = false;
+                    } else {
+                        if pic_slots.ready_idx.is_none() {
+                            have_image = false;
+                        }
+                        pic_dirty = false;
+                        pending = None;
+                        refining = false;
+                        continue;
+                    }
+                }
+                Convert::AyuvAgent(a, views) if pic_dirty => {
+                    if cap.again(|slot| a.run_views(gpu, &views[slot][pic_slots.write_slot()])) {
+                        pic_slots.mark_written();
+                        just_converted = true;
+                        pic_dirty = false;
+                    } else {
+                        if pic_slots.ready_idx.is_none() {
+                            have_image = false;
+                        }
+                        pic_dirty = false;
+                        pending = None;
+                        refining = false;
+                        continue;
+                    }
+                }
+                Convert::Nv12(s, views) if pic_dirty => {
+                    s.run(gpu, &views[pic_slots.write_slot()]);
+                    pic_slots.mark_written();
+                    pic_dirty = false;
+                    just_converted = true;
+                }
+                Convert::Vp(v, views) if pic_dirty => {
+                    v.blt_views(&views[pic_slots.write_slot()], full)?;
+                    pic_slots.mark_written();
+                    pic_dirty = false;
+                    just_converted = true;
+                }
+                Convert::Ayuv(a, views) if pic_dirty => {
+                    a.run_views(gpu, &views[pic_slots.write_slot()]);
+                    pic_slots.mark_written();
+                    pic_dirty = false;
+                    just_converted = true;
+                }
+                Convert::Nv12Agent(_, _)
+                | Convert::AyuvAgent(_, _)
+                | Convert::Nv12(_, _)
+                | Convert::Vp(_, _)
+                | Convert::Ayuv(_, _) => {}
+            }
+            if just_converted {
+                unsafe { gpu.ctx.Flush() };
             }
             due = Some(pace.next(due, Instant::now()));
-            continue;
+            if refining {
+                refine_next = Some(pace.next_refine(Instant::now()));
+            }
+            if sh.want_key.swap(false, Ordering::Relaxed) {
+                enc.request_key();
+            }
+            pending = None;
+            let encode_idx = pic_slots.encode_slot();
+            let res = bridge.encode(
+                gpu,
+                &mut enc,
+                &pics[encode_idx],
+                encode_idx,
+                pic_slots.slot_generation(encode_idx),
+                ENCODE_TIMEOUT,
+            );
+            pic_slots.after_encode(encode_idx);
+            let meta = InFlightFrame { shown_at, t_enc, enc_start_qpc, normal, refining };
+            (res, meta)
         };
-        due = Some(pace.next(due, Instant::now()));
-        if refining {
-            refine_next = Some(pace.next_refine(Instant::now()));
-        }
-        if enc.rekeys_on_rate_change && !quirks.rekeys {
-            quirks.rekeys = true;
-            // Found on a rate change, such as the 2% test below: back to the
-            // chosen rate now rather than after the 3 s wait.
-            if should_change(enc.bitrate, chosen, Duration::MAX, false) {
-                enc.set_bitrate(chosen);
-            }
-            last_change = Instant::now();
-        } else if !tried && frames > 0 {
-            // A 2% change on the second frame shows whether this encoder
-            // starts a key frame on every change. Better to find out now,
-            // while the first picture is still arriving, than mid-session.
-            enc.set_bitrate((enc.bitrate as f64 * 0.98) as u32);
-            changed_at = Some(Instant::now());
-            tried = true;
-        } else if rate_cooldown_until.is_none_or(|t| Instant::now() >= t)
-            && should_change(enc.bitrate, chosen, last_change.elapsed(), expensive)
-        {
-            let rate = chosen;
-            if quirks.dies {
-                // A new encoder starts with a key frame, like a change on an
-                // encoder that rekeys anyway.
-                enc = bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, rate, yuv444)?;
-                no_output_since = None;
-            } else if let Some(top) =
-                enc.max_bitrate().filter(|&top| rate > top && should_change(top, rate, last_change.elapsed(), true))
-            {
-                // QSV goes no higher than the rate it was made with, and one
-                // made mid-session starts at the link's rate then (see above):
-                // once the link carries more, only a new encoder can follow.
-                // It starts with a key frame, so only for a clearly higher
-                // rate. Room for twice the rate, so a climbing rate needs few of them.
-                let room = (rate as u64 * 2).min(max_bps as u64) as u32;
-                log!("encoder tops out at {:.1} Mbps, the rate is {:.1}: new encoder for up to {:.1}", top as f64 / 1e6, rate as f64 / 1e6, room as f64 / 1e6);
-                enc = bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, room, yuv444)?;
-                if room > rate {
-                    enc.set_bitrate(rate);
-                }
-                no_output_since = None;
-                changed_at = None;
-                rate_cooldown_until = None;
-                if !yuv444 && enc.preferred_input_size().unwrap_or((w, h)) != (pic_w, pic_h) {
-                    return Ok(Next::Picture);
-                }
-            } else {
-                let prev = enc.bitrate;
-                enc.set_bitrate(rate);
-                if enc.bitrate != prev {
-                    changed_at = Some(Instant::now());
-                }
-                if should_change(enc.bitrate, rate, Duration::MAX, false) {
-                    rate_cooldown_until = Some(Instant::now() + Duration::from_secs(3));
-                } else {
-                    rate_cooldown_until = None;
-                }
-            }
-            last_change = Instant::now();
-        }
-        if sh.want_key.swap(false, Ordering::Relaxed) {
-            enc.request_key();
-        }
-        let t_enc = Instant::now();
-        let enc_start_qpc = qpc();
-        let mut just_converted = false;
-        match &conv {
-            // The slot grabbed last. When the agent took it back, a newer
-            // frame is on its way and is encoded next.
-            Convert::Nv12Agent(s, views) if pic_dirty => {
-                if cap.again(|slot| s.run(gpu, &views[slot][pic_slots.write_slot()])) {
-                    pic_slots.mark_written();
-                    just_converted = true;
-                }
-                pic_dirty = false;
-            }
-            Convert::AyuvAgent(a, views) if pic_dirty => {
-                if cap.again(|slot| a.run_views(gpu, &views[slot][pic_slots.write_slot()])) {
-                    pic_slots.mark_written();
-                    just_converted = true;
-                }
-                pic_dirty = false;
-            }
-            Convert::Nv12(s, views) if pic_dirty => {
-                s.run(gpu, &views[pic_slots.write_slot()]);
-                pic_slots.mark_written();
-                pic_dirty = false;
-                just_converted = true;
-            }
-            Convert::Vp(v, views) if pic_dirty => {
-                v.blt_views(&views[pic_slots.write_slot()], full)?;
-                pic_slots.mark_written();
-                pic_dirty = false;
-                just_converted = true;
-            }
-            Convert::Ayuv(a, views) if pic_dirty => {
-                a.run_views(gpu, &views[pic_slots.write_slot()]);
-                pic_slots.mark_written();
-                pic_dirty = false;
-                just_converted = true;
-            }
-            Convert::Nv12Agent(_, _)
-            | Convert::AyuvAgent(_, _)
-            | Convert::Nv12(_, _)
-            | Convert::Vp(_, _)
-            | Convert::Ayuv(_, _) => {}
-        }
-        if just_converted {
-            unsafe { gpu.ctx.Flush() };
-        }
-        pending = None;
-        let encode_idx = pic_slots.encode_slot();
-        let enc_res =
-            bridge.encode(gpu, &mut enc, &pics[encode_idx], encode_idx, pic_slots.slot_generation(encode_idx), ENCODE_TIMEOUT);
-        pic_slots.after_encode(encode_idx);
         let r = match enc_res {
             Ok(None) if no_output_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(1) => {
                 Err(anyhow!("the encoder gave no frame for 1 s"))
@@ -1522,8 +1671,25 @@ fn stream(
             r => r,
         };
         let e = match r {
-            Ok(Some(e)) => e,
-            Ok(None) => continue,
+            Ok(Some(e)) => {
+                if !bridge.has_pending_output(&enc) {
+                    inflight = None;
+                }
+                e
+            }
+            Ok(None) => {
+                if bridge.has_pending_output(&enc) {
+                    if !draining {
+                        inflight = Some(frame_meta);
+                    }
+                } else {
+                    inflight = None;
+                    if pending.is_none() {
+                        pending = Some(frame_meta.shown_at);
+                    }
+                }
+                continue;
+            }
             Err(err) if enc.yuv444 => {
                 log!("4:4:4 encoder failed ({err:#}); 4:2:0 from now on");
                 quirks.no_444 = true;
@@ -1540,6 +1706,7 @@ fn stream(
                 changed_at = None;
                 rate_cooldown_until = None;
                 no_output_since = None;
+                inflight = None;
                 let prev_bitrate = enc.bitrate;
                 let init_bitrate = if quirks.dies { prev_bitrate } else { max_bps };
                 enc = bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, init_bitrate, false)?;
@@ -1550,7 +1717,9 @@ fn stream(
                     return Ok(Next::Picture);
                 }
                 let _ = info.send(info_msg(&enc, false));
-                pending = Some(shown_at);
+                if pending.is_none() {
+                    pending = Some(frame_meta.shown_at);
+                }
                 continue;
             }
             // Not QSV: it takes rate changes in place (a failed reset keeps the
@@ -1563,6 +1732,7 @@ fn stream(
                 changed_at = None;
                 rate_cooldown_until = None;
                 no_output_since = None;
+                inflight = None;
                 tried = true;
                 let prev_bitrate = enc.bitrate;
                 enc = bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, prev_bitrate, yuv444)?;
@@ -1570,7 +1740,9 @@ fn stream(
                     return Ok(Next::Picture);
                 }
                 last_change = Instant::now();
-                pending = Some(shown_at);
+                if pending.is_none() {
+                    pending = Some(frame_meta.shown_at);
+                }
                 continue;
             }
             Err(err) => return Err(err),
@@ -1578,14 +1750,15 @@ fn stream(
         no_output_since = None;
         let encoded_qpc = qpc();
         frames += 1;
-        if !tried {
+        if !tried && pending.is_none() {
             // Encode the same image again for that check, even on a still screen.
-            pending = Some(shown_at);
+            pending = Some(frame_meta.shown_at);
+            refining = false;
         }
-        let encode_us = t_enc.elapsed().as_micros() as u32;
-        let host_us = ((qpc() - shown_at).max(0) as i128 * 1_000_000 / freq as i128) as u32;
+        let encode_us = frame_meta.t_enc.elapsed().as_micros() as u32;
+        let host_us = ((qpc() - frame_meta.shown_at).max(0) as i128 * 1_000_000 / freq as i128) as u32;
         let budget = (enc.bitrate as usize / 8 / fps as usize).max(1);
-        if refining {
+        if frame_meta.refining {
             tiny_run = if refine_done(e.data.len(), budget) { tiny_run + 1 } else { 0 };
             refined.0 += 1;
             refined.1 += e.data.len();
@@ -1610,19 +1783,17 @@ fn stream(
             flat_run = 0;
             last_refine_bytes = 0;
         }
-        let mut payload = Vec::with_capacity(e.data.len() + crate::proto::FRAME_HDR);
         let hevc = enc.format == Codec::Hevc;
-        FrameHeader { key: e.key, hevc, yuv444: enc.yuv444, width: w as u16, height: h as u16, host_us }.write(&mut payload);
-        payload.extend_from_slice(&e.data);
-        let f = tx.submit(&payload, normal, budget, host_us, encode_us);
+        let hdr = FrameHeader { key: e.key, hevc, yuv444: enc.yuv444, width: w as u16, height: h as u16, host_us };
+        let f = tx.submit(hdr, &e.data, frame_meta.normal, budget, host_us, encode_us);
         if crate::trace::on() {
             // The encoder hands frames out in order, one in flight, so the
             // start time belongs to this frame unless it came late (rare).
-            crate::trace::mark(f, "update", Some(shown_at));
-            crate::trace::mark(f, "enc_start", Some(enc_start_qpc));
+            crate::trace::mark(f, "update", Some(frame_meta.shown_at));
+            crate::trace::mark(f, "enc_start", Some(frame_meta.enc_start_qpc));
             crate::trace::mark(f, "encoded", Some(encoded_qpc));
             crate::trace::mark(f, "queued", None);
-            crate::trace::value(f, "bytes", payload.len() as i64);
+            crate::trace::value(f, "bytes", (e.data.len() + crate::proto::FRAME_HDR) as i64);
         }
     }
     Ok(Next::Capture)
@@ -1950,5 +2121,56 @@ mod tests {
         let mut same = vec![0u8; rows * src_pitch];
         unsafe { super::copy_nv12_planes(src.as_ptr(), src_pitch, same.as_mut_ptr(), src_pitch, w, h) };
         assert_eq!(same, src);
+    }
+
+    #[test]
+    fn software_bridge_readback_cache_reuses_unchanged_slot_gen() {
+        assert!(super::should_readback_nv12(None, 0, 1));
+        assert!(super::should_readback_nv12(Some((0, 0)), 0, 0), "gen 0 never hits cache");
+        assert!(!super::should_readback_nv12(Some((0, 1)), 0, 1), "same (slot, gen) skips GPU readback");
+        assert!(super::should_readback_nv12(Some((0, 1)), 1, 1), "different slot forces readback");
+        assert!(super::should_readback_nv12(Some((0, 1)), 0, 2), "newer generation forces readback");
+    }
+
+    #[test]
+    fn pic_ring_slots_ready_idx_is_none_until_first_mark_written() {
+        let mut s = super::PicRingSlots::new(4);
+        assert!(s.ready_idx.is_none());
+        assert_eq!(s.slot_generation(s.encode_slot()), 0);
+        s.mark_written();
+        assert_eq!(s.ready_idx, Some(0));
+        assert_eq!(s.slot_generation(0), 1);
+    }
+
+    #[test]
+    fn allow_dxgi_fp16_suppresses_winlogon_and_mismatched_key_only() {
+        let key = |desktop: Option<&str>, display: &str| (desktop.map(str::to_owned), display.to_owned());
+        let winlogon_d1 = key(Some("Winlogon"), r"\\.\DISPLAY1");
+        let default_d1 = key(Some("Default"), r"\\.\DISPLAY1");
+        let default_d2 = key(Some("Default"), r"\\.\DISPLAY2");
+
+        // Winlogon / non-user desktop never requests FP16 even before any mismatch.
+        assert!(!super::allow_dxgi_fp16(false, &winlogon_d1, None));
+        // Normal user desktop allows FP16 when not suppressed.
+        assert!(super::allow_dxgi_fp16(true, &default_d1, None));
+        // Suppressed (desktop, display) stays on SDR.
+        let mut suppressed = Some(default_d1.clone());
+        assert!(!super::allow_dxgi_fp16(true, &default_d1, suppressed.as_ref()));
+        // Switching displays or returning from another desktop clears suppression and re-enables HDR.
+        if suppressed.as_ref() != Some(&default_d2) {
+            suppressed = None;
+        }
+        assert!(suppressed.is_none());
+        assert!(super::allow_dxgi_fp16(true, &default_d2, suppressed.as_ref()));
+        let mut winlogon_suppressed = Some(winlogon_d1);
+        if winlogon_suppressed.as_ref() != Some(&default_d1) {
+            winlogon_suppressed = None;
+        }
+        assert!(super::allow_dxgi_fp16(true, &default_d1, winlogon_suppressed.as_ref()));
+        // Clearing suppression after HDR frames arrive re-enables FP16 on the same display.
+        let mut reenabled = Some(default_d1.clone());
+        assert!(!super::allow_dxgi_fp16(true, &default_d1, reenabled.as_ref()));
+        reenabled = None;
+        assert!(super::allow_dxgi_fp16(true, &default_d1, reenabled.as_ref()));
     }
 }

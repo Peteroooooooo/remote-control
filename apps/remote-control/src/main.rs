@@ -18,6 +18,7 @@ mod clipsync;
 mod cursor;
 mod decode;
 mod desktop;
+mod desktop_icons;
 mod discovery;
 mod doctor;
 mod encode;
@@ -45,6 +46,7 @@ mod pipe;
 mod pipeline;
 mod power;
 mod present;
+mod privacy;
 mod proto;
 mod qsv;
 mod quality;
@@ -195,6 +197,27 @@ enum Cmd {
     /// Started by the helper as the user: capture system audio for the helper.
     #[command(hide = true)]
     AudioAgent,
+    /// Started by the helper as the user: snapshot or restore desktop icon positions.
+    #[command(hide = true)]
+    DesktopIcons { action: String },
+    /// Simulated session window for UI preview builds.
+    #[cfg(feature = "preview")]
+    #[command(hide = true)]
+    PreviewView {
+        #[arg(long, default_value = "台式机")]
+        name: String,
+        #[arg(long)]
+        no_display: bool,
+        #[arg(long)]
+        fullscreen: bool,
+    },
+    /// Standalone host "being controlled" floating capsule preview.
+    #[cfg(feature = "preview")]
+    #[command(hide = true)]
+    PreviewCtlbar {
+        #[arg(long, default_value = "台式机")]
+        name: String,
+    },
 }
 
 fn needs_parent_console() -> bool {
@@ -204,7 +227,19 @@ fn needs_parent_console() -> bool {
     };
     let is_gui_or_bg = matches!(
         first.to_str(),
-        Some("lobby" | "service" | "helper" | "capture-agent" | "clip-files" | "audio-agent" | "apply-update" | "fix-net")
+        Some(
+            "lobby"
+                | "service"
+                | "helper"
+                | "capture-agent"
+                | "clip-files"
+                | "audio-agent"
+                | "desktop-icons"
+                | "apply-update"
+                | "fix-net"
+                | "preview-view"
+                | "preview-ctlbar"
+        )
     );
     if !is_gui_or_bg {
         return true;
@@ -328,6 +363,21 @@ fn main() -> Result<()> {
         Cmd::CaptureAgent { device } => wgc::serve(&device),
         Cmd::ClipFiles => clipboard::print_copied_files(),
         Cmd::AudioAgent => audio::agent::serve(),
+        Cmd::DesktopIcons { action } => desktop_icons::run_cli(&action),
+        #[cfg(feature = "preview")]
+        Cmd::PreviewView { name, no_display, fullscreen } => view::run_preview(&name, no_display, fullscreen),
+        #[cfg(feature = "preview")]
+        Cmd::PreviewCtlbar { name } => {
+            let key = net::default_key_path();
+            crate::i18n::init_from_key(&key);
+            crate::theme::init_from_key(&key);
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            let _bar = ctlbar::show(&name, move || {
+                let _ = tx.send(());
+            });
+            let _ = rx.recv();
+            Ok(())
+        }
     }
 }
 

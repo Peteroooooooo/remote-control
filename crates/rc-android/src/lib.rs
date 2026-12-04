@@ -298,6 +298,23 @@ impl Callback for JniCallback {
         });
     }
 
+    fn on_privacy_screen_state(&self, _token: u64, on: bool, error: &str, allowed: bool) {
+        self.with_env(|env, obj| {
+            if let Ok(err) = env.new_string(error) {
+                let _ = env.call_method(
+                    obj,
+                    "onPrivacyScreenState",
+                    "(ZLjava/lang/String;Z)V",
+                    &[
+                        JValue::Bool(if on { 1 } else { 0 }),
+                        JValue::Object(&err),
+                        JValue::Bool(if allowed { 1 } else { 0 }),
+                    ],
+                );
+            }
+        });
+    }
+
     fn on_vdisplay_pref(&self, _token: u64, pref_json: &str) {
         self.with_env(|env, obj| {
             if let Ok(js) = env.new_string(pref_json) {
@@ -511,6 +528,31 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetDevice
     let name = jstr(&mut env, name);
     if let Some(eng) = get_engine() {
         eng.set_device_name(&name);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetSelfForm(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    form: jint,
+) {
+    if let Some(eng) = get_engine() {
+        eng.set_self_form(form.clamp(0, u8::MAX as i32) as u8);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeRenameDevice(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    id_hex: JString<'_>,
+    alias: JString<'_>,
+) {
+    let id = jstr(&mut env, id_hex);
+    let alias = jstr(&mut env, alias);
+    if let Some(eng) = get_engine() {
+        eng.rename_device(&id, &alias);
     }
 }
 
@@ -901,6 +943,30 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeInstallVi
 ) {
     if let Some(eng) = get_engine() {
         eng.install_virtual_display_driver();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetPrivacyScreen(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    on: jboolean,
+) {
+    if let Some(eng) = get_engine() {
+        eng.set_privacy_screen(on != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetAutoPrivacy(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    id_hex: JString<'_>,
+    on: jboolean,
+) {
+    let id = jstr(&mut env, id_hex);
+    if let Some(eng) = get_engine() {
+        eng.set_auto_privacy(&id, on != 0);
     }
 }
 

@@ -271,22 +271,31 @@ pub fn probe(sel: &Selection) -> Vec<MonitorDesc> {
     list
 }
 
-/// Re-enumerates displays immediately (e.g. after closing a virtual display) and
-/// triggers a capture switch if the streamed display disappeared.
+/// Re-enumerates displays immediately (e.g. after creating or closing a virtual
+/// display) and triggers a capture reopen whenever the display list or active
+/// selection changed.
 pub fn refresh_after_change(sel: &Selection) -> Msg {
     let vdisp = sel.0.lock().unwrap().vdisp.clone();
     let list: Vec<MonitorDesc> = enumerate(vdisp.as_ref())
         .map(|f| f.into_iter().map(|x| x.desc).collect())
         .unwrap_or_default();
+    apply_refreshed_list(sel, list)
+}
+
+fn apply_refreshed_list(sel: &Selection, list: Vec<MonitorDesc>) -> Msg {
     let mut s = sel.0.lock().unwrap();
     let prev_id = s.list.get(s.current).map(|m| m.id.clone());
+    let list_changed = s.list != list;
     s.list = list.clone();
     s.checked = Some(Instant::now());
     if let Some((idx, gone)) = choose(&s.list, s.wanted_id.as_deref()) {
         if gone {
             s.wanted_id = None;
         }
-        if prev_id.as_deref() != Some(s.list[idx].id.as_str()) {
+        // Any topology/mode change (even when staying on the primary display while
+        // closing a secondary virtual display) must reopen capture so WGC/DWM and
+        // `sh.display` stay valid, matching physical monitor hot-plug behavior.
+        if list_changed || prev_id.as_deref() != Some(s.list[idx].id.as_str()) {
             s.switch = true;
         }
         s.current = idx;
@@ -541,6 +550,42 @@ mod tests {
         assert!(select(&sel, 1).unwrap());
         assert!(should_reopen(&sel));
         assert_eq!(sel.0.lock().unwrap().wanted_id.as_deref(), Some("B"));
+    }
+
+    #[test]
+    fn refresh_after_change_reopens_capture_when_secondary_virtual_display_closes() {
+        let sel = Selection::default();
+        {
+            let mut s = sel.0.lock().unwrap();
+            s.list = vec![mon("A", 0, true), vmon("V1", "uuid-1", 1)];
+            s.current = 0;
+            s.wanted_id = Some("A".into());
+            s.switch = false;
+        }
+        // Closing V1 while staying on primary A must still request a capture reopen.
+        let msg = apply_refreshed_list(&sel, vec![mon("A", 0, true)]);
+        assert!(matches!(msg, Msg::Monitors { ref list, current: 0 } if list.len() == 1));
+        assert!(switch_pending(&sel));
+        assert!(should_reopen(&sel));
+        assert_eq!(sel.0.lock().unwrap().wanted_id.as_deref(), Some("A"));
+
+        // Identical list with no selection change should not trigger a spurious reopen.
+        sel.0.lock().unwrap().switch = false;
+        let _ = apply_refreshed_list(&sel, vec![mon("A", 0, true)]);
+        assert!(!switch_pending(&sel));
+
+        // Closing the currently streamed virtual display falls back to primary and reopens.
+        {
+            let mut s = sel.0.lock().unwrap();
+            s.list = vec![mon("A", 0, true), vmon("V1", "uuid-1", 1)];
+            s.current = 1;
+            s.wanted_id = Some("uuid-1".into());
+            s.switch = false;
+        }
+        let msg = apply_refreshed_list(&sel, vec![mon("A", 0, true)]);
+        assert!(matches!(msg, Msg::Monitors { ref list, current: 0 } if list.len() == 1));
+        assert!(switch_pending(&sel));
+        assert_eq!(sel.0.lock().unwrap().wanted_id, None);
     }
 
     #[test]

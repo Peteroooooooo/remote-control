@@ -105,6 +105,8 @@ pub struct VdisplayPref {
     pub custom_h: u16,
     #[serde(default = "default_vdisp_hz")]
     pub custom_hz: u16,
+    #[serde(default)]
+    pub auto_privacy: bool,
 }
 
 impl Default for VdisplayPref {
@@ -116,6 +118,7 @@ impl Default for VdisplayPref {
             custom_w: 1920,
             custom_h: 1080,
             custom_hz: 60,
+            auto_privacy: false,
         }
     }
 }
@@ -132,6 +135,9 @@ pub struct SavedDevice {
     pub remembered: bool,
     #[serde(default)]
     pub tell_remember: bool,
+    /// `rc_proto::proto::FORM_*` (0 = unknown, 1 = desktop, 2 = laptop, 3 = phone, 4 = tablet).
+    #[serde(default)]
+    pub form: u8,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -147,6 +153,9 @@ pub struct StoreData {
     pub primary_relay: Option<String>,
     #[serde(default)]
     pub forgotten: Vec<String>,
+    /// Local user-chosen display aliases keyed by peer `EndpointId` string.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub aliases: BTreeMap<String, String>,
     #[serde(default)]
     pub vdisplay_prefs: BTreeMap<String, VdisplayPref>,
     #[serde(default)]
@@ -362,6 +371,7 @@ impl Store {
         direct: Option<SocketAddr>,
         home: &[RelayUrl],
         remembered: Option<bool>,
+        form: u8,
     ) {
         let id_str = id.to_string();
         // A new entry counts as changed.
@@ -378,6 +388,7 @@ impl Store {
                     home_relays: Vec::new(),
                     remembered: false,
                     tell_remember: false,
+                    form: 0,
                 });
                 (self.data.devices.last_mut().unwrap(), None)
             }
@@ -388,10 +399,10 @@ impl Store {
             entry.name = n.to_string();
         }
         if let Some(a) = direct {
-            let s = a.to_string();
-            entry.addrs.retain(|x| x != &s);
-            entry.addrs.insert(0, s);
-            entry.addrs.truncate(4);
+            let mut parsed: Vec<SocketAddr> = entry.addrs.iter().filter_map(|s| s.parse().ok()).collect();
+            if rc_proto::net::remember_direct_addr(&mut parsed, a) {
+                entry.addrs = parsed.into_iter().map(|x| x.to_string()).collect();
+            }
         }
         if !home.is_empty() {
             entry.home_relays = home.iter().map(ToString::to_string).collect();
@@ -402,6 +413,9 @@ impl Store {
                 entry.tell_remember = false;
             }
         }
+        if form != 0 {
+            entry.form = form;
+        }
         let changed = before.as_ref() != Some(&*entry);
         let id_check = id.to_string();
         let forgotten_before = self.data.forgotten.len();
@@ -411,6 +425,51 @@ impl Store {
         if changed || self.data.forgotten.len() != forgotten_before {
             self.save();
         }
+    }
+
+    /// Drops persisted direct addresses for `id` (e.g. after an active QUIC
+    /// handshake abort from a stale IP hitting an unrelated QUIC service).
+    pub fn clear_addrs(&mut self, id: &EndpointId) -> bool {
+        let id_str = id.to_string();
+        let Some(entry) = self.data.devices.iter_mut().find(|d| d.id == id_str) else {
+            return false;
+        };
+        if entry.addrs.is_empty() {
+            return false;
+        }
+        entry.addrs.clear();
+        self.save();
+        true
+    }
+
+    pub fn alias_for(&self, id: &str) -> Option<&str> {
+        self.data
+            .aliases
+            .get(id)
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Sets or clears a local display alias for peer `id`. Blank clears the alias
+    /// so the peer's own reported hostname shows again. Returns whether anything changed.
+    pub fn set_alias(&mut self, id: &str, alias: &str) -> bool {
+        let cleaned: String = alias
+            .chars()
+            .map(|ch| if matches!(ch, '\t' | '\r' | '\n') { ' ' } else { ch })
+            .collect();
+        let trimmed: String = cleaned.trim().chars().take(64).collect();
+        let changed = if trimmed.is_empty() {
+            self.data.aliases.remove(id).is_some()
+        } else if self.data.aliases.get(id).map(String::as_str) == Some(trimmed.as_str()) {
+            false
+        } else {
+            self.data.aliases.insert(id.to_string(), trimmed);
+            true
+        };
+        if changed {
+            self.save();
+        }
+        changed
     }
 
     pub fn is_remembered(&self, id: &EndpointId) -> bool {
@@ -439,6 +498,7 @@ impl Store {
     pub fn mark_forgotten(&mut self, id: &EndpointId) {
         let id_str = id.to_string();
         self.data.devices.retain(|d| d.id != id_str);
+        self.data.aliases.remove(&id_str);
         if !self.data.forgotten.iter().any(|x| x == &id_str) {
             self.data.forgotten.push(id_str);
         }
@@ -457,6 +517,7 @@ impl Store {
     pub fn remove_device(&mut self, id: &EndpointId) {
         let id_str = id.to_string();
         self.data.devices.retain(|d| d.id != id_str);
+        self.data.aliases.remove(&id_str);
         self.data.forgotten.retain(|x| x != &id_str);
         self.save();
     }
@@ -611,22 +672,64 @@ mod tests {
         let a: SocketAddr = "192.168.1.5:7000".parse().unwrap();
         let file = dir.join("store.json");
 
-        store.upsert_device(&id, Some("PC"), Some(a), &[], Some(true));
+        store.upsert_device(&id, Some("PC"), Some(a), &[], Some(true), rc_proto::proto::FORM_DESKTOP);
         assert!(file.exists(), "a new entry is saved");
 
         std::fs::remove_file(&file).unwrap();
-        store.upsert_device(&id, Some("PC"), Some(a), &[], None);
+        store.upsert_device(&id, Some("PC"), Some(a), &[], None, rc_proto::proto::FORM_DESKTOP);
         assert!(!file.exists(), "the same details again are not saved");
 
-        store.upsert_device(&id, None, Some("192.168.1.6:7000".parse().unwrap()), &[], None);
+        store.upsert_device(&id, None, Some("192.168.1.6:7000".parse().unwrap()), &[], None, 0);
         assert!(file.exists(), "a new address is saved");
+        assert_eq!(store.data.devices[0].form, rc_proto::proto::FORM_DESKTOP);
 
         std::fs::remove_file(&file).unwrap();
         store.mark_forgotten(&id);
         std::fs::remove_file(&file).unwrap();
         store.data.devices.push(SavedDevice { id: id.to_string(), ..Default::default() });
-        store.upsert_device(&id, None, None, &[], None);
+        store.upsert_device(&id, None, None, &[], None, 0);
         assert!(file.exists(), "leaving the forgotten list is saved");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alias_and_form_round_trip() {
+        let dir = std::env::temp_dir().join(format!("rc_android_alias_store_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let id = SecretKey::generate().public();
+        let id_str = id.to_string();
+        {
+            let (_, mut store) = Store::load(&dir).unwrap();
+            store.upsert_device(&id, Some("DESKTOP-1"), None, &[], Some(true), rc_proto::proto::FORM_LAPTOP);
+            assert!(store.set_alias(&id_str, "  客厅笔记本\n "));
+            assert!(!store.set_alias(&id_str, "客厅笔记本"));
+            assert_eq!(store.alias_for(&id_str), Some("客厅笔记本"));
+        }
+        let (_, mut reloaded) = Store::load(&dir).unwrap();
+        assert_eq!(reloaded.data.devices[0].form, rc_proto::proto::FORM_LAPTOP);
+        assert_eq!(reloaded.alias_for(&id_str), Some("客厅笔记本"));
+        assert!(reloaded.set_alias(&id_str, "   "));
+        assert_eq!(reloaded.alias_for(&id_str), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_addrs_and_bucket_replacement_work() {
+        let dir = std::env::temp_dir().join(format!("rc_android_clear_addrs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let id = SecretKey::generate().public();
+        {
+            let (_, mut store) = Store::load(&dir).unwrap();
+            store.upsert_device(&id, Some("PC"), Some("203.0.113.5:36968".parse().unwrap()), &[], Some(true), 0);
+            store.upsert_device(&id, None, Some("203.0.113.5:52004".parse().unwrap()), &[], None, 0);
+            store.upsert_device(&id, None, Some("[2001:db8::1]:63529".parse().unwrap()), &[], None, 0);
+            assert_eq!(store.data.devices[0].addrs, vec!["[2001:db8::1]:63529", "203.0.113.5:52004"]);
+            assert!(store.clear_addrs(&id));
+            assert!(!store.clear_addrs(&id));
+            assert!(store.data.devices[0].addrs.is_empty());
+        }
+        let (_, reloaded) = Store::load(&dir).unwrap();
+        assert!(reloaded.data.devices[0].addrs.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

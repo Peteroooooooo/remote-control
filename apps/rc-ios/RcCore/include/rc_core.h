@@ -41,6 +41,7 @@ typedef struct RcCallbacks {
     void (*on_cursor_pos)(void *ctx, uint64_t session_token, bool visible, int32_t x, int32_t y);
     void (*on_vdriver_status)(void *ctx, uint64_t session_token, int32_t status, const char *error);
     void (*on_vdisplay_error)(void *ctx, uint64_t session_token, const char *message);
+    void (*on_privacy_screen_state)(void *ctx, uint64_t session_token, bool on, const char *error, bool allowed);
     void (*on_vdisplay_pref)(void *ctx, uint64_t session_token, const char *pref_json);
     void (*on_audio_state)(void *ctx, uint64_t session_token, const char *audio_json);
     void (*on_route_changed)(void *ctx, uint64_t session_token, bool relay_only);
@@ -52,9 +53,9 @@ typedef struct RcCallbacks {
 } RcCallbacks;
 
 #ifdef __cplusplus
-static_assert(sizeof(RcCallbacks) == 23 * sizeof(void *), "Unexpected RcCallbacks layout");
+static_assert(sizeof(RcCallbacks) == 24 * sizeof(void *), "Unexpected RcCallbacks layout");
 #else
-_Static_assert(sizeof(RcCallbacks) == 23 * sizeof(void *), "Unexpected RcCallbacks layout");
+_Static_assert(sizeof(RcCallbacks) == 24 * sizeof(void *), "Unexpected RcCallbacks layout");
 #endif
 
 void rc_string_free(char *s);
@@ -65,6 +66,10 @@ void rc_set_broadcasts(const char *csv);
 /// Current LAN interface IPv4 addresses and prefix lengths, comma-separated (e.g. 192.168.1.10/24).
 void rc_set_local_subnets(const char *csv);
 void rc_set_device_name(const char *name);
+/// Sets this device's hardware form factor (3 = phone, 4 = tablet).
+void rc_set_self_form(int32_t form);
+/// Sets or clears a local display alias for peer id_hex.
+void rc_rename_device(const char *id_hex, const char *alias);
 void rc_trigger_scan(void);
 /// Sets the primary self-hosted relay by one of its URLs; "" clears it (best relay per connection).
 void rc_set_primary_relay(const char *url);
@@ -113,6 +118,8 @@ void rc_create_virtual_display(const char *id_hex, bool follow_controller, int32
                                int32_t hz, bool mark_has_auto, bool is_auto_kind);
 void rc_close_virtual_display(const char *id);
 void rc_install_virtual_display_driver(void);
+void rc_set_privacy_screen(bool on);
+void rc_set_auto_privacy(const char *id_hex, bool on);
 void rc_request_keyframe(void);
 void rc_set_quality(int32_t fit_w, int32_t fit_h, int32_t short_side, int32_t fps, int32_t kbps, bool yuv444,
                     bool auto_fps);

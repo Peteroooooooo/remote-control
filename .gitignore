@@ -3,6 +3,9 @@ target/
 /measurements-raw
 /docs/*
 !/docs/index.html
+!/docs/desktop.html
+!/docs/android.html
+!/docs/archive/
 !/docs/guides/
 !/docs/images/
 /scripts/

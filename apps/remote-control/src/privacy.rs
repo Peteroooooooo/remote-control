@@ -1,0 +1,1015 @@
+//! Privacy screen (Option A): runs the desktop exclusively on a SudoVDA virtual
+//! display while disabling all physical display paths via Windows CCD
+//! (`SetDisplayConfig`) and blocking local physical mouse/keyboard input.
+//!
+//! Security & recovery guarantees:
+//! - While enabled, `SetDisplayConfig` is called WITHOUT `SDC_SAVE_TO_DATABASE`
+//!   so an unexpected power loss or reboot automatically restores the original
+//!   physical topology from Windows' CCD database.
+//! - A recovery marker (`privacy-restore.json`) is persisted next to `device.key`
+//!   before disabling physical displays; on startup after a crash, physical
+//!   displays are restored immediately.
+//! - Active turn-off by the controller restores physical displays directly (no lock).
+//! - Unexpected disconnect / drop waits `RECONNECT_GRACE` (12 s); if the same
+//!   controller does not reconnect in time, Windows is locked (`LockWorkStation`)
+//!   FIRST — and confirmed on the lock desktop — BEFORE physical displays are
+//!   re-enabled, so bystanders never see the unlocked desktop.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+use windows::Win32::{
+    Devices::Display::{
+        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+        DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo,
+        GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig, SDC_ALLOW_CHANGES,
+        SDC_APPLY, SDC_TOPOLOGY_EXTEND, SDC_TOPOLOGY_INTERNAL, SDC_USE_DATABASE_CURRENT,
+        SDC_USE_SUPPLIED_DISPLAY_CONFIG, SetDisplayConfig,
+    },
+    Foundation::{ERROR_SUCCESS, LPARAM, LRESULT, LUID, POINTL, WPARAM},
+    Graphics::Gdi::{DEVMODEW, DISPLAYCONFIG_PATH_ACTIVE, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW},
+    System::{
+        LibraryLoader::GetModuleHandleW,
+        Shutdown::LockWorkStation,
+        Threading::GetCurrentThreadId,
+    },
+    UI::WindowsAndMessaging::{
+        CallNextHookEx, DispatchMessageW, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
+        LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, SetWindowsHookExW,
+        TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT,
+    },
+};
+use windows::core::HSTRING;
+
+use crate::{
+    desktop_icons,
+    i18n::tr,
+    log,
+    vdisplay::{self, DisplayKind, DriverState, VirtualDisplayInfo, VirtualDisplayManager},
+};
+
+/// Grace period after an unexpected disconnect before locking & restoring physical displays.
+pub const RECONNECT_GRACE: Duration = Duration::from_secs(12);
+
+/// Recovery file stored next to `device.key`.
+pub fn recovery_path(key_path: &Path) -> PathBuf {
+    key_path.with_file_name("privacy-restore.json")
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct RecoveryMarker {
+    version: u32,
+    had_physical: bool,
+    created_vdisp_id: Option<String>,
+    /// Raw little-endian bytes of `DISPLAYCONFIG_PATH_INFO` slice captured before privacy mode.
+    paths_hex: String,
+    /// Raw little-endian bytes of `DISPLAYCONFIG_MODE_INFO` slice captured before privacy mode.
+    modes_hex: String,
+    /// Desktop icon layout captured before privacy mode so crash recovery also restores icons.
+    #[serde(default)]
+    icon_snap: Option<desktop_icons::Snapshot>,
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex(s: &str) -> Option<Vec<u8>> {
+    let b = s.as_bytes();
+    if !b.len().is_multiple_of(2) {
+        return None;
+    }
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(b.len() / 2);
+    for chunk in b.chunks_exact(2) {
+        out.push((val(chunk[0])? << 4) | val(chunk[1])?);
+    }
+    Some(out)
+}
+
+fn structs_to_hex<T: Copy>(items: &[T]) -> String {
+    let bytes = unsafe {
+        std::slice::from_raw_parts(items.as_ptr() as *const u8, std::mem::size_of_val(items))
+    };
+    encode_hex(bytes)
+}
+
+fn structs_from_hex<T: Copy + Default>(hex: &str) -> Option<Vec<T>> {
+    let bytes = decode_hex(hex)?;
+    let elem = size_of::<T>();
+    if elem == 0 || !bytes.len().is_multiple_of(elem) {
+        return None;
+    }
+    let count = bytes.len() / elem;
+    let mut out = vec![T::default(); count];
+    if count > 0 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr() as *mut u8, bytes.len());
+        }
+    }
+    Some(out)
+}
+
+fn same_luid(a: LUID, b: LUID) -> bool {
+    a.LowPart == b.LowPart && a.HighPart == b.HighPart
+}
+
+/// Clamps a physical primary display's `(width, height, hz)` into SudoVDA's
+/// accepted bounds (even dimensions, long side 1280..=3840, short side 720..=2160,
+/// hz 60..=240).
+pub(crate) fn choose_virtual_spec(w: u32, h: u32, hz: u32) -> (u16, u16, u16) {
+    if w == 0 || h == 0 {
+        return (vdisplay::DEFAULT_WIDTH, vdisplay::DEFAULT_HEIGHT, vdisplay::DEFAULT_HZ);
+    }
+    let portrait = h > w;
+    let long = w.max(h).clamp(1280, 3840) & !1;
+    let short = h.min(w).clamp(720, 2160) & !1;
+    let (cw, ch) = if portrait { (short as u16, long as u16) } else { (long as u16, short as u16) };
+    let chz = (hz.clamp(60, 240)) as u16;
+    vdisplay::validate_spec(cw, ch, chz).unwrap_or((vdisplay::DEFAULT_WIDTH, vdisplay::DEFAULT_HEIGHT, vdisplay::DEFAULT_HZ))
+}
+
+/// Pure policy helper: decides whether an active privacy screen owned by
+/// `owner_peer` should cancel its disconnect timer when `peer_id` connects.
+pub(crate) fn should_cancel_grace(owner_peer: &str, connected_peer: &str) -> bool {
+    !owner_peer.is_empty() && owner_peer == connected_peer
+}
+
+struct ActivePrivacy {
+    owner_peer_id: String,
+    had_physical: bool,
+    target_vdisp_id: String,
+    created_vdisp_id: Option<String>,
+    saved_paths: Vec<DISPLAYCONFIG_PATH_INFO>,
+    saved_modes: Vec<DISPLAYCONFIG_MODE_INFO>,
+    icon_snap: Option<desktop_icons::Snapshot>,
+    auto_guard_pause: Option<desktop_icons::AutoGuardPause>,
+    input_blocker: Option<InputBlocker>,
+    lock_failed: bool,
+}
+
+struct Inner {
+    recovery_file: PathBuf,
+    service: bool,
+    vdisplay: Option<VirtualDisplayManager>,
+    op_lock: Mutex<()>,
+    state: Mutex<Option<ActivePrivacy>>,
+    grace_gen: AtomicU64,
+}
+
+#[derive(Clone)]
+pub struct PrivacyController {
+    inner: Arc<Inner>,
+}
+
+impl PrivacyController {
+    pub fn new(key_path: PathBuf, service: bool, vdisplay: Option<VirtualDisplayManager>) -> Self {
+        let recovery_file = recovery_path(&key_path);
+        let ctrl = Self {
+            inner: Arc::new(Inner {
+                recovery_file,
+                service,
+                vdisplay,
+                op_lock: Mutex::new(()),
+                state: Mutex::new(None),
+                grace_gen: AtomicU64::new(0),
+            }),
+        };
+        if !cfg!(test) {
+            ctrl.recover_if_needed();
+        }
+        ctrl
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.inner.state.lock().unwrap().is_some()
+    }
+
+    /// Restores physical displays if a previous run exited uncleanly with privacy mode active.
+    pub fn recover_if_needed(&self) {
+        let path = &self.inner.recovery_file;
+        if !path.exists() {
+            return;
+        }
+        log!("privacy: found stale recovery file {}; restoring physical displays", path.display());
+        let marker = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<RecoveryMarker>(&s).ok());
+        let pause = desktop_icons::pause_auto_guard();
+        let mut recovered_icons = None;
+        if let Some(m) = marker {
+            recovered_icons = m.icon_snap;
+            if m.had_physical {
+                let paths = structs_from_hex::<DISPLAYCONFIG_PATH_INFO>(&m.paths_hex);
+                let modes = structs_from_hex::<DISPLAYCONFIG_MODE_INFO>(&m.modes_hex);
+                restore_display_config(paths.as_deref(), modes.as_deref());
+                thread::sleep(Duration::from_millis(300));
+            }
+            if let (Some(cid), Some(vd)) = (m.created_vdisp_id, &self.inner.vdisplay) {
+                let _ = vd.close_by_id(&cid);
+            }
+        } else {
+            restore_display_config(None, None);
+        }
+        drop(pause);
+        let _ = std::fs::remove_file(path);
+        desktop_icons::schedule_restore_when_unlocked(recovered_icons, true);
+    }
+
+    /// Turns privacy screen ON: ensures 1 SudoVDA virtual display exists, saves
+    /// the physical display layout + desktop icons + recovery marker, disables
+    /// all physical display paths via `SetDisplayConfig`, and blocks local input.
+    /// Returns the active virtual display's stable ID so capture can select it.
+    pub fn enable(&self, peer_id: &str, peer_name: &str) -> Result<String> {
+        let _op = self.inner.op_lock.lock().unwrap();
+        if let Some(active) = self.inner.state.lock().unwrap().as_ref() {
+            if active.owner_peer_id == peer_id {
+                // Cancel any pending grace timer if re-enabled.
+                self.inner.grace_gen.fetch_add(1, Ordering::SeqCst);
+                return Ok(active.target_vdisp_id.clone());
+            }
+            bail!(
+                "{}",
+                tr("另一台设备正在使用隐私屏", "Privacy screen is already active for another controller")
+            );
+        }
+
+        let Some(vd) = &self.inner.vdisplay else {
+            bail!(
+                "{}",
+                tr("当前模式不支持虚拟屏与隐私屏", "Virtual display manager is unavailable in this mode")
+            );
+        };
+        if vd.driver_state(true) != DriverState::Installed {
+            bail!(
+                "{}",
+                tr(
+                    "需要先安装虚拟屏驱动（SudoVDA）才能开启隐私屏",
+                    "Install the virtual display driver (SudoVDA) first to enable privacy screen",
+                )
+            );
+        }
+
+        // 1. Capture current display topology & desktop icons BEFORE changing anything,
+        //    then pause vdisplay's automatic icon guard so privacy owns the full icon lifecycle.
+        let (saved_paths, saved_modes) = query_active_config()?;
+        let existing_vdisps = vd.list();
+        let phys_paths: Vec<&DISPLAYCONFIG_PATH_INFO> = saved_paths
+            .iter()
+            .filter(|p| !path_is_virtual(p, &existing_vdisps))
+            .collect();
+        let had_physical = !phys_paths.is_empty();
+        let primary_spec = primary_physical_spec(&phys_paths, &saved_modes);
+        let icon_snap = desktop_icons::capture_now();
+        let auto_guard_pause = desktop_icons::pause_auto_guard();
+
+        // 2. Reuse an existing virtual display or create a temporary SudoVDA one
+        //    matching the primary physical display's resolution, Hz, and DPI scale.
+        let (target_vd, created_vdisp_id) = if let Some(existing) = existing_vdisps.first().cloned() {
+            (existing, None)
+        } else {
+            let (w, h, hz) = choose_virtual_spec(primary_spec.0, primary_spec.1, primary_spec.2);
+            let info = vd.add_remote(peer_id, peer_name, DisplayKind::Temporary, w, h, hz, primary_spec.3)?;
+            let id = info.id.clone();
+            (info, Some(id))
+        };
+
+        // 3. Persist recovery marker BEFORE disabling physical monitors.
+        let marker = RecoveryMarker {
+            version: 1,
+            had_physical,
+            created_vdisp_id: created_vdisp_id.clone(),
+            paths_hex: structs_to_hex(&saved_paths),
+            modes_hex: structs_to_hex(&saved_modes),
+            icon_snap: icon_snap.clone(),
+        };
+        if let Ok(json) = serde_json::to_vec(&marker) {
+            let _ = crate::store::write_atomic(&self.inner.recovery_file, &json);
+        }
+
+        // 4. Disable physical displays via CCD (without SDC_SAVE_TO_DATABASE).
+        let same_geometry =
+            target_vd.width as u32 == primary_spec.0 && target_vd.height as u32 == primary_spec.1;
+        if had_physical {
+            let _ = crate::desktop::follow();
+            let all_vdisps = vd.list();
+            if let Err(e) = disable_physical_keep_virtual(&target_vd, &all_vdisps) {
+                let _ = std::fs::remove_file(&self.inner.recovery_file);
+                if let Some(cid) = &created_vdisp_id {
+                    let _ = vd.close_by_id(cid);
+                }
+                drop(auto_guard_pause);
+                desktop_icons::schedule_restore_when_unlocked(icon_snap, true);
+                return Err(e);
+            }
+            let dpi_ok = if primary_spec.3 > 0 && (created_vdisp_id.is_some() || same_geometry) {
+                // Windows CCD stores DPI scale per topology; re-apply the primary physical
+                // display's DPI on the now-sole virtual display so Explorer does not rescale
+                // the desktop icon grid by 100% <-> 175%.
+                apply_virtual_dpi(&target_vd, primary_spec.3)
+            } else {
+                true
+            };
+            if same_geometry && dpi_ok {
+                // Keep icons in their original grid cells while working in privacy mode too.
+                desktop_icons::schedule_restore_when_unlocked(icon_snap.clone(), false);
+            }
+        }
+
+        // 5. Block physical local mouse & keyboard while allowing injected remote input.
+        let blocker = InputBlocker::start();
+        self.inner.grace_gen.fetch_add(1, Ordering::SeqCst);
+        let target_id = target_vd.id.clone();
+        *self.inner.state.lock().unwrap() = Some(ActivePrivacy {
+            owner_peer_id: peer_id.to_string(),
+            had_physical,
+            target_vdisp_id: target_id.clone(),
+            created_vdisp_id,
+            saved_paths,
+            saved_modes,
+            icon_snap,
+            auto_guard_pause: Some(auto_guard_pause),
+            input_blocker: blocker,
+            lock_failed: false,
+        });
+        log!(
+            "privacy: enabled (virtual={} {}, primary={}x{}@{}Hz dpi={}%, had_physical={had_physical})",
+            target_vd.device_name,
+            target_vd.id,
+            primary_spec.0,
+            primary_spec.1,
+            primary_spec.2,
+            primary_spec.3
+        );
+        Ok(target_id)
+    }
+
+    /// Turns privacy screen OFF.
+    /// - `lock_first = false`: active turn-off by controller (restores directly).
+    /// - `lock_first = true`: disconnect grace expired / forced stop — locks Windows
+    ///   FIRST so the unlocked desktop is never exposed on the physical monitor.
+    pub fn disable(&self, lock_first: bool) -> Result<()> {
+        let _op = self.inner.op_lock.lock().unwrap();
+        self.inner.grace_gen.fetch_add(1, Ordering::SeqCst);
+        let Some(mut active) = self.inner.state.lock().unwrap().take() else {
+            return Ok(());
+        };
+        log!("privacy: disabling (lock_first={lock_first}, had_physical={})", active.had_physical);
+
+        if lock_first {
+            let locked = lock_workstation_and_wait(self.inner.service);
+            if active.had_physical && !locked {
+                log!("privacy: could not confirm the workstation lock; keeping physical displays off");
+                active.lock_failed = true;
+                *self.inner.state.lock().unwrap() = Some(active);
+                bail!(
+                    "{}",
+                    tr(
+                        "未确认 Windows 已锁定，物理屏保持关闭",
+                        "Could not confirm the Windows lock; physical displays remain off",
+                    )
+                );
+            }
+            // In service mode (SYSTEM), attach this thread to the active input desktop
+            // (Winlogon) so SetDisplayConfig succeeds directly on the lock screen.
+            let _ = crate::desktop::follow();
+        }
+
+        // Stop local physical input blocking before restoring displays.
+        drop(active.input_blocker.take());
+
+        let mut restored = true;
+        if active.had_physical {
+            restored = restore_display_config(Some(&active.saved_paths), Some(&active.saved_modes));
+            // Give Windows a brief moment to settle physical display outputs before removing virtual display.
+            thread::sleep(Duration::from_millis(300));
+        }
+
+        // Keep `active.auto_guard_pause` held across `close_by_id` so vdisplay does not
+        // capture mid-transition icon positions or schedule a competing restore.
+        let closed_auto_vdisp = if let (Some(cid), Some(vd)) = (active.created_vdisp_id.take(), &self.inner.vdisplay) {
+            if let Err(e) = vd.close_by_id(&cid) {
+                log!("privacy: closing auto-created virtual display {cid} failed: {e:#}");
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+
+        let _ = std::fs::remove_file(&self.inner.recovery_file);
+
+        if !restored && active.had_physical && lock_first && !closed_auto_vdisp {
+            // Non-service mode on Winlogon cannot call SetDisplayConfig directly; retry
+            // as soon as the user desktop returns, then restore desktop icons.
+            let saved_paths = active.saved_paths;
+            let saved_modes = active.saved_modes;
+            let icon_snap = active.icon_snap.take();
+            let pause = active.auto_guard_pause.take();
+            let _ = thread::Builder::new().name("privacy-unlock-restore".into()).spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(300);
+                while Instant::now() < deadline {
+                    if crate::desktop::user_desktop_shown() {
+                        let _ = restore_display_config(Some(&saved_paths), Some(&saved_modes));
+                        drop(pause);
+                        desktop_icons::schedule_restore_when_unlocked(icon_snap, false);
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(500));
+                }
+                drop(pause);
+            });
+        } else {
+            drop(active.auto_guard_pause.take());
+            desktop_icons::schedule_restore_when_unlocked(active.icon_snap.take(), true);
+        }
+
+        log!("privacy: disabled and displays restored");
+        Ok(())
+    }
+
+    pub fn protected_display(&self) -> Option<String> {
+        self.inner.state.lock().unwrap().as_ref().map(|a| a.target_vdisp_id.clone())
+    }
+
+    pub fn lock_error(&self) -> String {
+        if self.inner.state.lock().unwrap().as_ref().is_some_and(|a| a.lock_failed) {
+            tr("上次断开后未能确认锁屏，隐私屏仍开启", "Windows lock was not confirmed after disconnect. Privacy screen remains on.").into()
+        } else { String::new() }
+    }
+
+    /// Called when `peer_id` connects: cancels any pending disconnect grace timer
+    /// if this peer owns the active privacy screen. Returns `true` if privacy
+    /// screen is currently active for `peer_id`.
+    pub fn on_peer_connected(&self, peer_id: &str) -> bool {
+        let active_for_peer = self
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|a| should_cancel_grace(&a.owner_peer_id, peer_id));
+        if active_for_peer {
+            self.inner.grace_gen.fetch_add(1, Ordering::SeqCst);
+            log!("privacy: owner peer reconnected within grace period; keeping privacy screen active");
+        }
+        active_for_peer
+    }
+
+    /// Called when `peer_id` has no remaining active desktop sessions: starts the
+    /// `RECONNECT_GRACE` countdown before locking Windows and restoring physical displays.
+    pub fn on_peer_disconnected(&self, peer_id: &str) {
+        let matches = self
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|a| a.owner_peer_id == peer_id);
+        if !matches {
+            return;
+        }
+        let epoch = self.inner.grace_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let ctrl = self.clone();
+        log!(
+            "privacy: owner peer disconnected; waiting {} s for reconnect before locking & restoring",
+            RECONNECT_GRACE.as_secs()
+        );
+        let _ = thread::Builder::new().name("privacy-grace".into()).spawn(move || {
+            let deadline = Instant::now() + RECONNECT_GRACE;
+            while Instant::now() < deadline {
+                if ctrl.inner.grace_gen.load(Ordering::SeqCst) != epoch {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+            if ctrl.inner.grace_gen.load(Ordering::SeqCst) != epoch {
+                return;
+            }
+            log!("privacy: reconnect grace elapsed; locking workstation and restoring physical displays");
+            let _ = ctrl.disable(true);
+        });
+    }
+
+    /// Called when the host explicitly disconnects or revokes the active controller.
+    pub fn on_host_disconnect(&self) {
+        if self.is_active() {
+            let _ = self.disable(true);
+        }
+    }
+
+    /// Called when the node/service stops. On OS shutdown/reboot (`os_shutdown`),
+    /// restores displays and removes the recovery marker without locking.
+    pub fn shutdown(&self, os_shutdown: bool) {
+        if self.is_active() {
+            let _ = self.disable(!os_shutdown);
+        }
+    }
+}
+
+fn query_active_config() -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
+    unsafe {
+        let flags = QDC_ONLY_ACTIVE_PATHS;
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        let rc = GetDisplayConfigBufferSizes(flags, &mut path_count, &mut mode_count);
+        if rc != ERROR_SUCCESS {
+            bail!("GetDisplayConfigBufferSizes failed: {rc:?}");
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        let rc = QueryDisplayConfig(
+            flags,
+            &mut path_count,
+            paths.as_mut_ptr(),
+            &mut mode_count,
+            modes.as_mut_ptr(),
+            None,
+        );
+        if rc != ERROR_SUCCESS {
+            bail!("QueryDisplayConfig failed: {rc:?}");
+        }
+        paths.truncate(path_count as usize);
+        modes.truncate(mode_count as usize);
+        Ok((paths, modes))
+    }
+}
+
+fn source_device_name(path: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
+    unsafe {
+        let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                adapterId: path.sourceInfo.adapterId,
+                id: path.sourceInfo.id,
+            },
+            ..Default::default()
+        };
+        if DisplayConfigGetDeviceInfo(&mut src_name.header) != ERROR_SUCCESS.0 as i32 {
+            return None;
+        }
+        let len = src_name
+            .viewGdiDeviceName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(src_name.viewGdiDeviceName.len());
+        Some(String::from_utf16_lossy(&src_name.viewGdiDeviceName[..len]))
+    }
+}
+
+fn path_is_virtual(path: &DISPLAYCONFIG_PATH_INFO, vdisps: &[VirtualDisplayInfo]) -> bool {
+    if vdisps
+        .iter()
+        .any(|v| same_luid(v.adapter_luid, path.targetInfo.adapterId) && v.target_id == path.targetInfo.id)
+    {
+        return true;
+    }
+    if let Some(dev) = source_device_name(path)
+        && vdisps.iter().any(|v| v.device_name.eq_ignore_ascii_case(&dev))
+    {
+        return true;
+    }
+    false
+}
+
+fn primary_physical_spec(
+    phys_paths: &[&DISPLAYCONFIG_PATH_INFO],
+    modes: &[DISPLAYCONFIG_MODE_INFO],
+) -> (u32, u32, u32, u16) {
+    let mut fallback = (0u32, 0u32, 60u32, 0u16);
+    for p in phys_paths {
+        let idx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize;
+        let (w, h, pos) = if idx < modes.len() && modes[idx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+            let sm = unsafe { modes[idx].Anonymous.sourceMode };
+            (sm.width, sm.height, sm.position)
+        } else {
+            (0, 0, POINTL { x: 1, y: 1 })
+        };
+        let hz = source_device_name(p)
+            .and_then(|name| {
+                let mut dm = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+                unsafe { EnumDisplaySettingsW(&HSTRING::from(name), ENUM_CURRENT_SETTINGS, &mut dm) }
+                    .as_bool()
+                    .then_some(crate::monitors::normalize_refresh_hz(dm.dmDisplayFrequency) as u32)
+            })
+            .unwrap_or(60);
+        let dpi = vdisplay::query_monitor_dpi(p.sourceInfo.adapterId, p.sourceInfo.id).unwrap_or(0);
+        if pos.x == 0 && pos.y == 0 && w > 0 && h > 0 {
+            return (w, h, hz, dpi);
+        }
+        if fallback.0 == 0 && w > 0 && h > 0 {
+            fallback = (w, h, hz, dpi);
+        }
+    }
+    fallback
+}
+
+fn apply_virtual_dpi(target_vd: &VirtualDisplayInfo, target_dpi: u16) -> bool {
+    let Ok((paths, _)) = query_active_config() else {
+        return false;
+    };
+    let Some(path) = paths.iter().find(|p| {
+        same_luid(p.targetInfo.adapterId, target_vd.adapter_luid) && p.targetInfo.id == target_vd.target_id
+    }) else {
+        return false;
+    };
+    let before = vdisplay::query_monitor_dpi(path.sourceInfo.adapterId, path.sourceInfo.id).unwrap_or(0);
+    let ok = vdisplay::set_monitor_dpi(path.sourceInfo.adapterId, path.sourceInfo.id, target_dpi);
+    let after = vdisplay::query_monitor_dpi(path.sourceInfo.adapterId, path.sourceInfo.id).unwrap_or(0);
+    log!(
+        "privacy: virtual display {} DPI in exclusive topology: {}% -> {}% (want {}%, ok={ok})",
+        target_vd.device_name,
+        before,
+        after,
+        target_dpi
+    );
+    ok
+}
+
+/// Applies a CCD display topology containing ONLY virtual display path(s), with
+/// `target_vd` positioned at `(0, 0)` as the primary desktop, WITHOUT saving to
+/// Windows' persistent display database.
+fn disable_physical_keep_virtual(
+    target_vd: &VirtualDisplayInfo,
+    all_vdisps: &[VirtualDisplayInfo],
+) -> Result<()> {
+    let (paths, mut modes) = query_active_config()?;
+    let mut virt_paths: Vec<DISPLAYCONFIG_PATH_INFO> = paths
+        .into_iter()
+        .filter(|p| path_is_virtual(p, all_vdisps))
+        .collect();
+    if virt_paths.is_empty() {
+        bail!(
+            "{}",
+            tr(
+                "未找到已激活的虚拟屏输出，已取消开启隐私屏",
+                "Could not locate the active virtual display output; cancelled privacy screen",
+            )
+        );
+    }
+
+    // Place the target virtual display at (0, 0) so Windows designates it as primary,
+    // and shift any other active virtual displays cleanly to its right.
+    let primary_idx = virt_paths
+        .iter()
+        .position(|p| {
+            same_luid(p.targetInfo.adapterId, target_vd.adapter_luid) && p.targetInfo.id == target_vd.target_id
+        })
+        .unwrap_or(0);
+    let mut next_x = 0i32;
+    for (i, p) in virt_paths.iter_mut().enumerate() {
+        p.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+        let sidx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize;
+        if sidx < modes.len() && modes[sidx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+            if i == primary_idx {
+                modes[sidx].Anonymous.sourceMode.position = POINTL { x: 0, y: 0 };
+                let w = unsafe { modes[sidx].Anonymous.sourceMode.width } as i32;
+                next_x = next_x.max(w);
+            }
+        }
+    }
+    for (i, p) in virt_paths.iter().enumerate() {
+        if i == primary_idx {
+            continue;
+        }
+        let sidx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize;
+        if sidx < modes.len() && modes[sidx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+            modes[sidx].Anonymous.sourceMode.position = POINTL { x: next_x, y: 0 };
+            let w = unsafe { modes[sidx].Anonymous.sourceMode.width } as i32;
+            next_x += w;
+        }
+    }
+
+    // IMPORTANT: omit SDC_SAVE_TO_DATABASE so a power loss or reboot restores physical monitors automatically.
+    let rc = unsafe {
+        SetDisplayConfig(
+            Some(&virt_paths),
+            Some(&modes),
+            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+        )
+    };
+    if rc != ERROR_SUCCESS.0 as i32 {
+        bail!(
+            "{} (SetDisplayConfig={rc})",
+            tr("无法关闭物理显示器", "Failed to disable physical displays")
+        );
+    }
+    Ok(())
+}
+
+/// Restores the physical display layout from `saved_paths`/`saved_modes`, falling
+/// back to Windows' CCD database (`SDC_USE_DATABASE_CURRENT`) and then built-in
+/// extend/internal topologies so the host can never remain dark.
+/// Returns `true` if `SetDisplayConfig` succeeded.
+fn restore_display_config(
+    saved_paths: Option<&[DISPLAYCONFIG_PATH_INFO]>,
+    saved_modes: Option<&[DISPLAYCONFIG_MODE_INFO]>,
+) -> bool {
+    unsafe {
+        if let (Some(paths), Some(modes)) = (saved_paths, saved_modes)
+            && !paths.is_empty()
+        {
+            let rc = SetDisplayConfig(
+                Some(paths),
+                Some(modes),
+                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+            );
+            if rc == ERROR_SUCCESS.0 as i32 {
+                return true;
+            }
+            log!("privacy: exact SetDisplayConfig restore returned {rc}; trying SDC_USE_DATABASE_CURRENT");
+        }
+        let rc = SetDisplayConfig(None, None, SDC_APPLY | SDC_USE_DATABASE_CURRENT);
+        if rc == ERROR_SUCCESS.0 as i32 {
+            return true;
+        }
+        log!("privacy: SDC_USE_DATABASE_CURRENT returned {rc}; trying SDC_TOPOLOGY_EXTEND / INTERNAL");
+        // Note: SDC_TOPOLOGY_* flags must NOT be combined with SDC_ALLOW_CHANGES (returns ERROR_INVALID_PARAMETER 87).
+        let rc_ext = SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND);
+        if rc_ext == ERROR_SUCCESS.0 as i32 {
+            return true;
+        }
+        let rc_int = SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_INTERNAL);
+        if rc_int == ERROR_SUCCESS.0 as i32 {
+            return true;
+        }
+        log!("privacy: fallback topology restore returned ext={rc_ext}, int={rc_int}");
+        false
+    }
+}
+
+/// A secure desktop can also be a UAC prompt. Only WTS can confirm the session lock.
+fn session_locked() -> bool {
+    use windows::Win32::System::RemoteDesktop::{
+        WTSQuerySessionInformationW, WTSSessionInfoEx, WTSINFOEXW, WTSFreeMemory,
+        WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK,
+    };
+    let mut buf = windows::core::PWSTR::null();
+    let mut len = 0;
+    unsafe {
+        if WTSQuerySessionInformationW(Some(WTS_CURRENT_SERVER_HANDLE), WTS_CURRENT_SESSION,
+            WTSSessionInfoEx, &mut buf, &mut len).is_err() || buf.is_null() { return false; }
+        let locked = len as usize >= size_of::<WTSINFOEXW>() && {
+            let info = &*buf.0.cast::<WTSINFOEXW>();
+            info.Level == 1 && info.Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK as i32
+        };
+        WTSFreeMemory(buf.0.cast());
+        locked
+    }
+}
+
+fn lock_workstation_and_wait(service: bool) -> bool {
+    if session_locked() {
+        return true;
+    }
+    let locked = if service {
+        // Service helper runs as SYSTEM; LockWorkStation requires the interactive user's security context.
+        let via_imp = crate::term_proc::as_user(true, || unsafe { LockWorkStation() })
+            .ok()
+            .and_then(|r| r.ok())
+            .is_some();
+        if via_imp {
+            true
+        } else {
+            spawn_lock_as_user().is_ok()
+        }
+    } else {
+        unsafe { LockWorkStation() }.is_ok()
+    };
+    if !locked {
+        log!("privacy: LockWorkStation call did not report success; waiting briefly for desktop transition");
+    }
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < deadline {
+        if session_locked() {
+            log!("privacy: workstation locked before restoring physical displays");
+            return true;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    // Second fallback in service mode if impersonated LockWorkStation was ignored.
+    if service {
+        let _ = spawn_lock_as_user();
+        let deadline2 = Instant::now() + Duration::from_millis(1200);
+        while Instant::now() < deadline2 {
+            if session_locked() {
+                log!("privacy: workstation locked via rundll32 fallback");
+                return true;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    false
+}
+
+fn spawn_lock_as_user() -> Result<()> {
+    use windows::Win32::{
+        Foundation::CloseHandle,
+        Security::{DuplicateTokenEx, SecurityIdentification, TOKEN_ALL_ACCESS, TokenPrimary},
+        System::{
+            RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken},
+            Threading::{CREATE_NO_WINDOW, CreateProcessAsUserW, PROCESS_INFORMATION, STARTUPINFOW},
+        },
+    };
+    use windows::core::{PCWSTR, PWSTR};
+    unsafe {
+        let session = WTSGetActiveConsoleSessionId();
+        if session == u32::MAX {
+            bail!("no active console session");
+        }
+        let mut user_tok = windows::Win32::Foundation::HANDLE::default();
+        WTSQueryUserToken(session, &mut user_tok).map_err(|e| anyhow!("WTSQueryUserToken: {e}"))?;
+        let mut primary = windows::Win32::Foundation::HANDLE::default();
+        let dup = DuplicateTokenEx(user_tok, TOKEN_ALL_ACCESS, None, SecurityIdentification, TokenPrimary, &mut primary);
+        let _ = CloseHandle(user_tok);
+        dup.map_err(|e| anyhow!("DuplicateTokenEx: {e}"))?;
+
+        let mut cmd: Vec<u16> = "rundll32.exe user32.dll,LockWorkStation\0".encode_utf16().collect();
+        let mut desktop: Vec<u16> = "winsta0\\default\0".encode_utf16().collect();
+        let si = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: PWSTR(desktop.as_mut_ptr()),
+            ..Default::default()
+        };
+        let mut pi = PROCESS_INFORMATION::default();
+        let res = CreateProcessAsUserW(
+            Some(primary),
+            PCWSTR::null(),
+            Some(PWSTR(cmd.as_mut_ptr())),
+            None,
+            None,
+            false,
+            CREATE_NO_WINDOW,
+            None,
+            PCWSTR::null(),
+            &si,
+            &mut pi,
+        );
+        let _ = CloseHandle(primary);
+        res.map_err(|e| anyhow!("CreateProcessAsUserW(LockWorkStation): {e}"))?;
+        let _ = CloseHandle(pi.hThread);
+        let _ = CloseHandle(pi.hProcess);
+        Ok(())
+    }
+}
+
+/// Blocks physical local keyboard and mouse input on the host while allowing
+/// all `SendInput`-injected remote control events through. `Ctrl+Alt+Del`
+/// bypasses `WH_KEYBOARD_LL` at the Windows kernel level.
+struct InputBlocker {
+    tid: u32,
+    join: Option<JoinHandle<()>>,
+}
+
+impl InputBlocker {
+    fn start() -> Option<Self> {
+        let (tx, rx) = std::sync::mpsc::channel::<u32>();
+        let handle = thread::Builder::new()
+            .name("privacy-input-block".into())
+            .spawn(move || unsafe {
+                let _ = crate::desktop::follow();
+                let tid = GetCurrentThreadId();
+                let inst = GetModuleHandleW(None).ok();
+                let kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_block_proc), inst.map(Into::into), 0).ok();
+                let ms = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_block_proc), inst.map(Into::into), 0).ok();
+                let _ = tx.send(tid);
+                if kb.is_none() && ms.is_none() {
+                    return;
+                }
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                if let Some(h) = kb {
+                    let _ = UnhookWindowsHookEx(h);
+                }
+                if let Some(h) = ms {
+                    let _ = UnhookWindowsHookEx(h);
+                }
+            })
+            .ok()?;
+        let tid = rx.recv_timeout(Duration::from_secs(2)).ok()?;
+        Some(Self { tid, join: Some(handle) })
+    }
+}
+
+impl Drop for InputBlocker {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = PostThreadMessageW(self.tid, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        if let Some(h) = self.join.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+unsafe extern "system" fn kb_block_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        if code >= 0 {
+            let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+            if (kb.flags.0 & LLKHF_INJECTED.0) == 0 {
+                return LRESULT(1);
+            }
+        }
+        CallNextHookEx(Some(HHOOK::default()), code, wparam, lparam)
+    }
+}
+
+unsafe extern "system" fn mouse_block_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        if code >= 0 {
+            let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+            if (ms.flags & LLMHF_INJECTED) == 0 {
+                return LRESULT(1);
+            }
+        }
+        CallNextHookEx(Some(HHOOK::default()), code, wparam, lparam)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn choose_virtual_spec_clamps_physical_modes() {
+        assert_eq!(choose_virtual_spec(2560, 1600, 120), (2560, 1600, 120));
+        assert_eq!(choose_virtual_spec(1920, 1080, 60), (1920, 1080, 60));
+        assert_eq!(choose_virtual_spec(0, 0, 60), (1920, 1080, 60));
+        // Odd / ultra-high physical resolution clamped cleanly to SudoVDA bounds.
+        assert_eq!(choose_virtual_spec(5120, 2880, 300), (3840, 2160, 240));
+        // Portrait panel preserved cleanly.
+        assert_eq!(choose_virtual_spec(1080, 1920, 60), (1080, 1920, 60));
+        // Below minimum clamped cleanly.
+        assert_eq!(choose_virtual_spec(800, 600, 30), (1280, 720, 60));
+    }
+
+    #[test]
+    fn recovery_marker_structs_round_trip() {
+        let mut p = DISPLAYCONFIG_PATH_INFO::default();
+        p.flags = DISPLAYCONFIG_PATH_ACTIVE;
+        p.sourceInfo.id = 3;
+        p.targetInfo.id = 77;
+        let mut m = DISPLAYCONFIG_MODE_INFO::default();
+        m.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
+        m.id = 3;
+        let marker = RecoveryMarker {
+            version: 1,
+            had_physical: true,
+            created_vdisp_id: Some("uuid-1".into()),
+            paths_hex: structs_to_hex(&[p]),
+            modes_hex: structs_to_hex(&[m]),
+            icon_snap: Some(vec![("Google Chrome.lnk".into(), 26, 180)]),
+        };
+        let json = serde_json::to_string(&marker).unwrap();
+        let back: RecoveryMarker = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, marker);
+        // Older recovery markers without `icon_snap` still deserialize cleanly.
+        let legacy_json = format!(
+            r#"{{"version":1,"had_physical":true,"created_vdisp_id":"uuid-1","paths_hex":"{}","modes_hex":"{}"}}"#,
+            marker.paths_hex, marker.modes_hex
+        );
+        let legacy: RecoveryMarker = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(legacy.icon_snap, None);
+        let paths: Vec<DISPLAYCONFIG_PATH_INFO> = structs_from_hex(&back.paths_hex).unwrap();
+        let modes: Vec<DISPLAYCONFIG_MODE_INFO> = structs_from_hex(&back.modes_hex).unwrap();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].targetInfo.id, 77);
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].id, 3);
+    }
+
+    #[test]
+    fn grace_cancellation_matches_owner_only() {
+        assert!(should_cancel_grace("peer-a", "peer-a"));
+        assert!(!should_cancel_grace("peer-a", "peer-b"));
+        assert!(!should_cancel_grace("", ""));
+    }
+}

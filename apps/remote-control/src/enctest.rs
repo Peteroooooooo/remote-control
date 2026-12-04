@@ -446,7 +446,7 @@ pub fn run(a: EncTestArgs) -> Result<()> {
                 match cap.grab(&gpu, 50)? {
                     Grab::New { .. } => {}
                     Grab::Timeout => continue,
-                    Grab::Lost => bail!("capture lost (desktop switch?)"),
+                    Grab::Lost | Grab::FormatMismatch { .. } => bail!("capture lost (desktop switch?)"),
                 }
                 cap.image(&gpu)?
             } else {
@@ -513,7 +513,7 @@ impl Source<'_> {
             return match cap.grab(gpu, 50)? {
                 Grab::New { .. } => Ok(Some(cap.image(gpu)?.clone())),
                 Grab::Timeout => Ok(None),
-                Grab::Lost => bail!("capture lost (desktop switch?)"),
+                Grab::Lost | Grab::FormatMismatch { .. } => bail!("capture lost (desktop switch?)"),
             };
         }
         *n += 1;

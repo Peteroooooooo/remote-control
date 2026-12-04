@@ -27,14 +27,15 @@ pub struct Device {
     pub forgotten: bool,
     /// Added here, the other side not told yet.
     pub tell: bool,
-    /// It said it is a phone (in its meet hello or welcome); false for a
-    /// computer, and for any device from before this was kept.
+    /// It said it is a mobile device (phone or tablet); false for a computer.
     pub phone: bool,
+    /// Hardware form factor (`rc_proto::proto::FORM_*`: 0 = unknown, 1 = desktop, 2 = laptop, 3 = phone, 4 = tablet).
+    pub form: u8,
 }
 
 impl Device {
     pub fn new(id: EndpointId) -> Device {
-        Device { id, name: String::new(), auto_accept: false, relays: Vec::new(), addrs: Vec::new(), forgotten: false, tell: false, phone: false }
+        Device { id, name: String::new(), auto_accept: false, relays: Vec::new(), addrs: Vec::new(), forgotten: false, tell: false, phone: false, form: 0 }
     }
 }
 
@@ -121,6 +122,17 @@ impl Store {
                 let flags = f.get(1).copied().unwrap_or("");
                 let name = f.get(2).map_or(String::new(), |n| clean(n));
                 let d = if v2 {
+                    let form = if flags.contains('T') {
+                        rc_proto::proto::FORM_TABLET
+                    } else if flags.contains('P') {
+                        rc_proto::proto::FORM_PHONE
+                    } else if flags.contains('l') {
+                        rc_proto::proto::FORM_LAPTOP
+                    } else if flags.contains('d') {
+                        rc_proto::proto::FORM_DESKTOP
+                    } else {
+                        rc_proto::proto::FORM_UNKNOWN
+                    };
                     Device {
                         id,
                         name,
@@ -129,7 +141,8 @@ impl Store {
                         addrs: addrs(f.get(4).copied()),
                         forgotten: flags.contains('f'),
                         tell: flags.contains('t'),
-                        phone: flags.contains('p'),
+                        phone: flags.contains('p') || matches!(form, rc_proto::proto::FORM_PHONE | rc_proto::proto::FORM_TABLET),
+                        form,
                     }
                 } else {
                     if flags.contains('s') {
@@ -153,12 +166,20 @@ impl Store {
     pub fn save(&self) -> Result<()> {
         let mut text = format!("{HEADER}\n");
         for d in &self.devices {
+            let form_flag = match d.form {
+                rc_proto::proto::FORM_DESKTOP => "d",
+                rc_proto::proto::FORM_LAPTOP => "l",
+                rc_proto::proto::FORM_PHONE => "P",
+                rc_proto::proto::FORM_TABLET => "T",
+                _ => "",
+            };
+            let is_mobile = d.phone || matches!(d.form, rc_proto::proto::FORM_PHONE | rc_proto::proto::FORM_TABLET);
             let flags = format!(
-                "{}{}{}{}",
+                "{}{}{}{}{form_flag}",
                 if d.auto_accept { "a" } else { "" },
                 if d.forgotten { "f" } else { "" },
                 if d.tell { "t" } else { "" },
-                if d.phone { "p" } else { "" }
+                if is_mobile { "p" } else { "" },
             );
             let addrs: Vec<String> = d.addrs.iter().map(|a| a.to_string()).collect();
             let relay = url_list(&d.relays);
@@ -246,8 +267,14 @@ pub struct Settings {
     pub stay_awake: bool,
     /// UI language preference (auto follows Windows UI language).
     pub language: crate::i18n::LangPref,
+    /// UI appearance preference (auto follows Windows app theme).
+    pub theme: crate::theme::ThemePref,
+    /// Five-axis perceptual color & ambient motion settings.
+    pub theme_axes: crate::theme::ThemeAxes,
     /// 只被控: the lobby leaves out every way of controlling other devices.
     pub host_only: bool,
+    /// User dismissed the lobby banner suggesting enabling Windows transparency effects.
+    pub hide_trans_tip: bool,
 }
 
 impl Default for Settings {
@@ -262,7 +289,10 @@ impl Default for Settings {
             lock_control: true,
             stay_awake: true,
             language: crate::i18n::LangPref::Auto,
+            theme: crate::theme::ThemePref::Auto,
+            theme_axes: crate::theme::ThemeAxes::default(),
             host_only: false,
+            hide_trans_tip: false,
         }
     }
 }
@@ -291,7 +321,14 @@ impl Settings {
                     Some(("lock_control", v)) => s.lock_control = v.trim() != "0",
                     Some(("stay_awake", v)) => s.stay_awake = v.trim() != "0",
                     Some(("language", v)) => s.language = crate::i18n::LangPref::parse(v),
+                    Some(("theme", v)) => s.theme = crate::theme::ThemePref::parse(v),
+                    Some(("theme_axis", v)) => {
+                        if let Some(a) = crate::theme::ThemeAxes::parse(v) {
+                            s.theme_axes = a;
+                        }
+                    }
                     Some(("host_only", v)) => s.host_only = v.trim() == "1",
+                    Some(("hide_trans_tip", v)) => s.hide_trans_tip = v.trim() == "1",
                     _ => {}
                 }
             }
@@ -307,14 +344,17 @@ impl Settings {
         }
         text += &format!("relay_primary={}\n", self.primary as u8);
         text += &format!(
-            "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nstay_awake={}\nlanguage={}\nhost_only={}\n",
+            "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nstay_awake={}\nlanguage={}\ntheme={}\ntheme_axis={}\nhost_only={}\nhide_trans_tip={}\n",
             self.public_relays as u8,
             self.lan_visible as u8,
             self.boot_online as u8,
             self.lock_control as u8,
             self.stay_awake as u8,
             self.language.as_str(),
+            self.theme.as_str(),
+            self.theme_axes.as_str(),
             self.host_only as u8,
+            self.hide_trans_tip as u8,
         );
         write_atomic(path, text.as_bytes())
     }
@@ -468,6 +508,7 @@ mod tests {
         assert!(Settings::default().lock_control);
         assert!(Settings::default().stay_awake);
         assert!(!Settings::default().host_only);
+        assert!(!Settings::default().hide_trans_tip);
         // A phase 1 file, and switches that are gone.
         std::fs::write(&p, "name=客厅\nallow_control=1\naccept_new=0\nclipboard=0\n").unwrap();
         assert_eq!(Settings::load(&p), Settings { name: "客厅".into(), ..Settings::default() });
@@ -484,7 +525,17 @@ mod tests {
             lock_control: false,
             stay_awake: true,
             language: crate::i18n::LangPref::En,
+            theme: crate::theme::ThemePref::Light,
+            theme_axes: crate::theme::ThemeAxes {
+                hue: 196,
+                harmony: 56,
+                vivid: 64,
+                angle: 300,
+                motion: 40,
+                style: crate::theme::ThemeStyle::Aurora,
+            },
             host_only: true,
+            hide_trans_tip: true,
         };
         s.save(&p).unwrap();
         assert_eq!(Settings::load(&p), s);

@@ -29,7 +29,7 @@ use windows::{
         Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{
             ClientToScreen, GetMonitorInfoW, HFONT, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-            MonitorFromWindow, ScreenToClient,
+            MonitorFromWindow, ScreenToClient, UpdateWindow,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
@@ -49,7 +49,7 @@ use crate::{
     log,
     proto::{
         AudioCfg, MonitorDesc, Msg, VDISP_KIND_AUTO, VDISP_KIND_PERSISTENT, VDRIVER_FAILED, VDRIVER_INSTALLED,
-        VDRIVER_INSTALLING, VDRIVER_NOT_INSTALLED,
+        VDRIVER_INSTALLING, VDRIVER_NOT_INSTALLED, WindowDesc,
     },
     quality::{self, Res},
     theme,
@@ -61,13 +61,16 @@ use crate::{
 };
 
 /// The title bar's height (window units, 96 DPI, as below).
-pub const CAPTION: i32 = 32;
+pub const CAPTION: i32 = 34;
 /// A caption button (minimise, maximise, close).
 const CAP_W: i32 = 46;
-const BAR_H: i32 = 40;
-const RADIUS: i32 = 12;
-/// What is left of the full-screen bar when it is up.
-const HANDLE: i32 = 4;
+/// Full-screen Apple-style floating Acrylic bar height and top float margin.
+const BAR_H: i32 = 36;
+const BAR_FLOAT_Y: i32 = 10;
+const BAR_BTN_R: i32 = 5;
+const BAR_TAB_W: i32 = 48;
+const BAR_TAB_H: i32 = 4;
+const BAR_TAB_Y: i32 = 5;
 const STATS_W: i32 = 340;
 const ROW_H: i32 = 22;
 /// The 画面 menu: a row of chips per setting, its name on the left.
@@ -93,17 +96,247 @@ const TIMER_ANIMATE: usize = 1;
 const TIMER_WATCH: usize = 2;
 const WM_APP_UPDATE: u32 = WM_APP + 1;
 const WM_APP_FOLLOW: u32 = WM_APP + 2;
+const WM_APP_STATS: u32 = WM_APP + 3;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_NCMOUSELEAVE: u32 = 0x02A2;
 
-const FILL: u32 = theme::CHROME;
-const EDGE: u32 = 0x3a3c42;
-const GREEN: u32 = 0x3fb950;
-const AMBER: u32 = 0xd29922;
-const RED: u32 = 0xe5534b;
-const DANGER: u32 = 0xff8a83;
 const CLOSE_HOT: u32 = 0xc42b1c;
 const CLOSE_DOWN: u32 = 0xa82a1c;
+
+/// Theme palette for the session window's title bar, floating Acrylic bar, and popups.
+struct Pal {
+    bar_bg: u32,
+    pop_bg: u32,
+    glass_tint: u32,
+    glass_bar_a: f32,
+    glass_pop_a: f32,
+    glass_hover: (u32, f32),
+    glass_down: (u32, f32),
+    glass_open: (u32, f32),
+    glass_sep: (u32, f32),
+    glass_chip_bg: (u32, f32),
+    glass_chip_hover: (u32, f32),
+    glass_disc_bg: (u32, f32),
+    glass_disc_hover: (u32, f32),
+    glass_disc_down: (u32, f32),
+    glass_slider_track: (u32, f32),
+    glass_input_bg: (u32, f32),
+    glass_input_focus: (u32, f32),
+    glass_input_edge: (u32, f32),
+    text: u32,
+    text2: u32,
+    text3: u32,
+    sep: u32,
+    hover: u32,
+    down: u32,
+    open: u32,
+    chip_bg: u32,
+    chip_hover: u32,
+    chip_edge: u32,
+    chip_on: u32,
+    chip_on_hover: u32,
+    chip_on_down: u32,
+    chip_on_fg: u32,
+    chip_on_sub: u32,
+    slider_track: u32,
+    slider_fill: u32,
+    slider_knob: u32,
+    slider_knob_drag: u32,
+    radio_on: u32,
+    radio_off: u32,
+    primary: u32,
+    primary_hover: u32,
+    primary_down: u32,
+    link: u32,
+    green: u32,
+    green_tint: u32,
+    green_fg: u32,
+    amber: u32,
+    amber_tint: u32,
+    amber_fg: u32,
+    red: u32,
+    red_tint: u32,
+    red_fg: u32,
+    disc_bg: u32,
+    disc_hover: u32,
+    disc_down: u32,
+    disc_fg: u32,
+    disc_hover_fg: u32,
+    danger_bg: u32,
+    danger_hover: u32,
+    danger_down: u32,
+    input_bg: u32,
+    input_focus: u32,
+    input_edge: u32,
+    tag_host_bg: u32,
+    tag_host_fg: u32,
+    tag_temp_bg: u32,
+    tag_temp_fg: u32,
+    tag_auto_bg: u32,
+    tag_auto_fg: u32,
+}
+
+const PAL_DARK: Pal = Pal {
+    bar_bg: 0x1b1d24,
+    pop_bg: 0x22252e,
+    glass_tint: 0x0b0e17,
+    glass_bar_a: 0.16,
+    glass_pop_a: 0.24,
+    glass_hover: (0xffffff, 0.11),
+    glass_down: (0xffffff, 0.07),
+    glass_open: (0xffffff, 0.16),
+    glass_sep: (0xffffff, 0.09),
+    glass_chip_bg: (0xffffff, 0.08),
+    glass_chip_hover: (0xffffff, 0.15),
+    glass_disc_bg: (0xff453a, 0.22),
+    glass_disc_hover: (0xe03b31, 0.94),
+    glass_disc_down: (0xc42d24, 0.96),
+    glass_slider_track: (0xffffff, 0.17),
+    glass_input_bg: (0x000000, 0.28),
+    glass_input_focus: (0x000000, 0.38),
+    glass_input_edge: (0xffffff, 0.14),
+    text: 0xf5f5f7,
+    text2: 0xb4b8c4,
+    text3: 0x828694,
+    sep: 0x323540,
+    hover: 0x2e313c,
+    down: 0x252730,
+    open: 0x313440,
+    chip_bg: 0x31343f,
+    chip_hover: 0x3c404d,
+    chip_edge: 0x424654,
+    chip_on: 0xf2f2f4,
+    chip_on_hover: 0xffffff,
+    chip_on_down: 0xe2e3e6,
+    chip_on_fg: 0x16171b,
+    chip_on_sub: 0x4d505b,
+    slider_track: 0x3d404d,
+    slider_fill: 0xf0f1f5,
+    slider_knob: 0xffffff,
+    slider_knob_drag: 0xffffff,
+    radio_on: 0xf5f5f7,
+    radio_off: 0x858996,
+    primary: 0x3484e0,
+    primary_hover: 0x4694ee,
+    primary_down: 0x2872c8,
+    link: 0x6cb6ff,
+    green: 0x30d158,
+    green_tint: 0x1f3829,
+    green_fg: 0x6ee59a,
+    amber: 0xffb340,
+    amber_tint: 0x3c301c,
+    amber_fg: 0xffc865,
+    red: 0xff453a,
+    red_tint: 0x3f2327,
+    red_fg: 0xff756c,
+    disc_bg: 0x3c2327,
+    disc_hover: 0xe03b31,
+    disc_down: 0xc42d24,
+    disc_fg: 0xff756c,
+    disc_hover_fg: 0xffffff,
+    danger_bg: 0x44292d,
+    danger_hover: 0x573035,
+    danger_down: 0x3b2226,
+    input_bg: 0x1a1c23,
+    input_focus: 0x1f222b,
+    input_edge: 0x3c3f4c,
+    tag_host_bg: 0x313440,
+    tag_host_fg: 0xe6e7ec,
+    tag_temp_bg: 0x35304a,
+    tag_temp_fg: 0xc8baff,
+    tag_auto_bg: 0x1f3829,
+    tag_auto_fg: 0x7ce39c,
+};
+
+const PAL_LIGHT: Pal = Pal {
+    bar_bg: 0xf3f4f7,
+    pop_bg: 0xf7f8fb,
+    glass_tint: 0xffffff,
+    glass_bar_a: 0.38,
+    glass_pop_a: 0.48,
+    glass_hover: (0x000000, 0.065),
+    glass_down: (0x000000, 0.11),
+    glass_open: (0x000000, 0.095),
+    glass_sep: (0x000000, 0.08),
+    glass_chip_bg: (0x000000, 0.055),
+    glass_chip_hover: (0x000000, 0.10),
+    glass_disc_bg: (0xff3b30, 0.14),
+    glass_disc_hover: (0xe0352b, 0.94),
+    glass_disc_down: (0xc42820, 0.96),
+    glass_slider_track: (0x000000, 0.14),
+    glass_input_bg: (0xffffff, 0.62),
+    glass_input_focus: (0xffffff, 0.85),
+    glass_input_edge: (0x000000, 0.14),
+    text: 0x1d1d1f,
+    text2: 0x4f525c,
+    text3: 0x767985,
+    sep: 0xdcdde3,
+    hover: 0xe4e6ed,
+    down: 0xd9dce4,
+    open: 0xe1e4ec,
+    chip_bg: 0xedeff4,
+    chip_hover: 0xe2e5ec,
+    chip_edge: 0xd7dae3,
+    chip_on: 0x1d1d1f,
+    chip_on_hover: 0x2e3038,
+    chip_on_down: 0x14151a,
+    chip_on_fg: 0xffffff,
+    chip_on_sub: 0xc6c8d0,
+    slider_track: 0xd8dbe3,
+    slider_fill: 0x1d1d1f,
+    slider_knob: 0xffffff,
+    slider_knob_drag: 0x1d1d1f,
+    radio_on: 0x1d1d1f,
+    radio_off: 0x8e919c,
+    primary: 0x167be8,
+    primary_hover: 0x2888f2,
+    primary_down: 0x0d68cc,
+    link: 0x0066d6,
+    green: 0x28b44c,
+    green_tint: 0xe3f6e8,
+    green_fg: 0x1e8e3e,
+    amber: 0xf08c00,
+    amber_tint: 0xfff3de,
+    amber_fg: 0xb86200,
+    red: 0xe0352b,
+    red_tint: 0xfdebec,
+    red_fg: 0xd92d20,
+    disc_bg: 0xfdebec,
+    disc_hover: 0xe0352b,
+    disc_down: 0xc42820,
+    disc_fg: 0xd92d20,
+    disc_hover_fg: 0xffffff,
+    danger_bg: 0xfdebec,
+    danger_hover: 0xfad7da,
+    danger_down: 0xf5c4c8,
+    input_bg: 0xf1f3f7,
+    input_focus: 0xffffff,
+    input_edge: 0xd0d4de,
+    tag_host_bg: 0xe4e6ec,
+    tag_host_fg: 0x2c2e34,
+    tag_temp_bg: 0xede6ff,
+    tag_temp_fg: 0x6d47d9,
+    tag_auto_bg: 0xdff5e5,
+    tag_auto_fg: 0x1e8e3e,
+};
+
+fn pal_window() -> &'static Pal {
+    if theme::light() { &PAL_LIGHT } else { &PAL_DARK }
+}
+
+fn pal_full_bar() -> &'static Pal {
+    pal_window()
+}
+
+/// Popups always follow the active Light/Dark theme to stay unified across windowed and full-screen modes.
+fn pal_popup(_full: bool) -> &'static Pal {
+    pal_window()
+}
+
+/// Title-bar colour for the session window's DWM frame.
+pub fn caption_bg() -> u32 {
+    pal_window().bar_bg
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
@@ -127,11 +360,9 @@ static TOOLBAR: AtomicIsize = AtomicIsize::new(0);
 enum Part {
     Badge,
     Monitor,
-    Cad,
     Quality,
     Audio,
-    AudioMenu,
-    Terminal,
+    More,
     Full,
     Disconnect,
 }
@@ -144,6 +375,7 @@ enum Chip {
     Mbps(u16),
     Sharp(bool),
     RelayOnly(bool),
+    AudioEnabled(bool),
     AudioLossless(bool),
     AudioCh(u8),
 }
@@ -156,6 +388,7 @@ impl Chip {
             Chip::Mbps(m) => q.mbps == m,
             Chip::Sharp(s) => q.sharp == s,
             Chip::RelayOnly(r) => q.relay_only == r,
+            Chip::AudioEnabled(e) => a.enabled == e,
             Chip::AudioLossless(l) => a.lossless == l,
             Chip::AudioCh(ch) => a.channels == ch,
         }
@@ -168,6 +401,7 @@ impl Chip {
             Chip::Mbps(m) => quality::choose(|c| c.mbps = m),
             Chip::Sharp(s) => quality::choose(|c| c.sharp = s),
             Chip::RelayOnly(r) => quality::choose(|c| c.relay_only = r),
+            Chip::AudioEnabled(e) => audio::config::choose(|c| c.enabled = e),
             Chip::AudioLossless(l) => audio::config::choose(|c| c.lossless = l),
             Chip::AudioCh(ch) => audio::config::choose(|c| c.channels = ch),
         }
@@ -178,6 +412,7 @@ impl Chip {
 enum MonAction {
     SelectMonitor(usize),
     CloseVirtual(String),
+    PullWindow(u64),
     OpenCreate,
     BackToList,
     SetPreset(MonPreset),
@@ -189,6 +424,10 @@ enum MonAction {
     DismissErr,
     OpenNoDisplayCreate,
     CancelNoDisplayCreate,
+    TogglePrivacy,
+    ToggleAutoPrivacy,
+    MoreSendSas,
+    MoreTerminal,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,8 +469,8 @@ struct Metrics {
     sep_h: i32,
 }
 
-const IN_CAPTION: Metrics = Metrics { font: 12, badge_h: 24, icon_w: 30, icon_h: 26, min_end_w: 48, end_h: 22, sep_h: 14 };
-const IN_BAR: Metrics = Metrics { font: 13, badge_h: 28, icon_w: 30, icon_h: 30, min_end_w: 56, end_h: 26, sep_h: 20 };
+const IN_CAPTION: Metrics = Metrics { font: 12, badge_h: 24, icon_w: 30, icon_h: 26, min_end_w: 50, end_h: 24, sep_h: 14 };
+const IN_BAR: Metrics = Metrics { font: 12, badge_h: 26, icon_w: 30, icon_h: 26, min_end_w: 48, end_h: 26, sep_h: 14 };
 
 /// What the controls show right now.
 struct Look {
@@ -244,9 +483,15 @@ struct Look {
     full: bool,
     monitor_idx: usize,
     monitor_list: Vec<MonitorDesc>,
+    windows: Vec<WindowDesc>,
     vdriver_status: u8,
     vdriver_error: String,
     vdisplay_error: Option<String>,
+    privacy_screen: bool,
+    privacy_allowed: bool,
+    privacy_auto: bool,
+    privacy_pending: Option<bool>,
+    privacy_error: Option<String>,
     no_display: bool,
     audio_enabled: bool,
     audio_mute_host: bool,
@@ -268,9 +513,15 @@ fn look() -> Look {
         full: window::fullscreen(),
         monitor_idx,
         monitor_list,
+        windows: window::remote_windows(),
         vdriver_status,
         vdriver_error,
         vdisplay_error: window::vdisplay_error(),
+        privacy_screen: window::privacy_screen(),
+        privacy_allowed: window::privacy_allowed(),
+        privacy_auto: quality::auto_privacy(),
+        privacy_pending: window::pending_privacy(),
+        privacy_error: window::privacy_error(),
         no_display: window::no_display(),
         audio_enabled: audio::config::viewer_enabled(),
         audio_mute_host: audio::config::host_muted(),
@@ -308,6 +559,8 @@ struct State {
     audio_menu: bool,
     /// The 屏幕 / 虚拟屏 dropdown menu is open.
     monitor_menu: bool,
+    /// The ··· more utilities menu is open.
+    more_menu: bool,
     mon_view: MonView,
     no_disp_create_open: bool,
     mon_preset: MonPreset,
@@ -332,16 +585,28 @@ struct State {
     tip_shown: bool,
     /// The title bar's controls, in the session window's client pixels.
     caption: Vec<(Hot, RECT)>,
-    /// What the last drawing of this window put where, in its pixels, and
-    /// where it is on the screen.
+    /// Owned floating windows: `pop_hwnd` (menus/cards), `tip_hwnd` (tooltip), `tab_hwnd` (collapsed grabber).
+    pop_hwnd: HWND,
+    tip_hwnd: HWND,
+    tab_hwnd: HWND,
+    bar_glass: bool,
+    pop_glass: bool,
+    tip_glass: bool,
+    last_light: bool,
+    last_trans: bool,
+    /// Full-screen bar controls in `bar_hwnd`'s client pixels.
     parts: Vec<(Part, RECT)>,
-    bar: RECT,
-    panel: Option<RECT>,
-    origin: POINT,
-    /// Whether the collapsed 4 px fullscreen handle has already been painted
+    /// Current screen rects of the full-screen bar and active popup (for `near()`).
+    bar_screen: RECT,
+    panel_screen: Option<RECT>,
+    /// Tooltip text currently displayed in `tip_hwnd`.
+    tip_text: String,
+    /// Whether the collapsed fullscreen handle has already been painted
     /// for `collapsed_geom` `(origin.x, origin.y, client_w, dpi)`.
     collapsed_drawn: bool,
     collapsed_geom: (i32, i32, i32, i32),
+    /// Last `(tone, badge, hold)` painted by the 1 Hz stats tick.
+    last_stats_bar: Option<(Tone, String, bool)>,
 }
 
 thread_local! {
@@ -351,7 +616,7 @@ thread_local! {
 /// The latest numbers (any thread).
 pub fn update(tone: Tone, badge: String, rows: Vec<(String, String)>, hold: bool) {
     *INFO.lock().unwrap() = Info { tone, badge, rows, hold };
-    post(WM_APP_UPDATE);
+    post(WM_APP_STATS);
 }
 
 /// The session ended: `why` in red, until the window closes (any thread).
@@ -362,7 +627,7 @@ pub fn closed(why: &str) {
         i.badge = why.to_string();
         i.hold = true;
     }
-    post(WM_APP_UPDATE);
+    post(WM_APP_STATS);
 }
 
 /// Draw again: capture, displays, title or full screen changed (any thread).
@@ -375,13 +640,17 @@ pub fn follow() {
     post(WM_APP_FOLLOW);
 }
 
-/// The picture was clicked: the numbers and the menu close (session window's thread).
-pub fn dismiss() {
-    if with(|s| {
+/// Closes any open title-bar / floating-bar popup (session window's thread).
+/// Returns true if a popup was open and closed.
+pub fn dismiss() -> bool {
+    let mut stop_win_watch = false;
+    let closed = with(|s| {
+        stop_win_watch = s.monitor_menu;
         let closed = std::mem::take(&mut s.stats)
             | std::mem::take(&mut s.menu)
             | std::mem::take(&mut s.audio_menu)
-            | std::mem::take(&mut s.monitor_menu);
+            | std::mem::take(&mut s.monitor_menu)
+            | std::mem::take(&mut s.more_menu);
         if closed {
             s.sliders.clear();
             s.slider_hover = None;
@@ -393,10 +662,19 @@ pub fn dismiss() {
         }
         closed
     })
-    .unwrap_or(false)
-    {
+    .unwrap_or(false);
+    if closed {
+        if stop_win_watch {
+            window::request_remote_windows(false);
+        }
         changed();
     }
+    closed
+}
+
+/// Whether any title-bar / floating-bar popup is currently open.
+pub fn has_popup() -> bool {
+    with(|s| s.stats || s.menu || s.audio_menu || s.monitor_menu || s.more_menu).unwrap_or(false)
 }
 
 pub fn on_no_display_changed(on: bool) {
@@ -407,6 +685,15 @@ pub fn on_no_display_changed(on: bool) {
         });
     }
     post(WM_APP_UPDATE);
+}
+
+pub fn on_privacy_changed() {
+    post(WM_APP_UPDATE);
+    if let Some(owner) = with(|s| (!s.full).then_some(s.owner)).flatten()
+        && !owner.0.is_null()
+    {
+        invalidate_caption(owner);
+    }
 }
 
 pub fn wants_keyboard() -> bool {
@@ -514,18 +801,88 @@ pub fn create(owner: HWND) {
 fn open(owner: HWND) -> windows::core::Result<()> {
     unsafe {
         let inst = GetModuleHandleW(None)?;
-        let class = w!("remote-control-toolbar");
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(wndproc),
-            hInstance: inst.into(),
-            lpszClassName: class,
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
-            ..Default::default()
-        };
-        RegisterClassW(&wc);
-        let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-        let hwnd =
-            CreateWindowExW(ex, class, &HSTRING::from("remote control toolbar"), WS_POPUP, 0, 0, 10, 10, Some(owner), None, Some(inst.into()), None)?;
+        let bar_class = w!("remote-control-toolbar");
+        let pop_class = w!("remote-control-toolbar-pop");
+        let tip_class = w!("remote-control-toolbar-tip");
+        let tab_class = w!("remote-control-toolbar-tab");
+        let arrow = LoadCursorW(None, IDC_ARROW)?;
+        for (cls, proc, cur) in [
+            (bar_class, Some(wndproc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT), Some(arrow)),
+            (pop_class, Some(pop_wndproc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT), Some(arrow)),
+            (tip_class, Some(tip_wndproc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT), None),
+            (tab_class, Some(tab_wndproc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT), None),
+        ] {
+            let wc = WNDCLASSW {
+                lpfnWndProc: proc,
+                hInstance: inst.into(),
+                lpszClassName: cls,
+                hCursor: cur.unwrap_or_default(),
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+        }
+        let glass_style = WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN;
+        let glass_ex = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let hwnd = CreateWindowExW(
+            glass_ex,
+            bar_class,
+            &HSTRING::from("remote control toolbar"),
+            glass_style,
+            0,
+            0,
+            10,
+            10,
+            Some(owner),
+            None,
+            Some(inst.into()),
+            None,
+        )?;
+        let pop_hwnd = CreateWindowExW(
+            glass_ex,
+            pop_class,
+            &HSTRING::from("remote control menu"),
+            glass_style,
+            0,
+            0,
+            10,
+            10,
+            Some(owner),
+            None,
+            Some(inst.into()),
+            None,
+        )?;
+        let tip_hwnd = CreateWindowExW(
+            glass_ex | WS_EX_TRANSPARENT,
+            tip_class,
+            &HSTRING::from(""),
+            glass_style,
+            0,
+            0,
+            10,
+            10,
+            Some(owner),
+            None,
+            Some(inst.into()),
+            None,
+        )?;
+        let tab_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+            tab_class,
+            &HSTRING::from(""),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            Some(owner),
+            None,
+            Some(inst.into()),
+            None,
+        )?;
+        let bar_glass = theme::floating_backdrop(hwnd);
+        let pop_glass = theme::floating_backdrop(pop_hwnd);
+        let tip_glass = theme::floating_backdrop(tip_hwnd);
+
         let now = Instant::now();
         STATE.set(Some(State {
             owner,
@@ -539,6 +896,7 @@ fn open(owner: HWND) -> windows::core::Result<()> {
             menu: false,
             audio_menu: false,
             monitor_menu: false,
+            more_menu: false,
             mon_view: MonView::List,
             no_disp_create_open: false,
             mon_preset: MonPreset::Follow,
@@ -561,12 +919,21 @@ fn open(owner: HWND) -> windows::core::Result<()> {
             r_pressed: None,
             tip_shown: false,
             caption: Vec::new(),
+            pop_hwnd,
+            tip_hwnd,
+            tab_hwnd,
+            bar_glass,
+            pop_glass,
+            tip_glass,
+            last_light: theme::light(),
+            last_trans: theme::transparency_enabled(),
             parts: Vec::new(),
-            bar: RECT::default(),
-            panel: None,
-            origin: POINT::default(),
+            bar_screen: RECT::default(),
+            panel_screen: None,
+            tip_text: String::new(),
             collapsed_drawn: false,
             collapsed_geom: (0, 0, 0, 0),
+            last_stats_bar: None,
         }));
         TOOLBAR.store(hwnd.0 as isize, Ordering::Relaxed);
         SetTimer(Some(hwnd), TIMER_WATCH, 50, None);
@@ -585,19 +952,49 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
     STATE.with(|s| s.try_borrow_mut().ok().and_then(|mut s| s.as_mut().map(f)))
 }
 
-fn redraw(hwnd: HWND) {
-    with(|s| draw(hwnd, s));
+#[derive(Clone, Copy)]
+struct SyncDirty {
+    bar: bool,
+    pop: bool,
+    tip: bool,
 }
 
-/// Something shown changed: draw this window and, in windowed mode, the title bar again.
+impl SyncDirty {
+    const ALL: Self = Self { bar: true, pop: true, tip: true };
+    const BAR_AND_TIP: Self = Self { bar: true, pop: false, tip: true };
+    const TIP_ONLY: Self = Self { bar: false, pop: false, tip: true };
+    const MOVE_ONLY: Self = Self { bar: false, pop: false, tip: false };
+}
+
+/// Something shown changed: sync floating glass windows and, in windowed mode, repaint the title bar.
 fn changed() {
     let hwnd = toolbar();
-    if let Some((owner, full)) = with(|s| {
-        draw(hwnd, s);
-        (s.owner, s.full)
-    }) && !full
+    sync_ui(hwnd, SyncDirty::ALL);
+    if let Some((owner, full)) = with(|s| (s.owner, s.full))
+        && !full
     {
         invalidate_caption(owner);
+    }
+}
+
+/// Periodic network stats tick (`update`/`closed`): only repaint the bar when its
+/// badge/tone/hold actually changed, and only repaint `pop_hwnd` when the stats
+/// panel itself is open so static settings panels never redraw or churn Z-order.
+fn stats_changed() {
+    let hwnd = toolbar();
+    let look = look();
+    let (owner, full, bar_changed, stats_open) = with(|s| {
+        let sig = (look.tone, look.badge.clone(), look.hold);
+        let bar_changed = s.last_stats_bar.as_ref() != Some(&sig);
+        s.last_stats_bar = Some(sig);
+        (s.owner, s.full, bar_changed, s.stats)
+    })
+    .unwrap_or((HWND::default(), false, true, false));
+    if bar_changed || stats_open {
+        sync_ui(hwnd, SyncDirty { bar: full && bar_changed, pop: stats_open, tip: false });
+        if !full && bar_changed && !owner.0.is_null() {
+            invalidate_caption(owner);
+        }
     }
 }
 
@@ -616,21 +1013,29 @@ fn tip(part: Part, look: &Look) -> Option<String> {
         Part::Badge | Part::Disconnect => return None,
         Part::Monitor => {
             let (current, count) = window::monitors();
-            if count == 0 {
+            let base = if count == 0 {
                 tr("屏幕：无可用屏幕", "Displays: none available").into()
             } else if is_en() {
-                format!("Display {}/{count} (click to switch or add virtual)", current + 1)
+                format!("Display {}/{count} (switch, virtual displays, privacy screen)", current + 1)
             } else {
-                format!("屏幕 {}/{count}（点开切换或新建虚拟屏）", current + 1)
+                format!("屏幕 {}/{count}（切屏、虚拟屏、隐私屏）", current + 1)
+            };
+            if look.privacy_screen {
+                if is_en() {
+                    format!("Privacy screen ON (physical display off) · {base}")
+                } else {
+                    format!("隐私屏已开启 · {base}")
+                }
+            } else {
+                base
             }
         }
-        Part::Cad => tr("发送 Ctrl+Alt+Del（Ctrl+Alt+End）", "Send Ctrl+Alt+Del (Ctrl+Alt+End)").into(),
         Part::Quality => tr("画面：分辨率、帧率、码率", "Display: resolution, frame rate, bitrate").into(),
         Part::Audio => {
             let main = if look.audio_enabled {
-                tr("传回本机：已开启", "Remote audio: on")
+                tr("声音：点开调音量，右键静音", "Audio: click for settings, right-click to mute")
             } else {
-                tr("传回本机：已关闭", "Remote audio: off")
+                tr("声音：已静音（点开设置，右键恢复）", "Audio: muted (click for settings, right-click to unmute)")
             };
             if look.audio_mute_host {
                 if is_en() {
@@ -642,26 +1047,52 @@ fn tip(part: Part, look: &Look) -> Option<String> {
                 main.into()
             }
         }
-        Part::AudioMenu => tr(
-            "声音设置：传回音量、对方扬声器、音质、声道",
-            "Audio settings: volume, host speakers, quality, channels",
-        )
-        .into(),
-        Part::Terminal => tr("终端：在对方电脑上开 PowerShell", "Terminal: open PowerShell on remote PC").into(),
+        Part::More => tr("更多：Ctrl+Alt+Del、远程终端", "More: Ctrl+Alt+Del, terminal").into(),
         Part::Full if look.full => tr("退出全屏", "Exit full screen").into(),
         Part::Full => tr("全屏", "Full screen").into(),
     })
+}
+
+/// Compact badge text in full-screen when healthy (e.g. "3 ms" instead of "局域网直连 · 3 ms").
+fn badge_text(look: &Look) -> &str {
+    if look.full && look.tone == Tone::Good && !look.hold {
+        look.badge.rsplit_once(" · ").map_or(look.badge.as_str(), |(_, tail)| tail)
+    } else {
+        &look.badge
+    }
+}
+
+/// Reserves at least 3-digit latency width ("888 ms") so the top bar does not
+/// jump horizontally when RTT fluctuates across 1/2/3 digits (e.g. 99 ms <-> 100 ms).
+fn stable_badge_width(c: &Canvas, text: &str, font: HFONT) -> i32 {
+    let w = c.text_width(text, font);
+    if let Some(before_ms) = text.strip_suffix(" ms") {
+        let prefix = before_ms.trim_end_matches(|ch: char| ch.is_ascii_digit());
+        if prefix.len() < before_ms.len() {
+            let sample = format!("{prefix}888 ms");
+            return w.max(c.text_width(&sample, font));
+        }
+    }
+    w
 }
 
 fn has_tip(part: Part) -> bool {
     !matches!(part, Part::Badge | Part::Disconnect)
 }
 
-fn tone_color(t: Tone) -> u32 {
+fn tone_color(t: Tone, pal: &Pal) -> u32 {
     match t {
-        Tone::Good => GREEN,
-        Tone::Fair => AMBER,
-        Tone::Bad => RED,
+        Tone::Good => pal.green,
+        Tone::Fair => pal.amber,
+        Tone::Bad => pal.red,
+    }
+}
+
+fn tone_badge(t: Tone, pal: &Pal) -> (u32, u32) {
+    match t {
+        Tone::Good => (pal.green_tint, pal.green_fg),
+        Tone::Fair => (pal.amber_tint, pal.amber_fg),
+        Tone::Bad => (pal.red_tint, pal.red_fg),
     }
 }
 
@@ -679,27 +1110,29 @@ fn layout(px: &dyn Fn(i32) -> i32, m: &Metrics, h: i32, x0: i32, badge_w: i32, e
     let (mut parts, mut seps) = (Vec::new(), Vec::new());
     let mut x = x0;
     let (t, b) = span(m.badge_h);
-    let bw = px(22) + badge_w + px(8);
+    let bw = px(22) + badge_w + px(10);
     parts.push((Part::Badge, rect(x, t, x + bw, b)));
-    x += bw + px(5);
-    seps.push(x);
-    x += px(6);
-    let mut icons = Vec::new();
-    icons.push(Part::Monitor);
-    if look.input {
-        icons.push(Part::Cad);
+    if look.full {
+        x += bw + px(6);
+    } else {
+        x += bw + px(6);
+        seps.push(x);
+        x += px(7);
     }
-    icons.extend([Part::Quality, Part::Audio, Part::AudioMenu, Part::Terminal, Part::Full]);
+    let icons = [Part::Monitor, Part::Quality, Part::Audio, Part::More, Part::Full];
     let (t, b) = span(m.icon_h);
     for p in icons {
-        let w = if p == Part::AudioMenu { px(16) } else { px(m.icon_w) };
-        let gap = if p == Part::Audio { 0 } else { px(2) };
+        let w = px(m.icon_w);
         parts.push((p, rect(x, t, x + w, b)));
-        x += w + gap;
+        x += w + px(2);
     }
-    x += px(3);
-    seps.push(x);
-    x += px(6);
+    if look.full {
+        x += px(6);
+    } else {
+        x += px(4);
+        seps.push(x);
+        x += px(7);
+    }
     let (t, b) = span(m.end_h);
     parts.push((Part::Disconnect, rect(x, t, x + end_w, b)));
     x += end_w;
@@ -742,56 +1175,169 @@ struct Paint<'a> {
     menu: bool,
     audio_menu: bool,
     monitor_menu: bool,
+    more_menu: bool,
     /// The controls react (the bar is down).
     live: bool,
+    pal: &'a Pal,
 }
 
 /// The controls, `dy` pixels down from where `lay` has them.
 fn paint_parts(c: &Canvas, lay: &Layout, dy: i32, h: i32, m: &Metrics, look: &Look, p: &Paint) {
     let px = p.px;
+    let pal = p.pal;
+    let glass = c.is_glass();
+    let btext = badge_text(look);
     for (part, r) in &lay.parts {
         let r = moved(r, 0, dy);
+        let pill_r = if glass { px(BAR_BTN_R) } else { (r.right - r.left).min(r.bottom - r.top) / 2 };
         let hot = p.live && p.hover == Some(Hot::Part(*part));
         let down = hot && p.pressed == Some(Hot::Part(*part));
         match part {
             Part::Badge => {
-                if hot || p.stats {
-                    c.round(&r, px(6), Some(rgb(theme::BUTTON_HOVER)), None);
-                }
+                let alert = look.hold || look.tone != Tone::Good;
+                let fg = if alert {
+                    let (tint, tfg) = tone_badge(look.tone, pal);
+                    if glass {
+                        let tc = tone_color(look.tone, pal);
+                        let a = if down {
+                            0.16
+                        } else if hot || p.stats {
+                            0.28
+                        } else if theme::light() {
+                            0.14
+                        } else {
+                            0.22
+                        };
+                        c.round_alpha(&r, pill_r, Some((rgb(tc), a)), None);
+                    } else {
+                        let fill = if down {
+                            mix(tint, pal.bar_bg, 0.25)
+                        } else if hot || p.stats {
+                            mix(tint, tfg, 0.16)
+                        } else {
+                            tint
+                        };
+                        c.round(&r, pill_r, Some(rgb(fill)), None);
+                    }
+                    tfg
+                } else {
+                    if glass {
+                        let bg = if down {
+                            Some(pal.glass_down)
+                        } else if hot {
+                            Some(pal.glass_hover)
+                        } else if p.stats {
+                            Some(pal.glass_open)
+                        } else {
+                            None
+                        };
+                        if let Some((col, a)) = bg {
+                            c.round_alpha(&r, pill_r, Some((rgb(col), a)), None);
+                        }
+                    } else {
+                        let fill = if down {
+                            Some(pal.down)
+                        } else if hot {
+                            Some(pal.hover)
+                        } else if p.stats {
+                            Some(pal.open)
+                        } else {
+                            None
+                        };
+                        if let Some(fill) = fill {
+                            c.round(&r, pill_r, Some(rgb(fill)), None);
+                        }
+                    }
+                    pal.text
+                };
                 let cy = (r.top + r.bottom) / 2;
-                c.circle(r.left + px(12), cy, px(4), Some(rgb(tone_color(look.tone))), None);
-                c.text(&rect(r.left + px(22), r.top, r.right, r.bottom), &look.badge, p.font, gdi::TEXT, false);
+                let dot_x = r.left + px(12);
+                if look.full && !alert {
+                    if glass {
+                        c.circle_alpha(dot_x, cy, px(6), Some((rgb(tone_color(look.tone, pal)), 0.22)), None);
+                    } else {
+                        let halo = mix(pal.bar_bg, tone_color(look.tone, pal), 0.26);
+                        c.circle(dot_x, cy, px(6), Some(rgb(halo)), None);
+                    }
+                }
+                c.circle(dot_x, cy, px(4).min(px(3) + 1), Some(rgb(tone_color(look.tone, pal))), None);
+                c.text(&rect(r.left + px(22), r.top, r.right - px(6), r.bottom), btext, p.font, rgb(fg), false);
             }
             Part::Disconnect => {
-                let fill = match (hot, down) {
-                    (true, true) => 0x4a2b2c,
-                    (true, false) => 0x5a2f30,
-                    _ => theme::BUTTON_HOVER,
-                };
-                c.round(&r, px(6), Some(rgb(fill)), None);
-                c.text(&r, disconnect_label(), p.font, rgb(DANGER), true);
+                let fg = if hot { pal.disc_hover_fg } else { pal.disc_fg };
+                if glass {
+                    let (col, a) = match (hot, down) {
+                        (true, true) => pal.glass_disc_down,
+                        (true, false) => pal.glass_disc_hover,
+                        _ => pal.glass_disc_bg,
+                    };
+                    c.round_alpha(&r, pill_r, Some((rgb(col), a)), None);
+                } else {
+                    let fill = match (hot, down) {
+                        (true, true) => pal.disc_down,
+                        (true, false) => pal.disc_hover,
+                        _ => pal.disc_bg,
+                    };
+                    c.round(&r, pill_r, Some(rgb(fill)), None);
+                }
+                c.text(&r, disconnect_label(), p.font, rgb(fg), true);
             }
             _ => {
                 let open = (*part == Part::Quality && p.menu)
-                    || (*part == Part::AudioMenu && p.audio_menu)
-                    || (*part == Part::Monitor && p.monitor_menu);
-                if open && !hot {
-                    c.round(&r, px(6), Some(rgb(theme::BUTTON_HOVER)), None);
+                    || (*part == Part::Audio && p.audio_menu)
+                    || (*part == Part::Monitor && p.monitor_menu)
+                    || (*part == Part::More && p.more_menu);
+                if glass {
+                    let bg = if down {
+                        Some(pal.glass_down)
+                    } else if hot {
+                        Some(pal.glass_hover)
+                    } else if open {
+                        Some(pal.glass_open)
+                    } else {
+                        None
+                    };
+                    if let Some((col, a)) = bg {
+                        c.round_alpha(&r, pill_r, Some((rgb(col), a)), None);
+                    }
+                } else {
+                    let fill = if down {
+                        Some(pal.down)
+                    } else if hot {
+                        Some(pal.hover)
+                    } else if open {
+                        Some(pal.open)
+                    } else {
+                        None
+                    };
+                    if let Some(fill) = fill {
+                        c.round(&r, pill_r, Some(rgb(fill)), None);
+                    }
                 }
-                if hot {
-                    c.round(&r, px(6), Some(rgb(if down { theme::BUTTON } else { theme::BUTTON_HOVER })), None);
+                let color = if *part == Part::Monitor && look.privacy_screen {
+                    pal.green
+                } else if hot || open {
+                    pal.text
+                } else {
+                    pal.text2
+                };
+                icon(c, *part, &r, p.pf, rgb(color), look, pal);
+                if *part == Part::Monitor && look.privacy_screen {
+                    c.circle(r.right - px(5), r.top + px(5), px(3), Some(rgb(pal.green)), None);
                 }
-                let color = if hot || open { theme::TEXT } else { theme::DIM };
-                icon(c, *part, &r, p.pf, rgb(color), look);
             }
         }
     }
     let cy = h / 2 + dy;
     for s in &lay.seps {
-        c.fill(&rect(*s, cy - px(m.sep_h) / 2, *s + 1, cy + px(m.sep_h) / 2), rgb(EDGE));
+        if glass {
+            c.fill_alpha(&rect(*s, cy - px(m.sep_h) / 2, *s + 1, cy + px(m.sep_h) / 2), rgb(pal.glass_sep.0), pal.glass_sep.1);
+        } else {
+            c.fill(&rect(*s, cy - px(m.sep_h) / 2, *s + 1, cy + px(m.sep_h) / 2), rgb(pal.sep));
+        }
     }
     if let Some(n) = lay.note {
-        c.text(&moved(&n, 0, dy), released_note(), p.font, rgb(AMBER), false);
+        c.text(&moved(&n, 0, dy), released_note(), p.font, rgb(pal.amber), false);
     }
 }
 
@@ -799,54 +1345,55 @@ fn paint_parts(c: &Canvas, lay: &Layout, dy: i32, h: i32, m: &Metrics, look: &Lo
 pub fn paint_caption(hwnd: HWND) {
     let px = gdi::scale(hwnd);
     let pf = |v: f32| v * px(96) as f32 / 96.0;
+    let pal = pal_window();
     let h = px(CAPTION);
-    let mut c = Canvas::begin_top(hwnd, rgb(FILL), h);
+    let mut c = Canvas::begin_top(hwnd, rgb(pal.bar_bg), h);
     let look = look();
     if look.full {
         return;
     }
-    let bold = c.font(px(IN_CAPTION.font), true);
+    let name_f = c.font(px(13), false);
     let f = c.font(px(IN_CAPTION.font), false);
     let name = window::name();
-    let name_w = c.text_width(&name, bold);
-    let badge_w = c.text_width(&look.badge, f);
-    let end_w = px(IN_CAPTION.min_end_w).max(c.text_width(disconnect_label(), f) + px(18));
+    let name_w = c.text_width(&name, name_f);
+    let badge_w = stable_badge_width(&c, &look.badge, f);
+    let end_w = px(IN_CAPTION.min_end_w).max(c.text_width(disconnect_label(), f) + px(22));
     let note_w = c.text_width(released_note(), f);
     let active = unsafe { GetForegroundWindow() } == hwnd;
-    let left = px(12);
+    let left = px(14);
     let w = c.size.right;
     let cw = px(CAP_W);
     let mut lay = layout(&px, &IN_CAPTION, h, 0, badge_w, end_w, note_w, &look);
-    // Centred like the full-screen bar, the released note hanging off the
-    // right; a narrow window moves them left of the caption buttons, never
-    // overlapping the caption buttons (name truncates with ellipsis).
+    // Centred flat in the title bar; a narrow window shifts left of the caption
+    // buttons, never overlapping them (device name truncates with ellipsis).
     let controls_w = lay.parts.last().map_or(0, |(_, r)| r.right);
     let dx = ((w - controls_w) / 2).max(left + name_w + px(14)).min(w - cw * 3 - px(8) - lay.right);
     lay.shift(dx);
     let controls_left = lay.parts.first().map_or(w - cw * 3 - px(8), |(_, r)| r.left);
     let name_max_w = (controls_left - left - px(12)).max(px(32));
-    c.text(&rect(left, 0, left + (name_w + 2).min(name_max_w), h), &name, bold, if active { gdi::TEXT } else { gdi::DIM }, false);
-    let (hover, pressed, stats, menu, audio_menu, monitor_menu) = with(|s| {
-        (s.hover.map(|h| h.0), s.pressed, s.stats, s.menu, s.audio_menu, s.monitor_menu)
+    c.text(&rect(left, 0, left + (name_w + 2).min(name_max_w), h), &name, name_f, rgb(if active { pal.text } else { pal.text2 }), false);
+    let (hover, pressed, stats, menu, audio_menu, monitor_menu, more_menu) = with(|s| {
+        (s.hover.map(|h| h.0), s.pressed, s.stats, s.menu, s.audio_menu, s.monitor_menu, s.more_menu)
     })
-    .unwrap_or((None, None, false, false, false, false));
-    let paint = Paint { px: &px, pf: &pf, font: f, hover, pressed, stats, menu, audio_menu, monitor_menu, live: true };
+    .unwrap_or((None, None, false, false, false, false, false));
+    let paint = Paint { px: &px, pf: &pf, font: f, hover, pressed, stats, menu, audio_menu, monitor_menu, more_menu, live: true, pal };
     paint_parts(&c, &lay, 0, h, &IN_CAPTION, &look, &paint);
 
     let caps = [(Hot::Min, rect(w - cw * 3, 0, w - cw * 2, h)), (Hot::Max, rect(w - cw * 2, 0, w - cw, h)), (Hot::Close, rect(w - cw, 0, w, h))];
     let zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
     for (k, r) in &caps {
         // The caption buttons win over controls a narrow window pushes under them.
-        c.fill(r, rgb(FILL));
+        c.fill(r, rgb(pal.bar_bg));
         let hot = hover == Some(*k);
-        paint_cap(&c, *k, r, hot, hot && pressed == Some(*k), zoomed, active, &pf);
+        paint_cap(&c, *k, r, hot, hot && pressed == Some(*k), zoomed, active, &pf, pal);
     }
+    c.fill(&rect(0, h - 1, w, h), rgb(pal.sep));
     let mut hits: Vec<(Hot, RECT)> = caps.to_vec();
     hits.extend(lay.parts.iter().filter(|(_, r)| r.right <= w - cw * 3).map(|(p, r)| (Hot::Part(*p), *r)));
     let need_follow = with(|s| {
         let changed = s.caption != hits;
         s.caption = hits;
-        changed && (s.stats || s.menu || s.audio_menu || s.monitor_menu || s.tip_shown || window::no_display())
+        changed && (s.stats || s.menu || s.audio_menu || s.monitor_menu || s.more_menu || s.tip_shown || window::no_display())
     })
     .unwrap_or(false);
     if need_follow {
@@ -856,23 +1403,23 @@ pub fn paint_caption(hwnd: HWND) {
 
 /// A caption button with its glyph, drawn like Windows 11's.
 #[allow(clippy::too_many_arguments)]
-fn paint_cap(c: &Canvas, k: Hot, r: &RECT, hot: bool, down: bool, zoomed: bool, active: bool, pf: &dyn Fn(f32) -> f32) {
+fn paint_cap(c: &Canvas, k: Hot, r: &RECT, hot: bool, down: bool, zoomed: bool, active: bool, pf: &dyn Fn(f32) -> f32, pal: &Pal) {
     let close = k == Hot::Close;
     if hot {
         let bg = match (close, down) {
             (true, false) => CLOSE_HOT,
             (true, true) => CLOSE_DOWN,
-            (false, false) => theme::BUTTON_HOVER,
-            (false, true) => theme::BUTTON,
+            (false, false) => pal.hover,
+            (false, true) => pal.down,
         };
         c.fill(r, rgb(bg));
     }
     let color = rgb(if hot && close {
         0xffffff
     } else if active || hot {
-        theme::TEXT
+        pal.text
     } else {
-        theme::DIM
+        pal.text2
     });
     let (cx, cy) = (((r.left + r.right) / 2) as f32 + 0.5, ((r.top + r.bottom) / 2) as f32 + 0.5);
     let s = pf(5.0).round();
@@ -919,19 +1466,21 @@ fn cap_of(ht: usize) -> Option<Hot> {
 }
 
 fn set_hover(owner: HWND, k: Option<Hot>) {
-    let changed = with(|s| {
+    let (changed, hide_tip) = with(|s| {
         if s.hover.map(|h| h.0) == k {
-            return false;
+            return (false, false);
         }
         s.hover = k.map(|k| (k, Instant::now()));
         s.pressed = s.pressed.filter(|p| Some(*p) == k);
         s.r_pressed = s.r_pressed.filter(|p| Some(*p) == k);
-        true
+        (true, s.tip_shown)
     })
-    .unwrap_or(false);
+    .unwrap_or((false, false));
     if changed {
         invalidate_caption(owner);
-        redraw(toolbar());
+        if hide_tip {
+            sync_ui(toolbar(), SyncDirty::TIP_ONLY);
+        }
     }
 }
 
@@ -1007,7 +1556,7 @@ pub fn caption_mouse(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
             let k = client_at();
             let was = with(|s| s.r_pressed.take()).flatten();
             if was == Some(Hot::Part(Part::Audio)) && k == was {
-                toggle_audio_menu();
+                audio::config::toggle_enabled();
                 return Some(LRESULT(0));
             }
             None
@@ -1051,14 +1600,14 @@ struct Measured {
 /// Measures with the controls' font: the badge, the disconnect button, the
 /// released note, the tip (if one is due) and the numbers' widest key and value.
 fn measure(px: &dyn Fn(i32) -> i32, m: &Metrics, look: &Look, tip_text: Option<&str>) -> Measured {
-    let mut c = Canvas::offscreen(1, 1, rgb(FILL));
+    let mut c = Canvas::offscreen(1, 1, rgb(PAL_DARK.bar_bg));
     let f = c.font(px(m.font), false);
     let tf = c.font(px(13), false);
     let key_w = look.rows.iter().map(|r| c.text_width(&r.0, tf)).max().unwrap_or(0);
     let value_w = look.rows.iter().map(|r| c.text_width(&r.1, tf)).max().unwrap_or(0);
     Measured {
-        badge_w: c.text_width(&look.badge, f),
-        end_w: px(m.min_end_w).max(c.text_width(disconnect_label(), f) + px(18)),
+        badge_w: stable_badge_width(&c, badge_text(look), f),
+        end_w: px(m.min_end_w).max(c.text_width(disconnect_label(), f) + px(22)),
         note_w: c.text_width(released_note(), f),
         tip_w: tip_text.map_or(0, |t| c.text_width(t, tf)),
         key_w,
@@ -1069,7 +1618,12 @@ fn measure(px: &dyn Fn(i32) -> i32, m: &Metrics, look: &Look, tip_text: Option<&
 fn due_tip(st: &State, look: &Look) -> Option<(Part, String)> {
     match st.hover {
         Some((Hot::Part(p), since))
-            if since.elapsed() >= TIP_DELAY && !st.stats && !st.menu && !st.audio_menu && !st.monitor_menu =>
+            if since.elapsed() >= TIP_DELAY
+                && !st.stats
+                && !st.menu
+                && !st.audio_menu
+                && !st.monitor_menu
+                && !st.more_menu =>
         {
             tip(p, look).map(|t| (p, t))
         }
@@ -1078,16 +1632,18 @@ fn due_tip(st: &State, look: &Look) -> Option<(Part, String)> {
 }
 
 fn panel_size(px: &dyn Fn(i32) -> i32, look: &Look, key_w: i32, value_w: i32) -> (i32, i32) {
-    (px(STATS_W).max(key_w + value_w + px(28 + 24)), px(12) * 2 + px(ROW_H) * look.rows.len() as i32)
+    (px(STATS_W).max(key_w + value_w + px(32 + 24)), px(14) * 2 + px(ROW_H) * look.rows.len() as i32)
 }
 
-fn paint_panel(c: &Canvas, r: &RECT, px: &dyn Fn(i32) -> i32, f: HFONT, look: &Look, value_w: i32) {
-    c.round(r, px(10), Some(rgb(FILL)), Some((rgb(EDGE), 1)));
+fn paint_panel(c: &Canvas, r: &RECT, px: &dyn Fn(i32) -> i32, f: HFONT, look: &Look, value_w: i32, pal: &Pal) {
+    if !c.is_glass() {
+        c.round(r, px(12), Some(rgb(pal.pop_bg)), None);
+    }
     for (i, (k, v)) in look.rows.iter().enumerate() {
-        let y = r.top + px(12) + px(ROW_H) * i as i32;
-        let row = rect(r.left + px(14), y, r.right - px(14), y + px(ROW_H));
-        c.text(&row, k, f, gdi::DIM, false);
-        c.text(&rect(row.right - value_w - 2, y, row.right, y + px(ROW_H)), v, f, gdi::TEXT, false);
+        let y = r.top + px(14) + px(ROW_H) * i as i32;
+        let row = rect(r.left + px(16), y, r.right - px(16), y + px(ROW_H));
+        c.text(&row, k, f, rgb(pal.text2), false);
+        c.text(&rect(row.right - value_w - 2, y, row.right, y + px(ROW_H)), v, f, rgb(pal.text), false);
     }
 }
 
@@ -1176,7 +1732,7 @@ fn menu_layout(px: &dyn Fn(i32) -> i32) -> Menu {
             vec![(Chip::RelayOnly(false), auto.into()), (Chip::RelayOnly(true), tr("只走中转", "Relay only").into())],
         ));
     }
-    build_menu(px, Vec::new(), rows, menu_footer())
+    build_menu(px, Vec::new(), Vec::new(), rows, menu_footer())
 }
 
 fn audio_menu_footer() -> String {
@@ -1202,6 +1758,13 @@ fn audio_menu_footer() -> String {
 }
 
 fn audio_menu_layout(px: &dyn Fn(i32) -> i32) -> Menu {
+    let top_rows = vec![(
+        tr("传回本机", "Remote audio"),
+        vec![
+            (Chip::AudioEnabled(true), tr("开启", "On").into()),
+            (Chip::AudioEnabled(false), tr("静音", "Muted").into()),
+        ],
+    )];
     let sliders = vec![
         (SliderId::Viewer, tr("传回音量", "Volume")),
         (SliderId::Host, tr("对方扬声器", "Host speakers")),
@@ -1222,21 +1785,23 @@ fn audio_menu_layout(px: &dyn Fn(i32) -> i32) -> Menu {
             ],
         ),
     ];
-    build_menu(px, sliders, rows, audio_menu_footer())
+    build_menu(px, top_rows, sliders, rows, audio_menu_footer())
 }
 
 fn build_menu(
     px: &dyn Fn(i32) -> i32,
+    top_rows: Vec<(&'static str, Vec<(Chip, String)>)>,
     slider_specs: Vec<(SliderId, &'static str)>,
     rows: Vec<(&'static str, Vec<(Chip, String)>)>,
     footer_text: String,
 ) -> Menu {
-    let mut c = Canvas::offscreen(1, 1, rgb(FILL));
+    let mut c = Canvas::offscreen(1, 1, rgb(PAL_DARK.pop_bg));
     let f = c.font(px(13), false);
-    let pad = px(14);
-    let max_label_w = rows
+    let pad = px(16);
+    let max_label_w = top_rows
         .iter()
         .map(|(l, _)| *l)
+        .chain(rows.iter().map(|(l, _)| *l))
         .chain(slider_specs.iter().map(|(_, l)| *l))
         .map(|l| c.text_width(l, f))
         .max()
@@ -1244,8 +1809,20 @@ fn build_menu(
     let label_w = px(MENU_LABEL_W).max(max_label_w + px(14));
     let x0 = pad + label_w;
     let (mut labels, mut chips) = (Vec::new(), Vec::new());
-    let mut y = px(8);
+    let mut y = px(10);
     let mut right = 0;
+    for (label, row) in top_rows {
+        labels.push((label, rect(pad, y, x0, y + px(MENU_ROW))));
+        let mut x = x0;
+        let top = y + (px(MENU_ROW) - px(CHIP_H)) / 2;
+        for (chip, text) in row {
+            let w = c.text_width(&text, f) + px(22);
+            chips.push((chip, text, rect(x, top, x + w, top + px(CHIP_H))));
+            x += w + px(6);
+        }
+        right = right.max(x - px(6));
+        y += px(MENU_ROW);
+    }
     let mut slider_ys = Vec::with_capacity(slider_specs.len());
     for (id, label) in slider_specs {
         let sy = y;
@@ -1258,7 +1835,7 @@ fn build_menu(
         let mut x = x0;
         let top = y + (px(MENU_ROW) - px(CHIP_H)) / 2;
         for (chip, text) in row {
-            let w = c.text_width(&text, f) + px(20);
+            let w = c.text_width(&text, f) + px(22);
             chips.push((chip, text, rect(x, top, x + w, top + px(CHIP_H))));
             x += w + px(6);
         }
@@ -1267,12 +1844,12 @@ fn build_menu(
     }
     y += px(6);
     let line = y;
-    y += px(6);
+    y += px(8);
     let fw = c.text_width(&footer_text, f);
     let footer = (footer_text, rect(pad, y, pad + fw + 2, y + px(ROW_H)));
-    y += px(ROW_H) + px(8);
+    y += px(ROW_H) + px(10);
     let val_w = c.text_width("100%", f) + px(4);
-    let min_slider_right = if !slider_ys.is_empty() { x0 + px(120) + px(10) + val_w } else { 0 };
+    let min_slider_right = if !slider_ys.is_empty() { x0 + px(130) + px(10) + val_w } else { 0 };
     let content_right = right.max(pad + fw + 2).max(min_slider_right);
     let sliders = slider_ys
         .into_iter()
@@ -1301,12 +1878,16 @@ fn paint_menu(
     px: &dyn Fn(i32) -> i32,
     f: HFONT,
     st: &State,
+    pal: &Pal,
 ) -> (Vec<(Chip, RECT)>, Vec<(SliderId, SliderRects)>) {
     let (dx, dy) = (at.x, at.y);
-    let r = rect(dx, dy, dx + m.size.0, dy + m.size.1);
-    c.round(&r, px(10), Some(rgb(FILL)), Some((rgb(EDGE), 1)));
+    let glass = c.is_glass();
+    if !glass {
+        let r = rect(dx, dy, dx + m.size.0, dy + m.size.1);
+        c.round(&r, px(12), Some(rgb(pal.pop_bg)), None);
+    }
     for (label, lr) in &m.labels {
-        c.text(&moved(lr, dx, dy), label, f, gdi::DIM, false);
+        c.text(&moved(lr, dx, dy), label, f, rgb(pal.text2), false);
     }
     let mut slider_hits = Vec::with_capacity(m.sliders.len());
     for s in &m.sliders {
@@ -1319,9 +1900,13 @@ fn paint_menu(
         let vr = moved(&s.value, dx, dy);
         let cy = (tr.top + tr.bottom) / 2;
         let fill_x = tr.left + ((tr.right - tr.left) * vol as i32 + 50) / 100;
-        c.round(&tr, px(2), Some(rgb(theme::BUTTON_EDGE)), None);
+        if glass {
+            c.round_alpha(&tr, px(2), Some((rgb(pal.glass_slider_track.0), pal.glass_slider_track.1)), None);
+        } else {
+            c.round(&tr, px(2), Some(rgb(pal.slider_track)), None);
+        }
         if fill_x > tr.left {
-            c.round(&rect(tr.left, tr.top, fill_x, tr.bottom), px(2), Some(rgb(theme::ACCENT)), None);
+            c.round_alpha(&rect(tr.left, tr.top, fill_x, tr.bottom), px(2), Some((rgb(pal.slider_fill), 0.92)), None);
         }
         let dragging = st.slider_drag == Some(s.id);
         let hovering = st.slider_hover == Some(s.id);
@@ -1329,21 +1914,28 @@ fn paint_menu(
         let knob_r = if active { px(7) } else { px(6) };
         let host_muted = s.id == SliderId::Host && vol == 0;
         let knob_fill = if dragging {
-            rgb(theme::ACCENT_HOVER)
+            rgb(pal.slider_knob_drag)
         } else if host_muted {
-            rgb(AMBER)
+            rgb(pal.amber)
         } else if vol > 0 || active {
-            rgb(0xffffff)
+            rgb(pal.slider_knob)
         } else {
-            gdi::DIM
+            rgb(pal.text2)
         };
-        c.circle(fill_x, cy, knob_r, Some(knob_fill), Some((rgb(FILL), 1)));
-        let val_col = if host_muted {
-            rgb(AMBER)
-        } else if vol > 0 {
-            gdi::TEXT
+        let knob_rim = if glass && !theme::light() {
+            None
+        } else if glass {
+            Some((rgb(0x000000), 0.16, 1))
         } else {
-            gdi::DIM
+            Some((rgb(pal.sep), 1.0, 1))
+        };
+        c.circle_alpha(fill_x, cy, knob_r, Some((knob_fill, 1.0)), knob_rim);
+        let val_col = if host_muted {
+            rgb(pal.amber_fg)
+        } else if vol > 0 {
+            rgb(pal.text)
+        } else {
+            rgb(pal.text2)
         };
         c.text(&vr, &format!("{vol}%"), f, val_col, false);
         slider_hits.push((s.id, SliderRects { hit, track: tr }));
@@ -1356,42 +1948,44 @@ fn paint_menu(
         let on = chip.on(&q_choice, &a_choice);
         let hot = st.chip_hover == Some(*chip);
         let down = hot && st.chip_pressed == Some(*chip);
-        let fill = match (on, hot, down) {
-            (true, _, true) => theme::ACCENT_PRESSED,
-            (true, true, _) => theme::ACCENT_HOVER,
-            (true, false, _) => theme::ACCENT,
-            (false, true, false) => theme::BUTTON_HOVER,
-            _ => theme::BUTTON,
-        };
-        c.round(&cr, px(6), Some(rgb(fill)), if on { None } else { Some((rgb(theme::BUTTON_EDGE), 1)) });
-        c.text(&cr, text, f, if on { rgb(0xffffff) } else { gdi::TEXT }, true);
+        let chip_r = (cr.bottom - cr.top) / 2;
+        if glass {
+            if on {
+                let fill = match (hot, down) {
+                    (_, true) => pal.chip_on_down,
+                    (true, false) => pal.chip_on_hover,
+                    _ => pal.chip_on,
+                };
+                c.round_alpha(&cr, chip_r, Some((rgb(fill), 0.94)), None);
+            } else {
+                let (col, a) = if hot { pal.glass_chip_hover } else { pal.glass_chip_bg };
+                c.round_alpha(&cr, chip_r, Some((rgb(col), a)), None);
+            }
+        } else {
+            let fill = match (on, hot, down) {
+                (true, _, true) => pal.chip_on_down,
+                (true, true, _) => pal.chip_on_hover,
+                (true, false, _) => pal.chip_on,
+                (false, true, false) => pal.chip_hover,
+                _ => pal.chip_bg,
+            };
+            c.round(&cr, chip_r, Some(rgb(fill)), if on { None } else { Some((rgb(pal.chip_edge), 1)) });
+        }
+        c.text(&cr, text, f, rgb(if on { pal.chip_on_fg } else { pal.text }), true);
         hits.push((*chip, cr));
     }
-    c.fill(&rect(dx + px(14), dy + m.line, dx + m.size.0 - px(14), dy + m.line + 1), rgb(EDGE));
-    c.text(&moved(&m.footer.1, dx, dy), &m.footer.0, f, gdi::DIM, false);
+    if glass {
+        c.fill_alpha(
+            &rect(dx + px(16), dy + m.line, dx + m.size.0 - px(16), dy + m.line + 1),
+            rgb(pal.glass_sep.0),
+            pal.glass_sep.1,
+        );
+    } else {
+        c.fill(&rect(dx + px(16), dy + m.line, dx + m.size.0 - px(16), dy + m.line + 1), rgb(pal.sep));
+    }
+    c.text(&moved(&m.footer.1, dx, dy), &m.footer.0, f, rgb(pal.text3), false);
     (hits, slider_hits)
 }
-
-const VD_BORDER: u32 = 0x404246; // rgba(255,255,255,.09) over RAISED (#2d2f34)
-const VD_SEP: u32 = 0x3a3c40;    // rgba(255,255,255,.06) over RAISED
-const VD_FAINT: u32 = 0x6b6f77;
-const VD_LINK: u32 = 0x8db6f0;
-const VD_RADIO_OFF: u32 = 0x6b6f78;
-const VD_ROW_HOVER: u32 = 0x3d3e43; // rgba(255,255,255,.075) over RAISED
-const VD_CHIP_BG: u32 = 0x3a3b40;   // rgba(255,255,255,.06) over RAISED
-const VD_CHIP_HOVER: u32 = 0x424448; // rgba(255,255,255,.10) over RAISED
-const VD_INPUT_BG: u32 = 0x35373c;   // rgba(255,255,255,.04) over RAISED
-const VD_INPUT_FOCUS_BG: u32 = 0x383a3f; // rgba(255,255,255,.055) over RAISED
-const VD_INPUT_EDGE: u32 = 0x3a3c41; // rgba(255,255,255,.063) over RAISED
-const VD_GHOST_HOVER: u32 = 0x3b3d42; // rgba(255,255,255,.068) over RAISED
-const VD_DANGER_BG: u32 = 0x4a3538;  // rgba(229,83,75,.16) over RAISED
-const VD_DANGER_HOVER: u32 = 0x5d393a; // rgba(229,83,75,.26) over RAISED
-const VD_DANGER_DOWN: u32 = 0x432f32;
-const VD_TAG_HOST_BG: u32 = 0x303d53;
-const VD_TAG_TEMP_BG: u32 = 0x3e3c57;
-const VD_TAG_TEMP_FG: u32 = 0xc3b6ff;
-const VD_TAG_AUTO_BG: u32 = 0x304438;
-const VD_TAG_AUTO_FG: u32 = 0x8fe39c;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MonFont {
@@ -1410,10 +2004,18 @@ enum BtnStyle {
     Danger,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActionIconKind {
+    PullWindow,
+    SendSas,
+    Terminal,
+}
+
 enum MonElem {
     Fill { r: RECT, radius: i32, fill: Option<u32>, outline: Option<(u32, i32)> },
     Radio { cx: i32, cy: i32, r: i32, active: bool },
     PlusIcon { cx: i32, cy: i32, half: i32, color: u32 },
+    ActionIcon { cx: i32, cy: i32, kind: ActionIconKind, color: u32 },
     Line { l: i32, r: i32, y: i32 },
     Text { r: RECT, text: String, color: u32, center: bool, font: MonFont },
     Button {
@@ -1474,12 +2076,14 @@ fn validate_mon_draft(st: &State) -> Option<String> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_vd_create_panel(
     c: &Canvas,
     f_sm: HFONT,
     f_xs: HFONT,
     px: &dyn Fn(i32) -> i32,
     st: &State,
+    pal: &Pal,
     w: i32,
     pad_x: i32,
     y: &mut i32,
@@ -1492,13 +2096,14 @@ fn append_vd_create_panel(
     let val_l = lb_r + px(6);
     let val_r = w - pad_x - px(6);
     let ch = px(26);
+    let chip_r = ch / 2;
 
     // Row 1: 规格 (自动 + 分辨率·刷新率 | 自定义)
     *y += px(4);
     elems.push(MonElem::Text {
         r: rect(row_l, *y, lb_r, *y + ch),
         text: tr("规格", "Spec").into(),
-        color: theme::DIM,
+        color: pal.text2,
         center: false,
         font: MonFont::Small,
     });
@@ -1507,11 +2112,11 @@ fn append_vd_create_panel(
     let auto_spec = format!("{}×{} · {}Hz", follow.width, follow.height, follow.hz);
     let auto_lbl_w = c.text_width(auto_lbl, f_sm);
     let auto_spec_w = c.text_width(&auto_spec, f_xs);
-    let auto_w = px(9) + auto_lbl_w + px(5) + auto_spec_w + px(9);
+    let auto_w = px(11) + auto_lbl_w + px(5) + auto_spec_w + px(11);
     let follow_on = st.mon_preset == MonPreset::Follow;
     elems.push(MonElem::Button {
         r: rect(val_l, *y, val_l + auto_w, *y + ch),
-        radius: px(6),
+        radius: chip_r,
         text: String::new(),
         action: MonAction::SetPreset(MonPreset::Follow),
         style: BtnStyle::Chip,
@@ -1520,26 +2125,26 @@ fn append_vd_create_panel(
         font: MonFont::Small,
     });
     elems.push(MonElem::Text {
-        r: rect(val_l + px(9), *y, val_l + px(9) + auto_lbl_w + 2, *y + ch),
+        r: rect(val_l + px(11), *y, val_l + px(11) + auto_lbl_w + 2, *y + ch),
         text: auto_lbl.into(),
-        color: if follow_on { 0xffffff } else { theme::TEXT },
+        color: if follow_on { pal.chip_on_fg } else { pal.text },
         center: false,
         font: MonFont::Small,
     });
     elems.push(MonElem::Text {
-        r: rect(val_l + px(9) + auto_lbl_w + px(5), *y, val_l + auto_w - px(6), *y + ch),
+        r: rect(val_l + px(11) + auto_lbl_w + px(5), *y, val_l + auto_w - px(8), *y + ch),
         text: auto_spec,
-        color: if follow_on { 0xc8dcfa } else { 0xb3b5ba },
+        color: if follow_on { pal.chip_on_sub } else { pal.text2 },
         center: false,
         font: MonFont::Tiny,
     });
 
     let cust_lbl = tr("自定义", "Custom");
-    let cust_w = c.text_width(cust_lbl, f_sm) + px(18);
-    let cx = val_l + auto_w + px(4);
+    let cust_w = c.text_width(cust_lbl, f_sm) + px(20);
+    let cx = val_l + auto_w + px(6);
     elems.push(MonElem::Button {
         r: rect(cx, *y, cx + cust_w, *y + ch),
-        radius: px(6),
+        radius: chip_r,
         text: cust_lbl.into(),
         action: MonAction::SetPreset(MonPreset::Custom),
         style: BtnStyle::Chip,
@@ -1559,7 +2164,7 @@ fn append_vd_create_panel(
         elems.push(MonElem::Text {
             r: rect(row_l, *y, lb_r, *y + ch),
             text: tr("分辨率", "Size").into(),
-            color: theme::DIM,
+            color: pal.text2,
             center: false,
             font: MonFont::Small,
         });
@@ -1573,14 +2178,14 @@ fn append_vd_create_panel(
         let mut rx = val_l;
         for (pw, ph) in res_presets {
             let lbl = format!("{pw}×{ph}");
-            let cw = c.text_width(&lbl, f_sm) + px(18);
+            let cw = c.text_width(&lbl, f_sm) + px(20);
             if rx > val_l && rx + cw > val_r {
                 rx = val_l;
-                *y += ch + px(4);
+                *y += ch + px(5);
             }
             elems.push(MonElem::Button {
                 r: rect(rx, *y, rx + cw, *y + ch),
-                radius: px(6),
+                radius: chip_r,
                 text: lbl,
                 action: MonAction::PickRes(pw, ph),
                 style: BtnStyle::Chip,
@@ -1588,13 +2193,13 @@ fn append_vd_create_panel(
                 disabled: false,
                 font: MonFont::Small,
             });
-            rx += cw + px(4);
+            rx += cw + px(5);
         }
-        *y += ch + px(4);
+        *y += ch + px(5);
 
         // Row 3: [W] × [H]
         *y += px(4);
-        let nw = px(62);
+        let nw = px(64);
         let xw = px(18);
         elems.push(MonElem::Input {
             r: rect(val_l, *y, val_l + nw, *y + ch),
@@ -1604,7 +2209,7 @@ fn append_vd_create_panel(
         elems.push(MonElem::Text {
             r: rect(val_l + nw, *y, val_l + nw + xw, *y + ch),
             text: "×".into(),
-            color: theme::DIM,
+            color: pal.text2,
             center: true,
             font: MonFont::Small,
         });
@@ -1620,7 +2225,7 @@ fn append_vd_create_panel(
         elems.push(MonElem::Text {
             r: rect(row_l, *y, lb_r, *y + ch),
             text: tr("刷新率", "Refresh").into(),
-            color: theme::DIM,
+            color: pal.text2,
             center: false,
             font: MonFont::Small,
         });
@@ -1628,14 +2233,14 @@ fn append_vd_create_panel(
         let mut hx = val_l;
         for hz in hz_presets {
             let lbl = hz.to_string();
-            let cw = c.text_width(&lbl, f_sm) + px(18);
+            let cw = c.text_width(&lbl, f_sm) + px(20);
             if hx > val_l && hx + cw > val_r {
                 hx = val_l;
-                *y += ch + px(4);
+                *y += ch + px(5);
             }
             elems.push(MonElem::Button {
                 r: rect(hx, *y, hx + cw, *y + ch),
-                radius: px(6),
+                radius: chip_r,
                 text: lbl,
                 action: MonAction::PickHz(hz),
                 style: BtnStyle::Chip,
@@ -1643,9 +2248,9 @@ fn append_vd_create_panel(
                 disabled: false,
                 font: MonFont::Small,
             });
-            hx += cw + px(4);
+            hx += cw + px(5);
         }
-        *y += ch + px(4);
+        *y += ch + px(5);
 
         // Row 5: [Hz] Hz
         *y += px(4);
@@ -1657,7 +2262,7 @@ fn append_vd_create_panel(
         elems.push(MonElem::Text {
             r: rect(val_l + nw + px(6), *y, val_l + nw + px(28), *y + ch),
             text: "Hz".into(),
-            color: theme::DIM,
+            color: pal.text2,
             center: false,
             font: MonFont::Small,
         });
@@ -1668,7 +2273,7 @@ fn append_vd_create_panel(
             elems.push(MonElem::Text {
                 r: rect(val_l, *y, val_r, *y + px(16)),
                 text: err,
-                color: DANGER,
+                color: pal.red_fg,
                 center: false,
                 font: MonFont::Tiny,
             });
@@ -1676,25 +2281,25 @@ fn append_vd_create_panel(
         *y += px(16);
     }
 
-    // Bottom button row (.vd-btns)
+    // Bottom button row
     let form_err = validate_mon_draft(st);
     *y += px(8);
     let bh = px(28);
     let cancel_txt = tr("取消", "Cancel");
     let create_txt = tr("创建", "Create");
-    let cancel_w = c.text_width(cancel_txt, f_sm) + px(22);
-    let create_w = c.text_width(create_txt, f_sm) + px(24);
+    let cancel_w = c.text_width(cancel_txt, f_sm) + px(24);
+    let create_w = c.text_width(create_txt, f_sm) + px(28);
     let foot_r = val_r - cancel_w - px(8) - create_w - px(8);
     elems.push(MonElem::Text {
         r: rect(row_l, *y, foot_r, *y + bh),
         text: tr("断开 2 分钟后删除", "Removed 2 min after disconnect").into(),
-        color: theme::DIM,
+        color: pal.text3,
         center: false,
         font: MonFont::Tiny,
     });
     elems.push(MonElem::Button {
         r: rect(val_r - create_w - px(8) - cancel_w, *y, val_r - create_w - px(8), *y + bh),
-        radius: px(6),
+        radius: bh / 2,
         text: cancel_txt.into(),
         action: cancel_action,
         style: BtnStyle::Ghost,
@@ -1704,7 +2309,7 @@ fn append_vd_create_panel(
     });
     elems.push(MonElem::Button {
         r: rect(val_r - create_w, *y, val_r, *y + bh),
-        radius: px(6),
+        radius: bh / 2,
         text: create_txt.into(),
         action: MonAction::CreateSubmit,
         style: BtnStyle::Primary,
@@ -1715,14 +2320,14 @@ fn append_vd_create_panel(
     *y += bh + px(2);
 }
 
-fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look) -> MonLayout {
-    let mut c = Canvas::offscreen(1, 1, rgb(theme::RAISED));
+fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &Pal) -> MonLayout {
+    let mut c = Canvas::offscreen(1, 1, rgb(pal.pop_bg));
     let f = c.font(px(13), false);
     let f_sm = c.font(px(12), false);
     let f_xs = c.font(px(11), false);
-    let pad = px(6);
+    let pad = px(8);
     let close_txt = tr("关闭", "Close");
-    let close_w = c.text_width(close_txt, f_xs) + px(16);
+    let close_w = c.text_width(close_txt, f_xs) + px(18);
 
     struct RowInfo {
         idx: usize,
@@ -1733,9 +2338,10 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look) -> MonL
     }
 
     let mut rows: Vec<RowInfo> = Vec::new();
+    let mut row_names: Vec<String> = Vec::new();
     let mut phys_n = 0usize;
     let mut virt_n = 0usize;
-    let mut need_w = px(370);
+    let mut need_w = px(376);
     for (idx, mon) in look.monitor_list.iter().enumerate() {
         let (name, tag) = if mon.is_virtual {
             virt_n += 1;
@@ -1745,9 +2351,9 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look) -> MonL
                 format!("虚拟屏 {virt_n}")
             };
             let tag = match mon.kind {
-                VDISP_KIND_AUTO => (tr("自动", "Auto"), VD_TAG_AUTO_BG, VD_TAG_AUTO_FG),
-                VDISP_KIND_PERSISTENT => (tr("常驻", "Pinned"), VD_TAG_HOST_BG, VD_LINK),
-                _ => (tr("临时", "Temp"), VD_TAG_TEMP_BG, VD_TAG_TEMP_FG),
+                VDISP_KIND_AUTO => (tr("自动", "Auto"), pal.tag_auto_bg, pal.tag_auto_fg),
+                VDISP_KIND_PERSISTENT => (tr("常驻", "Pinned"), pal.tag_host_bg, pal.tag_host_fg),
+                _ => (tr("临时", "Temp"), pal.tag_temp_bg, pal.tag_temp_fg),
             };
             (name, Some(tag))
         } else {
@@ -1762,7 +2368,7 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look) -> MonL
             (name, None)
         };
         let spec = format!("{}×{} · {}Hz", mon.width, mon.height, mon.hz);
-        let tag_w = tag.map_or(0, |(t, _, _)| px(6) + c.text_width(t, f_xs) + px(12));
+        let tag_w = tag.map_or(0, |(t, _, _)| px(6) + c.text_width(t, f_xs) + px(14));
         let close_need = if mon.is_virtual && look.input { px(10) + close_w } else { 0 };
         let row_need = pad * 2
             + px(10)
@@ -1775,31 +2381,32 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look) -> MonL
             + close_need
             + px(8);
         need_w = need_w.max(row_need);
+        row_names.push(name.clone());
         rows.push(RowInfo { idx, name, tag, spec, is_virtual: mon.is_virtual });
     }
-    let w = need_w.min(px(440));
+    let w = need_w.min(px(450));
     let mut elems = Vec::new();
     let mut y = pad;
 
-    if let Some(err) = &look.vdisplay_error {
+    if let Some(err) = look.privacy_error.as_ref().or(look.vdisplay_error.as_ref()) {
         let bh = px(26);
         let dismiss_w = px(22);
         elems.push(MonElem::Fill {
             r: rect(pad + px(4), y, w - pad - px(4), y + bh),
-            radius: px(6),
-            fill: Some(0x3a2022),
-            outline: Some((RED, 1)),
+            radius: px(8),
+            fill: Some(pal.red_tint),
+            outline: Some((pal.red, 1)),
         });
         elems.push(MonElem::Text {
             r: rect(pad + px(12), y, w - pad - dismiss_w - px(6), y + bh),
             text: err.clone(),
-            color: DANGER,
+            color: pal.red_fg,
             center: false,
             font: MonFont::Small,
         });
         elems.push(MonElem::Button {
             r: rect(w - pad - dismiss_w - px(4), y + px(2), w - pad - px(6), y + bh - px(2)),
-            radius: px(4),
+            radius: px(6),
             text: "×".into(),
             action: MonAction::DismissErr,
             style: BtnStyle::Danger,
@@ -1817,10 +2424,10 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look) -> MonL
             VDRIVER_INSTALLED if look.input => {
                 // Header: ‹  新建虚拟屏
                 let mh_h = px(26);
-                let back_w = px(22);
+                let back_w = px(24);
                 elems.push(MonElem::Button {
-                    r: rect(pad + px(6), y + px(2), pad + px(6) + back_w, y + mh_h - px(2)),
-                    radius: px(4),
+                    r: rect(pad + px(4), y + px(2), pad + px(4) + back_w, y + mh_h - px(2)),
+                    radius: px(6),
                     text: String::new(),
                     action: MonAction::BackToList,
                     style: BtnStyle::Row,
@@ -1829,28 +2436,28 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look) -> MonL
                     font: MonFont::Bold,
                 });
                 elems.push(MonElem::Text {
-                    r: rect(pad + px(6), y + px(1), pad + px(6) + back_w, y + mh_h - px(3)),
+                    r: rect(pad + px(4), y + px(1), pad + px(4) + back_w, y + mh_h - px(3)),
                     text: "‹".into(),
-                    color: theme::TEXT,
+                    color: pal.text,
                     center: true,
                     font: MonFont::Bold,
                 });
                 elems.push(MonElem::Text {
-                    r: rect(pad + px(6) + back_w + px(4), y, w - pad - px(8), y + mh_h),
+                    r: rect(pad + px(4) + back_w + px(4), y, w - pad - px(8), y + mh_h),
                     text: tr("新建虚拟屏", "New virtual display").into(),
-                    color: VD_FAINT,
+                    color: pal.text2,
                     center: false,
                     font: MonFont::Small,
                 });
                 y += mh_h + px(2);
-                append_vd_create_panel(&c, f_sm, f_xs, px, st, w, pad, &mut y, MonAction::BackToList, &mut elems);
+                append_vd_create_panel(&c, f_sm, f_xs, px, st, pal, w, pad, &mut y, MonAction::BackToList, &mut elems);
             }
             VDRIVER_INSTALLING => {
                 let mh_h = px(26);
                 elems.push(MonElem::Text {
                     r: rect(pad + px(8), y, w - pad - px(8), y + mh_h),
                     text: tr("新建虚拟屏", "New virtual display").into(),
-                    color: VD_FAINT,
+                    color: pal.text3,
                     center: false,
                     font: MonFont::Small,
                 });
@@ -1858,7 +2465,7 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look) -> MonL
                 elems.push(MonElem::Text {
                     r: rect(pad + px(10), y, w - pad - px(10), y + px(22)),
                     text: tr("正在远程安装虚拟屏驱动…", "Installing virtual display driver…").into(),
-                    color: theme::TEXT,
+                    color: pal.text,
                     center: false,
                     font: MonFont::Regular,
                 });
@@ -1866,7 +2473,7 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look) -> MonL
                 elems.push(MonElem::Text {
                     r: rect(pad + px(10), y, w - pad - px(10), y + px(18)),
                     text: tr("对方电脑上不会弹窗", "No prompt on remote PC").into(),
-                    color: VD_FAINT,
+                    color: pal.text3,
                     center: false,
                     font: MonFont::Tiny,
                 });
@@ -1875,10 +2482,10 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look) -> MonL
             _ => {
                 // nodriver or failed
                 let mh_h = px(26);
-                let back_w = px(22);
+                let back_w = px(24);
                 elems.push(MonElem::Button {
-                    r: rect(pad + px(6), y + px(2), pad + px(6) + back_w, y + mh_h - px(2)),
-                    radius: px(4),
+                    r: rect(pad + px(4), y + px(2), pad + px(4) + back_w, y + mh_h - px(2)),
+                    radius: px(6),
                     text: String::new(),
                     action: MonAction::BackToList,
                     style: BtnStyle::Row,
@@ -1887,16 +2494,16 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look) -> MonL
                     font: MonFont::Bold,
                 });
                 elems.push(MonElem::Text {
-                    r: rect(pad + px(6), y + px(1), pad + px(6) + back_w, y + mh_h - px(3)),
+                    r: rect(pad + px(4), y + px(1), pad + px(4) + back_w, y + mh_h - px(3)),
                     text: "‹".into(),
-                    color: theme::TEXT,
+                    color: pal.text,
                     center: true,
                     font: MonFont::Bold,
                 });
                 elems.push(MonElem::Text {
-                    r: rect(pad + px(6) + back_w + px(4), y, w - pad - px(8), y + mh_h),
+                    r: rect(pad + px(4) + back_w + px(4), y, w - pad - px(8), y + mh_h),
                     text: tr("新建虚拟屏", "New virtual display").into(),
-                    color: VD_FAINT,
+                    color: pal.text2,
                     center: false,
                     font: MonFont::Small,
                 });
@@ -1911,7 +2518,7 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look) -> MonL
                 elems.push(MonElem::Text {
                     r: rect(pad + px(10), y, w - pad - px(10), y + px(22)),
                     text: hint,
-                    color: if look.vdriver_status == VDRIVER_FAILED { DANGER } else { theme::TEXT },
+                    color: if look.vdriver_status == VDRIVER_FAILED { pal.red_fg } else { pal.text },
                     center: false,
                     font: MonFont::Regular,
                 });
@@ -1921,19 +2528,19 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look) -> MonL
                 } else {
                     tr("远程安装", "Install driver")
                 };
-                let bw = c.text_width(btxt, f_sm) + px(24);
+                let bw = c.text_width(btxt, f_sm) + px(26);
                 let bh = px(28);
                 elems.push(MonElem::Text {
                     r: rect(pad + px(10), y, w - pad - bw - px(16), y + bh),
                     text: tr("安装后即可新建虚拟屏", "Install to add virtual displays").into(),
-                    color: theme::DIM,
+                    color: pal.text2,
                     center: false,
                     font: MonFont::Tiny,
                 });
                 if look.input {
                     elems.push(MonElem::Button {
                         r: rect(w - pad - px(6) - bw, y, w - pad - px(6), y + bh),
-                        radius: px(6),
+                        radius: bh / 2,
                         text: btxt.into(),
                         action: MonAction::InstallDriver,
                         style: BtnStyle::Primary,
@@ -1945,15 +2552,113 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look) -> MonL
                 y += bh + px(4);
             }
         }
-        return MonLayout { size: (w, y + pad), radius: px(8), elems };
+        return MonLayout { size: (w, y + pad), radius: px(12), elems };
     }
 
     // List view
+    // Privacy screen toggle section at top of Displays menu.
+    if look.input {
+        let pv_top_h = px(44);
+        let pv_auto_h = if look.privacy_allowed { px(30) } else { 0 };
+        let pv_h = pv_top_h + pv_auto_h;
+        let btn_txt = match look.privacy_pending {
+            Some(true) => tr("正在开启…", "Turning on…"),
+            Some(false) => tr("正在关闭…", "Turning off…"),
+            None if look.privacy_screen => tr("关闭", "Turn off"),
+            None => tr("开启", "Turn on"),
+        };
+        let btn_w = c.text_width(btn_txt, f_xs) + px(22);
+        let btn_h = px(24);
+        let btn_l = w - pad - px(8) - btn_w;
+        let btn_t = y + (pv_top_h - btn_h) / 2;
+        elems.push(MonElem::Fill {
+            r: rect(pad + px(4), y, w - pad - px(4), y + pv_h),
+            radius: px(8),
+            fill: Some(if look.privacy_screen { pal.green_tint } else { pal.hover }),
+            outline: look.privacy_screen.then_some((pal.green, 1)),
+        });
+        elems.push(MonElem::Text {
+            r: rect(pad + px(12), y + px(5), btn_l - px(8), y + px(23)),
+            text: if look.privacy_screen { tr("隐私屏已开启", "Privacy screen on") } else { tr("隐私屏", "Privacy screen") }.into(),
+            color: if look.privacy_screen { pal.green_fg } else if look.privacy_allowed { pal.text } else { pal.text2 },
+            center: false,
+            font: MonFont::Bold,
+        });
+        let pv_sub = if !look.privacy_allowed {
+            tr("仅免确认设备（我的设备）可用", "Only auto-accept devices (My devices)")
+        } else if look.privacy_screen {
+            tr("断开 12 秒未重连，将锁定对方电脑", "Locks PC after 12 s without reconnecting")
+        } else {
+            tr("开启后，对方屏幕不再显示桌面", "Hides the desktop on the remote screen")
+        };
+        elems.push(MonElem::Text {
+            r: rect(pad + px(12), y + px(23), btn_l - px(8), y + px(39)),
+            text: pv_sub.into(),
+            color: if look.privacy_screen { pal.green_fg } else { pal.text3 },
+            center: false,
+            font: MonFont::Tiny,
+        });
+        elems.push(MonElem::Button {
+            r: rect(btn_l, btn_t, btn_l + btn_w, btn_t + btn_h),
+            radius: btn_h / 2,
+            text: btn_txt.into(),
+            action: MonAction::TogglePrivacy,
+            style: if look.privacy_screen { BtnStyle::Danger } else { BtnStyle::Primary },
+            active: false,
+            disabled: !look.privacy_allowed || look.privacy_pending.is_some(),
+            font: MonFont::Tiny,
+        });
+        if look.privacy_allowed {
+            let ay = y + pv_top_h;
+            elems.push(MonElem::Line { l: pad + px(12), r: w - pad - px(12), y: ay });
+            elems.push(MonElem::Button {
+                r: rect(pad + px(4), ay, w - pad - px(4), y + pv_h),
+                radius: px(6),
+                text: String::new(),
+                action: MonAction::ToggleAutoPrivacy,
+                style: BtnStyle::Row,
+                active: false,
+                disabled: false,
+                font: MonFont::Tiny,
+            });
+            let sw_w = px(28);
+            let sw_h = px(16);
+            let sw_r = w - pad - px(12);
+            let sw_l = sw_r - sw_w;
+            let sw_t = ay + (pv_auto_h - sw_h) / 2;
+            elems.push(MonElem::Text {
+                r: rect(pad + px(12), ay + px(6), sw_l - px(8), y + pv_h - px(6)),
+                text: tr("连接此电脑时自动开启", "Auto-enable on connect").into(),
+                color: pal.text2,
+                center: false,
+                font: MonFont::Tiny,
+            });
+            elems.push(MonElem::Fill {
+                r: rect(sw_l, sw_t, sw_r, sw_t + sw_h),
+                radius: sw_h / 2,
+                fill: Some(if look.privacy_auto { pal.primary } else { pal.slider_track }),
+                outline: None,
+            });
+            let knob_d = px(12);
+            let knob_x = if look.privacy_auto { sw_r - px(2) - knob_d } else { sw_l + px(2) };
+            let knob_y = sw_t + px(2);
+            elems.push(MonElem::Fill {
+                r: rect(knob_x, knob_y, knob_x + knob_d, knob_y + knob_d),
+                radius: knob_d / 2,
+                fill: Some(pal.slider_knob),
+                outline: None,
+            });
+        }
+        y += pv_h + px(6);
+        elems.push(MonElem::Line { l: pad + px(6), r: w - pad - px(6), y });
+        y += px(4);
+    }
+
     let mh_h = px(26);
     elems.push(MonElem::Text {
         r: rect(pad + px(8), y, w - pad - px(8), y + mh_h),
         text: tr("显示器", "Displays").into(),
-        color: VD_FAINT,
+        color: pal.text3,
         center: false,
         font: MonFont::Small,
     });
@@ -1963,7 +2668,7 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look) -> MonL
         elems.push(MonElem::Text {
             r: rect(pad + px(10), y, w - pad - px(10), y + px(28)),
             text: tr("当前没有可用屏幕", "No displays available").into(),
-            color: theme::DIM,
+            color: pal.text2,
             center: false,
             font: MonFont::Regular,
         });
@@ -1974,7 +2679,7 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look) -> MonL
             let active = row.idx == look.monitor_idx;
             elems.push(MonElem::Button {
                 r: rect(pad, y, w - pad, y + rh),
-                radius: px(5),
+                radius: px(8),
                 text: String::new(),
                 action: MonAction::SelectMonitor(row.idx),
                 style: BtnStyle::Row,
@@ -1991,18 +2696,18 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look) -> MonL
             elems.push(MonElem::Text {
                 r: rect(name_l, y, name_l + name_w + 2, y + rh),
                 text: row.name,
-                color: theme::TEXT,
+                color: pal.text,
                 center: false,
                 font: MonFont::Regular,
             });
             if let Some((tag_txt, tag_bg, tag_fg)) = row.tag {
-                let tw = c.text_width(tag_txt, f_xs) + px(12);
+                let tw = c.text_width(tag_txt, f_xs) + px(14);
                 let th = px(18);
                 let tl = name_l + name_w + px(6);
                 let tt = y + (rh - th) / 2;
                 elems.push(MonElem::Fill {
                     r: rect(tl, tt, tl + tw, tt + th),
-                    radius: px(4),
+                    radius: th / 2,
                     fill: Some(tag_bg),
                     outline: None,
                 });
@@ -2022,7 +2727,7 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look) -> MonL
                 let id = look.monitor_list[row.idx].id.clone();
                 elems.push(MonElem::Button {
                     r: rect(cl, ct, cl + close_w, ct + ch),
-                    radius: px(6),
+                    radius: ch / 2,
                     text: close_txt.into(),
                     action: MonAction::CloseVirtual(id),
                     style: BtnStyle::Danger,
@@ -2038,7 +2743,7 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look) -> MonL
             elems.push(MonElem::Text {
                 r: rect(right_edge - spec_w - 2, y, right_edge, y + rh),
                 text: row.spec,
-                color: theme::DIM,
+                color: pal.text2,
                 center: false,
                 font: MonFont::Small,
             });
@@ -2055,10 +2760,10 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look) -> MonL
     let full = virt_count >= MAX_VIRTUAL_DISPLAYS;
     let can_add = look.input && !full;
     let add_txt = tr("新建虚拟屏", "New virtual display");
-    let add_col = if can_add { VD_LINK } else { VD_FAINT };
+    let add_col = if can_add { pal.link } else { pal.text3 };
     elems.push(MonElem::Button {
         r: rect(pad, y, w - pad, y + add_h),
-        radius: px(5),
+        radius: px(8),
         text: String::new(),
         action: MonAction::OpenCreate,
         style: BtnStyle::Row,
@@ -2093,42 +2798,211 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look) -> MonL
         elems.push(MonElem::Text {
             r: rect(w - pad - px(8) - tw - 2, y, w - pad - px(8), y + add_h),
             text: aux.into(),
-            color: VD_FAINT,
+            color: pal.text3,
             center: false,
             font: MonFont::Tiny,
         });
     }
     y += add_h;
 
-    // Footer shortcut hint (.ft)
+    // Other displays' open windows: click an individual app to pull it onto the current display.
+    let other_wins: Vec<&WindowDesc> = if look.input && look.monitor_list.len() > 1 {
+        look.windows
+            .iter()
+            .filter(|win| {
+                let m = win.monitor as usize;
+                m != look.monitor_idx && m < look.monitor_list.len() && !win.title.is_empty()
+            })
+            .take(6)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if !other_wins.is_empty() {
+        y += px(4);
+        elems.push(MonElem::Line { l: pad + px(6), r: w - pad - px(6), y });
+        y += px(5);
+        let wh_h = px(24);
+        elems.push(MonElem::Text {
+            r: rect(pad + px(8), y, w - pad - px(8), y + wh_h),
+            text: tr("其他屏的窗口（点选拉到此屏）", "Other displays (click to pull here)").into(),
+            color: pal.text3,
+            center: false,
+            font: MonFont::Small,
+        });
+        y += wh_h;
+
+        let icon_cx = pad + px(10) + px(6);
+        let text_l = pad + px(10) + px(13) + px(10);
+        for win in other_wins {
+            let rh = px(32);
+            elems.push(MonElem::Button {
+                r: rect(pad, y, w - pad, y + rh),
+                radius: px(8),
+                text: String::new(),
+                action: MonAction::PullWindow(win.hwnd),
+                style: BtnStyle::Row,
+                active: false,
+                disabled: false,
+                font: MonFont::Regular,
+            });
+            elems.push(MonElem::ActionIcon {
+                cx: icon_cx,
+                cy: y + rh / 2,
+                kind: ActionIconKind::PullWindow,
+                color: pal.link,
+            });
+
+            let src_name = row_names.get(win.monitor as usize).map(String::as_str).unwrap_or("");
+            let pill_w = if src_name.is_empty() { 0 } else { c.text_width(src_name, f_xs) + px(14) };
+            let text_r = if pill_w > 0 {
+                let th = px(18);
+                let pl = w - pad - px(8) - pill_w;
+                let pt = y + (rh - th) / 2;
+                elems.push(MonElem::Fill {
+                    r: rect(pl, pt, pl + pill_w, pt + th),
+                    radius: th / 2,
+                    fill: Some(pal.tag_host_bg),
+                    outline: None,
+                });
+                elems.push(MonElem::Text {
+                    r: rect(pl, pt, pl + pill_w, pt + th),
+                    text: src_name.into(),
+                    color: pal.text2,
+                    center: true,
+                    font: MonFont::Tiny,
+                });
+                pl - px(10)
+            } else {
+                w - pad - px(8)
+            };
+
+            let app = if win.app_name.is_empty() { win.title.as_str() } else { win.app_name.as_str() };
+            let app_w = c.text_width(app, f);
+            let show_sub = !win.title.is_empty() && win.title != app;
+            let app_r = if show_sub { (text_l + app_w + 2).min(text_r) } else { text_r };
+            elems.push(MonElem::Text {
+                r: rect(text_l, y, app_r, y + rh),
+                text: app.into(),
+                color: pal.text,
+                center: false,
+                font: MonFont::Regular,
+            });
+            if show_sub && app_r + px(24) < text_r {
+                elems.push(MonElem::Text {
+                    r: rect(app_r + px(6), y, text_r, y + rh),
+                    text: win.title.clone(),
+                    color: pal.text2,
+                    center: false,
+                    font: MonFont::Small,
+                });
+            }
+            y += rh;
+        }
+    }
+
+    // Footer shortcut hint
+    y += px(4);
     let ft_txt = tr("Ctrl+Alt+Shift+→ 切到下一块", "Ctrl+Alt+Shift+→ Next display");
     elems.push(MonElem::Text {
-        r: rect(pad + px(10), y + px(2), w - pad - px(10), y + px(20)),
+        r: rect(pad + px(10), y, w - pad - px(10), y + px(18)),
         text: ft_txt.into(),
-        color: VD_FAINT,
+        color: pal.text3,
         center: false,
         font: MonFont::Tiny,
     });
-    y += px(22);
+    y += px(20);
 
-    MonLayout { size: (w, y + pad), radius: px(8), elems }
+    MonLayout { size: (w, y + pad), radius: px(12), elems }
 }
 
-fn no_display_card_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look) -> MonLayout {
-    let mut c = Canvas::offscreen(1, 1, rgb(theme::RAISED));
+fn more_menu_layout(px: &dyn Fn(i32) -> i32, look: &Look, pal: &Pal) -> MonLayout {
+    let mut c = Canvas::offscreen(1, 1, rgb(pal.pop_bg));
+    let f = c.font(px(13), false);
+    let f_xs = c.font(px(11), false);
+    let pad = px(6);
+    let mut items: Vec<(ActionIconKind, &str, Option<&str>, MonAction)> = Vec::new();
+    if look.input {
+        items.push((
+            ActionIconKind::SendSas,
+            tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del"),
+            Some("Ctrl+Alt+End"),
+            MonAction::MoreSendSas,
+        ));
+    }
+    items.push((
+        ActionIconKind::Terminal,
+        tr("打开远程终端", "Open remote terminal"),
+        Some("PowerShell"),
+        MonAction::MoreTerminal,
+    ));
+
+    let mut need_w = px(236);
+    for (_, title, hint, _) in &items {
+        let hint_w = hint.map_or(0, |h| px(16) + c.text_width(h, f_xs));
+        need_w = need_w.max(pad * 2 + px(36) + c.text_width(title, f) + hint_w + px(14));
+    }
+    let w = need_w.min(px(340));
+    let mut elems = Vec::new();
+    let mut y = pad;
+    let rh = px(34);
+    for (icon_kind, title, hint, action) in items {
+        elems.push(MonElem::Button {
+            r: rect(pad, y, w - pad, y + rh),
+            radius: px(8),
+            text: String::new(),
+            action,
+            style: BtnStyle::Row,
+            active: false,
+            disabled: false,
+            font: MonFont::Regular,
+        });
+        elems.push(MonElem::ActionIcon {
+            cx: pad + px(16),
+            cy: y + rh / 2,
+            kind: icon_kind,
+            color: pal.text2,
+        });
+        let right_r = if let Some(h) = hint {
+            let hw = c.text_width(h, f_xs);
+            elems.push(MonElem::Text {
+                r: rect(w - pad - px(10) - hw - 2, y, w - pad - px(10), y + rh),
+                text: h.into(),
+                color: pal.text3,
+                center: false,
+                font: MonFont::Tiny,
+            });
+            w - pad - px(10) - hw - px(12)
+        } else {
+            w - pad - px(10)
+        };
+        elems.push(MonElem::Text {
+            r: rect(pad + px(34), y, right_r, y + rh),
+            text: title.into(),
+            color: pal.text,
+            center: false,
+            font: MonFont::Regular,
+        });
+        y += rh;
+    }
+    MonLayout { size: (w, y + pad), radius: px(12), elems }
+}
+
+fn no_display_card_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &Pal) -> MonLayout {
+    let mut c = Canvas::offscreen(1, 1, rgb(pal.pop_bg));
+    let f = c.font(px(13), false);
     let f_sm = c.font(px(12), false);
     let f_xs = c.font(px(11), false);
-    let f_bold = c.font(px(14), true);
 
     if look.vdriver_status == VDRIVER_INSTALLED && look.input && st.no_disp_create_open {
-        let w = px(430);
-        let pad_x = px(14);
+        let w = px(440);
+        let pad_x = px(16);
         let mut elems = Vec::new();
-        let mut y = px(16);
+        let mut y = px(18);
         elems.push(MonElem::Text {
             r: rect(pad_x + px(6), y, w - pad_x - px(6), y + px(22)),
             text: tr("对方没有显示器，新建一块虚拟屏", "Remote PC has no display — create one").into(),
-            color: theme::TEXT,
+            color: pal.text,
             center: false,
             font: MonFont::Bold,
         });
@@ -2137,7 +3011,7 @@ fn no_display_card_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look) -> M
             elems.push(MonElem::Text {
                 r: rect(pad_x + px(6), y, w - pad_x - px(6), y + px(18)),
                 text: err.clone(),
-                color: DANGER,
+                color: pal.red_fg,
                 center: false,
                 font: MonFont::Tiny,
             });
@@ -2149,18 +3023,19 @@ fn no_display_card_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look) -> M
             f_xs,
             px,
             st,
+            pal,
             w,
             pad_x,
             &mut y,
             MonAction::CancelNoDisplayCreate,
             &mut elems,
         );
-        return MonLayout { size: (w, y + px(12)), radius: px(10), elems };
+        return MonLayout { size: (w, y + px(14)), radius: px(14), elems };
     }
 
-    // Centered hint card (.vd-card.hint)
-    let w = px(340);
-    let pad = px(20);
+    // Centered hint card
+    let w = px(352);
+    let pad = px(22);
     let mut elems = Vec::new();
     let mut y = pad;
 
@@ -2199,7 +3074,7 @@ fn no_display_card_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look) -> M
     elems.push(MonElem::Text {
         r: rect(pad, y, w - pad, y + px(22)),
         text: title.into(),
-        color: theme::TEXT,
+        color: pal.text,
         center: true,
         font: MonFont::Bold,
     });
@@ -2207,7 +3082,7 @@ fn no_display_card_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look) -> M
     elems.push(MonElem::Text {
         r: rect(pad, y, w - pad, y + px(18)),
         text: sub.into(),
-        color: if look.vdriver_status == VDRIVER_FAILED { DANGER } else { theme::DIM },
+        color: if look.vdriver_status == VDRIVER_FAILED { pal.red_fg } else { pal.text2 },
         center: true,
         font: MonFont::Small,
     });
@@ -2217,7 +3092,7 @@ fn no_display_card_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look) -> M
         elems.push(MonElem::Text {
             r: rect(pad, y, w - pad, y + px(18)),
             text: err.clone(),
-            color: DANGER,
+            color: pal.red_fg,
             center: true,
             font: MonFont::Tiny,
         });
@@ -2228,12 +3103,14 @@ fn no_display_card_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look) -> M
         y += px(10);
         let bh = px(32);
         let is_add = matches!(action, MonAction::OpenNoDisplayCreate);
-        let plus_space = if is_add { px(18) } else { 0 };
-        let bw = (c.text_width(btxt, f_bold) + px(26) + plus_space).min(w - pad * 2);
+        let txt_w = c.text_width(btxt, f);
+        let plus_span = if is_add { px(14) } else { 0 };
+        let content_w = plus_span + txt_w;
+        let bw = (content_w + px(34)).min(w - pad * 2);
         let bl = (w - bw) / 2;
         elems.push(MonElem::Button {
             r: rect(bl, y, bl + bw, y + bh),
-            radius: px(6),
+            radius: bh / 2,
             text: if is_add { String::new() } else { btxt.into() },
             action,
             style: BtnStyle::Primary,
@@ -2242,14 +3119,15 @@ fn no_display_card_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look) -> M
             font: MonFont::Regular,
         });
         if is_add {
+            let start_x = bl + (bw - content_w) / 2;
             elems.push(MonElem::PlusIcon {
-                cx: bl + px(16),
+                cx: start_x + px(4),
                 cy: y + bh / 2,
                 half: px(4),
                 color: 0xffffff,
             });
             elems.push(MonElem::Text {
-                r: rect(bl + px(24), y, bl + bw - px(8), y + bh),
+                r: rect(start_x + plus_span, y, bl + bw - px(8), y + bh),
                 text: btxt.into(),
                 color: 0xffffff,
                 center: false,
@@ -2259,9 +3137,10 @@ fn no_display_card_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look) -> M
         y += bh;
     }
 
-    MonLayout { size: (w, y + pad), radius: px(10), elems }
+    MonLayout { size: (w, y + pad), radius: px(14), elems }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_mon_layout(
     c: &mut Canvas,
     m: &MonLayout,
@@ -2270,9 +3149,10 @@ fn paint_mon_layout(
     f: HFONT,
     f_sm: HFONT,
     st: &State,
+    pal: &Pal,
     hits_out: &mut Vec<(MonAction, RECT)>,
 ) {
-    let f_bold = c.font(px(14), true);
+    let f_bold = c.font_weight(px(14), 600);
     let f_xs = c.font(px(11), false);
     let pick_font = |mf: MonFont| match mf {
         MonFont::Regular => f,
@@ -2281,18 +3161,41 @@ fn paint_mon_layout(
         MonFont::Tiny => f_xs,
     };
     let (dx, dy) = (at.x, at.y);
-    let r = rect(dx, dy, dx + m.size.0, dy + m.size.1);
-    c.round(&r, m.radius, Some(rgb(theme::RAISED)), Some((rgb(VD_BORDER), 1)));
+    let glass = c.is_glass();
+    if !glass {
+        let r = rect(dx, dy, dx + m.size.0, dy + m.size.1);
+        c.round(&r, m.radius, Some(rgb(pal.pop_bg)), None);
+    }
     for elem in &m.elems {
         match elem {
             MonElem::Fill { r: er, radius, fill, outline } => {
-                c.round(&moved(er, dx, dy), *radius, fill.map(rgb), outline.map(|(col, w)| (rgb(col), w)));
+                if glass {
+                    let fa = if *fill == Some(pal.tag_host_bg) {
+                        if theme::light() { (0x000000, 0.065) } else { (0xffffff, 0.10) }
+                    } else if *fill == Some(pal.tag_temp_bg) {
+                        if theme::light() { (0x6d47d9, 0.12) } else { (0x9c82ff, 0.20) }
+                    } else if *fill == Some(pal.tag_auto_bg) {
+                        if theme::light() { (0x28b44c, 0.13) } else { (0x30d158, 0.18) }
+                    } else if *fill == Some(pal.red_tint) {
+                        if theme::light() { (0xe0352b, 0.13) } else { (0xff453a, 0.20) }
+                    } else {
+                        (fill.unwrap_or(0), 0.72)
+                    };
+                    c.round_alpha(
+                        &moved(er, dx, dy),
+                        *radius,
+                        fill.map(|_| (rgb(fa.0), fa.1)),
+                        outline.map(|(col, w)| (rgb(col), 0.55, w)),
+                    );
+                } else {
+                    c.round(&moved(er, dx, dy), *radius, fill.map(rgb), outline.map(|(col, w)| (rgb(col), w)));
+                }
             }
             MonElem::Radio { cx, cy, r: cr, active } => {
-                let ring = if *active { theme::ACCENT } else { VD_RADIO_OFF };
+                let ring = if *active { pal.radio_on } else { pal.radio_off };
                 c.circle(dx + cx, dy + cy, *cr, None, Some((rgb(ring), px(2).max(1))));
                 if *active {
-                    c.circle(dx + cx, dy + cy, px(2).max(2), Some(rgb(theme::ACCENT)), None);
+                    c.circle(dx + cx, dy + cy, px(2).max(2), Some(rgb(pal.radio_on)), None);
                 }
             }
             MonElem::PlusIcon { cx, cy, half, color } => {
@@ -2301,8 +3204,42 @@ fn paint_mon_layout(
                 c.lines(&[(x - h, y), (x + h, y)], sw, rgb(*color));
                 c.lines(&[(x, y - h), (x, y + h)], sw, rgb(*color));
             }
+            MonElem::ActionIcon { cx, cy, kind, color } => {
+                let s = px(16) as f32 / 16.0;
+                let (ox, oy) = ((dx + cx) as f32 - 7.0 * s, (dy + cy) as f32 - 7.0 * s);
+                let pt = |x: f32, y: f32| (ox + x * s, oy + y * s);
+                let sw = 1.4 * s;
+                let col = rgb(*color);
+                let ln = |pts: &[(f32, f32)]| c.lines(&pts.iter().map(|&(x, y)| pt(x, y)).collect::<Vec<_>>(), sw, col);
+                match kind {
+                    ActionIconKind::PullWindow => {
+                        // Compact window box with pull-in arrow.
+                        ln(&[(2.0, 2.5), (12.0, 2.5), (12.0, 11.5), (2.0, 11.5), (2.0, 2.5)]);
+                        ln(&[(2.0, 5.2), (12.0, 5.2)]);
+                        ln(&[(8.8, 7.2), (5.4, 9.6)]);
+                        ln(&[(5.4, 7.2), (5.4, 9.6), (7.8, 9.6)]);
+                    }
+                    ActionIconKind::SendSas => {
+                        // Keyboard glyph.
+                        ln(&[(1.5, 3.5), (12.5, 3.5), (12.5, 10.5), (1.5, 10.5), (1.5, 3.5)]);
+                        ln(&[(3.8, 7.0), (3.9, 7.0)]);
+                        ln(&[(6.0, 7.0), (6.1, 7.0)]);
+                        ln(&[(8.2, 7.0), (10.5, 7.0)]);
+                    }
+                    ActionIconKind::Terminal => {
+                        // Terminal >_ glyph.
+                        ln(&[(1.5, 2.5), (12.5, 2.5), (12.5, 11.5), (1.5, 11.5), (1.5, 2.5)]);
+                        ln(&[(3.8, 5.5), (6.0, 7.2), (3.8, 8.9)]);
+                        ln(&[(7.2, 9.2), (10.2, 9.2)]);
+                    }
+                }
+            }
             MonElem::Line { l, r: lr, y } => {
-                c.fill(&rect(dx + l, dy + y, dx + lr, dy + y + 1), rgb(VD_SEP));
+                if glass {
+                    c.fill_alpha(&rect(dx + l, dy + y, dx + lr, dy + y + 1), rgb(pal.glass_sep.0), pal.glass_sep.1);
+                } else {
+                    c.fill(&rect(dx + l, dy + y, dx + lr, dy + y + 1), rgb(pal.sep));
+                }
             }
             MonElem::Text { r: tr_, text, color, center, font } => {
                 c.text(&moved(tr_, dx, dy), text, pick_font(*font), rgb(*color), *center);
@@ -2312,47 +3249,108 @@ fn paint_mon_layout(
                 let idx = hits_out.len();
                 let hot = !*disabled && st.mon_hover == Some(idx);
                 let down = hot && st.mon_pressed == Some(idx);
-                let (fill, text_col): (Option<u32>, u32) = match style {
-                    BtnStyle::Row => (if hot { Some(VD_ROW_HOVER) } else { None }, theme::TEXT),
-                    BtnStyle::Chip => {
-                        let bg = match (*active, hot, down) {
-                            (true, _, true) => theme::ACCENT_PRESSED,
-                            (true, true, _) => theme::ACCENT_HOVER,
-                            (true, false, _) => theme::ACCENT,
-                            (false, true, _) => VD_CHIP_HOVER,
-                            (false, false, _) => VD_CHIP_BG,
-                        };
-                        (Some(bg), if *active { 0xffffff } else { theme::TEXT })
-                    }
-                    BtnStyle::Ghost => {
-                        let bg = if hot { Some(VD_GHOST_HOVER) } else { None };
-                        let tc = if hot { theme::TEXT } else { theme::DIM };
-                        (bg, tc)
-                    }
-                    BtnStyle::Primary => {
-                        if *disabled {
-                            (Some(mix(theme::RAISED, theme::ACCENT, 0.40)), mix(theme::RAISED, 0xffffff, 0.40))
-                        } else {
-                            let bg = match (hot, down) {
-                                (_, true) => theme::ACCENT_PRESSED,
-                                (true, false) => theme::ACCENT_HOVER,
-                                _ => theme::ACCENT,
+                let text_col = if glass {
+                    match style {
+                        BtnStyle::Row => {
+                            if hot {
+                                c.round_alpha(&dr, *radius, Some((rgb(pal.glass_hover.0), pal.glass_hover.1)), None);
+                            }
+                            pal.text
+                        }
+                        BtnStyle::Chip => {
+                            if *active {
+                                let bg = match (hot, down) {
+                                    (_, true) => pal.chip_on_down,
+                                    (true, false) => pal.chip_on_hover,
+                                    _ => pal.chip_on,
+                                };
+                                c.round_alpha(&dr, *radius, Some((rgb(bg), 0.94)), None);
+                                pal.chip_on_fg
+                            } else {
+                                let (col, a) = if hot { pal.glass_chip_hover } else { pal.glass_chip_bg };
+                                c.round_alpha(&dr, *radius, Some((rgb(col), a)), None);
+                                pal.text
+                            }
+                        }
+                        BtnStyle::Ghost => {
+                            if hot {
+                                c.round_alpha(&dr, *radius, Some((rgb(pal.glass_hover.0), pal.glass_hover.1)), None);
+                            }
+                            if hot { pal.text } else { pal.text2 }
+                        }
+                        BtnStyle::Primary => {
+                            if *disabled {
+                                c.round_alpha(&dr, *radius, Some((rgb(pal.primary), 0.35)), None);
+                                pal.text2
+                            } else {
+                                let bg = match (hot, down) {
+                                    (_, true) => pal.primary_down,
+                                    (true, false) => pal.primary_hover,
+                                    _ => pal.primary,
+                                };
+                                c.round_alpha(&dr, *radius, Some((rgb(bg), 0.95)), None);
+                                0xffffff
+                            }
+                        }
+                        BtnStyle::Danger => {
+                            let (col, a) = match (hot, down) {
+                                (_, true) => pal.glass_disc_down,
+                                (true, false) => pal.glass_disc_hover,
+                                _ => pal.glass_disc_bg,
                             };
-                            (Some(bg), 0xffffff)
+                            c.round_alpha(&dr, *radius, Some((rgb(col), a)), None);
+                            if hot { 0xffffff } else { pal.red_fg }
                         }
                     }
-                    BtnStyle::Danger => {
-                        let bg = match (hot, down) {
-                            (_, true) => VD_DANGER_DOWN,
-                            (true, false) => VD_DANGER_HOVER,
-                            _ => VD_DANGER_BG,
+                } else {
+                    let (fill, tc): (Option<u32>, u32) = match style {
+                        BtnStyle::Row => (if hot { Some(pal.hover) } else { None }, pal.text),
+                        BtnStyle::Chip => {
+                            let bg = match (*active, hot, down) {
+                                (true, _, true) => pal.chip_on_down,
+                                (true, true, _) => pal.chip_on_hover,
+                                (true, false, _) => pal.chip_on,
+                                (false, true, _) => pal.chip_hover,
+                                (false, false, _) => pal.chip_bg,
+                            };
+                            (Some(bg), if *active { pal.chip_on_fg } else { pal.text })
+                        }
+                        BtnStyle::Ghost => {
+                            let bg = if hot { Some(pal.hover) } else { None };
+                            let tc = if hot { pal.text } else { pal.text2 };
+                            (bg, tc)
+                        }
+                        BtnStyle::Primary => {
+                            if *disabled {
+                                (Some(mix(pal.pop_bg, pal.primary, 0.40)), mix(pal.pop_bg, 0xffffff, 0.45))
+                            } else {
+                                let bg = match (hot, down) {
+                                    (_, true) => pal.primary_down,
+                                    (true, false) => pal.primary_hover,
+                                    _ => pal.primary,
+                                };
+                                (Some(bg), 0xffffff)
+                            }
+                        }
+                        BtnStyle::Danger => {
+                            let bg = match (hot, down) {
+                                (_, true) => pal.danger_down,
+                                (true, false) => pal.danger_hover,
+                                _ => pal.danger_bg,
+                            };
+                            (Some(bg), pal.red_fg)
+                        }
+                    };
+                    if fill.is_some() {
+                        let outline = if matches!(style, BtnStyle::Chip) && !*active {
+                            Some((rgb(pal.chip_edge), 1))
+                        } else {
+                            None
                         };
-                        (Some(bg), DANGER)
+                        c.round(&dr, *radius, fill.map(rgb), outline);
                     }
+                    tc
                 };
-                if fill.is_some() {
-                    c.round(&dr, *radius, fill.map(rgb), None);
-                }
                 if !text.is_empty() {
                     c.text(&dr, text, pick_font(*font), rgb(text_col), true);
                 }
@@ -2363,19 +3361,28 @@ fn paint_mon_layout(
             MonElem::Input { r: ir, text, field } => {
                 let dr = moved(ir, dx, dy);
                 let focused = st.mon_field == Some(*field);
-                let bg = if focused { VD_INPUT_FOCUS_BG } else { VD_INPUT_BG };
-                let outline = if focused { (theme::ACCENT, 1) } else { (VD_INPUT_EDGE, 1) };
-                if focused {
-                    c.round(
-                        &rect(dr.left - 2, dr.top - 2, dr.right + 2, dr.bottom + 2),
-                        px(8),
-                        None,
-                        Some((rgb(mix(theme::RAISED, theme::ACCENT, 0.25)), 2)),
-                    );
+                if glass {
+                    let (bg, bga) = if focused { pal.glass_input_focus } else { pal.glass_input_bg };
+                    let rim = if focused { (rgb(pal.primary), 0.90, 1) } else { (rgb(pal.glass_input_edge.0), pal.glass_input_edge.1, 1) };
+                    if focused {
+                        c.round_alpha(&rect(dr.left - 2, dr.top - 2, dr.right + 2, dr.bottom + 2), px(10), None, Some((rgb(pal.primary), 0.25, 2)));
+                    }
+                    c.round_alpha(&dr, px(8), Some((rgb(bg), bga)), Some(rim));
+                } else {
+                    let bg = if focused { pal.input_focus } else { pal.input_bg };
+                    let outline = if focused { (pal.primary, 1) } else { (pal.input_edge, 1) };
+                    if focused {
+                        c.round(
+                            &rect(dr.left - 2, dr.top - 2, dr.right + 2, dr.bottom + 2),
+                            px(10),
+                            None,
+                            Some((rgb(mix(pal.pop_bg, pal.primary, 0.25)), 2)),
+                        );
+                    }
+                    c.round(&dr, px(8), Some(rgb(bg)), Some((rgb(outline.0), outline.1)));
                 }
-                c.round(&dr, px(6), Some(rgb(bg)), Some((rgb(outline.0), outline.1)));
                 let shown = if focused { format!("{text}|") } else { text.clone() };
-                c.text(&dr, &shown, f_sm, rgb(theme::TEXT), true);
+                c.text(&dr, &shown, f_sm, rgb(pal.text), true);
                 hits_out.push((MonAction::FocusField(*field), dr));
             }
         }
@@ -2401,6 +3408,7 @@ fn submit_mon_create(st: &mut State) {
     st.monitor_menu = false;
     st.mon_view = MonView::List;
     st.no_disp_create_open = false;
+    window::request_remote_windows(false);
     if let Some(dev) = quality::current_device_id() {
         quality::save_vdisp_pref(&dev, |p| {
             p.auto_mode = follow_controller;
@@ -2431,10 +3439,19 @@ fn run_mon_action(st: &mut State, action: MonAction) {
             st.monitor_menu = false;
             st.mon_view = MonView::List;
             st.mon_field = None;
+            window::request_remote_windows(false);
         }
         MonAction::CloseVirtual(id) => {
             window::clear_vdisplay_error();
             window::send_ctrl(Msg::VirtualDisplayClose { id });
+        }
+        MonAction::PullWindow(hwnd) => {
+            let (cur, _) = window::monitors_list();
+            window::move_window_to_monitor(hwnd, cur);
+            st.monitor_menu = false;
+            st.mon_view = MonView::List;
+            st.mon_field = None;
+            window::request_remote_windows(false);
         }
         MonAction::OpenCreate => {
             st.mon_view = MonView::Create;
@@ -2473,6 +3490,26 @@ fn run_mon_action(st: &mut State, action: MonAction) {
         }
         MonAction::DismissErr => {
             window::clear_vdisplay_error();
+            window::clear_privacy_error();
+        }
+        MonAction::TogglePrivacy => {
+            if !window::privacy_allowed() {
+                return;
+            }
+            if !window::privacy_screen() && window::vdriver_status().0 != VDRIVER_INSTALLED {
+                st.mon_view = MonView::Create;
+                st.mon_hover = None;
+                st.mon_pressed = None;
+            } else {
+                window::clear_vdisplay_error();
+                window::request_privacy_screen(!window::privacy_screen());
+            }
+        }
+        MonAction::ToggleAutoPrivacy => {
+            if !window::privacy_allowed() {
+                return;
+            }
+            quality::toggle_auto_privacy();
         }
         MonAction::OpenNoDisplayCreate => {
             st.no_disp_create_open = true;
@@ -2486,27 +3523,22 @@ fn run_mon_action(st: &mut State, action: MonAction) {
             st.mon_hover = None;
             st.mon_pressed = None;
         }
+        MonAction::MoreSendSas => {
+            st.more_menu = false;
+            window::send_sas();
+        }
+        MonAction::MoreTerminal => {
+            st.more_menu = false;
+            crate::term::open_for_session();
+        }
     }
 }
 
-fn paint_tip(c: &Canvas, r: &RECT, px: &dyn Fn(i32) -> i32, f: HFONT, text: &str) {
-    c.round(r, px(6), Some(rgb(theme::RAISED)), Some((rgb(EDGE), 1)));
-    c.text(r, text, f, gdi::TEXT, true);
-}
-
-fn shape(r: &RECT, radius: i32) -> ([f32; 4], f32) {
-    ([r.left, r.top, r.right, r.bottom].map(|v| v as f32), radius as f32)
-}
-
-fn present(c: &Canvas, hwnd: HWND, at: POINT, shapes: &[([f32; 4], f32)]) {
-    c.present_layered(hwnd, at.x, at.y, |x, y| {
-        let mut a = 0.0f32;
-        for (s, rr) in shapes {
-            let v = coverage(*s, *rr, x, y);
-            a = a + v * (1.0 - a);
-        }
-        a
-    });
+fn paint_tip(c: &Canvas, r: &RECT, px: &dyn Fn(i32) -> i32, f: HFONT, text: &str, pal: &Pal) {
+    if !c.is_glass() {
+        c.round(r, px(8), Some(rgb(pal.pop_bg)), None);
+    }
+    c.text(r, text, f, rgb(pal.text), true);
 }
 
 fn owner_geom(owner: HWND) -> (i32, i32, i32, i32) {
@@ -2515,61 +3547,106 @@ fn owner_geom(owner: HWND) -> (i32, i32, i32, i32) {
     (origin.x, origin.y, client_w, dpi)
 }
 
-fn draw(hwnd: HWND, st: &mut State) {
-    sync_mon_pref(st);
-    let look = look();
-    if st.stats && look.rows.is_empty() {
-        st.stats = false;
+struct SyncPlan {
+    pop_hwnd: HWND,
+    tip_hwnd: HWND,
+    tab_hwnd: HWND,
+    theme_changed: bool,
+    tip_changed: bool,
+    start_anim: bool,
+    bar: Option<RECT>,
+    pop: Option<RECT>,
+    tip: Option<RECT>,
+    tab: Option<(POINT, i32, i32, f32)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WindowOp {
+    /// Set final bounds while still hidden before showing.
+    pre_bounds: bool,
+    /// Show the hidden window and bring it to the top of owned popups once.
+    show_top: bool,
+    /// Move/resize an already-visible window without touching Z-order.
+    reposition: Option<SET_WINDOW_POS_FLAGS>,
+    /// Repaint the window synchronously.
+    paint: bool,
+}
+
+fn plan_window_op(was_visible: bool, cur: Option<RECT>, target: RECT, repaint: bool) -> WindowOp {
+    let (w, h) = ((target.right - target.left).max(1), (target.bottom - target.top).max(1));
+    let (moved, resized) = match cur {
+        Some(c) => (c.left != target.left || c.top != target.top, (c.right - c.left) != w || (c.bottom - c.top) != h),
+        None => (true, true),
+    };
+    if !was_visible {
+        return WindowOp {
+            pre_bounds: moved || resized,
+            show_top: true,
+            reposition: None,
+            paint: true,
+        };
     }
-    if look.full != st.full {
-        st.full = look.full;
-        st.collapsed_drawn = false;
-        st.hover = None;
-        st.pressed = None;
-        st.r_pressed = None;
-        if look.full {
-            let now = Instant::now();
-            st.started = now;
-            st.last_near = now;
-            st.open = true;
-            st.t = 1.0;
+    let reposition = if moved || resized {
+        let mut flags = SWP_NOACTIVATE | SWP_NOZORDER;
+        if !moved {
+            flags |= SWP_NOMOVE;
         }
-    }
-    if look.full {
-        let is_collapsed = st.t == 0.0
-            && !look.hold
-            && !look.released
-            && !look.no_display
-            && !st.menu
-            && !st.audio_menu
-            && !st.monitor_menu
-            && !st.stats
-            && st.hover.is_none();
-        let geom = owner_geom(st.owner);
-        if is_collapsed && st.collapsed_drawn && st.collapsed_geom == geom {
-            return;
+        if !resized {
+            flags |= SWP_NOSIZE;
         }
-        draw_bar(hwnd, st, &look);
-        if is_collapsed {
-            st.collapsed_drawn = true;
-            st.collapsed_geom = geom;
-        } else {
-            st.collapsed_drawn = false;
-        }
-        if (look.hold || look.released || look.no_display) && !st.open {
-            st.open = true;
-            start_animation(hwnd, st);
-        }
+        Some(flags)
     } else {
-        st.collapsed_drawn = false;
-        draw_popups(hwnd, st, &look);
+        None
+    };
+    WindowOp {
+        pre_bounds: false,
+        show_top: false,
+        reposition,
+        paint: repaint || resized,
     }
 }
 
 fn show(hwnd: HWND, on: bool) {
+    if hwnd.0.is_null() {
+        return;
+    }
     unsafe {
         if IsWindowVisible(hwnd).as_bool() != on {
             let _ = ShowWindow(hwnd, if on { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        }
+    }
+}
+
+fn place_and_paint(hwnd: HWND, r: RECT, repaint: bool) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    let (w, h) = ((r.right - r.left).max(1), (r.bottom - r.top).max(1));
+    unsafe {
+        let was_visible = IsWindowVisible(hwnd).as_bool();
+        let mut cur = RECT::default();
+        let cur = GetWindowRect(hwnd, &mut cur).is_ok().then_some(cur);
+        let op = plan_window_op(was_visible, cur, r, repaint);
+        if op.pre_bounds {
+            let _ = SetWindowPos(hwnd, None, r.left, r.top, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
+        }
+        if op.show_top {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+        }
+        if let Some(flags) = op.reposition {
+            let _ = SetWindowPos(hwnd, None, r.left, r.top, w, h, flags);
+        }
+        if op.paint {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            let _ = UpdateWindow(hwnd);
         }
     }
 }
@@ -2599,261 +3676,425 @@ fn clamp_rect(r: RECT, bounds: &RECT, pad: i32) -> RECT {
     rect(x, y, x + w, y + h)
 }
 
-/// In a window: the numbers under the badge, a tip under a title bar button.
-fn draw_popups(hwnd: HWND, st: &mut State, look: &Look) {
+fn plan_sync(st: &mut State) -> Option<SyncPlan> {
+    sync_mon_pref(st);
+    let look = look();
+    if st.stats && look.rows.is_empty() {
+        st.stats = false;
+    }
+    let cur_light = theme::light();
+    let cur_trans = theme::transparency_enabled();
+    let theme_changed = cur_light != st.last_light || cur_trans != st.last_trans;
+    if theme_changed {
+        st.last_light = cur_light;
+        st.last_trans = cur_trans;
+        st.collapsed_drawn = false;
+    }
+    if look.full != st.full {
+        st.full = look.full;
+        st.collapsed_drawn = false;
+        st.hover = None;
+        st.pressed = None;
+        st.r_pressed = None;
+        if look.full {
+            let now = Instant::now();
+            st.started = now;
+            st.last_near = now;
+            st.open = true;
+            st.t = 1.0;
+        }
+    }
+
     let px = gdi::scale(st.owner);
-    let tip_due = due_tip(st, look);
-    let m = measure(&px, &IN_CAPTION, look, tip_due.as_ref().map(|t| t.1.as_str()));
-    let (tip_w, key_w, value_w) = (m.tip_w, m.key_w, m.value_w);
-    let owner = st.owner;
-    let work = work_area(owner);
-    let screen = |r: &RECT| {
-        let mut p = POINT { x: r.left, y: r.top };
-        unsafe {
-            let _ = ClientToScreen(owner, &mut p);
+    let pal_pop = pal_popup(look.full);
+    let mut start_anim = false;
+
+    if look.full {
+        let is_collapsed = st.t == 0.0
+            && !look.hold
+            && !look.released
+            && !look.no_display
+            && !st.menu
+            && !st.audio_menu
+            && !st.monitor_menu
+            && !st.more_menu
+            && !st.stats
+            && st.hover.is_none();
+        let geom = owner_geom(st.owner);
+        if is_collapsed && st.collapsed_drawn && st.collapsed_geom == geom {
+            return None;
         }
-        rect(p.x, p.y, p.x + r.right - r.left, p.y + r.bottom - r.top)
-    };
-    let find = |k: Hot| st.caption.iter().find(|(h, _)| *h == k).map(|(_, r)| screen(r));
-    let panel = match find(Hot::Part(Part::Badge)) {
-        Some(b) if st.stats && !look.rows.is_empty() => {
-            let (w, h) = panel_size(&px, look, key_w, value_w);
-            let top = b.bottom + px(6);
-            Some(clamp_rect(rect(b.left - px(6), top, b.left - px(6) + w, top + h), &work, px(6)))
+        if (look.hold || look.released || look.no_display) && !st.open {
+            st.open = true;
+            st.last_frame = Instant::now();
+            start_anim = true;
         }
-        _ => None,
-    };
-    let menu = if st.menu {
-        find(Hot::Part(Part::Quality)).map(|b| (b, menu_layout(&px)))
-    } else if st.audio_menu {
-        find(Hot::Part(Part::Audio)).map(|b| (b, audio_menu_layout(&px)))
-    } else {
-        None
-    };
-    let menu = menu.map(|(b, m)| {
-        let (w, h) = m.size;
-        // Under the button, kept inside the session window where it can be, then clamped to monitor work area.
-        let (origin, client_w) = owner_top(owner);
-        let l = (b.left - px(6)).min(origin.x + client_w - w - px(6)).max(origin.x + px(6));
-        let r = clamp_rect(rect(l, b.bottom + px(6), l + w, b.bottom + px(6) + h), &work, px(6));
-        (r, m)
-    });
-    let mon_menu = if st.monitor_menu {
-        find(Hot::Part(Part::Monitor)).map(|b| {
-            let m = monitor_menu_layout(&px, st, look);
-            let (w, h) = m.size;
-            let (origin, client_w) = owner_top(owner);
-            let l = (b.left - px(6)).min(origin.x + client_w - w - px(6)).max(origin.x + px(6));
-            let r = clamp_rect(rect(l, b.bottom + px(6), l + w, b.bottom + px(6) + h), &work, px(6));
-            (r, m)
+
+        let tip_due = due_tip(st, &look);
+        let m = measure(&px, &IN_BAR, &look, tip_due.as_ref().map(|t| t.1.as_str()));
+        let h = px(BAR_H);
+        let fy = px(BAR_FLOAT_Y);
+        let lay = layout(&px, &IN_BAR, h, px(6), m.badge_w, m.end_w, m.note_w, &look);
+        let bar_w = lay.right + if lay.note.is_some() { px(12) } else { px(6) };
+
+        let (origin, client_w) = owner_top(st.owner);
+        let bar_l = origin.x + (client_w - bar_w) / 2;
+        let e = eased(st.t);
+        let off = ((1.0 - e) * (fy + h + px(14)) as f32).round() as i32;
+        let bar_t = origin.y + fy - off;
+        let bar_rect = rect(bar_l, bar_t, bar_l + bar_w, bar_t + h);
+        st.bar_screen = bar_rect;
+        st.parts = lay.parts;
+
+        let show_bar = e > 0.02;
+        let bar = show_bar.then_some(bar_rect);
+
+        let (pop_size, has_pop) = popup_size(&px, st, &look, m.key_w, m.value_w, pal_pop);
+        let pop = if has_pop && show_bar {
+            let (pw, ph) = pop_size;
+            let pl = origin.x + (client_w - pw) / 2;
+            let pt = bar_rect.bottom + px(8);
+            let work = work_area(st.owner);
+            let pr = clamp_rect(rect(pl, pt, pl + pw, pt + ph), &work, px(6));
+            Some(pr)
+        } else {
+            None
+        };
+        st.panel_screen = pop;
+        if pop.is_none() {
+            st.chips.clear();
+            st.sliders.clear();
+            st.mon_hits.clear();
+        }
+
+        let mut tip_changed = false;
+        let tip = if show_bar
+            && let Some((p, text)) = tip_due
+            && let Some((_, br)) = st.parts.iter().find(|(q, _)| *q == p)
+        {
+            let tw = m.tip_w + px(18);
+            let tl = bar_rect.left + (br.left + br.right) / 2 - tw / 2;
+            let tt = bar_rect.bottom + px(8);
+            let work = work_area(st.owner);
+            tip_changed = st.tip_text != text;
+            st.tip_text = text;
+            st.tip_shown = true;
+            Some(clamp_rect(rect(tl, tt, tl + tw, tt + px(26)), &work, px(6)))
+        } else {
+            st.tip_shown = false;
+            st.tip_text.clear();
+            None
+        };
+
+        let tab_a = (1.0 - e * 1.4).clamp(0.0, 1.0);
+        let tab = (tab_a > 0.01).then(|| {
+            let th = px(BAR_TAB_H).max(3);
+            let tw = px(BAR_TAB_W);
+            let pad = px(4);
+            let (w, h) = (tw + pad * 2, th + pad * 2);
+            (POINT { x: origin.x + (client_w - w) / 2, y: origin.y + px(BAR_TAB_Y) - pad }, w, h, tab_a)
+        });
+
+        if is_collapsed {
+            st.collapsed_drawn = true;
+            st.collapsed_geom = geom;
+        } else {
+            st.collapsed_drawn = false;
+        }
+
+        Some(SyncPlan {
+            pop_hwnd: st.pop_hwnd,
+            tip_hwnd: st.tip_hwnd,
+            tab_hwnd: st.tab_hwnd,
+            theme_changed,
+            tip_changed,
+            start_anim,
+            bar,
+            pop,
+            tip,
+            tab,
         })
     } else {
-        None
-    };
-    let no_disp_card = if look.no_display {
-        let mut p = POINT::default();
-        let mut cr = RECT::default();
-        unsafe {
-            let _ = ClientToScreen(owner, &mut p);
-            let _ = GetClientRect(owner, &mut cr);
+        st.collapsed_drawn = false;
+        st.parts.clear();
+        st.bar_screen = RECT::default();
+
+        let tip_due = due_tip(st, &look);
+        let m = measure(&px, &IN_CAPTION, &look, tip_due.as_ref().map(|t| t.1.as_str()));
+        let owner = st.owner;
+        let work = work_area(owner);
+        let screen = |r: &RECT| {
+            let mut p = POINT { x: r.left, y: r.top };
+            unsafe {
+                let _ = ClientToScreen(owner, &mut p);
+            }
+            rect(p.x, p.y, p.x + r.right - r.left, p.y + r.bottom - r.top)
+        };
+        let find = |k: Hot| st.caption.iter().find(|(h, _)| *h == k).map(|(_, r)| screen(r));
+        let (origin, client_w) = owner_top(owner);
+
+        let pop = if st.stats && !look.rows.is_empty() {
+            find(Hot::Part(Part::Badge)).map(|b| {
+                let (w, h) = panel_size(&px, &look, m.key_w, m.value_w);
+                let top = b.bottom + px(8);
+                clamp_rect(rect(b.left - px(6), top, b.left - px(6) + w, top + h), &work, px(6))
+            })
+        } else if st.menu {
+            find(Hot::Part(Part::Quality)).map(|b| {
+                let (w, h) = menu_layout(&px).size;
+                let l = (b.left - px(6)).min(origin.x + client_w - w - px(6)).max(origin.x + px(6));
+                clamp_rect(rect(l, b.bottom + px(8), l + w, b.bottom + px(8) + h), &work, px(6))
+            })
+        } else if st.audio_menu {
+            find(Hot::Part(Part::Audio)).map(|b| {
+                let (w, h) = audio_menu_layout(&px).size;
+                let l = (b.left - px(6)).min(origin.x + client_w - w - px(6)).max(origin.x + px(6));
+                clamp_rect(rect(l, b.bottom + px(8), l + w, b.bottom + px(8) + h), &work, px(6))
+            })
+        } else if st.monitor_menu {
+            find(Hot::Part(Part::Monitor)).map(|b| {
+                let (w, h) = monitor_menu_layout(&px, st, &look, pal_pop).size;
+                let l = (b.left - px(6)).min(origin.x + client_w - w - px(6)).max(origin.x + px(6));
+                clamp_rect(rect(l, b.bottom + px(8), l + w, b.bottom + px(8) + h), &work, px(6))
+            })
+        } else if st.more_menu {
+            find(Hot::Part(Part::More)).map(|b| {
+                let (w, h) = more_menu_layout(&px, &look, pal_pop).size;
+                let l = ((b.left + b.right) / 2 - w / 2).min(origin.x + client_w - w - px(6)).max(origin.x + px(6));
+                clamp_rect(rect(l, b.bottom + px(8), l + w, b.bottom + px(8) + h), &work, px(6))
+            })
+        } else if look.no_display {
+            let mut p = POINT::default();
+            let mut cr = RECT::default();
+            unsafe {
+                let _ = ClientToScreen(owner, &mut p);
+                let _ = GetClientRect(owner, &mut cr);
+            }
+            let (cw, ch) = no_display_card_layout(&px, st, &look, pal_pop).size;
+            let cap_h = px(CAPTION);
+            let cx = p.x + ((cr.right - cw) / 2).max(0);
+            let cy = p.y + cap_h + (((cr.bottom - cap_h) - ch) / 2).max(px(24));
+            Some(clamp_rect(rect(cx, cy, cx + cw, cy + ch), &work, px(6)))
+        } else {
+            None
+        };
+        st.panel_screen = pop;
+        if pop.is_none() {
+            st.chips.clear();
+            st.sliders.clear();
+            st.mon_hits.clear();
         }
-        let card = no_display_card_layout(&px, st, look);
-        let (cw, ch) = card.size;
-        let cap_h = px(CAPTION);
-        let cx = p.x + ((cr.right - cw) / 2).max(0);
-        let cy = p.y + cap_h + (((cr.bottom - cap_h) - ch) / 2).max(px(24));
-        let r = clamp_rect(rect(cx, cy, cx + cw, cy + ch), &work, px(6));
-        Some((r, card))
-    } else {
-        None
-    };
-    let tip = tip_due.and_then(|(p, text)| {
-        let r = find(Hot::Part(p))?;
-        let w = tip_w + px(16);
-        let l = (r.left + r.right) / 2 - w / 2;
-        let tr = clamp_rect(rect(l, r.bottom + px(6), l + w, r.bottom + px(6) + px(24)), &work, px(6));
-        Some((tr, text))
-    });
-    st.tip_shown = tip.is_some();
-    st.parts.clear();
-    st.panel = None;
-    st.chips.clear();
-    st.sliders.clear();
-    st.mon_hits.clear();
-    let boxes: Vec<RECT> = panel
-        .iter()
-        .copied()
-        .chain(menu.iter().map(|m| m.0))
-        .chain(mon_menu.iter().map(|m| m.0))
-        .chain(no_disp_card.iter().map(|m| m.0))
-        .chain(tip.iter().map(|t| t.0))
-        .collect();
-    if boxes.is_empty() {
-        show(hwnd, false);
-        return;
+
+        let mut tip_changed = false;
+        let tip = if let Some((p, text)) = tip_due
+            && let Some(r) = find(Hot::Part(p))
+        {
+            let tw = m.tip_w + px(18);
+            let tl = (r.left + r.right) / 2 - tw / 2;
+            tip_changed = st.tip_text != text;
+            st.tip_text = text;
+            st.tip_shown = true;
+            Some(clamp_rect(rect(tl, r.bottom + px(8), tl + tw, r.bottom + px(8) + px(26)), &work, px(6)))
+        } else {
+            st.tip_shown = false;
+            st.tip_text.clear();
+            None
+        };
+
+        Some(SyncPlan {
+            pop_hwnd: st.pop_hwnd,
+            tip_hwnd: st.tip_hwnd,
+            tab_hwnd: st.tab_hwnd,
+            theme_changed,
+            tip_changed,
+            start_anim: false,
+            bar: None,
+            pop,
+            tip,
+            tab: None,
+        })
     }
-    let area = boxes.iter().skip(1).fold(boxes[0], |a, b| rect(a.left.min(b.left), a.top.min(b.top), a.right.max(b.right), a.bottom.max(b.bottom)));
-    let at = POINT { x: area.left - 1, y: area.top - 1 };
-    let mut c = Canvas::offscreen(area.right - area.left + 2, area.bottom - area.top + 2, rgb(FILL));
-    let f = c.font(px(13), false);
-    let f_sm = c.font(px(12), false);
-    let mut shapes = Vec::new();
-    if let Some(p) = panel {
-        let r = moved(&p, -at.x, -at.y);
-        paint_panel(&c, &r, &px, f, look, value_w);
-        shapes.push(shape(&r, px(10)));
-    }
-    if let Some((r, m)) = &menu {
-        let r = moved(r, -at.x, -at.y);
-        let (chips, sliders) = paint_menu(&c, m, POINT { x: r.left, y: r.top }, &px, f, st);
-        st.chips = chips;
-        st.sliders = sliders;
-        shapes.push(shape(&r, px(10)));
-    }
-    if let Some((r, m)) = &no_disp_card {
-        let r = moved(r, -at.x, -at.y);
-        let mut hits = std::mem::take(&mut st.mon_hits);
-        paint_mon_layout(&mut c, m, POINT { x: r.left, y: r.top }, &px, f, f_sm, st, &mut hits);
-        st.mon_hits = hits;
-        shapes.push(shape(&r, m.radius));
-    }
-    if let Some((r, m)) = &mon_menu {
-        let r = moved(r, -at.x, -at.y);
-        let mut hits = std::mem::take(&mut st.mon_hits);
-        paint_mon_layout(&mut c, m, POINT { x: r.left, y: r.top }, &px, f, f_sm, st, &mut hits);
-        st.mon_hits = hits;
-        shapes.push(shape(&r, m.radius));
-    }
-    if let Some((t, text)) = &tip {
-        let r = moved(t, -at.x, -at.y);
-        paint_tip(&c, &r, &px, f, text);
-        shapes.push(shape(&r, px(6)));
-    }
-    present(&c, hwnd, at, &shapes);
-    st.origin = at;
-    show(hwnd, true);
 }
 
-/// Full screen: the bar at the top edge, with the numbers or a tip under it.
-fn draw_bar(hwnd: HWND, st: &mut State, look: &Look) {
-    let px = gdi::scale(st.owner);
-    let pf = |v: f32| v * px(96) as f32 / 96.0;
-    let tip_due = due_tip(st, look);
-    let m = measure(&px, &IN_BAR, look, tip_due.as_ref().map(|t| t.1.as_str()));
-    let (badge_w, end_w, note_w, tip_w, key_w, value_w) = (m.badge_w, m.end_w, m.note_w, m.tip_w, m.key_w, m.value_w);
-    st.tip_shown = tip_due.is_some();
-
-    let h = px(BAR_H);
-    let mut lay = layout(&px, &IN_BAR, h, px(6), badge_w, end_w, note_w, look);
-    let bar_w = lay.right + if lay.note.is_some() { px(12) } else { px(6) };
-    let menu = if st.menu {
-        Some(menu_layout(&px))
+fn popup_size(
+    px: &dyn Fn(i32) -> i32,
+    st: &State,
+    look: &Look,
+    key_w: i32,
+    value_w: i32,
+    pal: &Pal,
+) -> ((i32, i32), bool) {
+    if st.menu {
+        (menu_layout(px).size, true)
     } else if st.audio_menu {
-        Some(audio_menu_layout(&px))
+        (audio_menu_layout(px).size, true)
+    } else if st.monitor_menu {
+        (monitor_menu_layout(px, st, look, pal).size, true)
+    } else if st.more_menu {
+        (more_menu_layout(px, look, pal).size, true)
+    } else if st.stats && !look.rows.is_empty() {
+        (panel_size(px, look, key_w, value_w), true)
+    } else if look.no_display {
+        (no_display_card_layout(px, st, look, pal).size, true)
     } else {
-        None
-    };
-    let mon_menu = if st.monitor_menu {
-        Some(monitor_menu_layout(&px, st, look))
-    } else {
-        None
-    };
-    let no_disp_card = if look.no_display && !st.monitor_menu {
-        Some(no_display_card_layout(&px, st, look))
-    } else {
-        None
-    };
-    let show_stats = st.stats && !look.rows.is_empty();
-    let (panel_w, panel_h) = if let Some(m) = &menu {
-        m.size
-    } else if let Some(m) = &mon_menu {
-        m.size
-    } else if let Some(m) = &no_disp_card {
-        m.size
-    } else if show_stats {
-        panel_size(&px, look, key_w, value_w)
-    } else {
-        (0, 0)
-    };
-    let has_panel = show_stats || st.menu || st.audio_menu || st.monitor_menu || no_disp_card.is_some();
-    let panel_h = if has_panel { panel_h } else { 0 };
-    let win_w = bar_w.max(panel_w).max(tip_w + px(40)) + 2;
-    let win_h = h + px(8) + panel_h.max(px(30)) + 2;
-    let left = (win_w - bar_w) / 2;
-    lay.shift(left);
-
-    let off = ((1.0 - eased(st.t)) * (h - px(HANDLE)) as f32).round() as i32;
-    let mut c = Canvas::offscreen(win_w, win_h, rgb(FILL));
-    let f = c.font(px(IN_BAR.font), false);
-    let f_sm = c.font(px(12), false);
-    let r = px(RADIUS);
-    let bar = rect(left, -off - r, left + bar_w, h - off);
-    c.round(&bar, r, Some(rgb(FILL)), Some((rgb(EDGE), 1)));
-    // A grip on the edge that is left when the bar is up.
-    let grip = 1.0 - eased(st.t);
-    if grip > 0.01 {
-        let gy = (h - off - px(2)) as f32;
-        let cx = (left + bar_w / 2) as f32;
-        c.lines(&[(cx - pf(14.0), gy), (cx + pf(14.0), gy)], pf(1.5), rgb(mix(FILL, theme::DIM, grip)));
+        ((0, 0), false)
     }
-    let paint = Paint {
-        px: &px,
-        pf: &pf,
-        font: f,
-        hover: st.hover.map(|h| h.0),
-        pressed: st.pressed,
-        stats: st.stats,
-        menu: st.menu,
-        audio_menu: st.audio_menu,
-        monitor_menu: st.monitor_menu,
-        live: st.t > 0.9,
-    };
-    paint_parts(&c, &lay, -off, h, &IN_BAR, look, &paint);
+}
 
-    let mut shapes = vec![shape(&bar, r)];
-    let mut panel = None;
-    st.chips.clear();
-    st.sliders.clear();
-    st.mon_hits.clear();
-    if has_panel && st.t > 0.0 {
-        let pl = (win_w - panel_w) / 2;
-        let pt = h - off + px(8);
-        let pr = rect(pl, pt, pl + panel_w, pt + panel_h);
-        let mut panel_r = px(10);
-        if let Some(m) = &menu {
-            let (chips, sliders) = paint_menu(&c, m, POINT { x: pl, y: pt }, &px, f, st);
+fn draw_tab_window(tab_hwnd: HWND, pos: POINT, w: i32, h: i32, tab_a: f32) {
+    if tab_hwnd.0.is_null() {
+        return;
+    }
+    let c = Canvas::offscreen(w, h, rgb(0x000000));
+    let pad = (h - 3).max(2) / 2;
+    let th = (h - pad * 2).max(3) as f32;
+    let pad_f = (h as f32 - th) / 2.0;
+    let tr = [pad_f, pad_f, w as f32 - pad_f, h as f32 - pad_f];
+    let trad = th / 2.0;
+    c.present_layered_with(tab_hwnd, pos.x, pos.y, |x, y, _| {
+        // Pure borderless Apple Home-Indicator pill (translucent frosted white).
+        let cov = coverage(tr, trad, x, y) * tab_a;
+        let a = cov * 0.56;
+        ([246.0 * a, 247.0 * a, 250.0 * a], a)
+    });
+    show(tab_hwnd, true);
+}
+
+fn sync_ui(hwnd: HWND, dirty: SyncDirty) {
+    let Some(plan) = with(plan_sync).flatten() else {
+        return;
+    };
+    if plan.theme_changed {
+        theme::refresh_floating_backdrop(hwnd);
+        theme::refresh_floating_backdrop(plan.pop_hwnd);
+        theme::refresh_floating_backdrop(plan.tip_hwnd);
+    }
+    if plan.start_anim {
+        unsafe {
+            SetTimer(Some(hwnd), TIMER_ANIMATE, 15, None);
+        }
+    }
+    let bar_paint = dirty.bar || plan.theme_changed;
+    let pop_paint = dirty.pop || plan.theme_changed;
+    let tip_paint = dirty.tip || plan.theme_changed || plan.tip_changed;
+    match plan.bar {
+        Some(r) => place_and_paint(hwnd, r, bar_paint),
+        None => show(hwnd, false),
+    }
+    match plan.pop {
+        Some(r) => place_and_paint(plan.pop_hwnd, r, pop_paint),
+        None => show(plan.pop_hwnd, false),
+    }
+    match plan.tip {
+        Some(r) => place_and_paint(plan.tip_hwnd, r, tip_paint),
+        None => show(plan.tip_hwnd, false),
+    }
+    match plan.tab {
+        Some((pos, w, h, a)) => draw_tab_window(plan.tab_hwnd, pos, w, h, a),
+        None => show(plan.tab_hwnd, false),
+    }
+}
+
+fn paint_bar_window(hwnd: HWND) {
+    let look = look();
+    with(|st| {
+        let px = gdi::scale(st.owner);
+        let k = (px(96) as f32 / 96.0).max(1.0);
+        let pf = |v: f32| v * k;
+        let pal = pal_full_bar();
+        let (tint, tint_a) = if st.bar_glass && theme::transparency_enabled() {
+            (pal.glass_tint, pal.glass_bar_a)
+        } else {
+            (pal.bar_bg, 1.0)
+        };
+        let mut c = Canvas::begin_glass(hwnd, rgb(tint), tint_a);
+        let m = measure(&px, &IN_BAR, &look, None);
+        let h = px(BAR_H);
+        let lay = layout(&px, &IN_BAR, h, px(6), m.badge_w, m.end_w, m.note_w, &look);
+        let f = c.font(px(IN_BAR.font), false);
+        let paint = Paint {
+            px: &px,
+            pf: &pf,
+            font: f,
+            hover: st.hover.map(|h| h.0),
+            pressed: st.pressed,
+            stats: st.stats,
+            menu: st.menu,
+            audio_menu: st.audio_menu,
+            monitor_menu: st.monitor_menu,
+            more_menu: st.more_menu,
+            live: st.t > 0.9,
+            pal,
+        };
+        paint_parts(&c, &lay, 0, h, &IN_BAR, &look, &paint);
+        st.parts = lay.parts;
+    });
+}
+
+fn paint_pop_window(hwnd: HWND) {
+    let look = look();
+    with(|st| {
+        let px = gdi::scale(st.owner);
+        let pal = pal_popup(look.full);
+        let (tint, tint_a) = if st.pop_glass && theme::transparency_enabled() {
+            (pal.glass_tint, pal.glass_pop_a)
+        } else {
+            (pal.pop_bg, 1.0)
+        };
+        let mut c = Canvas::begin_glass(hwnd, rgb(tint), tint_a);
+        let f = c.font(px(13), false);
+        let f_sm = c.font(px(12), false);
+        st.chips.clear();
+        st.sliders.clear();
+        st.mon_hits.clear();
+        let at = POINT { x: 0, y: 0 };
+        if st.menu {
+            let m = menu_layout(&px);
+            let (chips, sliders) = paint_menu(&c, &m, at, &px, f, st, pal);
             st.chips = chips;
             st.sliders = sliders;
-        } else if let Some(m) = mon_menu.as_ref().or(no_disp_card.as_ref()) {
-            let mut hits = std::mem::take(&mut st.mon_hits);
-            paint_mon_layout(&mut c, m, POINT { x: pl, y: pt }, &px, f, f_sm, st, &mut hits);
+        } else if st.audio_menu {
+            let m = audio_menu_layout(&px);
+            let (chips, sliders) = paint_menu(&c, &m, at, &px, f, st, pal);
+            st.chips = chips;
+            st.sliders = sliders;
+        } else if st.monitor_menu {
+            let m = monitor_menu_layout(&px, st, &look, pal);
+            let mut hits = Vec::new();
+            paint_mon_layout(&mut c, &m, at, &px, f, f_sm, st, pal, &mut hits);
             st.mon_hits = hits;
-            panel_r = m.radius;
-        } else {
-            paint_panel(&c, &pr, &px, f, look, value_w);
+        } else if st.more_menu {
+            let m = more_menu_layout(&px, &look, pal);
+            let mut hits = Vec::new();
+            paint_mon_layout(&mut c, &m, at, &px, f, f_sm, st, pal, &mut hits);
+            st.mon_hits = hits;
+        } else if st.stats && !look.rows.is_empty() {
+            let m = measure(&px, &IN_CAPTION, &look, None);
+            let r = c.size;
+            paint_panel(&c, &r, &px, f, &look, m.value_w, pal);
+        } else if look.no_display {
+            let m = no_display_card_layout(&px, st, &look, pal);
+            let mut hits = Vec::new();
+            paint_mon_layout(&mut c, &m, at, &px, f, f_sm, st, pal, &mut hits);
+            st.mon_hits = hits;
         }
-        shapes.push(shape(&pr, panel_r));
-        panel = Some(pr);
-    }
-    if let Some((p, text)) = &tip_due
-        && let Some((_, br)) = lay.parts.iter().find(|(q, _)| q == p)
-    {
-        let tw = tip_w + px(16);
-        let tl = ((br.left + br.right) / 2 - tw / 2).clamp(1, win_w - tw - 1);
-        let tt = h - off + px(6);
-        let tr = rect(tl, tt, tl + tw, tt + px(24));
-        paint_tip(&c, &tr, &px, f, text);
-        shapes.push(shape(&tr, px(6)));
-    }
+    });
+}
 
-    let (origin, client_w) = owner_top(st.owner);
-    let pos = POINT { x: origin.x + (client_w - win_w) / 2, y: origin.y };
-    present(&c, hwnd, pos, &shapes);
-    st.parts = lay.parts.iter().map(|(p, r)| (*p, moved(r, 0, -off))).collect();
-    st.bar = rect(left, 0, left + bar_w, h - off);
-    st.panel = panel;
-    st.origin = pos;
-    show(hwnd, true);
+fn paint_tip_window(hwnd: HWND) {
+    with(|st| {
+        let px = gdi::scale(st.owner);
+        let pal = pal_popup(st.full);
+        let (tint, tint_a) = if st.tip_glass && theme::transparency_enabled() {
+            (pal.glass_tint, pal.glass_bar_a)
+        } else {
+            (pal.pop_bg, 1.0)
+        };
+        let mut c = Canvas::begin_glass(hwnd, rgb(tint), tint_a);
+        let f = c.font(px(13), false);
+        let r = c.size;
+        paint_tip(&c, &r, &px, f, &st.tip_text, pal);
+    });
 }
 
 fn mix(a: u32, b: u32, t: f32) -> u32 {
@@ -2876,7 +4117,7 @@ fn owner_top(owner: HWND) -> (POINT, i32) {
 }
 
 /// Icons on a 16 × 16 grid, centred in `r`.
-fn icon(c: &Canvas, part: Part, r: &RECT, pf: &dyn Fn(f32) -> f32, color: COLORREF, look: &Look) {
+fn icon(c: &Canvas, part: Part, r: &RECT, pf: &dyn Fn(f32) -> f32, color: COLORREF, look: &Look, pal: &Pal) {
     let s = pf(16.0) / 16.0;
     let (ox, oy) = ((r.left + r.right) as f32 / 2.0 - 8.0 * s, (r.top + r.bottom) as f32 / 2.0 - 8.0 * s);
     let p = |x: f32, y: f32| (ox + x * s, oy + y * s);
@@ -2888,12 +4129,6 @@ fn icon(c: &Canvas, part: Part, r: &RECT, pf: &dyn Fn(f32) -> f32, color: COLORR
             frame(1.8, 2.8, 14.2, 10.8);
             line(&[(8.0, 10.8), (8.0, 13.5)]);
             line(&[(5.5, 13.5), (10.5, 13.5)]);
-        }
-        Part::Cad => {
-            frame(1.5, 4.0, 14.5, 12.0);
-            line(&[(4.0, 8.0), (4.1, 8.0)]);
-            line(&[(6.5, 8.0), (6.6, 8.0)]);
-            line(&[(9.0, 8.0), (12.0, 8.0)]);
         }
         Part::Quality => {
             // Three sliders.
@@ -2915,16 +4150,16 @@ fn icon(c: &Canvas, part: Part, r: &RECT, pf: &dyn Fn(f32) -> f32, color: COLORR
             if look.audio_mute_host {
                 let (dx, dy) = p(13.8, 2.2);
                 let dr = pf(2.4).round().max(2.0) as i32;
-                c.circle(dx.round() as i32, dy.round() as i32, dr, Some(rgb(AMBER)), Some((rgb(FILL), 1)));
+                let rim = (!c.is_glass()).then_some((rgb(pal.bar_bg), 1));
+                c.circle(dx.round() as i32, dy.round() as i32, dr, Some(rgb(pal.amber)), rim);
             }
         }
-        Part::AudioMenu => {
-            line(&[(5.0, 6.5), (8.0, 9.8), (11.0, 6.5)]);
-        }
-        Part::Terminal => {
-            frame(1.5, 2.5, 14.5, 13.5);
-            line(&[(4.0, 6.0), (6.5, 8.0), (4.0, 10.0)]);
-            line(&[(8.0, 10.5), (11.5, 10.5)]);
+        Part::More => {
+            let dr = pf(1.0).round().max(1.0) as i32;
+            for x in [3.0, 8.0, 13.0] {
+                let (dx, dy) = p(x, 8.0);
+                c.circle(dx.round() as i32, dy.round() as i32, dr, Some(color), None);
+            }
         }
         Part::Full if look.full => {
             line(&[(6.0, 2.5), (6.0, 6.0), (2.5, 6.0)]);
@@ -2950,7 +4185,7 @@ fn start_animation(hwnd: HWND, st: &mut State) {
 }
 
 /// Full screen: the pointer at the top edge above the bar, or on the bar
-/// (or the numbers) while it is down.
+/// (or the numbers/panel) while it is down.
 fn near(hwnd: HWND, st: &State) -> bool {
     let px = gdi::scale(st.owner);
     let mut p = POINT::default();
@@ -2959,60 +4194,80 @@ fn near(hwnd: HWND, st: &State) -> bool {
             return false;
         }
         let under = WindowFromPoint(p);
-        if under != st.owner && under != hwnd && under != window::picture() {
+        if under != st.owner
+            && under != hwnd
+            && under != st.pop_hwnd
+            && under != st.tip_hwnd
+            && under != st.tab_hwnd
+            && under != window::picture()
+        {
             return false;
         }
     }
-    let (x, y) = (p.x - st.origin.x, p.y - st.origin.y);
-    let (l, r) = (st.bar.left, st.bar.right);
-    let at_edge = y >= 0 && y < px(6) && x >= l - px(40) && x < r + px(40);
-    let on_bar = st.t > 0.5 && x >= l && x < r && y < st.bar.bottom + px(6);
-    let on_panel = st.panel.is_some_and(|pr| gdi::inside(&pr, x, y));
+    let (origin, client_w) = owner_top(st.owner);
+    let (l, r) = if st.bar_screen.right > st.bar_screen.left {
+        (st.bar_screen.left, st.bar_screen.right)
+    } else {
+        (origin.x + (client_w - px(280)) / 2, origin.x + (client_w + px(280)) / 2)
+    };
+    let at_edge = p.y >= origin.y && p.y <= origin.y + px(BAR_TAB_Y + BAR_TAB_H + 6) && p.x >= l - px(40) && p.x < r + px(40);
+    let on_bar = st.t > 0.5 && p.x >= l && p.x < r && p.y >= origin.y && p.y < st.bar_screen.bottom + px(8);
+    let on_panel = st.panel_screen.is_some_and(|pr| gdi::inside(&pr, p.x, p.y));
     at_edge || on_bar || on_panel
 }
 
-fn watch(hwnd: HWND, st: &mut State) {
-    if st.full {
-        let now = Instant::now();
-        if near(hwnd, st) {
-            st.last_near = now;
-        }
-        let look = look();
-        let open = look.hold
-            || look.released
-            || look.no_display
-            || st.stats
-            || st.menu
-            || st.audio_menu
-            || st.monitor_menu
-            || st.slider_drag.is_some()
-            || now - st.started < FIRST_SHOW
-            || now - st.last_near < LINGER;
-        if open != st.open {
-            st.open = open;
-            if !open {
-                st.hover = None;
-                st.pressed = None;
-                st.r_pressed = None;
+fn watch(hwnd: HWND) {
+    let need_sync = with(|st| {
+        if st.full {
+            let now = Instant::now();
+            if near(hwnd, st) {
+                st.last_near = now;
             }
-            start_animation(hwnd, st);
+            let look = look();
+            let open = look.hold
+                || look.released
+                || look.no_display
+                || st.stats
+                || st.menu
+                || st.audio_menu
+                || st.monitor_menu
+                || st.more_menu
+                || st.slider_drag.is_some()
+                || now - st.started < FIRST_SHOW
+                || now - st.last_near < LINGER;
+            if open != st.open {
+                st.open = open;
+                if !open {
+                    st.hover = None;
+                    st.pressed = None;
+                    st.r_pressed = None;
+                }
+                start_animation(hwnd, st);
+            }
         }
-    }
-    let tip_due = st.hover.is_some_and(|(k, since)| matches!(k, Hot::Part(p) if has_tip(p)) && since.elapsed() >= TIP_DELAY);
-    if tip_due && !st.tip_shown && !st.stats && !st.menu && !st.audio_menu && !st.monitor_menu {
-        draw(hwnd, st);
+        let tip_due = st.hover.is_some_and(|(k, since)| matches!(k, Hot::Part(p) if has_tip(p)) && since.elapsed() >= TIP_DELAY);
+        tip_due && !st.tip_shown && !st.stats && !st.menu && !st.audio_menu && !st.monitor_menu && !st.more_menu
+    })
+    .unwrap_or(false);
+    if need_sync {
+        sync_ui(hwnd, SyncDirty::TIP_ONLY);
     }
 }
 
-fn animate(hwnd: HWND, st: &mut State) {
-    let now = Instant::now();
-    let dt = (now - st.last_frame).as_secs_f32().min(0.05);
-    st.last_frame = now;
-    let target = if st.open { 1.0 } else { 0.0 };
-    let step = dt / SLIDE;
-    st.t = if st.t < target { (st.t + step).min(target) } else { (st.t - step).max(target) };
-    draw(hwnd, st);
-    if st.t == target {
+fn animate(hwnd: HWND) {
+    let (done, live_changed) = with(|st| {
+        let was_live = st.t > 0.9;
+        let now = Instant::now();
+        let dt = (now - st.last_frame).as_secs_f32().min(0.05);
+        st.last_frame = now;
+        let target = if st.open { 1.0 } else { 0.0 };
+        let step = dt / SLIDE;
+        st.t = if st.t < target { (st.t + step).min(target) } else { (st.t - step).max(target) };
+        (st.t == target, (st.t > 0.9) != was_live)
+    })
+    .unwrap_or((true, false));
+    sync_ui(hwnd, SyncDirty { bar: live_changed, pop: false, tip: false });
+    if done {
         unsafe {
             let _ = KillTimer(Some(hwnd), TIMER_ANIMATE);
         }
@@ -3072,11 +4327,14 @@ fn mon_hit_at(st: &State, lp: LPARAM) -> Option<usize> {
 }
 
 fn toggle_audio_menu() {
+    let mut stop_win_watch = false;
     with(|s| {
+        stop_win_watch = s.monitor_menu;
         s.audio_menu = !s.audio_menu;
         s.stats = false;
         s.menu = false;
         s.monitor_menu = false;
+        s.more_menu = false;
         s.mon_view = MonView::List;
         s.mon_field = None;
         s.chip_hover = None;
@@ -3084,6 +4342,9 @@ fn toggle_audio_menu() {
         s.slider_hover = None;
         s.slider_drag = None;
     });
+    if stop_win_watch {
+        window::request_remote_windows(false);
+    }
     changed();
 }
 
@@ -3091,25 +4352,34 @@ fn act(part: Part) {
     match part {
         Part::Badge => {
             let has_rows = !look().rows.is_empty();
+            let mut stop_win_watch = false;
             with(|s| {
+                stop_win_watch = s.monitor_menu;
                 s.stats = if s.stats { false } else { has_rows };
                 s.menu = false;
                 s.audio_menu = false;
                 s.monitor_menu = false;
+                s.more_menu = false;
                 s.mon_view = MonView::List;
                 s.mon_field = None;
                 s.sliders.clear();
                 s.slider_hover = None;
                 s.slider_drag = None;
             });
+            if stop_win_watch {
+                window::request_remote_windows(false);
+            }
             changed();
         }
         Part::Quality => {
+            let mut stop_win_watch = false;
             with(|s| {
+                stop_win_watch = s.monitor_menu;
                 s.menu = !s.menu;
                 s.stats = false;
                 s.audio_menu = false;
                 s.monitor_menu = false;
+                s.more_menu = false;
                 s.mon_view = MonView::List;
                 s.mon_field = None;
                 s.chip_hover = None;
@@ -3117,17 +4387,43 @@ fn act(part: Part) {
                 s.slider_hover = None;
                 s.slider_drag = None;
             });
+            if stop_win_watch {
+                window::request_remote_windows(false);
+            }
             changed();
         }
-        Part::Audio => audio::config::toggle_enabled(),
-        Part::AudioMenu => toggle_audio_menu(),
+        Part::Audio => toggle_audio_menu(),
         Part::Monitor => {
-            with(|s| {
+            let opened = with(|s| {
                 s.monitor_menu = !s.monitor_menu;
                 s.mon_view = MonView::List;
                 s.stats = false;
                 s.menu = false;
                 s.audio_menu = false;
+                s.more_menu = false;
+                s.mon_field = None;
+                s.mon_hover = None;
+                s.mon_pressed = None;
+                s.chip_hover = None;
+                s.sliders.clear();
+                s.slider_hover = None;
+                s.slider_drag = None;
+                s.monitor_menu
+            })
+            .unwrap_or(false);
+            window::request_remote_windows(opened);
+            changed();
+        }
+        Part::More => {
+            let mut stop_win_watch = false;
+            with(|s| {
+                stop_win_watch = s.monitor_menu;
+                s.more_menu = !s.more_menu;
+                s.stats = false;
+                s.menu = false;
+                s.audio_menu = false;
+                s.monitor_menu = false;
+                s.mon_view = MonView::List;
                 s.mon_field = None;
                 s.mon_hover = None;
                 s.mon_pressed = None;
@@ -3136,42 +4432,166 @@ fn act(part: Part) {
                 s.slider_hover = None;
                 s.slider_drag = None;
             });
+            if stop_win_watch {
+                window::request_remote_windows(false);
+            }
             changed();
         }
-        Part::Cad => window::send_sas(),
-        Part::Terminal => crate::term::open_for_session(),
         Part::Full => window::toggle_fullscreen(),
         Part::Disconnect => window::disconnect(),
     }
+    if has_popup() {
+        window::release_remote_keys();
+    }
 }
 
+/// Bar window proc (also the control/timer hub for `TOOLBAR`).
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            WM_NCCALCSIZE => LRESULT(0),
+            WM_NCHITTEST => LRESULT(HTCLIENT as isize),
+            WM_ERASEBKGND => LRESULT(1),
+            WM_NCACTIVATE => DefWindowProcW(hwnd, WM_NCACTIVATE, WPARAM(1), lp),
+            WM_PAINT => {
+                paint_bar_window(hwnd);
+                LRESULT(0)
+            }
             WM_TIMER => {
-                with(|s| match wp.0 {
-                    TIMER_ANIMATE => animate(hwnd, s),
-                    TIMER_WATCH => watch(hwnd, s),
+                match wp.0 {
+                    TIMER_ANIMATE => animate(hwnd),
+                    TIMER_WATCH => watch(hwnd),
                     _ => {}
-                });
+                }
                 LRESULT(0)
             }
             WM_APP_UPDATE => {
                 changed();
                 LRESULT(0)
             }
+            WM_APP_STATS => {
+                stats_changed();
+                LRESULT(0)
+            }
             WM_APP_FOLLOW => {
-                with(|s| {
-                    s.collapsed_drawn = false;
-                    draw(hwnd, s);
-                });
+                with(|s| s.collapsed_drawn = false);
+                sync_ui(hwnd, SyncDirty::MOVE_ONLY);
                 LRESULT(0)
             }
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_SETCURSOR => {
+                let hand = with(|s| s.hover.is_some() && s.full).unwrap_or(false);
+                if let Ok(c) = LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }) {
+                    SetCursor(Some(c));
+                }
+                LRESULT(1)
+            }
+            WM_MOUSEMOVE => {
+                let again = with(|s| {
+                    if !s.full {
+                        return false;
+                    }
+                    let on = part_at(s, lp).map(Hot::Part);
+                    s.r_pressed = s.r_pressed.filter(|p| Some(*p) == on);
+                    if on != s.hover.map(|h| h.0) {
+                        s.hover = on.map(|p| (p, Instant::now()));
+                        s.pressed = s.pressed.filter(|p| Some(*p) == on);
+                        return true;
+                    }
+                    false
+                })
+                .unwrap_or(false);
+                if again {
+                    sync_ui(hwnd, SyncDirty::BAR_AND_TIP);
+                }
+                track(hwnd, false);
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                let again = with(|s| {
+                    if s.full && (s.hover.is_some() || s.pressed.is_some() || s.r_pressed.is_some()) {
+                        s.hover = None;
+                        s.pressed = None;
+                        s.r_pressed = None;
+                        return true;
+                    }
+                    false
+                })
+                .unwrap_or(false);
+                if again {
+                    sync_ui(hwnd, SyncDirty::BAR_AND_TIP);
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                with(|s| {
+                    s.pressed = part_at(s, lp).map(Hot::Part);
+                });
+                sync_ui(hwnd, SyncDirty::BAR_AND_TIP);
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                let hit = with(|s| {
+                    let was = s.pressed.take();
+                    was.filter(|p| part_at(s, lp).map(Hot::Part) == Some(*p))
+                })
+                .flatten();
+                sync_ui(hwnd, SyncDirty::BAR_AND_TIP);
+                if let Some(Hot::Part(p)) = hit {
+                    act(p);
+                }
+                LRESULT(0)
+            }
+            WM_RBUTTONDOWN => {
+                with(|s| {
+                    s.r_pressed = part_at(s, lp).map(Hot::Part);
+                });
+                LRESULT(0)
+            }
+            WM_RBUTTONUP => {
+                let hit = with(|s| {
+                    let was = s.r_pressed.take();
+                    was.filter(|p| part_at(s, lp).map(Hot::Part) == Some(*p))
+                })
+                .flatten();
+                if hit == Some(Hot::Part(Part::Audio)) {
+                    audio::config::toggle_enabled();
+                }
+                LRESULT(0)
+            }
+            WM_NCDESTROY => {
+                if let Some((pop, tip, tab)) = with(|s| (s.pop_hwnd, s.tip_hwnd, s.tab_hwnd)) {
+                    for h in [pop, tip, tab] {
+                        if !h.0.is_null() {
+                            let _ = DestroyWindow(h);
+                        }
+                    }
+                }
+                TOOLBAR.store(0, Ordering::Relaxed);
+                STATE.set(None);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+/// Popup window proc (Stats, Quality, Audio, Monitor, More, No-Display card).
+unsafe extern "system" fn pop_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_NCCALCSIZE => LRESULT(0),
+            WM_NCHITTEST => LRESULT(HTCLIENT as isize),
+            WM_ERASEBKGND => LRESULT(1),
+            WM_NCACTIVATE => DefWindowProcW(hwnd, WM_NCACTIVATE, WPARAM(1), lp),
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_PAINT => {
+                paint_pop_window(hwnd);
+                LRESULT(0)
+            }
+            WM_SETCURSOR => {
                 let hand = with(|s| {
-                    (s.hover.is_some() && s.full)
-                        || s.chip_hover.is_some()
+                    s.chip_hover.is_some()
                         || s.mon_hover.is_some()
                         || s.slider_hover.is_some()
                         || s.slider_drag.is_some()
@@ -3183,67 +4603,56 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(1)
             }
             WM_MOUSEMOVE => {
-                let dragging_vol = with(|s| {
+                let (dragging_vol, again) = with(|s| {
                     if let Some(id) = s.slider_drag
                         && let Some(track) = slider_track(s, id)
                     {
                         let x = (lp.0 & 0xffff) as i16 as i32;
-                        return Some((id, slider_vol(&track, x)));
+                        return (Some((id, slider_vol(&track, x))), false);
                     }
-                    let on = part_at(s, lp).map(Hot::Part);
                     let chip = chip_at(s, lp);
                     let mon_h = mon_hit_at(s, lp);
                     let s_hover = slider_at(s, lp).map(|(id, _)| id);
-                    let mut again = chip != s.chip_hover || mon_h != s.mon_hover || s_hover != s.slider_hover;
+                    let again = chip != s.chip_hover || mon_h != s.mon_hover || s_hover != s.slider_hover;
                     s.chip_hover = chip;
                     s.chip_pressed = s.chip_pressed.filter(|c| Some(*c) == chip);
                     s.mon_hover = mon_h;
                     s.mon_pressed = s.mon_pressed.filter(|i| Some(*i) == mon_h);
                     s.slider_hover = s_hover;
-                    if s.full {
-                        s.r_pressed = s.r_pressed.filter(|p| Some(*p) == on);
-                        if on != s.hover.map(|h| h.0) {
-                            s.hover = on.map(|p| (p, Instant::now()));
-                            s.pressed = s.pressed.filter(|p| Some(*p) == on);
-                            again = true;
-                        }
-                    }
-                    if again {
-                        draw(hwnd, s);
-                    }
-                    None
+                    (None, again)
                 })
-                .flatten();
+                .unwrap_or((None, false));
                 if let Some((id, vol)) = dragging_vol {
                     apply_slider_live(id, vol);
-                    redraw(hwnd);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    let _ = UpdateWindow(hwnd);
+                } else if again {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    let _ = UpdateWindow(hwnd);
                 }
                 track(hwnd, false);
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
-                with(|s| {
+                let again = with(|s| {
                     if s.slider_drag.is_some() {
-                        return;
+                        return false;
                     }
-                    if s.full && (s.hover.is_some() || s.pressed.is_some() || s.r_pressed.is_some())
-                        || s.chip_hover.is_some()
-                        || s.mon_hover.is_some()
-                        || s.slider_hover.is_some()
-                    {
-                        if s.full {
-                            s.hover = None;
-                            s.pressed = None;
-                            s.r_pressed = None;
-                        }
+                    if s.chip_hover.is_some() || s.mon_hover.is_some() || s.slider_hover.is_some() {
                         s.chip_hover = None;
                         s.chip_pressed = None;
                         s.mon_hover = None;
                         s.mon_pressed = None;
                         s.slider_hover = None;
-                        draw(hwnd, s);
+                        return true;
                     }
-                });
+                    false
+                })
+                .unwrap_or(false);
+                if again {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    let _ = UpdateWindow(hwnd);
+                }
                 LRESULT(0)
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
@@ -3251,24 +4660,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if let Some((id, track)) = slider_at(s, lp) {
                         s.slider_drag = Some(id);
                         s.slider_hover = Some(id);
-                        s.pressed = None;
                         s.chip_pressed = None;
                         s.mon_pressed = None;
                         let x = (lp.0 & 0xffff) as i16 as i32;
                         return Some((id, slider_vol(&track, x)));
                     }
-                    s.pressed = part_at(s, lp).map(Hot::Part);
                     s.chip_pressed = chip_at(s, lp);
                     s.mon_pressed = mon_hit_at(s, lp);
-                    draw(hwnd, s);
                     None
                 })
                 .flatten();
                 if let Some((id, vol)) = start_vol {
                     SetCapture(hwnd);
                     apply_slider_live(id, vol);
-                    redraw(hwnd);
                 }
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                let _ = UpdateWindow(hwnd);
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
@@ -3291,29 +4698,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     changed();
                     return LRESULT(0);
                 }
-                let hit = with(|s| {
-                    let was = s.pressed.take();
-                    let hit = was.filter(|p| part_at(s, lp).map(Hot::Part) == Some(*p));
+                let (chip, ran_mon) = with(|s| {
                     let chip = s.chip_pressed.take().filter(|c| chip_at(s, lp) == Some(*c));
                     let mon = s
                         .mon_pressed
                         .take()
                         .filter(|i| mon_hit_at(s, lp) == Some(*i))
                         .and_then(|i| s.mon_hits.get(i).map(|(a, _)| a.clone()));
-                    if let Some(action) = mon {
+                    let ran = if let Some(action) = mon {
                         run_mon_action(s, action);
-                    }
-                    draw(hwnd, s);
-                    (hit, chip)
-                });
-                if let Some((hit, chip)) = hit {
-                    if let Some(c) = chip {
-                        c.choose();
-                        changed();
-                    }
-                    if let Some(Hot::Part(p)) = hit {
-                        act(p);
-                    }
+                        true
+                    } else {
+                        false
+                    };
+                    (chip, ran)
+                })
+                .unwrap_or((None, false));
+                if let Some(c) = chip {
+                    c.choose();
+                    changed();
+                } else if ran_mon {
+                    changed();
+                } else {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    let _ = UpdateWindow(hwnd);
                 }
                 LRESULT(0)
             }
@@ -3325,28 +4733,35 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 LRESULT(0)
             }
-            WM_RBUTTONDOWN => {
-                with(|s| {
-                    s.r_pressed = part_at(s, lp).map(Hot::Part);
-                });
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+/// Tooltip window proc (click-through Acrylic pill).
+unsafe extern "system" fn tip_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_NCCALCSIZE => LRESULT(0),
+            WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+            WM_ERASEBKGND => LRESULT(1),
+            WM_NCACTIVATE => DefWindowProcW(hwnd, WM_NCACTIVATE, WPARAM(1), lp),
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_PAINT => {
+                paint_tip_window(hwnd);
                 LRESULT(0)
             }
-            WM_RBUTTONUP => {
-                let hit = with(|s| {
-                    let was = s.r_pressed.take();
-                    was.filter(|p| part_at(s, lp).map(Hot::Part) == Some(*p))
-                })
-                .flatten();
-                if hit == Some(Hot::Part(Part::Audio)) {
-                    toggle_audio_menu();
-                }
-                LRESULT(0)
-            }
-            WM_NCDESTROY => {
-                TOOLBAR.store(0, Ordering::Relaxed);
-                STATE.set(None);
-                LRESULT(0)
-            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+/// Collapsed fullscreen grabber window proc (click-through tiny pill).
+unsafe extern "system" fn tab_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
@@ -3370,6 +4785,7 @@ mod tests {
             menu: false,
             audio_menu: false,
             monitor_menu: true,
+            more_menu: false,
             mon_view: MonView::List,
             no_disp_create_open: false,
             mon_preset: MonPreset::Custom,
@@ -3392,12 +4808,21 @@ mod tests {
             r_pressed: None,
             tip_shown: false,
             caption: Vec::new(),
+            pop_hwnd: HWND::default(),
+            tip_hwnd: HWND::default(),
+            tab_hwnd: HWND::default(),
+            bar_glass: false,
+            pop_glass: false,
+            tip_glass: false,
+            last_light: false,
+            last_trans: true,
             parts: Vec::new(),
-            bar: RECT::default(),
-            panel: None,
-            origin: POINT::default(),
+            bar_screen: RECT::default(),
+            panel_screen: None,
+            tip_text: String::new(),
             collapsed_drawn: false,
             collapsed_geom: (0, 0, 0, 0),
+            last_stats_bar: None,
         }
     }
 
@@ -3455,9 +4880,32 @@ mod tests {
                     slot: 2,
                 },
             ],
+            windows: vec![
+                WindowDesc {
+                    hwnd: 0x2001,
+                    app_key: "code".into(),
+                    app_name: "VS Code".into(),
+                    title: "main.rs".into(),
+                    monitor: 1,
+                    ..Default::default()
+                },
+                WindowDesc {
+                    hwnd: 0x2002,
+                    app_key: "msedge".into(),
+                    app_name: "Edge".into(),
+                    title: "Docs".into(),
+                    monitor: 0,
+                    ..Default::default()
+                },
+            ],
             vdriver_status: crate::proto::VDRIVER_INSTALLED,
             vdriver_error: String::new(),
             vdisplay_error: None,
+            privacy_screen: false,
+            privacy_allowed: true,
+            privacy_auto: false,
+            privacy_pending: None,
+            privacy_error: None,
             no_display: false,
             audio_enabled: true,
             audio_mute_host: false,
@@ -3466,11 +4914,11 @@ mod tests {
 
     fn paint_hits(layout: &MonLayout, st: &State) -> Vec<(MonAction, RECT)> {
         let px = |v: i32| v;
-        let mut c = Canvas::offscreen(layout.size.0 + 16, layout.size.1 + 16, rgb(theme::RAISED));
+        let mut c = Canvas::offscreen(layout.size.0 + 16, layout.size.1 + 16, rgb(PAL_DARK.pop_bg));
         let f = c.font(13, false);
         let f_sm = c.font(12, false);
         let mut hits = Vec::new();
-        paint_mon_layout(&mut c, layout, POINT { x: 8, y: 8 }, &px, f, f_sm, st, &mut hits);
+        paint_mon_layout(&mut c, layout, POINT { x: 8, y: 8 }, &px, f, f_sm, st, &PAL_DARK, &mut hits);
         hits
     }
 
@@ -3479,7 +4927,7 @@ mod tests {
         let mut st = test_state();
         let look = test_look();
         let px = |v: i32| v;
-        let layout = monitor_menu_layout(&px, &st, &look);
+        let layout = monitor_menu_layout(&px, &st, &look, &PAL_DARK);
         let hits = paint_hits(&layout, &st);
         let close_rect = hits
             .iter()
@@ -3491,6 +4939,57 @@ mod tests {
         let lp = LPARAM(((cy & 0xffff) << 16) as isize | (cx & 0xffff) as isize);
         let idx = mon_hit_at(&st, lp).expect("hit");
         assert!(matches!(st.mon_hits[idx].0, MonAction::CloseVirtual(ref id) if id == "virt-1"));
+    }
+
+    #[test]
+    fn monitor_menu_exposes_privacy_screen_toggle() {
+        let mut st = test_state();
+        let mut look = test_look();
+        let px = |v: i32| v;
+        let layout = monitor_menu_layout(&px, &st, &look, &PAL_DARK);
+        let hits = paint_hits(&layout, &st);
+        let toggle_rect = hits
+            .iter()
+            .find_map(|(a, r)| matches!(a, MonAction::TogglePrivacy).then_some(*r))
+            .expect("privacy toggle button hit rect");
+        st.mon_hits = hits;
+        let cx = (toggle_rect.left + toggle_rect.right) / 2;
+        let cy = (toggle_rect.top + toggle_rect.bottom) / 2;
+        let lp = LPARAM(((cy & 0xffff) << 16) as isize | (cx & 0xffff) as isize);
+        let idx = mon_hit_at(&st, lp).expect("privacy hit");
+        assert_eq!(st.mon_hits[idx].0, MonAction::TogglePrivacy);
+
+        // Active state also keeps toggle hit-testable, plus auto-enable row is present when allowed.
+        look.privacy_screen = true;
+        let layout_on = monitor_menu_layout(&px, &st, &look, &PAL_DARK);
+        let hits_on = paint_hits(&layout_on, &st);
+        assert!(hits_on.iter().any(|(a, _)| matches!(a, MonAction::TogglePrivacy)));
+        assert!(hits_on.iter().any(|(a, _)| matches!(a, MonAction::ToggleAutoPrivacy)));
+
+        // Disallowed state disables toggle and hides auto-enable row.
+        look.privacy_allowed = false;
+        look.privacy_screen = false;
+        let layout_denied = monitor_menu_layout(&px, &st, &look, &PAL_DARK);
+        let hits_denied = paint_hits(&layout_denied, &st);
+        assert!(!hits_denied.iter().any(|(a, _)| matches!(a, MonAction::TogglePrivacy)));
+        assert!(!hits_denied.iter().any(|(a, _)| matches!(a, MonAction::ToggleAutoPrivacy)));
+    }
+
+    #[test]
+    fn badge_width_stays_stable_across_1_2_3_digit_latency() {
+        let mut c = Canvas::offscreen(1, 1, rgb(PAL_DARK.bar_bg));
+        let f = c.font(IN_CAPTION.font, false);
+        let w1 = stable_badge_width(&c, "中转 · 9 ms", f);
+        let w2 = stable_badge_width(&c, "中转 · 99 ms", f);
+        let w3 = stable_badge_width(&c, "中转 · 100 ms", f);
+        assert_eq!(w1, w2);
+        assert_eq!(w2, w3);
+
+        let f1 = stable_badge_width(&c, "8 ms", f);
+        let f2 = stable_badge_width(&c, "99 ms", f);
+        let f3 = stable_badge_width(&c, "100 ms", f);
+        assert_eq!(f1, f2);
+        assert_eq!(f2, f3);
     }
 
     #[test]
@@ -3518,11 +5017,11 @@ mod tests {
         assert_eq!(menu.sliders.len(), 2);
         assert_eq!(menu.sliders[0].id, SliderId::Viewer);
         assert_eq!(menu.sliders[1].id, SliderId::Host);
-        assert_eq!(menu.chips.len(), 4);
+        assert_eq!(menu.chips.len(), 6);
 
-        let mut c = Canvas::offscreen(menu.size.0 + 16, menu.size.1 + 16, rgb(FILL));
+        let mut c = Canvas::offscreen(menu.size.0 + 16, menu.size.1 + 16, rgb(PAL_DARK.pop_bg));
         let f = c.font(13, false);
-        let (_chips, sliders) = paint_menu(&c, &menu, POINT { x: 8, y: 8 }, &px, f, &st);
+        let (_chips, sliders) = paint_menu(&c, &menu, POINT { x: 8, y: 8 }, &px, f, &st, &PAL_DARK);
         assert_eq!(sliders.len(), 2);
         st.sliders = sliders;
 
@@ -3537,5 +5036,85 @@ mod tests {
             assert_eq!(slider_vol(&hit_track, hit_track.left), 0);
             assert_eq!(slider_vol(&hit_track, hit_track.right), 100);
         }
+    }
+
+    #[test]
+    fn monitor_menu_lists_only_other_display_windows_for_pull() {
+        let st = test_state();
+        let look = test_look();
+        let px = |v: i32| v;
+        let layout = monitor_menu_layout(&px, &st, &look, &PAL_DARK);
+        let hits = paint_hits(&layout, &st);
+        let pulls: Vec<u64> = hits
+            .iter()
+            .filter_map(|(a, _)| match a {
+                MonAction::PullWindow(h) => Some(*h),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pulls, vec![0x2001]);
+    }
+
+    #[test]
+    fn fullscreen_badge_text_compacts_when_healthy() {
+        let mut look = test_look();
+        assert_eq!(badge_text(&look), "局域网直连 · 3 ms");
+        look.full = true;
+        assert_eq!(badge_text(&look), "3 ms");
+        look.tone = Tone::Fair;
+        assert_eq!(badge_text(&look), "局域网直连 · 3 ms");
+    }
+
+    #[test]
+    fn plan_window_op_avoids_redundant_zorder_and_repaint() {
+        let r = rect(100, 40, 400, 240);
+
+        // Visible window with unchanged bounds and no dirty content: total no-op.
+        assert_eq!(
+            plan_window_op(true, Some(r), r, false),
+            WindowOp { pre_bounds: false, show_top: false, reposition: None, paint: false }
+        );
+
+        // Visible window with unchanged bounds and dirty content: repaint only, no SetWindowPos.
+        assert_eq!(
+            plan_window_op(true, Some(r), r, true),
+            WindowOp { pre_bounds: false, show_top: false, reposition: None, paint: true }
+        );
+
+        // Visible window translated only: move with SWP_NOZORDER | SWP_NOSIZE, skip repaint.
+        let moved = rect(120, 40, 420, 240);
+        assert_eq!(
+            plan_window_op(true, Some(r), moved, false),
+            WindowOp {
+                pre_bounds: false,
+                show_top: false,
+                reposition: Some(SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE),
+                paint: false,
+            }
+        );
+
+        // Visible window resized: reposition with SWP_NOZORDER | SWP_NOMOVE, force repaint.
+        let resized = rect(100, 40, 420, 280);
+        assert_eq!(
+            plan_window_op(true, Some(r), resized, false),
+            WindowOp {
+                pre_bounds: false,
+                show_top: false,
+                reposition: Some(SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE),
+                paint: true,
+            }
+        );
+
+        // Hidden window becoming visible with new size: apply bounds while hidden first, then show + paint.
+        assert_eq!(
+            plan_window_op(false, Some(r), resized, false),
+            WindowOp { pre_bounds: true, show_top: true, reposition: None, paint: true }
+        );
+
+        // Hidden window becoming visible at same bounds: show once + paint without extra pre_bounds.
+        assert_eq!(
+            plan_window_op(false, Some(r), r, false),
+            WindowOp { pre_bounds: false, show_top: true, reposition: None, paint: true }
+        );
     }
 }

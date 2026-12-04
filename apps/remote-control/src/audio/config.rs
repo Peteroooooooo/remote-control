@@ -119,6 +119,9 @@ fn load(device: &str) -> Option<(AudioCfg, u8)> {
 }
 
 fn store(device: &str, choice: &AudioCfg, volume: u8) -> std::io::Result<()> {
+    if cfg!(feature = "preview") {
+        return Ok(());
+    }
     let path = path();
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let mut out: String = text

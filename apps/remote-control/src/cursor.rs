@@ -33,10 +33,10 @@ use windows::{
         UI::{
             HiDpi::{GetDpiForMonitor, GetDpiForSystem, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI},
             WindowsAndMessaging::{
-                CURSOR_CREATION_SCALING_NONE, CURSOR_SHOWING, CURSORINFO, CreateIconIndirect, DI_NORMAL, DrawIconEx,
-                GetCursorInfo, GetIconInfo, HCURSOR, HICON, ICONINFO, IDC_CROSS,
-                IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, LoadCursorW,
-                SM_CXCURSOR,
+                CURSOR_CREATION_SCALING_NONE, CURSOR_SHOWING, CURSOR_SUPPRESSED, CURSORINFO, CreateIconIndirect,
+                DI_NORMAL, DrawIconEx, GetCursorInfo, GetIconInfo, GetSystemMetrics, HCURSOR, HICON, ICONINFO,
+                IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
+                IDC_SIZEWE, LoadCursorW, SM_CXCURSOR, SM_MOUSEPRESENT,
             },
         },
     },
@@ -507,11 +507,42 @@ pub fn dump(cursor: HCURSOR, img: &CursorImage, path: &Path) -> Result<()> {
 
 const HOST_CURSOR_CACHE: usize = 256;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CursorDecision {
+    /// Report the cursor handle from `GetCursorInfo`.
+    Handle(isize),
+    /// Fall back to the system default arrow (`IDC_ARROW`).
+    FallbackArrow,
+    /// Host application intentionally hid the cursor (`Msg::CursorHidden`).
+    Hidden,
+}
+
+/// Decides what cursor shape the host should report to viewers.
+///
+/// Windows clears `CURSOR_SHOWING` (and may leave `hCursor` null) when the host
+/// has no physical mouse (`SM_MOUSEPRESENT == 0`) or suppresses the pointer
+/// after touch/pen input (`CURSOR_SUPPRESSED`), even while remote `SendInput`
+/// moves the pointer. Treating that as `CursorHidden` makes the cursor vanish
+/// on every viewer because WGC captures without the cursor.
+fn decide_host_cursor(flags: u32, hcursor_raw: isize, mouse_present: bool, ever_showed: bool) -> CursorDecision {
+    let has_handle = hcursor_raw != 0;
+    let flag_showing = flags & CURSOR_SHOWING.0 != 0;
+    let flag_suppressed = flags & CURSOR_SUPPRESSED.0 != 0;
+    if flag_showing && has_handle {
+        return CursorDecision::Handle(hcursor_raw);
+    }
+    if !mouse_present || flag_suppressed || (!flag_showing && !ever_showed) {
+        return if has_handle { CursorDecision::Handle(hcursor_raw) } else { CursorDecision::FallbackArrow };
+    }
+    CursorDecision::Hidden
+}
+
 /// Host side, on its own thread until `sh.stop`: watches the cursor and
 /// sends its shape when it changes, at the size the host shows it.
 /// Also emits semantic `Msg::CursorMeta` (`0` normal, `1` interactive/resize, `2` text)
 /// for mobile trackpad Hover Assist without falsely popping up the soft keyboard.
 pub fn watch(out: UnboundedSender<Msg>, sh: Arc<PipeShared>) {
+    let arrow_cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.ok();
     let ibeam_cursor = unsafe { LoadCursorW(None, IDC_IBEAM) }.ok();
     let ibeam_img = ibeam_cursor.and_then(read);
     let interactive_cursors: Vec<HCURSOR> = [
@@ -537,6 +568,7 @@ pub fn watch(out: UnboundedSender<Msg>, sh: Arc<PipeShared>) {
     let mut last_screen_pos: Option<(i32, i32)> = None;
     let mut host_cursor_shown = false;
     let mut last_sent_norm: Option<(u16, u16)> = None;
+    let mut ever_showed = false;
     let mut shapes_sent = 0u64;
     let mut repeats = 0u32;
     let mut follow_failed = 0u64;
@@ -559,7 +591,16 @@ pub fn watch(out: UnboundedSender<Msg>, sh: Arc<PipeShared>) {
         if unsafe { GetCursorInfo(&mut ci) }.is_err() {
             continue;
         }
+        let mouse_present = unsafe { GetSystemMetrics(SM_MOUSEPRESENT) } != 0;
         let showing = ci.flags.0 & CURSOR_SHOWING.0 != 0 && !ci.hCursor.is_invalid();
+        if showing {
+            ever_showed = true;
+        }
+        let resolved_cursor = match decide_host_cursor(ci.flags.0, ci.hCursor.0 as isize, mouse_present, ever_showed) {
+            CursorDecision::Handle(_) => Some(ci.hCursor),
+            CursorDecision::FallbackArrow => arrow_cursor,
+            CursorDecision::Hidden => None,
+        };
 
         let pt_now = (ci.ptScreenPos.x, ci.ptScreenPos.y);
         let pt_changed = last_screen_pos.is_some_and(|p| p != pt_now);
@@ -606,64 +647,73 @@ pub fn watch(out: UnboundedSender<Msg>, sh: Arc<PipeShared>) {
             }
         }
 
-        let (sys_metric, mon_metric, key) = if !showing {
-            (0, 0, (false, 0, 0, 0))
-        } else {
-            let (sm, mm) = cursor_dpi_metrics(ci.ptScreenPos);
-            (sm, mm, (true, ci.hCursor.0 as isize, mm, base_size))
+        let (sys_metric, mon_metric, key) = match resolved_cursor {
+            None => (0, 0, (false, 0, 0, 0)),
+            Some(h) => {
+                let (sm, mm) = cursor_dpi_metrics(ci.ptScreenPos);
+                (sm, mm, (true, h.0 as isize, mm, base_size))
+            }
         };
         if last == Some(key) {
             continue;
         }
-        last = Some(key);
-        let (msg, meta_kind) = if !showing {
-            (Msg::CursorHidden, 0u8)
-        } else {
-            let Some(mut img) = read(ci.hCursor) else { continue };
-            let (disp_w, disp_h) = compute_host_physical_cursor_size(
-                img.width,
-                img.height,
-                sys_metric,
-                mon_metric,
-                base_size,
-            );
-            img.disp_w = disp_w;
-            img.disp_h = disp_h;
-            let is_ibeam = ibeam_cursor.is_some_and(|h| h == ci.hCursor)
-                || ibeam_img.as_ref().is_some_and(|ref_img| *ref_img == img);
-            let is_interactive = interactive_cursors.iter().any(|&h| h == ci.hCursor);
-            let meta_kind = if is_ibeam {
-                2u8
-            } else if is_interactive {
-                1u8
-            } else {
-                0u8
-            };
-            let mut hasher = DefaultHasher::new();
-            img.hash(&mut hasher);
-            let hash = hasher.finish();
-            tick += 1;
-            let msg = if let Some((id, last_tick)) = ids.get_mut(&hash) {
-                *last_tick = tick;
-                repeats += 1;
-                Msg::CursorUse { id: *id }
-            } else {
-                if ids.len() >= HOST_CURSOR_CACHE
-                    && let Some(evict) = ids.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| *k)
-                {
-                    ids.remove(&evict);
-                }
-                let id = next_id;
-                next_id = next_id.wrapping_add(1);
-                if next_id == 0 {
-                    next_id = 1;
-                }
-                ids.insert(hash, (id, tick));
-                shapes_sent += 1;
-                Msg::CursorShape { id, image: img }
-            };
-            (msg, meta_kind)
+        let (msg, meta_kind) = match resolved_cursor {
+            None => (Msg::CursorHidden, 0u8),
+            Some(h) => {
+                let (cursor_h, mut img) = match read(h) {
+                    Some(img) => (h, img),
+                    None => {
+                        let Some(arrow) = arrow_cursor.filter(|&a| a != h) else { continue };
+                        let Some(img) = read(arrow) else { continue };
+                        (arrow, img)
+                    }
+                };
+                let (disp_w, disp_h) = compute_host_physical_cursor_size(
+                    img.width,
+                    img.height,
+                    sys_metric,
+                    mon_metric,
+                    base_size,
+                );
+                img.disp_w = disp_w;
+                img.disp_h = disp_h;
+                let is_ibeam = ibeam_cursor.is_some_and(|ib| ib == cursor_h)
+                    || ibeam_img.as_ref().is_some_and(|ref_img| *ref_img == img);
+                let is_interactive = interactive_cursors.iter().any(|&ic| ic == cursor_h);
+                let meta_kind = if is_ibeam {
+                    2u8
+                } else if is_interactive {
+                    1u8
+                } else {
+                    0u8
+                };
+                let mut hasher = DefaultHasher::new();
+                img.hash(&mut hasher);
+                let hash = hasher.finish();
+                tick += 1;
+                let msg = if let Some((id, last_tick)) = ids.get_mut(&hash) {
+                    *last_tick = tick;
+                    repeats += 1;
+                    Msg::CursorUse { id: *id }
+                } else {
+                    if ids.len() >= HOST_CURSOR_CACHE
+                        && let Some(evict) = ids.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| *k)
+                    {
+                        ids.remove(&evict);
+                    }
+                    let id = next_id;
+                    next_id = next_id.wrapping_add(1);
+                    if next_id == 0 {
+                        next_id = 1;
+                    }
+                    ids.insert(hash, (id, tick));
+                    shapes_sent += 1;
+                    Msg::CursorShape { id, image: img }
+                };
+                (msg, meta_kind)
+            }
         };
+        last = Some(key);
         if out.send(msg).is_err() {
             break;
         }
@@ -788,5 +838,28 @@ mod tests {
         assert!(sm.valid());
         assert_eq!((sm.width, sm.height), (48, 48));
         assert_eq!((sm.hot_x, sm.hot_y), (2, 3));
+    }
+
+    #[test]
+    fn host_cursor_decision_handles_headless_suppressed_and_app_hidden() {
+        let showing = CURSOR_SHOWING.0;
+        let suppressed = CURSOR_SUPPRESSED.0;
+        // Normal visible cursor on host with mouse.
+        assert_eq!(decide_host_cursor(showing, 0x10003, true, true), CursorDecision::Handle(0x10003));
+        // Headless mini PC without physical mouse: never emit CursorHidden.
+        assert_eq!(decide_host_cursor(0, 0, false, false), CursorDecision::FallbackArrow);
+        assert_eq!(decide_host_cursor(0, 0x10003, false, false), CursorDecision::Handle(0x10003));
+        assert_eq!(decide_host_cursor(0, 0, false, true), CursorDecision::FallbackArrow);
+        // Touch/pen cursor suppression (CURSOR_SUPPRESSED): never emit CursorHidden.
+        assert_eq!(decide_host_cursor(suppressed, 0x10003, true, true), CursorDecision::Handle(0x10003));
+        assert_eq!(decide_host_cursor(suppressed, 0, true, true), CursorDecision::FallbackArrow);
+        // Host with phantom mouse driver whose pointer never showed yet: stay visible on connect.
+        assert_eq!(decide_host_cursor(0, 0, true, false), CursorDecision::FallbackArrow);
+        assert_eq!(decide_host_cursor(0, 0x10003, true, false), CursorDecision::Handle(0x10003));
+        // Normal host with physical mouse where an app explicitly hides cursor (ShowCursor(FALSE) or SetCursor(NULL)).
+        assert_eq!(decide_host_cursor(0, 0x10003, true, true), CursorDecision::Hidden);
+        assert_eq!(decide_host_cursor(0, 0, true, true), CursorDecision::Hidden);
+        assert_eq!(decide_host_cursor(showing, 0, true, true), CursorDecision::Hidden);
+        assert_eq!(decide_host_cursor(showing, 0, true, false), CursorDecision::Hidden);
     }
 }

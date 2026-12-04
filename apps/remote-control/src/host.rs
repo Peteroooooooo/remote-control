@@ -30,7 +30,7 @@ use crate::{
     net,
     pipeline::{self, PipeConfig, PipeShared},
     proto::{
-        CAN_HEVC, CAN_HEVC444, HINT_NO_DISPLAY, HINT_NO_SAS, HINT_NONE, Msg, Quality,
+        CAN_HEVC, CAN_HEVC444, HINT_NO_DISPLAY, HINT_NO_SAS, HINT_NONE, HINT_RDP, Msg, Quality,
         VDRIVER_FAILED, VDRIVER_INSTALLED, VDRIVER_INSTALLING, VDRIVER_NOT_INSTALLED,
         VdisplayHello, read_msg,
     },
@@ -186,6 +186,9 @@ pub async fn session(
     peer_id: String,
     peer_name: String,
     vdisplay: Option<VirtualDisplayManager>,
+    privacy: crate::privacy::PrivacyController,
+    allow_privacy: bool,
+    floor: crate::cc::Floor,
 ) -> Result<()> {
     for old in replace_session(&mut SESSIONS.lock().unwrap(), &conn) {
         log!("{} reconnected: ending its old session", conn.remote_id().fmt_short());
@@ -193,17 +196,32 @@ pub async fn session(
     }
     let id = conn.stable_id();
     ACTIVE_PEERS.lock().unwrap().push((id, peer_id.clone()));
-    let r = stream(&conn, send, &mut recv, hello, cfg, service, peer_id.clone(), peer_name, vdisplay.clone()).await;
+    let r = stream(
+        &conn,
+        send,
+        &mut recv,
+        hello,
+        cfg,
+        service,
+        peer_id.clone(),
+        peer_name,
+        vdisplay.clone(),
+        privacy.clone(),
+        allow_privacy,
+        floor,
+    )
+    .await;
     SESSIONS.lock().unwrap().retain(|c| c.stable_id() != id);
     let still_active = {
         let mut peers = ACTIVE_PEERS.lock().unwrap();
         peers.retain(|(sid, _)| *sid != id);
         peers.iter().any(|(_, p)| p == &peer_id)
     };
-    if !still_active
-        && let Some(vd) = &vdisplay
-    {
-        vd.on_peer_disconnected(&peer_id);
+    if !still_active {
+        privacy.on_peer_disconnected(&peer_id);
+        if let Some(vd) = &vdisplay {
+            vd.on_peer_disconnected(&peer_id, privacy.protected_display().as_deref());
+        }
     }
     r
 }
@@ -240,6 +258,9 @@ async fn stream(
     peer_id: String,
     peer_name: String,
     vdisplay: Option<VirtualDisplayManager>,
+    privacy: crate::privacy::PrivacyController,
+    allow_privacy: bool,
+    floor: crate::cc::Floor,
 ) -> Result<()> {
     let hevc = cfg.hevc && hello.caps & CAN_HEVC != 0;
     let cfg = PipeConfig { hevc, viewer444: hevc && hello.caps & CAN_HEVC444 != 0, ..cfg };
@@ -247,10 +268,36 @@ async fn stream(
     *sh.quality.lock().unwrap() = hello.quality;
     let vdisp_hello = hello.vdisplay;
     let read_only = vdisp_hello.read_only;
+    let allow_privacy = allow_privacy && !read_only;
 
     crate::monitors::set_vdisplay_manager(&sh.monitors, vdisplay.clone());
     if let Some(vd) = &vdisplay {
         vd.on_peer_connected(&peer_id);
+    }
+    let mut privacy_active = privacy.on_peer_connected(&peer_id);
+    let mut privacy_err = if privacy_active { privacy.lock_error() } else { String::new() };
+    let mut privacy_target_id: Option<String> = None;
+
+    // Auto-enable privacy screen before capture starts if requested by an auto-accept peer.
+    if allow_privacy && vdisp_hello.auto_privacy && !privacy_active {
+        let p = privacy.clone();
+        let cid = peer_id.clone();
+        let pname = peer_name.clone();
+        match tokio::task::spawn_blocking(move || p.enable(&cid, &pname)).await {
+            Ok(Ok(target_id)) => {
+                privacy_active = true;
+                privacy_err.clear();
+                privacy_target_id = Some(target_id);
+            }
+            Ok(Err(e)) => {
+                log!("privacy: auto-enable on connect failed: {e:#}");
+                privacy_err = format!("{e:#}");
+            }
+            Err(e) => {
+                log!("privacy: auto-enable task panicked: {e}");
+                privacy_err = format!("internal error: {e}");
+            }
+        }
     }
 
     // Plan §3.7 initial monitor selection (rules 1-6) before capture starts.
@@ -269,13 +316,20 @@ async fn stream(
             .await
             .unwrap_or_default()
     };
+    let rdp_active = tokio::task::spawn_blocking(crate::desktop::active_rdp_session).await.unwrap_or(false);
+    if rdp_active {
+        log!("vdisplay: active Windows RDP session detected; skipping auto virtual display creation");
+    }
     let last_id = vdisp_hello.last_display_id.as_str();
-    if !last_id.is_empty()
+    if let Some(target_id) = privacy_target_id {
+        crate::monitors::set_wanted_id(&sh.monitors, Some(target_id), false);
+    } else if !last_id.is_empty()
         && initial_mons.iter().any(|m| m.id == last_id || m.name == last_id)
     {
         // Rule 1: controller's previously viewed display on this host is still present.
         crate::monitors::set_wanted_id(&sh.monitors, Some(last_id.to_string()), false);
     } else if initial_mons.is_empty()
+        && !rdp_active
         && !read_only
         && init_driver_state == DriverState::Installed
         && let (Some(vd), Some(spec)) = (
@@ -305,7 +359,7 @@ async fn stream(
     }
 
     // The capture loop sets the real rate and highest bitrate before the first frame.
-    let tx = VideoTx::start(conn.clone(), 60, 20e6, sh.want_key.clone());
+    let tx = VideoTx::start(conn.clone(), floor, 60, 20e6, sh.want_key.clone());
     let _ = send.set_priority(100);
     let (wtx, mut wrx) = mpsc::unbounded_channel::<Msg>();
     {
@@ -322,6 +376,7 @@ async fn stream(
     // Send initial virtual display driver status right away so the viewer knows whether
     // rule 5 (create popup) or rule 6 (remote install prompt) applies if no display exists.
     let _ = wtx.send(driver_status_msg(init_driver_state));
+    let _ = wtx.send(Msg::PrivacyScreenState { on: privacy_active, error: privacy_err, allowed: allow_privacy });
     let pipe = {
         let (tx, sh, info) = (tx.clone(), sh.clone(), wtx.clone());
         std::thread::Builder::new().name("capture".into()).spawn(move || pipeline::run(cfg, tx, sh, info))?
@@ -392,8 +447,10 @@ async fn stream(
         clip.as_deref(),
         &audio_host,
         vdisplay.as_ref(),
+        &privacy,
         &peer_id,
         &peer_name,
+        allow_privacy,
         read_only,
         want_windows,
     )
@@ -589,11 +646,18 @@ async fn watch_hint(conn: Connection, sh: Arc<PipeShared>, wtx: mpsc::UnboundedS
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     while conn.close_reason().is_none() {
         tick.tick().await;
-        let hint = if sh.no_display.load(Ordering::Relaxed) {
-            HINT_NO_DISPLAY
-        } else {
-            tokio::task::spawn_blocking(crate::desktop::secure_screen_hint).await.unwrap_or(HINT_NONE)
-        };
+        let no_display = sh.no_display.load(Ordering::Relaxed);
+        let hint = tokio::task::spawn_blocking(move || {
+            if crate::desktop::active_rdp_session() {
+                HINT_RDP
+            } else if no_display {
+                HINT_NO_DISPLAY
+            } else {
+                crate::desktop::secure_screen_hint()
+            }
+        })
+        .await
+        .unwrap_or(HINT_NONE);
         if hint != last {
             log!("hint to the viewer: {hint} (was {last})");
             last = hint;
@@ -620,6 +684,16 @@ enum InjectCmd {
         monitors: Vec<crate::proto::MonitorDesc>,
         reply: tokio::sync::oneshot::Sender<Option<(u8, Vec<crate::proto::WindowDesc>)>>,
     },
+    ListWindows {
+        monitors: Vec<crate::proto::MonitorDesc>,
+        reply: tokio::sync::oneshot::Sender<Vec<crate::proto::WindowDesc>>,
+    },
+    MoveWindowToMonitor {
+        hwnd: u64,
+        monitor: u8,
+        monitors: Vec<crate::proto::MonitorDesc>,
+        reply: tokio::sync::oneshot::Sender<Vec<crate::proto::WindowDesc>>,
+    },
     ReleaseAll { display: windows::Win32::Foundation::RECT },
     Cursor { display: windows::Win32::Foundation::RECT, reply: tokio::sync::oneshot::Sender<(u16, u16)> },
 }
@@ -636,8 +710,10 @@ async fn control_loop(
     clip: Option<&ClipSync>,
     audio_host: &AudioHost,
     vdisplay: Option<&VirtualDisplayManager>,
+    privacy: &crate::privacy::PrivacyController,
     peer_id: &str,
     peer_name: &str,
+    allow_privacy: bool,
     read_only: bool,
     want_windows: bool,
 ) -> Result<()> {
@@ -692,6 +768,13 @@ async fn control_loop(
                     let res = crate::winlist::focus_window_only(hwnd, &monitors)
                         .map(|mon_idx| (mon_idx, crate::winlist::enumerate(&monitors)));
                     let _ = reply.send(res);
+                }
+                InjectCmd::ListWindows { monitors, reply } => {
+                    let _ = reply.send(crate::winlist::enumerate(&monitors));
+                }
+                InjectCmd::MoveWindowToMonitor { hwnd, monitor, monitors, reply } => {
+                    let _ = crate::winlist::move_window_to_monitor(hwnd, monitor, &monitors);
+                    let _ = reply.send(crate::winlist::enumerate(&monitors));
                 }
                 InjectCmd::ReleaseAll { display } => {
                     inj.set_display(display);
@@ -858,6 +941,16 @@ async fn control_loop(
                     });
                     continue;
                 };
+                if privacy.is_active() && vd.list().len() <= 1 {
+                    let _ = wtx.send(Msg::VirtualDisplayError {
+                        message: crate::i18n::tr(
+                            "隐私屏开启期间无法关闭最后一个虚拟屏，请先关闭隐私屏",
+                            "Cannot close the last virtual display while privacy screen is active; disable privacy screen first",
+                        )
+                        .into(),
+                    });
+                    continue;
+                }
                 let res = tokio::task::spawn_blocking(move || vd.close_by_id(&id)).await;
                 match res {
                     Ok(Ok(_)) => {
@@ -923,6 +1016,81 @@ async fn control_loop(
                     }
                 }
             }
+            Msg::SetPrivacyScreen { on } => {
+                if read_only {
+                    let _ = wtx.send(Msg::PrivacyScreenState {
+                        on: privacy.is_active(),
+                        error: crate::i18n::tr("只读连接无法开关隐私屏", "Read-only connection cannot toggle privacy screen").into(),
+                        allowed: false,
+                    });
+                    continue;
+                }
+                if on && !allow_privacy {
+                    let _ = wtx.send(Msg::PrivacyScreenState {
+                        on: privacy.is_active(),
+                        error: crate::i18n::tr(
+                            "仅免确认设备（我的设备）可开启隐私屏",
+                            "Only auto-accept devices (My devices) can enable privacy screen",
+                        )
+                        .into(),
+                        allowed: false,
+                    });
+                    continue;
+                }
+                let p = privacy.clone();
+                let cid = peer_id.to_string();
+                let pname = peer_name.to_string();
+                if on {
+                    let res = tokio::task::spawn_blocking(move || p.enable(&cid, &pname)).await;
+                    match res {
+                        Ok(Ok(target_id)) => {
+                            sh.target_window.store(0, Ordering::Release);
+                            crate::monitors::set_wanted_id(&sh.monitors, Some(target_id), true);
+                            let _ = wtx.send(Msg::PrivacyScreenState { on: true, error: String::new(), allowed: allow_privacy });
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                            let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));
+                        }
+                        Ok(Err(e)) => {
+                            let _ = wtx.send(Msg::PrivacyScreenState {
+                                on: privacy.is_active(),
+                                error: format!("{e:#}"),
+                                allowed: allow_privacy,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = wtx.send(Msg::PrivacyScreenState {
+                                on: privacy.is_active(),
+                                error: format!("internal error: {e}"),
+                                allowed: allow_privacy,
+                            });
+                        }
+                    }
+                } else {
+                    let res = tokio::task::spawn_blocking(move || p.disable(false)).await;
+                    match res {
+                        Ok(Ok(())) => {
+                            sh.target_window.store(0, Ordering::Release);
+                            crate::monitors::set_wanted_id(&sh.monitors, None, true);
+                            let _ = wtx.send(Msg::PrivacyScreenState { on: false, error: String::new(), allowed: allow_privacy });
+                            let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));
+                        }
+                        Ok(Err(e)) => {
+                            let _ = wtx.send(Msg::PrivacyScreenState {
+                                on: privacy.is_active(),
+                                error: format!("{e:#}"),
+                                allowed: allow_privacy,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = wtx.send(Msg::PrivacyScreenState {
+                                on: privacy.is_active(),
+                                error: format!("internal error: {e}"),
+                                allowed: allow_privacy,
+                            });
+                        }
+                    }
+                }
+            }
             Msg::ReleaseAll => {
                 let _ = inj_tx.send(InjectCmd::ReleaseAll { display });
             }
@@ -950,6 +1118,29 @@ async fn control_loop(
             }
             Msg::WatchWindows { mode } => {
                 sh.set_win_watch_mode(mode);
+                if !want_windows && mode >= crate::proto::WIN_WATCH_LIST {
+                    let monitors = crate::monitors::snapshot(&sh.monitors);
+                    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                    if inj_tx.send(InjectCmd::ListWindows { monitors, reply: reply_tx }).is_ok()
+                        && let Ok(list) = reply_rx.await
+                    {
+                        let _ = wtx.send(Msg::Windows { list });
+                    }
+                }
+            }
+            Msg::MoveWindowToMonitor { hwnd, monitor } => {
+                if !read_only && hwnd != 0 {
+                    let monitors = crate::monitors::snapshot(&sh.monitors);
+                    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                    if inj_tx
+                        .send(InjectCmd::MoveWindowToMonitor { hwnd, monitor, monitors, reply: reply_tx })
+                        .is_ok()
+                        && let Ok(list) = reply_rx.await
+                    {
+                        log!("moved window 0x{hwnd:x} onto display {}", monitor as u32 + 1);
+                        let _ = wtx.send(Msg::Windows { list });
+                    }
+                }
             }
             Msg::RequestKeyframe => sh.want_key.store(true, Ordering::Relaxed),
             Msg::Quality(q) => {

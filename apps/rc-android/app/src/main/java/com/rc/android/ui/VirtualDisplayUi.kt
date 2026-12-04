@@ -83,6 +83,7 @@ fun NoDisplayHintContent(
     onOpenCreate: () -> Unit,
 ) {
     val c = RcThemeColors.current
+    val s = RcL10n.current
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp),
@@ -97,52 +98,56 @@ fun NoDisplayHintContent(
         when (vdriverStatus) {
             VDRIVER_INSTALLING -> {
                 Text(
-                    text = "正在远程安装虚拟屏驱动…",
+                    text = s.vdInstallingDriver,
                     color = Color.White,
                     fontSize = if (compact) 13.sp else 14.5.sp,
                     fontWeight = FontWeight.Medium,
                 )
                 Text(
-                    text = "安装完成后可立即新建虚拟屏",
+                    text = if (s.isEn) "You can create a virtual display once installed" else "安装完成后可立即新建虚拟屏",
                     color = Color(0x99FFFFFF),
                     fontSize = 12.sp,
                 )
             }
             VDRIVER_FAILED -> {
                 Text(
-                    text = if (vdriverError.isNotEmpty()) "虚拟屏驱动安装失败：$vdriverError" else "虚拟屏驱动安装失败",
+                    text = if (vdriverError.isNotEmpty()) {
+                        if (s.isEn) "${s.vdDriverFailed}: $vdriverError" else "${s.vdDriverFailed}：$vdriverError"
+                    } else {
+                        s.vdDriverFailed
+                    },
                     color = c.red,
                     fontSize = if (compact) 12.5.sp else 14.sp,
                     fontWeight = FontWeight.Medium,
                 )
                 GlassPillActionButton(
-                    label = "重试安装",
+                    label = if (s.isEn) "Retry Install" else "重试安装",
                     accent = true,
                     onClick = onInstallDriver,
                 )
             }
             VDRIVER_INSTALLED -> {
                 Text(
-                    text = "对方没有可用显示器",
+                    text = s.vdNoDisplayTitle,
                     color = Color.White,
                     fontSize = if (compact) 13.sp else 15.sp,
                     fontWeight = FontWeight.Medium,
                 )
                 GlassPillActionButton(
-                    label = "新建虚拟屏",
+                    label = s.createVirtualDisplay,
                     accent = true,
                     onClick = onOpenCreate,
                 )
             }
             else -> {
                 Text(
-                    text = "对方没有显示器，且未安装虚拟屏驱动",
+                    text = s.vdNoDriverTitle,
                     color = Color.White,
                     fontSize = if (compact) 12.5.sp else 14.5.sp,
                     fontWeight = FontWeight.Medium,
                 )
                 GlassPillActionButton(
-                    label = "远程安装",
+                    label = s.vdInstallDriverBtn,
                     accent = true,
                     onClick = onInstallDriver,
                 )
@@ -158,12 +163,11 @@ private fun GlassPillActionButton(
     enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
-    val c = RcThemeColors.current
     Box(
         modifier = Modifier
             .alpha(if (enabled) 1f else 0.45f)
             .clip(RoundedCornerShape(999.dp))
-            .background(if (accent) c.accent else Color(0x30FFFFFF))
+            .background(if (accent) RcInk.accent else Color(0x30FFFFFF))
             .border(
                 width = 0.6.dp,
                 color = if (accent) Color(0x55FFFFFF) else Color(0x33FFFFFF),
@@ -175,9 +179,9 @@ private fun GlassPillActionButton(
     ) {
         Text(
             text = label,
-            color = Color.White,
+            color = if (accent) RcInk.onAccent else Color.White,
             fontSize = 13.sp,
-            fontWeight = FontWeight.Medium,
+            fontWeight = FontWeight.SemiBold,
             maxLines = 1,
         )
     }
@@ -202,6 +206,7 @@ fun CreateVirtualDisplayOverlay(
         exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.95f),
     ) {
         val c = RcThemeColors.current
+        val s = RcL10n.current
         var autoMode by remember(visible, pref.autoMode) { mutableStateOf(pref.autoMode) }
         var widthText by remember(visible, pref.customW) {
             mutableStateOf(pref.customW.coerceIn(640, 3840).toString())
@@ -269,14 +274,14 @@ fun CreateVirtualDisplayOverlay(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = if (forNoDisplay) "对方没有显示器" else "新建虚拟屏",
+                                text = if (forNoDisplay) s.vdNoDisplayTitle else s.vdModalTitle,
                                 color = RcInk.primary,
                                 fontSize = 17.sp,
                                 fontWeight = FontWeight.SemiBold,
                             )
                             if (forNoDisplay) {
                                 Text(
-                                    text = "新建一块虚拟屏即可开始控制",
+                                    text = if (s.isEn) "Create a virtual display to start controlling" else "新建一块虚拟屏即可开始控制",
                                     color = RcInk.secondary,
                                     fontSize = 12.5.sp,
                                     modifier = Modifier.padding(top = 2.dp),
@@ -293,7 +298,7 @@ fun CreateVirtualDisplayOverlay(
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Close,
-                                contentDescription = "关闭",
+                                contentDescription = s.close,
                                 tint = RcInk.secondary,
                                 modifier = Modifier.size(16.dp),
                             )
@@ -312,13 +317,13 @@ fun CreateVirtualDisplayOverlay(
                             when (vdriverStatus) {
                                 VDRIVER_INSTALLING -> {
                                     Text(
-                                        text = "正在对方电脑上安装虚拟屏驱动…",
+                                        text = s.vdInstallingDriver,
                                         color = RcInk.primary,
                                         fontSize = 14.sp,
                                         fontWeight = FontWeight.Medium,
                                     )
                                     Text(
-                                        text = "安装需要管理员权限，请稍候",
+                                        text = if (s.isEn) "Administrator permission is required, please wait" else "安装需要管理员权限，请稍候",
                                         color = RcInk.secondary,
                                         fontSize = 12.sp,
                                     )
@@ -326,27 +331,27 @@ fun CreateVirtualDisplayOverlay(
                                 VDRIVER_FAILED -> {
                                     Text(
                                         text = if (vdriverError.isNotEmpty()) {
-                                            "安装失败：$vdriverError"
+                                            if (s.isEn) "${s.vdDriverFailed}: $vdriverError" else "${s.vdDriverFailed}：$vdriverError"
                                         } else {
-                                            "虚拟屏驱动安装失败"
+                                            s.vdDriverFailed
                                         },
                                         color = c.red,
                                         fontSize = 13.sp,
                                     )
                                     GlassPillActionButton(
-                                        label = "重试安装",
+                                        label = if (s.isEn) "Retry Install" else "重试安装",
                                         accent = true,
                                         onClick = onInstallDriver,
                                     )
                                 }
                                 else -> {
                                     Text(
-                                        text = "对方尚未安装虚拟屏驱动，是否远程安装？",
+                                        text = if (s.isEn) "Virtual display driver is not installed on host. Install remotely?" else "对方尚未安装虚拟屏驱动，是否远程安装？",
                                         color = RcInk.primary,
                                         fontSize = 13.5.sp,
                                     )
                                     GlassPillActionButton(
-                                        label = "远程安装",
+                                        label = s.vdInstallDriverBtn,
                                         accent = true,
                                         onClick = onInstallDriver,
                                     )
@@ -364,13 +369,13 @@ fun CreateVirtualDisplayOverlay(
                             horizontalArrangement = Arrangement.spacedBy(3.dp),
                         ) {
                             ModeSegmentChip(
-                                label = "自动",
+                                label = s.vdModeAuto,
                                 selected = autoMode,
                                 modifier = Modifier.weight(1f),
                                 onClick = { autoMode = true },
                             )
                             ModeSegmentChip(
-                                label = "自定义",
+                                label = s.vdModeCustom,
                                 selected = !autoMode,
                                 modifier = Modifier.weight(1f),
                                 onClick = { autoMode = false },
@@ -387,7 +392,7 @@ fun CreateVirtualDisplayOverlay(
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
                                 Text(
-                                    text = "按本机横屏规格自动匹配",
+                                    text = if (s.isEn) "Matched to this device's landscape display" else "按本机横屏规格自动匹配",
                                     color = RcInk.primary,
                                     fontSize = 13.5.sp,
                                     fontWeight = FontWeight.Medium,
@@ -401,7 +406,7 @@ fun CreateVirtualDisplayOverlay(
                             }
                         } else {
                             Text(
-                                text = "分辨率",
+                                text = s.fsResolution,
                                 color = RcInk.secondary,
                                 fontSize = 12.sp,
                             )
@@ -429,14 +434,14 @@ fun CreateVirtualDisplayOverlay(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 NumericSpecField(
-                                    label = "宽",
+                                    label = if (s.isEn) "W" else "宽",
                                     value = widthText,
                                     onValueChange = { widthText = it.filter(Char::isDigit).take(4) },
                                     modifier = Modifier.weight(1f),
                                 )
                                 Text("×", color = RcInk.secondary, fontSize = 14.sp)
                                 NumericSpecField(
-                                    label = "高",
+                                    label = if (s.isEn) "H" else "高",
                                     value = heightText,
                                     onValueChange = { heightText = it.filter(Char::isDigit).take(4) },
                                     modifier = Modifier.weight(1f),
@@ -444,7 +449,7 @@ fun CreateVirtualDisplayOverlay(
                             }
 
                             Text(
-                                text = "刷新率 (Hz)",
+                                text = if (s.isEn) "Refresh Rate (Hz)" else "刷新率 (Hz)",
                                 color = RcInk.secondary,
                                 fontSize = 12.sp,
                             )
@@ -463,7 +468,7 @@ fun CreateVirtualDisplayOverlay(
                                 }
                             }
                             NumericSpecField(
-                                label = "刷新率",
+                                label = if (s.isEn) "Refresh Rate" else "刷新率",
                                 value = hzText,
                                 onValueChange = { hzText = it.filter(Char::isDigit).take(3) },
                                 modifier = Modifier.fillMaxWidth(),
@@ -471,7 +476,11 @@ fun CreateVirtualDisplayOverlay(
 
                             if (!customValid) {
                                 Text(
-                                    text = "长边 1280–3840，短边 720–2160（横竖都行），刷新率 60–240 Hz",
+                                    text = if (s.isEn) {
+                                        "Long side 1280–3840, short side 720–2160 (either orientation), 60–240 Hz"
+                                    } else {
+                                        "长边 1280–3840，短边 720–2160（横竖都行），刷新率 60–240 Hz"
+                                    },
                                     color = c.warn,
                                     fontSize = 11.5.sp,
                                 )
@@ -480,7 +489,11 @@ fun CreateVirtualDisplayOverlay(
 
                         if (atLimit) {
                             Text(
-                                text = "虚拟屏已达上限（最多 $MAX_VIRTUAL_DISPLAYS 块）",
+                                text = if (s.isEn) {
+                                    "Virtual display limit reached (max $MAX_VIRTUAL_DISPLAYS)"
+                                } else {
+                                    "虚拟屏已达上限（最多 $MAX_VIRTUAL_DISPLAYS 块）"
+                                },
                                 color = c.warn,
                                 fontSize = 12.sp,
                             )
@@ -502,7 +515,7 @@ fun CreateVirtualDisplayOverlay(
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Text(
-                                    text = "取消",
+                                    text = s.cancel,
                                     color = RcInk.primary,
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.Medium,
@@ -516,7 +529,7 @@ fun CreateVirtualDisplayOverlay(
                                     .height(38.dp)
                                     .alpha(if (canCreate) 1f else 0.45f)
                                     .clip(RoundedCornerShape(11.dp))
-                                    .background(c.accent)
+                                    .background(RcInk.accent)
                                     .liquidPress(enabled = canCreate, pressedScale = 0.96f) {
                                         if (autoMode) {
                                             onCreate(true, phoneSpec.width, phoneSpec.height, phoneSpec.hz)
@@ -530,8 +543,8 @@ fun CreateVirtualDisplayOverlay(
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Text(
-                                    text = "创建",
-                                    color = Color.White,
+                                    text = s.vdCreateBtn,
+                                    color = RcInk.onAccent,
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.SemiBold,
                                 )
@@ -574,14 +587,13 @@ private fun PresetChip(
     selected: Boolean,
     onClick: () -> Unit,
 ) {
-    val c = RcThemeColors.current
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(8.dp))
-            .background(if (selected) c.accent.copy(alpha = 0.28f) else Color(0x18FFFFFF))
+            .background(if (selected) RcInk.accent else Color(0x18FFFFFF))
             .border(
                 width = 0.7.dp,
-                color = if (selected) c.accent else Color(0x26FFFFFF),
+                color = if (selected) RcInk.accent else Color(0x26FFFFFF),
                 shape = RoundedCornerShape(8.dp),
             )
             .liquidPress(pressedScale = 0.95f, onClick = onClick)
@@ -589,9 +601,9 @@ private fun PresetChip(
     ) {
         Text(
             text = label,
-            color = if (selected) Color.White else RcInk.secondary,
+            color = if (selected) RcInk.onAccent else RcInk.secondary,
             fontSize = 11.5.sp,
-            fontWeight = FontWeight.Medium,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
             style = TextStyle(fontFeatureSettings = "tnum"),
         )
     }
@@ -641,22 +653,134 @@ fun MonitorManagementSection(
     monitors: List<MonitorInfo>,
     currentIndex: Int,
     canCreate: Boolean,
+    privacyScreen: Boolean = false,
+    privacyAllowed: Boolean = true,
+    autoPrivacy: Boolean = false,
+    pendingPrivacy: Boolean? = null,
+    canTogglePrivacy: Boolean = false,
+    onTogglePrivacyScreen: () -> Unit = {},
+    onToggleAutoPrivacy: () -> Unit = {},
     onSelectMonitor: (Int) -> Unit,
     onCloseVirtualDisplay: (String) -> Unit,
     onOpenCreateVirtualDisplay: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val c = RcThemeColors.current
+    val s = RcL10n.current
     Column(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        // Privacy screen card
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(if (privacyScreen) c.green.copy(alpha = 0.16f) else Color(0x14FFFFFF))
+                .border(
+                    width = 0.75.dp,
+                    color = if (privacyScreen) c.green.copy(alpha = 0.45f) else Color(0x22FFFFFF),
+                    shape = RoundedCornerShape(10.dp),
+                ),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (privacyScreen) s.privacyActive else s.privacyScreen,
+                        color = if (privacyScreen) c.green else if (privacyAllowed) RcInk.primary else RcInk.secondary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = when {
+                            !privacyAllowed -> s.privacyNoPerm
+                            privacyScreen -> s.privacyOnDesc
+                            else -> s.privacyOffDesc
+                        },
+                        color = RcInk.secondary,
+                        fontSize = 11.sp,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .alpha(if (canTogglePrivacy) 1f else 0.42f)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(if (privacyScreen) c.red.copy(alpha = 0.24f) else c.accent)
+                        .border(
+                            width = 0.6.dp,
+                            color = if (privacyScreen) c.red.copy(alpha = 0.45f) else Color.Transparent,
+                            shape = RoundedCornerShape(999.dp),
+                        )
+                        .liquidPress(enabled = canTogglePrivacy && pendingPrivacy == null, pressedScale = 0.94f, onClick = onTogglePrivacyScreen)
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                ) {
+                    Text(
+                        text = when (pendingPrivacy) {
+                            true -> s.privacyStarting
+                            false -> s.privacyStopping
+                            null -> if (privacyScreen) s.privacyActiveBtn else s.privacyTurnOnBtn
+                        },
+                        color = if (privacyScreen) c.red else Color.White,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+            if (privacyAllowed) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(0.75.dp)
+                        .background(Color(0x1CFFFFFF)),
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .liquidPress(enabled = true, pressedScale = 0.98f, onClick = onToggleAutoPrivacy)
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = s.privacyAutoEnable,
+                        color = RcInk.secondary,
+                        fontSize = 11.5.sp,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .width(34.dp)
+                            .height(20.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (autoPrivacy) c.accent else Color(0x38FFFFFF))
+                            .padding(2.dp),
+                        contentAlignment = if (autoPrivacy) Alignment.CenterEnd else Alignment.CenterStart,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(16.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color.White),
+                        )
+                    }
+                }
+            }
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "显示器",
+                text = s.fsDisplay,
                 color = RcInk.primary,
                 fontSize = 13.5.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -680,7 +804,7 @@ fun MonitorManagementSection(
                     modifier = Modifier.size(13.dp),
                 )
                 Text(
-                    text = "新建虚拟屏",
+                    text = s.createVirtualDisplay,
                     color = RcInk.primary,
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.Medium,
@@ -690,7 +814,7 @@ fun MonitorManagementSection(
 
         if (monitors.isEmpty()) {
             Text(
-                text = "当前没有可用显示器",
+                text = if (s.isEn) "No displays available" else "当前没有可用显示器",
                 color = RcInk.secondary,
                 fontSize = 12.sp,
             )
@@ -702,10 +826,10 @@ fun MonitorManagementSection(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(10.dp))
-                            .background(if (active) Color(0x260A84FF) else Color(0x14FFFFFF))
+                            .background(if (active) Color(0x1FFFFFFF) else Color(0x12FFFFFF))
                             .border(
-                                width = 0.6.dp,
-                                color = if (active) Color(0x660A84FF) else Color.Transparent,
+                                width = 0.75.dp,
+                                color = if (active) Color(0x42FFFFFF) else Color.Transparent,
                                 shape = RoundedCornerShape(10.dp),
                             )
                             .liquidPress(pressedScale = 0.97f) { onSelectMonitor(m.index) }
@@ -723,14 +847,15 @@ fun MonitorManagementSection(
                                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                             ) {
                                 Text(
-                                    text = m.displayTitle,
+                                    text = s.monitorTitle(m.index, m.primary, m.isVirtual, m.slot),
                                     color = RcInk.primary,
                                     fontSize = 13.sp,
                                     fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
-                                if (m.isVirtual && m.kindLabel.isNotEmpty()) {
+                                val kindText = s.monitorKind(m.kind)
+                                if (m.isVirtual && kindText.isNotEmpty()) {
                                     Box(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(4.dp))
@@ -738,7 +863,7 @@ fun MonitorManagementSection(
                                             .padding(horizontal = 4.dp, vertical = 1.dp),
                                     ) {
                                         Text(
-                                            text = m.kindLabel,
+                                            text = kindText,
                                             color = RcInk.secondary,
                                             fontSize = 10.sp,
                                             fontWeight = FontWeight.Medium,
@@ -764,7 +889,7 @@ fun MonitorManagementSection(
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Close,
-                                    contentDescription = "关闭虚拟屏",
+                                    contentDescription = s.closeVirtualDisplay,
                                     tint = RcInk.secondary,
                                     modifier = Modifier.size(13.dp),
                                 )

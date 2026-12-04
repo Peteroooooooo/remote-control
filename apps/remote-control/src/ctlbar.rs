@@ -26,6 +26,7 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+        Graphics::Gdi::{InvalidateRect, UpdateWindow},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
@@ -60,17 +61,19 @@ impl Drop for Bar {
 }
 
 /// Window units (96 DPI).
-const HEIGHT: i32 = 40;
-const RADIUS: i32 = 12;
-const MIN_BUTTON_W: i32 = 60;
+const HEIGHT: i32 = 36;
+const FLOAT_Y: i32 = 10;
+const MIN_BUTTON_W: i32 = 48;
 const BUTTON_H: i32 = 26;
-const TAB_W: i32 = 64;
-const TAB_H: i32 = 6;
+const BUTTON_R: i32 = 5;
+const TAB_W: i32 = 48;
+const TAB_H: i32 = 4;
+const TAB_Y: i32 = 5;
 /// Shown in full this long when the session starts.
 const FIRST_SHOW: Duration = Duration::from_millis(1500);
 /// Folds up this long after the pointer left.
 const LINGER: Duration = Duration::from_secs(1);
-const SLIDE: f32 = 0.26;
+const SLIDE: f32 = 0.24;
 
 const TIMER_ANIMATE: usize = 1;
 const TIMER_WATCH: usize = 2;
@@ -84,16 +87,63 @@ thread_local! {
     static HOOK: Cell<Option<HHOOK>> = const { Cell::new(None) };
 }
 
-const FILL: u32 = 0x1b1c20;
-const EDGE: u32 = 0x3a3c42;
-const RED: u32 = 0xe5534b;
-const DANGER: u32 = 0xff8a83;
+struct BarPal {
+    tint: u32,
+    tint_a: f32,
+    solid: u32,
+    text: u32,
+    clock: u32,
+    clock_a: f32,
+    red: u32,
+    dot_halo_a: f32,
+    stop_bg: u32,
+    stop_bg_a: f32,
+    stop_fg: u32,
+    stop_hot: u32,
+    stop_down: u32,
+}
+
+const BAR_DARK: BarPal = BarPal {
+    tint: 0x0b0e17,
+    tint_a: 0.16,
+    solid: 0x1b1d24,
+    text: 0xf5f5f7,
+    clock: 0xebebf5,
+    clock_a: 0.65,
+    red: 0xff453a,
+    dot_halo_a: 0.24,
+    stop_bg: 0xff453a,
+    stop_bg_a: 0.22,
+    stop_fg: 0xff756c,
+    stop_hot: 0xe03b31,
+    stop_down: 0xc42d24,
+};
+
+const BAR_LIGHT: BarPal = BarPal {
+    tint: 0xffffff,
+    tint_a: 0.38,
+    solid: 0xf3f4f7,
+    text: 0x1d1d1f,
+    clock: 0x3c3c43,
+    clock_a: 0.68,
+    red: 0xe0352b,
+    dot_halo_a: 0.16,
+    stop_bg: 0xff3b30,
+    stop_bg_a: 0.14,
+    stop_fg: 0xd92d20,
+    stop_hot: 0xe0352b,
+    stop_down: 0xc42820,
+};
+
+fn bar_pal() -> &'static BarPal {
+    if theme::light() { &BAR_LIGHT } else { &BAR_DARK }
+}
 
 struct State {
     name: String,
     on_click: Box<dyn Fn() + Send>,
     started: Instant,
-    /// Width in pixels, and the parts' places (from `layout`).
+    /// Width in pixels, and the parts' places (from `recompute_layout`).
     width: i32,
     text_w: i32,
     clock_w: i32,
@@ -110,6 +160,16 @@ struct State {
     shown_clock: String,
     x: i32,
     y: i32,
+    glass: bool,
+    bar_visible: bool,
+    tab_hwnd: isize,
+    tab_visible: bool,
+}
+
+impl State {
+    fn tab(&self) -> Option<HWND> {
+        (self.tab_hwnd != 0).then_some(HWND(self.tab_hwnd as *mut _))
+    }
 }
 
 /// Shows the bar until the returned value is dropped.
@@ -133,6 +193,10 @@ pub fn show(name: &str, on_click: impl Fn() + Send + 'static) -> Bar {
         shown_clock: String::new(),
         x: 0,
         y: 0,
+        glass: false,
+        bar_visible: false,
+        tab_hwnd: 0,
+        tab_visible: false,
     };
     let gone = Arc::new(AtomicBool::new(false));
     let (h, g) = (hwnd.clone(), gone.clone());
@@ -182,14 +246,27 @@ fn button_label() -> &'static str {
 
 fn recompute_layout(hwnd: HWND, st: &mut State) {
     let px = gdi::scale(hwnd);
-    let mut m = Canvas::offscreen(1, 1, rgb(FILL));
-    let f = m.font(px(14), false);
+    let pal = bar_pal();
+    let mut m = Canvas::offscreen(1, 1, rgb(pal.solid));
+    let f = m.font(px(12), false);
+    let clock_sample = if st.started.elapsed().as_secs() >= 3600 { "0:00:00" } else { "00:00" };
     st.text_w = m.text_width(&label(&st.name), f);
-    st.clock_w = m.text_width("00:00:00", f);
-    st.button_w = px(MIN_BUTTON_W).max(m.text_width(button_label(), f) + px(20));
-    st.width = px(30) + st.text_w + px(12) + st.clock_w + px(12) + st.button_w + px(8);
+    st.clock_w = m.text_width(clock_sample, f);
+    st.button_w = px(MIN_BUTTON_W).max(m.text_width(button_label(), f) + px(22));
+    let text_x = if is_en() { px(28) } else { px(26) };
+    st.width = text_x + st.text_w + px(8) + st.clock_w + px(14) + st.button_w + px(5);
     st.x = (unsafe { GetSystemMetrics(SM_CXSCREEN) } - st.width) / 2;
     st.y = 0;
+}
+
+unsafe extern "system" fn tab_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
 }
 
 fn run(mut st: State, hwnd_out: &AtomicIsize, gone: &AtomicBool) -> windows::core::Result<()> {
@@ -204,14 +281,28 @@ fn run(mut st: State, hwnd_out: &AtomicIsize, gone: &AtomicBool) -> windows::cor
             ..Default::default()
         };
         RegisterClassW(&wc);
-        let ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-        let hwnd = CreateWindowExW(ex, class, &HSTRING::from("remote control"), WS_POPUP, 0, 0, 10, 10, None, None, Some(inst.into()), None)?;
+        let tab_class = w!("remote-control-bar-tab");
+        let tab_wc = WNDCLASSW {
+            lpfnWndProc: Some(tab_wndproc),
+            hInstance: inst.into(),
+            lpszClassName: tab_class,
+            ..Default::default()
+        };
+        RegisterClassW(&tab_wc);
+
+        let ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let style = WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN;
+        let hwnd = CreateWindowExW(ex, class, &HSTRING::from("remote control"), style, 0, 0, 10, 10, None, None, Some(inst.into()), None)?;
+        st.glass = theme::floating_backdrop(hwnd);
+
+        let tab_ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+        let tab_hwnd = CreateWindowExW(tab_ex, tab_class, &HSTRING::from(""), WS_POPUP, 0, 0, 1, 1, None, None, Some(inst.into()), None)?;
+        st.tab_hwnd = tab_hwnd.0 as isize;
+
         recompute_layout(hwnd, &mut st);
         let ptr = Box::into_raw(Box::new(st));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-        draw(hwnd, &mut *ptr);
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        sync_windows(hwnd, &mut *ptr);
         SetTimer(Some(hwnd), TIMER_ANIMATE, 15, None);
         SetTimer(Some(hwnd), TIMER_WATCH, 50, None);
         hwnd_out.store(hwnd.0 as isize, Ordering::SeqCst);
@@ -242,50 +333,111 @@ fn eased(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 
-/// The button's place in the window, with the bar `off` pixels up.
-fn button_rect(st: &State, px: &impl Fn(i32) -> i32, off: i32) -> windows::Win32::Foundation::RECT {
+/// The button's place in the bar's client coordinates.
+fn button_rect(st: &State, px: &impl Fn(i32) -> i32) -> windows::Win32::Foundation::RECT {
     let (bw, bh) = (st.button_w, px(BUTTON_H));
-    let l = st.width - px(8) - bw;
-    let t = (px(HEIGHT) - bh) / 2 - off;
+    let l = st.width - px(5) - bw;
+    let t = (px(HEIGHT) - bh) / 2;
     rect(l, t, l + bw, t + bh)
 }
 
-fn offset(st: &State, px: &impl Fn(i32) -> i32) -> i32 {
-    ((1.0 - eased(st.t)) * (px(HEIGHT) + 2) as f32).round() as i32
+fn bar_y(st: &State, px: &impl Fn(i32) -> i32) -> i32 {
+    let travel = px(FLOAT_Y) + px(HEIGHT) + px(14);
+    let off = ((1.0 - eased(st.t)) * travel as f32).round() as i32;
+    st.y + px(FLOAT_Y) - off
 }
 
-fn draw(hwnd: HWND, st: &mut State) {
-    let px = gdi::scale(hwnd);
-    let (w, h) = (st.width, px(HEIGHT));
-    let off = offset(st, &px);
-    let mut c = Canvas::offscreen(w, h + 1, rgb(FILL));
-    let tab = [((w - px(TAB_W)) / 2) as f32, -(px(TAB_H) as f32), ((w + px(TAB_W)) / 2) as f32, px(TAB_H) as f32];
-    c.round(&rect(tab[0] as i32, 0, tab[2] as i32, px(TAB_H)), px(3), Some(rgb(RED)), None);
-    let r = px(RADIUS);
-    let pill = [0.0, (-off - r) as f32, w as f32, (h - off) as f32];
-    c.round(&rect(0, -off - r, w, h - off), r, Some(rgb(FILL)), Some((rgb(EDGE), 1)));
-    let cy = h / 2 - off;
-    c.circle(px(16), cy, px(4), Some(rgb(RED)), None);
-    let f = c.font(px(14), false);
-    c.text(&rect(px(30), cy - h / 2, px(30) + st.text_w + 2, cy + h / 2), &label(&st.name), f, gdi::TEXT, false);
-    st.shown_clock = clock(st.started.elapsed());
-    let cx = px(30) + st.text_w + px(12);
-    c.text(&rect(cx, cy - h / 2, cx + st.clock_w + 2, cy + h / 2), &st.shown_clock, f, gdi::DIM, false);
-    let b = button_rect(st, &px, off);
-    let fill = if st.hover_button {
-        if st.pressed { rgb(0x4a2b2c) } else { rgb(0x5a2f30) }
-    } else {
-        rgb(theme::BUTTON_HOVER)
+fn draw_tab(hwnd: HWND, st: &mut State, tab_a: f32) {
+    let Some(tab_hwnd) = st.tab() else {
+        return;
     };
-    c.round(&b, px(6), Some(fill), None);
-    c.text(&b, button_label(), f, rgb(DANGER), true);
-    let tab_a = 1.0 - eased(st.t);
-    let (rr, tr) = (r as f32, px(3) as f32);
-    c.present_layered(hwnd, st.x, st.y, |x, y| {
-        let a = coverage(pill, rr, x, y);
-        let t = coverage(tab, tr, x, y) * tab_a;
-        a + t * (1.0 - a)
+    if tab_a <= 0.01 {
+        if st.tab_visible {
+            unsafe {
+                let _ = ShowWindow(tab_hwnd, SW_HIDE);
+            }
+            st.tab_visible = false;
+        }
+        return;
+    }
+    let px = gdi::scale(hwnd);
+    let th = px(TAB_H).max(3);
+    let tw = px(TAB_W);
+    let pad = px(4);
+    let (w, h) = (tw + pad * 2, th + pad * 2);
+    let c = Canvas::offscreen(w, h, rgb(0x000000));
+    let tr = [pad as f32, pad as f32, (pad + tw) as f32, (pad + th) as f32];
+    let rad = th as f32 / 2.0;
+    c.present_layered_with(tab_hwnd, st.x + (st.width - w) / 2, st.y + px(TAB_Y) - pad, |x, y, _| {
+        let cov = coverage(tr, rad, x, y) * tab_a;
+        let a = cov * 0.80;
+        ([255.0 * a, 69.0 * a, 58.0 * a], a)
     });
+    if !st.tab_visible {
+        unsafe {
+            let _ = ShowWindow(tab_hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(tab_hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        st.tab_visible = true;
+    }
+}
+
+fn sync_windows(hwnd: HWND, st: &mut State) {
+    let px = gdi::scale(hwnd);
+    let e = eased(st.t);
+    let show_bar = e > 0.02;
+    if show_bar {
+        let y = bar_y(st, &px);
+        let h = px(HEIGHT);
+        unsafe {
+            let mut flags = SWP_NOACTIVATE;
+            if !st.bar_visible {
+                flags |= SWP_SHOWWINDOW;
+                st.bar_visible = true;
+            }
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), st.x, y, st.width, h, flags);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            let _ = UpdateWindow(hwnd);
+        }
+    } else if st.bar_visible {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        st.bar_visible = false;
+    }
+    draw_tab(hwnd, st, (1.0 - e * 1.4).clamp(0.0, 1.0));
+}
+
+fn paint_bar(hwnd: HWND, st: &mut State) {
+    let px = gdi::scale(hwnd);
+    let pal = bar_pal();
+    let (tint, tint_a) = if st.glass && theme::transparency_enabled() { (pal.tint, pal.tint_a) } else { (pal.solid, 1.0) };
+    let mut c = Canvas::begin_glass(hwnd, rgb(tint), tint_a);
+    let ph = px(HEIGHT);
+    let cy = ph / 2;
+    c.circle_alpha(px(15), cy, px(6), Some((rgb(pal.red), pal.dot_halo_a)), None);
+    c.circle(px(15), cy, px(3) + 1, Some(rgb(pal.red)), None);
+    let f = c.font(px(12), false);
+    let text_x = if is_en() { px(28) } else { px(26) };
+    c.text(&rect(text_x, 0, text_x + st.text_w + 2, ph), &label(&st.name), f, rgb(pal.text), false);
+    st.shown_clock = clock(st.started.elapsed());
+    let cx = text_x + st.text_w + px(8);
+    c.text_alpha(&rect(cx, 0, cx + st.clock_w + 2, ph), &st.shown_clock, f, rgb(pal.clock), pal.clock_a, false);
+    let b = button_rect(st, &px);
+    let (fill, fill_a, fg) = if st.hover_button {
+        (if st.pressed { pal.stop_down } else { pal.stop_hot }, 0.95, 0xffffff)
+    } else {
+        (pal.stop_bg, pal.stop_bg_a, pal.stop_fg)
+    };
+    c.round_alpha(&b, px(BUTTON_R), Some((rgb(fill), fill_a)), None);
+    c.text(&b, button_label(), f, rgb(fg), true);
+}
+
+fn repaint(hwnd: HWND) {
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+        let _ = UpdateWindow(hwnd);
+    }
 }
 
 unsafe fn state<'a>(hwnd: HWND) -> Option<&'a mut State> {
@@ -324,8 +476,8 @@ fn near(hwnd: HWND, st: &State) -> bool {
         return false;
     }
     let (l, r) = (st.x - px(40), st.x + st.width + px(40));
-    let at_edge = p.y >= st.y && p.y <= st.y + px(TAB_H) && p.x >= l && p.x < r;
-    let down = st.t > 0.5 && p.x >= st.x && p.x < st.x + st.width && p.y >= st.y && p.y < st.y + px(HEIGHT) + px(6);
+    let at_edge = p.y >= st.y && p.y <= st.y + px(TAB_Y + TAB_H + 5) && p.x >= l && p.x < r;
+    let down = st.t > 0.5 && p.x >= st.x && p.x < st.x + st.width && p.y >= st.y && p.y < st.y + px(FLOAT_Y + HEIGHT) + px(6);
     at_edge || down
 }
 
@@ -342,8 +494,16 @@ fn watch(hwnd: HWND, st: &mut State) {
             SetTimer(Some(hwnd), TIMER_ANIMATE, 15, None);
         }
     }
-    if st.t > 0.0 && clock(st.started.elapsed()) != st.shown_clock {
-        draw(hwnd, st);
+    if st.t > 0.0 {
+        let next = clock(st.started.elapsed());
+        if next != st.shown_clock {
+            if next.len() != st.shown_clock.len() {
+                recompute_layout(hwnd, st);
+                sync_windows(hwnd, st);
+            } else {
+                repaint(hwnd);
+            }
+        }
     }
 }
 
@@ -354,7 +514,7 @@ fn animate(hwnd: HWND, st: &mut State) {
     let target = if st.open { 1.0 } else { 0.0 };
     let step = dt / SLIDE;
     st.t = if st.t < target { (st.t + step).min(target) } else { (st.t - step).max(target) };
-    draw(hwnd, st);
+    sync_windows(hwnd, st);
     if st.t == target {
         unsafe {
             let _ = KillTimer(Some(hwnd), TIMER_ANIMATE);
@@ -365,12 +525,22 @@ fn animate(hwnd: HWND, st: &mut State) {
 fn on_button(hwnd: HWND, st: &State, lp: LPARAM) -> bool {
     let px = gdi::scale(hwnd);
     let (x, y) = ((lp.0 & 0xffff) as i16 as i32, ((lp.0 >> 16) & 0xffff) as i16 as i32);
-    st.t > 0.9 && gdi::inside(&button_rect(st, &px, offset(st, &px)), x, y)
+    st.t > 0.9 && gdi::inside(&button_rect(st, &px), x, y)
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            WM_NCCALCSIZE => LRESULT(0),
+            WM_NCHITTEST => LRESULT(HTCLIENT as isize),
+            WM_ERASEBKGND => LRESULT(1),
+            WM_NCACTIVATE => DefWindowProcW(hwnd, WM_NCACTIVATE, WPARAM(1), lp),
+            WM_PAINT => {
+                if let Some(s) = state(hwnd) {
+                    paint_bar(hwnd, s);
+                }
+                LRESULT(0)
+            }
             WM_TIMER => {
                 if let Some(s) = state(hwnd) {
                     match wp.0 {
@@ -394,7 +564,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let on = on_button(hwnd, s, lp);
                     if on != s.hover_button {
                         s.hover_button = on;
-                        draw(hwnd, s);
+                        repaint(hwnd);
                     }
                     let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
                     let _ = TrackMouseEvent(&mut t);
@@ -407,7 +577,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 {
                     s.hover_button = false;
                     s.pressed = false;
-                    draw(hwnd, s);
+                    repaint(hwnd);
                 }
                 LRESULT(0)
             }
@@ -416,7 +586,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     && on_button(hwnd, s, lp)
                 {
                     s.pressed = true;
-                    draw(hwnd, s);
+                    repaint(hwnd);
                 }
                 LRESULT(0)
             }
@@ -426,18 +596,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if was && on_button(hwnd, s, lp) {
                         (s.on_click)();
                     }
-                    draw(hwnd, s);
+                    repaint(hwnd);
                 }
                 LRESULT(0)
             }
             WM_DISPLAYCHANGE | WM_DPICHANGED => {
                 if let Some(s) = state(hwnd) {
                     recompute_layout(hwnd, s);
-                    draw(hwnd, s);
+                    sync_windows(hwnd, s);
+                }
+                LRESULT(0)
+            }
+            WM_SETTINGCHANGE => {
+                let light_changed = theme::refresh_light();
+                let trans_changed = theme::refresh_transparency();
+                if light_changed || trans_changed {
+                    theme::refresh_floating_backdrop(hwnd);
+                    repaint(hwnd);
                 }
                 LRESULT(0)
             }
             WM_CLOSE => {
+                if let Some(s) = state(hwnd)
+                    && let Some(tab) = s.tab()
+                {
+                    let _ = DestroyWindow(tab);
+                    s.tab_hwnd = 0;
+                }
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
             }

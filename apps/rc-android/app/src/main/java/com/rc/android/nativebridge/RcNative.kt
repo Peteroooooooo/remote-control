@@ -27,6 +27,7 @@ interface NativeCallback {
     fun onCursorPos(visible: Boolean, x: Int, y: Int)
     fun onVdriverStatus(status: Int, error: String)
     fun onVdisplayError(message: String)
+    fun onPrivacyScreenState(on: Boolean, error: String, allowed: Boolean)
     fun onVdisplayPref(prefJson: String)
     fun onRouteChanged(relayOnly: Boolean)
     fun onVideoFrame(codec: Int, key: Boolean, width: Int, height: Int, hostUs: Long, data: ByteArray)
@@ -45,6 +46,10 @@ object RcNative {
     /** [csv]: the current network's IPv4 addresses as "a.b.c.d/prefix" (which LAN addresses are reachable). */
     external fun nativeSetLocalSubnets(csv: String)
     external fun nativeSetDeviceName(name: String)
+    /** Hardware form factor: 3 = phone, 4 = tablet. */
+    external fun nativeSetSelfForm(form: Int)
+    /** Sets or clears a local display alias for peer [idHex]. Blank restores the peer's own name. */
+    external fun nativeRenameDevice(idHex: String, alias: String)
     external fun nativeTriggerScan()
     external fun nativeNetworkChanged()
     /** Sets the primary relay by URL; "" clears it (each connection picks the best relay). */
@@ -77,6 +82,8 @@ object RcNative {
     )
     external fun nativeCloseVirtualDisplay(id: String)
     external fun nativeInstallVirtualDisplayDriver()
+    external fun nativeSetPrivacyScreen(on: Boolean)
+    external fun nativeSetAutoPrivacy(idHex: String, on: Boolean)
     const val WIN_WATCH_OFF = 0
     const val WIN_WATCH_LIST = 1
     const val WIN_WATCH_FULL = 2

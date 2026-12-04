@@ -16,7 +16,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc,
-        atomic::{AtomicIsize, Ordering},
+        atomic::{AtomicIsize, AtomicU8, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -33,7 +33,7 @@ use egui_winit::winit::{
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
             Direct3D::{
                 D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0,
@@ -63,11 +63,24 @@ use windows::{
                 DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_SEQUENTIAL,
                 DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
             },
-            Gdi::{CreateSolidBrush, DeleteObject, HBRUSH},
+            Gdi::{CreateSolidBrush, DeleteObject, HBRUSH, InvalidateRect, ScreenToClient},
         },
-        UI::WindowsAndMessaging::{
-            CallWindowProcW, GCLP_HBRBACKGROUND, GWLP_WNDPROC, GetWindowLongPtrW, IsIconic, IsWindowVisible,
-            SetClassLongPtrW, SetWindowLongPtrW, WM_ERASEBKGND, WNDPROC,
+        UI::{
+            HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
+            Input::KeyboardAndMouse::{TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent},
+            WindowsAndMessaging::{
+                CallWindowProcW, EnableMenuItem, GCLP_HBRBACKGROUND, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC,
+                GetClientRect, GetSystemMenu, GetWindowLongPtrW, GetWindowLongW, GetWindowRect, HTCAPTION, HTCLIENT,
+                HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HTTOP, IsIconic, IsWindowVisible, IsZoomed, MF_BYCOMMAND,
+                MF_ENABLED, MF_GRAYED, MINMAXINFO, NCCALCSIZE_PARAMS, PostMessageW, SC_CLOSE, SC_KEYMENU,
+                SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, STYLESTRUCT, SWP_FRAMECHANGED,
+                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetClassLongPtrW, SetMenuDefaultItem,
+                SetWindowLongPtrW, SetWindowLongW, SetWindowPos, TPM_NONOTIFY, TPM_RETURNCMD, TrackPopupMenu,
+                WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED,
+                WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
+                WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCRBUTTONUP, WM_SETTINGCHANGE,
+                WM_STYLECHANGING, WM_SYSCOMMAND, WNDPROC, WS_SYSMENU,
+            },
         },
     },
     core::{Interface, s},
@@ -78,8 +91,30 @@ use crate::{gpu::compile_hlsl, theme};
 const _: () = assert!(size_of::<epaint::Vertex>() == 20);
 const _: () = assert!(size_of::<Color32>() == 4);
 
+/// Parameters for the D3D11 fullscreen ambient wash pass drawn underneath egui.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BgAmbient {
+    pub c1: [f32; 3],
+    pub c2: [f32; 3],
+    pub c3: [f32; 3],
+    pub base: [f32; 3],
+    pub base_alpha: f32,
+    pub glow_boost: f32,
+    pub angle_rad: f32,
+    pub vivid: f32,
+    /// `0` = Glow, `1` = Aurora, `2` = Beam.
+    pub style: u32,
+    /// True when Windows transparency is off (paints opaque solid + soft ambient gradient).
+    pub solid: bool,
+    /// Drift speed multiplier (rad/s) when animated.
+    pub motion_speed: f32,
+    /// True when 24 fps background-only drift should run while focused and visible.
+    pub animate: bool,
+}
+
 pub trait LobbyApp {
     fn clear_color(&self) -> [f32; 4];
+    fn bg_ambient(&self) -> BgAmbient;
     fn ui(&mut self, ui: &mut egui::Ui);
     fn on_close(&mut self, ctx: &egui::Context);
     fn on_exit(&mut self);
@@ -117,13 +152,338 @@ fn chrome_brush() -> HBRUSH {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The lobby's own title bar
+// ---------------------------------------------------------------------------
+//
+// The system's caption is folded into the client area (`WM_NCCALCSIZE`), so
+// the glass and the lobby's tint run up to the window's top edge; the left,
+// right and bottom frame stay the system's (resize edges, shadow, round
+// corners). The lobby draws the title bar (`ui.rs`); hit testing here makes
+// it move the window, and its buttons the caption buttons, so Windows 11
+// shows the snap layouts over the maximize button. `WS_SYSMENU` stays off:
+// with it, DWM draws its own caption buttons under the translucent tint.
+
+/// The title bar's height, and each caption button's width, in points.
+pub const CAPTION_H: f32 = 36.0;
+pub const CAPTION_BTN_W: f32 = 46.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CaptionBtn {
+    Min,
+    Max,
+    Close,
+}
+
+impl CaptionBtn {
+    fn from_hit(hit: u32) -> Option<Self> {
+        match hit {
+            HTMINBUTTON => Some(Self::Min),
+            HTMAXBUTTON => Some(Self::Max),
+            HTCLOSE => Some(Self::Close),
+            _ => None,
+        }
+    }
+
+    fn code(b: Option<Self>) -> u8 {
+        match b {
+            None => 0,
+            Some(Self::Min) => 1,
+            Some(Self::Max) => 2,
+            Some(Self::Close) => 3,
+        }
+    }
+
+    fn of_code(c: u8) -> Option<Self> {
+        match c {
+            1 => Some(Self::Min),
+            2 => Some(Self::Max),
+            3 => Some(Self::Close),
+            _ => None,
+        }
+    }
+}
+
+/// The caption button under the pointer, and the one pressed: the pointer
+/// over them is non-client, so egui never sees it.
+static CAPTION_HOT: AtomicU8 = AtomicU8::new(0);
+static CAPTION_DOWN: AtomicU8 = AtomicU8::new(0);
+static LOBBY_HWND: AtomicIsize = AtomicIsize::new(0);
+/// The lobby's smallest client size in points (`WM_GETMINMAXINFO`).
+static MIN_W: AtomicU32 = AtomicU32::new(0);
+static MIN_H: AtomicU32 = AtomicU32::new(0);
+
+pub fn caption_hot() -> Option<CaptionBtn> {
+    CaptionBtn::of_code(CAPTION_HOT.load(Ordering::Relaxed))
+}
+
+pub fn maximized() -> bool {
+    let h = LOBBY_HWND.load(Ordering::Relaxed);
+    h != 0 && unsafe { IsZoomed(HWND(h as *mut _)) }.as_bool()
+}
+
+/// Re-applies the DWM dark/light frame & border to the lobby window and schedules a repaint.
+pub fn refresh_frame() {
+    let h = LOBBY_HWND.load(Ordering::Relaxed);
+    if h != 0 {
+        let hwnd = HWND(h as *mut _);
+        theme::lobby_frame(hwnd);
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
+/// The frame's thickness at the left, right and bottom: what the system
+/// keeps around the client area of a resizable window.
+fn frame_insets(hwnd: HWND) -> (i32, i32, i32) {
+    let mut r = RECT::default();
+    unsafe {
+        let style = WINDOW_STYLE(GetWindowLongW(hwnd, GWL_STYLE) as u32);
+        let ex = WINDOW_EX_STYLE(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32);
+        let _ = AdjustWindowRectExForDpi(&mut r, style, false, ex, GetDpiForWindow(hwnd));
+    }
+    (-r.left, r.right, r.bottom)
+}
+
+fn client_size(hwnd: HWND) -> (i32, i32) {
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut r);
+    }
+    (r.right - r.left, r.bottom - r.top)
+}
+
+/// Gives the window the client size `w` × `h` (physical), keeping its place.
+fn set_client_size(hwnd: HWND, w: i32, h: i32) {
+    let (cw, ch) = client_size(hwnd);
+    if (cw, ch) == (w, h) {
+        return;
+    }
+    let mut wr = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(hwnd, &mut wr);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            wr.right - wr.left + w - cw,
+            wr.bottom - wr.top + h - ch,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// What the pointer at `screen` is over, for a point in the client area.
+fn caption_hit(hwnd: HWND, screen: POINT) -> u32 {
+    let mut pt = screen;
+    unsafe {
+        let _ = ScreenToClient(hwnd, &mut pt);
+    }
+    let s = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0;
+    if pt.y < 0 || pt.y as f32 >= CAPTION_H * s {
+        return HTCLIENT;
+    }
+    // The top edge still resizes, as thick as the frame on the other sides.
+    if !unsafe { IsZoomed(hwnd) }.as_bool() && pt.y < frame_insets(hwnd).2 {
+        return HTTOP;
+    }
+    let from_right = (client_size(hwnd).0 - 1 - pt.x) as f32 / s;
+    match (from_right / CAPTION_BTN_W).floor() as i32 {
+        0 => HTCLOSE,
+        1 => HTMAXBUTTON,
+        2 => HTMINBUTTON,
+        _ => HTCAPTION,
+    }
+}
+
+fn set_caption_hot(hwnd: HWND, b: Option<CaptionBtn>) {
+    if CAPTION_HOT.swap(CaptionBtn::code(b), Ordering::Relaxed) != CaptionBtn::code(b) {
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
+fn caption_click(hwnd: HWND, b: CaptionBtn) {
+    let (msg, cmd) = match b {
+        CaptionBtn::Min => (WM_SYSCOMMAND, SC_MINIMIZE),
+        CaptionBtn::Max if unsafe { IsZoomed(hwnd) }.as_bool() => (WM_SYSCOMMAND, SC_RESTORE),
+        CaptionBtn::Max => (WM_SYSCOMMAND, SC_MAXIMIZE),
+        CaptionBtn::Close => (WM_CLOSE, 0),
+    };
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), msg, WPARAM(cmd as usize), LPARAM(0));
+    }
+}
+
+/// The window menu (move, size, maximize…), which `WS_SYSMENU` being off
+/// takes away from the title bar's right click and from Alt+Space.
+fn system_menu(hwnd: HWND, x: i32, y: i32) {
+    unsafe {
+        let menu = GetSystemMenu(hwnd, false);
+        if menu.is_invalid() {
+            return;
+        }
+        let zoomed = IsZoomed(hwnd).as_bool();
+        let on = |b: bool| if b { MF_ENABLED } else { MF_GRAYED };
+        let _ = EnableMenuItem(menu, SC_RESTORE, MF_BYCOMMAND | on(zoomed));
+        let _ = EnableMenuItem(menu, SC_MOVE, MF_BYCOMMAND | on(!zoomed));
+        let _ = EnableMenuItem(menu, SC_SIZE, MF_BYCOMMAND | on(!zoomed));
+        let _ = EnableMenuItem(menu, SC_MINIMIZE, MF_BYCOMMAND | MF_ENABLED);
+        let _ = EnableMenuItem(menu, SC_MAXIMIZE, MF_BYCOMMAND | on(!zoomed));
+        let _ = EnableMenuItem(menu, SC_CLOSE, MF_BYCOMMAND | MF_ENABLED);
+        let _ = SetMenuDefaultItem(menu, SC_CLOSE, 0);
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, x, y, None, hwnd, None).0;
+        if cmd == SC_CLOSE as i32 {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        } else if cmd != 0 {
+            let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(cmd as usize), LPARAM(0));
+        }
+    }
+}
+
 unsafe extern "system" fn no_erase_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_ERASEBKGND {
         return LRESULT(1);
     }
     let orig = ORIG_WNDPROC.load(Ordering::Acquire);
     let proc_fn: WNDPROC = unsafe { std::mem::transmute(orig) };
-    unsafe { CallWindowProcW(proc_fn, hwnd, msg, wparam, lparam) }
+    let call = |w: WPARAM| unsafe { CallWindowProcW(proc_fn, hwnd, msg, w, lparam) };
+    let screen = || POINT { x: (lparam.0 & 0xffff) as i16 as i32, y: ((lparam.0 >> 16) & 0xffff) as i16 as i32 };
+    match msg {
+        WM_STYLECHANGING if wparam.0 as i32 == GWL_STYLE.0 => {
+            // winit puts the style back whenever it changes a flag.
+            let ss = lparam.0 as *mut STYLESTRUCT;
+            unsafe { (*ss).styleNew &= !WS_SYSMENU.0 };
+        }
+        WM_NCCALCSIZE if wparam.0 != 0 => {
+            // The system's frame without its caption. Maximized, the window
+            // hangs past the screen by the frame's thickness on every side:
+            // the top keeps that much out of view too.
+            let params = lparam.0 as *mut NCCALCSIZE_PARAMS;
+            let top = unsafe { (*params).rgrc[0].top };
+            let r = call(wparam);
+            let inset = if unsafe { IsZoomed(hwnd) }.as_bool() { frame_insets(hwnd).2 } else { 0 };
+            unsafe { (*params).rgrc[0].top = top + inset };
+            return r;
+        }
+        WM_NCHITTEST => {
+            let r = call(wparam);
+            if r.0 as u32 == HTCLIENT {
+                return LRESULT(caption_hit(hwnd, screen()) as isize);
+            }
+            return r;
+        }
+        WM_NCMOUSEMOVE => {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE | TME_NONCLIENT,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            unsafe {
+                let _ = TrackMouseEvent(&mut tme);
+            }
+            set_caption_hot(hwnd, CaptionBtn::from_hit(wparam.0 as u32));
+        }
+        WM_NCMOUSELEAVE => {
+            CAPTION_DOWN.store(0, Ordering::Relaxed);
+            set_caption_hot(hwnd, None);
+        }
+        // The system would draw its old caption buttons while one is held.
+        WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK => {
+            if let Some(b) = CaptionBtn::from_hit(wparam.0 as u32) {
+                CAPTION_DOWN.store(CaptionBtn::code(Some(b)), Ordering::Relaxed);
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                return LRESULT(0);
+            }
+        }
+        WM_NCLBUTTONUP => {
+            if let Some(b) = CaptionBtn::from_hit(wparam.0 as u32) {
+                let down = CAPTION_DOWN.swap(0, Ordering::Relaxed);
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                if down == CaptionBtn::code(Some(b)) {
+                    caption_click(hwnd, b);
+                }
+                return LRESULT(0);
+            }
+        }
+        WM_NCRBUTTONUP if wparam.0 as u32 == HTCAPTION => {
+            let p = screen();
+            system_menu(hwnd, p.x, p.y);
+            return LRESULT(0);
+        }
+        WM_SYSCOMMAND if (wparam.0 as u32 & 0xfff0) == SC_KEYMENU && lparam.0 == ' ' as isize => {
+            let mut wr = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(hwnd, &mut wr);
+            }
+            let s = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0;
+            system_menu(hwnd, wr.left + frame_insets(hwnd).0, wr.top + (CAPTION_H * s) as i32);
+            return LRESULT(0);
+        }
+        WM_GETMINMAXINFO => {
+            // winit counts the caption that is no longer there.
+            let r = call(wparam);
+            let (mw, mh) = (MIN_W.load(Ordering::Relaxed), MIN_H.load(Ordering::Relaxed));
+            if mw > 0 {
+                let s = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0;
+                let (l, rr, b) = frame_insets(hwnd);
+                let mmi = lparam.0 as *mut MINMAXINFO;
+                unsafe {
+                    (*mmi).ptMinTrackSize = POINT {
+                        x: (mw as f32 * s).round() as i32 + l + rr,
+                        y: (mh as f32 * s).round() as i32 + b,
+                    };
+                }
+            }
+            return r;
+        }
+        WM_DPICHANGED => {
+            // winit keeps the client size in points but sizes the window for
+            // a caption; take that off again.
+            let old = client_size(hwnd);
+            let old_dpi = unsafe { GetDpiForWindow(hwnd) };
+            let r = call(wparam);
+            let new_dpi = (wparam.0 & 0xffff) as u32;
+            if old_dpi != 0 && new_dpi != old_dpi && !unsafe { IsZoomed(hwnd) }.as_bool() {
+                let k = new_dpi as f32 / old_dpi as f32;
+                set_client_size(hwnd, (old.0 as f32 * k).round() as i32, (old.1 as f32 * k).round() as i32);
+            }
+            return r;
+        }
+        _ => {}
+    }
+    // Windows swaps the backdrop for a plain colour while the window is
+    // inactive. Telling the frame it is always active keeps the backdrop; the
+    // title bar then always looks active too.
+    if msg == WM_NCACTIVATE && theme::has_backdrop() {
+        return call(WPARAM(1));
+    }
+    // System appearance or transparency changed (light/dark, "Transparency
+    // effects", or "Show accent color on title bars"), or window re-activated
+    // after returning from Windows Settings: re-apply frame attributes and
+    // repaint so the lobby switches live.
+    if msg == WM_DWMCOLORIZATIONCOLORCHANGED
+        || msg == WM_SETTINGCHANGE
+        || (msg == WM_ACTIVATE && (wparam.0 & 0xffff) != 0)
+    {
+        let light_changed = theme::refresh_light();
+        let trans_changed = theme::refresh_transparency();
+        if light_changed || trans_changed || msg == WM_DWMCOLORIZATIONCOLORCHANGED {
+            theme::lobby_frame(hwnd);
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        }
+    }
+    call(wparam)
 }
 
 fn install_no_erase(hwnd: HWND) {
@@ -193,11 +553,135 @@ float4 ps_main(VsOut i) : SV_Target {
 }
 "#;
 
+const BG_HLSL: &str = r#"
+cbuffer BgCbuf : register(b0) {
+    float4 c1_alpha;    // rgb = c1, w = base_alpha
+    float4 c2_boost;    // rgb = c2, w = glow_boost
+    float4 c3_vivid;    // rgb = c3, w = vivid (0..1)
+    float4 base_solid;  // rgb = base, w = solid (0 or 1)
+    float4 motion_info; // x = angle_rad, y = time, z = drift (0 or 1), w = style (0, 1, 2)
+};
+
+struct BgVsOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+
+BgVsOut vs_bg(uint id : SV_VertexID) {
+    BgVsOut o;
+    float2 p = float2((id == 1) ? 3.0 : -1.0, (id == 2) ? -3.0 : 1.0);
+    o.pos = float4(p, 0.0, 1.0);
+    o.uv = float2((p.x + 1.0) * 0.5, (1.0 - p.y) * 0.5);
+    return o;
+}
+
+float4 ps_bg(BgVsOut i) : SV_Target {
+    float2 uv = i.uv;
+    float base_a = c1_alpha.w;
+    float glow_boost = c2_boost.w;
+    float vivid = c3_vivid.w;
+    float is_solid = base_solid.w;
+    float ang = motion_info.x;
+    float t = motion_info.y;
+    float drift = motion_info.z;
+    float style = motion_info.w;
+
+    float3 rgb = base_solid.rgb;
+    float a = base_a;
+
+    if (vivid > 0.001) {
+        float ca = cos(ang);
+        float sa = sin(ang);
+        float w1 = 0.0;
+        float w2 = 0.0;
+        float w3 = 0.0;
+
+        if (style < 0.5) {
+            float2 o1 = float2(0.5 + 0.42 * ca + drift * 0.14 * sin(t * 0.65),
+                               0.5 + 0.42 * sa + drift * 0.12 * cos(t * 0.52));
+            float2 o2 = float2(0.5 - 0.44 * ca + drift * 0.15 * cos(t * 0.48 + 1.4),
+                               0.5 - 0.44 * sa + drift * 0.13 * sin(t * 0.61 + 0.8));
+            float2 o3 = float2(0.5 - 0.32 * sa + drift * 0.16 * sin(t * 0.41 + 2.6),
+                               0.5 + 0.32 * ca + drift * 0.14 * cos(t * 0.57 + 2.1));
+            float2 d1 = (uv - o1) * float2(1.15, 0.95);
+            float2 d2 = (uv - o2) * float2(1.10, 0.95);
+            float2 d3 = (uv - o3) * float2(1.25, 1.05);
+            w1 = exp(-dot(d1, d1) * 3.1);
+            w2 = exp(-dot(d2, d2) * 3.4);
+            w3 = exp(-dot(d3, d3) * 4.2) * 0.75;
+        } else if (style < 1.5) {
+            float2 d = uv - 0.5;
+            float rx = d.x * ca + d.y * sa;
+            float ry = -d.x * sa + d.y * ca;
+            float wave1 = sin(rx * 3.2 + t * 0.85) * 0.16 + cos(rx * 5.1 - t * 0.55) * 0.07;
+            float wave2 = cos(rx * 2.7 - t * 0.65 + 1.2) * 0.18;
+            float b1 = exp(-pow((ry + 0.12 - wave1) * 3.1, 2.0));
+            float b2 = exp(-pow((ry - 0.18 - wave2) * 3.3, 2.0));
+            float along = saturate(rx + 0.55);
+            w1 = b1 * (1.0 - along * 0.55);
+            w2 = b2 * (0.45 + along * 0.55);
+            w3 = (b1 * b2) * 1.2 + exp(-pow((ry - 0.02 + wave1 * 0.5) * 2.6, 2.0)) * 0.45;
+        } else {
+            float2 d = uv - 0.5;
+            float rx = d.x * ca + d.y * sa + 0.5;
+            float ry = -d.x * sa + d.y * ca;
+            float sway = drift * sin(t * 0.55) * 0.08;
+            float ray = saturate(rx + sway);
+            w1 = pow(ray, 1.55) * 0.95;
+            w2 = pow(1.0 - ray, 1.7) * 0.72;
+            w3 = exp(-pow((ry - sway * 1.4) * 2.5, 2.0)) * sin(ray * 3.14159265) * 0.55;
+        }
+
+        float w_sum = w1 + w2 + w3;
+        if (w_sum > 0.001) {
+            float inv_w = 1.0 / max(1.0, w_sum);
+            float3 g = (c1_alpha.rgb * w1 + c2_boost.rgb * w2 + c3_vivid.rgb * w3) * inv_w;
+            float mix_a = min(0.82, min(1.0, w_sum) * glow_boost);
+            if (is_solid > 0.5) {
+                rgb = lerp(base_solid.rgb, g, mix_a);
+                a = 1.0;
+            } else {
+                float out_a = mix_a + base_a * (1.0 - mix_a);
+                rgb = (g * mix_a + base_solid.rgb * base_a * (1.0 - mix_a)) / max(out_a, 1e-4);
+                a = min(0.68, out_a);
+            }
+        }
+    }
+
+    // Premultiplied alpha + interleaved gradient noise dithering (zero 8-bit banding).
+    float3 premul = rgb * a;
+    float noise = frac(52.9829189 * frac(0.06711056 * i.pos.x + 0.00583715 * i.pos.y));
+    float dither = (noise - 0.5) * (0.95 / 255.0);
+    premul = clamp(premul + dither * a, 0.0, a);
+    return float4(premul, a);
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BgCbuf {
+    c1_alpha: [f32; 4],
+    c2_boost: [f32; 4],
+    c3_vivid: [f32; 4],
+    base_solid: [f32; 4],
+    motion_info: [f32; 4],
+}
+const _: () = assert!(size_of::<BgCbuf>() == 80);
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Locals {
     screen_size_in_points: [f32; 2],
     _pad: [f32; 2],
+}
+
+#[derive(Clone, Copy)]
+struct DrawCall {
+    scissor: RECT,
+    tex: TextureId,
+    index_offset: u32,
+    index_count: u32,
+    vertex_offset: i32,
 }
 
 struct GpuTexture {
@@ -218,10 +702,14 @@ struct GpuCore {
     rtv: Option<ID3D11RenderTargetView>,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
+    bg_vs: ID3D11VertexShader,
+    bg_ps: ID3D11PixelShader,
     input_layout: ID3D11InputLayout,
     blend: ID3D11BlendState,
     rast: ID3D11RasterizerState,
+    bg_rast: ID3D11RasterizerState,
     cbuf: ID3D11Buffer,
+    bg_cbuf: ID3D11Buffer,
     vb: Option<(ID3D11Buffer, usize)>,
     ib: Option<(ID3D11Buffer, usize)>,
     samplers: HashMap<(u8, u8, u8), ID3D11SamplerState>,
@@ -235,6 +723,9 @@ struct Renderer {
     textures: HashMap<TextureId, GpuTexture>,
     scratch_verts: Vec<epaint::Vertex>,
     scratch_indices: Vec<u32>,
+    cached_draws: Vec<DrawCall>,
+    cached_locals: Locals,
+    has_cached_frame: bool,
 }
 
 fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext, D3D_FEATURE_LEVEL)> {
@@ -310,12 +801,18 @@ fn create_gpu_core(hwnd: HWND, size: (u32, u32)) -> Result<GpuCore> {
 
     let vs_blob = compile_hlsl(HLSL, s!("vs_main"), s!("vs_4_0"))?;
     let ps_blob = compile_hlsl(HLSL, s!("ps_main"), s!("ps_4_0"))?;
+    let bg_vs_blob = compile_hlsl(BG_HLSL, s!("vs_bg"), s!("vs_4_0"))?;
+    let bg_ps_blob = compile_hlsl(BG_HLSL, s!("ps_bg"), s!("ps_4_0"))?;
 
-    let (vs, ps, input_layout, blend, rast, cbuf) = unsafe {
+    let (vs, ps, bg_vs, bg_ps, input_layout, blend, rast, bg_rast, cbuf, bg_cbuf) = unsafe {
         let mut vs = None;
         device.CreateVertexShader(&vs_blob, None, Some(&mut vs)).context("CreateVertexShader")?;
         let mut ps = None;
         device.CreatePixelShader(&ps_blob, None, Some(&mut ps)).context("CreatePixelShader")?;
+        let mut bg_vs = None;
+        device.CreateVertexShader(&bg_vs_blob, None, Some(&mut bg_vs)).context("CreateVertexShader(bg)")?;
+        let mut bg_ps = None;
+        device.CreatePixelShader(&bg_ps_blob, None, Some(&mut bg_ps)).context("CreatePixelShader(bg)")?;
 
         let elements = [
             D3D11_INPUT_ELEMENT_DESC {
@@ -375,6 +872,16 @@ fn create_gpu_core(hwnd: HWND, size: (u32, u32)) -> Result<GpuCore> {
         let mut rast = None;
         device.CreateRasterizerState(&rast_desc, Some(&mut rast)).context("CreateRasterizerState")?;
 
+        let bg_rast_desc = D3D11_RASTERIZER_DESC {
+            FillMode: D3D11_FILL_SOLID,
+            CullMode: D3D11_CULL_NONE,
+            ScissorEnable: false.into(),
+            DepthClipEnable: false.into(),
+            ..Default::default()
+        };
+        let mut bg_rast = None;
+        device.CreateRasterizerState(&bg_rast_desc, Some(&mut bg_rast)).context("CreateRasterizerState(bg)")?;
+
         let cbuf_desc = D3D11_BUFFER_DESC {
             ByteWidth: size_of::<Locals>() as u32,
             Usage: D3D11_USAGE_DYNAMIC,
@@ -385,13 +892,27 @@ fn create_gpu_core(hwnd: HWND, size: (u32, u32)) -> Result<GpuCore> {
         let mut cbuf = None;
         device.CreateBuffer(&cbuf_desc, None, Some(&mut cbuf)).context("CreateBuffer(cbuf)")?;
 
+        let bg_cbuf_desc = D3D11_BUFFER_DESC {
+            ByteWidth: size_of::<BgCbuf>() as u32,
+            Usage: D3D11_USAGE_DYNAMIC,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+            ..Default::default()
+        };
+        let mut bg_cbuf = None;
+        device.CreateBuffer(&bg_cbuf_desc, None, Some(&mut bg_cbuf)).context("CreateBuffer(bg_cbuf)")?;
+
         (
             vs.context("null VS")?,
             ps.context("null PS")?,
+            bg_vs.context("null bg VS")?,
+            bg_ps.context("null bg PS")?,
             input_layout.context("null input layout")?,
             blend.context("null blend")?,
             rast.context("null rast")?,
+            bg_rast.context("null bg rast")?,
             cbuf.context("null cbuf")?,
+            bg_cbuf.context("null bg_cbuf")?,
         )
     };
 
@@ -402,10 +923,14 @@ fn create_gpu_core(hwnd: HWND, size: (u32, u32)) -> Result<GpuCore> {
         rtv: Some(rtv),
         vs,
         ps,
+        bg_vs,
+        bg_ps,
         input_layout,
         blend,
         rast,
+        bg_rast,
         cbuf,
+        bg_cbuf,
         vb: None,
         ib: None,
         samplers: HashMap::new(),
@@ -507,6 +1032,9 @@ impl Renderer {
             textures: HashMap::new(),
             scratch_verts: Vec::new(),
             scratch_indices: Vec::new(),
+            cached_draws: Vec::new(),
+            cached_locals: Locals { screen_size_in_points: [1.0, 1.0], _pad: [0.0, 0.0] },
+            has_cached_frame: false,
         })
     }
 
@@ -533,6 +1061,7 @@ impl Renderer {
         }
         self.gpu = new_gpu;
         self.textures = rebuilt;
+        self.has_cached_frame = false;
         Ok(())
     }
 
@@ -569,6 +1098,7 @@ impl Renderer {
         }
         self.size = (width, height);
         self.gpu.rtv = Some(create_rtv(&self.gpu.device, &self.gpu.swap)?);
+        self.has_cached_frame = false;
         Ok(())
     }
 
@@ -637,9 +1167,144 @@ impl Renderer {
         Ok(slot.as_ref().expect("created above").0.clone())
     }
 
+    /// Draws the fullscreen ambient wash triangle directly onto the bound RTV (blending disabled).
+    fn draw_bg(&self, bg: &BgAmbient, bg_time: f32) -> Result<()> {
+        let (w, h) = self.size;
+        let cbuf_val = BgCbuf {
+            c1_alpha: [bg.c1[0], bg.c1[1], bg.c1[2], bg.base_alpha],
+            c2_boost: [bg.c2[0], bg.c2[1], bg.c2[2], bg.glow_boost],
+            c3_vivid: [bg.c3[0], bg.c3[1], bg.c3[2], bg.vivid],
+            base_solid: [bg.base[0], bg.base[1], bg.base[2], if bg.solid { 1.0 } else { 0.0 }],
+            motion_info: [
+                bg.angle_rad,
+                bg_time,
+                if bg.motion_speed > 0.0 { 1.0 } else { 0.0 },
+                bg.style as f32,
+            ],
+        };
+        unsafe {
+            let ctx = &self.gpu.ctx;
+            let rtv = self.gpu.rtv.as_ref().expect("rtv ensured");
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(&self.gpu.bg_cbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                .context("Map(bg_cbuf)")?;
+            std::ptr::copy_nonoverlapping(&cbuf_val, mapped.pData as *mut BgCbuf, 1);
+            ctx.Unmap(&self.gpu.bg_cbuf, 0);
+
+            ctx.IASetInputLayout(None);
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx.VSSetShader(&self.gpu.bg_vs, None);
+            ctx.PSSetShader(&self.gpu.bg_ps, None);
+            ctx.PSSetConstantBuffers(0, Some(&[Some(self.gpu.bg_cbuf.clone())]));
+            ctx.RSSetState(&self.gpu.bg_rast);
+            ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: w as f32,
+                Height: h as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]));
+            ctx.OMSetBlendState(None, None, u32::MAX);
+            ctx.OMSetDepthStencilState(None, 0);
+            ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            ctx.Draw(3, 0);
+        }
+        Ok(())
+    }
+
+    /// Replays the cached GPU VB/IB and draw calls over the already-drawn background.
+    fn replay_egui_draws(&mut self) -> Result<()> {
+        if self.cached_draws.is_empty() {
+            return Ok(());
+        }
+        let Some((vb, _)) = &self.gpu.vb else {
+            return Ok(());
+        };
+        let Some((ib, _)) = &self.gpu.ib else {
+            return Ok(());
+        };
+        let (w, h) = self.size;
+        unsafe {
+            let ctx = &self.gpu.ctx;
+            let rtv = self.gpu.rtv.as_ref().expect("rtv ensured");
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(&self.gpu.cbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                .context("Map(cbuf)")?;
+            std::ptr::copy_nonoverlapping(&self.cached_locals, mapped.pData as *mut Locals, 1);
+            ctx.Unmap(&self.gpu.cbuf, 0);
+
+            let stride = size_of::<epaint::Vertex>() as u32;
+            let offset = 0u32;
+            ctx.IASetInputLayout(&self.gpu.input_layout);
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx.IASetVertexBuffers(0, 1, Some(&Some(vb.clone())), Some(&stride), Some(&offset));
+            ctx.IASetIndexBuffer(ib, DXGI_FORMAT_R32_UINT, 0);
+            ctx.VSSetShader(&self.gpu.vs, None);
+            ctx.VSSetConstantBuffers(0, Some(&[Some(self.gpu.cbuf.clone())]));
+            ctx.PSSetShader(&self.gpu.ps, None);
+            ctx.RSSetState(&self.gpu.rast);
+            ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: w as f32,
+                Height: h as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]));
+            ctx.OMSetBlendState(&self.gpu.blend, None, u32::MAX);
+            ctx.OMSetDepthStencilState(None, 0);
+            ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+
+            let mut bound_tex: Option<TextureId> = None;
+            for call in &self.cached_draws {
+                let Some(tex) = self.textures.get(&call.tex) else {
+                    continue;
+                };
+                if bound_tex != Some(call.tex) {
+                    let smp = get_or_create_sampler(&self.gpu.device, &mut self.gpu.samplers, tex.options)?;
+                    ctx.PSSetShaderResources(0, Some(&[Some(tex.srv.clone())]));
+                    ctx.PSSetSamplers(0, Some(&[Some(smp.clone())]));
+                    bound_tex = Some(call.tex);
+                }
+                ctx.RSSetScissorRects(Some(&[call.scissor]));
+                ctx.DrawIndexed(call.index_count, call.index_offset, call.vertex_offset);
+            }
+            ctx.PSSetShaderResources(0, Some(&[None]));
+            ctx.OMSetRenderTargets(Some(&[None]), None);
+        }
+        Ok(())
+    }
+
+    /// Background-only animation tick (~24 fps): updates only the 80-byte bg cbuf
+    /// and replays cached GPU egui buffers with zero CPU layout/tessellation.
+    fn paint_bg_only(&mut self, bg: &BgAmbient, bg_time: f32) -> Result<()> {
+        if !self.has_cached_frame {
+            return Ok(());
+        }
+        if self.gpu.rtv.is_none() {
+            self.gpu.rtv = Some(create_rtv(&self.gpu.device, &self.gpu.swap)?);
+        }
+        self.draw_bg(bg, bg_time)?;
+        self.replay_egui_draws()?;
+        unsafe {
+            let hr = self.gpu.swap.Present(1, DXGI_PRESENT(0));
+            if hr.is_err() {
+                if is_device_lost(hr) {
+                    self.recreate_after_device_lost()?;
+                } else {
+                    hr.ok().context("Present(bg)")?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn paint(
         &mut self,
         clear_color: [f32; 4],
+        bg: &BgAmbient,
+        bg_time: f32,
         pixels_per_point: f32,
         textures_delta: &egui::TexturesDelta,
         primitives: &[egui::ClippedPrimitive],
@@ -659,14 +1324,7 @@ impl Renderer {
         // Flatten all meshes into a single VB + IB upload per frame.
         self.scratch_verts.clear();
         self.scratch_indices.clear();
-        struct DrawCall {
-            scissor: RECT,
-            tex: TextureId,
-            index_offset: u32,
-            index_count: u32,
-            vertex_offset: i32,
-        }
-        let mut draws = Vec::with_capacity(primitives.len());
+        self.cached_draws.clear();
         for prim in primitives {
             let epaint::Primitive::Mesh(mesh) = &prim.primitive else {
                 continue;
@@ -690,7 +1348,7 @@ impl Renderer {
             let index_offset = self.scratch_indices.len() as u32;
             self.scratch_verts.extend_from_slice(&mesh.vertices);
             self.scratch_indices.extend_from_slice(&mesh.indices);
-            draws.push(DrawCall {
+            self.cached_draws.push(DrawCall {
                 scissor: RECT { left, top, right, bottom },
                 tex: mesh.texture_id,
                 index_offset,
@@ -699,37 +1357,27 @@ impl Renderer {
             });
         }
 
-        unsafe {
-            let ctx = &self.gpu.ctx;
-            let rtv = self.gpu.rtv.as_ref().expect("rtv ensured above");
-            ctx.ClearRenderTargetView(rtv, &clear_color);
-
-            if !draws.is_empty() {
-                let locals = Locals {
-                    screen_size_in_points: [w as f32 / ppp, h as f32 / ppp],
-                    _pad: [0.0, 0.0],
-                };
-                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                ctx.Map(&self.gpu.cbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
-                    .context("Map(cbuf)")?;
-                std::ptr::copy_nonoverlapping(&locals, mapped.pData as *mut Locals, 1);
-                ctx.Unmap(&self.gpu.cbuf, 0);
-
-                let vb_bytes = std::mem::size_of_val(self.scratch_verts.as_slice());
-                let ib_bytes = std::mem::size_of_val(self.scratch_indices.as_slice());
-                let vb = Self::ensure_dynamic_buffer(
-                    &self.gpu.device,
-                    &mut self.gpu.vb,
-                    vb_bytes,
-                    D3D11_BIND_VERTEX_BUFFER.0 as u32,
-                )?;
-                let ib = Self::ensure_dynamic_buffer(
-                    &self.gpu.device,
-                    &mut self.gpu.ib,
-                    ib_bytes,
-                    D3D11_BIND_INDEX_BUFFER.0 as u32,
-                )?;
-
+        if !self.cached_draws.is_empty() {
+            self.cached_locals = Locals {
+                screen_size_in_points: [w as f32 / ppp, h as f32 / ppp],
+                _pad: [0.0, 0.0],
+            };
+            let vb_bytes = std::mem::size_of_val(self.scratch_verts.as_slice());
+            let ib_bytes = std::mem::size_of_val(self.scratch_indices.as_slice());
+            let vb = Self::ensure_dynamic_buffer(
+                &self.gpu.device,
+                &mut self.gpu.vb,
+                vb_bytes,
+                D3D11_BIND_VERTEX_BUFFER.0 as u32,
+            )?;
+            let ib = Self::ensure_dynamic_buffer(
+                &self.gpu.device,
+                &mut self.gpu.ib,
+                ib_bytes,
+                D3D11_BIND_INDEX_BUFFER.0 as u32,
+            )?;
+            unsafe {
+                let ctx = &self.gpu.ctx;
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 ctx.Map(&vb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped)).context("Map(vb)")?;
                 std::ptr::copy_nonoverlapping(
@@ -747,47 +1395,21 @@ impl Renderer {
                     ib_bytes,
                 );
                 ctx.Unmap(&ib, 0);
-
-                let stride = size_of::<epaint::Vertex>() as u32;
-                let offset = 0u32;
-                ctx.IASetInputLayout(&self.gpu.input_layout);
-                ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                ctx.IASetVertexBuffers(0, 1, Some(&Some(vb)), Some(&stride), Some(&offset));
-                ctx.IASetIndexBuffer(&ib, DXGI_FORMAT_R32_UINT, 0);
-                ctx.VSSetShader(&self.gpu.vs, None);
-                ctx.VSSetConstantBuffers(0, Some(&[Some(self.gpu.cbuf.clone())]));
-                ctx.PSSetShader(&self.gpu.ps, None);
-                ctx.RSSetState(&self.gpu.rast);
-                ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
-                    TopLeftX: 0.0,
-                    TopLeftY: 0.0,
-                    Width: w as f32,
-                    Height: h as f32,
-                    MinDepth: 0.0,
-                    MaxDepth: 1.0,
-                }]));
-                ctx.OMSetBlendState(&self.gpu.blend, None, u32::MAX);
-                ctx.OMSetDepthStencilState(None, 0);
-                ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
-
-                let mut bound_tex: Option<TextureId> = None;
-                for call in &draws {
-                    let Some(tex) = self.textures.get(&call.tex) else {
-                        continue;
-                    };
-                    if bound_tex != Some(call.tex) {
-                        let smp = get_or_create_sampler(&self.gpu.device, &mut self.gpu.samplers, tex.options)?;
-                        ctx.PSSetShaderResources(0, Some(&[Some(tex.srv.clone())]));
-                        ctx.PSSetSamplers(0, Some(&[Some(smp.clone())]));
-                        bound_tex = Some(call.tex);
-                    }
-                    ctx.RSSetScissorRects(Some(&[call.scissor]));
-                    ctx.DrawIndexed(call.index_count, call.index_offset, call.vertex_offset);
-                }
-                ctx.PSSetShaderResources(0, Some(&[None]));
-                ctx.OMSetRenderTargets(Some(&[None]), None);
             }
+        }
 
+        if bg.vivid > 0.001 {
+            self.draw_bg(bg, bg_time)?;
+        } else {
+            unsafe {
+                let rtv = self.gpu.rtv.as_ref().expect("rtv ensured above");
+                self.gpu.ctx.ClearRenderTargetView(rtv, &clear_color);
+            }
+        }
+        self.replay_egui_draws()?;
+        self.has_cached_frame = true;
+
+        unsafe {
             let hr = self.gpu.swap.Present(sync_interval, DXGI_PRESENT(0));
             if hr.is_err() {
                 if is_device_lost(hr) {
@@ -799,6 +1421,9 @@ impl Renderer {
         }
 
         for id in &textures_delta.free {
+            if self.cached_draws.iter().any(|c| c.tex == *id) {
+                self.has_cached_frame = false;
+            }
             self.textures.remove(id);
         }
         Ok(())
@@ -808,6 +1433,8 @@ impl Renderer {
 // ---------------------------------------------------------------------------
 // winit + egui-winit runner
 // ---------------------------------------------------------------------------
+
+const BG_FRAME_INTERVAL: Duration = Duration::from_millis(42); // ~24 fps
 
 struct ActiveHost<A: LobbyApp> {
     window: Arc<Window>,
@@ -822,6 +1449,10 @@ struct ActiveHost<A: LobbyApp> {
     /// size so an immediately following `WM_PAINT` does not paint a duplicate
     /// frame unless egui or input actually asked for another one.
     skip_next_redraw: bool,
+    window_focused: bool,
+    bg_time: f32,
+    bg_last_step: Instant,
+    next_bg_tick: Option<Instant>,
 }
 
 impl<A: LobbyApp> ActiveHost<A> {
@@ -835,6 +1466,23 @@ impl<A: LobbyApp> ActiveHost<A> {
 
     fn is_window_drawable(&self) -> bool {
         unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() }
+    }
+
+    fn advance_bg_time(&mut self, bg: &BgAmbient) {
+        let now = Instant::now();
+        if bg.animate && self.window_focused && self.is_window_drawable() {
+            let dt = now.saturating_duration_since(self.bg_last_step).as_secs_f32().min(0.1);
+            self.bg_time = (self.bg_time + dt * bg.motion_speed) % 10_000.0;
+        }
+        self.bg_last_step = now;
+    }
+
+    fn update_bg_schedule(&mut self, bg: &BgAmbient) {
+        if bg.animate && self.window_focused && self.is_window_drawable() {
+            self.next_bg_tick = Some(Instant::now() + BG_FRAME_INTERVAL);
+        } else {
+            self.next_bg_tick = None;
+        }
     }
 
     fn paint(&mut self, event_loop: &ActiveEventLoop, in_resize: bool) {
@@ -894,11 +1542,13 @@ impl<A: LobbyApp> ActiveHost<A> {
         let ppp = full_output.pixels_per_point;
         let primitives = self.egui_ctx.tessellate(full_output.shapes, ppp);
         let clear = self.app.clear_color();
+        let bg = self.app.bg_ambient();
+        self.advance_bg_time(&bg);
         // During live resize, Present(0, 0) copies synchronously to the DWM
         // redirection surface without stalling the modal drag loop; normal
         // frames VSync with Present(1, 0).
         let sync_interval = if in_resize { 0 } else { 1 };
-        if let Err(e) = self.renderer.paint(clear, ppp, &full_output.textures_delta, &primitives, sync_interval) {
+        if let Err(e) = self.renderer.paint(clear, &bg, self.bg_time, ppp, &full_output.textures_delta, &primitives, sync_interval) {
             crate::log!("lobby paint failed: {e:#}");
             match self.renderer.recover() {
                 Ok(true) => {
@@ -909,6 +1559,7 @@ impl<A: LobbyApp> ActiveHost<A> {
                 Err(e) => crate::log!("lobby: graphics device lost, not made again: {e:#}"),
             }
         }
+        self.update_bg_schedule(&bg);
 
         if repaint_delay == Duration::ZERO {
             self.schedule_repaint(Instant::now());
@@ -932,7 +1583,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> Runner<A, F> {
             .with_title(self.cfg.title)
             .with_inner_size(LogicalSize::new(self.cfg.inner_size[0], self.cfg.inner_size[1]))
             .with_min_inner_size(LogicalSize::new(self.cfg.min_inner_size[0], self.cfg.min_inner_size[1]))
-            .with_theme(Some(Theme::Dark))
+            .with_theme(Some(if theme::light() { Theme::Light } else { Theme::Dark }))
             .with_visible(false);
         let window = Arc::new(event_loop.create_window(attrs).context("create lobby window")?);
 
@@ -942,7 +1593,30 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> Runner<A, F> {
         };
 
         install_no_erase(hwnd);
+        LOBBY_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+        MIN_W.store(self.cfg.min_inner_size[0] as u32, Ordering::Relaxed);
+        MIN_H.store(self.cfg.min_inner_size[1] as u32, Ordering::Relaxed);
+        // The frame again, now without its caption (and `WS_SYSMENU`), and
+        // the client size asked for: winit sized the window for a caption.
+        unsafe {
+            let style = GetWindowLongW(hwnd, GWL_STYLE);
+            SetWindowLongW(hwnd, GWL_STYLE, style & !(WS_SYSMENU.0 as i32));
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        let s = window.scale_factor();
+        set_client_size(hwnd, (self.cfg.inner_size[0] * s).round() as i32, (self.cfg.inner_size[1] * s).round() as i32);
         theme::frame(hwnd, theme::CHROME);
+        theme::lobby_frame(hwnd);
+        // Acrylic behind the window where the system has it; opaque otherwise.
+        theme::backdrop(hwnd);
         theme::set_icon(hwnd);
         super::tray::set_window(hwnd);
 
@@ -961,7 +1635,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> Runner<A, F> {
             ViewportId::ROOT,
             event_loop,
             Some(window.scale_factor() as f32),
-            Some(Theme::Dark),
+            Some(if theme::light() { Theme::Light } else { Theme::Dark }),
             Some(renderer.max_texture_side()),
         );
 
@@ -981,6 +1655,10 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> Runner<A, F> {
             app,
             next_repaint: None,
             skip_next_redraw: false,
+            window_focused: true,
+            bg_time: 0.0,
+            bg_last_step: Instant::now(),
+            next_bg_tick: None,
         };
 
         // Paint the first frame while hidden so the window appears already
@@ -1034,6 +1712,16 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
                     host.skip_next_redraw = host.next_repaint.is_none_or(|t| t > Instant::now());
                 }
             }
+            WindowEvent::Focused(focused) => {
+                host.window_focused = focused;
+                host.bg_last_step = Instant::now();
+                let bg = host.app.bg_ambient();
+                host.update_bg_schedule(&bg);
+                let resp = host.egui_state.on_window_event(&host.window, &event);
+                if resp.repaint {
+                    host.schedule_repaint(Instant::now());
+                }
+            }
             WindowEvent::RedrawRequested => {
                 if host.skip_next_redraw {
                     host.skip_next_redraw = false;
@@ -1067,18 +1755,42 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
             return;
         };
         host.skip_next_redraw = false;
-        if let Some(when) = host.next_repaint {
-            let now = Instant::now();
-            if when <= now {
-                host.next_repaint = None;
-                // Hidden in the tray or minimized: no frame until shown again
-                // (showing paints it).
-                if host.is_window_drawable() {
-                    host.window.request_redraw();
-                }
+        let now = Instant::now();
+        let mut requested_full = false;
+        if let Some(when) = host.next_repaint
+            && when <= now
+        {
+            host.next_repaint = None;
+            // Hidden in the tray or minimized: no frame until shown again
+            // (showing paints it).
+            if host.is_window_drawable() {
+                host.window.request_redraw();
+                requested_full = true;
             }
         }
-        event_loop.set_control_flow(match host.next_repaint {
+        if !requested_full
+            && let Some(bg_when) = host.next_bg_tick
+            && bg_when <= now
+        {
+            let bg = host.app.bg_ambient();
+            if bg.animate && host.window_focused && host.is_window_drawable() && host.renderer.has_cached_frame {
+                host.advance_bg_time(&bg);
+                if let Err(e) = host.renderer.paint_bg_only(&bg, host.bg_time) {
+                    crate::log!("lobby bg paint failed: {e:#}");
+                    if let Ok(true) = host.renderer.recover() {
+                        host.schedule_repaint(Instant::now());
+                    }
+                }
+                host.next_bg_tick = Some(Instant::now() + BG_FRAME_INTERVAL);
+            } else {
+                host.next_bg_tick = None;
+            }
+        }
+        let wake = match (host.next_repaint, host.next_bg_tick) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        event_loop.set_control_flow(match wake {
             Some(when) => ControlFlow::WaitUntil(when),
             None => ControlFlow::Wait,
         });
@@ -1104,4 +1816,17 @@ where
         return Err(err);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lobby_and_bg_ambient_hlsl_shaders_compile() {
+        assert!(!compile_hlsl(HLSL, s!("vs_main"), s!("vs_4_0")).unwrap().is_empty());
+        assert!(!compile_hlsl(HLSL, s!("ps_main"), s!("ps_4_0")).unwrap().is_empty());
+        assert!(!compile_hlsl(BG_HLSL, s!("vs_bg"), s!("vs_4_0")).unwrap().is_empty());
+        assert!(!compile_hlsl(BG_HLSL, s!("ps_bg"), s!("ps_4_0")).unwrap().is_empty());
+    }
 }

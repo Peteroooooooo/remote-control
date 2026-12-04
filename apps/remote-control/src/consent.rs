@@ -2,8 +2,13 @@
 //! (`target-plan` 2). It runs on its own thread with its own message loop,
 //! so the lobby and the service's helper can both show it; in the helper the
 //! thread first joins the input desktop, where the user is. Enter does
-//! nothing (a key typed by chance must not let anyone in); Esc and the close
-//! button refuse; no answer within the countdown refuses too.
+//! nothing (a key typed by chance must not let anyone in); Esc refuses; no
+//! answer within the countdown refuses too.
+//!
+//! It looks like the lobby's dialogs (`docs/redesign`): a solid card with a
+//! thin edge and a soft shadow, drawn into a layered window so the corners
+//! and the shadow are its own. It fades in growing slightly, and pulses once
+//! when the lobby points at it ([`peek`]).
 
 use std::{
     sync::{
@@ -16,22 +21,21 @@ use std::{
 use tokio::sync::oneshot;
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
-        Graphics::Gdi::InvalidateRect,
+        Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
+            HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{
                 GetCapture, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
             },
             WindowsAndMessaging::*,
         },
     },
-    core::{HSTRING, w},
+    core::{HSTRING, PCWSTR, w},
 };
 
 use crate::{
-    gdi::{self, Canvas, rect},
+    gdi::{Canvas, coverage, rect, rgb},
     i18n::{is_en, tr},
     log, theme,
 };
@@ -41,6 +45,8 @@ pub enum Kind {
     /// Not in the device list: met with a connection code, or on the LAN.
     New { via_code: bool },
     Trusted,
+    /// Headless / closed-lobby request to remember each other (`meet::EVENT_ASK`).
+    Remember,
 }
 
 /// Only allow or deny: the popup never changes what the device is to this
@@ -74,10 +80,33 @@ impl Asking {
     }
 }
 
+const CLASS: PCWSTR = w!("remote-control-consent");
+/// Asks the popup to pulse; let through from other processes (the lobby,
+/// when the service's helper shows it).
+const WM_PEEK: u32 = WM_APP + 1;
+
+/// Brings the popup forward and makes it pulse once: the lobby's "Show" on
+/// its banner. Nothing if no popup is open on this desktop.
+pub fn peek() {
+    unsafe {
+        if let Ok(h) = FindWindowW(CLASS, PCWSTR::null()) {
+            // The lobby was just clicked, so it may hand the foreground on.
+            let _ = SetForegroundWindow(h);
+            let _ = PostMessageW(Some(h), WM_PEEK, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hit {
     Allow,
     Deny,
+}
+
+#[derive(Clone, Copy)]
+enum Anim {
+    Open,
+    Peek,
 }
 
 struct Popup {
@@ -86,33 +115,216 @@ struct Popup {
     hover: Option<Hit>,
     pressed: Option<Hit>,
     left_s: u32,
-    wait_s: u32,
     shown_at: Instant,
     tx: Option<oneshot::Sender<Answer>>,
+    anim: Option<(Anim, Instant)>,
+    /// The buttons in window units from the card's corner (they fit their
+    /// text, so measured once the window's scaling is known).
+    buttons: [(Hit, [f32; 4]); 2],
+    /// The window on the screen, in pixels.
+    at: (i32, i32),
+    size: (i32, i32),
 }
 
 /// Ignore accidental clicks on "允许" right after the popup appears.
 const COOLDOWN: Duration = Duration::from_millis(300);
 
-/// The client area in window units.
-const WIDTH: i32 = 440;
-const HEIGHT: i32 = 164;
-/// The countdown bar.
-const AMBER: windows::Win32::Foundation::COLORREF = gdi::rgb(0xd29922);
+/// The card in window units (96 DPI).
+const WIDTH: f32 = 440.0;
+const HEIGHT: f32 = 130.0;
+const RADIUS: f32 = 12.0;
+const PAD: f32 = 22.0;
+/// Room around the card for its shadow and for the pulse.
+const SIDE: f32 = 44.0;
+const TOP: f32 = 26.0;
+const BOTTOM: f32 = 66.0;
+
+const OPEN: Duration = Duration::from_millis(160);
+const PEEK: Duration = Duration::from_millis(500);
+
+const TIMER: usize = 1;
+const ANIM_TIMER: usize = 2;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+/// The colours, after the demo's dialog in each theme (solid, so the text
+/// stays sharp).
+struct Look {
+    bg: COLORREF,
+    title: COLORREF,
+    body: COLORREF,
+    /// Button fill, hover fill, text, and optional 1px outline.
+    deny: ([COLORREF; 3], Option<COLORREF>),
+    allow: ([COLORREF; 3], Option<COLORREF>),
+    /// The thin edge around the card: colour, opacity.
+    edge: ([f32; 3], f32),
+    /// The shadow: opacity, how far down, how soft (CSS blur).
+    shadow: (f32, f32, f32),
+}
+
+fn look() -> Look {
+    // Allow: follows the active theme accent (soft sky/glacier blue by default).
+    // Deny: alert red tint + subtle crimson border + red text.
+    let is_light = theme::light();
+    let derived = theme::derive_theme(theme::axes(), is_light);
+    if is_light {
+        let (allow_base, allow_hover) = if derived.tinted {
+            (theme::rgb_u32(derived.accent), theme::rgb_u32(derived.accent_hi))
+        } else {
+            (0x167be8, 0x2888f2)
+        };
+        Look {
+            bg: rgb(0xfbfbfc),
+            title: rgb(0x1d1d1f),
+            body: rgb(0x727277),
+            deny: ([rgb(0xfdebec), rgb(0xfad9db), rgb(0xd92d20)], Some(rgb(0xf2b8bc))),
+            allow: ([rgb(allow_base), rgb(allow_hover), rgb(0xffffff)], None),
+            edge: ([0.0; 3], 0.12),
+            shadow: (0.22, 16.0, 40.0),
+        }
+    } else {
+        let (allow_base, allow_hover) = if derived.tinted {
+            (theme::rgb_u32(derived.accent_lo), theme::rgb_u32(derived.accent))
+        } else {
+            (0x3484e0, 0x4694ee)
+        };
+        Look {
+            bg: rgb(0x24252c),
+            title: rgb(0xf5f5f7),
+            body: rgb(0xa3a4ad),
+            deny: ([rgb(0x47282c), rgb(0x592e33), rgb(0xff6b63)], Some(rgb(0x78383f))),
+            allow: ([rgb(allow_base), rgb(allow_hover), rgb(0xffffff)], None),
+            edge: ([255.0; 3], 0.10),
+            shadow: (0.45, 18.0, 48.0),
+        }
+    }
+}
+
+fn allow_label(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Remember => tr("同意", "Agree"),
+        _ => tr("允许", "Allow"),
+    }
+}
+
+fn deny_label() -> &'static str {
+    tr("拒绝", "Deny")
+}
+
+/// Pixels per window unit.
+fn dpi_k(hwnd: HWND) -> f32 {
+    unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0
+}
+
+/// Window units on the card to window pixels, the card grown by `scale`
+/// around its centre.
+struct Geo {
+    k: f32,
+    cx: f32,
+    cy: f32,
+}
+
+impl Geo {
+    fn new(dpi: f32, scale: f32) -> Geo {
+        Geo { k: dpi * scale, cx: (SIDE + WIDTH / 2.0) * dpi, cy: (TOP + HEIGHT / 2.0) * dpi }
+    }
+
+    fn x(&self, v: f32) -> f32 {
+        self.cx + (v - WIDTH / 2.0) * self.k
+    }
+
+    fn y(&self, v: f32) -> f32 {
+        self.cy + (v - HEIGHT / 2.0) * self.k
+    }
+
+    fn rect(&self, [l, t, r, b]: [f32; 4]) -> RECT {
+        rect(self.x(l).round() as i32, self.y(t).round() as i32, self.x(r).round() as i32, self.y(b).round() as i32)
+    }
+
+    /// A window pixel back to window units on the card.
+    fn back(&self, x: f32, y: f32) -> (f32, f32) {
+        ((x - self.cx) / self.k + WIDTH / 2.0, (y - self.cy) / self.k + HEIGHT / 2.0)
+    }
+}
 
 impl Popup {
-    /// Where the buttons go, in window units: 拒绝, then 允许 on the right.
-    fn layout(&self) -> [(Hit, RECT); 2] {
-        let by = HEIGHT - 20 - 36;
-        let allow = rect(WIDTH - 24 - 100, by, WIDTH - 24, by + 36);
-        let deny = rect(allow.left - 10 - 92, by, allow.left - 10, by + 36);
-        [(Hit::Deny, deny), (Hit::Allow, allow)]
+    /// 拒绝, then 允许/同意 at the right edge: 30 high, at least 76 wide, 8 apart.
+    fn layout(dpi: f32, kind: Kind) -> [(Hit, [f32; 4]); 2] {
+        let mut m = Canvas::offscreen(1, 1, COLORREF(0));
+        let f = m.font_weight((13.0 * dpi).round() as i32, 600);
+        let width = |s: &str| (m.text_width(s, f) as f32 / dpi + 28.0).max(76.0);
+        let (top, bottom) = (82.0, 112.0);
+        let allow_r = WIDTH - PAD;
+        let allow_l = allow_r - width(allow_label(kind));
+        let deny_r = allow_l - 8.0;
+        let deny_l = deny_r - width(deny_label());
+        [(Hit::Deny, [deny_l, top, deny_r, bottom]), (Hit::Allow, [allow_l, top, allow_r, bottom])]
+    }
+
+    /// How large and how opaque the card is now, and whether that is still
+    /// changing.
+    fn motion(&self) -> (f32, f32, bool) {
+        let Some((anim, since)) = self.anim else { return (1.0, 1.0, false) };
+        let t = since.elapsed().as_secs_f32();
+        match anim {
+            // From 98% and clear, eased out (`consent-in`).
+            Anim::Open => {
+                let t = t / OPEN.as_secs_f32();
+                if t >= 1.0 {
+                    return (1.0, 1.0, false);
+                }
+                let e = ease_out(t);
+                (0.98 + 0.02 * e, e, true)
+            }
+            // Up to 102.5% at 30% of the way and back (`consent-peek`).
+            Anim::Peek => {
+                let t = t / PEEK.as_secs_f32();
+                if t >= 1.0 {
+                    return (1.0, 1.0, false);
+                }
+                let s = if t < 0.3 { 1.0 + 0.025 * ease_out(t / 0.3) } else { 1.025 - 0.025 * ease_out((t - 0.3) / 0.7) };
+                (s, 1.0, true)
+            }
+        }
     }
 
     fn hit(&self, hwnd: HWND, x: i32, y: i32) -> Option<Hit> {
-        let px = gdi::scale(hwnd);
-        self.layout().into_iter().find(|(_, r)| gdi::inside(&rect(px(r.left), px(r.top), px(r.right), px(r.bottom)), x, y)).map(|(h, _)| h)
+        let g = Geo::new(dpi_k(hwnd), self.motion().0);
+        let (x, y) = g.back(x as f32 + 0.5, y as f32 + 0.5);
+        self.buttons.iter().find(|(_, [l, t, r, b])| x >= *l && x < *r && y >= *t && y < *b).map(|(h, _)| *h)
     }
+}
+
+/// CSS `ease-out`: cubic-bezier(0, 0, .58, 1).
+fn ease_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    let curve = |u: f32, p1: f32, p2: f32| 3.0 * (1.0 - u) * (1.0 - u) * u * p1 + 3.0 * (1.0 - u) * u * u * p2 + u * u * u;
+    // Find where on the curve x is t, then read y there.
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..20 {
+        let mid = (lo + hi) / 2.0;
+        if curve(mid, 0.0, 0.58) < t {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    curve((lo + hi) / 2.0, 0.0, 1.0)
+}
+
+/// The error function (Abramowitz and Stegun 7.1.26, within 2e-7): how a
+/// blurred edge falls off.
+fn erf(x: f32) -> f32 {
+    let (s, x) = (x.signum(), x.abs());
+    let t = 1.0 / (1.0 + 0.327_591_1 * x);
+    let poly = ((((1.061_405_4 * t - 1.453_152) * t + 1.421_413_7) * t - 0.284_496_74) * t + 0.254_829_6) * t;
+    s * (1.0 - poly * (-x * x).exp())
+}
+
+/// How much of a blurred span `a..b` (CSS blur `sigma` = blur / 2) reaches
+/// the point `v`.
+fn blurred(v: f32, a: f32, b: f32, sigma: f32) -> f32 {
+    let k = 1.0 / (sigma * std::f32::consts::SQRT_2);
+    0.5 * (erf((v - a) * k) - erf((v - b) * k))
 }
 
 /// Shows the popup; the answer arrives on `Asking::rx`.
@@ -121,7 +333,19 @@ pub fn ask(name: &str, kind: Kind, wait: Duration) -> Asking {
     let cancelled = Arc::new(AtomicBool::new(false));
     let (tx, rx) = oneshot::channel();
     let wait_s = wait.as_secs().max(1) as u32;
-    let popup = Popup { name: name.to_string(), kind, hover: None, pressed: None, left_s: wait_s, wait_s, shown_at: Instant::now(), tx: Some(tx) };
+    let popup = Popup {
+        name: name.to_string(),
+        kind,
+        hover: None,
+        pressed: None,
+        left_s: wait_s,
+        shown_at: Instant::now(),
+        tx: Some(tx),
+        anim: None,
+        buttons: [(Hit::Deny, [0.0; 4]), (Hit::Allow, [0.0; 4])],
+        at: (0, 0),
+        size: (1, 1),
+    };
     let (h, c) = (hwnd.clone(), cancelled.clone());
     let r = std::thread::Builder::new().name("consent".into()).spawn(move || {
         if let Err(e) = crate::desktop::follow() {
@@ -137,9 +361,6 @@ pub fn ask(name: &str, kind: Kind, wait: Duration) -> Asking {
     Asking { hwnd, cancelled, rx }
 }
 
-const TIMER: usize = 1;
-const WM_MOUSELEAVE: u32 = 0x02A3;
-
 fn run(mut popup: Popup, hwnd_out: &AtomicIsize, cancelled: &AtomicBool) -> windows::core::Result<()> {
     unsafe {
         if cancelled.load(Ordering::SeqCst) {
@@ -149,27 +370,26 @@ fn run(mut popup: Popup, hwnd_out: &AtomicIsize, cancelled: &AtomicBool) -> wind
             return Ok(());
         }
         let inst = GetModuleHandleW(None)?;
-        let class = w!("remote-control-consent");
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
             hInstance: inst.into(),
-            lpszClassName: class,
+            lpszClassName: CLASS,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             hIcon: theme::icon(),
             ..Default::default()
         };
         RegisterClassW(&wc);
         let ptr = Box::into_raw(Box::new(popup));
-        let style = WS_CAPTION | WS_SYSMENU;
+        // Unowned, so it has a taskbar button to find it by (and to flash).
         let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST,
-            class,
+            WS_EX_LAYERED | WS_EX_TOPMOST,
+            CLASS,
             &HSTRING::from(tr("远程控制", "Remote Control")),
-            style,
+            WS_POPUP,
             0,
             0,
-            100,
-            100,
+            1,
+            1,
             None,
             None,
             Some(inst.into()),
@@ -184,21 +404,29 @@ fn run(mut popup: Popup, hwnd_out: &AtomicIsize, cancelled: &AtomicBool) -> wind
                 return Err(e);
             }
         };
-        theme::frame(hwnd, theme::CHROME);
-        let px = gdi::scale(hwnd);
-        let mut r = RECT { left: 0, top: 0, right: px(WIDTH), bottom: px(HEIGHT) };
-        let dpi = GetDpiForWindow(hwnd).max(96);
-        let _ = AdjustWindowRectExForDpi(&mut r, style, false, WS_EX_TOPMOST, dpi);
-        let (w, h) = (r.right - r.left, r.bottom - r.top);
-        let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         if cancelled.load(Ordering::SeqCst) {
             finish(hwnd, Answer::Cancelled);
             return Ok(());
         }
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), (sw - w) / 2, (sh - h) / 2, w, h, SWP_SHOWWINDOW);
+        let _ = ChangeWindowMessageFilterEx(hwnd, WM_PEEK, MSGFLT_ALLOW, None);
+        let dpi = dpi_k(hwnd);
+        let size = (((WIDTH + 2.0 * SIDE) * dpi).round() as i32, ((HEIGHT + TOP + BOTTOM) * dpi).round() as i32);
+        // The card, not the shadow around it, in the middle of the screen.
+        let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+        let at = (sw / 2 - ((SIDE + WIDTH / 2.0) * dpi).round() as i32, sh / 2 - ((TOP + HEIGHT / 2.0) * dpi).round() as i32);
+        if let Some(p) = self::popup(hwnd) {
+            p.buttons = Popup::layout(dpi, p.kind);
+            p.at = at;
+            p.size = size;
+            p.anim = Some((Anim::Open, Instant::now()));
+            draw(hwnd, p);
+        }
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
         if let Some(p) = self::popup(hwnd) {
             p.shown_at = Instant::now();
+            p.anim = Some((Anim::Open, Instant::now()));
         }
+        SetTimer(Some(hwnd), ANIM_TIMER, 10, None);
         if !SetForegroundWindow(hwnd).as_bool() {
             let _ = FlashWindow(hwnd, true);
         }
@@ -246,20 +474,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
-            WM_PAINT => {
-                if let Some(p) = popup(hwnd) {
-                    paint(hwnd, p);
-                }
-                LRESULT(0)
-            }
-            WM_ERASEBKGND => LRESULT(1),
             WM_MOUSEMOVE => {
                 if let Some(p) = popup(hwnd) {
                     let (x, y) = xy(lp);
                     let h = p.hit(hwnd, x, y);
                     if h != p.hover {
                         p.hover = h;
-                        let _ = InvalidateRect(Some(hwnd), None, false);
+                        draw(hwnd, p);
                     }
                     let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
                     let _ = TrackMouseEvent(&mut t);
@@ -270,7 +491,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if let Some(p) = popup(hwnd) {
                     let changed = p.hover.take().is_some() || p.pressed.take().is_some();
                     if changed {
-                        let _ = InvalidateRect(Some(hwnd), None, false);
+                        draw(hwnd, p);
                     }
                 }
                 LRESULT(0)
@@ -279,7 +500,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if let Some(p) = popup(hwnd)
                     && p.pressed.take().is_some()
                 {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    draw(hwnd, p);
                 }
                 LRESULT(0)
             }
@@ -297,7 +518,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                     if h != p.pressed {
                         p.pressed = h;
-                        let _ = InvalidateRect(Some(hwnd), None, false);
+                        draw(hwnd, p);
                     }
                     if h.is_some() {
                         SetCapture(hwnd);
@@ -312,10 +533,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if GetCapture() == hwnd {
                     let _ = ReleaseCapture();
                 }
+                // Capture changes may have drawn already; the popup is still ours.
+                let Some(p) = popup(hwnd) else { return LRESULT(0) };
                 let hit_now = p.hit(hwnd, x, y);
                 if hit_now == Some(Hit::Allow) && p.shown_at.elapsed() < COOLDOWN {
                     if was.is_some() {
-                        let _ = InvalidateRect(Some(hwnd), None, false);
+                        draw(hwnd, p);
                     }
                     return LRESULT(0);
                 }
@@ -327,12 +550,29 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         Hit::Deny => finish(hwnd, Answer::Deny),
                     }
                 } else if was.is_some() {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    draw(hwnd, p);
                 }
                 LRESULT(0)
             }
             WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => {
                 finish(hwnd, Answer::Deny);
+                LRESULT(0)
+            }
+            WM_PEEK => {
+                if let Some(p) = popup(hwnd) {
+                    p.anim = Some((Anim::Peek, Instant::now()));
+                    SetTimer(Some(hwnd), ANIM_TIMER, 10, None);
+                    draw(hwnd, p);
+                }
+                let _ = SetForegroundWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == ANIM_TIMER => {
+                if let Some(p) = popup(hwnd)
+                    && !draw(hwnd, p)
+                {
+                    let _ = KillTimer(Some(hwnd), ANIM_TIMER);
+                }
                 LRESULT(0)
             }
             WM_TIMER => {
@@ -342,7 +582,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         finish(hwnd, Answer::NoAnswer);
                         return LRESULT(0);
                     }
-                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    draw(hwnd, p);
                 }
                 LRESULT(0)
             }
@@ -352,6 +592,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_NCDESTROY => {
                 let _ = KillTimer(Some(hwnd), TIMER);
+                let _ = KillTimer(Some(hwnd), ANIM_TIMER);
                 let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Popup;
                 if !p.is_null() {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -368,49 +609,73 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
-fn paint(hwnd: HWND, p: &Popup) {
-    let px = gdi::scale(hwnd);
-    let r = |l: i32, t: i32, rr: i32, b: i32| rect(px(l), px(t), px(rr), px(b));
-    let mut c = Canvas::begin(hwnd, gdi::BG);
-    let (title, body, bold, small) = (c.font(px(17), true), c.font(px(14), false), c.font(px(14), true), c.font(px(12), false));
-    let heading = if is_en() {
-        format!("{} wants to control this PC", p.name)
-    } else {
-        format!("「{}」请求控制本机", p.name)
+/// Draws the popup as it is now and puts it on the screen; true while it
+/// is still moving.
+fn draw(hwnd: HWND, p: &mut Popup) -> bool {
+    let (scale, opacity, moving) = p.motion();
+    if !moving {
+        p.anim = None;
+    }
+    let look = look();
+    let dpi = dpi_k(hwnd);
+    let g = Geo::new(dpi, scale);
+    let (w, h) = p.size;
+    let mut c = Canvas::offscreen(w, h, look.bg);
+    let font = |v: f32| (v * g.k).round() as i32;
+    let (title, body, button) = (c.font_weight(font(15.0), 600), c.font(font(13.0), false), c.font(font(13.0), false));
+    let heading = match (p.kind, is_en()) {
+        (Kind::Remember, true) => format!("{} wants to remember this PC", p.name),
+        (Kind::Remember, false) => format!("{} 请求互相记住本机", p.name),
+        (_, true) => format!("{} wants to control this PC", p.name),
+        (_, false) => format!("{} 请求控制本机", p.name),
     };
-    c.text(&r(24, 20, WIDTH - 24, 48), &heading, title, gdi::TEXT, false);
+    // 20 from the top; lines 20.25 and 19.5 high, 4 apart.
+    c.text(&g.rect([PAD, 20.0, WIDTH - PAD, 40.25]), &heading, title, look.title, false);
     let what = match p.kind {
         Kind::Trusted => tr("信任设备", "Trusted device"),
         Kind::New { via_code: true } => tr("临时设备 · 经连接码", "Temporary device · via code"),
         Kind::New { via_code: false } => tr("临时设备 · 来自局域网", "Temporary device · on LAN"),
+        Kind::Remember => tr("同意后仅互相可见，控制仍需确认", "Visible after agreeing; control still asks"),
     };
-    c.text(&r(24, 50, WIDTH - 24, 72), what, body, gdi::DIM, false);
-    // How long until it counts as refused.
-    let (bl, br) = (24, WIDTH - 24);
-    c.round(&r(bl, 86, br, 89), px(2), Some(gdi::BUTTON_EDGE), None);
-    let left = bl + (br - bl) * p.left_s as i32 / p.wait_s.max(1) as i32;
-    if left > bl {
-        c.round(&r(bl, 86, left, 89), px(2), Some(AMBER), None);
-    }
-    for (hit, a) in p.layout() {
-        let hovered = p.hover == Some(hit);
-        let b = r(a.left, a.top, a.right, a.bottom);
-        match hit {
-            Hit::Allow => {
-                c.round(&b, px(6), Some(if hovered { gdi::ACCENT_HOVER } else { gdi::ACCENT }), None);
-                c.text(&b, tr("允许", "Allow"), bold, gdi::TEXT, true);
-            }
-            Hit::Deny => {
-                c.round(&b, px(6), Some(if hovered { gdi::DANGER_BTN_HOVER } else { gdi::DANGER_BTN }), None);
-                c.text(&b, tr("拒绝", "Deny"), bold, gdi::TEXT, true);
-            }
-        }
-    }
-    let by = HEIGHT - 20 - 36;
-    let countdown = if is_en() {
-        format!("Auto-deny in {}s", p.left_s)
+    let left = if is_en() {
+        format!("{what} · Auto-deny in {}s", p.left_s)
     } else {
-        format!("{} 秒后自动拒绝", p.left_s)
+        format!("{what} · {} 秒后自动拒绝", p.left_s)
     };
-    c.text(&r(24, by, 206, by + 36), &countdown, small, gdi::DIM, false);
+    c.text(&g.rect([PAD, 44.25, WIDTH - PAD, 63.75]), &left, body, look.body, false);
+    for (hit, at) in p.buttons {
+        let lit = p.hover == Some(hit) || p.pressed == Some(hit);
+        let (([fill, fill_lit, text], edge), label) = match hit {
+            Hit::Allow => (look.allow, allow_label(p.kind)),
+            Hit::Deny => (look.deny, deny_label()),
+        };
+        let b = g.rect(at);
+        let outline = edge.map(|col| (col, g.k.round().max(1.0) as i32));
+        c.round(&b, font(7.0), Some(if lit { fill_lit } else { fill }), outline);
+        c.text(&b, label, button, text, true);
+    }
+    // The card, a one-pixel edge around it, and under both a shadow that is
+    // a smaller box blurred and moved down (`0 18px 48px -12px`).
+    let card = [g.x(0.0), g.y(0.0), g.x(WIDTH), g.y(HEIGHT)];
+    let e = g.k;
+    let outer = [card[0] - e, card[1] - e, card[2] + e, card[3] + e];
+    let (radius, outer_radius) = (RADIUS * g.k, (RADIUS + 1.0) * g.k);
+    let (shadow_a, down, blur) = look.shadow;
+    let sigma = blur / 2.0 * g.k;
+    let (sl, sr) = (g.x(12.0), g.x(WIDTH - 12.0));
+    let (st, sb) = (g.y(12.0 + down), g.y(HEIGHT - 12.0 + down));
+    let fx: Vec<f32> = (0..w).map(|x| blurred(x as f32 + 0.5, sl, sr, sigma)).collect();
+    let fy: Vec<f32> = (0..h).map(|y| blurred(y as f32 + 0.5, st, sb, sigma)).collect();
+    let (edge, edge_a) = look.edge;
+    c.present_layered_with(hwnd, p.at.0, p.at.1, |x, y, rgb| {
+        let inside = coverage(card, radius, x, y);
+        let ring = (coverage(outer, outer_radius, x, y) - inside).max(0.0) * edge_a;
+        let shadow = shadow_a * fx[x as usize] * fy[y as usize];
+        // Stacked: the shadow (black), the edge over it, the card on top;
+        // like CSS, the shadow only shows outside the card.
+        let col: [f32; 3] = std::array::from_fn(|i| (rgb[i] * inside + edge[i] * ring * (1.0 - inside)) * opacity);
+        let a = inside + (ring + shadow * (1.0 - ring)) * (1.0 - inside);
+        (col, a * opacity)
+    });
+    moving
 }

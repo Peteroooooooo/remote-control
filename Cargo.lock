@@ -2818,7 +2818,7 @@ dependencies = [
 
 [[package]]
 name = "netshape"
-version = "0.5.7"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -2828,7 +2828,7 @@ dependencies = [
 
 [[package]]
 name = "nettest"
-version = "0.5.7"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3913,7 +3913,7 @@ checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
 name = "rc-android"
-version = "0.5.7"
+version = "1.0.3"
 dependencies = [
  "android_logger",
  "anyhow",
@@ -3922,6 +3922,7 @@ dependencies = [
  "iroh-base",
  "iroh-relay",
  "jni 0.21.1",
+ "libc",
  "log",
  "rc-ident",
  "rc-proto",
@@ -3936,7 +3937,7 @@ dependencies = [
 
 [[package]]
 name = "rc-ident"
-version = "0.5.7"
+version = "1.0.3"
 dependencies = [
  "blake3",
  "bs58",
@@ -3945,7 +3946,7 @@ dependencies = [
 
 [[package]]
 name = "rc-ios"
-version = "0.5.7"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "libc",
@@ -3955,7 +3956,7 @@ dependencies = [
 
 [[package]]
 name = "rc-proto"
-version = "0.5.7"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3969,7 +3970,7 @@ dependencies = [
 
 [[package]]
 name = "rc-relay"
-version = "0.5.7"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -4000,7 +4001,7 @@ dependencies = [
 
 [[package]]
 name = "rc-stream"
-version = "0.5.7"
+version = "1.0.3"
 dependencies = [
  "reed-solomon-simd",
 ]
@@ -4122,7 +4123,7 @@ dependencies = [
 
 [[package]]
 name = "remote-control"
-version = "0.5.7"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "bytes",

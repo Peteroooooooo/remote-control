@@ -186,7 +186,7 @@ struct HubDock: View {
                 HStack(spacing: 8) {
                     ForEach(apps) { app in
                         tile(label: app.appName, selected: pinned == app.appKey, action: { onTap(app.appKey) }) {
-                            AppIconTile(appKey: app.appKey, icon: icons[app.appKey], size: tileSize, radius: radius)
+                            AppIconTile(appKey: app.appKey, icon: icons[app.appKey], size: tileSize, radius: radius, unboxed: true)
                         }
                         .accessibilityValue(app.count > 1 ? "\(app.count) 个窗口" : "")
                         .accessibilityHint(pinned == app.appKey ? "再轻点一次恢复原来的顺序" : "把这个应用的窗口排到最前")

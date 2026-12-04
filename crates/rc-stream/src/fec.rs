@@ -51,12 +51,31 @@ impl FrameEncoder {
         parity_pct: u32,
         min_parity: u16,
     ) -> Vec<Vec<u8>> {
+        self.encode_frame_parts(frame, &[], data, max_datagram, parity_pct, min_parity)
+    }
+
+    /// Splits the logical concatenation of `header` and `body` into datagrams of
+    /// at most `max_datagram` bytes (shard header included) without copying them
+    /// into an intermediate buffer; data shards first, then parity shards.
+    ///
+    /// Panics if `max_datagram` leaves no room for payload or the frame would need
+    /// more than 32 768 data shards.
+    pub fn encode_frame_parts(
+        &mut self,
+        frame: u32,
+        header: &[u8],
+        body: &[u8],
+        max_datagram: usize,
+        parity_pct: u32,
+        min_parity: u16,
+    ) -> Vec<Vec<u8>> {
         assert!(max_datagram >= SHARD_HDR + 2, "datagram too small");
+        let total_len = header.len().checked_add(body.len()).expect("frame length overflow");
         // The Reed-Solomon library needs shard sizes that are a multiple of 2.
         let max_shard = (max_datagram - SHARD_HDR) & !1;
-        let k = data.len().div_ceil(max_shard).max(1);
+        let k = total_len.div_ceil(max_shard).max(1);
         assert!(k <= MAX_DATA_SHARDS, "frame too large");
-        let shard_len = (data.len().div_ceil(k).max(2) + 1) & !1;
+        let shard_len = (total_len.div_ceil(k).max(2) + 1) & !1;
         let m = parity_count(k, parity_pct, min_parity).min(u16::MAX as usize - k);
 
         let mut rs = if m > 0 {
@@ -76,12 +95,17 @@ impl FrameEncoder {
                 index: i as u16,
                 data: k as u16,
                 parity: m as u16,
-                frame_len: data.len() as u32,
+                frame_len: total_len as u32,
             }
             .write(&mut d);
-            let start = (i * shard_len).min(data.len());
-            let end = (start + shard_len).min(data.len());
-            d.extend_from_slice(&data[start..end]);
+            let start = (i * shard_len).min(total_len);
+            let end = (start + shard_len).min(total_len);
+            if start < header.len() {
+                d.extend_from_slice(&header[start..end.min(header.len())]);
+            }
+            if end > header.len() {
+                d.extend_from_slice(&body[start.saturating_sub(header.len())..end - header.len()]);
+            }
             d.resize(SHARD_HDR + shard_len, 0);
             if let Some(rs) = rs.as_mut() {
                 rs.add_original_shard(&d[SHARD_HDR..]).expect("shard count and size are valid");
@@ -98,7 +122,7 @@ impl FrameEncoder {
                     index: u16::try_from(k + j).expect("total shards fit in u16"),
                     data: k as u16,
                     parity: m as u16,
-                    frame_len: data.len() as u32,
+                    frame_len: total_len as u32,
                 }
                 .write(&mut d);
                 d.extend_from_slice(parity_shard);
@@ -500,6 +524,55 @@ mod tests {
             let c = out.expect("frame decodes");
             assert_eq!(c.frame, frame);
             assert_eq!(c.data, data);
+        }
+    }
+
+    #[test]
+    fn encode_frame_parts_matches_encode_frame_byte_for_byte() {
+        let mut enc_parts = FrameEncoder::new();
+        let mut enc_flat = FrameEncoder::new();
+        // (frame, header_len, body_len, max_datagram, parity_pct, min_parity)
+        let cases: &[(u32, usize, usize, usize, u32, u16)] = &[
+            (1, 0, 0, 1400, 20, 2),                // both empty
+            (2, 0, 3, 1400, 20, 2),                // empty header, single shard
+            (3, 0, 5_000, 1200, 20, 2),            // empty header, multi-shard
+            (4, 9, 0, 1400, 20, 2),                // empty body, single shard
+            (5, 9, 0, SHARD_HDR + 2, 25, 2),       // empty body, header spans multiple shards
+            (6, 9, 100, 1400, 20, 2),              // normal 9-byte header, single shard
+            (7, 9, 41_666, 1200, 20, 2),           // normal 9-byte header, multi-shard with parity
+            (8, 9, 12_345, 1200, 0, 2),            // normal 9-byte header, multi-shard without parity
+            (9, 9, 5, SHARD_HDR + 2, 30, 2),       // header > shard_len, odd straddle across shard boundary
+            (10, 8, 7, SHARD_HDR + 2, 30, 2),      // header > shard_len, exact shard boundary
+            (11, 25, 31, SHARD_HDR + 4, 20, 2),    // header spans 7 shards + body
+            (12, 9, 5_091, SHARD_HDR + 100, 20, 2),// exact shard-multiple total length (51 * 100)
+        ];
+
+        for &(frame, hdr_len, body_len, max_datagram, parity_pct, min_parity) in cases {
+            let header: Vec<u8> = (0..hdr_len).map(|i| (i * 13 + 5) as u8).collect();
+            let body = frame_bytes(body_len);
+            let mut combined = Vec::with_capacity(hdr_len + body_len);
+            combined.extend_from_slice(&header);
+            combined.extend_from_slice(&body);
+
+            let by_parts = enc_parts.encode_frame_parts(frame, &header, &body, max_datagram, parity_pct, min_parity);
+            let flat = enc_flat.encode_frame(frame, &combined, max_datagram, parity_pct, min_parity);
+            assert_eq!(
+                by_parts, flat,
+                "mismatch on frame {frame} (hdr={hdr_len}, body={body_len}, max_dgram={max_datagram})"
+            );
+
+            // Verify assembled payload matches `combined` even when dropping up to `parity` data shards.
+            let (h, _) = ShardHeader::parse(&by_parts[0]).unwrap();
+            let mut a = Assembler::new(Duration::from_millis(100));
+            let now = Instant::now();
+            let drop_count = (h.parity as usize).min(h.data as usize);
+            let mut out = None;
+            for p in by_parts.iter().skip(drop_count) {
+                if let Some(c) = a.push(p, now) {
+                    out = Some(c);
+                }
+            }
+            assert_eq!(out.expect("frame decodes").data, combined);
         }
     }
 }

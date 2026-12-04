@@ -59,6 +59,9 @@ impl FrameQueue {
         if s.closed {
             return false;
         }
+        if f.header.key {
+            s.frames.clear();
+        }
         s.frames.push(f);
         self.cv.notify_one();
         true
@@ -240,7 +243,7 @@ pub async fn run(
             }
             _ = tick.tick(), if reporting => {
                 let now = Instant::now();
-                ro.rtt = Duration::from_secs_f64(crate::net::selected_path(&conn).2.max(0.0) / 1000.0);
+                ro.rtt = Duration::from_secs_f64(crate::net::selected_path_kind_rtt(&conn).1.max(0.0) / 1000.0);
                 // Shards sent again must still find their frame.
                 asm.set_linger(FRAME_LINGER.max(ro.rtt * 2 + RESEND_SLACK));
                 asm.expire(now);
@@ -286,4 +289,52 @@ fn send_probe_result(conn: &Connection, p: (u16, Instant, u64, Instant, u64)) ->
     };
     let _ = conn.send_datagram(bytes::Bytes::copy_from_slice(&r.encode()));
     Some(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_frame(frame: u32, key: bool) -> Delivered {
+        Delivered {
+            header: FrameHeader {
+                key,
+                hevc: false,
+                yuv444: false,
+                width: 1920,
+                height: 1080,
+                host_us: 0,
+            },
+            data: bytes::Bytes::new(),
+            complete_at: Instant::now(),
+            frame,
+        }
+    }
+
+    #[test]
+    fn frame_queue_clears_superseded_frames_on_keyframe() {
+        let q = FrameQueue::default();
+        assert!(q.push(mk_frame(1, true)));
+        assert!(q.push(mk_frame(2, false)));
+        assert!(q.push(mk_frame(3, false)));
+        // Keyframe supersedes all older queued frames.
+        assert!(q.push(mk_frame(4, true)));
+        // Subsequent delta frames stay behind the new keyframe.
+        assert!(q.push(mk_frame(5, false)));
+
+        let batch = q.take_wait(Duration::ZERO).expect("queue open");
+        let ids: Vec<u32> = batch.iter().map(|f| f.frame).collect();
+        assert_eq!(ids, vec![4, 5]);
+
+        // Pushing P-frames without a keyframe preserves all of them in order.
+        assert!(q.push(mk_frame(6, false)));
+        assert!(q.push(mk_frame(7, false)));
+        let batch = q.take_wait(Duration::ZERO).expect("queue open");
+        let ids: Vec<u32> = batch.iter().map(|f| f.frame).collect();
+        assert_eq!(ids, vec![6, 7]);
+
+        q.close();
+        assert!(!q.push(mk_frame(8, true)));
+        assert!(q.take_wait(Duration::ZERO).is_none());
+    }
 }

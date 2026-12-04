@@ -177,6 +177,8 @@ struct PaceFrame {
 
 pub struct VideoTx {
     conn: Connection,
+    /// Per-connection congestion-controller floor shared with this connection's BBR instance.
+    floor: cc::Floor,
     st: Mutex<State>,
     /// Reusable Reed-Solomon encoder; kept outside `st` so feedback/control
     /// tasks never block behind FEC encoding.
@@ -209,7 +211,7 @@ const MIN_TYPICAL: f64 = 0.5;
 
 impl VideoTx {
     /// Starts the pacing, feedback and rate-control tasks on the current runtime.
-    pub fn start(conn: Connection, fps: u32, max_bps: f64, want_key: Arc<AtomicBool>) -> Arc<Self> {
+    pub fn start(conn: Connection, floor: cc::Floor, fps: u32, max_bps: f64, want_key: Arc<AtomicBool>) -> Arc<Self> {
         let (ptx, prx) = mpsc::unbounded_channel();
         let fps = Arc::new(AtomicU32::new(fps.max(1)));
         let pacer_bytes = Arc::new(AtomicUsize::new(0));
@@ -218,6 +220,7 @@ impl VideoTx {
         let now = Instant::now();
         let tx = Arc::new(VideoTx {
             conn: conn.clone(),
+            floor,
             st: Mutex::new(State {
                 rc: RateController::new(RateConfig::new(MIN_BPS.min(max_bps), max_bps), now),
                 in_flight: HashMap::new(),
@@ -322,48 +325,65 @@ impl VideoTx {
         Plan::Skip
     }
 
-    /// Hands an encoded frame (header included) to the network. `budget` is
-    /// the size the encoder was asked for. Returns the frame's number on the wire.
-    pub fn submit(&self, payload: &[u8], normal: usize, budget: usize, host_us: u32, encode_us: u32) -> u32 {
+    /// Hands an encoded frame (`header` + `body`) to the network without
+    /// concatenating them into a temporary buffer. `budget` is the size the
+    /// encoder was asked for. Returns the frame's number on the wire.
+    pub fn submit(
+        &self,
+        header: crate::proto::FrameHeader,
+        body: &[u8],
+        normal: usize,
+        budget: usize,
+        host_us: u32,
+        encode_us: u32,
+    ) -> u32 {
         if self.paused.load(Ordering::Relaxed) {
             return 0;
         }
         let max = self.conn.max_datagram_size().unwrap_or(1200).min(MAX_DATAGRAM);
-        let (f, fec_pct, min_parity, rate_bps, is_key) = {
+        let is_key = header.key;
+        let hdr = header.to_bytes();
+        let payload_len = hdr.len() + body.len();
+        let (f, fec_pct, min_parity, rate_bps) = {
             let mut s = self.st.lock().unwrap();
             let f = s.frame;
             s.frame = s.frame.wrapping_add(1);
-            s.rc.on_frame_offered(payload.len() as u64);
-            let is_key = crate::proto::FrameHeader::parse(payload).is_some_and(|(h, _)| h.key);
-            if payload.len() > budget + budget / 2 {
+            s.rc.on_frame_offered(payload_len as u64);
+            if payload_len > budget + budget / 2 {
                 // Time the extra bytes need at the chosen rate, and the
                 // pacer's spread. Only frames over twice their budget counted:
                 // a LAN at 100 Mbps fell to 5-16 when frames 1.6-2.5 times
                 // their budget filled the queue and read as a full link
                 // (ROG over Wi-Fi, 2026-12-01).
-                let extra = (payload.len() - budget) as f64 * 8.0 / s.rc.bitrate().max(1.0);
+                let extra = (payload_len - budget) as f64 * 8.0 / s.rc.bitrate().max(1.0);
                 let until = Instant::now() + Duration::from_secs_f64(extra) + PACE_MAX;
                 s.own_backlog_until = Some(s.own_backlog_until.map_or(until, |t| t.max(until)));
             }
-            if payload.len() <= 2 * budget && !is_key {
-                s.typical = 0.9 * s.typical + 0.1 * payload.len() as f64 / normal.max(1) as f64;
+            if payload_len <= 2 * budget && !is_key {
+                s.typical = 0.9 * s.typical + 0.1 * payload_len as f64 / normal.max(1) as f64;
             }
             if is_key {
                 s.last_key_frame = Some(f);
             }
-            s.in_flight.insert(f, (Instant::now(), payload.len() as u64));
+            s.in_flight.insert(f, (Instant::now(), payload_len as u64));
             s.sec.sent += 1;
-            s.sec.bytes += payload.len() as u64;
+            s.sec.bytes += payload_len as u64;
             s.sec.host_us.push(host_us as f64);
             s.sec.encode_us.push(encode_us as f64);
-            s.sec.size_ratio.push(payload.len() as f64 / budget.max(1) as f64);
-            if payload.len() > 3 * budget {
-                s.sec.big.push((payload.len(), budget, is_key));
+            s.sec.size_ratio.push(payload_len as f64 / budget.max(1) as f64);
+            if payload_len > 3 * budget {
+                s.sec.big.push((payload_len, budget, is_key));
             }
-            (f, s.rc.fec_pct(), s.rc.min_parity(), s.rc.bitrate(), is_key)
+            (f, s.rc.fec_pct(), s.rc.min_parity(), s.rc.bitrate())
         };
-        let packets: Vec<Bytes> =
-            self.encoder.lock().unwrap().encode_frame(f, payload, max, fec_pct, min_parity).into_iter().map(Bytes::from).collect();
+        let packets: Vec<Bytes> = self
+            .encoder
+            .lock()
+            .unwrap()
+            .encode_frame_parts(f, &hdr, body, max, fec_pct, min_parity)
+            .into_iter()
+            .map(Bytes::from)
+            .collect();
         let bytes: usize = packets.iter().map(Bytes::len).sum();
         self.sent.lock().unwrap().add(f, Instant::now(), packets.clone());
         {
@@ -373,11 +393,8 @@ impl VideoTx {
                 s.key_end = Some(s.wire_sent + s.padding_sent);
             }
         }
-        let link_bps = net::path_congestion(&self.conn)
-            .and_then(|(_, bw, _, _)| bw)
-            .filter(|&bw| bw > 0)
-            .map_or(rate_bps, |bw| bw as f64);
-        let (path_kind, _, path_rtt) = net::selected_path(&self.conn);
+        let (bw, path_kind, path_rtt) = net::pacing_path(&self.conn);
+        let link_bps = bw.filter(|&b| b > 0).map_or(rate_bps, |b| b as f64);
         let fast_lan = path_kind == net::PathKind::Direct && path_rtt < 10.0;
         self.pacer_bytes.fetch_add(bytes, Ordering::Relaxed);
         if self
@@ -424,7 +441,7 @@ impl VideoTx {
             },
             if big.is_empty() { String::new() } else { format!(", big frames: {}", big.join(", ")) },
         );
-        let (path, _, rtt) = net::selected_path(&self.conn);
+        let (path, rtt) = net::selected_path_kind_rtt(&self.conn);
         let due = (sec.sent + sec.skipped).max(1);
         HostStats {
             fps: sec.sent as u16,
@@ -610,9 +627,9 @@ impl VideoTx {
                 Some((bps, until)) if now < until => rate.max(bps),
                 _ => rate,
             };
-            cc::set_floor(floor, fec);
+            self.floor.set(floor, fec);
         }
-        cc::clear_floor();
+        self.floor.clear();
     }
 
     /// Sends probe `id`'s padding: `pad_bps` of `len`-byte datagrams for
@@ -620,7 +637,7 @@ impl VideoTx {
     /// are not skipped behind it). Stops early once the round trip has grown
     /// by `PROBE_ABORT_MS`: the link is full, and more padding only queues.
     async fn send_probe(self: Arc<Self>, id: u16, pad_bps: f64, len: usize, max_queue: usize) {
-        let rtt = || net::selected_path(&self.conn).2;
+        let rtt = || net::selected_path_kind_rtt(&self.conn).1;
         let rtt0 = rtt();
         let wire0 = self.st.lock().unwrap().wire_sent;
         let start = Instant::now();
@@ -892,5 +909,32 @@ mod tests {
             assert_eq!(counter.load(Ordering::Relaxed), 1000);
         }
         assert_eq!(counter.load(Ordering::Relaxed), 1000);
+    }
+
+    #[test]
+    fn frame_header_and_body_encode_identically_to_concatenated_payload() {
+        let header = crate::proto::FrameHeader {
+            key: true,
+            hevc: true,
+            yuv444: false,
+            width: 1920,
+            height: 1080,
+            host_us: 4321,
+        };
+        let hdr = header.to_bytes();
+        assert_eq!(hdr.len(), crate::proto::FRAME_HDR);
+        let mut enc_parts = FrameEncoder::new();
+        let mut enc_full = FrameEncoder::new();
+        for &(frame, body_len, fec_pct) in &[(1, 0usize, 20u32), (2, 120, 0), (3, 5_000, 20), (4, 32_768, 35)] {
+            let body: Vec<u8> = (0..body_len).map(|i| (i * 13 + 5) as u8).collect();
+            let mut concat = Vec::with_capacity(hdr.len() + body.len());
+            header.write(&mut concat);
+            concat.extend_from_slice(&body);
+            assert_eq!(hdr.len() + body.len(), concat.len());
+
+            let parts = enc_parts.encode_frame_parts(frame, &hdr, &body, MAX_DATAGRAM, fec_pct, MIN_PARITY);
+            let full = enc_full.encode_frame(frame, &concat, MAX_DATAGRAM, fec_pct, MIN_PARITY);
+            assert_eq!(parts, full, "mismatch for frame {frame} (body_len={body_len}, fec_pct={fec_pct})");
+        }
     }
 }

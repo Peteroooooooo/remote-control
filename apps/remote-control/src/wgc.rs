@@ -321,9 +321,11 @@ fn find_output(device: &str, gpu: &mut Option<Gpu>) -> Result<IDXGIOutput1> {
                 let output: IDXGIOutput1 = output.cast()?;
                 if crate::capture::device_name(&output)? == device {
                     let luid = adapter.GetDesc1()?.AdapterLuid;
-                    let same = gpu
-                        .as_ref()
-                        .is_some_and(|g| g.luid.LowPart == luid.LowPart && g.luid.HighPart == luid.HighPart);
+                    let same = gpu.as_ref().is_some_and(|g| {
+                        g.luid.LowPart == luid.LowPart
+                            && g.luid.HighPart == luid.HighPart
+                            && g.device.GetDeviceRemovedReason().is_ok()
+                    });
                     if !same {
                         *gpu = Some(Gpu::new(adapter)?);
                     }
@@ -350,22 +352,57 @@ fn open_target(target: &str, gpu: &mut Option<Gpu>) -> Result<Wgc> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum AgentCmd {
+    Open(String),
+    Pause,
+    Resume,
+}
+
+fn parse_agent_cmd(line: &str) -> Option<AgentCmd> {
+    let trimmed = line.trim();
+    if trimmed == "pause" {
+        Some(AgentCmd::Pause)
+    } else if trimmed == "resume" {
+        Some(AgentCmd::Resume)
+    } else {
+        trimmed.strip_prefix("open ").map(|t| AgentCmd::Open(t.trim().to_string()))
+    }
+}
+
+fn drain_agent_cmds(cmds: impl IntoIterator<Item = AgentCmd>) -> (Option<String>, bool) {
+    let mut open_next: Option<String> = None;
+    let mut paused = false;
+    for cmd in cmds {
+        match cmd {
+            AgentCmd::Open(t) => {
+                open_next = Some(t);
+                paused = false;
+            }
+            AgentCmd::Pause => paused = true,
+            AgentCmd::Resume => paused = false,
+        }
+    }
+    (open_next, paused)
+}
+
 /// `remote-control capture-agent <target>`, started by the helper as the
 /// console user: captures the target into the shared ring and tells the
 /// helper about each frame on stdout. A line `open <target>` on stdin moves
 /// it to another display or window (new ring textures follow), so switching
-/// displays skips starting a process and a graphics device. Ends when the
-/// helper closes stdin.
+/// displays skips starting a process and a graphics device. `pause` / `resume`
+/// stop and restart WGC capture while keeping the process, device and ring
+/// textures alive. Ends when the helper closes stdin.
 pub fn serve(first: &str) -> Result<()> {
     // stdout carries the frames.
     crate::stats::QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
     let _boost = crate::pipeline::StreamingBoost::enter();
     unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.context("RoInitialize")?;
-    let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
+    let (cmd_tx, cmd_rx) = mpsc::channel::<AgentCmd>();
     std::thread::spawn(move || {
         for line in BufReader::new(std::io::stdin()).lines().map_while(Result::ok) {
-            if let Some(t) = line.strip_prefix("open ")
-                && cmd_tx.send(t.trim().to_string()).is_err()
+            if let Some(cmd) = parse_agent_cmd(&line)
+                && cmd_tx.send(cmd).is_err()
             {
                 break;
             }
@@ -383,8 +420,7 @@ pub fn serve(first: &str) -> Result<()> {
                 return Err(e);
             }
         };
-        let gpu = gpu.as_ref().expect("set by open_target");
-        match serve_target(gpu, &wgc, &mut out, &cmd_rx)? {
+        match serve_target(&target, &mut gpu, wgc, &mut out, &cmd_rx)? {
             Some(next) => target = next,
             None => return Ok(()),
         }
@@ -407,36 +443,82 @@ impl Drop for SharedHandle {
 
 /// Streams one target until the helper names another (returned) or the
 /// capture or the helper is gone (`None`).
-fn serve_target(gpu: &Gpu, wgc: &Wgc, out: &mut impl Write, cmds: &mpsc::Receiver<String>) -> Result<Option<String>> {
+fn serve_target(
+    target: &str,
+    gpu: &mut Option<Gpu>,
+    wgc: Wgc,
+    out: &mut impl Write,
+    cmds: &mpsc::Receiver<AgentCmd>,
+) -> Result<Option<String>> {
+    let (w, h, fp16) = (wgc.width, wgc.height, wgc.fp16);
+    let orig_luid = gpu.as_ref().expect("set by open_target").luid;
     let mut ring = Vec::with_capacity(RING);
-    for slot in 0..RING {
-        let misc = (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0) as u32;
-        let t = if wgc.fp16 {
-            crate::capture::fp16_texture(gpu, wgc.width, wgc.height, misc)?
-        } else {
-            crate::capture::bgra_texture(gpu, wgc.width, wgc.height, misc)?
-        };
-        let access = DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0;
-        let h = unsafe { t.cast::<IDXGIResource1>()?.CreateSharedHandle(None, access, PCWSTR::null())? };
-        let shared = SharedHandle(h);
-        let size = wgc.width as u64 | (wgc.height as u64) << 32;
-        Msg { kind: TEXTURE, slot: slot as u32, a: shared.0.0 as u64, b: size }.write(out)?;
-        let km = t.cast::<IDXGIKeyedMutex>()?;
-        ring.push((t, km, shared));
+    {
+        let g = gpu.as_ref().expect("set by open_target");
+        for slot in 0..RING {
+            let misc = (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0) as u32;
+            let t = if fp16 {
+                crate::capture::fp16_texture(g, w, h, misc)?
+            } else {
+                crate::capture::bgra_texture(g, w, h, misc)?
+            };
+            let access = DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0;
+            let shared_h = unsafe { t.cast::<IDXGIResource1>()?.CreateSharedHandle(None, access, PCWSTR::null())? };
+            let shared = SharedHandle(shared_h);
+            let size = w as u64 | (h as u64) << 32;
+            Msg { kind: TEXTURE, slot: slot as u32, a: shared.0.0 as u64, b: size }.write(out)?;
+            let km = t.cast::<IDXGIKeyedMutex>()?;
+            ring.push((t, km, shared));
+        }
     }
+    let mut wgc = Some(wgc);
     let mut next = 0;
     let mut last_slot: Option<usize> = None;
     loop {
-        // The newest target asked for, if any.
-        if let Some(t) = cmds.try_iter().last() {
+        let (open_next, paused) = drain_agent_cmds(cmds.try_iter());
+        if let Some(t) = open_next {
             return Ok(Some(t));
         }
+        if paused {
+            // Drop the WGC session and 2-slot frame pool so DWM capture stops
+            // completely and resuming onto a static desktop gets a fresh live
+            // frame instead of stale frames left in the pool.
+            drop(wgc.take());
+            loop {
+                match cmds.recv() {
+                    Ok(AgentCmd::Pause) => {}
+                    Ok(AgentCmd::Open(next)) => return Ok(Some(next)),
+                    Ok(AgentCmd::Resume) => {
+                        let new_wgc = match open_target(target, gpu) {
+                            Ok(nw) => nw,
+                            Err(e) => {
+                                let _ = Msg { kind: FAILED, slot: 0, a: 0, b: 0 }.write(out);
+                                return Err(e);
+                            }
+                        };
+                        let cur_luid = gpu.as_ref().expect("set by open_target").luid;
+                        let same_adapter =
+                            cur_luid.LowPart == orig_luid.LowPart && cur_luid.HighPart == orig_luid.HighPart;
+                        if !same_adapter || (new_wgc.width, new_wgc.height, new_wgc.fp16) != (w, h, fp16) {
+                            let _ = Msg { kind: RESIZED, slot: 0, a: 0, b: 0 }.write(out);
+                            return Ok(None);
+                        }
+                        wgc = Some(new_wgc);
+                        break;
+                    }
+                    Err(_) => return Ok(None),
+                }
+            }
+            continue;
+        }
+        let g = gpu.as_ref().expect("set by open_target");
+        let active = wgc.as_ref().expect("active while unpaused");
         let mut sent_slot = None;
-        let at = match wgc.grab_with(COMMAND_POLL_MS, |tex| {
+        let at = match active.grab_with(COMMAND_POLL_MS, |tex| {
             // Prefer a free slot the helper has returned (key 0).
             if let Some(slot) = (0..RING).map(|k| (next + k) % RING).find(|&s| acquire(&ring[s].1, 0, 0)) {
                 unsafe {
-                    gpu.ctx.CopyResource(&ring[slot].0, tex);
+                    g.ctx.CopyResource(&ring[slot].0, tex);
                     let _ = ring[slot].1.ReleaseSync(1);
                 }
                 sent_slot = Some(slot);
@@ -446,13 +528,13 @@ fn serve_target(gpu: &Gpu, wgc: &Wgc, out: &mut impl Write, cmds: &mpsc::Receive
                 // FRAME message so resuming immediately encodes the live frame.
                 if acquire(&ring[slot].1, 1, 0) {
                     unsafe {
-                        gpu.ctx.CopyResource(&ring[slot].0, tex);
+                        g.ctx.CopyResource(&ring[slot].0, tex);
                         let _ = ring[slot].1.ReleaseSync(1);
                     }
                 } else if acquire(&ring[slot].1, 0, 0) {
                     // Helper finished draining `slot` just after our free-slot scan.
                     unsafe {
-                        gpu.ctx.CopyResource(&ring[slot].0, tex);
+                        g.ctx.CopyResource(&ring[slot].0, tex);
                         let _ = ring[slot].1.ReleaseSync(1);
                     }
                     sent_slot = Some(slot);
@@ -462,7 +544,7 @@ fn serve_target(gpu: &Gpu, wgc: &Wgc, out: &mut impl Write, cmds: &mpsc::Receive
         })? {
             Grab::New { present_qpc } => present_qpc,
             Grab::Timeout => continue,
-            Grab::Lost => {
+            Grab::Lost | Grab::FormatMismatch { .. } => {
                 let _ = Msg { kind: RESIZED, slot: 0, a: 0, b: 0 }.write(out);
                 return Ok(None);
             }
@@ -484,6 +566,7 @@ pub struct Agent {
     ring: Vec<(ID3D11Texture2D, IDXGIKeyedMutex)>,
     /// The slot consumed last (see `again_with`).
     last: std::cell::Cell<Option<usize>>,
+    paused: bool,
     pub width: u32,
     pub height: u32,
     pub fp16: bool,
@@ -502,6 +585,17 @@ impl Agent {
         Self::start(gpu, target)
     }
 
+    /// Pauses or resumes WGC capture in the agent process while keeping the
+    /// agent process, graphics device, and shared ring textures alive.
+    pub fn set_paused(&mut self, paused: bool) {
+        if self.paused == paused {
+            return;
+        }
+        let cmd: &[u8] = if paused { b"pause\n" } else { b"resume\n" };
+        let _ = (&self.exec.stdin).write_all(cmd).and_then(|()| (&self.exec.stdin).flush());
+        self.paused = paused;
+    }
+
     /// Moves the running agent to `target`: no new process, and its graphics
     /// device stays when the display is on the same adapter.
     fn retarget(mut self, gpu: &Gpu, target: &str) -> Result<Agent> {
@@ -512,6 +606,7 @@ impl Agent {
             .context("the capture agent is gone")?;
         self.ring.clear();
         self.last.set(None);
+        self.paused = false;
         self.receive_ring(gpu, true)?;
         log!(
             "capture agent moved to {target} in {} ms{}",
@@ -541,7 +636,16 @@ impl Agent {
                 }
             }
         })?;
-        let mut a = Agent { exec, rx, ring: Vec::new(), last: std::cell::Cell::new(None), width: 0, height: 0, fp16: false };
+        let mut a = Agent {
+            exec,
+            rx,
+            ring: Vec::new(),
+            last: std::cell::Cell::new(None),
+            paused: false,
+            width: 0,
+            height: 0,
+            fp16: false,
+        };
         a.receive_ring(gpu, false)?;
         log!("capture agent ready in {} ms{}", t0.elapsed().as_millis(), if a.fp16 { " (HDR FP16)" } else { "" });
         Ok(a)
@@ -613,6 +717,9 @@ impl Agent {
         if msgs.iter().any(|m| m.kind == RESIZED) {
             return Ok(Grab::Lost);
         }
+        if msgs.iter().any(|m| m.kind == FAILED) {
+            return Err(anyhow!("the capture agent could not capture the target"));
+        }
         let frames: Vec<&Msg> = msgs.iter().filter(|m| m.kind == FRAME).collect();
         let mut got = Grab::Timeout;
         // Every slot goes back to the agent; only the newest is consumed.
@@ -657,5 +764,44 @@ impl Agent {
         self.grab_with(timeout_ms, |slot| unsafe {
             gpu.ctx.CopyResource(image, &self.ring[slot].0);
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AgentCmd, drain_agent_cmds, parse_agent_cmd};
+
+    #[test]
+    fn parses_agent_stdin_commands() {
+        assert_eq!(parse_agent_cmd("pause"), Some(AgentCmd::Pause));
+        assert_eq!(parse_agent_cmd("  pause\r\n"), Some(AgentCmd::Pause));
+        assert_eq!(parse_agent_cmd("resume"), Some(AgentCmd::Resume));
+        assert_eq!(parse_agent_cmd("resume\r"), Some(AgentCmd::Resume));
+        assert_eq!(
+            parse_agent_cmd(r"open \\.\DISPLAY1"),
+            Some(AgentCmd::Open(r"\\.\DISPLAY1".into()))
+        );
+        assert_eq!(
+            parse_agent_cmd(r"open window:12345|\\.\DISPLAY2  "),
+            Some(AgentCmd::Open(r"window:12345|\\.\DISPLAY2".into()))
+        );
+        assert_eq!(parse_agent_cmd(""), None);
+        assert_eq!(parse_agent_cmd("unknown"), None);
+    }
+
+    #[test]
+    fn drains_agent_command_batches_in_order() {
+        assert_eq!(drain_agent_cmds([]), (None, false));
+        assert_eq!(drain_agent_cmds([AgentCmd::Pause]), (None, true));
+        assert_eq!(drain_agent_cmds([AgentCmd::Pause, AgentCmd::Resume]), (None, false));
+        assert_eq!(drain_agent_cmds([AgentCmd::Resume, AgentCmd::Pause]), (None, true));
+        assert_eq!(
+            drain_agent_cmds([AgentCmd::Pause, AgentCmd::Open("d2".into())]),
+            (Some("d2".into()), false)
+        );
+        assert_eq!(
+            drain_agent_cmds([AgentCmd::Open("d1".into()), AgentCmd::Pause, AgentCmd::Open("d2".into())]),
+            (Some("d2".into()), false)
+        );
     }
 }

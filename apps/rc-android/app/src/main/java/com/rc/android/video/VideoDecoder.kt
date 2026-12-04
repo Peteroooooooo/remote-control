@@ -28,21 +28,24 @@ object DecodedFrameSizeLedger {
     private val timestamps = LongArray(CAPACITY)
     private val widths = IntArray(CAPACITY)
     private val heights = IntArray(CAPACITY)
+    private val streamGens = IntArray(CAPACITY)
     private var cursor = 0
 
-    fun record(ptsNs: Long, width: Int, height: Int) {
+    fun record(ptsNs: Long, width: Int, height: Int, streamGen: Int = 0) {
         if (ptsNs <= 0L || width <= 0 || height <= 0) return
         synchronized(lock) {
             for (i in 0 until CAPACITY) {
                 if (timestamps[i] == ptsNs) {
                     widths[i] = width
                     heights[i] = height
+                    streamGens[i] = streamGen
                     return
                 }
             }
             timestamps[cursor] = ptsNs
             widths[cursor] = width
             heights[cursor] = height
+            streamGens[cursor] = streamGen
             cursor = (cursor + 1) % CAPACITY
         }
     }
@@ -51,13 +54,30 @@ object DecodedFrameSizeLedger {
     fun lookupPacked(ptsNs: Long): Long {
         if (ptsNs <= 0L) return 0L
         synchronized(lock) {
-            for (i in 0 until CAPACITY) {
-                if (timestamps[i] == ptsNs) {
-                    return (widths[i].toLong() shl 32) or (heights[i].toLong() and 0xffffffffL)
+            var idx = (cursor - 1 + CAPACITY) % CAPACITY
+            repeat(CAPACITY) {
+                if (timestamps[idx] == ptsNs) {
+                    return (widths[idx].toLong() shl 32) or (heights[idx].toLong() and 0xffffffffL)
                 }
+                idx = if (idx == 0) CAPACITY - 1 else idx - 1
             }
         }
         return 0L
+    }
+
+    /** Returns the stream generation stamped on the frame, or 0 if absent. */
+    fun lookupGen(ptsNs: Long): Int {
+        if (ptsNs <= 0L) return 0
+        synchronized(lock) {
+            var idx = (cursor - 1 + CAPACITY) % CAPACITY
+            repeat(CAPACITY) {
+                if (timestamps[idx] == ptsNs) {
+                    return streamGens[idx]
+                }
+                idx = if (idx == 0) CAPACITY - 1 else idx - 1
+            }
+        }
+        return 0
     }
 
     fun clear() {
@@ -65,6 +85,7 @@ object DecodedFrameSizeLedger {
             timestamps.fill(0L)
             widths.fill(0)
             heights.fill(0)
+            streamGens.fill(0)
             cursor = 0
         }
     }
@@ -129,6 +150,10 @@ class VideoDecoder(
     private val recoveryGen = AtomicLong(0L)
     private var clearedRecoveryGen: Long = 0L
 
+    private var activeStreamGen: Int = 1
+    private var pendingStreamSwitch: Boolean = false
+    private var lastKeySubmittedMs: Long = 0L
+
     init {
         outputThread.start()
     }
@@ -160,9 +185,29 @@ class VideoDecoder(
         recoveryPtsUs.set(Long.MAX_VALUE)
     }
 
+    /** Marks that a monitor switch was requested so the next keyframe gets a new stream generation. */
+    fun markStreamSwitch() {
+        runCatching {
+            executor.execute {
+                pendingStreamSwitch = true
+            }
+        }
+    }
+
     fun onStreamInfo() {
         runCatching {
-            executor.execute { if (waitingForKeyframe) waitForKeyframe() }
+            executor.execute {
+                // If the host's new-monitor keyframe beat Msg::Info over QUIC datagrams within
+                // the last 120ms, advance immediately so the very next frame triggers the crossfade.
+                val now = SystemClock.uptimeMillis()
+                if (!pendingStreamSwitch && lastKeySubmittedMs > 0L && now - lastKeySubmittedMs <= 120L) {
+                    activeStreamGen += 1
+                    lastKeySubmittedMs = 0L
+                } else {
+                    pendingStreamSwitch = true
+                }
+                if (waitingForKeyframe) waitForKeyframe()
+            }
         }
     }
 
@@ -232,6 +277,9 @@ class VideoDecoder(
             activeDecoderTier = 0
             inputStartedMs = 0L
             inputsWithoutOutput.set(0)
+            activeStreamGen = 1
+            pendingStreamSwitch = false
+            lastKeySubmittedMs = 0L
         }
     }
 
@@ -319,7 +367,12 @@ class VideoDecoder(
                             inBuf2.clear()
                             inBuf2.put(data)
                             ptsUs += 16_666L
-                            DecodedFrameSizeLedger.record(ptsUs * 1000L, width, height)
+                            if (pendingStreamSwitch) {
+                                activeStreamGen += 1
+                                pendingStreamSwitch = false
+                            }
+                            lastKeySubmittedMs = SystemClock.uptimeMillis()
+                            DecodedFrameSizeLedger.record(ptsUs * 1000L, width, height, activeStreamGen)
                             prepareFrameQueuedLocked(true, ptsUs)
                             c2.queueInputBuffer(inIdx2, 0, data.size, ptsUs, MediaCodec.BUFFER_FLAG_KEY_FRAME)
                             finishFrameQueuedLocked()
@@ -333,7 +386,14 @@ class VideoDecoder(
             }
             inBuf.put(data)
             ptsUs += 16_666L
-            DecodedFrameSizeLedger.record(ptsUs * 1000L, width, height)
+            if (key) {
+                if (pendingStreamSwitch) {
+                    activeStreamGen += 1
+                    pendingStreamSwitch = false
+                }
+                lastKeySubmittedMs = SystemClock.uptimeMillis()
+            }
+            DecodedFrameSizeLedger.record(ptsUs * 1000L, width, height, activeStreamGen)
             val flags = if (key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
             prepareFrameQueuedLocked(key, ptsUs)
             c.queueInputBuffer(inIdx, 0, data.size, ptsUs, flags)
@@ -644,7 +704,9 @@ class VideoDecoder(
                     // Ensure ledger has exact (frameW, frameH) BEFORE releasing to SurfaceTexture
                     // so GlVideoSurfaceView.RenderThread renders this GPU texture with the exact
                     // aspect ratio on Frame 0 (zero Compose recomposition lag).
-                    if (ptsNs > 0L && frameW > 0 && frameH > 0) {
+                    if ((stampedW != frameW || stampedH != frameH) &&
+                        ptsNs > 0L && frameW > 0 && frameH > 0
+                    ) {
                         DecodedFrameSizeLedger.record(ptsNs, frameW, frameH)
                     }
                     c.releaseOutputBuffer(outIdx, true)

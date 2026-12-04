@@ -519,7 +519,10 @@ impl App {
                     let (id, name) = (&guest.id, &guest.name);
                     let on = online.contains(id);
                     let (tag, tag_fg) = match guest.kind {
+                        Kind::Mine if guest.form == crate::api::FORM_TABLET => ("My Tablet", CYAN),
+                        Kind::Mine if guest.form == crate::api::FORM_PHONE => ("My Phone", CYAN),
                         Kind::Mine if guest.phone => ("My Android", CYAN),
+                        Kind::Mine if guest.form == crate::api::FORM_LAPTOP => ("My Laptop", CYAN),
                         Kind::Mine => ("My PC", CYAN),
                         Kind::Trusted => ("Trusted", GUEST_FG),
                         Kind::Unknown | Kind::Temp => ("Guest", DIM),

@@ -2,13 +2,13 @@
 //! the QUIC transport settings, and what a connection's paths are.
 
 use std::{
-    net::{Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     time::Duration,
 };
 
 use iroh::{
-    Endpoint, RelayUrl, TransportAddr,
-    endpoint::{Connection, IdleTimeout, QuicTransportConfig},
+    Endpoint, EndpointAddr, EndpointId, RelayUrl, TransportAddr,
+    endpoint::{ConnectError, ConnectOptions, ConnectingError, Connection, ConnectionError, IdleTimeout, QuicTransportConfig},
 };
 
 use crate::proto::ALPN;
@@ -86,19 +86,24 @@ const MEET_KEEP_ALIVE: Duration = Duration::from_secs(12);
 /// get fast direct-path failover, so a dead direct path hands over to the
 /// relay in about 2 s (see `vendor/iroh/PATCHES.md`).
 pub fn transport_config() -> QuicTransportConfig {
-    transport(IDLE_TIMEOUT, KEEP_ALIVE)
+    transport(IDLE_TIMEOUT, KEEP_ALIVE, crate::cc::Floor::new())
 }
 
 /// For the lobby endpoint, see [`MEET_IDLE_TIMEOUT`].
 pub fn meet_transport_config() -> QuicTransportConfig {
-    transport(MEET_IDLE_TIMEOUT, MEET_KEEP_ALIVE)
+    meet_transport_config_with_floor(crate::cc::Floor::new())
 }
 
-fn transport(idle: Duration, keep_alive: Duration) -> QuicTransportConfig {
+/// For the lobby endpoint, sharing an explicit per-endpoint congestion floor handle.
+pub fn meet_transport_config_with_floor(floor: crate::cc::Floor) -> QuicTransportConfig {
+    transport(MEET_IDLE_TIMEOUT, MEET_KEEP_ALIVE, floor)
+}
+
+fn transport(idle: Duration, keep_alive: Duration, floor: crate::cc::Floor) -> QuicTransportConfig {
     iroh::endpoint::set_fast_failover_alpns([ALPN.to_vec()]);
     QuicTransportConfig::builder()
         .initial_rtt(Duration::from_millis(150))
-        .congestion_controller_factory(crate::cc::factory())
+        .congestion_controller_factory(crate::cc::factory_with_floor(floor))
         .datagram_send_buffer_size(SEND_BUFFER)
         .max_idle_timeout(Some(IdleTimeout::try_from(idle).expect("a few seconds fit")))
         .keep_alive_interval(keep_alive)
@@ -110,6 +115,153 @@ fn transport(idle: Duration, keep_alive: Duration) -> QuicTransportConfig {
 pub async fn wait_relay_if_needed(ep: &Endpoint, has_direct: bool, has_relay: bool) {
     if !has_direct && has_relay {
         let _ = tokio::time::timeout(Duration::from_millis(1200), ep.online()).await;
+    }
+}
+
+/// Whether a QUIC connection error came from an active peer/transport rejection
+/// during handshake (e.g. a third-party Hysteria2 / HTTP/3 server at a stale IP
+/// replying `CRYPTO_ERROR(120)` / `no_application_protocol`, wrong certificate,
+/// version mismatch, or stateless reset) rather than a timeout or local close.
+pub fn is_connection_handshake_abort(err: &ConnectionError) -> bool {
+    matches!(
+        err,
+        ConnectionError::ConnectionClosed(_)
+            | ConnectionError::TransportError(_)
+            | ConnectionError::VersionMismatch
+            | ConnectionError::Reset
+    )
+}
+
+/// Whether an iroh [`ConnectingError`] indicates an active handshake abort.
+pub fn is_connecting_handshake_abort(err: &ConnectingError) -> bool {
+    match err {
+        ConnectingError::ConnectionError { source, .. } => is_connection_handshake_abort(source),
+        ConnectingError::HandshakeFailure { .. } => true,
+        _ => false,
+    }
+}
+
+/// Whether an iroh [`ConnectError`] indicates an active handshake abort that
+/// could have been caused by a stale direct IP hitting another QUIC server.
+pub fn is_handshake_abort(err: &ConnectError) -> bool {
+    match err {
+        ConnectError::Connecting { source, .. } => is_connecting_handshake_abort(source),
+        ConnectError::Connection { source, .. } => is_connection_handshake_abort(source),
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AddrBucket {
+    LanV4,
+    WanV4,
+    V6,
+}
+
+fn addr_bucket(addr: SocketAddr) -> AddrBucket {
+    match addr.ip() {
+        IpAddr::V4(v4) if v4.is_private() || v4.is_link_local() => AddrBucket::LanV4,
+        IpAddr::V4(_) => AddrBucket::WanV4,
+        IpAddr::V6(_) => AddrBucket::V6,
+    }
+}
+
+/// Records `addr` as the latest direct address for a peer, keeping at most one
+/// address per bucket (LAN IPv4, WAN IPv4, IPv6; max 3 entries, newest first).
+/// Replacing older entries in the same bucket avoids accumulating stale NAT or
+/// proxy ports across network switches. Returns `true` if `addrs` changed.
+pub fn remember_direct_addr(addrs: &mut Vec<SocketAddr>, addr: SocketAddr) -> bool {
+    let b = addr_bucket(addr);
+    if addrs.first() == Some(&addr) && addrs.iter().skip(1).all(|a| addr_bucket(*a) != b) && addrs.len() <= 3 {
+        return false;
+    }
+    addrs.retain(|a| addr_bucket(*a) != b);
+    addrs.insert(0, addr);
+    addrs.truncate(3);
+    true
+}
+
+/// Result of [`connect_with_fallback`].
+pub enum DialResult {
+    Connected(Connection),
+    Failed(ConnectError),
+    TimedOut,
+}
+
+/// Outcome of [`connect_with_fallback`].
+pub struct DialOutcome {
+    pub result: DialResult,
+    /// True when the initial attempt carrying direct IP candidates failed with an
+    /// active handshake abort (e.g. `CRYPTO_ERROR 120` from an unrelated QUIC
+    /// server at a stale IP) while the fallback attempt without those cached IPs
+    /// did not — proving the cached direct addresses are stale/poisoned.
+    pub poisoned_addrs: bool,
+}
+
+async fn dial_once(
+    ep: &Endpoint,
+    id: EndpointId,
+    addrs: &[SocketAddr],
+    relays: &[RelayUrl],
+    alpn: &[u8],
+    opts: Option<ConnectOptions>,
+) -> Result<Connection, ConnectError> {
+    wait_relay_if_needed(ep, !addrs.is_empty(), !relays.is_empty()).await;
+    let mut transport: Vec<TransportAddr> = addrs.iter().copied().map(TransportAddr::Ip).collect();
+    transport.extend(relays.iter().cloned().map(TransportAddr::Relay));
+    let target = EndpointAddr::from_parts(id, transport);
+    match opts {
+        None => ep.connect(target, alpn).await,
+        Some(opts) => {
+            let connecting = ep.connect_with_opts(target, alpn, opts).await?;
+            Ok(connecting.await?)
+        }
+    }
+}
+
+/// Dials `id` with `addrs` + `relays` under a shared `limit` deadline.
+///
+/// If `addrs` is non-empty and the initial QUIC handshake is actively aborted
+/// (for instance, a third-party Hysteria2 / HTTP/3 server at a stale cached IP
+/// replying `CRYPTO_ERROR(120)` before the real peer over relay completes TLS),
+/// clears inactive cached IP paths for `id` on `ep` and immediately retries
+/// using `fallback_addrs` + `relays` (typically relay-only, or fresh LAN when
+/// no relays are configured).
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_with_fallback(
+    ep: &Endpoint,
+    id: EndpointId,
+    addrs: &[SocketAddr],
+    relays: &[RelayUrl],
+    fallback_addrs: &[SocketAddr],
+    alpn: &[u8],
+    limit: Duration,
+    mut make_opts: impl FnMut() -> Option<ConnectOptions>,
+) -> DialOutcome {
+    let deadline = tokio::time::Instant::now() + limit;
+    let first = match tokio::time::timeout_at(deadline, dial_once(ep, id, addrs, relays, alpn, make_opts())).await {
+        Ok(Ok(conn)) => {
+            return DialOutcome { result: DialResult::Connected(conn), poisoned_addrs: false };
+        }
+        Ok(Err(err)) => err,
+        Err(_) => {
+            return DialOutcome { result: DialResult::TimedOut, poisoned_addrs: false };
+        }
+    };
+    let can_fallback = !addrs.is_empty()
+        && is_handshake_abort(&first)
+        && (!relays.is_empty() || (!fallback_addrs.is_empty() && fallback_addrs != addrs));
+    if !can_fallback {
+        return DialOutcome { result: DialResult::Failed(first), poisoned_addrs: false };
+    }
+    ep.clear_ip_addrs(id).await;
+    match tokio::time::timeout_at(deadline, dial_once(ep, id, fallback_addrs, relays, alpn, make_opts())).await {
+        Ok(Ok(conn)) => DialOutcome { result: DialResult::Connected(conn), poisoned_addrs: true },
+        Ok(Err(err)) => {
+            let poisoned_addrs = !is_handshake_abort(&err);
+            DialOutcome { result: DialResult::Failed(err), poisoned_addrs }
+        }
+        Err(_) => DialOutcome { result: DialResult::TimedOut, poisoned_addrs: true },
     }
 }
 
@@ -290,5 +442,55 @@ mod tests {
         let recovered = r.push(160.0);
         assert!(recovered <= steady);
         assert_eq!(r.get_i32(), Some(recovered.round() as i32));
+    }
+
+    #[test]
+    fn transport_configs_build_with_explicit_and_default_floors() {
+        let _ = transport_config();
+        let _ = meet_transport_config();
+        let floor = crate::cc::Floor::new();
+        floor.set(12e6, 20);
+        let _ = meet_transport_config_with_floor(floor.clone());
+        floor.clear();
+    }
+
+    #[test]
+    fn remember_direct_addr_keeps_one_per_bucket_and_replaces_stale_ports() {
+        let lan1: SocketAddr = "192.168.1.10:50001".parse().unwrap();
+        let lan2: SocketAddr = "192.168.1.10:50002".parse().unwrap();
+        let proxy1: SocketAddr = "203.0.113.5:36968".parse().unwrap();
+        let proxy2: SocketAddr = "203.0.113.5:52004".parse().unwrap();
+        let home_v4: SocketAddr = "198.51.100.7:41000".parse().unwrap();
+        let v6_1: SocketAddr = "[2001:db8::1]:63529".parse().unwrap();
+        let v6_2: SocketAddr = "[2001:db8::2]:63530".parse().unwrap();
+
+        // Legacy list containing two stale WAN proxy ports alongside IPv6.
+        let mut addrs = vec![v6_1, proxy1, proxy2];
+        // A new real WAN IPv4 immediately evicts BOTH stale proxy ports.
+        assert!(remember_direct_addr(&mut addrs, home_v4));
+        assert_eq!(addrs, vec![home_v4, v6_1]);
+        // Repeating the same newest entry is a no-op (no unnecessary disk writes).
+        assert!(!remember_direct_addr(&mut addrs, home_v4));
+
+        // LAN IPv4 gets its own slot without evicting WAN IPv4 or IPv6.
+        assert!(remember_direct_addr(&mut addrs, lan1));
+        assert_eq!(addrs, vec![lan1, home_v4, v6_1]);
+
+        // New LAN port replaces old LAN port; new IPv6 replaces old IPv6; max 3.
+        assert!(remember_direct_addr(&mut addrs, lan2));
+        assert_eq!(addrs, vec![lan2, home_v4, v6_1]);
+        assert!(remember_direct_addr(&mut addrs, v6_2));
+        assert_eq!(addrs, vec![v6_2, lan2, home_v4]);
+    }
+
+    #[test]
+    fn handshake_abort_classifies_peer_rejections_not_timeouts() {
+        assert!(is_connection_handshake_abort(&ConnectionError::VersionMismatch));
+        assert!(is_connection_handshake_abort(&ConnectionError::Reset));
+        assert!(is_connection_handshake_abort(&ConnectionError::TransportError(
+            noq_proto::TransportError::new(noq_proto::TransportErrorCode::crypto(120), "no_application_protocol".into())
+        )));
+        assert!(!is_connection_handshake_abort(&ConnectionError::TimedOut));
+        assert!(!is_connection_handshake_abort(&ConnectionError::LocallyClosed));
     }
 }

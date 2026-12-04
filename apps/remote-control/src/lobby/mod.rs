@@ -4,6 +4,7 @@
 
 mod backend;
 mod host;
+mod qr;
 mod tray;
 mod ui;
 
@@ -91,6 +92,10 @@ fn first_lobby(key: &std::path::Path, log: &std::path::Path) -> bool {
                 return true;
             }
             let _ = CloseHandle(h);
+            // Another preview on this key: never reach for the real lobby's window.
+            if backend::PREVIEW {
+                return false;
+            }
             if tray::open_running() {
                 return false;
             }
@@ -115,11 +120,17 @@ fn first_lobby(key: &std::path::Path, log: &std::path::Path) -> bool {
 }
 
 pub fn run(a: LobbyArgs) -> Result<()> {
-    let key = a.key.unwrap_or_else(net::default_key_path);
+    // The preview keeps away from the real lobby's folder.
+    let key = match (backend::PREVIEW, a.key) {
+        (_, Some(k)) => k,
+        (true, None) => std::env::temp_dir().join("rc-ui-preview").join("device.key"),
+        (false, None) => net::default_key_path(),
+    };
     if let Some(dir) = key.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     crate::i18n::init_from_key(&key);
+    crate::theme::init_from_key(&key);
     let log = key.with_file_name("lobby.log");
     if !first_lobby(&key, &log) {
         return Ok(());
@@ -128,7 +139,9 @@ pub fn run(a: LobbyArgs) -> Result<()> {
     crate::goaway::install(false);
     let view_args = a.view_args.map(|s| s.split_whitespace().map(String::from).collect()).unwrap_or_default();
     let b = backend::Backend::start(key, view_args, !a.no_lan, !a.hidden, a.own_node)?;
-    {
+    // No tray icon in the preview: the real lobby finds its window by the
+    // tray's class. Closing the preview's window quits it.
+    if !backend::PREVIEW {
         let (shown, quit) = (b.clone(), b.clone());
         tray::spawn(move || shown.set_visible(true), move || quit.quit());
     }

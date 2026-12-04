@@ -130,6 +130,136 @@ fn is_private_v4(ip: &Ipv4Addr) -> bool {
     ip.is_private() || ip.is_link_local() || (o[0] == 100 && (o[1] & 0xc0) == 64)
 }
 
+/// Whether `ip` is a local LAN address (RFC1918, IPv4 link-local, or IPv6 ULA / link-local).
+pub fn is_lan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_unicast_link_local() || v6.is_unique_local(),
+    }
+}
+
+/// A live direct LAN address on `conn`, preferring the selected path (matching Windows `net::lan_addr`).
+pub fn lan_addr(conn: &Connection) -> Option<SocketAddr> {
+    let paths = conn.paths();
+    let lan = |a: &TransportAddr| match a {
+        TransportAddr::Ip(sa) if is_lan_ip(sa.ip()) => Some(*sa),
+        _ => None,
+    };
+    paths
+        .iter()
+        .filter(|p| p.is_selected())
+        .find_map(|p| lan(p.remote_addr()))
+        .or_else(|| {
+            paths
+                .iter()
+                .filter(|p| p.stats().cwnd > 0)
+                .find_map(|p| lan(p.remote_addr()))
+        })
+}
+
+/// Waits up to `limit` for `conn` to open a direct LAN path (matching Windows `net::wait_lan_addr`).
+pub async fn wait_lan_addr(conn: &Connection, limit: Duration) -> Option<SocketAddr> {
+    let until = tokio::time::Instant::now() + limit;
+    loop {
+        if let Some(a) = lan_addr(conn) {
+            return Some(a);
+        }
+        if tokio::time::Instant::now() >= until || conn.close_reason().is_some() {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Whether a Linux/Android interface name can carry local LAN / hotspot / USB-tether traffic
+/// (excludes cellular modems, VPN/TUN tunnels, loopback, and dummy interfaces).
+pub fn is_lan_iface_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    if low.is_empty() || low == "lo" {
+        return false;
+    }
+    const EXCLUDE_PREFIXES: &[&str] = &[
+        "rmnet", "r_rmnet", "ccmni", "pdp", "wwan", "seth_lte", "clat", "v4-",
+        "tun", "tap", "ppp", "wg", "tailscale", "dummy", "epdg", "ims",
+    ];
+    !EXCLUDE_PREFIXES.iter().any(|p| low.starts_with(p))
+}
+
+/// Subnet directed broadcast address for an IPv4 address + prefix length (`1..=31`).
+pub fn v4_broadcast(ip: Ipv4Addr, prefix: u8) -> Option<Ipv4Addr> {
+    if !(1..=31).contains(&prefix) {
+        return None;
+    }
+    let mask = u32::MAX << (32 - prefix);
+    Some(Ipv4Addr::from(u32::from(ip) | !mask))
+}
+
+/// Live local LAN / hotspot / USB-tethering IPv4 interfaces: `(local_ip, prefix_len, broadcast)`.
+/// Enumerated directly via Bionic `getifaddrs()` on Android so tethered AP interfaces (`ap0`,
+/// `swlan0`, `wlan1`, `rndis0`) and Wi-Fi beneath a VPN are always visible even though
+/// `ConnectivityManager.activeNetwork` omits them and fires no callback when hotspot toggles.
+#[cfg(target_os = "android")]
+pub fn local_lan_v4_ifaces() -> Vec<(Ipv4Addr, u8, Ipv4Addr)> {
+    use std::ffi::CStr;
+    let mut out = Vec::new();
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `getifaddrs` writes a valid linked list pointer on success (return 0),
+    // which we always release with `freeifaddrs` before returning.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 || head.is_null() {
+        return out;
+    }
+    let mut cur = head;
+    while !cur.is_null() {
+        // SAFETY: `cur` walks the linked list allocated by `getifaddrs` until null.
+        let ifa = unsafe { &*cur };
+        cur = ifa.ifa_next;
+        if ifa.ifa_name.is_null() || ifa.ifa_addr.is_null() || ifa.ifa_netmask.is_null() {
+            continue;
+        }
+        let flags = ifa.ifa_flags as i32;
+        if flags != 0
+            && ((flags & libc::IFF_UP) == 0
+                || (flags & libc::IFF_LOOPBACK) != 0
+                || (flags & libc::IFF_POINTOPOINT) != 0)
+        {
+            continue;
+        }
+        // SAFETY: non-null `ifa_name` is a NUL-terminated C string from `getifaddrs`.
+        let name = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
+        if !is_lan_iface_name(&name) {
+            continue;
+        }
+        // SAFETY: `ifa_addr` and `ifa_netmask` are checked non-null and verified `AF_INET`.
+        let family = unsafe { (*ifa.ifa_addr).sa_family as i32 };
+        let mask_family = unsafe { (*ifa.ifa_netmask).sa_family as i32 };
+        if family != libc::AF_INET || mask_family != libc::AF_INET {
+            continue;
+        }
+        let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+        let msin = unsafe { &*(ifa.ifa_netmask as *const libc::sockaddr_in) };
+        let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+        let mask = u32::from_be(msin.sin_addr.s_addr);
+        let prefix = mask.leading_ones() as u8;
+        if !ip.is_private() || !(16..=30).contains(&prefix) {
+            continue;
+        }
+        if let Some(bcast) = v4_broadcast(ip, prefix) {
+            let item = (ip, prefix, bcast);
+            if !out.contains(&item) {
+                out.push(item);
+            }
+        }
+    }
+    // SAFETY: `head` came from a successful `getifaddrs` call.
+    unsafe { libc::freeifaddrs(head) };
+    out
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn local_lan_v4_ifaces() -> Vec<(Ipv4Addr, u8, Ipv4Addr)> {
+    Vec::new()
+}
+
 /// The current network's IPv4 subnets (address, prefix length 16..=30) as
 /// Android reports them, set on every network change.
 static LOCAL_V4_SUBNETS: std::sync::Mutex<Vec<(Ipv4Addr, u8)>> = std::sync::Mutex::new(Vec::new());
@@ -176,7 +306,12 @@ pub fn usable_here(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
     }
     let v4 = source_toward("1.1.1.1:53", "0.0.0.0:0");
     let v6 = source_toward("[2001:4860:4860::8888]:53", "[::]:0");
-    let subnets = LOCAL_V4_SUBNETS.lock().unwrap().clone();
+    let mut subnets = LOCAL_V4_SUBNETS.lock().unwrap().clone();
+    for (ip, prefix, _) in local_lan_v4_ifaces() {
+        if !subnets.contains(&(ip, prefix)) {
+            subnets.push((ip, prefix));
+        }
+    }
     addrs
         .into_iter()
         .filter(|a| !private(a) || same_net(&a.ip(), v4, v6, &subnets))
@@ -300,8 +435,33 @@ pub fn parse_relay_urls(s: &str) -> Vec<RelayUrl> {
 
 #[cfg(test)]
 mod tests {
-    use super::{redial_backoff, same_net};
+    use super::{is_lan_iface_name, redial_backoff, same_net, v4_broadcast};
+    use std::net::Ipv4Addr;
     use std::time::Duration;
+
+    #[test]
+    fn lan_iface_name_accepts_hotspot_and_rejects_cellular_vpn() {
+        for ok in ["wlan0", "wlan1", "ap0", "swlan0", "softap0", "rndis0", "ncm0", "eth0", "bt-pan"] {
+            assert!(is_lan_iface_name(ok), "{ok} should be treated as LAN/hotspot");
+        }
+        for bad in ["", "lo", "rmnet_data0", "r_rmnet_data1", "ccmni0", "tun0", "wg0", "tailscale0", "clat4", "v4-rmnet_data0", "dummy0", "ims0"] {
+            assert!(!is_lan_iface_name(bad), "{bad} must not be treated as LAN/hotspot");
+        }
+    }
+
+    #[test]
+    fn v4_broadcast_computes_subnet_broadcast() {
+        assert_eq!(
+            v4_broadcast("192.168.43.1".parse().unwrap(), 24),
+            Some("192.168.43.255".parse::<Ipv4Addr>().unwrap())
+        );
+        assert_eq!(
+            v4_broadcast("10.10.1.9".parse().unwrap(), 22),
+            Some("10.10.3.255".parse::<Ipv4Addr>().unwrap())
+        );
+        assert_eq!(v4_broadcast("192.168.43.1".parse().unwrap(), 0), None);
+        assert_eq!(v4_broadcast("192.168.43.1".parse().unwrap(), 32), None);
+    }
 
     #[test]
     fn lan_addresses_only_on_the_same_network() {
@@ -314,13 +474,17 @@ mod tests {
         let cell = Some(ip("10.79.151.205"));
         assert!(!same_net(&ip("192.168.1.87"), cell, None, &[]));
         assert!(!same_net(&ip("192.168.1.87"), None, None, &[]));
+        // Phone hotspot active while default route is cellular: hotspot subnet is kept.
+        let hotspot: [(Ipv4Addr, u8); 1] = [("192.168.43.1".parse().unwrap(), 24)];
+        assert!(same_net(&ip("192.168.43.123"), cell, None, &hotspot));
+        assert!(!same_net(&ip("192.168.1.87"), cell, None, &hotspot));
         // ULA only next to a ULA source on the same /48; link-local never.
         let ula = Some(ip("fd3c:1:2:3::5"));
         assert!(same_net(&ip("fd3c:1:2:9::7"), None, ula, &[]));
         assert!(!same_net(&ip("fd3c:1:2:9::7"), None, Some(ip("2409:895a::1")), &[]));
         assert!(!same_net(&ip("fe80::1"), None, ula, &[]));
         // The network's own prefix when Android reports it: a /22 office.
-        let office: [(std::net::Ipv4Addr, u8); 1] = [("10.10.1.9".parse().unwrap(), 22)];
+        let office: [(Ipv4Addr, u8); 1] = [("10.10.1.9".parse().unwrap(), 22)];
         assert!(same_net(&ip("10.10.2.5"), wifi, None, &office));
         assert!(!same_net(&ip("10.10.5.9"), wifi, None, &office));
     }

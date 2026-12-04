@@ -44,6 +44,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -53,12 +54,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -82,6 +86,7 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -94,6 +99,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rc.android.model.AudioState
@@ -119,38 +125,40 @@ fun FloatingGlass(
     val isDarkGlass = darkOverlay || c.isDark
     val frosted = backdrop != null && supportsBackdropBlur
     val glassFill = when {
-        // Over a real blur the tint can be light, so the frosted content shows through.
+        // Over a real blur the tint stays airy so frosted content shines through like CSS backdrop-filter.
         frosted && isDarkGlass -> Brush.verticalGradient(
-            listOf(Color(0x6B2C2D34), Color(0x5C17181C)),
+            listOf(Color(0x9E383A46), Color(0x8F1A1B22)),
         )
         frosted -> Brush.verticalGradient(
-            listOf(Color(0x8CFFFFFF), Color(0x73F4F4F9)),
+            listOf(Color(0xD6FFFFFF), Color(0xA3FFFFFF)),
         )
         darkOverlay -> Brush.verticalGradient(
-            listOf(Color(0xC224242A), Color(0xB3151519)),
+            listOf(Color(0xB82E303A), Color(0xAD16171E)),
         )
         c.isDark -> Brush.verticalGradient(
-            listOf(Color(0xC428282E), Color(0xB518181D)),
+            listOf(Color(0xC42E303A), Color(0xB5181921)),
         )
         else -> Brush.verticalGradient(
-            listOf(Color(0xD9FFFFFF), Color(0xC4F4F4F9)),
+            listOf(Color(0xDBFFFFFF), Color(0xC2F4F6FA)),
         )
     }
+    // 165° diagonal Apple Liquid Glass specular rim matching android.html `--gl-rim`
     val borderBrush = if (isDarkGlass) {
-        Brush.verticalGradient(
-            0.0f to Color(0x52FFFFFF),
-            0.35f to Color(0x29FFFFFF),
-            1.0f to Color(0x14FFFFFF),
+        Brush.linearGradient(
+            0.0f to Color(0x6BFFFFFF),
+            0.32f to Color(0x1AFFFFFF),
+            0.60f to Color(0x08FFFFFF),
+            1.0f to Color(0x2EFFFFFF),
         )
     } else {
-        Brush.verticalGradient(
-            0.0f to Color(0xE6FFFFFF),
-            0.4f to Color(0x26000000),
-            1.0f to Color(0x18000000),
+        Brush.linearGradient(
+            0.0f to Color(0xFAFFFFFF),
+            0.35f to Color(0x59FFFFFF),
+            0.65f to Color(0x26FFFFFF),
+            1.0f to Color(0xD1FFFFFF),
         )
     }
-    val specularTop = if (darkOverlay) Color(0x47FFFFFF) else c.dockSpecularTop
-    val shadowAmbient = if (isDarkGlass) Color(0x9E000000) else Color(0x2E000000)
+    val shadowAmbient = if (isDarkGlass) Color(0x9E000000) else Color(0x3319243E)
 
     Box(
         modifier = modifier
@@ -166,15 +174,16 @@ fun FloatingGlass(
             .drawWithContent {
                 drawContent()
                 val r = cornerRadius.toPx().coerceAtMost(size.minDimension / 2f)
+                // Soft top 22% specular sheen matching `.glass::before`
                 drawRoundRect(
                     brush = Brush.verticalGradient(
-                        0.0f to specularTop.copy(alpha = if (isDarkGlass) 0.16f else 0.55f),
-                        0.16f to Color.Transparent,
+                        0.0f to Color.White.copy(alpha = if (isDarkGlass) 0.18f else 0.42f),
+                        0.22f to Color.Transparent,
                     ),
                     cornerRadius = CornerRadius(r, r),
                 )
             }
-            .border(width = 0.75.dp, brush = borderBrush, shape = shape),
+            .border(width = 0.9.dp, brush = borderBrush, shape = shape),
         content = content,
     )
 }
@@ -208,8 +217,8 @@ private const val HALO_MASK_SCALE = 0.5f
 
 private const val HALO_TURN_MS = 7000L
 
-/** About 30 frames a second: the slow turn looks the same, at a quarter of a 120 Hz screen's redraws. */
-private const val HALO_FRAME_MS = 28L
+/** Clean 30 frames a second: the slow turn looks identical at a quarter of a 120 Hz screen's redraws. */
+private const val HALO_FRAME_MS = 33L
 
 /**
  * The halo's shape, blurred once for a frame size: an alpha-only bitmap. Each frame draws it
@@ -226,6 +235,9 @@ internal class HaloCache {
     var shader: SweepGradient? = null
         private set
     val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+    }
 
     fun release() {
         mask?.recycle()
@@ -257,6 +269,8 @@ internal class HaloCache {
         frame.addRoundRect(0f, 0f, w, h, cornerPx, cornerPx, NativePath.Direction.CW)
         shader = SweepGradient(w / 2f, h / 2f, AmbientSweepColors, null)
         paint.shader = shader
+        ringPaint.shader = shader
+        ringPaint.strokeWidth = 1.5f * density
     }
 }
 
@@ -271,14 +285,16 @@ class HaloState internal constructor() {
 }
 
 @Composable
-fun rememberHalo(): HaloState {
+fun rememberHalo(active: Boolean = true): HaloState {
     val halo = remember { HaloState() }
-    LaunchedEffect(halo) {
+    LaunchedEffect(halo, active) {
+        if (!active) return@LaunchedEffect
+        val baseAngle = halo.angle.floatValue
         val start = withFrameNanos { it }
         while (true) {
             withFrameNanos { now ->
                 val ms = (now - start) / 1_000_000L
-                halo.angle.floatValue = (ms % HALO_TURN_MS) * 360f / HALO_TURN_MS
+                halo.angle.floatValue = (baseAngle + (ms % HALO_TURN_MS) * 360f / HALO_TURN_MS) % 360f
             }
             delay(HALO_FRAME_MS)
         }
@@ -291,24 +307,47 @@ fun rememberHalo(): HaloState {
  * Draws [halo] around [frame] (in this scope's coordinates), never inside it, so a live
  * picture there stays untouched. Reads the angle, so the caller redraws as it turns.
  */
-fun DrawScope.drawHalo(halo: HaloState, frame: Rect, cornerRadius: Dp) {
+fun DrawScope.drawHalo(
+    halo: HaloState,
+    frame: Rect,
+    cornerRadius: Dp,
+    isDark: Boolean = true,
+) {
     if (frame.width <= 0f || frame.height <= 0f) return
     val cache = halo.cache
-    cache.update(frame.width, frame.height, cornerRadius.toPx(), density)
+    val cornerPx = cornerRadius.toPx()
+    cache.update(frame.width, frame.height, cornerPx, density)
     val mask = cache.mask ?: return
     cache.matrix.setRotate(halo.angle.floatValue, frame.width / 2f, frame.height / 2f)
     cache.shader?.setLocalMatrix(cache.matrix)
+    cache.paint.alpha = ((if (isDark) 0.58f else 0.42f) * 255f).roundToInt()
+    cache.ringPaint.alpha = ((if (isDark) 0.74f else 0.58f) * 255f).roundToInt()
     val canvas = drawContext.canvas.nativeCanvas
     canvas.save()
     canvas.translate(frame.left, frame.top)
     canvas.clipOutPath(cache.frame)
-    // An alpha-only bitmap is drawn in the paint's shader colours.
+    // Soft multi-layer outer halo
     canvas.drawBitmap(mask, null, cache.dst, cache.paint)
+    // Crisp 1.5dp luminous edge ring right around the frame (`.ring` in android.html)
+    val ringOut = 0.8f * density
+    canvas.drawRoundRect(
+        -ringOut,
+        -ringOut,
+        frame.width + ringOut,
+        frame.height + ringOut,
+        cornerPx + ringOut,
+        cornerPx + ringOut,
+        cache.ringPaint,
+    )
     canvas.restore()
 }
 
-fun Modifier.ambientHalo(halo: HaloState, frame: () -> Rect, cornerRadius: Dp): Modifier =
-    drawBehind { drawHalo(halo, frame(), cornerRadius) }
+fun Modifier.ambientHalo(
+    halo: HaloState,
+    frame: () -> Rect,
+    cornerRadius: Dp,
+    isDark: Boolean = true,
+): Modifier = drawBehind { drawHalo(halo, frame(), cornerRadius, isDark) }
 
 /**
  * Minimalist WeChat / iOS navigation left chevron (`<`).
@@ -389,7 +428,297 @@ fun GearIcon(
 }
 
 /**
- * Frameless WeChat-style top-bar back button (pure `<` icon, no circle rim, no text).
+ * Frosted Apple Liquid Glass grouped container (`22.dp` radius, diagonal specular rim, soft elevation).
+ */
+@Composable
+fun LiquidGlassGroup(
+    modifier: Modifier = Modifier,
+    muted: Boolean = false,
+    cornerRadius: Dp = 22.dp,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val c = RcThemeColors.current
+    val shape = RoundedCornerShape(cornerRadius)
+    val rimBrush = Brush.linearGradient(
+        0.0f to c.rimHi,
+        0.32f to c.rimMid,
+        0.62f to Color.Transparent,
+        1.0f to c.rimLo,
+    )
+    val shadowElevation = when {
+        c.isDark -> 0.dp
+        muted -> 2.dp
+        else -> 8.dp
+    }
+    val shadowColor = if (c.isDark) Color(0x7A000000) else Color(0x28192644)
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .then(
+                if (shadowElevation > 0.dp) {
+                    Modifier.shadow(
+                        elevation = shadowElevation,
+                        shape = shape,
+                        ambientColor = shadowColor,
+                        spotColor = shadowColor,
+                    )
+                } else {
+                    Modifier
+                },
+            )
+            .clip(shape)
+            .background(if (muted) c.bgGroupedMuted else c.bgGrouped)
+            .border(width = 1.dp, brush = rimBrush, shape = shape),
+        content = content,
+    )
+}
+
+/**
+ * Circular Liquid Glass navigation button (`36.dp` circle, specular rim, soft shadow).
+ */
+@Composable
+fun LiquidNavCircleButton(
+    onClick: () -> Unit,
+    contentDescription: String? = null,
+    size: Dp = 36.dp,
+    enabled: Boolean = true,
+    modifier: Modifier = Modifier,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    val c = RcThemeColors.current
+    val rimBrush = Brush.linearGradient(
+        0.0f to c.rimHi,
+        0.36f to c.rimMid,
+        0.66f to Color.Transparent,
+        1.0f to c.rimLo,
+    )
+    val shadowColor = if (c.isDark) Color(0x66000000) else Color(0x2619233A)
+    Box(
+        modifier = modifier
+            .size(size)
+            .shadow(
+                elevation = if (c.isDark) 6.dp else 5.dp,
+                shape = CircleShape,
+                ambientColor = shadowColor,
+                spotColor = shadowColor,
+            )
+            .clip(CircleShape)
+            .background(c.navBtnBg)
+            .border(width = 0.85.dp, brush = rimBrush, shape = CircleShape)
+            .then(
+                if (contentDescription != null) {
+                    Modifier.semantics { this.contentDescription = contentDescription }
+                } else {
+                    Modifier
+                },
+            )
+            .liquidPress(enabled = enabled, pressedScale = 0.90f, onClick = onClick),
+        contentAlignment = Alignment.Center,
+        content = content,
+    )
+}
+
+/**
+ * Monochrome Apple Liquid Glass device hardware tile (`40.dp`, `11.dp` radius) supporting
+ * all 4 protocol forms (`desktop`, `laptop`, `phone`, `tablet`), plus optional corner checkmark badge (`已记住`).
+ */
+@Composable
+fun DeviceFormIcon(
+    form: String,
+    offline: Boolean,
+    asking: Boolean,
+    remembered: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val c = RcThemeColors.current
+    val tileShape = RoundedCornerShape(11.dp)
+    val iconTint = when {
+        asking -> Color.White
+        offline -> c.label2
+        else -> c.label
+    }
+    val showTrust = remembered && !offline && !asking
+
+    Box(modifier = modifier.size(40.dp)) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .clip(tileShape)
+                .then(
+                    when {
+                        asking -> Modifier.background(
+                            Brush.linearGradient(listOf(Color(0xFFFFD166), Color(0xFFFF9F0A))),
+                        )
+                        offline -> Modifier.background(c.iconTileOff)
+                        else -> Modifier
+                            .background(Brush.verticalGradient(listOf(c.iconTileTop, c.iconTileBottom)))
+                            .border(
+                                width = 0.6.dp,
+                                brush = Brush.verticalGradient(
+                                    0.0f to c.iconTileRim,
+                                    0.45f to c.iconTileRing,
+                                    1.0f to c.iconTileRing,
+                                ),
+                                shape = tileShape,
+                            )
+                    },
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Canvas(modifier = Modifier.size(22.dp)) {
+                val u = size.minDimension / 24f
+                val stroke = Stroke(
+                    width = 1.65f * u,
+                    cap = StrokeCap.Round,
+                    join = StrokeJoin.Round,
+                )
+                val fill = iconTint.copy(alpha = if (asking) 0.16f else 0.10f)
+                when (form.lowercase()) {
+                    "laptop" -> {
+                        // Screen lid: x=4.5 y=5 w=15 h=10.5 rx=1.8
+                        val cr = CornerRadius(1.8f * u, 1.8f * u)
+                        drawRoundRect(
+                            color = fill,
+                            topLeft = Offset(4.5f * u, 5f * u),
+                            size = Size(15f * u, 10.5f * u),
+                            cornerRadius = cr,
+                        )
+                        drawRoundRect(
+                            color = iconTint,
+                            topLeft = Offset(4.5f * u, 5f * u),
+                            size = Size(15f * u, 10.5f * u),
+                            cornerRadius = cr,
+                            style = stroke,
+                        )
+                        // Base deck: M2.5 18.2 H21.5
+                        drawLine(
+                            color = iconTint,
+                            start = Offset(2.5f * u, 18.2f * u),
+                            end = Offset(21.5f * u, 18.2f * u),
+                            strokeWidth = 2.05f * u,
+                            cap = StrokeCap.Round,
+                        )
+                    }
+                    "phone" -> {
+                        // Tall handset: x=7 y=2.5 w=10 h=19 rx=2.4
+                        val cr = CornerRadius(2.4f * u, 2.4f * u)
+                        drawRoundRect(
+                            color = fill,
+                            topLeft = Offset(7f * u, 2.5f * u),
+                            size = Size(10f * u, 19f * u),
+                            cornerRadius = cr,
+                        )
+                        drawRoundRect(
+                            color = iconTint,
+                            topLeft = Offset(7f * u, 2.5f * u),
+                            size = Size(10f * u, 19f * u),
+                            cornerRadius = cr,
+                            style = stroke,
+                        )
+                        drawLine(
+                            color = iconTint,
+                            start = Offset(10.2f * u, 18.4f * u),
+                            end = Offset(13.8f * u, 18.4f * u),
+                            strokeWidth = 1.6f * u,
+                            cap = StrokeCap.Round,
+                        )
+                    }
+                    "tablet" -> {
+                        // Wide slab: x=3.5 y=5 w=17 h=14 rx=2.4
+                        val cr = CornerRadius(2.4f * u, 2.4f * u)
+                        drawRoundRect(
+                            color = fill,
+                            topLeft = Offset(3.5f * u, 5f * u),
+                            size = Size(17f * u, 14f * u),
+                            cornerRadius = cr,
+                        )
+                        drawRoundRect(
+                            color = iconTint,
+                            topLeft = Offset(3.5f * u, 5f * u),
+                            size = Size(17f * u, 14f * u),
+                            cornerRadius = cr,
+                            style = stroke,
+                        )
+                        drawLine(
+                            color = iconTint,
+                            start = Offset(10f * u, 16.4f * u),
+                            end = Offset(14f * u, 16.4f * u),
+                            strokeWidth = 1.6f * u,
+                            cap = StrokeCap.Round,
+                        )
+                    }
+                    else -> {
+                        // Desktop monitor: x=3 y=4 w=18 h=12.5 rx=2.4 + stem + stand
+                        val cr = CornerRadius(2.4f * u, 2.4f * u)
+                        drawRoundRect(
+                            color = fill,
+                            topLeft = Offset(3f * u, 4f * u),
+                            size = Size(18f * u, 12.5f * u),
+                            cornerRadius = cr,
+                        )
+                        drawRoundRect(
+                            color = iconTint,
+                            topLeft = Offset(3f * u, 4f * u),
+                            size = Size(18f * u, 12.5f * u),
+                            cornerRadius = cr,
+                            style = stroke,
+                        )
+                        drawLine(
+                            color = iconTint,
+                            start = Offset(12f * u, 16.5f * u),
+                            end = Offset(12f * u, 20f * u),
+                            strokeWidth = 1.65f * u,
+                            cap = StrokeCap.Round,
+                        )
+                        drawLine(
+                            color = iconTint,
+                            start = Offset(9f * u, 20f * u),
+                            end = Offset(15f * u, 20f * u),
+                            strokeWidth = 1.65f * u,
+                            cap = StrokeCap.Round,
+                        )
+                    }
+                }
+            }
+        }
+
+        if (showTrust) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .offset(x = 3.5.dp, y = 3.5.dp)
+                    .size(16.dp)
+                    .clip(CircleShape)
+                    .background(c.trustCut)
+                    .padding(1.6.dp)
+                    .clip(CircleShape)
+                    .background(c.trustBg),
+                contentAlignment = Alignment.Center,
+            ) {
+                Canvas(modifier = Modifier.size(8.5.dp)) {
+                    val u = size.minDimension / 12f
+                    val p = Path().apply {
+                        moveTo(2.4f * u, 6.3f * u)
+                        lineTo(4.8f * u, 8.7f * u)
+                        lineTo(9.6f * u, 3.6f * u)
+                    }
+                    drawPath(
+                        path = p,
+                        color = c.trustFg,
+                        style = Stroke(
+                            width = 2.4f * u,
+                            cap = StrokeCap.Round,
+                            join = StrokeJoin.Round,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Circular Liquid Glass top-bar back button (`<` inside frosted circle).
  */
 @Composable
 fun NavBackButton(
@@ -398,16 +727,16 @@ fun NavBackButton(
     modifier: Modifier = Modifier,
 ) {
     val c = RcThemeColors.current
-    Box(
-        modifier = modifier
-            .size(if (compact) 34.dp else 38.dp)
-            .clip(CircleShape)
-            .liquidPress(pressedScale = 0.88f, onClick = onClick),
-        contentAlignment = Alignment.Center,
+    val s = RcL10n.current
+    LiquidNavCircleButton(
+        onClick = onClick,
+        contentDescription = s.back,
+        size = if (compact) 34.dp else 36.dp,
+        modifier = modifier,
     ) {
         BackArrowIcon(
             tint = c.label,
-            size = if (compact) 20.dp else 22.dp,
+            size = if (compact) 17.dp else 18.dp,
             strokeWidth = 1.9.dp,
         )
     }
@@ -463,23 +792,32 @@ fun HairlineDivider(
  */
 fun Modifier.liquidPress(
     enabled: Boolean = true,
-    pressedScale: Float = 0.968f,
+    pressedScale: Float = 0.962f,
     haptic: Boolean = true,
     onClick: () -> Unit,
 ): Modifier = composed {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(
+    // Matches android.html `.lp` tactile curve: quick compress, bouncy Apple spring release
+    val scaleState = animateFloatAsState(
         targetValue = if (pressed && enabled) pressedScale else 1f,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioNoBouncy,
-            stiffness = Spring.StiffnessMediumLow,
-        ),
+        animationSpec = if (pressed) {
+            tween(durationMillis = 70)
+        } else {
+            spring(
+                dampingRatio = 0.66f,
+                stiffness = 460f,
+            )
+        },
         label = "liquidScale",
     )
     val haptics = LocalHapticFeedback.current
     this
-        .scale(scale)
+        .graphicsLayer {
+            val s = scaleState.value
+            scaleX = s
+            scaleY = s
+        }
         .clickable(
             interactionSource = interaction,
             indication = null,
@@ -503,9 +841,9 @@ fun StatusDot(
     size: Dp = 6.5.dp,
     modifier: Modifier = Modifier,
 ) {
-    val alpha = if (breathing) {
+    val alphaState: State<Float>? = if (breathing) {
         val inf = rememberInfiniteTransition(label = "dotBreath")
-        val a by inf.animateFloat(
+        inf.animateFloat(
             initialValue = 0.45f,
             targetValue = 1.0f,
             animationSpec = infiniteRepeatable(
@@ -514,16 +852,16 @@ fun StatusDot(
             ),
             label = "dotAlpha",
         )
-        a
     } else {
-        1f
+        null
     }
 
     Box(
         modifier = modifier
             .size(size)
-            .clip(CircleShape)
-            .background(color.copy(alpha = alpha)),
+            .drawBehind {
+                drawCircle(color = color.copy(alpha = alphaState?.value ?: 1f))
+            },
     )
 }
 
@@ -532,7 +870,8 @@ fun StatusDot(
  */
 @Composable
 fun SubtleGlassRing(
-    size: Dp = 60.dp,
+    size: Dp = 58.dp,
+    lightSurface: Boolean = false,
     modifier: Modifier = Modifier,
     center: @Composable BoxScope.() -> Unit,
 ) {
@@ -546,14 +885,18 @@ fun SubtleGlassRing(
         ),
         label = "ringP",
     )
+    val ringBg = if (lightSurface) Color(0xC2FFFFFF) else Color(0x12FFFFFF)
+    val ringLine = if (lightSurface) Color(0x140F172A) else Color(0x29FFFFFF)
+    val ringPulse = if (lightSurface) Color(0x290F172A) else Color(0x47FFFFFF)
 
     Box(modifier = modifier.size(size), contentAlignment = Alignment.Center) {
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val minR = this.size.minDimension * 0.28f
-            val maxR = this.size.minDimension * 0.48f
-            val r = minR + (maxR - minR) * p
+            val baseR = this.size.minDimension * 0.42f
+            val r = baseR * (1f + 0.48f * p)
+            drawCircle(color = ringBg, radius = baseR)
+            drawCircle(color = ringLine, radius = baseR, style = Stroke(width = 1.dp.toPx()))
             drawCircle(
-                color = Color.White.copy(alpha = (1f - p) * 0.24f),
+                color = ringPulse.copy(alpha = ringPulse.alpha * (1f - p)),
                 radius = r,
                 style = Stroke(width = 1.dp.toPx()),
             )
@@ -596,18 +939,20 @@ fun pathKindLabel(kind: String): String = when (kind) {
 
 /** Text colors used on dark floating surfaces (popovers, capsule, key bar). */
 object RcInk {
-    val primary = Color(0xFFFFFFFF)
-    val secondary = Color(0x99EBEBF5)
-    val tertiary = Color(0x4DEBEBF5)
-    val hairline = Color(0x33FFFFFF)
-    val fill = Color(0x3D767680)
-    val thumb = Color(0xFF636366)
-    val accent = Color(0xFF0A84FF)
-    val accentTint = Color(0x330A84FF)
+    val primary = Color(0xFFF5F5F7)
+    val secondary = Color(0x9EEBEBF5)
+    val tertiary = Color(0x5CEBEBF5)
+    val hairline = Color(0x29FFFFFF)
+    val fill = Color(0x1EFFFFFF)
+    val thumb = Color(0x38FFFFFF)
+    val accent = Color(0xFFF5F5F7)
+    val onAccent = Color(0xFF141519)
+    val accentTint = Color(0x2EFFFFFF)
 }
 
 /**
- * iOS-style switch: green track when on, white knob sliding with a soft spring.
+ * Monochrome Apple Liquid Glass switch matching android.html `.sw`:
+ * elastic white pill knob stretches horizontally while pressed, springs cleanly on toggle.
  */
 @Composable
 fun RcSwitch(
@@ -616,34 +961,46 @@ fun RcSwitch(
     modifier: Modifier = Modifier,
 ) {
     val haptics = LocalHapticFeedback.current
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val trackW = 46.dp
+    val trackH = 26.dp
+    val pad = 2.dp
+    val baseKnob = 22.dp
+    val knobW by animateDpAsState(
+        targetValue = if (pressed) 27.dp else baseKnob,
+        animationSpec = spring(dampingRatio = 0.68f, stiffness = 520f),
+        label = "switchKnobW",
+    )
     val track by animateColorAsState(
-        targetValue = if (checked) Color(0xFF30D158) else RcInk.fill,
-        animationSpec = tween(180),
+        targetValue = if (checked) Color(0x66FFFFFF) else Color(0x24FFFFFF),
+        animationSpec = tween(220),
         label = "switchTrack",
     )
     val knobX by animateDpAsState(
-        targetValue = if (checked) 20.dp else 0.dp,
-        animationSpec = spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMediumLow),
-        label = "switchKnob",
+        targetValue = if (checked) (trackW - pad * 2 - knobW).coerceAtLeast(0.dp) else 0.dp,
+        animationSpec = spring(dampingRatio = 0.68f, stiffness = 440f),
+        label = "switchKnobX",
     )
     Box(
         modifier = modifier
-            .size(width = 51.dp, height = 31.dp)
+            .size(width = trackW, height = trackH)
             .clip(CircleShape)
             .background(track)
+            .border(0.65.dp, if (checked) Color(0x5EFFFFFF) else Color(0x1CFFFFFF), CircleShape)
             .clickable(
-                interactionSource = remember { MutableInteractionSource() },
+                interactionSource = interaction,
                 indication = null,
             ) {
                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 onCheckedChange(!checked)
             }
-            .padding(2.dp),
+            .padding(pad),
     ) {
         Box(
             modifier = Modifier
                 .offset(x = knobX)
-                .size(27.dp)
+                .size(width = knobW, height = baseKnob)
                 .shadow(3.dp, CircleShape)
                 .clip(CircleShape)
                 .background(Color.White),
@@ -758,7 +1115,7 @@ fun QualitySegmentedRow(
     val currentOnSelect by rememberUpdatedState(onSelect)
     val haptics = LocalHapticFeedback.current
     val selectedIndex = options.indexOfFirst { it.first == selectedValue }.coerceAtLeast(0)
-    val thumbPos by animateFloatAsState(
+    val thumbPosState = animateFloatAsState(
         targetValue = selectedIndex.toFloat(),
         animationSpec = spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow),
         label = "segThumb",
@@ -779,15 +1136,17 @@ fun QualitySegmentedRow(
                 .padding(2.dp),
         ) {
             val segW = maxWidth / options.size
-            // Sliding thumb under the selected label
+            val thumbShape = RoundedCornerShape(7.dp)
+            // Sliding translucent glass thumb under the selected label (no elevation shadow:
+            // Android's RenderNode shadow casts a dark inner box behind semi-transparent fills).
             Box(
                 modifier = Modifier
-                    .offset(x = segW * thumbPos)
+                    .offset { IntOffset((segW.toPx() * thumbPosState.value).roundToInt(), 0) }
                     .width(segW)
                     .fillMaxHeight()
-                    .shadow(2.dp, RoundedCornerShape(7.dp))
-                    .clip(RoundedCornerShape(7.dp))
-                    .background(RcInk.thumb),
+                    .clip(thumbShape)
+                    .background(RcInk.thumb)
+                    .border(0.5.dp, Color(0x33FFFFFF), thumbShape),
             )
             Row(modifier = Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
                 options.forEachIndexed { i, (value, label) ->
@@ -952,7 +1311,7 @@ fun AudioSettingsSection(
                 AudioVolumeSlider(
                     fraction = activeFraction,
                     dragging = dragging,
-                    accentColor = c.accent,
+                    accentColor = Color(0xFFF2F2F5),
                     onDragStart = { frac ->
                         dragging = true
                         dragFraction = frac
@@ -1019,7 +1378,7 @@ fun AudioSettingsSection(
                 AudioVolumeSlider(
                     fraction = activeHostFraction,
                     dragging = hostDragging,
-                    accentColor = c.accent,
+                    accentColor = if (hostActive) Color(0xFFF2F2F5) else Color(0xFFFF9F0A),
                     onDragStart = { frac ->
                         hostDragging = true
                         hostDragFraction = frac

@@ -6,7 +6,11 @@ use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Subcommand};
-use rc_ident::relay_code::RelayCode;
+use iroh::EndpointId;
+use rc_ident::{
+    conn_code::{ConnCode, Find},
+    relay_code::RelayCode,
+};
 
 use crate::{
     log, net, node,
@@ -102,6 +106,8 @@ pub fn ctl(a: CtlArgs) -> Result<()> {
 pub const SET_HELP: &str = "\
 Settings (as on the Settings page; the ones not given stay as they are):
   relay <rcr1…>        join a private relay with its relay code (repeatable: the first is the chosen one)
+  allow <id|rc1…>      allow a controller without confirmation (\"My PC\"); accepts 64-char hex device ID or rc1… connection code (repeatable)
+  revoke <id|rc1…>     remove an authorized controller from the device list (repeatable)
   public on|off        public relay assist
   lan on|off           LAN discovery
   name <name>          this computer's name (\"\" for the computer name)
@@ -116,7 +122,7 @@ running they are saved for the next start. Settings belong to the Windows
 user who runs this.
 
 Example:
-  remote-control set relay rcr1… public off host-only on";
+  remote-control set relay rcr1… public off host-only on allow <controller-id-or-rc1-code>";
 
 #[derive(Args)]
 pub struct SetArgs {
@@ -129,14 +135,35 @@ pub struct SetArgs {
     items: Vec<String>,
 }
 
+/// Parses either a 64-char hex `EndpointId` or an `rc1…` connection code (also
+/// extracting any relay URLs and LAN/direct addresses embedded in the code).
+fn parse_device_target(value: &str) -> Result<(EndpointId, Vec<String>, Vec<String>)> {
+    let trimmed = value.trim();
+    if let Ok(id) = trimmed.parse::<EndpointId>() {
+        return Ok((id, Vec::new(), Vec::new()));
+    }
+    if let Some((code, _)) = ConnCode::find(trimmed) {
+        let relays = match code.find {
+            Find::Relay(urls) => urls.into_iter().map(|u| u.to_string()).collect(),
+            Find::Public(_) | Find::Nowhere => Vec::new(),
+        };
+        let addrs = code.addrs.into_iter().map(|a| a.to_string()).collect();
+        return Ok((code.device, relays, addrs));
+    }
+    bail!(
+        "`{value}` is not a device ID (64-char hex from `remote-control id` or Settings) or connection code (`rc1…`)"
+    )
+}
+
 /// The node requests for `set`'s pairs, each with what it sets: the name
 /// first (a relay shows it), then the switches, then the relays last to
-/// first, so that the first one given ends up the chosen one. Nothing is
-/// sent when a pair is wrong.
+/// first, so that the first one given ends up the chosen one, then device
+/// allow/revoke changes in the order given. Nothing is sent when a pair is wrong.
 fn set_requests(items: &[String]) -> Result<Vec<(String, String)>> {
     let mut name = Vec::new();
     let mut switches = Vec::new();
     let mut relays = Vec::new();
+    let mut devices = Vec::new();
     let mut it = items.iter();
     while let Some(key) = it.next() {
         let value = it.next().ok_or_else(|| anyhow!("`{key}` needs a value"))?;
@@ -153,6 +180,17 @@ fn set_requests(items: &[String]) -> Result<Vec<(String, String)>> {
                 }
                 relays.push(("relay".to_string(), format!("relay-claim\t{value}")));
             }
+            "allow" => {
+                let (id, code_relays, code_addrs) = parse_device_target(&value)?;
+                devices.push((
+                    format!("allow {}", id.fmt_short()),
+                    format!("allow-device\t{id}\t{}\t{}", code_relays.join(","), code_addrs.join(",")),
+                ));
+            }
+            "revoke" => {
+                let (id, _, _) = parse_device_target(&value)?;
+                devices.push((format!("revoke {}", id.fmt_short()), format!("revoke-device\t{id}")));
+            }
             "name" => name.push((format!("name {value}"), format!("set-name\t{value}"))),
             "language" => {
                 if !matches!(value.as_str(), "auto" | "zh" | "en") {
@@ -163,11 +201,11 @@ fn set_requests(items: &[String]) -> Result<Vec<(String, String)>> {
             "public" | "lan" | "boot" | "lock" | "awake" | "host-only" => {
                 switches.push((format!("{key} {value}"), format!("set\t{key}\t{}", on()?)));
             }
-            _ => bail!("unknown setting `{key}` (one of relay, public, lan, name, language, boot, lock, awake, host-only)"),
+            _ => bail!("unknown setting `{key}` (one of relay, allow, revoke, public, lan, name, language, boot, lock, awake, host-only)"),
         }
     }
     relays.reverse();
-    Ok(name.into_iter().chain(switches).chain(relays).collect())
+    Ok(name.into_iter().chain(switches).chain(relays).chain(devices).collect())
 }
 
 /// Hands the settings to the running node, or with none running here (or
@@ -523,11 +561,35 @@ mod tests {
     }
 
     #[test]
+    fn allow_and_revoke_accept_id_and_conn_code() {
+        let secret = iroh::SecretKey::from_bytes(&[7u8; 32]);
+        let id = secret.public();
+        let code = ConnCode {
+            device: id,
+            token: [9u8; 8],
+            find: Find::Relay(vec!["https://203.0.113.7:7843".parse().unwrap()]),
+            addrs: vec!["192.168.1.10:5555".parse().unwrap()],
+        }
+        .encode();
+        let id_str = id.to_string();
+        assert_eq!(
+            lines(&["allow", &id_str, "allow", &code, "revoke", &code]),
+            [
+                format!("allow-device\t{id}\t\t"),
+                format!("allow-device\t{id}\thttps://203.0.113.7:7843/\t192.168.1.10:5555"),
+                format!("revoke-device\t{id}"),
+            ]
+        );
+    }
+
+    #[test]
     fn wrong_pairs_change_nothing() {
         for bad in [
             &["public"][..],
             &["public", "no"],
             &["relay", "https://203.0.113.7:7843"],
+            &["allow", "not-an-id"],
+            &["revoke", "rc1bad"],
             &["language", "fr"],
             &["colour", "on"],
             &["lan", "off", "relay", "rcr1xyz"],

@@ -509,6 +509,28 @@ impl Socket {
         sender.try_send(message).map_err(|err| err.into_inner())
     }
 
+    /// remote-control patch: feeds a newly discovered direct IP address (e.g. from LAN
+    /// discovery) into an existing `RemoteStateActor` so live connections probe it at once.
+    /// Does nothing if no actor is running for `id`.
+    pub(crate) fn try_direct_addr(&self, id: EndpointId, addr: SocketAddr) {
+        if let Some(tx) = self.remote_actors.get(&id) {
+            let _ = tx.try_send(RemoteStateMessage::TryDirectAddr(addr));
+        }
+    }
+
+    /// remote-control patch: drops inactive cached direct IP paths for `id` on any running
+    /// `RemoteStateActor` so a poisoned/stale IP cannot abort a relay-only retry handshake.
+    /// Does nothing if no actor is running for `id`.
+    pub(crate) async fn clear_ip_addrs(&self, id: EndpointId) {
+        let Some(tx) = self.remote_actors.get(&id).map(|s| s.clone()) else {
+            return;
+        };
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        if tx.send(RemoteStateMessage::ClearIpAddrs(ack_tx)).await.is_ok() {
+            let _ = ack_rx.await;
+        }
+    }
+
     /// Returns a [`Watcher`] for this socket's direct addresses.
     ///
     /// The [`Socket`] continuously monitors the direct addresses, the network addresses

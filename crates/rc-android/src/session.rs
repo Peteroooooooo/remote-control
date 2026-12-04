@@ -19,7 +19,7 @@ use rc_proto::{
     proto::{
         ALPN, AudioCfg, CAN_HEVC, CLOSE_BUSY, CLOSE_DENIED, CLOSE_DISCONNECTED, CLOSE_HANDOFF,
         CLOSE_LOCKED, CLOSE_NO_ANSWER, CLOSE_NO_DIRECT, CLOSE_NOT_MET, CLOSE_SHUTDOWN,
-        CLOSE_STOPPED, CursorImage, FrameHeader, HINT_LOCKED, HINT_NO_DISPLAY, HINT_NONE,
+        CLOSE_STOPPED, CursorImage, FrameHeader, HINT_LOCKED, HINT_NO_DISPLAY, HINT_NONE, HINT_RDP,
         HINT_UAC, Msg, Quality, STREAM_AUDIO, STREAM_AUX, THROTTLE_AWAY, VdisplayHello,
         WIN_WATCH_FULL, read_msg,
     },
@@ -32,7 +32,7 @@ use rc_stream::{
     wire::{self, Ack, ProbeResult, Resend, ShardHeader, T_AUDIO, T_AUDIO_RED, T_PROBE},
 };
 use serde::Serialize;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::net_util;
 
@@ -70,6 +70,7 @@ pub trait Callback: Send + Sync + 'static {
     fn on_audio_state(&self, session_token: u64, audio_json: &str);
     fn on_audio_pcm(&self, session_token: u64, sample_rate: i32, channels: i32, pcm16: &[u8]);
     fn on_route_changed(&self, session_token: u64, relay_only: bool);
+    fn on_privacy_screen_state(&self, _token: u64, _on: bool, _error: &str, _allowed: bool) {}
     /// `codec`: 0 = H.264, 1 = HEVC
     fn on_video_frame(
         &self,
@@ -180,6 +181,9 @@ pub struct ActiveSession {
     net_change: Arc<tokio::sync::Notify>,
     /// Latest requested wire throttle, including the special background pause value.
     throttle: Arc<AtomicU8>,
+    /// The app is in the background: the host pauses the picture
+    /// (`THROTTLE_AWAY`) and the pings slow down.
+    away: Arc<watch::Sender<bool>>,
     // Set once before a preliminary focus. Its delayed reports may arrive even after
     // the UI abandons the operation, so only a new session re-enables automatic saves.
     suppress_display_save: AtomicBool,
@@ -194,6 +198,7 @@ impl ActiveSession {
         device_secret: SecretKey,
         target: EndpointId,
         candidates: PeerCandidates,
+        on_poisoned_addrs: Arc<dyn Fn() + Send + Sync>,
         fit_w: u16,
         fit_h: u16,
         fps: u8,
@@ -229,7 +234,9 @@ impl ActiveSession {
         let conn_slot: Arc<Mutex<Option<Connection>>> = Arc::new(Mutex::new(None));
         let ep_slot: Arc<Mutex<Option<Endpoint>>> = Arc::new(Mutex::new(None));
         let net_change = Arc::new(tokio::sync::Notify::new());
-        let throttle = Arc::new(AtomicU8::new(if audio.runtime.is_away() { THROTTLE_AWAY } else { 0 }));
+        let is_away = audio.runtime.is_away();
+        let throttle = Arc::new(AtomicU8::new(if is_away { THROTTLE_AWAY } else { 0 }));
+        let away = Arc::new(watch::channel(is_away).0);
         let audio_runtime = audio.runtime.clone();
         let start_instant = Instant::now();
         let initial_display = Arc::new(Mutex::new(display_override.map(|id| InitialDisplay {
@@ -244,11 +251,13 @@ impl ActiveSession {
                 session_key: SecretKey::generate(),
                 target,
                 candidates,
+                on_poisoned_addrs,
                 view_state: view_state.clone(),
                 lobby,
                 vdisplay,
                 audio,
                 throttle: throttle.clone(),
+                away: away.clone(),
             },
             initial_display.clone(),
             relay_only,
@@ -282,6 +291,7 @@ impl ActiveSession {
             ep: ep_slot,
             net_change,
             throttle,
+            away,
             suppress_display_save: AtomicBool::new(false),
             audio_runtime,
             start_instant,
@@ -311,7 +321,16 @@ impl ActiveSession {
     pub fn send(&self, msg: Msg) {
         if let Msg::Throttle { fps } = &msg {
             self.throttle.store(*fps, Ordering::Relaxed);
-            self.audio_runtime.set_away(*fps == THROTTLE_AWAY);
+            let away = *fps == THROTTLE_AWAY;
+            self.away.send_if_modified(|cur| {
+                if *cur != away {
+                    *cur = away;
+                    true
+                } else {
+                    false
+                }
+            });
+            self.audio_runtime.set_away(away);
         }
         {
             let mut st = self.view_state.lock().unwrap();
@@ -403,6 +422,7 @@ fn hint_text(what: u8) -> &'static str {
     match what {
         HINT_NONE => "",
         HINT_NO_DISPLAY => "对方电脑当前没有可用显示器",
+        HINT_RDP => "对方正处于 Windows 远程桌面 (RDP) 会话中，断开 RDP 后画面会自动恢复",
         HINT_UAC => "对方处于 UAC 权限弹窗界面（需在电脑上操作）",
         HINT_LOCKED => "对方电脑已锁屏",
         _ => "对方暂时无法发送画面",
@@ -418,11 +438,13 @@ struct Peer {
     session_key: SecretKey,
     target: EndpointId,
     candidates: PeerCandidates,
+    on_poisoned_addrs: Arc<dyn Fn() + Send + Sync>,
     view_state: Arc<Mutex<SessionViewState>>,
     lobby: LobbyEndpoint,
     vdisplay: VdisplayHook,
     audio: AudioHook,
     throttle: Arc<AtomicU8>,
+    away: Arc<watch::Sender<bool>>,
 }
 
 /// The lobby's endpoint as it is now (it is rebuilt now and then).
@@ -544,24 +566,31 @@ impl Peer {
         };
 
         let ep = &line.ep;
-        net_util::wait_relay_if_needed(ep, !dial_addrs.is_empty(), !dial_relays.is_empty()).await;
-        let ea = net_util::endpoint_addr(self.target, &dial_addrs, &dial_relays);
-
+        rc_relay::tls::learn_all(&dial_relays);
         // The lobby endpoint defaults to the relaxed lobby keepalive; a
         // session always uses the session transport settings.
-        let opts = iroh::endpoint::ConnectOptions::new()
-            .with_transport_config(net_util::transport_config());
-        let dial = async {
-            ep.connect_with_opts(ea, ALPN, opts)
-                .await
-                .map_err(anyhow::Error::from)?
-                .await
-                .map_err(anyhow::Error::from)
-        };
-        let conn = match tokio::time::timeout(limit, dial).await {
-            Ok(Ok(c)) => c,
-            Ok(Err(e)) => return Err(DialErr::Retry(format!("连接失败: {e:#}"))),
-            Err(_) => {
+        let outcome = rc_proto::net::connect_with_fallback(
+            ep,
+            self.target,
+            &dial_addrs,
+            &dial_relays,
+            &[],
+            ALPN,
+            limit,
+            || Some(iroh::endpoint::ConnectOptions::new().with_transport_config(net_util::transport_config())),
+        )
+        .await;
+        if outcome.poisoned_addrs {
+            tracing::info!(
+                "{}: stale cached direct address caused handshake abort; switched to relay and purged cached addresses",
+                self.target.fmt_short()
+            );
+            (self.on_poisoned_addrs)();
+        }
+        let conn = match outcome.result {
+            rc_proto::net::DialResult::Connected(c) => c,
+            rc_proto::net::DialResult::Failed(e) => return Err(DialErr::Retry(format!("连接失败: {e:#}"))),
+            rc_proto::net::DialResult::TimedOut => {
                 return Err(DialErr::Retry(if line.relay_only {
                     "自建中转连接超时，请确认电脑与手机已接入同一中转".into()
                 } else {
@@ -668,6 +697,16 @@ const HOST_SILENT: Duration = Duration::from_secs(6);
 const REJOIN_INFO_WAIT: Duration = Duration::from_secs(10);
 /// How long to wait once the host sent `Waiting` (asking its user to accept).
 const WAITING_INFO_WAIT: Duration = Duration::from_secs(40);
+
+fn silence_limit(live: bool, consent: bool) -> Duration {
+    if live {
+        HOST_SILENT
+    } else if consent {
+        WAITING_INFO_WAIT
+    } else {
+        REJOIN_INFO_WAIT
+    }
+}
 /// How long a session is dialed again before it gives up.
 const REJOIN_FOR: Duration = Duration::from_secs(45);
 /// How long a redial on 只走中转 tries the relay before it goes 自动; never
@@ -889,7 +928,7 @@ fn spawn_conn_tasks(
     ctrl_tx: &mpsc::UnboundedSender<Msg>,
     frame_q: &Arc<FrameQueue>,
     audio_tx: &std::sync::mpsc::Sender<crate::audio::AudioPacket>,
-    throttle: &Arc<AtomicU8>,
+    away: &Arc<watch::Sender<bool>>,
 ) -> ConnTasks {
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Msg>();
     let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<Msg>();
@@ -914,7 +953,7 @@ fn spawn_conn_tasks(
     let ping_tx = out_tx.clone();
     let ping_conn = conn.clone();
     let ping_epoch = Instant::now();
-    let ping_throttle = throttle.clone();
+    let mut away_rx = away.subscribe();
     let pinger = tokio::spawn(async move {
         let _ = ping_tx.send(Msg::Ping { t_us: 0 });
         for _ in 0..8u8 {
@@ -927,19 +966,26 @@ fn spawn_conn_tasks(
                 return;
             }
         }
-        let mut tick = tokio::time::interval(Duration::from_millis(250));
-        tick.tick().await;
-        let mut n = 0u32;
         loop {
-            tick.tick().await;
-            if ping_conn.close_reason().is_some() {
-                break;
-            }
             // In the background one ping a second keeps the silence check
             // (`HOST_SILENT`) happy; the picture is paused anyway.
-            n = n.wrapping_add(1);
-            if ping_throttle.load(Ordering::Relaxed) == THROTTLE_AWAY && n % 4 != 0 {
-                continue;
+            let is_away = *away_rx.borrow_and_update();
+            let wait = if is_away {
+                Duration::from_secs(1)
+            } else {
+                Duration::from_millis(250)
+            };
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                res = away_rx.wait_for(|&a| !a), if is_away => {
+                    if res.is_err() {
+                        break;
+                    }
+                }
+                _ = ping_conn.closed() => break,
+            }
+            if ping_conn.close_reason().is_some() {
+                break;
             }
             let t_us = ping_epoch.elapsed().as_micros() as u64;
             if ping_tx.send(Msg::Ping { t_us }).is_err() {
@@ -1080,7 +1126,7 @@ async fn run_session(
         &ctrl_tx,
         &frame_q,
         &audio_tx,
-        &peer.throttle,
+        &peer.away,
     );
     sync_viewer_lifecycle(&peer.throttle, &tasks.out_tx);
     let mut connected_notified = false;
@@ -1092,11 +1138,12 @@ async fn run_session(
     // The silence check (as on Windows): when the host last sent anything,
     // whether this connection got its picture going (`Info`), whether the
     // host is asking its user, and since when the session has been redialing.
-    let mut last_heard = Instant::now();
+    let mut last_heard = tokio::time::Instant::now();
     let mut live = false;
     let mut consent = false;
     let mut rejoin_since: Option<Instant> = None;
-    let mut watch = tokio::time::interval(Duration::from_millis(250));
+    let silence = tokio::time::sleep_until(last_heard + silence_limit(live, consent));
+    tokio::pin!(silence);
 
     loop {
         enum LoopEvent {
@@ -1110,10 +1157,11 @@ async fn run_session(
             m = tasks.inbound_rx.recv() => LoopEvent::Inbound(m),
             m = ctrl_rx.recv() => LoopEvent::Outbound(m),
             r = route_rx.recv() => LoopEvent::SwitchRoute(r),
-            _ = watch.tick() => LoopEvent::Watch,
+            _ = &mut silence => LoopEvent::Watch,
         };
-        if let LoopEvent::Inbound(Some(_)) = &ev {
-            last_heard = Instant::now();
+        let was_inbound = matches!(&ev, LoopEvent::Inbound(Some(_)));
+        if was_inbound {
+            last_heard = tokio::time::Instant::now();
         }
 
         let mut lost: Option<Rejoin> = None;
@@ -1128,17 +1176,17 @@ async fn run_session(
             LoopEvent::Outbound(None) => break,
             LoopEvent::SwitchRoute(None) => break,
             LoopEvent::Watch => {
-                let limit = if live {
-                    HOST_SILENT
-                } else if consent {
-                    WAITING_INFO_WAIT
-                } else {
-                    REJOIN_INFO_WAIT
-                };
-                if last_heard.elapsed() >= limit {
-                    tracing::info!("nothing from the host for {:.1} s: redialing", last_heard.elapsed().as_secs_f64());
+                let now = tokio::time::Instant::now();
+                let deadline = last_heard + silence_limit(live, consent);
+                if now >= deadline {
+                    tracing::info!(
+                        "nothing from the host for {:.1} s: redialing",
+                        now.saturating_duration_since(last_heard).as_secs_f64()
+                    );
                     conn.close(0u32.into(), b"host silent");
                     lost = Some(Rejoin::Lost);
+                } else {
+                    silence.as_mut().reset(deadline);
                 }
             }
             LoopEvent::SwitchRoute(Some(mut want)) => {
@@ -1403,6 +1451,9 @@ async fn run_session(
                     (peer.vdisplay.on_vdisplay_error)();
                     cb.on_vdisplay_error(token, &message);
                 }
+                Msg::PrivacyScreenState { on, error, allowed } => {
+                    cb.on_privacy_screen_state(token, on, &error, allowed);
+                }
                 Msg::HostAudioState { volume, muted } => {
                     (peer.audio.on_host_audio_state)(volume, muted);
                 }
@@ -1424,6 +1475,13 @@ async fn run_session(
                 }
                 _ => {}
             },
+        }
+
+        if was_inbound {
+            let want = last_heard + silence_limit(live, consent);
+            if want < silence.deadline() || silence.deadline() <= last_heard {
+                silence.as_mut().reset(want);
+            }
         }
 
         if let Some(why) = lost {
@@ -1475,11 +1533,12 @@ async fn run_session(
         fast_rtt.reset();
         last_emitted_rtt = 0;
         peer.audio.runtime.request_reset();
-        tasks = spawn_conn_tasks(&conn, new_send, new_recv, &ctrl_tx, &frame_q, &audio_tx, &peer.throttle);
+        tasks = spawn_conn_tasks(&conn, new_send, new_recv, &ctrl_tx, &frame_q, &audio_tx, &peer.away);
         flush_takeover_ctrl(&mut ctrl_rx, &peer, &tasks.out_tx, &cb, token);
-        last_heard = Instant::now();
+        last_heard = tokio::time::Instant::now();
         live = false;
         consent = false;
+        silence.as_mut().reset(last_heard + silence_limit(live, consent));
         // `Info` on the new connection says "connected" again (the host may
         // ask its user first).
         connected_notified = false;
@@ -1867,6 +1926,7 @@ mod tests {
             session_key: SecretKey::generate(),
             target: SecretKey::generate().public(),
             candidates: Arc::new(|| (Vec::new(), Vec::new(), Vec::new())),
+            on_poisoned_addrs: Arc::new(|| {}),
             view_state: Arc::new(Mutex::new(SessionViewState {
                 quality,
                 focus_window: None,
@@ -1886,6 +1946,7 @@ mod tests {
                 on_host_audio_state: Arc::new(|_, _| {}),
             },
             throttle: Arc::new(AtomicU8::new(0)),
+            away: Arc::new(watch::channel(false).0),
         };
         let first = lobby_slot.lock().unwrap().clone().unwrap();
 
@@ -2056,6 +2117,14 @@ mod tests {
         assert_eq!(px(&out, 6), [0, 0, 0, 0]);
     }
 
+    #[test]
+    fn silence_limit_matches_session_phase() {
+        assert_eq!(silence_limit(false, false), REJOIN_INFO_WAIT);
+        assert_eq!(silence_limit(false, true), WAITING_INFO_WAIT);
+        assert_eq!(silence_limit(true, false), HOST_SILENT);
+        assert_eq!(silence_limit(true, true), HOST_SILENT);
+    }
+
     #[tokio::test]
     async fn takeover_filters_stale_input_and_resyncs_config() {
         struct RecordingCb {
@@ -2098,6 +2167,7 @@ mod tests {
             session_key: SecretKey::generate(),
             target: SecretKey::generate().public(),
             candidates: Arc::new(|| (Vec::new(), Vec::new(), Vec::new())),
+            on_poisoned_addrs: Arc::new(|| {}),
             view_state: Arc::new(Mutex::new(SessionViewState {
                 quality: quality.clone(),
                 focus_window: Some(42),
@@ -2117,6 +2187,7 @@ mod tests {
                 on_host_audio_state: Arc::new(|_, _| {}),
             },
             throttle: Arc::new(AtomicU8::new(0)),
+            away: Arc::new(watch::channel(false).0),
         };
 
         let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();

@@ -1214,7 +1214,7 @@ impl QsvEncoder {
     }
 
     pub fn set_bitrate(&mut self, bps: u32) {
-        if self.reset_failed_until.is_some_and(|t| Instant::now() < t) {
+        if self.session.is_null() || self.reset_failed_until.is_some_and(|t| Instant::now() < t) {
             return;
         }
         let prev = self.params;
@@ -1257,6 +1257,7 @@ impl QsvEncoder {
         timeout: Duration,
         rekeys_on_rate_change: &mut bool,
     ) -> Result<Option<Encoded>> {
+        anyhow::ensure!(!self.session.is_null(), "QSV session closed after sync timeout");
         let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { nv12.GetDesc(&mut tex_desc) };
         let src_ptr = if tex_desc.Width == self.aligned_w && tex_desc.Height == self.aligned_h {
@@ -1346,6 +1347,9 @@ impl QsvEncoder {
                 let ssts = unsafe { (self.api.sync_operation)(self.session, syncp, rem_ms) };
                 if ssts == MFX_WRN_IN_EXECUTION {
                     if Instant::now() >= sync_deadline {
+                        // The driver can still reference surf, ctrl and bs. Close the
+                        // session while these descriptors and the input texture are alive.
+                        self.close_session();
                         return Err(anyhow!("qsv sync timeout"));
                     }
                     continue;
@@ -1392,12 +1396,21 @@ fn apply_rate_params(params: &mut MfxVideoParam, bitrate_bps: u32, fps: u32, vbv
     params.mfx.initial_delay_in_kb = (scaled_buf / 2).max(1);
 }
 
+impl QsvEncoder {
+    fn close_session(&mut self) {
+        let session = std::mem::replace(&mut self.session, std::ptr::null_mut());
+        if !session.is_null() {
+            unsafe {
+                let _ = (self.api.encode_close)(session);
+                let _ = (self.api.mfx_close)(session);
+            }
+        }
+    }
+}
+
 impl Drop for QsvEncoder {
     fn drop(&mut self) {
-        unsafe {
-            let _ = (self.api.encode_close)(self.session);
-            let _ = (self.api.mfx_close)(self.session);
-        }
+        self.close_session();
     }
 }
 

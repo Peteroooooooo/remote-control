@@ -184,14 +184,22 @@ struct SessionToolbar: View {
     private var optionsForm: some View {
         Form {
             Section {
-                Text(headerTitle)
+                HStack {
+                    Text(headerTitle)
+                    if model.privacyScreen {
+                        Spacer()
+                        Label(model.tr("隐私屏", "Privacy"), systemImage: "eye.slash.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
                 if let w = model.activeWindow {
                     let sub = RunningWindowItem.cleanSubtitle(title: w.title, appName: w.appName)
                     if !sub.isEmpty { Text(sub) }
                 }
                 SessionOptionsReadout(streamSize: model.streamSize, telemetry: model.telemetry)
             }
-            if model.phase == .connected {
+            if model.phase == .connected || model.hasNoDisplay {
                 SessionMonitorSection(model: model, onSelect: hideOptions, onCreate: createDisplay)
             }
             Section("画质") {

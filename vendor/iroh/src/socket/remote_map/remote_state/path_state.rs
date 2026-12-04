@@ -188,6 +188,21 @@ impl RemotePathState {
         self.paths.is_empty()
     }
 
+    /// remote-control patch (see PATCHES.md): whether `addr` is currently recorded as open.
+    pub(super) fn is_open(&self, addr: &transports::Addr) -> bool {
+        self.paths
+            .get(addr)
+            .is_some_and(|state| matches!(state.status, PathStatus::Open))
+    }
+
+    /// remote-control patch (see PATCHES.md): removes all non-open IP paths while keeping
+    /// relay/custom paths and any currently open IP path intact.
+    pub(super) fn clear_inactive_ip_paths(&mut self) {
+        self.paths.retain(|addr, state| {
+            !matches!(addr, transports::Addr::Ip(_)) || matches!(state.status, PathStatus::Open)
+        });
+    }
+
     /// Replies to all pending resolve requests.
     ///
     /// This is a no-op if no requests are queued. Replies `Ok` if we have any known paths,

@@ -29,9 +29,12 @@ const WINDOW: Duration = Duration::from_secs(4);
 const WINDOW_SAMPLE: u64 = 20;
 /// Half-life for decaying a path's last measured loss once traffic moves away
 /// and only sparse keepalive pings remain (`d_sent < WINDOW_SAMPLE`). Prevents
-/// 5-second ping-pong oscillation back onto a lossy path.
-const LOSS_DECAY_HALF_LIFE_SECS: f64 = 15.0;
+/// ping-pong oscillation back onto a lossy path.
+const LOSS_DECAY_HALF_LIFE_SECS: f64 = 30.0;
 const LOSS_FLOOR: f64 = 0.001;
+/// Minimum interval between healthy own-relay -> own-relay switches per remote
+/// so multiple lossy relays do not ping-pong and repeatedly reset BBR.
+const RELAY_SWITCH_COOLDOWN: Duration = Duration::from_secs(12);
 /// A path that received nothing for this long is dead in all likelihood (each
 /// path is pinged every few seconds): it is only taken when nothing else is open.
 const STALE_AFTER: Duration = Duration::from_secs(8);
@@ -115,6 +118,29 @@ fn relay_beats_direct(a: f64, b: f64) -> bool {
     a + (b * DIRECT_TO_RELAY_SHARE).max(DIRECT_TO_RELAY_MIN.as_secs_f64()) < b
 }
 
+/// Suppresses healthy `OwnRelay -> OwnRelay` switches during cooldown while
+/// still allowing immediate failover from stale/unhealthy relays, upgrades to
+/// `Direct` or away from `PublicRelay`, and settled primary reclaim.
+fn apply_relay_cooldown(c: &[Candidate], pick: usize, in_cooldown: bool) -> usize {
+    if !in_cooldown {
+        return pick;
+    }
+    let Some(cur) = c.iter().position(|x| x.current) else {
+        return pick;
+    };
+    if cur != pick
+        && c[cur].way == Way::OwnRelay
+        && c[pick].way == Way::OwnRelay
+        && !c[cur].stale
+        && c[cur].healthy
+        && !(c[pick].primary && c[pick].healthy && c[pick].settled)
+    {
+        cur
+    } else {
+        pick
+    }
+}
+
 /// The path to carry the data: see the module docs.
 pub fn choose(c: &[Candidate]) -> Option<usize> {
     let pick_from = |keep: &dyn Fn(&Candidate) -> bool| -> Vec<usize> { (0..c.len()).filter(|&i| keep(&c[i])).collect() };
@@ -131,6 +157,19 @@ pub fn choose(c: &[Candidate]) -> Option<usize> {
     }
     if pool.is_empty() {
         pool = (0..c.len()).collect();
+    }
+    // When a healthy, settled (or current) primary relay is available, only it
+    // competes as an own-relay candidate so a faster backup relay cannot beat
+    // a direct path only to be replaced post-hoc by the slower primary.
+    let is_usable_primary = |i: usize| {
+        c[i].way == Way::OwnRelay
+            && c[i].primary
+            && c[i].healthy
+            && !c[i].stale
+            && (c[i].current || c[i].settled)
+    };
+    if pool.iter().copied().any(is_usable_primary) {
+        pool.retain(|&i| c[i].way != Way::OwnRelay || is_usable_primary(i));
     }
     let lowest = |ix: &mut dyn Iterator<Item = usize>| ix.min_by(|&a, &b| c[a].score.total_cmp(&c[b].score));
     let mut pick = lowest(&mut pool.iter().copied())?;
@@ -150,12 +189,6 @@ pub fn choose(c: &[Candidate]) -> Option<usize> {
         if !better && !to_direct {
             pick = cur;
         }
-    }
-    // A relay carries the data: the primary one while it works.
-    if c[pick].way == Way::OwnRelay
-        && let Some(p) = pool.iter().copied().find(|&i| c[i].primary && c[i].healthy && (c[i].current || c[i].settled))
-    {
-        pick = p;
     }
     Some(pick)
 }
@@ -265,12 +298,20 @@ pub struct Prefer {
     /// one that had it and lost it counts as the primary failing (the dead path
     /// is closed, see `vendor/iroh` `close_dead_paths`).
     primary_seen: Mutex<HashMap<EndpointId, Instant>>,
+    /// When each remote last switched between two own relays, for cooldown.
+    last_relay_switch: Mutex<HashMap<EndpointId, Instant>>,
 }
 
 impl Prefer {
     /// `is_public`: whether a relay is one of the public ones.
     pub fn new(is_public: fn(&RelayUrl) -> bool) -> Self {
-        Prefer { is_public, tracks: Mutex::new(HashMap::new()), primary_bad_at: Mutex::new(None), primary_seen: Mutex::new(HashMap::new()) }
+        Prefer {
+            is_public,
+            tracks: Mutex::new(HashMap::new()),
+            primary_bad_at: Mutex::new(None),
+            primary_seen: Mutex::new(HashMap::new()),
+            last_relay_switch: Mutex::new(HashMap::new()),
+        }
     }
 }
 
@@ -355,11 +396,24 @@ impl PathSelector for Prefer {
             c.settled = settled;
         }
         let mut selection = PathSelection::none();
-        if let Some(i) = choose(&cands)
-            && !cands[i].current
-        {
-            selection.set(&paths[i]);
+        let mut last_switch = self.last_relay_switch.lock().unwrap_or_else(|e| e.into_inner());
+        last_switch.retain(|_, t| now.duration_since(*t) < FORGET_AFTER);
+        let in_cooldown = remote
+            .and_then(|r| last_switch.get(&r))
+            .is_some_and(|t| now.duration_since(*t) < RELAY_SWITCH_COOLDOWN);
+        if let Some(raw_pick) = choose(&cands) {
+            let i = apply_relay_cooldown(&cands, raw_pick, in_cooldown);
+            if !cands[i].current {
+                if let Some(r) = remote
+                    && cands[i].way == Way::OwnRelay
+                    && cands.iter().any(|c| c.current && c.way == Way::OwnRelay)
+                {
+                    last_switch.insert(r, now);
+                }
+                selection.set(&paths[i]);
+            }
         }
+        drop(last_switch);
         selection
     }
 }
@@ -470,12 +524,12 @@ mod tests {
             let (l, _) = tr.record(t0 + Duration::from_secs(sec), sent, 25, rx);
             if sec == 6 {
                 // 5 s after leaving the lossy path, remembered loss must still be substantial
-                // (~0.25 * 0.5^(5/15) ≈ 0.198), NOT snapped to 0.0.
+                // (~0.25 * 0.5^(5/30) ≈ 0.223), NOT snapped to 0.0.
                 assert!(l > 0.15, "loss decayed too fast after 5 s: {l}");
             }
         }
-        // After 45 s of clean pings (3 half-lives), loss has decayed below 4%.
-        let (later, _) = tr.record(t0 + Duration::from_secs(46), sent + 2, 25, rx + 2);
+        // After 90 s of clean pings (3 half-lives), loss has decayed below 4%.
+        let (later, _) = tr.record(t0 + Duration::from_secs(91), sent + 2, 25, rx + 2);
         assert!(later < 0.04, "loss should eventually decay to let recovered path retry: {later}");
     }
 
@@ -489,5 +543,59 @@ mod tests {
         assert!((merged.score - 0.160).abs() < 1e-6);
         assert!(!merged.healthy);
         assert!(merged.current);
+    }
+
+    #[test]
+    fn fast_backup_relay_does_not_beat_direct_on_behalf_of_slow_primary() {
+        // 1. Primary 200 ms (healthy, settled), Backup 2 ms, Direct 30 ms -> Direct (30 ms).
+        let v = [p(200.0, false, true, true), c(Way::OwnRelay, 2.0, false), c(Way::Direct, 30.0, false)];
+        assert_eq!(choose(&v), Some(2), "Direct 30 ms beats Primary 200 ms despite 2 ms backup");
+
+        // 2. Direct 40 ms (current), Backup 2 ms, Primary 200 ms (settled) -> stays on Direct (40 ms).
+        let v = [c(Way::Direct, 40.0, true), c(Way::OwnRelay, 2.0, false), p(200.0, false, true, true)];
+        assert_eq!(choose(&v), Some(0), "live Direct 40 ms must not be kicked onto Primary 200 ms");
+
+        // 3. Primary 200 ms (current), Direct 10 ms, Backup 2 ms -> switches to Direct (10 ms).
+        let v = [p(200.0, true, true, true), c(Way::Direct, 10.0, false), c(Way::OwnRelay, 2.0, false)];
+        assert_eq!(choose(&v), Some(1), "switches from Primary 200 ms to Direct 10 ms");
+
+        // 4. Backup 40 ms (current), Primary 200 ms (settled), Direct 60 ms -> switches to Direct (60 ms).
+        let v = [c(Way::OwnRelay, 40.0, true), p(200.0, false, true, true), c(Way::Direct, 60.0, false)];
+        assert_eq!(choose(&v), Some(2), "Direct 60 ms beats newly-settled Primary 200 ms");
+
+        // 5. Primary 20 ms (settled), Backup 2 ms, Direct 80 ms -> selects Primary (20 ms).
+        let v = [p(20.0, false, true, true), c(Way::OwnRelay, 2.0, false), c(Way::Direct, 80.0, false)];
+        assert_eq!(choose(&v), Some(0), "fast Primary 20 ms beats Direct 80 ms without falling to Backup 2 ms");
+    }
+
+    #[test]
+    fn relay_switch_cooldown_suppresses_only_healthy_own_relay_churn() {
+        let apply = super::apply_relay_cooldown;
+
+        // 1. Healthy OwnRelay -> OwnRelay is suppressed during cooldown, allowed once expired.
+        let v = [c(Way::OwnRelay, 200.0, true), c(Way::OwnRelay, 60.0, false)];
+        assert_eq!(choose(&v), Some(1));
+        assert_eq!(apply(&v, 1, true), 0, "healthy own-relay switch held during cooldown");
+        assert_eq!(apply(&v, 1, false), 1, "healthy own-relay switch allowed outside cooldown");
+
+        // 2. Stale OwnRelay fails over immediately during cooldown.
+        let v = [Candidate { stale: true, healthy: false, ..c(Way::OwnRelay, 200.0, true) }, c(Way::OwnRelay, 60.0, false)];
+        assert_eq!(apply(&v, 1, true), 1, "stale own-relay fails over during cooldown");
+
+        // 3. Unhealthy (!healthy) OwnRelay fails over immediately during cooldown.
+        let v = [Candidate { healthy: false, ..c(Way::OwnRelay, 200.0, true) }, c(Way::OwnRelay, 60.0, false)];
+        assert_eq!(apply(&v, 1, true), 1, "unhealthy own-relay fails over during cooldown");
+
+        // 4. OwnRelay -> Direct upgrade happens immediately during cooldown.
+        let v = [c(Way::OwnRelay, 200.0, true), c(Way::Direct, 60.0, false)];
+        assert_eq!(apply(&v, 1, true), 1, "upgrade to direct is never blocked by relay cooldown");
+
+        // 5. PublicRelay -> OwnRelay upgrade happens immediately during cooldown.
+        let v = [c(Way::PublicRelay, 150.0, true), c(Way::OwnRelay, 400.0, false)];
+        assert_eq!(apply(&v, 1, true), 1, "leaving public relay is never blocked by relay cooldown");
+
+        // 6. Settled primary relay reclaim happens immediately during cooldown.
+        let v = [c(Way::OwnRelay, 40.0, true), p(200.0, false, true, true)];
+        assert_eq!(apply(&v, 1, true), 1, "settled primary relay reclaims during cooldown");
     }
 }

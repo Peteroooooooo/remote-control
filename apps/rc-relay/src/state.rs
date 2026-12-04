@@ -386,8 +386,10 @@ impl Store {
                 f.get(2).map(|s| clean(s)).unwrap_or_default()
             };
             let kind = if named { f.get(3).map_or(Kind::Unknown, |w| Kind::from_word(w)) } else { Kind::Unknown };
-            let phone = named && f.get(4).is_some_and(|w| w.trim() == "phone");
-            m.entry(owner).or_default().push(Guest { id, name, kind, phone });
+            let col5 = if named { f.get(4).map(|w| w.trim()).unwrap_or("") } else { "" };
+            let form = crate::api::form_from_word(col5);
+            let phone = matches!(form, crate::api::FORM_PHONE | crate::api::FORM_TABLET);
+            m.entry(owner).or_default().push(Guest { id, name, kind, phone, form });
         }
         Ok(m)
     }
@@ -408,11 +410,15 @@ impl Store {
         if !cleaned.is_empty() {
             m.insert(*owner, cleaned);
         }
-        let mut text = String::from("# rc-relay guests v3: owner id, guest id, name, kind, phone (empty = a computer)\n");
+        let mut text = String::from("# rc-relay guests v3: owner id, guest id, name, kind, form (desktop/laptop/phone/tablet; empty = unknown computer)\n");
         for (o, gs) in &m {
             for g in gs {
-                let phone = if g.phone { "\tphone" } else { "" };
-                text += &format!("{o}\t{}\t{}\t{}{phone}\n", g.id, clean(&g.name), g.kind.word());
+                let w = match crate::api::form_word(g.form) {
+                    "" if g.phone => "phone",
+                    w => w,
+                };
+                let col5 = if w.is_empty() { String::new() } else { format!("\t{w}") };
+                text += &format!("{o}\t{}\t{}\t{}{col5}\n", g.id, clean(&g.name), g.kind.word());
             }
         }
         self.write(&self.guests_path(), &text)
@@ -809,23 +815,30 @@ mod tests {
     fn guests_phone_column() {
         let s = temp("phones");
         let list = [
-            Guest::new(id(5), "OPPO PFEM10", Kind::Mine).with_phone(true),
+            Guest::new(id(5), "OPPO PFEM10", Kind::Mine).with_form(crate::api::FORM_PHONE),
             Guest::new(id(6), "laptop", Kind::Mine),
-            Guest::from(id(7)).with_phone(true),
+            Guest::from(id(7)).with_form(crate::api::FORM_PHONE),
+            Guest::new(id(8), "ThinkPad", Kind::Mine).with_form(crate::api::FORM_LAPTOP),
+            Guest::new(id(9), "iPad", Kind::Mine).with_form(crate::api::FORM_TABLET),
+            Guest::new(id(10), "Study", Kind::Mine).with_form(crate::api::FORM_DESKTOP),
         ];
         s.set_guests(&id(1), &list).unwrap();
-        assert_eq!(s.guests().unwrap()[&id(1)], list, "phones kept");
+        assert_eq!(s.guests().unwrap()[&id(1)], list, "forms kept");
         let text = std::fs::read_to_string(s.guests_path()).unwrap();
         let lines: Vec<&str> = text.lines().skip(1).collect();
         assert_eq!(lines[0], format!("{}\t{}\tOPPO PFEM10\tmine\tphone", id(1), id(5)));
-        assert_eq!(lines[1], format!("{}\t{}\tlaptop\tmine", id(1), id(6)), "a computer has no 5th column");
+        assert_eq!(lines[1], format!("{}\t{}\tlaptop\tmine", id(1), id(6)), "unknown computer has no 5th column");
         assert_eq!(lines[2], format!("{}\t{}\t\t\tphone", id(1), id(7)));
+        assert_eq!(lines[3], format!("{}\t{}\tThinkPad\tmine\tlaptop", id(1), id(8)));
+        assert_eq!(lines[4], format!("{}\t{}\tiPad\tmine\ttablet", id(1), id(9)));
+        assert_eq!(lines[5], format!("{}\t{}\tStudy\tmine\tdesktop", id(1), id(10)));
         // A file from before phones (4 columns): every guest a computer.
         std::fs::write(s.guests_path(), format!("# rc-relay guests v3: owner id, guest id, name, kind\n{}\t{}\tOPPO\tmine\n", id(1), id(5))).unwrap();
         assert_eq!(s.guests().unwrap()[&id(1)], [Guest::new(id(5), "OPPO", Kind::Mine)]);
-        // An unknown word in the 5th column is a computer.
-        std::fs::write(s.guests_path(), format!("# rc-relay guests v3: x\n{}\t{}\tOPPO\tmine\ttablet\n", id(1), id(5))).unwrap();
-        assert!(!s.guests().unwrap()[&id(1)][0].phone);
+        // An unknown word in the 5th column is treated as unknown computer.
+        std::fs::write(s.guests_path(), format!("# rc-relay guests v3: x\n{}\t{}\tOPPO\tmine\twatch\n", id(1), id(5))).unwrap();
+        let g0 = &s.guests().unwrap()[&id(1)][0];
+        assert!(!g0.phone && g0.form == crate::api::FORM_UNKNOWN);
     }
 
     #[test]

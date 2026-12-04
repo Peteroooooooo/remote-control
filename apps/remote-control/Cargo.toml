@@ -4,6 +4,12 @@ edition.workspace = true
 version.workspace = true
 publish.workspace = true
 
+[features]
+# A lobby that draws a made-up device list and does nothing else: no node,
+# no service, no network, no tray icon. For trying out the look next to the
+# real lobby (`--features preview`, run with `lobby --key <a throwaway key>`).
+preview = []
+
 [dependencies]
 anyhow = "1.0.104"
 bytes = "1.12.1"
@@ -93,6 +99,7 @@ features = [
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
     "Win32_System_Services",
+    "Win32_System_Shutdown",
     "Win32_System_StationsAndDesktops",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
@@ -106,6 +113,7 @@ features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Input_Pointer",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ]
 

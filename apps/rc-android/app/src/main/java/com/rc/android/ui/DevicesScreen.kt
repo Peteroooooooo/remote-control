@@ -2,22 +2,31 @@ package com.rc.android.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.foundation.Image
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
@@ -27,6 +36,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -35,24 +45,33 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
-import androidx.compose.material.icons.outlined.DesktopWindows
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.ScreenRotation
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -60,52 +79,93 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.rc.android.R
 import com.rc.android.model.DeviceItem
 import com.rc.android.model.RcUiState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DevicesScreen(
     state: RcUiState,
     onRefreshScan: () -> Unit,
-    onToggleOrientation: () -> Unit,
+    @Suppress("UNUSED_PARAMETER") onToggleOrientation: () -> Unit,
     onPasteCode: (String) -> Unit,
     onClearPasteFeedback: () -> Unit,
+    onOpenScanner: () -> Unit,
+    openAddSheetTrigger: Int = 0,
+    animationsActive: Boolean = true,
     onSelectDevice: (DeviceItem) -> Unit,
     onRememberDevice: (DeviceItem) -> Unit,
     onAgreeRemember: (DeviceItem) -> Unit,
     onRefuseRemember: (DeviceItem) -> Unit,
     onCancelRemember: (DeviceItem) -> Unit,
     onForgetDevice: (DeviceItem) -> Unit,
+    onRenameDevice: (DeviceItem, String) -> Unit,
     onRetryDevice: (DeviceItem) -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     val c = RcThemeColors.current
+    val s = RcL10n.current
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
+    val pullState = rememberPullToRefreshState()
+    val glassBackdrop = rememberGlassBackdrop()
 
     var addSheetOpen by remember { mutableStateOf(false) }
-    var menuDeviceId by remember { mutableStateOf<String?>(null) }
     var codeText by remember { mutableStateOf("") }
-    val spin = remember { Animatable(0f) }
-    val menuDevice = remember(menuDeviceId, state.devices) {
-        menuDeviceId?.let { id -> state.devices.find { it.id == id } }
+    var isRefreshing by remember { mutableStateOf(false) }
+    var renamingDeviceId by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(openAddSheetTrigger) {
+        if (openAddSheetTrigger > 0) {
+            onClearPasteFeedback()
+            addSheetOpen = true
+        }
     }
+
+    val topBarStuck by remember {
+        derivedStateOf {
+            listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 6
+        }
+    }
+    val topBarBg by animateColorAsState(
+        targetValue = if (topBarStuck) c.navStuck else Color.Transparent,
+        animationSpec = tween(220),
+        label = "devTopBarBg",
+    )
 
     LaunchedEffect(state.pasteFeedback) {
         val fb = state.pasteFeedback
@@ -117,234 +177,314 @@ fun DevicesScreen(
         }
     }
 
-    BackHandler(enabled = addSheetOpen || menuDevice != null) {
-        if (menuDevice != null) {
-            menuDeviceId = null
+    BackHandler(enabled = addSheetOpen || renamingDeviceId != null) {
+        if (renamingDeviceId != null) {
+            renamingDeviceId = null
         } else {
             addSheetOpen = false
             onClearPasteFeedback()
         }
     }
 
-    val onlineDevices = remember(state.devices) {
-        state.devices.filter { it.isOnline || it.status == "checking" || it.ask == "in" }
+    // Match android-v2.html: active/checking/asking/unreach/refused stay in 可用电脑, offline goes to 离线.
+    val activeDevices = remember(state.devices) {
+        state.devices.filter { it.status != "offline" || it.ask == "in" }
     }
     val offlineDevices = remember(state.devices) {
-        state.devices.filter { !it.isOnline && it.status != "checking" && it.ask != "in" }
+        state.devices.filter { it.status == "offline" && it.ask != "in" }
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(c.bg),
-    ) {
-        Column(
+    Box(modifier = Modifier.fillMaxSize()) {
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding(),
+                .glassBackdropSource(glassBackdrop, active = addSheetOpen),
         ) {
-            // 1:1 HTML .nav-bar: height 44dp, 16sp SemiBold brand, frameless Refresh + Rotate + Plus icons
-            Row(
+            AmbientWallpaperBackground()
+
+            Column(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .height(60.dp)
-                    .padding(start = 20.dp, end = 10.dp, top = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                    .fillMaxSize()
+                    .navigationBarsPadding(),
             ) {
-                Row(
+                // Minimalist Apple Liquid Glass top bar: title left, only + (tap: sheet, long-press: scan) and ⚙ right.
+                Column(
                     modifier = Modifier
-                        .weight(1f)
-                        .padding(end = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                        .fillMaxWidth()
+                        .background(topBarBg)
+                        .statusBarsPadding(),
                 ) {
-                    Image(
-                        painter = painterResource(R.drawable.ic_brand),
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = "Remote Control",
-                        color = c.label,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(56.dp)
+                            .padding(start = 20.dp, end = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Remote Control",
+                            color = c.label,
+                            fontSize = 21.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = (-0.5).sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            DevicesAddButton(
+                                contentDescription = s.addComputerDesc,
+                                onClick = {
+                                    onClearPasteFeedback()
+                                    addSheetOpen = true
+                                },
+                                onLongClick = onOpenScanner,
+                            )
+                            LiquidNavCircleButton(
+                                onClick = onOpenSettings,
+                                contentDescription = s.settings,
+                            ) {
+                                GearIcon(tint = c.label, size = 17.5.dp, strokeWidth = 1.65.dp)
+                            }
+                        }
+                    }
+                    if (topBarStuck) {
+                        HairlineDivider()
+                    }
                 }
 
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    // Frameless Refresh icon
-                    Box(
-                        modifier = Modifier
-                            .size(38.dp)
-                            .clip(CircleShape)
-                            .liquidPress(pressedScale = 0.88f) {
-                                scope.launch {
-                                    spin.snapTo(0f)
-                                    spin.animateTo(360f, tween(500, easing = FastOutSlowInEasing))
-                                }
-                                onRefreshScan()
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "扫描局域网",
-                            tint = c.label,
-                            modifier = Modifier
-                                .size(20.dp)
-                                .graphicsLayer { rotationZ = spin.value },
-                        )
-                    }
+            val density = LocalDensity.current
+            val haptics = LocalHapticFeedback.current
+            val pullFraction = pullState.distanceFraction.coerceAtLeast(0f)
+            val readyToRefresh = pullFraction >= 1f && !isRefreshing
+            // Pure continuous iOS rubber-band displacement: the entire device list tracks the finger
+            // with zero jump between drag, refreshing rest (pullFraction == 1f), and release spring-back.
+            val pullOffsetDp = if (pullFraction <= 1f) {
+                (pullFraction * 58f).dp
+            } else {
+                val extra = pullFraction - 1f
+                (58f + (extra / (1f + extra * 0.85f)) * 50f).dp
+            }
+            val pullOffsetPx = with(density) { pullOffsetDp.toPx() }
 
-                    // Frameless + icon
-                    FramelessIconButton(
-                        icon = Icons.Rounded.Add,
-                        contentDescription = "粘贴连接码或中转码",
-                        tint = c.label,
-                        iconSize = 22.dp,
-                        onClick = {
-                            onClearPasteFeedback()
-                            addSheetOpen = true
-                        },
-                    )
-
-                    Box(
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .semantics { contentDescription = "设置" }
-                            .liquidPress(pressedScale = 0.88f, onClick = onOpenSettings),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        GearIcon(tint = c.label, size = 18.5.dp, strokeWidth = 1.5.dp)
-                    }
+            LaunchedEffect(readyToRefresh) {
+                if (readyToRefresh) {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 }
             }
 
-            Box(
+            PullToRefreshBox(
+                isRefreshing = isRefreshing,
+                onRefresh = {
+                    if (!isRefreshing) {
+                        isRefreshing = true
+                        onRefreshScan()
+                        scope.launch {
+                            delay(920L)
+                            isRefreshing = false
+                        }
+                    }
+                },
+                state = pullState,
+                // No Material floating ball: the whole page translates smoothly with inline Apple header.
+                indicator = {},
                 modifier = Modifier.fillMaxSize(),
-                contentAlignment = Alignment.TopCenter,
             ) {
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .widthIn(max = 640.dp),
-                    contentPadding = PaddingValues(
-                        start = 16.dp,
-                        end = 16.dp,
-                        top = 10.dp,
-                        bottom = 32.dp,
-                    ),
-                    verticalArrangement = Arrangement.spacedBy(20.dp),
+                BoxWithConstraints(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.TopCenter,
                 ) {
-                    if (state.initError != null) {
-                        item(key = "init_error") {
-                            Box(
+                    val isWide = maxWidth >= 600.dp
+                    val maxContentW = if (isWide) 960.dp else 640.dp
+                    val hPad = if (isWide) 24.dp else 16.dp
+
+                    // Inline Apple-style pull header strictly clipped inside the revealed gap above the displaced list
+                    if (pullOffsetDp > 1.dp) {
+                        val headerProgress = (pullOffsetDp.value / 42f).coerceIn(0f, 1f)
+                        val headerScale = 0.84f + 0.16f * headerProgress
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .fillMaxWidth()
+                                .height(pullOffsetDp)
+                                .clipToBounds(),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Row(
                                 modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(c.bgGrouped)
-                                    .padding(horizontal = 15.dp, vertical = 12.dp),
+                                    .graphicsLayer {
+                                        alpha = headerProgress
+                                        scaleX = headerScale
+                                        scaleY = headerScale
+                                    },
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
+                                if (isRefreshing) {
+                                    CircularProgressIndicator(
+                                        color = c.label2,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                } else {
+                                    Canvas(modifier = Modifier.size(15.dp)) {
+                                        val stroke = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round)
+                                        val sweep = (pullFraction.coerceIn(0f, 1f) * 270f).coerceAtLeast(24f)
+                                        drawArc(
+                                            color = c.label2,
+                                            startAngle = -90f + pullFraction * 120f,
+                                            sweepAngle = sweep,
+                                            useCenter = false,
+                                            style = stroke,
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.width(8.dp))
                                 Text(
-                                    text = "初始化失败：${state.initError}",
-                                    color = c.red,
-                                    fontSize = 13.sp,
+                                    text = when {
+                                        isRefreshing -> s.scanningLan
+                                        readyToRefresh -> s.releaseToRefresh
+                                        else -> s.pullToRefresh
+                                    },
+                                    color = c.label2,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Medium,
                                 )
                             }
                         }
                     }
 
-                    if (onlineDevices.isNotEmpty()) {
-                        item(key = "online_group") {
-                            AppleGroupedSection(
-                                title = "可用电脑",
-                                devices = onlineDevices,
-                                onSelectDevice = onSelectDevice,
-                                onRememberDevice = onRememberDevice,
-                                onAgreeRemember = onAgreeRemember,
-                                onRefuseRemember = onRefuseRemember,
-                                onCancelRemember = onCancelRemember,
-                                onRetryDevice = onRetryDevice,
-                                onOpenMenu = { menuDeviceId = it.id },
-                            )
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .widthIn(max = maxContentW)
+                            .graphicsLayer { translationY = pullOffsetPx },
+                        contentPadding = PaddingValues(
+                            start = hPad,
+                            end = hPad,
+                            top = 8.dp,
+                            bottom = 42.dp,
+                        ),
+                        verticalArrangement = Arrangement.spacedBy(22.dp),
+                    ) {
+                        if (state.initError != null) {
+                            item(key = "init_error") {
+                                LiquidGlassGroup(cornerRadius = 18.dp) {
+                                    Text(
+                                        text = "${s.initFailedPrefix}${state.initError}",
+                                        color = c.redText,
+                                        fontSize = 13.sp,
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                                    )
+                                }
+                            }
                         }
-                    }
 
-                    if (offlineDevices.isNotEmpty()) {
-                        item(key = "offline_group") {
-                            AppleGroupedSection(
-                                title = "离线",
-                                devices = offlineDevices,
-                                onSelectDevice = onSelectDevice,
-                                onRememberDevice = onRememberDevice,
-                                onAgreeRemember = onAgreeRemember,
-                                onRefuseRemember = onRefuseRemember,
-                                onCancelRemember = onCancelRemember,
-                                onRetryDevice = onRetryDevice,
-                                onOpenMenu = { menuDeviceId = it.id },
-                            )
-                        }
-                    }
-
-                    if (state.devices.isEmpty()) {
-                        item(key = "empty_scanning") {
-                            Column(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalArrangement = Arrangement.spacedBy(7.dp),
-                            ) {
-                                Text(
-                                    text = "可用电脑",
-                                    color = c.label2,
-                                    fontSize = 12.sp,
-                                    modifier = Modifier.padding(start = 12.dp),
+                        if (activeDevices.isNotEmpty()) {
+                            item(key = "active_group") {
+                                DeviceGroupSection(
+                                    title = s.availableComputers,
+                                    devices = activeDevices,
+                                    isWide = isWide,
+                                    isOfflineSection = false,
+                                    animationsActive = animationsActive,
+                                    renamingDeviceId = renamingDeviceId,
+                                    onStartRename = { renamingDeviceId = it.id },
+                                    onCommitRename = { dev, newName ->
+                                        renamingDeviceId = null
+                                        if (newName.trim() != dev.name) {
+                                            onRenameDevice(dev, newName)
+                                        }
+                                    },
+                                    onCancelRename = { renamingDeviceId = null },
+                                    onSelectDevice = onSelectDevice,
+                                    onRememberDevice = onRememberDevice,
+                                    onAgreeRemember = onAgreeRemember,
+                                    onRefuseRemember = onRefuseRemember,
+                                    onCancelRemember = onCancelRemember,
+                                    onForgetDevice = onForgetDevice,
+                                    onRetryDevice = onRetryDevice,
                                 )
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .background(c.bgGrouped)
-                                        .padding(horizontal = 16.dp, vertical = 22.dp),
-                                    contentAlignment = Alignment.Center,
+                            }
+                        } else if (state.devices.isEmpty()) {
+                            item(key = "empty_scanning") {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(7.dp),
                                 ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        StatusDot(color = c.accent, breathing = true, size = 6.dp)
-                                        Text(
-                                            text = "正在扫描局域网内的电脑…",
-                                            color = c.label2,
-                                            fontSize = 14.sp,
-                                        )
+                                    DeviceSectionHeader(title = s.availableComputers, count = 0)
+                                    LiquidGlassGroup {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 18.dp, vertical = 24.dp),
+                                            horizontalArrangement = Arrangement.Center,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            StatusDot(color = c.label2, breathing = animationsActive, size = 7.dp)
+                                            Spacer(Modifier.width(10.dp))
+                                            Text(
+                                                text = s.scanningLanEmpty,
+                                                color = c.label2,
+                                                fontSize = 13.5.sp,
+                                            )
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
 
-                    // Clean concise footnote
-                    item(key = "footnote") {
-                        val extra = if (state.ownRelayCount > 0) " · 已配置 ${state.ownRelayCount} 个自建中转" else ""
-                        Text(
-                            text = "同一局域网的电脑会自动出现；远程连接请点右上角 +$extra",
-                            color = c.label2,
-                            fontSize = 12.sp,
-                            lineHeight = 18.sp,
-                            modifier = Modifier.padding(horizontal = 12.dp),
-                        )
+                        if (offlineDevices.isNotEmpty()) {
+                            item(key = "offline_group") {
+                                DeviceGroupSection(
+                                    title = s.offlineComputers,
+                                    devices = offlineDevices,
+                                    isWide = isWide,
+                                    isOfflineSection = true,
+                                    animationsActive = animationsActive,
+                                    renamingDeviceId = renamingDeviceId,
+                                    onStartRename = { renamingDeviceId = it.id },
+                                    onCommitRename = { dev, newName ->
+                                        renamingDeviceId = null
+                                        if (newName.trim() != dev.name) {
+                                            onRenameDevice(dev, newName)
+                                        }
+                                    },
+                                    onCancelRename = { renamingDeviceId = null },
+                                    onSelectDevice = onSelectDevice,
+                                    onRememberDevice = onRememberDevice,
+                                    onAgreeRemember = onAgreeRemember,
+                                    onRefuseRemember = onRefuseRemember,
+                                    onCancelRemember = onCancelRemember,
+                                    onForgetDevice = onForgetDevice,
+                                    onRetryDevice = onRetryDevice,
+                                )
+                            }
+                        }
+
+                        item(key = "footnote") {
+                            Text(
+                                text = s.homeFootnote,
+                                color = c.label3,
+                                fontSize = 12.sp,
+                                lineHeight = 18.sp,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 2.dp),
+                            )
+                        }
                     }
                 }
             }
         }
+        }
 
-        // 1:1 HTML .sheet-mask
+        // Scrim for floating Add sheet
         AnimatedVisibility(
             visible = addSheetOpen,
             enter = fadeIn(tween(180)),
@@ -365,7 +505,7 @@ fun DevicesScreen(
             )
         }
 
-        // 1:1 HTML floating Liquid Glass .bottom-sheet (inset 12dp, radius 26dp, side-by-side buttons)
+        // Floating Liquid Glass Add Sheet (`30.dp` radius, grab bar, paste-code only)
         AnimatedVisibility(
             visible = addSheetOpen,
             enter = slideInVertically(
@@ -383,46 +523,73 @@ fun DevicesScreen(
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
                 .imePadding()
-                .padding(12.dp),
+                .padding(horizontal = 12.dp, vertical = 14.dp),
         ) {
-            val sheetShape = RoundedCornerShape(26.dp)
+            val sheetShape = RoundedCornerShape(30.dp)
+            val sheetRim = Brush.linearGradient(
+                0.0f to c.rimHi,
+                0.35f to c.rimMid,
+                0.65f to Color.Transparent,
+                1.0f to c.rimLo,
+            )
+            var fieldFocused by remember { mutableStateOf(false) }
+
             Box(
                 modifier = Modifier
-                    .widthIn(max = 520.dp)
+                    .widthIn(max = 500.dp)
                     .fillMaxWidth()
                     .shadow(
                         elevation = 24.dp,
                         shape = sheetShape,
-                        ambientColor = Color(0x55000000),
-                        spotColor = Color(0x55000000),
+                        ambientColor = Color(0x5A000000),
+                        spotColor = Color(0x5A000000),
                     )
                     .clip(sheetShape)
+                    .then(
+                        if (supportsBackdropBlur) {
+                            Modifier.glassBackdropBlur(glassBackdrop, pageColor = c.bg, radius = 32.dp)
+                        } else {
+                            Modifier
+                        },
+                    )
                     .background(c.sheetBg)
-                    .border(width = 0.5.dp, color = c.sheetBorder, shape = sheetShape)
+                    .border(width = 1.dp, brush = sheetRim, shape = sheetShape)
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
                     ) {}
-                    .padding(start = 18.dp, end = 18.dp, top = 18.dp, bottom = 20.dp),
+                    .padding(horizontal = 18.dp, vertical = 18.dp),
             ) {
                 Column(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
+                    // Subtle top grabber
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterHorizontally)
+                            .padding(bottom = 2.dp)
+                            .width(36.dp)
+                            .height(4.5.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(c.label3.copy(alpha = 0.55f)),
+                    )
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Text(
-                            text = "添加电脑或中转",
+                            text = s.addSheetTitle,
                             color = c.label,
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = (-0.2).sp,
                         )
                         Box(
                             modifier = Modifier
-                                .size(28.dp)
+                                .size(30.dp)
                                 .clip(CircleShape)
                                 .background(c.bgField)
                                 .liquidPress(pressedScale = 0.9f) {
@@ -433,26 +600,119 @@ fun DevicesScreen(
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Close,
-                                contentDescription = "关闭",
+                                contentDescription = s.close,
                                 tint = c.label2,
                                 modifier = Modifier.size(15.dp),
                             )
                         }
                     }
 
-                    // 1:1 HTML .sheet-field
+                    // Hero "扫一扫连接" Liquid Glass card matching android.html `.scan-hero`
+                    val heroShape = RoundedCornerShape(18.dp)
+                    val heroBg = if (c.isDark) {
+                        Brush.linearGradient(listOf(Color(0x380A84FF), Color(0x1C64D2FF)))
+                    } else {
+                        Brush.linearGradient(listOf(Color(0x21007AFF), Color(0x175AC8FA)))
+                    }
+                    val heroBorder = if (c.isDark) Color(0x4264B9FF) else Color(0x33007AFF)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(heroShape)
+                            .background(heroBg)
+                            .border(1.dp, heroBorder, heroShape)
+                            .liquidPress(pressedScale = 0.975f) {
+                                addSheetOpen = false
+                                onClearPasteFeedback()
+                                onOpenScanner()
+                            }
+                            .padding(horizontal = 14.dp, vertical = 13.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(13.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .shadow(
+                                    elevation = 8.dp,
+                                    shape = RoundedCornerShape(13.dp),
+                                    ambientColor = Color(0x850A84FF),
+                                    spotColor = Color(0x850A84FF),
+                                )
+                                .clip(RoundedCornerShape(13.dp))
+                                .background(
+                                    Brush.linearGradient(listOf(Color(0xFF0A84FF), Color(0xFF38BDF8))),
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.QrCodeScanner,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = s.scanHeroTitle,
+                                color = c.label,
+                                fontSize = 15.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = (-0.15).sp,
+                            )
+                            Text(
+                                text = s.scanHeroSubtitle,
+                                color = c.label2,
+                                fontSize = 12.sp,
+                                lineHeight = 16.sp,
+                                modifier = Modifier.padding(top = 2.dp),
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = c.label3,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 2.dp, vertical = 1.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Box(Modifier.weight(1f).height(0.5.dp).background(c.separator))
+                        Text(
+                            text = s.addSheetOr,
+                            color = c.label3,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Box(Modifier.weight(1f).height(0.5.dp).background(c.separator))
+                    }
+
+                    val fieldShape = RoundedCornerShape(14.dp)
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(44.dp)
-                            .clip(RoundedCornerShape(12.dp))
+                            .height(48.dp)
+                            .clip(fieldShape)
                             .background(c.bgField)
+                            .then(
+                                if (fieldFocused) {
+                                    Modifier.border(1.5.dp, c.accent, fieldShape)
+                                } else {
+                                    Modifier
+                                },
+                            )
                             .padding(horizontal = 14.dp),
                         contentAlignment = Alignment.CenterStart,
                     ) {
                         if (codeText.isEmpty()) {
                             Text(
-                                text = "粘贴 rc1… 连接码或 rcr1… 中转码",
+                                text = s.pastePlaceholder,
                                 color = c.label3,
                                 fontSize = 14.sp,
                             )
@@ -467,19 +727,43 @@ fun DevicesScreen(
                                 fontFamily = FontFamily.Monospace,
                             ),
                             cursorBrush = SolidColor(c.accent),
-                            modifier = Modifier.fillMaxWidth(),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                            keyboardActions = KeyboardActions(
+                                onDone = {
+                                    val target = codeText.trim()
+                                    if (target.isNotEmpty() && !state.pasteBusy) {
+                                        onPasteCode(target)
+                                    }
+                                },
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onFocusChanged { fieldFocused = it.isFocused },
                         )
                     }
 
                     state.pasteFeedback?.let { fb ->
-                        Text(
-                            text = fb.message,
-                            color = if (fb.ok) c.green else c.red,
-                            fontSize = 12.5.sp,
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(horizontal = 4.dp),
+                        ) {
+                            if (fb.ok) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = null,
+                                    tint = c.greenText,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            }
+                            Text(
+                                text = fb.message,
+                                color = if (fb.ok) c.greenText else c.redText,
+                                fontSize = 12.5.sp,
+                            )
+                        }
                     }
 
-                    // 1:1 HTML .sheet-btn-row: equal-width secondary + primary buttons
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -487,8 +771,8 @@ fun DevicesScreen(
                         Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .height(44.dp)
-                                .clip(RoundedCornerShape(12.dp))
+                                .height(46.dp)
+                                .clip(RoundedCornerShape(15.dp))
                                 .background(c.bgField)
                                 .liquidPress(pressedScale = 0.96f) {
                                     val clipText = clipboard.getText()?.text?.trim().orEmpty()
@@ -499,19 +783,20 @@ fun DevicesScreen(
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = "从剪贴板粘贴",
+                                text = s.pasteFromClipboard,
                                 color = c.label,
                                 fontSize = 15.sp,
-                                fontWeight = FontWeight.Medium,
+                                fontWeight = FontWeight.SemiBold,
                             )
                         }
 
                         Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .height(44.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(if (state.pasteBusy) c.accent.copy(alpha = 0.6f) else c.accent)
+                                .height(46.dp)
+                                .alpha(if (state.pasteBusy) 0.65f else 1f)
+                                .clip(RoundedCornerShape(15.dp))
+                                .background(Brush.verticalGradient(listOf(c.primaryTop, c.primaryBottom)))
                                 .liquidPress(enabled = !state.pasteBusy, pressedScale = 0.96f) {
                                     val target = codeText.trim().ifEmpty {
                                         clipboard.getText()?.text?.trim().orEmpty().also { codeText = it }
@@ -522,16 +807,16 @@ fun DevicesScreen(
                         ) {
                             if (state.pasteBusy) {
                                 CircularProgressIndicator(
-                                    color = Color.White,
+                                    color = c.onPrimary,
                                     strokeWidth = 2.dp,
                                     modifier = Modifier.size(18.dp),
                                 )
                             } else {
                                 Text(
-                                    text = "添加",
-                                    color = Color.White,
+                                    text = s.btnAdd,
+                                    color = c.onPrimary,
                                     fontSize = 15.sp,
-                                    fontWeight = FontWeight.Medium,
+                                    fontWeight = FontWeight.SemiBold,
                                 )
                             }
                         }
@@ -539,235 +824,186 @@ fun DevicesScreen(
                 }
             }
         }
+    }
+}
 
-        // Device action sheet backdrop
-        AnimatedVisibility(
-            visible = menuDevice != null,
-            enter = fadeIn(tween(180)),
-            exit = fadeOut(tween(160)),
-            modifier = Modifier.fillMaxSize(),
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(c.sheetBackdrop)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                    ) {
-                        menuDeviceId = null
-                    },
-            )
-        }
-
-        // Device action sheet
-        AnimatedVisibility(
-            visible = menuDevice != null,
-            enter = slideInVertically(
-                initialOffsetY = { it / 2 },
-                animationSpec = spring(
-                    dampingRatio = Spring.DampingRatioNoBouncy,
-                    stiffness = Spring.StiffnessMediumLow,
-                ),
-            ) + fadeIn(tween(180)),
-            exit = slideOutVertically(
-                targetOffsetY = { it / 2 },
-                animationSpec = tween(160),
-            ) + fadeOut(tween(140)),
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-                .padding(12.dp),
-        ) {
-            val dev = menuDevice
-            if (dev != null) {
-                val sheetShape = RoundedCornerShape(26.dp)
-                Column(
-                    modifier = Modifier
-                        .widthIn(max = 520.dp)
-                        .fillMaxWidth()
-                        .shadow(
-                            elevation = 24.dp,
-                            shape = sheetShape,
-                            ambientColor = Color(0x55000000),
-                            spotColor = Color(0x55000000),
-                        )
-                        .clip(sheetShape)
-                        .background(c.sheetBg)
-                        .border(width = 0.5.dp, color = c.sheetBorder, shape = sheetShape)
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                        ) {}
-                        .padding(start = 18.dp, end = 18.dp, top = 18.dp, bottom = 18.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = dev.name,
-                                color = c.label,
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                text = when {
-                                    dev.remembered -> "已互相记住 · 电脑关掉大厅也能直接连"
-                                    dev.status == "refused" && dev.error.isNotEmpty() -> dev.error
-                                    else -> "未记住 · 需要双方同意后才能长期保存"
-                                },
-                                color = if (dev.status == "refused") c.warn else c.label2,
-                                fontSize = 12.sp,
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .size(28.dp)
-                                .clip(CircleShape)
-                                .background(c.bgField)
-                                .liquidPress(pressedScale = 0.9f) { menuDeviceId = null },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = "关闭",
-                                tint = c.label2,
-                                modifier = Modifier.size(15.dp),
-                            )
-                        }
-                    }
-
-                    if (!dev.remembered && dev.isOnline && dev.ask == "none") {
-                        SheetActionButton(
-                            label = "记住这台电脑",
-                            color = c.accent,
-                            bgColor = c.accent.copy(alpha = 0.16f),
-                            onClick = {
-                                menuDeviceId = null
-                                onRememberDevice(dev)
-                            },
-                        )
-                    }
-                    if (dev.ask == "out") {
-                        SheetActionButton(
-                            label = "取消记住请求",
-                            color = c.label,
-                            bgColor = c.bgField,
-                            onClick = {
-                                menuDeviceId = null
-                                onCancelRemember(dev)
-                            },
-                        )
-                    }
-                    if (dev.status == "refused" || dev.status == "offline") {
-                        SheetActionButton(
-                            label = "重新连接检测",
-                            color = c.label,
-                            bgColor = c.bgField,
-                            onClick = {
-                                menuDeviceId = null
-                                onRetryDevice(dev)
-                            },
-                        )
-                    }
-                    if (dev.remembered || dev.status == "refused" || dev.status == "offline") {
-                        SheetActionButton(
-                            label = if (dev.remembered) "忘记并删除这台电脑" else "从列表移除",
-                            color = c.red,
-                            bgColor = c.red.copy(alpha = 0.14f),
-                            onClick = {
-                                menuDeviceId = null
-                                onForgetDevice(dev)
-                            },
-                        )
-                    }
-                }
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun DevicesAddButton(
+    contentDescription: String,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+) {
+    val c = RcThemeColors.current
+    val haptics = LocalHapticFeedback.current
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val plusScaleState = animateFloatAsState(
+        targetValue = if (pressed) 0.90f else 1f,
+        animationSpec = if (pressed) tween(70) else spring(0.66f, 460f),
+        label = "plusScale",
+    )
+    val plusRim = Brush.linearGradient(
+        0.0f to c.rimHi,
+        0.36f to c.rimMid,
+        0.66f to Color.Transparent,
+        1.0f to c.rimLo,
+    )
+    val plusShadow = if (c.isDark) Color(0x66000000) else Color(0x2619233A)
+    Box(
+        modifier = Modifier
+            .size(36.dp)
+            .graphicsLayer {
+                val s = plusScaleState.value
+                scaleX = s
+                scaleY = s
             }
-        }
+            .shadow(
+                elevation = if (c.isDark) 6.dp else 5.dp,
+                shape = CircleShape,
+                ambientColor = plusShadow,
+                spotColor = plusShadow,
+            )
+            .clip(CircleShape)
+            .background(c.navBtnBg)
+            .border(width = 0.85.dp, brush = plusRim, shape = CircleShape)
+            .combinedClickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onClick()
+                },
+                onLongClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onLongClick()
+                },
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Add,
+            contentDescription = contentDescription,
+            tint = c.label,
+            modifier = Modifier.size(19.dp),
+        )
     }
 }
 
 @Composable
-private fun SheetActionButton(
-    label: String,
-    color: Color,
-    bgColor: Color,
-    onClick: () -> Unit,
+private fun DeviceSectionHeader(
+    title: String,
+    count: Int,
 ) {
-    Box(
+    val c = RcThemeColors.current
+    val s = RcL10n.current
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(44.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(bgColor)
-            .liquidPress(pressedScale = 0.97f, onClick = onClick),
-        contentAlignment = Alignment.Center,
+            .padding(horizontal = 14.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            text = label,
-            color = color,
-            fontSize = 14.5.sp,
+            text = title,
+            color = c.label2,
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.Medium,
+            letterSpacing = 0.1.sp,
+        )
+        Text(
+            text = s.countDevices(count),
+            color = c.label3,
+            fontSize = 11.5.sp,
             fontWeight = FontWeight.Medium,
         )
     }
 }
 
 @Composable
-private fun AppleGroupedSection(
+private fun DeviceGroupSection(
     title: String,
     devices: List<DeviceItem>,
+    isWide: Boolean,
+    isOfflineSection: Boolean,
+    animationsActive: Boolean,
+    renamingDeviceId: String?,
+    onStartRename: (DeviceItem) -> Unit,
+    onCommitRename: (DeviceItem, String) -> Unit,
+    onCancelRename: () -> Unit,
     onSelectDevice: (DeviceItem) -> Unit,
     onRememberDevice: (DeviceItem) -> Unit,
     onAgreeRemember: (DeviceItem) -> Unit,
     onRefuseRemember: (DeviceItem) -> Unit,
     onCancelRemember: (DeviceItem) -> Unit,
+    onForgetDevice: (DeviceItem) -> Unit,
     onRetryDevice: (DeviceItem) -> Unit,
-    onOpenMenu: (DeviceItem) -> Unit,
 ) {
-    val c = RcThemeColors.current
-
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(7.dp),
     ) {
-        Text(
-            text = title,
-            color = c.label2,
-            fontSize = 12.sp,
-            modifier = Modifier.padding(start = 12.dp),
-        )
+        DeviceSectionHeader(title = title, count = devices.size)
 
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .background(c.bgGrouped),
-        ) {
-            devices.forEachIndexed { idx, device ->
-                DeviceGroupedRow(
-                    device = device,
-                    onClick = {
-                        when {
-                            device.ask == "in" -> onAgreeRemember(device)
-                            device.isOnline || device.status == "checking" -> onSelectDevice(device)
-                            device.status == "refused" || device.status == "unreachable" -> onRetryDevice(device)
+        if (isWide) {
+            // Landscape / Tablet: Bento 2-column frosted glass cards
+            Column(verticalArrangement = Arrangement.spacedBy(11.dp)) {
+                devices.chunked(2).forEach { pair ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(11.dp),
+                    ) {
+                        pair.forEach { device ->
+                            LiquidGlassGroup(
+                                muted = isOfflineSection,
+                                cornerRadius = 20.dp,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                DeviceRow(
+                                    device = device,
+                                    isRenaming = renamingDeviceId == device.id,
+                                    animationsActive = animationsActive,
+                                    onStartRename = { onStartRename(device) },
+                                    onCommitRename = { onCommitRename(device, it) },
+                                    onCancelRename = onCancelRename,
+                                    onSelect = { onSelectDevice(device) },
+                                    onRemember = { onRememberDevice(device) },
+                                    onAgree = { onAgreeRemember(device) },
+                                    onRefuse = { onRefuseRemember(device) },
+                                    onCancelAsk = { onCancelRemember(device) },
+                                    onForget = { onForgetDevice(device) },
+                                    onRetry = { onRetryDevice(device) },
+                                )
+                            }
                         }
-                    },
-                    onRemember = { onRememberDevice(device) },
-                    onAgree = { onAgreeRemember(device) },
-                    onRefuse = { onRefuseRemember(device) },
-                    onCancelAsk = { onCancelRemember(device) },
-                    onOpenMenu = { onOpenMenu(device) },
-                )
-                if (idx < devices.lastIndex) {
-                    HairlineDivider(modifier = Modifier.padding(start = 49.dp))
+                        if (pair.size == 1) {
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+        } else {
+            // Portrait: iOS Inset Grouped frosted glass card
+            LiquidGlassGroup(muted = isOfflineSection, cornerRadius = 22.dp) {
+                devices.forEachIndexed { idx, device ->
+                    DeviceRow(
+                        device = device,
+                        isRenaming = renamingDeviceId == device.id,
+                        animationsActive = animationsActive,
+                        onStartRename = { onStartRename(device) },
+                        onCommitRename = { onCommitRename(device, it) },
+                        onCancelRename = onCancelRename,
+                        onSelect = { onSelectDevice(device) },
+                        onRemember = { onRememberDevice(device) },
+                        onAgree = { onAgreeRemember(device) },
+                        onRefuse = { onRefuseRemember(device) },
+                        onCancelAsk = { onCancelRemember(device) },
+                        onForget = { onForgetDevice(device) },
+                        onRetry = { onRetryDevice(device) },
+                    )
+                    if (idx < devices.lastIndex) {
+                        HairlineDivider(modifier = Modifier.padding(start = 68.dp))
+                    }
                 }
             }
         }
@@ -775,192 +1011,477 @@ private fun AppleGroupedSection(
 }
 
 @Composable
-private fun DeviceGroupedRow(
+private fun DeviceRow(
     device: DeviceItem,
-    onClick: () -> Unit,
+    isRenaming: Boolean,
+    animationsActive: Boolean,
+    onStartRename: () -> Unit,
+    onCommitRename: (String) -> Unit,
+    onCancelRename: () -> Unit,
+    onSelect: () -> Unit,
     onRemember: () -> Unit,
     onAgree: () -> Unit,
     onRefuse: () -> Unit,
     onCancelAsk: () -> Unit,
-    onOpenMenu: () -> Unit,
+    onForget: () -> Unit,
+    onRetry: () -> Unit,
 ) {
     val c = RcThemeColors.current
-    val clickable = device.isOnline || device.status == "checking" || device.status == "refused" || device.status == "unreachable" || device.ask == "in"
+    val s = RcL10n.current
     val askIn = device.ask == "in"
     val askOut = device.ask == "out"
-    val showMenu = !askIn && (device.remembered || device.isOnline || device.status == "refused" || device.status == "unreachable" || device.status == "offline")
+    val isOffline = device.status == "offline" && !askIn
+    val isUnreachOrRefused = !askIn && (device.status == "unreachable" || device.status == "refused")
+    val canTapRow = !isRenaming && (device.isOnline || device.status == "checking" || isUnreachOrRefused || askIn)
+    var menuExpanded by remember { mutableStateOf(false) }
+
+    val askPulseState: State<Float>? = if (askIn && animationsActive) {
+        val inf = rememberInfiniteTransition(label = "askPulse")
+        inf.animateFloat(
+            initialValue = 0.72f,
+            targetValue = 1.22f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(1450, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "askAlpha",
+        )
+    } else {
+        null
+    }
+
+    val rowBgModifier = if (askIn) {
+        Modifier.drawBehind {
+            val p = askPulseState?.value ?: 1f
+            drawRect(
+                brush = Brush.linearGradient(
+                    listOf(
+                        c.askGradA.copy(alpha = (c.askGradA.alpha * p).coerceIn(0f, 0.42f)),
+                        c.askGradB.copy(alpha = (c.askGradB.alpha * p).coerceIn(0f, 0.24f)),
+                        c.askGradC,
+                    ),
+                ),
+            )
+        }
+    } else {
+        Modifier
+    }
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .height(IntrinsicSize.Min)
-            .background(if (askIn) c.warn.copy(alpha = 0.08f) else Color.Transparent)
-            .liquidPress(enabled = clickable, pressedScale = 0.992f, onClick = onClick),
+            .then(rowBgModifier)
+            .alpha(if (isOffline) 0.66f else 1f)
+            .liquidPress(
+                enabled = canTapRow,
+                pressedScale = 0.988f,
+                onClick = {
+                    when {
+                        askIn -> onAgree()
+                        device.isOnline || device.status == "checking" -> onSelect()
+                        isUnreachOrRefused -> onRetry()
+                    }
+                },
+            ),
     ) {
         if (askIn) {
             Box(
                 modifier = Modifier
                     .align(Alignment.CenterStart)
-                    .padding(vertical = 8.dp)
+                    .padding(vertical = 10.dp)
                     .width(3.dp)
                     .fillMaxHeight()
-                    .clip(RoundedCornerShape(2.dp))
-                    .background(c.warn),
+                    .clip(RoundedCornerShape(topEnd = 3.dp, bottomEnd = 3.dp))
+                    .drawBehind {
+                        val p = askPulseState?.value ?: 1f
+                        drawRect(color = c.warn.copy(alpha = (0.70f * p).coerceIn(0.45f, 1f)))
+                    },
             )
         }
 
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 15.dp, end = 12.dp, top = 11.dp, bottom = 11.dp),
+                .heightIn(min = 64.dp)
+                .padding(start = 15.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(13.dp),
         ) {
-            Icon(
-                imageVector = Icons.Outlined.DesktopWindows,
-                contentDescription = null,
-                tint = when {
-                    askIn -> c.warn
-                    device.remembered && device.isOnline -> c.accent
-                    device.isOnline -> c.label.copy(alpha = 0.86f)
-                    else -> c.label.copy(alpha = 0.42f)
-                },
-                modifier = Modifier.size(21.dp),
-            )
+        DeviceFormIcon(
+            form = device.form,
+            offline = isOffline,
+            asking = askIn,
+            remembered = device.remembered,
+        )
 
-            Column(modifier = Modifier.weight(1f)) {
+        Column(modifier = Modifier.weight(1f)) {
+            if (isRenaming) {
+                InlineRenameField(
+                    initialName = device.name,
+                    onCommit = onCommitRename,
+                    onCancel = onCancelRename,
+                )
+            } else {
                 Text(
                     text = device.name,
-                    color = if (device.isOnline || device.status == "checking" || askIn) c.label else c.label.copy(alpha = 0.56f),
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Normal,
+                    color = c.label,
+                    fontSize = 15.5.sp,
+                    fontWeight = FontWeight.SemiBold,
                     letterSpacing = (-0.15).sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Spacer(modifier = Modifier.height(2.dp))
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    StatusDot(
-                        color = when {
-                            askIn -> c.warn
-                            device.isOnline && device.path == "public" -> c.warn
-                            device.isOnline -> c.green
-                            device.status == "checking" -> c.warn
-                            device.status == "unreachable" -> c.warn
-                            device.status == "refused" -> c.warn
-                            else -> c.label3
-                        },
-                        breathing = device.status == "checking" || askIn || (device.isOnline && device.path == "public"),
-                        size = 6.dp,
-                    )
-                    val sub = when {
-                        askIn -> "想记住这台手机 · 同意后可随时连接"
-                        askOut -> "已发送记住请求 · 等待电脑端同意"
-                        device.isOnline && device.path == "public" -> buildString {
-                            append("正在尝试直连")
-                            if (device.remembered) append(" · 已记住")
-                        }
-                        device.isOnline -> buildString {
-                            val p = device.pathLabel
-                            if (p.isNotEmpty()) append(p)
-                            if (device.rttMs > 0) {
-                                if (isNotEmpty()) append(" · ")
-                                append("${device.rttMs} ms")
-                            }
-                            if (device.remembered) {
-                                if (isNotEmpty()) append(" · ")
-                                append("已记住")
-                            }
-                            if (isEmpty()) append("在线")
-                        }
-                        device.status == "checking" -> "检测连接中…"
-                        device.status == "unreachable" -> "无法连接（点此重试）"
-                        device.status == "refused" -> {
-                            val base = device.error.ifEmpty { "对方拒绝连接" }
-                            "$base（点此重试）"
-                        }
-                        else -> if (device.remembered) "离线 · 已记住" else "离线"
+            }
+
+            Spacer(Modifier.height(2.dp))
+
+            // Subtitle strictly following android-v2.html: no "需电脑确认", no "· 已记住"
+            val dotColor: Color? = when {
+                askIn || askOut -> c.warn
+                device.status == "checking" -> c.warn
+                device.isOnline && device.path == "public" -> c.warn
+                device.isOnline -> c.green
+                isUnreachOrRefused -> c.red
+                else -> null
+            }
+            val dotBreathing = askIn || askOut || device.status == "checking" || (device.isOnline && device.path == "public")
+            val subText = when {
+                askIn -> s.statusAsking
+                askOut -> s.statusSentRemember
+                device.status == "checking" -> s.statusChecking
+                device.status == "unreachable" -> s.statusUnreachable
+                device.status == "refused" -> device.error.ifEmpty { s.statusRefused }
+                isOffline -> s.statusOffline
+                device.isOnline && device.path == "public" -> s.statusTryingDirect
+                device.isOnline -> buildString {
+                    val kind = when (device.path) {
+                        "direct" -> s.statusDirect
+                        "relay" -> s.statusRelay
+                        else -> if (s.isEn) "Online" else "在线"
                     }
-                    Text(
-                        text = sub,
-                        color = when {
-                            askIn -> c.warn
-                            device.status == "unreachable" -> c.warn
-                            device.status == "refused" && device.error.isNotEmpty() -> c.warn
-                            else -> c.label2
-                        },
-                        fontSize = 12.sp,
-                        maxLines = if (askIn || (device.status == "refused" && device.error.isNotEmpty())) 2 else 1,
-                        overflow = TextOverflow.Ellipsis,
+                    append(kind)
+                    if (device.rttMs > 0) {
+                        append(" · ${device.rttMs} ms")
+                    }
+                }
+                else -> s.statusOffline
+            }
+            val subColor = when {
+                askIn -> c.warnText
+                isUnreachOrRefused -> c.redText
+                else -> c.label2
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (dotColor != null) {
+                    StatusDot(color = dotColor, breathing = dotBreathing && animationsActive, size = 7.dp)
+                }
+                Text(
+                    text = subText,
+                    color = subColor,
+                    fontSize = 12.5.sp,
+                    style = TextStyle(fontFeatureSettings = "tnum"),
+                    maxLines = if (device.status == "refused" && device.error.isNotEmpty()) 2 else 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        // Right controls
+        when {
+            askIn -> {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    RowPillButton(
+                        label = s.btnRefuse,
+                        fg = c.label,
+                        bg = c.bgField,
+                        onClick = onRefuse,
+                    )
+                    RowPillButton(
+                        label = s.btnAgree,
+                        fg = c.onPrimary,
+                        bgBrush = Brush.verticalGradient(listOf(c.primaryTop, c.primaryBottom)),
+                        onClick = onAgree,
                     )
                 }
             }
-
-            when {
-                askIn -> {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        CompactPillButton(
-                            label = "拒绝",
-                            fg = c.label2,
-                            bg = c.bgField,
-                            onClick = onRefuse,
-                        )
-                        CompactPillButton(
-                            label = "同意",
-                            fg = Color.White,
-                            bg = c.accent,
-                            onClick = onAgree,
-                        )
-                    }
-                }
-                askOut -> {
-                    CompactPillButton(
-                        label = "取消",
-                        fg = c.label2,
+            askOut -> {
+                RowPillButton(
+                    label = s.cancel,
+                    fg = c.label,
+                    bg = c.bgField,
+                    onClick = onCancelAsk,
+                )
+            }
+            isUnreachOrRefused -> {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    RowPillButton(
+                        label = s.retry,
+                        icon = Icons.Rounded.Refresh,
+                        fg = c.label,
                         bg = c.bgField,
-                        onClick = onCancelAsk,
+                        onClick = onRetry,
+                    )
+                    DeviceMenuAnchor(
+                        device = device,
+                        expanded = menuExpanded,
+                        onExpandedChange = { menuExpanded = it },
+                        onRename = onStartRename,
+                        onRemember = onRemember,
+                        onCancelAsk = onCancelAsk,
+                        onRetry = onRetry,
+                        onForget = onForget,
                     )
                 }
-                else -> {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        if (!device.remembered && device.isOnline) {
-                            CompactPillButton(
-                                label = "记住",
-                                fg = c.accent,
-                                bg = c.accent.copy(alpha = 0.16f),
-                                onClick = onRemember,
-                            )
+            }
+            else -> {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (!device.remembered && device.isOnline) {
+                        RowPillButton(
+                            label = s.btnRemember,
+                            fg = c.label,
+                            bg = c.bgField,
+                            onClick = onRemember,
+                        )
+                    }
+                    DeviceMenuAnchor(
+                        device = device,
+                        expanded = menuExpanded,
+                        onExpandedChange = { menuExpanded = it },
+                        onRename = onStartRename,
+                        onRemember = onRemember,
+                        onCancelAsk = onCancelAsk,
+                        onRetry = onRetry,
+                        onForget = onForget,
+                    )
+                }
+            }
+        }
+        }
+    }
+}
+
+@Composable
+private fun InlineRenameField(
+    initialName: String,
+    onCommit: (String) -> Unit,
+    onCancel: () -> Unit,
+) {
+    val c = RcThemeColors.current
+    val s = RcL10n.current
+    val focusManager = LocalFocusManager.current
+    val requester = remember { FocusRequester() }
+    var value by remember(initialName) {
+        mutableStateOf(TextFieldValue(initialName, selection = TextRange(0, initialName.length)))
+    }
+    var hadFocus by remember { mutableStateOf(false) }
+    var committed by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        delay(40L)
+        runCatching { requester.requestFocus() }
+    }
+
+    fun finishCommit() {
+        if (committed) return
+        committed = true
+        onCommit(value.text)
+    }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        val shape = RoundedCornerShape(8.dp)
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .height(28.dp)
+                .clip(shape)
+                .background(c.bgField)
+                .border(1.2.dp, c.label3, shape)
+                .padding(horizontal = 7.dp),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            BasicTextField(
+                value = value,
+                onValueChange = { next ->
+                    val cleaned = next.text.replace("\n", "").take(64)
+                    value = next.copy(text = cleaned)
+                },
+                singleLine = true,
+                textStyle = TextStyle(
+                    color = c.label,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                ),
+                cursorBrush = SolidColor(c.accent),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(
+                    onDone = {
+                        finishCommit()
+                        focusManager.clearFocus()
+                    },
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusRequester(requester)
+                    .onFocusChanged { st ->
+                        if (hadFocus && !st.isFocused) {
+                            finishCommit()
                         }
-                        if (showMenu) {
-                            Box(
-                                modifier = Modifier
-                                    .size(30.dp)
-                                    .clip(CircleShape)
-                                    .liquidPress(pressedScale = 0.88f, onClick = onOpenMenu),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.MoreHoriz,
-                                    contentDescription = "设备操作",
-                                    tint = c.label2,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                            }
-                        }
-                        if (device.isOnline || device.status == "checking") {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                                contentDescription = null,
-                                tint = c.label3,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
+                        if (st.isFocused) hadFocus = true
+                    },
+            )
+        }
+        Box(
+            modifier = Modifier
+                .size(26.dp)
+                .clip(CircleShape)
+                .background(c.bgField)
+                .liquidPress(pressedScale = 0.88f) {
+                    committed = true
+                    focusManager.clearFocus()
+                    onCancel()
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = if (s.isEn) "Cancel rename" else "取消重命名",
+                tint = c.label2,
+                modifier = Modifier.size(14.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun DeviceMenuAnchor(
+    device: DeviceItem,
+    expanded: Boolean,
+    onExpandedChange: (Boolean) -> Unit,
+    onRename: () -> Unit,
+    onRemember: () -> Unit,
+    onCancelAsk: () -> Unit,
+    onRetry: () -> Unit,
+    onForget: () -> Unit,
+) {
+    val c = RcThemeColors.current
+    val s = RcL10n.current
+    val canRecheck = device.status == "offline" || device.status == "unreachable" || device.status == "refused"
+    val canRemove = device.remembered || canRecheck
+    val canRemember = !device.remembered && device.isOnline && device.ask == "none"
+
+    Box {
+        Box(
+            modifier = Modifier
+                .size(32.dp)
+                .clip(CircleShape)
+                .liquidPress(pressedScale = 0.88f) { onExpandedChange(true) },
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.MoreHoriz,
+                contentDescription = if (s.isEn) "Device actions" else "设备操作",
+                tint = c.label2,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { onExpandedChange(false) },
+            offset = DpOffset(x = 0.dp, y = 4.dp),
+            containerColor = Color.Transparent,
+            shadowElevation = 0.dp,
+            tonalElevation = 0.dp,
+        ) {
+            val popShape = RoundedCornerShape(18.dp)
+            val popFill = if (c.isDark) {
+                Brush.verticalGradient(listOf(Color(0xF5252730), Color(0xF01B1C23)))
+            } else {
+                Brush.verticalGradient(listOf(Color(0xFCFFFFFF), Color(0xF7F7F8FC)))
+            }
+            val popRim = Brush.linearGradient(
+                0.0f to c.rimHi,
+                0.35f to c.rimMid,
+                0.65f to Color.Transparent,
+                1.0f to c.rimLo,
+            )
+            Box(
+                modifier = Modifier
+                    .width(188.dp)
+                    .shadow(
+                        elevation = 16.dp,
+                        shape = popShape,
+                        ambientColor = if (c.isDark) Color(0x99000000) else Color(0x2E19243E),
+                        spotColor = if (c.isDark) Color(0x99000000) else Color(0x2E19243E),
+                    )
+                    .clip(popShape)
+                    .background(popFill)
+                    .border(width = 0.9.dp, brush = popRim, shape = popShape),
+            ) {
+                Column(modifier = Modifier.padding(6.dp)) {
+                    PopoverMenuItem(
+                        label = s.menuRename,
+                        icon = Icons.Rounded.Edit,
+                        onClick = {
+                            onExpandedChange(false)
+                            onRename()
+                        },
+                    )
+                    if (canRemember) {
+                        PopoverMenuItem(
+                            label = if (s.isEn) "Remember Computer" else "记住这台电脑",
+                            icon = Icons.Rounded.Check,
+                            onClick = {
+                                onExpandedChange(false)
+                                onRemember()
+                            },
+                        )
+                    }
+                    if (device.ask == "out") {
+                        PopoverMenuItem(
+                            label = if (s.isEn) "Cancel Request" else "取消记住请求",
+                            icon = Icons.Rounded.Close,
+                            onClick = {
+                                onExpandedChange(false)
+                                onCancelAsk()
+                            },
+                        )
+                    }
+                    if (canRecheck) {
+                        PopoverMenuItem(
+                            label = s.menuRecheck,
+                            icon = Icons.Rounded.Refresh,
+                            onClick = {
+                                onExpandedChange(false)
+                                onRetry()
+                            },
+                        )
+                    }
+                    if (canRemove) {
+                        HairlineDivider(modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
+                        PopoverMenuItem(
+                            label = if (device.remembered) s.menuForget else s.menuRemove,
+                            icon = Icons.Rounded.DeleteOutline,
+                            destructive = true,
+                            onClick = {
+                                onExpandedChange(false)
+                                onForget()
+                            },
+                        )
                     }
                 }
             }
@@ -969,25 +1490,78 @@ private fun DeviceGroupedRow(
 }
 
 @Composable
-private fun CompactPillButton(
+private fun PopoverMenuItem(
     label: String,
-    fg: Color,
-    bg: Color,
+    icon: ImageVector,
+    destructive: Boolean = false,
     onClick: () -> Unit,
 ) {
-    Box(
+    val c = RcThemeColors.current
+    val fg = if (destructive) c.redText else c.label
+    val iconTint = if (destructive) c.redText else c.label2
+    Row(
         modifier = Modifier
-            .clip(RoundedCornerShape(999.dp))
-            .background(bg)
-            .liquidPress(pressedScale = 0.94f, onClick = onClick)
-            .padding(horizontal = 11.dp, vertical = 6.dp),
-        contentAlignment = Alignment.Center,
+            .fillMaxWidth()
+            .height(42.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .liquidPress(pressedScale = 0.97f, onClick = onClick)
+            .padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(11.dp),
     ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = iconTint,
+            modifier = Modifier.size(18.dp),
+        )
+        Text(
+            text = label,
+            color = fg,
+            fontSize = 14.5.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun RowPillButton(
+    label: String,
+    fg: Color,
+    bg: Color = Color.Transparent,
+    bgBrush: Brush? = null,
+    icon: ImageVector? = null,
+    onClick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(999.dp)
+    Row(
+        modifier = Modifier
+            .height(26.dp)
+            .clip(shape)
+            .then(
+                if (bgBrush != null) Modifier.background(bgBrush) else Modifier.background(bg),
+            )
+            .liquidPress(pressedScale = 0.92f, onClick = onClick)
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        if (icon != null) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = fg,
+                modifier = Modifier.size(13.5.dp),
+            )
+        }
         Text(
             text = label,
             color = fg,
             fontSize = 12.sp,
-            fontWeight = FontWeight.Medium,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
         )
     }
 }

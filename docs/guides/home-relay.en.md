@@ -17,8 +17,8 @@ Before skipping a cloud server, check the network limits and setup work involved
 
 Most ISP modems in default router mode block unsolicited inbound connections. You must do one of the following:
 
-- **Bridge mode (recommended)**: Switch the ISP modem to bridge mode, dial with your own router, and allow `7843/TCP` and `7842/UDP`.
-- **Modem firewall rule**: Log into the modem's admin panel and disable the IPv6 firewall (or forward/allow `7843/TCP` and `7842/UDP` to the relay host).
+- **Bridge mode (recommended)**: Switch the ISP modem to bridge mode, dial with your own router, and allow `7843/TCP`, `7843/UDP`, and `7842/UDP`.
+- **Modem firewall rule**: Log into the modem's admin panel and disable the IPv6 firewall (or forward/allow `7843/TCP`, `7843/UDP`, and `7842/UDP` to the relay host).
 
 ## 3. Bind a Domain via DDNS (Recommended)
 

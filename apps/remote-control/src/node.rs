@@ -132,12 +132,17 @@ struct Peer {
     /// Bumped when a freshly pasted code supplies new addresses/relay/token so
     /// an in-flight dial or stale connection is dropped and redialed at once.
     redial: u64,
-    /// It said it is a phone in its last hello or welcome.
+    /// It said it is a mobile device (phone or tablet) in its last hello or welcome.
     phone: bool,
+    /// Hardware form factor (`proto::FORM_*`), from hello/welcome or LAN discovery.
+    form: u8,
     /// When its newest own meet connection to this computer was welcomed:
     /// one later than the last answer on this computer's connection means it
     /// may have given that one up (`talk`).
     called: Option<Instant>,
+    /// Last time we redialed a public-only lobby connection to move onto the
+    /// peer's self-hosted relay.
+    last_relay_upgrade: Option<Instant>,
 }
 
 /// A meet connection that only holds a path through a device's self-hosted
@@ -175,7 +180,9 @@ impl Peer {
             keep_wait: KEEP_WAIT,
             redial: 0,
             phone: false,
+            form: proto::FORM_UNKNOWN,
             called: None,
+            last_relay_upgrade: None,
         }
     }
 
@@ -297,6 +304,8 @@ struct Shared {
     fallback_wake: Notify,
     /// Host virtual display manager (present when `opts.manage_vdisplays` is true).
     vdisplay: Option<crate::vdisplay::VirtualDisplayManager>,
+    /// Host privacy screen controller (exclusive virtual display + physical displays off).
+    privacy: crate::privacy::PrivacyController,
 }
 
 #[derive(Clone)]
@@ -343,6 +352,12 @@ const HANDOFF_CLOSE_WAIT: Duration = Duration::from_secs(3);
 const CONNECT_WAIT: Duration = Duration::from_secs(10);
 /// Connected only through a public relay for this long: "cannot get through".
 const UNREACHABLE_AFTER: Duration = Duration::from_secs(10);
+/// Connected only through a public relay while the peer has a self-hosted relay:
+/// give direct hole-punching this long before redialing over the peer's relay.
+const RELAY_UPGRADE_AFTER: Duration = Duration::from_secs(3);
+/// Cooldown before upgrading a public-only lobby connection to the peer's
+/// self-hosted relay.
+const RELAY_UPGRADE_COOLDOWN: Duration = Duration::from_secs(20);
 const CODE_LIFETIME: Duration = Duration::from_secs(3600);
 /// Expired codes are kept this long to tell their users so.
 const CODE_KEEP: Duration = Duration::from_secs(24 * 3600);
@@ -364,6 +379,23 @@ const KEEP_OPEN: Duration = Duration::from_secs(10);
 /// twice as long after each one more, up to `KEEP_WAIT_MAX`.
 const KEEP_WAIT: Duration = Duration::from_secs(15);
 const KEEP_WAIT_MAX: Duration = Duration::from_secs(300);
+
+/// Whether a lobby connection stuck on a public relay without a direct path
+/// should upgrade onto the peer's self-hosted relay (after giving direct
+/// hole-punching `RELAY_UPGRADE_AFTER` = 3 s).
+fn should_upgrade_public_relay(
+    kind: PathKind,
+    has_direct: bool,
+    elapsed: Duration,
+    peer_has_self_hosted: bool,
+    cooldown_ok: bool,
+) -> bool {
+    kind == PathKind::Public
+        && !has_direct
+        && peer_has_self_hosted
+        && cooldown_ok
+        && elapsed >= RELAY_UPGRADE_AFTER
+}
 
 /// Wait before the next try after `fails` failed tries in a row: 4, 8, 16,
 /// 32, 64, then 120 s.
@@ -631,12 +663,12 @@ impl Shared {
         let mut m: BTreeMap<EndpointId, Guest> = st
             .store
             .listed()
-            .map(|d| (d.id, Guest::new(d.id, d.name.clone(), if d.auto_accept { GuestKind::Mine } else { GuestKind::Trusted }).with_phone(d.phone)))
+            .map(|d| (d.id, Guest::new(d.id, d.name.clone(), if d.auto_accept { GuestKind::Mine } else { GuestKind::Trusted }).with_phone(d.phone).with_form(d.form)))
             .collect();
         if self.lobby_open(st) && !self.is_stopped() && !self.leaving.load(std::sync::atomic::Ordering::SeqCst) {
             for (id, p) in &st.peers {
                 if p.met == Some(Met::Code) {
-                    m.entry(*id).or_insert_with(|| Guest::new(*id, p.name.clone(), GuestKind::Temp).with_phone(p.phone));
+                    m.entry(*id).or_insert_with(|| Guest::new(*id, p.name.clone(), GuestKind::Temp).with_phone(p.phone).with_form(p.form));
                 }
             }
         }
@@ -937,12 +969,16 @@ impl Shared {
     fn befriend(self: &Arc<Self>, st: &mut St, id: EndpointId, tell: bool) {
         let name = st.peers.get(&id).map(|p| p.name.clone()).unwrap_or_default();
         let phone = st.peers.get(&id).map(|p| p.phone);
+        let form = st.peers.get(&id).map(|p| p.form).unwrap_or(proto::FORM_UNKNOWN);
         let d = st.store.add(id);
         if d.name.is_empty() {
             d.name = name;
         }
         if let Some(phone) = phone {
             d.phone = phone;
+        }
+        if form != proto::FORM_UNKNOWN {
+            d.form = form;
         }
         d.tell = tell;
         if let Some(p) = st.peers.get_mut(&id) {
@@ -954,20 +990,32 @@ impl Shared {
         self.ensure(st, id);
     }
 
-    /// What `id` said it is in its hello or welcome (`proto::PLATFORM_*`),
+    /// What `id` said it is in its hello or welcome (`proto::PLATFORM_*` and optional `proto::FORM_*`),
     /// on every meet connection: kept with it and in the device list, so the
-    /// guest list for this computer's relay tells phones from computers.
-    fn said_platform(&self, st: &mut St, id: &EndpointId, platform: u8) {
-        let phone = platform == proto::PLATFORM_ANDROID;
+    /// guest list for this computer's relay tells desktops/laptops/phones/tablets apart.
+    fn said_platform(&self, st: &mut St, id: &EndpointId, platform: u8, raw_form: u8) {
+        let form = proto::normalize_form(platform, raw_form);
+        let phone = proto::is_mobile(platform, form);
         if let Some(p) = st.peers.get_mut(id) {
             p.phone = phone;
+            if form != proto::FORM_UNKNOWN {
+                p.form = form;
+            }
         }
         let dirty = match st.store.get_mut(id) {
-            Some(d) if d.phone != phone => {
-                d.phone = phone;
-                true
+            Some(d) => {
+                let mut changed = false;
+                if d.phone != phone {
+                    d.phone = phone;
+                    changed = true;
+                }
+                if form != proto::FORM_UNKNOWN && d.form != form {
+                    d.form = form;
+                    changed = true;
+                }
+                changed
             }
-            _ => false,
+            None => false,
         };
         if dirty {
             self.save(st);
@@ -1016,6 +1064,47 @@ impl Shared {
                     p.ask = Ask::In;
                     log!("{} ({name}) asks to remember each other", from.fmt_short());
                 }
+                let lobby_ui_visible = st.lobby_seen.is_some_and(|t| t.elapsed() < LOBBY_GONE);
+                if !cfg!(test)
+                    && should_prompt_remember_popup(lobby_ui_visible, st.asking.is_some(), desktop::user_desktop_shown())
+                {
+                    st.asking = Some(name.clone());
+                    let sh = Arc::clone(self);
+                    let req_name = name.clone();
+                    self.rt.spawn(async move {
+                        let mut asking = consent::ask(&req_name, Kind::Remember, ASK_WAIT);
+                        let answer = tokio::select! {
+                            a = &mut asking.rx => a.unwrap_or(Answer::Cancelled),
+                            _ = tokio::time::sleep(ASK_WAIT + Duration::from_secs(2)) => {
+                                asking.cancel();
+                                Answer::NoAnswer
+                            }
+                        };
+                        log!("headless remember answer for {req_name}: {answer:?}");
+                        {
+                            let mut st = sh.st.lock().unwrap();
+                            if st.asking.as_deref() == Some(req_name.as_str()) {
+                                st.asking = None;
+                            }
+                            let still_pending =
+                                st.store.get(&from).is_none() && st.peers.get(&from).is_some_and(|p| p.ask == Ask::In);
+                            if still_pending {
+                                match answer {
+                                    Answer::Allow => sh.befriend(&mut st, from, true),
+                                    Answer::Deny | Answer::NoAnswer => {
+                                        if let Some(p) = st.peers.get_mut(&from) {
+                                            p.ask = Ask::None;
+                                            p.say_no = true;
+                                        }
+                                        sh.ensure(&mut st, from);
+                                    }
+                                    Answer::Cancelled => {}
+                                }
+                            }
+                        }
+                        sh.changed();
+                    });
+                }
             }
             meet::EVENT_NO => {
                 if let Some(p) = st.peers.get_mut(&from) {
@@ -1034,6 +1123,29 @@ impl Shared {
                     self.notice(st, msg);
                 }
             }
+            meet::EVENT_FORGET => {
+                let mut had = st.store.get(&from).is_some();
+                if st.store.devices.iter().any(|d| d.id == from) {
+                    st.store.remove(&from);
+                    self.save(st);
+                }
+                if let Some(p) = st.peers.get_mut(&from) {
+                    had |= p.met.is_some();
+                    p.lan = None;
+                    p.met = None;
+                    p.ask = Ask::None;
+                    p.say_no = false;
+                    p.wake.notify_one();
+                }
+                if had {
+                    let msg = if crate::i18n::is_en() {
+                        format!("\"{name}\" removed this computer")
+                    } else {
+                        format!("「{name}」把这台电脑删除了")
+                    };
+                    self.notice(st, msg);
+                }
+            }
             _ => {}
         }
     }
@@ -1042,14 +1154,24 @@ impl Shared {
         let event = self.wish(st, id);
         let home = url_list(&self.home_list(st));
         let token = st.peers.get(id).and_then(|p| p.token);
-        (Msg::MeetHi { name: st.settings.shown_name(), home, token, event, platform: proto::PLATFORM_PC }, event)
+        (
+            Msg::MeetHi {
+                name: st.settings.shown_name(),
+                home,
+                token,
+                event,
+                platform: proto::PLATFORM_PC,
+                form: discovery::local_device_form(),
+            },
+            event,
+        )
     }
 
     /// Status of a connected device from its connection's selected path.
     fn path_status(&self, st: &mut St, id: &EndpointId) {
         let Some(p) = st.peers.get_mut(id) else { return };
         let Some(conn) = &p.conn else { return };
-        let (kind, _, rtt) = net::selected_path(conn);
+        let (kind, rtt) = net::selected_path_kind_rtt(conn);
         let stuck = kind == PathKind::Public
             && !net::has_direct_path(conn)
             && p.since.is_some_and(|t| t.elapsed() > UNREACHABLE_AFTER);
@@ -1059,21 +1181,45 @@ impl Shared {
         if direct.is_some() {
             p.reached_at = direct;
         }
-        // A listed device: remember where it was reached directly.
+        // A listed device: remember where it was reached directly (at most one
+        // latest entry per bucket: LAN IPv4, WAN IPv4, IPv6).
         if let Some(a) = direct
             && let Some(d) = st.store.get_mut(id)
-            && d.addrs.first() != Some(&a)
+            && net::remember_direct_addr(&mut d.addrs, a)
         {
-            d.addrs.retain(|x| *x != a);
-            d.addrs.insert(0, a);
-            d.addrs.truncate(4);
             self.save(st);
         }
     }
 
+    /// Drops stale cached direct addresses for `id` after an active QUIC
+    /// handshake abort (e.g. `CRYPTO_ERROR 120` from an unrelated QUIC service
+    /// on an expired IP) while preserving any fresh live LAN discovery address.
+    fn purge_cached_addrs(&self, st: &mut St, id: &EndpointId) -> bool {
+        let mut changed = false;
+        if let Some(d) = st.store.get_mut(id)
+            && !d.addrs.is_empty()
+        {
+            d.addrs.clear();
+            changed = true;
+        }
+        if let Some(p) = st.peers.get_mut(id) {
+            if p.reached_at.take().is_some() {
+                changed = true;
+            }
+            if !p.code_addrs.is_empty() {
+                p.code_addrs.clear();
+                changed = true;
+            }
+        }
+        if changed {
+            self.save(st);
+        }
+        changed
+    }
+
     /// `event`: where this computer stands in its list (see `heard`).
     #[allow(clippy::too_many_arguments)]
-    fn welcomed(self: &Arc<Self>, st: &mut St, id: &EndpointId, conn: &Connection, name: String, home: String, sent: u8, event: u8, platform: u8) {
+    fn welcomed(self: &Arc<Self>, st: &mut St, id: &EndpointId, conn: &Connection, name: String, home: String, sent: u8, event: u8, platform: u8, form: u8) {
         if sent == meet::EVENT_FORGET {
             // Re-added (e.g. a freshly pasted connection code) while this delete
             // was in flight: keep the new peer state intact.
@@ -1094,7 +1240,7 @@ impl Shared {
         }
         let name = clean(&name);
         let home = relay_urls(&home);
-        self.said_platform(st, id, platform);
+        self.said_platform(st, id, platform, form);
         if let Some(p) = st.peers.get_mut(id) {
             // Met: the code has done its work. Shown again after the other side
             // forgot this computer, it would only read as a void code.
@@ -1204,13 +1350,14 @@ impl Shared {
 
     /// The answer to a hello from `from` (see `meet`).
     #[allow(clippy::too_many_arguments)]
-    fn on_hi(self: &Arc<Self>, from: EndpointId, conn: &Connection, name: String, home: String, token: Option<[u8; 8]>, event: u8, platform: u8) -> Msg {
+    fn on_hi(self: &Arc<Self>, from: EndpointId, conn: &Connection, name: String, home: String, token: Option<[u8; 8]>, event: u8, platform: u8, form: u8) -> Msg {
         let mut st = self.st.lock().unwrap();
         let welcome = |st: &St, event: u8| Msg::MeetWelcome {
             name: st.settings.shown_name(),
             home: url_list(&self.home_list(st)),
             event,
             platform: proto::PLATFORM_PC,
+            form: discovery::local_device_form(),
         };
         let name = clean(&name);
         if event == meet::EVENT_FORGET && token.is_none() {
@@ -1304,7 +1451,7 @@ impl Shared {
                 p.home = h;
             }
         }
-        self.said_platform(&mut st, &from, platform);
+        self.said_platform(&mut st, &from, platform, form);
         self.heard(&mut st, from, event);
         // Waking a connected peer task here would make the two sides' hellos wake
         // each other forever; only an idle one (not connected) needs it.
@@ -1503,6 +1650,8 @@ impl Node {
         let lock = tokio::task::spawn_blocking(move || net::IdLock::acquire(&key, wait)).await??;
         let settings = Settings::load(&store::settings_path(&opts.key));
         crate::i18n::set_pref(settings.language);
+        crate::theme::set_pref(settings.theme);
+        crate::theme::set_axes(settings.theme_axes);
         let mut store = Store::load(&store::devices_path(&opts.key)).unwrap_or_else(|e| {
             log!("{e:#}; starting with an empty device list");
             Store::empty(&store::devices_path(&opts.key))
@@ -1591,6 +1740,11 @@ impl Node {
                 None,
             )
         });
+        let privacy = crate::privacy::PrivacyController::new(
+            opts.key.clone(),
+            opts.service,
+            vdisplay.clone(),
+        );
         let sh = Arc::new(Shared { opts, secret, me, ep: std::sync::RwLock::new(ep.clone()), st: Mutex::new(st), repaint: Mutex::default(), rt: tokio::runtime::Handle::current(),
             detoured: detoured.into(),
             meets: Mutex::default(),
@@ -1604,6 +1758,7 @@ impl Node {
             fallback: Default::default(),
             fallback_wake: Notify::new(),
             vdisplay,
+            privacy,
         });
         if let Some(vd) = &sh.vdisplay {
             let weak = Arc::downgrade(&sh);
@@ -1687,6 +1842,8 @@ impl Node {
         // After the sessions on them are gone, and before the service may
         // start: it would not know the controllers' displays (they would
         // never expire), and the persistent ones need pings until it does.
+        // Restore physical displays BEFORE tearing down virtual displays on handoff.
+        self.sh.privacy.shutdown(false);
         if let Some(vd) = &self.sh.vdisplay {
             vd.shutdown(true);
         }
@@ -1741,6 +1898,8 @@ impl Node {
         }
         let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(500));
         self.sh.close_endpoint(left).await;
+        // Always restore physical displays BEFORE closing SudoVDA virtual displays.
+        self.sh.privacy.shutdown(code == net::CLOSE_SHUTDOWN);
         if let Some(vd) = &self.sh.vdisplay {
             // In service mode, helper stops on user switch / logoff are followed
             // by a new helper within ~0.5s: keeping the persistent displays
@@ -1762,6 +1921,23 @@ impl Node {
             "snapshot" => Ok(self.snapshot(true, f.get(1).copied())),
             "peek" => Ok(self.snapshot(false, None)),
             "relay-probe" => {
+                let failed: Vec<Vec<RelayUrl>> = {
+                    let st = self.sh.st.lock().unwrap();
+                    st.settings
+                        .relays
+                        .iter()
+                        .filter(|g| st.relay_ok.get(&g[0].to_string()) == Some(&false))
+                        .cloned()
+                        .collect()
+                };
+                if !failed.is_empty() {
+                    let mut resync = self.sh.resync.lock().unwrap();
+                    for g in failed {
+                        resync.insert(g);
+                    }
+                    drop(resync);
+                    self.sh.guests_wake.notify_one();
+                }
                 self.sh.fallback_wake.notify_one();
                 Ok(String::new())
             }
@@ -1772,6 +1948,10 @@ impl Node {
             "paste" => self.paste(f.get(1).copied().unwrap_or("")),
             "rename" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.rename(i, f.get(2).copied().unwrap_or(""))),
             "remove" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.remove(i)),
+            "allow-device" => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i| {
+                self.allow_device(i, f.get(2).copied().unwrap_or(""), f.get(3).copied().unwrap_or(""))
+            }),
+            "revoke-device" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.revoke_device(i)),
             "auto" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.set_auto(i, f.get(2) == Some(&"1"))),
             "remember" => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i| self.remember(i)),
             "agree" => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i| self.agree(i)),
@@ -1780,6 +1960,7 @@ impl Node {
             "retry" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.retry(i)),
             "proof" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| ident::issue(&self.sh.secret, i)),
             "dial" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.dial(i)),
+            "clear-addrs" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.clear_addrs(i)),
             "set" => {
                 let key = f.get(1).copied().unwrap_or("");
                 let on = f.get(2) == Some(&"1");
@@ -1790,11 +1971,18 @@ impl Node {
                     "lock" => Ok(self.settings(|s| s.lock_control = on)),
                     "awake" => Ok(self.settings(|s| s.stay_awake = on)),
                     "host-only" => Ok(self.settings(|s| s.host_only = on)),
+                    "hide-trans-tip" => Ok(self.settings(|s| s.hide_trans_tip = on)),
                     _ => Err(anyhow!("unknown settings key {key}")),
                 }
             }
             "set-name" => Ok(self.settings(|s| s.name = clean(f.get(1).copied().unwrap_or("")))),
             "set-language" => Ok(self.settings(|s| s.language = crate::i18n::LangPref::parse(f.get(1).copied().unwrap_or("")))),
+            "set-theme" => Ok(self.settings(|s| s.theme = crate::theme::ThemePref::parse(f.get(1).copied().unwrap_or("")))),
+            "set-theme-axes" => Ok(self.settings(|s| {
+                if let Some(a) = crate::theme::ThemeAxes::parse(f.get(1).copied().unwrap_or("")) {
+                    s.theme_axes = a;
+                }
+            })),
             "set-public" => Ok(self.settings(|s| s.public_relays = f.get(1) == Some(&"1"))),
             "relay-claim" => self.claim_relay(f.get(1).copied().unwrap_or("")),
             "relay-use" => self.use_relay(f.get(1).copied().unwrap_or("")),
@@ -1805,6 +1993,12 @@ impl Node {
                     h.cut.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
                 host::close_sessions(net::CLOSE_DISCONNECTED);
+                let privacy = self.sh.privacy.clone();
+                if privacy.is_active() {
+                    let _ = std::thread::Builder::new()
+                        .name("privacy-disconnect".into())
+                        .spawn(move || privacy.on_host_disconnect());
+                }
                 Ok(String::new())
             }
             "dismiss" => {
@@ -1886,10 +2080,15 @@ impl Node {
             sh.lobby_check(&mut st);
         }
         let mut out = String::new();
-        out += &format!("me\t{}\t{}\n", sh.me, sh.opts.service as u8);
+        out += &format!(
+            "me\t{}\t{}\t{}\n",
+            sh.me,
+            sh.opts.service as u8,
+            crate::discovery::local_device_form()
+        );
         let s = &st.settings;
         out += &format!(
-            "settings\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "settings\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             s.shown_name(),
             s.name,
             s.public_relays as u8,
@@ -1899,6 +2098,9 @@ impl Node {
             s.stay_awake as u8,
             s.language.as_str(),
             s.host_only as u8,
+            s.theme.as_str(),
+            s.hide_trans_tip as u8,
+            s.theme_axes.as_str(),
         );
         // In the order of the list. home: the primary, answering; pdown: the
         // primary, not answering (the 4th field: the relay with the shortest
@@ -2143,6 +2345,64 @@ impl Node {
         String::new()
     }
 
+    /// Authorizes `id` to control this computer without confirmation ("My PC"),
+    /// optionally seeding relay URLs / direct addresses parsed from an `rc1…` code.
+    fn allow_device(&self, id: EndpointId, relays_csv: &str, addrs_csv: &str) -> Result<String> {
+        if id == self.sh.me {
+            return Err(anyhow!("cannot allow this device itself"));
+        }
+        let mut st = self.sh.st.lock().unwrap();
+        let d = st.store.add(id);
+        d.auto_accept = true;
+        d.tell = true;
+        for u in relay_urls(relays_csv) {
+            if !d.relays.contains(&u) {
+                d.relays.push(u);
+            }
+        }
+        for a in addrs_csv.split(',').filter_map(|s| s.trim().parse::<SocketAddr>().ok()) {
+            if !d.addrs.contains(&a) {
+                d.addrs.push(a);
+            }
+        }
+        if let Some(p) = st.peers.get_mut(&id) {
+            p.ask = Ask::None;
+            p.say_no = false;
+        }
+        self.sh.save(&mut st);
+        log!("CLI allow: authorized {} as auto-accept (My PC)", id.fmt_short());
+        self.sh.ensure(&mut st, id);
+        Ok(id.fmt_short().to_string())
+    }
+
+    /// Revokes `id` from the device list, disconnecting any active session from it.
+    fn revoke_device(&self, id: EndpointId) -> String {
+        let active_match = {
+            let st = self.sh.st.lock().unwrap();
+            if let Some(h) = st.hosting.as_ref().filter(|h| h.id == id) {
+                h.cut.store(true, std::sync::atomic::Ordering::SeqCst);
+                true
+            } else {
+                false
+            }
+        };
+        if active_match {
+            host::close_sessions(net::CLOSE_DISCONNECTED);
+            let privacy = self.sh.privacy.clone();
+            if privacy.is_active() {
+                let _ = std::thread::Builder::new()
+                    .name("privacy-revoke".into())
+                    .spawn(move || privacy.on_host_disconnect());
+            }
+        }
+        let removed = self.sh.drop_guest(id, "revoked");
+        if removed {
+            id.fmt_short().to_string()
+        } else {
+            format!("{} (not listed)", id.fmt_short())
+        }
+    }
+
     /// A relay code (`rcr1…`) pasted in the settings: this computer becomes
     /// an owner of that relay and uses it from now on. Waits for the relay.
     fn claim_relay(&self, text: &str) -> Result<String> {
@@ -2301,21 +2561,45 @@ impl Node {
         String::new()
     }
 
+    /// Clears stale cached direct addresses for `id` (both on disk and in the
+    /// running endpoint's remote state) when a viewer/terminal detects an active
+    /// QUIC handshake abort from a poisoned IP.
+    fn clear_addrs(&self, id: EndpointId) -> String {
+        let purged = {
+            let mut st = self.sh.st.lock().unwrap();
+            self.sh.purge_cached_addrs(&mut st, &id)
+        };
+        let ep = self.sh.ep();
+        self.sh.rt.spawn(async move {
+            ep.clear_ip_addrs(id).await;
+        });
+        if purged {
+            log!("{}: purged stale cached direct addresses on session request", id.fmt_short());
+        }
+        String::new()
+    }
+
     /// How a session window reaches `id`: addresses, relays to try, this
     /// computer's own relay, whether public relays are on.
     fn dial(&self, id: EndpointId) -> String {
         let st = self.sh.st.lock().unwrap();
-        let (addrs, relays) = self.sh.dial_plan(&st, &id, 0);
-        let mut addrs = addrs;
-        if let Some(a) = st.peers.get(&id).and_then(|p| p.conn.as_ref()).and_then(net::direct_addr)
-            && !addrs.contains(&a)
-        {
-            addrs.insert(0, a);
+        let (mut addrs, mut relays) = self.sh.dial_plan(&st, &id, 0);
+        // When the lobby already holds a verified live direct path, prefer it
+        // (plus any distinct live LAN address) rather than appending historical
+        // cached addresses that may have expired.
+        if let Some(live) = st.peers.get(&id).and_then(|p| p.conn.as_ref()).and_then(net::direct_addr) {
+            let lan = st.peers.get(&id).and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a));
+            addrs.clear();
+            addrs.push(live);
+            if let Some(lan) = lan
+                && lan != live
+            {
+                addrs.push(lan);
+            }
         }
         let list = |v: Vec<String>| v.join(",");
         // Video never goes through a public relay: when the other side is at
         // a self-hosted relay, a session has no use for them.
-        let mut relays = relays;
         let home = st.peers.get(&id).map(|p| p.home.clone()).filter(|h| !h.is_empty());
         let home = home.or_else(|| st.store.get(&id).map(|d| d.relays.clone())).unwrap_or_default();
         if home.iter().any(|r| net::public_index(r).is_none()) {
@@ -2340,6 +2624,8 @@ impl Node {
         f(&mut st.settings);
         crate::power::STAY_AWAKE.store(st.settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
         crate::i18n::set_pref(st.settings.language);
+        crate::theme::set_pref(st.settings.theme);
+        crate::theme::set_axes(st.settings.theme_axes);
         if self.sh.opts.service
             && before_boot != st.settings.boot_online
             && let Err(e) = crate::install::set_auto_start(st.settings.boot_online)
@@ -2453,7 +2739,12 @@ fn row(st: &St, id: &EndpointId, listed: bool, auto: bool, name: &str) -> String
         Ask::None => "-",
     };
     let phone = (st.store.get(id).is_some_and(|d| d.phone) || p.is_some_and(|p| p.phone)) as u8;
-    format!("dev\t{id}\t{}\t{}\t{met}\t{status}\t{rtt:.1}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\n", listed as u8, auto as u8)
+    let form = p
+        .map(|p| p.form)
+        .filter(|&f| f != proto::FORM_UNKNOWN)
+        .or_else(|| st.store.get(id).map(|d| d.form))
+        .unwrap_or(proto::FORM_UNKNOWN);
+    format!("dev\t{id}\t{}\t{}\t{met}\t{status}\t{rtt:.1}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\n", listed as u8, auto as u8)
 }
 
 /// Keeps a meet connection to `id` while it should have a card (see the module comment).
@@ -2465,7 +2756,7 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
     // Failed tries in a row (`redial_wait`); any wake-up starts over.
     let mut round = 0u32;
     loop {
-        let (addrs, relays, invite, redial) = {
+        let (addrs, relays, lan_fallback, invite, redial) = {
             let mut st = sh.st.lock().unwrap();
             if !sh.wanted(&st, &id) {
                 if let Some(p) = st.peers.get_mut(&id) {
@@ -2483,9 +2774,19 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
                 return;
             }
             let (addrs, relays) = sh.dial_plan(&st, &id, round);
+            let lan_fallback = if relays.is_empty() {
+                st.peers
+                    .get(&id)
+                    .and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a))
+                    .into_iter()
+                    .collect()
+            } else {
+                Vec::new()
+            };
             (
                 addrs,
                 relays,
+                lan_fallback,
                 st.peers.get(&id).and_then(|p| Some((p.invite.clone()?, p.token?))),
                 st.peers.get(&id).map_or(0, |p| p.redial),
             )
@@ -2494,21 +2795,21 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
             sh.bring_code(id, &relay, token, round).await;
         }
         round += 1;
-        let target = net::dial_addr(id, &addrs, &relays);
+        rc_relay::tls::learn_all(&relays);
         #[cfg(test)]
         let blocked = live::NO_DIAL.lock().unwrap().contains(&sh.me);
         #[cfg(not(test))]
         let blocked = false;
-        let mut dial = std::pin::pin!(tokio::time::timeout(CONNECT_WAIT, async {
+        let mut dial = std::pin::pin!(async {
             if blocked {
-                std::future::pending().await
+                tokio::time::sleep(CONNECT_WAIT).await;
+                net::DialOutcome { result: net::DialResult::TimedOut, poisoned_addrs: false }
             } else {
                 let ep = sh.ep();
-                net::wait_relay_if_needed(&ep, !addrs.is_empty(), !relays.is_empty()).await;
-                ep.connect(target, meet::ALPN).await
+                net::connect_with_fallback(&ep, id, &addrs, &relays, &lan_fallback, meet::ALPN, CONNECT_WAIT, || None).await
             }
-        }));
-        let r = loop {
+        });
+        let outcome = loop {
             tokio::select! {
                 res = &mut dial => break Some(res),
                 _ = wake.notified() => {
@@ -2520,15 +2821,24 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
                 }
             }
         };
-        let Some(r) = r else {
+        let Some(outcome) = outcome else {
             round = 0;
             continue;
         };
-        let conn = match r {
-            Ok(Ok(c)) => c,
+        if outcome.poisoned_addrs {
+            let mut st = sh.st.lock().unwrap();
+            if sh.purge_cached_addrs(&mut st, &id) {
+                log!(
+                    "{}: purged stale cached direct addresses after handshake abort (falling back without cached IPs)",
+                    id.fmt_short()
+                );
+            }
+        }
+        let conn = match outcome.result {
+            net::DialResult::Connected(c) => c,
             other => {
                 let why = match other {
-                    Ok(Err(e)) => format!("{e:#}"),
+                    net::DialResult::Failed(e) => format!("{e:#}"),
                     _ => format!("no answer within {} s", CONNECT_WAIT.as_secs()),
                 };
                 if sh.is_stopped() {
@@ -2657,11 +2967,11 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
             answered = Some(Instant::now());
         }
         match reply {
-            Ok(Msg::MeetWelcome { name, home, event, platform, .. }) => {
+            Ok(Msg::MeetWelcome { name, home, event, platform, form }) => {
                 let (first, done) = {
                     let mut st = sh.st.lock().unwrap();
                     let first = sent != meet::EVENT_FORGET && st.peers.get(&id).is_none_or(|p| p.conn.is_none());
-                    sh.welcomed(&mut st, &id, conn, name.clone(), home, sent, event, platform);
+                    sh.welcomed(&mut st, &id, conn, name.clone(), home, sent, event, platform, form);
                     (first, sent == meet::EVENT_FORGET || !sh.wanted(&st, &id))
                 };
                 if first {
@@ -2719,7 +3029,7 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
             };
             tokio::select! {
                 _ = tokio::time::sleep(interval) => {
-                    let (_, _, rtt) = net::selected_path(conn);
+                    let (kind, rtt) = net::selected_path_kind_rtt(conn);
                     if rtt > 280.0 && last_settle.elapsed() >= Duration::from_secs(15) {
                         last_settle = Instant::now();
                         spawn_rtt_settle(conn.clone());
@@ -2729,6 +3039,26 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
                         return false;
                     }
                     sh.path_status(&mut st, &id);
+                    let peer_has_self_hosted = st
+                        .peers
+                        .get(&id)
+                        .is_some_and(|p| their_relay(p, st.store.get(&id)).is_some());
+                    let upgrade_relay = st.peers.get_mut(&id).is_some_and(|p| {
+                        let elapsed = p.since.map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
+                        let cooldown_ok = p.last_relay_upgrade.is_none_or(|t| t.elapsed() >= RELAY_UPGRADE_COOLDOWN);
+                        if should_upgrade_public_relay(kind, net::has_direct_path(conn), elapsed, peer_has_self_hosted, cooldown_ok) {
+                            p.last_relay_upgrade = Some(Instant::now());
+                            p.redial = p.redial.wrapping_add(1);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if upgrade_relay {
+                        drop(st);
+                        log!("{} stuck on public relay while self-hosted relay exists: redialing", id.fmt_short());
+                        return false;
+                    }
                     let every = if is_lan_temp(&st, &id) { LAN_HELLO_AGAIN } else { HELLO_AGAIN };
                     drop(st);
                     sh.changed();
@@ -2750,16 +3080,30 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
 async fn accept_loop(sh: Arc<Shared>, ep: Endpoint) {
     while let Some(incoming) = ep.accept().await {
         let sh = sh.clone();
+        let ep = ep.clone();
         tokio::spawn(async move {
             let from = sh.incoming_from(&incoming.remote_addr());
-            let conn = match incoming.await {
+            let floor = crate::cc::Floor::new();
+            let server_cfg = ep
+                .create_server_config_builder(vec![
+                    proto::ALPN.to_vec(),
+                    meet::ALPN.to_vec(),
+                    term::ALPN.to_vec(),
+                ])
+                .set_transport_config(net::meet_transport_config_with_floor(floor.clone()))
+                .build();
+            let accepting = match incoming.accept_with(Arc::new(server_cfg)) {
+                Ok(a) => a,
+                Err(e) => return log!("incoming connection from {from} failed: {e:#}"),
+            };
+            let conn = match accepting.await {
                 Ok(c) => c,
                 Err(e) => return log!("incoming connection from {from} failed: {e:#}"),
             };
             if conn.alpn() == meet::ALPN {
                 serve_meet(sh, conn).await;
             } else if conn.alpn() == proto::ALPN {
-                serve_desktop(sh, conn).await;
+                serve_desktop(sh, conn, floor).await;
             } else if conn.alpn() == term::ALPN {
                 serve_term(sh, conn).await;
             } else {
@@ -2781,7 +3125,7 @@ fn departed(conn: &Connection) -> bool {
 /// elevated, so `noq`'s RFC 6298 smoothed RTT decays within ~1.5 s instead of ~25 s.
 fn spawn_rtt_settle(conn: Connection) {
     tokio::spawn(async move {
-        let (_, _, start_rtt) = net::selected_path(&conn);
+        let (_, start_rtt) = net::selected_path_kind_rtt(&conn);
         for step in 0..16u8 {
             if conn.close_reason().is_some() {
                 break;
@@ -2792,7 +3136,7 @@ fn spawn_rtt_settle(conn: Connection) {
             tokio::time::sleep(Duration::from_millis(2)).await;
             let _ = conn.send_datagram(bytes::Bytes::from_static(&[0]));
             tokio::time::sleep(Duration::from_millis(120)).await;
-            let (_, _, rtt) = net::selected_path(&conn);
+            let (_, rtt) = net::selected_path_kind_rtt(&conn);
             if step >= 4 && rtt > 0.0 && rtt <= 240.0 {
                 break;
             }
@@ -2813,7 +3157,7 @@ async fn serve_meet(sh: Arc<Shared>, conn: Connection) {
     let mut watching = false;
     loop {
         match meet::next_hi(&conn).await {
-            Ok(Some((Msg::MeetHi { name, home, token, event, platform, .. }, send))) => {
+            Ok(Some((Msg::MeetHi { name, home, token, event, platform, form }, send))) => {
                 let forget = event == meet::EVENT_FORGET && token.is_none();
                 // A device met only on the LAN is let in for its LAN path;
                 // when its handshake finished over a relay, that path opens
@@ -2825,10 +3169,30 @@ async fn serve_meet(sh: Arc<Shared>, conn: Connection) {
                 if wait_lan && net::wait_lan_addr(&conn, Duration::from_millis(1500)).await.is_none() {
                     log!("{} ({name}) is not on this LAN yet: {}", from.fmt_short(), net::describe_paths(&conn));
                 }
-                let reply = sh.on_hi(from, &conn, name, home, token, event, platform);
+                let reply = sh.on_hi(from, &conn, name, home, token, event, platform, form);
                 let welcomed = matches!(reply, Msg::MeetWelcome { .. });
+                let refused_forgotten = matches!(reply, Msg::MeetRefuse { reason } if reason == meet::REFUSE_FORGOTTEN);
                 if let Err(e) = meet::answer(send, &reply).await {
                     log!("answer to {}: {e:#}", from.fmt_short());
+                    break;
+                }
+                if refused_forgotten {
+                    let mut st = sh.st.lock().unwrap();
+                    if st.store.is_forgotten(&from) {
+                        log!("{} told via refusal that it was deleted here", from.fmt_short());
+                        st.store.remove(&from);
+                        sh.save(&mut st);
+                    }
+                    if let Some(p) = st.peers.get_mut(&from) {
+                        p.lan = None;
+                        p.met = None;
+                        p.conn = None;
+                        p.since = None;
+                        p.status = Status::Offline;
+                        p.wake.notify_one();
+                    }
+                    drop(st);
+                    sh.changed();
                     break;
                 }
                 if forget {
@@ -2915,12 +3279,26 @@ async fn watch_incoming(sh: Arc<Shared>, conn: Connection) {
                     }
                 }
                 if mine(p) {
-                    let (_, _, rtt) = net::selected_path(&conn);
+                    let (kind, rtt) = net::selected_path_kind_rtt(&conn);
                     if rtt > 280.0 && last_settle.elapsed() >= Duration::from_secs(15) {
                         last_settle = Instant::now();
                         spawn_rtt_settle(conn.clone());
                     }
                     sh.path_status(&mut st, &from);
+                    let peer_has_self_hosted = st
+                        .peers
+                        .get(&from)
+                        .is_some_and(|p| their_relay(p, st.store.get(&from)).is_some());
+                    if let Some(p) = st.peers.get_mut(&from) {
+                        let elapsed = p.since.map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
+                        let cooldown_ok = p.last_relay_upgrade.is_none_or(|t| t.elapsed() >= RELAY_UPGRADE_COOLDOWN);
+                        if should_upgrade_public_relay(kind, net::has_direct_path(&conn), elapsed, peer_has_self_hosted, cooldown_ok) {
+                            p.last_relay_upgrade = Some(Instant::now());
+                            p.redial = p.redial.wrapping_add(1);
+                            p.wake.notify_one();
+                            log!("{} incoming on public relay while self-hosted relay exists: dialing over its relay", from.fmt_short());
+                        }
+                    }
                     drop(st);
                     sh.changed();
                 }
@@ -2960,7 +3338,7 @@ async fn watch_incoming(sh: Arc<Shared>, conn: Connection) {
 }
 
 /// A desktop session request: who it is (its proof), whether it may, then the session.
-async fn serve_desktop(sh: Arc<Shared>, conn: Connection) {
+async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crate::cc::Floor) {
     let remote = conn.remote_id();
     let streams = tokio::time::timeout(Duration::from_secs(5), conn.accept_bi()).await;
     let Ok(Ok((mut send, mut recv))) = streams else {
@@ -2981,8 +3359,8 @@ async fn serve_desktop(sh: Arc<Shared>, conn: Connection) {
             return;
         }
     };
-    let name = match admit(&sh, device, &conn, &mut send, &Msg::Waiting.encode()).await {
-        Ok(n) => n,
+    let Admitted { name, auto_accept } = match admit(&sh, device, &conn, &mut send, &Msg::Waiting.encode()).await {
+        Ok(a) => a,
         Err(code) => {
             log!("refused a session from {} (close code {code})", device.fmt_short());
             conn.close(code.into(), b"refused");
@@ -3001,6 +3379,9 @@ async fn serve_desktop(sh: Arc<Shared>, conn: Connection) {
         device.to_string(),
         name.clone(),
         sh.vdisplay.clone(),
+        sh.privacy.clone(),
+        auto_accept,
+        floor,
     )
     .await;
     match r {
@@ -3046,8 +3427,8 @@ async fn serve_term(sh: Arc<Shared>, conn: Connection) {
             return conn.close(net::CLOSE_NOT_MET.into(), b"bad proof");
         }
     };
-    let name = match admit(&sh, device, &conn, &mut send, &term::frame(term::WAITING, &[])).await {
-        Ok(n) => n,
+    let Admitted { name, .. } = match admit(&sh, device, &conn, &mut send, &term::frame(term::WAITING, &[])).await {
+        Ok(a) => a,
         Err(code) => {
             log!("refused a terminal request from {} (close code {code})", device.fmt_short());
             return conn.close(code.into(), b"refused");
@@ -3068,11 +3449,17 @@ async fn serve_term(sh: Arc<Shared>, conn: Connection) {
     sh.changed();
 }
 
+struct Admitted {
+    name: String,
+    /// True only when the peer is saved as an auto-accept ("my computer") device.
+    auto_accept: bool,
+}
+
 /// Whether `device` may control this computer now (`target-plan` 2, 6):
 /// "my computer" goes in; otherwise the user is asked (one popup at a time,
 /// not on the lock screen). On success the
 /// session is marked as hosted and its bar shows. Errors are close codes.
-async fn admit(sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &mut iroh::endpoint::SendStream, waiting: &[u8]) -> Result<String, u32> {
+async fn admit(sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &mut iroh::endpoint::SendStream, waiting: &[u8]) -> Result<Admitted, u32> {
     let (kind, name) = {
         let mut st = sh.st.lock().unwrap();
         if device == sh.me {
@@ -3097,12 +3484,12 @@ async fn admit(sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &m
                 );
                 st.hosting = None;
                 start_hosting(sh, &mut st, device, &name);
-                return Ok(name);
+                return Ok(Admitted { name, auto_accept });
             }
             // Already let in: one more window, shell or command.
             Some(_) => {
                 start_hosting(sh, &mut st, device, &name);
-                return Ok(name);
+                return Ok(Admitted { name, auto_accept });
             }
             None => {}
         }
@@ -3111,14 +3498,14 @@ async fn admit(sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &m
             let shown = if hname.is_empty() { name } else { hname };
             start_hosting(sh, &mut st, device, &shown);
             log!("resumed hosting {shown} ({}) after service handoff", device.fmt_short());
-            return Ok(shown);
+            return Ok(Admitted { name: shown, auto_accept });
         }
         if !st.settings.lock_control && !desktop::user_desktop_shown() {
             return Err(net::CLOSE_LOCKED);
         }
         if auto_accept {
             start_hosting(sh, &mut st, device, &name);
-            return Ok(name);
+            return Ok(Admitted { name, auto_accept: true });
         }
         if !desktop::user_desktop_shown() {
             return Err(net::CLOSE_LOCKED);
@@ -3176,8 +3563,15 @@ async fn admit(sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &m
     if st.hosting.as_ref().is_some_and(|h| h.id != device) {
         return Err(net::CLOSE_BUSY);
     }
+    let auto_accept = st.store.get(&device).is_some_and(|d| d.auto_accept);
     start_hosting(sh, &mut st, device, &name);
-    Ok(name)
+    Ok(Admitted { name, auto_accept })
+}
+
+/// Whether an incoming `remember` request (`meet::EVENT_ASK`) should pop up a
+/// native desktop consent dialog instead of waiting silently for a closed lobby.
+fn should_prompt_remember_popup(lobby_ui_visible: bool, asking_busy: bool, user_desktop: bool) -> bool {
+    !lobby_ui_visible && !asking_busy && user_desktop
 }
 
 /// An idle hosting slot (`uses == 0`, only keeping `LINGER` alive after an
@@ -3187,7 +3581,7 @@ fn can_yield_idle_hosting(host_id: EndpointId, uses: u32, incoming: EndpointId, 
     host_id != incoming && uses == 0 && auto_accept
 }
 
-fn start_hosting(_sh: &Arc<Shared>, st: &mut St, id: EndpointId, name: &str) {
+fn start_hosting(sh: &Arc<Shared>, st: &mut St, id: EndpointId, name: &str) {
     if let Some(h) = st.hosting.as_mut().filter(|h| h.id == id) {
         h.uses += 1;
         h.idle_since = None;
@@ -3197,9 +3591,16 @@ fn start_hosting(_sh: &Arc<Shared>, st: &mut St, id: EndpointId, name: &str) {
     let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let bar = {
         let cut = cut.clone();
+        let privacy = sh.privacy.clone();
         ctlbar::show(name, move || {
             cut.store(true, std::sync::atomic::Ordering::SeqCst);
             host::close_sessions(net::CLOSE_DISCONNECTED);
+            if privacy.is_active() {
+                let p = privacy.clone();
+                let _ = std::thread::Builder::new()
+                    .name("privacy-ctlbar-disconnect".into())
+                    .spawn(move || p.on_host_disconnect());
+            }
         })
     };
     st.hosting = Some(Hosting { id, name: name.to_string(), _bar: bar, uses: 1, idle_since: None, cut });
@@ -3251,6 +3652,7 @@ async fn discovery_loop(sh: Arc<Shared>) {
                 Vec::new()
             }
         };
+        let mut try_direct = Vec::new();
         {
             let mut st = sh.st.lock().unwrap();
             for f in found {
@@ -3259,19 +3661,34 @@ async fn discovery_loop(sh: Arc<Shared>) {
                 }
                 let forgotten = st.store.is_forgotten(&f.id);
                 let p = st.peers.entry(f.id).or_insert_with(Peer::new);
+                let addr_changed = p.lan.is_none_or(|(a, _)| a != f.addr);
                 let was_seen = p.on_lan();
                 p.lan = Some((f.addr, Instant::now()));
+                if f.form != proto::FORM_UNKNOWN {
+                    p.form = f.form;
+                }
                 if p.name.is_empty() {
                     p.name = clean(&f.name);
                 }
                 if p.met.is_none() && !forgotten {
                     p.met = Some(Met::Lan);
                 }
-                // Just appeared: try it now rather than at the next round.
-                let kick = (!was_seen && !matches!(p.status, Status::Online { .. })) || !p.running;
+                if let Some(conn) = p.conn.as_ref().filter(|c| c.close_reason().is_none())
+                    && (!was_seen || addr_changed || !net::has_direct_path(conn))
+                {
+                    try_direct.push((f.id, f.addr));
+                }
+                // Just appeared or moved to a new port: try it now rather than at the next round.
+                let kick = ((!was_seen || addr_changed) && !matches!(p.status, Status::Online { .. })) || !p.running;
                 if kick {
                     sh.ensure(&mut st, f.id);
                 }
+            }
+        }
+        if !try_direct.is_empty() {
+            let ep = sh.ep();
+            for (id, addr) in try_direct {
+                ep.try_direct_addr(id, addr);
             }
         }
         sh.changed();
@@ -3387,8 +3804,8 @@ impl<T: Clone + PartialEq> Track<T> {
     /// Whether `list` should go out now (`refresh` also re-syncs periodically
     /// when unchanged so relay-side kicks reach this computer).
     fn due(&self, list: &T, refresh: Option<Duration>) -> bool {
-        if self.retry_at.is_some_and(|at| Instant::now() < at) {
-            return false;
+        if let Some(at) = self.retry_at {
+            return Instant::now() >= at;
         }
         self.sent.as_ref() != Some(list)
             || refresh.is_some_and(|every| self.synced_at.is_none_or(|at| at.elapsed() >= every))
@@ -3570,8 +3987,10 @@ async fn watch_relay(sh: Arc<Shared>, relay: Vec<RelayUrl>) {
 /// them as always. They leave again once an own relay answers.
 async fn fallback_loop(sh: Arc<Shared>) {
     use std::sync::atomic::Ordering::SeqCst;
+    const FAIL_RESYNC_COOLDOWN: Duration = Duration::from_secs(15);
     let mut down_since: Option<Instant> = None;
     let mut pending_switch: BTreeMap<String, RelayUrl> = BTreeMap::new();
+    let mut last_fail_resync: BTreeMap<String, Instant> = BTreeMap::new();
     loop {
         if sh.is_stopped() {
             return;
@@ -3638,6 +4057,7 @@ async fn fallback_loop(sh: Arc<Shared>) {
         }
         pending_switch.retain(|k, _| seen.contains_key(k));
         let any_up = seen.values().any(Option::is_some);
+        let mut resync_relays: Vec<Vec<RelayUrl>> = Vec::new();
         let relay_swap = {
             let mut st = sh.st.lock().unwrap();
             let was: Vec<bool> = st.relay_up.values().map(Option::is_some).collect();
@@ -3648,6 +4068,27 @@ async fn fallback_loop(sh: Arc<Shared>) {
                 let up = seen.get(p).is_some_and(Option::is_some);
                 log!("the primary relay {p} {}", if up { "answers again" } else { "does not answer: connections take the best other relay" });
             }
+            let now = Instant::now();
+            for g in &st.settings.relays {
+                let key = g[0].to_string();
+                let now_up = seen.get(&key).is_some_and(Option::is_some);
+                let was_up = st.relay_up.get(&key).is_some_and(Option::is_some);
+                let guest_failed = st.relay_ok.get(&key) == Some(&false);
+                if !guest_failed {
+                    last_fail_resync.remove(&key);
+                }
+                if now_up && !was_up {
+                    last_fail_resync.remove(&key);
+                    resync_relays.push(g.clone());
+                } else if now_up
+                    && guest_failed
+                    && last_fail_resync.get(&key).is_none_or(|t| now.saturating_duration_since(*t) >= FAIL_RESYNC_COOLDOWN)
+                {
+                    last_fail_resync.insert(key, now);
+                    resync_relays.push(g.clone());
+                }
+            }
+            last_fail_resync.retain(|k, _| seen.contains_key(k));
             st.relay_up = seen;
             let swap = if !switches.is_empty() {
                 let before = relays_of(&st.settings, &st.relay_active);
@@ -3674,6 +4115,14 @@ async fn fallback_loop(sh: Arc<Shared>) {
             }
             swap
         };
+        if !resync_relays.is_empty() {
+            let mut resync = sh.resync.lock().unwrap();
+            for g in resync_relays {
+                resync.insert(g);
+            }
+            drop(resync);
+            sh.guests_wake.notify_one();
+        }
         if let Some((before, after)) = relay_swap {
             apply_relays(&sh.ep(), &before, &after).await;
             wake_all(&sh);
@@ -3876,7 +4325,7 @@ fn serve_endpoint(sh: &Arc<Shared>, ep: &Endpoint) {
             ep.clone(),
             Arc::new(move |asker| {
                 let st = s2.st.lock().unwrap();
-                let listed = asker.is_some_and(|a| st.store.get(&a).is_some());
+                let listed = asker.is_some_and(|a| st.store.get(&a).is_some() || st.store.is_forgotten(&a));
                 let allowed = listed || st.settings.lan_visible;
                 allowed.then(|| st.settings.shown_name())
             }),
@@ -4016,7 +4465,11 @@ pub fn call(req: &str) -> Result<String> {
 /// One request to the node whose settings are this user's: the service's,
 /// else the one in this Windows session, never another session's.
 pub fn call_here(req: &str) -> Result<String> {
-    let wait = Duration::from_secs(2);
+    call_here_with_wait(req, Duration::from_secs(2))
+}
+
+/// Like [`call_here`], with a custom pipe connect/reply timeout.
+pub fn call_here_with_wait(req: &str, wait: Duration) -> Result<String> {
     if let Some(p) = test_pipe() {
         return crate::pipe::call(&p, req, wait);
     }
@@ -4243,7 +4696,7 @@ mod live {
             let r = rt.block_on(async move { tokio::time::timeout(CONNECT_WAIT, ep.connect(target, meet::ALPN)).await });
             let ok = matches!(r, Ok(Ok(_)));
             println!("relay-only dial: {}", match r {
-                Ok(Ok(c)) => format!("connected via {:?}", net::selected_path(&c).0),
+                Ok(Ok(c)) => format!("connected via {:?}", net::selected_path_kind_rtt(&c).0),
                 Ok(Err(e)) => format!("{e:#}"),
                 Err(_) => "timed out".into(),
             });
@@ -4798,29 +5251,32 @@ mod handoff_tests {
             }
             // Listed devices learn it from every hello or welcome; an older
             // app (no platform) is a computer.
-            node.sh.said_platform(&mut st, &phone, proto::PLATFORM_ANDROID);
-            node.sh.said_platform(&mut st, &pc, proto::PLATFORM_PC);
+            node.sh.said_platform(&mut st, &phone, proto::PLATFORM_ANDROID, proto::FORM_TABLET);
+            node.sh.said_platform(&mut st, &pc, proto::PLATFORM_PC, proto::FORM_LAPTOP);
             assert!(st.peers[&phone].phone && st.store.get(&phone).unwrap().phone);
-            assert!(!st.store.get(&pc).unwrap().phone);
+            assert_eq!(st.store.get(&phone).unwrap().form, proto::FORM_TABLET);
+            assert!(!st.store.get(&pc).unwrap().phone && st.store.get(&pc).unwrap().form == proto::FORM_LAPTOP);
             let g = node.sh.guests(&st);
             let of = |id| g.iter().find(|g| g.id == id).unwrap();
-            assert!(of(phone).phone && of(phone).kind == GuestKind::Mine);
-            assert!(!of(pc).phone && of(pc).kind == GuestKind::Mine);
+            assert!(of(phone).phone && of(phone).form == proto::FORM_TABLET && of(phone).kind == GuestKind::Mine);
+            assert!(!of(pc).phone && of(pc).form == proto::FORM_LAPTOP && of(pc).kind == GuestKind::Mine);
             // Saved: back after a restart.
             let saved = Store::load(&store::devices_path(&dir.join("device.key"))).unwrap();
-            assert!(saved.get(&phone).unwrap().phone && !saved.get(&pc).unwrap().phone);
+            assert!(saved.get(&phone).unwrap().phone && saved.get(&phone).unwrap().form == proto::FORM_TABLET);
+            assert!(!saved.get(&pc).unwrap().phone && saved.get(&pc).unwrap().form == proto::FORM_LAPTOP);
             // A phone heard before it is listed keeps the mark when listed
             // (`running`: no dialing task for this made-up device).
             let mut p = Peer::new();
             p.running = true;
             st.peers.insert(new_phone, p);
-            node.sh.said_platform(&mut st, &new_phone, proto::PLATFORM_ANDROID);
+            node.sh.said_platform(&mut st, &new_phone, proto::PLATFORM_ANDROID, proto::FORM_PHONE);
             assert!(st.store.get(&new_phone).is_none());
         }
         {
             let mut st = node.sh.st.lock().unwrap();
             node.sh.befriend(&mut st, new_phone, false);
             assert!(st.store.get(&new_phone).unwrap().phone);
+            assert_eq!(st.store.get(&new_phone).unwrap().form, proto::FORM_PHONE);
         }
         rt.block_on(node.goodbye(0));
         let _ = std::fs::remove_dir_all(&dir);
@@ -4961,5 +5417,295 @@ mod handoff_tests {
         assert!(can_yield_idle_hosting(a, 0, b, true));
         // Same device uses the normal re-entry arm rather than yielding.
         assert!(!can_yield_idle_hosting(a, 0, a, true));
+    }
+
+    /// Regression test: once A tells B it was deleted via `REFUSE_FORGOTTEN`
+    /// (e.g. A deleted B offline and B later dials A), A clears its `forgotten`
+    /// tombstone so B is no longer permanently blacklisted on the LAN.
+    #[test]
+    fn refuse_forgotten_clears_tombstone_for_lan_rediscovery() {
+        let dir = temp_dir("refuse_forgotten_clears");
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        for d in [&a, &b] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("settings.txt"), "public_relays=0\nlan_visible=1\n").unwrap();
+        }
+        let opts = |d: &std::path::Path| {
+            let mut o = host::HostArgs::defaults().node_options(false);
+            o.key = d.join("device.key");
+            o.lan = false;
+            o
+        };
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let na = rt.block_on(Node::start(opts(&a))).unwrap();
+        let nb = rt.block_on(Node::start(opts(&b))).unwrap();
+        let (ida, idb) = (na.sh.me, nb.sh.me);
+        let ask = |n: &Node, req: &str| {
+            let r = n.request(req);
+            r.strip_prefix("ok\t").unwrap_or_else(|| panic!("{req}: {r}")).to_string()
+        };
+        let wait = |what: &str, ok: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !ok() {
+                assert!(t.elapsed() < Duration::from_secs(20), "{what}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        };
+
+        // A remembers B, then deletes B while A cannot dial out (NO_DIAL).
+        live::NO_DIAL.lock().unwrap().insert(ida);
+        {
+            let mut st = na.sh.st.lock().unwrap();
+            st.store.add(idb).name = "B".into();
+            st.store.forget(&idb);
+            assert!(st.store.is_forgotten(&idb));
+        }
+
+        // B still thinks A is remembered and dials A directly on A's bound IPv4 socket.
+        let a_sock = na.sh.ep().bound_sockets().into_iter().find(|s| s.is_ipv4()).unwrap();
+        let a_local = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), a_sock.port());
+        {
+            let _g = rt.enter();
+            let mut st = nb.sh.st.lock().unwrap();
+            st.store.add(ida).addrs = vec![a_local];
+            nb.sh.ensure(&mut st, ida);
+        }
+
+        // B receives REFUSE_FORGOTTEN -> drops A; A clears its `forgotten` tombstone right after answering.
+        wait("B drops A after REFUSE_FORGOTTEN", &|| nb.sh.st.lock().unwrap().store.get(&ida).is_none());
+        wait("A clears forgotten tombstone", &|| !na.sh.st.lock().unwrap().store.is_forgotten(&idb));
+
+        // Now B is seen on A's LAN again (no connection code needed): A accepts B as a fresh untrusted LAN peer.
+        {
+            let _g = rt.enter();
+            let b_sock = nb.sh.ep().bound_sockets().into_iter().find(|s| s.is_ipv4()).unwrap();
+            let b_local = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), b_sock.port());
+            {
+                let mut st = na.sh.st.lock().unwrap();
+                let p = st.peers.entry(idb).or_insert_with(Peer::new);
+                p.lan = Some((b_local, Instant::now()));
+                p.met = Some(Met::Lan);
+            }
+            {
+                let mut st = nb.sh.st.lock().unwrap();
+                let p = st.peers.entry(ida).or_insert_with(Peer::new);
+                p.lan = Some((a_local, Instant::now()));
+                p.met = Some(Met::Lan);
+                nb.sh.ensure(&mut st, ida);
+            }
+        }
+        wait("B reconnects on LAN without code", &|| {
+            ask(&nb, "snapshot").lines().any(|l| l.starts_with(&format!("dev\t{ida}\t")) && l.contains("\tonline\t"))
+        });
+
+        live::NO_DIAL.lock().unwrap().remove(&ida);
+        rt.block_on(async {
+            na.goodbye(0).await;
+            nb.goodbye(0).await;
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn public_relay_upgrade_triggers_after_3s_only_when_peer_has_self_hosted() {
+        let s2 = Duration::from_secs(2);
+        let s3 = Duration::from_secs(3);
+
+        assert!(!should_upgrade_public_relay(PathKind::Public, false, s2, true, true));
+        assert!(should_upgrade_public_relay(PathKind::Public, false, s3, true, true));
+
+        assert!(!should_upgrade_public_relay(PathKind::Public, true, s3, true, true));
+        assert!(!should_upgrade_public_relay(PathKind::Relay, false, s3, true, true));
+        assert!(!should_upgrade_public_relay(PathKind::Public, false, s3, false, true));
+        assert!(!should_upgrade_public_relay(PathKind::Public, false, s3, true, false));
+    }
+
+    #[test]
+    fn stale_quic_decoy_error_120_recovers_via_clear_ip_addrs_and_fallback() {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let bind_local = |alpns: Vec<Vec<u8>>| async move {
+                iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+                    .alpns(alpns)
+                    .relay_mode(iroh::RelayMode::Disabled)
+                    .bind_addr("127.0.0.1:0")
+                    .unwrap()
+                    .bind()
+                    .await
+                    .unwrap()
+            };
+            // Simulates a Hysteria2 / HTTP/3 server listening on an expired IP:port.
+            let decoy = bind_local(vec![b"h3".to_vec()]).await;
+            let decoy_addr = decoy.bound_sockets()[0];
+            let decoy_task = tokio::spawn({
+                let decoy = decoy.clone();
+                async move {
+                    while let Some(inc) = decoy.accept().await {
+                        tokio::spawn(async move {
+                            let _ = inc.await;
+                        });
+                    }
+                }
+            });
+
+            // Real target peer speaking `meet::ALPN`.
+            let peer = bind_local(vec![meet::ALPN.to_vec()]).await;
+            let peer_addr = peer.bound_sockets()[0];
+            let peer_task = tokio::spawn({
+                let peer = peer.clone();
+                async move {
+                    if let Some(inc) = peer.accept().await {
+                        let _ = inc.await;
+                    }
+                }
+            });
+
+            let client = bind_local(vec![meet::ALPN.to_vec()]).await;
+
+            // 1. Reproduce Issue #7 directly: hitting the decoy aborts with CRYPTO_ERROR(120).
+            let raw = client
+                .connect(net::dial_addr(peer.id(), &[decoy_addr], &[]), meet::ALPN)
+                .await
+                .unwrap_err();
+            assert!(
+                net::is_handshake_abort(&raw),
+                "expected active handshake abort for error 120, got: {raw:#}"
+            );
+            assert!(
+                format!("{raw:#}").contains("120"),
+                "expected TLS alert 120 from h3 decoy, got: {raw:#}"
+            );
+
+            // 2. On the SAME client endpoint (which now caches `decoy_addr` inside
+            // RemoteStateActor), connect_with_fallback clears inactive IP paths and
+            // immediately recovers via the fallback path while flagging `poisoned_addrs`.
+            let outcome = net::connect_with_fallback(
+                &client,
+                peer.id(),
+                &[decoy_addr],
+                &[],
+                &[peer_addr],
+                meet::ALPN,
+                Duration::from_secs(5),
+                || None,
+            )
+            .await;
+            assert!(outcome.poisoned_addrs, "expected poisoned_addrs=true after decoy abort");
+            match outcome.result {
+                net::DialResult::Connected(conn) => {
+                    assert_eq!(conn.remote_id(), peer.id());
+                    conn.close(0u32.into(), b"done");
+                }
+                net::DialResult::Failed(e) => panic!("fallback dial should succeed, got error: {e:#}"),
+                net::DialResult::TimedOut => panic!("fallback dial should succeed, timed out"),
+            }
+
+            // 3. When the fallback target itself also rejects ALPN, poisoned_addrs stays false.
+            let decoy2 = bind_local(vec![b"h3".to_vec()]).await;
+            let decoy2_addr = decoy2.bound_sockets()[0];
+            let decoy2_task = tokio::spawn({
+                let decoy2 = decoy2.clone();
+                async move {
+                    if let Some(inc) = decoy2.accept().await {
+                        let _ = inc.await;
+                    }
+                }
+            });
+            let both_reject = net::connect_with_fallback(
+                &client,
+                decoy2.id(),
+                &[decoy_addr],
+                &[],
+                &[decoy2_addr],
+                meet::ALPN,
+                Duration::from_secs(5),
+                || None,
+            )
+            .await;
+            assert!(!both_reject.poisoned_addrs, "must not blame cached addrs when fallback also rejects handshake");
+            assert!(matches!(both_reject.result, net::DialResult::Failed(ref e) if net::is_handshake_abort(e)));
+
+            client.close().await;
+            peer.close().await;
+            decoy.close().await;
+            decoy2.close().await;
+            peer_task.abort();
+            decoy_task.abort();
+            decoy2_task.abort();
+        });
+    }
+
+    #[test]
+    fn headless_remember_popup_policy() {
+        assert!(should_prompt_remember_popup(false, false, true));
+        assert!(!should_prompt_remember_popup(true, false, true));
+        assert!(!should_prompt_remember_popup(false, true, true));
+        assert!(!should_prompt_remember_popup(false, false, false));
+    }
+
+    #[test]
+    fn allow_and_revoke_device_requests_mutate_store() {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "rc-allow-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("device.key");
+        let mut opts = crate::host::HostArgs::defaults().node_options(false);
+        opts.key = key.clone();
+        opts.lan = false;
+        opts.manage_vdisplays = false;
+        let node = rt.block_on(Node::start(opts)).unwrap();
+        let peer = SecretKey::from_bytes(&[42u8; 32]).public();
+
+        // Allowing self must fail.
+        let self_id = node.sh.me;
+        assert!(node.request(&format!("allow-device\t{self_id}\t\t")).starts_with("err\t"));
+
+        // Allowing a controller sets auto_accept + tell and stores optional relay/addr hints.
+        let ans = node.request(&format!(
+            "allow-device\t{peer}\thttps://203.0.113.7:7843/\t192.168.1.99:5555"
+        ));
+        assert!(ans.starts_with("ok\t"), "unexpected answer: {ans}");
+        let saved = Store::load(&store::devices_path(&key)).unwrap();
+        let d = saved.get(&peer).expect("peer must be in devices.txt");
+        assert!(d.auto_accept);
+        assert!(d.tell);
+        assert_eq!(d.relays.len(), 1);
+        assert_eq!(d.addrs.len(), 1);
+
+        // Revoking removes it (marks forgotten until peer learns).
+        let rev = node.request(&format!("revoke-device\t{peer}"));
+        assert!(rev.starts_with("ok\t"), "unexpected revoke answer: {rev}");
+        let saved2 = Store::load(&store::devices_path(&key)).unwrap();
+        assert!(saved2.get(&peer).is_none());
+        assert!(saved2.is_forgotten(&peer));
+
+        rt.block_on(node.stop());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn track_retries_after_failure_even_when_list_unchanged_and_watch_active() {
+        let relay = vec!["https://203.0.113.7:7843/".parse::<RelayUrl>().unwrap()];
+        let list = vec![1u32, 2u32];
+        let mut tr = Track::new(None);
+        assert!(tr.due(&list, None));
+        assert!(tr.note(Ok(()), &relay, "guest list", &list));
+        assert!(!tr.due(&list, None));
+
+        // A transient failure while watch is active (refresh = None) must wait
+        // during the retry backoff, then force a retry once retry_at elapses
+        // even though `list` did not change since the earlier success.
+        assert!(!tr.note(Err(anyhow!("temporary network drop")), &relay, "guest list", &list));
+        assert!(!tr.due(&list, None));
+        tr.retry_at = Some(Instant::now() - Duration::from_millis(1));
+        assert!(tr.due(&list, None));
+
+        // Once the retry succeeds, retry_at clears and unchanged list is no longer due.
+        assert!(tr.note(Ok(()), &relay, "guest list", &list));
+        assert!(!tr.due(&list, None));
     }
 }

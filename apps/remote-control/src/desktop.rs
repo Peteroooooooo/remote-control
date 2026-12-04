@@ -135,6 +135,139 @@ pub fn switched() -> bool {
     CURRENT.with(|c| c.borrow().as_ref().is_none_or(|(_, n, _)| *n != name))
 }
 
+/// Whether the current process itself is running inside a Windows Remote
+/// Desktop (RDP) session.
+pub fn in_rdp_session() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
+    unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
+}
+
+/// Whether Windows session `session_id` is currently active (`WTSActive`) and
+/// backed by the RDP protocol (`WTS_PROTOCOL_TYPE_RDP == 2`).
+pub fn session_is_active_rdp(session_id: u32) -> bool {
+    use windows::Win32::System::RemoteDesktop::{
+        WTS_CURRENT_SERVER_HANDLE, WTSActive, WTSClientProtocolType, WTSConnectState, WTSFreeMemory,
+        WTSQuerySessionInformationW, WTS_CONNECTSTATE_CLASS,
+    };
+    const WTS_PROTOCOL_TYPE_RDP: u16 = 2;
+    unsafe {
+        let mut buf = windows::core::PWSTR::null();
+        let mut bytes = 0u32;
+        if WTSQuerySessionInformationW(Some(WTS_CURRENT_SERVER_HANDLE), session_id, WTSConnectState, &mut buf, &mut bytes)
+            .is_err()
+        {
+            return false;
+        }
+        let active = !buf.0.is_null()
+            && bytes as usize >= size_of::<WTS_CONNECTSTATE_CLASS>()
+            && std::ptr::read_unaligned(buf.0 as *const WTS_CONNECTSTATE_CLASS) == WTSActive;
+        if !buf.0.is_null() {
+            WTSFreeMemory(buf.0 as *mut _);
+        }
+        if !active {
+            return false;
+        }
+        let mut pbuf = windows::core::PWSTR::null();
+        let mut pbytes = 0u32;
+        if WTSQuerySessionInformationW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            session_id,
+            WTSClientProtocolType,
+            &mut pbuf,
+            &mut pbytes,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let is_rdp = !pbuf.0.is_null()
+            && pbytes as usize >= size_of::<u16>()
+            && std::ptr::read_unaligned(pbuf.0 as *const u16) == WTS_PROTOCOL_TYPE_RDP;
+        if !pbuf.0.is_null() {
+            WTSFreeMemory(pbuf.0 as *mut _);
+        }
+        is_rdp
+    }
+}
+
+/// Signed-in username of Windows session `session_id`, if any.
+pub fn session_username(session_id: u32) -> Option<String> {
+    use windows::Win32::System::RemoteDesktop::{
+        WTS_CURRENT_SERVER_HANDLE, WTSFreeMemory, WTSQuerySessionInformationW, WTSUserName,
+    };
+    unsafe {
+        let mut buf = windows::core::PWSTR::null();
+        let mut bytes = 0u32;
+        if WTSQuerySessionInformationW(Some(WTS_CURRENT_SERVER_HANDLE), session_id, WTSUserName, &mut buf, &mut bytes)
+            .is_err()
+            || buf.0.is_null()
+        {
+            return None;
+        }
+        let name = buf.to_string().ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        WTSFreeMemory(buf.0 as *mut _);
+        name
+    }
+}
+
+/// Whether this process runs inside RDP or any active Windows RDP session
+/// (`WTSActive` + `WTSClientProtocolType == 2`) currently occupies the host.
+pub fn active_rdp_session() -> bool {
+    use windows::Win32::System::RemoteDesktop::{
+        WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW, WTSActive, WTSEnumerateSessionsW, WTSFreeMemory,
+    };
+    if in_rdp_session() {
+        return true;
+    }
+    unsafe {
+        let mut ptr: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
+        let mut count = 0u32;
+        if WTSEnumerateSessionsW(Some(WTS_CURRENT_SERVER_HANDLE), 0, 1, &mut ptr, &mut count).is_err()
+            || ptr.is_null()
+        {
+            return false;
+        }
+        let sessions = std::slice::from_raw_parts(ptr, count as usize);
+        let found = sessions
+            .iter()
+            .any(|s| s.State == WTSActive && session_is_active_rdp(s.SessionId));
+        WTSFreeMemory(ptr as *mut _);
+        found
+    }
+}
+
+/// Pure policy deciding whether a named-pipe client in `client_session` may
+/// access a `SessionUser` pipe owned by a helper running in `my_session`.
+///
+/// - Same session or Session 0 (service) is always allowed.
+/// - Administrators are always allowed.
+/// - An active RDP session is allowed when the console session has no signed-in
+///   user (typical Win10/11 single-user RDP where Console switched to Winlogon)
+///   or when both sessions belong to the same user; distinct unprivileged users
+///   stay isolated.
+pub fn allow_rdp_pipe_session(
+    client_session: u32,
+    my_session: u32,
+    client_is_active_rdp: bool,
+    client_is_admin: bool,
+    my_user: Option<&str>,
+    client_user: Option<&str>,
+) -> bool {
+    if client_session == my_session || client_session == 0 || client_is_admin {
+        return true;
+    }
+    if !client_is_active_rdp {
+        return false;
+    }
+    match my_user.map(str::trim).filter(|s| !s.is_empty()) {
+        None => true,
+        Some(mine) => client_user
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|cli| cli.eq_ignore_ascii_case(mine)),
+    }
+}
+
 /// Without the service, why the screen cannot be captured now: a UAC
 /// prompt (consent.exe is running) or the lock screen (or another secure
 /// screen), both on the Winlogon desktop, which only SYSTEM may capture.
@@ -175,5 +308,48 @@ mod tests {
         let me = std::env::current_exe().unwrap();
         assert!(super::process_running(&me.file_name().unwrap().to_string_lossy().to_uppercase()));
         assert!(!super::process_running("no-such-process-here.exe"));
+    }
+
+    #[test]
+    fn wts_queries_match_live_windows_session() {
+        let mut sid = 0u32;
+        unsafe {
+            windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(
+                windows::Win32::System::Threading::GetCurrentProcessId(),
+                &mut sid,
+            )
+            .expect("ProcessIdToSessionId");
+        }
+        let user = super::session_username(sid);
+        if let Ok(env_user) = std::env::var("USERNAME")
+            && !env_user.is_empty()
+        {
+            assert!(
+                user.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(&env_user)),
+                "expected WTSUserName to match USERNAME={env_user}, got {user:?}"
+            );
+        }
+        assert_eq!(super::session_is_active_rdp(sid), super::in_rdp_session());
+        if super::in_rdp_session() {
+            assert!(super::active_rdp_session());
+        }
+    }
+
+    #[test]
+    fn rdp_pipe_session_policy_allows_rdp_owner_and_isolates_other_users() {
+        use super::allow_rdp_pipe_session;
+        // Same session or Session 0.
+        assert!(allow_rdp_pipe_session(1, 1, false, false, Some("alice"), Some("alice")));
+        assert!(allow_rdp_pipe_session(0, 4, false, false, None, None));
+        // Active RDP when console has no user (Win10/11 RDP switched console to Winlogon).
+        assert!(allow_rdp_pipe_session(1, 4, true, false, None, Some("alice")));
+        // Active RDP with same user as console.
+        assert!(allow_rdp_pipe_session(1, 4, true, false, Some("Alice"), Some("alice")));
+        // Active RDP with different unprivileged user -> rejected.
+        assert!(!allow_rdp_pipe_session(2, 4, true, false, Some("alice"), Some("bob")));
+        // Admin always allowed even across sessions.
+        assert!(allow_rdp_pipe_session(2, 4, true, true, Some("alice"), Some("admin")));
+        // Non-RDP disconnected/other session -> rejected for non-admin.
+        assert!(!allow_rdp_pipe_session(2, 4, false, false, None, Some("alice")));
     }
 }

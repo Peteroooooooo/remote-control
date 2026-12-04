@@ -48,6 +48,11 @@ const BEHIND_MAX: u32 = 8;
 /// Minimum data shard count to treat a frame with a missing shard 0 as a
 /// potential keyframe while `need_key` is active.
 const KEY_CANDIDATE_MIN_SHARDS: u16 = 4;
+/// Upper bound on suppressing `no_start` while an initial keyframe candidate is
+/// still receiving shards, so a large first keyframe on a slow link can finish
+/// cleanly without spurious duplicate requests while a trickling candidate stays
+/// bounded.
+const START_KEY_CAP: Duration = Duration::from_millis(2500);
 
 pub struct Delivered {
     pub header: FrameHeader,
@@ -99,6 +104,26 @@ impl Reorder {
         self.next
     }
 
+    /// Lowest frame number currently in `incomplete` that may be a keyframe.
+    fn min_active_key_candidate(&self) -> Option<u32> {
+        self.key_candidates
+            .iter()
+            .filter(|&&f| self.incomplete.contains_key(&f))
+            .copied()
+            .min()
+    }
+
+    /// Keeps only `pending` frames that strictly follow an active keyframe
+    /// candidate within `BEHIND_MAX`; clears `pending` if no candidate remains.
+    fn prune_pending_for_key(&mut self) {
+        if let Some(k) = self.min_active_key_candidate() {
+            self.pending
+                .retain(|&f, _| f > k && f.saturating_sub(k) < BEHIND_MAX);
+        } else {
+            self.pending.clear();
+        }
+    }
+
     /// A shard of `frame` arrived.
     pub fn on_shard(&mut self, frame: u32, now: Instant) {
         self.on_shard_meta(frame, 0, 1, None, now);
@@ -117,6 +142,7 @@ impl Reorder {
         if self.next.is_some_and(|n| frame < n) || self.pending.contains_key(&frame) {
             return;
         }
+        let waiting_key = self.need_key || self.next.is_none();
         match key_hint {
             Some(true) => {
                 self.non_key_frames.remove(&frame);
@@ -125,15 +151,22 @@ impl Reorder {
             Some(false) => {
                 self.key_candidates.remove(&frame);
                 self.non_key_frames.insert(frame);
+                if waiting_key {
+                    self.incomplete.remove(&frame);
+                    self.asked.remove(&frame);
+                    self.prune_pending_for_key();
+                }
             }
             None if shard_index > 0 && data_shards >= KEY_CANDIDATE_MIN_SHARDS && !self.non_key_frames.contains(&frame) => {
                 self.key_candidates.insert(frame);
             }
             None => {}
         }
-        // While waiting for a keyframe, skip tracking confirmed P-frames in `incomplete`
-        // so they neither trigger useless resends nor trip `stuck` and wipe an in-flight keyframe.
-        if !(self.need_key && self.non_key_frames.contains(&frame)) {
+        // While awaiting a keyframe (recovery or startup), only track potential
+        // keyframe candidates in `incomplete` so confirmed P-frames and small
+        // (<4-shard) P-frames missing shard 0 neither trigger useless resends
+        // nor time out in `incomplete`.
+        if !waiting_key || self.key_candidates.contains(&frame) {
             self.incomplete.insert(frame, now);
         }
         if let Some(n) = self.next
@@ -154,7 +187,7 @@ impl Reorder {
 
     /// Frames to ask the host for again now.
     pub fn resends(&mut self, now: Instant) -> Vec<u32> {
-        if self.need_key {
+        if self.need_key || self.next.is_none() {
             self.behind.clear();
             let mut out = Vec::new();
             for (&f, &t) in &self.incomplete {
@@ -211,14 +244,15 @@ impl Reorder {
     pub fn push(&mut self, frame: u32, d: Delivered, now: Instant) -> Vec<Delivered> {
         self.incomplete.remove(&frame);
         self.behind.remove(&frame);
-        self.key_candidates.remove(&frame);
+        let was_key_candidate = self.key_candidates.remove(&frame);
         self.non_key_frames.remove(&frame);
         if self.asked.remove(&frame) {
             self.resend_saved += 1;
         }
         let mut out = Vec::new();
         let behind = self.next.is_some_and(|n| frame < n);
-        if d.header.key && !behind {
+        let was_key = d.header.key;
+        if was_key && !behind {
             self.pending.retain(|f, _| *f > frame);
             if self.need_key {
                 self.recovered = self
@@ -232,18 +266,30 @@ impl Reorder {
             self.last_request = None;
             out.push(d);
             self.next = Some(frame.wrapping_add(1));
-        } else if self.need_key || behind {
+        } else if self.need_key || self.next.is_none() {
+            if was_key_candidate {
+                self.prune_pending_for_key();
+            }
+            // Buffer complete P-frames that strictly follow an in-flight keyframe
+            // candidate (capped so K + buffered P <= BEHIND_MAX) without setting
+            // `gap_since`, so they flush right behind the keyframe once it lands.
+            if !behind
+                && let Some(k) = self.min_active_key_candidate()
+                && frame > k
+                && frame.saturating_sub(k) < BEHIND_MAX
+            {
+                self.pending.insert(frame, d);
+            }
+            return out;
+        } else if behind {
             return out;
         } else {
-            match self.next {
-                Some(n) if frame == n => {
-                    out.push(d);
-                    self.next = Some(n.wrapping_add(1));
-                }
-                Some(_) => {
-                    self.pending.insert(frame, d);
-                }
-                None => return out,
+            let n = self.next.expect("checked next.is_some() above");
+            if frame == n {
+                out.push(d);
+                self.next = Some(n.wrapping_add(1));
+            } else {
+                self.pending.insert(frame, d);
             }
         }
         while let Some(n) = self.next {
@@ -252,6 +298,39 @@ impl Reorder {
             };
             out.push(d);
             self.next = Some(n.wrapping_add(1));
+        }
+        if let Some(n) = self.next {
+            if was_key {
+                self.incomplete.retain(|&f, _| f >= n);
+                self.asked.retain(|&f| f >= n);
+                self.behind.retain(|&f, _| f >= n);
+            }
+            if !out.is_empty() {
+                self.key_candidates.retain(|&f| f >= n);
+                self.non_key_frames.retain(|&f| f >= n);
+            }
+            // If a keyframe completed while a later P-frame was already buffered
+            // across a gap (e.g. K10 completed, P12 buffered, P11 missing),
+            // seed `behind` so missing frames get resent even if the screen goes still.
+            if was_key
+                && let Some((&last_pending, _)) = self.pending.last_key_value()
+            {
+                let end = if last_pending.saturating_sub(n) <= BEHIND_MAX {
+                    Some(last_pending)
+                } else {
+                    self.pending
+                        .first_key_value()
+                        .map(|(&f, _)| f)
+                        .filter(|&f| f.saturating_sub(n) <= BEHIND_MAX)
+                };
+                if let Some(end) = end {
+                    for f in n..end {
+                        if !self.pending.contains_key(&f) {
+                            self.behind.entry(f).or_insert(now);
+                        }
+                    }
+                }
+            }
         }
         // The wait for the missing frame restarts whenever something was delivered.
         self.gap_since = match (self.pending.is_empty(), out.is_empty()) {
@@ -282,21 +361,47 @@ impl Reorder {
         if let Some(n) = self.next {
             self.incomplete.retain(|f, _| *f >= n);
         }
-        let gap = self.gap_since.is_some_and(|t| {
-            let missing = self.next.map_or(GAP_WAIT, |n| self.waits(n).0);
-            now.duration_since(t) > missing
-        });
-        let stuck = self
-            .incomplete
-            .iter()
-            .any(|(f, t)| now.duration_since(*t) > self.waits(*f).1);
-        if gap || stuck {
-            self.wait_for_key(now);
+        if self.need_key || self.next.is_none() {
+            // While waiting for a keyframe (recovery or startup), expire timed-out
+            // candidates individually instead of calling `wait_for_key`, so a stale
+            // abandoned candidate never wipes a healthy newer in-flight keyframe
+            // or its buffered post-keyframe P-frames.
+            let expired: Vec<u32> = self
+                .incomplete
+                .iter()
+                .filter(|&(f, t)| now.duration_since(*t) > self.waits(*f).1)
+                .map(|(&f, _)| f)
+                .collect();
+            if !expired.is_empty() {
+                for f in expired {
+                    self.incomplete.remove(&f);
+                    self.key_candidates.remove(&f);
+                    self.asked.remove(&f);
+                }
+                self.prune_pending_for_key();
+            }
+        } else {
+            let gap = self.gap_since.is_some_and(|t| {
+                let missing = self.next.map_or(GAP_WAIT, |n| self.waits(n).0);
+                now.duration_since(t) > missing
+            });
+            let stuck = self
+                .incomplete
+                .iter()
+                .any(|(f, t)| now.duration_since(*t) > self.waits(*f).1);
+            if gap || stuck {
+                self.wait_for_key(now);
+            }
         }
         let no_start = self.next.is_none()
-            && self
-                .first_seen
-                .is_some_and(|t| now.duration_since(t) > STUCK_WAIT);
+            && self.first_seen.is_some_and(|t| {
+                let elapsed = now.duration_since(t);
+                if self.min_active_key_candidate().is_some() {
+                    elapsed > START_KEY_CAP
+                } else {
+                    elapsed > STUCK_WAIT
+                }
+            });
         let want = self.need_key || no_start;
         let gap_wait = KEY_REQUEST_GAP.max(self.rtt * 2);
         if want && self.last_request.is_none_or(|t| now.duration_since(t) >= gap_wait) {
@@ -560,6 +665,262 @@ mod tests {
         assert!(r.busy());
         assert!(r.push(1, frame(false), t).is_empty());
         assert_eq!(r.push(2, frame(true), t).len(), 1);
+        assert!(!r.busy());
+    }
+
+    fn frame_id(id: u32, key: bool) -> Delivered {
+        Delivered { frame: id, ..frame(key) }
+    }
+
+    fn delivered_ids(v: &[Delivered]) -> Vec<u32> {
+        v.iter().map(|d| d.frame).collect()
+    }
+
+    #[test]
+    fn buffers_post_keyframe_p_frames_during_need_key() {
+        let mut r = resending(20);
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        assert_eq!(delivered_ids(&r.push(0, frame_id(0, true), t)), vec![0]);
+        assert!(r.mark_need_key(ms(10)));
+        assert_eq!((r.lost, r.key_requests), (1, 1));
+
+        // K10 arrives missing a shard; P11 completes first.
+        r.on_shard_meta(10, 0, 20, Some(true), ms(20));
+        r.on_shard_meta(11, 0, 2, Some(false), ms(22));
+        assert!(r.push(11, frame_id(11, false), ms(22)).is_empty());
+        assert_eq!(r.resends(ms(24)), vec![10]);
+        // Must not trigger gap timeout after 12 ms while K10 is still in flight.
+        assert!(!r.tick(ms(40)));
+
+        // K10 completes via resent shard and flushes [K10, P11] together.
+        let out = r.push(10, frame_id(10, true), ms(45));
+        assert_eq!(delivered_ids(&out), vec![10, 11]);
+        assert_eq!(r.resend_saved, 1);
+
+        // P12 delivers immediately with zero extra drops or re-keys.
+        r.on_shard_meta(12, 0, 2, Some(false), ms(50));
+        let out = r.push(12, frame_id(12, false), ms(50));
+        assert_eq!(delivered_ids(&out), vec![12]);
+        assert_eq!((r.lost, r.key_requests), (1, 1));
+        assert!(!r.busy());
+    }
+
+    #[test]
+    fn buffers_post_keyframe_p_frames_and_resends_keyframe_on_startup() {
+        let mut r = resending(20);
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+
+        // Initial K0 missing a shard; P1 completes first during startup (next == None).
+        r.on_shard_meta(0, 0, 20, Some(true), t);
+        r.on_shard_meta(1, 0, 2, Some(false), ms(2));
+        assert!(r.push(1, frame_id(1, false), ms(2)).is_empty());
+        assert_eq!(r.resends(ms(4)), vec![0], "startup K0 should be resent once P1 arrives");
+        assert!(!r.tick(ms(25)));
+
+        let out = r.push(0, frame_id(0, true), ms(30));
+        assert_eq!(delivered_ids(&out), vec![0, 1]);
+        assert_eq!((r.lost, r.key_requests, r.resend_saved), (0, 0, 1));
+        assert!(!r.busy());
+    }
+
+    #[test]
+    fn older_p_frame_before_inflight_keyframe_is_not_buffered() {
+        let mut r = Reorder::default();
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        r.push(0, frame_id(0, true), t);
+        assert!(r.mark_need_key(ms(10)));
+
+        r.on_shard_meta(10, 0, 20, Some(true), ms(20));
+        // P9 is older than in-flight K10 and must NOT be buffered or delivered.
+        r.on_shard_meta(9, 0, 2, Some(false), ms(21));
+        assert!(r.push(9, frame_id(9, false), ms(21)).is_empty());
+        r.on_shard_meta(11, 0, 2, Some(false), ms(22));
+        assert!(r.push(11, frame_id(11, false), ms(22)).is_empty());
+
+        let out = r.push(10, frame_id(10, true), ms(30));
+        assert_eq!(delivered_ids(&out), vec![10, 11]);
+        assert!(!r.busy());
+    }
+
+    #[test]
+    fn buffered_p_frames_during_need_key_capped_at_behind_max() {
+        let mut r = Reorder::default();
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        r.push(0, frame_id(0, true), t);
+        assert!(r.mark_need_key(ms(10)));
+
+        r.on_shard_meta(10, 0, 20, Some(true), ms(20));
+        for f in 11..=22 {
+            let now = ms(20 + f as u64);
+            r.on_shard_meta(f, 0, 2, Some(false), now);
+            assert!(r.push(f, frame_id(f, false), now).is_empty());
+        }
+
+        let out = r.push(10, frame_id(10, true), ms(60));
+        assert_eq!(out.len(), BEHIND_MAX as usize);
+        assert_eq!(delivered_ids(&out), (10..10 + BEHIND_MAX).collect::<Vec<_>>());
+        assert!(!r.busy());
+    }
+
+    #[test]
+    fn abandoned_keyframe_replaced_by_newer_keyframe_discards_old_p_frames() {
+        let mut r = Reorder::default();
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        r.push(0, frame_id(0, true), t);
+        assert!(r.mark_need_key(ms(10)));
+
+        r.on_shard_meta(10, 0, 20, Some(true), ms(20));
+        for f in 11..=14 {
+            r.on_shard_meta(f, 0, 2, Some(false), ms(25));
+            assert!(r.push(f, frame_id(f, false), ms(25)).is_empty());
+        }
+
+        // K10 is abandoned and K15 arrives: P11..P14 must be discarded cleanly.
+        r.on_shard_meta(15, 0, 20, Some(true), ms(40));
+        let out = r.push(15, frame_id(15, true), ms(40));
+        assert_eq!(delivered_ids(&out), vec![15]);
+        assert!(!r.busy());
+        assert!(!r.tick(ms(500)));
+    }
+
+    #[test]
+    fn keyframe_completing_with_gap_before_buffered_p_frame_seeds_resend() {
+        let mut r = resending(20);
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        r.push(0, frame_id(0, true), t);
+        assert!(r.mark_need_key(ms(10)));
+
+        r.on_shard_meta(10, 0, 20, Some(true), ms(20));
+        // P11 is missing while P12 completes and gets buffered.
+        r.on_shard_meta(12, 0, 2, Some(false), ms(22));
+        assert!(r.push(12, frame_id(12, false), ms(22)).is_empty());
+
+        // K10 finishes and the screen goes still; P11 must still be resent.
+        assert_eq!(delivered_ids(&r.push(10, frame_id(10, true), ms(30))), vec![10]);
+        assert_eq!(r.resends(ms(33)), vec![11]);
+
+        let out = r.push(11, frame_id(11, false), ms(55));
+        assert_eq!(delivered_ids(&out), vec![11, 12]);
+        assert!(!r.busy());
+    }
+
+    #[test]
+    fn startup_no_start_respects_active_key_candidate_stall_and_cap() {
+        // Active K0 receiving shards every 10 ms for 150 ms must not trigger duplicate requests.
+        let mut r = Reorder::default();
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        for i in 0u16..16 {
+            let now = ms(i as u64 * 10);
+            r.on_shard_meta(0, i, 20, if i == 0 { Some(true) } else { None }, now);
+            assert!(!r.tick(now + Duration::from_millis(5)), "active K0 at shard {i} must not trigger no_start");
+        }
+        assert_eq!(r.key_requests, 0);
+
+        // Stalling for > 120 ms expires K0 and triggers a keyframe request.
+        assert!(!r.tick(ms(260)));
+        assert!(r.tick(ms(280)), "stalled K0 must trigger no_start");
+        assert_eq!(r.key_requests, 1);
+
+        // Trickling shards past START_KEY_CAP (2.5 s) still triggers a keyframe request.
+        let mut r = Reorder::default();
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        for i in 0u64..=25 {
+            let now = ms(i * 100);
+            r.on_shard_meta(0, i as u16, 30, if i == 0 { Some(true) } else { None }, now);
+            assert!(!r.tick(now), "within START_KEY_CAP at {} ms", i * 100);
+        }
+        assert!(r.tick(ms(2550)), "trickling past START_KEY_CAP must request keyframe");
+        assert_eq!(r.key_requests, 1);
+    }
+
+    #[test]
+    fn ooo_p_frame_confirmed_non_key_evicted_without_wiping_inflight_keyframe() {
+        let mut r = Reorder::default();
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        r.push(0, frame_id(0, true), t);
+        assert!(r.mark_need_key(ms(10)));
+
+        // OOO P-frame 11 (>=4 shards): shard 1 arrives first, then shard 0 confirms non-key.
+        r.on_shard_meta(11, 1, 6, None, ms(20));
+        assert!(r.incomplete.contains_key(&11));
+        // Even if a subsequent P-frame completed while 11 looked like a candidate,
+        // confirming 11 as non-key must evict 11 and clear orphaned pending frames.
+        r.on_shard_meta(12, 0, 2, Some(false), ms(21));
+        assert!(r.push(12, frame_id(12, false), ms(21)).is_empty());
+        assert!(r.pending.contains_key(&12));
+        r.on_shard_meta(11, 0, 6, Some(false), ms(22));
+        assert!(!r.incomplete.contains_key(&11));
+        assert!(r.pending.is_empty());
+
+        // Healthy K13 + buffered P14 arrive; advancing past STUCK_WAIT from ms(20) must not wipe them.
+        r.on_shard_meta(13, 0, 20, Some(true), ms(100));
+        r.on_shard_meta(14, 0, 2, Some(false), ms(105));
+        assert!(r.push(14, frame_id(14, false), ms(105)).is_empty());
+        assert!(!r.tick(ms(160)));
+
+        let out = r.push(13, frame_id(13, true), ms(165));
+        assert_eq!(delivered_ids(&out), vec![13, 14]);
+        assert!(!r.busy());
+    }
+
+    #[test]
+    fn small_p_frame_missing_shard0_during_need_key_does_not_leak_into_incomplete() {
+        let mut r = Reorder::default();
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        r.push(0, frame_id(0, true), t);
+        assert!(r.mark_need_key(ms(10)));
+
+        // Small (<4-shard) P-frame missing shard 0 must not enter `incomplete`.
+        r.on_shard_meta(5, 1, 2, None, ms(20));
+        assert!(!r.incomplete.contains_key(&5));
+
+        r.on_shard_meta(10, 0, 20, Some(true), ms(100));
+        r.on_shard_meta(11, 0, 2, Some(false), ms(105));
+        assert!(r.push(11, frame_id(11, false), ms(105)).is_empty());
+        assert!(!r.tick(ms(160)));
+
+        let out = r.push(10, frame_id(10, true), ms(165));
+        assert_eq!(delivered_ids(&out), vec![10, 11]);
+        assert!(!r.busy());
+    }
+
+    #[test]
+    fn abandoned_old_key_candidate_expires_without_wiping_newer_keyframe() {
+        let mut r = Reorder::default();
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        r.push(0, frame_id(0, true), t);
+        assert!(r.mark_need_key(ms(10)));
+
+        // Old K10 arrives and stalls, with P11 buffered.
+        r.on_shard_meta(10, 0, 20, Some(true), ms(20));
+        r.on_shard_meta(11, 0, 2, Some(false), ms(25));
+        assert!(r.push(11, frame_id(11, false), ms(25)).is_empty());
+
+        // Newer K15 starts arriving with P16 buffered.
+        r.on_shard_meta(15, 0, 20, Some(true), ms(120));
+        r.on_shard_meta(16, 0, 2, Some(false), ms(125));
+        assert!(r.push(16, frame_id(16, false), ms(125)).is_empty());
+
+        // K10 times out at ms(150) (>120 ms since ms(20)); only K10 and P11 expire, K15 and P16 survive.
+        assert!(!r.tick(ms(150)));
+        assert!(!r.incomplete.contains_key(&10));
+        assert!(r.incomplete.contains_key(&15));
+        assert!(!r.pending.contains_key(&11));
+        assert!(r.pending.contains_key(&16));
+
+        let out = r.push(15, frame_id(15, true), ms(160));
+        assert_eq!(delivered_ids(&out), vec![15, 16]);
         assert!(!r.busy());
     }
 }

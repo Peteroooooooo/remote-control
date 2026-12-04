@@ -195,7 +195,7 @@ internal class RemoteDraftEditText(context: Context) : EditText(context) {
         background = null
         setTextColor(Color.WHITE)
         setHintTextColor(0x8CFFFFFF.toInt())
-        hint = "Type to send…"
+        hint = "输入要发送的文字…"
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
         setSingleLine(true)
         maxLines = 1

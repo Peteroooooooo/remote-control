@@ -6,13 +6,14 @@ use std::path::Path;
 
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HWND, LPARAM, RECT, SIZE, WPARAM},
+        Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, SIZE, WPARAM},
         Graphics::{
             Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
             Gdi::{
                 BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap,
                 CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-                GetDC, GetDIBits, GetObjectW, HALFTONE, HBITMAP, HGDIOBJ, ReleaseDC, SRCCOPY,
+                GetDC, GetDIBits, GetMonitorInfoW, GetObjectW, HALFTONE, HBITMAP, HGDIOBJ,
+                MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ReleaseDC, SRCCOPY,
                 SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt,
             },
         },
@@ -34,9 +35,10 @@ use windows::{
                 EnumWindows, GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE, GW_OWNER, GetClassLongPtrW,
                 GetClassNameW, GetForegroundWindow, GetIconInfo, GetWindow, GetWindowLongPtrW,
                 GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-                GetWindowPlacement, HICON, ICONINFO, ICON_BIG, ICON_SMALL2, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
-                PrivateExtractIconsW, SMTO_ABORTIFHUNG, SW_RESTORE, SW_SHOW, SendMessageTimeoutW,
-                SetForegroundWindow, ShowWindowAsync, WINDOWPLACEMENT, WM_GETICON, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+                GetWindowPlacement, HICON, ICONINFO, ICON_BIG, ICON_SMALL2, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+                PrivateExtractIconsW, SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
+                SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, WINDOWPLACEMENT, WM_GETICON,
+                WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
             },
         },
     },
@@ -230,6 +232,105 @@ pub fn focus_window_only(hwnd_raw: u64, monitors: &[MonitorDesc]) -> Option<u8> 
     window_capture_rect(hwnd_raw)
         .or_else(|| window_rect(hwnd, false))
         .map(|r| monitor_for_rect(&r, monitors))
+}
+
+/// Computes a centered, work-area-clamped `(x, y, w, h)` placement on `work` for a
+/// window currently occupying `cur = (left, top, right, bottom)`.
+fn compute_target_rect(cur: (i32, i32, i32, i32), work: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+    let work_w = (work.2 - work.0).max(320);
+    let work_h = (work.3 - work.1).max(240);
+    let max_w = (work_w - 40).max(240).min(work_w);
+    let max_h = (work_h - 40).max(180).min(work_h);
+    let cur_w = (cur.2 - cur.0).max(240);
+    let cur_h = (cur.3 - cur.1).max(180);
+    let w = cur_w.min(max_w);
+    let h = cur_h.min(max_h);
+    let x = work.0 + (work_w - w) / 2;
+    let y = work.1 + (work_h - h) / 2;
+    (x, y, w, h)
+}
+
+/// Moves `hwnd_raw` onto `monitors[monitor_idx]`, fitting cleanly inside its work
+/// area (preserving maximized state and restoring minimized windows) and brings it
+/// to the foreground.
+pub fn move_window_to_monitor(hwnd_raw: u64, monitor_idx: u8, monitors: &[MonitorDesc]) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    let Some(mon) = monitors.get(monitor_idx as usize) else {
+        return false;
+    };
+    let _ = crate::desktop::follow();
+    let hwnd = HWND(hwnd_raw as usize as *mut _);
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() || IsHungAppWindow(hwnd).as_bool() {
+            return false;
+        }
+        let cx = mon.x + (mon.width as i32) / 2;
+        let cy = mon.y + (mon.height as i32) / 2;
+        let hmon = MonitorFromPoint(POINT { x: cx, y: cy }, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let work = if GetMonitorInfoW(hmon, &mut mi).as_bool()
+            && mi.rcWork.right > mi.rcWork.left
+            && mi.rcWork.bottom > mi.rcWork.top
+        {
+            mi.rcWork
+        } else {
+            RECT {
+                left: mon.x,
+                top: mon.y,
+                right: mon.x + mon.width as i32,
+                bottom: mon.y + mon.height as i32,
+            }
+        };
+
+        let was_minimized = IsIconic(hwnd).as_bool();
+        let was_maximized = IsZoomed(hwnd).as_bool();
+
+        let cur = if was_minimized || was_maximized {
+            let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            if GetWindowPlacement(hwnd, &mut wp).is_ok()
+                && wp.rcNormalPosition.right > wp.rcNormalPosition.left
+                && wp.rcNormalPosition.bottom > wp.rcNormalPosition.top
+            {
+                wp.rcNormalPosition
+            } else {
+                RECT { left: 0, top: 0, right: 1000, bottom: 680 }
+            }
+        } else {
+            let mut r = RECT::default();
+            if GetWindowRect(hwnd, &mut r).is_ok() && r.right > r.left && r.bottom > r.top {
+                r
+            } else {
+                RECT { left: 0, top: 0, right: 1000, bottom: 680 }
+            }
+        };
+
+        let (nx, ny, nw, nh) = compute_target_rect(
+            (cur.left, cur.top, cur.right, cur.bottom),
+            (work.left, work.top, work.right, work.bottom),
+        );
+
+        if was_maximized {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetWindowPos(hwnd, None, nx, ny, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+        } else {
+            if was_minimized {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                nx,
+                ny,
+                nw,
+                nh,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+    bring_to_front(hwnd_raw)
 }
 
 /// Extracts a sharp high-DPI Windows icon for `hwnd_raw` (preferring 256×256
@@ -1206,6 +1307,14 @@ fn friendly_app_name(app_key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compute_target_rect_centers_and_clamps() {
+        // Smaller window stays same size, centered in work area of secondary monitor.
+        assert_eq!(compute_target_rect((0, 0, 800, 600), (2560, 0, 4480, 1040)), (3120, 220, 800, 600));
+        // Oversized window clamps inside target work area with 20px margin each side.
+        assert_eq!(compute_target_rect((0, 0, 3840, 2160), (2560, 0, 4480, 1040)), (2580, 20, 1880, 1000));
+    }
 
     #[test]
     fn maps_window_center_to_correct_monitor() {

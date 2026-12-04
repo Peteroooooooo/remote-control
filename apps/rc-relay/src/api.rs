@@ -258,30 +258,67 @@ impl Kind {
     }
 }
 
+/// Hardware form factor carried in [`GUESTS_FLAGS`] bits 1..=3 (matches `rc_proto::proto::FORM_*`).
+pub const FORM_UNKNOWN: u8 = 0;
+pub const FORM_DESKTOP: u8 = 1;
+pub const FORM_LAPTOP: u8 = 2;
+pub const FORM_PHONE: u8 = 3;
+pub const FORM_TABLET: u8 = 4;
+
+pub fn form_word(form: u8) -> &'static str {
+    match form {
+        FORM_DESKTOP => "desktop",
+        FORM_LAPTOP => "laptop",
+        FORM_PHONE => "phone",
+        FORM_TABLET => "tablet",
+        _ => "",
+    }
+}
+
+pub fn form_from_word(w: &str) -> u8 {
+    match w.trim() {
+        "desktop" => FORM_DESKTOP,
+        "laptop" => FORM_LAPTOP,
+        "phone" => FORM_PHONE,
+        "tablet" => FORM_TABLET,
+        _ => FORM_UNKNOWN,
+    }
+}
+
 /// A device an owner lets use the relay.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Guest {
     pub id: PublicKey,
     pub name: String,
     pub kind: Kind,
-    /// A phone, as the device said in its hello (false: a computer, or not said).
+    /// A mobile device (phone or tablet), as the device said in its hello (false: a computer, or not said).
     pub phone: bool,
+    /// Hardware form factor (`FORM_*`: 0 = unknown, 1 = desktop, 2 = laptop, 3 = phone, 4 = tablet).
+    pub form: u8,
 }
 
 impl Guest {
     pub fn new(id: PublicKey, name: impl Into<String>, kind: Kind) -> Guest {
-        Guest { id, name: name.into(), kind, phone: false }
+        Guest { id, name: name.into(), kind, phone: false, form: FORM_UNKNOWN }
     }
 
     pub fn with_phone(mut self, phone: bool) -> Guest {
         self.phone = phone;
         self
     }
+
+    pub fn with_form(mut self, form: u8) -> Guest {
+        self.form = if form <= FORM_TABLET { form } else { FORM_UNKNOWN };
+        if matches!(self.form, FORM_PHONE | FORM_TABLET) {
+            self.phone = true;
+        }
+        self
+    }
 }
 
 impl From<PublicKey> for Guest {
     fn from(id: PublicKey) -> Guest {
-        Guest { id, name: String::new(), kind: Kind::Unknown, phone: false }
+        Guest { id, name: String::new(), kind: Kind::Unknown, phone: false, form: FORM_UNKNOWN }
     }
 }
 
@@ -307,12 +344,17 @@ const GUESTS_MARKED: u8 = 2;
 const GUESTS_NAMED: u8 = 3;
 const GUESTS_KINDS: u8 = 4;
 const GUESTS_FLAGS: u8 = 5;
-/// Flags bit: the guest is a phone.
+/// Flags bit 0: the guest is a mobile device (phone or tablet).
 const GUEST_PHONE: u8 = 1;
+/// Flags bits 1..=3: hardware form factor (`FORM_*`, 0..=4).
+const GUEST_FORM_SHIFT: u8 = 1;
+const GUEST_FORM_MASK: u8 = 0x07 << GUEST_FORM_SHIFT;
 
 impl Guest {
     fn flags(&self) -> u8 {
-        if self.phone { GUEST_PHONE } else { 0 }
+        let phone_bit = if self.phone || matches!(self.form, FORM_PHONE | FORM_TABLET) { GUEST_PHONE } else { 0 };
+        let form_bits = (self.form.min(FORM_TABLET) & 0x07) << GUEST_FORM_SHIFT;
+        phone_bit | form_bits
     }
 }
 /// Longest guest name kept (bytes, keeps the header compact).
@@ -348,7 +390,7 @@ impl GuestsRequest {
         let guests: Vec<Guest> = guests
             .iter()
             .take(MAX_GUESTS)
-            .map(|g| Guest { id: g.id, name: cut(&g.name, MAX_GUEST_NAME), kind: g.kind, phone: g.phone })
+            .map(|g| Guest { id: g.id, name: cut(&g.name, MAX_GUEST_NAME), kind: g.kind, phone: g.phone, form: g.form })
             .collect();
         let nonce = random_key();
         let version = Self::version_for(&guests);
@@ -358,7 +400,7 @@ impl GuestsRequest {
     }
 
     fn version_for(guests: &[Guest]) -> u8 {
-        if guests.iter().any(|g| g.phone) {
+        if guests.iter().any(|g| g.flags() != 0) {
             GUESTS_FLAGS
         } else if guests.iter().any(|g| g.kind != Kind::Unknown) {
             GUESTS_KINDS
@@ -407,7 +449,7 @@ impl GuestsRequest {
                 return Err(Error::Length);
             }
             let id = PublicKey::from_bytes(&g).map_err(|_| Error::Field("guest key"))?;
-            let (mut name, mut kind, mut phone) = (String::new(), Kind::Unknown, false);
+            let (mut name, mut kind, mut phone, mut form) = (String::new(), Kind::Unknown, false, FORM_UNKNOWN);
             match version {
                 GUESTS_MARKED => extra.push(r.u8()?),
                 GUESTS_NAMED | GUESTS_KINDS | GUESTS_FLAGS => {
@@ -421,13 +463,15 @@ impl GuestsRequest {
                     }
                     if version == GUESTS_FLAGS {
                         let f = r.u8()?;
-                        phone = f & GUEST_PHONE != 0;
+                        let raw_form = (f & GUEST_FORM_MASK) >> GUEST_FORM_SHIFT;
+                        form = if raw_form <= FORM_TABLET { raw_form } else { FORM_UNKNOWN };
+                        phone = (f & GUEST_PHONE != 0) || matches!(form, FORM_PHONE | FORM_TABLET);
                         extra.push(f);
                     }
                 }
                 _ => {}
             }
-            guests.push(Guest { id, name, kind, phone });
+            guests.push(Guest { id, name, kind, phone, form });
         }
         r.finish()?;
         device
@@ -759,6 +803,24 @@ mod tests {
         let n = v.len();
         v[n - 1] = GUEST_PHONE;
         assert_eq!(GuestsRequest::decode(&text::encode(GUESTS_PREFIX, &v)), Err(Error::Signature));
+    }
+
+    #[test]
+    fn guests_version_5_round_trips_all_device_forms() {
+        let guests = [
+            Guest::new(key(2).public(), "Study PC", Kind::Mine).with_form(FORM_DESKTOP),
+            Guest::new(key(3).public(), "ThinkPad", Kind::Mine).with_form(FORM_LAPTOP),
+            Guest::new(key(4).public(), "Phone", Kind::Mine).with_form(FORM_PHONE),
+            Guest::new(key(5).public(), "Pad", Kind::Mine).with_form(FORM_TABLET),
+        ];
+        let r = GuestsRequest::new(&key(1), 1_000, &guests);
+        assert_eq!(text::decode(GUESTS_PREFIX, &r.encode()).unwrap()[0], GUESTS_FLAGS);
+        let d = GuestsRequest::decode(&r.encode()).unwrap();
+        assert_eq!(d.guests, guests);
+        assert!(!d.guests[0].phone && d.guests[0].form == FORM_DESKTOP);
+        assert!(!d.guests[1].phone && d.guests[1].form == FORM_LAPTOP);
+        assert!(d.guests[2].phone && d.guests[2].form == FORM_PHONE);
+        assert!(d.guests[3].phone && d.guests[3].form == FORM_TABLET);
     }
 
     #[test]

@@ -24,6 +24,8 @@ pub struct Snap {
     pub me: String,
     /// The node runs in the service's helper.
     pub service: bool,
+    /// Local hardware form factor (`rc_proto::proto::FORM_*`).
+    pub form: u8,
     pub name: String,
     /// The name set in the settings (empty: the computer name).
     pub set_name: String,
@@ -34,8 +36,12 @@ pub struct Snap {
     pub lock: bool,
     pub awake: bool,
     pub language: crate::i18n::LangPref,
+    pub theme: crate::theme::ThemePref,
+    pub theme_axes: crate::theme::ThemeAxes,
     /// 只被控: no way of controlling other devices in the window.
     pub host_only: bool,
+    /// User dismissed the lobby banner suggesting enabling Windows transparency effects.
+    pub hide_trans_tip: bool,
     /// Own relays, tried in turn.
     pub relays: Vec<Relay>,
     pub hosting: Option<String>,
@@ -106,6 +112,7 @@ pub struct Note {
 pub struct Code {
     pub token: String,
     pub age_s: u64,
+    pub text: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -129,6 +136,7 @@ pub struct Dev {
     pub name: String,
     pub ask: Ask,
     pub phone: bool,
+    pub form: u8,
 }
 
 /// A request to remember each other, while it waits for an answer.
@@ -141,9 +149,67 @@ pub enum Ask {
     In,
 }
 
-fn parse_snap(text: &str) -> (Snap, bool) {
+/// Built with `--features preview`: see `Cargo.toml`.
+pub const PREVIEW: bool = cfg!(feature = "preview");
+
+/// The preview's made-up devices, one of each kind the list draws.
+fn preview_snap() -> String {
+    let id = |n: u8| SecretKey::from_bytes(&[n; 32]).public();
+    let mut t = format!("me\t{}\t0\t{}\n", id(9), crate::discovery::local_device_form());
+    t.push_str("settings\t主力机\t主力机\t1\t1\t0\t0\t0\tzh\t0\tauto\n");
+    t.push_str("relay\thttps://relay-a.example.com\thome\t\t23\n");
+    t.push_str("relay\thttps://relay-b.example.com\ton\t\t41\n");
+    // (n, listed, auto, status, rtt, path, on_lan, name, ask, phone, form)
+    let devs = [
+        (1, "1", "1", "online", "9.0", "1", "0", "笔记本", "-", "0", "2"),
+        (2, "1", "1", "online", "12.0", "1", "0", "我的手机", "-", "1", "3"),
+        (3, "1", "1", "online", "4.0", "1", "0", "无头服务器", "-", "0", "1"),
+        (4, "1", "0", "online", "3.0", "1", "0", "台式机", "-", "0", "1"),
+        (5, "1", "0", "unreachable", "0", "0", "0", "公司电脑", "-", "0", "1"),
+        (6, "0", "0", "online", "1.0", "1", "1", "书房笔记本", "in", "0", "2"),
+    ];
+    // `RC_PREVIEW_EMPTY=1`: no devices (the empty page); `RC_PREVIEW_STATES=1`:
+    // more of what a card can show (see `Backend::start`).
+    if std::env::var_os("RC_PREVIEW_EMPTY").is_some() {
+        return t;
+    }
+    for (n, listed, auto, st, rtt, path, lan, name, ask, phone, form) in devs {
+        t.push_str(&format!("dev\t{}\t{listed}\t{auto}\tlan\t{st}\t{rtt}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\n", id(n)));
+    }
+    if std::env::var_os("RC_PREVIEW_STATES").is_some() {
+        t.push_str(&format!("dev\t{}\t0\t0\tlan\tonline\t2.0\t1\t1\t会议室电脑\t-\t0\t1\n", id(7)));
+        t.push_str(&format!("dev\t{}\t1\t0\tlan\toffline\t0\t0\t0\t旧笔记本\t-\t0\t2\n", id(8)));
+        t.push_str("asking\t台式机\n");
+        let (tok_a, txt_a) = preview_make_code([0xA1; 8]);
+        let (tok_b, txt_b) = preview_make_code([0xB2; 8]);
+        t.push_str(&format!("code\t{tok_a}\t40\t{txt_a}\n"));
+        t.push_str(&format!("code\t{tok_b}\t900\t{txt_b}\n"));
+    }
+    t
+}
+
+/// Builds a structurally valid `rc1...` connection code for preview builds.
+fn preview_make_code(token: [u8; 8]) -> (String, String) {
+    let device = SecretKey::from_bytes(&[9; 32]).public();
+    let code = rc_ident::conn_code::ConnCode {
+        device,
+        token,
+        find: rc_ident::conn_code::Find::Public(0),
+        addrs: vec!["192.168.1.42:51420".parse().unwrap()],
+    };
+    let mut tok_hex = String::with_capacity(16);
+    for b in token {
+        use std::fmt::Write;
+        let _ = write!(&mut tok_hex, "{b:02x}");
+    }
+    (tok_hex, code.encode())
+}
+
+fn parse_snap(text: &str) -> (Snap, bool, bool, bool) {
     let mut s = Snap::default();
     let mut has_lang = false;
+    let mut has_theme = false;
+    let mut has_axes = false;
     for line in text.lines() {
         let f: Vec<&str> = line.split('\t').collect();
         let g = |i: usize| f.get(i).copied().unwrap_or("").to_string();
@@ -151,6 +217,7 @@ fn parse_snap(text: &str) -> (Snap, bool) {
             "me" => {
                 s.me = g(1);
                 s.service = g(2) == "1";
+                s.form = g(3).parse().unwrap_or(0);
             }
             "settings" => {
                 s.name = g(1);
@@ -164,13 +231,24 @@ fn parse_snap(text: &str) -> (Snap, bool) {
                     has_lang = true;
                 }
                 s.host_only = on(9);
+                let theme_field = g(10);
+                if !theme_field.is_empty() {
+                    s.theme = crate::theme::ThemePref::parse(&theme_field);
+                    has_theme = true;
+                }
+                s.hide_trans_tip = on(11);
+                let axes_field = g(12);
+                if let Some(a) = crate::theme::ThemeAxes::parse(&axes_field) {
+                    s.theme_axes = a;
+                    has_axes = true;
+                }
             }
             "relay" => s.relays.push(Relay { url: g(1), state: g(2), via: g(3), rtt_ms: g(4).parse().ok() }),
             "hosting" => s.hosting = Some(g(2)),
             "asking" => s.asking = Some(g(1)),
             "notice" => s.notice = Some((g(1), g(2))),
             "suggest" => s.suggest = Some(g(1)),
-            "code" => s.codes.push(Code { token: g(1), age_s: g(2).parse().unwrap_or(0) }),
+            "code" => s.codes.push(Code { token: g(1), age_s: g(2).parse().unwrap_or(0), text: g(3) }),
             "dev" => {
                 let Ok(id) = g(1).parse() else { continue };
                 let st = g(5);
@@ -198,6 +276,7 @@ fn parse_snap(text: &str) -> (Snap, bool) {
                         _ => Ask::None,
                     },
                     phone: g(11) == "1",
+                    form: g(12).parse().unwrap_or(0),
                 });
             }
             "vdriver" => {
@@ -228,7 +307,7 @@ fn parse_snap(text: &str) -> (Snap, bool) {
             _ => {}
         }
     }
-    (s, has_lang)
+    (s, has_lang, has_theme, has_axes)
 }
 
 #[allow(dead_code)]
@@ -486,11 +565,17 @@ impl Sh {
                 Ok(text) => {
                     remote_failing = None;
                     *self.trouble.lock().unwrap() = None;
-                    let (s, has_lang) = parse_snap(&text);
+                    let (s, has_lang, has_theme, has_axes) = parse_snap(&text);
                     let mut cur = self.snap.lock().unwrap();
                     if self.snap_gen.load(Ordering::SeqCst) == seq {
                         if has_lang {
                             crate::i18n::set_pref(s.language);
+                        }
+                        if has_theme && crate::theme::set_pref(s.theme) {
+                            super::host::refresh_frame();
+                        }
+                        if has_axes {
+                            crate::theme::set_axes(s.theme_axes);
                         }
                         if *cur != s {
                             *cur = s;
@@ -548,6 +633,33 @@ impl Backend {
             visible: visible.into(),
             shown: Default::default(),
         });
+        if PREVIEW {
+            *sh.trouble.lock().unwrap() = None;
+            let mut snap = parse_snap(&preview_snap()).0;
+            snap.theme = crate::theme::pref();
+            *sh.snap.lock().unwrap() = snap;
+            if std::env::var_os("RC_PREVIEW_STATES").is_some() {
+                // 笔记本 controlled, 台式机 waiting for its user; 无头服务器
+                // controlled, dropping into a reconnect after 3 s.
+                let id = |n: u8| SecretKey::from_bytes(&[n; 32]).public();
+                let entry = |name: &str, state| SessionEntry { name: name.into(), state, since: Instant::now(), child_pid: None, cancelled: false };
+                let mut s = sh.sessions.lock().unwrap();
+                s.insert(id(1), entry("笔记本", SessionState::Connected));
+                s.insert(id(3), entry("无头服务器", SessionState::Connected));
+                s.insert(id(4), entry("台式机", SessionState::Waiting));
+                drop(s);
+                let s2 = sh.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(3));
+                    if let Some(e) = s2.sessions.lock().unwrap().get_mut(&id(3)) {
+                        e.state = SessionState::Connecting;
+                    }
+                    s2.changed();
+                });
+            }
+            log!("lobby: preview: made-up devices, no node, no service");
+            return Ok(Backend { sh });
+        }
         if !own_node && service_up() {
             log!("lobby: the service runs: talking to it");
             *sh.mode.lock().unwrap() = Mode::Remote;
@@ -586,6 +698,53 @@ impl Backend {
         *self.sh.repaint.lock().unwrap() = Some(Box::new(f));
     }
 
+    /// The preview's answer to anything that would act on the computer.
+    pub fn preview_only(&self) {
+        self.sh.note(Tone::Info, crate::i18n::tr("预览版不执行这个操作", "The preview does not do this"));
+    }
+
+    /// The preview's stand-in for a device asking to control this computer:
+    /// the lobby's banner and the real confirmation popup, its answer only
+    /// shown as a note. Again while it is open: the popup pulses.
+    #[cfg(feature = "preview")]
+    pub fn preview_incoming(&self, name: &str) {
+        if self.sh.snap.lock().unwrap().asking.is_some() {
+            crate::consent::peek();
+            return;
+        }
+        self.sh.snap.lock().unwrap().asking = Some(name.to_string());
+        self.sh.changed();
+        let asking = crate::consent::ask(name, crate::consent::Kind::Trusted, Duration::from_secs(30));
+        let sh = self.sh.clone();
+        let _ = std::thread::Builder::new().name("preview-ask".into()).spawn(move || {
+            let answer = asking.rx.blocking_recv().unwrap_or(crate::consent::Answer::Cancelled);
+            sh.snap.lock().unwrap().asking = None;
+            sh.note(Tone::Info, format!("{}: {answer:?}", crate::i18n::tr("预览：弹窗的回答", "Preview: the popup said")));
+        });
+    }
+
+    /// Toggles the real host "being controlled" floating dark-glass capsule in preview builds.
+    #[cfg(feature = "preview")]
+    pub fn preview_ctlbar(&self, name: &str) {
+        static BAR: Mutex<Option<crate::ctlbar::Bar>> = Mutex::new(None);
+        let mut slot = BAR.lock().unwrap();
+        if slot.take().is_some() {
+            self.sh.snap.lock().unwrap().hosting = None;
+            self.sh.changed();
+            return;
+        }
+        self.sh.snap.lock().unwrap().hosting = Some(name.to_string());
+        self.sh.changed();
+        let sh = self.sh.clone();
+        *slot = Some(crate::ctlbar::show(name, move || {
+            if let Ok(mut g) = BAR.lock() {
+                g.take();
+            }
+            sh.snap.lock().unwrap().hosting = None;
+            sh.note(Tone::Info, crate::i18n::tr("预览：已断开被控", "Preview: host session ended"));
+        }));
+    }
+
     pub fn snap(&self) -> Snap {
         self.sh.snap.lock().unwrap().clone()
     }
@@ -615,6 +774,13 @@ impl Backend {
 
     /// A request whose answer only matters if it failed (shown as a notice).
     pub fn act(&self, line: &str) {
+        if PREVIEW
+            && let Some(tok) = line.strip_prefix("revoke\t")
+        {
+            self.sh.snap.lock().unwrap().codes.retain(|c| c.token != tok);
+            self.sh.changed();
+            return;
+        }
         self.sh.snap_gen.fetch_add(1, Ordering::SeqCst);
         if let Err(e) = self.sh.request(line) {
             self.sh.note(Tone::Err, format!("{e:#}"));
@@ -623,6 +789,14 @@ impl Backend {
     }
 
     pub fn request(&self, line: &str) -> Result<String> {
+        if PREVIEW && line == "code" {
+            let mut token = [0u8; 8];
+            let _ = getrandom::fill(&mut token);
+            let (tok_hex, text) = preview_make_code(token);
+            self.sh.snap.lock().unwrap().codes.push(Code { token: tok_hex, age_s: 0, text: text.clone() });
+            self.sh.changed();
+            return Ok(text);
+        }
         self.sh.snap_gen.fetch_add(1, Ordering::SeqCst);
         let r = self.sh.request(line);
         self.refresh();
@@ -697,7 +871,34 @@ impl Backend {
 
     pub fn set_language(&self, lang: crate::i18n::LangPref) {
         crate::i18n::set_pref(lang);
+        if PREVIEW {
+            self.sh.snap.lock().unwrap().language = lang;
+            self.sh.changed();
+            return;
+        }
         self.act(&format!("set-language\t{}", lang.as_str()));
+    }
+
+    pub fn set_theme(&self, pref: crate::theme::ThemePref) {
+        if crate::theme::set_pref(pref) {
+            super::host::refresh_frame();
+        }
+        if PREVIEW {
+            self.sh.snap.lock().unwrap().theme = pref;
+            self.sh.changed();
+            return;
+        }
+        self.act(&format!("set-theme\t{}", pref.as_str()));
+    }
+
+    pub fn set_theme_axes(&self, axes: crate::theme::ThemeAxes) {
+        crate::theme::set_axes(axes);
+        if PREVIEW {
+            self.sh.snap.lock().unwrap().theme_axes = axes;
+            self.sh.changed();
+            return;
+        }
+        self.act(&format!("set-theme-axes\t{}", axes.as_str()));
     }
 
     /// Takes a new snapshot now rather than at the next poll.
@@ -705,11 +906,17 @@ impl Backend {
         let seq = self.sh.snap_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let ask = self.sh.snapshot_query();
         if let Ok(t) = self.sh.request(&ask) {
-            let (s, has_lang) = parse_snap(&t);
+            let (s, has_lang, has_theme, has_axes) = parse_snap(&t);
             let mut cur = self.sh.snap.lock().unwrap();
             if self.sh.snap_gen.load(Ordering::SeqCst) == seq {
                 if has_lang {
                     crate::i18n::set_pref(s.language);
+                }
+                if has_theme && crate::theme::set_pref(s.theme) {
+                    super::host::refresh_frame();
+                }
+                if has_axes {
+                    crate::theme::set_axes(s.theme_axes);
                 }
                 *cur = s;
             }
@@ -719,6 +926,19 @@ impl Backend {
 
     /// Opens a session window to `id` (one per device).
     pub fn control(&self, id: EndpointId, name: &str) {
+        if PREVIEW {
+            let Ok(exe) = std::env::current_exe() else { return };
+            let mut cmd = std::process::Command::new(exe);
+            cmd.arg("preview-view").arg("--name").arg(name);
+            if name.contains("无头") {
+                cmd.arg("--no-display");
+            }
+            cmd.env("RC_PREVIEW_THEME", if crate::theme::light() { "light" } else { "dark" });
+            if let Err(e) = cmd.spawn() {
+                self.sh.note(Tone::Err, format!("{e}"));
+            }
+            return;
+        }
         {
             let mut s = self.sh.sessions.lock().unwrap();
             if s.contains_key(&id) {
@@ -781,6 +1001,9 @@ impl Backend {
 
     /// Installs (`true`) or removes the service: one UAC prompt.
     pub fn service(&self, install: bool) {
+        if PREVIEW {
+            return self.preview_only();
+        }
         *self.sh.busy.lock().unwrap() = Some(
             if install {
                 crate::i18n::tr(
@@ -879,6 +1102,9 @@ impl Backend {
     }
 
     pub fn vdisplay_driver(&self, install: bool, service_running: bool) {
+        if PREVIEW {
+            return self.preview_only();
+        }
         if self.sh.vdisplay_busy.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -1064,6 +1290,9 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str) -> Result<()> {
             }
             e.child_pid = Some(child.id());
         }
+    }
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(child.id());
     }
     {
         let mut stdin = child.stdin.take().expect("piped");
@@ -1263,5 +1492,17 @@ mod tests {
         assert!(snap.devs[0].phone);
         assert!(!snap.devs[1].phone);
         assert!(!snap.devs[2].phone);
+    }
+
+    #[test]
+    fn parse_snap_reads_self_form_and_defaults_unknown() {
+        let me = SecretKey::from_bytes(&[9u8; 32]).public();
+        let with_form = parse(&format!("me\t{me}\t1\t{}\n", rc_proto::proto::FORM_LAPTOP));
+        assert_eq!(with_form.form, rc_proto::proto::FORM_LAPTOP);
+        assert!(with_form.service);
+
+        let legacy = parse(&format!("me\t{me}\t0\n"));
+        assert_eq!(legacy.form, rc_proto::proto::FORM_UNKNOWN);
+        assert!(!legacy.service);
     }
 }

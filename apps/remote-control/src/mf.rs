@@ -346,6 +346,23 @@ pub fn nal_types(b: &[u8], codec: Codec) -> Vec<u8> {
     out
 }
 
+/// Whether an Annex B byte stream contains a stream header NAL unit
+/// (SPS for H.264, VPS for HEVC), without allocating or scanning past the first match.
+pub fn has_stream_header(b: &[u8], codec: Codec) -> bool {
+    let mut i = 0;
+    while i + 3 < b.len() {
+        if b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1 {
+            if codec.is_stream_header(codec.nal_type(b[i + 3])) {
+                return true;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -389,5 +406,39 @@ mod tests {
         let removed = super::strip_filler_nalus(&mut hevc, Codec::Hevc);
         assert_eq!(removed, 9);
         assert_eq!(hevc, vec![0, 0, 0, 1, 0x40, 0x01, 0xaa, 0, 0, 1, 0x26, 0x01, 0xbb]);
+    }
+
+    #[test]
+    fn has_stream_header_matches_nal_types() {
+        use super::Codec;
+        let cases: &[&[u8]] = &[
+            &[],
+            &[0, 0, 1],
+            &[1, 2, 3, 4, 5],
+            // H.264 P-frame only
+            &[0, 0, 0, 1, 0x41, 0x9a, 0x24],
+            // H.264 IDR without SPS
+            &[0, 0, 0, 1, 0x65, 0x88, 0x84],
+            // H.264 SPS (4-byte start code) + PPS + IDR
+            &[0, 0, 0, 1, 0x67, 0x64, 0x00, 0, 0, 1, 0x68, 0xee, 0, 0, 0, 1, 0x65, 0x88],
+            // H.264 AUD + SPS (3-byte start code)
+            &[0, 0, 1, 0x09, 0x10, 0, 0, 1, 0x67, 0x42],
+            // Back-to-back start code edge case
+            &[0, 0, 1, 0, 0, 1, 0x67, 0x42],
+            // HEVC IDR without VPS
+            &[0, 0, 0, 1, 0x26, 0x01, 0xaa],
+            // HEVC SPS + PPS without VPS
+            &[0, 0, 0, 1, 0x42, 0x01, 0, 0, 1, 0x44, 0x01],
+            // HEVC VPS + SPS + PPS + IDR
+            &[0, 0, 0, 1, 0x40, 0x01, 0, 0, 1, 0x42, 0x01, 0, 0, 1, 0x44, 0x01, 0, 0, 1, 0x26, 0x01],
+            // HEVC AUD followed by VPS
+            &[0, 0, 1, 0x46, 0x01, 0x50, 0, 0, 0, 1, 0x40, 0x01],
+        ];
+        for &b in cases {
+            for codec in [Codec::H264, Codec::Hevc] {
+                let expected = super::nal_types(b, codec).iter().any(|&t| codec.is_stream_header(t));
+                assert_eq!(super::has_stream_header(b, codec), expected, "codec={codec:?}, bytes={b:02x?}");
+            }
+        }
     }
 }

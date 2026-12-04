@@ -658,4 +658,51 @@ mod tests {
         assert!(outcome2.is_ok(), "expected Ok, but got {outcome2:?}");
         assert!(outcome3.is_ok(), "expected Ok, but got {outcome3:?}");
     }
+
+    #[tokio::test]
+    async fn try_direct_addr_records_path_on_existing_actor() {
+        let (mut remote_map, _shutdown_token, _guards) = make_remote_map();
+        let eid = SecretKey::from_bytes(&[7u8; 32]).public();
+        let relay_url: RelayUrl = "https://relay.example.invalid".parse().unwrap();
+        let lan_addr: SocketAddr = "192.168.1.42:12345".parse().unwrap();
+
+        // No actor exists yet; looking up senders must not spawn one.
+        assert!(remote_map.senders().get(&eid).is_none());
+
+        // Spawn an actor with a relay address.
+        let (tx, rx) = oneshot::channel();
+        remote_map
+            .resolve_remote(
+                EndpointAddr::from_parts(eid, [TransportAddr::Relay(relay_url)]),
+                tx,
+            )
+            .await;
+        assert!(rx.await.expect("resolve reply").is_ok());
+
+        // Feed the discovered LAN address via the existing sender.
+        let sender = remote_map
+            .senders()
+            .get(&eid)
+            .expect("actor sender must exist");
+        sender
+            .try_send(RemoteStateMessage::TryDirectAddr(lan_addr))
+            .expect("send TryDirectAddr");
+
+        // Query RemoteInfo to confirm the IP address was recorded.
+        let (info_tx, info_rx) = oneshot::channel();
+        sender
+            .send(RemoteStateMessage::RemoteInfo(info_tx))
+            .await
+            .expect("send RemoteInfo");
+        let info = tokio::time::timeout(Duration::from_secs(1), info_rx)
+            .await
+            .expect("RemoteInfo timeout")
+            .expect("RemoteInfo reply");
+        assert!(
+            info.addrs()
+                .any(|a| a.addr() == &TransportAddr::Ip(lan_addr)),
+            "expected {lan_addr} in remote addrs, got {:?}",
+            info.addrs().collect::<Vec<_>>()
+        );
+    }
 }

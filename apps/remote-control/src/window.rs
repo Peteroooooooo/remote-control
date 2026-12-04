@@ -3,8 +3,9 @@
 //! below it the picture, a child window the render thread draws into (see
 //! present.rs). Mouse events on the picture and keyboard events in the
 //! window go to the host.
-//! While the window has focus and input is captured, a low-level keyboard
-//! hook sends system keys (Win, Alt+Tab, Ctrl+Esc) to the host too.
+//! While the window is in full screen, has focus and input is captured, a
+//! low-level keyboard hook sends system keys (Win, Alt+Tab, Ctrl+Esc) to the
+//! host too; in windowed mode system keys and local global hotkeys stay local.
 //! Ctrl+Alt+Shift+Q closes the window (Alt+F4 goes to the host);
 //! Ctrl+Alt+Shift+Z releases keyboard and mouse until the picture is clicked;
 //! Ctrl+Alt+Shift+Left / Right / 1..9 switch the host's display;
@@ -21,20 +22,19 @@ use std::{
 };
 
 use anyhow::{Result, bail};
-use tokio::sync::mpsc::UnboundedSender;
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::Gdi::{
-            BLACK_BRUSH, GetMonitorInfoW, GetStockObject, HBRUSH, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-            MonitorFromWindow, ScreenToClient,
+            BLACK_BRUSH, BeginPaint, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, HBRUSH, InvalidateRect,
+            MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
         },
-        System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
+        System::{LibraryLoader::GetModuleHandleW, Threading::{AttachThreadInput, GetCurrentThreadId}},
         UI::{
             HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi},
             Input::KeyboardAndMouse::{
                 GetAsyncKeyState, GetFocus, GetKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, ReleaseCapture,
-                SetCapture, SetFocus, VK_CONTROL, VK_END, VK_MENU, VK_SHIFT,
+                SetCapture, SetFocus, VK_CONTROL, VK_END, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
             },
             WindowsAndMessaging::*,
         },
@@ -46,13 +46,14 @@ use crate::{
     cursor::{self, CursorImage},
     keys::{self, KeyRouter, Mods, Route},
     log,
-    proto::{MonitorDesc, Msg, VDRIVER_NOT_INSTALLED},
+    proto::{MonitorDesc, Msg, VDRIVER_NOT_INSTALLED, WIN_WATCH_LIST, WIN_WATCH_OFF, WindowDesc},
     theme,
+    view::CtrlTx,
     vp::letterbox,
 };
 
 pub struct WindowState {
-    pub ctrl: UnboundedSender<Msg>,
+    pub ctrl: CtrlTx,
     /// Size of the streamed picture, for mapping the pointer.
     pub stream: Mutex<(u32, u32)>,
     pub closed: AtomicBool,
@@ -69,7 +70,7 @@ pub struct WindowState {
 pub const HOOK_TEST_MARK: usize = 0x5243_4B54;
 
 impl WindowState {
-    pub fn new(ctrl: UnboundedSender<Msg>, stream: (u32, u32), input: bool, hook_test: bool) -> Arc<WindowState> {
+    pub fn new(ctrl: CtrlTx, stream: (u32, u32), input: bool, hook_test: bool) -> Arc<WindowState> {
         Arc::new(WindowState {
             ctrl,
             stream: Mutex::new(stream),
@@ -87,8 +88,15 @@ static STATE: OnceLock<Arc<WindowState>> = OnceLock::new();
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 /// The picture: a child window below the title bar (all of the window in full screen).
 static PICTURE: AtomicIsize = AtomicIsize::new(0);
+#[cfg(feature = "preview")]
+static PREVIEW_MODE: AtomicBool = AtomicBool::new(false);
 /// Where `--cursor-dump` saves a picture of each cursor built (for tests).
 static CURSOR_DUMP: OnceLock<PathBuf> = OnceLock::new();
+
+#[cfg(feature = "preview")]
+pub fn set_preview_mode() {
+    PREVIEW_MODE.store(true, Ordering::Relaxed);
+}
 
 /// Posted by the keyboard hook after Ctrl+Alt+Shift+Z.
 const WM_APP_RELEASE: u32 = WM_APP + 1;
@@ -171,8 +179,24 @@ static MONITORS: Mutex<(usize, Vec<MonitorDesc>)> = Mutex::new((0, Vec::new()));
 static VDRIVER: Mutex<(u8, String)> = Mutex::new((VDRIVER_NOT_INSTALLED, String::new()));
 /// Last virtual display error sent by host (`Msg::VirtualDisplayError`).
 static VDISP_ERR: Mutex<Option<String>> = Mutex::new(None);
+/// True when host privacy screen is active (`Msg::PrivacyScreenState`).
+static PRIVACY_SCREEN: AtomicBool = AtomicBool::new(false);
+static PRIVACY_ALLOWED: AtomicBool = AtomicBool::new(true);
+static PRIVACY_REQUEST: Mutex<Option<(bool, std::time::Instant)>> = Mutex::new(None);
+/// Last privacy screen error sent by host (`Msg::PrivacyScreenState`).
+static PRIVACY_ERR: Mutex<Option<String>> = Mutex::new(None);
+/// Visible top-level windows reported by the host (on-demand when the display menu opens).
+static REMOTE_WINDOWS: Mutex<Vec<WindowDesc>> = Mutex::new(Vec::new());
 /// True when host has no display (`HINT_NO_DISPLAY`).
 static NO_DISPLAY: AtomicBool = AtomicBool::new(false);
+/// True once DXGI `Presenter` has presented at least one video frame into `PICTURE`.
+/// Until then, `picture_proc` paints a clean dark canvas in `WM_PAINT` so the
+/// uninitialized child window never shows solid white or lets background windows bleed through.
+static HAS_FRAME: AtomicBool = AtomicBool::new(false);
+
+pub fn mark_frame_shown() {
+    HAS_FRAME.store(true, Ordering::Release);
+}
 /// Host-local cursor position in normalized stream coordinates (0..=65535), when not driven by controller.
 static HOST_CURSOR: Mutex<Option<(u16, u16)>> = Mutex::new(None);
 static HOST_CURSOR_DIRTY: AtomicBool = AtomicBool::new(false);
@@ -312,6 +336,49 @@ pub fn no_display() -> bool {
     NO_DISPLAY.load(Ordering::SeqCst)
 }
 
+pub fn set_privacy_screen(on: bool, error: String, allowed: bool) {
+    *PRIVACY_REQUEST.lock().unwrap() = None;
+    PRIVACY_SCREEN.store(on, Ordering::SeqCst);
+    PRIVACY_ALLOWED.store(allowed, Ordering::SeqCst);
+    *PRIVACY_ERR.lock().unwrap() = (!error.is_empty()).then_some(error);
+    crate::toolbar::on_privacy_changed();
+}
+
+pub fn privacy_screen() -> bool {
+    PRIVACY_SCREEN.load(Ordering::SeqCst)
+}
+
+pub fn privacy_allowed() -> bool {
+    PRIVACY_ALLOWED.load(Ordering::SeqCst)
+}
+
+pub fn privacy_error() -> Option<String> {
+    PRIVACY_ERR.lock().unwrap().clone()
+}
+
+pub fn clear_privacy_error() {
+    *PRIVACY_ERR.lock().unwrap() = None;
+}
+
+pub fn pending_privacy() -> Option<bool> {
+    let mut request = PRIVACY_REQUEST.lock().unwrap();
+    if request.is_some_and(|(_, when)| when.elapsed().as_secs() >= 15) {
+        *request = None;
+        *PRIVACY_ERR.lock().unwrap() = Some(crate::i18n::tr("主机尚未确认，请重试", "No confirmation from host. Try again.").into());
+    }
+    request.map(|(on, _)| on)
+}
+
+pub fn request_privacy_screen(on: bool) {
+    if pending_privacy().is_some() { return; }
+    clear_privacy_error();
+    let mut request = PRIVACY_REQUEST.lock().unwrap();
+    if STATE.get().is_some_and(|s| s.ctrl.send(Msg::SetPrivacyScreen { on }).is_ok()) {
+        *request = Some((on, std::time::Instant::now()));
+    }
+
+}
+
 pub fn send_ctrl(msg: Msg) {
     if let Some(s) = STATE.get() {
         let _ = s.ctrl.send(msg);
@@ -320,6 +387,23 @@ pub fn send_ctrl(msg: Msg) {
 
 pub fn monitors_list() -> (usize, Vec<MonitorDesc>) {
     MONITORS.lock().unwrap().clone()
+}
+
+pub fn set_remote_windows(list: Vec<WindowDesc>) {
+    *REMOTE_WINDOWS.lock().unwrap() = list;
+    crate::toolbar::refresh();
+}
+
+pub fn remote_windows() -> Vec<WindowDesc> {
+    REMOTE_WINDOWS.lock().unwrap().clone()
+}
+
+pub fn request_remote_windows(on: bool) {
+    send_ctrl(Msg::WatchWindows { mode: if on { WIN_WATCH_LIST } else { WIN_WATCH_OFF } });
+}
+
+pub fn move_window_to_monitor(hwnd: u64, monitor: usize) {
+    send_ctrl(Msg::MoveWindowToMonitor { hwnd, monitor: monitor.min(255) as u8 });
 }
 
 pub fn select_monitor_index(index: usize) {
@@ -461,6 +545,7 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
     if STATE.set(state).is_err() {
         bail!("only one session window per process");
     }
+    HAS_FRAME.store(false, Ordering::Release);
     unsafe {
         let inst = GetModuleHandleW(None)?;
         let class = w!("remote-control-session");
@@ -520,15 +605,43 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
             None,
         )?;
         PICTURE.store(pic.0 as isize, Ordering::Relaxed);
-        // Coloured while still hidden, so the light frame never flashes.
-        theme::frame(hwnd, theme::CHROME);
+        // Coloured while still hidden, so the wrong frame tone never flashes.
+        theme::viewer_frame(hwnd, crate::toolbar::caption_bg());
         theme::system_corners(hwnd);
         let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
         crate::toolbar::create(hwnd);
         place_picture(hwnd);
-        let _ = ShowWindow(hwnd, SW_SHOW);
         set_title(hwnd, title);
+        bring_to_foreground(hwnd);
         Ok(pic)
+    }
+}
+
+/// Shows the newly created session window in front: passes through `STARTUPINFO`,
+/// asks Windows for foreground focus, and if Windows' foreground lock blocks it
+/// (e.g. user switched apps while waiting for remote consent), briefly attaches
+/// to the foreground thread or bounces topmost Z-order so it never opens behind.
+fn bring_to_foreground(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if GetForegroundWindow() == hwnd {
+            return;
+        }
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if !fg.is_invalid() { GetWindowThreadProcessId(fg, None) } else { 0 };
+        if fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool() {
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+        if GetForegroundWindow() != hwnd {
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+            let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
     }
 }
 
@@ -658,6 +771,9 @@ fn toggle_fullscreen_on_ui(hwnd: HWND) {
     unsafe {
         match before {
             Some(wp) => {
+                send(Msg::ReleaseAll);
+                ROUTER.with_borrow_mut(KeyRouter::clear);
+                remove_hook();
                 SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VISIBLE).0 as isize);
                 let _ = SetWindowPlacement(hwnd, &wp);
                 let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
@@ -672,6 +788,13 @@ fn toggle_fullscreen_on_ui(hwnd: HWND) {
                 *FULL.lock().unwrap() = Some(wp);
                 SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_POPUP | WS_CLIPCHILDREN | WS_VISIBLE).0 as isize);
                 let _ = SetWindowPos(hwnd, Some(HWND_TOP), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED);
+                if GetForegroundWindow() == hwnd {
+                    let pic = picture();
+                    if !pic.is_invalid() && GetFocus() != pic {
+                        let _ = SetFocus(Some(pic));
+                    }
+                    install_hook();
+                }
                 log!("full screen on");
             }
         }
@@ -728,8 +851,30 @@ fn hook_on() -> bool {
     HOOK.get().is_some()
 }
 
+/// Low-level keyboard hook is only active in full screen (like Windows mstsc):
+/// windowed mode leaves `Win`, `Alt+Tab`, and local global hotkeys to this PC.
+fn should_install_hook(captured: bool, is_fullscreen: bool) -> bool {
+    captured && is_fullscreen
+}
+
+/// Only hide the local pointer on `Msg::CursorHidden` in full screen; windowed
+/// mode falls back to the local arrow so the user never flies blind.
+fn should_hide_cursor(is_fullscreen: bool) -> bool {
+    is_fullscreen
+}
+
+/// In windowed mode (hook off), keep `Win` and `Win+<key>` chords local so
+/// pressing `Win`, `Win+D`, or `Win+Shift+S` never leaks a Start Menu tap to the host.
+fn is_local_win_chord(vk: u32, pressed: bool, win_down: bool) -> bool {
+    vk == VK_LWIN.0 as u32 || vk == VK_RWIN.0 as u32 || (pressed && win_down)
+}
+
 fn install_hook() {
-    if hook_on() || !captured() {
+    #[cfg(feature = "preview")]
+    if PREVIEW_MODE.load(Ordering::Relaxed) {
+        return;
+    }
+    if hook_on() || !should_install_hook(captured(), fullscreen()) {
         return;
     }
     let r = unsafe {
@@ -785,14 +930,22 @@ fn release() {
     refresh_cursor(picture());
 }
 
+/// Releases any keys currently held on the host (called when a local toolbar
+/// popup takes over keyboard routing so modifiers never stick remotely).
+pub fn release_remote_keys() {
+    send(Msg::ReleaseAll);
+    ROUTER.with_borrow_mut(KeyRouter::clear);
+}
+
 /// The session window lost foreground/activation: release held input, clear
 /// local hook/capture, and restore captured state so switching back resumes control.
+/// Toolbar popups stay open (they are owned non-topmost windows, so other apps
+/// cover them naturally while local screenshot tools can capture them cleanly).
 fn deactivate() {
     send(Msg::ReleaseAll);
     ROUTER.with_borrow_mut(KeyRouter::clear);
     remove_hook();
     release_mouse_capture();
-    crate::toolbar::dismiss();
     if let Some(s) = STATE.get()
         && s.input
     {
@@ -834,7 +987,7 @@ fn remote_hcursor() -> (Option<Option<HCURSOR>>, Vec<HCURSOR>) {
     let mut to_destroy = drain_evicted_built(&evicted);
     let id = match c.shown {
         Shown::Local => return (None, to_destroy),
-        Shown::Hidden => return (Some(None), to_destroy),
+        Shown::Hidden => return (if should_hide_cursor(fullscreen()) { Some(None) } else { None }, to_destroy),
         Shown::Remote(id) => id,
     };
     let stream = STATE.get().map(|s| *s.stream.lock().unwrap()).unwrap_or((1, 1));
@@ -894,7 +1047,7 @@ fn set_cursor(lparam: LPARAM) -> bool {
     // Inactive or released input means the pointer is the local one again; watching
     // only (no input) still shows the host's cursor.
     let local = STATE.get().is_some_and(|s| s.input) && !active();
-    if (lparam.0 & 0xffff) as u32 != HTCLIENT || local || crate::toolbar::has_modal_popup() {
+    if (lparam.0 & 0xffff) as u32 != HTCLIENT || local || crate::toolbar::has_modal_popup() || crate::toolbar::has_popup() {
         return false;
     }
     let (res, to_destroy) = remote_hcursor();
@@ -923,13 +1076,13 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
 /// True to keep the event from the local system.
 fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
     let hwnd = hwnd();
-    if crate::toolbar::wants_keyboard() {
+    if crate::toolbar::wants_keyboard() || crate::toolbar::has_popup() {
         return false;
     }
     let test = STATE.get().is_some_and(|s| s.hook_test) && kb.dwExtraInfo == HOOK_TEST_MARK;
     // Injected events include a host on this same computer replaying our own
     // keys; sending them again would loop.
-    if (kb.flags.0 & (LLKHF_INJECTED.0 | LLKHF_LOWER_IL_INJECTED.0) != 0 && !test) || !active() {
+    if (kb.flags.0 & (LLKHF_INJECTED.0 | LLKHF_LOWER_IL_INJECTED.0) != 0 && !test) || !active() || !fullscreen() {
         return false;
     }
     let down = kb.flags.0 & LLKHF_UP.0 == 0;
@@ -983,7 +1136,7 @@ fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
 }
 
 fn mouse_move(hwnd: HWND, lparam: LPARAM) {
-    if !active() {
+    if !active() || crate::toolbar::has_popup() {
         return;
     }
     let (x, y) = to_stream(hwnd, lparam);
@@ -1060,6 +1213,9 @@ fn key(wparam: WPARAM, lparam: LPARAM, pressed: bool) -> bool {
     if hook_on() {
         return true;
     }
+    if is_local_win_chord(vk, pressed, down(VK_LWIN) || down(VK_RWIN)) {
+        return false;
+    }
     if hotkey && vk == 'Z' as u32 {
         release();
         return true;
@@ -1086,18 +1242,112 @@ fn key(wparam: WPARAM, lparam: LPARAM, pressed: bool) -> bool {
     true
 }
 
+#[cfg(feature = "preview")]
+fn paint_preview_desktop(hwnd: HWND) {
+    use crate::gdi::{Canvas, rect, rgb};
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut r);
+    }
+    let (w, h) = (r.right.max(1), r.bottom.max(1));
+    let px = crate::gdi::scale(hwnd);
+    let mut c = Canvas::begin_top(hwnd, rgb(0x161b26), h);
+    if no_display() {
+        return;
+    }
+    // Soft dusk-blue multi-band wallpaper so dark-glass alpha shows clearly.
+    let bands = 16;
+    for i in 0..bands {
+        let y0 = h * i / bands;
+        let y1 = h * (i + 1) / bands;
+        let t = i as f32 / (bands - 1) as f32;
+        let mix = |a: u32, b: u32| (a as f32 + (b as f32 - a as f32) * t).round() as u32;
+        let col = (mix(0x1e, 0x2b) << 16) | (mix(0x28, 0x3b) << 8) | mix(0x42, 0x5c);
+        c.fill(&rect(0, y0, w, y1), rgb(col));
+    }
+    // Simulated desktop app window in the middle.
+    let mw = (w * 3 / 5).clamp(px(360), px(760)).min(w - px(48));
+    let mh = (h * 3 / 5).clamp(px(220), px(460)).min(h - px(96));
+    let ml = (w - mw) / 2;
+    let mt = (h - px(44) - mh) / 2;
+    let win_r = rect(ml, mt, ml + mw, mt + mh);
+    c.round(&win_r, px(12), Some(rgb(0xf4f5f8)), Some((rgb(0xd4d8e2), 1)));
+    let bar_h = px(32);
+    c.fill(&rect(ml + 1, mt + bar_h, ml + mw - 1, mt + bar_h + 1), rgb(0xe1e4ec));
+    let f = c.font(px(12), false);
+    let title = format!("{} — 模拟远程桌面（按 F11 可切换全屏预览）", name());
+    c.text(&rect(ml + px(14), mt, ml + mw - px(14), mt + bar_h), &title, f, rgb(0x3a3d47), false);
+    // Subtle mock document lines inside the remote window.
+    for row in 0..6 {
+        let ly = mt + bar_h + px(22) + row * px(22);
+        if ly + px(10) >= win_r.bottom - px(16) {
+            break;
+        }
+        let frac = [72, 58, 84, 46, 68, 52][row as usize];
+        let lw = (mw - px(40)) * frac / 100;
+        c.round(&rect(ml + px(20), ly, ml + px(20) + lw, ly + px(9)), px(4), Some(rgb(0xe2e5ee)), None);
+    }
+    // Bottom taskbar strip.
+    let tb_h = px(42);
+    c.fill(&rect(0, h - tb_h, w, h), rgb(0x14171f));
+    c.fill(&rect(0, h - tb_h, w, h - tb_h + 1), rgb(0x2a2f3c));
+    let pill_w = px(180);
+    c.round(
+        &rect((w - pill_w) / 2, h - tb_h + px(8), (w + pill_w) / 2, h - px(8)),
+        px(6),
+        Some(rgb(0x232836)),
+        None,
+    );
+}
+
 unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    #[cfg(feature = "preview")]
+    if PREVIEW_MODE.load(Ordering::Relaxed) {
+        match msg {
+            WM_PAINT => {
+                paint_preview_desktop(hwnd);
+                return LRESULT(0);
+            }
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_SIZE => {
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                return LRESULT(0);
+            }
+            WM_KEYDOWN => {
+                if !crate::toolbar::wants_keyboard() && !crate::toolbar::has_popup() {
+                    if wparam.0 == windows::Win32::UI::Input::KeyboardAndMouse::VK_F11.0 as usize
+                        || (wparam.0 == VK_ESCAPE.0 as usize && fullscreen())
+                    {
+                        toggle_fullscreen();
+                        return LRESULT(0);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     match msg {
         WM_MOUSEMOVE => mouse_move(hwnd, lparam),
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP
         | WM_XBUTTONDOWN | WM_XBUTTONUP => {
             if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
-                crate::toolbar::dismiss();
+                if crate::toolbar::dismiss() {
+                    let bit = match msg {
+                        WM_LBUTTONDOWN => 1u8 << 0,
+                        WM_RBUTTONDOWN => 1u8 << 1,
+                        _ => 1u8 << 2,
+                    };
+                    SKIP_UP.set(SKIP_UP.get() | bit);
+                    refresh_cursor(hwnd);
+                    return LRESULT(0);
+                }
                 if crate::toolbar::has_modal_popup() {
                     return LRESULT(0);
                 }
             }
-            if crate::toolbar::has_modal_popup() {
+            if crate::toolbar::has_modal_popup() || crate::toolbar::has_popup() {
                 return LRESULT(0);
             }
             button(hwnd, msg, wparam, lparam);
@@ -1106,7 +1356,7 @@ unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             }
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-            if active() && !crate::toolbar::has_modal_popup() {
+            if active() && !crate::toolbar::has_modal_popup() && !crate::toolbar::has_popup() {
                 let delta = ((wparam.0 >> 16) & 0xffff) as u16 as i16;
                 send(Msg::Wheel { delta, horizontal: msg == WM_MOUSEHWHEEL });
             }
@@ -1126,6 +1376,14 @@ unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     crate::toolbar::on_key(wparam.0 as u32);
                 }
                 return LRESULT(0);
+            }
+            if crate::toolbar::has_popup() {
+                if msg == WM_KEYDOWN && wparam.0 == VK_ESCAPE.0 as usize {
+                    crate::toolbar::dismiss();
+                    refresh_cursor(hwnd);
+                    return LRESULT(0);
+                }
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
             }
             if !key(wparam, lparam, matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN)) {
                 return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -1169,6 +1427,21 @@ unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 std::mem::take(&mut c.evicted)
             };
             destroy_cursors(drain_evicted_built(&leftover));
+        }
+        WM_PAINT => {
+            if !HAS_FRAME.load(Ordering::Acquire) {
+                unsafe {
+                    let mut ps = PAINTSTRUCT::default();
+                    let hdc = BeginPaint(hwnd, &mut ps);
+                    if !hdc.0.is_null() {
+                        let brush = HBRUSH(GetStockObject(BLACK_BRUSH).0);
+                        let _ = FillRect(hdc, &ps.rcPaint, brush);
+                    }
+                    let _ = EndPaint(hwnd, &ps);
+                }
+                return LRESULT(0);
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         WM_ERASEBKGND => return LRESULT(1),
         _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -1269,6 +1542,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 crate::toolbar::on_key(wparam.0 as u32);
                 return LRESULT(0);
             }
+            if crate::toolbar::has_popup() {
+                if msg == WM_KEYDOWN && wparam.0 == VK_ESCAPE.0 as usize {
+                    crate::toolbar::dismiss();
+                    refresh_cursor(picture());
+                    return LRESULT(0);
+                }
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            }
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         WM_ACTIVATE => {
@@ -1293,6 +1574,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_APP_RELEASE => release(),
         WM_APP_FULLSCREEN => toggle_fullscreen_on_ui(hwnd),
         WM_SIZE => {
+            if wparam.0 == SIZE_MINIMIZED as usize {
+                crate::toolbar::dismiss();
+            }
             place_picture(hwnd);
             invalidate_caption(hwnd);
             crate::toolbar::follow();
@@ -1310,6 +1594,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_DISPLAYCHANGE => {
             crate::quality::follow_window(hwnd);
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        WM_SETTINGCHANGE => {
+            let light_changed = theme::refresh_light();
+            let trans_changed = theme::refresh_transparency();
+            if light_changed || trans_changed {
+                if light_changed {
+                    theme::viewer_frame(hwnd, crate::toolbar::caption_bg());
+                    invalidate_caption(hwnd);
+                }
+                crate::toolbar::refresh();
+            }
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         WM_DPICHANGED => {
@@ -1346,7 +1642,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 #[cfg(test)]
 mod tests {
-    use super::viewer_cursor_target_size;
+    use super::{is_local_win_chord, should_hide_cursor, should_install_hook, viewer_cursor_target_size};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LWIN, VK_RWIN};
 
     #[test]
     fn cursor_target_size_matches_host_physical_screen_proportion() {
@@ -1371,5 +1668,25 @@ mod tests {
             viewer_cursor_target_size(72, 72, (2880, 1920), (2176, 1180), Some((2880, 1920))),
             (44, 44)
         );
+    }
+
+    #[test]
+    fn windowed_mode_keeps_hook_off_and_cursor_visible() {
+        assert!(!should_install_hook(true, false));
+        assert!(!should_install_hook(false, true));
+        assert!(should_install_hook(true, true));
+
+        assert!(!should_hide_cursor(false));
+        assert!(should_hide_cursor(true));
+
+        let lwin = VK_LWIN.0 as u32;
+        let rwin = VK_RWIN.0 as u32;
+        assert!(is_local_win_chord(lwin, true, false));
+        assert!(is_local_win_chord(lwin, false, false));
+        assert!(is_local_win_chord(rwin, true, false));
+        assert!(is_local_win_chord('S' as u32, true, true));
+        // Key releases of non-Win keys still pass through so held remote keys never stick.
+        assert!(!is_local_win_chord('S' as u32, false, true));
+        assert!(!is_local_win_chord('S' as u32, true, false));
     }
 }

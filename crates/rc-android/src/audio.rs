@@ -168,7 +168,7 @@ fn drain_rx(rx: &Receiver<AudioPacket>) -> bool {
 /// Applies smoothly ramped volume gain in-place (15 ms full-scale ramp) so volume
 /// changes, resume, and format transitions never click or pop.
 fn apply_gain_ramp(samples: &mut [f32], ch: usize, rate: u32, cur_gain: &mut f32, target_gain: f32) {
-    if ch == 0 {
+    if ch == 0 || (*cur_gain == 1.0 && target_gain == 1.0) {
         return;
     }
     let gain_step = 1.0 / (rate as f32 * 0.015).max(1.0);
@@ -664,5 +664,39 @@ mod tests {
 
         let out_of_range: AudioPref = serde_json::from_str(r#"{"host_volume":200}"#).unwrap();
         assert_eq!(out_of_range.normalized().host_volume, HOST_VOL_UNCHANGED);
+    }
+
+    #[test]
+    fn apply_gain_ramp_unity_fast_path_and_ramps() {
+        // (a) Steady unity gain leaves samples bit-identical.
+        let mut samples = vec![-1.0f32, -0.25, -0.0, 0.0, 0.375, 0.999_999, 1.0, -0.75];
+        let before_bits: Vec<u32> = samples.iter().map(|s| s.to_bits()).collect();
+        let mut cur_gain = 1.0f32;
+        apply_gain_ramp(&mut samples, 2, 48_000, &mut cur_gain, 1.0);
+        let after_bits: Vec<u32> = samples.iter().map(|s| s.to_bits()).collect();
+        assert_eq!(after_bits, before_bits);
+        assert_eq!(cur_gain, 1.0);
+
+        // (b) Ramp-in from 0.0 -> 1.0 ramps smoothly over 15 ms (720 frames @ 48 kHz)
+        // and lands at exact 1.0 so subsequent frames hit the unity fast path.
+        let mut ramp_in = vec![1.0f32; 960 * 2];
+        let mut cur_gain = 0.0f32;
+        apply_gain_ramp(&mut ramp_in, 2, 48_000, &mut cur_gain, 1.0);
+        assert!(ramp_in[0] > 0.0 && ramp_in[0] < 0.01);
+        assert_eq!(ramp_in[0], ramp_in[1]);
+        assert!(ramp_in[360 * 2] > 0.45 && ramp_in[360 * 2] < 0.55);
+        assert!(ramp_in[0] < ramp_in[360 * 2] && ramp_in[360 * 2] < ramp_in[719 * 2]);
+        assert_eq!(ramp_in[959 * 2], 1.0);
+        assert_eq!(cur_gain, 1.0);
+
+        // (c) Ramp-down from 1.0 -> 0.5 ramps smoothly and snaps to exact 0.5.
+        let mut ramp_down = vec![1.0f32; 960 * 2];
+        apply_gain_ramp(&mut ramp_down, 2, 48_000, &mut cur_gain, 0.5);
+        assert!(ramp_down[0] < 1.0 && ramp_down[0] > 0.99);
+        assert_eq!(ramp_down[0], ramp_down[1]);
+        assert!(ramp_down[180 * 2] > 0.70 && ramp_down[180 * 2] < 0.80);
+        assert!(ramp_down[0] > ramp_down[180 * 2] && ramp_down[180 * 2] > ramp_down[360 * 2]);
+        assert_eq!(ramp_down[959 * 2], 0.5);
+        assert_eq!(cur_gain, 0.5);
     }
 }

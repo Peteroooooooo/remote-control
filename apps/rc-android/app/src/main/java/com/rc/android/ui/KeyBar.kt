@@ -73,10 +73,10 @@ private data class K(
 )
 
 private val Shortcuts = listOf(
-    K("Copy", 0x2E, chordWith = Scan.CTRL),
-    K("Paste", 0x2F, chordWith = Scan.CTRL),
-    K("Undo", 0x2C, chordWith = Scan.CTRL),
-    K("All", 0x1E, chordWith = Scan.CTRL),
+    K("复制", 0x2E, chordWith = Scan.CTRL),
+    K("粘贴", 0x2F, chordWith = Scan.CTRL),
+    K("撤销", 0x2C, chordWith = Scan.CTRL),
+    K("全选", 0x1E, chordWith = Scan.CTRL),
 )
 
 private fun letters(row: String, base: Int) = row.mapIndexed { i, c -> K(c.toString(), base + i, shiftLabel = c.uppercase()) }
@@ -263,7 +263,7 @@ internal fun RemoteKeyBar(
                             .background(Color(0x18FFFFFF))
                             .border(
                                 width = 0.75.dp,
-                                color = if (phoneKeyboardOn) Color(0x800A84FF) else Color(0x22FFFFFF),
+                                color = if (phoneKeyboardOn) Color(0x80FFFFFF) else Color(0x22FFFFFF),
                                 shape = inputShape,
                             )
                             .padding(horizontal = 10.dp),
@@ -287,15 +287,15 @@ internal fun RemoteKeyBar(
                         )
                     }
                     DraftActionButton(
-                        contentDescription = "Send text",
+                        contentDescription = "发送文字",
                         height = draftH,
                         accent = hasDraftText,
                         horizontalPadding = 12.dp,
                         onPress = { draftView?.submitDraft(withEnter = false, sendEnterWhenEmpty = false) },
                     ) {
                         Text(
-                            text = "Send",
-                            color = Color.White,
+                            text = "发送",
+                            color = if (hasDraftText) RcInk.onAccent else Color(0x80FFFFFF),
                             fontSize = 12.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
@@ -363,9 +363,9 @@ private fun DraftActionButton(
     var pressed by remember { mutableStateOf(false) }
     val shape = RoundedCornerShape(10.dp)
     val bg = when {
-        pressed && accent -> Color(0xCC0A84FF)
+        pressed && accent -> Color(0xD9F5F5F7)
         pressed -> Color(0x3DFFFFFF)
-        accent -> Color(0xE60A84FF)
+        accent -> RcInk.accent
         else -> Color(0x1AFFFFFF)
     }
     Box(
@@ -433,8 +433,8 @@ private fun KeyCap(
     val currentOnPress by rememberUpdatedState(onPress)
     var pressed by remember { mutableStateOf(false) }
     val bg = when {
-        highlight == KeyBarModState.Locked -> Color(0xE60A84FF)
-        highlight == KeyBarModState.Armed -> Color(0x660A84FF)
+        highlight == KeyBarModState.Locked -> RcInk.accent
+        highlight == KeyBarModState.Armed -> Color(0x47FFFFFF)
         pressed -> Color(0x3DFFFFFF)
         else -> Color(0x1AFFFFFF)
     }
@@ -468,7 +468,7 @@ private fun KeyCap(
     ) {
         Text(
             text = label,
-            color = Color.White,
+            color = if (highlight == KeyBarModState.Locked) RcInk.onAccent else Color.White,
             fontSize = if (height < 30.dp) 11.sp else 12.5.sp,
             fontWeight = if (highlight != KeyBarModState.Off) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1,
@@ -496,7 +496,7 @@ private fun IconCap(
             .background(
                 when {
                     pressed -> Color(0x3DFFFFFF)
-                    active -> Color(0x380A84FF)
+                    active -> Color(0x47FFFFFF)
                     else -> Color(0x1AFFFFFF)
                 },
             )
@@ -517,7 +517,7 @@ private fun IconCap(
         Icon(
             imageVector = icon,
             contentDescription = description,
-            tint = if (active) Color(0xFF4DA6FF) else Color(0xD9FFFFFF),
+            tint = if (active) Color.White else Color(0xD9FFFFFF),
             modifier = Modifier.size(18.dp),
         )
     }

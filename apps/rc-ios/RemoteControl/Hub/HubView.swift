@@ -70,7 +70,7 @@ struct HubView: View {
                 if showDock {
                     HubDock(
                         apps: apps,
-                        icons: model.appIcons,
+                        icons: model.dockIcons,
                         pinned: pinnedApp,
                         compact: compactBar || !side,
                         onSelectAll: { pinnedApp = nil },
@@ -238,6 +238,18 @@ struct HubTopBar: View {
                     .font(.headline)
                     .lineLimit(1)
                 HubConnectionStatus(phase: model.phase, telemetry: model.telemetry)
+                if model.privacyScreen {
+                    HStack(spacing: 3) {
+                        Image(systemName: "eye.slash.fill")
+                            .font(.caption2.weight(.semibold))
+                        Text(model.tr("隐私屏", "Privacy"))
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.accentColor, in: Capsule())
+                }
             }
             .accessibilityElement(children: .combine)
             .frame(maxWidth: wide ? nil : .infinity)
@@ -373,7 +385,7 @@ struct HubDesktopTile: View {
     var body: some View {
         // The overlay has its own buttons (取消, 重新连接), so the picture is not a Button itself.
         ZStack {
-            HubPreview(model: model, streamSize: model.streamSize, active: model.layer == .hub)
+            HubPreview(model: model, streamSize: model.streamSize, active: model.layer == .hub, outerRadius: radius)
                 .accessibilityHidden(true)
             // VoiceOver's element for the picture; taps are handled on the whole tile below.
             Color.clear
@@ -487,22 +499,30 @@ struct HubDesktopTile: View {
     }
 }
 
-/// Floating top banner shown on the hub when a computer asks to remember this device.
+/// Floating top banner shown on the hub or fullscreen session when a computer asks to remember this device.
 struct RememberRequestBanner: View {
     let device: DeviceItem
     let onAgree: () -> Void
     let onRefuse: () -> Void
 
     private var message: String { "「\(device.displayName)」想记住这台设备" }
+    private var subtitle: String { "同意后，这台电脑可随时直连本设备" }
 
     var body: some View {
         HStack(spacing: Theme.Spacing.s) {
-            Text(message)
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(.primary)
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(message)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             Button(action: onRefuse) {
                 Text("拒绝").frame(minHeight: Theme.Size.hit)
@@ -522,7 +542,7 @@ struct RememberRequestBanner: View {
         .floatingGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .accessibilityElement(children: .contain)
         .onAppear {
-            UIAccessibility.post(notification: .announcement, argument: message)
+            UIAccessibility.post(notification: .announcement, argument: "\(message)。\(subtitle)")
         }
     }
 }

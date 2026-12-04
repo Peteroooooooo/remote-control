@@ -6,7 +6,7 @@
 
 // Based on tailscale/derp/derphttp/derphttp_client.go
 
-use std::{collections::VecDeque, net::IpAddr};
+use std::{collections::VecDeque, future::Future, net::IpAddr, time::Duration};
 
 use bytes::Bytes;
 use data_encoding::BASE64;
@@ -67,6 +67,31 @@ impl MaybeTlsStreamBuilder {
         let mut config = self.tls_config.clone();
         config.resumption = Resumption::default();
         let tls_connector: tokio_rustls::TlsConnector = Arc::new(config).into();
+
+        if self.proxy_url.is_none() && self.use_tls() {
+            let hostname = self
+                .tls_servername()
+                .ok_or_else(|| e!(ConnectError::InvalidTlsServername))?
+                .to_owned();
+            // A TUN can acknowledge TCP before it reaches the relay. A direct
+            // TLS connection only wins after authenticating the relay.
+            return race_addresses(&self.dns_resolver, &self.url, self.prefer_ipv6, |addr| {
+                let hostname = hostname.clone();
+                let tls_connector = tls_connector.clone();
+                async move {
+                    let tcp = ProxyStream::Raw(connect_tcp(addr).await?);
+                    let stream = time::timeout(
+                        Duration::from_secs(10),
+                        tls_connector.connect(hostname, tcp),
+                    )
+                    .await
+                    .map_err(DialError::from)?
+                    .map_err(|err| e!(ConnectError::Tls, err))?;
+                    Ok(MaybeTlsStream::Tls(stream))
+                }
+            })
+            .await;
+        }
 
         let tcp_stream = self.dial_url(&tls_connector).await?;
 
@@ -226,7 +251,21 @@ impl MaybeTlsStreamBuilder {
     }
 }
 
-/// Resolves `url` and races TCP connections across the resulting addresses,
+async fn dial_happy_eyeballs(
+    dns_resolver: &DnsResolver,
+    url: &Url,
+    prefer_ipv6: bool,
+) -> Result<TcpStream, DialError> {
+    race_addresses(dns_resolver, url, prefer_ipv6, connect_tcp).await
+}
+
+async fn connect_tcp(addr: SocketAddr) -> Result<TcpStream, DialError> {
+    let stream = time::timeout(DIAL_ENDPOINT_TIMEOUT, TcpStream::connect(addr)).await??;
+    stream.set_nodelay(true)?;
+    Ok(stream)
+}
+
+/// Resolves `url` and races connection attempts across the resulting addresses,
 /// Happy Eyeballs style (RFC 8305).
 ///
 /// IPv4 and IPv6 addresses stream in as their lookups resolve and are appended
@@ -240,15 +279,21 @@ impl MaybeTlsStreamBuilder {
 /// - each later attempt starts [`CONNECTION_ATTEMPT_DELAY`] after the previous
 ///   one, or as soon as the last in-flight attempt fails, whichever comes first,
 ///   except the other family's first address, which starts at once;
-/// - every attempt is itself capped at [`DIAL_ENDPOINT_TIMEOUT`].
+/// - each dialer limits the time spent on a single address.
 ///
 /// The first connection to succeed is returned; the rest are dropped, which
 /// cancels them.
-async fn dial_happy_eyeballs(
+async fn race_addresses<T, E, F, Fut>(
     dns_resolver: &DnsResolver,
     url: &Url,
     prefer_ipv6: bool,
-) -> Result<TcpStream, DialError> {
+    dial: F,
+) -> Result<T, E>
+where
+    E: From<DialError>,
+    F: Fn(SocketAddr) -> Fut,
+    Fut: Future<Output = Result<T, E>>,
+{
     let port = url_port(url).ok_or_else(|| e!(DialError::InvalidTargetPort))?;
 
     // Stream of resolved addresses.
@@ -267,7 +312,7 @@ async fn dial_happy_eyeballs(
     // Whether an address of each family has been dialed, by `is_ipv6()`.
     let mut tried = [false; 2];
     // Last error that occurred, returned if no connection attempt succeeded.
-    let mut last_err: Option<DialError> = None;
+    let mut last_err = None;
     // Timer after which to start the next connection attempt, or `None` for immediately.
     let next_dial_delayed_until = MaybeFuture::None;
     tokio::pin!(next_dial_delayed_until);
@@ -275,7 +320,7 @@ async fn dial_happy_eyeballs(
     loop {
         if resolve_stream_finished && queue.is_empty() && dials.is_empty() {
             // Nothing left to resolve, attempt, or wait on.
-            return Err(last_err.unwrap_or_else(|| e!(DnsError::NoResponse).into()));
+            return Err(last_err.unwrap_or_else(|| DialError::from(e!(DnsError::NoResponse)).into()));
         }
 
         // The next dial is due and an address is waiting: dial the next address,
@@ -284,20 +329,7 @@ async fn dial_happy_eyeballs(
             && let Some(ip) = pop_family(&mut queue, &mut next_prefer_v6)
         {
             let addr = SocketAddr::new(ip, port);
-            dials.push(
-                async move {
-                    trace!("connecting TCP stream");
-                    let stream = time::timeout(DIAL_ENDPOINT_TIMEOUT, TcpStream::connect(addr))
-                        .await
-                        .map_err(DialError::from)
-                        .and_then(|res| res.map_err(DialError::from))
-                        .inspect_err(|err| debug!("failed to connect: {err:#}"))?;
-                    trace!("TCP stream connected");
-                    stream.set_nodelay(true)?;
-                    Ok(stream)
-                }
-                .instrument(info_span!("connect", %addr)),
-            );
+            dials.push(dial(addr).instrument(info_span!("connect", %addr)));
             started = true;
             tried[usize::from(ip.is_ipv6())] = true;
             if queue.iter().any(|a| !tried[usize::from(a.is_ipv6())]) {
@@ -348,7 +380,7 @@ async fn dial_happy_eyeballs(
                         }
                     }
                     Some(Err(err)) => {
-                        last_err = Some(err.into());
+                    last_err = Some(DialError::from(err).into());
                     }
                     None => {
                         resolve_stream_finished = true;

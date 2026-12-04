@@ -14,6 +14,36 @@ enum class TouchMode {
     Direct,
 }
 
+enum class ThemeMode(val prefValue: String) {
+    System("system"),
+    Light("light"),
+    Dark("dark"),
+    ;
+
+    companion object {
+        fun fromPref(raw: String?): ThemeMode = when (raw) {
+            "light" -> Light
+            "dark" -> Dark
+            else -> System
+        }
+    }
+}
+
+enum class AppLanguage(val prefValue: String) {
+    System("system"),
+    Zh("zh"),
+    En("en"),
+    ;
+
+    companion object {
+        fun fromPref(raw: String?): AppLanguage = when (raw) {
+            "zh" -> Zh
+            "en" -> En
+            else -> System
+        }
+    }
+}
+
 data class CursorGlyph(
     val bitmap: ImageBitmap,
     val width: Int,
@@ -46,6 +76,7 @@ data class DeviceItem(
     val id: String,
     val shortId: String,
     val name: String,
+    val form: String = "", // "desktop", "laptop", "phone", "tablet", or ""
     val status: String, // "online", "checking", "unreachable", "offline", "refused"
     val rttMs: Int,
     val path: String,   // "direct", "relay", "public", "none"
@@ -76,6 +107,7 @@ const val VDRIVER_INSTALLED = 2
 const val VDRIVER_FAILED = 3
 
 const val HINT_NO_DISPLAY = 1
+const val HINT_RDP = 4
 const val MAX_VIRTUAL_DISPLAYS = 4
 
 data class MonitorInfo(
@@ -231,6 +263,7 @@ data class VdisplayPref(
     val customW: Int = 1920,
     val customH: Int = 1080,
     val customHz: Int = 60,
+    val autoPrivacy: Boolean = false,
 )
 
 data class PhoneDisplaySpec(
@@ -313,12 +346,16 @@ data class RcUiState(
     val vdriverStatus: Int = VDRIVER_NOT_INSTALLED,
     val vdriverError: String = "",
     val vdisplayError: String? = null,
+    val privacyScreen: Boolean = false,
+    val privacyAllowed: Boolean = true,
+    val pendingPrivacy: Boolean? = null,
     val vdisplayPref: VdisplayPref = VdisplayPref(),
     val phoneSpec: PhoneDisplaySpec = PhoneDisplaySpec(),
     val createDisplayOpen: Boolean = false,
     val createDisplayForNoDisplay: Boolean = false,
     val noDisplayDismissed: Boolean = false,
     val appIcons: Map<String, ImageBitmap> = emptyMap(),
+    val dockIcons: Map<String, com.rc.android.ui.DockIconAsset> = emptyMap(),
     val windowThumbs: Map<Long, ImageBitmap> = emptyMap(),
     val hintCode: Int = 0,
     val hintMessage: String = "",
@@ -335,6 +372,8 @@ data class RcUiState(
     /** Name computers see; empty [customName] means the phone model ([modelName]). */
     val customName: String = "",
     val modelName: String = "",
+    val themeMode: ThemeMode = ThemeMode.System,
+    val appLanguage: AppLanguage = AppLanguage.System,
     val networkCheck: NetworkCheckPhase = NetworkCheckPhase.Idle,
 ) {
     /** Back on the computer list with nothing left of the last session (connect and disconnect start here). */
@@ -350,11 +389,15 @@ data class RcUiState(
         vdriverStatus = VDRIVER_NOT_INSTALLED,
         vdriverError = "",
         vdisplayError = null,
+        privacyScreen = false,
+        privacyAllowed = true,
+        pendingPrivacy = null,
         vdisplayPref = VdisplayPref(),
         createDisplayOpen = false,
         createDisplayForNoDisplay = false,
         noDisplayDismissed = false,
         appIcons = emptyMap(),
+        dockIcons = emptyMap(),
         windowThumbs = emptyMap(),
         hintCode = 0,
         hintMessage = "",

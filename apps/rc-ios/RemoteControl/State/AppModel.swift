@@ -57,6 +57,7 @@ final class AppModel: ObservableObject {
     private var streamWindowList: [RunningWindowItem] = []
     @Published private(set) var hubWindows: [RunningWindowItem] = []
     @Published var appIcons: [String: UIImage] = [:]
+    @Published var dockIcons: [String: UIImage] = [:]
     @Published var windowThumbs: [UInt64: UIImage] = [:]
     @Published var activeWindow: RunningWindowItem?
     @Published private(set) var vdriverStatus: VirtualDisplayDriverStatus = .notInstalled
@@ -65,6 +66,9 @@ final class AppModel: ObservableObject {
     @Published private(set) var vdisplayPreferences = VirtualDisplayPreferences()
     @Published private(set) var createVirtualDisplayOpen = false
     @Published private(set) var creatingDisplayForNoDisplay = false
+    @Published private(set) var privacyScreen = false
+    @Published private(set) var privacyAllowed = false
+    @Published private(set) var pendingPrivacy: Bool?
     @Published var hintCode = 0
     @Published var hintMessage = ""
     @Published var toast: String?
@@ -83,6 +87,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var audioEnabled = false
     @Published private(set) var audio = SessionAudioState()
     @Published var showStatsHud = false
+    @Published var appLanguage: AppLanguage = .system
     @Published var quality = QualityPrefs()
     @Published var networkCheck: NetworkCheckPhase = .idle
     @Published var updatePhase: AppUpdatePhase = .idle
@@ -126,6 +131,7 @@ final class AppModel: ObservableObject {
     private enum InitState { case idle, starting, ready, failed }
     private var initState: InitState = .idle
     private var toastWork: DispatchWorkItem?
+    private var privacyTimeoutWork: DispatchWorkItem?
     private let io = DispatchQueue(label: "rc.io", qos: .userInitiated)
     /// The network check blocks for seconds; it must never hold up input on `io`.
     private let checkQueue = DispatchQueue(label: "rc.netcheck", qos: .userInitiated)
@@ -140,6 +146,9 @@ final class AppModel: ObservableObject {
 
     static let maxNameLength = 32
     static let noDisplayHintCode = 1
+    static let uacHintCode = 2
+    static let lockedHintCode = 3
+    static let rdpHintCode = 4
     static let maxVirtualDisplays = 4
     /// The engine ends a session after this long in the background (BACKGROUND_LIMIT in engine.rs).
     static let backgroundLimit: TimeInterval = 180
@@ -152,6 +161,7 @@ final class AppModel: ObservableObject {
         relayOnly = defaults.bool(forKey: "relay_only")
         audioEnabled = defaults.bool(forKey: "audio_enabled")
         showStatsHud = defaults.bool(forKey: "show_stats_hud")
+        appLanguage = AppLanguage.from(defaults.string(forKey: AppLanguage.defaultsKey))
         if let raw = defaults.string(forKey: "touch_mode") {
             preferredTouchMode = raw == "direct" ? .direct : .trackpad
         }
@@ -193,8 +203,25 @@ final class AppModel: ObservableObject {
 
     var deviceName: String { customName.isEmpty ? modelName : customName }
 
+    var isEnglish: Bool { appLanguage.resolvedIsEnglish() }
+
+    func tr(_ zh: String, _ en: String) -> String {
+        appLanguage.choose(zh, en)
+    }
+
+    func setAppLanguage(_ next: AppLanguage) {
+        guard next != appLanguage else { return }
+        appLanguage = next
+        defaults.set(next.rawValue, forKey: AppLanguage.defaultsKey)
+    }
+
     var incomingRememberRequest: DeviceItem? {
-        layer == .hub ? devices.first(where: { $0.ask == "in" }) : nil
+        guard inSession else { return nil }
+        if let activeId = activeDevice?.id,
+           let match = devices.first(where: { $0.id == activeId && $0.ask == "in" }) {
+            return match
+        }
+        return devices.first(where: { $0.ask == "in" })
     }
 
     /// True while a session exists (dialing, waiting, live or paused).
@@ -207,6 +234,11 @@ final class AppModel: ObservableObject {
     var virtualDisplayCount: Int { monitors.filter(\.isVirtual).count }
     var canOpenVirtualDisplay: Bool {
         !monitorSwitch.isPending && (phase == .connected || hasNoDisplay) && virtualDisplayCount < Self.maxVirtualDisplays
+    }
+    var canTogglePrivacy: Bool {
+        !monitorSwitch.isPending
+            && (phase == .connected || hasNoDisplay)
+            && (privacyScreen || privacyAllowed || monitors.contains(where: \.isVirtual) || vdriverStatus == .installed)
     }
     // A headless host can send the hint after consent but before it can send stream metadata.
     var hasNoDisplay: Bool {
@@ -229,11 +261,13 @@ final class AppModel: ObservableObject {
         networkMonitor.start()
         let dir = Self.filesDir()
         let name = deviceName
+        let selfForm = UIDevice.current.userInterfaceIdiom == .pad ? 4 : 3
         let audioOptIn = audioEnabled
         let lan = refreshLanSnapshot()
         io.async {
             let error = self.bridge.start(filesDir: dir, deviceName: name)
             if error == nil {
+                self.bridge.setSelfForm(selfForm)
                 self.bridge.setLocalSubnets(lan.subnets)
                 self.bridge.setLanTargets(lan.csv)
                 self.bridge.triggerScan()
@@ -438,6 +472,12 @@ final class AppModel: ObservableObject {
     func cancelRemember(_ d: DeviceItem) { io.async { self.bridge.cancelRemember(d.id) } }
     func forget(_ d: DeviceItem) { io.async { self.bridge.forget(d.id) } }
     func retry(_ d: DeviceItem) { io.async { self.bridge.retry(d.id) } }
+    func rename(_ d: DeviceItem, alias: String) {
+        let cleaned = alias.replacingOccurrences(of: "[\\t\\r\\n]", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
+        let capped = String(cleaned.prefix(64))
+        io.async { self.bridge.renameDevice(id: d.id, alias: capped) }
+    }
 
     /// "" clears the primary relay: every connection takes the best one.
     func setPrimaryRelay(_ url: String) {
@@ -561,6 +601,7 @@ final class AppModel: ObservableObject {
         activeWindow = window
         resetVirtualDisplayControls()
         appIcons = [:]
+        dockIcons = [:]
         windowThumbs = [:]
         telemetry.stats = LiveStats()
         hintCode = 0
@@ -636,6 +677,7 @@ final class AppModel: ObservableObject {
         activeWindow = nil
         resetVirtualDisplayControls()
         appIcons = [:]
+        dockIcons = [:]
         windowThumbs = [:]
         hasFirstFrame = false
         touchMode = preferredTouchMode
@@ -943,6 +985,37 @@ final class AppModel: ObservableObject {
         io.async { self.bridge.installVirtualDisplayDriver() }
     }
 
+    func togglePrivacyScreen() {
+        guard !monitorSwitch.isPending, phase == .connected || hasNoDisplay else { return }
+        if !privacyScreen && vdriverStatus != .installed {
+            if canOpenVirtualDisplay {
+                openCreateVirtualDisplay()
+            }
+            showToast("启用隐私屏需要先在电脑上安装虚拟显示驱动")
+            return
+        }
+        guard canTogglePrivacy, pendingPrivacy == nil else { return }
+        let want = !privacyScreen
+        pendingPrivacy = want
+        vdisplayError = nil
+        privacyTimeoutWork?.cancel()
+        let generation = sessionGeneration
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self, self.sessionGeneration == generation, self.pendingPrivacy != nil else { return }
+            self.pendingPrivacy = nil
+            self.showToast("隐私屏操作超时，请重试")
+        }
+        privacyTimeoutWork = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: timeout)
+        io.async { self.bridge.setPrivacyScreen(want) }
+    }
+
+    func setAutoPrivacy(_ on: Bool) {
+        guard let id = activeDevice?.id, !id.isEmpty, vdisplayPreferences.autoPrivacy != on else { return }
+        vdisplayPreferences.autoPrivacy = on
+        io.async { self.bridge.setAutoPrivacy(id: id, on: on) }
+    }
+
     func setSessionSheetPresented(_ presented: Bool) {
         sessionSheetPresented = presented
         if !presented { maybeOpenNoDisplayPrompt() }
@@ -958,6 +1031,11 @@ final class AppModel: ObservableObject {
         vdisplayPreferences = VirtualDisplayPreferences()
         hasVdisplayPreferences = false
         autoDisplayPromptHandled = false
+        privacyTimeoutWork?.cancel()
+        privacyTimeoutWork = nil
+        privacyScreen = false
+        privacyAllowed = false
+        pendingPrivacy = nil
     }
 
     private func maybeOpenNoDisplayPrompt() {
@@ -1268,6 +1346,11 @@ final class AppModel: ObservableObject {
         if windowThumbs.keys.contains(where: { !live.contains($0) }) {
             windowThumbs = windowThumbs.filter { live.contains($0.key) }
         }
+        let liveAppKeys = Set(list.map(\.appKey).filter { !$0.isEmpty })
+        if appIcons.keys.contains(where: { !liveAppKeys.contains($0) }) {
+            appIcons = appIcons.filter { liveAppKeys.contains($0.key) }
+            dockIcons = dockIcons.filter { liveAppKeys.contains($0.key) }
+        }
         if let cur = activeWindow {
             if let current = list.first(where: { $0.hwnd == cur.hwnd }) {
                 if current != cur { activeWindow = current }
@@ -1282,9 +1365,10 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func onAppIcon(_ appKey: String, image: UIImage) {
+    func onAppIcon(_ appKey: String, image: UIImage, dockImage: UIImage? = nil) {
         guard sessionIsAlive else { return }
         appIcons[appKey] = image
+        dockIcons[appKey] = dockImage ?? image
     }
 
     func onWindowThumb(_ hwnd: UInt64, image: UIImage) {
@@ -1310,6 +1394,20 @@ final class AppModel: ObservableObject {
         showToast(message)
     }
 
+    func onPrivacyScreenState(on: Bool, error: String, allowed: Bool) {
+        guard sessionIsAlive else { return }
+        privacyTimeoutWork?.cancel()
+        privacyTimeoutWork = nil
+        pendingPrivacy = nil
+        if privacyScreen != on { privacyScreen = on }
+        if privacyAllowed != allowed { privacyAllowed = allowed }
+        if !error.isEmpty {
+            let adapted = Self.forThisDevice(error)
+            vdisplayError = adapted
+            showToast(adapted)
+        }
+    }
+
     func onVdisplayPref(_ json: String) {
         guard sessionIsAlive,
               let pref = try? JSONDecoder().decode(VirtualDisplayPreferences.self, from: Data(json.utf8)) else { return }
@@ -1331,7 +1429,7 @@ final class AppModel: ObservableObject {
     func onHint(code: Int, message: String) {
         guard sessionIsAlive else { return }
         let lostDisplay = hintCode != code && (code == Self.noDisplayHintCode || hintCode == Self.noDisplayHintCode)
-        let switchCanResume = hintCode != 0 && code == 0 && monitorSwitch.awaitsFreshPicture
+        let recoveredFromHint = hintCode != 0 && code == 0
         if hintCode == 0 && code != 0 && canSendSessionInput && !lostDisplay {
             releaseAllInput()
             onPictureChange()
@@ -1344,7 +1442,7 @@ final class AppModel: ObservableObject {
                 return
             }
         }
-        if lostDisplay || switchCanResume { awaitNewPicture() }
+        if lostDisplay || recoveredFromHint { awaitNewPicture() }
         hintCode = code
         hintMessage = Self.forThisDevice(message)
         if code != Self.noDisplayHintCode {

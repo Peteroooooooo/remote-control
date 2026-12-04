@@ -6,7 +6,7 @@ exclude = ["vendor/iroh-relay", "vendor/iroh", "vendor/netdev"]
 [workspace.package]
 edition = "2024"
 license = "AGPL-3.0-only"
-version = "0.5.7"
+version = "1.0.3"
 publish = false
 
 [profile.release]
@@ -62,6 +62,9 @@ opt-level = "z"
 
 [profile.android-dist.package.rc-android]
 opt-level = 3
+# rc-android becomes librc_android.so; an override for it drops the profile's
+# strip setting, so it is repeated here.
+strip = "symbols"
 
 [profile.android-dist.package.rc-stream]
 opt-level = 3

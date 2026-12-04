@@ -29,7 +29,8 @@ use windows::{
         System::{
             DataExchange::{
                 AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner,
-                IsClipboardFormatAvailable, OpenClipboard, RemoveClipboardFormatListener, SetClipboardData,
+                IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, RemoveClipboardFormatListener,
+                SetClipboardData,
             },
             LibraryLoader::GetModuleHandleW,
             Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
@@ -469,6 +470,45 @@ fn user_files() -> Option<Vec<PathBuf>> {
             None
         }
     }
+}
+
+/// Copies an opaque RGBA image to the Windows clipboard in both `CF_DIB` and
+/// `"PNG"` formats so chat apps (WeChat, QQ, Telegram, etc.) and image editors
+/// paste it cleanly.
+pub fn copy_image(hwnd: HWND, img: &Image) -> Result<()> {
+    let dib = image_to_dib(img);
+    let png = png_encode(img)?;
+    let cf_png = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+    open(hwnd)?;
+    let r = unsafe {
+        let put = |format: u32, bytes: &[u8]| -> Result<()> {
+            let g = GlobalAlloc(GMEM_MOVEABLE, bytes.len())?;
+            let p = GlobalLock(g) as *mut u8;
+            if p.is_null() {
+                let _ = GlobalFree(Some(g));
+                bail!("GlobalLock failed");
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+            let _ = GlobalUnlock(g);
+            if let Err(e) = SetClipboardData(format, Some(HANDLE(g.0))) {
+                let _ = GlobalFree(Some(g));
+                return Err(e.into());
+            }
+            Ok(())
+        };
+        (|| {
+            EmptyClipboard()?;
+            put(CF_DIB.0 as u32, &dib)?;
+            if cf_png != 0 {
+                let _ = put(cf_png, &png);
+            }
+            Ok(())
+        })()
+    };
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    r
 }
 
 fn write(hwnd: HWND, c: &Content) -> Result<()> {

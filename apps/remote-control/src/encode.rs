@@ -573,6 +573,24 @@ impl Encoder {
         matches!(self.backend, Backend::Qsv(_))
     }
 
+    /// Whether the encoder holds an accepted input frame or ready output frame
+    /// waiting to be drained via `poll_output` without submitting another input.
+    pub fn has_pending_output(&self) -> bool {
+        match &self.backend {
+            Backend::Mf(m) => m.has_pending_output(),
+            Backend::Qsv(_) | Backend::SwMf(_) => false,
+        }
+    }
+
+    /// Waits up to `timeout` for an already-accepted frame to finish encoding
+    /// (async Media Foundation MFTs) without submitting a new input frame.
+    pub fn poll_output(&mut self, timeout: Duration) -> Result<Option<Encoded>> {
+        match &mut self.backend {
+            Backend::Mf(m) => m.poll_output(timeout, &mut self.rekeys_on_rate_change),
+            Backend::Qsv(_) | Backend::SwMf(_) => Ok(None),
+        }
+    }
+
     /// Encodes one NV12 (AYUV if `yuv444`) frame and waits up to `timeout` for the result.
     /// `None` means the encoder has not produced it yet; it comes with a later call.
     pub fn encode(&mut self, nv12: &ID3D11Texture2D, timeout: Duration) -> Result<Option<Encoded>> {
@@ -594,6 +612,23 @@ impl Encoder {
 }
 
 impl MfEncoder {
+    fn has_pending_output(&self) -> bool {
+        !self.inputs.is_empty() || !self.ready.is_empty()
+    }
+
+    fn poll_output(&mut self, timeout: Duration, rekeys_on_rate_change: &mut bool) -> Result<Option<Encoded>> {
+        if let Some(frame) = self.ready.pop_front() {
+            return Ok(Some(frame));
+        }
+        let deadline = Instant::now() + timeout;
+        while self.ready.is_empty() {
+            if !self.pump(Some(deadline), rekeys_on_rate_change)? {
+                break;
+            }
+        }
+        Ok(self.ready.pop_front())
+    }
+
     fn encode(
         &mut self,
         nv12: &ID3D11Texture2D,
@@ -606,13 +641,12 @@ impl MfEncoder {
                 return Ok(self.ready.pop_front());
             }
         }
+        let dur = 10_000_000 / self.fps as i64;
+        let sample = mf::sample_from_texture(nv12, self.index * dur, dur)?;
         let asked = std::mem::take(&mut self.key_next);
         if asked {
             let _ = mf::set_u32(&self.codec, &CODECAPI_AVEncVideoForceKeyFrame, 1);
         }
-        let dur = 10_000_000 / self.fps as i64;
-        let sample = mf::sample_from_texture(nv12, self.index * dur, dur)?;
-        self.index += 1;
         loop {
             match unsafe { self.mft.ProcessInput(0, &sample, 0) } {
                 Ok(()) => break,
@@ -622,13 +656,22 @@ impl MfEncoder {
                     self.credits = 0;
                     while self.credits == 0 {
                         if !self.pump(Some(deadline), rekeys_on_rate_change)? {
+                            if asked {
+                                self.key_next = true;
+                            }
                             return Ok(self.ready.pop_front());
                         }
                     }
                 }
-                Err(e) => return Err(e).context("ProcessInput"),
+                Err(e) => {
+                    if asked {
+                        self.key_next = true;
+                    }
+                    return Err(e).context("ProcessInput");
+                }
             }
         }
+        self.index += 1;
         self.credits -= 1;
         self.inputs.push_back((asked, std::mem::take(&mut self.rate_changed)));
         while self.ready.is_empty() {
@@ -731,8 +774,7 @@ impl MfEncoder {
             data.truncate(data.len() - trailing_zeros);
             let filler = mf::strip_filler_nalus(&mut data, self.format);
             let padding = trailing_zeros + filler;
-            let has_header = mf::nal_types(&data, self.format).iter().any(|&t| self.format.is_stream_header(t));
-            if key && !has_header && !self.seq_header.is_empty() {
+            if key && !self.seq_header.is_empty() && !mf::has_stream_header(&data, self.format) {
                 let mut v = self.seq_header.clone();
                 v.append(&mut data);
                 data = v;
@@ -924,5 +966,10 @@ mod tests {
         }
         assert!(got_key, "software H.264 MFT should emit at least one key frame");
         assert!(got_frames >= 2, "software H.264 MFT should emit multiple frames");
+        assert!(!enc.has_pending_output(), "software H.264 MFT never reports async pending output");
+        assert!(
+            enc.poll_output(std::time::Duration::from_millis(10)).expect("poll_output").is_none(),
+            "software H.264 MFT poll_output should return Ok(None)"
+        );
     }
 }

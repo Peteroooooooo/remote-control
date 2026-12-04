@@ -88,9 +88,6 @@ const LOSS_WINDOW_MAX_BYTES: u64 = 256 * 1024;
 /// Minimum observed bytes before applying loss compensation.
 const LOSS_WINDOW_MIN_BYTES: u64 = 16 * 1024;
 
-/// Bytes per second the video sender currently wants to send (0 before it
-/// starts). One process streams to one viewer at a time, so one value is enough.
-static FLOOR: AtomicU64 = AtomicU64::new(0);
 /// Pacing floor over the chosen rate, in percent; 0 turns the floor off.
 static PACING_PCT: AtomicU64 = AtomicU64::new(400);
 
@@ -99,28 +96,45 @@ pub fn set_pacing_gain(gain: f64) {
     PACING_PCT.store((gain.max(0.0) * 100.0) as u64, Ordering::Relaxed);
 }
 
-/// Sets the floor from the chosen video bitrate and the FEC share in percent.
-pub fn set_floor(bitrate_bps: f64, fec_pct: u32) {
-    let bytes = bitrate_bps / 8.0 * (1.0 + fec_pct as f64 / 100.0);
-    FLOOR.store(bytes.max(0.0) as u64, Ordering::Relaxed);
-}
+/// Per-connection video bitrate floor (bytes/s) shared between the video sender
+/// and its QUIC congestion controller.
+#[derive(Clone, Debug, Default)]
+pub struct Floor(Arc<AtomicU64>);
 
-pub fn clear_floor() {
-    FLOOR.store(0, Ordering::Relaxed);
+impl Floor {
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicU64::new(0)))
+    }
+
+    /// Sets the floor from the chosen video bitrate and the FEC share in percent.
+    pub fn set(&self, bitrate_bps: f64, fec_pct: u32) {
+        let bytes = bitrate_bps / 8.0 * (1.0 + fec_pct as f64 / 100.0);
+        self.0.store(bytes.max(0.0) as u64, Ordering::Relaxed);
+    }
+
+    pub fn clear(&self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
 }
 
 pub fn factory() -> Arc<Factory> {
-    Arc::new(Factory { inner: Arc::new(Bbr3Config::default()) })
+    factory_with_floor(Floor::new())
+}
+
+pub fn factory_with_floor(floor: Floor) -> Arc<Factory> {
+    Arc::new(Factory { inner: Arc::new(Bbr3Config::default()), floor })
 }
 
 pub struct Factory {
     inner: Arc<Bbr3Config>,
+    floor: Floor,
 }
 
 impl ControllerFactory for Factory {
     fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
         Box::new(Floored {
             inner: self.inner.clone().build(now, current_mtu),
+            floor: self.floor.clone(),
             min_rtt: None,
             min_rtt_window: MinRttWindow::default(),
             latest_rtt: None,
@@ -173,6 +187,7 @@ impl MinRttWindow {
 #[derive(Debug)]
 struct Floored {
     inner: Box<dyn Controller>,
+    floor: Floor,
     min_rtt: Option<Duration>,
     min_rtt_window: MinRttWindow,
     latest_rtt: Option<Duration>,
@@ -238,7 +253,7 @@ impl Floored {
             return (0, 0);
         }
         let comp = self.random_loss_gain();
-        let chosen = FLOOR.load(Ordering::Relaxed).max(MIN_RATE);
+        let chosen = self.floor.0.load(Ordering::Relaxed).max(MIN_RATE);
         let target = if comp > 1.0 { (chosen as f64 * comp) as u64 } else { chosen };
         let shown = (self.best_bits.max(self.estimate()) as f64 / 8.0 * OVER_ESTIMATE * comp) as u64;
         let rate = target.min(shown.max(MIN_RATE));
@@ -348,6 +363,7 @@ impl Controller for Floored {
     fn clone_box(&self) -> Box<dyn Controller> {
         Box::new(Floored {
             inner: self.inner.clone_box(),
+            floor: self.floor.clone(),
             min_rtt: self.min_rtt,
             min_rtt_window: self.min_rtt_window.clone(),
             latest_rtt: self.latest_rtt,
@@ -370,15 +386,19 @@ impl Controller for Floored {
 mod tests {
     use super::*;
 
-    /// The floor is a process-wide value, so all of its checks share one test.
+    /// Serializes tests that read or toggle the process-wide `PACING_PCT`.
+    static PACING_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn floor_lifts_a_collapsed_window_and_follows_the_chosen_rate() {
-        let f = factory();
+        let _guard = PACING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let floor = Floor::new();
+        let f = factory_with_floor(floor.clone());
         let c = f.build(Instant::now(), 1200);
         set_pacing_gain(0.0);
         let own = c.window();
         set_pacing_gain(4.0);
-        set_floor(20e6, 25);
+        floor.set(20e6, 25);
         // No estimate yet: the window floor is the minimum, 250 KB/s for
         // (100 ms first guess + 80 ms), and pacing stays capped to `rate`
         // rather than blasting an unmeasured shallow-buffer hotspot at 80 Mbps.
@@ -386,9 +406,9 @@ mod tests {
         let m = c.metrics();
         assert_eq!(m.congestion_window, own.max(45_000));
         assert!(m.pacing_rate.is_none_or(|r| r >= 4 * MIN_RATE));
-        set_floor(1e6, 0);
+        floor.set(1e6, 0);
         assert_eq!(c.window(), own.max(45_000));
-        clear_floor();
+        floor.clear();
         assert_eq!(c.window(), own.max(45_000));
         set_pacing_gain(0.0);
         assert_eq!(c.window(), own);
@@ -426,10 +446,12 @@ mod tests {
         }
     }
 
-    /// Runs inside the floor test: both read the process-wide floor.
+    /// Runs inside the floor test under `PACING_LOCK`.
     fn cap_follows_the_bandwidth_estimate() {
+        let floor = Floor::new();
         let wild = |window, bits, rtt_ms| Floored {
             inner: Box::new(Runaway { window, bits }),
+            floor: floor.clone(),
             min_rtt: Some(Duration::from_millis(rtt_ms)),
             min_rtt_window: MinRttWindow::default(),
             latest_rtt: None,
@@ -437,7 +459,7 @@ mod tests {
             acked_bytes: 0,
             lost_bytes: 0,
         };
-        clear_floor();
+        floor.clear();
         // 44 MB at a 42 Mbps estimate and 10 ms: 5.25 MB/s for 90 ms.
         let c = wild(44_000_000, 42_000_000, 10);
         assert_eq!(c.window(), 472_500);
@@ -448,7 +470,7 @@ mod tests {
         assert_eq!(wild(300_000, 42_000_000, 10).window(), 300_000);
         // 20 Mbps + 25% FEC = 3.125 MB/s: a collapsed window is lifted to it
         // for 10 ms + 80 ms, and pacing follows `rate` (full link vs hotspot).
-        set_floor(20e6, 25);
+        floor.set(20e6, 25);
         assert_eq!(wild(5_000, 40_000_000, 10).window(), 281_250);
         assert_eq!(wild(5_000, 40_000_000, 10).floor().1, 4 * 3_125_000);
         assert_eq!(wild(5_000, 4_000_000, 24).floor().1, 4 * 625_000);
@@ -472,9 +494,10 @@ mod tests {
 
         // Random loss with flat RTT (211 ms min, 220 ms latest, 17% loss):
         // best_bits stays intact and floor gets 1/(1-0.17) ~= 1.205x boost.
-        set_floor(10e6, 20); // chosen = 1.5 MB/s
+        floor.set(10e6, 20); // chosen = 1.5 MB/s
         let mut cross_border = Floored {
             inner: Box::new(Runaway { window: 5_000, bits: 12_000_000 }),
+            floor: floor.clone(),
             min_rtt: Some(Duration::from_millis(211)),
             min_rtt_window: MinRttWindow::default(),
             latest_rtt: Some(Duration::from_millis(220)),
@@ -495,6 +518,7 @@ mod tests {
         // no loss boost, and losses lower best_bits.
         let mut hotspot = Floored {
             inner: Box::new(Runaway { window: 5_000, bits: 4_000_000 }),
+            floor: floor.clone(),
             min_rtt: Some(Duration::from_millis(24)),
             min_rtt_window: MinRttWindow::default(),
             latest_rtt: Some(Duration::from_millis(100)),
@@ -510,6 +534,7 @@ mod tests {
         // Extreme loss (>35%) even with flat RTT (zero-buffer policer) must back off.
         let mut policed = Floored {
             inner: Box::new(Runaway { window: 5_000, bits: 4_000_000 }),
+            floor: floor.clone(),
             min_rtt: Some(Duration::from_millis(211)),
             min_rtt_window: MinRttWindow::default(),
             latest_rtt: Some(Duration::from_millis(215)),
@@ -521,7 +546,51 @@ mod tests {
         policed.on_congestion_event(now, now, false, false, 1200, 1);
         assert!(policed.best_bits < 20_000_000, "policed >35% loss must reduce best_bits");
 
-        clear_floor();
+        floor.clear();
+    }
+
+    #[test]
+    fn independent_floors_do_not_interfere() {
+        let _guard = PACING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_pacing_gain(4.0);
+        let floor_a = Floor::new();
+        let floor_b = Floor::new();
+        let make = |floor: &Floor| Floored {
+            inner: Box::new(Runaway { window: 5_000, bits: 40_000_000 }),
+            floor: floor.clone(),
+            min_rtt: Some(Duration::from_millis(10)),
+            min_rtt_window: MinRttWindow::default(),
+            latest_rtt: None,
+            best_bits: 0,
+            acked_bytes: 0,
+            lost_bytes: 0,
+        };
+        let c_a = make(&floor_a);
+        let c_a_clone = c_a.clone_box();
+        let c_b = make(&floor_b);
+        let default_ctrl = factory().build(Instant::now(), 1200);
+        let default_win = default_ctrl.window();
+
+        // Setting floor_a lifts c_a (and its clone) without affecting c_b or a default factory.
+        floor_a.set(20e6, 25);
+        assert_eq!(c_a.window(), 281_250);
+        assert_eq!(c_a_clone.window(), 281_250);
+        assert_eq!(c_b.window(), 22_500);
+        assert_eq!(default_ctrl.window(), default_win);
+
+        // Setting floor_b lifts c_b independently of floor_a.
+        floor_b.set(10e6, 0);
+        assert_eq!(c_a.window(), 281_250);
+        assert_eq!(c_b.window(), 112_500);
+
+        // Clearing floor_a drops only c_a back to MIN_RATE; c_b keeps its floor.
+        floor_a.clear();
+        assert_eq!(c_a.window(), 22_500);
+        assert_eq!(c_a_clone.window(), 22_500);
+        assert_eq!(c_b.window(), 112_500);
+
+        floor_b.clear();
+        assert_eq!(c_b.window(), 22_500);
     }
 
     #[test]
@@ -529,6 +598,7 @@ mod tests {
         let t0 = Instant::now();
         let mut c = Floored {
             inner: Box::new(Runaway { window: 5_000, bits: 16_000_000 }),
+            floor: Floor::new(),
             min_rtt: None,
             min_rtt_window: MinRttWindow::default(),
             latest_rtt: None,
