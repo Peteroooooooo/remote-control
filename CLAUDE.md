@@ -23,15 +23,29 @@
 
 ## 构建与测试命令
 
+**默认原则**：日常开发、改代码验证与本地真机调试**一律走最轻快的调试构建**（`cargo check` / `debug` / `assembleDebug`）。`release` 与 `android-dist` 开启了 `lto = "fat"` + `codegen-units = 1`，编译极慢，**仅在用户明确要求打包发布、发版或测试最终包体/极限性能时使用**。
+
+### 日常调试（默认）
+
 ```bash
-# Windows 单元测试与发布构建（在 tools/remote-control 目录下）
+# Windows：快速类型检查 / 单元测试 / 调试构建（在 tools/remote-control 目录下）
+cargo check -p remote-control
 cargo test -p rc-ident -p rc-proto -p rc-stream -p remote-control
+cargo build -p remote-control
+
+# Android：Rust 调试动态库（不加 --release / --profile）+ 调试 APK（跳过 R8 混淆）
+cargo ndk -t arm64-v8a -P 29 -o apps/rc-android/app/src/main/jniLibs build -p rc-android
+gradle --no-daemon -p apps/rc-android :app:testDebugUnitTest
+gradle --no-daemon -p apps/rc-android :app:assembleDebug
+```
+
+### 发布构建（仅发版时使用）
+
+```bash
+# Windows 发布构建
 cargo build --release -p remote-control
 
-# Android Rust 动态库（arm64-v8a，Android 10+）
+# Android 发布动态库与 APK（发布时务必设置 RC_BUILD_VERSION）
 cargo ndk -t arm64-v8a -P 29 -o apps/rc-android/app/src/main/jniLibs build --profile android-dist -p rc-android
-
-# Android 单元测试与 APK 构建（发布时务必设置 RC_BUILD_VERSION）
-gradle --no-daemon -p apps/rc-android :app:testDebugUnitTest
 RC_BUILD_VERSION=0.5.5 gradle --no-daemon -p apps/rc-android :app:assembleRelease
 ```
