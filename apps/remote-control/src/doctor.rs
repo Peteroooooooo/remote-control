@@ -421,6 +421,12 @@ struct LocalEnv {
     router_url: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DnsAnomaly {
+    FakeIp { host: String, ip: Ipv4Addr },
+    Sinkhole { host: String, ip: IpAddr },
+}
+
 #[derive(Clone, Debug)]
 struct OwnRelayProbe {
     display_host: String,
@@ -493,8 +499,8 @@ pub async fn diagnose(input: DoctorInput) -> DoctorReport {
     let distinct_host_count = distinct_hosts.len();
 
     let gw_v4 = local.primary_physical.as_ref().and_then(|a| a.gateway_v4);
-    let (fake_ip, net_report, router_url) = tokio::join!(
-        check_fake_ip(&all_probe_urls),
+    let (dns_anomaly, net_report, router_url) = tokio::join!(
+        check_dns_anomaly(&all_probe_urls),
         async {
             if !all_probe_urls.is_empty() {
                 run_iroh_net_report(&all_probe_urls, local.ipv6_detour.is_some()).await
@@ -662,7 +668,7 @@ pub async fn diagnose(input: DoctorInput) -> DoctorReport {
     build_report(
         &input,
         &local,
-        fake_ip,
+        dns_anomaly,
         net_report.as_ref(),
         distinct_host_count,
         &own_probes,
@@ -742,12 +748,37 @@ async fn inspect_relay_group_addrs(urls: &[RelayUrl]) -> (bool, bool, bool) {
     (saw_any && all_lan, has_v4, has_v6)
 }
 
-async fn check_fake_ip(urls: &[RelayUrl]) -> Option<(String, Ipv4Addr)> {
+fn is_sinkhole_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_unspecified() || v4.is_loopback(),
+        IpAddr::V6(v6) => v6.is_unspecified() || v6.is_loopback(),
+    }
+}
+
+fn identify_system_proxy_brand(proxy: &str) -> Option<&'static str> {
+    if proxy.contains(":7897") {
+        Some("Clash Verge / Mihomo")
+    } else if proxy.contains(":7890") || proxy.contains(":7891") {
+        Some("Clash")
+    } else if proxy.contains(":10808") || proxy.contains(":10809") {
+        Some("v2rayN")
+    } else if proxy.contains(":2080") || proxy.contains(":2081") {
+        Some("Nekoray / sing-box")
+    } else {
+        None
+    }
+}
+
+async fn check_dns_anomaly(urls: &[RelayUrl]) -> Option<DnsAnomaly> {
     let mut seen = HashSet::new();
+    let mut first_sinkhole: Option<DnsAnomaly> = None;
     for u in urls {
         let Some(host) = u.host_str() else { continue };
         let host = host.trim_end_matches('.');
-        if host.parse::<IpAddr>().is_ok() || !seen.insert(host.to_ascii_lowercase()) {
+        if host.eq_ignore_ascii_case("localhost")
+            || host.parse::<IpAddr>().is_ok()
+            || !seen.insert(host.to_ascii_lowercase())
+        {
             continue;
         }
         let port = u.port().unwrap_or(443);
@@ -758,7 +789,16 @@ async fn check_fake_ip(urls: &[RelayUrl]) -> Option<(String, Ipv4Addr)> {
                 if let IpAddr::V4(ip) = addr.ip()
                     && is_fake_ip(ip)
                 {
-                    return Some((host.to_string(), ip));
+                    return Some(DnsAnomaly::FakeIp {
+                        host: host.to_string(),
+                        ip,
+                    });
+                }
+                if first_sinkhole.is_none() && is_sinkhole_ip(addr.ip()) {
+                    first_sinkhole = Some(DnsAnomaly::Sinkhole {
+                        host: host.to_string(),
+                        ip: addr.ip(),
+                    });
                 }
             }
         }
@@ -766,7 +806,7 @@ async fn check_fake_ip(urls: &[RelayUrl]) -> Option<(String, Ipv4Addr)> {
             break;
         }
     }
-    None
+    first_sinkhole
 }
 
 async fn probe_router_url(gateway: Option<Ipv4Addr>) -> Option<String> {
@@ -1987,7 +2027,7 @@ fn fix_set_private_network() -> Result<String> {
 fn build_report(
     input: &DoctorInput,
     local: &LocalEnv,
-    fake_ip: Option<(String, Ipv4Addr)>,
+    dns_anomaly: Option<DnsAnomaly>,
     net_report: Option<&NetReport>,
     distinct_host_count: usize,
     own_probes: &[OwnRelayProbe],
@@ -1995,6 +2035,14 @@ fn build_report(
     pub_qad_best: Option<u64>,
     elapsed_ms: u64,
 ) -> DoctorReport {
+    let fake_ip = match &dns_anomaly {
+        Some(DnsAnomaly::FakeIp { host, ip }) => Some((host.clone(), *ip)),
+        _ => None,
+    };
+    let dns_sinkhole = match &dns_anomaly {
+        Some(DnsAnomaly::Sinkhole { host, ip }) => Some((host.clone(), *ip)),
+        _ => None,
+    };
     let mut items: Vec<CheckItem> = Vec::new();
     let router_url = local.router_url.clone();
     let remote_configured = input.public_relays || !own_probes.is_empty();
@@ -2040,6 +2088,30 @@ fn build_report(
         });
     }
 
+    // 1b. DNS sinkhole / hijacking (0.0.0.0 / 127.x / :: / ::1)
+    if let Some((host, ip)) = &dns_sinkhole {
+        items.push(CheckItem {
+            id: "dns-sinkhole",
+            level: Level::Err,
+            title: tr(
+                "检测到 DNS 劫持或广告拦截（域名被解析到无效地址）",
+                "DNS sinkhole or hijacking detected",
+            )
+            .into(),
+            detail: if is_en() {
+                format!("Relay domain {host} resolved to sinkhole/loopback address {ip}")
+            } else {
+                format!("中转域名 {host} 被解析为黑洞/回环地址 {ip}")
+            },
+            guidance: tr(
+                "常见于 AdGuard Home、Pi-hole、SmartDNS、路由器去广告插件或本机 hosts 误拦截。请在去广告/DNS 规则中放行该域名，或更换 DNS（如 223.5.5.5 / 119.29.29.29）。",
+                "Common with AdGuard Home, Pi-hole, router ad-blockers, or hosts rules. Allowlist this domain in your DNS filter or switch DNS (e.g. 223.5.5.5 / 1.1.1.1).",
+            )
+            .into(),
+            actions: vec![FixAction::OpenNetworkSettings],
+        });
+    }
+
     // 2. Proxy / TUN / Virtual LAN
     if local.tun_adapter_name.is_some() || fake_ip.is_some() {
         let mut detail_parts = Vec::new();
@@ -2068,23 +2140,42 @@ fn build_report(
                 "Proxy TUN / VPN virtual adapter detected",
             )
         };
-        let guidance = if fake_ip.is_some() {
+        let both_sys_and_tun = local.tun_adapter_name.is_some() && local.system_proxy.is_some();
+        let sys_brand_label = local.system_proxy.as_deref().map(|sp| {
+            identify_system_proxy_brand(sp)
+                .map(|b| format!("{b} ({sp})"))
+                .unwrap_or_else(|| sp.to_string())
+        });
+        let guidance = if both_sys_and_tun {
+            let label = sys_brand_label.as_deref().unwrap_or("");
+            if is_en() {
+                format!(
+                    "Both System Proxy ({label}) and TUN mode are ON at the same time — simply turn OFF TUN mode and keep System Proxy only. Remote Control bypasses system proxies automatically, so your browser proxy and remote control won't interfere."
+                )
+            } else {
+                format!(
+                    "检测到你同时开启了系统代理（{label}）和 TUN 模式：最简单做法是直接关掉代理软件里的「TUN 模式 / 虚拟网卡」开关，只保留系统代理——浏览器翻墙不受影响，本软件会自动绕过系统代理。"
+                )
+            }
+        } else if fake_ip.is_some() {
             tr(
                 "最简单通用解法（无需写任何规则）：在 Clash / v2rayN 等代理软件中关闭「TUN 模式 / 虚拟网卡」，只保留「系统代理」——本软件会自动绕过系统代理，上网与远程控制互不干扰。若必须开 TUN，请为 remote-control.exe 添加进程直连，并将 *.relay.n0.iroh.link 及自建中转域名加入 fake-ip-filter。",
                 "Simplest zero-rule fix: turn OFF TUN / Virtual NIC mode in Clash/v2rayN and keep only System Proxy — Remote Control bypasses system proxies automatically. If you must keep TUN on, exclude remote-control.exe and add *.relay.n0.iroh.link (and your private relay domain) to fake-ip-filter.",
             )
+            .into()
         } else {
             tr(
                 "最简单通用解法（无需写任何规则）：在代理软件中关闭「TUN 模式 / 虚拟网卡」，只保留「系统代理」——本软件会自动绕过系统代理，上网与远程控制互不干扰。若必须开 TUN，请将 remote-control.exe 设为进程直连（Clash/Mihomo 可点击下方复制规则；v2rayN 在「设置 → 路由设置」添加进程直连）；若已配好直连且下方检测正常可忽略。",
                 "Simplest zero-rule fix: turn OFF TUN / Virtual NIC mode in your proxy app and keep System Proxy only — Remote Control bypasses system proxies automatically. If you must keep TUN on, exclude remote-control.exe (ignore this if process bypass is already set and checks below pass).",
             )
+            .into()
         };
         items.push(CheckItem {
             id: "proxy",
             level: Level::Warn,
             title: title.into(),
             detail: detail_parts.join(if is_en() { "; " } else { "；" }),
-            guidance: guidance.into(),
+            guidance,
             actions: vec![FixAction::CopyText {
                 label_zh: "复制 Clash 直连规则",
                 label_en: "Copy Clash Direct Rule",
@@ -2906,6 +2997,28 @@ fn build_report(
             continue;
         }
         match (p.https_ms, qad_ms) {
+            (Some(h), Some(q)) if !p.is_lan_relay && q >= 200 && q >= h.saturating_mul(3) => {
+                items.push(CheckItem {
+                    id: "relay-own",
+                    level: Level::Warn,
+                    title: if is_en() {
+                        format!("Private relay UDP much slower than TCP (QoS / proxy detour): {}", p.display_host)
+                    } else {
+                        format!("自建中转 UDP 延迟异常偏高（疑似 QoS 限速或代理绕路）：{}", p.display_host)
+                    },
+                    detail: if is_en() {
+                        format!("TCP(HTTPS) {h} ms · UDP(7842) {q} ms (UDP is {}x slower)", q / h.max(1))
+                    } else {
+                        format!("TCP(HTTPS) {h} ms · UDP(7842) {q} ms（UDP 显著慢于 TCP）")
+                    },
+                    guidance: tr(
+                        "TCP 延迟正常但 UDP 延迟高出数倍，常见于运营商 UDP QoS 限速、旁路由透明代理仅转发了 UDP，或代理软件未放行 UDP 直连。如画面卡顿可检查旁路由/代理的 UDP 分流设置。",
+                        "TCP is fast while UDP is several times slower — typical of ISP UDP QoS throttling or a side-router/proxy detouring UDP only. Check UDP bypass rules if video stutters.",
+                    )
+                    .into(),
+                    actions: Vec::new(),
+                });
+            }
             (Some(h), Some(q)) => {
                 items.push(CheckItem {
                     id: "relay-own",
@@ -3236,6 +3349,9 @@ fn build_report(
     if let Some((h, ip)) = &fake_ip {
         raw_lines.push(format!("fake_ip={h}->{ip}"));
     }
+    if let Some((h, ip)) = &dns_sinkhole {
+        raw_lines.push(format!("dns_sinkhole={h}->{ip}"));
+    }
     if let Some(rep) = net_report {
         raw_lines.push(format!(
             "iroh udp_v4={} udp_v6={} symmetric_v4={:?} symmetric_v6={:?} global_v4={:?} global_v6={:?} portal={:?}",
@@ -3430,7 +3546,10 @@ mod tests {
         let rep = build_report(
             &input,
             &local,
-            Some(("aps1-1.relay.n0.iroh.link".into(), Ipv4Addr::new(198, 18, 0, 12))),
+            Some(DnsAnomaly::FakeIp {
+                host: "aps1-1.relay.n0.iroh.link".into(),
+                ip: Ipv4Addr::new(198, 18, 0, 12),
+            }),
             Some(&nr),
             4,
             &[],
@@ -3815,5 +3934,87 @@ mod tests {
 
         let nat = rep.items.iter().find(|i| i.id == "nat").unwrap();
         assert!(nat.detail.contains("CGNAT") || nat.guidance.contains("CGNAT"));
+    }
+
+    #[test]
+    fn dns_sinkhole_dual_proxy_tun_and_udp_qos_asymmetry_detected() {
+        assert!(is_sinkhole_ip(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0))));
+        assert!(is_sinkhole_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
+        assert!(is_sinkhole_ip(IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
+        assert!(!is_sinkhole_ip(IpAddr::V4(Ipv4Addr::new(183, 16, 14, 180))));
+        assert_eq!(identify_system_proxy_brand("127.0.0.1:7897"), Some("Clash Verge / Mihomo"));
+        assert_eq!(identify_system_proxy_brand("127.0.0.1:10808"), Some("v2rayN"));
+
+        let local = LocalEnv {
+            egress_v4: Some(Ipv4Addr::new(192, 168, 1, 10)),
+            egress_adapter: None,
+            primary_physical: Some(AdapterSummary {
+                friendly_name: "Ethernet".into(),
+                description: "Intel".into(),
+                ipv4s: vec![Ipv4Addr::new(192, 168, 1, 10)],
+                has_link_local_v6: true,
+                global_v6s: vec![],
+                gateway_v4: Some(Ipv4Addr::new(192, 168, 1, 1)),
+                mtu: Some(1500),
+                is_tun: false,
+                is_vlan: false,
+            }),
+            all_local_v4: vec![Ipv4Addr::new(192, 168, 1, 10)],
+            all_global_v6: vec![],
+            virtual_lans: vec![],
+            tun_adapter_name: Some("Meta (Wintun)".into()),
+            split_tun_adapter_name: None,
+            ipv6_reg_disabled: false,
+            ipv6_detour: None,
+            ipv6_detour_tun: None,
+            system_proxy: Some("127.0.0.1:7897".into()),
+            firewall: FirewallState::Allowed,
+            net_profile: NetProfileState::PrivateOrDomain,
+            router_url: None,
+        };
+        let input = DoctorInput {
+            public_relays: false,
+            lan_visible: true,
+            own_relays: vec![vec!["https://sg.example.com:7843/".parse().unwrap()]],
+        };
+        let mut nr = NetReport::default();
+        nr.udp_v4 = true;
+        nr.mapping_varies_by_dest_ipv4 = Some(false);
+        let own = vec![OwnRelayProbe {
+            display_host: "sg.example.com:7843".into(),
+            https_ms: Some(32),
+            qad_v4_ms: Some(290),
+            qad_v6_ms: None,
+            https_err: None,
+            ws_upgrade_err: None,
+            observed_v4: None,
+            is_lan_relay: false,
+            v6_only_skipped_udp: false,
+            v6_only_no_local_v6: false,
+        }];
+        let rep = build_report(
+            &input,
+            &local,
+            Some(DnsAnomaly::Sinkhole {
+                host: "sg.example.com".into(),
+                ip: IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)),
+            }),
+            Some(&nr),
+            1,
+            &own,
+            None,
+            None,
+            180,
+        );
+        let sink = rep.items.iter().find(|i| i.id == "dns-sinkhole").expect("sinkhole item");
+        assert_eq!(sink.level, Level::Err);
+        assert!(sink.detail.contains("0.0.0.0"));
+
+        let proxy = rep.items.iter().find(|i| i.id == "proxy").unwrap();
+        assert!(proxy.guidance.contains("Clash Verge / Mihomo"));
+
+        let relay = rep.items.iter().find(|i| i.id == "relay-own").unwrap();
+        assert_eq!(relay.level, Level::Warn);
+        assert!(relay.detail.contains("290"));
     }
 }

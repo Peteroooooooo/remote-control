@@ -393,6 +393,157 @@ print('|'.join(out))
                     nat66_sym = True
                     break
         results.append(("9. IPv6 Symmetric NAT66 (--random-fully)", nat66_sym, f"{nat66_sample} (port varies={nat66_sym})"))
+        ns_exec("rclab_rtr", "ip6tables -t nat -F")
+
+        # Compile real Rust probe binary inside WSL2 (tests Rust std::net / DNS / WS-101 / Happy Eyeballs / Asymmetric UDP QoS)
+        rust_src = r"""
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn dns_query_a(server: &str, domain: &str) -> Option<Ipv4Addr> {
+    let mut pkt = vec![0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+    for label in domain.split('.') {
+        pkt.push(label.len() as u8);
+        pkt.extend_from_slice(label.as_bytes());
+    }
+    pkt.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x01]);
+    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.set_read_timeout(Some(Duration::from_millis(1200))).ok()?;
+    s.send_to(&pkt, server).ok()?;
+    let mut buf = [0u8; 512];
+    let n = s.recv(&mut buf).ok()?;
+    if n < 16 { return None; }
+    Some(Ipv4Addr::new(buf[n - 4], buf[n - 3], buf[n - 2], buf[n - 1]))
+}
+
+fn classify_ip(ip: Ipv4Addr) -> &'static str {
+    let o = ip.octets();
+    if o[0] == 198 && (o[1] & 0xfe) == 18 { "FAKE_IP" }
+    else if ip.is_unspecified() || ip.is_loopback() { "SINKHOLE" }
+    else { "OK" }
+}
+
+fn tcp_ping_ms(addr: &str) -> Option<u128> {
+    let t0 = Instant::now();
+    let mut s = TcpStream::connect_timeout(&addr.parse::<SocketAddr>().ok()?, Duration::from_secs(2)).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    s.write_all(b"GET /ping HTTP/1.1\r\nHost: r\r\n\r\n").ok()?;
+    let mut buf = [0u8; 128];
+    let n = s.read(&mut buf).ok()?;
+    if String::from_utf8_lossy(&buf[..n]).contains("200 OK") {
+        Some(t0.elapsed().as_millis().max(1))
+    } else { None }
+}
+
+fn udp_echo_ms(addr: &str) -> Option<u128> {
+    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    let t0 = Instant::now();
+    s.send_to(b"qad", addr).ok()?;
+    let mut buf = [0u8; 256];
+    s.recv(&mut buf).ok()?;
+    Some(t0.elapsed().as_millis().max(1))
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(|s| s.as_str()) {
+        Some("dns") => {
+            let srv = &args[2];
+            for d in &args[3..] {
+                match dns_query_a(srv, d) {
+                    Some(ip) => println!("{d}={ip}:{}", classify_ip(ip)),
+                    None => println!("{d}=TIMEOUT"),
+                }
+            }
+        }
+        Some("qos") => {
+            let tcp_ms = tcp_ping_ms(&args[2]).unwrap_or(9999);
+            let udp_ms = udp_echo_ms(&args[3]).unwrap_or(9999);
+            let asym = udp_ms >= 200 && udp_ms >= tcp_ms.saturating_mul(3);
+            println!("tcp_ms={tcp_ms} udp_ms={udp_ms} qos_asym={asym}");
+        }
+        Some("happy") => {
+            let v6: SocketAddr = args[2].parse().unwrap();
+            let v4: SocketAddr = args[3].parse().unwrap();
+            let (tx, rx) = mpsc::channel();
+            let t0 = Instant::now();
+            for (tag, addr) in [("v6", v6), ("v4", v4)] {
+                let tx = tx.clone();
+                thread::spawn(move || {
+                    if let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
+                        let _ = s.write_all(b"GET /ping HTTP/1.1\r\nHost: r\r\n\r\n");
+                        let mut buf = [0u8; 64];
+                        if let Ok(n) = s.read(&mut buf) {
+                            if String::from_utf8_lossy(&buf[..n]).contains("200 OK") {
+                                let _ = tx.send((tag, t0.elapsed().as_millis()));
+                            }
+                        }
+                    }
+                });
+            }
+            match rx.recv_timeout(Duration::from_secs(3)) {
+                Ok((winner, ms)) => println!("winner={winner} elapsed_ms={ms}"),
+                Err(_) => println!("winner=NONE"),
+            }
+        }
+        _ => eprintln!("usage: rust_probe dns|qos|happy ..."),
+    }
+}
+"""
+        rust_src_path = "/tmp/rclab_rust_probe.rs"
+        rust_bin_path = "/tmp/rclab_rust_probe"
+        with open(rust_src_path, "w", encoding="utf-8") as f:
+            f.write(rust_src)
+        sh(f"RUSTUP_HOME=/home/peter/.rustup CARGO_HOME=/home/peter/.cargo /home/peter/.cargo/bin/rustc -O {rust_src_path} -o {rust_bin_path}")
+
+        # 10. DNS Sinkhole (0.0.0.0) & Fake-IP (198.18.0.12) via Real Rust Probe
+        dns_srv_code = """
+import socket
+RECORDS = {b'sinkhole': bytes([0,0,0,0]), b'fakeip': bytes([198,18,0,12]), b'good': bytes([198,51,100,101])}
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(('10.10.1.1', 53))
+while True:
+    data, addr = s.recvfrom(512)
+    ip = bytes([198,51,100,101])
+    for k, v in RECORDS.items():
+        if k in data:
+            ip = v
+            break
+    resp = data[:2] + b'\\x81\\x80\\x00\\x01\\x00\\x01\\x00\\x00\\x00\\x00' + data[12:] + b'\\xc0\\x0c\\x00\\x01\\x00\\x01\\x00\\x00\\x00\\x3c\\x00\\x04' + ip
+    s.sendto(resp, addr)
+"""
+        procs.append(subprocess.Popen(
+            ["ip", "netns", "exec", "rclab_rtr", "python3", "-c", dns_srv_code],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ))
+        time.sleep(0.25)
+        dns_out = ns_exec("rclab_cli", f"{rust_bin_path} dns 10.10.1.1:53 sinkhole.test fakeip.test good.test", capture=True)
+        ok10 = ("sinkhole.test=0.0.0.0:SINKHOLE" in dns_out and "fakeip.test=198.18.0.12:FAKE_IP" in dns_out and "good.test=198.51.100.101:OK" in dns_out)
+        results.append(("10. DNS Sinkhole & Fake-IP (Rust Probe)", ok10, dns_out.replace("\n", " | ")))
+
+        # 11. Asymmetric UDP-Only QoS Throttling (TCP fast, UDP +240ms via tc prio + u32)
+        ns_exec("rclab_rtr", "iptables -t nat -F")
+        ns_exec("rclab_rtr", "iptables -t nat -A POSTROUTING -o wan0 -j MASQUERADE")
+        ns_exec("rclab_rtr", "tc qdisc add dev wan0 root handle 1: prio bands 3 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0")
+        ns_exec("rclab_rtr", "tc qdisc add dev wan0 parent 1:3 handle 30: netem delay 240ms 20ms")
+        ns_exec("rclab_rtr", "tc filter add dev wan0 protocol ip parent 1:0 prio 1 u32 match ip protocol 17 0xff flowid 1:3")
+        qos_asym_out = ns_exec("rclab_cli", f"{rust_bin_path} qos 198.51.100.102:7843 198.51.100.102:7842", capture=True)
+        ns_exec("rclab_rtr", "tc qdisc del dev wan0 root")
+        ok11 = ("qos_asym=true" in qos_asym_out)
+        results.append(("11. Asymmetric UDP-Only QoS (Rust Probe)", ok11, qos_asym_out))
+
+        # 12. Dual-Stack IPv6 Blackhole -> Happy Eyeballs IPv4 Fallback (Rust Probe)
+        ns_exec("rclab_rtr", "ip6tables -F")
+        ns_exec("rclab_rtr", "ip6tables -A FORWARD -j DROP")
+        happy_out = ns_exec("rclab_cli", f"{rust_bin_path} happy '[2001:db8:100::102]:7843' 198.51.100.102:7843", capture=True)
+        ns_exec("rclab_rtr", "ip6tables -F")
+        ok12 = ("winner=v4" in happy_out)
+        results.append(("12. Dual-Stack IPv6 Blackhole Fallback (Rust Probe)", ok12, happy_out))
 
         print("\n=== WSL2 REAL KERNEL NETWORK TOPOLOGY LAB RESULTS ===")
         all_ok = True
