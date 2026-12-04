@@ -197,6 +197,7 @@ fun FullscreenScreen(
     onInstallVirtualDisplayDriver: () -> Unit,
     onTogglePrivacyScreen: () -> Unit = {},
     onToggleAutoPrivacy: () -> Unit = {},
+    onToggleLockOnDisconnect: () -> Unit = {},
     onMouseMove: (Float, Float) -> Unit,
     onMouseButton: (Int, Boolean) -> Unit,
     onPen: (Int, Float, Float, Float, Int, Int, Int) -> Unit,
@@ -1474,13 +1475,6 @@ fun FullscreenScreen(
                             currentIndex = state.currentMonitorIndex,
                             canCreate = state.sessionPhase == SessionPhase.Connected &&
                                 state.monitors.count { it.isVirtual } < MAX_VIRTUAL_DISPLAYS,
-                            privacyScreen = state.privacyScreen,
-                            privacyAllowed = state.privacyAllowed,
-                            autoPrivacy = state.vdisplayPref.autoPrivacy,
-                            pendingPrivacy = state.pendingPrivacy,
-                            canTogglePrivacy = state.sessionPhase == SessionPhase.Connected && state.privacyAllowed,
-                            onTogglePrivacyScreen = onTogglePrivacyScreen,
-                            onToggleAutoPrivacy = onToggleAutoPrivacy,
                             onSelectMonitor = { idx ->
                                 onSelectMonitor(idx)
                                 onMenuExpandedChange(false)
@@ -1490,6 +1484,23 @@ fun FullscreenScreen(
                                 onMenuExpandedChange(false)
                                 onOpenCreateVirtualDisplay()
                             },
+                            modifier = Modifier.padding(
+                                horizontal = 16.dp,
+                                vertical = if (compactPopover) 10.dp else 14.dp,
+                            ),
+                        )
+
+                        MenuHairline()
+                        PrivacyAndLockSection(
+                            privacyScreen = state.privacyScreen,
+                            privacyAllowed = state.privacyAllowed,
+                            autoPrivacy = state.vdisplayPref.autoPrivacy,
+                            lockOnDisconnect = state.vdisplayPref.lockOnDisconnect,
+                            pendingPrivacy = state.pendingPrivacy,
+                            canTogglePrivacy = state.sessionPhase == SessionPhase.Connected && state.privacyAllowed,
+                            onTogglePrivacyScreen = onTogglePrivacyScreen,
+                            onToggleAutoPrivacy = onToggleAutoPrivacy,
+                            onToggleLockOnDisconnect = onToggleLockOnDisconnect,
                             modifier = Modifier.padding(
                                 horizontal = 16.dp,
                                 vertical = if (compactPopover) 10.dp else 14.dp,

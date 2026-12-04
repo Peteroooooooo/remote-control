@@ -197,6 +197,7 @@ pub async fn session(
     let id = conn.stable_id();
     ACTIVE_PEERS.lock().unwrap().push((id, peer_id.clone()));
     let mut disconnect_grace = crate::privacy::RECONNECT_GRACE;
+    let mut lock_on_disconnect = false;
     let r = stream(
         &conn,
         send,
@@ -211,6 +212,7 @@ pub async fn session(
         allow_privacy,
         floor,
         &mut disconnect_grace,
+        &mut lock_on_disconnect,
     )
     .await;
     SESSIONS.lock().unwrap().retain(|c| c.stable_id() != id);
@@ -221,7 +223,11 @@ pub async fn session(
     };
     if !still_active {
         let protected = privacy.protected_display();
-        privacy.on_peer_disconnected(&peer_id, disconnect_grace);
+        if privacy.is_active() {
+            privacy.on_peer_disconnected(&peer_id, disconnect_grace);
+        } else if allow_privacy && lock_on_disconnect {
+            privacy.lock_on_disconnect(&peer_id, disconnect_grace);
+        }
         if let Some(vd) = &vdisplay {
             vd.on_peer_disconnected(&peer_id, protected.as_deref());
         }
@@ -289,6 +295,7 @@ async fn stream(
     allow_privacy: bool,
     floor: crate::cc::Floor,
     disconnect_grace: &mut Duration,
+    lock_on_disconnect: &mut bool,
 ) -> Result<()> {
     let hevc = cfg.hevc && hello.caps & CAN_HEVC != 0;
     let cfg = PipeConfig { hevc, viewer444: hevc && hello.caps & CAN_HEVC444 != 0, ..cfg };
@@ -481,6 +488,7 @@ async fn stream(
         allow_privacy,
         read_only,
         want_windows,
+        lock_on_disconnect,
     )
     .await;
     // Inspect the peer's close reason BEFORE calling `conn.close()` locally,
@@ -759,6 +767,7 @@ async fn control_loop(
     allow_privacy: bool,
     read_only: bool,
     want_windows: bool,
+    lock_on_disconnect: &mut bool,
 ) -> Result<()> {
     let init_display = *sh.display.lock().unwrap();
     let (inj_tx, inj_rx) = std::sync::mpsc::channel::<InjectCmd>();
@@ -1132,6 +1141,12 @@ async fn control_loop(
                             });
                         }
                     }
+                }
+            }
+            Msg::SetLockOnDisconnect { on } => {
+                if allow_privacy {
+                    *lock_on_disconnect = on;
+                    log!("privacy: lock-on-disconnect set to {on}");
                 }
             }
             Msg::ReleaseAll => {

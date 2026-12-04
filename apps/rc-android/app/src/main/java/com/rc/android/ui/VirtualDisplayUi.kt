@@ -649,17 +649,176 @@ private fun NumericSpecField(
 }
 
 @Composable
-fun MonitorManagementSection(
-    monitors: List<MonitorInfo>,
-    currentIndex: Int,
-    canCreate: Boolean,
+fun PrivacyAndLockSection(
     privacyScreen: Boolean = false,
     privacyAllowed: Boolean = true,
     autoPrivacy: Boolean = false,
+    lockOnDisconnect: Boolean = false,
     pendingPrivacy: Boolean? = null,
     canTogglePrivacy: Boolean = false,
     onTogglePrivacyScreen: () -> Unit = {},
     onToggleAutoPrivacy: () -> Unit = {},
+    onToggleLockOnDisconnect: () -> Unit = {},
+    modifier: Modifier = Modifier,
+) {
+    val c = RcThemeColors.current
+    val s = RcL10n.current
+    val effectiveLock = privacyScreen || lockOnDisconnect
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (privacyScreen) c.green.copy(alpha = 0.16f) else Color(0x14FFFFFF))
+            .border(
+                width = 0.75.dp,
+                color = if (privacyScreen) c.green.copy(alpha = 0.45f) else Color(0x22FFFFFF),
+                shape = RoundedCornerShape(10.dp),
+            ),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = if (privacyScreen) s.privacyActive else s.privacyScreen,
+                    color = if (privacyScreen) c.green else if (privacyAllowed) RcInk.primary else RcInk.secondary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = when {
+                        !privacyAllowed -> s.privacyNoPerm
+                        privacyScreen -> s.privacyOnDesc
+                        else -> s.privacyOffDesc
+                    },
+                    color = RcInk.secondary,
+                    fontSize = 11.sp,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .alpha(if (canTogglePrivacy) 1f else 0.42f)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(if (privacyScreen) c.red.copy(alpha = 0.24f) else c.accent)
+                    .border(
+                        width = 0.6.dp,
+                        color = if (privacyScreen) c.red.copy(alpha = 0.45f) else Color.Transparent,
+                        shape = RoundedCornerShape(999.dp),
+                    )
+                    .liquidPress(enabled = canTogglePrivacy && pendingPrivacy == null, pressedScale = 0.94f, onClick = onTogglePrivacyScreen)
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+            ) {
+                Text(
+                    text = when (pendingPrivacy) {
+                        true -> s.privacyStarting
+                        false -> s.privacyStopping
+                        null -> if (privacyScreen) s.privacyActiveBtn else s.privacyTurnOnBtn
+                    },
+                    color = if (privacyScreen) c.red else Color.White,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+        if (privacyAllowed) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(0.75.dp)
+                    .background(Color(0x1CFFFFFF)),
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .liquidPress(enabled = true, pressedScale = 0.98f, onClick = onToggleAutoPrivacy)
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = s.privacyAutoEnable,
+                    color = RcInk.secondary,
+                    fontSize = 11.5.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                Box(
+                    modifier = Modifier
+                        .width(34.dp)
+                        .height(20.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(if (autoPrivacy) c.accent else Color(0x38FFFFFF))
+                        .padding(2.dp),
+                    contentAlignment = if (autoPrivacy) Alignment.CenterEnd else Alignment.CenterStart,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(16.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(Color.White),
+                    )
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(0.75.dp)
+                    .background(Color(0x1CFFFFFF)),
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .alpha(if (privacyScreen) 0.62f else 1f)
+                    .liquidPress(enabled = !privacyScreen, pressedScale = 0.98f, onClick = onToggleLockOnDisconnect)
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = s.lockOnDisconnect,
+                        color = RcInk.secondary,
+                        fontSize = 11.5.sp,
+                    )
+                    if (privacyScreen) {
+                        Text(
+                            text = s.lockOnDisconnectForcedDesc,
+                            color = RcInk.tertiary,
+                            fontSize = 10.sp,
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .width(34.dp)
+                        .height(20.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(if (effectiveLock) c.accent else Color(0x38FFFFFF))
+                        .padding(2.dp),
+                    contentAlignment = if (effectiveLock) Alignment.CenterEnd else Alignment.CenterStart,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(16.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(Color.White),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun MonitorManagementSection(
+    monitors: List<MonitorInfo>,
+    currentIndex: Int,
+    canCreate: Boolean,
     onSelectMonitor: (Int) -> Unit,
     onCloseVirtualDisplay: (String) -> Unit,
     onOpenCreateVirtualDisplay: () -> Unit,
@@ -671,109 +830,6 @@ fun MonitorManagementSection(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        // Privacy screen card
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(10.dp))
-                .background(if (privacyScreen) c.green.copy(alpha = 0.16f) else Color(0x14FFFFFF))
-                .border(
-                    width = 0.75.dp,
-                    color = if (privacyScreen) c.green.copy(alpha = 0.45f) else Color(0x22FFFFFF),
-                    shape = RoundedCornerShape(10.dp),
-                ),
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = if (privacyScreen) s.privacyActive else s.privacyScreen,
-                        color = if (privacyScreen) c.green else if (privacyAllowed) RcInk.primary else RcInk.secondary,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = when {
-                            !privacyAllowed -> s.privacyNoPerm
-                            privacyScreen -> s.privacyOnDesc
-                            else -> s.privacyOffDesc
-                        },
-                        color = RcInk.secondary,
-                        fontSize = 11.sp,
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .alpha(if (canTogglePrivacy) 1f else 0.42f)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(if (privacyScreen) c.red.copy(alpha = 0.24f) else c.accent)
-                        .border(
-                            width = 0.6.dp,
-                            color = if (privacyScreen) c.red.copy(alpha = 0.45f) else Color.Transparent,
-                            shape = RoundedCornerShape(999.dp),
-                        )
-                        .liquidPress(enabled = canTogglePrivacy && pendingPrivacy == null, pressedScale = 0.94f, onClick = onTogglePrivacyScreen)
-                        .padding(horizontal = 10.dp, vertical = 5.dp),
-                ) {
-                    Text(
-                        text = when (pendingPrivacy) {
-                            true -> s.privacyStarting
-                            false -> s.privacyStopping
-                            null -> if (privacyScreen) s.privacyActiveBtn else s.privacyTurnOnBtn
-                        },
-                        color = if (privacyScreen) c.red else Color.White,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-            }
-            if (privacyAllowed) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(0.75.dp)
-                        .background(Color(0x1CFFFFFF)),
-                )
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .liquidPress(enabled = true, pressedScale = 0.98f, onClick = onToggleAutoPrivacy)
-                        .padding(horizontal = 10.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = s.privacyAutoEnable,
-                        color = RcInk.secondary,
-                        fontSize = 11.5.sp,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Box(
-                        modifier = Modifier
-                            .width(34.dp)
-                            .height(20.dp)
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(if (autoPrivacy) c.accent else Color(0x38FFFFFF))
-                            .padding(2.dp),
-                        contentAlignment = if (autoPrivacy) Alignment.CenterEnd else Alignment.CenterStart,
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(16.dp)
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(Color.White),
-                        )
-                    }
-                }
-            }
-        }
 
         Row(
             modifier = Modifier.fillMaxWidth(),

@@ -515,6 +515,8 @@ pub enum Msg {
     SetPrivacyScreen { on: bool },
     /// Host -> viewer: current privacy screen active state, optional error message, and whether this peer is allowed to toggle it.
     PrivacyScreenState { on: bool, error: String, allowed: bool },
+    /// Viewer -> host: whether to automatically lock the host workstation when this session disconnects (auto-accept devices only).
+    SetLockOnDisconnect { on: bool },
 }
 
 /// `Msg::Throttle` value: the viewer is in the background (a phone app left
@@ -738,6 +740,7 @@ impl Msg {
             Msg::MoveWindowToMonitor { .. } => 84,
             Msg::SetPrivacyScreen { .. } => 85,
             Msg::PrivacyScreenState { .. } => 86,
+            Msg::SetLockOnDisconnect { .. } => 87,
         }
     }
 
@@ -921,6 +924,9 @@ impl Msg {
             Msg::PrivacyScreenState { on, error, allowed } => {
                 w.u8(*on as u8).long_str(error).u8(*allowed as u8);
             }
+            Msg::SetLockOnDisconnect { on } => {
+                w.u8(*on as u8);
+            }
         }
         let len = (w.0.len() - 4) as u32;
         w.0[..4].copy_from_slice(&len.to_be_bytes());
@@ -1083,6 +1089,7 @@ impl Msg {
                 let allowed = if r.0.is_empty() { true } else { r.u8()? != 0 };
                 Msg::PrivacyScreenState { on, error, allowed }
             }
+            87 => Msg::SetLockOnDisconnect { on: r.u8()? != 0 },
             t => bail!("unknown message type {t}"),
         })
     }
@@ -1182,6 +1189,8 @@ mod tests {
             Msg::PrivacyScreenState { on: true, error: String::new(), allowed: true },
             Msg::PrivacyScreenState { on: false, error: "需要先安装虚拟屏驱动".into(), allowed: true },
             Msg::PrivacyScreenState { on: false, error: String::new(), allowed: false },
+            Msg::SetLockOnDisconnect { on: true },
+            Msg::SetLockOnDisconnect { on: false },
             Msg::Hello {
                 caps: CAN_HEVC,
                 proof: String::new(),

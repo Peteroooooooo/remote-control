@@ -179,6 +179,7 @@ struct Inner {
     vdisplay: Option<VirtualDisplayManager>,
     op_lock: Mutex<()>,
     state: Mutex<Option<ActivePrivacy>>,
+    pending_lock_peer: Mutex<Option<String>>,
     grace_gen: AtomicU64,
 }
 
@@ -197,6 +198,7 @@ impl PrivacyController {
                 vdisplay,
                 op_lock: Mutex::new(()),
                 state: Mutex::new(None),
+                pending_lock_peer: Mutex::new(None),
                 grace_gen: AtomicU64::new(0),
             }),
         };
@@ -460,9 +462,17 @@ impl PrivacyController {
     }
 
     /// Called when `peer_id` connects: cancels any pending disconnect grace timer
-    /// if this peer owns the active privacy screen. Returns `true` if privacy
-    /// screen is currently active for `peer_id`.
+    /// (privacy screen or standalone lock-on-disconnect) if owned by `peer_id`.
+    /// Returns `true` if privacy screen is currently active for `peer_id`.
     pub fn on_peer_connected(&self, peer_id: &str) -> bool {
+        {
+            let mut pending = self.inner.pending_lock_peer.lock().unwrap();
+            if pending.as_deref().is_some_and(|p| should_cancel_grace(p, peer_id)) {
+                *pending = None;
+                self.inner.grace_gen.fetch_add(1, Ordering::SeqCst);
+                log!("privacy: owner peer reconnected within grace period; cancelled pending disconnect lock");
+            }
+        }
         let active_for_peer = self
             .inner
             .state
@@ -475,6 +485,47 @@ impl PrivacyController {
             log!("privacy: owner peer reconnected within grace period; keeping privacy screen active");
         }
         active_for_peer
+    }
+
+    /// Locks the host workstation when `peer_id` disconnects with "lock on disconnect"
+    /// enabled (without privacy screen active). Cancels if `peer_id` reconnects within `grace`.
+    pub fn lock_on_disconnect(&self, peer_id: &str, grace: Duration) {
+        if self.is_active() {
+            return;
+        }
+        *self.inner.pending_lock_peer.lock().unwrap() = Some(peer_id.to_string());
+        let epoch = self.inner.grace_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let ctrl = self.clone();
+        if grace.is_zero() {
+            log!("privacy: lock-on-disconnect enabled and session closed cleanly; locking workstation");
+            let _ = thread::Builder::new().name("disconnect-lock".into()).spawn(move || {
+                if ctrl.inner.grace_gen.load(Ordering::SeqCst) != epoch {
+                    return;
+                }
+                *ctrl.inner.pending_lock_peer.lock().unwrap() = None;
+                let _ = lock_workstation_and_wait(ctrl.inner.service);
+            });
+            return;
+        }
+        log!(
+            "privacy: lock-on-disconnect enabled; waiting {} s for reconnect before locking workstation",
+            grace.as_secs()
+        );
+        let _ = thread::Builder::new().name("disconnect-lock-grace".into()).spawn(move || {
+            let deadline = Instant::now() + grace;
+            while Instant::now() < deadline {
+                if ctrl.inner.grace_gen.load(Ordering::SeqCst) != epoch {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+            if ctrl.inner.grace_gen.load(Ordering::SeqCst) != epoch {
+                return;
+            }
+            *ctrl.inner.pending_lock_peer.lock().unwrap() = None;
+            log!("privacy: disconnect-lock grace elapsed; locking workstation");
+            let _ = lock_workstation_and_wait(ctrl.inner.service);
+        });
     }
 
     /// Called when `peer_id` has no remaining active desktop sessions:

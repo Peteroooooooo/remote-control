@@ -1062,6 +1062,11 @@ fn spawn_ctrl_read(
                         log!("privacy screen: {} (allowed={allowed})", if on { "on" } else { "off" });
                     }
                     window::set_privacy_screen(on, error, allowed);
+                    if allowed {
+                        window::send_ctrl(Msg::SetLockOnDisconnect {
+                            on: crate::quality::lock_on_disconnect(),
+                        });
+                    }
                 }
                 Msg::ClipOffer { seq, .. } => {
                     if let Some(c) = &clip {

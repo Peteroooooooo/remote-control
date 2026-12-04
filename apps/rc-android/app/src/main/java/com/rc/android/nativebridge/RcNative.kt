@@ -84,6 +84,8 @@ object RcNative {
     external fun nativeInstallVirtualDisplayDriver()
     external fun nativeSetPrivacyScreen(on: Boolean)
     external fun nativeSetAutoPrivacy(idHex: String, on: Boolean)
+    external fun nativeSetLockOnDisconnect(idHex: String, on: Boolean)
+    external fun nativeSendLockOnDisconnect(on: Boolean)
     const val WIN_WATCH_OFF = 0
     const val WIN_WATCH_LIST = 1
     const val WIN_WATCH_FULL = 2
