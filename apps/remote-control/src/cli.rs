@@ -116,6 +116,7 @@ Settings (as on the Settings page; the ones not given stay as they are):
   lock on|off          lock screen control (background service)
   awake on|off         keep awake on AC power (background service)
   host-only on|off     only be controlled: the lobby leaves out every way of controlling others
+  fleet on|off         show fleet management & batch deploy UI in Settings and device menus (off by default)
 
 The running lobby or background service takes them at once; with neither
 running they are saved for the next start. Settings belong to the Windows
@@ -198,10 +199,10 @@ fn set_requests(items: &[String]) -> Result<Vec<(String, String)>> {
                 }
                 switches.push((format!("language {value}"), format!("set-language\t{value}")));
             }
-            "public" | "lan" | "boot" | "lock" | "awake" | "host-only" => {
+            "public" | "lan" | "boot" | "lock" | "awake" | "host-only" | "fleet" => {
                 switches.push((format!("{key} {value}"), format!("set\t{key}\t{}", on()?)));
             }
-            _ => bail!("unknown setting `{key}` (one of relay, allow, revoke, public, lan, name, language, boot, lock, awake, host-only)"),
+            _ => bail!("unknown setting `{key}` (one of relay, allow, revoke, public, lan, name, language, boot, lock, awake, host-only, fleet)"),
         }
     }
     relays.reverse();

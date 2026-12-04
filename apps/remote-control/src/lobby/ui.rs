@@ -729,6 +729,8 @@ pub struct App {
     net_check: NetCheck,
     /// 只被控 in this frame's snapshot: no way of controlling other devices.
     host_only: bool,
+    /// 远程运维与批量部署 UI 开关（默认隐藏，通过 `remote-control set fleet on` 开启）。
+    fleet_mode: bool,
     vdisp_info_open: bool,
     vdisp_err_open: bool,
     vdisp_add_open: bool,
@@ -790,6 +792,7 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 self_update: SelfUpdate::default(),
                 net_check: NetCheck::default(),
                 host_only: false,
+                fleet_mode: false,
                 vdisp_info_open: false,
                 vdisp_err_open: false,
                 vdisp_add_open: false,
@@ -3935,6 +3938,7 @@ impl host::LobbyApp for App {
         }
         let snap = self.b.snap();
         self.host_only = snap.host_only;
+        self.fleet_mode = snap.fleet_mode;
         self.hosting_active = snap.hosting.is_some();
         self.take_notices(&snap);
         if let Some(res) = self.net_check.take_fix_done() {
@@ -5863,7 +5867,9 @@ impl App {
                 ui.close();
                 self.trigger_remote_update(ui.ctx(), d.id, d.name.clone());
             }
-            if menu_item_enabled(ui, Some(ic::GEAR), tr("远程配置", "Remote Config"), None, false, false, online).clicked() {
+            if self.fleet_mode
+                && menu_item_enabled(ui, Some(ic::GEAR), tr("远程配置", "Remote Config"), None, false, false, online).clicked()
+            {
                 ui.close();
                 self.open_remote_config(ui.ctx(), d.id, d.name.clone());
             }
@@ -6819,7 +6825,7 @@ impl App {
             self.skill_state = crate::term::skill_state();
         }
 
-        if !self.host_only {
+        if !self.host_only && snap.fleet_mode {
             let online_pcs: Vec<(EndpointId, String, String)> = snap
                 .devs
                 .iter()
