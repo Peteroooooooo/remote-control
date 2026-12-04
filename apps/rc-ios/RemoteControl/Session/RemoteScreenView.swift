@@ -96,8 +96,8 @@ final class RemoteScreenView: UIView {
     private var lastTapNorm = CGPoint(x: 0.5, y: 0.5)
     private var pendingDirectFocus: CGPoint?
     private let pencilIndicator = PencilHoverIndicator()
-    private var pendingHover: PencilHoverSample?
-    private var hoverFrame: CGRect?
+    private var hoverStream = PencilHoverStream()
+    private var hoverFrame: CGRect? { hoverStream.latest?.frame }
     private var hoverTick: CADisplayLink?
     private var pencilEraserMode = false
     private var pencilStrokeFlags = 0
@@ -1006,18 +1006,31 @@ final class RemoteScreenView: UIView {
             altitude = gesture.altitudeAngle
             azimuth = gesture.azimuthAngle(in: self)
         }
-        guard let sample = PencilHoverSample(point: point, frame: frame, altitude: altitude, azimuth: azimuth) else {
+        let distance: CGFloat
+        if #available(iOS 16.1, *) {
+            distance = gesture.zOffset
+        } else {
+            distance = 0
+        }
+        guard let sample = PencilHoverSample(point: point, frame: frame, altitude: altitude, azimuth: azimuth, distance: distance) else {
             endPencilHover()
             return
         }
-        let entering = hoverFrame == nil
-        hoverFrame = frame
-        pencilIndicator.show(sample)
+        presentPencilHover(sample)
+    }
+
+    private func presentPencilHover(_ sample: PencilHoverSample) {
+        let entering = hoverStream.latest == nil
+        pencilIndicator.show(sample, erasing: pencilEraserMode)
+        if let packet = hoverStream.offer(sample, erasing: pencilEraserMode, now: CACurrentMediaTime()) {
+            sendPencilHover(packet)
+        }
         if entering { updateCursor() }
-        pendingHover = sample
-        if hoverTick == nil {
+        if hoverStream.pending == nil {
+            stopHoverTick()
+        } else if hoverTick == nil {
             let tick = CADisplayLink(target: self, selector: #selector(flushPencilHover))
-            tick.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 30, preferred: 30)
+            tick.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
             hoverTick = tick
             tick.add(to: .main, forMode: .common)
         }
@@ -1028,22 +1041,27 @@ final class RemoteScreenView: UIView {
             endPencilHover()
             return
         }
-        guard let sample = pendingHover else {
-            hoverTick?.invalidate()
-            hoverTick = nil
+        guard let packet = hoverStream.flush(now: CACurrentMediaTime()) else {
+            if hoverStream.pending == nil { stopHoverTick() }
             return
         }
-        pendingHover = nil
-        bridge.pen(phase: 0, sample.normalized.x, sample.normalized.y, pressure: 0,
-                   tiltX: sample.tiltX, tiltY: sample.tiltY, flags: pencilEraserMode ? 2 : 0)
+        sendPencilHover(packet)
+    }
+
+    private func stopHoverTick() {
+        hoverTick?.invalidate()
+        hoverTick = nil
+    }
+
+    private func sendPencilHover(_ packet: PencilHoverStream.Packet) {
+        bridge.pen(phase: 0, packet.position.x, packet.position.y, pressure: 0,
+                   tiltX: packet.tiltX, tiltY: packet.tiltY, flags: packet.erasing ? 2 : 0)
     }
 
     private func endPencilHover() {
-        hoverTick?.invalidate()
-        hoverTick = nil
-        pendingHover = nil
-        guard hoverFrame != nil else { return }
-        hoverFrame = nil
+        stopHoverTick()
+        guard hoverStream.latest != nil else { return }
+        hoverStream.reset()
         pencilIndicator.hide()
         updateCursor()
     }
@@ -1606,26 +1624,31 @@ extension RemoteScreenView: DirectCallbacks {
 
 extension RemoteScreenView: UIPencilInteractionDelegate {
     func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
-        guard UIPencilInteraction.preferredTapAction != .ignore else { return }
+        let action = UIPencilInteraction.preferredTapAction
+        guard action == .switchEraser || action == .switchPrevious else { return }
         togglePencilEraser()
     }
 
     @available(iOS 17.5, *)
     func pencilInteraction(_ interaction: UIPencilInteraction, didReceiveTap tap: UIPencilInteraction.Tap) {
-        guard UIPencilInteraction.preferredTapAction != .ignore else { return }
+        let action = UIPencilInteraction.preferredTapAction
+        guard action == .switchEraser || action == .switchPrevious else { return }
         togglePencilEraser()
     }
 
     @available(iOS 17.5, *)
     func pencilInteraction(_ interaction: UIPencilInteraction, didReceiveSqueeze squeeze: UIPencilInteraction.Squeeze) {
         let action = UIPencilInteraction.preferredSqueezeAction
-        guard squeeze.phase == .ended, action != .ignore, action != .runSystemShortcut else { return }
+        guard squeeze.phase == .ended, action == .switchEraser || action == .switchPrevious else { return }
         togglePencilEraser()
     }
 
     private func togglePencilEraser() {
         guard isActive, canSendInput else { return }
         pencilEraserMode.toggle()
+        if let sample = hoverStream.latest {
+            if canHover, sample.frame == hoverVideoFrame { presentPencilHover(sample) } else { endPencilHover() }
+        }
         selectionHaptic.selectionChanged()
         onScreenInteraction()
         onToast(pencilEraserMode ? "Apple Pencil：橡皮擦" : "Apple Pencil：画笔")

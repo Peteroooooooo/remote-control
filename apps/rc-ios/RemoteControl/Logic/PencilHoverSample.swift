@@ -10,7 +10,10 @@ struct PencilHoverSample: Equatable {
     let tiltX: Int
     let tiltY: Int
 
-    init?(point: CGPoint, frame: CGRect, altitude: CGFloat, azimuth: CGFloat) {
+    let opacity: Float
+
+    init?(point: CGPoint, frame: CGRect, altitude: CGFloat, azimuth: CGFloat, distance: CGFloat = 0) {
+        opacity = Float(1 - 0.35 * (distance.isFinite ? min(max(distance, 0), 1) : 0))
         guard point.x.isFinite, point.y.isFinite, frame.width > 0, frame.height > 0,
               frame.contains(point) else { return nil }
         self.point = point
