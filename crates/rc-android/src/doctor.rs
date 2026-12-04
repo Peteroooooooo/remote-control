@@ -373,7 +373,12 @@ fn build_report(
         return finalize_report(env, dns_anomaly, net_report, own_probes, pub_summary, checks, elapsed_ms);
     }
 
-    if let Some((host, ip)) = &dns_sinkhole {
+    let any_https_ok = pub_summary.best_https.is_some()
+        || own_probes.iter().any(|p| p.https_ms.is_some());
+
+    if let Some((host, ip)) = &dns_sinkhole
+        && (!ip.is_loopback() || !any_https_ok)
+    {
         checks.push(CheckItem {
             id: "dns-sinkhole".into(),
             level: Level::Error,
@@ -390,8 +395,6 @@ fn build_report(
     let vpn_active = (env.has_vpn && !is_virtual_lan_vpn) || fake_ip.is_some();
     let udp_v4 = net_report.is_some_and(|r| r.udp_v4);
     let udp_v6 = net_report.is_some_and(|r| r.udp_v6);
-    let any_https_ok = pub_summary.best_https.is_some()
-        || own_probes.iter().any(|p| p.https_ms.is_some());
 
     // 2. IPv6
     if udp_v6 {
@@ -884,18 +887,22 @@ async fn probe_one_https_target(
     }
 }
 
-fn build_ws_upgrade_client() -> Result<reqwest::Client, String> {
+fn build_ws_upgrade_client(
+    pinned: Option<(&str, std::net::SocketAddr)>,
+) -> Result<reqwest::Client, String> {
     let tls = rc_relay::tls::ca()
         .client_config(iroh_relay::tls::default_provider())
         .map_err(|e| format!("{e}"))?;
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .tls_backend_preconfigured(tls)
         .http1_only()
         .no_proxy()
         .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(4))
-        .build()
-        .map_err(|e| format!("{e:#}"))
+        .timeout(Duration::from_secs(4));
+    if let Some((host, addr)) = pinned {
+        builder = builder.resolve(host, addr);
+    }
+    builder.build().map_err(|e| format!("{e:#}"))
 }
 
 async fn probe_one_ws_upgrade(client: reqwest::Client, target: String) -> Result<(), String> {
@@ -918,16 +925,63 @@ async fn probe_one_ws_upgrade(client: reqwest::Client, target: String) -> Result
 }
 
 async fn probe_own_relay_ws_upgrade(urls: &[RelayUrl]) -> Result<(), String> {
-    let client = build_ws_upgrade_client()?;
+    let default_client = build_ws_upgrade_client(None)?;
     let mut last_err = String::new();
     for u in urls {
-        let mut target = u.to_string();
-        if let Some((base, q)) = target.split_once('?') {
-            target = format!("{}/relay?{q}", base.trim_end_matches('/'));
-        } else {
-            target = format!("{}/relay", target.trim_end_matches('/'));
+        let base = u.to_string();
+        let base = base.split_once('?').map_or(base.as_str(), |(b, _)| b);
+        let target = format!("{}/relay", base.trim_end_matches('/'));
+
+        if let Some(host) = u.host_str().map(|h| h.trim_end_matches('.'))
+            && host.parse::<Ipv4Addr>().is_err()
+            && host.trim_matches(['[', ']']).parse::<Ipv6Addr>().is_err()
+        {
+            let port = u.port().unwrap_or(443);
+            if let Ok(Ok(addrs)) =
+                tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host((host, port)))
+                    .await
+            {
+                let mut v4 = None;
+                let mut v6 = None;
+                for a in addrs {
+                    if a.is_ipv4() && v4.is_none() {
+                        v4 = Some(a);
+                    } else if a.is_ipv6() && v6.is_none() {
+                        v6 = Some(a);
+                    }
+                }
+                if let (Some(a4), Some(a6)) = (v4, v6) {
+                    let mut set = tokio::task::JoinSet::new();
+                    for addr in [a6, a4] {
+                        if let Ok(c) = build_ws_upgrade_client(Some((host, addr))) {
+                            let t = target.clone();
+                            set.spawn(async move { probe_one_ws_upgrade(c, t).await });
+                        }
+                    }
+                    let mut best_err: Option<String> = None;
+                    while let Some(res) = set.join_next().await {
+                        match res {
+                            Ok(Ok(())) => {
+                                set.abort_all();
+                                return Ok(());
+                            }
+                            Ok(Err(e)) => {
+                                if best_err.is_none() || e.contains("HTTP ") {
+                                    best_err = Some(e);
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    if let Some(e) = best_err {
+                        last_err = e;
+                        continue;
+                    }
+                }
+            }
         }
-        match probe_one_ws_upgrade(client.clone(), target).await {
+
+        match probe_one_ws_upgrade(default_client.clone(), target).await {
             Ok(()) => return Ok(()),
             Err(e) => last_err = e,
         }

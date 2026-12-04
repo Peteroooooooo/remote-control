@@ -1588,7 +1588,18 @@ class RcViewModel : ViewModel(), NativeCallback {
                 transport = transportOf(activeCaps)
                 val activeProps = cm.getLinkProperties(active)
                 if (hasVpn && activeProps != null) {
-                    vpnDefaultRoute = activeProps.routes.any { it.isDefaultRoute }
+                    val hasZeroDefault = activeProps.routes.any { it.isDefaultRoute }
+                    val slash1V4 = activeProps.routes
+                        .filter { it.destination.prefixLength == 1 && it.destination.address is Inet4Address }
+                        .mapNotNull { it.destination.address.hostAddress }
+                        .toSet()
+                    val slash1V6 = activeProps.routes
+                        .filter { it.destination.prefixLength == 1 && it.destination.address is Inet6Address }
+                        .mapNotNull { it.destination.address.hostAddress }
+                        .toSet()
+                    val hasHalfSpaceDefault =
+                        (slash1V4.size >= 2) || (slash1V6.size >= 2)
+                    vpnDefaultRoute = hasZeroDefault || hasHalfSpaceDefault
                 }
                 collectAddrs(activeProps)
                 // Only inspect underlying networks when the active default network for this app

@@ -531,8 +531,9 @@ pub async fn diagnose(input: DoctorInput) -> DoctorReport {
     let all_probe_urls_len = all_probe_urls.len();
     let local_has_v6 = !local.all_global_v6.is_empty();
     let has_v6_detour = local.ipv6_detour.is_some();
+    let main_has_global_v4 = net_report.as_ref().and_then(|r| r.global_v4).is_some();
     let mut own_handles = Vec::new();
-    for group in &input.own_relays {
+    for (group_idx, group) in input.own_relays.iter().enumerate() {
         if group.is_empty() {
             continue;
         }
@@ -598,12 +599,15 @@ pub async fn diagnose(input: DoctorInput) -> DoctorReport {
                 && has_v6_detour
                 && !has_ipv4;
 
-            // Dedicated QAD re-check if this relay was reachable via HTTPS but got no QAD reply
-            // in the shared multi-relay net_report (which caps/aborts probes early).
+            // Dedicated QAD re-check if:
+            // (a) this relay was reachable via HTTPS but got no QAD reply in the shared net_report, OR
+            // (b) it's the primary non-LAN own relay and we have another probe server (so we can
+            //     independently observe its external IPv4 to detect split-exit / side-router proxies).
             let mut observed_v4: Option<Ipv4Addr> = None;
+            let need_qad_recheck = qad_v4_ms.is_none() && qad_v6_ms.is_none();
+            let need_split_exit_sample = group_idx == 0 && main_has_global_v4;
             if https_ms.is_some()
-                && qad_v4_ms.is_none()
-                && qad_v6_ms.is_none()
+                && (need_qad_recheck || need_split_exit_sample)
                 && !is_lan_relay
                 && !v6_only_skipped_udp
                 && all_probe_urls_len > group_owned.len()
@@ -945,18 +949,18 @@ async fn probe_own_relay_https(urls: &[RelayUrl]) -> Result<u64, String> {
             Err((msg, _)) => last_err = msg,
         }
     }
-    if last_err.contains("TLS") || last_err.contains("证书") || last_err.contains("certificate") {
-        if let Some(skew_mins) = probe_system_clock_skew_mins().await {
-            return Err(if is_en() {
-                format!(
-                    "TLS certificate check failed — local PC clock is off by ~{skew_mins} min (sync Windows time first)"
-                )
-            } else {
-                format!(
-                    "TLS 证书校验失败：检测到本机系统时间偏差约 {skew_mins} 分钟，请先同步系统时间"
-                )
-            });
-        }
+    if (last_err.contains("TLS") || last_err.contains("证书") || last_err.contains("certificate"))
+        && let Some(skew_mins) = probe_system_clock_skew_mins().await
+    {
+        return Err(if is_en() {
+            format!(
+                "TLS certificate check failed — local PC clock is off by ~{skew_mins} min (sync Windows time first)"
+            )
+        } else {
+            format!(
+                "TLS 证书校验失败：检测到本机系统时间偏差约 {skew_mins} 分钟，请先同步系统时间"
+            )
+        });
     }
     Err(last_err)
 }
@@ -1002,17 +1006,65 @@ async fn probe_one_ws_upgrade(client: reqwest::Client, target: String) -> Result
 
 /// Verifies that a reachable relay actually supports HTTP/1.1 WebSocket upgrade on `/relay`.
 /// Catches reverse proxies (Nginx/Caddy/Cloudflare/Baota) where `/ping` returns 200 OK
-/// but `Upgrade`/`Connection` headers are not forwarded.
+/// but `Upgrade`/`Connection` headers are not forwarded. Strips internal query params
+/// (e.g. `?rc-cert=...`, already learned into `rc_relay::tls::ca()`) and races IPv6/IPv4
+/// for dual-stack domains so an IPv6 blackhole does not cause a false proxy alarm.
 async fn probe_own_relay_ws_upgrade(urls: &[RelayUrl]) -> Result<(), String> {
     let default_client = build_ws_upgrade_client(None)?;
     let mut last_err = String::new();
     for u in urls {
-        let mut target = u.to_string();
-        if let Some((base, q)) = target.split_once('?') {
-            target = format!("{}/relay?{q}", base.trim_end_matches('/'));
-        } else {
-            target = format!("{}/relay", target.trim_end_matches('/'));
+        let base = u.to_string();
+        let base = base.split_once('?').map_or(base.as_str(), |(b, _)| b);
+        let target = format!("{}/relay", base.trim_end_matches('/'));
+
+        if let Some(host) = u.host_str().map(|h| h.trim_end_matches('.'))
+            && host.parse::<Ipv4Addr>().is_err()
+            && host.trim_matches(['[', ']']).parse::<Ipv6Addr>().is_err()
+        {
+            let port = u.port().unwrap_or(443);
+            if let Ok(Ok(addrs)) =
+                tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host((host, port))).await
+            {
+                let mut v4 = None;
+                let mut v6 = None;
+                for a in addrs {
+                    if a.is_ipv4() && v4.is_none() {
+                        v4 = Some(a);
+                    } else if a.is_ipv6() && v6.is_none() {
+                        v6 = Some(a);
+                    }
+                }
+                if let (Some(a4), Some(a6)) = (v4, v6) {
+                    let mut set = tokio::task::JoinSet::new();
+                    for addr in [a6, a4] {
+                        if let Ok(c) = build_ws_upgrade_client(Some((host, addr))) {
+                            let t = target.clone();
+                            set.spawn(async move { probe_one_ws_upgrade(c, t).await });
+                        }
+                    }
+                    let mut best_err: Option<String> = None;
+                    while let Some(res) = set.join_next().await {
+                        match res {
+                            Ok(Ok(())) => {
+                                set.abort_all();
+                                return Ok(());
+                            }
+                            Ok(Err(e)) => {
+                                if best_err.is_none() || e.contains("HTTP ") {
+                                    best_err = Some(e);
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    if let Some(e) = best_err {
+                        last_err = e;
+                        continue;
+                    }
+                }
+            }
         }
+
         match probe_one_ws_upgrade(default_client.clone(), target).await {
             Ok(()) => return Ok(()),
             Err(e) => last_err = e,
@@ -1069,7 +1121,7 @@ fn parse_http_date_unix(raw: &str) -> Option<i64> {
 fn clock_skew_mins_from_date_header(date_hdr: &str, now_unix: i64) -> Option<u64> {
     let server_unix = parse_http_date_unix(date_hdr)?;
     let diff_secs = (now_unix - server_unix).unsigned_abs();
-    if diff_secs >= 180 {
+    if diff_secs >= 600 {
         Some((diff_secs + 30) / 60)
     } else {
         None
@@ -1088,6 +1140,9 @@ async fn probe_system_clock_skew_mins() -> Option<u64> {
         .build()
         .ok()?;
     let resp = client.head(CAPTIVE_PORTAL_URL).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
     let date_hdr = resp.headers().get("date")?.to_str().ok()?;
     let now_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1644,6 +1699,8 @@ fn check_firewall_state() -> FirewallState {
 
         let mut allowed_profiles = 0i32;
         let mut outbound_allowed_profiles = 0i32;
+        let mut outbound_tcp_allowed_profiles = 0i32;
+        let mut outbound_udp_allowed_profiles = 0i32;
         let mut blocked = false;
         let mut batch: [VARIANT; 32] = std::array::from_fn(|_| VARIANT::default());
         loop {
@@ -1697,7 +1754,9 @@ fn check_firewall_state() -> FirewallState {
                             Ok(a)
                                 if a == NET_FW_ACTION_ALLOW
                                     && dir == NET_FW_RULE_DIR_OUT
-                                    && proto == NET_FW_IP_PROTOCOL_ANY.0 =>
+                                    && (proto == NET_FW_IP_PROTOCOL_ANY.0
+                                        || proto == NET_FW_IP_PROTOCOL_TCP.0
+                                        || proto == NET_FW_IP_PROTOCOL_UDP.0) =>
                             {
                                 let remote_any = rule
                                     .RemoteAddresses()
@@ -1705,7 +1764,14 @@ fn check_firewall_state() -> FirewallState {
                                     .map(|b| b.to_string())
                                     .is_none_or(|r| r.is_empty() || r == "*");
                                 if remote_any {
-                                    outbound_allowed_profiles |= rule_profs & enabled_profiles;
+                                    let masked = rule_profs & enabled_profiles;
+                                    if proto == NET_FW_IP_PROTOCOL_ANY.0 {
+                                        outbound_allowed_profiles |= masked;
+                                    } else if proto == NET_FW_IP_PROTOCOL_TCP.0 {
+                                        outbound_tcp_allowed_profiles |= masked;
+                                    } else if proto == NET_FW_IP_PROTOCOL_UDP.0 {
+                                        outbound_udp_allowed_profiles |= masked;
+                                    }
                                 }
                             }
                             _ => {}
@@ -1719,6 +1785,7 @@ fn check_firewall_state() -> FirewallState {
             }
         }
 
+        outbound_allowed_profiles |= outbound_tcp_allowed_profiles & outbound_udp_allowed_profiles;
         if blocked {
             FirewallState::Blocked
         } else if outbound_block_profiles != 0
@@ -1852,7 +1919,7 @@ fn fix_allow_firewall() -> Result<String> {
         .creation_flags(CREATE_NO_WINDOW)
         .args(["advfirewall", "firewall", "delete", "rule", &format!("name={out_rule}")])
         .output();
-    let _ = Command::new("netsh")
+    let out_res = Command::new("netsh")
         .creation_flags(CREATE_NO_WINDOW)
         .args([
             "advfirewall",
@@ -1866,7 +1933,18 @@ fn fix_allow_firewall() -> Result<String> {
             "enable=yes",
             "profile=any",
         ])
-        .output();
+        .output()
+        .context("run netsh advfirewall add outbound rule")?;
+    if !out_res.status.success() {
+        let stdout = String::from_utf8_lossy(&out_res.stdout);
+        let stderr = String::from_utf8_lossy(&out_res.stderr);
+        return Err(anyhow!(
+            "netsh outbound rule failed ({}): {} {}",
+            out_res.status,
+            stdout.trim(),
+            stderr.trim()
+        ));
+    }
     Ok(tr("已添加 Windows 防火墙放行规则", "Added Windows Firewall allow rule").into())
 }
 
@@ -2101,8 +2179,10 @@ fn build_report(
         });
     }
 
-    // 1b. DNS sinkhole / hijacking (0.0.0.0 / 127.x / :: / ::1)
-    if let Some((host, ip)) = &dns_sinkhole {
+    // 1b. DNS sinkhole / hijacking (0.0.0.0 / :: always; 127.x / ::1 only when probes fail so local FRP/SSH tunnels don't false-alarm)
+    if let Some((host, ip)) = &dns_sinkhole
+        && (!ip.is_loopback() || (!has_working_own_relay && !has_working_pub_relay))
+    {
         items.push(CheckItem {
             id: "dns-sinkhole",
             level: Level::Err,
@@ -2321,9 +2401,9 @@ fn build_report(
         }
     }
 
-    // 2c. Low MTU warning (< 1300 risks QUIC/video blackholes if PMTUD is blocked)
+    // 2c. Low MTU warning (< 1280 violates RFC IPv6/QUIC minimum; 1280 itself is valid for WireGuard/tunnels)
     if let Some(adapter) = local.egress_adapter.as_ref().or(local.primary_physical.as_ref())
-        && let Some(mtu) = adapter.mtu.filter(|&m| m > 0 && m < 1300)
+        && let Some(mtu) = adapter.mtu.filter(|&m| m > 0 && m < 1280)
     {
         items.push(CheckItem {
             id: "mtu",
@@ -2335,12 +2415,12 @@ fn build_report(
             },
             detail: if is_en() {
                 format!(
-                    "Adapter \"{}\" has MTU {mtu} (< 1300), which may fragment or stall QUIC video packets",
+                    "Adapter \"{}\" has MTU {mtu} (< 1280), which may fragment or stall QUIC video packets",
                     adapter.friendly_name
                 )
             } else {
                 format!(
-                    "网卡「{}」MTU 为 {mtu}（低于 1300），若路径中丢弃 ICMP 分片提示可能导致 QUIC 画面卡死",
+                    "网卡「{}」MTU 为 {mtu}（低于 1280 最小标准），可能导致 QUIC 画面分片或卡死",
                     adapter.friendly_name
                 )
             },
@@ -3841,9 +3921,9 @@ mod tests {
     #[test]
     fn clock_skew_parser_detects_drift_and_ignores_normal_time() {
         let base = parse_http_date_unix("Thu, 04 Dec 2026 10:00:00 GMT").expect("valid IMF-fixdate");
-        assert_eq!(clock_skew_mins_from_date_header("Thu, 04 Dec 2026 10:00:00 GMT", base + 60), None);
-        assert_eq!(clock_skew_mins_from_date_header("Thu, 04 Dec 2026 10:00:00 GMT", base + 600), Some(10));
-        assert_eq!(clock_skew_mins_from_date_header("Thu, 04 Dec 2026 10:00:00 GMT", base - 300), Some(5));
+        assert_eq!(clock_skew_mins_from_date_header("Thu, 04 Dec 2026 10:00:00 GMT", base + 120), None);
+        assert_eq!(clock_skew_mins_from_date_header("Thu, 04 Dec 2026 10:00:00 GMT", base + 900), Some(15));
+        assert_eq!(clock_skew_mins_from_date_header("Thu, 04 Dec 2026 10:00:00 GMT", base - 660), Some(11));
         assert_eq!(parse_http_date_unix("not-a-date"), None);
     }
 
@@ -3924,7 +4004,7 @@ mod tests {
             has_link_local_v6: true,
             global_v6s: vec![],
             gateway_v4: Some(Ipv4Addr::new(100, 64, 0, 1)),
-            mtu: Some(1280),
+            mtu: Some(1200),
             is_tun: false,
             is_vlan: false,
         };
@@ -3980,7 +4060,7 @@ mod tests {
 
         let mtu = rep.items.iter().find(|i| i.id == "mtu").expect("mtu item");
         assert_eq!(mtu.level, Level::Warn);
-        assert!(mtu.title.contains("1280"));
+        assert!(mtu.title.contains("1200"));
 
         let nat = rep.items.iter().find(|i| i.id == "nat").unwrap();
         assert!(nat.detail.contains("CGNAT") || nat.guidance.contains("CGNAT"));
