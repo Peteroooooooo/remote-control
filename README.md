@@ -7,17 +7,13 @@
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-64748b?style=flat-square" alt="License" /></a>
   </p>
   <p><strong>单 exe、P2P 直连优先的 Windows 远程桌面、终端与 AI Agent 跨设备控制工具</strong></p>
+  <p>基于 Rust &amp; iroh · 免账号 · 144 fps / 4:4:4 · 虚拟屏与隐私屏 · 仅自建中转</p>
   <p>
-    基于 Rust &amp; iroh，免账号、原生毛玻璃界面；<br />
-    支持 144 fps / 4:4:4 / SudoVDA 虚拟屏与隐私屏、Android 导播台（触控板 / 直触双模式），以及 <strong>Claude Code / Codex</strong> 跨设备执行命令与传文件。<br />
-    直连优先，弱网针对丢包做过专门优化；打洞不通时<strong>仅支持自建中转（无免费公共中转）</strong>。
+    <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><strong>下载最新版 (GitHub)</strong></a> ·
+    <a href="https://cnb.cool/peteroooooooo/remote-control/-/releases"><strong>国内镜像 (CNB)</strong></a>
   </p>
   <p>
-    <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><strong>下载最新版（GitHub）</strong></a> ·
-    <a href="https://cnb.cool/peteroooooooo/remote-control/-/releases"><strong>国内镜像（CNB）</strong></a>
-  </p>
-  <p>
-    <a href="https://peteroooooooo.github.io/remote-control/?lang=zh"><strong>✨ 在线试一试（电脑 &amp; 手机网页交互预览）→</strong></a>
+    <a href="https://peteroooooooo.github.io/remote-control/?lang=zh"><strong>在线预览 →</strong></a>
   </p>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/lobby-devices-dark.png" />

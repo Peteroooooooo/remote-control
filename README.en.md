@@ -6,18 +6,14 @@
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20Android%2010%2B%20%7C%20iOS%2016%2B%20(Beta)-475569?style=flat-square" alt="Platform" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-64748b?style=flat-square" alt="License" /></a>
   </p>
-  <p><strong>Single-exe, P2P-first Windows remote desktop, terminal &amp; AI Agent cross-device control tool</strong></p>
+  <p><strong>Single-exe, P2P-first Windows remote desktop, terminal &amp; AI Agent control tool</strong></p>
+  <p>Rust &amp; iroh · No accounts · 144 fps / 4:4:4 · Virtual &amp; Privacy Display · Self-hosted relay only</p>
   <p>
-    Built with Rust &amp; iroh. No accounts, native frosted-glass UI;<br />
-    144 fps / 4:4:4 / SudoVDA virtual displays &amp; privacy screen, Android Hub (Trackpad &amp; Direct-Touch modes), and <strong>Claude Code / Codex</strong> cross-device command &amp; file control.<br />
-    Direct P2P first, tuned for packet loss on weak networks; when hole-punching fails, <strong>self-hosted relay only (no free public relay)</strong>.
-  </p>
-  <p>
-    <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><strong>Download Latest (GitHub)</strong></a> ·
+    <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><strong>Download (GitHub)</strong></a> ·
     <a href="https://cnb.cool/peteroooooooo/remote-control/-/releases"><strong>CNB Mirror</strong></a>
   </p>
   <p>
-    <a href="https://peteroooooooo.github.io/remote-control/?lang=en"><strong>✨ Try Online Demo (Interactive Desktop &amp; Android Preview) →</strong></a>
+    <a href="https://peteroooooooo.github.io/remote-control/?lang=en"><strong>Live Demo →</strong></a>
   </p>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/lobby-devices-en-dark.png" />
