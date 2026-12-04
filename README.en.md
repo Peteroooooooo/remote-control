@@ -49,8 +49,8 @@
 | **Mobile UX** | PC Hub + Dock + **Trackpad / Direct-Touch modes** | Standard full-screen | Standard full-screen | Full-screen + game overlay | Standard full-screen |
 | **Gamepad Support** | No | No | **Native multi-gamepad** | **Native gamepad / virtual pad** | Paid tier only |
 | **Account & License** | No account · Open-source | No account · Open-source | No account · Open-source | Phone login · Closed-source | Account required · Closed-source / free limits |
-| **Connection & Relay** | P2P first · **Self-hosted `rc-relay` only (no free relay)** | P2P first · free public or `hbbs`+`hbbr` | LAN / port-forward / VPN | Vendor servers | Vendor servers |
-| **Transport & Weak Net** | **QUIC + dynamic FEC / congestion control + UDP relay** | TCP / KCP / WebRTC, no FEC (`hbbr` TCP-only) | Raw UDP + fixed FEC (no congestion control, LAN-focused) | Proprietary | Proprietary |
+| **Connection & Relay** | P2P first · **Self-hosted `rc-relay` (no free public relay)** | P2P first · free public or `hbbs`+`hbbr` | LAN / port-forward / VPN | Vendor servers | Vendor servers |
+| **Transport & Weak Net** | **QUIC + BBRv3 / FEC + UDP relay** | TCP / KCP / WebRTC, no FEC (`hbbr` TCP-only) | Raw UDP + fixed FEC (no congestion control, LAN-focused) | Proprietary | Proprietary |
 | **Platforms** | Windows 10/11 + Android 10+ / iOS 16+ (beta, controller only) | **Cross-platform** | **Cross-platform** | **Cross-platform** | **Cross-platform** |
 
 ---
@@ -60,7 +60,7 @@
 - **Narrow platform coverage**: Desktop only supports **Windows 10/11 (x86_64)** — no macOS, Linux desktop, Windows ARM64, or web client (Linux is server-only for `rc-relay`). Mobile officially supports **Android 10+ (arm64) as a controller** (cannot be controlled), with no official iOS / iPadOS release (a sideload-only test build is maintained on the `ios` branch).
 - **Basic hole-punching only, no free public relay**: Built-in `iroh` NAT traversal is kept intentionally lightweight, and public nodes only exchange addresses without forwarding media. On restrictive networks, try [EasyTier](https://github.com/EasyTier/EasyTier) first; if it still cannot punch through, **self-host `rc-relay`**.
 - **Limited gaming & peripheral support**: No gamepad passthrough, no true HDR passthrough (HDR hosts are tone-mapped to SDR), no AV1 encoding, and no USB or printer redirection; HEVC 4:4:4 currently requires hardware support on both Windows ends.
-- **One-way audio & single-window view**: Audio streams host → controller only (no mic passthrough); only one controller can drive a host at a time, and each viewer window shows one screen at a time (no tiled multi-monitor windows), with no Wake-on-LAN.
+- **One-way audio & one monitor at a time**: Audio streams from the remote PC to you (no mic passthrough); only one controller can connect at a time, and if the remote PC has multiple monitors you view one at a time and switch between them (no side-by-side multi-monitor view), with no Wake-on-LAN.
 
 ---
 
@@ -76,12 +76,11 @@
 
 > [!TIP]
 > **Recommended order for complex networks: Built-in P2P → [EasyTier](https://github.com/EasyTier/EasyTier) → Self-hosted Relay**
-> To keep Remote Control clean and lightweight, it only bundles **basic NAT hole-punching** via `iroh` rather than a full mesh VPN stack. If direct connection fails on a restrictive network, **try the open-source [EasyTier](https://github.com/EasyTier/EasyTier) first** (once linked, Remote Control connects directly over the virtual adapter); if even EasyTier cannot punch through, deploy a self-hosted `rc-relay`.
+> Public nodes only exchange addresses for hole-punching and never relay video or input. If direct connection fails, try [EasyTier](https://github.com/EasyTier/EasyTier) first; if still blocked, deploy a self-hosted `rc-relay`.
 
-- **Public nodes never relay traffic — private relay must be self-hosted**: Default public iroh nodes only exchange addresses for hole-punching (can be disabled in Settings) and never touch video or input. When P2P fails, **there is no free public media relay — you must run `rc-relay` yourself**.
-- **Built for weak & cross-border links**: Everything runs over QUIC to avoid TCP head-of-line blocking, using floored BBRv3 (prevents rate collapse on a still desktop) and active probing to distinguish random packet loss from real congestion. Under hotspot or cross-border loss, it raises video Reed-Solomon FEC and audio RED redundancy instead of blindly tanking bitrate, and drops stale frames rather than queueing latency.
-- **UDP relay fast path + fast multi-relay failover**: `rc-relay` prefers a **`7843/UDP` fast path** to avoid TCP-over-TCP head-of-line blocking, seamlessly falling back to `7843/TCP` when UDP is blocked (`7842/UDP` assists hole-punching), with concurrent IPv4/IPv6 dialing. Clients connect to all configured relays simultaneously, probe paths every 500 ms, fall back from a dropped direct path in ~2 s, pick by RTT/loss, and fail over an optional **Primary relay** in ~2.5 s (switching back after 30 s stable).
-- **Network Diagnostics**: Run **Settings → Network Diagnostics** or `remote-control doctor` to check IPv6, firewall, TUN adapters, and relay reachability.
+- **Weak-network & cross-border optimization**: Runs end-to-end over QUIC with BBRv3 and dynamic FEC to stay smooth and low-latency over mobile hotspots and unstable links.
+- **UDP fast path & multi-relay failover**: `rc-relay` prefers `7843/UDP` (auto-falling back to TCP when blocked) and supports multiple relays with automatic best-route selection and failover.
+- **Network Diagnostics**: Run **Settings → Network Diagnostics** or `remote-control doctor` to check IPv6, firewall, and relay reachability in one click.
 
 ---
 
@@ -95,7 +94,7 @@ Download `remote-control.exe` from [GitHub Releases](https://github.com/Peterooo
 - **Across Networks**: Click **Copy Connection Code** (or the split QR button to show a QR code / copy a share card), then press `Ctrl+V` on the controller. Codes are single-use and valid for 1 hour.
 - **Frequent Devices**: Click **Remember** to pair as **Trusted Devices**; promote to **My Devices** (`···` menu) for prompt-free double-click access.
 - **Virtual Displays & Window Pulling**: Install the driver and create virtual screens on headless PCs in **Settings → Virtual Displays** or the viewer toolbar's display menu, and pull windows from other displays with one click.
-- **Privacy Screen**: Available for **My Devices** only. Toggle it in one click from the **Displays** menu in the desktop toolbar or Android menu (requires the SudoVDA virtual display driver), or turn on **Auto-enable on connect** per PC so it blanks the host screen automatically every time you connect. Turning it on hides the desktop and blocks local mouse/keyboard input, then restores screens and desktop icon positions when turned off; if you disconnect for more than 12 seconds, Windows locks first before bringing the monitors back—and crashes or reboots recover displays automatically too.
+- **Privacy Screen**: Available for **My Devices** only. Toggle it from the **Displays** menu on desktop or Android (requires the virtual display driver), or turn on **Auto-enable on connect** per PC to blank the remote monitor and lock out local mouse and keyboard input automatically.
 
 ### 2. Control a PC from Your Phone / Tablet
 
@@ -173,7 +172,10 @@ volumes:
 
 ### 6. Command-Line Setup & Batch Deployment
 
+Supports one-click provisioning via `deploy.toml`, remote config updates, and remote self-updates (the Fleet panel in Settings is hidden by default — run `remote-control set fleet on` to show it).
+
 ```powershell
+remote-control deploy --config .\deploy.toml             # One-click deploy & install service from config
 remote-control set relay rcr1… public off host-only on   # Join private relay, disable public assist, host only
 remote-control set allow <controller-id-or-rc1-code>     # Authorize controller for auto-accept (repeatable)
 remote-control set relay rcr1A… relay rcr1B…             # Multiple relays with auto-selection
@@ -193,6 +195,7 @@ remote-control install-service                           # Install background se
 | `language` | `auto` / `zh` / `en` | Language |
 | `boot` / `lock` / `awake` | `on` / `off` | Auto-start / Lock-screen / Keep awake (service) |
 | `host-only` | `on` / `off` | Host Only (CLI-only, hides controller UI) |
+| `fleet` | `on` / `off` | Show / hide Fleet & remote-config UI in Settings |
 | `ai-admin` | `on` / `off` | Allow AI / CLI `--admin` elevation (off by default, requires service) |
 
 > Copy your controller's 64-char Device ID under **Settings → This Device → Device ID** (PC or Android), run `remote-control id` on the controller PC, or pass its `rc1…` connection code.
@@ -219,5 +222,5 @@ remote-control set revoke <old-controller-id>
 
 ## Updating & License
 
-- Check **Settings → Check for Updates** or run `remote-control update` whenever you want to upgrade (GitHub + CNB mirrors), with zero background popups. **On major releases, update all Windows PCs, Android devices, and self-hosted relays together.**
+- Check **Settings → Check for Updates** or run `remote-control update` to upgrade manually (GitHub + CNB mirrors).
 - Licensed under AGPL-3.0, see [LICENSE](LICENSE).
