@@ -163,7 +163,7 @@ struct PairingScannerSheet: View {
         }
     }
 
-    private static func detectQRCode(in data: Data) -> PairingQR.Scan? {
+    private static func detectQRCode(in data: Data) -> PairingScanGate.Result? {
         guard let ciImage = CIImage(data: data) else { return nil }
         let detector = CIDetector(
             ofType: CIDetectorTypeQRCode,
@@ -175,13 +175,11 @@ struct PairingScannerSheet: View {
         for feature in features {
             guard let qr = feature as? CIQRCodeFeature,
                   let raw = qr.messageString else { continue }
-            switch PairingQR.candidate(raw) {
-            case .code(let code):
+            if let code = PairingQR.candidate(raw) {
                 return .code(code)
-            case .unrelated:
+            }
+            if !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 sawUnrelated = true
-            case nil:
-                break
             }
         }
         return sawUnrelated ? .unrelated : nil
