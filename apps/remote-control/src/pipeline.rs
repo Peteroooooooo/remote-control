@@ -517,25 +517,29 @@ impl Drop for StreamingBoost {
     }
 }
 
-/// Sends a benign zero-delta relative mouse move so DWM / Winlogon composes a
-/// fresh frame when DXGI Desktop Duplication starts on an idle post-RDP screen.
+/// Sends a benign 1-pixel round-trip relative mouse move so DWM / Winlogon
+/// composes a fresh frame when DXGI Desktop Duplication starts on an idle
+/// post-RDP screen (zero net cursor displacement).
 fn nudge_desktop_composition() {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput,
     };
-    let input = INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                dx: 0,
-                dy: 0,
-                dwFlags: MOUSEEVENTF_MOVE,
-                ..Default::default()
+    let inputs = [
+        INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT { dx: 1, dy: 0, dwFlags: MOUSEEVENTF_MOVE, ..Default::default() },
             },
         },
-    };
+        INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT { dx: -1, dy: 0, dwFlags: MOUSEEVENTF_MOVE, ..Default::default() },
+            },
+        },
+    ];
     unsafe {
-        let _ = SendInput(&[input], size_of::<INPUT>() as i32);
+        let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
     }
 }
 
@@ -1328,7 +1332,7 @@ fn stream(
     let mut inflight: Option<InFlightFrame> = None;
     let mut frames = 0u64;
     let stream_start = Instant::now();
-    let mut nudged_display = false;
+    let mut nudge_count = 0u8;
     let mut desktop_checked = Instant::now();
     while !sh.stop.load(Ordering::Relaxed) {
         // The viewer picked another display: at once, not at the next 200 ms check.
@@ -1450,10 +1454,13 @@ fn stream(
             Grab::Timeout => {
                 if frames == 0 && !have_image {
                     let elapsed = stream_start.elapsed();
-                    if !nudged_display && elapsed >= Duration::from_millis(1500) {
-                        nudged_display = true;
-                        log!("no initial frame after 1.5 s; waking display to prompt desktop composition");
+                    if nudge_count == 0 && elapsed >= Duration::from_millis(500) {
+                        nudge_count = 1;
+                        log!("no initial frame after 0.5 s; waking display to prompt desktop composition");
                         crate::power::wake_screen();
+                        nudge_desktop_composition();
+                    } else if nudge_count == 1 && elapsed >= Duration::from_millis(1500) {
+                        nudge_count = 2;
                         nudge_desktop_composition();
                     } else if elapsed >= Duration::from_secs(4) {
                         log!("no initial frame after 4 s; reopening capture");

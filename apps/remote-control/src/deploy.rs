@@ -457,9 +457,21 @@ pub fn maybe_apply_adjacent_deploy_toml() -> Option<String> {
             if let Err(e) = std::fs::rename(&cfg_path, &applied) {
                 log!("rename deploy.toml -> deploy.toml.applied failed: {e:#}");
             }
-            if cfg.install_service && crate::install::service_running().is_none() {
+            let svc_state = crate::install::service_running();
+            if cfg.install_service {
                 if let Err(e) = crate::install::install(&summary.allowed_ids, Some(&key_path), None) {
                     log!("deploy.toml auto install_service skipped (non-admin or error): {e:#}");
+                    if svc_state == Some(true) && crate::install::can_control_service() {
+                        let _ = crate::install::stop_service_now();
+                        if let Err(re) = crate::install::start_service() {
+                            log!("deploy.toml service restart failed: {re:#}");
+                        }
+                    }
+                }
+            } else if svc_state == Some(true) && crate::install::can_control_service() {
+                let _ = crate::install::stop_service_now();
+                if let Err(re) = crate::install::start_service() {
+                    log!("deploy.toml service reload restart failed: {re:#}");
                 }
             }
             let msg = format!(

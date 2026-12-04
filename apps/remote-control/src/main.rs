@@ -502,7 +502,6 @@ fn main() -> Result<()> {
     match cmd {
         Cmd::Lobby(a) => {
             update::schedule_stale_cleanup();
-            deploy::maybe_apply_adjacent_deploy_toml();
             lobby::run(a)
         }
         Cmd::Id { key } => {
