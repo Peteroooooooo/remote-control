@@ -1540,6 +1540,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     private fun collectNetworkEnvJson(context: Context, appVersion: String): String {
         var transport = "none"
         var hasVpn = false
+        var vpnDefaultRoute: Boolean? = null
         var hasInternet = false
         val localV4 = LinkedHashSet<String>()
         val localV6 = LinkedHashSet<String>()
@@ -1585,7 +1586,22 @@ class RcViewModel : ViewModel(), NativeCallback {
                 hasInternet = activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 hasVpn = activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
                 transport = transportOf(activeCaps)
-                collectAddrs(cm.getLinkProperties(active))
+                val activeProps = cm.getLinkProperties(active)
+                if (hasVpn && activeProps != null) {
+                    val hasZeroDefault = activeProps.routes.any { it.isDefaultRoute }
+                    val slash1V4 = activeProps.routes
+                        .filter { it.destination.prefixLength == 1 && it.destination.address is Inet4Address }
+                        .mapNotNull { it.destination.address.hostAddress }
+                        .toSet()
+                    val slash1V6 = activeProps.routes
+                        .filter { it.destination.prefixLength == 1 && it.destination.address is Inet6Address }
+                        .mapNotNull { it.destination.address.hostAddress }
+                        .toSet()
+                    val hasHalfSpaceDefault =
+                        (slash1V4.size >= 2) || (slash1V6.size >= 2)
+                    vpnDefaultRoute = hasZeroDefault || hasHalfSpaceDefault
+                }
+                collectAddrs(activeProps)
                 // Only inspect underlying networks when the active default network for this app
                 // is itself a VPN tunnel (so we can report the physical transport & local IPs).
                 // When activeNetwork is not a VPN (including split-tunnel bypass), do not mark
@@ -1631,6 +1647,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         return JSONObject().apply {
             put("transport", transport)
             put("has_vpn", hasVpn)
+            if (vpnDefaultRoute != null) put("vpn_default_route", vpnDefaultRoute)
             put("has_internet", hasInternet)
             put("local_v4", JSONArray(localV4.toList()))
             put("local_v6", JSONArray(localV6.toList()))

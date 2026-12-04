@@ -27,6 +27,10 @@ pub struct AndroidNetInfo {
     pub transport: String,
     #[serde(default)]
     pub has_vpn: bool,
+    /// True when the active VPN claims the default route (`0.0.0.0/0`, typical proxy VPN),
+    /// false when it only installs subnet routes (typical virtual LAN like EasyTier/Tailscale).
+    #[serde(default)]
+    pub vpn_default_route: Option<bool>,
     #[serde(default)]
     pub has_internet: bool,
     #[serde(default)]
@@ -80,6 +84,12 @@ pub struct DoctorReport {
     pub plain_text: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DnsAnomaly {
+    FakeIp { host: String, ip: Ipv4Addr },
+    Sinkhole { host: String, ip: IpAddr },
+}
+
 #[derive(Clone, Debug)]
 struct OwnRelayProbe {
     label: String,
@@ -87,6 +97,7 @@ struct OwnRelayProbe {
     qad_v4_ms: Option<u64>,
     qad_v6_ms: Option<u64>,
     https_err: Option<String>,
+    ws_upgrade_err: Option<String>,
     is_lan_relay: bool,
 }
 
@@ -132,8 +143,8 @@ pub async fn diagnose(env: AndroidNetInfo, own_relays: Vec<Vec<RelayUrl>>) -> Do
         }
     }
 
-    let (fake_ip, net_report) = tokio::join!(
-        check_fake_ip(&all_probe_urls),
+    let (dns_anomaly, net_report) = tokio::join!(
+        check_dns_anomaly(&all_probe_urls),
         run_iroh_net_report(&all_probe_urls),
     );
 
@@ -209,12 +220,19 @@ pub async fn diagnose(env: AndroidNetInfo, own_relays: Vec<Vec<RelayUrl>>) -> Do
                 }
             }
 
+            let ws_upgrade_err = if https_ms.is_some() {
+                probe_own_relay_ws_upgrade(&group_owned).await.err()
+            } else {
+                None
+            };
+
             OwnRelayProbe {
                 label,
                 https_ms,
                 qad_v4_ms,
                 qad_v6_ms,
                 https_err,
+                ws_upgrade_err,
                 is_lan_relay,
             }
         }));
@@ -255,7 +273,7 @@ pub async fn diagnose(env: AndroidNetInfo, own_relays: Vec<Vec<RelayUrl>>) -> Do
     let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
     build_report(
         &env,
-        fake_ip.as_ref(),
+        dns_anomaly.as_ref(),
         net_report.as_ref(),
         &own_probes,
         &pub_summary,
@@ -265,12 +283,20 @@ pub async fn diagnose(env: AndroidNetInfo, own_relays: Vec<Vec<RelayUrl>>) -> Do
 
 fn build_report(
     env: &AndroidNetInfo,
-    fake_ip: Option<&(String, Ipv4Addr)>,
+    dns_anomaly: Option<&DnsAnomaly>,
     net_report: Option<&IrohNetReport>,
     own_probes: &[OwnRelayProbe],
     pub_summary: &PublicRelaySummary,
     elapsed_ms: u64,
 ) -> DoctorReport {
+    let fake_ip = match dns_anomaly {
+        Some(DnsAnomaly::FakeIp { host, ip }) => Some((host.clone(), *ip)),
+        _ => None,
+    };
+    let dns_sinkhole = match dns_anomaly {
+        Some(DnsAnomaly::Sinkhole { host, ip }) => Some((host.clone(), *ip)),
+        _ => None,
+    };
     let mut checks = Vec::new();
     let transport_label = match env.transport.as_str() {
         "wifi" => "Wi-Fi",
@@ -300,15 +326,23 @@ fn build_report(
             value,
             detail,
         });
-    } else if let Some((host, ip)) = fake_ip {
+    } else if let Some((host, ip)) = &fake_ip {
         checks.push(CheckItem {
             id: "network".into(),
             level: Level::Warn,
             title: "当前网络".into(),
             value: format!("{transport_label} · 代理/VPN"),
             detail: format!(
-                "检测到代理 Fake-IP（{host} → {ip}），VPN 可能接管 UDP 流量导致打洞失败；如连接慢建议将本应用加入分应用白名单（绕过代理）"
+                "检测到代理 Fake-IP（{host} → {ip}），VPN 可能接管 UDP 导致打洞失败；最简单零规则解法：在 Clash / v2rayNG / NekoBox 的「分应用代理」里把本应用设为绕过代理"
             ),
+        });
+    } else if env.has_vpn && env.vpn_default_route == Some(false) {
+        checks.push(CheckItem {
+            id: "network".into(),
+            level: Level::Ok,
+            title: "当前网络".into(),
+            value: format!("{transport_label} · 虚拟局域网"),
+            detail: "检测到分网段 VPN（如 EasyTier / Tailscale 虚拟局域网），未接管默认外网路由，同组设备可直接直连".into(),
         });
     } else if env.has_vpn {
         checks.push(CheckItem {
@@ -316,7 +350,7 @@ fn build_report(
             level: Level::Warn,
             title: "当前网络".into(),
             value: format!("{transport_label} · VPN 已开启"),
-            detail: "检测到系统 VPN 正在运行，可能接管 UDP 流量或增加延迟；如连接慢建议将本应用加入分应用白名单（绕过代理）".into(),
+            detail: "检测到系统 VPN 正在运行，可能接管 UDP 流量或增加延迟；最简单零规则解法：在代理 App 的「分应用代理」里把本应用加入绕过列表".into(),
         });
     } else {
         let ip_hint = match (env.local_v4.first(), !env.local_v6.is_empty()) {
@@ -336,15 +370,31 @@ fn build_report(
 
     // Short-circuit remaining checks when offline or mid-switch.
     if !env.has_internet || env.transport == "none" {
-        return finalize_report(env, fake_ip, net_report, checks, elapsed_ms);
+        return finalize_report(env, dns_anomaly, net_report, own_probes, pub_summary, checks, elapsed_ms);
+    }
+
+    let any_https_ok = pub_summary.best_https.is_some()
+        || own_probes.iter().any(|p| p.https_ms.is_some());
+
+    if let Some((host, ip)) = &dns_sinkhole
+        && (!ip.is_loopback() || !any_https_ok)
+    {
+        checks.push(CheckItem {
+            id: "dns-sinkhole".into(),
+            level: Level::Error,
+            title: "DNS 解析".into(),
+            value: "疑似被拦截".into(),
+            detail: format!(
+                "中转域名 {host} 被解析到无效地址 {ip}，常见于 AdGuard / 路由器去广告插件拦截；请放行该域名或关闭私人 DNS 拦截"
+            ),
+        });
     }
 
     let has_local_v6 = !env.local_v6.is_empty();
-    let vpn_active = env.has_vpn || fake_ip.is_some();
+    let is_virtual_lan_vpn = env.has_vpn && env.vpn_default_route == Some(false) && fake_ip.is_none();
+    let vpn_active = (env.has_vpn && !is_virtual_lan_vpn) || fake_ip.is_some();
     let udp_v4 = net_report.is_some_and(|r| r.udp_v4);
     let udp_v6 = net_report.is_some_and(|r| r.udp_v6);
-    let any_https_ok = pub_summary.best_https.is_some()
-        || own_probes.iter().any(|p| p.https_ms.is_some());
 
     // 2. IPv6
     if udp_v6 {
@@ -454,13 +504,29 @@ fn build_report(
                 value: "锥形 NAT".into(),
                 detail: "IPv4 UDP 畅通，P2P 直连打洞成功率高".into(),
             }),
-            Some(true) => checks.push(CheckItem {
-                id: "nat".into(),
-                level: Level::Warn,
-                title: "直连打洞".into(),
-                value: "对称型 NAT".into(),
-                detail: "蜂窝网络或部分路由器常见；若电脑端也是对称型 NAT 将走中转，建议开启 IPv6 或使用自建中转".into(),
-            }),
+            Some(true) => {
+                let cgnat = !is_virtual_lan_vpn
+                    && (env
+                        .local_v4
+                        .iter()
+                        .filter_map(|s| s.parse::<Ipv4Addr>().ok())
+                        .any(is_cgnat_v4)
+                        || net_report
+                            .and_then(|r| r.global_v4)
+                            .is_some_and(|g| is_cgnat_v4(*g.ip())));
+                let detail = if cgnat {
+                    "检测到运营商 CGNAT（100.64.0.0/10）叠加对称 NAT；若电脑端也是严格 NAT 将走中转，建议优先走 IPv6 或自建中转"
+                } else {
+                    "蜂窝网络或部分路由器常见；若电脑端也是对称型 NAT 将走中转，建议开启 IPv6 或使用自建中转"
+                };
+                checks.push(CheckItem {
+                    id: "nat".into(),
+                    level: Level::Warn,
+                    title: "直连打洞".into(),
+                    value: if cgnat { "对称 NAT · CGNAT" } else { "对称型 NAT" }.into(),
+                    detail: detail.into(),
+                });
+            }
             None => {
                 let high_latency = pub_summary.max_qad_ms.is_some_and(|ms| ms >= 400);
                 let detail = if high_latency {
@@ -492,7 +558,35 @@ fn build_report(
             (None, Some(b)) => Some(b),
             (None, None) => None,
         };
+        if let Some(ws_err) = &p.ws_upgrade_err
+            && p.https_ms.is_some()
+        {
+            checks.push(CheckItem {
+                id: format!("relay-own-{idx}"),
+                level: Level::Error,
+                title,
+                value: "反代异常".into(),
+                detail: format!(
+                    "HTTPS /ping 正常（{}），但 {ws_err}；请检查反代（Nginx/Caddy/宝塔）是否放行 /relay 的 WebSocket Upgrade 头",
+                    format_rtt(p.https_ms.unwrap_or(0))
+                ),
+            });
+            continue;
+        }
         match (p.https_ms, best_udp) {
+            (Some(h), Some(u)) if !p.is_lan_relay && u >= 200 && u >= h.saturating_mul(3) => {
+                checks.push(CheckItem {
+                    id: format!("relay-own-{idx}"),
+                    level: Level::Warn,
+                    title,
+                    value: format!("UDP 偏慢 {}", format_rtt(u)),
+                    detail: format!(
+                        "HTTPS {} · UDP {}，UDP 显著慢于 TCP（疑似运营商 UDP QoS 限速或 VPN/旁路由绕路）",
+                        format_rtt(h),
+                        format_rtt(u)
+                    ),
+                });
+            }
             (Some(h), Some(u)) => {
                 let lan_note = if p.is_lan_relay { "（局域网）" } else { "" };
                 checks.push(CheckItem {
@@ -601,13 +695,15 @@ fn build_report(
         }
     }
 
-    finalize_report(env, fake_ip, net_report, checks, elapsed_ms)
+    finalize_report(env, dns_anomaly, net_report, own_probes, pub_summary, checks, elapsed_ms)
 }
 
 fn finalize_report(
     env: &AndroidNetInfo,
-    fake_ip: Option<&(String, Ipv4Addr)>,
+    dns_anomaly: Option<&DnsAnomaly>,
     net_report: Option<&IrohNetReport>,
+    own_probes: &[OwnRelayProbe],
+    pub_summary: &PublicRelaySummary,
     checks: Vec<CheckItem>,
     elapsed_ms: u64,
 ) -> DoctorReport {
@@ -627,7 +723,16 @@ fn finalize_report(
         (Level::Ok, "网络状态良好，适合直连".into())
     };
 
-    let plain_text = format_plain_text(env, fake_ip, net_report, &summary, elapsed_ms, &checks);
+    let plain_text = format_plain_text(
+        env,
+        dns_anomaly,
+        net_report,
+        own_probes,
+        pub_summary,
+        &summary,
+        elapsed_ms,
+        &checks,
+    );
 
     DoctorReport {
         ok: errors == 0,
@@ -639,10 +744,13 @@ fn finalize_report(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_plain_text(
     env: &AndroidNetInfo,
-    fake_ip: Option<&(String, Ipv4Addr)>,
+    dns_anomaly: Option<&DnsAnomaly>,
     net_report: Option<&IrohNetReport>,
+    own_probes: &[OwnRelayProbe],
+    pub_summary: &PublicRelaySummary,
     summary: &str,
     elapsed_ms: u64,
     checks: &[CheckItem],
@@ -672,33 +780,58 @@ fn format_plain_text(
             c.detail
         ));
     }
-    out.push_str("---\n");
+    out.push_str("\n--- AI 诊断上下文（直接复制发给 AI 即可精准定位） ---\n");
     out.push_str(&format!(
-        "环境: transport={} vpn={} local_v4=[{}] local_v6=[{}]\n",
+        "app=Remote Control Android v{ver} (controller; iroh QUIC P2P + optional rc-relay TCP/7843 WebSocket & UDP/7842 QAD)\n"
+    ));
+    out.push_str(&format!(
+        "network=transport:{} has_internet:{} vpn:{} vpn_default_route:{:?} local_v4:[{}] local_v6:[{}]\n",
         if env.transport.is_empty() { "unknown" } else { &env.transport },
+        env.has_internet,
         env.has_vpn,
+        env.vpn_default_route,
         env.local_v4.join(", "),
         env.local_v6.join(", "),
     ));
-    if let Some((h, ip)) = fake_ip {
-        out.push_str(&format!("DNS Fake-IP: {h} -> {ip}\n"));
+    match dns_anomaly {
+        Some(DnsAnomaly::FakeIp { host, ip }) => {
+            out.push_str(&format!("dns=fake_ip:{host}->{ip}\n"));
+        }
+        Some(DnsAnomaly::Sinkhole { host, ip }) => {
+            out.push_str(&format!("dns=sinkhole:{host}->{ip}\n"));
+        }
+        None => {
+            out.push_str("dns=ok\n");
+        }
     }
     if let Some(rep) = net_report {
         out.push_str(&format!(
-            "探测: udp_v4={} udp_v6={} nat_v4={:?} nat_v6={:?} captive={:?}\n",
+            "nat_and_udp=udp_v4:{} udp_v6:{} sym_v4:{:?} sym_v6:{:?} global_v4:{:?} global_v6:{:?} captive:{:?}\n",
             rep.udp_v4,
             rep.udp_v6,
             rep.mapping_varies_by_dest_ipv4,
             rep.mapping_varies_by_dest_ipv6,
+            rep.global_v4,
+            rep.global_v6,
             rep.captive_portal,
         ));
-        if let Some(v4) = rep.global_v4 {
-            out.push_str(&format!("公网映射 IPv4: {v4}\n"));
-        }
-        if let Some(v6) = rep.global_v6 {
-            out.push_str(&format!("公网映射 IPv6: {v6}\n"));
-        }
     }
+    for (i, p) in own_probes.iter().enumerate() {
+        let ws = match &p.ws_upgrade_err {
+            None if p.https_ms.is_some() => "ok".to_string(),
+            None => "skipped".to_string(),
+            Some(e) => format!("err({e})"),
+        };
+        out.push_str(&format!(
+            "relay[{i}]={} https_ms={:?} qad_v4_ms={:?} qad_v6_ms={:?} ws_upgrade={} lan={}\n",
+            p.label, p.https_ms, p.qad_v4_ms, p.qad_v6_ms, ws, p.is_lan_relay
+        ));
+    }
+    out.push_str(&format!(
+        "public_relay=best_https:{:?} best_qad:{:?}\n",
+        pub_summary.best_https, pub_summary.best_qad
+    ));
+    out.push_str("\n提示：如看不懂以上结果，直接把整段报告复制发给任意 AI，即可获得针对你当前网络的一步步修复方法。\n");
     out
 }
 
@@ -752,6 +885,108 @@ async fn probe_one_https_target(
             Err((classify_reqwest_error(&e), is_unreach))
         }
     }
+}
+
+fn build_ws_upgrade_client(
+    pinned: Option<(&str, std::net::SocketAddr)>,
+) -> Result<reqwest::Client, String> {
+    let tls = rc_relay::tls::ca()
+        .client_config(iroh_relay::tls::default_provider())
+        .map_err(|e| format!("{e}"))?;
+    let mut builder = reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
+        .http1_only()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(4));
+    if let Some((host, addr)) = pinned {
+        builder = builder.resolve(host, addr);
+    }
+    builder.build().map_err(|e| format!("{e:#}"))
+}
+
+async fn probe_one_ws_upgrade(client: reqwest::Client, target: String) -> Result<(), String> {
+    let resp = client
+        .get(&target)
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Protocol", "iroh-relay-v2, iroh-relay-v1")
+        .send()
+        .await
+        .map_err(|e| classify_reqwest_error(&e))?;
+    let status = resp.status().as_u16();
+    if status == 101 {
+        Ok(())
+    } else {
+        Err(format!("/relay 返回 HTTP {status}（期望 101 WebSocket 升级）"))
+    }
+}
+
+async fn probe_own_relay_ws_upgrade(urls: &[RelayUrl]) -> Result<(), String> {
+    let default_client = build_ws_upgrade_client(None)?;
+    let mut last_err = String::new();
+    for u in urls {
+        let base = u.to_string();
+        let base = base.split_once('?').map_or(base.as_str(), |(b, _)| b);
+        let target = format!("{}/relay", base.trim_end_matches('/'));
+
+        if let Some(host) = u.host_str().map(|h| h.trim_end_matches('.'))
+            && host.parse::<Ipv4Addr>().is_err()
+            && host.trim_matches(['[', ']']).parse::<Ipv6Addr>().is_err()
+        {
+            let port = u.port().unwrap_or(443);
+            if let Ok(Ok(addrs)) =
+                tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host((host, port)))
+                    .await
+            {
+                let mut v4 = None;
+                let mut v6 = None;
+                for a in addrs {
+                    if a.is_ipv4() && v4.is_none() {
+                        v4 = Some(a);
+                    } else if a.is_ipv6() && v6.is_none() {
+                        v6 = Some(a);
+                    }
+                }
+                if let (Some(a4), Some(a6)) = (v4, v6) {
+                    let mut set = tokio::task::JoinSet::new();
+                    for addr in [a6, a4] {
+                        if let Ok(c) = build_ws_upgrade_client(Some((host, addr))) {
+                            let t = target.clone();
+                            set.spawn(async move { probe_one_ws_upgrade(c, t).await });
+                        }
+                    }
+                    let mut best_err: Option<String> = None;
+                    while let Some(res) = set.join_next().await {
+                        match res {
+                            Ok(Ok(())) => {
+                                set.abort_all();
+                                return Ok(());
+                            }
+                            Ok(Err(e)) => {
+                                if best_err.is_none() || e.contains("HTTP ") {
+                                    best_err = Some(e);
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    if let Some(e) = best_err {
+                        last_err = e;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        match probe_one_ws_upgrade(default_client.clone(), target).await {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
 }
 
 async fn probe_own_relay_https(urls: &[RelayUrl]) -> Result<u64, String> {
@@ -930,12 +1165,16 @@ async fn inspect_relay_group_addrs(urls: &[RelayUrl]) -> (bool, bool, bool) {
     (saw_any && all_lan, has_v4, has_v6)
 }
 
-async fn check_fake_ip(urls: &[RelayUrl]) -> Option<(String, Ipv4Addr)> {
+async fn check_dns_anomaly(urls: &[RelayUrl]) -> Option<DnsAnomaly> {
     let mut seen = HashSet::new();
+    let mut first_sinkhole: Option<DnsAnomaly> = None;
     for u in urls {
         let Some(host) = u.host_str() else { continue };
         let host = host.trim_end_matches('.');
-        if host.parse::<IpAddr>().is_ok() || !seen.insert(host.to_ascii_lowercase()) {
+        if host.eq_ignore_ascii_case("localhost")
+            || host.parse::<IpAddr>().is_ok()
+            || !seen.insert(host.to_ascii_lowercase())
+        {
             continue;
         }
         let port = u.port().unwrap_or(443);
@@ -946,20 +1185,41 @@ async fn check_fake_ip(urls: &[RelayUrl]) -> Option<(String, Ipv4Addr)> {
                 if let IpAddr::V4(ip) = addr.ip()
                     && is_fake_ip(ip)
                 {
-                    return Some((host.to_string(), ip));
+                    return Some(DnsAnomaly::FakeIp {
+                        host: host.to_string(),
+                        ip,
+                    });
+                }
+                if first_sinkhole.is_none() && is_sinkhole_ip(addr.ip()) {
+                    first_sinkhole = Some(DnsAnomaly::Sinkhole {
+                        host: host.to_string(),
+                        ip: addr.ip(),
+                    });
                 }
             }
         }
-        if seen.len() >= 2 {
+        if seen.len() >= 6 {
             break;
         }
     }
-    None
+    first_sinkhole
 }
 
 fn is_fake_ip(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     o[0] == 198 && (o[1] == 18 || o[1] == 19)
+}
+
+fn is_cgnat_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 100 && (o[1] & 0xc0) == 64
+}
+
+fn is_sinkhole_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_unspecified() || v4.is_loopback(),
+        IpAddr::V6(v6) => v6.is_unspecified() || v6.is_loopback(),
+    }
 }
 
 fn clean_relay_label(u: &RelayUrl) -> String {
@@ -991,6 +1251,7 @@ mod tests {
         AndroidNetInfo {
             transport: transport.into(),
             has_vpn: false,
+            vpn_default_route: None,
             has_internet: transport != "none",
             local_v4: vec!["192.168.1.74".into()],
             local_v6: vec!["240e:3b0:1234::5".into()],
@@ -1014,6 +1275,7 @@ mod tests {
             qad_v4_ms: Some(62),
             qad_v6_ms: None,
             https_err: None,
+            ws_upgrade_err: None,
             is_lan_relay: false,
         }];
         let pub_sum = PublicRelaySummary {
@@ -1054,7 +1316,10 @@ mod tests {
     fn vpn_and_fake_ip_warn_on_network() {
         let mut env = sample_env("wifi");
         env.has_vpn = true;
-        let fake = ("aps1-1.relay.n0.iroh.link".to_string(), Ipv4Addr::new(198, 18, 0, 12));
+        let fake = DnsAnomaly::FakeIp {
+            host: "aps1-1.relay.n0.iroh.link".to_string(),
+            ip: Ipv4Addr::new(198, 18, 0, 12),
+        };
         let mut nr = IrohNetReport::default();
         nr.udp_v4 = true;
         nr.mapping_varies_by_dest_ipv4 = Some(false);
@@ -1150,5 +1415,64 @@ mod tests {
             err.contains("端口拒绝连接"),
             "closed port should classify via source chain, got: {err}"
         );
+    }
+
+    #[test]
+    fn virtual_lan_vpn_does_not_false_alarm_and_broken_ws_upgrade_errors() {
+        let mut env = sample_env("wifi");
+        env.has_vpn = true;
+        env.vpn_default_route = Some(false);
+        let mut nr = IrohNetReport::default();
+        nr.udp_v4 = true;
+        nr.mapping_varies_by_dest_ipv4 = Some(false);
+        let own = vec![OwnRelayProbe {
+            label: "relay.example.com:7843".into(),
+            https_ms: Some(22),
+            qad_v4_ms: Some(25),
+            qad_v6_ms: None,
+            https_err: None,
+            ws_upgrade_err: Some("/relay 返回 HTTP 502（期望 101 WebSocket 升级）".into()),
+            is_lan_relay: false,
+        }];
+        let rep = build_report(&env, None, Some(&nr), &own, &PublicRelaySummary::default(), 300);
+        let net = rep.checks.iter().find(|c| c.id == "network").unwrap();
+        assert_eq!(net.level, Level::Ok);
+        assert!(net.value.contains("虚拟局域网"));
+        let relay = rep.checks.iter().find(|c| c.id == "relay-own-0").unwrap();
+        assert_eq!(relay.level, Level::Error);
+        assert!(relay.detail.contains("502"));
+    }
+
+    #[test]
+    fn dns_sinkhole_cgnat_and_udp_qos_asymmetry_detected_on_android() {
+        let mut env = sample_env("cellular");
+        env.local_v4 = vec!["100.64.55.12".into()];
+        let mut nr = IrohNetReport::default();
+        nr.udp_v4 = true;
+        nr.mapping_varies_by_dest_ipv4 = Some(true);
+        let own = vec![OwnRelayProbe {
+            label: "sg.example.com".into(),
+            https_ms: Some(30),
+            qad_v4_ms: Some(260),
+            qad_v6_ms: None,
+            https_err: None,
+            ws_upgrade_err: None,
+            is_lan_relay: false,
+        }];
+        let sink = DnsAnomaly::Sinkhole {
+            host: "sg.example.com".into(),
+            ip: IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)),
+        };
+        let rep = build_report(&env, Some(&sink), Some(&nr), &own, &PublicRelaySummary::default(), 400);
+        let dns = rep.checks.iter().find(|c| c.id == "dns-sinkhole").expect("sinkhole check");
+        assert_eq!(dns.level, Level::Error);
+        assert!(dns.detail.contains("0.0.0.0"));
+
+        let nat = rep.checks.iter().find(|c| c.id == "nat").unwrap();
+        assert!(nat.value.contains("CGNAT"));
+
+        let relay = rep.checks.iter().find(|c| c.id == "relay-own-0").unwrap();
+        assert_eq!(relay.level, Level::Warn);
+        assert!(relay.detail.contains("QoS"));
     }
 }
