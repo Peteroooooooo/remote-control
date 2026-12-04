@@ -45,7 +45,7 @@ use windows::{
             Variant::VT_BLOB,
         },
     },
-    core::{HRESULT, HSTRING, Interface},
+    core::{HRESULT, Interface},
 };
 
 use super::codec::{
@@ -324,13 +324,10 @@ fn pct_to_scalar(pct: u8) -> f32 {
     (pct.min(100) as f32 / 100.0).clamp(0.0, 1.0)
 }
 
-/// Controls the host's default render endpoint volume (`0..=100%`) and always
-/// restores its original volume and mute state when reset to `HOST_VOL_UNCHANGED`,
-/// switched to another render device, or dropped.
+/// Controls the host's default render endpoint volume (`0..=100%`) without
+/// restoring prior volume or mute state on disconnect.
 pub struct HostVolumeGuard {
     enumerator: IMMDeviceEnumerator,
-    /// `(device_id, orig_muted, orig_scalar)` saved before our first modification on a device.
-    saved: Option<(String, bool, f32)>,
     target: u8,
     last_applied: Option<(String, u8)>,
     last_reported: Option<(u8, bool)>,
@@ -341,7 +338,6 @@ impl HostVolumeGuard {
     pub fn new(enumerator: IMMDeviceEnumerator) -> Self {
         Self {
             enumerator,
-            saved: None,
             target: HOST_VOL_UNCHANGED,
             last_applied: None,
             last_reported: None,
@@ -363,11 +359,10 @@ impl HostVolumeGuard {
         self.target = target;
         if target == HOST_VOL_UNCHANGED {
             self.apply_failed = false;
-            if prev_target == HOST_VOL_UNCHANGED && self.saved.is_none() && self.last_applied.is_none() {
+            if prev_target == HOST_VOL_UNCHANGED && self.last_applied.is_none() {
                 return None;
             }
             self.last_applied = None;
-            self.restore();
             return self.sample_state();
         }
         if self.last_applied.as_ref().is_some_and(|(_, t)| *t == target) {
@@ -398,20 +393,10 @@ impl HostVolumeGuard {
             self.apply_failed = true;
             return None;
         };
-        if self.saved.as_ref().is_some_and(|(prev_id, _, _)| *prev_id != id) {
-            self.restore();
-        }
         let Ok(vol) = (unsafe { dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }) else {
             self.apply_failed = true;
             return None;
         };
-        if self.saved.is_none() {
-            let orig_muted = unsafe { vol.GetMute() }.map(|b| b.as_bool()).unwrap_or(false);
-            let orig_scalar = unsafe { vol.GetMasterVolumeLevelScalar() }
-                .unwrap_or(1.0)
-                .clamp(0.0, 1.0);
-            self.saved = Some((id.clone(), orig_muted, orig_scalar));
-        }
         if target == 0 {
             let _ = unsafe { vol.SetMute(true, ptr::null()) };
         } else {
@@ -438,45 +423,6 @@ impl HostVolumeGuard {
         }
         self.last_reported = Some(state);
         Some(state)
-    }
-
-    pub fn restore(&mut self) {
-        let Some((id, orig_muted, orig_scalar)) = self.saved.take() else {
-            return;
-        };
-        let dev = unsafe { self.enumerator.GetDevice(&HSTRING::from(&id)) }
-            .or_else(|_| unsafe { self.enumerator.GetDefaultAudioEndpoint(eRender, eConsole) });
-        if let Ok(dev) = dev
-            && let Ok(vol) = unsafe { dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }
-        {
-            if orig_muted {
-                let _ = unsafe { vol.SetMute(true, ptr::null()) };
-                let _ = unsafe { vol.SetMasterVolumeLevelScalar(orig_scalar.clamp(0.0, 1.0), ptr::null()) };
-            } else {
-                let _ = unsafe { vol.SetMasterVolumeLevelScalar(orig_scalar.clamp(0.0, 1.0), ptr::null()) };
-                let _ = unsafe { vol.SetMute(false, ptr::null()) };
-            }
-        }
-    }
-}
-
-impl Drop for HostVolumeGuard {
-    fn drop(&mut self) {
-        self.restore();
-    }
-}
-
-/// Best-effort unmute of the default render endpoint when an `audio-agent`
-/// child exits abnormally or is killed before `HostVolumeGuard::drop` runs.
-pub fn force_unmute_default_render() {
-    let Ok(_com) = ComGuard::init() else { return };
-    let Ok(enumerator) = (unsafe { CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) }) else {
-        return;
-    };
-    if let Ok((dev, _)) = default_render_device(&enumerator)
-        && let Ok(vol) = (unsafe { dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) })
-    {
-        let _ = unsafe { vol.SetMute(false, ptr::null()) };
     }
 }
 

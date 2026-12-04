@@ -422,7 +422,7 @@ fn run_service_agent(
             let _ = s.write_all(&encode_cmd(CMD_STOP, AudioCfg::default()));
             let _ = s.flush();
         }
-        // Let the agent exit cleanly and drop HostVolumeGuard before dropping `proc` (job).
+        // Let the agent exit cleanly before dropping `proc` (job).
         let proc = Arc::new(proc);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let waiter = {
@@ -432,21 +432,9 @@ fn run_service_agent(
                 let _ = done_tx.send(code);
             })
         };
-        let needs_unmute = match done_rx.recv_timeout(Duration::from_millis(1000)) {
-            Ok(0) => false,
-            Ok(_) => true,
-            Err(_) => {
-                proc.kill();
-                let _ = waiter.join();
-                true
-            }
-        };
-        let cur = *cfg.lock().unwrap();
-        if needs_unmute
-            && cur.host_volume == 0
-            && term_proc::as_user(true, super::wasapi::force_unmute_default_render).is_err()
-        {
-            super::wasapi::force_unmute_default_render();
+        if done_rx.recv_timeout(Duration::from_millis(1000)).is_err() {
+            proc.kill();
+            let _ = waiter.join();
         }
 
         if !stop.load(Ordering::Relaxed) && conn.close_reason().is_none() {
