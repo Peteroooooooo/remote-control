@@ -29,7 +29,7 @@
 
 ## 核心特性
 
-- **原生 AI Agent 与 CLI**：一键装 Skill，Claude Code / Codex 直接用 `devices` / `shell` / `exec` / `cp` 控其它 Windows，复用大厅连接与权限。
+- **原生 AI Agent 与 CLI**：一键装 Skill，Claude Code / Codex 不仅能用 `exec` / `cp` 跨设备跑命令、传文件（锁屏或无屏也能跑），还能直接用 `windows` / `shot` / `ui` 查窗口、截屏并操作远程软件界面；连接自动复用、响应更快，默认按普通用户权限运行，需要提权可单独开关。
 - **高刷桌面与虚拟屏**：GPU 硬编解码、最高 144 fps、HEVC 4:4:4 文字清晰（Windows 端）、24-bit 无损音频；内置 SudoVDA 虚拟屏驱动（按需一键安装）、多屏单窗口拉取、剪贴板文件/文件夹同步与锁屏 / UAC 控制。
 - **隐私屏（防偷看）**：远控时一键让被控电脑熄屏并锁住本地键鼠，旁人看不到也动不了（仅「我的设备」可用，支持按电脑设为连接时自动开启）；断连 12 秒未重连会自动先锁屏再亮屏，崩溃或重启也能自动恢复显示，桌面图标不打乱。
 - **Android 导播台（约 7.2 MB）**：Liquid Glass 导播台 + macOS 风格 Dock + 多屏切换；支持**触控板 / 直触双模式**、双指滚屏、手写笔与 3 分钟后台保活，见 [Android 指南](docs/guides/android.md)。
@@ -43,7 +43,7 @@
 
 | 维度 | Remote Control | RustDesk | Sunshine + Moonlight / Apollo | UU 远程 | ToDesk / 向日葵 |
 | --- | --- | --- | --- | --- | --- |
-| **AI Agent / CLI** | **原生 `devices`/`shell`/`exec`/`cp` + Skill** | 无 | 无 | 无 | 无 |
+| **AI Agent / CLI** | **原生命令行 + 远程 GUI 操控（`exec`/`cp`/`windows`/`shot`/`ui` + Skill）** | 无 | 无 | 无 | 无 |
 | **画质与音频** | 144 fps · 4:4:4 · 24-bit 无损 | 最高 120 fps · 4:4:4 | **120+ fps · 4:4:4 · 真 HDR** | 最高 4K 144 fps（需会员） | 免费版限画质 / 帧率 |
 | **虚拟屏与多屏** | 内置 SudoVDA（按需安装）+ 隐私屏 + 单窗拉取 | 支持（IDD） | 支持（Apollo 内置 SudoVDA / 原版需另配） | 支持（需会员） | 仅付费版 |
 | **手机操控** | 导播台 + Dock + **触控板 / 直触双模式** | 传统全屏 | 传统全屏 | 传统全屏 + 游戏键位 | 传统全屏 |
@@ -113,15 +113,18 @@
 
 ### 4. AI Agent 与 CLI
 
-主控端打开 **「设置 → AI 集成 → 配置 AI Skills → 安装」**，Claude Code / Codex 即可自动调用 CLI 跨设备干活（「我的设备」免确认，已装后台服务时以管理员权限运行）。
+主控端打开 **「设置 → AI 集成 → 配置 AI Skills → 安装」**，Claude Code / Codex 就能直接跨设备写代码、排查故障或操作桌面软件（「我的设备」免确认，锁屏或无显示器也能后台跑命令）。为避免误操作，即使装了后台服务也默认按普通用户权限执行，需要管理员权限时可在被控端开启 `remote-control set ai-admin on` 并配合 `--admin` 使用；所有调用都会自动记录到本地审计日志。
 
 程序默认不加入 PATH，命令行需写 exe 完整路径（PowerShell 带空格写成 `& "D:\路径\remote-control.exe" devices`）：
 
 ```powershell
-remote-control devices                          # 查看在线设备
-remote-control shell laptop                     # 远程交互式 PowerShell
-remote-control exec laptop "git status"         # 执行远程命令（支持 --cwd）
-remote-control cp .\report.pdf laptop:Desktop   # 上传文件/文件夹（参数对调即下载）
+remote-control devices                                  # 查看在线设备（支持 --json）
+remote-control shell laptop                             # 远程交互式 PowerShell
+remote-control exec laptop "git status"                 # 跑命令（支持 --shell / --stdin / --detach / --timeout）
+remote-control cp .\src laptop:Desktop --exclude target # 传文件或目录（可排除目录，参数对调即下载）
+remote-control windows laptop --filter 记事本 --wait 5   # 查窗口或等待窗口出现
+remote-control shot laptop                              # 截屏保存（默认 JPEG，支持按窗口 / 区域 / 虚拟屏截）
+remote-control ui laptop tree --hwnd 12345              # 读界面控件树，并用 invoke / click / type 操作软件
 ```
 
 <details>
@@ -130,10 +133,13 @@ remote-control cp .\report.pdf laptop:Desktop   # 上传文件/文件夹（参�
 | 命令 | 作用 |
 |---|---|
 | `remote-control` | 打开大厅窗口 |
-| `devices` | 列出设备及在线状态 |
+| `devices` | 列出设备及在线状态（支持 `--json`） |
 | `shell <设备>` | 进入远程交互式 PowerShell |
-| `exec <设备> "<命令>"` | 执行远程命令并返回结果 |
-| `cp <源> <目标>` | 传文件或文件夹，远程侧写 `设备:路径` |
+| `exec <设备> "<命令>"` | 远程执行命令（支持 `--shell`、`--stdin`、`-f`、`--timeout`、`--detach`、`--admin`） |
+| `cp <源> <目标>` | 传文件或文件夹（支持 `--exclude`、`--max-size`，远程侧写 `设备:路径`） |
+| `windows <设备>` | 列出远程窗口（支持 `--filter`、`--wait`、`--json`） |
+| `shot <设备> [输出路径]` | 远程截屏（默认 JPEG，支持 `--hwnd`、`--monitor`、`--region`、`--vdisplay`、`--format`） |
+| `ui <设备> <子命令>` | 远程操控界面（`tree` / `invoke` / `set-value` / `click` / `type` / `key` / `scroll` / `focus`） |
 | `set <设置> <值> …` | 修改设置，见[第 6 节](#6-命令行配置与批量部署) |
 | `install-service` / `uninstall-service` | 安装 / 卸载后台服务（需管理员） |
 | `service-status` | 查看后台服务状态 |
@@ -191,6 +197,7 @@ remote-control install-service                           # 安装后台服务（
 | `boot` / `lock` / `awake` | `on` / `off` | 开机自启 / 锁屏控制 / 接通电源不睡眠（需后台服务） |
 | `host-only` | `on` / `off` | 只被控（仅命令行可开关，隐藏主控入口） |
 | `fleet` | `on` / `off` | 显示 / 隐藏设置页「远程运维与批量部署」及右键「远程配置」 |
+| `ai-admin` | `on` / `off` | 允许 AI / CLI 使用 `--admin` 提权执行（默认关闭，需后台服务） |
 
 > 在主控电脑或手机的 **「设置 → 本机 → 设备 ID」** 点击复制（或在主控电脑运行 `remote-control id`），即可获取 64 位设备 ID；也可直接粘贴主控端生成的 `rc1…` 连接码。
 

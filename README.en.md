@@ -29,7 +29,7 @@
 
 ## Key Highlights
 
-- **Native AI Agent & CLI**: One-click Skill install lets Claude Code / Codex call `devices`, `shell`, `exec`, and `cp` across your Windows PCs, reusing lobby connections and permissions.
+- **Native AI Agent & CLI**: One-click Skill install lets Claude Code / Codex run commands and copy files across Windows PCs (even when locked or headless), plus inspect windows, capture screenshots, and drive desktop apps directly via `windows`, `shot`, and `ui` — with pooled connection reuse for fast calls, normal-user permissions by default, and opt-in elevation.
 - **High-FPS Desktop & Virtual Displays**: GPU hardware codec, up to 144 fps, HEVC 4:4:4 crisp text (Windows), and lossless 24-bit PCM audio; built-in SudoVDA virtual display driver (one-click install when needed), cross-display window pulling, clipboard file/folder sync, and lock-screen / UAC control.
 - **Privacy Screen**: One click blanks the host's physical monitors and locks out local mouse and keyboard input so nobody nearby can see or touch your session (available to **My Devices** only, with optional per-PC auto-enable on connect). If the connection drops for more than 12 seconds, Windows locks itself before turning the screens back on; crashes or reboots also recover displays automatically, and desktop icons stay where you left them.
 - **Android PC Hub (~7.2 MB)**: Liquid Glass hub + macOS-style Dock + display switcher; supports **Trackpad & Direct-Touch modes**, two-finger scroll, stylus input, and 3-minute background keep-alive. See [Android Guide](docs/guides/android.en.md).
@@ -43,7 +43,7 @@
 
 | | Remote Control | RustDesk | Sunshine + Moonlight / Apollo | UU Remote | ToDesk / Sunlogin |
 | --- | --- | --- | --- | --- | --- |
-| **AI Agent / CLI** | **Native `devices`/`shell`/`exec`/`cp` + Skill** | None | None | None | None |
+| **AI Agent / CLI** | **Native CLI + Remote GUI control (`exec`/`cp`/`windows`/`shot`/`ui` + Skill)** | None | None | None | None |
 | **Video & Audio** | 144 fps · 4:4:4 · 24-bit lossless | Up to 120 fps · 4:4:4 | **120+ fps · 4:4:4 · True HDR** | Up to 4K 144 fps (paid tier) | Free tier caps quality / FPS |
 | **Virtual & Multi-Display** | Built-in SudoVDA (on-demand install) + Privacy Screen + window pulling | Supported (IDD) | Supported (Apollo bundles SudoVDA; stock Sunshine needs driver) | Supported (paid tier) | Paid tier only |
 | **Mobile UX** | PC Hub + Dock + **Trackpad / Direct-Touch modes** | Standard full-screen | Standard full-screen | Full-screen + game overlay | Standard full-screen |
@@ -113,15 +113,18 @@ Enable in **Settings → Background Service → Install** (admin): adds boot aut
 
 ### 4. AI Agent & CLI
 
-Install via **Settings → AI Integration → AI Skills → Install** on the controller PC so Claude Code / Codex can run commands and copy files across PCs (**My Devices** run without prompts; elevated when the background service is installed).
+Install via **Settings → AI Integration → AI Skills → Install** on the controller PC so Claude Code / Codex can write code, troubleshoot, or drive desktop apps across your Windows PCs (**My Devices** run without prompts, and commands still work while locked or headless). For safety, even with the background service installed, commands run as a standard user by default — opt in to admin elevation on the host with `remote-control set ai-admin on` and pass `--admin`. Every call is logged locally for auditing.
 
 The exe is not added to PATH; pass its full path on the CLI (in PowerShell: `& "D:\path\remote-control.exe" devices`):
 
 ```powershell
-remote-control devices                          # List online devices
-remote-control shell laptop                     # Interactive remote PowerShell
-remote-control exec laptop "git status"         # Run a remote command (supports --cwd)
-remote-control cp .\report.pdf laptop:Desktop   # Upload file/folder (reverse args to download)
+remote-control devices                                  # List online devices (supports --json)
+remote-control shell laptop                             # Interactive remote PowerShell
+remote-control exec laptop "git status"                 # Run a command (--shell / --stdin / --detach / --timeout)
+remote-control cp .\src laptop:Desktop --exclude target # Copy files/folders (with excludes; reverse to download)
+remote-control windows laptop --filter Notepad --wait 5 # List windows or wait for one to appear
+remote-control shot laptop                              # Capture screenshot (JPEG by default; window/region/vdisplay)
+remote-control ui laptop tree --hwnd 12345              # Inspect UI tree and drive apps via invoke/click/type
 ```
 
 <details>
@@ -130,10 +133,13 @@ remote-control cp .\report.pdf laptop:Desktop   # Upload file/folder (reverse ar
 | Command | What it does |
 |---|---|
 | `remote-control` | Open the lobby window |
-| `devices` | List devices and online status |
+| `devices` | List devices and online status (`--json`) |
 | `shell <device>` | Interactive remote PowerShell |
-| `exec <device> "<command>"` | Run one command remotely |
-| `cp <from> <to>` | Copy files/folders (`device:path` for remote side) |
+| `exec <device> "<command>"` | Run a remote command (`--shell`, `--stdin`, `-f`, `--timeout`, `--detach`, `--admin`) |
+| `cp <from> <to>` | Copy files/folders (`--exclude`, `--max-size`, `device:path` for remote side) |
+| `windows <device>` | List remote windows (`--filter`, `--wait`, `--json`) |
+| `shot <device> [out]` | Capture remote screen (JPEG by default; `--hwnd`, `--monitor`, `--region`, `--vdisplay`, `--format`) |
+| `ui <device> <action>` | Drive remote GUI (`tree` / `invoke` / `set-value` / `click` / `type` / `key` / `scroll` / `focus`) |
 | `set <setting> <value> …` | Change settings, see [section 6](#6-command-line-setup--batch-deployment) |
 | `install-service` / `uninstall-service` | Install / remove background service (admin) |
 | `service-status` | Show background service status |
@@ -187,6 +193,7 @@ remote-control install-service                           # Install background se
 | `language` | `auto` / `zh` / `en` | Language |
 | `boot` / `lock` / `awake` | `on` / `off` | Auto-start / Lock-screen / Keep awake (service) |
 | `host-only` | `on` / `off` | Host Only (CLI-only, hides controller UI) |
+| `ai-admin` | `on` / `off` | Allow AI / CLI `--admin` elevation (off by default, requires service) |
 
 > Copy your controller's 64-char Device ID under **Settings → This Device → Device ID** (PC or Android), run `remote-control id` on the controller PC, or pass its `rc1…` connection code.
 
