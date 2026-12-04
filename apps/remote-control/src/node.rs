@@ -6540,7 +6540,7 @@ mod handoff_tests {
         // 5. GUI primitives over the EXACT SAME pooled QUIC connection (windows + shot PNG).
         let o5 = term::Open::basic(
             term::What::Gui,
-            serde_json::to_string(&crate::agent_gui::GuiReq::Windows { filter: String::new() }).unwrap(),
+            serde_json::to_string(&crate::agent_gui::GuiReq::Windows { filter: String::new(), wait_ms: 0 }).unwrap(),
             String::new(),
         );
         let (ec5, _, out5, _) = run_via_proxy(o5, None);

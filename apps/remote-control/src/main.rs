@@ -174,15 +174,18 @@ enum Cmd {
         /// Optional substring filter on window title or app name.
         #[arg(long)]
         filter: Option<String>,
+        /// Wait up to N seconds for a matching window to appear (eliminates blind sleep).
+        #[arg(long, default_value_t = 0.0)]
+        wait: f64,
         /// Print structured JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Capture a PNG screenshot of a remote screen, monitor, region, or window.
+    /// Capture a fast JPEG (default) or PNG screenshot of a remote screen, monitor, region, or window.
     Shot {
         /// Device name (exact or partial match) or device id.
         device: String,
-        /// Output PNG path (default: a unique file in %TEMP%).
+        /// Output image path (default: a unique `.jpg` in %TEMP%).
         out: Option<std::path::PathBuf>,
         /// Capture a specific window by HWND (from `windows`).
         #[arg(long, default_value_t = 0)]
@@ -199,6 +202,12 @@ enum Cmd {
         /// Use active SudoVDA virtual display (and move `--hwnd` there if specified).
         #[arg(long)]
         vdisplay: bool,
+        /// Image format: `jpg` (default, 4-6x smaller) or `png` (lossless).
+        #[arg(long)]
+        format: Option<String>,
+        /// JPEG quality 10..=100 (default: 82).
+        #[arg(long, default_value_t = 82)]
+        quality: u8,
         /// Print structured JSON metadata.
         #[arg(long)]
         json: bool,
@@ -360,7 +369,7 @@ enum UiCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Type Unicode text into the focused window (or `--hwnd`).
+    /// Type Unicode text into the focused window (or `--hwnd`); uses fast clipboard paste for long text.
     Type {
         device: String,
         text: String,
@@ -371,6 +380,9 @@ enum UiCmd {
         enter: bool,
         #[arg(long)]
         vdisplay: bool,
+        /// Force raw keystroke injection instead of clipboard paste.
+        #[arg(long)]
+        raw_keys: bool,
         #[arg(long)]
         json: bool,
     },
@@ -550,9 +562,9 @@ fn main() -> Result<()> {
                 admin,
             },
         ),
-        Cmd::Windows { device, filter, json } => term::windows(&device, filter.as_deref(), json),
-        Cmd::Shot { device, out, hwnd, monitor, region, max_width, vdisplay, json } => {
-            term::shot(&device, out, hwnd, monitor, region.as_deref(), max_width, vdisplay, json)
+        Cmd::Windows { device, filter, wait, json } => term::windows(&device, filter.as_deref(), wait, json),
+        Cmd::Shot { device, out, hwnd, monitor, region, max_width, vdisplay, format, quality, json } => {
+            term::shot(&device, out, hwnd, monitor, region.as_deref(), max_width, vdisplay, format.as_deref(), quality, json)
         }
         Cmd::Ui { action } => match action {
             UiCmd::Tree { device, hwnd, max_depth, max_nodes, json } => {
@@ -573,8 +585,8 @@ fn main() -> Result<()> {
                 };
                 term::ui(&device, agent_gui::GuiReq::UiClick { x, y, button: btn, double, hwnd, bg, vdisplay }, json)
             }
-            UiCmd::Type { device, text, hwnd, enter, vdisplay, json } => {
-                term::ui(&device, agent_gui::GuiReq::UiType { text, hwnd, enter, vdisplay }, json)
+            UiCmd::Type { device, text, hwnd, enter, vdisplay, raw_keys, json } => {
+                term::ui(&device, agent_gui::GuiReq::UiType { text, hwnd, enter, vdisplay, raw_keys }, json)
             }
             UiCmd::Key { device, combo, hwnd, vdisplay, json } => {
                 term::ui(&device, agent_gui::GuiReq::UiKey { combo, hwnd, vdisplay }, json)

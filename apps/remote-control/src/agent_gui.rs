@@ -11,12 +11,18 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, RECT, WPARAM},
+        Foundation::{GlobalFree, HGLOBAL, HWND, LPARAM, RECT, WPARAM},
         Graphics::Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DIB_RGB_COLORS,
             DeleteDC, DeleteObject, GetDC, GetDIBits, HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
         },
-        System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize},
+        System::{
+            Com::{
+                CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+            },
+            DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData},
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
+        },
         UI::{
             Accessibility::{
                 CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
@@ -32,7 +38,7 @@ use windows::{
             },
         },
     },
-    core::{BSTR, Interface},
+    core::{BSTR, GUID, Interface},
 };
 
 use crate::{inject::Injector, monitors, vdisplay::VirtualDisplayManager, winlist};
@@ -52,6 +58,9 @@ pub enum GuiReq {
     Windows {
         #[serde(default)]
         filter: String,
+        /// Optional wait timeout in ms: polls every 100ms until a matching window appears.
+        #[serde(default)]
+        wait_ms: u32,
     },
     Shot {
         #[serde(default)]
@@ -64,6 +73,12 @@ pub enum GuiReq {
         max_width: u32,
         #[serde(default)]
         vdisplay: bool,
+        /// Output image format: `"jpg"` (default, fast & small) or `"png"`.
+        #[serde(default = "default_shot_format")]
+        format: String,
+        /// JPEG quality 1..=100 (default 82).
+        #[serde(default = "default_jpg_quality")]
+        quality: u8,
     },
     UiTree {
         hwnd: u64,
@@ -111,6 +126,9 @@ pub enum GuiReq {
         enter: bool,
         #[serde(default)]
         vdisplay: bool,
+        /// Force raw `KEYEVENTF_UNICODE` instead of fast clipboard Ctrl+V paste for long text.
+        #[serde(default)]
+        raw_keys: bool,
     },
     UiKey {
         combo: String,
@@ -135,6 +153,12 @@ pub enum GuiReq {
 
 fn default_max_width() -> u32 {
     1280
+}
+fn default_shot_format() -> String {
+    "jpg".to_string()
+}
+fn default_jpg_quality() -> u8 {
+    82
 }
 fn default_max_depth() -> usize {
     6
@@ -240,7 +264,7 @@ fn maybe_isolate_window(hwnd: u64, vdisplay: bool, mons: &[rc_proto::proto::Moni
 /// Executes one `GuiReq` on the host (blocking — call via `spawn_blocking`).
 pub fn execute(req: GuiReq, vdisplay: Option<VirtualDisplayManager>) -> Result<GuiResp> {
     match req {
-        GuiReq::Windows { filter } => {
+        GuiReq::Windows { filter, wait_ms } => {
             let env = crate::term_proc::env_state();
             if env != "desktop" {
                 return Ok(GuiResp {
@@ -253,46 +277,53 @@ pub fn execute(req: GuiReq, vdisplay: Option<VirtualDisplayManager>) -> Result<G
                 });
             }
             let _ = crate::desktop::follow();
-            let mons = probe_monitors(vdisplay.as_ref());
-            let raw_wins = winlist::enumerate(&mons);
             let q = filter.trim().to_ascii_lowercase();
-            let mon_out: Vec<MonitorInfo> = mons
-                .iter()
-                .enumerate()
-                .map(|(i, m)| MonitorInfo {
-                    index: i as u8,
-                    name: m.name.clone(),
-                    x: m.x,
-                    y: m.y,
-                    width: m.width,
-                    height: m.height,
-                    primary: m.primary,
-                    is_virtual: m.is_virtual,
-                    slot: m.slot,
-                })
-                .collect();
-            let mut win_out = Vec::new();
-            for w in raw_wins {
-                if !q.is_empty()
-                    && !w.title.to_ascii_lowercase().contains(&q)
-                    && !w.app_name.to_ascii_lowercase().contains(&q)
-                {
-                    continue;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(u64::from(wait_ms.min(30_000)));
+            let (mon_out, win_out) = loop {
+                let mons = probe_monitors(vdisplay.as_ref());
+                let raw_wins = winlist::enumerate(&mons);
+                let mon_out: Vec<MonitorInfo> = mons
+                    .iter()
+                    .enumerate()
+                    .map(|(i, m)| MonitorInfo {
+                        index: i as u8,
+                        name: m.name.clone(),
+                        x: m.x,
+                        y: m.y,
+                        width: m.width,
+                        height: m.height,
+                        primary: m.primary,
+                        is_virtual: m.is_virtual,
+                        slot: m.slot,
+                    })
+                    .collect();
+                let mut win_out = Vec::new();
+                for w in raw_wins {
+                    if !q.is_empty()
+                        && !w.title.to_ascii_lowercase().contains(&q)
+                        && !w.app_name.to_ascii_lowercase().contains(&q)
+                    {
+                        continue;
+                    }
+                    let mut r = RECT::default();
+                    let _ = unsafe { GetWindowRect(HWND(w.hwnd as usize as *mut _), &mut r) };
+                    win_out.push(WindowInfo {
+                        hwnd: w.hwnd,
+                        title: w.title,
+                        app_name: w.app_name,
+                        monitor: w.monitor,
+                        minimized: w.minimized,
+                        x: r.left,
+                        y: r.top,
+                        width: (r.right - r.left).max(0),
+                        height: (r.bottom - r.top).max(0),
+                    });
                 }
-                let mut r = RECT::default();
-                let _ = unsafe { GetWindowRect(HWND(w.hwnd as usize as *mut _), &mut r) };
-                win_out.push(WindowInfo {
-                    hwnd: w.hwnd,
-                    title: w.title,
-                    app_name: w.app_name,
-                    monitor: w.monitor,
-                    minimized: w.minimized,
-                    x: r.left,
-                    y: r.top,
-                    width: (r.right - r.left).max(0),
-                    height: (r.bottom - r.top).max(0),
-                });
-            }
+                if !win_out.is_empty() || std::time::Instant::now() >= deadline {
+                    break (mon_out, win_out);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            };
             Ok(GuiResp {
                 json: serde_json::json!({
                     "env": env,
@@ -302,16 +333,19 @@ pub fn execute(req: GuiReq, vdisplay: Option<VirtualDisplayManager>) -> Result<G
                 binary: None,
             })
         }
-        GuiReq::Shot { hwnd, monitor, region, max_width, vdisplay: use_vd } => {
+        GuiReq::Shot { hwnd, monitor, region, max_width, vdisplay: use_vd, format, quality } => {
             require_desktop()?;
+            let want_jpg = matches!(format.trim().to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "");
+            let quality = quality.clamp(10, 100);
             let mons = probe_monitors(vdisplay.as_ref());
             if hwnd != 0 {
                 maybe_isolate_window(hwnd, use_vd, &mons)?;
-                let (png_bytes, sw, sh, ow, oh, ox, oy) = capture_window_png(hwnd, max_width)?;
+                let (img_bytes, actual_fmt, sw, sh, ow, oh, ox, oy) = capture_window_img(hwnd, max_width, want_jpg, quality)?;
                 let scale_x = if ow > 0 { sw as f64 / ow as f64 } else { 1.0 };
                 let scale_y = if oh > 0 { sh as f64 / oh as f64 } else { 1.0 };
                 return Ok(GuiResp {
                     json: serde_json::json!({
+                        "format": actual_fmt,
                         "width": ow,
                         "height": oh,
                         "src_width": sw,
@@ -320,9 +354,9 @@ pub fn execute(req: GuiReq, vdisplay: Option<VirtualDisplayManager>) -> Result<G
                         "origin_y": oy,
                         "scale_x": scale_x,
                         "scale_y": scale_y,
-                        "bytes": png_bytes.len(),
+                        "bytes": img_bytes.len(),
                     }),
-                    binary: Some(png_bytes),
+                    binary: Some(img_bytes),
                 });
             }
             let (rx, ry, rw, rh) = if let Some([x, y, w, h]) = region {
@@ -347,7 +381,6 @@ pub fn execute(req: GuiReq, vdisplay: Option<VirtualDisplayManager>) -> Result<G
                 } else if let Some(primary) = mons.iter().find(|m| m.primary).or_else(|| mons.first()) {
                     (primary.x, primary.y, primary.width as i32, primary.height as i32)
                 } else {
-                    // Fallback to virtual screen metrics.
                     unsafe {
                         let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
                         let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -360,11 +393,12 @@ pub fn execute(req: GuiReq, vdisplay: Option<VirtualDisplayManager>) -> Result<G
                     }
                 }
             };
-            let (png_bytes, ow, oh) = capture_rect_png(rx, ry, rw, rh, max_width)?;
+            let (img_bytes, actual_fmt, ow, oh) = capture_rect_img(rx, ry, rw, rh, max_width, want_jpg, quality)?;
             let scale_x = if ow > 0 { rw as f64 / ow as f64 } else { 1.0 };
             let scale_y = if oh > 0 { rh as f64 / oh as f64 } else { 1.0 };
             Ok(GuiResp {
                 json: serde_json::json!({
+                    "format": actual_fmt,
                     "width": ow,
                     "height": oh,
                     "src_width": rw,
@@ -373,9 +407,9 @@ pub fn execute(req: GuiReq, vdisplay: Option<VirtualDisplayManager>) -> Result<G
                     "origin_y": ry,
                     "scale_x": scale_x,
                     "scale_y": scale_y,
-                    "bytes": png_bytes.len(),
+                    "bytes": img_bytes.len(),
                 }),
-                binary: Some(png_bytes),
+                binary: Some(img_bytes),
             })
         }
         GuiReq::UiTree { hwnd, max_depth, max_nodes } => {
@@ -439,30 +473,43 @@ pub fn execute(req: GuiReq, vdisplay: Option<VirtualDisplayManager>) -> Result<G
                 binary: None,
             })
         }
-        GuiReq::UiType { text, hwnd, enter, vdisplay: use_vd } => {
+        GuiReq::UiType { text, hwnd, enter, vdisplay: use_vd, raw_keys } => {
             require_desktop()?;
             let mons = probe_monitors(vdisplay.as_ref());
             if hwnd != 0 {
                 maybe_isolate_window(hwnd, use_vd, &mons)?;
                 winlist::bring_to_front(hwnd);
-                std::thread::sleep(std::time::Duration::from_millis(60));
+                std::thread::sleep(std::time::Duration::from_millis(50));
             }
             let mut inj = Injector::new(virtual_screen_rect());
-            // Chunk Unicode SendInput bursts so WinUI3 / Electron apps (e.g. Win11 Notepad) never drop characters.
-            let chars: Vec<char> = text.chars().collect();
-            for (i, chunk) in chars.chunks(16).enumerate() {
-                if i > 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(18));
+            let char_count = text.chars().count();
+            // For long or multiline text, paste via clipboard (Ctrl+V) and restore prior text:
+            // ~15ms and zero dropped characters in WinUI3 / Electron apps (e.g. Win11 Notepad).
+            let used_paste = if !raw_keys && (char_count > 16 || text.contains('\n')) {
+                paste_text_preserving_clipboard(&mut inj, &text)
+            } else {
+                false
+            };
+            if !used_paste {
+                let chars: Vec<char> = text.chars().collect();
+                for (i, chunk) in chars.chunks(12).enumerate() {
+                    if i > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(18));
+                    }
+                    let s: String = chunk.iter().collect();
+                    inj.text(&s);
                 }
-                let s: String = chunk.iter().collect();
-                inj.text(&s);
             }
             if enter {
                 std::thread::sleep(std::time::Duration::from_millis(25));
                 send_key_combo(&mut inj, "enter")?;
             }
             Ok(GuiResp {
-                json: serde_json::json!({ "ok": true, "chars": text.chars().count() }),
+                json: serde_json::json!({
+                    "ok": true,
+                    "chars": char_count,
+                    "mode": if used_paste { "clipboard_paste" } else { "unicode_keys" },
+                }),
                 binary: None,
             })
         }
@@ -638,6 +685,271 @@ fn send_key_combo(inj: &mut Injector, combo: &str) -> Result<()> {
     Ok(())
 }
 
+const CF_UNICODETEXT: u32 = 13;
+
+fn clipboard_get_text() -> Option<Vec<u16>> {
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let res = (|| {
+            let h = GetClipboardData(CF_UNICODETEXT).ok()?;
+            let hg = HGLOBAL(h.0);
+            let ptr = GlobalLock(hg) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let bytes = GlobalSize(hg);
+            let max_u16 = bytes / 2;
+            let mut len = 0usize;
+            while len < max_u16 && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let data = std::slice::from_raw_parts(ptr, len).to_vec();
+            let _ = GlobalUnlock(hg);
+            Some(data)
+        })();
+        let _ = CloseClipboard();
+        res
+    }
+}
+
+fn clipboard_set_u16(units: &[u16]) -> bool {
+    unsafe {
+        let mut opened = false;
+        for _ in 0..5 {
+            if OpenClipboard(None).is_ok() {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if !opened {
+            return false;
+        }
+        let ok = (|| {
+            if EmptyClipboard().is_err() {
+                return false;
+            }
+            let byte_len = (units.len() + 1) * 2;
+            let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) else {
+                return false;
+            };
+            let ptr = GlobalLock(hmem) as *mut u16;
+            if ptr.is_null() {
+                let _ = GlobalFree(Some(hmem));
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(units.as_ptr(), ptr, units.len());
+            *ptr.add(units.len()) = 0;
+            let _ = GlobalUnlock(hmem);
+            if SetClipboardData(CF_UNICODETEXT, Some(windows::Win32::Foundation::HANDLE(hmem.0))).is_err() {
+                let _ = GlobalFree(Some(hmem));
+                return false;
+            }
+            true
+        })();
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+/// Pastes `text` via `CF_UNICODETEXT` + `Ctrl+V` and restores any previous clipboard text.
+fn paste_text_preserving_clipboard(inj: &mut Injector, text: &str) -> bool {
+    let prev = clipboard_get_text();
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+    if !clipboard_set_u16(&utf16) {
+        return false;
+    }
+    let ok = send_key_combo(inj, "ctrl+v").is_ok();
+    std::thread::sleep(std::time::Duration::from_millis(45));
+    if let Some(old) = prev {
+        let _ = clipboard_set_u16(&old);
+    }
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// Fast GDI+ JPEG Encoder (built into Windows, ~10ms, 4-6x smaller than PNG)
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+struct GdiplusStartupInput {
+    gdiplus_version: u32,
+    debug_event_callback: usize,
+    suppress_background_thread: i32,
+    suppress_external_codecs: i32,
+}
+
+#[repr(C)]
+struct EncoderParameter {
+    guid: GUID,
+    number_of_values: u32,
+    value_type: u32,
+    value: *const std::ffi::c_void,
+}
+
+#[repr(C)]
+struct EncoderParameters {
+    count: u32,
+    parameter: [EncoderParameter; 1],
+}
+
+#[link(name = "gdiplus")]
+unsafe extern "system" {
+    fn GdiplusStartup(token: *mut usize, input: *const GdiplusStartupInput, output: *mut std::ffi::c_void) -> i32;
+    fn GdipCreateBitmapFromScan0(
+        width: i32,
+        height: i32,
+        stride: i32,
+        format: i32,
+        scan0: *mut u8,
+        bitmap: *mut *mut std::ffi::c_void,
+    ) -> i32;
+    fn GdipSaveImageToStream(
+        image: *mut std::ffi::c_void,
+        stream: *mut std::ffi::c_void,
+        clsid_encoder: *const GUID,
+        encoder_params: *const EncoderParameters,
+    ) -> i32;
+    fn GdipDisposeImage(image: *mut std::ffi::c_void) -> i32;
+}
+
+#[link(name = "ole32")]
+unsafe extern "system" {
+    fn CreateStreamOnHGlobal(hglobal: HGLOBAL, delete_on_release: i32, ppstm: *mut *mut std::ffi::c_void) -> i32;
+    fn GetHGlobalFromStream(pstm: *mut std::ffi::c_void, phglobal: *mut HGLOBAL) -> i32;
+}
+
+fn ensure_gdiplus() -> bool {
+    static INIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *INIT.get_or_init(|| unsafe {
+        let mut token = 0usize;
+        let input = GdiplusStartupInput {
+            gdiplus_version: 1,
+            debug_event_callback: 0,
+            suppress_background_thread: 0,
+            suppress_external_codecs: 0,
+        };
+        GdiplusStartup(&mut token, &input, std::ptr::null_mut()) == 0
+    })
+}
+
+/// Encodes top-down 32bpp BGRA pixels to JPEG bytes via built-in Windows GDI+.
+fn encode_bgra_jpeg_gdiplus(bgra: &[u8], w: u32, h: u32, quality: u8) -> Result<Vec<u8>> {
+    if !ensure_gdiplus() {
+        bail!("GdiplusStartup failed");
+    }
+    // PixelFormat32bppRGB = 0x00022009
+    const PIXEL_FORMAT_32BPP_RGB: i32 = 0x0002_2009;
+    // JPEG encoder CLSID: {557CF401-1A04-11D3-9A73-0000F81EF32E}
+    const CLSID_JPEG: GUID = GUID::from_u128(0x557cf401_1a04_11d3_9a73_0000f81ef32e);
+    // EncoderQuality GUID: {1D5BE4B5-FA4A-452D-9CDD-5DB35105E7EB}
+    const ENCODER_QUALITY: GUID = GUID::from_u128(0x1d5be4b5_fa4a_452d_9cdd_5db35105e7eb);
+    // EncoderParameterValueTypeLong = 4
+    const PARAM_TYPE_LONG: u32 = 4;
+
+    let mut owned = bgra.to_vec();
+    let stride = (w as i32) * 4;
+    unsafe {
+        let mut bmp: *mut std::ffi::c_void = std::ptr::null_mut();
+        let st = GdipCreateBitmapFromScan0(w as i32, h as i32, stride, PIXEL_FORMAT_32BPP_RGB, owned.as_mut_ptr(), &mut bmp);
+        if st != 0 || bmp.is_null() {
+            bail!("GdipCreateBitmapFromScan0 failed ({st})");
+        }
+        let mut stm: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hr = CreateStreamOnHGlobal(HGLOBAL(std::ptr::null_mut()), 1, &mut stm);
+        if hr != 0 || stm.is_null() {
+            GdipDisposeImage(bmp);
+            bail!("CreateStreamOnHGlobal failed ({hr})");
+        }
+        let q: u32 = u32::from(quality.clamp(10, 100));
+        let params = EncoderParameters {
+            count: 1,
+            parameter: [EncoderParameter {
+                guid: ENCODER_QUALITY,
+                number_of_values: 1,
+                value_type: PARAM_TYPE_LONG,
+                value: &q as *const u32 as *const std::ffi::c_void,
+            }],
+        };
+        let save_st = GdipSaveImageToStream(bmp, stm, &CLSID_JPEG, &params);
+        GdipDisposeImage(bmp);
+        let result = if save_st == 0 {
+            let mut hmem = HGLOBAL(std::ptr::null_mut());
+            if GetHGlobalFromStream(stm, &mut hmem) == 0 && !hmem.0.is_null() {
+                let sz = GlobalSize(hmem);
+                let ptr = GlobalLock(hmem) as *const u8;
+                if !ptr.is_null() && sz > 0 {
+                    let bytes = std::slice::from_raw_parts(ptr, sz).to_vec();
+                    let _ = GlobalUnlock(hmem);
+                    Ok(bytes)
+                } else {
+                    Err(anyhow!("GlobalLock on JPEG stream failed"))
+                }
+            } else {
+                Err(anyhow!("GetHGlobalFromStream failed"))
+            }
+        } else {
+            Err(anyhow!("GdipSaveImageToStream failed ({save_st})"))
+        };
+        // Release IStream (vtable slot 2 = Release).
+        let vtbl = *(stm as *const *const usize);
+        let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 = std::mem::transmute(*vtbl.add(2));
+        release(stm);
+        result
+    }
+}
+
+fn downscale_bgra(bgra: &[u8], sw: u32, sh: u32, max_width: u32) -> (Vec<u8>, u32, u32) {
+    let (ow, oh) = if max_width > 0 && sw > max_width {
+        let h = ((sh as u64 * max_width as u64) / sw as u64).max(1) as u32;
+        (max_width, h)
+    } else {
+        (sw, sh)
+    };
+    if ow == sw && oh == sh {
+        return (bgra.to_vec(), sw, sh);
+    }
+    let mut out = vec![0u8; (ow * oh * 4) as usize];
+    for y in 0..oh {
+        let sy0 = (y as u64 * sh as u64 / oh as u64) as u32;
+        let sy1 = (((y + 1) as u64 * sh as u64).div_ceil(oh as u64) as u32).min(sh).max(sy0 + 1);
+        for x in 0..ow {
+            let sx0 = (x as u64 * sw as u64 / ow as u64) as u32;
+            let sx1 = (((x + 1) as u64 * sw as u64).div_ceil(ow as u64) as u32).min(sw).max(sx0 + 1);
+            let (mut b_sum, mut g_sum, mut r_sum, mut cnt) = (0u64, 0u64, 0u64, 0u64);
+            for sy in sy0..sy1 {
+                let row = (sy * sw) as usize;
+                for sx in sx0..sx1 {
+                    let idx = (row + sx as usize) * 4;
+                    b_sum += bgra[idx] as u64;
+                    g_sum += bgra[idx + 1] as u64;
+                    r_sum += bgra[idx + 2] as u64;
+                    cnt += 1;
+                }
+            }
+            let dst = ((y * ow + x) * 4) as usize;
+            out[dst] = (b_sum / cnt) as u8;
+            out[dst + 1] = (g_sum / cnt) as u8;
+            out[dst + 2] = (r_sum / cnt) as u8;
+            out[dst + 3] = 255;
+        }
+    }
+    (out, ow, oh)
+}
+
+fn encode_bgra_image(bgra: &[u8], sw: u32, sh: u32, max_width: u32, want_jpg: bool, quality: u8) -> Result<(Vec<u8>, &'static str, u32, u32)> {
+    let (scaled, ow, oh) = downscale_bgra(bgra, sw, sh, max_width);
+    if want_jpg
+        && let Ok(jpg) = encode_bgra_jpeg_gdiplus(&scaled, ow, oh, quality)
+    {
+        return Ok((jpg, "jpg", ow, oh));
+    }
+    let (png_bytes, ow, oh) = encode_bgra_png(&scaled, ow, oh, 0)?;
+    Ok((png_bytes, "png", ow, oh))
+}
+
 // ---------------------------------------------------------------------------
 // GDI Capture & PNG Encoding (fast one-shot capture for Agent `shot`)
 // ---------------------------------------------------------------------------
@@ -694,7 +1006,7 @@ fn encode_bgra_png(bgra: &[u8], sw: u32, sh: u32, max_width: u32) -> Result<(Vec
     Ok((out, ow, oh))
 }
 
-fn capture_rect_png(x: i32, y: i32, w: i32, h: i32, max_width: u32) -> Result<(Vec<u8>, u32, u32)> {
+fn capture_rect_img(x: i32, y: i32, w: i32, h: i32, max_width: u32, want_jpg: bool, quality: u8) -> Result<(Vec<u8>, &'static str, u32, u32)> {
     if w <= 0 || h <= 0 || w > 16_000 || h > 16_000 {
         bail!("invalid capture rect {w}x{h}");
     }
@@ -742,11 +1054,11 @@ fn capture_rect_png(x: i32, y: i32, w: i32, h: i32, max_width: u32) -> Result<(V
         if lines == 0 {
             bail!("BitBlt / GetDIBits failed");
         }
-        encode_bgra_png(&bgra, w as u32, h as u32, max_width)
+        encode_bgra_image(&bgra, w as u32, h as u32, max_width, want_jpg, quality)
     }
 }
 
-fn capture_window_png(hwnd_raw: u64, max_width: u32) -> Result<(Vec<u8>, u32, u32, u32, u32, i32, i32)> {
+fn capture_window_img(hwnd_raw: u64, max_width: u32, want_jpg: bool, quality: u8) -> Result<(Vec<u8>, &'static str, u32, u32, u32, u32, i32, i32)> {
     let hwnd = HWND(hwnd_raw as usize as *mut _);
     unsafe {
         if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
@@ -807,12 +1119,11 @@ fn capture_window_png(hwnd_raw: u64, max_width: u32) -> Result<(Vec<u8>, u32, u3
         ReleaseDC(None, screen_dc);
 
         if lines > 0 {
-            let (png_bytes, ow, oh) = encode_bgra_png(&bgra, sw as u32, sh as u32, max_width)?;
-            return Ok((png_bytes, sw as u32, sh as u32, ow, oh, wr.left, wr.top));
+            let (img_bytes, fmt, ow, oh) = encode_bgra_image(&bgra, sw as u32, sh as u32, max_width, want_jpg, quality)?;
+            return Ok((img_bytes, fmt, sw as u32, sh as u32, ow, oh, wr.left, wr.top));
         }
-        // Fallback to screen BitBlt over the window's bounding rect.
-        let (png_bytes, ow, oh) = capture_rect_png(wr.left, wr.top, sw, sh, max_width)?;
-        Ok((png_bytes, sw as u32, sh as u32, ow, oh, wr.left, wr.top))
+        let (img_bytes, fmt, ow, oh) = capture_rect_img(wr.left, wr.top, sw, sh, max_width, want_jpg, quality)?;
+        Ok((img_bytes, fmt, sw as u32, sh as u32, ow, oh, wr.left, wr.top))
     }
 }
 
@@ -1123,18 +1434,22 @@ mod tests {
     }
 
     #[test]
-    fn encode_bgra_png_downscales_cleanly() {
+    fn encode_bgra_jpeg_and_png_downscale_cleanly() {
         let (w, h) = (400u32, 200u32);
         let mut bgra = vec![0u8; (w * h * 4) as usize];
-        for px in bgra.chunks_exact_mut(4) {
-            px[0] = 10;
+        for (i, px) in bgra.chunks_exact_mut(4).enumerate() {
+            px[0] = (i % 251) as u8;
             px[1] = 120;
             px[2] = 240;
             px[3] = 255;
         }
-        let (bytes, ow, oh) = encode_bgra_png(&bgra, w, h, 200).unwrap();
+        let (png_bytes, ow, oh) = encode_bgra_png(&bgra, w, h, 200).unwrap();
         assert_eq!((ow, oh), (200, 100));
-        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let (jpg_bytes, fmt, jw, jh) = encode_bgra_image(&bgra, w, h, 200, true, 82).unwrap();
+        assert_eq!((fmt, jw, jh), ("jpg", 200, 100));
+        assert!(jpg_bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
     }
 
     #[test]
@@ -1145,6 +1460,8 @@ mod tests {
             region: None,
             max_width: 1280,
             vdisplay: true,
+            format: "jpg".into(),
+            quality: 82,
         };
         let s = serde_json::to_string(&req).unwrap();
         let back: GuiReq = serde_json::from_str(&s).unwrap();
@@ -1153,7 +1470,7 @@ mod tests {
 
     #[test]
     fn windows_enumeration_and_rect_capture_work_locally() {
-        let resp = execute(GuiReq::Windows { filter: String::new() }, None).unwrap();
+        let resp = execute(GuiReq::Windows { filter: String::new(), wait_ms: 0 }, None).unwrap();
         assert!(resp.json.get("env").is_some());
         assert!(resp.json.get("monitors").is_some());
         assert!(resp.json.get("windows").is_some());

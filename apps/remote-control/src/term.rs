@@ -1716,8 +1716,9 @@ fn gui_call(device: &str, req: &crate::agent_gui::GuiReq) -> Result<(serde_json:
 }
 
 /// `remote-control windows <device>`
-pub fn windows(device: &str, filter: Option<&str>, json: bool) -> Result<()> {
-    let req = crate::agent_gui::GuiReq::Windows { filter: filter.unwrap_or("").to_string() };
+pub fn windows(device: &str, filter: Option<&str>, wait_secs: f64, json: bool) -> Result<()> {
+    let wait_ms = (wait_secs.clamp(0.0, 30.0) * 1000.0) as u32;
+    let req = crate::agent_gui::GuiReq::Windows { filter: filter.unwrap_or("").to_string(), wait_ms };
     let (val, _) = gui_call(device, &req)?;
     if json {
         println!("{}", serde_json::to_string(&val)?);
@@ -1788,14 +1789,32 @@ pub fn shot(
     region: Option<&str>,
     max_width: u32,
     vdisplay: bool,
+    format: Option<&str>,
+    quality: u8,
     json: bool,
 ) -> Result<()> {
     let region = match region {
         Some(r) => Some(parse_region(r)?),
         None => None,
     };
-    let req = crate::agent_gui::GuiReq::Shot { hwnd, monitor, region, max_width, vdisplay };
-    let (mut val, png_bytes) = gui_call(device, &req)?;
+    let resolved_fmt = if let Some(f) = format {
+        f.to_ascii_lowercase()
+    } else if let Some(ext) = out_path.as_ref().and_then(|p| p.extension()).and_then(|e| e.to_str()) {
+        if ext.eq_ignore_ascii_case("png") { "png".into() } else { "jpg".into() }
+    } else {
+        "jpg".into()
+    };
+    let req = crate::agent_gui::GuiReq::Shot {
+        hwnd,
+        monitor,
+        region,
+        max_width,
+        vdisplay,
+        format: resolved_fmt,
+        quality,
+    };
+    let (mut val, img_bytes) = gui_call(device, &req)?;
+    let actual_ext = val["format"].as_str().unwrap_or("jpg").to_string();
     let path = match out_path {
         Some(p) => p,
         None => {
@@ -1804,7 +1823,7 @@ pub fn shot(
                 .map(|d| d.as_millis())
                 .unwrap_or(0);
             let safe_dev: String = device.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).take(16).collect();
-            std::env::temp_dir().join(format!("rc-shot-{safe_dev}-{ts}.png"))
+            std::env::temp_dir().join(format!("rc-shot-{safe_dev}-{ts}.{actual_ext}"))
         }
     };
     if let Some(parent) = path.parent()
@@ -1812,21 +1831,22 @@ pub fn shot(
     {
         let _ = std::fs::create_dir_all(parent);
     }
-    std::fs::write(&path, &png_bytes).map_err(|e| anyhow!("{}: {e}", path.display()))?;
+    std::fs::write(&path, &img_bytes).map_err(|e| anyhow!("{}: {e}", path.display()))?;
     val["path"] = serde_json::json!(path.display().to_string());
     if json {
         println!("{}", serde_json::to_string(&val)?);
     } else {
         println!(
-            "saved: {} ({}x{}, src={}x{}, origin={},{}, {})",
+            "saved: {} ({} {}x{}, src={}x{}, origin={},{}, {})",
             path.display(),
+            actual_ext.to_uppercase(),
             val["width"].as_u64().unwrap_or(0),
             val["height"].as_u64().unwrap_or(0),
             val["src_width"].as_u64().unwrap_or(0),
             val["src_height"].as_u64().unwrap_or(0),
             val["origin_x"].as_i64().unwrap_or(0),
             val["origin_y"].as_i64().unwrap_or(0),
-            size_text(png_bytes.len() as u64),
+            size_text(img_bytes.len() as u64),
         );
     }
     Ok(())
