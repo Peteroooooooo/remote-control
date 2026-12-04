@@ -29,13 +29,13 @@
 
 ## Key Highlights
 
-- **Native AI Agent & CLI**: One-click Skill install lets Claude Code, Codex, and other AI assistants run commands, transfer files, capture screenshots, and drive desktop apps across your Windows PCs—even when locked or headless.
-- **High-FPS Desktop & Virtual Displays**: Hardware-accelerated up to 144 fps with crisp 4:4:4 text and lossless audio; create virtual screens in one click for headless PCs, pull windows across monitors, copy-paste files/folders directly, and control lock screens.
-- **Privacy Screen**: Blank the remote monitor and lock out local mouse and keyboard with one click so nobody nearby can see or interfere; supports auto-enable on connect, auto-lock on disconnect, and automatic screen & desktop icon recovery.
-- **Android PC Hub (~7.2 MB)**: Preview and switch monitors and running windows from a hub view, with Trackpad / Direct-Touch modes, two-finger scroll, and stylus support. See the [Android Guide](docs/guides/android.en.md).
-- **Single Portable Exe, Zero Accounts**: One ~23 MB Windows `.exe` with native light/dark/custom glass themes and QR share cards—no sign-ups, no ads, and no update nags.
-- **P2P-First & Weak-Network Ready**: Built on QUIC for direct connections first and smooth streaming over hotspots or shaky links; when direct connections are blocked, self-hosted relays support automatic best-route selection and failover.
-- **End-to-End Encrypted & Built-in Diagnostics**: Fully end-to-end encrypted with no third-party media servers, plus one-click Network Diagnostics to pinpoint connection or firewall issues fast.
+- **Native AI Agent & CLI**: One-click Skill install lets Claude Code and Codex run commands, transfer files, capture screenshots, and drive desktop apps across Windows PCs—even when locked or headless.
+- **High-FPS Desktop & Virtual Displays**: GPU-accelerated up to 144 fps with 4:4:4 crisp text and lossless audio; supports virtual screens for headless PCs, cross-monitor window pulling, file clipboard sync, and lock-screen control.
+- **Privacy Screen**: One click blanks the remote monitor and locks local mouse and keyboard input against onlookers, with optional auto-enable on connect.
+- **Android PC Hub (~7.2 MB)**: Live multi-display and window hub with Trackpad / Direct-Touch modes and stylus support. See the [Android Guide](docs/guides/android.en.md).
+- **Single Portable Exe, Zero Accounts**: One ~23 MB Windows `.exe` with light, dark, and custom glass themes plus QR code sharing.
+- **P2P-First & Self-Hosted Relays**: Built on QUIC for direct connections and steadier weak-network streaming; supports self-hosted relays with automatic best-route switching.
+- **End-to-End Encrypted & Built-in Diagnostics**: Full end-to-end encryption plus one-click Network Diagnostics.
 
 ---
 
