@@ -349,6 +349,12 @@ class MainActivity : ComponentActivity() {
                                     onTapKey = { vm.tapKey(it) },
                                     onTapChord = { m, k -> vm.tapChord(m, k) },
                                     onShowToast = { vm.showToast(it) },
+                                    onToggleVirtualGamepad = { vm.setVirtualGamepadOpen(it) },
+                                    onVirtualGamepadState = { b, lt, rt, lx, ly, rx, ry ->
+                                        vm.updateVirtualGamepad(b, lt, rt, lx, ly, rx, ry)
+                                    },
+                                    onInstallGamepadDriver = { vm.installGamepadDriver() },
+                                    onDismissGamepadDriverBanner = { vm.dismissGamepadDriverBanner() },
                                     onSurfaceReady = { vm.attachSurface(it) },
                                     onSurfaceDestroyed = { vm.detachSurface(it) },
                                 )
@@ -503,6 +509,11 @@ class MainActivity : ComponentActivity() {
         applySystemBars(vm.ui.value.layer, isEffectiveDark())
     }
 
+    override fun onPause() {
+        super.onPause()
+        if (!isChangingConfigurations) vm.onGamepadPause()
+    }
+
     override fun onStop() {
         super.onStop()
         // Left the screen or the screen went off (not a rotation): the computer
@@ -520,6 +531,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        if (vm.handleGamepadMotionEvent(ev)) {
+            return true
+        }
         if (vm.ui.value.layer == AppLayer.Fullscreen && ev.isFromSource(InputDevice.SOURCE_MOUSE)) {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_SCROLL -> {
@@ -543,6 +557,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (vm.handleGamepadKeyEvent(event)) {
+            return true
+        }
         val device = event.device
         if (com.rc.android.ui.shouldForwardHardwareKeyToRemote(
                 isFullscreen = vm.ui.value.layer == AppLayer.Fullscreen,

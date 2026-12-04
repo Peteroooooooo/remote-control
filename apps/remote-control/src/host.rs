@@ -411,6 +411,14 @@ async fn stream(
     // Send initial virtual display driver status right away so the viewer knows whether
     // rule 5 (create popup) or rule 6 (remote install prompt) applies if no display exists.
     let _ = wtx.send(driver_status_msg(init_driver_state));
+    let _ = wtx.send(Msg::GamepadDriverStatus {
+        status: if crate::gamepad::driver_installed() {
+            crate::proto::GDRIVER_INSTALLED
+        } else {
+            crate::proto::GDRIVER_NOT_INSTALLED
+        },
+        error: String::new(),
+    });
     let _ = wtx.send(Msg::PrivacyScreenState { on: privacy_active, error: privacy_err, allowed: allow_privacy });
     let pipe = {
         let (tx, sh, info) = (tx.clone(), sh.clone(), wtx.clone());
@@ -746,6 +754,8 @@ enum InjectCmd {
         reply: tokio::sync::oneshot::Sender<Vec<crate::proto::WindowDesc>>,
     },
     ReleaseAll { display: windows::Win32::Foundation::RECT },
+    Gamepad(crate::proto::GamepadState),
+    GamepadResetNotice,
     Cursor { display: windows::Win32::Foundation::RECT, reply: tokio::sync::oneshot::Sender<(u16, u16)> },
 }
 
@@ -771,8 +781,10 @@ async fn control_loop(
 ) -> Result<()> {
     let init_display = *sh.display.lock().unwrap();
     let (inj_tx, inj_rx) = std::sync::mpsc::channel::<InjectCmd>();
+    let wtx_gamepad = wtx.clone();
     let inj_thread = std::thread::Builder::new().name("inject".into()).spawn(move || {
         let mut inj = Injector::new(init_display);
+        let mut gamepad_host = crate::gamepad::GamepadHost::new(wtx_gamepad);
         let mut last_move_pos: Option<(u16, u16)> = None;
         let mut last_move_at = Instant::now() - Duration::from_secs(1);
         while let Ok(cmd) = inj_rx.recv() {
@@ -831,6 +843,13 @@ async fn control_loop(
                 InjectCmd::ReleaseAll { display } => {
                     inj.set_display(display);
                     inj.release_all();
+                    gamepad_host.release_all();
+                }
+                InjectCmd::Gamepad(g) => {
+                    gamepad_host.apply(g);
+                }
+                InjectCmd::GamepadResetNotice => {
+                    gamepad_host.reset_driver_notice();
                 }
                 InjectCmd::Cursor { display, reply } => {
                     inj.set_display(display);
@@ -839,6 +858,7 @@ async fn control_loop(
             }
         }
         inj.release_all();
+        gamepad_host.release_all();
     })?;
     let guard_epoch = Instant::now();
     let mut input_guard = crate::input_guard::InputGuard::new();
@@ -896,6 +916,56 @@ async fn control_loop(
             Msg::TextInput { text } => {
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) && !text.is_empty() {
                     let _ = inj_tx.send(InjectCmd::Text { display, text });
+                }
+            }
+            Msg::GamepadState(g) => {
+                if !read_only && matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
+                    let _ = inj_tx.send(InjectCmd::Gamepad(g));
+                }
+            }
+            Msg::GamepadDriverInstall => {
+                if read_only {
+                    let _ = wtx.send(Msg::GamepadDriverStatus {
+                        status: crate::proto::GDRIVER_FAILED,
+                        error: crate::i18n::tr("只读连接无法安装手柄驱动", "Read-only connection cannot install the gamepad driver").into(),
+                    });
+                    continue;
+                }
+                if crate::gamepad::driver_installed() {
+                    let _ = inj_tx.send(InjectCmd::GamepadResetNotice);
+                    let _ = wtx.send(Msg::GamepadDriverStatus {
+                        status: crate::proto::GDRIVER_INSTALLED,
+                        error: String::new(),
+                    });
+                } else if crate::gamepad::is_driver_installing() {
+                    let _ = wtx.send(Msg::GamepadDriverStatus {
+                        status: crate::proto::GDRIVER_INSTALLING,
+                        error: String::new(),
+                    });
+                } else {
+                    let _ = wtx.send(Msg::GamepadDriverStatus {
+                        status: crate::proto::GDRIVER_INSTALLING,
+                        error: String::new(),
+                    });
+                    let wtx_clone = wtx.clone();
+                    let inj_tx_clone = inj_tx.clone();
+                    tokio::spawn(async move {
+                        match crate::gamepad::install_driver().await {
+                            Ok(()) => {
+                                let _ = inj_tx_clone.send(InjectCmd::GamepadResetNotice);
+                                let _ = wtx_clone.send(Msg::GamepadDriverStatus {
+                                    status: crate::proto::GDRIVER_INSTALLED,
+                                    error: String::new(),
+                                });
+                            }
+                            Err(e) => {
+                                let _ = wtx_clone.send(Msg::GamepadDriverStatus {
+                                    status: crate::proto::GDRIVER_FAILED,
+                                    error: format!("{e:#}"),
+                                });
+                            }
+                        }
+                    });
                 }
             }
             Msg::FocusWindow { hwnd } => {

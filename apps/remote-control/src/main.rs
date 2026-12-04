@@ -24,6 +24,7 @@ mod desktop_icons;
 mod discovery;
 mod doctor;
 mod encode;
+mod gamepad;
 mod gdi;
 mod enctest;
 mod goaway;

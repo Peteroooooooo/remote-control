@@ -27,6 +27,8 @@ interface NativeCallback {
     fun onCursorPos(visible: Boolean, x: Int, y: Int)
     fun onVdriverStatus(status: Int, error: String)
     fun onVdisplayError(message: String)
+    fun onGamepadRumble(slot: Int, largeMotor: Int, smallMotor: Int)
+    fun onGamepadDriverStatus(status: Int, error: String)
     fun onPrivacyScreenState(on: Boolean, error: String, allowed: Boolean)
     fun onVdisplayPref(prefJson: String)
     fun onRouteChanged(relayOnly: Boolean)
@@ -82,6 +84,7 @@ object RcNative {
     )
     external fun nativeCloseVirtualDisplay(id: String)
     external fun nativeInstallVirtualDisplayDriver()
+    external fun nativeInstallGamepadDriver()
     external fun nativeSetPrivacyScreen(on: Boolean)
     external fun nativeSetAutoPrivacy(idHex: String, on: Boolean)
     external fun nativeSetLockOnDisconnect(idHex: String, on: Boolean)
@@ -112,6 +115,17 @@ object RcNative {
         tiltX: Int,
         tiltY: Int,
         flags: Int,
+    )
+    external fun nativeSendGamepadState(
+        slot: Int,
+        activeMask: Int,
+        buttons: Int,
+        lt: Int,
+        rt: Int,
+        lx: Int,
+        ly: Int,
+        rx: Int,
+        ry: Int,
     )
     external fun nativeSendWheel(delta: Int, horizontal: Boolean)
     external fun nativeSendKey(scan: Int, down: Boolean)

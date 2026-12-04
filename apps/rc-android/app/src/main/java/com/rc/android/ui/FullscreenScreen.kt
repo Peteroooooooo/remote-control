@@ -76,6 +76,7 @@ import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.ScreenRotation
+import androidx.compose.material.icons.rounded.SportsEsports
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -137,6 +138,10 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.rc.android.model.GDRIVER_FAILED
+import com.rc.android.model.GDRIVER_INSTALLED
+import com.rc.android.model.GDRIVER_INSTALLING
+import com.rc.android.model.GDRIVER_UNKNOWN
 import com.rc.android.model.HostCursor
 import com.rc.android.model.HINT_NO_DISPLAY
 import com.rc.android.model.HINT_RDP
@@ -207,6 +212,10 @@ fun FullscreenScreen(
     onTapKey: (Int) -> Unit,
     onTapChord: (Int, Int) -> Unit,
     onShowToast: (String) -> Unit,
+    onToggleVirtualGamepad: (Boolean) -> Unit = {},
+    onVirtualGamepadState: (Int, Int, Int, Int, Int, Int, Int) -> Unit = { _, _, _, _, _, _, _ -> },
+    onInstallGamepadDriver: () -> Unit = {},
+    onDismissGamepadDriverBanner: () -> Unit = {},
     onSurfaceReady: (Surface) -> Unit,
     onSurfaceDestroyed: (Surface) -> Unit,
     initialInputBarOpen: Boolean = false,
@@ -1313,12 +1322,37 @@ fun FullscreenScreen(
 
                     CapsuleItem(g = capsuleGrow, contentDescription = s.fsKeyboard, active = inputBarOpen, onClick = {
                         lastCapsuleTouchMs = System.currentTimeMillis()
+                        if (!inputBarOpen && state.virtualGamepadOpen) {
+                            onToggleVirtualGamepad(false)
+                        }
                         toggleKeyboard()
                     }) {
                         Icon(
                             imageVector = Icons.Rounded.Keyboard,
                             contentDescription = null,
                             tint = if (inputBarOpen) RcInk.onAccent else Color.White,
+                            modifier = Modifier.size(grow(17f, 20f).dp),
+                        )
+                    }
+
+                    CapsuleItem(
+                        g = capsuleGrow,
+                        contentDescription = s.fsGamepad,
+                        active = state.virtualGamepadOpen,
+                        onClick = {
+                            lastCapsuleTouchMs = System.currentTimeMillis()
+                            val next = !state.virtualGamepadOpen
+                            if (next && inputBarOpen) {
+                                inputBarOpen = false
+                                imeWanted = false
+                            }
+                            onToggleVirtualGamepad(next)
+                        },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.SportsEsports,
+                            contentDescription = null,
+                            tint = if (state.virtualGamepadOpen) RcInk.onAccent else Color.White,
                             modifier = Modifier.size(grow(17f, 20f).dp),
                         )
                     }
@@ -1554,7 +1588,7 @@ fun FullscreenScreen(
         val wheelSidePad = if (isLandscape) 22.dp else 18.dp
         val wheelBottomPad = if (isLandscape) 26.dp else 32.dp
         AnimatedVisibility(
-            visible = zoomScale > 1.05f && !menuExpanded,
+            visible = zoomScale > 1.05f && !menuExpanded && !state.virtualGamepadOpen,
             enter = fadeIn(tween(150)) + scaleIn(
                 initialScale = 0.82f,
                 animationSpec = spring(
@@ -1620,7 +1654,7 @@ fun FullscreenScreen(
         // Hollow Concentric Scroll Wheel (Click-Wheel style) anchored at Bottom-Right in both modes:
         // Tap = 1 scroll step, hold = steady constant-speed continuous scroll (up/down/left/right).
         AnimatedVisibility(
-            visible = !menuExpanded,
+            visible = !menuExpanded && !state.virtualGamepadOpen,
             enter = fadeIn(tween(150)) + scaleIn(
                 initialScale = 0.84f,
                 animationSpec = spring(
@@ -1649,6 +1683,37 @@ fun FullscreenScreen(
                 },
             )
         }
+
+        AnimatedVisibility(
+            visible = state.virtualGamepadOpen && !menuExpanded,
+            enter = fadeIn(tween(160)),
+            exit = fadeOut(tween(130)),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            VirtualGamepadOverlay(
+                onStateChange = onVirtualGamepadState,
+            )
+        }
+
+        val showGamepadDriverBanner = !menuExpanded &&
+            !state.gamepadDriverBannerDismissed &&
+            state.gamepadDriverStatus != GDRIVER_UNKNOWN &&
+            state.gamepadDriverStatus != GDRIVER_INSTALLED &&
+            (state.virtualGamepadOpen ||
+                state.physicalGamepadCount > 0 ||
+                state.gamepadDriverStatus == GDRIVER_INSTALLING ||
+                state.gamepadDriverStatus == GDRIVER_FAILED)
+        GamepadDriverBanner(
+            visible = showGamepadDriverBanner,
+            status = state.gamepadDriverStatus,
+            error = state.gamepadDriverError,
+            onInstall = onInstallGamepadDriver,
+            onDismiss = onDismissGamepadDriverBanner,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .displayCutoutPadding()
+                .padding(top = (8f + grow(38f, 42f) + 10f).dp, start = 14.dp, end = 14.dp),
+        )
 
         // Shortcut + visible draft bar just under the capsule; the PC keyboard unfolds from it.
         // Neither touches the bottom of the screen, so they never fight the phone keyboard for space.

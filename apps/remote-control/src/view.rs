@@ -137,6 +137,7 @@ pub fn is_input_msg(m: &Msg) -> bool {
             | Msg::Wheel { .. }
             | Msg::Key { .. }
             | Msg::TextInput { .. }
+            | Msg::GamepadState(_)
     )
 }
 
@@ -203,6 +204,10 @@ struct Shared {
     hint: std::sync::atomic::AtomicU8,
     /// When the host said Ctrl+Alt+Del did not go through.
     no_sas: Mutex<Option<Instant>>,
+    /// Viewer-side physical gamepad poller (active when not view-only).
+    gamepad: Mutex<Option<Arc<crate::gamepad::GamepadViewer>>>,
+    /// Set once the host sends `Msg::GamepadDriverStatus` (proving it understands gamepad tags 90..93).
+    gamepad_ready: Arc<AtomicBool>,
 }
 
 /// How long "Ctrl+Alt+Del did not go through" stays up.
@@ -1051,6 +1056,31 @@ fn spawn_ctrl_read(
                 Msg::VirtualDisplayDriverStatus { status, error } => {
                     window::set_vdriver_status(status, error);
                 }
+                Msg::GamepadRumble { slot, large_motor, small_motor } => {
+                    if let Some(gp) = sh.gamepad.lock().unwrap().as_ref() {
+                        gp.rumble(slot, large_motor, small_motor);
+                    }
+                }
+                Msg::GamepadDriverStatus { status, error } => {
+                    sh.gamepad_ready.store(true, Ordering::Release);
+                    match status {
+                        crate::proto::GDRIVER_NOT_INSTALLED => {
+                            log!("gamepad: host ViGEmBus driver not installed ({error})");
+                        }
+                        crate::proto::GDRIVER_INSTALLING => {
+                            log!("gamepad: host is installing ViGEmBus driver");
+                        }
+                        crate::proto::GDRIVER_INSTALLED => {
+                            log!("gamepad: host ViGEmBus driver installed and ready");
+                        }
+                        crate::proto::GDRIVER_FAILED => {
+                            log!("gamepad: host ViGEmBus driver install failed: {error}");
+                        }
+                        other => {
+                            log!("gamepad: host driver status {other}: {error}");
+                        }
+                    }
+                }
                 Msg::VirtualDisplayError { message } => {
                     log!("virtual display error: {message}");
                     window::set_vdisplay_error(message);
@@ -1261,6 +1291,8 @@ fn run_connected(
         paused: AtomicBool::new(false),
         hint: Default::default(),
         no_sas: Mutex::default(),
+        gamepad: Mutex::default(),
+        gamepad_ready: Arc::new(AtomicBool::new(false)),
     });
     let id = a.id.to_string();
     crate::quality::start(&id, a.fps, a.mbps);
@@ -1433,6 +1465,13 @@ fn run_connected(
     log!("stream {sw}x{sh_}, host encoder {encoder}");
     status("connected");
     let wstate = WindowState::new(ctrl_tx.clone(), (sw, sh_), !a.view_only, a.hook_test);
+    if !a.view_only {
+        *sh.gamepad.lock().unwrap() = Some(Arc::new(crate::gamepad::GamepadViewer::start(
+            ctrl_tx.clone(),
+            wstate.focused.clone(),
+            sh.gamepad_ready.clone(),
+        )));
+    }
     let title = a.name.clone().unwrap_or_else(|| a.id.fmt_short().to_string());
     let hwnd = window::create(wstate.clone(), &title, window::initial_client_size((sw, sh_)))?;
     let hwnd_raw = hwnd.0 as isize;
@@ -1795,6 +1834,9 @@ fn run_connected(
     }
     window::run_loop();
     sh.quit.store(true, Ordering::SeqCst);
+    if let Some(gp) = sh.gamepad.lock().unwrap().take() {
+        drop(gp);
+    }
     frames.close();
     audio_stop.store(true, Ordering::SeqCst);
     let _ = ctrl_tx.send(Msg::ReleaseAll);
