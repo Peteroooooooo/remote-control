@@ -3,12 +3,13 @@
 //! 画面 (resolution, frame rate and bitrate, see quality.rs), terminal,
 //! full screen, 断开. In a window they sit in the middle of its title bar, which is drawn
 //! here along with the minimise, maximise and close buttons (window.rs hands
-//! over the title bar's painting, hit testing and mouse). In full screen they
-//! move into a bar at the top edge that shows for a moment, then slides up
-//! leaving a 4 px edge; it comes down while the pointer is at the top edge
-//! above it or on it, and goes up a moment after the pointer leaves. It stays
-//! down while the numbers or the 画面 menu are open, input is released, the
-//! picture is paused and once the session has ended.
+//! In full screen they move into a floating bar at the top edge that shows for a
+//! moment, then slides up into a slim top-edge pill handle; clicking the handle
+//! expands the bar (hovering alone never auto-pops it), and dragging the handle
+//! horizontally repositions both the handle and the expanded bar along the top edge.
+//! It slides back up shortly after the pointer leaves or when clicking the remote
+//! screen, and stays down while the numbers or menus are open, input is released,
+//! the picture is paused, or once the session has ended.
 //!
 //! The numbers, the 画面 menu, the tips and the full-screen bar are in a layered window
 //! owned by the session window (above it, gone with it), see-through and
@@ -68,9 +69,12 @@ const CAP_W: i32 = 46;
 const BAR_H: i32 = 36;
 const BAR_FLOAT_Y: i32 = 10;
 const BAR_BTN_R: i32 = 5;
-const BAR_TAB_W: i32 = 48;
+const BAR_TAB_W: i32 = 56;
 const BAR_TAB_H: i32 = 4;
-const BAR_TAB_Y: i32 = 5;
+const BAR_TAB_Y: i32 = 4;
+const BAR_TAB_PAD_X: i32 = 6;
+const BAR_TAB_PAD_B: i32 = 4;
+const BAR_TAB_DRAG_THRESHOLD: i32 = 5;
 const STATS_W: i32 = 340;
 const ROW_H: i32 = 22;
 /// The 画面 menu: a row of chips per setting, its name on the left.
@@ -79,8 +83,8 @@ const MENU_LABEL_W: i32 = 52;
 const CHIP_H: i32 = 26;
 /// The full-screen bar shows this long when full screen starts.
 const FIRST_SHOW: Duration = Duration::from_millis(1500);
-/// Goes up this long after the pointer left.
-const LINGER: Duration = Duration::from_millis(1200);
+/// Goes up this long after the pointer left the expanded bar.
+const LINGER: Duration = Duration::from_millis(700);
 const TIP_DELAY: Duration = Duration::from_millis(500);
 const SLIDE: f32 = 0.26;
 
@@ -604,6 +608,13 @@ struct State {
     panel_screen: Option<RECT>,
     /// Tooltip text currently displayed in `tip_hwnd`.
     tip_text: String,
+    /// Horizontal center ratio (`0.0..=1.0`, default `0.5`) of the fullscreen handle & bar.
+    tab_x_ratio: f32,
+    tab_hover: bool,
+    tab_pressed: bool,
+    tab_dragging: bool,
+    tab_drag_start_x: i32,
+    tab_drag_start_ratio: f32,
     /// Whether the collapsed fullscreen handle has already been painted
     /// for `collapsed_geom` `(origin.x, origin.y, client_w, dpi)`.
     collapsed_drawn: bool,
@@ -644,9 +655,12 @@ pub fn follow() {
 }
 
 /// Closes any open title-bar / floating-bar popup (session window's thread).
-/// Returns true if a popup was open and closed.
+/// Also collapses an open full-screen floating bar immediately on canvas click
+/// without consuming the click (only returns `true` if a popup menu was closed).
 pub fn dismiss() -> bool {
     let mut stop_win_watch = false;
+    let mut collapse_bar = false;
+    let look = look();
     let closed = with(|s| {
         stop_win_watch = s.monitor_menu;
         let closed = std::mem::take(&mut s.stats)
@@ -663,9 +677,26 @@ pub fn dismiss() -> bool {
             s.mon_hover = None;
             s.mon_pressed = None;
         }
+        if s.full && s.open && !look.hold && !look.released && !look.no_display && s.slider_drag.is_none() {
+            let now = Instant::now();
+            s.started = now.checked_sub(FIRST_SHOW).unwrap_or(now);
+            s.last_near = now.checked_sub(LINGER).unwrap_or(now);
+            s.open = false;
+            s.hover = None;
+            s.pressed = None;
+            s.r_pressed = None;
+            s.collapsed_drawn = false;
+            collapse_bar = true;
+        }
         closed
     })
     .unwrap_or(false);
+    if collapse_bar {
+        let hwnd = toolbar();
+        if !hwnd.is_invalid() {
+            with(|s| start_animation(hwnd, s));
+        }
+    }
     if closed {
         if stop_win_watch {
             window::request_remote_windows(false);
@@ -869,7 +900,7 @@ fn open(owner: HWND) -> windows::core::Result<()> {
             None,
         )?;
         let tab_hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             tab_class,
             &HSTRING::from(""),
             WS_POPUP,
@@ -934,6 +965,12 @@ fn open(owner: HWND) -> windows::core::Result<()> {
             bar_screen: RECT::default(),
             panel_screen: None,
             tip_text: String::new(),
+            tab_x_ratio: 0.5,
+            tab_hover: false,
+            tab_pressed: false,
+            tab_dragging: false,
+            tab_drag_start_x: 0,
+            tab_drag_start_ratio: 0.5,
             collapsed_drawn: false,
             collapsed_geom: (0, 0, 0, 0),
             last_stats_bar: None,
@@ -3637,6 +3674,17 @@ fn owner_geom(owner: HWND) -> (i32, i32, i32, i32) {
     (origin.x, origin.y, client_w, dpi)
 }
 
+struct TabPlan {
+    pos: POINT,
+    w: i32,
+    h: i32,
+    pill_w: i32,
+    pill_h: i32,
+    pill_y: i32,
+    alpha: f32,
+    active: bool,
+}
+
 struct SyncPlan {
     pop_hwnd: HWND,
     tip_hwnd: HWND,
@@ -3647,7 +3695,30 @@ struct SyncPlan {
     bar: Option<RECT>,
     pop: Option<RECT>,
     tip: Option<RECT>,
-    tab: Option<(POINT, i32, i32, f32)>,
+    tab: Option<TabPlan>,
+}
+
+/// Computes the left X coordinate for a top-edge element of width `w` anchored
+/// at `ratio` (`0.0..=1.0`) within `[origin_x, origin_x + client_w]`, clamped
+/// with `margin` padding from both edges.
+fn anchored_left(origin_x: i32, client_w: i32, w: i32, ratio: f32, margin: i32) -> i32 {
+    let min_l = origin_x + margin;
+    let max_l = (origin_x + client_w - margin - w).max(min_l);
+    let center = origin_x as f32 + client_w as f32 * ratio.clamp(0.0, 1.0);
+    let ideal = (center - w as f32 / 2.0).round() as i32;
+    ideal.clamp(min_l, max_l)
+}
+
+/// Updates the normalized horizontal center ratio after dragging by `dx` pixels.
+fn dragged_tab_ratio(start_ratio: f32, dx: i32, client_w: i32, tab_w: i32, margin: i32) -> f32 {
+    if client_w <= 0 {
+        return start_ratio.clamp(0.0, 1.0);
+    }
+    let min_center = (margin + tab_w / 2) as f32;
+    let max_center = (client_w - margin - tab_w / 2).max(margin + tab_w / 2) as f32;
+    let start_center = (client_w as f32 * start_ratio.clamp(0.0, 1.0)).clamp(min_center, max_center);
+    let next_center = (start_center + dx as f32).clamp(min_center, max_center);
+    (next_center / client_w as f32).clamp(0.0, 1.0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3786,6 +3857,9 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
         st.hover = None;
         st.pressed = None;
         st.r_pressed = None;
+        st.tab_hover = false;
+        st.tab_pressed = false;
+        st.tab_dragging = false;
         if look.full {
             let now = Instant::now();
             st.started = now;
@@ -3828,7 +3902,7 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
         let bar_w = lay.right + if lay.note.is_some() { px(12) } else { px(6) };
 
         let (origin, client_w) = owner_top(st.owner);
-        let bar_l = origin.x + (client_w - bar_w) / 2;
+        let bar_l = anchored_left(origin.x, client_w, bar_w, st.tab_x_ratio, px(12));
         let e = eased(st.t);
         let off = ((1.0 - e) * (fy + h + px(14)) as f32).round() as i32;
         let bar_t = origin.y + fy - off;
@@ -3842,7 +3916,7 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
         let (pop_size, has_pop) = popup_size(&px, st, &look, m.key_w, m.value_w, pal_pop);
         let pop = if has_pop && show_bar {
             let (pw, ph) = pop_size;
-            let pl = origin.x + (client_w - pw) / 2;
+            let pl = anchored_left(origin.x, client_w, pw, st.tab_x_ratio, px(6));
             let pt = bar_rect.bottom + px(8);
             let work = work_area(st.owner);
             let pr = clamp_rect(rect(pl, pt, pl + pw, pt + ph), &work, px(6));
@@ -3877,12 +3951,26 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
         };
 
         let tab_a = (1.0 - e * 1.4).clamp(0.0, 1.0);
+        let tab_active = st.tab_hover || st.tab_pressed || st.tab_dragging;
         let tab = (tab_a > 0.01).then(|| {
-            let th = px(BAR_TAB_H).max(3);
-            let tw = px(BAR_TAB_W);
-            let pad = px(4);
-            let (w, h) = (tw + pad * 2, th + pad * 2);
-            (POINT { x: origin.x + (client_w - w) / 2, y: origin.y + px(BAR_TAB_Y) - pad }, w, h, tab_a)
+            let pill_h = px(if tab_active { BAR_TAB_H + 1 } else { BAR_TAB_H }).max(3);
+            let pill_w = px(if tab_active { BAR_TAB_W + 6 } else { BAR_TAB_W });
+            let pill_y = px(BAR_TAB_Y);
+            let pad_x = px(BAR_TAB_PAD_X);
+            let pad_b = px(BAR_TAB_PAD_B);
+            let w = px(BAR_TAB_W + 6) + pad_x * 2;
+            let h = pill_y + px(BAR_TAB_H + 1).max(3) + pad_b;
+            let x = anchored_left(origin.x, client_w, w, st.tab_x_ratio, px(16));
+            TabPlan {
+                pos: POINT { x, y: origin.y },
+                w,
+                h,
+                pill_w,
+                pill_h,
+                pill_y,
+                alpha: tab_a,
+                active: tab_active,
+            }
         });
 
         if is_collapsed {
@@ -4031,23 +4119,50 @@ fn popup_size(
     }
 }
 
-fn draw_tab_window(tab_hwnd: HWND, pos: POINT, w: i32, h: i32, tab_a: f32) {
+fn draw_tab_window(tab_hwnd: HWND, tab: &TabPlan) {
     if tab_hwnd.0.is_null() {
         return;
     }
-    let c = Canvas::offscreen(w, h, rgb(0x000000));
-    let pad = (h - 3).max(2) / 2;
-    let th = (h - pad * 2).max(3) as f32;
-    let pad_f = (h as f32 - th) / 2.0;
-    let tr = [pad_f, pad_f, w as f32 - pad_f, h as f32 - pad_f];
-    let trad = th / 2.0;
-    c.present_layered_with(tab_hwnd, pos.x, pos.y, |x, y, _| {
-        // Pure borderless Apple Home-Indicator pill (translucent frosted white).
-        let cov = coverage(tr, trad, x, y) * tab_a;
-        let a = cov * 0.56;
-        ([246.0 * a, 247.0 * a, 250.0 * a], a)
+    let c = Canvas::offscreen(tab.w, tab.h, rgb(0x000000));
+    let pw = tab.pill_w as f32;
+    let ph = tab.pill_h as f32;
+    let pl = (tab.w as f32 - pw) / 2.0;
+    let pt = tab.pill_y as f32;
+    let tr = [pl, pt, pl + pw, pt + ph];
+    let trad = ph / 2.0;
+    // Soft 1px dark rim around the frosted white pill so it remains legible
+    // over both bright maximized browser titlebars and dark wallpapers.
+    let rim = [pl - 1.0, pt - 1.0, pl + pw + 1.0, pt + ph + 1.0];
+    let rim_rad = trad + 1.0;
+    let fill_max = if tab.active { 0.92 } else { 0.54 };
+    let rim_max = if tab.active { 0.30 } else { 0.20 };
+    // Keep alpha >= 1/255 across the slim hit-box so UpdateLayeredWindow
+    // routes clicks anywhere on the top-edge target to tab_wndproc.
+    let hit_floor = if tab.alpha > 0.5 { 1.0 / 255.0 } else { 0.0 };
+    c.present_layered_with(tab_hwnd, tab.pos.x, tab.pos.y, |x, y, _| {
+        let fill_cov = coverage(tr, trad, x, y) * tab.alpha;
+        let rim_cov = (coverage(rim, rim_rad, x, y) * tab.alpha - fill_cov).max(0.0);
+        let fa = fill_cov * fill_max;
+        let ra = rim_cov * rim_max;
+        let a = (fa + ra).clamp(hit_floor, 1.0);
+        let r = 248.0 * fa + 18.0 * ra;
+        let g = 249.0 * fa + 20.0 * ra;
+        let b = 252.0 * fa + 26.0 * ra;
+        ([r, g, b], a)
     });
-    show(tab_hwnd, true);
+    unsafe {
+        if !IsWindowVisible(tab_hwnd).as_bool() {
+            let _ = SetWindowPos(
+                tab_hwnd,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
 }
 
 fn sync_ui(hwnd: HWND, dirty: SyncDirty) {
@@ -4080,7 +4195,7 @@ fn sync_ui(hwnd: HWND, dirty: SyncDirty) {
         None => show(plan.tip_hwnd, false),
     }
     match plan.tab {
-        Some((pos, w, h, a)) => draw_tab_window(plan.tab_hwnd, pos, w, h, a),
+        Some(ref tab) => draw_tab_window(plan.tab_hwnd, tab),
         None => show(plan.tab_hwnd, false),
     }
 }
@@ -4274,8 +4389,9 @@ fn start_animation(hwnd: HWND, st: &mut State) {
     }
 }
 
-/// Full screen: the pointer at the top edge above the bar, or on the bar
-/// (or the numbers/panel) while it is down.
+/// Full screen: keeps the bar open while the pointer is on the expanded bar
+/// or an open popup panel. Hovering at the top edge while collapsed never
+/// auto-opens the bar (the user clicks the top pill handle to expand).
 fn near(hwnd: HWND, st: &State) -> bool {
     let px = gdi::scale(st.owner);
     let mut p = POINT::default();
@@ -4294,16 +4410,15 @@ fn near(hwnd: HWND, st: &State) -> bool {
             return false;
         }
     }
-    let (origin, client_w) = owner_top(st.owner);
-    let (l, r) = if st.bar_screen.right > st.bar_screen.left {
-        (st.bar_screen.left, st.bar_screen.right)
-    } else {
-        (origin.x + (client_w - px(280)) / 2, origin.x + (client_w + px(280)) / 2)
-    };
-    let at_edge = p.y >= origin.y && p.y <= origin.y + px(BAR_TAB_Y + BAR_TAB_H + 6) && p.x >= l - px(40) && p.x < r + px(40);
-    let on_bar = st.t > 0.5 && p.x >= l && p.x < r && p.y >= origin.y && p.y < st.bar_screen.bottom + px(8);
+    let (origin, _) = owner_top(st.owner);
+    let on_bar = st.t > 0.5
+        && st.bar_screen.right > st.bar_screen.left
+        && p.x >= st.bar_screen.left
+        && p.x < st.bar_screen.right
+        && p.y >= origin.y
+        && p.y < st.bar_screen.bottom + px(8);
     let on_panel = st.panel_screen.is_some_and(|pr| gdi::inside(&pr, p.x, p.y));
-    at_edge || on_bar || on_panel
+    on_bar || on_panel
 }
 
 fn watch(hwnd: HWND) {
@@ -4851,7 +4966,157 @@ unsafe extern "system" fn tab_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     unsafe {
         match msg {
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-            WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+            WM_NCHITTEST => LRESULT(HTCLIENT as isize),
+            WM_SETCURSOR => {
+                let dragging = with(|s| s.tab_dragging).unwrap_or(false);
+                let cur = if dragging { IDC_SIZEWE } else { IDC_HAND };
+                if let Ok(c) = LoadCursorW(None, cur) {
+                    SetCursor(Some(c));
+                }
+                LRESULT(1)
+            }
+            WM_MOUSEMOVE => {
+                let mut p = POINT::default();
+                let have_cursor = GetCursorPos(&mut p).is_ok();
+                let need_redraw = with(|s| {
+                    if !s.full {
+                        return false;
+                    }
+                    if s.tab_pressed && have_cursor {
+                        let px = gdi::scale(s.owner);
+                        let dx = p.x - s.tab_drag_start_x;
+                        if !s.tab_dragging && dx.abs() >= px(BAR_TAB_DRAG_THRESHOLD) {
+                            s.tab_dragging = true;
+                        }
+                        if s.tab_dragging {
+                            let (_, client_w) = owner_top(s.owner);
+                            let tab_w = px(BAR_TAB_W + 6) + px(BAR_TAB_PAD_X) * 2;
+                            let next = dragged_tab_ratio(s.tab_drag_start_ratio, dx, client_w, tab_w, px(16));
+                            if (next - s.tab_x_ratio).abs() > 1e-4 {
+                                s.tab_x_ratio = next;
+                                s.collapsed_drawn = false;
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                    if !s.tab_hover {
+                        s.tab_hover = true;
+                        s.collapsed_drawn = false;
+                        return true;
+                    }
+                    false
+                })
+                .unwrap_or(false);
+                if need_redraw {
+                    let bar = toolbar();
+                    if !bar.is_invalid() {
+                        sync_ui(bar, SyncDirty::MOVE_ONLY);
+                    }
+                }
+                track(hwnd, false);
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                let need_redraw = with(|s| {
+                    if s.tab_hover && !s.tab_pressed {
+                        s.tab_hover = false;
+                        s.collapsed_drawn = false;
+                        return true;
+                    }
+                    false
+                })
+                .unwrap_or(false);
+                if need_redraw {
+                    let bar = toolbar();
+                    if !bar.is_invalid() {
+                        sync_ui(bar, SyncDirty::MOVE_ONLY);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                let mut p = POINT::default();
+                let _ = GetCursorPos(&mut p);
+                let captured = with(|s| {
+                    if !s.full {
+                        return false;
+                    }
+                    s.tab_pressed = true;
+                    s.tab_dragging = false;
+                    s.tab_hover = true;
+                    s.tab_drag_start_x = p.x;
+                    s.tab_drag_start_ratio = s.tab_x_ratio;
+                    s.collapsed_drawn = false;
+                    true
+                })
+                .unwrap_or(false);
+                if captured {
+                    SetCapture(hwnd);
+                    let bar = toolbar();
+                    if !bar.is_invalid() {
+                        sync_ui(bar, SyncDirty::MOVE_ONLY);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                // Take pressed/dragging state BEFORE ReleaseCapture(), because
+                // ReleaseCapture() synchronously sends WM_CAPTURECHANGED which
+                // clears tab_pressed/tab_dragging.
+                let (was_pressed, expand, redraw) = with(|s| {
+                    if !s.tab_pressed {
+                        return (false, false, false);
+                    }
+                    let was_drag = s.tab_dragging;
+                    s.tab_pressed = false;
+                    s.tab_dragging = false;
+                    s.collapsed_drawn = false;
+                    if !was_drag && s.full {
+                        let now = Instant::now();
+                        s.open = true;
+                        s.last_near = now;
+                        s.tab_hover = false;
+                        (true, true, true)
+                    } else {
+                        (true, false, true)
+                    }
+                })
+                .unwrap_or((false, false, false));
+                if was_pressed {
+                    let _ = ReleaseCapture();
+                }
+                let bar = toolbar();
+                if !bar.is_invalid() {
+                    if expand {
+                        with(|s| start_animation(bar, s));
+                        sync_ui(bar, SyncDirty::BAR_AND_TIP);
+                    } else if redraw {
+                        sync_ui(bar, SyncDirty::MOVE_ONLY);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED => {
+                let redraw = with(|s| {
+                    if s.tab_pressed || s.tab_dragging || s.tab_hover {
+                        s.tab_pressed = false;
+                        s.tab_dragging = false;
+                        s.tab_hover = false;
+                        s.collapsed_drawn = false;
+                        return true;
+                    }
+                    false
+                })
+                .unwrap_or(false);
+                if redraw {
+                    let bar = toolbar();
+                    if !bar.is_invalid() {
+                        sync_ui(bar, SyncDirty::MOVE_ONLY);
+                    }
+                }
+                LRESULT(0)
+            }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
@@ -4910,10 +5175,36 @@ mod tests {
             bar_screen: RECT::default(),
             panel_screen: None,
             tip_text: String::new(),
+            tab_x_ratio: 0.5,
+            tab_hover: false,
+            tab_pressed: false,
+            tab_dragging: false,
+            tab_drag_start_x: 0,
+            tab_drag_start_ratio: 0.5,
             collapsed_drawn: false,
             collapsed_geom: (0, 0, 0, 0),
             last_stats_bar: None,
         }
+    }
+
+    #[test]
+    fn anchored_left_centers_and_clamps_to_edges() {
+        assert_eq!(anchored_left(0, 1920, 400, 0.5, 12), 760);
+        assert_eq!(anchored_left(100, 1920, 400, 0.0, 12), 112);
+        assert_eq!(anchored_left(100, 1920, 400, 1.0, 12), 100 + 1920 - 12 - 400);
+        assert_eq!(anchored_left(0, 1920, 400, 0.25, 12), 280);
+    }
+
+    #[test]
+    fn dragged_tab_ratio_moves_linearly_and_clamps_within_margins() {
+        let r = dragged_tab_ratio(0.5, 192, 1920, 68, 16);
+        assert!((r - 0.6).abs() < 1e-4, "expected ~0.6, got {r}");
+        let left_clamped = dragged_tab_ratio(0.5, -5000, 1920, 68, 16);
+        let expected_min = (16.0 + 34.0) / 1920.0;
+        assert!((left_clamped - expected_min).abs() < 1e-4);
+        let right_clamped = dragged_tab_ratio(0.5, 5000, 1920, 68, 16);
+        let expected_max = (1920.0 - 16.0 - 34.0) / 1920.0;
+        assert!((right_clamped - expected_max).abs() < 1e-4);
     }
 
     fn test_look() -> Look {
