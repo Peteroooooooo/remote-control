@@ -36,15 +36,10 @@ struct DeviceCardHeader: View {
     var body: some View {
         HStack(spacing: Theme.Spacing.m) {
             tileTextLayout {
-                DeviceIconTile(tone: status.tone)
+                DeviceIconTile(tone: status.tone, symbolName: status.device.symbolName)
                 nameAndStatus
             }
             Spacer(minLength: Theme.Spacing.s)
-            if status.showsChevron {
-                Image(systemName: "chevron.right")
-                    .font(.footnote.bold())
-                    .foregroundStyle(.tertiary)
-            }
         }
         .frame(minHeight: Theme.Size.hit)
         .contentShape(Rectangle())

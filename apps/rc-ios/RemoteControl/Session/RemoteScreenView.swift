@@ -2,11 +2,17 @@ import Combine
 import SwiftUI
 import UIKit
 
+/// Only the numeric label observes pinch updates, not the session overlay and video view.
+@MainActor
+final class ZoomBadgeState: ObservableObject {
+    @Published var scale: CGFloat = 1
+}
+
 /// Lets SwiftUI controls reach the UIKit screen view (zoom reset, wheels, keyboard focus).
 @MainActor
 final class ScreenController: ObservableObject {
     @Published var zoomed = false
-    @Published var zoomScale: CGFloat = 1
+    let zoomBadge = ZoomBadgeState()
     weak var view: RemoteScreenView?
 
     func resetZoom() { view?.resetZoom() }
@@ -43,6 +49,7 @@ final class RemoteScreenView: UIView {
     var touchMode: TouchMode = .trackpad {
         didSet {
             guard touchMode != oldValue else { return }
+            stopScrollMomentum()
             cancelGesture()
             trackpad.cancelPendingTap()
             relayout()
@@ -104,10 +111,17 @@ final class RemoteScreenView: UIView {
     private var active: [UITouch] = []
     private var route = Route.none
     private var lastMouseSentMs: Double = 0
+    private var lastSentMouseNorm: CGPoint?
     private var lastPanMouseMs: Double = 0
     private var longPressTimer: Timer?
     private var pendingTapTimer: Timer?
     private var edgeTimer: Timer?
+    private var scrollMomentum = ScrollMomentumEngine()
+    private var scrollMomentumTimer: Timer?
+    private var lastMomentumTickMs: Double = 0
+    private var directCursorFadeTimer: Timer?
+    private var showTransientDirectCursor = false
+    private var isDirectDragStreaming = false
     private var dragPos = CGPoint.zero
     /// A mouse button went down during the current gesture.
     private var pressedInGesture = false
@@ -248,6 +262,8 @@ final class RemoteScreenView: UIView {
         longPressTimer?.invalidate()
         pendingTapTimer?.invalidate()
         edgeTimer?.invalidate()
+        scrollMomentumTimer?.invalidate()
+        directCursorFadeTimer?.invalidate()
         pointerEdgeTimer?.invalidate()
         keyRepeatTimer?.invalidate()
     }
@@ -300,8 +316,8 @@ final class RemoteScreenView: UIView {
         let z = zoom > 1.02
         if controller?.zoomed != z { controller?.zoomed = z }
         let badgeScale = (zoom * 10).rounded() / 10
-        if let ctrl = controller, ctrl.zoomScale != badgeScale {
-            ctrl.zoomScale = badgeScale
+        if let badge = controller?.zoomBadge, badge.scale != badgeScale {
+            badge.scale = badgeScale
         }
     }
 
@@ -385,6 +401,7 @@ final class RemoteScreenView: UIView {
 
     func prepareWheel() {
         guard canSendInput else { return }
+        stopScrollMomentum()
         trackpad.flushPendingTap()
         if touchMode == .direct { bridge.mouseMove(lastTapNorm.x, lastTapNorm.y) }
     }
@@ -402,12 +419,17 @@ final class RemoteScreenView: UIView {
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
         // Local input draws immediately, without waiting for a round trip to the host.
-        // Direct mode keeps the system pointer and may also show the actual host cursor.
-        let useLocalCursor = touchMode == .trackpad && (route == .trackpad || pointerHovering || pointerTouch != nil)
+        // Direct mode keeps the system pointer and may also show the actual host cursor or a
+        // transient local cursor while dragging / holding / over an interactive handle.
+        let useLocalTrackpadCursor = touchMode == .trackpad && (route == .trackpad || pointerHovering || pointerTouch != nil)
+        let useTransientDirectCursor = touchMode == .direct && cursorVisible && (
+            (route == .direct && (direct.leftButtonDown || direct.mode == .hold)) ||
+            (showTransientDirectCursor && cursorMetaKind != 0)
+        )
         let position: CGPoint?
-        if let hostCursorPosition, !useLocalCursor {
+        if let hostCursorPosition, !useLocalTrackpadCursor, !useTransientDirectCursor {
             position = hostCursorPosition
-        } else if touchMode == .trackpad && (cursorVisible || hostCursorPosition != nil) {
+        } else if (touchMode == .trackpad && (cursorVisible || hostCursorPosition != nil)) || useTransientDirectCursor {
             position = cursorNorm
         } else {
             position = nil
@@ -512,9 +534,14 @@ final class RemoteScreenView: UIView {
 
     private func mouseMoveThrottled(_ n: CGPoint, force: Bool = false) {
         let now = Self.nowMs()
+        if !force, let last = lastSentMouseNorm,
+           abs(last.x - n.x) < 0.00001, abs(last.y - n.y) < 0.00001 {
+            return
+        }
         if force || now - lastMouseSentMs >= 7 {
             bridge.mouseMove(n.x, n.y)
             lastMouseSentMs = now
+            lastSentMouseNorm = n
         }
     }
 
@@ -605,11 +632,36 @@ final class RemoteScreenView: UIView {
         return true
     }
 
-    private func mouseTo(_ p: CGPoint) {
+    private func isInEdgeAutoPanZone(_ pos: CGPoint, margin: CGFloat = 48) -> Bool {
+        guard zoom > 1.02, container.width > 0, container.height > 0 else { return false }
+        return pos.x < margin || pos.y < margin ||
+            pos.x > container.width - margin || pos.y > container.height - margin
+    }
+
+    private func mouseTo(_ p: CGPoint, force: Bool = true) {
         guard let n = toStream(p) else { return }
-        // Apply a direct gesture's new typing focus after the gesture ends.
+        // Apply a direct gesture's new typing focus after the gesture ends, and keep cursorNorm
+        // in sync so switching from Direct to Trackpad starts where the finger last touched.
         pendingDirectFocus = n
-        bridge.mouseMove(n.x, n.y)
+        cursorNorm = n
+        mouseMoveThrottled(n, force: force)
+        armTransientDirectCursor()
+    }
+
+    private func armTransientDirectCursor() {
+        guard touchMode == .direct else { return }
+        showTransientDirectCursor = true
+        directCursorFadeTimer?.invalidate()
+        directCursorFadeTimer = Timer.scheduledTimer(
+            timeInterval: 0.6, target: self, selector: #selector(transientDirectCursorExpired), userInfo: nil, repeats: false
+        )
+        updateCursor()
+    }
+
+    @objc private func transientDirectCursorExpired() {
+        directCursorFadeTimer = nil
+        showTransientDirectCursor = false
+        updateCursor()
     }
 
     // MARK: - Pan wheel (bottom left, while zoomed)
@@ -618,6 +670,7 @@ final class RemoteScreenView: UIView {
     /// it moves across the desktop by the same amount (Android's VirtualPanJoystick).
     func panByWheel(nx: CGFloat, ny: CGFloat, dt: CGFloat) {
         guard canSendInput, zoom > 1.02, container.width > 0, container.height > 0 else { return }
+        stopScrollMomentum()
         userAdjustedViewport = true
         let maxSpeed = max(container.width, container.height) * 0.92
         let dx = -nx * maxSpeed * dt
@@ -652,6 +705,7 @@ final class RemoteScreenView: UIView {
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard canSendInput else { return }
+        stopScrollMomentum()
         onScreenInteraction()
         // From now on window updates leave the view where the person puts it.
         userAdjustedViewport = true
@@ -773,6 +827,7 @@ final class RemoteScreenView: UIView {
         longPressTimer?.invalidate()
         longPressTimer = nil
         stopEdgeTimer()
+        isDirectDragStreaming = false
         route = .none
         updateCursor()
         if let focus = pendingDirectFocus {
@@ -789,6 +844,7 @@ final class RemoteScreenView: UIView {
     }
 
     func flushPendingTap() {
+        stopScrollMomentum()
         guard canSendInput else {
             trackpad.cancelPendingTap()
             return
@@ -799,6 +855,10 @@ final class RemoteScreenView: UIView {
     /// The picture changes or the view goes away: every gesture, pen stroke, pointer button and
     /// hardware key in progress ends.
     func cancelInput() {
+        stopScrollMomentum()
+        directCursorFadeTimer?.invalidate()
+        directCursorFadeTimer = nil
+        showTransientDirectCursor = false
         cancelGesture()
         trackpad.cancelPendingTap()
         finishPenStroke(at: lastPenNorm, tilt: (0, 0), cancelled: true)
@@ -847,9 +907,16 @@ final class RemoteScreenView: UIView {
         trackpad.onPendingTapTimeout(token: token)
     }
 
-    private func startEdgeTimer() {
-        edgeTimer?.invalidate()
-        edgeTimer = Timer.scheduledTimer(timeInterval: 0.016, target: self, selector: #selector(edgeTick), userInfo: nil, repeats: true)
+    private func syncEdgeTimer() {
+        if isInEdgeAutoPanZone(dragPos) {
+            if edgeTimer == nil {
+                edgeTimer = Timer.scheduledTimer(
+                    timeInterval: 0.016, target: self, selector: #selector(edgeTick), userInfo: nil, repeats: true
+                )
+            }
+        } else {
+            stopEdgeTimer()
+        }
     }
 
     private func stopEdgeTimer() {
@@ -862,7 +929,44 @@ final class RemoteScreenView: UIView {
             stopEdgeTimer()
             return
         }
-        if edgeAutoPan(dragPos) { mouseTo(dragPos) }
+        if edgeAutoPan(dragPos) {
+            mouseTo(dragPos, force: false)
+        } else {
+            stopEdgeTimer()
+        }
+    }
+
+    private func startScrollMomentum(vx: CGFloat, vy: CGFloat) {
+        stopScrollMomentum()
+        guard canSendInput else { return }
+        scrollMomentum.start(vx: vx, vy: vy)
+        guard scrollMomentum.isActive else { return }
+        lastMomentumTickMs = Self.nowMs()
+        scrollMomentumTimer = Timer.scheduledTimer(
+            timeInterval: 0.016, target: self, selector: #selector(scrollMomentumTick), userInfo: nil, repeats: true
+        )
+    }
+
+    private func stopScrollMomentum() {
+        scrollMomentumTimer?.invalidate()
+        scrollMomentumTimer = nil
+        scrollMomentum.stop()
+    }
+
+    @objc private func scrollMomentumTick() {
+        guard canSendInput else {
+            stopScrollMomentum()
+            return
+        }
+        let now = Self.nowMs()
+        let dt = CGFloat(max(now - lastMomentumTickMs, 1))
+        lastMomentumTickMs = now
+        let keepGoing = scrollMomentum.step(dtMs: dt) { [weak self] delta, horizontal in
+            self?.bridge.wheel(delta, horizontal: horizontal)
+        }
+        if !keepGoing {
+            stopScrollMomentum()
+        }
     }
 
     // MARK: - Apple Pencil (pen input with pressure, tilt, and double-tap eraser toggle)
@@ -1061,6 +1165,7 @@ final class RemoteScreenView: UIView {
         guard canSendInput else { return }
         switch g.state {
         case .began:
+            stopScrollMomentum()
             onScreenInteraction()
             trackpad.flushPendingTap()
             if pendingWin != nil { pendingWinUsed = true }
@@ -1160,7 +1265,9 @@ final class RemoteScreenView: UIView {
             }
         }
         if !scans.isEmpty {
-            // A trackpad tap held back for a double tap reaches the computer first.
+            // Stop any coasting scroll before a modifier (like Ctrl) goes down, and let any
+            // trackpad tap held back for a double tap reach the computer first.
+            stopScrollMomentum()
             trackpad.flushPendingTap()
             // UIKit delivers an unordered set. Arm Cmd before processing other modifiers,
             // then send ordinary keys so a same-batch Cmd+E becomes Win down followed by E.
@@ -1325,6 +1432,9 @@ extension RemoteScreenView: TrackpadCallbacks {
     }
 
     func sendMouseButton(button: Int, down: Bool) {
+        if route == .direct {
+            mouseMoveThrottled(cursorNorm, force: true)
+        }
         bridge.mouseButton(button, down: down)
         if down && route != .none { pressedInGesture = true }
     }
@@ -1374,25 +1484,44 @@ extension RemoteScreenView: TrackpadCallbacks {
     func onReleaseModifiers() { releaseModifiersHandler() }
 
     func onToggleKeyboard() { toggleKeyboardHandler() }
+
+    func onScrollFling(vx: CGFloat, vy: CGFloat) {
+        startScrollMomentum(vx: vx, vy: vy)
+    }
 }
 
 extension RemoteScreenView: DirectCallbacks {
-    func onMouseTo(pos: CGPoint) { mouseTo(pos) }
-
-    func onDragStarted(pos: CGPoint) {
-        dragPos = pos
-        startEdgeTimer()
+    func onMouseTo(pos: CGPoint) {
+        // Intermediate drag moves are throttled; down/up/click and initial drag step are forced.
+        let isIntermediateDrag = route == .direct && isDirectDragStreaming && direct.leftButtonDown
+        mouseTo(pos, force: !isIntermediateDrag)
     }
 
-    func onDragMoved(pos: CGPoint) { dragPos = pos }
+    func onDragStarted(pos: CGPoint) {
+        isDirectDragStreaming = true
+        dragPos = pos
+        syncEdgeTimer()
+        updateCursor()
+    }
+
+    func onDragMoved(pos: CGPoint) {
+        dragPos = pos
+        syncEdgeTimer()
+        updateCursor()
+    }
 
     func onDragEnded() {
+        isDirectDragStreaming = false
         stopEdgeTimer()
+        updateCursor()
         // A drag interrupted by a second finger ends without the usual release.
         releaseModifiersHandler()
     }
 
-    func onHoldBuzz() { mediumHaptic.impactOccurred() }
+    func onHoldBuzz() {
+        mediumHaptic.impactOccurred()
+        updateCursor()
+    }
 
     func onRipple(pos: CGPoint, isRight: Bool) { ripple(at: pos, right: isRight) }
 }

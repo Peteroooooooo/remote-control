@@ -53,6 +53,44 @@ struct SessionMonitorSection: View {
                 Text(error).font(.footnote).foregroundStyle(.red)
             }
         }
+        Section {
+            Button(action: model.togglePrivacyScreen) {
+                HStack {
+                    Label(
+                        model.privacyScreen
+                            ? model.tr("关闭隐私屏（恢复电脑物理屏幕）", "Turn Off Privacy Screen")
+                            : model.tr("开启隐私屏（隐藏电脑物理屏幕）", "Turn On Privacy Screen"),
+                        systemImage: model.privacyScreen ? "eye.slash.fill" : "eye.slash"
+                    )
+                    Spacer()
+                    if model.pendingPrivacy != nil {
+                        ProgressView()
+                    } else if model.privacyScreen {
+                        Text(model.tr("已开启", "On"))
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
+            }
+            .disabled(model.pendingPrivacy != nil || (!model.canTogglePrivacy && model.vdriverStatus == .installed))
+
+            Toggle(
+                isOn: Binding(
+                    get: { model.vdisplayPreferences.autoPrivacy },
+                    set: { model.setAutoPrivacy($0) }
+                )
+            ) {
+                Label(model.tr("连接时自动开启隐私屏", "Auto-Enable Privacy Screen on Connect"), systemImage: "lock.display")
+            }
+        } header: {
+            Text(model.tr("隐私屏", "Privacy Screen"))
+        } footer: {
+            Text(
+                !model.privacyScreen && model.vdriverStatus != .installed
+                    ? model.tr("启用隐私屏需要先在电脑上安装虚拟显示驱动（点击上方按钮可打开驱动安装页）。", "Requires the virtual display driver on the host computer.")
+                    : model.tr("开启后将关闭电脑的物理显示器画面，仅在本设备显示，断开连接后自动恢复。", "Blanks the host's physical monitors while connected and restores them on disconnect.")
+            )
+        }
         .confirmationDialog("关闭虚拟屏", isPresented: Binding(get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }), titleVisibility: .visible, presenting: pendingRemoval) { monitor in
             Button("关闭 \(monitor.title)", role: .destructive) {
                 if let current = model.monitors.first(where: { $0.displayID == monitor.displayID && $0.kind == monitor.kind }) {

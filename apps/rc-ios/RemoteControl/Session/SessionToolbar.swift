@@ -46,14 +46,13 @@ struct SessionToolbar: View {
         }
         .opacity(dimmed && !keyBarOpen ? 0.36 : 1)
         .scaleEffect(dimmed && !keyBarOpen && !reduceMotion ? 0.94 : 1)
-        .animation(Theme.Motion.quick, value: screen.zoomed)
         .animation(Theme.Motion.fade, value: dimmed)
     }
 
     // MARK: - Layouts
 
     /// iOS 26 and later: one glass shape per control, tinted keyboard button while the key
-    /// bar is open. The zoom reset button morphs in and out of its neighbours.
+    /// bar is open. Keep the reset slot in place so pinching never shifts the hit targets.
     private var glassLayout: some View {
         HStack(spacing: Theme.Spacing.s) {
             backButton
@@ -66,12 +65,7 @@ struct SessionToolbar: View {
                 .floatingGlass(in: Capsule(), interactive: true)
                 .glassID("touchMode", in: glassNamespace)
 
-            if screen.zoomed {
-                resetZoomButton
-                    .overlay { borderIfNeeded(Capsule()) }
-                    .floatingGlass(in: Capsule(), interactive: true)
-                    .glassID("resetZoom", in: glassNamespace)
-            }
+            zoomResetSlot
 
             keyboardButton
                 .overlay { borderIfNeeded(Circle()) }
@@ -92,10 +86,8 @@ struct SessionToolbar: View {
             backButton
             divider
             touchModeButton
-            if screen.zoomed {
-                divider
-                resetZoomButton
-            }
+            divider
+            zoomResetSlot
             divider
             keyboardButton
                 .background(keyboardFallbackFill, in: Circle())
@@ -107,6 +99,20 @@ struct SessionToolbar: View {
         .floatingGlass(in: Capsule())
     }
 
+    @ViewBuilder
+    private var zoomResetSlot: some View {
+        if screen.zoomed {
+            resetZoomButton
+                .overlay { borderIfNeeded(Capsule()) }
+                .floatingGlass(in: Capsule(), interactive: true)
+                .glassID("resetZoom", in: glassNamespace)
+        } else {
+            Color.clear
+                .frame(width: 58, height: Theme.Size.hit)
+                .accessibilityHidden(true)
+        }
+    }
+
     // MARK: - Controls
 
     private var backButton: some View {
@@ -114,10 +120,10 @@ struct SessionToolbar: View {
             onTouch()
             model.returnToHub()
         } label: {
-            iconLabel("返回桌面预览", systemImage: "chevron.left")
+            iconLabel(model.canCancelDisplaySwitch ? "取消切换显示器" : "返回桌面预览", systemImage: "chevron.left")
         }
         .buttonStyle(.plain)
-        .accessibilityHint("保持连接，回到桌面预览和窗口列表")
+        .accessibilityHint(model.canCancelDisplaySwitch ? "取消连接并返回电脑列表" : "保持连接，回到桌面预览和窗口列表")
     }
 
     private var touchModeButton: some View {
@@ -141,19 +147,8 @@ struct SessionToolbar: View {
     }
 
     private var resetZoomButton: some View {
-        Button(action: resetZoom) {
-            Text(String(format: "%.1f×", Double(screen.zoomScale)))
-                .font(.subheadline.weight(.semibold))
-                .monospacedDigit()
-                .foregroundStyle(Color.accentColor)
-                .padding(.horizontal, Theme.Spacing.m)
-                .frame(minWidth: Theme.Size.hit, minHeight: Theme.Size.hit)
-                .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("恢复原大小")
-        .accessibilityValue(String(format: "%.1f 倍", Double(screen.zoomScale)))
-        .accessibilityHint("把放大的画面还原为 1 倍")
+        ZoomResetControl(badge: screen.zoomBadge, action: resetZoom)
+            .disabled(!screen.zoomed)
     }
 
     private var keyboardButton: some View {
@@ -184,14 +179,22 @@ struct SessionToolbar: View {
     private var optionsForm: some View {
         Form {
             Section {
-                Text(headerTitle)
+                HStack {
+                    Text(headerTitle)
+                    if model.privacyScreen {
+                        Spacer()
+                        Label(model.tr("隐私屏", "Privacy"), systemImage: "eye.slash.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
                 if let w = model.activeWindow {
                     let sub = RunningWindowItem.cleanSubtitle(title: w.title, appName: w.appName)
                     if !sub.isEmpty { Text(sub) }
                 }
                 SessionOptionsReadout(streamSize: model.streamSize, telemetry: model.telemetry)
             }
-            if model.phase == .connected {
+            if model.phase == .connected || model.hasNoDisplay {
                 SessionMonitorSection(model: model, onSelect: hideOptions, onCreate: createDisplay)
             }
             Section("画质") {
@@ -372,6 +375,28 @@ struct SessionToolbar: View {
     private func resetZoom() {
         onTouch()
         screen.resetZoom()
+    }
+}
+
+private struct ZoomResetControl: View {
+    @ObservedObject var badge: ZoomBadgeState
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(String(format: "%.1f×", Double(badge.scale)))
+                .font(.subheadline.weight(.semibold))
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.65)
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 58, height: Theme.Size.hit)
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("恢复原大小")
+        .accessibilityValue(String(format: "%.1f 倍", Double(badge.scale)))
+        .accessibilityHint("把放大的画面还原为 1 倍")
     }
 }
 
