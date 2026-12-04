@@ -29,6 +29,10 @@ remote-control.exe set fleet on
 remote-control.exe set fleet off
 ```
 
+开启后，设置页将显示「远程运维与批量部署」分组（以及设备卡片右键菜单中的「远程配置」）：
+
+![远程运维与批量部署设置界面](images/fleet-deploy-settings.png)
+
 ### 2. 批量部署与初始化
 
 ```powershell
