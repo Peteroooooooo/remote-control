@@ -1948,7 +1948,12 @@ fn fix_allow_firewall() -> Result<String> {
     Ok(tr("已添加 Windows 防火墙放行规则", "Added Windows Firewall allow rule").into())
 }
 
-fn remove_blocking_firewall_rules(my_exe_norm: &str) -> Result<()> {
+pub(crate) fn remove_blocking_firewall_rules_for(exe: &std::path::Path) -> Result<usize> {
+    let my_exe = normalize_exe_path(&exe.to_string_lossy());
+    remove_blocking_firewall_rules(&my_exe)
+}
+
+fn remove_blocking_firewall_rules(my_exe_norm: &str) -> Result<usize> {
     use windows::{
         Win32::{
             NetworkManagement::WindowsFirewall::{
@@ -1964,6 +1969,7 @@ fn remove_blocking_firewall_rules(my_exe_norm: &str) -> Result<()> {
         core::Interface,
     };
     let _com = ComGuard::init();
+    let mut removed = 0usize;
     unsafe {
         let policy: INetFwPolicy2 = CoCreateInstance(&NetFwPolicy2, None, CLSCTX_ALL)?;
         let rules = policy.Rules()?;
@@ -1996,10 +2002,12 @@ fn remove_blocking_firewall_rules(my_exe_norm: &str) -> Result<()> {
             }
         }
         for name in to_remove {
-            let _ = rules.Remove(&name);
+            if rules.Remove(&name).is_ok() {
+                removed += 1;
+            }
         }
     }
-    Ok(())
+    Ok(removed)
 }
 
 fn fix_enable_ipv6(adapter: Option<&str>, fix_registry: bool) -> Result<String> {

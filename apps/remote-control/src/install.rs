@@ -320,6 +320,14 @@ fn remove_firewall_rule() {
 /// Without a rule the firewall drops direct connections to the service: it
 /// never shows the "allow access" prompt for a program without a desktop.
 fn add_firewall_rule(exe: &Path) -> Result<()> {
+    // An explicit Windows Firewall Block rule (e.g. from dismissing the initial
+    // non-admin prompt) overrides Allow rules, so clear stale Block rules for
+    // this exact executable first.
+    if let Ok(removed) = crate::doctor::remove_blocking_firewall_rules_for(exe)
+        && removed > 0
+    {
+        println!("  firewall: removed {removed} blocking rule(s) for {}", exe.display());
+    }
     remove_firewall_rule();
     run(
         "netsh",

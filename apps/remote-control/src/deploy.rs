@@ -434,6 +434,8 @@ pub struct AdjacentDeployOutcome {
     /// launched without administrator privileges so it should trigger a UAC
     /// `install-service` flow once the lobby backend is ready.
     pub need_elevated_service: bool,
+    /// Whether `deploy.toml` requested opening the lobby window (`open_lobby`).
+    pub open_lobby: bool,
 }
 
 /// Checks for an adjacent `deploy.toml` next to `remote-control.exe` on startup.
@@ -491,11 +493,15 @@ pub fn maybe_apply_adjacent_deploy_toml() -> Option<AdjacentDeployOutcome> {
                 }
             }
             log!(
-                "Applied deploy.toml ({} controller(s), {} relay(s), need_elevated_service={need_elevated_service})",
+                "Applied deploy.toml ({} controller(s), {} relay(s), need_elevated_service={need_elevated_service}, open_lobby={})",
                 summary.allowed_ids.len(),
-                summary.relay_count
+                summary.relay_count,
+                cfg.open_lobby
             );
-            Some(AdjacentDeployOutcome { need_elevated_service })
+            Some(AdjacentDeployOutcome {
+                need_elevated_service,
+                open_lobby: cfg.open_lobby,
+            })
         }
         Err(e) => {
             log!("deploy.toml apply failed: {e:#}");

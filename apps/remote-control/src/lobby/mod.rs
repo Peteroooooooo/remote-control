@@ -180,9 +180,10 @@ pub fn run(a: LobbyArgs) -> Result<()> {
     } else {
         None
     };
+    let hidden = a.hidden || deploy_outcome.as_ref().is_some_and(|o| !o.open_lobby);
     crate::goaway::install(false);
     let view_args = a.view_args.map(|s| s.split_whitespace().map(String::from).collect()).unwrap_or_default();
-    let b = backend::Backend::start(key, view_args, !a.no_lan, !a.hidden, a.own_node)?;
+    let b = backend::Backend::start(key, view_args, !a.no_lan, !hidden, a.own_node)?;
     if deploy_outcome.is_some_and(|o| o.need_elevated_service) {
         b.service(true);
     }
@@ -205,7 +206,7 @@ pub fn run(a: LobbyArgs) -> Result<()> {
             std::process::exit(0);
         });
     }
-    let r = ui::run(b.clone(), a.hidden);
+    let r = ui::run(b.clone(), hidden);
     b.flush_undoables();
     b.goodbye(net::CLOSE_STOPPED);
     r
