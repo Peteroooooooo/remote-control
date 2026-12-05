@@ -204,6 +204,7 @@ struct SessionToolbar: View {
             }
             if model.phase == .connected {
                 SessionAudioSection(model: model)
+                SessionClipboardSection(model: model)
             }
             Section {
                 if showRouteOption {

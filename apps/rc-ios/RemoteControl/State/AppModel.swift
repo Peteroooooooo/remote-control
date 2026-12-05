@@ -86,6 +86,11 @@ final class AppModel: ObservableObject {
     /// Controller-wide audio opt-in, separate from the per-computer stream volume and mute.
     @Published private(set) var audioEnabled = false
     @Published private(set) var audio = SessionAudioState()
+    /// Bidirectional clipboard sync with the connected Windows PC.
+    @Published private(set) var clipboardSyncEnabled = true
+    /// Automatically push newly copied iOS clipboard content when returning to foreground.
+    @Published private(set) var clipboardAutoPush = true
+    @Published private(set) var lastClipboardStatus: ClipboardSyncStatus?
     @Published var showStatsHud = false
     @Published var appLanguage: AppLanguage = .system
     @Published var quality = QualityPrefs()
@@ -104,6 +109,8 @@ final class AppModel: ObservableObject {
     private var playingAudio = false
     private let volumeCommands = AudioVolumeCommands()
     private var localAudioVolume = LocalAudioVolume()
+    private let clipboardBridge = ClipboardBridge()
+    private var clipboardSync = ClipboardSyncEngine()
     @Published private var monitorSwitch = MonitorSwitchGate()
     private var monitorSwitchTimeout: DispatchWorkItem?
     private var previewNeedsFreshCapture = false
@@ -160,6 +167,13 @@ final class AppModel: ObservableObject {
         customName = defaults.string(forKey: "device_name") ?? ""
         relayOnly = defaults.bool(forKey: "relay_only")
         audioEnabled = defaults.bool(forKey: "audio_enabled")
+        clipboardSyncEnabled = (defaults.object(forKey: "clipboard_sync_enabled") as? Bool) ?? true
+        clipboardAutoPush = (defaults.object(forKey: "clipboard_auto_push") as? Bool) ?? true
+        clipboardSync = ClipboardSyncEngine(
+            enabled: clipboardSyncEnabled,
+            autoPushOnForeground: clipboardAutoPush
+        )
+        clipboardSync.syncBaseline(changeCount: clipboardBridge.changeCount)
         showStatsHud = defaults.bool(forKey: "show_stats_hud")
         appLanguage = AppLanguage.from(defaults.string(forKey: AppLanguage.defaultsKey))
         if let raw = defaults.string(forKey: "touch_mode") {
@@ -199,6 +213,7 @@ final class AppModel: ObservableObject {
         }
         bridge.video.onDecodeError = { [weak self] message in self?.showToast(message) }
         networkMonitor.onChange = { [weak self] in self?.networkChanged() }
+        clipboardBridge.onPasteboardChanged = { [weak self] in self?.autoPushLocalClipboardIfNeeded() }
     }
 
     var deviceName: String { customName.isEmpty ? modelName : customName }
@@ -389,6 +404,10 @@ final class AppModel: ObservableObject {
         }
         syncAudioPlayback()
         if playingAudio { audioPlayer.retryPlaybackIfNeeded() }
+        if inSession && sessionIsAlive {
+            flushPendingRemoteClipboard()
+            autoPushLocalClipboardIfNeeded()
+        }
     }
 
     /// Dialing, waiting for consent, live or paused: the engine still has the session.
@@ -858,6 +877,111 @@ final class AppModel: ObservableObject {
         io.async { self.bridge.setAudioEnabled(on) }
     }
 
+    func setClipboardSyncEnabled(_ on: Bool) {
+        guard on != clipboardSyncEnabled else { return }
+        clipboardSyncEnabled = on
+        clipboardSync.enabled = on
+        defaults.set(on, forKey: "clipboard_sync_enabled")
+        if on {
+            clipboardSync.syncBaseline(changeCount: clipboardBridge.changeCount)
+            flushPendingRemoteClipboard()
+        } else {
+            clipboardSync.resetSession(currentChangeCount: clipboardBridge.changeCount)
+        }
+    }
+
+    func setClipboardAutoPush(_ on: Bool) {
+        guard on != clipboardAutoPush else { return }
+        clipboardAutoPush = on
+        clipboardSync.autoPushOnForeground = on
+        defaults.set(on, forKey: "clipboard_auto_push")
+        if on {
+            clipboardSync.syncBaseline(changeCount: clipboardBridge.changeCount)
+        }
+    }
+
+    func onRemoteClipboard(format: UInt8, data: Data) {
+        guard phase == .connected || phase == .paused else { return }
+        let isForeground = backgroundSince == nil && UIApplication.shared.applicationState == .active
+        switch clipboardSync.receiveRemote(format: format, data: data, isForeground: isForeground) {
+        case .ignore, .deferUntilForeground:
+            return
+        case .applyNow(let payload):
+            applyRemoteClipboardPayload(payload)
+        }
+    }
+
+    /// Manually reads and sends the local pasteboard to the connected PC.
+    func pushLocalClipboardNow() {
+        guard phase == .connected else { return }
+        let count = clipboardBridge.changeCount
+        guard let payload = clipboardBridge.readPayload() else {
+            showToast(tr("本机剪贴板没有可发送的文字或图片", "No text or image in clipboard to send"))
+            return
+        }
+        sendClipboardPayload(payload, changeCount: count, manual: true)
+    }
+
+    /// Sends a payload supplied by iOS 16+ `PasteButton` without triggering a system paste prompt.
+    func sendClipboardFromPasteButton(_ payload: ClipboardPayload) {
+        guard phase == .connected else { return }
+        sendClipboardPayload(payload, changeCount: clipboardBridge.changeCount, manual: true)
+    }
+
+    private func flushPendingRemoteClipboard() {
+        guard backgroundSince == nil,
+              UIApplication.shared.applicationState == .active,
+              let payload = clipboardSync.takePendingRemoteForForeground() else { return }
+        applyRemoteClipboardPayload(payload)
+    }
+
+    private func applyRemoteClipboardPayload(_ payload: ClipboardPayload) {
+        let newCount = clipboardBridge.writePayload(payload)
+        clipboardSync.recordRemoteApplied(payload, newChangeCount: newCount)
+        lastClipboardStatus = ClipboardSyncStatus(
+            direction: .fromHost,
+            summary: payload.summary(isEnglish: isEnglish),
+            timestamp: Date()
+        )
+        showToast(payload.toastText(direction: .fromHost, isEnglish: isEnglish))
+    }
+
+    private func autoPushLocalClipboardIfNeeded() {
+        let isForeground = backgroundSince == nil && UIApplication.shared.applicationState == .active
+        let count = clipboardBridge.changeCount
+        guard clipboardSync.shouldAutoReadLocal(
+            changeCount: count,
+            hasStrings: clipboardBridge.hasStrings,
+            hasImages: clipboardBridge.hasImages,
+            isConnected: phase == .connected,
+            isForeground: isForeground
+        ) else { return }
+        guard let payload = clipboardBridge.readPayload() else {
+            clipboardSync.syncBaseline(changeCount: count)
+            return
+        }
+        sendClipboardPayload(payload, changeCount: count, manual: false)
+    }
+
+    private func sendClipboardPayload(_ payload: ClipboardPayload, changeCount: Int, manual: Bool) {
+        guard let validated = clipboardSync.prepareOutgoing(payload, changeCount: changeCount, manual: manual) else {
+            return
+        }
+        let format = validated.format.rawValue
+        let wireData = validated.wireData
+        io.async {
+            self.bridge.sendClipboard(format: format, data: wireData)
+        }
+        lastClipboardStatus = ClipboardSyncStatus(
+            direction: .toHost,
+            summary: validated.summary(isEnglish: isEnglish),
+            timestamp: Date()
+        )
+        if manual {
+            showToast(validated.toastText(direction: .toHost, isEnglish: isEnglish))
+        }
+    }
+
     func toggleStreamAudio() {
         guard phase == .connected, audioEnabled else { return }
         setAudioVolume(audio.isAudible ? 0 : audio.lastNonzeroVol, commit: true)
@@ -1262,9 +1386,15 @@ final class AppModel: ObservableObject {
             activeWindow = nil
             hasFirstFrame = false
             resetVirtualDisplayControls()
+            clipboardSync.resetSession(currentChangeCount: clipboardBridge.changeCount)
+            lastClipboardStatus = nil
             telemetry.stats = LiveStats()
             UIApplication.shared.isIdleTimerDisabled = false
         } else if p == .connected {
+            if previous != .connected {
+                clipboardSync.syncBaseline(changeCount: clipboardBridge.changeCount)
+                flushPendingRemoteClipboard()
+            }
             syncHostQuality()
             maybeOpenNoDisplayPrompt()
         }

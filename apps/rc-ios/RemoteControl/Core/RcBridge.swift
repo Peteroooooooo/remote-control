@@ -131,6 +131,11 @@ final class RcBridge {
             bridge.audioLock.unlock()
             handler?(token, rate, channels, UnsafeBufferPointer(start: pcm, count: frames * Int(channels)))
         }
+        cb.on_clipboard = { ctx, token, format, data, len in
+            guard let data, len > 0 else { return }
+            let payload = Data(bytes: data, count: len)
+            RcBridge.sessionMain(ctx, token: token) { $0.onRemoteClipboard(format: format, data: payload) }
+        }
         let err = RcBridge.take(rc_init(filesDir, deviceName, cb))
         return err.isEmpty ? nil : err
     }
@@ -245,6 +250,15 @@ final class RcBridge {
     func key(_ scan: Int, down: Bool) { rc_send_key(Int32(scan), down) }
     func text(_ s: String) { if !s.isEmpty { rc_send_text(s) } }
     func releaseAll() { rc_release_all() }
+
+    /// Sends a local clipboard payload (`format`: 1 = UTF-8 text, 2 = PNG image).
+    func sendClipboard(format: UInt8, data: Data) {
+        guard !data.isEmpty else { return }
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            rc_send_clipboard(format, base, raw.count)
+        }
+    }
 
     func remember(_ id: String) { rc_remember_device(id) }
     func forget(_ id: String) { rc_forget_device(id) }

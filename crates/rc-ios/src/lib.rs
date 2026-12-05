@@ -86,9 +86,13 @@ pub struct RcCallbacks {
     pub on_audio_pcm: Option<extern "C" fn(
         ctx: *mut c_void, session_token: u64, sample_rate: u32, channels: u8, pcm: *const i16, frames: usize,
     )>,
+    /// Optional. Remote clipboard payload from host (`format`: 1 = UTF-8 text, 2 = PNG image).
+    pub on_clipboard: Option<extern "C" fn(
+        ctx: *mut c_void, session_token: u64, format: u8, data: *const u8, len: usize,
+    )>,
 }
 
-const _: () = assert!(size_of::<RcCallbacks>() == 24 * size_of::<usize>());
+const _: () = assert!(size_of::<RcCallbacks>() == 25 * size_of::<usize>());
 
 // SAFETY: the app promises `ctx` may be used from any thread and stays valid for callbacks
 // already in flight even when the table is replaced.
@@ -278,6 +282,15 @@ impl Callback for CCallback {
             .map(|b| i16::from_le_bytes([b[0], b[1]]))
             .collect();
         callback(cb.ctx, session_token, sample_rate, channels, pcm.as_ptr(), pcm16.len() / bytes_per_frame);
+    }
+
+    fn on_clipboard(&self, session_token: u64, format: u8, data: &[u8]) {
+        let cb = self.current();
+        let Some(callback) = cb.on_clipboard else { return };
+        if data.is_empty() {
+            return;
+        }
+        callback(cb.ctx, session_token, format, data.as_ptr(), data.len());
     }
 }
 
@@ -849,6 +862,23 @@ pub extern "C" fn rc_release_all() {
     })
 }
 
+/// Sends a local clipboard payload to the connected host (`format`: 1 = UTF-8 text, 2 = PNG).
+///
+/// # Safety
+/// `data` must point to at least `len` readable bytes when `len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_send_clipboard(format: u8, data: *const u8, len: usize) {
+    ffi(|| (), || {
+        if data.is_null() || !rc_android::clipboard::validate_payload(format, len) {
+            return;
+        }
+        let payload = unsafe { std::slice::from_raw_parts(data, len) }.to_vec();
+        if let Some(eng) = get_engine() {
+            eng.send_clipboard(format, payload);
+        }
+    })
+}
+
 macro_rules! string_call {
     ($name:ident => $method:ident) => {
         /// # Safety
@@ -941,6 +971,7 @@ mod tests {
             offset_of!(RcCallbacks, on_route_changed),
             offset_of!(RcCallbacks, on_video_frame),
             offset_of!(RcCallbacks, on_audio_pcm),
+            offset_of!(RcCallbacks, on_clipboard),
         ];
         for (index, offset) in offsets.into_iter().enumerate() {
             assert_eq!(offset, index * size_of::<usize>());
@@ -1048,6 +1079,7 @@ mod tests {
             on_route_changed,
             on_video_frame,
             on_audio_pcm: None,
+            on_clipboard: None,
         };
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
