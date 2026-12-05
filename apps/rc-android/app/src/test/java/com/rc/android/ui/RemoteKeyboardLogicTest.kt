@@ -146,4 +146,137 @@ class RemoteKeyboardLogicTest {
             selectedRangeForDeleteSurrounding(textLength = 3, rawSelStart = 0, rawSelEnd = 3, beforeLength = 0, afterLength = 0),
         )
     }
+
+    @Test
+    fun modifierShortTapArmsWithoutPrematureKeyDownAndCancelsCleanly() {
+        val states = mutableMapOf<Int, KeyBarModState>()
+        val events = mutableListOf<String>()
+        val sm = ModifierStateMachine(
+            states = states,
+            onSendKey = { scan, down -> events += "key($scan,${if (down) "D" else "U"})" },
+            onTapKey = { scan -> events += "tap($scan)" },
+        )
+
+        // Tap Alt once -> Armed locally, zero wire packets (no Alt menu focus hijack).
+        sm.onModifierDown(Scan.ALT)
+        sm.onModifierUp(Scan.ALT)
+        assertEquals(KeyBarModState.Armed, states[Scan.ALT])
+        assertTrue(events.isEmpty())
+
+        // Tap Alt again -> cancels cleanly back to Off, still zero wire packets.
+        sm.onModifierDown(Scan.ALT)
+        sm.onModifierUp(Scan.ALT)
+        assertEquals(KeyBarModState.Off, states[Scan.ALT])
+        assertTrue(events.isEmpty())
+
+        // Tap Ctrl once -> Armed -> tap C -> atomic Ctrl Down, tap C, Ctrl Up -> Off.
+        sm.onModifierDown(Scan.CTRL)
+        sm.onModifierUp(Scan.CTRL)
+        sm.fireKey(0x2E) // C
+        assertEquals(
+            listOf("key(${Scan.CTRL},D)", "tap(${0x2E})", "key(${Scan.CTRL},U)"),
+            events,
+        )
+        assertEquals(KeyBarModState.Off, states[Scan.CTRL])
+    }
+
+    @Test
+    fun modifierLongPressLocksUntilNextTapAndTwoHandedHoldChordNeverLocks() {
+        val states = mutableMapOf<Int, KeyBarModState>()
+        val events = mutableListOf<String>()
+        val sm = ModifierStateMachine(
+            states = states,
+            onSendKey = { scan, down -> events += "key($scan,${if (down) "D" else "U"})" },
+            onTapKey = { scan -> events += "tap($scan)" },
+        )
+
+        // Long press Ctrl -> Locked + immediate KeyDown; stays held across C and V until unlocked.
+        sm.onModifierDown(Scan.CTRL)
+        assertTrue(sm.onModifierLongPress(Scan.CTRL))
+        sm.onModifierUp(Scan.CTRL)
+        assertEquals(KeyBarModState.Locked, states[Scan.CTRL])
+        sm.fireKey(0x2E) // C
+        sm.fireKey(0x2F) // V
+        assertEquals(KeyBarModState.Locked, states[Scan.CTRL])
+        // Unlock with a single tap
+        sm.onModifierDown(Scan.CTRL)
+        sm.onModifierUp(Scan.CTRL)
+        assertEquals(KeyBarModState.Off, states[Scan.CTRL])
+        assertEquals(
+            listOf("key(${Scan.CTRL},D)", "tap(${0x2E})", "tap(${0x2F})", "key(${Scan.CTRL},U)"),
+            events,
+        )
+
+        // Two-handed hold Alt + tap Tab x3 + lift Alt -> HoldChord, never locks even if 350ms passes!
+        events.clear()
+        sm.onModifierDown(Scan.ALT)
+        sm.fireKey(Scan.TAB)
+        assertFalse(sm.onModifierLongPress(Scan.ALT))
+        sm.fireKey(Scan.TAB)
+        sm.fireKey(Scan.TAB)
+        sm.onModifierUp(Scan.ALT)
+        assertEquals(KeyBarModState.Off, states[Scan.ALT])
+        assertEquals(
+            listOf(
+                "key(${Scan.ALT},D)",
+                "tap(${Scan.TAB})",
+                "tap(${Scan.TAB})",
+                "tap(${Scan.TAB})",
+                "key(${Scan.ALT},U)",
+            ),
+            events,
+        )
+    }
+
+    @Test
+    fun winKeyShortTapOpensStartMenuAndLongPressOrHoldChordsWorkCleanly() {
+        val states = mutableMapOf<Int, KeyBarModState>()
+        val events = mutableListOf<String>()
+        val sm = ModifierStateMachine(
+            states = states,
+            onSendKey = { scan, down -> events += "key($scan,${if (down) "D" else "U"})" },
+            onTapKey = { scan -> events += "tap($scan)" },
+        )
+
+        // Short tap Win -> atomic Start Menu tap, stays Off.
+        sm.onModifierDown(Scan.WIN)
+        sm.onModifierUp(Scan.WIN)
+        assertEquals(listOf("tap(${Scan.WIN})"), events)
+        assertEquals(KeyBarModState.Off, states[Scan.WIN] ?: KeyBarModState.Off)
+
+        // Long press Win -> Armed with zero packets -> tap again cancels with zero packets.
+        events.clear()
+        sm.onModifierDown(Scan.WIN)
+        assertTrue(sm.onModifierLongPress(Scan.WIN))
+        sm.onModifierUp(Scan.WIN)
+        assertEquals(KeyBarModState.Armed, states[Scan.WIN])
+        assertTrue(events.isEmpty())
+        sm.onModifierDown(Scan.WIN)
+        sm.onModifierUp(Scan.WIN)
+        assertEquals(KeyBarModState.Off, states[Scan.WIN])
+        assertTrue(events.isEmpty())
+
+        // Long press Win -> Armed -> tap D -> atomic Win+D -> Off.
+        sm.onModifierDown(Scan.WIN)
+        assertTrue(sm.onModifierLongPress(Scan.WIN))
+        sm.onModifierUp(Scan.WIN)
+        sm.fireKey(0x20) // D
+        assertEquals(
+            listOf("key(${Scan.WIN},D)", "tap(${0x20})", "key(${Scan.WIN},U)"),
+            events,
+        )
+        assertEquals(KeyBarModState.Off, states[Scan.WIN])
+
+        // Two-handed hold Win + tap E -> live chord, no Start Menu on lift.
+        events.clear()
+        sm.onModifierDown(Scan.WIN)
+        sm.fireKey(0x12) // E
+        assertFalse(sm.onModifierLongPress(Scan.WIN))
+        sm.onModifierUp(Scan.WIN)
+        assertEquals(
+            listOf("key(${Scan.WIN},D)", "tap(${0x12})", "key(${Scan.WIN},U)"),
+            events,
+        )
+        assertEquals(KeyBarModState.Off, states[Scan.WIN])
+    }
 }

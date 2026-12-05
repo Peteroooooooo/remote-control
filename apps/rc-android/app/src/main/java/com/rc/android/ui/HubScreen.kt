@@ -29,6 +29,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -52,6 +53,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -95,6 +97,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
@@ -118,6 +121,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -135,8 +139,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import com.rc.android.model.HINT_NO_DISPLAY
 import com.rc.android.model.LiveStats
 import com.rc.android.model.MAX_VIRTUAL_DISPLAYS
@@ -157,6 +163,17 @@ private data class DockAppGroup(
     val appName: String,
 )
 
+private sealed interface HubFlingTarget {
+    data class MonitorPill(val monitorIndex: Int) : HubFlingTarget
+    data class TvPreview(val monitorIndex: Int) : HubFlingTarget
+
+    val targetMonitorIndex: Int
+        get() = when (this) {
+            is MonitorPill -> monitorIndex
+            is TvPreview -> monitorIndex
+        }
+}
+
 @Composable
 fun HubScreen(
     state: RcUiState,
@@ -164,6 +181,7 @@ fun HubScreen(
     onBackToDevices: () -> Unit,
     onEnterFullscreen: () -> Unit,
     onFocusWindow: (RunningWindowItem) -> Unit,
+    onMoveWindowToMonitor: (RunningWindowItem, Int) -> Unit = { _, _ -> },
     onSelectMonitor: (Int) -> Unit,
     onOpenCreateVirtualDisplay: () -> Unit,
     onCloseVirtualDisplay: (String) -> Unit,
@@ -227,7 +245,129 @@ fun HubScreen(
     var tvBounds by remember { mutableStateOf(Rect.Zero) }
     var haloOrigin by remember { mutableStateOf(Offset.Zero) }
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    // P2 Hub Mission Control Card Fling state (long-press-drag window card -> monitor pill or TV preview)
+    val s = RcL10n.current
+    val haptics = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val flingEnabled = state.sessionPhase == SessionPhase.Connected && state.monitors.size >= 2
+    var hubRootOrigin by remember { mutableStateOf(Offset.Zero) }
+    val monitorPillBounds = remember { mutableStateMapOf<Int, Rect>() }
+    var flingWindow by remember { mutableStateOf<RunningWindowItem?>(null) }
+    var flingFingerRoot by remember { mutableStateOf(Offset.Zero) }
+    var flingTarget by remember { mutableStateOf<HubFlingTarget?>(null) }
+    var flingToastText by remember { mutableStateOf<String?>(null) }
+    var flingToastToken by remember { mutableIntStateOf(0) }
+
+    val latestState by rememberUpdatedState(state)
+    val latestOnSelectMonitor by rememberUpdatedState(onSelectMonitor)
+    val latestOnFocusWindow by rememberUpdatedState(onFocusWindow)
+    val latestOnMoveWindowToMonitor by rememberUpdatedState(onMoveWindowToMonitor)
+
+    LaunchedEffect(flingToastToken) {
+        if (flingToastToken > 0 && flingToastText != null) {
+            delay(2600L)
+            flingToastText = null
+        }
+    }
+
+    LaunchedEffect(flingEnabled) {
+        if (!flingEnabled) {
+            flingWindow = null
+            flingTarget = null
+        }
+    }
+
+    LaunchedEffect(state.monitors) {
+        val validIndices = state.monitors.mapTo(HashSet()) { it.index }
+        val stale = monitorPillBounds.keys.filter { it !in validIndices }
+        stale.forEach { monitorPillBounds.remove(it) }
+    }
+
+    fun resolveFlingTarget(posInRoot: Offset): HubFlingTarget? {
+        val slopPx = with(density) { 10.dp.toPx() }
+        for ((monIdx, rect) in monitorPillBounds) {
+            if (!rect.isEmpty && rect.inflate(slopPx).contains(posInRoot)) {
+                return HubFlingTarget.MonitorPill(monIdx)
+            }
+        }
+        if (!tvBounds.isEmpty && tvBounds.contains(posInRoot)) {
+            val cur = latestState.currentMonitorIndex
+            if (latestState.monitors.any { it.index == cur }) {
+                return HubFlingTarget.TvPreview(cur)
+            }
+        }
+        return null
+    }
+
+    val handleFlingStart: (RunningWindowItem, Offset) -> Unit = { win, rootPos ->
+        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        flingWindow = win
+        flingFingerRoot = rootPos
+        flingTarget = resolveFlingTarget(rootPos)
+    }
+
+    val handleFlingMove: (Offset) -> Unit = { rootPos ->
+        flingFingerRoot = rootPos
+        val nextTarget = resolveFlingTarget(rootPos)
+        if (nextTarget != flingTarget) {
+            if (nextTarget != null) {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            }
+            flingTarget = nextTarget
+        }
+    }
+
+    val handleFlingCancel: () -> Unit = {
+        flingWindow = null
+        flingTarget = null
+    }
+
+    val handleFlingEnd: () -> Unit = {
+        val droppedWin = flingWindow
+        val droppedTarget = flingTarget
+        flingWindow = null
+        flingTarget = null
+        if (droppedWin != null && droppedTarget != null) {
+            val st = latestState
+            val targetMonIdx = droppedTarget.targetMonitorIndex
+            val targetMon = st.monitors.firstOrNull { it.index == targetMonIdx }
+            if (targetMon != null) {
+                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                val monTitle = s.monitorTitle(targetMon.index, targetMon.primary, targetMon.isVirtual, targetMon.slot)
+                val winLabel = droppedWin.title.ifBlank { droppedWin.appName }
+                if (droppedWin.monitor == targetMonIdx) {
+                    if (st.currentMonitorIndex != targetMonIdx) {
+                        latestOnSelectMonitor(targetMonIdx)
+                    }
+                    if (st.activeWindow?.hwnd != droppedWin.hwnd) {
+                        latestOnFocusWindow(droppedWin)
+                    }
+                    flingToastText = if (s.isEn) {
+                        "Focused \"$winLabel\" on $monTitle (tap preview for fullscreen)"
+                    } else {
+                        "已在 $monTitle 置顶「$winLabel」（点击预览进入全屏）"
+                    }
+                } else {
+                    latestOnMoveWindowToMonitor(droppedWin, targetMonIdx)
+                    flingToastText = if (s.isEn) {
+                        "Moved \"$winLabel\" to $monTitle (tap preview for fullscreen)"
+                    } else {
+                        "已将「$winLabel」移至 $monTitle（点击预览进入全屏）"
+                    }
+                }
+                flingToastToken += 1
+            }
+        }
+    }
+
+    val hotMonitorPillIndex = (flingTarget as? HubFlingTarget.MonitorPill)?.monitorIndex
+    val isTvDropHot = flingTarget is HubFlingTarget.TvPreview
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .onGloballyPositioned { hubRootOrigin = it.positionInRoot() },
+    ) {
         AmbientWallpaperBackground()
 
         BoxWithConstraints(
@@ -290,6 +430,12 @@ fun HubScreen(
                         bottomClearance = 24.dp,
                         topFeather = true,
                         onTapWindow = onFocusWindow,
+                        flingEnabled = flingEnabled,
+                        draggingWindowHwnd = flingWindow?.hwnd,
+                        onFlingStart = handleFlingStart,
+                        onFlingMove = handleFlingMove,
+                        onFlingEnd = handleFlingEnd,
+                        onFlingCancel = handleFlingCancel,
                         modifier = Modifier
                             .offset(x = (HUB_PAD_H + layout.list.x).dp, y = 0.dp)
                             .size(width = layout.list.w.dp, height = availH),
@@ -300,6 +446,7 @@ fun HubScreen(
                         tvHeightDp = layout.tv.h,
                         cornerRadius = HUB_TV_RADIUS,
                         halo = halo,
+                        isDropHot = isTvDropHot,
                         onEnterFullscreen = onEnterFullscreen,
                         onOpenCreateVirtualDisplay = onOpenCreateVirtualDisplay,
                         onInstallVirtualDisplayDriver = onInstallVirtualDisplayDriver,
@@ -320,6 +467,8 @@ fun HubScreen(
                         compact = compactBar,
                         showSpacesPill = showSpacesPill,
                         canCreateVirtual = canCreateVirtual,
+                        hotMonitorIndex = hotMonitorPillIndex,
+                        onMonitorPillBounds = { idx, rect -> monitorPillBounds[idx] = rect },
                         onBackToDevices = onBackToDevices,
                         onSelectMonitor = onSelectMonitor,
                         onOpenCreateVirtualDisplay = onOpenCreateVirtualDisplay,
@@ -342,6 +491,8 @@ fun HubScreen(
                                 monitors = state.monitors,
                                 currentIndex = state.currentMonitorIndex,
                                 canCreate = canCreateVirtual,
+                                hotMonitorIndex = hotMonitorPillIndex,
+                                onMonitorPillBounds = { idx, rect -> monitorPillBounds[idx] = rect },
                                 onSelect = onSelectMonitor,
                                 onOpenCreate = onOpenCreateVirtualDisplay,
                                 onCloseVirtual = onCloseVirtualDisplay,
@@ -401,6 +552,12 @@ fun HubScreen(
                             bottomClearance = stackedBottomClearance,
                             topFeather = false,
                             onTapWindow = onFocusWindow,
+                            flingEnabled = flingEnabled,
+                            draggingWindowHwnd = flingWindow?.hwnd,
+                            onFlingStart = handleFlingStart,
+                            onFlingMove = handleFlingMove,
+                            onFlingEnd = handleFlingEnd,
+                            onFlingCancel = handleFlingCancel,
                             modifier = Modifier
                                 .offset(listBox.x.dp, listBox.y.dp)
                                 .size(listBox.w.dp, listBox.h.dp)
@@ -413,6 +570,7 @@ fun HubScreen(
                             cornerRadius = HUB_TV_RADIUS,
                             halo = halo,
                             backdrop = glassBackdrop,
+                            isDropHot = isTvDropHot,
                             onEnterFullscreen = onEnterFullscreen,
                             onOpenCreateVirtualDisplay = onOpenCreateVirtualDisplay,
                             onInstallVirtualDisplayDriver = onInstallVirtualDisplayDriver,
@@ -489,6 +647,94 @@ fun HubScreen(
                         },
                     )
                 }
+            }
+        }
+
+        // P2 Hub Mission Control Fling floating glass drag ghost pill
+        val activeFlingWin = flingWindow
+        if (activeFlingWin != null) {
+            val localPos = flingFingerRoot - hubRootOrigin
+            var ghostWidthPx by remember { mutableIntStateOf(0) }
+            var ghostHeightPx by remember { mutableIntStateOf(0) }
+            val liftPx = with(density) { 34.dp.toPx() }
+            val ghostLabel = activeFlingWin.title.ifBlank { activeFlingWin.appName }
+            Box(
+                modifier = Modifier
+                    .zIndex(50f)
+                    .onGloballyPositioned {
+                        ghostWidthPx = it.size.width
+                        ghostHeightPx = it.size.height
+                    }
+                    .offset {
+                        IntOffset(
+                            x = (localPos.x - ghostWidthPx * 0.5f).roundToInt(),
+                            y = (localPos.y - ghostHeightPx * 0.5f - liftPx).roundToInt(),
+                        )
+                    }
+                    .widthIn(max = 260.dp)
+                    .shadow(
+                        elevation = 16.dp,
+                        shape = CircleShape,
+                        ambientColor = Color(0x73000000),
+                        spotColor = Color(0x73000000),
+                    )
+                    .clip(CircleShape)
+                    .background(Color(0xE01C1E24))
+                    .border(
+                        width = 1.dp,
+                        color = if (flingTarget != null) Color(0xEBFFFFFF) else Color(0x42FFFFFF),
+                        shape = CircleShape,
+                    )
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+            ) {
+                Text(
+                    text = if (s.isEn) "Fling to Display · $ghostLabel" else "甩至屏幕 · $ghostLabel",
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        // P2 Hub Fling feedback toast pill
+        AnimatedVisibility(
+            visible = flingToastText != null,
+            enter = fadeIn(tween(180)) + slideInVertically(tween(220)) { it / 2 },
+            exit = fadeOut(tween(180)) + slideOutVertically(tween(180)) { it / 2 },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(
+                    start = 18.dp,
+                    end = 18.dp,
+                    bottom = if (showFloatingDock) 92.dp else 24.dp,
+                )
+                .zIndex(45f),
+        ) {
+            val msg = flingToastText.orEmpty()
+            Box(
+                modifier = Modifier
+                    .shadow(
+                        elevation = 12.dp,
+                        shape = CircleShape,
+                        ambientColor = Color(0x66000000),
+                        spotColor = Color(0x66000000),
+                    )
+                    .clip(CircleShape)
+                    .background(Color(0xE618191D))
+                    .border(0.85.dp, Color(0x2EFFFFFF), CircleShape)
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+            ) {
+                Text(
+                    text = msg,
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }
@@ -582,6 +828,8 @@ private fun WideHubTopBar(
     compact: Boolean,
     showSpacesPill: Boolean,
     canCreateVirtual: Boolean,
+    hotMonitorIndex: Int? = null,
+    onMonitorPillBounds: ((Int, Rect) -> Unit)? = null,
     onBackToDevices: () -> Unit,
     onSelectMonitor: (Int) -> Unit,
     onOpenCreateVirtualDisplay: () -> Unit,
@@ -658,6 +906,8 @@ private fun WideHubTopBar(
                 monitors = state.monitors,
                 currentIndex = state.currentMonitorIndex,
                 canCreate = canCreateVirtual,
+                hotMonitorIndex = hotMonitorIndex,
+                onMonitorPillBounds = onMonitorPillBounds,
                 onSelect = onSelectMonitor,
                 onOpenCreate = onOpenCreateVirtualDisplay,
                 onCloseVirtual = onCloseVirtualDisplay,
@@ -691,6 +941,8 @@ private fun MonitorSpacesPill(
     monitors: List<MonitorInfo>,
     currentIndex: Int,
     canCreate: Boolean,
+    hotMonitorIndex: Int? = null,
+    onMonitorPillBounds: ((Int, Rect) -> Unit)? = null,
     onSelect: (Int) -> Unit,
     onOpenCreate: () -> Unit,
     onCloseVirtual: (String) -> Unit,
@@ -757,19 +1009,55 @@ private fun MonitorSpacesPill(
         ) {
             monitors.forEach { m ->
                 val active = m.index == currentIndex
+                val isDropHot = hotMonitorIndex == m.index
                 val kindLabel = s.monitorKind(m.kind)
                 val textColor by animateColorAsState(
-                    targetValue = if (active) c.label else c.label2,
+                    targetValue = if (active || isDropHot) c.label else c.label2,
                     animationSpec = tween(180),
                     label = "monTabCol",
+                )
+                val hotScale by animateFloatAsState(
+                    targetValue = if (isDropHot) 1.05f else 1f,
+                    animationSpec = spring(dampingRatio = 0.72f, stiffness = 500f),
+                    label = "monHotScale",
                 )
 
                 Row(
                     modifier = Modifier
                         .onGloballyPositioned { coords ->
                             tabBounds[m.index] = coords.positionInParent().x to coords.size.width.toFloat()
+                            onMonitorPillBounds?.invoke(m.index, coords.boundsInRoot())
+                        }
+                        .graphicsLayer {
+                            scaleX = hotScale
+                            scaleY = hotScale
+                        }
+                        .drawBehind {
+                            if (isDropHot) {
+                                val spread = 3.dp.toPx()
+                                val r = size.height * 0.5f + spread
+                                drawRoundRect(
+                                    color = if (c.isDark) Color(0x2EFFFFFF) else Color(0x330A84FF),
+                                    topLeft = Offset(-spread, -spread),
+                                    size = Size(size.width + spread * 2f, size.height + spread * 2f),
+                                    cornerRadius = CornerRadius(r, r),
+                                )
+                            }
                         }
                         .clip(pillShape)
+                        .then(
+                            if (isDropHot) {
+                                Modifier
+                                    .background(if (c.isDark) Color(0x24FFFFFF) else Color(0x1F0A84FF))
+                                    .border(
+                                        width = 2.dp,
+                                        color = if (c.isDark) Color(0xEBFFFFFF) else c.accent,
+                                        shape = pillShape,
+                                    )
+                            } else {
+                                Modifier
+                            },
+                        )
                         .height(30.dp)
                         .liquidPress(pressedScale = 0.94f) { onSelect(m.index) }
                         .padding(start = 12.dp, end = if (m.isVirtual && m.id.isNotEmpty()) 8.dp else 12.dp),
@@ -1037,6 +1325,7 @@ private fun HubLiveDesktop(
     onSurfaceDestroyed: (Surface) -> Unit,
     modifier: Modifier = Modifier,
     backdrop: GlassBackdrop? = null,
+    isDropHot: Boolean = false,
 ) {
     val c = RcThemeColors.current
     val s = RcL10n.current
@@ -1142,9 +1431,30 @@ private fun HubLiveDesktop(
     val stageShadow = if (c.isDark) Color(0x94000000) else Color(0x3D14203C)
     val tvPlainBg = if (c.isDark) Color(0xFF101116) else Color(0xFFDFE4EE)
     val tvPlainRim = if (c.isDark) Color(0x1FFFFFFF) else Color(0x1A0F172A)
+    val tvHotScale by animateFloatAsState(
+        targetValue = if (isDropHot) 1.02f else 1f,
+        animationSpec = spring(dampingRatio = 0.74f, stiffness = 460f),
+        label = "tvHotScale",
+    )
 
     Box(
         modifier = modifier
+            .graphicsLayer {
+                scaleX = tvHotScale
+                scaleY = tvHotScale
+            }
+            .drawBehind {
+                if (isDropHot) {
+                    val spread = 6.dp.toPx()
+                    val r = (cornerRadius + 6.dp).toPx()
+                    drawRoundRect(
+                        color = if (c.isDark) Color(0x29FFFFFF) else Color(0x2E0A84FF),
+                        topLeft = Offset(-spread, -spread),
+                        size = Size(size.width + spread * 2f, size.height + spread * 2f),
+                        cornerRadius = CornerRadius(r, r),
+                    )
+                }
+            }
             .shadow(
                 elevation = if (c.isDark) 16.dp else 14.dp,
                 shape = outerShape,
@@ -1162,7 +1472,15 @@ private fun HubLiveDesktop(
                 .fillMaxSize()
                 .clip(outerShape)
                 .background(tvPlainBg)
-                .border(if (c.isDark) 0.75.dp else 0.5.dp, tvPlainRim, outerShape),
+                .border(
+                    width = if (isDropHot) 2.dp else if (c.isDark) 0.75.dp else 0.5.dp,
+                    color = if (isDropHot) {
+                        if (c.isDark) Color(0xEBFFFFFF) else c.accent
+                    } else {
+                        tvPlainRim
+                    },
+                    shape = outerShape,
+                ),
         ) {
             // Smoothly faded Liquid Glass tray layer beneath the transparent video TextureView:
             // frosted backdrop blur, translucent specular fill, prism edge refraction, ambient wash.
@@ -1444,6 +1762,12 @@ private fun MissionControlWindowsSection(
     bottomClearance: Dp,
     topFeather: Boolean = false,
     onTapWindow: (RunningWindowItem) -> Unit,
+    flingEnabled: Boolean = false,
+    draggingWindowHwnd: Long? = null,
+    onFlingStart: (RunningWindowItem, Offset) -> Unit = { _, _ -> },
+    onFlingMove: (Offset) -> Unit = {},
+    onFlingEnd: () -> Unit = {},
+    onFlingCancel: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val c = RcThemeColors.current
@@ -1512,6 +1836,7 @@ private fun MissionControlWindowsSection(
                 items(windows, key = { it.id }) { win ->
                     val isPinned = pinnedAppKey != null && win.appKey == pinnedAppKey
                     val isSelected = selectedWindowHwnd != null && win.hwnd == selectedWindowHwnd
+                    val isDragging = draggingWindowHwnd != null && win.hwnd == draggingWindowHwnd
                     WindowThumbCard(
                         window = win,
                         realIcon = appIcons[win.appKey],
@@ -1521,6 +1846,12 @@ private fun MissionControlWindowsSection(
                         pulseToken = if (isPinned) pulseToken else 0,
                         compact = compact,
                         onClick = { onTapWindow(win) },
+                        flingEnabled = flingEnabled,
+                        isDragging = isDragging,
+                        onFlingStart = onFlingStart,
+                        onFlingMove = onFlingMove,
+                        onFlingEnd = onFlingEnd,
+                        onFlingCancel = onFlingCancel,
                         modifier = Modifier.animateItem(
                             placementSpec = spring(
                                 dampingRatio = 0.82f,
@@ -1574,6 +1905,12 @@ private fun WindowThumbCard(
     pulseToken: Int,
     compact: Boolean,
     onClick: () -> Unit,
+    flingEnabled: Boolean = false,
+    isDragging: Boolean = false,
+    onFlingStart: (RunningWindowItem, Offset) -> Unit = { _, _ -> },
+    onFlingMove: (Offset) -> Unit = {},
+    onFlingEnd: () -> Unit = {},
+    onFlingCancel: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val c = RcThemeColors.current
@@ -1585,6 +1922,13 @@ private fun WindowThumbCard(
         cleanWindowSubtitle(window.title, window.appName)
     }
     val displayApp = window.appName.ifEmpty { window.title.ifEmpty { if (s.isEn) "Window" else "窗口" } }
+
+    var cardTopLeftInRoot by remember { mutableStateOf(Offset.Zero) }
+    val latestWindow by rememberUpdatedState(window)
+    val latestFlingStart by rememberUpdatedState(onFlingStart)
+    val latestFlingMove by rememberUpdatedState(onFlingMove)
+    val latestFlingEnd by rememberUpdatedState(onFlingEnd)
+    val latestFlingCancel by rememberUpdatedState(onFlingCancel)
 
     // Pure HTML `.card.pop` spring bounce when floated via Dock (`0.96 -> 1.035 -> 1.0`) — zero extraneous blue wash
     val popScale = remember { Animatable(1f) }
@@ -1626,11 +1970,32 @@ private fun WindowThumbCard(
     Box(
         modifier = modifier
             .fillMaxWidth()
+            .onGloballyPositioned { cardTopLeftInRoot = it.positionInRoot() }
             .graphicsLayer {
-                val scale = popScale.value
+                val scale = popScale.value * if (isDragging) 0.96f else 1f
                 scaleX = scale
                 scaleY = scale
+                alpha = if (isDragging) 0.55f else 1f
             }
+            .then(
+                if (flingEnabled) {
+                    Modifier.pointerInput(window.hwnd) {
+                        detectDragGesturesAfterLongPress(
+                            onDragStart = { startOffset ->
+                                latestFlingStart(latestWindow, cardTopLeftInRoot + startOffset)
+                            },
+                            onDrag = { change, _ ->
+                                change.consume()
+                                latestFlingMove(cardTopLeftInRoot + change.position)
+                            },
+                            onDragEnd = { latestFlingEnd() },
+                            onDragCancel = { latestFlingCancel() },
+                        )
+                    }
+                } else {
+                    Modifier
+                },
+            )
             .liquidPress(pressedScale = 0.96f, onClick = onClick)
             .drawBehind {
                 if (selected) {

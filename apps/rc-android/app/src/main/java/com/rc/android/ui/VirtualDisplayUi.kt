@@ -9,13 +9,11 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -35,6 +33,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DesktopWindows
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -47,11 +46,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -62,17 +63,29 @@ import com.rc.android.model.VDRIVER_FAILED
 import com.rc.android.model.VDRIVER_INSTALLED
 import com.rc.android.model.VDRIVER_INSTALLING
 import com.rc.android.model.VdisplayPref
-import com.rc.android.model.vdisplaySpecValid
 
-private val ResPresets = listOf(
-    1920 to 1080,
-    2560 to 1440,
-    2560 to 1600,
-    3440 to 1440,
-    3840 to 2160,
+private data class P2ResPreset(
+    val labelZh: String,
+    val labelEn: String,
+    val width: Int,
+    val height: Int,
 )
 
-private val HzPresets = listOf(60, 90, 120, 144, 165, 240)
+private val P2ResPresets = listOf(
+    P2ResPreset("720p", "720p", 1280, 720),
+    P2ResPreset("1080p", "1080p", 1920, 1080),
+    P2ResPreset("2K", "2K", 2560, 1440),
+    P2ResPreset("4K", "4K", 3840, 2160),
+    P2ResPreset("手机竖", "Phone", 1080, 2340),
+)
+
+private val P2HzPresets = listOf(30, 60, 90, 120, 144)
+
+private fun isP2VdisplaySpecValid(width: Int, height: Int, hz: Int): Boolean {
+    val hi = maxOf(width, height)
+    val lo = minOf(width, height)
+    return hi in 1280..3840 && lo in 720..2160 && hz in 30..240
+}
 
 @Composable
 fun NoDisplayHintContent(
@@ -209,21 +222,27 @@ fun CreateVirtualDisplayOverlay(
         val s = RcL10n.current
         var autoMode by remember(visible, pref.autoMode) { mutableStateOf(pref.autoMode) }
         var widthText by remember(visible, pref.customW) {
-            mutableStateOf(pref.customW.coerceIn(640, 3840).toString())
+            mutableStateOf(pref.customW.coerceIn(720, 3840).toString())
         }
         var heightText by remember(visible, pref.customH) {
-            mutableStateOf(pref.customH.coerceIn(480, 2160).toString())
+            mutableStateOf(pref.customH.coerceIn(720, 3840).toString())
         }
         var hzText by remember(visible, pref.customHz) {
-            mutableStateOf(pref.customHz.coerceIn(60, 240).toString())
+            mutableStateOf(pref.customHz.coerceIn(30, 240).toString())
         }
+        var hzCustomMode by remember(visible, pref.customHz) {
+            mutableStateOf(pref.customHz !in P2HzPresets)
+        }
+        var validationError by remember(visible) { mutableStateOf<String?>(null) }
 
         LaunchedEffect(visible, pref.autoMode, pref.customW, pref.customH, pref.customHz) {
             if (visible) {
                 autoMode = pref.autoMode
-                widthText = pref.customW.toString()
-                heightText = pref.customH.toString()
-                hzText = pref.customHz.toString()
+                widthText = pref.customW.coerceIn(720, 3840).toString()
+                heightText = pref.customH.coerceIn(720, 3840).toString()
+                hzText = pref.customHz.coerceIn(30, 240).toString()
+                hzCustomMode = pref.customHz !in P2HzPresets
+                validationError = null
             }
         }
 
@@ -231,8 +250,12 @@ fun CreateVirtualDisplayOverlay(
         val parsedH = heightText.toIntOrNull()
         val parsedHz = hzText.toIntOrNull()
         val customValid = parsedW != null && parsedH != null && parsedHz != null &&
-            vdisplaySpecValid(parsedW, parsedH, parsedHz)
+            isP2VdisplaySpecValid(parsedW, parsedH, parsedHz)
         val atLimit = virtualCount >= MAX_VIRTUAL_DISPLAYS
+
+        val resSelectedIndex = P2ResPresets.indexOfFirst { it.width == parsedW && it.height == parsedH }
+        val isHzPreset = !hzCustomMode && parsedHz != null && parsedHz in P2HzPresets
+        val hzSelectedIndex = if (isHzPreset) P2HzPresets.indexOf(parsedHz) else P2HzPresets.size
 
         Box(
             modifier = Modifier
@@ -244,17 +267,17 @@ fun CreateVirtualDisplayOverlay(
                     indication = null,
                     onClick = onDismiss,
                 )
-                .padding(horizontal = 20.dp, vertical = 24.dp),
+                .padding(horizontal = 14.dp, vertical = 20.dp),
             contentAlignment = Alignment.Center,
         ) {
             FloatingGlass(
-                cornerRadius = 22.dp,
+                cornerRadius = 28.dp,
                 darkOverlay = true,
                 elevation = 24.dp,
                 modifier = Modifier
-                    .widthIn(max = 380.dp)
+                    .widthIn(max = 356.dp)
                     .fillMaxWidth()
-                    .heightIn(max = 540.dp)
+                    .heightIn(max = 580.dp)
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -263,70 +286,105 @@ fun CreateVirtualDisplayOverlay(
             ) {
                 Column(
                     modifier = Modifier
-                        .background(Color(0xAD141418))
+                        .background(Color(0xE618191D))
+                        .border(
+                            width = 0.85.dp,
+                            color = Color(0x24FFFFFF),
+                            shape = RoundedCornerShape(28.dp),
+                        )
                         .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 18.dp, vertical = 18.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = if (forNoDisplay) s.vdNoDisplayTitle else s.vdModalTitle,
-                                color = RcInk.primary,
-                                fontSize = 17.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            if (forNoDisplay) {
+                    // Header: ‹ 返回 pill + title
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .height(26.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0x1AFFFFFF))
+                                    .border(0.75.dp, Color(0x1AFFFFFF), CircleShape)
+                                    .liquidPress(pressedScale = 0.94f, onClick = onDismiss)
+                                    .padding(start = 8.dp, end = 10.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
                                 Text(
-                                    text = if (s.isEn) "Create a virtual display to start controlling" else "新建一块虚拟屏即可开始控制",
-                                    color = RcInk.secondary,
-                                    fontSize = 12.5.sp,
-                                    modifier = Modifier.padding(top = 2.dp),
+                                    text = if (s.isEn) "‹ Back" else "‹ 返回",
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
                                 )
                             }
+                            Text(
+                                text = if (forNoDisplay) {
+                                    s.vdNoDisplayTitle
+                                } else if (s.isEn) {
+                                    "New Virtual Display"
+                                } else {
+                                    "新建虚拟屏"
+                                },
+                                color = Color.White,
+                                fontSize = 14.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
                         }
                         Box(
                             modifier = Modifier
-                                .size(30.dp)
-                                .clip(CircleShape)
-                                .background(Color(0x1EFFFFFF))
-                                .liquidPress(pressedScale = 0.9f, onClick = onDismiss),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = s.close,
-                                tint = RcInk.secondary,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        }
+                                .fillMaxWidth()
+                                .height(1.dp)
+                                .background(Color(0x17FFFFFF)),
+                        )
                     }
 
                     if (vdriverStatus != VDRIVER_INSTALLED) {
+                        // Driver status block (not installed / installing / failed)
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(Color(0x18FFFFFF))
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(Color(0x14FFFFFF))
+                                .border(0.75.dp, Color(0x1AFFFFFF), RoundedCornerShape(16.dp))
                                 .padding(14.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             when (vdriverStatus) {
                                 VDRIVER_INSTALLING -> {
-                                    Text(
-                                        text = s.vdInstallingDriver,
-                                        color = RcInk.primary,
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.Medium,
-                                    )
-                                    Text(
-                                        text = if (s.isEn) "Administrator permission is required, please wait" else "安装需要管理员权限，请稍候",
-                                        color = RcInk.secondary,
-                                        fontSize = 12.sp,
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        CircularProgressIndicator(
+                                            color = Color.White,
+                                            strokeWidth = 2.dp,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Text(
+                                                text = s.vdInstallingDriver,
+                                                color = Color(0xFFF5F5F7),
+                                                fontSize = 13.5.sp,
+                                                fontWeight = FontWeight.Medium,
+                                            )
+                                            Text(
+                                                text = if (s.isEn) {
+                                                    "Administrator permission is required, please wait"
+                                                } else {
+                                                    "安装需要管理员权限，请稍候"
+                                                },
+                                                color = Color(0x99EBEBF5),
+                                                fontSize = 11.5.sp,
+                                            )
+                                        }
+                                    }
                                 }
                                 VDRIVER_FAILED -> {
                                     Text(
@@ -335,156 +393,168 @@ fun CreateVirtualDisplayOverlay(
                                         } else {
                                             s.vdDriverFailed
                                         },
-                                        color = c.red,
-                                        fontSize = 13.sp,
+                                        color = Color(0xFFFF6961),
+                                        fontSize = 12.5.sp,
+                                        lineHeight = 18.sp,
                                     )
-                                    GlassPillActionButton(
+                                    P2ModalPillButton(
                                         label = if (s.isEn) "Retry Install" else "重试安装",
-                                        accent = true,
+                                        primary = true,
                                         onClick = onInstallDriver,
                                     )
                                 }
                                 else -> {
                                     Text(
-                                        text = if (s.isEn) "Virtual display driver is not installed on host. Install remotely?" else "对方尚未安装虚拟屏驱动，是否远程安装？",
-                                        color = RcInk.primary,
-                                        fontSize = 13.5.sp,
+                                        text = if (s.isEn) {
+                                            "Virtual display driver is not installed on host. Install remotely?"
+                                        } else {
+                                            "对方尚未安装虚拟屏驱动，是否远程安装？"
+                                        },
+                                        color = Color(0xFFF5F5F7),
+                                        fontSize = 13.sp,
+                                        lineHeight = 19.sp,
                                     )
-                                    GlassPillActionButton(
+                                    P2ModalPillButton(
                                         label = s.vdInstallDriverBtn,
-                                        accent = true,
+                                        primary = true,
                                         onClick = onInstallDriver,
                                     )
                                 }
                             }
                         }
                     } else {
-                        // 自动 / 自定义 toggle
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(11.dp))
-                                .background(RcInk.fill)
-                                .padding(3.dp),
-                            horizontalArrangement = Arrangement.spacedBy(3.dp),
-                        ) {
-                            ModeSegmentChip(
-                                label = s.vdModeAuto,
-                                selected = autoMode,
-                                modifier = Modifier.weight(1f),
-                                onClick = { autoMode = true },
-                            )
-                            ModeSegmentChip(
-                                label = s.vdModeCustom,
-                                selected = !autoMode,
-                                modifier = Modifier.weight(1f),
-                                onClick = { autoMode = false },
-                            )
-                        }
+                        // Spec segmented bar: 自动（按本机） | 自定义
+                        P2ModalSectionLabel(if (s.isEn) "Specification" else "规格")
+                        P2LiquidSegmentedBar(
+                            labels = if (s.isEn) {
+                                listOf("Auto (Match Device)", "Custom")
+                            } else {
+                                listOf("自动（按本机）", "自定义")
+                            },
+                            selectedIndex = if (autoMode) 0 else 1,
+                            onSelect = { idx ->
+                                autoMode = idx == 0
+                                validationError = null
+                            },
+                        )
 
                         if (autoMode) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(Color(0x16FFFFFF))
-                                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Text(
-                                    text = if (s.isEn) "Matched to this device's landscape display" else "按本机横屏规格自动匹配",
-                                    color = RcInk.primary,
-                                    fontSize = 13.5.sp,
-                                    fontWeight = FontWeight.Medium,
-                                )
-                                Text(
-                                    text = "${phoneSpec.width} × ${phoneSpec.height} · ${phoneSpec.hz} Hz",
-                                    color = RcInk.secondary,
-                                    fontSize = 13.sp,
-                                    style = TextStyle(fontFeatureSettings = "tnum"),
-                                )
-                            }
-                        } else {
                             Text(
-                                text = s.fsResolution,
-                                color = RcInk.secondary,
+                                text = if (s.isEn) {
+                                    "Automatically creates a virtual display matching this device's aspect ratio and refresh rate (${phoneSpec.width}×${phoneSpec.height} · ${phoneSpec.hz} Hz)."
+                                } else {
+                                    "自动按当前设备屏幕比例与刷新率创建虚拟显示器（${phoneSpec.width}×${phoneSpec.height} · ${phoneSpec.hz} Hz）。"
+                                },
+                                color = Color(0xA8EBEBF5),
                                 fontSize = 12.sp,
+                                lineHeight = 18.sp,
+                                style = TextStyle(fontFeatureSettings = "tnum"),
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
                             )
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                ResPresets.forEach { (pw, ph) ->
-                                    val sel = parsedW == pw && parsedH == ph
-                                    PresetChip(
-                                        label = "$pw×$ph",
-                                        selected = sel,
-                                        onClick = {
-                                            widthText = pw.toString()
-                                            heightText = ph.toString()
-                                        },
-                                    )
-                                }
-                            }
+                        } else {
+                            // 5 Resolution presets segmented bar
+                            P2ModalSectionLabel(if (s.isEn) "Resolution" else "分辨率")
+                            P2LiquidSegmentedBar(
+                                labels = P2ResPresets.map { if (s.isEn) it.labelEn else it.labelZh },
+                                selectedIndex = resSelectedIndex,
+                                onSelect = { idx ->
+                                    val preset = P2ResPresets[idx]
+                                    widthText = preset.width.toString()
+                                    heightText = preset.height.toString()
+                                    validationError = null
+                                },
+                            )
+
+                            // Dark pill numeric inputs for 宽 × 高
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                NumericSpecField(
+                                P2PillNumericField(
                                     label = if (s.isEn) "W" else "宽",
                                     value = widthText,
-                                    onValueChange = { widthText = it.filter(Char::isDigit).take(4) },
+                                    onValueChange = {
+                                        widthText = it.filter(Char::isDigit).take(4)
+                                        validationError = null
+                                    },
                                     modifier = Modifier.weight(1f),
                                 )
-                                Text("×", color = RcInk.secondary, fontSize = 14.sp)
-                                NumericSpecField(
+                                Text(
+                                    text = "×",
+                                    color = Color(0x73FFFFFF),
+                                    fontSize = 12.sp,
+                                )
+                                P2PillNumericField(
                                     label = if (s.isEn) "H" else "高",
                                     value = heightText,
-                                    onValueChange = { heightText = it.filter(Char::isDigit).take(4) },
+                                    onValueChange = {
+                                        heightText = it.filter(Char::isDigit).take(4)
+                                        validationError = null
+                                    },
                                     modifier = Modifier.weight(1f),
+                                )
+                            }
+
+                            // Refresh rate segmented bar: 30 | 60 | 90 | 120 | 144 | 自定义
+                            P2ModalSectionLabel(if (s.isEn) "Refresh Rate (Hz)" else "刷新率 (Hz)")
+                            P2LiquidSegmentedBar(
+                                labels = P2HzPresets.map { it.toString() } + (if (s.isEn) "Custom" else "自定义"),
+                                selectedIndex = hzSelectedIndex,
+                                onSelect = { idx ->
+                                    if (idx < P2HzPresets.size) {
+                                        hzText = P2HzPresets[idx].toString()
+                                        hzCustomMode = false
+                                    } else {
+                                        hzCustomMode = true
+                                    }
+                                    validationError = null
+                                },
+                            )
+
+                            if (!isHzPreset) {
+                                P2PillNumericField(
+                                    label = if (s.isEn) "Custom Hz (30–240)" else "自定义刷新率 (30–240)",
+                                    value = hzText,
+                                    trailingUnit = "Hz",
+                                    onValueChange = {
+                                        hzText = it.filter(Char::isDigit).take(3)
+                                        validationError = null
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
                                 )
                             }
 
                             Text(
-                                text = if (s.isEn) "Refresh Rate (Hz)" else "刷新率 (Hz)",
-                                color = RcInk.secondary,
-                                fontSize = 12.sp,
+                                text = if (s.isEn) {
+                                    "Long side 1280–3840 · Short side 720–2160 (landscape or portrait) · 30–240 Hz"
+                                } else {
+                                    "长边 1280–3840 · 短边 720–2160（横竖皆可）· 30–240 Hz"
+                                },
+                                color = Color(0x7AEBEBF5),
+                                fontSize = 11.sp,
+                                lineHeight = 16.sp,
+                                modifier = Modifier.padding(horizontal = 2.dp),
                             )
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                HzPresets.forEach { hz ->
-                                    PresetChip(
-                                        label = "${hz}Hz",
-                                        selected = parsedHz == hz,
-                                        onClick = { hzText = hz.toString() },
-                                    )
-                                }
-                            }
-                            NumericSpecField(
-                                label = if (s.isEn) "Refresh Rate" else "刷新率",
-                                value = hzText,
-                                onValueChange = { hzText = it.filter(Char::isDigit).take(3) },
-                                modifier = Modifier.fillMaxWidth(),
-                            )
+                        }
 
-                            if (!customValid) {
-                                Text(
-                                    text = if (s.isEn) {
-                                        "Long side 1280–3840, short side 720–2160 (either orientation), 60–240 Hz"
-                                    } else {
-                                        "长边 1280–3840，短边 720–2160（横竖都行），刷新率 60–240 Hz"
-                                    },
-                                    color = c.warn,
-                                    fontSize = 11.5.sp,
-                                )
+                        val errText = validationError ?: if (!autoMode && !customValid) {
+                            if (s.isEn) {
+                                "Long side must be 1280–3840, short side 720–2160, refresh rate 30–240 Hz"
+                            } else {
+                                "长边需 1280–3840，短边需 720–2160，刷新率需 30–240 Hz"
                             }
+                        } else {
+                            null
+                        }
+                        if (errText != null) {
+                            Text(
+                                text = errText,
+                                color = Color(0xFFFF6961),
+                                fontSize = 11.5.sp,
+                                lineHeight = 16.sp,
+                                modifier = Modifier.padding(horizontal = 2.dp),
+                            )
                         }
 
                         if (atLimit) {
@@ -495,59 +565,97 @@ fun CreateVirtualDisplayOverlay(
                                     "虚拟屏已达上限（最多 $MAX_VIRTUAL_DISPLAYS 块）"
                                 },
                                 color = c.warn,
-                                fontSize = 12.sp,
+                                fontSize = 11.5.sp,
+                                modifier = Modifier.padding(horizontal = 2.dp),
                             )
                         }
 
-                        Row(
+                        // Full-width primary CTA button: 创建虚拟屏
+                        val canCreate = !atLimit && (autoMode || customValid)
+                        Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(top = 4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(38.dp)
-                                    .clip(RoundedCornerShape(11.dp))
-                                    .background(Color(0x1EFFFFFF))
-                                    .liquidPress(pressedScale = 0.96f, onClick = onDismiss),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    text = s.cancel,
-                                    color = RcInk.primary,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.Medium,
-                                )
-                            }
-
-                            val canCreate = !atLimit && (autoMode || customValid)
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(38.dp)
-                                    .alpha(if (canCreate) 1f else 0.45f)
-                                    .clip(RoundedCornerShape(11.dp))
-                                    .background(RcInk.accent)
-                                    .liquidPress(enabled = canCreate, pressedScale = 0.96f) {
-                                        if (autoMode) {
-                                            onCreate(true, phoneSpec.width, phoneSpec.height, phoneSpec.hz)
+                                .padding(top = 2.dp)
+                                .height(42.dp)
+                                .alpha(if (canCreate) 1f else 0.45f)
+                                .clip(CircleShape)
+                                .background(Color(0xFFF5F5F7))
+                                .liquidPress(enabled = !atLimit, pressedScale = 0.97f) {
+                                    if (autoMode) {
+                                        onCreate(true, phoneSpec.width, phoneSpec.height, phoneSpec.hz)
+                                    } else if (customValid && parsedW != null && parsedH != null && parsedHz != null) {
+                                        val w = (parsedW.coerceIn(720, 3840)) and 1.inv()
+                                        val h = (parsedH.coerceIn(720, 3840)) and 1.inv()
+                                        val hz = parsedHz.coerceIn(30, 240)
+                                        onCreate(false, w, h, hz)
+                                    } else {
+                                        validationError = if (s.isEn) {
+                                            "Long side must be 1280–3840, short side 720–2160, refresh rate 30–240 Hz"
                                         } else {
-                                            val w = ((parsedW ?: 1920).coerceIn(640, 3840)) and 1.inv()
-                                            val h = ((parsedH ?: 1080).coerceIn(480, 2160)) and 1.inv()
-                                            val hz = (parsedHz ?: 60).coerceIn(60, 240)
-                                            onCreate(false, w, h, hz)
+                                            "长边需 1280–3840，短边需 720–2160，刷新率需 30–240 Hz"
                                         }
-                                    },
-                                contentAlignment = Alignment.Center,
+                                    }
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = if (s.isEn) s.vdCreateBtn else "创建虚拟屏",
+                                color = Color(0xFF111111),
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+
+                        // Bottom driver status card
+                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 2.dp)
+                                    .height(1.dp)
+                                    .background(Color(0x17FFFFFF)),
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
-                                Text(
-                                    text = s.vdCreateBtn,
-                                    color = RcInk.onAccent,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = if (s.isEn) "Virtual Display Driver" else "虚拟屏驱动",
+                                        color = Color(0xFFF5F5F7),
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    Text(
+                                        text = if (s.isEn) {
+                                            "Ready to create anytime (max $MAX_VIRTUAL_DISPLAYS)"
+                                        } else {
+                                            "已就绪，可随时新建（最多 $MAX_VIRTUAL_DISPLAYS 块）"
+                                        },
+                                        color = Color(0x80EBEBF5),
+                                        fontSize = 11.sp,
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .height(26.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(0x2230D158))
+                                        .border(0.75.dp, Color(0x5230D158), CircleShape)
+                                        .padding(horizontal = 11.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = if (s.isEn) "Ready" else "已就绪",
+                                        color = Color(0xFF30D158),
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
                             }
                         }
                     }
@@ -558,78 +666,132 @@ fun CreateVirtualDisplayOverlay(
 }
 
 @Composable
-private fun ModeSegmentChip(
-    label: String,
-    selected: Boolean,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit,
-) {
-    Box(
-        modifier = modifier
-            .height(32.dp)
-            .clip(RoundedCornerShape(8.5.dp))
-            .background(if (selected) RcInk.thumb else Color.Transparent)
-            .liquidPress(pressedScale = 0.96f, onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = label,
-            color = if (selected) RcInk.primary else RcInk.secondary,
-            fontSize = 13.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-        )
-    }
+private fun P2ModalSectionLabel(text: String) {
+    Text(
+        text = text,
+        color = Color(0x8FEBEBF5),
+        fontSize = 11.5.sp,
+        fontWeight = FontWeight.Medium,
+        modifier = Modifier.padding(horizontal = 2.dp),
+    )
 }
 
 @Composable
-private fun PresetChip(
+private fun P2ModalPillButton(
     label: String,
-    selected: Boolean,
+    primary: Boolean,
     onClick: () -> Unit,
 ) {
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (selected) RcInk.accent else Color(0x18FFFFFF))
+            .height(28.dp)
+            .clip(CircleShape)
+            .background(if (primary) Color.White else Color(0x1FFFFFFF))
             .border(
-                width = 0.7.dp,
-                color = if (selected) RcInk.accent else Color(0x26FFFFFF),
-                shape = RoundedCornerShape(8.dp),
+                width = 0.75.dp,
+                color = if (primary) Color.White else Color(0x24FFFFFF),
+                shape = CircleShape,
             )
-            .liquidPress(pressedScale = 0.95f, onClick = onClick)
-            .padding(horizontal = 9.dp, vertical = 5.dp),
+            .liquidPress(pressedScale = 0.94f, onClick = onClick)
+            .padding(horizontal = 12.dp),
+        contentAlignment = Alignment.Center,
     ) {
         Text(
             text = label,
-            color = if (selected) RcInk.onAccent else RcInk.secondary,
+            color = if (primary) Color(0xFF111111) else Color.White,
             fontSize = 11.5.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            style = TextStyle(fontFeatureSettings = "tnum"),
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
         )
     }
 }
 
 @Composable
-private fun NumericSpecField(
-    label: String,
-    value: String,
-    onValueChange: (String) -> Unit,
+private fun P2LiquidSegmentedBar(
+    labels: List<String>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Row(
         modifier = modifier
+            .fillMaxWidth()
+            .clip(CircleShape)
+            .background(Color(0x13FFFFFF))
+            .border(0.75.dp, Color(0x17FFFFFF), CircleShape)
+            .padding(3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        labels.forEachIndexed { idx, label ->
+            val selected = idx == selectedIndex
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(28.dp)
+                    .clip(CircleShape)
+                    .then(
+                        if (selected) {
+                            Modifier
+                                .background(
+                                    Brush.verticalGradient(
+                                        listOf(Color(0x42FFFFFF), Color(0x24FFFFFF)),
+                                    ),
+                                )
+                                .border(0.75.dp, Color(0x38FFFFFF), CircleShape)
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .liquidPress(pressedScale = 0.95f) { onSelect(idx) }
+                    .padding(horizontal = 3.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = label,
+                    color = if (selected) Color.White else Color(0xADFFFFFF),
+                    fontSize = 11.5.sp,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = TextStyle(fontFeatureSettings = "tnum"),
+                )
+            }
+            if (idx < labels.lastIndex) {
+                val showDivider = !selected && (idx + 1 != selectedIndex)
+                Box(
+                    modifier = Modifier
+                        .width(1.dp)
+                        .height(14.dp)
+                        .background(if (showDivider) Color(0x1FFFFFFF) else Color.Transparent),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun P2PillNumericField(
+    label: String,
+    value: String,
+    onValueChange: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    trailingUnit: String? = null,
+) {
+    Row(
+        modifier = modifier
             .height(36.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(Color(0x1EFFFFFF))
-            .border(0.6.dp, Color(0x26FFFFFF), RoundedCornerShape(10.dp))
-            .padding(horizontal = 10.dp),
+            .clip(CircleShape)
+            .background(Color(0x13FFFFFF))
+            .border(0.75.dp, Color(0x1CFFFFFF), CircleShape)
+            .padding(horizontal = 13.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Text(
             text = label,
-            color = RcInk.secondary,
-            fontSize = 12.sp,
+            color = Color(0x8CEBEBF5),
+            fontSize = 11.5.sp,
+            maxLines = 1,
         )
         BasicTextField(
             value = value,
@@ -637,14 +799,23 @@ private fun NumericSpecField(
             singleLine = true,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
             textStyle = TextStyle(
-                color = RcInk.primary,
-                fontSize = 13.5.sp,
-                fontWeight = FontWeight.Medium,
+                color = Color.White,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                textAlign = TextAlign.End,
                 fontFeatureSettings = "tnum",
             ),
-            cursorBrush = SolidColor(RcInk.accent),
+            cursorBrush = SolidColor(Color.White),
             modifier = Modifier.weight(1f),
         )
+        if (trailingUnit != null) {
+            Text(
+                text = trailingUnit,
+                color = Color(0x8CEBEBF5),
+                fontSize = 11.5.sp,
+                maxLines = 1,
+            )
+        }
     }
 }
 

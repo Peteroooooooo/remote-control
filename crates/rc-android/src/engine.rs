@@ -1570,6 +1570,12 @@ impl Engine {
         }
     }
 
+    pub fn move_window_to_monitor(&self, hwnd: u64, monitor: u8) {
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
+            s.send(Msg::MoveWindowToMonitor { hwnd, monitor });
+        }
+    }
+
     pub fn set_watch_windows(&self, mode: u8) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
             s.send(Msg::WatchWindows { mode });

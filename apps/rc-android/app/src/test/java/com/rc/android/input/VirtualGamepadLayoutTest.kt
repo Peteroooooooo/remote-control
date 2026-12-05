@@ -40,7 +40,7 @@ class VirtualGamepadLayoutTest {
 
         // Malformed or out-of-range serialized strings fall back/clamp safely.
         val clamped = VirtualGamepadLayoutConfig.fromJson(
-            "alpha=0.01;abxy=-2.0,5.0,9.9,1",
+            "alpha=-0.5;abxy=-2.0,5.0,9.9,1",
             compact = true,
         )
         assertEquals(VirtualGamepadLayoutConfig.MIN_ALPHA, clamped.alpha, 0.001f)

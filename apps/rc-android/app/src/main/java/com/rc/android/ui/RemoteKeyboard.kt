@@ -3,12 +3,8 @@ package com.rc.android.ui
 import android.content.Context
 import android.graphics.Color
 import android.os.SystemClock
-import android.text.Editable
 import android.text.InputType
 import android.text.Selection
-import android.text.TextWatcher
-import android.util.TypedValue
-import android.view.Gravity
 import android.view.KeyEvent
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
@@ -26,6 +22,7 @@ internal object Scan {
     const val SHIFT = 0x2A
     const val ALT = 0x38
     const val SPACE = 0x39
+    const val CAPS = 0x3A
     const val WIN = 0xE05B
     const val HOME = 0xE047
     const val UP = 0xE048
@@ -78,14 +75,195 @@ internal fun charToScan(ch: Char): Int {
     }
 }
 
-/** Half-open UTF-16 deletion span `[start, end)` inside the local draft buffer. */
+internal const val MODIFIER_LONG_PRESS_MS = 350L
+
+/**
+ * Unified modifier state machine for Ctrl / Alt / Shift / Win:
+ * - Short tap (< 350ms, no companion input):
+ *     - Ctrl / Alt / Shift: Off <-> Armed (no premature KeyDown; tapping again cancels with zero packets),
+ *       or Locked -> Off (sends KeyUp).
+ *     - Win: Off -> atomic Win tap (opens Start Menu); Armed/Locked -> Off cleanly.
+ * - Long press (350ms, no companion input):
+ *     - Ctrl / Alt / Shift: enters Locked (sends KeyDown now; stays held until next short tap).
+ *     - Win: enters Armed (single-use wait for next key like D/E/L/R, no premature KeyDown).
+ * - Two-handed hold-chord (any companion key or remote pointer action while finger holds modifier):
+ *     - Cancels long-press lock, promotes modifier to HoldChord (sends KeyDown right before the
+ *       companion input), stays held for repeated chords (e.g. Alt+Tabx3 or Ctrl+multi-click),
+ *       and sends KeyUp + returns to Off the instant the finger lifts.
+ */
+internal class ModifierStateMachine(
+    private val states: MutableMap<Int, KeyBarModState>,
+    private val onSendKey: (scan: Int, down: Boolean) -> Unit,
+    private val onTapKey: (scan: Int) -> Unit,
+    private val onSendText: (text: String) -> Unit = {},
+) {
+    private val pressedModifiers = LinkedHashSet<Int>()
+    private val chordActiveModifiers = LinkedHashSet<Int>()
+    private val lockedByHoldModifiers = LinkedHashSet<Int>()
+    private val wireDownModifiers = LinkedHashSet<Int>()
+
+    private fun ensureWireDown(scan: Int) {
+        if (wireDownModifiers.add(scan)) {
+            onSendKey(scan, true)
+        }
+    }
+
+    private fun ensureWireUp(scan: Int) {
+        if (wireDownModifiers.remove(scan)) {
+            onSendKey(scan, false)
+        }
+    }
+
+    fun hasActiveModifier(): Boolean =
+        pressedModifiers.isNotEmpty() || states.values.any { it != KeyBarModState.Off }
+
+    fun onModifierDown(scan: Int) {
+        pressedModifiers.add(scan)
+        chordActiveModifiers.remove(scan)
+        lockedByHoldModifiers.remove(scan)
+    }
+
+    /** Called when a modifier has been held for [MODIFIER_LONG_PRESS_MS] without companion input. */
+    fun onModifierLongPress(scan: Int): Boolean {
+        if (scan !in pressedModifiers || scan in chordActiveModifiers) return false
+        lockedByHoldModifiers.add(scan)
+        if (scan == Scan.WIN) {
+            states[scan] = KeyBarModState.Armed
+        } else {
+            states[scan] = KeyBarModState.Locked
+            ensureWireDown(scan)
+        }
+        return true
+    }
+
+    fun onModifierUp(scan: Int, canceled: Boolean = false) {
+        val wasPressed = pressedModifiers.remove(scan)
+        if (chordActiveModifiers.remove(scan)) {
+            ensureWireUp(scan)
+            states[scan] = KeyBarModState.Off
+            return
+        }
+        if (lockedByHoldModifiers.remove(scan)) {
+            return
+        }
+        if (!wasPressed || canceled) return
+
+        val prev = states[scan] ?: KeyBarModState.Off
+        if (scan == Scan.WIN) {
+            when (prev) {
+                KeyBarModState.Off -> onTapKey(Scan.WIN)
+                KeyBarModState.Armed -> states[scan] = KeyBarModState.Off
+                KeyBarModState.Locked -> {
+                    ensureWireUp(scan)
+                    states[scan] = KeyBarModState.Off
+                }
+            }
+        } else {
+            when (prev) {
+                KeyBarModState.Off -> states[scan] = KeyBarModState.Armed
+                KeyBarModState.Armed -> states[scan] = KeyBarModState.Off
+                KeyBarModState.Locked -> {
+                    ensureWireUp(scan)
+                    states[scan] = KeyBarModState.Off
+                }
+            }
+        }
+    }
+
+    /**
+     * Promotes any currently held modifier fingers (not yet locked by 350ms hold) into active
+     * Hold-Chord state and sends their KeyDown immediately before a companion key or mouse event.
+     */
+    fun promoteHeldModifiersForChord() {
+        for (scan in pressedModifiers.toList()) {
+            if (scan !in lockedByHoldModifiers) {
+                chordActiveModifiers.add(scan)
+                if (states[scan] != KeyBarModState.Locked) {
+                    states[scan] = KeyBarModState.Armed
+                }
+                ensureWireDown(scan)
+            }
+        }
+    }
+
+    /** Atomically fires a single key wrapped in any Armed modifiers, preserving Locked/HoldChord mods. */
+    fun fireKey(scan: Int) {
+        promoteHeldModifiersForChord()
+        val armedToWrap = states.entries
+            .filter { it.value == KeyBarModState.Armed && it.key !in wireDownModifiers }
+            .map { it.key }
+        for (m in armedToWrap) onSendKey(m, true)
+        onTapKey(scan)
+        for (m in armedToWrap.asReversed()) onSendKey(m, false)
+        clearUnheldArmed()
+    }
+
+    /** Atomically fires a shortcut chord (e.g. Ctrl+C, Ctrl+Shift+Esc) while respecting active mods. */
+    fun fireChord(mods: List<Int>, scan: Int) {
+        promoteHeldModifiersForChord()
+        val armedToWrap = states.entries
+            .filter { it.value == KeyBarModState.Armed && it.key !in wireDownModifiers && it.key !in mods }
+            .map { it.key }
+        val chordModsToWrap = mods.filter { it !in wireDownModifiers }
+        val allToWrap = armedToWrap + chordModsToWrap
+        for (m in allToWrap) onSendKey(m, true)
+        onTapKey(scan)
+        for (m in allToWrap.asReversed()) onSendKey(m, false)
+        clearUnheldArmed()
+    }
+
+    /** Fires ASCII text as chord keys while modifiers are active, then clears Armed modifiers. */
+    fun fireModifierChordText(text: String) {
+        promoteHeldModifiersForChord()
+        val armedToWrap = states.entries
+            .filter { it.value == KeyBarModState.Armed && it.key !in wireDownModifiers }
+            .map { it.key }
+        for (m in armedToWrap) onSendKey(m, true)
+        for (ch in text) {
+            val scan = charToScan(ch)
+            if (scan != 0) onTapKey(scan) else onSendText(ch.toString())
+        }
+        for (m in armedToWrap.asReversed()) onSendKey(m, false)
+        clearUnheldArmed()
+    }
+
+    /** Clears one-shot Armed modifiers (zero wire packets since Armed never sent KeyDown). */
+    fun releaseArmed() {
+        clearUnheldArmed()
+    }
+
+    private fun clearUnheldArmed() {
+        val toClear = states.entries
+            .filter { it.value == KeyBarModState.Armed && it.key !in chordActiveModifiers && it.key !in wireDownModifiers }
+            .map { it.key }
+        for (m in toClear) {
+            states[m] = KeyBarModState.Off
+        }
+    }
+
+    /** Releases every modifier currently held on the wire and resets all UI states to Off. */
+    fun releaseAll() {
+        for (scan in wireDownModifiers.toList()) {
+            onSendKey(scan, false)
+        }
+        wireDownModifiers.clear()
+        pressedModifiers.clear()
+        chordActiveModifiers.clear()
+        lockedByHoldModifiers.clear()
+        for (scan in states.keys.toList()) {
+            states[scan] = KeyBarModState.Off
+        }
+    }
+}
+
+/** Half-open UTF-16 deletion span `[start, end)` inside the local composing buffer. */
 internal data class DraftDeleteSpan(val start: Int, val end: Int)
 
 /**
  * Whether `Activity.dispatchKeyEvent` should intercept a hardware keyboard event and send it
  * straight to the remote PC. Soft-keyboard / IME synthesized key events (`FLAG_SOFT_KEYBOARD`,
  * `deviceId <= 0`, or non-keyboard sources) and any event while a local `EditText` (such as
- * `RemoteDraftEditText`) has focus must never be hijacked.
+ * `RemoteDirectImeView`) has focus must never be hijacked.
  */
 internal fun shouldForwardHardwareKeyToRemote(
     isFullscreen: Boolean,
@@ -106,8 +284,9 @@ internal fun shouldForwardHardwareKeyToRemote(
 }
 
 /**
- * Computes the UTF-16 `[start, end)` range to remove inside a non-empty draft on Backspace
- * (`forward = false`) or Forward-Delete (`forward = true`), or `null` if nothing can be deleted.
+ * Computes the UTF-16 `[start, end)` range to remove inside a non-empty composing buffer on
+ * Backspace (`forward = false`) or Forward-Delete (`forward = true`), or `null` if nothing
+ * can be deleted.
  *
  * - Deletes the active selection if `rawSelStart != rawSelEnd`.
  * - Falls back to deleting from the end/start if selection indices are invalid (`< 0`).
@@ -160,15 +339,22 @@ internal fun selectedRangeForDeleteSurrounding(
 }
 
 /**
- * Visible single-line draft input box mounted in the top key bar.
- * Lets the user compose, inspect, and edit text locally (including Chinese IME candidates)
- * before sending it to the remote cursor, while still forwarding Backspace / Delete / Enter
- * directly to the remote PC whenever the draft is empty.
+ * Zero-draft invisible IME sink (P2.3).
+ *
+ * Hosts Android's native IME `InputConnection` without showing any intermediate draft box:
+ * - While the user is composing (e.g. Chinese pinyin candidates), the IME keeps its composing
+ *   span inside the hidden buffer so the native candidate strip works smoothly.
+ * - The instant text is committed (`commitText` or `finishComposingText`), it is forwarded
+ *   directly to the remote PC and the hidden buffer is cleared.
+ * - Backspace, Delete, Enter, Escape, and Tab go straight to the remote PC whenever no active
+ *   IME composition is in progress.
+ * - When a sticky modifier (Ctrl / Alt / Shift / Win) is armed or locked, single ASCII keys
+ *   are routed through `onModifierChordText` so shortcuts like Ctrl+C work from the phone IME.
  */
-internal class RemoteDraftEditText(context: Context) : EditText(context) {
+internal class RemoteDirectImeView(context: Context) : EditText(context) {
     interface Listener {
-        /** Sends composed draft text to the remote PC, optionally followed by Enter. */
-        fun onSendDraft(text: String, withEnter: Boolean)
+        /** Sends committed text straight to the remote PC, optionally followed by Enter. */
+        fun onCommitText(text: String, withEnter: Boolean = false)
 
         /** Sends a single hardware key scan code to the remote PC. */
         fun onKey(scan: Int)
@@ -179,50 +365,33 @@ internal class RemoteDraftEditText(context: Context) : EditText(context) {
         /** True while a sticky modifier (Ctrl / Alt / Win / Shift) is active. */
         fun modifierActive(): Boolean
 
-        /** Called when draft emptiness toggles (for highlighting the Send button). */
-        fun onHasTextChanged(hasText: Boolean)
-
-        /** Called when the user focuses/taps the draft box directly. */
+        /** Called when the sink gains focus. */
         fun onFocused()
     }
 
     var listener: Listener? = null
     private val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-    private var lastImeSubmitMs = 0L
-    private var lastCompact: Boolean? = null
+    private var lastImeEnterMs = 0L
 
     init {
         background = null
-        setTextColor(Color.WHITE)
-        setHintTextColor(0x8CFFFFFF.toInt())
-        hint = "输入要发送的文字…"
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+        setTextColor(Color.TRANSPARENT)
+        setHintTextColor(Color.TRANSPARENT)
+        highlightColor = Color.TRANSPARENT
+        isCursorVisible = false
         setSingleLine(true)
         maxLines = 1
-        gravity = Gravity.CENTER_VERTICAL or Gravity.START
         setPadding(0, 0, 0, 0)
-        isHorizontalFadingEdgeEnabled = true
+        alpha = 0f
+        isFocusable = true
+        isFocusableInTouchMode = true
         inputType = InputType.TYPE_CLASS_TEXT
-        imeOptions = EditorInfo.IME_ACTION_SEND or
+        imeOptions = EditorInfo.IME_ACTION_NONE or
             EditorInfo.IME_FLAG_NO_EXTRACT_UI or
             EditorInfo.IME_FLAG_NO_FULLSCREEN
 
-        addTextChangedListener(
-            object : TextWatcher {
-                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-                override fun afterTextChanged(s: Editable?) {
-                    listener?.onHasTextChanged(!s.isNullOrEmpty())
-                }
-            },
-        )
-
         setOnFocusChangeListener { _, hasFocus ->
             if (hasFocus) listener?.onFocused()
-        }
-
-        setOnClickListener {
-            listener?.onFocused()
         }
 
         setOnEditorActionListener { _, actionId, event ->
@@ -230,9 +399,10 @@ internal class RemoteDraftEditText(context: Context) : EditText(context) {
                 actionId == EditorInfo.IME_ACTION_DONE ||
                 actionId == EditorInfo.IME_ACTION_GO ||
                 actionId == EditorInfo.IME_ACTION_NEXT ||
+                actionId == EditorInfo.IME_ACTION_SEARCH ||
                 (actionId == EditorInfo.IME_NULL && (event == null || event.action == KeyEvent.ACTION_DOWN))
             if (isAction) {
-                submitDraft(withEnter = false, sendEnterWhenEmpty = true, fromIme = true)
+                flushPendingAndEnter(fromIme = true)
                 true
             } else {
                 false
@@ -240,13 +410,7 @@ internal class RemoteDraftEditText(context: Context) : EditText(context) {
         }
     }
 
-    fun setCompactStyle(compact: Boolean) {
-        if (lastCompact == compact) return
-        lastCompact = compact
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, if (compact) 13f else 14f)
-    }
-
-    private fun deleteDraftLocally(forward: Boolean): Boolean {
+    private fun deleteComposingLocally(forward: Boolean): Boolean {
         val e = editableText ?: return false
         val span = computeDraftDeleteRange(
             text = e,
@@ -258,25 +422,25 @@ internal class RemoteDraftEditText(context: Context) : EditText(context) {
         return true
     }
 
-    fun submitDraft(withEnter: Boolean, sendEnterWhenEmpty: Boolean = withEnter, fromIme: Boolean = false) {
+    private fun flushPendingAndEnter(fromIme: Boolean) {
         if (fromIme) {
             val now = SystemClock.uptimeMillis()
-            if (now - lastImeSubmitMs < 70L) return
-            lastImeSubmitMs = now
+            if (now - lastImeEnterMs < 70L) return
+            lastImeEnterMs = now
         }
-        val content = text?.toString().orEmpty()
-        if (content.isNotEmpty()) {
-            setText("")
+        val pending = editableText?.toString().orEmpty()
+        if (pending.isNotEmpty()) {
+            editableText?.clear()
             imm.restartInput(this)
-            listener?.onSendDraft(content, withEnter)
-        } else if (sendEnterWhenEmpty) {
+            listener?.onCommitText(pending, withEnter = true)
+        } else {
             listener?.onKey(Scan.ENTER)
         }
     }
 
-    fun clearDraft() {
-        if (!text.isNullOrEmpty()) {
-            setText("")
+    fun clearBuffer() {
+        if (!editableText.isNullOrEmpty()) {
+            editableText?.clear()
             imm.restartInput(this)
         }
     }
@@ -285,7 +449,7 @@ internal class RemoteDraftEditText(context: Context) : EditText(context) {
         requestFocus()
         post {
             requestFocus()
-            imm.showSoftInput(this, 0)
+            imm.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
         }
     }
 
@@ -297,22 +461,22 @@ internal class RemoteDraftEditText(context: Context) : EditText(context) {
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         when (keyCode) {
             KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
-                submitDraft(withEnter = false, sendEnterWhenEmpty = true, fromIme = true)
+                flushPendingAndEnter(fromIme = true)
                 return true
             }
             KeyEvent.KEYCODE_DEL -> {
-                if (text.isNullOrEmpty()) {
+                if (editableText.isNullOrEmpty()) {
                     listener?.onKey(Scan.BACKSPACE)
                 } else {
-                    deleteDraftLocally(forward = false)
+                    deleteComposingLocally(forward = false)
                 }
                 return true
             }
             KeyEvent.KEYCODE_FORWARD_DEL -> {
-                if (text.isNullOrEmpty()) {
+                if (editableText.isNullOrEmpty()) {
                     listener?.onKey(Scan.DELETE)
                 } else {
-                    deleteDraftLocally(forward = true)
+                    deleteComposingLocally(forward = true)
                 }
                 return true
             }
@@ -330,9 +494,8 @@ internal class RemoteDraftEditText(context: Context) : EditText(context) {
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
         val base = super.onCreateInputConnection(outAttrs) ?: return null
-        // Keep IME action label crisp ("Send") without allowing full-screen extract takeover.
         outAttrs.imeOptions = (outAttrs.imeOptions and EditorInfo.IME_MASK_ACTION.inv()) or
-            EditorInfo.IME_ACTION_SEND or
+            EditorInfo.IME_ACTION_NONE or
             EditorInfo.IME_FLAG_NO_EXTRACT_UI or
             EditorInfo.IME_FLAG_NO_FULLSCREEN
         return object : InputConnectionWrapper(base, true) {
@@ -343,7 +506,7 @@ internal class RemoteDraftEditText(context: Context) : EditText(context) {
                 afterLength: Int,
                 fallback: () -> Boolean,
             ): Boolean {
-                if (text.isNullOrEmpty()) {
+                if (editableText.isNullOrEmpty()) {
                     repeat(beforeLength.coerceIn(0, 64)) { listener?.onKey(Scan.BACKSPACE) }
                     repeat(afterLength.coerceIn(0, 64)) { listener?.onKey(Scan.DELETE) }
                     return true
@@ -375,10 +538,10 @@ internal class RemoteDraftEditText(context: Context) : EditText(context) {
                 return fallback()
             }
 
-            private fun deleteInDraftBatched(forward: Boolean) {
+            private fun deleteInBufferBatched(forward: Boolean) {
                 beginBatchEdit()
                 try {
-                    deleteDraftLocally(forward)
+                    deleteComposingLocally(forward)
                 } finally {
                     endBatchEdit()
                 }
@@ -395,20 +558,53 @@ internal class RemoteDraftEditText(context: Context) : EditText(context) {
                 }
 
             override fun commitText(txt: CharSequence?, newCursorPosition: Int): Boolean {
-                val l = listener
-                if (l != null && l.modifierActive() && text.isNullOrEmpty() && !txt.isNullOrEmpty()) {
-                    l.onModifierChordText(txt.toString())
-                    post { imm.restartInput(this@RemoteDraftEditText) }
-                    return true
+                val l = listener ?: return super.commitText(txt, newCursorPosition)
+                val committed = txt?.toString().orEmpty()
+                // Clear any active composing span so text never accumulates in the hidden buffer.
+                if (!editableText.isNullOrEmpty()) {
+                    beginBatchEdit()
+                    try {
+                        editableText?.clear()
+                    } finally {
+                        endBatchEdit()
+                    }
                 }
-                return super.commitText(txt, newCursorPosition)
+                if (committed.isNotEmpty()) {
+                    if (l.modifierActive()) {
+                        l.onModifierChordText(committed)
+                        post { imm.restartInput(this@RemoteDirectImeView) }
+                    } else {
+                        l.onCommitText(committed, withEnter = false)
+                    }
+                }
+                return true
+            }
+
+            override fun finishComposingText(): Boolean {
+                val res = super.finishComposingText()
+                val l = listener
+                val pending = editableText?.toString().orEmpty()
+                if (l != null && pending.isNotEmpty()) {
+                    beginBatchEdit()
+                    try {
+                        editableText?.clear()
+                    } finally {
+                        endBatchEdit()
+                    }
+                    if (l.modifierActive()) {
+                        l.onModifierChordText(pending)
+                    } else {
+                        l.onCommitText(pending, withEnter = false)
+                    }
+                }
+                return res
             }
 
             override fun setComposingText(txt: CharSequence?, newCursorPosition: Int): Boolean {
                 val l = listener
-                if (l != null && l.modifierActive() && text.isNullOrEmpty() && txt != null && txt.length == 1 && txt[0].code < 128) {
+                if (l != null && l.modifierActive() && editableText.isNullOrEmpty() && txt != null && txt.length == 1 && txt[0].code < 128) {
                     l.onModifierChordText(txt.toString())
-                    post { imm.restartInput(this@RemoteDraftEditText) }
+                    post { imm.restartInput(this@RemoteDirectImeView) }
                     return true
                 }
                 return super.setComposingText(txt, newCursorPosition)
@@ -418,9 +614,9 @@ internal class RemoteDraftEditText(context: Context) : EditText(context) {
                 when (event.keyCode) {
                     KeyEvent.KEYCODE_DEL -> {
                         if (event.action == KeyEvent.ACTION_DOWN) {
-                            if (!text.isNullOrEmpty()) {
+                            if (!editableText.isNullOrEmpty()) {
                                 consumedLocalDeleteDown = true
-                                deleteInDraftBatched(forward = false)
+                                deleteInBufferBatched(forward = false)
                             } else if (!consumedLocalDeleteDown || event.repeatCount == 0) {
                                 consumedLocalDeleteDown = false
                                 listener?.onKey(Scan.BACKSPACE)
@@ -432,9 +628,9 @@ internal class RemoteDraftEditText(context: Context) : EditText(context) {
                     }
                     KeyEvent.KEYCODE_FORWARD_DEL -> {
                         if (event.action == KeyEvent.ACTION_DOWN) {
-                            if (!text.isNullOrEmpty()) {
+                            if (!editableText.isNullOrEmpty()) {
                                 consumedLocalDeleteDown = true
-                                deleteInDraftBatched(forward = true)
+                                deleteInBufferBatched(forward = true)
                             } else if (!consumedLocalDeleteDown || event.repeatCount == 0) {
                                 consumedLocalDeleteDown = false
                                 listener?.onKey(Scan.DELETE)
@@ -446,7 +642,7 @@ internal class RemoteDraftEditText(context: Context) : EditText(context) {
                     }
                     KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
                         if (event.action == KeyEvent.ACTION_DOWN) {
-                            submitDraft(withEnter = false, sendEnterWhenEmpty = true, fromIme = true)
+                            flushPendingAndEnter(fromIme = true)
                         }
                         return true
                     }
@@ -468,4 +664,3 @@ internal class RemoteDraftEditText(context: Context) : EditText(context) {
         }
     }
 }
-

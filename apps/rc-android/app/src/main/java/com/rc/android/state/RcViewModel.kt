@@ -23,6 +23,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.rc.android.audio.AudioPlayer
+import com.rc.android.input.ExternalMouseState
 import com.rc.android.input.GamepadController
 import com.rc.android.model.AppLanguage
 import com.rc.android.model.AppLayer
@@ -788,6 +789,20 @@ class RcViewModel : ViewModel(), NativeCallback {
         syncHostQuality()
     }
 
+    fun moveWindowToMonitor(window: RunningWindowItem, monitorIndex: Int) {
+        val targetIdx = monitorIndex.coerceIn(0, 255)
+        _ui.update { st ->
+            st.copy(
+                windows = st.windows.map { w ->
+                    if (w.hwnd == window.hwnd) w.copy(monitor = targetIdx, minimized = false) else w
+                },
+            )
+        }
+        sessionCtrlExecutor.execute {
+            RcNative.nativeMoveWindowToMonitor(window.hwnd, targetIdx)
+        }
+    }
+
     fun setQuality(transform: (QualityPrefs) -> QualityPrefs) {
         val prev = _ui.value.quality
         val next = transform(prev)
@@ -799,7 +814,8 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
         if (next.resPreset != prev.resPreset ||
             next.fpsPreset != prev.fpsPreset ||
-            next.mbpsPreset != prev.mbpsPreset
+            next.mbpsPreset != prev.mbpsPreset ||
+            next.yuv444 != prev.yuv444
         ) {
             syncHostQuality()
         }
@@ -969,7 +985,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             val autoFps = q.fpsPreset == 0
             val fps = if (autoFps) 60 else q.fpsPreset.coerceIn(15, 240)
             val kbps = if (q.mbpsPreset <= 0) 0 else q.mbpsPreset * 1000
-            RcNative.nativeSetQuality(fitW, fitH, shortSide, fps, kbps, false, autoFps)
+            RcNative.nativeSetQuality(fitW, fitH, shortSide, fps, kbps, q.yuv444, autoFps)
         }
     }
 
@@ -978,12 +994,14 @@ class RcViewModel : ViewModel(), NativeCallback {
         val rawRes = sp.getInt("res", 0)
         val rawFps = sp.getInt("fps", 0)
         val rawMbps = sp.getInt("mbps", 0)
+        val rawYuv444 = sp.getBoolean("yuv444", false)
         val rawRelayOnly = sp.getBoolean("relay_only", false)
         val rawShowStatsHud = sp.getBoolean("show_stats_hud", false)
         return QualityPrefs(
             resPreset = if (rawRes in setOf(0, 1, 1440, 1080, 720)) rawRes else 0,
-            fpsPreset = if (rawFps in setOf(0, 30, 60, 120, 144)) rawFps else 0,
-            mbpsPreset = if (rawMbps in setOf(0, 10, 20, 40, 80)) rawMbps else 0,
+            fpsPreset = if (rawFps in setOf(0, 30, 60, 90, 120, 144)) rawFps else 0,
+            mbpsPreset = if (rawMbps in setOf(0, 5, 10, 20, 40, 80)) rawMbps else 0,
+            yuv444 = rawYuv444,
             relayOnly = rawRelayOnly,
             showStatsHud = rawShowStatsHud,
         )
@@ -994,6 +1012,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             .putInt("res", q.resPreset)
             .putInt("fps", q.fpsPreset)
             .putInt("mbps", q.mbpsPreset)
+            .putBoolean("yuv444", q.yuv444)
             .putBoolean("relay_only", q.relayOnly)
             .putBoolean("show_stats_hud", q.showStatsHud)
             .apply()
@@ -1018,9 +1037,25 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
+    val externalMouseState = ExternalMouseState()
+
     fun sendMouseButton(button: Int, down: Boolean) {
         RcNative.nativeSendMouseButton(button, down)
     }
+
+    fun recordMouseSecondaryOrBackMotion(nowMs: Long) {
+        externalMouseState.recordSecondaryOrBackMotion(nowMs)
+    }
+
+    fun recordMouseForwardMotion(nowMs: Long) {
+        externalMouseState.recordForwardMotion(nowMs)
+    }
+
+    fun handleMouseBackKey(isDown: Boolean, isRepeat: Boolean, nowMs: Long): Boolean =
+        externalMouseState.handleMouseBackKey(isDown, isRepeat, nowMs, ::sendMouseButton)
+
+    fun handleMouseForwardKey(isDown: Boolean, isRepeat: Boolean, nowMs: Long): Boolean =
+        externalMouseState.handleMouseForwardKey(isDown, isRepeat, nowMs, ::sendMouseButton)
 
     fun sendPen(
         phase: Int,
@@ -1112,6 +1147,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     // Input calls only queue a message: they run right here so keys, text and
     // sticky-modifier releases reach the host in the order they were made.
     fun releaseAllInput() {
+        externalMouseState.releaseAll(::sendMouseButton)
         RcNative.nativeReleaseAll()
     }
 

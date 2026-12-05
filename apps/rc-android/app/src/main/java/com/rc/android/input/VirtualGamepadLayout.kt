@@ -13,6 +13,7 @@ import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 enum class HapticStyle(val key: String, val labelZh: String, val labelEn: String) {
+    OFF("off", "关", "Off"),
     CRISP("crisp", "清脆", "Crisp"),
     SOFT("soft", "柔和", "Soft"),
     HEAVY("heavy", "厚重", "Heavy"),
@@ -52,13 +53,15 @@ enum class GamepadControlId(val key: String, val labelZh: String, val labelEn: S
 
     fun label(isZh: Boolean): String = if (isZh) labelZh else labelEn
 
+    val isStick: Boolean get() = this == LEFT_STICK || this == RIGHT_STICK
+
     companion object {
         fun fromKey(key: String): GamepadControlId? = entries.firstOrNull { it.key == key }
     }
 }
 
 /**
- * Normalized placement of a control group inside the overlay canvas.
+ * Normalized placement and per-control haptic settings inside the overlay canvas.
  * [x] and [y] represent the control center in `[0f, 1f]` of available width/height.
  */
 data class ControlPlacement(
@@ -66,11 +69,14 @@ data class ControlPlacement(
     val y: Float,
     val scale: Float = 1f,
     val visible: Boolean = true,
+    val hapticStyle: HapticStyle = HapticStyle.CRISP,
+    val hapticStrength: Float = 0.60f,
 ) {
     fun clamped(): ControlPlacement = copy(
         x = x.coerceIn(0.04f, 0.96f),
         y = y.coerceIn(0.06f, 0.94f),
         scale = scale.coerceIn(MIN_SCALE, MAX_SCALE),
+        hapticStrength = hapticStrength.coerceIn(0f, 1f),
     )
 
     companion object {
@@ -86,13 +92,30 @@ data class VirtualGamepadLayoutConfig(
     val rumbleStrength: Float = DEFAULT_RUMBLE_STRENGTH,
     val hapticStyle: HapticStyle = HapticStyle.CRISP,
     val stickEdgeHaptic: Boolean = true,
+    val lockTouch: Boolean = false,
+    val pureGamepadMode: Boolean = false,
     val controls: Map<GamepadControlId, ControlPlacement>,
 ) {
+    val effectiveLockTouch: Boolean get() = lockTouch || pureGamepadMode
+
     fun placement(id: GamepadControlId): ControlPlacement =
         controls[id] ?: defaultLandscape().controls.getValue(id)
 
     fun withControl(id: GamepadControlId, placement: ControlPlacement): VirtualGamepadLayoutConfig =
         copy(controls = controls + (id to placement.clamped()))
+
+    fun withAllButtonHaptics(style: HapticStyle, strength: Float): VirtualGamepadLayoutConfig {
+        val clampedStr = strength.coerceIn(0f, 1f)
+        val updated = controls.mapValues { (id, p) ->
+            if (id.isStick) p else p.copy(hapticStyle = style, hapticStrength = clampedStr)
+        }
+        return copy(
+            controls = updated,
+            hapticStyle = style,
+            hapticStrength = clampedStr,
+            haptic = style != HapticStyle.OFF && clampedStr > 0.01f,
+        )
+    }
 
     fun withAlpha(next: Float): VirtualGamepadLayoutConfig =
         copy(alpha = next.coerceIn(MIN_ALPHA, MAX_ALPHA))
@@ -110,13 +133,15 @@ data class VirtualGamepadLayoutConfig(
         sb.append(
             String.format(
                 Locale.US,
-                "alpha=%.4f;haptic=%d;haptic_str=%.4f;rumble_str=%.4f;haptic_style=%s;stick_edge=%d",
+                "alpha=%.4f;haptic=%d;haptic_str=%.4f;rumble_str=%.4f;haptic_style=%s;stick_edge=%d;lock_touch=%d;pure_gp=%d",
                 alpha,
-                if (hapticStrength > 0.01f) 1 else 0,
+                if (haptic && hapticStrength > 0.01f) 1 else 0,
                 hapticStrength,
                 rumbleStrength,
                 hapticStyle.key,
                 if (stickEdgeHaptic) 1 else 0,
+                if (lockTouch) 1 else 0,
+                if (pureGamepadMode) 1 else 0,
             ),
         )
         for ((id, p) in controls) {
@@ -124,12 +149,14 @@ data class VirtualGamepadLayoutConfig(
             sb.append(
                 String.format(
                     Locale.US,
-                    "%s=%.4f,%.4f,%.4f,%d",
+                    "%s=%.4f,%.4f,%.4f,%d,%s,%.4f",
                     id.key,
                     p.x,
                     p.y,
                     p.scale,
                     if (p.visible) 1 else 0,
+                    p.hapticStyle.key,
+                    p.hapticStrength,
                 ),
             )
         }
@@ -137,7 +164,7 @@ data class VirtualGamepadLayoutConfig(
     }
 
     companion object {
-        const val MIN_ALPHA = 0.25f
+        const val MIN_ALPHA = 0.0f
         const val MAX_ALPHA = 1.0f
         const val DEFAULT_ALPHA = 0.85f
         const val DEFAULT_HAPTIC_STRENGTH = 0.60f
@@ -151,16 +178,18 @@ data class VirtualGamepadLayoutConfig(
             rumbleStrength = DEFAULT_RUMBLE_STRENGTH,
             hapticStyle = HapticStyle.CRISP,
             stickEdgeHaptic = true,
+            lockTouch = false,
+            pureGamepadMode = false,
             controls = mapOf(
-                GamepadControlId.LEFT_SHOULDERS to ControlPlacement(0.11f, 0.24f, 1.0f, true),
-                GamepadControlId.RIGHT_SHOULDERS to ControlPlacement(0.89f, 0.24f, 1.0f, true),
-                GamepadControlId.LEFT_STICK to ControlPlacement(0.11f, 0.74f, 1.0f, true),
-                GamepadControlId.DPAD to ControlPlacement(0.27f, 0.78f, 0.95f, true),
-                GamepadControlId.RIGHT_STICK to ControlPlacement(0.73f, 0.78f, 0.95f, true),
-                GamepadControlId.ABXY to ControlPlacement(0.89f, 0.74f, 1.0f, true),
-                GamepadControlId.MENU_KEYS to ControlPlacement(0.50f, 0.90f, 1.0f, true),
-                GamepadControlId.L3 to ControlPlacement(0.08f, 0.48f, 0.95f, false),
-                GamepadControlId.R3 to ControlPlacement(0.92f, 0.48f, 0.95f, false),
+                GamepadControlId.LEFT_SHOULDERS to ControlPlacement(0.11f, 0.24f, 1.0f, true, HapticStyle.HEAVY, 0.75f),
+                GamepadControlId.RIGHT_SHOULDERS to ControlPlacement(0.89f, 0.24f, 1.0f, true, HapticStyle.HEAVY, 0.75f),
+                GamepadControlId.LEFT_STICK to ControlPlacement(0.11f, 0.74f, 1.0f, true, HapticStyle.CRISP, 0.55f),
+                GamepadControlId.DPAD to ControlPlacement(0.27f, 0.78f, 0.95f, true, HapticStyle.CRISP, 0.60f),
+                GamepadControlId.RIGHT_STICK to ControlPlacement(0.73f, 0.78f, 0.95f, true, HapticStyle.CRISP, 0.55f),
+                GamepadControlId.ABXY to ControlPlacement(0.89f, 0.74f, 1.0f, true, HapticStyle.CRISP, 0.60f),
+                GamepadControlId.MENU_KEYS to ControlPlacement(0.50f, 0.90f, 1.0f, true, HapticStyle.SOFT, 0.50f),
+                GamepadControlId.L3 to ControlPlacement(0.08f, 0.48f, 0.95f, false, HapticStyle.HEAVY, 0.80f),
+                GamepadControlId.R3 to ControlPlacement(0.92f, 0.48f, 0.95f, false, HapticStyle.HEAVY, 0.80f),
             ),
         )
 
@@ -168,16 +197,22 @@ data class VirtualGamepadLayoutConfig(
         fun defaultPortrait(): VirtualGamepadLayoutConfig = VirtualGamepadLayoutConfig(
             alpha = DEFAULT_ALPHA,
             haptic = true,
+            hapticStrength = DEFAULT_HAPTIC_STRENGTH,
+            rumbleStrength = DEFAULT_RUMBLE_STRENGTH,
+            hapticStyle = HapticStyle.CRISP,
+            stickEdgeHaptic = true,
+            lockTouch = false,
+            pureGamepadMode = false,
             controls = mapOf(
-                GamepadControlId.LEFT_SHOULDERS to ControlPlacement(0.22f, 0.14f, 0.95f, true),
-                GamepadControlId.RIGHT_SHOULDERS to ControlPlacement(0.78f, 0.14f, 0.95f, true),
-                GamepadControlId.MENU_KEYS to ControlPlacement(0.50f, 0.20f, 0.95f, true),
-                GamepadControlId.DPAD to ControlPlacement(0.20f, 0.71f, 0.92f, true),
-                GamepadControlId.LEFT_STICK to ControlPlacement(0.20f, 0.88f, 1.0f, true),
-                GamepadControlId.RIGHT_STICK to ControlPlacement(0.80f, 0.71f, 0.90f, true),
-                GamepadControlId.ABXY to ControlPlacement(0.80f, 0.88f, 1.0f, true),
-                GamepadControlId.L3 to ControlPlacement(0.45f, 0.74f, 0.90f, false),
-                GamepadControlId.R3 to ControlPlacement(0.55f, 0.74f, 0.90f, false),
+                GamepadControlId.LEFT_SHOULDERS to ControlPlacement(0.22f, 0.14f, 0.95f, true, HapticStyle.HEAVY, 0.75f),
+                GamepadControlId.RIGHT_SHOULDERS to ControlPlacement(0.78f, 0.14f, 0.95f, true, HapticStyle.HEAVY, 0.75f),
+                GamepadControlId.MENU_KEYS to ControlPlacement(0.50f, 0.20f, 0.95f, true, HapticStyle.SOFT, 0.50f),
+                GamepadControlId.DPAD to ControlPlacement(0.20f, 0.71f, 0.92f, true, HapticStyle.CRISP, 0.60f),
+                GamepadControlId.LEFT_STICK to ControlPlacement(0.20f, 0.88f, 1.0f, true, HapticStyle.CRISP, 0.55f),
+                GamepadControlId.RIGHT_STICK to ControlPlacement(0.80f, 0.71f, 0.90f, true, HapticStyle.CRISP, 0.55f),
+                GamepadControlId.ABXY to ControlPlacement(0.80f, 0.88f, 1.0f, true, HapticStyle.CRISP, 0.60f),
+                GamepadControlId.L3 to ControlPlacement(0.45f, 0.74f, 0.90f, false, HapticStyle.HEAVY, 0.80f),
+                GamepadControlId.R3 to ControlPlacement(0.55f, 0.74f, 0.90f, false, HapticStyle.HEAVY, 0.80f),
             ),
         )
 
@@ -194,6 +229,8 @@ data class VirtualGamepadLayoutConfig(
             var rumbleStrength = base.rumbleStrength
             var hapticStyle = base.hapticStyle
             var stickEdgeHaptic = base.stickEdgeHaptic
+            var lockTouch = base.lockTouch
+            var pureGamepadMode = base.pureGamepadMode
             val merged = base.controls.toMutableMap()
             for (entry in raw.split(';')) {
                 val eq = entry.indexOf('=')
@@ -210,6 +247,8 @@ data class VirtualGamepadLayoutConfig(
                     "rumble_str" -> value.toFloatOrNull()?.let { rumbleStrength = it.coerceIn(0f, 1f) }
                     "haptic_style" -> hapticStyle = HapticStyle.fromKey(value)
                     "stick_edge" -> stickEdgeHaptic = (value == "1" || value.equals("true", ignoreCase = true))
+                    "lock_touch" -> lockTouch = (value == "1" || value.equals("true", ignoreCase = true))
+                    "pure_gp" -> pureGamepadMode = (value == "1" || value.equals("true", ignoreCase = true))
                     else -> {
                         val id = GamepadControlId.fromKey(key) ?: continue
                         val parts = value.split(',')
@@ -220,6 +259,8 @@ data class VirtualGamepadLayoutConfig(
                             y = parts[1].toFloatOrNull() ?: fallback.y,
                             scale = parts[2].toFloatOrNull() ?: fallback.scale,
                             visible = parts[3] == "1" || parts[3].equals("true", ignoreCase = true),
+                            hapticStyle = if (parts.size >= 5) HapticStyle.fromKey(parts[4]) else fallback.hapticStyle,
+                            hapticStrength = if (parts.size >= 6) (parts[5].toFloatOrNull() ?: fallback.hapticStrength) else fallback.hapticStrength,
                         ).clamped()
                     }
                 }
@@ -229,11 +270,13 @@ data class VirtualGamepadLayoutConfig(
             }
             return VirtualGamepadLayoutConfig(
                 alpha = alpha,
-                haptic = hapticStrength > 0.01f,
+                haptic = haptic && hapticStrength > 0.01f,
                 hapticStrength = hapticStrength,
                 rumbleStrength = rumbleStrength,
                 hapticStyle = hapticStyle,
                 stickEdgeHaptic = stickEdgeHaptic,
+                lockTouch = lockTouch,
+                pureGamepadMode = pureGamepadMode,
                 controls = merged,
             )
         }
@@ -313,7 +356,7 @@ object VirtualGamepadHaptics {
         style: HapticStyle,
         preview: Boolean = false,
     ) {
-        if (strength <= 0.01f) return
+        if (style == HapticStyle.OFF || strength <= 0.01f) return
         if (!preview && isRumbleActive()) return
         runCatching {
             val vib = getVibrator(context) ?: return
@@ -345,6 +388,7 @@ object VirtualGamepadHaptics {
             }
 
             val baseMs = when (style) {
+                HapticStyle.OFF -> 0f
                 HapticStyle.CRISP -> 10f
                 HapticStyle.SOFT -> 7f
                 HapticStyle.HEAVY -> 20f

@@ -722,8 +722,11 @@ html[data-theme="glass-light"] .dock .t.all .ap { background: linear-gradient(16
 /* ================= V2 全屏升级样式（流体胶囊 + 底部吸附键盘 + 自适应控制中心 + PiP） ================= */
 .cap {
   top: 0 !important; left: 0 !important; transform: translate3d(0,0,0);
-  transition: opacity .24s ease, height .24s var(--spring), transform .26s cubic-bezier(.22,1,.36,1), border-radius .2s ease;
+  transition: opacity .22s ease, border-radius .18s ease;
   touch-action: none; will-change: transform, opacity;
+}
+.cap.snapping {
+  transition: opacity .22s ease, transform .24s cubic-bezier(.22,1,.36,1), border-radius .18s ease;
 }
 .cap.dragging {
   transition: opacity .12s ease !important;
@@ -4118,7 +4121,7 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
   const origRender = render;
   render = function() {
     origRender();
-    if (A.layer === 'full') requestAnimationFrame(positionCapsule);
+    if (A.layer === 'full') positionCapsule();
   };
 
   let CAPD = null, WD = null, SCRUB = null, PIPD = null;
@@ -4217,12 +4220,25 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
         if (ed === 'l' || ed === 'r') {
           cs.nx = ed === 'l' ? 0.04 : 0.96; cs.ny = (y + ch / 2) / sh;
           if (cs.shape === 'bar') cs.orient = 'v';
-          toast(ed === 'l' ? '贴左磁吸 · 自动竖排' : '贴右磁吸 · 自动竖排');
+          if (A.full.capEdgeHide !== false) {
+            cs.peek = ed;
+            toast('已贴边缩为光条 · 轻触弹回');
+          } else {
+            cs.peek = null;
+            toast(ed === 'l' ? '贴左磁吸 · 自动竖排' : '贴右磁吸 · 自动竖排');
+          }
         } else if (ed === 't' || ed === 'b') {
           cs.nx = (x + cw / 2) / sw; cs.ny = ed === 't' ? (A.form === 'portrait' ? 0.085 : 0.08) : 0.94;
           if (cs.shape === 'bar') cs.orient = 'h';
-          toast(ed === 't' ? '贴顶磁吸 · 自动横排' : '贴底磁吸 · 拇指区');
+          if (A.full.capEdgeHide !== false) {
+            cs.peek = ed;
+            toast('已贴边缩为光条 · 轻触弹回');
+          } else {
+            cs.peek = null;
+            toast(ed === 't' ? '贴顶磁吸 · 自动横排' : '贴底磁吸 · 拇指区');
+          }
         } else {
+          cs.peek = null;
           cs.nx = (x + cw / 2) / sw; cs.ny = (y + ch / 2) / sh;
         }
         capJustDragged = true; setTimeout(() => { capJustDragged = false; }, 120);
@@ -4421,7 +4437,9 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
     if (f.mode === 'multi') {
       h = h.replace(ic('touch') + `<span class="cap-t">${t('directTouch')}</span>`, ic('touch') + `<span class="cap-t">多点触控</span>`);
     }
-    // Remove extra peek button on capsule to keep ultra-clean 5-button Apple bar
+    // Remove 6-dot drag grip (whole capsule is directly draggable; keep '<' as leftmost Back)
+    h = h.replace(/<div class="cap-grip"[\s\S]*?<\/div>/, '');
+    // Remove extra peek button on capsule to keep ultra-clean Apple bar
     h = h.replace(/<div class="b lp ic" title="贴边半藏"[\s\S]*?<\/div>/, '');
     // Inject Virtual Gamepad overlay inside #fullv before closing </div>
     const gp = gpOverlayHtml();
@@ -4468,6 +4486,10 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
         <div class="p2-nav" onclick="A.full.menuPage='gp';render()">
           <div class="p2-nav-l"><span class="p2-nav-ic">${P2IC.gp}</span><div><div class="p2-nav-t">虚拟手柄与键位</div><div class="p2-nav-s">Xbox 叠加层 · 自定义按键布局</div></div></div>
           <div class="p2-nav-r"><span>${f.gamepad ? '已开启' : '已关闭'}</span>${P2IC.chev}</div>
+        </div>
+        <div class="p2-nav" onclick="A.full.menuPage='ctl';render()">
+          <div class="p2-nav-l"><span class="p2-nav-ic">${P2IC.disp}</span><div><div class="p2-nav-t">悬浮胶囊与操控</div><div class="p2-nav-s">胶囊形态 · 辅助滚轮 · 平移摇杆 · 画中画</div></div></div>
+          <div class="p2-nav-r"><span>${capSt().shape === 'orb' ? '圆球' : capSt().orient === 'v' ? '竖排' : '横排'}</span>${P2IC.chev}</div>
         </div>
         <div class="p2-nav" onclick="A.full.menuPage='sec';render()">
           <div class="p2-nav-l"><span class="p2-nav-ic">${P2IC.sec}</span><div><div class="p2-nav-t">安全与隐私</div><div class="p2-nav-s">隐私屏 · 自动锁屏 · 系统控制</div></div></div>
@@ -4531,6 +4553,27 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
         <div class="p2-row"><div class="p2-row-l"><div class="p2-row-t">按键震动反馈</div></div><span class="p2-sw ${f.gpHaptic ? 'on' : ''}" onclick="A.full.gpHaptic=!A.full.gpHaptic;render()"></span></div>
         <div class="p2-sep"></div>
         <div class="p2-row"><div class="p2-row-l"><div class="p2-row-t">ViGEm 虚拟手柄驱动</div><div class="p2-row-s">主机已就绪，支持游戏直连</div></div><span class="p2-vd-badge">已就绪</span></div>
+      </div>`;
+    }
+
+    if (pg === 'ctl') {
+      const cs = capSt();
+      return `<div class="menu glass dk p2-menu" data-k="menu" onclick="event.stopPropagation()">
+        ${subHd('悬浮胶囊与操控')}
+        <div class="mlab">流体胶囊形态（横竖屏独立记忆）</div>
+        <div class="mseg" data-glide="p2-capshape"><i class="thumb"></i>
+          <span class="${cs.shape==='bar'&&cs.orient==='h'?'on':''}" onclick="setCapShape('bar','h')">横排</span>
+          <span class="${cs.shape==='bar'&&cs.orient==='v'?'on':''}" onclick="setCapShape('bar','v')">竖排</span>
+          <span class="${cs.shape==='orb'?'on':''}" onclick="setCapShape('orb','h')">极简圆球</span>
+        </div>
+        <div class="p2-row" style="margin-top:8px"><div class="p2-row-l"><div class="p2-row-t">胶囊贴边缩为光条</div><div class="p2-row-s">拖到屏幕边缘自动藏成光条，轻触弹回</div></div><span class="p2-sw ${f.capEdgeHide !== false ? 'on' : ''}" onclick="p24ToggleEdgeHide()"></span></div>
+        <div class="p2-sep"></div>
+        <div class="aud"><div class="mlab">触控板指针灵敏度</div><div class="vol"><input type="range" min="0.6" max="2.6" step="0.1" value="${f.sens}" style="--p:${Math.round((f.sens-0.6)/2*100)}" oninput="A.full.sens=+this.value;render()"><span class="pct">${f.sens.toFixed(1)}×</span></div></div>
+        <div class="p2-row"><div class="p2-row-l"><div class="p2-row-t">辅助滚轮</div><div class="p2-row-s">右下角悬浮滚轮，单指顺滑滚动</div></div><span class="p2-sw ${f.showWheel ? 'on' : ''}" onclick="toggleWheelWidget()"></span></div>
+        <div class="p2-row"><div class="p2-row-l"><div class="p2-row-t">平移摇杆</div><div class="p2-row-s">左下角悬浮摇杆，放大时平移画面</div></div><span class="p2-sw ${f.showJoy ? 'on' : ''}" onclick="toggleJoyWidget()"></span></div>
+        <div class="p2-sep"></div>
+        <button class="p2-action-row" onclick="togglePip()"><span>进入画中画模式</span><span style="opacity:.55">小窗悬浮</span></button>
+        <button class="p2-action-row" onclick="resetCapPos()"><span>重置悬浮胶囊位置</span><span style="opacity:.55">顶部中央</span></button>
       </div>`;
     }
 
@@ -4970,27 +5013,6 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
       return h;
     }
 
-    if (pg === 'gp') {
-      const f = A.full, cfg = f.gpCfg;
-      const alphaPct = Math.round(cfg.alpha * 100);
-      const hapPct = Math.round(cfg.hapticStrength * 100);
-      const rumPct = Math.round(cfg.rumbleStrength * 100);
-      return `<div class="menu glass dk p2-menu" data-k="menu" onclick="event.stopPropagation()">
-        <div class="p2-mhd">
-          <div class="p2-mhd-l"><span class="p2-back" onclick="A.full.menuPage='root';render()">‹ 返回</span><span class="p2-mhd-title">虚拟手柄与键位</span></div>
-        </div>
-        <div class="p2-row"><div class="p2-row-l"><div class="p2-row-t">显示虚拟手柄</div><div class="p2-row-s">Xbox 360 映射（9 组可调键位 · 横竖屏独立）</div></div><span class="p2-sw ${f.gamepad ? 'on' : ''}" onclick="p2ToggleGamepad()"></span></div>
-        <div style="margin:6px 0 10px"><button class="p2-action-row" onclick="p2StartGpEdit()"><span>编辑按键布局</span><span style="opacity:.6;font-size:11.5px">拖动 · 大小 · 显隐 · 重置 ›</span></button></div>
-        <div class="aud"><div class="mlab">整体透明度</div><div class="vol"><input type="range" min="25" max="100" value="${alphaPct}" style="--p:${Math.round((alphaPct-25)/75*100)}" oninput="A.full.gpCfg.alpha=this.value/100;render()"><span class="pct">${alphaPct}%</span></div></div>
-        <div class="aud"><div class="mlab">按键触感强度</div><div class="vol"><input type="range" min="0" max="100" value="${hapPct}" style="--p:${hapPct}" oninput="A.full.gpCfg.hapticStrength=this.value/100;render()"><span class="pct">${hapPct ? hapPct + '%' : '关'}</span></div></div>
-        <div class="aud"><div class="mlab">游戏震动反馈</div><div class="vol"><input type="range" min="0" max="100" value="${rumPct}" style="--p:${rumPct}" oninput="A.full.gpCfg.rumbleStrength=this.value/100;render()"><span class="pct">${rumPct ? rumPct + '%' : '关'}</span></div></div>
-        <div class="mlab">按键触感手感</div>
-        <div class="mseg" data-glide="p22-hstyle"><i class="thumb"></i>${HAPTIC_STYLES.map(([k, lb]) => `<span class="${cfg.hapticStyle === k ? 'on' : ''}" onclick="p22GpStyle('${k}')">${lb}</span>`).join('')}</div>
-        <div class="p2-row"><div class="p2-row-l"><div class="p2-row-t">摇杆边缘轻触反馈</div><div class="p2-row-s">推至满偏时轻微震动提示</div></div><span class="p2-sw ${cfg.stickEdgeHaptic ? 'on' : ''}" onclick="A.full.gpCfg.stickEdgeHaptic=!A.full.gpCfg.stickEdgeHaptic;render()"></span></div>
-        <div class="p2-sep"></div>
-        <div class="p2-row"><div class="p2-row-l"><div class="p2-row-t">ViGEm 虚拟手柄驱动</div><div class="p2-row-s">主机已就绪，支持游戏直连</div></div><span class="p2-vd-badge">已就绪</span></div>
-      </div>`;
-    }
     return h;
   };
 
@@ -4999,136 +5021,34 @@ initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; doc
 
 
 
-/* ================= P2.3 KEYBOARD UPGRADE ================= */
-(function initP23Kb() {
-  const P23_SC = {
-    edit: [
-      ['全选', 'Ctrl+A', 'm'], ['复制', 'Ctrl+C', 'm'], ['粘贴', 'Ctrl+V', 'm'], ['剪切', 'Ctrl+X', 'm'],
-      ['撤销', 'Ctrl+Z', 'm'], ['重做', 'Ctrl+Y', 'm'], ['保存', 'Ctrl+S', 'm'], ['查找', 'Ctrl+F', 'm'],
-      ['Home', '行首', 'k', 'Home'], ['End', '行尾', 'k', 'End'], ['Del', '向后删', 'k', 'Del'], ['Bksp', '退格', 'k', 'Bksp'],
-    ],
-    sys: [
-      ['切窗', 'Alt+Tab', 'm'], ['桌面', 'Win+D', 'm'], ['多任务', 'Win+Tab', 'm'], ['关窗', 'Alt+F4', 'm'],
-      ['文件', 'Win+E', 'm'], ['任务管理', 'Ctrl+Shift+Esc', 'm'], ['锁屏', 'Win+L', 'm'], ['截图', 'Win+Shift+S', 'm'],
-      ['运行', 'Win+R', 'm'], ['中/英', 'Win+Space', 'm'], ['最小化', 'Win+↓', 'm'], ['安全界', 'Ctrl+Alt+Del', 'm', '', 'dng'],
-    ],
-    dev: [
-      ['中断', 'Ctrl+C', 'm'], ['命令板', 'Ctrl+Shift+P', 'm'], ['全局搜', 'Ctrl+Shift+F', 'm'], ['注释', 'Ctrl+/', 'm'],
-      ['终端', 'Ctrl+~', 'm'], ['格式化', 'Shift+Alt+F', 'm'], ['跳定义', 'F12', 'k', 'F12'], ['运行', 'F5', 'k', 'F5'],
-      ['重命名', 'F2', 'k', 'F2'], ['清屏', 'Ctrl+L', 'm'], ['上一条', '↑', 'k', '↑'], ['补全', 'Tab', 'k', 'Tab'],
-    ],
-    num: [
-      ['7','7','t'], ['8','8','t'], ['9','9','t'], ['⌫','Bksp','k','Bksp'],
-      ['4','4','t'], ['5','5','t'], ['6','6','t'], ['PgUp','上页','k','PgUp'],
-      ['1','1','t'], ['2','2','t'], ['3','3','t'], ['PgDn','下页','k','PgDn'],
-      ['0','0','t'], ['.','.','t'], ['-','-','t'], ['Enter','回车','k','Enter'],
-    ],
-  };
-
-  window.p23PasteClip = function() {
-    typeText('已同步手机剪贴板内容');
-    toast('已将手机剪贴板粘贴到电脑光标处');
+/* ================= GITHUB PAGES (docs/android.html) ORIGINAL FLOATING KEYBOARD ================= */
+(function initGhPagesKb() {
+  window.p24ToggleEdgeHide = function() {
+    A.full.capEdgeHide = (A.full.capEdgeHide === false);
+    if (!A.full.capEdgeHide) capSt().peek = null;
     render();
+    toast(A.full.capEdgeHide ? '已开启：胶囊拖到边缘自动缩为光条' : '已关闭：胶囊贴边保持完整显示');
   };
-
-  window.p23ScClick = function(tp, val, lb) {
-    if (tp === 't') { v2Type(val); }
-    else if (tp === 'k') { pcKey(val); }
-    else { toast(`已发送 ${val}（${lb}）`); }
-  };
-
+  
   window.kbarHtml = function() {
-    const f = A.full, tab = f.kbTab || 'ime';
-    if (!P23_SC[f.scTab]) f.scTab = 'edit';
-    const modCls = m => A.mods[m] === 2 ? 'lock' : A.mods[m] === 1 ? 'on' : '';
-
-    const accBar = `<div class="p2-kb-acc">
-      <div class="p2-ak scrub" id="p23Scrub" title="按住左右滑动精确微调电脑光标">◄ 光标滑轨 ►</div>
-      <div class="p2-ak" onclick="p23PasteClip()">粘贴</div>
-      <div class="p2-ak" onclick="pcKey('Esc')">Esc</div>
-      <div class="p2-ak" onclick="pcKey('Tab')">Tab</div>
-      <div class="p2-ak ${modCls('Ctrl')}" onclick="pcKey('Ctrl')">Ctrl</div>
-      <div class="p2-ak ${modCls('Alt')}" onclick="pcKey('Alt')">Alt</div>
-      <div class="p2-ak ${modCls('Shift')}" onclick="pcKey('Shift')">Shift</div>
-      <div class="p2-ak ${modCls('Win')}" onclick="pcKey('Win')">Win</div>
-      <div class="p2-ak" onclick="pcKey('←')">←</div>
-      <div class="p2-ak" onclick="pcKey('↑')">↑</div>
-      <div class="p2-ak" onclick="pcKey('↓')">↓</div>
-      <div class="p2-ak" onclick="pcKey('→')">→</div>
-      <div class="p2-ak" onclick="pcKey('Del')">Del</div>
-    </div>`;
-
+    const f = A.full;
     const pk = () => `<div class="pk">${PCK.map(r => `<div class="r">${r.map(k => {
       const mod = MODS.includes(k), st = mod ? A.mods[k] : 0;
       const cls = st === 2 ? 'lock' : st === 1 || (k === 'Caps' && A.caps) ? 'on' : '';
       const flex = k === 'Space' ? 'flex:5' : ['Bksp', 'Tab', 'Caps', 'Enter', 'Shift'].includes(k) ? 'flex:1.6' : '';
       return `<div class="kc ${cls}" style="${flex}" data-key="${esc(k)}" onclick="pcKey('${esc(k)}')">${esc(keyLabel(k))}</div>`;
     }).join('')}</div>`).join('')}</div>`;
-
-    const imeHtml = () => `<div class="p2-ime-hdr"><span>Android 系统输入法（真机呼出本机键盘）</span><span>选词直输 · 零中转框</span></div>
-      <div class="v2-ime">
-        <div class="ime-r">${[...'qwertyuiop'].map(ch => `<div class="ik" onclick="v2ImeKey('${ch}')">${A.mods.Shift || A.caps ? ch.toUpperCase() : ch}</div>`).join('')}</div>
-        <div class="ime-r" style="padding:0 12px">${[...'asdfghjkl'].map(ch => `<div class="ik" onclick="v2ImeKey('${ch}')">${A.mods.Shift || A.caps ? ch.toUpperCase() : ch}</div>`).join('')}</div>
-        <div class="ime-r"><div class="ik fn ${modCls('Shift')}" onclick="pcKey('Shift')">⇧</div>${[...'zxcvbnm'].map(ch => `<div class="ik" onclick="v2ImeKey('${ch}')">${A.mods.Shift || A.caps ? ch.toUpperCase() : ch}</div>`).join('')}<div class="ik fn" onclick="v2ImeBksp()">⌫</div></div>
-        <div class="ime-r"><div class="ik fn" onclick="v2ImeKey('你好')">中/英</div><div class="ik sp" onclick="v2ImeKey(' ')">空格</div><div class="ik ent" onclick="v2ImeEnter()">回车 ↵</div></div>
-      </div>`;
-
-    const scHtml = () => {
-      const st = f.scTab;
-      const fnStrip = st === 'num' ? `<div class="p2-fn-strip">${Array.from({length:12}, (_,i) => `<div class="p2-fn-k" onclick="pcKey('F${i+1}')">F${i+1}</div>`).join('')}</div>` : '';
-      const items = P23_SC[st].map(([lb, sub, tp, kv, cls]) => {
-        const val = kv || sub;
-        return `<div class="p2-sc-key ${cls || ''}" onclick="p23ScClick('${tp}','${esc(val)}','${esc(lb)}')"><b>${esc(lb)}</b>${sub !== lb ? `<small>${esc(sub)}</small>` : ''}</div>`;
-      }).join('');
-      return `<div class="p2-sc-wrap">
-        <div class="mseg" data-glide="p23-sctab"><i class="thumb"></i>
-          ${[['edit','常用编辑'],['sys','窗口系统'],['dev','开发终端'],['num','F键&数字']].map(([k, lb]) => `<span class="${st === k ? 'on' : ''}" onclick="A.full.scTab='${k}';render()">${lb}</span>`).join('')}
-        </div>
-        ${fnStrip}
-        <div class="p2-sc-grid">${items}</div>
-      </div>`;
-    };
-
-    return `<div class="kbar-v2" data-k="kbar">
-      <div class="p2-kb-top">
-        <div class="mseg" data-glide="p2-kbtab"><i class="thumb"></i>
-          <span class="${tab === 'ime' ? 'on' : ''}" onclick="A.full.kbTab='ime';render()">系统输入法</span>
-          <span class="${tab === 'pc' ? 'on' : ''}" onclick="A.full.kbTab='pc';render()">电脑全键盘</span>
-          <span class="${tab === 'sc' ? 'on' : ''}" onclick="A.full.kbTab='sc';render()">快捷键</span>
-        </div>
-        <div class="p2-kb-x" title="收起键盘" onclick="toggleKb()">${ic('down')}</div>
+    return `<div class="kbar glass dk ${f.pckb ? 'pc' : ''}" data-k="kbar" onclick="event.stopPropagation()">
+      <div class="r">
+        ${[['Copy', t('kCopy')], ['Paste', t('kPaste')], ['Undo', t('kUndo')], ['All', t('kAll')]].map(([k, lb]) => `<div class="kc" onclick="chord('${k}')">${lb}</div>`).join('')}
+        <span class="hair"></span>
+        <div class="kc ic ${f.ime ? 'on' : ''}" title="${esc(t('kPhoneKb'))}" onclick="toggleIme()">${ic('kbd')}</div>
+        <div class="kc ic ${f.pckb ? 'on' : ''}" title="${esc(t('kPcKb'))}" onclick="togglePcKb()">${ic(f.pckb ? 'up' : 'down')}</div>
       </div>
-      ${accBar}
-      ${tab === 'ime' ? imeHtml() : tab === 'pc' ? `<div class="v2-ext">${pk()}</div>` : scHtml()}
+      ${f.pckb ? pk() : `<div class="r"><input class="draft" id="draft" placeholder="${esc(t('kDraftPh'))}" value="${esc(A.draft)}" oninput="A.draft=this.value;document.getElementById('send').classList.toggle('dis',!this.value)" onkeydown="if(event.key==='Enter'){event.preventDefault();sendDraft(true)}" onfocus="A.full.ime=true" spellcheck="false" autocomplete="off">
+        <div class="kc send ${A.draft ? '' : 'dis'}" id="send" onclick="sendDraft(false)">${t('kSend')}</div><div class="kc ic" title="${esc(t('kSendEnter'))}" onclick="sendDraft(true)">${ic('enter')}</div></div>`}
     </div>`;
   };
-
-  // Interactive cursor trackpad scrub bar
-  let scb = null;
-  document.addEventListener('pointerdown', e => {
-    const el = e.target.closest('#p23Scrub');
-    if (!el) return;
-    e.stopPropagation();
-    el.classList.add('act');
-    scb = { id: e.pointerId, x: e.clientX };
-  }, true);
-  document.addEventListener('pointermove', e => {
-    if (!scb || e.pointerId !== scb.id) return;
-    if (Math.abs(e.clientX - scb.x) >= 14) {
-      const dir = e.clientX > scb.x ? '→' : '←';
-      scb.x = e.clientX;
-      toast('光标微调 ' + dir);
-    }
-  });
-  function endScb(e) {
-    if (scb && e.pointerId === scb.id) {
-      scb = null;
-      document.getElementById('p23Scrub')?.classList.remove('act');
-    }
-  }
-  document.addEventListener('pointerup', endScb);
-  document.addEventListener('pointercancel', endScb);
-
   render();
 })();
 

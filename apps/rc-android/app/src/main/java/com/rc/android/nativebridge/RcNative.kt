@@ -73,6 +73,7 @@ object RcNative {
     external fun nativeDisconnect()
     external fun nativeSelectMonitor(index: Int)
     external fun nativeFocusWindow(hwnd: Long)
+    external fun nativeMoveWindowToMonitor(hwnd: Long, monitor: Int)
     external fun nativeCreateVirtualDisplay(
         idHex: String,
         followController: Boolean,
