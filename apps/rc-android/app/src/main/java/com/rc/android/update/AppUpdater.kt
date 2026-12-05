@@ -55,7 +55,7 @@ class AppUpdater(context: Context) {
     val phase: StateFlow<UpdatePhase> = _phase.asStateFlow()
 
     val currentVersion: String = packageInfo(0)?.versionName ?: BuildConfig.VERSION_NAME
-    private val currentCode: Long = packageInfo(0)?.longVersionCode ?: BuildConfig.VERSION_CODE.toLong()
+    val currentCode: Long = packageInfo(0)?.longVersionCode ?: BuildConfig.VERSION_CODE.toLong()
 
     /** Only ever runs when the user taps 检查更新; the app never checks on its own. */
     fun check() {
@@ -116,6 +116,13 @@ class AppUpdater(context: Context) {
             return
         }
         awaitingPermission = false
+        ReleaseNotesStore.recordPendingUpdate(
+            context = ctx,
+            targetVersion = p.m.version,
+            targetCode = p.m.code,
+            notes = p.m.notes,
+            currentCode = currentCode,
+        )
         val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.update", p.file)
         val intent = Intent(Intent.ACTION_VIEW)
             .setDataAndType(uri, "application/vnd.android.package-archive")

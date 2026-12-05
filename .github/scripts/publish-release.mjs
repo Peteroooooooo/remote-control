@@ -11,7 +11,25 @@ const githubRepo = process.env.GITHUB_REPO || '';
 const cnbRepo = (process.env.CNB_REPO || '').trim();
 const signingKeyHex = (process.env.UPDATE_SIGNING_KEY || '').trim();
 const cnbToken = (process.env.CNB_TOKEN || '').trim();
-const notes = (process.env.NOTES || '').trim();
+const notesEnv = (process.env.NOTES || '').trim();
+
+function resolveReleaseNotes(version) {
+  if (notesEnv) return notesEnv;
+  if (!version) return '';
+  try {
+    const changelogPath = path.resolve('CHANGELOG.md');
+    if (!fs.existsSync(changelogPath)) return '';
+    const md = fs.readFileSync(changelogPath, 'utf8');
+    const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`^##\\s+v?${escaped}\\b[^\\n]*\\n([\\s\\S]*?)(?=^##\\s+|$(?!\\n))`, 'm');
+    const m = md.match(re);
+    return m ? m[1].trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+const notes = resolveReleaseNotes(tag.replace(/^v/, ''));
 
 function requireEnv(name, val) {
   if (!val) throw new Error(`Missing required env: ${name}`);

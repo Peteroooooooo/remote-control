@@ -78,6 +78,9 @@ import com.rc.android.ui.FloatingGlass
 import com.rc.android.ui.FullscreenScreen
 import com.rc.android.ui.HubScreen
 import com.rc.android.ui.QrScannerScreen
+import com.rc.android.ui.ReleaseNotesOverlay
+import com.rc.android.update.ReleaseNotesPayload
+import com.rc.android.update.ReleaseNotesStore
 import com.rc.android.ui.RcTheme
 import com.rc.android.ui.RcThemeColors
 import com.rc.android.ui.SettingsScreen
@@ -121,6 +124,8 @@ class MainActivity : ComponentActivity() {
             var settingsOpen by remember { mutableStateOf(false) }
             var qrScannerOpen by remember { mutableStateOf(false) }
             var openAddSheetTrigger by remember { mutableIntStateOf(0) }
+            var postUpdateNotes by remember { mutableStateOf<ReleaseNotesPayload?>(null) }
+            var manualReleaseNotes by remember { mutableStateOf<ReleaseNotesPayload?>(null) }
             val config = LocalConfiguration.current
             val systemDark = isSystemInDarkTheme()
             val isDark = when (state.themeMode) {
@@ -129,6 +134,14 @@ class MainActivity : ComponentActivity() {
                 ThemeMode.System -> systemDark
             }
             val strings = remember(state.appLanguage, config) { resolveRcStrings(state.appLanguage) }
+            LaunchedEffect(Unit) {
+                postUpdateNotes = ReleaseNotesStore.pendingOnLaunch(
+                    context = this@MainActivity,
+                    currentVersion = updater.currentVersion,
+                    currentCode = updater.currentCode,
+                    isEn = strings.isEn,
+                )
+            }
             var fullscreenMenuOpen by remember { mutableStateOf(false) }
             var lastHubBackMs by remember { mutableLongStateOf(0L) }
 
@@ -177,6 +190,18 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     AppLayer.Devices -> {}
+                }
+            }
+
+            val activeReleaseNotes = manualReleaseNotes
+                ?: postUpdateNotes?.takeIf { state.layer == AppLayer.Devices && !settingsOpen && !qrScannerOpen }
+
+            BackHandler(enabled = activeReleaseNotes != null) {
+                if (manualReleaseNotes != null) {
+                    manualReleaseNotes = null
+                } else {
+                    ReleaseNotesStore.markSeen(this@MainActivity, updater.currentCode)
+                    postUpdateNotes = null
                 }
             }
 
@@ -272,6 +297,14 @@ class MainActivity : ComponentActivity() {
                                         onUpdateNow = { updater.update() },
                                         onRetryUpdate = { updater.retry() },
                                         onInstall = { updater.install() },
+                                        onOpenReleaseNotes = {
+                                            manualReleaseNotes = ReleaseNotesStore.currentNotes(
+                                                context = this@MainActivity,
+                                                currentVersion = updater.currentVersion,
+                                                currentCode = updater.currentCode,
+                                                isEn = strings.isEn,
+                                            )
+                                        },
                                         onBack = { settingsOpen = false },
                                     )
                                 }
@@ -457,6 +490,18 @@ class MainActivity : ComponentActivity() {
                         onInstallDriver = { vm.installVirtualDisplayDriver() },
                         onCreate = { autoMode, w, h, hz ->
                             vm.createVirtualDisplay(autoMode, w, h, hz)
+                        },
+                    )
+
+                    ReleaseNotesOverlay(
+                        payload = activeReleaseNotes,
+                        onDismiss = {
+                            if (manualReleaseNotes != null) {
+                                manualReleaseNotes = null
+                            } else {
+                                ReleaseNotesStore.markSeen(this@MainActivity, updater.currentCode)
+                                postUpdateNotes = null
+                            }
                         },
                     )
 
