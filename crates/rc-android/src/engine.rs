@@ -23,10 +23,10 @@ use rc_proto::{
     discovery,
     proto::{
         AudioCfg, EVENT_ASK, EVENT_FORGET, EVENT_NO, EVENT_NONE, EVENT_REMEMBER, FORM_PHONE,
-        FORM_TABLET, FORM_UNKNOWN, HOST_VOL_UNCHANGED, MEET_ALPN, Msg, PLATFORM_ANDROID,
-        REFUSE_CODE_EXPIRED, REFUSE_CODE_UNKNOWN, REFUSE_CODE_USED, REFUSE_FORGOTTEN,
-        REFUSE_UNKNOWN, THROTTLE_AWAY, VdisplayHello, VdisplaySpec, form_word, normalize_form,
-        MonitorDesc, VDISP_KIND_AUTO, WIN_WATCH_FULL, read_msg,
+        FORM_TABLET, FORM_UNKNOWN, GamepadState, HOST_VOL_UNCHANGED, MEET_ALPN, Msg,
+        PLATFORM_ANDROID, REFUSE_CODE_EXPIRED, REFUSE_CODE_UNKNOWN, REFUSE_CODE_USED,
+        REFUSE_FORGOTTEN, REFUSE_UNKNOWN, THROTTLE_AWAY, VdisplayHello, VdisplaySpec, form_word,
+        normalize_form, MonitorDesc, VDISP_KIND_AUTO, WIN_WATCH_FULL, read_msg,
     },
 };
 use rc_relay::api::{Guest, Kind as GuestKind};
@@ -1570,6 +1570,12 @@ impl Engine {
         }
     }
 
+    pub fn move_window_to_monitor(&self, hwnd: u64, monitor: u8) {
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
+            s.send(Msg::MoveWindowToMonitor { hwnd, monitor });
+        }
+    }
+
     pub fn set_watch_windows(&self, mode: u8) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
             s.send(Msg::WatchWindows { mode });
@@ -1643,6 +1649,12 @@ impl Engine {
         }
     }
 
+    pub fn send_gamepad_state(&self, state: GamepadState) {
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
+            s.send_input(Msg::GamepadState(state));
+        }
+    }
+
     pub fn send_mouse_delta(&self, dx: i16, dy: i16) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
             s.send_input(Msg::MouseDelta { dx, dy });
@@ -1700,6 +1712,12 @@ impl Engine {
     pub fn install_virtual_display_driver(&self) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
             s.send(Msg::VirtualDisplayDriverInstall);
+        }
+    }
+
+    pub fn install_gamepad_driver(&self) {
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
+            s.send(Msg::GamepadDriverInstall);
         }
     }
 

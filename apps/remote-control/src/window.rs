@@ -56,6 +56,8 @@ pub struct WindowState {
     /// Size of the streamed picture, for mapping the pointer.
     pub stream: Mutex<(u32, u32)>,
     pub closed: AtomicBool,
+    /// Whether the viewer window currently has input focus (gates gamepad polling).
+    pub focused: Arc<AtomicBool>,
     input: bool,
     /// Keyboard and mouse go to the host (until Ctrl+Alt+Shift+Z).
     captured: AtomicBool,
@@ -74,6 +76,7 @@ impl WindowState {
             ctrl,
             stream: Mutex::new(stream),
             closed: AtomicBool::new(false),
+            focused: Arc::new(AtomicBool::new(input)),
             input,
             captured: AtomicBool::new(input),
             hook_test,
@@ -928,11 +931,18 @@ pub fn release_remote_keys() {
     ROUTER.with_borrow_mut(KeyRouter::clear);
 }
 
+fn set_focused(on: bool) {
+    if let Some(s) = STATE.get() {
+        s.focused.store(on && s.input, Ordering::Release);
+    }
+}
+
 /// The session window lost foreground/activation: release held input, clear
 /// local hook/capture, and restore captured state so switching back resumes control.
 /// Toolbar popups stay open (they are owned non-topmost windows, so other apps
 /// cover them naturally while local screenshot tools can capture them cleanly).
 fn deactivate() {
+    set_focused(false);
     send(Msg::ReleaseAll);
     ROUTER.with_borrow_mut(KeyRouter::clear);
     remove_hook();
@@ -1384,8 +1394,12 @@ unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             }
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
-        WM_SETFOCUS => install_hook(),
+        WM_SETFOCUS => {
+            install_hook();
+            set_focused(true);
+        }
         WM_KILLFOCUS => {
+            set_focused(false);
             send(Msg::ReleaseAll);
             ROUTER.with_borrow_mut(KeyRouter::clear);
             remove_hook();
@@ -1544,6 +1558,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if (wparam.0 & 0xffff) as u32 == WA_INACTIVE {
                 deactivate();
             } else {
+                set_focused(true);
                 refresh_cursor(picture());
             }
             invalidate_caption(hwnd);

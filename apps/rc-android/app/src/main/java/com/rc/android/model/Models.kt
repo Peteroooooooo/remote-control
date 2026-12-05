@@ -106,6 +106,41 @@ const val VDRIVER_INSTALLING = 1
 const val VDRIVER_INSTALLED = 2
 const val VDRIVER_FAILED = 3
 
+const val MAX_GAMEPAD_SLOTS = 4
+const val GDRIVER_UNKNOWN = -1
+const val GDRIVER_NOT_INSTALLED = 0
+const val GDRIVER_INSTALLING = 1
+const val GDRIVER_INSTALLED = 2
+const val GDRIVER_FAILED = 3
+
+const val GP_DPAD_UP = 0x0001
+const val GP_DPAD_DOWN = 0x0002
+const val GP_DPAD_LEFT = 0x0004
+const val GP_DPAD_RIGHT = 0x0008
+const val GP_START = 0x0010
+const val GP_BACK = 0x0020
+const val GP_LTHUMB = 0x0040
+const val GP_RTHUMB = 0x0080
+const val GP_LB = 0x0100
+const val GP_RB = 0x0200
+const val GP_GUIDE = 0x0400
+const val GP_A = 0x1000
+const val GP_B = 0x2000
+const val GP_X = 0x4000
+const val GP_Y = 0x8000
+
+data class GamepadState(
+    val slot: Int = 0,
+    val activeMask: Int = 0,
+    val buttons: Int = 0,
+    val lt: Int = 0,
+    val rt: Int = 0,
+    val lx: Int = 0,
+    val ly: Int = 0,
+    val rx: Int = 0,
+    val ry: Int = 0,
+)
+
 const val HINT_NO_DISPLAY = 1
 const val HINT_RDP = 4
 const val MAX_VIRTUAL_DISPLAYS = 4
@@ -206,10 +241,12 @@ data class HostCursor(
 data class QualityPrefs(
     /** 0 = 自动适配屏幕, 1 = 原生(显示器原分辨率), 1440 / 1080 / 720 = 限制短边 */
     val resPreset: Int = 0,
-    /** 0 = 自动, 30 / 60 / 120 / 144 */
+    /** 0 = 自动, 30 / 60 / 90 / 120 / 144 */
     val fpsPreset: Int = 0,
-    /** 0 = 自动, 10 / 20 / 40 / 80 Mbps */
+    /** 0 = 自动, 5 / 10 / 20 / 40 / 80 Mbps */
     val mbpsPreset: Int = 0,
+    /** false = 省流模式 (4:2:0), true = 文字清晰 (4:4:4) */
+    val yuv444: Boolean = false,
     /** false = 自动(优先直连), true = 只走自建中转 */
     val relayOnly: Boolean = false,
     /** 全屏界面常驻显示实时帧率与延迟角标 */
@@ -347,6 +384,11 @@ data class RcUiState(
     val vdriverStatus: Int = VDRIVER_NOT_INSTALLED,
     val vdriverError: String = "",
     val vdisplayError: String? = null,
+    val gamepadDriverStatus: Int = GDRIVER_UNKNOWN,
+    val gamepadDriverError: String = "",
+    val gamepadDriverBannerDismissed: Boolean = false,
+    val virtualGamepadOpen: Boolean = false,
+    val physicalGamepadCount: Int = 0,
     val privacyScreen: Boolean = false,
     val privacyAllowed: Boolean = true,
     val pendingPrivacy: Boolean? = null,
@@ -390,6 +432,11 @@ data class RcUiState(
         vdriverStatus = VDRIVER_NOT_INSTALLED,
         vdriverError = "",
         vdisplayError = null,
+        gamepadDriverStatus = GDRIVER_UNKNOWN,
+        gamepadDriverError = "",
+        gamepadDriverBannerDismissed = false,
+        virtualGamepadOpen = false,
+        physicalGamepadCount = 0,
         privacyScreen = false,
         privacyAllowed = true,
         pendingPrivacy = null,

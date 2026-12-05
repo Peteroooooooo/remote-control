@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.content.res.Configuration
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -300,6 +301,7 @@ class MainActivity : ComponentActivity() {
                                     onBackToDevices = { vm.disconnectAndReturnToDevices() },
                                     onEnterFullscreen = { vm.enterFullscreen() },
                                     onFocusWindow = { vm.focusWindow(it) },
+                                    onMoveWindowToMonitor = { win, mon -> vm.moveWindowToMonitor(win, mon) },
                                     onSelectMonitor = { vm.selectMonitor(it) },
                                     onOpenCreateVirtualDisplay = { vm.openCreateVirtualDisplay(forNoDisplay = false) },
                                     onCloseVirtualDisplay = { vm.closeVirtualDisplay(it) },
@@ -342,6 +344,7 @@ class MainActivity : ComponentActivity() {
                                     onToggleLockOnDisconnect = { vm.toggleLockOnDisconnect() },
                                     onMouseMove = { x, y -> vm.sendMouseMove(x, y) },
                                     onMouseButton = { b, d -> vm.sendMouseButton(b, d) },
+                                    externalMouseState = vm.externalMouseState,
                                     onPen = { phase, x, y, p, tx, ty, fl -> vm.sendPen(phase, x, y, p, tx, ty, fl) },
                                     onWheel = { d, h -> vm.sendWheel(d, h) },
                                     onSendText = { vm.sendText(it) },
@@ -349,6 +352,12 @@ class MainActivity : ComponentActivity() {
                                     onTapKey = { vm.tapKey(it) },
                                     onTapChord = { m, k -> vm.tapChord(m, k) },
                                     onShowToast = { vm.showToast(it) },
+                                    onToggleVirtualGamepad = { vm.setVirtualGamepadOpen(it) },
+                                    onVirtualGamepadState = { b, lt, rt, lx, ly, rx, ry ->
+                                        vm.updateVirtualGamepad(b, lt, rt, lx, ly, rx, ry)
+                                    },
+                                    onInstallGamepadDriver = { vm.installGamepadDriver() },
+                                    onDismissGamepadDriverBanner = { vm.dismissGamepadDriverBanner() },
                                     onSurfaceReady = { vm.attachSurface(it) },
                                     onSurfaceDestroyed = { vm.detachSurface(it) },
                                 )
@@ -503,6 +512,11 @@ class MainActivity : ComponentActivity() {
         applySystemBars(vm.ui.value.layer, isEffectiveDark())
     }
 
+    override fun onPause() {
+        super.onPause()
+        if (!isChangingConfigurations) vm.onGamepadPause()
+    }
+
     override fun onStop() {
         super.onStop()
         // Left the screen or the screen went off (not a rotation): the computer
@@ -520,6 +534,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        if (vm.handleGamepadMotionEvent(ev)) {
+            return true
+        }
         if (vm.ui.value.layer == AppLayer.Fullscreen && ev.isFromSource(InputDevice.SOURCE_MOUSE)) {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_SCROLL -> {
@@ -529,11 +546,23 @@ class MainActivity : ComponentActivity() {
                     if (h != 0) vm.sendWheel(h, horizontal = true)
                     return true
                 }
-                MotionEvent.ACTION_HOVER_MOVE -> {
-                    val rx = ev.getAxisValue(MotionEvent.AXIS_RELATIVE_X)
-                    val ry = ev.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)
-                    if (rx != 0f || ry != 0f) {
-                        vm.sendMouseDelta(rx.toInt(), ry.toInt())
+                MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
+                    val btn = ev.actionButton
+                    val now = SystemClock.uptimeMillis()
+                    if (btn == MotionEvent.BUTTON_SECONDARY || btn == MotionEvent.BUTTON_BACK) {
+                        vm.recordMouseSecondaryOrBackMotion(now)
+                    } else if (btn == MotionEvent.BUTTON_FORWARD) {
+                        vm.recordMouseForwardMotion(now)
+                    }
+                    super.dispatchGenericMotionEvent(ev)
+                    // Always consume non-primary mouse buttons in Fullscreen so ViewRootImpl
+                    // never falls back to synthesizing KEYCODE_BACK (which would exit Fullscreen).
+                    if (
+                        btn == MotionEvent.BUTTON_SECONDARY ||
+                        btn == MotionEvent.BUTTON_TERTIARY ||
+                        btn == MotionEvent.BUTTON_BACK ||
+                        btn == MotionEvent.BUTTON_FORWARD
+                    ) {
                         return true
                     }
                 }
@@ -543,6 +572,22 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (vm.handleGamepadKeyEvent(event)) {
+            return true
+        }
+        if (
+            vm.ui.value.layer == AppLayer.Fullscreen &&
+            event.isFromSource(InputDevice.SOURCE_MOUSE) &&
+            (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)
+        ) {
+            val isDown = event.action == KeyEvent.ACTION_DOWN
+            val isRepeat = event.repeatCount > 0
+            val now = SystemClock.uptimeMillis()
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_BACK -> return vm.handleMouseBackKey(isDown, isRepeat, now)
+                KeyEvent.KEYCODE_FORWARD -> return vm.handleMouseForwardKey(isDown, isRepeat, now)
+            }
+        }
         val device = event.device
         if (com.rc.android.ui.shouldForwardHardwareKeyToRemote(
                 isFullscreen = vm.ui.value.layer == AppLayer.Fullscreen,
