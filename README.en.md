@@ -7,7 +7,7 @@
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-64748b?style=flat-square" alt="License" /></a>
   </p>
   <p><strong>Single-exe, P2P-first Windows remote desktop, terminal &amp; AI Agent control tool</strong></p>
-  <p>Rust &amp; iroh · No accounts · 144 fps / 4:4:4 · Virtual &amp; Privacy Display · Self-hosted relay supported</p>
+  <p>Rust &amp; iroh · No accounts · 144 fps / 4:4:4 · Virtual &amp; Privacy Display · Xbox Gamepad · Self-hosted relay</p>
   <p>
     <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><strong>Download (GitHub)</strong></a> ·
     <a href="https://cnb.cool/peteroooooooo/remote-control/-/releases"><strong>CNB Mirror</strong></a>
@@ -29,11 +29,12 @@
 
 ## Key Highlights
 
-- **Native AI Agent & CLI**: One-click Skill install lets Claude Code and Codex run commands, transfer files, capture screenshots, and drive desktop apps across Windows PCs—even when locked or headless.
 - **High-FPS Desktop & Virtual Displays**: GPU-accelerated up to 144 fps with 4:4:4 crisp text and lossless audio; supports virtual screens for headless PCs, cross-monitor window pulling, file clipboard sync, and lock-screen control.
 - **Privacy Screen**: One click blanks the remote monitor and locks local mouse and keyboard input against onlookers, with optional auto-enable on connect.
-- **Android PC Hub (~7.2 MB)**: Live multi-display and window hub with Trackpad / Direct-Touch modes and stylus support. See the [Android Guide](docs/guides/android.en.md).
-- **Single Portable Exe, Zero Accounts**: One ~23 MB Windows `.exe` with light, dark, and custom glass themes plus QR code sharing.
+- **Xbox 360 Gamepad Support**: Physical controller passthrough on Windows, plus Bluetooth / USB-C controllers and a customizable on-screen virtual gamepad on Android (up to 4 slots with rumble; ViGEmBus driver installed on demand on the host).
+- **Android PC Hub (~7.4 MB)**: Live multi-display and window hub with cross-monitor window pulling; full screen supports Trackpad / Direct-Touch modes, stylus, Bluetooth / external mouse, and a floating quick keyboard & shortcut bar. See the [Android Guide](docs/guides/android.en.md).
+- **Native AI Agent & CLI**: One-click Skill install lets Claude Code and Codex run commands, transfer files, capture screenshots, and drive Windows desktop apps—even when locked or headless with the background service installed.
+- **Single Portable Exe, Zero Accounts**: One ~26 MB Windows `.exe` (optional drivers installed on demand) with light, dark, and custom glass themes plus QR code sharing.
 - **P2P-First & Self-Hosted Relays**: Built on QUIC for direct connections and steadier weak-network streaming; supports self-hosted relays with automatic best-route switching.
 - **End-to-End Encrypted & Built-in Diagnostics**: Full end-to-end encryption plus one-click Network Diagnostics.
 
@@ -43,15 +44,23 @@
 
 | | Remote Control | RustDesk | Sunshine + Moonlight / Apollo | UU Remote | ToDesk / Sunlogin |
 | --- | --- | --- | --- | --- | --- |
-| **AI Agent / CLI** | **Native CLI + Remote GUI control (`exec`/`cp`/`windows`/`shot`/`ui` + Skill)** | None | None | None | None |
-| **Video & Audio** | 144 fps · 4:4:4 · 24-bit lossless | Up to 120 fps · 4:4:4 | **120+ fps · 4:4:4 · True HDR** | Up to 4K 144 fps (paid tier) | Free tier caps quality / FPS |
-| **Virtual & Multi-Display** | Built-in SudoVDA (on-demand install) + Privacy Screen + window pulling | Supported (IDD) | Supported (Apollo bundles SudoVDA; stock Sunshine needs driver) | Supported (paid tier) | Paid tier only |
-| **Mobile UX** | PC Hub + Dock + **Trackpad / Direct-Touch modes** | Standard full-screen | Standard full-screen | Full-screen + game overlay | Standard full-screen |
-| **Gamepad Support** | No | No | **Native multi-gamepad** | **Native gamepad / virtual pad** | Paid tier only |
-| **Account & License** | No account · Open-source | No account · Open-source | No account · Open-source | Phone login · Closed-source | Account required · Closed-source / free limits |
-| **Connection & Relay** | P2P first · **Self-hosted `rc-relay` (no free public relay)** | P2P first · free public or `hbbs`+`hbbr` | LAN / port-forward / VPN | Vendor servers | Vendor servers |
-| **Transport & Weak Net** | **QUIC + BBRv3 / FEC + UDP relay** | TCP / KCP / WebRTC, no FEC (`hbbr` TCP-only) | Raw UDP + fixed FEC (no congestion control, LAN-focused) | Proprietary | Proprietary |
-| **Platforms** | Windows 10/11 + Android 10+ / iOS 16+ (beta, controller only) | **Cross-platform** | **Cross-platform** | **Cross-platform** | **Cross-platform** |
+| **Platforms** | Windows 10/11 (x86_64) + Android 10+ (controller only); iOS 16+ is sideload beta | Cross-platform (incl. Web client) | Cross-platform (Apollo host is Windows-only; Artemis is its Android client) | Cross-platform | Cross-platform |
+| **Account, License & Pricing** | No account · Open-source (AGPL-3.0) · Free | No account · Open-source · Free core (Pro paid) | No account · Open-source · Free | Login required · Closed-source · Free tier + paid VIP for 144 fps / virtual display | Account required · Closed-source · Free tier + paid tiers for high quality / peripherals |
+| **Connection & Relay** | P2P first · Self-hosted `rc-relay` required when P2P fails (no free public relay) | P2P first · Free public relays or self-hosted `hbbs`+`hbbr` | LAN / port-forward / VPN (no official relay) | Vendor multi-route public relays (out of the box) | Vendor public relays (out of the box); Sunlogin also has hardware wake ecosystem |
+| **Video & Audio** | Up to 144 fps · 4:4:4 (Win-to-Win) · 24-bit lossless; no true HDR / AV1 / mic passthrough | Up to 120 fps · 4:4:4 · AV1 | 120+ fps · 4:4:4 · AV1 & True HDR | Free: HD 30 fps (incl. mic); VIP: 4K 144 fps / 4:4:4 / HDR | ToDesk free: 1080p 30 fps; paid: 4K 144 Hz / 4:4:4 / HDR |
+| **Virtual & Multi-Display** | Built-in virtual display driver (on-demand) + Privacy Screen + window pulling (one monitor at a time) | Virtual display (IDD) + Privacy Mode + multi-monitor switching | Apollo auto-creates per-client virtual displays (with HDR); stock Sunshine needs separate driver | Free: basic privacy screen; VIP: virtual display / wireless secondary / multi-to-multi | Virtual display, privacy screen, multi-monitor (mostly paid tiers) |
+| **Mobile UX** | Android only: PC Hub + Dock + Trackpad / Direct-Touch + external mouse + floating keyboard | Standard full-screen + trackpad mode | Stock Moonlight is full-screen; Artemis adds trackpad / direct-touch / local cursor / custom buttons | Full-screen + game overlay (VIP adds 500+ keymaps & external KB/mouse) | Full-screen + trackpad / Bluetooth KB & mouse / game overlay (some paid) |
+| **Gamepad Support** | Virtual Xbox 360 (up to 4 slots, physical passthrough + Android virtual pad + rumble; requires ViGEmBus) | No | Native multi-gamepad (incl. DualShock 4 emulation, gyro & rumble) + virtual pad | Free tier includes physical & virtual gamepad (VIP adds 500+ KB/M-to-touch cloud profiles) | Gamepad & peripheral mapping (mostly paid tiers) |
+| **Transport & Network** | QUIC + dynamic FEC + UDP/TCP self-hosted relay | TCP / KCP / WebRTC direct (incl. Web direct in 1.5.0) + self-hosted TCP relay | Raw UDP + fixed FEC (LAN / good-network focused) | Proprietary + commercial backbone | Proprietary + commercial backbone |
+| **AI Agent / CLI** | Native CLI + remote GUI control (Windows hosts only, bundled Skill, no account, works headless) | No official AI/GUI CLI (community third-party MCPs exist) | No | Free `uuyc-cli` (Win/Mac device list, connect, persistent shell; no remote GUI control, requires logged-in client) | No official CLI (ToDesk has GUI remote terminal) |
+
+> Note: Based on public documentation and releases as of December 2026. Products evolve quickly—PRs and Issues to correct anything outdated are welcome.
+
+**When is another tool a better fit?**
+
+- Need **macOS, Linux, or iOS hosts / full cross-platform coverage** → **RustDesk** or commercial remote desktop tools.
+- Primary goal is **AAA game streaming (true HDR, AV1, PlayStation gyro/touchpad)** → **Sunshine / Apollo + Moonlight / Artemis**.
+- Want **zero relay setup** with commercial public relays, cloud KB/M game keymaps, or smart-plug hardware wake → **UU Remote, ToDesk, or Sunlogin**.
 
 ---
 
@@ -59,7 +68,7 @@
 
 - **Narrow platform coverage**: Desktop only supports **Windows 10/11 (x86_64)** — no macOS, Linux desktop, Windows ARM64, or web client (Linux is server-only for `rc-relay`). Mobile officially supports **Android 10+ (arm64) as a controller** (cannot be controlled), with no official iOS / iPadOS release (a sideload-only test build is maintained on the `ios` branch).
 - **Basic hole-punching only, no free public relay**: Built-in `iroh` NAT traversal is kept intentionally lightweight, and public nodes only exchange addresses without forwarding media. On restrictive networks, try [EasyTier](https://github.com/EasyTier/EasyTier) first; if it still cannot punch through, **self-host `rc-relay`**.
-- **Limited gaming & peripheral support**: No gamepad passthrough, no true HDR passthrough (HDR hosts are tone-mapped to SDR), no AV1 encoding, and no USB or printer redirection; HEVC 4:4:4 currently requires hardware support on both Windows ends.
+- **Limited gaming & peripheral ecosystem**: Gamepad support emulates Xbox 360 (XInput) only—no gyro, PlayStation native features, or preset cloud keymaps for KB/M-only games—and the host relies on the officially EOL third-party ViGEmBus kernel driver (which strict anti-cheat games may block). No true HDR passthrough (HDR hosts are tone-mapped to SDR), no AV1 encoding, and no USB or printer redirection; HEVC 4:4:4 currently requires hardware support on both Windows ends.
 - **One-way audio & one monitor at a time**: Audio streams from the remote PC to you (no mic passthrough); only one controller can connect at a time, and if the remote PC has multiple monitors you view one at a time and switch between them (no side-by-side multi-monitor view), with no Wake-on-LAN.
 
 ---
@@ -78,7 +87,7 @@
 > **Recommended order for complex networks: Built-in P2P → [EasyTier](https://github.com/EasyTier/EasyTier) → Self-hosted Relay**
 > Public nodes only exchange addresses for hole-punching and never relay video or input. If direct connection fails, try [EasyTier](https://github.com/EasyTier/EasyTier) first; if still blocked, deploy a self-hosted `rc-relay`.
 
-- **Weak-network & cross-border optimization**: Runs end-to-end over QUIC with BBRv3 and dynamic FEC to stay smooth and low-latency over mobile hotspots and unstable links.
+- **Weak-network & cross-border optimization**: Runs end-to-end over QUIC with congestion control and dynamic FEC to stay smooth and low-latency over mobile hotspots and unstable links.
 - **UDP fast path & multi-relay failover**: `rc-relay` prefers `7843/UDP` (auto-falling back to TCP when blocked) and supports multiple relays with automatic best-route selection and failover.
 - **Network Diagnostics**: Run **Settings → Network Diagnostics** or `remote-control doctor` to check IPv6, firewall, and relay reachability in one click.
 
@@ -98,9 +107,9 @@ Download `remote-control.exe` from [GitHub Releases](https://github.com/Peterooo
 
 ### 2. Control a PC from Your Phone / Tablet
 
-Install `remote-control.apk` (~7.2 MB, Android 10+, arm64). LAN PCs appear automatically; across networks, tap **+** to paste a code or **scan a QR code offline / pick a QR image from your gallery** (no Google Play Services required; long-press **+** for direct scan).
+Install `remote-control.apk` (~7.4 MB, Android 10+, arm64). LAN PCs appear automatically; across networks, tap **+** to paste a code or **scan a QR code offline / pick a QR image from your gallery** (no Google Play Services required; long-press **+** for direct scan).
 
-- Connects into the **PC Hub** (live preview + display switcher + running window cards + bottom Dock): tap once to focus, tap again for full screen. Full screen includes **Trackpad & Direct-Touch modes**, two-finger scroll, and stylus support — see the [Android Guide](docs/guides/android.en.md) for all gestures.
+- Connects into the **PC Hub** (live preview + display switcher + running window cards + cross-monitor window pulling + bottom Dock): tap once to focus, tap again for full screen. Full screen includes **Trackpad & Direct-Touch modes**, two-finger scroll, stylus, **Bluetooth / external mouse** (pointer capture may vary across Android vendor ROMs), a **floating quick keyboard & shortcut bar**, and **physical / customizable on-screen Xbox 360 gamepads** — see the [Android Guide](docs/guides/android.en.md) for details.
 
 <p align="center">
   <img src="docs/images/android-hub-en.png" width="760" alt="Android PC Hub" />
