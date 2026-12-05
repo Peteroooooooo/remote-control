@@ -263,6 +263,20 @@ fun HubScreen(
     val latestOnFocusWindow by rememberUpdatedState(onFocusWindow)
     val latestOnMoveWindowToMonitor by rememberUpdatedState(onMoveWindowToMonitor)
 
+    val hubCtx = androidx.compose.ui.platform.LocalContext.current
+    var showHubFlingTutorial by remember { mutableStateOf(false) }
+
+    LaunchedEffect(flingEnabled, state.windows.isNotEmpty()) {
+        if (flingEnabled && state.windows.isNotEmpty() && !showHubFlingTutorial) {
+            if (OnboardingStore.shouldShow(hubCtx, OnboardingModule.HubFling)) {
+                delay(420L)
+                if (OnboardingStore.shouldShow(hubCtx, OnboardingModule.HubFling)) {
+                    showHubFlingTutorial = true
+                }
+            }
+        }
+    }
+
     LaunchedEffect(flingToastToken) {
         if (flingToastToken > 0 && flingToastText != null) {
             delay(2600L)
@@ -736,6 +750,24 @@ fun HubScreen(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+        }
+
+        // Module 1: Hub Card-Fling-to-Display animated tutorial (shown once per user)
+        AnimatedVisibility(
+            visible = showHubFlingTutorial,
+            enter = fadeIn(tween(200)),
+            exit = fadeOut(tween(150)),
+            modifier = Modifier
+                .fillMaxSize()
+                .zIndex(60f),
+        ) {
+            HubFlingTutorialOverlay(
+                isEn = s.isEn,
+                onDismiss = {
+                    showHubFlingTutorial = false
+                    OnboardingStore.markSeen(hubCtx, OnboardingModule.HubFling)
+                },
+            )
         }
     }
 }

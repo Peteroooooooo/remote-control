@@ -61,7 +61,7 @@ strip = "symbols"
 opt-level = "z"
 
 [profile.android-dist.package.rc-android]
-opt-level = 3
+opt-level = "s"
 # rc-android becomes librc_android.so; an override for it drops the profile's
 # strip setting, so it is repeated here.
 strip = "symbols"
@@ -70,7 +70,7 @@ strip = "symbols"
 opt-level = 3
 
 [profile.android-dist.package.rc-proto]
-opt-level = 3
+opt-level = "s"
 
 [profile.android-dist.package.iroh]
 opt-level = 3

@@ -14,6 +14,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.animate
@@ -172,7 +173,9 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.semantics.contentDescription
@@ -222,6 +225,7 @@ private enum class ControlCenterPage {
     Gamepad,
     Security,
     KeyboardShortcuts,
+    Guide,
 }
 
 private enum class ScrollWheelDir {
@@ -252,11 +256,11 @@ internal data class CapsuleLayoutState(
 
 internal object CapsuleLayoutStore {
     private const val PREFS = "rc_fullscreen_capsule"
-    private const val KEY_EDGE_AUTO_HIDE = "edge_auto_hide_v1"
+    private const val KEY_EDGE_AUTO_HIDE = "edge_auto_hide_v2"
 
     fun isEdgeAutoHide(context: android.content.Context): Boolean =
         context.getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE)
-            .getBoolean(KEY_EDGE_AUTO_HIDE, true)
+            .getBoolean(KEY_EDGE_AUTO_HIDE, false)
 
     fun setEdgeAutoHide(context: android.content.Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE)
@@ -274,8 +278,8 @@ internal object CapsuleLayoutStore {
         val parts = raw.split(',')
         if (parts.size < 3) return CapsuleLayoutState()
         return CapsuleLayoutState(
-            nx = (parts[0].toFloatOrNull() ?: 0.5f).coerceIn(0.04f, 0.96f),
-            ny = (parts[1].toFloatOrNull() ?: 0.065f).coerceIn(0.04f, 0.96f),
+            nx = (parts[0].toFloatOrNull() ?: 0.5f).coerceIn(0f, 1f),
+            ny = (parts[1].toFloatOrNull() ?: 0.065f).coerceIn(0f, 1f),
             shape = CapsuleShape.fromKey(parts[2]),
         )
     }
@@ -285,7 +289,7 @@ internal object CapsuleLayoutStore {
         val key = if (landscape) "cap_land_v1" else "cap_port_v1"
         prefs.edit().putString(
             key,
-            String.format(java.util.Locale.US, "%.4f,%.4f,%s", st.nx, st.ny, st.shape.key),
+            String.format(java.util.Locale.US, "%.4f,%.4f,%s", st.nx.coerceIn(0f, 1f), st.ny.coerceIn(0f, 1f), st.shape.key),
         ).apply()
     }
 
@@ -388,7 +392,48 @@ fun FullscreenScreen(
     var kbDraftField by remember { mutableStateOf(TextFieldValue(MORPH_DRAFT_SENTINEL, TextRange(1))) }
     val morphCtx = LocalContext.current
     val hostComposeView = LocalView.current
-    var morphOrder by remember { mutableStateOf(MorphKeyStore.loadOrder(morphCtx)) }
+    var customMorphKeys by remember { mutableStateOf(MorphKeyStore.loadCustomKeys(morphCtx)) }
+    var morphOrder by remember { mutableStateOf(MorphKeyStore.loadOrder(morphCtx, customMorphKeys)) }
+    var morphWidthPct by remember { mutableIntStateOf(MorphKeyStore.loadWidthPct(morphCtx)) }
+    var onboardingResetTick by remember { mutableIntStateOf(0) }
+    var touchTutorialVisible by remember { mutableStateOf(false) }
+    var kbTutorialVisible by remember { mutableStateOf(false) }
+    var gamepadTutorialVisible by remember { mutableStateOf(false) }
+    var everConnected by remember { mutableStateOf(false) }
+    var wasReconnect by remember { mutableStateOf(false) }
+    LaunchedEffect(state.sessionPhase) {
+        if (state.sessionPhase == SessionPhase.Connected) {
+            everConnected = true
+        } else if (everConnected) {
+            wasReconnect = true
+        }
+    }
+    LaunchedEffect(
+        state.sessionPhase,
+        state.hasFirstFrame,
+        wasReconnect,
+        menuExpanded,
+        inputBarOpen,
+        state.virtualGamepadOpen,
+        state.createDisplayOpen,
+        onboardingResetTick,
+    ) {
+        if (state.sessionPhase == SessionPhase.Connected &&
+            state.hasFirstFrame &&
+            !wasReconnect &&
+            !menuExpanded &&
+            !inputBarOpen &&
+            !state.virtualGamepadOpen &&
+            !state.createDisplayOpen &&
+            !touchTutorialVisible &&
+            OnboardingStore.shouldShow(morphCtx, OnboardingModule.FullscreenTouch, state.devices.size)
+        ) {
+            delay(420L)
+            if (OnboardingStore.shouldShow(morphCtx, OnboardingModule.FullscreenTouch, state.devices.size)) {
+                touchTutorialVisible = true
+            }
+        }
+    }
     val morphFocusRequester = remember { FocusRequester() }
     val keyboardController = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
 
@@ -521,6 +566,67 @@ fun FullscreenScreen(
         scope.launch {
             rippleProgress.snapTo(0f)
             rippleProgress.animateTo(1f, tween(210, easing = FastOutSlowInEasing))
+        }
+    }
+
+    var longPressAnchor by remember { mutableStateOf<Offset?>(null) }
+    val longPressProgress = remember { Animatable(0f) }
+    var longPressRingJob by remember { mutableStateOf<Job?>(null) }
+    fun cancelLongPressRing() {
+        longPressRingJob?.cancel()
+        longPressRingJob = null
+        longPressAnchor = null
+    }
+    fun startLongPressRing(pos: Offset, totalMs: Long = GESTURE_LONG_PRESS_MS) {
+        longPressRingJob?.cancel()
+        longPressAnchor = pos
+        longPressRingJob = scope.launch {
+            longPressProgress.snapTo(0f)
+            delay(GESTURE_LONG_PRESS_RING_DELAY_MS)
+            longPressProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(
+                    durationMillis = (totalMs - GESTURE_LONG_PRESS_RING_DELAY_MS).toInt().coerceAtLeast(1),
+                    easing = LinearEasing,
+                ),
+            )
+        }
+    }
+
+    var directHoldArmedPos by remember { mutableStateOf<Offset?>(null) }
+    var directDragPos by remember { mutableStateOf<Offset?>(null) }
+    var scrollFlingJob by remember { mutableStateOf<Job?>(null) }
+    fun cancelScrollFling() {
+        scrollFlingJob?.cancel()
+        scrollFlingJob = null
+    }
+    val flingOnWheel by rememberUpdatedState(onWheel)
+    fun startScrollFling(vxUnitsPerSec: Float, vyUnitsPerSec: Float) {
+        scrollFlingJob?.cancel()
+        scrollFlingJob = scope.launch {
+            var vx = vxUnitsPerSec
+            var vy = vyUnitsPerSec
+            var accumX = 0f
+            var accumY = 0f
+            val stepMs = 16L
+            val dtSec = stepMs / 1000f
+            while (kotlin.math.abs(vx) >= 40f || kotlin.math.abs(vy) >= 40f) {
+                delay(stepMs)
+                accumX += vx * dtSec
+                accumY += vy * dtSec
+                if (kotlin.math.abs(accumY) >= 20f) {
+                    val step = accumY.toInt()
+                    accumY -= step.toFloat()
+                    flingOnWheel(step, false)
+                }
+                if (kotlin.math.abs(accumX) >= 20f) {
+                    val step = accumX.toInt()
+                    accumX -= step.toFloat()
+                    flingOnWheel(step, true)
+                }
+                vx *= 0.88f
+                vy *= 0.88f
+            }
         }
     }
 
@@ -721,33 +827,37 @@ fun FullscreenScreen(
         if (menuExpanded || inputBarOpen) {
             capsuleDimmed = false
         } else {
-            // Wake only for a fresh capsule tap; closing the menu by tapping outside keeps it away.
+            // Wake only for a fresh capsule tap; touching the remote screen immediately dims/tucks it away.
             if (System.currentTimeMillis() - lastCapsuleTouchMs < 400L) capsuleDimmed = false
-            delay(1_800L)
+            delay(3_500L)
             capsuleDimmed = true
         }
     }
 
     val capsuleAlpha by animateFloatAsState(
-        targetValue = if (capsuleDimmed && !menuExpanded && !inputBarOpen) 0.34f else 1f,
-        animationSpec = tween(260),
+        targetValue = if (capsuleDimmed && !menuExpanded && !inputBarOpen) 0.62f else 1f,
+        animationSpec = tween(220),
         label = "capsuleAlpha",
     )
-    // Idle capsule stays small; touching it (or having its menu / key bar open) grows it a bit.
-    val capsuleGrow by animateFloatAsState(
-        targetValue = if (!capsuleDimmed || menuExpanded || inputBarOpen) 1f else 0f,
-        animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow),
-        label = "capsuleGrow",
-    )
+    // Keep capsule size steady between active & dimmed states to avoid jarring layout jitter.
+    val capsuleGrow = 1f
     fun grow(small: Float, big: Float) = small + (big - small) * capsuleGrow
 
-    // Move the picture so the spot being typed into stays between the key bar (under the
-    // capsule at the top) and the phone keyboard (at the bottom).
-    // Wrapped in derivedStateOf so cursorNormX/Y, lastTapNormX/Y and viewport states are
-    // never read in FullscreenScreen's root composition scope while the keyboard/bar is closed.
+    var pcKbHeightPx by remember { mutableIntStateOf(0) }
+    var morphBarHeightPx by remember { mutableIntStateOf(0) }
+
+    // Unified viewport lift for both System IME (Direct mode) and built-in PC Full Keyboard:
+    // - Draft box typing does not violently jump the remote desktop.
+    // - Only lifts when the focused cursor is actually covered by the bottom keyboard.
+    // - Caps lift at 38% of viewport height and accounts for the top MorphKeyBar height.
     val liftMarginPx = with(density) { 20.dp.toPx() }
-    val coveredPx = if (imeVisible) imeBottomPx else 0
-    val topCoveredPx = 0
+    // Only lift for System IME in Direct mode (never in Draft or during IME dismiss when mode is None).
+    val shouldLiftForIme = imeVisible && morphImeMode == MorphImeMode.Direct
+    val coveredPx = maxOf(
+        if (shouldLiftForIme) imeBottomPx else 0,
+        if (pcKeyboardOpen) pcKbHeightPx else 0,
+    )
+    val topCoveredPx = if (inputBarOpen) morphBarHeightPx else 0
     val rawImeLiftY by remember(
         coveredPx,
         topCoveredPx,
@@ -776,9 +886,10 @@ fun FullscreenScreen(
                 )
                 val visibleTop = topCoveredPx + liftMarginPx
                 val visibleBottom = (ch - coveredPx - liftMarginPx).coerceAtLeast(visibleTop)
+                val maxLiftPx = (ch * 0.38f).coerceAtMost(coveredPx.toFloat())
                 when {
                     curScreen == null -> 0f
-                    curScreen.y > visibleBottom -> -(curScreen.y - visibleBottom).coerceAtMost(coveredPx.toFloat())
+                    curScreen.y > visibleBottom -> -(curScreen.y - visibleBottom).coerceAtMost(maxLiftPx)
                     curScreen.y < visibleTop -> (visibleTop - curScreen.y).coerceAtMost(topCoveredPx.toFloat())
                     else -> 0f
                 }
@@ -944,6 +1055,14 @@ fun FullscreenScreen(
         }
     }
 
+    fun applyLocalPan(dx: Float, dy: Float) {
+        if (zoomScale <= 1.02f) return
+        userAdjustedViewport = true
+        val (cxPan, cyPan) = liveClampPan(panX + dx, panY + dy, zoomScale)
+        panX = cxPan
+        panY = cyPan
+    }
+
     fun computeEdgeAutoPanTarget(pos: Offset): Pair<Float, Float>? {
         if (zoomScale <= 1.02f) return null
         val cw = videoContainerSize.width.toFloat()
@@ -1064,6 +1183,32 @@ fun FullscreenScreen(
         val touchSlop = viewConfiguration.touchSlop
         val dragMicroSlopPx = with(density) { 6.dp.toPx() }
         var pendingTapJob: Job? = null
+        var directEdgeJob: Job? = null
+        var directEdgeDragPos = Offset.Zero
+
+        fun moveDirectMouseTo(pos: Offset) {
+            liveMapToStream(pos)?.let { (x, y) ->
+                lastTapNormX = x
+                lastTapNormY = y
+                currentOnMouseMove(x, y)
+            }
+        }
+
+        fun syncDirectEdgeAutoPan() {
+            if (computeEdgeAutoPanTarget(directEdgeDragPos) != null) {
+                if (directEdgeJob?.isActive != true) {
+                    directEdgeJob = scope.launch {
+                        while (true) {
+                            delay(16L)
+                            if (edgeAutoPan(directEdgeDragPos)) moveDirectMouseTo(directEdgeDragPos) else break
+                        }
+                    }
+                }
+            } else {
+                directEdgeJob?.cancel()
+                directEdgeJob = null
+            }
+        }
 
         lateinit var trackpadCtrl: TrackpadGestureController
         trackpadCtrl = TrackpadGestureController(
@@ -1091,10 +1236,14 @@ fun FullscreenScreen(
                 override fun sendWheel(delta: Int, horizontal: Boolean) {
                     currentOnWheel(delta, horizontal)
                 }
+                override fun onTwoFingerScrollFling(vxUnitsPerSec: Float, vyUnitsPerSec: Float) {
+                    startScrollFling(vxUnitsPerSec, vyUnitsPerSec)
+                }
                 override fun onTapDragArmedHaptic() {
                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 }
                 override fun onLongPressRightBuzz() {
+                    cancelLongPressRing()
                     holdBuzz()
                 }
                 override fun onRightClickHaptic() {
@@ -1127,6 +1276,72 @@ fun FullscreenScreen(
             },
         )
 
+        val directCtrl = DirectGestureController(
+            touchSlop = touchSlop,
+            pinchSlopPx = pinchSlopPx,
+            densityScale = density.density,
+            callbacks = object : DirectCallbacks {
+                override fun onMouseTo(pos: Offset) = moveDirectMouseTo(pos)
+                override fun sendMouseButton(button: Int, down: Boolean) {
+                    currentOnMouseButton(button, down)
+                }
+                override fun onLocalPan(dx: Float, dy: Float) {
+                    applyLocalPan(dx, dy)
+                }
+                override fun onLocalPinchPan(
+                    centroid: Offset,
+                    prevCentroid: Offset?,
+                    span: Float,
+                    prevSpan: Float,
+                ) {
+                    applyLocalPinchPan(centroid, prevCentroid, span, prevSpan, recenterCursor = false)
+                }
+                override fun sendWheel(delta: Int, horizontal: Boolean) {
+                    currentOnWheel(delta, horizontal)
+                }
+                override fun onTwoFingerScrollFling(vxUnitsPerSec: Float, vyUnitsPerSec: Float) {
+                    startScrollFling(vxUnitsPerSec, vyUnitsPerSec)
+                }
+                override fun onHoldArmed(pos: Offset) {
+                    cancelLongPressRing()
+                    directHoldArmedPos = pos
+                }
+                override fun onHoldCleared() {
+                    directHoldArmedPos = null
+                }
+                override fun onDragHaptic() {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                }
+                override fun onDragStarted(pos: Offset) {
+                    directEdgeDragPos = pos
+                    directDragPos = pos
+                    syncDirectEdgeAutoPan()
+                }
+                override fun onDragMoved(pos: Offset) {
+                    directEdgeDragPos = pos
+                    directDragPos = pos
+                    syncDirectEdgeAutoPan()
+                }
+                override fun onDragEnded() {
+                    directEdgeJob?.cancel()
+                    directEdgeJob = null
+                    directDragPos = null
+                }
+                override fun onHoldBuzz() {
+                    cancelLongPressRing()
+                    holdBuzz()
+                }
+                override fun onThreeFingerHaptic() {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                }
+                override fun onRipple(pos: Offset, isRight: Boolean) {
+                    triggerRipple(pos, isRight = isRight)
+                }
+                override fun onReleaseModifiers() = releaseArmedModifiers()
+                override fun onToggleKeyboard() = toggleKeyboard()
+            },
+        )
+
         try {
             awaitEachGesture {
                 val firstDown = awaitFirstDown(requireUnconsumed = false)
@@ -1134,6 +1349,9 @@ fun FullscreenScreen(
                     return@awaitEachGesture
                 }
                 firstDown.consume()
+                cancelScrollFling()
+                cancelLongPressRing()
+                directHoldArmedPos = null
                 // Touching the picture puts the capsule away at once (small + faded),
                 // and immediately blurs the Morph Bar Draft box so dual-focus can never occur.
                 // (Direct IME mode stays open so tapping remote PC text boxes works seamlessly.)
@@ -1190,85 +1408,17 @@ fun FullscreenScreen(
                     return@awaitEachGesture
                 }
 
-                // 2. Direct Touch Mode
-                //    1-finger tap = left-click, 1-finger drag = immediate left-drag,
-                //    1-finger long-press (350ms) / 2-finger tap = right-click, 2-finger pinch/drag = zoom & pan.
+                // 2. Direct Touch Mode (unified across all zoom levels):
+                //    1-finger tap = immediate left-click, 1-finger swipe = pan canvas,
+                //    1-finger hold (250ms) -> lift (<18dp) = right-click, drag (>=18dp) = left-drag / text select.
                 val useDirect = allowDirectMultiTouch && currentState.touchMode == TouchMode.Direct
 
                 if (useDirect) {
                     trackpadCtrl.flushPendingTap()
-                    var edgeJob: Job? = null
-                    var dragPos = firstDown.position
-
-                    fun moveMouseTo(pos: Offset) {
-                        liveMapToStream(pos)?.let { (x, y) ->
-                            lastTapNormX = x
-                            lastTapNormY = y
-                            currentOnMouseMove(x, y)
-                        }
-                    }
-
-                    fun syncEdgeAutoPan() {
-                        if (computeEdgeAutoPanTarget(dragPos) != null) {
-                            if (edgeJob?.isActive != true) {
-                                edgeJob = scope.launch {
-                                    while (true) {
-                                        delay(16L)
-                                        if (edgeAutoPan(dragPos)) moveMouseTo(dragPos) else break
-                                    }
-                                }
-                            }
-                        } else {
-                            edgeJob?.cancel()
-                            edgeJob = null
-                        }
-                    }
-
-                    val directCtrl = DirectGestureController(
-                        touchSlop = touchSlop,
-                        pinchSlopPx = pinchSlopPx,
-                        densityScale = density.density,
-                        callbacks = object : DirectCallbacks {
-                            override fun onMouseTo(pos: Offset) = moveMouseTo(pos)
-                            override fun sendMouseButton(button: Int, down: Boolean) {
-                                currentOnMouseButton(button, down)
-                            }
-                            override fun onLocalPinchPan(
-                                centroid: Offset,
-                                prevCentroid: Offset?,
-                                span: Float,
-                                prevSpan: Float,
-                            ) {
-                                applyLocalPinchPan(centroid, prevCentroid, span, prevSpan, recenterCursor = false)
-                            }
-                            override fun sendWheel(delta: Int, horizontal: Boolean) {
-                                currentOnWheel(delta, horizontal)
-                            }
-                            override fun onDragStarted(pos: Offset) {
-                                dragPos = pos
-                                syncEdgeAutoPan()
-                            }
-                            override fun onDragMoved(pos: Offset) {
-                                dragPos = pos
-                                syncEdgeAutoPan()
-                            }
-                            override fun onDragEnded() {
-                                edgeJob?.cancel()
-                                edgeJob = null
-                            }
-                            override fun onHoldBuzz() = holdBuzz()
-                            override fun onThreeFingerHaptic() {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            }
-                            override fun onRipple(pos: Offset, isRight: Boolean) {
-                                triggerRipple(pos, isRight = isRight)
-                            }
-                            override fun onReleaseModifiers() = releaseArmedModifiers()
-                            override fun onToggleKeyboard() = toggleKeyboard()
-                        },
-                    )
-
                     directCtrl.onFirstDown(firstDown.position, SystemClock.uptimeMillis())
+                    if (directCtrl.mode == DirectGesture.Pending) {
+                        startLongPressRing(firstDown.position, DIRECT_LONG_PRESS_MS)
+                    }
                     try {
                         while (true) {
                             val remaining = directCtrl.longPressRemainingMs(SystemClock.uptimeMillis())
@@ -1283,13 +1433,20 @@ fun FullscreenScreen(
                             }
                             event.changes.forEach { it.consume() }
                             val pressed = event.changes.filter { it.pressed }.map { it.position }
-                            if (directCtrl.onPointerUpdate(pressed, SystemClock.uptimeMillis())) {
+                            val done = directCtrl.onPointerUpdate(pressed, SystemClock.uptimeMillis())
+                            if (directCtrl.mode != DirectGesture.Pending) {
+                                cancelLongPressRing()
+                            }
+                            if (done) {
                                 break
                             }
                         }
                     } finally {
-                        edgeJob?.cancel()
-                        edgeJob = null
+                        cancelLongPressRing()
+                        directEdgeJob?.cancel()
+                        directEdgeJob = null
+                        directHoldArmedPos = null
+                        directDragPos = null
                         directCtrl.onGestureFinally()
                     }
                     return@awaitEachGesture
@@ -1303,6 +1460,11 @@ fun FullscreenScreen(
                     cursorNormY = it.normY
                 }
                 trackpadCtrl.onFirstDown(firstDown.position, SystemClock.uptimeMillis())
+                if (trackpadCtrl.mode == PadGesture.Pending) {
+                    liveStreamToScreen(cursorNormX, cursorNormY)?.let {
+                        startLongPressRing(it, GESTURE_LONG_PRESS_MS)
+                    }
+                }
                 try {
                     while (true) {
                         val remaining = trackpadCtrl.longPressRemainingMs(SystemClock.uptimeMillis())
@@ -1317,15 +1479,24 @@ fun FullscreenScreen(
                         }
                         event.changes.forEach { it.consume() }
                         val pressed = event.changes.filter { it.pressed }.map { it.position }
-                        if (trackpadCtrl.onPointerUpdate(pressed, SystemClock.uptimeMillis())) {
+                        val done = trackpadCtrl.onPointerUpdate(pressed, SystemClock.uptimeMillis())
+                        if (trackpadCtrl.mode != PadGesture.Pending) {
+                            cancelLongPressRing()
+                        }
+                        if (done) {
                             break
                         }
                     }
                 } finally {
+                    cancelLongPressRing()
                     trackpadCtrl.onGestureFinally()
                 }
             }
         } finally {
+            cancelLongPressRing()
+            cancelScrollFling()
+            directHoldArmedPos = null
+            directDragPos = null
             trackpadCtrl.cancelPendingTap()
         }
     }
@@ -1422,22 +1593,75 @@ fun FullscreenScreen(
 
     @Composable
     fun TapRippleOverlay() {
-        val showRipple by remember {
-            derivedStateOf { tapPos != null && rippleProgress.value < 1f }
+        val showOverlay by remember {
+            derivedStateOf {
+                (tapPos != null && rippleProgress.value < 1f) ||
+                    (longPressAnchor != null && longPressProgress.value > 0f) ||
+                    directHoldArmedPos != null ||
+                    directDragPos != null
+            }
         }
-        if (!showRipple) return
+        if (!showOverlay) return
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val rPos = tapPos ?: return@Canvas
+            val rPos = tapPos
             val rp = rippleProgress.value
-            if (rp >= 1f) return@Canvas
-            val radius = (6.dp + 16.dp * rp).toPx()
-            val alpha = (1f - rp).coerceIn(0f, 1f)
-            drawCircle(
-                color = (if (tapIsRight) Color(0xFFFFD60A) else Color.White).copy(alpha = alpha * 0.72f),
-                radius = radius,
-                center = rPos,
-                style = Stroke(width = 1.75.dp.toPx()),
-            )
+            if (rPos != null && rp < 1f) {
+                val radius = (6.dp + 16.dp * rp).toPx()
+                val alpha = (1f - rp).coerceIn(0f, 1f)
+                drawCircle(
+                    color = (if (tapIsRight) Color(0xFFFFD60A) else Color.White).copy(alpha = alpha * 0.72f),
+                    radius = radius,
+                    center = rPos,
+                    style = Stroke(width = 1.75.dp.toPx()),
+                )
+            }
+            val lpPos = longPressAnchor
+            val lp = longPressProgress.value
+            if (lpPos != null && lp > 0f) {
+                val ringR = 20.dp.toPx()
+                val topLeft = Offset(lpPos.x - ringR, lpPos.y - ringR)
+                val arcSize = Size(ringR * 2f, ringR * 2f)
+                drawCircle(
+                    color = Color(0xFFFFD60A).copy(alpha = 0.22f),
+                    radius = ringR,
+                    center = lpPos,
+                    style = Stroke(width = 2.5.dp.toPx()),
+                )
+                drawArc(
+                    color = Color(0xFFFFD60A).copy(alpha = 0.9f),
+                    startAngle = -90f,
+                    sweepAngle = 360f * lp.coerceIn(0f, 1f),
+                    useCenter = false,
+                    topLeft = topLeft,
+                    size = arcSize,
+                    style = Stroke(width = 2.75.dp.toPx(), cap = StrokeCap.Round),
+                )
+            }
+            val armedPos = directHoldArmedPos
+            if (armedPos != null && directDragPos == null) {
+                val ringR = 20.dp.toPx()
+                drawCircle(
+                    color = Color(0xFFFFD60A).copy(alpha = 0.95f),
+                    radius = ringR,
+                    center = armedPos,
+                    style = Stroke(width = 2.5.dp.toPx()),
+                )
+            }
+            val dPos = directDragPos
+            if (dPos != null) {
+                val ringR = 14.dp.toPx()
+                drawCircle(
+                    color = Color(0xFF4DA3FF).copy(alpha = 0.24f),
+                    radius = ringR,
+                    center = dPos,
+                )
+                drawCircle(
+                    color = Color(0xFF4DA3FF).copy(alpha = 0.92f),
+                    radius = ringR,
+                    center = dPos,
+                    style = Stroke(width = 2.dp.toPx()),
+                )
+            }
         }
     }
 
@@ -1565,8 +1789,8 @@ fun FullscreenScreen(
         }
         fun updateCapState(next: CapsuleLayoutState) {
             val clamped = next.copy(
-                nx = next.nx.coerceIn(0.04f, 0.96f),
-                ny = next.ny.coerceIn(0.04f, 0.96f),
+                nx = next.nx.coerceIn(0f, 1f),
+                ny = next.ny.coerceIn(0f, 1f),
             )
             capState = clamped
             CapsuleLayoutStore.save(context, capLandscape, clamped)
@@ -1584,13 +1808,14 @@ fun FullscreenScreen(
         val fallbackScreenH = with(density) { capCfg.screenHeightDp.dp.toPx() }
         val screenW = (if (rootSizePx.width > 0) rootSizePx.width.toFloat() else fallbackScreenW).coerceAtLeast(1f)
         val screenH = (if (rootSizePx.height > 0) rootSizePx.height.toFloat() else fallbackScreenH).coerceAtLeast(1f)
-        val edgePadPx = with(density) { 8.dp.toPx() }
-        val topSafePx = with(density) { (if (capLandscape) 10.dp else 36.dp).toPx() }
-        val bottomSafePx = with(density) { 16.dp.toPx() }
-        val topBottomBandPx = with(density) { 64.dp.toPx() }
-        val topBottomCapProximityPx = with(density) { 24.dp.toPx() }
-        val sideVerticalGuardPx = with(density) { 76.dp.toPx() }
-        val sideFingerThresholdPx = with(density) { 30.dp.toPx() }
+        val edgePadPx = with(density) { 2.dp.toPx() }
+        val topSafePx = with(density) { (if (capLandscape) 3.dp else 28.dp).toPx() }
+        val bottomSafePx = with(density) { 4.dp.toPx() }
+        val topBottomBandPx = with(density) { 22.dp.toPx() }
+        val topBottomCapProximityPx = with(density) { 10.dp.toPx() }
+        val sideVerticalGuardPx = with(density) { 36.dp.toPx() }
+        val sideFingerThresholdPx = with(density) { 48.dp.toPx() }
+        val sideCapProximityPx = with(density) { 14.dp.toPx() }
         val capDragSlopPx = with(density) { 8.dp.toPx() }
 
         val capW = capMeasured.width.toFloat().coerceAtLeast(with(density) { 42.dp.toPx() })
@@ -1645,21 +1870,20 @@ fun FullscreenScreen(
         fun detectSnapEdge(fingerX: Float, fingerY: Float, capX: Float, capY: Float): CapsuleSnapEdge? {
             val sw = latestScreenW
             val sh = latestScreenH
+            val cw = latestCapW
             val ch = latestCapH
             val topSafe = latestTopSafePx
-            // Check Top & Bottom first so sliding a horizontal capsule left/right along
-            // the top or bottom edge in portrait never gets hijacked into a vertical side dock.
+            // Check Top & Bottom first when clearly at top/bottom bezel.
             if (fingerY <= topSafe + topBottomBandPx || capY <= topSafe + topBottomCapProximityPx) {
                 return CapsuleSnapEdge.Top
             }
             if (fingerY >= sh - bottomSafePx - topBottomBandPx || (capY + ch) >= sh - bottomSafePx - topBottomCapProximityPx) {
                 return CapsuleSnapEdge.Bottom
             }
-            // Only snap Left/Right when the finger is clearly in the middle vertical band
-            // and pushed close to the side bezel.
+            // Snap Left/Right as soon as EITHER the capsule's own edge hits the side bezel OR the finger nears the bezel.
             if (fingerY > topSafe + sideVerticalGuardPx && fingerY < sh - bottomSafePx - sideVerticalGuardPx) {
-                if (fingerX <= sideFingerThresholdPx) return CapsuleSnapEdge.Left
-                if (fingerX >= sw - sideFingerThresholdPx) return CapsuleSnapEdge.Right
+                if (capX <= edgePadPx + sideCapProximityPx || fingerX <= sideFingerThresholdPx) return CapsuleSnapEdge.Left
+                if ((capX + cw) >= sw - edgePadPx - sideCapProximityPx || fingerX >= sw - sideFingerThresholdPx) return CapsuleSnapEdge.Right
             }
             return null
         }
@@ -1707,36 +1931,20 @@ fun FullscreenScreen(
             val prev = latestCapState
             val nextState = when (edge) {
                 CapsuleSnapEdge.Left -> {
-                    val nextShape = CapsuleShape.Vertical
-                    if (prev.shape != nextShape) {
-                        onShowToast(if (s.isEn) "Snapped left · Vertical" else "贴左磁吸 · 自动竖排")
-                    }
-                    prev.copy(nx = 0.04f, ny = (finalY + ch / 2f) / sh, shape = nextShape)
+                    prev.copy(nx = 0f, ny = (finalY + ch / 2f) / sh, shape = CapsuleShape.Vertical)
                 }
                 CapsuleSnapEdge.Right -> {
-                    val nextShape = CapsuleShape.Vertical
-                    if (prev.shape != nextShape) {
-                        onShowToast(if (s.isEn) "Snapped right · Vertical" else "贴右磁吸 · 自动竖排")
-                    }
-                    prev.copy(nx = 0.96f, ny = (finalY + ch / 2f) / sh, shape = nextShape)
+                    prev.copy(nx = 1f, ny = (finalY + ch / 2f) / sh, shape = CapsuleShape.Vertical)
                 }
                 CapsuleSnapEdge.Top -> {
-                    val nextShape = CapsuleShape.Horizontal
-                    if (prev.shape != nextShape) {
-                        onShowToast(if (s.isEn) "Snapped top · Horizontal" else "贴顶磁吸 · 自动横排")
-                    }
                     prev.copy(
                         nx = (finalX + cw / 2f) / sw,
-                        ny = if (latestIsLandscape) 0.08f else 0.065f,
-                        shape = nextShape,
+                        ny = 0f,
+                        shape = CapsuleShape.Horizontal,
                     )
                 }
                 CapsuleSnapEdge.Bottom -> {
-                    val nextShape = CapsuleShape.Horizontal
-                    if (prev.shape != nextShape) {
-                        onShowToast(if (s.isEn) "Snapped bottom · Thumb zone" else "贴底磁吸 · 拇指区")
-                    }
-                    prev.copy(nx = (finalX + cw / 2f) / sw, ny = 0.94f, shape = nextShape)
+                    prev.copy(nx = (finalX + cw / 2f) / sw, ny = 1f, shape = CapsuleShape.Horizontal)
                 }
                 null -> prev.copy(
                     nx = (finalX + cw / 2f) / sw,
@@ -1748,53 +1956,76 @@ fun FullscreenScreen(
             latestUpdateCapState(nextState)
         }
 
-        // Refined frosted-white Liquid Glass edge snap guides while dragging the capsule
+        // Apple Liquid Glass bezel dock preview: sleek translucent frosted-glass hairline that follows
+        // the exact release position along the target bezel (128dp × 3.5dp, soft specular glass rim).
         if (capDragging && capSnapEdge != null) {
-            val edgeFill = Color(0x66FFFFFF)
-            val edgeRim = Color(0x99FFFFFF)
+            val glassFillH = Brush.horizontalGradient(
+                listOf(Color(0x28FFFFFF), Color(0x70FFFFFF), Color(0x28FFFFFF)),
+            )
+            val glassFillV = Brush.verticalGradient(
+                listOf(Color(0x28FFFFFF), Color(0x70FFFFFF), Color(0x28FFFFFF)),
+            )
+            val glassRim = Color(0x80FFFFFF)
+            val glassBacking = Color(0x3D1C1C1E)
             val edgeShape = RoundedCornerShape(999.dp)
+            val guideLenDp = 128.dp
+            val guideThickDp = 3.5.dp
+            val guideLenPx = with(density) { guideLenDp.toPx() }
+            val guidePadPx = with(density) { 3.dp.toPx() }
+            val guideX = (capDragPos.x + capW / 2f - guideLenPx / 2f)
+                .coerceIn(edgePadPx, (screenW - guideLenPx - edgePadPx).coerceAtLeast(edgePadPx))
+            val guideY = (capDragPos.y + capH / 2f - guideLenPx / 2f)
+                .coerceIn(topSafePx, (screenH - guideLenPx - bottomSafePx).coerceAtLeast(topSafePx))
             when (capSnapEdge) {
                 CapsuleSnapEdge.Left -> Box(
                     modifier = Modifier
-                        .align(Alignment.CenterStart)
-                        .padding(start = 5.dp)
-                        .width(3.dp)
-                        .height(84.dp)
+                        .offset { IntOffset(guidePadPx.roundToInt(), guideY.roundToInt()) }
+                        .width(guideThickDp)
+                        .height(guideLenDp)
                         .clip(edgeShape)
-                        .background(edgeFill)
-                        .border(0.5.dp, edgeRim, edgeShape),
+                        .background(glassBacking)
+                        .background(glassFillV)
+                        .border(0.5.dp, glassRim, edgeShape),
                 )
                 CapsuleSnapEdge.Right -> Box(
                     modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .padding(end = 5.dp)
-                        .width(3.dp)
-                        .height(84.dp)
+                        .offset {
+                            IntOffset(
+                                (screenW - with(density) { guideThickDp.toPx() } - guidePadPx).roundToInt(),
+                                guideY.roundToInt(),
+                            )
+                        }
+                        .width(guideThickDp)
+                        .height(guideLenDp)
                         .clip(edgeShape)
-                        .background(edgeFill)
-                        .border(0.5.dp, edgeRim, edgeShape),
+                        .background(glassBacking)
+                        .background(glassFillV)
+                        .border(0.5.dp, glassRim, edgeShape),
                 )
                 CapsuleSnapEdge.Top -> Box(
                     modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .displayCutoutPadding()
-                        .padding(top = 5.dp)
-                        .width(84.dp)
-                        .height(3.dp)
+                        .offset { IntOffset(guideX.roundToInt(), guidePadPx.roundToInt()) }
+                        .width(guideLenDp)
+                        .height(guideThickDp)
                         .clip(edgeShape)
-                        .background(edgeFill)
-                        .border(0.5.dp, edgeRim, edgeShape),
+                        .background(glassBacking)
+                        .background(glassFillH)
+                        .border(0.5.dp, glassRim, edgeShape),
                 )
                 CapsuleSnapEdge.Bottom -> Box(
                     modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .navigationBarsPadding()
-                        .padding(bottom = 6.dp)
-                        .width(84.dp)
-                        .height(3.dp)
+                        .offset {
+                            IntOffset(
+                                guideX.roundToInt(),
+                                (screenH - with(density) { guideThickDp.toPx() } - guidePadPx).roundToInt(),
+                            )
+                        }
+                        .width(guideLenDp)
+                        .height(guideThickDp)
                         .clip(edgeShape)
-                        .background(edgeFill)
-                        .border(0.5.dp, edgeRim, edgeShape),
+                        .background(glassBacking)
+                        .background(glassFillH)
+                        .border(0.5.dp, glassRim, edgeShape),
                 )
                 null -> Unit
             }
@@ -1943,9 +2174,11 @@ fun FullscreenScreen(
             CapsuleSnapEdge.Right -> RoundedCornerShape(topStart = 6.dp, bottomStart = 6.dp, topEnd = 0.dp, bottomEnd = 0.dp)
         }
 
+        val previewMorphBar = menuExpanded && menuPage == ControlCenterPage.KeyboardShortcuts
+
         // Flush Bezel Edge Tab (slides smoothly out of the bezel as the full capsule tucks away)
         AnimatedVisibility(
-            visible = isCollapsedEdgePill && !inputBarOpen,
+            visible = isCollapsedEdgePill && !inputBarOpen && !previewMorphBar,
             enter = tabEnter,
             exit = tabExit,
             modifier = Modifier.offset { IntOffset(pillX.roundToInt(), pillY.roundToInt()) },
@@ -1956,8 +2189,8 @@ fun FullscreenScreen(
                 tabDimmed = true
             }
             val tabAlpha by animateFloatAsState(
-                targetValue = if (tabDimmed) 0.28f else 0.72f,
-                animationSpec = tween(550),
+                targetValue = if (tabDimmed) 0.65f else 0.92f,
+                animationSpec = tween(420),
                 label = "edgeTabAlpha",
             )
             Box(
@@ -1986,23 +2219,36 @@ fun FullscreenScreen(
                     },
                 contentAlignment = pillAlign,
             ) {
+                // Apple iPadOS / Liquid Glass edge grabber: translucent dark-frosted glass housing
+                // with delicate specular rim and soft silver-white core hairline.
                 Box(
                     modifier = Modifier
                         .alpha(tabAlpha)
                         .size(
-                            width = if (isVertPill) 5.5.dp else 54.dp,
-                            height = if (isVertPill) 54.dp else 5.5.dp,
+                            width = if (isVertPill) 6.dp else 64.dp,
+                            height = if (isVertPill) 64.dp else 6.dp,
                         )
                         .clip(tabShape)
-                        .background(Color(0x70FFFFFF))
-                        .border(0.5.dp, Color(0x88FFFFFF), tabShape),
-                )
+                        .background(Color(0x6E1C1C1E))
+                        .border(0.5.dp, Color(0x52FFFFFF), tabShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(
+                                width = if (isVertPill) 2.5.dp else 44.dp,
+                                height = if (isVertPill) 44.dp else 2.5.dp,
+                            )
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(Color(0xCCF2F2F7)),
+                    )
+                }
             }
         }
 
-        // Full 5-Button Liquid Glass Capsule (hides cleanly when morphed into P3 Keyboard Bar)
+        // Full 5-Button Liquid Glass Capsule (hides cleanly when morphed into P3 Keyboard Bar or live previewing it)
         AnimatedVisibility(
-            visible = !isCollapsedEdgePill && !inputBarOpen,
+            visible = !isCollapsedEdgePill && !inputBarOpen && !previewMorphBar,
             enter = capEnter,
             exit = capExit,
             modifier = Modifier.offset { IntOffset(curCapX.roundToInt(), curCapY.roundToInt()) },
@@ -2073,7 +2319,6 @@ fun FullscreenScreen(
                             g = capsuleGrow,
                             compact = isLandCap,
                             contentDescription = if (s.isEn) "Switch touch mode" else "切换触控模式",
-                            horizontalPadding = if (isVertCap) 0.dp else if (isLandCap) 8.dp else 10.dp,
                             onClick = {
                                 lastCapsuleTouchMs = System.currentTimeMillis()
                                 val next = if (isTrackpad) TouchMode.Direct else TouchMode.Trackpad
@@ -2095,34 +2340,19 @@ fun FullscreenScreen(
                                 )
                             },
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(if (isLandCap) 4.dp else 5.dp),
-                            ) {
-                                Icon(
-                                    imageVector = if (isTrackpad) Icons.Rounded.Mouse else Icons.Rounded.TouchApp,
-                                    contentDescription = null,
-                                    tint = Color.White,
-                                    modifier = Modifier.size(if (isLandCap) 14.5.dp else 16.dp),
-                                )
-                                if (!isVertCap) {
-                                    Text(
-                                        text = if (isTrackpad) s.fsTrackpad else s.fsDirectTouch,
-                                        color = Color.White,
-                                        fontSize = if (isLandCap) 11.5.sp else 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                    )
-                                }
-                            }
+                            Icon(
+                                imageVector = if (isTrackpad) Icons.Rounded.Mouse else Icons.Rounded.TouchApp,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(if (isLandCap) 17.5.dp else 19.5.dp),
+                            )
                         }
 
                         if (zoomScale > 1.02f) {
                             Box(
                                 modifier = Modifier
                                     .padding(horizontal = 2.dp, vertical = if (isVertCap) 2.dp else 0.dp)
-                                    .height(if (isLandCap) 22.dp else 24.dp)
+                                    .height(if (isLandCap) 28.dp else 34.dp)
                                     .clip(RoundedCornerShape(999.dp))
                                     .background(RcInk.accent)
                                     .semantics { contentDescription = if (s.isEn) "Reset zoom" else "恢复全屏" }
@@ -2133,14 +2363,22 @@ fun FullscreenScreen(
                                         panX = 0f
                                         panY = 0f
                                     }
-                                    .padding(horizontal = if (isVertCap) 5.dp else 8.dp),
+                                    .padding(horizontal = if (isVertCap) 6.dp else 9.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Text(
                                     text = String.format(java.util.Locale.US, "%.1f×", zoomScale),
                                     color = RcInk.onAccent,
-                                    fontSize = 11.sp,
+                                    fontSize = if (isLandCap) 11.5.sp else 12.sp,
                                     fontWeight = FontWeight.Bold,
+                                    style = TextStyle(
+                                        fontFeatureSettings = "tnum",
+                                        platformStyle = PlatformTextStyle(includeFontPadding = false),
+                                        lineHeightStyle = LineHeightStyle(
+                                            alignment = LineHeightStyle.Alignment.Center,
+                                            trim = LineHeightStyle.Trim.Both,
+                                        ),
+                                    ),
                                     maxLines = 1,
                                     softWrap = false,
                                 )
@@ -2251,7 +2489,7 @@ fun FullscreenScreen(
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             modifier = Modifier
-                                .width(if (isLandCap) 34.dp else grow(36f, 40f).dp)
+                                .width(if (isLandCap) 38.dp else 44.dp)
                                 .padding(vertical = 3.dp),
                         ) {
                             if (state.virtualGamepadOpen) {
@@ -2264,8 +2502,8 @@ fun FullscreenScreen(
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
-                                .height(if (isLandCap) grow(32f, 34f).dp else grow(36f, 38f).dp)
-                                .padding(horizontal = if (isLandCap) 3.dp else 4.dp),
+                                .height(if (isLandCap) 36.dp else 42.dp)
+                                .padding(horizontal = if (isLandCap) 4.dp else 5.dp),
                         ) {
                             capsuleButtons()
                             if (state.virtualGamepadOpen) {
@@ -2278,7 +2516,15 @@ fun FullscreenScreen(
             }
         }
 
-        // Apple Control Center 1+4 Unified Popover Menu (decoupled from capsule position so it never clips)
+        // Apple Control Center 1+4 Unified Popover Menu (dynamically clears the top capsule or live keyboard preview)
+        val topSafeDp = with(density) { topSafePx.toDp() }
+        val capBottomDp = with(density) { (curCapY + capH).toDp() }
+        val popoverTopPadDp = when {
+            previewMorphBar -> (topSafeDp + 48.dp).coerceAtLeast(52.dp)
+            !isCollapsedEdgePill && !inputBarOpen && capState.shape == CapsuleShape.Horizontal && curCapY < with(density) { 120.dp.toPx() } ->
+                (capBottomDp + 8.dp).coerceIn(52.dp, 132.dp)
+            else -> (topSafeDp + 12.dp).coerceAtLeast(24.dp)
+        }
         AnimatedVisibility(
             visible = menuExpanded,
             enter = fadeIn(tween(150)) + scaleIn(
@@ -2295,9 +2541,8 @@ fun FullscreenScreen(
             ),
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .displayCutoutPadding()
                 .navigationBarsPadding()
-                .padding(top = 56.dp, start = 12.dp, end = 12.dp, bottom = 12.dp),
+                .padding(top = popoverTopPadDp, start = 12.dp, end = 12.dp, bottom = 12.dp),
         ) {
             FullscreenControlCenterPopover(
                     state = state,
@@ -2370,28 +2615,62 @@ fun FullscreenScreen(
                     morphOrder = next
                     MorphKeyStore.saveOrder(context, next)
                 },
+                customMorphKeys = customMorphKeys,
+                onAddCustomMorphKey = { created ->
+                    val nextCustom = customMorphKeys + created
+                    customMorphKeys = nextCustom
+                    MorphKeyStore.saveCustomKeys(context, nextCustom)
+                    val nextOrder = morphOrder + created.id
+                    morphOrder = nextOrder
+                    MorphKeyStore.saveOrder(context, nextOrder)
+                    onShowToast(if (s.isEn) "Added ${created.labelEn}" else "已添加 ${created.labelEn}")
+                },
+                onDeleteCustomMorphKey = { id ->
+                    val nextCustom = customMorphKeys.filter { it.id != id }
+                    customMorphKeys = nextCustom
+                    MorphKeyStore.saveCustomKeys(context, nextCustom)
+                    if (id in morphOrder) {
+                        val nextOrder = morphOrder.filter { it != id }.ifEmpty { DEFAULT_MORPH_KEY_IDS }
+                        morphOrder = nextOrder
+                        MorphKeyStore.saveOrder(context, nextOrder)
+                    }
+                },
+                morphWidthPct = morphWidthPct,
+                onMorphWidthPctChange = { next ->
+                    morphWidthPct = next
+                    MorphKeyStore.saveWidthPct(context, next)
+                },
                 onResetMorphShortcuts = {
                     morphOrder = DEFAULT_MORPH_KEY_IDS
                     MorphKeyStore.saveOrder(context, DEFAULT_MORPH_KEY_IDS)
+                    morphWidthPct = DEFAULT_MORPH_WIDTH_PCT
+                    MorphKeyStore.clearWidthPct(context)
                     MorphKeyStore.clearPos(context, capLandscape)
                     morphPosResetTick++
-                    onShowToast(if (s.isEn) "Shortcuts & position reset" else "已恢复默认快捷键顺序与默认位置")
+                    onShowToast(if (s.isEn) "Shortcuts, width & position reset" else "已恢复默认快捷键、宽度与位置")
+                },
+                onReplayTouchDemo = {
+                    onMenuExpandedChange(false)
+                    touchTutorialVisible = true
+                },
+                onResetOnboarding = {
+                    OnboardingStore.resetAll(context)
+                    wasReconnect = false
+                    onboardingResetTick++
+                    onShowToast(if (s.isEn) "All tutorials reset" else "已重置全部教学提示")
                 },
                 onShowToast = onShowToast,
             )
         }
 
-        // Ultra-clean Left-Thumb Pan Joystick (both Direct and Trackpad modes, when zoomed in):
-        // Moves the zoomed viewport smoothly. In Trackpad mode it also keeps the mouse cursor
-        // riding cleanly in the visible screen so touching the screen never jumps back to an old
-        // corner; in Direct mode it pans the viewport without moving the PC cursor.
+        // Left-Thumb Pan Joystick (Trackpad mode only when zoomed in; Direct mode pans directly with 1 finger)
         val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
         val joySizeDp = if (isLandscape) 100f else 98f
         val wheelSizeDp = if (isLandscape) 102f else 100f
         val wheelSidePad = if (isLandscape) 22.dp else 18.dp
         val wheelBottomPad = if (isLandscape) 26.dp else 32.dp
         AnimatedVisibility(
-            visible = zoomScale > 1.05f && !menuExpanded && !state.virtualGamepadOpen,
+            visible = zoomScale > 1.05f && state.touchMode == TouchMode.Trackpad && !menuExpanded && !state.virtualGamepadOpen,
             enter = fadeIn(tween(150)) + scaleIn(
                 initialScale = 0.82f,
                 animationSpec = spring(
@@ -2550,7 +2829,9 @@ fun FullscreenScreen(
         var morphKeysRect by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
         var morphDragging by remember { mutableStateOf(false) }
         var morphDragPos by remember { mutableStateOf(Offset.Zero) }
-        var pcKbHeightPx by remember { mutableIntStateOf(0) }
+        LaunchedEffect(morphMeasured) {
+            if (morphMeasured.height > 0) morphBarHeightPx = morphMeasured.height
+        }
 
         val morphPadPx = with(density) { 8.dp.toPx() }
         val morphW = morphMeasured.width.toFloat().coerceAtLeast(1f)
@@ -2587,24 +2868,43 @@ fun FullscreenScreen(
             }
         }
 
-        val isPhoneLandscapeMorph = capLandscape && screenHDp < 500f
-        val morphMaxWidthDp = minOf(
-            if (isPhoneLandscapeMorph) 560.dp else 700.dp,
-            (config.screenWidthDp - 16).coerceAtLeast(240).dp,
-        )
+        val availableMorphWidthDp = (config.screenWidthDp - 16).coerceAtLeast(240)
+        val morphMaxWidthDp = if (isWideMorph) {
+            (availableMorphWidthDp * (morphWidthPct / 100f))
+                .roundToInt()
+                .coerceIn(minOf(360, availableMorphWidthDp), availableMorphWidthDp)
+                .dp
+        } else {
+            availableMorphWidthDp.dp
+        }
+        val displayMorphX = if (previewMorphBar) defaultMorphX else curMorphX
+        val displayMorphY = if (previewMorphBar) topSafePx else curMorphY
         AnimatedVisibility(
-            visible = inputBarOpen && !menuExpanded,
+            visible = (inputBarOpen && !menuExpanded) || previewMorphBar,
             enter = fadeIn(tween(150)) + scaleIn(
                 initialScale = 0.88f,
                 animationSpec = spring(dampingRatio = 0.78f, stiffness = 520f),
             ),
             exit = fadeOut(tween(100)) + scaleOut(targetScale = 0.90f, animationSpec = tween(100)),
             modifier = Modifier
-                .offset { IntOffset(curMorphX.roundToInt(), curMorphY.roundToInt()) }
+                .offset { IntOffset(displayMorphX.roundToInt(), displayMorphY.roundToInt()) }
+                .alpha(if (previewMorphBar) 0.72f else 1f)
                 .widthIn(max = morphMaxWidthDp)
                 .onSizeChanged { morphMeasured = it }
                 .onGloballyPositioned { morphCoords = it }
-                .pointerInput(Unit) {
+                .pointerInput(previewMorphBar) {
+                    if (previewMorphBar) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                            down.consume()
+                            while (true) {
+                                val ev = awaitPointerEvent(PointerEventPass.Initial)
+                                ev.changes.forEach { it.consume() }
+                                if (ev.changes.none { it.pressed }) break
+                            }
+                        }
+                        return@pointerInput
+                    }
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                         val sc = morphCoords?.takeIf { it.isAttached } ?: return@awaitEachGesture
@@ -2695,13 +2995,15 @@ fun FullscreenScreen(
                 isEn = s.isEn,
                 draftField = kbDraftField,
                 onDraftFieldChange = { kbDraftField = it },
-                imeMode = morphImeMode,
-                pcKeyboardOpen = pcKeyboardOpen,
-                dragging = morphDragging,
+                imeMode = if (previewMorphBar) MorphImeMode.None else morphImeMode,
+                pcKeyboardOpen = if (previewMorphBar) false else pcKeyboardOpen,
+                dragging = if (previewMorphBar) false else morphDragging,
                 shortcutOrder = morphOrder,
-                modStates = modStates,
+                customKeys = customMorphKeys,
+                modStates = if (previewMorphBar) emptyMap() else modStates,
                 focusRequester = morphFocusRequester,
                 onBackToCapsule = {
+                    if (previewMorphBar) return@MorphKeyboardBar
                     inputBarOpen = false
                     morphImeMode = MorphImeMode.None
                     pcKeyboardOpen = false
@@ -2772,6 +3074,80 @@ fun FullscreenScreen(
                 onGrabBoundsChanged = { rect -> morphGrabRect = rect },
                 onDraftBoxBoundsChanged = { rect -> morphDraftRect = rect },
                 onKeysStripBoundsChanged = { rect -> morphKeysRect = rect },
+                maxWidthDp = morphMaxWidthDp,
+            )
+        }
+
+        // Module 3: First-open MorphKeyboardBar spotlight tutorial
+        LaunchedEffect(inputBarOpen, menuExpanded, imeVisible, touchTutorialVisible, onboardingResetTick) {
+            if (inputBarOpen && !menuExpanded && !imeVisible && !touchTutorialVisible && !kbTutorialVisible) {
+                if (OnboardingStore.shouldShow(context, OnboardingModule.MorphKeyboard)) {
+                    delay(260L)
+                    if (inputBarOpen && !menuExpanded && !imeVisible && OnboardingStore.shouldShow(context, OnboardingModule.MorphKeyboard)) {
+                        kbTutorialVisible = true
+                    }
+                }
+            }
+        }
+        // Module 4: First-open Virtual Gamepad teaching overlay
+        LaunchedEffect(state.virtualGamepadOpen, menuExpanded, gamepadEditing, touchTutorialVisible, onboardingResetTick) {
+            if (state.virtualGamepadOpen && !menuExpanded && !gamepadEditing && !touchTutorialVisible && !gamepadTutorialVisible) {
+                if (OnboardingStore.shouldShow(context, OnboardingModule.VirtualGamepad)) {
+                    delay(280L)
+                    if (state.virtualGamepadOpen && !menuExpanded && !gamepadEditing && OnboardingStore.shouldShow(context, OnboardingModule.VirtualGamepad)) {
+                        gamepadTutorialVisible = true
+                    }
+                }
+            }
+        }
+
+        val morphBarBottomDp = with(density) { (curMorphY + morphH).toDp() } + 10.dp
+        AnimatedVisibility(
+            visible = kbTutorialVisible && inputBarOpen && !menuExpanded && !imeVisible,
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(140)),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            MorphKeyboardTutorialOverlay(
+                isEn = s.isEn,
+                barBottomDp = morphBarBottomDp,
+                onDismiss = {
+                    kbTutorialVisible = false
+                    OnboardingStore.markSeen(context, OnboardingModule.MorphKeyboard)
+                },
+            )
+        }
+
+        AnimatedVisibility(
+            visible = gamepadTutorialVisible && state.virtualGamepadOpen && !menuExpanded && !gamepadEditing,
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(140)),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            VirtualGamepadTutorialOverlay(
+                isEn = s.isEn,
+                onDismiss = {
+                    gamepadTutorialVisible = false
+                    OnboardingStore.markSeen(context, OnboardingModule.VirtualGamepad)
+                },
+            )
+        }
+
+        // Module 2: Vivid animated full-screen touch gesture tutorial
+        AnimatedVisibility(
+            visible = touchTutorialVisible && !menuExpanded,
+            enter = fadeIn(tween(200)),
+            exit = fadeOut(tween(150)),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            FullscreenGestureTutorialOverlay(
+                initialMode = state.touchMode,
+                isEn = s.isEn,
+                isLandscape = isLandscape,
+                onDismiss = {
+                    touchTutorialVisible = false
+                    OnboardingStore.markSeen(context, OnboardingModule.FullscreenTouch)
+                },
             )
         }
 
@@ -3372,8 +3748,8 @@ private fun CapsuleItem(
         animationSpec = tween(160),
         label = "capsuleItemBg",
     )
-    val itemH = if (compact) (22f + 2f * g).dp else (30f + 2f * g).dp
-    val minW = if (compact) (26f + 2f * g).dp else (34f + 2f * g).dp
+    val itemH = if (compact) (26f + 2f * g).dp else (32f + 2f * g).dp
+    val minW = if (compact) (34f + 2f * g).dp else (40f + 2f * g).dp
     Box(
         modifier = Modifier
             .height(itemH)
@@ -3464,7 +3840,14 @@ private fun FullscreenControlCenterPopover(
     onToggleEdgeAutoHide: (Boolean) -> Unit,
     morphOrder: List<String>,
     onMorphOrderChange: (List<String>) -> Unit,
+    customMorphKeys: List<MorphShortcutDef>,
+    onAddCustomMorphKey: (MorphShortcutDef) -> Unit,
+    onDeleteCustomMorphKey: (String) -> Unit,
+    morphWidthPct: Int,
+    onMorphWidthPctChange: (Int) -> Unit,
     onResetMorphShortcuts: () -> Unit,
+    onReplayTouchDemo: () -> Unit,
+    onResetOnboarding: () -> Unit,
     onShowToast: (String) -> Unit,
 ) {
     val s = RcL10n.current
@@ -3575,10 +3958,23 @@ private fun FullscreenControlCenterPopover(
                     ControlCenterPage.KeyboardShortcuts -> MorphShortcutCustomizerContent(
                         isEn = s.isEn,
                         order = morphOrder,
+                        customKeys = customMorphKeys,
+                        onAddCustomKey = onAddCustomMorphKey,
+                        onDeleteCustomKey = onDeleteCustomMorphKey,
+                        widthPct = morphWidthPct,
+                        onWidthPctChange = onMorphWidthPctChange,
                         onBack = { onNavigate(ControlCenterPage.Root) },
                         onOrderChange = onMorphOrderChange,
                         onResetDefault = onResetMorphShortcuts,
                         onShowToast = onShowToast,
+                    )
+
+                    ControlCenterPage.Guide -> ControlCenterGuidePage(
+                        activeMode = state.touchMode,
+                        isEn = s.isEn,
+                        onBack = { onNavigate(ControlCenterPage.Root) },
+                        onReplayTouchDemo = onReplayTouchDemo,
+                        onResetGuide = onResetOnboarding,
                     )
                 }
             }
@@ -3778,6 +4174,20 @@ private fun ControlCenterRootPage(
             subtitle = if (s.isEn) "Fold into a light bar at screen edges; tap to expand" else "拖到屏幕边缘自动藏成光条，轻触弹回",
             checked = edgeAutoHide,
             onCheckedChange = onToggleEdgeAutoHide,
+        )
+
+        P2MenuSep()
+
+        P2NavRow(
+            icon = Icons.Rounded.TouchApp,
+            title = if (s.isEn) "Gesture & UI Guide" else "操作指南",
+            subtitle = if (s.isEn) "Touch gestures · keyboard · gamepad" else "手势说明 · 键盘自定义 · 手柄",
+            summary = if (state.touchMode == TouchMode.Direct) {
+                if (s.isEn) "Direct" else "直触"
+            } else {
+                if (s.isEn) "Trackpad" else "触控板"
+            },
+            onClick = { onNavigate(ControlCenterPage.Guide) },
         )
     }
 }
@@ -5011,7 +5421,7 @@ private fun P2GamepadSliderRow(
 }
 
 @Composable
-private fun P2Slider(
+internal fun P2Slider(
     fraction: Float,
     dragging: Boolean,
     accentColor: Color,

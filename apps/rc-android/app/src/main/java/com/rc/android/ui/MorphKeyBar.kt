@@ -3,6 +3,7 @@ package com.rc.android.ui
 import android.content.Context
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -29,6 +30,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material3.Icon
@@ -58,7 +60,11 @@ import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -70,20 +76,89 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 private val REPEAT_MORPH_KEY_IDS = setOf("bksp", "del", "left", "up", "down", "right", "space")
+
+private val MorphPillTextStyle = TextStyle(
+    platformStyle = PlatformTextStyle(includeFontPadding = false),
+    lineHeightStyle = LineHeightStyle(
+        alignment = LineHeightStyle.Alignment.Center,
+        trim = LineHeightStyle.Trim.Both,
+    ),
+)
+
+/**
+ * WeChat / iOS SF Symbols style hollow outlined Backspace icon:
+ * pointed left triangle + rounded right rectangle, with a small airy `×` centered inside.
+ */
+@Composable
+private fun MorphBackspaceIcon(
+    tint: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val strokePx = (h * 0.115f).coerceIn(1.2.dp.toPx(), 1.7.dp.toPx())
+        val r = h * 0.16f
+        val leftTipX = w * 0.08f
+        val shoulderX = w * 0.34f
+        val rightX = w * 0.92f
+        val topY = h * 0.12f
+        val botY = h * 0.88f
+        val midY = h * 0.50f
+
+        val outline = Path().apply {
+            moveTo(leftTipX, midY)
+            lineTo(shoulderX, topY)
+            lineTo(rightX - r, topY)
+            quadraticTo(rightX, topY, rightX, topY + r)
+            lineTo(rightX, botY - r)
+            quadraticTo(rightX, botY, rightX - r, botY)
+            lineTo(shoulderX, botY)
+            close()
+        }
+        drawPath(
+            path = outline,
+            color = tint,
+            style = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round),
+        )
+
+        // Small airy `×` centered inside the rectangular body (never touching outer stroke)
+        val cx = (shoulderX + rightX) * 0.50f
+        val arm = h * 0.17f
+        drawLine(
+            color = tint,
+            start = Offset(cx - arm, midY - arm),
+            end = Offset(cx + arm, midY + arm),
+            strokeWidth = strokePx,
+            cap = StrokeCap.Round,
+        )
+        drawLine(
+            color = tint,
+            start = Offset(cx + arm, midY - arm),
+            end = Offset(cx - arm, midY + arm),
+            strokeWidth = strokePx,
+            cap = StrokeCap.Round,
+        )
+    }
+}
 
 /**
  * P3 Morphing Capsule Keyboard — strict 1:1 port of the latest `docs/redesign/android-p3-morph.html`:
@@ -104,6 +179,7 @@ internal data class MorphShortcutDef(
     val mods: List<Int> = emptyList(),
     val scan: Int = 0,
     val danger: Boolean = false,
+    val isCustom: Boolean = false,
 )
 
 internal val ALL_MORPH_KEYS: List<MorphShortcutDef> = listOf(
@@ -113,13 +189,13 @@ internal val ALL_MORPH_KEYS: List<MorphShortcutDef> = listOf(
     MorphShortcutDef("undo", "撤销", "Undo", mods = listOf(Scan.CTRL), scan = 0x2C),
     MorphShortcutDef("all", "全选", "All", mods = listOf(Scan.CTRL), scan = 0x1E),
     MorphShortcutDef("esc", "Esc", "Esc", scan = Scan.ESC),
-    MorphShortcutDef("wintab", "切窗", "Switch", mods = listOf(Scan.ALT), scan = Scan.TAB),
+    MorphShortcutDef("wintab", "Alt+Tab", "Alt+Tab", mods = listOf(Scan.ALT), scan = Scan.TAB),
     MorphShortcutDef("tab", "Tab", "Tab", scan = Scan.TAB),
     MorphShortcutDef("ctrl", "Ctrl", "Ctrl", modifierScan = Scan.CTRL),
     // 编辑 & 删除
-    MorphShortcutDef("bksp", "⌫ 删除", "⌫ Bksp", scan = Scan.BACKSPACE),
-    MorphShortcutDef("del", "Delete", "Delete", scan = Scan.DELETE),
-    MorphShortcutDef("enter", "↵ 回车", "↵ Enter", scan = Scan.ENTER),
+    MorphShortcutDef("bksp", "退格", "Bksp", scan = Scan.BACKSPACE),
+    MorphShortcutDef("del", "DEL", "DEL", scan = Scan.DELETE),
+    MorphShortcutDef("enter", "回车", "Enter", scan = Scan.ENTER),
     MorphShortcutDef("space", "空格", "Space", scan = Scan.SPACE),
     MorphShortcutDef("cut", "剪切", "Cut", mods = listOf(Scan.CTRL), scan = 0x2D),
     MorphShortcutDef("redo", "重做", "Redo", mods = listOf(Scan.CTRL), scan = 0x15),
@@ -139,34 +215,133 @@ internal val ALL_MORPH_KEYS: List<MorphShortcutDef> = listOf(
     MorphShortcutDef("shift", "Shift", "Shift", modifierScan = Scan.SHIFT),
     MorphShortcutDef("alt", "Alt", "Alt", modifierScan = Scan.ALT),
     MorphShortcutDef("win", "Win", "Win", modifierScan = Scan.WIN),
-    // 窗口 / 浏览器 / 系统常用
-    MorphShortcutDef("taskview", "多任务", "Task View", mods = listOf(Scan.WIN), scan = Scan.TAB),
-    MorphShortcutDef("desk", "桌面", "Desktop", mods = listOf(Scan.WIN), scan = 0x20),
-    MorphShortcutDef("minwin", "最小化", "Minimize", mods = listOf(Scan.WIN), scan = Scan.DOWN),
-    MorphShortcutDef("explorer", "文件", "Files", mods = listOf(Scan.WIN), scan = 0x12),
-    MorphShortcutDef("shot", "截图", "Snip", mods = listOf(Scan.WIN, Scan.SHIFT), scan = 0x1F),
-    MorphShortcutDef("newtab", "新标签", "New Tab", mods = listOf(Scan.CTRL), scan = 0x14),
-    MorphShortcutDef("clstab", "关标签", "Close Tab", mods = listOf(Scan.CTRL), scan = 0x11),
-    MorphShortcutDef("refresh", "刷新", "Refresh", scan = Scan.f(5)),
-    MorphShortcutDef("rename", "F2重命名", "F2 Rename", scan = Scan.f(2)),
-    MorphShortcutDef("f11", "F11全屏", "F11 Full", scan = Scan.f(11)),
-    MorphShortcutDef("f12", "F12调试", "F12 Dev", scan = Scan.f(12)),
-    MorphShortcutDef("task", "任务管理", "Task Mgr", mods = listOf(Scan.CTRL, Scan.SHIFT), scan = Scan.ESC),
-    MorphShortcutDef("lock", "锁屏", "Lock", mods = listOf(Scan.WIN), scan = 0x26),
+    // Windows & 系统快捷键
+    MorphShortcutDef("desk", "Win+D", "Win+D", mods = listOf(Scan.WIN), scan = 0x20),
+    MorphShortcutDef("win_m", "Win+M", "Win+M", mods = listOf(Scan.WIN), scan = 0x32),
+    MorphShortcutDef("explorer", "Win+E", "Win+E", mods = listOf(Scan.WIN), scan = 0x12),
+    MorphShortcutDef("win_v", "Win+V", "Win+V", mods = listOf(Scan.WIN), scan = 0x2F),
+    MorphShortcutDef("win_r", "Win+R", "Win+R", mods = listOf(Scan.WIN), scan = 0x13),
+    MorphShortcutDef("win_i", "Win+I", "Win+I", mods = listOf(Scan.WIN), scan = 0x17),
+    MorphShortcutDef("win_x", "Win+X", "Win+X", mods = listOf(Scan.WIN), scan = 0x2D),
+    MorphShortcutDef("taskview", "Win+Tab", "Win+Tab", mods = listOf(Scan.WIN), scan = Scan.TAB),
+    MorphShortcutDef("win_left", "Win+←", "Win+←", mods = listOf(Scan.WIN), scan = Scan.LEFT),
+    MorphShortcutDef("win_right", "Win+→", "Win+→", mods = listOf(Scan.WIN), scan = Scan.RIGHT),
+    MorphShortcutDef("minwin", "Win+↓", "Win+↓", mods = listOf(Scan.WIN), scan = Scan.DOWN),
+    MorphShortcutDef("shot", "Win+Shift+S", "Win+Shift+S", mods = listOf(Scan.WIN, Scan.SHIFT), scan = 0x1F),
+    MorphShortcutDef("lock", "Win+L", "Win+L", mods = listOf(Scan.WIN), scan = 0x26),
+    MorphShortcutDef("prtsc", "PrtSc", "PrtSc", scan = 0xE037),
+    // 浏览器 / 功能键 / 系统
+    MorphShortcutDef("newtab", "Ctrl+T", "Ctrl+T", mods = listOf(Scan.CTRL), scan = 0x14),
+    MorphShortcutDef("clstab", "Ctrl+W", "Ctrl+W", mods = listOf(Scan.CTRL), scan = 0x11),
+    MorphShortcutDef("reopen_tab", "Ctrl+Shift+T", "Ctrl+Shift+T", mods = listOf(Scan.CTRL, Scan.SHIFT), scan = 0x14),
+    MorphShortcutDef("refresh", "F5", "F5", scan = Scan.f(5)),
+    MorphShortcutDef("rename", "F2", "F2", scan = Scan.f(2)),
+    MorphShortcutDef("f11", "F11", "F11", scan = Scan.f(11)),
+    MorphShortcutDef("f12", "F12", "F12", scan = Scan.f(12)),
+    MorphShortcutDef("task", "Ctrl+Shift+Esc", "Ctrl+Shift+Esc", mods = listOf(Scan.CTRL, Scan.SHIFT), scan = Scan.ESC),
     MorphShortcutDef("close", "Alt+F4", "Alt+F4", mods = listOf(Scan.ALT), scan = Scan.f(4), danger = true),
-    MorphShortcutDef("cad", "安全界", "Ctrl+Alt+Del", mods = listOf(Scan.CTRL, Scan.ALT), scan = Scan.DELETE, danger = true),
+    MorphShortcutDef("cad", "Ctrl+Alt+Del", "Ctrl+Alt+Del", mods = listOf(Scan.CTRL, Scan.ALT), scan = Scan.DELETE, danger = true),
 )
 
-internal val DEFAULT_MORPH_KEY_IDS: List<String> = listOf("copy", "paste", "undo", "bksp", "del", "enter")
+internal val DEFAULT_MORPH_KEY_IDS: List<String> = listOf("copy", "paste", "enter", "bksp", "all", "del", "undo")
+internal const val MIN_MORPH_WIDTH_PCT = 50
+internal const val MAX_MORPH_WIDTH_PCT = 100
+internal const val DEFAULT_MORPH_WIDTH_PCT = 80
+
+private data class CustomKeyChoice(val label: String, val scan: Int)
+
+private val CUSTOM_KEY_CHOICES: List<CustomKeyChoice> = buildList {
+    for (ch in 'A'..'Z') {
+        add(CustomKeyChoice(ch.toString(), charToScan(ch)))
+    }
+    for (ch in '0'..'9') {
+        add(CustomKeyChoice(ch.toString(), charToScan(ch)))
+    }
+    for (n in 1..12) {
+        add(CustomKeyChoice("F$n", Scan.f(n)))
+    }
+    add(CustomKeyChoice("Tab", Scan.TAB))
+    add(CustomKeyChoice("Enter", Scan.ENTER))
+    add(CustomKeyChoice("Space", Scan.SPACE))
+    add(CustomKeyChoice("Esc", Scan.ESC))
+    add(CustomKeyChoice("Bksp", Scan.BACKSPACE))
+    add(CustomKeyChoice("DEL", Scan.DELETE))
+    add(CustomKeyChoice("←", Scan.LEFT))
+    add(CustomKeyChoice("↑", Scan.UP))
+    add(CustomKeyChoice("↓", Scan.DOWN))
+    add(CustomKeyChoice("→", Scan.RIGHT))
+    add(CustomKeyChoice("Home", Scan.HOME))
+    add(CustomKeyChoice("End", Scan.END))
+    add(CustomKeyChoice("PgUp", Scan.PGUP))
+    add(CustomKeyChoice("PgDn", Scan.PGDN))
+    add(CustomKeyChoice("PrtSc", 0xE037))
+    add(CustomKeyChoice("Ins", 0xE052))
+}
 
 internal object MorphKeyStore {
     private const val PREFS = "rc_fullscreen_capsule"
-    private const val KEY_ORDER = "p3m_sc_order_v2"
+    private const val KEY_ORDER = "p3m_sc_order_v4"
+    private const val KEY_WIDTH_PCT = "p3m_wide_width_pct_v2"
+    private const val KEY_CUSTOM = "p3m_custom_keys_v1"
 
-    fun loadOrder(context: Context): List<String> {
+    fun loadCustomKeys(context: Context): List<MorphShortcutDef> {
+        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_CUSTOM, null)
+            ?: return emptyList()
+        return runCatching {
+            val arr = org.json.JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val id = o.optString("id").takeIf { it.startsWith("custom_") } ?: continue
+                    val label = o.optString("label").trim().takeIf { it.isNotEmpty() } ?: continue
+                    val scan = o.optInt("scan", 0)
+                    if (scan == 0) continue
+                    val modsArr = o.optJSONArray("mods")
+                    val mods = buildList {
+                        if (modsArr != null) {
+                            for (j in 0 until modsArr.length()) {
+                                val m = modsArr.optInt(j, 0)
+                                if (m != 0) add(m)
+                            }
+                        }
+                    }
+                    add(
+                        MorphShortcutDef(
+                            id = id,
+                            labelZh = label,
+                            labelEn = label,
+                            mods = mods,
+                            scan = scan,
+                            isCustom = true,
+                        ),
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun saveCustomKeys(context: Context, keys: List<MorphShortcutDef>) {
+        val arr = org.json.JSONArray()
+        keys.forEach { k ->
+            val obj = org.json.JSONObject()
+            obj.put("id", k.id)
+            obj.put("label", k.labelEn)
+            obj.put("scan", k.scan)
+            val modsArr = org.json.JSONArray()
+            k.mods.forEach { modsArr.put(it) }
+            obj.put("mods", modsArr)
+            arr.put(obj)
+        }
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_CUSTOM, arr.toString())
+            .apply()
+    }
+
+    fun loadOrder(context: Context, customKeys: List<MorphShortcutDef> = emptyList()): List<String> {
         val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_ORDER, null)
             ?: return DEFAULT_MORPH_KEY_IDS
-        val valid = ALL_MORPH_KEYS.map { it.id }.toSet()
+        val valid = (ALL_MORPH_KEYS + customKeys).map { it.id }.toSet()
         val parsed = raw.split(',').map { it.trim() }.filter { it in valid }.distinct()
         return parsed.ifEmpty { DEFAULT_MORPH_KEY_IDS }
     }
@@ -175,6 +350,25 @@ internal object MorphKeyStore {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_ORDER, order.joinToString(","))
+            .apply()
+    }
+
+    fun loadWidthPct(context: Context): Int =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getInt(KEY_WIDTH_PCT, DEFAULT_MORPH_WIDTH_PCT)
+            .coerceIn(MIN_MORPH_WIDTH_PCT, MAX_MORPH_WIDTH_PCT)
+
+    fun saveWidthPct(context: Context, pct: Int) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_WIDTH_PCT, pct.coerceIn(MIN_MORPH_WIDTH_PCT, MAX_MORPH_WIDTH_PCT))
+            .apply()
+    }
+
+    fun clearWidthPct(context: Context) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_WIDTH_PCT)
             .apply()
     }
 
@@ -205,6 +399,7 @@ internal fun MorphKeyboardBar(
     pcKeyboardOpen: Boolean,
     dragging: Boolean,
     shortcutOrder: List<String>,
+    customKeys: List<MorphShortcutDef> = emptyList(),
     modStates: Map<Int, KeyBarModState>,
     focusRequester: FocusRequester,
     onBackToCapsule: () -> Unit,
@@ -223,6 +418,7 @@ internal fun MorphKeyboardBar(
     onGrabBoundsChanged: (Rect) -> Unit = {},
     onDraftBoxBoundsChanged: (Rect) -> Unit = {},
     onKeysStripBoundsChanged: (Rect) -> Unit = {},
+    maxWidthDp: Dp? = null,
     modifier: Modifier = Modifier,
 ) {
     val cleanDraft = draftField.text.removePrefix(MORPH_DRAFT_SENTINEL)
@@ -238,7 +434,7 @@ internal fun MorphKeyboardBar(
             else -> 20.dp
         },
     )
-    val keyMap = remember { ALL_MORPH_KEYS.associateBy { it.id } }
+    val keyMap = remember(customKeys) { (ALL_MORPH_KEYS + customKeys).associateBy { it.id } }
     val repeatScope = rememberCoroutineScope()
     val density = androidx.compose.ui.platform.LocalDensity.current
     val repeatCancelPx = with(density) { 8.dp.toPx() }
@@ -248,11 +444,14 @@ internal fun MorphKeyboardBar(
     val latestOnModifierUp by rememberUpdatedState(onModifierUp)
     val morphHaptics = LocalHapticFeedback.current
     val slim = isPhoneLandscape
+    val pillH = if (slim) 26.dp else 32.dp
 
     Box(
         modifier = modifier
             .then(
-                if (slim) {
+                if (maxWidthDp != null) {
+                    Modifier.widthIn(max = maxWidthDp).fillMaxWidth()
+                } else if (slim) {
                     Modifier.widthIn(max = 560.dp).fillMaxWidth()
                 } else if (isWide) {
                     Modifier.widthIn(max = 700.dp).fillMaxWidth()
@@ -269,31 +468,10 @@ internal fun MorphKeyboardBar(
                 shape = barShape,
             ),
     ) {
-        // Top-center 0ms instant drag handle: 60×10dp rim touch target around a 30×3dp pill (24×2dp in slim landscape).
-        Box(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .width(60.dp)
-                .height(10.dp)
-                .onGloballyPositioned { coords ->
-                    if (coords.isAttached) onGrabBoundsChanged(coords.boundsInRoot())
-                },
-            contentAlignment = Alignment.TopCenter,
-        ) {
-            Box(
-                modifier = Modifier
-                    .padding(top = 1.5.dp)
-                    .width(if (dragging) (if (slim) 32.dp else 38.dp) else (if (slim) 24.dp else 30.dp))
-                    .height(if (slim) 2.dp else 3.dp)
-                    .clip(CircleShape)
-                    .background(if (dragging) Color(0xD1FFFFFF) else Color(0x47FFFFFF)),
-            )
-        }
-
         val leftBtn: @Composable () -> Unit = {
             Box(
                 modifier = Modifier
-                    .size(if (slim) 26.dp else 32.dp)
+                    .size(pillH)
                     .clip(CircleShape)
                     .background(Color(0x1FFFFFFF))
                     .semantics {
@@ -314,15 +492,14 @@ internal fun MorphKeyboardBar(
                         imageVector = Icons.Rounded.Bolt,
                         contentDescription = null,
                         tint = Color.White,
-                        modifier = Modifier.size(if (slim) 13.5.dp else 16.dp),
+                        modifier = Modifier.size(if (slim) 14.dp else 16.5.dp),
                     )
                 } else {
-                    Text(
-                        text = "‹",
-                        color = Color.White,
-                        fontSize = if (slim) 15.sp else 18.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        lineHeight = if (slim) 15.sp else 18.sp,
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(if (slim) 17.dp else 20.dp),
                     )
                 }
             }
@@ -331,7 +508,7 @@ internal fun MorphKeyboardBar(
         val shortcutStrip: @Composable (Modifier) -> Unit = { stripMod ->
             Row(
                 modifier = stripMod
-                    .height(if (slim) 26.dp else 34.dp)
+                    .height(pillH)
                     .alpha(if (hasDraft) 0.62f else 1f)
                     .onGloballyPositioned { coords ->
                         if (coords.isAttached) onKeysStripBoundsChanged(coords.boundsInRoot())
@@ -381,11 +558,16 @@ internal fun MorphKeyboardBar(
                         animationSpec = spring(dampingRatio = 0.75f, stiffness = 550f),
                         label = "morphKeyScale_$id",
                     )
+                    val chipMinW = when (id) {
+                        "enter" -> if (slim) 44.dp else 54.dp
+                        "bksp", "del" -> if (slim) 36.dp else 44.dp
+                        else -> if (slim) 30.dp else 36.dp
+                    }
                     Box(
                         modifier = Modifier
                             .graphicsLayer { scaleX = keyScale; scaleY = keyScale }
-                            .height(if (slim) 24.dp else 30.dp)
-                            .widthIn(min = if (slim) 28.dp else 34.dp)
+                            .height(pillH)
+                            .widthIn(min = chipMinW)
                             .clip(RoundedCornerShape(999.dp))
                             .background(bg)
                             .border(0.5.dp, borderCol, RoundedCornerShape(999.dp))
@@ -490,14 +672,25 @@ internal fun MorphKeyboardBar(
                             .padding(horizontal = if (slim) 7.dp else 9.dp),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Text(
-                            text = if (isEn) def.labelEn else def.labelZh,
-                            color = fg,
-                            fontSize = if (slim) 10.5.sp else 11.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false,
-                        )
+                        if (def.id == "bksp") {
+                            MorphBackspaceIcon(
+                                tint = fg,
+                                modifier = Modifier.size(
+                                    width = if (slim) 17.dp else 19.dp,
+                                    height = if (slim) 12.dp else 13.5.dp,
+                                ),
+                            )
+                        } else {
+                            Text(
+                                text = def.labelEn,
+                                color = fg,
+                                fontSize = if (slim) 11.sp else 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                style = MorphPillTextStyle,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
                     }
                 }
             }
@@ -555,6 +748,8 @@ internal fun MorphKeyboardBar(
                 else -> Color(0x24FFFFFF)
             }
             val boxH = if (curPhoneLand) 26.dp else 32.dp
+            var draftLineCount by remember { mutableStateOf(1) }
+            val isMultiLineDraft = !curWideIdle && curClean.isNotEmpty() && draftLineCount > 1
             Row(
                 modifier = boxMod
                     .onGloballyPositioned { coords ->
@@ -574,10 +769,10 @@ internal fun MorphKeyboardBar(
                     .padding(
                         start = if (curPhoneLand) 9.dp else 11.dp,
                         end = if (curPhoneLand) 3.dp else 4.dp,
-                        top = if (curWideIdle) 0.dp else if (curPhoneLand) 2.dp else 3.dp,
-                        bottom = if (curWideIdle) 0.dp else if (curPhoneLand) 2.dp else 3.dp,
+                        top = if (isMultiLineDraft) (if (curPhoneLand) 2.dp else 3.dp) else 0.dp,
+                        bottom = if (isMultiLineDraft) (if (curPhoneLand) 2.dp else 3.dp) else 0.dp,
                     ),
-                verticalAlignment = if (curWideIdle) Alignment.CenterVertically else Alignment.Bottom,
+                verticalAlignment = if (isMultiLineDraft) Alignment.Bottom else Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(if (curWideIdle) 5.dp else 8.dp),
             ) {
                 Box(
@@ -614,6 +809,7 @@ internal fun MorphKeyboardBar(
                             },
                             color = Color(0x70EBEBF5),
                             fontSize = if (curPhoneLand) 11.sp else 12.5.sp,
+                            style = MorphPillTextStyle,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -659,6 +855,9 @@ internal fun MorphKeyboardBar(
                             lineHeight = if (curPhoneLand) 16.sp else 19.sp,
                         ),
                         cursorBrush = SolidColor(Color(0xFFF5F5F7)),
+                        onTextLayout = { layoutResult ->
+                            draftLineCount = layoutResult.lineCount.coerceAtLeast(1)
+                        },
                         modifier = Modifier
                             .fillMaxWidth()
                             .focusRequester(focusRequester)
@@ -670,7 +869,7 @@ internal fun MorphKeyboardBar(
                 if (curHasDraft) {
                     Box(
                         modifier = Modifier
-                            .padding(bottom = if (curWideIdle) 0.dp else if (curPhoneLand) 1.5.dp else 2.dp)
+                            .padding(bottom = if (isMultiLineDraft) (if (curPhoneLand) 2.5.dp else 3.dp) else 0.dp)
                             .size(if (curPhoneLand) 17.dp else 20.dp)
                             .clip(CircleShape)
                             .background(Color(0x24FFFFFF))
@@ -681,16 +880,16 @@ internal fun MorphKeyboardBar(
                         Text(
                             text = "×",
                             color = Color(0xC7FFFFFF),
-                            fontSize = if (curPhoneLand) 10.5.sp else 12.sp,
-                            lineHeight = if (curPhoneLand) 10.5.sp else 12.sp,
+                            fontSize = if (curPhoneLand) 11.sp else 12.5.sp,
                             fontWeight = FontWeight.Medium,
+                            style = MorphPillTextStyle,
                         )
                     }
                 }
 
                 Box(
                     modifier = Modifier
-                        .padding(bottom = if (curWideIdle) 0.dp else 1.dp)
+                        .padding(bottom = if (isMultiLineDraft) 1.dp else 0.dp)
                         .height(if (curPhoneLand) 20.dp else 24.dp)
                         .clip(RoundedCornerShape(999.dp))
                         .background(if (curHasDraft) Color(0xFFF5F5F7) else Color(0x1FFFFFFF))
@@ -708,8 +907,9 @@ internal fun MorphKeyboardBar(
                     Text(
                         text = if (curEn) "Send" else "发送",
                         color = if (curHasDraft) Color(0xFF141519) else Color(0x73FFFFFF),
-                        fontSize = if (curPhoneLand) 10.sp else 11.sp,
+                        fontSize = if (curPhoneLand) 10.5.sp else 11.5.sp,
                         fontWeight = FontWeight.Bold,
+                        style = MorphPillTextStyle,
                         maxLines = 1,
                     )
                 }
@@ -721,8 +921,8 @@ internal fun MorphKeyboardBar(
             val fg = if (isImeOn) Color(0xFF141519) else Color(0xE6FFFFFF)
             Row(
                 modifier = Modifier
-                    .height(if (slim) 24.dp else 30.dp)
-                    .widthIn(min = if (slim) 26.dp else 32.dp)
+                    .height(pillH)
+                    .widthIn(min = if (slim) 28.dp else 34.dp)
                     .clip(RoundedCornerShape(999.dp))
                     .background(if (isImeOn) Color(0xFFF5F5F7) else Color(0x1CFFFFFF))
                     .semantics {
@@ -733,23 +933,25 @@ internal fun MorphKeyboardBar(
                         }
                     }
                     .liquidPress(pressedScale = 0.92f, onClick = onToggleDirectIme)
-                    .padding(horizontal = if (slim) 6.5.dp else 8.dp),
+                    .padding(horizontal = if (slim) 7.5.dp else 9.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(if (slim) 2.5.dp else 3.dp),
+                horizontalArrangement = Arrangement.spacedBy(if (slim) 3.dp else 3.5.dp),
             ) {
                 Text(
                     text = "Aa",
                     color = fg,
-                    fontSize = if (slim) 10.5.sp else 11.5.sp,
+                    fontSize = if (slim) 11.sp else 12.sp,
                     fontWeight = FontWeight.Bold,
+                    style = MorphPillTextStyle,
                     maxLines = 1,
                 )
                 if (isWide) {
                     Text(
                         text = if (isEn) "IME" else "输入法",
                         color = fg,
-                        fontSize = if (slim) 10.sp else 11.sp,
+                        fontSize = if (slim) 10.5.sp else 11.5.sp,
                         fontWeight = FontWeight.SemiBold,
+                        style = MorphPillTextStyle,
                         maxLines = 1,
                     )
                 }
@@ -760,30 +962,62 @@ internal fun MorphKeyboardBar(
             val fg = if (pcKeyboardOpen) Color(0xFF141519) else Color(0xE6FFFFFF)
             Row(
                 modifier = Modifier
-                    .height(if (slim) 24.dp else 30.dp)
-                    .widthIn(min = if (slim) 24.dp else 30.dp)
+                    .height(pillH)
+                    .widthIn(min = pillH)
                     .clip(RoundedCornerShape(999.dp))
                     .background(if (pcKeyboardOpen) Color(0xFFF5F5F7) else Color(0x1CFFFFFF))
                     .semantics { contentDescription = if (isEn) "Full PC keyboard" else "电脑全键盘" }
                     .liquidPress(pressedScale = 0.92f, onClick = onTogglePcKeyboard)
-                    .padding(horizontal = if (withLabel) (if (slim) 7.dp else 9.dp) else 7.dp),
+                    .padding(horizontal = if (withLabel) (if (slim) 7.5.dp else 9.5.dp) else 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(if (slim) 2.5.dp else 3.dp),
+                horizontalArrangement = Arrangement.spacedBy(if (slim) 3.dp else 3.5.dp),
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Keyboard,
                     contentDescription = null,
                     tint = fg,
-                    modifier = Modifier.size(if (slim) 12.dp else 14.5.dp),
+                    modifier = Modifier.size(if (slim) 13.dp else 15.dp),
                 )
                 if (withLabel) {
                     Text(
                         text = if (isEn) "PC" else "全键盘",
                         color = fg,
-                        fontSize = if (slim) 10.sp else 11.sp,
+                        fontSize = if (slim) 10.5.sp else 11.5.sp,
                         fontWeight = FontWeight.SemiBold,
+                        style = MorphPillTextStyle,
                         maxLines = 1,
                     )
+                }
+            }
+        }
+
+        // Right-side 6-dot (2×3) Apple-style drag grip: 0ms instant drag handle on the far right.
+        val rightGrabHandle: @Composable () -> Unit = {
+            val dotColor = if (dragging) Color(0xE8F5F5F7) else Color(0x78FFFFFF)
+            val dotSize = if (slim) 2.5.dp else 3.dp
+            val dotGap = if (slim) 3.dp else 3.5.dp
+            Box(
+                modifier = Modifier
+                    .height(if (slim) 26.dp else 32.dp)
+                    .width(if (slim) 22.dp else 26.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(if (dragging) Color(0x28FFFFFF) else Color.Transparent)
+                    .semantics { contentDescription = if (isEn) "Drag keyboard bar" else "拖动键盘栏" }
+                    .onGloballyPositioned { coords ->
+                        if (coords.isAttached) onGrabBoundsChanged(coords.boundsInRoot())
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(dotGap),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    repeat(3) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(dotGap)) {
+                            Box(modifier = Modifier.size(dotSize).clip(CircleShape).background(dotColor))
+                            Box(modifier = Modifier.size(dotSize).clip(CircleShape).background(dotColor))
+                        }
+                    }
                 }
             }
         }
@@ -803,6 +1037,7 @@ internal fun MorphKeyboardBar(
                 draftInputBox(Modifier) // 3: SAME BasicTextField always
                 directImeBtn() // 4: [Aa] / [Aa 输入法]
                 pcBtn(isWide) // 5: hidden (0x0) in wideTakeover
+                rightGrabHandle() // 6: far-right 6-dot drag handle
             },
             modifier = Modifier
                 .fillMaxWidth()
@@ -820,14 +1055,15 @@ internal fun MorphKeyboardBar(
             val loose = constraints.copy(minWidth = 0, minHeight = 0)
             val leftP = measurables[0].measure(loose)
             val directP = measurables[4].measure(loose)
+            val grabP = measurables[6].measure(loose)
 
             when {
                 wideTakeover -> {
-                    // Wide focused takeover: [⚡] [Full-width auto-growing Draft Box] [Aa 输入法], bottom-aligned!
+                    // Wide focused takeover: [⚡] [Full-width auto-growing Draft Box] [Aa 输入法] [⋮⋮]
                     val stripP = measurables[1].measure(Constraints.fixed(0, 0))
                     val divP = measurables[2].measure(Constraints.fixed(0, 0))
                     val pcP = measurables[5].measure(Constraints.fixed(0, 0))
-                    val draftW = (maxW - leftP.width - directP.width - gap * 2).coerceAtLeast(0)
+                    val draftW = (maxW - leftP.width - directP.width - grabP.width - gap * 3).coerceAtLeast(0)
                     val draftP = measurables[3].measure(
                         Constraints(minWidth = draftW, maxWidth = draftW, minHeight = 0, maxHeight = loose.maxHeight),
                     )
@@ -835,28 +1071,31 @@ internal fun MorphKeyboardBar(
                         (if (slim) 26.dp else 32.dp).roundToPx(),
                         leftP.height,
                         directP.height,
+                        grabP.height,
                     )
                     val rowH = maxOf(baseLineH, draftP.height)
+                    val isMultiline = draftP.height > baseLineH + 6.dp.roundToPx()
                     layout(maxW, rowH) {
                         stripP.placeRelative(0, 0)
                         divP.placeRelative(0, 0)
                         pcP.placeRelative(0, 0)
                         var x = 0
-                        // Align [⚡] and [Aa 输入法] to the vertical center of the bottom line of Draft Box:
-                        // dead-center when 1 line, cleanly pinned to bottom line when multiline!
-                        val bottomLineTop = rowH - baseLineH
-                        leftP.placeRelative(x, bottomLineTop + (baseLineH - leftP.height) / 2); x += leftP.width + gap
-                        draftP.placeRelative(x, rowH - draftP.height); x += draftP.width + gap
-                        directP.placeRelative(x, bottomLineTop + (baseLineH - directP.height) / 2)
+                        val leftY = if (isMultiline) (rowH - baseLineH) + (baseLineH - leftP.height) / 2 else (rowH - leftP.height) / 2
+                        val directY = if (isMultiline) (rowH - baseLineH) + (baseLineH - directP.height) / 2 else (rowH - directP.height) / 2
+                        val grabY = if (isMultiline) (rowH - baseLineH) + (baseLineH - grabP.height) / 2 else (rowH - grabP.height) / 2
+                        leftP.placeRelative(x, leftY); x += leftP.width + gap
+                        draftP.placeRelative(x, (rowH - draftP.height) / 2); x += draftP.width + gap
+                        directP.placeRelative(x, directY); x += directP.width + gap
+                        grabP.placeRelative(x, grabY)
                     }
                 }
                 wideIdle -> {
-                    // Wide idle single row: [‹] [Shortcuts scroll] | [Draft preview] [Aa 输入法] [⌨ 全键盘]
+                    // Wide idle single row: [‹] [Shortcuts scroll] | [Draft preview] [Aa 输入法] [⌨ 全键盘] [⋮⋮]
                     val divP = measurables[2].measure(loose)
                     val pcP = measurables[5].measure(loose)
-                    val draftMinW = (if (slim) 96.dp else 110.dp).roundToPx()
-                    val draftMaxW = (if (slim) 176.dp else 230.dp).roundToPx()
-                    val fixedW = leftP.width + divP.width + directP.width + pcP.width + gap * 5
+                    val draftMinW = (if (slim) 92.dp else 110.dp).roundToPx()
+                    val draftMaxW = (if (slim) 172.dp else 230.dp).roundToPx()
+                    val fixedW = leftP.width + divP.width + directP.width + pcP.width + grabP.width + gap * 6
                     val avail = (maxW - fixedW).coerceAtLeast(draftMinW)
                     val targetDraftW = draftMaxW.coerceAtMost((avail * 0.42f).toInt().coerceAtLeast(draftMinW)).coerceAtMost(avail)
                     val draftP = measurables[3].measure(
@@ -866,7 +1105,7 @@ internal fun MorphKeyboardBar(
                     val stripP = measurables[1].measure(
                         Constraints(minWidth = stripW, maxWidth = stripW, minHeight = 0, maxHeight = loose.maxHeight),
                     )
-                    val rowH = maxOf((if (slim) 28.dp else 36.dp).roundToPx(), leftP.height, stripP.height, divP.height, draftP.height, directP.height, pcP.height)
+                    val rowH = maxOf((if (slim) 28.dp else 36.dp).roundToPx(), leftP.height, stripP.height, divP.height, draftP.height, directP.height, pcP.height, grabP.height)
                     layout(maxW, rowH) {
                         var x = 0
                         leftP.placeRelative(x, (rowH - leftP.height) / 2); x += leftP.width + gap
@@ -874,14 +1113,15 @@ internal fun MorphKeyboardBar(
                         divP.placeRelative(x, (rowH - divP.height) / 2); x += divP.width + gap
                         draftP.placeRelative(x, (rowH - draftP.height) / 2); x += draftP.width + gap
                         directP.placeRelative(x, (rowH - directP.height) / 2); x += directP.width + gap
-                        pcP.placeRelative(x, (rowH - pcP.height) / 2)
+                        pcP.placeRelative(x, (rowH - pcP.height) / 2); x += pcP.width + gap
+                        grabP.placeRelative(x, (rowH - grabP.height) / 2)
                     }
                 }
                 else -> {
-                    // Portrait (narrow): compact 2 rows with full-width 4-line auto-growing Draft Box on Row 2
+                    // Portrait (narrow): compact 2 rows with [⋮⋮] on Row 1 far-right and full-width Draft Box on Row 2
                     val divP = measurables[2].measure(Constraints.fixed(0, 0))
                     val pcP = measurables[5].measure(loose)
-                    val row1Fixed = leftP.width + directP.width + pcP.width + gap * 3
+                    val row1Fixed = leftP.width + directP.width + pcP.width + grabP.width + gap * 4
                     val stripW = (maxW - row1Fixed).coerceAtLeast(0)
                     val stripP = measurables[1].measure(
                         Constraints(minWidth = stripW, maxWidth = stripW, minHeight = 0, maxHeight = loose.maxHeight),
@@ -889,14 +1129,15 @@ internal fun MorphKeyboardBar(
                     val draftP = measurables[3].measure(
                         Constraints(minWidth = maxW, maxWidth = maxW, minHeight = 0, maxHeight = loose.maxHeight),
                     )
-                    val row1H = maxOf(leftP.height, stripP.height, directP.height, pcP.height)
+                    val row1H = maxOf(leftP.height, stripP.height, directP.height, pcP.height, grabP.height)
                     val totalH = row1H + gap + draftP.height
                     layout(maxW, totalH) {
                         var x = 0
                         leftP.placeRelative(x, (row1H - leftP.height) / 2); x += leftP.width + gap
                         stripP.placeRelative(x, (row1H - stripP.height) / 2); x += stripP.width + gap
                         directP.placeRelative(x, (row1H - directP.height) / 2); x += directP.width + gap
-                        pcP.placeRelative(x, (row1H - pcP.height) / 2)
+                        pcP.placeRelative(x, (row1H - pcP.height) / 2); x += pcP.width + gap
+                        grabP.placeRelative(x, (row1H - grabP.height) / 2)
                         divP.placeRelative(0, 0)
                         draftP.placeRelative(0, row1H + gap)
                     }
@@ -915,16 +1156,27 @@ internal fun MorphKeyboardBar(
 internal fun MorphShortcutCustomizerContent(
     isEn: Boolean,
     order: List<String>,
+    customKeys: List<MorphShortcutDef> = emptyList(),
+    onAddCustomKey: (MorphShortcutDef) -> Unit = {},
+    onDeleteCustomKey: (String) -> Unit = {},
+    widthPct: Int,
+    onWidthPctChange: (Int) -> Unit,
     onBack: () -> Unit,
     onOrderChange: (List<String>) -> Unit,
     onResetDefault: () -> Unit,
     onShowToast: (String) -> Unit,
 ) {
     val haptics = LocalHapticFeedback.current
-    val keyMap = remember { ALL_MORPH_KEYS.associateBy { it.id } }
+    val allKeys = remember(customKeys) { ALL_MORPH_KEYS + customKeys }
+    val keyMap = remember(allKeys) { allKeys.associateBy { it.id } }
     val chipBounds = remember { mutableStateMapOf<String, Rect>() }
     var draggingId by remember { mutableStateOf<String?>(null) }
     var overId by remember { mutableStateOf<String?>(null) }
+    var widthSliderDragging by remember { mutableStateOf(false) }
+    var customBuilderOpen by remember { mutableStateOf(false) }
+    var customMods by remember { mutableStateOf<List<Int>>(listOf(Scan.WIN)) }
+    var customKeyChoice by remember { mutableStateOf(CUSTOM_KEY_CHOICES.first { it.label == "M" }) }
+    var customNameDraft by remember { mutableStateOf("") }
     val latestOrder by rememberUpdatedState(order)
     val latestOnOrderChange by rememberUpdatedState(onOrderChange)
 
@@ -1000,6 +1252,116 @@ internal fun MorphShortcutCustomizerContent(
                 .height(0.5.dp)
                 .background(Color(0x17FFFFFF)),
         )
+
+        Text(
+            text = if (isEn) {
+                "Live 1:1 preview above · drag slider to resize"
+            } else {
+                "上方半透明键盘条 1:1 实时预览 · 拖动滑条调横屏宽度"
+            },
+            color = Color(0x8FEBEBF5),
+            fontSize = 10.5.sp,
+            style = MorphPillTextStyle,
+        )
+
+        // Landscape keyboard bar width slider (50%..100%) + live mini preview with actual shortcuts
+        val widthCardShape = RoundedCornerShape(14.dp)
+        val clampedWidthPct = widthPct.coerceIn(MIN_MORPH_WIDTH_PCT, MAX_MORPH_WIDTH_PCT)
+        val widthFrac = (clampedWidthPct - MIN_MORPH_WIDTH_PCT).toFloat() /
+            (MAX_MORPH_WIDTH_PCT - MIN_MORPH_WIDTH_PCT).toFloat()
+        fun fracToPct(frac: Float): Int =
+            (MIN_MORPH_WIDTH_PCT + frac.coerceIn(0f, 1f) * (MAX_MORPH_WIDTH_PCT - MIN_MORPH_WIDTH_PCT))
+                .roundToInt()
+                .coerceIn(MIN_MORPH_WIDTH_PCT, MAX_MORPH_WIDTH_PCT)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(widthCardShape)
+                .background(Color(0x0DFFFFFF))
+                .border(0.5.dp, Color(0x29FFFFFF), widthCardShape)
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = if (isEn) "Landscape Bar Width" else "横屏键盘条宽度",
+                    color = Color(0xE6FFFFFF),
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    style = MorphPillTextStyle,
+                )
+                Text(
+                    text = if (clampedWidthPct >= MAX_MORPH_WIDTH_PCT) {
+                        if (isEn) "Full · 100%" else "满宽 · 100%"
+                    } else {
+                        "$clampedWidthPct%"
+                    },
+                    color = Color(0xFFF5F5F7),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = FontFamily.Monospace,
+                    style = MorphPillTextStyle,
+                )
+            }
+
+            P2Slider(
+                fraction = widthFrac,
+                dragging = widthSliderDragging,
+                accentColor = Color(0xFFF5F5F7),
+                onDragStart = { frac ->
+                    widthSliderDragging = true
+                    onWidthPctChange(fracToPct(frac))
+                },
+                onDragMove = { frac, changed ->
+                    if (changed) onWidthPctChange(fracToPct(frac))
+                },
+                onDragEnd = { frac ->
+                    widthSliderDragging = false
+                    onWidthPctChange(fracToPct(frac))
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val presets = listOf(
+                    MIN_MORPH_WIDTH_PCT to (if (isEn) "Compact" else "紧凑"),
+                    65 to (if (isEn) "Medium" else "适中"),
+                    DEFAULT_MORPH_WIDTH_PCT to (if (isEn) "Standard" else "标准"),
+                    MAX_MORPH_WIDTH_PCT to (if (isEn) "Full" else "满宽"),
+                )
+                presets.forEach { (presetPct, label) ->
+                    val selected = kotlin.math.abs(clampedWidthPct - presetPct) <= 2
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (selected) Color(0xFFF5F5F7) else Color(0x14FFFFFF))
+                            .border(
+                                width = 0.5.dp,
+                                color = if (selected) Color.White else Color(0x24FFFFFF),
+                                shape = RoundedCornerShape(999.dp),
+                            )
+                            .clickable { onWidthPctChange(presetPct) }
+                            .padding(horizontal = 9.dp, vertical = 3.5.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = label,
+                            color = if (selected) Color(0xFF141519) else Color(0xB8EBEBF5),
+                            fontSize = 10.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            style = MorphPillTextStyle,
+                        )
+                    }
+                }
+            }
+        }
 
         Text(
             text = if (isEn) {
@@ -1106,13 +1468,21 @@ internal fun MorphShortcutCustomizerContent(
                         fontSize = 9.5.sp,
                         fontFamily = FontFamily.Monospace,
                     )
-                    Text(
-                        text = if (isEn) def.labelEn else def.labelZh,
-                        color = if (isDrag) Color(0xFF141519) else Color.White,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                    )
+                    if (def.id == "bksp") {
+                        MorphBackspaceIcon(
+                            tint = if (isDrag) Color(0xFF141519) else Color.White,
+                            modifier = Modifier.size(width = 17.dp, height = 12.dp),
+                        )
+                    } else {
+                        Text(
+                            text = def.labelEn,
+                            color = if (isDrag) Color(0xFF141519) else Color.White,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            style = MorphPillTextStyle,
+                        )
+                    }
                     Box(
                         modifier = Modifier
                             .size(18.dp)
@@ -1138,17 +1508,211 @@ internal fun MorphShortcutCustomizerContent(
             }
         }
 
-        val pool = ALL_MORPH_KEYS.filter { it.id !in order }
-        Text(
-            text = if (isEn) {
-                "Available keys (tap to add · ${pool.size})"
-            } else {
-                "可添加按键（点按加入 · 共 ${pool.size} 个）"
-            },
-            color = Color(0x8FEBEBF5),
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
-        )
+        val pool = allKeys.filter { it.id !in order }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = if (isEn) {
+                    "Available keys (tap to add · ${pool.size})"
+                } else {
+                    "可添加按键（点按加入 · 共 ${pool.size} 个）"
+                },
+                color = Color(0x8FEBEBF5),
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Box(
+                modifier = Modifier
+                    .height(24.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(if (customBuilderOpen) Color(0xFFF5F5F7) else Color(0x21FFFFFF))
+                    .border(
+                        width = 0.5.dp,
+                        color = if (customBuilderOpen) Color.White else Color(0x36FFFFFF),
+                        shape = RoundedCornerShape(999.dp),
+                    )
+                    .clickable { customBuilderOpen = !customBuilderOpen }
+                    .padding(horizontal = 9.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = if (customBuilderOpen) {
+                        if (isEn) "Close" else "收起"
+                    } else {
+                        if (isEn) "＋ Custom" else "＋ 自定义"
+                    },
+                    color = if (customBuilderOpen) Color(0xFF141519) else Color.White,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    style = MorphPillTextStyle,
+                )
+            }
+        }
+
+        if (customBuilderOpen) {
+            val builderShape = RoundedCornerShape(14.dp)
+            val modDefs = listOf(
+                Scan.CTRL to "Ctrl",
+                Scan.SHIFT to "Shift",
+                Scan.ALT to "Alt",
+                Scan.WIN to "Win",
+            )
+            val orderedModLabels = modDefs.filter { it.first in customMods }.map { it.second }
+            val autoLabel = (orderedModLabels + customKeyChoice.label).joinToString("+")
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(builderShape)
+                    .background(Color(0x14FFFFFF))
+                    .border(0.6.dp, Color(0x33FFFFFF), builderShape)
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                // Step 1: Modifiers (multi-select)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    modDefs.forEach { (scan, label) ->
+                        val active = scan in customMods
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(28.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(if (active) Color(0xFFF5F5F7) else Color(0x1AFFFFFF))
+                                .border(
+                                    width = 0.5.dp,
+                                    color = if (active) Color.White else Color(0x2BFFFFFF),
+                                    shape = RoundedCornerShape(999.dp),
+                                )
+                                .clickable {
+                                    customMods = if (active) customMods - scan else customMods + scan
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (active) Color(0xFF141519) else Color(0xD9FFFFFF),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                style = MorphPillTextStyle,
+                            )
+                        }
+                    }
+                }
+                // Step 2: Key picker (compact horizontal strip)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CUSTOM_KEY_CHOICES.forEach { choice ->
+                        val selected = choice == customKeyChoice
+                        Box(
+                            modifier = Modifier
+                                .height(27.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(if (selected) Color(0xFFF5F5F7) else Color(0x14FFFFFF))
+                                .border(
+                                    width = 0.5.dp,
+                                    color = if (selected) Color.White else Color(0x26FFFFFF),
+                                    shape = RoundedCornerShape(999.dp),
+                                )
+                                .clickable { customKeyChoice = choice }
+                                .padding(horizontal = 9.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = choice.label,
+                                color = if (selected) Color(0xFF141519) else Color(0xD9FFFFFF),
+                                fontSize = 11.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                style = MorphPillTextStyle,
+                            )
+                        }
+                    }
+                }
+                // Step 3: Optional rename (defaults to autoLabel like Win+M) + Add button
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(30.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0x24000000))
+                            .border(0.5.dp, Color(0x33FFFFFF), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 9.dp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        if (customNameDraft.isEmpty()) {
+                            Text(
+                                text = if (isEn) "$autoLabel (optional rename)" else "$autoLabel（可留空直接用）",
+                                color = Color(0x80EBEBF5),
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MorphPillTextStyle,
+                            )
+                        }
+                        BasicTextField(
+                            value = customNameDraft,
+                            onValueChange = { if (it.length <= 16) customNameDraft = it },
+                            singleLine = true,
+                            cursorBrush = SolidColor(Color.White),
+                            textStyle = TextStyle(
+                                color = Color.White,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                            ),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .height(30.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(Color(0xFFF5F5F7))
+                            .clickable {
+                                val finalLabel = customNameDraft.trim().ifEmpty { autoLabel }
+                                val orderedMods = modDefs.map { it.first }.filter { it in customMods }
+                                val id = "custom_${System.currentTimeMillis()}"
+                                val created = MorphShortcutDef(
+                                    id = id,
+                                    labelZh = finalLabel,
+                                    labelEn = finalLabel,
+                                    mods = orderedMods,
+                                    scan = customKeyChoice.scan,
+                                    isCustom = true,
+                                )
+                                onAddCustomKey(created)
+                                customNameDraft = ""
+                                customBuilderOpen = false
+                            }
+                            .padding(horizontal = 13.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = if (isEn) "Add" else "添加",
+                            color = Color(0xFF141519),
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            style = MorphPillTextStyle,
+                        )
+                    }
+                }
+            }
+        }
 
         FlowRow(
             modifier = Modifier
@@ -1160,7 +1724,7 @@ internal fun MorphShortcutCustomizerContent(
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             pool.forEach { def ->
-                Box(
+                Row(
                     modifier = Modifier
                         .height(29.dp)
                         .clip(RoundedCornerShape(999.dp))
@@ -1169,15 +1733,48 @@ internal fun MorphShortcutCustomizerContent(
                         .clickable {
                             if (def.id !in order) onOrderChange(order + def.id)
                         }
-                        .padding(horizontal = 9.dp),
-                    contentAlignment = Alignment.Center,
+                        .padding(start = 9.dp, end = if (def.isCustom) 5.dp else 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Text(
-                        text = "＋ ${if (isEn) def.labelEn else def.labelZh}",
-                        color = Color(0xD6FFFFFF),
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
+                    if (def.id == "bksp") {
+                        Text(
+                            text = "＋",
+                            color = Color(0xD6FFFFFF),
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            style = MorphPillTextStyle,
+                        )
+                        MorphBackspaceIcon(
+                            tint = Color(0xD6FFFFFF),
+                            modifier = Modifier.size(width = 16.dp, height = 11.5.dp),
+                        )
+                    } else {
+                        Text(
+                            text = "＋ ${def.labelEn}",
+                            color = Color(0xD6FFFFFF),
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            style = MorphPillTextStyle,
+                        )
+                    }
+                    if (def.isCustom) {
+                        Box(
+                            modifier = Modifier
+                                .size(17.dp)
+                                .clip(CircleShape)
+                                .background(Color(0x24FFFFFF))
+                                .clickable { onDeleteCustomKey(def.id) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "×",
+                                color = Color(0xCCFFFFFF),
+                                fontSize = 10.sp,
+                                style = MorphPillTextStyle,
+                            )
+                        }
+                    }
                 }
             }
         }
