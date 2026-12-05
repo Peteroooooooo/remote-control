@@ -538,9 +538,17 @@ fun FullscreenScreen(
     }
 
     var menuPage by remember { mutableStateOf(ControlCenterPage.Root) }
+    var pendingMenuPage by remember { mutableStateOf<ControlCenterPage?>(null) }
+    fun openControlCenter(page: ControlCenterPage = ControlCenterPage.Root) {
+        pendingMenuPage = page
+        menuPage = page
+        gamepadEditing = false
+        onMenuExpandedChange(true)
+    }
     LaunchedEffect(menuExpanded) {
         if (menuExpanded) {
-            menuPage = ControlCenterPage.Root
+            menuPage = pendingMenuPage ?: ControlCenterPage.Root
+            pendingMenuPage = null
             gamepadEditing = false
         }
     }
@@ -558,6 +566,9 @@ fun FullscreenScreen(
     }
     BackHandler(enabled = gamepadEditing && !menuExpanded) {
         gamepadEditing = false
+    }
+    BackHandler(enabled = state.virtualGamepadOpen && gamepadLayout.pureGamepadMode && !gamepadEditing && !menuExpanded) {
+        updateGamepadLayout(gamepadLayout.copy(pureGamepadMode = false))
     }
 
     val vibrator = remember(context) {
@@ -1509,6 +1520,24 @@ fun FullscreenScreen(
             StatsHudBadge(liveStats, Modifier.align(Alignment.TopStart))
         }
 
+        // Virtual Gamepad overlay: sits ABOVE the remote video canvas so lockTouch / pureGamepadMode
+        // shields & black OLED backdrop cover only the video canvas, and BELOW the floating capsule /
+        // Control Center so controls are never blocked or hidden.
+        AnimatedVisibility(
+            visible = state.virtualGamepadOpen && !menuExpanded,
+            enter = fadeIn(tween(160)),
+            exit = fadeOut(tween(130)),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            VirtualGamepadOverlay(
+                onStateChange = onVirtualGamepadState,
+                editing = gamepadEditing,
+                onEditingChange = { gamepadEditing = it },
+                layout = gamepadLayout,
+                onLayoutChange = { updateGamepadLayout(it) },
+            )
+        }
+
         // Tap-outside scrim for floating menu
         if (menuExpanded) {
             Box(
@@ -2173,17 +2202,46 @@ fun FullscreenScreen(
                             g = capsuleGrow,
                             compact = isLandCap,
                             contentDescription = s.fsMenu,
-                            active = menuExpanded,
+                            active = menuExpanded && menuPage != ControlCenterPage.Gamepad,
                             neutralActive = true,
                             onClick = {
                                 lastCapsuleTouchMs = System.currentTimeMillis()
-                                onMenuExpandedChange(!menuExpanded)
+                                if (menuExpanded) {
+                                    onMenuExpandedChange(false)
+                                } else {
+                                    openControlCenter(ControlCenterPage.Root)
+                                }
                             },
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.MoreHoriz,
                                 contentDescription = null,
                                 tint = Color.White,
+                                modifier = Modifier.size(if (isLandCap) 16.dp else 18.dp),
+                            )
+                        }
+                    }
+
+                    val gamepadQuickButton: @Composable () -> Unit = {
+                        val gpPageActive = menuExpanded && menuPage == ControlCenterPage.Gamepad
+                        CapsuleItem(
+                            g = capsuleGrow,
+                            compact = isLandCap,
+                            contentDescription = if (s.isEn) "Virtual Gamepad" else "虚拟手柄",
+                            active = gpPageActive,
+                            onClick = {
+                                lastCapsuleTouchMs = System.currentTimeMillis()
+                                if (gpPageActive) {
+                                    onMenuExpandedChange(false)
+                                } else {
+                                    openControlCenter(ControlCenterPage.Gamepad)
+                                }
+                            },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SportsEsports,
+                                contentDescription = null,
+                                tint = if (gpPageActive) RcInk.onAccent else Color.White,
                                 modifier = Modifier.size(if (isLandCap) 16.dp else 18.dp),
                             )
                         }
@@ -2196,6 +2254,10 @@ fun FullscreenScreen(
                                 .width(if (isLandCap) 34.dp else grow(36f, 40f).dp)
                                 .padding(vertical = 3.dp),
                         ) {
+                            if (state.virtualGamepadOpen) {
+                                gamepadQuickButton()
+                                sep()
+                            }
                             capsuleButtons()
                         }
                     } else {
@@ -2206,6 +2268,10 @@ fun FullscreenScreen(
                                 .padding(horizontal = if (isLandCap) 3.dp else 4.dp),
                         ) {
                             capsuleButtons()
+                            if (state.virtualGamepadOpen) {
+                                sep()
+                                gamepadQuickButton()
+                            }
                         }
                     }
                 }
@@ -2447,21 +2513,6 @@ fun FullscreenScreen(
                 onCenterDragEnd = {
                     wheelDragging = false
                 },
-            )
-        }
-
-        AnimatedVisibility(
-            visible = state.virtualGamepadOpen && !menuExpanded,
-            enter = fadeIn(tween(160)),
-            exit = fadeOut(tween(130)),
-            modifier = Modifier.fillMaxSize(),
-        ) {
-            VirtualGamepadOverlay(
-                onStateChange = onVirtualGamepadState,
-                editing = gamepadEditing,
-                onEditingChange = { gamepadEditing = it },
-                layout = gamepadLayout,
-                onLayoutChange = { updateGamepadLayout(it) },
             )
         }
 
@@ -4062,7 +4113,7 @@ private fun ControlCenterGamepadPage(
             subtitle = if (s.isEn) "OLED black background, controls only" else "手机纯黑省电只显示按键，无线当手柄用",
             checked = layout.pureGamepadMode,
             onCheckedChange = { next ->
-                onLayoutChange(layout.copy(pureGamepadMode = next, lockTouch = if (next) true else layout.lockTouch))
+                onLayoutChange(layout.copy(pureGamepadMode = next))
                 if (next && !virtualGamepadOpen) {
                     onToggleGamepad(true)
                 }

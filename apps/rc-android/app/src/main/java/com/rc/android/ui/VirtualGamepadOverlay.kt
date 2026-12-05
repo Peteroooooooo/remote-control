@@ -127,6 +127,8 @@ fun VirtualGamepadOverlay(
     var ry by remember { mutableIntStateOf(0) }
 
     var selectedControl by remember { mutableStateOf(GamepadControlId.LEFT_STICK) }
+    var testing by remember { mutableStateOf(false) }
+    val editDragMode = editing && !testing
 
     fun emitNow(
         b: Int = buttons,
@@ -137,6 +139,7 @@ fun VirtualGamepadOverlay(
         stickRX: Int = rx,
         stickRY: Int = ry,
     ) {
+        if (editing) return // Edit / Test mode stays local-only so testing feel never triggers remote PC inputs
         latestEmit(b, lTrig, rTrig, stickLX, stickLY, stickRX, stickRY)
     }
 
@@ -168,7 +171,7 @@ fun VirtualGamepadOverlay(
                 },
             )
             .then(
-                if (!editing && layout.effectiveLockTouch) {
+                if ((!editing && layout.effectiveLockTouch) || (editing && testing)) {
                     Modifier.pointerInput("lock_touch_shield") {
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
@@ -201,7 +204,11 @@ fun VirtualGamepadOverlay(
         }
 
         LaunchedEffect(editing) {
-            if (editing) clearInputs()
+            if (!editing) testing = false
+            clearInputs()
+        }
+        LaunchedEffect(testing) {
+            clearInputs()
         }
 
         var lastPreviewMs by remember { mutableStateOf(0L) }
@@ -218,7 +225,7 @@ fun VirtualGamepadOverlay(
         }
 
         fun setButton(id: GamepadControlId, bit: Int, down: Boolean, role: HapticRole = HapticRole.FACE) {
-            if (editing) return
+            if (editDragMode) return
             val next = if (down) (buttons or bit) else (buttons and bit.inv())
             if (next != buttons) {
                 if (down) {
@@ -229,8 +236,8 @@ fun VirtualGamepadOverlay(
             }
         }
 
-        // Subtle alignment guide grid while editing
-        if (editing) {
+        // Subtle alignment guide grid while editing (hidden during live feel Test mode)
+        if (editDragMode) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val dash = PathEffect.dashPathEffect(floatArrayOf(10f, 10f), 0f)
                 // Center vertical & horizontal guides
@@ -254,16 +261,16 @@ fun VirtualGamepadOverlay(
         // Render all 9 editable control groups
         for (id in GamepadControlId.entries) {
             val placement = layout.placement(id)
-            if (!editing && !placement.visible) continue
+            if (!editDragMode && !placement.visible) continue
 
             EditableGamepadAnchor(
                 id = id,
                 placement = placement,
                 canvasW = canvasW,
                 canvasH = canvasH,
-                globalAlpha = if (editing) layout.alpha.coerceAtLeast(0.35f) else layout.alpha,
-                editing = editing,
-                selected = editing && selectedControl == id,
+                globalAlpha = if (editDragMode) layout.alpha.coerceAtLeast(0.35f) else layout.alpha,
+                editing = editDragMode,
+                selected = editDragMode && selectedControl == id,
                 isZh = isZh,
                 onSelect = { selectedControl = id },
                 onDragDelta = { dxNorm, dyNorm ->
@@ -283,7 +290,7 @@ fun VirtualGamepadOverlay(
                             VirtualShoulderButton(
                                 label = "LT",
                                 pressed = lt > 0,
-                                enabled = !editing,
+                                enabled = !editDragMode,
                                 onPressChange = { down ->
                                     val v = if (down) 255 else 0
                                     if (v != lt) {
@@ -296,7 +303,7 @@ fun VirtualGamepadOverlay(
                             VirtualShoulderButton(
                                 label = "LB",
                                 pressed = (buttons and GP_LB) != 0,
-                                enabled = !editing,
+                                enabled = !editDragMode,
                                 onPressChange = { setButton(GamepadControlId.LEFT_SHOULDERS, GP_LB, it, HapticRole.SHOULDER) },
                             )
                         }
@@ -307,13 +314,13 @@ fun VirtualGamepadOverlay(
                             VirtualShoulderButton(
                                 label = "RB",
                                 pressed = (buttons and GP_RB) != 0,
-                                enabled = !editing,
+                                enabled = !editDragMode,
                                 onPressChange = { setButton(GamepadControlId.RIGHT_SHOULDERS, GP_RB, it, HapticRole.SHOULDER) },
                             )
                             VirtualShoulderButton(
                                 label = "RT",
                                 pressed = rt > 0,
-                                enabled = !editing,
+                                enabled = !editDragMode,
                                 onPressChange = { down ->
                                     val v = if (down) 255 else 0
                                     if (v != rt) {
@@ -330,7 +337,7 @@ fun VirtualGamepadOverlay(
                         VirtualAnalogStick(
                             size = 112.dp,
                             label = "L",
-                            enabled = !editing,
+                            enabled = !editDragMode,
                             onEdgeHit = {
                                 fireControlHaptic(GamepadControlId.LEFT_STICK, HapticRole.STICK_EDGE)
                             },
@@ -350,7 +357,7 @@ fun VirtualGamepadOverlay(
                         VirtualAnalogStick(
                             size = 104.dp,
                             label = "R",
-                            enabled = !editing,
+                            enabled = !editDragMode,
                             onEdgeHit = {
                                 fireControlHaptic(GamepadControlId.RIGHT_STICK, HapticRole.STICK_EDGE)
                             },
@@ -369,7 +376,7 @@ fun VirtualGamepadOverlay(
                     GamepadControlId.DPAD -> {
                         VirtualDpadCluster(
                             buttons = buttons,
-                            enabled = !editing,
+                            enabled = !editDragMode,
                             onButtonChange = { bit, down -> setButton(GamepadControlId.DPAD, bit, down, HapticRole.FACE) },
                         )
                     }
@@ -377,7 +384,7 @@ fun VirtualGamepadOverlay(
                     GamepadControlId.ABXY -> {
                         VirtualAbxyCluster(
                             buttons = buttons,
-                            enabled = !editing,
+                            enabled = !editDragMode,
                             onButtonChange = { bit, down -> setButton(GamepadControlId.ABXY, bit, down, HapticRole.FACE) },
                         )
                     }
@@ -387,13 +394,13 @@ fun VirtualGamepadOverlay(
                             VirtualPillButton(
                                 label = "BACK",
                                 pressed = (buttons and GP_BACK) != 0,
-                                enabled = !editing,
+                                enabled = !editDragMode,
                                 onPressChange = { setButton(GamepadControlId.MENU_KEYS, GP_BACK, it, HapticRole.FACE) },
                             )
                             VirtualPillButton(
                                 label = "START",
                                 pressed = (buttons and GP_START) != 0,
-                                enabled = !editing,
+                                enabled = !editDragMode,
                                 onPressChange = { setButton(GamepadControlId.MENU_KEYS, GP_START, it, HapticRole.FACE) },
                             )
                         }
@@ -403,7 +410,7 @@ fun VirtualGamepadOverlay(
                         VirtualThumbButton(
                             label = "L3",
                             pressed = (buttons and GP_LTHUMB) != 0,
-                            enabled = !editing,
+                            enabled = !editDragMode,
                             onPressChange = { setButton(GamepadControlId.L3, GP_LTHUMB, it, HapticRole.THUMB) },
                         )
                     }
@@ -412,7 +419,7 @@ fun VirtualGamepadOverlay(
                         VirtualThumbButton(
                             label = "R3",
                             pressed = (buttons and GP_RTHUMB) != 0,
-                            enabled = !editing,
+                            enabled = !editDragMode,
                             onPressChange = { setButton(GamepadControlId.R3, GP_RTHUMB, it, HapticRole.THUMB) },
                         )
                     }
@@ -442,15 +449,19 @@ fun VirtualGamepadOverlay(
                         .padding(horizontal = 14.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    // Header row: selected control + visibility + haptic + reset + done
+                    // Header row: selected control (or Test banner) + Test toggle + visibility + reset + done
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text(
-                            text = selectedControl.label(isZh),
-                            color = Color(0xFF5AC8FA),
+                            text = if (testing) {
+                                if (isZh) "试用中 · 仅本地手感" else "Testing · Local feel only"
+                            } else {
+                                selectedControl.label(isZh)
+                            },
+                            color = if (testing) Color(0xFFF5F5F7) else Color(0xFF5AC8FA),
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
@@ -458,45 +469,75 @@ fun VirtualGamepadOverlay(
                             modifier = Modifier.weight(1f),
                         )
 
-                        EditorChip(
-                            label = if (selPlacement.visible) {
-                                if (isZh) "显示中" else "Shown"
-                            } else {
-                                if (isZh) "已隐藏" else "Hidden"
-                            },
-                            active = selPlacement.visible,
-                            onClick = {
-                                updateLayout(
-                                    layout.withControl(
-                                        selectedControl,
-                                        selPlacement.copy(visible = !selPlacement.visible),
-                                    ),
-                                )
-                            },
-                        )
+                        if (!testing) {
+                            EditorChip(
+                                label = if (selPlacement.visible) {
+                                    if (isZh) "显示中" else "Shown"
+                                } else {
+                                    if (isZh) "已隐藏" else "Hidden"
+                                },
+                                active = selPlacement.visible,
+                                onClick = {
+                                    updateLayout(
+                                        layout.withControl(
+                                            selectedControl,
+                                            selPlacement.copy(visible = !selPlacement.visible),
+                                        ),
+                                    )
+                                },
+                            )
 
-                        EditorChip(
-                            label = if (isZh) "重置" else "Reset",
-                            active = false,
-                            onClick = { updateLayout(VirtualGamepadLayoutConfig.defaultFor(compact)) },
-                        )
+                            EditorChip(
+                                label = if (isZh) "重置" else "Reset",
+                                active = false,
+                                onClick = { updateLayout(VirtualGamepadLayoutConfig.defaultFor(compact)) },
+                            )
+                        }
 
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(999.dp))
-                                .background(Color(0xFF0A84FF))
-                                .liquidPress(pressedScale = 0.94f) { onEditingChange(false) }
+                                .background(if (testing) Color(0xFFF5F5F7) else Color(0x26FFFFFF))
+                                .border(
+                                    width = 0.75.dp,
+                                    color = if (testing) Color(0xFFF5F5F7) else Color(0x40FFFFFF),
+                                    shape = RoundedCornerShape(999.dp),
+                                )
+                                .liquidPress(pressedScale = 0.94f) { testing = !testing }
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                        ) {
+                            Text(
+                                text = if (testing) {
+                                    if (isZh) "返回编辑" else "Edit"
+                                } else {
+                                    if (isZh) "试用" else "Test"
+                                },
+                                color = if (testing) Color(0xFF141519) else Color.White,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color(0xFFF5F5F7))
+                                .liquidPress(pressedScale = 0.94f) {
+                                    testing = false
+                                    onEditingChange(false)
+                                }
                                 .padding(horizontal = 12.dp, vertical = 5.dp),
                         ) {
                             Text(
                                 text = if (isZh) "完成" else "Done",
-                                color = Color.White,
+                                color = Color(0xFF141519),
                                 fontSize = 11.5.sp,
                                 fontWeight = FontWeight.SemiBold,
                             )
                         }
                     }
 
+                    if (!testing) {
                     // Row 2: Selected control size slider
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -662,12 +703,13 @@ fun VirtualGamepadOverlay(
                     }
 
                     Text(
-                        text = if (isZh) "点按选中调大小与专属手感 · 长按拖动调位置 · 横竖屏分别自动保存" else "Tap to resize & customize feel · Long-press & drag to move · Saves per orientation",
+                        text = if (isZh) "点按选中调大小与专属手感 · 长按拖动调位置 · 点「试用」实时测手感" else "Tap to resize & customize feel · Long-press & drag to move · Tap Test to try feel live",
                         color = Color(0x99FFFFFF),
                         fontSize = 10.5.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    }
                 }
             }
         }
