@@ -252,10 +252,139 @@
     z-index: 2;
   }
 
+  /* Subtle bottom quick-tips dock (non-intrusive, collapsible, theme & lang aware) */
+  .tips-dock {
+    position: fixed;
+    left: 50%;
+    bottom: 10px;
+    transform: translateX(-50%);
+    z-index: 18;
+    max-width: calc(100vw - 24px);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    pointer-events: none;
+  }
+  .tips-bar {
+    pointer-events: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    padding: 5px 8px 5px 11px;
+    border-radius: 999px;
+    background: var(--bar-bg);
+    backdrop-filter: blur(20px) saturate(160%);
+    -webkit-backdrop-filter: blur(20px) saturate(160%);
+    box-shadow: 0 8px 26px rgba(0, 0, 0, .32), inset 0 0 0 1px var(--stroke);
+    color: var(--text-2);
+    font-size: 11.5px;
+    opacity: .78;
+    transition: opacity .18s, transform .18s;
+  }
+  .tips-bar:hover, .tips-bar.expanded { opacity: 1; }
+  .tips-scroll {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    white-space: nowrap;
+  }
+  .tips-scroll::-webkit-scrollbar { display: none; }
+  .tip-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--fill);
+    color: var(--text-2);
+    font-size: 11px;
+    cursor: pointer;
+    transition: background .14s, color .14s;
+    flex: none;
+  }
+  .tip-pill b { color: var(--text); font-weight: 600; }
+  .tip-pill:hover { background: var(--fill-h); color: var(--text); }
+  .tips-btn {
+    border: 0;
+    background: var(--fill);
+    color: var(--text-2);
+    height: 22px;
+    padding: 0 8px;
+    border-radius: 999px;
+    font: 550 11px/1 inherit;
+    cursor: pointer;
+    flex: none;
+    transition: background .14s, color .14s;
+  }
+  .tips-btn:hover { background: var(--fill-h); color: var(--text); }
+  .tips-sheet {
+    pointer-events: auto;
+    width: min(680px, calc(100vw - 24px));
+    max-height: 46vh;
+    overflow-y: auto;
+    padding: 12px 14px;
+    border-radius: 16px;
+    background: var(--pop-bg);
+    backdrop-filter: blur(26px) saturate(180%);
+    -webkit-backdrop-filter: blur(26px) saturate(180%);
+    box-shadow: var(--pop-sh);
+    display: none;
+    flex-direction: column;
+    gap: 8px;
+    animation: popIn .18s var(--spring);
+  }
+  .tips-sheet.open { display: flex; }
+  .tips-sheet-hd {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    font-weight: 650;
+    color: var(--text);
+    padding-bottom: 4px;
+    border-bottom: 1px solid var(--bar-sep);
+  }
+  .tips-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 7px;
+  }
+  .tips-item {
+    padding: 7px 10px;
+    border-radius: 10px;
+    background: var(--fill);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .tips-item b { font-size: 11.5px; font-weight: 620; color: var(--text); }
+  .tips-item span { font-size: 11px; color: var(--text-2); line-height: 1.45; }
+  .tips-mini {
+    pointer-events: auto;
+    height: 26px;
+    padding: 0 11px;
+    border-radius: 999px;
+    border: 0;
+    background: var(--bar-bg);
+    backdrop-filter: blur(18px);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, .28), inset 0 0 0 1px var(--stroke);
+    color: var(--text-2);
+    font: 540 11px/1 inherit;
+    cursor: pointer;
+    opacity: .68;
+    transition: opacity .15s, color .15s;
+  }
+  .tips-mini:hover { opacity: 1; color: var(--text); }
+
   @media (max-width: 860px) {
     .shell-top { padding: 0 10px; gap: 6px; overflow-x: auto; }
     .brand-txt { display: none; }
     .vsep { display: none; }
+    .tips-dock { bottom: 6px; }
   }
 </style>
 </head>
@@ -319,6 +448,8 @@
   <iframe id="frame-phone" class="stage-frame" title="Remote Control Android Demo"></iframe>
 </main>
 
+<aside class="tips-dock" id="tips-dock" aria-label="Quick Tips"></aside>
+
 <script>
 (() => {
   const TXT = {
@@ -339,6 +470,11 @@
       phDrop: '模拟断线重连',
       phEmpty: '0 设备空状态',
       phBack: '◁ 模拟系统返回',
+      tipsMore: '玩法速查',
+      tipsHide: '收起',
+      tipsShow: '💡 玩法提示',
+      tipsTitlePhone: '手机端隐藏玩法速查（v1.2.2）',
+      tipsTitlePc: '电脑端核心功能速查（v1.2.2）',
     },
     en: {
       title: 'Remote Control · Interactive Demo',
@@ -357,6 +493,48 @@
       phDrop: 'Simulate Disconnect',
       phEmpty: 'Empty State (0 Devices)',
       phBack: '◁ System Back',
+      tipsMore: 'All Tips',
+      tipsHide: 'Hide',
+      tipsShow: '💡 Quick Tips',
+      tipsTitlePhone: 'Android Hidden Features & Gestures (v1.2.2)',
+      tipsTitlePc: 'Desktop Highlights & Quick Tips (v1.2.2)',
+    },
+  };
+
+  const TIPS = {
+    phone: {
+      zh: [
+        { k: '甩卡片分屏', s: '导播台长按窗口卡片拖进顶部显示器', d: '连接多屏电脑后，在导播台首页长按任意运行中的窗口卡片，直接向上拖进顶部显示器或预览框，秒速跨屏移动窗口。' },
+        { k: '直触统一手势', s: '轻点左键 · 放大后单指滑画布 · 按住震一下右键/划选', d: '直触模式下：轻点 0 延迟左键（连点双击）；双指放大后单指直接滑平移画布；按住震一下松手右键，拖走变蓝环即可划选文字或拖拽窗口。' },
+        { k: '触控板模式', s: '单指移光标 · 双击按住拖拽 · 双指右键/惯性滚轮', d: '点顶部悬浮胶囊可随时切换直触/触控板；双指轻点呼出右键，双指捏合缩放，双指平行滑带惯性滚轮。' },
+        { k: '变形键盘条', s: '拖最右 6 点移位 · 草稿 / Aa 直输 / 全键盘', d: '三指轻点或点胶囊键盘图标展开；草稿框支持多行编辑再发，Aa 键实时直输，右侧键盘图标展开 PC 全键盘，按住最右 6 点把手自由拖动位置。' },
+        { k: '快捷键与预览', s: '控制中心 1:1 实时预览宽度 · ＋ 自定义组合键', d: '点胶囊「…」→ 自定义键盘快捷键，顶部会浮现真实 1:1 半透明键盘条预览；支持滑条调横屏宽度（默认 80%）、拖拽排键，以及点「＋ 自定义」组合任意快捷键。' },
+        { k: '虚拟手柄', s: '胶囊右侧一键开关 · 编辑时可先「试用」测手感', d: '内置 Xbox 360 虚拟手柄（支持纯黑省电手柄模式）；在控制中心编辑键位大小、位置与震动时，可先点「试用」在本地直接测手感再保存。' },
+      ],
+      en: [
+        { k: 'Fling Window Cards', s: 'Long-press a card in Hub & drag to a top display', d: 'On multi-monitor hosts, long-press any running window card in Hub and drag it onto a top monitor pill or preview to move it across displays.' },
+        { k: 'Unified Direct Touch', s: 'Tap click · Drag zoomed canvas · Hold to right-click/select', d: 'In Direct mode: instant tap to click; drag with 1 finger to pan when zoomed; hold until buzz — release for right-click or drag out to select text.' },
+        { k: 'Trackpad Mode', s: '1-finger cursor · Double-tap hold to drag · 2-finger scroll', d: 'Switch Touch/Trackpad anytime on the floating capsule; 2-finger tap right-clicks, pinch zooms, and parallel swipe scrolls with inertia.' },
+        { k: 'Morph Keyboard Bar', s: 'Drag right 6-dot grip · Draft / Aa Live / PC Keyboard', d: '3-finger tap or tap Keyboard on the capsule; Draft box edits multiline text, Aa streams live, right icon opens full PC keys, right 6-dot grip moves the bar.' },
+        { k: 'Custom Keys & Preview', s: 'Live 1:1 width preview · ＋ Custom key combos', d: 'Open Control Center → Keyboard Shortcuts to see a live 1:1 dimmed bar preview, resize width (default 80%), reorder keys, or create custom combos.' },
+        { k: 'Virtual Gamepad', s: '1-tap capsule toggle · Test mode in Layout Editor', d: 'Built-in Xbox 360 overlay with power-saving pure gamepad mode; customize positions, sizes & haptics and try Test mode before saving.' },
+      ],
+    },
+    pc: {
+      zh: [
+        { k: '免账号 P2P 直连', s: '填连接码或扫二维码秒连，局域网/公网自动打洞', d: '单 exe 绿色运行，基于 iroh P2P 直连优先，手机扫码或电脑填连接码即可互联，无需注册账号。' },
+        { k: '多屏与虚拟显示器', s: '无屏主机可一键建虚拟屏，自由切换分辨率', d: '连入无头主机或需扩展副屏时，可直接在工具栏或设置里新建虚拟显示器，支持自适应手机/平板比例。' },
+        { k: '隐私屏与自动锁屏', s: '远程时被控物理屏变黑，断开自动锁屏防窥', d: '在工具栏「更多」菜单或受信任设备里开启隐私屏，被控端物理显示器自动黑屏，断开会话可自动锁定 Windows。' },
+        { k: '文件互传与终端', s: '拖拽收发文件 · 内置远程终端与 AI Agent 控制', d: '支持断点续传式文件互传，并内置面向 Claude Code / Codex 的跨设备 CLI 与 GUI 自动化能力。' },
+        { k: '自建中转与网络诊断', s: '支持添加自托管中转节点，一键排查弱网链路', d: '在设置里可添加自建 Relay 节点并实时测速切换，内置网络诊断工具快速定位校园网/NAT 问题。' },
+      ],
+      en: [
+        { k: 'Account-Free P2P', s: 'Connect via code or QR with direct P2P first', d: 'Single-exe Rust binary powered by iroh; pair via QR code or connection code with zero account signup.' },
+        { k: 'Virtual Displays', s: 'Create virtual screens for headless PCs in 1 click', d: 'Add or remove virtual monitors directly from the remote toolbar or Settings, tailored to your phone or tablet aspect ratio.' },
+        { k: 'Privacy Screen & Lock', s: 'Black out host monitor & auto-lock on disconnect', d: 'Enable Privacy Screen from the More menu for trusted devices to keep physical displays dark and lock Windows on disconnect.' },
+        { k: 'Files & AI Control', s: 'Fast file transfer + remote terminal & AI CLI', d: 'Transfer files effortlessly and control Windows remotely via CLI/GUI primitives for Claude Code or Codex.' },
+        { k: 'Self-Hosted Relays', s: 'Add custom relay nodes with built-in diagnostics', d: 'Add your own relay servers in Settings with live latency probes and one-click network diagnostics.' },
+      ],
     },
   };
 
@@ -385,6 +563,8 @@
     pcWhiteBg: false,
     phEmpty: false,
     menuOpen: false,
+    tipsOpen: false,
+    tipsHidden: (() => { try { return localStorage.getItem('rc-demo-tips-hidden') === '1'; } catch { return false; } })(),
   };
 
   const frames = {
@@ -430,7 +610,49 @@
       if (curDemo === 'phone') glide('form-seg', baseForm, instant);
     });
     renderMenu();
+    renderTips();
   }
+
+  function renderTips() {
+    const dock = document.getElementById('tips-dock');
+    if (!dock) return;
+    if (st.tipsHidden) {
+      dock.innerHTML = `<button class="tips-mini" onclick="toggleTipsHidden(false, event)">${t('tipsShow')}</button>`;
+      return;
+    }
+    const list = (TIPS[curDemo] || TIPS.pc)[curLang] || (TIPS[curDemo] || TIPS.pc).zh;
+    const title = curDemo === 'phone' ? t('tipsTitlePhone') : t('tipsTitlePc');
+    const sheet = `<div class="tips-sheet ${st.tipsOpen ? 'open' : ''}" onclick="event.stopPropagation()">
+      <div class="tips-sheet-hd">
+        <span>${title}</span>
+        <button class="tips-btn" onclick="toggleTipsOpen(false, event)">${t('tipsHide')}</button>
+      </div>
+      <div class="tips-grid">
+        ${list.map(x => `<div class="tips-item"><b>${x.k}</b><span>${x.d}</span></div>`).join('')}
+      </div>
+    </div>`;
+    const bar = `<div class="tips-bar ${st.tipsOpen ? 'expanded' : ''}" onclick="event.stopPropagation()">
+      <div class="tips-scroll">
+        ${list.slice(0, 4).map(x => `<span class="tip-pill" onclick="toggleTipsOpen(true, event)"><b>${x.k}</b> ${x.s}</span>`).join('')}
+      </div>
+      <button class="tips-btn" onclick="toggleTipsOpen(!st.tipsOpen, event)">${st.tipsOpen ? t('tipsHide') : t('tipsMore') + ' ▴'}</button>
+      <button class="tips-btn" onclick="toggleTipsHidden(true, event)" title="${t('tipsHide')}">×</button>
+    </div>`;
+    dock.innerHTML = sheet + bar;
+  }
+
+  window.toggleTipsOpen = (open, ev) => {
+    if (ev) ev.stopPropagation();
+    st.tipsOpen = !!open;
+    renderTips();
+  };
+  window.toggleTipsHidden = (hidden, ev) => {
+    if (ev) ev.stopPropagation();
+    st.tipsHidden = !!hidden;
+    if (hidden) st.tipsOpen = false;
+    try { localStorage.setItem('rc-demo-tips-hidden', hidden ? '1' : '0'); } catch {}
+    renderTips();
+  };
 
   function renderMenu() {
     const pop = document.getElementById('menu-pop');
@@ -565,9 +787,13 @@
 
   document.addEventListener('click', () => {
     if (st.menuOpen) { st.menuOpen = false; renderMenu(); }
+    if (st.tipsOpen) { st.tipsOpen = false; renderTips(); }
   });
   document.addEventListener('keydown', e => {
-    if (e.key === 'Escape' && st.menuOpen) { st.menuOpen = false; renderMenu(); }
+    if (e.key === 'Escape') {
+      if (st.menuOpen) { st.menuOpen = false; renderMenu(); }
+      if (st.tipsOpen) { st.tipsOpen = false; renderTips(); }
+    }
   });
   window.addEventListener('resize', () => renderTop(true));
 
