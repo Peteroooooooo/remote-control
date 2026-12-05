@@ -383,6 +383,7 @@ mod ic {
     pub const BRUSH: char = '\u{E771}';
     pub const CHEVRON_DOWN: char = '\u{E70D}';
     pub const CHEVRON_UP: char = '\u{E70E}';
+    pub const OPEN_EXTERNAL: char = '\u{E8A7}';
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1891,6 +1892,29 @@ fn set_head_with(ui: &mut egui::Ui, title: &str, note: Option<&str>, right_h: f3
         let g = one_line(ui, n, font(12.0), c.text3, end - x);
         ui.painter().galley(pos2(x, row.center().y - g.size().y / 2.0), g, c.text3);
     }
+}
+
+/// A subtle external link placed on the right edge of a settings section header.
+fn set_head_link(ui: &mut egui::Ui, label: &str, url: &str) -> egui::Response {
+    let c = pal();
+    let icon_size = 10.0;
+    let gap = 3.0;
+    let g = ui.painter().layout_no_wrap(label.to_string(), font(12.0), Color32::PLACEHOLDER);
+    let tw = g.size().x;
+    let th = g.size().y;
+    let (rect, r) = ui.allocate_exact_size(vec2(tw + gap + icon_size, 18.85), Sense::click());
+    r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+    let hot = r.hovered() || r.has_focus();
+    let col = if hot { w_accent_text() } else { c.text3 };
+    let p = ui.painter();
+    let ty = rect.center().y - th / 2.0;
+    p.galley(pos2(rect.left(), ty), g, col);
+    glyph(p, pos2(rect.left() + tw + gap + icon_size / 2.0, rect.center().y + 0.5), ic::OPEN_EXTERNAL, icon_size, col);
+    if hot {
+        let y = (ty + th).min(rect.bottom() - 0.5);
+        p.line_segment([pos2(rect.left(), y), pos2(rect.left() + tw, y)], Stroke::new(1.0, col));
+    }
+    r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(url)
 }
 
 /// The settings page's title (`h1`): bold 22px, 14px above what follows.
@@ -6982,7 +7006,15 @@ impl App {
                 }
             }
         };
-        set_head(ui, tr("关于", "About"), None);
+        let mut open_repo = false;
+        set_head_with(ui, tr("关于", "About"), None, 0.0, |ui| {
+            if set_head_link(ui, "GitHub", crate::update::GITHUB_URL).clicked() {
+                open_repo = true;
+            }
+        });
+        if open_repo && let Err(e) = crate::doctor::open_shell_target(crate::update::GITHUB_URL) {
+            self.toast(Tone::Warn, format!("{e:#}"));
+        }
         group(ui, |ui| {
             Item::new(Lead::Icon(ic::INFO), &title).desc(&desc).first(true).show(ui, |ui| match &phase {
                 UpdatePhase::Idle => {

@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 pub const APP_VERSION: &str = env!("RC_APP_VERSION");
 
 const GITHUB_REPO: &str = "Peteroooooooo/remote-control";
+pub const GITHUB_URL: &str = "https://github.com/Peteroooooooo/remote-control";
 const CNB_REPO: &str = "peteroooooooo/remote-control";
 const UPDATE_PUBLIC_KEY_HEX: &str = "9690e91c5328bd0ab4199ade23d4db93a66d37c9fc83a8baeb5efee017841686";
 
