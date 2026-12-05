@@ -38,6 +38,7 @@ fun VideoSurface(
     outsideColor: Color = Color.Black,
     sampleColor: Boolean = false,
     onDominantColor: ((Float, Float, Float) -> Unit)? = null,
+    hideSystemPointer: Boolean = false,
 ) {
     val density = LocalDensity.current
     val cornerRadiusPx = with(density) { cornerRadius.toPx() }
@@ -60,6 +61,17 @@ fun VideoSurface(
                     onDecoderSurfaceDestroyed = onSurfaceDestroyed,
                 ).also { view ->
                     glViewRef = view
+                    if (hideSystemPointer) {
+                        view.pointerIcon = runCatching {
+                            android.view.PointerIcon.create(
+                                android.graphics.Bitmap.createBitmap(1, 1, android.graphics.Bitmap.Config.ARGB_8888),
+                                0f,
+                                0f,
+                            )
+                        }.getOrElse {
+                            android.view.PointerIcon.getSystemIcon(ctx, android.view.PointerIcon.TYPE_NULL)
+                        }
+                    }
                     view.updateRenderParams(
                         streamW = streamWidth,
                         streamH = streamHeight,

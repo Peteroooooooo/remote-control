@@ -95,15 +95,11 @@
 
 ## 快速上手
 
-### 1. 远程桌面与虚拟屏
+### 1. 远程桌面
 
-从 [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) 或 [CNB 国内镜像](https://cnb.cool/peteroooooooo/remote-control/-/releases) 下载 `remote-control.exe`，两台电脑直接运行：
+从 [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) 或 [CNB 国内镜像](https://cnb.cool/peteroooooooo/remote-control/-/releases) 下载 `remote-control.exe`，两台电脑直接运行。
 
-- **局域网**：在「临时设备」点 **「控制」**，对方允许即连。
-- **跨网络**：对方点 **「复制本机连接码」**（或点右侧二维码按钮亮码 / 复制分享图），主控端直接 `Ctrl+V` 粘贴。连接码 1 小时内单次有效。
-- **常用设备**：点 **「记住」** 互加为「信任设备」；在 `···` 菜单设为 **「我的设备」** 后双击免确认直连。
-- **虚拟屏与拉窗**：无屏主机在「设置 → 虚拟屏」或工具栏显示器菜单装驱动并新建虚拟屏；多屏下可在显示器菜单把其它屏幕的窗口一键拉到当前屏。
-- **隐私屏（防偷看）**：仅对 **「我的设备」** 开放，在电脑端工具栏或手机端 **「显示器」** 菜单一键开关（需先装虚拟屏驱动），也可勾选 **「连接此电脑时自动开启」**，开启后对方屏幕熄屏并锁住本地键鼠。
+局域网内会自动发现对方，点「控制」即连；跨网络复制对方连接码（或扫码），主控端直接 `Ctrl+V` 粘贴即可。常用电脑点「记住」并设为「我的设备」后可免确认直连。无屏建虚拟屏、跨屏拉窗和隐私屏（熄屏锁本地键鼠）都在工具栏「显示器」菜单里一键开启。
 
 ### 2. 手机 / 平板控制电脑
 

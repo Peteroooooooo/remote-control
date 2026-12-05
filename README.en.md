@@ -95,15 +95,11 @@
 
 ## Quick Start
 
-### 1. Remote Desktop & Virtual Displays
+### 1. Remote Desktop
 
-Download `remote-control.exe` from [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) or [CNB](https://cnb.cool/peteroooooooo/remote-control/-/releases) and run it on both PCs:
+Download `remote-control.exe` from [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) or [CNB](https://cnb.cool/peteroooooooo/remote-control/-/releases) and run it on both PCs.
 
-- **LAN**: Click **Control** under **Temporary Devices** and wait for approval.
-- **Across Networks**: Click **Copy Connection Code** (or the split QR button to show a QR code / copy a share card), then press `Ctrl+V` on the controller. Codes are single-use and valid for 1 hour.
-- **Frequent Devices**: Click **Remember** to pair as **Trusted Devices**; promote to **My Devices** (`···` menu) for prompt-free double-click access.
-- **Virtual Displays & Window Pulling**: Install the driver and create virtual screens on headless PCs in **Settings → Virtual Displays** or the viewer toolbar's display menu, and pull windows from other displays with one click.
-- **Privacy Screen**: Available for **My Devices** only. Toggle it from the **Displays** menu on desktop or Android (requires the virtual display driver), or turn on **Auto-enable on connect** per PC to blank the remote monitor and lock out local mouse and keyboard input automatically.
+PCs on the same LAN appear automatically—click **Control** to connect. Across networks, copy the host's connection code (or QR code) and press `Ctrl+V` on the controller. Click **Remember** and mark frequent PCs as **My Devices** for prompt-free access. Virtual displays, cross-monitor window pulling, and Privacy Screen (blanks the remote monitor and locks local input) are all in the toolbar's **Displays** menu.
 
 ### 2. Control a PC from Your Phone / Tablet
 

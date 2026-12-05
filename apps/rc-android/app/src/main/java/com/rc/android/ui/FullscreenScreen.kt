@@ -6,8 +6,12 @@ import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.graphics.Bitmap
+import android.view.PointerIcon as AndroidPointerIcon
 import android.view.Surface
 import android.view.inputmethod.InputMethodManager
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -1093,6 +1097,17 @@ fun FullscreenScreen(
         return true
     }
 
+    var externalMouseActive by remember { mutableStateOf(false) }
+    val hiddenMousePointerIcon = remember(context) {
+        val nativeIcon = runCatching {
+            val emptyBmp = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+            AndroidPointerIcon.create(emptyBmp, 0f, 0f)
+        }.getOrElse {
+            AndroidPointerIcon.getSystemIcon(context, AndroidPointerIcon.TYPE_NULL)
+        }
+        PointerIcon(nativeIcon)
+    }
+
     DisposableEffect(externalMouseState) {
         onDispose {
             externalMouseState.releaseAll(currentOnMouseButton)
@@ -1125,6 +1140,7 @@ fun FullscreenScreen(
 
                 when (event.type) {
                     PointerEventType.Enter, PointerEventType.Move -> {
+                        if (!externalMouseActive) externalMouseActive = true
                         moveMouseTo(mouseChange.position)
                         externalMouseState.onMove(
                             pressed = mouseChange.pressed,
@@ -1136,6 +1152,9 @@ fun FullscreenScreen(
                             event.changes.forEach { it.consume() }
                             edgeAutoPan(mouseChange.position)
                         }
+                    }
+                    PointerEventType.Exit -> {
+                        externalMouseActive = false
                     }
                     PointerEventType.Press -> {
                         event.changes.forEach { it.consume() }
@@ -1503,7 +1522,7 @@ fun FullscreenScreen(
 
     @Composable
     fun CursorOverlay() {
-        val showLocalCursor = state.cursorVisible && state.touchMode == TouchMode.Trackpad
+        val showLocalCursor = state.cursorVisible && (state.touchMode == TouchMode.Trackpad || externalMouseActive)
         val showHostCursor = hostCursorVisible
         val showCursor = showLocalCursor || showHostCursor
         val hasContainer = videoContainerSize.width > 0 && videoContainerSize.height > 0
@@ -1690,11 +1709,13 @@ fun FullscreenScreen(
                 panX = panX,
                 panY = liveEffectivePanY(),
                 cornerRadius = 0.dp,
+                hideSystemPointer = true,
                 modifier = Modifier.fillMaxSize(),
             )
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .pointerHoverIcon(hiddenMousePointerIcon, overrideDescendants = true)
                     .externalMousePointerInput()
                     .trackpadGestureInput(
                         allowDirectMultiTouch = true,
