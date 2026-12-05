@@ -107,6 +107,9 @@ final class AppModel: ObservableObject {
     let bridge = RcBridge.shared
     private let audioPlayer = AudioPlayer()
     private var playingAudio = false
+    private let pictureInPicture = PictureInPictureCoordinator()
+    @Published private(set) var pictureInPicturePhase: PictureInPicturePhase = .idle
+    @Published private var pictureInPictureBackgroundPolicy = PictureInPictureBackgroundPolicy()
     private let volumeCommands = AudioVolumeCommands()
     private var localAudioVolume = LocalAudioVolume()
     private let clipboardBridge = ClipboardBridge()
@@ -115,7 +118,7 @@ final class AppModel: ObservableObject {
     private var monitorSwitchTimeout: DispatchWorkItem?
     private var previewNeedsFreshCapture = false
     private var hasReportedMonitors = false
-    private var sessionGeneration: UInt64 = 0
+    private(set) var sessionGeneration: UInt64 = 0
     func matchesSessionToken(_ token: UInt64) -> Bool { token != 0 && token == sessionGeneration && sessionIsAlive && inSession }
 
     func draftBinding(for id: String) -> Binding<String> {
@@ -149,7 +152,7 @@ final class AppModel: ObservableObject {
     private let defaults = UserDefaults.standard
     private let networkMonitor: NetworkMonitor
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
-    private var backgroundSince: Date?
+    private var backgroundSince: Date? { pictureInPictureBackgroundPolicy.enteredAt }
 
     static let maxNameLength = 32
     static let noDisplayHintCode = 1
@@ -187,12 +190,29 @@ final class AppModel: ObservableObject {
         ).sanitized()
         bridge.model = self
         audioPlayer.onMediaServicesReset = { [weak self] in
-            guard let self, self.playingAudio else { return }
+            guard let self else { return }
+            self.pictureInPicture.cancel()
+            guard self.playingAudio else { return }
             self.setAudioEnabled(false)
             self.showToast("系统音频服务已重置，可在声音选项中重新开启播放")
         }
         bridge.setAudioPCMHandler { [weak self] token, rate, channels, samples in
             self?.audioPlayer.enqueue(sampleRate: rate, channels: channels, samples: samples, sessionToken: token)
+        }
+        pictureInPicture.onPhaseChange = { [weak self] phase in
+            guard let self else { return }
+            self.pictureInPicturePhase = phase
+            if phase == .idle { self.audioPlayer.endPictureInPicture() }
+            if self.pictureInPictureBackgroundPolicy.reconcile(at: Date(), phase: phase) {
+                self.pauseForBackground()
+            }
+        }
+        pictureInPicture.onFailure = { [weak self] message in
+            self?.showToast(message ?? "画中画启动失败，请稍后重试。")
+        }
+        pictureInPicture.canRestore = { [weak self] in
+            guard let self else { return false }
+            return self.inSession && self.phase == .connected && self.hasFirstFrame && self.hintCode == 0
         }
         bridge.video.onFirstFrame = { [weak self] in
             guard let self, self.sessionIsAlive, !self.hasNoDisplay,
@@ -210,6 +230,9 @@ final class AppModel: ObservableObject {
         bridge.video.onSizeChange = { [weak self] size in
             guard let self, !self.monitorSwitch.isPending || self.monitorSwitch.awaitsFreshPicture else { return }
             self.streamSize = size
+        }
+        bridge.video.onRendererReplaced = { [weak self] layer in
+            self?.pictureInPicture.rendererWasReplaced(layer)
         }
         bridge.video.onDecodeError = { [weak self] message in self?.showToast(message) }
         networkMonitor.onChange = { [weak self] in self?.networkChanged() }
@@ -241,6 +264,21 @@ final class AppModel: ObservableObject {
 
     /// True while a session exists (dialing, waiting, live or paused).
     var inSession: Bool { layer != .devices }
+
+    var isPictureInPictureSupported: Bool { pictureInPicture.isSupported }
+    var isPictureInPictureActive: Bool { pictureInPicture.isActive || pictureInPicture.isStarting }
+    var canStartPictureInPicture: Bool {
+        isPictureInPictureSupported && canSendSessionInput && UIApplication.shared.applicationState == .active
+    }
+
+    func togglePictureInPicture() {
+        if pictureInPicturePhase != .idle {
+            pictureInPicture.stop()
+            return
+        }
+        guard canStartPictureInPicture, bridge.video.currentHost?.window != nil else { return }
+        pictureInPicture.start(with: bridge.video.displayLayer, prepareAudio: audioPlayer.preparePictureInPicture)
+    }
 
     /// The default touch mode for new sessions (Settings).
     var defaultTouchMode: TouchMode { preferredTouchMode }
@@ -348,21 +386,23 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// The app left the screen. The host pauses the picture at once. iOS has no foreground
-    /// service: the app gets about 30 s of background time to keep the connection, then it is
-    /// suspended. Within 3 minutes the engine redials on return; after that the session ends.
+    /// Even an active PiP stream is view-only when the app is in the background.
     func didEnterBackground() {
-        let live = inSession
-        // Release everything before the background notice, in input order.
-        if live { bridge.releaseAll() }
+        if inSession { bridge.releaseAll() }
         onReleasedAll()
         volumeCommands.flushAll()
+        if pictureInPicturePhase == .starting { pictureInPicture.cancel() }
+        if pictureInPictureBackgroundPolicy.background(at: Date(), phase: pictureInPicturePhase) {
+            pauseForBackground()
+        }
+    }
+
+    private func pauseForBackground() {
         io.async { self.bridge.onBackground() }
-        guard live else { return }
+        guard inSession else { return }
         if monitorSwitch.keepsLivePreview {
             recoverPreviewAfterFocusFailure("Window selection interrupted. Select the window again after returning.")
         }
-        backgroundSince = Date()
         if monitorSwitch.awaitsFreshPicture {
             monitorSwitchTimeout?.cancel()
             monitorSwitchTimeout = nil
@@ -380,10 +420,9 @@ final class AppModel: ObservableObject {
         endBackgroundTask()
         // .active also follows a mere .inactive (Control Center, Notification Center), where
         // the host never paused the picture: only a real trip to the background needs recovery.
-        let wasBackground = backgroundSince != nil
-        // Wall-clock time on purpose: the monotonic clocks stop while the iPad sleeps.
-        let away = backgroundSince.map { Date().timeIntervalSince($0) } ?? 0
-        backgroundSince = nil
+        let pausedDuration = pictureInPictureBackgroundPolicy.foreground(at: Date())
+        let wasBackground = pausedDuration != nil
+        let away = pausedDuration ?? 0
         // The engine's timer may not have run while iOS had the app suspended. A session that
         // already ended keeps its own message.
         if inSession && sessionIsAlive && away > Self.backgroundLimit {
@@ -593,6 +632,7 @@ final class AppModel: ObservableObject {
     }
 
     private func connect(_ device: DeviceItem, initialDisplay: MonitorInfo?, window: RunningWindowItem? = nil) {
+        pictureInPicture.cancel()
         let targetLayer: AppLayer = initialDisplay == nil ? .hub : layer
         let watchMode: WindowWatchMode = targetLayer == .hub ? .full : (window == nil ? .off : .list)
         let request = targetLayer == .fullscreen ? quality.hostRequest : QualityPrefs.hubPreview
@@ -677,6 +717,7 @@ final class AppModel: ObservableObject {
 
     /// Ends the session and goes back to the devices list.
     func disconnect() {
+        pictureInPicture.cancel()
         sessionGeneration += 1
         sessionDrafts.removeAll()
         localAudioVolume = LocalAudioVolume()
@@ -732,6 +773,7 @@ final class AppModel: ObservableObject {
 
     /// Fullscreen -> hub; restore the desktop and resume window list and thumbnails.
     func returnToHub() {
+        pictureInPicture.cancel()
         guard layer == .fullscreen else { return }
         if canCancelDisplaySwitch {
             disconnect()
@@ -1034,7 +1076,7 @@ final class AppModel: ObservableObject {
     }
 
     private func syncAudioPlayback() {
-        let shouldPlay = phase == .connected && backgroundSince == nil && audioEnabled && audio.isAudible
+        let shouldPlay = phase == .connected && pictureInPictureBackgroundPolicy.pausedAt == nil && audioEnabled && audio.isAudible
         guard shouldPlay != playingAudio else { return }
         playingAudio = shouldPlay
         if shouldPlay { audioPlayer.start() } else { audioPlayer.stop() }
@@ -1230,7 +1272,7 @@ final class AppModel: ObservableObject {
     // computer in the order they were made: a modifier release cannot land after the next click.
 
     /// Keyboard and pointer actions can only target a decoded frame for a live display.
-    var canSendSessionInput: Bool { layer == .fullscreen && phase == .connected && !previewNeedsFreshCapture && !monitorSwitch.isPending && hasFirstFrame && hintCode == 0 && !(hasReportedMonitors && monitors.isEmpty) }
+    var canSendSessionInput: Bool { backgroundSince == nil && layer == .fullscreen && phase == .connected && !previewNeedsFreshCapture && !monitorSwitch.isPending && hasFirstFrame && hintCode == 0 && !(hasReportedMonitors && monitors.isEmpty) }
 
     func tapKey(_ scan: Int) {
         guard canSendSessionInput else { return }
@@ -1289,6 +1331,7 @@ final class AppModel: ObservableObject {
     /// Until the new monitor's first frame shows, the old picture is not what input lands on:
     /// clear it and wait (the connecting overlay covers the screen meanwhile).
     private func awaitNewPicture() {
+        pictureInPicture.cancel()
         if phase == .connected && hasFirstFrame { bridge.releaseAll() }
         onReleasedAll()
         onPictureChange()
@@ -1337,6 +1380,7 @@ final class AppModel: ObservableObject {
         default: return
         }
         let previous = phase
+        if p != .connected { pictureInPicture.cancel() }
         let redialing = p == .connecting && (previous == .connected || previous == .paused || hasNoDisplay)
         if redialing && monitorSwitch.isPending {
             if monitorSwitch.step == .waitingForFocus {
@@ -1578,6 +1622,7 @@ final class AppModel: ObservableObject {
 
     func onHint(code: Int, message: String) {
         guard sessionIsAlive else { return }
+        if code != 0 { pictureInPicture.cancel() }
         let lostDisplay = hintCode != code && (code == Self.noDisplayHintCode || hintCode == Self.noDisplayHintCode)
         let recoveredFromHint = hintCode != 0 && code == 0
         if hintCode == 0 && code != 0 && canSendSessionInput && !lostDisplay {

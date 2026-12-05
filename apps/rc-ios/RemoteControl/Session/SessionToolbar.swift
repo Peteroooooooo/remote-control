@@ -14,6 +14,7 @@ struct SessionToolbar: View {
     let onKeyboard: () -> Void
 
     @State private var showingOptions = false
+    @State private var lockMouseAfterDismiss = false
     @State private var rotateAfterDismiss = false
     @State private var createDisplayAfterDismiss = false
     @Namespace private var glassNamespace
@@ -197,10 +198,23 @@ struct SessionToolbar: View {
             if model.phase == .connected || model.hasNoDisplay {
                 SessionMonitorSection(model: model, onSelect: hideOptions, onCreate: createDisplay)
             }
+            SessionPictureInPictureSection(model: model, onAction: hideOptions)
             Section("画质") {
                 qualityPicker("分辨率", options: QualityPrefs.resOptions, value: resBinding)
                 qualityPicker("帧率", options: QualityPrefs.fpsOptions, value: fpsBinding)
                 qualityPicker("码率上限", options: QualityPrefs.mbpsOptions, value: mbpsBinding)
+            }
+            if UIDevice.current.userInterfaceIdiom == .pad, isStreaming {
+                Section {
+                    Button {
+                        lockMouseAfterDismiss = true
+                        hideOptions()
+                    } label: {
+                        Label(model.tr("锁定外接鼠标", "Lock External Mouse"), systemImage: "computermouse")
+                    }
+                } footer: {
+                    Text(model.tr("发送相对位移，不受屏幕边缘限制。按 Esc 或轻点解锁按钮退出。", "Send relative movement without screen edges. Press Esc or tap Unlock Mouse to exit."))
+                }
             }
             if model.phase == .connected {
                 SessionAudioSection(model: model)
@@ -357,11 +371,17 @@ struct SessionToolbar: View {
     private func optionsDismissed() {
         let rotate = rotateAfterDismiss
         let create = createDisplayAfterDismiss
+        let lockMouse = lockMouseAfterDismiss
         rotateAfterDismiss = false
         createDisplayAfterDismiss = false
+        lockMouseAfterDismiss = false
         guard model.layer == .fullscreen else { return }
         model.setSessionSheetPresented(false)
         if create && !model.createVirtualDisplayOpen { model.openCreateVirtualDisplay() }
+        if lockMouse {
+            onTouch()
+            DispatchQueue.main.async { screen.startMouseLock() }
+        }
         guard rotate else { return }
         onTouch()
         let scene = UIApplication.shared.connectedScenes.first { $0.activationState == .foregroundActive } as? UIWindowScene

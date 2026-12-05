@@ -14,6 +14,8 @@ final class VideoPipeline {
     var onFirstFrame: () -> Void = {}
     /// Main queue: the picture size in pixels changed.
     var onSizeChange: (CGSize) -> Void = { _ in }
+    /// Main queue: the renderer instance changed after a terminal decode failure.
+    var onRendererReplaced: (AVSampleBufferDisplayLayer) -> Void = { _ in }
     /// Main queue: the stream keeps failing to decode (message for the user).
     var onDecodeError: (String) -> Void = { _ in }
 
@@ -484,6 +486,7 @@ final class VideoPipeline {
         newLayer.cornerRadius = oldLayer.cornerRadius
         displayLayer = newLayer
         observeDisplayLayer()
+        onRendererReplaced(newLayer)
         if let host = currentHost {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
