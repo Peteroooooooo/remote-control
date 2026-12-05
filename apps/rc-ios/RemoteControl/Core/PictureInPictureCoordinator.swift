@@ -14,7 +14,6 @@ final class PictureInPictureCoordinator: NSObject {
     }
     private var controller: AVPictureInPictureController?
     private var possibleObservation: NSKeyValueObservation?
-    private var suspendedObservation: NSKeyValueObservation?
     private var timeout: DispatchWorkItem?
     private var startIssued = false
     private weak var boundLayer: AVSampleBufferDisplayLayer?
@@ -91,7 +90,6 @@ final class PictureInPictureCoordinator: NSObject {
         timeout?.cancel()
         timeout = nil
         possibleObservation = nil
-        suspendedObservation = nil
         startIssued = false
         boundLayer = nil
         controller = nil
@@ -106,12 +104,6 @@ extension PictureInPictureCoordinator: AVPictureInPictureControllerDelegate {
         timeout = nil
         possibleObservation = nil
         phase = .active
-        suspendedObservation = pip.observe(\.isPictureInPictureSuspended, options: [.initial, .new]) { [weak self, weak pip] _, _ in
-            guard let self, let pip else { return }
-            DispatchQueue.main.async {
-                if self.controller === pip, pip.isPictureInPictureSuspended { self.cancel() }
-            }
-        }
     }
 
     func pictureInPictureControllerWillStopPictureInPicture(_ pip: AVPictureInPictureController) {
@@ -158,6 +150,6 @@ extension PictureInPictureCoordinator: AVPictureInPictureSampleBufferPlaybackDel
     }
 
     func pictureInPictureControllerShouldProhibitBackgroundAudioPlayback(_ pip: AVPictureInPictureController) -> Bool {
-        true
+        false
     }
 }
