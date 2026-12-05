@@ -62,6 +62,7 @@ final class PictureInPictureCoordinator: NSObject {
     }
 
     func stop() {
+        guard let pip = controller, phase != .idle else { return }
         if phase == .starting {
             cancel()
         } else {
