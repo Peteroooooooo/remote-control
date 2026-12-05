@@ -645,27 +645,17 @@ html[data-theme="glass-light"] .dock .t.all .ap { background: linear-gradient(16
 .mseg .thumb { top: 2px; height: calc(100% - 4px); border-radius: 8px; background: rgba(255,255,255,.22); }
 .mlab { font-size: 11.5px; opacity: .6; margin: 2px 2px 5px; }
 .menu .addv { height: 24px; padding: 0 9px; font-size: 11.5px; border-radius: 99px; background: rgba(255,255,255,.14); color: #fff; display: inline-flex; align-items: center; gap: 3px; cursor: pointer; font-weight: 600; }
-.pv-card { margin-bottom: 10px; border-radius: 12px; background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.12); overflow: hidden; }
-.pv-card.on { background: rgba(52,199,89,.16); border-color: rgba(52,199,89,.45); }
-.pv-card.locked { opacity: .82; }
-.pv-top { display: flex; align-items: center; gap: 8px; padding: 9px 10px; }
-.pv-meta { flex: 1; min-width: 0; }
-.pv-t { font-size: 13px; font-weight: 650; color: #fff; line-height: 1.3; }
-.pv-card.on .pv-t { color: #4ade80; }
-.pv-sub { font-size: 11px; color: rgba(255,255,255,.62); margin-top: 2px; line-height: 1.35; }
-.pv-btn { height: 26px; padding: 0 11px; border-radius: 99px; font-size: 11.5px; font-weight: 650; color: #fff; background: #0a84ff; cursor: pointer; flex: none; display: inline-flex; align-items: center; }
-.pv-card.on .pv-btn { background: rgba(255,69,58,.24); color: #ff6961; box-shadow: inset 0 0 0 1px rgba(255,69,58,.45); }
-.pv-btn.dis { opacity: .4; cursor: default; pointer-events: none; }
-.pv-auto { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 10px; border-top: 1px solid rgba(255,255,255,.1); cursor: pointer; font-size: 12px; color: rgba(255,255,255,.84); }
-.pv-auto .sw { width: 38px; height: 22px; flex: none; }
-.pv-auto .sw::after { width: 18px; height: 18px; }
-.pv-auto .sw.on::after { left: 18px; }
-.hud-priv { display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 99px; background: rgba(52,199,89,.24); color: #4ade80; font-weight: 600; }
-.hud-priv.solo { margin-left: 0; }
 
 /* 声音区（同真机 Models.kt / DesignSystem.kt） */
 .menu .sec-aud .asum { flex: 1; min-width: 0; margin-left: 8px; text-align: right; font-size: 11.5px; font-weight: 400; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .menu .aud { margin-bottom: 7px; }
+.p2-menu .aud.p2-aud-row { margin-bottom: 2px; padding: 2px 0; }
+.p2-menu .aud.p2-aud-row .vol { display: flex; align-items: center; gap: 6px; width: 100%; }
+.p2-menu .aud.p2-aud-row .vol .spk { width: 24px; height: 24px; flex: none; }
+.p2-menu .aud.p2-aud-row .vol .spk svg { width: 15px; height: 15px; }
+.p2-menu .aud.p2-aud-row .vol .aud-lbl { width: 62px; flex: none; font-size: 11.5px; line-height: 14px; color: rgba(235, 235, 245, .72); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.p2-menu .aud.p2-aud-row .vol input { flex: 1; min-width: 0; height: 26px; }
+.p2-menu .aud.p2-aud-row .vol .pct { width: 34px; flex: none; font-size: 11.5px; line-height: 14px; text-align: right; font-variant-numeric: tabular-nums; }
 .menu .vol { display: flex; align-items: center; gap: 8px; width: 100%; }
 .menu .vol .spk { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; color: #fff; cursor: pointer; flex: none; }
 .menu .vol .spk.off { color: rgba(235, 235, 245, .52); }
@@ -735,6 +725,177 @@ html[data-theme="glass-light"] .dock .t.all .ap { background: linear-gradient(16
 .vblank { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; color: #fff; text-shadow: 0 2px 10px rgba(0,0,0,.5); }
 .vblank b { font-size: 42px; font-weight: 650; }
 .vblank span { font-size: 22px; opacity: .8; }
+
+/* ================= V2 全屏升级样式（流体胶囊 + 底部吸附键盘 + 自适应控制中心 + PiP） ================= */
+.cap {
+  top: 0 !important; left: 0 !important; transform: translate3d(0,0,0);
+  transition: opacity .22s ease, border-radius .18s ease;
+  touch-action: none; will-change: transform, opacity;
+}
+.cap.snapping {
+  transition: opacity .22s ease, transform .24s cubic-bezier(.22,1,.36,1), border-radius .18s ease;
+}
+.cap.dragging {
+  transition: opacity .12s ease !important;
+  box-shadow: 0 18px 44px rgba(0,0,0,.58), 0 0 0 1.25px rgba(10,132,255,.58), inset 0 .5px 0 rgba(255,255,255,.35) !important;
+}
+.cap.v2-vert { flex-direction: column; height: auto !important; width: 42px; padding: 5px 0; }
+.cap.v2-vert.idle { width: 36px; height: auto !important; }
+.cap.v2-vert .b.wide { width: 32px; height: 32px; padding: 0; justify-content: center; }
+.cap.v2-vert .b.wide .cap-t { display: none; }
+.cap.v2-vert .dv { width: 16px; height: 1px; margin: 3px 0; }
+.cap.v2-vert .cap-grip { width: 28px; height: 16px; }
+.cap.v2-vert .zc { margin: 3px 0; padding: 0 5px; font-size: 10.5px; }
+.cap.v2-orb { width: 42px !important; height: 42px !important; padding: 0 !important; justify-content: center; border-radius: 50% !important; }
+.cap.v2-orb > *:not(.cap-orb) { display: none !important; }
+.cap-orb { display: none; width: 100%; height: 100%; place-items: center; cursor: grab; }
+.cap.v2-orb .cap-orb { display: grid; }
+.cap.v2-peek { padding: 0 !important; opacity: .66 !important; background: rgba(255,255,255,.3) !important; border-color: rgba(255,255,255,.45) !important; cursor: pointer; }
+.cap.v2-peek > * { display: none !important; }
+.cap.v2-peek.peek-l { width: 7px !important; height: 54px !important; border-radius: 0 7px 7px 0 !important; }
+.cap.v2-peek.peek-r { width: 7px !important; height: 54px !important; border-radius: 7px 0 0 7px !important; }
+.cap.v2-peek.peek-t { width: 54px !important; height: 7px !important; border-radius: 0 0 7px 7px !important; }
+.cap.v2-peek.peek-b { width: 54px !important; height: 7px !important; border-radius: 7px 7px 0 0 !important; }
+.cap.v2-peek:hover { opacity: .96 !important; background: rgba(10,132,255,.85) !important; }
+.cap-grip { width: 16px; height: 30px; display: grid; place-items: center; color: rgba(255,255,255,.48); cursor: grab; flex: none; }
+.cap-grip:active { cursor: grabbing; color: #fff; }
+
+.v2-snap { position: absolute; z-index: 28; pointer-events: none; opacity: 0; transition: opacity .15s; }
+.v2-snap.show { opacity: 1; }
+.v2-snap.l { left: 0; top: 18%; bottom: 18%; width: 6px; border-radius: 0 6px 6px 0; background: linear-gradient(90deg, rgba(10,132,255,.78), transparent); }
+.v2-snap.r { right: 0; top: 18%; bottom: 18%; width: 6px; border-radius: 6px 0 0 6px; background: linear-gradient(270deg, rgba(10,132,255,.78), transparent); }
+.v2-snap.t { top: 0; left: 18%; right: 18%; height: 6px; border-radius: 0 0 6px 6px; background: linear-gradient(180deg, rgba(10,132,255,.78), transparent); }
+.v2-snap.b { bottom: 0; left: 18%; right: 18%; height: 6px; border-radius: 6px 6px 0 0; background: linear-gradient(0deg, rgba(10,132,255,.78), transparent); }
+
+.hud-priv { margin-left: 6px; padding: 1px 6px; border-radius: 99px; background: rgba(48,209,88,.24); color: #5ee27f; font-size: 10px; }
+
+/* 底部吸附式键盘与快捷栏（取代顶部 .kbar） */
+.kbar-v2 {
+  position: absolute; z-index: 34; left: 0; right: 0; bottom: 0;
+  display: flex; flex-direction: column;
+  animation: v2-up .22s var(--ease-out);
+}
+@keyframes v2-up { from { transform: translateY(100%); opacity: .6; } to { transform: translateY(0); opacity: 1; } }
+.kbar-v2 .draft-wrap {
+  margin: 0 8px 6px; padding: 6px; border-radius: 16px;
+  display: flex; align-items: center; gap: 6px;
+}
+.kbar-v2 .draft-wrap .draft {
+  flex: 1; height: 34px; border-radius: 10px; border: 0; outline: none;
+  padding: 0 11px; font: 13px var(--font); color: #fff; background: rgba(255,255,255,.10); min-width: 0;
+}
+.kbar-v2 .draft-wrap .draft:focus { box-shadow: inset 0 0 0 1.5px rgba(255,255,255,.5); }
+.kbar-v2 .draft-wrap .draft::placeholder { color: rgba(255,255,255,.44); }
+
+.kbar-v2 .acc-bar {
+  height: 42px; padding: 4px 6px;
+  background: rgba(20, 22, 28, .94); border-top: .5px solid rgba(255,255,255,.15);
+  backdrop-filter: blur(24px); display: flex; align-items: center; gap: 5px;
+}
+.kbar-v2 .acc-fix { display: flex; align-items: center; gap: 4px; flex: none; }
+.kbar-v2 .acc-sc { flex: 1; display: flex; align-items: center; gap: 4px; overflow-x: auto; scrollbar-width: none; }
+.kbar-v2 .acc-sc::-webkit-scrollbar { display: none; }
+.kbar-v2 .ak {
+  height: 31px; min-width: 34px; padding: 0 9px; border-radius: 8px;
+  border: .5px solid rgba(255,255,255,.12); background: rgba(255,255,255,.10);
+  color: #f5f5f7; font-size: 11.5px; font-weight: 600;
+  display: inline-flex; align-items: center; justify-content: center; cursor: pointer; flex: none; white-space: nowrap;
+}
+.kbar-v2 .ak:active { background: rgba(255,255,255,.26); transform: scale(.94); }
+.kbar-v2 .ak.on { background: rgba(10,132,255,.42); border-color: rgba(10,132,255,.85); color: #fff; }
+.kbar-v2 .ak.lock { background: #f5f5f7; border-color: transparent; color: #141519; }
+.kbar-v2 .ak.mode-direct { background: rgba(48,209,88,.18); border-color: rgba(48,209,88,.44); color: #67e887; }
+.kbar-v2 .ak.mode-draft { background: rgba(255,159,10,.20); border-color: rgba(255,159,10,.48); color: #ffbe4f; }
+.kbar-v2 .ak.scrub { border-style: dashed; border-color: rgba(255,255,255,.32); cursor: ew-resize; }
+.kbar-v2 .ak.scrub.act { background: rgba(10,132,255,.36); border-color: #0a84ff; }
+
+.kbar-v2 .v2-ime {
+  background: #15161b; padding: 7px 5px 14px; display: flex; flex-direction: column; gap: 6px;
+}
+.landscape .kbar-v2 .v2-ime { padding: 4px 18px 8px; gap: 4px; }
+.kbar-v2 .ime-r { display: flex; justify-content: center; gap: 4px; }
+.kbar-v2 .ik {
+  flex: 1; height: 37px; border-radius: 7px; border: 0;
+  background: #2c2e36; color: #fff; font-size: 14.5px; font-weight: 450;
+  box-shadow: 0 1px 0 rgba(0,0,0,.42); cursor: pointer; display: grid; place-items: center;
+}
+.landscape .kbar-v2 .ik { height: 27px; font-size: 12.5px; }
+.kbar-v2 .ik:active { background: #484b58; }
+.kbar-v2 .ik.fn { flex: 1.35; background: #202229; font-size: 12px; color: #d1d1d6; }
+.kbar-v2 .ik.sp { flex: 4.4; font-size: 11.5px; color: rgba(255,255,255,.65); }
+.kbar-v2 .ik.ent { flex: 1.8; background: #0a84ff; font-size: 12px; font-weight: 600; }
+
+.kbar-v2 .v2-ext { background: #14151a; padding: 8px 10px 14px; display: flex; flex-direction: column; gap: 8px; }
+.kbar-v2 .ext-tabs { display: flex; gap: 3px; padding: 3px; border-radius: 10px; background: rgba(255,255,255,.07); }
+.kbar-v2 .ext-tab { flex: 1; height: 27px; border: 0; border-radius: 7px; background: transparent; color: rgba(255,255,255,.62); font-size: 11.5px; font-weight: 600; cursor: pointer; }
+.kbar-v2 .ext-tab.on { background: rgba(255,255,255,.18); color: #fff; }
+.kbar-v2 .ext-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.kbar-v2 .ek {
+  height: 40px; border-radius: 10px; border: .5px solid rgba(255,255,255,.10);
+  background: rgba(255,255,255,.09); color: #fff; font-size: 12.5px; font-weight: 600;
+  cursor: pointer; display: grid; place-items: center;
+}
+.kbar-v2 .ek:active { background: rgba(10,132,255,.45); }
+.kbar-v2 .ek.acc { background: rgba(10,132,255,.22); border-color: rgba(10,132,255,.45); color: #7cc0ff; }
+.kbar-v2 .ek.dng { background: rgba(255,69,58,.18); border-color: rgba(255,69,58,.38); color: #ff857d; }
+.kbar-v2 .pk { display: flex; flex-direction: column; gap: 4px; }
+.kbar-v2 .pk .r { display: flex; gap: 4px; }
+.kbar-v2 .pk .kc { height: 28px; min-width: 0; padding: 0 4px; font-size: 11px; }
+
+/* 自适应控制中心（竖屏 BottomSheet / 横屏与平板右侧抽屉） */
+.menu-mask-v2 { position: absolute; inset: 0; z-index: 34; background: rgba(0,0,0,.42); backdrop-filter: blur(3px); animation: fade .18s; }
+.menu-v2 {
+  position: absolute; z-index: 36; overflow-y: auto; scrollbar-width: none; padding: 12px 14px 18px;
+  color: #f5f5f7;
+}
+.menu-v2::-webkit-scrollbar { display: none; }
+.portrait .menu-v2 {
+  left: 0; right: 0; bottom: 0; top: auto; width: auto; margin-left: 0;
+  max-height: 76%; border-radius: 26px 26px 0 0; animation: v2-up .26s var(--spring-soft);
+}
+.landscape .menu-v2, .fold .menu-v2, .tablet .menu-v2 {
+  top: 10px; right: 10px; bottom: 10px; left: auto; width: 326px; margin-left: 0;
+  max-height: calc(100% - 20px); border-radius: 22px; animation: v2-side .26s var(--spring-soft);
+}
+@keyframes v2-side { from { transform: translateX(108%); opacity: .6; } to { transform: translateX(0); opacity: 1; } }
+.menu-v2 .grab { width: 36px; height: 4px; border-radius: 99px; background: rgba(255,255,255,.26); margin: 0 auto 10px; }
+.landscape .menu-v2 .grab, .fold .menu-v2 .grab, .tablet .menu-v2 .grab { display: none; }
+.menu-v2 .tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 7px; margin: 6px 0 10px; }
+.menu-v2 .tile {
+  padding: 9px 4px; border-radius: 13px; border: .5px solid rgba(255,255,255,.10);
+  background: rgba(255,255,255,.07); color: #fff;
+  display: flex; flex-direction: column; align-items: center; gap: 5px;
+  font-size: 10.5px; font-weight: 600; cursor: pointer; transition: background .14s, transform .1s;
+}
+.menu-v2 .tile:active { transform: scale(.94); }
+.menu-v2 .tile.on { background: rgba(10,132,255,.28); border-color: rgba(10,132,255,.65); }
+.menu-v2 .tile.g.on { background: rgba(48,209,88,.24); border-color: rgba(48,209,88,.6); }
+.menu-v2 .tile.dng { background: rgba(255,69,58,.16); border-color: rgba(255,69,58,.34); color: #ff7b73; }
+.menu-v2 .tile svg { width: 17px; height: 17px; }
+.menu-v2 .mtabs { display: flex; gap: 3px; padding: 3px; border-radius: 11px; background: rgba(255,255,255,.07); margin-bottom: 8px; }
+.menu-v2 .mtab { flex: 1; height: 28px; border-radius: 8px; display: grid; place-items: center; font-size: 11.5px; font-weight: 600; color: rgba(255,255,255,.62); cursor: pointer; }
+.menu-v2 .mtab.on { background: rgba(255,255,255,.18); color: #fff; }
+
+/* 滚轮中心可拖手柄 */
+.wheel .wdrag { position: absolute; inset: 31px; border-radius: 50%; cursor: grab; z-index: 2; }
+.wheel .wdrag:active { cursor: grabbing; }
+
+/* 画中画小窗演示 */
+.pip-bg {
+  position: absolute; inset: 0; z-index: 58;
+  background: radial-gradient(circle at 25% 20%, #243b55, #141e30 60%, #0b0e17 100%);
+  padding: 58px 18px 20px; display: flex; flex-direction: column; gap: 14px; color: #fff;
+  animation: fade .2s;
+}
+.pip-win {
+  position: absolute; right: 14px; bottom: 88px; width: 210px; height: 126px;
+  border-radius: 16px; overflow: hidden; background: #101522;
+  border: 1.25px solid rgba(255,255,255,.28); box-shadow: 0 18px 44px rgba(0,0,0,.65);
+  display: flex; flex-direction: column; cursor: grab; touch-action: none;
+}
+.pip-bar { height: 30px; background: rgba(14,16,22,.92); display: flex; align-items: center; justify-content: space-around; }
+.pip-bar button { border: 0; background: transparent; color: #fff; font-size: 11px; font-weight: 600; padding: 4px 8px; border-radius: 6px; cursor: pointer; }
+.pip-bar button:hover { background: rgba(255,255,255,.14); }
 
 /* ================= 设置页（功能 100% 保持原版不动，纯视觉统一） ================= */
 .settings { position: absolute; inset: 0; z-index: 55; background: var(--bg); display: flex; flex-direction: column; animation: push-in .46s var(--spring-soft); }
@@ -1194,6 +1355,796 @@ html[data-theme="glass-dark"] .scan-hero {
 .pick-card b { font-size: 11.5px; font-weight: 620; line-height: 1.25; }
 .pick-card span { font-size: 10px; color: var(--label2); line-height: 1.2; }
 .pick-note { font-size: 11.5px; color: var(--label3); text-align: center; line-height: 1.45; }
+
+
+/* ================= P2 FULL-EDITION APPLE LIQUID GLASS OVERRIDES ================= */
+.v2-snap { display: none !important; }
+.cap.v2-peek:hover { background: rgba(255,255,255,.55) !important; }
+
+/* Full-round Apple Liquid Glass .mseg segmented controls */
+.mseg, .seg {
+  display: flex; align-items: center; padding: 3px;
+  border-radius: 999px !important;
+  background: rgba(255,255,255,.075) !important;
+  border: 1px solid rgba(255,255,255,.09);
+  position: relative; width: 100%; margin-bottom: 10px;
+  box-shadow: inset 0 1px 2px rgba(0,0,0,.28);
+}
+.mseg span, .seg span {
+  flex: 1; position: relative; z-index: 1; height: 28px;
+  display: grid; place-items: center;
+  font-size: 11.5px; font-weight: 500; color: rgba(255,255,255,.68);
+  border-radius: 999px !important; cursor: pointer; white-space: nowrap;
+  transition: color .2s ease; padding: 0 4px;
+}
+.mseg span.on, .seg span.on { color: #fff; font-weight: 600; opacity: 1; }
+.mseg span:not(:last-child)::after, .seg span:not(:last-child)::after {
+  content: ''; position: absolute; right: 0; top: 24%; bottom: 24%;
+  width: 1px; background: rgba(255,255,255,.12); pointer-events: none;
+  transition: opacity .15s;
+}
+.mseg span.on::after, .mseg span:has(+ .on)::after,
+.seg span.on::after, .seg span:has(+ .on)::after { opacity: 0; }
+.mseg .thumb, .seg .thumb {
+  position: absolute; top: 3px; height: calc(100% - 6px);
+  border-radius: 999px !important;
+  background: linear-gradient(180deg, rgba(255,255,255,.26), rgba(255,255,255,.14)) !important;
+  border: 1px solid rgba(255,255,255,.22);
+  box-shadow: 0 2px 8px rgba(0,0,0,.28), inset 0 1px 0 rgba(255,255,255,.32);
+  pointer-events: none;
+}
+
+/* Light-theme safety for .seg outside dark menu/modal */
+[data-theme="glass-light"] .layer:not([data-k="L-full"]) .seg {
+  background: rgba(0,0,0,.06) !important; border-color: rgba(0,0,0,.08);
+  box-shadow: inset 0 1px 2px rgba(0,0,0,.08);
+}
+[data-theme="glass-light"] .layer:not([data-k="L-full"]) .seg span { color: rgba(0,0,0,.62); }
+[data-theme="glass-light"] .layer:not([data-k="L-full"]) .seg span.on { color: #111; }
+[data-theme="glass-light"] .layer:not([data-k="L-full"]) .seg .thumb {
+  background: rgba(255,255,255,.88) !important; border-color: rgba(0,0,0,.06);
+  box-shadow: 0 2px 6px rgba(0,0,0,.12);
+}
+
+/* Apple Control Center 1+4 Unified Popover Menu */
+.menu.p2-menu {
+  width: min(334px, calc(100% - 20px)) !important;
+  max-height: calc(100% - 88px);
+  overflow-y: auto; padding: 14px 14px 12px !important;
+  border-radius: 26px !important;
+  background: rgba(24,25,29,.84) !important;
+  backdrop-filter: blur(34px) saturate(165%) !important;
+  -webkit-backdrop-filter: blur(34px) saturate(165%) !important;
+  border: 1px solid rgba(255,255,255,.14) !important;
+  box-shadow: 0 20px 54px rgba(0,0,0,.58), inset 0 1px 0 rgba(255,255,255,.16) !important;
+  color: #f5f5f7;
+}
+.p2-mhd {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; padding-bottom: 10px; margin-bottom: 10px;
+  border-bottom: 1px solid rgba(255,255,255,.09);
+}
+.p2-mhd-l { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.p2-mhd-title { font-size: 14px; font-weight: 600; color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.p2-mhd-stat { font-size: 11px; color: rgba(235,235,245,.58); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.p2-back {
+  display: inline-flex; align-items: center; gap: 3px;
+  height: 26px; padding: 0 10px 0 7px; border-radius: 999px;
+  background: rgba(255,255,255,.1); border: 1px solid rgba(255,255,255,.1);
+  color: #fff; font-size: 12px; font-weight: 500; cursor: pointer;
+}
+.p2-back:hover { background: rgba(255,255,255,.17); }
+.p2-subhd {
+  display: flex; align-items: center; justify-content: space-between;
+  font-size: 11.5px; color: rgba(235,235,245,.56); margin: 4px 2px 6px;
+}
+.p2-subhd { gap: 8px; }
+.p2-subhd > span:first-child { white-space: nowrap; flex-shrink: 0; }
+.p2-subhd .p2-link {
+  color: rgba(255,255,255,.74); cursor: pointer; display: inline-flex; align-items: center; gap: 3px;
+  white-space: nowrap; flex-shrink: 0; font-size: 11.5px;
+}
+.p2-subhd .p2-link svg { width: 13px !important; height: 13px !important; flex: none; opacity: .58; }
+.p2-subhd .p2-link:hover { color: #fff; }
+.p2-mon-row { display: flex; align-items: center; gap: 6px; margin-bottom: 10px; }
+.p2-mon-row .mseg { margin-bottom: 0; flex: 1; min-width: 0; }
+.p2-add-ico {
+  width: 34px; height: 34px; flex: none; border-radius: 999px;
+  display: grid; place-items: center; cursor: pointer;
+  background: rgba(255,255,255,.09); border: 1px solid rgba(255,255,255,.12);
+  color: #fff; transition: background .15s;
+}
+.p2-add-ico:hover { background: rgba(255,255,255,.18); }
+
+.p2-sep { height: 1px; background: rgba(255,255,255,.09); margin: 10px 0; }
+.p2-nav {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 10px 4px; cursor: pointer; border-radius: 12px;
+  transition: background .15s;
+}
+.p2-nav:hover { background: rgba(255,255,255,.07); padding-left: 8px; padding-right: 8px; margin: 0 -4px; }
+.p2-nav-l { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.p2-nav-ic {
+  width: 28px; height: 28px; border-radius: 999px; flex: none;
+  display: grid; place-items: center;
+  background: rgba(255,255,255,.09); color: rgba(255,255,255,.9);
+}
+.p2-nav-ic svg { width: 15px; height: 15px; }
+.p2-nav-l > div { min-width: 0; }
+.p2-nav-t { font-size: 13px; font-weight: 500; color: #fff; line-height: 1.25; }
+.p2-nav-s { font-size: 11px; color: rgba(235,235,245,.5); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.p2-nav-r { display: flex; align-items: center; gap: 4px; font-size: 11.5px; color: rgba(235,235,245,.58); white-space: nowrap; }
+.p2-nav-r svg { width: 14px; height: 14px; opacity: .55; }
+
+.p2-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 9px 2px;
+}
+.p2-row-l { min-width: 0; }
+.p2-row-t { font-size: 13px; color: #fff; font-weight: 500; }
+.p2-row-s { font-size: 11px; color: rgba(235,235,245,.5); margin-top: 2px; }
+.p2-row.locked { opacity: .72; }
+.p2-lock-badge {
+  display: inline-flex; align-items: center; gap: 3px;
+  font-size: 10.5px; padding: 2px 7px; border-radius: 999px;
+  background: rgba(255,255,255,.1); color: rgba(255,255,255,.78); margin-left: 6px;
+}
+.p2-pill-btn {
+  height: 28px; padding: 0 11px; border-radius: 999px;
+  background: rgba(255,255,255,.12); border: 1px solid rgba(255,255,255,.14);
+  color: #fff; font-size: 11.5px; font-weight: 500; cursor: pointer;
+  display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
+}
+.p2-pill-btn:hover { background: rgba(255,255,255,.2); }
+.p2-pill-btn.pri { background: #fff; color: #111; border-color: #fff; font-weight: 600; }
+.p2-pill-btn.dng { color: #ff6961; background: rgba(255,69,58,.12); border-color: rgba(255,69,58,.24); }
+.p2-action-row {
+  width: 100%; display: flex; align-items: center; justify-content: space-between;
+  padding: 10px 12px; border-radius: 14px; margin-bottom: 6px;
+  background: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.08);
+  color: #fff; font-size: 12.5px; font-weight: 500; cursor: pointer;
+}
+.p2-action-row:hover { background: rgba(255,255,255,.12); }
+.p2-action-row.dng { color: #ff6961; border-color: rgba(255,69,58,.2); background: rgba(255,69,58,.08); }
+.p2-action-row.dng:hover { background: rgba(255,69,58,.16); }
+
+/* Switch polish */
+.p2-sw {
+  width: 42px; height: 24px; border-radius: 999px; flex: none;
+  background: rgba(255,255,255,.18); position: relative; cursor: pointer;
+  transition: background .2s ease;
+}
+.p2-sw::after {
+  content: ''; position: absolute; top: 2px; left: 2px;
+  width: 20px; height: 20px; border-radius: 50%; background: #fff;
+  box-shadow: 0 1px 4px rgba(0,0,0,.35); transition: transform .22s cubic-bezier(.34,1.4,.64,1);
+}
+.p2-sw.on { background: #30d158; }
+.p2-sw.on::after { transform: translateX(18px); }
+.p2-sw.disabled { pointer-events: none; opacity: .75; }
+
+/* Create Virtual Display Modal P2 (Apple Liquid Glass) */
+.vdc.p2-vdc {
+  width: min(350px, calc(100% - 28px)) !important;
+  border-radius: 28px !important;
+  background: rgba(24,25,29,.9) !important;
+  backdrop-filter: blur(36px) saturate(165%) !important;
+  -webkit-backdrop-filter: blur(36px) saturate(165%) !important;
+  border: 1px solid rgba(255,255,255,.14) !important;
+  box-shadow: 0 24px 60px rgba(0,0,0,.62), inset 0 1px 0 rgba(255,255,255,.15) !important;
+  color: #f5f5f7 !important; padding: 16px !important;
+}
+.p2-vd-wh {
+  display: flex; align-items: center; gap: 8px; margin-bottom: 12px;
+}
+.p2-pill-inp {
+  flex: 1; display: flex; align-items: center; justify-content: space-between;
+  height: 36px; padding: 0 13px; border-radius: 999px;
+  background: rgba(255,255,255,.075); border: 1px solid rgba(255,255,255,.11);
+}
+.p2-pill-inp span { font-size: 11.5px; color: rgba(235,235,245,.55); }
+.p2-pill-inp input {
+  width: 68px; border: none; outline: none; background: transparent;
+  color: #fff; font-size: 13px; font-weight: 600; text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.p2-vd-cta {
+  width: 100%; height: 42px; border-radius: 999px; border: none;
+  background: #f5f5f7; color: #111; font-size: 13.5px; font-weight: 600;
+  cursor: pointer; margin-top: 4px; transition: transform .12s, background .15s;
+}
+.p2-vd-cta:active { transform: scale(.98); }
+.p2-vd-drv {
+  display: flex; align-items: center; justify-content: space-between;
+  padding-top: 12px; margin-top: 12px; border-top: 1px solid rgba(255,255,255,.09);
+}
+.p2-vd-badge {
+  height: 26px; padding: 0 11px; border-radius: 999px;
+  display: inline-flex; align-items: center; font-size: 11.5px;
+  background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.12);
+  color: rgba(235,235,245,.82);
+}
+
+/* Keyboard Bar P2 (Zero Draft Box, 3-Tab Full-Round Switcher) */
+.p2-kb-top {
+  display: flex; align-items: center; gap: 8px;
+  padding: 6px 10px; background: rgba(22,23,27,.92);
+  backdrop-filter: blur(28px); border-top: 1px solid rgba(255,255,255,.12);
+}
+.p2-kb-top .mseg { margin-bottom: 0; flex: 1; }
+.p2-kb-x {
+  width: 32px; height: 32px; border-radius: 999px; flex: none;
+  display: grid; place-items: center; cursor: pointer;
+  background: rgba(255,255,255,.1); color: #fff;
+}
+
+/* Virtual Gamepad Overlay + Layout Editor */
+.p2-gp-layer {
+  position: absolute; inset: 0; z-index: 26; pointer-events: none;
+}
+.p2-gp-layer.editing {
+  pointer-events: auto;
+  background: rgba(0,0,0,.38);
+  background-image: linear-gradient(rgba(255,255,255,.07) 1px, transparent 1px),
+                    linear-gradient(90deg, rgba(255,255,255,.07) 1px, transparent 1px);
+  background-size: 28px 28px;
+}
+.p2-gp-grp {
+  position: absolute; pointer-events: auto; user-select: none; touch-action: none;
+  transform: translate(-50%, -50%) scale(var(--s, 1));
+  transition: box-shadow .15s;
+}
+.p2-gp-layer.editing .p2-gp-grp {
+  cursor: move; outline: 1.5px dashed rgba(255,255,255,.45);
+  outline-offset: 6px; border-radius: 18px;
+}
+.p2-gp-layer.editing .p2-gp-grp.sel {
+  outline: 2px solid #fff; background: rgba(255,255,255,.08);
+}
+.p2-gp-grp.hidden-grp { opacity: .22 !important; }
+.p2-gp-pad {
+  width: 108px; height: 108px; position: relative;
+}
+.p2-gp-pad b {
+  position: absolute; width: 34px; height: 34px; border-radius: 10px;
+  background: rgba(28,30,36,.72); border: 1px solid rgba(255,255,255,.22);
+  color: #fff; display: grid; place-items: center; font-size: 12px;
+  backdrop-filter: blur(12px);
+}
+.p2-gp-pad b:active { background: rgba(255,255,255,.32); }
+.p2-gp-stick {
+  width: 92px; height: 92px; border-radius: 50%;
+  background: rgba(28,30,36,.58); border: 1.5px solid rgba(255,255,255,.24);
+  display: grid; place-items: center; backdrop-filter: blur(12px);
+}
+.p2-gp-stick i {
+  width: 38px; height: 38px; border-radius: 50%;
+  background: rgba(255,255,255,.3); border: 1px solid rgba(255,255,255,.45);
+  box-shadow: 0 3px 10px rgba(0,0,0,.35);
+}
+.p2-gp-abxy { width: 112px; height: 112px; position: relative; }
+.p2-gp-abxy b {
+  position: absolute; width: 34px; height: 34px; border-radius: 50%;
+  background: rgba(28,30,36,.74); border: 1px solid rgba(255,255,255,.26);
+  color: #fff; display: grid; place-items: center; font-size: 13px; font-weight: 700;
+  backdrop-filter: blur(12px);
+}
+.p2-gp-abxy b:active { background: rgba(255,255,255,.35); }
+.p2-gp-bump { display: flex; gap: 8px; }
+.p2-gp-bump b {
+  height: 30px; padding: 0 14px; border-radius: 999px;
+  background: rgba(28,30,36,.72); border: 1px solid rgba(255,255,255,.24);
+  color: #fff; display: grid; place-items: center; font-size: 11px; font-weight: 600;
+  backdrop-filter: blur(12px);
+}
+.p2-gp-edbar {
+  position: absolute; left: 50%; top: 52px; transform: translateX(-50%);
+  z-index: 42; display: flex; align-items: center; gap: 8px; flex-wrap: nowrap;
+  padding: 6px 10px; border-radius: 999px;
+  background: rgba(24,25,29,.92); border: 1px solid rgba(255,255,255,.18);
+  backdrop-filter: blur(28px); box-shadow: 0 12px 32px rgba(0,0,0,.5);
+  color: #fff; font-size: 11.5px; white-space: nowrap;
+}
+.p2-gp-edbar button {
+  height: 26px; padding: 0 10px; border-radius: 999px; border: 1px solid rgba(255,255,255,.16);
+  background: rgba(255,255,255,.1); color: #fff; font-size: 11px; cursor: pointer;
+}
+.p2-gp-edbar button.pri { background: #fff; color: #111; border-color: #fff; font-weight: 600; }
+
+/* Hub Fling Drag-to-Monitor Feedback */
+.p2-fling-ghost {
+  position: fixed; z-index: 9999; pointer-events: none;
+  padding: 8px 14px; border-radius: 999px;
+  background: rgba(28,30,36,.88); border: 1px solid rgba(255,255,255,.26);
+  backdrop-filter: blur(20px); color: #fff; font-size: 12px; font-weight: 600;
+  box-shadow: 0 14px 36px rgba(0,0,0,.45);
+  transform: translate(-50%, -50%) scale(1.04);
+}
+.p2-drop-hot {
+  outline: 2px solid rgba(255,255,255,.92) !important;
+  box-shadow: 0 0 0 6px rgba(255,255,255,.16) !important;
+  transform: scale(1.04); transition: transform .15s, box-shadow .15s;
+}
+
+
+
+/* P2.2 Full-width + 新建虚拟屏 under monitor list */
+.p2-add-vd-btn {
+  width: 100%; height: 36px; margin-top: 6px; border-radius: 999px;
+  display: flex; align-items: center; justify-content: center; gap: 6px;
+  background: rgba(255,255,255,.09); border: 1px dashed rgba(255,255,255,.2);
+  color: #fff; font-size: 12.5px; font-weight: 500; cursor: pointer;
+  transition: background .15s, border-color .15s;
+}
+.p2-add-vd-btn:hover { background: rgba(255,255,255,.16); border-color: rgba(255,255,255,.35); }
+
+/* P2.2 Virtual Gamepad 9-group controls + 1:1 feat/gamepad Editor Panel */
+.p2-gp-edit-pill {
+  position: absolute; left: 50%; top: 90px; transform: translateX(-50%);
+  z-index: 30; height: 28px; padding: 0 12px; border-radius: 999px;
+  background: rgba(24,25,29,.76); border: 1px solid rgba(255,255,255,.18);
+  backdrop-filter: blur(20px); color: rgba(255,255,255,.88);
+  font-size: 11.5px; font-weight: 500; cursor: pointer;
+  display: inline-flex; align-items: center; gap: 5px;
+  box-shadow: 0 6px 20px rgba(0,0,0,.35);
+}
+.p2-gp-edit-pill:hover { background: rgba(255,255,255,.18); color: #fff; }
+.p2-gp-panel {
+  position: absolute; left: 50%; top: 52px; transform: translateX(-50%);
+  z-index: 44; width: min(352px, calc(100% - 20px));
+  padding: 12px 13px 10px; border-radius: 22px;
+  background: rgba(22,23,27,.92); border: 1px solid rgba(255,255,255,.16);
+  backdrop-filter: blur(32px) saturate(160%);
+  box-shadow: 0 18px 48px rgba(0,0,0,.58), inset 0 1px 0 rgba(255,255,255,.14);
+  color: #f5f5f7; display: flex; flex-direction: column; gap: 8px;
+}
+.p2-gp-prow { display: flex; align-items: center; gap: 6px; }
+.p2-gp-pname { flex: 1; font-size: 13px; font-weight: 700; color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.p2-gp-chip {
+  height: 25px; padding: 0 10px; border-radius: 999px;
+  background: rgba(255,255,255,.09); border: 1px solid rgba(255,255,255,.13);
+  color: rgba(255,255,255,.78); font-size: 11px; font-weight: 500; cursor: pointer;
+  display: inline-flex; align-items: center; white-space: nowrap;
+}
+.p2-gp-chip.on { background: rgba(255,255,255,.22); border-color: rgba(255,255,255,.32); color: #fff; font-weight: 600; }
+.p2-gp-chip.pri { background: #fff; color: #111; border-color: #fff; font-weight: 600; }
+.p2-gp-sgrid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.p2-gp-sl { display: flex; align-items: center; gap: 6px; font-size: 10.5px; color: rgba(235,235,245,.78); }
+.p2-gp-sl span { white-space: nowrap; min-width: 54px; font-variant-numeric: tabular-nums; }
+.p2-gp-sl input { flex: 1; min-width: 0; accent-color: #fff; height: 18px; cursor: pointer; }
+.p2-gp-hint { font-size: 10px; color: rgba(235,235,245,.52); text-align: center; }
+.p2-gp-thumbbtn {
+  width: 40px; height: 40px; border-radius: 50%;
+  background: rgba(28,30,36,.74); border: 1px solid rgba(255,255,255,.26);
+  color: #fff; display: grid; place-items: center; font-size: 11.5px; font-weight: 700;
+  backdrop-filter: blur(12px);
+}
+.p2-gp-menu { display: flex; gap: 10px; }
+.p2-gp-menu b {
+  height: 24px; padding: 0 11px; border-radius: 999px;
+  background: rgba(28,30,36,.72); border: 1px solid rgba(255,255,255,.22);
+  color: rgba(255,255,255,.9); display: grid; place-items: center; font-size: 10px; font-weight: 600;
+  backdrop-filter: blur(12px);
+}
+.p2-gp-hidden-tag {
+  position: absolute; inset: 0; display: grid; place-items: center;
+  font-size: 10px; font-weight: 600; color: #fff;
+  background: rgba(0,0,0,.45); border-radius: 14px; pointer-events: none;
+}
+
+
+
+/* ================= P2.3 KEYBOARD SYSTEM (IME Accessory Bar + 4-Tab Shortcuts) ================= */
+.p2-kb-acc {
+  display: flex; align-items: center; gap: 6px;
+  padding: 5px 10px 6px; overflow-x: auto; scrollbar-width: none;
+  background: rgba(20,21,25,.94); border-top: 1px solid rgba(255,255,255,.07);
+}
+.p2-kb-acc::-webkit-scrollbar { display: none; }
+.p2-ak {
+  height: 28px; padding: 0 10px; border-radius: 999px; flex: none;
+  display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  background: rgba(255,255,255,.09); border: 1px solid rgba(255,255,255,.11);
+  color: rgba(255,255,255,.88); font-size: 11.5px; font-weight: 500;
+  cursor: pointer; user-select: none; white-space: nowrap; transition: background .12s;
+}
+.p2-ak:active { background: rgba(255,255,255,.22); }
+.p2-ak.on { background: rgba(255,255,255,.26); border-color: rgba(255,255,255,.4); color: #fff; font-weight: 600; }
+.p2-ak.lock { background: #fff; color: #111; border-color: #fff; font-weight: 700; }
+.p2-ak.scrub {
+  padding: 0 12px; cursor: ew-resize; touch-action: none;
+  background: rgba(255,255,255,.13); border-color: rgba(255,255,255,.2);
+  letter-spacing: .3px;
+}
+.p2-ak.scrub.act { background: #fff; color: #111; border-color: #fff; }
+.p2-ime-hdr {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 4px 12px 2px; font-size: 10.5px; color: rgba(235,235,245,.45);
+  background: rgba(18,19,23,.96);
+}
+.p2-sc-wrap {
+  padding: 8px 10px 10px; background: rgba(18,19,23,.96);
+}
+.p2-sc-wrap .mseg { margin-bottom: 8px; }
+.p2-sc-grid {
+  display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px;
+}
+.p2-sc-key {
+  min-height: 40px; padding: 5px 4px; border-radius: 11px;
+  background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.1);
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+  cursor: pointer; user-select: none; transition: background .12s, transform .08s;
+}
+.p2-sc-key:active { background: rgba(255,255,255,.22); transform: scale(.96); }
+.p2-sc-key b { font-size: 11.5px; font-weight: 600; color: #fff; line-height: 1.1; }
+.p2-sc-key small { font-size: 9.5px; color: rgba(235,235,245,.52); line-height: 1; font-family: var(--mono); }
+.p2-sc-key.dng { background: rgba(255,69,58,.12); border-color: rgba(255,69,58,.25); }
+.p2-sc-key.dng b { color: #ff6961; }
+.p2-fn-strip {
+  display: grid; grid-template-columns: repeat(6, 1fr); gap: 5px; margin-bottom: 6px;
+}
+.p2-fn-k {
+  height: 28px; border-radius: 8px; background: rgba(255,255,255,.08);
+  border: 1px solid rgba(255,255,255,.1); color: #fff; font-size: 11px; font-weight: 600;
+  display: grid; place-items: center; cursor: pointer;
+}
+.p2-fn-k:active { background: rgba(255,255,255,.22); }
+
+
+/* ================= P3 MORPHING CAPSULE KEYBOARD (原胶囊原地变形 + 大小屏自适应 + 拖拽排序设置窗) ================= */
+.p3m-bar {
+  position: absolute; z-index: 36;
+  background: rgba(20,21,26,.92);
+  border: .75px solid rgba(255,255,255,.22);
+  backdrop-filter: blur(30px) saturate(190%);
+  box-shadow: 0 12px 34px rgba(0,0,0,.56), inset 0 1px 0 rgba(255,255,255,.20);
+  display: flex; flex-direction: column; gap: 5px;
+  padding: 5px 7px; border-radius: 22px;
+  width: min(740px, calc(100% - 16px));
+  animation: p3m-in .2s cubic-bezier(.22,1.15,.36,1) backwards;
+}
+.p3m-bar.wide {
+  flex-direction: row; align-items: center; gap: 5px;
+  height: 44px; padding: 4px 6px; border-radius: 999px;
+}
+.p3m-bar.narrow {
+  width: calc(100% - 16px); border-radius: 20px; padding: 6px;
+}
+.p3m-bar.preview {
+  opacity: .72; pointer-events: none;
+}
+.p3m-grab-dots {
+  flex: none; width: 20px; height: 28px; border-radius: 999px;
+  display: grid; grid-template-columns: repeat(2, 3px); grid-template-rows: repeat(3, 3px);
+  gap: 2.5px; place-content: center; cursor: grab; touch-action: none;
+  transition: background .12s;
+}
+.p3m-grab-dots i {
+  display: block; width: 3px; height: 3px; border-radius: 50%;
+  background: rgba(255,255,255,.46); transition: background .12s;
+}
+.p3m-grab-dots:active, .p3m-bar.dragging .p3m-grab-dots { background: rgba(255,255,255,.16); }
+.p3m-grab-dots:active i, .p3m-bar.dragging .p3m-grab-dots i { background: rgba(255,255,255,.92); }
+.p3m-wcard {
+  background: rgba(255,255,255,.05); border: .5px solid rgba(255,255,255,.16);
+  border-radius: 14px; padding: 8px 10px; margin: 6px 0 8px;
+  display: flex; flex-direction: column; gap: 6px;
+}
+.p3m-wrow { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; font-weight: 600; color: rgba(255,255,255,.9); }
+.p3m-wval { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 11px; color: #f5f5f7; }
+.p3m-wslider {
+  -webkit-appearance: none; appearance: none; width: 100%; height: 4px; border-radius: 99px; outline: none;
+  background: linear-gradient(90deg, #f5f5f7 var(--p, 60%), rgba(255,255,255,.18) var(--p, 60%));
+}
+.p3m-wslider::-webkit-slider-thumb {
+  -webkit-appearance: none; width: 16px; height: 16px; border-radius: 50%;
+  background: #fff; box-shadow: 0 2px 6px rgba(0,0,0,.45); cursor: pointer;
+}
+.p3m-wpresets { display: flex; justify-content: space-between; gap: 5px; }
+.p3m-wpreset {
+  flex: 1; height: 24px; border-radius: 999px; border: .5px solid rgba(255,255,255,.14);
+  background: rgba(255,255,255,.08); color: rgba(235,235,245,.78);
+  font-size: 10.5px; font-weight: 500; cursor: pointer;
+}
+.p3m-wpreset.on { background: #f5f5f7; color: #141519; border-color: #fff; font-weight: 650; }
+.p3m-cbuilder {
+  background: rgba(255,255,255,.08); border: .6px solid rgba(255,255,255,.20);
+  border-radius: 14px; padding: 9px; margin: 6px 0 8px;
+  display: flex; flex-direction: column; gap: 7px;
+}
+.p3m-cmods { display: flex; gap: 5px; }
+.p3m-cmod {
+  flex: 1; height: 26px; border-radius: 999px; border: .5px solid rgba(255,255,255,.18);
+  background: rgba(255,255,255,.10); color: rgba(255,255,255,.85);
+  font-size: 11px; font-weight: 600; cursor: pointer;
+}
+.p3m-cmod.on { background: #f5f5f7; color: #141519; border-color: #fff; }
+.p3m-ckeys { display: flex; gap: 4px; overflow-x: auto; padding-bottom: 2px; scrollbar-width: none; }
+.p3m-ckeys::-webkit-scrollbar { display: none; }
+.p3m-ckey {
+  flex: none; height: 25px; padding: 0 9px; border-radius: 999px;
+  border: .5px solid rgba(255,255,255,.16); background: rgba(255,255,255,.08);
+  color: rgba(255,255,255,.85); font-size: 11px; cursor: pointer;
+}
+.p3m-ckey.on { background: #f5f5f7; color: #141519; border-color: #fff; font-weight: 650; }
+.p3m-cname-row { display: flex; gap: 6px; align-items: center; }
+.p3m-cname-inp {
+  flex: 1; height: 28px; border-radius: 9px; border: .5px solid rgba(255,255,255,.22);
+  background: rgba(0,0,0,.28); color: #fff; padding: 0 9px; font-size: 11px; outline: none;
+}
+.p3m-cadd-btn {
+  height: 28px; padding: 0 13px; border-radius: 999px; border: 0;
+  background: #f5f5f7; color: #141519; font-size: 11.5px; font-weight: 650; cursor: pointer;
+}
+.v122-guide-ov {
+  position: absolute; inset: 0; z-index: 75; background: rgba(0,0,0,.70);
+  backdrop-filter: blur(8px); display: grid; place-items: center; padding: 14px;
+}
+.v122-guide-card {
+  width: min(560px, 100%); max-height: 92%; overflow-y: auto;
+  background: rgba(21,22,28,.95); border: .75px solid rgba(255,255,255,.24);
+  border-radius: 22px; padding: 14px 16px; box-shadow: 0 24px 54px rgba(0,0,0,.72);
+  display: flex; flex-direction: column; gap: 10px; color: #fff;
+}
+.v122-guide-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.v122-gtile {
+  background: rgba(255,255,255,.07); border: .5px solid rgba(255,255,255,.16);
+  border-radius: 14px; padding: 9px 10px; display: flex; flex-direction: column; gap: 4px;
+}
+.v122-ganim {
+  height: 44px; border-radius: 10px; background: rgba(11,12,16,.65);
+  position: relative; overflow: hidden; display: grid; place-items: center;
+}
+.v122-dot { width: 10px; height: 10px; border-radius: 50%; background: #fff; position: relative; }
+.v122-ring { position: absolute; width: 22px; height: 22px; border-radius: 50%; border: 2px solid rgba(255,255,255,.8); animation: v122-pulse 1.5s infinite; }
+.v122-pan { width: 10px; height: 10px; border-radius: 50%; background: #fff; box-shadow: 0 0 0 6px rgba(255,255,255,.22); animation: v122-slide 1.8s ease-in-out infinite; }
+.v122-hold { width: 16px; height: 16px; border-radius: 50%; border: 2px solid #fff; animation: v122-holddrag 2.2s ease-in-out infinite; }
+.v122-pinch { display: flex; gap: 12px; animation: v122-spread 1.8s ease-in-out infinite; }
+.v122-pinch i { display: block; width: 9px; height: 9px; border-radius: 50%; background: #fff; box-shadow: 0 0 0 5px rgba(255,255,255,.2); }
+@keyframes v122-pulse { 0% { transform: scale(.6); opacity: .9; } 100% { transform: scale(1.6); opacity: 0; } }
+@keyframes v122-slide { 0%,100% { transform: translateX(-22px); } 50% { transform: translateX(22px); } }
+@keyframes v122-holddrag { 0%,35% { transform: translateX(-16px); border-color: #fff; background: transparent; } 50% { transform: translateX(-16px); border-color: #4da3ff; background: rgba(77,163,255,.35); } 90%,100% { transform: translateX(18px); border-color: #4da3ff; background: rgba(77,163,255,.35); } }
+@keyframes v122-spread { 0%,100% { gap: 8px; } 50% { gap: 28px; } }
+.p3m-bar.has-draft .p3m-sc-scroll { opacity: .62; transition: opacity .15s; }
+.p3m-bar.has-draft .p3m-sc-scroll:active { opacity: 1; }
+.p3m-key.holding { background: rgba(255,255,255,.32); transform: scale(.93); }
+.p3m-clear {
+  width: 20px; height: 20px; border-radius: 50%; border: 0; flex: none; margin-bottom: 3px;
+  background: rgba(255,255,255,.14); color: rgba(255,255,255,.78);
+  font-size: 12px; line-height: 1; cursor: pointer; display: grid; place-items: center;
+  transition: background .1s, transform .08s;
+}
+.p3m-clear:active { background: rgba(255,255,255,.32); color: #fff; transform: scale(.9); }
+.p3m-bar.wide:not(.takeover) .p3m-clear { margin-bottom: 0; }
+.p3m-bar.dragging {
+  cursor: grabbing;
+  box-shadow: 0 18px 46px rgba(0,0,0,.72), 0 0 0 1.25px rgba(255,255,255,.46);
+  transition: none !important;
+}
+@keyframes p3m-in {
+  from { opacity: 0; transform: scale(.86, .92); }
+  to { opacity: 1; transform: scale(1, 1); }
+}
+.p3m-row {
+  display: flex; align-items: center; gap: 5px; width: 100%; min-width: 0;
+}
+.p3m-back {
+  width: 32px; height: 32px; border-radius: 50%; border: 0; flex: none;
+  background: rgba(255,255,255,.12); color: #fff; font-size: 16px; font-weight: 600;
+  cursor: pointer; display: grid; place-items: center;
+  transition: background .1s, transform .08s;
+}
+.p3m-back:active { background: rgba(255,255,255,.28); transform: scale(.92); }
+
+.p3m-bar.wide.takeover {
+  flex-direction: row; align-items: flex-end; height: auto; min-height: 44px;
+  border-radius: 22px; padding: 5px 6px; gap: 6px;
+}
+.p3m-inp-wrap {
+  flex: 1; min-width: 110px; max-width: 230px; min-height: 32px;
+  background: rgba(255,255,255,.09); border: .5px solid rgba(255,255,255,.14);
+  border-radius: 16px; padding: 3px 4px 3px 11px;
+  display: flex; align-items: flex-end; gap: 8px;
+  transition: border-color .15s, background .15s;
+}
+.p3m-bar.narrow .p3m-inp-wrap { max-width: none; width: 100%; }
+.p3m-bar.wide.takeover .p3m-inp-wrap { max-width: none; min-width: 0; border-radius: 18px; padding: 4px 5px 4px 12px; }
+.p3m-bar.wide:not(.takeover) .p3m-inp-wrap {
+  height: 32px; max-height: 32px; overflow: hidden; align-items: center;
+  border-radius: 999px; padding: 0 4px 0 11px; gap: 6px;
+}
+.p3m-bar.wide:not(.takeover) .p3m-inp {
+  height: 24px !important; max-height: 24px !important; padding: 0;
+  line-height: 24px; white-space: nowrap; overflow: hidden;
+}
+.p3m-bar.wide.has-draft:not(.takeover) .p3m-inp-wrap {
+  background: rgba(255,255,255,.15); border-color: rgba(255,255,255,.32);
+}
+.p3m-bar.wide.takeover .p3m-back,
+.p3m-bar.wide.takeover .p3m-act { margin-bottom: 0; }
+.p3m-bar.wide.takeover .p3m-clear { margin-bottom: 2px; }
+.p3m-bar.wide.takeover .p3m-send { margin-bottom: 1px; }
+.p3m-bar.wide.takeover .p3m-inp { max-height: 90px; }
+.landscape .p3m-bar.wide.takeover .p3m-inp { max-height: 68px; }
+.p3m-inp-wrap.focused {
+  background: rgba(255,255,255,.13); border-color: rgba(255,255,255,.36); box-shadow: inset 0 1px 0 rgba(255,255,255,.14);
+}
+.p3m-inp {
+  flex: 1; min-width: 0; min-height: 24px; max-height: 92px;
+  border: 0; outline: none; resize: none; overflow-y: auto;
+  background: transparent; color: #fff; font: 13px/1.48 var(--font);
+  padding: 3px 0; scrollbar-width: none; -webkit-overflow-scrolling: touch;
+  user-select: text; -webkit-user-select: text; touch-action: pan-y; cursor: text;
+  caret-color: #f5f5f7;
+}
+.p3m-inp::-webkit-scrollbar { display: none; }
+.landscape .p3m-inp { max-height: 68px; }
+.p3m-send { margin-bottom: 1px; }
+.p3m-inp::placeholder { color: rgba(235,235,245,.44); }
+.p3m-send {
+  height: 24px; padding: 0 9px; border-radius: 999px; border: 0; flex: none;
+  background: #f5f5f7; color: #141519; font-size: 11px; font-weight: 700; cursor: pointer;
+}
+.p3m-send:active { background: #fff; transform: scale(.94); }
+.p3m-send.dis { background: rgba(255,255,255,.12); color: rgba(255,255,255,.45); }
+.p3m-ent {
+  width: 24px; height: 24px; border-radius: 50%; border: 0; flex: none;
+  background: rgba(255,255,255,.14); color: #fff; font-size: 11px; font-weight: 700;
+  cursor: pointer; display: grid; place-items: center;
+}
+.p3m-ent:active { background: rgba(255,255,255,.3); }
+
+.p3m-div { width: .5px; height: 20px; background: rgba(255,255,255,.16); flex: none; }
+
+.p3m-sc-scroll {
+  flex: 1; min-width: 0; height: 34px;
+  display: flex; align-items: center; gap: 5px;
+  overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch;
+  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 90%, transparent 100%);
+  mask-image: linear-gradient(to right, #000 0%, #000 90%, transparent 100%);
+  padding-right: 10px;
+}
+.p3m-sc-scroll::-webkit-scrollbar { display: none; }
+.p3m-key {
+  height: 30px; min-width: 34px; padding: 0 9px; border-radius: 999px; flex: none;
+  background: rgba(255,255,255,.10); border: .5px solid rgba(255,255,255,.13);
+  color: #fff; font-size: 11.5px; font-weight: 600;
+  cursor: pointer; user-select: none; white-space: nowrap;
+  display: inline-flex; align-items: center; justify-content: center;
+  transition: background .1s, transform .08s;
+}
+.p3m-key:active { background: rgba(255,255,255,.26); transform: scale(.93); }
+.p3m-key.on { background: rgba(255,255,255,.28); border-color: rgba(255,255,255,.55); }
+.p3m-key.lock { background: #f5f5f7; border-color: #fff; color: #141519; }
+.p3m-key.dng { background: rgba(255,69,58,.16); border-color: rgba(255,69,58,.34); color: #ff6961; }
+
+.p3m-act {
+  height: 30px; min-width: 30px; padding: 0 8px; border-radius: 999px; border: 0; flex: none;
+  background: rgba(255,255,255,.11); color: rgba(255,255,255,.9);
+  font-size: 11px; font-weight: 600; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center; gap: 3px;
+  transition: background .1s, transform .08s;
+}
+.p3m-act:active { background: rgba(255,255,255,.26); transform: scale(.93); }
+.p3m-act.on { background: #f5f5f7; color: #141519; }
+.p3m-act svg { width: 13.5px; height: 13.5px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+
+/* PC Full Keyboard & System IME docked cleanly at bottom, completely independent of morph bar */
+.p3m-bottom {
+  position: absolute; left: 0; right: 0; bottom: 0; z-index: 35;
+  animation: p3m-up .18s cubic-bezier(.22,1.1,.36,1) backwards;
+}
+@keyframes p3m-up {
+  from { opacity: 0; transform: translateY(16px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.landscape .p3m-bottom .v2-ext { padding: 5px 8px 8px; gap: 4px; }
+.landscape .p3m-bottom .pk .kc { height: 23px; font-size: 10px; }
+.landscape .p3m-bottom .v2-ime { padding: 4px 6px 6px; gap: 4px; }
+.landscape .p3m-bottom .v2-ime .ik { height: 26px; font-size: 11px; }
+.kbar-v2.p3m-bottom .v2-ext { padding: 8px 6px 10px; background: rgba(18,19,24,.94); border-top: .75px solid rgba(255,255,255,.14); backdrop-filter: blur(28px); }
+.kbar-v2.p3m-bottom .pk { display: flex; flex-direction: column; gap: 4px; }
+.kbar-v2.p3m-bottom .pk .r { display: flex; gap: 3px; align-items: center; }
+.kbar-v2.p3m-bottom .pk .kc { height: 28px; min-width: 0; padding: 0 3px; font-size: 10.5px; border-radius: 7px; }
+.landscape .kbar-v2.p3m-bottom .pk .kc { height: 22px; font-size: 9.5px; }
+.kbar-v2.p3m-bottom .v2-ime { background: rgba(18,19,24,.95); border-top: .75px solid rgba(255,255,255,.14); padding: 7px 6px 10px; }
+.kbar-v2.p3m-bottom .v2-ime .ik.ent { background: #f5f5f7 !important; color: #141519 !important; font-weight: 700; }
+.kbar-v2.p3m-bottom .v2-ime .ik.ent:active { background: #fff !important; }
+
+
+/* Drag-and-Drop Shortcut Settings Modal */
+.p3m-cust-bg {
+  position: absolute; inset: 0; z-index: 44; background: rgba(0,0,0,.42);
+  display: grid; place-items: center; padding: 14px;
+}
+.p3m-cust {
+  width: min(350px, 100%); max-height: 82%; border-radius: 22px; padding: 14px;
+  background: rgba(24,25,30,.96); border: .75px solid rgba(255,255,255,.22);
+  backdrop-filter: blur(32px) saturate(185%);
+  box-shadow: 0 20px 50px rgba(0,0,0,.68);
+  display: flex; flex-direction: column; gap: 10px; overflow: hidden;
+  animation: p3m-in .16s ease-out backwards;
+}
+.p3m-cust-hd { display: flex; align-items: center; justify-content: space-between; }
+.p3m-cust-hd b { font-size: 14px; color: #fff; }
+.p3m-cust-hd small { font-size: 11px; color: rgba(235,235,245,.52); display: block; margin-top: 2px; }
+.p3m-cust-body { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
+.p3m-sec-t { font-size: 11px; font-weight: 600; color: rgba(235,235,245,.56); }
+.p3m-slots {
+  display: flex; flex-wrap: wrap; gap: 6px; padding: 8px; border-radius: 14px;
+  background: rgba(255,255,255,.05); border: .5px dashed rgba(255,255,255,.16);
+  min-height: 46px;
+}
+.p3m-chip {
+  height: 32px; padding: 0 6px 0 9px; border-radius: 999px;
+  background: rgba(255,255,255,.13); border: .5px solid rgba(255,255,255,.20);
+  color: #fff; font-size: 11.5px; font-weight: 600; user-select: none; touch-action: none;
+  display: inline-flex; align-items: center; gap: 5px; cursor: grab;
+  transition: transform .12s, background .12s, box-shadow .12s;
+}
+.p3m-chip.dragging {
+  opacity: .92; transform: scale(1.08); cursor: grabbing;
+  background: #f5f5f7; color: #141519; border-color: #fff;
+  box-shadow: 0 8px 20px rgba(0,0,0,.5);
+}
+.p3m-chip.over { box-shadow: 0 0 0 1.5px rgba(255,255,255,.7); }
+.p3m-chip-idx { font-size: 9.5px; opacity: .55; font-family: var(--mono); }
+.p3m-chip-rm {
+  width: 18px; height: 18px; border-radius: 50%; border: 0;
+  background: rgba(255,255,255,.14); color: rgba(255,255,255,.85);
+  font-size: 11px; line-height: 1; cursor: pointer; display: grid; place-items: center;
+}
+.p3m-chip-rm:active { background: rgba(255,69,58,.6); color: #fff; }
+.p3m-pool { display: flex; flex-wrap: wrap; gap: 6px; }
+.p3m-add-chip {
+  height: 30px; padding: 0 10px; border-radius: 999px; border: .5px solid rgba(255,255,255,.16);
+  background: rgba(255,255,255,.07); color: rgba(255,255,255,.84);
+  font-size: 11.5px; font-weight: 500; cursor: pointer;
+  display: inline-flex; align-items: center; gap: 4px;
+}
+.p3m-add-chip:active { background: rgba(255,255,255,.26); color: #fff; }
+.p3m-cust-ft { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 4px; }
+.p3m-btn-sec {
+  height: 32px; padding: 0 12px; border-radius: 999px; border: 0;
+  background: rgba(255,255,255,.10); color: rgba(255,255,255,.86); font-size: 12px; font-weight: 600; cursor: pointer;
+}
+
+.p3m-draft-dot {
+  position: absolute; top: 5px; right: 5px; width: 5px; height: 5px;
+  border-radius: 50%; background: #f5f5f7; box-shadow: 0 0 6px rgba(255,255,255,.85);
+  pointer-events: none;
+}
+
+.p3m-btn-pri {
+  height: 32px; padding: 0 16px; border-radius: 999px; border: 0;
+  background: #f5f5f7; color: #141519; font-size: 12px; font-weight: 600; cursor: pointer;
+}
+
+
+/* ================= P3 GAMEPAD 1:1 NATIVE KOTLIN SYNC & OVERFLOW FIX ================= */
+.p2-gp-panel {
+  width: min(370px, calc(100% - 20px)) !important;
+  max-width: calc(100% - 20px) !important;
+  box-sizing: border-box !important;
+  overflow: hidden !important;
+  z-index: 43 !important;
+}
+.p2-gp-panel * { box-sizing: border-box; }
+.p2-gp-sl-row {
+  display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0;
+}
+.p2-gp-sl-row span {
+  font-size: 11px; color: rgba(235,235,245,.82); white-space: nowrap; flex: none; min-width: 58px;
+}
+.p2-gp-sl-row input[type=range] {
+  flex: 1; min-width: 0; width: 100%; margin: 0; accent-color: #f5f5f7;
+}
+.p2-gp-chip.pri { background: #f5f5f7 !important; color: #141519 !important; border-color: #fff !important; font-weight: 700; }
+.p2-gp-chip.on { background: rgba(255,255,255,.26) !important; color: #fff !important; border-color: rgba(255,255,255,.58) !important; }
+.p2-gp-pure-bg {
+  position: absolute; inset: 0; z-index: 24; background: #000; pointer-events: none;
+}
+
 </style>
 </head>
 <body>
@@ -1488,8 +2439,8 @@ function wxwHtml(live) {
 const PS0 = [
   'Windows PowerShell', '版权所有（C） Microsoft Corporation。保留所有权利。', '', '安装最新的 PowerShell，了解新功能和改进！https://aka.ms/PSWindows', '',
   '<span class="y">PS C:\\Users\\Demo&gt;</span> cargo build --release',
-  '<span class="g">   Compiling</span> rc-proto v1.0.3 (D:\\src\\remote-control\\crates\\rc-proto)',
-  '<span class="g">   Compiling</span> remote-control v1.0.3 (D:\\src\\remote-control\\apps\\remote-control)',
+  '<span class="g">   Compiling</span> rc-core v0.9.0 (D:\\src\\remote-control\\crates\\rc-core)',
+  '<span class="g">   Compiling</span> remote-control v0.9.0 (D:\\src\\remote-control\\apps\\remote-control)',
   '<span class="g">    Finished</span> `release` profile [optimized] target(s) in 41.27s',
 ];
 function psExec(cmd) {
@@ -1899,7 +2850,7 @@ const I18N_A = {
     tipFull: '拖动 = 移光标，单击 = 点击，长按 / 右键 = 右键菜单；鼠标滚轮 = 双指缩放，放大后用左下摇杆平移；右下轮盘滚动代码；⌨ 打开按键条。',
     // Devices
     pullRefresh: '下拉刷新', releaseRefresh: '松手刷新', scanningLan: '正在扫描局域网…',
-    available: '可用电脑', offline: '离线', countUnit: n => `${n} 台`,
+    available: '发现设备', offline: '离线', countUnit: n => `${n} 台`,
     emptyScanning: '正在扫描局域网内的电脑…',
     homeFoot: '下拉刷新局域网电脑 · 远程连接点右上角 +（长按直接扫码）',
     plusTip: '点按添加 · 长按直接扫码', settingsTitle: '设置',
@@ -1939,7 +2890,7 @@ const I18N_A = {
     netReach: ms => `可达 · ${ms} ms`,
     secAbout: '关于',
     updIdle: '手动检查，不会主动打扰', updCheck: '正在检查更新…', updLatest: '已是最新版本',
-    updFound: '发现新版本 v1.0.3', updDl: (p, mb) => `正在下载 v1.0.3 · ${p}%（${mb} / 18.6 MB）`, updReady: 'v1.0.3 已下载',
+    updFound: '发现新版本 v1.2.2', updDl: (p, mb) => `正在下载 v1.2.2 · ${p}%（${mb} / 7.4 MB）`, updReady: 'v1.2.2 已下载',
     updCheckBtn: '检查更新', updCheckingBtn: '检查中…', updRecheckBtn: '再次检查', updNowBtn: '立即更新', updUpdatingBtn: '更新中…', updInstallBtn: '安装',
     updDemoToast: '演示：这里会打开系统的安装界面',
     // Hub & Fullscreen
@@ -1959,10 +2910,6 @@ const I18N_A = {
     qAuto: '自动', qNative: '原生', qStd: '标准', qLossless: '无损', qStereo: '立体声', qMono: '单声道',
     audNone: '未传回本机', audHostMuted: '对方已静音', audLosslessPcm: '无损 PCM',
     noDispLabel: '无显示器', desktopLabel: '桌面', dispSection: '显示器', noAvailDisp: '当前没有可用显示器',
-    pvTitle: '隐私屏', pvActive: '隐私屏已开启', pvOffDesc: '开启后，对方屏幕不再显示桌面', pvOnDesc: '断开 12 秒未重连，将锁定对方电脑',
-    pvNoPerm: '仅免确认设备（我的设备）可用', pvTurnOn: '开启', pvTurnOff: '关闭', pvAutoLabel: '连接此电脑时自动开启',
-    pvToastOn: '隐私屏已开启（对方物理屏已熄灭）', pvToastOff: '隐私屏已关闭（对方屏幕已恢复）',
-    pvToastAutoOn: '已按偏好自动开启隐私屏', pvToastNeedDriver: '请先在对方电脑安装虚拟屏驱动', pvToastNoPerm: '仅免确认设备可用隐私屏',
     qualSection: '画质', resLab: '分辨率', fpsLab: '帧率', brLab: '码率上限',
     relayOnly: '只走中转', curMode: r => `当前：${r ? '中转' : '直连'}`, hudLab: '显示帧率与延迟',
     audSection: '声音', audBack: '传回本机', audSpkr: '对方扬声器', aqLab: '音质', chLab: '声道',
@@ -2049,7 +2996,7 @@ const I18N_A = {
     netReach: ms => `OK · ${ms} ms`,
     secAbout: 'About',
     updIdle: 'Manual check only', updCheck: 'Checking for updates…', updLatest: 'Up to date',
-    updFound: 'Update available v1.0.3', updDl: (p, mb) => `Downloading v1.0.3 · ${p}% (${mb} / 18.6 MB)`, updReady: 'v1.0.3 ready',
+    updFound: 'Update available v1.2.2', updDl: (p, mb) => `Downloading v1.2.2 · ${p}% (${mb} / 7.4 MB)`, updReady: 'v1.2.2 ready',
     updCheckBtn: 'Check Update', updCheckingBtn: 'Checking…', updRecheckBtn: 'Check Again', updNowBtn: 'Update Now', updUpdatingBtn: 'Updating…', updInstallBtn: 'Install',
     updDemoToast: 'Demo: this opens the system package installer',
     back: 'Back', rotate: 'Rotate',
@@ -2068,10 +3015,6 @@ const I18N_A = {
     qAuto: 'Auto', qNative: 'Native', qStd: 'Standard', qLossless: 'Lossless', qStereo: 'Stereo', qMono: 'Mono',
     audNone: 'Muted locally', audHostMuted: 'Host muted', audLosslessPcm: 'Lossless PCM',
     noDispLabel: 'No Display', desktopLabel: 'Desktop', dispSection: 'Display', noAvailDisp: 'No display available',
-    pvTitle: 'Privacy screen', pvActive: 'Privacy screen on', pvOffDesc: 'Hides the desktop on the remote screen', pvOnDesc: 'Locks PC after 12 s without reconnecting',
-    pvNoPerm: 'Available only for auto-accept devices', pvTurnOn: 'Turn on', pvTurnOff: 'Turn off', pvAutoLabel: 'Auto-enable on connect',
-    pvToastOn: 'Privacy screen on (remote displays hidden)', pvToastOff: 'Privacy screen off (remote displays restored)',
-    pvToastAutoOn: 'Privacy screen auto-enabled', pvToastNeedDriver: 'Install the virtual display driver first', pvToastNoPerm: 'Auto-accept permission required',
     qualSection: 'Quality', resLab: 'Resolution', fpsLab: 'Frame Rate', brLab: 'Bitrate',
     relayOnly: 'Relay Only', curMode: r => `Active: ${r ? 'Relay' : 'Direct'}`, hudLab: 'Stats Overlay',
     audSection: 'Audio', audBack: 'Device Audio', audSpkr: 'Host Volume', aqLab: 'Quality', chLab: 'Channels',
@@ -2336,7 +3279,7 @@ function settingsHtml() {
       </div>
       <div class="sfoot">${t('netFoot')}</div>
       <div class="sh">${t('secAbout')}</div>
-      <div class="group flat"><div class="srow"><div class="tx">Remote Control v1.0.3<small>${updDesc}</small></div>${updBtn}</div>
+      <div class="group flat"><div class="srow"><div class="tx">Remote Control v0.9.0<small>${updDesc}</small></div>${updBtn}</div>
         ${U.st === 'dl' ? `<div class="chk"><div class="prog"><i style="width:${U.pct}%"></i></div></div>` : ''}</div>
     </div></div>
   </div>`;
@@ -2544,26 +3487,52 @@ function fullFit() {
   const [W, H] = scrSize(), [PW, PH] = C && C.mons.length ? pcDim(C.cur) : [1280, 720], s = Math.min(W / PW, H / PH);
   return { W, H, PW, PH, s, ox: (W - PW * s) / 2, oy: (H - PH * s) / 2 };
 }
+function capSt() { return A.full.capPos[A.form] || A.full.capPos.portrait; }
 function fullHtml(anim) {
-  const f = A.full, ff = fullFit(), c = C, zoomed = f.zoom > 1.05;
+  const f = A.full, ff = fullFit(), c = C, zoomed = f.zoom > 1.05, cs = capSt();
+  const capCls = [
+    'cap glass dk',
+    f.idle ? 'idle' : '',
+    cs.peek ? ('v2-peek peek-' + cs.peek) : (cs.shape === 'orb' ? 'v2-orb' : (cs.orient === 'v' ? 'v2-vert' : '')),
+  ].filter(Boolean).join(' ');
+  const wp = f.wheelPos ? `left:${f.wheelPos.x}px;top:${f.wheelPos.y}px;right:auto;bottom:auto;` : '';
   return `<div class="layer ${anim}" data-k="L-full"><div class="fullv" id="fullv">
+    <div class="v2-snap l" id="snap-l"></div><div class="v2-snap r" id="snap-r"></div><div class="v2-snap t" id="snap-t"></div><div class="v2-snap b" id="snap-b"></div>
     <div class="zoomer" id="zoomer" style="transform:translate(${f.px}px,${f.py}px) scale(${f.zoom})">
       <div class="fit" id="pcfit" style="left:${ff.ox}px;top:${ff.oy}px;transform:scale(${ff.s.toFixed(4)})">${c.mons.length ? pcHtml(c.cur, { live: true, ctl: true }) : ''}
         <div id="curwrap" style="position:absolute;left:${f.cx}px;top:${f.cy}px;transform:scale(${(1 / ff.s).toFixed(3)});transform-origin:0 0;z-index:50">${CURSOR.replace('class="cursor"', 'class="cursor" style="position:static"')}</div>
       </div>
     </div>
-    ${f.hud || c.privacy ? `<div class="hud" id="hud">${f.hud ? '60 fps · 8 ms' : ''}${c.privacy ? `<span class="hud-priv ${f.hud ? '' : 'solo'}">${t('pvTitle')}</span>` : ''}</div>` : ''}
-    <div class="cap glass dk ${f.idle ? 'idle' : ''}" data-k="cap" id="cap">
-      <div class="b lp ic" title="${esc(t('back'))}" onclick="goHub()">${ic('back')}</div><span class="dv"></span>
-      <div class="b wide lp" onclick="toggleMode()">${f.mode === 'pad' ? ic('mouse') + t('trackpad') : ic('touch') + t('directTouch')}</div>
-      ${zoomed ? `<div class="zc lp" data-k="zc" onclick="resetZoom()">${f.zoom.toFixed(1)}×</div>` : ''}<span class="dv"></span>
-      <div class="b lp ic ${f.kb ? 'on' : ''}" title="${esc(t('keyboard'))}" onclick="toggleKb()">${ic('kbd')}</div>
-      <div class="b lp ic" title="${esc(t('rotate'))}" onclick="rotate()">${ic('rotate')}</div>
-      <div class="b lp ic ${f.menu ? 'on' : ''}" title="${esc(t('more'))}" onclick="toggleMenu()">${ic('more')}</div>
+    ${f.hud || f.privacy ? `<div class="hud" id="hud">${f.hud ? '60 fps · 8 ms' : ''}${f.privacy ? `<span class="hud-priv">隐私屏</span>` : ''}</div>` : ''}
+    <div class="${capCls}" data-k="cap" id="cap">
+      <div class="cap-orb" id="capOrb" title="点击展开 / 拖动"><span class="dot g"></span></div>
+      <div class="cap-grip" id="capGrip" title="拖动任意定位 · 双击切横/竖/圆球"><svg width="10" height="14" viewBox="0 0 10 14" fill="currentColor"><circle cx="3" cy="3" r="1.1"/><circle cx="7" cy="3" r="1.1"/><circle cx="3" cy="7" r="1.1"/><circle cx="7" cy="7" r="1.1"/><circle cx="3" cy="11" r="1.1"/><circle cx="7" cy="11" r="1.1"/></svg></div>
+      <div class="b lp ic" title="${esc(t('back'))}" onclick="capClick(goHub)">${ic('back')}</div><span class="dv"></span>
+      <div class="b wide lp" onclick="capClick(toggleMode)">${f.mode === 'pad' ? ic('mouse') + `<span class="cap-t">${t('trackpad')}</span>` : ic('touch') + `<span class="cap-t">${t('directTouch')}</span>`}</div>
+      ${zoomed ? `<div class="zc lp" data-k="zc" onclick="capClick(resetZoom)">${f.zoom.toFixed(1)}×</div>` : ''}<span class="dv"></span>
+      <div class="b lp ic ${f.kb ? 'on' : ''}" title="${esc(t('keyboard'))}" onclick="capClick(toggleKb)">${ic('kbd')}</div>
+      <div class="b lp ic" title="${esc(t('rotate'))}" onclick="capClick(rotate)">${ic('rotate')}</div>
+      <div class="b lp ic" title="贴边半藏" onclick="capClick(togglePeek)"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><line x1="20" y1="4" x2="20" y2="20"/><polyline points="11 8 15 12 11 16"/><line x1="4" y1="12" x2="15" y2="12"/></svg></div>
+      <div class="b lp ic ${f.menu ? 'on' : ''}" title="${esc(t('more'))}" onclick="capClick(toggleMenu)">${ic('more')}</div>
     </div>
-    ${f.menu ? menuHtml() : ''}${f.kb ? kbarHtml() : ''}
-    ${!f.menu && zoomed ? `<div class="joy glass dk" data-k="joy" id="joy"><div class="k" id="joyk"></div></div>` : ''}
-    ${!f.menu ? `<div class="wheel glass dk" id="wheel">${['u', 'd', 'l', 'r'].map(k => `<div class="a ${k}" data-dir="${k}">${ic({ u: 'up', d: 'down', l: 'left', r: 'right' }[k])}</div>`).join('')}</div>` : ''}
+    ${f.menu ? `<div class="menu-mask-v2" onclick="toggleMenu()"></div>${menuHtml()}` : ''}${f.kb ? kbarHtml() : ''}
+    ${!f.menu && !f.kb && (zoomed || f.showJoy) && f.showJoy ? `<div class="joy glass dk" data-k="joy" id="joy"><div class="k" id="joyk"></div></div>` : ''}
+    ${!f.menu && !f.kb && f.showWheel ? `<div class="wheel glass dk" id="wheel" style="${wp}"><div class="wdrag" id="wdrag" title="按住拖动位置"></div>${['u', 'd', 'l', 'r'].map(k => `<div class="a ${k}" data-dir="${k}">${ic({ u: 'up', d: 'down', l: 'left', r: 'right' }[k])}</div>`).join('')}</div>` : ''}
+    ${f.pip ? `<div class="pip-bg">
+      <div style="font-size:17px;font-weight:700">手机其他 App（画中画后台监控）</div>
+      <div style="background:rgba(255,255,255,.08);border:.5px solid rgba(255,255,255,.12);border-radius:14px;padding:12px;font-size:12.5px;color:rgba(255,255,255,.82);line-height:1.55">右下角小窗可自由拖动，切去回微信也能实时盯着电脑编译或下载进度。</div>
+      <div class="pip-win" id="pipWin">
+        <div style="flex:1;background:linear-gradient(135deg,#16233d,#1e1b38);padding:8px;font:9.5px/1.5 var(--mono);color:#9ee8b0">
+          <div style="color:#5ac8fa;margin-bottom:3px">● ${esc(devName(c.dev))} · 60 fps</div>
+          <div>cargo build --release</div><div>[████████░░] 84%</div>
+        </div>
+        <div class="pip-bar">
+          <button onclick="audToggle('back')">${audOn('back') ? '静音' : '取消静音'}</button>
+          <button onclick="togglePip()">恢复全屏</button>
+          <button style="color:#ff6961" onclick="togglePip();goHome()">断开</button>
+        </div>
+      </div>
+    </div>` : ''}
   </div>${promptHtml(true)}</div>`;
 }
 
@@ -2581,29 +3550,52 @@ function audSummary() {
 const mseg = k => `<div class="mseg" data-glide="q-${k}"><i class="thumb"></i>${QOPT[k].map(o => `<span class="${A.q[k] === o ? 'on' : ''}" onclick="setQ('${k}','${o}')">${qLabel(o)}</span>`).join('')}</div>`;
 
 function menuHtml() {
-  const c = C, m = c.mons[c.cur], top = topWin();
+  const c = C, m = c.mons[c.cur], top = topWin(), f = A.full, tab = f.menuTab || 'disp';
   const vol = (k, lbl) => { const on = audOn(k), v = audShown(k); return `<div class="aud"><div class="mlab">${lbl}</div><div class="vol" data-aud="${k}"><span class="spk lp ${on ? '' : 'off'}" onclick="audToggle('${k}')">${ic(on ? 'spk' : 'spkOff')}</span><input type="range" min="0" max="100" value="${v}" style="--p:${v}" oninput="audVol('${k}',+this.value)"><span class="pct">${v}%</span></div></div>`; };
-  return `<div class="menu glass dk" data-k="menu">
-    <div class="hd"><span class="dot g"></span><div><b>${top ? appName(top.app) : esc(devName(c.dev))} · ${m ? esc(monTitle(m)) : t('noDispLabel')}</b><small>${top ? esc(winTitle(top)) : t('desktopLabel')}</small><div class="spec">${m ? `${m.w}×${m.h}` : '—'} · 60 fps · 8 ms · ${c.dev.path === 'direct' ? t('direct') : t('relay')}</div></div></div>
-    <div class="sec">${(() => {
-      const allowed = !!c.dev.remembered, on = !!c.privacy;
-      const sub = !allowed ? t('pvNoPerm') : on ? t('pvOnDesc') : t('pvOffDesc');
-      return `<div class="pv-card ${on ? 'on' : ''} ${allowed ? '' : 'locked'}">
-        <div class="pv-top">
-          <div class="pv-meta"><div class="pv-t">${t(on ? 'pvActive' : 'pvTitle')}</div><div class="pv-sub">${sub}</div></div>
-          <div class="pv-btn lp ${allowed ? '' : 'dis'}" onclick="togglePrivacy()">${t(on ? 'pvTurnOff' : 'pvTurnOn')}</div>
-        </div>
-        ${allowed ? `<div class="pv-auto" onclick="toggleAutoPrivacy()"><span>${t('pvAutoLabel')}</span><div class="sw ${c.dev.autoPrivacy ? 'on' : ''}"></div></div>` : ''}
-      </div>`;
-    })()}<div class="h">${t('dispSection')}<span class="addv" onclick="openVd()">${ic('plus').replace('class="i ', 'style="width:12px;height:12px" class="i ')}${t('newVd')}</span></div>
-      ${c.mons.length ? c.mons.map((x, i) => `<div class="mrow ${i === c.cur ? 'on' : ''}" onclick="pickMon(${i})"><span class="dot ${i === c.cur ? 'g' : ''}"></span><span class="nm">${esc(monTitle(x))}${monTag(x) ? `<span class="tag" style="font-size:10px;padding:1px 6px;border-radius:99px;background:rgba(255,255,255,.14);color:#ddd">${esc(monTag(x))}</span>` : ''}</span><span class="sp">${x.w}×${x.h} · ${x.hz}Hz</span>${x.virt ? `<span class="cx" onclick="event.stopPropagation();closeMon(${i})">${ic('x')}</span>` : ''}</div>`).join('') : `<div class="mlab">${t('noAvailDisp')}</div>`}</div>
-    <div class="sec"><div class="h">${t('qualSection')}</div>
+  let tabBody = '';
+  if (tab === 'disp') {
+    tabBody = `<div class="sec"><div class="h">${t('dispSection')}<span class="addv" onclick="openVd()">${ic('plus').replace('class="i ', 'style="width:12px;height:12px" class="i ')}${t('newVd')}</span></div>
+      ${c.mons.length ? c.mons.map((x, i) => `<div class="mrow ${i === c.cur ? 'on' : ''}" onclick="pickMon(${i})"><span class="dot ${i === c.cur ? 'g' : ''}"></span><span class="nm">${esc(monTitle(x))}${monTag(x) ? `<span class="tag" style="font-size:10px;padding:1px 6px;border-radius:99px;background:rgba(255,255,255,.14);color:#ddd">${esc(monTag(x))}</span>` : ''}</span><span class="sp">${x.w}×${x.h} · ${x.hz}Hz</span>${x.virt ? `<span class="cx" onclick="event.stopPropagation();closeMon(${i})">${ic('x')}</span>` : ''}</div>`).join('') : `<div class="mlab">${t('noAvailDisp')}</div>`}</div>`;
+  } else if (tab === 'qual') {
+    tabBody = `<div class="sec"><div class="h">${t('qualSection')}</div>
       <div class="mlab">${t('resLab')}</div>${mseg('res')}<div class="mlab">${t('fpsLab')}</div>${mseg('fps')}<div class="mlab">${t('brLab')}</div>${mseg('br')}
       ${A.relays.length ? `<div class="kv"><span>${t('relayOnly')}<small>${t('curMode', A.q.relayOnly)}</small></span><div class="sw ${A.q.relayOnly ? 'on' : ''}" onclick="toggleQ('relayOnly')"></div></div>` : ''}
-      <div class="kv"><span>${t('hudLab')}</span><div class="sw ${A.full.hud ? 'on' : ''}" onclick="toggleHud()"></div></div></div>
-    <div class="sec sec-aud"><div class="h">${t('audSection')}<span class="asum" id="audsum">${audSummary()}</span></div>
+      <div class="kv"><span>${t('hudLab')}</span><div class="sw ${f.hud ? 'on' : ''}" onclick="toggleHud()"></div></div></div>`;
+  } else if (tab === 'aud') {
+    tabBody = `<div class="sec sec-aud"><div class="h">${t('audSection')}<span class="asum" id="audsum">${audSummary()}</span></div>
       ${vol('back', t('audBack'))}${vol('spkr', t('audSpkr'))}
-      <div class="mlab" style="margin-top:8px">${t('aqLab')}</div>${mseg('aq')}<div class="mlab">${t('chLab')}</div>${mseg('ch')}</div>
+      <div class="mlab" style="margin-top:8px">${t('aqLab')}</div>${mseg('aq')}<div class="mlab">${t('chLab')}</div>${mseg('ch')}</div>`;
+  } else {
+    const cs = capSt();
+    tabBody = `<div class="sec"><div class="h">操控与胶囊设置</div>
+      <div class="kv"><span>触控板指针灵敏度<small>${f.sens.toFixed(1)}×（左右拖动调节）</small></span></div>
+      <input type="range" min="0.6" max="2.6" step="0.1" value="${f.sens}" style="width:100%;accent-color:#0a84ff;margin-bottom:10px" oninput="A.full.sens=+this.value;this.previousElementSibling.querySelector('small').textContent=(+this.value).toFixed(1)+'×（左右拖动调节）'">
+      <div class="mlab">流体胶囊形态（横竖屏独立记忆）</div>
+      <div class="mseg">
+        <span class="${cs.shape==='bar'&&cs.orient==='h'?'on':''}" onclick="setCapShape('bar','h')">横排</span>
+        <span class="${cs.shape==='bar'&&cs.orient==='v'?'on':''}" onclick="setCapShape('bar','v')">竖排</span>
+        <span class="${cs.shape==='orb'?'on':''}" onclick="setCapShape('orb','h')">极简圆球</span>
+      </div>
+      <div class="kv"><span>重置胶囊到顶部中央</span><span class="addv" onclick="resetCapPos()">重置</span></div>
+    </div>`;
+  }
+  return `<div class="menu menu-v2 glass dk" data-k="menu">
+    <div class="grab"></div>
+    <div class="hd"><span class="dot g"></span><div style="flex:1;min-width:0"><b>${top ? appName(top.app) : esc(devName(c.dev))} · ${m ? esc(monTitle(m)) : t('noDispLabel')}</b><small>${top ? esc(winTitle(top)) : t('desktopLabel')}</small><div class="spec">${m ? `${m.w}×${m.h}` : '—'} · 60 fps · 8 ms · ${c.dev.path === 'direct' ? t('direct') : t('relay')}</div></div></div>
+    <div class="tiles">
+      <div class="tile on" onclick="cycleMon()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg><span>${m ? esc(monTitle(m)) : '切换屏幕'}</span></div>
+      <div class="tile g ${f.privacy?'on':''}" onclick="togglePrivacy()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg><span>隐私屏</span></div>
+      <div class="tile ${audOn('back')?'on':''}" onclick="audToggle('back')">${ic(audOn('back') ? 'spk' : 'spkOff')}<span>${audOn('back')?'声音开':'已静音'}</span></div>
+      <div class="tile ${f.showWheel?'on':''}" onclick="toggleWheelWidget()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/></svg><span>辅助滚轮</span></div>
+      <div class="tile ${f.showJoy?'on':''}" onclick="toggleJoyWidget()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4" fill="currentColor" fill-opacity=".28"/></svg><span>平移摇杆</span></div>
+      <div class="tile ${f.zoom>1.05?'on':''}" onclick="quickZoom()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg><span>${f.zoom>1.05?'复位 1×':'缩放 2×'}</span></div>
+      <div class="tile" onclick="togglePip()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="4" width="20" height="16" rx="2"/><rect x="11" y="11" width="9" height="7" rx="1.5" fill="currentColor" fill-opacity=".35"/></svg><span>画中画</span></div>
+      <div class="tile dng" onclick="toggleMenu();goHome();toast('已断开连接')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg><span>断开连接</span></div>
+    </div>
+    <div class="mtabs">
+      ${[['disp','显示器'],['qual','画质'],['aud','音频'],['ctl','操控']].map(([k,lb])=>`<div class="mtab ${tab===k?'on':''}" onclick="A.full.menuTab='${k}';render()">${lb}</div>`).join('')}
+    </div>
+    ${tabBody}
   </div>`;
 }
 
@@ -2623,23 +3615,76 @@ function keyLabel(k) {
   if (k.length === 1 && A.mods.Shift && SHIFTED[k]) return SHIFTED[k];
   return k;
 }
+const EXT_PAGES = {
+  nav: [
+    ['Home','k','Home'], ['↑','k','↑','acc'], ['End','k','End'], ['PgUp','k','PgUp'],
+    ['←','k','←','acc'], ['↓','k','↓','acc'], ['→','k','→','acc'], ['PgDn','k','PgDn'],
+    ['Alt+Tab','m','Alt + Tab'], ['Win+D','m','Win + D'], ['任务管理','m','Ctrl + Shift + Esc'], ['Ctrl+Alt+Del','m','Ctrl + Alt + Del','dng'],
+  ],
+  fn: Array.from({ length: 12 }, (_, i) => [`F${i+1}`, 'k', `F${i+1}`]),
+  num: [
+    ['7','t','7'], ['8','t','8'], ['9','t','9'], ['⌫','k','Bksp'],
+    ['4','t','4'], ['5','t','5'], ['6','t','6'], ['/','t','/'],
+    ['1','t','1'], ['2','t','2'], ['3','t','3'], ['*','t','*'],
+    ['0','t','0'], ['.','t','.'], ['-','t','-'], ['Enter','k','Enter','acc'],
+  ],
+};
 function kbarHtml() {
-  const f = A.full;
+  const f = A.full, isPort = A.form === 'portrait';
+  const modCls = m => A.mods[m] === 2 ? 'lock' : A.mods[m] === 1 ? 'on' : '';
   const pk = () => `<div class="pk">${PCK.map(r => `<div class="r">${r.map(k => {
     const mod = MODS.includes(k), st = mod ? A.mods[k] : 0;
     const cls = st === 2 ? 'lock' : st === 1 || (k === 'Caps' && A.caps) ? 'on' : '';
     const flex = k === 'Space' ? 'flex:5' : ['Bksp', 'Tab', 'Caps', 'Enter', 'Shift'].includes(k) ? 'flex:1.6' : '';
     return `<div class="kc ${cls}" style="${flex}" data-key="${esc(k)}">${esc(keyLabel(k))}</div>`;
   }).join('')}</div>`).join('')}</div>`;
-  return `<div class="kbar glass dk ${f.pckb ? 'pc' : ''}" data-k="kbar">
-    <div class="r">
-      ${[['Copy', t('kCopy')], ['Paste', t('kPaste')], ['Undo', t('kUndo')], ['All', t('kAll')]].map(([k, lb]) => `<div class="kc" onclick="chord('${k}')">${lb}</div>`).join('')}
-      <span class="hair"></span>
-      <div class="kc ic ${f.ime ? 'on' : ''}" title="${esc(t('kPhoneKb'))}" onclick="toggleIme()">${ic('kbd')}</div>
-      <div class="kc ic ${f.pckb ? 'on' : ''}" title="${esc(t('kPcKb'))}" onclick="togglePcKb()">${ic(f.pckb ? 'up' : 'down')}</div>
+  const extPortrait = () => `
+    <div class="ext-tabs">
+      ${[['nav','导航 & 组合键'],['fn','F1 - F12'],['num','数字小键盘']].map(([k,lb])=>`<button class="ext-tab ${f.extTab===k?'on':''}" onclick="A.full.extTab='${k}';render()">${lb}</button>`).join('')}
     </div>
-    ${f.pckb ? pk() : `<div class="r"><input class="draft" id="draft" placeholder="${esc(t('kDraftPh'))}" value="${esc(A.draft)}" oninput="A.draft=this.value;document.getElementById('send').classList.toggle('dis',!this.value)" onkeydown="if(event.key==='Enter'){event.preventDefault();sendDraft(true)}" onfocus="A.full.ime=true" spellcheck="false" autocomplete="off">
-      <div class="kc send ${A.draft ? '' : 'dis'}" id="send" onclick="sendDraft(false)">${t('kSend')}</div><div class="kc ic" title="${esc(t('kSendEnter'))}" onclick="sendDraft(true)">${ic('enter')}</div></div>`}
+    <div class="ext-grid">${EXT_PAGES[f.extTab].map(([lb,tp,val,cls])=>`<div class="ek ${cls||''}" onclick="${tp==='t'?`v2Type('${val}')`:tp==='k'?`pcKey('${val}')`:`toast('已发送 ${val}')`}">${lb}</div>`).join('')}</div>`;
+  const imeHtml = () => `<div class="v2-ime">
+    <div class="ime-r">${[...'qwertyuiop'].map(ch=>`<div class="ik" onclick="v2ImeKey('${ch}')">${A.mods.Shift||A.caps?ch.toUpperCase():ch}</div>`).join('')}</div>
+    <div class="ime-r" style="padding:0 12px">${[...'asdfghjkl'].map(ch=>`<div class="ik" onclick="v2ImeKey('${ch}')">${A.mods.Shift||A.caps?ch.toUpperCase():ch}</div>`).join('')}</div>
+    <div class="ime-r"><div class="ik fn ${modCls('Shift')}" onclick="pcKey('Shift')">⇧</div>${[...'zxcvbnm'].map(ch=>`<div class="ik" onclick="v2ImeKey('${ch}')">${A.mods.Shift||A.caps?ch.toUpperCase():ch}</div>`).join('')}<div class="ik fn" onclick="v2ImeBksp()">⌫</div></div>
+    <div class="ime-r"><div class="ik fn" onclick="v2ImeKey('你好')">中/英</div><div class="ik sp" onclick="v2ImeKey(' ')">空格</div><div class="ik ent" onclick="v2ImeEnter()">回车 ↵</div></div>
+  </div>`;
+  return `<div class="kbar-v2" data-k="kbar">
+    ${f.inputMode === 'draft' && !f.pckb ? `<div class="draft-wrap glass dk">
+      <input class="draft" id="draft" placeholder="${esc(t('kDraftPh'))}" value="${esc(A.draft)}" oninput="A.draft=this.value;document.getElementById('send').classList.toggle('dis',!this.value)" onkeydown="if(event.key==='Enter'){event.preventDefault();sendDraft(true)}" spellcheck="false" autocomplete="off">
+      <div class="kc send ${A.draft ? '' : 'dis'}" id="send" onclick="sendDraft(false)">${t('kSend')}</div>
+      <div class="kc ic" title="${esc(t('kSendEnter'))}" onclick="sendDraft(true)">${ic('enter')}</div>
+    </div>` : ''}
+    <div class="acc-bar">
+      <div class="acc-fix">
+        <div class="ak ${f.inputMode==='direct'?'mode-direct':'mode-draft'}" onclick="toggleInputMode()" title="切换直输 / 草稿模式">${f.inputMode==='direct'?'直输':'草稿'}</div>
+        <div class="ak ${f.pckb?'lock':''}" onclick="togglePcKb()" title="展开功能键 / PC键盘">Fn</div>
+      </div>
+      <div class="acc-sc">
+        <div class="ak" onclick="pcKey('Esc')">Esc</div>
+        <div class="ak" onclick="pcKey('Tab')">Tab</div>
+        <div class="ak ${modCls('Ctrl')}" onclick="pcKey('Ctrl')">Ctrl</div>
+        <div class="ak ${modCls('Alt')}" onclick="pcKey('Alt')">Alt</div>
+        <div class="ak ${modCls('Shift')}" onclick="pcKey('Shift')">Shift</div>
+        <div class="ak ${modCls('Win')}" onclick="pcKey('Win')">Win</div>
+        <div class="ak scrub" id="v2Scrub" title="按住左右滑微调光标">◄ 滑轨 ►</div>
+        <div class="ak" onclick="chord('Copy')">${t('kCopy')}</div>
+        <div class="ak" onclick="chord('Paste')">${t('kPaste')}</div>
+        <div class="ak" onclick="chord('Undo')">${t('kUndo')}</div>
+        <div class="ak" onclick="chord('All')">${t('kAll')}</div>
+        <div class="ak" onclick="pcKey('↑')">↑</div>
+        <div class="ak" onclick="pcKey('↓')">↓</div>
+        <div class="ak" onclick="pcKey('←')">←</div>
+        <div class="ak" onclick="pcKey('→')">→</div>
+        <div class="ak" onclick="toast('已发送 Alt + Tab')">切窗</div>
+        <div class="ak" onclick="toast('已发送 Win + D')">桌面</div>
+        <div class="ak" onclick="toast('已发送 Ctrl + Alt + Del')">CAD</div>
+      </div>
+      <div class="acc-fix">
+        <div class="ak" onclick="toggleKb()" title="收起键盘">${ic('down')}</div>
+      </div>
+    </div>
+    ${f.pckb ? `<div class="v2-ext">${isPort ? extPortrait() : pk()}</div>` : imeHtml()}
   </div>`;
 }
 
@@ -2755,7 +3800,7 @@ function initState() {
     scanning: false, devStuck: false, sweepKey: 0,
     relays: ['relay-sg.example.com', 'relay-hk.example.com'], devices: DEVICES0(), hubBackAt: 0, selfName: '',
     set: { name: '', saved: 0, relay: '', net: { st: 'idle', pct: 0, open: false }, upd: { st: 'idle', pct: 0 } },
-    full: { mode: 'pad', zoom: 1, px: 0, py: 0, menu: false, kb: false, pckb: false, ime: false, idle: false, hud: false, cx: 640, cy: 360 },
+    full: { mode: 'pad', zoom: 1, px: 0, py: 0, menu: false, kb: false, pckb: false, ime: false, idle: false, hud: false, cx: 640, cy: 360, inputMode: 'direct', extTab: 'nav', menuTab: 'disp', privacy: false, showWheel: false, showJoy: false, pip: false, sens: 1.4, wheelPos: null, capPos: { portrait: { nx: 0.5, ny: 0.085, orient: 'h', shape: 'bar', peek: null }, landscape: { nx: 0.5, ny: 0.08, orient: 'h', shape: 'bar', peek: null }, fold: { nx: 0.5, ny: 0.06, orient: 'h', shape: 'bar', peek: null }, tablet: { nx: 0.5, ny: 0.06, orient: 'h', shape: 'bar', peek: null } } },
     q: { res: 'auto', fps: 'auto', br: 'auto', aq: 'std', ch: 'stereo', relayOnly: false, back: 100, spkr: 100, backOff: false, spkrOff: false, backNz: 100, spkrNz: 100 },
     mods: { Shift: 0, Ctrl: 0, Alt: 0, Win: 0 }, caps: false, draft: '', ctx: null, scroll: { code: 0 },
   };
@@ -2964,19 +4009,7 @@ function makeConn(d) {
   const mons = d.mons === 3 ? [M1(), M2(), M3()] : d.mons === 2 ? [M1(), M2()] : d.mons === 1 ? [M1()] : [];
   let wins = d.mons ? WINS0().map(w => ({ ...w, mon: Math.min(w.mon, mons.length - 1) })) : [];
   if (d.mons === 1) wins = wins.filter(w => w.kind !== 'ntp' && w.kind !== 'ggl' && w.id !== 'w9');
-  return { dev: d, phase: 'connecting', mons, cur: 0, wins, z: wins.map(w => w.id), sel: null, pin: null, t0: Date.now(), tok: Math.random(), privacy: false };
-}
-function togglePrivacy() {
-  if (!C) return;
-  if (!C.dev.remembered) return toast(t('pvToastNoPerm'));
-  if (!C.privacy && C.dev.driver !== 'ok') return toast(t('pvToastNeedDriver'));
-  C.privacy = !C.privacy;
-  toast(t(C.privacy ? 'pvToastOn' : 'pvToastOff'));
-}
-function toggleAutoPrivacy() {
-  if (!C || !C.dev.remembered) return;
-  C.dev.autoPrivacy = !C.dev.autoPrivacy;
-  render();
+  return { dev: d, phase: 'connecting', mons, cur: 0, wins, z: wins.map(w => w.id), sel: null, pin: null, t0: Date.now(), tok: Math.random() };
 }
 function connect(id) {
   const d = dev(id);
@@ -2992,19 +4025,7 @@ function runConnect() {
     if (!d.remembered) { C.phase = 'consent'; render(); later(2000, () => alive() && load()); }
     else load();
   });
-  function load() {
-    C.phase = 'loading'; render();
-    later(750, () => {
-      if (!alive()) return;
-      C.phase = 'ok'; C.t0 = Date.now(); A.sweepKey = Date.now();
-      if (d.remembered && d.autoPrivacy && d.driver === 'ok' && C.mons.length) {
-        C.privacy = true;
-        toast(t('pvToastAutoOn'));
-      } else {
-        render();
-      }
-    });
-  }
+  function load() { C.phase = 'loading'; render(); later(750, () => { if (!alive()) return; C.phase = 'ok'; C.t0 = Date.now(); A.sweepKey = Date.now(); render(); }); }
 }
 function reconnect() { C.phase = 'connecting'; C.tok = Math.random(); render(); runConnect(); }
 function disconnect() { C = null; A.prompt = null; A.vd = null; go('devices', true); }
@@ -3084,7 +4105,55 @@ function toggleMode() {
   const f = A.full; f.mode = f.mode === 'pad' ? 'direct' : 'pad';
   toast(f.mode === 'pad' ? t('tModePad') : t('tModeDirect'));
 }
-function toggleKb() { const f = A.full; f.kb = !f.kb; f.pckb = false; f.menu = false; render(); }
+function toggleKb() { const f = A.full; f.kb = !f.kb; f.ime = f.kb; f.pckb = false; f.menu = false; render(); if (f.kb && f.inputMode === 'draft') document.getElementById('draft')?.focus(); }
+function toggleInputMode() { const f = A.full; f.inputMode = f.inputMode === 'direct' ? 'draft' : 'direct'; f.pckb = false; render(); toast(f.inputMode === 'direct' ? '直输模式：打字实时上屏' : '草稿模式：编完一键发送'); if (f.inputMode === 'draft') document.getElementById('draft')?.focus(); }
+function v2Type(ch) { typeText(ch); render(); }
+function v2ImeKey(ch) {
+  const c = A.mods.Shift || A.caps ? ch.toUpperCase() : ch;
+  if (A.full.inputMode === 'draft') { A.draft += c; for (const m of MODS) if (A.mods[m] === 1) A.mods[m] = 0; render(); document.getElementById('draft')?.focus(); return; }
+  const held = MODS.filter(m => m !== 'Shift' && A.mods[m]);
+  if (held.length) { toast(`已发送 ${[...held, c.toUpperCase()].join(' + ')}`); for (const m of MODS) if (A.mods[m] === 1) A.mods[m] = 0; render(); return; }
+  typeText(c); for (const m of MODS) if (A.mods[m] === 1) A.mods[m] = 0; render();
+}
+function v2ImeBksp() { if (A.full.inputMode === 'draft' && A.draft) { A.draft = A.draft.slice(0, -1); render(); return; } backspace(); render(); }
+function v2ImeEnter() { if (A.full.inputMode === 'draft' && A.draft) { sendDraft(true); return; } pressEnter(); render(); }
+function cycleMon() { if (!C || !C.mons.length) return; pickMon((C.cur + 1) % C.mons.length); }
+function togglePrivacy() { A.full.privacy = !A.full.privacy; render(); toast(A.full.privacy ? '隐私屏已开启（被控端黑屏）' : '隐私屏已关闭'); }
+function toggleWheelWidget() { A.full.showWheel = !A.full.showWheel; render(); toast(A.full.showWheel ? '已开启辅助滚轮（中心可拖动）' : '已隐藏辅助滚轮'); }
+function toggleJoyWidget() { A.full.showJoy = !A.full.showJoy; render(); toast(A.full.showJoy ? '已开启平移摇杆' : '已隐藏平移摇杆'); }
+function quickZoom() { if (A.full.zoom > 1.05) resetZoom(); else { A.full.zoom = 2.0; applyZoom(); render(); } }
+function togglePip() { A.full.pip = !A.full.pip; A.full.menu = false; render(); }
+function setCapShape(shape, orient) { const cs = capSt(); cs.peek = null; cs.shape = shape; cs.orient = orient; A.full.menu = false; render(); }
+function resetCapPos() { const cs = capSt(); cs.nx = 0.5; cs.ny = A.form === 'portrait' ? 0.085 : 0.08; cs.orient = 'h'; cs.shape = 'bar'; cs.peek = null; A.full.menu = false; render(); toast('胶囊已复位至顶部中央'); }
+function togglePeek() {
+  const cs = capSt();
+  if (cs.peek) { cs.peek = null; } else {
+    const dL = cs.nx, dR = 1 - cs.nx, dT = cs.ny, dB = 1 - cs.ny, m = Math.min(dL, dR, dT, dB);
+    cs.peek = m === dL ? 'l' : m === dR ? 'r' : m === dT ? 't' : 'b';
+    toast('已半藏至边缘，轻点细条展开');
+  }
+  render();
+}
+let capJustDragged = false;
+function capClick(fn) { if (capJustDragged) return; fn(); }
+function positionCapsule() {
+  const cap = document.getElementById('cap'), fv = document.getElementById('fullv');
+  if (!cap || !fv) return;
+  const cs = capSt(), sw = fv.clientWidth || 390, sh = fv.clientHeight || 812;
+  const cw = cap.offsetWidth, ch = cap.offsetHeight;
+  const pad = cs.peek ? 0 : 10, topPad = cs.peek ? 0 : (A.form === 'portrait' ? 42 : 10);
+  let x, y;
+  if (cs.peek === 'l') { x = 0; y = Math.max(48, Math.min(sh - ch - 48, cs.ny * sh - ch / 2)); }
+  else if (cs.peek === 'r') { x = sw - cw; y = Math.max(48, Math.min(sh - ch - 48, cs.ny * sh - ch / 2)); }
+  else if (cs.peek === 't') { y = 0; x = Math.max(48, Math.min(sw - cw - 48, cs.nx * sw - cw / 2)); }
+  else if (cs.peek === 'b') { y = sh - ch; x = Math.max(48, Math.min(sw - cw - 48, cs.nx * sw - cw / 2)); }
+  else {
+    x = Math.max(pad, Math.min(sw - cw - pad, cs.nx * sw - cw / 2));
+    y = Math.max(topPad, Math.min(sh - ch - pad, cs.ny * sh - ch / 2));
+  }
+  cap.dataset.x = Math.round(x); cap.dataset.y = Math.round(y);
+  cap.style.transform = `translate3d(${Math.round(x)}px,${Math.round(y)}px,0)`;
+}
 function toggleMenu() { const f = A.full; f.menu = !f.menu; f.kb = false; render(); }
 function toggleIme() { const f = A.full; f.ime = !f.ime; f.pckb = false; render(); if (f.ime) document.getElementById('draft')?.focus(); else document.activeElement?.blur(); }
 function togglePcKb() { const f = A.full; f.pckb = !f.pckb; f.ime = false; render(); }
@@ -3192,7 +4261,7 @@ document.addEventListener('pointerdown', e => {
     PTR = { id: e.pointerId, y0: e.clientY, dy: 0 }; ptrDragged = false;
   }
   const fv = e.target.closest('#fullv');
-  const key = e.target.closest('.kbar .pk .kc');
+  const key = e.target.closest('.kbar .pk .kc, .kbar-v2 .pk .kc');
   if (key) { e.preventDefault(); const k = key.dataset.key; key.classList.add('down'); pcKey(k); if (!MODS.includes(k) && k !== 'Caps') KR = setTimeout(function rep() { pcKey(k); KR = setTimeout(rep, 45); }, 400); return; }
   if (!fv) return;
   armIdle();
@@ -3200,7 +4269,7 @@ document.addEventListener('pointerdown', e => {
   if (joy) { const r = joy.getBoundingClientRect(); J = { cx: r.left + r.width / 2, cy: r.top + r.height / 2, s: r.width / joy.offsetWidth, ox: 0, oy: 0 }; joyLoop(); e.preventDefault(); return; }
   const wa = e.target.closest('.wheel .a');
   if (wa) { e.preventDefault(); const d = wa.dataset.dir; wa.parentElement.classList.add('act'); wheelStep(d); WH = setTimeout(function rep() { wheelStep(d); WH = setTimeout(rep, 110); }, 320); return; }
-  if (e.target.closest('.cap, .menu, .kbar, .prompt, .wheel')) return;
+  if (e.target.closest('.cap, .menu, .menu-mask-v2, .kbar, .kbar-v2, .prompt, .wheel, .pip-bg')) return;
   if (e.button === 2) return;
   G = { id: e.pointerId, x: e.clientX, y: e.clientY, sx: A.full.cx, sy: A.full.cy, moved: false, long: false };
   if (A.full.mode === 'direct') moveTo(e.clientX, e.clientY);
@@ -3222,7 +4291,7 @@ document.addEventListener('pointermove', e => {
   const dx = e.clientX - G.x, dy = e.clientY - G.y;
   if (!G.moved && Math.hypot(dx, dy) > 6) { G.moved = true; clearTimeout(G.lt); }
   if (!G.moved) return;
-  if (A.full.mode === 'pad') { const r = pcRect(), k = curDim()[0] / r.width * 1.4; setCursor(G.sx + dx * k, G.sy + dy * k); }
+  if (A.full.mode === 'pad') { const r = pcRect(), k = curDim()[0] / r.width * (A.full.sens || 1.4); setCursor(G.sx + dx * k, G.sy + dy * k); }
   else moveTo(e.clientX, e.clientY);
 });
 document.addEventListener('pointerup', e => {
@@ -3408,6 +4477,1823 @@ if (EMBED) {
   parent.postMessage({ rc: 'hello', theme: curThemeId(), lang, form: 'portrait' }, '*');
 }
 initState(); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; document.title = t('docTitle'); renderTopSegs(); fitDevice(); render();
+
+/* ============ V2 流体胶囊拖拽 / 滚轮拖动 / 滑轨 / 每次 render 后自动定位 ============ */
+(function initV2Runtime() {
+  const origRender = render;
+  render = function() {
+    origRender();
+    if (A.layer === 'full') positionCapsule();
+  };
+
+  let CAPD = null, WD = null, SCRUB = null, PIPD = null;
+  function snapEdge(x, y, cw, ch, sw, sh) {
+    const th = 26;
+    if (x <= th) return 'l';
+    if (sw - (x + cw) <= th) return 'r';
+    if (y <= th + (A.form === 'portrait' ? 32 : 8)) return 't';
+    if (sh - (y + ch) <= th) return 'b';
+    return null;
+  }
+
+  document.addEventListener('pointerdown', e => {
+    const cap = e.target.closest('#cap');
+    if (cap) {
+      armIdle();
+      const cs = capSt();
+      if (cs.peek) { cs.peek = null; render(); return; }
+      const fv = document.getElementById('fullv'); if (!fv) return;
+      const fr = fv.getBoundingClientRect(), scale = fr.width / fv.offsetWidth;
+      CAPD = { id: e.pointerId, sx: e.clientX, sy: e.clientY, ox: +(cap.dataset.x || 0), oy: +(cap.dataset.y || 0), scale, moved: false };
+      return;
+    }
+    const wd = e.target.closest('#wdrag');
+    if (wd) {
+      e.stopPropagation();
+      const w = document.getElementById('wheel'), fv = document.getElementById('fullv');
+      if (w && fv) {
+        const wr = w.getBoundingClientRect(), fr = fv.getBoundingClientRect(), sc = fr.width / fv.offsetWidth;
+        WD = { id: e.pointerId, sx: e.clientX, sy: e.clientY, ox: (wr.left - fr.left) / sc, oy: (wr.top - fr.top) / sc, sc };
+      }
+      return;
+    }
+    const sc = e.target.closest('#v2Scrub');
+    if (sc) { e.stopPropagation(); sc.classList.add('act'); SCRUB = { id: e.pointerId, x: e.clientX }; return; }
+    const pw = e.target.closest('#pipWin');
+    if (pw && !e.target.closest('button')) {
+      const fv = document.getElementById('fullv'), pr = pw.getBoundingClientRect(), fr = fv.getBoundingClientRect(), s0 = fr.width / fv.offsetWidth;
+      PIPD = { id: e.pointerId, sx: e.clientX, sy: e.clientY, ox: (pr.left - fr.left) / s0, oy: (pr.top - fr.top) / s0, sc: s0 };
+    }
+  }, true);
+
+  document.addEventListener('pointermove', e => {
+    if (CAPD && e.pointerId === CAPD.id) {
+      const dx = (e.clientX - CAPD.sx) / CAPD.scale, dy = (e.clientY - CAPD.sy) / CAPD.scale;
+      if (!CAPD.moved && Math.hypot(dx, dy) < 6) return;
+      CAPD.moved = true;
+      const cap = document.getElementById('cap'), fv = document.getElementById('fullv');
+      if (!cap || !fv) return;
+      cap.classList.add('dragging');
+      const sw = fv.clientWidth, sh = fv.clientHeight, cw = cap.offsetWidth, ch = cap.offsetHeight;
+      const nx = Math.max(4, Math.min(sw - cw - 4, CAPD.ox + dx));
+      const ny = Math.max(4, Math.min(sh - ch - 4, CAPD.oy + dy));
+      cap.dataset.x = Math.round(nx); cap.dataset.y = Math.round(ny);
+      cap.style.transform = `translate3d(${Math.round(nx)}px,${Math.round(ny)}px,0)`;
+      const ed = snapEdge(nx, ny, cw, ch, sw, sh);
+      ['l','r','t','b'].forEach(k => document.getElementById('snap-' + k)?.classList.toggle('show', ed === k));
+      return;
+    }
+    if (WD && e.pointerId === WD.id) {
+      const w = document.getElementById('wheel'), fv = document.getElementById('fullv');
+      if (!w || !fv) return;
+      const x = Math.max(6, Math.min(fv.clientWidth - w.offsetWidth - 6, WD.ox + (e.clientX - WD.sx) / WD.sc));
+      const y = Math.max(6, Math.min(fv.clientHeight - w.offsetHeight - 6, WD.oy + (e.clientY - WD.sy) / WD.sc));
+      w.style.left = x + 'px'; w.style.top = y + 'px'; w.style.right = 'auto'; w.style.bottom = 'auto';
+      A.full.wheelPos = { x: Math.round(x), y: Math.round(y) };
+      return;
+    }
+    if (SCRUB && e.pointerId === SCRUB.id) {
+      if (Math.abs(e.clientX - SCRUB.x) >= 16) {
+        const dir = e.clientX > SCRUB.x ? '→' : '←';
+        SCRUB.x = e.clientX;
+        toast('光标微调 ' + dir);
+      }
+      return;
+    }
+    if (PIPD && e.pointerId === PIPD.id) {
+      const pw = document.getElementById('pipWin'), fv = document.getElementById('fullv');
+      if (!pw || !fv) return;
+      const x = Math.max(6, Math.min(fv.clientWidth - pw.offsetWidth - 6, PIPD.ox + (e.clientX - PIPD.sx) / PIPD.sc));
+      const y = Math.max(6, Math.min(fv.clientHeight - pw.offsetHeight - 6, PIPD.oy + (e.clientY - PIPD.sy) / PIPD.sc));
+      pw.style.left = x + 'px'; pw.style.top = y + 'px'; pw.style.right = 'auto'; pw.style.bottom = 'auto';
+    }
+  });
+
+  function endV2Ptr(e) {
+    if (CAPD && e.pointerId === CAPD.id) {
+      const moved = CAPD.moved; CAPD = null;
+      ['l','r','t','b'].forEach(k => document.getElementById('snap-' + k)?.classList.remove('show'));
+      const cap = document.getElementById('cap'), fv = document.getElementById('fullv');
+      if (cap) cap.classList.remove('dragging');
+      if (moved && cap && fv) {
+        const sw = fv.clientWidth, sh = fv.clientHeight, cw = cap.offsetWidth, ch = cap.offsetHeight;
+        const x = +(cap.dataset.x || 0), y = +(cap.dataset.y || 0), cs = capSt();
+        const ed = snapEdge(x, y, cw, ch, sw, sh);
+        if (ed === 'l' || ed === 'r') {
+          cs.nx = ed === 'l' ? 0.04 : 0.96; cs.ny = (y + ch / 2) / sh;
+          if (cs.shape === 'bar') cs.orient = 'v';
+          if (A.full.capEdgeHide !== false) {
+            cs.peek = ed;
+            toast('已贴边缩为光条 · 轻触弹回');
+          } else {
+            cs.peek = null;
+            toast(ed === 'l' ? '贴左磁吸 · 自动竖排' : '贴右磁吸 · 自动竖排');
+          }
+        } else if (ed === 't' || ed === 'b') {
+          cs.nx = (x + cw / 2) / sw; cs.ny = ed === 't' ? (A.form === 'portrait' ? 0.085 : 0.08) : 0.94;
+          if (cs.shape === 'bar') cs.orient = 'h';
+          if (A.full.capEdgeHide !== false) {
+            cs.peek = ed;
+            toast('已贴边缩为光条 · 轻触弹回');
+          } else {
+            cs.peek = null;
+            toast(ed === 't' ? '贴顶磁吸 · 自动横排' : '贴底磁吸 · 拇指区');
+          }
+        } else {
+          cs.peek = null;
+          cs.nx = (x + cw / 2) / sw; cs.ny = (y + ch / 2) / sh;
+        }
+        capJustDragged = true; setTimeout(() => { capJustDragged = false; }, 120);
+        render();
+      }
+    }
+    if (WD && e.pointerId === WD.id) WD = null;
+    if (SCRUB && e.pointerId === SCRUB.id) { SCRUB = null; document.getElementById('v2Scrub')?.classList.remove('act'); }
+    if (PIPD && e.pointerId === PIPD.id) PIPD = null;
+  }
+  document.addEventListener('pointerup', endV2Ptr);
+  document.addEventListener('pointercancel', endV2Ptr);
+
+  document.addEventListener('dblclick', e => {
+    if (!e.target.closest('#capGrip')) return;
+    const cs = capSt(); cs.peek = null;
+    if (cs.shape === 'bar' && cs.orient === 'h') { cs.orient = 'v'; toast('胶囊：竖排'); }
+    else if (cs.shape === 'bar' && cs.orient === 'v') { cs.shape = 'orb'; toast('胶囊：极简圆球'); }
+    else { cs.shape = 'bar'; cs.orient = 'h'; toast('胶囊：横排'); }
+    render();
+  });
+
+  document.addEventListener('click', e => {
+    if (e.target.closest('#capOrb') && !capJustDragged) {
+      capSt().shape = 'bar'; render();
+    }
+  });
+
+  window.addEventListener('resize', () => { if (A.layer === 'full') requestAnimationFrame(positionCapsule); });
+})();
+
+
+
+/* ================= P2 FULL-EDITION UPGRADES ================= */
+(function initP2() {
+  // 1. Expand quality options (include 90 fps & 5M bitrate)
+  QOPT.fps = ['auto', '30', '60', '90', '120', '144'];
+  QOPT.br = ['auto', '5M', '10M', '20M', '40M', '80M'];
+
+  // 2. Extend state safely
+  function ensureP2State() {
+    if (!A || !A.full) return;
+    if (A.full.menuPage === undefined) A.full.menuPage = 'root';
+    if (A.full.kbTab === undefined) A.full.kbTab = 'ime';
+    if (A.full.autoPrivacy === undefined) A.full.autoPrivacy = false;
+    if (A.full.lockOnDisc === undefined) A.full.lockOnDisc = true;
+    if (A.full.gamepad === undefined) A.full.gamepad = false;
+    if (A.full.gpEdit === undefined) A.full.gpEdit = false;
+    if (A.full.gpOpacity === undefined) A.full.gpOpacity = 78;
+    if (A.full.gpHaptic === undefined) A.full.gpHaptic = true;
+    if (A.full.gpSel === undefined) A.full.gpSel = 'dpad';
+    if (!A.full.gpLayout) {
+      A.full.gpLayout = {
+        dpad:    { x: 18, y: 74, s: 1.0, hidden: false, label: '方向键' },
+        lstick:  { x: 30, y: 54, s: 0.9, hidden: false, label: '左摇杆' },
+        abxy:    { x: 82, y: 74, s: 1.0, hidden: false, label: 'ABXY' },
+        rstick:  { x: 70, y: 54, s: 0.9, hidden: false, label: '右摇杆' },
+        bumpers: { x: 50, y: 88, s: 1.0, hidden: false, label: '肩键 LB/RB' },
+      };
+    }
+    if (A.vd && A.vd.hzCustom === undefined) A.vd.hzCustom = false;
+  }
+  ensureP2State();
+
+  // Monochrome minimal SVG icons for P2
+  const P2IC = {
+    disp: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="13" rx="2.5"/><path d="M8 20h8M12 17v3"/></svg>',
+    qual: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="4" y1="6" x2="20" y2="6"/><circle cx="9" cy="6" r="2.2" fill="currentColor"/><line x1="4" y1="12" x2="20" y2="12"/><circle cx="15" cy="12" r="2.2" fill="currentColor"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="10" cy="18" r="2.2" fill="currentColor"/></svg>',
+    gp:   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="12" rx="6"/><path d="M7 12h4M9 10v4"/><circle cx="15.5" cy="11" r=".8" fill="currentColor"/><circle cx="17.5" cy="13" r=".8" fill="currentColor"/></svg>',
+    sec:  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.5-3 8.2-7 10-4-1.8-7-5.5-7-10V6l7-3z"/></svg>',
+    chev: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 6 15 12 9 18"/></svg>',
+    lock: '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>',
+    plus: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>',
+  };
+
+  // 3. 3-mode touch cycling (触控板 -> 触屏 -> 多点触控)
+  window.toggleMode = function() {
+    const f = A.full;
+    const order = ['pad', 'direct', 'multi'];
+    f.mode = order[(order.indexOf(f.mode) + 1) % order.length];
+    const lbl = { pad: '触控板模式（相对移动）', direct: '触屏模式（指哪点哪）', multi: '多点触控（双指缩放/右键）' }[f.mode];
+    toast(lbl);
+    render();
+  };
+
+  // 4. Reset menuPage to root when opening menu
+  const _origToggleMenu = window.toggleMenu;
+  window.toggleMenu = function() {
+    ensureP2State();
+    if (!A.full.menu) A.full.menuPage = 'root';
+    A.full.gpEdit = false;
+    _origToggleMenu();
+  };
+
+  // 5. Pull window from another monitor to current monitor
+  window.p2PullWin = function(wid) {
+    const w = C && C.wins.find(x => x.id === wid);
+    if (!w) return;
+    w.mon = C.cur; w.min = false;
+    C.z = [w.id, ...C.z.filter(id => id !== w.id)];
+    const mName = C.mons[C.cur]?.title || ('屏幕 ' + (C.cur + 1));
+    toast(`已将「${w.title}」拉到 ${mName}`);
+    render();
+  };
+
+  // 6. Privacy Screen 1:1 PC toolbar.rs logic
+  window.p2TogglePrivacy = function() {
+    ensureP2State();
+    A.full.privacy = !A.full.privacy;
+    if (A.full.privacy) A.full.lockOnDisc = true;
+    toast(A.full.privacy ? '隐私屏已开启 · 断开将自动锁屏' : '隐私屏已关闭');
+    render();
+  };
+  window.p2ToggleAutoPrivacy = function() {
+    ensureP2State();
+    A.full.autoPrivacy = !A.full.autoPrivacy;
+    toast(A.full.autoPrivacy ? '下次连接此电脑将自动开启隐私屏' : '已关闭连接自动隐私屏');
+    render();
+  };
+  window.p2ToggleLockOnDisc = function() {
+    ensureP2State();
+    if (A.full.privacy) { toast('隐私屏开启时强制锁定断开锁屏'); return; }
+    A.full.lockOnDisc = !A.full.lockOnDisc;
+    render();
+  };
+
+  // 7. Virtual Gamepad controls & Layout Editor
+  window.p2ToggleGamepad = function() {
+    ensureP2State();
+    A.full.gamepad = !A.full.gamepad;
+    if (!A.full.gamepad) A.full.gpEdit = false;
+    toast(A.full.gamepad ? '虚拟手柄已显示' : '虚拟手柄已隐藏');
+    render();
+  };
+  window.p2StartGpEdit = function() {
+    ensureP2State();
+    A.full.gamepad = true;
+    A.full.gpEdit = true;
+    A.full.menu = false;
+    toast('拖动键位调整位置 · 点击选中可缩放或隐藏');
+    render();
+  };
+  window.p2GpScale = function(delta) {
+    const g = A.full.gpLayout[A.full.gpSel];
+    if (!g) return;
+    g.s = Math.max(0.65, Math.min(1.45, +(g.s + delta).toFixed(2)));
+    render();
+  };
+  window.p2GpToggleVis = function() {
+    const g = A.full.gpLayout[A.full.gpSel];
+    if (!g) return;
+    g.hidden = !g.hidden;
+    render();
+  };
+  window.p2GpReset = function() {
+    A.full.gpLayout = null;
+    ensureP2State();
+    toast('手柄键位已恢复默认');
+    render();
+  };
+
+  function gpOverlayHtml() {
+    ensureP2State();
+    const f = A.full;
+    if (!f.gamepad) return '';
+    const L = f.gpLayout, ed = f.gpEdit, op = (f.gpOpacity / 100).toFixed(2);
+    const grp = (k, inner) => {
+      const g = L[k];
+      if (!ed && g.hidden) return '';
+      return `<div class="p2-gp-grp ${ed && f.gpSel === k ? 'sel' : ''} ${g.hidden ? 'hidden-grp' : ''}" data-gp="${k}" style="left:${g.x}%;top:${g.y}%;--s:${g.s};opacity:${op}">${inner}</div>`;
+    };
+    const edBar = ed ? `<div class="p2-gp-edbar" onclick="event.stopPropagation()">
+      <span style="opacity:.75">${L[f.gpSel]?.label || '键位'}</span>
+      <button onclick="p2GpScale(-0.1)">－</button>
+      <button onclick="p2GpScale(0.1)">＋</button>
+      <button onclick="p2GpToggleVis()">${L[f.gpSel]?.hidden ? '显示' : '隐藏'}</button>
+      <button onclick="p2GpReset()">重置</button>
+      <button class="pri" onclick="A.full.gpEdit=false;toast('键位布局已保存');render()">完成</button>
+    </div>` : '';
+    return `${edBar}<div class="p2-gp-layer ${ed ? 'editing' : ''}" id="p2GpLayer">
+      ${grp('dpad', `<div class="p2-gp-pad"><b style="left:37px;top:0">▲</b><b style="left:37px;bottom:0">▼</b><b style="left:0;top:37px">◀</b><b style="right:0;top:37px">▶</b></div>`)}
+      ${grp('lstick', `<div class="p2-gp-stick"><i></i></div>`)}
+      ${grp('abxy', `<div class="p2-gp-abxy"><b style="left:39px;top:0">Y</b><b style="left:39px;bottom:0">A</b><b style="left:0;top:39px">X</b><b style="right:0;top:39px">B</b></div>`)}
+      ${grp('rstick', `<div class="p2-gp-stick"><i></i></div>`)}
+      ${grp('bumpers', `<div class="p2-gp-bump"><b>LB</b><b>LT</b><b>RT</b><b>RB</b></div>`)}
+    </div>`;
+  }
+
+  // 8. Override fullHtml to clean 5-button capsule + 3-mode label + Gamepad overlay
+  const _origFullHtml = window.fullHtml;
+  window.fullHtml = function(anim) {
+    ensureP2State();
+    let h = _origFullHtml(anim);
+    const f = A.full;
+    // Update mode label for 'multi'
+    if (f.mode === 'multi') {
+      h = h.replace(ic('touch') + `<span class="cap-t">${t('directTouch')}</span>`, ic('touch') + `<span class="cap-t">多点触控</span>`);
+    }
+    // Remove 6-dot drag grip (whole capsule is directly draggable; keep '<' as leftmost Back)
+    h = h.replace(/<div class="cap-grip"[\s\S]*?<\/div>/, '');
+    // Remove extra peek button on capsule to keep ultra-clean Apple bar
+    h = h.replace(/<div class="b lp ic" title="贴边半藏"[\s\S]*?<\/div>/, '');
+    // Inject Virtual Gamepad overlay inside #fullv before closing </div>
+    const gp = gpOverlayHtml();
+    if (gp) {
+      const idx = h.lastIndexOf('</div>' + promptHtml(true));
+      if (idx !== -1) h = h.slice(0, idx) + gp + h.slice(idx);
+    }
+    return h;
+  };
+
+  // 9. Override menuHtml with Apple Control Center 1+4 architecture
+  window.menuHtml = function() {
+    ensureP2State();
+    const c = C, f = A.full, pg = f.menuPage || 'root';
+    const vol = (k, lbl) => {
+      const on = audOn(k), v = audShown(k);
+      return `<div class="aud p2-aud-row"><div class="vol" data-aud="${k}"><span class="spk lp ${on ? '' : 'off'}" onclick="audToggle('${k}')">${ic(on ? 'spk' : 'spkOff')}</span><span class="aud-lbl">${lbl}</span><input type="range" min="0" max="100" value="${v}" style="--p:${v}" oninput="audVol('${k}',+this.value)"><span class="pct">${v}%</span></div></div>`;
+    };
+    const otherWins = c.wins.filter(w => w.mon !== c.cur);
+    const qSum = `${qLabel(A.q.res)} · ${A.q.fps === 'auto' ? '自动' : A.q.fps + 'fps'}`;
+
+    if (pg === 'root') {
+      const monSeg = `<div class="mseg" data-glide="p2-mon"><i class="thumb"></i>${c.mons.map((m, i) => `<span class="${c.cur === i ? 'on' : ''}" onclick="pickMon(${i})">${esc(m.title)}</span>`).join('')}</div>`;
+      return `<div class="menu glass dk p2-menu" data-k="menu" onclick="event.stopPropagation()">
+        <div class="p2-mhd">
+          <div class="p2-mhd-l"><span class="dot g"></span><span class="p2-mhd-title">${esc(devName(c.dev))}</span></div>
+          <span class="p2-mhd-stat">${A.q.fps === 'auto' ? '60' : A.q.fps} fps · 8 ms</span>
+        </div>
+        <div class="p2-subhd"><span>当前显示器</span><span class="p2-link" onclick="A.full.menuPage='disp';render()">管理 ${P2IC.chev}</span></div>
+        <div class="p2-mon-row">${monSeg}<div class="p2-add-ico" title="新建虚拟屏" onclick="openVd()">${P2IC.plus}</div></div>
+        <div class="p2-sep"></div>
+        <div class="p2-subhd"><span>声音</span><span class="p2-link" id="audsum" onclick="A.full.menuPage='aud';render()">${esc(audSummary())} ${P2IC.chev}</span></div>
+        ${vol('spkr', '对方扬声器')}
+        ${vol('back', '传回手机')}
+        <div class="p2-sep"></div>
+        <div class="p2-nav" onclick="A.full.menuPage='disp';render()">
+          <div class="p2-nav-l"><span class="p2-nav-ic">${P2IC.disp}</span><div><div class="p2-nav-t">显示器与虚拟屏</div><div class="p2-nav-s">切屏 · 新建或移除虚拟屏</div></div></div>
+          <div class="p2-nav-r"><span>${c.mons.length} 屏</span>${P2IC.chev}</div>
+        </div>
+        <div class="p2-nav" onclick="A.full.menuPage='qual';render()">
+          <div class="p2-nav-l"><span class="p2-nav-ic">${P2IC.qual}</span><div><div class="p2-nav-t">画面与连接方式</div><div class="p2-nav-s">分辨率 · 帧率 · 码率 · 文字清晰</div></div></div>
+          <div class="p2-nav-r"><span>${esc(qSum)}</span>${P2IC.chev}</div>
+        </div>
+        <div class="p2-nav" onclick="A.full.menuPage='gp';render()">
+          <div class="p2-nav-l"><span class="p2-nav-ic">${P2IC.gp}</span><div><div class="p2-nav-t">虚拟手柄与键位</div><div class="p2-nav-s">Xbox 叠加层 · 自定义按键布局</div></div></div>
+          <div class="p2-nav-r"><span>${f.gamepad ? '已开启' : '已关闭'}</span>${P2IC.chev}</div>
+        </div>
+        <div class="p2-nav" onclick="A.full.menuPage='sec';render()">
+          <div class="p2-nav-l"><span class="p2-nav-ic">${P2IC.sec}</span><div><div class="p2-nav-t">安全与隐私</div><div class="p2-nav-s">隐私屏 · 自动锁屏 · 系统控制</div></div></div>
+          <div class="p2-nav-r"><span>${f.privacy ? '隐私屏开' : '系统控制'}</span>${P2IC.chev}</div>
+        </div>
+        <div class="p2-nav" onclick="A.full.menuPage='kbsc';render()">
+          <div class="p2-nav-l"><span class="p2-nav-ic">${P2IC.disp}</span><div><div class="p2-nav-t">自定义键盘快捷键</div><div class="p2-nav-s">拖拽排序 · 增删按键 · 宽度预览</div></div></div>
+          <div class="p2-nav-r"><span>${(f.scOrder || []).length || 7} 键</span>${P2IC.chev}</div>
+        </div>
+        <div class="p2-sep"></div>
+        <div class="p2-row"><div class="p2-row-l"><div class="p2-row-t">胶囊贴边缩为光条</div><div class="p2-row-s">拖到屏幕边缘自动藏成光条，轻触弹回</div></div><span class="p2-sw ${f.capEdgeHide === true ? 'on' : ''}" onclick="p24ToggleEdgeHide()"></span></div>
+        <div class="p2-sep"></div>
+        <div class="p2-nav" onclick="A.full.menuPage='guide';render()">
+          <div class="p2-nav-l"><span class="p2-nav-ic">${P2IC.qual}</span><div><div class="p2-nav-t">操作指南</div><div class="p2-nav-s">手势说明 · 键盘自定义 · 手柄</div></div></div>
+          <div class="p2-nav-r"><span>${f.mode === 'direct' ? '直触' : '触控板'}</span>${P2IC.chev}</div>
+        </div>
+      </div>`;
+    }
+
+    const subHd = (title, right = '') => `<div class="p2-mhd">
+      <div class="p2-mhd-l"><span class="p2-back" onclick="A.full.menuPage='root';render()">‹ 返回</span><span class="p2-mhd-title">${title}</span></div>
+      ${right}
+    </div>`;
+
+    if (pg === 'disp') {
+      const monRows = c.mons.map((m, i) => `<div class="p2-row">
+        <div class="p2-row-l" style="cursor:pointer" onclick="pickMon(${i})">
+          <div class="p2-row-t">${esc(m.title)} ${c.cur === i ? '<span style="font-size:11px;color:#30d158;margin-left:4px">● 当前</span>' : ''}</div>
+          <div class="p2-row-s">${m.w}×${m.h} · ${m.hz || 60} Hz${m.virt ? ' · 虚拟屏' : ''}</div>
+        </div>
+        ${m.virt ? `<button class="p2-pill-btn dng" onclick="rmVirt(${i})">移除</button>` : `<button class="p2-pill-btn ${c.cur === i ? 'pri' : ''}" onclick="pickMon(${i})">${c.cur === i ? '使用中' : '切换'}</button>`}
+      </div>`).join('');
+      const pullRows = otherWins.length ? otherWins.map(w => `<div class="p2-row">
+        <div class="p2-row-l"><div class="p2-row-t">${esc(w.title)}</div><div class="p2-row-s">位于 ${esc(c.mons[w.mon]?.title || '其他屏')}</div></div>
+        <button class="p2-pill-btn" onclick="p2PullWin('${w.id}')">拉过来</button>
+      </div>`).join('') : `<div class="p2-row-s" style="padding:6px 2px">其他屏幕暂无窗口</div>`;
+      return `<div class="menu glass dk p2-menu" data-k="menu" onclick="event.stopPropagation()">
+        ${subHd('显示器与虚拟屏', `<button class="p2-pill-btn" onclick="openVd()">+ 新建虚拟屏</button>`)}
+        <div class="p2-subhd"><span>所有显示器</span></div>
+        ${monRows}
+        <button class="p2-add-vd-btn" onclick="openVd()">＋ 新建虚拟屏</button>
+      </div>`;
+    }
+
+    if (pg === 'qual') {
+      return `<div class="menu glass dk p2-menu" data-k="menu" onclick="event.stopPropagation()">
+        ${subHd('画面与连接方式')}
+        <div class="mlab">分辨率</div>${mseg('res')}
+        <div class="mlab">帧率 (fps)</div>${mseg('fps')}
+        <div class="mlab">码率上限</div>${mseg('br')}
+        <div class="p2-sep"></div>
+        <div class="p2-row"><div class="p2-row-l"><div class="p2-row-t">文字清晰模式</div><div class="p2-row-s">看代码/文档优先锐利度</div></div><span class="p2-sw ${A.q.text ? 'on' : ''}" onclick="toggleQ('text')"></span></div>
+        <div class="p2-row"><div class="p2-row-l"><div class="p2-row-t">只走中转节点</div><div class="p2-row-s">弱网或校园网直连失败时开启</div></div><span class="p2-sw ${A.q.relay ? 'on' : ''}" onclick="toggleQ('relay')"></span></div>
+        <div class="p2-row"><div class="p2-row-l"><div class="p2-row-t">左上角显示帧率与延迟</div></div><span class="p2-sw ${f.hud ? 'on' : ''}" onclick="toggleHud()"></span></div>
+      </div>`;
+    }
+
+    if (pg === 'aud') {
+      return `<div class="menu glass dk p2-menu" data-k="menu" onclick="event.stopPropagation()">
+        ${subHd('音频编码与声道')}
+        <div class="mlab">编码格式</div>${mseg('aq')}
+        <div class="mlab">声道</div>${mseg('ch')}
+      </div>`;
+    }
+
+    if (pg === 'gp') {
+      return `<div class="menu glass dk p2-menu" data-k="menu" onclick="event.stopPropagation()">
+        ${subHd('虚拟手柄与键位')}
+        <div class="p2-row"><div class="p2-row-l"><div class="p2-row-t">显示虚拟手柄</div><div class="p2-row-s">Xbox 360 映射（D-Pad / 双摇杆 / ABXY / 肩键）</div></div><span class="p2-sw ${f.gamepad ? 'on' : ''}" onclick="p2ToggleGamepad()"></span></div>
+        <div style="margin:8px 0 10px"><button class="p2-action-row" onclick="p2StartGpEdit()"><span>编辑按键布局</span><span style="opacity:.6;font-size:11.5px">拖动 · 缩放 · 显隐 ›</span></button></div>
+        <div class="aud"><div class="mlab">按键透明度</div><div class="vol"><input type="range" min="30" max="100" value="${f.gpOpacity}" style="--p:${Math.round((f.gpOpacity-30)/70*100)}" oninput="A.full.gpOpacity=+this.value;render()"><span class="pct">${f.gpOpacity}%</span></div></div>
+        <div class="p2-row"><div class="p2-row-l"><div class="p2-row-t">按键震动反馈</div></div><span class="p2-sw ${f.gpHaptic ? 'on' : ''}" onclick="A.full.gpHaptic=!A.full.gpHaptic;render()"></span></div>
+        <div class="p2-sep"></div>
+        <div class="p2-row"><div class="p2-row-l"><div class="p2-row-t">ViGEm 虚拟手柄驱动</div><div class="p2-row-s">主机已就绪，支持游戏直连</div></div><span class="p2-vd-badge">已就绪</span></div>
+      </div>`;
+    }
+
+    if (pg === 'ctl') {
+      const cs = capSt();
+      return `<div class="menu glass dk p2-menu" data-k="menu" onclick="event.stopPropagation()">
+        ${subHd('悬浮胶囊与操控')}
+        <div class="mlab">流体胶囊形态（横竖屏独立记忆）</div>
+        <div class="mseg" data-glide="p2-capshape"><i class="thumb"></i>
+          <span class="${cs.shape==='bar'&&cs.orient==='h'?'on':''}" onclick="setCapShape('bar','h')">横排</span>
+          <span class="${cs.shape==='bar'&&cs.orient==='v'?'on':''}" onclick="setCapShape('bar','v')">竖排</span>
+          <span class="${cs.shape==='orb'?'on':''}" onclick="setCapShape('orb','h')">极简圆球</span>
+        </div>
+        <div class="p2-row" style="margin-top:8px"><div class="p2-row-l"><div class="p2-row-t">胶囊贴边缩为光条</div><div class="p2-row-s">拖到屏幕边缘自动藏成光条，轻触弹回</div></div><span class="p2-sw ${f.capEdgeHide !== false ? 'on' : ''}" onclick="p24ToggleEdgeHide()"></span></div>
+        <div class="p2-sep"></div>
+        <div class="aud"><div class="mlab">触控板指针灵敏度</div><div class="vol"><input type="range" min="0.6" max="2.6" step="0.1" value="${f.sens}" style="--p:${Math.round((f.sens-0.6)/2*100)}" oninput="A.full.sens=+this.value;render()"><span class="pct">${f.sens.toFixed(1)}×</span></div></div>
+        <div class="p2-row"><div class="p2-row-l"><div class="p2-row-t">辅助滚轮</div><div class="p2-row-s">右下角悬浮滚轮，单指顺滑滚动</div></div><span class="p2-sw ${f.showWheel ? 'on' : ''}" onclick="toggleWheelWidget()"></span></div>
+        <div class="p2-row"><div class="p2-row-l"><div class="p2-row-t">平移摇杆</div><div class="p2-row-s">左下角悬浮摇杆，放大时平移画面</div></div><span class="p2-sw ${f.showJoy ? 'on' : ''}" onclick="toggleJoyWidget()"></span></div>
+        <div class="p2-sep"></div>
+        <button class="p2-action-row" onclick="togglePip()"><span>进入画中画模式</span><span style="opacity:.55">小窗悬浮</span></button>
+        <button class="p2-action-row" onclick="A.full.menuPage='kbsc';render()"><span>自定义键盘快捷键</span><span style="opacity:.55">拖拽排序 · 增删按键 ›</span></button>
+        <button class="p2-action-row" onclick="resetCapPos()"><span>重置悬浮胶囊位置</span><span style="opacity:.55">顶部中央</span></button>
+      </div>`;
+    }
+
+    if (pg === 'sec') {
+      const lockForced = f.privacy;
+      return `<div class="menu glass dk p2-menu" data-k="menu" onclick="event.stopPropagation()">
+        ${subHd('安全与隐私')}
+        <div class="p2-row"><div class="p2-row-l"><div class="p2-row-t">隐私屏</div><div class="p2-row-s">开启后被控电脑物理屏幕变黑</div></div><span class="p2-sw ${f.privacy ? 'on' : ''}" onclick="p2TogglePrivacy()"></span></div>
+        <div class="p2-row"><div class="p2-row-l"><div class="p2-row-t">连接此电脑时自动开启</div><div class="p2-row-s">下次连入该主机时自动启用隐私屏</div></div><span class="p2-sw ${f.autoPrivacy ? 'on' : ''}" onclick="p2ToggleAutoPrivacy()"></span></div>
+        <div class="p2-row ${lockForced ? 'locked' : ''}"><div class="p2-row-l"><div class="p2-row-t">断开后自动锁屏 ${lockForced ? `<span class="p2-lock-badge">${P2IC.lock} 已锁定</span>` : ''}</div><div class="p2-row-s">${lockForced ? '隐私屏开启时强制锁定，防止断开泄露' : '断开远程会话时自动锁定 Windows'}</div></div><span class="p2-sw ${f.lockOnDisc || lockForced ? 'on' : ''} ${lockForced ? 'disabled' : ''}" onclick="p2ToggleLockOnDisc()"></span></div>
+        <div class="p2-sep"></div>
+        <button class="p2-action-row" onclick="toast('已发送 Ctrl + Alt + Del')"><span>发送 Ctrl + Alt + Del</span><span style="opacity:.55">安全界面</span></button>
+        <button class="p2-action-row" onclick="toast('已在主机打开 PowerShell 终端')"><span>打开远程终端 (PowerShell)</span><span style="opacity:.55">管理员</span></button>
+        <button class="p2-action-row dng" onclick="toggleMenu();goHome();toast('已断开连接')"><span>断开远程连接</span><span>⏻</span></button>
+      </div>`;
+    }
+    return '';
+  };
+
+  // 10. Override vdHtml & createVd (30|60|90|120|144|自定义, dark pill inputs, Apple Liquid Glass)
+  const P2_VD_RES = [['720p',1280,720],['1080p',1920,1080],['2K',2560,1440],['4K',3840,2160],['手机竖',1080,2340]];
+  const P2_VD_HZ = [30, 60, 90, 120, 144];
+  window.p2VdPickRes = function(w, h) { A.vd.w = w; A.vd.h = h; A.vd.err = ''; render(); };
+  window.p2VdPickHz = function(z) { A.vd.hz = z; A.vd.hzCustom = false; A.vd.err = ''; render(); };
+  window.p2VdCustomHz = function() { A.vd.hzCustom = true; A.vd.err = ''; render(); setTimeout(() => document.getElementById('vd-hz')?.focus(), 30); };
+
+  window.vdHtml = function() {
+    ensureP2State();
+    const v = A.vd, c = C, nod = !c.mons.length, drv = c.dev.driver;
+    let drvBlock = '';
+    if (drv === 'installing') drvBlock = `<div class="auto" style="display:flex;gap:10px;align-items:center">${spin()}<div>${t('vdDrvBusy')}<small style="display:block;opacity:.6;font-size:11.5px">${t('vdDrvBusySub')}</small></div></div>`;
+    else if (drv === 'failed') drvBlock = `<div class="auto">${t('vdDrvFail')}<div style="margin-top:8px"><button class="p2-pill-btn pri" onclick="installDriver()">${t('drvRetry')}</button></div></div>`;
+    else if (drv !== 'ok') drvBlock = `<div class="auto">${t('vdDrvMissing')}<div style="margin-top:8px"><button class="p2-pill-btn pri" onclick="installDriver()">${t('drvRemoteInstall')}</button></div></div>`;
+
+    const isHzPreset = !v.hzCustom && P2_VD_HZ.includes(+v.hz);
+    const customBlock = `
+      <div class="mlab">分辨率</div>
+      <div class="mseg" data-glide="vd-res"><i class="thumb"></i>${P2_VD_RES.map(([lb, w, h]) => `<span class="${+v.w === w && +v.h === h ? 'on' : ''}" onclick="p2VdPickRes(${w},${h})">${lb}</span>`).join('')}</div>
+      <div class="p2-vd-wh">
+        <label class="p2-pill-inp"><span>宽</span><input id="vd-w" inputmode="numeric" value="${v.w}" oninput="A.vd.w=this.value"></label>
+        <span style="opacity:.45;font-size:12px">×</span>
+        <label class="p2-pill-inp"><span>高</span><input id="vd-h" inputmode="numeric" value="${v.h}" oninput="A.vd.h=this.value"></label>
+      </div>
+      <div class="mlab">刷新率 (Hz)</div>
+      <div class="mseg" data-glide="vd-hz"><i class="thumb"></i>${P2_VD_HZ.map(z => `<span class="${isHzPreset && +v.hz === z ? 'on' : ''}" onclick="p2VdPickHz(${z})">${z}</span>`).join('')}<span class="${!isHzPreset ? 'on' : ''}" onclick="p2VdCustomHz()">自定义</span></div>
+      ${!isHzPreset ? `<div class="p2-vd-wh"><label class="p2-pill-inp"><span>自定义刷新率 (30–240)</span><input id="vd-hz" inputmode="numeric" value="${v.hz}" oninput="A.vd.hz=this.value"><span>Hz</span></label></div>` : ''}
+      <div style="font-size:11px;color:rgba(235,235,245,.48);margin:2px 2px 10px;line-height:1.45">长边 1280–3840 · 短边 720–2160（横竖皆可）· 30–240 Hz</div>`;
+
+    return `<div class="vdo" data-k="vdo" onclick="if(event.target===this)closeVd()"><div class="vdc glass p2-vdc" data-k="vdc">
+      <div class="p2-mhd">
+        <div class="p2-mhd-l"><span class="p2-back" onclick="closeVd()">‹ 返回</span><span class="p2-mhd-title">${nod ? t('vdNoDispTitle') : '新建虚拟屏'}</span></div>
+      </div>
+      ${drvBlock}
+      ${drv === 'ok' ? `
+        <div class="mlab">规格</div>
+        <div class="mseg" data-glide="vd-mode"><i class="thumb"></i><span class="${v.mode === 'auto' ? 'on' : ''}" onclick="A.vd.mode='auto';A.vd.err='';render()">自动（按本机）</span><span class="${v.mode === 'custom' ? 'on' : ''}" onclick="A.vd.mode='custom';render()">自定义</span></div>
+        ${v.mode === 'auto' ? `<div style="font-size:12px;color:rgba(235,235,245,.66);padding:6px 4px 12px;line-height:1.5">自动按当前设备屏幕比例与刷新率创建虚拟显示器（2400×1080 · 120 Hz）。</div>` : customBlock}
+        ${v.err ? `<div class="err" style="color:#ff6961;font-size:11.5px;margin-bottom:8px">${esc(v.err)}</div>` : ''}
+        <button class="p2-vd-cta" onclick="createVd()">创建虚拟屏</button>
+        <div class="p2-vd-drv">
+          <div><div style="font-size:12.5px;font-weight:500">虚拟屏驱动</div><div style="font-size:11px;color:rgba(235,235,245,.5)">已就绪，可随时新建（最多 4 块）</div></div>
+          <span class="p2-vd-badge">已就绪</span>
+        </div>
+      ` : ''}
+    </div></div>`;
+  };
+
+  window.createVd = function() {
+    const v = A.vd, auto = v.mode === 'auto';
+    const w = auto ? 2400 : +v.w, h = auto ? 1080 : +v.h, hz = auto ? 120 : +v.hz;
+    const lo = Math.min(w, h), hi = Math.max(w, h);
+    if (!(hi >= 1280 && hi <= 3840 && lo >= 720 && lo <= 2160 && hz >= 30 && hz <= 240)) {
+      v.err = '长边需 1280–3840，短边需 720–2160，刷新率需 30–240 Hz';
+      return render();
+    }
+    const n = Math.max(0, ...C.mons.filter(m => m.virt).map(m => m.n)) + 1;
+    const tagKey = auto ? 'tagAuto' : 'tagTemp';
+    const short = lo === 2160 ? '4K' : lo + 'p';
+    C.mons.push({ title: `虚拟屏 ${n}`, n, tagKey, w, h, hz, short, virt: true });
+    C.cur = C.mons.length - 1; C.sel = null; A.vd = null; A.sweepKey = Date.now();
+    toast(`已创建 虚拟屏 ${n}（${w}×${h} · ${hz}Hz）`);
+    render();
+  };
+
+  // 11. Override kbarHtml (Zero draft box, 3-tab full-round .mseg: 输入法 | 电脑全键盘 | 快捷键)
+  window.kbarHtml = function() {
+    ensureP2State();
+    const f = A.full, tab = f.kbTab || 'ime';
+    const modCls = m => A.mods[m] === 2 ? 'lock' : A.mods[m] === 1 ? 'on' : '';
+    const pk = () => `<div class="pk">${PCK.map(r => `<div class="r">${r.map(k => {
+      const mod = MODS.includes(k), st = mod ? A.mods[k] : 0;
+      const cls = st === 2 ? 'lock' : st === 1 || (k === 'Caps' && A.caps) ? 'on' : '';
+      const flex = k === 'Space' ? 'flex:5' : ['Bksp', 'Tab', 'Caps', 'Enter', 'Shift'].includes(k) ? 'flex:1.6' : '';
+      return `<div class="kc ${cls}" style="${flex}" data-key="${esc(k)}" onclick="pcKey('${esc(k)}')">${esc(keyLabel(k))}</div>`;
+    }).join('')}</div>`).join('')}</div>`;
+    const imeHtml = () => `<div class="v2-ime">
+      <div class="ime-r">${[...'qwertyuiop'].map(ch => `<div class="ik" onclick="v2ImeKey('${ch}')">${A.mods.Shift || A.caps ? ch.toUpperCase() : ch}</div>`).join('')}</div>
+      <div class="ime-r" style="padding:0 12px">${[...'asdfghjkl'].map(ch => `<div class="ik" onclick="v2ImeKey('${ch}')">${A.mods.Shift || A.caps ? ch.toUpperCase() : ch}</div>`).join('')}</div>
+      <div class="ime-r"><div class="ik fn ${modCls('Shift')}" onclick="pcKey('Shift')">⇧</div>${[...'zxcvbnm'].map(ch => `<div class="ik" onclick="v2ImeKey('${ch}')">${A.mods.Shift || A.caps ? ch.toUpperCase() : ch}</div>`).join('')}<div class="ik fn" onclick="v2ImeBksp()">⌫</div></div>
+      <div class="ime-r"><div class="ik fn" onclick="v2ImeKey('你好')">中/英</div><div class="ik sp" onclick="v2ImeKey(' ')">空格</div><div class="ik ent" onclick="v2ImeEnter()">回车 ↵</div></div>
+    </div>`;
+    const scHtml = () => `<div class="v2-ext">
+      <div class="ext-tabs">${[['nav','导航 & 组合键'],['fn','F1 - F12'],['num','数字小键盘']].map(([k, lb]) => `<button class="ext-tab ${f.extTab === k ? 'on' : ''}" onclick="A.full.extTab='${k}';render()">${lb}</button>`).join('')}</div>
+      <div class="ext-grid">${EXT_PAGES[f.extTab].map(([lb, tp, val, cls]) => `<div class="ek ${cls || ''}" onclick="${tp === 't' ? `v2Type('${val}')` : tp === 'k' ? `pcKey('${val}')` : `toast('已发送 ${val}')`}">${lb}</div>`).join('')}</div>
+    </div>`;
+
+    return `<div class="kbar-v2" data-k="kbar">
+      <div class="p2-kb-top">
+        <div class="mseg" data-glide="p2-kbtab"><i class="thumb"></i>
+          <span class="${tab === 'ime' ? 'on' : ''}" onclick="A.full.kbTab='ime';render()">输入法</span>
+          <span class="${tab === 'pc' ? 'on' : ''}" onclick="A.full.kbTab='pc';render()">电脑全键盘</span>
+          <span class="${tab === 'sc' ? 'on' : ''}" onclick="A.full.kbTab='sc';render()">快捷键</span>
+        </div>
+        <div class="p2-kb-x" title="收起键盘" onclick="toggleKb()">${ic('down')}</div>
+      </div>
+      ${tab === 'ime' ? imeHtml() : tab === 'pc' ? `<div class="v2-ext">${pk()}</div>` : scHtml()}
+    </div>`;
+  };
+  window.toggleKb = function() {
+    ensureP2State();
+    const f = A.full;
+    f.kb = !f.kb; f.menu = false; f.inputMode = 'direct';
+    render();
+  };
+
+  // 12. Gamepad group dragging in Edit Mode
+  let gpDrag = null;
+  document.addEventListener('pointerdown', e => {
+    const grp = e.target.closest('.p2-gp-layer.editing .p2-gp-grp');
+    if (!grp) return;
+    e.stopPropagation();
+    const k = grp.dataset.gp, layer = document.getElementById('p2GpLayer');
+    if (!layer) return;
+    A.full.gpSel = k;
+    const rect = layer.getBoundingClientRect();
+    gpDrag = { id: e.pointerId, k, rect, sx: e.clientX, sy: e.clientY, ox: A.full.gpLayout[k].x, oy: A.full.gpLayout[k].y, moved: false };
+    document.querySelectorAll('.p2-gp-grp').forEach(el => el.classList.toggle('sel', el.dataset.gp === k));
+  }, true);
+  document.addEventListener('pointermove', e => {
+    if (!gpDrag || e.pointerId !== gpDrag.id) return;
+    const dx = ((e.clientX - gpDrag.sx) / gpDrag.rect.width) * 100;
+    const dy = ((e.clientY - gpDrag.sy) / gpDrag.rect.height) * 100;
+    if (Math.abs(dx) > 0.6 || Math.abs(dy) > 0.6) gpDrag.moved = true;
+    const g = A.full.gpLayout[gpDrag.k];
+    g.x = Math.max(8, Math.min(92, Math.round(gpDrag.ox + dx)));
+    g.y = Math.max(14, Math.min(92, Math.round(gpDrag.oy + dy)));
+    const el = document.querySelector(`.p2-gp-grp[data-gp="${gpDrag.k}"]`);
+    if (el) { el.style.left = g.x + '%'; el.style.top = g.y + '%'; }
+  });
+  document.addEventListener('pointerup', e => {
+    if (gpDrag && e.pointerId === gpDrag.id) { gpDrag = null; render(); }
+  });
+
+  // 13. Hub Mission Control Fling (Drag Card or Dock icon -> Monitor Pill or TV Preview, stay in Hub)
+  let fling = null;
+  function clearDropHot() { document.querySelectorAll('.p2-drop-hot').forEach(x => x.classList.remove('p2-drop-hot')); }
+  document.addEventListener('pointerdown', e => {
+    if (A.layer !== 'hub' || !C || C.phase !== 'ok' || C.mons.length < 2) return;
+    const card = e.target.closest('.cards .card');
+    const dockT = null;
+    if (!card && !dockT) return;
+    let win = null, label = '';
+    if (card) {
+      const idx = [...card.parentNode.children].indexOf(card);
+      const wins = [...C.wins].sort((a, b) => (b.app === C.pin) - (a.app === C.pin));
+      win = wins[idx];
+      if (win) label = win.title;
+    } else if (dockT) {
+      const appTitle = dockT.getAttribute('title');
+      win = C.wins.find(w => appName(w.app) === appTitle);
+      if (win) label = win.title;
+    }
+    if (!win) return;
+    fling = { id: e.pointerId, win, label, sx: e.clientX, sy: e.clientY, active: false, ghost: null, targetMon: -1 };
+  }, true);
+
+  document.addEventListener('pointermove', e => {
+    if (!fling || e.pointerId !== fling.id) return;
+    const dist = Math.hypot(e.clientX - fling.sx, e.clientY - fling.sy);
+    if (!fling.active && dist > 18) {
+      fling.active = true;
+      const g = document.createElement('div');
+      g.className = 'p2-fling-ghost';
+      g.textContent = `甩至屏幕 · ${fling.label}`;
+      document.body.appendChild(g);
+      fling.ghost = g;
+    }
+    if (!fling.active) return;
+    fling.ghost.style.left = e.clientX + 'px';
+    fling.ghost.style.top = e.clientY + 'px';
+    clearDropHot();
+    fling.targetMon = -1;
+    const el = document.elementFromPoint(e.clientX, e.clientY);
+    const monPill = el && el.closest('.mons .m');
+    const tvWrap = el && el.closest('.tv-wrap');
+    if (monPill) {
+      const idx = [...monPill.parentNode.querySelectorAll('.m')].indexOf(monPill);
+      if (idx >= 0 && idx < C.mons.length) { fling.targetMon = idx; monPill.classList.add('p2-drop-hot'); }
+    } else if (tvWrap) {
+      fling.targetMon = C.cur; tvWrap.classList.add('p2-drop-hot');
+    }
+  });
+
+  function endFling(e) {
+    if (!fling || e.pointerId !== fling.id) return;
+    const f = fling; fling = null;
+    clearDropHot();
+    if (f.ghost) f.ghost.remove();
+    if (f.active && f.targetMon >= 0) {
+      f.win.mon = f.targetMon; f.win.min = false;
+      C.z = [f.win.id, ...C.z.filter(id => id !== f.win.id)];
+      toast(`已将「${f.label}」移至 ${C.mons[f.targetMon].title}（点击预览进入全屏）`);
+      render();
+    }
+  }
+  document.addEventListener('pointerup', endFling);
+  document.addEventListener('pointercancel', endFling);
+
+  // Re-render once with P2 upgrades active
+  render();
+})();
+
+
+
+/* ================= P2.2 UPGRADES (1:1 Native Kotlin VirtualGamepadOverlay + FullscreenScreen Sync) ================= */
+(function initP22() {
+  const GP_LABELS = {
+    left_stick: '左摇杆', right_stick: '右摇杆', dpad: '十字键', abxy: 'ABXY',
+    left_shoulders: 'LT / LB', right_shoulders: 'RB / RT', menu_keys: 'BACK / START',
+    l3: 'L3', r3: 'R3',
+  };
+  const HAPTIC_STYLES = [['off', '关'], ['crisp', '清脆'], ['soft', '柔和'], ['heavy', '厚重']];
+  const isStickId = k => k === 'left_stick' || k === 'right_stick';
+
+  function defaultGpControls(isPort) {
+    if (isPort) {
+      return {
+        left_shoulders:  { x: 22, y: 14, s: 0.95, visible: true,  hapticStyle: 'heavy', hapticStrength: 0.75 },
+        right_shoulders: { x: 78, y: 14, s: 0.95, visible: true,  hapticStyle: 'heavy', hapticStrength: 0.75 },
+        menu_keys:       { x: 50, y: 20, s: 0.95, visible: true,  hapticStyle: 'soft',  hapticStrength: 0.50 },
+        dpad:            { x: 20, y: 71, s: 0.92, visible: true,  hapticStyle: 'crisp', hapticStrength: 0.60 },
+        left_stick:      { x: 20, y: 88, s: 1.00, visible: true,  hapticStyle: 'crisp', hapticStrength: 0.55 },
+        right_stick:     { x: 80, y: 71, s: 0.90, visible: true,  hapticStyle: 'crisp', hapticStrength: 0.55 },
+        abxy:            { x: 80, y: 88, s: 1.00, visible: true,  hapticStyle: 'crisp', hapticStrength: 0.60 },
+        l3:              { x: 45, y: 74, s: 0.90, visible: false, hapticStyle: 'heavy', hapticStrength: 0.80 },
+        r3:              { x: 55, y: 74, s: 0.90, visible: false, hapticStyle: 'heavy', hapticStrength: 0.80 },
+      };
+    }
+    return {
+      left_shoulders:  { x: 11, y: 24, s: 1.00, visible: true,  hapticStyle: 'heavy', hapticStrength: 0.75 },
+      right_shoulders: { x: 89, y: 24, s: 1.00, visible: true,  hapticStyle: 'heavy', hapticStrength: 0.75 },
+      left_stick:      { x: 11, y: 74, s: 1.00, visible: true,  hapticStyle: 'crisp', hapticStrength: 0.55 },
+      dpad:            { x: 27, y: 78, s: 0.95, visible: true,  hapticStyle: 'crisp', hapticStrength: 0.60 },
+      right_stick:     { x: 73, y: 78, s: 0.95, visible: true,  hapticStyle: 'crisp', hapticStrength: 0.55 },
+      abxy:            { x: 89, y: 74, s: 1.00, visible: true,  hapticStyle: 'crisp', hapticStrength: 0.60 },
+      menu_keys:       { x: 50, y: 90, s: 1.00, visible: true,  hapticStyle: 'soft',  hapticStrength: 0.50 },
+      l3:              { x: 8,  y: 48, s: 0.95, visible: false, hapticStyle: 'heavy', hapticStrength: 0.80 },
+      r3:              { x: 92, y: 48, s: 0.95, visible: false, hapticStyle: 'heavy', hapticStrength: 0.80 },
+    };
+  }
+
+  function ensureGp22() {
+    const f = A.full;
+    if (!f.gpCfg) {
+      f.gpCfg = {
+        alpha: 0.85,
+        rumbleStrength: 0.80,
+        lockTouch: false,
+        pureGamepadMode: false,
+        sel: 'left_stick',
+        profiles: {
+          portrait: defaultGpControls(true),
+          landscape: defaultGpControls(false),
+        },
+      };
+    }
+    if (A.q.chroma === undefined) A.q.chroma = A.q.text ? '444' : '420';
+  }
+  ensureGp22();
+
+  function curGpProfileKey() {
+    return (A.form === 'portrait' || A.form === 'tablet-p') ? 'portrait' : 'landscape';
+  }
+  function curGpControls() {
+    ensureGp22();
+    return A.full.gpCfg.profiles[curGpProfileKey()];
+  }
+
+  window.p22SetChroma = function(mode) {
+    A.q.chroma = mode;
+    A.q.text = (mode === '444');
+    toast(mode === '444' ? '已切换：文字清晰（4:4:4）' : '已切换：省流模式（4:2:0）');
+    render();
+  };
+  window.p22GpToggleVis = function() {
+    const ctrls = curGpControls(), k = A.full.gpCfg.sel;
+    if (ctrls[k]) { ctrls[k].visible = !ctrls[k].visible; render(); }
+  };
+  window.p22GpScale = function(val) {
+    const ctrls = curGpControls(), k = A.full.gpCfg.sel;
+    if (ctrls[k]) { ctrls[k].s = +val; render(); }
+  };
+  window.p22GpReset = function() {
+    const pk = curGpProfileKey();
+    A.full.gpCfg.profiles[pk] = defaultGpControls(pk === 'portrait');
+    toast(pk === 'portrait' ? '竖屏手柄布局已重置' : '横屏手柄布局已重置');
+    render();
+  };
+  window.p22GpSetCtrlStyle = function(st) {
+    const ctrls = curGpControls(), k = A.full.gpCfg.sel, g = ctrls[k];
+    if (!g) return;
+    g.hapticStyle = st;
+    if (st !== 'off' && (g.hapticStrength || 0) <= 0.01) g.hapticStrength = 0.60;
+    const lb = HAPTIC_STYLES.find(x => x[0] === st)?.[1] || st;
+    toast(`${GP_LABELS[k]} 手感：${lb}`);
+    render();
+  };
+  window.p22GpSetCtrlStrength = function(val) {
+    const ctrls = curGpControls(), k = A.full.gpCfg.sel, g = ctrls[k];
+    if (g) { g.hapticStrength = +val; render(); }
+  };
+  window.p22GpToggleStickEdge = function() {
+    const ctrls = curGpControls(), k = A.full.gpCfg.sel, g = ctrls[k];
+    if (!g) return;
+    g.hapticStyle = g.hapticStyle === 'off' ? 'crisp' : 'off';
+    toast(g.hapticStyle === 'off' ? `${GP_LABELS[k]} 边缘轻磕已关闭` : `${GP_LABELS[k]} 边缘轻磕已开启`);
+    render();
+  };
+  window.p22GpApplyAll = function() {
+    const ctrls = curGpControls(), k = A.full.gpCfg.sel, src = ctrls[k];
+    if (!src) return;
+    for (const [id, g] of Object.entries(ctrls)) {
+      if (!isStickId(id)) {
+        g.hapticStyle = src.hapticStyle;
+        g.hapticStrength = src.hapticStrength;
+      }
+    }
+    toast('已将当前按键手感同步到全部按键');
+    render();
+  };
+  window.p22ToggleLockTouch = function() {
+    ensureGp22();
+    const cfg = A.full.gpCfg;
+    if (cfg.pureGamepadMode) return;
+    cfg.lockTouch = !cfg.lockTouch;
+    toast(cfg.lockTouch ? '防误触锁定已开启：空白区不触发鼠标' : '防误触锁定已关闭');
+    render();
+  };
+  window.p22TogglePureGp = function() {
+    ensureGp22();
+    const cfg = A.full.gpCfg;
+    cfg.pureGamepadMode = !cfg.pureGamepadMode;
+    if (cfg.pureGamepadMode) {
+      cfg.lockTouch = true;
+      A.full.gamepad = true;
+      toast('已开启纯手柄模式（OLED 黑屏省电 + 屏蔽鼠标）');
+    } else {
+      toast('已退出纯手柄模式');
+    }
+    render();
+  };
+
+  // Override fullHtml to render the 1:1 native Kotlin 9-control overlay + context-aware floating inspector
+  const _prevFullHtml = window.fullHtml;
+  window.fullHtml = function(anim) {
+    ensureGp22();
+    const savedGp = A.full.gamepad;
+    A.full.gamepad = false;
+    let h = _prevFullHtml(anim);
+    A.full.gamepad = savedGp;
+
+    if (A.full.gamepad) {
+      const cfg = A.full.gpCfg, ctrls = curGpControls(), ed = A.full.gpEdit;
+      // Hide #cap while editing gamepad layout so it NEVER overlaps the floating inspector panel!
+      if (ed) h = h.replace(/id="cap"/, 'id="cap" style="display:none"');
+
+      const selK = cfg.sel || 'left_stick', selP = ctrls[selK] || ctrls.left_stick;
+      const op = cfg.alpha.toFixed(2);
+      const mkGrp = (k, inner) => {
+        const g = ctrls[k];
+        if (!ed && !g.visible) return '';
+        return `<div class="p2-gp-grp ${ed && selK === k ? 'sel' : ''} ${!g.visible ? 'hidden-grp' : ''}" data-gp22="${k}" style="left:${g.x}%;top:${g.y}%;--s:${g.s};opacity:${op}">${inner}${ed && !g.visible ? '<span class="p2-gp-hidden-tag">已隐藏</span>' : ''}</div>`;
+      };
+      const playPill = (!ed && !A.full.menu && !A.full.kb)
+        ? `<div class="p2-gp-edit-pill" onclick="A.full.gpEdit=true;render()">✎ 编辑键位</div>` : '';
+
+      let hapticSection = '';
+      if (ed) {
+        if (isStickId(selK)) {
+          const edgeOn = selP.hapticStyle !== 'off';
+          const pct = edgeOn ? Math.round((selP.hapticStrength ?? 0.55) * 100) : 0;
+          hapticSection = `<div class="p2-gp-prow" style="gap:8px">
+            <button class="p2-gp-chip ${edgeOn ? 'on' : ''}" onclick="p22GpToggleStickEdge()">边缘轻磕</button>
+            <div class="p2-gp-sl-row" style="flex:1">
+              <span>力度 ${pct ? pct + '%' : '关'}</span>
+              <input type="range" min="0" max="1" step="0.05" ${edgeOn ? '' : 'disabled'} value="${edgeOn ? (selP.hapticStrength ?? 0.55) : 0}" oninput="p22GpSetCtrlStrength(this.value)">
+            </div>
+          </div>`;
+        } else {
+          const curSt = selP.hapticStyle || 'crisp';
+          const pct = Math.round((selP.hapticStrength ?? 0.60) * 100);
+          hapticSection = `<div class="p2-gp-prow" style="flex-wrap:wrap">
+            <span style="font-size:11px;color:rgba(235,235,245,.68);margin-right:2px">手感</span>
+            ${HAPTIC_STYLES.map(([k, lb]) => `<button class="p2-gp-chip ${curSt === k ? 'on' : ''}" onclick="p22GpSetCtrlStyle('${k}')">${lb}</button>`).join('')}
+            <span style="flex:1"></span>
+            <button class="p2-gp-chip" onclick="p22GpApplyAll()">同步全部</button>
+          </div>
+          ${curSt !== 'off' ? `<div class="p2-gp-sl-row">
+            <span>力度 ${pct}%</span>
+            <input type="range" min="0.05" max="1" step="0.05" value="${selP.hapticStrength ?? 0.60}" oninput="p22GpSetCtrlStrength(this.value)">
+          </div>` : ''}`;
+        }
+      }
+
+      const edPanel = ed ? `<div class="p2-gp-panel" id="p2GpPanel" data-k="p2-gp-panel" onclick="event.stopPropagation()">
+        <div class="p2-gp-prow">
+          <span class="p2-gp-pname">${GP_LABELS[selK]}</span>
+          <button class="p2-gp-chip ${selP.visible ? 'on' : ''}" onclick="p22GpToggleVis()">${selP.visible ? '显示中' : '已隐藏'}</button>
+          <button class="p2-gp-chip ${A.full.gpTest ? 'on' : ''}" onclick="A.full.gpTest=!A.full.gpTest;toast(A.full.gpTest?'试用模式：本地测试按键与震动':'已返回布局编辑');render()">${A.full.gpTest ? '退出试用' : '试用'}</button>
+          <button class="p2-gp-chip" onclick="p22GpReset()">重置</button>
+          <button class="p2-gp-chip pri" onclick="A.full.gpEdit=false;A.full.gpTest=false;toast('横/竖屏布局已自动保存');render()">完成</button>
+        </div>
+        <div class="p2-gp-sl-row">
+          <span>大小 ${Math.round(selP.s * 100)}%</span>
+          <input type="range" min="0.6" max="1.6" step="0.05" value="${selP.s}" oninput="p22GpScale(this.value)">
+        </div>
+        ${hapticSection}
+        <div class="p2-gp-hint">点按选中调大小与专属手感 · 拖动调位置 · 横竖屏分别自动保存</div>
+      </div>` : '';
+
+      const pureBg = cfg.pureGamepadMode ? '<div class="p2-gp-pure-bg" data-k="p2-gp-pure"></div>' : '';
+      const layerHtml = `${pureBg}${playPill}${edPanel}<div class="p2-gp-layer ${ed ? 'editing' : ''}" id="p2Gp22Layer">
+        ${mkGrp('left_shoulders', `<div class="p2-gp-bump"><b>LT</b><b>LB</b></div>`)}
+        ${mkGrp('right_shoulders', `<div class="p2-gp-bump"><b>RB</b><b>RT</b></div>`)}
+        ${mkGrp('left_stick', `<div class="p2-gp-stick"><i></i></div>`)}
+        ${mkGrp('right_stick', `<div class="p2-gp-stick"><i></i></div>`)}
+        ${mkGrp('dpad', `<div class="p2-gp-pad"><b style="left:37px;top:0">▲</b><b style="left:37px;bottom:0">▼</b><b style="left:0;top:37px">◀</b><b style="right:0;top:37px">▶</b></div>`)}
+        ${mkGrp('abxy', `<div class="p2-gp-abxy"><b style="left:39px;top:0">Y</b><b style="left:39px;bottom:0">A</b><b style="left:0;top:39px">X</b><b style="right:0;top:39px">B</b></div>`)}
+        ${mkGrp('menu_keys', `<div class="p2-gp-menu"><b>BACK</b><b>START</b></div>`)}
+        ${mkGrp('l3', `<div class="p2-gp-thumbbtn">L3</div>`)}
+        ${mkGrp('r3', `<div class="p2-gp-thumbbtn">R3</div>`)}
+      </div>`;
+
+      const idx = h.lastIndexOf('</div>' + promptHtml(true));
+      if (idx !== -1) h = h.slice(0, idx) + layerHtml + h.slice(idx);
+    }
+    return h;
+  };
+
+  // Drag handler for 9-group gamepad editor (with window.blur cleanup)
+  let gp22Drag = null;
+  document.addEventListener('pointerdown', e => {
+    const grp = e.target.closest('.p2-gp-layer.editing .p2-gp-grp[data-gp22]');
+    if (!grp) return;
+    e.stopPropagation();
+    const k = grp.dataset.gp22, layer = document.getElementById('p2Gp22Layer');
+    if (!layer) return;
+    A.full.gpCfg.sel = k;
+    const ctrls = curGpControls(), rect = layer.getBoundingClientRect();
+    gp22Drag = { id: e.pointerId, k, rect, sx: e.clientX, sy: e.clientY, ox: ctrls[k].x, oy: ctrls[k].y };
+    document.querySelectorAll('.p2-gp-grp[data-gp22]').forEach(el => el.classList.toggle('sel', el.dataset.gp22 === k));
+  }, true);
+  document.addEventListener('pointermove', e => {
+    if (!gp22Drag || e.pointerId !== gp22Drag.id) return;
+    const dx = ((e.clientX - gp22Drag.sx) / gp22Drag.rect.width) * 100;
+    const dy = ((e.clientY - gp22Drag.sy) / gp22Drag.rect.height) * 100;
+    const g = curGpControls()[gp22Drag.k];
+    g.x = Math.max(4, Math.min(96, Math.round(gp22Drag.ox + dx)));
+    g.y = Math.max(6, Math.min(94, Math.round(gp22Drag.oy + dy)));
+    const el = document.querySelector(`.p2-gp-grp[data-gp22="${gp22Drag.k}"]`);
+    if (el) { el.style.left = g.x + '%'; el.style.top = g.y + '%'; }
+  });
+  function endGp22Drag(e) {
+    if (gp22Drag && (!e || e.pointerId === gp22Drag.id)) { gp22Drag = null; render(); }
+  }
+  document.addEventListener('pointerup', endGp22Drag);
+  document.addEventListener('pointercancel', endGp22Drag);
+  window.addEventListener('blur', () => endGp22Drag(null));
+
+  // Patch menuHtml for 1:1 native Kotlin Virtual Gamepad settings + disp + qual
+  const _prevMenuHtml = window.menuHtml;
+  window.menuHtml = function() {
+    ensureGp22();
+    const pg = A.full.menuPage || 'root';
+    let h = _prevMenuHtml();
+
+    if (pg === 'disp') {
+      h = h.replace(`<button class="p2-pill-btn" onclick="openVd()">+ 新建虚拟屏</button>`, '');
+      return h;
+    }
+
+    if (pg === 'qual') {
+      const chromaBar = `<div class="mlab">色彩与流量</div>
+        <div class="mseg" data-glide="p22-chroma"><i class="thumb"></i>
+          <span class="${A.q.chroma !== '444' ? 'on' : ''}" onclick="p22SetChroma('420')">省流模式</span>
+          <span class="${A.q.chroma === '444' ? 'on' : ''}" onclick="p22SetChroma('444')">文字清晰 (4:4:4)</span>
+        </div>`;
+      h = h.replace(
+        `<div class="p2-row"><div class="p2-row-l"><div class="p2-row-t">文字清晰模式</div><div class="p2-row-s">看代码/文档优先锐利度</div></div><span class="p2-sw ${A.q.text ? 'on' : ''}" onclick="toggleQ('text')"></span></div>`,
+        chromaBar
+      );
+      return h;
+    }
+
+    if (pg === 'gp') {
+      const f = A.full, cfg = f.gpCfg;
+      const alphaPct = Math.round(cfg.alpha * 100);
+      const rumPct = Math.round(cfg.rumbleStrength * 100);
+      const lockForced = cfg.pureGamepadMode;
+      const effLock = cfg.lockTouch || lockForced;
+      return `<div class="menu glass dk p2-menu" data-k="menu" onclick="event.stopPropagation()">
+        <div class="p2-mhd">
+          <div class="p2-mhd-l"><span class="p2-back" onclick="A.full.menuPage='root';render()">‹ 返回</span><span class="p2-mhd-title">虚拟手柄与键位</span></div>
+        </div>
+        <div class="p2-row"><div class="p2-row-l"><div class="p2-row-t">显示虚拟手柄</div><div class="p2-row-s">Xbox 360 映射（9 组可调键位 · 横竖屏独立）</div></div><span class="p2-sw ${f.gamepad ? 'on' : ''}" onclick="p2ToggleGamepad()"></span></div>
+        <div class="p2-row ${lockForced ? 'locked' : ''}"><div class="p2-row-l"><div class="p2-row-t">防误触锁定（屏蔽鼠标）</div><div class="p2-row-s">${lockForced ? '纯手柄模式下强制开启，防止误触桌面' : '拦截空白区触摸，滑出按键也不会甩飞鼠标'}</div></div><span class="p2-sw ${effLock ? 'on' : ''} ${lockForced ? 'disabled' : ''}" onclick="p22ToggleLockTouch()"></span></div>
+        <div class="p2-row"><div class="p2-row-l"><div class="p2-row-t">纯手柄模式（黑屏省电）</div><div class="p2-row-s">手机纯黑省电只显示按键，无线当手柄用</div></div><span class="p2-sw ${cfg.pureGamepadMode ? 'on' : ''}" onclick="p22TogglePureGp()"></span></div>
+        <div style="margin:6px 0 8px"><button class="p2-action-row" onclick="p2StartGpEdit()"><span>编辑按键布局</span><span style="opacity:.6;font-size:11.5px">位置 · 大小 · 单键手感 ›</span></button></div>
+        <div class="aud"><div class="mlab">整体透明度</div><div class="vol"><input type="range" min="25" max="100" value="${alphaPct}" style="--p:${Math.round((alphaPct-25)/75*100)}" oninput="A.full.gpCfg.alpha=this.value/100;render()"><span class="pct">${alphaPct}%</span></div></div>
+        <div class="aud"><div class="mlab">游戏震动反馈</div><div class="vol"><input type="range" min="0" max="100" value="${rumPct}" style="--p:${rumPct}" oninput="A.full.gpCfg.rumbleStrength=this.value/100;render()"><span class="pct">${rumPct ? rumPct + '%' : '关'}</span></div></div>
+        <div class="p2-sep"></div>
+        <div class="p2-row"><div class="p2-row-l"><div class="p2-row-t">ViGEm 虚拟手柄驱动</div><div class="p2-row-s">主机已就绪，支持游戏直连</div></div><span class="p2-vd-badge">已就绪</span></div>
+      </div>`;
+    }
+    return h;
+  };
+
+  render();
+})();
+
+
+/* ================= P3 MORPHING CAPSULE KEYBOARD (原胶囊原地变形 + 点输入框才弹输入法 + 拖拽排序设置窗) ================= */
+(function initP3MorphKb() {
+  const IC_BKSP = '<svg viewBox="0 0 20 14" style="width:17px;height:12px;display:block;fill:none;stroke:currentColor;stroke-width:1.45;stroke-linecap:round;stroke-linejoin:round"><path d="M1.6 7 6.8 1.7h9.8a1.8 1.8 0 0 1 1.8 1.8v7a1.8 1.8 0 0 1-1.8 1.8H6.8Z"/><path d="M10.2 4.9 14.2 9.1M14.2 4.9 10.2 9.1"/></svg>';
+  const ALL_KEYS = [
+    // 常用编辑 & 切换 (统一英文键盘风格 + 微信镂空退格图标)
+    { id: 'copy', lb: 'Copy', def: true, act: () => chord('Copy') },
+    { id: 'paste', lb: 'Paste', def: true, act: () => chord('Paste') },
+    { id: 'undo', lb: 'Undo', def: true, act: () => chord('Undo') },
+    { id: 'all', lb: 'All', def: true, act: () => chord('All') },
+    { id: 'esc', lb: 'Esc', def: true, act: () => pcKey('Esc') },
+    { id: 'wintab', lb: 'Alt+Tab', def: true, act: () => toast('已发送 Alt+Tab') },
+    { id: 'tab', lb: 'Tab', def: true, act: () => pcKey('Tab') },
+    { id: 'ctrl', lb: 'Ctrl', def: true, mod: 'Ctrl' },
+    // 编辑 & 删除
+    { id: 'bksp', lb: 'Bksp', isBksp: true, def: true, act: () => { backspace(); render(); toast('已发送 Backspace'); } },
+    { id: 'del', lb: 'DEL', def: true, act: () => pcKey('Del') },
+    { id: 'enter', lb: 'Enter', def: true, act: () => { pressEnter(); render(); } },
+    { id: 'space', lb: 'Space', def: false, act: () => pcKey('Space') },
+    { id: 'cut', lb: 'Cut', def: false, act: () => toast('已发送 Ctrl+X') },
+    { id: 'redo', lb: 'Redo', def: false, act: () => toast('已发送 Ctrl+Y') },
+    { id: 'save', lb: 'Save', def: false, act: () => toast('已发送 Ctrl+S') },
+    { id: 'find', lb: 'Find', def: false, act: () => toast('已发送 Ctrl+F') },
+    { id: 'replace', lb: 'Replace', def: false, act: () => toast('已发送 Ctrl+H') },
+    // 方向 & 翻页导航
+    { id: 'left', lb: '←', def: false, act: () => pcKey('←') },
+    { id: 'up', lb: '↑', def: false, act: () => pcKey('↑') },
+    { id: 'down', lb: '↓', def: false, act: () => pcKey('↓') },
+    { id: 'right', lb: '→', def: false, act: () => pcKey('→') },
+    { id: 'home', lb: 'Home', def: false, act: () => pcKey('Home') },
+    { id: 'end', lb: 'End', def: false, act: () => pcKey('End') },
+    { id: 'pgup', lb: 'PgUp', def: false, act: () => pcKey('PgUp') },
+    { id: 'pgdn', lb: 'PgDn', def: false, act: () => pcKey('PgDn') },
+    // 粘滞修饰键
+    { id: 'shift', lb: 'Shift', def: false, mod: 'Shift' },
+    { id: 'alt', lb: 'Alt', def: false, mod: 'Alt' },
+    { id: 'win', lb: 'Win', def: false, mod: 'Win' },
+    // Windows & 系统快捷键
+    { id: 'desk', lb: 'Win+D', def: false, act: () => toast('已发送 Win+D') },
+    { id: 'win_m', lb: 'Win+M', def: false, act: () => toast('已发送 Win+M') },
+    { id: 'explorer', lb: 'Win+E', def: false, act: () => toast('已发送 Win+E') },
+    { id: 'win_v', lb: 'Win+V', def: false, act: () => toast('已发送 Win+V') },
+    { id: 'win_r', lb: 'Win+R', def: false, act: () => toast('已发送 Win+R') },
+    { id: 'win_i', lb: 'Win+I', def: false, act: () => toast('已发送 Win+I') },
+    { id: 'win_x', lb: 'Win+X', def: false, act: () => toast('已发送 Win+X') },
+    { id: 'taskview', lb: 'Win+Tab', def: false, act: () => toast('已发送 Win+Tab') },
+    { id: 'win_left', lb: 'Win+←', def: false, act: () => toast('已发送 Win+←') },
+    { id: 'win_right', lb: 'Win+→', def: false, act: () => toast('已发送 Win+→') },
+    { id: 'minwin', lb: 'Win+↓', def: false, act: () => toast('已发送 Win+↓') },
+    { id: 'shot', lb: 'Win+Shift+S', def: false, act: () => toast('已发送 Win+Shift+S') },
+    { id: 'lock', lb: 'Win+L', def: false, act: () => toast('已发送 Win+L') },
+    { id: 'prtsc', lb: 'PrtSc', def: false, act: () => toast('已发送 PrtSc') },
+    // 浏览器 / 功能键 / 系统
+    { id: 'newtab', lb: 'Ctrl+T', def: false, act: () => toast('已发送 Ctrl+T') },
+    { id: 'clstab', lb: 'Ctrl+W', def: false, act: () => toast('已发送 Ctrl+W') },
+    { id: 'reopen_tab', lb: 'Ctrl+Shift+T', def: false, act: () => toast('已发送 Ctrl+Shift+T') },
+    { id: 'refresh', lb: 'F5', def: false, act: () => toast('已发送 F5') },
+    { id: 'rename', lb: 'F2', def: false, act: () => pcKey('F2') },
+    { id: 'f11', lb: 'F11', def: false, act: () => pcKey('F11') },
+    { id: 'f12', lb: 'F12', def: false, act: () => pcKey('F12') },
+    { id: 'task', lb: 'Ctrl+Shift+Esc', def: false, act: () => toast('已发送 Ctrl+Shift+Esc') },
+    { id: 'close', lb: 'Alt+F4', def: false, dng: true, act: () => toast('已发送 Alt+F4') },
+    { id: 'cad', lb: 'Ctrl+Alt+Del', def: false, dng: true, act: () => toast('已发送 Ctrl+Alt+Del') },
+  ];
+  const DEF_ORDER = ['copy', 'paste', 'enter', 'bksp', 'all', 'del', 'undo'];
+  const CUSTOM_KEY_POOL = [
+    ...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split(''),
+    ...'0123456789'.split(''),
+    ...Array.from({ length: 12 }, (_, i) => 'F' + (i + 1)),
+    'Tab', 'Enter', 'Space', 'Esc', 'Bksp', 'DEL', '←', '↑', '↓', '→', 'Home', 'End', 'PgUp', 'PgDn', 'PrtSc', 'Ins',
+  ];
+
+  function allKeysWithCustom() {
+    return ALL_KEYS.concat(A.full.customKeys || []);
+  }
+  function keyContentHtml(k) {
+    return k.isBksp ? IC_BKSP : esc(k.lb);
+  }
+
+  function ensureP3() {
+    const f = A.full;
+    if (!Array.isArray(f.customKeys)) f.customKeys = [];
+    if (!Array.isArray(f.scOrder) || !f.scOrder.length) f.scOrder = [...DEF_ORDER];
+    if (typeof f.morphWidthPct !== 'number') f.morphWidthPct = 80;
+    if (typeof f.capEdgeHide !== 'boolean') f.capEdgeHide = false;
+    if (typeof f.customBuilderOpen !== 'boolean') f.customBuilderOpen = false;
+    if (!Array.isArray(f.customMods)) f.customMods = ['Win'];
+    if (!f.customKey) f.customKey = 'M';
+    if (typeof f.customName !== 'string') f.customName = '';
+    if (typeof f.touchDemoOpen !== 'boolean') f.touchDemoOpen = false;
+    if (!f.touchDemoMode) f.touchDemoMode = f.mode === 'direct' ? 'direct' : 'trackpad';
+    if (typeof f.kbCust !== 'boolean') f.kbCust = false;
+    if (typeof f.ime !== 'boolean') f.ime = false;
+    if (typeof f.pckb !== 'boolean') f.pckb = false;
+    if (!f.p3mPos) f.p3mPos = { port: null, land: null };
+    if (!f.imeMode) f.imeMode = 'direct';
+    f.inputMode = f.imeMode;
+  }
+  window.p3mSetWidthPct = function(v) {
+    ensureP3();
+    A.full.morphWidthPct = Math.max(50, Math.min(100, Math.round(+v || 80)));
+    render();
+  };
+  window.p3mToggleCustomMod = function(m) {
+    ensureP3();
+    const arr = A.full.customMods;
+    A.full.customMods = arr.includes(m) ? arr.filter(x => x !== m) : arr.concat(m);
+    render();
+  };
+  window.p3mAddCustomKey = function() {
+    ensureP3();
+    const f = A.full;
+    const modOrder = ['Ctrl', 'Shift', 'Alt', 'Win'].filter(m => f.customMods.includes(m));
+    const autoLb = modOrder.concat(f.customKey).join('+');
+    const lb = (f.customName || '').trim() || autoLb;
+    const id = 'custom_' + Date.now();
+    f.customKeys.push({ id, lb, isCustom: true, act: () => toast('已发送 ' + autoLb) });
+    f.scOrder.push(id);
+    f.customName = '';
+    f.customBuilderOpen = false;
+    render();
+    toast('已添加 ' + lb);
+  };
+  window.p3mDeleteCustomKey = function(id, e) {
+    if (e) e.stopPropagation();
+    ensureP3();
+    A.full.customKeys = A.full.customKeys.filter(k => k.id !== id);
+    A.full.scOrder = A.full.scOrder.filter(x => x !== id);
+    if (!A.full.scOrder.length) A.full.scOrder = [...DEF_ORDER];
+    render();
+  };
+  function p3mOrient() { return A.form === 'portrait' ? 'port' : 'land'; }
+
+  window.p24ToggleEdgeHide = function() {
+    A.full.capEdgeHide = (A.full.capEdgeHide === false);
+    if (!A.full.capEdgeHide) capSt().peek = null;
+    render();
+    toast(A.full.capEdgeHide ? '已开启：胶囊拖到边缘自动缩为光条' : '已关闭：胶囊贴边保持完整显示');
+  };
+
+  // Morph #cap -> Keyboard Bar WITHOUT auto-popping System IME!
+  window.toggleKb = function() {
+    ensureP3();
+    const f = A.full;
+    f.menu = false;
+    if (f.kb) {
+      f.kb = false;
+      f.ime = false;
+      f.pckb = false;
+      f.kbCust = false;
+    } else {
+      f.kb = true;
+      f.ime = false;     // NEVER auto-pop System IME! User taps input box to pop IME.
+      f.pckb = false;
+      f.kbCust = false;
+      if (f.gamepad) { f.gamepad = false; f.gpEdit = false; }
+    }
+    render();
+  };
+
+  window.p3mClose = function(e) {
+    if (e) e.stopPropagation();
+    ensureP3();
+    A.full.kb = false;
+    A.full.ime = false;
+    A.full.pckb = false;
+    A.full.kbCust = false;
+    render();
+  };
+
+  window.p3mFocusInput = function() {
+    ensureP3();
+    if (!A.full.ime || A.full.pckb || A.full.imeMode !== 'draft') {
+      A.full.ime = true;
+      A.full.imeMode = 'draft';
+      A.full.inputMode = 'draft';
+      A.full.pckb = false;
+      render();
+      setTimeout(() => {
+        const d = document.getElementById('draft');
+        if (d) {
+          d.focus({ preventScroll: true });
+          const end = d.value.length;
+          try { d.setSelectionRange(end, end); } catch (_) {}
+          p3mSyncDraftHeight(d);
+        }
+      }, 20);
+    }
+  };
+
+  window.p3mToggleDirectIme = function(e) {
+    if (e) e.stopPropagation();
+    ensureP3();
+    if (A.full.ime) {
+      A.full.ime = false;
+      document.getElementById('draft')?.blur();
+    } else {
+      A.full.ime = true;
+      A.full.imeMode = 'direct';
+      A.full.inputMode = 'direct';
+      A.full.pckb = false;
+      document.getElementById('draft')?.blur();
+    }
+    render();
+  };
+
+  window.p3mHideIme = function(e) {
+    if (e) e.stopPropagation();
+    A.full.ime = false;
+    document.getElementById('draft')?.blur();
+    render();
+  };
+
+  window.p3mBackToShortcuts = function(e) {
+    if (e) e.stopPropagation();
+    A.full.ime = false;
+    document.getElementById('draft')?.blur();
+    render();
+  };
+
+  window.p3mTogglePc = function(e) {
+    if (e) e.stopPropagation();
+    ensureP3();
+    A.full.pckb = !A.full.pckb;
+    if (A.full.pckb) A.full.ime = false;
+    render();
+  };
+
+  window.p3mToggleCust = function(e) {
+    if (e) e.stopPropagation();
+    ensureP3();
+    A.full.kbCust = !A.full.kbCust;
+    if (A.full.kbCust) A.full.ime = false;
+    render();
+  };
+
+  window.p3mHitKey = function(id, e) {
+    if (e) {
+      e.stopPropagation();
+      if (suppressKeyClickId === id) { suppressKeyClickId = null; return; }
+    }
+    const k = allKeysWithCustom().find(x => x.id === id);
+    if (!k) return;
+    if (k.mod) pcKey(k.mod);
+    else if (k.act) k.act();
+  };
+
+  window.p3mAddKey = function(id, e) {
+    if (e) e.stopPropagation();
+    ensureP3();
+    if (!A.full.scOrder.includes(id)) A.full.scOrder.push(id);
+    render();
+  };
+
+  window.p3mRemoveKey = function(id, e) {
+    if (e) e.stopPropagation();
+    ensureP3();
+    if (A.full.scOrder.length <= 1) return toast('至少保留 1 个快捷键');
+    A.full.scOrder = A.full.scOrder.filter(x => x !== id);
+    render();
+  };
+
+  window.p3mClearDraft = function(e) {
+    if (e) e.stopPropagation();
+    A.draft = '';
+    A.full.p3mWideMulti = false;
+    const inp = document.getElementById('draft');
+    if (inp) { inp.value = ''; p3mSyncDraftHeight(inp); inp.focus({ preventScroll: true }); }
+    document.getElementById('p3mSend')?.classList.add('dis');
+    document.getElementById('p3mBar')?.classList.remove('has-draft');
+    const clr = document.getElementById('p3mClear');
+    if (clr) clr.style.display = 'none';
+    render();
+    setTimeout(() => document.getElementById('draft')?.focus({ preventScroll: true }), 15);
+  };
+
+    window.p3mResetOrder = function(e) {
+    if (e) e.stopPropagation();
+    ensureP3();
+    A.full.scOrder = [...DEF_ORDER];
+    A.full.morphWidthPct = 80;
+    A.full.p3mPos[p3mOrient()] = null;
+    render();
+    toast('已恢复默认快捷键、宽度与位置');
+  };
+
+  // Cursor-aware WeChat-style insert & backspace right at selectionStart/selectionEnd
+  const _origV2ImeKey = window.v2ImeKey;
+  window.v2ImeKey = function(ch) {
+    if (A.full.kb && A.full.imeMode === 'draft') {
+      const c = A.mods.Shift || A.caps ? ch.toUpperCase() : ch;
+      const inp = document.getElementById('draft');
+      const cur = A.draft || '';
+      const st = inp && typeof inp.selectionStart === 'number' ? inp.selectionStart : cur.length;
+      const ed = inp && typeof inp.selectionEnd === 'number' ? inp.selectionEnd : cur.length;
+      A.draft = cur.slice(0, st) + c + cur.slice(ed);
+      const nextPos = st + c.length;
+      if (inp) {
+        inp.value = A.draft;
+        inp.focus({ preventScroll: true });
+        inp.setSelectionRange(nextPos, nextPos);
+        p3mSyncDraftHeight(inp);
+      }
+      p3mSyncDraftUi();
+      let modChanged = false;
+      for (const m of MODS) if (A.mods[m] === 1) { A.mods[m] = 0; modChanged = true; }
+      if (modChanged) render();
+      return;
+    }
+    _origV2ImeKey(ch);
+  };
+  const _origV2ImeBksp = window.v2ImeBksp;
+  window.v2ImeBksp = function() {
+    if (A.full.kb && A.full.imeMode === 'draft' && A.draft) {
+      const inp = document.getElementById('draft');
+      const cur = A.draft || '';
+      const st = inp && typeof inp.selectionStart === 'number' ? inp.selectionStart : cur.length;
+      const ed = inp && typeof inp.selectionEnd === 'number' ? inp.selectionEnd : cur.length;
+      let nextPos = st;
+      if (ed > st) {
+        A.draft = cur.slice(0, st) + cur.slice(ed);
+      } else if (st > 0) {
+        A.draft = cur.slice(0, st - 1) + cur.slice(st);
+        nextPos = st - 1;
+      }
+      if (inp) {
+        inp.value = A.draft;
+        inp.focus({ preventScroll: true });
+        inp.setSelectionRange(nextPos, nextPos);
+        p3mSyncDraftHeight(inp);
+      }
+      p3mSyncDraftUi();
+      return;
+    }
+    _origV2ImeBksp();
+  };
+
+  // Real pointer drag-and-drop reordering inside #p3mCust
+  let dragChip = null;
+  document.addEventListener('pointerdown', e => {
+    const chip = e.target.closest('.p3m-chip[data-kid]');
+    if (!chip || e.target.closest('.p3m-chip-rm')) return;
+    e.stopPropagation();
+    dragChip = { id: e.pointerId, kid: chip.dataset.kid, el: chip };
+    chip.classList.add('dragging');
+  }, true);
+  document.addEventListener('pointermove', e => {
+    if (!dragChip || e.pointerId !== dragChip.id) return;
+    const over = document.elementFromPoint(e.clientX, e.clientY)?.closest('.p3m-chip[data-kid]');
+    document.querySelectorAll('.p3m-chip.over').forEach(el => el.classList.remove('over'));
+    if (over && over.dataset.kid !== dragChip.kid) {
+      over.classList.add('over');
+      const arr = A.full.scOrder;
+      const from = arr.indexOf(dragChip.kid);
+      const to = arr.indexOf(over.dataset.kid);
+      if (from >= 0 && to >= 0 && from !== to) {
+        arr.splice(from, 1);
+        arr.splice(to, 0, dragChip.kid);
+        render();
+        const fresh = document.querySelector(`.p3m-chip[data-kid="${dragChip.kid}"]`);
+        if (fresh) { fresh.classList.add('dragging'); dragChip.el = fresh; }
+      }
+    }
+  });
+  function endChipDrag(e) {
+    if (!dragChip || e.pointerId !== dragChip.id) return;
+    document.querySelectorAll('.p3m-chip.dragging, .p3m-chip.over').forEach(el => el.classList.remove('dragging', 'over'));
+    dragChip = null;
+  }
+  document.addEventListener('pointerup', endChipDrag);
+  document.addEventListener('pointercancel', endChipDrag);
+
+  // Clean dismissal hooks
+  const _origSysBack = window.sysBack;
+  window.sysBack = function() {
+    if (A.layer === 'full') {
+      ensureP3();
+      const f = A.full;
+      if (f.kbCust) { f.kbCust = false; return render(); }
+      if (f.ime) { f.ime = false; return render(); }
+      if (f.pckb) { f.pckb = false; return render(); }
+      if (f.kb) { f.kb = false; return render(); }
+    }
+    return _origSysBack();
+  };
+  const _origTogglePip = window.togglePip;
+  window.togglePip = function() { A.full.kb = false; A.full.ime = false; A.full.pckb = false; A.full.kbCust = false; _origTogglePip(); };
+  const _origGoHub = window.goHub;
+  window.goHub = function() { A.full.kb = false; A.full.ime = false; A.full.pckb = false; A.full.kbCust = false; _origGoHub(); };
+
+  function positionMorphBar() {
+    const bar = document.getElementById('p3mBar');
+    const fv = document.getElementById('fullv');
+    if (!bar || !fv) return;
+    ensureP3();
+    const sw = fv.clientWidth || 390;
+    const sh = fv.clientHeight || 812;
+    const bw = bar.offsetWidth || Math.min(sw - 16, 740);
+    const bh = bar.offsetHeight || 44;
+    const bot = document.getElementById('p3mBottom');
+    const botH = bot ? (bot.offsetHeight || 0) : 0;
+    const minY = A.form === 'portrait' ? 44 : 8;
+    const maxY = Math.max(minY, sh - botH - bh - (botH ? 8 : 18));
+    const saved = A.full.p3mPos?.[p3mOrient()];
+    let bx, by;
+    if (saved) {
+      bx = Math.max(8, Math.min(sw - bw - 8, saved.nx * sw - bw / 2));
+      by = Math.max(minY, Math.min(maxY, saved.ny * sh - bh / 2));
+    } else {
+      bx = Math.max(8, Math.round((sw - bw) / 2));
+      by = minY;
+    }
+    bar.style.left = Math.round(bx) + 'px';
+    bar.style.top = Math.round(by) + 'px';
+    const di = document.getElementById('draft');
+    if (di && di.value && (!bar.classList.contains('wide') || bar.classList.contains('takeover'))) { di.style.height = '24px'; const _mh = A.form === 'landscape' ? 68 : (A.form === 'portrait' ? 92 : 90); di.style.height = Math.min(_mh, Math.max(24, di.scrollHeight)) + 'px'; }
+  }
+
+  // Instant drag on top grab bar (#p3mGrab) + 200ms long-press fallback on empty bar border
+  let barDrag = null;
+  document.addEventListener('pointerdown', e => {
+    const bar = e.target.closest('#p3mBar');
+    if (!bar) return;
+    const isGrab = !!e.target.closest('#p3mGrab');
+    if (!isGrab && e.target.closest('button, input, textarea, .p3m-key')) return;
+    const fv = document.getElementById('fullv');
+    if (!fv) return;
+    if (isGrab) { e.stopPropagation(); e.preventDefault(); }
+    const fr = fv.getBoundingClientRect();
+    const br = bar.getBoundingClientRect();
+    const sc = fr.width / fv.offsetWidth;
+    const st = {
+      id: e.pointerId, sx: e.clientX, sy: e.clientY,
+      ox: (br.left - fr.left) / sc, oy: (br.top - fr.top) / sc,
+      sc, armed: isGrab, timer: null,
+    };
+    if (isGrab) {
+      bar.classList.add('dragging');
+      document.getElementById('draft')?.blur();
+    } else {
+      st.timer = setTimeout(() => {
+        if (barDrag === st) {
+          st.armed = true;
+          bar.classList.add('dragging');
+          document.getElementById('draft')?.blur();
+        }
+      }, 200);
+    }
+    barDrag = st;
+  }, true);
+
+  // Progressive long-press repeat (300ms -> 120ms..55ms) for bksp/del/arrows/space (scroll-safe!)
+  const REPEAT_KEYS = new Set(['bksp', 'del', 'left', 'up', 'down', 'right', 'space']);
+  let keyRep = null;
+  let suppressKeyClickId = null;
+  function stopKeyRep() {
+    if (!keyRep) return;
+    clearTimeout(keyRep.timer);
+    keyRep.el?.classList.remove('holding');
+    keyRep = null;
+  }
+  document.addEventListener('pointerdown', e => {
+    const el = e.target.closest('#p3mBar .p3m-key[data-rkid]');
+    if (!el) return;
+    const kid = el.dataset.rkid;
+    if (!REPEAT_KEYS.has(kid)) return;
+    stopKeyRep();
+    const st = { id: e.pointerId, kid, el, sx: e.clientX, sy: e.clientY, fired: false, step: 0, timer: null };
+    const tick = () => {
+      if (keyRep !== st) return;
+      st.fired = true;
+      suppressKeyClickId = st.kid;
+      el.classList.add('holding');
+      p3mHitKey(st.kid);
+      st.step++;
+      const delay = Math.max(55, 120 - st.step * 15);
+      st.timer = setTimeout(tick, delay);
+    };
+    st.timer = setTimeout(tick, 300);
+    keyRep = st;
+  }, true);
+  document.addEventListener('pointermove', e => {
+    if (keyRep && e.pointerId === keyRep.id && !keyRep.fired) {
+      if (Math.hypot(e.clientX - keyRep.sx, e.clientY - keyRep.sy) > 8) stopKeyRep();
+    }
+  });
+  document.addEventListener('pointerup', e => { if (keyRep && e.pointerId === keyRep.id) stopKeyRep(); });
+  document.addEventListener('pointercancel', e => { if (keyRep && e.pointerId === keyRep.id) stopKeyRep(); });
+  window.addEventListener('blur', stopKeyRep);
+  document.addEventListener('pointermove', e => {
+    if (!barDrag || e.pointerId !== barDrag.id) return;
+    const dx = (e.clientX - barDrag.sx) / barDrag.sc;
+    const dy = (e.clientY - barDrag.sy) / barDrag.sc;
+    if (!barDrag.armed) {
+      if (Math.hypot(dx, dy) > 10) { clearTimeout(barDrag.timer); barDrag = null; }
+      return;
+    }
+    const bar = document.getElementById('p3mBar'), fv = document.getElementById('fullv');
+    if (!bar || !fv) return;
+    const sw = fv.clientWidth, sh = fv.clientHeight;
+    const bw = bar.offsetWidth, bh = bar.offsetHeight;
+    const bot = document.getElementById('p3mBottom');
+    const botH = bot ? (bot.offsetHeight || 0) : 0;
+    const minY = A.form === 'portrait' ? 44 : 8;
+    const maxY = Math.max(minY, sh - botH - bh - (botH ? 8 : 18));
+    const x = Math.max(8, Math.min(sw - bw - 8, barDrag.ox + dx));
+    const y = Math.max(minY, Math.min(maxY, barDrag.oy + dy));
+    bar.style.left = Math.round(x) + 'px';
+    bar.style.top = Math.round(y) + 'px';
+    ensureP3();
+    A.full.p3mPos[p3mOrient()] = { nx: (x + bw / 2) / sw, ny: (y + bh / 2) / sh };
+  });
+  function endBarDrag(e) {
+    if (!barDrag || e.pointerId !== barDrag.id) return;
+    clearTimeout(barDrag.timer);
+    document.getElementById('p3mBar')?.classList.remove('dragging');
+    barDrag = null;
+  }
+  document.addEventListener('pointerup', endBarDrag);
+  document.addEventListener('pointercancel', endBarDrag);
+  window.addEventListener('blur', () => { if (barDrag) { clearTimeout(barDrag.timer); document.getElementById('p3mBar')?.classList.remove('dragging'); barDrag = null; } if (dragChip) { document.querySelectorAll('.p3m-chip.dragging,.p3m-chip.over').forEach(el => el.classList.remove('dragging','over')); dragChip = null; } });
+
+  const _origPositionCapsule = window.positionCapsule;
+  window.positionCapsule = function() {
+    _origPositionCapsule();
+    positionMorphBar();
+  };
+  const _origSetForm = window.setForm;
+  if (typeof _origSetForm === 'function') {
+    window.setForm = function(...args) {
+      const r = _origSetForm.apply(this, args);
+      setTimeout(positionMorphBar, 60);
+      setTimeout(positionMorphBar, 280);
+      return r;
+    };
+  }
+
+  const icGear = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1.04 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>';
+  const icPc = '<svg viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2.5"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M18 13h.01M9 13h6"/></svg>';
+
+  let p3mComposing = false;
+  document.addEventListener('compositionstart', e => { if (e.target?.id === 'draft') p3mComposing = true; }, true);
+  document.addEventListener('compositionend', e => { if (e.target?.id === 'draft') { p3mComposing = false; p3mSyncDraftHeight(e.target); } }, true);
+
+  window.p3mSyncDraftHeight = function(el) {
+    const inp = el || document.getElementById('draft');
+    if (!inp) return;
+    const bar = document.getElementById('p3mBar');
+    if (bar && bar.classList.contains('wide') && !bar.classList.contains('takeover')) {
+      inp.style.height = '24px';
+      return;
+    }
+    inp.style.height = '24px';
+    const maxH = A.form === 'landscape' ? 68 : (A.form === 'portrait' ? 92 : 90);
+    const nextH = Math.min(maxH, Math.max(24, inp.scrollHeight));
+    inp.style.height = nextH + 'px';
+    positionMorphBar();
+  };
+
+  function p3mSyncDraftUi() {
+    const has = !!(A.draft || '').length;
+    document.getElementById('p3mSend')?.classList.toggle('dis', !has);
+    document.getElementById('p3mBar')?.classList.toggle('has-draft', has);
+    const clr = document.getElementById('p3mClear');
+    if (clr) clr.style.display = has ? 'grid' : 'none';
+  }
+
+  window.p3mOnDraftInput = function(el) {
+    A.draft = el.value;
+    p3mSyncDraftUi();
+    p3mSyncDraftHeight(el);
+  };
+
+  const _origSendDraft = window.sendDraft;
+  window.sendDraft = function(withEnter) {
+    const res = _origSendDraft(withEnter);
+    A.full.p3mWideMulti = false;
+    setTimeout(() => p3mSyncDraftHeight(), 10);
+    return res;
+  };
+
+  function morphBarHtml(isPreview = false) {
+    ensureP3();
+    const f = A.full;
+    if (!f.kb && !isPreview) return '';
+    const isWide = A.form !== 'portrait';
+    const allK = allKeysWithCustom();
+    const modCls = m => A.mods[m] === 2 ? 'lock' : A.mods[m] === 1 ? 'on' : '';
+    const keysHtml = f.scOrder.map(id => {
+      const k = allK.find(x => x.id === id);
+      if (!k) return '';
+      const cls = [!isPreview && k.mod ? modCls(k.mod) : '', k.dng ? 'dng' : ''].filter(Boolean).join(' ');
+      return `<div class="p3m-key ${cls}" data-k="p3m-k-${k.id}" data-rkid="${k.id}" onclick="p3mHitKey('${k.id}', event)">${keyContentHtml(k)}</div>`;
+    }).join('');
+
+    const wideTakeover = !isPreview && isWide && !!(f.ime && f.imeMode === 'draft');
+    const icBolt = '<svg viewBox="0 0 24 24" style="width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:2.1;stroke-linecap:round;stroke-linejoin:round"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z"/></svg>';
+    const grabDots = `<div class="p3m-grab-dots" id="p3mGrab" title="按住 6 点把手拖动位置"><i></i><i></i><i></i><i></i><i></i><i></i></div>`;
+    const inpWrap = `<div class="p3m-inp-wrap ${!isPreview && f.ime && f.imeMode === 'draft' ? 'focused' : ''}" onclick="p3mFocusInput()">
+      <textarea id="draft" class="p3m-inp" rows="1" placeholder="${wideTakeover ? '输入文字，超长自动换行可上下滑改…' : '点此打字…'}" onpointerdown="event.stopPropagation()" ontouchstart="event.stopPropagation()" onfocus="p3mFocusInput()" oninput="p3mOnDraftInput(this)" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendDraft(false);}" spellcheck="false" autocomplete="off">${esc(A.draft || '')}</textarea>
+      <button id="p3mClear" class="p3m-clear" style="display:${A.draft ? 'grid' : 'none'}" onclick="p3mClearDraft(event)" title="清空草稿">×</button>
+      <button id="p3mSend" class="p3m-send ${A.draft ? '' : 'dis'}" onclick="event.stopPropagation();sendDraft(false)">发送</button>
+    </div>`;
+
+    const directImeBtn = `<button class="p3m-act ${!isPreview && f.ime ? 'on' : ''}" onclick="p3mToggleDirectIme(event)" title="${f.ime ? '关闭系统输入法' : '开启系统输入法'}">Aa${isWide ? '<span>IME</span>' : ''}</button>`;
+    const body = wideTakeover
+      ? `<button class="p3m-back" onclick="p3mBackToShortcuts(event)" title="切回快捷键栏（保留草稿）">${icBolt}</button>
+         ${inpWrap}
+         ${directImeBtn}
+         ${grabDots}`
+      : isWide
+        ? `<button class="p3m-back" onclick="p3mClose(event)" title="变回主胶囊">‹</button>
+           <div class="p3m-sc-scroll" data-sk="p3m-scroll">${keysHtml}</div>
+           <span class="p3m-div"></span>
+           ${inpWrap}
+           ${directImeBtn}
+           <button class="p3m-act ${!isPreview && f.pckb ? 'on' : ''}" onclick="p3mTogglePc(event)" title="展开/收起电脑全键盘">${icPc}</button>
+           ${grabDots}`
+        : `<div class="p3m-row">
+             <button class="p3m-back" onclick="p3mClose(event)" title="变回主胶囊">‹</button>
+             <div class="p3m-sc-scroll" data-sk="p3m-scroll">${keysHtml}</div>
+             ${directImeBtn}
+             <button class="p3m-act ${!isPreview && f.pckb ? 'on' : ''}" onclick="p3mTogglePc(event)" title="展开/收起电脑全键盘">${icPc}</button>
+             ${grabDots}
+           </div>
+           <div class="p3m-row">
+             ${inpWrap}
+           </div>`;
+
+    const pct = Math.max(50, Math.min(100, f.morphWidthPct || 80));
+    const widthStyle = isWide ? `style="width:calc(${pct}% - 16px);max-width:calc(100% - 16px)"` : '';
+    return `<div class="p3m-bar ${isWide ? 'wide' : 'narrow'} ${wideTakeover ? 'takeover' : ''} ${A.draft ? 'has-draft' : ''} ${isPreview ? 'preview' : ''}" id="p3mBar" data-k="p3m-bar" ${widthStyle} onclick="event.stopPropagation()">${body}</div>`;
+  }
+
+  function touchGuideModalHtml() {
+    ensureP3();
+    const f = A.full;
+    if (!f.touchDemoOpen) return '';
+    const dm = f.touchDemoMode === 'direct';
+    const tiles = dm ? [
+      { t: '单指轻点', d: '零延迟左键单击，连点即双击', a: '<div class="v122-ring"></div><div class="v122-dot"></div>' },
+      { t: '放大后单指滑', d: '双指放大后平移画布，不误拖文件', a: '<div class="v122-pan"></div>' },
+      { t: '按住震一下', d: '松手右键；拖走切蓝环划选或拖拽', a: '<div class="v122-hold"></div>' },
+      { t: '双指操作', d: '轻点右键 · 捏合缩放 · 平行滑滚轮', a: '<div class="v122-pinch"><i></i><i></i></div>' },
+    ] : [
+      { t: '单指移光标', d: '滑动控指针，轻点左键单击', a: '<div class="v122-pan"></div>' },
+      { t: '双击按住拖', d: '震动锁定左键，拖拽或框选', a: '<div class="v122-hold"></div>' },
+      { t: '呼出右键', d: '单指长按或双指轻点', a: '<div class="v122-ring"></div><div class="v122-dot"></div>' },
+      { t: '双指缩放滚动', d: '捏合缩放画布 · 平行滑滚轮', a: '<div class="v122-pinch"><i></i><i></i></div>' },
+    ];
+    return `<div class="v122-guide-ov" onclick="A.full.touchDemoOpen=false;render()">
+      <div class="v122-guide-card" onclick="event.stopPropagation()">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+          <b style="font-size:15px">触控手势教学</b>
+          <div style="display:flex;align-items:center;gap:8px">
+            <div style="display:inline-flex;background:rgba(255,255,255,.12);padding:2px;border-radius:999px">
+              <button style="border:0;border-radius:999px;padding:4px 10px;font-size:11px;font-weight:600;cursor:pointer;background:${dm ? '#f5f5f7' : 'transparent'};color:${dm ? '#141519' : 'rgba(235,235,245,.75)'}" onclick="A.full.touchDemoMode='direct';render()">直触</button>
+              <button style="border:0;border-radius:999px;padding:4px 10px;font-size:11px;font-weight:600;cursor:pointer;background:${!dm ? '#f5f5f7' : 'transparent'};color:${!dm ? '#141519' : 'rgba(235,235,245,.75)'}" onclick="A.full.touchDemoMode='trackpad';render()">触控板</button>
+            </div>
+            <span style="font-size:12px;color:rgba(235,235,245,.65);cursor:pointer;padding:2px 6px" onclick="A.full.touchDemoOpen=false;render()">跳过</span>
+          </div>
+        </div>
+        <div class="v122-guide-grid">
+          ${tiles.map(x => `<div class="v122-gtile"><div class="v122-ganim">${x.a}</div><b style="font-size:12px">${x.t}</b><span style="font-size:10.5px;color:rgba(235,235,245,.68);line-height:1.35">${x.d}</span></div>`).join('')}
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;background:rgba(255,255,255,.07);border-radius:14px;padding:8px 10px">
+          <span style="font-size:11px;color:rgba(235,235,245,.8)">顶部悬浮胶囊可随时切触控模式、开键盘、开手柄与进控制中心。</span>
+          <button style="flex:none;height:32px;padding:0 15px;border:0;border-radius:999px;background:#f5f5f7;color:#141519;font-size:12px;font-weight:650;cursor:pointer" onclick="A.full.touchDemoOpen=false;render()">开始使用</button>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  // Render "自定义键盘快捷键" & "操作指南" directly inside `…` Control Center
+  const _p3PrevMenuHtml = window.menuHtml;
+  window.menuHtml = function() {
+    ensureP3();
+    const f = A.full;
+    const pg = f.menuPage || 'root';
+    if (pg === 'kbsc') {
+      const allK = allKeysWithCustom();
+      const enabled = f.scOrder.map(id => allK.find(x => x.id === id)).filter(Boolean);
+      const pool = allK.filter(x => !f.scOrder.includes(x.id));
+      const wp = Math.max(50, Math.min(100, f.morphWidthPct || 80));
+      const wFrac = Math.round(((wp - 50) / 50) * 100);
+      const presets = [[50, '紧凑'], [65, '适中'], [80, '标准'], [100, '满宽']];
+      const modOrder = ['Ctrl', 'Shift', 'Alt', 'Win'].filter(m => f.customMods.includes(m));
+      const autoLb = modOrder.concat(f.customKey).join('+');
+      const builderHtml = f.customBuilderOpen ? `<div class="p3m-cbuilder">
+        <div class="p3m-cmods">
+          ${['Ctrl', 'Shift', 'Alt', 'Win'].map(m => `<button class="p3m-cmod ${f.customMods.includes(m) ? 'on' : ''}" onclick="p3mToggleCustomMod('${m}')">${m}</button>`).join('')}
+        </div>
+        <div class="p3m-ckeys">
+          ${CUSTOM_KEY_POOL.map(k => `<button class="p3m-ckey ${f.customKey === k ? 'on' : ''}" onclick="A.full.customKey='${k}';render()">${esc(k)}</button>`).join('')}
+        </div>
+        <div class="p3m-cname-row">
+          <input class="p3m-cname-inp" maxlength="16" value="${esc(f.customName || '')}" placeholder="${esc(autoLb)}（可留空直接用）" oninput="A.full.customName=this.value">
+          <button class="p3m-cadd-btn" onclick="p3mAddCustomKey()">添加</button>
+        </div>
+      </div>` : '';
+      return `<div class="menu glass dk p2-menu" data-k="menu" onclick="event.stopPropagation()">
+        <div class="p2-mhd">
+          <div class="p2-mhd-l"><span class="p2-back" onclick="A.full.menuPage='root';render()">‹ 返回</span><span class="p2-mhd-title">自定义键盘快捷键</span></div>
+          <button class="p2-pill-btn" onclick="p3mResetOrder(event)">重置默认</button>
+        </div>
+        <div style="font-size:10.5px;color:rgba(235,235,245,.58);margin:2px 0 4px">上方半透明键盘条 1:1 实时预览 · 拖动滑条调横屏宽度</div>
+        <div class="p3m-wcard">
+          <div class="p3m-wrow"><span>横屏键盘条宽度</span><span class="p3m-wval">${wp >= 100 ? '满宽 · 100%' : wp + '%'}</span></div>
+          <input class="p3m-wslider" type="range" min="50" max="100" value="${wp}" style="--p:${wFrac}%" oninput="p3mSetWidthPct(this.value)">
+          <div class="p3m-wpresets">
+            ${presets.map(([v, lb]) => `<button class="p3m-wpreset ${Math.abs(wp - v) <= 2 ? 'on' : ''}" onclick="p3mSetWidthPct(${v})">${lb}</button>`).join('')}
+          </div>
+        </div>
+        <div class="p3m-sec-t" style="margin:2px 0 6px">已启用（按住左右/上下拖动排顺序，松手即记住）</div>
+        <div class="p3m-slots" style="margin-bottom:10px">
+          ${enabled.map((k, i) => `<div class="p3m-chip" data-kid="${k.id}">
+            <span class="p3m-chip-idx">${i + 1}</span>
+            <span>${keyContentHtml(k)}</span>
+            <button class="p3m-chip-rm" onclick="p3mRemoveKey('${k.id}', event)" title="移除">×</button>
+          </div>`).join('')}
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;margin:0 0 6px">
+          <div class="p3m-sec-t" style="margin:0">可添加按键（点按加入 · 共 ${pool.length} 个）</div>
+          <button class="p2-pill-btn ${f.customBuilderOpen ? 'pri' : ''}" onclick="A.full.customBuilderOpen=!A.full.customBuilderOpen;render()">${f.customBuilderOpen ? '收起' : '＋ 自定义'}</button>
+        </div>
+        ${builderHtml}
+        <div class="p3m-pool" style="max-height:180px;overflow-y:auto;padding-bottom:4px">
+          ${pool.map(k => `<button class="p3m-add-chip" onclick="p3mAddKey('${k.id}', event)">＋ ${keyContentHtml(k)}${k.isCustom ? `<span style="margin-left:5px;opacity:.75" onclick="p3mDeleteCustomKey('${k.id}', event)">×</span>` : ''}</button>`).join('')}
+        </div>
+      </div>`;
+    }
+    if (pg === 'guide') {
+      const dm = f.mode === 'direct';
+      return `<div class="menu glass dk p2-menu" data-k="menu" onclick="event.stopPropagation()">
+        <div class="p2-mhd">
+          <div class="p2-mhd-l"><span class="p2-back" onclick="A.full.menuPage='root';render()">‹ 返回</span><span class="p2-mhd-title">操作指南</span></div>
+        </div>
+        <button style="width:100%;height:34px;border:0;border-radius:11px;background:#f5f5f7;color:#141519;font-size:12px;font-weight:650;cursor:pointer;margin-bottom:8px" onclick="A.full.menu=false;A.full.touchDemoMode=A.full.mode==='direct'?'direct':'trackpad';A.full.touchDemoOpen=true;render()">▶ 观看触控动画教学</button>
+        <div class="p3m-wcard">
+          <div class="p3m-wrow"><span>直触模式</span>${dm ? '<span style="background:#f5f5f7;color:#141519;padding:1px 6px;border-radius:999px;font-size:9.5px">当前</span>' : ''}</div>
+          <div style="font-size:10.5px;color:rgba(235,235,245,.72);line-height:1.5">
+            • <b>单指轻点</b>：即时左键单击，连点即原生双击<br>
+            • <b>放大后单指滑</b>：平移画布，未放大时不会误拖文件<br>
+            • <b>单指按住震一下</b>：原地松手右键，拖走切蓝环划选或拖拽<br>
+            • <b>双指操作</b>：轻点右键 · 捏合缩放 · 平行滑惯性滚轮
+          </div>
+        </div>
+        <div class="p3m-wcard">
+          <div class="p3m-wrow"><span>触控板模式</span>${!dm ? '<span style="background:#f5f5f7;color:#141519;padding:1px 6px;border-radius:999px;font-size:9.5px">当前</span>' : ''}</div>
+          <div style="font-size:10.5px;color:rgba(235,235,245,.72);line-height:1.5">
+            • <b>单指滑动 / 轻点</b>：移动远程光标、轻点左键<br>
+            • <b>双击按住不放</b>：震动锁定左键，拖拽或框选<br>
+            • <b>长按 / 双指轻点</b>：呼出右键菜单
+          </div>
+        </div>
+        <div class="p3m-wcard">
+          <div class="p3m-wrow"><span>导播台、键盘与手柄</span></div>
+          <div style="font-size:10.5px;color:rgba(235,235,245,.72);line-height:1.5">
+            • <b>甩卡片投屏</b>：导播台长按窗口卡片拖进顶部显示器<br>
+            • <b>键盘条</b>：拖最右 6 点把手移位，控制中心自定义键位与宽度<br>
+            • <b>虚拟手柄</b>：编辑模式可先点「试用」测手感与震动
+          </div>
+        </div>
+        <button class="p2-action-row" style="justify-content:center" onclick="toast('已重置全部教学提示')"><span>重置全部教学提示</span></button>
+      </div>`;
+    }
+    return _p3PrevMenuHtml();
+  };
+
+  // Hide #cap while morphed into #p3mBar OR while live-previewing it on kbsc!
+  const _prevFullHtml = window.fullHtml;
+  window.fullHtml = function(anim) {
+    ensureP3();
+    let h = _prevFullHtml(anim);
+    const previewMorphBar = !!(A.full.menu && (A.full.menuPage || 'root') === 'kbsc');
+    if (A.full.kb || previewMorphBar) {
+      h = h.replace(/id="cap"/, 'id="cap" style="display:none"');
+      const extra = morphBarHtml(previewMorphBar);
+      const idx = h.lastIndexOf('</div>' + promptHtml(true));
+      if (idx !== -1) h = h.slice(0, idx) + extra + h.slice(idx);
+    } else if ((A.draft || '').trim()) {
+      h = h.replace(/(onclick="capClick\(toggleKb\)">)/, '$1<i class="p3m-draft-dot"></i>');
+    }
+    if (A.full.touchDemoOpen) {
+      const idx = h.lastIndexOf('</div>' + promptHtml(true));
+      if (idx !== -1) h = h.slice(0, idx) + touchGuideModalHtml() + h.slice(idx);
+    }
+    return h;
+  };
+
+  // Bottom area ONLY renders when user explicitly taps Input Box (System IME) OR taps 全键盘 (PC Full KB)
+  window.kbarHtml = function() {
+    ensureP3();
+    const f = A.full;
+    const modCls = m => A.mods[m] === 2 ? 'lock' : A.mods[m] === 1 ? 'on' : '';
+    if (f.pckb) {
+      const pk = `<div class="pk">${PCK.map(r => `<div class="r">${r.map(k => {
+        const mod = MODS.includes(k), st = mod ? A.mods[k] : 0;
+        const cls = st === 2 ? 'lock' : st === 1 || (k === 'Caps' && A.caps) ? 'on' : '';
+        const flex = k === 'Space' ? 'flex:5' : ['Bksp', 'Tab', 'Caps', 'Enter', 'Shift'].includes(k) ? 'flex:1.6' : '';
+        return `<div class="kc ${cls}" style="${flex}" data-key="${esc(k)}" onclick="pcKey('${esc(k)}')">${esc(keyLabel(k))}</div>`;
+      }).join('')}</div>`).join('')}</div>`;
+      return `<div class="kbar-v2 p3m-bottom" id="p3mBottom" data-k="p3m-pc" onclick="event.stopPropagation()"><div class="v2-ext">${pk}</div></div>`;
+    }
+    if (f.ime) {
+      return `<div class="kbar-v2 p3m-bottom" id="p3mBottom" data-k="p3m-ime" onclick="event.stopPropagation()">
+        <div class="v2-ime">
+          <div class="ime-r">${[...'qwertyuiop'].map(ch => `<div class="ik" onclick="v2ImeKey('${ch}')">${A.mods.Shift || A.caps ? ch.toUpperCase() : ch}</div>`).join('')}</div>
+          <div class="ime-r" style="padding:0 12px">${[...'asdfghjkl'].map(ch => `<div class="ik" onclick="v2ImeKey('${ch}')">${A.mods.Shift || A.caps ? ch.toUpperCase() : ch}</div>`).join('')}</div>
+          <div class="ime-r"><div class="ik fn ${modCls('Shift')}" onclick="pcKey('Shift')">⇧</div>${[...'zxcvbnm'].map(ch => `<div class="ik" onclick="v2ImeKey('${ch}')">${A.mods.Shift || A.caps ? ch.toUpperCase() : ch}</div>`).join('')}<div class="ik fn" onclick="v2ImeBksp()">⌫</div></div>
+          <div class="ime-r"><div class="ik fn" onclick="p3mHideIme(event)" title="收起系统键盘">收起</div><div class="ik fn" onclick="v2ImeKey('你好')">中/英</div><div class="ik sp" onclick="v2ImeKey(' ')">空格</div><div class="ik ent" onclick="${f.imeMode === 'draft' ? 'sendDraft(true)' : 'v2ImeEnter()'}">${f.imeMode === 'draft' ? '发送 ↵' : '回车 ↵'}</div></div>
+        </div>
+      </div>`;
+    }
+    return '';
+  };
+
+  render();
+})();
+
 </script>
 </body>
 </html>

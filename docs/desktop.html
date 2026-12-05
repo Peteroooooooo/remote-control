@@ -512,6 +512,9 @@ html[data-theme="aurora"] .head h1 { background: linear-gradient(100deg, #fff 30
 .sec.hi .group { animation: flash-border 1.4s var(--ease); }
 @keyframes flash-border { 0% { box-shadow: 0 0 0 2px var(--accent), 0 0 30px var(--accent-glow); } 100% { box-shadow: var(--sh-sm); } }
 .sh { display: flex; align-items: center; gap: 8px; padding: 0 6px 9px; font-size: 13px; }
+.sh-gh { margin-left: auto; display: inline-flex; align-items: center; gap: 3px; font-size: 12px; font-weight: 500; color: var(--text-3); text-decoration: none; cursor: pointer; transition: color .14s; }
+.sh-gh:hover { color: var(--accent-text); text-decoration: underline; text-underline-offset: 2px; }
+.sh-gh svg { width: 11px; height: 11px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
 .sh b { font-size: 13px; font-weight: 650; }
 .sh span { color: var(--text-3); font-size: 12px; }
 .sh .sh-act { margin-left: auto; width: 26px; height: 26px; padding: 0; }
@@ -2643,7 +2646,7 @@ function npHtml() {
 const EX_FILES = () => ({
   home: [['desktop', 'folder'], ['downloads', 'folder'], ['documents', 'folder'], ['pictures', 'folder'], ['music', 'folder'], ['videos', 'folder']],
   desktop: [['README.md', 'txt', '2026/11/30 21:10', 2], ['Windows PowerShell', 'lnk', '2026/11/02 09:12', 2]],
-  downloads: [['remote-control.exe', 'exe', '2026/12/04 02:30', 25058], ['RemoteControl-1.0.3.zip', 'zip', '2026/12/04 02:30', 24610], ['SudoVDA-setup.exe', 'exe', '2026/11/21 18:02', 3302]],
+  downloads: [['remote-control.exe', 'exe', '2026/12/06 01:02', 26820], ['RemoteControl-1.2.2.zip', 'zip', '2026/12/06 01:02', 26140], ['SudoVDA-setup.exe', 'exe', '2026/11/21 18:02', 3302]],
   documents: [['Projects', 'folder', '2026/11/28 19:40'], ['会议纪要.txt', 'txt', '2026/11/26 10:15', 4], ['budget-2027.txt', 'txt', '2026/11/20 16:42', 3]],
   pictures: [['Screenshots', 'folder', '2026/11/30 20:01'], ['wallpaper.png', 'png', '2026/11/12 12:30', 2480], ['team.png', 'png', '2026/10/03 18:22', 1910]],
   music: [], videos: [], bin: [],
@@ -5348,8 +5351,8 @@ function settingsHtml() {
   const upd = ui.upd;
   const updRight = upd === 'checking' ? `<button disabled>${t('checkingShort')}</button>`
     : `<button onclick="checkUpdate()">${t(upd === 'latest' ? 'recheck' : 'checkUpd')}</button>`;
-  h += `<div class="sec"><div class="sh"><b>${t('secAbout')}</b></div><div class="group">
-    ${item('info', 'Remote Control v1.0.3', t(upd === 'checking' ? 'updChecking' : upd === 'latest' ? 'updLatest' : 'updIdle'), updRight)}
+  h += `<div class="sec"><div class="sh"><b>${t('secAbout')}</b><a class="sh-gh" href="https://github.com/Peteroooooooo/remote-control" target="_blank" rel="noopener" title="https://github.com/Peteroooooooo/remote-control">GitHub<svg viewBox="0 0 24 24"><path d="M14 3h7v7M10 14L21 3M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"/></svg></a></div><div class="group">
+    ${item('info', 'Remote Control v1.2.2', t(upd === 'checking' ? 'updChecking' : upd === 'latest' ? 'updLatest' : 'updIdle'), updRight)}
   </div></div>`;
   return h;
 }
