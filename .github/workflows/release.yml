@@ -178,22 +178,22 @@ jobs:
         if: needs.plan.outputs.build_windows == 'true'
         with:
           name: remote-control-windows-x86_64
-          path: dist
+          path: release-dist
 
       - uses: actions/download-artifact@v4
         if: needs.plan.outputs.build_android == 'true'
         with:
           name: remote-control-android-arm64
-          path: dist
+          path: release-dist
 
       - name: Generate and sign latest.json
         env:
           TAG: ${{ needs.plan.outputs.tag }}
-          EXE_PATH: ${{ needs.plan.outputs.build_windows == 'true' && 'dist/remote-control.exe' || '' }}
-          APK_PATH: ${{ needs.plan.outputs.build_android == 'true' && 'dist/remote-control.apk' || '' }}
+          EXE_PATH: ${{ needs.plan.outputs.build_windows == 'true' && 'release-dist/remote-control.exe' || '' }}
+          APK_PATH: ${{ needs.plan.outputs.build_android == 'true' && 'release-dist/remote-control.apk' || '' }}
           INHERIT_PC: ${{ needs.plan.outputs.build_windows == 'true' && '0' || '1' }}
           INHERIT_ANDROID: ${{ needs.plan.outputs.build_android == 'true' && '0' || '1' }}
-          OUT_MANIFEST: dist/latest.json
+          OUT_MANIFEST: release-dist/latest.json
           GITHUB_REPO: ${{ github.repository }}
           CNB_REPO: peteroooooooo/remote-control
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
@@ -203,15 +203,15 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.plan.outputs.tag }}
-          files: dist/*
+          files: release-dist/*
           generate_release_notes: true
 
       - name: Sync release to CNB
         env:
           TAG: ${{ needs.plan.outputs.tag }}
-          EXE_PATH: ${{ needs.plan.outputs.build_windows == 'true' && 'dist/remote-control.exe' || '' }}
-          APK_PATH: ${{ needs.plan.outputs.build_android == 'true' && 'dist/remote-control.apk' || '' }}
-          OUT_MANIFEST: dist/latest.json
+          EXE_PATH: ${{ needs.plan.outputs.build_windows == 'true' && 'release-dist/remote-control.exe' || '' }}
+          APK_PATH: ${{ needs.plan.outputs.build_android == 'true' && 'release-dist/remote-control.apk' || '' }}
+          OUT_MANIFEST: release-dist/latest.json
           CNB_REPO: peteroooooooo/remote-control
           CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
         run: node .github/scripts/publish-release.mjs --sync-cnb

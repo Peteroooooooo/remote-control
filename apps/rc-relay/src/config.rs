@@ -266,9 +266,28 @@ fn self_signed(dir: &Path) -> Result<(CertificateDer<'static>, PrivateKeyDer<'st
     Ok((cert, key))
 }
 
+/// Whether `a` is a globally routable public IPv4 address (not private,
+/// loopback, link-local, or CGNAT `100.64.0.0/10`).
+fn is_public_ipv4(a: std::net::Ipv4Addr) -> bool {
+    !(a.is_private()
+        || a.is_loopback()
+        || a.is_link_local()
+        || a.is_unspecified()
+        || a.is_broadcast()
+        || (a.octets()[0] == 100 && (a.octets()[1] & 0xc0) == 64))
+}
+
+/// Parses a plain-text response (trimmed) into a public IPv4 address.
+fn parse_public_ipv4(text: &str) -> Option<std::net::Ipv4Addr> {
+    let ip: std::net::Ipv4Addr = text.trim().parse().ok()?;
+    is_public_ipv4(ip).then_some(ip)
+}
+
 /// This server's public IPs: an IPv6 and an IPv4 address on its network
 /// interfaces; when no interface has a public IPv4 (behind 1:1 NAT, as on
-/// AWS, or in a container), the one api.ipify.org sees.
+/// Alibaba Cloud / Tencent Cloud / AWS, or in a container), probes cloud
+/// metadata and multiple public IP echo services (both China-accessible and
+/// global).
 pub async fn public_ips() -> Result<Vec<String>> {
     let mut v6 = None;
     let mut v4 = None;
@@ -280,14 +299,12 @@ pub async fn public_ips() -> Result<Vec<String>> {
             v6 = i.ipv6.iter().map(|n| n.addr()).find(|a| (a.segments()[0] & 0xe000) == 0x2000);
         }
         if v4.is_none() {
-            v4 = i.ipv4.iter().map(|n| n.addr()).find(|a| {
-                !(a.is_private() || a.is_loopback() || a.is_link_local() || (a.octets()[0] == 100 && (a.octets()[1] & 0xc0) == 64))
-            });
+            v4 = i.ipv4.iter().map(|n| n.addr()).find(|a| is_public_ipv4(*a));
         }
     }
     let v4 = match v4 {
         Some(a) => Some(a.to_string()),
-        None => match ask_ipify().await {
+        None => match discover_public_ipv4().await {
             Ok(a) => Some(a),
             Err(e) => {
                 warn!("public IPv4: {e:#}");
@@ -303,17 +320,57 @@ pub async fn public_ips() -> Result<Vec<String>> {
     Ok(found)
 }
 
-async fn ask_ipify() -> Result<String> {
+async fn discover_public_ipv4() -> Result<String> {
     let tls = crate::tls::ca().client_config(iroh_relay::tls::default_provider()).context("TLS setup")?;
-    let client = reqwest::Client::builder().tls_backend_preconfigured(tls).timeout(Duration::from_secs(5)).build()?;
-    let text = client.get("https://api.ipify.org").send().await?.error_for_status()?.text().await?;
-    let ip: std::net::Ipv4Addr = text.trim().parse().map_err(|_| anyhow!("api.ipify.org answered {text:?}"))?;
-    Ok(ip.to_string())
+    let meta_client = reqwest::Client::builder().timeout(Duration::from_millis(800)).build()?;
+    let public_client = reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
+        .timeout(Duration::from_secs(3))
+        .build()?;
+
+    // Fast cloud instance metadata (Alibaba Cloud / Tencent Cloud) first:
+    // works even when outbound international HTTPS is blocked.
+    let probes: &[(&reqwest::Client, &str)] = &[
+        (&meta_client, "http://100.100.100.200/latest/meta-data/eipv4"),
+        (&meta_client, "http://metadata.tencentyun.com/latest/meta-data/public-ipv4"),
+        (&public_client, "https://4.ipw.cn"),
+        (&public_client, "https://myip.ipip.net/s"),
+        (&public_client, "https://api.ipify.org"),
+        (&public_client, "https://ipv4.icanhazip.com"),
+        (&public_client, "https://ifconfig.me/ip"),
+    ];
+
+    let mut errors = Vec::new();
+    for &(client, url) in probes {
+        match client.get(url).send().await.and_then(|r| r.error_for_status()) {
+            Ok(resp) => match resp.text().await {
+                Ok(text) => {
+                    if let Some(ip) = parse_public_ipv4(&text) {
+                        info!("discovered public IPv4 {ip} via {url}");
+                        return Ok(ip.to_string());
+                    }
+                    errors.push(format!("{url}: invalid IP {:?}", text.trim()));
+                }
+                Err(e) => errors.push(format!("{url}: {e}")),
+            },
+            Err(e) => errors.push(format!("{url}: {e}")),
+        }
+    }
+    bail!("all public IPv4 probes failed ({})", errors.join("; "))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_public_ipv4_accepts_public_and_rejects_private_or_garbage() {
+        assert_eq!(parse_public_ipv4(" 47.113.10.20 \n").map(|ip| ip.to_string()).as_deref(), Some("47.113.10.20"));
+        assert!(parse_public_ipv4("127.0.0.1").is_none());
+        assert!(parse_public_ipv4("10.0.0.1").is_none());
+        assert!(parse_public_ipv4("100.100.100.200").is_none());
+        assert!(parse_public_ipv4("<html>404</html>").is_none());
+    }
 
     #[test]
     fn parses_the_documented_example() {
