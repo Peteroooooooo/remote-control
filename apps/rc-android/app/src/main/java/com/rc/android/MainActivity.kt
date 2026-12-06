@@ -5,11 +5,13 @@ import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.content.res.Configuration
+import android.hardware.SensorManager
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.OrientationEventListener
 import android.view.WindowManager
 import android.widget.EditText
 import androidx.activity.ComponentActivity
@@ -48,7 +50,10 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -145,18 +150,96 @@ class MainActivity : ComponentActivity() {
             }
             var fullscreenMenuOpen by remember { mutableStateOf(false) }
             var lastHubBackMs by remember { mutableLongStateOf(0L) }
+            var prevLayer by remember { mutableStateOf(state.layer) }
+            var hubInheritedLandscape by remember { mutableStateOf(false) }
 
             LaunchedEffect(state.layer, state.fullscreenOrientation) {
+                val cameFromFullscreen = prevLayer == AppLayer.Fullscreen
+                prevLayer = state.layer
                 when (state.layer) {
-                    AppLayer.Devices, AppLayer.Hub -> {
+                    AppLayer.Devices -> {
+                        hubInheritedLandscape = false
                         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                     }
+                    AppLayer.Hub -> {
+                        val curLand = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+                        if (cameFromFullscreen &&
+                            curLand &&
+                            requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                        ) {
+                            // Keep landscape when stepping out of Fullscreen so quick pit-stops in Hub
+                            // stay aligned with how the user is holding the phone; upright listener below
+                            // unlocks back to UNSPECIFIED once the phone is held vertically.
+                            hubInheritedLandscape = true
+                        } else {
+                            hubInheritedLandscape = false
+                            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                        }
+                    }
                     AppLayer.Fullscreen -> {
+                        hubInheritedLandscape = false
                         requestedOrientation = when (state.fullscreenOrientation) {
                             FullscreenOrientation.Landscape -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                             FullscreenOrientation.Portrait -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
                             FullscreenOrientation.Auto -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                         }
+                    }
+                }
+            }
+
+            // One-way upright auto-recovery: only active while Hub holds an inherited landscape lock.
+            // Ignores flat/lying-down (ORIENTATION_UNKNOWN), pauses when backgrounded/locked, and
+            // unlocks cleanly once the phone is held upright (±25°) for 350ms.
+            DisposableEffect(hubInheritedLandscape, state.layer) {
+                if (!hubInheritedLandscape || state.layer != AppLayer.Hub) {
+                    onDispose { }
+                } else {
+                    var uprightSinceMs = 0L
+                    val listener = object : OrientationEventListener(
+                        this@MainActivity,
+                        SensorManager.SENSOR_DELAY_UI,
+                    ) {
+                        override fun onOrientationChanged(orientation: Int) {
+                            if (orientation == ORIENTATION_UNKNOWN) {
+                                uprightSinceMs = 0L
+                                return
+                            }
+                            val isUpright = orientation <= 25 || orientation >= 335
+                            if (isUpright) {
+                                val now = SystemClock.uptimeMillis()
+                                if (uprightSinceMs == 0L) {
+                                    uprightSinceMs = now
+                                } else if (now - uprightSinceMs >= 350L) {
+                                    hubInheritedLandscape = false
+                                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                                }
+                            } else {
+                                uprightSinceMs = 0L
+                            }
+                        }
+                    }
+                    val lifecycleObs = LifecycleEventObserver { _, event ->
+                        when (event) {
+                            Lifecycle.Event.ON_RESUME -> {
+                                uprightSinceMs = 0L
+                                if (hubInheritedLandscape && listener.canDetectOrientation()) {
+                                    listener.enable()
+                                }
+                            }
+                            Lifecycle.Event.ON_PAUSE -> {
+                                uprightSinceMs = 0L
+                                listener.disable()
+                            }
+                            else -> Unit
+                        }
+                    }
+                    lifecycle.addObserver(lifecycleObs)
+                    if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && listener.canDetectOrientation()) {
+                        listener.enable()
+                    }
+                    onDispose {
+                        lifecycle.removeObserver(lifecycleObs)
+                        listener.disable()
                     }
                 }
             }
@@ -353,7 +436,10 @@ class MainActivity : ComponentActivity() {
                                         val (w, h) = currentScreenPixels()
                                         vm.reconnectActive(w, h, currentScreenHz())
                                     },
-                                    onToggleOrientation = { toggleOrientation() },
+                                    onToggleOrientation = {
+                                        hubInheritedLandscape = false
+                                        toggleOrientation()
+                                    },
                                     onSurfaceReady = { vm.attachSurface(AppLayer.Hub, it) },
                                     onSurfaceDestroyed = { vm.detachSurface(AppLayer.Hub, it) },
                                 )
