@@ -182,8 +182,8 @@
   .tbtn .chev { width: 11px; height: 11px; opacity: .75; transition: transform .18s; }
   .tbtn.open .chev { transform: rotate(180deg); }
 
-  #form-wrap { display: none; align-items: center; gap: 10px; }
-  #form-wrap.show { display: inline-flex; }
+  #form-wrap, #ver-wrap { display: none; align-items: center; gap: 10px; }
+  #form-wrap.show, #ver-wrap.show { display: inline-flex; }
 
   .menu-wrap { position: relative; }
   .menu-pop {
@@ -399,6 +399,14 @@
     <button data-v="pc" onclick="show('pc')"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg><span data-i="pc"></span></button>
     <button data-v="phone" onclick="show('phone')"><svg viewBox="0 0 24 24"><rect x="7" y="2.5" width="10" height="19" rx="2.2"/><path d="M11 18h2"/></svg><span data-i="phone"></span></button>
   </div>
+  <span id="ver-wrap">
+    <span class="vsep"></span>
+    <div class="seg" id="ver-seg">
+      <span class="thumb"></span>
+      <button data-v="v2" onclick="setVer('v2')">V2</button>
+      <button data-v="v1" onclick="setVer('v1')">V1</button>
+    </div>
+  </span>
   <span id="form-wrap">
     <span class="vsep"></span>
     <div class="seg" id="form-seg">
@@ -474,7 +482,7 @@
       tipsHide: '收起',
       tipsShow: '💡 玩法提示',
       tipsTitlePhone: '手机端隐藏玩法速查（v1.2.2）',
-      tipsTitlePc: '电脑端核心功能速查（v1.2.2）',
+      tipsTitlePc: '电脑端 V2 核心功能与快捷键速查',
     },
     en: {
       title: 'Remote Control · Interactive Demo',
@@ -497,7 +505,7 @@
       tipsHide: 'Hide',
       tipsShow: '💡 Quick Tips',
       tipsTitlePhone: 'Android Hidden Features & Gestures (v1.2.2)',
-      tipsTitlePc: 'Desktop Highlights & Quick Tips (v1.2.2)',
+      tipsTitlePc: 'Desktop V2 Highlights & Shortcuts',
     },
   };
 
@@ -522,18 +530,18 @@
     },
     pc: {
       zh: [
-        { k: '免账号 P2P 直连', s: '填连接码或扫二维码秒连，局域网/公网自动打洞', d: '单 exe 绿色运行，基于 iroh P2P 直连优先，手机扫码或电脑填连接码即可互联，无需注册账号。' },
-        { k: '多屏与虚拟显示器', s: '无屏主机可一键建虚拟屏，自由切换分辨率', d: '连入无头主机或需扩展副屏时，可直接在工具栏或设置里新建虚拟显示器，支持自适应手机/平板比例。' },
-        { k: '隐私屏与自动锁屏', s: '远程时被控物理屏变黑，断开自动锁屏防窥', d: '在工具栏「更多」菜单或受信任设备里开启隐私屏，被控端物理显示器自动黑屏，断开会话可自动锁定 Windows。' },
-        { k: '文件互传与终端', s: '拖拽收发文件 · 内置远程终端与 AI Agent 控制', d: '支持断点续传式文件互传，并内置面向 Claude Code / Codex 的跨设备 CLI 与 GUI 自动化能力。' },
-        { k: '自建中转与网络诊断', s: '支持添加自托管中转节点，一键排查弱网链路', d: '在设置里可添加自建 Relay 节点并实时测速切换，内置网络诊断工具快速定位校园网/NAT 问题。' },
+        { k: '4px 顶部悬浮药丸', s: '点击展开工具条 · 左右拖拽记位置 · 隐私屏亮翡翠微点', d: '远控主窗顶部仅保留 4px 极简药丸，支持水平拖拽并记忆位置；开启隐私屏时左端亮 4px 翡翠绿微点。' },
+        { k: '全屏与隐私屏快捷键', s: 'Ctrl+Alt+Shift+F 全屏 · Ctrl+Alt+Shift+P 隐私屏', d: '远控中按 Ctrl+Alt+Shift+F 切换全屏，按 Ctrl+Alt+Shift+P 秒切隐私屏并弹出 1.2s 轻胶囊提示。' },
+        { k: '释放键鼠不遮挡', s: 'Ctrl+Alt+Shift+Z 释放，1.8s 缩回琥珀呼吸药丸', d: '需要操作本机窗口时按 Ctrl+Alt+Shift+Z 释放键鼠，1.8s 后自动缩回顶部琥珀呼吸药丸，绝不遮挡远端顶栏。' },
+        { k: '3 分段设置与单槽 Banner', s: '通用 / 网络与中转 / 高级 · 高级项按需折叠', d: 'macOS 风格侧栏贯通顶边，大厅仅显示最高优先级单条 Banner；后台服务、虚拟屏、AI Skills 折叠在「高级」中。' },
+        { k: '无痛断连恢复', s: '断连弹出轻毛玻璃卡 · 重试 / 切中转 / 返回大厅', d: '网络波动时保留画面并弹出轻毛玻璃重连卡片，支持一键重试或切换中转，不强行闪退回大厅；手柄插入按需浮现微图标。' },
       ],
       en: [
-        { k: 'Account-Free P2P', s: 'Connect via code or QR with direct P2P first', d: 'Single-exe Rust binary powered by iroh; pair via QR code or connection code with zero account signup.' },
-        { k: 'Virtual Displays', s: 'Create virtual screens for headless PCs in 1 click', d: 'Add or remove virtual monitors directly from the remote toolbar or Settings, tailored to your phone or tablet aspect ratio.' },
-        { k: 'Privacy Screen & Lock', s: 'Black out host monitor & auto-lock on disconnect', d: 'Enable Privacy Screen from the More menu for trusted devices to keep physical displays dark and lock Windows on disconnect.' },
-        { k: 'Files & AI Control', s: 'Fast file transfer + remote terminal & AI CLI', d: 'Transfer files effortlessly and control Windows remotely via CLI/GUI primitives for Claude Code or Codex.' },
-        { k: 'Self-Hosted Relays', s: 'Add custom relay nodes with built-in diagnostics', d: 'Add your own relay servers in Settings with live latency probes and one-click network diagnostics.' },
+        { k: '4px Floating Pill', s: 'Click to expand · Drag X to reposition · Emerald privacy dot', d: 'Zero-distraction 4px top pill remembers its horizontal drag position and lights a 4px emerald dot when Privacy Screen is active.' },
+        { k: 'Fullscreen & Privacy Keys', s: 'Ctrl+Alt+Shift+F Fullscreen · Ctrl+Alt+Shift+P Privacy', d: 'Press Ctrl+Alt+Shift+F for fullscreen or Ctrl+Alt+Shift+P to toggle Privacy Screen with a 1.2s lightweight capsule toast.' },
+        { k: 'Non-Blocking Release', s: 'Ctrl+Alt+Shift+Z shrinks to amber breathing pill in 1.8s', d: 'Press Ctrl+Alt+Shift+Z to release local input; after 1.8s it shrinks into an amber breathing pill without blocking remote menus.' },
+        { k: '3-Segment Settings', s: 'General / Network & Relay / Advanced · Single-slot banner', d: 'Sidebar-to-top macOS shell with one priority lobby banner; Service, Virtual Display, AI Skills & Batch CLI fold cleanly under Advanced.' },
+        { k: 'Calm Reconnect Card', s: 'Retry Now / Switch Relay / Back to Lobby without crash', d: 'Network drops show a frosted reconnect card preserving session state, and gamepad micro-icons surface only when plugged in.' },
       ],
     },
   };
@@ -541,6 +549,7 @@
   const qs = new URLSearchParams(location.search);
   const THEMES = new Set(['glass-dark', 'glass-light']);
   let curDemo = qs.get('demo') === 'phone' ? 'phone' : 'pc';
+  let curVer = qs.get('v') === '1' ? 'v1' : 'v2';
   let curLang = qs.get('lang') === 'en' ? 'en' : qs.get('lang') === 'zh' ? 'zh' : null;
   if (!curLang) {
     try {
@@ -602,11 +611,13 @@
     document.title = t('title');
     document.querySelectorAll('[data-i]').forEach(el => { el.textContent = t(el.dataset.i); });
     document.getElementById('form-wrap').classList.toggle('show', curDemo === 'phone');
+    document.getElementById('ver-wrap').classList.toggle('show', curDemo === 'pc');
     const baseForm = st.form.startsWith('fold') ? 'fold' : st.form.startsWith('tablet') ? 'tablet' : st.form;
     requestAnimationFrame(() => {
       glide('demo-seg', curDemo, instant);
       glide('theme-seg', curTheme, instant);
       glide('lang-seg', curLang, instant);
+      if (curDemo === 'pc') glide('ver-seg', curVer, instant);
       if (curDemo === 'phone') glide('form-seg', baseForm, instant);
     });
     renderMenu();
@@ -693,7 +704,8 @@
       const page = qs.get('page');
       if (page) p.set('page', page);
     }
-    return (which === 'phone' ? 'android.html' : 'desktop.html') + '?' + p.toString();
+    const pcFile = curVer === 'v1' ? 'desktop.html' : 'desktop-v2.html';
+    return (which === 'phone' ? 'android.html' : pcFile) + '?' + p.toString();
   }
 
   function ensureLoaded(which) {
@@ -767,6 +779,23 @@
 
   window.setTheme = id => syncTheme(id, null);
   window.setLang = l => syncLang(l, null);
+  window.setVer = v => {
+    const next = v === 'v1' ? 'v1' : 'v2';
+    if (next === curVer) return;
+    curVer = next;
+    st.menuOpen = false;
+    st.pcEmpty = false;
+    st.pcTransOff = false;
+    st.pcWhiteBg = false;
+    try {
+      const u = new URL(location.href);
+      if (curVer === 'v2') u.searchParams.delete('v'); else u.searchParams.set('v', '1');
+      history.replaceState(null, '', u.toString());
+    } catch {}
+    loaded.pc = true;
+    frames.pc.src = buildSrc('pc');
+    renderTop();
+  };
   window.setForm = f => {
     st.form = f;
     st.menuOpen = false;
