@@ -34,10 +34,14 @@ use windows::{
 
 use crate::{log, net};
 
-/// Set by the service to stop its helper (service stopped, console moved).
+/// Set by the service to stop its helper (service stopped).
 pub const HELPER_STOP: &str = r"Global\remote-control-helper-stop";
 /// Set by the service when Windows is shutting down.
 pub const HELPER_SHUTDOWN: &str = r"Global\remote-control-helper-shutdown";
+/// Set by the service when the active console session moved (e.g. unlocking
+/// from Winlogon or switching user) so the helper hands off seamlessly and
+/// viewers automatically reconnect instead of exiting.
+pub const HELPER_HANDOFF: &str = r"Global\remote-control-helper-handoff";
 
 /// Windows ends the process soon after the handler returns: this long for
 /// the sessions' close frames to go out.
@@ -167,16 +171,30 @@ fn service_events() {
             return;
         }
     };
-    let r = unsafe { WaitForMultipleObjects(&[stop, shutdown], false, INFINITE) };
+    let handoff = open(HELPER_HANDOFF).ok();
+    let mut handles = vec![stop, shutdown];
+    if let Some(h) = handoff {
+        handles.push(h);
+    }
+    let r = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
     let c = match r.0.wrapping_sub(WAIT_OBJECT_0.0) {
         0 => net::CLOSE_STOPPED,
         1 => net::CLOSE_SHUTDOWN,
+        2 => net::CLOSE_HANDOFF,
         _ => return log!("waiting for the service's stop events failed: {r:?}"),
     };
-    log!("the service asks the helper to {}", if c == net::CLOSE_STOPPED { "stop" } else { "go: Windows is shutting down" });
+    let why = match c {
+        net::CLOSE_STOPPED => "stop",
+        net::CLOSE_HANDOFF => "hand off to new console session",
+        _ => "go: Windows is shutting down",
+    };
+    log!("the service asks the helper to {why}");
     request(c);
     unsafe {
         let _ = CloseHandle(stop);
         let _ = CloseHandle(shutdown);
+        if let Some(h) = handoff {
+            let _ = CloseHandle(h);
+        }
     }
 }

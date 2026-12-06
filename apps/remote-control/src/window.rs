@@ -32,8 +32,8 @@ use windows::{
         UI::{
             HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi},
             Input::KeyboardAndMouse::{
-                GetAsyncKeyState, GetFocus, GetKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, ReleaseCapture,
-                SetCapture, SetFocus, VK_CONTROL, VK_END, VK_ESCAPE, VK_MENU, VK_SHIFT,
+                GetAsyncKeyState, GetCapture, GetFocus, GetKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
+                ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_END, VK_ESCAPE, VK_MENU, VK_SHIFT,
             },
             WindowsAndMessaging::*,
         },
@@ -1023,10 +1023,30 @@ fn should_install_hook(captured: bool, _is_fullscreen: bool) -> bool {
     captured
 }
 
+/// Logical pixels from the top edge of the fullscreen picture where the local
+/// arrow is always kept visible even when the host requests `Msg::CursorHidden`,
+/// so the user can never fly blind while reaching the top fullscreen pill.
+const FULLSCREEN_TOP_CURSOR_SAFE_PX: i32 = 20;
+
+/// Win32 `wParam` bitmask for all mouse buttons (`MK_LBUTTON | MK_RBUTTON |
+/// MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2`).
+const MOUSE_BUTTONS_MASK: usize = 0x73;
+
 /// Only hide the local pointer on `Msg::CursorHidden` in full screen; windowed
 /// mode falls back to the local arrow so the user never flies blind.
 fn should_hide_cursor(is_fullscreen: bool) -> bool {
     is_fullscreen
+}
+
+fn should_hide_cursor_at(is_fullscreen: bool, cursor_y_in_pic: Option<i32>, top_safe_px: i32) -> bool {
+    if !should_hide_cursor(is_fullscreen) {
+        return false;
+    }
+    !matches!(cursor_y_in_pic, Some(y) if y <= top_safe_px)
+}
+
+fn should_release_mouse_capture(has_capture: bool, buttons_mask: usize) -> bool {
+    has_capture && (buttons_mask & MOUSE_BUTTONS_MASK) == 0
 }
 
 fn install_hook() {
@@ -1068,7 +1088,7 @@ fn capture() {
     refresh_cursor(pic);
 }
 
-fn release_mouse_capture() {
+pub fn release_mouse_capture() {
     RELEASING_CAPTURE.set(true);
     unsafe {
         let _ = ReleaseCapture();
@@ -1083,6 +1103,7 @@ fn release() {
     }
     send(Msg::ReleaseAll);
     ROUTER.with_borrow_mut(KeyRouter::clear);
+    SKIP_UP.set(0);
     remove_hook();
     release_mouse_capture();
     log!("input released");
@@ -1111,6 +1132,7 @@ fn deactivate() {
     set_focused(false);
     send(Msg::ReleaseAll);
     ROUTER.with_borrow_mut(KeyRouter::clear);
+    SKIP_UP.set(0);
     remove_hook();
     release_mouse_capture();
     if let Some(s) = STATE.get()
@@ -1154,7 +1176,27 @@ fn remote_hcursor() -> (Option<Option<HCURSOR>>, Vec<HCURSOR>) {
     let mut to_destroy = drain_evicted_built(&evicted);
     let id = match c.shown {
         Shown::Local => return (None, to_destroy),
-        Shown::Hidden => return (if should_hide_cursor(fullscreen()) { Some(None) } else { None }, to_destroy),
+        Shown::Hidden => {
+            let pic = picture();
+            let (cursor_y, safe_px) = if !pic.is_invalid() {
+                let mut pt = windows::Win32::Foundation::POINT::default();
+                let y = unsafe {
+                    if GetCursorPos(&mut pt).is_ok() && ScreenToClient(pic, &mut pt).as_bool() {
+                        Some(pt.y)
+                    } else {
+                        None
+                    }
+                };
+                let dpi = unsafe { GetDpiForWindow(pic) }.max(96) as i32;
+                (y, FULLSCREEN_TOP_CURSOR_SAFE_PX * dpi / 96)
+            } else {
+                (None, FULLSCREEN_TOP_CURSOR_SAFE_PX)
+            };
+            return (
+                if should_hide_cursor_at(fullscreen(), cursor_y, safe_px) { Some(None) } else { None },
+                to_destroy,
+            );
+        }
         Shown::Remote(id) => id,
     };
     let stream = STATE.get().map(|s| *s.stream.lock().unwrap()).unwrap_or((1, 1));
@@ -1493,9 +1535,19 @@ unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         }
     }
     match msg {
-        WM_MOUSEMOVE => mouse_move(hwnd, lparam),
+        WM_MOUSEMOVE => {
+            if should_release_mouse_capture(unsafe { GetCapture() } == hwnd, wparam.0) {
+                release_mouse_capture();
+            }
+            mouse_move(hwnd, lparam);
+        }
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP
         | WM_XBUTTONDOWN | WM_XBUTTONUP => {
+            if matches!(msg, WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP)
+                && should_release_mouse_capture(unsafe { GetCapture() } == hwnd, wparam.0)
+            {
+                release_mouse_capture();
+            }
             if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
                 if crate::toolbar::dismiss() {
                     let bit = match msg {
@@ -1568,6 +1620,7 @@ unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             set_focused(false);
             send(Msg::ReleaseAll);
             ROUTER.with_borrow_mut(KeyRouter::clear);
+            SKIP_UP.set(0);
             remove_hook();
             release_mouse_capture();
             refresh_cursor(hwnd);
@@ -1576,6 +1629,7 @@ unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             if !RELEASING_CAPTURE.get() && STATE.get().is_some_and(|s| s.input) {
                 send(Msg::ReleaseAll);
                 ROUTER.with_borrow_mut(KeyRouter::clear);
+                SKIP_UP.set(0);
             }
         }
         WM_SETCURSOR => {
@@ -1812,7 +1866,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 #[cfg(test)]
 mod tests {
-    use super::{should_hide_cursor, should_install_hook, viewer_cursor_target_size};
+    use super::{
+        should_hide_cursor, should_hide_cursor_at, should_install_hook, should_release_mouse_capture,
+        viewer_cursor_target_size,
+    };
 
     #[test]
     fn cursor_target_size_matches_host_physical_screen_proportion() {
@@ -1893,5 +1950,29 @@ mod tests {
         assert_eq!(shrunk.top, 0);
         assert_eq!(shrunk.right, 1920);
         assert_eq!(shrunk.bottom, 1040);
+    }
+
+    #[test]
+    fn mouse_capture_releases_whenever_no_buttons_are_held() {
+        assert!(!should_release_mouse_capture(false, 0));
+        assert!(!should_release_mouse_capture(false, 0x01));
+        assert!(should_release_mouse_capture(true, 0));
+        assert!(should_release_mouse_capture(true, 0x04 | 0x08));
+        for bit in [0x01usize, 0x02, 0x10, 0x20, 0x40] {
+            assert!(!should_release_mouse_capture(true, bit), "button bit {bit:#x} must keep capture");
+            assert!(!should_release_mouse_capture(true, bit | 0x0C));
+        }
+    }
+
+    #[test]
+    fn fullscreen_hidden_cursor_stays_visible_in_top_safe_zone() {
+        assert!(!should_hide_cursor_at(false, Some(0), 20));
+        assert!(!should_hide_cursor_at(false, Some(500), 20));
+        assert!(!should_hide_cursor_at(false, None, 20));
+        assert!(!should_hide_cursor_at(true, Some(-2), 20));
+        assert!(!should_hide_cursor_at(true, Some(0), 20));
+        assert!(!should_hide_cursor_at(true, Some(20), 20));
+        assert!(should_hide_cursor_at(true, Some(21), 20));
+        assert!(should_hide_cursor_at(true, None, 20));
     }
 }

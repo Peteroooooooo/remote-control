@@ -5126,7 +5126,11 @@ pub async fn run_headless(opts: Options) -> Result<()> {
     let node = Node::start(opts).await.context("start the node")?;
     serve_pipe(&node);
     let code = crate::goaway::wait().await;
-    node.goodbye(code).await;
+    if code == net::CLOSE_HANDOFF {
+        node.stop_for_handoff().await;
+    } else {
+        node.goodbye(code).await;
+    }
     crate::goaway::done();
     Ok(())
 }
