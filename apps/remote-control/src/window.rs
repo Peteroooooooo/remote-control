@@ -26,7 +26,7 @@ use windows::{
         Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::Gdi::{
             BLACK_BRUSH, BeginPaint, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, HBRUSH, InvalidateRect,
-            MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
+            MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
         },
         System::{LibraryLoader::GetModuleHandleW, Threading::{AttachThreadInput, GetCurrentThreadId}},
         UI::{
@@ -577,15 +577,26 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
         AdjustWindowRectEx(&mut r, style, false, WINDOW_EX_STYLE::default())?;
         // The title bar is client area: no frame above it, only below.
         let caption = crate::toolbar::CAPTION * GetDpiForSystem().max(96) as i32 / 96;
+        let default_w = r.right - r.left;
+        let default_h = caption + h + (r.bottom - h);
+        let pref_device = active_window_pref_device();
+        *PREF_DEVICE.lock().unwrap_or_else(|e| e.into_inner()) = pref_device.clone();
+        let saved_pref = pref_device.as_deref().and_then(load_window_pref);
+        let (win_x, win_y, win_w, win_h, start_maximized) = if let Some(pref) = saved_pref {
+            let clamped = clamp_pref_to_nearest_monitor(pref);
+            (clamped.left, clamped.top, clamped.right - clamped.left, clamped.bottom - clamped.top, pref.maximized)
+        } else {
+            (CW_USEDEFAULT, CW_USEDEFAULT, default_w, default_h, false)
+        };
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             class,
             &HSTRING::from(title),
             style,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            r.right - r.left,
-            caption + h + (r.bottom - h),
+            win_x,
+            win_y,
+            win_w,
+            win_h,
             None,
             None,
             Some(inst.into()),
@@ -614,19 +625,174 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
         crate::toolbar::create(hwnd);
         place_picture(hwnd);
         set_title(hwnd, title);
-        bring_to_foreground(hwnd);
+        bring_to_foreground(hwnd, start_maximized);
         Ok(pic)
     }
+}
+
+/// Per-device viewer window placement kept in `%APPDATA%\remote-control\window.txt`:
+/// `<device_id>\t<left>\t<top>\t<right>\t<bottom>\t<maximized 0|1>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WindowPref {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    maximized: bool,
+}
+
+const MIN_SAVED_WIN_W: i32 = 320;
+const MIN_SAVED_WIN_H: i32 = 240;
+
+static PREF_DEVICE: Mutex<Option<String>> = Mutex::new(None);
+
+fn window_pref_path() -> PathBuf {
+    crate::net::default_key_path().with_file_name("window.txt")
+}
+
+fn active_window_pref_device() -> Option<String> {
+    if cfg!(feature = "preview") {
+        return None;
+    }
+    crate::quality::current_device_id().filter(|d| !d.is_empty() && d != "preview-device")
+}
+
+fn parse_window_pref_line(line: &str) -> Option<(&str, WindowPref)> {
+    let f: Vec<&str> = line.trim_end().split('\t').collect();
+    if f.len() != 6 || f[0].is_empty() {
+        return None;
+    }
+    let left: i32 = f[1].parse().ok()?;
+    let top: i32 = f[2].parse().ok()?;
+    let right: i32 = f[3].parse().ok()?;
+    let bottom: i32 = f[4].parse().ok()?;
+    let maximized = match f[5] {
+        "0" => false,
+        "1" => true,
+        _ => return None,
+    };
+    if right - left < MIN_SAVED_WIN_W || bottom - top < MIN_SAVED_WIN_H {
+        return None;
+    }
+    Some((f[0], WindowPref { left, top, right, bottom, maximized }))
+}
+
+fn format_window_pref_line(device: &str, p: WindowPref) -> String {
+    format!("{device}\t{}\t{}\t{}\t{}\t{}", p.left, p.top, p.right, p.bottom, p.maximized as u8)
+}
+
+fn load_window_pref_from(path: &std::path::Path, device: &str) -> Option<WindowPref> {
+    let text = std::fs::read_to_string(path).ok()?;
+    text.lines().filter_map(parse_window_pref_line).find(|(d, _)| *d == device).map(|(_, p)| p)
+}
+
+fn load_window_pref(device: &str) -> Option<WindowPref> {
+    load_window_pref_from(&window_pref_path(), device)
+}
+
+fn save_window_pref_to(path: &std::path::Path, device: &str, pref: WindowPref) {
+    if device.is_empty() || pref.right - pref.left < MIN_SAVED_WIN_W || pref.bottom - pref.top < MIN_SAVED_WIN_H {
+        return;
+    }
+    let mut entries: Vec<(String, WindowPref)> = std::fs::read_to_string(path)
+        .ok()
+        .map(|text| {
+            text.lines()
+                .filter_map(parse_window_pref_line)
+                .map(|(d, p)| (d.to_string(), p))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some((_, existing)) = entries.iter_mut().find(|(d, _)| d == device) {
+        if *existing == pref {
+            return;
+        }
+        *existing = pref;
+    } else {
+        entries.push((device.to_string(), pref));
+    }
+    let mut out = String::new();
+    for (d, p) in entries {
+        out.push_str(&format_window_pref_line(&d, p));
+        out.push('\n');
+    }
+    if let Err(e) = crate::store::write_atomic(path, out.as_bytes()) {
+        log!("window pref save: {e:#}");
+    }
+}
+
+/// Clamps a saved window rectangle into `work` (the active monitor's work area)
+/// so unplugging an external monitor never spawns an off-screen window.
+fn clamp_rect_to_work_area(rc: RECT, work: RECT) -> RECT {
+    let work_w = (work.right - work.left).max(1);
+    let work_h = (work.bottom - work.top).max(1);
+    let min_w = MIN_SAVED_WIN_W.min(work_w);
+    let min_h = MIN_SAVED_WIN_H.min(work_h);
+    let w = (rc.right - rc.left).clamp(min_w, work_w);
+    let h = (rc.bottom - rc.top).clamp(min_h, work_h);
+    let max_left = (work.right - w).max(work.left);
+    let max_top = (work.bottom - h).max(work.top);
+    let left = rc.left.clamp(work.left, max_left);
+    let top = rc.top.clamp(work.top, max_top);
+    RECT { left, top, right: left + w, bottom: top + h }
+}
+
+fn clamp_pref_to_nearest_monitor(pref: WindowPref) -> RECT {
+    let saved = RECT { left: pref.left, top: pref.top, right: pref.right, bottom: pref.bottom };
+    unsafe {
+        let mon = MonitorFromRect(&saved, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return clamp_rect_to_work_area(saved, mi.rcWork);
+        }
+    }
+    saved
+}
+
+fn save_current_window_pref(hwnd: HWND) {
+    let full_wp = FULL.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let Some(device) = PREF_DEVICE.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return;
+    };
+    let wp = if let Some(saved_wp) = full_wp {
+        saved_wp
+    } else {
+        let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        if unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_err() {
+            return;
+        }
+        wp
+    };
+    // `rcNormalPosition` is in workspace coordinates; convert to screen coordinates
+    // so top/left taskbars do not cause drift across sessions.
+    let mut rc = wp.rcNormalPosition;
+    unsafe {
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(mon, &mut mi).as_bool() {
+            let dx = mi.rcWork.left - mi.rcMonitor.left;
+            let dy = mi.rcWork.top - mi.rcMonitor.top;
+            rc.left += dx;
+            rc.right += dx;
+            rc.top += dy;
+            rc.bottom += dy;
+        }
+    }
+    let maximized = wp.showCmd == SW_SHOWMAXIMIZED.0 as u32
+        || (wp.showCmd == SW_SHOWMINIMIZED.0 as u32 && (wp.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0);
+    let pref = WindowPref { left: rc.left, top: rc.top, right: rc.right, bottom: rc.bottom, maximized };
+    save_window_pref_to(&window_pref_path(), &device, pref);
 }
 
 /// Shows the newly created session window in front: passes through `STARTUPINFO`,
 /// asks Windows for foreground focus, and if Windows' foreground lock blocks it
 /// (e.g. user switched apps while waiting for remote consent), briefly attaches
 /// to the foreground thread or bounces topmost Z-order so it never opens behind.
-fn bring_to_foreground(hwnd: HWND) {
+fn bring_to_foreground(hwnd: HWND, maximized: bool) {
     unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        let show_cmd = if maximized { SW_SHOWMAXIMIZED } else { SW_SHOW };
+        let _ = ShowWindow(hwnd, show_cmd);
+        let _ = ShowWindow(hwnd, show_cmd);
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
         if GetForegroundWindow() == hwnd {
@@ -1622,6 +1788,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             crate::quality::follow_window(hwnd);
         }
         WM_DESTROY => {
+            save_current_window_pref(hwnd);
             remove_hook();
             *RESIZE_WAKE.lock().unwrap() = None;
             WINDOW.store(0, Ordering::Relaxed);
@@ -1680,5 +1847,51 @@ mod tests {
 
         assert!(!should_hide_cursor(false));
         assert!(should_hide_cursor(true));
+    }
+
+    #[test]
+    fn window_pref_round_trip_and_isolation() {
+        let dir = std::env::temp_dir().join(format!("rc-winpref-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("window.txt");
+        let _ = std::fs::remove_file(&path);
+
+        let p1 = super::WindowPref { left: 100, top: 80, right: 1380, bottom: 800, maximized: false };
+        let p2 = super::WindowPref { left: 2000, top: 40, right: 3280, bottom: 900, maximized: true };
+        super::save_window_pref_to(&path, "host-a", p1);
+        super::save_window_pref_to(&path, "host-b", p2);
+
+        assert_eq!(super::load_window_pref_from(&path, "host-a"), Some(p1));
+        assert_eq!(super::load_window_pref_from(&path, "host-b"), Some(p2));
+        assert_eq!(super::load_window_pref_from(&path, "host-c"), None);
+
+        // Updating host-a keeps host-b untouched.
+        let p1_new = super::WindowPref { left: 200, top: 120, right: 1400, bottom: 840, maximized: true };
+        super::save_window_pref_to(&path, "host-a", p1_new);
+        assert_eq!(super::load_window_pref_from(&path, "host-a"), Some(p1_new));
+        assert_eq!(super::load_window_pref_from(&path, "host-b"), Some(p2));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clamp_rect_keeps_disconnected_and_oversized_windows_visible() {
+        let work = windows::Win32::Foundation::RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+
+        // Window previously on an unplugged right-hand external monitor.
+        let offscreen = windows::Win32::Foundation::RECT { left: 2560, top: 100, right: 3840, bottom: 900 };
+        let clamped = super::clamp_rect_to_work_area(offscreen, work);
+        assert_eq!(clamped.right - clamped.left, 1280);
+        assert_eq!(clamped.bottom - clamped.top, 800);
+        assert!(clamped.left >= work.left && clamped.right <= work.right);
+        assert!(clamped.top >= work.top && clamped.bottom <= work.bottom);
+
+        // Window larger than current laptop screen shrinks to fit work area.
+        let huge = windows::Win32::Foundation::RECT { left: -500, top: -200, right: 3000, bottom: 2000 };
+        let shrunk = super::clamp_rect_to_work_area(huge, work);
+        assert_eq!(shrunk.left, 0);
+        assert_eq!(shrunk.top, 0);
+        assert_eq!(shrunk.right, 1920);
+        assert_eq!(shrunk.bottom, 1040);
     }
 }

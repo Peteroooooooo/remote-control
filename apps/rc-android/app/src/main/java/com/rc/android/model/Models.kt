@@ -9,9 +9,32 @@ enum class AppLayer {
     Fullscreen,
 }
 
-enum class TouchMode {
-    Trackpad,
-    Direct,
+enum class TouchMode(val prefValue: String) {
+    Trackpad("trackpad"),
+    Direct("direct"),
+    ;
+
+    companion object {
+        fun fromPref(raw: String?): TouchMode = when (raw) {
+            "direct" -> Direct
+            else -> Trackpad
+        }
+    }
+}
+
+enum class FullscreenOrientation(val prefValue: String) {
+    Auto("auto"),
+    Landscape("landscape"),
+    Portrait("portrait"),
+    ;
+
+    companion object {
+        fun fromPref(raw: String?): FullscreenOrientation = when (raw) {
+            "landscape" -> Landscape
+            "portrait" -> Portrait
+            else -> Auto
+        }
+    }
 }
 
 enum class ThemeMode(val prefValue: String) {
@@ -406,6 +429,7 @@ data class RcUiState(
     val pasteBusy: Boolean = false,
     val hasFirstFrame: Boolean = false,
     val touchMode: TouchMode = TouchMode.Trackpad,
+    val fullscreenOrientation: FullscreenOrientation = FullscreenOrientation.Auto,
     val cursorGlyphs: Map<Int, CursorGlyph> = emptyMap(),
     val currentCursorId: Int = 0,
     val cursorVisible: Boolean = true,
@@ -450,7 +474,9 @@ data class RcUiState(
         hintCode = 0,
         hintMessage = "",
         hasFirstFrame = false,
-        touchMode = TouchMode.Trackpad,
+        // Keep user's global preferences (touchMode, fullscreenOrientation, showStatsHud),
+        // while clearing per-host quality overrides until the next device connects.
+        quality = QualityPrefs(showStatsHud = quality.showStatsHud),
         cursorGlyphs = emptyMap(),
         currentCursorId = 0,
         cursorVisible = true,

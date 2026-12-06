@@ -34,6 +34,7 @@ import com.rc.android.model.GDRIVER_FAILED
 import com.rc.android.model.GDRIVER_INSTALLED
 import com.rc.android.model.GDRIVER_NOT_INSTALLED
 import com.rc.android.model.GDRIVER_UNKNOWN
+import com.rc.android.model.FullscreenOrientation
 import com.rc.android.model.GamepadState
 import com.rc.android.model.HINT_NO_DISPLAY
 import com.rc.android.model.HostCursor
@@ -172,19 +173,23 @@ class RcViewModel : ViewModel(), NativeCallback {
             return
         }
         initialized = true
-        val savedQuality = loadQualityPrefs(appCtx)
+        val savedShowStatsHud = loadShowStatsHud(appCtx)
         val modelName = buildDeviceName()
         val sp = appCtx.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
         val customName = sp.getString("device_name", "").orEmpty()
         val themeMode = ThemeMode.fromPref(sp.getString("theme_mode", null))
         val appLanguage = AppLanguage.fromPref(sp.getString("app_language", null))
+        val touchMode = TouchMode.fromPref(sp.getString("touch_mode", null))
+        val fullscreenOrientation = FullscreenOrientation.fromPref(sp.getString("fullscreen_orientation", null))
         _ui.update {
             it.copy(
-                quality = savedQuality,
+                quality = QualityPrefs(showStatsHud = savedShowStatsHud),
                 customName = customName,
                 modelName = modelName,
                 themeMode = themeMode,
                 appLanguage = appLanguage,
+                touchMode = touchMode,
+                fullscreenOrientation = fullscreenOrientation,
             )
         }
         val deviceName = customName.ifEmpty { modelName }
@@ -520,6 +525,14 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     fun setTouchMode(mode: TouchMode) {
         _ui.update { it.copy(touchMode = mode) }
+        appContext?.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+            ?.edit()?.putString("touch_mode", mode.prefValue)?.apply()
+    }
+
+    fun setFullscreenOrientation(pref: FullscreenOrientation) {
+        _ui.update { it.copy(fullscreenOrientation = pref) }
+        appContext?.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+            ?.edit()?.putString("fullscreen_orientation", pref.prefValue)?.apply()
     }
 
     fun connectToDevice(
@@ -537,6 +550,9 @@ class RcViewModel : ViewModel(), NativeCallback {
         // keeping fit_w/fit_h > 0 so the host's AutoSize can still step down on slow links.
         val initFitW = 3840
         val initFitH = 2160
+        val showStatsHud = _ui.value.quality.showStatsHud
+        val devQuality = appContext?.let { loadDeviceQualityPrefs(it, device.id, showStatsHud) }
+            ?: QualityPrefs(showStatsHud = showStatsHud)
         _ui.update {
             it.withoutSession().copy(
                 layer = AppLayer.Hub,
@@ -544,11 +560,12 @@ class RcViewModel : ViewModel(), NativeCallback {
                 sessionPhase = SessionPhase.Connecting,
                 sessionMessage = "正在连接 ${device.name}…",
                 phoneSpec = phoneSpec,
+                quality = devQuality,
             )
         }
         _liveStats.value = LiveStats()
         _hostCursor.value = HostCursor()
-        val initRelayOnly = _ui.value.quality.relayOnly
+        val initRelayOnly = devQuality.relayOnly
         sessionCtrlExecutor.execute {
             if (sessionGen.get() != gen) return@execute
             val err = RcNative.nativeConnect(
@@ -804,11 +821,27 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     fun setQuality(transform: (QualityPrefs) -> QualityPrefs) {
-        val prev = _ui.value.quality
+        val st = _ui.value
+        val prev = st.quality
         val next = transform(prev)
         if (next == prev) return
         _ui.update { it.copy(quality = next) }
-        appContext?.let { saveQualityPrefs(it, next) }
+        appContext?.let { ctx ->
+            if (next.showStatsHud != prev.showStatsHud) {
+                saveShowStatsHud(ctx, next.showStatsHud)
+            }
+            val devId = st.activeDevice?.id
+            if (!devId.isNullOrEmpty() && (
+                    next.resPreset != prev.resPreset ||
+                        next.fpsPreset != prev.fpsPreset ||
+                        next.mbpsPreset != prev.mbpsPreset ||
+                        next.yuv444 != prev.yuv444 ||
+                        next.relayOnly != prev.relayOnly
+                    )
+            ) {
+                saveDeviceQualityPrefs(ctx, devId, next)
+            }
+        }
         if (next.relayOnly != prev.relayOnly) {
             ioExecutor.execute { RcNative.nativeSetRelayOnly(next.relayOnly) }
         }
@@ -989,32 +1022,42 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    private fun loadQualityPrefs(ctx: Context): QualityPrefs {
-        val sp = ctx.getSharedPreferences("rc_quality_prefs", Context.MODE_PRIVATE)
-        val rawRes = sp.getInt("res", 0)
-        val rawFps = sp.getInt("fps", 0)
-        val rawMbps = sp.getInt("mbps", 0)
-        val rawYuv444 = sp.getBoolean("yuv444", false)
-        val rawRelayOnly = sp.getBoolean("relay_only", false)
-        val rawShowStatsHud = sp.getBoolean("show_stats_hud", false)
+    private fun loadShowStatsHud(ctx: Context): Boolean =
+        ctx.getSharedPreferences(QUALITY_PREFS, Context.MODE_PRIVATE)
+            .getBoolean("show_stats_hud", false)
+
+    private fun saveShowStatsHud(ctx: Context, show: Boolean) {
+        ctx.getSharedPreferences(QUALITY_PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean("show_stats_hud", show)
+            .apply()
+    }
+
+    private fun loadDeviceQualityPrefs(ctx: Context, deviceId: String, showStatsHud: Boolean): QualityPrefs {
+        val sp = ctx.getSharedPreferences(QUALITY_PREFS, Context.MODE_PRIVATE)
+        val prefix = deviceQualityPrefix(deviceId)
+        val rawRes = sp.getInt("${prefix}res", 0)
+        val rawFps = sp.getInt("${prefix}fps", 0)
+        val rawMbps = sp.getInt("${prefix}mbps", 0)
+        val rawYuv444 = sp.getBoolean("${prefix}yuv444", false)
+        val rawRelayOnly = sp.getBoolean("${prefix}relay_only", false)
         return QualityPrefs(
             resPreset = if (rawRes in setOf(0, 1, 1440, 1080, 720)) rawRes else 0,
             fpsPreset = if (rawFps in setOf(0, 30, 60, 90, 120, 144)) rawFps else 0,
             mbpsPreset = if (rawMbps in setOf(0, 5, 10, 20, 40, 80)) rawMbps else 0,
             yuv444 = rawYuv444,
             relayOnly = rawRelayOnly,
-            showStatsHud = rawShowStatsHud,
+            showStatsHud = showStatsHud,
         )
     }
 
-    private fun saveQualityPrefs(ctx: Context, q: QualityPrefs) {
-        ctx.getSharedPreferences("rc_quality_prefs", Context.MODE_PRIVATE).edit()
-            .putInt("res", q.resPreset)
-            .putInt("fps", q.fpsPreset)
-            .putInt("mbps", q.mbpsPreset)
-            .putBoolean("yuv444", q.yuv444)
-            .putBoolean("relay_only", q.relayOnly)
-            .putBoolean("show_stats_hud", q.showStatsHud)
+    private fun saveDeviceQualityPrefs(ctx: Context, deviceId: String, q: QualityPrefs) {
+        val prefix = deviceQualityPrefix(deviceId)
+        ctx.getSharedPreferences(QUALITY_PREFS, Context.MODE_PRIVATE).edit()
+            .putInt("${prefix}res", q.resPreset)
+            .putInt("${prefix}fps", q.fpsPreset)
+            .putInt("${prefix}mbps", q.mbpsPreset)
+            .putBoolean("${prefix}yuv444", q.yuv444)
+            .putBoolean("${prefix}relay_only", q.relayOnly)
             .apply()
     }
 
@@ -1598,12 +1641,18 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     override fun onRouteChanged(relayOnly: Boolean) {
+        val gen = sessionGen.get()
         mainHandler.post {
-            val prev = _ui.value.quality
+            if (sessionGen.get() != gen) return@post
+            val st = _ui.value
+            val prev = st.quality
             if (prev.relayOnly != relayOnly) {
                 val next = prev.copy(relayOnly = relayOnly)
                 _ui.update { it.copy(quality = next) }
-                appContext?.let { saveQualityPrefs(it, next) }
+                val devId = st.activeDevice?.id
+                if (!devId.isNullOrEmpty()) {
+                    appContext?.let { saveDeviceQualityPrefs(it, devId, next) }
+                }
             }
         }
     }
@@ -1912,6 +1961,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     companion object {
         private const val TAG = "RcViewModel"
         private const val SETTINGS_PREFS = "rc_settings"
+        private const val QUALITY_PREFS = "rc_quality_prefs"
         const val MAX_NAME_LEN = 32
         private const val NETWORK_SETTLE_MS = 1000L
 
@@ -1934,3 +1984,5 @@ internal fun isLanInterfaceName(name: String): Boolean {
     if (low.isEmpty() || low == "lo") return false
     return NON_LAN_IFACE_PREFIXES.none { low.startsWith(it) }
 }
+
+internal fun deviceQualityPrefix(deviceId: String): String = "dev_${deviceId.trim()}_"

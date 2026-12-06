@@ -68,6 +68,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.rc.android.model.AppLayer
+import com.rc.android.model.FullscreenOrientation
 import com.rc.android.model.SessionPhase
 import com.rc.android.model.ThemeMode
 import com.rc.android.model.backLeavesAtOnce
@@ -145,9 +146,19 @@ class MainActivity : ComponentActivity() {
             var fullscreenMenuOpen by remember { mutableStateOf(false) }
             var lastHubBackMs by remember { mutableLongStateOf(0L) }
 
-            LaunchedEffect(state.layer) {
-                if (state.layer == AppLayer.Devices) {
-                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            LaunchedEffect(state.layer, state.fullscreenOrientation) {
+                when (state.layer) {
+                    AppLayer.Devices -> {
+                        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    }
+                    AppLayer.Fullscreen -> {
+                        requestedOrientation = when (state.fullscreenOrientation) {
+                            FullscreenOrientation.Landscape -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                            FullscreenOrientation.Portrait -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                            FullscreenOrientation.Auto -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                        }
+                    }
+                    AppLayer.Hub -> Unit
                 }
             }
 
@@ -766,6 +777,10 @@ class MainActivity : ComponentActivity() {
 
     private fun toggleOrientation() {
         val isLand = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val nextPref = if (isLand) FullscreenOrientation.Portrait else FullscreenOrientation.Landscape
+        if (vm.ui.value.layer == AppLayer.Fullscreen) {
+            vm.setFullscreenOrientation(nextPref)
+        }
         requestedOrientation = if (isLand) {
             ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
         } else {

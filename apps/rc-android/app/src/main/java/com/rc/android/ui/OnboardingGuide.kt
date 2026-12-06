@@ -189,7 +189,7 @@ internal object OnboardingStore {
         "rc_settings",
         "rc_quality_prefs",
         "rc_fullscreen_capsule",
-        "rc_virtual_gamepad_v1",
+        "rc_virtual_gamepad_layout",
     )
 
     private fun isExistingUser(context: Context, savedDeviceCount: Int): Boolean {
