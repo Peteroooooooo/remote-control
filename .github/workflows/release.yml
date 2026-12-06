@@ -2,14 +2,82 @@ name: Release
 
 on:
   push:
-    tags: ["v*"]
+    tags:
+      - "v*"
+      - "pc-v*"
+      - "android-v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional release tag to publish (e.g. v1.2.3, pc-v1.2.3, android-v1.2.3); leave empty to build only"
+        required: false
+        default: ""
+      target:
+        description: "Which client(s) to build"
+        required: false
+        type: choice
+        default: auto
+        options:
+          - auto
+          - both
+          - pc
+          - android
 
 permissions:
   contents: write
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.detect.outputs.tag }}
+      version: ${{ steps.detect.outputs.version }}
+      build_windows: ${{ steps.detect.outputs.build_windows }}
+      build_android: ${{ steps.detect.outputs.build_android }}
+    steps:
+      - id: detect
+        shell: bash
+        run: |
+          TAG=""
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${{ github.ref_name }}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            TAG="${{ inputs.tag }}"
+          fi
+
+          # Strip pc- / android- / v prefix so build.rs and build.gradle.kts receive pure semver (e.g. 1.2.3)
+          VERSION="${TAG#pc-}"
+          VERSION="${VERSION#android-}"
+          VERSION="${VERSION#v}"
+
+          TARGET="${{ inputs.target || 'auto' }}"
+          if [[ "$TARGET" == "auto" ]]; then
+            if [[ "$TAG" == pc-v* ]]; then
+              TARGET="pc"
+            elif [[ "$TAG" == android-v* ]]; then
+              TARGET="android"
+            else
+              TARGET="both"
+            fi
+          fi
+
+          BUILD_WINDOWS="true"
+          BUILD_ANDROID="true"
+          if [[ "$TARGET" == "pc" ]]; then
+            BUILD_ANDROID="false"
+          elif [[ "$TARGET" == "android" ]]; then
+            BUILD_WINDOWS="false"
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "build_windows=${BUILD_WINDOWS}" >> "$GITHUB_OUTPUT"
+          echo "build_android=${BUILD_ANDROID}" >> "$GITHUB_OUTPUT"
+          echo "Release plan: tag=${TAG:-<none>} version=${VERSION:-<none>} target=${TARGET} windows=${BUILD_WINDOWS} android=${BUILD_ANDROID}"
+
   windows:
+    needs: [plan]
+    if: needs.plan.outputs.build_windows == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -23,7 +91,7 @@ jobs:
 
       - name: Build remote-control.exe
         env:
-          RC_BUILD_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+          RC_BUILD_VERSION: ${{ needs.plan.outputs.version }}
         run: cargo build --release --locked -p remote-control
 
       - uses: actions/upload-artifact@v4
@@ -33,6 +101,8 @@ jobs:
           if-no-files-found: error
 
   android:
+    needs: [plan]
+    if: needs.plan.outputs.build_android == 'true'
     runs-on: ubuntu-latest
     env:
       NDK_VERSION: 27.2.12479018
@@ -71,7 +141,7 @@ jobs:
 
       - name: Build remote-control.apk
         env:
-          RC_BUILD_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+          RC_BUILD_VERSION: ${{ needs.plan.outputs.version }}
           ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
           RC_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           RC_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -92,27 +162,37 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [windows, android]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [plan, windows, android]
+    if: >-
+      always()
+      && needs.plan.outputs.tag != ''
+      && needs.plan.result == 'success'
+      && (needs.windows.result == 'success' || needs.windows.result == 'skipped')
+      && (needs.android.result == 'success' || needs.android.result == 'skipped')
+      && (needs.windows.result == 'success' || needs.android.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_windows == 'true'
         with:
           name: remote-control-windows-x86_64
           path: dist
 
       - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_android == 'true'
         with:
           name: remote-control-android-arm64
           path: dist
 
       - name: Generate and sign latest.json
         env:
-          TAG: ${{ github.ref_name }}
-          EXE_PATH: dist/remote-control.exe
-          APK_PATH: dist/remote-control.apk
+          TAG: ${{ needs.plan.outputs.tag }}
+          EXE_PATH: ${{ needs.plan.outputs.build_windows == 'true' && 'dist/remote-control.exe' || '' }}
+          APK_PATH: ${{ needs.plan.outputs.build_android == 'true' && 'dist/remote-control.apk' || '' }}
+          INHERIT_PC: ${{ needs.plan.outputs.build_windows == 'true' && '0' || '1' }}
+          INHERIT_ANDROID: ${{ needs.plan.outputs.build_android == 'true' && '0' || '1' }}
           OUT_MANIFEST: dist/latest.json
           GITHUB_REPO: ${{ github.repository }}
           CNB_REPO: peteroooooooo/remote-control
@@ -122,17 +202,15 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            dist/remote-control.exe
-            dist/remote-control.apk
-            dist/latest.json
+          tag_name: ${{ needs.plan.outputs.tag }}
+          files: dist/*
           generate_release_notes: true
 
       - name: Sync release to CNB
         env:
-          TAG: ${{ github.ref_name }}
-          EXE_PATH: dist/remote-control.exe
-          APK_PATH: dist/remote-control.apk
+          TAG: ${{ needs.plan.outputs.tag }}
+          EXE_PATH: ${{ needs.plan.outputs.build_windows == 'true' && 'dist/remote-control.exe' || '' }}
+          APK_PATH: ${{ needs.plan.outputs.build_android == 'true' && 'dist/remote-control.apk' || '' }}
           OUT_MANIFEST: dist/latest.json
           CNB_REPO: peteroooooooo/remote-control
           CNB_TOKEN: ${{ secrets.CNB_TOKEN }}

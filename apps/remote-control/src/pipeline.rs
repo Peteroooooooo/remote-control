@@ -517,29 +517,34 @@ impl Drop for StreamingBoost {
     }
 }
 
-/// Sends a benign 1-pixel round-trip relative mouse move so DWM / Winlogon
-/// composes a fresh frame when DXGI Desktop Duplication starts on an idle
-/// post-RDP screen (zero net cursor displacement).
-fn nudge_desktop_composition() {
+/// Sends a benign 1-pixel round-trip relative mouse move as two separate
+/// `SendInput` calls separated by a short pause so Windows does not collapse
+/// the `(+1, -1)` delta in a single batch (zero net cursor displacement).
+/// Returns `(sent1, sent2, last_err)` for diagnostic logging.
+fn nudge_desktop_composition() -> (u32, u32, u32) {
+    use windows::Win32::Foundation::GetLastError;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput,
     };
-    let inputs = [
-        INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT { dx: 1, dy: 0, dwFlags: MOUSEEVENTF_MOVE, ..Default::default() },
-            },
+    let forward = [INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT { dx: 1, dy: 0, dwFlags: MOUSEEVENTF_MOVE, ..Default::default() },
         },
-        INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT { dx: -1, dy: 0, dwFlags: MOUSEEVENTF_MOVE, ..Default::default() },
-            },
+    }];
+    let back = [INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT { dx: -1, dy: 0, dwFlags: MOUSEEVENTF_MOVE, ..Default::default() },
         },
-    ];
+    }];
     unsafe {
-        let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+        let s1 = SendInput(&forward, size_of::<INPUT>() as i32);
+        let e1 = if s1 == 0 { GetLastError().0 } else { 0 };
+        std::thread::sleep(Duration::from_millis(30));
+        let s2 = SendInput(&back, size_of::<INPUT>() as i32);
+        let e2 = if s2 == 0 { GetLastError().0 } else { e1 };
+        (s1, s2, e2)
     }
 }
 
@@ -552,6 +557,7 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
     }
     let _boost = StreamingBoost::enter();
     let _wlan = crate::wlan::LowLatency::enter();
+    let _display_awake = crate::power::DisplayAwakeGuard::enter();
     // Keep the machine and its screen awake while someone is connected.
     unsafe {
         SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
@@ -606,6 +612,11 @@ struct RateQuirks {
     /// Suppress DXGI FP16 capture for this `(desktop_name, display_device_name)`
     /// after `AcquireNextFrame` delivered SDR frames on an HDR output.
     dxgi_no_fp16_for: Option<(Option<String>, String)>,
+    /// Fall back to GDI `BitBlt` for this `(desktop_name, display_device_name)`
+    /// after DXGI desktop duplication delivered no initial frame despite wake
+    /// nudges (e.g. static Winlogon / post-RDP disconnect). Automatically
+    /// clears as soon as the desktop or display changes (e.g. back to Default).
+    dxgi_gdi_fallback_for: Option<(Option<String>, String)>,
 }
 
 /// After WGC fails, how long to capture with DXGI before trying it again.
@@ -636,6 +647,18 @@ fn open_capture(
     let key = (desktop.map(str::to_owned), display_name);
     if quirks.dxgi_no_fp16_for.as_ref() != Some(&key) {
         quirks.dxgi_no_fp16_for = None;
+    }
+    if quirks.dxgi_gdi_fallback_for.as_ref() != Some(&key) {
+        quirks.dxgi_gdi_fallback_for = None;
+    }
+    if quirks.dxgi_gdi_fallback_for.as_ref() == Some(&key) {
+        match Capture::gdi(output) {
+            Ok(c) => return Ok(c),
+            Err(e) => {
+                log!("GDI fallback open failed: {e:#}; staying on DXGI duplication");
+                quirks.dxgi_gdi_fallback_for = None;
+            }
+        }
     }
     if users_desktop && quirks.wgc_after.is_none_or(|t| Instant::now() >= t) {
         let r = if desktop.is_some() { Capture::agent(gpu, output, prev) } else { Capture::wgc(gpu, output) };
@@ -1456,13 +1479,35 @@ fn stream(
                     let elapsed = stream_start.elapsed();
                     if nudge_count == 0 && elapsed >= Duration::from_millis(500) {
                         nudge_count = 1;
-                        log!("no initial frame after 0.5 s; waking display to prompt desktop composition");
+                        let diag_note = cap.dxgi_diag().map_or_else(String::new, |d| {
+                            format!(
+                                " (dxgi timeouts={}, zero_present={}, mouse_only={}, zero_accum={})",
+                                d.wait_timeouts, d.zero_present_ok, d.mouse_only_updates, d.zero_accumulated
+                            )
+                        });
+                        log!("no initial frame after 0.5 s{diag_note}; waking display to prompt desktop composition");
                         crate::power::wake_screen();
-                        nudge_desktop_composition();
+                        let (s1, s2, err) = nudge_desktop_composition();
+                        if s1 == 0 || s2 == 0 {
+                            log!("nudge SendInput partial/failed: sent=({s1}, {s2}), last_err={err}");
+                        }
                     } else if nudge_count == 1 && elapsed >= Duration::from_millis(1500) {
                         nudge_count = 2;
-                        nudge_desktop_composition();
-                    } else if elapsed >= Duration::from_secs(4) {
+                        let (s1, s2, err) = nudge_desktop_composition();
+                        if s1 == 0 || s2 == 0 {
+                            log!("nudge SendInput retry partial/failed: sent=({s1}, {s2}), last_err={err}");
+                        }
+                    } else if cap.is_dxgi() && elapsed >= Duration::from_millis(2500) {
+                        let diag_note = cap.dxgi_diag().map_or_else(String::new, |d| {
+                            format!(
+                                " (dxgi timeouts={}, zero_present={}, mouse_only={}, zero_accum={})",
+                                d.wait_timeouts, d.zero_present_ok, d.mouse_only_updates, d.zero_accumulated
+                            )
+                        });
+                        log!("no initial DXGI frame after 2.5 s{diag_note}; falling back to GDI BitBlt");
+                        quirks.dxgi_gdi_fallback_for = Some((desktop.map(str::to_owned), display_name.to_owned()));
+                        return Ok(Next::Capture);
+                    } else if !cap.is_dxgi() && !cap.is_gdi() && elapsed >= Duration::from_secs(4) {
                         log!("no initial frame after 4 s; reopening capture");
                         return Ok(Next::Capture);
                     }

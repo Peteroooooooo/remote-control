@@ -2,7 +2,9 @@ name: rc-relay Docker
 
 on:
   push:
-    tags: ["v*"]
+    tags:
+      - "v*"
+      - "relay-v*"
   workflow_dispatch:
 
 env:
@@ -89,8 +91,8 @@ jobs:
           images: ${{ env.IMAGE }}
           tags: |
             type=raw,value=latest
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=match,pattern=^(?:relay-)?v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$,group=1
+            type=match,pattern=^(?:relay-)?v(\d+\.\d+)\.\d+$,group=1
 
       - name: Create manifest list and push
         working-directory: /tmp/digests

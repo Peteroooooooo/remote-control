@@ -12,61 +12,119 @@ const cnbRepo = (process.env.CNB_REPO || '').trim();
 const signingKeyHex = (process.env.UPDATE_SIGNING_KEY || '').trim();
 const cnbToken = (process.env.CNB_TOKEN || '').trim();
 const notesEnv = (process.env.NOTES || '').trim();
+const inheritAndroid = process.env.INHERIT_ANDROID === '1';
+const inheritPc = process.env.INHERIT_PC === '1';
+const prevManifestUrl = (process.env.PREV_MANIFEST_URL || '').trim();
 
-function resolveReleaseNotes(version) {
+function stripTagPrefix(rawTag) {
+  return rawTag.replace(/^(?:pc-|android-|relay-)?v/, '');
+}
+
+function resolveReleaseNotes(rawTag, version) {
   if (notesEnv) return notesEnv;
-  if (!version) return '';
+  const keys = [rawTag, version].filter(Boolean);
+  if (keys.length === 0) return '';
   try {
     const changelogPath = path.resolve('CHANGELOG.md');
     if (!fs.existsSync(changelogPath)) return '';
     const md = fs.readFileSync(changelogPath, 'utf8');
-    const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const re = new RegExp(`^##\\s+v?${escaped}\\b[^\\n]*\\n([\\s\\S]*?)(?=^##\\s+|$(?!\\n))`, 'm');
-    const m = md.match(re);
-    return m ? m[1].trim() : '';
+    for (const key of keys) {
+      const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const re = new RegExp(`^##\\s+v?${escaped}\\b[^\\n]*\\n([\\s\\S]*?)(?=^##\\s+|$(?!\\n))`, 'm');
+      const m = md.match(re);
+      if (m) return m[1].trim();
+    }
+    return '';
   } catch {
     return '';
   }
 }
 
-const notes = resolveReleaseNotes(tag.replace(/^v/, ''));
+const version = stripTagPrefix(tag);
+const notes = resolveReleaseNotes(tag, version);
 
 function requireEnv(name, val) {
   if (!val) throw new Error(`Missing required env: ${name}`);
   return val;
 }
 
-function buildManifest() {
-  requireEnv('TAG', tag);
-  requireEnv('EXE_PATH', exePath);
-  requireEnv('GITHUB_REPO', githubRepo);
-  requireEnv('UPDATE_SIGNING_KEY', signingKeyHex);
-
-  const version = tag.replace(/^v/, '');
-  const buf = fs.readFileSync(exePath);
-  const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
-
-  const pkcs8Prefix = Buffer.from('302e020100300506032b657004220420', 'hex');
-  const seed = Buffer.from(signingKeyHex, 'hex');
-  if (seed.length !== 32) {
-    throw new Error(`UPDATE_SIGNING_KEY must be 64 hex chars, got ${signingKeyHex.length}`);
+async function fetchPreviousManifest() {
+  const candidates = [];
+  if (prevManifestUrl) candidates.push(prevManifestUrl);
+  if (githubRepo) {
+    candidates.push(`https://github.com/${githubRepo}/releases/latest/download/latest.json`);
   }
-  const privKey = crypto.createPrivateKey({
-    key: Buffer.concat([pkcs8Prefix, seed]),
-    format: 'der',
-    type: 'pkcs8',
-  });
-
-  const payload = Buffer.from(`remote-control-update-v1\n${version}\n${sha256}\n`, 'utf8');
-  const sig = crypto.sign(null, payload, privKey).toString('hex');
-
-  const urls = [];
   if (cnbRepo) {
-    urls.push(`https://cnb.cool/${cnbRepo}/-/releases/download/${tag}/remote-control.exe`);
+    candidates.push(`https://cnb.cool/${cnbRepo}/-/releases/download/latest/latest.json`);
   }
-  urls.push(`https://github.com/${githubRepo}/releases/download/${tag}/remote-control.exe`);
+  let lastErr = null;
+  for (const url of candidates) {
+    try {
+      const res = await fetch(url, { redirect: 'follow' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const prev = await res.json();
+      if (prev && typeof prev === 'object') {
+        return { url, prev };
+      }
+      throw new Error('previous latest.json is not a JSON object');
+    } catch (e) {
+      lastErr = new Error(`${url}: ${e.message}`);
+      console.warn(`Failed to fetch previous manifest from ${url}: ${e.message}`);
+    }
+  }
+  throw lastErr || new Error('No previous manifest URL available');
+}
 
-  const manifest = { version, sha256, notes, urls, sig };
+async function buildManifest() {
+  requireEnv('TAG', tag);
+  requireEnv('GITHUB_REPO', githubRepo);
+  if (!exePath && !apkPath) {
+    throw new Error('At least one of EXE_PATH or APK_PATH must be provided');
+  }
+
+  let manifest;
+  if (exePath) {
+    requireEnv('UPDATE_SIGNING_KEY', signingKeyHex);
+    const buf = fs.readFileSync(exePath);
+    const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+
+    const pkcs8Prefix = Buffer.from('302e020100300506032b657004220420', 'hex');
+    const seed = Buffer.from(signingKeyHex, 'hex');
+    if (seed.length !== 32) {
+      throw new Error(`UPDATE_SIGNING_KEY must be 64 hex chars, got ${signingKeyHex.length}`);
+    }
+    const privKey = crypto.createPrivateKey({
+      key: Buffer.concat([pkcs8Prefix, seed]),
+      format: 'der',
+      type: 'pkcs8',
+    });
+
+    const payload = Buffer.from(`remote-control-update-v1\n${version}\n${sha256}\n`, 'utf8');
+    const sig = crypto.sign(null, payload, privKey).toString('hex');
+
+    const urls = [];
+    if (cnbRepo) {
+      urls.push(`https://cnb.cool/${cnbRepo}/-/releases/download/${tag}/remote-control.exe`);
+    }
+    urls.push(`https://github.com/${githubRepo}/releases/download/${tag}/remote-control.exe`);
+
+    manifest = { version, sha256, notes, urls, sig };
+  } else if (inheritPc) {
+    const { url, prev } = await fetchPreviousManifest();
+    if (!prev.version || !prev.sha256 || !prev.sig || !Array.isArray(prev.urls)) {
+      throw new Error(`Previous manifest from ${url} is missing required top-level PC fields`);
+    }
+    manifest = {
+      version: prev.version,
+      sha256: prev.sha256,
+      notes: prev.notes || '',
+      urls: prev.urls,
+      sig: prev.sig,
+    };
+    console.log(`Inherited PC manifest from ${url}: version=${manifest.version}`);
+  } else {
+    throw new Error('Missing EXE_PATH (set INHERIT_PC=1 for Android-only releases)');
+  }
 
   // Phone section. Android checks the APK's own signing certificate, so it needs no manifest
   // signature; the PC signature above covers only version + exe sha256, so this section can sit
@@ -80,14 +138,34 @@ function buildManifest() {
     if (cnbRepo) apkUrls.push(`https://cnb.cool/${cnbRepo}/-/releases/download/${tag}/${name}`);
     apkUrls.push(`https://github.com/${githubRepo}/releases/download/${tag}/${name}`);
     manifest.android = {
+      version,
+      notes,
       code,
       sha256: crypto.createHash('sha256').update(apk).digest('hex'),
       size: apk.length,
       urls: apkUrls,
     };
+  } else if (inheritAndroid) {
+    const { url, prev } = await fetchPreviousManifest();
+    if (!prev.android || typeof prev.android !== 'object') {
+      throw new Error(`Previous manifest from ${url} has no android section`);
+    }
+    const android = { ...prev.android };
+    if (!android.version && prev.version) {
+      android.version = stripTagPrefix(String(prev.version));
+    }
+    if (!android.notes && prev.notes) {
+      android.notes = prev.notes;
+    }
+    manifest.android = android;
+    console.log(
+      `Inherited android manifest from ${url}: version=${android.version || '?'}, code=${android.code || '?'}`,
+    );
   }
   fs.writeFileSync(manifestOut, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
-  console.log(`Generated ${manifestOut}: version=${version}, sha256=${sha256}`);
+  console.log(
+    `Generated ${manifestOut}: pc=${manifest.version}, android=${manifest.android ? `${manifest.android.version} (${manifest.android.code})` : 'none'}`,
+  );
 }
 
 async function cnbFetch(urlPath, opts = {}) {
@@ -171,11 +249,10 @@ async function syncCnb() {
     return;
   }
   requireEnv('TAG', tag);
-  requireEnv('EXE_PATH', exePath);
 
   const branch = await defaultBranch();
   const rel = await ensureRelease(tag, tag, branch, true);
-  await uploadAsset(rel.id, exePath, path.basename(exePath));
+  if (exePath) await uploadAsset(rel.id, exePath, path.basename(exePath));
   if (apkPath) await uploadAsset(rel.id, apkPath, path.basename(apkPath));
   await uploadAsset(rel.id, manifestOut, 'latest.json');
 
@@ -183,5 +260,5 @@ async function syncCnb() {
   await uploadAsset(latestRel.id, manifestOut, 'latest.json');
 }
 
-if (args.has('--manifest')) buildManifest();
+if (args.has('--manifest')) await buildManifest();
 if (args.has('--sync-cnb')) await syncCnb();
