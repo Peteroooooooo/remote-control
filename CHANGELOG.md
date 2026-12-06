@@ -1,5 +1,8 @@
 # Changelog
 
+## pc-v1.2.4
+- 修复 Windows Server、LTSC 及精简版系统因缺少 `wlanapi.dll` 导致无法启动的问题，改为运行期从 System32 动态加载并在不可用时静默降级
+
 ## pc-v1.2.3
 - 修复 3389 断开后锁屏（Winlogon）每 4 秒无限重开 DXGI 导致的黑屏问题，2.5 秒无首帧自动降级 GDI BitBlt 兜底并在解锁后恢复硬件采集
 - 会话期间使用内核级 PowerCreateRequest 保持显示器唤醒，拆分鼠标唤醒信号避免单批次抵消
