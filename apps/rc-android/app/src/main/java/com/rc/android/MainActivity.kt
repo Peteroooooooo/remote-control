@@ -55,6 +55,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -144,21 +145,50 @@ class MainActivity : ComponentActivity() {
                 )
             }
             var fullscreenMenuOpen by remember { mutableStateOf(false) }
+            var pendingEnterFullscreen by rememberSaveable { mutableStateOf(false) }
             var lastHubBackMs by remember { mutableLongStateOf(0L) }
 
-            LaunchedEffect(state.layer, state.fullscreenOrientation) {
+            LaunchedEffect(state.layer, state.fullscreenOrientation, pendingEnterFullscreen) {
                 when (state.layer) {
                     AppLayer.Devices -> {
+                        pendingEnterFullscreen = false
                         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                     }
+                    AppLayer.Hub -> {
+                        if (!pendingEnterFullscreen) {
+                            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                        }
+                    }
                     AppLayer.Fullscreen -> {
+                        pendingEnterFullscreen = false
                         requestedOrientation = when (state.fullscreenOrientation) {
                             FullscreenOrientation.Landscape -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                             FullscreenOrientation.Portrait -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
                             FullscreenOrientation.Auto -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                         }
                     }
-                    AppLayer.Hub -> Unit
+                }
+            }
+
+            LaunchedEffect(pendingEnterFullscreen, config.orientation, state.layer, state.fullscreenOrientation) {
+                if (!pendingEnterFullscreen || state.layer != AppLayer.Hub) {
+                    if (pendingEnterFullscreen) pendingEnterFullscreen = false
+                    return@LaunchedEffect
+                }
+                val settled = when (state.fullscreenOrientation) {
+                    FullscreenOrientation.Landscape -> config.orientation == Configuration.ORIENTATION_LANDSCAPE
+                    FullscreenOrientation.Portrait -> config.orientation == Configuration.ORIENTATION_PORTRAIT
+                    FullscreenOrientation.Auto -> true
+                }
+                if (settled) {
+                    pendingEnterFullscreen = false
+                    vm.enterFullscreen()
+                } else {
+                    kotlinx.coroutines.delay(350L)
+                    if (pendingEnterFullscreen && state.layer == AppLayer.Hub) {
+                        pendingEnterFullscreen = false
+                        vm.enterFullscreen()
+                    }
                 }
             }
 
@@ -343,7 +373,26 @@ class MainActivity : ComponentActivity() {
                                     state = state,
                                     liveStats = liveStats,
                                     onBackToDevices = { vm.disconnectAndReturnToDevices() },
-                                    onEnterFullscreen = { vm.enterFullscreen() },
+                                    onEnterFullscreen = {
+                                        if (!pendingEnterFullscreen && state.layer == AppLayer.Hub) {
+                                            val target = when (state.fullscreenOrientation) {
+                                                FullscreenOrientation.Landscape -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                                                FullscreenOrientation.Portrait -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                                                FullscreenOrientation.Auto -> null
+                                            }
+                                            val needsRotate = !isInMultiWindowMode && when (state.fullscreenOrientation) {
+                                                FullscreenOrientation.Landscape -> config.orientation != Configuration.ORIENTATION_LANDSCAPE
+                                                FullscreenOrientation.Portrait -> config.orientation != Configuration.ORIENTATION_PORTRAIT
+                                                FullscreenOrientation.Auto -> false
+                                            }
+                                            if (needsRotate && target != null) {
+                                                pendingEnterFullscreen = true
+                                                requestedOrientation = target
+                                            } else {
+                                                vm.enterFullscreen()
+                                            }
+                                        }
+                                    },
                                     onFocusWindow = { vm.focusWindow(it) },
                                     onMoveWindowToMonitor = { win, mon -> vm.moveWindowToMonitor(win, mon) },
                                     onSelectMonitor = { vm.selectMonitor(it) },
