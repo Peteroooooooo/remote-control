@@ -553,6 +553,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         val showStatsHud = _ui.value.quality.showStatsHud
         val devQuality = appContext?.let { loadDeviceQualityPrefs(it, device.id, showStatsHud) }
             ?: QualityPrefs(showStatsHud = showStatsHud)
+        decoder.setActiveLayer(AppLayer.Hub.ordinal)
         _ui.update {
             it.withoutSession().copy(
                 layer = AppLayer.Hub,
@@ -605,6 +606,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         val st = _ui.value
         if (st.layer == AppLayer.Hub) {
             val needClearFocus = st.activeWindow != null
+            decoder.setActiveLayer(AppLayer.Fullscreen.ordinal)
             _ui.update {
                 it.copy(
                     layer = AppLayer.Fullscreen,
@@ -625,6 +627,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         val st = _ui.value
         if (st.layer == AppLayer.Fullscreen) {
             val needRestore = st.activeWindow != null
+            decoder.setActiveLayer(AppLayer.Hub.ordinal)
             _ui.update {
                 it.copy(
                     layer = AppLayer.Hub,
@@ -645,6 +648,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     fun disconnectAndReturnToDevices() {
         sessionGen.incrementAndGet()
         gamepadController?.disconnectAll()
+        decoder.setActiveLayer(AppLayer.Devices.ordinal)
         decoder.resetSession()
         audioPlayer.stopAndRelease()
         pendingLiveVolume.set(-1)
@@ -797,6 +801,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             )
         }
         val inFullscreen = _ui.value.layer == AppLayer.Fullscreen
+        decoder.setActiveLayer(_ui.value.layer.ordinal)
         sessionCtrlExecutor.execute {
             RcNative.nativeFocusWindow(window.hwnd)
             if (inFullscreen) {
@@ -1216,12 +1221,12 @@ class RcViewModel : ViewModel(), NativeCallback {
         RcNative.nativeSendKey(modScan, false)
     }
 
-    fun attachSurface(surface: Surface) {
-        decoder.attachSurface(surface)
+    fun attachSurface(layer: AppLayer, surface: Surface) {
+        decoder.attachSurface(layer.ordinal, surface)
     }
 
-    fun detachSurface(surface: Surface) {
-        decoder.detachSurface(surface)
+    fun detachSurface(layer: AppLayer, surface: Surface) {
+        decoder.detachSurface(layer.ordinal, surface)
     }
 
     fun showToast(message: String) {
@@ -1318,6 +1323,9 @@ class RcViewModel : ViewModel(), NativeCallback {
                     gamepadDriverError = if (resetGamepad) "" else st.gamepadDriverError,
                 ),
             )
+        }
+        if (leave) {
+            decoder.setActiveLayer(AppLayer.Hub.ordinal)
         }
         if (phase != SessionPhase.Connected && phase != SessionPhase.Paused) {
             _liveStats.value = LiveStats()

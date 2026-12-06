@@ -2310,9 +2310,9 @@ fun FullscreenScreen(
                             Box(
                                 modifier = Modifier
                                     .padding(vertical = 2.dp)
-                                    .width(18.dp)
-                                    .height(1.dp)
-                                    .background(Color(0x28FFFFFF)),
+                                    .width(16.dp)
+                                    .height(0.75.dp)
+                                    .background(Color(0x2EFFFFFF)),
                             )
                         } else {
                             CapsuleDivider()
@@ -2324,6 +2324,7 @@ fun FullscreenScreen(
                         CapsuleItem(
                             g = capsuleGrow,
                             compact = isLandCap,
+                            vertical = isVertCap,
                             contentDescription = s.back,
                             onClick = {
                                 lastCapsuleTouchMs = System.currentTimeMillis()
@@ -2339,6 +2340,7 @@ fun FullscreenScreen(
                         CapsuleItem(
                             g = capsuleGrow,
                             compact = isLandCap,
+                            vertical = isVertCap,
                             contentDescription = if (s.isEn) "Switch touch mode" else "切换触控模式",
                             onClick = {
                                 lastCapsuleTouchMs = System.currentTimeMillis()
@@ -2411,6 +2413,7 @@ fun FullscreenScreen(
                         CapsuleItem(
                             g = capsuleGrow,
                             compact = isLandCap,
+                            vertical = isVertCap,
                             contentDescription = s.fsKeyboard,
                             active = inputBarOpen,
                             onClick = {
@@ -2443,6 +2446,7 @@ fun FullscreenScreen(
                         CapsuleItem(
                             g = capsuleGrow,
                             compact = isLandCap,
+                            vertical = isVertCap,
                             contentDescription = s.rotateScreen,
                             onClick = {
                                 lastCapsuleTouchMs = System.currentTimeMillis()
@@ -2460,6 +2464,7 @@ fun FullscreenScreen(
                         CapsuleItem(
                             g = capsuleGrow,
                             compact = isLandCap,
+                            vertical = isVertCap,
                             contentDescription = s.fsMenu,
                             active = menuExpanded && menuPage != ControlCenterPage.Gamepad,
                             neutralActive = true,
@@ -2486,6 +2491,7 @@ fun FullscreenScreen(
                         CapsuleItem(
                             g = capsuleGrow,
                             compact = isLandCap,
+                            vertical = isVertCap,
                             contentDescription = if (s.isEn) "Virtual Gamepad" else "虚拟手柄",
                             active = gpPageActive,
                             onClick = {
@@ -2510,8 +2516,8 @@ fun FullscreenScreen(
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             modifier = Modifier
-                                .width(if (isLandCap) 38.dp else 44.dp)
-                                .padding(vertical = 3.dp),
+                                .width(if (isLandCap) 36.dp else 42.dp)
+                                .padding(vertical = if (isLandCap) 4.dp else 5.dp),
                         ) {
                             if (state.virtualGamepadOpen) {
                                 gamepadQuickButton()
@@ -3754,6 +3760,7 @@ private fun CapsuleItem(
     g: Float,
     contentDescription: String,
     compact: Boolean = false,
+    vertical: Boolean = false,
     active: Boolean = false,
     neutralActive: Boolean = false,
     horizontalPadding: Dp = 0.dp,
@@ -3769,12 +3776,21 @@ private fun CapsuleItem(
         animationSpec = tween(160),
         label = "capsuleItemBg",
     )
-    val itemH = if (compact) (26f + 2f * g).dp else (32f + 2f * g).dp
-    val minW = if (compact) (34f + 2f * g).dp else (40f + 2f * g).dp
+    val itemCross = if (compact) (26f + 2f * g).dp else (32f + 2f * g).dp
+    val itemMain = if (compact) (34f + 2f * g).dp else (40f + 2f * g).dp
     Box(
         modifier = Modifier
-            .height(itemH)
-            .widthIn(min = minW)
+            .then(
+                if (vertical) {
+                    Modifier
+                        .width(itemCross)
+                        .heightIn(min = itemMain)
+                } else {
+                    Modifier
+                        .height(itemCross)
+                        .widthIn(min = itemMain)
+                },
+            )
             .clip(RoundedCornerShape(999.dp))
             .background(bg)
             .semantics { this.contentDescription = contentDescription }
