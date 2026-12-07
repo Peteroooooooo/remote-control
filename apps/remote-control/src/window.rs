@@ -18,6 +18,7 @@ use std::{
         Arc, LazyLock, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicIsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, bail};
@@ -45,7 +46,7 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{BOOL, HSTRING, w},
+    core::{BOOL, HSTRING, PCWSTR, w},
 };
 
 use crate::{
@@ -427,6 +428,14 @@ pub fn select_monitor_index(index: usize) {
         let g = MONITORS.lock().unwrap();
         g.1.get(index).map(|m| m.id.clone())
     };
+    // A display that already has a window of its own: bring that window forward
+    // instead of switching this one to the same display. The menu, the hotkey
+    // and `--script monitor N` all come through here, so the rule lives here.
+    if let Some(id) = id_to_save.as_ref()
+        && focus_detached(id)
+    {
+        return;
+    }
     if let (Some(dev), Some(id)) = (crate::quality::current_device_id(), id_to_save) {
         crate::quality::save_vdisp_pref(&dev, |p| p.last_display_id = id);
     }
@@ -566,11 +575,15 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
     HAS_FRAME.store(false, Ordering::Release);
     unsafe {
         let inst = GetModuleHandleW(None)?;
-        let class = w!("remote-control-session");
+        // One copy of the name: `is_session_window` tells this program's windows
+        // apart by it, and a window registered under another name would silently
+        // stop taking a drag from its siblings.
+        let class = HSTRING::from(SESSION_CLASS);
+        let class_ptr = PCWSTR(class.as_ptr());
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
             hInstance: inst.into(),
-            lpszClassName: class,
+            lpszClassName: class_ptr,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             hIcon: theme::icon(),
             hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
@@ -606,7 +619,7 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
         };
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
-            class,
+            class_ptr,
             &HSTRING::from(title),
             style,
             win_x,
@@ -641,7 +654,16 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
         crate::toolbar::create(hwnd);
         place_picture(hwnd);
         set_title(hwnd, title);
-        bring_to_foreground(hwnd, start_maximized);
+        // A window popped out of another one opens only once it is connected,
+        // long after the user asked for it: take the front only while that
+        // window still has it, and otherwise appear without taking it away from
+        // whatever the user is doing by then.
+        let parent = PARENT.load(Ordering::Relaxed);
+        if parent != 0 && GetForegroundWindow() != HWND(parent as *mut _) {
+            show_quietly(hwnd, start_maximized);
+        } else {
+            bring_to_foreground(hwnd, start_maximized);
+        }
         Ok(pic)
     }
 }
@@ -671,13 +693,48 @@ fn window_pref_path() -> PathBuf {
 /// from the window it came from.
 static DETACHED: Mutex<Option<String>> = Mutex::new(None);
 
+/// A viewer this process opened for another display, and when it opened it.
+struct Detached {
+    display: String,
+    child: std::process::Child,
+    since: Instant,
+    /// Its window has been seen: no need to look again, or to expire it.
+    shown: bool,
+}
+
+/// How long a viewer may take to show its window before its display counts as
+/// free again: it connects before it opens one, and connecting is the slow part.
+/// Relay-only with no relay answering spends `RELAY_TRY` (10s) on the relay,
+/// closes the endpoint (1.5s) and dials again on the automatic route (15s); a
+/// host handing off is retried for 45s before the first frame arrives. So this
+/// is well past the worst of it: a window still without one afterwards is stuck.
+const START_GRACE: Duration = Duration::from_secs(120);
+
+/// How long the menu says a window could not be opened.
+const FAILED_SHOW: Duration = Duration::from_secs(10);
+
 /// Windows this process opened for other displays; the job below ends them
 /// when this process exits, whether it closes or crashes.
-static DETACHED_WINDOWS: Mutex<Vec<(String, std::process::Child)>> = Mutex::new(Vec::new());
+static DETACHED_WINDOWS: Mutex<Vec<Detached>> = Mutex::new(Vec::new());
+
+/// Displays whose viewer never showed a window, and when that was seen: the
+/// menu says so for a moment instead of quietly offering another one.
+static FAILED: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
 static JOB: OnceLock<isize> = OnceLock::new();
 
 /// The window that opened this one, or 0; see `hand_off`.
 static PARENT: AtomicIsize = AtomicIsize::new(0);
+
+/// The class of this program's session windows, given in `create`: the main
+/// window and every window popped out of it, in whichever process.
+const SESSION_CLASS: &str = "remote-control-session";
+
+/// Whether `w` is a session window of this program, whichever process runs it.
+fn is_session_window(w: HWND) -> bool {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(w, &mut buf) };
+    n > 0 && String::from_utf16_lossy(&buf[..n as usize]) == SESSION_CLASS
+}
 
 pub fn set_detached(display: &str) {
     *DETACHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(display.to_string());
@@ -706,35 +763,118 @@ pub fn pinned_display() -> Option<String> {
 pub fn track_detached(display: String, child: std::process::Child) {
     use std::os::windows::io::AsRawHandle;
     let job = job();
-    if job != 0 {
-        unsafe {
-            let _ = AssignProcessToJobObject(
-                HANDLE(job as *mut _),
-                HANDLE(child.as_raw_handle() as isize as *mut _),
-            );
+    if job == 0 {
+        log!("window for {display}: no job to end it with this one");
+    } else {
+        let kept = unsafe {
+            AssignProcessToJobObject(HANDLE(job as *mut _), HANDLE(child.as_raw_handle() as isize as *mut _))
+        };
+        if let Err(e) = kept {
+            // Not fatal: the window works, it just outlives this process.
+            log!("window for {display}: not ended with this one: {e}");
         }
     }
-    DETACHED_WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).push((display, child));
+    let since = Instant::now();
+    DETACHED_WINDOWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(Detached { display, child, since, shown: false });
 }
 
-/// The displays that already have a window of their own (exited ones forgotten).
+/// The displays that already have a window of their own.
 pub fn detached_ids() -> Vec<String> {
+    live_children().into_iter().map(|(d, _, _)| d).collect()
+}
+
+/// The displays whose window was opened but has not shown itself yet: for the
+/// moment it takes to connect there is nothing to bring forward.
+pub fn opening_ids() -> Vec<String> {
+    let _ = live_children();
     let mut g = DETACHED_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
-    g.retain_mut(|(_, c)| c.try_wait().map_or(false, |s| s.is_none()));
+    let mut out = Vec::new();
+    for d in g.iter_mut() {
+        if d.shown {
+            continue;
+        }
+        if window_of(d.child.id()).is_some() {
+            d.shown = true;
+        } else {
+            out.push(d.display.clone());
+        }
+    }
+    out
+}
+
+/// Notes that no window could be opened for `display`: the menu says so for a
+/// moment instead of quietly offering another one.
+pub fn mark_failed(display: &str) {
+    failed(display);
+}
+
+/// The same, for the places that already hold a display name.
+fn failed(display: &str) {
+    FAILED.lock().unwrap_or_else(|e| e.into_inner()).push((display.to_string(), Instant::now()));
+}
+
+/// The displays whose window could not be opened a moment ago.
+pub fn failed_ids() -> Vec<String> {
+    let mut g = FAILED.lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|(_, at)| at.elapsed() < FAILED_SHOW);
     g.iter().map(|(d, _)| d.clone()).collect()
+}
+
+/// The display windows still running, with their processes and how long they
+/// have been running. Exited ones are forgotten here, once, for everything that
+/// lists them — and so is one that never showed a window: a viewer connects
+/// before it opens one, so past the grace it is stuck, its display is free
+/// again, and this is the one place that decides it.
+fn live_children() -> Vec<(String, u32, Instant)> {
+    let mut g = DETACHED_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    g.retain_mut(|d| {
+        // A window closed by hand leaves the way it came: exit code 0. One that
+        // never came up leaves a failure code behind, and that is the only case
+        // the menu has something to say about — a window closed the moment it
+        // appeared is gone for a good reason.
+        match d.child.try_wait() {
+            Ok(None) => {}
+            Ok(Some(code)) => {
+                if !code.success() && !d.shown {
+                    failed(&d.display);
+                }
+                return false;
+            }
+            Err(_) => return false,
+        }
+        if d.shown || d.since.elapsed() < START_GRACE {
+            return true;
+        }
+        if window_of(d.child.id()).is_some() {
+            d.shown = true;
+            return true;
+        }
+        log!("window for {}: no window after {}s, ending it", d.display, START_GRACE.as_secs());
+        failed(&d.display);
+        let _ = d.child.kill();
+        // Ending a process is asynchronous, and waiting for it here would hold
+        // this lock — taken by the menu and by every captured mouse move — until
+        // it leaves whatever it is stuck in. The handle closes with the child.
+        false
+    });
+    g.iter().map(|d| (d.display.clone(), d.child.id(), d.since)).collect()
 }
 
 /// Bring the window a display was popped out into to the front, so picking that
 /// display in the menu selects its window instead of switching this one.
-/// False when the display has no window of its own (or it has since exited).
+/// False when the display has no window of its own.
 pub fn focus_detached(display: &str) -> bool {
-    let pid = {
-        let mut g = DETACHED_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
-        g.retain_mut(|(_, c)| c.try_wait().map_or(false, |s| s.is_none()));
-        g.iter().find(|(d, _)| d == display).map(|(_, c)| c.id())
+    let Some(pid) = live_children().into_iter().find(|(d, _, _)| d == display).map(|(_, p, _)| p) else {
+        return false;
     };
-    let Some(pid) = pid else { return false };
-    let Some(w) = window_of(pid) else { return false };
+    // A viewer connects before it opens its window: for a moment there is
+    // nothing to bring forward, and switching would open a second session on
+    // that display, which is what the window was popped out to avoid. One still
+    // without a window past the grace is ended in `live_children`.
+    let Some(w) = window_of(pid) else { return true };
     unsafe {
         if IsIconic(w).as_bool() {
             let _ = ShowWindow(w, SW_RESTORE);
@@ -762,17 +902,30 @@ fn hand_off(x: i32, y: i32) {
 /// The screen point, offered to every display window this one opened: the one
 /// whose picture holds it takes it.
 fn relay_pointer(x: i32, y: i32) {
-    let pids: Vec<u32> = {
-        let mut g = DETACHED_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
-        g.retain_mut(|(_, c)| c.try_wait().map_or(false, |s| s.is_none()));
-        g.iter().map(|(_, c)| c.id()).collect()
-    };
-    for pid in pids {
-        if let Some(w) = window_of(pid) {
-            unsafe {
-                let _ = PostMessageW(Some(w), WM_APP_POINT, WPARAM(x as u32 as usize), LPARAM(y as isize));
-            }
+    let Some(top) = top_window_at(x, y) else { return };
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(top, Some(&mut pid));
+    }
+    if !live_children().iter().any(|(_, p, _)| *p == pid) {
+        return;
+    }
+    unsafe {
+        let _ = PostMessageW(Some(top), WM_APP_POINT, WPARAM(x as u32 as usize), LPARAM(y as isize));
+    }
+}
+
+/// The top-level window under the screen point, if any: the pointer goes to the
+/// window it is over, never to one it is merely inside the rectangle of (a
+/// covered window must not take a drag it cannot show).
+fn top_window_at(x: i32, y: i32) -> Option<HWND> {
+    unsafe {
+        let w = WindowFromPoint(POINT { x, y });
+        if w.is_invalid() {
+            return None;
         }
+        let root = GetAncestor(w, GA_ROOT);
+        (!root.is_invalid()).then_some(root)
     }
 }
 
@@ -781,8 +934,21 @@ fn relay_pointer(x: i32, y: i32) {
 /// being dragged is under the mouse and not off by the gap it crossed.
 fn hand_pointer_in(x: i32, y: i32) {
     if !input() {
+        // A window that may not move the pointer can still be the one the point
+        // is over — a viewer whose control was switched off while its display
+        // windows kept it. Pass the point on rather than swallow it.
+        if PARENT.load(Ordering::Relaxed) == 0 {
+            relay_pointer(x, y);
+        }
         return;
     }
+    let me = WINDOW.load(Ordering::Relaxed);
+    if me == 0 {
+        return;
+    }
+    // The window on top at that point takes it; a window covered by another
+    // application's leaves the host pointer alone.
+    let on_top = top_window_at(x, y) == Some(HWND(me as *mut _));
     let pic = picture();
     let mut p = POINT { x, y };
     let mut c = RECT::default();
@@ -790,7 +956,7 @@ fn hand_pointer_in(x: i32, y: i32) {
         let _ = ScreenToClient(pic, &mut p);
         let _ = GetClientRect(pic, &mut c);
     }
-    if p.x < 0 || p.y < 0 || p.x >= c.right || p.y >= c.bottom {
+    if !on_top || outside(p.x, p.y, c) {
         if PARENT.load(Ordering::Relaxed) == 0 {
             relay_pointer(x, y);
         }
@@ -1018,6 +1184,50 @@ fn bring_to_foreground(hwnd: HWND, maximized: bool) {
     }
 }
 
+/// Shows a window that must not take the front: it appears where it is and
+/// flashes in the taskbar, so it is noticed without interrupting the user.
+fn show_quietly(hwnd: HWND, maximized: bool) {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        if maximized {
+            // Every show command that maximizes the window also activates it.
+            let mut r = RECT::default();
+            if GetWindowRect(hwnd, &mut r).is_ok() {
+                let mon = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+                if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                    let a = mi.rcWork;
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOP),
+                        a.left,
+                        a.top,
+                        a.right - a.left,
+                        a.bottom - a.top,
+                        SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+        // A window shown this way is never activated, so it sees no WM_ACTIVATE
+        // and would keep believing it has the front: the gamepad thread takes
+        // that as a reason to poll the same pad from two windows at once.
+        set_focused(false);
+        // Flashing once is gone before the eye is on it; a few flashes in the
+        // taskbar catch the eye, and stop on their own if nobody looks. The
+        // count is only read when FLASHW_TIMER is set: without it the window is
+        // reversed once and left that way.
+        let fi = FLASHWINFO {
+            cbSize: size_of::<FLASHWINFO>() as u32,
+            hwnd,
+            dwFlags: FLASHW_ALL | FLASHW_TIMER,
+            uCount: 3,
+            dwTimeout: 0,
+        };
+        let _ = FlashWindowEx(&fi);
+    }
+}
+
 /// The picture fills the window below the title bar, or all of it in full screen.
 fn place_picture(hwnd: HWND) {
     let pic = picture();
@@ -1192,6 +1402,12 @@ fn down(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(vk.0 as i32) < 0 }
 }
 
+/// Whether the point is outside the client area: the pointer has left the
+/// picture (as it does while the drag it started is captured).
+fn outside(x: i32, y: i32, c: RECT) -> bool {
+    x < 0 || y < 0 || x >= c.right || y >= c.bottom
+}
+
 /// Window position to stream position (0..=65535), clamped to the picture, and
 /// whether the pointer has left the window altogether (as it does while the
 /// drag it started is captured).
@@ -1208,11 +1424,7 @@ fn to_stream(hwnd: HWND, lparam: LPARAM) -> (u16, u16, bool) {
         let span = (b - a - 1).max(1) as i64;
         ((v - a).clamp(0, span as i32) as i64 * 65535 / span) as u16
     };
-    (
-        norm(x, r.left, r.right),
-        norm(y, r.top, r.bottom),
-        x < 0 || y < 0 || x >= c.right || y >= c.bottom,
-    )
+    (norm(x, r.left, r.right), norm(y, r.top, r.bottom), outside(x, y, c))
 }
 
 pub fn captured() -> bool {
@@ -1560,31 +1772,59 @@ fn mouse_move(hwnd: HWND, lparam: LPARAM) {
         return;
     }
     let (x, y, outside) = to_stream(hwnd, lparam);
-    let mut at = (0, 0);
-    if outside {
-        let mut p = POINT::default();
-        unsafe {
-            let _ = GetCursorPos(&mut p);
-        }
-        at = (p.x, p.y);
+    let mut p = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut p);
     }
+    // A drag is captured by this window, so every move comes here even while
+    // another window is over the pointer. If that window can carry the drag it
+    // takes the pointer, as `hand_pointer_in` decides on the way in; if it
+    // cannot, this one keeps the pointer and clamps it to its picture instead
+    // of freezing it wherever another application happens to lie.
+    let mine = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    let (sx, sy) = (p.x, p.y);
+    let away = outside || hands_off_to(sx, sy, mine);
     if let Some(s) = STATE.get() {
         let mut last = s.last_pos.lock().unwrap();
-        if *last == (x, y, at.0, at.1) {
+        if *last == (x, y, sx, sy) {
             return;
         }
-        *last = (x, y, at.0, at.1);
+        *last = (x, y, sx, sy);
     }
     set_host_cursor(None);
-    if outside {
-        // Past the picture, and the windows on this desktop are not laid out the
-        // way the displays are: the display under the mouse takes the pointer at
-        // the point the mouse is over, so nothing is carried over from the gap
-        // between the two windows.
-        hand_off(at.0, at.1);
+    if away {
+        // The windows on this desktop are not laid out the way the displays
+        // are: the display under the mouse takes the pointer at the point the
+        // mouse is over, so nothing is carried over from the gap between the
+        // two windows.
+        hand_off(sx, sy);
     } else {
         send(Msg::MouseMove { x, y });
     }
+}
+
+/// Whether the window on top at the screen point can take a drag from this one:
+/// a session window — the one that opened this, or a display window beside it —
+/// or a display window this process opened. Any other window cannot carry a drag
+/// it did not start, so the point stays with the window that did.
+fn hands_off_to(x: i32, y: i32, mine: HWND) -> bool {
+    let Some(top) = top_window_at(x, y) else { return false };
+    if top == mine {
+        return false;
+    }
+    // A popped-out window runs a process of its own, so neither the process
+    // that opened this one nor its own list of children holds its siblings: what
+    // they share is this program's session window class. Two popped-out windows
+    // start at the same place, so overlapping is how a drag usually gets from
+    // one of them to another.
+    if PARENT.load(Ordering::Relaxed) != 0 && is_session_window(top) {
+        return true;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(top, Some(&mut pid));
+    }
+    live_children().iter().any(|(_, p, _)| *p == pid)
 }
 
 fn button(pic: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
@@ -2098,9 +2338,35 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 #[cfg(test)]
 mod tests {
     use super::{
-        should_hide_cursor, should_hide_cursor_at, should_install_hook, should_release_mouse_capture,
-        viewer_cursor_target_size,
+        FAILED, FAILED_SHOW, failed, failed_ids, outside, should_hide_cursor, should_hide_cursor_at,
+        should_install_hook, should_release_mouse_capture, viewer_cursor_target_size,
     };
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn a_window_that_could_not_be_opened_is_said_so_for_a_moment() {
+        let just = "test-display-failed-now";
+        let stale = "test-display-failed-long-ago";
+        failed(just);
+        FAILED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((stale.to_string(), Instant::now() - FAILED_SHOW - Duration::from_secs(1)));
+        let ids = failed_ids();
+        assert!(ids.contains(&just.to_string()), "{ids:?}");
+        assert!(!ids.contains(&stale.to_string()), "{ids:?}");
+    }
+
+    #[test]
+    fn a_pointer_outside_the_client_area_has_left_the_picture() {
+        let c = RECT { left: 0, top: 0, right: 800, bottom: 600 };
+        assert!(!outside(0, 0, c));
+        assert!(!outside(799, 599, c));
+        assert!(outside(800, 300, c), "the client area ends before its width");
+        assert!(outside(300, 600, c));
+        assert!(outside(-1, 300, c));
+    }
 
     #[test]
     fn cursor_target_size_matches_host_physical_screen_proportion() {

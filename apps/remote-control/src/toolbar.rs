@@ -2396,13 +2396,23 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &P
         is_virtual: bool,
         /// No window shows it yet, so it can be opened in one.
         detach: bool,
+        /// A window for it was opened and is still connecting.
+        opening: bool,
+        /// Its window could not be opened a moment ago.
+        failed: bool,
     }
 
     // A display can be opened in a window of its own unless one already does.
     let detach_txt = tr("新窗口", "New window");
     let detach_w = c.text_width(detach_txt, f_xs) + px(18);
+    let opening_txt = tr("正在打开…", "Opening…");
+    let opening_w = c.text_width(opening_txt, f_xs) + px(18);
+    let failed_txt = tr("没能打开", "Could not open");
+    let failed_w = c.text_width(failed_txt, f_xs) + px(18);
     let shown = look.monitor_list.get(look.monitor_idx).map(|m| m.id.clone());
     let popped = window::detached_ids();
+    let opening = window::opening_ids();
+    let failed = window::failed_ids();
     let may_detach = !window::detached();
 
     let mut rows: Vec<RowInfo> = Vec::new();
@@ -2438,9 +2448,24 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &P
         let spec = format!("{}×{} · {}Hz", mon.width, mon.height, mon.hz);
         let tag_w = tag.map_or(0, |(t, _, _)| px(6) + c.text_width(t, f_xs) + px(14));
         let close_need = if mon.is_virtual && look.input { px(10) + close_w } else { 0 };
-        // Any display no window shows can be opened in one of its own.
-        let detach = may_detach && !popped.contains(&mon.id) && shown.as_ref() != Some(&mon.id);
-        let detach_need = if detach { px(8) + detach_w } else { 0 };
+        // Any display no window shows can be opened in one of its own; one
+        // whose window is still connecting says so instead.
+        let is_opening = opening.contains(&mon.id);
+        let did_fail = !is_opening && failed.contains(&mon.id);
+        let detach = may_detach
+            && !is_opening
+            && !did_fail
+            && !popped.contains(&mon.id)
+            && shown.as_ref() != Some(&mon.id);
+        let detach_need = if detach {
+            px(8) + detach_w
+        } else if is_opening {
+            px(8) + opening_w
+        } else if did_fail {
+            px(8) + failed_w
+        } else {
+            0
+        };
         let row_need = pad * 2
             + px(10)
             + px(13)
@@ -2454,7 +2479,7 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &P
             + px(8);
         need_w = need_w.max(row_need);
         row_names.push(name.clone());
-        rows.push(RowInfo { idx, name, tag, spec, is_virtual: mon.is_virtual, detach });
+        rows.push(RowInfo { idx, name, tag, spec, is_virtual: mon.is_virtual, detach, opening: is_opening, failed: did_fail });
     }
     let w = need_w.min(px(450));
     let mut elems = Vec::new();
@@ -2731,9 +2756,48 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &P
                     disabled: false,
                     font: MonFont::Tiny,
                 });
+            } else if row.opening {
+                let bh = px(20);
+                let bl = w - pad - px(8) - close_need - opening_w;
+                let bt = y + (rh - bh) / 2;
+                elems.push(MonElem::Button {
+                    r: rect(bl, bt, bl + opening_w, bt + bh),
+                    radius: bh / 2,
+                    text: opening_txt.into(),
+                    action: MonAction::SelectMonitor(row.idx),
+                    style: BtnStyle::Ghost,
+                    active: false,
+                    disabled: true,
+                    font: MonFont::Tiny,
+                });
+            } else if row.failed {
+                let bh = px(20);
+                let bl = w - pad - px(8) - close_need - failed_w;
+                let bt = y + (rh - bh) / 2;
+                elems.push(MonElem::Button {
+                    r: rect(bl, bt, bl + failed_w, bt + bh),
+                    radius: bh / 2,
+                    text: failed_txt.into(),
+                    action: MonAction::SelectMonitor(row.idx),
+                    style: BtnStyle::Ghost,
+                    active: false,
+                    disabled: true,
+                    font: MonFont::Tiny,
+                });
             }
-            let right_edge =
-                w - pad - px(8) - close_need - if row.detach { detach_w + px(8) } else { 0 };
+            let right_edge = w
+                - pad
+                - px(8)
+                - close_need
+                - if row.detach {
+                    detach_w + px(8)
+                } else if row.opening {
+                    opening_w + px(8)
+                } else if row.failed {
+                    failed_w + px(8)
+                } else {
+                    0
+                };
             let spec_l = left_end + px(8);
             elems.push(MonElem::Text {
                 r: rect(spec_l, y, right_edge.max(spec_l), y + rh),
@@ -3741,16 +3805,8 @@ fn submit_mon_create(st: &mut State) {
 fn run_mon_action(st: &mut State, action: MonAction) {
     match action {
         MonAction::SelectMonitor(idx) => {
-            // A display that already has a window of its own: bring that window
-            // forward instead of switching this one to the display.
-            if let Some(id) = window::monitors_list().1.get(idx).map(|m| m.id.clone())
-                && window::focus_detached(&id)
-            {
-                st.monitor_menu = false;
-                st.mon_view = MonView::List;
-                st.mon_field = None;
-                return;
-            }
+            // A display that already has a window of its own brings that window
+            // forward, in `select_monitor_index`, as the hotkey does.
             window::select_monitor_index(idx);
             st.monitor_menu = false;
             st.mon_view = MonView::List;
