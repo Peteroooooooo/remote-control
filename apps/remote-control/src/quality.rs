@@ -540,6 +540,58 @@ pub fn follow_window(hwnd: HWND) {
     }
 }
 
+/// Every window of a device takes the picture its siblings chose: the choice
+/// is kept in the device's line, so a window only has to watch that file and
+/// ask its own host session for the same picture.
+pub fn follow_shared(device: String) {
+    std::thread::Builder::new()
+        .name("follow-picture".into())
+        .spawn(move || {
+            let mut seen = stamp();
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(1200));
+                let now = stamp();
+                if now == seen {
+                    continue;
+                }
+                seen = now;
+                if reload(&device) {
+                    crate::toolbar::refresh();
+                }
+            }
+        })
+        .ok();
+}
+
+/// When the file last changed, to notice a choice made in another window.
+fn stamp() -> Option<std::time::SystemTime> {
+    std::fs::metadata(path()).and_then(|m| m.modified()).ok()
+}
+
+/// The picture in the file is not this window's: take it and ask the host for
+/// it. 线路 is not taken: a window keeps the route it was opened with. A device
+/// without a line is back at the defaults, which is a choice too.
+fn reload(device: &str) -> bool {
+    let want = load(device).unwrap_or_default();
+    let mut g = STATE.lock().unwrap();
+    let Some(s) = g.as_mut() else { return false };
+    // The command line said what this window shows: it is not in the file.
+    if !s.save {
+        return false;
+    }
+    let now = s.choice;
+    if now.res == want.res && now.fps == want.fps && now.mbps == want.mbps && now.sharp == want.sharp {
+        return false;
+    }
+    s.choice.res = want.res;
+    s.choice.fps = want.fps;
+    s.choice.mbps = want.mbps;
+    s.choice.sharp = want.sharp;
+    log!("picture: the same as the other windows: {:?}", s.choice);
+    send(s);
+    true
+}
+
 /// The host said what it streams now (`Msg::Info`).
 pub fn set_streaming(size: (u32, u32), streaming: Streaming) {
     if let Some(s) = STATE.lock().unwrap().as_mut() {
