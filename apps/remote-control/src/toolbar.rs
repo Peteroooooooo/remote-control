@@ -415,6 +415,8 @@ impl Chip {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum MonAction {
     SelectMonitor(usize),
+    /// Open a window of its own for this display: (its id, the name shown here).
+    Detach(String, String),
     CloseVirtual(String),
     PullWindow(u64),
     OpenCreate,
@@ -1168,9 +1170,16 @@ fn layout(px: &dyn Fn(i32) -> i32, m: &Metrics, h: i32, x0: i32, badge_w: i32, e
         seps.push(x);
         x += px(7);
     }
-    let icons = [Part::Monitor, Part::Quality, Part::Audio, Part::More, Part::Full];
+    // A popped-out window has the controls of its own, but not the displays:
+    // the window it came from opens windows, and this one would have to become
+    // the window of another display to switch.
+    let icons: &[Part] = if window::detached() {
+        &[Part::Quality, Part::Audio, Part::More, Part::Full]
+    } else {
+        &[Part::Monitor, Part::Quality, Part::Audio, Part::More, Part::Full]
+    };
     let (t, b) = span(m.icon_h);
-    for p in icons {
+    for &p in icons {
         let w = px(m.icon_w);
         parts.push((p, rect(x, t, x + w, b)));
         x += w + px(2);
@@ -2385,7 +2394,16 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &P
         tag: Option<(&'static str, u32, u32)>,
         spec: String,
         is_virtual: bool,
+        /// No window shows it yet, so it can be opened in one.
+        detach: bool,
     }
+
+    // A display can be opened in a window of its own unless one already does.
+    let detach_txt = tr("新窗口", "New window");
+    let detach_w = c.text_width(detach_txt, f_xs) + px(18);
+    let shown = look.monitor_list.get(look.monitor_idx).map(|m| m.id.clone());
+    let popped = window::detached_ids();
+    let may_detach = !window::detached();
 
     let mut rows: Vec<RowInfo> = Vec::new();
     let mut row_names: Vec<String> = Vec::new();
@@ -2420,6 +2438,9 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &P
         let spec = format!("{}×{} · {}Hz", mon.width, mon.height, mon.hz);
         let tag_w = tag.map_or(0, |(t, _, _)| px(6) + c.text_width(t, f_xs) + px(14));
         let close_need = if mon.is_virtual && look.input { px(10) + close_w } else { 0 };
+        // Any display no window shows can be opened in one of its own.
+        let detach = may_detach && !popped.contains(&mon.id) && shown.as_ref() != Some(&mon.id);
+        let detach_need = if detach { px(8) + detach_w } else { 0 };
         let row_need = pad * 2
             + px(10)
             + px(13)
@@ -2429,10 +2450,11 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &P
             + px(16)
             + c.text_width(&spec, f_sm)
             + close_need
+            + detach_need
             + px(8);
         need_w = need_w.max(row_need);
         row_names.push(name.clone());
-        rows.push(RowInfo { idx, name, tag, spec, is_virtual: mon.is_virtual });
+        rows.push(RowInfo { idx, name, tag, spec, is_virtual: mon.is_virtual, detach });
     }
     let w = need_w.min(px(450));
     let mut elems = Vec::new();
@@ -2647,11 +2669,13 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &P
             let name_w = c.text_width(&row.name, f);
             elems.push(MonElem::Text {
                 r: rect(name_l, y, name_l + name_w + 2, y + rh),
-                text: row.name,
+                text: row.name.clone(),
                 color: pal.text,
                 center: false,
                 font: MonFont::Regular,
             });
+            // What follows the name starts where the tag ends.
+            let mut left_end = name_l + name_w;
             if let Some((tag_txt, tag_bg, tag_fg)) = row.tag {
                 let tw = c.text_width(tag_txt, f_xs) + px(14);
                 let th = px(18);
@@ -2670,9 +2694,10 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &P
                     center: true,
                     font: MonFont::Tiny,
                 });
+                left_end = tl + tw;
             }
 
-            let right_edge = if row.is_virtual && look.input {
+            let close_need = if row.is_virtual && look.input {
                 let ch = px(22);
                 let cl = w - pad - px(8) - close_w;
                 let ct = y + (rh - ch) / 2;
@@ -2687,13 +2712,31 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &P
                     disabled: false,
                     font: MonFont::Tiny,
                 });
-                cl - px(10)
+                close_w + px(10)
             } else {
-                w - pad - px(8)
+                0
             };
-            let spec_w = c.text_width(&row.spec, f_sm);
+            if row.detach {
+                let bh = px(20);
+                let bl = w - pad - px(8) - close_need - detach_w;
+                let bt = y + (rh - bh) / 2;
+                let id = look.monitor_list[row.idx].id.clone();
+                elems.push(MonElem::Button {
+                    r: rect(bl, bt, bl + detach_w, bt + bh),
+                    radius: bh / 2,
+                    text: detach_txt.into(),
+                    action: MonAction::Detach(id, row.name.clone()),
+                    style: BtnStyle::Primary,
+                    active: false,
+                    disabled: false,
+                    font: MonFont::Tiny,
+                });
+            }
+            let right_edge =
+                w - pad - px(8) - close_need - if row.detach { detach_w + px(8) } else { 0 };
+            let spec_l = left_end + px(8);
             elems.push(MonElem::Text {
-                r: rect(right_edge - spec_w - 2, y, right_edge, y + rh),
+                r: rect(spec_l, y, right_edge.max(spec_l), y + rh),
                 text: row.spec,
                 color: pal.text2,
                 center: false,
@@ -3698,11 +3741,27 @@ fn submit_mon_create(st: &mut State) {
 fn run_mon_action(st: &mut State, action: MonAction) {
     match action {
         MonAction::SelectMonitor(idx) => {
+            // A display that already has a window of its own: bring that window
+            // forward instead of switching this one to the display.
+            if let Some(id) = window::monitors_list().1.get(idx).map(|m| m.id.clone())
+                && window::focus_detached(&id)
+            {
+                st.monitor_menu = false;
+                st.mon_view = MonView::List;
+                st.mon_field = None;
+                return;
+            }
             window::select_monitor_index(idx);
             st.monitor_menu = false;
             st.mon_view = MonView::List;
             st.mon_field = None;
             window::request_remote_windows(false);
+        }
+        MonAction::Detach(id, label) => {
+            crate::view::detach_display(id, label);
+            st.monitor_menu = false;
+            st.mon_view = MonView::List;
+            st.mon_field = None;
         }
         MonAction::CloseVirtual(id) => {
             window::clear_vdisplay_error();

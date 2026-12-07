@@ -73,6 +73,14 @@ pub struct ViewArgs {
     /// line (the lobby; with the service, only the service can read the device key).
     #[arg(long)]
     proof_stdin: bool,
+    /// Show only this display, in a window of its own: the Display menu's
+    /// "New window" (the host's display id, see `MonitorDesc::id`).
+    #[arg(long)]
+    display: Option<String>,
+    /// The window that opened this one: a drag past this display's edge is
+    /// handed to the window showing the display the mouse is over.
+    #[arg(long)]
+    parent: Option<isize>,
     /// Close after this many seconds (for tests).
     #[arg(long)]
     seconds: Option<u64>,
@@ -321,6 +329,107 @@ fn session_key(a: &ViewArgs) -> Result<(SecretKey, String)> {
     let session = SecretKey::generate();
     let proof = crate::ident::issue(&device, session.public());
     Ok((session, proof))
+}
+
+/// The hello's virtual display part, asking for the display this window was
+/// popped out for (if any) instead of the last one this device watched.
+fn hello_vdisplay(device: &str, read_only: bool) -> crate::proto::VdisplayHello {
+    let mut hello = crate::quality::build_vdisp_hello(device, read_only);
+    if let Some(display) = window::pinned_display() {
+        hello.last_display_id = display;
+    }
+    hello
+}
+
+/// What a window popped out of this one needs to start a session of its own.
+struct DetachSpec {
+    device: String,
+    key: PathBuf,
+    addr: Vec<SocketAddr>,
+    via: Vec<RelayUrl>,
+    relay: Vec<RelayUrl>,
+    no_public: bool,
+    relay_only: bool,
+    read_only: bool,
+}
+
+static DETACH: std::sync::OnceLock<DetachSpec> = std::sync::OnceLock::new();
+
+/// Opens another window for `display` alone (the Display menu's "New window"),
+/// as a second `view` process with a session key and a proof of its own.
+pub fn detach_display(display: String, label: String) {
+    let _ = std::thread::Builder::new().name("pop-out".into()).spawn(move || {
+        if let Err(e) = detach_in(&display, &label) {
+            log!("open a window for {label}: {e:#}");
+        }
+    });
+}
+
+fn detach_in(display: &str, label: &str) -> Result<()> {
+    use std::io::Write;
+    let Some(spec) = DETACH.get() else { bail!("no session to open a window from") };
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let title = if window::name().is_empty() {
+        label.to_string()
+    } else {
+        format!("{} · {label}", window::name())
+    };
+    let mut args: Vec<String> = vec![
+        "view".into(),
+        spec.device.clone(),
+        "--display".into(),
+        display.into(),
+        "--name".into(),
+        title.clone(),
+        "--key".into(),
+        spec.key.display().to_string(),
+    ];
+    args.extend(["--parent".into(), window::this_window().to_string()]);
+    if spec.read_only || !window::input() {
+        args.push("--view-only".into());
+    }
+    for a in &spec.addr {
+        args.extend(["--addr".into(), a.to_string()]);
+    }
+    for v in &spec.via {
+        args.extend(["--via".into(), v.to_string()]);
+    }
+    for r in &spec.relay {
+        args.extend(["--relay".into(), r.to_string()]);
+    }
+    if spec.no_public {
+        args.push("--no-public".into());
+    }
+    if spec.relay_only {
+        args.push("--relay-only".into());
+    }
+    log!("a window for {title}: {}", args.join(" "));
+    // The window's own output goes to `popout.log`, as the lobby's windows have
+    // theirs: a window that dies at once leaves the reason there, not nowhere.
+    let mut out = std::fs::File::create(spec.key.with_file_name("popout.log"))?;
+    let spawned = std::process::Command::new(crate::install::live_exe()?)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(out.try_clone()?))
+        .stderr(std::process::Stdio::from(out.try_clone()?))
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+    let child = match spawned {
+        Ok(child) => child,
+        Err(e) => {
+            let _ = writeln!(out, "spawn failed: {e:#}");
+            return Err(e.into());
+        }
+    };
+    {
+        use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
+        unsafe {
+            let _ = AllowSetForegroundWindow(child.id());
+        }
+    }
+    window::track_detached(display.to_string(), child);
+    Ok(())
 }
 
 pub fn run(a: ViewArgs) -> Result<()> {
@@ -804,6 +913,26 @@ fn run_inner(a: &ViewArgs) -> Result<()> {
     let t_start = Instant::now();
     crate::term::set_session(a.id, &a.name.clone().unwrap_or_else(|| a.id.fmt_short().to_string()));
     status("connecting");
+    // A window popped out of another one shows that display alone and opens no
+    // further windows; the one it came from opens sessions to the same host.
+    window::set_parent(a.parent.unwrap_or(0));
+    if let Some(display) = a.display.clone() {
+        window::set_detached(&display);
+    } else {
+        let _ = DETACH.set(DetachSpec {
+            device: a.id.to_string(),
+            key: a.key.clone().unwrap_or_else(net::default_key_path),
+            addr: a.addr.clone(),
+            via: a.via.clone(),
+            relay: a.relay.clone(),
+            no_public: a.no_public,
+            relay_only: a.relay_only,
+            read_only: a.view_only,
+        });
+    }
+    // Every window of this device takes the picture the others chose: that
+    // choice is the device's line, so each window only watches that file.
+    crate::quality::follow_shared(a.id.to_string());
     // Whether HEVC (and its 4:4:4) decodes here, found out while connecting.
     let hevc = std::thread::spawn(|| -> Result<u8> {
         mf::init_thread()?;
@@ -1336,7 +1465,7 @@ fn run_connected(
                     caps,
                     proof: proof.clone(),
                     quality: choice.quality(init_screen),
-                    vdisplay: crate::quality::build_vdisp_hello(&id, a.view_only),
+                    vdisplay: hello_vdisplay(&id, a.view_only),
                 };
                 match rt.block_on(async {
                     send.write_all(&hello.encode()).await?;
@@ -1693,7 +1822,7 @@ fn run_connected(
                         caps,
                         proof: proof.clone(),
                         quality,
-                        vdisplay: crate::quality::build_vdisp_hello(&dev_id, view_only),
+                        vdisplay: hello_vdisplay(&dev_id, view_only),
                     };
                     if let Err(e) = async {
                         new_send.write_all(&hello.encode()).await?;

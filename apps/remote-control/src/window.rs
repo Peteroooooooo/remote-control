@@ -23,12 +23,19 @@ use std::{
 use anyhow::{Result, bail};
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{
             BLACK_BRUSH, BeginPaint, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, HBRUSH, InvalidateRect,
             MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
         },
-        System::{LibraryLoader::GetModuleHandleW, Threading::{AttachThreadInput, GetCurrentThreadId}},
+        System::{
+            JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            },
+            LibraryLoader::GetModuleHandleW,
+            Threading::{AttachThreadInput, GetCurrentThreadId},
+        },
         UI::{
             HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi},
             Input::KeyboardAndMouse::{
@@ -38,7 +45,7 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{HSTRING, w},
+    core::{BOOL, HSTRING, w},
 };
 
 use crate::{
@@ -64,7 +71,7 @@ pub struct WindowState {
     /// The keyboard hook also takes injected events marked `HOOK_TEST_MARK`, and logs (for tests).
     hook_test: bool,
     title: Mutex<String>,
-    last_pos: Mutex<(u16, u16)>,
+    last_pos: Mutex<(u16, u16, i32, i32)>,
 }
 
 /// `dwExtraInfo` of injected key events that `--hook-test` treats as real ones.
@@ -81,7 +88,7 @@ impl WindowState {
             captured: AtomicBool::new(input),
             hook_test,
             title: Mutex::default(),
-            last_pos: Mutex::new((0, 0)),
+            last_pos: Mutex::new((0, 0, 0, 0)),
         })
     }
 }
@@ -106,6 +113,9 @@ const WM_APP_RELEASE: u32 = WM_APP + 1;
 const WM_APP_CURSOR: u32 = WM_APP + 2;
 /// Posted by `toggle_fullscreen()` when called off the UI thread.
 const WM_APP_FULLSCREEN: u32 = WM_APP + 3;
+/// A drag that left another window's picture is over the window this lands on:
+/// wparam and lparam hold the screen point.
+const WM_APP_POINT: u32 = WM_APP + 4;
 /// Maximum cached cursor images kept on the viewer (LRU).
 const MAX_CURSORS: usize = 512;
 
@@ -409,6 +419,10 @@ pub fn move_window_to_monitor(hwnd: u64, monitor: usize) {
 }
 
 pub fn select_monitor_index(index: usize) {
+    if detached() {
+        // Its display is fixed: that is what the window was popped out for.
+        return;
+    }
     let id_to_save = {
         let g = MONITORS.lock().unwrap();
         g.1.get(index).map(|m| m.id.clone())
@@ -426,7 +440,9 @@ pub fn set_monitors(current: usize, list: &[MonitorDesc]) {
     *MONITORS.lock().unwrap() = (current, list.to_vec());
     if !list.is_empty() {
         NO_DISPLAY.store(false, Ordering::SeqCst);
-        if let (Some(dev), Some(m)) = (crate::quality::current_device_id(), list.get(current)) {
+        if !detached()
+            && let (Some(dev), Some(m)) = (crate::quality::current_device_id(), list.get(current))
+        {
             let id = m.id.clone();
             crate::quality::save_vdisp_pref(&dev, |p| p.last_display_id = id);
         }
@@ -650,11 +666,200 @@ fn window_pref_path() -> PathBuf {
     crate::net::default_key_path().with_file_name("window.txt")
 }
 
+/// Set in a window popped out for one host display: it shows that display
+/// alone, offers no display menu of its own, and keeps its placement apart
+/// from the window it came from.
+static DETACHED: Mutex<Option<String>> = Mutex::new(None);
+
+/// Windows this process opened for other displays; the job below ends them
+/// when this process exits, whether it closes or crashes.
+static DETACHED_WINDOWS: Mutex<Vec<(String, std::process::Child)>> = Mutex::new(Vec::new());
+static JOB: OnceLock<isize> = OnceLock::new();
+
+/// The window that opened this one, or 0; see `hand_off`.
+static PARENT: AtomicIsize = AtomicIsize::new(0);
+
+pub fn set_detached(display: &str) {
+    *DETACHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(display.to_string());
+}
+
+pub fn detached() -> bool {
+    DETACHED.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+/// The window that opened this one, or 0 for a window opened on its own.
+pub fn set_parent(parent: isize) {
+    PARENT.store(parent, Ordering::Relaxed);
+}
+
+/// This window's handle, for the windows it opens from here.
+pub fn this_window() -> isize {
+    WINDOW.load(Ordering::Relaxed)
+}
+
+/// The one display this window shows, if it was popped out for a display.
+pub fn pinned_display() -> Option<String> {
+    DETACHED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Keeps `child` (a viewer for another display) with this process.
+pub fn track_detached(display: String, child: std::process::Child) {
+    use std::os::windows::io::AsRawHandle;
+    let job = job();
+    if job != 0 {
+        unsafe {
+            let _ = AssignProcessToJobObject(
+                HANDLE(job as *mut _),
+                HANDLE(child.as_raw_handle() as isize as *mut _),
+            );
+        }
+    }
+    DETACHED_WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).push((display, child));
+}
+
+/// The displays that already have a window of their own (exited ones forgotten).
+pub fn detached_ids() -> Vec<String> {
+    let mut g = DETACHED_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    g.retain_mut(|(_, c)| c.try_wait().map_or(false, |s| s.is_none()));
+    g.iter().map(|(d, _)| d.clone()).collect()
+}
+
+/// Bring the window a display was popped out into to the front, so picking that
+/// display in the menu selects its window instead of switching this one.
+/// False when the display has no window of its own (or it has since exited).
+pub fn focus_detached(display: &str) -> bool {
+    let pid = {
+        let mut g = DETACHED_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+        g.retain_mut(|(_, c)| c.try_wait().map_or(false, |s| s.is_none()));
+        g.iter().find(|(d, _)| d == display).map(|(_, c)| c.id())
+    };
+    let Some(pid) = pid else { return false };
+    let Some(w) = window_of(pid) else { return false };
+    unsafe {
+        if IsIconic(w).as_bool() {
+            let _ = ShowWindow(w, SW_RESTORE);
+        }
+        let _ = AllowSetForegroundWindow(pid);
+        let _ = SetForegroundWindow(w);
+    }
+    true
+}
+
+/// A drag that leaves this window's picture goes to the window under the mouse:
+/// its own when this window opened no others, the window that opened it
+/// otherwise, which passes the point on to the display windows it owns.
+fn hand_off(x: i32, y: i32) {
+    let parent = PARENT.load(Ordering::Relaxed);
+    let target = if parent == 0 { WINDOW.load(Ordering::Relaxed) } else { parent };
+    if target == 0 {
+        return;
+    }
+    unsafe {
+        let _ = PostMessageW(Some(HWND(target as *mut _)), WM_APP_POINT, WPARAM(x as u32 as usize), LPARAM(y as isize));
+    }
+}
+
+/// The screen point, offered to every display window this one opened: the one
+/// whose picture holds it takes it.
+fn relay_pointer(x: i32, y: i32) {
+    let pids: Vec<u32> = {
+        let mut g = DETACHED_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+        g.retain_mut(|(_, c)| c.try_wait().map_or(false, |s| s.is_none()));
+        g.iter().map(|(_, c)| c.id()).collect()
+    };
+    for pid in pids {
+        if let Some(w) = window_of(pid) {
+            unsafe {
+                let _ = PostMessageW(Some(w), WM_APP_POINT, WPARAM(x as u32 as usize), LPARAM(y as isize));
+            }
+        }
+    }
+}
+
+/// The mouse is over this window at the screen point (x, y): put the host's
+/// pointer on the same point of the display this window shows, so the window
+/// being dragged is under the mouse and not off by the gap it crossed.
+fn hand_pointer_in(x: i32, y: i32) {
+    if !input() {
+        return;
+    }
+    let pic = picture();
+    let mut p = POINT { x, y };
+    let mut c = RECT::default();
+    unsafe {
+        let _ = ScreenToClient(pic, &mut p);
+        let _ = GetClientRect(pic, &mut c);
+    }
+    if p.x < 0 || p.y < 0 || p.x >= c.right || p.y >= c.bottom {
+        if PARENT.load(Ordering::Relaxed) == 0 {
+            relay_pointer(x, y);
+        }
+        return;
+    }
+    let lparam = LPARAM(((p.x as u32 & 0xffff) as isize) | (((p.y as u32 & 0xffff) as isize) << 16));
+    let (sx, sy, _) = to_stream(pic, lparam);
+    set_host_cursor(None);
+    send(Msg::MouseMove { x: sx, y: sy });
+}
+
+/// The first visible window the process owns, titled ones first.
+fn window_of(pid: u32) -> Option<HWND> {
+    let mut found = (pid, HWND::default());
+    unsafe {
+        let _ = EnumWindows(Some(own_window), LPARAM(&mut found as *mut (u32, HWND) as isize));
+    }
+    (!found.1.0.is_null()).then_some(found.1)
+}
+
+/// EnumWindows callback: the first titled window the process in lparam.0 owns.
+unsafe extern "system" fn own_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let found = unsafe { &mut *(lparam.0 as *mut (u32, HWND)) };
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid != found.0 || !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return BOOL(1);
+    }
+    if unsafe { GetWindowTextLengthW(hwnd) } > 0 {
+        found.1 = hwnd;
+        return BOOL(0);
+    }
+    if found.1.0.is_null() {
+        found.1 = hwnd;
+    }
+    BOOL(1)
+}
+
+/// A job that ends its processes when this process exits: when this process
+/// goes away its last handle closes, which kills them all.
+fn job() -> isize {
+    *JOB.get_or_init(|| unsafe {
+        let Ok(h) = CreateJobObjectW(None, None) else { return 0 };
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let r = SetInformationJobObject(
+            h,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const _,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if r.is_err() {
+            let _ = CloseHandle(h);
+            return 0;
+        }
+        h.0 as isize
+    })
+}
+
 fn active_window_pref_device() -> Option<String> {
     if cfg!(feature = "preview") {
         return None;
     }
-    crate::quality::current_device_id().filter(|d| !d.is_empty() && d != "preview-device")
+    let device = crate::quality::current_device_id().filter(|d| !d.is_empty() && d != "preview-device")?;
+    // A popped-out window remembers its own place, per display it shows.
+    Some(match pinned_display() {
+        Some(display) => format!("{device}#{display}"),
+        None => device,
+    })
 }
 
 fn parse_window_pref_line(line: &str) -> Option<(&str, WindowPref)> {
@@ -987,8 +1192,10 @@ fn down(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(vk.0 as i32) < 0 }
 }
 
-/// Window position to stream position (0..=65535), clamped to the picture.
-fn to_stream(hwnd: HWND, lparam: LPARAM) -> (u16, u16) {
+/// Window position to stream position (0..=65535), clamped to the picture, and
+/// whether the pointer has left the window altogether (as it does while the
+/// drag it started is captured).
+fn to_stream(hwnd: HWND, lparam: LPARAM) -> (u16, u16, bool) {
     let x = (lparam.0 & 0xffff) as i16 as i32;
     let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
     let mut c = RECT::default();
@@ -1001,7 +1208,11 @@ fn to_stream(hwnd: HWND, lparam: LPARAM) -> (u16, u16) {
         let span = (b - a - 1).max(1) as i64;
         ((v - a).clamp(0, span as i32) as i64 * 65535 / span) as u16
     };
-    (norm(x, r.left, r.right), norm(y, r.top, r.bottom))
+    (
+        norm(x, r.left, r.right),
+        norm(y, r.top, r.bottom),
+        x < 0 || y < 0 || x >= c.right || y >= c.bottom,
+    )
 }
 
 pub fn captured() -> bool {
@@ -1348,16 +1559,32 @@ fn mouse_move(hwnd: HWND, lparam: LPARAM) {
     if !active() || crate::toolbar::has_popup() {
         return;
     }
-    let (x, y) = to_stream(hwnd, lparam);
+    let (x, y, outside) = to_stream(hwnd, lparam);
+    let mut at = (0, 0);
+    if outside {
+        let mut p = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut p);
+        }
+        at = (p.x, p.y);
+    }
     if let Some(s) = STATE.get() {
         let mut last = s.last_pos.lock().unwrap();
-        if *last == (x, y) {
+        if *last == (x, y, at.0, at.1) {
             return;
         }
-        *last = (x, y);
+        *last = (x, y, at.0, at.1);
     }
     set_host_cursor(None);
-    send(Msg::MouseMove { x, y });
+    if outside {
+        // Past the picture, and the windows on this desktop are not laid out the
+        // way the displays are: the display under the mouse takes the pointer at
+        // the point the mouse is over, so nothing is carried over from the gap
+        // between the two windows.
+        hand_off(at.0, at.1);
+    } else {
+        send(Msg::MouseMove { x, y });
+    }
 }
 
 fn button(pic: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
@@ -1795,6 +2022,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let _ = SetFocus(Some(picture()));
         },
         WM_APP_RELEASE => release(),
+        WM_APP_POINT => {
+            hand_pointer_in(wparam.0 as u32 as i32, lparam.0 as i32);
+            return LRESULT(0);
+        }
         WM_APP_FULLSCREEN => toggle_fullscreen_on_ui(hwnd),
         WM_SIZE => {
             if wparam.0 == SIZE_MINIMIZED as usize {
