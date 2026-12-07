@@ -3103,6 +3103,65 @@ fn row(st: &St, id: &EndpointId, listed: bool, auto: bool, name: &str) -> String
     format!("dev\t{id}\t{}\t{}\t{met}\t{status}\t{rtt:.1}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\t{version}\n", listed as u8, auto as u8)
 }
 
+/// Only a listed, idle peer may use this fallback. A new paste changes redial.
+/// Code addresses/tokens can outlive an incoming meet, so don't use them as
+/// a freshness signal after the ordinary dial has already timed out.
+fn saved_refresh_addrs<'a>(
+    store: &'a Store, peer: Option<&Peer>, id: &EndpointId, redial: u64,
+) -> Option<&'a [SocketAddr]> {
+    let p = peer?;
+    if p.redial != redial || p.on_lan()
+        || p.conn.as_ref().is_some_and(|c| c.close_reason().is_none()) {
+        return None;
+    }
+    Some(&store.get(id)?.addrs)
+}
+
+impl Shared {
+    fn saved_port_targets(&self, id: &EndpointId, redial: u64) -> Vec<std::net::Ipv4Addr> {
+        if self.is_stopped() || !self.opts.lan { return Vec::new(); }
+        let st = self.st.lock().unwrap();
+        // No relay configured, not just a round that happened to skip public relays.
+        if st.settings.public_relays || !self.dial_plan(&st, id, 0).1.is_empty() {
+            return Vec::new();
+        }
+        saved_refresh_addrs(&st.store, st.peers.get(id), id, redial)
+            .map(discovery::saved_query_ips).unwrap_or_default()
+    }
+}
+
+const SAVED_PORT_REFRESH_EVERY: Duration = Duration::from_secs(30);
+
+fn saved_refresh_due(
+    usable: bool, has_fallback: bool, outcome: &net::DialOutcome,
+    last: Option<Instant>, now: Instant,
+) -> bool {
+    // The transport can report its own timeout before the outer dial budget
+    // expires. Active handshake/authentication failures are not stale ports.
+    let timed_out = match &outcome.result {
+        net::DialResult::TimedOut => true,
+        net::DialResult::Failed(err) => net::is_connect_timeout(err),
+        net::DialResult::Connected(_) => false,
+    };
+    usable && !has_fallback && timed_out && !outcome.poisoned_addrs
+        && last.is_none_or(|t| now.saturating_duration_since(t) >= SAVED_PORT_REFRESH_EVERY)
+}
+
+async fn dial_saved_port(
+    sh: &Shared, id: EndpointId, redial: u64, ips: &[std::net::Ipv4Addr], tried: &[SocketAddr],
+) -> Option<Connection> {
+    let hint = discovery::saved_port_hint(&sh.me, &id, ips, tried).await?;
+    let SocketAddr::V4(hint_v4) = hint else { return None };
+    let current = || sh.saved_port_targets(&id, redial).contains(hint_v4.ip());
+    if !current() { return None; }
+    // Keep the hint separate from the normal round and its cache-purge path.
+    // Only the ordinary authenticated meet/hello may report presence or save a route.
+    let target = net::dial_addr(id, &[hint], &[]);
+    let conn = tokio::time::timeout(Duration::from_secs(2), sh.ep().connect(target, meet::ALPN))
+        .await.ok()?.ok()?;
+    current().then_some(conn)
+}
+
 /// Keeps a meet connection to `id` while it should have a card (see the module comment).
 /// The first try is `delay` from now, or sooner when woken.
 async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Duration) {
@@ -3111,6 +3170,7 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
     }
     // Failed tries in a row (`redial_wait`); any wake-up starts over.
     let mut round = 0u32;
+    let mut last_refresh = None;
     loop {
         let (addrs, relays, lan_fallback, invite, redial) = {
             let mut st = sh.st.lock().unwrap();
@@ -3177,10 +3237,30 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
                 }
             }
         };
-        let Some(outcome) = outcome else {
+        let Some(mut outcome) = outcome else {
             round = 0;
             continue;
         };
+        // A changed listening port cannot be learned by retrying the old socket.
+        // Healthy peers pay no query or extra wait; even repeated wakes can't
+        // bypass the per-peer cooldown. Stop/forget/new-code wakes take priority.
+        if saved_refresh_due(sh.opts.lan && !blocked, !relays.is_empty() || !lan_fallback.is_empty(),
+            &outcome, last_refresh, Instant::now()) {
+            let ips = sh.saved_port_targets(&id, redial);
+            if !ips.is_empty() {
+                last_refresh = Some(Instant::now());
+                tokio::select! {
+                    biased;
+                    _ = wake.notified() => { round = 0; continue; }
+                    refreshed = dial_saved_port(&sh, id, redial, &ips, &addrs) => {
+                        if let Some(c) = refreshed {
+                            log!("{}: authenticated meet dial after saved port refresh", id.fmt_short());
+                            outcome.result = net::DialResult::Connected(c);
+                        }
+                    }
+                }
+            }
+        }
         if outcome.poisoned_addrs {
             let mut st = sh.st.lock().unwrap();
             if sh.purge_cached_addrs(&mut st, &id) {
@@ -5904,6 +5984,47 @@ mod handoff_tests {
             node.stop().await;
         });
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn saved_refresh_due_respects_other_routes_discovery_policy_and_cooldown() {
+        let now = Instant::now();
+        let timeout = net::DialOutcome { result: net::DialResult::TimedOut, poisoned_addrs: false };
+        assert!(saved_refresh_due(true, false, &timeout, None, now));
+        assert!(!saved_refresh_due(false, false, &timeout, None, now));
+        assert!(!saved_refresh_due(true, true, &timeout, None, now));
+        assert!(!saved_refresh_due(true, false, &timeout, Some(now), now + Duration::from_secs(29)));
+        assert!(saved_refresh_due(true, false, &timeout, Some(now), now + SAVED_PORT_REFRESH_EVERY));
+        let purged = net::DialOutcome { poisoned_addrs: true, ..timeout };
+        assert!(!saved_refresh_due(true, false, &purged, None, now));
+        use iroh::endpoint::ConnectionError;
+        let transport = |err: ConnectionError| net::DialOutcome {
+            result: net::DialResult::Failed(err.into()), poisoned_addrs: false,
+        };
+        assert!(saved_refresh_due(true, false, &transport(ConnectionError::TimedOut), None, now));
+        assert!(!saved_refresh_due(true, false, &transport(ConnectionError::LocallyClosed), None, now));
+    }
+
+    #[test]
+    fn saved_refresh_needs_a_current_listed_idle_peer() {
+        let id = id(49);
+        let mut store = Store::empty(Path::new("unused-devices.txt"));
+        let addr: SocketAddr = "100.80.1.4:61505".parse().unwrap();
+        let mut p = Peer::new();
+        assert_eq!(saved_refresh_addrs(&store, Some(&p), &id, 0), None);
+        store.add(id).addrs.push(addr);
+        p.code_addrs.push(addr); // A code used earlier this run is not still pending.
+        assert_eq!(saved_refresh_addrs(&store, Some(&p), &id, 0), Some([addr].as_slice()));
+        assert_eq!(saved_refresh_addrs(&store, None, &id, 0), None);
+        assert_eq!(saved_refresh_addrs(&store, Some(&p), &id, 1), None);
+        p.token = Some([3; 8]); // An incoming-only meet needn't consume our pasted token.
+        assert_eq!(saved_refresh_addrs(&store, Some(&p), &id, 0), Some([addr].as_slice()));
+        assert_eq!(saved_refresh_addrs(&store, Some(&p), &id, 1), None);
+        p.lan = Some((addr, Instant::now()));
+        assert_eq!(saved_refresh_addrs(&store, Some(&p), &id, 0), None);
+        p.lan = None;
+        store.forget(&id);
+        assert_eq!(saved_refresh_addrs(&store, Some(&p), &id, 0), None);
     }
 
     #[test]
