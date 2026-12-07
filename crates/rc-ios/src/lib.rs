@@ -67,6 +67,7 @@ pub struct RcCallbacks {
     pub on_cursor_pos: extern "C" fn(ctx: *mut c_void, session_token: u64, visible: bool, x: i32, y: i32),
     pub on_vdriver_status: extern "C" fn(ctx: *mut c_void, session_token: u64, status: i32, error: *const c_char),
     pub on_vdisplay_error: extern "C" fn(ctx: *mut c_void, session_token: u64, message: *const c_char),
+    pub on_privacy_screen_state: extern "C" fn(ctx: *mut c_void, session_token: u64, on: bool, error: *const c_char, allowed: bool),
     pub on_vdisplay_pref: extern "C" fn(ctx: *mut c_void, session_token: u64, pref_json: *const c_char),
     pub on_audio_state: extern "C" fn(ctx: *mut c_void, session_token: u64, audio_json: *const c_char),
     pub on_route_changed: extern "C" fn(ctx: *mut c_void, session_token: u64, relay_only: bool),
@@ -87,7 +88,7 @@ pub struct RcCallbacks {
     )>,
 }
 
-const _: () = assert!(size_of::<RcCallbacks>() == 23 * size_of::<usize>());
+const _: () = assert!(size_of::<RcCallbacks>() == 24 * size_of::<usize>());
 
 // SAFETY: the app promises `ctx` may be used from any thread and stays valid for callbacks
 // already in flight even when the table is replaced.
@@ -229,6 +230,12 @@ impl Callback for CCallback {
         let cb = self.current();
         let m = cs(message);
         (cb.on_vdisplay_error)(cb.ctx, session_token, m.as_ptr());
+    }
+
+    fn on_privacy_screen_state(&self, session_token: u64, on: bool, error: &str, allowed: bool) {
+        let cb = self.current();
+        let e = cs(error);
+        (cb.on_privacy_screen_state)(cb.ctx, session_token, on, e.as_ptr(), allowed);
     }
 
     fn on_vdisplay_pref(&self, session_token: u64, pref_json: &str) {
@@ -411,6 +418,32 @@ pub unsafe extern "C" fn rc_set_device_name(name: *const c_char) {
     })
 }
 
+/// Sets this iOS/iPadOS device's hardware form factor (`3` = phone, `4` = tablet)
+/// so peers show the right icon. Redials live meet connections if it changed.
+#[unsafe(no_mangle)]
+pub extern "C" fn rc_set_self_form(form: i32) {
+    ffi(|| (), || {
+        if let Some(eng) = get_engine() {
+            eng.set_self_form(form.clamp(0, u8::MAX as i32) as u8);
+        }
+    })
+}
+
+/// Sets or clears a local display alias for peer `id_hex`.
+///
+/// # Safety
+/// `id_hex` and `alias` must be valid NUL-terminated strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_rename_device(id_hex: *const c_char, alias: *const c_char) {
+    ffi(|| (), || {
+        let id = unsafe { rstr(id_hex) };
+        let alias = unsafe { rstr(alias) };
+        if let Some(eng) = get_engine() {
+            eng.rename_device(&id, &alias);
+        }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn rc_trigger_scan() {
     ffi(|| (), || {
@@ -563,7 +596,8 @@ pub unsafe extern "C" fn rc_paste_code(text: *const c_char) -> *mut c_char {
 /// Returns an empty string on success, otherwise the error text.
 ///
 /// # Safety
-/// `id_hex` must be a valid NUL-terminated string.
+/// `id_hex` must be a valid NUL-terminated string. `display_override` may be null
+/// (use the saved display) or a valid NUL-terminated display ID for this connection.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rc_connect(
     id_hex: *const c_char,
@@ -576,13 +610,15 @@ pub unsafe extern "C" fn rc_connect(
     screen_hz: i32,
     watch_windows: u8,
     session_token: u64,
+    display_override: *const c_char,
 ) -> *mut c_char {
     ffi(|| out("Engine connection panicked"), || {
         let id = unsafe { rstr(id_hex) };
+        let display = (!display_override.is_null()).then(|| unsafe { rstr(display_override) });
         let res = match get_engine() {
-            Some(eng) => eng.connect_with_watch_windows_token(
+            Some(eng) => eng.connect_with_initial_display(
                 &id, u16c(fit_w), u16c(fit_h), fps.clamp(0, 120) as u8, relay_only,
-                u16c(screen_w), u16c(screen_h), u16c(screen_hz), watch_windows, session_token,
+                u16c(screen_w), u16c(screen_h), u16c(screen_hz), watch_windows, session_token, display,
             ),
             None => Err(anyhow::anyhow!("引擎尚未初始化")),
         };
@@ -591,6 +627,11 @@ pub unsafe extern "C" fn rc_connect(
             Err(e) => out(&format!("{e:#}")),
         }
     })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rc_confirm_initial_display(session_token: u64) -> bool {
+    ffi(|| false, || get_engine().is_some_and(|eng| eng.confirm_initial_display(session_token)))
 }
 
 #[unsafe(no_mangle)]
@@ -634,6 +675,24 @@ pub extern "C" fn rc_set_watch_windows(mode: u8) {
     ffi(|| (), || {
         if let Some(eng) = get_engine() {
             eng.set_watch_windows(mode.min(2));
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rc_focus_window_for_preview(session_token: u64, hwnd: u64) {
+    ffi(|| (), || {
+        if hwnd != 0 && let Some(eng) = get_engine() {
+            eng.focus_window_for_preview(session_token, hwnd);
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rc_finish_live_preview_focus(session_token: u64) {
+    ffi(|| (), || {
+        if let Some(eng) = get_engine() {
+            eng.finish_live_preview_focus(session_token);
         }
     })
 }
@@ -822,7 +881,20 @@ macro_rules! engine_call {
     };
 }
 
+/// # Safety
+/// `id_hex` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rc_set_auto_privacy(id_hex: *const c_char, on: bool) {
+    ffi(|| (), || {
+        let id = unsafe { rstr(id_hex) };
+        if let Some(eng) = get_engine() {
+            eng.set_auto_privacy(&id, on);
+        }
+    })
+}
+
 engine_call!(rc_install_virtual_display_driver() => install_virtual_display_driver);
+engine_call!(rc_set_privacy_screen(on: bool) => set_privacy_screen);
 engine_call!(rc_set_audio_device_rate(rate_hz: i32) => set_audio_device_rate);
 engine_call!(rc_toggle_audio_enabled() => toggle_audio_enabled);
 engine_call!(rc_set_audio_volume(volume: i32, commit: bool) => set_audio_volume);
@@ -863,6 +935,7 @@ mod tests {
             offset_of!(RcCallbacks, on_cursor_pos),
             offset_of!(RcCallbacks, on_vdriver_status),
             offset_of!(RcCallbacks, on_vdisplay_error),
+            offset_of!(RcCallbacks, on_privacy_screen_state),
             offset_of!(RcCallbacks, on_vdisplay_pref),
             offset_of!(RcCallbacks, on_audio_state),
             offset_of!(RcCallbacks, on_route_changed),
@@ -940,6 +1013,7 @@ mod tests {
         extern "C" fn on_cursor_pos(_ctx: *mut c_void, _token: u64, _v: bool, _x: i32, _y: i32) {}
         extern "C" fn on_vdriver_status(_ctx: *mut c_void, _token: u64, _s: i32, _e: *const c_char) {}
         extern "C" fn on_vdisplay_error(_ctx: *mut c_void, _token: u64, _m: *const c_char) {}
+        extern "C" fn on_privacy_screen_state(_ctx: *mut c_void, _token: u64, _on: bool, _e: *const c_char, _a: bool) {}
         extern "C" fn on_vdisplay_pref(_ctx: *mut c_void, _token: u64, _p: *const c_char) {}
         extern "C" fn on_audio_state(_ctx: *mut c_void, _token: u64, _a: *const c_char) {}
         extern "C" fn on_route_changed(_ctx: *mut c_void, _token: u64, _r: bool) {}
@@ -968,6 +1042,7 @@ mod tests {
             on_cursor_pos,
             on_vdriver_status,
             on_vdisplay_error,
+            on_privacy_screen_state,
             on_vdisplay_pref,
             on_audio_state,
             on_route_changed,

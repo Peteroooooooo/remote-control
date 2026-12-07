@@ -5,6 +5,8 @@ struct DeviceItem: Identifiable, Equatable, Decodable {
     var id: String
     var shortId: String
     var name: String
+    /// "desktop", "laptop", "phone", "tablet", or "" (unknown/desktop default)
+    var form: String
     /// "online", "checking", "offline", "refused", "unreachable"
     var status: String
     var rttMs: Int
@@ -19,6 +21,15 @@ struct DeviceItem: Identifiable, Equatable, Decodable {
 
     var isOnline: Bool { status == "online" }
 
+    var symbolName: String {
+        switch form {
+        case "laptop": return "laptopcomputer"
+        case "phone": return "iphone"
+        case "tablet": return "ipad"
+        default: return "desktopcomputer"
+        }
+    }
+
     var pathLabel: String {
         switch path {
         case "direct": return onLan ? "局域网直连" : "直连"
@@ -31,7 +42,7 @@ struct DeviceItem: Identifiable, Equatable, Decodable {
     var displayName: String { name.isEmpty ? shortId : name }
 
     enum CodingKeys: String, CodingKey {
-        case id, shortId = "short_id", name, status, rttMs = "rtt_ms", path, onLan = "on_lan"
+        case id, shortId = "short_id", name, form, status, rttMs = "rtt_ms", path, onLan = "on_lan"
         case remembered, hasSelfHostedRelay = "has_self_hosted_relay", ask, error
     }
 
@@ -40,6 +51,7 @@ struct DeviceItem: Identifiable, Equatable, Decodable {
         id = try c.decode(String.self, forKey: .id)
         shortId = try c.decodeIfPresent(String.self, forKey: .shortId) ?? ""
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        form = try c.decodeIfPresent(String.self, forKey: .form) ?? ""
         status = try c.decodeIfPresent(String.self, forKey: .status) ?? "offline"
         rttMs = try c.decodeIfPresent(Int.self, forKey: .rttMs) ?? 0
         path = try c.decodeIfPresent(String.self, forKey: .path) ?? "none"

@@ -206,17 +206,9 @@ final class VideoPipeline {
     }
 
     /// New session: forget the old stream's format and wait for a keyframe.
-    func reset() {
-        resetSession(token: nil)
-    }
-
-    func reset(sessionToken: UInt64) {
-        resetSession(token: sessionToken)
-    }
-
-    private func resetSession(token: UInt64?) {
+    func reset(sessionToken: UInt64, replaceRenderer: Bool = false) {
         inFlightLock.lock()
-        if let token { activeSessionToken = token }
+        activeSessionToken = sessionToken
         sessionResetEpoch &+= 1
         let sessionEpoch = sessionResetEpoch
         sessionResetPending = true
@@ -231,7 +223,14 @@ final class VideoPipeline {
             self.mainLastSize = .zero
             self.mainDecodeFailures = 0
             self.decodeErrorShown = false
-            self.flushForRecovery()
+            if replaceRenderer {
+                // isReadyForDisplay may still describe the old image during an asynchronous flush.
+                self.invalidateFirstFrameCheck()
+                self.replaceDisplayLayer()
+                self.mainWaitingForKey = true
+            } else {
+                self.flushForRecovery()
+            }
             self.postDecodeReset(sessionEpoch: sessionEpoch) {
                 self.decodeGeneration = gen
                 self.decodeSessionEpoch = sessionEpoch

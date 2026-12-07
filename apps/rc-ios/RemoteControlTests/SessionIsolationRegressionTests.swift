@@ -3,21 +3,59 @@ import Foundation
 import XCTest
 
 final class SessionIsolationRegressionTests: XCTestCase {
+    private func monitor(_ id: String, index: Int) throws -> MonitorInfo {
+        let data = try JSONSerialization.data(withJSONObject: ["id": id, "index": index])
+        return try JSONDecoder().decode(MonitorInfo.self, from: data)
+    }
+
     func testMonitorConfirmationFollowsIdentityNotReusedIndex() throws {
-        func monitor(_ id: String, index: Int) throws -> MonitorInfo {
-            let data = try JSONSerialization.data(withJSONObject: ["id": id, "index": index])
-            return try JSONDecoder().decode(MonitorInfo.self, from: data)
-        }
         var gate = MonitorSwitchGate()
         let requested = try monitor("screen-B", index: 1)
-        gate.request(requested)
-        XCTAssertFalse(gate.confirm(nil))
-        XCTAssertFalse(gate.confirm(try monitor("screen-A", index: 1)))
+        gate.requestFreshConnection(requested)
+        XCTAssertFalse(gate.awaitsFreshPicture)
+        XCTAssertFalse(gate.confirmFreshDisplay(nil))
+        XCTAssertFalse(gate.confirmFreshDisplay(try monitor("", index: 1)))
+        XCTAssertFalse(gate.confirmFreshDisplay(try monitor("screen-A", index: 1)))
         XCTAssertTrue(gate.isPending)
         let renumbered = try monitor("screen-B", index: 2)
-        XCTAssertEqual(renumbered.id, requested.id)
-        XCTAssertTrue(gate.confirm(renumbered))
+        XCTAssertTrue(gate.confirmFreshDisplay(renumbered))
+        XCTAssertTrue(gate.awaitsFreshPicture)
+        XCTAssertTrue(gate.isPending)
+        gate.reset()
         XCTAssertFalse(gate.isPending)
+        XCTAssertFalse(gate.awaitsFreshPicture)
+    }
+
+    func testCrossDisplayFocusRequiresFreshConnection() throws {
+        var gate = MonitorSwitchGate()
+        let target = try monitor("screen-B", index: 1)
+        gate.requestFocus(target)
+        XCTAssertEqual(gate.focusReport(try monitor("screen-A", index: 1), captureChanged: false), .wait)
+        XCTAssertEqual(gate.focusReport(target, captureChanged: true), .reconnect)
+        XCTAssertFalse(gate.confirmFreshDisplay(target))
+        XCTAssertFalse(gate.awaitsFreshPicture)
+        gate.requestFreshConnection(target)
+        XCTAssertEqual(gate.focusReport(target, captureChanged: false), .wait)
+        XCTAssertTrue(gate.confirmFreshDisplay(target))
+        XCTAssertTrue(gate.awaitsFreshPicture)
+    }
+
+    func testLiveFocusKeepsOnlyAnUnchangedCapture() throws {
+        var gate = MonitorSwitchGate()
+        let a = try monitor("A", index: 0)
+        let b = try monitor("B", index: 0) // An index alone does not identify a display.
+        gate.requestFocus(a, liveDisplay: a)
+        XCTAssertTrue(gate.isPending)
+        XCTAssertEqual(gate.focusReport(a, captureChanged: false), .keepStream)
+        gate.reset()
+        XCTAssertFalse(gate.keepsLivePreview)
+        gate.requestFocus(a, liveDisplay: a)
+        XCTAssertEqual(gate.focusReport(a, captureChanged: true), .reconnect)
+        gate.requestFocus(a, liveDisplay: a)
+        XCTAssertEqual(gate.focusReport(b, captureChanged: false), .wait)
+        XCTAssertEqual(gate.focusReport(a, captureChanged: false), .reconnect)
+        gate.requestFocus(b, liveDisplay: a)
+        XCTAssertEqual(gate.focusReport(b, captureChanged: false), .reconnect)
     }
 
     func testMuteCommandIsZeroAndLateSnapshotDoesNotUnmute() {

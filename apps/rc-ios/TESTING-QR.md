@@ -1,6 +1,6 @@
 # QR scanner acceptance
 
-Use iOS 0.5.3 and a Windows v0.5.7 host. Generate a fresh pairing QR in the
+Use the iOS build under test and a Windows v0.5.7 host. Generate a fresh pairing QR in the
 Remote Control console. Keep the host display readable and do not use a production
 connection code in a recording or bug report.
 

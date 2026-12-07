@@ -41,7 +41,7 @@ struct ConnectingOverlay: View {
                     .multilineTextAlignment(.center)
 
                 if let device = model.activeDevice {
-                    Label(device.displayName, systemImage: "desktopcomputer")
+                    Label(device.displayName, systemImage: device.symbolName)
                         .font(.subheadline)
                         .lineLimit(1)
                 }
@@ -70,6 +70,17 @@ struct ConnectingOverlay: View {
             stateSymbol("exclamationmark.triangle.fill", color: .orange)
         case .waitingConsent:
             stateSymbol("hand.raised.fill", color: .yellow)
+        case .connected where model.hintCode != 0:
+            switch model.hintCode {
+            case AppModel.rdpHintCode:
+                stateSymbol("display.trianglebadge.exclamationmark", color: .orange)
+            case AppModel.lockedHintCode:
+                stateSymbol("lock.fill", color: .orange)
+            case AppModel.uacHintCode:
+                stateSymbol("shield.lefthalf.filled", color: .orange)
+            default:
+                stateSymbol("exclamationmark.triangle.fill", color: .orange)
+            }
         default:
             ProgressView()
                 .controlSize(.large)
@@ -119,10 +130,15 @@ struct ConnectingOverlay: View {
                 .buttonStyle(.bordered)
                 .tint(.primary)
         case .paused, .connected:
-            // The session is still up: leave it running and go back to the preview.
-            Button("返回桌面预览", action: returnToHub)
-                .buttonStyle(.bordered)
-                .tint(.primary)
+            if model.canCancelDisplaySwitch {
+                Button("Cancel display switch", action: disconnect)
+                    .buttonStyle(.bordered)
+                    .tint(.primary)
+            } else {
+                Button("返回桌面预览", action: returnToHub)
+                    .buttonStyle(.bordered)
+                    .tint(.primary)
+            }
         case .idle:
             EmptyView()
         }
@@ -137,7 +153,14 @@ struct ConnectingOverlay: View {
     private var title: String {
         switch model.phase {
         case .waitingConsent: return "等待电脑允许…"
-        case .connected: return "正在接收画面…"
+        case .connected:
+            switch model.hintCode {
+            case AppModel.rdpHintCode: return "远程桌面 (RDP) 占用中"
+            case AppModel.lockedHintCode: return "电脑已锁屏"
+            case AppModel.uacHintCode: return "等待电脑端权限确认"
+            case 0: return "正在接收画面…"
+            default: return "画面暂时不可用"
+            }
         case .paused: return "画面已暂停"
         case .disconnected: return "连接已断开"
         case .error: return "连接失败"
