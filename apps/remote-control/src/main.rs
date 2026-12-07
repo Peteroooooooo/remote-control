@@ -56,6 +56,7 @@ mod quality;
 mod service;
 mod snapshot;
 mod stats;
+mod still;
 mod store;
 mod term;
 mod term_proc;

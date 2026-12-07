@@ -182,6 +182,11 @@ fn refine_tiny_run(fps: u32) -> u32 {
     (fps / 3).clamp(10, 15)
 }
 
+/// A still picture is sent this often, however long it stays still: the
+/// capture (WGC) hands out a frame every composition, and an encoder that pads
+/// to a rate would spend the whole bitrate on identical pictures.
+const STILL_REFRESH: Duration = Duration::from_secs(1);
+
 /// How long to wait in `cap.grab` given whether a frame is already pending and
 /// when the still-frame refiner should next run.
 fn capture_wait(has_pending: bool, refine_armed: bool, since_new: Duration, next_slot: Duration) -> Duration {
@@ -1343,6 +1348,33 @@ fn stream(
     // This round of refining so far: frames, bytes, since when (for the log).
     let mut refined = (0u32, 0usize, Instant::now());
     let mut due: Option<Instant> = None;
+    // Whether the captured picture moved since the last frame, and when one was
+    // last queued (see STILL_REFRESH).
+    // DXGI duplication says "nothing new" as a grab timeout, so the check is only
+    // for captures that hand out a frame every composition (WGC, GDI).
+    let mut still = if cap.is_dxgi() {
+        None
+    } else {
+        match crate::still::Still::new(gpu, cap.fp16) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                log!("no still-screen check: {e:#}");
+                None
+            }
+        }
+    };
+    // The agent's ring, so the picture can be compared where it really is: the
+    // agent never writes `cap.image` (see `grab_agent_with`).
+    let rings = cap.agent_ring();
+    // The still period in progress: since when it held frames, how many it held,
+    // and how many it saw. A period that lasts a second is logged at both ends
+    // and nowhere in between; a shorter one (a blinking caret) is not logged at
+    // all, or it would fill the log.
+    let mut held_since: Option<Instant> = None;
+    let mut held_logged = false;
+    let mut held = 0u32;
+    let mut seen = 0u32;
+    let mut queued_at = Instant::now();
     let mut last_new_frame = Instant::now();
     let mut last_change = Instant::now();
     let mut tried = quirks.rekeys || quirks.dies;
@@ -1441,12 +1473,21 @@ fn stream(
             if throttle > 0 { wait.min(Duration::from_millis(50)) } else { wait }
         };
         let wait_ms = wait.as_micros().div_ceil(1000) as u32;
+        // Whether the agent's picture moved, hashed inside the grab: the slot is
+        // only ours (its keyed mutex is held) while that call runs.
+        let mut grabbed_moved: Option<bool> = None;
         let grab_res = match &conv {
             // The agent's slot is converted when it is encoded (below), not on
             // every captured frame: a 144 Hz screen streamed at 60 fps brings
             // more than twice as many.
             Convert::Nv12Agent(_, _) | Convert::AyuvAgent(_, _) => cap
-                .grab_agent_with(wait_ms, |_| {})
+                .grab_agent_with(wait_ms, |slot| {
+                    if let (Some(s), Some(ring)) = (still.as_mut(), rings.as_ref()) {
+                        if let Some(tex) = ring.get(slot) {
+                            grabbed_moved = Some(s.changed(gpu, tex).unwrap_or(true));
+                        }
+                    }
+                })
                 .expect("agent conversions are only constructed for Agent capture"),
             _ => cap.grab(gpu, wait_ms),
         };
@@ -1468,11 +1509,53 @@ fn stream(
         };
         match grab {
             Grab::New { present_qpc } => {
-                pending = Some(present_qpc);
                 have_image = true;
                 pic_dirty = true;
                 last_new_frame = Instant::now();
                 refining = false;
+                seen += 1;
+                let moved = match grabbed_moved.take() {
+                    Some(moved) => moved,
+                    // No slot was hashed on an agent capture: never fall back to
+                    // `cap.image`, which the agent never writes — that would look
+                    // like a still screen forever.
+                    None if rings.is_some() => true,
+                    None => match (&mut still, cap.image(gpu)) {
+                        (Some(s), Ok(img)) => s.changed(gpu, img).unwrap_or(true),
+                        _ => true,
+                    },
+                };
+                if moved {
+                    if let Some(since) = held_since.take() {
+                        if since.elapsed() >= STILL_REFRESH {
+                            log!(
+                                "picture moving again after {} s: {} of {seen} captured frames were held back",
+                                since.elapsed().as_secs(),
+                                held
+                            );
+                        }
+                        held = 0;
+                        seen = 0;
+                        held_logged = false;
+                    }
+                    pending = Some(present_qpc);
+                } else if queued_at.elapsed() >= STILL_REFRESH {
+                    // A still picture is sent this often, however long it stays still.
+                    pending = Some(present_qpc);
+                } else {
+                    held += 1;
+                    match held_since {
+                        None => {
+                            held_since = Some(Instant::now());
+                            seen = held;
+                        }
+                        Some(since) if !held_logged && since.elapsed() >= STILL_REFRESH => {
+                            held_logged = true;
+                            log!("still picture: nothing changed, holding frames until it does");
+                        }
+                        Some(_) => {}
+                    }
+                }
             }
             Grab::Timeout => {
                 if frames == 0 && !have_image {
@@ -1554,6 +1637,7 @@ fn stream(
                 refining = true;
             }
             let Some(shown_at) = pending else { continue };
+            queued_at = Instant::now();
             if due.is_some_and(|d| Instant::now() < d) {
                 continue;
             }
