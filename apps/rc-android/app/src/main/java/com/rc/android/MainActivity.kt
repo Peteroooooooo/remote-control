@@ -1,8 +1,10 @@
 package com.rc.android
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.hardware.input.InputManager
 import android.os.Build
 import android.content.res.Configuration
 import android.os.Bundle
@@ -343,6 +345,7 @@ class MainActivity : ComponentActivity() {
                                     onTogglePrivacyScreen = { vm.togglePrivacyScreen() },
                                     onToggleAutoPrivacy = { vm.toggleAutoPrivacy() },
                                     mouseLocked = pointerCaptureActive,
+                                    incomingAskVisible = state.devices.any { it.ask == "in" },
                                     onToggleMouseLock = { togglePointerCapture() },
                                     onMouseMove = { x, y -> vm.sendMouseMove(x, y) },
                                     onMouseButton = { b, d -> vm.sendMouseButton(b, d) },
@@ -665,12 +668,39 @@ class MainActivity : ComponentActivity() {
         ThemeMode.System -> isNightMode()
     }
 
+    private var inputDeviceListenerRegistered = false
+    private val inputDeviceListener = object : InputManager.InputDeviceListener {
+        override fun onInputDeviceAdded(deviceId: Int) {
+            runOnUiThread { syncPointerCapture(vm.ui.value.layer, vm.ui.value.cursorVisible) }
+        }
+        override fun onInputDeviceRemoved(deviceId: Int) {
+            runOnUiThread { syncPointerCapture(vm.ui.value.layer, vm.ui.value.cursorVisible) }
+        }
+        override fun onInputDeviceChanged(deviceId: Int) {
+            runOnUiThread { syncPointerCapture(vm.ui.value.layer, vm.ui.value.cursorVisible) }
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         // Also scans the LAN; computers waiting out a redial backoff are tried now.
         vm.onForeground(this)
         vm.updater(this).onResume()
         applySystemBars(vm.ui.value.layer, isEffectiveDark())
+        if (!inputDeviceListenerRegistered) {
+            (getSystemService(Context.INPUT_SERVICE) as? InputManager)
+                ?.registerInputDeviceListener(inputDeviceListener, null)
+            inputDeviceListenerRegistered = true
+        }
+    }
+
+    override fun onPause() {
+        if (inputDeviceListenerRegistered) {
+            (getSystemService(Context.INPUT_SERVICE) as? InputManager)
+                ?.unregisterInputDeviceListener(inputDeviceListener)
+            inputDeviceListenerRegistered = false
+        }
+        super.onPause()
     }
 
     override fun onStop() {

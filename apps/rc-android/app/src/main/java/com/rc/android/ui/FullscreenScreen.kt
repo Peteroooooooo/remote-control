@@ -198,6 +198,7 @@ fun FullscreenScreen(
     onTogglePrivacyScreen: () -> Unit = {},
     onToggleAutoPrivacy: () -> Unit = {},
     mouseLocked: Boolean = false,
+    incomingAskVisible: Boolean = false,
     onToggleMouseLock: () -> Unit = {},
     onMouseMove: (Float, Float) -> Unit,
     onMouseButton: (Int, Boolean) -> Unit,
@@ -1593,7 +1594,7 @@ fun FullscreenScreen(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .statusBarsPadding()
-                    .padding(top = 10.dp)
+                    .padding(top = if (incomingAskVisible) 74.dp else 10.dp)
                     .clip(RoundedCornerShape(999.dp))
                     .background(Color(0xB314161D))
                     .liquidPress(pressedScale = 0.95f) { onToggleMouseLock() }
