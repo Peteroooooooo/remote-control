@@ -488,7 +488,16 @@ impl Peer {
                     r.push(u.clone());
                 }
             }
-            if r.is_empty() {
+            if !has_own_or_peer_self {
+                // Peer has no self-hosted relay: keep its reported public home first
+                // and include remaining public relays so a session dial does not fail
+                // if the peer recently switched public home relays.
+                for u in net_util::public_relays() {
+                    if !r.iter().any(|x| net_util::same_relay(x, &u)) {
+                        r.push(u);
+                    }
+                }
+            } else if r.is_empty() {
                 r = net_util::public_relays();
             }
             (addrs, r)

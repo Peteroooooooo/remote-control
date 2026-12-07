@@ -214,6 +214,10 @@ struct State {
     ///
     /// They failed to open because we did not have enough CIDs issued by the remote.
     pending_open_paths: VecDeque<transports::FourTuple>,
+    /// remote-control patch: explicit transport addresses supplied by the most recent
+    /// `ResolveRemote` call so QUIC Initial packets for a new connection also fan out
+    /// to freshly supplied addresses even while an older connection holds `selected_path`.
+    last_resolve_addrs: SmallVec<[transports::Addr; 8]>,
 
     // Internal state - address lookup
     //
@@ -252,6 +256,7 @@ impl RemoteStateActor {
                 direct_retries_left: 0,
                 scheduled_open_path: None,
                 pending_open_paths: VecDeque::new(),
+                last_resolve_addrs: SmallVec::new(),
                 address_lookup_stream: None,
                 path_selector,
             },
@@ -724,6 +729,9 @@ impl RemoteStateActor {
         self.state
             .pending_open_paths
             .retain(|p| !p.is_ip() || self.state.paths.is_open(&p.remote()));
+        self.state
+            .last_resolve_addrs
+            .retain(|a| !matches!(a, transports::Addr::Ip(_)) || self.state.paths.is_open(a));
         let _ = tx.send(());
     }
 
@@ -1100,7 +1108,28 @@ impl State {
             // TODO(Frando): We might want to include a local IP here in the future, if we confidently
             // know that it is the correct one.
             // See https://github.com/n0-computer/iroh/issues/4280.
-            smallvec![transports::FourTuple::from_remote(addr.remote())]
+            let mut targets: SmallVec<[transports::FourTuple; 8]> =
+                smallvec![transports::FourTuple::from_remote(addr.remote())];
+            // remote-control patch: also fan out Initial packets to any explicit
+            // addresses passed to the latest `ResolveRemote` so a stale/half-open
+            // `selected_path` on an existing lobby connection cannot blackhole a
+            // newly dialed connection.
+            for extra in &self.last_resolve_addrs {
+                if let transports::Addr::Ip(sockaddr) = extra
+                    && self
+                        .local_direct_addrs
+                        .peek()
+                        .iter()
+                        .any(|a| a.addr == *sockaddr)
+                {
+                    continue;
+                }
+                let tuple = transports::FourTuple::from_remote(extra.clone());
+                if !targets.contains(&tuple) {
+                    targets.push(tuple);
+                }
+            }
+            targets
         } else {
             trace!(
                 paths = ?self.paths.addrs().collect::<Vec<_>>(),
@@ -1164,8 +1193,14 @@ impl State {
         addrs: BTreeSet<TransportAddr>,
         tx: oneshot::Sender<Result<(), AddressLookupFailed>>,
     ) {
-        let addrs = to_transports_addr(self.endpoint_id, addrs);
-        self.paths.insert_multiple(addrs, Source::App);
+        let addrs: Vec<transports::Addr> = to_transports_addr(self.endpoint_id, addrs).collect();
+        self.last_resolve_addrs.clear();
+        for addr in addrs.iter().take(8) {
+            if !self.last_resolve_addrs.contains(addr) {
+                self.last_resolve_addrs.push(addr.clone());
+            }
+        }
+        self.paths.insert_multiple(addrs.into_iter(), Source::App);
         self.paths.resolve_remote(tx);
         // Start Address Lookup if we have no selected path.
         self.trigger_address_lookup();
@@ -1412,14 +1447,61 @@ impl State {
         }
     }
 
-    /// Returns the current set of local direct addresses.
+    /// Returns the prioritized, bounded set of local direct addresses for QNT.
     fn local_candidates(&mut self) -> BTreeSet<SocketAddr> {
-        self.local_direct_addrs
-            .get()
-            .iter()
-            .map(|d| d.addr)
+        let addrs = self.local_direct_addrs.get();
+        prioritized_qnt_candidates(&addrs, crate::socket::MAX_QNT_ADDRESSES as usize)
+            .into_iter()
             .collect()
     }
+}
+
+/// remote-control patch: prioritizes local direct addresses for QNT advertisement and
+/// caps them to `limit` (`MAX_QNT_ADDRESSES`), dropping unroutable link-local addresses
+/// (`169.254.0.0/16` and scope-less `fe80::/10`) so virtual adapters cannot crowd out
+/// reflexive QAD, LAN, overlay, or global IPv6 candidates.
+fn prioritized_qnt_candidates(addrs: &BTreeSet<DirectAddr>, limit: usize) -> Vec<SocketAddr> {
+    use std::net::IpAddr;
+    use crate::endpoint::DirectAddrType;
+
+    let mut ranked: Vec<(u8, SocketAddr)> = Vec::with_capacity(addrs.len());
+    for da in addrs {
+        let ip = da.addr.ip();
+        let unroutable = match ip {
+            IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
+            IpAddr::V6(v6) => v6.is_unicast_link_local() || v6.is_unspecified(),
+        };
+        if unroutable {
+            continue;
+        }
+        let tier = match da.typ {
+            DirectAddrType::Qad
+            | DirectAddrType::Portmapped
+            | DirectAddrType::Qad4LocalPort
+            | DirectAddrType::Config => 0,
+            DirectAddrType::Local => match ip {
+                IpAddr::V6(v6) if (v6.segments()[0] & 0xe000) == 0x2000 => 1,
+                IpAddr::V6(v6) if (v6.segments()[0] & 0xfe00) == 0xfc00 => 1,
+                IpAddr::V4(v4) if matches!(v4.octets(), [100, 64..=127, _, _]) => 1,
+                IpAddr::V4(v4) if !v4.is_private() && !v4.is_loopback() => 1,
+                IpAddr::V4(v4) if v4.is_private() => 2,
+                _ => 3,
+            },
+            DirectAddrType::Unknown => 3,
+        };
+        ranked.push((tier, da.addr));
+    }
+    ranked.sort_unstable();
+    let mut out = Vec::with_capacity(ranked.len().min(limit));
+    for (_, addr) in ranked {
+        if out.len() >= limit {
+            break;
+        }
+        if !out.contains(&addr) {
+            out.push(addr);
+        }
+    }
+    out
 }
 
 /// Updates QNT's candidate addresses to be the current set of direct addresses.
@@ -1434,14 +1516,17 @@ fn update_qnt_candidates(conn: &noq::Connection, direct_addrs: &BTreeSet<SocketA
             return;
         }
     };
-    for addr in direct_addrs.difference(&noq_candidates) {
-        if let Err(err) = conn.add_nat_traversal_address(*addr) {
-            warn!("failed adding local addr: {err:#}",);
-        }
-    }
+    // remote-control patch: remove obsolete candidates before adding new ones so
+    // replacing addresses when already at `MAX_QNT_ADDRESSES` never fails with
+    // `TooManyAddresses`.
     for addr in noq_candidates.difference(direct_addrs) {
         if let Err(err) = conn.remove_nat_traversal_address(*addr) {
             warn!("failed removing local addr: {err:#}");
+        }
+    }
+    for addr in direct_addrs.difference(&noq_candidates) {
+        if let Err(err) = conn.add_nat_traversal_address(*addr) {
+            warn!("failed adding local addr: {err:#}",);
         }
     }
     trace!(?direct_addrs, "updated local QNT addresses");
@@ -2209,5 +2294,49 @@ mod tests {
         schedule_next_direct_retry(&mut retries_left, &mut scheduled, false, t0);
         assert_eq!(retries_left, INITIAL_DIRECT_RETRIES);
         assert_eq!(scheduled, None);
+    }
+
+    #[test]
+    fn prioritized_qnt_candidates_preserves_qad_v6_overlay_within_limit() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        use crate::endpoint::DirectAddrType;
+
+        let mut addrs = BTreeSet::new();
+        // Simulate 40 virtual/private IPv4 addresses + link-local addresses that would
+        // normally fill all 32 lexicographical slots before high IPv4 QAD or IPv6.
+        for i in 1..=40u8 {
+            addrs.insert(DirectAddr {
+                addr: SocketAddr::from((Ipv4Addr::new(10, 0, 0, i), 50000)),
+                typ: DirectAddrType::Local,
+            });
+        }
+        let link_local_v4 = SocketAddr::from((Ipv4Addr::new(169, 254, 10, 1), 50000));
+        let link_local_v6 = SocketAddr::from((Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1), 50000));
+        let qad_v4: SocketAddr = "222.100.50.10:41234".parse().unwrap();
+        let global_v6: SocketAddr = "[240e:3b4:1234::1]:50000".parse().unwrap();
+        let overlay_v4: SocketAddr = "100.64.0.9:50000".parse().unwrap();
+        let ula_v6: SocketAddr = "[fd7a:115c:a1e0::1]:50000".parse().unwrap();
+
+        addrs.insert(DirectAddr { addr: link_local_v4, typ: DirectAddrType::Local });
+        addrs.insert(DirectAddr { addr: link_local_v6, typ: DirectAddrType::Local });
+        addrs.insert(DirectAddr { addr: qad_v4, typ: DirectAddrType::Qad });
+        addrs.insert(DirectAddr { addr: global_v6, typ: DirectAddrType::Local });
+        addrs.insert(DirectAddr { addr: overlay_v4, typ: DirectAddrType::Local });
+        addrs.insert(DirectAddr { addr: ula_v6, typ: DirectAddrType::Local });
+
+        let picked = prioritized_qnt_candidates(&addrs, crate::socket::MAX_QNT_ADDRESSES as usize);
+        assert_eq!(picked.len(), crate::socket::MAX_QNT_ADDRESSES as usize);
+        assert_eq!(picked[0], qad_v4, "QAD reflexive addr must come first");
+        assert!(picked.contains(&global_v6), "global IPv6 must not be truncated");
+        assert!(picked.contains(&overlay_v4), "overlay IPv4 must not be truncated");
+        assert!(picked.contains(&ula_v6), "ULA IPv6 must not be truncated");
+        assert!(!picked.contains(&link_local_v4), "link-local IPv4 must be excluded");
+        assert!(!picked.contains(&link_local_v6), "scope-less link-local IPv6 must be excluded");
+
+        // Loopback-only test setups must still keep loopback candidates.
+        let mut loopback_only = BTreeSet::new();
+        let lo = SocketAddr::from((Ipv4Addr::LOCALHOST, 50001));
+        loopback_only.insert(DirectAddr { addr: lo, typ: DirectAddrType::Local });
+        assert_eq!(prioritized_qnt_candidates(&loopback_only, 32), vec![lo]);
     }
 }

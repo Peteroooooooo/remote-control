@@ -154,6 +154,7 @@ pub fn is_handshake_abort(err: &ConnectError) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AddrBucket {
     LanV4,
+    OverlayV4,
     WanV4,
     V6,
 }
@@ -161,24 +162,94 @@ enum AddrBucket {
 fn addr_bucket(addr: SocketAddr) -> AddrBucket {
     match addr.ip() {
         IpAddr::V4(v4) if v4.is_private() || v4.is_link_local() => AddrBucket::LanV4,
+        IpAddr::V4(v4) if matches!(v4.octets(), [100, 64..=127, _, _]) => AddrBucket::OverlayV4,
         IpAddr::V4(_) => AddrBucket::WanV4,
         IpAddr::V6(_) => AddrBucket::V6,
     }
 }
 
 /// Records `addr` as the latest direct address for a peer, keeping at most one
-/// address per bucket (LAN IPv4, WAN IPv4, IPv6; max 3 entries, newest first).
-/// Replacing older entries in the same bucket avoids accumulating stale NAT or
-/// proxy ports across network switches. Returns `true` if `addrs` changed.
+/// address per bucket (LAN IPv4, CGNAT/overlay IPv4, WAN IPv4, IPv6; max 4
+/// entries, newest first). Replacing older entries in the same bucket avoids
+/// accumulating stale NAT or proxy ports across network switches while keeping
+/// Tailscale/EasyTier `100.64.0.0/10` routes intact across WAN switches.
+/// Returns `true` if `addrs` changed.
 pub fn remember_direct_addr(addrs: &mut Vec<SocketAddr>, addr: SocketAddr) -> bool {
     let b = addr_bucket(addr);
-    if addrs.first() == Some(&addr) && addrs.iter().skip(1).all(|a| addr_bucket(*a) != b) && addrs.len() <= 3 {
+    if addrs.first() == Some(&addr) && addrs.iter().skip(1).all(|a| addr_bucket(*a) != b) && addrs.len() <= 4 {
         return false;
     }
     addrs.retain(|a| addr_bucket(*a) != b);
     addrs.insert(0, addr);
-    addrs.truncate(3);
+    addrs.truncate(4);
     true
+}
+
+/// Whether `addrs` contains a direct local/overlay address that can respond
+/// immediately without waiting for relay TLS/auth setup or QAD.
+fn has_fast_local_addr(addrs: &[SocketAddr]) -> bool {
+    addrs.iter().any(|a| match a.ip() {
+        IpAddr::V4(v4) => {
+            v4.is_private() || v4.is_loopback() || matches!(v4.octets(), [100, 64..=127, _, _])
+        }
+        IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+    })
+}
+
+/// Whether `err` represents a QUIC handshake timeout rather than an active peer refusal.
+pub fn is_connect_timeout(err: &ConnectError) -> bool {
+    matches!(
+        err,
+        ConnectError::Connection {
+            source: ConnectionError::TimedOut,
+            ..
+        } | ConnectError::Connecting {
+            source: ConnectingError::ConnectionError {
+                source: ConnectionError::TimedOut,
+                ..
+            },
+            ..
+        }
+    )
+}
+
+/// Merges a verified live direct address and/or fresh LAN discovery address ahead
+/// of `existing` candidate addresses while preserving distinct address buckets
+/// (LAN IPv4, CGNAT/overlay IPv4, WAN IPv4, IPv6).
+///
+/// Replacing only matching buckets avoids appending stale NAT ports while ensuring
+/// a new session endpoint (on a fresh UDP port that may not match a restricted WAN
+/// NAT pinhole) still retains Overlay/IPv6/LAN fallback candidates.
+pub fn merge_live_addrs(
+    live: Option<SocketAddr>,
+    lan: Option<SocketAddr>,
+    existing: &[SocketAddr],
+) -> Vec<SocketAddr> {
+    let mut out = Vec::with_capacity(4);
+    let mut buckets: Vec<AddrBucket> = Vec::with_capacity(4);
+    let mut push_primary = |addr: SocketAddr| {
+        if !out.contains(&addr) {
+            out.push(addr);
+            let b = addr_bucket(addr);
+            if !buckets.contains(&b) {
+                buckets.push(b);
+            }
+        }
+    };
+    if let Some(a) = live {
+        push_primary(a);
+    }
+    if let Some(a) = lan {
+        push_primary(a);
+    }
+    for &a in existing {
+        let b = addr_bucket(a);
+        if !buckets.contains(&b) && !out.contains(&a) {
+            buckets.push(b);
+            out.push(a);
+        }
+    }
+    out
 }
 
 /// Result of [`connect_with_fallback`].
@@ -206,7 +277,10 @@ async fn dial_once(
     alpn: &[u8],
     opts: Option<ConnectOptions>,
 ) -> Result<Connection, ConnectError> {
-    wait_relay_if_needed(ep, !addrs.is_empty(), !relays.is_empty()).await;
+    // Only skip the brief relay warm-up wait when we have a fast local/overlay
+    // candidate. A WAN-only NAT address on a cold session endpoint often needs
+    // the relay + QAD to hole-punch across a fresh ephemeral UDP port.
+    wait_relay_if_needed(ep, has_fast_local_addr(addrs), !relays.is_empty()).await;
     let mut transport: Vec<TransportAddr> = addrs.iter().copied().map(TransportAddr::Ip).collect();
     transport.extend(relays.iter().cloned().map(TransportAddr::Relay));
     let target = EndpointAddr::from_parts(id, transport);
@@ -227,6 +301,12 @@ async fn dial_once(
 /// clears inactive cached IP paths for `id` on `ep` and immediately retries
 /// using `fallback_addrs` + `relays` (typically relay-only, or fresh LAN when
 /// no relays are configured).
+///
+/// If the initial attempt times out with cached IPs, inactive IP paths in the
+/// endpoint's `RemoteStateActor` are also cleared in memory (without setting
+/// `poisoned_addrs`, so an offline/asleep peer never wipes valid saved routes),
+/// and if enough budget remains before `deadline` it falls back once without
+/// the stale IPs.
 #[allow(clippy::too_many_arguments)]
 pub async fn connect_with_fallback(
     ep: &Endpoint,
@@ -245,12 +325,26 @@ pub async fn connect_with_fallback(
         }
         Ok(Err(err)) => err,
         Err(_) => {
+            if !addrs.is_empty() {
+                ep.clear_ip_addrs(id).await;
+            }
             return DialOutcome { result: DialResult::TimedOut, poisoned_addrs: false };
         }
     };
-    let can_fallback = !addrs.is_empty()
-        && is_handshake_abort(&first)
-        && (!relays.is_empty() || (!fallback_addrs.is_empty() && fallback_addrs != addrs));
+    let has_alt_route = !relays.is_empty() || (!fallback_addrs.is_empty() && fallback_addrs != addrs);
+    if !addrs.is_empty() && is_connect_timeout(&first) {
+        ep.clear_ip_addrs(id).await;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if has_alt_route && remaining >= Duration::from_secs(2) {
+            return match tokio::time::timeout_at(deadline, dial_once(ep, id, fallback_addrs, relays, alpn, make_opts())).await {
+                Ok(Ok(conn)) => DialOutcome { result: DialResult::Connected(conn), poisoned_addrs: false },
+                Ok(Err(err)) => DialOutcome { result: DialResult::Failed(err), poisoned_addrs: false },
+                Err(_) => DialOutcome { result: DialResult::TimedOut, poisoned_addrs: false },
+            };
+        }
+        return DialOutcome { result: DialResult::Failed(first), poisoned_addrs: false };
+    }
+    let can_fallback = !addrs.is_empty() && is_handshake_abort(&first) && has_alt_route;
     if !can_fallback {
         return DialOutcome { result: DialResult::Failed(first), poisoned_addrs: false };
     }
@@ -476,11 +570,18 @@ mod tests {
         assert!(remember_direct_addr(&mut addrs, lan1));
         assert_eq!(addrs, vec![lan1, home_v4, v6_1]);
 
-        // New LAN port replaces old LAN port; new IPv6 replaces old IPv6; max 3.
+        // New LAN port replaces old LAN port; new IPv6 replaces old IPv6;
+        // CGNAT/overlay IPv4 (100.64.0.0/10) gets its own bucket without evicting WAN.
         assert!(remember_direct_addr(&mut addrs, lan2));
         assert_eq!(addrs, vec![lan2, home_v4, v6_1]);
         assert!(remember_direct_addr(&mut addrs, v6_2));
         assert_eq!(addrs, vec![v6_2, lan2, home_v4]);
+        let ts: SocketAddr = "100.64.0.7:51000".parse().unwrap();
+        assert!(remember_direct_addr(&mut addrs, ts));
+        assert_eq!(addrs, vec![ts, v6_2, lan2, home_v4]);
+        // Subsequent WAN IPv4 update must not evict the Tailscale/overlay entry.
+        assert!(remember_direct_addr(&mut addrs, proxy1));
+        assert_eq!(addrs, vec![proxy1, ts, v6_2, lan2]);
     }
 
     #[test]
@@ -492,5 +593,31 @@ mod tests {
         )));
         assert!(!is_connection_handshake_abort(&ConnectionError::TimedOut));
         assert!(!is_connection_handshake_abort(&ConnectionError::LocallyClosed));
+    }
+
+    #[test]
+    fn merge_live_addrs_preserves_distinct_buckets_and_prioritizes_live() {
+        let wan_old: SocketAddr = "203.0.113.5:36968".parse().unwrap();
+        let wan_live: SocketAddr = "203.0.113.5:51234".parse().unwrap();
+        let lan_old: SocketAddr = "192.168.1.10:40000".parse().unwrap();
+        let lan_fresh: SocketAddr = "192.168.1.10:51234".parse().unwrap();
+        let overlay: SocketAddr = "100.64.0.7:51234".parse().unwrap();
+        let v6: SocketAddr = "[240e:3b4::1]:51234".parse().unwrap();
+
+        let existing = vec![wan_old, lan_old, overlay, v6];
+
+        // Live WAN replaces only the WAN bucket, keeping LAN, Overlay, and IPv6 intact.
+        let merged = merge_live_addrs(Some(wan_live), None, &existing);
+        assert_eq!(merged, vec![wan_live, lan_old, overlay, v6]);
+
+        // Live WAN + fresh LAN replace both WAN and LAN buckets while keeping Overlay and IPv6.
+        let merged_with_lan = merge_live_addrs(Some(wan_live), Some(lan_fresh), &existing);
+        assert_eq!(merged_with_lan, vec![wan_live, lan_fresh, overlay, v6]);
+
+        // Fast local classification distinguishes LAN/Overlay/ULA from WAN NAT addresses.
+        assert!(has_fast_local_addr(&[lan_fresh]));
+        assert!(has_fast_local_addr(&[overlay]));
+        assert!(has_fast_local_addr(&["[fd7a:115c::1]:51234".parse().unwrap()]));
+        assert!(!has_fast_local_addr(&[wan_live, v6]));
     }
 }

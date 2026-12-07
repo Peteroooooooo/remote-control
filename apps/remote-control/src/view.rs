@@ -799,6 +799,46 @@ async fn dial_link(ep: &Endpoint, link: &mut Link, relay_only: bool, limit: Dura
     outcome.result
 }
 
+/// Queries the local node for fresh candidate addresses and relays and registers
+/// any newly discovered self-hosted relays on `ep`. Shared between initial
+/// recovery retry (`run_inner`) and mid-session reconnect (`Route::refresh_from_node`).
+async fn refresh_link_from_node(ep: &Endpoint, link: &mut Link) {
+    if !link.from_lobby {
+        return;
+    }
+    let req = format!("dial\t{}", link.id);
+    let reply = tokio::time::timeout(
+        Duration::from_millis(500),
+        tokio::task::spawn_blocking(move || {
+            crate::node::call_here_with_wait(&req, Duration::from_millis(250))
+        }),
+    )
+    .await;
+    let Ok(Ok(Ok(raw))) = reply else { return };
+    let Some(plan) = parse_dial_reply(&raw) else { return };
+    let old_addrs = link.addrs.clone();
+    let old_via = link.via.clone();
+    let new_relays = link.merge_dial(plan);
+    if !new_relays.is_empty() {
+        rc_relay::tls::learn_all(&new_relays);
+        for url in &new_relays {
+            let mut cfg = RelayConfig::from(url.clone());
+            if let Some(ref token) = link.relays.token {
+                cfg = cfg.with_auth_token(token.clone());
+            }
+            ep.insert_relay(url.clone(), Arc::new(cfg)).await;
+        }
+    }
+    if link.addrs != old_addrs || link.via != old_via || !new_relays.is_empty() {
+        log!(
+            "refreshed dial candidates from local node: {} direct, {} relay ({} new self-hosted)",
+            link.addrs.len(),
+            link.via.len(),
+            new_relays.len()
+        );
+    }
+}
+
 fn run_inner(a: &ViewArgs) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let t_start = Instant::now();
@@ -817,6 +857,13 @@ fn run_inner(a: &ViewArgs) -> Result<()> {
     let mut relay_only = a.relay_only || (!link.own().is_empty() && crate::quality::saved(&a.id.to_string()).relay_only);
     let (mut ep, _) = rt.block_on(link.open(relay_only))?;
     let first_limit = if relay_only && !a.relay_only && !testing_relay() { RELAY_TRY } else { Duration::from_secs(15) };
+    let init_parts = link.dial_parts(relay_only);
+    log!(
+        "initial dial ({}): {} direct addr(s), {} relay(s)",
+        if relay_only { "relay-only" } else { "auto" },
+        init_parts.0.len(),
+        init_parts.1.len()
+    );
     let mut first = rt.block_on(dial_link(&ep, &mut link, relay_only, first_limit));
     if relay_only && !a.relay_only && !testing_relay() && !matches!(first, net::DialResult::Connected(_)) {
         log!("no connection through the relay in {} s: 自动 instead", RELAY_TRY.as_secs());
@@ -826,6 +873,27 @@ fn run_inner(a: &ViewArgs) -> Result<()> {
         relay_only = false;
         (ep, _) = rt.block_on(link.open(false))?;
         first = rt.block_on(dial_link(&ep, &mut link, false, Duration::from_secs(15)));
+    } else if !relay_only && link.from_lobby && !matches!(first, net::DialResult::Connected(_)) {
+        // Cold-start recovery: if the first attempt raced relay/QAD startup or
+        // hit a stale direct address, refresh candidates from the local node,
+        // clear inactive IP paths in memory, and perform one fast retry.
+        let tried_addrs = link.addrs.clone();
+        log!("initial dial did not connect; refreshing candidates from local node and retrying once");
+        first = rt.block_on(async {
+            ep.clear_ip_addrs(link.id).await;
+            refresh_link_from_node(&ep, &mut link).await;
+            let (_, relays) = link.dial_parts(false);
+            if !relays.is_empty() {
+                let _ = tokio::time::timeout(Duration::from_millis(1200), ep.online()).await;
+            }
+            // If the node returned the exact same non-LAN addresses that just failed
+            // and relays exist, drop those stale WAN addresses on the recovery retry
+            // so the handshake succeeds via relay and upgrades via QNT.
+            if link.addrs == tried_addrs && !relays.is_empty() {
+                link.addrs.retain(|a| net::is_lan(a.ip()));
+            }
+            dial_link(&ep, &mut link, false, Duration::from_secs(10)).await
+        });
     }
     let target = link.dial_target(relay_only);
     let no_answer = tr(
@@ -884,41 +952,8 @@ impl Route {
     /// reconnecting. No-op for manual CLI invocations (`!from_lobby`) and
     /// bounded so a stalled/absent pipe never blocks reconnect.
     async fn refresh_from_node(&mut self) {
-        if !self.link.from_lobby {
-            return;
-        }
-        let req = format!("dial\t{}", self.link.id);
-        let reply = tokio::time::timeout(
-            Duration::from_millis(500),
-            tokio::task::spawn_blocking(move || {
-                crate::node::call_here_with_wait(&req, Duration::from_millis(250))
-            }),
-        )
-        .await;
-        let Ok(Ok(Ok(raw))) = reply else { return };
-        let Some(plan) = parse_dial_reply(&raw) else { return };
-        let old_addrs = self.link.addrs.clone();
-        let old_via = self.link.via.clone();
-        let new_relays = self.link.merge_dial(plan);
-        if !new_relays.is_empty() {
-            rc_relay::tls::learn_all(&new_relays);
-            for url in &new_relays {
-                let mut cfg = RelayConfig::from(url.clone());
-                if let Some(ref token) = self.link.relays.token {
-                    cfg = cfg.with_auth_token(token.clone());
-                }
-                self.ep.insert_relay(url.clone(), Arc::new(cfg)).await;
-            }
-        }
+        refresh_link_from_node(&self.ep, &mut self.link).await;
         self.target = self.link.dial_target(self.relay_only);
-        if self.link.addrs != old_addrs || self.link.via != old_via || !new_relays.is_empty() {
-            log!(
-                "refreshed dial candidates from local node: {} direct, {} relay ({} new self-hosted)",
-                self.target.ip_addrs().count(),
-                self.target.relay_urls().count(),
-                new_relays.len()
-            );
-        }
     }
 }
 

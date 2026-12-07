@@ -3080,10 +3080,18 @@ fn sub_line(d: &Dev, session: Option<SessionInfo>) -> (String, Color32, bool) {
             } else {
                 format!(" · v{}", d.version)
             };
-            let label = if is_en() {
-                format!("Online · {:.0} ms{way}{ver}", rtt_ms.max(1.0))
+            // This is the lobby's device connection, not the viewer's media link.
+            // A missing selected path or zero sample means no RTT is available yet.
+            let online = tr("在线", "Online");
+            let link = tr("设备连接", "Device link");
+            let label = if matches!(path, PathKind::None) {
+                format!("{online} · {}{ver}", tr("设备连接路径待确认", "Device link: path pending"))
+            } else if !rtt_ms.is_finite() || rtt_ms <= 0.0 {
+                format!("{online} · {}{way}{ver}", tr("设备连接延迟待测", "Device link: latency pending"))
+            } else if rtt_ms < 1.0 {
+                format!("{online} · {link} <1 ms{way}{ver}")
             } else {
-                format!("在线 · {:.0} ms{way}{ver}", rtt_ms.max(1.0))
+                format!("{online} · {link} {rtt_ms:.0} ms{way}{ver}")
             };
             (label, pal().text3, false)
         }
@@ -8397,11 +8405,9 @@ mod tests {
         assert_eq!(unknown, phone);
     }
 
-    #[test]
-    fn sub_line_matches_between_phone_and_desktop() {
-        let id = iroh::SecretKey::from_bytes(&[7u8; 32]).public();
-        let make = |phone: bool, status: Status| Dev {
-            id,
+    fn test_device(phone: bool, status: Status) -> Dev {
+        Dev {
+            id: iroh::SecretKey::from_bytes(&[7u8; 32]).public(),
             listed: true,
             auto: true,
             met: "-".into(),
@@ -8412,15 +8418,33 @@ mod tests {
             phone,
             form: 0,
             version: String::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn sub_line_reports_device_link_rtt_only_for_a_selected_measured_path() {
+        let label = |path, rtt_ms| sub_line(&test_device(false, Status::Online { path, rtt_ms }), None).0;
+        for (path, ms) in [(PathKind::None, 0.0), (PathKind::None, 255.0), (PathKind::Relay, 0.0), (PathKind::Direct, f64::NAN)] {
+            let text = label(path, ms);
+            assert!(!text.contains(" ms"), "{text}");
+            assert!(text.contains("在线") || text.contains("Online"), "{text}");
+        }
+        let measured = label(PathKind::Direct, 0.4);
+        assert!(measured.contains("<1 ms"), "{measured}");
+        assert!(measured.contains("设备连接") || measured.contains("Device link"), "{measured}");
+        assert!(label(PathKind::Relay, 124.6).contains("125 ms"));
+    }
+
+    #[test]
+    fn sub_line_matches_between_phone_and_desktop() {
         for status in [
             Status::Online { rtt_ms: 12.0, path: PathKind::Direct },
             Status::Offline,
             Status::Checking,
             Status::Unreachable,
         ] {
-            let desktop = sub_line(&make(false, status), None);
-            let phone = sub_line(&make(true, status), None);
+            let desktop = sub_line(&test_device(false, status), None);
+            let phone = sub_line(&test_device(true, status), None);
             assert_eq!(phone, desktop);
             assert!(!phone.0.contains("移动端") && !phone.0.contains("Mobile"));
         }

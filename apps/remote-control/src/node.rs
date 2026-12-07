@@ -98,6 +98,37 @@ pub enum Status {
     Refused(u8),
 }
 
+/// Smooth samples only while the same path stays selected on this meet
+/// connection. Zero in the snapshot means "no RTT measurement".
+#[derive(Default)]
+struct MeetRtt {
+    route: Option<(iroh::endpoint::PathId, PathKind)>,
+    filter: net::FastRtt,
+}
+
+impl MeetRtt {
+    fn reset(&mut self) {
+        self.route = None;
+        self.filter.reset();
+    }
+
+    fn sample(&mut self, sample: Option<(iroh::endpoint::PathId, PathKind, f64)>) -> (PathKind, f64) {
+        let Some((id, kind, ms)) = sample else {
+            self.reset();
+            return (PathKind::None, 0.0);
+        };
+        if !ms.is_finite() || ms <= 0.0 {
+            self.reset();
+            return (kind, 0.0);
+        }
+        if self.route != Some((id, kind)) {
+            self.filter.reset();
+            self.route = Some((id, kind));
+        }
+        (kind, self.filter.push(ms))
+    }
+}
+
 struct Peer {
     /// What it calls itself.
     name: String,
@@ -116,7 +147,7 @@ struct Peer {
     /// e.g. after this computer's endpoint changed ports (`renew`).
     reached_at: Option<SocketAddr>,
     status: Status,
-    rtt_filter: net::FastRtt,
+    rtt_filter: MeetRtt,
     /// When the current meet connection came up.
     since: Option<Instant>,
     conn: Option<Connection>,
@@ -146,6 +177,9 @@ struct Peer {
     /// Last time we redialed a public-only lobby connection to move onto the
     /// peer's self-hosted relay.
     last_relay_upgrade: Option<Instant>,
+    /// Last time LAN discovery kicked `peer_loop` to upgrade a relay-only
+    /// (e.g. incoming server-side) lobby connection onto LAN direct.
+    last_lan_upgrade: Option<Instant>,
 }
 
 /// A meet connection that only holds a path through a device's self-hosted
@@ -171,7 +205,7 @@ impl Peer {
             home: Vec::new(),
             reached_at: None,
             status: Status::Checking,
-            rtt_filter: net::FastRtt::default(),
+            rtt_filter: MeetRtt::default(),
             since: None,
             conn: None,
             wake: Arc::new(Notify::new()),
@@ -187,6 +221,7 @@ impl Peer {
             version: String::new(),
             called: None,
             last_relay_upgrade: None,
+            last_lan_upgrade: None,
         }
     }
 
@@ -366,6 +401,9 @@ const RELAY_UPGRADE_AFTER: Duration = Duration::from_secs(3);
 /// Cooldown before upgrading a public-only lobby connection to the peer's
 /// self-hosted relay.
 const RELAY_UPGRADE_COOLDOWN: Duration = Duration::from_secs(20);
+/// Cooldown before LAN discovery wakes `peer_loop` again to upgrade a
+/// relay-only / server-side lobby connection onto LAN direct.
+const LAN_UPGRADE_COOLDOWN: Duration = Duration::from_secs(20);
 const CODE_LIFETIME: Duration = Duration::from_secs(3600);
 /// Expired codes are kept this long to tell their users so.
 const CODE_KEEP: Duration = Duration::from_secs(24 * 3600);
@@ -1198,11 +1236,10 @@ impl Shared {
     fn path_status(&self, st: &mut St, id: &EndpointId) {
         let Some(p) = st.peers.get_mut(id) else { return };
         let Some(conn) = &p.conn else { return };
-        let (kind, rtt) = net::selected_path_kind_rtt(conn);
+        let (kind, shown_rtt) = p.rtt_filter.sample(net::selected_path_sample(conn));
         let stuck = kind == PathKind::Public
             && !net::has_direct_path(conn)
             && p.since.is_some_and(|t| t.elapsed() > UNREACHABLE_AFTER);
-        let shown_rtt = p.rtt_filter.push(rtt);
         p.status = if stuck { Status::Unreachable } else { Status::Online { rtt_ms: shown_rtt, path: kind } };
         let direct = net::direct_addr(conn);
         if direct.is_some() {
@@ -1284,6 +1321,7 @@ impl Shared {
             }
             if p.conn.as_ref().is_none_or(|c| c.stable_id() != conn.stable_id()) {
                 p.conn = Some(conn.clone());
+                p.rtt_filter.reset();
                 p.since = Some(Instant::now());
             }
         }
@@ -1830,6 +1868,7 @@ impl Node {
         tokio::spawn(fallback_loop(sh.clone()));
         tokio::spawn(keep_loop(sh.clone()));
         tokio::spawn(v6_loop(sh.clone()));
+        tokio::spawn(resume_loop(sh.clone()));
         Ok(Node { sh })
     }
 
@@ -2624,6 +2663,9 @@ impl Node {
     fn retry(&self, id: EndpointId) -> String {
         let mut st = self.sh.st.lock().unwrap();
         if let Some(p) = st.peers.get_mut(&id) {
+            // Wake alone is intentionally ignored during a dial unless its
+            // generation changed. A user's Retry must abandon that attempt.
+            p.redial = p.redial.wrapping_add(1);
             if let Some(c) = p.conn.take() {
                 c.close(0u32.into(), b"retry");
             }
@@ -2657,18 +2699,19 @@ impl Node {
     fn dial(&self, id: EndpointId) -> String {
         let st = self.sh.st.lock().unwrap();
         let (mut addrs, mut relays) = self.sh.dial_plan(&st, &id, 0);
-        // When the lobby already holds a verified live direct path, prefer it
-        // (plus any distinct live LAN address) rather than appending historical
-        // cached addresses that may have expired.
-        if let Some(live) = st.peers.get(&id).and_then(|p| p.conn.as_ref()).and_then(net::direct_addr) {
-            let lan = st.peers.get(&id).and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a));
-            addrs.clear();
-            addrs.push(live);
-            if let Some(lan) = lan
-                && lan != live
-            {
-                addrs.push(lan);
-            }
+        // Prefer the lobby's live direct path and fresh LAN address first, while
+        // keeping distinct saved buckets (OverlayV4, IPv6, LAN) so a session
+        // window on a fresh ephemeral UDP port still has fallback routes if a
+        // restricted WAN NAT pinhole does not accept packets from the new port.
+        let live = st
+            .peers
+            .get(&id)
+            .and_then(|p| p.conn.as_ref())
+            .filter(|c| c.close_reason().is_none())
+            .and_then(net::direct_addr);
+        let lan = st.peers.get(&id).and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a));
+        if live.is_some() || lan.is_some() {
+            addrs = net::merge_live_addrs(live, lan, &addrs);
         }
         let list = |v: Vec<String>| v.join(",");
         // Video never goes through a public relay: when the other side is at
@@ -2677,6 +2720,15 @@ impl Node {
         let home = home.or_else(|| st.store.get(&id).map(|d| d.relays.clone())).unwrap_or_default();
         if home.iter().any(|r| net::public_index(r).is_none()) {
             relays.retain(|r| net::public_index(r).is_none());
+        } else if st.settings.public_relays {
+            // Peer has no self-hosted relay: keep its reported public home first
+            // and include the remaining public relays so a cold session window
+            // does not time out if the peer switched public home relays.
+            for u in net::public_relays() {
+                if !relays.iter().any(|r| rc_proto::select::same_relay(r, &u)) {
+                    relays.push(u);
+                }
+            }
         }
         let own_relays: Vec<String> =
             own_map(&st.settings, &st.relay_active).unwrap_or_default().iter().map(|r| r.to_string()).collect();
@@ -3766,20 +3818,26 @@ async fn dial_term_fresh(sh: &Arc<Shared>, target: EndpointId) -> Result<Connect
     let (addrs, relays) = {
         let st = sh.st.lock().unwrap();
         let (mut addrs, mut relays) = sh.dial_plan(&st, &target, 0);
-        if let Some(live) = st.peers.get(&target).and_then(|p| p.conn.as_ref()).and_then(net::direct_addr) {
-            let lan = st.peers.get(&target).and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a));
-            addrs.clear();
-            addrs.push(live);
-            if let Some(lan) = lan
-                && lan != live
-            {
-                addrs.push(lan);
-            }
+        let live = st
+            .peers
+            .get(&target)
+            .and_then(|p| p.conn.as_ref())
+            .filter(|c| c.close_reason().is_none())
+            .and_then(net::direct_addr);
+        let lan = st.peers.get(&target).and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a));
+        if live.is_some() || lan.is_some() {
+            addrs = net::merge_live_addrs(live, lan, &addrs);
         }
         let home = st.peers.get(&target).map(|p| p.home.clone()).filter(|h| !h.is_empty());
         let home = home.or_else(|| st.store.get(&target).map(|d| d.relays.clone())).unwrap_or_default();
         if home.iter().any(|r| net::public_index(r).is_none()) {
             relays.retain(|r| net::public_index(r).is_none());
+        } else if st.settings.public_relays {
+            for u in net::public_relays() {
+                if !relays.iter().any(|r| rc_proto::select::same_relay(r, &u)) {
+                    relays.push(u);
+                }
+            }
         }
         if relays.is_empty() {
             relays = own_map(&st.settings, &st.relay_active).unwrap_or_default();
@@ -4000,7 +4058,7 @@ async fn serve_term(sh: Arc<Shared>, conn: Connection) {
         }
     };
     let allow_locked = open.what != term::What::Shell;
-    let Admitted { name, .. } =
+    let Admitted { name, auto_accept } =
         match admit_inner(&sh, device, &conn, &mut send, &term::frame(term::WAITING, &[]), allow_locked).await {
             Ok(a) => a,
             Err(code) => {
@@ -4008,6 +4066,20 @@ async fn serve_term(sh: Arc<Shared>, conn: Connection) {
                 return conn.close(code.into(), b"refused");
             }
         };
+
+    // Release the hosting slot back to LINGER once each stream finishes so an
+    // idle pooled CLI connection (up to 180 s) does not lock out other
+    // auto-accept devices with CLOSE_BUSY.
+    struct HostingUseGuard {
+        sh: Arc<Shared>,
+        linger: bool,
+    }
+    impl Drop for HostingUseGuard {
+        fn drop(&mut self) {
+            end_use(&mut self.sh.st.lock().unwrap(), self.linger);
+            self.sh.changed();
+        }
+    }
 
     let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let spawn_stream = |sh: Arc<Shared>,
@@ -4018,7 +4090,9 @@ async fn serve_term(sh: Arc<Shared>, conn: Connection) {
                         name: String,
                         active: Arc<std::sync::atomic::AtomicUsize>| {
         active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let guard = HostingUseGuard { sh: sh.clone(), linger: open.what != term::What::Shell };
         tokio::spawn(async move {
+            let _hosting_guard = guard;
             let started = Instant::now();
             let what = open.what;
             let ai_admin = sh.st.lock().unwrap().settings.ai_admin;
@@ -4039,7 +4113,7 @@ async fn serve_term(sh: Arc<Shared>, conn: Connection) {
         });
     };
 
-    let first_what = open.what;
+    // `admit_inner` already acquired the first hosting use for `open`.
     spawn_stream(sh.clone(), conn.clone(), open, send, recv, name.clone(), active.clone());
 
     // Keep accepting additional bi-streams on this admitted connection (pooled CLI reuse).
@@ -4060,6 +4134,30 @@ async fn serve_term(sh: Arc<Shared>, conn: Connection) {
                             _ => None,
                         };
                         if let Some(open2) = open2 {
+                            let re_admitted = {
+                                let mut st = sh.st.lock().unwrap();
+                                hosting_over(&mut st);
+                                match &st.hosting {
+                                    Some(h) if h.id == device => {
+                                        start_hosting(&sh, &mut st, device, &name);
+                                        true
+                                    }
+                                    Some(h) if can_yield_idle_hosting(h.id, h.uses, device, auto_accept) => {
+                                        st.hosting = None;
+                                        start_hosting(&sh, &mut st, device, &name);
+                                        true
+                                    }
+                                    None if auto_accept => {
+                                        start_hosting(&sh, &mut st, device, &name);
+                                        true
+                                    }
+                                    _ => false,
+                                }
+                            };
+                            if !re_admitted {
+                                conn.close(net::CLOSE_BUSY.into(), b"hosting ended");
+                                break;
+                            }
                             spawn_stream(sh.clone(), conn.clone(), open2, s2, r2, name.clone(), active.clone());
                         }
                     }
@@ -4074,7 +4172,6 @@ async fn serve_term(sh: Arc<Shared>, conn: Connection) {
             }
         }
     }
-    end_use(&mut sh.st.lock().unwrap(), first_what != term::What::Shell);
     sh.changed();
 }
 
@@ -4315,14 +4412,30 @@ async fn discovery_loop(sh: Arc<Shared>) {
                 if p.met.is_none() && !forgotten {
                     p.met = Some(Met::Lan);
                 }
+                let no_direct = p
+                    .conn
+                    .as_ref()
+                    .filter(|c| c.close_reason().is_none())
+                    .is_some_and(|c| !net::has_direct_path(c));
                 if let Some(conn) = p.conn.as_ref().filter(|c| c.close_reason().is_none())
                     && (!was_seen || addr_changed || !net::has_direct_path(conn))
                 {
                     try_direct.push((f.id, f.addr));
                 }
                 // Just appeared or moved to a new port: abort any stale dial and try now.
-                let kick = ((!was_seen || addr_changed) && !matches!(p.status, Status::Online { .. })) || !p.running;
-                if addr_changed && !matches!(p.status, Status::Online { .. }) {
+                // Also wake `peer_loop` (rate-limited) when the card is Online only over
+                // a relay (e.g. an incoming server-side connection where `try_direct_addr`
+                // is a no-op) so our own client-side dial can upgrade directly over LAN.
+                let online = matches!(p.status, Status::Online { .. });
+                let lan_upgrade = no_direct
+                    && (!was_seen
+                        || addr_changed
+                        || p.last_lan_upgrade.is_none_or(|t| t.elapsed() >= LAN_UPGRADE_COOLDOWN));
+                if lan_upgrade {
+                    p.last_lan_upgrade = Some(Instant::now());
+                }
+                let kick = ((!was_seen || addr_changed) && !online) || lan_upgrade || !p.running;
+                if addr_changed && !online {
                     p.redial = p.redial.wrapping_add(1);
                 }
                 if kick {
@@ -5008,6 +5121,46 @@ async fn v6_loop(sh: Arc<Shared>) {
     }
 }
 
+/// Refreshes the long-lived `Endpoint` and peer tasks when Windows wakes from
+/// sleep, hibernate, or modern standby (`WM_POWERBROADCAST`). Without this, a
+/// wake that keeps the same local DHCP IP leaves stale NAT mappings, QAD probes,
+/// and backed-off relay actors until the process is manually restarted.
+async fn resume_loop(sh: Arc<Shared>) {
+    let mut rx = crate::goaway::subscribe_resume();
+    loop {
+        if sh.is_stopped() || sh.leaving.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+        if sh.is_stopped() || sh.leaving.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let ep = sh.ep();
+        ep.network_change().await;
+        ep.check_relays().await;
+        {
+            let mut st = sh.st.lock().unwrap();
+            for p in st.peers.values_mut() {
+                p.lan = None;
+                p.keep_after = None;
+                p.keep_wait = KEEP_WAIT;
+                // Abort any stale in-flight dial on offline peers so they retry
+                // immediately with fresh network state; connected peers get woken
+                // to run an immediate `MeetHi` health probe.
+                if p.conn.as_ref().is_none_or(|c| c.close_reason().is_some()) {
+                    p.redial = p.redial.wrapping_add(1);
+                }
+            }
+        }
+        wake_all(&sh);
+        sh.fallback_wake.notify_one();
+        sh.guests_wake.notify_one();
+        sh.changed();
+    }
+}
+
 async fn renew(sh: &Arc<Shared>, detoured: bool) -> Result<()> {
     use std::sync::atomic::Ordering::SeqCst;
     let relays = {
@@ -5031,6 +5184,16 @@ async fn renew(sh: &Arc<Shared>, detoured: bool) -> Result<()> {
     *sh.ep.write().unwrap() = ep.clone();
     sh.detoured.store(detoured, SeqCst);
     serve_endpoint(sh, &ep);
+    {
+        let mut st = sh.st.lock().unwrap();
+        for p in st.peers.values_mut() {
+            // Bump `redial` so any dial still in flight on the closed old
+            // endpoint aborts immediately instead of waiting out its timeout.
+            p.redial = p.redial.wrapping_add(1);
+            p.keep_after = None;
+            p.keep_wait = KEEP_WAIT;
+        }
+    }
     wake_all(sh);
     sh.changed();
     Ok(())
@@ -5133,6 +5296,41 @@ pub async fn run_headless(opts: Options) -> Result<()> {
     }
     crate::goaway::done();
     Ok(())
+}
+
+#[cfg(test)]
+mod meet_rtt_tests {
+    use super::{MeetRtt, PathKind};
+    use iroh::endpoint::PathId;
+
+    #[test]
+    fn smooths_only_samples_from_the_same_selected_route() {
+        let mut f = MeetRtt::default();
+        let a = PathId::from(1u32);
+        let b = PathId::from(2u32);
+        assert_eq!(f.sample(Some((a, PathKind::Relay, 300.0))).1, 300.0);
+        assert_eq!(f.sample(Some((b, PathKind::Direct, 3.0))).1, 3.0);
+        // Ignore a single spike on the same direct path.
+        assert_eq!(f.sample(Some((b, PathKind::Direct, 180.0))).1, 3.0);
+        // Different direct path: do not smooth it against the previous one.
+        assert_eq!(f.sample(Some((a, PathKind::Direct, 15.0))).1, 15.0);
+        f.reset(); // A new meet connection can reuse the same path ID.
+        assert_eq!(f.sample(Some((a, PathKind::Direct, 20.0))).1, 20.0);
+    }
+
+    #[test]
+    fn missing_or_invalid_sample_never_reuses_old_rtt() {
+        let mut f = MeetRtt::default();
+        let a = PathId::from(0u32);
+        f.sample(Some((a, PathKind::Relay, 400.0)));
+        assert_eq!(f.sample(None), (PathKind::None, 0.0));
+        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(f.sample(Some((a, PathKind::Direct, 12.0))).1, 12.0);
+            assert_eq!(f.sample(Some((a, PathKind::Direct, invalid))), (PathKind::Direct, 0.0));
+            assert_eq!(f.sample(Some((a, PathKind::Direct, 0.5))).1, 0.5);
+            f.reset();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -5674,10 +5872,100 @@ mod handoff_tests {
     }
 
     #[test]
+    fn manual_retry_bumps_redial_and_wakes_in_flight_dial() {
+        let dir = temp_dir("manual_retry");
+        std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
+        let mut opts = host::HostArgs::defaults().node_options(false);
+        opts.key = dir.join("device.key");
+        opts.lan = false;
+        opts.manage_vdisplays = false;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let node = rt.block_on(Node::start(opts)).unwrap();
+        let peer = id(71);
+        let wake = {
+            let mut st = node.sh.st.lock().unwrap();
+            st.peers.insert(peer, Peer::new());
+            st.store.add(peer);
+            let p = st.peers.get_mut(&peer).unwrap();
+            // Emulate an in-flight dial; no task/network requests are needed.
+            p.running = true;
+            p.status = Status::Offline;
+            p.wake.clone()
+        };
+        assert!(node.request(&format!("retry\t{peer}")).starts_with("ok\t"));
+        {
+            let st = node.sh.st.lock().unwrap();
+            let p = &st.peers[&peer];
+            assert_eq!(p.redial, 1);
+            assert_eq!(p.status, Status::Checking);
+        }
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(1), wake.notified()).await.unwrap();
+            node.stop().await;
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn redial_wait_doubles_up_to_the_cap() {
         let secs: Vec<u64> = (0..=9).map(|n| redial_wait(n).as_secs()).collect();
         assert_eq!(secs, [4, 4, 8, 16, 32, 64, 120, 120, 120, 120]);
         assert_eq!(redial_wait(u32::MAX), REDIAL_CAP);
+    }
+
+    #[test]
+    fn dial_preserves_other_buckets_and_falls_back_to_all_public_relays() {
+        let dir = temp_dir("dial_plan_fallback");
+        std::fs::write(dir.join("settings.txt"), "public_relays=1\nlan_visible=0\n").unwrap();
+        let mut opts = host::HostArgs::defaults().node_options(false);
+        opts.key = dir.join("device.key");
+        opts.lan = false;
+        opts.manage_vdisplays = false;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let node = rt.block_on(Node::start(opts)).unwrap();
+        let peer = id(73);
+        let pub0 = net::public_relays()[0].clone();
+        let own_r: RelayUrl = "https://203.0.113.99:7843/?rc-cert=deadbeef".parse().unwrap();
+        let overlay: SocketAddr = "100.64.0.12:50001".parse().unwrap();
+        let v6: SocketAddr = "[240e:3b4::9]:50001".parse().unwrap();
+        let lan: SocketAddr = "192.168.1.9:50001".parse().unwrap();
+
+        {
+            let mut st = node.sh.st.lock().unwrap();
+            let d = st.store.add(peer);
+            d.addrs = vec![overlay, v6];
+            d.relays = vec![pub0.clone()];
+            let p = st.peers.entry(peer).or_insert_with(Peer::new);
+            p.home = vec![pub0.clone()];
+            p.lan = Some((lan, Instant::now()));
+        }
+
+        // Public-only peer: fresh LAN is first, Overlay & IPv6 are kept, and all
+        // public relays are included with peer's home first.
+        let reply = node.request(&format!("dial\t{peer}"));
+        let body = reply.strip_prefix("ok\t").expect("dial ok");
+        let fields: Vec<&str> = body.split('\t').collect();
+        let addrs: Vec<&str> = fields[0].split(',').filter(|s| !s.is_empty()).collect();
+        let relays: Vec<&str> = fields[1].split(',').filter(|s| !s.is_empty()).collect();
+        assert_eq!(addrs[0], lan.to_string());
+        assert!(addrs.contains(&overlay.to_string().as_str()));
+        assert!(addrs.contains(&v6.to_string().as_str()));
+        assert_eq!(relays[0], pub0.to_string());
+        assert_eq!(relays.len(), net::public_relays().len());
+
+        // Self-hosted peer: public relays must still be stripped.
+        {
+            let mut st = node.sh.st.lock().unwrap();
+            st.peers.get_mut(&peer).unwrap().home = vec![own_r.clone()];
+        }
+        let reply2 = node.request(&format!("dial\t{peer}"));
+        let body2 = reply2.strip_prefix("ok\t").expect("dial ok");
+        let fields2: Vec<&str> = body2.split('\t').collect();
+        let relays2: Vec<&str> = fields2[1].split(',').filter(|s| !s.is_empty()).collect();
+        assert_eq!(relays2, vec![own_r.to_string()]);
+
+        rt.block_on(node.stop());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A desktop session lost on the way keeps the permission for the

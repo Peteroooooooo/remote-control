@@ -76,19 +76,45 @@ pub fn respond(ep: Endpoint, answer: Answerer) -> tokio::task::JoinHandle<()> {
     })
 }
 
-/// This computer's IPv4 networks: (own address, broadcast address).
-fn networks() -> Vec<(Ipv4Addr, Ipv4Addr)> {
+/// Whether an adapter label looks like a local host-only / VM virtual switch
+/// (WSL, Hyper-V, VMware, VirtualBox, Docker) that should never shadow a
+/// physical LAN reply from the same peer.
+fn is_virtual_adapter_label(label: &str) -> bool {
+    let lower = label.to_lowercase();
+    ["vethernet", "wsl", "hyper-v", "vmware", "virtualbox", "docker"]
+        .iter()
+        .any(|k| lower.contains(k))
+}
+
+/// This computer's IPv4 networks: `(own address, broadcast address, priority rank)`.
+/// Lower rank wins when the same peer answers on multiple interfaces:
+/// `0` = physical with default gateway, `1` = other non-virtual, `2` = virtual/VM.
+fn networks() -> Vec<(Ipv4Addr, Ipv4Addr, u8)> {
     let mut v = Vec::new();
     for i in netdev::get_interfaces() {
         if !i.is_up() || i.is_loopback() {
             continue;
         }
+        let label = format!(
+            "{} {} {}",
+            i.name,
+            i.friendly_name.as_deref().unwrap_or(""),
+            i.description.as_deref().unwrap_or("")
+        );
+        let rank = if is_virtual_adapter_label(&label) {
+            2
+        } else if i.gateway.is_some() {
+            0
+        } else {
+            1
+        };
         for n in &i.ipv4 {
             if n.prefix_len() < 32 && !n.addr().is_link_local() {
-                v.push((n.addr(), n.broadcast()));
+                v.push((n.addr(), n.broadcast(), rank));
             }
         }
     }
+    v.sort_by_key(|&(_, _, rank)| rank);
     v
 }
 
@@ -96,7 +122,7 @@ fn networks() -> Vec<(Ipv4Addr, Ipv4Addr)> {
 /// Answers from this computer are left out.
 pub async fn scan(wait: Duration, me: &EndpointId) -> Result<Vec<Found>> {
     let nets = networks();
-    proto_disc::scan_ifaces(wait, me, &nets, &[]).await
+    proto_disc::scan_ranked_ifaces(wait, me, &nets, &[]).await
 }
 
 #[cfg(test)]
