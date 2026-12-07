@@ -205,6 +205,7 @@ jobs:
           tag_name: ${{ needs.plan.outputs.tag }}
           files: release-dist/*
           generate_release_notes: true
+          make_latest: "true"
 
       - name: Sync release to CNB
         env:
