@@ -1958,7 +1958,7 @@ mod tests {
         assert_eq!(split_raw_delta(15, -22).collect::<Vec<_>>(), vec![(15, -22)]);
         assert_eq!(
             split_raw_delta(40_000, -40_000).collect::<Vec<_>>(),
-            vec![(i16::MAX, i16::MIN), (40_000 - i16::MAX as i32, -40_000 - i16::MIN as i32)]
+            vec![(i16::MAX, i16::MIN), ((40_000 - i16::MAX as i32) as i16, (-40_000 - i16::MIN as i32) as i16)]
         );
     }
 }

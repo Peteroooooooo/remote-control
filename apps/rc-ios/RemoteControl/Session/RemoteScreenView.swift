@@ -318,6 +318,9 @@ final class RemoteScreenView: UIView {
         NotificationCenter.default.addObserver(
             self, selector: #selector(appWillResignActive), name: UIApplication.willResignActiveNotification, object: nil
         )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(appDidBecomeActive), name: UIApplication.didBecomeActiveNotification, object: nil
+        )
 
         // Trackpad and mouse only: an Apple Pencil hovering above the screen is not the mouse.
         let hover = UIHoverGestureRecognizer(target: self, action: #selector(onHover(_:)))
@@ -351,6 +354,11 @@ final class RemoteScreenView: UIView {
     /// Spotlight or a system alert can interrupt input without ending the UIKit touches.
     @objc private func appWillResignActive() {
         cancelInput()
+    }
+
+    /// Returning to foreground while the host game still hides the cursor re-evaluates auto lock.
+    @objc private func appDidBecomeActive() {
+        syncAutoMouseLock()
     }
 
     deinit {

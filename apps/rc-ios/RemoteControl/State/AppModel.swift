@@ -909,6 +909,7 @@ final class AppModel: ObservableObject {
         hasFirstFrame = false
         touchMode = preferredTouchMode
         cursor = nil
+        cursorVisible = true
         hostCursor.update(nil)
         UIApplication.shared.isIdleTimerDisabled = false
     }
