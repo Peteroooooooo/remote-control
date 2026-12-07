@@ -92,8 +92,14 @@ fn released_note() -> &'static str {
     tr("键鼠已释放，点画面继续", "Input released — click screen to resume")
 }
 
+/// What the last button does: a window of its own closes just itself, while the
+/// main window ends the view it was opened from.
 fn disconnect_label() -> &'static str {
-    tr("断开", "Disconnect")
+    if window::detached() {
+        tr("关闭", "Close")
+    } else {
+        tr("断开", "Disconnect")
+    }
 }
 
 const TIMER_ANIMATE: usize = 1;
