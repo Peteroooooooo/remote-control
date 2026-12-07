@@ -1,0 +1,249 @@
+name: Pre-release (EXE + APK + IPA)
+
+on:
+  push:
+    tags: ["pre-v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Optional tag name to publish a GitHub Pre-release (leave empty for artifacts only)
+        type: string
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Windows unit tests
+        run: cargo test --locked -p rc-ident -p rc-proto -p rc-stream -p remote-control
+
+      - name: Build remote-control.exe
+        env:
+          RC_BUILD_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
+        run: cargo build --release --locked -p remote-control
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remote-control-windows-x86_64
+          path: target/release/remote-control.exe
+          if-no-files-found: error
+
+  android:
+    runs-on: ubuntu-latest
+    env:
+      NDK_VERSION: 27.2.12479018
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+
+      - name: Install Android NDK and cargo-ndk
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          cargo install cargo-ndk --locked --version 4.1.2
+
+      - name: Build librc_android.so
+        run: |
+          JNI=apps/rc-android/app/src/main/jniLibs
+          cargo ndk -t arm64-v8a -P 29 -o "$JNI" build --profile android-dist --locked -p rc-android
+          find "$JNI/arm64-v8a" -type f ! -name librc_android.so -delete
+          ls -l "$JNI/arm64-v8a"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Run Android unit tests
+        run: gradle --no-daemon -p apps/rc-android :app:testDebugUnitTest
+
+      - name: Build remote-control.apk
+        env:
+          RC_BUILD_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          RC_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.RC_ANDROID_KEYSTORE_PASSWORD }}
+          RC_ANDROID_KEY_ALIAS: ${{ secrets.RC_ANDROID_KEY_ALIAS }}
+          RC_ANDROID_KEY_PASSWORD: ${{ secrets.RC_ANDROID_KEY_PASSWORD }}
+        run: |
+          export RC_ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.jks"
+          if [ -n "$ANDROID_KEYSTORE_B64" ]; then
+            echo "$ANDROID_KEYSTORE_B64" | base64 -d > "$RC_ANDROID_KEYSTORE_PATH"
+          else
+            export RC_ANDROID_KEYSTORE_PASSWORD="prerelease-test-pass"
+            export RC_ANDROID_KEY_ALIAS="prerelease"
+            export RC_ANDROID_KEY_PASSWORD="prerelease-test-pass"
+            keytool -genkeypair -v \
+              -keystore "$RC_ANDROID_KEYSTORE_PATH" \
+              -storepass "$RC_ANDROID_KEYSTORE_PASSWORD" \
+              -alias "$RC_ANDROID_KEY_ALIAS" \
+              -keypass "$RC_ANDROID_KEY_PASSWORD" \
+              -keyalg RSA -keysize 2048 -validity 365 \
+              -dname "CN=RemoteControl Pre-release,O=Dev,C=US"
+          fi
+          gradle --no-daemon -p apps/rc-android :app:assembleRelease
+          rm -f "$RC_ANDROID_KEYSTORE_PATH"
+          mkdir -p dist
+          cp apps/rc-android/app/build/outputs/apk/release/remote-control-release.apk dist/remote-control.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remote-control-android-arm64
+          path: dist/remote-control.apk
+          if-no-files-found: error
+
+  ios:
+    runs-on: macos-26-intel
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
+      XCODEGEN_VERSION: 2.42.0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select newest installed Xcode
+        run: |
+          developer=$(python3 - <<'PY'
+          from pathlib import Path
+          import plistlib, re
+
+          installs = []
+          for app in Path("/Applications").glob("Xcode*.app"):
+              contents = app.resolve() / "Contents"
+              if not (contents / "Developer/usr/bin/xcodebuild").is_file():
+                  continue
+              with (contents / "version.plist").open("rb") as f:
+                  info = plistlib.load(f)
+              version = tuple(map(int, re.findall(r"\d+", info["CFBundleShortVersionString"])))
+              build = re.split(r"(\d+)", info.get("ProductBuildVersion", ""))
+              installs.append((version, tuple(int(s) if s.isdigit() else s for s in build), contents))
+          if not installs:
+              raise SystemExit("No Xcode installation found in /Applications")
+          print(max(installs)[2] / "Developer")
+          PY
+          )
+          export DEVELOPER_DIR="$developer"
+          echo "DEVELOPER_DIR=$developer" >> "$GITHUB_ENV"
+          xcodebuild -version | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Check the Rust, C and Swift bridge surfaces
+        run: python3 -I apps/rc-ios/scripts/check-bridge.py
+
+      - name: Type-check the complete iOS app against its C interface
+        working-directory: apps/rc-ios
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+          sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
+          sources = sorted(str(p) for p in Path("RemoteControl").rglob("*.swift"))
+          subprocess.run(["xcrun", "swiftc", "-typecheck", "-parse-as-library", "-swift-version", "5",
+                          "-target", "arm64-apple-ios16.0", "-sdk", sdk, "-I", "RcCore/include", *sources], check=True)
+          PY
+
+      - name: Install pinned Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios
+          cache-on-failure: true
+
+      - name: Rust tests
+        run: |
+          cargo test --locked -p rc-proto -p rc-stream -p rc-ios
+          cargo check --locked -p rc-android
+          cargo test --locked -p rc-android --lib
+
+      - name: Generate Xcode project
+        run: |
+          curl --fail --location --retry 3 -o "$RUNNER_TEMP/xcodegen.zip" \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          cd apps/rc-ios
+          "$RUNNER_TEMP/xcodegen/bin/xcodegen" generate
+
+      - name: Logic tests (simulator)
+        timeout-minutes: 20
+        run: |
+          cd apps/rc-ios
+          SIM=$(python3 scripts/select-simulator.py)
+          xcrun simctl bootstatus "$SIM" -b
+          xcodebuild test -project RemoteControl.xcodeproj -scheme RemoteControlLogicTests \
+            -destination "id=$SIM" -parallel-testing-enabled NO \
+            -only-testing:RemoteControlTests -quiet
+
+      - name: Build RcCore.xcframework (Rust engine)
+        run: bash apps/rc-ios/scripts/build-core.sh
+
+      - name: Build unsigned IPA
+        shell: bash
+        run: |
+          cd apps/rc-ios
+          xcodebuild build -project RemoteControl.xcodeproj -scheme RemoteControl \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build/dd \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" -quiet
+          APP=build/dd/Build/Products/Release-iphoneos/RemoteControl.app
+          mkdir -p build/ipa/Payload
+          cp -R "$APP" build/ipa/Payload/
+          (cd build/ipa && zip -qry ../remote-control.ipa Payload)
+          version=$(ruby -ryaml -e 'puts YAML.load_file("project.yml").fetch("settings").fetch("base").fetch("MARKETING_VERSION")')
+          python3 -I scripts/verify-ipa.py build/remote-control.ipa "$version" "$GITHUB_RUN_NUMBER" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remote-control-ios-unsigned
+          path: apps/rc-ios/build/remote-control.ipa
+          if-no-files-found: error
+
+  publish-prerelease:
+    needs: [windows, android, ios]
+    if: startsWith(github.ref, 'refs/tags/pre-v') || inputs.tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: remote-control-windows-x86_64
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: remote-control-android-arm64
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: remote-control-ios-unsigned
+          path: dist
+
+      - name: Publish GitHub Pre-release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag }}
+          name: "Pre-release ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag }} (Mouse Lock / Game Look)"
+          prerelease: true
+          generate_release_notes: true
+          files: |
+            dist/remote-control.exe
+            dist/remote-control.apk
+            dist/remote-control.ipa

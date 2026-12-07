@@ -9,6 +9,7 @@ use std::collections::HashSet;
 const CTRL: [u16; 2] = [0x1D, 0xE01D];
 const ALT: [u16; 2] = [0x38, 0xE038];
 const SHIFT: [u16; 2] = [0x2A, 0x36];
+const VK_M: u32 = 'M' as u32;
 const VK_Q: u32 = 'Q' as u32;
 const VK_Z: u32 = 'Z' as u32;
 const VK_END: u32 = 0x23;
@@ -52,6 +53,8 @@ pub enum Route {
     Drop,
     Quit,
     Release,
+    /// Ctrl+Alt+Shift+M: toggle relative mouse lock for games / 3D viewports.
+    ToggleMouseLock,
     /// Ctrl+Alt+End: ask the host for Ctrl+Alt+Del.
     Sas,
     Monitor(MonitorKey),
@@ -94,6 +97,7 @@ impl KeyRouter {
             match vk {
                 VK_Q => return Route::Quit,
                 VK_Z => return Route::Release,
+                VK_M => return Route::ToggleMouseLock,
                 _ => {}
             }
             if let Some(m) = monitor_key(vk) {
@@ -136,6 +140,7 @@ mod tests {
             assert!(matches!(r.route(vk, s, true, NONE), Route::Remote { .. }));
         }
         assert_eq!(r.route(VK_Z, 0x2C, true, NONE), Route::Release);
+        assert_eq!(r.route(VK_M, 0x32, true, NONE), Route::ToggleMouseLock);
         r.clear();
         // Ctrl and Alt were held before the hook; Shift goes through it.
         let local = Mods { ctrl: true, alt: true, shift: false };

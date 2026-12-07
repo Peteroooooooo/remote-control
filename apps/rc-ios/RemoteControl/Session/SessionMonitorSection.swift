@@ -53,6 +53,24 @@ struct SessionMonitorSection: View {
                 Text(error).font(.footnote).foregroundStyle(.red)
             }
         }
+        if let record = model.shortcutCatalog.computers.first(where: { $0.host == model.activeDevice?.id }) {
+            Section {
+                Picker("快捷入口默认显示器", selection: Binding(
+                    get: { record.defaultDisplay ?? "" },
+                    set: { model.setShortcutDefault($0.isEmpty ? nil : $0) }
+                )) {
+                    Text("跟随电脑主屏").tag("")
+                    if let id = record.defaultDisplay, !model.monitors.contains(where: { $0.displayID == id }) {
+                        Text("上次选择的显示器（未连接）").tag(id)
+                    }
+                    ForEach(model.monitors.filter { ShortcutWorkspace.monitor($0.displayID, in: model.monitors) != nil }) { m in
+                        Text(m.title).tag(m.displayID)
+                    }
+                }
+            } footer: {
+                Text("供 Siri、聚焦搜索与快捷指令使用；不会切换当前画面。")
+            }
+        }
         Section {
             Button(action: model.togglePrivacyScreen) {
                 HStack {

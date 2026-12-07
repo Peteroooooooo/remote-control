@@ -426,6 +426,7 @@ enum MonAction {
     CancelNoDisplayCreate,
     TogglePrivacy,
     ToggleAutoPrivacy,
+    MoreToggleMouseLock,
     MoreSendSas,
     MoreTerminal,
 }
@@ -493,6 +494,7 @@ struct Look {
     privacy_pending: Option<bool>,
     privacy_error: Option<String>,
     no_display: bool,
+    mouse_lock: bool,
     audio_enabled: bool,
     audio_mute_host: bool,
 }
@@ -523,6 +525,7 @@ fn look() -> Look {
         privacy_pending: window::pending_privacy(),
         privacy_error: window::privacy_error(),
         no_display: window::no_display(),
+        mouse_lock: window::mouse_lock_active(),
         audio_enabled: audio::config::viewer_enabled(),
         audio_mute_host: audio::config::host_muted(),
     }
@@ -667,6 +670,7 @@ pub fn dismiss() -> bool {
         if stop_win_watch {
             window::request_remote_windows(false);
         }
+        window::request_sync_mouse_lock();
         changed();
     }
     closed
@@ -1047,7 +1051,7 @@ fn tip(part: Part, look: &Look) -> Option<String> {
                 main.into()
             }
         }
-        Part::More => tr("更多：Ctrl+Alt+Del、远程终端", "More: Ctrl+Alt+Del, terminal").into(),
+        Part::More => tr("更多：锁定鼠标、Ctrl+Alt+Del、远程终端", "More: lock mouse, Ctrl+Alt+Del, terminal").into(),
         Part::Full if look.full => tr("退出全屏", "Exit full screen").into(),
         Part::Full => tr("全屏", "Full screen").into(),
     })
@@ -2007,6 +2011,7 @@ enum BtnStyle {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActionIconKind {
     PullWindow,
+    MouseLock,
     SendSas,
     Terminal,
 }
@@ -2921,13 +2926,25 @@ fn more_menu_layout(px: &dyn Fn(i32) -> i32, look: &Look, pal: &Pal) -> MonLayou
     let f = c.font(px(13), false);
     let f_xs = c.font(px(11), false);
     let pad = px(6);
-    let mut items: Vec<(ActionIconKind, &str, Option<&str>, MonAction)> = Vec::new();
+    let mut items: Vec<(ActionIconKind, &str, Option<&str>, MonAction, bool)> = Vec::new();
     if look.input {
+        items.push((
+            ActionIconKind::MouseLock,
+            if look.mouse_lock {
+                tr("解锁鼠标（游戏视角）", "Unlock mouse (game look)")
+            } else {
+                tr("锁定鼠标（游戏视角）", "Lock mouse (game look)")
+            },
+            Some("Ctrl+Alt+Shift+M"),
+            MonAction::MoreToggleMouseLock,
+            look.mouse_lock,
+        ));
         items.push((
             ActionIconKind::SendSas,
             tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del"),
             Some("Ctrl+Alt+End"),
             MonAction::MoreSendSas,
+            false,
         ));
     }
     items.push((
@@ -2935,25 +2952,26 @@ fn more_menu_layout(px: &dyn Fn(i32) -> i32, look: &Look, pal: &Pal) -> MonLayou
         tr("打开远程终端", "Open remote terminal"),
         Some("PowerShell"),
         MonAction::MoreTerminal,
+        false,
     ));
 
     let mut need_w = px(236);
-    for (_, title, hint, _) in &items {
+    for (_, title, hint, _, _) in &items {
         let hint_w = hint.map_or(0, |h| px(16) + c.text_width(h, f_xs));
         need_w = need_w.max(pad * 2 + px(36) + c.text_width(title, f) + hint_w + px(14));
     }
-    let w = need_w.min(px(340));
+    let w = need_w.min(px(360));
     let mut elems = Vec::new();
     let mut y = pad;
     let rh = px(34);
-    for (icon_kind, title, hint, action) in items {
+    for (icon_kind, title, hint, action, active) in items {
         elems.push(MonElem::Button {
             r: rect(pad, y, w - pad, y + rh),
             radius: px(8),
             text: String::new(),
             action,
             style: BtnStyle::Row,
-            active: false,
+            active,
             disabled: false,
             font: MonFont::Regular,
         });
@@ -3218,6 +3236,14 @@ fn paint_mon_layout(
                         ln(&[(2.0, 5.2), (12.0, 5.2)]);
                         ln(&[(8.8, 7.2), (5.4, 9.6)]);
                         ln(&[(5.4, 7.2), (5.4, 9.6), (7.8, 9.6)]);
+                    }
+                    ActionIconKind::MouseLock => {
+                        // Crosshair target glyph for relative game-look mouse lock.
+                        ln(&[(7.0, 1.8), (7.0, 4.6)]);
+                        ln(&[(7.0, 9.4), (7.0, 12.2)]);
+                        ln(&[(1.8, 7.0), (4.6, 7.0)]);
+                        ln(&[(9.4, 7.0), (12.2, 7.0)]);
+                        ln(&[(4.2, 4.2), (9.8, 4.2), (9.8, 9.8), (4.2, 9.8), (4.2, 4.2)]);
                     }
                     ActionIconKind::SendSas => {
                         // Keyboard glyph.
@@ -3522,6 +3548,10 @@ fn run_mon_action(st: &mut State, action: MonAction) {
             st.mon_field = None;
             st.mon_hover = None;
             st.mon_pressed = None;
+        }
+        MonAction::MoreToggleMouseLock => {
+            st.more_menu = false;
+            window::toggle_mouse_lock();
         }
         MonAction::MoreSendSas => {
             st.more_menu = false;
@@ -4907,6 +4937,7 @@ mod tests {
             privacy_pending: None,
             privacy_error: None,
             no_display: false,
+            mouse_lock: false,
             audio_enabled: true,
             audio_mute_host: false,
         }

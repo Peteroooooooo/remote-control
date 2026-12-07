@@ -2422,9 +2422,10 @@ async fn script_line(sh: &Shared, line: &str) {
     log!("script: {line}{}", if ok { "" } else { " (not understood)" });
 }
 
-/// Coalesces consecutive `Msg::MouseMove` entries in a queued control batch to
-/// the latest pointer coordinate (and its enqueue timestamp) while preserving
-/// strict ordering around clicks, keys, wheels, and every other control message.
+/// Coalesces consecutive `Msg::MouseMove` entries to the latest pointer
+/// coordinate and sums consecutive `Msg::MouseDelta` entries (preserving
+/// relative turn precision without flooding QUIC on high-polling mice), while
+/// preserving strict ordering around clicks, keys, wheels, and other messages.
 fn coalesce_ctrl(batch: &mut Vec<StampedMsg>) {
     if batch.len() <= 1 {
         return;
@@ -2434,12 +2435,24 @@ fn coalesce_ctrl(batch: &mut Vec<StampedMsg>) {
         let is_move = matches!(batch[read].msg, Msg::MouseMove { .. });
         if is_move && write > 0 && matches!(batch[write - 1].msg, Msg::MouseMove { .. }) {
             batch.swap(write - 1, read);
-        } else {
-            if write != read {
-                batch.swap(write, read);
-            }
-            write += 1;
+            continue;
         }
+        if let Msg::MouseDelta { dx, dy } = batch[read].msg
+            && write > 0
+            && let Msg::MouseDelta { dx: prev_dx, dy: prev_dy } = batch[write - 1].msg
+            && let (Ok(nx), Ok(ny)) = (
+                i16::try_from(prev_dx as i32 + dx as i32),
+                i16::try_from(prev_dy as i32 + dy as i32),
+            )
+        {
+            batch[write - 1].msg = Msg::MouseDelta { dx: nx, dy: ny };
+            batch[write - 1].tick_ms = batch[read].tick_ms;
+            continue;
+        }
+        if write != read {
+            batch.swap(write, read);
+        }
+        write += 1;
     }
     batch.truncate(write);
 }
@@ -2515,6 +2528,24 @@ mod tests {
         assert_eq!(batch[3].tick_ms, Some(245));
         assert!(matches!(batch[4].msg, Msg::MouseMove { x: 60, y: 60 }));
         assert_eq!(batch[4].tick_ms, Some(300));
+    }
+
+    #[test]
+    fn coalesce_ctrl_sums_adjacent_mouse_deltas_and_preserves_order() {
+        let mut batch = vec![
+            StampedMsg { msg: Msg::MouseDelta { dx: 12, dy: -4 }, tick_ms: Some(10) },
+            StampedMsg { msg: Msg::MouseDelta { dx: 8, dy: -6 }, tick_ms: Some(12) },
+            StampedMsg { msg: Msg::MouseButton { button: 0, down: true }, tick_ms: Some(14) },
+            StampedMsg { msg: Msg::MouseDelta { dx: 30000, dy: 0 }, tick_ms: Some(16) },
+            StampedMsg { msg: Msg::MouseDelta { dx: 10000, dy: 0 }, tick_ms: Some(18) },
+        ];
+        coalesce_ctrl(&mut batch);
+        assert_eq!(batch.len(), 4);
+        assert!(matches!(batch[0].msg, Msg::MouseDelta { dx: 20, dy: -10 }));
+        assert_eq!(batch[0].tick_ms, Some(12));
+        assert!(matches!(batch[1].msg, Msg::MouseButton { button: 0, down: true }));
+        assert!(matches!(batch[2].msg, Msg::MouseDelta { dx: 30000, dy: 0 }));
+        assert!(matches!(batch[3].msg, Msg::MouseDelta { dx: 10000, dy: 0 }));
     }
 
     #[test]

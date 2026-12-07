@@ -1,4 +1,5 @@
 import Combine
+import GameController
 import SwiftUI
 import UIKit
 
@@ -12,10 +13,12 @@ final class ZoomBadgeState: ObservableObject {
 @MainActor
 final class ScreenController: ObservableObject {
     @Published var zoomed = false
+    @Published var capturingMouse = false
     let zoomBadge = ZoomBadgeState()
     weak var view: RemoteScreenView?
 
     func resetZoom() { view?.resetZoom() }
+    func startMouseLock() { view?.startMouseLock() }
     /// Before wheel steps: in direct mode the host cursor goes to the last tapped spot so
     /// Windows scrolls the pane under the finger, not wherever the mouse was.
     func prepareWheel() { view?.prepareWheel() }
@@ -56,7 +59,14 @@ final class RemoteScreenView: UIView {
         }
     }
     var cursorGlyph: CursorGlyph? { didSet { updateCursor() } }
-    var cursorVisible = true { didSet { if cursorVisible != oldValue { updateCursor() } } }
+    var cursorVisible = true {
+        didSet {
+            if cursorVisible != oldValue {
+                updateCursor()
+                syncAutoMouseLock()
+            }
+        }
+    }
     var cursorMetaKind = 0
     var toggleKeyboardHandler: () -> Void = {}
     /// After a gesture's click went out: armed key bar modifiers come up.
@@ -72,7 +82,15 @@ final class RemoteScreenView: UIView {
     /// Keyboard frame in the screen's coordinate space.
     var keyboardFrame: CGRect? { didSet { if keyboardFrame != oldValue { setNeedsLayout() } } }
     var isActive = false
-    var inputEnabled = false { didSet { if oldValue && !inputEnabled { cancelInput() } } }
+    var inputEnabled = false {
+        didSet {
+            if oldValue && !inputEnabled {
+                cancelInput()
+            } else if !oldValue && inputEnabled {
+                syncAutoMouseLock()
+            }
+        }
+    }
     weak var modifiers: KeyModifiers?
     weak var controller: ScreenController?
 
@@ -85,6 +103,76 @@ final class RemoteScreenView: UIView {
 
     private var canSendInput: Bool {
         inputEnabled && model?.canSendSessionInput == true && UIApplication.shared.applicationState == .active
+    }
+
+    private weak var mouseLock: MouseLockController?
+    private var autoMouseLock = AutoMouseLockPolicy()
+    var canCaptureMouse: Bool {
+        canSendInput && isActive && video.isHost(self) && window?.isKeyWindow == true
+    }
+
+    func mouseLockText(_ zh: String, _ en: String) -> String { model?.tr(zh, en) ?? en }
+
+    func noteLockedMouseInteraction() {
+        if pendingWin != nil { pendingWinUsed = true }
+    }
+
+    func reportLockUnavailable() {
+        onToast(mouseLockText("请让本应用独占 iPad 全屏后再锁定鼠标。", "Use the app full screen on iPad to lock the mouse."))
+    }
+
+    private func syncAutoMouseLock() {
+        switch autoMouseLock.onCursorVisibilityChanged(cursorVisible: cursorVisible, isLocked: mouseLock != nil) {
+        case .none:
+            break
+        case .engageAuto:
+            startMouseLock(automatic: true)
+        case .releaseAuto:
+            mouseLock?.stop(userInitiated: false)
+        }
+    }
+
+    func startMouseLock(automatic: Bool = false) {
+        guard canCaptureMouse, mouseLock == nil, let model, let window,
+              let presenter = window.rootViewController, presenter.presentedViewController == nil else { return }
+        guard let mouse = GCMouse.current ?? GCMouse.mice().first, mouse.mouseInput != nil else {
+            if !automatic {
+                onToast(mouseLockText("请先连接支持相对移动的外接鼠标。", "Connect a mouse that supports relative movement first."))
+            }
+            return
+        }
+        guard let scene = window.windowScene, scene.pointerLockState != nil, !AppModel.isWindowed(scene) else {
+            if !automatic {
+                reportLockUnavailable()
+            }
+            return
+        }
+        cancelInput()
+        modifiers?.releaseAll()
+        let token = model.sessionGeneration
+        let lock = MouseLockController(screen: self, mouse: mouse, silentOnUnavailable: automatic) { [weak model] in
+            model?.matchesSessionToken(token) == true
+        }
+        mouseLock = lock
+        autoMouseLock.noteLockStarted(automatic: automatic)
+        controller?.capturingMouse = true
+        lock.didFinish = { [weak self, weak model] userInitiated in
+            guard let self else { return }
+            self.mouseLock = nil
+            if model?.matchesSessionToken(token) == true {
+                self.autoMouseLock.noteLockFinished(userInitiated: userInitiated, cursorVisible: self.cursorVisible)
+                self.releaseHardwareKeys()
+            } else {
+                self.autoMouseLock.resetForNewSession()
+                self.stopKeyRepeat()
+                self.heldKeys.removeAll()
+                self.pendingWin = nil
+            }
+            self.controller?.capturingMouse = false
+            self.updateCursor()
+        }
+        updateCursor()
+        presenter.present(lock, animated: false)
     }
 
     // Local view of the picture.
@@ -449,7 +537,7 @@ final class RemoteScreenView: UIView {
             systemPointerHidden = hideSystemPointer
             pointerInteraction?.invalidate()
         }
-        guard hoverFrame == nil, let position, let pos = toScreen(position) else {
+        guard mouseLock == nil, hoverFrame == nil, let position, let pos = toScreen(position) else {
             cursorLayer.isHidden = true
             fallbackCursorLayer.isHidden = true
             return
@@ -866,6 +954,7 @@ final class RemoteScreenView: UIView {
     /// The picture changes or the view goes away: every gesture, pen stroke, pointer button and
     /// hardware key in progress ends.
     func cancelInput() {
+        mouseLock?.stop()
         endPencilHover()
         stopScrollMomentum()
         directCursorFadeTimer?.invalidate()

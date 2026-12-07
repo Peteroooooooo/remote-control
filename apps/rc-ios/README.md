@@ -41,13 +41,24 @@ is not guaranteed; upgrading the iOS app does not upgrade the PC.
 - Settings: device name, persistent system / light / dark appearance, primary self-hosted
   relay, collapsible read-only network check with a copyable report, and manual check for newer
   `ios-v*` releases on GitHub.
-- In the background the host pauses the picture. iOS gives an app about 30 s before it is
-  suspended; coming back within 3 minutes resumes the session, after that it ends.
+- For a 3D viewport, choose **More → Lock External Mouse** with a mouse connected and the iPad app full screen. Press **Esc** or tap **Unlock Mouse** to return to normal input. See the [hardware checks](TESTING-MOUSE-LOCK.md).
+- In fullscreen, use **More → Picture in Picture** to keep watching the live desktop in a system
+  window while using another app. PiP never starts automatically and does not turn on remote sound.
+  Without active PiP, the host pauses the picture in the background. Closing PiP while away starts
+  the usual three-minute disconnect timeout; iOS may suspend the app sooner. See the
+  [PiP device checklist](TESTING-PIP.md).
 - iPad extras: hardware keyboard keys repeat while held and defer Cmd→Win to avoid system
   shortcut leaks, the Magic Keyboard trackpad or a mouse drives the PC pointer (primary /
   secondary / middle / side buttons, edge auto-pan when zoomed, two-finger scroll at cursor),
   Apple Pencil owns the gesture while touching with coalesced 240 Hz samples, pressure, tilt,
   cancel support, and double-tap eraser toggle.
+- Siri / Spotlight / Shortcuts: mutually remembered computers appear as Chinese Siri phrases and
+  Spotlight actions for opening the default display or restoring the recent workspace. The app
+  persists only a local membership UUID, computer ID, stable display ID, and a salted window
+  fingerprint; it never persists credentials, relay URLs, or HWNDs. Entry actions bring the app to
+  the foreground and wait for the existing consent, current-display, and first-frame gates. If the
+  host no longer reports a unique matching display or window, the action stops safely in the live
+  preview.
 
 Sideloaded iOS builds cannot self-install IPAs, so the update check opens the GitHub Release
 page in Safari.

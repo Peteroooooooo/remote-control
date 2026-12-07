@@ -26,15 +26,19 @@ use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::Gdi::{
-            BLACK_BRUSH, BeginPaint, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, HBRUSH, InvalidateRect,
-            MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
+            BLACK_BRUSH, BeginPaint, ClientToScreen, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, HBRUSH,
+            InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
         },
         System::{LibraryLoader::GetModuleHandleW, Threading::{AttachThreadInput, GetCurrentThreadId}},
         UI::{
             HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi},
-            Input::KeyboardAndMouse::{
-                GetAsyncKeyState, GetFocus, GetKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, ReleaseCapture,
-                SetCapture, SetFocus, VK_CONTROL, VK_END, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+            Input::{
+                GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTDEVICE_FLAGS,
+                RAWINPUTHEADER, RID_INPUT, RIDEV_REMOVE, RIM_TYPEMOUSE, RegisterRawInputDevices,
+                KeyboardAndMouse::{
+                    GetAsyncKeyState, GetFocus, GetKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, ReleaseCapture,
+                    SetCapture, SetFocus, VK_CONTROL, VK_END, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+                },
             },
             WindowsAndMessaging::*,
         },
@@ -104,6 +108,8 @@ const WM_APP_RELEASE: u32 = WM_APP + 1;
 const WM_APP_CURSOR: u32 = WM_APP + 2;
 /// Posted by `toggle_fullscreen()` when called off the UI thread.
 const WM_APP_FULLSCREEN: u32 = WM_APP + 3;
+/// Posted by `toggle_mouse_lock()` or the keyboard hook (`Ctrl+Alt+Shift+M`).
+const WM_APP_MOUSE_LOCK: u32 = WM_APP + 4;
 /// Maximum cached cursor images kept on the viewer (LRU).
 const MAX_CURSORS: usize = 512;
 
@@ -193,6 +199,12 @@ static NO_DISPLAY: AtomicBool = AtomicBool::new(false);
 /// Until then, `picture_proc` paints a clean dark canvas in `WM_PAINT` so the
 /// uninitialized child window never shows solid white or lets background windows bleed through.
 static HAS_FRAME: AtomicBool = AtomicBool::new(false);
+/// User manually toggled relative mouse lock (game look mode) on.
+static MOUSE_LOCK_MANUAL: AtomicBool = AtomicBool::new(false);
+/// True while Raw Input (`WM_INPUT`) + `ClipCursor` relative mouse lock is currently engaged.
+static MOUSE_LOCK_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Suppresses automatic mouse lock after an explicit user unlock until the host cursor reappears.
+static AUTO_LOCK_SUPPRESSED: AtomicBool = AtomicBool::new(false);
 
 pub fn mark_frame_shown() {
     HAS_FRAME.store(true, Ordering::Release);
@@ -520,8 +532,12 @@ pub fn remote_cursor(m: Msg) {
                     image.hot_y
                 );
                 c.set_cursor_shape(id, image);
+                AUTO_LOCK_SUPPRESSED.store(false, Ordering::Relaxed);
             }
-            Msg::CursorUse { id } => c.set_cursor_use(id),
+            Msg::CursorUse { id } => {
+                c.set_cursor_use(id);
+                AUTO_LOCK_SUPPRESSED.store(false, Ordering::Relaxed);
+            }
             Msg::CursorHidden => {
                 if !matches!(c.shown, Shown::Hidden) {
                     log!("cursor hidden");
@@ -800,6 +816,7 @@ fn toggle_fullscreen_on_ui(hwnd: HWND) {
         }
     }
     place_picture(hwnd);
+    sync_mouse_lock();
     crate::toolbar::refresh();
 }
 
@@ -863,6 +880,200 @@ fn should_hide_cursor(is_fullscreen: bool) -> bool {
     is_fullscreen
 }
 
+/// Decides whether relative mouse lock (`WM_INPUT` + `ClipCursor`) should be active.
+/// Engages either on explicit manual toggle (windowed or fullscreen) or automatically
+/// in fullscreen when the remote host hides the cursor (typical for FPS / 3D games),
+/// unless the user explicitly unlocked until the remote cursor reappears.
+fn should_lock_mouse(
+    can_capture: bool,
+    has_popup: bool,
+    manual: bool,
+    is_fullscreen: bool,
+    cursor_hidden: bool,
+    auto_suppressed: bool,
+) -> bool {
+    can_capture && !has_popup && (manual || (is_fullscreen && cursor_hidden && !auto_suppressed))
+}
+
+/// Splits an arbitrary `i32` raw mouse delta into `i16` chunks without dropping counts.
+fn split_raw_delta(mut dx: i32, mut dy: i32) -> impl Iterator<Item = (i16, i16)> {
+    std::iter::from_fn(move || {
+        if dx == 0 && dy == 0 {
+            return None;
+        }
+        let sx = dx.clamp(i16::MIN as i32, i16::MAX as i32);
+        let sy = dy.clamp(i16::MIN as i32, i16::MAX as i32);
+        dx -= sx;
+        dy -= sy;
+        Some((sx as i16, sy as i16))
+    })
+}
+
+pub fn mouse_lock_active() -> bool {
+    MOUSE_LOCK_ACTIVE.load(Ordering::Relaxed)
+}
+
+pub fn toggle_mouse_lock() {
+    let hwnd = hwnd();
+    if hwnd.is_invalid() {
+        return;
+    }
+    // Always post asynchronously so callers inside `toolbar::with(...)` never re-enter
+    // toolbar's RefCell borrow when `sync_mouse_lock` queries `has_popup()` / `refresh()`.
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_APP_MOUSE_LOCK, WPARAM(0), LPARAM(0));
+    }
+}
+
+pub fn request_sync_mouse_lock() {
+    let h = PICTURE.load(Ordering::Relaxed);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(h as *mut _)), WM_APP_CURSOR, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn host_cursor_hidden() -> bool {
+    matches!(CURSORS.lock().unwrap().shown, Shown::Hidden)
+}
+
+fn clip_rect_for_picture(pic: HWND) -> Option<RECT> {
+    if pic.is_invalid() {
+        return None;
+    }
+    let mut c = RECT::default();
+    unsafe {
+        GetClientRect(pic, &mut c).ok()?;
+        let w = c.right - c.left;
+        let h = c.bottom - c.top;
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let mut center = windows::Win32::Foundation::POINT { x: w / 2, y: h / 2 };
+        if !ClientToScreen(pic, &mut center).as_bool() {
+            return None;
+        }
+        Some(RECT { left: center.x, top: center.y, right: center.x + 1, bottom: center.y + 1 })
+    }
+}
+
+fn register_raw_mouse(pic: HWND, enable: bool) {
+    let rid = RAWINPUTDEVICE {
+        usUsagePage: 0x01,
+        usUsage: 0x02,
+        dwFlags: if enable { RAWINPUTDEVICE_FLAGS(0) } else { RIDEV_REMOVE },
+        hwndTarget: if enable { pic } else { HWND::default() },
+    };
+    unsafe {
+        if let Err(e) = RegisterRawInputDevices(&[rid], size_of::<RAWINPUTDEVICE>() as u32) {
+            log!("raw mouse {} failed: {e}", if enable { "register" } else { "unregister" });
+        }
+    }
+}
+
+fn disengage_mouse_lock() {
+    if MOUSE_LOCK_ACTIVE.swap(false, Ordering::Relaxed) {
+        unsafe {
+            let _ = ClipCursor(None);
+        }
+        register_raw_mouse(HWND::default(), false);
+        log!("mouse lock off");
+        refresh_cursor(picture());
+        crate::toolbar::refresh();
+    }
+}
+
+fn sync_mouse_lock() {
+    let pic = picture();
+    let can_capture = active() && !pic.is_invalid() && unsafe { GetFocus() } == pic;
+    let want = should_lock_mouse(
+        can_capture,
+        crate::toolbar::has_popup() || crate::toolbar::has_modal_popup(),
+        MOUSE_LOCK_MANUAL.load(Ordering::Relaxed),
+        fullscreen(),
+        host_cursor_hidden(),
+        AUTO_LOCK_SUPPRESSED.load(Ordering::Relaxed),
+    );
+    if want {
+        if let Some(r) = clip_rect_for_picture(pic) {
+            let was_active = MOUSE_LOCK_ACTIVE.swap(true, Ordering::Relaxed);
+            if !was_active {
+                register_raw_mouse(pic, true);
+                log!("mouse lock on");
+            }
+            unsafe {
+                let _ = ClipCursor(Some(&r));
+            }
+            if !was_active {
+                refresh_cursor(pic);
+                crate::toolbar::refresh();
+            }
+        }
+    } else {
+        disengage_mouse_lock();
+    }
+}
+
+fn toggle_mouse_lock_on_ui() {
+    if !input() {
+        return;
+    }
+    if MOUSE_LOCK_ACTIVE.load(Ordering::Relaxed) || MOUSE_LOCK_MANUAL.load(Ordering::Relaxed) {
+        MOUSE_LOCK_MANUAL.store(false, Ordering::Relaxed);
+        if host_cursor_hidden() {
+            AUTO_LOCK_SUPPRESSED.store(true, Ordering::Relaxed);
+        }
+        send(Msg::ReleaseAll);
+        ROUTER.with_borrow_mut(KeyRouter::clear);
+        disengage_mouse_lock();
+    } else {
+        AUTO_LOCK_SUPPRESSED.store(false, Ordering::Relaxed);
+        MOUSE_LOCK_MANUAL.store(true, Ordering::Relaxed);
+        if !captured() {
+            capture();
+        }
+        let pic = picture();
+        if !pic.is_invalid() && unsafe { GetFocus() } != pic {
+            unsafe {
+                let _ = SetFocus(Some(pic));
+            }
+        }
+        sync_mouse_lock();
+    }
+}
+
+fn handle_raw_input(lparam: LPARAM) {
+    if !MOUSE_LOCK_ACTIVE.load(Ordering::Relaxed) || !active() || crate::toolbar::has_popup() {
+        return;
+    }
+    let mut raw: RAWINPUT = unsafe { std::mem::zeroed() };
+    let mut size = size_of::<RAWINPUT>() as u32;
+    let res = unsafe {
+        GetRawInputData(
+            HRAWINPUT(lparam.0 as *mut _),
+            RID_INPUT,
+            Some(&mut raw as *mut RAWINPUT as *mut std::ffi::c_void),
+            &mut size,
+            size_of::<RAWINPUTHEADER>() as u32,
+        )
+    };
+    if res == u32::MAX || raw.header.dwType != RIM_TYPEMOUSE.0 {
+        return;
+    }
+    let mouse = unsafe { raw.data.mouse };
+    if (mouse.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0) != 0 {
+        return;
+    }
+    if mouse.lLastX == 0 && mouse.lLastY == 0 {
+        return;
+    }
+    set_host_cursor(None);
+    for (dx, dy) in split_raw_delta(mouse.lLastX, mouse.lLastY) {
+        send(Msg::MouseDelta { dx, dy });
+    }
+}
+
 /// In windowed mode (hook off), keep `Win` and `Win+<key>` chords local so
 /// pressing `Win`, `Win+D`, or `Win+Shift+S` never leaks a Start Menu tap to the host.
 fn is_local_win_chord(vk: u32, pressed: bool, win_down: bool) -> bool {
@@ -905,6 +1116,7 @@ fn capture() {
     }
     log!("input captured");
     show_title(hwnd());
+    sync_mouse_lock();
     refresh_cursor(pic);
 }
 
@@ -921,6 +1133,11 @@ fn release() {
     if let Some(s) = STATE.get() {
         s.captured.store(false, Ordering::Relaxed);
     }
+    MOUSE_LOCK_MANUAL.store(false, Ordering::Relaxed);
+    if host_cursor_hidden() {
+        AUTO_LOCK_SUPPRESSED.store(true, Ordering::Relaxed);
+    }
+    disengage_mouse_lock();
     send(Msg::ReleaseAll);
     ROUTER.with_borrow_mut(KeyRouter::clear);
     remove_hook();
@@ -942,6 +1159,8 @@ pub fn release_remote_keys() {
 /// Toolbar popups stay open (they are owned non-topmost windows, so other apps
 /// cover them naturally while local screenshot tools can capture them cleanly).
 fn deactivate() {
+    MOUSE_LOCK_MANUAL.store(false, Ordering::Relaxed);
+    disengage_mouse_lock();
     send(Msg::ReleaseAll);
     ROUTER.with_borrow_mut(KeyRouter::clear);
     remove_hook();
@@ -1050,6 +1269,10 @@ fn set_cursor(lparam: LPARAM) -> bool {
     if (lparam.0 & 0xffff) as u32 != HTCLIENT || local || crate::toolbar::has_modal_popup() || crate::toolbar::has_popup() {
         return false;
     }
+    if MOUSE_LOCK_ACTIVE.load(Ordering::Relaxed) {
+        unsafe { SetCursor(None) };
+        return true;
+    }
     let (res, to_destroy) = remote_hcursor();
     let handled = match res {
         Some(h) => {
@@ -1132,11 +1355,17 @@ fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
             }
             true
         }
+        Route::ToggleMouseLock => {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_APP_MOUSE_LOCK, WPARAM(0), LPARAM(0));
+            }
+            true
+        }
     }
 }
 
 fn mouse_move(hwnd: HWND, lparam: LPARAM) {
-    if !active() || crate::toolbar::has_popup() {
+    if !active() || crate::toolbar::has_popup() || MOUSE_LOCK_ACTIVE.load(Ordering::Relaxed) {
         return;
     }
     let (x, y) = to_stream(hwnd, lparam);
@@ -1179,7 +1408,9 @@ fn button(pic: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
         }
         return;
     }
-    mouse_move(pic, lparam);
+    if !MOUSE_LOCK_ACTIVE.load(Ordering::Relaxed) {
+        mouse_move(pic, lparam);
+    }
     unsafe {
         if pressed {
             SetCapture(pic);
@@ -1218,6 +1449,10 @@ fn key(wparam: WPARAM, lparam: LPARAM, pressed: bool) -> bool {
     }
     if hotkey && vk == 'Z' as u32 {
         release();
+        return true;
+    }
+    if hotkey && vk == 'M' as u32 {
+        toggle_mouse_lock_on_ui();
         return true;
     }
     if pressed && vk == VK_END.0 as u32 && down(VK_CONTROL) && down(VK_MENU) {
@@ -1329,6 +1564,10 @@ unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         }
     }
     match msg {
+        WM_INPUT => {
+            handle_raw_input(lparam);
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
         WM_MOUSEMOVE => mouse_move(hwnd, lparam),
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP
         | WM_XBUTTONDOWN | WM_XBUTTONUP => {
@@ -1396,8 +1635,12 @@ unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             }
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
-        WM_SETFOCUS => install_hook(),
+        WM_SETFOCUS => {
+            install_hook();
+            sync_mouse_lock();
+        }
         WM_KILLFOCUS => {
+            disengage_mouse_lock();
             send(Msg::ReleaseAll);
             ROUTER.with_borrow_mut(KeyRouter::clear);
             remove_hook();
@@ -1421,6 +1664,7 @@ unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 let (_, to_destroy) = remote_hcursor();
                 destroy_cursors(to_destroy);
             }
+            sync_mouse_lock();
             refresh_cursor(hwnd);
             let leftover = {
                 let mut c = CURSORS.lock().unwrap();
@@ -1573,11 +1817,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         },
         WM_APP_RELEASE => release(),
         WM_APP_FULLSCREEN => toggle_fullscreen_on_ui(hwnd),
+        WM_APP_MOUSE_LOCK => toggle_mouse_lock_on_ui(),
         WM_SIZE => {
             if wparam.0 == SIZE_MINIMIZED as usize {
                 crate::toolbar::dismiss();
             }
             place_picture(hwnd);
+            sync_mouse_lock();
             invalidate_caption(hwnd);
             crate::toolbar::follow();
             crate::quality::follow_window(hwnd);
@@ -1588,6 +1834,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         WM_MOVE => {
+            sync_mouse_lock();
             crate::toolbar::follow();
             crate::quality::follow_window(hwnd);
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -1619,6 +1866,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             crate::quality::follow_window(hwnd);
         }
         WM_DESTROY => {
+            MOUSE_LOCK_MANUAL.store(false, Ordering::Relaxed);
+            disengage_mouse_lock();
             remove_hook();
             *RESIZE_WAKE.lock().unwrap() = None;
             WINDOW.store(0, Ordering::Relaxed);
@@ -1642,7 +1891,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 #[cfg(test)]
 mod tests {
-    use super::{is_local_win_chord, should_hide_cursor, should_install_hook, viewer_cursor_target_size};
+    use super::{
+        is_local_win_chord, should_hide_cursor, should_install_hook, should_lock_mouse, split_raw_delta,
+        viewer_cursor_target_size,
+    };
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LWIN, VK_RWIN};
 
     #[test]
@@ -1688,5 +1940,25 @@ mod tests {
         // Key releases of non-Win keys still pass through so held remote keys never stick.
         assert!(!is_local_win_chord('S' as u32, false, true));
         assert!(!is_local_win_chord('S' as u32, true, false));
+    }
+
+    #[test]
+    fn mouse_lock_policy_and_delta_splitting() {
+        // Fullscreen + hidden remote cursor automatically engages lock unless suppressed.
+        assert!(should_lock_mouse(true, false, false, true, true, false));
+        assert!(!should_lock_mouse(true, false, false, true, true, true));
+        assert!(!should_lock_mouse(true, false, false, false, true, false));
+        // Manual lock works even in windowed mode when cursor is visible.
+        assert!(should_lock_mouse(true, false, true, false, false, false));
+        // Toolbar popup or unfocused window always disengages lock.
+        assert!(!should_lock_mouse(false, false, true, true, true, false));
+        assert!(!should_lock_mouse(true, true, true, true, true, false));
+
+        assert_eq!(split_raw_delta(0, 0).collect::<Vec<_>>(), vec![]);
+        assert_eq!(split_raw_delta(15, -22).collect::<Vec<_>>(), vec![(15, -22)]);
+        assert_eq!(
+            split_raw_delta(40_000, -40_000).collect::<Vec<_>>(),
+            vec![(i16::MAX, i16::MIN), (40_000 - i16::MAX as i32, -40_000 - i16::MIN as i32)]
+        );
     }
 }

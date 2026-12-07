@@ -30,6 +30,8 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSRequiresIPhoneOS: true
+        UIBackgroundModes:
+          - audio
         UILaunchScreen: {}
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
@@ -64,9 +66,11 @@ targets:
       - sdk: SystemConfiguration.framework
       - sdk: Network.framework
       - sdk: CoreFoundation.framework
+      - sdk: GameController.framework
       - sdk: VideoToolbox.framework
       - sdk: AVFoundation.framework
       - sdk: CoreMedia.framework
+      - sdk: AVKit.framework
       - sdk: libresolv.tbd
   RemoteControlTests:
     type: bundle.unit-test

@@ -197,6 +197,8 @@ fun FullscreenScreen(
     onInstallVirtualDisplayDriver: () -> Unit,
     onTogglePrivacyScreen: () -> Unit = {},
     onToggleAutoPrivacy: () -> Unit = {},
+    mouseLocked: Boolean = false,
+    onToggleMouseLock: () -> Unit = {},
     onMouseMove: (Float, Float) -> Unit,
     onMouseButton: (Int, Boolean) -> Unit,
     onPen: (Int, Float, Float, Float, Int, Int, Int) -> Unit,
@@ -1528,8 +1530,81 @@ fun FullscreenScreen(
                                 vertical = if (compactPopover) 10.dp else 14.dp,
                             ),
                         )
+
+                        MenuHairline()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .liquidPress(pressedScale = 0.98f) {
+                                    onMenuExpandedChange(false)
+                                    onToggleMouseLock()
+                                }
+                                .padding(
+                                    horizontal = 16.dp,
+                                    vertical = if (compactPopover) 10.dp else 12.dp,
+                                ),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (mouseLocked) {
+                                        if (s.isEn) "Unlock Mouse (Game Look)" else "解锁鼠标（游戏视角）"
+                                    } else {
+                                        if (s.isEn) "Lock Mouse (Game Look)" else "锁定鼠标（游戏视角）"
+                                    },
+                                    color = Color.White,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    text = if (s.isEn) {
+                                        "External mouse relative turn · Esc to unlock"
+                                    } else {
+                                        "外接鼠标无限转向 · 按 Esc 解锁"
+                                    },
+                                    color = Color(0x99EBEBF5),
+                                    fontSize = 11.sp,
+                                )
+                            }
+                            if (mouseLocked) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(c.accent.copy(alpha = 0.28f))
+                                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                                ) {
+                                    Text(
+                                        text = if (s.isEn) "ON" else "已锁定",
+                                        color = c.accent,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
+            }
+        }
+
+        if (mouseLocked) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 10.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0xB314161D))
+                    .liquidPress(pressedScale = 0.95f) { onToggleMouseLock() }
+                    .padding(horizontal = 14.dp, vertical = 7.dp),
+            ) {
+                Text(
+                    text = if (s.isEn) "Unlock Mouse (Esc)" else "解锁鼠标 (Esc)",
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                )
             }
         }
 

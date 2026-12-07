@@ -9,6 +9,7 @@ import android.os.Bundle
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.View
 import android.view.WindowManager
 import android.widget.EditText
 import androidx.activity.ComponentActivity
@@ -156,7 +157,9 @@ class MainActivity : ComponentActivity() {
             BackHandler(enabled = state.layer != AppLayer.Devices) {
                 when (state.layer) {
                     AppLayer.Fullscreen -> {
-                        if (fullscreenMenuOpen) {
+                        if (pointerCaptureActive) {
+                            togglePointerCapture()
+                        } else if (fullscreenMenuOpen) {
                             fullscreenMenuOpen = false
                         } else {
                             vm.returnToHub()
@@ -339,6 +342,8 @@ class MainActivity : ComponentActivity() {
                                     onInstallVirtualDisplayDriver = { vm.installVirtualDisplayDriver() },
                                     onTogglePrivacyScreen = { vm.togglePrivacyScreen() },
                                     onToggleAutoPrivacy = { vm.toggleAutoPrivacy() },
+                                    mouseLocked = pointerCaptureActive,
+                                    onToggleMouseLock = { togglePointerCapture() },
                                     onMouseMove = { x, y -> vm.sendMouseMove(x, y) },
                                     onMouseButton = { b, d -> vm.sendMouseButton(b, d) },
                                     onPen = { phase, x, y, p, tx, ty, fl -> vm.sendPen(phase, x, y, p, tx, ty, fl) },
@@ -353,6 +358,10 @@ class MainActivity : ComponentActivity() {
                                 )
                             }
                         }
+                    }
+
+                    LaunchedEffect(state.layer, state.cursorVisible) {
+                        syncPointerCapture(state.layer, state.cursorVisible)
                     }
 
                     val incomingAsk = if (state.layer != AppLayer.Devices) {
@@ -485,6 +494,168 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private var pointerCaptureActive by mutableStateOf(false)
+    private val pointerCapture = com.rc.android.ui.PointerCaptureStateMachine()
+    private var captureListenerAttached = false
+    private var capturedMouseButtons = 0
+    private var capturedFallbackPrimaryDown = false
+
+    private fun hasExternalMouse(): Boolean =
+        InputDevice.getDeviceIds().any { id ->
+            val dev = InputDevice.getDevice(id)
+            dev != null && !dev.isVirtual && dev.supportsSource(InputDevice.SOURCE_MOUSE)
+        }
+
+    private fun ensureCaptureView(): View? {
+        val target = findViewById<View>(android.R.id.content) ?: return null
+        if (!captureListenerAttached) {
+            target.setOnCapturedPointerListener { _, ev -> handleCapturedPointerEvent(ev) }
+            captureListenerAttached = true
+        }
+        return target
+    }
+
+    private fun releaseCapturedMouseButtons() {
+        val map = arrayOf(
+            MotionEvent.BUTTON_PRIMARY to 0,
+            MotionEvent.BUTTON_SECONDARY to 1,
+            MotionEvent.BUTTON_TERTIARY to 2,
+            MotionEvent.BUTTON_BACK to 3,
+            MotionEvent.BUTTON_FORWARD to 4,
+        )
+        for ((bit, idx) in map) {
+            if ((capturedMouseButtons and bit) != 0) {
+                vm.sendMouseButton(idx, false)
+            }
+        }
+        if (capturedFallbackPrimaryDown) {
+            vm.sendMouseButton(0, false)
+            capturedFallbackPrimaryDown = false
+        }
+        capturedMouseButtons = 0
+        pointerCapture.resetRemainders()
+    }
+
+    private fun syncPointerCapture(layer: AppLayer, cursorVisible: Boolean) {
+        val target = ensureCaptureView() ?: return
+        val decision = pointerCapture.evaluate(
+            isFullscreen = layer == AppLayer.Fullscreen,
+            hasWindowFocus = hasWindowFocus(),
+            cursorVisible = cursorVisible,
+            editTextFocused = currentFocus is EditText,
+            hasExternalMouse = hasExternalMouse(),
+        )
+        if (decision.shouldCapture) {
+            if (!target.hasPointerCapture()) {
+                target.isFocusable = true
+                target.isFocusableInTouchMode = true
+                target.requestFocus()
+                target.requestPointerCapture()
+            }
+        } else if (target.hasPointerCapture()) {
+            pointerCapture.markExpectedRelease()
+            target.releasePointerCapture()
+        }
+    }
+
+    private fun togglePointerCapture() {
+        val target = ensureCaptureView() ?: return
+        val currentlyCaptured = pointerCaptureActive || target.hasPointerCapture()
+        if (!currentlyCaptured && !hasExternalMouse()) {
+            val en = com.rc.android.ui.resolveRcStrings(vm.ui.value.appLanguage).isEn
+            vm.showToast(if (en) "Connect an external mouse first" else "请先连接外接鼠标")
+            return
+        }
+        val shouldCapture = pointerCapture.toggle(
+            currentlyCaptured = currentlyCaptured,
+            cursorVisible = vm.ui.value.cursorVisible,
+        )
+        if (shouldCapture) {
+            syncPointerCapture(vm.ui.value.layer, vm.ui.value.cursorVisible)
+        } else if (target.hasPointerCapture()) {
+            target.releasePointerCapture()
+        } else {
+            pointerCaptureActive = false
+        }
+    }
+
+    private fun handleCapturedPointerEvent(ev: MotionEvent): Boolean {
+        if (vm.ui.value.layer != AppLayer.Fullscreen) return false
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_CANCEL -> {
+                releaseCapturedMouseButtons()
+                return true
+            }
+            MotionEvent.ACTION_SCROLL -> {
+                val v = (ev.getAxisValue(MotionEvent.AXIS_VSCROLL) * 120f).toInt()
+                val h = (ev.getAxisValue(MotionEvent.AXIS_HSCROLL) * 120f).toInt()
+                if (v != 0) vm.sendWheel(v, horizontal = false)
+                if (h != 0) vm.sendWheel(h, horizontal = true)
+                return true
+            }
+            MotionEvent.ACTION_MOVE, MotionEvent.ACTION_HOVER_MOVE -> {
+                // Only treat true relative mouse sources as deltas; ignore captured touchpads (absolute coords).
+                if (ev.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) {
+                    var rawX = 0f
+                    var rawY = 0f
+                    for (i in 0 until ev.historySize) {
+                        rawX += ev.getHistoricalX(i)
+                        rawY += ev.getHistoricalY(i)
+                    }
+                    rawX += ev.x
+                    rawY += ev.y
+                    val (dx, dy) = pointerCapture.accumulateDelta(rawX, rawY)
+                    if (dx != 0 || dy != 0) {
+                        vm.sendMouseDelta(dx, dy)
+                    }
+                }
+                return true
+            }
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP,
+            MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
+                val mask = ev.buttonState
+                val changed = mask xor capturedMouseButtons
+                if (changed != 0) {
+                    val map = arrayOf(
+                        MotionEvent.BUTTON_PRIMARY to 0,
+                        MotionEvent.BUTTON_SECONDARY to 1,
+                        MotionEvent.BUTTON_TERTIARY to 2,
+                        MotionEvent.BUTTON_BACK to 3,
+                        MotionEvent.BUTTON_FORWARD to 4,
+                    )
+                    for ((bit, idx) in map) {
+                        if ((changed and bit) != 0) {
+                            vm.sendMouseButton(idx, (mask and bit) != 0)
+                        }
+                    }
+                    capturedMouseButtons = mask
+                } else if (mask == 0) {
+                    // Fallback for non-standard Bluetooth mice that report buttonState == 0 on DOWN/UP.
+                    if (ev.actionMasked == MotionEvent.ACTION_DOWN && !capturedFallbackPrimaryDown) {
+                        capturedFallbackPrimaryDown = true
+                        vm.sendMouseButton(0, true)
+                    } else if (ev.actionMasked == MotionEvent.ACTION_UP && capturedFallbackPrimaryDown) {
+                        capturedFallbackPrimaryDown = false
+                        vm.sendMouseButton(0, false)
+                    }
+                }
+                return true
+            }
+        }
+        return true
+    }
+
+    override fun onPointerCaptureChanged(hasCapture: Boolean) {
+        super.onPointerCaptureChanged(hasCapture)
+        pointerCaptureActive = hasCapture
+        pointerCapture.onCaptureChanged(hasCapture, vm.ui.value.cursorVisible)
+        if (!hasCapture) {
+            capturedMouseButtons = 0
+            capturedFallbackPrimaryDown = false
+            vm.releaseAllInput()
+        }
+    }
+
     private fun isNightMode(): Boolean =
         (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
 
@@ -513,7 +684,14 @@ class MainActivity : ComponentActivity() {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
             applySystemBars(vm.ui.value.layer, isEffectiveDark())
+            syncPointerCapture(vm.ui.value.layer, vm.ui.value.cursorVisible)
         } else {
+            findViewById<View>(android.R.id.content)?.let { v ->
+                if (v.hasPointerCapture()) {
+                    pointerCapture.markExpectedRelease()
+                    v.releasePointerCapture()
+                }
+            }
             vm.releaseAllInput()
         }
     }
@@ -542,6 +720,17 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_ESCAPE) {
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                val shouldUnlock = event.repeatCount == 0 && pointerCaptureActive
+                if (pointerCapture.consumeEscapeDown(event.repeatCount, pointerCaptureActive)) {
+                    if (shouldUnlock) togglePointerCapture()
+                    return true
+                }
+            } else if (event.action == KeyEvent.ACTION_UP && pointerCapture.consumeEscapeUp()) {
+                return true
+            }
+        }
         val device = event.device
         if (com.rc.android.ui.shouldForwardHardwareKeyToRemote(
                 isFullscreen = vm.ui.value.layer == AppLayer.Fullscreen,
