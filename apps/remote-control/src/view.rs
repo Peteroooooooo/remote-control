@@ -1059,6 +1059,11 @@ impl Route {
     }
 }
 
+/// Whether the display a window was pinned to is still one of the host's.
+fn still_there(list: &[crate::proto::MonitorDesc], pinned: &str) -> bool {
+    list.iter().any(|m| m.id == pinned)
+}
+
 fn is_handoff_close(conn: &Connection) -> bool {
     matches!(
         conn.close_reason(),
@@ -1184,7 +1189,16 @@ fn spawn_ctrl_read(
                         .map(|m| format!("{} {}x{} at ({}, {})", m.name, m.width, m.height, m.x, m.y))
                         .collect();
                     log!("host displays: {} (streaming {})", names.join("; "), current as u32 + 1);
-                    window::set_monitors(current as usize, &list);
+                    match window::pinned_display() {
+                        Some(pin) if !still_there(&list, &pin) => {
+                            // Its display is gone (a virtual one was closed, or a
+                            // monitor was unplugged): the host would show this
+                            // window some other display, so close instead.
+                            log!("display {pin} is gone; closing this window");
+                            window::disconnect();
+                        }
+                        _ => window::set_monitors(current as usize, &list),
+                    }
                 }
                 m @ (Msg::CursorShape { .. } | Msg::CursorUse { .. } | Msg::CursorHidden) => window::remote_cursor(m),
                 Msg::CursorPos { visible, x, y } => {
@@ -2854,6 +2868,23 @@ mod tests {
             buf = &buf[4 + len..];
         }
         out
+    }
+
+    #[test]
+    fn a_pinned_window_closes_only_when_its_display_is_gone() {
+        let mon = |id: &str| crate::proto::MonitorDesc {
+            name: id.into(),
+            id: id.into(),
+            width: 1920,
+            height: 1080,
+            hz: 60,
+            is_virtual: true,
+            slot: 1,
+            ..Default::default()
+        };
+        assert!(still_there(&[mon("\\.\\DISPLAY1"), mon("virt-1")], "virt-1"));
+        assert!(!still_there(&[mon("\\.\\DISPLAY1")], "virt-1"));
+        assert!(!still_there(&[], "virt-1"));
     }
 
     #[test]
