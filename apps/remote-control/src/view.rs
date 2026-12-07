@@ -361,8 +361,14 @@ pub fn detach_display(display: String, label: String) {
     let _ = std::thread::Builder::new().name("pop-out".into()).spawn(move || {
         if let Err(e) = detach_in(&display, &label) {
             log!("open a window for {label}: {e:#}");
+            window::mark_failed(&display);
         }
     });
+}
+
+/// A display id as part of a file name: the host's device names carry `\`.
+fn file_safe(id: &str) -> String {
+    id.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).take(64).collect()
 }
 
 fn detach_in(display: &str, label: &str) -> Result<()> {
@@ -405,9 +411,11 @@ fn detach_in(display: &str, label: &str) -> Result<()> {
         args.push("--relay-only".into());
     }
     log!("a window for {title}: {}", args.join(" "));
-    // The window's own output goes to `popout.log`, as the lobby's windows have
-    // theirs: a window that dies at once leaves the reason there, not nowhere.
-    let mut out = std::fs::File::create(spec.key.with_file_name("popout.log"))?;
+    // The window's own output goes to `popout-<display>.log`, as the lobby's
+    // windows have theirs: a window that dies at once leaves the reason there,
+    // and a second display's window does not truncate the first one's.
+    let name = format!("popout-{}.log", file_safe(display));
+    let mut out = std::fs::File::create(spec.key.with_file_name(name))?;
     let spawned = std::process::Command::new(crate::install::live_exe()?)
         .args(&args)
         .stdin(std::process::Stdio::null())

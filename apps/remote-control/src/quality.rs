@@ -568,9 +568,14 @@ fn stamp() -> Option<std::time::SystemTime> {
     std::fs::metadata(path()).and_then(|m| m.modified()).ok()
 }
 
-/// The picture in the file is not this window's: take it and ask the host for
-/// it. 线路 is not taken: a window keeps the route it was opened with. A device
-/// without a line is back at the defaults, which is a choice too.
+/// The file's picture is not this window's: one of the four settings the
+/// windows share differs. 线路 is not one of them: a window keeps its route.
+fn takes(now: &Choice, file: &Choice) -> bool {
+    now.res != file.res || now.fps != file.fps || now.mbps != file.mbps || now.sharp != file.sharp
+}
+
+/// Take the file's picture and ask the host for it. A device without a line is
+/// back at the defaults, which is a choice too.
 fn reload(device: &str) -> bool {
     let want = load(device).unwrap_or_default();
     let mut g = STATE.lock().unwrap();
@@ -579,8 +584,7 @@ fn reload(device: &str) -> bool {
     if !s.save {
         return false;
     }
-    let now = s.choice;
-    if now.res == want.res && now.fps == want.fps && now.mbps == want.mbps && now.sharp == want.sharp {
+    if !takes(&s.choice, &want) {
         return false;
     }
     s.choice.res = want.res;
@@ -640,6 +644,17 @@ mod tests {
         let before_line = Choice { sharp: true, ..before_sharp };
         assert_eq!(Choice::parse("abc\t720\t30\t5\t1"), Some(("abc", before_line)));
         assert_eq!(Choice::parse("abc\t720\t30\t5\t1\t2"), None);
+    }
+
+    #[test]
+    fn a_picture_from_another_window_leaves_the_route_alone() {
+        let mine = Choice { res: Res::Short(1080), fps: 60, mbps: 20, sharp: true, relay_only: true };
+        assert!(!takes(&mine, &mine));
+        assert!(!takes(&mine, &Choice { relay_only: false, ..mine }), "线路 is each window's own");
+        assert!(takes(&mine, &Choice { fps: 30, ..mine }));
+        assert!(takes(&mine, &Choice { sharp: false, ..mine }));
+        assert!(takes(&mine, &Choice { res: Res::Native, ..mine }));
+        assert!(takes(&mine, &Choice { mbps: 5, ..mine }));
     }
 
     #[test]
