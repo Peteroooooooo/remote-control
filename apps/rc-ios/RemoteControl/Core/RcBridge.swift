@@ -45,11 +45,12 @@ final class RcBridge {
             RcBridge.sessionMain(ctx, token: token) { $0.onWindows(s) }
         }
         cb.on_app_icon = { ctx, token, key, png, len in
-            // Decode off the main queue; icons and thumbnails arrive in bursts. UIImage(data:)
-            // only parses the header, so force the pixel decode here.
+            // Decode and normalize off the main queue; icons and thumbnails arrive in bursts.
+            // UIImage(data:) only parses the header, so force the pixel decode here.
             guard let png, len > 0, let image = RcBridge.decodedImage(Data(bytes: png, count: len)) else { return }
+            let dock = RcBridge.normalizedDockImage(from: image)
             let k = RcBridge.str(key)
-            RcBridge.sessionMain(ctx, token: token) { $0.onAppIcon(k, image: image) }
+            RcBridge.sessionMain(ctx, token: token) { $0.onAppIcon(k, image: image, dockImage: dock) }
         }
         cb.on_window_thumb = { ctx, token, hwnd, png, len in
             guard let png, len > 0, let image = RcBridge.decodedImage(Data(bytes: png, count: len)) else { return }
@@ -101,6 +102,10 @@ final class RcBridge {
             let s = RcBridge.str(message)
             RcBridge.sessionMain(ctx, token: token) { $0.onVdisplayError(s) }
         }
+        cb.on_privacy_screen_state = { ctx, token, on, error, allowed in
+            let e = RcBridge.str(error)
+            RcBridge.sessionMain(ctx, token: token) { $0.onPrivacyScreenState(on: on, error: e, allowed: allowed) }
+        }
         cb.on_vdisplay_pref = { ctx, token, json in
             let s = RcBridge.str(json)
             RcBridge.sessionMain(ctx, token: token) { $0.onVdisplayPref(s) }
@@ -133,6 +138,8 @@ final class RcBridge {
     func setLanTargets(_ csv: String) { rc_set_broadcasts(csv) }
     func setLocalSubnets(_ csv: String) { rc_set_local_subnets(csv) }
     func setDeviceName(_ name: String) { rc_set_device_name(name) }
+    func setSelfForm(_ form: Int) { rc_set_self_form(Int32(clamping: form)) }
+    func renameDevice(id: String, alias: String) { rc_rename_device(id, alias) }
     func triggerScan() { rc_trigger_scan() }
     func setPrimaryRelay(_ url: String) { rc_set_primary_relay(url) }
     func removeOwnRelay(_ url: String) { rc_remove_own_relay(url) }
@@ -153,13 +160,21 @@ final class RcBridge {
     /// Returns an error text, or nil on success.
     func connect(id: String, fitW: Int, fitH: Int, fps: Int, relayOnly: Bool,
                  screenW: Int = 1920, screenH: Int = 1080, screenHz: Int = 60,
-                 watchWindows: Int = 2, sessionToken: UInt64 = 0) -> String? {
-        let err = RcBridge.take(rc_connect(
-            id, Int32(clamping: fitW), Int32(clamping: fitH), Int32(clamping: fps), relayOnly,
-            Int32(clamping: screenW), Int32(clamping: screenH), Int32(clamping: screenHz),
-            UInt8(min(max(watchWindows, 0), 2)), sessionToken
-        ))
-        return err.isEmpty ? nil : err
+                 watchWindows: Int = 2, sessionToken: UInt64 = 0, displayOverride: String? = nil) -> String? {
+        func open(_ display: UnsafePointer<CChar>?) -> String? {
+            let err = RcBridge.take(rc_connect(
+                id, Int32(clamping: fitW), Int32(clamping: fitH), Int32(clamping: fps), relayOnly,
+                Int32(clamping: screenW), Int32(clamping: screenH), Int32(clamping: screenHz),
+                UInt8(min(max(watchWindows, 0), 2)), sessionToken, display
+            ))
+            return err.isEmpty ? nil : err
+        }
+        if let displayOverride { return displayOverride.withCString { open($0) } }
+        return open(nil)
+    }
+
+    func confirmInitialDisplay(sessionToken: UInt64) -> Bool {
+        rc_confirm_initial_display(sessionToken)
     }
 
     func setRelayOnly(_ on: Bool) { rc_set_relay_only(on) }
@@ -185,6 +200,14 @@ final class RcBridge {
     /// `hwnd` 0 goes back to the whole desktop.
     func focusWindow(_ hwnd: UInt64) { rc_focus_window(hwnd) }
 
+    func focusWindowForPreview(_ hwnd: UInt64, sessionToken: UInt64) {
+        rc_focus_window_for_preview(sessionToken, hwnd)
+    }
+
+    func finishLivePreviewFocus(sessionToken: UInt64) {
+        rc_finish_live_preview_focus(sessionToken)
+    }
+
     func createVirtualDisplay(id: String, followController: Bool, width: Int, height: Int,
                               hz: Int, markHasAuto: Bool, isAutoKind: Bool) {
         rc_create_virtual_display(id, followController, Int32(clamping: width), Int32(clamping: height),
@@ -193,6 +216,8 @@ final class RcBridge {
 
     func closeVirtualDisplay(_ id: String) { rc_close_virtual_display(id) }
     func installVirtualDisplayDriver() { rc_install_virtual_display_driver() }
+    func setPrivacyScreen(_ on: Bool) { rc_set_privacy_screen(on) }
+    func setAutoPrivacy(id: String, on: Bool) { rc_set_auto_privacy(id, on) }
 
     func setQuality(fitW: Int, fitH: Int, shortSide: Int, fps: Int, kbps: Int, autoFps: Bool) {
         rc_set_quality(Int32(fitW), Int32(fitH), Int32(shortSide), Int32(fps), Int32(kbps), false, autoFps)
@@ -270,5 +295,15 @@ final class RcBridge {
     static func decodedImage(_ data: Data) -> UIImage? {
         guard let image = UIImage(data: data) else { return nil }
         return image.preparingForDisplay() ?? image
+    }
+
+    /// Normalizes a decoded Windows app icon into a 128×128 macOS-style dock tile on the calling thread.
+    static func normalizedDockImage(from image: UIImage) -> UIImage {
+        guard let cg = image.cgImage,
+              let normCG = DockIconNormalizer.normalize(cg) else {
+            return image
+        }
+        let wrapped = UIImage(cgImage: normCG, scale: 2.0, orientation: .up)
+        return wrapped.preparingForDisplay() ?? wrapped
     }
 }

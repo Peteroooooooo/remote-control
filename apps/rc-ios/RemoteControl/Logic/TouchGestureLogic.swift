@@ -4,8 +4,13 @@ import Foundation
 let gestureLongPressMs: Int64 = 350
 let trackpadDoubleTapWindowMs: Int64 = 190
 let trackpadDoubleTapLiftMaxMs: Int64 = 260
+let directDoubleTapWindowMs: Int64 = 280
+let directDoubleTapMaxDistDp: CGFloat = 44
 let twoFingerTapMaxMs: Int64 = 270
 let threeFingerTapMaxMs: Int64 = 280
+let scrollFlingMaxIdleMs: Int64 = 55
+let scrollFlingStaggeredLiftMaxMs: Int64 = 120
+let scrollFlingMinVelocityPtPerMs: CGFloat = 0.45
 
 enum PadGesture {
     case pending, trackpadMove, tapDragArmed, dragging, longPressed
@@ -33,6 +38,11 @@ protocol TrackpadCallbacks: AnyObject {
     func onToggleKeyboard()
     func schedulePendingTapFlush(token: Int64, delayMs: Int64)
     func cancelPendingTapFlush()
+    func onScrollFling(vx: CGFloat, vy: CGFloat)
+}
+
+extension TrackpadCallbacks {
+    func onScrollFling(vx: CGFloat, vy: CGFloat) {}
 }
 
 /// Pure laptop Precision Touchpad state machine.
@@ -78,6 +88,7 @@ final class TrackpadGestureController {
     private var multiStartSpan: CGFloat = 0
     private var prevCentroid: CGPoint?
     private var prevPinchSpan: CGFloat = 0
+    private var twoFingerTapEligible = false
     private let scrollEmitter: TwoFingerScrollEmitter
 
     init(
@@ -147,6 +158,7 @@ final class TrackpadGestureController {
         leftButtonDown = false
         prevCentroid = nil
         prevPinchSpan = 0
+        twoFingerTapEligible = false
         scrollEmitter.reset()
 
         if let tap = pendingTap {
@@ -190,6 +202,10 @@ final class TrackpadGestureController {
         if pressed.count >= 3 {
             releaseLeftIfHeld()
             let centroid = centroidOf(pressed)
+            if mode == .twoPinchLocal || mode == .twoScroll || mode == .longPressed {
+                mode = .done
+                return false
+            }
             if mode != .threePending && mode != .done {
                 mode = .threePending
                 multiDownMs = nowMs
@@ -207,6 +223,7 @@ final class TrackpadGestureController {
             let span = distance(pressed[0], pressed[1])
             switch mode {
             case .pending, .trackpadMove, .tapDragArmed, .dragging, .longPressed:
+                twoFingerTapEligible = mode == .pending && (nowMs &- downTime) <= twoFingerTapLimitMs
                 mode = .twoPending
                 multiDownMs = nowMs
                 multiStartCentroid = centroid
@@ -226,9 +243,14 @@ final class TrackpadGestureController {
                         )
                     } else {
                         mode = .twoScroll
-                        scrollEmitter.reset()
+                        scrollEmitter.reset(nowMs: multiDownMs)
                         let delta = displacement(from: multiStartCentroid, to: centroid)
-                        scrollEmitter.feed(dx: delta.x, dy: delta.y, sendWheel: { delta, horizontal in self.callbacks.sendWheel(delta: delta, horizontal: horizontal) })
+                        scrollEmitter.feed(
+                            dx: delta.x,
+                            dy: delta.y,
+                            nowMs: nowMs,
+                            sendWheel: { delta, horizontal in self.callbacks.sendWheel(delta: delta, horizontal: horizontal) }
+                        )
                     }
                     prevCentroid = centroid
                     prevPinchSpan = span
@@ -242,7 +264,12 @@ final class TrackpadGestureController {
             case .twoScroll:
                 if let prev = prevCentroid {
                     let delta = displacement(from: prev, to: centroid)
-                    scrollEmitter.feed(dx: delta.x, dy: delta.y, sendWheel: { delta, horizontal in self.callbacks.sendWheel(delta: delta, horizontal: horizontal) })
+                    scrollEmitter.feed(
+                        dx: delta.x,
+                        dy: delta.y,
+                        nowMs: nowMs,
+                        sendWheel: { delta, horizontal in self.callbacks.sendWheel(delta: delta, horizontal: horizontal) }
+                    )
                 }
                 prevCentroid = centroid
                 prevPinchSpan = span
@@ -257,7 +284,10 @@ final class TrackpadGestureController {
         case .twoPending, .threePending:
             // Wait for the remaining finger to lift so the tap completes.
             break
-        case .twoPinchLocal, .twoScroll:
+        case .twoPinchLocal:
+            mode = .done
+        case .twoScroll:
+            scrollEmitter.markTwoFingerScrollEnded(nowMs: nowMs)
             mode = .done
         case .done, .longPressed:
             break
@@ -319,7 +349,7 @@ final class TrackpadGestureController {
             callbacks.sendMouseButton(button: 1, down: false)
             callbacks.onReleaseModifiers()
         case .twoPending:
-            if (upMs &- multiDownMs) <= twoFingerTapLimitMs {
+            if twoFingerTapEligible && (upMs &- multiDownMs) <= twoFingerTapLimitMs {
                 callbacks.onRightClickHaptic()
                 callbacks.onRippleAtCursor(isRight: true)
                 let cursor = callbacks.currentCursor()
@@ -333,8 +363,14 @@ final class TrackpadGestureController {
                 callbacks.onThreeFingerHaptic()
                 callbacks.onToggleKeyboard()
             }
-        case .twoPinchLocal, .twoScroll, .done:
-            break
+        case .twoScroll:
+            if let v = scrollEmitter.flingVelocity(upMs: upMs) {
+                callbacks.onScrollFling(vx: v.x, vy: v.y)
+            }
+        case .twoPinchLocal, .done:
+            if let v = scrollEmitter.flingVelocity(upMs: upMs) {
+                callbacks.onScrollFling(vx: v.x, vy: v.y)
+            }
         }
         mode = .done
     }
@@ -342,6 +378,7 @@ final class TrackpadGestureController {
     /// Called during cleanup (the Kotlin coroutine's `finally`) if a gesture is cancelled mid-gesture.
     func onGestureFinally() {
         releaseLeftIfHeld()
+        scrollEmitter.reset()
         mode = .done
     }
 
@@ -366,22 +403,32 @@ protocol DirectCallbacks: AnyObject {
     func onRipple(pos: CGPoint, isRight: Bool)
     func onReleaseModifiers()
     func onToggleKeyboard()
+    func onScrollFling(vx: CGFloat, vy: CGFloat)
+}
+
+extension DirectCallbacks {
+    func onScrollFling(vx: CGFloat, vy: CGFloat) {}
 }
 
 /// Pure Direct Touch state machine using mouse and wheel on any display.
 /// - A single-finger tap (lift before 350 ms) left-clicks at the finger position.
+/// - Rapid consecutive taps within `doubleTapWindowMs` and `doubleTapMaxDistPx` anchor to the first
+///   tap's coordinate and boost drag slop so touchscreen double/triple-clicks hit the exact target.
 /// - Moving past `touchSlop` immediately starts a left-button drag.
 /// - Holding still for 350 ms right-clicks on lift and never switches to a drag.
 /// - A two-finger tap right-clicks at the midpoint.
-/// - A parallel two-finger drag scrolls naturally on both axes, even when zoomed in. On entry
-///   the cursor moves once to the initial midpoint so Windows scrolls the pane under the fingers.
+/// - A parallel two-finger drag scrolls naturally on both axes with inertial fling on lift, even
+///   when zoomed in. On entry the cursor moves once to the initial midpoint so Windows scrolls the
+///   pane under the fingers.
 /// - A two-finger pinch zooms and pans the canvas.
 /// - A three-finger tap toggles the keyboard bar.
 final class DirectGestureController {
     private let touchSlop: CGFloat
+    private let doubleTapMaxDistPx: CGFloat
     private unowned let callbacks: DirectCallbacks
     private let densityScale: CGFloat
     private let longPressTimeoutMs: Int64
+    private let doubleTapWindowMs: Int64
     private let twoFingerTapLimitMs: Int64
     private let threeFingerTapLimitMs: Int64
 
@@ -389,6 +436,10 @@ final class DirectGestureController {
     private(set) var leftButtonDown = false
 
     private var startPos = CGPoint.zero
+    private var tapTargetPos = CGPoint.zero
+    private var isMultiTapCandidate = false
+    private var lastTapAnchorPos: CGPoint?
+    private var lastTapUpMs: Int64 = 0
     private var downMs: Int64 = 0
     private var lastDragPos = CGPoint.zero
     private var multiDownMs: Int64 = 0
@@ -396,6 +447,7 @@ final class DirectGestureController {
     private var multiStartSpan: CGFloat = 0
     private var prevCentroid: CGPoint?
     private var prevSpan: CGFloat = 0
+    private var twoFingerTapEligible = false
     private let scrollEmitter: TwoFingerScrollEmitter
 
     init(
@@ -404,13 +456,17 @@ final class DirectGestureController {
         callbacks: DirectCallbacks,
         densityScale: CGFloat = 1,
         longPressTimeoutMs: Int64 = gestureLongPressMs,
+        doubleTapWindowMs: Int64 = directDoubleTapWindowMs,
+        doubleTapMaxDistPx: CGFloat? = nil,
         twoFingerTapMaxMs twoFingerTapLimitMs: Int64 = twoFingerTapMaxMs,
         threeFingerTapMaxMs threeFingerTapLimitMs: Int64 = threeFingerTapMaxMs
     ) {
         self.touchSlop = touchSlop
+        self.doubleTapMaxDistPx = doubleTapMaxDistPx ?? (directDoubleTapMaxDistDp * max(densityScale, 1))
         self.callbacks = callbacks
         self.densityScale = densityScale
         self.longPressTimeoutMs = longPressTimeoutMs
+        self.doubleTapWindowMs = doubleTapWindowMs
         self.twoFingerTapLimitMs = twoFingerTapLimitMs
         self.threeFingerTapLimitMs = threeFingerTapLimitMs
         scrollEmitter = TwoFingerScrollEmitter(densityScale: densityScale)
@@ -428,13 +484,28 @@ final class DirectGestureController {
         leftButtonDown = false
         prevCentroid = nil
         prevSpan = 0
+        twoFingerTapEligible = false
         scrollEmitter.reset()
+
+        if let anchor = lastTapAnchorPos,
+           nowMs >= lastTapUpMs,
+           (nowMs &- lastTapUpMs) <= doubleTapWindowMs,
+           distance(pos, anchor) <= doubleTapMaxDistPx {
+            tapTargetPos = anchor
+            isMultiTapCandidate = true
+        } else {
+            tapTargetPos = pos
+            isMultiTapCandidate = false
+            lastTapAnchorPos = nil
+        }
         mode = .pending
     }
 
     func onLongPressTimeout() {
         guard mode == .pending else { return }
         mode = .hold
+        isMultiTapCandidate = false
+        lastTapAnchorPos = nil
         callbacks.onHoldBuzz()
         callbacks.onRipple(pos: startPos, isRight: true)
     }
@@ -448,7 +519,13 @@ final class DirectGestureController {
 
         if pressed.count >= 3 {
             releaseDragIfHeld()
+            isMultiTapCandidate = false
+            lastTapAnchorPos = nil
             let centroid = centroidOf(pressed)
+            if mode == .twoPinch || mode == .twoScroll || mode == .hold {
+                mode = .done
+                return false
+            }
             if mode != .three && mode != .done {
                 mode = .three
                 multiDownMs = nowMs
@@ -462,10 +539,13 @@ final class DirectGestureController {
 
         if pressed.count == 2 {
             releaseDragIfHeld()
+            isMultiTapCandidate = false
+            lastTapAnchorPos = nil
             let centroid = midpoint(pressed[0], pressed[1])
             let span = distance(pressed[0], pressed[1])
             switch mode {
             case .pending, .drag, .hold:
+                twoFingerTapEligible = mode == .pending && (nowMs &- downMs) <= twoFingerTapLimitMs
                 mode = .twoPending
                 multiDownMs = nowMs
                 multiStartCentroid = centroid
@@ -485,10 +565,15 @@ final class DirectGestureController {
                         )
                     } else {
                         mode = .twoScroll
-                        scrollEmitter.reset()
+                        scrollEmitter.reset(nowMs: multiDownMs)
                         callbacks.onMouseTo(pos: multiStartCentroid)
                         let delta = displacement(from: multiStartCentroid, to: centroid)
-                        scrollEmitter.feed(dx: delta.x, dy: delta.y, sendWheel: { delta, horizontal in self.callbacks.sendWheel(delta: delta, horizontal: horizontal) })
+                        scrollEmitter.feed(
+                            dx: delta.x,
+                            dy: delta.y,
+                            nowMs: nowMs,
+                            sendWheel: { delta, horizontal in self.callbacks.sendWheel(delta: delta, horizontal: horizontal) }
+                        )
                     }
                     prevCentroid = centroid
                     prevSpan = span
@@ -502,7 +587,12 @@ final class DirectGestureController {
             case .twoScroll:
                 if let prev = prevCentroid {
                     let delta = displacement(from: prev, to: centroid)
-                    scrollEmitter.feed(dx: delta.x, dy: delta.y, sendWheel: { delta, horizontal in self.callbacks.sendWheel(delta: delta, horizontal: horizontal) })
+                    scrollEmitter.feed(
+                        dx: delta.x,
+                        dy: delta.y,
+                        nowMs: nowMs,
+                        sendWheel: { delta, horizontal in self.callbacks.sendWheel(delta: delta, horizontal: horizontal) }
+                    )
                 }
                 prevCentroid = centroid
                 prevSpan = span
@@ -515,9 +605,13 @@ final class DirectGestureController {
         let pos = pressed[0]
         switch mode {
         case .pending:
-            if distance(pos, startPos) > touchSlop {
+            let effectiveSlop = isMultiTapCandidate ? CGFloat(Float(touchSlop) * 1.75) : touchSlop
+            if distance(pos, startPos) > effectiveSlop {
+                let downPos = tapTargetPos
                 mode = .drag
-                callbacks.onMouseTo(pos: startPos)
+                isMultiTapCandidate = false
+                lastTapAnchorPos = nil
+                callbacks.onMouseTo(pos: downPos)
                 callbacks.sendMouseButton(button: 0, down: true)
                 leftButtonDown = true
                 lastDragPos = pos
@@ -532,7 +626,10 @@ final class DirectGestureController {
             }
         case .hold, .twoPending, .three, .done:
             break
-        case .twoPinch, .twoScroll:
+        case .twoPinch:
+            mode = .done
+        case .twoScroll:
+            scrollEmitter.markTwoFingerScrollEnded(nowMs: nowMs)
             mode = .done
         }
         return false
@@ -541,12 +638,15 @@ final class DirectGestureController {
     private func finishOnAllUp(upMs: Int64) {
         switch mode {
         case .pending:
-            callbacks.onRipple(pos: startPos, isRight: false)
-            callbacks.onMouseTo(pos: startPos)
+            lastTapAnchorPos = tapTargetPos
+            lastTapUpMs = upMs
+            callbacks.onRipple(pos: tapTargetPos, isRight: false)
+            callbacks.onMouseTo(pos: tapTargetPos)
             callbacks.sendMouseButton(button: 0, down: true)
             callbacks.sendMouseButton(button: 0, down: false)
             callbacks.onReleaseModifiers()
         case .drag:
+            lastTapAnchorPos = nil
             if leftButtonDown {
                 callbacks.onMouseTo(pos: lastDragPos)
                 callbacks.sendMouseButton(button: 0, down: false)
@@ -555,12 +655,14 @@ final class DirectGestureController {
                 callbacks.onReleaseModifiers()
             }
         case .hold:
+            lastTapAnchorPos = nil
             callbacks.onMouseTo(pos: startPos)
             callbacks.sendMouseButton(button: 1, down: true)
             callbacks.sendMouseButton(button: 1, down: false)
             callbacks.onReleaseModifiers()
         case .twoPending:
-            if (upMs &- multiDownMs) <= twoFingerTapLimitMs {
+            lastTapAnchorPos = nil
+            if twoFingerTapEligible && (upMs &- multiDownMs) <= twoFingerTapLimitMs {
                 callbacks.onHoldBuzz()
                 callbacks.onRipple(pos: multiStartCentroid, isRight: true)
                 callbacks.onMouseTo(pos: multiStartCentroid)
@@ -569,18 +671,30 @@ final class DirectGestureController {
                 callbacks.onReleaseModifiers()
             }
         case .three:
+            lastTapAnchorPos = nil
             if (upMs &- multiDownMs) <= threeFingerTapLimitMs {
                 callbacks.onThreeFingerHaptic()
                 callbacks.onToggleKeyboard()
             }
-        case .twoPinch, .twoScroll, .done:
-            break
+        case .twoScroll:
+            lastTapAnchorPos = nil
+            if let v = scrollEmitter.flingVelocity(upMs: upMs) {
+                callbacks.onScrollFling(vx: v.x, vy: v.y)
+            }
+        case .twoPinch, .done:
+            lastTapAnchorPos = nil
+            if let v = scrollEmitter.flingVelocity(upMs: upMs) {
+                callbacks.onScrollFling(vx: v.x, vy: v.y)
+            }
         }
         mode = .done
     }
 
     func onGestureFinally() {
         releaseDragIfHeld()
+        isMultiTapCandidate = false
+        lastTapAnchorPos = nil
+        scrollEmitter.reset()
         mode = .done
     }
 
@@ -594,32 +708,86 @@ final class DirectGestureController {
 }
 
 // Keep Kotlin's single-precision intermediate results at gesture and integer emission thresholds.
-private final class TwoFingerScrollEmitter {
+final class TwoFingerScrollEmitter {
     private let densityScale: CGFloat
     private var scrollAccumX: CGFloat = 0
     private var scrollAccumY: CGFloat = 0
+    private var lastSampleMs: Int64?
+    private var lastMoveMs: Int64?
+    private var scrollEndMs: Int64?
+    private var velX: Float = 0
+    private var velY: Float = 0
 
     init(densityScale: CGFloat) {
         self.densityScale = densityScale
     }
 
-    func reset() {
+    func reset(nowMs: Int64? = nil) {
         scrollAccumX = 0
         scrollAccumY = 0
+        lastSampleMs = nowMs
+        lastMoveMs = nil
+        scrollEndMs = nil
+        velX = 0
+        velY = 0
     }
 
-    func feed(dx: CGFloat, dy: CGFloat, sendWheel: (Int, Bool) -> Void) {
+    /// Snapshots the end of two-finger contact when one finger lifts slightly before the other (`2 -> 1 -> 0`).
+    func markTwoFingerScrollEnded(nowMs: Int64) {
+        guard let moveMs = lastMoveMs else { return }
+        if (nowMs &- moveMs) <= scrollFlingMaxIdleMs {
+            scrollEndMs = nowMs
+        } else {
+            velX = 0
+            velY = 0
+            lastMoveMs = nil
+            scrollEndMs = nil
+        }
+    }
+
+    func feed(dx: CGFloat, dy: CGFloat, nowMs: Int64? = nil, sendWheel: (Int, Bool) -> Void) {
         var effDx = Float(dx)
         var effDy = Float(dy)
         if abs(effDy) >= abs(effDx) * 1.5 {
+            if abs(effDy) >= abs(effDx) * 2.0 {
+                scrollAccumX = 0
+                velX = 0
+            }
             effDx = 0
         } else if abs(effDx) >= abs(effDy) * 1.5 {
+            if abs(effDx) >= abs(effDy) * 2.0 {
+                scrollAccumY = 0
+                velY = 0
+            }
             effDy = 0
+        }
+        if let now = nowMs {
+            if let prev = lastSampleMs {
+                let dt = Float(max(now &- prev, 1))
+                let instVx = effDx / dt
+                let instVy = effDy / dt
+                if velX * instVx < 0 { velX = 0 }
+                if velY * instVy < 0 { velY = 0 }
+                let alpha: Float = (velX == 0 && velY == 0) ? 1.0 : 0.45
+                velX = velX * (1 - alpha) + instVx * alpha
+                velY = velY * (1 - alpha) + instVy * alpha
+            }
+            lastSampleMs = now
+            if effDx != 0 || effDy != 0 {
+                lastMoveMs = now
+            }
         }
         let scale = max(Float(densityScale), 0.01)
         let unitsPerDp: Float = 4.5
         let unitsY = (effDy / scale) * unitsPerDp
         let unitsX = (-effDx / scale) * unitsPerDp
+        // Immediate direction reversal: discard opposing residual so reverse scroll has zero dead-zone lag.
+        if unitsY != 0 && unitsY * Float(scrollAccumY) < 0 {
+            scrollAccumY = 0
+        }
+        if unitsX != 0 && unitsX * Float(scrollAccumX) < 0 {
+            scrollAccumX = 0
+        }
         scrollAccumY = CGFloat(Float(scrollAccumY) + unitsY)
         scrollAccumX = CGFloat(Float(scrollAccumX) + unitsX)
         if abs(scrollAccumY) >= 20 {
@@ -632,6 +800,82 @@ private final class TwoFingerScrollEmitter {
             scrollAccumX = CGFloat(Float(scrollAccumX) - Float(step))
             sendWheel(step, true)
         }
+    }
+
+    /// Returns initial fling velocity (in points/ms) if the fingers lifted while actively scrolling fast enough.
+    func flingVelocity(upMs: Int64) -> CGPoint? {
+        defer {
+            velX = 0
+            velY = 0
+            lastMoveMs = nil
+            scrollEndMs = nil
+        }
+        guard let moveMs = lastMoveMs else { return nil }
+        if let endMs = scrollEndMs {
+            guard (upMs &- endMs) <= scrollFlingStaggeredLiftMaxMs else { return nil }
+        } else {
+            guard (upMs &- moveMs) <= scrollFlingMaxIdleMs else { return nil }
+        }
+        let scale = max(Float(densityScale), 0.01)
+        let normSpeed = hypot(velX, velY) / scale
+        guard normSpeed >= Float(scrollFlingMinVelocityPtPerMs) else { return nil }
+        // Cap maximum initial fling speed to prevent runaway scrolling.
+        let maxNormSpeed: Float = 4.8
+        let clampRatio = normSpeed > maxNormSpeed ? (maxNormSpeed / normSpeed) : 1.0
+        return CGPoint(x: CGFloat(velX * clampRatio), y: CGFloat(velY * clampRatio))
+    }
+}
+
+/// Pure-logic inertial scroll momentum engine driven frame-by-frame after a two-finger scroll fling.
+final class ScrollMomentumEngine {
+    private let emitter: TwoFingerScrollEmitter
+    private let densityScale: CGFloat
+    private(set) var vx: CGFloat = 0
+    private(set) var vy: CGFloat = 0
+    private(set) var isActive = false
+
+    init(densityScale: CGFloat = 1) {
+        self.densityScale = densityScale
+        self.emitter = TwoFingerScrollEmitter(densityScale: densityScale)
+    }
+
+    func start(vx: CGFloat, vy: CGFloat) {
+        let scale = max(densityScale, 0.01)
+        let speed = hypot(vx, vy) / scale
+        guard speed >= scrollFlingMinVelocityPtPerMs else {
+            stop()
+            return
+        }
+        self.vx = vx
+        self.vy = vy
+        self.isActive = true
+        self.emitter.reset()
+    }
+
+    func stop() {
+        vx = 0
+        vy = 0
+        isActive = false
+        emitter.reset()
+    }
+
+    /// Advances inertial scrolling by `dtMs` milliseconds. Returns `true` while momentum continues.
+    @discardableResult
+    func step(dtMs: CGFloat, sendWheel: (Int, Bool) -> Void) -> Bool {
+        guard isActive else { return false }
+        let clampedDt = min(max(dtMs, 1), 50)
+        // Exponential friction decay (~0.92 per 16ms frame).
+        let decay = CGFloat(pow(0.92, Double(clampedDt) / 16.0))
+        vx *= decay
+        vy *= decay
+        let scale = max(densityScale, 0.01)
+        let normSpeed = hypot(vx, vy) / scale
+        if normSpeed < 0.05 {
+            stop()
+            return false
+        }
+        emitter.feed(dx: vx * clampedDt, dy: vy * clampedDt, sendWheel: sendWheel)
+        return true
     }
 }
 

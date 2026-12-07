@@ -3,6 +3,7 @@ import SwiftUI
 /// The square icon at the leading edge of a device card.
 struct DeviceIconTile: View {
     let tone: DeviceStatus.Tone
+    var symbolName: String = "desktopcomputer"
 
     /// Glyph size inside the fixed 48 pt tile.
     private let glyphSize: CGFloat = 22
@@ -28,7 +29,7 @@ struct DeviceIconTile: View {
     }
 
     var body: some View {
-        Image(systemName: "desktopcomputer")
+        Image(systemName: symbolName)
             .font(.system(size: glyphSize, weight: .semibold))
             .foregroundStyle(symbolColor)
             .frame(width: Theme.Size.deviceIcon, height: Theme.Size.deviceIcon)

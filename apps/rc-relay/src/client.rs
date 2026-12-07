@@ -53,14 +53,28 @@ where
         attempts.spawn(async move { future.await.with_context(|| format!("{addr}")) });
     }
     let mut errors = Vec::new();
+    let mut transport_errors_only = true;
     while let Some(res) = attempts.join_next().await {
         match res {
             Ok(Ok(value)) => return Ok(Some(value)),
-            Ok(Err(err)) => errors.push(format!("{err:#}")),
-            Err(err) => errors.push(err.to_string()),
+            Ok(Err(err)) => {
+                transport_errors_only &= err
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(|e| e.is_timeout() || e.is_connect());
+                errors.push(format!("{err:#}"));
+            }
+            Err(err) => {
+                transport_errors_only = false;
+                errors.push(err.to_string());
+            }
         }
     }
-    bail!("{relay}: {}", errors.join("; "))
+    let msg = format!("{relay}: {}", errors.join("; "));
+    if transport_errors_only {
+        Err(anyhow!(msg).context(RelayUnreachable))
+    } else {
+        bail!("{msg}")
+    }
 }
 
 async fn ready_http(
@@ -100,6 +114,17 @@ pub fn eyeballs_order(urls: &[RelayUrl]) -> Vec<RelayUrl> {
     v
 }
 
+#[derive(Debug)]
+pub struct RelayUnreachable;
+
+impl std::fmt::Display for RelayUnreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("could not reach the relay")
+    }
+}
+
+impl std::error::Error for RelayUnreachable {}
+
 /// Runs `call` on every address of a relay, IPv6 first, each next one
 /// [`HEAD_START`] later or as soon as an earlier one could not reach the
 /// relay. The first answer that is not a refusal wins; a refusal counts only
@@ -120,6 +145,7 @@ where
     let mut next = 0;
     let mut refused: Option<(RelayUrl, Refusal)> = None;
     let mut errors = Vec::new();
+    let mut transport_errors_only = true;
     loop {
         if next < order.len() && (set.is_empty() || next > 0) {
             let url = order[next].clone();
@@ -135,13 +161,21 @@ where
         match waited {
             None => continue,
             Some(None) => break,
-            Some(Some(Err(e))) => errors.push(format!("{e}")),
+            Some(Some(Err(e))) => {
+                transport_errors_only = false;
+                errors.push(format!("{e}"));
+            }
             Some(Some(Ok((url, r)))) => match r {
                 Ok(Ok(v)) => return Ok((url, Ok(v))),
                 Ok(Err(r)) => {
                     refused.get_or_insert((url, r));
                 }
-                Err(e) => errors.push(format!("{e:#}")),
+                Err(e) => {
+                    transport_errors_only &= e.is::<RelayUnreachable>()
+                        || e.downcast_ref::<reqwest::Error>()
+                            .is_some_and(|e| e.is_timeout() || e.is_connect());
+                    errors.push(format!("{e:#}"));
+                }
             },
         }
         if set.is_empty() && next >= order.len() {
@@ -150,6 +184,7 @@ where
     }
     match refused {
         Some((url, r)) => Ok((url, Err(r))),
+        None if transport_errors_only => Err(anyhow!(errors.join("; ")).context(RelayUnreachable)),
         None => Err(anyhow!("could not reach the relay: {}", errors.join("; "))),
     }
 }

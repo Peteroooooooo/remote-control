@@ -27,6 +27,6 @@ require_equal("Swift callback initialization", sorted(swift_fields), sorted(c_fi
 
 rust_exports = re.findall(r'extern "C" fn (rc_\w+)\(', rust)
 rust_exports += re.findall(r"^(?:string_call|engine_call)!\((rc_\w+)", rust, re.M)
-c_exports = re.findall(r"^\s*(?:void|char\s*\*)\s*(rc_\w+)\s*\(", header, re.M)
+c_exports = re.findall(r"^\s*(?:void|bool|char\s*\*)\s*(rc_\w+)\s*\(", header, re.M)
 require_equal("Rust / C exports", sorted(rust_exports), sorted(c_exports))
 print(f"{len(c_fields)} callback fields and {len(c_exports)} exported symbols agree")
