@@ -228,4 +228,4 @@ remote-control set revoke <旧运维机ID>
 ## 更新与许可
 
 - 在 **「设置 → 检查更新」** 或运行 `remote-control update` 手动升级（GitHub + CNB 源）。
-- AGPL-3.0 许可证，见 [LICENSE](LICENSE)。社区交流：[LINUX DO](https://linux.do)。
+- AGPL-3.0 许可证，见 [LICENSE](LICENSE)。社区交流：[GitHub Discussions](https://github.com/Peteroooooooo/remote-control/discussions) · [LINUX DO 讨论帖](https://linux.do/t/topic/3226554)。

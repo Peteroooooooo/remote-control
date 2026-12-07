@@ -228,4 +228,4 @@ remote-control set revoke <old-controller-id>
 ## Updating & License
 
 - Check **Settings → Check for Updates** or run `remote-control update` to upgrade manually (GitHub + CNB mirrors).
-- Licensed under AGPL-3.0, see [LICENSE](LICENSE).
+- Licensed under AGPL-3.0, see [LICENSE](LICENSE). Community: [GitHub Discussions](https://github.com/Peteroooooooo/remote-control/discussions).
