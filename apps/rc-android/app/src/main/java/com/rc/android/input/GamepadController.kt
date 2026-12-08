@@ -306,6 +306,7 @@ class GamepadPipeline(
         if (virtualActive && lastVirtualEmitted != virtualState && now - lastVirtualEmitMs >= coalesceIntervalMs) {
             val mask = activeMask()
             val out = virtualState.copy(slot = 0, activeMask = mask)
+            virtualState = out // A hotplug may have changed the mask while the axes were pending.
             lastVirtualEmitted = out
             lastVirtualEmitMs = now
             lastReportedActiveMask = mask
@@ -348,8 +349,8 @@ class GamepadPipeline(
             ry = ry.coerceIn(-32767, 32767),
         )
         val prev = lastVirtualEmitted
+        virtualState = next // The newest sample replaces even a pending move back to the sent state.
         if (prev == next) return
-        virtualState = next
         val buttonsChanged = prev == null || prev.buttons != next.buttons || prev.activeMask != next.activeMask
         val releasedToZero = isAnalogRelease(prev, next)
         val now = clockMs()
