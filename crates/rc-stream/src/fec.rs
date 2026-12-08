@@ -354,23 +354,6 @@ mod tests {
     }
 
     #[test]
-    fn decodes_in_order_without_parity() {
-        let data = frame_bytes(5000);
-        let pkts = encode_frame(3, &data, 1200, 0, 2);
-        let mut a = Assembler::new(Duration::from_millis(100));
-        let now = Instant::now();
-        let mut out = None;
-        for p in &pkts {
-            if let Some(c) = a.push(p, now) {
-                out = Some(c);
-            }
-        }
-        let c = out.expect("complete");
-        assert_eq!(c.data, data);
-        assert!(!c.recovered);
-    }
-
-    #[test]
     fn recovers_from_losses_up_to_parity() {
         let data = frame_bytes(41_666);
         let pkts = encode_frame(5, &data, 1400, 20, 2);
@@ -524,6 +507,9 @@ mod tests {
             let c = out.expect("frame decodes");
             assert_eq!(c.frame, frame);
             assert_eq!(c.data, data);
+            if parity_pct == 0 {
+                assert!(!c.recovered, "in-order frame {frame} needed no recovery");
+            }
         }
     }
 
