@@ -8,6 +8,7 @@
 
 | 文件 | 改动 | 为什么 |
 |---|---|---|
+| `src/endpoint.rs`、`src/socket.rs`、`src/socket/transports{,/ip}.rs` | 正常关闭后释放首选监听 socket，无需等旧连接引用释放；`Builder::prefer_udp_port` 仅对启用的动态 UDP socket 按地址族优先绑定指定端口；被占用时交由系统分配 | Windows 常驻节点重启时保留 LAN/VPN 监听端口；单个地址族冲突不影响另一个，临时主控会话与显式绑定不变 |
 | `src/socket/remote_map/remote_state.rs` | `handle_msg_add_connection`：发起方的新连接，第一条通路是中转时，也给已知的其他中转地址各开一条通路（原版只在第一条是直连时才开） | 一台设备可以同时在两台中转上：自己的公共节点，加上对方的自建中转。原版里第一个包经公共节点到达后，这条连接就再也不会经自建中转走，打不通直连时画面没法改走自建中转 |
 | `src/socket/transports/relay/actor.rs` | `try_send_datagram`：直接按 `item.url` 调用 `active_relay_handle(url)`，不再经 `active_relay_handle_for_endpoint` 重定向到其他已有路由缓存的中转；加回归测试 `test_send_to_second_relay_does_not_redirect` | 访客端先经公共节点收到对方数据包后，公共节点的 `ActiveRelayActor` 会缓存对方路由；之后访客端主动开对方自建中转路径或保活连接时，原版会把发往自建中转的包暗中改发到公共节点，导致永远连不上自建中转且误判路径已打通（2026-11-26 实测） |
 | `src/net_report.rs` | `spawn_qad_probes`：只有该地址族成功收到至少 2 个回包（或全部任务完成）后才清掉 `ipv4_pending`/`ipv6_pending`，不再因单次快速失败或另一地址族抢先完成就提前取消剩余 QAD 探测 | 原版只要 IPv6 先收满 3 个回包且任意 1 个 IPv4 探测失败，就会立刻 cancel 其余所有 IPv4 探测，导致双栈环境下误报 `udp_v4 = false` 或无法判断 `mapping_varies_by_dest` |
