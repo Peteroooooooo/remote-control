@@ -4700,7 +4700,12 @@ async fn guests_loop(sh: Arc<Shared>) {
         }
         let (relays, mut guests, invites) = {
             let st = sh.st.lock().unwrap();
-            (st.settings.relays.clone(), sh.guests(&st), sh.invites(&st))
+            if st.settings.relays.is_empty() {
+                // No lists to publish. Still reconcile previously tracked relays below.
+                (Vec::new(), Vec::new(), Vec::new())
+            } else {
+                (st.settings.relays.clone(), sh.guests(&st), sh.invites(&st))
+            }
         };
         let removed: Vec<Vec<RelayUrl>> = tracked.keys().filter(|r| !relays.contains(r)).cloned().collect();
         for old in removed {
@@ -5038,16 +5043,16 @@ async fn keep_loop(sh: Arc<Shared>) {
             let St { settings, store, peers, .. } = &mut *guard;
             let at_own = net::home_relay(&ep).is_some_and(|h| group_of(settings, &h).is_some());
             for (id, p) in peers.iter_mut() {
-                let want = {
-                    let listed_or_code = store.get(id).is_some() || p.met == Some(Met::Code);
-                    let main = p.conn.as_ref().filter(|c| c.close_reason().is_none());
-                    match main {
-                        Some(c) if !at_own && listed_or_code => their_relay(p, store.get(id)).filter(|r| {
-                            !net::through_relay(c, r) && p.since.is_some_and(|t| t.elapsed() >= KEEP_OPEN)
-                        }),
-                        _ => None,
+                let main = p.conn.as_ref().filter(|c| c.close_reason().is_none());
+                let want = main.filter(|_| !at_own).and_then(|c| {
+                    let saved = store.get(id);
+                    if saved.is_none() && p.met != Some(Met::Code) {
+                        return None;
                     }
-                };
+                    their_relay(p, saved).filter(|r| {
+                        !net::through_relay(c, r) && p.since.is_some_and(|t| t.elapsed() >= KEEP_OPEN)
+                    })
+                });
                 if let (Some(r), Some(k)) = (&want, &mut p.keeper)
                     && k.relay == *r
                     && k.conn.close_reason().is_none()

@@ -689,7 +689,12 @@ impl CaptureLoop {
                         let _ = unsafe { audio_client.Stop() };
                         return Ok(());
                     }
-                    let latest = default_render_rate(&enumerator);
+                    // Process loopback with Opus uses neither the default endpoint ID nor its mix rate.
+                    let latest = if !using_process_loopback || cur_lossless {
+                        default_render_rate(&enumerator)
+                    } else {
+                        None
+                    };
                     if !using_process_loopback
                         && latest.as_ref().map(|(id, _)| id.as_str()) != cur_id.as_deref()
                     {
