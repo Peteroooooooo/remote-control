@@ -57,15 +57,28 @@ impl LangPref {
 
 static PREF: AtomicU8 = AtomicU8::new(0);
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetUserDefaultUILanguage() -> u16;
 }
 
+#[cfg(windows)]
 pub fn system_lang() -> Lang {
     // Primary language ID is the low 10 bits; LANG_CHINESE = 0x04.
     let lang_id = unsafe { GetUserDefaultUILanguage() };
     if (lang_id & 0x03ff) == 0x04 { Lang::Zh } else { Lang::En }
+}
+
+/// macOS: the first of the user's preferred languages (System Settings ›
+/// Language & Region), read once.
+#[cfg(target_os = "macos")]
+pub fn system_lang() -> Lang {
+    static LANG: std::sync::OnceLock<Lang> = std::sync::OnceLock::new();
+    *LANG.get_or_init(|| {
+        let first = objc2_foundation::NSLocale::preferredLanguages().firstObject().map(|s| s.to_string()).unwrap_or_default();
+        if first.to_ascii_lowercase().starts_with("zh") { Lang::Zh } else { Lang::En }
+    })
 }
 
 pub fn set_pref(pref: LangPref) {

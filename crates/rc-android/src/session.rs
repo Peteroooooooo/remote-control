@@ -19,7 +19,7 @@ use rc_proto::{
     proto::{
         ALPN, AudioCfg, CAN_HEVC, CLOSE_BUSY, CLOSE_DENIED, CLOSE_DISCONNECTED, CLOSE_HANDOFF,
         CLOSE_LOCKED, CLOSE_NO_ANSWER, CLOSE_NO_DIRECT, CLOSE_NOT_MET, CLOSE_SHUTDOWN,
-        CLOSE_STOPPED, CursorImage, FrameHeader, HINT_LOCKED, HINT_NO_DISPLAY, HINT_NONE, HINT_RDP,
+        CLOSE_STOPPED, CursorImage, FrameHeader, HINT_LOCKED, HINT_MAC_PERMISSION, HINT_NO_DISPLAY, HINT_NONE, HINT_RDP,
         HINT_UAC, Msg, Quality, STREAM_AUDIO, STREAM_AUX, THROTTLE_AWAY, VdisplayHello,
         WIN_WATCH_FULL, read_msg,
     },
@@ -355,6 +355,7 @@ fn hint_text(what: u8) -> &'static str {
         HINT_RDP => "对方正处于 Windows 远程桌面 (RDP) 会话中，断开 RDP 后画面会自动恢复",
         HINT_UAC => "对方处于 UAC 权限弹窗界面（需在电脑上操作）",
         HINT_LOCKED => "对方电脑已锁屏",
+        HINT_MAC_PERMISSION => "对方的 Mac 还没允许录制屏幕：请对方在 系统设置 › 隐私与安全性 › 录屏与系统录音（及辅助功能）里打开 Remote Control，再重新打开它",
         _ => "对方暂时无法发送画面",
     }
 }

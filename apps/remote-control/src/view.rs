@@ -17,23 +17,33 @@ use iroh::{
     endpoint::{Connection, ConnectionError, RecvStream, SendStream},
 };
 use tokio::{sync::mpsc, task::AbortHandle};
+#[cfg(windows)]
 use windows::Win32::Foundation::HWND;
 
+#[cfg(windows)]
 use crate::{
-    clipsync::ClipSync,
     decode::{Decoder, Picture},
     gpu::Gpu,
+    present::{Presenter, is_minimized},
+};
+#[cfg_attr(not(windows), allow(unused_imports))]
+use crate::{
+    clipsync::ClipSync,
     i18n::{is_en, tr},
     log,
     mf::{self, Codec},
     net,
-    present::{Presenter, is_minimized},
     proto::{CAN_HEVC, CAN_HEVC444, HostStats, Msg, read_msg},
     stats::{now_us, percentile},
     toolbar,
     video_rx::{self, Delivered, FrameQueue, RxCounters},
     window::{self, WindowState},
 };
+
+/// The Mac viewer's decoding and drawing (`render_loop` on Windows is below).
+#[cfg(target_os = "macos")]
+#[path = "mac/render.rs"]
+mod render;
 
 #[derive(Args)]
 pub struct ViewArgs {
@@ -215,7 +225,7 @@ const NO_SAS_SHOWN: Duration = Duration::from_secs(6);
 
 /// The badge and the lines under it for a hint from the host.
 fn hint_text(what: u8) -> Option<(&'static str, Vec<(String, String)>)> {
-    use crate::proto::{HINT_LOCKED, HINT_NO_DISPLAY, HINT_NO_SAS, HINT_RDP, HINT_UAC};
+    use crate::proto::{HINT_LOCKED, HINT_MAC_PERMISSION, HINT_NO_DISPLAY, HINT_NO_SAS, HINT_RDP, HINT_UAC};
     let row = |k: &str, v: &str| (k.to_string(), v.to_string());
     Some(match what {
         HINT_RDP => (
@@ -234,6 +244,22 @@ fn hint_text(what: u8) -> Option<(&'static str, Vec<(String, String)>)> {
                         "断开 Windows 远程桌面 (RDP) 后，画面会自动恢复",
                         "Disconnect the Windows RDP session and the display will return automatically",
                     ),
+                ),
+            ],
+        ),
+        HINT_MAC_PERMISSION => (
+            tr("对方的 Mac 还没允许录制屏幕", "The remote Mac has not allowed screen recording yet"),
+            vec![
+                row(
+                    tr("对方操作", "On the Mac"),
+                    tr(
+                        "系统设置 › 隐私与安全性 › 录屏与系统录音，打开 Remote Control，再重新打开它",
+                        "System Settings › Privacy & Security › Screen & System Audio Recording: turn on Remote Control, then reopen it",
+                    ),
+                ),
+                row(
+                    tr("键鼠", "Input"),
+                    tr("同一页的「辅助功能」也要打开 Remote Control", "Also turn it on under Accessibility on the same page"),
                 ),
             ],
         ),
@@ -845,11 +871,17 @@ fn run_inner(a: &ViewArgs) -> Result<()> {
     crate::term::set_session(a.id, &a.name.clone().unwrap_or_else(|| a.id.fmt_short().to_string()));
     status("connecting");
     // Whether HEVC (and its 4:4:4) decodes here, found out while connecting.
+    #[cfg(windows)]
     let hevc = std::thread::spawn(|| -> Result<u8> {
         mf::init_thread()?;
         let gpu = Gpu::default_adapter()?;
         Decoder::available(&gpu.device, Codec::Hevc)?;
         Ok(CAN_HEVC | if Decoder::can_444(&gpu.device) { CAN_HEVC444 } else { 0 })
+    });
+    #[cfg(not(windows))]
+    let hevc = std::thread::spawn(|| -> Result<u8> {
+        let _ = CAN_HEVC444;
+        render::hevc_caps()
     });
     let (secret, proof) = session_key(a)?;
     crate::cc::set_pacing_gain(a.floor_pacing);
@@ -1509,6 +1541,7 @@ fn run_connected(
     }
     let title = a.name.clone().unwrap_or_else(|| a.id.fmt_short().to_string());
     let hwnd = window::create(wstate.clone(), &title, window::initial_client_size((sw, sh_)))?;
+    #[cfg(windows)]
     let hwnd_raw = hwnd.0 as isize;
     {
         let frames_wake = frames.clone();
@@ -1522,7 +1555,11 @@ fn run_connected(
     let render = {
         let (sh, frames) = (sh.clone(), frames.clone());
         std::thread::Builder::new().name("render".into()).spawn(move || {
-            if let Err(e) = render_loop(&sh, frames, HWND(hwnd_raw as *mut _)) {
+            #[cfg(windows)]
+            let r = render_loop(&sh, frames, HWND(hwnd_raw as *mut _));
+            #[cfg(not(windows))]
+            let r = render::render_loop(&sh, frames, hwnd);
+            if let Err(e) = r {
                 log!("render: {e:#}");
             }
         })?
@@ -1940,12 +1977,14 @@ fn refusal(reason: ConnectionError) -> Option<String> {
     })
 }
 
+#[cfg(windows)]
 enum Show {
     Shown,
     Skipped,
     Closed,
 }
 
+#[cfg(windows)]
 struct DecodedFrame {
     pic: Picture,
     size: (u32, u32),
@@ -1954,6 +1993,7 @@ struct DecodedFrame {
     frame: u32,
 }
 
+#[cfg(windows)]
 /// Presents; `Show::Closed` when the window is already gone (closing), which is not an error.
 fn show(pres: &mut Presenter, gpu: &Gpu, p: &Picture, size: (u32, u32), hwnd: HWND) -> Result<Show> {
     match pres.present(gpu, p, size) {
@@ -1978,9 +2018,12 @@ fn decode_batch_start(batch: &[Delivered]) -> usize {
     batch.iter().rposition(|f| f.header.key).unwrap_or(0)
 }
 
+#[cfg(windows)]
 const MAX_DECODER_INIT_FAILS: u32 = 10;
+#[cfg(windows)]
 const MAX_HW_DECODE_FAILS: u32 = 5;
 
+#[cfg(windows)]
 #[derive(Default)]
 struct DecodeState {
     prefer_software: bool,
@@ -1991,6 +2034,7 @@ struct DecodeState {
     needs_rebuild: bool,
 }
 
+#[cfg(windows)]
 impl DecodeState {
     fn note_decode_ok(&mut self) {
         self.init_fails = 0;
@@ -2013,6 +2057,7 @@ impl DecodeState {
     }
 }
 
+#[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 fn decode_batch(
     batch: Vec<Delivered>,
@@ -2132,6 +2177,7 @@ fn decode_batch(
     newest
 }
 
+#[cfg(windows)]
 /// After a failed present or device loss: drop the old flip-model swap chain
 /// first (DXGI rejects a second flip swap chain on the same HWND), then build
 /// a fresh D3D11 device and presenter.
@@ -2155,6 +2201,7 @@ fn rebuild(gpu: &mut Gpu, pres: &mut Option<Presenter>, hwnd: HWND, use_warp: bo
     }
 }
 
+#[cfg(windows)]
 /// Decodes every frame (delta frames depend on each other) and presents the newest.
 fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
     mf::init_thread()?;
@@ -3019,6 +3066,7 @@ mod tests {
         assert!(REJOIN_FOR >= Duration::from_secs(30) && REJOIN_FOR <= Duration::from_secs(60));
     }
 
+    #[cfg(windows)]
     #[test]
     fn consecutive_hw_decode_errors_fall_back_to_software() {
         let mut st = DecodeState::default();

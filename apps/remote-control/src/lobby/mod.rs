@@ -3,8 +3,10 @@
 //! notification area: closing the window hides it, 退出 there quits.
 
 mod backend;
+#[cfg_attr(target_os = "macos", path = "../mac/lobby_host.rs")]
 mod host;
 mod qr;
+#[cfg_attr(target_os = "macos", path = "../mac/lobby_tray.rs")]
 mod tray;
 mod ui;
 
@@ -37,6 +39,7 @@ pub struct LobbyArgs {
 /// Started from Explorer, the console window is this process's alone (or absent
 /// with `windows_subsystem = "windows"`): hide it if any and log to `lobby.log`
 /// instead. Redirected output stays as it is.
+#[cfg(windows)]
 fn leave_own_console(log: &std::path::Path) -> bool {
     use windows::Win32::{
         Storage::FileSystem::{FILE_TYPE_CHAR, FILE_TYPE_UNKNOWN, GetFileType},
@@ -67,6 +70,7 @@ fn leave_own_console(log: &std::path::Path) -> bool {
 
 /// Hides a standalone console window without creating or redirecting `lobby.log`
 /// (used while handing off to an already-running lobby instance).
+#[cfg(windows)]
 fn detach_own_console() {
     use windows::Win32::{
         Storage::FileSystem::{FILE_TYPE_CHAR, GetFileType},
@@ -92,6 +96,7 @@ fn detach_own_console() {
 /// If a previous lobby is still finishing shutdown (stopping the service after
 /// removing its tray icon), we wait for it to release the mutex and then start
 /// cleanly on the first click instead of exiting silently.
+#[cfg(windows)]
 fn first_lobby(key: &std::path::Path) -> bool {
     use std::time::{Duration, Instant};
     use windows::{
@@ -145,6 +150,62 @@ fn first_lobby(key: &std::path::Path) -> bool {
     }
 }
 
+/// macOS: started from Finder (or the Dock, or at login) there is no terminal:
+/// log to `lobby.log`. From a terminal the output stays there.
+#[cfg(not(windows))]
+fn leave_own_console(log: &std::path::Path) -> bool {
+    if unsafe { libc::isatty(libc::STDERR_FILENO) } == 1 {
+        return false;
+    }
+    if std::fs::metadata(log).is_ok_and(|m| m.len() > 4 << 20) {
+        let _ = std::fs::rename(log, log.with_file_name("lobby.old.log"));
+    }
+    crate::service::redirect_to(log).is_ok()
+}
+
+/// macOS: one lobby per device key, held by a lock on `lobby.lock` next to
+/// it (released when the process ends). Started again, the lobby asks the
+/// running one to show its window instead and returns false.
+#[cfg(not(windows))]
+fn first_lobby(key: &std::path::Path) -> bool {
+    use std::{
+        os::fd::IntoRawFd,
+        time::{Duration, Instant},
+    };
+    let path = key.with_file_name("lobby.lock");
+    let Ok(f) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path) else {
+        return true;
+    };
+    // Kept open (and locked) for the life of the process.
+    let fd = f.into_raw_fd();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return true;
+        }
+        if backend::PREVIEW || tray::open_running() {
+            unsafe { libc::close(fd) };
+            return false;
+        }
+        if Instant::now() >= deadline {
+            unsafe { libc::close(fd) };
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+}
+
+/// The local time now, for the log's first line.
+#[cfg(not(windows))]
+fn local_time() -> (i32, u32, u32, u32, u32, u32) {
+    unsafe {
+        let t = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        (tm.tm_year + 1900, tm.tm_mon as u32 + 1, tm.tm_mday as u32, tm.tm_hour as u32, tm.tm_min as u32, tm.tm_sec as u32)
+    }
+}
+
 pub fn run(a: LobbyArgs) -> Result<()> {
     // The preview keeps away from the real lobby's folder.
     let key = match (backend::PREVIEW, a.key) {
@@ -161,6 +222,7 @@ pub fn run(a: LobbyArgs) -> Result<()> {
     if !first_lobby(&key) {
         return Ok(());
     }
+    #[cfg(windows)]
     if leave_own_console(&log) {
         let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
         crate::log!(
@@ -171,6 +233,15 @@ pub fn run(a: LobbyArgs) -> Result<()> {
             t.wHour,
             t.wMinute,
             t.wSecond,
+            crate::update::APP_VERSION,
+            std::process::id()
+        );
+    }
+    #[cfg(not(windows))]
+    if leave_own_console(&log) {
+        let (y, mo, d, h, mi, se) = local_time();
+        crate::log!(
+            "==== lobby started {y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{se:02}, v{}, pid {}",
             crate::update::APP_VERSION,
             std::process::id()
         );

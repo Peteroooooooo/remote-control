@@ -124,9 +124,16 @@ pub fn home_relay(ep: &Endpoint) -> Option<RelayUrl> {
 }
 
 /// `%APPDATA%\remote-control\device.key` unless overridden.
+#[cfg(windows)]
 pub fn default_key_path() -> PathBuf {
     let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
     base.join("remote-control").join("device.key")
+}
+
+/// `~/Library/Application Support/remote-control/device.key` unless overridden.
+#[cfg(not(windows))]
+pub fn default_key_path() -> PathBuf {
+    crate::service::user_data_dir().join("device.key")
 }
 
 /// Held by the one process whose endpoint is online with a device key. The
@@ -140,6 +147,7 @@ pub struct IdLock(#[allow(dead_code)] std::fs::File);
 
 impl IdLock {
     /// Waits up to `wait` for another process to let go.
+    #[cfg(windows)]
     pub fn acquire(key: &Path, wait: Duration) -> Result<IdLock> {
         use std::os::windows::fs::OpenOptionsExt;
         const ERROR_SHARING_VIOLATION: i32 = 32;
@@ -161,6 +169,38 @@ impl IdLock {
                 }
                 Err(e) => return Err(anyhow!("{}: {e}", path.display())),
             }
+        }
+    }
+
+    /// The same on macOS: an exclusive `flock` on the file, which the system
+    /// lets go of when the process ends, however it ends.
+    #[cfg(not(windows))]
+    pub fn acquire(key: &Path, wait: Duration) -> Result<IdLock> {
+        use std::os::fd::AsRawFd;
+        let mut name = key.file_name().unwrap_or_default().to_os_string();
+        name.push(".online");
+        let path = key.with_file_name(name);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| anyhow!("{}: {e}", path.display()))?;
+        let until = std::time::Instant::now() + wait;
+        loop {
+            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(IdLock(f));
+            }
+            if std::time::Instant::now() >= until {
+                return Err(anyhow!(
+                    "another remote-control process is online with this device key ({})",
+                    key.display()
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 }

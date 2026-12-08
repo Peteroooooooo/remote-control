@@ -202,6 +202,7 @@ import com.rc.android.model.GDRIVER_INSTALLING
 import com.rc.android.model.GDRIVER_NOT_INSTALLED
 import com.rc.android.model.GDRIVER_UNKNOWN
 import com.rc.android.model.HostCursor
+import com.rc.android.model.HINT_MAC_PERMISSION
 import com.rc.android.model.HINT_NO_DISPLAY
 import com.rc.android.model.HINT_RDP
 import com.rc.android.model.LiveStats
@@ -1739,7 +1740,7 @@ fun FullscreenScreen(
                         onOpenCreate = onOpenCreateVirtualDisplay,
                     )
                 }
-            } else if (state.hintCode == HINT_RDP) {
+            } else if (state.hintCode == HINT_RDP || state.hintCode == HINT_MAC_PERMISSION) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()

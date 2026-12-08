@@ -329,7 +329,7 @@ pub fn apply_config(cfg: &DeployConfig, key_path: &Path) -> Result<ApplySummary>
         settings.name = store::clean(name);
     }
     if !cfg.relays.is_empty() {
-        let mut next_relays = Vec::new();
+        let mut next_relays: Vec<Vec<RelayUrl>> = Vec::new();
         for entry in &cfg.relays {
             let urls = parse_relay_entry(entry)?;
             if !next_relays.iter().flatten().any(|u| urls.contains(u)) {
@@ -469,7 +469,10 @@ pub fn maybe_apply_adjacent_deploy_toml() -> Option<AdjacentDeployOutcome> {
                 log!("rename deploy.toml -> deploy.toml.applied failed: {e:#}");
             }
             let svc_state = crate::install::service_running();
+            #[cfg(windows)]
             let is_admin = unsafe { windows::Win32::UI::Shell::IsUserAnAdmin() }.as_bool();
+            #[cfg(not(windows))]
+            let is_admin = unsafe { libc::geteuid() } == 0;
             let mut need_elevated_service = false;
             if cfg.install_service {
                 if is_admin {
