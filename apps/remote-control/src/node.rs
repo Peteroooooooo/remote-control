@@ -2325,9 +2325,9 @@ impl Node {
             return Err(anyhow!("missing virtual display slot or id"));
         }
         let removed = if let Ok(slot) = target.parse::<u8>() {
-            vd.close_by_slot(slot)?
+            self.sh.privacy.close_display_by_slot(vd, slot)?
         } else {
-            vd.close_by_id(target)?
+            self.sh.privacy.close_display(vd, target, || {})?
         };
         Ok(format!("{}\t{}", removed.slot, removed.id))
     }

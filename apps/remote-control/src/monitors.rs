@@ -59,10 +59,32 @@ impl Selection {
         self.1
     }
 
+    /// A private primary window keeps its normal services, but like a detached window
+    /// must never use a screen rectangle or an unrelated output as a fallback.
+    pub fn requires_exact_output(&self) -> bool {
+        self.1 || self.0.lock().unwrap().private_id.is_some()
+    }
+
+    pub fn protect(&self, id: String, trigger_switch: bool) {
+        let mut s = self.0.lock().unwrap();
+        s.private_id = Some(id);
+        s.switch |= trigger_switch;
+    }
+
+    /// Keep the pin through the actual restore. A concurrent capture reopen must not
+    /// see the restored physical topology as a failure during an intentional turn-off.
+    pub fn restore_privacy(&self, restore: impl FnOnce() -> Result<()>) -> Result<()> {
+        let mut s = self.0.lock().unwrap();
+        restore()?;
+        s.private_id = None;
+        s.wanted_id = None;
+        s.switch = true;
+        Ok(())
+    }
+
     pub fn active_id(&self) -> Option<String> {
         let s = self.0.lock().unwrap();
-        s.wanted_id
-            .clone()
+        s.private_id.clone().or_else(|| s.wanted_id.clone())
             .or_else(|| s.list.get(s.current).map(|m| m.id.clone()))
     }
 }
@@ -83,10 +105,28 @@ fn pinned_index(list: &[MonitorDesc], id: &str) -> Result<usize, DisplayUnavaila
     list.iter().position(|m| !id.is_empty() && m.id == id).ok_or(DisplayUnavailable)
 }
 
+/// The private output must be the exact virtual device, never an alias, desktop
+/// position, or another virtual output. A mixed topology is not private.
+pub(crate) fn private_index(list: &[MonitorDesc], id: &str) -> Result<usize, DisplayUnavailable> {
+    if list.iter().any(|m| !m.is_virtual) { return Err(DisplayUnavailable); }
+    pinned_index(list, id)
+}
+
+pub(crate) fn confirm_private_source(
+    vd: Option<&VirtualDisplayManager>, id: &str, name: &str,
+) -> Result<(), DisplayUnavailable> {
+    let source = crate::privacy::confirmed_private_source(vd.ok_or(DisplayUnavailable)?, id)
+        .map_err(|_| DisplayUnavailable)?;
+    if !source.eq_ignore_ascii_case(name) { return Err(DisplayUnavailable); }
+    Ok(())
+}
+
 #[derive(Default)]
 struct State {
     /// Display ID (or GDI name) the viewer asked for; None uses default priority.
     wanted_id: Option<String>,
+    /// Set by the privacy controller, independent of ordinary viewer selections.
+    private_id: Option<String>,
     /// The displays when the capture was last opened, and the streamed one.
     list: Vec<MonitorDesc>,
     current: usize,
@@ -285,6 +325,7 @@ pub fn set_vdisplay_manager(sel: &Selection, mgr: Option<VirtualDisplayManager>)
 
 pub fn set_wanted_id(sel: &Selection, id: Option<String>, trigger_switch: bool) {
     let mut s = sel.0.lock().unwrap();
+    if s.private_id.is_some() { return; }
     s.wanted_id = id;
     if trigger_switch {
         s.switch = true;
@@ -302,7 +343,7 @@ pub fn probe(sel: &Selection) -> Vec<MonitorDesc> {
     let Ok(mut found) = enumerate(vdisp.as_ref()) else {
         return Vec::new();
     };
-    if !sel.is_detached() && cleanup_auto_if_physical(sel, vdisp.as_ref(), &found)
+    if !sel.requires_exact_output() && cleanup_auto_if_physical(sel, vdisp.as_ref(), &found)
         && let Ok(refreshed) = enumerate(vdisp.as_ref())
     {
         found = refreshed;
@@ -331,7 +372,11 @@ fn apply_refreshed_list(sel: &Selection, list: Vec<MonitorDesc>) -> Msg {
     let list_changed = s.list != list;
     s.list = list.clone();
     s.checked = Some(Instant::now());
-    if let Some((idx, gone)) = choose(&s.list, s.wanted_id.as_deref()) {
+    let selected = match s.private_id.as_deref() {
+        Some(id) => private_index(&s.list, id).ok().map(|i| (i, false)),
+        None => choose(&s.list, s.wanted_id.as_deref()),
+    };
+    if let Some((idx, gone)) = selected {
         if gone && !sel.1 {
             s.wanted_id = None;
         }
@@ -361,12 +406,15 @@ fn apply_refreshed_list(sel: &Selection, list: Vec<MonitorDesc>) -> Msg {
 pub fn open_with_gpu(sel: &Selection, cached_gpu: &mut Option<Gpu>) -> Result<(IDXGIOutput1, RECT)> {
     let vdisp = sel.0.lock().unwrap().vdisp.clone();
     let mut found = enumerate(vdisp.as_ref())?;
-    if !sel.is_detached() && cleanup_auto_if_physical(sel, vdisp.as_ref(), &found) {
+    if !sel.requires_exact_output() && cleanup_auto_if_physical(sel, vdisp.as_ref(), &found) {
         found = enumerate(vdisp.as_ref())?;
     }
     let list: Vec<MonitorDesc> = found.iter().map(|f| f.desc.clone()).collect();
     let mut s = sel.0.lock().unwrap();
-    let selected = if sel.1 {
+    let private_id = s.private_id.clone();
+    let selected = if let Some(id) = &private_id {
+        Some((private_index(&list, id)?, false))
+    } else if sel.1 {
         Some((pinned_index(&list, s.wanted_id.as_deref().unwrap_or(""))?, false))
     } else {
         choose(&list, s.wanted_id.as_deref())
@@ -416,7 +464,6 @@ pub fn open_with_gpu(sel: &Selection, cached_gpu: &mut Option<Gpu>) -> Result<(I
     s.current = i;
     s.switch = false;
     s.checked = Some(Instant::now());
-    drop(s);
     let f = &found[i];
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
@@ -424,7 +471,7 @@ pub fn open_with_gpu(sel: &Selection, cached_gpu: &mut Option<Gpu>) -> Result<(I
             .EnumAdapters1(f.adapter)
             .context("display adapter went away")?;
         let output = adapter.EnumOutputs(f.output).context("display went away")?;
-        if sel.is_detached() {
+        if sel.is_detached() || private_id.is_some() {
             // Adapter/output indices can change between the two enumerations.
             let desc = output.GetDesc()?;
             if !desc.AttachedToDesktop.as_bool() || desc.Monitor != f.monitor ||
@@ -432,6 +479,10 @@ pub fn open_with_gpu(sel: &Selection, cached_gpu: &mut Option<Gpu>) -> Result<(I
                 return Err(DisplayUnavailable.into());
             }
         }
+        if let Some(id) = &private_id {
+            confirm_private_source(vdisp.as_ref(), id, &f.desc.name)?;
+        }
+        drop(s);
         let target_luid = adapter.GetDesc1()?.AdapterLuid;
         let can_reuse = cached_gpu.as_ref().is_some_and(|g| {
             g.luid.LowPart == target_luid.LowPart
@@ -483,6 +534,9 @@ pub fn select(sel: &Selection, index: u8) -> Result<bool> {
         );
     }
     let target = s.list[i].clone();
+    if s.private_id.as_ref().is_some_and(|id| *id != target.id || !target.is_virtual) {
+        return Err(DisplayUnavailable.into());
+    }
     let already_streaming = s
         .list
         .get(s.current)
@@ -518,7 +572,7 @@ pub fn should_reopen(sel: &Selection) -> bool {
     let Ok(found) = enumerate(vdisp.as_ref()) else {
         return false;
     };
-    if !sel.is_detached() && let Some(mgr) = &vdisp
+    if !sel.requires_exact_output() && let Some(mgr) = &vdisp
         && found.iter().any(|f| !f.desc.is_virtual)
         && mgr.list().iter().any(|d| d.kind == DisplayKind::Auto)
     {
@@ -604,6 +658,30 @@ mod tests {
         let _ = apply_refreshed_list(&sel, vec![b.clone()]);
         assert_eq!(sel.active_id().as_deref(), Some("A"));
         assert!(pinned_index(&[b], sel.active_id().as_deref().unwrap()).is_err());
+    }
+
+    #[test]
+    fn privacy_pin_survives_refresh_and_can_only_be_cleared_after_restore() {
+        let sel = Selection::default();
+        let target = vmon("DISPLAY2", "uuid-B", 1);
+        let other = vmon("DISPLAY3", "uuid-C", 2);
+        let physical = mon("DISPLAY2", 0, true);
+        assert!(!sel.requires_exact_output());
+        sel.protect(target.id.clone(), false);
+        assert!(sel.requires_exact_output());
+        assert!(!sel.is_detached());
+        assert_eq!(private_index(&[other.clone(), target.clone()], "uuid-B").unwrap(), 1);
+        assert!(private_index(&[target.clone(), physical.clone()], "uuid-B").is_err());
+        apply_refreshed_list(&sel, vec![other.clone(), physical]);
+        assert!(select(&sel, 0).is_err());
+        set_wanted_id(&sel, Some(other.id.clone()), true);
+        assert_eq!(sel.active_id().as_deref(), Some("uuid-B"));
+        assert!(private_index(&snapshot(&sel), "uuid-B").is_err());
+        assert!(sel.restore_privacy(|| anyhow::bail!("restore failed")).is_err());
+        assert!(sel.requires_exact_output());
+        sel.restore_privacy(|| Ok(())).unwrap();
+        assert!(!sel.requires_exact_output());
+        assert!(select(&sel, 1).is_ok());
     }
 
     #[test]

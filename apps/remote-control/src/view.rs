@@ -1635,6 +1635,7 @@ fn run_connected(
     let mut handoff_deadline: Option<Instant> = None;
     let (sw, sh_, encoder, mut read_handle, mut video_handle, mut uni_handle) = loop {
         let mut open_err: Option<String> = None;
+        let mut privacy_error = None;
         let streams = match rt.block_on(conn.open_bi()) {
             Ok((mut send, recv)) => {
                 let choice = crate::quality::choice();
@@ -1730,6 +1731,8 @@ fn run_connected(
                     if conn.close_reason().is_none() {
                         conn.close(0u32.into(), b"timeout");
                     }
+                    // This control stream cleared the previous attempt's state before reading.
+                    privacy_error = window::privacy_error();
                     open_err = Some(fallback_why);
                 }
             }
@@ -1765,7 +1768,8 @@ fn run_connected(
             })?;
             continue;
         }
-        bail!("{}", conn.close_reason().and_then(refusal).or(open_err).unwrap_or_else(|| tr("连接失败", "Connection failed").into()));
+        bail!("{}", conn.close_reason().and_then(|r| refusal(r, privacy_error.as_deref()))
+            .or(open_err).unwrap_or_else(|| tr("连接失败", "Connection failed").into()));
     };
 
     log!("stream {sw}x{sh_}, host encoder {encoder}");
@@ -2214,10 +2218,21 @@ fn why_closed(e: &iroh::endpoint::ConnectionError) -> Option<&'static str> {
 }
 
 /// Why the host closed the connection, in words, if it did.
-fn refusal(reason: ConnectionError) -> Option<String> {
+fn refusal(reason: ConnectionError, privacy_error: Option<&str>) -> Option<String> {
     Some(match reason {
         ConnectionError::LocallyClosed => return None,
-        ConnectionError::ApplicationClosed(c) => close_text(c.error_code.into_inner() as u32).to_string(),
+        ConnectionError::ApplicationClosed(c) => {
+            let code = c.error_code.into_inner();
+            let why = close_text(code as u32);
+            if code == u64::from(crate::proto::CLOSE_DISPLAY_UNAVAILABLE)
+                && let Some(detail) = privacy_error.map(str::trim).filter(|s| !s.is_empty())
+            {
+                // The lobby reads one @status line; preserve that boundary.
+                format!("{why}: {}", detail.replace(['\r', '\n', '\t'], " "))
+            } else {
+                why.to_owned()
+            }
+        }
         ConnectionError::TimedOut => silent_text().to_string(),
         e => format!("{}{e}", tr("连接断开：", "Disconnected: ")),
     })
@@ -3316,9 +3331,13 @@ mod tests {
 
     #[test]
     fn local_close_preserves_startup_error_and_peer_close_reports_its_reason() {
-        assert_eq!(refusal(ConnectionError::LocallyClosed), None);
-        assert_eq!(refusal(app_close(net::CLOSE_DENIED)).as_deref(), Some(close_text(net::CLOSE_DENIED)));
-        assert_eq!(refusal(ConnectionError::TimedOut).as_deref(), Some(silent_text()));
+        let detail = Some("driver\nnot ready");
+        let display = crate::proto::CLOSE_DISPLAY_UNAVAILABLE;
+        assert_eq!(refusal(ConnectionError::LocallyClosed, detail), None);
+        assert_eq!(refusal(app_close(net::CLOSE_DENIED), detail).as_deref(), Some(close_text(net::CLOSE_DENIED)));
+        assert_eq!(refusal(ConnectionError::TimedOut, detail).as_deref(), Some(silent_text()));
+        assert_eq!(refusal(app_close(display), None).as_deref(), Some(close_text(display)));
+        assert_eq!(refusal(app_close(display), detail), Some(format!("{}: driver not ready", close_text(display))));
     }
 
     #[test]

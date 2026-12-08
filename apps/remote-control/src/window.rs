@@ -436,6 +436,13 @@ pub fn select_monitor_index(index: usize) {
     }
 }
 
+/// A physical desktop reported while privacy starts is not a new user choice.
+fn remember_reported_monitor(pref: &mut crate::quality::VdisplayPref, id: &str, is_virtual: bool) {
+    if !pref.auto_privacy || is_virtual || pref.last_display_id.is_empty() {
+        id.clone_into(&mut pref.last_display_id);
+    }
+}
+
 /// The host sent its display list (any thread, also before the window exists).
 pub fn set_monitors(current: usize, list: &[MonitorDesc]) {
     *MONITORS.lock().unwrap() = (current, list.to_vec());
@@ -446,8 +453,7 @@ pub fn set_monitors(current: usize, list: &[MonitorDesc]) {
                 set_detached(&m.id);
             }
         } else if let (Some(dev), Some(m)) = (crate::quality::current_device_id(), list.get(current)) {
-            let id = m.id.clone();
-            crate::quality::save_vdisp_pref(&dev, |p| p.last_display_id = id);
+            crate::quality::save_vdisp_pref(&dev, |p| remember_reported_monitor(p, &m.id, m.is_virtual));
         }
     }
     let h = WINDOW.load(Ordering::Relaxed);
@@ -2501,6 +2507,19 @@ mod tests {
     };
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn passive_physical_fallback_preserves_remembered_privacy_display() {
+        let mut p = crate::quality::VdisplayPref { auto_privacy: true, ..Default::default() };
+        super::remember_reported_monitor(&mut p, "first-physical", false);
+        assert_eq!(p.last_display_id, "first-physical");
+        super::remember_reported_monitor(&mut p, "remembered-virtual", true);
+        super::remember_reported_monitor(&mut p, "temporary-physical", false);
+        assert_eq!(p.last_display_id, "remembered-virtual");
+        p.auto_privacy = false;
+        super::remember_reported_monitor(&mut p, "normal-physical", false);
+        assert_eq!(p.last_display_id, "normal-physical");
+    }
 
     #[test]
     fn a_window_that_could_not_be_opened_is_said_so_for_a_moment() {

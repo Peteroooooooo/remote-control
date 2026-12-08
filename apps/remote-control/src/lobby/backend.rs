@@ -1248,6 +1248,32 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// Keep the most recent two lobby attempts for a device. Do not truncate the
+/// current file: a successful retry used to destroy the only record of failure.
+fn open_session_log(latest: &Path) -> std::io::Result<std::fs::File> {
+    use std::io::ErrorKind;
+    let previous = latest.with_extension("previous.log");
+    for _ in 0..4 {
+        match std::fs::File::create_new(latest) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            result => return result,
+        }
+        match std::fs::symlink_metadata(latest) {
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Ok(m) if m.is_file() => {}
+            Ok(_) => return Err(std::io::Error::other("session log is not a regular file")),
+            Err(e) => return Err(e),
+        }
+        // Two lobby processes may race. Each new writer gets its own handle;
+        // if the other process just moved the file, retry without truncating it.
+        match std::fs::rename(latest, &previous) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            result => result?,
+        }
+    }
+    std::fs::File::create_new(latest)
+}
+
 /// Runs `view` with a session key of its own and the node's proof for it,
 /// following its `@status` lines. Errors are what the user is told.
 fn session(sh: &Arc<Sh>, id: EndpointId, name: &str) -> Result<()> {
@@ -1281,7 +1307,18 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str) -> Result<()> {
     if sh.sessions.lock().unwrap().get(&id).is_some_and(|e| e.cancelled) {
         return Ok(());
     }
-    let mut log_file = std::fs::File::create(&log_path)?;
+    let (mut log_file, child_stderr) = match open_session_log(&log_path).and_then(|file| {
+        let stderr = file.try_clone()?;
+        Ok((file, stderr))
+    }) {
+        Ok((file, stderr)) => (Some(file), std::process::Stdio::from(stderr)),
+        Err(e) => {
+            // For example, an external log viewer may hold the old file without
+            // delete sharing. Never erase it or prevent the connection for this.
+            log!("lobby: could not open {}: {e}", log_path.display());
+            (None, std::process::Stdio::null())
+        }
+    };
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut cmd = std::process::Command::new(install::live_exe()?);
     cmd.args(&args);
@@ -1291,7 +1328,7 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str) -> Result<()> {
     let mut child = cmd
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(log_file.try_clone()?)
+        .stderr(child_stderr)
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()?;
     {
@@ -1318,7 +1355,9 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str) -> Result<()> {
     let mut ending: Option<Result<(), String>> = None;
     for line in std::io::BufReader::new(out).lines() {
         let Ok(line) = line else { break };
-        let _ = writeln!(log_file, "{line}");
+        if let Some(file) = &mut log_file {
+            let _ = writeln!(file, "{line}");
+        }
         let Some(st) = line.strip_prefix("@status ") else { continue };
         let (word, text) = st.split_once('\t').unwrap_or((st, ""));
         let state = match word {
@@ -1359,6 +1398,9 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str) -> Result<()> {
     }
     match ending {
         Some(Err(e)) => Err(anyhow!("{e}")),
+        None if !status.success() && log_file.is_none() => Err(anyhow!(
+            "{} ({status})", crate::i18n::tr("会话窗口异常退出，无法写入会话日志", "Session window exited unexpectedly; could not write session log")
+        )),
         None if !status.success() => Err(anyhow!(
             "{}",
             if crate::i18n::is_en() {
@@ -1491,6 +1533,34 @@ fn run_elevated(install: bool, key: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_log_retry_preserves_previous_attempt_and_bounds_history() {
+        let dir = std::env::temp_dir().join(format!("rc-session-log-{}", SecretKey::generate().public()));
+        std::fs::create_dir(&dir).unwrap();
+        let latest = dir.join("session-one.log");
+        let previous = latest.with_extension("previous.log");
+        let other = dir.join("session-other.log");
+        std::fs::write(&other, b"unrelated").unwrap();
+        std::fs::write(&latest, b"failed").unwrap(); // Includes logs from an older build.
+        let mut retry = open_session_log(&latest).unwrap();
+        retry.write_all(b"retry").unwrap();
+        assert_eq!(std::fs::read(&previous).unwrap(), b"failed");
+        let mut next = open_session_log(&latest).unwrap();
+        next.write_all(b"current").unwrap();
+        retry.write_all(b"-finished").unwrap(); // Other lobby still holds its own handle.
+        drop((retry, next));
+        assert_eq!(std::fs::read(&previous).unwrap(), b"retry-finished");
+        assert_eq!(std::fs::read(&latest).unwrap(), b"current");
+        assert_eq!(std::fs::read(&other).unwrap(), b"unrelated");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+
+        std::fs::remove_file(&previous).unwrap();
+        std::fs::create_dir(&previous).unwrap(); // Never clobber an obstructed archive.
+        assert!(open_session_log(&latest).is_err());
+        assert_eq!(std::fs::read(&latest).unwrap(), b"current");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn parse_snap_reads_phone_flag_and_defaults_false_for_older_helpers() {
