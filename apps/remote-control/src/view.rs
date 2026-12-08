@@ -1630,9 +1630,9 @@ fn run_connected(
     }
     {
         let (sh, wstate, counters) = (sh.clone(), wstate.clone(), counters.clone());
-        let (csv, seconds, probe) = (a.csv.clone(), a.seconds, a.probe);
+        let (csv, seconds, probe, from_lobby) = (a.csv.clone(), a.seconds, a.probe, route.link.from_lobby);
         rt.spawn(async move {
-            if let Err(e) = stats_loop(sh, wstate, counters, encoder, csv, seconds, probe).await {
+            if let Err(e) = stats_loop(sh, wstate, counters, encoder, csv, seconds, probe, from_lobby).await {
                 log!("stats: {e:#}");
             }
         });
@@ -2468,6 +2468,56 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
 
 const CSV_HEADER: &str = "t_s,fps,mbps,rate_mbps,path,path_rtt_ms,frame_rtt_p50_ms,frame_rtt_p95_ms,host_p50_ms,host_p95_ms,encode_p50_ms,decode_p50_ms,local_p50_ms,local_p95_ms,total_est_ms,input_p50_ms,input_p95_ms,skipped_pct,size_p50_pct,size_max_pct,key_requests,lost,decode_errors,recovered,failed,sim_dropped,fec_pct,max_gap_ms,resend_asked,resend_saved";
 
+/// One outstanding local write per viewer. A stalled helper cannot block stats,
+/// decoding, or shutdown. Retry failure at most three times per refresh period.
+#[derive(Default)]
+struct DirectReport {
+    observed: Option<SocketAddr>,
+    next: Option<Instant>,
+    attempts: u8,
+    pending: Option<std::thread::JoinHandle<(SocketAddr, bool)>>,
+}
+
+impl DirectReport {
+    fn observe(&mut self, conn: &Connection) {
+        let now = Instant::now();
+        let direct = net::direct_addr(conn);
+        if self.observed != direct {
+            self.observed = direct;
+            self.next = None;
+            self.attempts = 0;
+        }
+        if self.pending.as_ref().is_some_and(|h| h.is_finished()) {
+            let outcome = self.pending.take().unwrap().join().ok();
+            if let Some((addr, accepted)) = outcome
+                && Some(addr) == direct
+                && accepted
+            {
+                self.next = Some(now + crate::node::VIEW_HINT_TTL / 2);
+                self.attempts = 0;
+            }
+        }
+        let Some(addr) = direct else { return };
+        if self.pending.is_some() || self.next.is_some_and(|due| now < due) {
+            return;
+        }
+        self.attempts += 1;
+        let delay = if self.attempts >= 3 {
+            self.attempts = 0;
+            crate::node::VIEW_HINT_TTL / 2
+        } else {
+            Duration::from_secs(2u64.pow(self.attempts.into()))
+        };
+        self.next = Some(now + delay);
+        let req = format!("direct-seen\t{}\t{addr}", conn.remote_id());
+        self.pending = std::thread::Builder::new().name("view-direct-seen".into()).spawn(move || {
+            let accepted = crate::node::call_here_with_wait(&req, Duration::from_millis(250))
+                .is_ok_and(|reply| reply == "ok\t");
+            (addr, accepted)
+        }).ok();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn stats_loop(
     sh: Arc<Shared>,
@@ -2477,6 +2527,7 @@ async fn stats_loop(
     csv: Option<PathBuf>,
     seconds: Option<u64>,
     probe: bool,
+    from_lobby: bool,
 ) -> Result<()> {
     use std::io::Write;
     let mut file = match &csv {
@@ -2492,7 +2543,7 @@ async fn stats_loop(
     };
     let mut probe_done = !probe;
     let mut last_path = String::new();
-    let mut last_reported_direct: Option<SocketAddr> = None;
+    let mut direct_report = from_lobby.then(DirectReport::default);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.tick().await;
     for t in 1u64.. {
@@ -2521,14 +2572,8 @@ async fn stats_loop(
             log!("path now {path_addr} ({path_rtt:.0} ms); open: {}", net::describe_paths(&conn));
             last_path = path_addr;
         }
-        if let Some(direct) = net::direct_addr(&conn)
-            && last_reported_direct != Some(direct)
-        {
-            last_reported_direct = Some(direct);
-            let peer_id = conn.remote_id();
-            tokio::spawn(async move {
-                let _ = local_node_reply(format!("direct-seen\t{peer_id}\t{direct}")).await;
-            });
+        if let Some(report) = &mut direct_report {
+            report.observe(&conn);
         }
         let ms = |us: u32| us as f64 / 1000.0;
         let (host_ms, local_ms) = (percentile(&r.host_ms, 50.0), percentile(&r.local_ms, 50.0));

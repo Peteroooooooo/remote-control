@@ -148,6 +148,8 @@ struct Peer {
     reached_at: Option<SocketAddr>,
     /// Remote hints from a saved peer's current authenticated Meet, never written to Store.
     wan_hints: Option<MeetWanHints>,
+    // Observed on independent viewer sockets, not validated by this node.
+    view_hints: Vec<(SocketAddr, Instant)>,
     status: Status,
     rtt_filter: MeetRtt,
     /// When the current meet connection came up.
@@ -207,6 +209,7 @@ impl Peer {
             home: Vec::new(),
             reached_at: None,
             wan_hints: None,
+            view_hints: Vec::new(),
             status: Status::Checking,
             rtt_filter: MeetRtt::default(),
             since: None,
@@ -243,6 +246,7 @@ impl Peer {
 
 // Refreshed by the normal ten-second hello. A stale or replaced Meet is never a source.
 const MEET_WAN_HINT_TTL: Duration = Duration::from_secs(30);
+pub(crate) const VIEW_HINT_TTL: Duration = Duration::from_secs(120);
 
 struct MeetWanHints {
     source: iroh::endpoint::WeakConnectionHandle,
@@ -1364,6 +1368,7 @@ impl Shared {
             changed = true;
         }
         if let Some(p) = st.peers.get_mut(id) {
+            p.view_hints.clear();
             if p.reached_at.take().is_some() {
                 changed = true;
             }
@@ -2828,6 +2833,13 @@ impl Node {
         if live.is_some() || lan.is_some() {
             addrs = net::merge_live_addrs(live, lan, &addrs);
         }
+        // Only seed an otherwise cold viewer. Never displace or mix a socket-specific
+        // NAT mapping with addresses that the node itself has reached.
+        if addrs.is_empty() && st.store.get(&id).is_some_and(|d| !d.tell)
+            && let Some(peer) = st.peers.get(&id)
+        {
+            addrs.extend(peer.view_hints.iter().filter(|(_, t)| t.elapsed() < VIEW_HINT_TTL).map(|(a, _)| *a));
+        }
         let list = |v: Vec<String>| v.join(",");
         // Video never goes through a public relay: when the other side is at
         // a self-hosted relay, a session has no use for them.
@@ -2857,47 +2869,38 @@ impl Node {
         )
     }
 
-    /// Records a verified direct address reported by a local `view` session so
-    /// subsequent sessions can dial it immediately without cold relay punching,
-    /// and nudges a relay-stuck lobby connection to probe it as well.
+    /// A viewer's selected direct path is a hint for a different local socket.
+    /// Only path_status on this node's own connection may promote it to Store.
     fn direct_seen(&self, id: EndpointId, addr: SocketAddr) -> Result<String> {
+        let ip = addr.ip().to_canonical();
         let usable = addr.port() != 0
-            && !addr.ip().is_unspecified()
-            && !addr.ip().is_loopback()
-            && !addr.ip().is_multicast()
-            && match addr.ip() {
-                std::net::IpAddr::V4(v4) => !v4.is_link_local(),
+            && !ip.is_unspecified()
+            && !ip.is_loopback()
+            && !ip.is_multicast()
+            && match ip {
+                std::net::IpAddr::V4(v4) => !v4.is_link_local() && !v4.is_broadcast(),
                 std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) != 0xfe80,
             };
         if !usable {
             return Err(anyhow!("unusable direct addr"));
         }
-        let mut probe_ep = None;
-        {
+        let probe = {
             let mut st = self.sh.st.lock().unwrap();
-            let listed = st.store.get(&id).is_some();
-            let known_peer = st.peers.contains_key(&id);
-            if !listed && !known_peer {
+            if st.store.get(&id).is_none_or(|d| d.tell) {
                 return Ok(String::new());
             }
-            if let Some(p) = st.peers.get_mut(&id) {
-                p.reached_at = Some(addr);
-                if let Some(conn) = &p.conn
-                    && conn.close_reason().is_none()
-                    && net::selected_path_kind_rtt(conn).0 == PathKind::Public
+            let p = st.peers.entry(id).or_insert_with(Peer::new);
+            let recent = p.view_hints.iter().any(|(a, t)| *a == addr && t.elapsed() < Duration::from_secs(5));
+            p.view_hints.retain(|(a, t)| *a != addr && t.elapsed() < VIEW_HINT_TTL);
+            p.view_hints.insert(0, (addr, Instant::now()));
+            p.view_hints.truncate(2);
+            !recent && p.conn.as_ref().is_some_and(|conn| {
+                conn.close_reason().is_none() && net::selected_path_kind_rtt(conn).0 == PathKind::Public
                     && !net::has_direct_path(conn)
-                {
-                    probe_ep = Some(self.sh.ep());
-                }
-            }
-            if let Some(d) = st.store.get_mut(&id)
-                && net::remember_direct_addr(&mut d.addrs, addr)
-            {
-                self.sh.save(&mut st);
-            }
-        }
-        if let Some(ep) = probe_ep {
-            ep.try_direct_addr(id, addr);
+            })
+        };
+        if probe {
+            self.sh.ep().try_direct_addr(id, addr);
         }
         Ok(String::new())
     }
@@ -5437,6 +5440,8 @@ async fn renew(sh: &Arc<Shared>, detoured: bool) -> Result<()> {
     {
         let mut st = sh.st.lock().unwrap();
         for p in st.peers.values_mut() {
+            // A viewer's old NAT mapping is not evidence on the replacement network.
+            p.view_hints.clear();
             // Bump `redial` so any dial still in flight on the closed old
             // endpoint aborts immediately instead of waiting out its timeout.
             p.redial = p.redial.wrapping_add(1);
@@ -6222,48 +6227,49 @@ mod handoff_tests {
     }
 
     #[test]
-    fn view_direct_seen_persists_addr_and_feeds_next_dial() {
+    fn view_direct_seen_hint_does_not_override_verified_route() {
         let dir = temp_dir("view_direct_seen");
-        std::fs::write(dir.join("settings.txt"), "public_relays=1\nlan_visible=0\n").unwrap();
+        std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
         let mut opts = host::HostArgs::defaults().node_options(false);
         opts.key = dir.join("device.key");
         opts.lan = false;
         opts.manage_vdisplays = false;
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let node = rt.block_on(Node::start(opts)).unwrap();
-        let peer = id(81);
-        let unknown = id(82);
-        let wan: SocketAddr = "219.140.109.106:52299".parse().unwrap();
-
-        {
-            let mut st = node.sh.st.lock().unwrap();
-            let d = st.store.add(peer);
-            d.addrs.clear();
-            d.relays = vec![net::public_relays()[0].clone()];
+        let (peer, unknown) = (id(81), id(82));
+        let wan: SocketAddr = "192.0.2.19:52299".parse().unwrap();
+        let other: SocketAddr = "192.0.2.19:42911".parse().unwrap();
+        let verified: SocketAddr = "198.51.100.19:6001".parse().unwrap();
+        let routes = || {
+            let raw = node.request(&format!("dial\t{peer}"));
+            raw.strip_prefix("ok\t").unwrap().split('\t').next().unwrap().split(',')
+                .filter(|s| !s.is_empty()).map(|s| s.parse::<SocketAddr>().unwrap()).collect::<Vec<_>>()
+        };
+        node.sh.st.lock().unwrap().store.add(peer);
+        assert!(routes().is_empty());
+        for bad in ["127.0.0.1:52", "0.0.0.0:52", "192.0.2.19:0", "169.254.1.10:52"] {
+            assert!(node.request(&format!("direct-seen\t{peer}\t{bad}")).starts_with("err\t"));
         }
-
-        // Before direct-seen: dial returns 0 direct addrs.
-        let before = node.request(&format!("dial\t{peer}"));
-        let before_addrs = before.strip_prefix("ok\t").unwrap().split('\t').next().unwrap();
-        assert!(before_addrs.is_empty(), "expected 0 direct addrs before writeback, got {before_addrs}");
-
-        // Unusable addresses are rejected.
-        assert!(node.request(&format!("direct-seen\t{peer}\t127.0.0.1:52299")).starts_with("err\t"));
-        assert!(node.request(&format!("direct-seen\t{peer}\t0.0.0.0:52299")).starts_with("err\t"));
-        assert!(node.request(&format!("direct-seen\t{peer}\t219.140.109.106:0")).starts_with("err\t"));
-        assert!(node.request(&format!("direct-seen\t{peer}\t169.254.1.10:52299")).starts_with("err\t"));
-
-        // Unknown peer is ignored without creating a store entry.
         assert_eq!(node.request(&format!("direct-seen\t{unknown}\t{wan}")), "ok\t");
         assert!(node.sh.st.lock().unwrap().store.get(&unknown).is_none());
 
-        // Listed peer: direct-seen persists the verified WAN addr and next dial includes it.
         assert_eq!(node.request(&format!("direct-seen\t{peer}\t{wan}")), "ok\t");
-        let after = node.request(&format!("dial\t{peer}"));
-        let after_addrs = after.strip_prefix("ok\t").unwrap().split('\t').next().unwrap();
-        assert_eq!(after_addrs, wan.to_string());
-        assert_eq!(node.sh.st.lock().unwrap().store.get(&peer).unwrap().addrs, vec![wan]);
+        assert_eq!(routes(), [wan]);
+        assert!(node.sh.st.lock().unwrap().store.get(&peer).unwrap().addrs.is_empty());
+        assert_eq!(node.request(&format!("direct-seen\t{peer}\t{other}")), "ok\t");
+        assert_eq!(routes(), [other, wan]);
+        {
+            let mut st = node.sh.st.lock().unwrap();
+            st.store.get_mut(&peer).unwrap().addrs = vec![verified];
+            st.store.save().unwrap();
+        }
+        // A later message from an older viewer must not evict or reorder a verified WAN route.
+        assert_eq!(node.request(&format!("direct-seen\t{peer}\t{wan}")), "ok\t");
+        assert_eq!(routes(), [verified]);
+        assert_eq!(store::Store::load(&dir.join("devices.txt")).unwrap().get(&peer).unwrap().addrs, [verified]);
 
+        let _ = node.request(&format!("clear-addrs\t{peer}"));
+        assert!(routes().is_empty());
         rt.block_on(node.stop());
         let _ = std::fs::remove_dir_all(dir);
     }
