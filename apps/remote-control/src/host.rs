@@ -435,6 +435,27 @@ async fn stream(
     let mut privacy_err = if privacy_active { privacy.lock_error() } else { String::new() };
     let mut privacy_target_id: Option<String> = None;
 
+    let rdp_active = tokio::task::spawn_blocking(crate::desktop::active_rdp_session).await.unwrap_or(false);
+    if rdp_active {
+        log!("vdisplay: active Windows RDP session detected; skipping auto virtual display creation");
+    }
+
+    // Reconcile virtual displays against Windows CCD before privacy screen or initial
+    // monitor probe so missing/CCD-inactive persistent displays self-heal and stale
+    // ephemeral ghost entries are pruned.
+    if shared_services && !privacy_active && !rdp_active
+        && let Some(vd) = vdisplay.clone()
+    {
+        match tokio::task::spawn_blocking(move || vd.reconcile_displays()).await {
+            Ok(Ok(rep)) if rep.changed() => {
+                log!("vdisplay: reconciled on connect: {rep:?}");
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => log!("vdisplay: reconcile on connect failed: {e:#}"),
+            Err(e) => log!("vdisplay: reconcile on connect task panicked: {e}"),
+        }
+    }
+
     // Auto-enable privacy screen before capture starts if requested by an auto-accept peer.
     if allow_privacy && vdisp_hello.auto_privacy && !privacy_active {
         let p = privacy.clone();
@@ -473,10 +494,6 @@ async fn stream(
             .await
             .unwrap_or_default()
     };
-    let rdp_active = tokio::task::spawn_blocking(crate::desktop::active_rdp_session).await.unwrap_or(false);
-    if rdp_active {
-        log!("vdisplay: active Windows RDP session detected; skipping auto virtual display creation");
-    }
     let last_id = vdisp_hello.last_display_id.as_str();
     if !shared_services {
         if last_id.is_empty() || !initial_mons.iter().any(|m| m.id == last_id) {
@@ -1200,7 +1217,7 @@ async fn control_loop(
                     });
                     continue;
                 };
-                if privacy.is_active() && vd.list().len() <= 1 {
+                if privacy.is_active() && vd.active_display_count() <= 1 {
                     let _ = wtx.send(Msg::VirtualDisplayError {
                         message: crate::i18n::tr(
                             "隐私屏开启期间无法关闭最后一个虚拟屏，请先关闭隐私屏",

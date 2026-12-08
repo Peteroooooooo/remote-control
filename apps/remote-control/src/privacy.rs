@@ -36,7 +36,7 @@ use windows::Win32::{
         SDC_APPLY, SDC_TOPOLOGY_EXTEND, SDC_TOPOLOGY_INTERNAL, SDC_USE_DATABASE_CURRENT,
         SDC_USE_SUPPLIED_DISPLAY_CONFIG, SetDisplayConfig,
     },
-    Foundation::{ERROR_SUCCESS, LPARAM, LRESULT, LUID, POINTL, WPARAM},
+    Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LPARAM, LRESULT, LUID, POINTL, WPARAM},
     Graphics::Gdi::{DEVMODEW, DISPLAYCONFIG_PATH_ACTIVE, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW},
     System::{
         LibraryLoader::GetModuleHandleW,
@@ -218,6 +218,12 @@ impl PrivacyController {
         self.inner.op_lock.try_lock().is_ok_and(|_op| !self.is_active())
     }
 
+    /// Background virtual-display reconciliation must not touch Windows display
+    /// topology while privacy screen is active or mid-transition.
+    pub fn allows_background_vdisplay_reconcile(&self) -> bool {
+        self.permits_detached_display()
+    }
+
     /// Restores physical displays if a previous run exited uncleanly with privacy mode active.
     pub fn recover_if_needed(&self) {
         let path = &self.inner.recovery_file;
@@ -228,6 +234,7 @@ impl PrivacyController {
         let marker = std::fs::read_to_string(path)
             .ok()
             .and_then(|s| serde_json::from_str::<RecoveryMarker>(&s).ok());
+        let _ = crate::desktop::follow();
         let pause = desktop_icons::pause_auto_guard();
         let mut recovered_icons = None;
         if let Some(m) = marker {
@@ -287,29 +294,52 @@ impl PrivacyController {
         // the topology change. op_lock keeps a concurrent registration from joining.
         close_detached();
 
-        // 1. Capture current display topology & desktop icons BEFORE changing anything,
-        //    then pause vdisplay's automatic icon guard so privacy owns the full icon lifecycle.
+        // Attach to the active input desktop (Default or Winlogon in service mode)
+        // BEFORE querying/reconciling/adding displays so SetDisplayConfig succeeds
+        // even on the login or lock screen.
+        let _ = crate::desktop::follow();
+
+        // 1. Capture current desktop icons BEFORE changing anything, then pause
+        //    vdisplay's automatic icon guard so privacy owns the full icon lifecycle.
+        let icon_snap = desktop_icons::capture_now();
+        let auto_guard_pause = desktop_icons::pause_auto_guard();
+
+        // Reconcile virtual displays under `vd.op_lock` BEFORE querying topology:
+        // - Serializes behind any in-flight `vdisplay-restore` or attach operation.
+        // - No-ops in <0.2 ms when all displays already match Windows CCD.
+        // - Restores missing/CCD-inactive persistent displays and prunes dead ghosts.
+        match vd.reconcile_displays_now() {
+            Ok(rep) if rep.changed() => {
+                log!("privacy: reconciled virtual displays before enable: {rep:?}");
+            }
+            Ok(_) => {}
+            Err(e) => {
+                log!("privacy: reconcile before enable failed: {e:#}");
+            }
+        }
+
         let (saved_paths, saved_modes) = query_active_config()?;
         let existing_vdisps = vd.list();
+        let active_targets = collect_active_targets(&saved_paths);
+
         let phys_paths: Vec<&DISPLAYCONFIG_PATH_INFO> = saved_paths
             .iter()
             .filter(|p| !path_is_virtual(p, &existing_vdisps))
             .collect();
         let had_physical = !phys_paths.is_empty();
         let primary_spec = primary_physical_spec(&phys_paths, &saved_modes);
-        let icon_snap = desktop_icons::capture_now();
-        let auto_guard_pause = desktop_icons::pause_auto_guard();
 
-        // 2. Reuse an existing virtual display or create a temporary SudoVDA one
-        //    matching the primary physical display's resolution, Hz, and DPI scale.
-        let (target_vd, created_vdisp_id) = if let Some(existing) = existing_vdisps.first().cloned() {
-            (existing, None)
-        } else {
-            let (w, h, hz) = choose_virtual_spec(primary_spec.0, primary_spec.1, primary_spec.2);
-            let info = vd.add_remote(peer_id, peer_name, DisplayKind::Temporary, w, h, hz, primary_spec.3)?;
-            let id = info.id.clone();
-            (info, Some(id))
-        };
+        // 2. Reuse a verified-active existing virtual display, or create a temporary
+        //    SudoVDA one matching the primary physical display's resolution, Hz, and DPI scale.
+        let (target_vd, created_vdisp_id) =
+            if let Some(existing) = select_active_virtual_display(&existing_vdisps, &active_targets).cloned() {
+                (existing, None)
+            } else {
+                let (w, h, hz) = choose_virtual_spec(primary_spec.0, primary_spec.1, primary_spec.2);
+                let info = vd.add_remote(peer_id, peer_name, DisplayKind::Temporary, w, h, hz, primary_spec.3)?;
+                let id = info.id.clone();
+                (info, Some(id))
+            };
 
         // 3. Persist recovery marker BEFORE disabling physical monitors.
         let marker = RecoveryMarker {
@@ -409,6 +439,10 @@ impl PrivacyController {
             }
             // In service mode (SYSTEM), attach this thread to the active input desktop
             // (Winlogon) so SetDisplayConfig succeeds directly on the lock screen.
+            let _ = crate::desktop::follow();
+        } else {
+            // Even on manual turn-off / shutdown, follow the active input desktop in case
+            // a UAC prompt or lock screen is currently shown in service mode.
             let _ = crate::desktop::follow();
         }
 
@@ -606,28 +640,33 @@ impl PrivacyController {
 fn query_active_config() -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
     unsafe {
         let flags = QDC_ONLY_ACTIVE_PATHS;
-        let mut path_count = 0u32;
-        let mut mode_count = 0u32;
-        let rc = GetDisplayConfigBufferSizes(flags, &mut path_count, &mut mode_count);
-        if rc != ERROR_SUCCESS {
-            bail!("GetDisplayConfigBufferSizes failed: {rc:?}");
+        for _ in 0..4 {
+            let mut path_count = 0u32;
+            let mut mode_count = 0u32;
+            let rc = GetDisplayConfigBufferSizes(flags, &mut path_count, &mut mode_count);
+            if rc != ERROR_SUCCESS {
+                bail!("GetDisplayConfigBufferSizes failed: {rc:?}");
+            }
+            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+            let rc = QueryDisplayConfig(
+                flags,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            );
+            if rc == ERROR_SUCCESS {
+                paths.truncate(path_count as usize);
+                modes.truncate(mode_count as usize);
+                return Ok((paths, modes));
+            }
+            if rc != ERROR_INSUFFICIENT_BUFFER {
+                bail!("QueryDisplayConfig failed: {rc:?}");
+            }
         }
-        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
-        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
-        let rc = QueryDisplayConfig(
-            flags,
-            &mut path_count,
-            paths.as_mut_ptr(),
-            &mut mode_count,
-            modes.as_mut_ptr(),
-            None,
-        );
-        if rc != ERROR_SUCCESS {
-            bail!("QueryDisplayConfig failed: {rc:?}");
-        }
-        paths.truncate(path_count as usize);
-        modes.truncate(mode_count as usize);
-        Ok((paths, modes))
+        bail!("QueryDisplayConfig failed: ERROR_INSUFFICIENT_BUFFER after retries")
     }
 }
 
@@ -654,19 +693,46 @@ fn source_device_name(path: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveTargetKey {
+    pub luid_low: u32,
+    pub luid_high: i32,
+    pub target_id: u32,
+}
+
+fn collect_active_targets(paths: &[DISPLAYCONFIG_PATH_INFO]) -> Vec<ActiveTargetKey> {
+    paths
+        .iter()
+        .map(|p| ActiveTargetKey {
+            luid_low: p.targetInfo.adapterId.LowPart,
+            luid_high: p.targetInfo.adapterId.HighPart,
+            target_id: p.targetInfo.id,
+        })
+        .collect()
+}
+
+fn target_is_active(v: &VirtualDisplayInfo, active_targets: &[ActiveTargetKey]) -> bool {
+    active_targets.iter().any(|t| {
+        t.luid_low == v.adapter_luid.LowPart
+            && t.luid_high == v.adapter_luid.HighPart
+            && t.target_id == v.target_id
+    })
+}
+
+/// Pure selection helper: picks the first virtual display whose `(adapter_luid, target_id)`
+/// is genuinely present in Windows' active CCD paths. Never falls back to GDI device names
+/// (which Windows can recycle across physical monitors).
+pub(crate) fn select_active_virtual_display<'a>(
+    vdisps: &'a [VirtualDisplayInfo],
+    active_targets: &[ActiveTargetKey],
+) -> Option<&'a VirtualDisplayInfo> {
+    vdisps.iter().find(|v| target_is_active(v, active_targets))
+}
+
 fn path_is_virtual(path: &DISPLAYCONFIG_PATH_INFO, vdisps: &[VirtualDisplayInfo]) -> bool {
-    if vdisps
+    vdisps
         .iter()
         .any(|v| same_luid(v.adapter_luid, path.targetInfo.adapterId) && v.target_id == path.targetInfo.id)
-    {
-        return true;
-    }
-    if let Some(dev) = source_device_name(path)
-        && vdisps.iter().any(|v| v.device_name.eq_ignore_ascii_case(&dev))
-    {
-        return true;
-    }
-    false
 }
 
 fn primary_physical_spec(
@@ -753,6 +819,7 @@ fn disable_physical_keep_virtual(
             same_luid(p.targetInfo.adapterId, target_vd.adapter_luid) && p.targetInfo.id == target_vd.target_id
         })
         .unwrap_or(0);
+    let mut primary_sidx: Option<usize> = None;
     let mut next_x = 0i32;
     for (i, p) in virt_paths.iter_mut().enumerate() {
         p.flags |= DISPLAYCONFIG_PATH_ACTIVE;
@@ -762,6 +829,7 @@ fn disable_physical_keep_virtual(
                 modes[sidx].Anonymous.sourceMode.position = POINTL { x: 0, y: 0 };
                 let w = unsafe { modes[sidx].Anonymous.sourceMode.width } as i32;
                 next_x = next_x.max(w);
+                primary_sidx = Some(sidx);
             }
         }
     }
@@ -770,6 +838,9 @@ fn disable_physical_keep_virtual(
             continue;
         }
         let sidx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize;
+        if Some(sidx) == primary_sidx {
+            continue;
+        }
         if sidx < modes.len() && modes[sidx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
             modes[sidx].Anonymous.sourceMode.position = POINTL { x: next_x, y: 0 };
             let w = unsafe { modes[sidx].Anonymous.sourceMode.width } as i32;
@@ -1122,5 +1193,67 @@ mod tests {
         assert!(!should_spawn_unlock_restore(true, true, true));
         assert!(!should_spawn_unlock_restore(false, false, true));
         assert!(!should_spawn_unlock_restore(false, true, false));
+    }
+
+    #[test]
+    fn select_active_virtual_display_skips_ghosts_and_ignores_recycled_names() {
+        use crate::vdisplay::DisplaySource;
+        let virt_luid = LUID { LowPart: 100, HighPart: 0 };
+        let phys_luid = LUID { LowPart: 200, HighPart: 0 };
+        let make = |slot: u8, id: &str, dev: &str, target_id: u32| VirtualDisplayInfo {
+            slot,
+            id: id.into(),
+            guid: windows::core::GUID::from_u128(slot as u128),
+            device_name: dev.into(),
+            adapter_luid: virt_luid,
+            target_id,
+            width: 1920,
+            height: 1080,
+            hz: 60,
+            dpi_percent: 100,
+            kind: DisplayKind::Persistent,
+            source: DisplaySource::Local,
+            peer_slot: 0,
+            expires_at: None,
+        };
+        let v1 = make(1, "slot-1", r"\\.\DISPLAY1", 261);
+        let v2 = make(2, "slot-2", r"\\.\DISPLAY2", 262);
+        let vdisps = [v1.clone(), v2.clone()];
+
+        // 1. Only physical targets active (even if a physical display shares a GDI name) -> None.
+        let phys_only = [
+            ActiveTargetKey { luid_low: phys_luid.LowPart, luid_high: 0, target_id: 10 },
+            ActiveTargetKey { luid_low: phys_luid.LowPart, luid_high: 0, target_id: 11 },
+        ];
+        assert!(select_active_virtual_display(&vdisps, &phys_only).is_none());
+
+        // 2. Slot 1 inactive ghost + slot 2 active -> selects slot 2.
+        let slot2_active = [
+            ActiveTargetKey { luid_low: phys_luid.LowPart, luid_high: 0, target_id: 10 },
+            ActiveTargetKey { luid_low: virt_luid.LowPart, luid_high: 0, target_id: 262 },
+        ];
+        let picked = select_active_virtual_display(&vdisps, &slot2_active).expect("slot 2 active");
+        assert_eq!(picked.id, "slot-2");
+
+        // 3. `path_is_virtual` strictly checks `(adapter_luid, target_id)`, never physical paths.
+        let mut phys_path = DISPLAYCONFIG_PATH_INFO::default();
+        phys_path.targetInfo.adapterId = phys_luid;
+        phys_path.targetInfo.id = 10;
+        assert!(!path_is_virtual(&phys_path, &vdisps));
+
+        let mut virt_path = DISPLAYCONFIG_PATH_INFO::default();
+        virt_path.targetInfo.adapterId = virt_luid;
+        virt_path.targetInfo.id = 262;
+        assert!(path_is_virtual(&virt_path, &vdisps));
+    }
+
+    #[test]
+    fn background_vdisplay_reconcile_blocked_during_privacy_transition() {
+        let p = PrivacyController::new(PathBuf::from("reconcile-guard-test.key"), false, None);
+        assert!(p.allows_background_vdisplay_reconcile());
+        let op = p.inner.op_lock.lock().unwrap();
+        assert!(!p.allows_background_vdisplay_reconcile());
+        drop(op);
+        assert!(p.allows_background_vdisplay_reconcile());
     }
 }

@@ -102,7 +102,8 @@ pub struct ViewArgs {
     /// (hex scan codes, pressed in order, released in reverse), `sas`,
     /// `monitor next|prev|N` (N from 1, may be out of range), `probe` (as --probe, now),
     /// `shot FILE.bmp` (save the picture shown now, half size), `picture res|fps|mbps|sharp|route V`
-    /// (as the Display menu, see `picture_line`), `full` (full screen on or off).
+    /// (as the Display menu, see `picture_line`), `full` (full screen on or off),
+    /// `privacy on|off` (toggle host privacy screen).
     #[arg(long)]
     script: Option<PathBuf>,
     /// The keyboard hook also takes injected keys marked as test keys, and
@@ -2961,6 +2962,17 @@ async fn script_line(sh: &Shared, line: &str) {
             window::toggle_fullscreen();
             true
         }
+        Some("privacy") => match f.get(1).copied() {
+            Some("on") => {
+                window::request_privacy_screen(true);
+                true
+            }
+            Some("off") => {
+                window::request_privacy_screen(false);
+                true
+            }
+            _ => false,
+        },
         _ => false,
     };
     log!("script: {line}{}", if ok { "" } else { " (not understood)" });
