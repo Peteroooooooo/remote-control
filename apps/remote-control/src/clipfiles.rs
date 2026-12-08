@@ -260,7 +260,7 @@ pub struct Source {
     pub seq: u32,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 async fn open(conn: &Connection, seq: u32, index: u32, offset: u64) -> Result<(RecvStream, u64)> {
     let (mut send, mut recv) = conn.open_bi().await?;
     let mut req = vec![STREAM_FILE];
@@ -281,6 +281,37 @@ async fn open(conn: &Connection, seq: u32, index: u32, offset: u64) -> Result<(R
     let mut msg = vec![0u8; (u32::from_be_bytes(len) as usize).min(4096)];
     recv.read_exact(&mut msg).await?;
     bail!("{}", String::from_utf8_lossy(&msg))
+}
+
+/// macOS paste: the whole file `index` of the other side's copy into `dest`
+/// (made anew), with its last write time. Blocks until it is all there.
+#[cfg(target_os = "macos")]
+pub fn fetch_file(src: &Source, index: u32, entry: &Entry, dest: &Path) -> Result<()> {
+    use std::io::Write as _;
+    let mut f = std::fs::File::create(dest).with_context(|| dest.display().to_string())?;
+    src.rt.block_on(async {
+        let (mut recv, mut left) = tokio::time::timeout(READ_TIMEOUT, open(&src.conn, src.seq, index, 0)).await??;
+        let mut buf = vec![0u8; CHUNK];
+        while left > 0 {
+            let want = buf.len().min(left as usize);
+            match tokio::time::timeout(READ_TIMEOUT, recv.read(&mut buf[..want])).await? {
+                Ok(Some(k)) => {
+                    f.write_all(&buf[..k])?;
+                    left -= k as u64;
+                }
+                Ok(None) => bail!("the transfer ended {left} bytes early"),
+                Err(e) => return Err(anyhow!(e)),
+            }
+        }
+        anyhow::Ok(())
+    })?;
+    // FILETIME (100 ns since 1601) to Unix time.
+    const UNIX_1601: u64 = 116_444_736_000_000_000;
+    if entry.mtime > UNIX_1601 {
+        let t = UNIX_EPOCH + Duration::from_nanos((entry.mtime - UNIX_1601) * 100);
+        let _ = f.set_modified(t);
+    }
+    Ok(())
 }
 
 #[cfg(windows)]

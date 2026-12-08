@@ -1,6 +1,9 @@
 //! macOS: the program's own path and start at login. There is no system
-//! service (no lock-screen control); "start with the computer" is a per-user
-//! LaunchAgent that starts the lobby hidden at login.
+//! service: the lobby is the host, and "start with the computer" (the
+//! settings' 开机自启) is a per-user LaunchAgent that starts it hidden in the
+//! menu bar at login and starts it again if it ever crashes (not after 退出).
+//! It keeps running while the screen is locked, so the Mac stays reachable;
+//! before the first login (FileVault) nothing of the user's runs at all.
 
 use std::path::{Path, PathBuf};
 
@@ -86,6 +89,13 @@ pub fn set_autostart(exe: &Path, on: bool) -> Result<()> {
     </array>
     <key>RunAtLoad</key>
     <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
     <key>ProcessType</key>
     <string>Interactive</string>
 </dict>

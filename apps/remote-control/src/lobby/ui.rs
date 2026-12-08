@@ -6841,68 +6841,78 @@ impl App {
         ui.add_space(22.0);
         let other = self.b.service_other();
         let missing = self.b.service_missing();
-        set_head(ui, tr("后台服务", "Background Service"), None);
+        // The Mac has no service: the lobby is the host, and these are its
+        // own options (a LaunchAgent, power assertions).
+        let mac = cfg!(target_os = "macos");
+        let head = if mac { tr("后台运行", "Background") } else { tr("后台服务", "Background Service") };
+        set_head(ui, head, None);
         group(ui, |ui| {
-            let installed = b.service_installed();
-            let busy = b.busy();
-            let (title, desc) = match (installed, snap.service) {
-                (true, true) if missing => (
-                    tr("运行中（原程序已被重命名或移动）", "Running (original executable renamed or moved)"),
-                    tr("点击「切换至此版本」以更新后台服务路径", "Click \"Use This Version\" to update the background service path"),
-                ),
-                (true, true) if other => (
-                    tr("运行中（程序路径不一致）", "Running (different executable path)"),
-                    tr("点击「切换至此版本」以使用当前版本", "Click \"Use This Version\" to switch to this executable"),
-                ),
-                (true, true) => (
-                    tr("运行中", "Running"),
-                    tr("关闭窗口后仍保持在线", "Keeps this PC online after closing the window"),
-                ),
-                (true, false) if missing => (
-                    tr("已安装（原程序路径无效）", "Installed (original executable not found)"),
-                    tr("原程序可能已被重命名或移动，点击「切换至此版本」恢复", "The original executable may have been renamed or moved — click \"Use This Version\" to restore"),
-                ),
-                (true, false) if other => (
-                    tr("已安装（未运行，程序路径不一致）", "Installed (not running, different path)"),
-                    tr("点击「切换至此版本」以使用当前版本", "Click \"Use This Version\" to switch to this executable"),
-                ),
-                (true, false) => (
-                    tr("已安装（未运行）", "Installed (not running)"),
-                    tr("安装后支持开机自启并允许锁屏界面控制（需管理员权限）", "Enables online at boot & lock-screen control (requires admin)"),
-                ),
-                _ => (
-                    tr("未安装", "Not installed"),
-                    tr("安装后支持开机自启并允许锁屏界面控制（需管理员权限）", "Enables online at boot & lock-screen control (requires admin)"),
-                ),
-            };
-            Item::new(Lead::Icon(ic::SERVICE), title).desc(desc).first(true).right_width(280.0).show(ui, |ui| {
-                if let Some(what) = &busy {
-                    let label = if what.contains("卸载") || what.to_ascii_lowercase().contains("uninstall") {
-                        tr("卸载中…", "Uninstalling…")
+            if !mac {
+                let installed = b.service_installed();
+                let busy = b.busy();
+                let (title, desc) = match (installed, snap.service) {
+                    (true, true) if missing => (
+                        tr("运行中（原程序已被重命名或移动）", "Running (original executable renamed or moved)"),
+                        tr("点击「切换至此版本」以更新后台服务路径", "Click \"Use This Version\" to update the background service path"),
+                    ),
+                    (true, true) if other => (
+                        tr("运行中（程序路径不一致）", "Running (different executable path)"),
+                        tr("点击「切换至此版本」以使用当前版本", "Click \"Use This Version\" to switch to this executable"),
+                    ),
+                    (true, true) => (
+                        tr("运行中", "Running"),
+                        tr("关闭窗口后仍保持在线", "Keeps this PC online after closing the window"),
+                    ),
+                    (true, false) if missing => (
+                        tr("已安装（原程序路径无效）", "Installed (original executable not found)"),
+                        tr("原程序可能已被重命名或移动，点击「切换至此版本」恢复", "The original executable may have been renamed or moved — click \"Use This Version\" to restore"),
+                    ),
+                    (true, false) if other => (
+                        tr("已安装（未运行，程序路径不一致）", "Installed (not running, different path)"),
+                        tr("点击「切换至此版本」以使用当前版本", "Click \"Use This Version\" to switch to this executable"),
+                    ),
+                    (true, false) => (
+                        tr("已安装（未运行）", "Installed (not running)"),
+                        tr("安装后支持开机自启并允许锁屏界面控制（需管理员权限）", "Enables online at boot & lock-screen control (requires admin)"),
+                    ),
+                    _ => (
+                        tr("未安装", "Not installed"),
+                        tr("安装后支持开机自启并允许锁屏界面控制（需管理员权限）", "Enables online at boot & lock-screen control (requires admin)"),
+                    ),
+                };
+                Item::new(Lead::Icon(ic::SERVICE), title).desc(desc).first(true).right_width(280.0).show(ui, |ui| {
+                    if let Some(what) = &busy {
+                        let label = if what.contains("卸载") || what.to_ascii_lowercase().contains("uninstall") {
+                            tr("卸载中…", "Uninstalling…")
+                        } else {
+                            tr("安装中…", "Installing…")
+                        };
+                        Btn::new(label).busy().enabled(false).show(ui);
+                    } else if !installed {
+                        if Btn::new(tr("安装", "Install")).icon(ic::SHIELD).look(Look::Primary).show(ui).clicked() {
+                            b.service(true);
+                        }
                     } else {
-                        tr("安装中…", "Installing…")
-                    };
-                    Btn::new(label).busy().enabled(false).show(ui);
-                } else if !installed {
-                    if Btn::new(tr("安装", "Install")).icon(ic::SHIELD).look(Look::Primary).show(ui).clicked() {
-                        b.service(true);
+                        if installed && other && Btn::new(tr("切换至此版本", "Use This Version")).icon(ic::SHIELD).look(Look::Primary).show(ui).clicked() {
+                            b.service(true);
+                        }
+                        if Btn::new(tr("卸载", "Uninstall")).icon(ic::SHIELD).show(ui).clicked() {
+                            b.service(false);
+                        }
                     }
-                } else {
-                    if installed && other && Btn::new(tr("切换至此版本", "Use This Version")).icon(ic::SHIELD).look(Look::Primary).show(ui).clicked() {
-                        b.service(true);
-                    }
-                    if Btn::new(tr("卸载", "Uninstall")).icon(ic::SHIELD).show(ui).clicked() {
-                        b.service(false);
-                    }
-                }
-            });
-            let on = snap.service;
+                });
+            }
+            let on = snap.service || mac;
             for (key, icon, title, desc, value) in [
                 (
                     "boot",
                     ic::POWER,
-                    tr("开机自启", "Start with Windows"),
-                    tr("系统启动后自动在后台保持在线", "Stay online in the background after Windows starts"),
+                    if mac { tr("登录后自动上线", "Start at Login") } else { tr("开机自启", "Start with Windows") },
+                    if mac {
+                        tr("登录后在菜单栏后台保持在线，意外退出会自动重启", "Stays online in the menu bar after you log in; restarts if it crashes")
+                    } else {
+                        tr("系统启动后自动在后台保持在线", "Stay online in the background after Windows starts")
+                    },
                     snap.boot,
                 ),
                 (
@@ -6916,7 +6926,11 @@ impl App {
                     "awake",
                     ic::BOLT,
                     tr("接通电源时阻止睡眠", "Keep Awake on AC Power"),
-                    tr("保持在线，显示器仍按系统设置熄屏", "Stay online while allowing the display to turn off"),
+                    if mac {
+                        tr("保持在线，显示器仍按系统设置熄屏、锁屏", "Stays online; the display still sleeps and the screen still locks")
+                    } else {
+                        tr("保持在线，显示器仍按系统设置熄屏", "Stay online while allowing the display to turn off")
+                    },
                     snap.awake,
                 ),
             ] {
@@ -6924,6 +6938,7 @@ impl App {
                 let shown_desc = if on { desc } else { tr("安装后台服务后可用", "Available after installing the background service") };
                 Item::new(Lead::Icon(icon), title)
                     .desc(shown_desc)
+                    .first(mac && key == "boot")
                     .enabled(on)
                     .show(ui, |ui| {
                         if switch(ui, &mut v, on, title).changed() {

@@ -561,6 +561,7 @@ mod tests {
             hide_trans_tip: true,
             fleet_mode: true,
             ai_admin: false,
+            cmd_as_ctrl: true,
         };
         s.save(&p).unwrap();
         assert_eq!(Settings::load(&p), s);

@@ -584,11 +584,6 @@ fn main() -> Result<()> {
     match cmd {
         Cmd::Lobby(a) => {
             update::schedule_stale_cleanup();
-            // The lobby shows the way to missing permissions (no system prompts at start).
-            #[cfg(target_os = "macos")]
-            if !cfg!(feature = "preview") {
-                macsys::log_host_permissions();
-            }
             lobby::run(a)
         }
         Cmd::Id { key } => {
@@ -601,8 +596,17 @@ fn main() -> Result<()> {
             trace::init("host");
             goaway::install(false);
             #[cfg(target_os = "macos")]
-            macsys::ask_host_permissions();
-            let r = runtime()?.block_on(node::run_headless(a.node_options(false)));
+            {
+                macsys::ask_host_permissions();
+                power::stay_awake_on_mains();
+            }
+            let opts = a.node_options(false);
+            // macOS: the main thread serves AppKit's requests (the other
+            // side's files when Finder pastes them) while the node runs.
+            #[cfg(target_os = "macos")]
+            let r = macsys::with_main_run_loop(move || runtime()?.block_on(node::run_headless(opts)));
+            #[cfg(not(target_os = "macos"))]
+            let r = runtime()?.block_on(node::run_headless(opts));
             leave_after_goodbye(r)
         }
         Cmd::View(a) => {
