@@ -16,7 +16,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, LazyLock, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicIsize, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -420,23 +420,15 @@ pub fn move_window_to_monitor(hwnd: u64, monitor: usize) {
 }
 
 pub fn select_monitor_index(index: usize) {
-    if detached() {
-        // Its display is fixed: that is what the window was popped out for.
-        return;
-    }
     let id_to_save = {
         let g = MONITORS.lock().unwrap();
         g.1.get(index).map(|m| m.id.clone())
     };
-    // A display that already has a window of its own: bring that window forward
-    // instead of switching this one to the same display. The menu, the hotkey
-    // and `--script monitor N` all come through here, so the rule lives here.
-    if let Some(id) = id_to_save.as_ref()
-        && focus_detached(id)
-    {
-        return;
-    }
-    if let (Some(dev), Some(id)) = (crate::quality::current_device_id(), id_to_save) {
+    if detached() {
+        if let Some(id) = id_to_save.as_deref() {
+            set_detached(id);
+        }
+    } else if let (Some(dev), Some(id)) = (crate::quality::current_device_id(), id_to_save) {
         crate::quality::save_vdisp_pref(&dev, |p| p.last_display_id = id);
     }
     if let Some(s) = STATE.get() {
@@ -449,9 +441,11 @@ pub fn set_monitors(current: usize, list: &[MonitorDesc]) {
     *MONITORS.lock().unwrap() = (current, list.to_vec());
     if !list.is_empty() {
         NO_DISPLAY.store(false, Ordering::SeqCst);
-        if !detached()
-            && let (Some(dev), Some(m)) = (crate::quality::current_device_id(), list.get(current))
-        {
+        if detached() {
+            if let Some(m) = list.get(current) {
+                set_detached(&m.id);
+            }
+        } else if let (Some(dev), Some(m)) = (crate::quality::current_device_id(), list.get(current)) {
             let id = m.id.clone();
             crate::quality::save_vdisp_pref(&dev, |p| p.last_display_id = id);
         }
@@ -632,6 +626,7 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
             None,
         )?;
         WINDOW.store(hwnd.0 as isize, Ordering::Relaxed);
+        set_session_group(hwnd, session_group_root());
         let pic = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             pic_class,
@@ -729,11 +724,50 @@ static PARENT: AtomicIsize = AtomicIsize::new(0);
 /// window and every window popped out of it, in whichever process.
 const SESSION_CLASS: &str = "remote-control-session";
 
+/// Window property storing the root (main) session HWND shared by a main
+/// window and every display window popped out of it, isolating drag handoff
+/// and sibling focus checks when controlling multiple hosts simultaneously.
+const SESSION_GROUP_PROP: PCWSTR = w!("remote-control.session-group");
+
 /// Whether `w` is a session window of this program, whichever process runs it.
 fn is_session_window(w: HWND) -> bool {
     let mut buf = [0u16; 64];
     let n = unsafe { GetClassNameW(w, &mut buf) };
     n > 0 && String::from_utf16_lossy(&buf[..n as usize]) == SESSION_CLASS
+}
+
+fn session_group_root() -> isize {
+    let parent = PARENT.load(Ordering::Relaxed);
+    if parent != 0 { parent } else { WINDOW.load(Ordering::Relaxed) }
+}
+
+fn window_session_group(w: HWND) -> isize {
+    unsafe { GetPropW(w, SESSION_GROUP_PROP).0 as isize }
+}
+
+fn set_session_group(hwnd: HWND, root: isize) {
+    if root != 0 {
+        unsafe {
+            let _ = SetPropW(hwnd, SESSION_GROUP_PROP, Some(HANDLE(root as *mut _)));
+        }
+    }
+}
+
+fn clear_session_group(hwnd: HWND) {
+    unsafe {
+        let _ = RemovePropW(hwnd, SESSION_GROUP_PROP);
+    }
+}
+
+/// Whether `w` belongs to the same host session group (same root main window)
+/// as this window.
+fn is_same_session_group(w: HWND) -> bool {
+    let root = session_group_root();
+    root != 0 && is_session_window(w) && window_session_group(w) == root
+}
+
+pub fn is_closed() -> bool {
+    STATE.get().is_some_and(|s| s.closed.load(Ordering::Acquire))
 }
 
 pub fn set_detached(display: &str) {
@@ -760,7 +794,11 @@ pub fn pinned_display() -> Option<String> {
 }
 
 /// Keeps `child` (a viewer for another display) with this process.
-pub fn track_detached(display: String, child: std::process::Child) {
+pub fn track_detached(display: String, mut child: std::process::Child) {
+    if is_closed() {
+        let _ = child.kill();
+        return;
+    }
     use std::os::windows::io::AsRawHandle;
     let job = job();
     if job == 0 {
@@ -781,9 +819,45 @@ pub fn track_detached(display: String, child: std::process::Child) {
         .push(Detached { display, child, since, shown: false });
 }
 
-/// The displays that already have a window of their own.
-pub fn detached_ids() -> Vec<String> {
-    live_children().into_iter().map(|(d, _, _)| d).collect()
+/// Ask every popped-out display window to close cleanly (`WM_CLOSE`) so each
+/// saves its window placement and sends `bye` to the host, waiting up to
+/// `timeout` before falling back to process termination (and the job object).
+pub fn close_all_detached(timeout: Duration) {
+    if detached() {
+        return;
+    }
+    let children = std::mem::take(&mut *DETACHED_WINDOWS.lock().unwrap_or_else(|e| e.into_inner()));
+    if children.is_empty() {
+        return;
+    }
+    let mut closing = Vec::new();
+    for mut d in children {
+        if !matches!(d.child.try_wait(), Ok(None)) {
+            continue;
+        }
+        let pid = d.child.id();
+        let close_sent = window_of(pid).filter(|w| is_session_window(*w)).is_some_and(|w| unsafe {
+            PostMessageW(Some(w), WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok()
+        });
+        if close_sent {
+            closing.push(d);
+        } else {
+            let _ = d.child.kill();
+        }
+    }
+    let deadline = Instant::now() + timeout;
+    while !closing.is_empty() && Instant::now() < deadline {
+        closing.retain_mut(|d| matches!(d.child.try_wait(), Ok(None)));
+        if !closing.is_empty() {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    for mut d in closing {
+        if matches!(d.child.try_wait(), Ok(None)) {
+            log!("window for {}: did not close in {}ms, ending it", d.display, timeout.as_millis());
+            let _ = d.child.kill();
+        }
+    }
 }
 
 /// The displays whose window was opened but has not shown itself yet: for the
@@ -863,34 +937,18 @@ fn live_children() -> Vec<(String, u32, Instant)> {
     g.iter().map(|d| (d.display.clone(), d.child.id(), d.since)).collect()
 }
 
-/// Bring the window a display was popped out into to the front, so picking that
-/// display in the menu selects its window instead of switching this one.
-/// False when the display has no window of its own.
-pub fn focus_detached(display: &str) -> bool {
-    let Some(pid) = live_children().into_iter().find(|(d, _, _)| d == display).map(|(_, p, _)| p) else {
-        return false;
-    };
-    // A viewer connects before it opens its window: for a moment there is
-    // nothing to bring forward, and switching would open a second session on
-    // that display, which is what the window was popped out to avoid. One still
-    // without a window past the grace is ended in `live_children`.
-    let Some(w) = window_of(pid) else { return true };
-    unsafe {
-        if IsIconic(w).as_bool() {
-            let _ = ShowWindow(w, SW_RESTORE);
-        }
-        let _ = AllowSetForegroundWindow(pid);
-        let _ = SetForegroundWindow(w);
-    }
-    true
-}
-
 /// A drag that leaves this window's picture goes to the window under the mouse:
 /// its own when this window opened no others, the window that opened it
 /// otherwise, which passes the point on to the display windows it owns.
 fn hand_off(x: i32, y: i32) {
     let parent = PARENT.load(Ordering::Relaxed);
-    let target = if parent == 0 { WINDOW.load(Ordering::Relaxed) } else { parent };
+    let target = if parent == 0 {
+        WINDOW.load(Ordering::Relaxed)
+    } else if is_same_session_group(HWND(parent as *mut _)) {
+        parent
+    } else {
+        return;
+    };
     if target == 0 {
         return;
     }
@@ -1065,29 +1123,31 @@ fn save_window_pref_to(path: &std::path::Path, device: &str, pref: WindowPref) {
     if device.is_empty() || pref.right - pref.left < MIN_SAVED_WIN_W || pref.bottom - pref.top < MIN_SAVED_WIN_H {
         return;
     }
-    let mut entries: Vec<(String, WindowPref)> = std::fs::read_to_string(path)
-        .ok()
-        .map(|text| {
-            text.lines()
-                .filter_map(parse_window_pref_line)
-                .map(|(d, p)| (d.to_string(), p))
-                .collect()
-        })
-        .unwrap_or_default();
-    if let Some((_, existing)) = entries.iter_mut().find(|(d, _)| d == device) {
-        if *existing == pref {
-            return;
+    let res = crate::store::update_locked(path, |current| {
+        let mut entries: Vec<(String, WindowPref)> = current
+            .map(|text| {
+                text.lines()
+                    .filter_map(parse_window_pref_line)
+                    .map(|(d, p)| (d.to_string(), p))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some((_, existing)) = entries.iter_mut().find(|(d, _)| d == device) {
+            if *existing == pref {
+                return None;
+            }
+            *existing = pref;
+        } else {
+            entries.push((device.to_string(), pref));
         }
-        *existing = pref;
-    } else {
-        entries.push((device.to_string(), pref));
-    }
-    let mut out = String::new();
-    for (d, p) in entries {
-        out.push_str(&format_window_pref_line(&d, p));
-        out.push('\n');
-    }
-    if let Err(e) = crate::store::write_atomic(path, out.as_bytes()) {
+        let mut out = String::new();
+        for (d, p) in entries {
+            out.push_str(&format_window_pref_line(&d, p));
+            out.push('\n');
+        }
+        Some(out.into_bytes())
+    });
+    if let Err(e) = res {
         log!("window pref save: {e:#}");
     }
 }
@@ -1252,9 +1312,34 @@ pub fn picture() -> HWND {
     HWND(PICTURE.load(Ordering::Relaxed) as *mut _)
 }
 
-/// The host's name, as the title bar shows it.
+fn active_display_label() -> Option<String> {
+    let m = MONITORS.lock().unwrap();
+    let cur = m.1.get(m.0)?;
+    if cur.is_virtual {
+        let n = m.1[..=m.0].iter().filter(|d| d.is_virtual).count();
+        Some(if crate::i18n::is_en() { format!("Virtual {n}") } else { format!("虚拟屏 {n}") })
+    } else {
+        let n = m.1[..=m.0].iter().filter(|d| !d.is_virtual).count();
+        Some(if n == 1 {
+            crate::i18n::tr("主屏 1", "Primary 1").into()
+        } else if crate::i18n::is_en() {
+            format!("Display {n}")
+        } else {
+            format!("屏幕 {n}")
+        })
+    }
+}
+
+/// The host's name, as the title bar shows it. In a detached display window,
+/// appends the currently streamed display name so it tracks display switches.
 pub fn name() -> String {
-    STATE.get().map(|s| s.title.lock().unwrap().clone()).unwrap_or_default()
+    let base = STATE.get().map(|s| s.title.lock().unwrap().clone()).unwrap_or_default();
+    if detached()
+        && let Some(disp) = active_display_label()
+    {
+        return if base.is_empty() { disp } else { format!("{base} · {disp}") };
+    }
+    base
 }
 
 /// A client size that fits 85% of the screen's work area with the stream's aspect.
@@ -1539,11 +1624,84 @@ fn release() {
 pub fn release_remote_keys() {
     send(Msg::ReleaseAll);
     ROUTER.with_borrow_mut(KeyRouter::clear);
+    bump_gamepad_resync();
+}
+
+static GAMEPAD_RESYNC_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn bump_gamepad_resync() {
+    GAMEPAD_RESYNC_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Checks whether the OS foreground window currently belongs to one of this
+/// primary window's live popped-out display windows, returning
+/// `(sibling_is_foreground, has_detached_windows)`.
+fn sibling_foreground_state(input_ok: bool) -> (bool, bool) {
+    if PARENT.load(Ordering::Relaxed) != 0 {
+        return (false, false);
+    }
+    let my_hwnd = WINDOW.load(Ordering::Relaxed);
+    let has_siblings = {
+        let g = DETACHED_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+        !g.is_empty()
+    };
+    if !input_ok || !has_siblings || my_hwnd == 0 {
+        return (false, has_siblings);
+    }
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.is_invalid() || fg.0 as isize == my_hwnd {
+        return (false, true);
+    }
+    if unsafe { IsIconic(fg) }.as_bool() || !is_same_session_group(fg) {
+        return (false, true);
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+    }
+    if pid == 0 {
+        return (false, true);
+    }
+    let mut g = DETACHED_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    let alive = g.iter_mut().any(|d| d.child.id() == pid && matches!(d.child.try_wait(), Ok(None)));
+    (alive, !g.is_empty())
+}
+
+/// Live gamepad focus query for the primary window's `GamepadViewer`:
+/// `(group_focused, has_detached_windows, resync_epoch)`.
+///
+/// Combines this window's own focus flag with a live `GetForegroundWindow()`
+/// check against this session group's popped-out display windows so switching
+/// between displays keeps the shared gamepad active without ever getting stuck
+/// if a child window crashes or is terminated.
+pub fn gamepad_focus_state(self_focused: &AtomicBool) -> (bool, bool, u64) {
+    let epoch = GAMEPAD_RESYNC_EPOCH.load(Ordering::Acquire);
+    let input_ok = STATE.get().is_none_or(|s| s.input);
+    let self_on = input_ok && self_focused.load(Ordering::Acquire);
+    let (sibling_on, has_siblings) = sibling_foreground_state(input_ok);
+    (self_on || sibling_on, has_siblings, epoch)
 }
 
 fn set_focused(on: bool) {
     if let Some(s) = STATE.get() {
         s.focused.store(on && s.input, Ordering::Release);
+    }
+}
+
+/// Releases held keys/buttons when this window loses focus. When focus moved to
+/// one of our own detached display windows on the same host, release only
+/// tracked keyboard keys instead of sending `Msg::ReleaseAll`, which would
+/// unplug the shared virtual gamepad on the host.
+fn release_on_focus_loss() {
+    if sibling_foreground_state(true).0 {
+        let held = ROUTER.with_borrow_mut(KeyRouter::drain_remote);
+        for scan in held {
+            send(Msg::Key { scan, down: false });
+        }
+    } else {
+        send(Msg::ReleaseAll);
+        ROUTER.with_borrow_mut(KeyRouter::clear);
+        bump_gamepad_resync();
     }
 }
 
@@ -1553,8 +1711,7 @@ fn set_focused(on: bool) {
 /// cover them naturally while local screenshot tools can capture them cleanly).
 fn deactivate() {
     set_focused(false);
-    send(Msg::ReleaseAll);
-    ROUTER.with_borrow_mut(KeyRouter::clear);
+    release_on_focus_loss();
     SKIP_UP.set(0);
     remove_hook();
     release_mouse_capture();
@@ -1812,12 +1969,11 @@ fn hands_off_to(x: i32, y: i32, mine: HWND) -> bool {
     if top == mine {
         return false;
     }
-    // A popped-out window runs a process of its own, so neither the process
-    // that opened this one nor its own list of children holds its siblings: what
-    // they share is this program's session window class. Two popped-out windows
-    // start at the same place, so overlapping is how a drag usually gets from
-    // one of them to another.
-    if PARENT.load(Ordering::Relaxed) != 0 && is_session_window(top) {
+    // A popped-out window runs in a process of its own, so neither its parent
+    // nor its own list of children holds its siblings. Match by both session
+    // window class and the shared root session group property so drags never
+    // stall when crossing another remote host's session window.
+    if PARENT.load(Ordering::Relaxed) != 0 && is_same_session_group(top) {
         return true;
     }
     let mut pid = 0u32;
@@ -2085,8 +2241,7 @@ unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         }
         WM_KILLFOCUS => {
             set_focused(false);
-            send(Msg::ReleaseAll);
-            ROUTER.with_borrow_mut(KeyRouter::clear);
+            release_on_focus_loss();
             SKIP_UP.set(0);
             remove_hook();
             release_mouse_capture();
@@ -2096,6 +2251,7 @@ unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             if !RELEASING_CAPTURE.get() && STATE.get().is_some_and(|s| s.input) {
                 send(Msg::ReleaseAll);
                 ROUTER.with_borrow_mut(KeyRouter::clear);
+                bump_gamepad_resync();
                 SKIP_UP.set(0);
             }
         }
@@ -2313,7 +2469,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             crate::quality::follow_window(hwnd);
         }
         WM_DESTROY => {
+            set_focused(false);
             save_current_window_pref(hwnd);
+            clear_session_group(hwnd);
             remove_hook();
             *RESIZE_WAKE.lock().unwrap() = None;
             WINDOW.store(0, Ordering::Relaxed);
@@ -2471,5 +2629,86 @@ mod tests {
         assert!(!should_hide_cursor_at(true, Some(20), 20));
         assert!(should_hide_cursor_at(true, Some(21), 20));
         assert!(should_hide_cursor_at(true, None, 20));
+    }
+
+    #[test]
+    fn window_pref_concurrent_saves_preserve_all_displays() {
+        let dir = std::env::temp_dir().join(format!("rc-winpref-conc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("window.txt");
+
+        let handles: Vec<_> = (0..6)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let pref = super::WindowPref {
+                        left: 100 + i * 50,
+                        top: 80 + i * 30,
+                        right: 1100 + i * 50,
+                        bottom: 780 + i * 30,
+                        maximized: i % 2 == 1,
+                    };
+                    super::save_window_pref_to(&path, &format!("host-a#disp-{i}"), pref);
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        for i in 0..6 {
+            let expected = super::WindowPref {
+                left: 100 + i * 50,
+                top: 80 + i * 30,
+                right: 1100 + i * 50,
+                bottom: 780 + i * 30,
+                maximized: i % 2 == 1,
+            };
+            assert_eq!(super::load_window_pref_from(&path, &format!("host-a#disp-{i}")), Some(expected));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_group_property_isolates_different_hosts() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE};
+        use windows::core::w;
+
+        let make_msg_wnd = || unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                None,
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let host1_main = make_msg_wnd();
+        let host1_popout = make_msg_wnd();
+        let host2_main = make_msg_wnd();
+
+        super::set_session_group(host1_main, host1_main.0 as isize);
+        super::set_session_group(host1_popout, host1_main.0 as isize);
+        super::set_session_group(host2_main, host2_main.0 as isize);
+
+        assert_eq!(super::window_session_group(host1_popout), host1_main.0 as isize);
+        assert_eq!(super::window_session_group(host1_main), super::window_session_group(host1_popout));
+        assert_ne!(super::window_session_group(host1_popout), super::window_session_group(host2_main));
+
+        super::clear_session_group(host1_popout);
+        assert_eq!(super::window_session_group(host1_popout), 0);
+
+        unsafe {
+            let _ = DestroyWindow(host1_main);
+            let _ = DestroyWindow(host1_popout);
+            let _ = DestroyWindow(host2_main);
+        }
     }
 }

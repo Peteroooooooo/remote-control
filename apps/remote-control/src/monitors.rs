@@ -38,9 +38,50 @@ use crate::{
 const CHECK_EVERY: Duration = Duration::from_secs(1);
 
 /// What the viewer picked and what is streamed now; shared by the capture
-/// loop and the control stream.
+/// loop and the control stream. The `bool` marks detached display sessions:
+/// they may freely switch displays on user request, and close with
+/// `DisplayUnavailable` if the display they are currently viewing disappears.
 #[derive(Default)]
-pub struct Selection(Mutex<State>);
+pub struct Selection(Mutex<State>, bool);
+
+impl Selection {
+    pub fn detached(id: String) -> Self {
+        Self(
+            Mutex::new(State {
+                wanted_id: Some(id),
+                ..Default::default()
+            }),
+            true,
+        )
+    }
+
+    pub fn is_detached(&self) -> bool {
+        self.1
+    }
+
+    pub fn active_id(&self) -> Option<String> {
+        let s = self.0.lock().unwrap();
+        s.wanted_id
+            .clone()
+            .or_else(|| s.list.get(s.current).map(|m| m.id.clone()))
+    }
+}
+
+/// Unlike an ordinary capture error, retrying with the default output is wrong.
+#[derive(Debug)]
+pub struct DisplayUnavailable;
+
+impl std::fmt::Display for DisplayUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("pinned display unavailable")
+    }
+}
+
+impl std::error::Error for DisplayUnavailable {}
+
+fn pinned_index(list: &[MonitorDesc], id: &str) -> Result<usize, DisplayUnavailable> {
+    list.iter().position(|m| !id.is_empty() && m.id == id).ok_or(DisplayUnavailable)
+}
 
 #[derive(Default)]
 struct State {
@@ -57,6 +98,7 @@ struct State {
 
 struct Found {
     desc: MonitorDesc,
+    monitor: windows::Win32::Graphics::Gdi::HMONITOR,
     adapter: u32,
     output: u32,
 }
@@ -159,6 +201,7 @@ fn enumerate(vdisp: Option<&VirtualDisplayManager>) -> Result<Vec<Found>> {
                     };
                     found.push(Found {
                         desc,
+                        monitor: d.Monitor,
                         adapter: i,
                         output: j,
                     });
@@ -259,7 +302,7 @@ pub fn probe(sel: &Selection) -> Vec<MonitorDesc> {
     let Ok(mut found) = enumerate(vdisp.as_ref()) else {
         return Vec::new();
     };
-    if cleanup_auto_if_physical(sel, vdisp.as_ref(), &found)
+    if !sel.is_detached() && cleanup_auto_if_physical(sel, vdisp.as_ref(), &found)
         && let Ok(refreshed) = enumerate(vdisp.as_ref())
     {
         found = refreshed;
@@ -289,18 +332,20 @@ fn apply_refreshed_list(sel: &Selection, list: Vec<MonitorDesc>) -> Msg {
     s.list = list.clone();
     s.checked = Some(Instant::now());
     if let Some((idx, gone)) = choose(&s.list, s.wanted_id.as_deref()) {
-        if gone {
+        if gone && !sel.1 {
             s.wanted_id = None;
         }
         // Any topology/mode change (even when staying on the primary display while
         // closing a secondary virtual display) must reopen capture so WGC/DWM and
         // `sh.display` stay valid, matching physical monitor hot-plug behavior.
-        if list_changed || prev_id.as_deref() != Some(s.list[idx].id.as_str()) {
+        if list_changed || gone || prev_id.as_deref() != Some(s.list[idx].id.as_str()) {
             s.switch = true;
         }
         s.current = idx;
     } else {
-        s.wanted_id = None;
+        if !sel.1 {
+            s.wanted_id = None;
+        }
         s.current = 0;
         s.switch = true;
     }
@@ -316,12 +361,17 @@ fn apply_refreshed_list(sel: &Selection, list: Vec<MonitorDesc>) -> Msg {
 pub fn open_with_gpu(sel: &Selection, cached_gpu: &mut Option<Gpu>) -> Result<(IDXGIOutput1, RECT)> {
     let vdisp = sel.0.lock().unwrap().vdisp.clone();
     let mut found = enumerate(vdisp.as_ref())?;
-    if cleanup_auto_if_physical(sel, vdisp.as_ref(), &found) {
+    if !sel.is_detached() && cleanup_auto_if_physical(sel, vdisp.as_ref(), &found) {
         found = enumerate(vdisp.as_ref())?;
     }
     let list: Vec<MonitorDesc> = found.iter().map(|f| f.desc.clone()).collect();
     let mut s = sel.0.lock().unwrap();
-    let Some((i, gone)) = choose(&list, s.wanted_id.as_deref()) else {
+    let selected = if sel.1 {
+        Some((pinned_index(&list, s.wanted_id.as_deref().unwrap_or(""))?, false))
+    } else {
+        choose(&list, s.wanted_id.as_deref())
+    };
+    let Some((i, gone)) = selected else {
         s.list.clear();
         s.current = 0;
         s.switch = false;
@@ -374,6 +424,14 @@ pub fn open_with_gpu(sel: &Selection, cached_gpu: &mut Option<Gpu>) -> Result<(I
             .EnumAdapters1(f.adapter)
             .context("display adapter went away")?;
         let output = adapter.EnumOutputs(f.output).context("display went away")?;
+        if sel.is_detached() {
+            // Adapter/output indices can change between the two enumerations.
+            let desc = output.GetDesc()?;
+            if !desc.AttachedToDesktop.as_bool() || desc.Monitor != f.monitor ||
+                crate::capture::device_name(&output.cast()?)? != f.desc.name {
+                return Err(DisplayUnavailable.into());
+            }
+        }
         let target_luid = adapter.GetDesc1()?.AdapterLuid;
         let can_reuse = cached_gpu.as_ref().is_some_and(|g| {
             g.luid.LowPart == target_luid.LowPart
@@ -460,7 +518,7 @@ pub fn should_reopen(sel: &Selection) -> bool {
     let Ok(found) = enumerate(vdisp.as_ref()) else {
         return false;
     };
-    if let Some(mgr) = &vdisp
+    if !sel.is_detached() && let Some(mgr) = &vdisp
         && found.iter().any(|f| !f.desc.is_virtual)
         && mgr.list().iter().any(|d| d.kind == DisplayKind::Auto)
     {
@@ -520,6 +578,44 @@ mod tests {
             kind: VDISP_KIND_TEMP,
             slot,
         }
+    }
+
+    #[test]
+    fn detached_selection_can_switch_displays_and_tracks_active_id() {
+        let a = mon("A", 0, true);
+        let b = vmon("DISPLAY2", "uuid-B", 1);
+        let sel = Selection::detached("uuid-B".into());
+        assert!(sel.is_detached());
+        assert_eq!(sel.active_id().as_deref(), Some("uuid-B"));
+        {
+            let mut s = sel.0.lock().unwrap();
+            s.list = vec![a.clone(), b.clone()];
+            s.current = 1;
+        }
+        // Detached window freely switches to display A.
+        assert!(select(&sel, 0).unwrap());
+        assert!(switch_pending(&sel));
+        assert_eq!(sel.active_id().as_deref(), Some("A"));
+        // Removing virtual display B keeps wanted_id = A intact.
+        let _ = apply_refreshed_list(&sel, vec![a.clone()]);
+        assert_eq!(sel.active_id().as_deref(), Some("A"));
+        assert_eq!(pinned_index(&[a.clone()], sel.active_id().as_deref().unwrap()).unwrap(), 0);
+        // If the active display vanishes, wanted_id stays set so open_with_gpu fails with DisplayUnavailable.
+        let _ = apply_refreshed_list(&sel, vec![b.clone()]);
+        assert_eq!(sel.active_id().as_deref(), Some("A"));
+        assert!(pinned_index(&[b], sel.active_id().as_deref().unwrap()).is_err());
+    }
+
+    #[test]
+    fn detached_pin_never_uses_alias_primary_or_previous_index() {
+        let a = mon("A", 0, true);
+        let b = vmon("DISPLAY2", "uuid-B", 1);
+        assert_eq!(pinned_index(&[a.clone(), b.clone()], "uuid-B").unwrap(), 1);
+        assert_eq!(pinned_index(&[b.clone(), a.clone()], "uuid-B").unwrap(), 0);
+        assert!(pinned_index(&[a.clone(), b], "DISPLAY2").is_err());
+        assert!(pinned_index(&[a.clone()], "uuid-B").is_err());
+        assert!(pinned_index(&[a], "").is_err());
+        assert!(pinned_index(&[], "uuid-B").is_err());
     }
 
     #[test]
