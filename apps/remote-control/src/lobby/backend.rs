@@ -990,6 +990,7 @@ impl Backend {
             e.cancelled = true;
             e.child_pid.take()
         };
+        #[cfg(windows)]
         if let Some(pid) = pid {
             use windows::Win32::{
                 Foundation::CloseHandle,
@@ -1001,6 +1002,10 @@ impl Backend {
                     let _ = CloseHandle(h);
                 }
             }
+        }
+        #[cfg(not(windows))]
+        if let Some(pid) = pid {
+            unsafe { libc::kill(pid as i32, libc::SIGTERM) };
         }
         self.sh.changed();
     }
@@ -1233,6 +1238,7 @@ fn service_up() -> bool {
     }
 }
 
+#[cfg(windows)]
 fn my_session() -> u32 {
     let mut s = 0u32;
     unsafe {
@@ -1244,6 +1250,12 @@ fn my_session() -> u32 {
     s
 }
 
+/// macOS: the node's socket is named after the user (as `node::my_session`).
+#[cfg(not(windows))]
+fn my_session() -> u32 {
+    unsafe { libc::getuid() }
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -1251,6 +1263,7 @@ fn hex(b: &[u8]) -> String {
 /// Runs `view` with a session key of its own and the node's proof for it,
 /// following its `@status` lines. Errors are what the user is told.
 fn session(sh: &Arc<Sh>, id: EndpointId, name: &str) -> Result<()> {
+    #[cfg(windows)]
     use std::os::windows::process::CommandExt;
     let dial = sh.request(&format!("dial\t{id}"))?;
     let f: Vec<&str> = dial.split('\t').collect();
@@ -1282,18 +1295,19 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str) -> Result<()> {
         return Ok(());
     }
     let mut log_file = std::fs::File::create(&log_path)?;
+    #[cfg(windows)]
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut cmd = std::process::Command::new(install::live_exe()?);
     cmd.args(&args);
     if !sh.view_args.iter().any(|x| x == "--key" || x.starts_with("--key=")) {
         cmd.arg("--key").arg(&sh.key);
     }
-    let mut child = cmd
-        .stdin(std::process::Stdio::piped())
+    cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(log_file.try_clone()?)
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()?;
+        .stderr(log_file.try_clone()?);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let mut child = cmd.spawn()?;
     {
         let mut s = sh.sessions.lock().unwrap();
         if let Some(e) = s.get_mut(&id) {
@@ -1306,6 +1320,7 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str) -> Result<()> {
             e.child_pid = Some(child.id());
         }
     }
+    #[cfg(windows)]
     unsafe {
         let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(child.id());
     }
@@ -1372,6 +1387,7 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str) -> Result<()> {
 }
 
 /// Runs `vdisplay install` or `vdisplay uninstall` elevated (when service is not running).
+#[cfg(windows)]
 fn run_elevated_vdisplay(install: bool, key: &Path) -> Result<()> {
     use windows::{
         Win32::{
@@ -1426,6 +1442,7 @@ fn run_elevated_vdisplay(install: bool, key: &Path) -> Result<()> {
 
 /// Runs install-service / uninstall-service elevated (one UAC prompt) and
 /// returns what to tell the user.
+#[cfg(windows)]
 fn run_elevated(install: bool, key: &Path) -> Result<String> {
     use windows::{
         Win32::{
@@ -1479,6 +1496,37 @@ fn run_elevated(install: bool, key: &Path) -> Result<String> {
             .rev()
             .find_map(|l| l.strip_prefix("Error: "))
             .unwrap_or_else(|| crate::i18n::tr("没有输出", "no output"));
+        return Err(anyhow!("{why}"));
+    }
+    Ok(if install {
+        crate::i18n::tr("后台服务安装成功", "Background service installed").into()
+    } else {
+        crate::i18n::tr("后台服务已卸载", "Background service uninstalled").into()
+    })
+}
+
+/// macOS: no virtual display driver.
+#[cfg(not(windows))]
+fn run_elevated_vdisplay(_install: bool, _key: &Path) -> Result<()> {
+    Err(anyhow!("{}", crate::i18n::tr("macOS 上没有虚拟显示器驱动", "There is no virtual display driver on macOS")))
+}
+
+/// macOS: the background service is a launch agent of this user's; no
+/// administrator is needed (`service.rs`).
+#[cfg(not(windows))]
+fn run_elevated(install: bool, key: &Path) -> Result<String> {
+    let exe = install::live_exe()?;
+    let out = std::process::Command::new(exe)
+        .arg(if install { "install-service" } else { "uninstall-service" })
+        .arg("--from-lobby")
+        .arg(key)
+        .arg("--lobby-pid")
+        .arg(std::process::id().to_string())
+        .output()?;
+    let text = String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout);
+    log!("{} exit {:?}:\n{text}", if install { "install-service" } else { "uninstall-service" }, out.status.code());
+    if !out.status.success() {
+        let why = text.lines().rev().find_map(|l| l.strip_prefix("Error: ")).unwrap_or_else(|| crate::i18n::tr("没有输出", "no output"));
         return Err(anyhow!("{why}"));
     }
     Ok(if install {

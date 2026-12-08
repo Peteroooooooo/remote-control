@@ -7,8 +7,9 @@
 //! client opens with `OPEN`; the host may answer `WAITING` (asking its user),
 //! then `READY`, or closes the connection with a `net::CLOSE_*` code.
 
+#[cfg(windows)]
+use std::ffi::c_void;
 use std::{
-    ffi::c_void,
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
@@ -1182,6 +1183,7 @@ static ON_EXIT: OnceLock<(Connection, iroh::Endpoint, tokio::runtime::Handle)> =
 /// process without unwinding, so `bye` never runs and the host keeps the
 /// session, and its bar, until the idle timeout. The handler says goodbye
 /// first, then lets Windows end the process as before.
+#[cfg(windows)]
 fn bye_on_console_exit(conn: &Connection, ep: &iroh::Endpoint) {
     unsafe extern "system" fn on_console(_ctrl: u32) -> windows::core::BOOL {
         if let Some((conn, ep, rt)) = ON_EXIT.get() {
@@ -1194,6 +1196,55 @@ fn bye_on_console_exit(conn: &Connection, ep: &iroh::Endpoint) {
             let _ = windows::Win32::System::Console::SetConsoleCtrlHandler(Some(on_console), true);
         }
     }
+}
+
+#[cfg(not(windows))]
+static EXIT_PIPE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// Unix: closing the terminal window sends SIGHUP (and `kill` SIGTERM); the
+/// raw terminal passes Ctrl+C to the remote shell as a key. Says goodbye, then
+/// ends the process as the signal would have.
+#[cfg(not(windows))]
+fn bye_on_console_exit(conn: &Connection, ep: &iroh::Endpoint) {
+    extern "C" fn on_signal(sig: libc::c_int) {
+        let fd = EXIT_PIPE.load(Ordering::Relaxed);
+        if fd >= 0 {
+            let b = sig as u8;
+            unsafe { libc::write(fd, &b as *const u8 as *const libc::c_void, 1) };
+        }
+    }
+    if ON_EXIT.set((conn.clone(), ep.clone(), tokio::runtime::Handle::current())).is_err() {
+        return;
+    }
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return;
+    }
+    EXIT_PIPE.store(fds[1], Ordering::Relaxed);
+    for sig in [libc::SIGHUP, libc::SIGTERM, libc::SIGINT] {
+        unsafe { libc::signal(sig, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t) };
+    }
+    let read_fd = fds[0];
+    std::thread::spawn(move || {
+        let mut b = 0u8;
+        loop {
+            let n = unsafe { libc::read(read_fd, &mut b as *mut u8 as *mut libc::c_void, 1) };
+            if n == 1 {
+                break;
+            }
+            if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return;
+        }
+        if let Some((conn, ep, rt)) = ON_EXIT.get() {
+            rt.block_on(bye(conn, ep));
+        }
+        unsafe {
+            libc::signal(b as i32, libc::SIG_DFL);
+            libc::raise(b as i32);
+        }
+    });
 }
 
 /// Connects to `id` with a session key of its own (and the node's proof for it), as a session window does, and opens `open`.
@@ -1876,6 +1927,7 @@ fn size_text(b: u64) -> String {
 }
 
 /// This console in raw VT mode while the shell runs; the old modes come back when dropped.
+#[cfg(windows)]
 struct RawConsole {
     input: windows::Win32::Foundation::HANDLE,
     output: windows::Win32::Foundation::HANDLE,
@@ -1883,6 +1935,7 @@ struct RawConsole {
     cp: (u32, u32),
 }
 
+#[cfg(windows)]
 impl RawConsole {
     fn new() -> Result<RawConsole> {
         use windows::Win32::System::Console::*;
@@ -1920,6 +1973,7 @@ impl RawConsole {
     }
 }
 
+#[cfg(windows)]
 impl Drop for RawConsole {
     fn drop(&mut self) {
         use windows::Win32::System::Console::*;
@@ -1933,6 +1987,7 @@ impl Drop for RawConsole {
 }
 
 /// Keys typed here, as UTF-8, on a thread of their own.
+#[cfg(windows)]
 fn read_keys(input: windows::Win32::Foundation::HANDLE, tx: Sender<Vec<u8>>) {
     let raw = input.0 as isize;
     std::thread::spawn(move || {
@@ -1951,6 +2006,76 @@ fn read_keys(input: windows::Win32::Foundation::HANDLE, tx: Sender<Vec<u8>>) {
                 carry = units.pop();
             }
             if tx.blocking_send(String::from_utf16_lossy(&units).into_bytes()).is_err() {
+                return;
+            }
+        }
+    });
+}
+
+/// Unix: the terminal in raw mode while the shell runs (keys go to the remote
+/// shell as typed, Ctrl+C included); the old settings come back when dropped.
+#[cfg(not(windows))]
+struct RawConsole {
+    input: i32,
+    saved: libc::termios,
+}
+
+#[cfg(not(windows))]
+impl RawConsole {
+    fn new() -> Result<RawConsole> {
+        let input = libc::STDIN_FILENO;
+        let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::isatty(input) } != 1 || unsafe { libc::tcgetattr(input, &mut saved) } != 0 {
+            bail!(
+                "{}",
+                tr(
+                    "shell 要在终端窗口里用；给程序调用请用 exec",
+                    "shell must be run inside a terminal window; use exec for programmatic invocation",
+                )
+            );
+        }
+        let mut raw = saved;
+        unsafe {
+            libc::cfmakeraw(&mut raw);
+            // Output keeps turning \n into \r\n, as the remote shell's own output expects a VT.
+            raw.c_oflag |= libc::OPOST | libc::ONLCR;
+            if libc::tcsetattr(input, libc::TCSANOW, &raw) != 0 {
+                bail!("tcsetattr: {}", std::io::Error::last_os_error());
+            }
+        }
+        Ok(RawConsole { input, saved })
+    }
+
+    /// Columns and rows of the terminal.
+    fn size(&self) -> (u16, u16) {
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        for fd in [libc::STDOUT_FILENO, self.input] {
+            if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
+                return (ws.ws_col, ws.ws_row);
+            }
+        }
+        (120, 30)
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for RawConsole {
+    fn drop(&mut self) {
+        unsafe { libc::tcsetattr(self.input, libc::TCSANOW, &self.saved) };
+    }
+}
+
+/// Unix: bytes typed here, on a thread of their own.
+#[cfg(not(windows))]
+fn read_keys(input: i32, tx: Sender<Vec<u8>>) {
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 1024];
+        loop {
+            let n = unsafe { libc::read(input, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            if n <= 0 || tx.blocking_send(buf[..n as usize].to_vec()).is_err() {
                 return;
             }
         }
@@ -2161,6 +2286,7 @@ pub fn open_for_session() {
 }
 
 /// A terminal window with `remote-control shell` to `id`: Windows Terminal, else a console window.
+#[cfg(windows)]
 pub fn open_window(id: iroh::EndpointId, _name: &str) -> Result<()> {
     use std::os::windows::process::CommandExt;
     use std::process::Stdio;
@@ -2205,6 +2331,26 @@ pub fn open_window(id: iroh::EndpointId, _name: &str) -> Result<()> {
     Ok(())
 }
 
+/// macOS: a Terminal window with `remote-control shell` to `id`.
+#[cfg(not(windows))]
+pub fn open_window(id: iroh::EndpointId, _name: &str) -> Result<()> {
+    use std::process::Stdio;
+    let exe = crate::install::live_exe()?;
+    let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let cmd = format!("exec {} shell {}", quote(&exe.to_string_lossy()), quote(&id.to_string()));
+    let script = format!(
+        "tell application \"Terminal\"\nactivate\ndo script \"{}\"\nend tell",
+        cmd.replace('\\', "\\\\").replace('"', "\\\"")
+    );
+    std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    Ok(())
+}
+
 fn clean_title(s: &str) -> String {
     s.chars().filter(|&c| !c.is_control() && !('\u{007f}'..='\u{009f}').contains(&c)).collect()
 }
@@ -2213,6 +2359,7 @@ fn clean_title(s: &str) -> String {
 /// GUI-subsystem parent (e.g. `CREATE_NEW_CONSOLE` without a parent console).
 /// Preserves redirected/piped stdio (pipes or files) so non-interactive callers
 /// still get the `exec` guidance error instead of a stray console window.
+#[cfg(windows)]
 fn ensure_console() {
     use windows::Win32::{
         Foundation::GENERIC_READ,
@@ -2291,6 +2438,10 @@ fn ensure_console() {
         }
     }
 }
+
+/// Unix: a terminal is there or it is not; `RawConsole::new` says which.
+#[cfg(not(windows))]
+fn ensure_console() {}
 
 /// `remote-control shell`: PowerShell there, in this console window. A
 /// failure stays on screen until a key, since the window closes after.

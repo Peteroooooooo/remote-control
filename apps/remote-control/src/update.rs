@@ -62,12 +62,15 @@ pub struct ApplyUpdateArgs {
     pub elevated: bool,
 }
 
+/// The release manifest of this platform's build (the Mac build has its own).
+const MANIFEST: &str = if cfg!(target_os = "macos") { "latest-macos.json" } else { "latest.json" };
+
 pub fn manifest_urls() -> Vec<String> {
     let mut urls = Vec::with_capacity(2);
     if !CNB_REPO.is_empty() {
-        urls.push(format!("https://cnb.cool/{CNB_REPO}/-/releases/download/latest/latest.json"));
+        urls.push(format!("https://cnb.cool/{CNB_REPO}/-/releases/download/latest/{MANIFEST}"));
     }
-    urls.push(format!("https://github.com/{GITHUB_REPO}/releases/latest/download/latest.json"));
+    urls.push(format!("https://github.com/{GITHUB_REPO}/releases/latest/download/{MANIFEST}"));
     urls
 }
 
@@ -310,6 +313,18 @@ pub fn launch_apply_and_exit(stage: &Path, service: bool, open_lobby: bool) -> R
     std::process::exit(0);
 }
 
+#[cfg(not(windows))]
+fn wait_pid_exit(pid: u32, timeout_ms: u32) {
+    if pid == 0 {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+    while unsafe { libc::kill(pid as i32, 0) } == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(windows)]
 fn wait_pid_exit(pid: u32, timeout_ms: u32) {
     if pid == 0 {
         return;
@@ -384,6 +399,12 @@ fn rollback_old(target: &Path, old: Option<&Path>, tmp: &Path) {
     }
 }
 
+#[cfg(not(windows))]
+fn run_elevated_apply(target: &Path, _service: bool) -> Result<()> {
+    bail!("no permission to replace {}; install the new version by hand", target.display())
+}
+
+#[cfg(windows)]
 fn run_elevated_apply(target: &Path, service: bool) -> Result<()> {
     use windows::{
         Win32::{
@@ -426,16 +447,22 @@ fn run_elevated_apply(target: &Path, service: bool) -> Result<()> {
 }
 
 fn verify_binary_runnable(exe: &Path) -> Result<()> {
+    #[cfg(windows)]
     use std::os::windows::process::CommandExt;
     use std::process::Stdio;
+    #[cfg(windows)]
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    let mut child = Command::new(exe)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
+    let mut cmd = Command::new(exe);
+    cmd.arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(exe, std::fs::Permissions::from_mode(0o755));
+    }
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("launch {} --version", exe.display()))?;
 

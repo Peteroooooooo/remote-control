@@ -20,12 +20,16 @@ use egui::{
 };
 use iroh::EndpointId;
 use rc_ident::conn_code::ConnCode;
+#[cfg(windows)]
 use windows::Win32::{
     Foundation::HWND,
     UI::WindowsAndMessaging::{
         SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
     },
 };
+/// macOS: the lobby window as the host knows it (unused but for the clipboard's signature).
+#[cfg(not(windows))]
+type HWND = usize;
 
 use super::{
     backend::{Ask, Backend, Dev, SessionInfo, SessionState, Snap, Status, Tone, Undoable},
@@ -350,6 +354,7 @@ const ICONS: &str = "icons";
 const CHROME_LATIN: &str = "latin";
 
 /// Segoe Fluent Icons (Windows 11), or Segoe MDL2 Assets (Windows 10) at the same code points.
+#[cfg(not(target_os = "macos"))]
 mod ic {
     pub const DESKTOP: char = '\u{E7F4}';
     pub const COPY: char = '\u{E8C8}';
@@ -384,6 +389,44 @@ mod ic {
     pub const CHEVRON_DOWN: char = '\u{E70D}';
     pub const CHEVRON_UP: char = '\u{E70E}';
     pub const OPEN_EXTERNAL: char = '\u{E8A7}';
+}
+
+/// macOS: no Segoe icons; Unicode symbols from Apple Symbols / Arial Unicode instead.
+#[cfg(target_os = "macos")]
+mod ic {
+    pub const DESKTOP: char = '\u{25AD}';
+    pub const COPY: char = '\u{2398}';
+    pub const LINK: char = '\u{26AD}';
+    pub const DEVICES: char = '\u{29C9}';
+    pub const GEAR: char = '\u{2699}';
+    pub const MORE: char = '\u{22EF}';
+    pub const DEL: char = '\u{2715}';
+    pub const RENAME: char = '\u{270E}';
+    pub const TERM: char = '\u{276F}';
+    pub const CHECK: char = '\u{2713}';
+    pub const WARN: char = '\u{26A0}';
+    pub const INFO: char = '\u{24D8}';
+    pub const OK: char = '\u{2714}';
+    pub const SHIELD: char = '\u{26E8}';
+    pub const PLUS: char = '\u{FF0B}';
+    pub const GLOBE: char = '\u{25CE}';
+    pub const WIFI: char = '\u{2261}';
+    pub const SERVER: char = '\u{25A4}';
+    pub const LOCK: char = '\u{26BF}';
+    pub const POWER: char = '\u{23FB}';
+    pub const BOT: char = '\u{263A}';
+    pub const SERVICE: char = '\u{26ED}';
+    pub const BOLT: char = '\u{03DF}';
+    pub const ERR: char = '\u{2297}';
+    pub const REFRESH: char = '\u{21BB}';
+    pub const PHONE: char = '\u{25AF}';
+    pub const LAPTOP: char = '\u{2328}';
+    pub const TABLET: char = '\u{25AF}';
+    pub const THEME: char = '\u{25D0}';
+    pub const BRUSH: char = '\u{2710}';
+    pub const CHEVRON_DOWN: char = '\u{2304}';
+    pub const CHEVRON_UP: char = '\u{2303}';
+    pub const OPEN_EXTERNAL: char = '\u{2197}';
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -824,11 +867,13 @@ fn setup(ctx: &egui::Context) {
         r"C:\Windows\Fonts\msyh.ttf",
         r"C:\Windows\Fonts\simsun.ttc",
         r"C:\Windows\Fonts\segoeui.ttf",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/System/Library/Fonts/STHeiti Light.ttc",
     ]) {
         fonts.font_data.insert("cjk".into(), Arc::new(FontData::from_owned(bytes)));
         fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "cjk".into());
     }
-    if let Some(bytes) = read(&[r"C:\Windows\Fonts\consola.ttf", r"C:\Windows\Fonts\lucon.ttf"]) {
+    if let Some(bytes) = read(&[r"C:\Windows\Fonts\consola.ttf", r"C:\Windows\Fonts\lucon.ttf", "/System/Library/Fonts/Menlo.ttc"]) {
         fonts.font_data.insert("mono".into(), Arc::new(FontData::from_owned(bytes)));
         fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "mono".into());
     }
@@ -837,7 +882,7 @@ fn setup(ctx: &egui::Context) {
     }
     let regular = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     let mut bold = Vec::new();
-    if let Some(bytes) = read(&[r"C:\Windows\Fonts\msyhbd.ttc", r"C:\Windows\Fonts\msyhbd.ttf"]) {
+    if let Some(bytes) = read(&[r"C:\Windows\Fonts\msyhbd.ttc", r"C:\Windows\Fonts\msyhbd.ttf", "/System/Library/Fonts/STHeiti Medium.ttc"]) {
         fonts.font_data.insert("cjk-bold".into(), Arc::new(FontData::from_owned(bytes)));
         bold.push("cjk-bold".to_string());
     }
@@ -848,11 +893,19 @@ fn setup(ctx: &egui::Context) {
         fonts.font_data.insert("icons".into(), Arc::new(FontData::from_owned(bytes)));
         icons.push("icons".to_string());
     }
+    // macOS: the symbols `ic` names there.
+    #[cfg(target_os = "macos")]
+    for (name, path) in [("symbols", "/System/Library/Fonts/Apple Symbols.ttf"), ("unicode", "/System/Library/Fonts/Supplemental/Arial Unicode.ttf")] {
+        if let Some(bytes) = read(&[path]) {
+            fonts.font_data.insert(name.into(), Arc::new(FontData::from_owned(bytes)));
+            icons.push(name.to_string());
+        }
+    }
     icons.extend(regular.iter().cloned());
     fonts.families.insert(FontFamily::Name(ICONS.into()), icons);
     // Segoe UI for the title bar's Latin title, as the demo has it.
     let mut latin = Vec::new();
-    if let Some(bytes) = read(&[r"C:\Windows\Fonts\segoeui.ttf"]) {
+    if let Some(bytes) = read(&[r"C:\Windows\Fonts\segoeui.ttf", "/System/Library/Fonts/SFNS.ttf", "/System/Library/Fonts/Helvetica.ttc"]) {
         fonts.font_data.insert("segoe".into(), Arc::new(FontData::from_owned(bytes)));
         latin.push("segoe".to_string());
     }
@@ -862,8 +915,10 @@ fn setup(ctx: &egui::Context) {
     apply_theme(ctx);
     // winit emits 1.0 LineDelta per wheel notch regardless of Windows' scroll-lines
     // setting, and egui's 40pt default is ~2.5x slower than native Windows scrolling.
+    #[allow(unused_mut)]
     let mut lines: u32 = 3;
     // SAFETY: `lines` is a valid out-pointer for a `u32` as required by `SPI_GETWHEELSCROLLLINES`.
+    #[cfg(windows)]
     let ok = unsafe {
         SystemParametersInfoW(
             SPI_GETWHEELSCROLLLINES,
@@ -872,6 +927,7 @@ fn setup(ctx: &egui::Context) {
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         )
     };
+    #[cfg(windows)]
     if ok.is_err() {
         lines = 3;
     }
@@ -2958,6 +3014,29 @@ fn chrome_app_icon(p: &egui::Painter, at: Pos2) {
 /// host makes it drag the window and hands it the buttons' pointer state.
 fn chrome_titlebar(ui: &mut egui::Ui) {
     let bar = ui.max_rect();
+    // macOS: the window's own traffic lights are on the left; the bar moves
+    // the window, a double click zooms it.
+    #[cfg(target_os = "macos")]
+    {
+        let r = ui.interact(bar, Id::new("chrome-drag"), Sense::click_and_drag());
+        if r.drag_started_by(egui::PointerButton::Primary) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        if r.double_clicked() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!host::maximized()));
+        }
+        let p = ui.painter();
+        chrome_app_icon(p, pos2(bar.left() + 84.0, bar.center().y - 8.0));
+        p.text(
+            pos2(bar.left() + 109.0, bar.center().y),
+            Align2::LEFT_CENTER,
+            "Remote Control",
+            FontId::new(12.0, FontFamily::Name(CHROME_LATIN.into())),
+            pal().text2,
+        );
+        return;
+    }
+    #[allow(unreachable_code)]
     let p = ui.painter();
     chrome_app_icon(p, pos2(bar.left() + 14.0, bar.center().y - 8.0));
     p.text(

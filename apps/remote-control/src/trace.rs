@@ -23,29 +23,48 @@ pub fn init(role: &str) {
 }
 
 pub fn qpc_us() -> i64 {
-    let (mut v, mut f) = (0i64, 0i64);
+    (ticks() as i128 * 1_000_000 / ticks_per_sec() as i128) as i64
+}
+
+/// The machine's shared clock: QueryPerformanceCounter on Windows, host
+/// time in nanoseconds on macOS (the clock ScreenCaptureKit stamps frames with).
+#[cfg(windows)]
+pub fn ticks() -> i64 {
+    let mut v = 0i64;
     unsafe {
         let _ = windows::Win32::System::Performance::QueryPerformanceCounter(&mut v);
+    }
+    v
+}
+
+#[cfg(windows)]
+pub fn ticks_per_sec() -> i64 {
+    let mut f = 0i64;
+    unsafe {
         let _ = windows::Win32::System::Performance::QueryPerformanceFrequency(&mut f);
     }
-    (v as i128 * 1_000_000 / f.max(1) as i128) as i64
+    f.max(1)
+}
+
+#[cfg(not(windows))]
+pub fn ticks() -> i64 {
+    crate::macsys::host_time_ns() as i64
+}
+
+#[cfg(not(windows))]
+pub fn ticks_per_sec() -> i64 {
+    1_000_000_000
 }
 
 pub fn on() -> bool {
     FILE.get().is_some_and(|f| f.is_some())
 }
 
-/// `qpc_ticks`: QueryPerformanceCounter ticks, or `None` for now.
+/// `qpc_ticks`: `ticks()` (QueryPerformanceCounter ticks on Windows), or `None` for now.
 pub fn mark(frame: u32, stage: &str, qpc_ticks: Option<i64>) {
     let Some(Some(f)) = FILE.get() else { return };
     let us = match qpc_ticks {
-        Some(t) => {
-            let mut freq = 0i64;
-            unsafe {
-                let _ = windows::Win32::System::Performance::QueryPerformanceFrequency(&mut freq);
-            }
-            (t as i128 * 1_000_000 / freq.max(1) as i128) as i64
-        }
+        Some(t) => (t as i128 * 1_000_000 / ticks_per_sec() as i128) as i64,
         None => qpc_us(),
     };
     // One write per line, unbuffered: the host is usually ended by being killed.

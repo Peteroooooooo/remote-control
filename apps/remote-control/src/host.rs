@@ -730,14 +730,20 @@ async fn watch_hint(conn: Connection, sh: Arc<PipeShared>, wtx: mpsc::UnboundedS
     }
 }
 
+/// The streamed display (or window) on the desktop, for mapping input.
+#[cfg(windows)]
+type DisplayRect = windows::Win32::Foundation::RECT;
+#[cfg(not(windows))]
+type DisplayRect = crate::macsys::Rect;
+
 enum InjectCmd {
-    Move { display: windows::Win32::Foundation::RECT, x: u16, y: u16 },
-    MouseDelta { display: windows::Win32::Foundation::RECT, dx: i16, dy: i16 },
-    Button { display: windows::Win32::Foundation::RECT, button: u8, down: bool },
-    Pen { display: windows::Win32::Foundation::RECT, phase: u8, x: u16, y: u16, pressure: u16, tilt_x: i8, tilt_y: i8, flags: u8 },
-    Wheel { display: windows::Win32::Foundation::RECT, delta: i16, horizontal: bool },
-    Key { display: windows::Win32::Foundation::RECT, scan: u16, down: bool },
-    Text { display: windows::Win32::Foundation::RECT, text: String },
+    Move { display: DisplayRect, x: u16, y: u16 },
+    MouseDelta { display: DisplayRect, dx: i16, dy: i16 },
+    Button { display: DisplayRect, button: u8, down: bool },
+    Pen { display: DisplayRect, phase: u8, x: u16, y: u16, pressure: u16, tilt_x: i8, tilt_y: i8, flags: u8 },
+    Wheel { display: DisplayRect, delta: i16, horizontal: bool },
+    Key { display: DisplayRect, scan: u16, down: bool },
+    Text { display: DisplayRect, text: String },
     FocusWindow {
         hwnd: u64,
         monitors: Vec<crate::proto::MonitorDesc>,
@@ -753,10 +759,10 @@ enum InjectCmd {
         monitors: Vec<crate::proto::MonitorDesc>,
         reply: tokio::sync::oneshot::Sender<Vec<crate::proto::WindowDesc>>,
     },
-    ReleaseAll { display: windows::Win32::Foundation::RECT },
+    ReleaseAll { display: DisplayRect },
     Gamepad(crate::proto::GamepadState),
     GamepadResetNotice,
-    Cursor { display: windows::Win32::Foundation::RECT, reply: tokio::sync::oneshot::Sender<(u16, u16)> },
+    Cursor { display: DisplayRect, reply: tokio::sync::oneshot::Sender<(u16, u16)> },
 }
 
 /// Applies the viewer's input until the control stream ends.

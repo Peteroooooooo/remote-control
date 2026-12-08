@@ -4559,6 +4559,7 @@ async fn housekeeping(sh: Arc<Shared>) {
 
 /// Whether the process with this id (as text, from the lobby) still runs.
 /// Two lobby windows that both still run are not one reopened.
+#[cfg(windows)]
 fn process_alive(pid: &str) -> bool {
     use windows::Win32::{
         Foundation::{CloseHandle, STILL_ACTIVE},
@@ -4572,6 +4573,12 @@ fn process_alive(pid: &str) -> bool {
         let _ = CloseHandle(h);
         alive
     }
+}
+
+#[cfg(not(windows))]
+fn process_alive(pid: &str) -> bool {
+    let Ok(pid) = pid.split('-').next().unwrap_or(pid).parse::<i32>() else { return false };
+    pid > 0 && (unsafe { libc::kill(pid, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
 }
 
 /// What follows from the lobby window closing in service mode.
@@ -5294,6 +5301,7 @@ fn test_pipe() -> Option<String> {
     std::env::var("RC_NODE_PIPE").ok().filter(|p| !p.is_empty())
 }
 
+#[cfg(windows)]
 fn my_session() -> u32 {
     let mut s = 0u32;
     unsafe {
@@ -5303,6 +5311,12 @@ fn my_session() -> u32 {
         );
     }
     s
+}
+
+/// macOS: one node per user; the user id names its socket.
+#[cfg(not(windows))]
+fn my_session() -> u32 {
+    unsafe { libc::getuid() }
 }
 
 /// Serves `node.request` on its pipe: the service's to the user signed in
@@ -5335,10 +5349,14 @@ pub fn call(req: &str) -> Result<String> {
     if let Ok(a) = crate::pipe::call(PIPE, req, wait) {
         return Ok(a);
     }
+    #[allow(unused_mut)]
     let mut sessions = vec![my_session()];
-    let console = unsafe { windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId() };
-    if !sessions.contains(&console) {
-        sessions.push(console);
+    #[cfg(windows)]
+    {
+        let console = unsafe { windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId() };
+        if !sessions.contains(&console) {
+            sessions.push(console);
+        }
     }
     let mut last = anyhow!("no remote-control is running");
     for s in sessions {
@@ -6815,6 +6833,7 @@ mod handoff_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
     #[test]
     fn agent_cli_v2_pooled_multistream_e2e() {
         use tokio::io::AsyncWriteExt;

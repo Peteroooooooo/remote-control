@@ -547,6 +547,10 @@ pub const HINT_LOCKED: u8 = 3;
 /// An active Windows Remote Desktop (RDP) session owns the desktop;
 /// disconnect RDP on the host to resume remote control.
 pub const HINT_RDP: u8 = 4;
+/// A Mac host may not record its screen yet: its user has to allow Remote
+/// Control in System Settings › Privacy & Security › Screen Recording (then
+/// reopen it). Older viewers show their generic "no picture" text.
+pub const HINT_MAC_PERMISSION: u8 = 5;
 /// No service: Ctrl+Alt+Del cannot be sent.
 pub const HINT_NO_SAS: u8 = 10;
 

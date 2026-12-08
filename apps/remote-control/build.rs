@@ -7,6 +7,10 @@ fn main() {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
     println!("cargo:rustc-env=RC_APP_VERSION={version}");
+    // The icon and version resource are for the Windows exe only.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
     let mut res = winresource::WindowsResource::new();
     // Id 1: the windows load it by this id (theme::icon).
     res.set_icon_with_id("assets/icon.ico", "1");
