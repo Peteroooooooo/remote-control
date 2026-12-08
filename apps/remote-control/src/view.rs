@@ -137,6 +137,7 @@ pub fn is_input_msg(m: &Msg) -> bool {
             | Msg::Wheel { .. }
             | Msg::Key { .. }
             | Msg::TextInput { .. }
+            | Msg::GamepadState(_)
     )
 }
 
@@ -203,6 +204,10 @@ struct Shared {
     hint: std::sync::atomic::AtomicU8,
     /// When the host said Ctrl+Alt+Del did not go through.
     no_sas: Mutex<Option<Instant>>,
+    /// Viewer-side physical gamepad poller (active when not view-only).
+    gamepad: Mutex<Option<Arc<crate::gamepad::GamepadViewer>>>,
+    /// Set once the host sends `Msg::GamepadDriverStatus` (proving it understands gamepad tags 90..93).
+    gamepad_ready: Arc<AtomicBool>,
 }
 
 /// How long "Ctrl+Alt+Del did not go through" stays up.
@@ -794,6 +799,46 @@ async fn dial_link(ep: &Endpoint, link: &mut Link, relay_only: bool, limit: Dura
     outcome.result
 }
 
+/// Queries the local node for fresh candidate addresses and relays and registers
+/// any newly discovered self-hosted relays on `ep`. Shared between initial
+/// recovery retry (`run_inner`) and mid-session reconnect (`Route::refresh_from_node`).
+async fn refresh_link_from_node(ep: &Endpoint, link: &mut Link) {
+    if !link.from_lobby {
+        return;
+    }
+    let req = format!("dial\t{}", link.id);
+    let reply = tokio::time::timeout(
+        Duration::from_millis(500),
+        tokio::task::spawn_blocking(move || {
+            crate::node::call_here_with_wait(&req, Duration::from_millis(250))
+        }),
+    )
+    .await;
+    let Ok(Ok(Ok(raw))) = reply else { return };
+    let Some(plan) = parse_dial_reply(&raw) else { return };
+    let old_addrs = link.addrs.clone();
+    let old_via = link.via.clone();
+    let new_relays = link.merge_dial(plan);
+    if !new_relays.is_empty() {
+        rc_relay::tls::learn_all(&new_relays);
+        for url in &new_relays {
+            let mut cfg = RelayConfig::from(url.clone());
+            if let Some(ref token) = link.relays.token {
+                cfg = cfg.with_auth_token(token.clone());
+            }
+            ep.insert_relay(url.clone(), Arc::new(cfg)).await;
+        }
+    }
+    if link.addrs != old_addrs || link.via != old_via || !new_relays.is_empty() {
+        log!(
+            "refreshed dial candidates from local node: {} direct, {} relay ({} new self-hosted)",
+            link.addrs.len(),
+            link.via.len(),
+            new_relays.len()
+        );
+    }
+}
+
 fn run_inner(a: &ViewArgs) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let t_start = Instant::now();
@@ -812,6 +857,13 @@ fn run_inner(a: &ViewArgs) -> Result<()> {
     let mut relay_only = a.relay_only || (!link.own().is_empty() && crate::quality::saved(&a.id.to_string()).relay_only);
     let (mut ep, _) = rt.block_on(link.open(relay_only))?;
     let first_limit = if relay_only && !a.relay_only && !testing_relay() { RELAY_TRY } else { Duration::from_secs(15) };
+    let init_parts = link.dial_parts(relay_only);
+    log!(
+        "initial dial ({}): {} direct addr(s), {} relay(s)",
+        if relay_only { "relay-only" } else { "auto" },
+        init_parts.0.len(),
+        init_parts.1.len()
+    );
     let mut first = rt.block_on(dial_link(&ep, &mut link, relay_only, first_limit));
     if relay_only && !a.relay_only && !testing_relay() && !matches!(first, net::DialResult::Connected(_)) {
         log!("no connection through the relay in {} s: 自动 instead", RELAY_TRY.as_secs());
@@ -821,6 +873,27 @@ fn run_inner(a: &ViewArgs) -> Result<()> {
         relay_only = false;
         (ep, _) = rt.block_on(link.open(false))?;
         first = rt.block_on(dial_link(&ep, &mut link, false, Duration::from_secs(15)));
+    } else if !relay_only && link.from_lobby && !matches!(first, net::DialResult::Connected(_)) {
+        // Cold-start recovery: if the first attempt raced relay/QAD startup or
+        // hit a stale direct address, refresh candidates from the local node,
+        // clear inactive IP paths in memory, and perform one fast retry.
+        let tried_addrs = link.addrs.clone();
+        log!("initial dial did not connect; refreshing candidates from local node and retrying once");
+        first = rt.block_on(async {
+            ep.clear_ip_addrs(link.id).await;
+            refresh_link_from_node(&ep, &mut link).await;
+            let (_, relays) = link.dial_parts(false);
+            if !relays.is_empty() {
+                let _ = tokio::time::timeout(Duration::from_millis(1200), ep.online()).await;
+            }
+            // If the node returned the exact same non-LAN addresses that just failed
+            // and relays exist, drop those stale WAN addresses on the recovery retry
+            // so the handshake succeeds via relay and upgrades via QNT.
+            if link.addrs == tried_addrs && !relays.is_empty() {
+                link.addrs.retain(|a| net::is_lan(a.ip()));
+            }
+            dial_link(&ep, &mut link, false, Duration::from_secs(10)).await
+        });
     }
     let target = link.dial_target(relay_only);
     let no_answer = tr(
@@ -879,41 +952,8 @@ impl Route {
     /// reconnecting. No-op for manual CLI invocations (`!from_lobby`) and
     /// bounded so a stalled/absent pipe never blocks reconnect.
     async fn refresh_from_node(&mut self) {
-        if !self.link.from_lobby {
-            return;
-        }
-        let req = format!("dial\t{}", self.link.id);
-        let reply = tokio::time::timeout(
-            Duration::from_millis(500),
-            tokio::task::spawn_blocking(move || {
-                crate::node::call_here_with_wait(&req, Duration::from_millis(250))
-            }),
-        )
-        .await;
-        let Ok(Ok(Ok(raw))) = reply else { return };
-        let Some(plan) = parse_dial_reply(&raw) else { return };
-        let old_addrs = self.link.addrs.clone();
-        let old_via = self.link.via.clone();
-        let new_relays = self.link.merge_dial(plan);
-        if !new_relays.is_empty() {
-            rc_relay::tls::learn_all(&new_relays);
-            for url in &new_relays {
-                let mut cfg = RelayConfig::from(url.clone());
-                if let Some(ref token) = self.link.relays.token {
-                    cfg = cfg.with_auth_token(token.clone());
-                }
-                self.ep.insert_relay(url.clone(), Arc::new(cfg)).await;
-            }
-        }
+        refresh_link_from_node(&self.ep, &mut self.link).await;
         self.target = self.link.dial_target(self.relay_only);
-        if self.link.addrs != old_addrs || self.link.via != old_via || !new_relays.is_empty() {
-            log!(
-                "refreshed dial candidates from local node: {} direct, {} relay ({} new self-hosted)",
-                self.target.ip_addrs().count(),
-                self.target.relay_urls().count(),
-                new_relays.len()
-            );
-        }
     }
 }
 
@@ -1051,6 +1091,31 @@ fn spawn_ctrl_read(
                 Msg::VirtualDisplayDriverStatus { status, error } => {
                     window::set_vdriver_status(status, error);
                 }
+                Msg::GamepadRumble { slot, large_motor, small_motor } => {
+                    if let Some(gp) = sh.gamepad.lock().unwrap().as_ref() {
+                        gp.rumble(slot, large_motor, small_motor);
+                    }
+                }
+                Msg::GamepadDriverStatus { status, error } => {
+                    sh.gamepad_ready.store(true, Ordering::Release);
+                    match status {
+                        crate::proto::GDRIVER_NOT_INSTALLED => {
+                            log!("gamepad: host ViGEmBus driver not installed ({error})");
+                        }
+                        crate::proto::GDRIVER_INSTALLING => {
+                            log!("gamepad: host is installing ViGEmBus driver");
+                        }
+                        crate::proto::GDRIVER_INSTALLED => {
+                            log!("gamepad: host ViGEmBus driver installed and ready");
+                        }
+                        crate::proto::GDRIVER_FAILED => {
+                            log!("gamepad: host ViGEmBus driver install failed: {error}");
+                        }
+                        other => {
+                            log!("gamepad: host driver status {other}: {error}");
+                        }
+                    }
+                }
                 Msg::VirtualDisplayError { message } => {
                     log!("virtual display error: {message}");
                     window::set_vdisplay_error(message);
@@ -1062,6 +1127,11 @@ fn spawn_ctrl_read(
                         log!("privacy screen: {} (allowed={allowed})", if on { "on" } else { "off" });
                     }
                     window::set_privacy_screen(on, error, allowed);
+                    if allowed {
+                        window::send_ctrl(Msg::SetLockOnDisconnect {
+                            on: crate::quality::lock_on_disconnect(),
+                        });
+                    }
                 }
                 Msg::ClipOffer { seq, .. } => {
                     if let Some(c) = &clip {
@@ -1256,6 +1326,8 @@ fn run_connected(
         paused: AtomicBool::new(false),
         hint: Default::default(),
         no_sas: Mutex::default(),
+        gamepad: Mutex::default(),
+        gamepad_ready: Arc::new(AtomicBool::new(false)),
     });
     let id = a.id.to_string();
     crate::quality::start(&id, a.fps, a.mbps);
@@ -1428,6 +1500,13 @@ fn run_connected(
     log!("stream {sw}x{sh_}, host encoder {encoder}");
     status("connected");
     let wstate = WindowState::new(ctrl_tx.clone(), (sw, sh_), !a.view_only, a.hook_test);
+    if !a.view_only {
+        *sh.gamepad.lock().unwrap() = Some(Arc::new(crate::gamepad::GamepadViewer::start(
+            ctrl_tx.clone(),
+            wstate.focused.clone(),
+            sh.gamepad_ready.clone(),
+        )));
+    }
     let title = a.name.clone().unwrap_or_else(|| a.id.fmt_short().to_string());
     let hwnd = window::create(wstate.clone(), &title, window::initial_client_size((sw, sh_)))?;
     let hwnd_raw = hwnd.0 as isize;
@@ -1790,6 +1869,9 @@ fn run_connected(
     }
     window::run_loop();
     sh.quit.store(true, Ordering::SeqCst);
+    if let Some(gp) = sh.gamepad.lock().unwrap().take() {
+        drop(gp);
+    }
     frames.close();
     audio_stop.store(true, Ordering::SeqCst);
     let _ = ctrl_tx.send(Msg::ReleaseAll);
@@ -1896,14 +1978,51 @@ fn decode_batch_start(batch: &[Delivered]) -> usize {
     batch.iter().rposition(|f| f.header.key).unwrap_or(0)
 }
 
+const MAX_DECODER_INIT_FAILS: u32 = 10;
+const MAX_HW_DECODE_FAILS: u32 = 5;
+
+#[derive(Default)]
+struct DecodeState {
+    prefer_software: bool,
+    use_warp: bool,
+    hw_device_losses: u32,
+    hw_decode_fails: u32,
+    init_fails: u32,
+    needs_rebuild: bool,
+}
+
+impl DecodeState {
+    fn note_decode_ok(&mut self) {
+        self.init_fails = 0;
+        self.hw_decode_fails = 0;
+    }
+
+    /// Records a runtime `decode()` error while running on the hardware decoder.
+    /// Returns `true` on the transition that enables `prefer_software`.
+    fn note_decode_err(&mut self) -> bool {
+        if self.prefer_software {
+            return false;
+        }
+        self.hw_decode_fails += 1;
+        if self.hw_decode_fails >= MAX_HW_DECODE_FAILS {
+            self.prefer_software = true;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn decode_batch(
     batch: Vec<Delivered>,
     sh: &Shared,
     gpu: &Gpu,
-    pres: &mut Presenter,
+    pres: &mut Option<Presenter>,
     dec: &mut Option<(Decoder, (u32, u32), Codec, bool)>,
     last_size: Option<(u32, u32)>,
     last_key_req: &mut Option<Instant>,
+    state: &mut DecodeState,
 ) -> Option<DecodedFrame> {
     let start = decode_batch_start(&batch);
     let mut newest = None;
@@ -1915,10 +2034,45 @@ fn decode_batch(
                 maybe_request_key(sh, last_key_req, Instant::now());
                 continue;
             }
+            if let Some(reason) = gpu.device_removed_reason() {
+                log!("GPU device lost before decoder init ({reason}); rebuilding renderer");
+                state.needs_rebuild = true;
+                break;
+            }
             *dec = None;
-            pres.clear_cache();
-            match Decoder::new(&gpu.device, size.0, size.1, codec) {
+            if let Some(p) = pres.as_mut() {
+                p.clear_cache();
+            }
+            let created = if state.prefer_software {
+                Decoder::new_software(gpu, size.0, size.1, codec)
+            } else {
+                match Decoder::new(&gpu.device, size.0, size.1, codec) {
+                    Ok(d) => Ok(d),
+                    Err(hw_err) => {
+                        if let Some(reason) = gpu.device_removed_reason() {
+                            log!("decoder init ({}x{} {codec:?}) failed on lost device ({reason}): {hw_err:#}; rebuilding renderer", size.0, size.1);
+                            state.needs_rebuild = true;
+                            break;
+                        }
+                        log!(
+                            "hardware decoder init ({}x{} {codec:?}) failed ({hw_err:#}); trying software decoder",
+                            size.0,
+                            size.1
+                        );
+                        match Decoder::new_software(gpu, size.0, size.1, codec) {
+                            Ok(sw) => {
+                                state.prefer_software = true;
+                                log!("decoding {}x{} {} in software", size.0, size.1, codec.name());
+                                Ok(sw)
+                            }
+                            Err(sw_err) => Err(sw_err.context(format!("hardware: {hw_err:#}; software"))),
+                        }
+                    }
+                }
+            };
+            match created {
                 Ok(d) => {
+                    state.init_fails = 0;
                     *dec = Some((d, size, codec, f.header.yuv444));
                     if last_size.is_some_and(|l| l != size) {
                         log!("stream now {}x{}", size.0, size.1);
@@ -1926,8 +2080,16 @@ fn decode_batch(
                     window::set_stream(size);
                 }
                 Err(e) => {
-                    log!("decoder init ({}x{} {codec:?}): {e:#}", size.0, size.1);
+                    state.init_fails += 1;
+                    log!("decoder init ({}x{} {codec:?}, attempt {}/{}): {e:#}", size.0, size.1, state.init_fails, MAX_DECODER_INIT_FAILS);
                     sh.render.lock().unwrap().errors += 1;
+                    if gpu.device_removed_reason().is_some() {
+                        state.needs_rebuild = true;
+                        break;
+                    }
+                    if state.init_fails >= MAX_DECODER_INIT_FAILS {
+                        break;
+                    }
                     maybe_request_key(sh, last_key_req, Instant::now());
                     std::thread::sleep(Duration::from_millis(50));
                     continue;
@@ -1938,6 +2100,7 @@ fn decode_batch(
         let r = dec.as_mut().expect("created above").0.decode(&f.data);
         match r {
             Ok(Some(pic)) => {
+                state.note_decode_ok();
                 crate::trace::mark(f.frame, "decoded", None);
                 let mut rs = sh.render.lock().unwrap();
                 rs.decoded += 1;
@@ -1949,7 +2112,19 @@ fn decode_batch(
                 log!("decode: {e:#}");
                 sh.render.lock().unwrap().errors += 1;
                 *dec = None;
-                pres.clear_cache();
+                if let Some(p) = pres.as_mut() {
+                    p.clear_cache();
+                }
+                if gpu.device_removed_reason().is_some() {
+                    state.needs_rebuild = true;
+                    break;
+                }
+                if state.note_decode_err() {
+                    log!(
+                        "hardware decoder failed {} consecutive times; switching to software decoder",
+                        state.hw_decode_fails
+                    );
+                }
                 maybe_request_key(sh, last_key_req, Instant::now());
             }
         }
@@ -1957,16 +2132,26 @@ fn decode_batch(
     newest
 }
 
-/// After a failed present: a new device and swap chain (the old ones may be
-/// lost); the caller drops its decoder and asks for a key frame.
-fn rebuild(gpu: &mut Gpu, pres: &mut Presenter, hwnd: HWND) {
-    if let Ok(g) = Gpu::default_adapter()
-        && let Ok(np) = Presenter::new(&g, hwnd)
-    {
-        *gpu = g;
-        *pres = np;
-    } else {
-        std::thread::sleep(Duration::from_millis(100));
+/// After a failed present or device loss: drop the old flip-model swap chain
+/// first (DXGI rejects a second flip swap chain on the same HWND), then build
+/// a fresh D3D11 device and presenter.
+fn rebuild(gpu: &mut Gpu, pres: &mut Option<Presenter>, hwnd: HWND, use_warp: bool) -> bool {
+    *pres = None;
+    let build_hw = || Gpu::default_adapter().and_then(|g| Presenter::new(&g, hwnd).map(|p| (g, p)));
+    let build_warp = || Gpu::warp().and_then(|g| Presenter::new(&g, hwnd).map(|p| (g, p)));
+    let res = if use_warp { build_warp() } else { build_hw().or_else(|_| build_warp()) };
+    match res {
+        Ok((g, p)) => {
+            log!("renderer rebuilt on {}", g.name);
+            *gpu = g;
+            *pres = Some(p);
+            true
+        }
+        Err(e) => {
+            log!("renderer rebuild failed: {e:#}");
+            std::thread::sleep(Duration::from_millis(100));
+            false
+        }
     }
 }
 
@@ -1974,9 +2159,14 @@ fn rebuild(gpu: &mut Gpu, pres: &mut Presenter, hwnd: HWND) {
 fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
     mf::init_thread()?;
     let _wlan = crate::wlan::LowLatency::enter();
-    let mut gpu = Gpu::default_adapter()?;
-    let mut pres = Presenter::new(&gpu, hwnd)?;
+    let mut gpu = Gpu::default_adapter().or_else(|_| Gpu::warp())?;
+    let mut pres = Some(Presenter::new(&gpu, hwnd)?);
     log!("decoding on {}", gpu.name);
+    let mut dstate = DecodeState::default();
+    if gpu.name.contains("(WARP)") {
+        dstate.prefer_software = true;
+        dstate.use_warp = true;
+    }
     let mut dec: Option<(Decoder, (u32, u32), Codec, bool)> = None;
     let mut last: Option<(Picture, (u32, u32))> = None;
     let mut last_shown: Option<Instant> = None;
@@ -1989,6 +2179,55 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
     let mut throttled = false;
     let mut was_reconnecting = false;
     while !sh.quit.load(Ordering::Relaxed) {
+        if dstate.needs_rebuild || pres.is_none() {
+            let was_hw_dec = dec.as_ref().is_some_and(|d| !d.0.is_software()) || !dstate.prefer_software;
+            let device_lost = gpu.device_removed_reason().is_some();
+            dec = None;
+            last = None;
+            pending_present = false;
+            dstate.needs_rebuild = false;
+            if device_lost {
+                if was_hw_dec {
+                    dstate.hw_device_losses += 1;
+                    if dstate.hw_device_losses >= 2 {
+                        dstate.prefer_software = true;
+                        log!("repeated GPU device loss; switching to software decoding");
+                    }
+                } else if !dstate.use_warp {
+                    dstate.use_warp = true;
+                    log!("GPU device lost in software decode mode; switching renderer to WARP");
+                }
+            }
+            if rebuild(&mut gpu, &mut pres, hwnd, dstate.use_warp) {
+                if gpu.name.contains("(WARP)") {
+                    dstate.prefer_software = true;
+                    dstate.use_warp = true;
+                }
+                maybe_request_key(sh, &mut last_key_req, Instant::now());
+            }
+            continue;
+        }
+        if dstate.init_fails >= MAX_DECODER_INIT_FAILS {
+            if !dstate.use_warp {
+                log!("decoder failed {MAX_DECODER_INIT_FAILS} times; retrying with WARP + software decoding");
+                dstate.prefer_software = true;
+                dstate.use_warp = true;
+                dstate.init_fails = 0;
+                dstate.needs_rebuild = true;
+                continue;
+            }
+            let why = tr(
+                "本机视频解码失败，请更新显卡驱动后重试",
+                "Video decoding failed on this PC; please update your graphics driver",
+            );
+            log!("fatal: decoder failed {MAX_DECODER_INIT_FAILS} times even on WARP; closing session");
+            status(&format!("closed\t{why}"));
+            crate::toolbar::closed(why);
+            sh.quit.store(true, Ordering::Relaxed);
+            std::thread::sleep(CLOSED_NOTICE);
+            window::close();
+            break;
+        }
         if let Some((p, s)) = &last
             && let Some(path) = sh.shot.lock().unwrap().take()
         {
@@ -2025,7 +2264,19 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
 
         let mut newest = None;
         if !batch.is_empty() {
-            newest = decode_batch(batch, sh, &gpu, &mut pres, &mut dec, last.as_ref().map(|l| l.1), &mut last_key_req);
+            newest = decode_batch(
+                batch,
+                sh,
+                &gpu,
+                &mut pres,
+                &mut dec,
+                last.as_ref().map(|l| l.1),
+                &mut last_key_req,
+                &mut dstate,
+            );
+            if dstate.needs_rebuild || dstate.init_fails >= MAX_DECODER_INIT_FAILS {
+                continue;
+            }
         }
 
         if let Some(mut f) = newest {
@@ -2034,7 +2285,7 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
                 pending_present = true;
                 continue;
             }
-            if !pres.wait_ready(100) {
+            if !pres.as_mut().expect("present above").wait_ready(100) {
                 last = Some((f.pic, f.size));
                 pending_present = true;
                 continue;
@@ -2042,11 +2293,23 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
             // Swapchain is ready now; drain any newer frames that arrived during the wait.
             if let Some(more) = frames.take_wait(Duration::ZERO)
                 && !more.is_empty()
-                && let Some(n) = decode_batch(more, sh, &gpu, &mut pres, &mut dec, last.as_ref().map(|l| l.1), &mut last_key_req)
+                && let Some(n) = decode_batch(
+                    more,
+                    sh,
+                    &gpu,
+                    &mut pres,
+                    &mut dec,
+                    last.as_ref().map(|l| l.1),
+                    &mut last_key_req,
+                    &mut dstate,
+                )
             {
                 f = n;
             }
-            match show(&mut pres, &gpu, &f.pic, f.size, hwnd) {
+            if dstate.needs_rebuild || dstate.init_fails >= MAX_DECODER_INIT_FAILS {
+                continue;
+            }
+            match show(pres.as_mut().expect("present above"), &gpu, &f.pic, f.size, hwnd) {
                 Ok(Show::Shown) => {
                     pending_present = false;
                     crate::trace::mark(f.frame, "shown", None);
@@ -2073,22 +2336,22 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
                 }
                 Ok(Show::Closed) => break,
                 Err(e) => {
-                    log!("present failed ({e:#}); rebuilding renderer");
+                    if let Some(reason) = gpu.device_removed_reason() {
+                        log!("present failed ({e:#}; device removed reason: {reason}); rebuilding renderer");
+                    } else {
+                        log!("present failed ({e:#}); rebuilding renderer");
+                    }
                     sh.render.lock().unwrap().errors += 1;
-                    dec = None;
-                    last = None;
-                    pending_present = false;
-                    rebuild(&mut gpu, &mut pres, hwnd);
-                    maybe_request_key(sh, &mut last_key_req, Instant::now());
+                    dstate.needs_rebuild = true;
                     continue;
                 }
             }
             last = Some((f.pic, f.size));
         } else if !minimized
             && let Some((p, s)) = &last
-            && (pending_present || pres.resized() || window::take_host_cursor_dirty())
+            && (pending_present || pres.as_ref().is_some_and(Presenter::resized) || window::take_host_cursor_dirty())
         {
-            match show(&mut pres, &gpu, p, *s, hwnd) {
+            match show(pres.as_mut().expect("present above"), &gpu, p, *s, hwnd) {
                 Ok(Show::Shown) => {
                     if pending_present {
                         sh.render.lock().unwrap().presented += 1;
@@ -2100,12 +2363,12 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
                 }
                 Ok(Show::Closed) => break,
                 Err(e) => {
-                    log!("present on resize failed ({e:#}); rebuilding renderer");
-                    dec = None;
-                    last = None;
-                    pending_present = false;
-                    rebuild(&mut gpu, &mut pres, hwnd);
-                    maybe_request_key(sh, &mut last_key_req, Instant::now());
+                    if let Some(reason) = gpu.device_removed_reason() {
+                        log!("present on resize failed ({e:#}; device removed reason: {reason}); rebuilding renderer");
+                    } else {
+                        log!("present on resize failed ({e:#}); rebuilding renderer");
+                    }
+                    dstate.needs_rebuild = true;
                 }
             }
         }
@@ -2785,6 +3048,26 @@ mod tests {
         assert_eq!(ms, [500, 1000, 2000, 2000, 2000, 2000]);
         assert_eq!(rejoin_backoff(u32::MAX), Duration::from_secs(2));
         assert!(REJOIN_FOR >= Duration::from_secs(30) && REJOIN_FOR <= Duration::from_secs(60));
+    }
+
+    #[test]
+    fn consecutive_hw_decode_errors_fall_back_to_software() {
+        let mut st = DecodeState::default();
+        for _ in 0..(MAX_HW_DECODE_FAILS - 1) {
+            assert!(!st.note_decode_err());
+            assert!(!st.prefer_software);
+        }
+        // A successful frame resets the consecutive failure counter.
+        st.note_decode_ok();
+        assert_eq!(st.hw_decode_fails, 0);
+
+        for _ in 0..(MAX_HW_DECODE_FAILS - 1) {
+            assert!(!st.note_decode_err());
+        }
+        assert!(st.note_decode_err());
+        assert!(st.prefer_software);
+        // Already on software: subsequent errors do not re-trigger the transition.
+        assert!(!st.note_decode_err());
     }
 }
 

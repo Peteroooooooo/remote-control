@@ -4,8 +4,8 @@ target/
 /docs/*
 !/docs/index.html
 !/docs/desktop.html
+!/docs/desktop-v2.html
 !/docs/android.html
-!/docs/archive/
 !/docs/guides/
 !/docs/images/
 /scripts/

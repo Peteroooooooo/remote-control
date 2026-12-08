@@ -23,10 +23,10 @@ use rc_proto::{
     discovery,
     proto::{
         AudioCfg, EVENT_ASK, EVENT_FORGET, EVENT_NO, EVENT_NONE, EVENT_REMEMBER, FORM_PHONE,
-        FORM_TABLET, FORM_UNKNOWN, HOST_VOL_UNCHANGED, MEET_ALPN, Msg, PLATFORM_ANDROID,
-        REFUSE_CODE_EXPIRED, REFUSE_CODE_UNKNOWN, REFUSE_CODE_USED, REFUSE_FORGOTTEN,
-        REFUSE_UNKNOWN, THROTTLE_AWAY, VdisplayHello, VdisplaySpec, form_word, normalize_form,
-        MonitorDesc, VDISP_KIND_AUTO, WIN_WATCH_FULL, read_msg,
+        FORM_TABLET, FORM_UNKNOWN, GamepadState, HOST_VOL_UNCHANGED, MEET_ALPN, Msg,
+        PLATFORM_ANDROID, REFUSE_CODE_EXPIRED, REFUSE_CODE_UNKNOWN, REFUSE_CODE_USED,
+        REFUSE_FORGOTTEN, REFUSE_UNKNOWN, THROTTLE_AWAY, VdisplayHello, VdisplaySpec, form_word,
+        normalize_form, MonitorDesc, VDISP_KIND_AUTO, WIN_WATCH_FULL, read_msg,
     },
 };
 use rc_relay::api::{Guest, Kind as GuestKind};
@@ -167,6 +167,11 @@ struct PeerState {
     conn_since: Option<Instant>,
     /// Last time we closed a public-only lobby connection to upgrade to a self-hosted relay.
     last_relay_upgrade: Option<Instant>,
+    /// Last time LAN discovery woke `peer_loop` to upgrade a relay-only lobby connection.
+    last_lan_upgrade: Option<Instant>,
+    /// Bumped by `redial_all()` (network change, foreground resume, primary relay change)
+    /// so `peer_loop` immediately re-probes existing connections instead of sleeping.
+    redial_gen: u64,
     wake: Arc<Notify>,
     running: bool,
     /// Failed dials in a row; sets the redial wait (`net_util::redial_backoff`).
@@ -220,6 +225,8 @@ impl PeerState {
             conn: None,
             conn_since: None,
             last_relay_upgrade: None,
+            last_lan_upgrade: None,
+            redial_gen: 0,
             wake: Arc::new(Notify::new()),
             running: false,
             fails: 0,
@@ -1342,21 +1349,16 @@ impl Engine {
             };
             let (addrs, extra) = match i.peers.lock().unwrap().get(&target) {
                 Some(p) => {
-                    let addrs = if let Some(live) = p
+                    let live = p
                         .conn
                         .as_ref()
                         .filter(|c| c.close_reason().is_none())
-                        .and_then(net_util::direct_addr)
-                    {
-                        let mut v = vec![live];
-                        if let Some(lan) = p.lan_addr()
-                            && lan != live
-                        {
-                            v.push(lan);
-                        }
-                        v
+                        .and_then(net_util::direct_addr);
+                    let existing = p.candidate_addrs();
+                    let addrs = if live.is_some() {
+                        rc_proto::net::merge_live_addrs(live, p.lan_addr(), &existing)
                     } else {
-                        p.candidate_addrs()
+                        existing
                     };
                     (addrs, p.candidate_relays())
                 }
@@ -1727,6 +1729,12 @@ impl Engine {
         }
     }
 
+    pub fn move_window_to_monitor(&self, hwnd: u64, monitor: u8) {
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
+            s.send(Msg::MoveWindowToMonitor { hwnd, monitor });
+        }
+    }
+
     pub fn set_watch_windows(&self, mode: u8) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
             s.send(Msg::WatchWindows { mode });
@@ -1800,6 +1808,12 @@ impl Engine {
         }
     }
 
+    pub fn send_gamepad_state(&self, state: GamepadState) {
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
+            s.send_input(Msg::GamepadState(state));
+        }
+    }
+
     pub fn send_mouse_delta(&self, dx: i16, dy: i16) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
             s.send_input(Msg::MouseDelta { dx, dy });
@@ -1860,6 +1874,12 @@ impl Engine {
         }
     }
 
+    pub fn install_gamepad_driver(&self) {
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
+            s.send(Msg::GamepadDriverInstall);
+        }
+    }
+
     pub fn set_privacy_screen(&self, on: bool) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
             s.send(Msg::SetPrivacyScreen { on });
@@ -1882,6 +1902,39 @@ impl Engine {
         let token = self.inner.session.lock().unwrap().as_ref().map(|s| s.token).unwrap_or(0);
         if let Ok(json) = serde_json::to_string(&pref) {
             self.inner.cb.on_vdisplay_pref(token, &json);
+        }
+    }
+
+    pub fn set_lock_on_disconnect(&self, id_hex: &str, on: bool) {
+        let Ok(target) = id_hex.trim().parse::<EndpointId>() else {
+            return;
+        };
+        let target_str = target.to_string();
+        let pref = self
+            .inner
+            .store
+            .lock()
+            .unwrap()
+            .save_vdisplay_pref(&target_str, |p| {
+                p.lock_on_disconnect = on;
+            });
+        let token = {
+            let guard = self.inner.session.lock().unwrap();
+            if let Some(s) = guard.as_ref() {
+                s.send(Msg::SetLockOnDisconnect { on });
+                s.token
+            } else {
+                0
+            }
+        };
+        if let Ok(json) = serde_json::to_string(&pref) {
+            self.inner.cb.on_vdisplay_pref(token, &json);
+        }
+    }
+
+    pub fn send_lock_on_disconnect(&self, on: bool) {
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
+            s.send(Msg::SetLockOnDisconnect { on });
         }
     }
 
@@ -2221,6 +2274,7 @@ fn redial_all(inner: &Arc<Inner>) {
         .values_mut()
         .map(|p| {
             p.fails = 0;
+            p.redial_gen = p.redial_gen.wrapping_add(1);
             p.keep_after = None;
             p.keep_wait = KEEP_WAIT;
             p.wake.clone()
@@ -2699,12 +2753,25 @@ async fn scan_once(inner: &Arc<Inner>) {
             let was_seen = p.lan.is_some();
             let addr_changed = p.lan.is_none_or(|(a, _)| a != f.addr);
             p.lan = Some((f.addr, now));
+            let no_direct = p
+                .conn
+                .as_ref()
+                .filter(|c| c.close_reason().is_none())
+                .is_some_and(|c| !net_util::has_direct_path(c));
             if let Some(conn) = p.conn.as_ref().filter(|c| c.close_reason().is_none())
                 && (!was_seen || addr_changed || !net_util::has_direct_path(conn))
             {
                 try_direct.push((f.id, f.addr));
             }
-            if addr_changed || matches!(p.status, PeerStatus::Offline) || forgotten {
+            let lan_upgrade = no_direct
+                && (!was_seen
+                    || addr_changed
+                    || p.last_lan_upgrade
+                        .is_none_or(|t| t.elapsed() >= RELAY_UPGRADE_COOLDOWN));
+            if lan_upgrade {
+                p.last_lan_upgrade = Some(now);
+            }
+            if addr_changed || lan_upgrade || matches!(p.status, PeerStatus::Offline) || forgotten {
                 if addr_changed && !forgotten {
                     changed = true;
                 }
@@ -2817,6 +2884,7 @@ async fn next_hi(
             event,
             platform,
             form,
+            ..
         } => Ok(Some(((name, home, token, event, platform, form), send))),
         _ => Err(anyhow!("unexpected meet message")),
     }
@@ -3133,6 +3201,7 @@ fn on_hi(
             event: EVENT_NONE,
             platform: PLATFORM_ANDROID,
             form: my_form,
+            version: env!("CARGO_PKG_VERSION").into(),
         };
     }
 
@@ -3236,6 +3305,7 @@ fn on_hi(
         event: mine,
         platform: PLATFORM_ANDROID,
         form: my_form,
+        version: env!("CARGO_PKG_VERSION").into(),
     }
 }
 
@@ -3258,10 +3328,10 @@ fn ensure_peer_loop(rt: &Runtime, inner: Arc<Inner>, id: EndpointId) {
 }
 
 async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
-    let wake = {
+    let (wake, mut seen_redial_gen) = {
         let peers = inner.peers.lock().unwrap();
         match peers.get(&id) {
-            Some(p) => p.wake.clone(),
+            Some(p) => (p.wake.clone(), p.redial_gen),
             None => return,
         }
     };
@@ -3392,6 +3462,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
             event,
             platform: PLATFORM_ANDROID,
             form: inner.self_form.load(Ordering::Relaxed),
+            version: env!("CARGO_PKG_VERSION").into(),
         };
 
         match meet_ask(&conn, &hi).await {
@@ -3401,6 +3472,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                 event: reply_ev,
                 platform,
                 form,
+                ..
             }) => {
                 if event == EVENT_FORGET {
                     {
@@ -3543,8 +3615,16 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                             break;
                         }
                         _ = wake.notified() => {
-                            let need_rehello = wish_for(&inner, &id) != EVENT_NONE
-                                || inner.peers.lock().unwrap().get(&id).is_none_or(|p| p.token.is_some() || p.conn.is_none());
+                            let wish = wish_for(&inner, &id);
+                            let (need_rehello, next_gen) = {
+                                let peers = inner.peers.lock().unwrap();
+                                let cur_gen = peers.get(&id).map_or(seen_redial_gen, |p| p.redial_gen);
+                                let need = wish != EVENT_NONE
+                                    || cur_gen != seen_redial_gen
+                                    || peers.get(&id).is_none_or(|p| p.token.is_some() || p.conn.is_none());
+                                (need, cur_gen)
+                            };
+                            seen_redial_gen = next_gen;
                             if need_rehello {
                                 break;
                             }

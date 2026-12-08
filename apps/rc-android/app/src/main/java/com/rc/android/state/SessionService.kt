@@ -80,6 +80,21 @@ class SessionService : Service() {
         return START_NOT_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // User swiped the app away from Recents: actively close the remote session so the host
+        // receives a clean disconnect (`viewer disconnected`) immediately instead of waiting for
+        // the 3-minute background timer or QUIC idle timeout.
+        Log.i(TAG, "task removed: disconnecting active session")
+        val cb = onDisconnect
+        if (cb != null) {
+            cb()
+        } else {
+            thread(name = "rc-disconnect") { RcNative.nativeDisconnect() }
+            stopOrphaned(this)
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     private fun notification(name: String): Notification {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (nm.getNotificationChannel(CHANNEL_ID) == null) {

@@ -10,12 +10,13 @@ use windows::{
     Win32::{
         Foundation::{COLORREF, HWND, POINT, RECT, SIZE},
         Graphics::Gdi::{
-            AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-            BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen,
-            CreateSolidBrush, DEFAULT_QUALITY, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
-            DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GdiFlush, GetStockObject,
-            GetTextExtentPoint32W, HDC, HFONT, HGDIOBJ, NULL_BRUSH, NULL_PEN, PAINTSTRUCT, PS_INSIDEFRAME, RoundRect,
-            SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+            AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint, BitBlt,
+            CLEARTYPE_NATURAL_QUALITY, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW,
+            CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+            DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, FONT_QUALITY, FillRect,
+            GdiFlush,
+            GetStockObject, GetTextExtentPoint32W, HDC, HFONT, HGDIOBJ, NULL_BRUSH, NULL_PEN, PAINTSTRUCT,
+            PS_INSIDEFRAME, RoundRect, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
         },
         UI::{
             HiDpi::GetDpiForWindow,
@@ -33,7 +34,7 @@ pub const fn rgb(c: u32) -> COLORREF {
 /// Window units (96 DPI) to pixels.
 pub fn scale(hwnd: HWND) -> impl Fn(i32) -> i32 {
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as i32;
-    move |v| v * dpi / 96
+    move |v| (v * dpi + if v >= 0 { 48 } else { -48 }) / 96
 }
 
 pub fn rect(l: i32, t: i32, r: i32, b: i32) -> RECT {
@@ -265,8 +266,12 @@ impl Canvas {
     }
 
     /// The same at a given weight (600: semibold).
+    /// Always uses `CLEARTYPE_NATURAL_QUALITY` so `Microsoft YaHei UI` at 11–14px
+    /// keeps symmetric vertical + horizontal anti-aliasing instead of falling back
+    /// to 1-bit monochrome bitmaps under `ANTIALIASED_QUALITY`; `text_alpha`
+    /// averages the RGB channels into grayscale coverage so glass windows stay
+    /// crisp with zero color fringing.
     pub fn font_weight(&mut self, px: i32, weight: i32) -> HFONT {
-        let quality = if self.glass { ANTIALIASED_QUALITY } else { DEFAULT_QUALITY };
         let f = unsafe {
             CreateFontW(
                 -px,
@@ -277,10 +282,10 @@ impl Canvas {
                 0,
                 0,
                 0,
+                DEFAULT_CHARSET,
                 Default::default(),
                 Default::default(),
-                Default::default(),
-                quality,
+                FONT_QUALITY(CLEARTYPE_NATURAL_QUALITY as u8),
                 0,
                 w!("Microsoft YaHei UI"),
             )
@@ -536,14 +541,28 @@ impl Canvas {
             DrawTextW(sc.dc, &mut buf, &mut local, align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
             SelectObject(sc.dc, old);
             let _ = GdiFlush();
+            let c = color.0;
+            let luma = (0.299 * (c & 0xff) as f32
+                + 0.587 * ((c >> 8) & 0xff) as f32
+                + 0.114 * ((c >> 16) & 0xff) as f32)
+                / 255.0;
+            // White-on-black GDI output is sRGB-boosted; pull dark-ink coverage
+            // back toward linear so dark text on light glass stays sharp instead
+            // of blooming thick.
+            let gamma = 1.0 + 0.55 * (1.0 - luma);
+            let mut lut = [0.0f32; 766];
+            for (i, slot) in lut.iter_mut().enumerate().skip(1) {
+                let raw = i as f32 / 765.0;
+                *slot = if (gamma - 1.0).abs() > 0.01 { raw.powf(gamma) } else { raw };
+            }
             for y in 0..rh {
                 let srow = sc.bits.add((y * sc.w) as usize);
                 let drow = self.bits.add(((y0 + y) * w + x0) as usize);
                 for x in 0..rw {
                     let v = *srow.add(x as usize);
                     if v != 0 {
-                        let cov = ((((v >> 16) & 0xff) + ((v >> 8) & 0xff) + (v & 0xff)) as f32) / (3.0 * 255.0);
-                        let a = cov * alpha;
+                        let sum = (((v >> 16) & 0xff) + ((v >> 8) & 0xff) + (v & 0xff)) as usize;
+                        let a = lut[sum] * alpha;
                         if a > 0.0 {
                             let d = &mut *drow.add(x as usize);
                             *d = if self.glass { blend_over(*d, color, a) } else { blend(*d, color, a) };

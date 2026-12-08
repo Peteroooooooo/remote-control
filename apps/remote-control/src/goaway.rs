@@ -18,15 +18,20 @@ use std::{
 use tokio::sync::watch;
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM},
+        Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM},
         System::{
             Console::{CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT, SetConsoleCtrlHandler},
             LibraryLoader::GetModuleHandleW,
+            Power::{
+                DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, PowerRegisterSuspendResumeNotification,
+                RegisterSuspendResumeNotification, UnregisterSuspendResumeNotification,
+            },
             Threading::{INFINITE, OpenEventW, SYNCHRONIZATION_SYNCHRONIZE, WaitForMultipleObjects},
         },
         UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MSG, RegisterClassW, TranslateMessage,
-            WM_CLOSE, WM_ENDSESSION, WM_QUERYENDSESSION, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+            CreateWindowExW, DEVICE_NOTIFY_CALLBACK, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DispatchMessageW,
+            GetMessageW, MSG, RegisterClassW, TranslateMessage, WM_CLOSE, WM_ENDSESSION, WM_QUERYENDSESSION,
+            WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
         },
     },
     core::{BOOL, HSTRING, w},
@@ -34,18 +39,91 @@ use windows::{
 
 use crate::{log, net};
 
-/// Set by the service to stop its helper (service stopped, console moved).
+/// Set by the service to stop its helper (service stopped).
 pub const HELPER_STOP: &str = r"Global\remote-control-helper-stop";
 /// Set by the service when Windows is shutting down.
 pub const HELPER_SHUTDOWN: &str = r"Global\remote-control-helper-shutdown";
+/// Set by the service when the active console session moved (e.g. unlocking
+/// from Winlogon or switching user) so the helper hands off seamlessly and
+/// viewers automatically reconnect instead of exiting.
+pub const HELPER_HANDOFF: &str = r"Global\remote-control-helper-handoff";
 
 /// Windows ends the process soon after the handler returns: this long for
 /// the sessions' close frames to go out.
 const GRACE: Duration = Duration::from_secs(2);
 
+/// Windows power management broadcast message and resume events.
+const WM_POWERBROADCAST: u32 = 0x0218;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+
 fn code() -> &'static watch::Sender<u32> {
     static CODE: OnceLock<watch::Sender<u32>> = OnceLock::new();
     CODE.get_or_init(|| watch::channel(0).0)
+}
+
+fn resume_tx() -> &'static watch::Sender<u64> {
+    static RESUME: OnceLock<watch::Sender<u64>> = OnceLock::new();
+    RESUME.get_or_init(|| watch::channel(0).0)
+}
+
+unsafe extern "system" fn on_power_callback(
+    _context: *const std::ffi::c_void,
+    event_type: u32,
+    _setting: *const std::ffi::c_void,
+) -> u32 {
+    if event_type == PBT_APMRESUMEAUTOMATIC as u32 || event_type == PBT_APMRESUMESUSPEND as u32 {
+        log!("Windows resumed from sleep/standby (0x{:x}): refreshing network", event_type);
+        notify_resume();
+    }
+    0
+}
+
+/// Registers a windowless Win32 suspend/resume callback once per process so
+/// `Cmd::Lobby` (`Mode::Local`), `Cmd::Host`, and `Cmd::Helper` all receive
+/// S3 sleep/hibernate and Modern Standby (S0ix) resume notifications even when
+/// `goaway::install` is not called or no interactive HWND exists.
+fn ensure_power_callback() -> u32 {
+    static POWER_REG_ERR: OnceLock<u32> = OnceLock::new();
+    *POWER_REG_ERR.get_or_init(|| {
+        let params: &'static mut DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS =
+            Box::leak(Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
+                Callback: Some(on_power_callback),
+                Context: std::ptr::null_mut(),
+            }));
+        let mut reg: *mut std::ffi::c_void = std::ptr::null_mut();
+        let err = unsafe {
+            PowerRegisterSuspendResumeNotification(
+                DEVICE_NOTIFY_CALLBACK,
+                HANDLE((params as *mut DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS).cast()),
+                &mut reg,
+            )
+        };
+        if err.0 != 0 {
+            log!("PowerRegisterSuspendResumeNotification failed: {}", err.0);
+        }
+        err.0
+    })
+}
+
+/// Subscribes to debounced Windows sleep/hibernate/modern-standby resume
+/// notifications (`PowerRegisterSuspendResumeNotification` + `WM_POWERBROADCAST`).
+/// Each wake increments the counter.
+pub fn subscribe_resume() -> watch::Receiver<u64> {
+    let _ = ensure_power_callback();
+    resume_tx().subscribe()
+}
+
+fn notify_resume() {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap();
+        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    resume_tx().send_modify(|n| *n = n.wrapping_add(1));
 }
 
 static DONE: Mutex<bool> = Mutex::new(false);
@@ -116,7 +194,7 @@ fn window_thread() -> windows::core::Result<()> {
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: inst.into(), lpszClassName: class, ..Default::default() };
         RegisterClassW(&wc);
         // Top-level and never shown: message-only windows get no WM_ENDSESSION.
-        CreateWindowExW(
+        let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW,
             class,
             &HSTRING::from("remote-control"),
@@ -130,10 +208,16 @@ fn window_thread() -> windows::core::Result<()> {
             Some(inst.into()),
             None,
         )?;
+        // Also subscribe explicitly so Modern Standby (S0ix) laptops deliver
+        // WM_POWERBROADCAST (PBT_APMRESUMEAUTOMATIC / PBT_APMRESUMESUSPEND).
+        let power_reg = RegisterSuspendResumeNotification(HANDLE(hwnd.0), DEVICE_NOTIFY_WINDOW_HANDLE).ok();
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+        if let Some(reg) = power_reg {
+            let _ = UnregisterSuspendResumeNotification(reg);
         }
         Ok(())
     }
@@ -154,6 +238,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             request(net::CLOSE_STOPPED);
             LRESULT(0)
         }
+        WM_POWERBROADCAST if wp.0 == PBT_APMRESUMEAUTOMATIC || wp.0 == PBT_APMRESUMESUSPEND => {
+            log!("Windows resumed from sleep/standby (0x{:x}): refreshing network", wp.0);
+            notify_resume();
+            LRESULT(1)
+        }
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
 }
@@ -167,16 +256,57 @@ fn service_events() {
             return;
         }
     };
-    let r = unsafe { WaitForMultipleObjects(&[stop, shutdown], false, INFINITE) };
+    let handoff = open(HELPER_HANDOFF).ok();
+    let mut handles = vec![stop, shutdown];
+    if let Some(h) = handoff {
+        handles.push(h);
+    }
+    let r = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
     let c = match r.0.wrapping_sub(WAIT_OBJECT_0.0) {
         0 => net::CLOSE_STOPPED,
         1 => net::CLOSE_SHUTDOWN,
+        2 => net::CLOSE_HANDOFF,
         _ => return log!("waiting for the service's stop events failed: {r:?}"),
     };
-    log!("the service asks the helper to {}", if c == net::CLOSE_STOPPED { "stop" } else { "go: Windows is shutting down" });
+    let why = match c {
+        net::CLOSE_STOPPED => "stop",
+        net::CLOSE_HANDOFF => "hand off to new console session",
+        _ => "go: Windows is shutting down",
+    };
+    log!("the service asks the helper to {why}");
     request(c);
     unsafe {
         let _ = CloseHandle(stop);
         let _ = CloseHandle(shutdown);
+        if let Some(h) = handoff {
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn power_resume_callback_registers_and_delivers_debounced_events() {
+        assert_eq!(ensure_power_callback(), 0, "Win32 PowerRegisterSuspendResumeNotification must succeed");
+        let rx = subscribe_resume();
+        let before = *rx.borrow();
+        // Unrelated event (e.g. PBT_APMSUSPEND = 0x0004) must not trigger resume.
+        unsafe {
+            on_power_callback(std::ptr::null(), 0x0004, std::ptr::null());
+        }
+        assert_eq!(*rx.borrow(), before);
+        // PBT_APMRESUMEAUTOMATIC (0x0012) triggers exactly one increment.
+        unsafe {
+            on_power_callback(std::ptr::null(), PBT_APMRESUMEAUTOMATIC as u32, std::ptr::null());
+        }
+        assert_eq!(*rx.borrow(), before.wrapping_add(1));
+        // Immediate PBT_APMRESUMESUSPEND (0x0007) within 2s is debounced.
+        unsafe {
+            on_power_callback(std::ptr::null(), PBT_APMRESUMESUSPEND as u32, std::ptr::null());
+        }
+        assert_eq!(*rx.borrow(), before.wrapping_add(1));
     }
 }

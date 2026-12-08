@@ -73,6 +73,8 @@ pub trait Callback: Send + Sync + 'static {
     fn on_privacy_screen_state(&self, _token: u64, _on: bool, _error: &str, _allowed: bool) {}
     /// Remote clipboard payload received from host (`format`: 1 = UTF-8 text, 2 = PNG image).
     fn on_clipboard(&self, _session_token: u64, _format: u8, _data: &[u8]) {}
+    fn on_gamepad_rumble(&self, _session_token: u64, _slot: i32, _large_motor: i32, _small_motor: i32) {}
+    fn on_gamepad_driver_status(&self, _session_token: u64, _status: i32, _error: &str) {}
     /// `codec`: 0 = H.264, 1 = HEVC
     fn on_video_frame(
         &self,
@@ -573,7 +575,16 @@ impl Peer {
                     r.push(u.clone());
                 }
             }
-            if r.is_empty() {
+            if !has_own_or_peer_self {
+                // Peer has no self-hosted relay: keep its reported public home first
+                // and include remaining public relays so a session dial does not fail
+                // if the peer recently switched public home relays.
+                for u in net_util::public_relays() {
+                    if !r.iter().any(|x| net_util::same_relay(x, &u)) {
+                        r.push(u);
+                    }
+                }
+            } else if r.is_empty() {
                 r = net_util::public_relays();
             }
             (addrs, r)
@@ -1489,6 +1500,12 @@ async fn run_session(
                 Msg::VirtualDisplayDriverStatus { status, error } => {
                     cb.on_vdriver_status(token, status as i32, &error);
                 }
+                Msg::GamepadRumble { slot, large_motor, small_motor } => {
+                    cb.on_gamepad_rumble(token, slot as i32, large_motor as i32, small_motor as i32);
+                }
+                Msg::GamepadDriverStatus { status, error } => {
+                    cb.on_gamepad_driver_status(token, status as i32, &error);
+                }
                 Msg::VirtualDisplayError { message } => {
                     (peer.vdisplay.on_vdisplay_error)();
                     cb.on_vdisplay_error(token, &message);
@@ -1620,6 +1637,7 @@ fn flush_takeover_ctrl(
 ) {
     let mut dropped_vdisplay_op = false;
     let mut dropped_driver_install = false;
+    let mut dropped_gamepad_driver_install = false;
     let mut resync_audio = false;
     let mut resync_quality = false;
     let mut resync_watch = false;
@@ -1634,6 +1652,7 @@ fn flush_takeover_ctrl(
             | Msg::MouseDelta { .. }
             | Msg::MouseButton { .. }
             | Msg::Pen { .. }
+            | Msg::GamepadState(_)
             | Msg::Wheel { .. }
             | Msg::Key { .. }
             | Msg::TextInput { .. }
@@ -1643,6 +1662,9 @@ fn flush_takeover_ctrl(
             }
             Msg::VirtualDisplayDriverInstall => {
                 dropped_driver_install = true;
+            }
+            Msg::GamepadDriverInstall => {
+                dropped_gamepad_driver_install = true;
             }
             Msg::Audio(_) => resync_audio = true,
             Msg::Quality(_) => resync_quality = true,
@@ -1666,6 +1688,9 @@ fn flush_takeover_ctrl(
     if dropped_driver_install {
         cb.on_vdriver_status(token, 3, "线路切换中，请重试安装驱动");
         cb.on_vdisplay_error(token, "线路切换中，请重试安装驱动");
+    }
+    if dropped_gamepad_driver_install {
+        cb.on_gamepad_driver_status(token, 3, "线路切换中，请重试安装手柄驱动");
     }
     if dropped_vdisplay_op {
         cb.on_vdisplay_error(token, "线路切换中，请重试显示操作");

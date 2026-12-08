@@ -6,10 +6,14 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Power::{
-    ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, GetSystemPowerStatus, SYSTEM_POWER_STATUS,
-    SetThreadExecutionState,
+    ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, GetSystemPowerStatus, PowerClearRequest,
+    PowerCreateRequest, PowerRequestDisplayRequired, PowerRequestSystemRequired, PowerSetRequest,
+    SYSTEM_POWER_STATUS, SetThreadExecutionState,
 };
+use windows::Win32::System::Threading::{POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0};
+use windows::core::PWSTR;
 
 use crate::log;
 
@@ -58,4 +62,70 @@ pub fn wake_screen() {
         SetThreadExecutionState(ES_DISPLAY_REQUIRED);
     }
     crate::inject::nudge();
+}
+
+/// Holds a kernel `PowerCreateRequest` (`DisplayRequired` + `SystemRequired`)
+/// for the lifetime of an active remote session so Windows wakes and keeps the
+/// display active even on the Win10/11 lock screen (where one-shot
+/// `SetThreadExecutionState` alone may not wake a DPMS-off monitor).
+pub struct DisplayAwakeGuard {
+    handle: Option<HANDLE>,
+}
+
+impl DisplayAwakeGuard {
+    pub fn enter() -> Self {
+        let mut reason: Vec<u16> = "Remote Control session active\0".encode_utf16().collect();
+        // WinNT.h: `#define POWER_REQUEST_CONTEXT_VERSION 0`
+        const POWER_REQUEST_CONTEXT_VERSION: u32 = 0;
+        let ctx = REASON_CONTEXT {
+            Version: POWER_REQUEST_CONTEXT_VERSION,
+            Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+            Reason: REASON_CONTEXT_0 {
+                SimpleReasonString: PWSTR(reason.as_mut_ptr()),
+            },
+        };
+        let handle = unsafe { PowerCreateRequest(&ctx) };
+        match handle {
+            Ok(h) if !h.is_invalid() => {
+                unsafe {
+                    if let Err(e) = PowerSetRequest(h, PowerRequestSystemRequired) {
+                        log!("power: PowerSetRequest(SystemRequired) failed: {e}");
+                    }
+                    if let Err(e) = PowerSetRequest(h, PowerRequestDisplayRequired) {
+                        log!("power: PowerSetRequest(DisplayRequired) failed: {e}");
+                    }
+                }
+                Self { handle: Some(h) }
+            }
+            Ok(_) => Self { handle: None },
+            Err(e) => {
+                log!("power: PowerCreateRequest failed: {e}");
+                Self { handle: None }
+            }
+        }
+    }
+}
+
+impl Drop for DisplayAwakeGuard {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            unsafe {
+                let _ = PowerClearRequest(h, PowerRequestDisplayRequired);
+                let _ = PowerClearRequest(h, PowerRequestSystemRequired);
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DisplayAwakeGuard;
+
+    #[test]
+    fn display_awake_guard_acquires_and_releases_power_request() {
+        let guard = DisplayAwakeGuard::enter();
+        assert!(guard.handle.is_some(), "PowerCreateRequest should succeed on Windows");
+        drop(guard);
+    }
 }

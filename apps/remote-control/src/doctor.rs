@@ -160,12 +160,25 @@ impl DoctorReport {
             }
         }
         if !self.raw_lines.is_empty() {
-            out.push_str(&format!("\n--- {} ---\n", tr("技术详情", "Details")));
+            out.push_str(&format!(
+                "\n--- {} ---\n",
+                tr(
+                    "AI 诊断上下文（直接复制发给 AI 即可精准定位）",
+                    "AI Diagnostic Context (paste directly to any AI for tailored help)"
+                )
+            ));
             for line in &self.raw_lines {
                 out.push_str(line);
                 out.push('\n');
             }
         }
+        out.push_str(&format!(
+            "\n{}\n",
+            tr(
+                "提示：如看不懂以上结果，直接把整段报告复制发给任意 AI，即可获得针对你当前网络的一步步修复方法。",
+                "Tip: Copy this entire report to any AI assistant for step-by-step troubleshooting tailored to your network."
+            )
+        ));
         out
     }
 }
@@ -376,6 +389,7 @@ struct AdapterSummary {
     has_link_local_v6: bool,
     global_v6s: Vec<Ipv6Addr>,
     gateway_v4: Option<Ipv4Addr>,
+    mtu: Option<u32>,
     is_tun: bool,
     is_vlan: bool,
 }
@@ -386,6 +400,7 @@ enum FirewallState {
     Allowed,
     MissingAllow,
     Blocked,
+    OutboundBlocked,
     Unknown,
 }
 
@@ -405,6 +420,9 @@ struct LocalEnv {
     all_global_v6: Vec<Ipv6Addr>,
     virtual_lans: Vec<String>,
     tun_adapter_name: Option<String>,
+    /// Set when international traffic (1.1.1.1) routes via TUN while domestic traffic (223.5.5.5)
+    /// leaves directly through a physical adapter (split-tunnel proxy, e.g. Clash rule mode).
+    split_tun_adapter_name: Option<String>,
     ipv6_reg_disabled: bool,
     ipv6_detour: Option<Ipv6Addr>,
     /// Set when `ipv6_detour` originates from a local TUN/VPN adapter (e.g. Clash TUN with IPv6)
@@ -416,6 +434,12 @@ struct LocalEnv {
     router_url: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DnsAnomaly {
+    FakeIp { host: String, ip: Ipv4Addr },
+    Sinkhole { host: String, ip: IpAddr },
+}
+
 #[derive(Clone, Debug)]
 struct OwnRelayProbe {
     display_host: String,
@@ -423,6 +447,11 @@ struct OwnRelayProbe {
     qad_v4_ms: Option<u64>,
     qad_v6_ms: Option<u64>,
     https_err: Option<String>,
+    /// Set when `/ping` succeeded over HTTPS, but `/relay` WebSocket Upgrade did not return 101
+    /// (typically a reverse proxy missing `Upgrade` / `Connection` headers).
+    ws_upgrade_err: Option<String>,
+    /// External IPv4 observed by this own relay's dedicated QAD probe (if run).
+    observed_v4: Option<Ipv4Addr>,
     /// True when the relay resolves to a LAN/private IP (e.g. home Pi on 192.168.x.x).
     is_lan_relay: bool,
     /// True when the relay only resolves to IPv6 while local IPv6 UDP was disabled due to detour.
@@ -444,6 +473,7 @@ pub async fn diagnose(input: DoctorInput) -> DoctorReport {
             all_global_v6: Vec::new(),
             virtual_lans: Vec::new(),
             tun_adapter_name: None,
+            split_tun_adapter_name: None,
             ipv6_reg_disabled: false,
             ipv6_detour: None,
             ipv6_detour_tun: None,
@@ -482,8 +512,8 @@ pub async fn diagnose(input: DoctorInput) -> DoctorReport {
     let distinct_host_count = distinct_hosts.len();
 
     let gw_v4 = local.primary_physical.as_ref().and_then(|a| a.gateway_v4);
-    let (fake_ip, net_report, router_url) = tokio::join!(
-        check_fake_ip(&all_probe_urls),
+    let (dns_anomaly, net_report, router_url) = tokio::join!(
+        check_dns_anomaly(&all_probe_urls),
         async {
             if !all_probe_urls.is_empty() {
                 run_iroh_net_report(&all_probe_urls, local.ipv6_detour.is_some()).await
@@ -501,8 +531,9 @@ pub async fn diagnose(input: DoctorInput) -> DoctorReport {
     let all_probe_urls_len = all_probe_urls.len();
     let local_has_v6 = !local.all_global_v6.is_empty();
     let has_v6_detour = local.ipv6_detour.is_some();
+    let main_has_global_v4 = net_report.as_ref().and_then(|r| r.global_v4).is_some();
     let mut own_handles = Vec::new();
-    for group in &input.own_relays {
+    for (group_idx, group) in input.own_relays.iter().enumerate() {
         if group.is_empty() {
             continue;
         }
@@ -568,16 +599,21 @@ pub async fn diagnose(input: DoctorInput) -> DoctorReport {
                 && has_v6_detour
                 && !has_ipv4;
 
-            // Dedicated QAD re-check if this relay was reachable via HTTPS but got no QAD reply
-            // in the shared multi-relay net_report (which caps/aborts probes early).
+            // Dedicated QAD re-check if:
+            // (a) this relay was reachable via HTTPS but got no QAD reply in the shared net_report, OR
+            // (b) it's the primary non-LAN own relay and we have another probe server (so we can
+            //     independently observe its external IPv4 to detect split-exit / side-router proxies).
+            let mut observed_v4: Option<Ipv4Addr> = None;
+            let need_qad_recheck = qad_v4_ms.is_none() && qad_v6_ms.is_none();
+            let need_split_exit_sample = group_idx == 0 && main_has_global_v4;
             if https_ms.is_some()
-                && qad_v4_ms.is_none()
-                && qad_v6_ms.is_none()
+                && (need_qad_recheck || need_split_exit_sample)
                 && !is_lan_relay
                 && !v6_only_skipped_udp
                 && all_probe_urls_len > group_owned.len()
                 && let Some(sub_rep) = run_iroh_net_report(&group_owned, has_v6_detour).await
             {
+                observed_v4 = sub_rep.global_v4.map(|g| *g.ip());
                 for (probe, url, dur) in sub_rep.relay_latency.iter() {
                     if group_owned.contains(url) {
                         let ms = dur.as_millis().max(1) as u64;
@@ -594,12 +630,20 @@ pub async fn diagnose(input: DoctorInput) -> DoctorReport {
                 }
             }
 
+            let ws_upgrade_err = if https_ms.is_some() {
+                probe_own_relay_ws_upgrade(&group_owned).await.err()
+            } else {
+                None
+            };
+
             OwnRelayProbe {
                 display_host,
                 https_ms,
                 qad_v4_ms,
                 qad_v6_ms,
                 https_err,
+                ws_upgrade_err,
+                observed_v4,
                 is_lan_relay,
                 v6_only_skipped_udp,
                 v6_only_no_local_v6,
@@ -641,7 +685,7 @@ pub async fn diagnose(input: DoctorInput) -> DoctorReport {
     build_report(
         &input,
         &local,
-        fake_ip,
+        dns_anomaly,
         net_report.as_ref(),
         distinct_host_count,
         &own_probes,
@@ -721,12 +765,37 @@ async fn inspect_relay_group_addrs(urls: &[RelayUrl]) -> (bool, bool, bool) {
     (saw_any && all_lan, has_v4, has_v6)
 }
 
-async fn check_fake_ip(urls: &[RelayUrl]) -> Option<(String, Ipv4Addr)> {
+fn is_sinkhole_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_unspecified() || v4.is_loopback(),
+        IpAddr::V6(v6) => v6.is_unspecified() || v6.is_loopback(),
+    }
+}
+
+fn identify_system_proxy_brand(proxy: &str) -> Option<&'static str> {
+    if proxy.contains(":7897") {
+        Some("Clash Verge / Mihomo")
+    } else if proxy.contains(":7890") || proxy.contains(":7891") {
+        Some("Clash")
+    } else if proxy.contains(":10808") || proxy.contains(":10809") {
+        Some("v2rayN")
+    } else if proxy.contains(":2080") || proxy.contains(":2081") {
+        Some("Nekoray / sing-box")
+    } else {
+        None
+    }
+}
+
+async fn check_dns_anomaly(urls: &[RelayUrl]) -> Option<DnsAnomaly> {
     let mut seen = HashSet::new();
+    let mut first_sinkhole: Option<DnsAnomaly> = None;
     for u in urls {
         let Some(host) = u.host_str() else { continue };
         let host = host.trim_end_matches('.');
-        if host.parse::<IpAddr>().is_ok() || !seen.insert(host.to_ascii_lowercase()) {
+        if host.eq_ignore_ascii_case("localhost")
+            || host.parse::<IpAddr>().is_ok()
+            || !seen.insert(host.to_ascii_lowercase())
+        {
             continue;
         }
         let port = u.port().unwrap_or(443);
@@ -737,15 +806,24 @@ async fn check_fake_ip(urls: &[RelayUrl]) -> Option<(String, Ipv4Addr)> {
                 if let IpAddr::V4(ip) = addr.ip()
                     && is_fake_ip(ip)
                 {
-                    return Some((host.to_string(), ip));
+                    return Some(DnsAnomaly::FakeIp {
+                        host: host.to_string(),
+                        ip,
+                    });
+                }
+                if first_sinkhole.is_none() && is_sinkhole_ip(addr.ip()) {
+                    first_sinkhole = Some(DnsAnomaly::Sinkhole {
+                        host: host.to_string(),
+                        ip: addr.ip(),
+                    });
                 }
             }
         }
-        if seen.len() >= 2 {
+        if seen.len() >= 6 {
             break;
         }
     }
-    None
+    first_sinkhole
 }
 
 async fn probe_router_url(gateway: Option<Ipv4Addr>) -> Option<String> {
@@ -871,7 +949,206 @@ async fn probe_own_relay_https(urls: &[RelayUrl]) -> Result<u64, String> {
             Err((msg, _)) => last_err = msg,
         }
     }
+    if (last_err.contains("TLS") || last_err.contains("证书") || last_err.contains("certificate"))
+        && let Some(skew_mins) = probe_system_clock_skew_mins().await
+    {
+        return Err(if is_en() {
+            format!(
+                "TLS certificate check failed — local PC clock is off by ~{skew_mins} min (sync Windows time first)"
+            )
+        } else {
+            format!(
+                "TLS 证书校验失败：检测到本机系统时间偏差约 {skew_mins} 分钟，请先同步系统时间"
+            )
+        });
+    }
     Err(last_err)
+}
+
+fn build_ws_upgrade_client(pinned: Option<(&str, SocketAddr)>) -> Result<reqwest::Client, String> {
+    let tls = rc_relay::tls::ca()
+        .client_config(iroh_relay::tls::default_provider())
+        .map_err(|e| format!("{e}"))?;
+    let mut builder = reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
+        .http1_only()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(4));
+    if let Some((host, addr)) = pinned {
+        builder = builder.resolve(host, addr);
+    }
+    builder.build().map_err(|e| format!("{e:#}"))
+}
+
+async fn probe_one_ws_upgrade(client: reqwest::Client, target: String) -> Result<(), String> {
+    let resp = client
+        .get(&target)
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Protocol", "iroh-relay-v2, iroh-relay-v1")
+        .send()
+        .await
+        .map_err(|e| classify_reqwest_error(&e))?;
+    let status = resp.status().as_u16();
+    if status == 101 {
+        Ok(())
+    } else {
+        Err(if is_en() {
+            format!("HTTP {status} on /relay (expected 101 Switching Protocols)")
+        } else {
+            format!("/relay 返回 HTTP {status}（期望 101 WebSocket 升级）")
+        })
+    }
+}
+
+/// Verifies that a reachable relay actually supports HTTP/1.1 WebSocket upgrade on `/relay`.
+/// Catches reverse proxies (Nginx/Caddy/Cloudflare/Baota) where `/ping` returns 200 OK
+/// but `Upgrade`/`Connection` headers are not forwarded. Strips internal query params
+/// (e.g. `?rc-cert=...`, already learned into `rc_relay::tls::ca()`) and races IPv6/IPv4
+/// for dual-stack domains so an IPv6 blackhole does not cause a false proxy alarm.
+async fn probe_own_relay_ws_upgrade(urls: &[RelayUrl]) -> Result<(), String> {
+    let default_client = build_ws_upgrade_client(None)?;
+    let mut last_err = String::new();
+    for u in urls {
+        let base = u.to_string();
+        let base = base.split_once('?').map_or(base.as_str(), |(b, _)| b);
+        let target = format!("{}/relay", base.trim_end_matches('/'));
+
+        if let Some(host) = u.host_str().map(|h| h.trim_end_matches('.'))
+            && host.parse::<Ipv4Addr>().is_err()
+            && host.trim_matches(['[', ']']).parse::<Ipv6Addr>().is_err()
+        {
+            let port = u.port().unwrap_or(443);
+            if let Ok(Ok(addrs)) =
+                tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host((host, port))).await
+            {
+                let mut v4 = None;
+                let mut v6 = None;
+                for a in addrs {
+                    if a.is_ipv4() && v4.is_none() {
+                        v4 = Some(a);
+                    } else if a.is_ipv6() && v6.is_none() {
+                        v6 = Some(a);
+                    }
+                }
+                if let (Some(a4), Some(a6)) = (v4, v6) {
+                    let mut set = tokio::task::JoinSet::new();
+                    for addr in [a6, a4] {
+                        if let Ok(c) = build_ws_upgrade_client(Some((host, addr))) {
+                            let t = target.clone();
+                            set.spawn(async move { probe_one_ws_upgrade(c, t).await });
+                        }
+                    }
+                    let mut best_err: Option<String> = None;
+                    while let Some(res) = set.join_next().await {
+                        match res {
+                            Ok(Ok(())) => {
+                                set.abort_all();
+                                return Ok(());
+                            }
+                            Ok(Err(e)) => {
+                                if best_err.is_none() || e.contains("HTTP ") {
+                                    best_err = Some(e);
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    if let Some(e) = best_err {
+                        last_err = e;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        match probe_one_ws_upgrade(default_client.clone(), target).await {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+/// Parses an HTTP `Date` header (IMF-fixdate, e.g. `Thu, 04 Dec 2026 10:15:00 GMT`)
+/// into Unix epoch seconds. Returns `None` if malformed.
+fn parse_http_date_unix(raw: &str) -> Option<i64> {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    if parts.len() < 5 {
+        return None;
+    }
+    let day: i64 = parts[1].parse().ok()?;
+    let month: i64 = match parts[2] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[3].parse().ok()?;
+    let hms: Vec<&str> = parts[4].split(':').collect();
+    if hms.len() != 3 {
+        return None;
+    }
+    let hour: i64 = hms[0].parse().ok()?;
+    let min: i64 = hms[1].parse().ok()?;
+    let sec: i64 = hms[2].parse().ok()?;
+    if !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    // Civil date to days since 1970-01-01 (Howard Hinnant's algorithm).
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3600 + min * 60 + sec)
+}
+
+fn clock_skew_mins_from_date_header(date_hdr: &str, now_unix: i64) -> Option<u64> {
+    let server_unix = parse_http_date_unix(date_hdr)?;
+    let diff_secs = (now_unix - server_unix).unsigned_abs();
+    if diff_secs >= 600 {
+        Some((diff_secs + 30) / 60)
+    } else {
+        None
+    }
+}
+
+async fn probe_system_clock_skew_mins() -> Option<u64> {
+    let tls = rc_relay::tls::ca()
+        .client_config(iroh_relay::tls::default_provider())
+        .ok()?;
+    let client = reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(2))
+        .build()
+        .ok()?;
+    let resp = client.head(CAPTIVE_PORTAL_URL).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let date_hdr = resp.headers().get("date")?.to_str().ok()?;
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as i64;
+    clock_skew_mins_from_date_header(date_hdr, now_unix)
 }
 
 fn error_chain_parts(e: &dyn std::error::Error) -> Vec<String> {
@@ -952,10 +1229,13 @@ fn format_adapter_label(friendly: &str, desc: &str) -> String {
 }
 
 fn inspect_local_env() -> LocalEnv {
-    let egress_v4 = probe_egress_v4("1.1.1.1:53").or_else(|| probe_egress_v4("223.5.5.5:53"));
+    let egress_v4_domestic = probe_egress_v4("223.5.5.5:53");
+    let egress_v4_intl = probe_egress_v4("1.1.1.1:53");
+    let egress_v4 = egress_v4_domestic.or(egress_v4_intl);
     let ipv6_detour = net::ipv6_detour();
 
-    let mut egress_adapter: Option<AdapterSummary> = None;
+    let mut domestic_adapter: Option<AdapterSummary> = None;
+    let mut intl_adapter: Option<AdapterSummary> = None;
     let mut physical_candidates: Vec<AdapterSummary> = Vec::new();
     let mut all_local_v4: Vec<Ipv4Addr> = Vec::new();
     let mut all_global_v6: Vec<Ipv6Addr> = Vec::new();
@@ -1028,14 +1308,20 @@ fn inspect_local_env() -> LocalEnv {
             has_link_local_v6,
             global_v6s,
             gateway_v4,
+            mtu: iface.mtu,
             is_tun,
             is_vlan,
         };
 
-        if let Some(ev4) = egress_v4
+        if let Some(ev4) = egress_v4_domestic
             && summary.ipv4s.contains(&ev4)
         {
-            egress_adapter = Some(summary.clone());
+            domestic_adapter = Some(summary.clone());
+        }
+        if let Some(ev4) = egress_v4_intl
+            && summary.ipv4s.contains(&ev4)
+        {
+            intl_adapter = Some(summary.clone());
         }
 
         if !is_vm
@@ -1056,7 +1342,9 @@ fn inspect_local_env() -> LocalEnv {
         }
     }
 
-    // Prefer the physical adapter that matches egress_v4, else one with an IPv4 gateway,
+    let egress_adapter = domestic_adapter.clone().or_else(|| intl_adapter.clone());
+
+    // Prefer the physical adapter that matches egress, else one with an IPv4 gateway,
     // else one with IPv4, else any IPv6-only physical adapter.
     let primary_physical = egress_adapter
         .as_ref()
@@ -1076,10 +1364,32 @@ fn inspect_local_env() -> LocalEnv {
         })
         .or_else(|| physical_candidates.into_iter().next());
 
-    let tun_adapter_name = egress_adapter
-        .as_ref()
-        .filter(|a| a.is_tun)
-        .map(|a| format_adapter_label(&a.friendly_name, &a.description));
+    let domestic_is_tun = domestic_adapter.as_ref().is_some_and(|a| a.is_tun);
+    let intl_is_tun = intl_adapter.as_ref().is_some_and(|a| a.is_tun);
+    let (tun_adapter_name, split_tun_adapter_name) = if domestic_is_tun {
+        (
+            domestic_adapter
+                .as_ref()
+                .map(|a| format_adapter_label(&a.friendly_name, &a.description)),
+            None,
+        )
+    } else if intl_is_tun && domestic_adapter.is_some() {
+        (
+            None,
+            intl_adapter
+                .as_ref()
+                .map(|a| format_adapter_label(&a.friendly_name, &a.description)),
+        )
+    } else if intl_is_tun {
+        (
+            intl_adapter
+                .as_ref()
+                .map(|a| format_adapter_label(&a.friendly_name, &a.description)),
+            None,
+        )
+    } else {
+        (None, None)
+    };
 
     LocalEnv {
         egress_v4,
@@ -1089,6 +1399,7 @@ fn inspect_local_env() -> LocalEnv {
         all_global_v6,
         virtual_lans,
         tun_adapter_name,
+        split_tun_adapter_name,
         ipv6_reg_disabled: check_ipv6_registry_disabled(),
         ipv6_detour,
         ipv6_detour_tun,
@@ -1102,6 +1413,11 @@ fn inspect_local_env() -> LocalEnv {
 fn is_fake_ip(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     o[0] == 198 && (o[1] & 0xfe) == 18 // 198.18.0.0/15
+}
+
+fn is_cgnat_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 100 && (o[1] & 0xc0) == 64 // 100.64.0.0/10 (RFC 6598)
 }
 
 fn is_public_v6(ip: Ipv6Addr) -> bool {
@@ -1347,6 +1663,7 @@ fn check_firewall_state() -> FirewallState {
             return FirewallState::Unknown;
         };
         let mut enabled_profiles = 0i32;
+        let mut outbound_block_profiles = 0i32;
         for prof in [
             NET_FW_PROFILE2_DOMAIN,
             NET_FW_PROFILE2_PRIVATE,
@@ -1358,6 +1675,12 @@ fn check_firewall_state() -> FirewallState {
                     .is_ok_and(|v| v.as_bool())
             {
                 enabled_profiles |= prof.0;
+                if policy
+                    .get_DefaultOutboundAction(NET_FW_PROFILE_TYPE2(prof.0))
+                    .is_ok_and(|a| a == NET_FW_ACTION_BLOCK)
+                {
+                    outbound_block_profiles |= prof.0;
+                }
             }
         }
         if enabled_profiles == 0 {
@@ -1375,6 +1698,9 @@ fn check_firewall_state() -> FirewallState {
         };
 
         let mut allowed_profiles = 0i32;
+        let mut outbound_allowed_profiles = 0i32;
+        let mut outbound_tcp_allowed_profiles = 0i32;
+        let mut outbound_udp_allowed_profiles = 0i32;
         let mut blocked = false;
         let mut batch: [VARIANT; 32] = std::array::from_fn(|_| VARIANT::default());
         loop {
@@ -1425,6 +1751,29 @@ fn check_firewall_state() -> FirewallState {
                                     allowed_profiles |= rule_profs & enabled_profiles;
                                 }
                             }
+                            Ok(a)
+                                if a == NET_FW_ACTION_ALLOW
+                                    && dir == NET_FW_RULE_DIR_OUT
+                                    && (proto == NET_FW_IP_PROTOCOL_ANY.0
+                                        || proto == NET_FW_IP_PROTOCOL_TCP.0
+                                        || proto == NET_FW_IP_PROTOCOL_UDP.0) =>
+                            {
+                                let remote_any = rule
+                                    .RemoteAddresses()
+                                    .ok()
+                                    .map(|b| b.to_string())
+                                    .is_none_or(|r| r.is_empty() || r == "*");
+                                if remote_any {
+                                    let masked = rule_profs & enabled_profiles;
+                                    if proto == NET_FW_IP_PROTOCOL_ANY.0 {
+                                        outbound_allowed_profiles |= masked;
+                                    } else if proto == NET_FW_IP_PROTOCOL_TCP.0 {
+                                        outbound_tcp_allowed_profiles |= masked;
+                                    } else if proto == NET_FW_IP_PROTOCOL_UDP.0 {
+                                        outbound_udp_allowed_profiles |= masked;
+                                    }
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -1436,8 +1785,13 @@ fn check_firewall_state() -> FirewallState {
             }
         }
 
+        outbound_allowed_profiles |= outbound_tcp_allowed_profiles & outbound_udp_allowed_profiles;
         if blocked {
             FirewallState::Blocked
+        } else if outbound_block_profiles != 0
+            && (outbound_allowed_profiles & outbound_block_profiles) != outbound_block_profiles
+        {
+            FirewallState::OutboundBlocked
         } else if (allowed_profiles & enabled_profiles) == enabled_profiles {
             FirewallState::Allowed
         } else {
@@ -1559,10 +1913,47 @@ fn fix_allow_firewall() -> Result<String> {
             stderr.trim()
         ));
     }
+    // Also add outbound allow rule for enterprise networks with default-block outbound policy.
+    let out_rule = format!("{FIREWALL_ALLOW_RULE}-out");
+    let _ = Command::new("netsh")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["advfirewall", "firewall", "delete", "rule", &format!("name={out_rule}")])
+        .output();
+    let out_res = Command::new("netsh")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "advfirewall",
+            "firewall",
+            "add",
+            "rule",
+            &format!("name={out_rule}"),
+            "dir=out",
+            "action=allow",
+            &format!("program={}", exe.display()),
+            "enable=yes",
+            "profile=any",
+        ])
+        .output()
+        .context("run netsh advfirewall add outbound rule")?;
+    if !out_res.status.success() {
+        let stdout = String::from_utf8_lossy(&out_res.stdout);
+        let stderr = String::from_utf8_lossy(&out_res.stderr);
+        return Err(anyhow!(
+            "netsh outbound rule failed ({}): {} {}",
+            out_res.status,
+            stdout.trim(),
+            stderr.trim()
+        ));
+    }
     Ok(tr("已添加 Windows 防火墙放行规则", "Added Windows Firewall allow rule").into())
 }
 
-fn remove_blocking_firewall_rules(my_exe_norm: &str) -> Result<()> {
+pub(crate) fn remove_blocking_firewall_rules_for(exe: &std::path::Path) -> Result<usize> {
+    let my_exe = normalize_exe_path(&exe.to_string_lossy());
+    remove_blocking_firewall_rules(&my_exe)
+}
+
+fn remove_blocking_firewall_rules(my_exe_norm: &str) -> Result<usize> {
     use windows::{
         Win32::{
             NetworkManagement::WindowsFirewall::{
@@ -1578,6 +1969,7 @@ fn remove_blocking_firewall_rules(my_exe_norm: &str) -> Result<()> {
         core::Interface,
     };
     let _com = ComGuard::init();
+    let mut removed = 0usize;
     unsafe {
         let policy: INetFwPolicy2 = CoCreateInstance(&NetFwPolicy2, None, CLSCTX_ALL)?;
         let rules = policy.Rules()?;
@@ -1610,10 +2002,12 @@ fn remove_blocking_firewall_rules(my_exe_norm: &str) -> Result<()> {
             }
         }
         for name in to_remove {
-            let _ = rules.Remove(&name);
+            if rules.Remove(&name).is_ok() {
+                removed += 1;
+            }
         }
     }
-    Ok(())
+    Ok(removed)
 }
 
 fn fix_enable_ipv6(adapter: Option<&str>, fix_registry: bool) -> Result<String> {
@@ -1732,7 +2126,7 @@ fn fix_set_private_network() -> Result<String> {
 fn build_report(
     input: &DoctorInput,
     local: &LocalEnv,
-    fake_ip: Option<(String, Ipv4Addr)>,
+    dns_anomaly: Option<DnsAnomaly>,
     net_report: Option<&NetReport>,
     distinct_host_count: usize,
     own_probes: &[OwnRelayProbe],
@@ -1740,6 +2134,14 @@ fn build_report(
     pub_qad_best: Option<u64>,
     elapsed_ms: u64,
 ) -> DoctorReport {
+    let fake_ip = match &dns_anomaly {
+        Some(DnsAnomaly::FakeIp { host, ip }) => Some((host.clone(), *ip)),
+        _ => None,
+    };
+    let dns_sinkhole = match &dns_anomaly {
+        Some(DnsAnomaly::Sinkhole { host, ip }) => Some((host.clone(), *ip)),
+        _ => None,
+    };
     let mut items: Vec<CheckItem> = Vec::new();
     let router_url = local.router_url.clone();
     let remote_configured = input.public_relays || !own_probes.is_empty();
@@ -1785,6 +2187,32 @@ fn build_report(
         });
     }
 
+    // 1b. DNS sinkhole / hijacking (0.0.0.0 / :: always; 127.x / ::1 only when probes fail so local FRP/SSH tunnels don't false-alarm)
+    if let Some((host, ip)) = &dns_sinkhole
+        && (!ip.is_loopback() || (!has_working_own_relay && !has_working_pub_relay))
+    {
+        items.push(CheckItem {
+            id: "dns-sinkhole",
+            level: Level::Err,
+            title: tr(
+                "检测到 DNS 劫持或广告拦截（域名被解析到无效地址）",
+                "DNS sinkhole or hijacking detected",
+            )
+            .into(),
+            detail: if is_en() {
+                format!("Relay domain {host} resolved to sinkhole/loopback address {ip}")
+            } else {
+                format!("中转域名 {host} 被解析为黑洞/回环地址 {ip}")
+            },
+            guidance: tr(
+                "常见于 AdGuard Home、Pi-hole、SmartDNS、路由器去广告插件或本机 hosts 误拦截。请在去广告/DNS 规则中放行该域名，或更换 DNS（如 223.5.5.5 / 119.29.29.29）。",
+                "Common with AdGuard Home, Pi-hole, router ad-blockers, or hosts rules. Allowlist this domain in your DNS filter or switch DNS (e.g. 223.5.5.5 / 1.1.1.1).",
+            )
+            .into(),
+            actions: vec![FixAction::OpenNetworkSettings],
+        });
+    }
+
     // 2. Proxy / TUN / Virtual LAN
     if local.tun_adapter_name.is_some() || fake_ip.is_some() {
         let mut detail_parts = Vec::new();
@@ -1813,28 +2241,74 @@ fn build_report(
                 "Proxy TUN / VPN virtual adapter detected",
             )
         };
-        let guidance = if fake_ip.is_some() {
+        let both_sys_and_tun = local.tun_adapter_name.is_some() && local.system_proxy.is_some();
+        let sys_brand_label = local.system_proxy.as_deref().map(|sp| {
+            identify_system_proxy_brand(sp)
+                .map(|b| format!("{b} ({sp})"))
+                .unwrap_or_else(|| sp.to_string())
+        });
+        let guidance = if both_sys_and_tun {
+            let label = sys_brand_label.as_deref().unwrap_or("");
+            if is_en() {
+                format!(
+                    "Both System Proxy ({label}) and TUN mode are ON at the same time — simply turn OFF TUN mode and keep System Proxy only. Remote Control bypasses system proxies automatically, so your browser proxy and remote control won't interfere."
+                )
+            } else {
+                format!(
+                    "检测到你同时开启了系统代理（{label}）和 TUN 模式：最简单做法是直接关掉代理软件里的「TUN 模式 / 虚拟网卡」开关，只保留系统代理——浏览器翻墙不受影响，本软件会自动绕过系统代理。"
+                )
+            }
+        } else if fake_ip.is_some() {
             tr(
-                "中转域名已命中 Fake-IP，会导致 UDP 穿透与中转流量强制走代理。请在代理软件中为 remote-control.exe 添加直连规则，并将 *.relay.n0.iroh.link（及自建中转域名）加入 fake-ip-filter。",
-                "Relay domains resolved to Fake-IP, forcing P2P/relay traffic through the proxy. Exclude remote-control.exe and add *.relay.n0.iroh.link (and your private relay domain) to fake-ip-filter.",
+                "最简单通用解法（无需写任何规则）：在 Clash / v2rayN 等代理软件中关闭「TUN 模式 / 虚拟网卡」，只保留「系统代理」——本软件会自动绕过系统代理，上网与远程控制互不干扰。若必须开 TUN，请为 remote-control.exe 添加进程直连，并将 *.relay.n0.iroh.link 及自建中转域名加入 fake-ip-filter。",
+                "Simplest zero-rule fix: turn OFF TUN / Virtual NIC mode in Clash/v2rayN and keep only System Proxy — Remote Control bypasses system proxies automatically. If you must keep TUN on, exclude remote-control.exe and add *.relay.n0.iroh.link (and your private relay domain) to fake-ip-filter.",
             )
+            .into()
         } else {
             tr(
-                "本程序默认绕过系统代理，但 TUN / VPN 网卡可能接管 UDP 穿透与中转流量。请在代理软件中将 remote-control.exe 设为直连（Clash/Mihomo 可点击下方复制规则；v2rayN 请在「设置 → 路由设置」添加进程直连）。若你已配好进程直连且下方直连/中转结果正常，可忽略此提示。",
-                "Remote Control ignores system HTTP proxies, but TUN/VPN adapters may hijack UDP hole-punching and relay traffic. Exclude remote-control.exe in your proxy app. If you already configured process bypass and the results below look good, you can ignore this.",
+                "最简单通用解法（无需写任何规则）：在代理软件中关闭「TUN 模式 / 虚拟网卡」，只保留「系统代理」——本软件会自动绕过系统代理，上网与远程控制互不干扰。若必须开 TUN，请将 remote-control.exe 设为进程直连（Clash/Mihomo 可点击下方复制规则；v2rayN 在「设置 → 路由设置」添加进程直连）；若已配好直连且下方检测正常可忽略。",
+                "Simplest zero-rule fix: turn OFF TUN / Virtual NIC mode in your proxy app and keep System Proxy only — Remote Control bypasses system proxies automatically. If you must keep TUN on, exclude remote-control.exe (ignore this if process bypass is already set and checks below pass).",
             )
+            .into()
         };
         items.push(CheckItem {
             id: "proxy",
             level: Level::Warn,
             title: title.into(),
             detail: detail_parts.join(if is_en() { "; " } else { "；" }),
-            guidance: guidance.into(),
+            guidance,
             actions: vec![FixAction::CopyText {
                 label_zh: "复制 Clash 直连规则",
                 label_en: "Copy Clash Direct Rule",
                 text: CLASH_DIRECT_RULE.into(),
             }],
+        });
+    } else if let Some(split_name) = &local.split_tun_adapter_name {
+        let extra = if !local.virtual_lans.is_empty() {
+            let names = local.virtual_lans.join(" / ");
+            if is_en() {
+                format!("; virtual LAN: {names}")
+            } else {
+                format!("；虚拟局域网：{names}")
+            }
+        } else {
+            String::new()
+        };
+        items.push(CheckItem {
+            id: "proxy",
+            level: Level::Ok,
+            title: tr(
+                "检测到分流代理 TUN（国内直连，不受影响）",
+                "Split-tunnel proxy TUN detected (domestic traffic direct)",
+            )
+            .into(),
+            detail: if is_en() {
+                format!("Domestic routes bypass TUN; international traffic uses {split_name}{extra}")
+            } else {
+                format!("国内路由直走物理网卡，仅海外路由经过 {split_name}{extra}")
+            },
+            guidance: String::new(),
+            actions: Vec::new(),
         });
     } else if !local.virtual_lans.is_empty() {
         let names = local.virtual_lans.join(" / ");
@@ -1887,7 +2361,92 @@ fn build_report(
         });
     }
 
+    // 2b. Side-router IPv4 transparent proxy / multi-WAN split-exit detection
+    if let Some(g4) = global_v4 {
+        let g4_ip = *g4.ip();
+        let g4_public = !g4_ip.is_private()
+            && !g4_ip.is_loopback()
+            && !is_cgnat_v4(g4_ip)
+            && !is_fake_ip(g4_ip);
+        if g4_public
+            && let Some(diff_probe) = own_probes.iter().find(|p| {
+                p.observed_v4.is_some_and(|obs| {
+                    obs != g4_ip
+                        && !obs.is_private()
+                        && !obs.is_loopback()
+                        && !is_cgnat_v4(obs)
+                        && !is_fake_ip(obs)
+                })
+            })
+            && let Some(obs_ip) = diff_probe.observed_v4
+        {
+            items.push(CheckItem {
+                id: "split-exit",
+                level: Level::Warn,
+                title: tr(
+                    "检测到多出口 / 旁路由 IPv4 透明代理分流",
+                    "Split-exit IPv4 or side-router transparent proxy detected",
+                )
+                .into(),
+                detail: if is_en() {
+                    format!(
+                        "Different probes saw different public IPv4 exits ({g4_ip} vs {obs_ip} via {})",
+                        diff_probe.display_host
+                    )
+                } else {
+                    format!(
+                        "不同节点看到的外网 IPv4 出口不一致（{g4_ip} vs {} 看到的 {obs_ip}）",
+                        diff_probe.display_host
+                    )
+                },
+                guidance: tr(
+                    "不同目标走了不同的公网出口，常见于旁路由（OpenWrt/软路由）透明代理接管了部分 UDP 或宽带多拨分流，会导致 P2P 穿透地址错乱。建议在旁路由将本机 IP 或中转域名设为直连绕过透明代理。",
+                    "Outbound UDP hits different public exits depending on destination (typical of side-router transparent UDP proxies or multi-WAN load balancing), which breaks P2P hole-punching. Bypass this PC or your relay domains on the side router.",
+                )
+                .into(),
+                actions: Vec::new(),
+            });
+        }
+    }
+
+    // 2c. Low MTU warning (< 1280 violates RFC IPv6/QUIC minimum; 1280 itself is valid for WireGuard/tunnels)
+    if let Some(adapter) = local.egress_adapter.as_ref().or(local.primary_physical.as_ref())
+        && let Some(mtu) = adapter.mtu.filter(|&m| m > 0 && m < 1280)
+    {
+        items.push(CheckItem {
+            id: "mtu",
+            level: Level::Warn,
+            title: if is_en() {
+                format!("Low network adapter MTU ({mtu})")
+            } else {
+                format!("当前出口网卡 MTU 偏小（{mtu}）")
+            },
+            detail: if is_en() {
+                format!(
+                    "Adapter \"{}\" has MTU {mtu} (< 1280), which may fragment or stall QUIC video packets",
+                    adapter.friendly_name
+                )
+            } else {
+                format!(
+                    "网卡「{}」MTU 为 {mtu}（低于 1280 最小标准），可能导致 QUIC 画面分片或卡死",
+                    adapter.friendly_name
+                )
+            },
+            guidance: tr(
+                "通常由隧道 VPN、PPPoE 嵌套或手动改小 MTU 导致。如非必要请保持默认 MTU（1500/1492），或关闭多余的虚拟网卡隧道。",
+                "Usually caused by nested VPN/PPPoE tunnels or manual MTU overrides. Restore default MTU (1500/1492) or disable extra tunnel adapters if video stalls.",
+            )
+            .into(),
+            actions: vec![FixAction::OpenNetworkAdapters],
+        });
+    }
+
     // 3. UDP & NAT hole-punching qualification
+    let egress_is_vlan = local.egress_adapter.as_ref().is_some_and(|a| a.is_vlan);
+    let cgnat_detected = !egress_is_vlan
+        && (local.egress_v4.is_some_and(is_cgnat_v4)
+            || global_v4.is_some_and(|g| is_cgnat_v4(*g.ip())));
+    let side_router_present = local.ipv6_detour.is_some() && local.ipv6_detour_tun.is_none();
     if !remote_configured {
         items.push(CheckItem {
             id: "nat",
@@ -2084,11 +2643,26 @@ fn build_report(
                         "IPv4 为对称 NAT，对端同为严格网络时无法通过 IPv4 建立 P2P 直连。本机 IPv6 当前可用，若对端同样具备 IPv6 即可直接连接；否则需借助自建中转。",
                         "IPv4 is Symmetric NAT, which fails against another strict NAT. Your IPv6 works, so you can connect directly if the peer also has IPv6; otherwise use a private relay.",
                     )
+                } else if cgnat_detected {
+                    tr(
+                        "检测到运营商级大内网 CGNAT（100.64.0.0/10）叠加对称 NAT，仅把光猫改桥接通常无法消除。建议开启 IPv6 直连、使用虚拟局域网（Tailscale/EasyTier）或配置自建中转。",
+                        "Carrier-grade NAT (CGNAT 100.64.0.0/10) with Symmetric NAT detected — router bridge mode alone cannot bypass ISP CGNAT. Enable IPv6, use Tailscale/EasyTier, or deploy a private relay.",
+                    )
+                } else if side_router_present {
+                    tr(
+                        "检测到局域网存在旁路由，IPv4 对称 NAT 可能是旁路由的 UDP 透明代理或上游宽带策略所致。可先在旁路由为本机放行 UDP 直连，或在主路由开启原生 IPv6 / 配置自建中转。",
+                        "A LAN side router is active; IPv4 Symmetric NAT may be caused by side-router UDP transparent proxying or ISP NAT. Try bypassing UDP transparent proxy for this PC, enabling native IPv6, or using a private relay.",
+                    )
                 } else {
                     tr(
                         "此为路由器或运营商 NAT 策略限制，本地软件无法修改。家庭宽带可在路由器开启 IPv6 或将光猫改为桥接模式；企业或校园网通常无法调整策略，建议在对端启用 IPv6、使用虚拟局域网（Tailscale/EasyTier）或配置自建中转。",
                         "Controlled by your router/ISP NAT — local tweaks cannot change it. On home broadband, enable IPv6 or router bridge mode; on corporate/campus networks, use IPv6 on both ends, Tailscale/EasyTier, or a private relay.",
                     )
+                };
+                let cgnat_tag = if cgnat_detected {
+                    tr(" · 处于运营商 CGNAT 大内网", " · ISP CGNAT 100.64.0.0/10")
+                } else {
+                    ""
                 };
                 items.push(CheckItem {
                     id: "nat",
@@ -2101,9 +2675,9 @@ fn build_report(
                     detail: global_v4
                         .map(|g| {
                             if is_en() {
-                                format!("External port changes per destination (sample: {g})")
+                                format!("External port changes per destination (sample: {g}{cgnat_tag})")
                             } else {
-                                format!("访问不同服务器时外网端口会变化（示例：{g}）")
+                                format!("访问不同服务器时外网端口会变化（示例：{g}{cgnat_tag}）")
                             }
                         })
                         .unwrap_or_default(),
@@ -2226,8 +2800,8 @@ fn build_report(
                     format!("出网 IPv6 经过虚拟网卡 {tun_name}（{src}），非本机公网地址")
                 },
                 guidance: tr(
-                    "本机代理软件开启了 TUN IPv6 接管，会导致 IPv6 直连握手失败，程序已自动回退到 IPv4。如需恢复 IPv6 直连，可在代理软件中关闭 TUN 的 IPv6，或为 remote-control.exe 配置直连规则。",
-                    "Your proxy TUN adapter hijacks IPv6 routing, which breaks direct IPv6 handshakes, so IPv6 was disabled automatically. Disable IPv6 in TUN settings or exclude remote-control.exe to restore IPv6 direct.",
+                    "最简单通用解法：在代理软件中关闭「TUN 模式」只留「系统代理」（本程序自动绕过系统代理）。若需保留 TUN，请在 TUN 设置中关闭 IPv6，或为 remote-control.exe 添加直连规则。",
+                    "Simplest fix: turn OFF TUN mode and keep System Proxy only (Remote Control bypasses system proxies). To keep TUN on, disable IPv6 in TUN settings or exclude remote-control.exe.",
                 )
                 .into(),
                 actions: vec![FixAction::CopyText {
@@ -2421,6 +2995,28 @@ fn build_report(
                 actions: vec![FixAction::AllowFirewall],
             });
         }
+        FirewallState::OutboundBlocked => {
+            items.push(CheckItem {
+                id: "firewall",
+                level: Level::Err,
+                title: tr(
+                    "Windows 防火墙默认阻止出站连接",
+                    "Windows Firewall blocks outbound traffic by default",
+                )
+                .into(),
+                detail: tr(
+                    "当前网络配置文件开启了「默认阻止出站」（常见于企业组策略），且尚未为本程序添加出站放行规则",
+                    "Active profile has Default Outbound Action = Block (common in enterprise GPO) with no outbound allow rule for this app",
+                )
+                .into(),
+                guidance: tr(
+                    "点击下方一键修复，自动为本程序添加入站与出站放行规则。",
+                    "Click below to add both inbound and outbound allow rules for this executable.",
+                )
+                .into(),
+                actions: vec![FixAction::AllowFirewall],
+            });
+        }
         FirewallState::MissingAllow => {
             items.push(CheckItem {
                 id: "firewall",
@@ -2476,7 +3072,54 @@ fn build_report(
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
+        if let Some(ws_err) = &p.ws_upgrade_err
+            && p.https_ms.is_some()
+        {
+            items.push(CheckItem {
+                id: "relay-own",
+                level: Level::Err,
+                title: if is_en() {
+                    format!("Private relay reverse proxy blocks WebSocket upgrade: {}", p.display_host)
+                } else {
+                    format!("自建中转反代未放行 WebSocket 升级：{}", p.display_host)
+                },
+                detail: if is_en() {
+                    format!("HTTPS /ping OK ({} ms), but {ws_err}", p.https_ms.unwrap_or(0))
+                } else {
+                    format!("HTTPS /ping 正常（{} ms），但 {ws_err}", p.https_ms.unwrap_or(0))
+                },
+                guidance: tr(
+                    "中转服务 /ping 可通但 /relay 协议升级被拒绝，常见于 Nginx / Caddy / 宝塔 / Cloudflare 反向代理未转发 Upgrade 和 Connection 头。请在反代配置中为 /relay 开启 WebSocket 升级（proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection \"upgrade\";），或直连 rc-relay 端口。",
+                    "The relay /ping endpoint responded, but WebSocket upgrade on /relay failed — typical when Nginx/Caddy/Cloudflare does not forward Upgrade/Connection headers. Enable WebSocket proxying for /relay or connect directly to rc-relay.",
+                )
+                .into(),
+                actions: vec![FixAction::JumpRelays],
+            });
+            continue;
+        }
         match (p.https_ms, qad_ms) {
+            (Some(h), Some(q)) if !p.is_lan_relay && q >= 200 && q >= h.saturating_mul(3) => {
+                items.push(CheckItem {
+                    id: "relay-own",
+                    level: Level::Warn,
+                    title: if is_en() {
+                        format!("Private relay UDP much slower than TCP (QoS / proxy detour): {}", p.display_host)
+                    } else {
+                        format!("自建中转 UDP 延迟异常偏高（疑似 QoS 限速或代理绕路）：{}", p.display_host)
+                    },
+                    detail: if is_en() {
+                        format!("TCP(HTTPS) {h} ms · UDP(7842) {q} ms (UDP is {}x slower)", q / h.max(1))
+                    } else {
+                        format!("TCP(HTTPS) {h} ms · UDP(7842) {q} ms（UDP 显著慢于 TCP）")
+                    },
+                    guidance: tr(
+                        "TCP 延迟正常但 UDP 延迟高出数倍，常见于运营商 UDP QoS 限速、旁路由透明代理仅转发了 UDP，或代理软件未放行 UDP 直连。如画面卡顿可检查旁路由/代理的 UDP 分流设置。",
+                        "TCP is fast while UDP is several times slower — typical of ISP UDP QoS throttling or a side-router/proxy detouring UDP only. Check UDP bypass rules if video stutters.",
+                    )
+                    .into(),
+                    actions: Vec::new(),
+                });
+            }
             (Some(h), Some(q)) => {
                 items.push(CheckItem {
                     id: "relay-own",
@@ -2783,32 +3426,50 @@ fn build_report(
     let summary = summary_parts.join(" · ");
 
     let mut raw_lines = Vec::new();
-    if let Some(ev4) = local.egress_v4 {
-        let aname = local
-            .egress_adapter
-            .as_ref()
-            .map(|a| a.friendly_name.as_str())
-            .unwrap_or("?");
-        raw_lines.push(format!("egress_v4={ev4} adapter={aname}"));
-    }
-    if let Some(p) = &local.primary_physical {
-        raw_lines.push(format!(
-            "physical={} gw={:?} fe80={} global_v6={}",
-            p.friendly_name,
-            p.gateway_v4,
-            p.has_link_local_v6,
-            p.global_v6s.len()
-        ));
-    }
-    if let Some(sp) = &local.system_proxy {
-        raw_lines.push(format!("system_proxy={sp} (ignored)"));
-    }
-    if let Some((h, ip)) = &fake_ip {
-        raw_lines.push(format!("fake_ip={h}->{ip}"));
-    }
+    raw_lines.push(format!(
+        "app=Remote Control v{} (Windows; iroh QUIC P2P + optional rc-relay TCP/7843 WebSocket & UDP/7842 QAD; auto-bypasses Windows System Proxy)",
+        crate::update::APP_VERSION
+    ));
+    raw_lines.push(format!(
+        "config=public_relays:{} lan_visible:{} own_relays:{}",
+        input.public_relays,
+        input.lan_visible,
+        own_probes.len()
+    ));
+    let egress_adapter_name = local
+        .egress_adapter
+        .as_ref()
+        .map(|a| a.friendly_name.as_str())
+        .unwrap_or("none");
+    let phys_mtu = local
+        .egress_adapter
+        .as_ref()
+        .or(local.primary_physical.as_ref())
+        .and_then(|a| a.mtu);
+    let phys_gw = local.primary_physical.as_ref().and_then(|a| a.gateway_v4);
+    raw_lines.push(format!(
+        "egress=v4:{:?} adapter:{} gw:{:?} mtu:{:?} cgnat:{} side_router:{} local_v6_count:{}",
+        local.egress_v4,
+        egress_adapter_name,
+        phys_gw,
+        phys_mtu,
+        cgnat_detected,
+        side_router_present,
+        local.all_global_v6.len()
+    ));
+    raw_lines.push(format!(
+        "proxy=sys_proxy:{:?} sys_brand:{:?} tun:{:?} split_tun:{:?} fake_ip:{:?} dns_sinkhole:{:?} vlans:[{}]",
+        local.system_proxy,
+        local.system_proxy.as_deref().and_then(identify_system_proxy_brand),
+        local.tun_adapter_name,
+        local.split_tun_adapter_name,
+        fake_ip.as_ref().map(|(h, ip)| format!("{h}->{ip}")),
+        dns_sinkhole.as_ref().map(|(h, ip)| format!("{h}->{ip}")),
+        local.virtual_lans.join(",")
+    ));
     if let Some(rep) = net_report {
         raw_lines.push(format!(
-            "iroh udp_v4={} udp_v6={} symmetric_v4={:?} symmetric_v6={:?} global_v4={:?} global_v6={:?} portal={:?}",
+            "nat_and_udp=udp_v4:{} udp_v6:{} sym_v4:{:?} sym_v6:{:?} global_v4:{:?} global_v6:{:?} captive:{:?}",
             rep.udp_v4,
             rep.udp_v6,
             rep.mapping_varies_by_dest_ipv4,
@@ -2819,9 +3480,36 @@ fn build_report(
         ));
     }
     raw_lines.push(format!(
-        "firewall={:?} profile={:?} ipv6_reg_disabled={} ipv6_detour={:?}",
-        local.firewall, local.net_profile, local.ipv6_reg_disabled, local.ipv6_detour
+        "security=firewall:{:?} profile:{:?} ipv6_reg_disabled:{} ipv6_detour:{:?} ipv6_detour_tun:{:?}",
+        local.firewall,
+        local.net_profile,
+        local.ipv6_reg_disabled,
+        local.ipv6_detour,
+        local.ipv6_detour_tun
     ));
+    for (i, p) in own_probes.iter().enumerate() {
+        let ws = match &p.ws_upgrade_err {
+            None if p.https_ms.is_some() => "ok".to_string(),
+            None => "skipped".to_string(),
+            Some(e) => format!("err({e})"),
+        };
+        raw_lines.push(format!(
+            "relay[{i}]={} https_ms={:?} qad_v4_ms={:?} qad_v6_ms={:?} ws_upgrade={} observed_v4={:?} lan={}",
+            p.display_host,
+            p.https_ms,
+            p.qad_v4_ms,
+            p.qad_v6_ms,
+            ws,
+            p.observed_v4,
+            p.is_lan_relay
+        ));
+    }
+    if input.public_relays {
+        raw_lines.push(format!(
+            "public_relay=best_https:{:?} best_qad_ms:{:?}",
+            pub_https_best, pub_qad_best
+        ));
+    }
 
     DoctorReport {
         level,
@@ -2895,6 +3583,7 @@ mod tests {
                 has_link_local_v6: true,
                 global_v6s: vec![],
                 gateway_v4: Some(Ipv4Addr::new(192, 168, 1, 1)),
+                mtu: Some(1500),
                 is_tun: false,
                 is_vlan: false,
             }),
@@ -2902,6 +3591,7 @@ mod tests {
             all_global_v6: vec![],
             virtual_lans: vec![],
             tun_adapter_name: None,
+            split_tun_adapter_name: None,
             ipv6_reg_disabled: false,
             ipv6_detour: None,
             ipv6_detour_tun: None,
@@ -2924,6 +3614,8 @@ mod tests {
             qad_v4_ms: Some(26),
             qad_v6_ms: None,
             https_err: None,
+            ws_upgrade_err: None,
+            observed_v4: None,
             is_lan_relay: false,
             v6_only_skipped_udp: false,
             v6_only_no_local_v6: false,
@@ -2940,6 +3632,8 @@ mod tests {
             qad_v4_ms: None,
             qad_v6_ms: None,
             https_err: None,
+            ws_upgrade_err: None,
+            observed_v4: None,
             is_lan_relay: true,
             v6_only_skipped_udp: false,
             v6_only_no_local_v6: false,
@@ -2961,6 +3655,7 @@ mod tests {
                 has_link_local_v6: false,
                 global_v6s: vec![],
                 gateway_v4: Some(Ipv4Addr::new(192, 168, 1, 1)),
+                mtu: Some(1500),
                 is_tun: false,
                 is_vlan: false,
             }),
@@ -2968,6 +3663,7 @@ mod tests {
             all_global_v6: vec![],
             virtual_lans: vec![],
             tun_adapter_name: Some("Meta (Wintun Userspace Tunnel)".into()),
+            split_tun_adapter_name: None,
             ipv6_reg_disabled: false,
             ipv6_detour: None,
             ipv6_detour_tun: None,
@@ -2988,7 +3684,10 @@ mod tests {
         let rep = build_report(
             &input,
             &local,
-            Some(("aps1-1.relay.n0.iroh.link".into(), Ipv4Addr::new(198, 18, 0, 12))),
+            Some(DnsAnomaly::FakeIp {
+                host: "aps1-1.relay.n0.iroh.link".into(),
+                ip: Ipv4Addr::new(198, 18, 0, 12),
+            }),
             Some(&nr),
             4,
             &[],
@@ -3043,6 +3742,7 @@ mod tests {
                 has_link_local_v6: true,
                 global_v6s: vec![v6],
                 gateway_v4: Some(Ipv4Addr::new(192, 168, 1, 1)),
+                mtu: Some(1500),
                 is_tun: false,
                 is_vlan: false,
             }),
@@ -3050,6 +3750,7 @@ mod tests {
             all_global_v6: vec![v6],
             virtual_lans: vec![],
             tun_adapter_name: None,
+            split_tun_adapter_name: None,
             ipv6_reg_disabled: false,
             ipv6_detour: None,
             ipv6_detour_tun: None,
@@ -3101,6 +3802,7 @@ mod tests {
                 has_link_local_v6: true,
                 global_v6s: vec![local_v6],
                 gateway_v4: Some(Ipv4Addr::new(192, 168, 1, 1)),
+                mtu: Some(1500),
                 is_tun: false,
                 is_vlan: false,
             }),
@@ -3108,6 +3810,7 @@ mod tests {
             all_global_v6: vec![local_v6],
             virtual_lans: vec![],
             tun_adapter_name: None,
+            split_tun_adapter_name: None,
             ipv6_reg_disabled: false,
             ipv6_detour: None,
             ipv6_detour_tun: None,
@@ -3158,6 +3861,8 @@ mod tests {
             qad_v4_ms: None,
             qad_v6_ms: None,
             https_err: Some("IPv6 only".into()),
+            ws_upgrade_err: None,
+            observed_v4: None,
             is_lan_relay: false,
             v6_only_skipped_udp: false,
             v6_only_no_local_v6: true,
@@ -3179,5 +3884,275 @@ mod tests {
         let r3 = rep3.items.iter().find(|i| i.id == "relay-own").unwrap();
         assert_eq!(r3.level, Level::Err);
         assert!(r3.guidance.contains("IPv6"));
+    }
+
+    #[test]
+    fn ws_upgrade_probe_distinguishes_101_from_broken_reverse_proxy() {
+        use std::io::{Read, Write};
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+        // Case 1: reverse proxy returns 400 Bad Request on /relay instead of 101 Switching Protocols.
+        let l_bad = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_bad = l_bad.local_addr().unwrap().port();
+        let h_bad = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = l_bad.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        let client_bad = build_ws_upgrade_client(None).unwrap();
+        let err = rt
+            .block_on(probe_one_ws_upgrade(client_bad, format!("http://127.0.0.1:{port_bad}/relay")))
+            .expect_err("400 must fail ws upgrade probe");
+        assert!(err.contains("400"), "expected 400 in error, got: {err}");
+        let _ = h_bad.join();
+
+        // Case 2: real relay / properly configured proxy returns 101 Switching Protocols.
+        let l_ok = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_ok = l_ok.local_addr().unwrap().port();
+        let h_ok = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = l_ok.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+                );
+            }
+        });
+        let client_ok = build_ws_upgrade_client(None).unwrap();
+        rt.block_on(probe_one_ws_upgrade(client_ok, format!("http://127.0.0.1:{port_ok}/relay")))
+            .expect("101 must pass ws upgrade probe");
+        let _ = h_ok.join();
+    }
+
+    #[test]
+    fn clock_skew_parser_detects_drift_and_ignores_normal_time() {
+        let base = parse_http_date_unix("Thu, 04 Dec 2026 10:00:00 GMT").expect("valid IMF-fixdate");
+        assert_eq!(clock_skew_mins_from_date_header("Thu, 04 Dec 2026 10:00:00 GMT", base + 120), None);
+        assert_eq!(clock_skew_mins_from_date_header("Thu, 04 Dec 2026 10:00:00 GMT", base + 900), Some(15));
+        assert_eq!(clock_skew_mins_from_date_header("Thu, 04 Dec 2026 10:00:00 GMT", base - 660), Some(11));
+        assert_eq!(parse_http_date_unix("not-a-date"), None);
+    }
+
+    #[test]
+    fn split_tunnel_outbound_firewall_and_ws_upgrade_report_accurately() {
+        let local = LocalEnv {
+            egress_v4: Some(Ipv4Addr::new(192, 168, 1, 10)),
+            egress_adapter: None,
+            primary_physical: Some(AdapterSummary {
+                friendly_name: "Ethernet".into(),
+                description: "Intel".into(),
+                ipv4s: vec![Ipv4Addr::new(192, 168, 1, 10)],
+                has_link_local_v6: true,
+                global_v6s: vec![],
+                gateway_v4: Some(Ipv4Addr::new(192, 168, 1, 1)),
+                mtu: Some(1500),
+                is_tun: false,
+                is_vlan: false,
+            }),
+            all_local_v4: vec![Ipv4Addr::new(192, 168, 1, 10)],
+            all_global_v6: vec![],
+            virtual_lans: vec!["EasyTier".into()],
+            tun_adapter_name: None,
+            split_tun_adapter_name: Some("Meta (Wintun)".into()),
+            ipv6_reg_disabled: false,
+            ipv6_detour: None,
+            ipv6_detour_tun: None,
+            system_proxy: None,
+            firewall: FirewallState::OutboundBlocked,
+            net_profile: NetProfileState::PrivateOrDomain,
+            router_url: None,
+        };
+        let input = DoctorInput {
+            public_relays: false,
+            lan_visible: true,
+            own_relays: vec![vec!["https://relay.example.com:7843/".parse().unwrap()]],
+        };
+        let mut nr = NetReport::default();
+        nr.udp_v4 = true;
+        nr.mapping_varies_by_dest_ipv4 = Some(false);
+        let own = vec![OwnRelayProbe {
+            display_host: "relay.example.com:7843".into(),
+            https_ms: Some(18),
+            qad_v4_ms: Some(19),
+            qad_v6_ms: None,
+            https_err: None,
+            ws_upgrade_err: Some("/relay 返回 HTTP 400（期望 101 WebSocket 升级）".into()),
+            observed_v4: None,
+            is_lan_relay: false,
+            v6_only_skipped_udp: false,
+            v6_only_no_local_v6: false,
+        }];
+        let rep = build_report(&input, &local, None, Some(&nr), 1, &own, None, None, 120);
+
+        let proxy = rep.items.iter().find(|i| i.id == "proxy").unwrap();
+        assert_eq!(proxy.level, Level::Ok, "split-tunnel TUN should not false-alarm");
+        assert!(proxy.detail.contains("EasyTier"));
+
+        let fw = rep.items.iter().find(|i| i.id == "firewall").unwrap();
+        assert_eq!(fw.level, Level::Err);
+        assert!(fw.actions.contains(&FixAction::AllowFirewall));
+
+        let relay = rep.items.iter().find(|i| i.id == "relay-own").unwrap();
+        assert_eq!(relay.level, Level::Err);
+        assert!(relay.detail.contains("400"));
+    }
+
+    #[test]
+    fn split_exit_cgnat_low_mtu_and_zero_rule_tun_guidance() {
+        assert!(is_cgnat_v4(Ipv4Addr::new(100, 64, 0, 1)));
+        assert!(is_cgnat_v4(Ipv4Addr::new(100, 127, 255, 254)));
+        assert!(!is_cgnat_v4(Ipv4Addr::new(100, 128, 0, 1)));
+
+        let low_mtu_adapter = AdapterSummary {
+            friendly_name: "PPPoE".into(),
+            description: "WAN Miniport".into(),
+            ipv4s: vec![Ipv4Addr::new(100, 64, 12, 34)],
+            has_link_local_v6: true,
+            global_v6s: vec![],
+            gateway_v4: Some(Ipv4Addr::new(100, 64, 0, 1)),
+            mtu: Some(1200),
+            is_tun: false,
+            is_vlan: false,
+        };
+        let local = LocalEnv {
+            egress_v4: Some(Ipv4Addr::new(100, 64, 12, 34)),
+            egress_adapter: Some(low_mtu_adapter.clone()),
+            primary_physical: Some(low_mtu_adapter),
+            all_local_v4: vec![Ipv4Addr::new(100, 64, 12, 34)],
+            all_global_v6: vec![],
+            virtual_lans: vec![],
+            tun_adapter_name: Some("Clash Meta (Wintun)".into()),
+            split_tun_adapter_name: None,
+            ipv6_reg_disabled: false,
+            ipv6_detour: None,
+            ipv6_detour_tun: None,
+            system_proxy: None,
+            firewall: FirewallState::Allowed,
+            net_profile: NetProfileState::PrivateOrDomain,
+            router_url: None,
+        };
+        let input = DoctorInput {
+            public_relays: true,
+            lan_visible: true,
+            own_relays: vec![vec!["https://sg-relay.example.com:7843/".parse().unwrap()]],
+        };
+        let mut nr = NetReport::default();
+        nr.udp_v4 = true;
+        nr.mapping_varies_by_dest_ipv4 = Some(true);
+        nr.global_v4 = Some("198.51.100.10:40001".parse().unwrap());
+        let own = vec![OwnRelayProbe {
+            display_host: "sg-relay.example.com:7843".into(),
+            https_ms: Some(35),
+            qad_v4_ms: Some(36),
+            qad_v6_ms: None,
+            https_err: None,
+            ws_upgrade_err: None,
+            observed_v4: Some(Ipv4Addr::new(203, 0, 113, 99)),
+            is_lan_relay: false,
+            v6_only_skipped_udp: false,
+            v6_only_no_local_v6: false,
+        }];
+        let rep = build_report(&input, &local, None, Some(&nr), 4, &own, None, None, 150);
+
+        let proxy = rep.items.iter().find(|i| i.id == "proxy").unwrap();
+        assert!(
+            proxy.guidance.contains("系统代理") || proxy.guidance.contains("System Proxy"),
+            "TUN guidance should lead with zero-rule System Proxy switch"
+        );
+
+        let split = rep.items.iter().find(|i| i.id == "split-exit").expect("split-exit item");
+        assert_eq!(split.level, Level::Warn);
+        assert!(split.detail.contains("198.51.100.10") && split.detail.contains("203.0.113.99"));
+
+        let mtu = rep.items.iter().find(|i| i.id == "mtu").expect("mtu item");
+        assert_eq!(mtu.level, Level::Warn);
+        assert!(mtu.title.contains("1200"));
+
+        let nat = rep.items.iter().find(|i| i.id == "nat").unwrap();
+        assert!(nat.detail.contains("CGNAT") || nat.guidance.contains("CGNAT"));
+    }
+
+    #[test]
+    fn dns_sinkhole_dual_proxy_tun_and_udp_qos_asymmetry_detected() {
+        assert!(is_sinkhole_ip(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0))));
+        assert!(is_sinkhole_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
+        assert!(is_sinkhole_ip(IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
+        assert!(!is_sinkhole_ip(IpAddr::V4(Ipv4Addr::new(183, 16, 14, 180))));
+        assert_eq!(identify_system_proxy_brand("127.0.0.1:7897"), Some("Clash Verge / Mihomo"));
+        assert_eq!(identify_system_proxy_brand("127.0.0.1:10808"), Some("v2rayN"));
+
+        let local = LocalEnv {
+            egress_v4: Some(Ipv4Addr::new(192, 168, 1, 10)),
+            egress_adapter: None,
+            primary_physical: Some(AdapterSummary {
+                friendly_name: "Ethernet".into(),
+                description: "Intel".into(),
+                ipv4s: vec![Ipv4Addr::new(192, 168, 1, 10)],
+                has_link_local_v6: true,
+                global_v6s: vec![],
+                gateway_v4: Some(Ipv4Addr::new(192, 168, 1, 1)),
+                mtu: Some(1500),
+                is_tun: false,
+                is_vlan: false,
+            }),
+            all_local_v4: vec![Ipv4Addr::new(192, 168, 1, 10)],
+            all_global_v6: vec![],
+            virtual_lans: vec![],
+            tun_adapter_name: Some("Meta (Wintun)".into()),
+            split_tun_adapter_name: None,
+            ipv6_reg_disabled: false,
+            ipv6_detour: None,
+            ipv6_detour_tun: None,
+            system_proxy: Some("127.0.0.1:7897".into()),
+            firewall: FirewallState::Allowed,
+            net_profile: NetProfileState::PrivateOrDomain,
+            router_url: None,
+        };
+        let input = DoctorInput {
+            public_relays: false,
+            lan_visible: true,
+            own_relays: vec![vec!["https://sg.example.com:7843/".parse().unwrap()]],
+        };
+        let mut nr = NetReport::default();
+        nr.udp_v4 = true;
+        nr.mapping_varies_by_dest_ipv4 = Some(false);
+        let own = vec![OwnRelayProbe {
+            display_host: "sg.example.com:7843".into(),
+            https_ms: Some(32),
+            qad_v4_ms: Some(290),
+            qad_v6_ms: None,
+            https_err: None,
+            ws_upgrade_err: None,
+            observed_v4: None,
+            is_lan_relay: false,
+            v6_only_skipped_udp: false,
+            v6_only_no_local_v6: false,
+        }];
+        let rep = build_report(
+            &input,
+            &local,
+            Some(DnsAnomaly::Sinkhole {
+                host: "sg.example.com".into(),
+                ip: IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)),
+            }),
+            Some(&nr),
+            1,
+            &own,
+            None,
+            None,
+            180,
+        );
+        let sink = rep.items.iter().find(|i| i.id == "dns-sinkhole").expect("sinkhole item");
+        assert_eq!(sink.level, Level::Err);
+        assert!(sink.detail.contains("0.0.0.0"));
+
+        let proxy = rep.items.iter().find(|i| i.id == "proxy").unwrap();
+        assert!(proxy.guidance.contains("Clash Verge / Mihomo"));
+
+        let relay = rep.items.iter().find(|i| i.id == "relay-own").unwrap();
+        assert_eq!(relay.level, Level::Warn);
+        assert!(relay.detail.contains("290"));
     }
 }

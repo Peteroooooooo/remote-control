@@ -3,9 +3,8 @@
 //! below it the picture, a child window the render thread draws into (see
 //! present.rs). Mouse events on the picture and keyboard events in the
 //! window go to the host.
-//! While the window is in full screen, has focus and input is captured, a
-//! low-level keyboard hook sends system keys (Win, Alt+Tab, Ctrl+Esc) to the
-//! host too; in windowed mode system keys and local global hotkeys stay local.
+//! While the window has focus and input is captured, a low-level keyboard
+//! hook sends system keys (Win, Alt+Tab, Ctrl+Esc) to the host too.
 //! Ctrl+Alt+Shift+Q closes the window (Alt+F4 goes to the host);
 //! Ctrl+Alt+Shift+Z releases keyboard and mouse until the picture is clicked;
 //! Ctrl+Alt+Shift+Left / Right / 1..9 switch the host's display;
@@ -27,7 +26,8 @@ use windows::{
         Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::Gdi::{
             BLACK_BRUSH, BeginPaint, ClientToScreen, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, HBRUSH,
-            InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
+            InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT,
+            ScreenToClient,
         },
         System::{LibraryLoader::GetModuleHandleW, Threading::{AttachThreadInput, GetCurrentThreadId}},
         UI::{
@@ -36,8 +36,9 @@ use windows::{
                 GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTDEVICE_FLAGS,
                 RAWINPUTHEADER, RID_INPUT, RIDEV_REMOVE, RIM_TYPEMOUSE, RegisterRawInputDevices,
                 KeyboardAndMouse::{
-                    GetAsyncKeyState, GetFocus, GetKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, ReleaseCapture,
-                    SetCapture, SetFocus, VK_CONTROL, VK_END, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+                    GetAsyncKeyState, GetCapture, GetFocus, GetKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
+                    ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_END, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN,
+                    VK_SHIFT,
                 },
             },
             WindowsAndMessaging::*,
@@ -61,6 +62,8 @@ pub struct WindowState {
     /// Size of the streamed picture, for mapping the pointer.
     pub stream: Mutex<(u32, u32)>,
     pub closed: AtomicBool,
+    /// Whether the viewer window currently has input focus (gates gamepad polling).
+    pub focused: Arc<AtomicBool>,
     input: bool,
     /// Keyboard and mouse go to the host (until Ctrl+Alt+Shift+Z).
     captured: AtomicBool,
@@ -79,6 +82,7 @@ impl WindowState {
             ctrl,
             stream: Mutex::new(stream),
             closed: AtomicBool::new(false),
+            focused: Arc::new(AtomicBool::new(input)),
             input,
             captured: AtomicBool::new(input),
             hook_test,
@@ -591,15 +595,26 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
         AdjustWindowRectEx(&mut r, style, false, WINDOW_EX_STYLE::default())?;
         // The title bar is client area: no frame above it, only below.
         let caption = crate::toolbar::CAPTION * GetDpiForSystem().max(96) as i32 / 96;
+        let default_w = r.right - r.left;
+        let default_h = caption + h + (r.bottom - h);
+        let pref_device = active_window_pref_device();
+        *PREF_DEVICE.lock().unwrap_or_else(|e| e.into_inner()) = pref_device.clone();
+        let saved_pref = pref_device.as_deref().and_then(load_window_pref);
+        let (win_x, win_y, win_w, win_h, start_maximized) = if let Some(pref) = saved_pref {
+            let clamped = clamp_pref_to_nearest_monitor(pref);
+            (clamped.left, clamped.top, clamped.right - clamped.left, clamped.bottom - clamped.top, pref.maximized)
+        } else {
+            (CW_USEDEFAULT, CW_USEDEFAULT, default_w, default_h, false)
+        };
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             class,
             &HSTRING::from(title),
             style,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            r.right - r.left,
-            caption + h + (r.bottom - h),
+            win_x,
+            win_y,
+            win_w,
+            win_h,
             None,
             None,
             Some(inst.into()),
@@ -628,19 +643,174 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
         crate::toolbar::create(hwnd);
         place_picture(hwnd);
         set_title(hwnd, title);
-        bring_to_foreground(hwnd);
+        bring_to_foreground(hwnd, start_maximized);
         Ok(pic)
     }
+}
+
+/// Per-device viewer window placement kept in `%APPDATA%\remote-control\window.txt`:
+/// `<device_id>\t<left>\t<top>\t<right>\t<bottom>\t<maximized 0|1>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WindowPref {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    maximized: bool,
+}
+
+const MIN_SAVED_WIN_W: i32 = 320;
+const MIN_SAVED_WIN_H: i32 = 240;
+
+static PREF_DEVICE: Mutex<Option<String>> = Mutex::new(None);
+
+fn window_pref_path() -> PathBuf {
+    crate::net::default_key_path().with_file_name("window.txt")
+}
+
+fn active_window_pref_device() -> Option<String> {
+    if cfg!(feature = "preview") {
+        return None;
+    }
+    crate::quality::current_device_id().filter(|d| !d.is_empty() && d != "preview-device")
+}
+
+fn parse_window_pref_line(line: &str) -> Option<(&str, WindowPref)> {
+    let f: Vec<&str> = line.trim_end().split('\t').collect();
+    if f.len() != 6 || f[0].is_empty() {
+        return None;
+    }
+    let left: i32 = f[1].parse().ok()?;
+    let top: i32 = f[2].parse().ok()?;
+    let right: i32 = f[3].parse().ok()?;
+    let bottom: i32 = f[4].parse().ok()?;
+    let maximized = match f[5] {
+        "0" => false,
+        "1" => true,
+        _ => return None,
+    };
+    if right - left < MIN_SAVED_WIN_W || bottom - top < MIN_SAVED_WIN_H {
+        return None;
+    }
+    Some((f[0], WindowPref { left, top, right, bottom, maximized }))
+}
+
+fn format_window_pref_line(device: &str, p: WindowPref) -> String {
+    format!("{device}\t{}\t{}\t{}\t{}\t{}", p.left, p.top, p.right, p.bottom, p.maximized as u8)
+}
+
+fn load_window_pref_from(path: &std::path::Path, device: &str) -> Option<WindowPref> {
+    let text = std::fs::read_to_string(path).ok()?;
+    text.lines().filter_map(parse_window_pref_line).find(|(d, _)| *d == device).map(|(_, p)| p)
+}
+
+fn load_window_pref(device: &str) -> Option<WindowPref> {
+    load_window_pref_from(&window_pref_path(), device)
+}
+
+fn save_window_pref_to(path: &std::path::Path, device: &str, pref: WindowPref) {
+    if device.is_empty() || pref.right - pref.left < MIN_SAVED_WIN_W || pref.bottom - pref.top < MIN_SAVED_WIN_H {
+        return;
+    }
+    let mut entries: Vec<(String, WindowPref)> = std::fs::read_to_string(path)
+        .ok()
+        .map(|text| {
+            text.lines()
+                .filter_map(parse_window_pref_line)
+                .map(|(d, p)| (d.to_string(), p))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some((_, existing)) = entries.iter_mut().find(|(d, _)| d == device) {
+        if *existing == pref {
+            return;
+        }
+        *existing = pref;
+    } else {
+        entries.push((device.to_string(), pref));
+    }
+    let mut out = String::new();
+    for (d, p) in entries {
+        out.push_str(&format_window_pref_line(&d, p));
+        out.push('\n');
+    }
+    if let Err(e) = crate::store::write_atomic(path, out.as_bytes()) {
+        log!("window pref save: {e:#}");
+    }
+}
+
+/// Clamps a saved window rectangle into `work` (the active monitor's work area)
+/// so unplugging an external monitor never spawns an off-screen window.
+fn clamp_rect_to_work_area(rc: RECT, work: RECT) -> RECT {
+    let work_w = (work.right - work.left).max(1);
+    let work_h = (work.bottom - work.top).max(1);
+    let min_w = MIN_SAVED_WIN_W.min(work_w);
+    let min_h = MIN_SAVED_WIN_H.min(work_h);
+    let w = (rc.right - rc.left).clamp(min_w, work_w);
+    let h = (rc.bottom - rc.top).clamp(min_h, work_h);
+    let max_left = (work.right - w).max(work.left);
+    let max_top = (work.bottom - h).max(work.top);
+    let left = rc.left.clamp(work.left, max_left);
+    let top = rc.top.clamp(work.top, max_top);
+    RECT { left, top, right: left + w, bottom: top + h }
+}
+
+fn clamp_pref_to_nearest_monitor(pref: WindowPref) -> RECT {
+    let saved = RECT { left: pref.left, top: pref.top, right: pref.right, bottom: pref.bottom };
+    unsafe {
+        let mon = MonitorFromRect(&saved, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return clamp_rect_to_work_area(saved, mi.rcWork);
+        }
+    }
+    saved
+}
+
+fn save_current_window_pref(hwnd: HWND) {
+    let full_wp = FULL.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let Some(device) = PREF_DEVICE.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return;
+    };
+    let wp = if let Some(saved_wp) = full_wp {
+        saved_wp
+    } else {
+        let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        if unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_err() {
+            return;
+        }
+        wp
+    };
+    // `rcNormalPosition` is in workspace coordinates; convert to screen coordinates
+    // so top/left taskbars do not cause drift across sessions.
+    let mut rc = wp.rcNormalPosition;
+    unsafe {
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(mon, &mut mi).as_bool() {
+            let dx = mi.rcWork.left - mi.rcMonitor.left;
+            let dy = mi.rcWork.top - mi.rcMonitor.top;
+            rc.left += dx;
+            rc.right += dx;
+            rc.top += dy;
+            rc.bottom += dy;
+        }
+    }
+    let maximized = wp.showCmd == SW_SHOWMAXIMIZED.0 as u32
+        || (wp.showCmd == SW_SHOWMINIMIZED.0 as u32 && (wp.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0);
+    let pref = WindowPref { left: rc.left, top: rc.top, right: rc.right, bottom: rc.bottom, maximized };
+    save_window_pref_to(&window_pref_path(), &device, pref);
 }
 
 /// Shows the newly created session window in front: passes through `STARTUPINFO`,
 /// asks Windows for foreground focus, and if Windows' foreground lock blocks it
 /// (e.g. user switched apps while waiting for remote consent), briefly attaches
 /// to the foreground thread or bounces topmost Z-order so it never opens behind.
-fn bring_to_foreground(hwnd: HWND) {
+fn bring_to_foreground(hwnd: HWND, maximized: bool) {
     unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        let show_cmd = if maximized { SW_SHOWMAXIMIZED } else { SW_SHOW };
+        let _ = ShowWindow(hwnd, show_cmd);
+        let _ = ShowWindow(hwnd, show_cmd);
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
         if GetForegroundWindow() == hwnd {
@@ -787,9 +957,6 @@ fn toggle_fullscreen_on_ui(hwnd: HWND) {
     unsafe {
         match before {
             Some(wp) => {
-                send(Msg::ReleaseAll);
-                ROUTER.with_borrow_mut(KeyRouter::clear);
-                remove_hook();
                 SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VISIBLE).0 as isize);
                 let _ = SetWindowPlacement(hwnd, &wp);
                 let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
@@ -868,11 +1035,21 @@ fn hook_on() -> bool {
     HOOK.get().is_some()
 }
 
-/// Low-level keyboard hook is only active in full screen (like Windows mstsc):
-/// windowed mode leaves `Win`, `Alt+Tab`, and local global hotkeys to this PC.
-fn should_install_hook(captured: bool, is_fullscreen: bool) -> bool {
-    captured && is_fullscreen
+/// Low-level keyboard hook is active whenever input is captured and the viewer
+/// window has focus (both windowed and full screen), so Win / Alt+Tab / remote
+/// shortcuts work seamlessly until focus leaves the window or Ctrl+Alt+Shift+Z.
+fn should_install_hook(captured: bool, _is_fullscreen: bool) -> bool {
+    captured
 }
+
+/// Logical pixels from the top edge of the fullscreen picture where the local
+/// arrow is always kept visible even when the host requests `Msg::CursorHidden`,
+/// so the user can never fly blind while reaching the top fullscreen pill.
+const FULLSCREEN_TOP_CURSOR_SAFE_PX: i32 = 20;
+
+/// Win32 `wParam` bitmask for all mouse buttons (`MK_LBUTTON | MK_RBUTTON |
+/// MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2`).
+const MOUSE_BUTTONS_MASK: usize = 0x73;
 
 /// Only hide the local pointer on `Msg::CursorHidden` in full screen; windowed
 /// mode falls back to the local arrow so the user never flies blind.
@@ -1076,8 +1253,20 @@ fn handle_raw_input(lparam: LPARAM) {
 
 /// In windowed mode (hook off), keep `Win` and `Win+<key>` chords local so
 /// pressing `Win`, `Win+D`, or `Win+Shift+S` never leaks a Start Menu tap to the host.
+#[allow(dead_code)]
 fn is_local_win_chord(vk: u32, pressed: bool, win_down: bool) -> bool {
     vk == VK_LWIN.0 as u32 || vk == VK_RWIN.0 as u32 || (pressed && win_down)
+}
+
+fn should_hide_cursor_at(is_fullscreen: bool, cursor_y_in_pic: Option<i32>, top_safe_px: i32) -> bool {
+    if !should_hide_cursor(is_fullscreen) {
+        return false;
+    }
+    !matches!(cursor_y_in_pic, Some(y) if y <= top_safe_px)
+}
+
+fn should_release_mouse_capture(has_capture: bool, buttons_mask: usize) -> bool {
+    has_capture && (buttons_mask & MOUSE_BUTTONS_MASK) == 0
 }
 
 fn install_hook() {
@@ -1120,7 +1309,7 @@ fn capture() {
     refresh_cursor(pic);
 }
 
-fn release_mouse_capture() {
+pub fn release_mouse_capture() {
     RELEASING_CAPTURE.set(true);
     unsafe {
         let _ = ReleaseCapture();
@@ -1140,6 +1329,7 @@ fn release() {
     disengage_mouse_lock();
     send(Msg::ReleaseAll);
     ROUTER.with_borrow_mut(KeyRouter::clear);
+    SKIP_UP.set(0);
     remove_hook();
     release_mouse_capture();
     log!("input released");
@@ -1154,6 +1344,12 @@ pub fn release_remote_keys() {
     ROUTER.with_borrow_mut(KeyRouter::clear);
 }
 
+fn set_focused(on: bool) {
+    if let Some(s) = STATE.get() {
+        s.focused.store(on && s.input, Ordering::Release);
+    }
+}
+
 /// The session window lost foreground/activation: release held input, clear
 /// local hook/capture, and restore captured state so switching back resumes control.
 /// Toolbar popups stay open (they are owned non-topmost windows, so other apps
@@ -1161,8 +1357,10 @@ pub fn release_remote_keys() {
 fn deactivate() {
     MOUSE_LOCK_MANUAL.store(false, Ordering::Relaxed);
     disengage_mouse_lock();
+    set_focused(false);
     send(Msg::ReleaseAll);
     ROUTER.with_borrow_mut(KeyRouter::clear);
+    SKIP_UP.set(0);
     remove_hook();
     release_mouse_capture();
     if let Some(s) = STATE.get()
@@ -1206,7 +1404,27 @@ fn remote_hcursor() -> (Option<Option<HCURSOR>>, Vec<HCURSOR>) {
     let mut to_destroy = drain_evicted_built(&evicted);
     let id = match c.shown {
         Shown::Local => return (None, to_destroy),
-        Shown::Hidden => return (if should_hide_cursor(fullscreen()) { Some(None) } else { None }, to_destroy),
+        Shown::Hidden => {
+            let pic = picture();
+            let (cursor_y, safe_px) = if !pic.is_invalid() {
+                let mut pt = windows::Win32::Foundation::POINT::default();
+                let y = unsafe {
+                    if GetCursorPos(&mut pt).is_ok() && ScreenToClient(pic, &mut pt).as_bool() {
+                        Some(pt.y)
+                    } else {
+                        None
+                    }
+                };
+                let dpi = unsafe { GetDpiForWindow(pic) }.max(96) as i32;
+                (y, FULLSCREEN_TOP_CURSOR_SAFE_PX * dpi / 96)
+            } else {
+                (None, FULLSCREEN_TOP_CURSOR_SAFE_PX)
+            };
+            return (
+                if should_hide_cursor_at(fullscreen(), cursor_y, safe_px) { Some(None) } else { None },
+                to_destroy,
+            );
+        }
         Shown::Remote(id) => id,
     };
     let stream = STATE.get().map(|s| *s.stream.lock().unwrap()).unwrap_or((1, 1));
@@ -1305,7 +1523,7 @@ fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
     let test = STATE.get().is_some_and(|s| s.hook_test) && kb.dwExtraInfo == HOOK_TEST_MARK;
     // Injected events include a host on this same computer replaying our own
     // keys; sending them again would loop.
-    if (kb.flags.0 & (LLKHF_INJECTED.0 | LLKHF_LOWER_IL_INJECTED.0) != 0 && !test) || !active() || !fullscreen() {
+    if (kb.flags.0 & (LLKHF_INJECTED.0 | LLKHF_LOWER_IL_INJECTED.0) != 0 && !test) || !active() {
         return false;
     }
     let down = kb.flags.0 & LLKHF_UP.0 == 0;
@@ -1444,9 +1662,6 @@ fn key(wparam: WPARAM, lparam: LPARAM, pressed: bool) -> bool {
     if hook_on() {
         return true;
     }
-    if is_local_win_chord(vk, pressed, down(VK_LWIN) || down(VK_RWIN)) {
-        return false;
-    }
     if hotkey && vk == 'Z' as u32 {
         release();
         return true;
@@ -1568,9 +1783,19 @@ unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             handle_raw_input(lparam);
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
-        WM_MOUSEMOVE => mouse_move(hwnd, lparam),
+        WM_MOUSEMOVE => {
+            if should_release_mouse_capture(unsafe { GetCapture() } == hwnd, wparam.0) {
+                release_mouse_capture();
+            }
+            mouse_move(hwnd, lparam);
+        }
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP
         | WM_XBUTTONDOWN | WM_XBUTTONUP => {
+            if matches!(msg, WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP)
+                && should_release_mouse_capture(unsafe { GetCapture() } == hwnd, wparam.0)
+            {
+                release_mouse_capture();
+            }
             if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
                 if crate::toolbar::dismiss() {
                     let bit = match msg {
@@ -1638,11 +1863,14 @@ unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         WM_SETFOCUS => {
             install_hook();
             sync_mouse_lock();
+            set_focused(true);
         }
         WM_KILLFOCUS => {
             disengage_mouse_lock();
+            set_focused(false);
             send(Msg::ReleaseAll);
             ROUTER.with_borrow_mut(KeyRouter::clear);
+            SKIP_UP.set(0);
             remove_hook();
             release_mouse_capture();
             refresh_cursor(hwnd);
@@ -1651,6 +1879,7 @@ unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             if !RELEASING_CAPTURE.get() && STATE.get().is_some_and(|s| s.input) {
                 send(Msg::ReleaseAll);
                 ROUTER.with_borrow_mut(KeyRouter::clear);
+                SKIP_UP.set(0);
             }
         }
         WM_SETCURSOR => {
@@ -1800,6 +2029,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if (wparam.0 & 0xffff) as u32 == WA_INACTIVE {
                 deactivate();
             } else {
+                set_focused(true);
                 refresh_cursor(picture());
             }
             invalidate_caption(hwnd);
@@ -1868,6 +2098,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_DESTROY => {
             MOUSE_LOCK_MANUAL.store(false, Ordering::Relaxed);
             disengage_mouse_lock();
+            save_current_window_pref(hwnd);
             remove_hook();
             *RESIZE_WAKE.lock().unwrap() = None;
             WINDOW.store(0, Ordering::Relaxed);
@@ -1892,8 +2123,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 #[cfg(test)]
 mod tests {
     use super::{
-        is_local_win_chord, should_hide_cursor, should_install_hook, should_lock_mouse, split_raw_delta,
-        viewer_cursor_target_size,
+        is_local_win_chord, should_hide_cursor, should_hide_cursor_at, should_install_hook, should_lock_mouse,
+        should_release_mouse_capture, split_raw_delta, viewer_cursor_target_size,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LWIN, VK_RWIN};
 
@@ -1923,23 +2154,83 @@ mod tests {
     }
 
     #[test]
-    fn windowed_mode_keeps_hook_off_and_cursor_visible() {
-        assert!(!should_install_hook(true, false));
+    fn hook_installs_whenever_captured_and_windowed_keeps_cursor_visible() {
+        assert!(should_install_hook(true, false));
         assert!(!should_install_hook(false, true));
         assert!(should_install_hook(true, true));
 
         assert!(!should_hide_cursor(false));
         assert!(should_hide_cursor(true));
+    }
 
-        let lwin = VK_LWIN.0 as u32;
-        let rwin = VK_RWIN.0 as u32;
-        assert!(is_local_win_chord(lwin, true, false));
-        assert!(is_local_win_chord(lwin, false, false));
-        assert!(is_local_win_chord(rwin, true, false));
-        assert!(is_local_win_chord('S' as u32, true, true));
-        // Key releases of non-Win keys still pass through so held remote keys never stick.
-        assert!(!is_local_win_chord('S' as u32, false, true));
-        assert!(!is_local_win_chord('S' as u32, true, false));
+    #[test]
+    fn window_pref_round_trip_and_isolation() {
+        let dir = std::env::temp_dir().join(format!("rc-winpref-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("window.txt");
+        let _ = std::fs::remove_file(&path);
+
+        let p1 = super::WindowPref { left: 100, top: 80, right: 1380, bottom: 800, maximized: false };
+        let p2 = super::WindowPref { left: 2000, top: 40, right: 3280, bottom: 900, maximized: true };
+        super::save_window_pref_to(&path, "host-a", p1);
+        super::save_window_pref_to(&path, "host-b", p2);
+
+        assert_eq!(super::load_window_pref_from(&path, "host-a"), Some(p1));
+        assert_eq!(super::load_window_pref_from(&path, "host-b"), Some(p2));
+        assert_eq!(super::load_window_pref_from(&path, "host-c"), None);
+
+        // Updating host-a keeps host-b untouched.
+        let p1_new = super::WindowPref { left: 200, top: 120, right: 1400, bottom: 840, maximized: true };
+        super::save_window_pref_to(&path, "host-a", p1_new);
+        assert_eq!(super::load_window_pref_from(&path, "host-a"), Some(p1_new));
+        assert_eq!(super::load_window_pref_from(&path, "host-b"), Some(p2));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clamp_rect_keeps_disconnected_and_oversized_windows_visible() {
+        let work = windows::Win32::Foundation::RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+
+        // Window previously on an unplugged right-hand external monitor.
+        let offscreen = windows::Win32::Foundation::RECT { left: 2560, top: 100, right: 3840, bottom: 900 };
+        let clamped = super::clamp_rect_to_work_area(offscreen, work);
+        assert_eq!(clamped.right - clamped.left, 1280);
+        assert_eq!(clamped.bottom - clamped.top, 800);
+        assert!(clamped.left >= work.left && clamped.right <= work.right);
+        assert!(clamped.top >= work.top && clamped.bottom <= work.bottom);
+
+        // Window larger than current laptop screen shrinks to fit work area.
+        let huge = windows::Win32::Foundation::RECT { left: -500, top: -200, right: 3000, bottom: 2000 };
+        let shrunk = super::clamp_rect_to_work_area(huge, work);
+        assert_eq!(shrunk.left, 0);
+        assert_eq!(shrunk.top, 0);
+        assert_eq!(shrunk.right, 1920);
+        assert_eq!(shrunk.bottom, 1040);
+    }
+
+    #[test]
+    fn mouse_capture_releases_whenever_no_buttons_are_held() {
+        assert!(!should_release_mouse_capture(false, 0));
+        assert!(!should_release_mouse_capture(false, 0x01));
+        assert!(should_release_mouse_capture(true, 0));
+        assert!(should_release_mouse_capture(true, 0x04 | 0x08));
+        for bit in [0x01usize, 0x02, 0x10, 0x20, 0x40] {
+            assert!(!should_release_mouse_capture(true, bit), "button bit {bit:#x} must keep capture");
+            assert!(!should_release_mouse_capture(true, bit | 0x0C));
+        }
+    }
+
+    #[test]
+    fn fullscreen_hidden_cursor_stays_visible_in_top_safe_zone() {
+        assert!(!should_hide_cursor_at(false, Some(0), 20));
+        assert!(!should_hide_cursor_at(false, Some(500), 20));
+        assert!(!should_hide_cursor_at(false, None, 20));
+        assert!(!should_hide_cursor_at(true, Some(-2), 20));
+        assert!(!should_hide_cursor_at(true, Some(0), 20));
+        assert!(!should_hide_cursor_at(true, Some(20), 20));
+        assert!(should_hide_cursor_at(true, Some(21), 20));
+        assert!(should_hide_cursor_at(true, None, 20));
     }
 
     #[test]

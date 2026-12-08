@@ -27,6 +27,8 @@ interface NativeCallback {
     fun onCursorPos(visible: Boolean, x: Int, y: Int)
     fun onVdriverStatus(status: Int, error: String)
     fun onVdisplayError(message: String)
+    fun onGamepadRumble(slot: Int, largeMotor: Int, smallMotor: Int)
+    fun onGamepadDriverStatus(status: Int, error: String)
     fun onPrivacyScreenState(on: Boolean, error: String, allowed: Boolean)
     fun onVdisplayPref(prefJson: String)
     fun onRouteChanged(relayOnly: Boolean)
@@ -71,6 +73,7 @@ object RcNative {
     external fun nativeDisconnect()
     external fun nativeSelectMonitor(index: Int)
     external fun nativeFocusWindow(hwnd: Long)
+    external fun nativeMoveWindowToMonitor(hwnd: Long, monitor: Int)
     external fun nativeCreateVirtualDisplay(
         idHex: String,
         followController: Boolean,
@@ -82,8 +85,11 @@ object RcNative {
     )
     external fun nativeCloseVirtualDisplay(id: String)
     external fun nativeInstallVirtualDisplayDriver()
+    external fun nativeInstallGamepadDriver()
     external fun nativeSetPrivacyScreen(on: Boolean)
     external fun nativeSetAutoPrivacy(idHex: String, on: Boolean)
+    external fun nativeSetLockOnDisconnect(idHex: String, on: Boolean)
+    external fun nativeSendLockOnDisconnect(on: Boolean)
     const val WIN_WATCH_OFF = 0
     const val WIN_WATCH_LIST = 1
     const val WIN_WATCH_FULL = 2
@@ -110,6 +116,17 @@ object RcNative {
         tiltX: Int,
         tiltY: Int,
         flags: Int,
+    )
+    external fun nativeSendGamepadState(
+        slot: Int,
+        activeMask: Int,
+        buttons: Int,
+        lt: Int,
+        rt: Int,
+        lx: Int,
+        ly: Int,
+        rx: Int,
+        ry: Int,
     )
     external fun nativeSendWheel(delta: Int, horizontal: Boolean)
     external fun nativeSendKey(scan: Int, down: Boolean)

@@ -4,7 +4,6 @@ use std::{
     collections::BTreeMap,
     future::poll_fn,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    pin::pin,
     task::Poll,
     time::{Duration, Instant},
 };
@@ -88,19 +87,25 @@ pub fn iroh_v4_port(ep: &Endpoint) -> u16 {
 /// Answers `RCD1` LAN discovery queries on UDP port [`PORT`] until `ep` closes.
 /// Calls `answer(asker)` per query; returning `Some((name, form))` sends a reply
 /// carrying the endpoint's live IPv4 port.
+///
+/// Retries binding with bounded backoff until `ep` closes so transient port
+/// contention (e.g. during `renew()` or service handoff) never permanently
+/// disables LAN discovery for the lifetime of the process.
 pub async fn respond_until_closed<F>(ep: Endpoint, answer: F) -> std::io::Result<()>
 where
     F: Fn(Option<PublicKey>) -> Option<(String, u8)> + Send + Sync,
 {
-    let mut tries = 0u8;
+    let mut backoff = Duration::from_millis(300);
     let sock = loop {
         match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, PORT)).await {
             Ok(s) => break s,
-            Err(_) if tries < 10 => {
-                tries += 1;
-                tokio::time::sleep(Duration::from_millis(300)).await;
+            Err(_) => {
+                tokio::select! {
+                    _ = ep.closed() => return Ok(()),
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(5));
             }
-            Err(e) => return Err(e),
         }
     };
     respond_on_socket(sock, ep, answer).await;
@@ -112,21 +117,12 @@ where
     F: Fn(Option<PublicKey>) -> Option<(String, u8)> + Send + Sync,
 {
     let id = ep.id();
-    let mut closed = pin!(ep.closed());
     let mut buf = [0u8; 512];
     loop {
-        let ev = poll_fn(|cx| {
-            if closed.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(None);
-            }
-            let mut rb = ReadBuf::new(&mut buf);
-            match sock.poll_recv_from(cx, &mut rb) {
-                Poll::Ready(Ok(from)) => Poll::Ready(Some(Ok((rb.filled().len(), from)))),
-                Poll::Ready(Err(e)) => Poll::Ready(Some(Err(e))),
-                Poll::Pending => Poll::Pending,
-            }
-        })
-        .await;
+        let ev = tokio::select! {
+            _ = ep.closed() => None,
+            r = sock.recv_from(&mut buf) => Some(r),
+        };
         match ev {
             None => return,
             Some(Ok((n, from))) => {
@@ -155,24 +151,60 @@ pub async fn scan_ifaces(
     ifaces: &[(Ipv4Addr, Ipv4Addr)],
     extra_broadcasts: &[Ipv4Addr],
 ) -> Result<Vec<Found>> {
-    scan_ifaces_port(wait, me, ifaces, extra_broadcasts, PORT).await
+    let ranked: Vec<(Ipv4Addr, Ipv4Addr, u8)> = ifaces.iter().map(|&(ip, b)| (ip, b, 1)).collect();
+    scan_ranked_ifaces_port(wait, me, &ranked, extra_broadcasts, PORT).await
 }
 
-async fn scan_ifaces_port(
+/// Like [`scan_ifaces`], but attaches a lower-is-better priority `rank` to each
+/// interface (e.g. `0` = physical with default gateway, `1` = physical/other,
+/// `2` = virtual/VM adapter) so a faster virtual-adapter reply cannot shadow a
+/// real physical LAN reply from the same device.
+pub async fn scan_ranked_ifaces(
     wait: Duration,
     me: &PublicKey,
-    ifaces: &[(Ipv4Addr, Ipv4Addr)],
+    ifaces: &[(Ipv4Addr, Ipv4Addr, u8)],
+    extra_broadcasts: &[Ipv4Addr],
+) -> Result<Vec<Found>> {
+    scan_ranked_ifaces_port(wait, me, ifaces, extra_broadcasts, PORT).await
+}
+
+fn reply_rank(socket_rank: u8, from_ip: IpAddr) -> u8 {
+    match from_ip {
+        IpAddr::V4(v4) if v4.is_link_local() => socket_rank.max(3),
+        IpAddr::V6(v6) if v6.is_unicast_link_local() => socket_rank.max(3),
+        _ => socket_rank,
+    }
+}
+
+fn record_found(found: &mut BTreeMap<PublicKey, (u8, Found)>, rank: u8, item: Found) {
+    match found.get_mut(&item.id) {
+        Some((prev_rank, prev)) => {
+            if rank < *prev_rank {
+                *prev_rank = rank;
+                *prev = item;
+            }
+        }
+        None => {
+            found.insert(item.id, (rank, item));
+        }
+    }
+}
+
+async fn scan_ranked_ifaces_port(
+    wait: Duration,
+    me: &PublicKey,
+    ifaces: &[(Ipv4Addr, Ipv4Addr, u8)],
     extra_broadcasts: &[Ipv4Addr],
     port: u16,
 ) -> Result<Vec<Found>> {
     let q = query_packet(me);
-    let mut sockets: Vec<UdpSocket> = Vec::with_capacity(ifaces.len() + 1);
+    let mut sockets: Vec<(UdpSocket, u8)> = Vec::with_capacity(ifaces.len() + 1);
     let mut mine: Vec<IpAddr> = Vec::with_capacity(ifaces.len());
     let mut covered_bcasts: Vec<Ipv4Addr> = Vec::with_capacity(ifaces.len());
     let mut seen_ifaces: Vec<(Ipv4Addr, Ipv4Addr)> = Vec::with_capacity(ifaces.len());
     let mut fallback_targets: Vec<Ipv4Addr> = Vec::new();
 
-    for &(local, bcast) in ifaces {
+    for &(local, bcast, rank) in ifaces {
         if !seen_ifaces.contains(&(local, bcast)) {
             seen_ifaces.push((local, bcast));
         } else {
@@ -191,7 +223,7 @@ async fn scan_ifaces_port(
                 if !covered_bcasts.contains(&bcast) {
                     covered_bcasts.push(bcast);
                 }
-                sockets.push(s);
+                sockets.push((s, rank));
             }
             _ => {
                 if !fallback_targets.contains(&bcast) {
@@ -216,13 +248,13 @@ async fn scan_ifaces_port(
             for t in fallback_targets {
                 let _ = wild.send_to(&q, (t, port)).await;
             }
-            sockets.push(wild);
+            sockets.push((wild, 2));
         }
         Err(e) if sockets.is_empty() => return Err(e.into()),
         Err(_) => {}
     }
 
-    let mut found = BTreeMap::new();
+    let mut found: BTreeMap<PublicKey, (u8, Found)> = BTreeMap::new();
     let end = Instant::now() + wait;
     let mut buf = [0u8; 512];
     let mut start = 0usize;
@@ -233,10 +265,11 @@ async fn scan_ifaces_port(
             for i in 0..n_socks {
                 let idx = (start + i) % n_socks;
                 rb.clear();
-                match sockets[idx].poll_recv_from(cx, &mut rb) {
+                match sockets[idx].0.poll_recv_from(cx, &mut rb) {
                     Poll::Ready(Ok(from)) => {
+                        let sock_rank = sockets[idx].1;
                         start = (idx + 1) % n_socks;
-                        return Poll::Ready(Ok((rb.filled().len(), from)));
+                        return Poll::Ready(Ok((rb.filled().len(), from, sock_rank)));
                     }
                     Poll::Ready(Err(e)) => {
                         start = (idx + 1) % n_socks;
@@ -248,19 +281,20 @@ async fn scan_ifaces_port(
             Poll::Pending
         });
         match tokio::time::timeout(left, recv).await {
-            Ok(Ok((n, from))) => {
+            Ok(Ok((n, from, sock_rank))) => {
                 if let Some(f) = parse_answer(&buf[..n], from)
                     && !mine.contains(&from.ip())
                     && f.id != *me
                 {
-                    found.entry(f.id).or_insert(f);
+                    let rank = reply_rank(sock_rank, from.ip());
+                    record_found(&mut found, rank, f);
                 }
             }
             Ok(Err(_)) => tokio::time::sleep(Duration::from_millis(20)).await,
             Err(_) => break,
         }
     }
-    Ok(found.into_values().collect())
+    Ok(found.into_values().map(|(_, f)| f).collect())
 }
 
 /// Broadcast a LAN discovery query to `targets` (plus `255.255.255.255`) and collect replies for `wait`.
@@ -305,5 +339,45 @@ mod tests {
         assert_eq!(parse_query(&with_form), None);
         assert_eq!(parse_answer(&q, from), None);
         assert_eq!(parse_answer(&answer_packet(&id, 12345, "Phone", FORM_PHONE), from).unwrap().form, FORM_PHONE);
+    }
+
+    #[test]
+    fn ranked_discovery_prefers_physical_lan_over_virtual_and_link_local() {
+        let id = iroh_base::SecretKey::from_bytes(&[9u8; 32]).public();
+        let mut found = BTreeMap::new();
+
+        // Virtual NIC reply arrives first (rank 2).
+        let virt = Found {
+            id,
+            name: "Host".into(),
+            addr: "172.24.0.2:50001".parse().unwrap(),
+            form: FORM_DESKTOP,
+        };
+        record_found(&mut found, reply_rank(2, virt.addr.ip()), virt.clone());
+        assert_eq!(found[&id].1.addr, virt.addr);
+
+        // Link-local reply must not beat virtual/physical even on rank 0 socket.
+        let ll = Found {
+            id,
+            name: "Host".into(),
+            addr: "169.254.10.2:50001".parse().unwrap(),
+            form: FORM_DESKTOP,
+        };
+        record_found(&mut found, reply_rank(0, ll.addr.ip()), ll);
+        assert_eq!(found[&id].1.addr, virt.addr);
+
+        // Physical LAN reply arrives later (rank 0) and must replace the virtual reply.
+        let phys = Found {
+            id,
+            name: "Host".into(),
+            addr: "192.168.1.50:50001".parse().unwrap(),
+            form: FORM_DESKTOP,
+        };
+        record_found(&mut found, reply_rank(0, phys.addr.ip()), phys.clone());
+        assert_eq!(found[&id].1.addr, phys.addr);
+
+        // A subsequent worse-ranked reply must not overwrite physical LAN.
+        record_found(&mut found, reply_rank(2, virt.addr.ip()), virt);
+        assert_eq!(found[&id].1.addr, phys.addr);
     }
 }

@@ -1650,6 +1650,14 @@ impl Actor {
                         Ok(addrs) => {
                             if !addrs.is_empty() {
                                 trace!(?addrs, "local addrs");
+                                // remote-control patch: refresh local direct addresses immediately
+                                // after socket rebind so QNT advertises the new ephemeral UDP port
+                                // without waiting for an asynchronous net_report run to finish.
+                                #[cfg(not(wasm_browser))]
+                                {
+                                    let (report, _reason) = self.sock.net_report.get();
+                                    self.update_direct_addresses(report.as_ref());
+                                }
                                 self.sock.publish_my_addr();
                             }
                         }

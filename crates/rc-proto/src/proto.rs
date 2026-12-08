@@ -5,7 +5,7 @@
 //! `u32 length` + `u8 type` + body, where length counts the type byte and body.
 //! Type numbers: 1-19 core, 20-29 clipboard, 30-39 cursor, 40-49 keyboard,
 //! 50-59 service mode, 60-69 meeting (on its own ALPN, see `meet`), 70-79 displays,
-//! 80-89 audio.
+//! 80-89 audio, 90-99 gamepad.
 
 use anyhow::{Result, bail};
 
@@ -460,13 +460,18 @@ pub enum Msg {
     /// code if I am redeeming one, a change to its place in my device
     /// list (`meet::EVENT_*`), what I am (`PLATFORM_*`), and optional hardware
     /// form factor (`FORM_*`, trailing byte ignored by older peers).
-    MeetHi { name: String, home: String, token: Option<[u8; 8]>, event: u8, platform: u8, form: u8 },
+    MeetHi { name: String, home: String, token: Option<[u8; 8]>, event: u8, platform: u8, form: u8, version: String },
     /// The answer: the other side knows me, where I stand in its device
     /// list (`meet::EVENT_*`, as in a hello), what it is (`PLATFORM_*`), and
     /// optional hardware form factor (`FORM_*`, trailing byte ignored by older peers).
-    MeetWelcome { name: String, home: String, event: u8, platform: u8, form: u8 },
+    MeetWelcome { name: String, home: String, event: u8, platform: u8, form: u8, version: String },
     /// The answer: it does not (`meet::REFUSE_*`).
     MeetRefuse { reason: u8 },
+    /// On the meet ALPN, from an `auto_accept`-authorized controller: remote
+    /// management request (`ADMIN_*`) with UTF-8 payload.
+    AdminReq { kind: u8, payload: String },
+    /// Answer to `AdminReq`.
+    AdminResp { ok: bool, payload: String },
     /// Host -> viewer, on connect and whenever the displays or the streamed one
     /// change: all displays, left to right, and the index of the streamed one.
     Monitors { list: Vec<MonitorDesc>, current: u8 },
@@ -515,6 +520,16 @@ pub enum Msg {
     SetPrivacyScreen { on: bool },
     /// Host -> viewer: current privacy screen active state, optional error message, and whether this peer is allowed to toggle it.
     PrivacyScreenState { on: bool, error: String, allowed: bool },
+    /// Viewer -> host: whether to automatically lock the host workstation when this session disconnects (auto-accept devices only).
+    SetLockOnDisconnect { on: bool },
+    /// Viewer -> host: canonical XInput gamepad state snapshot (14-byte payload).
+    GamepadState(GamepadState),
+    /// Host -> viewer: dual-motor vibration feedback (`0..=255`).
+    GamepadRumble { slot: u8, large_motor: u8, small_motor: u8 },
+    /// Viewer -> host: silently install the ViGEmBus virtual gamepad driver.
+    GamepadDriverInstall,
+    /// Host -> viewer: ViGEmBus driver state (`GDRIVER_*`) and error reason if failed.
+    GamepadDriverStatus { status: u8, error: String },
 }
 
 /// `Msg::Throttle` value: the viewer is in the background (a phone app left
@@ -544,6 +559,54 @@ pub const VDRIVER_NOT_INSTALLED: u8 = 0;
 pub const VDRIVER_INSTALLING: u8 = 1;
 pub const VDRIVER_INSTALLED: u8 = 2;
 pub const VDRIVER_FAILED: u8 = 3;
+
+pub const GDRIVER_NOT_INSTALLED: u8 = 0;
+pub const GDRIVER_INSTALLING: u8 = 1;
+pub const GDRIVER_INSTALLED: u8 = 2;
+pub const GDRIVER_FAILED: u8 = 3;
+
+/// Standard XInput button bitmask flags (matches Windows XInput & ViGEmBus `XButtons` 1:1).
+pub const GP_DPAD_UP: u16 = 0x0001;
+pub const GP_DPAD_DOWN: u16 = 0x0002;
+pub const GP_DPAD_LEFT: u16 = 0x0004;
+pub const GP_DPAD_RIGHT: u16 = 0x0008;
+pub const GP_START: u16 = 0x0010;
+pub const GP_BACK: u16 = 0x0020;
+pub const GP_LTHUMB: u16 = 0x0040;
+pub const GP_RTHUMB: u16 = 0x0080;
+pub const GP_LB: u16 = 0x0100;
+pub const GP_RB: u16 = 0x0200;
+pub const GP_GUIDE: u16 = 0x0400;
+pub const GP_A: u16 = 0x1000;
+pub const GP_B: u16 = 0x2000;
+pub const GP_X: u16 = 0x4000;
+pub const GP_Y: u16 = 0x8000;
+
+/// Maximum concurrent virtual XInput gamepad slots (`0..=3`).
+pub const MAX_GAMEPAD_SLOTS: usize = 4;
+
+/// Canonical XInput gamepad state snapshot (14 bytes on wire, big-endian).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GamepadState {
+    /// Player slot `0..=3`.
+    pub slot: u8,
+    /// 4-bit mask of active slots (`1 << slot`). Host reconciles plug-in/unplug against this mask.
+    pub active_mask: u8,
+    /// Standard XInput button bitmask (`GP_*`).
+    pub buttons: u16,
+    /// Left trigger `0..=255`.
+    pub lt: u8,
+    /// Right trigger `0..=255`.
+    pub rt: u8,
+    /// Left stick X `-32768..=32767` (right positive).
+    pub lx: i16,
+    /// Left stick Y `-32768..=32767` (up positive, matching XInput).
+    pub ly: i16,
+    /// Right stick X `-32768..=32767` (right positive).
+    pub rx: i16,
+    /// Right stick Y `-32768..=32767` (up positive, matching XInput).
+    pub ry: i16,
+}
 
 struct W(Vec<u8>);
 
@@ -598,6 +661,12 @@ pub const FORM_DESKTOP: u8 = 1;
 pub const FORM_LAPTOP: u8 = 2;
 pub const FORM_PHONE: u8 = 3;
 pub const FORM_TABLET: u8 = 4;
+
+/// Remote management requests sent on the meet ALPN (`Msg::AdminReq`).
+pub const ADMIN_GET_CONFIG: u8 = 1;
+pub const ADMIN_SET_CONFIG: u8 = 2;
+pub const ADMIN_TRIGGER_UPDATE: u8 = 3;
+pub const ADMIN_CHECK_UPDATE: u8 = 4;
 
 /// True when the peer is a mobile device (Android phone or tablet).
 pub fn is_mobile(platform: u8, form: u8) -> bool {
@@ -717,6 +786,8 @@ impl Msg {
             Msg::MeetHi { .. } => 60,
             Msg::MeetWelcome { .. } => 61,
             Msg::MeetRefuse { .. } => 62,
+            Msg::AdminReq { .. } => 63,
+            Msg::AdminResp { .. } => 64,
             Msg::Monitors { .. } => 70,
             Msg::SelectMonitor { .. } => 71,
             Msg::Windows { .. } => 72,
@@ -738,6 +809,11 @@ impl Msg {
             Msg::MoveWindowToMonitor { .. } => 84,
             Msg::SetPrivacyScreen { .. } => 85,
             Msg::PrivacyScreenState { .. } => 86,
+            Msg::SetLockOnDisconnect { .. } => 87,
+            Msg::GamepadState(_) => 90,
+            Msg::GamepadRumble { .. } => 91,
+            Msg::GamepadDriverInstall => 92,
+            Msg::GamepadDriverStatus { .. } => 93,
         }
     }
 
@@ -788,7 +864,12 @@ impl Msg {
             Msg::CursorPos { visible, x, y } => {
                 w.u8(*visible as u8).u16(*x).u16(*y);
             }
-            Msg::ReleaseAll | Msg::RequestKeyframe | Msg::SendSas | Msg::CursorHidden | Msg::VirtualDisplayDriverInstall => {}
+            Msg::ReleaseAll
+            | Msg::RequestKeyframe
+            | Msg::SendSas
+            | Msg::CursorHidden
+            | Msg::VirtualDisplayDriverInstall
+            | Msg::GamepadDriverInstall => {}
             Msg::Ping { t_us } | Msg::Pong { t_us } => {
                 w.u64(*t_us);
             }
@@ -799,24 +880,36 @@ impl Msg {
             Msg::Desktop { name } => {
                 w.str(name);
             }
-            Msg::MeetHi { name, home, token, event, platform, form } => {
+            Msg::MeetHi { name, home, token, event, platform, form, version } => {
                 w.str(name).long_str(home).u8(*event).u8(token.is_some() as u8);
                 if let Some(t) = token {
                     w.0.extend_from_slice(t);
                 }
                 w.u8(*platform);
-                if *form != FORM_UNKNOWN {
+                if *form != FORM_UNKNOWN || !version.is_empty() {
                     w.u8(*form);
                 }
+                if !version.is_empty() {
+                    w.str(version);
+                }
             }
-            Msg::MeetWelcome { name, home, event, platform, form } => {
+            Msg::MeetWelcome { name, home, event, platform, form, version } => {
                 w.str(name).long_str(home).u8(*event).u8(*platform);
-                if *form != FORM_UNKNOWN {
+                if *form != FORM_UNKNOWN || !version.is_empty() {
                     w.u8(*form);
+                }
+                if !version.is_empty() {
+                    w.str(version);
                 }
             }
             Msg::MeetRefuse { reason } => {
                 w.u8(*reason);
+            }
+            Msg::AdminReq { kind, payload } => {
+                w.u8(*kind).long_str(payload);
+            }
+            Msg::AdminResp { ok, payload } => {
+                w.u8(*ok as u8).long_str(payload);
             }
             Msg::Stats(s) => {
                 w.u16(s.fps).u32(s.kbps).u16(s.skipped_pm);
@@ -921,6 +1014,28 @@ impl Msg {
             Msg::PrivacyScreenState { on, error, allowed } => {
                 w.u8(*on as u8).long_str(error).u8(*allowed as u8);
             }
+            Msg::SetLockOnDisconnect { on } => {
+                w.u8(*on as u8);
+            }
+            Msg::GamepadState(g) => {
+                w.u8(g.slot.min((MAX_GAMEPAD_SLOTS - 1) as u8))
+                    .u8(g.active_mask & 0x0F)
+                    .u16(g.buttons)
+                    .u8(g.lt)
+                    .u8(g.rt)
+                    .u16(g.lx as u16)
+                    .u16(g.ly as u16)
+                    .u16(g.rx as u16)
+                    .u16(g.ry as u16);
+            }
+            Msg::GamepadRumble { slot, large_motor, small_motor } => {
+                w.u8((*slot).min((MAX_GAMEPAD_SLOTS - 1) as u8))
+                    .u8(*large_motor)
+                    .u8(*small_motor);
+            }
+            Msg::GamepadDriverStatus { status, error } => {
+                w.u8(*status).long_str(error);
+            }
         }
         let len = (w.0.len() - 4) as u32;
         w.0[..4].copy_from_slice(&len.to_be_bytes());
@@ -1009,14 +1124,18 @@ impl Msg {
                 let token = if r.u8()? != 0 { Some(r.take()?) } else { None };
                 let platform = r.u8()?;
                 let form = r.u8().unwrap_or(FORM_UNKNOWN);
-                Msg::MeetHi { name, home, token, event, platform, form }
+                let version = r.str().unwrap_or_default();
+                Msg::MeetHi { name, home, token, event, platform, form, version }
             }
             61 => {
                 let (name, home, event, platform) = (r.str()?, r.long_str()?, r.u8()?, r.u8()?);
                 let form = r.u8().unwrap_or(FORM_UNKNOWN);
-                Msg::MeetWelcome { name, home, event, platform, form }
+                let version = r.str().unwrap_or_default();
+                Msg::MeetWelcome { name, home, event, platform, form, version }
             }
             62 => Msg::MeetRefuse { reason: r.u8()? },
+            63 => Msg::AdminReq { kind: r.u8()?, payload: r.long_str()? },
+            64 => Msg::AdminResp { ok: r.u8()? != 0, payload: r.long_str()? },
             70 => {
                 let (current, n) = (r.u8()?, r.u8()?);
                 let mut list = Vec::with_capacity(n as usize);
@@ -1083,6 +1202,25 @@ impl Msg {
                 let allowed = if r.0.is_empty() { true } else { r.u8()? != 0 };
                 Msg::PrivacyScreenState { on, error, allowed }
             }
+            87 => Msg::SetLockOnDisconnect { on: r.u8()? != 0 },
+            90 => Msg::GamepadState(GamepadState {
+                slot: r.u8()?.min((MAX_GAMEPAD_SLOTS - 1) as u8),
+                active_mask: r.u8()? & 0x0F,
+                buttons: r.u16()?,
+                lt: r.u8()?,
+                rt: r.u8()?,
+                lx: r.u16()? as i16,
+                ly: r.u16()? as i16,
+                rx: r.u16()? as i16,
+                ry: r.u16()? as i16,
+            }),
+            91 => Msg::GamepadRumble {
+                slot: r.u8()?.min((MAX_GAMEPAD_SLOTS - 1) as u8),
+                large_motor: r.u8()?,
+                small_motor: r.u8()?,
+            },
+            92 => Msg::GamepadDriverInstall,
+            93 => Msg::GamepadDriverStatus { status: r.u8()?, error: r.long_str()? },
             t => bail!("unknown message type {t}"),
         })
     }
@@ -1152,13 +1290,17 @@ mod tests {
             Msg::CursorPos { visible: true, x: 1024, y: 2048 },
             Msg::CursorPos { visible: false, x: 0, y: 0 },
             Msg::ClipOffer { seq: 9, seen: 4, format: 2, bytes: 1 << 24 },
-            Msg::MeetHi { name: "书房".into(), home: "https://aps1-1.relay.n0.iroh.link./".into(), token: None, event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP },
-            Msg::MeetHi { name: "x".repeat(200), home: String::new(), token: Some([7; 8]), event: 2, platform: PLATFORM_ANDROID, form: FORM_TABLET },
-            Msg::MeetHi { name: "y".into(), home: String::new(), token: None, event: 0, platform: PLATFORM_PC, form: FORM_UNKNOWN },
-            Msg::MeetWelcome { name: "laptop".into(), home: String::new(), event: 0, platform: PLATFORM_PC, form: FORM_LAPTOP },
-            Msg::MeetWelcome { name: "书房".into(), home: "https://a/,https://b/".into(), event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP },
-            Msg::MeetWelcome { name: "书房".into(), home: String::new(), event: 3, platform: PLATFORM_ANDROID, form: FORM_PHONE },
-            Msg::MeetWelcome { name: "x".into(), home: String::new(), event: 1, platform: PLATFORM_PC, form: FORM_UNKNOWN },
+            Msg::MeetHi { name: "书房".into(), home: "https://aps1-1.relay.n0.iroh.link./".into(), token: None, event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP, version: "1.0.4".into() },
+            Msg::MeetHi { name: "x".repeat(200), home: String::new(), token: Some([7; 8]), event: 2, platform: PLATFORM_ANDROID, form: FORM_TABLET, version: String::new() },
+            Msg::MeetHi { name: "y".into(), home: String::new(), token: None, event: 0, platform: PLATFORM_PC, form: FORM_UNKNOWN, version: String::new() },
+            Msg::MeetWelcome { name: "laptop".into(), home: String::new(), event: 0, platform: PLATFORM_PC, form: FORM_LAPTOP, version: "1.0.5".into() },
+            Msg::MeetWelcome { name: "书房".into(), home: "https://a/,https://b/".into(), event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP, version: String::new() },
+            Msg::MeetWelcome { name: "书房".into(), home: String::new(), event: 3, platform: PLATFORM_ANDROID, form: FORM_PHONE, version: String::new() },
+            Msg::MeetWelcome { name: "x".into(), home: String::new(), event: 1, platform: PLATFORM_PC, form: FORM_UNKNOWN, version: String::new() },
+            Msg::AdminReq { kind: ADMIN_GET_CONFIG, payload: String::new() },
+            Msg::AdminReq { kind: ADMIN_SET_CONFIG, payload: "public_relays=0\nhost_only=1\n".into() },
+            Msg::AdminResp { ok: true, payload: "version=1.0.5\n".into() },
+            Msg::AdminResp { ok: false, payload: "unauthorized".into() },
             Msg::Hint { what: HINT_LOCKED },
             Msg::MeetRefuse { reason: 3 },
             Msg::Monitors {
@@ -1182,6 +1324,8 @@ mod tests {
             Msg::PrivacyScreenState { on: true, error: String::new(), allowed: true },
             Msg::PrivacyScreenState { on: false, error: "需要先安装虚拟屏驱动".into(), allowed: true },
             Msg::PrivacyScreenState { on: false, error: String::new(), allowed: false },
+            Msg::SetLockOnDisconnect { on: true },
+            Msg::SetLockOnDisconnect { on: false },
             Msg::Hello {
                 caps: CAN_HEVC,
                 proof: String::new(),
@@ -1230,6 +1374,22 @@ mod tests {
             Msg::WatchWindows { mode: WIN_WATCH_LIST },
             Msg::WatchWindows { mode: WIN_WATCH_FULL },
             Msg::MoveWindowToMonitor { hwnd: 0x0012_3456, monitor: 2 },
+            Msg::GamepadState(GamepadState {
+                slot: 1,
+                active_mask: 0b0011,
+                buttons: GP_A | GP_RB | GP_DPAD_UP,
+                lt: 128,
+                rt: 255,
+                lx: -32768,
+                ly: 32767,
+                rx: 1234,
+                ry: -5678,
+            }),
+            Msg::GamepadState(GamepadState::default()),
+            Msg::GamepadRumble { slot: 0, large_motor: 200, small_motor: 64 },
+            Msg::GamepadDriverInstall,
+            Msg::GamepadDriverStatus { status: GDRIVER_INSTALLED, error: String::new() },
+            Msg::GamepadDriverStatus { status: GDRIVER_FAILED, error: "ViGEmBus missing".into() },
         ];
         for m in all {
             let e = m.encode();
@@ -1240,7 +1400,7 @@ mod tests {
 
     #[test]
     fn long_names_are_cut_on_a_character_boundary() {
-        let e = Msg::MeetWelcome { name: "设".repeat(100), home: String::new(), event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP }.encode();
+        let e = Msg::MeetWelcome { name: "设".repeat(100), home: String::new(), event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP, version: String::new() }.encode();
         let Msg::MeetWelcome { name, form, .. } = Msg::decode(&e[4..]).unwrap() else { panic!() };
         assert_eq!(name, "设".repeat(66));
         assert_eq!(form, FORM_DESKTOP);
@@ -1256,6 +1416,7 @@ mod tests {
             event: 0,
             platform: PLATFORM_PC,
             form: FORM_UNKNOWN,
+            version: String::new(),
         }.encode();
         let with_form = Msg::MeetHi {
             name: "old-pc".into(),
@@ -1264,14 +1425,16 @@ mod tests {
             event: 0,
             platform: PLATFORM_PC,
             form: FORM_LAPTOP,
+            version: String::new(),
         }.encode();
         assert_eq!(with_form.len(), legacy_hi.len() + 1);
         assert_eq!(&with_form[4..with_form.len() - 1], &legacy_hi[4..]);
         assert_eq!(*with_form.last().unwrap(), FORM_LAPTOP);
-        // Decoding legacy bytes yields FORM_UNKNOWN cleanly.
-        let Msg::MeetHi { form, platform, .. } = Msg::decode(&legacy_hi[4..]).unwrap() else { panic!() };
+        // Decoding legacy bytes yields FORM_UNKNOWN and empty version cleanly.
+        let Msg::MeetHi { form, platform, version, .. } = Msg::decode(&legacy_hi[4..]).unwrap() else { panic!() };
         assert_eq!(platform, PLATFORM_PC);
         assert_eq!(form, FORM_UNKNOWN);
+        assert!(version.is_empty());
         assert!(!is_mobile(PLATFORM_PC, FORM_LAPTOP));
         assert!(is_mobile(PLATFORM_ANDROID, FORM_TABLET));
         assert_eq!(normalize_form(PLATFORM_ANDROID, FORM_UNKNOWN), FORM_PHONE);

@@ -371,12 +371,22 @@ where
             Duration::from_secs(random_secs) + PING_INTERVAL
         };
 
+        // rc-relay patch: when a connection is demoted to inactive because the
+        // same EndpointId reconnected, probe it promptly and give it a shorter
+        // pong timeout strictly smaller than the repeat interval so `new_ping`
+        // can never reset an in-flight timeout before `ping_tracker.timeout()`
+        // evicts a silent half-open TCP socket (~5s total).
+        const INACTIVE_FIRST_PING: Duration = Duration::from_secs(2);
+        const INACTIVE_PING_TIMEOUT: Duration = Duration::from_secs(3);
+        const INACTIVE_PING_INTERVAL: Duration = Duration::from_secs(5);
+
         let mut ping_interval = tokio::time::interval(next_interval());
         // ticks immediately
         ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         ping_interval.tick().await;
 
         let mut rate_limit_notified = false;
+        let mut inactive = false;
 
         loop {
             tokio::select! {
@@ -404,7 +414,11 @@ where
                         .handle_frame(maybe_frame)
                         .await?;
                     // reset the ping interval, we just received a message
-                    ping_interval.reset();
+                    ping_interval.reset_after(if inactive {
+                        INACTIVE_PING_INTERVAL
+                    } else {
+                        next_interval()
+                    });
                 }
                 // Second priority, sending regular packets
                 packet = self.packet_send_queue.recv() => {
@@ -427,6 +441,29 @@ where
                 message = self.message_send_queue.recv() => {
                     let message = message.ok_or_else(|| e!(RunError::HandleDropped))?;
                     trace!("send {message:?}");
+                    match &message {
+                        RelayToClientMsg::Status(Status::SameEndpointIdConnected) => {
+                            inactive = true;
+                            ping_interval.reset_after(INACTIVE_FIRST_PING);
+                        }
+                        RelayToClientMsg::Status(Status::Healthy) => {
+                            inactive = false;
+                            ping_interval.reset_after(next_interval());
+                        }
+                        RelayToClientMsg::Health { problem }
+                            if problem == &Status::SameEndpointIdConnected.to_string() =>
+                        {
+                            inactive = true;
+                            ping_interval.reset_after(INACTIVE_FIRST_PING);
+                        }
+                        RelayToClientMsg::Health { problem }
+                            if problem == &Status::Healthy.to_string() =>
+                        {
+                            inactive = false;
+                            ping_interval.reset_after(next_interval());
+                        }
+                        _ => {}
+                    }
                     self.write_frame(message)
                         .await
                         .map_err(|err| e!(RunError::WriteFrame, err))?;
@@ -437,9 +474,14 @@ where
                 }
                 _ = ping_interval.tick() => {
                     trace!("keep alive ping");
-                    // new interval
-                    ping_interval.reset_after(next_interval());
-                    let data = self.ping_tracker.new_ping();
+                    // new interval (strictly > timeout while inactive so timeout fires!)
+                    let data = if inactive {
+                        ping_interval.reset_after(INACTIVE_PING_INTERVAL);
+                        self.ping_tracker.new_ping_with_timeout(INACTIVE_PING_TIMEOUT)
+                    } else {
+                        ping_interval.reset_after(next_interval());
+                        self.ping_tracker.new_ping()
+                    };
                     self.write_frame(RelayToClientMsg::Ping(data))
                         .await
                         .map_err(|err| e!(RunError::WriteFrame, err))?;

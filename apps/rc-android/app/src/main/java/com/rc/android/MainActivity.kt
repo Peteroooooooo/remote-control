@@ -7,10 +7,13 @@ import android.content.pm.PackageManager
 import android.hardware.input.InputManager
 import android.os.Build
 import android.content.res.Configuration
+import android.hardware.SensorManager
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.OrientationEventListener
 import android.view.View
 import android.view.WindowManager
 import android.widget.EditText
@@ -50,7 +53,10 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -70,6 +76,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.rc.android.model.AppLayer
+import com.rc.android.model.FullscreenOrientation
 import com.rc.android.model.SessionPhase
 import com.rc.android.model.ThemeMode
 import com.rc.android.model.backLeavesAtOnce
@@ -80,6 +87,9 @@ import com.rc.android.ui.FloatingGlass
 import com.rc.android.ui.FullscreenScreen
 import com.rc.android.ui.HubScreen
 import com.rc.android.ui.QrScannerScreen
+import com.rc.android.ui.ReleaseNotesOverlay
+import com.rc.android.update.ReleaseNotesPayload
+import com.rc.android.update.ReleaseNotesStore
 import com.rc.android.ui.RcTheme
 import com.rc.android.ui.RcThemeColors
 import com.rc.android.ui.SettingsScreen
@@ -123,6 +133,8 @@ class MainActivity : ComponentActivity() {
             var settingsOpen by remember { mutableStateOf(false) }
             var qrScannerOpen by remember { mutableStateOf(false) }
             var openAddSheetTrigger by remember { mutableIntStateOf(0) }
+            var postUpdateNotes by remember { mutableStateOf<ReleaseNotesPayload?>(null) }
+            var manualReleaseNotes by remember { mutableStateOf<ReleaseNotesPayload?>(null) }
             val config = LocalConfiguration.current
             val systemDark = isSystemInDarkTheme()
             val isDark = when (state.themeMode) {
@@ -131,12 +143,107 @@ class MainActivity : ComponentActivity() {
                 ThemeMode.System -> systemDark
             }
             val strings = remember(state.appLanguage, config) { resolveRcStrings(state.appLanguage) }
+            LaunchedEffect(Unit) {
+                postUpdateNotes = ReleaseNotesStore.pendingOnLaunch(
+                    context = this@MainActivity,
+                    currentVersion = updater.currentVersion,
+                    currentCode = updater.currentCode,
+                    isEn = strings.isEn,
+                )
+            }
             var fullscreenMenuOpen by remember { mutableStateOf(false) }
             var lastHubBackMs by remember { mutableLongStateOf(0L) }
+            var prevLayer by remember { mutableStateOf(state.layer) }
+            var hubInheritedLandscape by remember { mutableStateOf(false) }
 
-            LaunchedEffect(state.layer) {
-                if (state.layer == AppLayer.Devices) {
-                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            LaunchedEffect(state.layer, state.fullscreenOrientation) {
+                val cameFromFullscreen = prevLayer == AppLayer.Fullscreen
+                prevLayer = state.layer
+                when (state.layer) {
+                    AppLayer.Devices -> {
+                        hubInheritedLandscape = false
+                        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    }
+                    AppLayer.Hub -> {
+                        val curLand = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+                        if (cameFromFullscreen &&
+                            curLand &&
+                            requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                        ) {
+                            // Keep landscape when stepping out of Fullscreen so quick pit-stops in Hub
+                            // stay aligned with how the user is holding the phone; upright listener below
+                            // unlocks back to UNSPECIFIED once the phone is held vertically.
+                            hubInheritedLandscape = true
+                        } else {
+                            hubInheritedLandscape = false
+                            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                        }
+                    }
+                    AppLayer.Fullscreen -> {
+                        hubInheritedLandscape = false
+                        requestedOrientation = when (state.fullscreenOrientation) {
+                            FullscreenOrientation.Landscape -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                            FullscreenOrientation.Portrait -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                            FullscreenOrientation.Auto -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                        }
+                    }
+                }
+            }
+
+            // One-way upright auto-recovery: only active while Hub holds an inherited landscape lock.
+            // Ignores flat/lying-down (ORIENTATION_UNKNOWN), pauses when backgrounded/locked, and
+            // unlocks cleanly once the phone is held upright (±25°) for 350ms.
+            DisposableEffect(hubInheritedLandscape, state.layer) {
+                if (!hubInheritedLandscape || state.layer != AppLayer.Hub) {
+                    onDispose { }
+                } else {
+                    var uprightSinceMs = 0L
+                    val listener = object : OrientationEventListener(
+                        this@MainActivity,
+                        SensorManager.SENSOR_DELAY_UI,
+                    ) {
+                        override fun onOrientationChanged(orientation: Int) {
+                            if (orientation == ORIENTATION_UNKNOWN) {
+                                uprightSinceMs = 0L
+                                return
+                            }
+                            val isUpright = orientation <= 25 || orientation >= 335
+                            if (isUpright) {
+                                val now = SystemClock.uptimeMillis()
+                                if (uprightSinceMs == 0L) {
+                                    uprightSinceMs = now
+                                } else if (now - uprightSinceMs >= 350L) {
+                                    hubInheritedLandscape = false
+                                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                                }
+                            } else {
+                                uprightSinceMs = 0L
+                            }
+                        }
+                    }
+                    val lifecycleObs = LifecycleEventObserver { _, event ->
+                        when (event) {
+                            Lifecycle.Event.ON_RESUME -> {
+                                uprightSinceMs = 0L
+                                if (hubInheritedLandscape && listener.canDetectOrientation()) {
+                                    listener.enable()
+                                }
+                            }
+                            Lifecycle.Event.ON_PAUSE -> {
+                                uprightSinceMs = 0L
+                                listener.disable()
+                            }
+                            else -> Unit
+                        }
+                    }
+                    lifecycle.addObserver(lifecycleObs)
+                    if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && listener.canDetectOrientation()) {
+                        listener.enable()
+                    }
+                    onDispose {
+                        lifecycle.removeObserver(lifecycleObs)
+                        listener.disable()
+                    }
                 }
             }
 
@@ -181,6 +288,18 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     AppLayer.Devices -> {}
+                }
+            }
+
+            val activeReleaseNotes = manualReleaseNotes
+                ?: postUpdateNotes?.takeIf { state.layer == AppLayer.Devices && !settingsOpen && !qrScannerOpen }
+
+            BackHandler(enabled = activeReleaseNotes != null) {
+                if (manualReleaseNotes != null) {
+                    manualReleaseNotes = null
+                } else {
+                    ReleaseNotesStore.markSeen(this@MainActivity, updater.currentCode)
+                    postUpdateNotes = null
                 }
             }
 
@@ -276,6 +395,14 @@ class MainActivity : ComponentActivity() {
                                         onUpdateNow = { updater.update() },
                                         onRetryUpdate = { updater.retry() },
                                         onInstall = { updater.install() },
+                                        onOpenReleaseNotes = {
+                                            manualReleaseNotes = ReleaseNotesStore.currentNotes(
+                                                context = this@MainActivity,
+                                                currentVersion = updater.currentVersion,
+                                                currentCode = updater.currentCode,
+                                                isEn = strings.isEn,
+                                            )
+                                        },
                                         onBack = { settingsOpen = false },
                                     )
                                 }
@@ -305,6 +432,7 @@ class MainActivity : ComponentActivity() {
                                     onBackToDevices = { vm.disconnectAndReturnToDevices() },
                                     onEnterFullscreen = { vm.enterFullscreen() },
                                     onFocusWindow = { vm.focusWindow(it) },
+                                    onMoveWindowToMonitor = { win, mon -> vm.moveWindowToMonitor(win, mon) },
                                     onSelectMonitor = { vm.selectMonitor(it) },
                                     onOpenCreateVirtualDisplay = { vm.openCreateVirtualDisplay(forNoDisplay = false) },
                                     onCloseVirtualDisplay = { vm.closeVirtualDisplay(it) },
@@ -313,9 +441,12 @@ class MainActivity : ComponentActivity() {
                                         val (w, h) = currentScreenPixels()
                                         vm.reconnectActive(w, h, currentScreenHz())
                                     },
-                                    onToggleOrientation = { toggleOrientation() },
-                                    onSurfaceReady = { vm.attachSurface(it) },
-                                    onSurfaceDestroyed = { vm.detachSurface(it) },
+                                    onToggleOrientation = {
+                                        hubInheritedLandscape = false
+                                        toggleOrientation()
+                                    },
+                                    onSurfaceReady = { vm.attachSurface(AppLayer.Hub, it) },
+                                    onSurfaceDestroyed = { vm.detachSurface(AppLayer.Hub, it) },
                                 )
                             }
 
@@ -347,8 +478,10 @@ class MainActivity : ComponentActivity() {
                                     mouseLocked = pointerCaptureActive,
                                     incomingAskVisible = state.devices.any { it.ask == "in" },
                                     onToggleMouseLock = { togglePointerCapture() },
+                                    onToggleLockOnDisconnect = { vm.toggleLockOnDisconnect() },
                                     onMouseMove = { x, y -> vm.sendMouseMove(x, y) },
                                     onMouseButton = { b, d -> vm.sendMouseButton(b, d) },
+                                    externalMouseState = vm.externalMouseState,
                                     onPen = { phase, x, y, p, tx, ty, fl -> vm.sendPen(phase, x, y, p, tx, ty, fl) },
                                     onWheel = { d, h -> vm.sendWheel(d, h) },
                                     onSendText = { vm.sendText(it) },
@@ -356,8 +489,14 @@ class MainActivity : ComponentActivity() {
                                     onTapKey = { vm.tapKey(it) },
                                     onTapChord = { m, k -> vm.tapChord(m, k) },
                                     onShowToast = { vm.showToast(it) },
-                                    onSurfaceReady = { vm.attachSurface(it) },
-                                    onSurfaceDestroyed = { vm.detachSurface(it) },
+                                    onToggleVirtualGamepad = { vm.setVirtualGamepadOpen(it) },
+                                    onVirtualGamepadState = { b, lt, rt, lx, ly, rx, ry ->
+                                        vm.updateVirtualGamepad(b, lt, rt, lx, ly, rx, ry)
+                                    },
+                                    onInstallGamepadDriver = { vm.installGamepadDriver() },
+                                    onDismissGamepadDriverBanner = { vm.dismissGamepadDriverBanner() },
+                                    onSurfaceReady = { vm.attachSurface(AppLayer.Fullscreen, it) },
+                                    onSurfaceDestroyed = { vm.detachSurface(AppLayer.Fullscreen, it) },
                                 )
                             }
                         }
@@ -459,6 +598,18 @@ class MainActivity : ComponentActivity() {
                         onInstallDriver = { vm.installVirtualDisplayDriver() },
                         onCreate = { autoMode, w, h, hz ->
                             vm.createVirtualDisplay(autoMode, w, h, hz)
+                        },
+                    )
+
+                    ReleaseNotesOverlay(
+                        payload = activeReleaseNotes,
+                        onDismiss = {
+                            if (manualReleaseNotes != null) {
+                                manualReleaseNotes = null
+                            } else {
+                                ReleaseNotesStore.markSeen(this@MainActivity, updater.currentCode)
+                                postUpdateNotes = null
+                            }
                         },
                     )
 
@@ -703,6 +854,11 @@ class MainActivity : ComponentActivity() {
         super.onPause()
     }
 
+    override fun onPause() {
+        super.onPause()
+        if (!isChangingConfigurations) vm.onGamepadPause()
+    }
+
     override fun onStop() {
         super.onStop()
         // Left the screen or the screen went off (not a rotation): the computer
@@ -727,6 +883,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        if (vm.handleGamepadMotionEvent(ev)) {
+            return true
+        }
         if (vm.ui.value.layer == AppLayer.Fullscreen && ev.isFromSource(InputDevice.SOURCE_MOUSE)) {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_SCROLL -> {
@@ -736,11 +895,23 @@ class MainActivity : ComponentActivity() {
                     if (h != 0) vm.sendWheel(h, horizontal = true)
                     return true
                 }
-                MotionEvent.ACTION_HOVER_MOVE -> {
-                    val rx = ev.getAxisValue(MotionEvent.AXIS_RELATIVE_X)
-                    val ry = ev.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)
-                    if (rx != 0f || ry != 0f) {
-                        vm.sendMouseDelta(rx.toInt(), ry.toInt())
+                MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
+                    val btn = ev.actionButton
+                    val now = SystemClock.uptimeMillis()
+                    if (btn == MotionEvent.BUTTON_SECONDARY || btn == MotionEvent.BUTTON_BACK) {
+                        vm.recordMouseSecondaryOrBackMotion(now)
+                    } else if (btn == MotionEvent.BUTTON_FORWARD) {
+                        vm.recordMouseForwardMotion(now)
+                    }
+                    super.dispatchGenericMotionEvent(ev)
+                    // Always consume non-primary mouse buttons in Fullscreen so ViewRootImpl
+                    // never falls back to synthesizing KEYCODE_BACK (which would exit Fullscreen).
+                    if (
+                        btn == MotionEvent.BUTTON_SECONDARY ||
+                        btn == MotionEvent.BUTTON_TERTIARY ||
+                        btn == MotionEvent.BUTTON_BACK ||
+                        btn == MotionEvent.BUTTON_FORWARD
+                    ) {
                         return true
                     }
                 }
@@ -759,6 +930,22 @@ class MainActivity : ComponentActivity() {
                 }
             } else if (event.action == KeyEvent.ACTION_UP && pointerCapture.consumeEscapeUp()) {
                 return true
+            }
+        }
+        if (vm.handleGamepadKeyEvent(event)) {
+            return true
+        }
+        if (
+            vm.ui.value.layer == AppLayer.Fullscreen &&
+            event.isFromSource(InputDevice.SOURCE_MOUSE) &&
+            (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)
+        ) {
+            val isDown = event.action == KeyEvent.ACTION_DOWN
+            val isRepeat = event.repeatCount > 0
+            val now = SystemClock.uptimeMillis()
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_BACK -> return vm.handleMouseBackKey(isDown, isRepeat, now)
+                KeyEvent.KEYCODE_FORWARD -> return vm.handleMouseForwardKey(isDown, isRepeat, now)
             }
         }
         val device = event.device
@@ -894,6 +1081,10 @@ class MainActivity : ComponentActivity() {
 
     private fun toggleOrientation() {
         val isLand = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val nextPref = if (isLand) FullscreenOrientation.Portrait else FullscreenOrientation.Landscape
+        if (vm.ui.value.layer == AppLayer.Fullscreen) {
+            vm.setFullscreenOrientation(nextPref)
+        }
         requestedOrientation = if (isLand) {
             ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
         } else {

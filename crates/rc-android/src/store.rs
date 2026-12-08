@@ -107,6 +107,8 @@ pub struct VdisplayPref {
     pub custom_hz: u16,
     #[serde(default)]
     pub auto_privacy: bool,
+    #[serde(default)]
+    pub lock_on_disconnect: bool,
 }
 
 impl Default for VdisplayPref {
@@ -119,6 +121,7 @@ impl Default for VdisplayPref {
             custom_h: 1080,
             custom_hz: 60,
             auto_privacy: false,
+            lock_on_disconnect: false,
         }
     }
 }

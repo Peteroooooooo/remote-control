@@ -16,16 +16,26 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.Surface
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.rc.android.audio.AudioPlayer
+import com.rc.android.input.ExternalMouseState
+import com.rc.android.input.GamepadController
 import com.rc.android.model.AppLanguage
 import com.rc.android.model.AppLayer
 import com.rc.android.model.AudioState
 import com.rc.android.model.CursorGlyph
 import com.rc.android.model.DeviceItem
+import com.rc.android.model.GDRIVER_FAILED
+import com.rc.android.model.GDRIVER_INSTALLED
+import com.rc.android.model.GDRIVER_NOT_INSTALLED
+import com.rc.android.model.GDRIVER_UNKNOWN
+import com.rc.android.model.FullscreenOrientation
+import com.rc.android.model.GamepadState
 import com.rc.android.model.HINT_NO_DISPLAY
 import com.rc.android.model.HostCursor
 import com.rc.android.model.LiveStats
@@ -144,27 +154,42 @@ class RcViewModel : ViewModel(), NativeCallback {
         },
     )
 
+    private var gamepadController: GamepadController? = null
+
     fun ensureInitialized(context: Context) {
         val appCtx = context.applicationContext
         appContext = appCtx
+        if (gamepadController == null) {
+            gamepadController = GamepadController(
+                context = appCtx,
+                onSendState = { gs -> sendGamepadState(gs) },
+                onPhysicalCountChanged = { count ->
+                    _ui.update { if (it.physicalGamepadCount == count) it else it.copy(physicalGamepadCount = count) }
+                },
+            ).also { it.start() }
+        }
         if (initialized) {
             triggerScan(appCtx)
             return
         }
         initialized = true
-        val savedQuality = loadQualityPrefs(appCtx)
+        val savedShowStatsHud = loadShowStatsHud(appCtx)
         val modelName = buildDeviceName()
         val sp = appCtx.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
         val customName = sp.getString("device_name", "").orEmpty()
         val themeMode = ThemeMode.fromPref(sp.getString("theme_mode", null))
         val appLanguage = AppLanguage.fromPref(sp.getString("app_language", null))
+        val touchMode = TouchMode.fromPref(sp.getString("touch_mode", null))
+        val fullscreenOrientation = FullscreenOrientation.fromPref(sp.getString("fullscreen_orientation", null))
         _ui.update {
             it.copy(
-                quality = savedQuality,
+                quality = QualityPrefs(showStatsHud = savedShowStatsHud),
                 customName = customName,
                 modelName = modelName,
                 themeMode = themeMode,
                 appLanguage = appLanguage,
+                touchMode = touchMode,
+                fullscreenOrientation = fullscreenOrientation,
             )
         }
         val deviceName = customName.ifEmpty { modelName }
@@ -363,6 +388,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     /** The app left the screen: the picture pauses; after 3 minutes the engine ends the session. */
     fun onBackground() {
         appInForeground = false
+        onGamepadPause()
         releaseMulticastLock()
         audioPlayer.stopAndRelease()
         lifecycleExecutor.execute { RcNative.nativeOnBackground() }
@@ -499,6 +525,14 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     fun setTouchMode(mode: TouchMode) {
         _ui.update { it.copy(touchMode = mode) }
+        appContext?.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+            ?.edit()?.putString("touch_mode", mode.prefValue)?.apply()
+    }
+
+    fun setFullscreenOrientation(pref: FullscreenOrientation) {
+        _ui.update { it.copy(fullscreenOrientation = pref) }
+        appContext?.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+            ?.edit()?.putString("fullscreen_orientation", pref.prefValue)?.apply()
     }
 
     fun connectToDevice(
@@ -516,6 +550,10 @@ class RcViewModel : ViewModel(), NativeCallback {
         // keeping fit_w/fit_h > 0 so the host's AutoSize can still step down on slow links.
         val initFitW = 3840
         val initFitH = 2160
+        val showStatsHud = _ui.value.quality.showStatsHud
+        val devQuality = appContext?.let { loadDeviceQualityPrefs(it, device.id, showStatsHud) }
+            ?: QualityPrefs(showStatsHud = showStatsHud)
+        decoder.setActiveLayer(AppLayer.Hub.ordinal)
         _ui.update {
             it.withoutSession().copy(
                 layer = AppLayer.Hub,
@@ -523,11 +561,12 @@ class RcViewModel : ViewModel(), NativeCallback {
                 sessionPhase = SessionPhase.Connecting,
                 sessionMessage = "正在连接 ${device.name}…",
                 phoneSpec = phoneSpec,
+                quality = devQuality,
             )
         }
         _liveStats.value = LiveStats()
         _hostCursor.value = HostCursor()
-        val initRelayOnly = _ui.value.quality.relayOnly
+        val initRelayOnly = devQuality.relayOnly
         sessionCtrlExecutor.execute {
             if (sessionGen.get() != gen) return@execute
             val err = RcNative.nativeConnect(
@@ -567,6 +606,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         val st = _ui.value
         if (st.layer == AppLayer.Hub) {
             val needClearFocus = st.activeWindow != null
+            decoder.setActiveLayer(AppLayer.Fullscreen.ordinal)
             _ui.update {
                 it.copy(
                     layer = AppLayer.Fullscreen,
@@ -587,6 +627,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         val st = _ui.value
         if (st.layer == AppLayer.Fullscreen) {
             val needRestore = st.activeWindow != null
+            decoder.setActiveLayer(AppLayer.Hub.ordinal)
             _ui.update {
                 it.copy(
                     layer = AppLayer.Hub,
@@ -606,6 +647,8 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     fun disconnectAndReturnToDevices() {
         sessionGen.incrementAndGet()
+        gamepadController?.disconnectAll()
+        decoder.setActiveLayer(AppLayer.Devices.ordinal)
         decoder.resetSession()
         audioPlayer.stopAndRelease()
         pendingLiveVolume.set(-1)
@@ -715,6 +758,15 @@ class RcViewModel : ViewModel(), NativeCallback {
         ioExecutor.execute { RcNative.nativeSetAutoPrivacy(devId, next) }
     }
 
+    fun toggleLockOnDisconnect() {
+        val st = _ui.value
+        if (!st.privacyAllowed || st.privacyScreen) return
+        val devId = st.activeDevice?.id ?: return
+        val next = !st.vdisplayPref.lockOnDisconnect
+        _ui.update { it.copy(vdisplayPref = it.vdisplayPref.copy(lockOnDisconnect = next)) }
+        ioExecutor.execute { RcNative.nativeSetLockOnDisconnect(devId, next) }
+    }
+
     fun selectMonitor(index: Int) {
         if (_ui.value.currentMonitorIndex != index) {
             decoder.markStreamSwitch()
@@ -749,6 +801,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             )
         }
         val inFullscreen = _ui.value.layer == AppLayer.Fullscreen
+        decoder.setActiveLayer(_ui.value.layer.ordinal)
         sessionCtrlExecutor.execute {
             RcNative.nativeFocusWindow(window.hwnd)
             if (inFullscreen) {
@@ -758,18 +811,49 @@ class RcViewModel : ViewModel(), NativeCallback {
         syncHostQuality()
     }
 
+    fun moveWindowToMonitor(window: RunningWindowItem, monitorIndex: Int) {
+        val targetIdx = monitorIndex.coerceIn(0, 255)
+        _ui.update { st ->
+            st.copy(
+                windows = st.windows.map { w ->
+                    if (w.hwnd == window.hwnd) w.copy(monitor = targetIdx, minimized = false) else w
+                },
+            )
+        }
+        sessionCtrlExecutor.execute {
+            RcNative.nativeMoveWindowToMonitor(window.hwnd, targetIdx)
+        }
+    }
+
     fun setQuality(transform: (QualityPrefs) -> QualityPrefs) {
-        val prev = _ui.value.quality
+        val st = _ui.value
+        val prev = st.quality
         val next = transform(prev)
         if (next == prev) return
         _ui.update { it.copy(quality = next) }
-        appContext?.let { saveQualityPrefs(it, next) }
+        appContext?.let { ctx ->
+            if (next.showStatsHud != prev.showStatsHud) {
+                saveShowStatsHud(ctx, next.showStatsHud)
+            }
+            val devId = st.activeDevice?.id
+            if (!devId.isNullOrEmpty() && (
+                    next.resPreset != prev.resPreset ||
+                        next.fpsPreset != prev.fpsPreset ||
+                        next.mbpsPreset != prev.mbpsPreset ||
+                        next.yuv444 != prev.yuv444 ||
+                        next.relayOnly != prev.relayOnly
+                    )
+            ) {
+                saveDeviceQualityPrefs(ctx, devId, next)
+            }
+        }
         if (next.relayOnly != prev.relayOnly) {
             ioExecutor.execute { RcNative.nativeSetRelayOnly(next.relayOnly) }
         }
         if (next.resPreset != prev.resPreset ||
             next.fpsPreset != prev.fpsPreset ||
-            next.mbpsPreset != prev.mbpsPreset
+            next.mbpsPreset != prev.mbpsPreset ||
+            next.yuv444 != prev.yuv444
         ) {
             syncHostQuality()
         }
@@ -939,33 +1023,46 @@ class RcViewModel : ViewModel(), NativeCallback {
             val autoFps = q.fpsPreset == 0
             val fps = if (autoFps) 60 else q.fpsPreset.coerceIn(15, 240)
             val kbps = if (q.mbpsPreset <= 0) 0 else q.mbpsPreset * 1000
-            RcNative.nativeSetQuality(fitW, fitH, shortSide, fps, kbps, false, autoFps)
+            RcNative.nativeSetQuality(fitW, fitH, shortSide, fps, kbps, q.yuv444, autoFps)
         }
     }
 
-    private fun loadQualityPrefs(ctx: Context): QualityPrefs {
-        val sp = ctx.getSharedPreferences("rc_quality_prefs", Context.MODE_PRIVATE)
-        val rawRes = sp.getInt("res", 0)
-        val rawFps = sp.getInt("fps", 0)
-        val rawMbps = sp.getInt("mbps", 0)
-        val rawRelayOnly = sp.getBoolean("relay_only", false)
-        val rawShowStatsHud = sp.getBoolean("show_stats_hud", false)
+    private fun loadShowStatsHud(ctx: Context): Boolean =
+        ctx.getSharedPreferences(QUALITY_PREFS, Context.MODE_PRIVATE)
+            .getBoolean("show_stats_hud", false)
+
+    private fun saveShowStatsHud(ctx: Context, show: Boolean) {
+        ctx.getSharedPreferences(QUALITY_PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean("show_stats_hud", show)
+            .apply()
+    }
+
+    private fun loadDeviceQualityPrefs(ctx: Context, deviceId: String, showStatsHud: Boolean): QualityPrefs {
+        val sp = ctx.getSharedPreferences(QUALITY_PREFS, Context.MODE_PRIVATE)
+        val prefix = deviceQualityPrefix(deviceId)
+        val rawRes = sp.getInt("${prefix}res", 0)
+        val rawFps = sp.getInt("${prefix}fps", 0)
+        val rawMbps = sp.getInt("${prefix}mbps", 0)
+        val rawYuv444 = sp.getBoolean("${prefix}yuv444", false)
+        val rawRelayOnly = sp.getBoolean("${prefix}relay_only", false)
         return QualityPrefs(
             resPreset = if (rawRes in setOf(0, 1, 1440, 1080, 720)) rawRes else 0,
-            fpsPreset = if (rawFps in setOf(0, 30, 60, 120, 144)) rawFps else 0,
-            mbpsPreset = if (rawMbps in setOf(0, 10, 20, 40, 80)) rawMbps else 0,
+            fpsPreset = if (rawFps in setOf(0, 30, 60, 90, 120, 144)) rawFps else 0,
+            mbpsPreset = if (rawMbps in setOf(0, 5, 10, 20, 40, 80)) rawMbps else 0,
+            yuv444 = rawYuv444,
             relayOnly = rawRelayOnly,
-            showStatsHud = rawShowStatsHud,
+            showStatsHud = showStatsHud,
         )
     }
 
-    private fun saveQualityPrefs(ctx: Context, q: QualityPrefs) {
-        ctx.getSharedPreferences("rc_quality_prefs", Context.MODE_PRIVATE).edit()
-            .putInt("res", q.resPreset)
-            .putInt("fps", q.fpsPreset)
-            .putInt("mbps", q.mbpsPreset)
-            .putBoolean("relay_only", q.relayOnly)
-            .putBoolean("show_stats_hud", q.showStatsHud)
+    private fun saveDeviceQualityPrefs(ctx: Context, deviceId: String, q: QualityPrefs) {
+        val prefix = deviceQualityPrefix(deviceId)
+        ctx.getSharedPreferences(QUALITY_PREFS, Context.MODE_PRIVATE).edit()
+            .putInt("${prefix}res", q.resPreset)
+            .putInt("${prefix}fps", q.fpsPreset)
+            .putInt("${prefix}mbps", q.mbpsPreset)
+            .putBoolean("${prefix}yuv444", q.yuv444)
+            .putBoolean("${prefix}relay_only", q.relayOnly)
             .apply()
     }
 
@@ -988,9 +1085,25 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
+    val externalMouseState = ExternalMouseState()
+
     fun sendMouseButton(button: Int, down: Boolean) {
         RcNative.nativeSendMouseButton(button, down)
     }
+
+    fun recordMouseSecondaryOrBackMotion(nowMs: Long) {
+        externalMouseState.recordSecondaryOrBackMotion(nowMs)
+    }
+
+    fun recordMouseForwardMotion(nowMs: Long) {
+        externalMouseState.recordForwardMotion(nowMs)
+    }
+
+    fun handleMouseBackKey(isDown: Boolean, isRepeat: Boolean, nowMs: Long): Boolean =
+        externalMouseState.handleMouseBackKey(isDown, isRepeat, nowMs, ::sendMouseButton)
+
+    fun handleMouseForwardKey(isDown: Boolean, isRepeat: Boolean, nowMs: Long): Boolean =
+        externalMouseState.handleMouseForwardKey(isDown, isRepeat, nowMs, ::sendMouseButton)
 
     fun sendPen(
         phase: Int,
@@ -1008,6 +1121,73 @@ class RcViewModel : ViewModel(), NativeCallback {
         RcNative.nativeSendPen(phase, x, y, p, tiltXDeg, tiltYDeg, flags)
     }
 
+    fun sendGamepadState(state: GamepadState) {
+        if (_ui.value.gamepadDriverStatus == GDRIVER_UNKNOWN) return
+        RcNative.nativeSendGamepadState(
+            state.slot,
+            state.activeMask,
+            state.buttons,
+            state.lt,
+            state.rt,
+            state.lx,
+            state.ly,
+            state.rx,
+            state.ry,
+        )
+    }
+
+    fun installGamepadDriver() {
+        _ui.update { it.copy(gamepadDriverBannerDismissed = false) }
+        ioExecutor.execute { RcNative.nativeInstallGamepadDriver() }
+    }
+
+    fun dismissGamepadDriverBanner() {
+        _ui.update { it.copy(gamepadDriverBannerDismissed = true) }
+    }
+
+    fun setVirtualGamepadOpen(open: Boolean) {
+        if (open && _ui.value.gamepadDriverStatus == GDRIVER_UNKNOWN) {
+            val strings = com.rc.android.ui.resolveRcStrings(_ui.value.appLanguage)
+            val isEn = strings.gamepadDriverInstalled.any { it in 'a'..'z' }
+            showToast(
+                if (isEn) "Remote PC is on an older version; update it to use gamepad"
+                else "对方电脑版本较旧，请先更新电脑端以支持手柄"
+            )
+            return
+        }
+        _ui.update { it.copy(virtualGamepadOpen = open) }
+        gamepadController?.setVirtualActive(open)
+    }
+
+    fun updateVirtualGamepad(
+        buttons: Int,
+        lt: Int,
+        rt: Int,
+        lx: Int,
+        ly: Int,
+        rx: Int,
+        ry: Int,
+    ) {
+        gamepadController?.updateVirtualState(buttons, lt, rt, lx, ly, rx, ry)
+    }
+
+    fun handleGamepadKeyEvent(event: KeyEvent): Boolean {
+        val st = _ui.value
+        if (st.layer != AppLayer.Fullscreen || st.sessionPhase != SessionPhase.Connected) return false
+        return gamepadController?.onKeyEvent(event) == true
+    }
+
+    fun handleGamepadMotionEvent(event: MotionEvent): Boolean {
+        val st = _ui.value
+        if (st.layer != AppLayer.Fullscreen || st.sessionPhase != SessionPhase.Connected) return false
+        return gamepadController?.onGenericMotionEvent(event) == true
+    }
+
+    fun onGamepadPause() {
+        gamepadController?.disconnectAll()
+        _ui.update { if (it.virtualGamepadOpen) it.copy(virtualGamepadOpen = false) else it }
+    }
+
     fun sendWheel(delta: Int, horizontal: Boolean = false) {
         RcNative.nativeSendWheel(delta, horizontal)
     }
@@ -1015,6 +1195,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     // Input calls only queue a message: they run right here so keys, text and
     // sticky-modifier releases reach the host in the order they were made.
     fun releaseAllInput() {
+        externalMouseState.releaseAll(::sendMouseButton)
         RcNative.nativeReleaseAll()
     }
 
@@ -1040,12 +1221,12 @@ class RcViewModel : ViewModel(), NativeCallback {
         RcNative.nativeSendKey(modScan, false)
     }
 
-    fun attachSurface(surface: Surface) {
-        decoder.attachSurface(surface)
+    fun attachSurface(layer: AppLayer, surface: Surface) {
+        decoder.attachSurface(layer.ordinal, surface)
     }
 
-    fun detachSurface(surface: Surface) {
-        decoder.detachSurface(surface)
+    fun detachSurface(layer: AppLayer, surface: Surface) {
+        decoder.detachSurface(layer.ordinal, surface)
     }
 
     fun showToast(message: String) {
@@ -1128,6 +1309,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         // Fullscreen shows nothing about a lost session: the hub says why and offers to reconnect.
         val leave = (phase == SessionPhase.Disconnected || phase == SessionPhase.Error) &&
             _ui.value.layer == AppLayer.Fullscreen
+        val resetGamepad = phase != SessionPhase.Connected && phase != SessionPhase.Paused
         _ui.update { st ->
             maybeAutoOpenNoDisplay(
                 st.copy(
@@ -1136,8 +1318,14 @@ class RcViewModel : ViewModel(), NativeCallback {
                     sessionMessage = message,
                     layer = if (leave) AppLayer.Hub else st.layer,
                     activeWindow = if (leave) null else st.activeWindow,
+                    virtualGamepadOpen = if (resetGamepad) false else st.virtualGamepadOpen,
+                    gamepadDriverStatus = if (resetGamepad) GDRIVER_UNKNOWN else st.gamepadDriverStatus,
+                    gamepadDriverError = if (resetGamepad) "" else st.gamepadDriverError,
                 ),
             )
+        }
+        if (leave) {
+            decoder.setActiveLayer(AppLayer.Hub.ordinal)
         }
         if (phase != SessionPhase.Connected && phase != SessionPhase.Paused) {
             _liveStats.value = LiveStats()
@@ -1400,9 +1588,44 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
+    override fun onGamepadRumble(slot: Int, largeMotor: Int, smallMotor: Int) {
+        gamepadController?.onRumble(slot, largeMotor, smallMotor)
+    }
+
+    override fun onGamepadDriverStatus(status: Int, error: String) {
+        val prevStatus = _ui.value.gamepadDriverStatus
+        val strings = com.rc.android.ui.resolveRcStrings(_ui.value.appLanguage)
+        _ui.update {
+            it.copy(
+                gamepadDriverStatus = status,
+                gamepadDriverError = error,
+                gamepadDriverBannerDismissed = if (status == GDRIVER_NOT_INSTALLED || status == GDRIVER_FAILED) {
+                    false
+                } else {
+                    it.gamepadDriverBannerDismissed
+                },
+            )
+        }
+        when (status) {
+            GDRIVER_INSTALLED -> {
+                if (prevStatus != GDRIVER_UNKNOWN && prevStatus != GDRIVER_INSTALLED) {
+                    mainHandler.post { showToast(strings.gamepadDriverInstalled) }
+                }
+            }
+            GDRIVER_FAILED -> mainHandler.post {
+                val msg = if (error.isNotBlank()) "${strings.gamepadDriverFailed}：$error" else strings.gamepadDriverFailed
+                showToast(msg)
+            }
+        }
+    }
+
     override fun onPrivacyScreenState(on: Boolean, error: String, allowed: Boolean) {
         mainHandler.removeCallbacks(privacyTimeout)
         _ui.update { it.copy(privacyScreen = on, privacyAllowed = allowed, pendingPrivacy = null) }
+        if (allowed) {
+            val lockOn = _ui.value.vdisplayPref.lockOnDisconnect
+            ioExecutor.execute { RcNative.nativeSendLockOnDisconnect(lockOn) }
+        }
         if (error.isNotEmpty()) {
             mainHandler.post { showToast(error) }
         }
@@ -1418,6 +1641,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             customH = o.optInt("custom_h", 1080),
             customHz = o.optInt("custom_hz", 60),
             autoPrivacy = o.optBoolean("auto_privacy", false),
+            lockOnDisconnect = o.optBoolean("lock_on_disconnect", false),
         )
         _ui.update { st ->
             maybeAutoOpenNoDisplay(st.copy(vdisplayPref = pref))
@@ -1425,12 +1649,18 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     override fun onRouteChanged(relayOnly: Boolean) {
+        val gen = sessionGen.get()
         mainHandler.post {
-            val prev = _ui.value.quality
+            if (sessionGen.get() != gen) return@post
+            val st = _ui.value
+            val prev = st.quality
             if (prev.relayOnly != relayOnly) {
                 val next = prev.copy(relayOnly = relayOnly)
                 _ui.update { it.copy(quality = next) }
-                appContext?.let { saveQualityPrefs(it, next) }
+                val devId = st.activeDevice?.id
+                if (!devId.isNullOrEmpty()) {
+                    appContext?.let { saveDeviceQualityPrefs(it, devId, next) }
+                }
             }
         }
     }
@@ -1503,6 +1733,9 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
         networkCallback = null
         releaseMulticastLock()
+        gamepadController?.disconnectAll()
+        gamepadController?.stop()
+        gamepadController = null
         audioPlayer.stopAndRelease()
         decoder.destroy()
         ioExecutor.shutdown()
@@ -1526,6 +1759,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     private fun collectNetworkEnvJson(context: Context, appVersion: String): String {
         var transport = "none"
         var hasVpn = false
+        var vpnDefaultRoute: Boolean? = null
         var hasInternet = false
         val localV4 = LinkedHashSet<String>()
         val localV6 = LinkedHashSet<String>()
@@ -1571,7 +1805,22 @@ class RcViewModel : ViewModel(), NativeCallback {
                 hasInternet = activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 hasVpn = activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
                 transport = transportOf(activeCaps)
-                collectAddrs(cm.getLinkProperties(active))
+                val activeProps = cm.getLinkProperties(active)
+                if (hasVpn && activeProps != null) {
+                    val hasZeroDefault = activeProps.routes.any { it.isDefaultRoute }
+                    val slash1V4 = activeProps.routes
+                        .filter { it.destination.prefixLength == 1 && it.destination.address is Inet4Address }
+                        .mapNotNull { it.destination.address.hostAddress }
+                        .toSet()
+                    val slash1V6 = activeProps.routes
+                        .filter { it.destination.prefixLength == 1 && it.destination.address is Inet6Address }
+                        .mapNotNull { it.destination.address.hostAddress }
+                        .toSet()
+                    val hasHalfSpaceDefault =
+                        (slash1V4.size >= 2) || (slash1V6.size >= 2)
+                    vpnDefaultRoute = hasZeroDefault || hasHalfSpaceDefault
+                }
+                collectAddrs(activeProps)
                 // Only inspect underlying networks when the active default network for this app
                 // is itself a VPN tunnel (so we can report the physical transport & local IPs).
                 // When activeNetwork is not a VPN (including split-tunnel bypass), do not mark
@@ -1617,6 +1866,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         return JSONObject().apply {
             put("transport", transport)
             put("has_vpn", hasVpn)
+            if (vpnDefaultRoute != null) put("vpn_default_route", vpnDefaultRoute)
             put("has_internet", hasInternet)
             put("local_v4", JSONArray(localV4.toList()))
             put("local_v6", JSONArray(localV6.toList()))
@@ -1719,6 +1969,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     companion object {
         private const val TAG = "RcViewModel"
         private const val SETTINGS_PREFS = "rc_settings"
+        private const val QUALITY_PREFS = "rc_quality_prefs"
         const val MAX_NAME_LEN = 32
         private const val NETWORK_SETTLE_MS = 1000L
 
@@ -1741,3 +1992,5 @@ internal fun isLanInterfaceName(name: String): Boolean {
     if (low.isEmpty() || low == "lo") return false
     return NON_LAN_IFACE_PREFIXES.none { low.startsWith(it) }
 }
+
+internal fun deviceQualityPrefix(deviceId: String): String = "dev_${deviceId.trim()}_"

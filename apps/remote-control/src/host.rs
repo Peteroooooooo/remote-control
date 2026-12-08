@@ -196,6 +196,8 @@ pub async fn session(
     }
     let id = conn.stable_id();
     ACTIVE_PEERS.lock().unwrap().push((id, peer_id.clone()));
+    let mut disconnect_grace = crate::privacy::RECONNECT_GRACE;
+    let mut lock_on_disconnect = false;
     let r = stream(
         &conn,
         send,
@@ -209,6 +211,8 @@ pub async fn session(
         privacy.clone(),
         allow_privacy,
         floor,
+        &mut disconnect_grace,
+        &mut lock_on_disconnect,
     )
     .await;
     SESSIONS.lock().unwrap().retain(|c| c.stable_id() != id);
@@ -218,12 +222,41 @@ pub async fn session(
         peers.iter().any(|(_, p)| p == &peer_id)
     };
     if !still_active {
-        privacy.on_peer_disconnected(&peer_id);
+        let protected = privacy.protected_display();
+        if privacy.is_active() {
+            privacy.on_peer_disconnected(&peer_id, disconnect_grace);
+        } else if allow_privacy && lock_on_disconnect {
+            privacy.lock_on_disconnect(&peer_id, disconnect_grace);
+        }
         if let Some(vd) = &vdisplay {
-            vd.on_peer_disconnected(&peer_id, privacy.protected_display().as_deref());
+            vd.on_peer_disconnected(&peer_id, protected.as_deref());
         }
     }
     r
+}
+
+/// Whether the remote viewer intentionally closed the session (closing the
+/// viewer window or tapping Disconnect) rather than dropping due to a network
+/// outage, route switch, or retry.
+fn is_clean_viewer_close(reason: Option<&iroh::endpoint::ConnectionError>) -> bool {
+    matches!(
+        reason,
+        Some(iroh::endpoint::ConnectionError::ApplicationClosed(ac))
+            if ac.error_code.into_inner() == 0
+                && matches!(ac.reason.as_ref(), b"bye" | b"viewer disconnected" | b"cancelled")
+    )
+}
+
+/// How long privacy screen should wait before locking & restoring physical
+/// displays after a session ends.
+fn disconnect_grace_for(reason: Option<&iroh::endpoint::ConnectionError>) -> Duration {
+    if is_clean_viewer_close(reason) {
+        Duration::ZERO
+    } else if matches!(reason, Some(iroh::endpoint::ConnectionError::TimedOut)) {
+        crate::privacy::TIMEOUT_RECONNECT_GRACE
+    } else {
+        crate::privacy::RECONNECT_GRACE
+    }
 }
 
 /// Adds `conn` and takes out the sessions it replaces: a viewer window keeps
@@ -261,6 +294,8 @@ async fn stream(
     privacy: crate::privacy::PrivacyController,
     allow_privacy: bool,
     floor: crate::cc::Floor,
+    disconnect_grace: &mut Duration,
+    lock_on_disconnect: &mut bool,
 ) -> Result<()> {
     let hevc = cfg.hevc && hello.caps & CAN_HEVC != 0;
     let cfg = PipeConfig { hevc, viewer444: hevc && hello.caps & CAN_HEVC444 != 0, ..cfg };
@@ -376,6 +411,14 @@ async fn stream(
     // Send initial virtual display driver status right away so the viewer knows whether
     // rule 5 (create popup) or rule 6 (remote install prompt) applies if no display exists.
     let _ = wtx.send(driver_status_msg(init_driver_state));
+    let _ = wtx.send(Msg::GamepadDriverStatus {
+        status: if crate::gamepad::driver_installed() {
+            crate::proto::GDRIVER_INSTALLED
+        } else {
+            crate::proto::GDRIVER_NOT_INSTALLED
+        },
+        error: String::new(),
+    });
     let _ = wtx.send(Msg::PrivacyScreenState { on: privacy_active, error: privacy_err, allowed: allow_privacy });
     let pipe = {
         let (tx, sh, info) = (tx.clone(), sh.clone(), wtx.clone());
@@ -453,8 +496,24 @@ async fn stream(
         allow_privacy,
         read_only,
         want_windows,
+        lock_on_disconnect,
     )
     .await;
+    // Inspect the peer's close reason BEFORE calling `conn.close()` locally,
+    // because calling `conn.close()` first would record `LocallyClosed` and hide
+    // a clean viewer disconnect (`b"bye"` / `b"viewer disconnected"`).
+    let mut peer_close = conn.close_reason();
+    if peer_close.is_none() {
+        let _ = tokio::time::timeout(Duration::from_millis(100), conn.closed()).await;
+        peer_close = conn.close_reason();
+    }
+    *disconnect_grace = disconnect_grace_for(peer_close.as_ref());
+    if privacy.is_active() {
+        log!(
+            "privacy: session stream ended (peer_close={peer_close:?}, grace={}s)",
+            disconnect_grace.as_secs()
+        );
+    }
     // Close first: writes still waiting on the link (lossless audio) end at once.
     conn.close(0u32.into(), b"bye");
     let _ = tokio::task::spawn_blocking(move || drop(audio_host)).await;
@@ -695,6 +754,8 @@ enum InjectCmd {
         reply: tokio::sync::oneshot::Sender<Vec<crate::proto::WindowDesc>>,
     },
     ReleaseAll { display: windows::Win32::Foundation::RECT },
+    Gamepad(crate::proto::GamepadState),
+    GamepadResetNotice,
     Cursor { display: windows::Win32::Foundation::RECT, reply: tokio::sync::oneshot::Sender<(u16, u16)> },
 }
 
@@ -716,11 +777,14 @@ async fn control_loop(
     allow_privacy: bool,
     read_only: bool,
     want_windows: bool,
+    lock_on_disconnect: &mut bool,
 ) -> Result<()> {
     let init_display = *sh.display.lock().unwrap();
     let (inj_tx, inj_rx) = std::sync::mpsc::channel::<InjectCmd>();
+    let wtx_gamepad = wtx.clone();
     let inj_thread = std::thread::Builder::new().name("inject".into()).spawn(move || {
         let mut inj = Injector::new(init_display);
+        let mut gamepad_host = crate::gamepad::GamepadHost::new(wtx_gamepad);
         let mut last_move_pos: Option<(u16, u16)> = None;
         let mut last_move_at = Instant::now() - Duration::from_secs(1);
         while let Ok(cmd) = inj_rx.recv() {
@@ -779,6 +843,13 @@ async fn control_loop(
                 InjectCmd::ReleaseAll { display } => {
                     inj.set_display(display);
                     inj.release_all();
+                    gamepad_host.release_all();
+                }
+                InjectCmd::Gamepad(g) => {
+                    gamepad_host.apply(g);
+                }
+                InjectCmd::GamepadResetNotice => {
+                    gamepad_host.reset_driver_notice();
                 }
                 InjectCmd::Cursor { display, reply } => {
                     inj.set_display(display);
@@ -787,6 +858,7 @@ async fn control_loop(
             }
         }
         inj.release_all();
+        gamepad_host.release_all();
     })?;
     let guard_epoch = Instant::now();
     let mut input_guard = crate::input_guard::InputGuard::new();
@@ -844,6 +916,56 @@ async fn control_loop(
             Msg::TextInput { text } => {
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) && !text.is_empty() {
                     let _ = inj_tx.send(InjectCmd::Text { display, text });
+                }
+            }
+            Msg::GamepadState(g) => {
+                if !read_only && matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
+                    let _ = inj_tx.send(InjectCmd::Gamepad(g));
+                }
+            }
+            Msg::GamepadDriverInstall => {
+                if read_only {
+                    let _ = wtx.send(Msg::GamepadDriverStatus {
+                        status: crate::proto::GDRIVER_FAILED,
+                        error: crate::i18n::tr("只读连接无法安装手柄驱动", "Read-only connection cannot install the gamepad driver").into(),
+                    });
+                    continue;
+                }
+                if crate::gamepad::driver_installed() {
+                    let _ = inj_tx.send(InjectCmd::GamepadResetNotice);
+                    let _ = wtx.send(Msg::GamepadDriverStatus {
+                        status: crate::proto::GDRIVER_INSTALLED,
+                        error: String::new(),
+                    });
+                } else if crate::gamepad::is_driver_installing() {
+                    let _ = wtx.send(Msg::GamepadDriverStatus {
+                        status: crate::proto::GDRIVER_INSTALLING,
+                        error: String::new(),
+                    });
+                } else {
+                    let _ = wtx.send(Msg::GamepadDriverStatus {
+                        status: crate::proto::GDRIVER_INSTALLING,
+                        error: String::new(),
+                    });
+                    let wtx_clone = wtx.clone();
+                    let inj_tx_clone = inj_tx.clone();
+                    tokio::spawn(async move {
+                        match crate::gamepad::install_driver().await {
+                            Ok(()) => {
+                                let _ = inj_tx_clone.send(InjectCmd::GamepadResetNotice);
+                                let _ = wtx_clone.send(Msg::GamepadDriverStatus {
+                                    status: crate::proto::GDRIVER_INSTALLED,
+                                    error: String::new(),
+                                });
+                            }
+                            Err(e) => {
+                                let _ = wtx_clone.send(Msg::GamepadDriverStatus {
+                                    status: crate::proto::GDRIVER_FAILED,
+                                    error: format!("{e:#}"),
+                                });
+                            }
+                        }
+                    });
                 }
             }
             Msg::FocusWindow { hwnd } => {
@@ -1091,6 +1213,12 @@ async fn control_loop(
                     }
                 }
             }
+            Msg::SetLockOnDisconnect { on } => {
+                if allow_privacy {
+                    *lock_on_disconnect = on;
+                    log!("privacy: lock-on-disconnect set to {on}");
+                }
+            }
             Msg::ReleaseAll => {
                 let _ = inj_tx.send(InjectCmd::ReleaseAll { display });
             }
@@ -1236,5 +1364,33 @@ mod tests {
         let third = SecretKey::from_bytes(&[3; 32]).public();
         assert!(replace_session(&mut s, &Fake(third, 4)).is_empty());
         assert_eq!(s.len(), 3);
+    }
+
+    #[test]
+    fn clean_viewer_close_distinguishes_intentional_disconnect_from_drops() {
+        use iroh::endpoint::{ApplicationClose, ConnectionError, VarInt};
+
+        let app_close = |code: u32, reason: &'static [u8]| {
+            ConnectionError::ApplicationClosed(ApplicationClose {
+                error_code: VarInt::from_u32(code),
+                reason: reason.into(),
+            })
+        };
+
+        assert!(super::is_clean_viewer_close(Some(&app_close(0, b"bye"))));
+        assert!(super::is_clean_viewer_close(Some(&app_close(0, b"viewer disconnected"))));
+        assert!(super::is_clean_viewer_close(Some(&app_close(0, b"cancelled"))));
+        assert!(!super::is_clean_viewer_close(Some(&app_close(0, b"route"))));
+        assert!(!super::is_clean_viewer_close(Some(&app_close(0, b"retry"))));
+        assert!(!super::is_clean_viewer_close(Some(&app_close(0, b"host silent"))));
+        assert!(!super::is_clean_viewer_close(Some(&app_close(1, b"bye"))));
+        assert!(!super::is_clean_viewer_close(Some(&ConnectionError::TimedOut)));
+        assert!(!super::is_clean_viewer_close(Some(&ConnectionError::LocallyClosed)));
+        assert!(!super::is_clean_viewer_close(None));
+
+        assert_eq!(super::disconnect_grace_for(Some(&app_close(0, b"viewer disconnected"))), std::time::Duration::ZERO);
+        assert_eq!(super::disconnect_grace_for(Some(&ConnectionError::TimedOut)), crate::privacy::TIMEOUT_RECONNECT_GRACE);
+        assert_eq!(super::disconnect_grace_for(Some(&app_close(0, b"route"))), crate::privacy::RECONNECT_GRACE);
+        assert_eq!(super::disconnect_grace_for(None), crate::privacy::RECONNECT_GRACE);
     }
 }

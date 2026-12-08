@@ -37,12 +37,18 @@ pub struct LobbyArgs {
 /// Started from Explorer, the console window is this process's alone (or absent
 /// with `windows_subsystem = "windows"`): hide it if any and log to `lobby.log`
 /// instead. Redirected output stays as it is.
-fn leave_own_console(log: &std::path::Path) {
+fn leave_own_console(log: &std::path::Path) -> bool {
     use windows::Win32::{
         Storage::FileSystem::{FILE_TYPE_CHAR, FILE_TYPE_UNKNOWN, GetFileType},
         System::Console::{FreeConsole, GetConsoleProcessList, GetStdHandle, STD_OUTPUT_HANDLE},
     };
     let mut pids = [0u32; 4];
+    let redirect = |path: &std::path::Path| -> bool {
+        if std::fs::metadata(path).is_ok_and(|m| m.len() > 4 << 20) {
+            let _ = std::fs::rename(path, path.with_file_name("lobby.old.log"));
+        }
+        crate::service::redirect_to(path).is_ok()
+    };
     unsafe {
         let out_type = GetStdHandle(STD_OUTPUT_HANDLE)
             .ok()
@@ -51,9 +57,29 @@ fn leave_own_console(log: &std::path::Path) {
             .unwrap_or(FILE_TYPE_UNKNOWN);
         if out_type == FILE_TYPE_CHAR && GetConsoleProcessList(&mut pids) == 1 {
             let _ = FreeConsole();
-            let _ = crate::service::redirect_to(log);
+            return redirect(log);
         } else if out_type == FILE_TYPE_UNKNOWN {
-            let _ = crate::service::redirect_to(log);
+            return redirect(log);
+        }
+    }
+    false
+}
+
+/// Hides a standalone console window without creating or redirecting `lobby.log`
+/// (used while handing off to an already-running lobby instance).
+fn detach_own_console() {
+    use windows::Win32::{
+        Storage::FileSystem::{FILE_TYPE_CHAR, GetFileType},
+        System::Console::{FreeConsole, GetConsoleProcessList, GetStdHandle, STD_OUTPUT_HANDLE},
+    };
+    let mut pids = [0u32; 4];
+    unsafe {
+        let out_type = GetStdHandle(STD_OUTPUT_HANDLE)
+            .ok()
+            .filter(|h| !h.is_invalid() && !h.0.is_null())
+            .map(|h| GetFileType(h));
+        if out_type == Some(FILE_TYPE_CHAR) && GetConsoleProcessList(&mut pids) == 1 {
+            let _ = FreeConsole();
         }
     }
 }
@@ -66,7 +92,7 @@ fn leave_own_console(log: &std::path::Path) {
 /// If a previous lobby is still finishing shutdown (stopping the service after
 /// removing its tray icon), we wait for it to release the mutex and then start
 /// cleanly on the first click instead of exiting silently.
-fn first_lobby(key: &std::path::Path, log: &std::path::Path) -> bool {
+fn first_lobby(key: &std::path::Path) -> bool {
     use std::time::{Duration, Instant};
     use windows::{
         Win32::{
@@ -111,7 +137,7 @@ fn first_lobby(key: &std::path::Path, log: &std::path::Path) -> bool {
             if !left_console {
                 // Hide the console while waiting for a previous instance to finish
                 // shutting down (or starting up), so no black window lingers.
-                leave_own_console(log);
+                detach_own_console();
                 left_console = true;
             }
             std::thread::sleep(Duration::from_millis(80));
@@ -132,13 +158,35 @@ pub fn run(a: LobbyArgs) -> Result<()> {
     crate::i18n::init_from_key(&key);
     crate::theme::init_from_key(&key);
     let log = key.with_file_name("lobby.log");
-    if !first_lobby(&key, &log) {
+    if !first_lobby(&key) {
         return Ok(());
     }
-    leave_own_console(&log);
+    if leave_own_console(&log) {
+        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        crate::log!(
+            "==== lobby started {:04}-{:02}-{:02} {:02}:{:02}:{:02}, v{}, pid {}",
+            t.wYear,
+            t.wMonth,
+            t.wDay,
+            t.wHour,
+            t.wMinute,
+            t.wSecond,
+            crate::update::APP_VERSION,
+            std::process::id()
+        );
+    }
+    let deploy_outcome = if !backend::PREVIEW {
+        crate::deploy::maybe_apply_adjacent_deploy_toml()
+    } else {
+        None
+    };
+    let hidden = a.hidden || deploy_outcome.as_ref().is_some_and(|o| !o.open_lobby);
     crate::goaway::install(false);
     let view_args = a.view_args.map(|s| s.split_whitespace().map(String::from).collect()).unwrap_or_default();
-    let b = backend::Backend::start(key, view_args, !a.no_lan, !a.hidden, a.own_node)?;
+    let b = backend::Backend::start(key, view_args, !a.no_lan, !hidden, a.own_node)?;
+    if deploy_outcome.is_some_and(|o| o.need_elevated_service) {
+        b.service(true);
+    }
     // No tray icon in the preview: the real lobby finds its window by the
     // tray's class. Closing the preview's window quits it.
     if !backend::PREVIEW {
@@ -158,7 +206,7 @@ pub fn run(a: LobbyArgs) -> Result<()> {
             std::process::exit(0);
         });
     }
-    let r = ui::run(b.clone(), a.hidden);
+    let r = ui::run(b.clone(), hidden);
     b.flush_undoables();
     b.goodbye(net::CLOSE_STOPPED);
     r

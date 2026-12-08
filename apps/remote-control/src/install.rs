@@ -320,6 +320,14 @@ fn remove_firewall_rule() {
 /// Without a rule the firewall drops direct connections to the service: it
 /// never shows the "allow access" prompt for a program without a desktop.
 fn add_firewall_rule(exe: &Path) -> Result<()> {
+    // An explicit Windows Firewall Block rule (e.g. from dismissing the initial
+    // non-admin prompt) overrides Allow rules, so clear stale Block rules for
+    // this exact executable first.
+    if let Ok(removed) = crate::doctor::remove_blocking_firewall_rules_for(exe)
+        && removed > 0
+    {
+        println!("  firewall: removed {removed} blocking rule(s) for {}", exe.display());
+    }
     remove_firewall_rule();
     run(
         "netsh",
@@ -375,6 +383,14 @@ pub fn set_auto_start(auto: bool) -> Result<()> {
     }
     .context("change service start type")?;
     Ok(())
+}
+
+/// Whether the current user can stop and start the installed service without UAC.
+pub fn can_control_service() -> bool {
+    let Ok(mgr) = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT) else {
+        return false;
+    };
+    mgr.open_service(SERVICE_NAME, ServiceAccess::STOP | ServiceAccess::START | ServiceAccess::QUERY_STATUS).is_ok()
 }
 
 /// Starts the service. Works for an interactive non-admin user once SDDL is set.

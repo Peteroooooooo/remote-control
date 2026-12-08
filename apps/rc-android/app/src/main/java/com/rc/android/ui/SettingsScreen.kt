@@ -12,6 +12,7 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -104,6 +105,7 @@ fun SettingsScreen(
     onUpdateNow: () -> Unit,
     onRetryUpdate: () -> Unit,
     onInstall: () -> Unit,
+    onOpenReleaseNotes: () -> Unit = {},
     onBack: () -> Unit,
 ) {
     val c = RcThemeColors.current
@@ -211,7 +213,7 @@ fun SettingsScreen(
                 Spacer(Modifier.height(22.dp))
                 SectionHead(s.secAbout)
                 SettingsGroup {
-                    AboutRow(version, update, onCheckUpdate, onUpdateNow, onRetryUpdate, onInstall)
+                    AboutRow(version, update, onCheckUpdate, onUpdateNow, onRetryUpdate, onInstall, onOpenReleaseNotes)
                 }
                 Spacer(Modifier.height(24.dp))
             }
@@ -718,6 +720,7 @@ private fun AboutRow(
     onUpdateNow: () -> Unit,
     onRetry: () -> Unit,
     onInstall: () -> Unit,
+    onOpenReleaseNotes: () -> Unit = {},
 ) {
     val c = RcThemeColors.current
     val s = RcL10n.current
@@ -756,7 +759,16 @@ private fun AboutRow(
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onOpenReleaseNotes,
+                ),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
             Text(text = "Remote Control v$version", color = c.label, fontSize = 15.sp, fontWeight = FontWeight.Medium)
             Text(
                 text = desc,

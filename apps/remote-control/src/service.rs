@@ -9,11 +9,12 @@
 
 use std::{
     ffi::OsString,
-    fs::OpenOptions,
+    fs::{File, OpenOptions},
+    io::Write,
     os::windows::io::AsRawHandle,
     path::{Path, PathBuf},
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU8, Ordering},
     },
     time::{Duration, Instant},
@@ -109,9 +110,32 @@ pub fn redirect_output(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Sends stdout and stderr to the end of `path`.
+static LOG_FILE: Mutex<Option<File>> = Mutex::new(None);
+
+/// Writes `line` directly to the active log file (flushing immediately) when
+/// [`redirect_to`] has been called, avoiding reliance on `SetStdHandle` alone
+/// for GUI (`windows_subsystem = "windows"`) processes. Returns `true` if written.
+pub fn write_log_line(line: &str) -> bool {
+    let Ok(mut guard) = LOG_FILE.lock() else {
+        return false;
+    };
+    let Some(f) = guard.as_mut() else {
+        return false;
+    };
+    let _ = writeln!(f, "{line}");
+    let _ = f.flush();
+    true
+}
+
+/// Sends stdout and stderr to the end of `path`, and registers an explicit
+/// file sink for `log!(...)` so output is flushed reliably even in GUI processes.
 pub fn redirect_to(path: &std::path::Path) -> Result<()> {
     let f = OpenOptions::new().create(true).append(true).open(path)?;
+    if let Ok(cloned) = f.try_clone()
+        && let Ok(mut guard) = LOG_FILE.lock()
+    {
+        *guard = Some(cloned);
+    }
     unsafe {
         let h = HANDLE(f.as_raw_handle());
         SetStdHandle(STD_OUTPUT_HANDLE, h)?;
@@ -222,20 +246,51 @@ fn run_service() -> Result<()> {
 struct StopEvents {
     stop: HANDLE,
     shutdown: HANDLE,
+    handoff: HANDLE,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopReason {
+    Stop,
+    Shutdown,
+    Handoff,
 }
 
 impl StopEvents {
     fn create() -> Result<StopEvents> {
         let ev = |name: &str| unsafe { CreateEventW(None, true, false, &HSTRING::from(name)) }.with_context(|| format!("create {name}"));
-        Ok(StopEvents { stop: ev(goaway::HELPER_STOP)?, shutdown: ev(goaway::HELPER_SHUTDOWN)? })
+        Ok(StopEvents {
+            stop: ev(goaway::HELPER_STOP)?,
+            shutdown: ev(goaway::HELPER_SHUTDOWN)?,
+            handoff: ev(goaway::HELPER_HANDOFF)?,
+        })
     }
 
     fn reset(&self) {
         unsafe {
             let _ = ResetEvent(self.stop);
             let _ = ResetEvent(self.shutdown);
+            let _ = ResetEvent(self.handoff);
         }
     }
+}
+
+/// Decides whether the helper should hand off when the active console session
+/// changes. Ignores brief `u32::MAX` (`0xFFFFFFFF`) glitches during lock/unlock
+/// session transitions (requiring 4 consecutive 500 ms ticks = 2 s before
+/// treating console as genuinely absent), while immediately handing off once a
+/// distinct valid console session appears.
+fn should_handoff_console(helper_session: u32, console: u32, no_console_ticks: &mut u8) -> bool {
+    if console == helper_session {
+        *no_console_ticks = 0;
+        return false;
+    }
+    if console == u32::MAX {
+        *no_console_ticks = no_console_ticks.saturating_add(1);
+        return *no_console_ticks >= 4;
+    }
+    *no_console_ticks = 0;
+    true
 }
 
 /// Keeps SCM's service binary path and firewall rule in sync if the user
@@ -286,6 +341,7 @@ fn supervise(stop: &AtomicU8) {
     let mut last_err = String::new();
     let mut last_exe: Option<PathBuf> = None;
     let mut next_path_heal = Instant::now();
+    let mut no_console_ticks = 0u8;
     while stop.load(Ordering::SeqCst) == RUN {
         sync_service_exe(&mut last_exe, &mut next_path_heal);
         let console = unsafe { WTSGetActiveConsoleSessionId() };
@@ -293,11 +349,13 @@ fn supervise(stop: &AtomicU8) {
             if let Some(code) = h.exit_code() {
                 let lived = h.started.elapsed();
                 log!("helper in session {} exited with code {code} after {:.0} s", h.session, lived.as_secs_f64());
+                no_console_ticks = 0;
                 quick_deaths = if lived < Duration::from_secs(10) { quick_deaths + 1 } else { 0 };
                 next_try = Instant::now() + Duration::from_secs(1 << quick_deaths.min(5));
-            } else if h.session != console {
-                log!("console moved from session {} to {console}: restarting the helper", h.session);
-                h.stop(events.as_ref(), false);
+            } else if should_handoff_console(h.session, console, &mut no_console_ticks) {
+                log!("console moved from session {} to {console}: handing off the helper", h.session);
+                no_console_ticks = 0;
+                h.stop(events.as_ref(), StopReason::Handoff);
             } else {
                 helper = Some(h);
             }
@@ -310,6 +368,7 @@ fn supervise(stop: &AtomicU8) {
                 Ok(h) => {
                     log!("helper started in session {console}, pid {}", h.pid);
                     last_err.clear();
+                    no_console_ticks = 0;
                     helper = Some(h);
                 }
                 Err(e) => {
@@ -325,7 +384,8 @@ fn supervise(stop: &AtomicU8) {
         std::thread::sleep(Duration::from_millis(500));
     }
     if let Some(h) = helper {
-        h.stop(events.as_ref(), stop.load(Ordering::SeqCst) == SHUTDOWN);
+        let reason = if stop.load(Ordering::SeqCst) == SHUTDOWN { StopReason::Shutdown } else { StopReason::Stop };
+        h.stop(events.as_ref(), reason);
     }
 }
 
@@ -403,17 +463,22 @@ impl Helper {
 
     /// Asks the helper to close its sessions with a reason and exit; kills
     /// it if it has not within `STOP_WAIT`.
-    fn stop(self, events: Option<&StopEvents>, shutdown: bool) {
+    fn stop(self, events: Option<&StopEvents>, reason: StopReason) {
         const STOP_WAIT: u32 = 3000;
         if let Some(e) = events {
             let t = Instant::now();
+            let ev = match reason {
+                StopReason::Stop => e.stop,
+                StopReason::Shutdown => e.shutdown,
+                StopReason::Handoff => e.handoff,
+            };
             unsafe {
-                let _ = SetEvent(if shutdown { e.shutdown } else { e.stop });
+                let _ = SetEvent(ev);
                 if WaitForSingleObject(self.process, STOP_WAIT) != WAIT_TIMEOUT {
-                    return log!("helper exited {} ms after the stop request", t.elapsed().as_millis());
+                    return log!("helper exited {} ms after the {reason:?} request", t.elapsed().as_millis());
                 }
             }
-            log!("helper still running {STOP_WAIT} ms after the stop request: killing it");
+            log!("helper still running {STOP_WAIT} ms after the {reason:?} request: killing it");
         }
         self.kill();
     }
@@ -494,4 +559,30 @@ pub fn allow_com_from_user() -> Result<()> {
         .context("CoInitializeSecurity")?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_handoff_console;
+
+    #[test]
+    fn console_handoff_debounces_transient_no_console_and_switches_immediately_on_new_session() {
+        let mut ticks = 0u8;
+        assert!(!should_handoff_console(1, 1, &mut ticks));
+        // Transient u32::MAX glitches during lock/unlock transitions do not kill the helper.
+        assert!(!should_handoff_console(1, u32::MAX, &mut ticks));
+        assert!(!should_handoff_console(1, u32::MAX, &mut ticks));
+        assert!(!should_handoff_console(1, u32::MAX, &mut ticks));
+        // Returning to same session resets counter.
+        assert!(!should_handoff_console(1, 1, &mut ticks));
+        assert_eq!(ticks, 0);
+        // Persistent u32::MAX (4 ticks = 2 s) triggers handoff.
+        for _ in 0..3 {
+            assert!(!should_handoff_console(1, u32::MAX, &mut ticks));
+        }
+        assert!(should_handoff_console(1, u32::MAX, &mut ticks));
+        // Moving to a distinct valid session hands off immediately.
+        ticks = 0;
+        assert!(should_handoff_console(1, 2, &mut ticks));
+    }
 }

@@ -266,9 +266,36 @@ fn self_signed(dir: &Path) -> Result<(CertificateDer<'static>, PrivateKeyDer<'st
     Ok((cert, key))
 }
 
+/// Whether `a` is a globally routable public IPv4 address (excluding private,
+/// loopback, link-local, CGNAT `100.64.0.0/10`, benchmark/Fake-IP
+/// `198.18.0.0/15`, multicast, documentation, and reserved ranges).
+fn is_public_ipv4(a: std::net::Ipv4Addr) -> bool {
+    let o = a.octets();
+    !(a.is_private()
+        || a.is_loopback()
+        || a.is_link_local()
+        || a.is_unspecified()
+        || a.is_broadcast()
+        || a.is_multicast()
+        || a.is_documentation()
+        || o[0] == 0
+        || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        || (o[0] == 198 && (o[1] & 0xfe) == 18)
+        || o[0] >= 240)
+}
+
+/// Parses a plain-text response (trimmed) into a public IPv4 address.
+fn parse_public_ipv4(text: &str) -> Option<std::net::Ipv4Addr> {
+    let ip: std::net::Ipv4Addr = text.trim().parse().ok()?;
+    is_public_ipv4(ip).then_some(ip)
+}
+
 /// This server's public IPs: an IPv6 and an IPv4 address on its network
 /// interfaces; when no interface has a public IPv4 (behind 1:1 NAT, as on
-/// AWS, or in a container), the one api.ipify.org sees.
+/// Alibaba Cloud / Tencent Cloud / AWS, or in a container), probes cloud
+/// metadata and multiple public IP echo services (both China-accessible and
+/// global).
 pub async fn public_ips() -> Result<Vec<String>> {
     let mut v6 = None;
     let mut v4 = None;
@@ -280,14 +307,12 @@ pub async fn public_ips() -> Result<Vec<String>> {
             v6 = i.ipv6.iter().map(|n| n.addr()).find(|a| (a.segments()[0] & 0xe000) == 0x2000);
         }
         if v4.is_none() {
-            v4 = i.ipv4.iter().map(|n| n.addr()).find(|a| {
-                !(a.is_private() || a.is_loopback() || a.is_link_local() || (a.octets()[0] == 100 && (a.octets()[1] & 0xc0) == 64))
-            });
+            v4 = i.ipv4.iter().map(|n| n.addr()).find(|a| is_public_ipv4(*a));
         }
     }
     let v4 = match v4 {
         Some(a) => Some(a.to_string()),
-        None => match ask_ipify().await {
+        None => match discover_public_ipv4().await {
             Ok(a) => Some(a),
             Err(e) => {
                 warn!("public IPv4: {e:#}");
@@ -303,17 +328,165 @@ pub async fn public_ips() -> Result<Vec<String>> {
     Ok(found)
 }
 
-async fn ask_ipify() -> Result<String> {
+fn build_probe_clients() -> Result<(reqwest::Client, reqwest::Client)> {
     let tls = crate::tls::ca().client_config(iroh_relay::tls::default_provider()).context("TLS setup")?;
-    let client = reqwest::Client::builder().tls_backend_preconfigured(tls).timeout(Duration::from_secs(5)).build()?;
-    let text = client.get("https://api.ipify.org").send().await?.error_for_status()?.text().await?;
-    let ip: std::net::Ipv4Addr = text.trim().parse().map_err(|_| anyhow!("api.ipify.org answered {text:?}"))?;
-    Ok(ip.to_string())
+    // Even HTTP-only clients must pass `tls_backend_preconfigured` because
+    // `reqwest` is compiled with `rustls-no-provider` and panics on `.build()`
+    // if no global rustls `CryptoProvider` has been installed yet.
+    let meta_client = reqwest::Client::builder()
+        .tls_backend_preconfigured(tls.clone())
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_millis(300))
+        .timeout(Duration::from_millis(800))
+        .build()?;
+    let public_client = reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
+        .no_proxy()
+        .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_millis(1500))
+        .timeout(Duration::from_secs(3))
+        .build()?;
+    Ok((meta_client, public_client))
+}
+
+async fn read_capped_text(mut resp: reqwest::Response, max_bytes: usize) -> Result<String> {
+    let mut buf = Vec::with_capacity(max_bytes.min(64));
+    while let Some(chunk) = resp.chunk().await? {
+        let take = (max_bytes - buf.len()).min(chunk.len());
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+async fn probe_url_ipv4(client: reqwest::Client, url: &'static str) -> std::result::Result<(&'static str, std::net::Ipv4Addr), String> {
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("{url}: {e}"))?;
+    let text = read_capped_text(resp, 64).await.map_err(|e| format!("{url}: {e}"))?;
+    parse_public_ipv4(&text)
+        .map(|ip| (url, ip))
+        .ok_or_else(|| format!("{url}: invalid IP {:?}", text.trim()))
+}
+
+async fn probe_aliyun_metadata(client: reqwest::Client) -> std::result::Result<(&'static str, std::net::Ipv4Addr), String> {
+    let token = match client
+        .put("http://100.100.100.200/latest/api/token")
+        .header("X-aliyun-ecs-metadata-token-ttl-seconds", "60")
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+    {
+        Ok(resp) => read_capped_text(resp, 256).await.ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        Err(_) => None,
+    };
+
+    let mut last_err = String::new();
+    for url in [
+        "http://100.100.100.200/latest/meta-data/eipv4",
+        "http://100.100.100.200/latest/meta-data/public-ipv4",
+    ] {
+        let mut req = client.get(url);
+        if let Some(tok) = &token {
+            req = req.header("X-aliyun-ecs-metadata-token", tok);
+        }
+        match req.send().await.and_then(|r| r.error_for_status()) {
+            Ok(resp) => match read_capped_text(resp, 64).await {
+                Ok(text) => {
+                    if let Some(ip) = parse_public_ipv4(&text) {
+                        return Ok((url, ip));
+                    }
+                    last_err = format!("{url}: invalid IP {:?}", text.trim());
+                }
+                Err(e) => last_err = format!("{url}: {e}"),
+            },
+            Err(e) => last_err = format!("{url}: {e}"),
+        }
+    }
+    Err(last_err)
+}
+
+async fn race_probes(mut set: tokio::task::JoinSet<std::result::Result<(&'static str, std::net::Ipv4Addr), String>>, errors: &mut Vec<String>) -> Option<String> {
+    while let Some(res) = set.join_next().await {
+        match res {
+            Ok(Ok((url, ip))) => {
+                set.abort_all();
+                info!("discovered public IPv4 {ip} via {url}");
+                return Some(ip.to_string());
+            }
+            Ok(Err(e)) => errors.push(e),
+            Err(e) => errors.push(format!("probe task failed: {e}")),
+        }
+    }
+    None
+}
+
+async fn discover_public_ipv4() -> Result<String> {
+    let (meta_client, public_client) = build_probe_clients()?;
+    let mut errors = Vec::new();
+
+    // Phase 1: fast concurrent cloud metadata probes (Alibaba Cloud IMDSv1/v2,
+    // Tencent Cloud link-local IP + internal DNS).
+    let mut meta_set = tokio::task::JoinSet::new();
+    meta_set.spawn(probe_aliyun_metadata(meta_client.clone()));
+    for url in [
+        "http://169.254.0.23/latest/meta-data/public-ipv4",
+        "http://metadata.tencentyun.com/latest/meta-data/public-ipv4",
+    ] {
+        meta_set.spawn(probe_url_ipv4(meta_client.clone(), url));
+    }
+    if let Some(ip) = race_probes(meta_set, &mut errors).await {
+        return Ok(ip);
+    }
+
+    // Phase 2: concurrent public HTTPS IPv4 echo services (China-accessible + global).
+    let mut pub_set = tokio::task::JoinSet::new();
+    for url in [
+        "https://myip.ipip.net/s",
+        "https://api.ipify.org",
+        "https://ipv4.icanhazip.com",
+        "https://ifconfig.me/ip",
+    ] {
+        pub_set.spawn(probe_url_ipv4(public_client.clone(), url));
+    }
+    if let Some(ip) = race_probes(pub_set, &mut errors).await {
+        return Ok(ip);
+    }
+
+    bail!("all public IPv4 probes failed ({})", errors.join("; "))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_clients_build_without_default_rustls_provider() {
+        build_probe_clients().expect("probe clients must not panic under rustls-no-provider");
+    }
+
+    #[test]
+    fn parse_public_ipv4_accepts_public_and_rejects_private_or_garbage() {
+        assert_eq!(parse_public_ipv4(" 47.113.10.20 \n").map(|ip| ip.to_string()).as_deref(), Some("47.113.10.20"));
+        assert!(parse_public_ipv4("127.0.0.1").is_none());
+        assert!(parse_public_ipv4("10.0.0.1").is_none());
+        assert!(parse_public_ipv4("100.100.100.200").is_none());
+        assert!(parse_public_ipv4("198.18.0.1").is_none());
+        assert!(parse_public_ipv4("203.0.113.7").is_none());
+        assert!(parse_public_ipv4("224.0.0.1").is_none());
+        assert!(parse_public_ipv4("240.0.0.1").is_none());
+        assert!(parse_public_ipv4("0.1.2.3").is_none());
+        assert!(parse_public_ipv4("192.0.0.1").is_none());
+        assert!(parse_public_ipv4("2406:da18:11e2:c500::1").is_none());
+        assert!(parse_public_ipv4("<html>404</html>").is_none());
+    }
 
     #[test]
     fn parses_the_documented_example() {

@@ -27,6 +27,9 @@ pub struct DevicesArgs {
     /// as it answers.
     #[arg(long)]
     scan: Option<f64>,
+    /// Output machine-readable JSON array.
+    #[arg(long)]
+    json: bool,
 }
 
 pub fn devices(a: DevicesArgs) -> Result<()> {
@@ -35,6 +38,20 @@ pub fn devices(a: DevicesArgs) -> Result<()> {
         && a.scan.is_none()
         && let Ok(list) = crate::term::devices()
     {
+        if a.json {
+            let items: Vec<serde_json::Value> = list
+                .into_iter()
+                .map(|(id, name, status)| {
+                    serde_json::json!({
+                        "id": id.to_string(),
+                        "name": name,
+                        "status": status,
+                    })
+                })
+                .collect();
+            println!("{}", serde_json::to_string(&items)?);
+            return Ok(());
+        }
         if list.is_empty() {
             println!("no devices");
         }
@@ -46,6 +63,29 @@ pub fn devices(a: DevicesArgs) -> Result<()> {
     let key = a.key.unwrap_or_else(net::default_key_path);
     let s = Store::load(&store::devices_path(&key))?;
     let me = net::load_key(&key)?.public();
+    if a.json && a.scan.is_none() {
+        let items: Vec<serde_json::Value> = s
+            .listed()
+            .map(|d| {
+                serde_json::json!({
+                    "id": d.id.to_string(),
+                    "name": d.name,
+                    "role": if d.auto_accept { "my_computer" } else { "trusted" },
+                    "addrs": d.addrs.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        let out = serde_json::json!({
+            "self": {
+                "id": me.to_string(),
+                "name": Settings::load(&store::settings_path(&key)).shown_name(),
+                "env": crate::term_proc::env_state(),
+            },
+            "devices": items,
+        });
+        println!("{}", serde_json::to_string(&out)?);
+        return Ok(());
+    }
     println!("this device: {} ({me})", Settings::load(&store::settings_path(&key)).shown_name());
     if s.listed().count() == 0 {
         println!("no devices in the list");
@@ -116,6 +156,8 @@ Settings (as on the Settings page; the ones not given stay as they are):
   lock on|off          lock screen control (background service)
   awake on|off         keep awake on AC power (background service)
   host-only on|off     only be controlled: the lobby leaves out every way of controlling others
+  fleet on|off         show fleet management & batch deploy UI in Settings and device menus (off by default)
+  ai-admin on|off      allow remote AI / CLI `exec --admin` elevation in service mode (on by default)
 
 The running lobby or background service takes them at once; with neither
 running they are saved for the next start. Settings belong to the Windows
@@ -198,10 +240,10 @@ fn set_requests(items: &[String]) -> Result<Vec<(String, String)>> {
                 }
                 switches.push((format!("language {value}"), format!("set-language\t{value}")));
             }
-            "public" | "lan" | "boot" | "lock" | "awake" | "host-only" => {
+            "public" | "lan" | "boot" | "lock" | "awake" | "host-only" | "fleet" | "ai-admin" => {
                 switches.push((format!("{key} {value}"), format!("set\t{key}\t{}", on()?)));
             }
-            _ => bail!("unknown setting `{key}` (one of relay, allow, revoke, public, lan, name, language, boot, lock, awake, host-only)"),
+            _ => bail!("unknown setting `{key}` (one of relay, allow, revoke, public, lan, name, language, boot, lock, awake, host-only, fleet, ai-admin)"),
         }
     }
     relays.reverse();

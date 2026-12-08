@@ -37,7 +37,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, anyhow};
+use std::collections::HashMap;
+use anyhow::{Context, Result, anyhow, bail};
 use iroh::{Endpoint, EndpointId, RelayConfig, RelayUrl, SecretKey, Watcher, endpoint::Connection};
 use rc_ident::{
     conn_code::{ConnCode, Find},
@@ -97,6 +98,37 @@ pub enum Status {
     Refused(u8),
 }
 
+/// Smooth samples only while the same path stays selected on this meet
+/// connection. Zero in the snapshot means "no RTT measurement".
+#[derive(Default)]
+struct MeetRtt {
+    route: Option<(iroh::endpoint::PathId, PathKind)>,
+    filter: net::FastRtt,
+}
+
+impl MeetRtt {
+    fn reset(&mut self) {
+        self.route = None;
+        self.filter.reset();
+    }
+
+    fn sample(&mut self, sample: Option<(iroh::endpoint::PathId, PathKind, f64)>) -> (PathKind, f64) {
+        let Some((id, kind, ms)) = sample else {
+            self.reset();
+            return (PathKind::None, 0.0);
+        };
+        if !ms.is_finite() || ms <= 0.0 {
+            self.reset();
+            return (kind, 0.0);
+        }
+        if self.route != Some((id, kind)) {
+            self.filter.reset();
+            self.route = Some((id, kind));
+        }
+        (kind, self.filter.push(ms))
+    }
+}
+
 struct Peer {
     /// What it calls itself.
     name: String,
@@ -115,7 +147,7 @@ struct Peer {
     /// e.g. after this computer's endpoint changed ports (`renew`).
     reached_at: Option<SocketAddr>,
     status: Status,
-    rtt_filter: net::FastRtt,
+    rtt_filter: MeetRtt,
     /// When the current meet connection came up.
     since: Option<Instant>,
     conn: Option<Connection>,
@@ -136,6 +168,8 @@ struct Peer {
     phone: bool,
     /// Hardware form factor (`proto::FORM_*`), from hello/welcome or LAN discovery.
     form: u8,
+    /// App version reported in the peer's last hello or welcome (empty for older peers).
+    version: String,
     /// When its newest own meet connection to this computer was welcomed:
     /// one later than the last answer on this computer's connection means it
     /// may have given that one up (`talk`).
@@ -143,6 +177,9 @@ struct Peer {
     /// Last time we redialed a public-only lobby connection to move onto the
     /// peer's self-hosted relay.
     last_relay_upgrade: Option<Instant>,
+    /// Last time LAN discovery kicked `peer_loop` to upgrade a relay-only
+    /// (e.g. incoming server-side) lobby connection onto LAN direct.
+    last_lan_upgrade: Option<Instant>,
 }
 
 /// A meet connection that only holds a path through a device's self-hosted
@@ -168,7 +205,7 @@ impl Peer {
             home: Vec::new(),
             reached_at: None,
             status: Status::Checking,
-            rtt_filter: net::FastRtt::default(),
+            rtt_filter: MeetRtt::default(),
             since: None,
             conn: None,
             wake: Arc::new(Notify::new()),
@@ -181,8 +218,10 @@ impl Peer {
             redial: 0,
             phone: false,
             form: proto::FORM_UNKNOWN,
+            version: String::new(),
             called: None,
             last_relay_upgrade: None,
+            last_lan_upgrade: None,
         }
     }
 
@@ -306,6 +345,10 @@ struct Shared {
     vdisplay: Option<crate::vdisplay::VirtualDisplayManager>,
     /// Host privacy screen controller (exclusive virtual display + physical displays off).
     privacy: crate::privacy::PrivacyController,
+    /// Local loopback proxy for pooled `rc/term/1` CLI connections (`(addr, token)`).
+    term_proxy: Mutex<Option<(SocketAddr, [u8; 32])>>,
+    /// Pooled outbound `rc/term/1` QUIC connections keyed by target device, with last-used timestamp.
+    term_pool: Arc<tokio::sync::Mutex<HashMap<EndpointId, (Connection, Instant)>>>,
 }
 
 #[derive(Clone)]
@@ -358,6 +401,9 @@ const RELAY_UPGRADE_AFTER: Duration = Duration::from_secs(3);
 /// Cooldown before upgrading a public-only lobby connection to the peer's
 /// self-hosted relay.
 const RELAY_UPGRADE_COOLDOWN: Duration = Duration::from_secs(20);
+/// Cooldown before LAN discovery wakes `peer_loop` again to upgrade a
+/// relay-only / server-side lobby connection onto LAN direct.
+const LAN_UPGRADE_COOLDOWN: Duration = Duration::from_secs(20);
 const CODE_LIFETIME: Duration = Duration::from_secs(3600);
 /// Expired codes are kept this long to tell their users so.
 const CODE_KEEP: Duration = Duration::from_secs(24 * 3600);
@@ -1091,14 +1137,17 @@ impl Shared {
                             if still_pending {
                                 match answer {
                                     Answer::Allow => sh.befriend(&mut st, from, true),
-                                    Answer::Deny | Answer::NoAnswer => {
+                                    Answer::Deny => {
                                         if let Some(p) = st.peers.get_mut(&from) {
                                             p.ask = Ask::None;
                                             p.say_no = true;
                                         }
                                         sh.ensure(&mut st, from);
                                     }
-                                    Answer::Cancelled => {}
+                                    // Timeout / missed popup: keep `Ask::In` pending for the lobby
+                                    // UI without sending EVENT_NO, so batch-deployed hosts are not
+                                    // rejected when nobody is at the controller screen.
+                                    Answer::NoAnswer | Answer::Cancelled => {}
                                 }
                             }
                         }
@@ -1110,7 +1159,22 @@ impl Shared {
                 if let Some(p) = st.peers.get_mut(&from) {
                     p.ask = Ask::None;
                 }
-                if ask == Ask::Out || listed {
+                let auto_allowed = st.store.get(&from).is_some_and(|d| d.auto_accept);
+                if auto_allowed {
+                    // Preserve pre-authorized ("My PC" / deploy.toml `allow`) entries
+                    // even if the peer declined a remember prompt; only stop pushing
+                    // EVENT_REMEMBER. Explicit removal still goes through revoke/forget.
+                    if let Some(d) = st.store.get_mut(&from)
+                        && d.tell
+                    {
+                        d.tell = false;
+                        self.save(st);
+                    }
+                    log!(
+                        "{} ({name}) declined remember prompt; keeping local auto-accept authorization",
+                        from.fmt_short()
+                    );
+                } else if ask == Ask::Out || listed {
                     log!("{} ({name}) did not agree to remember each other", from.fmt_short());
                     if listed && st.store.remove(&from) {
                         self.save(st);
@@ -1162,6 +1226,7 @@ impl Shared {
                 event,
                 platform: proto::PLATFORM_PC,
                 form: discovery::local_device_form(),
+                version: crate::update::APP_VERSION.to_string(),
             },
             event,
         )
@@ -1171,11 +1236,10 @@ impl Shared {
     fn path_status(&self, st: &mut St, id: &EndpointId) {
         let Some(p) = st.peers.get_mut(id) else { return };
         let Some(conn) = &p.conn else { return };
-        let (kind, rtt) = net::selected_path_kind_rtt(conn);
+        let (kind, shown_rtt) = p.rtt_filter.sample(net::selected_path_sample(conn));
         let stuck = kind == PathKind::Public
             && !net::has_direct_path(conn)
             && p.since.is_some_and(|t| t.elapsed() > UNREACHABLE_AFTER);
-        let shown_rtt = p.rtt_filter.push(rtt);
         p.status = if stuck { Status::Unreachable } else { Status::Online { rtt_ms: shown_rtt, path: kind } };
         let direct = net::direct_addr(conn);
         if direct.is_some() {
@@ -1219,7 +1283,7 @@ impl Shared {
 
     /// `event`: where this computer stands in its list (see `heard`).
     #[allow(clippy::too_many_arguments)]
-    fn welcomed(self: &Arc<Self>, st: &mut St, id: &EndpointId, conn: &Connection, name: String, home: String, sent: u8, event: u8, platform: u8, form: u8) {
+    fn welcomed(self: &Arc<Self>, st: &mut St, id: &EndpointId, conn: &Connection, name: String, home: String, sent: u8, event: u8, platform: u8, form: u8, version: String) {
         if sent == meet::EVENT_FORGET {
             // Re-added (e.g. a freshly pasted connection code) while this delete
             // was in flight: keep the new peer state intact.
@@ -1252,8 +1316,12 @@ impl Shared {
             if !home.is_empty() {
                 p.home = home.clone();
             }
+            if !version.is_empty() {
+                p.version = version;
+            }
             if p.conn.as_ref().is_none_or(|c| c.stable_id() != conn.stable_id()) {
                 p.conn = Some(conn.clone());
+                p.rtt_filter.reset();
                 p.since = Some(Instant::now());
             }
         }
@@ -1350,7 +1418,7 @@ impl Shared {
 
     /// The answer to a hello from `from` (see `meet`).
     #[allow(clippy::too_many_arguments)]
-    fn on_hi(self: &Arc<Self>, from: EndpointId, conn: &Connection, name: String, home: String, token: Option<[u8; 8]>, event: u8, platform: u8, form: u8) -> Msg {
+    fn on_hi(self: &Arc<Self>, from: EndpointId, conn: &Connection, name: String, home: String, token: Option<[u8; 8]>, event: u8, platform: u8, form: u8, version: String) -> Msg {
         let mut st = self.st.lock().unwrap();
         let welcome = |st: &St, event: u8| Msg::MeetWelcome {
             name: st.settings.shown_name(),
@@ -1358,6 +1426,7 @@ impl Shared {
             event,
             platform: proto::PLATFORM_PC,
             form: discovery::local_device_form(),
+            version: crate::update::APP_VERSION.to_string(),
         };
         let name = clean(&name);
         if event == meet::EVENT_FORGET && token.is_none() {
@@ -1449,6 +1518,9 @@ impl Shared {
             let h = relay_urls(&home);
             if !h.is_empty() {
                 p.home = h;
+            }
+            if !version.is_empty() {
+                p.version = version;
             }
         }
         self.said_platform(&mut st, &from, platform, form);
@@ -1759,6 +1831,8 @@ impl Node {
             fallback_wake: Notify::new(),
             vdisplay,
             privacy,
+            term_proxy: Mutex::default(),
+            term_pool: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         });
         if let Some(vd) = &sh.vdisplay {
             let weak = Arc::downgrade(&sh);
@@ -1794,6 +1868,7 @@ impl Node {
         tokio::spawn(fallback_loop(sh.clone()));
         tokio::spawn(keep_loop(sh.clone()));
         tokio::spawn(v6_loop(sh.clone()));
+        tokio::spawn(resume_loop(sh.clone()));
         Ok(Node { sh })
     }
 
@@ -1914,8 +1989,41 @@ impl Node {
 
     /// One request from the lobby (see the module comment and `lobby`).
     pub fn request(&self, line: &str) -> String {
-        let _rt = self.sh.rt.enter();
         let f: Vec<&str> = line.split('\t').collect();
+        let parse_id = |i: usize| f.get(i).and_then(|s| s.trim().parse::<EndpointId>().ok());
+        match f[0] {
+            "prepare-update" => {
+                self.sh.rt.block_on(self.stop_for_handoff());
+                return "ok\n".into();
+            }
+            "admin-get-config" => {
+                return match parse_id(1) {
+                    Some(id) => self.format_admin_res(self.admin_call(id, proto::ADMIN_GET_CONFIG, String::new(), Duration::from_secs(10))),
+                    None => "err\tbad id\n".into(),
+                };
+            }
+            "admin-set-config" => {
+                let payload = f.get(2).copied().unwrap_or("").replace("\\n", "\n");
+                return match parse_id(1) {
+                    Some(id) => self.format_admin_res(self.admin_call(id, proto::ADMIN_SET_CONFIG, payload, Duration::from_secs(15))),
+                    None => "err\tbad id\n".into(),
+                };
+            }
+            "admin-check-update" => {
+                return match parse_id(1) {
+                    Some(id) => self.format_admin_res(self.admin_call(id, proto::ADMIN_CHECK_UPDATE, String::new(), Duration::from_secs(20))),
+                    None => "err\tbad id\n".into(),
+                };
+            }
+            "admin-trigger-update" => {
+                return match parse_id(1) {
+                    Some(id) => self.format_admin_res(self.admin_call(id, proto::ADMIN_TRIGGER_UPDATE, String::new(), Duration::from_secs(190))),
+                    None => "err\tbad id\n".into(),
+                };
+            }
+            _ => {}
+        }
+        let _rt = self.sh.rt.enter();
         let id = |i: usize| f.get(i).and_then(|s| s.trim().parse::<EndpointId>().ok());
         let r = match f[0] {
             "snapshot" => Ok(self.snapshot(true, f.get(1).copied())),
@@ -1960,6 +2068,7 @@ impl Node {
             "retry" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.retry(i)),
             "proof" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| ident::issue(&self.sh.secret, i)),
             "dial" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.dial(i)),
+            "term-proxy" => self.ensure_term_proxy(),
             "clear-addrs" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.clear_addrs(i)),
             "set" => {
                 let key = f.get(1).copied().unwrap_or("");
@@ -1972,6 +2081,8 @@ impl Node {
                     "awake" => Ok(self.settings(|s| s.stay_awake = on)),
                     "host-only" => Ok(self.settings(|s| s.host_only = on)),
                     "hide-trans-tip" => Ok(self.settings(|s| s.hide_trans_tip = on)),
+                    "fleet" => Ok(self.settings(|s| s.fleet_mode = on)),
+                    "ai-admin" => Ok(self.settings(|s| s.ai_admin = on)),
                     _ => Err(anyhow!("unknown settings key {key}")),
                 }
             }
@@ -2088,7 +2199,7 @@ impl Node {
         );
         let s = &st.settings;
         out += &format!(
-            "settings\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "settings\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             s.shown_name(),
             s.name,
             s.public_relays as u8,
@@ -2101,6 +2212,7 @@ impl Node {
             s.theme.as_str(),
             s.hide_trans_tip as u8,
             s.theme_axes.as_str(),
+            s.fleet_mode as u8,
         );
         // In the order of the list. home: the primary, answering; pdown: the
         // primary, not answering (the 4th field: the relay with the shortest
@@ -2551,6 +2663,9 @@ impl Node {
     fn retry(&self, id: EndpointId) -> String {
         let mut st = self.sh.st.lock().unwrap();
         if let Some(p) = st.peers.get_mut(&id) {
+            // Wake alone is intentionally ignored during a dial unless its
+            // generation changed. A user's Retry must abandon that attempt.
+            p.redial = p.redial.wrapping_add(1);
             if let Some(c) = p.conn.take() {
                 c.close(0u32.into(), b"retry");
             }
@@ -2584,18 +2699,19 @@ impl Node {
     fn dial(&self, id: EndpointId) -> String {
         let st = self.sh.st.lock().unwrap();
         let (mut addrs, mut relays) = self.sh.dial_plan(&st, &id, 0);
-        // When the lobby already holds a verified live direct path, prefer it
-        // (plus any distinct live LAN address) rather than appending historical
-        // cached addresses that may have expired.
-        if let Some(live) = st.peers.get(&id).and_then(|p| p.conn.as_ref()).and_then(net::direct_addr) {
-            let lan = st.peers.get(&id).and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a));
-            addrs.clear();
-            addrs.push(live);
-            if let Some(lan) = lan
-                && lan != live
-            {
-                addrs.push(lan);
-            }
+        // Prefer the lobby's live direct path and fresh LAN address first, while
+        // keeping distinct saved buckets (OverlayV4, IPv6, LAN) so a session
+        // window on a fresh ephemeral UDP port still has fallback routes if a
+        // restricted WAN NAT pinhole does not accept packets from the new port.
+        let live = st
+            .peers
+            .get(&id)
+            .and_then(|p| p.conn.as_ref())
+            .filter(|c| c.close_reason().is_none())
+            .and_then(net::direct_addr);
+        let lan = st.peers.get(&id).and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a));
+        if live.is_some() || lan.is_some() {
+            addrs = net::merge_live_addrs(live, lan, &addrs);
         }
         let list = |v: Vec<String>| v.join(",");
         // Video never goes through a public relay: when the other side is at
@@ -2604,6 +2720,15 @@ impl Node {
         let home = home.or_else(|| st.store.get(&id).map(|d| d.relays.clone())).unwrap_or_default();
         if home.iter().any(|r| net::public_index(r).is_none()) {
             relays.retain(|r| net::public_index(r).is_none());
+        } else if st.settings.public_relays {
+            // Peer has no self-hosted relay: keep its reported public home first
+            // and include the remaining public relays so a cold session window
+            // does not time out if the peer switched public home relays.
+            for u in net::public_relays() {
+                if !relays.iter().any(|r| rc_proto::select::same_relay(r, &u)) {
+                    relays.push(u);
+                }
+            }
         }
         let own_relays: Vec<String> =
             own_map(&st.settings, &st.relay_active).unwrap_or_default().iter().map(|r| r.to_string()).collect();
@@ -2634,6 +2759,236 @@ impl Node {
         }
         self.sh.settings_changed(&mut st, before);
         String::new()
+    }
+
+    fn format_admin_res(&self, r: Result<String>) -> String {
+        match r {
+            Ok(body) => format!("ok\n{body}"),
+            Err(e) => format!("err\t{}\n", format!("{e:#}").replace(['\t', '\n'], " ")),
+        }
+    }
+
+    fn ensure_term_proxy(&self) -> Result<String> {
+        let mut guard = self.sh.term_proxy.lock().unwrap();
+        if let Some((addr, token)) = *guard {
+            return Ok(format!("{addr}\t{}", term::encode_hex_32(&token)));
+        }
+        let mut token = [0u8; 32];
+        getrandom::fill(&mut token).map_err(|e| anyhow!("getrandom: {e}"))?;
+        let listener = self
+            .sh
+            .rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .context("bind term-proxy")?;
+        let addr = listener.local_addr()?;
+        *guard = Some((addr, token));
+        let sh = self.sh.clone();
+        self.sh.rt.spawn(async move {
+            term_proxy_loop(sh, listener, token).await;
+        });
+        // Periodic idle evictor for pooled term connections (3 min idle TTL).
+        let sh_reap = self.sh.clone();
+        self.sh.rt.spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                tick.tick().await;
+                if sh_reap.is_stopped() {
+                    return;
+                }
+                let mut pool = sh_reap.term_pool.lock().await;
+                pool.retain(|_, (conn, last)| {
+                    let alive = conn.close_reason().is_none() && last.elapsed() < Duration::from_secs(180);
+                    if !alive {
+                        conn.close(0u32.into(), b"idle");
+                    }
+                    alive
+                });
+            }
+        });
+        Ok(format!("{addr}\t{}", term::encode_hex_32(&token)))
+    }
+
+    fn admin_call(&self, id: EndpointId, kind: u8, payload: String, wait: Duration) -> Result<String> {
+        let conn = {
+            let st = self.sh.st.lock().unwrap();
+            st.peers
+                .get(&id)
+                .and_then(|p| p.conn.as_ref().filter(|c| c.close_reason().is_none()).cloned())
+        }
+        .ok_or_else(|| anyhow!("{}", crate::i18n::tr("目标设备当前不在线", "Target device is offline")))?;
+        let (ok, resp) = self.sh.rt.block_on(meet::ask_admin(&conn, kind, payload, wait))?;
+        if ok {
+            Ok(resp)
+        } else {
+            Err(anyhow!("{resp}"))
+        }
+    }
+}
+
+impl Shared {
+    fn admin_config_text(&self) -> String {
+        let st = self.st.lock().unwrap();
+        let s = &st.settings;
+        let mut out = String::new();
+        out += &format!("version={}\n", crate::update::APP_VERSION);
+        out += &format!("service={}\n", self.opts.service as u8);
+        out += &format!("name={}\n", clean(&s.name));
+        out += &format!("shown_name={}\n", s.shown_name());
+        for r in &s.relays {
+            out += &format!("relay={}\n", url_list(r));
+        }
+        out += &format!("relay_primary={}\n", s.primary as u8);
+        out += &format!("public_relays={}\n", s.public_relays as u8);
+        out += &format!("lan_visible={}\n", s.lan_visible as u8);
+        out += &format!("boot_online={}\n", s.boot_online as u8);
+        out += &format!("lock_control={}\n", s.lock_control as u8);
+        out += &format!("stay_awake={}\n", s.stay_awake as u8);
+        out += &format!("host_only={}\n", s.host_only as u8);
+        out
+    }
+
+    async fn apply_admin_config(self: &Arc<Self>, payload: &str) -> Result<String> {
+        let mut relay_codes: Vec<String> = Vec::new();
+        let mut clear_relays = false;
+        {
+            let mut st = self.st.lock().unwrap();
+            let before = relays_of(&st.settings, &st.relay_active);
+            let before_boot = st.settings.boot_online;
+            for line in payload.lines() {
+                let Some((k, v)) = line.split_once('=') else { continue };
+                let v = v.trim();
+                match k.trim() {
+                    "name" => st.settings.name = clean(v),
+                    "public_relays" => st.settings.public_relays = v != "0" && v != "false",
+                    "lan_visible" => st.settings.lan_visible = v != "0" && v != "false",
+                    "boot_online" => st.settings.boot_online = v != "0" && v != "false",
+                    "lock_control" => st.settings.lock_control = v != "0" && v != "false",
+                    "stay_awake" => st.settings.stay_awake = v != "0" && v != "false",
+                    "host_only" => st.settings.host_only = v == "1" || v == "true",
+                    "relay_primary" => st.settings.primary = v == "1" || v == "true",
+                    "clear_relays" if v == "1" || v == "true" => clear_relays = true,
+                    "relay_code" if !v.is_empty() => relay_codes.push(v.to_string()),
+                    "relay" => {
+                        let urls = relay_urls(v);
+                        if !urls.is_empty() && !st.settings.relays.iter().flatten().any(|u| urls.contains(u)) {
+                            st.settings.relays.push(urls);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if clear_relays {
+                st.settings.relays.clear();
+                st.settings.primary = false;
+            }
+            crate::power::STAY_AWAKE.store(st.settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
+            if self.opts.service
+                && before_boot != st.settings.boot_online
+                && let Err(e) = crate::install::set_auto_start(st.settings.boot_online)
+            {
+                log!("remote admin set_auto_start: {e:#}");
+            }
+            self.settings_changed(&mut st, before);
+        }
+        // Join any supplied `rcr1...` relay codes asynchronously.
+        for code in relay_codes {
+            let parsed = rc_ident::relay_code::RelayCode::decode(&code).context("invalid relay code")?;
+            let urls: Vec<RelayUrl> = parsed.urls;
+            if urls.is_empty() {
+                return Err(anyhow!("relay code has no valid URLs"));
+            }
+            rc_relay::tls::learn_all(&urls);
+            let mut st = self.st.lock().unwrap();
+            let before = relays_of(&st.settings, &st.relay_active);
+            if !st.settings.relays.iter().flatten().any(|u| urls.contains(u)) {
+                st.settings.relays.push(urls);
+            }
+            self.settings_changed(&mut st, before);
+        }
+        Ok(self.admin_config_text())
+    }
+
+    async fn handle_admin(self: &Arc<Self>, from: EndpointId, kind: u8, payload: String) -> Msg {
+        let authorized = {
+            let st = self.st.lock().unwrap();
+            st.store.get(&from).is_some_and(|d| d.auto_accept)
+        };
+        if !authorized {
+            return Msg::AdminResp {
+                ok: false,
+                payload: crate::i18n::tr(
+                    "无权限：仅允许「我的电脑」（免确认）设备执行远程管理",
+                    "Unauthorized: only auto-accept (My PC) controllers may run remote management",
+                )
+                .into(),
+            };
+        }
+        match kind {
+            proto::ADMIN_GET_CONFIG => Msg::AdminResp { ok: true, payload: self.admin_config_text() },
+            proto::ADMIN_SET_CONFIG => match self.apply_admin_config(&payload).await {
+                Ok(cfg) => Msg::AdminResp { ok: true, payload: cfg },
+                Err(e) => Msg::AdminResp { ok: false, payload: format!("{e:#}") },
+            },
+            proto::ADMIN_CHECK_UPDATE => match crate::update::check().await {
+                Ok(crate::update::CheckResult::UpToDate { current }) => {
+                    Msg::AdminResp { ok: true, payload: format!("up_to_date\t{current}") }
+                }
+                Ok(crate::update::CheckResult::Available(m)) => {
+                    let note = m.notes.lines().next().unwrap_or("").trim();
+                    Msg::AdminResp { ok: true, payload: format!("available\t{}\t{note}", m.version) }
+                }
+                Err(e) => Msg::AdminResp { ok: false, payload: format!("{e:#}") },
+            },
+            proto::ADMIN_TRIGGER_UPDATE => {
+                let svc = crate::update::service_uses_current_exe();
+                if let Err(e) = crate::update::can_apply_unattended(svc) {
+                    return Msg::AdminResp { ok: false, payload: format!("{e:#}") };
+                }
+                match crate::update::check().await {
+                    Ok(crate::update::CheckResult::UpToDate { current }) => {
+                        Msg::AdminResp { ok: true, payload: format!("up_to_date\t{current}") }
+                    }
+                    Ok(crate::update::CheckResult::Available(manifest)) => {
+                        let next_ver = manifest.version.trim().trim_start_matches('v').to_string();
+                        match crate::update::download_and_stage(&manifest, |_, _| {}).await {
+                            Ok(stage) => {
+                                let sh = self.clone();
+                                let open_lobby = !svc || {
+                                    let st = self.st.lock().unwrap();
+                                    self.lobby_open(&st)
+                                };
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(Duration::from_millis(250)).await;
+                                    {
+                                        let st = sh.st.lock().unwrap();
+                                        let _ = save_handoff(&handoff_path(&sh.opts.key), &st);
+                                    }
+                                    sh.close_meets(net::CLOSE_HANDOFF, b"handoff");
+                                    sh.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    for p in sh.st.lock().unwrap().peers.values() {
+                                        p.wake.notify_one();
+                                    }
+                                    host::close_sessions(net::CLOSE_HANDOFF);
+                                    sh.close_endpoint(HANDOFF_CLOSE_WAIT).await;
+                                    sh.privacy.shutdown(false);
+                                    if let Some(vd) = &sh.vdisplay {
+                                        vd.shutdown(true);
+                                    }
+                                    sh.lock.lock().unwrap().take();
+                                    if let Err(e) = crate::update::launch_apply_and_exit(&stage, svc, open_lobby) {
+                                        log!("remote trigger update launch failed: {e:#}");
+                                    }
+                                });
+                                Msg::AdminResp { ok: true, payload: format!("updating\t{next_ver}") }
+                            }
+                            Err(e) => Msg::AdminResp { ok: false, payload: format!("{e:#}") },
+                        }
+                    }
+                    Err(e) => Msg::AdminResp { ok: false, payload: format!("{e:#}") },
+                }
+            }
+            _ => Msg::AdminResp { ok: false, payload: format!("unknown admin kind {kind}") },
+        }
     }
 }
 
@@ -2744,7 +3099,67 @@ fn row(st: &St, id: &EndpointId, listed: bool, auto: bool, name: &str) -> String
         .filter(|&f| f != proto::FORM_UNKNOWN)
         .or_else(|| st.store.get(id).map(|d| d.form))
         .unwrap_or(proto::FORM_UNKNOWN);
-    format!("dev\t{id}\t{}\t{}\t{met}\t{status}\t{rtt:.1}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\n", listed as u8, auto as u8)
+    let version = p.map(|p| p.version.as_str()).unwrap_or("");
+    format!("dev\t{id}\t{}\t{}\t{met}\t{status}\t{rtt:.1}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\t{version}\n", listed as u8, auto as u8)
+}
+
+/// Only a listed, idle peer may use this fallback. A new paste changes redial.
+/// Code addresses/tokens can outlive an incoming meet, so don't use them as
+/// a freshness signal after the ordinary dial has already timed out.
+fn saved_refresh_addrs<'a>(
+    store: &'a Store, peer: Option<&Peer>, id: &EndpointId, redial: u64,
+) -> Option<&'a [SocketAddr]> {
+    let p = peer?;
+    if p.redial != redial || p.on_lan()
+        || p.conn.as_ref().is_some_and(|c| c.close_reason().is_none()) {
+        return None;
+    }
+    Some(&store.get(id)?.addrs)
+}
+
+impl Shared {
+    fn saved_port_targets(&self, id: &EndpointId, redial: u64) -> Vec<std::net::Ipv4Addr> {
+        if self.is_stopped() || !self.opts.lan { return Vec::new(); }
+        let st = self.st.lock().unwrap();
+        // No relay configured, not just a round that happened to skip public relays.
+        if st.settings.public_relays || !self.dial_plan(&st, id, 0).1.is_empty() {
+            return Vec::new();
+        }
+        saved_refresh_addrs(&st.store, st.peers.get(id), id, redial)
+            .map(discovery::saved_query_ips).unwrap_or_default()
+    }
+}
+
+const SAVED_PORT_REFRESH_EVERY: Duration = Duration::from_secs(30);
+
+fn saved_refresh_due(
+    usable: bool, has_fallback: bool, outcome: &net::DialOutcome,
+    last: Option<Instant>, now: Instant,
+) -> bool {
+    // The transport can report its own timeout before the outer dial budget
+    // expires. Active handshake/authentication failures are not stale ports.
+    let timed_out = match &outcome.result {
+        net::DialResult::TimedOut => true,
+        net::DialResult::Failed(err) => net::is_connect_timeout(err),
+        net::DialResult::Connected(_) => false,
+    };
+    usable && !has_fallback && timed_out && !outcome.poisoned_addrs
+        && last.is_none_or(|t| now.saturating_duration_since(t) >= SAVED_PORT_REFRESH_EVERY)
+}
+
+async fn dial_saved_port(
+    sh: &Shared, id: EndpointId, redial: u64, ips: &[std::net::Ipv4Addr], tried: &[SocketAddr],
+) -> Option<Connection> {
+    let hint = discovery::saved_port_hint(&sh.me, &id, ips, tried).await?;
+    let SocketAddr::V4(hint_v4) = hint else { return None };
+    let current = || sh.saved_port_targets(&id, redial).contains(hint_v4.ip());
+    if !current() { return None; }
+    // Keep the hint separate from the normal round and its cache-purge path.
+    // Only the ordinary authenticated meet/hello may report presence or save a route.
+    let target = net::dial_addr(id, &[hint], &[]);
+    let conn = tokio::time::timeout(Duration::from_secs(2), sh.ep().connect(target, meet::ALPN))
+        .await.ok()?.ok()?;
+    current().then_some(conn)
 }
 
 /// Keeps a meet connection to `id` while it should have a card (see the module comment).
@@ -2755,6 +3170,7 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
     }
     // Failed tries in a row (`redial_wait`); any wake-up starts over.
     let mut round = 0u32;
+    let mut last_refresh = None;
     loop {
         let (addrs, relays, lan_fallback, invite, redial) = {
             let mut st = sh.st.lock().unwrap();
@@ -2821,10 +3237,30 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
                 }
             }
         };
-        let Some(outcome) = outcome else {
+        let Some(mut outcome) = outcome else {
             round = 0;
             continue;
         };
+        // A changed listening port cannot be learned by retrying the old socket.
+        // Healthy peers pay no query or extra wait; even repeated wakes can't
+        // bypass the per-peer cooldown. Stop/forget/new-code wakes take priority.
+        if saved_refresh_due(sh.opts.lan && !blocked, !relays.is_empty() || !lan_fallback.is_empty(),
+            &outcome, last_refresh, Instant::now()) {
+            let ips = sh.saved_port_targets(&id, redial);
+            if !ips.is_empty() {
+                last_refresh = Some(Instant::now());
+                tokio::select! {
+                    biased;
+                    _ = wake.notified() => { round = 0; continue; }
+                    refreshed = dial_saved_port(&sh, id, redial, &ips, &addrs) => {
+                        if let Some(c) = refreshed {
+                            log!("{}: authenticated meet dial after saved port refresh", id.fmt_short());
+                            outcome.result = net::DialResult::Connected(c);
+                        }
+                    }
+                }
+            }
+        }
         if outcome.poisoned_addrs {
             let mut st = sh.st.lock().unwrap();
             if sh.purge_cached_addrs(&mut st, &id) {
@@ -2931,10 +3367,37 @@ fn is_lan_temp(st: &St, id: &EndpointId) -> bool {
         && st.peers.get(id).is_some_and(|p| p.met == Some(Met::Lan))
 }
 
+/// Accepts incoming `AdminReq` streams on an outgoing meet connection so remote
+/// management works regardless of which peer initiated the meet connection.
+async fn serve_admin_on_outgoing(sh: Arc<Shared>, conn: Connection) {
+    let from = conn.remote_id();
+    loop {
+        match meet::next_hi(&conn).await {
+            Ok(Some((Msg::AdminReq { kind, payload }, send))) => {
+                let reply = sh.handle_admin(from, kind, payload).await;
+                if let Err(e) = meet::answer(send, &reply).await {
+                    log!("outgoing admin answer to {}: {e:#}", from.fmt_short());
+                    break;
+                }
+            }
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => break,
+        }
+    }
+}
+
 /// Says hello on `conn` (again whenever woken, and every `HELLO_AGAIN`
 /// status rounds, or `LAN_HELLO_AGAIN` for LAN-only temporary peers), keeping
 /// the status fresh, until the connection ends. Returns whether the other side refused.
 async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify) -> bool {
+    let admin_task = tokio::spawn(serve_admin_on_outgoing(sh.clone(), conn.clone()));
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _admin_guard = AbortOnDrop(admin_task);
     // When `conn` last answered a hello.
     let mut answered: Option<Instant> = None;
     let mut warmup = 8u32;
@@ -2967,11 +3430,11 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
             answered = Some(Instant::now());
         }
         match reply {
-            Ok(Msg::MeetWelcome { name, home, event, platform, form }) => {
+            Ok(Msg::MeetWelcome { name, home, event, platform, form, version }) => {
                 let (first, done) = {
                     let mut st = sh.st.lock().unwrap();
                     let first = sent != meet::EVENT_FORGET && st.peers.get(&id).is_none_or(|p| p.conn.is_none());
-                    sh.welcomed(&mut st, &id, conn, name.clone(), home, sent, event, platform, form);
+                    sh.welcomed(&mut st, &id, conn, name.clone(), home, sent, event, platform, form, version);
                     (first, sent == meet::EVENT_FORGET || !sh.wanted(&st, &id))
                 };
                 if first {
@@ -3157,7 +3620,7 @@ async fn serve_meet(sh: Arc<Shared>, conn: Connection) {
     let mut watching = false;
     loop {
         match meet::next_hi(&conn).await {
-            Ok(Some((Msg::MeetHi { name, home, token, event, platform, form }, send))) => {
+            Ok(Some((Msg::MeetHi { name, home, token, event, platform, form, version }, send))) => {
                 let forget = event == meet::EVENT_FORGET && token.is_none();
                 // A device met only on the LAN is let in for its LAN path;
                 // when its handshake finished over a relay, that path opens
@@ -3169,7 +3632,7 @@ async fn serve_meet(sh: Arc<Shared>, conn: Connection) {
                 if wait_lan && net::wait_lan_addr(&conn, Duration::from_millis(1500)).await.is_none() {
                     log!("{} ({name}) is not on this LAN yet: {}", from.fmt_short(), net::describe_paths(&conn));
                 }
-                let reply = sh.on_hi(from, &conn, name, home, token, event, platform, form);
+                let reply = sh.on_hi(from, &conn, name, home, token, event, platform, form, version);
                 let welcomed = matches!(reply, Msg::MeetWelcome { .. });
                 let refused_forgotten = matches!(reply, Msg::MeetRefuse { reason } if reason == meet::REFUSE_FORGOTTEN);
                 if let Err(e) = meet::answer(send, &reply).await {
@@ -3201,6 +3664,13 @@ async fn serve_meet(sh: Arc<Shared>, conn: Connection) {
                 if welcomed && !watching {
                     watching = true;
                     tokio::spawn(watch_incoming(sh.clone(), conn.clone()));
+                }
+            }
+            Ok(Some((Msg::AdminReq { kind, payload }, send))) => {
+                let reply = sh.handle_admin(from, kind, payload).await;
+                if let Err(e) = meet::answer(send, &reply).await {
+                    log!("admin answer to {}: {e:#}", from.fmt_short());
+                    break;
                 }
             }
             Ok(_) => break,
@@ -3407,7 +3877,247 @@ fn transport_lost(reason: Option<&iroh::endpoint::ConnectionError>) -> bool {
     matches!(reason, Some(ConnectionError::TimedOut | ConnectionError::Reset))
 }
 
-/// A shell, command or copy (`term`): who it is, whether it may (as for a desktop session), then the request.
+/// Local loopback proxy loop for pooled CLI `exec`/`cp` streams.
+async fn term_proxy_loop(sh: Arc<Shared>, listener: tokio::net::TcpListener, token: [u8; 32]) {
+    loop {
+        if sh.is_stopped() {
+            return;
+        }
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let sh = sh.clone();
+        tokio::spawn(async move {
+            let _ = handle_term_proxy_conn(sh, stream, token).await;
+        });
+    }
+}
+
+/// Dials a fresh `term::ALPN` QUIC connection using this node's already-warm endpoint.
+async fn dial_term_fresh(sh: &Arc<Shared>, target: EndpointId) -> Result<Connection> {
+    let (addrs, relays) = {
+        let st = sh.st.lock().unwrap();
+        let (mut addrs, mut relays) = sh.dial_plan(&st, &target, 0);
+        let live = st
+            .peers
+            .get(&target)
+            .and_then(|p| p.conn.as_ref())
+            .filter(|c| c.close_reason().is_none())
+            .and_then(net::direct_addr);
+        let lan = st.peers.get(&target).and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a));
+        if live.is_some() || lan.is_some() {
+            addrs = net::merge_live_addrs(live, lan, &addrs);
+        }
+        let home = st.peers.get(&target).map(|p| p.home.clone()).filter(|h| !h.is_empty());
+        let home = home.or_else(|| st.store.get(&target).map(|d| d.relays.clone())).unwrap_or_default();
+        if home.iter().any(|r| net::public_index(r).is_none()) {
+            relays.retain(|r| net::public_index(r).is_none());
+        } else if st.settings.public_relays {
+            for u in net::public_relays() {
+                if !relays.iter().any(|r| rc_proto::select::same_relay(r, &u)) {
+                    relays.push(u);
+                }
+            }
+        }
+        if relays.is_empty() {
+            relays = own_map(&st.settings, &st.relay_active).unwrap_or_default();
+            if st.settings.public_relays && relays.is_empty() {
+                relays.extend(net::public_relays());
+            }
+        }
+        (addrs, relays)
+    };
+    rc_relay::tls::learn_all(&relays);
+    let ep = sh.ep();
+    let outcome = net::connect_with_fallback(&ep, target, &addrs, &relays, &[], term::ALPN, Duration::from_secs(15), || None).await;
+    if outcome.poisoned_addrs {
+        let mut st = sh.st.lock().unwrap();
+        if let Some(d) = st.store.get_mut(&target) {
+            d.addrs.clear();
+            let _ = st.store.save();
+        }
+    }
+    match outcome.result {
+        net::DialResult::Connected(c) => Ok(c),
+        net::DialResult::Failed(e) if format!("{e:#}").contains("no application protocol") || format!("{e:#}").contains("ALPN") => {
+            bail!(
+                "{}",
+                crate::i18n::tr(
+                    "对方的 remote-control 版本太旧，没有终端功能，请对方更新",
+                    "The remote peer's remote-control version is too old and lacks terminal support; ask them to update",
+                )
+            )
+        }
+        net::DialResult::Failed(e) if !format!("{e:#}").contains("timed out") => {
+            bail!("{}{e:#}", crate::i18n::tr("连不上对方：", "Could not connect to peer: "))
+        }
+        _ => bail!(
+            "{}",
+            crate::i18n::tr(
+                "连不上对方：没有回应（对方没开机、没联网、睡着了，或者找不到通路）",
+                "Could not connect to peer: no response (device may be powered off, offline, asleep, or unreachable)",
+            )
+        ),
+    }
+}
+
+/// Acquires a pooled `term::ALPN` connection to `target` and opens a bi-stream; if the
+/// cached connection was closed (e.g. older v1 host that closes after 1 stream), redials once.
+async fn open_pooled_term_stream(
+    sh: &Arc<Shared>,
+    target: EndpointId,
+) -> Result<(Connection, iroh::endpoint::SendStream, iroh::endpoint::RecvStream)> {
+    let cached = {
+        let mut pool = sh.term_pool.lock().await;
+        pool.get_mut(&target).and_then(|(c, last)| {
+            if c.close_reason().is_none() {
+                *last = Instant::now();
+                Some(c.clone())
+            } else {
+                None
+            }
+        })
+    };
+    if let Some(conn) = cached {
+        if let Ok((send, recv)) = conn.open_bi().await {
+            return Ok((conn, send, recv));
+        }
+        let mut pool = sh.term_pool.lock().await;
+        pool.remove(&target);
+    }
+    let conn = dial_term_fresh(sh, target).await?;
+    let (send, recv) = conn.open_bi().await.context("open pooled term stream")?;
+    {
+        let mut pool = sh.term_pool.lock().await;
+        pool.insert(target, (conn.clone(), Instant::now()));
+    }
+    Ok((conn, send, recv))
+}
+
+async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, expected_token: [u8; 32]) -> Result<()> {
+    use tokio::io::AsyncReadExt;
+    let _ = stream.set_nodelay(true);
+    let (mut tcp_r, mut tcp_w) = stream.into_split();
+    let mut tok = [0u8; 32];
+    tcp_r.read_exact(&mut tok).await?;
+    if tok != expected_token {
+        return Ok(());
+    }
+    let mut id_bytes = [0u8; 32];
+    tcp_r.read_exact(&mut id_bytes).await?;
+    let target = EndpointId::from_bytes(&id_bytes)?;
+    let Some((term::OPEN, open_payload)) = term::read_frame_io(&mut tcp_r).await? else {
+        return Ok(());
+    };
+    let mut open = match term::Open::decode(&open_payload) {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e:#}").as_bytes()).await;
+            return Ok(());
+        }
+    };
+    // Connected from this node's own device key: empty proof authenticates directly as `sh.me`.
+    open.proof.clear();
+
+    let (conn, mut q_send, mut q_recv) = match open_pooled_term_stream(&sh, target).await {
+        Ok(x) => x,
+        Err(e) => {
+            let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e:#}").as_bytes()).await;
+            return Ok(());
+        }
+    };
+    if let Err(e) = term::write_frame(&mut q_send, term::OPEN, &open.encode()).await {
+        // Stale pooled connection: evict and retry once on a fresh connection.
+        sh.term_pool.lock().await.remove(&target);
+        match open_pooled_term_stream(&sh, target).await {
+            Ok((c2, mut s2, r2)) => {
+                if let Err(e2) = term::write_frame(&mut s2, term::OPEN, &open.encode()).await {
+                    let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e2:#}").as_bytes()).await;
+                    return Ok(());
+                }
+                q_send = s2;
+                q_recv = r2;
+                let _ = c2;
+            }
+            Err(_) => {
+                let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e:#}").as_bytes()).await;
+                return Ok(());
+            }
+        }
+    }
+
+    // Pump frames bidirectionally between local CLI TCP and remote QUIC bi-stream.
+    let up = tokio::spawn(async move {
+        while let Ok(Some((k, p))) = term::read_frame_io(&mut tcp_r).await {
+            if term::write_frame(&mut q_send, k, &p).await.is_err() {
+                break;
+            }
+        }
+        let _ = q_send.finish();
+    });
+    let down = tokio::spawn(async move {
+        while let Ok(Some((k, p))) = term::read_frame(&mut q_recv).await {
+            if term::write_frame_io(&mut tcp_w, k, &p).await.is_err() {
+                break;
+            }
+        }
+    });
+    let _ = down.await;
+    up.abort();
+    // Refresh last-used timestamp if still alive.
+    if conn.close_reason().is_none() {
+        let mut pool = sh.term_pool.lock().await;
+        if let Some((_, last)) = pool.get_mut(&target) {
+            *last = Instant::now();
+        }
+    } else {
+        sh.term_pool.lock().await.remove(&target);
+    }
+    Ok(())
+}
+
+/// Appends one compact JSONL audit record to `agent-audit.jsonl` next to `device.key`.
+fn append_agent_audit(
+    key_path: &Path,
+    device: EndpointId,
+    name: &str,
+    open: &term::Open,
+    outcome: &Result<term::ServeOutcome>,
+    duration_ms: u64,
+) {
+    use std::io::Write;
+    let path = key_path.with_file_name("agent-audit.jsonl");
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let summary: String = open.text.chars().take(160).collect();
+    let (exit_code, timed_out, err_str) = match outcome {
+        Ok(o) => (o.exit_code, o.timed_out, None),
+        Err(e) => (None, false, Some(format!("{e:#}"))),
+    };
+    let rec = serde_json::json!({
+        "ts": ts,
+        "peer_id": device.fmt_short().to_string(),
+        "peer_name": name,
+        "what": format!("{:?}", open.what),
+        "shell": open.shell.as_str(),
+        "elevated": open.is_elevated(),
+        "detach": open.is_detach(),
+        "cwd": open.cwd,
+        "summary": summary,
+        "exit_code": exit_code,
+        "timed_out": timed_out,
+        "error": err_str,
+        "duration_ms": duration_ms,
+    });
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{rec}");
+    }
+}
+
+/// A shell, command or copy (`term`): supports both single-stream v1 clients and
+/// pooled multi-stream v2 clients reusing one QUIC connection.
 async fn serve_term(sh: Arc<Shared>, conn: Connection) {
     let remote = conn.remote_id();
     let Ok(Ok((mut send, mut recv))) = tokio::time::timeout(Duration::from_secs(5), conn.accept_bi()).await else {
@@ -3427,25 +4137,121 @@ async fn serve_term(sh: Arc<Shared>, conn: Connection) {
             return conn.close(net::CLOSE_NOT_MET.into(), b"bad proof");
         }
     };
-    let Admitted { name, .. } = match admit(&sh, device, &conn, &mut send, &term::frame(term::WAITING, &[])).await {
-        Ok(a) => a,
-        Err(code) => {
-            log!("refused a terminal request from {} (close code {code})", device.fmt_short());
-            return conn.close(code.into(), b"refused");
-        }
-    };
-    let what = open.what;
-    log!("{name} ({}): {what:?}{}", device.fmt_short(), if what == term::What::Exec { format!(" {:?}", open.text) } else { String::new() });
-    sh.changed();
-    host::track(&conn);
-    let r = term::serve(open, conn.clone(), send, recv, sh.opts.service).await;
-    host::untrack(&conn);
-    if let Err(e) = r {
-        log!("{what:?} for {name}: {e:#}");
+    let allow_locked = open.what != term::What::Shell;
+    let Admitted { name, auto_accept } =
+        match admit_inner(&sh, device, &conn, &mut send, &term::frame(term::WAITING, &[]), allow_locked).await {
+            Ok(a) => a,
+            Err(code) => {
+                log!("refused a terminal request from {} (close code {code})", device.fmt_short());
+                return conn.close(code.into(), b"refused");
+            }
+        };
+
+    // Release the hosting slot back to LINGER once each stream finishes so an
+    // idle pooled CLI connection (up to 180 s) does not lock out other
+    // auto-accept devices with CLOSE_BUSY.
+    struct HostingUseGuard {
+        sh: Arc<Shared>,
+        linger: bool,
     }
-    // The client closes once it has everything; the stream's end is not that.
-    let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
-    end_use(&mut sh.st.lock().unwrap(), what != term::What::Shell);
+    impl Drop for HostingUseGuard {
+        fn drop(&mut self) {
+            end_use(&mut self.sh.st.lock().unwrap(), self.linger);
+            self.sh.changed();
+        }
+    }
+
+    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let spawn_stream = |sh: Arc<Shared>,
+                        conn: Connection,
+                        open: term::Open,
+                        send: iroh::endpoint::SendStream,
+                        recv: iroh::endpoint::RecvStream,
+                        name: String,
+                        active: Arc<std::sync::atomic::AtomicUsize>| {
+        active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let guard = HostingUseGuard { sh: sh.clone(), linger: open.what != term::What::Shell };
+        tokio::spawn(async move {
+            let _hosting_guard = guard;
+            let started = Instant::now();
+            let what = open.what;
+            let ai_admin = sh.st.lock().unwrap().settings.ai_admin;
+            log!(
+                "{name} ({}): {what:?}{}",
+                device.fmt_short(),
+                if what == term::What::Exec { format!(" {:?}", open.text) } else { String::new() }
+            );
+            sh.changed();
+            host::track(&conn);
+            let r = term::serve(open.clone(), conn.clone(), send, recv, sh.opts.service, ai_admin, sh.vdisplay.clone()).await;
+            host::untrack(&conn);
+            if let Err(e) = &r {
+                log!("{what:?} for {name}: {e:#}");
+            }
+            append_agent_audit(&sh.opts.key, device, &name, &open, &r, started.elapsed().as_millis() as u64);
+            active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        });
+    };
+
+    // `admit_inner` already acquired the first hosting use for `open`.
+    spawn_stream(sh.clone(), conn.clone(), open, send, recv, name.clone(), active.clone());
+
+    // Keep accepting additional bi-streams on this admitted connection (pooled CLI reuse).
+    // Old v1 clients close `conn` immediately after 1 stream, which terminates this loop at once.
+    loop {
+        let wait = if active.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            Duration::from_secs(180)
+        } else {
+            Duration::from_secs(3600)
+        };
+        tokio::select! {
+            _ = conn.closed() => break,
+            res = tokio::time::timeout(wait, conn.accept_bi()) => {
+                match res {
+                    Ok(Ok((s2, mut r2))) => {
+                        let open2 = match tokio::time::timeout(Duration::from_secs(5), term::read_frame(&mut r2)).await {
+                            Ok(Ok(Some((term::OPEN, b)))) => term::Open::decode(&b).ok(),
+                            _ => None,
+                        };
+                        if let Some(open2) = open2 {
+                            let re_admitted = {
+                                let mut st = sh.st.lock().unwrap();
+                                hosting_over(&mut st);
+                                match &st.hosting {
+                                    Some(h) if h.id == device => {
+                                        start_hosting(&sh, &mut st, device, &name);
+                                        true
+                                    }
+                                    Some(h) if can_yield_idle_hosting(h.id, h.uses, device, auto_accept) => {
+                                        st.hosting = None;
+                                        start_hosting(&sh, &mut st, device, &name);
+                                        true
+                                    }
+                                    None if auto_accept => {
+                                        start_hosting(&sh, &mut st, device, &name);
+                                        true
+                                    }
+                                    _ => false,
+                                }
+                            };
+                            if !re_admitted {
+                                conn.close(net::CLOSE_BUSY.into(), b"hosting ended");
+                                break;
+                            }
+                            spawn_stream(sh.clone(), conn.clone(), open2, s2, r2, name.clone(), active.clone());
+                        }
+                    }
+                    Ok(Err(_)) => break,
+                    Err(_) => {
+                        if active.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                            conn.close(0u32.into(), b"idle");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
     sh.changed();
 }
 
@@ -3460,6 +4266,19 @@ struct Admitted {
 /// not on the lock screen). On success the
 /// session is marked as hosted and its bar shows. Errors are close codes.
 async fn admit(sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &mut iroh::endpoint::SendStream, waiting: &[u8]) -> Result<Admitted, u32> {
+    admit_inner(sh, device, conn, send, waiting, false).await
+}
+
+/// When `allow_locked_auto` is true (non-desktop `exec`/`cp` from an `auto_accept`
+/// "my computer" peer), admission succeeds even when the host is locked or headless.
+async fn admit_inner(
+    sh: &Arc<Shared>,
+    device: EndpointId,
+    conn: &Connection,
+    send: &mut iroh::endpoint::SendStream,
+    waiting: &[u8],
+    allow_locked_auto: bool,
+) -> Result<Admitted, u32> {
     let (kind, name) = {
         let mut st = sh.st.lock().unwrap();
         if device == sh.me {
@@ -3474,7 +4293,7 @@ async fn admit(sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &m
                 if !can_yield_idle_hosting(h.id, h.uses, device, auto_accept) {
                     return Err(net::CLOSE_BUSY);
                 }
-                if !st.settings.lock_control && !desktop::user_desktop_shown() {
+                if !(allow_locked_auto && auto_accept) && !st.settings.lock_control && !desktop::user_desktop_shown() {
                     return Err(net::CLOSE_LOCKED);
                 }
                 log!(
@@ -3500,7 +4319,7 @@ async fn admit(sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &m
             log!("resumed hosting {shown} ({}) after service handoff", device.fmt_short());
             return Ok(Admitted { name: shown, auto_accept });
         }
-        if !st.settings.lock_control && !desktop::user_desktop_shown() {
+        if !(allow_locked_auto && auto_accept) && !st.settings.lock_control && !desktop::user_desktop_shown() {
             return Err(net::CLOSE_LOCKED);
         }
         if auto_accept {
@@ -3673,13 +4492,32 @@ async fn discovery_loop(sh: Arc<Shared>) {
                 if p.met.is_none() && !forgotten {
                     p.met = Some(Met::Lan);
                 }
+                let no_direct = p
+                    .conn
+                    .as_ref()
+                    .filter(|c| c.close_reason().is_none())
+                    .is_some_and(|c| !net::has_direct_path(c));
                 if let Some(conn) = p.conn.as_ref().filter(|c| c.close_reason().is_none())
                     && (!was_seen || addr_changed || !net::has_direct_path(conn))
                 {
                     try_direct.push((f.id, f.addr));
                 }
-                // Just appeared or moved to a new port: try it now rather than at the next round.
-                let kick = ((!was_seen || addr_changed) && !matches!(p.status, Status::Online { .. })) || !p.running;
+                // Just appeared or moved to a new port: abort any stale dial and try now.
+                // Also wake `peer_loop` (rate-limited) when the card is Online only over
+                // a relay (e.g. an incoming server-side connection where `try_direct_addr`
+                // is a no-op) so our own client-side dial can upgrade directly over LAN.
+                let online = matches!(p.status, Status::Online { .. });
+                let lan_upgrade = no_direct
+                    && (!was_seen
+                        || addr_changed
+                        || p.last_lan_upgrade.is_none_or(|t| t.elapsed() >= LAN_UPGRADE_COOLDOWN));
+                if lan_upgrade {
+                    p.last_lan_upgrade = Some(Instant::now());
+                }
+                let kick = ((!was_seen || addr_changed) && !online) || lan_upgrade || !p.running;
+                if addr_changed && !online {
+                    p.redial = p.redial.wrapping_add(1);
+                }
                 if kick {
                     sh.ensure(&mut st, f.id);
                 }
@@ -4363,6 +5201,46 @@ async fn v6_loop(sh: Arc<Shared>) {
     }
 }
 
+/// Refreshes the long-lived `Endpoint` and peer tasks when Windows wakes from
+/// sleep, hibernate, or modern standby (`WM_POWERBROADCAST`). Without this, a
+/// wake that keeps the same local DHCP IP leaves stale NAT mappings, QAD probes,
+/// and backed-off relay actors until the process is manually restarted.
+async fn resume_loop(sh: Arc<Shared>) {
+    let mut rx = crate::goaway::subscribe_resume();
+    loop {
+        if sh.is_stopped() || sh.leaving.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+        if sh.is_stopped() || sh.leaving.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let ep = sh.ep();
+        ep.network_change().await;
+        ep.check_relays().await;
+        {
+            let mut st = sh.st.lock().unwrap();
+            for p in st.peers.values_mut() {
+                p.lan = None;
+                p.keep_after = None;
+                p.keep_wait = KEEP_WAIT;
+                // Abort any stale in-flight dial on offline peers so they retry
+                // immediately with fresh network state; connected peers get woken
+                // to run an immediate `MeetHi` health probe.
+                if p.conn.as_ref().is_none_or(|c| c.close_reason().is_some()) {
+                    p.redial = p.redial.wrapping_add(1);
+                }
+            }
+        }
+        wake_all(&sh);
+        sh.fallback_wake.notify_one();
+        sh.guests_wake.notify_one();
+        sh.changed();
+    }
+}
+
 async fn renew(sh: &Arc<Shared>, detoured: bool) -> Result<()> {
     use std::sync::atomic::Ordering::SeqCst;
     let relays = {
@@ -4386,6 +5264,16 @@ async fn renew(sh: &Arc<Shared>, detoured: bool) -> Result<()> {
     *sh.ep.write().unwrap() = ep.clone();
     sh.detoured.store(detoured, SeqCst);
     serve_endpoint(sh, &ep);
+    {
+        let mut st = sh.st.lock().unwrap();
+        for p in st.peers.values_mut() {
+            // Bump `redial` so any dial still in flight on the closed old
+            // endpoint aborts immediately instead of waiting out its timeout.
+            p.redial = p.redial.wrapping_add(1);
+            p.keep_after = None;
+            p.keep_wait = KEEP_WAIT;
+        }
+    }
     wake_all(sh);
     sh.changed();
     Ok(())
@@ -4481,9 +5369,48 @@ pub async fn run_headless(opts: Options) -> Result<()> {
     let node = Node::start(opts).await.context("start the node")?;
     serve_pipe(&node);
     let code = crate::goaway::wait().await;
-    node.goodbye(code).await;
+    if code == net::CLOSE_HANDOFF {
+        node.stop_for_handoff().await;
+    } else {
+        node.goodbye(code).await;
+    }
     crate::goaway::done();
     Ok(())
+}
+
+#[cfg(test)]
+mod meet_rtt_tests {
+    use super::{MeetRtt, PathKind};
+    use iroh::endpoint::PathId;
+
+    #[test]
+    fn smooths_only_samples_from_the_same_selected_route() {
+        let mut f = MeetRtt::default();
+        let a = PathId::from(1u32);
+        let b = PathId::from(2u32);
+        assert_eq!(f.sample(Some((a, PathKind::Relay, 300.0))).1, 300.0);
+        assert_eq!(f.sample(Some((b, PathKind::Direct, 3.0))).1, 3.0);
+        // Ignore a single spike on the same direct path.
+        assert_eq!(f.sample(Some((b, PathKind::Direct, 180.0))).1, 3.0);
+        // Different direct path: do not smooth it against the previous one.
+        assert_eq!(f.sample(Some((a, PathKind::Direct, 15.0))).1, 15.0);
+        f.reset(); // A new meet connection can reuse the same path ID.
+        assert_eq!(f.sample(Some((a, PathKind::Direct, 20.0))).1, 20.0);
+    }
+
+    #[test]
+    fn missing_or_invalid_sample_never_reuses_old_rtt() {
+        let mut f = MeetRtt::default();
+        let a = PathId::from(0u32);
+        f.sample(Some((a, PathKind::Relay, 400.0)));
+        assert_eq!(f.sample(None), (PathKind::None, 0.0));
+        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(f.sample(Some((a, PathKind::Direct, 12.0))).1, 12.0);
+            assert_eq!(f.sample(Some((a, PathKind::Direct, invalid))), (PathKind::Direct, 0.0));
+            assert_eq!(f.sample(Some((a, PathKind::Direct, 0.5))).1, 0.5);
+            f.reset();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -5025,10 +5952,141 @@ mod handoff_tests {
     }
 
     #[test]
+    fn manual_retry_bumps_redial_and_wakes_in_flight_dial() {
+        let dir = temp_dir("manual_retry");
+        std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
+        let mut opts = host::HostArgs::defaults().node_options(false);
+        opts.key = dir.join("device.key");
+        opts.lan = false;
+        opts.manage_vdisplays = false;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let node = rt.block_on(Node::start(opts)).unwrap();
+        let peer = id(71);
+        let wake = {
+            let mut st = node.sh.st.lock().unwrap();
+            st.peers.insert(peer, Peer::new());
+            st.store.add(peer);
+            let p = st.peers.get_mut(&peer).unwrap();
+            // Emulate an in-flight dial; no task/network requests are needed.
+            p.running = true;
+            p.status = Status::Offline;
+            p.wake.clone()
+        };
+        assert!(node.request(&format!("retry\t{peer}")).starts_with("ok\t"));
+        {
+            let st = node.sh.st.lock().unwrap();
+            let p = &st.peers[&peer];
+            assert_eq!(p.redial, 1);
+            assert_eq!(p.status, Status::Checking);
+        }
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(1), wake.notified()).await.unwrap();
+            node.stop().await;
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn saved_refresh_due_respects_other_routes_discovery_policy_and_cooldown() {
+        let now = Instant::now();
+        let timeout = net::DialOutcome { result: net::DialResult::TimedOut, poisoned_addrs: false };
+        assert!(saved_refresh_due(true, false, &timeout, None, now));
+        assert!(!saved_refresh_due(false, false, &timeout, None, now));
+        assert!(!saved_refresh_due(true, true, &timeout, None, now));
+        assert!(!saved_refresh_due(true, false, &timeout, Some(now), now + Duration::from_secs(29)));
+        assert!(saved_refresh_due(true, false, &timeout, Some(now), now + SAVED_PORT_REFRESH_EVERY));
+        let purged = net::DialOutcome { poisoned_addrs: true, ..timeout };
+        assert!(!saved_refresh_due(true, false, &purged, None, now));
+        use iroh::endpoint::ConnectionError;
+        let transport = |err: ConnectionError| net::DialOutcome {
+            result: net::DialResult::Failed(err.into()), poisoned_addrs: false,
+        };
+        assert!(saved_refresh_due(true, false, &transport(ConnectionError::TimedOut), None, now));
+        assert!(!saved_refresh_due(true, false, &transport(ConnectionError::LocallyClosed), None, now));
+    }
+
+    #[test]
+    fn saved_refresh_needs_a_current_listed_idle_peer() {
+        let id = id(49);
+        let mut store = Store::empty(Path::new("unused-devices.txt"));
+        let addr: SocketAddr = "100.80.1.4:61505".parse().unwrap();
+        let mut p = Peer::new();
+        assert_eq!(saved_refresh_addrs(&store, Some(&p), &id, 0), None);
+        store.add(id).addrs.push(addr);
+        p.code_addrs.push(addr); // A code used earlier this run is not still pending.
+        assert_eq!(saved_refresh_addrs(&store, Some(&p), &id, 0), Some([addr].as_slice()));
+        assert_eq!(saved_refresh_addrs(&store, None, &id, 0), None);
+        assert_eq!(saved_refresh_addrs(&store, Some(&p), &id, 1), None);
+        p.token = Some([3; 8]); // An incoming-only meet needn't consume our pasted token.
+        assert_eq!(saved_refresh_addrs(&store, Some(&p), &id, 0), Some([addr].as_slice()));
+        assert_eq!(saved_refresh_addrs(&store, Some(&p), &id, 1), None);
+        p.lan = Some((addr, Instant::now()));
+        assert_eq!(saved_refresh_addrs(&store, Some(&p), &id, 0), None);
+        p.lan = None;
+        store.forget(&id);
+        assert_eq!(saved_refresh_addrs(&store, Some(&p), &id, 0), None);
+    }
+
+    #[test]
     fn redial_wait_doubles_up_to_the_cap() {
         let secs: Vec<u64> = (0..=9).map(|n| redial_wait(n).as_secs()).collect();
         assert_eq!(secs, [4, 4, 8, 16, 32, 64, 120, 120, 120, 120]);
         assert_eq!(redial_wait(u32::MAX), REDIAL_CAP);
+    }
+
+    #[test]
+    fn dial_preserves_other_buckets_and_falls_back_to_all_public_relays() {
+        let dir = temp_dir("dial_plan_fallback");
+        std::fs::write(dir.join("settings.txt"), "public_relays=1\nlan_visible=0\n").unwrap();
+        let mut opts = host::HostArgs::defaults().node_options(false);
+        opts.key = dir.join("device.key");
+        opts.lan = false;
+        opts.manage_vdisplays = false;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let node = rt.block_on(Node::start(opts)).unwrap();
+        let peer = id(73);
+        let pub0 = net::public_relays()[0].clone();
+        let own_r: RelayUrl = "https://203.0.113.99:7843/?rc-cert=deadbeef".parse().unwrap();
+        let overlay: SocketAddr = "100.64.0.12:50001".parse().unwrap();
+        let v6: SocketAddr = "[240e:3b4::9]:50001".parse().unwrap();
+        let lan: SocketAddr = "192.168.1.9:50001".parse().unwrap();
+
+        {
+            let mut st = node.sh.st.lock().unwrap();
+            let d = st.store.add(peer);
+            d.addrs = vec![overlay, v6];
+            d.relays = vec![pub0.clone()];
+            let p = st.peers.entry(peer).or_insert_with(Peer::new);
+            p.home = vec![pub0.clone()];
+            p.lan = Some((lan, Instant::now()));
+        }
+
+        // Public-only peer: fresh LAN is first, Overlay & IPv6 are kept, and all
+        // public relays are included with peer's home first.
+        let reply = node.request(&format!("dial\t{peer}"));
+        let body = reply.strip_prefix("ok\t").expect("dial ok");
+        let fields: Vec<&str> = body.split('\t').collect();
+        let addrs: Vec<&str> = fields[0].split(',').filter(|s| !s.is_empty()).collect();
+        let relays: Vec<&str> = fields[1].split(',').filter(|s| !s.is_empty()).collect();
+        assert_eq!(addrs[0], lan.to_string());
+        assert!(addrs.contains(&overlay.to_string().as_str()));
+        assert!(addrs.contains(&v6.to_string().as_str()));
+        assert_eq!(relays[0], pub0.to_string());
+        assert_eq!(relays.len(), net::public_relays().len());
+
+        // Self-hosted peer: public relays must still be stripped.
+        {
+            let mut st = node.sh.st.lock().unwrap();
+            st.peers.get_mut(&peer).unwrap().home = vec![own_r.clone()];
+        }
+        let reply2 = node.request(&format!("dial\t{peer}"));
+        let body2 = reply2.strip_prefix("ok\t").expect("dial ok");
+        let fields2: Vec<&str> = body2.split('\t').collect();
+        let relays2: Vec<&str> = fields2[1].split(',').filter(|s| !s.is_empty()).collect();
+        assert_eq!(relays2, vec![own_r.to_string()]);
+
+        rt.block_on(node.stop());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A desktop session lost on the way keeps the permission for the
@@ -5707,5 +6765,222 @@ mod handoff_tests {
         // Once the retry succeeds, retry_at clears and unchanged list is no longer due.
         assert!(tr.note(Ok(()), &relay, "guest list", &list));
         assert!(!tr.due(&list, None));
+    }
+
+    #[test]
+    fn event_no_preserves_auto_accept_allow_but_removes_normal_listed_peer() {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "rc-event-no-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("device.key");
+        let mut opts = crate::host::HostArgs::defaults().node_options(false);
+        opts.key = key.clone();
+        opts.lan = false;
+        opts.manage_vdisplays = false;
+        let node = rt.block_on(Node::start(opts)).unwrap();
+        let allowed_peer = SecretKey::from_bytes(&[43u8; 32]).public();
+        let normal_peer = SecretKey::from_bytes(&[44u8; 32]).public();
+
+        // Pre-authorized controller (`auto_accept = true`, `tell = true`).
+        assert!(node.request(&format!("allow-device\t{allowed_peer}\t\t")).starts_with("ok\t"));
+        // Normal remembered peer (`auto_accept = false`, `tell = true`).
+        {
+            let mut st = node.sh.st.lock().unwrap();
+            let d = st.store.add(normal_peer);
+            d.auto_accept = false;
+            d.tell = true;
+            node.sh.save(&mut st);
+        }
+
+        // Receiving EVENT_NO from both peers:
+        // - `allowed_peer` must stay in devices.txt with `auto_accept = true` and `tell = false`.
+        // - `normal_peer` must be removed as before.
+        {
+            let mut st = node.sh.st.lock().unwrap();
+            node.sh.heard(&mut st, allowed_peer, meet::EVENT_NO);
+            node.sh.heard(&mut st, normal_peer, meet::EVENT_NO);
+        }
+
+        let saved = Store::load(&store::devices_path(&key)).unwrap();
+        let kept = saved.get(&allowed_peer).expect("auto_accept allow entry must be preserved on EVENT_NO");
+        assert!(kept.auto_accept);
+        assert!(!kept.tell, "tell should be cleared so host stops pushing EVENT_REMEMBER");
+        assert!(saved.get(&normal_peer).is_none(), "normal non-auto_accept peer should still be removed on EVENT_NO");
+
+        rt.block_on(node.stop());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_cli_v2_pooled_multistream_e2e() {
+        use tokio::io::AsyncWriteExt;
+
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("rc-v2-e2e-{}-{nanos}", std::process::id()));
+        let host_dir = root.join("host");
+        let ctrl_dir = root.join("ctrl");
+        std::fs::create_dir_all(&host_dir).unwrap();
+        std::fs::create_dir_all(&ctrl_dir).unwrap();
+
+        let make_opts = |dir: &Path| {
+            let mut o = crate::host::HostArgs::defaults().node_options(false);
+            o.key = dir.join("device.key");
+            o.lan = false;
+            o.manage_vdisplays = false;
+            o
+        };
+
+        let host_node = rt.block_on(Node::start(make_opts(&host_dir))).unwrap();
+        let ctrl_node = rt.block_on(Node::start(make_opts(&ctrl_dir))).unwrap();
+        let host_id = host_node.sh.me;
+        let ctrl_id = ctrl_node.sh.me;
+        let host_addr = host_node.sh.ep().bound_sockets()[0];
+
+        // Host pre-authorizes ctrl as "My PC"; ctrl records host's loopback socket addr.
+        assert!(host_node.request(&format!("allow-device\t{ctrl_id}\t\t")).starts_with("ok"));
+        assert!(ctrl_node.request(&format!("allow-device\t{host_id}\t\t{host_addr}")).starts_with("ok"));
+
+        // Start local term-proxy on ctrl_node.
+        let proxy_reply = ctrl_node.request("term-proxy");
+        let rest = proxy_reply.strip_prefix("ok\t").expect("term-proxy ok").trim().to_string();
+        let (proxy_addr, tok_hex) = rest.split_once('\t').unwrap();
+        let token = term::decode_hex_32(tok_hex).unwrap();
+
+        let run_via_proxy = |open: term::Open, script: Option<Vec<u8>>| {
+            let proxy_addr = proxy_addr.to_string();
+            rt.block_on(async move {
+                let stream = tokio::net::TcpStream::connect(&proxy_addr).await.unwrap();
+                let (mut r, mut w) = stream.into_split();
+                w.write_all(&token).await.unwrap();
+                w.write_all(host_id.as_bytes()).await.unwrap();
+                term::write_frame_io(&mut w, term::OPEN, &open.encode()).await.unwrap();
+                let (k, ready_payload) = term::read_frame_io(&mut r).await.unwrap().unwrap();
+                assert_eq!(k, term::READY);
+                assert_eq!(ready_payload, term::READY_V2);
+                if let Some(bytes) = script {
+                    for chunk in bytes.chunks(64 * 1024) {
+                        term::write_frame_io(&mut w, term::SCRIPT, chunk).await.unwrap();
+                    }
+                    term::write_frame_io(&mut w, term::SCRIPT_END, &[]).await.unwrap();
+                }
+                term::write_frame_io(&mut w, term::INPUT_END, &[]).await.unwrap();
+                let mut out = Vec::new();
+                let mut err = Vec::new();
+                let mut timed_out = false;
+                let mut exit_code = -1i32;
+                while let Ok(Some((k, p))) = term::read_frame_io(&mut r).await {
+                    match k {
+                        term::OUTPUT => out.extend_from_slice(&p),
+                        term::STDERR => err.extend_from_slice(&p),
+                        term::TIMEOUT => timed_out = true,
+                        term::EXIT => {
+                            exit_code = term::Fields::new(&p).u32().unwrap() as i32;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                (exit_code, timed_out, String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned())
+            })
+        };
+
+        // 1. Fast cmd shell + establishes pooled QUIC connection.
+        let mut o1 = term::Open::basic(term::What::Exec, "echo pooled-1-你好".into(), String::new());
+        o1.shell = crate::term_proc::ShellKind::Cmd;
+        let (ec1, to1, out1, _) = run_via_proxy(o1, None);
+        assert_eq!(ec1, 0);
+        assert!(!to1);
+        assert!(out1.contains("pooled-1-你好"), "out1={out1:?}");
+
+        let pooled_id_1 = rt.block_on(async {
+            ctrl_node.sh.term_pool.lock().await.get(&host_id).map(|(c, _)| c.stable_id())
+        }).expect("connection must be pooled");
+
+        // 2. --stdin >15KB PowerShell script with quotes, $vars, Chinese, and stderr.
+        let mut o2 = term::Open::basic(term::What::Exec, String::new(), String::new());
+        o2.flags = term::FLAG_SCRIPT_STDIN;
+        let big_script = format!(
+            "# {}\n$s = '单引号\"双引号\"$不展开-中文ok'\nWrite-Output $s\nWrite-Error 'err-ch'\nexit 0\n",
+            "a".repeat(15_000)
+        );
+        let (ec2, to2, out2, err2) = run_via_proxy(o2, Some(big_script.into_bytes()));
+        assert_eq!(ec2, 0);
+        assert!(!to2);
+        assert!(out2.contains("单引号\"双引号\"$不展开-中文ok"), "out2={out2:?}");
+        assert!(err2.contains("err-ch"), "err2={err2:?}");
+
+        // 3. Server-side timeout kills remote process tree and preserves partial stdout.
+        let mut o3 = term::Open::basic(
+            term::What::Exec,
+            "Write-Output 'before-timeout'; [Console]::Out.Flush(); Start-Sleep -Seconds 15".into(),
+            String::new(),
+        );
+        o3.timeout_ms = 1_500;
+        let t3 = Instant::now();
+        let (ec3, to3, out3, _) = run_via_proxy(o3, None);
+        assert_eq!(ec3, term::EXIT_TIMEOUT);
+        assert!(to3);
+        assert!(out3.contains("before-timeout"), "out3={out3:?}");
+        assert!(t3.elapsed() < Duration::from_secs(6));
+
+        // 4. --detach returns pid + log immediately and survives stream close.
+        let mut o4 = term::Open::basic(term::What::Exec, "echo bg-存活-ok".into(), String::new());
+        o4.shell = crate::term_proc::ShellKind::Cmd;
+        o4.flags = term::FLAG_DETACH;
+        let (ec4, _, out4, _) = run_via_proxy(o4, None);
+        assert_eq!(ec4, 0);
+        let log_path = out4
+            .lines()
+            .find_map(|l| l.strip_prefix("log="))
+            .expect("detached output has log=")
+            .trim()
+            .to_string();
+        let mut bg_body = String::new();
+        for _ in 0..30 {
+            if let Ok(b) = std::fs::read(&log_path) {
+                bg_body = String::from_utf8_lossy(&b).into_owned();
+                if bg_body.contains("bg-存活-ok") {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = std::fs::remove_file(&log_path);
+        assert!(bg_body.contains("bg-存活-ok"), "bg_body={bg_body:?}");
+
+        // 5. GUI primitives over the EXACT SAME pooled QUIC connection (windows + shot PNG).
+        let o5 = term::Open::basic(
+            term::What::Gui,
+            serde_json::to_string(&crate::agent_gui::GuiReq::Windows { filter: String::new(), wait_ms: 0 }).unwrap(),
+            String::new(),
+        );
+        let (ec5, _, out5, _) = run_via_proxy(o5, None);
+        assert_eq!(ec5, 0);
+        let win_json: serde_json::Value = serde_json::from_str(&out5).expect("valid windows json");
+        assert!(win_json.get("env").is_some());
+        assert!(win_json.get("windows").is_some());
+
+        // 6. Verify ALL 5 commands (Exec + Gui) reused the EXACT same pooled QUIC connection!
+        let pooled_id_2 = rt.block_on(async {
+            ctrl_node.sh.term_pool.lock().await.get(&host_id).map(|(c, _)| c.stable_id())
+        }).expect("connection must still be pooled");
+        assert_eq!(pooled_id_1, pooled_id_2, "all streams must reuse the same QUIC connection");
+
+        // 7. Verify structured agent-audit.jsonl was written on host.
+        let audit_path = host_dir.join("agent-audit.jsonl");
+        let audit_text = std::fs::read_to_string(&audit_path).expect("agent-audit.jsonl exists");
+        let audit_lines: Vec<&str> = audit_text.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert!(audit_lines.len() >= 5, "expected >=5 audit lines, got {}", audit_lines.len());
+        let last: serde_json::Value = serde_json::from_str(audit_lines.last().unwrap()).unwrap();
+        assert_eq!(last["what"], "Gui");
+
+        rt.block_on(ctrl_node.stop());
+        rt.block_on(host_node.stop());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

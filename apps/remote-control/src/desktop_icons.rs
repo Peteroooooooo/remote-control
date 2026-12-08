@@ -241,7 +241,7 @@ fn capture_via_user_child() -> Option<Snapshot> {
 }
 
 fn restore_via_user_child(snap: &[(String, i32, i32)]) -> usize {
-    let Ok(crate::term_proc::Exec { proc, mut stdin, mut stdout, stderr }) =
+    let Ok(crate::term_proc::Exec { proc, mut stdin, mut stdout, stderr, .. }) =
         crate::term_proc::self_piped("desktop-icons restore")
     else {
         return 0;

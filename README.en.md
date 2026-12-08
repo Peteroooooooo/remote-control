@@ -3,22 +3,17 @@
   <h1>Remote Control</h1>
   <p><a href="README.md">简体中文</a> · <strong>English</strong></p>
   <p>
-    <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><img src="https://img.shields.io/github/v/release/Peteroooooooo/remote-control?style=flat-square&color=3b82f6&label=Release" alt="Latest Release" /></a>
-    <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20Android%2010%2B-475569?style=flat-square" alt="Platform" />
+    <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20Android%2010%2B%20%7C%20iOS%2016%2B%20(Beta)-475569?style=flat-square" alt="Platform" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-64748b?style=flat-square" alt="License" /></a>
   </p>
-  <p><strong>Single-exe, P2P-first Windows remote desktop, terminal &amp; AI Agent cross-device control tool</strong></p>
+  <p><strong>Single-exe, P2P-first Windows remote desktop, terminal &amp; AI Agent control tool</strong></p>
+  <p>Rust &amp; iroh · No accounts · 144 fps / 4:4:4 · Virtual &amp; Privacy Display · Xbox Gamepad · Self-hosted relay</p>
   <p>
-    Built with Rust &amp; iroh. No accounts, native frosted-glass UI;<br />
-    144 fps / 4:4:4 / SudoVDA virtual displays &amp; privacy screen, Android Hub (Trackpad &amp; Direct-Touch modes), and <strong>Claude Code / Codex</strong> cross-device command &amp; file control.<br />
-    Direct P2P first, tuned for packet loss on weak networks; when hole-punching fails, <strong>self-hosted relay only (no free public relay)</strong>.
-  </p>
-  <p>
-    <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><strong>Download Latest (GitHub)</strong></a> ·
+    <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><strong>Download (GitHub)</strong></a> ·
     <a href="https://cnb.cool/peteroooooooo/remote-control/-/releases"><strong>CNB Mirror</strong></a>
   </p>
   <p>
-    <a href="https://peteroooooooo.github.io/remote-control/?lang=en"><strong>✨ Try Online Demo (Interactive Desktop &amp; Android Preview) →</strong></a>
+    <a href="https://peteroooooooo.github.io/remote-control/?lang=en"><strong>Live Demo →</strong></a>
   </p>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/lobby-devices-en-dark.png" />
@@ -34,13 +29,14 @@
 
 ## Key Highlights
 
-- **Native AI Agent & CLI**: One-click Skill install lets Claude Code / Codex call `devices`, `shell`, `exec`, and `cp` across your Windows PCs, reusing lobby connections and permissions.
-- **High-FPS Desktop & Virtual Displays**: GPU hardware codec, up to 144 fps, HEVC 4:4:4 crisp text (Windows), and lossless 24-bit PCM audio; built-in SudoVDA virtual display driver (one-click install when needed), cross-display window pulling, clipboard file/folder sync, and lock-screen / UAC control.
-- **Privacy Screen**: One click blanks the host's physical monitors and locks out local mouse and keyboard input so nobody nearby can see or touch your session (available to **My Devices** only, with optional per-PC auto-enable on connect). If the connection drops for more than 12 seconds, Windows locks itself before turning the screens back on; crashes or reboots also recover displays automatically, and desktop icons stay where you left them.
-- **Android PC Hub (~7.2 MB)**: Liquid Glass hub + macOS-style Dock + display switcher; supports **Trackpad & Direct-Touch modes**, two-finger scroll, stylus input, and 3-minute background keep-alive. See [Android Guide](docs/guides/android.en.md).
-- **Native Glass UI, Portable Single Exe**: Native Windows 11 Acrylic / Mica Light, Dark, and custom ambient themes + QR share card; ~23 MB single `.exe`, zero accounts, no update nags.
-- **Weak-Network Resilience & Multi-Relay Failover**: Built on QUIC with floored BBRv3 congestion control plus FEC and fast retransmission for steadier streams over mobile hotspots and cross-border links; self-hosted `rc-relay` adds a UDP fast path and fast multi-relay failover.
-- **End-to-End Encrypted + Built-in Doctor**: QUIC TLS with local Ed25519 keys everywhere; built-in **Network Diagnostics** (`remote-control doctor`) inspects IPv6, NAT, firewall, and relays in one click.
+- **High-FPS Desktop & Virtual Displays**: GPU-accelerated up to 144 fps with 4:4:4 crisp text and lossless audio; supports virtual screens for headless PCs, cross-monitor window pulling, file clipboard sync, and lock-screen control.
+- **Privacy Screen**: One click blanks the remote monitor and locks local mouse and keyboard input against onlookers, with optional auto-enable on connect.
+- **Xbox 360 Gamepad Support**: Physical controller passthrough on Windows, plus Bluetooth / USB-C controllers and a customizable on-screen virtual gamepad on Android (up to 4 slots with rumble; ViGEmBus driver installed on demand on the host).
+- **Android PC Hub (~7.4 MB)**: Live multi-display and window hub with cross-monitor window pulling; full screen supports Trackpad / Direct-Touch modes, stylus, Bluetooth / external mouse, and a floating quick keyboard & shortcut bar. See the [Android Guide](docs/guides/android.en.md).
+- **Native AI Agent & CLI**: One-click Skill install lets Claude Code and Codex run commands, transfer files, capture screenshots, and drive Windows desktop apps—even when locked or headless with the background service installed.
+- **Single Portable Exe, Zero Accounts**: One ~26 MB Windows `.exe` (optional drivers installed on demand) with light, dark, and custom glass themes plus QR code sharing.
+- **P2P-First & Self-Hosted Relays**: Built on QUIC for direct connections and steadier weak-network streaming; supports self-hosted relays with automatic best-route switching.
+- **End-to-End Encrypted & Built-in Diagnostics**: Full end-to-end encryption plus one-click Network Diagnostics.
 
 ---
 
@@ -48,24 +44,32 @@
 
 | | Remote Control | RustDesk | Sunshine + Moonlight / Apollo | UU Remote | ToDesk / Sunlogin |
 | --- | --- | --- | --- | --- | --- |
-| **AI Agent / CLI** | **Native `devices`/`shell`/`exec`/`cp` + Skill** | None | None | None | None |
-| **Video & Audio** | 144 fps · 4:4:4 · 24-bit lossless | Up to 120 fps · 4:4:4 | **120+ fps · 4:4:4 · True HDR** | Up to 4K 144 fps (paid tier) | Free tier caps quality / FPS |
-| **Virtual & Multi-Display** | Built-in SudoVDA (on-demand install) + Privacy Screen + window pulling | Supported (IDD) | Supported (Apollo bundles SudoVDA; stock Sunshine needs driver) | Supported (paid tier) | Paid tier only |
-| **Mobile UX** | PC Hub + Dock + **Trackpad / Direct-Touch modes** | Standard full-screen | Standard full-screen | Full-screen + game overlay | Standard full-screen |
-| **Gamepad Support** | No | No | **Native multi-gamepad** | **Native gamepad / virtual pad** | Paid tier only |
-| **Account & License** | No account · Open-source | No account · Open-source | No account · Open-source | Phone login · Closed-source | Account required · Closed-source / free limits |
-| **Connection & Relay** | P2P first · **Self-hosted `rc-relay` only (no free relay)** | P2P first · free public or `hbbs`+`hbbr` | LAN / port-forward / VPN | Vendor servers | Vendor servers |
-| **Transport & Weak Net** | **QUIC + dynamic FEC / congestion control + UDP relay** | TCP / KCP / WebRTC, no FEC (`hbbr` TCP-only) | Raw UDP + fixed FEC (no congestion control, LAN-focused) | Proprietary | Proprietary |
-| **Platforms** | Windows 10/11 + Android 10+ (controller only) | **Cross-platform** | **Cross-platform** | **Cross-platform** | **Cross-platform** |
+| **Platforms** | Windows 10/11 (x86_64) + Android 10+ (controller only); iOS 16+ is sideload beta | Cross-platform (incl. Web client) | Cross-platform (Apollo host is Windows-only; Artemis is its Android client) | Cross-platform | Cross-platform |
+| **Account, License & Pricing** | No account · Open-source (AGPL-3.0) · Free | No account · Open-source · Free core (Pro paid) | No account · Open-source · Free | Login required · Closed-source · Free tier + paid VIP for 144 fps / virtual display | Account required · Closed-source · Free tier + paid tiers for high quality / peripherals |
+| **Connection & Relay** | P2P first · Self-hosted `rc-relay` required when P2P fails (no free public relay) | P2P first · Free public relays or self-hosted `hbbs`+`hbbr` | LAN / port-forward / VPN (no official relay) | Vendor multi-route public relays (out of the box) | Vendor public relays (out of the box); Sunlogin also has hardware wake ecosystem |
+| **Video & Audio** | Up to 144 fps · 4:4:4 (Win-to-Win) · 24-bit lossless; no true HDR / AV1 / mic passthrough | Up to 120 fps · 4:4:4 · AV1 | 120+ fps · 4:4:4 · AV1 & True HDR | Free: HD 30 fps (incl. mic); VIP: 4K 144 fps / 4:4:4 / HDR | ToDesk free: 1080p 30 fps; paid: 4K 144 Hz / 4:4:4 / HDR |
+| **Virtual & Multi-Display** | Built-in virtual display driver (on-demand) + Privacy Screen + window pulling (one monitor at a time) | Virtual display (IDD) + Privacy Mode + multi-monitor switching | Apollo auto-creates per-client virtual displays (with HDR); stock Sunshine needs separate driver | Free: basic privacy screen; VIP: virtual display / wireless secondary / multi-to-multi | Virtual display, privacy screen, multi-monitor (mostly paid tiers) |
+| **Mobile UX** | Android only: PC Hub + Dock + Trackpad / Direct-Touch + external mouse + floating keyboard | Standard full-screen + trackpad mode | Stock Moonlight is full-screen; Artemis adds trackpad / direct-touch / local cursor / custom buttons | Full-screen + game overlay (VIP adds 500+ keymaps & external KB/mouse) | Full-screen + trackpad / Bluetooth KB & mouse / game overlay (some paid) |
+| **Gamepad Support** | Virtual Xbox 360 (up to 4 slots, physical passthrough + Android virtual pad + rumble; requires ViGEmBus) | No | Native multi-gamepad (incl. DualShock 4 emulation, gyro & rumble) + virtual pad | Free tier includes physical & virtual gamepad (VIP adds 500+ KB/M-to-touch cloud profiles) | Gamepad & peripheral mapping (mostly paid tiers) |
+| **Transport & Network** | QUIC + dynamic FEC + UDP/TCP self-hosted relay | TCP / KCP / WebRTC direct (incl. Web direct in 1.5.0) + self-hosted TCP relay | Raw UDP + fixed FEC (LAN / good-network focused) | Proprietary + commercial backbone | Proprietary + commercial backbone |
+| **AI Agent / CLI** | Native CLI + remote GUI control (Windows hosts only, bundled Skill, no account, works headless) | No official AI/GUI CLI (community third-party MCPs exist) | No | Free `uuyc-cli` (Win/Mac device list, connect, persistent shell; no remote GUI control, requires logged-in client) | No official CLI (ToDesk has GUI remote terminal) |
+
+> Note: Based on public documentation and releases as of December 2026. Products evolve quickly—PRs and Issues to correct anything outdated are welcome.
+
+**When is another tool a better fit?**
+
+- Need **macOS, Linux, or iOS hosts / full cross-platform coverage** → **RustDesk** or commercial remote desktop tools.
+- Primary goal is **AAA game streaming (true HDR, AV1, PlayStation gyro/touchpad)** → **Sunshine / Apollo + Moonlight / Artemis**.
+- Want **zero relay setup** with commercial public relays, cloud KB/M game keymaps, or smart-plug hardware wake → **UU Remote, ToDesk, or Sunlogin**.
 
 ---
 
 ## Current Limitations
 
 - **Narrow platform coverage**: Desktop only supports **Windows 10/11 (x86_64)** — no macOS, Linux desktop, Windows ARM64, or web client (Linux is server-only for `rc-relay`). Mobile officially supports **Android 10+ (arm64) as a controller** (cannot be controlled), with no official iOS / iPadOS release (a sideload-only test build is maintained on the `ios` branch).
-- **No free public relay**: Public iroh nodes only exchange hole-punching addresses and never forward video or input. If both sides sit behind symmetric NAT or block all UDP, **you must self-host `rc-relay`**.
-- **Limited gaming & peripheral support**: No gamepad passthrough, no true HDR passthrough (HDR hosts are tone-mapped to SDR), no AV1 encoding, and no USB or printer redirection; HEVC 4:4:4 currently requires hardware support on both Windows ends.
-- **One-way audio & single-window view**: Audio streams host → controller only (no mic passthrough); only one controller can drive a host at a time, and each viewer window shows one screen at a time (no tiled multi-monitor windows), with no Wake-on-LAN.
+- **Basic hole-punching only, no free public relay**: Built-in `iroh` NAT traversal is kept intentionally lightweight, and public nodes only exchange addresses without forwarding media. On restrictive networks, try [EasyTier](https://github.com/EasyTier/EasyTier) first; if it still cannot punch through, **self-host `rc-relay`**.
+- **Limited gaming & peripheral ecosystem**: Gamepad support emulates Xbox 360 (XInput) only—no gyro, PlayStation native features, or preset cloud keymaps for KB/M-only games—and the host relies on the officially EOL third-party ViGEmBus kernel driver (which strict anti-cheat games may block). No true HDR passthrough (HDR hosts are tone-mapped to SDR), no AV1 encoding, and no USB or printer redirection; HEVC 4:4:4 currently requires hardware support on both Windows ends.
+- **One-way audio & one monitor at a time**: Audio streams from the remote PC to you (no mic passthrough); only one controller can connect at a time, and if the remote PC has multiple monitors you view one at a time and switch between them (no side-by-side multi-monitor view), with no Wake-on-LAN.
 
 ---
 
@@ -75,34 +79,33 @@
 | --- | --- |
 | Same LAN / Wi-Fi | Direct LAN (1–5 ms) |
 | Both IPv6 / Either public IP / Home broadband | Direct / NAT hole-punching |
-| EasyTier / Tailscale / virtual LAN | Direct over virtual adapter |
-| Strict symmetric NAT on both sides | **Self-hosted relay required** (no free public relay) |
+| [EasyTier](https://github.com/EasyTier/EasyTier) / Tailscale / virtual LAN | Direct over virtual adapter |
+| Strict symmetric NAT on both sides | **Try EasyTier first; self-host relay if still blocked** |
 | Firewall blocks all UDP | **Self-hosted relay required** (auto TCP fallback) |
 
-- **Public nodes never relay traffic — private relay must be self-hosted**: Default public iroh nodes only exchange addresses for hole-punching (can be disabled in Settings) and never touch video or input. When P2P fails, **there is no free public media relay — you must run `rc-relay` yourself**.
-- **Built for weak & cross-border links**: Everything runs over QUIC to avoid TCP head-of-line blocking, using floored BBRv3 (prevents rate collapse on a still desktop) and active probing to distinguish random packet loss from real congestion. Under hotspot or cross-border loss, it raises video Reed-Solomon FEC and audio RED redundancy instead of blindly tanking bitrate, and drops stale frames rather than queueing latency.
-- **UDP relay fast path + fast multi-relay failover**: `rc-relay` prefers a **`7843/UDP` fast path** to avoid TCP-over-TCP head-of-line blocking, seamlessly falling back to `7843/TCP` when UDP is blocked (`7842/UDP` assists hole-punching), with concurrent IPv4/IPv6 dialing. Clients connect to all configured relays simultaneously, probe paths every 500 ms, fall back from a dropped direct path in ~2 s, pick by RTT/loss, and fail over an optional **Primary relay** in ~2.5 s (switching back after 30 s stable).
-- **Network Diagnostics**: Run **Settings → Network Diagnostics** or `remote-control doctor` to check IPv6, firewall, TUN adapters, and relay reachability.
+> [!TIP]
+> **Recommended order for complex networks: Built-in P2P → [EasyTier](https://github.com/EasyTier/EasyTier) → Self-hosted Relay**
+> Public nodes only exchange addresses for hole-punching and never relay video or input. If direct connection fails, try [EasyTier](https://github.com/EasyTier/EasyTier) first; if still blocked, deploy a self-hosted `rc-relay`.
+
+- **Weak-network & cross-border optimization**: Runs end-to-end over QUIC with congestion control and dynamic FEC to stay smooth and low-latency over mobile hotspots and unstable links.
+- **UDP fast path & multi-relay failover**: `rc-relay` prefers `7843/UDP` (auto-falling back to TCP when blocked) and supports multiple relays with automatic best-route selection and failover.
+- **Network Diagnostics**: Run **Settings → Network Diagnostics** or `remote-control doctor` to check IPv6, firewall, and relay reachability in one click.
 
 ---
 
 ## Quick Start
 
-### 1. Remote Desktop & Virtual Displays
+### 1. Remote Desktop
 
-Download `remote-control.exe` from [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) or [CNB](https://cnb.cool/peteroooooooo/remote-control/-/releases) and run it on both PCs:
+Download `remote-control.exe` from [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) or [CNB](https://cnb.cool/peteroooooooo/remote-control/-/releases) and run it on both PCs.
 
-- **LAN**: Click **Control** under **Temporary Devices** and wait for approval.
-- **Across Networks**: Click **Copy Connection Code** (or the split QR button to show a QR code / copy a share card), then press `Ctrl+V` on the controller. Codes are single-use and valid for 1 hour.
-- **Frequent Devices**: Click **Remember** to pair as **Trusted Devices**; promote to **My Devices** (`···` menu) for prompt-free double-click access.
-- **Virtual Displays & Window Pulling**: Install the driver and create virtual screens on headless PCs in **Settings → Virtual Displays** or the viewer toolbar's display menu, and pull windows from other displays with one click.
-- **Privacy Screen**: Available for **My Devices** only. Toggle it in one click from the **Displays** menu in the desktop toolbar or Android menu (requires the SudoVDA virtual display driver), or turn on **Auto-enable on connect** per PC so it blanks the host screen automatically every time you connect. Turning it on hides the desktop and blocks local mouse/keyboard input, then restores screens and desktop icon positions when turned off; if you disconnect for more than 12 seconds, Windows locks first before bringing the monitors back—and crashes or reboots recover displays automatically too.
+PCs on the same LAN appear automatically—click **Control** to connect. Across networks, copy the host's connection code (or QR code) and press `Ctrl+V` on the controller. Click **Remember** and mark frequent PCs as **My Devices** for prompt-free access. Virtual displays, cross-monitor window pulling, and Privacy Screen (blanks the remote monitor and locks local input) are all in the toolbar's **Displays** menu.
 
 ### 2. Control a PC from Your Phone / Tablet
 
-Install `remote-control.apk` (~7.2 MB, Android 10+, arm64). LAN PCs appear automatically; across networks, tap **+** to paste a code or **scan a QR code offline / pick a QR image from your gallery** (no Google Play Services required; long-press **+** for direct scan).
+Install `remote-control.apk` (~7.4 MB, Android 10+, arm64). LAN PCs appear automatically; across networks, tap **+** to paste a code or **scan a QR code offline / pick a QR image from your gallery** (no Google Play Services required; long-press **+** for direct scan).
 
-- Connects into the **PC Hub** (live preview + display switcher + running window cards + bottom Dock): tap once to focus, tap again for full screen. Full screen includes **Trackpad & Direct-Touch modes**, two-finger scroll, and stylus support — see the [Android Guide](docs/guides/android.en.md) for all gestures.
+- Connects into the **PC Hub** (live preview + display switcher + running window cards + cross-monitor window pulling + bottom Dock): tap once to focus, tap again for full screen. Full screen includes **Trackpad & Direct-Touch modes**, two-finger scroll, stylus, **Bluetooth / external mouse** (pointer capture may vary across Android vendor ROMs), a **floating quick keyboard & shortcut bar**, and **physical / customizable on-screen Xbox 360 gamepads** — see the [Android Guide](docs/guides/android.en.md) for details.
 
 <p align="center">
   <img src="docs/images/android-hub-en.png" width="760" alt="Android PC Hub" />
@@ -114,15 +117,18 @@ Enable in **Settings → Background Service → Install** (admin): adds boot aut
 
 ### 4. AI Agent & CLI
 
-Install via **Settings → AI Integration → AI Skills → Install** on the controller PC so Claude Code / Codex can run commands and copy files across PCs (**My Devices** run without prompts; elevated when the background service is installed).
+Install via **Settings → AI Integration → AI Skills → Install** on the controller PC so Claude Code / Codex can write code, troubleshoot, or drive desktop apps across your Windows PCs (**My Devices** run without prompts, and commands still work while locked or headless). For safety, even with the background service installed, commands run as a standard user by default and only elevate when `--admin` is passed (disable elevation on a host with `remote-control set ai-admin off`). Every call is logged locally for auditing.
 
 The exe is not added to PATH; pass its full path on the CLI (in PowerShell: `& "D:\path\remote-control.exe" devices`):
 
 ```powershell
-remote-control devices                          # List online devices
-remote-control shell laptop                     # Interactive remote PowerShell
-remote-control exec laptop "git status"         # Run a remote command (supports --cwd)
-remote-control cp .\report.pdf laptop:Desktop   # Upload file/folder (reverse args to download)
+remote-control devices                                  # List online devices (supports --json)
+remote-control shell laptop                             # Interactive remote PowerShell
+remote-control exec laptop "git status"                 # Run a command (--shell / --stdin / --detach / --timeout)
+remote-control cp .\src laptop:Desktop --exclude target # Copy files/folders (with excludes; reverse to download)
+remote-control windows laptop --filter Notepad --wait 5 # List windows or wait for one to appear
+remote-control shot laptop                              # Capture screenshot (JPEG by default; window/region/vdisplay)
+remote-control ui tree laptop --hwnd 12345              # Inspect UI tree and drive apps via invoke/click/type
 ```
 
 <details>
@@ -131,10 +137,13 @@ remote-control cp .\report.pdf laptop:Desktop   # Upload file/folder (reverse ar
 | Command | What it does |
 |---|---|
 | `remote-control` | Open the lobby window |
-| `devices` | List devices and online status |
+| `devices` | List devices and online status (`--json`) |
 | `shell <device>` | Interactive remote PowerShell |
-| `exec <device> "<command>"` | Run one command remotely |
-| `cp <from> <to>` | Copy files/folders (`device:path` for remote side) |
+| `exec <device> "<command>"` | Run a remote command (`--shell`, `--stdin`, `-f`, `--timeout`, `--detach`, `--admin`) |
+| `cp <from> <to>` | Copy files/folders (`--exclude`, `--max-size`, `device:path` for remote side) |
+| `windows <device>` | List remote windows (`--filter`, `--wait`, `--json`) |
+| `shot <device> [out]` | Capture remote screen (JPEG by default; `--hwnd`, `--monitor`, `--region`, `--vdisplay`, `--format`) |
+| `ui <action> <device>` | Drive remote GUI (`tree` / `invoke` / `set-value` / `click` / `type` / `key` / `scroll` / `focus`) |
 | `set <setting> <value> …` | Change settings, see [section 6](#6-command-line-setup--batch-deployment) |
 | `install-service` / `uninstall-service` | Install / remove background service (admin) |
 | `service-status` | Show background service status |
@@ -168,7 +177,10 @@ volumes:
 
 ### 6. Command-Line Setup & Batch Deployment
 
+Supports one-click provisioning via `deploy.toml`, remote config updates, and remote self-updates (the Fleet panel in Settings is hidden by default — run `remote-control set fleet on` to show it).
+
 ```powershell
+remote-control deploy --config .\deploy.toml             # One-click deploy & install service from config
 remote-control set relay rcr1… public off host-only on   # Join private relay, disable public assist, host only
 remote-control set allow <controller-id-or-rc1-code>     # Authorize controller for auto-accept (repeatable)
 remote-control set relay rcr1A… relay rcr1B…             # Multiple relays with auto-selection
@@ -188,6 +200,8 @@ remote-control install-service                           # Install background se
 | `language` | `auto` / `zh` / `en` | Language |
 | `boot` / `lock` / `awake` | `on` / `off` | Auto-start / Lock-screen / Keep awake (service) |
 | `host-only` | `on` / `off` | Host Only (CLI-only, hides controller UI) |
+| `fleet` | `on` / `off` | Show / hide Fleet & remote-config UI in Settings |
+| `ai-admin` | `on` / `off` | Allow AI / CLI `--admin` elevation (on by default, requires service) |
 
 > Copy your controller's 64-char Device ID under **Settings → This Device → Device ID** (PC or Android), run `remote-control id` on the controller PC, or pass its `rc1…` connection code.
 
@@ -213,5 +227,5 @@ remote-control set revoke <old-controller-id>
 
 ## Updating & License
 
-- Check **Settings → Check for Updates** or run `remote-control update` whenever you want to upgrade (GitHub + CNB mirrors), with zero background popups. **On major releases, update all Windows PCs, Android devices, and self-hosted relays together.**
-- Licensed under AGPL-3.0, see [LICENSE](LICENSE).
+- Check **Settings → Check for Updates** or run `remote-control update` to upgrade manually (GitHub + CNB mirrors).
+- Licensed under AGPL-3.0, see [LICENSE](LICENSE). Community: [GitHub Discussions](https://github.com/Peteroooooooo/remote-control/discussions) · [Telegram](https://t.me/+ajbWIp_ct8kwNzc0).

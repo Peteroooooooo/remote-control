@@ -123,6 +123,8 @@ class VideoDecoder(
 
     private var codec: MediaCodec? = null
     private var activeSurface: Surface? = null
+    private var activeLayer: Int = -1
+    private val layerSurfaces = HashMap<Int, Surface>(2)
     private var configuredCodec: Int = -1 // 0 = H.264, 1 = HEVC
     @Volatile private var configuredWidth: Int = 0
     @Volatile private var configuredHeight: Int = 0
@@ -153,6 +155,10 @@ class VideoDecoder(
     private var activeStreamGen: Int = 1
     private var pendingStreamSwitch: Boolean = false
     private var lastKeySubmittedMs: Long = 0L
+    private var lastKeyCodec: Int = -1
+    private var lastKeyW: Int = 0
+    private var lastKeyH: Int = 0
+    private var lastKeyData: ByteArray? = null
 
     init {
         outputThread.start()
@@ -190,6 +196,7 @@ class VideoDecoder(
         runCatching {
             executor.execute {
                 pendingStreamSwitch = true
+                lastKeyData = null
             }
         }
     }
@@ -225,36 +232,107 @@ class VideoDecoder(
         notifyFrameQueuedLocked()
     }
 
-    fun attachSurface(surface: Surface) {
-        executor.execute {
-            if (!surface.isValid) return@execute
-            activeSurface = surface
-            val c = codec
-            if (c != null) {
-                try {
-                    pauseOutputLocked()
-                    c.setOutputSurface(surface)
-                    resumeOutputLocked(c)
+    private fun bindSurfaceLocked(surface: Surface) {
+        if (!surface.isValid) return
+        if (activeSurface === surface) return
+        activeSurface = surface
+        val c = codec
+        if (c != null) {
+            try {
+                pauseOutputLocked()
+                c.setOutputSurface(surface)
+                resumeOutputLocked(c)
+                // Keep decoding P-frames seamlessly onto the new Surface without stalling for 1.5s;
+                // only nudge the host for a fresh frame in case the remote desktop is static.
+                if (waitingForKeyframe) {
                     waitForKeyframe()
-                    return@execute
-                } catch (e: Throwable) {
-                    Log.w(TAG, "setOutputSurface failed, will recreate decoder: ${e.message}")
-                    releaseCodecLocked()
+                } else {
+                    onRequestKeyframe()
                 }
+                return
+            } catch (e: Throwable) {
+                Log.w(TAG, "setOutputSurface failed, will recreate decoder: ${e.message}")
+                releaseCodecLocked()
             }
-            waitForKeyframe()
+        }
+        // Codec was torn down (e.g. during Hub rotation): immediately prime the new Surface
+        // with the most recent cached keyframe so the preview never flashes black while waiting
+        // for the host's next live IDR.
+        val cachedKey = lastKeyData
+        if (cachedKey != null && lastKeyCodec >= 0 && lastKeyW > 0 && lastKeyH > 0) {
+            primeSurfaceWithCachedKeyLocked(surface, lastKeyCodec, lastKeyW, lastKeyH, cachedKey)
+        }
+        waitForKeyframe()
+    }
+
+    private fun primeSurfaceWithCachedKeyLocked(
+        surface: Surface,
+        codecType: Int,
+        width: Int,
+        height: Int,
+        data: ByteArray,
+    ) {
+        if (!createCodecLocked(codecType, width, height, surface, maxOf(minInputSizeBytes, data.size))) {
+            return
+        }
+        val c = codec ?: return
+        try {
+            val inIdx = c.dequeueInputBuffer(8_000L)
+            if (inIdx < 0) return
+            val inBuf = c.getInputBuffer(inIdx)
+            if (inBuf == null || inBuf.capacity() < data.size) {
+                c.queueInputBuffer(inIdx, 0, 0, 0L, 0)
+                return
+            }
+            inBuf.clear()
+            inBuf.put(data)
+            ptsUs += 16_666L
+            DecodedFrameSizeLedger.record(ptsUs * 1000L, width, height, activeStreamGen)
+            c.queueInputBuffer(inIdx, 0, data.size, ptsUs, MediaCodec.BUFFER_FLAG_KEY_FRAME)
+            finishFrameQueuedLocked()
+        } catch (e: Throwable) {
+            Log.w(TAG, "Cached keyframe prime failed: ${e.message}")
+            releaseCodecLocked()
         }
     }
 
-    fun detachSurface(surface: Surface) {
+    fun setActiveLayer(layerId: Int) {
+        executor.execute {
+            activeLayer = layerId
+            val target = layerSurfaces[layerId]
+            if (target != null && target.isValid) {
+                bindSurfaceLocked(target)
+            }
+        }
+    }
+
+    fun attachSurface(layerId: Int, surface: Surface) {
+        executor.execute {
+            if (!surface.isValid) return@execute
+            layerSurfaces[layerId] = surface
+            if (activeLayer == -1 || activeLayer == layerId) {
+                bindSurfaceLocked(surface)
+            }
+        }
+    }
+
+    fun detachSurface(layerId: Int, surface: Surface) {
         // Waits (bounded) for the release: the caller destroys the Surface right after.
         runCatching {
             executor.submit(Runnable {
+                if (layerSurfaces[layerId] === surface) {
+                    layerSurfaces.remove(layerId)
+                }
                 if (activeSurface === surface) {
-                    activeSurface = null
-                    stopRecovery()
-                    // Release codec so it never renders to a destroyed Surface on OEM ROMs.
-                    releaseCodecLocked()
+                    val fallback = layerSurfaces[activeLayer]?.takeIf { it !== surface && it.isValid }
+                    if (fallback != null) {
+                        bindSurfaceLocked(fallback)
+                    } else {
+                        activeSurface = null
+                        stopRecovery()
+                        // Release codec so it never renders to a destroyed Surface on OEM ROMs.
+                        releaseCodecLocked()
+                    }
                 }
             }).get(150L, TimeUnit.MILLISECONDS)
         }
@@ -280,6 +358,10 @@ class VideoDecoder(
             activeStreamGen = 1
             pendingStreamSwitch = false
             lastKeySubmittedMs = 0L
+            lastKeyCodec = -1
+            lastKeyW = 0
+            lastKeyH = 0
+            lastKeyData = null
         }
     }
 
@@ -308,6 +390,12 @@ class VideoDecoder(
     }
 
     private fun submitFrameLocked(codecType: Int, key: Boolean, width: Int, height: Int, data: ByteArray) {
+        if (key && data.isNotEmpty()) {
+            lastKeyCodec = codecType
+            lastKeyW = width
+            lastKeyH = height
+            lastKeyData = data
+        }
         val surface = activeSurface
         if (surface == null || !surface.isValid) return
 
@@ -812,6 +900,6 @@ class VideoDecoder(
         private const val MAX_QUEUED_FRAMES = 4
         private const val OUTPUT_POLL_TIMEOUT_US = 8_000L
         private const val OUTPUT_IDLE_TIMEOUT_MS = 250L
-        private const val RECOVERY_RETRY_MS = 1_500L
+        private const val RECOVERY_RETRY_MS = 350L
     }
 }
