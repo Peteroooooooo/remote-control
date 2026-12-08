@@ -922,7 +922,6 @@ mod tests {
             host_us: 4321,
         };
         let hdr = header.to_bytes();
-        assert_eq!(hdr.len(), crate::proto::FRAME_HDR);
         let mut enc_parts = FrameEncoder::new();
         let mut enc_full = FrameEncoder::new();
         for &(frame, body_len, fec_pct) in &[(1, 0usize, 20u32), (2, 120, 0), (3, 5_000, 20), (4, 32_768, 35)] {

@@ -410,6 +410,7 @@ def test_code_and_revoke(env):
     assert r.status_code == 200
     body = r.json()
     assert body['code'] == 'rc1TESTCODE' and body['token'] == '0123456789abcdef' and body['expires_at'] > 0
+    assert any('Start-Process' in c and '-Verb' not in c for c in env.ps_calls())
     assert env.calls() == [['ctl', '--', 'code'], ['ctl', '--', 'peek']]
     assert code_of(client.post('/api/ext/remote_control/code/revoke', json={'token': 'xyz'})) == 'bad_request'
     r = client.post('/api/ext/remote_control/code/revoke', json={'token': '0123456789abcdef'})
@@ -586,13 +587,6 @@ def test_no_exe_calls_while_updating(env):
         r = client.request(method, '/api/ext/remote_control' + path, json=body)
         assert r.status_code == 409 and code_of(r) == 'busy', path
     assert len(env.calls()) == before
-
-
-def test_code_opens_the_lobby_first(env):
-    env.mode(code='rc1TESTCODE')
-    client, _ = make_client(env)
-    assert client.post('/api/ext/remote_control/code').status_code == 200
-    assert any('Start-Process' in c and '-Verb' not in c for c in env.ps_calls())
 
 
 def test_service_refused_while_lobby_runs(env):
