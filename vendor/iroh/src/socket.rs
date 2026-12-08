@@ -414,7 +414,7 @@ pub(crate) struct Socket {
     /// Our discovered direct addresses.
     direct_addrs: DiscoveredDirectAddrs,
     /// Our latest net-report
-    net_report: Watchable<(Option<Report>, UpdateReason)>,
+    net_report: Watchable<(Option<Report>, ProbeStamp)>,
     /// If the last net_report report, reports IPv6 to be available.
     ipv6_reported: Arc<AtomicBool>,
     /// Maps for resolving mapped addrs to/from IP and relay addresses.
@@ -788,6 +788,8 @@ impl Socket {
 struct DirectAddrUpdateState {
     /// If set, start a new update as soon as the current one is finished.
     want_update: Option<UpdateReason>,
+    /// Bumped before every network rebind, even if it reuses the UDP port.
+    network_epoch: u64,
     sock: Arc<Socket>,
     port_mapper: portmapper::Client,
     /// The prober that discovers local network conditions, including the closest relay relay and NAT mappings.
@@ -799,9 +801,7 @@ struct DirectAddrUpdateState {
 
 #[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
 enum UpdateReason {
-    /// Initial state
     #[default]
-    None,
     Periodic,
     PortmapUpdated,
     LinkChangeMajor,
@@ -826,6 +826,7 @@ impl DirectAddrUpdateState {
     ) -> Self {
         DirectAddrUpdateState {
             want_update: Default::default(),
+            network_epoch: 0,
             port_mapper,
             net_reporter,
             sock,
@@ -843,7 +844,10 @@ impl DirectAddrUpdateState {
                 self.run(why, if_state, net_reporter);
             }
             Err(_) => {
-                let _ = self.want_update.insert(why);
+                // A queued full probe must not be downgraded by a periodic tick.
+                if !self.want_update.is_some_and(UpdateReason::is_major) {
+                    self.want_update = Some(why);
+                }
             }
         }
     }
@@ -878,9 +882,10 @@ impl DirectAddrUpdateState {
             self.port_mapper.deactivate();
             return;
         }
+        let stamp = ProbeStamp::new(self.network_epoch);
         if self.relay_map.is_empty() {
             debug!("skipping net_report, empty RelayMap");
-            self.sock.net_report.set((None, why)).ok();
+            self.sock.net_report.set((None, stamp)).ok();
             return;
         }
 
@@ -904,7 +909,7 @@ impl DirectAddrUpdateState {
 
                 match fut.await {
                     Some(Ok(report)) => {
-                        sock.net_report.set((Some(report), why)).ok();
+                        sock.net_report.set((Some(report), stamp)).ok();
                     }
                     Some(Err(time::Elapsed { .. })) => {
                         warn!("net_report report timed out");
@@ -1080,7 +1085,7 @@ impl EndpointInner {
             address_lookup_user_data: RwLock::new(address_lookup_user_data),
             configured_addrs: RwLock::new(configured_addrs),
             direct_addrs,
-            net_report: Watchable::new((None, UpdateReason::None)),
+            net_report: Watchable::new((None, ProbeStamp::new(0))),
             #[cfg(not(wasm_browser))]
             dns_resolver: dns_resolver.clone(),
             metrics: metrics.clone(),
@@ -1505,6 +1510,8 @@ enum ActorMessage {
     CheckRelays,
     #[cfg(all(test, with_crypto_provider))]
     ForceNetworkChange(bool),
+    #[cfg(all(test, with_crypto_provider))]
+    TestReport(Option<(Box<Report>, ProbeStamp)>, oneshot::Sender<()>),
 }
 
 /// State for polling until a default route is available after a network change.
@@ -1550,6 +1557,46 @@ impl PendingNetworkChangeNotify {
     }
 }
 
+/// Captured at probe *start*, not when the asynchronous result is consumed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProbeStamp {
+    epoch: u64,
+    started: Instant,
+}
+
+impl ProbeStamp {
+    fn new(epoch: u64) -> Self {
+        Self { epoch, started: Instant::now() }
+    }
+}
+
+#[cfg(not(wasm_browser))]
+const QAD_GRACE: Duration = Duration::from_secs(5 * 60);
+
+#[cfg(not(wasm_browser))]
+#[derive(Debug, Clone, Copy)]
+struct RecentQad<T> {
+    port: u16,
+    value: T,
+    expires: Instant,
+}
+
+#[cfg(not(wasm_browser))]
+impl<T: Copy> RecentQad<T> {
+    fn select(
+        slot: &mut Option<Self>,
+        port: Option<u16>,
+        fresh: Option<(T, Instant)>,
+        now: Instant,
+    ) -> Option<T> {
+        if let (Some(port), Some((value, started))) = (port, fresh) {
+            *slot = Some(Self { port, value, expires: started + QAD_GRACE });
+        }
+        *slot = slot.filter(|entry| Some(entry.port) == port && now < entry.expires);
+        slot.map(|entry| entry.value)
+    }
+}
+
 struct Actor {
     /// A clone of the quinn Endpoint.
     ///
@@ -1583,14 +1630,11 @@ struct Actor {
     /// Indicates the direct addr update state.
     direct_addr_update_state: DirectAddrUpdateState,
     direct_addr_done_rx: mpsc::Receiver<()>,
-    /// remote-control patch (see PATCHES.md): last known valid QAD reflexive addresses
-    /// keyed by the local bound UDP port so transient QAD timeouts (e.g. 5-minute full
-    /// `net_report` reset over high-RTT overseas relays) do not wipe working public
-    /// addresses and emit QNT `REMOVE_ADDRESS` while local interfaces and ports are unchanged.
+    /// Per-family candidates survive short discovery gaps, not a network change.
     #[cfg(not(wasm_browser))]
-    last_qad_v4: Option<(u16, std::net::SocketAddrV4, bool)>,
+    last_qad_v4: Option<RecentQad<(std::net::SocketAddrV4, bool)>>,
     #[cfg(not(wasm_browser))]
-    last_qad_v6: Option<(u16, std::net::SocketAddrV6)>,
+    last_qad_v6: Option<RecentQad<std::net::SocketAddrV6>>,
     /// Polling state for [`Actor::notify_quic_network_change`].
     ///
     /// When a network change is detected but no default route is available yet,
@@ -1655,6 +1699,16 @@ impl Actor {
                 tick = self.periodic_re_stun_timer.tick() => {
                     trace!("tick: re_stun {:?}", tick);
                     self.sock.metrics.socket.actor_tick_re_stun.inc();
+                    #[cfg(not(wasm_browser))]
+                    {
+                        let now = Instant::now();
+                        if self.last_qad_v4.is_some_and(|v| now >= v.expires)
+                            || self.last_qad_v6.is_some_and(|v| now >= v.expires)
+                        {
+                            // Expire even when entire report runs time out. No extra wakeup.
+                            self.update_direct_addresses(None);
+                        }
+                    }
                     self.re_stun(UpdateReason::Periodic);
                 }
                 new_addr = local_addrs_watcher.updated() => {
@@ -1667,8 +1721,7 @@ impl Actor {
                                 // without waiting for an asynchronous net_report run to finish.
                                 #[cfg(not(wasm_browser))]
                                 {
-                                    let (report, _reason) = self.sock.net_report.get();
-                                    self.update_direct_addresses(report.as_ref());
+                                    self.update_direct_addresses(None);
                                 }
                                 self.sock.publish_my_addr();
                             }
@@ -1680,8 +1733,8 @@ impl Actor {
                 }
                 report = net_report_watcher.updated() => {
                     match report {
-                        Ok((report, _)) => {
-                            self.handle_net_report_report(report);
+                        Ok((report, stamp)) => {
+                            self.handle_net_report_report(report, stamp);
                             #[cfg(not(wasm_browser))]
                             {
                                 self.periodic_re_stun_timer = new_re_stun_timer(true);
@@ -1789,10 +1842,12 @@ impl Actor {
         debug!(is_major, "link change detected");
 
         if is_major {
+            self.direct_addr_update_state.network_epoch += 1;
             #[cfg(not(wasm_browser))]
             {
                 self.last_qad_v4 = None;
                 self.last_qad_v6 = None;
+                self.update_direct_addresses(None);
             }
             if let Err(err) = self.transports_network_change.rebind() {
                 warn!("failed to rebind transports: {err:?}");
@@ -1936,8 +1991,7 @@ impl Actor {
             ActorMessage::DirectAddrRefresh => {
                 #[cfg(not(wasm_browser))]
                 {
-                    let (report, _reason) = self.sock.net_report.get();
-                    self.update_direct_addresses(report.as_ref());
+                    self.update_direct_addresses(None);
                 }
             }
             ActorMessage::CheckRelays => {
@@ -1948,6 +2002,13 @@ impl Actor {
             #[cfg(all(test, with_crypto_provider))]
             ActorMessage::ForceNetworkChange(is_major) => {
                 self.handle_network_change(is_major);
+            }
+            #[cfg(all(test, with_crypto_provider))]
+            ActorMessage::TestReport(report, done) => {
+                if let Some((report, stamp)) = report {
+                    self.handle_net_report_report(Some(*report), stamp);
+                }
+                let _ = done.send(());
             }
         }
     }
@@ -1962,7 +2023,7 @@ impl Actor {
     /// - The local interfaces IP addresses.
     /// - User configured addresses.
     #[cfg(not(wasm_browser))]
-    fn update_direct_addresses(&mut self, net_report_report: Option<&net_report::Report>) {
+    fn update_direct_addresses(&mut self, fresh: Option<(&net_report::Report, Instant)>) {
         // We only want to have one DirectAddr for each SocketAddr we have.  So we store
         // this as a map of SocketAddr -> DirectAddrType.  At the end we will construct a
         // DirectAddr from each entry.
@@ -1996,28 +2057,13 @@ impl Actor {
             }
         }
 
-        let effective_qad_v4 = if let Some(global_v4) = net_report_report.and_then(|r| r.global_v4) {
-            let varies = net_report_report
-                .and_then(|r| r.mapping_varies_by_dest())
-                .unwrap_or_default();
-            self.last_qad_v4 = local_v4_port.map(|port| (port, global_v4, varies));
-            Some((global_v4, varies))
-        } else if netmon_state.have_v4 {
-            match (local_v4_port, self.last_qad_v4) {
-                (Some(cur_port), Some((saved_port, global_v4, varies)))
-                    if cur_port == saved_port =>
-                {
-                    Some((global_v4, varies))
-                }
-                _ => {
-                    self.last_qad_v4 = None;
-                    None
-                }
-            }
-        } else {
-            self.last_qad_v4 = None;
-            None
-        };
+        let now = Instant::now();
+        let effective_qad_v4 = RecentQad::select(
+            &mut self.last_qad_v4,
+            local_v4_port.filter(|_| netmon_state.have_v4),
+            fresh.and_then(|(r, at)| Some(((r.global_v4?, r.mapping_varies_by_dest().unwrap_or_default()), at))),
+            now,
+        );
 
         if let Some((global_v4, varies)) = effective_qad_v4 {
             addrs
@@ -2045,23 +2091,12 @@ impl Actor {
             }
         }
 
-        let effective_qad_v6 = if let Some(global_v6) = net_report_report.and_then(|r| r.global_v6) {
-            self.last_qad_v6 = local_v6_port.map(|port| (port, global_v6));
-            Some(global_v6)
-        } else if netmon_state.have_v6 {
-            match (local_v6_port, self.last_qad_v6) {
-                (Some(cur_port), Some((saved_port, global_v6))) if cur_port == saved_port => {
-                    Some(global_v6)
-                }
-                _ => {
-                    self.last_qad_v6 = None;
-                    None
-                }
-            }
-        } else {
-            self.last_qad_v6 = None;
-            None
-        };
+        let effective_qad_v6 = RecentQad::select(
+            &mut self.last_qad_v6,
+            local_v6_port.filter(|_| netmon_state.have_v6),
+            fresh.and_then(|(r, at)| Some((r.global_v6?, at))),
+            now,
+        );
 
         if let Some(global_v6) = effective_qad_v6 {
             addrs
@@ -2162,7 +2197,10 @@ impl Actor {
         }
     }
 
-    fn handle_net_report_report(&mut self, mut report: Option<net_report::Report>) {
+    fn handle_net_report_report(&mut self, mut report: Option<net_report::Report>, stamp: ProbeStamp) {
+        if stamp.epoch != self.direct_addr_update_state.network_epoch {
+            return;
+        }
         if let Some(ref mut r) = report {
             self.sock.ipv6_reported.store(r.udp_v6, Ordering::Relaxed);
             if r.preferred_relay.is_none()
@@ -2176,7 +2214,7 @@ impl Actor {
         }
 
         #[cfg(not(wasm_browser))]
-        self.update_direct_addresses(report.as_ref());
+        self.update_direct_addresses(report.as_ref().map(|r| (r, stamp.started)));
     }
 }
 
@@ -3072,107 +3110,65 @@ mod tests {
 
     #[cfg(not(wasm_browser))]
     #[tokio::test]
-    async fn qad_address_preserved_across_transient_empty_net_report() {
-        use std::net::SocketAddr;
-        use crate::endpoint::DirectAddrType;
-        use crate::net_report;
-        use super::{ActorMessage, UpdateReason};
+    async fn qad_rebind_does_not_replay_old_report() {
+        use super::{ActorMessage, ProbeStamp};
+        use crate::{endpoint::DirectAddrType, net_report::Report};
 
-        let secret_key = SecretKey::from_bytes(&[7u8; 32]);
-        let sock = socket_ep(secret_key).await.unwrap();
-        // Let the actor task enter its select loop and finish its initial tick.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        async fn apply(sock: &EndpointInner, report: Option<(Report, ProbeStamp)>) {
+            let (done, ack) = tokio::sync::oneshot::channel();
+            sock.actor_sender.send(ActorMessage::TestReport(
+                report.map(|(r, s)| (Box::new(r), s)), done,
+            )).await.unwrap();
+            time::timeout(Duration::from_secs(3), ack).await.unwrap().unwrap();
+        }
 
-        let qad_v4_1: SocketAddrV4 = "219.140.109.106:52299".parse().unwrap();
-        let qad_v4_2: SocketAddrV4 = "219.140.109.106:53000".parse().unwrap();
+        let sock = socket_ep(SecretKey::from_bytes(&[7u8; 32])).await.unwrap();
+        let old: SocketAddrV4 = "192.0.2.11:52299".parse().unwrap();
+        let new: SocketAddrV4 = "192.0.2.12:53000".parse().unwrap();
+        let report = |addr| Report { udp_v4: true, global_v4: Some(addr), ..Default::default() };
+        let published = |addr| sock.ip_addrs().get().iter().any(|a|
+            a.addr == std::net::SocketAddr::V4(addr) && a.typ == DirectAddrType::Qad);
+        let stamp = ProbeStamp::new(0);
 
-        // 1. Healthy net_report discovers public QAD IPv4 address.
-        let mut r1 = net_report::Report::default();
-        r1.udp_v4 = true;
-        r1.global_v4 = Some(qad_v4_1);
-        sock.sock
-            .net_report
-            .set((Some(r1), UpdateReason::Periodic))
-            .unwrap();
+        // bind() spawns the actor and returns before its watch() subscription exists.
+        // A FIFO acknowledgement is the startup barrier; do not inject the initial
+        // value before subscription, since watch() considers its initial value seen.
+        apply(&sock, None).await;
+        // Publish through the production report watcher; retain the snapshot across rebind.
+        let mut addrs = sock.ip_addrs();
+        sock.sock.net_report.set((Some(report(old)), stamp)).unwrap();
+        time::timeout(Duration::from_secs(3), async {
+            while !published(old) { addrs.updated().await.unwrap(); }
+        }).await.unwrap();
 
-        tokio::time::timeout(Duration::from_secs(2), async {
-            let mut w = sock.ip_addrs();
-            loop {
-                let addrs = w.get();
-                if addrs
-                    .iter()
-                    .any(|a| a.addr == SocketAddr::V4(qad_v4_1) && a.typ == DirectAddrType::Qad)
-                {
-                    break;
-                }
-                w.updated().await.unwrap();
-            }
-        })
-        .await
-        .expect("initial QAD v4 address should appear in direct addrs");
+        apply(&sock, Some((Report::default(), stamp))).await;
+        assert!(published(old), "one missing sample must keep the candidate");
 
-        // 2. Simulate 5-minute full net_report where overseas QAD probe times out (global_v4 = None)
-        // while local interfaces and bound UDP port did not change.
-        let r_empty = net_report::Report::default();
-        sock.sock
-            .net_report
-            .set((Some(r_empty.clone()), UpdateReason::Periodic))
-            .unwrap();
-        // Give the actor loop a moment to process the updated net_report.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let addrs_after_timeout = sock.ip_addrs().get();
-        assert!(
-            addrs_after_timeout
-                .iter()
-                .any(|a| a.addr == SocketAddr::V4(qad_v4_1) && a.typ == DirectAddrType::Qad),
-            "transient empty net_report must NOT wipe valid QAD v4 address; got: {addrs_after_timeout:?}"
-        );
+        sock.actor_sender.send(ActorMessage::ForceNetworkChange(true)).await.unwrap();
+        sock.actor_sender.send(ActorMessage::DirectAddrRefresh).await.unwrap();
+        apply(&sock, None).await; // FIFO barrier after both messages
+        assert!(!published(old), "refresh replayed a pre-rebind address");
 
-        // 3. Major network change invalidates cached QAD address.
-        sock.actor_sender
-            .send(ActorMessage::ForceNetworkChange(true))
-            .await
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        sock.sock
-            .net_report
-            .set((Some(r_empty), UpdateReason::LinkChangeMajor))
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            let mut w = sock.ip_addrs();
-            loop {
-                let addrs = w.get();
-                if !addrs.iter().any(|a| a.addr == SocketAddr::V4(qad_v4_1)) {
-                    break;
-                }
-                w.updated().await.unwrap();
-            }
-        })
-        .await
-        .expect("major network change should invalidate cached QAD v4 address");
+        apply(&sock, Some((report(old), stamp))).await;
+        assert!(!published(old), "a late old-network probe must not restore the address");
+        apply(&sock, Some((report(new), ProbeStamp::new(1)))).await;
+        assert!(published(new));
+    }
 
-        // 4. Fresh net_report populates the new QAD address.
-        let mut r2 = net_report::Report::default();
-        r2.udp_v4 = true;
-        r2.global_v4 = Some(qad_v4_2);
-        sock.sock
-            .net_report
-            .set((Some(r2), UpdateReason::Periodic))
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            let mut w = sock.ip_addrs();
-            loop {
-                let addrs = w.get();
-                if addrs
-                    .iter()
-                    .any(|a| a.addr == SocketAddr::V4(qad_v4_2) && a.typ == DirectAddrType::Qad)
-                {
-                    break;
-                }
-                w.updated().await.unwrap();
-            }
-        })
-        .await
-        .expect("new QAD v4 address should appear after recovery");
+    #[cfg(not(wasm_browser))]
+    #[test]
+    fn qad_missing_samples_do_not_renew_grace() {
+        use super::{QAD_GRACE, RecentQad};
+        let mut slot = None;
+        let now = time::Instant::now();
+        let port = Some(50123);
+        let fresh = Some((42, now));
+        assert_eq!(RecentQad::select(&mut slot, port, fresh, now), Some(42));
+        assert_eq!(RecentQad::select(&mut slot, port, None, now + QAD_GRACE / 2), Some(42));
+        assert_eq!(RecentQad::select(&mut slot, port, None, now + QAD_GRACE), None);
+        RecentQad::select(&mut slot, port, fresh, now);
+        assert_eq!(RecentQad::select(&mut slot, Some(50124), None, now), None);
+        RecentQad::select(&mut slot, port, fresh, now);
+        assert_eq!(RecentQad::select(&mut slot, None, None, now), None);
     }
 }
