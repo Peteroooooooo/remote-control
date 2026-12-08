@@ -26,7 +26,12 @@ use crate::{
 
 /// What this Mac decodes in hardware (sent in the hello).
 pub fn hevc_caps() -> Result<u8> {
-    Ok(if unsafe { VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) } { CAN_HEVC } else { 0 })
+    // Apple silicon decodes HEVC 4:4:4 (Range Extensions) in hardware too.
+    Ok(if unsafe { VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) } {
+        CAN_HEVC | if cfg!(target_arch = "aarch64") { crate::proto::CAN_HEVC444 } else { 0 }
+    } else {
+        0
+    })
 }
 
 /// Decodes every frame and shows the newest, until the session ends.

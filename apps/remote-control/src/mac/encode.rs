@@ -199,20 +199,101 @@ unsafe fn annex_b(sb: CMSampleBufferRef, codec: Codec) -> Option<Encoded> {
     }
 }
 
+/// `kCVPixelFormatType_32BGRA`: what ScreenCaptureKit hands over for 4:4:4.
+pub const PIXEL_BGRA: u32 = u32::from_be_bytes(*b"BGRA");
+
+/// `chroma_format_idc` of the HEVC SPS in an Annex B key frame (1: 4:2:0,
+/// 3: 4:4:4). The encoder's read-back of its profile is not to be trusted;
+/// what it wrote is.
+pub fn hevc_chroma_format(annexb: &[u8]) -> Option<u32> {
+    let sps = crate::mf::nal_units(annexb).find(|n| n.len() > 2 && (n[0] >> 1) & 0x3F == 33)?;
+    // Without emulation prevention bytes (00 00 03 -> 00 00).
+    let mut rbsp = Vec::with_capacity(sps.len());
+    let mut zeros = 0;
+    for &b in &sps[2..] {
+        if zeros >= 2 && b == 3 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        rbsp.push(b);
+    }
+    let mut bits = Bits { data: &rbsp, pos: 0 };
+    bits.skip(4); // sps_video_parameter_set_id
+    let sub_layers = bits.read(3)? as usize; // sps_max_sub_layers_minus1
+    bits.skip(1); // sps_temporal_id_nesting_flag
+    // profile_tier_level: 88 bits of general profile, 8 of level, then the sub-layers.
+    bits.skip(96);
+    let mut sub_profile = [false; 8];
+    let mut sub_level = [false; 8];
+    for i in 0..sub_layers {
+        sub_profile[i] = bits.read(1)? == 1;
+        sub_level[i] = bits.read(1)? == 1;
+    }
+    if sub_layers > 0 {
+        bits.skip(2 * (8 - sub_layers));
+    }
+    for i in 0..sub_layers {
+        bits.skip(if sub_profile[i] { 88 } else { 0 } + if sub_level[i] { 8 } else { 0 });
+    }
+    bits.ue()?; // sps_seq_parameter_set_id
+    bits.ue()
+}
+
+struct Bits<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl Bits<'_> {
+    fn skip(&mut self, n: usize) {
+        self.pos += n;
+    }
+
+    fn read(&mut self, n: usize) -> Option<u32> {
+        let mut v = 0u32;
+        for _ in 0..n {
+            let byte = *self.data.get(self.pos / 8)?;
+            v = (v << 1) | ((byte >> (7 - self.pos % 8)) & 1) as u32;
+            self.pos += 1;
+        }
+        Some(v)
+    }
+
+    /// Exp-Golomb.
+    fn ue(&mut self) -> Option<u32> {
+        let mut zeros = 0;
+        while self.read(1)? == 0 {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        Some((1u32 << zeros) - 1 + self.read(zeros)?)
+    }
+}
+
 fn check(st: OSStatus, what: &str) -> Result<()> {
     if st != 0 { Err(anyhow!("{what}: OSStatus {st}")) } else { Ok(()) }
 }
 
 impl Encoder {
-    /// An encoder for `width` x `height` NV12 pictures at up to `fps`.
+    /// An encoder for `width` x `height` NV12 pictures at up to `fps`; with
+    /// `opts.yuv444`, BGRA pictures in, HEVC 4:4:4 out.
     pub fn new(width: u32, height: u32, fps: u32, bitrate: u32, opts: EncOptions) -> Result<Encoder> {
         if opts.yuv444 {
-            bail!("4:4:4 is not supported by the Mac encoder");
+            // Only the hardware encoder without low-latency rate control makes
+            // 4:4:4 from BGRA (the low-latency one quietly makes 4:2:0 of it),
+            // and there is no software 4:4:4 encoder.
+            if opts.codec != Codec::Hevc {
+                bail!("4:4:4 is HEVC only");
+            }
+            return Self::try_new(width, height, fps, bitrate, Codec::Hevc, false, true, true);
         }
         let mut last = anyhow!("no encoder");
         // Hardware with low-latency rate control, then hardware, then whatever there is.
         for (low_latency, hw_only) in [(true, true), (false, true), (false, false)] {
-            match Self::try_new(width, height, fps, bitrate, opts.codec, low_latency, hw_only) {
+            match Self::try_new(width, height, fps, bitrate, opts.codec, low_latency, hw_only, false) {
                 Ok(e) => return Ok(e),
                 Err(e) => last = e,
             }
@@ -220,7 +301,17 @@ impl Encoder {
         Err(last)
     }
 
-    fn try_new(width: u32, height: u32, fps: u32, bitrate: u32, codec: Codec, low_latency: bool, hw_only: bool) -> Result<Encoder> {
+    #[allow(clippy::too_many_arguments)]
+    fn try_new(
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate: u32,
+        codec: Codec,
+        low_latency: bool,
+        hw_only: bool,
+        yuv444: bool,
+    ) -> Result<Encoder> {
         let spec = Dict::new();
         unsafe {
             if low_latency {
@@ -233,7 +324,7 @@ impl Encoder {
             }
         }
         let attrs = Dict::new();
-        let fmt = cf_i32(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange as i32);
+        let fmt = cf_i32(if yuv444 { PIXEL_BGRA } else { kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange } as i32);
         let (w, h) = (cf_i32(width as i32), cf_i32(height as i32));
         unsafe {
             attrs.set(kCVPixelBufferPixelFormatTypeKey, fmt.ptr());
@@ -276,7 +367,7 @@ impl Encoder {
             name: String::new(),
             format: codec,
             bitrate,
-            yuv444: false,
+            yuv444,
             rekeys_on_rate_change: false,
             width,
             height,
@@ -293,7 +384,15 @@ impl Encoder {
                 Codec::H264 => kVTProfileLevel_H264_High_AutoLevel,
                 Codec::Hevc => kVTProfileLevel_HEVC_Main_AutoLevel,
             };
-            if set(kVTCompressionPropertyKey_ProfileLevel, profile) != 0 && codec == Codec::H264 {
+            if yuv444 {
+                // Exported by VideoToolbox but not in its headers: named by its value.
+                let main444 = Cf(crate::macsys::cf_string("HEVC_Main444_AutoLevel") as CFTypeRef);
+                let st = set(kVTCompressionPropertyKey_ProfileLevel, main444.ptr());
+                if st != 0 {
+                    // `e` lets go of the session.
+                    bail!("VideoToolbox HEVC 4:4:4 profile refused: OSStatus {st}");
+                }
+            } else if set(kVTCompressionPropertyKey_ProfileLevel, profile) != 0 && codec == Codec::H264 {
                 set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel);
             }
             // Key frames only when asked for (a new viewer, a lost frame).
@@ -310,7 +409,7 @@ impl Encoder {
             set(kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2);
             set(kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2);
             set(kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2);
-            if e.fps > 60 {
+            if e.fps > 60 || yuv444 {
                 set(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, cf_bool(true));
             }
         }
@@ -327,10 +426,11 @@ impl Encoder {
             hw || hw_only
         };
         e.name = format!(
-            "VideoToolbox {}{}{}",
+            "VideoToolbox {}{}{}{}",
             codec.name(),
+            if yuv444 { " 4:4:4" } else { "" },
             if hw { "" } else { " (software)" },
-            if low_latency { "" } else { " (no low-latency mode)" }
+            if low_latency || yuv444 { "" } else { " (no low-latency mode)" }
         );
         Ok(e)
     }

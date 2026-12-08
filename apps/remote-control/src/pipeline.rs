@@ -1300,7 +1300,7 @@ fn stream(
         width: w as u16,
         height: h as u16,
         encoder: enc.name.clone(),
-        streaming: Streaming { fps: fps.min(255) as u8, max_kbps: max_bps / 1000, can444, yuv444 },
+        streaming: Streaming { fps: fps.min(255) as u8, max_kbps: max_bps / 1000, can444, yuv444, host_mac: false },
     };
     let _ = info.send(info_msg(&enc, can444));
     if let Some(name) = desktop {

@@ -195,6 +195,10 @@ pub struct Streaming {
     /// Both ends can do 4:4:4 (the menu offers it).
     pub can444: bool,
     pub yuv444: bool,
+    /// The host is a Mac: it turns the PC keys it gets into Mac keys by what
+    /// they do (Ctrl is ⌘ Command, Win is ⌃ Control), so a Mac viewer sends
+    /// its ⌘ as Ctrl and gets ⌘ there. Older viewers ignore it.
+    pub host_mac: bool,
 }
 
 /// `AudioCfg::host_volume` sentinel: leave the host's speaker volume untouched
@@ -879,7 +883,7 @@ impl Msg {
             }
             Msg::Info { width, height, encoder, streaming: s } => {
                 w.u16(*width).u16(*height).str(encoder);
-                w.u8(s.fps).u32(s.max_kbps).u8(s.can444 as u8 | (s.yuv444 as u8) << 1);
+                w.u8(s.fps).u32(s.max_kbps).u8(s.can444 as u8 | (s.yuv444 as u8) << 1 | (s.host_mac as u8) << 2);
             }
             Msg::Desktop { name } => {
                 w.str(name);
@@ -1071,7 +1075,7 @@ impl Msg {
             10 => {
                 let (width, height, encoder) = (r.u16()?, r.u16()?, r.str()?);
                 let (fps, max_kbps, f) = (r.u8()?, r.u32()?, r.u8()?);
-                Msg::Info { width, height, encoder, streaming: Streaming { fps, max_kbps, can444: f & 1 != 0, yuv444: f & 2 != 0 } }
+                Msg::Info { width, height, encoder, streaming: Streaming { fps, max_kbps, can444: f & 1 != 0, yuv444: f & 2 != 0, host_mac: f & 4 != 0 } }
             }
             11 => Msg::Stats(HostStats {
                 fps: r.u16()?,
@@ -1277,8 +1281,8 @@ mod tests {
             Msg::RequestKeyframe,
             Msg::Ping { t_us: 1 << 40 },
             Msg::Pong { t_us: 7 },
-            Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false } },
-            Msg::Info { width: 1920, height: 1080, encoder: "Intel® H.264".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true } },
+            Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false, host_mac: false } },
+            Msg::Info { width: 1920, height: 1080, encoder: "Intel® H.264".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true, host_mac: true } },
             Msg::Stats(HostStats { fps: 60, kbps: 19_000, path: 1, host_p95_us: 9_000, rate_kbps: 20_000, size_max_pct: 340, ..Default::default() }),
             Msg::Probe { x: 100, y: 200 },
             Msg::ProbeReply { x: 101, y: 199 },

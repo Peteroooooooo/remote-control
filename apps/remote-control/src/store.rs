@@ -279,6 +279,10 @@ pub struct Settings {
     pub fleet_mode: bool,
     /// Allow remote AI / CLI `exec --admin` requests to elevate to Administrator in service mode.
     pub ai_admin: bool,
+    /// Mac viewer controlling a PC: ⌘ is sent as Ctrl and ⌃ as the Windows
+    /// key (Mac habits: ⌘C copies). Off: the keys go where they sit, ⌘ is the
+    /// Windows key and ⌃ is Ctrl. A Mac host always gets ⌘ as ⌘.
+    pub cmd_as_ctrl: bool,
 }
 
 impl Default for Settings {
@@ -299,6 +303,7 @@ impl Default for Settings {
             hide_trans_tip: false,
             fleet_mode: false,
             ai_admin: true,
+            cmd_as_ctrl: false,
         }
     }
 }
@@ -337,6 +342,7 @@ impl Settings {
                     Some(("hide_trans_tip", v)) => s.hide_trans_tip = v.trim() == "1",
                     Some(("fleet_mode", v)) => s.fleet_mode = v.trim() == "1",
                     Some(("ai_admin", v)) => s.ai_admin = v.trim() != "0",
+                    Some(("cmd_as_ctrl", v)) => s.cmd_as_ctrl = v.trim() == "1",
                     _ => {}
                 }
             }
@@ -352,7 +358,7 @@ impl Settings {
         }
         text += &format!("relay_primary={}\n", self.primary as u8);
         text += &format!(
-            "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nstay_awake={}\nlanguage={}\ntheme={}\ntheme_axis={}\nhost_only={}\nhide_trans_tip={}\nfleet_mode={}\nai_admin={}\n",
+            "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nstay_awake={}\nlanguage={}\ntheme={}\ntheme_axis={}\nhost_only={}\nhide_trans_tip={}\nfleet_mode={}\nai_admin={}\ncmd_as_ctrl={}\n",
             self.public_relays as u8,
             self.lan_visible as u8,
             self.boot_online as u8,
@@ -365,6 +371,7 @@ impl Settings {
             self.hide_trans_tip as u8,
             self.fleet_mode as u8,
             self.ai_admin as u8,
+            self.cmd_as_ctrl as u8,
         );
         write_atomic(path, text.as_bytes())
     }
@@ -374,6 +381,12 @@ impl Settings {
         if !self.name.is_empty() {
             return self.name.clone();
         }
+        #[cfg(target_os = "macos")]
+        {
+            static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            NAME.get_or_init(crate::macsys::computer_name).clone()
+        }
+        #[cfg(not(target_os = "macos"))]
         std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into())
     }
 }

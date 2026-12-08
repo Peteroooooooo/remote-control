@@ -356,7 +356,8 @@ async fn stream(
         log!("vdisplay: active Windows RDP session detected; skipping auto virtual display creation");
     }
     let last_id = vdisp_hello.last_display_id.as_str();
-    if let Some(target_id) = privacy_target_id {
+    // An empty answer (a Mac): the privacy screen keeps whichever display is looked at.
+    if let Some(target_id) = privacy_target_id.filter(|t| !t.is_empty()) {
         crate::monitors::set_wanted_id(&sh.monitors, Some(target_id), false);
     } else if !last_id.is_empty()
         && initial_mons.iter().any(|m| m.id == last_id || m.name == last_id)
@@ -1172,8 +1173,10 @@ async fn control_loop(
                     let res = tokio::task::spawn_blocking(move || p.enable(&cid, &pname)).await;
                     match res {
                         Ok(Ok(target_id)) => {
-                            sh.target_window.store(0, Ordering::Release);
-                            crate::monitors::set_wanted_id(&sh.monitors, Some(target_id), true);
+                            if !target_id.is_empty() {
+                                sh.target_window.store(0, Ordering::Release);
+                                crate::monitors::set_wanted_id(&sh.monitors, Some(target_id), true);
+                            }
                             let _ = wtx.send(Msg::PrivacyScreenState { on: true, error: String::new(), allowed: allow_privacy });
                             tokio::time::sleep(Duration::from_millis(150)).await;
                             let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));

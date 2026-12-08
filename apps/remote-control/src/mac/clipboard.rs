@@ -248,13 +248,18 @@ impl Clipboard {
         let thread = std::thread::Builder::new().name("clipboard".into()).spawn(move || {
             let pb = NSPasteboard::generalPasteboard();
             let mut seen = pb.changeCount();
-            // What we wrote ourselves: not a local copy to send back.
-            let mut written: Option<u64> = None;
+            // What both sides have now (sent or written): not sent again when
+            // the pasteboard says so once more (our own write, or a clipboard
+            // sharer such as a VM's or another remote tool putting it back).
+            let mut synced: Option<u64> = None;
             loop {
                 match set_rx.recv_timeout(Duration::from_millis(250)) {
                     Ok(Some(c)) => {
                         match write(&pb, &c) {
-                            Ok(()) => written = Some(c.digest()),
+                            Ok(()) => {
+                                synced = Some(c.digest());
+                                log!("clipboard: set {}", c.describe());
+                            }
                             Err(e) => log!("clipboard: {e:#}"),
                         }
                         seen = pb.changeCount();
@@ -266,10 +271,12 @@ impl Clipboard {
                 if now != seen {
                     seen = now;
                     if let Some(c) = read(&pb) {
-                        if written == Some(c.digest()) {
+                        let digest = c.digest();
+                        // Files are listed again on each copy: they may have changed.
+                        if synced == Some(digest) && !matches!(c, Content::Files(_)) {
                             continue;
                         }
-                        written = None;
+                        synced = Some(digest);
                         if changed.send(c).is_err() {
                             return;
                         }

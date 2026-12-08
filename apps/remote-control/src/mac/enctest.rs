@@ -53,7 +53,7 @@ pub fn run(a: EncTestArgs) -> Result<()> {
     println!("{} {w}x{h} at {} fps", enc.name, a.fps);
     let mut cap = if a.live {
         let d = crate::macsys::active_displays().first().copied().ok_or_else(|| anyhow::anyhow!("no display"))?;
-        Some(crate::macsck::Capture::start(crate::macsck::Target::Display(d), crate::macsck::Config { width: w, height: h, fps: a.fps })?)
+        Some(crate::macsck::Capture::start(crate::macsck::Target::Display(d), crate::macsck::Config { width: w, height: h, fps: a.fps, bgra: false })?)
     } else {
         None
     };

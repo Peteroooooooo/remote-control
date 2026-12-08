@@ -478,6 +478,21 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
 struct Quirks {
     /// The HEVC encoder failed: H.264 for the rest of the session.
     no_hevc: bool,
+    /// HEVC 4:4:4 failed or came out 4:2:0: not offered again this session.
+    no_444: bool,
+}
+
+/// This Mac's encoder makes HEVC 4:4:4 (Apple silicon does, in hardware).
+fn can_encode_444() -> bool {
+    static CAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CAN.get_or_init(|| {
+        let opts = EncOptions { codec: Codec::Hevc, yuv444: true, ..Default::default() };
+        let r = Encoder::new(640, 360, 30, 2_000_000, opts);
+        if let Err(e) = &r {
+            log!("no HEVC 4:4:4 here: {e:#}");
+        }
+        r.is_ok()
+    })
 }
 
 enum Next {
@@ -536,7 +551,16 @@ fn run_once(
     Ok(())
 }
 
-fn new_encoder(w: u32, h: u32, fps: u32, cfg: &PipeConfig, quirks: &mut Quirks, bitrate: u32) -> Result<Encoder> {
+fn new_encoder(w: u32, h: u32, fps: u32, cfg: &PipeConfig, quirks: &mut Quirks, bitrate: u32, yuv444: bool) -> Result<Encoder> {
+    if yuv444 && cfg.hevc && !quirks.no_hevc && !quirks.no_444 {
+        match Encoder::new(w, h, fps, bitrate, EncOptions { codec: Codec::Hevc, yuv444: true, ..cfg.enc }) {
+            Ok(e) => return Ok(e),
+            Err(e) => {
+                log!("{e:#}; using 4:2:0");
+                quirks.no_444 = true;
+            }
+        }
+    }
     if cfg.hevc && !quirks.no_hevc {
         match Encoder::new(w, h, fps, bitrate, EncOptions { codec: Codec::Hevc, ..cfg.enc }) {
             Ok(e) => return Ok(e),
@@ -577,8 +601,11 @@ fn stream(
     let ((w, h), fps) = auto.pick(quality, full, full_fps);
     tx.configure(fps, max_bps as f64);
     let start_bps = (tx.bitrate() as u32).clamp(1_000_000, max_bps);
-    let mut enc = new_encoder(w, h, fps, &cfg, quirks, start_bps)?;
-    let want = Config { width: w, height: h, fps };
+    let can444 = cfg.viewer444 && cfg.hevc && !quirks.no_hevc && !quirks.no_444 && can_encode_444();
+    let mut enc = new_encoder(w, h, fps, &cfg, quirks, start_bps, can444 && quality.yuv444)?;
+    let can444 = can444 && !quirks.no_444;
+    let want = Config { width: w, height: h, fps, bgra: enc.yuv444 };
+    let mut checked_444 = !enc.yuv444;
     let setup_t0 = Instant::now();
     match cap_slot {
         Some(c) => c.reconfigure(want)?,
@@ -601,7 +628,7 @@ fn stream(
         width: w as u16,
         height: h as u16,
         encoder: enc.name.clone(),
-        streaming: Streaming { fps: fps.min(255) as u8, max_kbps: max_bps / 1000, can444: false, yuv444: false },
+        streaming: Streaming { fps: fps.min(255) as u8, max_kbps: max_bps / 1000, can444, yuv444: enc.yuv444, host_mac: true },
     };
     let _ = info.send(info_msg(&enc));
     sh.want_key.store(true, Ordering::Relaxed);
@@ -622,6 +649,7 @@ fn stream(
     let stream_start = Instant::now();
     let mut woke = false;
     let mut checked = Instant::now();
+    let cover_gen = crate::privacy::cover_gen();
     while !sh.stop.load(Ordering::Relaxed) {
         if crate::monitors::switch_pending(&sh.monitors) {
             return Ok(Next::Capture);
@@ -650,6 +678,10 @@ fn stream(
         if checked.elapsed() >= Duration::from_millis(200) {
             checked = Instant::now();
             if crate::monitors::should_reopen(&sh.monitors) {
+                return Ok(Next::Capture);
+            }
+            if crate::privacy::cover_gen() != cover_gen {
+                log!("privacy screen cover changed: capturing again without it");
                 return Ok(Next::Capture);
             }
             if let Target::Window(id) = target {
@@ -766,7 +798,11 @@ fn stream(
             Err(err) if enc.format == Codec::Hevc => {
                 log!("HEVC encoder failed ({err:#}); using H.264 from now on");
                 quirks.no_hevc = true;
-                enc = new_encoder(w, h, fps, &cfg, quirks, enc.bitrate)?;
+                if enc.yuv444 {
+                    // The capture hands over BGRA: start the picture again in 4:2:0.
+                    return Ok(Next::Picture);
+                }
+                enc = new_encoder(w, h, fps, &cfg, quirks, enc.bitrate, false)?;
                 let _ = info.send(info_msg(&enc));
                 pending = Some(shown_at);
                 continue;
@@ -794,7 +830,19 @@ fn stream(
             tiny_run = 0;
         }
         let hevc = enc.format == Codec::Hevc;
-        let hdr = FrameHeader { key: e.key, hevc, yuv444: false, width: w as u16, height: h as u16, host_us };
+        if !checked_444 && e.key {
+            // The encoder says 4:4:4 whatever it makes: look at what it made.
+            checked_444 = true;
+            match crate::encode::hevc_chroma_format(&e.data) {
+                Some(3) => log!("HEVC 4:4:4 confirmed in the stream"),
+                other => {
+                    log!("asked for HEVC 4:4:4, got chroma format {other:?}: 4:2:0 from now on");
+                    quirks.no_444 = true;
+                    return Ok(Next::Picture);
+                }
+            }
+        }
+        let hdr = FrameHeader { key: e.key, hevc, yuv444: enc.yuv444, width: w as u16, height: h as u16, host_us };
         let f = tx.submit(hdr, &e.data, normal, budget, host_us, encode_us);
         if crate::trace::on() {
             crate::trace::mark(f, "update", Some(shown_at as i64));
