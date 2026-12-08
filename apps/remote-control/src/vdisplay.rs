@@ -33,19 +33,19 @@ use windows::{
             DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO,
             DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TOPOLOGY_CLONE,
             DISPLAYCONFIG_TOPOLOGY_ID, DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo,
-            GetDisplayConfigBufferSizes, QDC_DATABASE_CURRENT, QDC_ONLY_ACTIVE_PATHS,
+            GetDisplayConfigBufferSizes, QDC_ALL_PATHS, QDC_DATABASE_CURRENT, QDC_ONLY_ACTIVE_PATHS,
             QDC_VIRTUAL_MODE_AWARE, QueryDisplayConfig, SDC_ALLOW_CHANGES, SDC_APPLY,
             SDC_SAVE_TO_DATABASE, SDC_TOPOLOGY_EXTEND, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
             SetDisplayConfig,
         },
-        Foundation::{ERROR_SUCCESS, LUID, POINTL, RECT},
+        Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LUID, POINTL, RECT},
         Graphics::Gdi::{
             CDS_NORESET, CDS_SET_PRIMARY, CDS_TYPE, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW,
             DEVMODEW, DISP_CHANGE_SUCCESSFUL, DISPLAYCONFIG_PATH_ACTIVE,
             DISPLAYCONFIG_PATH_MODE_IDX_INVALID, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT,
             DM_PELSWIDTH, DM_POSITION, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW,
         },
-        System::IO::DeviceIoControl,
+        System::{IO::DeviceIoControl, SystemInformation::GetTickCount64},
     },
     core::{GUID, HSTRING, PCWSTR},
 };
@@ -408,10 +408,31 @@ struct ManagerInner {
     op_lock: Mutex<()>,
     state: Mutex<State>,
     on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Optional gate returning `false` while background display reconciliation
+    /// must not run (e.g. while privacy screen is active with physical monitors off).
+    reconcile_guard: Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
     stop: AtomicBool,
     /// Wakes the watchdog when a display is added or on shutdown.
     wake: std::sync::Condvar,
     watchdog: Mutex<Option<JoinHandle<()>>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReconcileReport {
+    pub pruned_ephemeral: usize,
+    pub restored_persistent: usize,
+    pub failed_persistent: usize,
+    pub refreshed_names: usize,
+    pub skipped: bool,
+}
+
+impl ReconcileReport {
+    pub fn changed(self) -> bool {
+        self.pruned_ephemeral > 0
+            || self.restored_persistent > 0
+            || self.failed_persistent > 0
+            || self.refreshed_names > 0
+    }
 }
 
 #[derive(Clone)]
@@ -437,6 +458,7 @@ impl VirtualDisplayManager {
                 driver_probe_cache: None,
             }),
             on_change: Mutex::new(on_change),
+            reconcile_guard: Mutex::new(None),
             stop: AtomicBool::new(false),
             wake: std::sync::Condvar::new(),
             watchdog: Mutex::new(None),
@@ -448,6 +470,21 @@ impl VirtualDisplayManager {
 
     pub fn set_on_change(&self, cb: Arc<dyn Fn() + Send + Sync>) {
         *self.inner.on_change.lock().unwrap() = Some(cb);
+    }
+
+    /// Installs a predicate that must return `true` before background
+    /// reconciliation may mutate Windows display topology.
+    pub fn set_reconcile_guard(&self, guard: Arc<dyn Fn() -> bool + Send + Sync>) {
+        *self.inner.reconcile_guard.lock().unwrap() = Some(guard);
+    }
+
+    fn can_reconcile(&self) -> bool {
+        self.inner
+            .reconcile_guard
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_none_or(|g| g())
     }
 
     fn notify(&self) {
@@ -464,9 +501,13 @@ impl VirtualDisplayManager {
             .spawn(move || {
                 let inner = &mgr.inner;
                 let mut st = inner.state.lock().unwrap();
+                let mut last_ping_failed = false;
+                let mut last_tick_ms: Option<u64> = None;
                 while !inner.stop.load(Ordering::Relaxed) {
                     // No display to keep alive: sleep until one is added.
                     if st.displays.is_empty() {
+                        last_ping_failed = false;
+                        last_tick_ms = None;
                         st = inner.wake.wait(st).unwrap();
                         continue;
                     }
@@ -479,8 +520,36 @@ impl VirtualDisplayManager {
                         .collect();
                     drop(st);
 
-                    if let Err(e) = sudo_ping() {
-                        log!("vdisplay: watchdog ping failed: {e:#}");
+                    // `GetTickCount64` is monotonic and advances across S3/S4/Modern Standby
+                    // without jumping on NTP or wall-clock changes.
+                    let tick_ms = unsafe { GetTickCount64() };
+                    let gap_ms = last_tick_ms.map_or(0, |prev| tick_ms.saturating_sub(prev));
+                    last_tick_ms = Some(tick_ms);
+                    let mut need_reconcile = gap_ms >= 2500;
+
+                    match sudo_ping() {
+                        Ok(()) => {
+                            if last_ping_failed {
+                                last_ping_failed = false;
+                                need_reconcile = true;
+                            }
+                        }
+                        Err(e) => {
+                            last_ping_failed = true;
+                            log!("vdisplay: watchdog ping failed: {e:#}");
+                        }
+                    }
+
+                    if need_reconcile && !last_ping_failed && !inner.stop.load(Ordering::Relaxed) {
+                        log!("vdisplay: watchdog detected ping recovery or {gap_ms} ms stall; reconciling displays");
+                        match mgr.reconcile_displays() {
+                            Ok(rep) if rep.changed() => {
+                                log!("vdisplay: watchdog reconcile finished: {rep:?}");
+                            }
+                            Ok(_) => {}
+                            Err(e) => log!("vdisplay: watchdog reconcile failed: {e:#}"),
+                        }
+                        last_tick_ms = Some(unsafe { GetTickCount64() });
                     }
 
                     for id in expired_ids {
@@ -488,6 +557,8 @@ impl VirtualDisplayManager {
                         if let Err(e) = mgr.close_by_id(&id) {
                             log!("vdisplay: failed to remove expired display {id}: {e:#}");
                         }
+                        let _ = sudo_ping();
+                        last_tick_ms = Some(unsafe { GetTickCount64() });
                     }
 
                     st = inner.state.lock().unwrap();
@@ -555,6 +626,198 @@ impl VirtualDisplayManager {
         list
     }
 
+    /// Returns currently active virtual displays with live GDI device names
+    /// resolved via CCD `(adapter_luid, target_id)`. Inactive/ghost entries are
+    /// omitted so recycled `\\.\DISPLAYx` names can never mislabel physical monitors.
+    /// Falls back to `list()` if the CCD query fails transiently.
+    pub fn list_live(&self) -> Vec<VirtualDisplayInfo> {
+        let Ok(active_paths) = list_active_paths_result() else {
+            return self.list();
+        };
+        let mut st = self.inner.state.lock().unwrap();
+        let mut live = Vec::with_capacity(st.displays.len());
+        for d in &mut st.displays {
+            if let Some(p) = active_paths
+                .iter()
+                .find(|p| same_luid(p.adapter_luid, d.adapter_luid) && p.target_id == d.target_id)
+            {
+                if !d.device_name.eq_ignore_ascii_case(&p.device_name) {
+                    log!(
+                        "vdisplay: slot {} ({}) GDI name changed {} -> {}",
+                        d.slot,
+                        d.id,
+                        d.device_name,
+                        p.device_name
+                    );
+                    d.device_name = p.device_name.clone();
+                }
+                live.push(d.clone());
+            }
+        }
+        live.sort_by_key(|d| d.slot);
+        live
+    }
+
+    /// Number of tracked virtual displays currently active in Windows CCD.
+    /// Falls back to the in-memory count if the CCD query fails transiently.
+    pub fn active_display_count(&self) -> usize {
+        self.list_live().len()
+    }
+
+    /// Reconciles tracked displays and saved persistent entries against Windows CCD's
+    /// live active paths:
+    /// - Refreshes GDI `device_name` for still-active displays whose `\\.\DISPLAYx` changed.
+    /// - Prunes dead `Temporary` / `Auto` ghost entries (with best-effort driver removal).
+    /// - Re-attaches missing or CCD-inactive `Persistent` displays from `vdisplays.txt`
+    ///   without discarding their saved config if a transient attach attempt fails.
+    ///
+    /// Skipped immediately when `reconcile_guard` returns `false` (e.g. while privacy
+    /// screen is active or transitioning) so background recovery can never wake physical
+    /// displays or overwrite Windows' persistent CCD database with a physical-off topology.
+    pub fn reconcile_displays(&self) -> Result<ReconcileReport> {
+        self.reconcile_displays_inner(false)
+    }
+
+    /// Reconciles displays on behalf of `PrivacyController::enable` (which already holds
+    /// its own transition lock before disabling physical displays, so it bypasses the
+    /// background privacy guard while still serializing on `self.inner.op_lock`).
+    pub(crate) fn reconcile_displays_now(&self) -> Result<ReconcileReport> {
+        self.reconcile_displays_inner(true)
+    }
+
+    fn reconcile_displays_inner(&self, bypass_guard: bool) -> Result<ReconcileReport> {
+        let _op = self.inner.op_lock.lock().unwrap();
+        if !bypass_guard && !self.can_reconcile() {
+            return Ok(ReconcileReport { skipped: true, ..Default::default() });
+        }
+        if !vdisplay_driver::driver_installed() {
+            return Ok(ReconcileReport::default());
+        }
+        let _ = crate::desktop::follow();
+        let active_paths = list_active_paths_result()?;
+
+        let plan = {
+            let st = self.inner.state.lock().unwrap();
+            plan_reconcile(&st.displays, &st.config.displays, &active_paths)
+        };
+        if plan.is_empty() {
+            return Ok(ReconcileReport::default());
+        }
+
+        let mut report = ReconcileReport::default();
+        let mut ephemeral_to_remove: Vec<VirtualDisplayInfo> = Vec::new();
+        {
+            let mut st = self.inner.state.lock().unwrap();
+            for (id, new_name) in &plan.name_updates {
+                if let Some(d) = st.displays.iter_mut().find(|d| d.id == *id)
+                    && !d.device_name.eq_ignore_ascii_case(new_name)
+                {
+                    log!(
+                        "vdisplay: reconcile updated slot {} ({}) device name {} -> {}",
+                        d.slot,
+                        d.id,
+                        d.device_name,
+                        new_name
+                    );
+                    d.device_name = new_name.clone();
+                    report.refreshed_names += 1;
+                }
+            }
+            if !plan.prune_ephemeral_ids.is_empty() {
+                let mut remaining = Vec::with_capacity(st.displays.len());
+                for d in std::mem::take(&mut st.displays) {
+                    if plan.prune_ephemeral_ids.iter().any(|id| id == &d.id) {
+                        ephemeral_to_remove.push(d);
+                    } else {
+                        remaining.push(d);
+                    }
+                }
+                st.displays = remaining;
+            }
+        }
+
+        for ghost in ephemeral_to_remove {
+            log!(
+                "vdisplay: reconcile pruned inactive {:?} slot {} ({}) {}",
+                ghost.kind,
+                ghost.slot,
+                ghost.id,
+                ghost.device_name
+            );
+            let _ = sudo_remove_display(ghost.guid);
+            report.pruned_ephemeral += 1;
+        }
+
+        for saved in plan.restore_persistent {
+            if !bypass_guard && !self.can_reconcile() {
+                report.skipped = true;
+                break;
+            }
+            let guid = derive_persistent_guid(&self.inner.host_id, saved.slot);
+            log!(
+                "vdisplay: reconcile restoring persistent slot {} ({}x{}@{}Hz)",
+                saved.slot,
+                saved.width,
+                saved.height,
+                saved.hz
+            );
+            match attach_sudo_display(saved.width, saved.height, saved.hz, saved.dpi_percent, guid) {
+                Ok(hw) => {
+                    let info = VirtualDisplayInfo {
+                        slot: saved.slot,
+                        id: guid_to_string(&guid),
+                        guid,
+                        device_name: hw.device_name,
+                        adapter_luid: hw.adapter_luid,
+                        target_id: hw.target_id,
+                        width: hw.width,
+                        height: hw.height,
+                        hz: hw.hz,
+                        dpi_percent: hw.dpi_percent,
+                        kind: DisplayKind::Persistent,
+                        source: DisplaySource::Local,
+                        peer_slot: 0,
+                        expires_at: None,
+                    };
+                    let mut st = self.inner.state.lock().unwrap();
+                    st.displays.retain(|d| d.slot != saved.slot);
+                    st.displays.push(info.clone());
+                    st.displays.sort_by_key(|d| d.slot);
+                    log!(
+                        "vdisplay: reconcile restored persistent slot {} ({}) on {} {}x{}@{}Hz",
+                        info.slot,
+                        info.id,
+                        info.device_name,
+                        info.width,
+                        info.height,
+                        info.hz
+                    );
+                    report.restored_persistent += 1;
+                }
+                Err(e) => {
+                    log!(
+                        "vdisplay: reconcile failed to restore persistent slot {}: {e:#} (keeping saved config for retry)",
+                        saved.slot
+                    );
+                    // Remove any dead ghost entry from live state without touching `st.config.displays`
+                    // so callers do not reuse a stale record and future reconciles will retry.
+                    let mut st = self.inner.state.lock().unwrap();
+                    let before = st.displays.len();
+                    st.displays.retain(|d| !(d.slot == saved.slot && d.kind == DisplayKind::Persistent));
+                    if st.displays.len() != before {
+                        report.failed_persistent += 1;
+                    }
+                }
+            }
+        }
+
+        if report.changed() {
+            self.inner.wake.notify_all();
+            self.notify();
+        }
+        Ok(report)
+    }
+
     pub fn last_local_spec(&self) -> (u16, u16, u16) {
         let st = self.inner.state.lock().unwrap();
         (st.config.last_width, st.config.last_height, st.config.last_hz)
@@ -580,7 +843,7 @@ impl VirtualDisplayManager {
         }
         let slot = {
             let st = self.inner.state.lock().unwrap();
-            match persistent_slot(&st.displays, restore_slot)? {
+            match persistent_slot(&st.displays, &st.config.displays, restore_slot)? {
                 PersistentSlot::Free(slot) => slot,
                 PersistentSlot::Restored(existing) => return Ok(existing.clone()),
             }
@@ -613,7 +876,7 @@ impl VirtualDisplayManager {
                 st.config.last_width = w;
                 st.config.last_height = h;
                 st.config.last_hz = hz;
-                sync_persistent_config(&mut st, &self.inner.config_path);
+                upsert_persistent_config(&mut st, &info, &self.inner.config_path);
             }
         }
         log!(
@@ -651,7 +914,7 @@ impl VirtualDisplayManager {
             if st.displays.len() >= MAX_VIRTUAL_DISPLAYS {
                 bail!("最多 {} 块虚拟屏", MAX_VIRTUAL_DISPLAYS);
             }
-            let slot = next_free_slot(&st.displays)
+            let slot = next_free_remote_slot(&st.displays, &st.config.displays)
                 .ok_or_else(|| anyhow!("最多 {} 块虚拟屏", MAX_VIRTUAL_DISPLAYS))?;
             let peer_slot = next_free_peer_slot(&st.displays, peer_id);
             (slot, peer_slot)
@@ -702,15 +965,49 @@ impl VirtualDisplayManager {
     }
 
     pub fn close_by_slot(&self, slot: u8) -> Result<VirtualDisplayInfo> {
-        let id = {
+        let live_id = {
             let st = self.inner.state.lock().unwrap();
             st.displays
                 .iter()
                 .find(|d| d.slot == slot)
                 .map(|d| d.id.clone())
-                .ok_or_else(|| anyhow!("没有序号为 {slot} 的虚拟屏"))?
         };
-        self.close_by_id(&id)
+        if let Some(id) = live_id {
+            return self.close_by_id(&id);
+        }
+        // If a saved persistent slot failed to attach and is not currently in `st.displays`,
+        // still allow removing it cleanly from `vdisplays.txt` and best-effort from the driver.
+        let _op = self.inner.op_lock.lock().unwrap();
+        let saved = {
+            let mut st = self.inner.state.lock().unwrap();
+            let Some(pos) = st.config.displays.iter().position(|d| d.slot == slot) else {
+                bail!("没有序号为 {slot} 的虚拟屏");
+            };
+            let item = st.config.displays.remove(pos);
+            if let Err(e) = st.config.save(&self.inner.config_path) {
+                log!("vdisplay: failed to save {}: {e:#}", self.inner.config_path.display());
+            }
+            item
+        };
+        let guid = derive_persistent_guid(&self.inner.host_id, saved.slot);
+        let _ = sudo_remove_display(guid);
+        self.notify();
+        Ok(VirtualDisplayInfo {
+            slot: saved.slot,
+            id: guid_to_string(&guid),
+            guid,
+            device_name: String::new(),
+            adapter_luid: LUID::default(),
+            target_id: 0,
+            width: saved.width,
+            height: saved.height,
+            hz: saved.hz,
+            dpi_percent: saved.dpi_percent,
+            kind: DisplayKind::Persistent,
+            source: DisplaySource::Local,
+            peer_slot: 0,
+            expires_at: None,
+        })
     }
 
     pub fn close_by_id(&self, id: &str) -> Result<VirtualDisplayInfo> {
@@ -726,7 +1023,7 @@ impl VirtualDisplayManager {
             };
             let item = st.displays.remove(pos);
             if item.kind == DisplayKind::Persistent {
-                sync_persistent_config(&mut st, &self.inner.config_path);
+                remove_persistent_config(&mut st, item.slot, &self.inner.config_path);
             }
             item
         };
@@ -917,7 +1214,11 @@ enum PersistentSlot<'a> {
 }
 
 // Caller holds op_lock until the selected slot has been attached and recorded.
-fn persistent_slot(displays: &[VirtualDisplayInfo], restore: Option<u8>) -> Result<PersistentSlot<'_>> {
+fn persistent_slot<'a>(
+    displays: &'a [VirtualDisplayInfo],
+    saved: &[SavedPersistentDisplay],
+    restore: Option<u8>,
+) -> Result<PersistentSlot<'a>> {
     if let Some(slot) = restore
         && let Some(existing) = displays.iter().find(|d| d.slot == slot)
     {
@@ -927,15 +1228,97 @@ fn persistent_slot(displays: &[VirtualDisplayInfo], restore: Option<u8>) -> Resu
         bail!("虚拟屏槽位 {} 已被占用", slot);
     }
     if displays.len() < MAX_VIRTUAL_DISPLAYS
-        && let Some(slot) = restore.or_else(|| next_free_slot(displays))
+        && let Some(slot) = restore.or_else(|| next_free_persistent_slot(displays, saved))
     {
         return Ok(PersistentSlot::Free(slot));
     }
     bail!("最多 {} 块虚拟屏", MAX_VIRTUAL_DISPLAYS)
 }
 
-fn next_free_slot(displays: &[VirtualDisplayInfo]) -> Option<u8> {
-    (1..=MAX_VIRTUAL_DISPLAYS as u8).find(|s| !displays.iter().any(|d| d.slot == *s))
+fn next_free_persistent_slot(
+    displays: &[VirtualDisplayInfo],
+    saved: &[SavedPersistentDisplay],
+) -> Option<u8> {
+    (1..=MAX_VIRTUAL_DISPLAYS as u8).find(|s| {
+        !displays.iter().any(|d| d.slot == *s) && !saved.iter().any(|d| d.slot == *s)
+    })
+}
+
+fn next_free_remote_slot(
+    displays: &[VirtualDisplayInfo],
+    saved: &[SavedPersistentDisplay],
+) -> Option<u8> {
+    next_free_persistent_slot(displays, saved)
+        .or_else(|| (1..=MAX_VIRTUAL_DISPLAYS as u8).find(|s| !displays.iter().any(|d| d.slot == *s)))
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ReconcilePlan {
+    name_updates: Vec<(String, String)>,
+    prune_ephemeral_ids: Vec<String>,
+    restore_persistent: Vec<SavedPersistentDisplay>,
+}
+
+impl ReconcilePlan {
+    fn is_empty(&self) -> bool {
+        self.name_updates.is_empty()
+            && self.prune_ephemeral_ids.is_empty()
+            && self.restore_persistent.is_empty()
+    }
+}
+
+fn plan_reconcile(
+    displays: &[VirtualDisplayInfo],
+    saved: &[SavedPersistentDisplay],
+    active_paths: &[ActivePath],
+) -> ReconcilePlan {
+    let mut plan = ReconcilePlan::default();
+    let mut live_slots: Vec<u8> = Vec::new();
+    let mut live_persistent_slots: Vec<u8> = Vec::new();
+
+    for d in displays {
+        if let Some(p) = active_paths
+            .iter()
+            .find(|p| same_luid(p.adapter_luid, d.adapter_luid) && p.target_id == d.target_id)
+        {
+            live_slots.push(d.slot);
+            if d.kind == DisplayKind::Persistent {
+                live_persistent_slots.push(d.slot);
+            }
+            if !d.device_name.eq_ignore_ascii_case(&p.device_name) {
+                plan.name_updates.push((d.id.clone(), p.device_name.clone()));
+            }
+        } else if d.kind == DisplayKind::Persistent {
+            if !saved.iter().any(|s| s.slot == d.slot) {
+                plan.restore_persistent.push(SavedPersistentDisplay {
+                    slot: d.slot,
+                    width: d.width,
+                    height: d.height,
+                    hz: d.hz,
+                    dpi_percent: d.dpi_percent,
+                });
+            }
+        } else {
+            plan.prune_ephemeral_ids.push(d.id.clone());
+        }
+    }
+
+    let mut live_count = live_slots.len();
+    for s in saved {
+        if live_persistent_slots.contains(&s.slot)
+            || live_slots.contains(&s.slot)
+            || plan.restore_persistent.iter().any(|p| p.slot == s.slot)
+        {
+            continue;
+        }
+        if live_count >= MAX_VIRTUAL_DISPLAYS {
+            break;
+        }
+        plan.restore_persistent.push(s.clone());
+        live_count += 1;
+    }
+    plan.restore_persistent.sort_by_key(|d| d.slot);
+    plan
 }
 
 fn next_free_peer_slot(displays: &[VirtualDisplayInfo], peer_id: &str) -> u8 {
@@ -951,20 +1334,31 @@ fn next_free_peer_slot(displays: &[VirtualDisplayInfo], peer_id: &str) -> u8 {
     0
 }
 
-fn sync_persistent_config(st: &mut State, path: &Path) {
-    st.config.displays = st
-        .displays
-        .iter()
-        .filter(|d| d.kind == DisplayKind::Persistent)
-        .map(|d| SavedPersistentDisplay {
-            slot: d.slot,
-            width: d.width,
-            height: d.height,
-            hz: d.hz,
-            dpi_percent: d.dpi_percent,
-        })
-        .collect();
+fn upsert_persistent_config(st: &mut State, info: &VirtualDisplayInfo, path: &Path) {
+    let entry = SavedPersistentDisplay {
+        slot: info.slot,
+        width: info.width,
+        height: info.height,
+        hz: info.hz,
+        dpi_percent: info.dpi_percent,
+    };
+    if let Some(existing) = st.config.displays.iter_mut().find(|d| d.slot == info.slot) {
+        *existing = entry;
+    } else {
+        st.config.displays.push(entry);
+    }
+    st.config.displays.sort_by_key(|d| d.slot);
     if let Err(e) = st.config.save(path) {
+        log!("vdisplay: failed to save {}: {e:#}", path.display());
+    }
+}
+
+fn remove_persistent_config(st: &mut State, slot: u8, path: &Path) {
+    let before = st.config.displays.len();
+    st.config.displays.retain(|d| d.slot != slot);
+    if st.config.displays.len() != before
+        && let Err(e) = st.config.save(path)
+    {
         log!("vdisplay: failed to save {}: {e:#}", path.display());
     }
 }
@@ -986,6 +1380,10 @@ fn attach_sudo_display(
     dpi_percent: u16,
     guid: GUID,
 ) -> Result<AttachedDisplay> {
+    // In service mode (SYSTEM), attach this thread to the active input desktop
+    // (Default or Winlogon) so SetDisplayConfig / ChangeDisplaySettingsExW succeed
+    // even on the login or lock screen.
+    let _ = crate::desktop::follow();
     let before = snapshot_active_displays();
     let icon_snap = (!before.is_empty()).then(crate::desktop_icons::capture).flatten();
     let out = sudo_add_display(w as u32, h as u32, hz as u32, guid)?;
@@ -994,25 +1392,40 @@ fn attach_sudo_display(
         Some(p) => p,
         None => {
             // Windows CCD may remember this SudoVDA target as inactive (e.g. after
-            // privacy screen restored physical-only topology or user chose "PC screen only").
+            // privacy screen restored physical-only topology, DP HPD, or user chose
+            // "Disconnect this display"). Prefer explicit target activation via
+            // QDC_ALL_PATHS so we bypass stale Extend database entries and avoid
+            // waking unrelated disabled physical panels.
             let _ = sudo_ping();
-            log!(
-                "vdisplay: target {} did not appear active within 1.2 s; switching to Extend topology",
-                out.target_id
-            );
-            unsafe {
-                let rc = SetDisplayConfig(None, None, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
-                if rc != ERROR_SUCCESS.0 as i32 {
-                    log!("vdisplay: SetDisplayConfig(SDC_TOPOLOGY_EXTEND) returned {rc}");
-                }
-            }
+            let activated = activate_inactive_target(out.adapter_luid, out.target_id);
             let _ = sudo_ping();
-            match wait_for_target_path(out.adapter_luid, out.target_id, Duration::from_secs(3)) {
+            let maybe = if activated {
+                wait_for_target_path(out.adapter_luid, out.target_id, Duration::from_millis(1500))
+            } else {
+                None
+            };
+            match maybe {
                 Some(p) => p,
                 None => {
-                    // Remove it, or the driver keeps an orphan display nobody tracks.
-                    let _ = sudo_remove_display(guid);
-                    bail!("SudoVDA 虚拟屏未在系统显示路径中出现");
+                    log!(
+                        "vdisplay: target {} did not appear active; falling back to Extend topology",
+                        out.target_id
+                    );
+                    unsafe {
+                        let rc = SetDisplayConfig(None, None, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
+                        if rc != ERROR_SUCCESS.0 as i32 {
+                            log!("vdisplay: SetDisplayConfig(SDC_TOPOLOGY_EXTEND) returned {rc}");
+                        }
+                    }
+                    let _ = sudo_ping();
+                    match wait_for_target_path(out.adapter_luid, out.target_id, Duration::from_secs(3)) {
+                        Some(p) => p,
+                        None => {
+                            // Remove it, or the driver keeps an orphan display nobody tracks.
+                            let _ = sudo_remove_display(guid);
+                            bail!("SudoVDA 虚拟屏未在系统显示路径中出现");
+                        }
+                    }
                 }
             }
         }
@@ -1050,7 +1463,9 @@ fn attach_sudo_display(
     }
     if turn_off_woken(&before, out.adapter_luid, out.target_id) {
         let _ = sudo_ping();
-        path = find_target_path(out.adapter_luid, out.target_id).unwrap_or(path);
+        if let Some(p) = find_target_path(out.adapter_luid, out.target_id) {
+            path = p;
+        }
     }
 
     // Reconcile display layout and requested virtual display mode in one atomic
@@ -1096,7 +1511,14 @@ fn attach_sudo_display(
         let _ = sudo_ping();
     }
 
-    let settled = find_target_path(out.adapter_luid, out.target_id).unwrap_or(path);
+    let Some(settled) = find_target_path(out.adapter_luid, out.target_id) else {
+        let _ = sudo_remove_display(guid);
+        bail!("SudoVDA 虚拟屏未保持激活状态");
+    };
+    if is_cloned_path(&settled) || query_display_mode(&settled.device_name).is_none() {
+        let _ = sudo_remove_display(guid);
+        bail!("SudoVDA 虚拟屏未能切换为独立扩展显示");
+    }
     let applied_dpi = if dpi_percent > 0 {
         let snapped = snap_dpi(dpi_percent);
         match apply_monitor_dpi(settled.source_adapter_luid, settled.source_id, snapped) {
@@ -1255,29 +1677,98 @@ fn snapshot_active_displays() -> Vec<BeforeDisplay> {
         .collect()
 }
 
-fn list_active_paths() -> Vec<ActivePath> {
+fn query_display_config_raw(
+    flags: windows::Win32::Devices::Display::QUERY_DISPLAY_CONFIG_FLAGS,
+) -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
     unsafe {
-        let flags = QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE;
-        let mut path_count = 0u32;
-        let mut mode_count = 0u32;
-        if GetDisplayConfigBufferSizes(flags, &mut path_count, &mut mode_count) != ERROR_SUCCESS {
-            return Vec::new();
+        for _ in 0..4 {
+            let mut path_count = 0u32;
+            let mut mode_count = 0u32;
+            let rc = GetDisplayConfigBufferSizes(flags, &mut path_count, &mut mode_count);
+            if rc != ERROR_SUCCESS {
+                bail!("GetDisplayConfigBufferSizes failed: {rc:?}");
+            }
+            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+            let rc = QueryDisplayConfig(
+                flags,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            );
+            if rc == ERROR_SUCCESS {
+                paths.truncate(path_count as usize);
+                modes.truncate(mode_count as usize);
+                return Ok((paths, modes));
+            }
+            if rc != ERROR_INSUFFICIENT_BUFFER {
+                bail!("QueryDisplayConfig failed: {rc:?}");
+            }
         }
-        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
-        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
-        if QueryDisplayConfig(
-            flags,
-            &mut path_count,
-            paths.as_mut_ptr(),
-            &mut mode_count,
-            modes.as_mut_ptr(),
-            None,
-        ) != ERROR_SUCCESS
-        {
-            return Vec::new();
-        }
-        paths.truncate(path_count as usize);
+        bail!("QueryDisplayConfig failed: ERROR_INSUFFICIENT_BUFFER after retries")
+    }
+}
 
+fn activate_inactive_target(adapter_luid: LUID, target_id: u32) -> bool {
+    let Ok((all_paths, modes)) = query_display_config_raw(QDC_ALL_PATHS) else {
+        return false;
+    };
+    let mut active_paths: Vec<DISPLAYCONFIG_PATH_INFO> = all_paths
+        .iter()
+        .copied()
+        .filter(|p| (p.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0)
+        .collect();
+    if active_paths
+        .iter()
+        .any(|p| same_luid(p.targetInfo.adapterId, adapter_luid) && p.targetInfo.id == target_id)
+    {
+        return true;
+    }
+    let candidate = all_paths.iter().copied().find(|p| {
+        (p.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0
+            && p.targetInfo.targetAvailable.as_bool()
+            && same_luid(p.targetInfo.adapterId, adapter_luid)
+            && p.targetInfo.id == target_id
+            && !active_paths.iter().any(|a| {
+                same_luid(a.sourceInfo.adapterId, p.sourceInfo.adapterId)
+                    && a.sourceInfo.id == p.sourceInfo.id
+            })
+    });
+    let Some(mut chosen) = candidate else {
+        return false;
+    };
+    chosen.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+    chosen.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+    chosen.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+    active_paths.push(chosen);
+    let mode_arg = (!modes.is_empty()).then_some(modes.as_slice());
+    let rc = unsafe {
+        SetDisplayConfig(
+            Some(&active_paths),
+            mode_arg,
+            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+        )
+    };
+    if rc == ERROR_SUCCESS.0 as i32 {
+        log!(
+            "vdisplay: explicitly activated inactive CCD target {} on source {}",
+            target_id,
+            chosen.sourceInfo.id
+        );
+        return true;
+    }
+    log!(
+        "vdisplay: explicit CCD activation for target {} returned {rc}",
+        target_id
+    );
+    false
+}
+
+fn list_active_paths_result() -> Result<Vec<ActivePath>> {
+    let (paths, _) = query_display_config_raw(QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE)?;
+    unsafe {
         let mut out = Vec::with_capacity(paths.len());
         for p in &paths {
             let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
@@ -1306,8 +1797,12 @@ fn list_active_paths() -> Vec<ActivePath> {
                 target_id: p.targetInfo.id,
             });
         }
-        out
+        Ok(out)
     }
+}
+
+fn list_active_paths() -> Vec<ActivePath> {
+    list_active_paths_result().unwrap_or_default()
 }
 
 /// Turns off the screens that came on with the new display (`keep_*`) but were
@@ -1499,9 +1994,14 @@ fn wait_for_target_path(
     timeout: Duration,
 ) -> Option<ActivePath> {
     let deadline = Instant::now() + timeout;
+    let mut last_ping = Instant::now();
     while Instant::now() < deadline {
         if let Some(p) = find_target_path(adapter_luid, target_id) {
             return Some(p);
+        }
+        if last_ping.elapsed() >= Duration::from_millis(500) {
+            let _ = sudo_ping();
+            last_ping = Instant::now();
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -1514,12 +2014,17 @@ fn wait_for_extended_path(
     timeout: Duration,
 ) -> Option<ActivePath> {
     let deadline = Instant::now() + timeout;
+    let mut last_ping = Instant::now();
     while Instant::now() < deadline {
         if let Some(p) = find_target_path(adapter_luid, target_id)
             && !is_cloned_path(&p)
             && query_display_mode(&p.device_name).is_some()
         {
             return Some(p);
+        }
+        if last_ping.elapsed() >= Duration::from_millis(500) {
+            let _ = sudo_ping();
+            last_ping = Instant::now();
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -2010,15 +2515,142 @@ mod tests {
         let mut active = vec![make(1, DisplayKind::Temporary, DisplaySource::Remote {
             peer_id: "peer".into(), peer_name: String::new(),
         })];
-        assert!(matches!(persistent_slot(&active, None).unwrap(), PersistentSlot::Free(2)));
-        assert!(persistent_slot(&active, Some(1)).is_err());
-        assert!(matches!(persistent_slot(&active, Some(4)).unwrap(), PersistentSlot::Free(4)));
+        let saved_unrestored = vec![SavedPersistentDisplay {
+            slot: 2, width: 1920, height: 1080, hz: 60, dpi_percent: 100,
+        }];
+        // New persistent and remote slots avoid colliding with an un-restored saved slot 2.
+        assert!(matches!(persistent_slot(&active, &saved_unrestored, None).unwrap(), PersistentSlot::Free(3)));
+        assert_eq!(next_free_remote_slot(&active, &saved_unrestored), Some(3));
+        assert!(matches!(persistent_slot(&active, &[], None).unwrap(), PersistentSlot::Free(2)));
+        assert!(persistent_slot(&active, &[], Some(1)).is_err());
+        assert!(matches!(persistent_slot(&active, &[], Some(4)).unwrap(), PersistentSlot::Free(4)));
         for slot in 2..=MAX_VIRTUAL_DISPLAYS as u8 {
             active.push(make(slot, DisplayKind::Persistent, DisplaySource::Local));
         }
-        assert!(persistent_slot(&active, None).is_err());
-        assert!(matches!(persistent_slot(&active, Some(3)).unwrap(),
+        assert!(persistent_slot(&active, &[], None).is_err());
+        assert!(matches!(persistent_slot(&active, &[], Some(3)).unwrap(),
             PersistentSlot::Restored(existing) if std::ptr::eq(existing, &active[2])));
+    }
+
+    #[test]
+    fn plan_reconcile_prunes_ephemeral_restores_persistent_and_refreshes_names() {
+        let luid = LUID { LowPart: 42, HighPart: 0 };
+        let make_disp = |slot: u8, id: &str, kind, dev: &str, target_id: u32| VirtualDisplayInfo {
+            slot,
+            id: id.into(),
+            guid: GUID::from_u128(slot as u128),
+            device_name: dev.into(),
+            adapter_luid: luid,
+            target_id,
+            width: 1920,
+            height: 1080,
+            hz: 60,
+            dpi_percent: 100,
+            kind,
+            source: if kind == DisplayKind::Persistent {
+                DisplaySource::Local
+            } else {
+                DisplaySource::Remote { peer_id: "p1".into(), peer_name: "peer".into() }
+            },
+            peer_slot: 0,
+            expires_at: None,
+        };
+
+        // Slot 1: persistent ghost (in displays & saved, not active)
+        // Slot 2: persistent missing from displays (e.g. previous restore failed), still in saved
+        // Slot 3: persistent active, but Windows renamed \\.\DISPLAY18 -> \\.\DISPLAY22
+        // Slot 4: temporary ghost (not active) -> must be pruned
+        let displays = vec![
+            make_disp(1, "p1", DisplayKind::Persistent, r"\\.\DISPLAY17", 261),
+            make_disp(3, "p3", DisplayKind::Persistent, r"\\.\DISPLAY18", 263),
+            make_disp(4, "t4", DisplayKind::Temporary, r"\\.\DISPLAY19", 264),
+        ];
+        let saved = vec![
+            SavedPersistentDisplay { slot: 1, width: 1920, height: 1080, hz: 60, dpi_percent: 100 },
+            SavedPersistentDisplay { slot: 2, width: 2560, height: 1440, hz: 120, dpi_percent: 125 },
+            SavedPersistentDisplay { slot: 3, width: 1920, height: 1080, hz: 60, dpi_percent: 100 },
+        ];
+        let active_paths = vec![ActivePath {
+            device_name: r"\\.\DISPLAY22".into(),
+            source_adapter_luid: luid,
+            adapter_luid: luid,
+            source_id: 2,
+            target_id: 263,
+        }];
+
+        let plan = plan_reconcile(&displays, &saved, &active_paths);
+        assert_eq!(plan.name_updates, vec![("p3".into(), r"\\.\DISPLAY22".into())]);
+        assert_eq!(plan.prune_ephemeral_ids, vec!["t4".to_string()]);
+        assert_eq!(
+            plan.restore_persistent,
+            vec![
+                SavedPersistentDisplay { slot: 1, width: 1920, height: 1080, hz: 60, dpi_percent: 100 },
+                SavedPersistentDisplay { slot: 2, width: 2560, height: 1440, hz: 120, dpi_percent: 125 },
+            ]
+        );
+    }
+
+    #[test]
+    fn upsert_and_remove_persistent_config_preserve_unrestored_slots() {
+        let dir = std::env::temp_dir().join(format!("rc-vdisp-upsert-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("vdisplays.txt");
+
+        let mut st = State {
+            displays: Vec::new(),
+            config: PersistentConfig {
+                last_width: 1920,
+                last_height: 1080,
+                last_hz: 60,
+                displays: vec![
+                    SavedPersistentDisplay { slot: 1, width: 1920, height: 1080, hz: 60, dpi_percent: 100 },
+                    SavedPersistentDisplay { slot: 2, width: 2560, height: 1440, hz: 120, dpi_percent: 125 },
+                ],
+            },
+            driver_override: None,
+            driver_probe_cache: None,
+        };
+        let slot3 = VirtualDisplayInfo {
+            slot: 3,
+            id: "p3".into(),
+            guid: GUID::from_u128(3),
+            device_name: r"\\.\DISPLAY20".into(),
+            adapter_luid: LUID::default(),
+            target_id: 3,
+            width: 1920,
+            height: 1080,
+            hz: 60,
+            dpi_percent: 100,
+            kind: DisplayKind::Persistent,
+            source: DisplaySource::Local,
+            peer_slot: 0,
+            expires_at: None,
+        };
+        // Even though slots 1 & 2 are not currently in `st.displays`, adding slot 3
+        // and later removing slot 3 must preserve saved slots 1 & 2 in `vdisplays.txt`.
+        upsert_persistent_config(&mut st, &slot3, &path);
+        assert_eq!(PersistentConfig::load(&path).displays.len(), 3);
+        remove_persistent_config(&mut st, 3, &path);
+        let reloaded = PersistentConfig::load(&path);
+        assert_eq!(reloaded.displays.len(), 2);
+        assert_eq!(reloaded.displays[0].slot, 1);
+        assert_eq!(reloaded.displays[1].slot, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_skips_when_guard_blocks() {
+        let dir = std::env::temp_dir().join(format!("rc-vdisp-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mgr = VirtualDisplayManager::new("host-guard".into(), dir.join("vdisplays.txt"), None);
+        mgr.set_reconcile_guard(Arc::new(|| false));
+        let rep = mgr.reconcile_displays().unwrap();
+        assert!(rep.skipped);
+        assert!(!rep.changed());
+        mgr.shutdown(false);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

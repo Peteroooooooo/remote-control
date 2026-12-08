@@ -146,7 +146,7 @@ fn query_refresh_hz(name: &str) -> u16 {
 /// Displays attached to the desktop: physical displays first (left-to-right),
 /// followed by our managed virtual displays ordered by slot.
 fn enumerate(vdisp: Option<&VirtualDisplayManager>) -> Result<Vec<Found>> {
-    let vlist = vdisp.map(|m| m.list()).unwrap_or_default();
+    let vlist = vdisp.map(|m| m.list_live()).unwrap_or_default();
     let mut found = Vec::new();
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1()?;

@@ -1843,6 +1843,8 @@ impl Node {
                     sh.changed();
                 }
             }));
+            let privacy_guard = sh.privacy.clone();
+            vd.set_reconcile_guard(Arc::new(move || privacy_guard.allows_background_vdisplay_reconcile()));
             let vd_restore = vd.clone();
             let _ = std::thread::Builder::new()
                 .name("vdisplay-restore".into())
@@ -5245,6 +5247,28 @@ async fn resume_loop(sh: Arc<Shared>) {
         sh.fallback_wake.notify_one();
         sh.guests_wake.notify_one();
         sh.changed();
+        if let Some(vd) = sh.vdisplay.clone() {
+            let sh_vd = sh.clone();
+            tokio::spawn(async move {
+                // Give the display driver / CCD a brief window to settle after resume.
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                if sh_vd.is_stopped()
+                    || sh_vd.leaving.load(std::sync::atomic::Ordering::SeqCst)
+                    || sh_vd.privacy.is_active()
+                {
+                    return;
+                }
+                match tokio::task::spawn_blocking(move || vd.reconcile_displays()).await {
+                    Ok(Ok(rep)) if rep.changed() => {
+                        log!("vdisplay: reconciled after resume: {rep:?}");
+                        sh_vd.changed();
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => log!("vdisplay: reconcile after resume failed: {e:#}"),
+                    Err(e) => log!("vdisplay: reconcile after resume task panicked: {e}"),
+                }
+            });
+        }
     }
 }
 
