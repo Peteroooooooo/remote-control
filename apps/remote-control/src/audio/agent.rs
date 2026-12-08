@@ -245,7 +245,12 @@ impl AudioSender {
             self.close_stream();
             let level = self.red_level.load(Ordering::Relaxed);
             let now_ms = self.started_at.elapsed().as_millis() as u64;
-            let max_red = self.conn.max_datagram_size().unwrap_or(MAX_RED_DATAGRAM).min(MAX_RED_DATAGRAM);
+            // Only redundant copies are constrained by the path MTU.
+            let max_red = if level == 0 {
+                MAX_RED_DATAGRAM
+            } else {
+                self.conn.max_datagram_size().unwrap_or(MAX_RED_DATAGRAM).min(MAX_RED_DATAGRAM)
+            };
             let pkt = self.red_enc.encode_with_limit(seq, ch, payload, level, now_ms, max_red);
             let _ = self.conn.send_datagram(Bytes::from(pkt));
         } else if codec == CODEC_PCM24 {

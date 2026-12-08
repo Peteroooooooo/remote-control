@@ -163,7 +163,7 @@ pub struct Quality {
 }
 
 impl Quality {
-    fn write(&self, w: &mut W) {
+    fn write(&self, w: &mut W<'_>) {
         w.u16(self.fit_w)
             .u16(self.fit_h)
             .u16(self.short)
@@ -305,7 +305,7 @@ pub struct VdisplaySpec {
 }
 
 impl VdisplaySpec {
-    fn write(&self, w: &mut W) {
+    fn write(&self, w: &mut W<'_>) {
         w.u16(self.width).u16(self.height).u16(self.hz).u16(self.dpi_percent);
     }
 
@@ -332,7 +332,7 @@ pub struct VdisplayHello {
 }
 
 impl VdisplayHello {
-    fn write(&self, w: &mut W) {
+    fn write(&self, w: &mut W<'_>) {
         self.auto_spec.write(w);
         w.u8(self.auto_mode);
         self.saved_spec.write(w);
@@ -608,9 +608,9 @@ pub struct GamepadState {
     pub ry: i16,
 }
 
-struct W(Vec<u8>);
+struct W<'a>(&'a mut Vec<u8>);
 
-impl W {
+impl W<'_> {
     fn u8(&mut self, v: u8) -> &mut Self {
         self.0.push(v);
         self
@@ -819,7 +819,26 @@ impl Msg {
 
     /// The full framed message, length prefix included.
     pub fn encode(&self) -> Vec<u8> {
-        let mut w = W(vec![0, 0, 0, 0, self.tag()]);
+        let mut frame = Vec::with_capacity(5);
+        self.encode_at_end(&mut frame);
+        frame
+    }
+
+    /// Appends one complete frame, avoiding a temporary Vec for high-rate mouse moves and ticks.
+    pub fn append_encoded(&self, dst: &mut Vec<u8>) {
+        if matches!(self, Msg::MouseMove { .. } | Msg::InputTick { .. }) {
+            // Reserve the whole frame at once, just as extending by the encoded slice did.
+            dst.reserve(9);
+            self.encode_at_end(dst);
+        } else {
+            dst.extend_from_slice(&self.encode());
+        }
+    }
+
+    fn encode_at_end(&self, dst: &mut Vec<u8>) {
+        let start = dst.len();
+        let mut w = W(dst);
+        w.0.extend_from_slice(&[0, 0, 0, 0, self.tag()]);
         match self {
             Msg::Hello { caps, proof, quality, vdisplay } => {
                 w.u8(*caps).long_str(proof);
@@ -1037,9 +1056,8 @@ impl Msg {
                 w.u8(*status).long_str(error);
             }
         }
-        let len = (w.0.len() - 4) as u32;
-        w.0[..4].copy_from_slice(&len.to_be_bytes());
-        w.0
+        let len = (w.0.len() - start - 4) as u32;
+        w.0[start..start + 4].copy_from_slice(&len.to_be_bytes());
     }
 
     /// Parses one message without its length prefix (type byte first).
