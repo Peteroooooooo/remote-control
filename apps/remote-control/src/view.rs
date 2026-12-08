@@ -2492,6 +2492,7 @@ async fn stats_loop(
     };
     let mut probe_done = !probe;
     let mut last_path = String::new();
+    let mut last_reported_direct: Option<SocketAddr> = None;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.tick().await;
     for t in 1u64.. {
@@ -2519,6 +2520,15 @@ async fn stats_loop(
         if path_addr != last_path {
             log!("path now {path_addr} ({path_rtt:.0} ms); open: {}", net::describe_paths(&conn));
             last_path = path_addr;
+        }
+        if let Some(direct) = net::direct_addr(&conn)
+            && last_reported_direct != Some(direct)
+        {
+            last_reported_direct = Some(direct);
+            let peer_id = conn.remote_id();
+            tokio::spawn(async move {
+                let _ = local_node_reply(format!("direct-seen\t{peer_id}\t{direct}")).await;
+            });
         }
         let ms = |us: u32| us as f64 / 1000.0;
         let (host_ms, local_ms) = (percentile(&r.host_ms, 50.0), percentile(&r.local_ms, 50.0));

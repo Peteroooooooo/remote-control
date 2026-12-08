@@ -2178,6 +2178,11 @@ impl Node {
                 let st = self.sh.st.lock().unwrap();
                 fresh_wan_hints(&st, &i).unwrap_or_default().iter().map(ToString::to_string).collect::<Vec<_>>().join(",")
             }),
+            "direct-seen" => match (id(1), f.get(2).and_then(|s| s.parse::<SocketAddr>().ok())) {
+                (Some(i), Some(addr)) => self.direct_seen(i, addr),
+                (None, _) => Err(anyhow!("bad id")),
+                (_, None) => Err(anyhow!("bad addr")),
+            },
             "term-proxy" => self.ensure_term_proxy(),
             "clear-addrs" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.clear_addrs(i)),
             "set" => {
@@ -2850,6 +2855,51 @@ impl Node {
             st.settings.public_relays as u8,
             self.sh.shown_name(&st, &id),
         )
+    }
+
+    /// Records a verified direct address reported by a local `view` session so
+    /// subsequent sessions can dial it immediately without cold relay punching,
+    /// and nudges a relay-stuck lobby connection to probe it as well.
+    fn direct_seen(&self, id: EndpointId, addr: SocketAddr) -> Result<String> {
+        let usable = addr.port() != 0
+            && !addr.ip().is_unspecified()
+            && !addr.ip().is_loopback()
+            && !addr.ip().is_multicast()
+            && match addr.ip() {
+                std::net::IpAddr::V4(v4) => !v4.is_link_local(),
+                std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) != 0xfe80,
+            };
+        if !usable {
+            return Err(anyhow!("unusable direct addr"));
+        }
+        let mut probe_ep = None;
+        {
+            let mut st = self.sh.st.lock().unwrap();
+            let listed = st.store.get(&id).is_some();
+            let known_peer = st.peers.contains_key(&id);
+            if !listed && !known_peer {
+                return Ok(String::new());
+            }
+            if let Some(p) = st.peers.get_mut(&id) {
+                p.reached_at = Some(addr);
+                if let Some(conn) = &p.conn
+                    && conn.close_reason().is_none()
+                    && net::selected_path_kind_rtt(conn).0 == PathKind::Public
+                    && !net::has_direct_path(conn)
+                {
+                    probe_ep = Some(self.sh.ep());
+                }
+            }
+            if let Some(d) = st.store.get_mut(&id)
+                && net::remember_direct_addr(&mut d.addrs, addr)
+            {
+                self.sh.save(&mut st);
+            }
+        }
+        if let Some(ep) = probe_ep {
+            ep.try_direct_addr(id, addr);
+        }
+        Ok(String::new())
     }
 
     fn settings(&self, f: impl FnOnce(&mut Settings)) -> String {
@@ -6169,6 +6219,53 @@ mod handoff_tests {
         let backup = sa("[2400:100::1]:1234");
         assert_eq!(bounded_wan_candidates([next, next, old, next, backup, live, sa("9.9.9.9:90")]),
             [next, old, backup, live]);
+    }
+
+    #[test]
+    fn view_direct_seen_persists_addr_and_feeds_next_dial() {
+        let dir = temp_dir("view_direct_seen");
+        std::fs::write(dir.join("settings.txt"), "public_relays=1\nlan_visible=0\n").unwrap();
+        let mut opts = host::HostArgs::defaults().node_options(false);
+        opts.key = dir.join("device.key");
+        opts.lan = false;
+        opts.manage_vdisplays = false;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let node = rt.block_on(Node::start(opts)).unwrap();
+        let peer = id(81);
+        let unknown = id(82);
+        let wan: SocketAddr = "219.140.109.106:52299".parse().unwrap();
+
+        {
+            let mut st = node.sh.st.lock().unwrap();
+            let d = st.store.add(peer);
+            d.addrs.clear();
+            d.relays = vec![net::public_relays()[0].clone()];
+        }
+
+        // Before direct-seen: dial returns 0 direct addrs.
+        let before = node.request(&format!("dial\t{peer}"));
+        let before_addrs = before.strip_prefix("ok\t").unwrap().split('\t').next().unwrap();
+        assert!(before_addrs.is_empty(), "expected 0 direct addrs before writeback, got {before_addrs}");
+
+        // Unusable addresses are rejected.
+        assert!(node.request(&format!("direct-seen\t{peer}\t127.0.0.1:52299")).starts_with("err\t"));
+        assert!(node.request(&format!("direct-seen\t{peer}\t0.0.0.0:52299")).starts_with("err\t"));
+        assert!(node.request(&format!("direct-seen\t{peer}\t219.140.109.106:0")).starts_with("err\t"));
+        assert!(node.request(&format!("direct-seen\t{peer}\t169.254.1.10:52299")).starts_with("err\t"));
+
+        // Unknown peer is ignored without creating a store entry.
+        assert_eq!(node.request(&format!("direct-seen\t{unknown}\t{wan}")), "ok\t");
+        assert!(node.sh.st.lock().unwrap().store.get(&unknown).is_none());
+
+        // Listed peer: direct-seen persists the verified WAN addr and next dial includes it.
+        assert_eq!(node.request(&format!("direct-seen\t{peer}\t{wan}")), "ok\t");
+        let after = node.request(&format!("dial\t{peer}"));
+        let after_addrs = after.strip_prefix("ok\t").unwrap().split('\t').next().unwrap();
+        assert_eq!(after_addrs, wan.to_string());
+        assert_eq!(node.sh.st.lock().unwrap().store.get(&peer).unwrap().addrs, vec![wan]);
+
+        rt.block_on(node.stop());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
