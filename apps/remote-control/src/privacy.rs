@@ -215,8 +215,8 @@ impl PrivacyController {
                 grace_gen: AtomicU64::new(0),
             }),
         };
-        if !cfg!(test) {
-            ctrl.recover_if_needed();
+        if !cfg!(test) && let Err(e) = ctrl.recover_if_needed() {
+            log!("privacy: retained recovery file: {e:#}");
         }
         ctrl
     }
@@ -238,10 +238,10 @@ impl PrivacyController {
     }
 
     /// Restores physical displays if a previous run exited uncleanly with privacy mode active.
-    pub fn recover_if_needed(&self) {
+    fn recover_if_needed(&self) -> Result<()> {
         let path = &self.inner.recovery_file;
-        if !path.exists() {
-            return;
+        if !path.try_exists()? {
+            return Ok(());
         }
         log!("privacy: found stale recovery file {}; restoring physical displays", path.display());
         let marker = std::fs::read_to_string(path)
@@ -249,24 +249,62 @@ impl PrivacyController {
             .and_then(|s| serde_json::from_str::<RecoveryMarker>(&s).ok());
         let _ = crate::desktop::follow();
         let pause = desktop_icons::pause_auto_guard();
-        let mut recovered_icons = None;
+        let recovered_icons;
         if let Some(m) = marker {
             recovered_icons = m.icon_snap;
-            if m.had_physical {
-                let paths = structs_from_hex::<DISPLAYCONFIG_PATH_INFO>(&m.paths_hex);
-                let modes = structs_from_hex::<DISPLAYCONFIG_MODE_INFO>(&m.modes_hex);
-                restore_display_config(paths.as_deref(), modes.as_deref());
-                thread::sleep(Duration::from_millis(300));
-            }
-            if let (Some(cid), Some(vd)) = (m.created_vdisp_id, &self.inner.vdisplay) {
-                let _ = vd.close_by_id(&cid);
-            }
+            let paths = structs_from_hex::<DISPLAYCONFIG_PATH_INFO>(&m.paths_hex);
+            let modes = structs_from_hex::<DISPLAYCONFIG_MODE_INFO>(&m.modes_hex);
+            self.restore_after_privacy(m.had_physical, paths.as_deref().unwrap_or_default(),
+                modes.as_deref().unwrap_or_default(), m.created_vdisp_id.as_deref())?;
         } else {
+            // Still attempt visibility recovery, but don't erase the unreadable original.
             restore_display_config(None, None);
+            bail!("隐私屏恢复记录无法读取 / Could not read the saved display layout");
         }
         drop(pause);
-        let _ = std::fs::remove_file(path);
+        self.clear_recovery_file();
         desktop_icons::schedule_restore_when_unlocked(recovered_icons, true);
+        Ok(())
+    }
+
+    fn clear_recovery_file(&self) {
+        if let Err(e) = std::fs::remove_file(&self.inner.recovery_file)
+            && e.kind() != std::io::ErrorKind::NotFound {
+            log!("privacy: layout restored, but recovery-file cleanup failed: {e}");
+        }
+    }
+
+    fn restore_after_privacy(&self, had_physical: bool, paths: &[DISPLAYCONFIG_PATH_INFO],
+        modes: &[DISPLAYCONFIG_MODE_INFO], temporary: Option<&str>) -> Result<()> {
+        if had_physical {
+            // Light the physical desktop before unplugging the temporary monitor.
+            restore_display_config(Some(paths), Some(modes));
+        }
+        if let (Some(id), Some(vd)) = (temporary, &self.inner.vdisplay) {
+            let managed = vd.list();
+            if had_physical && managed.iter().any(|d| d.id.eq_ignore_ascii_case(id)) {
+                // A locked/unavailable desktop can reject the first restore. Do not
+                // unplug the only visible target just because SetDisplayConfig returned.
+                let deadline = Instant::now() + Duration::from_millis(1200);
+                loop {
+                    if query_active_config().is_ok_and(|(live, _)| original_physical_visible(paths, &live, &managed)) { break; }
+                    if Instant::now() >= deadline {
+                        bail!("原物理屏还未激活；保留临时屏和恢复记录 / No original physical output is active; keeping the temporary display");
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+            vd.close_privacy_temporary_if_present(id)?;
+        }
+        if had_physical && !settle_saved_layout(
+            || query_active_config().ok().map(|(p, m)| same_saved_layout(paths, modes, &p, &m)),
+            || { log!("privacy: display layout drifted after teardown; reapplying saved layout");
+                apply_saved_layout(paths, modes); },
+            || thread::sleep(Duration::from_millis(250)),
+        ) {
+            bail!("原显示器布局未稳定恢复，已保留恢复记录 / Original display layout did not stabilize; recovery data retained");
+        }
+        Ok(())
     }
 
     /// Turns privacy screen ON: ensures 1 SudoVDA virtual display exists, saves
@@ -287,6 +325,9 @@ impl PrivacyController {
             );
         }
 
+        // A previous failed restore owns its snapshot until it succeeds. Never
+        // replace it with a photograph of the partially restored desktop.
+        self.recover_if_needed()?;
         let Some(vd) = &self.inner.vdisplay else {
             bail!(
                 "{}",
@@ -379,8 +420,11 @@ impl PrivacyController {
             modes_hex: structs_to_hex(&saved_modes),
             icon_snap: icon_snap.clone(),
         };
-        if let Ok(json) = serde_json::to_vec(&marker) {
-            let _ = crate::store::write_atomic(&self.inner.recovery_file, &json);
+        if let Err(e) = serde_json::to_vec(&marker).map_err(anyhow::Error::from)
+            .and_then(|json| crate::store::write_atomic(&self.inner.recovery_file, &json))
+        {
+            if let Some(cid) = &created_vdisp_id { let _ = vd.close_by_id(cid); }
+            return Err(e.context("无法保存隐私屏布局恢复记录 / Could not save display recovery data"));
         }
 
         // 4. Disable physical displays via CCD (without SDC_SAVE_TO_DATABASE).
@@ -390,10 +434,11 @@ impl PrivacyController {
             let _ = crate::desktop::follow();
             let all_vdisps = vd.list();
             if let Err(e) = disable_physical_keep_virtual(&target_vd, &all_vdisps) {
-                let _ = std::fs::remove_file(&self.inner.recovery_file);
-                if let Some(cid) = &created_vdisp_id {
-                    let _ = vd.close_by_id(cid);
-                }
+                // Even a failed topology change can leave Windows part-way through it.
+                // Verify before discarding the only copy of the pre-privacy layout.
+                self.restore_after_privacy(had_physical, &saved_paths, &saved_modes, created_vdisp_id.as_deref())
+                    .map_err(|restore_err| anyhow!("{e:#}; {restore_err:#}"))?;
+                self.clear_recovery_file();
                 drop(auto_guard_pause);
                 desktop_icons::schedule_restore_when_unlocked(icon_snap, true);
                 return Err(e);
@@ -445,9 +490,12 @@ impl PrivacyController {
     ///   FIRST so the unlocked desktop is never exposed on the physical monitor.
     pub fn disable(&self, lock_first: bool) -> Result<()> {
         let _op = self.inner.op_lock.lock().unwrap();
-        self.inner.grace_gen.fetch_add(1, Ordering::SeqCst);
+        let epoch = self.inner.grace_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let Some(mut active) = self.inner.state.lock().unwrap().take() else {
-            return Ok(());
+            if lock_first && self.inner.recovery_file.try_exists()? && !lock_workstation_and_wait(self.inner.service) {
+                bail!("未确认 Windows 已锁定，未执行显示恢复");
+            }
+            return self.recover_if_needed();
         };
         log!("privacy: disabling (lock_first={lock_first}, had_physical={})", active.had_physical);
 
@@ -477,47 +525,34 @@ impl PrivacyController {
         // Stop local physical input blocking before restoring displays.
         drop(active.input_blocker.take());
 
-        let mut restored = true;
-        if active.had_physical {
-            restored = restore_display_config(Some(&active.saved_paths), Some(&active.saved_modes));
-            // Give Windows a brief moment to settle physical display outputs before removing virtual display.
-            thread::sleep(Duration::from_millis(300));
-        }
-
-        // Keep `active.auto_guard_pause` held across `close_by_id` so vdisplay does not
-        // capture mid-transition icon positions or schedule a competing restore.
-        if let (Some(cid), Some(vd)) = (active.created_vdisp_id.take(), &self.inner.vdisplay)
-            && let Err(e) = vd.close_by_id(&cid)
-        {
-            log!("privacy: closing auto-created virtual display {cid} failed: {e:#}");
-        }
-
-        let _ = std::fs::remove_file(&self.inner.recovery_file);
-
-        if should_spawn_unlock_restore(restored, active.had_physical, lock_first) {
-            // Non-service mode on Winlogon cannot call SetDisplayConfig directly; retry
-            // as soon as the user desktop returns, then restore desktop icons.
-            let saved_paths = active.saved_paths;
-            let saved_modes = active.saved_modes;
-            let icon_snap = active.icon_snap.take();
-            let pause = active.auto_guard_pause.take();
-            let _ = thread::Builder::new().name("privacy-unlock-restore".into()).spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs(300);
-                while Instant::now() < deadline {
-                    if crate::desktop::user_desktop_shown() {
-                        let _ = restore_display_config(Some(&saved_paths), Some(&saved_modes));
-                        drop(pause);
-                        desktop_icons::schedule_restore_when_unlocked(icon_snap, false);
-                        return;
+        let res = self.restore_after_privacy(active.had_physical, &active.saved_paths,
+            &active.saved_modes, active.created_vdisp_id.as_deref());
+        drop(active.auto_guard_pause.take());
+        if let Err(e) = res {
+            log!("privacy: {e:#}; retaining original layout for retry");
+            if should_spawn_unlock_restore(false, active.had_physical, lock_first) {
+                // Never let an old unlock watcher alter a newer privacy session.
+                let ctrl = self.clone();
+                let _ = thread::Builder::new().name("privacy-unlock-restore".into()).spawn(move || {
+                    let deadline = Instant::now() + Duration::from_secs(300);
+                    while Instant::now() < deadline && ctrl.inner.grace_gen.load(Ordering::SeqCst) == epoch {
+                        if crate::desktop::user_desktop_shown() {
+                            let _op = ctrl.inner.op_lock.lock().unwrap();
+                            if ctrl.inner.grace_gen.load(Ordering::SeqCst) == epoch && !ctrl.is_active()
+                                && let Err(e) = ctrl.recover_if_needed() {
+                                log!("privacy: recover on unlock failed: {e:#}");
+                            }
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(500));
                     }
-                    thread::sleep(Duration::from_millis(500));
-                }
-                drop(pause);
-            });
-        } else {
-            drop(active.auto_guard_pause.take());
-            desktop_icons::schedule_restore_when_unlocked(active.icon_snap.take(), true);
+                });
+            }
+            return Err(e);
         }
+
+        self.clear_recovery_file();
+        desktop_icons::schedule_restore_when_unlocked(active.icon_snap.take(), true);
 
         log!("privacy: disabled and displays restored");
         Ok(())
@@ -931,6 +966,67 @@ fn disable_physical_keep_virtual(
     Ok(())
 }
 
+fn original_physical_visible(saved: &[DISPLAYCONFIG_PATH_INFO], live: &[DISPLAYCONFIG_PATH_INFO],
+    managed: &[VirtualDisplayInfo]) -> bool {
+    saved.iter().filter(|p| !path_is_virtual(p, managed)).any(|p| live.iter().any(|q|
+        same_luid(p.targetInfo.adapterId, q.targetInfo.adapterId) && p.targetInfo.id == q.targetInfo.id))
+}
+
+fn source_rect(p: &DISPLAYCONFIG_PATH_INFO, modes: &[DISPLAYCONFIG_MODE_INFO]) -> Option<(i32, i32, u32, u32)> {
+    let idx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize;
+    let m = modes.get(idx)?;
+    if m.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE { return None; }
+    let src = unsafe { m.Anonymous.sourceMode };
+    Some((src.position.x, src.position.y, src.width, src.height))
+}
+
+fn same_refresh(p: &DISPLAYCONFIG_PATH_INFO, q: &DISPLAYCONFIG_PATH_INFO) -> bool {
+    let want = p.targetInfo.refreshRate;
+    let got = q.targetInfo.refreshRate;
+    if want.Numerator == 0 || want.Denominator == 0 { return true; }
+    if got.Numerator == 0 || got.Denominator == 0 { return false; }
+    let a = f64::from(want.Numerator) / f64::from(want.Denominator);
+    let b = f64::from(got.Numerator) / f64::from(got.Denominator);
+    (a - b).abs() <= a * 0.002 // e.g. 59.94 and 60, never 30 and 60
+}
+
+/// GDI numbering and CCD array order can change when the temporary VDA disappears.
+/// Verify original target identity and desktop geometry, not path count/API success.
+fn same_saved_layout(saved: &[DISPLAYCONFIG_PATH_INFO], saved_modes: &[DISPLAYCONFIG_MODE_INFO],
+    now: &[DISPLAYCONFIG_PATH_INFO], modes: &[DISPLAYCONFIG_MODE_INFO]) -> bool {
+    !saved.is_empty() && saved.len() == now.len() && saved.iter().all(|p| {
+        source_rect(p, saved_modes).is_some_and(|rect| now.iter().any(|q|
+            same_luid(p.targetInfo.adapterId, q.targetInfo.adapterId) && p.targetInfo.id == q.targetInfo.id
+            && p.targetInfo.rotation == q.targetInfo.rotation && same_refresh(p, q)
+            && source_rect(q, modes) == Some(rect)))
+    })
+}
+
+/// Seven consecutive observations at 250ms spacing include a full 1.5s after
+/// the last mismatch. One exact retry after two mismatches; never loop forever.
+fn settle_saved_layout(mut observe: impl FnMut() -> Option<bool>, mut repair: impl FnMut(), mut wait: impl FnMut()) -> bool {
+    let (mut matching, mut missing, mut retried) = (0, 0, false);
+    for i in 0..20 {
+        match observe() {
+            Some(true) => { matching += 1; missing = 0; if matching >= 7 { return true; } }
+            Some(false) => {
+                matching = 0; missing += 1;
+                if missing >= 2 && !retried { retried = true; repair(); }
+            }
+            None => { matching = 0; missing = 0; }
+        }
+        if i < 19 { wait(); }
+    }
+    false
+}
+
+fn apply_saved_layout(paths: &[DISPLAYCONFIG_PATH_INFO], modes: &[DISPLAYCONFIG_MODE_INFO]) -> bool {
+    !paths.is_empty() && unsafe {
+        SetDisplayConfig(Some(paths), Some(modes), SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES)
+            == ERROR_SUCCESS.0 as i32
+    }
+}
+
 /// Restores the physical display layout from `saved_paths`/`saved_modes`, falling
 /// back to Windows' CCD database (`SDC_USE_DATABASE_CURRENT`) and then built-in
 /// extend/internal topologies so the host can never remain dark.
@@ -943,15 +1039,8 @@ fn restore_display_config(
         if let (Some(paths), Some(modes)) = (saved_paths, saved_modes)
             && !paths.is_empty()
         {
-            let rc = SetDisplayConfig(
-                Some(paths),
-                Some(modes),
-                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
-            );
-            if rc == ERROR_SUCCESS.0 as i32 {
-                return true;
-            }
-            log!("privacy: exact SetDisplayConfig restore returned {rc}; trying SDC_USE_DATABASE_CURRENT");
+            if apply_saved_layout(paths, modes) { return true; }
+            log!("privacy: exact SetDisplayConfig restore failed; trying SDC_USE_DATABASE_CURRENT");
         }
         let rc = SetDisplayConfig(None, None, SDC_APPLY | SDC_USE_DATABASE_CURRENT);
         if rc == ERROR_SUCCESS.0 as i32 {
@@ -1263,6 +1352,41 @@ mod tests {
         assert!(should_cancel_grace("peer-a", "peer-a"));
         assert!(!should_cancel_grace("peer-a", "peer-b"));
         assert!(!should_cancel_grace("", ""));
+    }
+
+    #[test]
+    fn issue31_restore_requires_stability_after_vda_removal() {
+        let mut samples = [true, true, true, false, false].into_iter();
+        let mut attempts = 0;
+        assert!(settle_saved_layout(|| Some(samples.next().unwrap_or(true)), || attempts += 1, || {}));
+        assert_eq!(attempts, 1, "the initial briefly-correct layout was not accepted");
+        let mut attempts = 0;
+        assert!(!settle_saved_layout(|| Some(false), || attempts += 1, || {}));
+        assert_eq!(attempts, 1, "no endless topology repairs");
+        assert!(!settle_saved_layout(|| None, || panic!("query failure is not evidence of drift"), || {}));
+    }
+
+    #[test]
+    fn issue31_restore_compares_original_target_and_geometry_not_count() {
+        let mut p = DISPLAYCONFIG_PATH_INFO::default();
+        p.targetInfo.id = 41;
+        p.sourceInfo.Anonymous.modeInfoIdx = 0;
+        let mut m = DISPLAYCONFIG_MODE_INFO::default();
+        m.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
+        m.Anonymous.sourceMode.width = 1920;
+        m.Anonymous.sourceMode.height = 1080;
+        let mut q = p; q.targetInfo.id = 42;
+        assert!(!original_physical_visible(&[p], &[q], &[]));
+        assert!(original_physical_visible(&[p], &[p], &[]));
+        assert!(!same_saved_layout(&[p], &[m], &[q], &[m]));
+        assert!(same_saved_layout(&[p, q], &[m], &[q, p], &[m]));
+        let mut shifted = m; shifted.Anonymous.sourceMode.position = POINTL { x: 1920, y: 0 };
+        assert!(!same_saved_layout(&[p], &[m], &[p], &[shifted]));
+        p.targetInfo.refreshRate.Numerator = 60; p.targetInfo.refreshRate.Denominator = 1;
+        q = p; q.targetInfo.refreshRate.Numerator = 30;
+        assert!(!same_saved_layout(&[p], &[m], &[q], &[m]));
+        q.targetInfo.refreshRate.Numerator = 60000; q.targetInfo.refreshRate.Denominator = 1001;
+        assert!(same_saved_layout(&[p], &[m], &[q], &[m]));
     }
 
     #[test]
