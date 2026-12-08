@@ -1,10 +1,16 @@
 //! macOS: keep the Mac and its display awake while someone is connected
-//! (IOKit power assertions), and wake a sleeping display.
+//! (IOKit power assertions), and wake a sleeping display. While the lobby
+//! runs in the background, a Mac on mains power does not go to sleep: the
+//! display still goes dark and the screen still locks as set in System
+//! Settings, but the Mac stays reachable (Windows: the service's helper).
 
 use std::{
     ffi::c_void,
     sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
 };
+
+use crate::log;
 
 /// The lobby's "keep awake" setting (Windows: stay awake on mains power).
 pub static STAY_AWAKE: AtomicBool = AtomicBool::new(true);
@@ -22,11 +28,14 @@ unsafe extern "C" {
     ) -> i32;
     fn IOPMAssertionRelease(id: IOPMAssertionID) -> i32;
     fn IOPMAssertionDeclareUserActivity(name: CFStringRef, user_type: u32, id: *mut IOPMAssertionID) -> i32;
+    fn IOPSCopyPowerSourcesInfo() -> *const c_void;
+    fn IOPSGetProvidingPowerSourceType(snapshot: *const c_void) -> CFStringRef;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn CFRelease(cf: *const c_void);
+    fn CFEqual(a: *const c_void, b: *const c_void) -> u8;
 }
 
 const K_IOPM_ASSERTION_LEVEL_ON: u32 = 255;
@@ -46,8 +55,53 @@ fn assert(kind: &str, why: &str) -> Option<IOPMAssertionID> {
     (r == 0).then_some(id)
 }
 
-/// Process-wide: nothing to do at start on the Mac (assertions are per session).
-pub fn stay_awake_on_mains() {}
+/// Whether the Mac runs on mains power (a Mac without a battery always does).
+fn on_mains() -> bool {
+    unsafe {
+        let info = IOPSCopyPowerSourcesInfo();
+        if info.is_null() {
+            return true;
+        }
+        let kind = IOPSGetProvidingPowerSourceType(info);
+        let ac = cfstr("AC Power");
+        let on = kind.is_null() || CFEqual(kind, ac) != 0;
+        CFRelease(ac);
+        CFRelease(info);
+        on
+    }
+}
+
+/// Keeps the Mac from sleeping while it is plugged in and the setting is on,
+/// for as long as this process runs (the assertion ends with it). Only system
+/// sleep: the display sleeps and the screen locks as usual.
+pub fn stay_awake_on_mains() {
+    let r = std::thread::Builder::new().name("stay-awake".into()).spawn(|| {
+        let mut was = None;
+        let mut held: Option<IOPMAssertionID> = None;
+        loop {
+            let state = STAY_AWAKE.load(Ordering::SeqCst).then(on_mains);
+            if was != state {
+                if let Some(id) = held.take() {
+                    unsafe { IOPMAssertionRelease(id) };
+                }
+                if state == Some(true) {
+                    held = assert("PreventUserIdleSystemSleep", "remote-control: stay reachable on mains power");
+                }
+                match state {
+                    Some(true) if held.is_some() => log!("on mains power: no sleep while remote-control runs"),
+                    Some(true) => log!("on mains power: the Mac would not stay awake (IOPMAssertionCreateWithName failed)"),
+                    Some(false) => log!("on battery: sleeps as usual"),
+                    None => log!("stay awake disabled: sleeps as usual"),
+                }
+                was = state;
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    });
+    if let Err(e) = r {
+        log!("stay-awake thread: {e}");
+    }
+}
 
 /// Lights the display up as if the user moved the mouse.
 pub fn wake_screen() {

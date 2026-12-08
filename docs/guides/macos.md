@@ -7,22 +7,25 @@ macOS 版和 Windows 版是**同一个 crate、同一套协议**：Windows 专�
 **Mac 作主控**（控制 Windows 或另一台 Mac）
 
 - 大厅（设备列表、连接码、二维码、设置）、菜单栏图标；关窗只是隐藏，菜单栏里可再打开或退出
-- 会话窗口：VideoToolbox 硬解 H.264 / HEVC、对方声音、剪贴板同步、全屏
+- 会话窗口：VideoToolbox 硬解 H.264 / HEVC（含 HEVC 4:4:4）、对方声音、剪贴板同步、全屏
+- 「会话」菜单：全屏、发送 Ctrl+Alt+Del、显示器、文字清晰（4:4:4）、隐私屏、连接时自动开启隐私屏、断开后锁屏、⌘ 当作 Ctrl
 - 终端与 CLI：`remote-control shell / exec / cp / windows / shot …` 与 Windows 用法相同
 
 **Mac 作被控**（被 Windows、Android、iOS 或另一台 Mac 控制）
 
-- ScreenCaptureKit 采集屏幕 + VideoToolbox 硬件编码（H.264 / HEVC，4:2:0）
+- ScreenCaptureKit 采集屏幕 + VideoToolbox 硬件编码（H.264 / HEVC 4:2:0；主控端开「文字清晰」时为 HEVC 4:4:4）
 - 系统声音采集（macOS 13+），主控端可调 Mac 的音量
 - 键盘、鼠标、滚轮、手写笔（按鼠标处理）、手机输入法文字（CGEvent）
 - 光标形状同步、多显示器切换、窗口列表（手机的任务切换器）与窗口置前
-- 剪贴板（文字、图片）；有人连接时 Mac 与显示器保持唤醒；锁屏时提示主控端
+- 剪贴板：文字、图片、文件（双向；对端复制的文件在访达里直接粘贴，粘贴时才下载，保留修改时间）
+- 有人连接时 Mac 与显示器保持唤醒；接通电源时阻止系统睡眠（可选，显示器照常熄屏、锁屏）
+- 隐私屏：Mac 的所有显示器盖上黑色遮罩、屏蔽本地键鼠，主控端看到的仍是真实画面；断开后可自动锁屏
 - 远程终端（登录 shell，一般是 zsh）、`exec`、`cp`，Agent 的 `windows` / `shot`
 - 被控弹窗确认（`osascript` 系统对话框）与「允许列表」，规则同 Windows
 
 ### 快捷键映射
 
-修饰键按**作用**对应，而非按键位，所以两边的常用快捷键都能用：
+**PC（Windows、Android、iOS 的键盘）控制 Mac**：修饰键按作用对应，PC 上按 Ctrl+C，Mac 上就是 ⌘C。
 
 | PC | Mac |
 | --- | --- |
@@ -30,7 +33,17 @@ macOS 版和 Windows 版是**同一个 crate、同一套协议**：Windows 专�
 | Win | ⌃ Control |
 | Alt | ⌥ Option |
 
-即在 PC 上按 Ctrl+C，到 Mac 上就是 ⌘C；在 Mac 上按 ⌘C，到 PC 上就是 Ctrl+C。同时带 ⌃ 和 ⌘ 的组合留在 Mac 本地，用于会话菜单：⌃⌘F 全屏、⌃⌘⌫ 发送 Ctrl+Alt+Del、⌃⌘W 断开。
+**Mac 控制 Windows**：默认按键位对应，与其他远控软件、Windows 键盘上的位置一致，Mac 自己的 ⌃ 也有用处：
+
+| Mac | Windows（默认） | Windows（「⌘ 当作 Ctrl」） |
+| --- | --- | --- |
+| ⌘ Command | Win | Ctrl |
+| ⌃ Control | Ctrl | Win |
+| ⌥ Option | Alt | Alt |
+
+「⌘ 当作 Ctrl」在会话窗口的「会话」菜单里，保存在本机设置（`cmd_as_ctrl`），适合习惯用 ⌘C / ⌘V 的人。**Mac 控制 Mac** 时修饰键原样传递，不受这个选项影响。
+
+同时带 ⌃ 和 ⌘ 的组合留在 Mac 本地，用于会话菜单：⌃⌘F 全屏、⌃⌘⌫ 发送 Ctrl+Alt+Del、⌃⌘W 断开。
 
 ## 系统要求
 
@@ -55,7 +68,7 @@ RC_BUILD_VERSION=1.2.6 RC_SIGN_IDENTITY="Developer ID Application: …" \
   apps/remote-control/macos/make-app.sh target/release/remote-control
 ```
 
-`make-app.sh` 会写入 `Info.plist`（`com.rc.remote-control`）、用 `assets/icon.ico` 生成图标，再做代码签名。`RC_SIGN_IDENTITY` 默认是 ad hoc 签名（`-`）。
+`make-app.sh` 会写入 `Info.plist`（`com.rc.remote-control`）、用 `assets/icon.ico` 生成图标，再做代码签名。不设 `RC_SIGN_IDENTITY` 时，若本机运行过 `macos/dev-cert.sh` 就用它生成的固定开发证书，否则用 ad hoc 签名（`-`）。
 
 **作主控**时可以直接运行裸二进制（`target/debug/remote-control view …`）。**作被控**时必须通过 `.app` 运行，因为 macOS 把权限授给 app 包，见下节。
 
@@ -71,9 +84,13 @@ RC_BUILD_VERSION=1.2.6 RC_SIGN_IDENTITY="Developer ID Application: …" \
 
 授予屏幕录制后需**退出并重新打开**应用。未授权时主控端能连上，但看不到画面，并会提示「对方 Mac 未授予屏幕录制权限…」（协议里新增的 `HINT_MAC_PERMISSION = 5`，Windows、Android、iOS 主控端都会显示）。
 
+大厅缺权限时会在顶部显示横幅：「去开启」打开系统设置对应页并触发系统弹窗；「开了仍无效」先清掉旧授权记录（`tccutil reset`）再重新请求。macOS 27 的系统设置里「辅助功能」显示为**「设备控制」**。
+
 注意事项：
 
-- **ad hoc 签名每次构建都会变**，macOS 会把它当成新应用，之前给的权限失效。开发时要么每次重新授权（先在列表里删掉旧条目），要么用固定证书签名（`RC_SIGN_IDENTITY="Apple Development: …"`），权限就能保留。
+- **权限绑定在代码签名上**。ad hoc 签名每次构建都会变，macOS 会把它当成新应用：开关看着是开的，其实是给旧版本的。开发时在每台 Mac 上运行一次 `apps/remote-control/macos/dev-cert.sh`，生成名为「Remote Control Dev」的自签名证书（放在单独的钥匙串里），之后 `make-app.sh` 都用它签名，重新构建后权限仍然有效。这个证书只适合开发机：本用户的任何程序都能用它签名，从而继承你给的权限。
+- **正式发布要用 Developer ID 签名并公证**。这样用户只需在首次使用时授权一次，以后更新也不用重新授权（签名主体不变）。录屏和辅助功能这两项 macOS 不允许程序替用户打开，最多引导到对应页面，这是系统的限制，所有远控软件都一样。
+- macOS 15 起，系统会**定期再次询问**是否继续允许录屏（「…正在绕过系统私有窗口选择器」）。只有 Apple 审批的 `com.apple.developer.persistent-content-capture` 权利（需付费开发者账号申请）或 MDM 才能去掉。
 - **通过 SSH 启动的进程拿不到屏幕录制权限**（权限会记在 sshd 头上）。远程调试时要用 `open` 启动，让 app 包成为负责进程：
 
   ```bash
@@ -81,16 +98,32 @@ RC_BUILD_VERSION=1.2.6 RC_SIGN_IDENTITY="Developer ID Application: …" \
     --args host --allow <主控端设备 ID>
   ```
 
+## 后台运行（Mac 上的「服务」）
+
+Mac 上没有 Windows 那样的系统服务，大厅本身就是被控端。设置里的「后台运行」一节：
+
+- **登录后自动上线**（默认开）：写入当前用户的 LaunchAgent `~/Library/LaunchAgents/com.remote-control.lobby.plist`，登录后在菜单栏里隐藏启动大厅；意外崩溃会被 launchd 在 10 秒内重新拉起，从菜单栏「退出」则不会。程序移动位置后，大厅会自动更新其中的路径。首次写入时 macOS 会通知「已添加后台项目」。
+- **允许锁屏控制**：Mac 锁屏后，「我的设备」仍可免确认连入。
+- **接通电源时阻止睡眠**（默认开）：大厅运行期间持有 `PreventUserIdleSystemSleep` 电源断言（`pmset -g assertions` 可见），用电池时不生效。显示器照常熄屏，屏幕照常锁定，只是系统不睡眠、网络保持在线；有人连入时会点亮显示器。
+- **断开后锁屏**（主控端「会话」菜单里）：被控 Mac 在会话结束后锁屏，与 UU 远程等的「退出远控后自动锁屏」相同。
+
+合盖接外接显示器（含 BetterDisplay 虚拟屏）时可以正常被控：采集的是正在显示的屏幕，与内建屏是否打开无关。
+
+做不到的部分，以及原因：
+
+- **开机后、首次登录前不能被控**。开了 FileVault（Apple 芯片默认开启）时，开机先要输入密码解锁磁盘，此时 macOS 还没启动，任何软件都无法运行。
+- **登录窗口（注销后）不能被控**。即使改为 root 级 LaunchDaemon，macOS 26.6.2 起登录窗口也会丢弃注入的键鼠，只能看不能操作，所以暂不做。
+- 锁屏后的画面与远程输入密码解锁尚未实测。
+
 ## 数据位置
 
 设备密钥、设备列表、设置和日志都在 `~/Library/Application Support/remote-control`。本机进程间通信（大厅 ↔ CLI ↔ 节点）用用户临时目录里的 Unix 套接字，只有本用户能访问。
 
 ## 暂不支持
 
-- **没有系统服务**：「随电脑启动」是当前用户的 LaunchAgent，登录后在后台启动大厅。因此登录窗口、注销后都无法被控；锁屏后无法远程解锁，主控端会看到「对方电脑已锁屏」。
-- 虚拟屏、隐私屏、虚拟 Xbox 手柄（被控端）不支持；Mac 主控暂不转发手柄。
-- 从对端复制的**文件**不能粘贴到 Mac（Mac 上复制的文件可以粘贴到对端）。
-- HEVC 4:4:4 只限 Windows 互控；Mac 被控为 4:2:0。
+- 首次登录前、登录窗口不能被控（见「后台运行」）。
+- 虚拟屏、虚拟 Xbox 手柄（被控端）不支持；Mac 主控暂不转发手柄（手柄主要是手机端的功能）。
+- HEVC 4:4:4 编码只用 Apple 芯片的硬件编码器（非低延迟模式），首个关键帧会检查码流确实是 4:4:4，不是就自动退回 4:2:0；Intel Mac 为 4:2:0。
 - Agent 的 `ui tree / invoke / set-value`（Windows UI Automation）在 Mac 上没有对应实现。
 - Ctrl+Alt+Del 对 Mac 被控端没有意义。
 - 自动更新：Mac 版检查的是发布附件 `latest-macos.json`（与 Windows 的 `latest.json` 分开），发版流程还没有产出它，所以目前只能手动更新。
@@ -100,9 +133,12 @@ RC_BUILD_VERSION=1.2.6 RC_SIGN_IDENTITY="Developer ID Application: …" \
 | 方向 | 结果 |
 | --- | --- |
 | Mac 主控 → Windows 被控（v1.2.6） | ✅ 局域网直连、VideoToolbox 硬解画面、鼠标点击、键盘 |
-| Windows 主控（v1.2.6）→ Mac 被控 | ✅ 连接、显示器列表、音量同步；画面待授予屏幕录制后复测 |
-| Android → Mac 被控 | 待授权后测试 |
-| iOS → Mac 被控 | 待授权后测试 |
-| Mac ↔ Mac | 未测 |
+| Windows 主控（v1.2.6）→ Mac 被控 | ✅ 局域网直连 58 fps、显示器列表、音量同步 |
+| Windows → Mac 粘贴文件 | ✅ 文件夹与文件、修改时间保留 |
+| Mac ↔ Mac | ✅ 画面、HEVC 4:4:4（SPS chroma_format_idc = 3） |
+| 隐私屏 | ✅ 遮罩上屏且不进采集画面、注入的键鼠可通过、关闭干净；本地键鼠屏蔽待真机手动确认 |
+| 后台运行 | ✅ launchd 启动的大厅可采集，kill -9 后 10 秒内重启，电源断言生效 |
+| 断开后锁屏 | 待测试（不在开发机上锁屏） |
+| Android / iOS → Mac 被控 | 待测试 |
 
 单元测试：`cargo test -p rc-ident -p rc-proto -p rc-stream -p remote-control` 在 macOS 上全部通过（Windows 专用测试已用 `#[cfg(windows)]` 隔开）。

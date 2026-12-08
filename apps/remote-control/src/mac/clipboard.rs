@@ -1,7 +1,10 @@
-//! macOS: the clipboard, shared with the other side as on Windows (text and
-//! images; copied files are listed so the other side can paste them, files
-//! from the other side cannot be pasted on the Mac yet). `NSPasteboard` has
-//! no change notification: its `changeCount` is polled every 250 ms.
+//! macOS: the clipboard, shared with the other side as on Windows: text,
+//! images, and copied files (listed only; the other side fetches them when
+//! it pastes). The other side's files go on the pasteboard as file URLs whose
+//! data comes when asked for: when Finder pastes, AppKit asks (on the main
+//! thread, which must run its run loop) and the files come over then, into a
+//! temporary folder Finder copies from. `NSPasteboard` has no change
+//! notification: its `changeCount` is polled every 250 ms.
 
 #![allow(dead_code)]
 
@@ -13,9 +16,16 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Result, bail};
-use objc2::{rc::Retained, runtime::ProtocolObject};
-use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF};
+use anyhow::{Context, Result, bail};
+use objc2::{
+    AnyThread, DefinedClass, define_class, msg_send,
+    rc::Retained,
+    runtime::{NSObject, NSObjectProtocol, ProtocolObject},
+};
+use objc2_app_kit::{
+    NSPasteboard, NSPasteboardItem, NSPasteboardItemDataProvider, NSPasteboardTypePNG, NSPasteboardTypeString,
+    NSPasteboardTypeTIFF,
+};
 use objc2_foundation::{NSArray, NSData, NSString, NSURL};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -228,11 +238,140 @@ fn write(pb: &NSPasteboard, c: &Content) -> Result<()> {
                 pb.writeObjects(&arr);
             }
             Content::Remote(r) => {
-                bail!("pasting the other side's files ({}) is not supported on a Mac yet", clipfiles::describe(&r.entries));
+                let items = paste_items(r)?;
+                pb.clearContents();
+                let objs: Vec<Retained<ProtocolObject<dyn objc2_app_kit::NSPasteboardWriting>>> =
+                    items.into_iter().map(ProtocolObject::from_retained).collect();
+                if !pb.writeObjects(&NSArray::from_retained_slice(&objs)) {
+                    bail!("NSPasteboard refused the files");
+                }
             }
         }
     }
     Ok(())
+}
+
+// ---- The other side's files, fetched when pasted
+
+/// Where pasted files of the other side land before Finder copies them on
+/// (one folder per copy; older ones go when a newer copy arrives).
+fn paste_root() -> PathBuf {
+    std::env::temp_dir().join("remote-control-paste")
+}
+
+/// A private type on each pasteboard item: which top-level entry it is.
+const ENTRY_TYPE: &str = "com.rc.remote-control.entry";
+const FILE_URL: &str = "public.file-url";
+
+/// One copy of the other side's, as the pasteboard items' data provider.
+struct PasteJob {
+    src: Arc<Source>,
+    entries: Arc<Vec<Entry>>,
+    dir: PathBuf,
+    /// Top-level entries already fetched (Finder may ask more than once).
+    done: std::sync::Mutex<Vec<usize>>,
+}
+
+impl PasteJob {
+    /// Fetches top-level entry `top` (a file, or a folder with all in it)
+    /// into `dir`, and says where it is.
+    fn fetch(&self, top: usize) -> Result<PathBuf> {
+        let root = self.entries.get(top).context("no such entry")?;
+        let path = self.dir.join(&root.rel);
+        if self.done.lock().unwrap().contains(&top) {
+            return Ok(path);
+        }
+        let t0 = std::time::Instant::now();
+        let prefix = format!("{}/", root.rel);
+        let mut bytes = 0u64;
+        for (i, e) in self.entries.iter().enumerate() {
+            if i != top && !e.rel.starts_with(&prefix) {
+                continue;
+            }
+            let dest = self.dir.join(&e.rel);
+            if e.dir {
+                std::fs::create_dir_all(&dest)?;
+            } else {
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                clipfiles::fetch_file(&self.src, i as u32, e, &dest)?;
+                bytes += e.size;
+            }
+        }
+        self.done.lock().unwrap().push(top);
+        log!("clipboard: pasted {} ({:.1} MB in {} ms)", root.rel, bytes as f64 / 1e6, t0.elapsed().as_millis());
+        Ok(path)
+    }
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements; the ivars are Rust's own.
+    #[unsafe(super(NSObject))]
+    #[name = "RcPasteProvider"]
+    #[ivars = PasteJob]
+    struct PasteProvider;
+
+    unsafe impl NSObjectProtocol for PasteProvider {}
+
+    unsafe impl NSPasteboardItemDataProvider for PasteProvider {
+        /// Finder pastes: the file comes over now (AppKit asks on the main
+        /// thread and waits for it).
+        #[unsafe(method(pasteboard:item:provideDataForType:))]
+        fn provide(&self, _pb: Option<&NSPasteboard>, item: &NSPasteboardItem, ty: &NSString) {
+            let top = item.stringForType(&NSString::from_str(ENTRY_TYPE)).and_then(|s| s.to_string().parse::<usize>().ok());
+            let Some(top) = top else { return };
+            match self.ivars().fetch(top) {
+                Ok(path) => {
+                    let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+                    if let Some(s) = url.absoluteString() {
+                        item.setString_forType(&s, ty);
+                    }
+                }
+                Err(e) => log!("clipboard: could not paste the other side's files: {e:#}"),
+            }
+        }
+    }
+);
+
+impl PasteProvider {
+    fn new(job: PasteJob) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(job);
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+/// The provider of the files on the pasteboard now (it holds the session's
+/// connection: let go when the pasteboard gets something else).
+struct Held(#[allow(dead_code)] Retained<PasteProvider>);
+// SAFETY: only kept here and dropped; AppKit calls it on the main thread.
+unsafe impl Send for Held {}
+static HELD: std::sync::Mutex<Option<Held>> = std::sync::Mutex::new(None);
+
+/// One pasteboard item per top-level file or folder of the other side's
+/// copy, each a file URL that is fetched when pasted.
+fn paste_items(r: &Remote) -> Result<Vec<Retained<NSPasteboardItem>>> {
+    let root = paste_root();
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join(format!("{}-{}", std::process::id(), r.src.seq));
+    std::fs::create_dir_all(&dir).with_context(|| dir.display().to_string())?;
+    let job = PasteJob { src: r.src.clone(), entries: r.entries.clone(), dir, done: std::sync::Mutex::new(Vec::new()) };
+    let provider = PasteProvider::new(job);
+    let types = NSArray::from_retained_slice(&[NSString::from_str(FILE_URL)]);
+    let mut items = Vec::new();
+    for (i, e) in r.entries.iter().enumerate() {
+        if e.rel.contains('/') {
+            continue;
+        }
+        let item = NSPasteboardItem::new();
+        item.setString_forType(&NSString::from_str(&i.to_string()), &NSString::from_str(ENTRY_TYPE));
+        if !item.setDataProvider_forTypes(ProtocolObject::from_ref(&*provider), &types) {
+            bail!("NSPasteboardItem refused the data provider");
+        }
+        items.push(item);
+    }
+    *HELD.lock().unwrap() = Some(Held(provider));
+    Ok(items)
 }
 
 /// The clipboard thread. Dropping it stops the thread.

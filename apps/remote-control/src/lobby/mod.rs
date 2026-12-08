@@ -246,6 +246,13 @@ pub fn run(a: LobbyArgs) -> Result<()> {
             std::process::id()
         );
     }
+    // The Mac: the lobby shows the way to missing permissions (no system
+    // prompts at start), and as the host (no service) keeps the Mac awake.
+    #[cfg(target_os = "macos")]
+    if !backend::PREVIEW {
+        crate::macsys::log_host_permissions();
+        crate::power::stay_awake_on_mains();
+    }
     let deploy_outcome = if !backend::PREVIEW {
         crate::deploy::maybe_apply_adjacent_deploy_toml()
     } else {

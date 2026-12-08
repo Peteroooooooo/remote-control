@@ -509,9 +509,20 @@ impl Sh {
     }
 
     /// While the service runs this exe, the lobby starts hidden at logon if
-    /// the service starts with Windows (开机自动在线); otherwise not.
+    /// the service starts with Windows (开机自动在线); otherwise not. On the
+    /// Mac the lobby is the host: it starts at login as the setting says
+    /// (once the node's settings are known), from where it is now.
     fn sync_autostart(&self, last: &mut Option<(bool, PathBuf)>) {
         let Ok(me) = install::live_exe() else { return };
+        #[cfg(target_os = "macos")]
+        let want = {
+            let s = self.snap.lock().unwrap();
+            if s.me.is_empty() || PREVIEW {
+                return;
+            }
+            s.boot
+        };
+        #[cfg(not(target_os = "macos"))]
         let want = match install::service_exe() {
             Some(exe) if install::same_file(&me, &exe) => self.snap.lock().unwrap().boot,
             Some(_) => return,

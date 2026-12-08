@@ -2600,7 +2600,8 @@ impl Node {
         if let Some(d) = st.store.get_mut(&id) {
             d.auto_accept = on;
             self.sh.save(&mut st);
-            if on && !self.sh.opts.service && crate::install::service_running().is_none() {
+            // The Mac has no service to install (the lobby is the host).
+            if on && !self.sh.opts.service && !cfg!(target_os = "macos") && crate::install::service_running().is_none() {
                 st.suggest = Some(self.sh.shown_name(&st, &id));
             }
             self.sh.ensure(&mut st, id);

@@ -283,6 +283,34 @@ pub fn ask_host_permissions() {
     );
 }
 
+/// Runs `f` on a thread of its own while the main thread runs its run loop
+/// (what AppKit asks of this process arrives there: the pasteboard's
+/// requests for data given lazily), and gives back what `f` returns.
+pub fn with_main_run_loop<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    use std::sync::mpsc::RecvTimeoutError;
+    unsafe extern "C" {
+        fn CFRunLoopRunInMode(mode: CFStringRef, seconds: f64, return_after_source_handled: bool) -> i32;
+        static kCFRunLoopDefaultMode: CFStringRef;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("node".into())
+        .stack_size(8 << 20)
+        .spawn(move || {
+            let _ = tx.send(f());
+        })
+        .expect("starting the node thread");
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(20)) {
+            Ok(r) => return r,
+            Err(RecvTimeoutError::Disconnected) => panic!("the node thread ended without an answer"),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        // Returns at once while there is nothing to serve.
+        unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.2, false) };
+    }
+}
+
 /// Mach absolute time in nanoseconds (the clock ScreenCaptureKit and
 /// CoreMedia stamp frames with).
 pub fn host_time_ns() -> u64 {
