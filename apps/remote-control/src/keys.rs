@@ -107,6 +107,12 @@ impl KeyRouter {
         Route::Remote { scan, down }
     }
 
+    /// Takes and clears every scan code currently held on the host, so the
+    /// viewer can release held keys without sending a device-wide `ReleaseAll`.
+    pub fn drain_remote(&mut self) -> Vec<u16> {
+        self.remote.drain().collect()
+    }
+
     /// The host was told to let go of everything.
     pub fn clear(&mut self) {
         self.remote.clear();
@@ -177,6 +183,18 @@ mod tests {
         r.route(0x5B, 0xE05B, true, NONE);
         r.clear();
         assert_eq!(r.route(0x5B, 0xE05B, false, NONE), Route::Local);
+    }
+
+    #[test]
+    fn drain_remote_returns_held_keys_and_clears_router() {
+        let mut r = KeyRouter::default();
+        assert_eq!(r.route(0x57, 0x11, true, NONE), Route::Remote { scan: 0x11, down: true });
+        assert_eq!(r.route(0xA2, 0x1D, true, NONE), Route::Remote { scan: 0x1D, down: true });
+        let mut held = r.drain_remote();
+        held.sort_unstable();
+        assert_eq!(held, vec![0x11, 0x1D]);
+        assert!(r.drain_remote().is_empty());
+        assert_eq!(r.route(0x57, 0x11, false, NONE), Route::Local);
     }
 
     #[test]

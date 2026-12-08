@@ -212,6 +212,12 @@ impl PrivacyController {
         self.inner.state.lock().unwrap().is_some()
     }
 
+    /// A new detached viewer must not join during a privacy transition. Its caller
+    /// holds the detached registry lock until the new connection is registered.
+    pub fn permits_detached_display(&self) -> bool {
+        self.inner.op_lock.try_lock().is_ok_and(|_op| !self.is_active())
+    }
+
     /// Restores physical displays if a previous run exited uncleanly with privacy mode active.
     pub fn recover_if_needed(&self) {
         let path = &self.inner.recovery_file;
@@ -247,7 +253,7 @@ impl PrivacyController {
     /// the physical display layout + desktop icons + recovery marker, disables
     /// all physical display paths via `SetDisplayConfig`, and blocks local input.
     /// Returns the active virtual display's stable ID so capture can select it.
-    pub fn enable(&self, peer_id: &str, peer_name: &str) -> Result<String> {
+    pub fn enable(&self, peer_id: &str, peer_name: &str, close_detached: impl FnOnce()) -> Result<String> {
         let _op = self.inner.op_lock.lock().unwrap();
         if let Some(active) = self.inner.state.lock().unwrap().as_ref() {
             if active.owner_peer_id == peer_id {
@@ -276,6 +282,10 @@ impl PrivacyController {
                 )
             );
         }
+
+        // Synchronous QUIC close, not a wait/join: no detached stream survives
+        // the topology change. op_lock keeps a concurrent registration from joining.
+        close_detached();
 
         // 1. Capture current display topology & desktop icons BEFORE changing anything,
         //    then pause vdisplay's automatic icon guard so privacy owns the full icon lifecycle.
@@ -1040,6 +1050,16 @@ unsafe extern "system" fn mouse_block_proc(code: i32, wparam: WPARAM, lparam: LP
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detached_display_blocked_while_privacy_topology_is_changing() {
+        let p = PrivacyController::new(PathBuf::from("detached-test.key"), false, None);
+        assert!(p.permits_detached_display());
+        let op = p.inner.op_lock.lock().unwrap();
+        assert!(!p.permits_detached_display());
+        drop(op);
+        assert!(p.permits_detached_display());
+    }
 
     #[test]
     fn choose_virtual_spec_clamps_physical_modes() {

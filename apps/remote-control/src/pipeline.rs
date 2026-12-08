@@ -550,10 +550,12 @@ fn nudge_desktop_composition() -> (u32, u32, u32) {
 
 /// Runs until `sh.stop` is set. Rebuilds everything after a desktop switch,
 /// mode change or error.
-pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: UnboundedSender<Msg>) {
+pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: UnboundedSender<Msg>)
+    -> Result<(), crate::monitors::DisplayUnavailable>
+{
     if let Err(e) = mf::init_thread() {
         log!("media foundation: {e:#}");
-        return;
+        return Ok(());
     }
     let _boost = StreamingBoost::enter();
     let _wlan = crate::wlan::LowLatency::enter();
@@ -571,9 +573,14 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
     // The capture agent between captures, moved to the next target instead of
     // starting a new one (another display: about 0.2 s sooner).
     let mut parked: Option<crate::wgc::Agent> = None;
+    let mut result = Ok(());
     while !sh.stop.load(Ordering::Relaxed) {
         match run_once(cfg, &tx, &sh, &info, &mut quirks, &mut auto, &mut cached_gpu, &mut parked) {
             Ok(()) => last_err.clear(),
+            Err(e) if e.is::<crate::monitors::DisplayUnavailable>() => {
+                result = Err(crate::monitors::DisplayUnavailable);
+                break;
+            }
             Err(e) => {
                 cached_gpu = None;
                 parked = None;
@@ -591,6 +598,7 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
     unsafe {
         SetThreadExecutionState(ES_CONTINUOUS);
     }
+    result
 }
 
 #[derive(Default)]
@@ -1146,6 +1154,11 @@ fn run_once(
     } else {
         open_capture(gpu, &output, desktop.as_deref(), quirks, parked.take())?
     };
+    // GDI captures a rectangle on the combined desktop, not a display-bound
+    // surface. A layout change could put another monitor in that rectangle.
+    if sh.monitors.is_detached() && cap.is_gdi() {
+        return Err(crate::monitors::DisplayUnavailable.into());
+    }
     while !sh.stop.load(Ordering::Relaxed) {
         if let Next::Capture = stream(cfg, tx, sh, info, quirks, auto, gpu, &mut cap, desktop.as_deref(), &display_name)? {
             break;
@@ -1300,7 +1313,7 @@ fn stream(
         width: w as u16,
         height: h as u16,
         encoder: enc.name.clone(),
-        streaming: Streaming { fps: fps.min(255) as u8, max_kbps: max_bps / 1000, can444, yuv444 },
+        streaming: Streaming { fps: fps.min(255) as u8, max_kbps: max_bps / 1000, can444, yuv444, detached_display_supported: true },
     };
     let _ = info.send(info_msg(&enc, can444));
     if let Some(name) = desktop {

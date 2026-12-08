@@ -73,6 +73,14 @@ pub struct ViewArgs {
     /// line (the lobby; with the service, only the service can read the device key).
     #[arg(long)]
     proof_stdin: bool,
+    /// Show only this display, in a window of its own: the Display menu's
+    /// "New window" (the host's display id, see `MonitorDesc::id`).
+    #[arg(long)]
+    display: Option<String>,
+    /// The window that opened this one: a drag past this display's edge is
+    /// handed to the window showing the display the mouse is over.
+    #[arg(long)]
+    parent: Option<isize>,
     /// Close after this many seconds (for tests).
     #[arg(long)]
     seconds: Option<u64>,
@@ -323,6 +331,224 @@ fn session_key(a: &ViewArgs) -> Result<(SecretKey, String)> {
     Ok((session, proof))
 }
 
+/// The hello's virtual display part, asking for the display this window was
+/// popped out for (if any) instead of the last one this device watched.
+fn hello_vdisplay(device: &str, read_only: bool) -> crate::proto::VdisplayHello {
+    let mut hello = crate::quality::build_vdisp_hello(device, read_only);
+    if let Some(display) = window::pinned_display() {
+        hello.last_display_id = display;
+    }
+    hello
+}
+
+/// What a window popped out of this one needs to start a session of its own.
+struct DetachSpec {
+    device: String,
+    key: PathBuf,
+    addr: Vec<SocketAddr>,
+    via: Vec<RelayUrl>,
+    relay: Vec<RelayUrl>,
+    no_public: bool,
+    relay_only: bool,
+    read_only: bool,
+    lobby_issuer: Option<EndpointId>,
+}
+
+static DETACH: std::sync::OnceLock<DetachSpec> = std::sync::OnceLock::new();
+
+/// Opens an independent display window starting on `display`, as a second
+/// `view` process with its own ephemeral session key and proof. Never switches
+/// the main window or hijacks focus to another existing display window.
+pub fn detach_display(display: String, label: String) {
+    if !can_detach_display() || display.is_empty() {
+        return;
+    }
+    let (_, monitors) = window::monitors_list();
+    if !monitors.iter().any(|m| m.id == display) {
+        return;
+    }
+    // Guard only against accidental rapid double-click while a window for this
+    // display is still connecting.
+    let mut slots = OPENING.lock().unwrap_or_else(|e| e.into_inner());
+    if slots.iter().any(|id| id == &display) || window::opening_ids().iter().any(|id| id == &display) {
+        return;
+    }
+    slots.push(display.clone());
+    drop(slots);
+    let hold = Opening(display.clone());
+    if std::thread::Builder::new()
+        .name("pop-out".into())
+        .spawn(move || {
+            let hold = hold;
+            if let Err(e) = detach_in(&hold.0, &label) {
+                log!("open a display window: {e:#}");
+                window::mark_failed(&hold.0);
+            }
+        })
+        .is_err()
+    {
+        window::mark_failed(&display);
+    }
+}
+
+static OPENING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static HOST_POPOUTS: AtomicBool = AtomicBool::new(false);
+
+struct Opening(String);
+impl Drop for Opening {
+    fn drop(&mut self) {
+        OPENING.lock().unwrap_or_else(|e| e.into_inner()).retain(|id| id != &self.0);
+        crate::toolbar::refresh();
+    }
+}
+
+pub fn pending_popouts() -> Vec<String> {
+    OPENING.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub fn can_detach_display() -> bool {
+    DETACH.get().is_some() && HOST_POPOUTS.load(Ordering::Acquire)
+}
+
+/// A display id as part of a file name: the host's device names carry `\`.
+fn file_safe(id: &str) -> String {
+    id.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).take(64).collect()
+}
+
+/// A lobby session must ask its own node for the live route and for a proof of
+/// a *new* ephemeral key. Never use the local settings key as a fallback.
+fn lobby_popout(spec: &'static DetachSpec, issuer: EndpointId) -> Result<(DialPlan, SecretKey, String)> {
+    // pipe::call bounds busy-pipe retries, not a stalled reply on an open
+    // handle. Keep the user-facing deadline independent and bound stragglers.
+    use std::sync::atomic::AtomicUsize;
+    static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+    struct Permit;
+    impl Drop for Permit {
+        fn drop(&mut self) { IN_FLIGHT.fetch_sub(1, Ordering::Relaxed); }
+    }
+    IN_FLIGHT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 4).then_some(n + 1))
+        .map_err(|_| anyhow!("local node is busy opening other display windows"))?;
+    let permit = Permit;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new().name("popout-node".into()).spawn(move || {
+        let _permit = permit;
+        let result = (|| {
+            let wait = Duration::from_millis(500);
+            let reply = crate::node::call_here_with_wait(&format!("dial\t{}", spec.device), wait)?;
+            let plan = parse_dial_reply(&reply).ok_or_else(|| anyhow!("local node did not return a route"))?;
+            let key = SecretKey::generate();
+            let reply = crate::node::call_here_with_wait(&format!("proof\t{}", key.public()), wait)?;
+            let proof = reply.strip_prefix("ok\t").map(str::trim).filter(|p| !p.is_empty())
+                .ok_or_else(|| anyhow!("local node did not issue a session proof"))?;
+            if !same_popout_issuer(key.public(), proof, issuer) {
+                bail!("display session proof does not match the parent device");
+            }
+            Ok((plan, key, proof.to_owned()))
+        })();
+        let _ = tx.send(result);
+    })?;
+    rx.recv_timeout(Duration::from_secs(4)).map_err(|_| anyhow!("local node did not answer in time"))?
+}
+
+fn same_popout_issuer(session: EndpointId, proof: &str, issuer: EndpointId) -> bool {
+    !proof.is_empty() && crate::ident::identify(session, proof).is_ok_and(|id| id == issuer)
+}
+
+fn detach_in(display: &str, label: &str) -> Result<()> {
+    use std::io::Write;
+    let Some(spec) = DETACH.get() else { bail!("no session to open a window from") };
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // Pass the base host name; the detached window dynamically appends its
+    // currently selected display label in `window::name()`.
+    let title = if window::name().is_empty() {
+        label.to_string()
+    } else {
+        window::name()
+    };
+    let mut args: Vec<String> = vec![
+        "view".into(),
+        spec.device.clone(),
+        "--display".into(),
+        display.into(),
+        "--name".into(),
+        title.clone(),
+        "--key".into(),
+        spec.key.display().to_string(),
+    ];
+    args.extend(["--parent".into(), window::this_window().to_string()]);
+    if spec.read_only || !window::input() {
+        args.push("--view-only".into());
+    }
+    let signed = spec.lobby_issuer.map(|issuer| lobby_popout(spec, issuer)).transpose()?;
+    let (addr, via, relay, no_public) = match &signed {
+        Some((plan, _, _)) => {
+            args.push("--proof-stdin".into());
+            (&plan.addrs, &plan.via, &plan.own, spec.no_public || !plan.public)
+        }
+        None => (&spec.addr, &spec.via, &spec.relay, spec.no_public),
+    };
+    for a in addr {
+        args.extend(["--addr".into(), a.to_string()]);
+    }
+    for v in via.iter().filter(|v| !no_public || net::public_index(v).is_none()) {
+        args.extend(["--via".into(), v.to_string()]);
+    }
+    for r in relay.iter().filter(|r| !no_public || net::public_index(r).is_none()) {
+        args.extend(["--relay".into(), r.to_string()]);
+    }
+    if no_public {
+        args.push("--no-public".into());
+    }
+    if spec.relay_only {
+        args.push("--relay-only".into());
+    }
+    if window::is_closed() {
+        bail!("parent window closed");
+    }
+    log!("a window for {title} ({label}): {}", args.join(" "));
+    // The window's own output goes to `popout-<display>.log`, as the lobby's
+    // windows have theirs: a window that dies at once leaves the reason there,
+    // and a second display's window does not truncate the first one's.
+    let name = format!("popout-{}.log", file_safe(display));
+    let mut out = std::fs::File::create(spec.key.with_file_name(name))?;
+    let spawned = std::process::Command::new(crate::install::live_exe()?)
+        .args(&args)
+        .stdin(if signed.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() })
+        .stdout(std::process::Stdio::from(out.try_clone()?))
+        .stderr(std::process::Stdio::from(out.try_clone()?))
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(e) => {
+            let _ = writeln!(out, "spawn failed: {e:#}");
+            return Err(e.into());
+        }
+    };
+    if let Some((_, key, proof)) = signed {
+        let write_res = (|| -> Result<()> {
+            let mut input = child.stdin.take().ok_or_else(|| anyhow!("missing proof pipe"))?;
+            let hex: String = key.to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+            writeln!(input, "{hex}\n{proof}")?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+    }
+    {
+        use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
+        unsafe {
+            let _ = AllowSetForegroundWindow(child.id());
+        }
+    }
+    window::track_detached(display.to_string(), child);
+    Ok(())
+}
+
 pub fn run(a: ViewArgs) -> Result<()> {
     let key = a.key.clone().unwrap_or_else(net::default_key_path);
     crate::i18n::init_from_key(&key);
@@ -357,7 +583,7 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
     crate::quality::connect(plain_tx.clone());
     crate::quality::set_streaming(
         (2560, 1440),
-        crate::proto::Streaming { fps: 120, max_kbps: 25_000, can444: true, yuv444: false },
+        crate::proto::Streaming { fps: 120, max_kbps: 25_000, can444: true, yuv444: false, detached_display_supported: false },
     );
     let _ = crate::audio::config::start("preview-device");
     crate::audio::config::connect(plain_tx);
@@ -844,6 +1070,31 @@ fn run_inner(a: &ViewArgs) -> Result<()> {
     let t_start = Instant::now();
     crate::term::set_session(a.id, &a.name.clone().unwrap_or_else(|| a.id.fmt_short().to_string()));
     status("connecting");
+    // A window popped out of another one shows that display alone and opens no
+    // further windows; the one it came from opens sessions to the same host.
+    let (secret, proof) = session_key(a)?;
+    window::set_parent(a.parent.unwrap_or(0));
+    if let Some(display) = a.display.clone() {
+        window::set_detached(&display);
+    } else {
+        let _ = DETACH.set(DetachSpec {
+            device: a.id.to_string(),
+            key: a.key.clone().unwrap_or_else(net::default_key_path),
+            addr: a.addr.clone(),
+            via: a.via.clone(),
+            relay: a.relay.clone(),
+            no_public: a.no_public,
+            relay_only: a.relay_only,
+            read_only: a.view_only,
+            lobby_issuer: if a.proof_stdin {
+                if proof.is_empty() { bail!("missing lobby session proof") }
+                Some(crate::ident::identify(secret.public(), &proof)?)
+            } else { None },
+        });
+    }
+    // Every window of this device takes the picture the others chose: that
+    // choice is the device's line, so each window only watches that file.
+    crate::quality::follow_shared(a.id.to_string());
     // Whether HEVC (and its 4:4:4) decodes here, found out while connecting.
     let hevc = std::thread::spawn(|| -> Result<u8> {
         mf::init_thread()?;
@@ -851,7 +1102,6 @@ fn run_inner(a: &ViewArgs) -> Result<()> {
         Decoder::available(&gpu.device, Codec::Hevc)?;
         Ok(CAN_HEVC | if Decoder::can_444(&gpu.device) { CAN_HEVC444 } else { 0 })
     });
-    let (secret, proof) = session_key(a)?;
     crate::cc::set_pacing_gain(a.floor_pacing);
     let mut link = Link::new(a, secret, proof.clone());
     let mut relay_only = a.relay_only || (!link.own().is_empty() && crate::quality::saved(&a.id.to_string()).relay_only);
@@ -915,7 +1165,7 @@ fn run_inner(a: &ViewArgs) -> Result<()> {
                 0
             }
             Err(_) => 0,
-        } | crate::proto::CAN_NO_WINDOWS;
+        } | crate::proto::CAN_NO_WINDOWS | if a.display.is_some() { crate::proto::CAN_DETACHED_DISPLAY } else { 0 };
         run_connected(&rt, a, Route { link, ep: ep.clone(), target, relay_only }, &conn, t_start, caps, proof)
     });
     rt.block_on(async {
@@ -957,6 +1207,11 @@ impl Route {
     }
 }
 
+/// Whether the display a window was pinned to is still one of the host's.
+fn still_there(list: &[crate::proto::MonitorDesc], pinned: &str) -> bool {
+    list.iter().any(|m| m.id == pinned)
+}
+
 fn is_handoff_close(conn: &Connection) -> bool {
     matches!(
         conn.close_reason(),
@@ -975,6 +1230,7 @@ fn terminal_close_code(reason: &ConnectionError) -> Option<u32> {
                 | net::CLOSE_LOCKED
                 | net::CLOSE_DISCONNECTED
                 | net::CLOSE_STOPPED
+                | crate::proto::CLOSE_DISPLAY_UNAVAILABLE
                 // Asked its user again and got no answer: asking once more
                 // would only pop the question up again.
                 | net::CLOSE_NO_ANSWER
@@ -1005,6 +1261,7 @@ enum Rejoin {
 /// closed with a reason of its own (refused, busy, locked, 断开, stopped,
 /// shutting down...) is not, and neither is a close from this side.
 fn rejoin_for(reason: &ConnectionError, silent: bool) -> Option<Rejoin> {
+    if terminal_close_code(reason) == Some(crate::proto::CLOSE_DISPLAY_UNAVAILABLE) { return None; }
     if silent {
         return Some(Rejoin::Lost);
     }
@@ -1042,6 +1299,7 @@ fn spawn_ctrl_read(
             *sh.last_heard.lock().unwrap() = Instant::now();
             match m {
                 Msg::Info { width, height, encoder, streaming: s } => {
+                    HOST_POPOUTS.store(s.detached_display_supported, Ordering::Release);
                     log!(
                         "host streams {width}x{height} at up to {} fps and {:.1} Mbps, {}",
                         s.fps,
@@ -1082,7 +1340,16 @@ fn spawn_ctrl_read(
                         .map(|m| format!("{} {}x{} at ({}, {})", m.name, m.width, m.height, m.x, m.y))
                         .collect();
                     log!("host displays: {} (streaming {})", names.join("; "), current as u32 + 1);
-                    window::set_monitors(current as usize, &list);
+                    match window::pinned_display() {
+                        Some(pin) if !still_there(&list, &pin) => {
+                            // Its display is gone (a virtual one was closed, or a
+                            // monitor was unplugged): the host would show this
+                            // window some other display, so close instead.
+                            log!("display {pin} is gone; closing this window");
+                            window::disconnect();
+                        }
+                        _ => window::set_monitors(current as usize, &list),
+                    }
                 }
                 m @ (Msg::CursorShape { .. } | Msg::CursorUse { .. } | Msg::CursorHidden) => window::remote_cursor(m),
                 Msg::CursorPos { visible, x, y } => {
@@ -1138,7 +1405,7 @@ fn spawn_ctrl_read(
                         c.on_offer(seq);
                     }
                 }
-                Msg::HostAudioState { volume, muted } => {
+                Msg::HostAudioState { volume, muted } if !window::detached() => {
                     crate::audio::config::on_host_audio_state(volume, muted);
                 }
                 Msg::Windows { list } => {
@@ -1338,17 +1605,20 @@ fn run_connected(
     }
     let init_screen = crate::quality::screen();
     crate::quality::connect(plain_tx.clone());
-    let _init_audio = crate::audio::config::start(&a.id.to_string());
-    crate::audio::config::connect(plain_tx.clone());
+    let primary = a.display.is_none();
+    if primary {
+        crate::audio::config::start(&id);
+        crate::audio::config::connect(plain_tx.clone());
+    }
     let (audio_tx, audio_rx) = mpsc::unbounded_channel::<bytes::Bytes>();
     let audio_stop = Arc::new(AtomicBool::new(false));
     let audio_reset = Arc::new(AtomicBool::new(false));
-    let audio_player = {
+    let audio_player = if primary {
         let (stop, reset) = (audio_stop.clone(), audio_reset.clone());
-        std::thread::Builder::new().name("audio-play".into()).spawn(move || {
+        Some(std::thread::Builder::new().name("audio-play".into()).spawn(move || {
             crate::audio::wasapi::Player::run_with_reset(audio_rx, stop, reset);
-        })?
-    };
+        })?)
+    } else { None };
 
     let frames = Arc::new(FrameQueue::default());
     let counters = Arc::new(Mutex::new(RxCounters::default()));
@@ -1371,11 +1641,11 @@ fn run_connected(
                     caps,
                     proof: proof.clone(),
                     quality: choice.quality(init_screen),
-                    vdisplay: crate::quality::build_vdisp_hello(&id, a.view_only),
+                    vdisplay: hello_vdisplay(&id, a.view_only),
                 };
                 match rt.block_on(async {
                     send.write_all(&hello.encode()).await?;
-                    send.write_all(&Msg::Audio(crate::audio::config::choice()).encode()).await
+                    if primary { send.write_all(&Msg::Audio(crate::audio::config::choice()).encode()).await } else { Ok(()) }
                 }) {
                     Ok(()) => Some((send, recv)),
                     Err(e) => {
@@ -1397,7 +1667,7 @@ fn run_connected(
             sh.paused.store(false, Ordering::SeqCst);
             window::set_privacy_screen(false, String::new(), true);
             let (info_tx, mut info_rx) = mpsc::unbounded_channel::<(u32, u32, String)>();
-            let clip = {
+            let clip = if !primary { None } else {
                 let _rt = rt.enter();
                 match ClipSync::start_clip(&conn, plain_tx.clone(), false, false) {
                     Ok(c) => Some(c),
@@ -1411,12 +1681,12 @@ fn run_connected(
                 .spawn(crate::clipsync::accept_uni_loop(
                     conn.clone(),
                     clip.as_ref().map(Arc::downgrade),
-                    Some(audio_tx.clone()),
+                    primary.then(|| audio_tx.clone()),
                 ))
                 .abort_handle();
             let r_handle = spawn_ctrl_read(rt.handle(), sh.clone(), recv, clip, info_tx);
             let v_handle = rt
-                .spawn(video_rx::run(conn.clone(), frames.clone(), plain_tx.clone(), counters.clone(), make_sim(a), Some(audio_tx.clone())))
+                .spawn(video_rx::run(conn.clone(), frames.clone(), plain_tx.clone(), counters.clone(), make_sim(a), primary.then(|| audio_tx.clone())))
                 .abort_handle();
             let asked = Instant::now();
             let res = rt.block_on(async {
@@ -1500,7 +1770,7 @@ fn run_connected(
     log!("stream {sw}x{sh_}, host encoder {encoder}");
     status("connected");
     let wstate = WindowState::new(ctrl_tx.clone(), (sw, sh_), !a.view_only, a.hook_test);
-    if !a.view_only {
+    if primary && !a.view_only {
         *sh.gamepad.lock().unwrap() = Some(Arc::new(crate::gamepad::GamepadViewer::start(
             ctrl_tx.clone(),
             wstate.focused.clone(),
@@ -1576,6 +1846,7 @@ fn run_connected(
                     Ok(want) if want == route.relay_only => continue,
                     Ok(want) => {
                         log!("route: {}; connecting again", if want { "relay only" } else { "auto" });
+                        HOST_POPOUTS.store(false, Ordering::Release);
                         sh.reconnecting.store(true, Ordering::SeqCst);
                         status("connecting");
                         crate::toolbar::update(
@@ -1609,6 +1880,14 @@ fn run_connected(
                         let silent = sh.silent.load(Ordering::SeqCst);
                         let leaving = sh.quit.load(Ordering::Relaxed) || wstate.closed.load(Ordering::Relaxed);
                         let Some(why_rejoin) = (if leaving { None } else { rejoin_for(&reason, silent) }) else {
+                            if window::detached()
+                                && terminal_close_code(&reason) == Some(crate::proto::CLOSE_DISPLAY_UNAVAILABLE)
+                            {
+                                log!("detached display closed/unavailable; closing window immediately");
+                                status(&format!("closed\t{}", close_text(crate::proto::CLOSE_DISPLAY_UNAVAILABLE)));
+                                window::close();
+                                return;
+                            }
                             let why = if silent { Some(silent_text()) } else { why_closed(&reason) };
                             let Some(why) = why else { return };
                             let since = sh.last_picture.lock().unwrap().map_or(f64::NAN, |t| t.elapsed().as_secs_f64());
@@ -1630,6 +1909,7 @@ fn run_connected(
                                 tr("连接中断，正在重连…", "Connection lost, reconnecting…")
                             }
                         };
+                        HOST_POPOUTS.store(false, Ordering::Release);
                         sh.reconnecting.store(true, Ordering::SeqCst);
                         status("connecting");
                         crate::toolbar::update(crate::toolbar::Tone::Fair, text.into(), vec![], true);
@@ -1728,11 +2008,11 @@ fn run_connected(
                         caps,
                         proof: proof.clone(),
                         quality,
-                        vdisplay: crate::quality::build_vdisp_hello(&dev_id, view_only),
+                        vdisplay: hello_vdisplay(&dev_id, view_only),
                     };
                     if let Err(e) = async {
                         new_send.write_all(&hello.encode()).await?;
-                        new_send.write_all(&Msg::Audio(crate::audio::config::choice()).encode()).await
+                        if primary { new_send.write_all(&Msg::Audio(crate::audio::config::choice()).encode()).await } else { Ok(()) }
                     }
                     .await
                     {
@@ -1750,17 +2030,17 @@ fn run_connected(
                     sh.paused.store(false, Ordering::SeqCst);
                     window::set_privacy_screen(false, String::new(), true);
                     let (info_tx, mut info_rx) = mpsc::unbounded_channel::<(u32, u32, String)>();
-                    let new_clip = match ClipSync::start_clip(&new_conn, plain_tx.clone(), false, false) {
+                    let new_clip = if !primary { None } else { match ClipSync::start_clip(&new_conn, plain_tx.clone(), false, false) {
                         Ok(c) => Some(c),
                         Err(e) => {
                             log!("clipboard sharing off: {e:#}");
                             None
                         }
-                    };
+                    }};
                     let new_uni = tokio::spawn(crate::clipsync::accept_uni_loop(
                         new_conn.clone(),
                         new_clip.as_ref().map(Arc::downgrade),
-                        Some(audio_tx.clone()),
+                        primary.then(|| audio_tx.clone()),
                     ))
                     .abort_handle();
                     let new_read = spawn_ctrl_read(&rt_handle, sh.clone(), new_recv, new_clip, info_tx);
@@ -1772,7 +2052,7 @@ fn run_connected(
                         plain_tx.clone(),
                         counters.clone(),
                         sim,
-                        Some(audio_tx.clone()),
+                        primary.then(|| audio_tx.clone()),
                     ))
                     .abort_handle();
                     let info_deadline = Instant::now() + Duration::from_secs(10);
@@ -1876,7 +2156,8 @@ fn run_connected(
     audio_stop.store(true, Ordering::SeqCst);
     let _ = ctrl_tx.send(Msg::ReleaseAll);
     let _ = render.join();
-    let _ = audio_player.join();
+    if let Some(player) = audio_player { let _ = player.join(); }
+    window::close_all_detached(Duration::from_millis(1500));
     let final_conn = sh.active_conn.lock().unwrap().clone();
     let final_ep = sh.active_ep.lock().unwrap().clone();
     rt.block_on(async {
@@ -1906,6 +2187,7 @@ fn silent_text() -> &'static str {
 pub fn close_text(code: u32) -> &'static str {
     match code {
         net::CLOSE_NOT_MET => tr("对方不认识本机，先贴对方的连接码", "Not paired yet — enter their connection code first"),
+        crate::proto::CLOSE_DISPLAY_UNAVAILABLE => tr("目标显示器不可用", "Target display unavailable"),
         net::CLOSE_BUSY => tr("对方正被别的设备控制", "Remote PC is being controlled by another device"),
         net::CLOSE_SHUTDOWN => tr("对方在重启或关机", "Remote PC is restarting or shutting down"),
         net::CLOSE_STOPPED => tr("对方关闭了软件", "Remote PC closed the app"),
@@ -2743,6 +3025,20 @@ fn drain_stale_inputs_for_reconnect(
 mod tests {
     use super::*;
 
+    #[test]
+    fn popout_requires_a_new_session_proof_from_the_parent_device() {
+        let owner = SecretKey::from_bytes(&[1; 32]);
+        let unrelated = SecretKey::from_bytes(&[2; 32]);
+        let parent = SecretKey::from_bytes(&[3; 32]).public();
+        let child = SecretKey::from_bytes(&[4; 32]).public();
+        let parent_proof = crate::ident::issue(&owner, parent);
+        let child_proof = crate::ident::issue(&owner, child);
+        assert!(same_popout_issuer(child, &child_proof, owner.public()));
+        assert!(!same_popout_issuer(child, &parent_proof, owner.public()));
+        assert!(!same_popout_issuer(child, &crate::ident::issue(&unrelated, child), owner.public()));
+        assert!(!same_popout_issuer(child, "", owner.public()));
+    }
+
     fn decode_wire(mut buf: &[u8]) -> Vec<Msg> {
         let mut out = Vec::new();
         while !buf.is_empty() {
@@ -2751,6 +3047,23 @@ mod tests {
             buf = &buf[4 + len..];
         }
         out
+    }
+
+    #[test]
+    fn a_pinned_window_closes_only_when_its_display_is_gone() {
+        let mon = |id: &str| crate::proto::MonitorDesc {
+            name: id.into(),
+            id: id.into(),
+            width: 1920,
+            height: 1080,
+            hz: 60,
+            is_virtual: true,
+            slot: 1,
+            ..Default::default()
+        };
+        assert!(still_there(&[mon("\\.\\DISPLAY1"), mon("virt-1")], "virt-1"));
+        assert!(!still_there(&[mon("\\.\\DISPLAY1")], "virt-1"));
+        assert!(!still_there(&[], "virt-1"));
     }
 
     #[test]

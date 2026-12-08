@@ -184,26 +184,23 @@ fn load(device: &str) -> Option<Choice> {
     text.lines().filter_map(Choice::parse).find(|(d, _)| *d == device).map(|(_, c)| c)
 }
 
-fn store(device: &str, choice: &Choice) -> std::io::Result<()> {
+fn store(device: &str, choice: &Choice) -> anyhow::Result<()> {
     if cfg!(feature = "preview") {
         return Ok(());
     }
     let path = path();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut out: String = text
-        .lines()
-        .filter(|l| Choice::parse(l).is_some_and(|(d, _)| d != device))
-        .map(|l| format!("{l}\n"))
-        .collect();
-    if *choice != Choice::default() {
-        out += &format!("{}\n", choice.line(device));
-    }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    std::fs::write(&tmp, out)?;
-    std::fs::rename(&tmp, &path)
+    crate::store::update_locked(&path, |current| {
+        let text = current.unwrap_or_default();
+        let mut out: String = text
+            .lines()
+            .filter(|l| Choice::parse(l).is_some_and(|(d, _)| d != device))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        if *choice != Choice::default() {
+            out += &format!("{}\n", choice.line(device));
+        }
+        Some(out.into_bytes())
+    })
 }
 
 fn screen_of(m: HMONITOR) -> Screen {
@@ -377,37 +374,38 @@ pub fn save_vdisp_pref(device: &str, f: impl FnOnce(&mut VdisplayPref)) {
     if cfg!(feature = "preview") {
         return;
     }
-    let mut p = vdisp_pref(device);
-    let before = p.clone();
-    f(&mut p);
-    if p == before {
-        return;
-    }
     let path = vdisp_pref_path();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut out: String = text
-        .lines()
-        .filter(|l| parse_vdisp_pref_line(l).is_some_and(|(d, _)| d != device))
-        .map(|l| format!("{l}\n"))
-        .collect();
-    let clean_id = p.last_display_id.replace(['\t', '\r', '\n'], "");
-    out += &format!(
-        "{device}\t{clean_id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-        p.has_auto as u8,
-        p.auto_mode as u8,
-        p.custom_w,
-        p.custom_h,
-        p.custom_hz,
-        p.auto_privacy as u8,
-        p.lock_on_disconnect as u8
-    );
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    if std::fs::write(&tmp, out).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
-    }
+    let _ = crate::store::update_locked(&path, |current| {
+        let text = current.unwrap_or_default();
+        let mut p = text
+            .lines()
+            .filter_map(parse_vdisp_pref_line)
+            .find(|(d, _)| *d == device)
+            .map(|(_, p)| p)
+            .unwrap_or_default();
+        let before = p.clone();
+        f(&mut p);
+        if p == before {
+            return None;
+        }
+        let mut out: String = text
+            .lines()
+            .filter(|l| parse_vdisp_pref_line(l).is_some_and(|(d, _)| d != device))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let clean_id = p.last_display_id.replace(['\t', '\r', '\n'], "");
+        out += &format!(
+            "{device}\t{clean_id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            p.has_auto as u8,
+            p.auto_mode as u8,
+            p.custom_w,
+            p.custom_h,
+            p.custom_hz,
+            p.auto_privacy as u8,
+            p.lock_on_disconnect as u8
+        );
+        Some(out.into_bytes())
+    });
 }
 
 pub fn build_vdisp_hello(device: &str, read_only: bool) -> VdisplayHello {
@@ -540,6 +538,62 @@ pub fn follow_window(hwnd: HWND) {
     }
 }
 
+/// Every window of a device takes the picture its siblings chose: the choice
+/// is kept in the device's line, so a window only has to watch that file and
+/// ask its own host session for the same picture.
+pub fn follow_shared(device: String) {
+    std::thread::Builder::new()
+        .name("follow-picture".into())
+        .spawn(move || {
+            let mut seen = stamp();
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(1200));
+                let now = stamp();
+                if now == seen {
+                    continue;
+                }
+                seen = now;
+                if reload(&device) {
+                    crate::toolbar::refresh();
+                }
+            }
+        })
+        .ok();
+}
+
+/// When the file last changed, to notice a choice made in another window.
+fn stamp() -> Option<std::time::SystemTime> {
+    std::fs::metadata(path()).and_then(|m| m.modified()).ok()
+}
+
+/// The file's picture is not this window's: one of the four settings the
+/// windows share differs. 线路 is not one of them: a window keeps its route.
+fn takes(now: &Choice, file: &Choice) -> bool {
+    now.res != file.res || now.fps != file.fps || now.mbps != file.mbps || now.sharp != file.sharp
+}
+
+/// Take the file's picture and ask the host for it. A device without a line is
+/// back at the defaults, which is a choice too.
+fn reload(device: &str) -> bool {
+    let want = load(device).unwrap_or_default();
+    let mut g = STATE.lock().unwrap();
+    let Some(s) = g.as_mut() else { return false };
+    // The command line said what this window shows: it is not in the file.
+    if !s.save {
+        return false;
+    }
+    if !takes(&s.choice, &want) {
+        return false;
+    }
+    s.choice.res = want.res;
+    s.choice.fps = want.fps;
+    s.choice.mbps = want.mbps;
+    s.choice.sharp = want.sharp;
+    log!("picture: the same as the other windows: {:?}", s.choice);
+    send(s);
+    true
+}
+
 /// The host said what it streams now (`Msg::Info`).
 pub fn set_streaming(size: (u32, u32), streaming: Streaming) {
     if let Some(s) = STATE.lock().unwrap().as_mut() {
@@ -588,6 +642,17 @@ mod tests {
         let before_line = Choice { sharp: true, ..before_sharp };
         assert_eq!(Choice::parse("abc\t720\t30\t5\t1"), Some(("abc", before_line)));
         assert_eq!(Choice::parse("abc\t720\t30\t5\t1\t2"), None);
+    }
+
+    #[test]
+    fn a_picture_from_another_window_leaves_the_route_alone() {
+        let mine = Choice { res: Res::Short(1080), fps: 60, mbps: 20, sharp: true, relay_only: true };
+        assert!(!takes(&mine, &mine));
+        assert!(!takes(&mine, &Choice { relay_only: false, ..mine }), "线路 is each window's own");
+        assert!(takes(&mine, &Choice { fps: 30, ..mine }));
+        assert!(takes(&mine, &Choice { sharp: false, ..mine }));
+        assert!(takes(&mine, &Choice { res: Res::Native, ..mine }));
+        assert!(takes(&mine, &Choice { mbps: 5, ..mine }));
     }
 
     #[test]
