@@ -1174,6 +1174,10 @@ impl EndpointInner {
             direct_addr_update_state,
             transports_network_change,
             direct_addr_done_rx,
+            #[cfg(not(wasm_browser))]
+            last_qad_v4: None,
+            #[cfg(not(wasm_browser))]
+            last_qad_v6: None,
             call_notify_quic_network_change: None,
         };
         // Initialize addresses
@@ -1579,6 +1583,14 @@ struct Actor {
     /// Indicates the direct addr update state.
     direct_addr_update_state: DirectAddrUpdateState,
     direct_addr_done_rx: mpsc::Receiver<()>,
+    /// remote-control patch (see PATCHES.md): last known valid QAD reflexive addresses
+    /// keyed by the local bound UDP port so transient QAD timeouts (e.g. 5-minute full
+    /// `net_report` reset over high-RTT overseas relays) do not wipe working public
+    /// addresses and emit QNT `REMOVE_ADDRESS` while local interfaces and ports are unchanged.
+    #[cfg(not(wasm_browser))]
+    last_qad_v4: Option<(u16, std::net::SocketAddrV4, bool)>,
+    #[cfg(not(wasm_browser))]
+    last_qad_v6: Option<(u16, std::net::SocketAddrV6)>,
     /// Polling state for [`Actor::notify_quic_network_change`].
     ///
     /// When a network change is detected but no default route is available yet,
@@ -1777,6 +1789,11 @@ impl Actor {
         debug!(is_major, "link change detected");
 
         if is_major {
+            #[cfg(not(wasm_browser))]
+            {
+                self.last_qad_v4 = None;
+                self.last_qad_v6 = None;
+            }
             if let Err(err) = self.transports_network_change.rebind() {
                 warn!("failed to rebind transports: {err:?}");
             }
@@ -1964,42 +1981,92 @@ impl Actor {
                 .or_insert((DirectAddrType::Portmapped, None));
         }
 
-        // Next add STUN addresses from the net_report report.
-        if let Some(net_report_report) = net_report_report {
-            if let Some(global_v4) = net_report_report.global_v4 {
-                addrs
-                    .entry(global_v4.into())
-                    .or_insert((DirectAddrType::Qad, None));
+        // Next add STUN/QAD addresses from the net_report report, preserving the last valid
+        // reflexive address for the same bound local UDP port when a transient report omits
+        // QAD (e.g. overseas QAD probe timeout on 5-minute full net_report reset) and the
+        // local interface family is still present.
+        let netmon_state = self.local_interfaces_watcher.get();
+        let mut local_v4_port = None;
+        let mut local_v6_port = None;
+        for addr in self.sock.ip_local_addrs() {
+            if addr.is_ipv4() && local_v4_port.is_none() {
+                local_v4_port = Some(addr.port());
+            } else if addr.is_ipv6() && local_v6_port.is_none() {
+                local_v6_port = Some(addr.port());
+            }
+        }
 
-                // If they're behind a hard NAT and are using a fixed
-                // port locally, assume they might've added a static
-                // port mapping on their router to the same explicit
-                // port that we are running with. Worst case it's an invalid candidate mapping.
-                let port = self.sock.ip_bind_addrs().iter().find_map(|addr| {
-                    if addr.port() != 0 {
-                        Some(addr.port())
-                    } else {
-                        None
-                    }
-                });
-
-                if let Some(port) = port
-                    && net_report_report
-                        .mapping_varies_by_dest()
-                        .unwrap_or_default()
+        let effective_qad_v4 = if let Some(global_v4) = net_report_report.and_then(|r| r.global_v4) {
+            let varies = net_report_report
+                .and_then(|r| r.mapping_varies_by_dest())
+                .unwrap_or_default();
+            self.last_qad_v4 = local_v4_port.map(|port| (port, global_v4, varies));
+            Some((global_v4, varies))
+        } else if netmon_state.have_v4 {
+            match (local_v4_port, self.last_qad_v4) {
+                (Some(cur_port), Some((saved_port, global_v4, varies)))
+                    if cur_port == saved_port =>
                 {
-                    let mut addr = global_v4;
-                    addr.set_port(port);
-                    addrs
-                        .entry(addr.into())
-                        .or_insert((DirectAddrType::Qad4LocalPort, None));
+                    Some((global_v4, varies))
+                }
+                _ => {
+                    self.last_qad_v4 = None;
+                    None
                 }
             }
-            if let Some(global_v6) = net_report_report.global_v6 {
+        } else {
+            self.last_qad_v4 = None;
+            None
+        };
+
+        if let Some((global_v4, varies)) = effective_qad_v4 {
+            addrs
+                .entry(global_v4.into())
+                .or_insert((DirectAddrType::Qad, None));
+
+            // If they're behind a hard NAT and are using a fixed
+            // port locally, assume they might've added a static
+            // port mapping on their router to the same explicit
+            // port that we are running with. Worst case it's an invalid candidate mapping.
+            let port = self.sock.ip_bind_addrs().iter().find_map(|addr| {
+                if addr.port() != 0 {
+                    Some(addr.port())
+                } else {
+                    None
+                }
+            });
+
+            if let Some(port) = port && varies {
+                let mut addr = global_v4;
+                addr.set_port(port);
                 addrs
-                    .entry(global_v6.into())
-                    .or_insert((DirectAddrType::Qad, None));
+                    .entry(addr.into())
+                    .or_insert((DirectAddrType::Qad4LocalPort, None));
             }
+        }
+
+        let effective_qad_v6 = if let Some(global_v6) = net_report_report.and_then(|r| r.global_v6) {
+            self.last_qad_v6 = local_v6_port.map(|port| (port, global_v6));
+            Some(global_v6)
+        } else if netmon_state.have_v6 {
+            match (local_v6_port, self.last_qad_v6) {
+                (Some(cur_port), Some((saved_port, global_v6))) if cur_port == saved_port => {
+                    Some(global_v6)
+                }
+                _ => {
+                    self.last_qad_v6 = None;
+                    None
+                }
+            }
+        } else {
+            self.last_qad_v6 = None;
+            None
+        };
+
+        if let Some(global_v6) = effective_qad_v6 {
+            addrs
+                .entry(global_v6.into())
+                .or_insert((DirectAddrType::Qad, None));
         }
 
         self.collect_local_addresses(&mut addrs);
@@ -3001,5 +3068,111 @@ mod tests {
 
         // TODO: could remove the addresses again, send, add it back and see it recover.
         // But we don't have that much private access to the RemoteMap.  This will do for now.
+    }
+
+    #[cfg(not(wasm_browser))]
+    #[tokio::test]
+    async fn qad_address_preserved_across_transient_empty_net_report() {
+        use std::net::SocketAddr;
+        use crate::endpoint::DirectAddrType;
+        use crate::net_report;
+        use super::{ActorMessage, UpdateReason};
+
+        let secret_key = SecretKey::from_bytes(&[7u8; 32]);
+        let sock = socket_ep(secret_key).await.unwrap();
+        // Let the actor task enter its select loop and finish its initial tick.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let qad_v4_1: SocketAddrV4 = "219.140.109.106:52299".parse().unwrap();
+        let qad_v4_2: SocketAddrV4 = "219.140.109.106:53000".parse().unwrap();
+
+        // 1. Healthy net_report discovers public QAD IPv4 address.
+        let mut r1 = net_report::Report::default();
+        r1.udp_v4 = true;
+        r1.global_v4 = Some(qad_v4_1);
+        sock.sock
+            .net_report
+            .set((Some(r1), UpdateReason::Periodic))
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut w = sock.ip_addrs();
+            loop {
+                let addrs = w.get();
+                if addrs
+                    .iter()
+                    .any(|a| a.addr == SocketAddr::V4(qad_v4_1) && a.typ == DirectAddrType::Qad)
+                {
+                    break;
+                }
+                w.updated().await.unwrap();
+            }
+        })
+        .await
+        .expect("initial QAD v4 address should appear in direct addrs");
+
+        // 2. Simulate 5-minute full net_report where overseas QAD probe times out (global_v4 = None)
+        // while local interfaces and bound UDP port did not change.
+        let r_empty = net_report::Report::default();
+        sock.sock
+            .net_report
+            .set((Some(r_empty.clone()), UpdateReason::Periodic))
+            .unwrap();
+        // Give the actor loop a moment to process the updated net_report.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let addrs_after_timeout = sock.ip_addrs().get();
+        assert!(
+            addrs_after_timeout
+                .iter()
+                .any(|a| a.addr == SocketAddr::V4(qad_v4_1) && a.typ == DirectAddrType::Qad),
+            "transient empty net_report must NOT wipe valid QAD v4 address; got: {addrs_after_timeout:?}"
+        );
+
+        // 3. Major network change invalidates cached QAD address.
+        sock.actor_sender
+            .send(ActorMessage::ForceNetworkChange(true))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        sock.sock
+            .net_report
+            .set((Some(r_empty), UpdateReason::LinkChangeMajor))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut w = sock.ip_addrs();
+            loop {
+                let addrs = w.get();
+                if !addrs.iter().any(|a| a.addr == SocketAddr::V4(qad_v4_1)) {
+                    break;
+                }
+                w.updated().await.unwrap();
+            }
+        })
+        .await
+        .expect("major network change should invalidate cached QAD v4 address");
+
+        // 4. Fresh net_report populates the new QAD address.
+        let mut r2 = net_report::Report::default();
+        r2.udp_v4 = true;
+        r2.global_v4 = Some(qad_v4_2);
+        sock.sock
+            .net_report
+            .set((Some(r2), UpdateReason::Periodic))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut w = sock.ip_addrs();
+            loop {
+                let addrs = w.get();
+                if addrs
+                    .iter()
+                    .any(|a| a.addr == SocketAddr::V4(qad_v4_2) && a.typ == DirectAddrType::Qad)
+                {
+                    break;
+                }
+                w.updated().await.unwrap();
+            }
+        })
+        .await
+        .expect("new QAD v4 address should appear after recovery");
     }
 }
