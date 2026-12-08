@@ -1012,6 +1012,22 @@ impl VirtualDisplayManager {
         })
     }
 
+    /// Strict, idempotent teardown of the temporary monitor owned by a privacy
+    /// transition. Keep the record on driver error so a recovery attempt can retry.
+    pub(crate) fn close_privacy_temporary_if_present(&self, id: &str) -> Result<()> {
+        let _op = self.inner.op_lock.lock().unwrap();
+        let item = self.inner.state.lock().unwrap().displays.iter()
+            .find(|d| d.id.eq_ignore_ascii_case(id)).cloned();
+        let Some(item) = item else { return Ok(()) };
+        if item.kind != DisplayKind::Temporary { bail!("拒绝移除非临时隐私屏: {id}"); }
+        sudo_remove_display(item.guid).context("关闭临时隐私屏失败 / Could not remove temporary privacy display")?;
+        wait_path_removed(item.adapter_luid, item.target_id, Duration::from_millis(1500));
+        self.inner.state.lock().unwrap().displays.retain(|d| d.id != item.id);
+        log!("vdisplay: closed temporary privacy display {}", item.id);
+        self.notify();
+        Ok(())
+    }
+
     pub fn close_by_id(&self, id: &str) -> Result<VirtualDisplayInfo> {
         let _op = self.inner.op_lock.lock().unwrap();
         let removed = {

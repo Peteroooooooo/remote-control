@@ -5982,6 +5982,87 @@ mod handoff_tests {
         d
     }
 
+    /// A remembered host starts a fresh node on a new UDP port. Its controller
+    /// stays up; no relay, discovery broadcast, second paste or manual retry.
+    /// This is a two-endpoint meet test, not a WAN/video or OS-reboot test.
+    #[test]
+    fn remembered_host_cold_restart_new_port_reconnects_without_new_code() {
+        let dir = temp_dir("cold-restart-new-port");
+        let opts = |name: &str| {
+            let mut o = host::HostArgs::defaults().node_options(false);
+            o.key = dir.join(name).join("device.key");
+            o.lan = false;
+            o.manage_vdisplays = false;
+            o
+        };
+        for name in ["controller", "host"] {
+            let path = dir.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
+        }
+        let runtime = || tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let controller_rt = runtime();
+        let host_rt = runtime();
+        let c = controller_rt.block_on(Node::start(opts("controller"))).unwrap();
+        let h = host_rt.block_on(Node::start(opts("host"))).unwrap();
+        let (cid, hid) = (c.sh.me, h.sh.me);
+        let ask = |n: &Node, req: &str| {
+            let r = n.request(req);
+            r.strip_prefix("ok\t").unwrap_or_else(|| panic!("{req}: {r}")).to_owned()
+        };
+        let wait = |what: &str, ok: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !ok() {
+                assert!(start.elapsed() < Duration::from_secs(30), "{what}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        };
+        let direct = |n: &Node, id: EndpointId| -> Option<SocketAddr> {
+            let st = n.sh.st.lock().unwrap();
+            let p = st.peers.get(&id)?;
+            let conn = p.conn.as_ref()?;
+            if !matches!(p.status, Status::Online { .. }) || conn.remote_id() != id || conn.close_reason().is_some() {
+                return None;
+            }
+            net::direct_addr(conn)
+        };
+        wait("host offers initial code", &|| ConnCode::find(&ask(&h, "code")).is_some_and(|(c, _)| !c.addrs.is_empty()));
+        ask(&c, &format!("paste\t{}", ask(&h, "code")));
+        wait("initial direct authenticated meet", &|| direct(&c, hid).is_some() && direct(&h, cid).is_some());
+        ask(&c, &format!("remember\t{hid}"));
+        wait("host receives remember request", &|| {
+            h.sh.st.lock().unwrap().peers.get(&cid).is_some_and(|p| matches!(p.ask, Ask::In))
+        });
+        ask(&h, &format!("agree\t{cid}"));
+        let saved = |n: &Node, id: EndpointId, addr: SocketAddr| {
+            Store::load(&store::devices_path(&n.sh.opts.key)).ok().is_some_and(|s|
+                s.get(&id).is_some_and(|d| !d.forgotten && d.addrs.contains(&addr)))
+        };
+        wait("both stores contain their authenticated direct route", &|| {
+            direct(&h, cid).is_some_and(|a| saved(&h, cid, a)) && direct(&c, hid).is_some_and(|a| saved(&c, hid, a))
+        });
+        let old = direct(&c, hid).unwrap();
+        host_rt.block_on(h.stop());
+        drop(h);
+        drop(host_rt);
+        wait("controller loses the old live connection", &|| direct(&c, hid).is_none());
+        // Occupy the old UDP address so the OS cannot hand it straight back.
+        let old_socket = std::net::UdpSocket::bind(old).unwrap();
+        let new_rt = runtime();
+        let restarted = new_rt.block_on(Node::start(opts("host"))).unwrap();
+        assert_eq!(restarted.sh.me, hid, "same on-disk device identity");
+        wait("both saved peers reconnect without any controller action", &|| {
+            direct(&restarted, cid).is_some() && direct(&c, hid).is_some_and(|a|
+                a.port() != old.port() && saved(&c, hid, a))
+        });
+        let new = direct(&c, hid).unwrap();
+        println!("remembered host reconnected; previous UDP port {}, current {}", old.port(), new.port());
+        new_rt.block_on(restarted.stop());
+        controller_rt.block_on(c.stop());
+        drop(old_socket);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn manual_retry_bumps_redial_and_wakes_in_flight_dial() {
         let dir = temp_dir("manual_retry");
