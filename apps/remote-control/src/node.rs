@@ -4702,7 +4702,12 @@ async fn guests_loop(sh: Arc<Shared>) {
         }
         let (relays, mut guests, invites) = {
             let st = sh.st.lock().unwrap();
-            (st.settings.relays.clone(), sh.guests(&st), sh.invites(&st))
+            if st.settings.relays.is_empty() {
+                // No lists to publish. Still reconcile previously tracked relays below.
+                (Vec::new(), Vec::new(), Vec::new())
+            } else {
+                (st.settings.relays.clone(), sh.guests(&st), sh.invites(&st))
+            }
         };
         let removed: Vec<Vec<RelayUrl>> = tracked.keys().filter(|r| !relays.contains(r)).cloned().collect();
         for old in removed {
@@ -5040,16 +5045,16 @@ async fn keep_loop(sh: Arc<Shared>) {
             let St { settings, store, peers, .. } = &mut *guard;
             let at_own = net::home_relay(&ep).is_some_and(|h| group_of(settings, &h).is_some());
             for (id, p) in peers.iter_mut() {
-                let want = {
-                    let listed_or_code = store.get(id).is_some() || p.met == Some(Met::Code);
-                    let main = p.conn.as_ref().filter(|c| c.close_reason().is_none());
-                    match main {
-                        Some(c) if !at_own && listed_or_code => their_relay(p, store.get(id)).filter(|r| {
-                            !net::through_relay(c, r) && p.since.is_some_and(|t| t.elapsed() >= KEEP_OPEN)
-                        }),
-                        _ => None,
+                let main = p.conn.as_ref().filter(|c| c.close_reason().is_none());
+                let want = main.filter(|_| !at_own).and_then(|c| {
+                    let saved = store.get(id);
+                    if saved.is_none() && p.met != Some(Met::Code) {
+                        return None;
                     }
-                };
+                    their_relay(p, saved).filter(|r| {
+                        !net::through_relay(c, r) && p.since.is_some_and(|t| t.elapsed() >= KEEP_OPEN)
+                    })
+                });
                 if let (Some(r), Some(k)) = (&want, &mut p.keeper)
                     && k.relay == *r
                     && k.conn.close_reason().is_none()
@@ -6821,13 +6826,32 @@ mod handoff_tests {
     fn agent_cli_v2_pooled_multistream_e2e() {
         use tokio::io::AsyncWriteExt;
 
+        // A running app has its own process-wide session registry. Other Node tests
+        // call goodbye(), which deliberately closes every tracked session in their process.
+        const CHILD: &str = "RC_TEST_ISOLATED_POOLED_CLI";
+        const COMPLETED: &str = "isolated pooled CLI assertions complete";
+        if std::env::var_os(CHILD).as_deref() != Some(std::ffi::OsStr::new("1")) {
+            let thread = std::thread::current();
+            let test = thread.name().filter(|n| n.contains("::")).expect("fully qualified test name");
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .expect("start isolated CLI test");
+            let stdout = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success() && stdout.contains(COMPLETED), "{stdout}\n{}", String::from_utf8_lossy(&child.stderr));
+            return;
+        }
+
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let root = std::env::temp_dir().join(format!("rc-v2-e2e-{}-{nanos}", std::process::id()));
         let host_dir = root.join("host");
         let ctrl_dir = root.join("ctrl");
-        std::fs::create_dir_all(&host_dir).unwrap();
-        std::fs::create_dir_all(&ctrl_dir).unwrap();
+        for dir in [&host_dir, &ctrl_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
+        }
 
         let make_opts = |dir: &Path| {
             let mut o = crate::host::HostArgs::defaults().node_options(false);
@@ -6841,7 +6865,8 @@ mod handoff_tests {
         let ctrl_node = rt.block_on(Node::start(make_opts(&ctrl_dir))).unwrap();
         let host_id = host_node.sh.me;
         let ctrl_id = ctrl_node.sh.me;
-        let host_addr = host_node.sh.ep().bound_sockets()[0];
+        let bound = host_node.sh.ep().bound_sockets().into_iter().find(|a| a.is_ipv4()).expect("IPv4 test socket");
+        let host_addr = std::net::SocketAddr::from(([127, 0, 0, 1], bound.port()));
 
         // Host pre-authorizes ctrl as "My PC"; ctrl records host's loopback socket addr.
         assert!(host_node.request(&format!("allow-device\t{ctrl_id}\t\t")).starts_with("ok"));
@@ -6874,19 +6899,19 @@ mod handoff_tests {
                 let mut out = Vec::new();
                 let mut err = Vec::new();
                 let mut timed_out = false;
-                let mut exit_code = -1i32;
-                while let Ok(Some((k, p))) = term::read_frame_io(&mut r).await {
+                let exit_code = loop {
+                    let (k, p) = term::read_frame_io(&mut r).await.expect("read CLI response frame").unwrap_or_else(|| {
+                        panic!("CLI stream closed before EXIT: stdout={:?}, stderr={:?}", String::from_utf8_lossy(&out), String::from_utf8_lossy(&err))
+                    });
                     match k {
                         term::OUTPUT => out.extend_from_slice(&p),
                         term::STDERR => err.extend_from_slice(&p),
                         term::TIMEOUT => timed_out = true,
-                        term::EXIT => {
-                            exit_code = term::Fields::new(&p).u32().unwrap() as i32;
-                            break;
-                        }
+                        term::EXIT => break term::Fields::new(&p).u32().unwrap() as i32,
+                        term::ERROR => panic!("CLI protocol ERROR: {}", String::from_utf8_lossy(&p)),
                         _ => {}
                     }
-                }
+                };
                 (exit_code, timed_out, String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned())
             })
         };
@@ -6900,7 +6925,11 @@ mod handoff_tests {
         assert!(out1.contains("pooled-1-你好"), "out1={out1:?}");
 
         let pooled_id_1 = rt.block_on(async {
-            ctrl_node.sh.term_pool.lock().await.get(&host_id).map(|(c, _)| c.stable_id())
+            ctrl_node.sh.term_pool.lock().await.get(&host_id).map(|(c, _)| {
+                assert!(c.paths().iter().any(|p| p.is_selected() && matches!(p.remote_addr(), iroh::TransportAddr::Ip(a) if a.ip().is_loopback())),
+                    "expected loopback CLI path: {}", net::describe_paths(c));
+                c.stable_id()
+            })
         }).expect("connection must be pooled");
 
         // 2. --stdin >15KB PowerShell script with quotes, $vars, Chinese, and stderr.
@@ -6984,5 +7013,6 @@ mod handoff_tests {
         rt.block_on(ctrl_node.stop());
         rt.block_on(host_node.stop());
         let _ = std::fs::remove_dir_all(&root);
+        println!("{COMPLETED}");
     }
 }

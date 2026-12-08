@@ -1,10 +1,21 @@
 package com.rc.android.input
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ExternalMouseControllerTest {
+
+    @Test
+    fun buttonFlagsPreserveAllMasksAndReuseTheEmptySet() {
+        for (mask in 0..31) {
+            fun bit(index: Int) = (mask and (1 shl index)) != 0
+            val buttons = ExternalMouseButtons.fromFlags(bit(0), bit(1), bit(2), bit(3), bit(4))
+            assertEquals((0..4).filter { bit(it) }, buttons.toList())
+            if (mask == 0) assertSame(emptySet<Int>(), buttons)
+        }
+    }
 
     @Test
     fun rightClickPressDragReleaseSendsWindowsRightButton() {
