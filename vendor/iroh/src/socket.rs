@@ -265,6 +265,10 @@ pub(crate) struct Options {
 pub(crate) struct EndpointInner {
     #[deref(forward)]
     sock: Arc<Socket>,
+    // A closed noq endpoint can still be held by old connections. Release sockets
+    // with a preferred port after draining instead of waiting for the final clone.
+    #[cfg(not(wasm_browser))]
+    preferred_sockets: Vec<Arc<netwatch::UdpSocket>>,
     // empty when shutdown
     actor_task: Mutex<Option<AbortOnDropHandle<()>>>,
     /// Channel to send to the internal actor.
@@ -1105,6 +1109,8 @@ impl EndpointInner {
 
         let local_addrs_watch = transports.local_addrs_watch();
         let transports_network_change = transports.create_network_change_sender();
+        #[cfg(not(wasm_browser))]
+        let preferred_sockets = transports.preferred_sockets();
 
         let runtime = Arc::new(Runtime::new(secret_key.public()));
 
@@ -1194,6 +1200,8 @@ impl EndpointInner {
 
         Ok(EndpointInner {
             sock,
+            #[cfg(not(wasm_browser))]
+            preferred_sockets,
             actor_sender,
             actor_task,
             endpoint,
@@ -1284,6 +1292,10 @@ impl EndpointInner {
         // Expects that the `noq::Endpoint` has been closed before this call,
         // otherwise, the runtime will never shutdown.
         self.runtime.shutdown().await;
+        #[cfg(not(wasm_browser))]
+        for socket in &self.preferred_sockets {
+            socket.close().await;
+        }
 
         self.sock.shutdown.closed.store(true, Ordering::SeqCst);
 

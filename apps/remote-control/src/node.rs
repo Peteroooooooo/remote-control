@@ -5786,10 +5786,11 @@ mod live {
         let (ida, idb) = (na.sh.me, nb.sh.me);
         wait("B sees A", &|| online(&nb, ida));
         wait("A sees B", &|| online(&na, idb));
-        let before = na.sh.ep().bound_sockets();
+        let before = na.sh.ep();
         let detoured = na.sh.detoured.load(std::sync::atomic::Ordering::SeqCst);
         rt.block_on(renew(&na.sh, detoured)).unwrap();
-        assert_ne!(na.sh.ep().bound_sockets(), before, "still the old endpoint");
+        // A fresh endpoint may bind exactly the same UDP port.
+        assert!(before.is_closed() && !na.sh.ep().is_closed(), "endpoint was not replaced");
         let took = wait("A sees B again", &|| online(&na, idb));
         wait("B sees A again", &|| online(&nb, ida));
         println!("back after {took:?}");
