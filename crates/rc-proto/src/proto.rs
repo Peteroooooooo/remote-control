@@ -56,6 +56,8 @@ pub const CLOSE_NO_DIRECT: u32 = 8;
 pub const CLOSE_DISCONNECTED: u32 = 9;
 /// The host node is handing off to/from the background service and will be back shortly.
 pub const CLOSE_HANDOFF: u32 = 10;
+/// A pinned display disappeared or cannot be shown (including privacy mode).
+pub const CLOSE_DISPLAY_UNAVAILABLE: u32 = 11;
 
 
 /// Largest control message accepted. Bulk data (clipboard) goes on its own streams.
@@ -84,6 +86,11 @@ pub const CAN_HEVC444: u8 = 2;
 /// Viewer never consumes host window list/thumbnails (desktop PC viewer);
 /// host skips spawning `watch_windows` entirely.
 pub const CAN_NO_WINDOWS: u8 = 4;
+/// Role request for an already-authorized extra display: video and keyboard/mouse
+/// only. The primary viewer owns the device's audio, clipboard and gamepad.
+pub const CAN_DETACHED_DISPLAY: u8 = 8;
+/// Info.streaming flags byte: this host understands CAN_DETACHED_DISPLAY.
+pub const INFO_DETACHED_DISPLAY_SUPPORTED: u8 = 4;
 
 /// `Msg::WatchWindows` modes: off, window list + icons only, or full (with live thumbnails).
 pub const WIN_WATCH_OFF: u8 = 0;
@@ -195,6 +202,8 @@ pub struct Streaming {
     /// Both ends can do 4:4:4 (the menu offers it).
     pub can444: bool,
     pub yuv444: bool,
+    /// False on legacy hosts; do not launch a detached display without this bit.
+    pub detached_display_supported: bool,
 }
 
 /// `AudioCfg::host_volume` sentinel: leave the host's speaker volume untouched
@@ -875,7 +884,9 @@ impl Msg {
             }
             Msg::Info { width, height, encoder, streaming: s } => {
                 w.u16(*width).u16(*height).str(encoder);
-                w.u8(s.fps).u32(s.max_kbps).u8(s.can444 as u8 | (s.yuv444 as u8) << 1);
+                let format = s.can444 as u8 | (s.yuv444 as u8) << 1;
+                let detached = if s.detached_display_supported { INFO_DETACHED_DISPLAY_SUPPORTED } else { 0 };
+                w.u8(s.fps).u32(s.max_kbps).u8(format | detached);
             }
             Msg::Desktop { name } => {
                 w.str(name);
@@ -1067,7 +1078,10 @@ impl Msg {
             10 => {
                 let (width, height, encoder) = (r.u16()?, r.u16()?, r.str()?);
                 let (fps, max_kbps, f) = (r.u8()?, r.u32()?, r.u8()?);
-                Msg::Info { width, height, encoder, streaming: Streaming { fps, max_kbps, can444: f & 1 != 0, yuv444: f & 2 != 0 } }
+                Msg::Info { width, height, encoder, streaming: Streaming {
+                    fps, max_kbps, can444: f & 1 != 0, yuv444: f & 2 != 0,
+                    detached_display_supported: f & INFO_DETACHED_DISPLAY_SUPPORTED != 0,
+                } }
             }
             11 => Msg::Stats(HostStats {
                 fps: r.u16()?,
@@ -1273,8 +1287,8 @@ mod tests {
             Msg::RequestKeyframe,
             Msg::Ping { t_us: 1 << 40 },
             Msg::Pong { t_us: 7 },
-            Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false } },
-            Msg::Info { width: 1920, height: 1080, encoder: "Intel® H.264".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true } },
+            Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false, detached_display_supported: true } },
+            Msg::Info { width: 1920, height: 1080, encoder: "Intel® H.264".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true, detached_display_supported: false } },
             Msg::Stats(HostStats { fps: 60, kbps: 19_000, path: 1, host_p95_us: 9_000, rate_kbps: 20_000, size_max_pct: 340, ..Default::default() }),
             Msg::Probe { x: 100, y: 200 },
             Msg::ProbeReply { x: 101, y: 199 },
@@ -1404,6 +1418,29 @@ mod tests {
         let Msg::MeetWelcome { name, form, .. } = Msg::decode(&e[4..]).unwrap() else { panic!() };
         assert_eq!(name, "设".repeat(66));
         assert_eq!(form, FORM_DESKTOP);
+    }
+
+    #[test]
+    fn detached_display_is_one_bit_in_the_existing_info_flags() {
+        for can444 in [false, true] {
+            for yuv444 in [false, true] {
+                let info = |detached_display_supported| Msg::Info {
+                    width: 640, height: 480, encoder: "h264".into(),
+                    streaming: Streaming { fps: 30, max_kbps: 1000, can444, yuv444, detached_display_supported },
+                };
+                let legacy = info(false).encode();
+                let mut upgraded = info(true).encode();
+                let (legacy_flags, legacy_prefix) = legacy.split_last().unwrap();
+                let (new_flags, new_prefix) = upgraded.split_last_mut().unwrap();
+                assert_eq!(legacy_prefix, new_prefix);
+                assert_eq!(*legacy_flags, (can444 as u8) | ((yuv444 as u8) << 1));
+                assert_eq!(*new_flags, *legacy_flags | INFO_DETACHED_DISPLAY_SUPPORTED);
+                assert_eq!(Msg::decode(&legacy[4..]).unwrap(), info(false));
+                // Unknown future bits must not affect codec or capability reporting.
+                *new_flags |= 0x80;
+                assert_eq!(Msg::decode(&upgraded[4..]).unwrap(), info(true));
+            }
+        }
     }
 
     #[test]
