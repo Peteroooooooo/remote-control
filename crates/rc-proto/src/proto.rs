@@ -8,11 +8,16 @@
 //! 80-89 audio, 90-99 gamepad.
 
 use anyhow::{Result, bail};
+use std::net::{IpAddr, SocketAddr};
 
 /// 3: the hello carries a device proof; the host may ask its user first.
 pub const ALPN: &[u8] = b"rc/desktop/3";
 /// Meeting between the cores of two devices (`Msg::MeetHi` and its answers).
 pub const MEET_ALPN: &[u8] = b"rc/meet/1";
+
+/// Maximum number of unverified WAN hints in an optional Meet trailer.
+pub const MAX_MEET_WAN_CANDIDATES: usize = 4;
+const MEET_WAN_V1: &[u8; 3] = b"WA\x01";
 
 pub const EVENT_NONE: u8 = 0;
 /// I put you in my device list.
@@ -459,12 +464,12 @@ pub enum Msg {
     /// reachable (my home relay), the token of the other side's connection
     /// code if I am redeeming one, a change to its place in my device
     /// list (`meet::EVENT_*`), what I am (`PLATFORM_*`), and optional hardware
-    /// form factor (`FORM_*`, trailing byte ignored by older peers).
-    MeetHi { name: String, home: String, token: Option<[u8; 8]>, event: u8, platform: u8, form: u8, version: String },
+    /// form factor, version and unverified direct WAN candidates (optional trailer).
+    MeetHi { name: String, home: String, token: Option<[u8; 8]>, event: u8, platform: u8, form: u8, version: String, direct_wan_candidates: Vec<SocketAddr> },
     /// The answer: the other side knows me, where I stand in its device
     /// list (`meet::EVENT_*`, as in a hello), what it is (`PLATFORM_*`), and
-    /// optional hardware form factor (`FORM_*`, trailing byte ignored by older peers).
-    MeetWelcome { name: String, home: String, event: u8, platform: u8, form: u8, version: String },
+    /// the same optional form, version and direct WAN candidates as a hello.
+    MeetWelcome { name: String, home: String, event: u8, platform: u8, form: u8, version: String, direct_wan_candidates: Vec<SocketAddr> },
     /// The answer: it does not (`meet::REFUSE_*`).
     MeetRefuse { reason: u8 },
     /// On the meet ALPN, from an `auto_accept`-authorized controller: remote
@@ -703,6 +708,56 @@ pub fn form_from_word(w: &str) -> u8 {
     }
 }
 
+/// Older decoders stop after version. When writing a trailer, explicitly
+/// emit both preceding fields even if they are unknown or empty.
+fn write_meet_tail(w: &mut W<'_>, form: u8, version: &str, candidates: &[SocketAddr]) {
+    if form != FORM_UNKNOWN || !version.is_empty() || !candidates.is_empty() {
+        w.u8(form);
+    }
+    if !version.is_empty() || !candidates.is_empty() {
+        w.str(version);
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    let n = candidates.len().min(MAX_MEET_WAN_CANDIDATES);
+    w.0.extend_from_slice(MEET_WAN_V1);
+    w.u8(n as u8);
+    for addr in &candidates[..n] {
+        match addr.ip() {
+            IpAddr::V4(ip) => w.u8(4).0.extend_from_slice(&ip.octets()),
+            IpAddr::V6(ip) => w.u8(6).0.extend_from_slice(&ip.octets()),
+        }
+        w.u16(addr.port());
+    }
+}
+
+fn read_meet_tail(r: &mut R<'_>) -> (String, Vec<SocketAddr>) {
+    let Ok(version) = r.str() else { return (String::new(), Vec::new()) };
+    let hints = r.0.strip_prefix(MEET_WAN_V1).and_then(read_meet_wan_v1).unwrap_or_default();
+    (version, hints)
+}
+
+// Ignore unknown/malformed optional trailers, not an otherwise valid Meet.
+// These are only hints: callers still decide whether and where to try them.
+fn read_meet_wan_v1(bytes: &[u8]) -> Option<Vec<SocketAddr>> {
+    let mut r = R(bytes);
+    let n = usize::from(r.u8().ok()?);
+    if n > MAX_MEET_WAN_CANDIDATES {
+        return None;
+    }
+    let mut addrs = Vec::with_capacity(n);
+    for _ in 0..n {
+        let ip = match r.u8().ok()? {
+            4 => IpAddr::from(r.take::<4>().ok()?),
+            6 => IpAddr::from(r.take::<16>().ok()?),
+            _ => return None,
+        };
+        addrs.push(SocketAddr::new(ip, r.u16().ok()?));
+    }
+    r.0.is_empty().then_some(addrs)
+}
+
 struct R<'a>(&'a [u8]);
 
 impl R<'_> {
@@ -899,27 +954,17 @@ impl Msg {
             Msg::Desktop { name } => {
                 w.str(name);
             }
-            Msg::MeetHi { name, home, token, event, platform, form, version } => {
+            Msg::MeetHi { name, home, token, event, platform, form, version, direct_wan_candidates } => {
                 w.str(name).long_str(home).u8(*event).u8(token.is_some() as u8);
                 if let Some(t) = token {
                     w.0.extend_from_slice(t);
                 }
                 w.u8(*platform);
-                if *form != FORM_UNKNOWN || !version.is_empty() {
-                    w.u8(*form);
-                }
-                if !version.is_empty() {
-                    w.str(version);
-                }
+                write_meet_tail(&mut w, *form, version, direct_wan_candidates);
             }
-            Msg::MeetWelcome { name, home, event, platform, form, version } => {
+            Msg::MeetWelcome { name, home, event, platform, form, version, direct_wan_candidates } => {
                 w.str(name).long_str(home).u8(*event).u8(*platform);
-                if *form != FORM_UNKNOWN || !version.is_empty() {
-                    w.u8(*form);
-                }
-                if !version.is_empty() {
-                    w.str(version);
-                }
+                write_meet_tail(&mut w, *form, version, direct_wan_candidates);
             }
             Msg::MeetRefuse { reason } => {
                 w.u8(*reason);
@@ -1142,14 +1187,14 @@ impl Msg {
                 let token = if r.u8()? != 0 { Some(r.take()?) } else { None };
                 let platform = r.u8()?;
                 let form = r.u8().unwrap_or(FORM_UNKNOWN);
-                let version = r.str().unwrap_or_default();
-                Msg::MeetHi { name, home, token, event, platform, form, version }
+                let (version, direct_wan_candidates) = read_meet_tail(&mut r);
+                Msg::MeetHi { name, home, token, event, platform, form, version, direct_wan_candidates }
             }
             61 => {
                 let (name, home, event, platform) = (r.str()?, r.long_str()?, r.u8()?, r.u8()?);
                 let form = r.u8().unwrap_or(FORM_UNKNOWN);
-                let version = r.str().unwrap_or_default();
-                Msg::MeetWelcome { name, home, event, platform, form, version }
+                let (version, direct_wan_candidates) = read_meet_tail(&mut r);
+                Msg::MeetWelcome { name, home, event, platform, form, version, direct_wan_candidates }
             }
             62 => Msg::MeetRefuse { reason: r.u8()? },
             63 => Msg::AdminReq { kind: r.u8()?, payload: r.long_str()? },
@@ -1308,13 +1353,13 @@ mod tests {
             Msg::CursorPos { visible: true, x: 1024, y: 2048 },
             Msg::CursorPos { visible: false, x: 0, y: 0 },
             Msg::ClipOffer { seq: 9, seen: 4, format: 2, bytes: 1 << 24 },
-            Msg::MeetHi { name: "书房".into(), home: "https://aps1-1.relay.n0.iroh.link./".into(), token: None, event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP, version: "1.0.4".into() },
-            Msg::MeetHi { name: "x".repeat(200), home: String::new(), token: Some([7; 8]), event: 2, platform: PLATFORM_ANDROID, form: FORM_TABLET, version: String::new() },
-            Msg::MeetHi { name: "y".into(), home: String::new(), token: None, event: 0, platform: PLATFORM_PC, form: FORM_UNKNOWN, version: String::new() },
-            Msg::MeetWelcome { name: "laptop".into(), home: String::new(), event: 0, platform: PLATFORM_PC, form: FORM_LAPTOP, version: "1.0.5".into() },
-            Msg::MeetWelcome { name: "书房".into(), home: "https://a/,https://b/".into(), event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP, version: String::new() },
-            Msg::MeetWelcome { name: "书房".into(), home: String::new(), event: 3, platform: PLATFORM_ANDROID, form: FORM_PHONE, version: String::new() },
-            Msg::MeetWelcome { name: "x".into(), home: String::new(), event: 1, platform: PLATFORM_PC, form: FORM_UNKNOWN, version: String::new() },
+            Msg::MeetHi { name: "书房".into(), home: "https://aps1-1.relay.n0.iroh.link./".into(), token: None, event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP, version: "1.0.4".into(), direct_wan_candidates: Vec::new() },
+            Msg::MeetHi { name: "x".repeat(200), home: String::new(), token: Some([7; 8]), event: 2, platform: PLATFORM_ANDROID, form: FORM_TABLET, version: String::new(), direct_wan_candidates: Vec::new() },
+            Msg::MeetHi { name: "y".into(), home: String::new(), token: None, event: 0, platform: PLATFORM_PC, form: FORM_UNKNOWN, version: String::new(), direct_wan_candidates: Vec::new() },
+            Msg::MeetWelcome { name: "laptop".into(), home: String::new(), event: 0, platform: PLATFORM_PC, form: FORM_LAPTOP, version: "1.0.5".into(), direct_wan_candidates: Vec::new() },
+            Msg::MeetWelcome { name: "书房".into(), home: "https://a/,https://b/".into(), event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP, version: String::new(), direct_wan_candidates: Vec::new() },
+            Msg::MeetWelcome { name: "书房".into(), home: String::new(), event: 3, platform: PLATFORM_ANDROID, form: FORM_PHONE, version: String::new(), direct_wan_candidates: Vec::new() },
+            Msg::MeetWelcome { name: "x".into(), home: String::new(), event: 1, platform: PLATFORM_PC, form: FORM_UNKNOWN, version: String::new(), direct_wan_candidates: Vec::new() },
             Msg::AdminReq { kind: ADMIN_GET_CONFIG, payload: String::new() },
             Msg::AdminReq { kind: ADMIN_SET_CONFIG, payload: "public_relays=0\nhost_only=1\n".into() },
             Msg::AdminResp { ok: true, payload: "version=1.0.5\n".into() },
@@ -1418,7 +1463,7 @@ mod tests {
 
     #[test]
     fn long_names_are_cut_on_a_character_boundary() {
-        let e = Msg::MeetWelcome { name: "设".repeat(100), home: String::new(), event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP, version: String::new() }.encode();
+        let e = Msg::MeetWelcome { name: "设".repeat(100), home: String::new(), event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP, version: String::new(), direct_wan_candidates: Vec::new() }.encode();
         let Msg::MeetWelcome { name, form, .. } = Msg::decode(&e[4..]).unwrap() else { panic!() };
         assert_eq!(name, "设".repeat(66));
         assert_eq!(form, FORM_DESKTOP);
@@ -1435,6 +1480,7 @@ mod tests {
             platform: PLATFORM_PC,
             form: FORM_UNKNOWN,
             version: String::new(),
+            direct_wan_candidates: Vec::new(),
         }.encode();
         let with_form = Msg::MeetHi {
             name: "old-pc".into(),
@@ -1444,6 +1490,7 @@ mod tests {
             platform: PLATFORM_PC,
             form: FORM_LAPTOP,
             version: String::new(),
+            direct_wan_candidates: Vec::new(),
         }.encode();
         assert_eq!(with_form.len(), legacy_hi.len() + 1);
         assert_eq!(&with_form[4..with_form.len() - 1], &legacy_hi[4..]);
@@ -1457,6 +1504,64 @@ mod tests {
         assert!(is_mobile(PLATFORM_ANDROID, FORM_TABLET));
         assert_eq!(normalize_form(PLATFORM_ANDROID, FORM_UNKNOWN), FORM_PHONE);
         assert_eq!(normalize_form(PLATFORM_PC, FORM_LAPTOP), FORM_LAPTOP);
+    }
+
+    #[test]
+    fn meet_wan_tail_is_optional_and_preserves_v127_prefixes() {
+        let addrs = vec!["192.0.2.42:12345".parse().unwrap(), "[2001:db8::2]:443".parse().unwrap()];
+        for tag in [60, 61] {
+            for form in [FORM_UNKNOWN, FORM_DESKTOP] {
+                for version in ["", "1.2.7"] {
+                    let make = |direct_wan_candidates| match tag {
+                        60 => Msg::MeetHi { name: "p".into(), home: String::new(), token: Some([8; 8]),
+                            event: 0, platform: PLATFORM_PC, form, version: version.into(), direct_wan_candidates },
+                        _ => Msg::MeetWelcome { name: "p".into(), home: String::new(), event: 0,
+                            platform: PLATFORM_PC, form, version: version.into(), direct_wan_candidates },
+                    };
+                    // Independent old wire fixture, through platform inclusive.
+                    let mut base = vec![tag, 1, b'p', 0, 0, 0];
+                    if tag == 60 {
+                        base.push(1);
+                        base.extend_from_slice(&[8; 8]);
+                    }
+                    base.push(PLATFORM_PC);
+                    let mut old = base.clone();
+                    if form != FORM_UNKNOWN || !version.is_empty() { old.push(form); }
+                    if !version.is_empty() {
+                        old.push(version.len() as u8);
+                        old.extend_from_slice(version.as_bytes());
+                    }
+                    assert_eq!(&make(Vec::new()).encode()[4..], old.as_slice());
+                    assert_eq!(Msg::decode(&old).unwrap(), make(Vec::new()));
+
+                    let with = make(addrs.clone()).encode();
+                    let mut legacy_reader = R(&with[4 + base.len()..]);
+                    assert_eq!(legacy_reader.u8().unwrap(), form);
+                    assert_eq!(legacy_reader.str().unwrap(), version);
+                    assert_eq!(legacy_reader.0, &[b'W', b'A', 1, 2, 4, 192, 0, 2, 42, 0x30, 0x39,
+                        6, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0x01, 0xbb]);
+                    assert_eq!(Msg::decode(&with[4..]).unwrap(), make(addrs.clone()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn meet_wan_tail_is_bounded_and_malformed_hints_do_not_break_meet() {
+        let make = |direct_wan_candidates| Msg::MeetWelcome {
+            name: "p".into(), home: String::new(), event: 0, platform: PLATFORM_PC,
+            form: FORM_DESKTOP, version: "v".into(), direct_wan_candidates,
+        };
+        let addrs: Vec<_> = (1..=6).map(|p| SocketAddr::from(([192, 0, 2, 7], p))).collect();
+        let frame = make(addrs.clone()).encode();
+        assert_eq!(Msg::decode(&frame[4..]).unwrap(), make(addrs[..MAX_MEET_WAN_CANDIDATES].to_vec()));
+        let old = make(Vec::new()).encode();
+        for bad_tail in [&b"WA\x02\x00"[..], b"WA\x01\xff", b"WA\x01\x01\x09",
+                         b"WA\x01\x01\x04\xc0\x00", b"WA\x01\x00\xff"] {
+            let mut body = old[4..].to_vec();
+            body.extend_from_slice(bad_tail);
+            assert_eq!(Msg::decode(&body).unwrap(), make(Vec::new()));
+        }
     }
 
     #[test]

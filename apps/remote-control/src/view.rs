@@ -799,22 +799,27 @@ async fn dial_link(ep: &Endpoint, link: &mut Link, relay_only: bool, limit: Dura
     outcome.result
 }
 
-/// Queries the local node for fresh candidate addresses and relays and registers
-/// any newly discovered self-hosted relays on `ep`. Shared between initial
-/// recovery retry (`run_inner`) and mid-session reconnect (`Route::refresh_from_node`).
-async fn refresh_link_from_node(ep: &Endpoint, link: &mut Link) {
-    if !link.from_lobby {
-        return;
-    }
-    let req = format!("dial\t{}", link.id);
-    let reply = tokio::time::timeout(
+/// Named-pipe I/O is blocking; never run it on the control/media reader.
+async fn local_node_reply(req: String) -> Option<String> {
+    tokio::time::timeout(
         Duration::from_millis(500),
         tokio::task::spawn_blocking(move || {
             crate::node::call_here_with_wait(&req, Duration::from_millis(250))
         }),
     )
-    .await;
-    let Ok(Ok(Ok(raw))) = reply else { return };
+    .await
+    .ok()?
+    .ok()?
+    .ok()
+}
+
+/// Refresh direct candidates and register newly discovered self-hosted relays
+/// for the initial recovery retry and mid-session reconnect.
+async fn refresh_link_from_node(ep: &Endpoint, link: &mut Link) {
+    if !link.from_lobby {
+        return;
+    }
+    let Some(raw) = local_node_reply(format!("dial\t{}", link.id)).await else { return };
     let Some(plan) = parse_dial_reply(&raw) else { return };
     let old_addrs = link.addrs.clone();
     let old_via = link.via.clone();
@@ -933,6 +938,12 @@ struct Route {
 }
 
 impl Route {
+    /// Manual CLI and an explicitly relay-only route must not initiate direct probes.
+    fn public_pause_route(&self, conn: &Connection) -> Option<(Endpoint, Connection)> {
+        (self.link.from_lobby && !self.relay_only && !self.link.no_public)
+            .then(|| (self.ep.clone(), conn.clone()))
+    }
+
     /// Over to `relay_only`: the old endpoint goes first, so the relays never
     /// see this session key twice.
     async fn switch(&mut self, relay_only: bool) -> Result<()> {
@@ -1030,13 +1041,85 @@ fn make_sim(a: &ViewArgs) -> Option<crate::lossim::LossSim> {
     (a.sim_loss > 0.0).then(|| crate::lossim::LossSim::new(a.sim_loss, a.sim_burst, now_us() ^ 0x9E37_79B9_7F4A_7C15))
 }
 
+const MAX_LIVE_WAN_PROBES: usize = 6;
+
+// Only the dedicated local IPC reply is eligible, never the old dial plan or device name.
+fn new_live_wan<'a>(reply: &str, seen: &'a mut Vec<SocketAddr>) -> &'a [SocketAddr] {
+    let first = seen.len();
+    if let Some(csv) = reply.strip_prefix("ok\t").filter(|s| !s.contains('\t')) {
+        for addr in csv.trim().split(',').take(MAX_LIVE_WAN_PROBES).filter_map(|s| s.parse::<SocketAddr>().ok()) {
+            if seen.len() == MAX_LIVE_WAN_PROBES {
+                break;
+            }
+            if addr.port() != 0 && !seen.contains(&addr) {
+                seen.push(addr);
+            }
+        }
+    }
+    &seen[first..]
+}
+
+/// Per control stream: idle until the host reports public-only, then at most
+/// four local lookups and six distinct probes, all on this viewer's own endpoint.
+async fn watch_public_pause(ep: Endpoint, conn: Connection, mut paused: tokio::sync::watch::Receiver<(bool, u64)>) {
+    let id = conn.remote_id();
+    let mut next_lookup = tokio::time::Instant::now();
+    let mut episode = 0;
+    // A rapid resume -> pause can coalesce in a watch channel. Keep an episode ID
+    // so the second pause still gets a fresh budget even when we never saw false.
+    loop {
+        episode = match paused.wait_for(|&(on, n)| on && n != episode).await {
+            Ok(state) => state.1,
+            Err(_) => return,
+        };
+        let probe = async {
+            let mut seen = Vec::new();
+            let started = tokio::time::Instant::now();
+            for delay in [0, 2, 5, 8] {
+                tokio::time::sleep_until(next_lookup.max(started + Duration::from_secs(delay))).await;
+                if conn.close_reason().is_some() {
+                    break;
+                }
+                if net::selected_path_kind_rtt(&conn).0 != net::PathKind::Public {
+                    continue;
+                }
+                next_lookup = tokio::time::Instant::now() + Duration::from_secs(1);
+                let Some(reply) = local_node_reply(format!("dial-live-wan\t{id}")).await else { continue };
+                if conn.close_reason().is_some() || net::selected_path_kind_rtt(&conn).0 != net::PathKind::Public {
+                    continue;
+                }
+                for &addr in new_live_wan(&reply, &mut seen) {
+                    ep.try_direct_addr(id, addr);
+                }
+                if seen.len() >= MAX_LIVE_WAN_PROBES {
+                    break;
+                }
+            }
+        };
+        // A resume, stream abort (sender dropped), or closed connection cancels
+        // outstanding work. The control reader never waits for a local IPC reply.
+        tokio::select! {
+            biased;
+            _ = conn.closed() => return,
+            changed = paused.wait_for(|&(on, n)| !on || n != episode) => if changed.is_err() { return },
+            _ = probe => {}
+        }
+    }
+}
+
 fn spawn_ctrl_read(
     rt: &tokio::runtime::Handle,
     sh: Arc<Shared>,
     mut recv: RecvStream,
     clip: Option<Arc<ClipSync>>,
     info_tx: mpsc::UnboundedSender<(u32, u32, String)>,
+    pause_route: Option<(Endpoint, Connection)>,
 ) -> AbortHandle {
+    let notify_pause = pause_route.map(|(ep, conn)| {
+        let (tx, rx) = tokio::sync::watch::channel((false, 0));
+        rt.spawn(watch_public_pause(ep, conn, rx));
+        tx
+    });
     rt.spawn(async move {
         while let Ok(m) = read_msg(&mut recv).await {
             *sh.last_heard.lock().unwrap() = Instant::now();
@@ -1058,6 +1141,14 @@ fn spawn_ctrl_read(
                     status("waiting");
                 }
                 Msg::Paused { on } => {
+                    if let Some(tx) = &notify_pause {
+                        tx.send_if_modified(|(old, n)| {
+                            if *old == on { return false; }
+                            *old = on;
+                            if on { *n = n.wrapping_add(1); }
+                            true
+                        });
+                    }
                     sh.paused.store(on, Ordering::SeqCst);
                     log!("picture {}", if on { "paused by the host: only a public relay between us" } else { "goes on" });
                     status(if on { "paused" } else { "resumed" });
@@ -1414,7 +1505,7 @@ fn run_connected(
                     Some(audio_tx.clone()),
                 ))
                 .abort_handle();
-            let r_handle = spawn_ctrl_read(rt.handle(), sh.clone(), recv, clip, info_tx);
+            let r_handle = spawn_ctrl_read(rt.handle(), sh.clone(), recv, clip, info_tx, route.public_pause_route(&conn));
             let v_handle = rt
                 .spawn(video_rx::run(conn.clone(), frames.clone(), plain_tx.clone(), counters.clone(), make_sim(a), Some(audio_tx.clone())))
                 .abort_handle();
@@ -1763,7 +1854,7 @@ fn run_connected(
                         Some(audio_tx.clone()),
                     ))
                     .abort_handle();
-                    let new_read = spawn_ctrl_read(&rt_handle, sh.clone(), new_recv, new_clip, info_tx);
+                    let new_read = spawn_ctrl_read(&rt_handle, sh.clone(), new_recv, new_clip, info_tx, route.public_pause_route(&new_conn));
                     let sim = (sim_loss > 0.0)
                         .then(|| crate::lossim::LossSim::new(sim_loss, sim_burst, now_us() ^ 0x9E37_79B9_7F4A_7C15));
                     let new_video = tokio::spawn(video_rx::run(
@@ -2777,6 +2868,21 @@ mod tests {
         assert_eq!(batch[3].tick_ms, Some(245));
         assert!(matches!(batch[4].msg, Msg::MouseMove { x: 60, y: 60 }));
         assert_eq!(batch[4].tick_ms, Some(300));
+    }
+
+    #[test]
+    fn public_pause_only_probes_new_live_wan_candidates_within_budget() {
+        let mut seen = Vec::new();
+        for raw in ["err\tunknown command", "ok\t", "ok\tbad", "ok\t8.8.8.8:0", "ok\t8.8.8.8:1,8.8.8.8:2\tvia\town\t1\tname"] {
+            assert!(new_live_wan(raw, &mut seen).is_empty());
+        }
+        let a: SocketAddr = "8.8.8.8:1".parse().unwrap();
+        let b: SocketAddr = "9.9.9.9:2".parse().unwrap();
+        assert_eq!(new_live_wan("ok\t8.8.8.8:1,8.8.8.8:1", &mut seen), &[a]);
+        assert_eq!(new_live_wan("ok\t8.8.8.8:1,9.9.9.9:2", &mut seen), &[b]);
+        assert!(new_live_wan("ok\t8.8.8.8:1", &mut seen).is_empty());
+        assert_eq!(new_live_wan("ok\t8.8.8.8:3,8.8.8.8:4,8.8.8.8:5,8.8.8.8:6,8.8.8.8:7", &mut seen).len(), 4);
+        assert!(new_live_wan("ok\t8.8.8.8:8", &mut seen).is_empty());
     }
 
     #[test]
