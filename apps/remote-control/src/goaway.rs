@@ -11,7 +11,10 @@
 //! (`HELPER_STOP`, `HELPER_SHUTDOWN`).
 
 use std::{
-    sync::{Condvar, Mutex, OnceLock},
+    sync::{
+        Condvar, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -51,6 +54,19 @@ pub const HELPER_HANDOFF: &str = r"Global\remote-control-helper-handoff";
 /// Windows ends the process soon after the handler returns: this long for
 /// the sessions' close frames to go out.
 const GRACE: Duration = Duration::from_secs(2);
+
+/// Win32 `WM_ENDSESSION` `lParam` flag indicating user sign-out rather than OS shutdown/restart.
+const ENDSESSION_LOGOFF: usize = 0x8000_0000;
+
+/// Exit code returned by the helper when it shuts down cleanly for a Windows
+/// logoff handoff so the supervising service can hold respawns until the new
+/// console session appears even if `WM_ENDSESSION` arrives before `SessionLogoff`.
+pub const LOGOFF_HANDOFF_EXIT: i32 = 42;
+
+/// Whether this process is the background service's per-session helper (`install(true)`).
+static HELPER_MODE: AtomicBool = AtomicBool::new(false);
+/// True when a Windows logoff event (not a service stop event) triggered handoff.
+static LOGOFF_HANDOFF: AtomicBool = AtomicBool::new(false);
 
 /// Windows power management broadcast message and resume events.
 const WM_POWERBROADCAST: u32 = 0x0218;
@@ -144,6 +160,16 @@ pub fn requested() -> bool {
     *code().borrow() != 0
 }
 
+/// Process exit code after `goaway` completes: `LOGOFF_HANDOFF_EXIT` for a
+/// Windows user sign-out handoff, `0` otherwise.
+pub fn exit_code() -> i32 {
+    if LOGOFF_HANDOFF.load(Ordering::Acquire) {
+        LOGOFF_HANDOFF_EXIT
+    } else {
+        0
+    }
+}
+
 /// Resolves with the close code once someone asks the host to go away.
 pub async fn wait() -> u32 {
     let mut rx = code().subscribe();
@@ -165,6 +191,7 @@ fn request_and_wait(close_code: u32) {
 /// Installs the console handler and the hidden window; `helper` also
 /// listens for the service's events.
 pub fn install(helper: bool) {
+    HELPER_MODE.store(helper, Ordering::SeqCst);
     unsafe {
         if let Err(e) = SetConsoleCtrlHandler(Some(on_console), true) {
             log!("console handler: {e}");
@@ -180,9 +207,30 @@ pub fn install(helper: bool) {
     }
 }
 
+fn console_close_code(ctrl: u32, helper: bool) -> u32 {
+    if ctrl == CTRL_LOGOFF_EVENT && helper {
+        net::CLOSE_HANDOFF
+    } else if ctrl == CTRL_LOGOFF_EVENT || ctrl == CTRL_SHUTDOWN_EVENT {
+        net::CLOSE_SHUTDOWN
+    } else {
+        net::CLOSE_STOPPED
+    }
+}
+
+fn end_session_close_code(lparam: usize, helper: bool) -> u32 {
+    if helper && (lparam & ENDSESSION_LOGOFF) != 0 {
+        net::CLOSE_HANDOFF
+    } else {
+        net::CLOSE_SHUTDOWN
+    }
+}
+
 unsafe extern "system" fn on_console(ctrl: u32) -> BOOL {
-    let c = if ctrl == CTRL_LOGOFF_EVENT || ctrl == CTRL_SHUTDOWN_EVENT { net::CLOSE_SHUTDOWN } else { net::CLOSE_STOPPED };
-    log!("console event {ctrl}: closing the sessions");
+    let c = console_close_code(ctrl, HELPER_MODE.load(Ordering::Acquire));
+    if c == net::CLOSE_HANDOFF {
+        LOGOFF_HANDOFF.store(true, Ordering::Release);
+    }
+    log!("console event {ctrl}: closing the sessions (code {c})");
     request_and_wait(c);
     true.into()
 }
@@ -228,8 +276,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_QUERYENDSESSION => LRESULT(1),
         WM_ENDSESSION => {
             if wp.0 != 0 {
-                log!("Windows is ending the session: closing the sessions");
-                request_and_wait(net::CLOSE_SHUTDOWN);
+                let c = end_session_close_code(lp.0 as usize, HELPER_MODE.load(Ordering::Acquire));
+                if c == net::CLOSE_HANDOFF {
+                    LOGOFF_HANDOFF.store(true, Ordering::Release);
+                    log!("Windows is signing out the console session: handing off the sessions");
+                } else {
+                    log!("Windows is ending the session: closing the sessions");
+                }
+                request_and_wait(c);
             }
             LRESULT(0)
         }
@@ -308,5 +362,17 @@ mod tests {
             on_power_callback(std::ptr::null(), PBT_APMRESUMESUSPEND as u32, std::ptr::null());
         }
         assert_eq!(*rx.borrow(), before.wrapping_add(1));
+    }
+
+    #[test]
+    fn logoff_uses_handoff_only_in_helper_mode() {
+        assert_eq!(end_session_close_code(ENDSESSION_LOGOFF, true), net::CLOSE_HANDOFF);
+        assert_eq!(end_session_close_code(ENDSESSION_LOGOFF | 0x1, true), net::CLOSE_HANDOFF);
+        assert_eq!(end_session_close_code(0, true), net::CLOSE_SHUTDOWN);
+        assert_eq!(end_session_close_code(ENDSESSION_LOGOFF, false), net::CLOSE_SHUTDOWN);
+
+        assert_eq!(console_close_code(CTRL_LOGOFF_EVENT, true), net::CLOSE_HANDOFF);
+        assert_eq!(console_close_code(CTRL_SHUTDOWN_EVENT, true), net::CLOSE_SHUTDOWN);
+        assert_eq!(console_close_code(CTRL_LOGOFF_EVENT, false), net::CLOSE_SHUTDOWN);
     }
 }

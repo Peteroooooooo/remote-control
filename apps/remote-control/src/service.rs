@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU8, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -43,7 +43,10 @@ use windows::{
 };
 use windows_service::{
     define_windows_service,
-    service::{ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType},
+    service::{
+        ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
+        SessionChangeReason,
+    },
     service_control_handler::{self, ServiceControlHandlerResult, ServiceStatusHandle},
     service_dispatcher,
 };
@@ -202,6 +205,8 @@ fn stop_pending() {
 fn run_service() -> Result<()> {
     let stop = Arc::new(AtomicU8::new(RUN));
     let stop2 = stop.clone();
+    let logoff_session = Arc::new(AtomicU32::new(u32::MAX));
+    let logoff2 = logoff_session.clone();
     let handle = service_control_handler::register(SERVICE_NAME, move |ev| match ev {
         ServiceControl::Stop => {
             let _ = stop2.compare_exchange(RUN, STOP, Ordering::SeqCst, Ordering::SeqCst);
@@ -214,11 +219,26 @@ fn run_service() -> Result<()> {
             stop_pending();
             ServiceControlHandlerResult::NoError
         }
+        ServiceControl::SessionChange(param) => {
+            match param.reason {
+                SessionChangeReason::SessionLogoff | SessionChangeReason::SessionTerminate => {
+                    logoff2.store(param.notification.session_id, Ordering::SeqCst);
+                }
+                SessionChangeReason::ConsoleConnect => {
+                    logoff2.store(u32::MAX, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+            ServiceControlHandlerResult::NoError
+        }
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
         _ => ServiceControlHandlerResult::NotImplemented,
     })?;
     let _ = STATUS.set(handle);
-    let accept = ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN | ServiceControlAccept::PRESHUTDOWN;
+    let accept = ServiceControlAccept::STOP
+        | ServiceControlAccept::SHUTDOWN
+        | ServiceControlAccept::PRESHUTDOWN
+        | ServiceControlAccept::SESSION_CHANGE;
     handle.set_service_status(status(ServiceState::Running, accept))?;
 
     std::thread::spawn(|| {
@@ -236,7 +256,7 @@ fn run_service() -> Result<()> {
         log!("pipe ended: {r:?}");
     });
 
-    supervise(&stop);
+    supervise(&stop, &logoff_session);
     log!("service stopping");
     handle.set_service_status(status(ServiceState::Stopped, ServiceControlAccept::empty()))?;
     Ok(())
@@ -324,10 +344,50 @@ fn sync_service_exe(last_exe: &mut Option<PathBuf>, next_try: &mut Instant) {
     }
 }
 
+/// Safety cap for suppressing respawns into a session reported as logging off.
+const LOGOFF_WAIT_CAP: Duration = Duration::from_secs(15);
+
+/// Returns true while `console` still points to a session that is signing out,
+/// preventing `supervise` from respawning the helper into a dying session and
+/// triggering `quick_deaths` backoff.
+fn should_wait_logoff_console(console: u32, logoff_wait: Option<(u32, Duration)>) -> bool {
+    logoff_wait.is_some_and(|(sid, elapsed)| sid == console && elapsed < LOGOFF_WAIT_CAP)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HelperExitAction {
+    /// Session is logging off while console still points to it: hold respawn
+    /// until the console switches away (or `LOGOFF_WAIT_CAP`), keeping `handoff.txt`.
+    WaitLogoff,
+    /// Console already moved to a new session: respawn into the new session at once.
+    ImmediateHandoff,
+    /// Unexpected exit in the active session: apply `quick_deaths` backoff.
+    Backoff,
+}
+
+fn classify_helper_exit(
+    helper_session: u32,
+    exit_code: u32,
+    console: u32,
+    logoff_wait_session: Option<u32>,
+    logging_off: u32,
+) -> HelperExitAction {
+    let is_logoff_exit = exit_code == goaway::LOGOFF_HANDOFF_EXIT as u32
+        || logoff_wait_session == Some(helper_session)
+        || logging_off == helper_session;
+    if console != helper_session && console != u32::MAX {
+        HelperExitAction::ImmediateHandoff
+    } else if is_logoff_exit {
+        HelperExitAction::WaitLogoff
+    } else {
+        HelperExitAction::Backoff
+    }
+}
+
 /// Keeps a helper running in the active console session until `stop`. A user
 /// switch or a remote desktop session takes the console to another session;
 /// the helper follows it. A helper that keeps dying is restarted more slowly.
-fn supervise(stop: &AtomicU8) {
+fn supervise(stop: &AtomicU8, logoff_session: &AtomicU32) {
     let events = match StopEvents::create() {
         Ok(e) => Some(e),
         Err(e) => {
@@ -342,16 +402,52 @@ fn supervise(stop: &AtomicU8) {
     let mut last_exe: Option<PathBuf> = None;
     let mut next_path_heal = Instant::now();
     let mut no_console_ticks = 0u8;
+    let mut logoff_wait: Option<(u32, Instant)> = None;
     while stop.load(Ordering::SeqCst) == RUN {
         sync_service_exe(&mut last_exe, &mut next_path_heal);
         let console = unsafe { WTSGetActiveConsoleSessionId() };
+        let logging_off = logoff_session.load(Ordering::SeqCst);
+        if logging_off != u32::MAX && logoff_wait.is_none_or(|(s, _)| s != logging_off) {
+            logoff_wait = Some((logging_off, Instant::now()));
+        }
+        if let Some((sid, since)) = logoff_wait
+            && (sid != console || since.elapsed() >= LOGOFF_WAIT_CAP)
+        {
+            logoff_wait = None;
+            let _ = logoff_session.compare_exchange(sid, u32::MAX, Ordering::SeqCst, Ordering::SeqCst);
+        }
         if let Some(h) = helper.take() {
             if let Some(code) = h.exit_code() {
                 let lived = h.started.elapsed();
-                log!("helper in session {} exited with code {code} after {:.0} s", h.session, lived.as_secs_f64());
                 no_console_ticks = 0;
-                quick_deaths = if lived < Duration::from_secs(10) { quick_deaths + 1 } else { 0 };
-                next_try = Instant::now() + Duration::from_secs(1 << quick_deaths.min(5));
+                match classify_helper_exit(h.session, code, console, logoff_wait.map(|(s, _)| s), logging_off) {
+                    HelperExitAction::WaitLogoff => {
+                        log!(
+                            "helper in session {} exited for logoff handoff (code {code}) after {:.0} s",
+                            h.session,
+                            lived.as_secs_f64()
+                        );
+                        if logoff_wait.is_none_or(|(s, _)| s != h.session) {
+                            logoff_wait = Some((h.session, Instant::now()));
+                        }
+                        quick_deaths = 0;
+                        next_try = Instant::now();
+                    }
+                    HelperExitAction::ImmediateHandoff => {
+                        log!(
+                            "helper in session {} exited as console moved to {console} (code {code}) after {:.0} s",
+                            h.session,
+                            lived.as_secs_f64()
+                        );
+                        quick_deaths = 0;
+                        next_try = Instant::now();
+                    }
+                    HelperExitAction::Backoff => {
+                        log!("helper in session {} exited with code {code} after {:.0} s", h.session, lived.as_secs_f64());
+                        quick_deaths = if lived < Duration::from_secs(10) { quick_deaths + 1 } else { 0 };
+                        next_try = Instant::now() + Duration::from_secs(1 << quick_deaths.min(5));
+                    }
+                }
             } else if should_handoff_console(h.session, console, &mut no_console_ticks) {
                 log!("console moved from session {} to {console}: handing off the helper", h.session);
                 no_console_ticks = 0;
@@ -360,7 +456,8 @@ fn supervise(stop: &AtomicU8) {
                 helper = Some(h);
             }
         }
-        if helper.is_none() && console != u32::MAX && Instant::now() >= next_try {
+        let waiting_logoff = should_wait_logoff_console(console, logoff_wait.map(|(s, t)| (s, t.elapsed())));
+        if helper.is_none() && console != u32::MAX && !waiting_logoff && Instant::now() >= next_try {
             if let Some(e) = &events {
                 e.reset();
             }
@@ -563,7 +660,12 @@ pub fn allow_com_from_user() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::should_handoff_console;
+    use std::time::Duration;
+
+    use super::{
+        HelperExitAction, LOGOFF_WAIT_CAP, classify_helper_exit, should_handoff_console, should_wait_logoff_console,
+    };
+    use crate::goaway;
 
     #[test]
     fn console_handoff_debounces_transient_no_console_and_switches_immediately_on_new_session() {
@@ -584,5 +686,31 @@ mod tests {
         // Moving to a distinct valid session hands off immediately.
         ticks = 0;
         assert!(should_handoff_console(1, 2, &mut ticks));
+    }
+
+    #[test]
+    fn logoff_wait_blocks_only_dying_session_until_console_moves_or_cap() {
+        assert!(should_wait_logoff_console(1, Some((1, Duration::from_secs(1)))));
+        assert!(!should_wait_logoff_console(2, Some((1, Duration::from_secs(1)))));
+        assert!(!should_wait_logoff_console(1, Some((1, LOGOFF_WAIT_CAP))));
+        assert!(!should_wait_logoff_console(1, None));
+    }
+
+    #[test]
+    fn classify_helper_exit_handles_logoff_before_scm_and_fast_console_switch() {
+        let handoff = goaway::LOGOFF_HANDOFF_EXIT as u32;
+        // WM_ENDSESSION exited before SCM delivered SessionLogoff while console is still session 1:
+        // must hold respawn so the dying session never steals handoff.txt.
+        assert_eq!(classify_helper_exit(1, handoff, 1, None, u32::MAX), HelperExitAction::WaitLogoff);
+        // Transient u32::MAX console during logoff also waits without crash backoff.
+        assert_eq!(classify_helper_exit(1, handoff, u32::MAX, None, u32::MAX), HelperExitAction::WaitLogoff);
+        // SessionLogoff + ConsoleConnect already moved console to session 2 before the 500ms tick:
+        // respawn into session 2 immediately with zero backoff.
+        assert_eq!(classify_helper_exit(1, 0, 2, None, u32::MAX), HelperExitAction::ImmediateHandoff);
+        assert_eq!(classify_helper_exit(1, handoff, 2, Some(1), u32::MAX), HelperExitAction::ImmediateHandoff);
+        // SCM SessionLogoff already armed logoff_wait even if Windows killed the helper with another code.
+        assert_eq!(classify_helper_exit(1, 1, 1, Some(1), u32::MAX), HelperExitAction::WaitLogoff);
+        // Genuine unexpected exit in the still-active session uses backoff.
+        assert_eq!(classify_helper_exit(1, 1, 1, None, u32::MAX), HelperExitAction::Backoff);
     }
 }
