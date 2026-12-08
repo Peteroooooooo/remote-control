@@ -3028,6 +3028,7 @@ fn on_hi(
             platform: PLATFORM_ANDROID,
             form: my_form,
             version: env!("CARGO_PKG_VERSION").into(),
+            direct_wan_candidates: Vec::new(),
         };
     }
 
@@ -3132,6 +3133,7 @@ fn on_hi(
         platform: PLATFORM_ANDROID,
         form: my_form,
         version: env!("CARGO_PKG_VERSION").into(),
+        direct_wan_candidates: Vec::new(),
     }
 }
 
@@ -3289,6 +3291,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
             platform: PLATFORM_ANDROID,
             form: inner.self_form.load(Ordering::Relaxed),
             version: env!("CARGO_PKG_VERSION").into(),
+            direct_wan_candidates: Vec::new(),
         };
 
         match meet_ask(&conn, &hi).await {
