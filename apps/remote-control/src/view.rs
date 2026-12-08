@@ -2716,13 +2716,13 @@ fn encode_stamped_batch(wire: &mut Vec<u8>, items: impl IntoIterator<Item = Stam
     for item in items {
         if let Some(ms) = item.tick_ms {
             if last_tick != Some(ms) {
-                wire.extend_from_slice(&Msg::InputTick { ms }.encode());
+                Msg::InputTick { ms }.append_encoded(wire);
                 last_tick = Some(ms);
             }
         } else if matches!(item.msg, Msg::Throttle { .. }) {
             last_tick = None;
         }
-        wire.extend_from_slice(&item.msg.encode());
+        item.msg.append_encoded(wire);
     }
 }
 
@@ -2778,6 +2778,27 @@ mod tests {
         assert_eq!(batch[3].tick_ms, Some(245));
         assert!(matches!(batch[4].msg, Msg::MouseMove { x: 60, y: 60 }));
         assert_eq!(batch[4].tick_ms, Some(300));
+    }
+
+    #[test]
+    fn stamped_mouse_frames_match_wire_golden_and_owned_encoding() {
+        for (ms, x, y) in [(0, 0, u16::MAX), (u32::MAX, u16::MAX, 0), (0x1020_3040, 0x1234, 0xabcd)] {
+            let mut wire = vec![0xfe, 0xed]; // Existing bytes must not be overwritten by a length prefix.
+            encode_stamped_batch(&mut wire, [
+                StampedMsg { msg: Msg::MouseMove { x, y }, tick_ms: Some(ms) },
+                StampedMsg { msg: Msg::MouseButton { button: 1, down: false }, tick_ms: Some(ms) },
+            ]);
+            let [a, b, c, d] = ms.to_be_bytes();
+            let [e, f] = x.to_be_bytes();
+            let [g, h] = y.to_be_bytes();
+            assert_eq!(wire, [0xfe, 0xed, 0, 0, 0, 5, 18, a, b, c, d,
+                              0, 0, 0, 5, 2, e, f, g, h, 0, 0, 0, 3, 3, 1, 0]);
+            let mut owned = vec![0xfe, 0xed];
+            for msg in [Msg::InputTick { ms }, Msg::MouseMove { x, y }, Msg::MouseButton { button: 1, down: false }] {
+                owned.extend_from_slice(&msg.encode());
+            }
+            assert_eq!(wire, owned);
+        }
     }
 
     #[test]

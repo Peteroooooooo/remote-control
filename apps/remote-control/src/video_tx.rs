@@ -88,8 +88,8 @@ const RESEND_KEEP: Duration = Duration::from_secs(2);
 const RESEND_KEEP_BYTES: usize = 16 << 20;
 
 impl Sent {
-    fn add(&mut self, frame: u32, now: Instant, packets: Vec<Bytes>) {
-        self.bytes += packets.iter().map(Bytes::len).sum::<usize>();
+    fn add(&mut self, frame: u32, now: Instant, packets: Vec<Bytes>, wire_bytes: usize) {
+        self.bytes += wire_bytes;
         self.frames.push_back((frame, now, packets));
         while let Some((_, at, p)) = self.frames.front()
             && (now.duration_since(*at) > RESEND_KEEP || self.bytes > RESEND_KEEP_BYTES)
@@ -385,7 +385,7 @@ impl VideoTx {
             .map(Bytes::from)
             .collect();
         let bytes: usize = packets.iter().map(Bytes::len).sum();
-        self.sent.lock().unwrap().add(f, Instant::now(), packets.clone());
+        self.sent.lock().unwrap().add(f, Instant::now(), packets.clone(), bytes);
         {
             let mut s = self.st.lock().unwrap();
             s.wire_sent += bytes as u64;
