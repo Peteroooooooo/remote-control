@@ -45,6 +45,64 @@ const RUMBLE_THROTTLE: Duration = Duration::from_millis(33);
 /// Viewer gamepad polling interval (~125 Hz).
 const POLL_INTERVAL: Duration = Duration::from_millis(8);
 
+/// Brief grace before unplugging virtual controllers on focus loss while sibling
+/// display windows exist, absorbing cross-process focus transitions.
+const SIBLING_UNFOCUS_GRACE: Duration = Duration::from_millis(80);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FocusDecision {
+    Forward { force_resync: bool },
+    Hold,
+    Release,
+    Idle,
+}
+
+#[derive(Default)]
+struct FocusGate {
+    active: bool,
+    lost_since: Option<Instant>,
+    last_epoch: u64,
+}
+
+impl FocusGate {
+    fn step(
+        &mut self,
+        focused: bool,
+        host_ready: bool,
+        has_siblings: bool,
+        resync_epoch: u64,
+        now: Instant,
+    ) -> FocusDecision {
+        if focused && host_ready {
+            self.lost_since = None;
+            let force_resync = self.active && resync_epoch != self.last_epoch;
+            self.last_epoch = resync_epoch;
+            self.active = true;
+            return FocusDecision::Forward { force_resync };
+        }
+        if !self.active {
+            self.lost_since = None;
+            self.last_epoch = resync_epoch;
+            return FocusDecision::Idle;
+        }
+        if !host_ready || !has_siblings {
+            self.active = false;
+            self.lost_since = None;
+            self.last_epoch = resync_epoch;
+            return FocusDecision::Release;
+        }
+        let since = *self.lost_since.get_or_insert(now);
+        if now.duration_since(since) >= SIBLING_UNFOCUS_GRACE {
+            self.active = false;
+            self.lost_since = None;
+            self.last_epoch = resync_epoch;
+            FocusDecision::Release
+        } else {
+            FocusDecision::Hold
+        }
+    }
+}
+
 /// Windows `CREATE_NO_WINDOW` process creation flag.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -549,7 +607,7 @@ impl GamepadViewer {
         let mut last_sent: [Option<GamepadState>; MAX_GAMEPAD_SLOTS] = [None; MAX_GAMEPAD_SLOTS];
         let mut active_effects: [Option<Effect>; MAX_GAMEPAD_SLOTS] = [None, None, None, None];
         let mut sent_any_active = false;
-        let mut was_focused = false;
+        let mut focus_gate = FocusGate::default();
 
         while !stop.load(Ordering::Acquire) {
             // Drain all pending gilrs events to keep internal state fresh.
@@ -584,7 +642,15 @@ impl GamepadViewer {
                 }
             }
 
-            let is_focused = focused.load(Ordering::Acquire);
+            let (is_focused, has_siblings, resync_epoch) = crate::window::gamepad_focus_state(&focused);
+            let decision = focus_gate.step(
+                is_focused,
+                host_ready.load(Ordering::Acquire),
+                has_siblings,
+                resync_epoch,
+                Instant::now(),
+            );
+            let allow_rumble = matches!(decision, FocusDecision::Forward { .. });
 
             // 3. Process incoming rumble commands.
             while let Ok((slot, large_motor, small_motor)) = rumble_rx.try_recv() {
@@ -594,7 +660,7 @@ impl GamepadViewer {
                 }
                 // Stop previous effect on this slot.
                 active_effects[idx] = None;
-                if !is_focused || (large_motor == 0 && small_motor == 0) {
+                if !allow_rumble || (large_motor == 0 && small_motor == 0) {
                     continue;
                 }
                 if let Some(gid) = slots[idx]
@@ -604,9 +670,9 @@ impl GamepadViewer {
                 }
             }
 
-            // 4. Gate forwarding on window focus and host gamepad capability.
-            if !is_focused || !host_ready.load(Ordering::Acquire) {
-                if was_focused {
+            // 4. Gate forwarding on window-group focus and host gamepad capability.
+            match decision {
+                FocusDecision::Release => {
                     for eff in &mut active_effects {
                         *eff = None;
                     }
@@ -615,12 +681,19 @@ impl GamepadViewer {
                         last_sent = [None; MAX_GAMEPAD_SLOTS];
                         sent_any_active = false;
                     }
-                    was_focused = false;
+                    std::thread::sleep(POLL_INTERVAL);
+                    continue;
                 }
-                std::thread::sleep(POLL_INTERVAL);
-                continue;
+                FocusDecision::Hold | FocusDecision::Idle => {
+                    std::thread::sleep(POLL_INTERVAL);
+                    continue;
+                }
+                FocusDecision::Forward { force_resync } => {
+                    if force_resync {
+                        last_sent = [None; MAX_GAMEPAD_SLOTS];
+                    }
+                }
             }
-            was_focused = true;
 
             // 5. Compute active_mask and emit change-triggered state snapshots.
             let mut active_mask = 0u8;
@@ -1021,5 +1094,42 @@ mod tests {
         }
         assert!(disconnected, "Virtual XInput controller remained connected after release_all()");
         eprintln!("[E2E] Confirmed XInput user_index={user_idx} cleanly unplugged!");
+    }
+
+    #[test]
+    fn focus_gate_absorbs_sibling_switch_resyncs_on_epoch_and_releases_after_grace() {
+        let t0 = Instant::now();
+        let mut gate = FocusGate::default();
+
+        // Starts idle while unfocused.
+        assert_eq!(gate.step(false, true, true, 0, t0), FocusDecision::Idle);
+        // Focused + host ready -> forward without forced resync.
+        assert_eq!(gate.step(true, true, true, 0, t0), FocusDecision::Forward { force_resync: false });
+
+        // Brief focus gap with sibling windows open -> holds without unplugging.
+        let t1 = t0 + Duration::from_millis(10);
+        assert_eq!(gate.step(false, true, true, 0, t1), FocusDecision::Hold);
+        let t2 = t0 + Duration::from_millis(30);
+        assert_eq!(gate.step(true, true, true, 0, t2), FocusDecision::Forward { force_resync: false });
+
+        // If a ReleaseAll bumped the resync epoch before sibling focus landed,
+        // returning to focus forces a full snapshot resend instead of leaving
+        // the host controller ghost-unplugged.
+        let t3 = t2 + Duration::from_millis(10);
+        assert_eq!(gate.step(false, true, true, 1, t3), FocusDecision::Hold);
+        let t4 = t3 + Duration::from_millis(10);
+        assert_eq!(gate.step(true, true, true, 1, t4), FocusDecision::Forward { force_resync: true });
+        assert_eq!(gate.step(true, true, true, 1, t4), FocusDecision::Forward { force_resync: false });
+
+        // Real unfocus (e.g. switched to local app or sibling crashed) releases after grace.
+        let t5 = t4 + Duration::from_millis(10);
+        assert_eq!(gate.step(false, true, true, 1, t5), FocusDecision::Hold);
+        let t6 = t5 + SIBLING_UNFOCUS_GRACE;
+        assert_eq!(gate.step(false, true, true, 1, t6), FocusDecision::Release);
+        assert_eq!(gate.step(false, true, true, 1, t6 + Duration::from_millis(8)), FocusDecision::Idle);
+
+        // Single-window mode (no siblings) releases immediately with zero grace.
+        assert_eq!(gate.step(true, true, false, 1, t6), FocusDecision::Forward { force_resync: false });
+        assert_eq!(gate.step(false, true, false, 1, t6), FocusDecision::Release);
     }
 }

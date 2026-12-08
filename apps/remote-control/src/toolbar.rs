@@ -86,14 +86,21 @@ const FIRST_SHOW: Duration = Duration::from_millis(1500);
 /// Goes up this long after the pointer left the expanded bar.
 const LINGER: Duration = Duration::from_millis(700);
 const TIP_DELAY: Duration = Duration::from_millis(500);
+const POP_TIP_DELAY: Duration = Duration::from_millis(220);
 const SLIDE: f32 = 0.26;
 
 fn released_note() -> &'static str {
     tr("键鼠已释放，点画面继续", "Input released — click screen to resume")
 }
 
+/// What the last button does: a window of its own closes just itself, while the
+/// main window ends the view it was opened from.
 fn disconnect_label() -> &'static str {
-    tr("断开", "Disconnect")
+    if window::detached() {
+        tr("关闭", "Close")
+    } else {
+        tr("断开", "Disconnect")
+    }
 }
 
 const TIMER_ANIMATE: usize = 1;
@@ -414,7 +421,9 @@ impl Chip {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum MonAction {
-    SelectMonitor(usize),
+    SelectMonitor(usize, String),
+    /// Open a window of its own for this display: (its id, the name shown here).
+    Detach(String, String),
     CloseVirtual(String),
     PullWindow(u64),
     OpenCreate,
@@ -582,6 +591,7 @@ struct State {
     mon_synced_dev: String,
     mon_hits: Vec<(MonAction, RECT)>,
     mon_hover: Option<usize>,
+    mon_hover_since: Option<Instant>,
     mon_pressed: Option<usize>,
     chips: Vec<(Chip, RECT)>,
     chip_hover: Option<Chip>,
@@ -680,6 +690,7 @@ pub fn dismiss() -> bool {
             s.mon_view = MonView::List;
             s.mon_field = None;
             s.mon_hover = None;
+            s.mon_hover_since = None;
             s.mon_pressed = None;
         }
         if s.full && s.open && !look.hold && !look.released && !look.no_display && s.slider_drag.is_none() {
@@ -948,6 +959,7 @@ fn open(owner: HWND) -> windows::core::Result<()> {
             mon_synced_dev: String::new(),
             mon_hits: Vec::new(),
             mon_hover: None,
+            mon_hover_since: None,
             mon_pressed: None,
             chips: Vec::new(),
             chip_hover: None,
@@ -1062,6 +1074,12 @@ fn tip(part: Part, look: &Look) -> Option<String> {
             let (current, count) = window::monitors();
             if count == 0 {
                 tr("屏幕：无可用屏幕", "Displays: none available").into()
+            } else if window::detached() {
+                if is_en() {
+                    format!("Display {}/{count} (switch display for this window)", current + 1)
+                } else {
+                    format!("屏幕 {}/{count}（切换此窗口显示的屏幕）", current + 1)
+                }
             } else if is_en() {
                 format!("Display {}/{count} (switch, virtual displays)", current + 1)
             } else {
@@ -1086,15 +1104,19 @@ fn tip(part: Part, look: &Look) -> Option<String> {
             }
         }
         Part::More => {
-            let base = tr("更多：隐私屏、锁屏、Ctrl+Alt+Del、终端", "More: privacy screen, auto-lock, Ctrl+Alt+Del, terminal");
-            if look.privacy_screen {
-                if is_en() {
-                    format!("Privacy screen ON (physical display off) · {base}")
-                } else {
-                    format!("隐私屏已开启 · {base}")
-                }
+            if window::detached() {
+                tr("更多：Ctrl+Alt+Del、终端、指南", "More: Ctrl+Alt+Del, terminal, guide").into()
             } else {
-                base.into()
+                let base = tr("更多：隐私屏、锁屏、Ctrl+Alt+Del、终端", "More: privacy screen, auto-lock, Ctrl+Alt+Del, terminal");
+                if look.privacy_screen {
+                    if is_en() {
+                        format!("Privacy screen ON (physical display off) · {base}")
+                    } else {
+                        format!("隐私屏已开启 · {base}")
+                    }
+                } else {
+                    base.into()
+                }
             }
         }
         Part::Full if look.full => tr("退出全屏", "Exit full screen").into(),
@@ -1168,9 +1190,15 @@ fn layout(px: &dyn Fn(i32) -> i32, m: &Metrics, h: i32, x0: i32, badge_w: i32, e
         seps.push(x);
         x += px(7);
     }
-    let icons = [Part::Monitor, Part::Quality, Part::Audio, Part::More, Part::Full];
+    // A new window can freely switch displays on its own, while session-wide
+    // audio stays on the main window so audio is never duplicated.
+    let icons: &[Part] = if window::detached() {
+        &[Part::Monitor, Part::Quality, Part::More, Part::Full]
+    } else {
+        &[Part::Monitor, Part::Quality, Part::Audio, Part::More, Part::Full]
+    };
     let (t, b) = span(m.icon_h);
-    for p in icons {
+    for &p in icons {
         let w = px(m.icon_w);
         parts.push((p, rect(x, t, x + w, b)));
         x += w + px(2);
@@ -1604,7 +1632,7 @@ pub fn caption_mouse(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
         WM_RBUTTONUP => {
             let k = client_at();
             let was = with(|s| s.r_pressed.take()).flatten();
-            if was == Some(Hot::Part(Part::Audio)) && k == was {
+            if was == Some(Hot::Part(Part::Audio)) && k == was && !window::detached() {
                 audio::config::toggle_enabled();
                 return Some(LRESULT(0));
             }
@@ -1678,6 +1706,28 @@ fn due_tip(st: &State, look: &Look) -> Option<(Part, String)> {
         }
         _ => None,
     }
+}
+
+fn mon_action_tip(action: &MonAction) -> Option<String> {
+    match action {
+        MonAction::Detach(_, _) => Some(tr("在新窗口中打开此屏幕", "Open this display in a new window").into()),
+        MonAction::CloseVirtual(_) => Some(tr("关闭并移除此虚拟屏", "Close and remove this virtual display").into()),
+        _ => None,
+    }
+}
+
+fn due_pop_tip(st: &State) -> Option<(RECT, String)> {
+    if !st.monitor_menu || st.mon_pressed.is_some() {
+        return None;
+    }
+    let idx = st.mon_hover?;
+    let since = st.mon_hover_since?;
+    if since.elapsed() < POP_TIP_DELAY {
+        return None;
+    }
+    let (action, br) = st.mon_hits.get(idx)?;
+    let text = mon_action_tip(action)?;
+    Some((*br, text))
 }
 
 fn panel_size(px: &dyn Fn(i32) -> i32, look: &Look, key_w: i32, value_w: i32) -> (i32, i32) {
@@ -2049,12 +2099,14 @@ enum BtnStyle {
     Row,
     Chip,
     Ghost,
+    SubtleIcon,
     Primary,
     Danger,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActionIconKind {
+    Popout,
     PullWindow,
     SendSas,
     Terminal,
@@ -2370,7 +2422,30 @@ fn append_vd_create_panel(
     *y += bh + px(2);
 }
 
+// Preserve ordinary selection on peers with no stable IDs. If a display was
+// unplugged or reordered since painting the menu, never use another one's index.
+fn resolve_monitor_row(list: &[MonitorDesc], old_index: usize, id: &str) -> Option<usize> {
+    if list.get(old_index).is_some_and(|m| m.id == id) {
+        return Some(old_index);
+    }
+    if id.is_empty() {
+        return None;
+    }
+    list.iter().position(|m| m.id == id)
+}
+
 fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &Pal) -> MonLayout {
+    let popouts_enabled = !window::detached() && crate::view::can_detach_display();
+    monitor_menu_layout_inner(px, st, look, pal, popouts_enabled)
+}
+
+fn monitor_menu_layout_inner(
+    px: &dyn Fn(i32) -> i32,
+    st: &State,
+    look: &Look,
+    pal: &Pal,
+    popouts_enabled: bool,
+) -> MonLayout {
     let mut c = Canvas::offscreen(1, 1, rgb(pal.pop_bg));
     let f = c.font(px(13), false);
     let f_sm = c.font(px(12), false);
@@ -2385,13 +2460,35 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &P
         tag: Option<(&'static str, u32, u32)>,
         spec: String,
         is_virtual: bool,
+        /// No window shows it yet, so it can be opened in one.
+        detach: bool,
+        /// A window for it was opened and is still connecting.
+        opening: bool,
+        /// Its window could not be opened a moment ago.
+        failed: bool,
     }
+
+    let is_detached = window::detached();
+    let detach_w = px(26);
+    let opening_txt = tr("正在打开…", "Opening…");
+    let opening_w = c.text_width(opening_txt, f_xs) + px(18);
+    let failed_txt = tr("没能打开", "Could not open");
+    let failed_w = c.text_width(failed_txt, f_xs) + px(18);
+    let has_close_col = !is_detached && look.input && look.monitor_list.iter().any(|m| m.is_virtual);
+    let close_col = if has_close_col { close_w + px(8) } else { 0 };
+    let (opening, failed) = if popouts_enabled {
+        let mut opening = window::opening_ids();
+        opening.extend(crate::view::pending_popouts());
+        (opening, window::failed_ids())
+    } else {
+        Default::default()
+    };
 
     let mut rows: Vec<RowInfo> = Vec::new();
     let mut row_names: Vec<String> = Vec::new();
     let mut phys_n = 0usize;
     let mut virt_n = 0usize;
-    let mut need_w = px(376);
+    let mut need_w = if is_detached { px(320) } else { px(376) };
     for (idx, mon) in look.monitor_list.iter().enumerate() {
         let (name, tag) = if mon.is_virtual {
             virt_n += 1;
@@ -2419,7 +2516,18 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &P
         };
         let spec = format!("{}×{} · {}Hz", mon.width, mon.height, mon.hz);
         let tag_w = tag.map_or(0, |(t, _, _)| px(6) + c.text_width(t, f_xs) + px(14));
-        let close_need = if mon.is_virtual && look.input { px(10) + close_w } else { 0 };
+        let is_opening = popouts_enabled && opening.contains(&mon.id);
+        let did_fail = popouts_enabled && !is_opening && failed.contains(&mon.id);
+        let detach = popouts_enabled && !mon.id.is_empty() && !is_opening && !did_fail;
+        let detach_need = if detach {
+            px(8) + detach_w
+        } else if is_opening {
+            px(8) + opening_w
+        } else if did_fail {
+            px(8) + failed_w
+        } else {
+            0
+        };
         let row_need = pad * 2
             + px(10)
             + px(13)
@@ -2428,11 +2536,12 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &P
             + tag_w
             + px(16)
             + c.text_width(&spec, f_sm)
-            + close_need
+            + close_col
+            + detach_need
             + px(8);
         need_w = need_w.max(row_need);
         row_names.push(name.clone());
-        rows.push(RowInfo { idx, name, tag, spec, is_virtual: mon.is_virtual });
+        rows.push(RowInfo { idx, name, tag, spec, is_virtual: mon.is_virtual, detach, opening: is_opening, failed: did_fail });
     }
     let w = need_w.min(px(450));
     let mut elems = Vec::new();
@@ -2633,7 +2742,7 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &P
                 r: rect(pad, y, w - pad, y + rh),
                 radius: px(8),
                 text: String::new(),
-                action: MonAction::SelectMonitor(row.idx),
+                action: MonAction::SelectMonitor(row.idx, look.monitor_list[row.idx].id.clone()),
                 style: BtnStyle::Row,
                 active: false,
                 disabled: false,
@@ -2647,11 +2756,13 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &P
             let name_w = c.text_width(&row.name, f);
             elems.push(MonElem::Text {
                 r: rect(name_l, y, name_l + name_w + 2, y + rh),
-                text: row.name,
+                text: row.name.clone(),
                 color: pal.text,
                 center: false,
                 font: MonFont::Regular,
             });
+            // What follows the name starts where the tag ends.
+            let mut left_end = name_l + name_w;
             if let Some((tag_txt, tag_bg, tag_fg)) = row.tag {
                 let tw = c.text_width(tag_txt, f_xs) + px(14);
                 let th = px(18);
@@ -2670,9 +2781,10 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &P
                     center: true,
                     font: MonFont::Tiny,
                 });
+                left_end = tl + tw;
             }
 
-            let right_edge = if row.is_virtual && look.input {
+            if !is_detached && row.is_virtual && look.input {
                 let ch = px(22);
                 let cl = w - pad - px(8) - close_w;
                 let ct = y + (rh - ch) / 2;
@@ -2687,13 +2799,67 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &P
                     disabled: false,
                     font: MonFont::Tiny,
                 });
-                cl - px(10)
-            } else {
-                w - pad - px(8)
-            };
-            let spec_w = c.text_width(&row.spec, f_sm);
+            }
+            if row.detach {
+                let bh = px(22);
+                let bl = w - pad - px(8) - close_col - detach_w;
+                let bt = y + (rh - bh) / 2;
+                let id = look.monitor_list[row.idx].id.clone();
+                elems.push(MonElem::Button {
+                    r: rect(bl, bt, bl + detach_w, bt + bh),
+                    radius: px(6),
+                    text: String::new(),
+                    action: MonAction::Detach(id, row.name.clone()),
+                    style: BtnStyle::SubtleIcon,
+                    active: false,
+                    disabled: false,
+                    font: MonFont::Tiny,
+                });
+            } else if row.opening {
+                let bh = px(22);
+                let bl = w - pad - px(8) - close_col - opening_w;
+                let bt = y + (rh - bh) / 2;
+                elems.push(MonElem::Button {
+                    r: rect(bl, bt, bl + opening_w, bt + bh),
+                    radius: bh / 2,
+                    text: opening_txt.into(),
+                    action: MonAction::SelectMonitor(row.idx, look.monitor_list[row.idx].id.clone()),
+                    style: BtnStyle::Ghost,
+                    active: false,
+                    disabled: true,
+                    font: MonFont::Tiny,
+                });
+            } else if row.failed {
+                let bh = px(22);
+                let bl = w - pad - px(8) - close_col - failed_w;
+                let bt = y + (rh - bh) / 2;
+                elems.push(MonElem::Button {
+                    r: rect(bl, bt, bl + failed_w, bt + bh),
+                    radius: bh / 2,
+                    text: failed_txt.into(),
+                    action: MonAction::SelectMonitor(row.idx, look.monitor_list[row.idx].id.clone()),
+                    style: BtnStyle::Ghost,
+                    active: false,
+                    disabled: true,
+                    font: MonFont::Tiny,
+                });
+            }
+            let right_edge = w
+                - pad
+                - px(8)
+                - close_col
+                - if row.detach {
+                    detach_w + px(8)
+                } else if row.opening {
+                    opening_w + px(8)
+                } else if row.failed {
+                    failed_w + px(8)
+                } else {
+                    0
+                };
+            let spec_l = left_end + px(8);
             elems.push(MonElem::Text {
-                r: rect(right_edge - spec_w - 2, y, right_edge, y + rh),
+                r: rect(spec_l, y, right_edge.max(spec_l), y + rh),
                 text: row.spec,
                 color: pal.text2,
                 center: false,
@@ -2703,62 +2869,64 @@ fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &P
         }
     }
 
-    y += px(4);
-    elems.push(MonElem::Line { l: pad + px(6), r: w - pad - px(6), y });
-    y += px(5);
+    if !is_detached {
+        y += px(4);
+        elems.push(MonElem::Line { l: pad + px(6), r: w - pad - px(6), y });
+        y += px(5);
 
-    // + 新建虚拟屏 row
-    let add_h = px(34);
-    let full = virt_count >= MAX_VIRTUAL_DISPLAYS;
-    let can_add = look.input && !full;
-    let add_txt = tr("新建虚拟屏", "New virtual display");
-    let add_col = if can_add { pal.link } else { pal.text3 };
-    elems.push(MonElem::Button {
-        r: rect(pad, y, w - pad, y + add_h),
-        radius: px(8),
-        text: String::new(),
-        action: MonAction::OpenCreate,
-        style: BtnStyle::Row,
-        active: false,
-        disabled: !can_add,
-        font: MonFont::Regular,
-    });
-    elems.push(MonElem::PlusIcon {
-        cx: pad + px(10) + px(6),
-        cy: y + add_h / 2,
-        half: px(5),
-        color: add_col,
-    });
-    let add_l = pad + px(10) + px(13) + px(10);
-    let aux_txt = if !look.input {
-        Some(tr("仅观看模式", "View-only"))
-    } else if full {
-        Some(tr("最多 4 块虚拟屏", "Max 4 virtual displays"))
-    } else {
-        None
-    };
-    let aux_w = aux_txt.map_or(0, |t| c.text_width(t, f_xs) + px(12));
-    elems.push(MonElem::Text {
-        r: rect(add_l, y, w - pad - px(8) - aux_w, y + add_h),
-        text: add_txt.into(),
-        color: add_col,
-        center: false,
-        font: MonFont::Regular,
-    });
-    if let Some(aux) = aux_txt {
-        let tw = c.text_width(aux, f_xs);
-        elems.push(MonElem::Text {
-            r: rect(w - pad - px(8) - tw - 2, y, w - pad - px(8), y + add_h),
-            text: aux.into(),
-            color: pal.text3,
-            center: false,
-            font: MonFont::Tiny,
+        // + 新建虚拟屏 row
+        let add_h = px(34);
+        let full = virt_count >= MAX_VIRTUAL_DISPLAYS;
+        let can_add = look.input && !full;
+        let add_txt = tr("新建虚拟屏", "New virtual display");
+        let add_col = if can_add { pal.link } else { pal.text3 };
+        elems.push(MonElem::Button {
+            r: rect(pad, y, w - pad, y + add_h),
+            radius: px(8),
+            text: String::new(),
+            action: MonAction::OpenCreate,
+            style: BtnStyle::Row,
+            active: false,
+            disabled: !can_add,
+            font: MonFont::Regular,
         });
+        elems.push(MonElem::PlusIcon {
+            cx: pad + px(10) + px(6),
+            cy: y + add_h / 2,
+            half: px(5),
+            color: add_col,
+        });
+        let add_l = pad + px(10) + px(13) + px(10);
+        let aux_txt = if !look.input {
+            Some(tr("仅观看模式", "View-only"))
+        } else if full {
+            Some(tr("最多 4 块虚拟屏", "Max 4 virtual displays"))
+        } else {
+            None
+        };
+        let aux_w = aux_txt.map_or(0, |t| c.text_width(t, f_xs) + px(12));
+        elems.push(MonElem::Text {
+            r: rect(add_l, y, w - pad - px(8) - aux_w, y + add_h),
+            text: add_txt.into(),
+            color: add_col,
+            center: false,
+            font: MonFont::Regular,
+        });
+        if let Some(aux) = aux_txt {
+            let tw = c.text_width(aux, f_xs);
+            elems.push(MonElem::Text {
+                r: rect(w - pad - px(8) - tw - 2, y, w - pad - px(8), y + add_h),
+                text: aux.into(),
+                color: pal.text3,
+                center: false,
+                font: MonFont::Tiny,
+            });
+        }
+        y += add_h;
     }
-    y += add_h;
 
     // Other displays' open windows: click an individual app to pull it onto the current display.
-    let other_wins: Vec<&WindowDesc> = if look.input && look.monitor_list.len() > 1 {
+    let other_wins: Vec<&WindowDesc> = if !is_detached && look.input && look.monitor_list.len() > 1 {
         look.windows
             .iter()
             .filter(|win| {
@@ -3025,7 +3193,8 @@ fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &Pal)
         MonAction::MoreOpenGuide,
     ));
 
-    let mut need_w = if look.input { px(286) } else { px(236) };
+    let is_detached = window::detached();
+    let mut need_w = if look.input && !is_detached { px(286) } else { px(236) };
     for (_, title, hint, _) in &items {
         let hint_w = hint.map_or(0, |h| px(16) + c.text_width(h, f_xs));
         need_w = need_w.max(pad * 2 + px(36) + c.text_width(title, f) + hint_w + px(14));
@@ -3034,7 +3203,7 @@ fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &Pal)
     let mut elems = Vec::new();
     let mut y = pad;
 
-    if let Some(err) = look.privacy_error.as_ref() {
+    if !is_detached && let Some(err) = look.privacy_error.as_ref() {
         let bh = px(26);
         let dismiss_w = px(22);
         elems.push(MonElem::Fill {
@@ -3063,8 +3232,8 @@ fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &Pal)
         y += bh + px(6);
     }
 
-    // Privacy & auto-lock section at top of More (`...`) menu.
-    if look.input {
+    // Privacy & auto-lock section at top of More (`...`) menu (main window only).
+    if look.input && !is_detached {
         let pv_top_h = px(44);
         let sw_row_h = px(30);
         let pv_h = pv_top_h + if look.privacy_allowed { sw_row_h * 2 } else { 0 };
@@ -3398,6 +3567,59 @@ fn no_display_card_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal:
     MonLayout { size: (w, y + pad), radius: px(14), elems }
 }
 
+fn paint_action_icon(c: &Canvas, px: &dyn Fn(i32) -> i32, cx: i32, cy: i32, kind: ActionIconKind, color: u32) {
+    let s = px(16) as f32 / 16.0;
+    let (ox, oy) = (cx as f32 - 7.0 * s, cy as f32 - 7.0 * s);
+    let pt = |x: f32, y: f32| (ox + x * s, oy + y * s);
+    let sw = 1.4 * s;
+    let col = rgb(color);
+    let ln = |pts: &[(f32, f32)]| c.lines(&pts.iter().map(|&(x, y)| pt(x, y)).collect::<Vec<_>>(), sw, col);
+    match kind {
+        ActionIconKind::Popout => {
+            // Apple SF Symbols `arrow.up.forward.square`-inspired pop-out icon.
+            let psw = 1.35 * s;
+            let pln = |pts: &[(f32, f32)]| c.lines(&pts.iter().map(|&(x, y)| pt(x, y)).collect::<Vec<_>>(), psw, col);
+            pln(&[
+                (6.2, 2.5),
+                (3.4, 2.5),
+                (2.5, 3.4),
+                (2.5, 10.6),
+                (3.4, 11.5),
+                (10.6, 11.5),
+                (11.5, 10.6),
+                (11.5, 7.8),
+            ]);
+            pln(&[(8.1, 2.5), (11.5, 2.5), (11.5, 5.9)]);
+            pln(&[(6.4, 7.6), (11.3, 2.7)]);
+        }
+        ActionIconKind::PullWindow => {
+            // Compact window box with pull-in arrow.
+            ln(&[(2.0, 2.5), (12.0, 2.5), (12.0, 11.5), (2.0, 11.5), (2.0, 2.5)]);
+            ln(&[(2.0, 5.2), (12.0, 5.2)]);
+            ln(&[(8.8, 7.2), (5.4, 9.6)]);
+            ln(&[(5.4, 7.2), (5.4, 9.6), (7.8, 9.6)]);
+        }
+        ActionIconKind::SendSas => {
+            // Keyboard glyph.
+            ln(&[(1.5, 3.5), (12.5, 3.5), (12.5, 10.5), (1.5, 10.5), (1.5, 3.5)]);
+            ln(&[(3.8, 7.0), (3.9, 7.0)]);
+            ln(&[(6.0, 7.0), (6.1, 7.0)]);
+            ln(&[(8.2, 7.0), (10.5, 7.0)]);
+        }
+        ActionIconKind::Terminal => {
+            // Terminal >_ glyph.
+            ln(&[(1.5, 2.5), (12.5, 2.5), (12.5, 11.5), (1.5, 11.5), (1.5, 2.5)]);
+            ln(&[(3.8, 5.5), (6.0, 7.2), (3.8, 8.9)]);
+            ln(&[(7.2, 9.2), (10.2, 9.2)]);
+        }
+        ActionIconKind::Guide => {
+            // Open book / guide glyph.
+            ln(&[(1.8, 3.0), (6.4, 3.8), (6.4, 11.4), (1.8, 10.6), (1.8, 3.0)]);
+            ln(&[(12.2, 3.0), (7.6, 3.8), (7.6, 11.4), (12.2, 10.6), (12.2, 3.0)]);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_mon_layout(
     c: &mut Canvas,
@@ -3463,39 +3685,7 @@ fn paint_mon_layout(
                 c.lines(&[(x, y - h), (x, y + h)], sw, rgb(*color));
             }
             MonElem::ActionIcon { cx, cy, kind, color } => {
-                let s = px(16) as f32 / 16.0;
-                let (ox, oy) = ((dx + cx) as f32 - 7.0 * s, (dy + cy) as f32 - 7.0 * s);
-                let pt = |x: f32, y: f32| (ox + x * s, oy + y * s);
-                let sw = 1.4 * s;
-                let col = rgb(*color);
-                let ln = |pts: &[(f32, f32)]| c.lines(&pts.iter().map(|&(x, y)| pt(x, y)).collect::<Vec<_>>(), sw, col);
-                match kind {
-                    ActionIconKind::PullWindow => {
-                        // Compact window box with pull-in arrow.
-                        ln(&[(2.0, 2.5), (12.0, 2.5), (12.0, 11.5), (2.0, 11.5), (2.0, 2.5)]);
-                        ln(&[(2.0, 5.2), (12.0, 5.2)]);
-                        ln(&[(8.8, 7.2), (5.4, 9.6)]);
-                        ln(&[(5.4, 7.2), (5.4, 9.6), (7.8, 9.6)]);
-                    }
-                    ActionIconKind::SendSas => {
-                        // Keyboard glyph.
-                        ln(&[(1.5, 3.5), (12.5, 3.5), (12.5, 10.5), (1.5, 10.5), (1.5, 3.5)]);
-                        ln(&[(3.8, 7.0), (3.9, 7.0)]);
-                        ln(&[(6.0, 7.0), (6.1, 7.0)]);
-                        ln(&[(8.2, 7.0), (10.5, 7.0)]);
-                    }
-                    ActionIconKind::Terminal => {
-                        // Terminal >_ glyph.
-                        ln(&[(1.5, 2.5), (12.5, 2.5), (12.5, 11.5), (1.5, 11.5), (1.5, 2.5)]);
-                        ln(&[(3.8, 5.5), (6.0, 7.2), (3.8, 8.9)]);
-                        ln(&[(7.2, 9.2), (10.2, 9.2)]);
-                    }
-                    ActionIconKind::Guide => {
-                        // Open book / guide glyph.
-                        ln(&[(1.8, 3.0), (6.4, 3.8), (6.4, 11.4), (1.8, 10.6), (1.8, 3.0)]);
-                        ln(&[(12.2, 3.0), (7.6, 3.8), (7.6, 11.4), (12.2, 10.6), (12.2, 3.0)]);
-                    }
-                }
+                paint_action_icon(c, px, dx + cx, dy + cy, *kind, *color);
             }
             MonElem::Line { l, r: lr, y } => {
                 if glass {
@@ -3541,6 +3731,22 @@ fn paint_mon_layout(
                             }
                             if hot { pal.text } else { pal.text2 }
                         }
+                        BtnStyle::SubtleIcon => {
+                            let (col, a) = if down {
+                                if theme::light() { (0x000000, 0.14) } else { (0xffffff, 0.21) }
+                            } else if hot {
+                                pal.glass_chip_hover
+                            } else {
+                                pal.glass_chip_bg
+                            };
+                            let rim = if theme::light() {
+                                (rgb(0x000000), if hot { 0.10 } else { 0.06 }, 1)
+                            } else {
+                                (rgb(0xffffff), if hot { 0.14 } else { 0.08 }, 1)
+                            };
+                            c.round_alpha(&dr, *radius, Some((rgb(col), a)), Some(rim));
+                            if hot { pal.text } else { pal.text2 }
+                        }
                         BtnStyle::Primary => {
                             if *disabled {
                                 c.round_alpha(&dr, *radius, Some((rgb(pal.primary), 0.35)), None);
@@ -3583,6 +3789,14 @@ fn paint_mon_layout(
                             let tc = if hot { pal.text } else { pal.text2 };
                             (bg, tc)
                         }
+                        BtnStyle::SubtleIcon => {
+                            let bg = match (hot, down) {
+                                (_, true) => pal.down,
+                                (true, false) => pal.chip_hover,
+                                _ => pal.chip_bg,
+                            };
+                            (Some(bg), if hot { pal.text } else { pal.text2 })
+                        }
                         BtnStyle::Primary => {
                             if *disabled {
                                 (Some(mix(pal.pop_bg, pal.primary, 0.40)), mix(pal.pop_bg, 0xffffff, 0.45))
@@ -3605,7 +3819,9 @@ fn paint_mon_layout(
                         }
                     };
                     if fill.is_some() {
-                        let outline = if matches!(style, BtnStyle::Chip) && !*active {
+                        let outline = if (matches!(style, BtnStyle::Chip) && !*active)
+                            || matches!(style, BtnStyle::SubtleIcon)
+                        {
                             Some((rgb(pal.chip_edge), 1))
                         } else {
                             None
@@ -3616,6 +3832,9 @@ fn paint_mon_layout(
                 };
                 if !text.is_empty() {
                     c.text(&dr, text, pick_font(*font), rgb(text_col), true);
+                }
+                if matches!(style, BtnStyle::SubtleIcon) && matches!(action, MonAction::Detach(_, _)) {
+                    paint_action_icon(c, px, (dr.left + dr.right) / 2, (dr.top + dr.bottom) / 2, ActionIconKind::Popout, text_col);
                 }
                 if !*disabled {
                     hits_out.push((action.clone(), dr));
@@ -3697,11 +3916,30 @@ fn submit_mon_create(st: &mut State) {
 
 fn run_mon_action(st: &mut State, action: MonAction) {
     match action {
-        MonAction::SelectMonitor(idx) => {
-            window::select_monitor_index(idx);
+        MonAction::SelectMonitor(idx, id) => {
+            let (_, list) = window::monitors_list();
+            let Some(index) = resolve_monitor_row(&list, idx, &id) else {
+                return;
+            };
+            window::select_monitor_index(index);
             st.monitor_menu = false;
             st.mon_view = MonView::List;
             st.mon_field = None;
+            st.mon_hover = None;
+            st.mon_hover_since = None;
+            st.mon_pressed = None;
+            if !window::detached() {
+                window::request_remote_windows(false);
+            }
+        }
+        MonAction::Detach(id, label) => {
+            crate::view::detach_display(id, label);
+            st.monitor_menu = false;
+            st.mon_view = MonView::List;
+            st.mon_field = None;
+            st.mon_hover = None;
+            st.mon_hover_since = None;
+            st.mon_pressed = None;
             window::request_remote_windows(false);
         }
         MonAction::CloseVirtual(id) => {
@@ -4052,7 +4290,12 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
         }
 
         let tip_due = due_tip(st, &look);
-        let m = measure(&px, &IN_BAR, &look, tip_due.as_ref().map(|t| t.1.as_str()));
+        let pop_tip_due = if tip_due.is_none() { due_pop_tip(st) } else { None };
+        let tip_str = tip_due
+            .as_ref()
+            .map(|t| t.1.as_str())
+            .or_else(|| pop_tip_due.as_ref().map(|t| t.1.as_str()));
+        let m = measure(&px, &IN_BAR, &look, tip_str);
         let h = px(BAR_H);
         let fy = px(BAR_FLOAT_Y);
         let lay = layout(&px, &IN_BAR, h, px(6), m.badge_w, m.end_w, m.note_w, &look);
@@ -4101,6 +4344,23 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
             st.tip_text = text;
             st.tip_shown = true;
             Some(clamp_rect(rect(tl, tt, tl + tw, tt + px(26)), &work, px(6)))
+        } else if let Some((br, text)) = pop_tip_due
+            && let Some(pop_rect) = pop
+        {
+            let tw = m.tip_w + px(18);
+            let th = px(26);
+            let work = work_area(st.owner);
+            let tl = pop_rect.left + (br.left + br.right) / 2 - tw / 2;
+            let below = pop_rect.top + br.bottom + px(6);
+            let tt = if below + th <= work.bottom - px(6) {
+                below
+            } else {
+                pop_rect.top + br.top - px(6) - th
+            };
+            tip_changed = st.tip_text != text;
+            st.tip_text = text;
+            st.tip_shown = true;
+            Some(clamp_rect(rect(tl, tt, tl + tw, tt + th), &work, px(6)))
         } else {
             st.tip_shown = false;
             st.tip_text.clear();
@@ -4155,7 +4415,12 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
         st.bar_screen = RECT::default();
 
         let tip_due = due_tip(st, &look);
-        let m = measure(&px, &IN_CAPTION, &look, tip_due.as_ref().map(|t| t.1.as_str()));
+        let pop_tip_due = if tip_due.is_none() { due_pop_tip(st) } else { None };
+        let tip_str = tip_due
+            .as_ref()
+            .map(|t| t.1.as_str())
+            .or_else(|| pop_tip_due.as_ref().map(|t| t.1.as_str()));
+        let m = measure(&px, &IN_CAPTION, &look, tip_str);
         let owner = st.owner;
         let work = work_area(owner);
         let screen = |r: &RECT| {
@@ -4230,6 +4495,22 @@ fn plan_sync(st: &mut State) -> Option<SyncPlan> {
             st.tip_text = text;
             st.tip_shown = true;
             Some(clamp_rect(rect(tl, r.bottom + px(8), tl + tw, r.bottom + px(8) + px(26)), &work, px(6)))
+        } else if let Some((br, text)) = pop_tip_due
+            && let Some(pop_rect) = pop
+        {
+            let tw = m.tip_w + px(18);
+            let th = px(26);
+            let tl = pop_rect.left + (br.left + br.right) / 2 - tw / 2;
+            let below = pop_rect.top + br.bottom + px(6);
+            let tt = if below + th <= work.bottom - px(6) {
+                below
+            } else {
+                pop_rect.top + br.top - px(6) - th
+            };
+            tip_changed = st.tip_text != text;
+            st.tip_text = text;
+            st.tip_shown = true;
+            Some(clamp_rect(rect(tl, tt, tl + tw, tt + th), &work, px(6)))
         } else {
             st.tip_shown = false;
             st.tip_text.clear();
@@ -4607,8 +4888,17 @@ fn watch(hwnd: HWND) {
                 start_animation(hwnd, st);
             }
         }
-        let tip_due = st.hover.is_some_and(|(k, since)| matches!(k, Hot::Part(p) if has_tip(p)) && since.elapsed() >= TIP_DELAY);
-        tip_due && !st.tip_shown && !st.stats && !st.menu && !st.audio_menu && !st.monitor_menu && !st.more_menu
+        let bar_tip_due = st.hover.is_some_and(|(k, since)| matches!(k, Hot::Part(p) if has_tip(p)) && since.elapsed() >= TIP_DELAY)
+            && !st.stats
+            && !st.menu
+            && !st.audio_menu
+            && !st.monitor_menu
+            && !st.more_menu;
+        let pop_tip = due_pop_tip(st);
+        let want_bar_tip = bar_tip_due && !st.tip_shown;
+        let want_pop_tip = pop_tip.as_ref().is_some_and(|(_, text)| !st.tip_shown || st.tip_text != *text);
+        let stale_pop_tip = st.monitor_menu && st.tip_shown && pop_tip.is_none();
+        want_bar_tip || want_pop_tip || stale_pop_tip
     })
     .unwrap_or(false);
     if need_sync {
@@ -4689,6 +4979,9 @@ fn mon_hit_at(st: &State, lp: LPARAM) -> Option<usize> {
 }
 
 fn toggle_audio_menu() {
+    if window::detached() {
+        return;
+    }
     let mut stop_win_watch = false;
     with(|s| {
         stop_win_watch = s.monitor_menu;
@@ -4765,6 +5058,7 @@ fn act(part: Part) {
                 s.more_menu = false;
                 s.mon_field = None;
                 s.mon_hover = None;
+                s.mon_hover_since = None;
                 s.mon_pressed = None;
                 s.chip_hover = None;
                 s.sliders.clear();
@@ -4773,7 +5067,9 @@ fn act(part: Part) {
                 s.monitor_menu
             })
             .unwrap_or(false);
-            window::request_remote_windows(opened);
+            if !window::detached() {
+                window::request_remote_windows(opened);
+            }
             changed();
         }
         Part::More => {
@@ -4789,6 +5085,7 @@ fn act(part: Part) {
                 s.mon_view = MonView::List;
                 s.mon_field = None;
                 s.mon_hover = None;
+                s.mon_hover_since = None;
                 s.mon_pressed = None;
                 s.chip_hover = None;
                 s.sliders.clear();
@@ -4918,7 +5215,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     was.filter(|p| part_at(s, lp).map(Hot::Part) == Some(*p))
                 })
                 .flatten();
-                if hit == Some(Hot::Part(Part::Audio)) {
+                if hit == Some(Hot::Part(Part::Audio)) && !window::detached() {
                     audio::config::toggle_enabled();
                 }
                 LRESULT(0)
@@ -4967,25 +5264,29 @@ unsafe extern "system" fn pop_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 LRESULT(1)
             }
             WM_MOUSEMOVE => {
-                let (dragging_vol, again) = with(|s| {
+                let (dragging_vol, again, hide_tip) = with(|s| {
                     if let Some(id) = s.slider_drag
                         && let Some(track) = slider_track(s, id)
                     {
                         let x = (lp.0 & 0xffff) as i16 as i32;
-                        return (Some((id, slider_vol(&track, x))), false);
+                        return (Some((id, slider_vol(&track, x))), false, false);
                     }
                     let chip = chip_at(s, lp);
                     let mon_h = mon_hit_at(s, lp);
                     let s_hover = slider_at(s, lp).map(|(id, _)| id);
-                    let again = chip != s.chip_hover || mon_h != s.mon_hover || s_hover != s.slider_hover;
+                    let mon_changed = mon_h != s.mon_hover;
+                    let again = chip != s.chip_hover || mon_changed || s_hover != s.slider_hover;
                     s.chip_hover = chip;
                     s.chip_pressed = s.chip_pressed.filter(|c| Some(*c) == chip);
-                    s.mon_hover = mon_h;
+                    if mon_changed {
+                        s.mon_hover = mon_h;
+                        s.mon_hover_since = mon_h.map(|_| Instant::now());
+                    }
                     s.mon_pressed = s.mon_pressed.filter(|i| Some(*i) == mon_h);
                     s.slider_hover = s_hover;
-                    (None, again)
+                    (None, again, mon_changed && s.tip_shown)
                 })
-                .unwrap_or((None, false));
+                .unwrap_or((None, false, false));
                 if let Some((id, vol)) = dragging_vol {
                     apply_slider_live(id, vol);
                     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -4994,49 +5295,61 @@ unsafe extern "system" fn pop_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     let _ = InvalidateRect(Some(hwnd), None, false);
                     let _ = UpdateWindow(hwnd);
                 }
+                if hide_tip {
+                    sync_ui(toolbar(), SyncDirty::TIP_ONLY);
+                }
                 track(hwnd, false);
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
-                let again = with(|s| {
+                let (again, hide_tip) = with(|s| {
                     if s.slider_drag.is_some() {
-                        return false;
+                        return (false, false);
                     }
                     if s.chip_hover.is_some() || s.mon_hover.is_some() || s.slider_hover.is_some() {
                         s.chip_hover = None;
                         s.chip_pressed = None;
                         s.mon_hover = None;
+                        s.mon_hover_since = None;
                         s.mon_pressed = None;
                         s.slider_hover = None;
-                        return true;
+                        return (true, s.tip_shown);
                     }
-                    false
+                    (false, false)
                 })
-                .unwrap_or(false);
+                .unwrap_or((false, false));
                 if again {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                     let _ = UpdateWindow(hwnd);
                 }
+                if hide_tip {
+                    sync_ui(toolbar(), SyncDirty::TIP_ONLY);
+                }
                 LRESULT(0)
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
-                let start_vol = with(|s| {
+                let (start_vol, hide_tip) = with(|s| {
+                    s.mon_hover_since = None;
+                    let hide_tip = s.tip_shown;
                     if let Some((id, track)) = slider_at(s, lp) {
                         s.slider_drag = Some(id);
                         s.slider_hover = Some(id);
                         s.chip_pressed = None;
                         s.mon_pressed = None;
                         let x = (lp.0 & 0xffff) as i16 as i32;
-                        return Some((id, slider_vol(&track, x)));
+                        return (Some((id, slider_vol(&track, x))), hide_tip);
                     }
                     s.chip_pressed = chip_at(s, lp);
                     s.mon_pressed = mon_hit_at(s, lp);
-                    None
+                    (None, hide_tip)
                 })
-                .flatten();
+                .unwrap_or((None, false));
                 if let Some((id, vol)) = start_vol {
                     SetCapture(hwnd);
                     apply_slider_live(id, vol);
+                }
+                if hide_tip {
+                    sync_ui(toolbar(), SyncDirty::TIP_ONLY);
                 }
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 let _ = UpdateWindow(hwnd);
@@ -5311,6 +5624,7 @@ mod tests {
             mon_synced_dev: String::new(),
             mon_hits: Vec::new(),
             mon_hover: None,
+            mon_hover_since: None,
             mon_pressed: None,
             chips: Vec::new(),
             chip_hover: None,
@@ -5365,6 +5679,63 @@ mod tests {
         let right_clamped = dragged_tab_ratio(0.5, 5000, 1920, 68, 16);
         let expected_max = (1920.0 - 16.0 - 34.0) / 1920.0;
         assert!((right_clamped - expected_max).abs() < 1e-4);
+    }
+
+    #[test]
+    fn popout_buttons_align_vertically_across_physical_and_virtual_rows() {
+        let st = test_state();
+        let look = test_look();
+        let px = |v: i32| v;
+        let layout = monitor_menu_layout_inner(&px, &st, &look, &PAL_DARK, true);
+        let hits = paint_hits(&layout, &st);
+        let detach_xs: Vec<(i32, i32)> = hits
+            .iter()
+            .filter_map(|(a, r)| matches!(a, MonAction::Detach(_, _)).then_some((r.left, r.right)))
+            .collect();
+        assert_eq!(detach_xs.len(), 3, "every display row gets a pop-out button");
+        assert!(detach_xs.windows(2).all(|w| w[0] == w[1]), "pop-out buttons must align in one column: {detach_xs:?}");
+    }
+
+    #[test]
+    fn mon_action_tip_explains_popout_and_virtual_close() {
+        assert!(mon_action_tip(&MonAction::Detach("phys-1".into(), "主屏 1".into())).is_some());
+        assert!(mon_action_tip(&MonAction::CloseVirtual("virt-1".into())).is_some());
+        assert!(mon_action_tip(&MonAction::SelectMonitor(0, "phys-1".into())).is_none());
+
+        let mut st = test_state();
+        let r = rect(280, 36, 306, 58);
+        st.mon_hits = vec![
+            (MonAction::SelectMonitor(0, "phys-1".into()), rect(8, 30, 340, 64)),
+            (MonAction::Detach("phys-1".into(), "主屏 1".into()), r),
+        ];
+        st.mon_hover = Some(1);
+        // Before delay: no tip yet.
+        st.mon_hover_since = Some(Instant::now());
+        assert!(due_pop_tip(&st).is_none());
+        // After delay: shows tooltip anchored to the pop-out button rect.
+        st.mon_hover_since = Some(Instant::now() - POP_TIP_DELAY - Duration::from_millis(20));
+        let (tip_rect, tip_text) = due_pop_tip(&st).expect("popout tooltip due");
+        assert_eq!((tip_rect.left, tip_rect.top, tip_rect.right, tip_rect.bottom), (r.left, r.top, r.right, r.bottom));
+        assert!(!tip_text.is_empty());
+        // Pressing hides the tooltip.
+        st.mon_pressed = Some(1);
+        assert!(due_pop_tip(&st).is_none());
+        // Hovering a display selection row has no popup tooltip.
+        st.mon_pressed = None;
+        st.mon_hover = Some(0);
+        assert!(due_pop_tip(&st).is_none());
+    }
+
+    #[test]
+    fn monitor_row_follows_its_display_across_hotplug() {
+        let mut list = test_look().monitor_list;
+        list.swap(0, 1);
+        assert_eq!(resolve_monitor_row(&list, 0, "phys-1"), Some(1));
+        list.remove(1);
+        assert_eq!(resolve_monitor_row(&list, 0, "phys-1"), None);
+        list[0].id.clear();
+        assert_eq!(resolve_monitor_row(&list, 0, ""), Some(0));
+        assert_eq!(resolve_monitor_row(&list, 1, ""), None);
     }
 
     fn test_look() -> Look {
