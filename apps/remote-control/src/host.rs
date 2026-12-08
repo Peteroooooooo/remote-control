@@ -579,11 +579,8 @@ fn watch_windows(out: mpsc::UnboundedSender<Msg>, aux_out: mpsc::UnboundedSender
         }
         let list = crate::winlist::enumerate(&mons);
         let list_changed = last.as_ref() != Some(&list);
-        if list_changed {
-            last = Some(list.clone());
-            if out.send(Msg::Windows { list: list.clone() }).is_err() {
-                return;
-            }
+        if list_changed && out.send(Msg::Windows { list: list.clone() }).is_err() {
+            return;
         }
 
         // Send real Windows process/window icon PNG once per app_key.
@@ -634,6 +631,9 @@ fn watch_windows(out: mpsc::UnboundedSender<Msg>, aux_out: mpsc::UnboundedSender
             }
         }
 
+        if list_changed {
+            last = Some(list);
+        }
         cycle = cycle.wrapping_add(1);
         wait_or_wake(&sh, Duration::from_millis(1200));
     }

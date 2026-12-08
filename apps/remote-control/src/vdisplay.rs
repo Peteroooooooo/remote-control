@@ -514,7 +514,7 @@ impl VirtualDisplayManager {
         }
         log!("vdisplay: restoring {} persistent virtual display(s)", saved.len());
         for d in saved {
-            if let Err(e) = self.create_persistent_slot(d.slot, d.width, d.height, d.hz, d.dpi_percent, false) {
+            if let Err(e) = self.create_persistent(Some(d.slot), d.width, d.height, d.hz, d.dpi_percent) {
                 log!("vdisplay: failed to restore persistent slot {}: {e:#}", d.slot);
             }
         }
@@ -563,38 +563,28 @@ impl VirtualDisplayManager {
     /// Creates a locally owned persistent virtual display (Settings page / CLI).
     pub fn add_persistent(&self, width: u16, height: u16, hz: u16) -> Result<VirtualDisplayInfo> {
         let (w, h, hz) = validate_spec(width, height, hz)?;
-        let slot = {
-            let st = self.inner.state.lock().unwrap();
-            if st.displays.len() >= MAX_VIRTUAL_DISPLAYS {
-                bail!("最多 {} 块虚拟屏", MAX_VIRTUAL_DISPLAYS);
-            }
-            next_free_slot(&st.displays).ok_or_else(|| anyhow!("最多 {} 块虚拟屏", MAX_VIRTUAL_DISPLAYS))?
-        };
-        self.create_persistent_slot(slot, w, h, hz, 0, true)
+        self.create_persistent(None, w, h, hz, 0)
     }
 
-    fn create_persistent_slot(
+    fn create_persistent(
         &self,
-        slot: u8,
+        restore_slot: Option<u8>,
         w: u16,
         h: u16,
         hz: u16,
         dpi_percent: u16,
-        save_config: bool,
     ) -> Result<VirtualDisplayInfo> {
         let _op = self.inner.op_lock.lock().unwrap();
         if !vdisplay_driver::driver_installed() {
             bail!("未安装虚拟屏驱动（请先运行 vdisplay install 或在设置页安装）");
         }
-        {
+        let slot = {
             let st = self.inner.state.lock().unwrap();
-            if let Some(existing) = st.displays.iter().find(|d| d.slot == slot) {
-                return Ok(existing.clone());
+            match persistent_slot(&st.displays, restore_slot)? {
+                PersistentSlot::Free(slot) => slot,
+                PersistentSlot::Restored(existing) => return Ok(existing.clone()),
             }
-            if st.displays.len() >= MAX_VIRTUAL_DISPLAYS {
-                bail!("最多 {} 块虚拟屏", MAX_VIRTUAL_DISPLAYS);
-            }
-        }
+        };
 
         let guid = derive_persistent_guid(&self.inner.host_id, slot);
         let hw = attach_sudo_display(w, h, hz, dpi_percent, guid)?;
@@ -619,7 +609,7 @@ impl VirtualDisplayManager {
             let mut st = self.inner.state.lock().unwrap();
             st.displays.push(info.clone());
             st.displays.sort_by_key(|d| d.slot);
-            if save_config {
+            if restore_slot.is_none() {
                 st.config.last_width = w;
                 st.config.last_height = h;
                 st.config.last_hz = hz;
@@ -919,6 +909,29 @@ impl VirtualDisplayManager {
             }
         }
     }
+}
+
+enum PersistentSlot<'a> {
+    Free(u8),
+    Restored(&'a VirtualDisplayInfo),
+}
+
+// Caller holds op_lock until the selected slot has been attached and recorded.
+fn persistent_slot(displays: &[VirtualDisplayInfo], restore: Option<u8>) -> Result<PersistentSlot<'_>> {
+    if let Some(slot) = restore
+        && let Some(existing) = displays.iter().find(|d| d.slot == slot)
+    {
+        if existing.kind == DisplayKind::Persistent && existing.source == DisplaySource::Local {
+            return Ok(PersistentSlot::Restored(existing));
+        }
+        bail!("虚拟屏槽位 {} 已被占用", slot);
+    }
+    if displays.len() < MAX_VIRTUAL_DISPLAYS
+        && let Some(slot) = restore.or_else(|| next_free_slot(displays))
+    {
+        return Ok(PersistentSlot::Free(slot));
+    }
+    bail!("最多 {} 块虚拟屏", MAX_VIRTUAL_DISPLAYS)
 }
 
 fn next_free_slot(displays: &[VirtualDisplayInfo]) -> Option<u8> {
@@ -1985,6 +1998,27 @@ mod tests {
         assert!(validate_spec(3840, 2400, 60).is_err());
         assert!(validate_spec(1920, 1080, 59).is_err());
         assert!(validate_spec(1920, 1080, 241).is_err());
+    }
+
+    #[test]
+    fn persistent_add_uses_free_slot_and_restore_never_claims_a_remote_display() {
+        let make = |slot, kind, source| VirtualDisplayInfo {
+            slot, kind, source, id: String::new(), guid: GUID::from_u128(0), device_name: String::new(),
+            adapter_luid: LUID::default(), target_id: 0, width: 1920, height: 1080, hz: 60,
+            dpi_percent: 125, peer_slot: 0, expires_at: None,
+        };
+        let mut active = vec![make(1, DisplayKind::Temporary, DisplaySource::Remote {
+            peer_id: "peer".into(), peer_name: String::new(),
+        })];
+        assert!(matches!(persistent_slot(&active, None).unwrap(), PersistentSlot::Free(2)));
+        assert!(persistent_slot(&active, Some(1)).is_err());
+        assert!(matches!(persistent_slot(&active, Some(4)).unwrap(), PersistentSlot::Free(4)));
+        for slot in 2..=MAX_VIRTUAL_DISPLAYS as u8 {
+            active.push(make(slot, DisplayKind::Persistent, DisplaySource::Local));
+        }
+        assert!(persistent_slot(&active, None).is_err());
+        assert!(matches!(persistent_slot(&active, Some(3)).unwrap(),
+            PersistentSlot::Restored(existing) if std::ptr::eq(existing, &active[2])));
     }
 
     #[test]

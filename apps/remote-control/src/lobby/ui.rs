@@ -576,6 +576,13 @@ impl SelfUpdate {
         *self.state.lock().unwrap() = UpdatePhase::Error(msg);
     }
 
+    fn handle_spawn(&self, ctx: &egui::Context, result: std::io::Result<std::thread::JoinHandle<()>>) {
+        if let Err(err) = result {
+            self.fail(err.to_string());
+            ctx.request_repaint();
+        }
+    }
+
     fn start_check(&self, ctx: &egui::Context) {
         if super::backend::PREVIEW {
             self.fail(tr("预览版不检查更新", "The preview does not check for updates").into());
@@ -591,8 +598,8 @@ impl SelfUpdate {
         }
         ctx.request_repaint();
         let state = self.state.clone();
-        let ctx = ctx.clone();
-        let _ = std::thread::Builder::new().name("update-check".into()).spawn(move || {
+        let worker_ctx = ctx.clone();
+        let result = std::thread::Builder::new().name("update-check".into()).spawn(move || {
             let next = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(rt) => match rt.block_on(crate::update::check()) {
                     Ok(crate::update::CheckResult::UpToDate { .. }) => UpdatePhase::UpToDate,
@@ -602,8 +609,9 @@ impl SelfUpdate {
                 Err(e) => UpdatePhase::Error(format!("{e:#}")),
             };
             *state.lock().unwrap() = next;
-            ctx.request_repaint();
+            worker_ctx.request_repaint();
         });
+        self.handle_spawn(ctx, result);
     }
 
     fn start_download(&self, ctx: &egui::Context, manifest: crate::update::Manifest) {
@@ -617,8 +625,8 @@ impl SelfUpdate {
         }
         ctx.request_repaint();
         let state = self.state.clone();
-        let ctx = ctx.clone();
-        let _ = std::thread::Builder::new().name("update-dl".into()).spawn(move || {
+        let worker_ctx = ctx.clone();
+        let result = std::thread::Builder::new().name("update-dl".into()).spawn(move || {
             let mut last_repaint = Instant::now();
             let next = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(rt) => match rt.block_on(crate::update::download_and_stage(&manifest, |done, total| {
@@ -629,7 +637,7 @@ impl SelfUpdate {
                     };
                     if last_repaint.elapsed() >= Duration::from_millis(80) || Some(done) == total {
                         last_repaint = Instant::now();
-                        ctx.request_repaint();
+                        worker_ctx.request_repaint();
                     }
                 })) {
                     Ok(path) => UpdatePhase::ReadyToApply(path),
@@ -638,8 +646,9 @@ impl SelfUpdate {
                 Err(e) => UpdatePhase::Error(format!("{e:#}")),
             };
             *state.lock().unwrap() = next;
-            ctx.request_repaint();
+            worker_ctx.request_repaint();
         });
+        self.handle_spawn(ctx, result);
     }
 }
 
@@ -663,9 +672,18 @@ struct RemoteConfigModal {
 }
 
 enum RemoteAdminEvent {
-    ConfigLoaded { id: EndpointId, result: Result<String, String> },
-    ConfigSaved { id: EndpointId, result: Result<String, String> },
+    ConfigLoaded { id: EndpointId, generation: u64, result: Result<String, String> },
+    ConfigSaved { id: EndpointId, generation: u64, result: Result<String, String> },
     Toast { tone: Tone, text: String },
+}
+
+impl RemoteAdminEvent {
+    fn is_current(&self, open_generation: u64) -> bool {
+        match self {
+            Self::ConfigLoaded { generation, .. } | Self::ConfigSaved { generation, .. } => *generation == open_generation,
+            Self::Toast { .. } => true,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -743,6 +761,7 @@ pub struct App {
     theme_save_due: Option<(theme::ThemeAxes, Instant)>,
     hosting_active: bool,
     remote_cfg: Option<RemoteConfigModal>,
+    remote_cfg_generation: u64,
     admin_events: Arc<Mutex<Vec<RemoteAdminEvent>>>,
     deploy_opts: DeployExportOpts,
 }
@@ -805,6 +824,7 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 theme_save_due: None,
                 hosting_active: false,
                 remote_cfg: None,
+                remote_cfg_generation: 0,
                 admin_events: Arc::new(Mutex::new(Vec::new())),
                 deploy_opts: DeployExportOpts::default(),
             }
@@ -3990,9 +4010,12 @@ impl host::LobbyApp for App {
             .map(|mut evs| evs.drain(..).collect())
             .unwrap_or_default();
         for ev in drained {
+            if !ev.is_current(self.remote_cfg_generation) {
+                continue;
+            }
             match ev {
                 RemoteAdminEvent::Toast { tone, text } => self.toast(tone, text),
-                RemoteAdminEvent::ConfigLoaded { id, result } => {
+                RemoteAdminEvent::ConfigLoaded { id, result, .. } => {
                     if let Some(m) = self.remote_cfg.as_mut().filter(|m| m.id == id) {
                         m.loading = false;
                         match result {
@@ -4021,7 +4044,7 @@ impl host::LobbyApp for App {
                         }
                     }
                 }
-                RemoteAdminEvent::ConfigSaved { id, result } => {
+                RemoteAdminEvent::ConfigSaved { id, result, .. } => {
                     if let Some(m) = self.remote_cfg.as_mut().filter(|m| m.id == id) {
                         m.saving = false;
                         match result {
@@ -6209,6 +6232,8 @@ impl App {
             self.b.preview_only();
             return;
         }
+        self.remote_cfg_generation = self.remote_cfg_generation.wrapping_add(1);
+        let generation = self.remote_cfg_generation;
         self.remote_cfg = Some(RemoteConfigModal {
             id,
             name,
@@ -6232,7 +6257,7 @@ impl App {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let result = b.request(&format!("admin-get-config\t{id}")).map_err(|e| format!("{e:#}"));
-            Self::push_admin_event(&events, &ctx, RemoteAdminEvent::ConfigLoaded { id, result });
+            Self::push_admin_event(&events, &ctx, RemoteAdminEvent::ConfigLoaded { id, generation, result });
         });
     }
 
@@ -6375,12 +6400,13 @@ impl App {
         if close_modal {
             self.remote_cfg = None;
         } else if let Some((id, payload)) = save_payload {
+            let generation = self.remote_cfg_generation;
             let b = self.b.clone();
             let events = self.admin_events.clone();
             let ctx = ctx.clone();
             std::thread::spawn(move || {
                 let result = b.request(&format!("admin-set-config\t{id}\t{payload}")).map_err(|e| format!("{e:#}"));
-                Self::push_admin_event(&events, &ctx, RemoteAdminEvent::ConfigSaved { id, result });
+                Self::push_admin_event(&events, &ctx, RemoteAdminEvent::ConfigSaved { id, generation, result });
             });
         }
     }
@@ -8378,6 +8404,34 @@ fn theme_diy_drawer(ui: &mut egui::Ui, axes: theme::ThemeAxes, is_last: bool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reopened_remote_config_ignores_both_kinds_of_stale_reply() {
+        let id = test_device(false, Status::Offline).id;
+        for result in [Ok(String::new()), Err("late failure".into())] {
+            for event in [
+                RemoteAdminEvent::ConfigLoaded { id, generation: 1, result: result.clone() },
+                RemoteAdminEvent::ConfigSaved { id, generation: 1, result: result.clone() },
+            ] {
+                assert!(!event.is_current(2));
+                assert!(event.is_current(1));
+            }
+        }
+    }
+
+    #[test]
+    fn failed_update_worker_spawn_leaves_both_busy_phases() {
+        let update = SelfUpdate::default();
+        let ctx = egui::Context::default();
+        for phase in [
+            UpdatePhase::Checking,
+            UpdatePhase::Downloading { version: "test".into(), done: 0, total: None },
+        ] {
+            *update.state.lock().unwrap() = phase;
+            update.handle_spawn(&ctx, Err(std::io::Error::other("spawn failed")));
+            assert!(matches!(update.snapshot(), UpdatePhase::Error(msg) if msg == "spawn failed"));
+        }
+    }
 
     #[test]
     fn short_hosts() {
