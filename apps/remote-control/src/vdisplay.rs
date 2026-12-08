@@ -964,7 +964,7 @@ impl VirtualDisplayManager {
         Ok(info)
     }
 
-    pub fn close_by_slot(&self, slot: u8) -> Result<VirtualDisplayInfo> {
+    pub fn close_by_slot(&self, slot: u8, check: impl FnOnce(&str) -> Result<()>) -> Result<VirtualDisplayInfo> {
         let live_id = {
             let st = self.inner.state.lock().unwrap();
             st.displays
@@ -973,8 +973,11 @@ impl VirtualDisplayManager {
                 .map(|d| d.id.clone())
         };
         if let Some(id) = live_id {
+            check(&id)?;
             return self.close_by_id(&id);
         }
+        let guid = derive_persistent_guid(&self.inner.host_id, slot);
+        check(&guid_to_string(&guid))?;
         // If a saved persistent slot failed to attach and is not currently in `st.displays`,
         // still allow removing it cleanly from `vdisplays.txt` and best-effort from the driver.
         let _op = self.inner.op_lock.lock().unwrap();
@@ -989,7 +992,6 @@ impl VirtualDisplayManager {
             }
             item
         };
-        let guid = derive_persistent_guid(&self.inner.host_id, saved.slot);
         let _ = sudo_remove_display(guid);
         self.notify();
         Ok(VirtualDisplayInfo {
@@ -1388,7 +1390,14 @@ fn attach_sudo_display(
     let icon_snap = (!before.is_empty()).then(crate::desktop_icons::capture).flatten();
     let out = sudo_add_display(w as u32, h as u32, hz as u32, guid)?;
 
-    let mut path = match wait_for_target_path(out.adapter_luid, out.target_id, Duration::from_millis(1200)) {
+    let abort_attach = |e: anyhow::Error| {
+        if let Err(cleanup) = sudo_remove_display(guid) {
+            log!("vdisplay: remove after failed attach: {cleanup:#}");
+        }
+        crate::desktop_icons::schedule_restore(icon_snap.clone());
+        e
+    };
+    let path = match wait_for_target_path(out.adapter_luid, out.target_id, Duration::from_millis(1200)) {
         Some(p) => p,
         None => {
             // Windows CCD may remember this SudoVDA target as inactive (e.g. after
@@ -1437,7 +1446,7 @@ fn attach_sudo_display(
     // Laptops often default a newly attached display to Clone mode: either same-adapter
     // (sharing DISPLAY1's GdiDeviceName) or cross-adapter (separate DISPLAYx with
     // DISPLAYCONFIG_TOPOLOGY_CLONE and unattached GDI state).
-    let need_extend = is_cloned_path(&path)
+    let need_extend = independent_target_path(out.adapter_luid, out.target_id).is_none()
         || current_topology_is_clone()
         || query_display_mode(&path.device_name).is_none();
     if need_extend {
@@ -1452,21 +1461,16 @@ fn attach_sudo_display(
                 log!("vdisplay: SetDisplayConfig(SDC_TOPOLOGY_EXTEND) returned {rc}");
             }
         }
-        if let Some(extended) = wait_for_extended_path(
-            out.adapter_luid,
-            out.target_id,
-            Duration::from_millis(3000),
-        ) {
-            path = extended;
-        }
+        let _ = wait_for_extended_path(out.adapter_luid, out.target_id, Duration::from_secs(3));
         let _ = sudo_ping();
     }
     if turn_off_woken(&before, out.adapter_luid, out.target_id) {
         let _ = sudo_ping();
-        if let Some(p) = find_target_path(out.adapter_luid, out.target_id) {
-            path = p;
-        }
     }
+    // Extend or hot-plug can recycle the old GDI name. Never stage a mode on
+    // a shared source or a name from before the topology transition.
+    let path = independent_target_path(out.adapter_luid, out.target_id)
+        .ok_or_else(|| abort_attach(anyhow!("未找到目标虚拟屏的独立显示路径，已取消设置模式")))?;
 
     // Reconcile display layout and requested virtual display mode in one atomic
     // commit: preserve the pre-attach primary monitor and physical coordinates,
@@ -1504,22 +1508,15 @@ fn attach_sudo_display(
                 .collect();
             log!("vdisplay: restoring pre-attach display layout: {}", moved.join(", "));
         }
-        if let Err(e) = apply_layout_plan(&path.device_name, w as u32, h as u32, hz as u32, &plan) {
-            log!("vdisplay: apply_layout_plan on {} failed: {e:#}", path.device_name);
-        }
+        apply_layout_plan(&path.device_name, w as u32, h as u32, hz as u32, &plan)
+            .map_err(&abort_attach)?;
         thread::sleep(Duration::from_millis(120));
         let _ = sudo_ping();
     }
 
-    let Some(settled) = find_target_path(out.adapter_luid, out.target_id) else {
-        let _ = sudo_remove_display(guid);
-        bail!("SudoVDA 虚拟屏未保持激活状态");
-    };
-    if is_cloned_path(&settled) || query_display_mode(&settled.device_name).is_none() {
-        let _ = sudo_remove_display(guid);
-        bail!("SudoVDA 虚拟屏未能切换为独立扩展显示");
-    }
-    let applied_dpi = if dpi_percent > 0 {
+    let settled = independent_target_path(out.adapter_luid, out.target_id)
+        .ok_or_else(|| abort_attach(anyhow!("SudoVDA 虚拟屏未能保持独立扩展显示")))?;
+    if dpi_percent > 0 {
         let snapped = snap_dpi(dpi_percent);
         match apply_monitor_dpi(settled.source_adapter_luid, settled.source_id, snapped) {
             DpiApply::Applied => {
@@ -1533,25 +1530,11 @@ fn attach_sudo_display(
                 );
             }
         }
-        snapped
-    } else {
-        100
-    };
-
-    let final_mode = query_display_mode(&settled.device_name);
-    let actual_w = final_mode.map_or(w, |m| m.width.clamp(2, u16::MAX as u32) as u16);
-    let actual_h = final_mode.map_or(h, |m| m.height.clamp(2, u16::MAX as u32) as u16);
-    let actual_hz = final_mode.map_or(hz, |m| {
-        if m.hz > 1 {
-            if m.hz.abs_diff(hz as u32) <= 1 {
-                hz
-            } else {
-                m.hz.min(u16::MAX as u32) as u16
-            }
-        } else {
-            hz
-        }
-    });
+    }
+    // Keep unknown DPI as 0, not the requested value (Windows may clamp it).
+    let applied_dpi = query_monitor_dpi(settled.source_adapter_luid, settled.source_id).unwrap_or(0);
+    let mode = require_attached_mode(query_display_mode(&settled.device_name), w, h, hz)
+        .map_err(&abort_attach)?;
 
     crate::desktop_icons::schedule_restore(icon_snap);
 
@@ -1559,9 +1542,10 @@ fn attach_sudo_display(
         device_name: settled.device_name,
         adapter_luid: out.adapter_luid,
         target_id: out.target_id,
-        width: actual_w,
-        height: actual_h,
-        hz: actual_hz,
+        width: mode.width as u16,
+        height: mode.height as u16,
+        // Use the same measured-rate convention as the monitor list (e.g. 59 -> 60).
+        hz: crate::monitors::normalize_refresh_hz(mode.hz),
         dpi_percent: applied_dpi,
     })
 }
@@ -1980,12 +1964,17 @@ fn current_topology_is_clone() -> bool {
     }
 }
 
-fn is_cloned_path(path: &ActivePath) -> bool {
-    let paths = list_active_paths();
-    paths.iter().any(|other| {
-        !(same_luid(other.adapter_luid, path.adapter_luid) && other.target_id == path.target_id)
-            && other.device_name.eq_ignore_ascii_case(&path.device_name)
-    })
+fn independent_target_path(adapter_luid: LUID, target_id: u32) -> Option<ActivePath> {
+    let paths = list_active_paths_result().ok()?;
+    independent_path(&paths, TargetKey::from_parts(adapter_luid, target_id)).cloned()
+}
+
+fn independent_path(paths: &[ActivePath], key: TargetKey) -> Option<&ActivePath> {
+    let p = paths.iter().find(|p| TargetKey::from_path(p) == key)?;
+    let shared = paths.iter().any(|o| TargetKey::from_path(o) != key &&
+        ((same_luid(o.source_adapter_luid, p.source_adapter_luid) && o.source_id == p.source_id)
+            || o.device_name.eq_ignore_ascii_case(&p.device_name)));
+    (!shared).then_some(p)
 }
 
 fn wait_for_target_path(
@@ -2016,8 +2005,7 @@ fn wait_for_extended_path(
     let deadline = Instant::now() + timeout;
     let mut last_ping = Instant::now();
     while Instant::now() < deadline {
-        if let Some(p) = find_target_path(adapter_luid, target_id)
-            && !is_cloned_path(&p)
+        if let Some(p) = independent_target_path(adapter_luid, target_id)
             && query_display_mode(&p.device_name).is_some()
         {
             return Some(p);
@@ -2028,7 +2016,7 @@ fn wait_for_extended_path(
         }
         thread::sleep(Duration::from_millis(50));
     }
-    find_target_path(adapter_luid, target_id)
+    independent_target_path(adapter_luid, target_id).filter(|p| query_display_mode(&p.device_name).is_some())
 }
 
 fn wait_path_removed(adapter_luid: LUID, target_id: u32, timeout: Duration) {
@@ -2047,6 +2035,22 @@ struct DisplayModeInfo {
     width: u32,
     height: u32,
     hz: u32,
+}
+
+fn refresh_matches(observed: u32, wanted: u32) -> bool {
+    observed > 1 && (observed == wanted || u32::from(crate::monitors::normalize_refresh_hz(observed)) == wanted)
+}
+
+fn require_attached_mode(actual: Option<DisplayModeInfo>, w: u16, h: u16, hz: u16) -> Result<DisplayModeInfo> {
+    let m = actual.ok_or_else(|| anyhow!("无法读取虚拟屏的实际模式（请求 {w}×{h}@{hz} Hz）"))?;
+    if m.width != u32::from(w) || m.height != u32::from(h) || !refresh_matches(m.hz, u32::from(hz)) {
+        bail!("虚拟屏模式未生效：请求 {w}×{h}@{hz} Hz，Windows 实际为 {}×{}@{} Hz", m.width, m.height, m.hz);
+    }
+    Ok(m)
+}
+
+pub(crate) fn active_mode_matches(name: &str, spec: crate::proto::VdisplaySpec) -> bool {
+    require_attached_mode(query_display_mode(name), spec.width, spec.height, spec.hz).is_ok()
 }
 
 fn rects_overlap(a: RECT, b: RECT) -> bool {
@@ -2210,7 +2214,7 @@ fn plan_display_layout(
         .collect();
 
     let mode_mismatch = vdisp_mode.is_none_or(|m| {
-        m.width != wanted_w || m.height != wanted_h || m.hz.abs_diff(wanted_hz) > 1
+        m.width != wanted_w || m.height != wanted_h || !refresh_matches(m.hz, wanted_hz)
     });
 
     let vdisp_change = if planned_others.is_empty() {
@@ -2466,6 +2470,31 @@ mod tests {
             right: left + width,
             bottom: top + height,
         }
+    }
+
+    #[test]
+    fn issue31_requested_mode_requires_real_matching_observation() {
+        assert!(require_attached_mode(None, 2560, 1440, 120).is_err());
+        assert!(require_attached_mode(Some(mode(0, 0, 1920, 1080, 60)), 2560, 1440, 120).is_err());
+        assert!(require_attached_mode(Some(mode(0, 0, 2560, 1440, 0)), 2560, 1440, 120).is_err());
+        assert!(require_attached_mode(Some(mode(0, 0, 2560, 1440, 119)), 2560, 1440, 120).is_ok());
+        assert!(require_attached_mode(Some(mode(0, 0, 2560, 1440, 121)), 2560, 1440, 120).is_err());
+    }
+
+    #[test]
+    fn issue31_do_not_apply_modes_to_shared_or_missing_targets() {
+        let p = ActivePath { device_name: "DISPLAY-A".into(), adapter_luid: LUID::default(),
+            target_id: 10, source_adapter_luid: LUID::default(), source_id: 1 };
+        let key = TargetKey::from_path(&p);
+        let mut other = p.clone();
+        other.target_id = 11;
+        other.device_name = "DISPLAY-B".into();
+        assert!(independent_path(&[other.clone()], key).is_none());
+        assert!(independent_path(&[p.clone(), other.clone()], key).is_none());
+        other.source_id = 2;
+        assert!(independent_path(&[p.clone(), other.clone()], key).is_some());
+        other.device_name = "display-a".into();
+        assert!(independent_path(&[p, other], key).is_none());
     }
 
     fn key(id: u32) -> TargetKey {

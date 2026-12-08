@@ -408,6 +408,16 @@ pub fn save_vdisp_pref(device: &str, f: impl FnOnce(&mut VdisplayPref)) {
     });
 }
 
+fn vdisplay_hello_mode(pref: &VdisplayPref) -> u8 {
+    match (pref.has_auto, pref.auto_mode) {
+        (true, true) => 1,
+        (true, false) => 2,
+        // auto_mode defaults to true; false means the user explicitly chose custom.
+        (false, false) => crate::privacy::PRIVACY_CUSTOM_ONLY,
+        (false, true) => 0,
+    }
+}
+
 pub fn build_vdisp_hello(device: &str, read_only: bool) -> VdisplayHello {
     let pref = vdisp_pref(device);
     let follow = follow_vdisplay_spec();
@@ -417,13 +427,7 @@ pub fn build_vdisp_hello(device: &str, read_only: bool) -> VdisplayHello {
         hz: pref.custom_hz,
         dpi_percent: follow.dpi_percent,
     };
-    let auto_mode = if !pref.has_auto {
-        0
-    } else if pref.auto_mode {
-        1
-    } else {
-        2
-    };
+    let auto_mode = vdisplay_hello_mode(&pref);
     VdisplayHello {
         auto_spec: follow,
         auto_mode,
@@ -622,6 +626,15 @@ pub fn frames_fit_screen() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issue33_manual_custom_does_not_enable_headless_auto() {
+        assert_eq!(vdisplay_hello_mode(&VdisplayPref::default()), 0);
+        let (_, p) = parse_vdisp_pref_line("peer\t\t0\t0\t2560\t1440\t120\t1\t0").unwrap();
+        assert_eq!(vdisplay_hello_mode(&p), crate::privacy::PRIVACY_CUSTOM_ONLY);
+        assert!(!p.has_auto);
+        assert_eq!(vdisplay_hello_mode(&VdisplayPref { has_auto: true, ..p }), 2);
+    }
 
     #[test]
     fn lines_round_trip() {

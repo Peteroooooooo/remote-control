@@ -55,6 +55,7 @@ use crate::{
     desktop_icons,
     i18n::tr,
     log,
+    proto::{VdisplayHello, VdisplaySpec},
     vdisplay::{self, DisplayKind, DriverState, VirtualDisplayInfo, VirtualDisplayManager},
 };
 
@@ -152,6 +153,18 @@ pub(crate) fn choose_virtual_spec(w: u32, h: u32, hz: u32) -> (u16, u16, u16) {
     let (cw, ch) = if portrait { (short as u16, long as u16) } else { (long as u16, short as u16) };
     let chz = (hz.clamp(60, 240)) as u16;
     vdisplay::validate_spec(cw, ch, chz).unwrap_or((vdisplay::DEFAULT_WIDTH, vdisplay::DEFAULT_HEIGHT, vdisplay::DEFAULT_HZ))
+}
+
+/// A saved custom size without permission to auto-create a headless display.
+/// Older hosts ignore this mode (like 0); the Hello wire layout is unchanged.
+pub(crate) const PRIVACY_CUSTOM_ONLY: u8 = 3;
+
+pub(crate) fn preferred_spec(hello: &VdisplayHello) -> Option<VdisplaySpec> {
+    match hello.auto_mode {
+        1 => Some(hello.auto_spec),
+        2 | PRIVACY_CUSTOM_ONLY => Some(hello.saved_spec),
+        _ => None,
+    }
 }
 
 /// Pure policy helper: decides whether an active privacy screen owned by
@@ -260,7 +273,7 @@ impl PrivacyController {
     /// the physical display layout + desktop icons + recovery marker, disables
     /// all physical display paths via `SetDisplayConfig`, and blocks local input.
     /// Returns the active virtual display's stable ID so capture can select it.
-    pub fn enable(&self, peer_id: &str, peer_name: &str, close_detached: impl FnOnce()) -> Result<String> {
+    pub fn enable(&self, peer_id: &str, peer_name: &str, preferred: Option<VdisplaySpec>, close_detached: impl FnOnce()) -> Result<String> {
         let _op = self.inner.op_lock.lock().unwrap();
         if let Some(active) = self.inner.state.lock().unwrap().as_ref() {
             if active.owner_peer_id == peer_id {
@@ -329,14 +342,30 @@ impl PrivacyController {
         let had_physical = !phys_paths.is_empty();
         let primary_spec = primary_physical_spec(&phys_paths, &saved_modes);
 
-        // 2. Reuse a verified-active existing virtual display, or create a temporary
-        //    SudoVDA one matching the primary physical display's resolution, Hz, and DPI scale.
+        // Reuse an existing target unchanged. A controller preference applies only
+        // to a new temporary screen; with none, retain the physical-primary policy.
         let (target_vd, created_vdisp_id) =
-            if let Some(existing) = select_active_virtual_display(&existing_vdisps, &active_targets).cloned() {
+            if let Some(existing) = select_active_virtual_display(&existing_vdisps, &active_targets, |v| {
+                // Another controller can disconnect and expire its temporary screen.
+                if matches!(&v.source, vdisplay::DisplaySource::Remote { peer_id: owner, .. } if owner != peer_id) {
+                    return false;
+                }
+                preferred.is_none_or(|spec| saved_paths.iter().find(|p| {
+                    same_luid(p.targetInfo.adapterId, v.adapter_luid) && p.targetInfo.id == v.target_id
+                }).is_some_and(|p| {
+                    source_device_name(p).is_some_and(|name| vdisplay::active_mode_matches(&name, spec))
+                        && (spec.dpi_percent == 0 || vdisplay::query_monitor_dpi(
+                            p.sourceInfo.adapterId, p.sourceInfo.id) == Some(spec.dpi_percent))
+                }))
+            }).cloned() {
                 (existing, None)
             } else {
-                let (w, h, hz) = choose_virtual_spec(primary_spec.0, primary_spec.1, primary_spec.2);
-                let info = vd.add_remote(peer_id, peer_name, DisplayKind::Temporary, w, h, hz, primary_spec.3)?;
+                let spec = preferred.unwrap_or_else(|| {
+                    let (width, height, hz) = choose_virtual_spec(primary_spec.0, primary_spec.1, primary_spec.2);
+                    VdisplaySpec { width, height, hz, dpi_percent: primary_spec.3 }
+                });
+                let info = vd.add_remote(peer_id, peer_name, DisplayKind::Temporary,
+                    spec.width, spec.height, spec.hz, spec.dpi_percent)?;
                 let id = info.id.clone();
                 (info, Some(id))
             };
@@ -369,13 +398,12 @@ impl PrivacyController {
                 desktop_icons::schedule_restore_when_unlocked(icon_snap, true);
                 return Err(e);
             }
-            let dpi_ok = if primary_spec.3 > 0 && (created_vdisp_id.is_some() || same_geometry) {
-                // Windows CCD stores DPI scale per topology; re-apply the primary physical
-                // display's DPI on the now-sole virtual display so Explorer does not rescale
-                // the desktop icon grid by 100% <-> 175%.
-                apply_virtual_dpi(&target_vd, primary_spec.3)
+            let dpi = preferred.map_or(primary_spec.3, |s| s.dpi_percent);
+            // Windows stores scale per topology. Only set DPI on a display we created.
+            let dpi_ok = if created_vdisp_id.is_some() && dpi > 0 {
+                apply_virtual_dpi(&target_vd, dpi) && dpi == primary_spec.3
             } else {
-                true
+                target_vd.dpi_percent == primary_spec.3 && primary_spec.3 != 0
             };
             if same_geometry && dpi_ok {
                 // Keep icons in their original grid cells while working in privacy mode too.
@@ -497,6 +525,30 @@ impl PrivacyController {
 
     pub fn protected_display(&self) -> Option<String> {
         self.inner.state.lock().unwrap().as_ref().map(|a| a.target_vdisp_id.clone())
+    }
+
+    fn check_display_close(&self, vd: &VirtualDisplayManager, id: &str) -> Result<()> {
+        if let Some(target) = self.protected_display()
+            && (target.eq_ignore_ascii_case(id) || vd.active_display_count() <= 1)
+        {
+            bail!("{}", tr("隐私屏正在使用该显示配置，请先关闭隐私屏",
+                "Disable privacy screen before closing its target or last virtual display"));
+        }
+        Ok(())
+    }
+
+    pub fn close_display(&self, vd: &VirtualDisplayManager, id: &str, before: impl FnOnce()) -> Result<VirtualDisplayInfo> {
+        let _op = self.inner.op_lock.lock().unwrap();
+        self.check_display_close(vd, id)?;
+        if vd.list().iter().any(|d| d.id.eq_ignore_ascii_case(id)) {
+            before();
+        }
+        vd.close_by_id(id)
+    }
+
+    pub fn close_display_by_slot(&self, vd: &VirtualDisplayManager, slot: u8) -> Result<VirtualDisplayInfo> {
+        let _op = self.inner.op_lock.lock().unwrap();
+        vd.close_by_slot(slot, |id| self.check_display_close(vd, id))
     }
 
     pub fn lock_error(&self) -> String {
@@ -725,8 +777,9 @@ fn target_is_active(v: &VirtualDisplayInfo, active_targets: &[ActiveTargetKey]) 
 pub(crate) fn select_active_virtual_display<'a>(
     vdisps: &'a [VirtualDisplayInfo],
     active_targets: &[ActiveTargetKey],
+    eligible: impl Fn(&VirtualDisplayInfo) -> bool,
 ) -> Option<&'a VirtualDisplayInfo> {
-    vdisps.iter().find(|v| target_is_active(v, active_targets))
+    vdisps.iter().find(|v| target_is_active(v, active_targets) && eligible(v))
 }
 
 fn path_is_virtual(path: &DISPLAYCONFIG_PATH_INFO, vdisps: &[VirtualDisplayInfo]) -> bool {
@@ -786,7 +839,35 @@ fn apply_virtual_dpi(target_vd: &VirtualDisplayInfo, target_dpi: u16) -> bool {
         after,
         target_dpi
     );
-    ok
+    ok && after == target_dpi
+}
+
+fn privacy_path_index(paths: &[DISPLAYCONFIG_PATH_INFO], target: &VirtualDisplayInfo) -> Result<usize> {
+    paths.iter().position(|p| {
+        same_luid(p.targetInfo.adapterId, target.adapter_luid) && p.targetInfo.id == target.target_id
+    }).ok_or_else(|| anyhow!("{}", tr("目标虚拟屏已断开，已取消开启隐私屏",
+        "The selected virtual display is no longer active; privacy screen was cancelled")))
+}
+
+/// A capture boundary must not trust cached GDI names or infer that DXGI's single
+/// output means a physical clone is off. Inspect every active CCD target together.
+pub(crate) fn confirmed_private_source(vd: &VirtualDisplayManager, id: &str) -> Result<String> {
+    let displays = vd.list();
+    let (paths, _) = query_active_config()?;
+    let selected = confirmed_private_path(&paths, &displays, id)?;
+    source_device_name(selected).filter(|name| !name.is_empty())
+        .ok_or_else(|| anyhow!("无法确认隐私屏采集源 / Privacy capture source unavailable"))
+}
+
+fn confirmed_private_path<'a>(paths: &'a [DISPLAYCONFIG_PATH_INFO], displays: &[VirtualDisplayInfo], id: &str)
+    -> Result<&'a DISPLAYCONFIG_PATH_INFO>
+{
+    let target = displays.iter().find(|v| v.id.eq_ignore_ascii_case(id))
+        .ok_or_else(|| anyhow!("未找到目标虚拟屏 / Privacy target not found"))?;
+    if paths.iter().any(|p| !path_is_virtual(p, displays)) {
+        bail!("存在未受保护的活动输出 / An unprotected display output is active");
+    }
+    Ok(&paths[privacy_path_index(paths, target)?])
 }
 
 /// Applies a CCD display topology containing ONLY virtual display path(s), with
@@ -801,24 +882,9 @@ fn disable_physical_keep_virtual(
         .into_iter()
         .filter(|p| path_is_virtual(p, all_vdisps))
         .collect();
-    if virt_paths.is_empty() {
-        bail!(
-            "{}",
-            tr(
-                "未找到已激活的虚拟屏输出，已取消开启隐私屏",
-                "Could not locate the active virtual display output; cancelled privacy screen",
-            )
-        );
-    }
-
     // Place the target virtual display at (0, 0) so Windows designates it as primary,
     // and shift any other active virtual displays cleanly to its right.
-    let primary_idx = virt_paths
-        .iter()
-        .position(|p| {
-            same_luid(p.targetInfo.adapterId, target_vd.adapter_luid) && p.targetInfo.id == target_vd.target_id
-        })
-        .unwrap_or(0);
+    let primary_idx = privacy_path_index(&virt_paths, target_vd)?;
     let mut primary_sidx: Option<usize> = None;
     let mut next_x = 0i32;
     for (i, p) in virt_paths.iter_mut().enumerate() {
@@ -1146,6 +1212,18 @@ mod tests {
     }
 
     #[test]
+    fn issue33_privacy_uses_only_explicit_specs() {
+        let auto_spec = VdisplaySpec { width: 1920, height: 1080, hz: 60, dpi_percent: 100 };
+        let saved_spec = VdisplaySpec { width: 2560, height: 1440, hz: 120, dpi_percent: 125 };
+        let mut hello = VdisplayHello { auto_spec, saved_spec, ..Default::default() };
+        for (mode, want) in [(0, None), (1, Some(auto_spec)), (2, Some(saved_spec)),
+            (PRIVACY_CUSTOM_ONLY, Some(saved_spec)), (255, None)] {
+            hello.auto_mode = mode;
+            assert_eq!(preferred_spec(&hello), want);
+        }
+    }
+
+    #[test]
     fn recovery_marker_structs_round_trip() {
         let mut p = DISPLAYCONFIG_PATH_INFO::default();
         p.flags = DISPLAYCONFIG_PATH_ACTIVE;
@@ -1225,14 +1303,14 @@ mod tests {
             ActiveTargetKey { luid_low: phys_luid.LowPart, luid_high: 0, target_id: 10 },
             ActiveTargetKey { luid_low: phys_luid.LowPart, luid_high: 0, target_id: 11 },
         ];
-        assert!(select_active_virtual_display(&vdisps, &phys_only).is_none());
+        assert!(select_active_virtual_display(&vdisps, &phys_only, |_| true).is_none());
 
         // 2. Slot 1 inactive ghost + slot 2 active -> selects slot 2.
         let slot2_active = [
             ActiveTargetKey { luid_low: phys_luid.LowPart, luid_high: 0, target_id: 10 },
             ActiveTargetKey { luid_low: virt_luid.LowPart, luid_high: 0, target_id: 262 },
         ];
-        let picked = select_active_virtual_display(&vdisps, &slot2_active).expect("slot 2 active");
+        let picked = select_active_virtual_display(&vdisps, &slot2_active, |_| true).expect("slot 2 active");
         assert_eq!(picked.id, "slot-2");
 
         // 3. `path_is_virtual` strictly checks `(adapter_luid, target_id)`, never physical paths.
@@ -1245,6 +1323,13 @@ mod tests {
         virt_path.targetInfo.adapterId = virt_luid;
         virt_path.targetInfo.id = 262;
         assert!(path_is_virtual(&virt_path, &vdisps));
+        assert!(confirmed_private_path(&[phys_path, virt_path], &vdisps, "slot-2").is_err(),
+            "a shared GDI source can drive a physical clone; inspect its CCD target");
+        assert!(confirmed_private_path(&[virt_path], &vdisps, "slot-1").is_err());
+        assert!(confirmed_private_path(&[virt_path], &vdisps, "slot-2").is_ok());
+        assert!(privacy_path_index(&[virt_path], &v1).is_err(), "never promote another virtual target");
+        assert_eq!(privacy_path_index(&[phys_path, virt_path], &v2).unwrap(), 1);
+        assert!(select_active_virtual_display(&vdisps, &slot2_active, |v| v.id == "slot-1").is_none());
     }
 
     #[test]

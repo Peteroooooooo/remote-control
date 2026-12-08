@@ -1156,7 +1156,7 @@ fn run_once(
     };
     // GDI captures a rectangle on the combined desktop, not a display-bound
     // surface. A layout change could put another monitor in that rectangle.
-    if sh.monitors.is_detached() && cap.is_gdi() {
+    if cap.is_gdi() && sh.monitors.requires_exact_output() {
         return Err(crate::monitors::DisplayUnavailable.into());
     }
     while !sh.stop.load(Ordering::Relaxed) {
