@@ -412,9 +412,9 @@ internal fun MorphKeyboardBar(
     onEmptyBackspace: () -> Unit,
     onHitShortcut: (MorphShortcutDef) -> Unit,
     onTogglePcKeyboard: () -> Unit,
-    onModifierDown: ((Int) -> Unit)? = null,
-    onModifierLongPress: ((Int) -> Boolean)? = null,
-    onModifierUp: ((Int, Boolean) -> Unit)? = null,
+    onModifierDown: ((Int) -> Long)? = null,
+    onModifierLongPress: ((Int, Long) -> Boolean)? = null,
+    onModifierUp: ((Int, Boolean, Long) -> Unit)? = null,
     onGrabBoundsChanged: (Rect) -> Unit = {},
     onDraftBoxBoundsChanged: (Rect) -> Unit = {},
     onKeysStripBoundsChanged: (Rect) -> Unit = {},
@@ -584,12 +584,12 @@ internal fun MorphKeyboardBar(
                                                 val pid = down.id
                                                 val downPos = down.position
                                                 var canceled = false
+                                                val gesture = latestOnModifierDown?.invoke(modScan) ?: return@awaitEachGesture
                                                 holding = true
-                                                latestOnModifierDown?.invoke(modScan)
                                                 val job = repeatScope.launch {
                                                     delay(MODIFIER_LONG_PRESS_MS)
                                                     if (canceled) return@launch
-                                                    if (latestOnModifierLongPress?.invoke(modScan) == true) {
+                                                    if (latestOnModifierLongPress?.invoke(modScan, gesture) == true) {
                                                         morphHaptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                                     }
                                                 }
@@ -614,7 +614,7 @@ internal fun MorphKeyboardBar(
                                                 } finally {
                                                     job.cancel()
                                                     holding = false
-                                                    latestOnModifierUp?.invoke(modScan, canceled)
+                                                    latestOnModifierUp?.invoke(modScan, canceled, gesture)
                                                 }
                                             }
                                         }

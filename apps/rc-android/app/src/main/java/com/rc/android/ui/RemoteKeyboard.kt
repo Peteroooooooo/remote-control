@@ -101,6 +101,7 @@ internal class ModifierStateMachine(
     private val chordActiveModifiers = LinkedHashSet<Int>()
     private val lockedByHoldModifiers = LinkedHashSet<Int>()
     private val wireDownModifiers = LinkedHashSet<Int>()
+    private var gestureGeneration = 0L
 
     private fun ensureWireDown(scan: Int) {
         if (wireDownModifiers.add(scan)) {
@@ -117,15 +118,16 @@ internal class ModifierStateMachine(
     fun hasActiveModifier(): Boolean =
         pressedModifiers.isNotEmpty() || states.values.any { it != KeyBarModState.Off }
 
-    fun onModifierDown(scan: Int) {
+    fun onModifierDown(scan: Int): Long {
         pressedModifiers.add(scan)
         chordActiveModifiers.remove(scan)
         lockedByHoldModifiers.remove(scan)
+        return gestureGeneration
     }
 
     /** Called when a modifier has been held for [MODIFIER_LONG_PRESS_MS] without companion input. */
-    fun onModifierLongPress(scan: Int): Boolean {
-        if (scan !in pressedModifiers || scan in chordActiveModifiers) return false
+    fun onModifierLongPress(scan: Int, gesture: Long = gestureGeneration): Boolean {
+        if (gesture != gestureGeneration || scan !in pressedModifiers || scan in chordActiveModifiers) return false
         lockedByHoldModifiers.add(scan)
         if (scan == Scan.WIN) {
             states[scan] = KeyBarModState.Armed
@@ -136,7 +138,8 @@ internal class ModifierStateMachine(
         return true
     }
 
-    fun onModifierUp(scan: Int, canceled: Boolean = false) {
+    fun onModifierUp(scan: Int, canceled: Boolean = false, gesture: Long = gestureGeneration) {
+        if (gesture != gestureGeneration) return
         val wasPressed = pressedModifiers.remove(scan)
         if (chordActiveModifiers.remove(scan)) {
             ensureWireUp(scan)
@@ -246,6 +249,13 @@ internal class ModifierStateMachine(
         for (scan in wireDownModifiers.toList()) {
             onSendKey(scan, false)
         }
+        resetAfterGlobalRelease()
+    }
+
+    /** The global ReleaseAll handles the wire state. Forget old fingers and locks without sending KeyUp. */
+    fun resetAfterGlobalRelease() {
+        // A delayed callback from either keyboard bar must not act on a new press of the same key.
+        gestureGeneration++
         wireDownModifiers.clear()
         pressedModifiers.clear()
         chordActiveModifiers.clear()
