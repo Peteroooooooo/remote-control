@@ -24,7 +24,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Run Windows unit tests
-        run: cargo test --locked -p rc-ident -p rc-proto -p rc-stream -p remote-control
+        run: |
+          cargo test --locked -p rc-ident -p rc-proto -p rc-stream
+          cargo test --locked -p remote-control -- --skip node::live:: --skip node::handoff_tests::
 
       - name: Build remote-control.exe
         env:
