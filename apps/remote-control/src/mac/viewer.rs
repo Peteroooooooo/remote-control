@@ -1,9 +1,10 @@
 //! macOS viewer: the session window (AppKit). The picture is a layer-backed
 //! view whose layer shows the decoded IOSurface (`Handle::show`, from the
-//! render thread). Keyboard and mouse go to the host as on Windows; the
-//! modifiers map by what they do, so Mac shortcuts work on a PC: ⌘ is sent as
-//! Ctrl, ⌃ as the Windows key, ⌥ as Alt. Shortcuts with both ⌃ and ⌘ stay on
-//! the Mac (the Session menu: full screen ⌃⌘F, Ctrl+Alt+Del ⌃⌘⌫, disconnect ⌃⌘W).
+//! render thread). Keyboard and mouse go to the host as on Windows. On a PC
+//! the modifiers go where they sit: ⌘ is the Windows key, ⌃ is Ctrl, ⌥ is
+//! Alt (or, with `Settings::cmd_as_ctrl`, ⌘ is Ctrl and ⌃ the Windows key);
+//! a Mac host gets ⌘ as ⌘. Shortcuts with both ⌃ and ⌘ stay on the Mac (the
+//! Session menu: full screen ⌃⌘F, Ctrl+Alt+Del ⌃⌘⌫, disconnect ⌃⌘W).
 
 #![allow(dead_code)]
 
@@ -25,8 +26,9 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSCursor, NSEvent, NSEventMask, NSEventModifierFlags,
-    NSImage, NSMenu, NSMenuItem, NSResponder, NSScreen, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSControlStateValueOff, NSControlStateValueOn, NSCursor,
+    NSEvent, NSEventMask, NSEventModifierFlags, NSImage, NSMenu, NSMenuItem, NSMenuItemValidation, NSResponder,
+    NSScreen, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSNotification, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::{CALayer, CATransaction, kCAGravityResizeAspect};
@@ -143,6 +145,47 @@ fn modifier_bit(key: u16) -> Option<u64> {
 
 static HELD: Mutex<Vec<u16>> = Mutex::new(Vec::new());
 
+/// `Settings::cmd_as_ctrl`, and the settings file it is kept in.
+static CMD_AS_CTRL: AtomicBool = AtomicBool::new(false);
+static SETTINGS: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Reads how ⌘ and ⌃ go to a PC (`Settings::cmd_as_ctrl`).
+pub fn init_keys(settings: std::path::PathBuf) {
+    CMD_AS_CTRL.store(crate::store::Settings::load(&settings).cmd_as_ctrl, Ordering::Relaxed);
+    let _ = SETTINGS.set(settings);
+}
+
+fn set_cmd_as_ctrl(on: bool) {
+    release_all();
+    CMD_AS_CTRL.store(on, Ordering::Relaxed);
+    if let Some(path) = SETTINGS.get() {
+        let mut s = crate::store::Settings::load(path);
+        s.cmd_as_ctrl = on;
+        if let Err(e) = s.save(path) {
+            log!("settings: {e:#}");
+        }
+    }
+}
+
+/// The PC key a Mac key is sent as. `mac_to_scan` is the inverse of what a
+/// Mac host does (Ctrl is ⌘, Win is ⌃), so a Mac host gets ⌘ as ⌘. A PC
+/// gets the keys where they sit (⌘ is the Windows key, ⌃ is Ctrl), unless
+/// ⌘ should act as Ctrl there (`cmd_as_ctrl`).
+fn key_scan(key: u16) -> Option<u16> {
+    let scan = mac_to_scan(key)?;
+    let host_mac = crate::quality::streaming().is_some_and(|(_, s)| s.host_mac);
+    if host_mac || CMD_AS_CTRL.load(Ordering::Relaxed) {
+        return Some(scan);
+    }
+    Some(match scan {
+        0x1D => 0xE05B,
+        0xE01D => 0xE05C,
+        0xE05B => 0x1D,
+        0xE05C => 0xE01D,
+        s => s,
+    })
+}
+
 fn send_key(scan: u16, down: bool) {
     {
         let mut h = HELD.lock().unwrap();
@@ -230,7 +273,7 @@ define_class!(
             if is_local_shortcut(ev) {
                 false
             } else {
-                // ⌘ shortcuts go to the host (as Ctrl), not to the menus.
+                // ⌘ shortcuts go to the host, not to the menus.
                 self.key(ev, true);
                 true
             }
@@ -239,7 +282,7 @@ define_class!(
         #[unsafe(method(flagsChanged:))]
         fn flags_changed(&self, ev: &NSEvent) {
             let key = ev.keyCode();
-            let Some(scan) = mac_to_scan(key) else { return };
+            let Some(scan) = key_scan(key) else { return };
             if key == 0x39 {
                 // Caps Lock: one event per toggle.
                 send_key(scan, true);
@@ -351,7 +394,7 @@ impl PictureView {
 
     fn key(&self, ev: &NSEvent, down: bool) {
         let key = ev.keyCode();
-        match mac_to_scan(key) {
+        match key_scan(key) {
             Some(scan) => send_key(scan, down),
             None => log!("input: no PC key for Mac key 0x{key:02x}"),
         }
@@ -379,6 +422,33 @@ define_class!(
     struct Target;
 
     unsafe impl NSObjectProtocol for Target {}
+
+    unsafe impl NSMenuItemValidation for Target {
+        /// The switches show what they are now each time the menu opens.
+        #[unsafe(method(validateMenuItem:))]
+        fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
+            let on = |b: bool| if b { NSControlStateValueOn } else { NSControlStateValueOff };
+            let action = item.action();
+            if action == Some(sel!(togglePrivacy:)) {
+                item.setState(on(window::privacy_screen()));
+                window::privacy_allowed()
+            } else if action == Some(sel!(toggleAutoPrivacy:)) {
+                item.setState(on(crate::quality::auto_privacy()));
+                true
+            } else if action == Some(sel!(toggleLockOnDisconnect:)) {
+                item.setState(on(crate::quality::lock_on_disconnect()));
+                window::privacy_allowed() && !window::privacy_screen()
+            } else if action == Some(sel!(toggleSharp:)) {
+                item.setState(on(crate::quality::choice().sharp));
+                crate::quality::streaming().is_some_and(|(_, s)| s.can444)
+            } else if action == Some(sel!(toggleCmdAsCtrl:)) {
+                item.setState(on(CMD_AS_CTRL.load(Ordering::Relaxed)));
+                true
+            } else {
+                true
+            }
+        }
+    }
 
     unsafe impl NSWindowDelegate for Target {
         #[unsafe(method(windowWillClose:))]
@@ -438,6 +508,40 @@ define_class!(
             window::disconnect();
         }
 
+        #[unsafe(method(toggleSharp:))]
+        fn toggle_sharp(&self, _sender: Option<&AnyObject>) {
+            crate::quality::choose(|c| c.sharp = !c.sharp);
+        }
+
+        #[unsafe(method(togglePrivacy:))]
+        fn toggle_privacy(&self, _sender: Option<&AnyObject>) {
+            if window::privacy_allowed() {
+                window::request_privacy_screen(!window::privacy_screen());
+            }
+        }
+
+        #[unsafe(method(toggleAutoPrivacy:))]
+        fn toggle_auto_privacy(&self, _sender: Option<&AnyObject>) {
+            crate::quality::toggle_auto_privacy();
+        }
+
+        #[unsafe(method(toggleLockOnDisconnect:))]
+        fn toggle_lock_on_disconnect(&self, _sender: Option<&AnyObject>) {
+            if window::privacy_allowed() && !window::privacy_screen() {
+                let on = crate::quality::toggle_lock_on_disconnect();
+                window::send_ctrl(Msg::SetLockOnDisconnect { on });
+            }
+        }
+
+        #[unsafe(method(toggleCmdAsCtrl:))]
+        fn toggle_cmd_as_ctrl(&self, sender: Option<&NSMenuItem>) {
+            let on = !CMD_AS_CTRL.load(Ordering::Relaxed);
+            set_cmd_as_ctrl(on);
+            if let Some(item) = sender {
+                item.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
+            }
+        }
+
         #[unsafe(method(pickDisplay:))]
         fn pick_display(&self, sender: Option<&NSMenuItem>) {
             if let Some(item) = sender {
@@ -487,6 +591,26 @@ fn build_menus(mtm: MainThreadMarker, app: &NSApplication, target: &Target) -> R
     let displays_item = item(mtm, tr("显示器", "Displays"), None, "", None);
     displays_item.setSubmenu(Some(&displays));
     session.addItem(&displays_item);
+    session.addItem(&item(mtm, tr("文字清晰（4:4:4）", "Sharp Text (4:4:4)"), Some(sel!(toggleSharp:)), "", Some(target)));
+    session.addItem(&NSMenuItem::separatorItem(mtm));
+    session.addItem(&item(mtm, tr("隐私屏", "Privacy Screen"), Some(sel!(togglePrivacy:)), "", Some(target)));
+    session.addItem(&item(
+        mtm,
+        tr("连接时自动开启隐私屏", "Privacy Screen on Connect"),
+        Some(sel!(toggleAutoPrivacy:)),
+        "",
+        Some(target),
+    ));
+    session.addItem(&item(mtm, tr("断开后锁屏", "Lock on Disconnect"), Some(sel!(toggleLockOnDisconnect:)), "", Some(target)));
+    session.addItem(&NSMenuItem::separatorItem(mtm));
+    let cmd = item(
+        mtm,
+        tr("⌘ 当作 Ctrl（Mac 习惯，控制 Windows 时）", "⌘ Acts as Ctrl (Mac Habits, on Windows)"),
+        Some(sel!(toggleCmdAsCtrl:)),
+        "",
+        Some(target),
+    );
+    session.addItem(&cmd);
     session.addItem(&NSMenuItem::separatorItem(mtm));
     let close = item(mtm, tr("断开连接", "Disconnect"), Some(sel!(disconnect:)), "w", Some(target));
     close.setKeyEquivalentModifierMask(ctl_cmd);

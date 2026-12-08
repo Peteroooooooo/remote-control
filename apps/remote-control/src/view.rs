@@ -101,7 +101,7 @@ pub struct ViewArgs {
     floor_pacing: f64,
     /// Run lines appended to this file during the session (for tests):
     /// `move X Y` and `click X Y` (fractions of the picture), `keys SCAN...`
-    /// (hex scan codes, pressed in order, released in reverse), `sas`,
+    /// (hex scan codes, pressed in order, released in reverse), `sas`, `privacy on|off`,
     /// `monitor next|prev|N` (N from 1, may be out of range), `probe` (as --probe, now),
     /// `shot FILE.bmp` (save the picture shown now, half size), `picture res|fps|mbps|sharp|route V`
     /// (as the Display menu, see `picture_line`), `full` (full screen on or off).
@@ -353,6 +353,8 @@ pub fn run(a: ViewArgs) -> Result<()> {
     let key = a.key.clone().unwrap_or_else(net::default_key_path);
     crate::i18n::init_from_key(&key);
     crate::theme::init_from_key(&key);
+    #[cfg(target_os = "macos")]
+    crate::macviewer::init_keys(crate::store::settings_path(&key));
     let r = run_inner(&a);
     if let Err(e) = &r {
         status(&format!("failed\t{e:#}"));
@@ -383,7 +385,7 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
     crate::quality::connect(plain_tx.clone());
     crate::quality::set_streaming(
         (2560, 1440),
-        crate::proto::Streaming { fps: 120, max_kbps: 25_000, can444: true, yuv444: false },
+        crate::proto::Streaming { fps: 120, max_kbps: 25_000, can444: true, yuv444: false, host_mac: false },
     );
     let _ = crate::audio::config::start("preview-device");
     crate::audio::config::connect(plain_tx);
@@ -2705,6 +2707,13 @@ async fn script_line(sh: &Shared, line: &str) {
             let _ = sh.ctrl.send(Msg::SendSas);
             true
         }
+        Some("privacy") => match f.get(1).copied() {
+            Some(w @ ("on" | "off")) => {
+                let _ = sh.ctrl.send(Msg::SetPrivacyScreen { on: w == "on" });
+                true
+            }
+            _ => false,
+        },
         Some("monitor") => {
             use crate::keys::MonitorKey;
             let key = match f.get(1).copied() {

@@ -206,6 +206,70 @@ pub fn request_post_events() -> bool {
     }
 }
 
+/// The two permissions a host needs, as the lobby shows them: (Screen
+/// Recording, Accessibility). Each check asks the TCC daemon: at most every 2 s.
+pub fn host_permissions() -> (bool, bool) {
+    use std::{
+        sync::Mutex,
+        time::{Duration, Instant},
+    };
+    static LAST: Mutex<Option<(Instant, (bool, bool))>> = Mutex::new(None);
+    let mut g = LAST.lock().unwrap();
+    if let Some((at, v)) = *g
+        && at.elapsed() < Duration::from_secs(2)
+    {
+        return v;
+    }
+    let v = (can_capture_screen(), can_post_events());
+    *g = Some((Instant::now(), v));
+    v
+}
+
+/// The app's bundle id (Info.plist), which macOS keys the permissions by.
+const BUNDLE_ID: &str = "com.rc.remote-control";
+
+/// Opens System Settings › Privacy & Security at one list
+/// (`Privacy_ScreenCapture`, `Privacy_Accessibility`).
+pub fn open_privacy_pane(anchor: &str) {
+    let url = format!("x-apple.systempreferences:com.apple.preference.security?{anchor}");
+    if let Err(e) = std::process::Command::new("/usr/bin/open").arg(&url).spawn() {
+        crate::log!("open {url}: {e}");
+    }
+}
+
+/// The lobby's 「去开启」 for Screen Recording: the request puts the app in
+/// the list (the system asks once), and the list opens with its switch.
+pub fn ask_screen_recording() {
+    request_capture_screen();
+    open_privacy_pane("Privacy_ScreenCapture");
+}
+
+/// The same for Accessibility (keyboard and mouse).
+pub fn ask_accessibility() {
+    request_post_events();
+    open_privacy_pane("Privacy_Accessibility");
+}
+
+/// For a switch that is on in System Settings but does not work: the grant
+/// belongs to an earlier build with another signature. Forgets both grants
+/// of this app (no admin rights needed) so that asking again lists it anew.
+pub fn reset_permissions() {
+    for service in ["ScreenCapture", "Accessibility"] {
+        let r = std::process::Command::new("/usr/bin/tccutil").args(["reset", service, BUNDLE_ID]).output();
+        crate::log!("tccutil reset {service}: {:?}", r.map(|o| o.status));
+    }
+}
+
+/// Logs which of the two permissions are missing (the lobby shows the way to them).
+pub fn log_host_permissions() {
+    let (screen, input) = host_permissions();
+    crate::log!(
+        "macOS permissions: screen recording {}, accessibility {}",
+        if screen { "granted" } else { "missing" },
+        if input { "granted" } else { "missing" }
+    );
+}
+
 /// Being controlled needs Screen Recording (the picture, system sound) and
 /// Accessibility (keyboard and mouse): asks for whichever is missing, so the
 /// system's prompts come when the Mac goes online, not when someone connects.

@@ -340,6 +340,15 @@ enum Cmd {
     /// the input desktop.
     #[command(hide = true)]
     Helper(host::HostArgs),
+    /// macOS: the privacy screen's cover, started by the host while a
+    /// controller has it on (see `privacy.rs`).
+    #[cfg(target_os = "macos")]
+    #[command(hide = true)]
+    PrivacyCover {
+        /// The controller's name, shown on the cover.
+        #[arg(long, default_value = "")]
+        name: String,
+    },
     /// Started by the helper as the user: capture this display (`\\.\DISPLAY1`)
     /// with the pointer left out, for the helper.
     #[command(hide = true)]
@@ -575,9 +584,10 @@ fn main() -> Result<()> {
     match cmd {
         Cmd::Lobby(a) => {
             update::schedule_stale_cleanup();
+            // The lobby shows the way to missing permissions (no system prompts at start).
             #[cfg(target_os = "macos")]
             if !cfg!(feature = "preview") {
-                macsys::ask_host_permissions();
+                macsys::log_host_permissions();
             }
             lobby::run(a)
         }
@@ -702,6 +712,8 @@ fn main() -> Result<()> {
             update::schedule_stale_cleanup();
             service::run(key)
         }
+        #[cfg(target_os = "macos")]
+        Cmd::PrivacyCover { name } => privacy::run_cover(&name),
         Cmd::Helper(mut a) => {
             service::set_key(a.key.clone());
             service::redirect_output("helper")?;

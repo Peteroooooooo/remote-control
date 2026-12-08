@@ -295,6 +295,8 @@ pub struct Config {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// BGRA pictures (for HEVC 4:4:4) instead of NV12.
+    pub bgra: bool,
 }
 
 fn stream_config(c: Config, sound: bool) -> Retained<SCStreamConfiguration> {
@@ -302,7 +304,7 @@ fn stream_config(c: Config, sound: bool) -> Retained<SCStreamConfiguration> {
         let cfg = SCStreamConfiguration::new();
         cfg.setWidth(c.width as usize);
         cfg.setHeight(c.height as usize);
-        cfg.setPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+        cfg.setPixelFormat(if c.bgra { crate::encode::PIXEL_BGRA } else { kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange });
         cfg.setShowsCursor(false);
         cfg.setScalesToFit(true);
         cfg.setQueueDepth(5);
@@ -343,7 +345,7 @@ impl Capture {
     /// System sound only (the main display's stream with a tiny picture).
     pub fn sound(sink: Box<dyn FnMut(Sound) + Send>) -> Result<Capture> {
         let main = crate::macsys::active_displays().first().copied().ok_or_else(|| anyhow!("no display"))?;
-        Self::start_with(Target::Display(main), Config { width: 2, height: 2, fps: 1 }, false, Some(sink))
+        Self::start_with(Target::Display(main), Config { width: 2, height: 2, fps: 1, bgra: false }, false, Some(sink))
     }
 
     fn start_with(target: Target, c: Config, video: bool, sound: Option<Box<dyn FnMut(Sound) + Send>>) -> Result<Capture> {
@@ -356,8 +358,19 @@ impl Capture {
                         .iter()
                         .find(|d| d.displayID() == id)
                         .ok_or_else(|| anyhow!("display {id} cannot be captured"))?;
-                    let none: Retained<NSArray<SCWindow>> = NSArray::new();
-                    SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &d, &none)
+                    // The privacy screen's cover is for the people at the Mac, not the controller.
+                    let cover = crate::privacy::cover_pid();
+                    let hide: Vec<Retained<SCWindow>> = if cover == 0 {
+                        Vec::new()
+                    } else {
+                        content
+                            .windows()
+                            .iter()
+                            .filter(|w| w.owningApplication().is_some_and(|a| a.processID() == cover as i32))
+                            .collect()
+                    };
+                    let hide: Retained<NSArray<SCWindow>> = NSArray::from_retained_slice(&hide);
+                    SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &d, &hide)
                 }
                 Target::Window(id) => {
                     let windows = content.windows();

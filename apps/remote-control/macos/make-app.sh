@@ -8,9 +8,10 @@
 # binary:     default target/debug/remote-control (build it first)
 # output dir: default target/macos
 # RC_BUILD_VERSION   the version to write (default: the workspace version)
-# RC_SIGN_IDENTITY   codesign identity (default: ad hoc, "-"). Ad hoc signatures
-#                    change with every build, and macOS then asks for the
-#                    permissions again; a fixed identity keeps them.
+# RC_SIGN_IDENTITY   codesign identity. Default: the development identity of
+#                    dev-cert.sh when it exists, else ad hoc ("-"). Ad hoc
+#                    signatures change with every build, and macOS then asks
+#                    for the permissions again; a fixed identity keeps them.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -18,7 +19,16 @@ root=$(cd "$here/../../.." && pwd)
 bin=${1:-$root/target/debug/remote-control}
 out=${2:-$root/target/macos}
 version=${RC_BUILD_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -1)}
-identity=${RC_SIGN_IDENTITY:--}
+identity=${RC_SIGN_IDENTITY:-}
+sign_args=()
+dev_kc="$HOME/Library/Keychains/rc-dev-signing.keychain-db"
+dev_pw="$HOME/Library/Keychains/rc-dev-signing.password"
+if [ -z "$identity" ] && [ -f "$dev_kc" ] && [ -f "$dev_pw" ]; then
+    security unlock-keychain -p "$(cat "$dev_pw")" "$dev_kc"
+    identity="Remote Control Dev"
+    sign_args=(--keychain "$dev_kc")
+fi
+identity=${identity:--}
 
 [ -x "$bin" ] || { echo "no binary at $bin (cargo build -p remote-control first)" >&2; exit 1; }
 
@@ -41,6 +51,6 @@ for s in 16 32 128 256 512; do
 done
 iconutil -c icns "$tmp/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.icns"
 
-codesign --force --sign "$identity" --identifier com.rc.remote-control "$app"
+codesign --force --sign "$identity" ${sign_args[@]+"${sign_args[@]}"} --identifier com.rc.remote-control "$app"
 codesign --verify "$app"
 echo "$app ($version, signed: $identity)"

@@ -752,6 +752,9 @@ pub struct App {
     update_later: bool,
     /// 「不再提示」 on the Windows transparency-effects banner (also persisted in settings).
     trans_tip_dismissed: bool,
+    /// macOS: 「以后」 on the permission banners, until the window closes.
+    #[cfg(target_os = "macos")]
+    perm_later: bool,
     renaming: Option<(EndpointId, String)>,
     /// The unreachable device whose explanation is open.
     why: Option<EndpointId>,
@@ -825,6 +828,8 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 relay_paste: String::new(),
                 update_later: false,
                 trans_tip_dismissed: false,
+                #[cfg(target_os = "macos")]
+                perm_later: false,
                 relay_probe_at: None,
                 page_anim: None,
                 scroll_to_dev: None,
@@ -4720,6 +4725,80 @@ impl App {
         if dismiss_trans {
             self.trans_tip_dismissed = true;
             b.act("set\thide-trans-tip\t1");
+        }
+
+        #[cfg(target_os = "macos")]
+        self.mac_permission_banners(ui, GAP);
+    }
+
+    /// macOS: the two permissions this Mac needs to be controlled, each with
+    /// the way to its switch in System Settings, until both are on.
+    #[cfg(target_os = "macos")]
+    fn mac_permission_banners(&mut self, ui: &mut egui::Ui, gap: f32) {
+        let (screen, input) = crate::macsys::host_permissions();
+        let later = self.perm_later;
+        let mut act = None;
+        dev_reveal(ui, Id::new("card-perm-screen"), !screen && !later, gap, |ui| {
+            banner(
+                ui,
+                Tint::Blue,
+                Lead::Icon(ic::DESKTOP),
+                tr(
+                    "允许「录屏与系统录音」，别的设备才能看到这台 Mac 的画面、听到声音",
+                    "Allow Screen & System Audio Recording so other devices can see and hear this Mac",
+                ),
+                |ui| {
+                    if Btn::new(tr("去开启", "Open Settings")).look(Look::Primary).show(ui).clicked() {
+                        act = Some("screen");
+                    }
+                    if Btn::new(tr("开了仍无效", "Still Off?")).look(Look::Ghost).show(ui).clicked() {
+                        act = Some("reset");
+                    }
+                    if Btn::new(tr("以后", "Later")).look(Look::Ghost).show(ui).clicked() {
+                        act = Some("later");
+                    }
+                },
+            )
+        });
+        dev_reveal(ui, Id::new("card-perm-input"), !input && !later, gap, |ui| {
+            banner(
+                ui,
+                Tint::Blue,
+                Lead::Icon(ic::SHIELD),
+                tr(
+                    "允许「辅助功能」（新版系统叫「设备控制」），别的设备才能操作这台 Mac 的键盘鼠标",
+                    "Allow Accessibility so other devices can use this Mac's keyboard and mouse",
+                ),
+                |ui| {
+                    if Btn::new(tr("去开启", "Open Settings")).look(Look::Primary).show(ui).clicked() {
+                        act = Some("input");
+                    }
+                    if Btn::new(tr("开了仍无效", "Still Off?")).look(Look::Ghost).show(ui).clicked() {
+                        act = Some("reset");
+                    }
+                    if Btn::new(tr("以后", "Later")).look(Look::Ghost).show(ui).clicked() {
+                        act = Some("later");
+                    }
+                },
+            )
+        });
+        if !(screen && input) && !later {
+            // The banners go away by themselves once the switches are on.
+            ui.ctx().request_repaint_after(Duration::from_secs(2));
+        }
+        match act {
+            Some("screen") => crate::macsys::ask_screen_recording(),
+            Some("input") => crate::macsys::ask_accessibility(),
+            Some("reset") => {
+                crate::macsys::reset_permissions();
+                if !screen {
+                    crate::macsys::ask_screen_recording();
+                } else {
+                    crate::macsys::ask_accessibility();
+                }
+            }
+            Some("later") => self.perm_later = true,
+            _ => {}
         }
     }
 

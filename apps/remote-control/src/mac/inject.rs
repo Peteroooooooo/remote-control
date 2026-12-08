@@ -52,6 +52,7 @@ const FLAG_SECONDARY_FN: u64 = 0x0080_0000;
 unsafe extern "C" {
     fn CGEventSourceCreate(state: i32) -> CGEventSourceRef;
     fn CGEventSourceSetLocalEventsSuppressionInterval(src: CGEventSourceRef, seconds: f64);
+    fn CGEventSourceSetUserData(src: CGEventSourceRef, data: i64);
     fn CGEventCreate(src: CGEventSourceRef) -> CGEventRef;
     fn CGEventCreateMouseEvent(src: CGEventSourceRef, kind: u32, pos: CGPoint, button: u32) -> CGEventRef;
     fn CGEventCreateKeyboardEvent(src: CGEventSourceRef, key: u16, down: bool) -> CGEventRef;
@@ -280,7 +281,11 @@ impl Injector {
     pub fn new(display: Rect) -> Injector {
         let src = unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID) };
         if !src.is_null() {
-            unsafe { CGEventSourceSetLocalEventsSuppressionInterval(src, 0.0) };
+            unsafe {
+                CGEventSourceSetLocalEventsSuppressionInterval(src, 0.0);
+                // The privacy screen's event tap lets these through (and drops the Mac's own).
+                CGEventSourceSetUserData(src, crate::privacy::INJECTED_MARK);
+            }
         }
         if !crate::macsys::can_post_events() {
             log!("input: this app may not control the Mac yet (System Settings > Privacy & Security > Accessibility)");
