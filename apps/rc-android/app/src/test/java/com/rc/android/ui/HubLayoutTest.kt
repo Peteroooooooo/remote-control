@@ -19,6 +19,7 @@ class HubLayoutTest {
         val l = HubLayout.compute(887f, 344f, r169)
         assertTrue(l.sideBySide)
         assertEquals(2, l.columns)
+        assertTrue(l.tv.y >= 0f)
         assertTrue(
             "TV leaves room below for the centered floating dock",
             l.tv.y + l.tv.h <= 344f - HubLayout.DOCK_ROOM + 0.5f,
@@ -38,13 +39,6 @@ class HubLayoutTest {
         val ultrawide = HubLayout.compute(1252f, 690f, 21f / 9f)
         assertFalse(ultrawide.sideBySide)
         assertTrue("ultrawide TV takes most of the height", ultrawide.tv.h > 690f * 0.55f)
-    }
-
-    @Test fun phoneLandscapeTvStaysAboveDock() {
-        val l = HubLayout.compute(887f, 344f, r169)
-        assertTrue(l.sideBySide)
-        assertTrue(l.tv.y >= 0f)
-        assertTrue(l.tv.y + l.tv.h <= 344f - HubLayout.DOCK_ROOM + 0.5f)
     }
 
     @Test fun tabletPortraitUsesFourColumns() {

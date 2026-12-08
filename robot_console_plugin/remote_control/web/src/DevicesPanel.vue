@@ -7,10 +7,10 @@ import {
 } from 'element-plus'
 import { RC } from './shared/sdk'
 import { useKit } from './shared/kit'
-import { shortId, type Device, type Status } from './types'
+import { shortId, statusRequest, type Device, type Status, type StatusRequest } from './types'
 
 const props = defineProps<{ status: Status }>()
-const emit = defineEmits<{ updated: [status: Status] }>()
+const emit = defineEmits<{ updated: [status: Status, started: StatusRequest] }>()
 const kit = useKit()
 const { t } = kit
 const { GlassPanel } = RC().ui
@@ -25,8 +25,9 @@ const enc = encodeURIComponent
 async function call(key: string, method: string, path: string, body?: unknown, done?: string) {
   busy.value = key
   try {
+    const started = statusRequest()
     const s = await kit.request<Status>(method, `/devices/${path}`, body, 60000)
-    emit('updated', s)
+    emit('updated', s, started)
     if (done) ElMessage.success(done)
   } catch (e) {
     ElMessage.error(kit.errorText(e))

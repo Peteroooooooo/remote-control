@@ -36,6 +36,11 @@ export interface Status {
   /** unix seconds of the live part (node snapshot); newer backends only */
   fetched_at?: number
 }
+// Wall time dates legacy snapshots; the sequence orders requests even when two start in the same millisecond.
+let statusOrder = 0
+export const statusRequest = () => ({ at: Date.now(), order: ++statusOrder })
+export type StatusRequest = ReturnType<typeof statusRequest>
+
 export interface IssuedCode { token: string | null; code: string; expires_at: number | null }
 
 export const shortId = (id: string) => (id.length > 16 ? `${id.slice(0, 8)}…${id.slice(-6)}` : id)

@@ -39,7 +39,7 @@ pub const VIGEMBUS_INSTALLER_URL: &str =
 /// Symmetric stick deadzone (±5%).
 pub const STICK_DEADZONE: f32 = 0.05;
 
-/// Minimum interval between non-zero rumble notifications forwarded to viewer (~30 Hz).
+/// Minimum interval for strength changes while the motors are running (~30 Hz).
 const RUMBLE_THROTTLE: Duration = Duration::from_millis(33);
 
 /// Viewer gamepad polling interval (~125 Hz).
@@ -276,6 +276,27 @@ const MAPPED_BUTTONS: [Button; 15] = [
 // Host-side virtual gamepad manager (ViGEmBus)
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
+struct RumbleGate {
+    last_sent: Option<((u8, u8), Instant)>,
+}
+
+impl RumbleGate {
+    fn should_send(&mut self, motors: (u8, u8), now: Instant) -> bool {
+        if let Some((last, sent_at)) = self.last_sent {
+            if last == motors {
+                return false;
+            }
+            // Preserve both edges of a pulse. XInput may send the start only once.
+            if last != (0, 0) && motors != (0, 0) && now.duration_since(sent_at) < RUMBLE_THROTTLE {
+                return false;
+            }
+        }
+        self.last_sent = Some((motors, now));
+        true
+    }
+}
+
 struct VirtualSlot {
     target: Xbox360Wired<Arc<Client>>,
     notif_thread: Option<std::thread::JoinHandle<()>>,
@@ -423,25 +444,12 @@ impl GamepadHost {
 
         let notif_thread = match target.request_notification() {
             Ok(req) => {
-                let mut last_sent_at: Option<Instant> = None;
-                let mut last_motors: Option<(u8, u8)> = None;
+                let mut gate = RumbleGate::default();
                 Some(req.spawn_thread(move |_reqn, notif| {
                     let motors = (notif.large_motor, notif.small_motor);
-                    let is_stop = motors == (0, 0);
-                    let now = Instant::now();
-
-                    if last_motors == Some(motors) {
+                    if !gate.should_send(motors, Instant::now()) {
                         return;
                     }
-                    if !is_stop
-                        && let Some(prev) = last_sent_at
-                        && now.duration_since(prev) < RUMBLE_THROTTLE
-                    {
-                        return;
-                    }
-
-                    last_sent_at = Some(now);
-                    last_motors = Some(motors);
                     let _ = rumble_tx.send(Msg::GamepadRumble {
                         slot,
                         large_motor: notif.large_motor,
@@ -804,6 +812,22 @@ mod tests {
             Button::Start,
         ]);
         assert_eq!(combo, GP_A | GP_RB | GP_DPAD_UP | GP_START);
+    }
+
+    #[test]
+    fn rumble_gate_preserves_start_and_stop_but_throttles_strength_changes() {
+        let mut gate = RumbleGate::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert!(gate.should_send((0, 0), at(0))); // Initial ViGEm notification.
+        assert!(gate.should_send((195, 97), at(1)));
+        assert!(!gate.should_send((195, 97), at(2)));
+        assert!(!gate.should_send((110, 45), at(3)));
+        assert!(gate.should_send((0, 0), at(4)));
+        assert!(!gate.should_send((0, 0), at(5)));
+        assert!(gate.should_send((195, 97), at(6)));
+        assert!(!gate.should_send((110, 45), at(38)));
+        assert!(gate.should_send((110, 45), at(39)));
     }
 
     #[test]

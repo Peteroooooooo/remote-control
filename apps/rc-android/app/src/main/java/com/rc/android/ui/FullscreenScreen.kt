@@ -9,6 +9,7 @@ import android.os.VibratorManager
 import android.graphics.Bitmap
 import android.view.PointerIcon as AndroidPointerIcon
 import android.view.Surface
+import android.view.ViewTreeObserver
 import android.view.inputmethod.InputMethodManager
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
@@ -511,8 +512,21 @@ fun FullscreenScreen(
         modMachine.onModifierUp(scan)
     }
 
-    DisposableEffect(Unit) {
-        onDispose { releaseAllModifiers() }
+    DisposableEffect(hostComposeView, modMachine) {
+        // MainActivity sends ReleaseAll on this same window-focus loss. Reset on the UI thread
+        // in the focus event itself, not on a later composition after new input could arrive.
+        val listener = ViewTreeObserver.OnWindowFocusChangeListener { focused ->
+            if (!focused) modMachine.resetAfterGlobalRelease()
+        }
+        val observer = hostComposeView.viewTreeObserver
+        observer.addOnWindowFocusChangeListener(listener)
+        if (!hostComposeView.hasWindowFocus()) modMachine.resetAfterGlobalRelease()
+        onDispose {
+            // A floating observer may be merged into the window observer during attach.
+            val current = if (observer.isAlive) observer else hostComposeView.viewTreeObserver
+            current.removeOnWindowFocusChangeListener(listener)
+            releaseAllModifiers()
+        }
     }
 
     fun sendDraftToRemote(text: String, withEnter: Boolean) {
@@ -3086,9 +3100,9 @@ fun FullscreenScreen(
                     onTapKey(Scan.BACKSPACE)
                 },
                 onHitShortcut = { def -> hitMorphShortcut(def) },
-                onModifierDown = { modMachine.onModifierDown(it) },
-                onModifierLongPress = { modMachine.onModifierLongPress(it) },
-                onModifierUp = { scan, canceled -> modMachine.onModifierUp(scan, canceled) },
+                onModifierDown = modMachine::onModifierDown,
+                onModifierLongPress = modMachine::onModifierLongPress,
+                onModifierUp = modMachine::onModifierUp,
                 onTogglePcKeyboard = {
                     pcKeyboardOpen = !pcKeyboardOpen
                     if (pcKeyboardOpen) {
@@ -3251,9 +3265,9 @@ fun FullscreenScreen(
                 activeTab = KbTab.Pc,
                 suspendDirectIme = true,
                 onToggleModifier = { toggleStickyModifier(it) },
-                onModifierDown = { modMachine.onModifierDown(it) },
-                onModifierLongPress = { modMachine.onModifierLongPress(it) },
-                onModifierUp = { scan, canceled -> modMachine.onModifierUp(scan, canceled) },
+                onModifierDown = modMachine::onModifierDown,
+                onModifierLongPress = modMachine::onModifierLongPress,
+                onModifierUp = modMachine::onModifierUp,
                 onKey = { scan ->
                     modMachine.fireKey(scan)
                 },

@@ -4,7 +4,7 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Once,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -188,7 +188,7 @@ struct Shared {
     host: Mutex<Option<HostStats>>,
     input_rtt: Mutex<Vec<f64>>,
     probe: Mutex<Vec<(u16, u16)>>,
-    first_present: Mutex<Option<Instant>>,
+    first_present: Once,
     last_picture: Mutex<Option<Instant>>,
     /// The last control message from the host (it answers a ping every 200 ms).
     last_heard: Mutex<Instant>,
@@ -1317,7 +1317,7 @@ fn run_connected(
         host: Mutex::default(),
         input_rtt: Mutex::default(),
         probe: Mutex::default(),
-        first_present: Mutex::default(),
+        first_present: Once::new(),
         last_picture: Mutex::default(),
         last_heard: Mutex::new(Instant::now()),
         silent: AtomicBool::new(false),
@@ -1954,6 +1954,13 @@ struct DecodedFrame {
     frame: u32,
 }
 
+/// A deferred paint can be the first visible picture, even if no more packets arrive.
+fn note_first_present(shown: bool, first: &Once, on_first: impl FnOnce()) {
+    if shown {
+        first.call_once(on_first);
+    }
+}
+
 /// Presents; `Show::Closed` when the window is already gone (closing), which is not an error.
 fn show(pres: &mut Presenter, gpu: &Gpu, p: &Picture, size: (u32, u32), hwnd: HWND) -> Result<Show> {
     match pres.present(gpu, p, size) {
@@ -1969,13 +1976,6 @@ fn maybe_request_key(sh: &Shared, last_key_req: &mut Option<Instant>, now: Insta
         *last_key_req = Some(now);
         let _ = sh.ctrl.send(Msg::RequestKeyframe);
     }
-}
-
-/// Returns the index of the latest keyframe in `batch` (or `0` when none), so
-/// decoding skips older superseded frames and avoids spurious keyframe requests
-/// when a keyframe is already queued behind earlier delta frames.
-fn decode_batch_start(batch: &[Delivered]) -> usize {
-    batch.iter().rposition(|f| f.header.key).unwrap_or(0)
 }
 
 const MAX_DECODER_INIT_FAILS: u32 = 10;
@@ -2024,9 +2024,9 @@ fn decode_batch(
     last_key_req: &mut Option<Instant>,
     state: &mut DecodeState,
 ) -> Option<DecodedFrame> {
-    let start = decode_batch_start(&batch);
+    // FrameQueue::take_wait drains a whole batch; a keyframe, if present, is first.
     let mut newest = None;
-    for f in batch.into_iter().skip(start) {
+    for f in batch {
         let size = (f.header.width as u32, f.header.height as u32);
         let codec = if f.header.hevc { Codec::Hevc } else { Codec::H264 };
         if dec.as_ref().is_none_or(|d| d.1 != size || d.2 != codec || d.3 != f.header.yuv444) {
@@ -2279,6 +2279,7 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
             }
         }
 
+        let mut shown = false;
         if let Some(mut f) = newest {
             if minimized {
                 last = Some((f.pic, f.size));
@@ -2311,6 +2312,7 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
             }
             match show(pres.as_mut().expect("present above"), &gpu, &f.pic, f.size, hwnd) {
                 Ok(Show::Shown) => {
+                    shown = true;
                     pending_present = false;
                     crate::trace::mark(f.frame, "shown", None);
                     let mut rs = sh.render.lock().unwrap();
@@ -2322,14 +2324,6 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
                     }
                     last_shown = Some(Instant::now());
                     *sh.last_picture.lock().unwrap() = last_shown;
-                    drop(rs);
-                    let mut first = sh.first_present.lock().unwrap();
-                    if first.is_none() {
-                        *first = Some(Instant::now());
-                        window::mark_frame_shown();
-                        log!("first picture shown");
-                    }
-                    drop(first);
                 }
                 Ok(Show::Skipped) => {
                     pending_present = true;
@@ -2353,6 +2347,7 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
         {
             match show(pres.as_mut().expect("present above"), &gpu, p, *s, hwnd) {
                 Ok(Show::Shown) => {
+                    shown = true;
                     if pending_present {
                         sh.render.lock().unwrap().presented += 1;
                     }
@@ -2372,6 +2367,10 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
                 }
             }
         }
+        note_first_present(shown, &sh.first_present, || {
+            window::mark_frame_shown();
+            log!("first picture shown");
+        });
     }
     Ok(())
 }
@@ -2531,7 +2530,7 @@ async fn stats_loop(
         if t == 1 {
             log!("encoder on host: {encoder}");
         }
-        if !probe_done && sh.first_present.lock().unwrap().is_some() {
+        if !probe_done && sh.first_present.is_completed() {
             probe_done = true;
             run_probe(&sh).await;
         }
@@ -2716,13 +2715,13 @@ fn encode_stamped_batch(wire: &mut Vec<u8>, items: impl IntoIterator<Item = Stam
     for item in items {
         if let Some(ms) = item.tick_ms {
             if last_tick != Some(ms) {
-                wire.extend_from_slice(&Msg::InputTick { ms }.encode());
+                Msg::InputTick { ms }.append_encoded(wire);
                 last_tick = Some(ms);
             }
         } else if matches!(item.msg, Msg::Throttle { .. }) {
             last_tick = None;
         }
-        wire.extend_from_slice(&item.msg.encode());
+        item.msg.append_encoded(wire);
     }
 }
 
@@ -2778,6 +2777,27 @@ mod tests {
         assert_eq!(batch[3].tick_ms, Some(245));
         assert!(matches!(batch[4].msg, Msg::MouseMove { x: 60, y: 60 }));
         assert_eq!(batch[4].tick_ms, Some(300));
+    }
+
+    #[test]
+    fn stamped_mouse_frames_match_wire_golden_and_owned_encoding() {
+        for (ms, x, y) in [(0, 0, u16::MAX), (u32::MAX, u16::MAX, 0), (0x1020_3040, 0x1234, 0xabcd)] {
+            let mut wire = vec![0xfe, 0xed]; // Existing bytes must not be overwritten by a length prefix.
+            encode_stamped_batch(&mut wire, [
+                StampedMsg { msg: Msg::MouseMove { x, y }, tick_ms: Some(ms) },
+                StampedMsg { msg: Msg::MouseButton { button: 1, down: false }, tick_ms: Some(ms) },
+            ]);
+            let [a, b, c, d] = ms.to_be_bytes();
+            let [e, f] = x.to_be_bytes();
+            let [g, h] = y.to_be_bytes();
+            assert_eq!(wire, [0xfe, 0xed, 0, 0, 0, 5, 18, a, b, c, d,
+                              0, 0, 0, 5, 2, e, f, g, h, 0, 0, 0, 3, 3, 1, 0]);
+            let mut owned = vec![0xfe, 0xed];
+            for msg in [Msg::InputTick { ms }, Msg::MouseMove { x, y }, Msg::MouseButton { button: 1, down: false }] {
+                owned.extend_from_slice(&msg.encode());
+            }
+            assert_eq!(wire, owned);
+        }
     }
 
     #[test]
@@ -2950,24 +2970,16 @@ mod tests {
     }
 
     #[test]
-    fn decode_batch_start_skips_frames_before_latest_keyframe() {
-        let mk = |frame: u32, key: bool| Delivered {
-            header: crate::proto::FrameHeader {
-                key,
-                hevc: false,
-                yuv444: false,
-                width: 1920,
-                height: 1080,
-                host_us: 0,
-            },
-            data: bytes::Bytes::new(),
-            complete_at: Instant::now(),
-            frame,
-        };
-        assert_eq!(decode_batch_start(&[]), 0);
-        assert_eq!(decode_batch_start(&[mk(1, false), mk(2, false)]), 0);
-        assert_eq!(decode_batch_start(&[mk(1, false), mk(2, false), mk(3, true), mk(4, false)]), 2);
-        assert_eq!(decode_batch_start(&[mk(1, true), mk(2, false), mk(3, true)]), 2);
+    fn first_actual_present_is_recorded_once_even_after_a_skip() {
+        let first = Once::new();
+        let mut count = 0;
+        note_first_present(false, &first, || count += 1);
+        assert!(!first.is_completed());
+        assert_eq!(count, 0);
+        note_first_present(true, &first, || count += 1);
+        assert!(first.is_completed());
+        note_first_present(true, &first, || count += 1);
+        assert_eq!(count, 1);
     }
 
     fn app_close(code: u32) -> ConnectionError {

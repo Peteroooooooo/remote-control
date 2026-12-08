@@ -336,6 +336,15 @@ fn guest_ids(m: BTreeMap<EndpointId, Vec<crate::api::Guest>>) -> BTreeMap<Endpoi
     m.into_iter().map(|(o, gs)| (o, gs.into_iter().map(|g| g.id).collect())).collect()
 }
 
+fn write_status(store: &Store, started: u64, now: u64, online: Vec<EndpointId>, meets: Vec<ActiveMeet>) -> Result<()> {
+    // Only a missing file means no history. An unreadable snapshot must survive for the next tick.
+    let mut seen = store.status()?.seen;
+    for id in &online {
+        seen.insert(*id, now);
+    }
+    store.set_status(&Status { started, written: now, online, seen, meets })
+}
+
 /// Picks up changes other processes make to `owners.txt`, `kicked.txt` and
 /// `guests.txt` within a quarter second (a kick on the management screen reaches
 /// the owner's watch at once), and writes `status.txt` (connected devices and
@@ -401,19 +410,7 @@ async fn watch_owners(sh: Arc<Shared>, started: u64) {
             let snap_bg = snap.clone();
             let now = unix_now();
             match tokio::task::spawn_blocking(move || {
-                let mut seen: BTreeMap<EndpointId, u64> =
-                    sh_bg.store.status().map(|s| s.seen).unwrap_or_default();
-                for id in &snap_bg.0 {
-                    seen.insert(*id, now);
-                }
-                let status = Status {
-                    started,
-                    written: now,
-                    online: snap_bg.0,
-                    seen,
-                    meets: snap_bg.1,
-                };
-                sh_bg.store.set_status(&status)
+                write_status(&sh_bg.store, started, now, snap_bg.0, snap_bg.1)
             })
             .await
             {
@@ -448,6 +445,41 @@ pub async fn run(cfg: Config, public: &[String]) -> Result<()> {
         _ = stop_signal() => info!("stopping"),
     }
     relay.shutdown().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unreadable_status_is_not_replaced_and_recovery_keeps_history() {
+        let dir = std::env::temp_dir().join(format!(
+            "rc-relay-status-update-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let store = Store::new(dir.clone());
+        let path = dir.join("status.txt");
+        let id = iroh_base::SecretKey::from_bytes(&[19; 32]).public();
+        store.join(id, 1, "laptop").unwrap();
+
+        // NotFound is a normal first write.
+        write_status(&store, 10, 12, vec![id], vec![]).unwrap();
+        let first = std::fs::read(&path).unwrap();
+        // Invalid UTF-8 makes the read fail even as admin, while leaving replacement possible.
+        let mut unreadable = first.clone();
+        unreadable.push(0xff);
+        std::fs::write(&path, &unreadable).unwrap();
+        assert!(write_status(&store, 10, 14, vec![], vec![]).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), unreadable);
+
+        std::fs::write(&path, first).unwrap();
+        write_status(&store, 10, 16, vec![], vec![]).unwrap();
+        let status = store.status().unwrap();
+        assert_eq!(status.written, 16);
+        assert_eq!(status.seen.get(&id), Some(&12));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 async fn stop_signal() {

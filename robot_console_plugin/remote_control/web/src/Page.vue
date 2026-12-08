@@ -11,7 +11,7 @@ import { useJobs } from './shared/useJobs'
 import JobList from './shared/JobList.vue'
 import PairPanel from './PairPanel.vue'
 import DevicesPanel from './DevicesPanel.vue'
-import { copyText, shortId, type Latest, type Status } from './types'
+import { copyText, shortId, statusRequest, type Latest, type Status, type StatusRequest } from './types'
 
 const kit = makeKit('remote_control')
 provideKit(kit)
@@ -27,6 +27,10 @@ const acting = ref('')
 const now = ref(Date.now())
 const form = reactive({ name: '', lan: true, public: true, boot: true, lock: true, awake: true })
 const formBase = ref('')
+const savingSettings = ref(false)
+type Draft = typeof form
+let confirmedDraft: Draft | null = null
+let shownOrder = 0
 
 const exeReady = computed(() => !!status.value?.host.ok && !!status.value.exe.path)
 const node = computed(() => status.value?.node ?? null)
@@ -101,25 +105,43 @@ function syncForm(s: Status | null) {
   formBase.value = JSON.stringify(form)
 }
 
-function show(s: Status, at = Date.now()) {
+// Keep the raw name here. Trimming is a wire-format decision, not an edit made after clicking Save.
+function editsSince(base: Partial<Draft>, draft: Draft): Partial<Draft> {
+  return Object.fromEntries(Object.entries(draft).filter(([key, v]) => v !== base[key as keyof Draft]))
+}
+
+function reconcileSavedForm() {
+  if (!confirmedDraft || !status.value?.node) return
+  const laterEdits = editsSince(confirmedDraft, form)
+  syncForm(status.value)
+  Object.assign(form, laterEdits)
+  confirmedDraft = null
+}
+
+function show(s: Status, request: StatusRequest, saved = false) {
   // Order by when the backend took the snapshot (fetched_at), not by when the answer arrived: a slow answer
   // (a device action, an older poll) must not replace a newer one or clear a code issued in between
-  const taken = s.fetched_at ? s.fetched_at * 1000 : at
+  const taken = s.fetched_at ? s.fetched_at * 1000 : request.at
   // a little older: an answer overtaken by a newer one. Much older: the backend clock was set back or it
   // restarted, and the answer is taken (the page must not freeze)
-  if (status.value && taken < statusAt.value && statusAt.value - taken < 30000) return
-  const keepEdits = formDirty.value && status.value?.node
+  const overtaken = request.order < shownOrder
+  if (status.value && taken < statusAt.value && (statusAt.value - taken < 30000 || overtaken)) return
+  if (taken === statusAt.value && overtaken && !saved) return
   status.value = s
   statusAt.value = taken
+  // For equal snapshot times a completed PUT outranks requests still in flight at its completion.
+  shownOrder = saved ? statusRequest().order : Math.max(shownOrder, request.order)
   loadError.value = ''
-  if (!keepEdits) syncForm(s)
+  if (savingSettings.value) return // show live status, but leave the draft alone until the PUT settles
+  if (confirmedDraft) reconcileSavedForm()
+  else if (!formBase.value || !formDirty.value) syncForm(s)
 }
 
 async function load(refresh = false) {
   if (loading.value) return
   loading.value = true
   try {
-    const started = Date.now()
+    const started = statusRequest()
     show(await kit.request<Status>('GET', refresh ? '/status?refresh=1' : '/status', undefined, 60000), started)
   } catch (e) {
     loadError.value = kit.errorText(e)
@@ -190,16 +212,23 @@ async function openWindow() {
 }
 
 async function saveSettings() {
-  const body: Record<string, unknown> = {}
-  const base = JSON.parse(formBase.value || '{}') as Record<string, unknown>
-  for (const [k, v] of Object.entries(form)) if (base[k] !== v) body[k] = k === 'name' ? String(v).trim() : v
+  if (savingSettings.value || !status.value?.node || !formBase.value) return
+  const submitted = { ...form }
+  const body = editsSince(JSON.parse(formBase.value), submitted)
   if (!Object.keys(body).length) return
-  const s = await act('settings', () => kit.request<Status>('PUT', '/config', body, 60000))
-  if (s) {
-    formBase.value = ''
-    show(s)
-    syncForm(s)
+  if (body.name !== undefined) body.name = body.name.trim()
+  savingSettings.value = true
+  try {
+    const started = statusRequest()
+    show(await kit.request<Status>('PUT', '/config', body, 60000), started, true)
+    confirmedDraft = submitted
+    // Rebase on the latest accepted snapshot, never on a stale reply. If offline, wait for a node.
+    reconcileSavedForm()
     ElMessage.success(t('settings.saved'))
+  } catch (e) {
+    ElMessage.error(kit.errorText(e))
+  } finally {
+    savingSettings.value = false
   }
 }
 
@@ -374,7 +403,7 @@ onUnmounted(() => {
         </GlassPanel>
       </div>
 
-      <DevicesPanel :status="status" @updated="(s: Status) => show(s)" />
+      <DevicesPanel :status="status" @updated="show" />
 
       <GlassPanel v-if="node" :title="t('settings.title')" :tip="t('settings.tip')">
         <div class="rmc-settings">
@@ -407,7 +436,7 @@ onUnmounted(() => {
           </div>
         </div>
         <div class="rmc-actions">
-          <ElButton type="primary" size="small" :disabled="!formDirty" :loading="acting === 'settings'" @click="saveSettings">
+          <ElButton type="primary" size="small" :disabled="!formDirty || savingSettings" :loading="savingSettings" @click="saveSettings">
             {{ t('settings.save') }}
           </ElButton>
           <ElButton v-if="formDirty" size="small" text @click="resetSettings">{{ t('settings.reset') }}</ElButton>

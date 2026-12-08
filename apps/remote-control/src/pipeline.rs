@@ -2133,7 +2133,6 @@ mod tests {
         assert_eq!(s.write_slot(), 1);
         assert_eq!(s.encode_slot(), 0);
         // Next motion frame writes to slot 1 (distinct from slot 0), encodes it, advances to 2.
-        assert_eq!(s.write_slot(), 1);
         s.mark_written();
         let idx = s.encode_slot();
         assert_eq!(idx, 1);
