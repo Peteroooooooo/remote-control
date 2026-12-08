@@ -683,8 +683,9 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 /// on the clipboard; dropping the runtime would wait for them.
 fn leave_after_goodbye(r: Result<()>) -> Result<()> {
     if r.is_ok() && goaway::requested() {
-        log!("closed the sessions; exiting");
-        std::process::exit(0);
+        let code = goaway::exit_code();
+        log!("closed the sessions; exiting (code {code})");
+        std::process::exit(code);
     }
     r
 }

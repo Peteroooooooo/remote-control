@@ -389,9 +389,9 @@ const PATH_LOG_WAIT: Duration = Duration::from_secs(1);
 /// kills its helper 3 s after asking it to stop).
 const GOODBYE_RELAYS_WAIT: Duration = Duration::from_millis(1000);
 const GOODBYE_BUDGET: Duration = Duration::from_millis(2500);
-/// Handing off: the endpoint's close gets this long before the device key is
-/// free for the service's helper (it waits 10 s for it).
-const HANDOFF_CLOSE_WAIT: Duration = Duration::from_secs(3);
+/// Handing off: kept strictly below `goaway::GRACE` (2 s) and `service::STOP_WAIT`
+/// (3 s) so `WM_ENDSESSION` logoff handoffs finish before Windows terminates the helper.
+const HANDOFF_CLOSE_WAIT: Duration = Duration::from_millis(1500);
 const CONNECT_WAIT: Duration = Duration::from_secs(10);
 /// Connected only through a public relay for this long: "cannot get through".
 const UNREACHABLE_AFTER: Duration = Duration::from_secs(10);
@@ -1783,8 +1783,10 @@ impl Node {
             }
             codes = h.codes;
             handoff_host = h.hosting.map(|(id, name, rem)| (id, name, Instant::now() + Duration::from_secs(rem)));
-            lobby_seen = Some(Instant::now());
-            lobby_was_open = true;
+            if !peers.is_empty() || !codes.is_empty() {
+                lobby_seen = Some(Instant::now());
+                lobby_was_open = true;
+            }
         }
         let st = St {
             settings,
@@ -4312,15 +4314,15 @@ async fn admit_inner(
             }
             None => {}
         }
+        if !(allow_locked_auto && auto_accept) && !st.settings.lock_control && !desktop::user_desktop_shown() {
+            return Err(net::CLOSE_LOCKED);
+        }
         if st.handoff_host.as_ref().is_some_and(|(hid, _, deadline)| *hid == device && Instant::now() < *deadline) {
             let (_, hname, _) = st.handoff_host.take().unwrap();
             let shown = if hname.is_empty() { name } else { hname };
             start_hosting(sh, &mut st, device, &shown);
             log!("resumed hosting {shown} ({}) after service handoff", device.fmt_short());
             return Ok(Admitted { name: shown, auto_accept });
-        }
-        if !(allow_locked_auto && auto_accept) && !st.settings.lock_control && !desktop::user_desktop_shown() {
-            return Err(net::CLOSE_LOCKED);
         }
         if auto_accept {
             start_hosting(sh, &mut st, device, &name);
