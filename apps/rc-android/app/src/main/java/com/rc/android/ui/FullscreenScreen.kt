@@ -159,6 +159,8 @@ import androidx.compose.ui.input.pointer.isTertiaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import com.rc.android.input.GameMouseCapture
+import com.rc.android.input.GameMouseCursor
+import com.rc.android.input.gameMouseCursor
 import com.rc.android.input.ExternalMouseButtons
 import com.rc.android.input.ExternalMouseState
 import androidx.compose.ui.layout.ContentScale
@@ -406,14 +408,27 @@ fun FullscreenScreen(
     var touchTutorialVisible by remember { mutableStateOf(false) }
     var kbTutorialVisible by remember { mutableStateOf(false) }
     var gamepadTutorialVisible by remember { mutableStateOf(false) }
+    var externalMouseActive by remember { mutableStateOf(false) }
     val gameMouseAvailable = gameMouse != null && state.sessionPhase == SessionPhase.Connected &&
         state.hasFirstFrame && !inputBarOpen && !imeShown && !state.createDisplayOpen &&
         !state.virtualGamepadOpen && !touchTutorialVisible && !kbTutorialVisible && !gamepadTutorialVisible
     LaunchedEffect(gameMouseAvailable, menuExpanded) {
         if (!gameMouseAvailable || menuExpanded) gameMouse?.release()
     }
-    DisposableEffect(gameMouse, state.activeDevice?.id) { onDispose { gameMouse?.release() } }
-    BackHandler(enabled = gameMouse?.armed == true) { gameMouse?.release() }
+    LaunchedEffect(state.sessionPhase) {
+        if (state.sessionPhase != SessionPhase.Connected) {
+            externalMouseActive = false
+            gameMouse?.resetSession()
+        }
+    }
+    DisposableEffect(gameMouse, state.activeDevice?.id) { onDispose { gameMouse?.resetSession() } }
+    DisposableEffect(gameMouse, state.activeDevice?.id, state.currentMonitorIndex) {
+        onDispose {
+            externalMouseActive = false
+            gameMouse?.releaseByUser()
+        }
+    }
+    BackHandler(enabled = gameMouse?.armed == true) { gameMouse?.releaseByUser() }
 
     var everConnected by remember { mutableStateOf(false) }
     var wasReconnect by remember { mutableStateOf(false) }
@@ -527,7 +542,10 @@ fun FullscreenScreen(
         // MainActivity sends ReleaseAll on this same window-focus loss. Reset on the UI thread
         // in the focus event itself, not on a later composition after new input could arrive.
         val listener = ViewTreeObserver.OnWindowFocusChangeListener { focused ->
-            if (!focused) modMachine.resetAfterGlobalRelease()
+            if (!focused) {
+                externalMouseActive = false
+                modMachine.resetAfterGlobalRelease()
+            }
         }
         val observer = hostComposeView.viewTreeObserver
         observer.addOnWindowFocusChangeListener(listener)
@@ -1122,7 +1140,16 @@ fun FullscreenScreen(
         return true
     }
 
-    var externalMouseActive by remember { mutableStateOf(false) }
+    LaunchedEffect(state.remoteRelativeMouse, externalMouseActive, gameMouseAvailable, menuExpanded, gameMouse?.granted) {
+        gameMouse?.syncRemote(
+            root = hostComposeView,
+            remoteActive = state.remoteRelativeMouse,
+            externalMouseActive = externalMouseActive,
+            available = gameMouseAvailable && !menuExpanded,
+        )
+    }
+    val mouseCursor = gameMouseCursor(gameMouse?.armed == true, state.remoteRelativeMouse,
+        gameMouse?.absoluteFallback == true, state.cursorVisible)
     val hiddenMousePointerIcon = remember(context) {
         val nativeIcon = runCatching {
             val emptyBmp = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
@@ -1144,7 +1171,8 @@ fun FullscreenScreen(
             while (true) {
                 val event = awaitPointerEvent(PointerEventPass.Initial)
                 val mouseChange = event.changes.firstOrNull { it.type == PointerType.Mouse } ?: continue
-                if (gameMouse?.armed == true) continue
+                // Ordinary events still belong to this handler until the OS grants capture.
+                if (gameMouse?.granted == true) continue
                 val now = SystemClock.uptimeMillis()
                 val buttons = ExternalMouseButtons.fromFlags(
                     primary = event.buttons.isPrimaryPressed,
@@ -1183,6 +1211,7 @@ fun FullscreenScreen(
                         externalMouseActive = false
                     }
                     PointerEventType.Press -> {
+                        externalMouseActive = true
                         event.changes.forEach { it.consume() }
                         capsuleDimmed = true
                         if (morphImeMode == MorphImeMode.Draft) {
@@ -1548,8 +1577,8 @@ fun FullscreenScreen(
 
     @Composable
     fun CursorOverlay() {
-        if (gameMouse?.armed == true) return
-        val showLocalCursor = state.cursorVisible && (state.touchMode == TouchMode.Trackpad || externalMouseActive)
+        if (mouseCursor != GameMouseCursor.SESSION) return
+        val showLocalCursor = state.touchMode == TouchMode.Trackpad || externalMouseActive
         val showHostCursor = hostCursorVisible
         val showCursor = showLocalCursor || showHostCursor
         val hasContainer = videoContainerSize.width > 0 && videoContainerSize.height > 0
@@ -1742,7 +1771,8 @@ fun FullscreenScreen(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerHoverIcon(hiddenMousePointerIcon, overrideDescendants = true)
+                    .pointerHoverIcon(if (mouseCursor == GameMouseCursor.NATIVE) PointerIcon.Default else hiddenMousePointerIcon,
+                        overrideDescendants = true)
                     .externalMousePointerInput()
                     .trackpadGestureInput(
                         allowDirectMultiTouch = true,
@@ -1818,7 +1848,7 @@ fun FullscreenScreen(
                 color = Color.White,
                 modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(8.dp)
                     .clip(RoundedCornerShape(16.dp)).background(Color.Black.copy(alpha = 0.65f))
-                    .clickable { gameMouse.release() }.padding(horizontal = 16.dp, vertical = 10.dp),
+                    .clickable { gameMouse.releaseByUser() }.padding(horizontal = 16.dp, vertical = 10.dp),
             )
         }
 

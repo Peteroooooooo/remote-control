@@ -9,12 +9,76 @@ pub(super) const TIMER: usize = 0x524d;
 static CONNECTED: AtomicBool = AtomicBool::new(false);
 // Upper bits: last capture transition in local InputTick milliseconds. Low bit: relative mode.
 static MODE: AtomicU64 = AtomicU64::new(0);
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AutoAction {
+    #[default]
+    None,
+    StartAuto,
+    Stop,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AutoState {
+    remote_want: bool,
+    auto_suppressed: bool,
+    manual: bool,
+}
+
+impl AutoState {
+    const DEFAULT: Self = Self { remote_want: false, auto_suppressed: false, manual: false };
+
+    fn on_remote(&mut self, want: bool, is_active: bool) -> AutoAction {
+        if want {
+            self.remote_want = true;
+            if !self.auto_suppressed && !is_active {
+                AutoAction::StartAuto
+            } else {
+                AutoAction::None
+            }
+        } else {
+            self.remote_want = false;
+            self.auto_suppressed = false;
+            if is_active && !self.manual {
+                AutoAction::Stop
+            } else {
+                AutoAction::None
+            }
+        }
+    }
+
+    fn on_manual_start(&mut self, is_active: bool) {
+        self.auto_suppressed = false;
+        if is_active {
+            self.manual = true;
+        }
+    }
+
+    fn on_manual_release(&mut self) {
+        if self.remote_want {
+            self.auto_suppressed = true;
+        }
+    }
+
+    fn on_stop(&mut self) {
+        self.manual = false;
+    }
+
+    fn on_reset(&mut self) {
+        *self = Self::DEFAULT;
+    }
+
+    fn should_sync_auto(&self, is_active: bool) -> bool {
+        self.remote_want && !self.auto_suppressed && !is_active
+    }
+}
+
 thread_local! {
     static LOCK: Cell<Option<RECT>> = const { Cell::new(None) };
     static BUTTONS: Cell<u8> = const { Cell::new(0) };
     // A physical Up can arrive after focus/keyboard capture has been reset.
     static RELEASED_BUTTONS: Cell<u8> = const { Cell::new(0) };
     static MOTION: Cell<Motion> = const { Cell::new(Motion::EMPTY) };
+    static AUTO: Cell<AutoState> = const { Cell::new(AutoState::DEFAULT) };
 }
 
 pub(super) fn active() -> bool { MODE.load(Ordering::Acquire) & 1 != 0 }
@@ -39,15 +103,61 @@ fn permits(mode: u64, relative: bool, tick: Option<u32>, now: u64) -> bool {
 
 pub(crate) fn connected(on: bool) {
     CONNECTED.store(on, Ordering::Release);
-    if !on { request_stop(); }
+    if on { replay_hint(); } else { begin_hint_stream(); }
 }
 
-/// Reports from the network thread are handled by the thread that owns the mouse.
-pub(super) fn request_stop() {
+// The control reader can receive the only "on" edge before our window or first frame exists.
+// Keep the latest intent for this reader only; reconnects must never replay the old game's hint.
+#[derive(Default)]
+// Suppression is captured at receipt time: an old queued off/on must not unlock a manual release.
+struct Hint { stream: u32, want: bool, suppressed: bool }
+static HINT: Mutex<Hint> = Mutex::new(Hint { stream: 0, want: false, suppressed: false });
+impl Hint {
+    fn next(&mut self) -> u32 {
+        self.stream = self.stream.wrapping_add(1);
+        self.want = false;
+        self.suppressed = false;
+        self.stream
+    }
+    fn update(&mut self, stream: u32, want: bool) -> bool {
+        if self.stream != stream { return false; }
+        self.want = want;
+        if !want { self.suppressed = false; }
+        true
+    }
+    fn current(&self, stream: u32, want: bool) -> Option<bool> {
+        (self.stream == stream && self.want == want).then_some(self.suppressed)
+    }
+}
+fn post(action: usize, stream: u32) {
     let owner = hwnd();
     if !owner.is_invalid() {
-        unsafe { let _ = PostMessageW(Some(owner), WM_APP_GAME_MOUSE, WPARAM(0), LPARAM(0)); }
+        unsafe { let _ = PostMessageW(Some(owner), WM_APP_GAME_MOUSE, WPARAM(action), LPARAM(stream as isize)); }
     }
+}
+pub(crate) fn begin_hint_stream() -> u32 {
+    let mut hint = HINT.lock().unwrap();
+    let stream = hint.next();
+    post(0, stream);
+    stream
+}
+pub(crate) fn remote_hint(stream: u32, want: bool) {
+    let mut hint = HINT.lock().unwrap();
+    if hint.update(stream, want) { post(if want { 2 } else { 3 }, stream); }
+}
+pub(super) fn replay_hint() {
+    let hint = HINT.lock().unwrap();
+    if hint.want { post(2, hint.stream); }
+}
+pub(super) fn apply_hint(stream: u32, want: bool) {
+    let suppressed = HINT.lock().unwrap().current(stream, want);
+    if let Some(suppressed) = suppressed { set_remote(want, suppressed); }
+}
+pub(super) fn request_stop() {
+    let mut hint = HINT.lock().unwrap();
+    hint.want = false;
+    hint.suppressed = false;
+    post(0, hint.stream);
 }
 
 fn register(target: Option<HWND>) -> windows::core::Result<()> {
@@ -59,15 +169,88 @@ fn register(target: Option<HWND>) -> windows::core::Result<()> {
     unsafe { RegisterRawInputDevices(&[device], size_of::<RAWINPUTDEVICE>() as u32) }
 }
 
-pub(super) fn start() {
+pub(super) fn start_manual() {
+    HINT.lock().unwrap().suppressed = false;
+    if !captured() && STATE.get().is_some_and(|s| s.input) {
+        super::capture();
+    }
+    AUTO.with(|a| {
+        let mut s = a.get();
+        s.on_manual_start(active());
+        a.set(s);
+    });
+    start_with(true);
+}
+
+fn start_auto() {
+    let allowed = { let h = HINT.lock().unwrap(); h.want && !h.suppressed };
+    if allowed { start_with(false); }
+}
+
+fn set_remote(want: bool, suppressed: bool) {
+    let action = AUTO.with(|a| {
+        let mut s = a.get();
+        s.auto_suppressed = suppressed;
+        let act = s.on_remote(want, active());
+        a.set(s);
+        act
+    });
+    match action {
+        AutoAction::None => {}
+        AutoAction::StartAuto => start_auto(),
+        AutoAction::Stop => end_capture(false, "host hint off"),
+    }
+}
+
+pub(super) fn manual_release() {
+    AUTO.with(|a| {
+        let mut s = a.get();
+        let mut hint = HINT.lock().unwrap();
+        hint.suppressed = hint.want;
+        s.remote_want |= hint.want;
+        s.on_manual_release();
+        a.set(s);
+    });
+    stop("manual release");
+}
+
+pub(super) fn reset(reason: &'static str) {
+    AUTO.with(|a| {
+        let mut s = a.get();
+        s.on_reset();
+        a.set(s);
+    });
+    stop(reason);
+}
+
+pub(super) fn sync_auto() {
+    if AUTO.with(|a| a.get().should_sync_auto(active())) {
+        start_auto();
+    }
+}
+
+fn start_with(manual: bool) {
     let pic = picture();
     if active() || !CONNECTED.load(Ordering::Acquire) || !captured() || no_display()
         || !HAS_FRAME.load(Ordering::Acquire) || crate::toolbar::has_popup()
+        || crate::toolbar::has_modal_popup()
         || unsafe { GetForegroundWindow() } != hwnd() || pic.is_invalid()
     { return; }
     unsafe {
-        let _ = SetFocus(Some(pic));
+        // Only an explicit toolbar action can move keyboard focus into the picture.
+        if manual && GetFocus() != pic { let _ = SetFocus(Some(pic)); }
         if GetFocus() != pic { return; }
+        if !manual {
+            // Foreground keyboard focus is not pointer consent: it may be on a
+            // toolbar, another monitor, or another app that the user hasn't clicked.
+            let mut p = POINT::default();
+            if GetCursorPos(&mut p).is_err() || WindowFromPoint(p) != pic { return; }
+        }
+        // SetFocus can synchronously trigger WM_SETFOCUS -> sync_auto.
+        if active() {
+            if manual { AUTO.with(|a| { let mut s = a.get(); s.on_manual_start(true); a.set(s); }); }
+            return;
+        }
         let mut r = RECT::default();
         if GetWindowRect(pic, &mut r).is_err() || r.right - r.left < 8 || r.bottom - r.top < 8 { return; }
         let x = r.left + (r.right - r.left) / 2;
@@ -82,45 +265,80 @@ pub(super) fn start() {
         let mut applied = anchor;
         let _ = GetClipCursor(&mut applied);
         LOCK.set(Some(applied));
+        AUTO.with(|a| {
+            let mut s = a.get();
+            s.manual = manual;
+            if manual {
+                s.auto_suppressed = false;
+            }
+            a.set(s);
+        });
         set_active(true);
         SetCursor(None);
     }
+    set_host_cursor(None);
+    log!("game mouse: started ({})", if manual { "manual" } else { "auto" });
     show_title(hwnd());
 }
 
-pub(super) fn stop() {
+pub(super) fn stop(reason: &'static str) { end_capture(true, reason); }
+
+fn end_capture(release_buttons: bool, reason: &'static str) {
+    AUTO.with(|a| {
+        let mut s = a.get();
+        s.on_stop();
+        a.set(s);
+    });
     let Some(ours) = LOCK.take() else { return };
     set_active(false);
     unsafe {
         // Don't undo a *different* app's clip after it has taken foreground.
         let mut current = RECT::default();
-        if GetForegroundWindow() == hwnd() || GetClipCursor(&mut current).is_err() || current == ours { let _ = ClipCursor(None); }
+        let release = match GetClipCursor(&mut current) {
+            Ok(()) => current == ours,
+            Err(_) => GetForegroundWindow() == hwnd(),
+        };
+        if release { let _ = ClipCursor(None); }
         let _ = register(None);
         let _ = KillTimer(Some(picture()), TIMER);
     }
     MOTION.set(Motion::EMPTY);
-    let held = BUTTONS.replace(0);
-    RELEASED_BUTTONS.set(RELEASED_BUTTONS.get() | held);
-    for button in 0..5 {
-        if held & (1 << button) != 0 { send(Msg::MouseButton { button, down: false }); }
+    if release_buttons {
+        let held = BUTTONS.replace(0);
+        RELEASED_BUTTONS.set(RELEASED_BUTTONS.get() | held);
+        for button in 0..5 {
+            if held & (1 << button) != 0 { send(Msg::MouseButton { button, down: false }); }
+        }
+    } else if BUTTONS.get() != 0 && super::active() {
+        // Switching to desktop mode mid-drag is not a physical button release.
+        unsafe { SetCapture(picture()); }
     }
     show_title(hwnd());
     refresh_cursor(picture());
+    log!("game mouse: stopped ({reason})");
 }
 
 pub(super) fn stale_button_up(bit: u8, down: bool) -> bool {
-    let old = RELEASED_BUTTONS.get();
-    RELEASED_BUTTONS.set(old & !bit); // a later, fresh Down starts a new gesture
-    !down && old & bit != 0
+    skip_button_up(&RELEASED_BUTTONS, bit, down)
 }
 
-pub(super) fn button(button: u8, down: bool) {
-    let mask = 1 << button;
-    let held = BUTTONS.get();
-    if (held & mask != 0) != down {
-        BUTTONS.set(held ^ mask);
-        send(Msg::MouseButton { button, down });
+// One pressed set across both modes: a desktop RMB-down may itself cause a game
+// to hide the cursor. The matching Up then arrives as relative input.
+pub(super) fn record_sent(msg: &Msg) {
+    match *msg {
+        Msg::MouseButton { button, down } if button < 5 => {
+            let bit = 1u8 << button;
+            BUTTONS.set(if down { BUTTONS.get() | bit } else { BUTTONS.get() & !bit });
+        }
+        Msg::ReleaseAll => BUTTONS.set(0),
+        _ => {}
     }
+}
+fn button_changed(button: u8, down: bool) -> bool {
+    (BUTTONS.get() & (1 << button) != 0) != down
+}
+pub(super) fn button(button: u8, down: bool) {
+    if button_changed(button, down) { send(Msg::MouseButton { button, down }); }
 }
 
 #[derive(Clone, Copy)]
@@ -187,6 +405,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn game_mouse_absolute_press_has_relative_release() {
+        record_sent(&Msg::ReleaseAll);
+        SKIP_UP.set(2); // recapture click lost its Up outside the picture
+        assert!(!skip_button_up(&SKIP_UP, 2, true)); // this Down starts a new gesture
+        assert!(!skip_button_up(&SKIP_UP, 2, false));
+        record_sent(&Msg::MouseButton { button: 1, down: true }); // absolute: hold to look
+        assert!(button_changed(1, false)); // release after auto-capture
+        record_sent(&Msg::MouseButton { button: 1, down: false });
+        assert!(!button_changed(1, false));
+    }
+
+    #[test]
+    fn game_mouse_stale_off_does_not_stop_capture_or_rearm_manual_release() {
+        let mut h = Hint::default();
+        let stream = h.next();
+        h.update(stream, true);
+        h.update(stream, false);
+        h.update(stream, true); // all three edges queued before UI dispatch
+        assert_eq!(h.current(stream, false), None);
+        assert_eq!(h.current(stream, true), Some(false));
+        h.suppressed = h.want; // user releases before those queued events are handled
+        assert_eq!(h.current(stream, false), None);
+        assert_eq!(h.current(stream, true), Some(true));
+        h.update(stream, false);
+        h.update(stream, true);
+        assert_eq!(h.current(stream, true), Some(false)); // a genuinely new capture is allowed
+    }
+
+    #[test]
+    fn game_mouse_early_hint_belongs_to_its_reader() {
+        let mut h = Hint::default();
+        let first = h.next();
+        assert!(h.update(first, true)); // before HWND/first present
+        assert!(h.want);
+        let next = h.next();
+        assert!(!h.want);
+        assert!(!h.update(first, true));
+        assert!(h.update(next, true));
+        assert!(h.update(next, false));
+        assert!(!h.want); // release before first frame must not capture
+    }
+
+    #[test]
     fn game_mouse_accumulates_both_axes_without_partial_overflow() {
         let mut p = Motion::EMPTY;
         assert!(p.add(-1200, 32000));
@@ -209,5 +470,56 @@ mod tests {
         assert!(!permits(mode(315, true), true, Some(299), 317)); // previous game capture
         let wrap = 1u64 << 32;
         assert!(permits(mode(wrap - 10, true), true, Some(u32::MAX), wrap + 1));
+    }
+
+    #[test]
+    fn auto_state_remote_true_starts_and_false_stops() {
+        let mut s = AutoState::DEFAULT;
+        assert_eq!(s.on_remote(true, false), AutoAction::StartAuto);
+        assert!(s.remote_want);
+        assert!(!s.auto_suppressed);
+        assert_eq!(s.on_remote(false, true), AutoAction::Stop);
+        assert!(!s.remote_want);
+        assert!(!s.auto_suppressed);
+    }
+
+    #[test]
+    fn auto_state_manual_release_suppresses_until_remote_false() {
+        let mut s = AutoState::DEFAULT;
+        assert_eq!(s.on_remote(true, false), AutoAction::StartAuto);
+        s.on_manual_release();
+        s.on_stop();
+        assert!(s.remote_want);
+        assert!(s.auto_suppressed);
+        assert!(!s.should_sync_auto(false));
+        // Repeated remote true does NOT re-grab while suppressed.
+        assert_eq!(s.on_remote(true, false), AutoAction::None);
+        // Remote false clears suppression without stopping an already-inactive session.
+        assert_eq!(s.on_remote(false, false), AutoAction::None);
+        assert!(!s.remote_want);
+        assert!(!s.auto_suppressed);
+        // Next remote true auto-starts again.
+        assert_eq!(s.on_remote(true, false), AutoAction::StartAuto);
+    }
+
+    #[test]
+    fn auto_state_manual_start_ignores_remote_false() {
+        let mut s = AutoState::DEFAULT;
+        s.on_manual_start(true);
+        assert!(s.manual);
+        assert!(!s.auto_suppressed);
+        assert_eq!(s.on_remote(false, true), AutoAction::None);
+        assert!(s.manual);
+    }
+
+    #[test]
+    fn auto_state_reset_clears_remote_want_and_suppression() {
+        let mut s = AutoState::DEFAULT;
+        assert_eq!(s.on_remote(true, false), AutoAction::StartAuto);
+        s.on_manual_release();
+        assert!(s.remote_want);
+        assert!(s.auto_suppressed);
+        s.on_reset();
+        assert_eq!(s, AutoState::DEFAULT);
     }
 }

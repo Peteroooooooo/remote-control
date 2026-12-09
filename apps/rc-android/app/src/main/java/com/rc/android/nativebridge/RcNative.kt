@@ -25,6 +25,7 @@ interface NativeCallback {
     fun onCursorHidden()
     fun onCursorMeta(kind: Int)
     fun onCursorPos(visible: Boolean, x: Int, y: Int)
+    fun onRelativeMouse(sessionToken: Long, active: Boolean)
     fun onVdriverStatus(status: Int, error: String)
     fun onVdisplayError(message: String)
     fun onGamepadRumble(slot: Int, largeMotor: Int, smallMotor: Int)
@@ -68,6 +69,7 @@ object RcNative {
         screenW: Int,
         screenH: Int,
         screenHz: Int,
+        sessionToken: Long,
     ): String
     external fun nativeSetRelayOnly(relayOnly: Boolean)
     external fun nativeDisconnect()
