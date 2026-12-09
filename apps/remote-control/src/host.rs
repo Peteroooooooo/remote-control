@@ -582,8 +582,8 @@ async fn stream(
         tokio::task::spawn_blocking(move || {
             if needs_private_target {
                 // Observe the topology without the normal probe's auto-display cleanup.
+                let list = crate::monitors::observe_now(&sh.monitors);
                 if let Some(id) = private_id
-                    && let Msg::Monitors { list, .. } = crate::monitors::refresh_after_change(&sh.monitors)
                     && let Ok(i) = crate::monitors::private_index(&list, &id)
                     && crate::monitors::confirm_private_source(vd.as_ref(), &id, &list[i].name).is_ok()
                 {
@@ -650,7 +650,9 @@ async fn stream(
     {
         let tx = tx.clone();
         tokio::spawn(async move {
+            let mut private = needs_private_target;
             while let Some(m) = wrx.recv().await {
+                if !crate::monitors::publish_after_privacy(&m, &mut private) { continue; }
                 tx.notify_ctrl();
                 if send.write_all(&m.encode()).await.is_err() {
                     break;
