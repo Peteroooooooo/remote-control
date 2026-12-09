@@ -294,10 +294,22 @@ fn query_refresh_hz(name: &str) -> u16 {
     }
 }
 
+fn is_attaching_unregistered_output(
+    has_registered_vdisp: bool,
+    name: &str,
+    attaching_names: &[String],
+) -> bool {
+    !has_registered_vdisp
+        && attaching_names
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(name))
+}
+
 /// Displays attached to the desktop: physical displays first (left-to-right),
 /// followed by our managed virtual displays ordered by slot.
 fn enumerate(vdisp: Option<&VirtualDisplayManager>) -> Result<Vec<Found>> {
     let vlist = vdisp.map(|m| m.list_live()).unwrap_or_default();
+    let attaching_names = vdisp.map(|m| m.attaching_device_names()).unwrap_or_default();
     let mut found = Vec::new();
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
@@ -315,10 +327,14 @@ fn enumerate(vdisp: Option<&VirtualDisplayManager>) -> Result<Vec<Found>> {
                 let name = String::from_utf16_lossy(&d.DeviceName[..len]);
                 if d.AttachedToDesktop.as_bool() && !found.iter().any(|f: &Found| f.desc.name == name)
                 {
-                    let queried_hz = query_refresh_hz(&name);
                     let vd = vlist
                         .iter()
                         .find(|v| v.device_name.eq_ignore_ascii_case(&name));
+                    if is_attaching_unregistered_output(vd.is_some(), &name, &attaching_names) {
+                        j += 1;
+                        continue;
+                    }
+                    let queried_hz = query_refresh_hz(&name);
                     let desc = if let Some(vd) = vd {
                         MonitorDesc {
                             name,
@@ -698,6 +714,9 @@ pub fn should_reopen(sel: &Selection) -> bool {
         } else { None };
         (s.vdisp.clone(), verify)
     };
+    if vdisp.as_ref().is_some_and(|m| m.is_attaching()) {
+        return false;
+    }
     // A clone can change CCD topology while leaving DXGI's display list unchanged.
     if let Some(name) = &verify_source && sel.verify_private_sibling_output(name).is_err() { return true; }
     let Ok(found) = enumerate(vdisp.as_ref()) else { return verify_source.is_some() };
@@ -995,5 +1014,13 @@ mod tests {
         assert_eq!(normalize_refresh_hz(239), 240);
         assert_eq!(normalize_refresh_hz(60), 60);
         assert_eq!(normalize_refresh_hz(144), 144);
+    }
+
+    #[test]
+    fn attaching_unregistered_output_is_filtered_case_insensitively() {
+        let attaching = vec![r"\\.\DISPLAY2".to_string()];
+        assert!(is_attaching_unregistered_output(false, r"\\.\display2", &attaching));
+        assert!(!is_attaching_unregistered_output(false, r"\\.\DISPLAY1", &attaching));
+        assert!(!is_attaching_unregistered_output(true, r"\\.\DISPLAY2", &attaching));
     }
 }

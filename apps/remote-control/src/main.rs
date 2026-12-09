@@ -49,6 +49,7 @@ mod pipe;
 mod pipeline;
 mod power;
 mod present;
+mod popout_link;
 mod privacy;
 mod proto;
 mod qsv;
