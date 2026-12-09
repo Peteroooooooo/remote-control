@@ -146,6 +146,10 @@ struct Peer {
     /// The direct address it was last connected at, either way: tried too,
     /// e.g. after this computer's endpoint changed ports (`renew`).
     reached_at: Option<SocketAddr>,
+    /// Remote hints from a saved peer's current authenticated Meet, never written to Store.
+    wan_hints: Option<MeetWanHints>,
+    // Observed on independent viewer sockets, not validated by this node.
+    view_hints: Vec<(SocketAddr, Instant)>,
     status: Status,
     rtt_filter: MeetRtt,
     /// When the current meet connection came up.
@@ -204,6 +208,8 @@ impl Peer {
             invite: None,
             home: Vec::new(),
             reached_at: None,
+            wan_hints: None,
+            view_hints: Vec::new(),
             status: Status::Checking,
             rtt_filter: MeetRtt::default(),
             since: None,
@@ -236,6 +242,56 @@ impl Peer {
     fn lan_active(&self) -> bool {
         self.on_lan() || self.on_lan_conn()
     }
+}
+
+// Refreshed by the normal ten-second hello. A stale or replaced Meet is never a source.
+const MEET_WAN_HINT_TTL: Duration = Duration::from_secs(30);
+pub(crate) const VIEW_HINT_TTL: Duration = Duration::from_secs(120);
+
+struct MeetWanHints {
+    source: iroh::endpoint::WeakConnectionHandle,
+    received: Instant,
+    last_probe: Option<(Instant, Vec<SocketAddr>)>,
+    addrs: Vec<SocketAddr>,
+}
+
+fn public_wan_socket(a: SocketAddr) -> bool {
+    a.port() != 0 && match a {
+        SocketAddr::V4(sa) => {
+            let ip = sa.ip();
+            !ip.is_private() && !ip.is_loopback() && !ip.is_link_local() && !ip.is_documentation()
+                && !matches!(ip.octets(), [0 | 224..=255, ..] | [100, 64..=127, ..] | [192, 0, 0, _]
+                    | [192, 88, 99, _] | [198, 18..=19, ..])
+        }
+        SocketAddr::V6(sa) => {
+            let s = sa.ip().segments();
+            sa.scope_id() == 0 && net::is_public_v6(sa.ip())
+                && !matches!((s[0], s[1]), (0x2001, 0..=0x1ff | 0xdb8) | (0x2002, _) | (0x3fff, 0..=0xfff))
+        }
+    }
+}
+
+fn bounded_wan_candidates(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    for a in addrs {
+        if public_wan_socket(a) && !out.contains(&a) {
+            out.push(a);
+            if out.len() == proto::MAX_MEET_WAN_CANDIDATES { break; }
+        }
+    }
+    out
+}
+
+fn fresh_wan_hints<'a>(st: &'a St, id: &EndpointId) -> Option<&'a [SocketAddr]> {
+    let d = st.store.get(id).filter(|d| !d.tell)?;
+    let p = st.peers.get(id)?;
+    let h = p.wan_hints.as_ref()?;
+    let active = p.conn.as_ref()?;
+    let source = h.source.upgrade()?;
+    (h.received.elapsed() < MEET_WAN_HINT_TTL && source.stable_id() == active.stable_id()
+        && active.remote_id() == *id && active.close_reason().is_none()
+        && h.addrs.iter().all(|a| d.addrs.iter().any(|s| s.ip() == a.ip())))
+        .then_some(h.addrs.as_slice())
 }
 
 fn is_lan_conn(c: &Connection) -> bool {
@@ -788,6 +844,7 @@ impl Shared {
         if deleted {
             self.save(&mut st);
             if let Some(p) = st.peers.get_mut(&id) {
+                p.wan_hints = None;
                 p.met = None;
                 p.token = None;
                 p.invite = None;
@@ -1159,6 +1216,7 @@ impl Shared {
                 if let Some(p) = st.peers.get_mut(&from) {
                     p.ask = Ask::None;
                 }
+                if let Some(p) = st.peers.get_mut(&from) { p.wan_hints = None; }
                 let auto_allowed = st.store.get(&from).is_some_and(|d| d.auto_accept);
                 if auto_allowed {
                     // Preserve pre-authorized ("My PC" / deploy.toml `allow`) entries
@@ -1197,6 +1255,7 @@ impl Shared {
                     had |= p.met.is_some();
                     p.lan = None;
                     p.met = None;
+                    p.wan_hints = None;
                     p.ask = Ask::None;
                     p.say_no = false;
                     p.wake.notify_one();
@@ -1214,6 +1273,47 @@ impl Shared {
         }
     }
 
+    fn local_meet_wan(&self, st: &St, id: &EndpointId, regular: bool) -> Vec<SocketAddr> {
+        if !regular || st.store.get(id).is_none_or(|d| d.tell) { return Vec::new(); }
+        let ep = self.ep();
+        let addr = ep.addr();
+        let report = ep.net_report().get();
+        // Prefer current QAD mappings, not a stale report after a network change.
+        let observed = report.as_ref().into_iter().flat_map(|r| {
+            [r.global_v4.map(SocketAddr::V4), r.global_v6.map(SocketAddr::V6)].into_iter().flatten()
+        }).filter(|sa| addr.ip_addrs().any(|current| current == sa));
+        bounded_wan_candidates(observed.chain(addr.ip_addrs().copied()))
+    }
+
+    /// Only a port refresh, never a license to try a new WAN IP. A listed
+    /// entry can include a user-supplied address, not only validated paths.
+    fn receive_meet_wan(&self, st: &mut St, conn: &Connection, advertised: Vec<SocketAddr>) {
+        let id = conn.remote_id();
+        let Some(device) = st.store.get(&id).filter(|d| !d.tell) else { return };
+        let Some(p) = st.peers.get_mut(&id) else { return };
+        if conn.close_reason().is_some() || p.conn.as_ref().is_some_and(|other|
+            other.stable_id() != conn.stable_id() && other.close_reason().is_none()) {
+            return;
+        }
+        let addrs = bounded_wan_candidates(advertised.into_iter()
+            .filter(|a| device.addrs.iter().any(|old| old.ip() == a.ip())));
+        let old = p.wan_hints.as_ref().filter(|h|
+            h.source.upgrade().is_some_and(|c| c.stable_id() == conn.stable_id()));
+        if old.is_none() && addrs.is_empty() { return; }
+        // Track the actual probe, not just the last hello: if a new mapping arrived
+        // during cooldown or before Public was selected, the next hello can still try it.
+        let mut last_probe = old.and_then(|h| h.last_probe.clone());
+        if !addrs.is_empty() && conn.side().is_client()
+            && last_probe.as_ref().is_none_or(|(t, tried)| t.elapsed() >= Duration::from_secs(3) && *tried != addrs)
+            && net::selected_path_kind_rtt(conn).0 == PathKind::Public && !net::has_direct_path(conn)
+        {
+            let ep = self.ep();
+            for &a in &addrs { ep.try_direct_addr(id, a); }
+            last_probe = Some((Instant::now(), addrs.clone()));
+        }
+        p.wan_hints = Some(MeetWanHints { source: conn.weak_handle(), received: Instant::now(), last_probe, addrs });
+    }
+
     fn hello(&self, st: &St, id: &EndpointId) -> (Msg, u8) {
         let event = self.wish(st, id);
         let home = url_list(&self.home_list(st));
@@ -1227,6 +1327,7 @@ impl Shared {
                 platform: proto::PLATFORM_PC,
                 form: discovery::local_device_form(),
                 version: crate::update::APP_VERSION.to_string(),
+                direct_wan_candidates: self.local_meet_wan(st, id, event == meet::EVENT_NONE && token.is_none()),
             },
             event,
         )
@@ -1267,6 +1368,7 @@ impl Shared {
             changed = true;
         }
         if let Some(p) = st.peers.get_mut(id) {
+            p.view_hints.clear();
             if p.reached_at.take().is_some() {
                 changed = true;
             }
@@ -1418,8 +1520,12 @@ impl Shared {
 
     /// The answer to a hello from `from` (see `meet`).
     #[allow(clippy::too_many_arguments)]
-    fn on_hi(self: &Arc<Self>, from: EndpointId, conn: &Connection, name: String, home: String, token: Option<[u8; 8]>, event: u8, platform: u8, form: u8, version: String) -> Msg {
+    fn on_hi(self: &Arc<Self>, from: EndpointId, conn: &Connection, name: String, home: String, token: Option<[u8; 8]>, event: u8, platform: u8, form: u8, version: String, direct_wan_candidates: Vec<SocketAddr>) -> Msg {
         let mut st = self.st.lock().unwrap();
+        // Capture the trust state before heard() can add a device. No disclosure on pairing,
+        // forgetting or refusal, even if the response itself says EVENT_NONE.
+        let regular = event == meet::EVENT_NONE && token.is_none() && conn.remote_id() == from
+            && st.store.get(&from).is_some_and(|d| !d.tell);
         let welcome = |st: &St, event: u8| Msg::MeetWelcome {
             name: st.settings.shown_name(),
             home: url_list(&self.home_list(st)),
@@ -1427,6 +1533,7 @@ impl Shared {
             platform: proto::PLATFORM_PC,
             form: discovery::local_device_form(),
             version: crate::update::APP_VERSION.to_string(),
+            direct_wan_candidates: self.local_meet_wan(st, &from, regular && event == meet::EVENT_NONE),
         };
         let name = clean(&name);
         if event == meet::EVENT_FORGET && token.is_none() {
@@ -1441,6 +1548,7 @@ impl Shared {
                 had |= p.met.is_some();
                 p.lan = None;
                 p.met = None;
+                p.wan_hints = None;
                 p.ask = Ask::None;
                 p.say_no = false;
                 // Its own connection ends now, not at its next status round.
@@ -1535,6 +1643,9 @@ impl Shared {
             && let Some(p) = st.peers.get_mut(&from)
         {
             p.say_no = false;
+        }
+        if regular && mine == meet::EVENT_NONE {
+            self.receive_meet_wan(&mut st, conn, direct_wan_candidates);
         }
         let w = welcome(&st, mine);
         drop(st);
@@ -2072,6 +2183,15 @@ impl Node {
             "retry" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.retry(i)),
             "proof" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| ident::issue(&self.sh.secret, i)),
             "dial" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.dial(i)),
+            "dial-live-wan" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| {
+                let st = self.sh.st.lock().unwrap();
+                fresh_wan_hints(&st, &i).unwrap_or_default().iter().map(ToString::to_string).collect::<Vec<_>>().join(",")
+            }),
+            "direct-seen" => match (id(1), f.get(2).and_then(|s| s.parse::<SocketAddr>().ok())) {
+                (Some(i), Some(addr)) => self.direct_seen(i, addr),
+                (None, _) => Err(anyhow!("bad id")),
+                (_, None) => Err(anyhow!("bad addr")),
+            },
             "term-proxy" => self.ensure_term_proxy(),
             "clear-addrs" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.clear_addrs(i)),
             "set" => {
@@ -2717,6 +2837,13 @@ impl Node {
         if live.is_some() || lan.is_some() {
             addrs = net::merge_live_addrs(live, lan, &addrs);
         }
+        // Only seed an otherwise cold viewer. Never displace or mix a socket-specific
+        // NAT mapping with addresses that the node itself has reached.
+        if addrs.is_empty() && st.store.get(&id).is_some_and(|d| !d.tell)
+            && let Some(peer) = st.peers.get(&id)
+        {
+            addrs.extend(peer.view_hints.iter().filter(|(_, t)| t.elapsed() < VIEW_HINT_TTL).map(|(a, _)| *a));
+        }
         let list = |v: Vec<String>| v.join(",");
         // Video never goes through a public relay: when the other side is at
         // a self-hosted relay, a session has no use for them.
@@ -2744,6 +2871,42 @@ impl Node {
             st.settings.public_relays as u8,
             self.sh.shown_name(&st, &id),
         )
+    }
+
+    /// A viewer's selected direct path is a hint for a different local socket.
+    /// Only path_status on this node's own connection may promote it to Store.
+    fn direct_seen(&self, id: EndpointId, addr: SocketAddr) -> Result<String> {
+        let ip = addr.ip().to_canonical();
+        let usable = addr.port() != 0
+            && !ip.is_unspecified()
+            && !ip.is_loopback()
+            && !ip.is_multicast()
+            && match ip {
+                std::net::IpAddr::V4(v4) => !v4.is_link_local() && !v4.is_broadcast(),
+                std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) != 0xfe80,
+            };
+        if !usable {
+            return Err(anyhow!("unusable direct addr"));
+        }
+        let probe = {
+            let mut st = self.sh.st.lock().unwrap();
+            if st.store.get(&id).is_none_or(|d| d.tell) {
+                return Ok(String::new());
+            }
+            let p = st.peers.entry(id).or_insert_with(Peer::new);
+            let recent = p.view_hints.iter().any(|(a, t)| *a == addr && t.elapsed() < Duration::from_secs(5));
+            p.view_hints.retain(|(a, t)| *a != addr && t.elapsed() < VIEW_HINT_TTL);
+            p.view_hints.insert(0, (addr, Instant::now()));
+            p.view_hints.truncate(2);
+            !recent && p.conn.as_ref().is_some_and(|conn| {
+                conn.close_reason().is_none() && net::selected_path_kind_rtt(conn).0 == PathKind::Public
+                    && !net::has_direct_path(conn)
+            })
+        };
+        if probe {
+            self.sh.ep().try_direct_addr(id, addr);
+        }
+        Ok(String::new())
     }
 
     fn settings(&self, f: impl FnOnce(&mut Settings)) -> String {
@@ -3423,6 +3586,7 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
             let probe = matches!((answered, called), (Some(a), Some(c)) if c > a);
             (hi, sent, is_lan_temp(&st, &id), probe)
         };
+        let regular_hi = matches!(&hi, Msg::MeetHi { token: None, event: meet::EVENT_NONE, .. });
         let reply = if lan_temp {
             meet::ask_within(conn, &hi, LAN_ASK_WAIT).await
         } else if probe {
@@ -3434,11 +3598,14 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
             answered = Some(Instant::now());
         }
         match reply {
-            Ok(Msg::MeetWelcome { name, home, event, platform, form, version }) => {
+            Ok(Msg::MeetWelcome { name, home, event, platform, form, version, direct_wan_candidates }) => {
                 let (first, done) = {
                     let mut st = sh.st.lock().unwrap();
                     let first = sent != meet::EVENT_FORGET && st.peers.get(&id).is_none_or(|p| p.conn.is_none());
+                    let regular = regular_hi && event == meet::EVENT_NONE && conn.remote_id() == id
+                        && st.store.get(&id).is_some_and(|d| !d.tell);
                     sh.welcomed(&mut st, &id, conn, name.clone(), home, sent, event, platform, form, version);
+                    if regular { sh.receive_meet_wan(&mut st, conn, direct_wan_candidates); }
                     (first, sent == meet::EVENT_FORGET || !sh.wanted(&st, &id))
                 };
                 if first {
@@ -3624,7 +3791,7 @@ async fn serve_meet(sh: Arc<Shared>, conn: Connection) {
     let mut watching = false;
     loop {
         match meet::next_hi(&conn).await {
-            Ok(Some((Msg::MeetHi { name, home, token, event, platform, form, version }, send))) => {
+            Ok(Some((Msg::MeetHi { name, home, token, event, platform, form, version, direct_wan_candidates }, send))) => {
                 let forget = event == meet::EVENT_FORGET && token.is_none();
                 // A device met only on the LAN is let in for its LAN path;
                 // when its handshake finished over a relay, that path opens
@@ -3636,7 +3803,7 @@ async fn serve_meet(sh: Arc<Shared>, conn: Connection) {
                 if wait_lan && net::wait_lan_addr(&conn, Duration::from_millis(1500)).await.is_none() {
                     log!("{} ({name}) is not on this LAN yet: {}", from.fmt_short(), net::describe_paths(&conn));
                 }
-                let reply = sh.on_hi(from, &conn, name, home, token, event, platform, form, version);
+                let reply = sh.on_hi(from, &conn, name, home, token, event, platform, form, version, direct_wan_candidates);
                 let welcomed = matches!(reply, Msg::MeetWelcome { .. });
                 let refused_forgotten = matches!(reply, Msg::MeetRefuse { reason } if reason == meet::REFUSE_FORGOTTEN);
                 if let Err(e) = meet::answer(send, &reply).await {
@@ -5233,6 +5400,7 @@ async fn resume_loop(sh: Arc<Shared>) {
             let mut st = sh.st.lock().unwrap();
             for p in st.peers.values_mut() {
                 p.lan = None;
+                p.wan_hints = None;
                 p.keep_after = None;
                 p.keep_wait = KEEP_WAIT;
                 // Abort any stale in-flight dial on offline peers so they retry
@@ -5298,6 +5466,8 @@ async fn renew(sh: &Arc<Shared>, detoured: bool) -> Result<()> {
     {
         let mut st = sh.st.lock().unwrap();
         for p in st.peers.values_mut() {
+            // A viewer's old NAT mapping is not evidence on the replacement network.
+            p.view_hints.clear();
             // Bump `redial` so any dial still in flight on the closed old
             // endpoint aborts immediately instead of waiting out its timeout.
             p.redial = p.redial.wrapping_add(1);
@@ -6145,6 +6315,132 @@ mod handoff_tests {
         let secs: Vec<u64> = (0..=9).map(|n| redial_wait(n).as_secs()).collect();
         assert_eq!(secs, [4, 4, 8, 16, 32, 64, 120, 120, 120, 120]);
         assert_eq!(redial_wait(u32::MAX), REDIAL_CAP);
+    }
+
+    #[test]
+    fn issue28_wan_filter_bounds_and_order() {
+        let sa = |s: &str| s.parse::<SocketAddr>().unwrap();
+        for s in ["0.0.0.0:9", "8.8.8.8:0", "10.0.0.1:9", "100.127.0.1:9", "127.0.0.1:9",
+            "169.254.1.2:9", "192.0.2.1:9", "198.18.0.2:9", "224.0.0.1:9", "255.255.255.255:9",
+            "[::1]:9", "[::ffff:127.0.0.1]:9", "[fd12::1]:9", "[fe80::1]:9", "[2001:db8::1]:9",
+            "[2002:7f00:1::1]:9"] {
+            assert!(!public_wan_socket(sa(s)), "{s}");
+        }
+        let live = sa("8.8.8.8:7202");
+        let old = sa("8.8.8.8:7200");
+        let next = sa("8.8.8.8:7201");
+        let backup = sa("[2400:100::1]:1234");
+        assert_eq!(bounded_wan_candidates([next, next, old, next, backup, live, sa("9.9.9.9:90")]),
+            [next, old, backup, live]);
+    }
+
+    #[test]
+    fn view_direct_seen_hint_does_not_override_verified_route() {
+        let dir = temp_dir("view_direct_seen");
+        std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
+        let mut opts = host::HostArgs::defaults().node_options(false);
+        opts.key = dir.join("device.key");
+        opts.lan = false;
+        opts.manage_vdisplays = false;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let node = rt.block_on(Node::start(opts)).unwrap();
+        let (peer, unknown) = (id(81), id(82));
+        let wan: SocketAddr = "192.0.2.19:52299".parse().unwrap();
+        let other: SocketAddr = "192.0.2.19:42911".parse().unwrap();
+        let verified: SocketAddr = "198.51.100.19:6001".parse().unwrap();
+        let routes = || {
+            let raw = node.request(&format!("dial\t{peer}"));
+            raw.strip_prefix("ok\t").unwrap().split('\t').next().unwrap().split(',')
+                .filter(|s| !s.is_empty()).map(|s| s.parse::<SocketAddr>().unwrap()).collect::<Vec<_>>()
+        };
+        node.sh.st.lock().unwrap().store.add(peer);
+        assert!(routes().is_empty());
+        for bad in ["127.0.0.1:52", "0.0.0.0:52", "192.0.2.19:0", "169.254.1.10:52"] {
+            assert!(node.request(&format!("direct-seen\t{peer}\t{bad}")).starts_with("err\t"));
+        }
+        assert_eq!(node.request(&format!("direct-seen\t{unknown}\t{wan}")), "ok\t");
+        assert!(node.sh.st.lock().unwrap().store.get(&unknown).is_none());
+
+        assert_eq!(node.request(&format!("direct-seen\t{peer}\t{wan}")), "ok\t");
+        assert_eq!(routes(), [wan]);
+        assert!(node.sh.st.lock().unwrap().store.get(&peer).unwrap().addrs.is_empty());
+        assert_eq!(node.request(&format!("direct-seen\t{peer}\t{other}")), "ok\t");
+        assert_eq!(routes(), [other, wan]);
+        {
+            let mut st = node.sh.st.lock().unwrap();
+            st.store.get_mut(&peer).unwrap().addrs = vec![verified];
+            st.store.save().unwrap();
+        }
+        // A later message from an older viewer must not evict or reorder a verified WAN route.
+        assert_eq!(node.request(&format!("direct-seen\t{peer}\t{wan}")), "ok\t");
+        assert_eq!(routes(), [verified]);
+        assert_eq!(store::Store::load(&dir.join("devices.txt")).unwrap().get(&peer).unwrap().addrs, [verified]);
+
+        let _ = node.request(&format!("clear-addrs\t{peer}"));
+        assert!(routes().is_empty());
+        rt.block_on(node.stop());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn issue28_existing_meet_hands_only_same_saved_wan_ip_to_local_viewer() {
+        let dir = temp_dir("issue28-meet");
+        std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
+        let mut opts = host::HostArgs::defaults().node_options(false);
+        opts.key = dir.join("device.key");
+        opts.lan = false;
+        opts.manage_vdisplays = false;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let node = Node::start(opts).await.unwrap();
+            let ep = node.sh.ep();
+            let peer = Endpoint::builder(iroh::endpoint::presets::Minimal)
+                .alpns(vec![meet::ALPN.to_vec()]).relay_mode(iroh::RelayMode::Disabled)
+                .bind_addr("127.0.0.1:0").unwrap().bind().await.unwrap();
+            let id = peer.id();
+            let addr = peer.bound_sockets().into_iter().find(|sa| sa.is_ipv4() && sa.ip().is_loopback()).unwrap();
+            let (client, _server) = tokio::time::timeout(Duration::from_secs(8), async {
+                tokio::join!(ep.connect(net::dial_addr(id, &[addr], &[]), meet::ALPN),
+                    async { peer.accept().await.unwrap().await.unwrap() })
+            }).await.expect("local Meet");
+            let conn = client.unwrap();
+            let old = "8.8.8.8:40001".parse::<SocketAddr>().unwrap();
+            let new = "8.8.8.8:40003".parse::<SocketAddr>().unwrap();
+            let unrelated = "9.9.9.9:40003".parse::<SocketAddr>().unwrap();
+            // The connection is direct on loopback: these are data for the IPC check only.
+            // No socket is opened to the synthetic WAN candidates.
+            {
+                let mut st = node.sh.st.lock().unwrap();
+                st.peers.entry(id).or_insert_with(Peer::new).conn = Some(conn.clone());
+                node.sh.receive_meet_wan(&mut st, &conn, vec![new]);
+                assert!(fresh_wan_hints(&st, &id).is_none(), "unlisted peer");
+                st.store.add(id).addrs = vec![old];
+            }
+            let ordinary_before = node.request(&format!("dial\t{id}"));
+            {
+                let mut st = node.sh.st.lock().unwrap();
+                node.sh.receive_meet_wan(&mut st, &conn, vec![new, unrelated, new]);
+                assert_eq!(fresh_wan_hints(&st, &id), Some([new].as_slice()));
+                assert_eq!(st.store.get(&id).unwrap().addrs, [old], "never persist a hint");
+            }
+            assert_eq!(node.request(&format!("dial-live-wan\t{id}")), format!("ok\t{new}"));
+            let ordinary = node.request(&format!("dial\t{id}"));
+            assert!(!ordinary.contains(&new.to_string()), "unverified ports never enter dial/clear-addrs");
+            assert_eq!(ordinary, ordinary_before, "existing dial policy unchanged byte-for-byte");
+            {
+                let mut st = node.sh.st.lock().unwrap();
+                st.peers.get_mut(&id).unwrap().wan_hints.as_mut().unwrap().received -= MEET_WAN_HINT_TTL;
+                assert!(fresh_wan_hints(&st, &id).is_none(), "expired");
+                node.sh.receive_meet_wan(&mut st, &conn, vec![new]);
+                st.store.forget(&id);
+                assert!(fresh_wan_hints(&st, &id).is_none(), "tombstoned");
+                st.store.remove(&id);
+            }
+            conn.close(0u32.into(), b"test done");
+            peer.close().await;
+            node.stop().await;
+        });
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
