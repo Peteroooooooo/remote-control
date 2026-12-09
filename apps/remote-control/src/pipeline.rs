@@ -1130,11 +1130,13 @@ fn run_once(
         // newly eligible private sibling use only the already checked output
         // object (DXGI), or its exact HMONITOR in the interactive process.
         // An unsupported backend is a closed window, never another desktop.
-        let opened = if desktop.is_none() {
-            Capture::wgc(gpu, &output).or_else(|_| Capture::dxgi_with_hdr(gpu, &output, false))
-        } else {
-            Capture::dxgi_with_hdr(gpu, &output, false)
-        };
+        let users_desktop = desktop.as_deref().is_none_or(|d| d.eq_ignore_ascii_case("Default"));
+        let key = (desktop.clone(), display_name.clone());
+        let dxgi = || Capture::dxgi_with_hdr(gpu, &output,
+            allow_dxgi_fp16(users_desktop, &key, quirks.dxgi_no_fp16_for.as_ref()));
+        let opened = if users_desktop && quirks.wgc_after.is_none_or(|t| Instant::now() >= t) {
+            Capture::wgc(gpu, &output).or_else(|_| dxgi())
+        } else { dxgi() };
         opened.map_err(|e| {
             log!("private pop-out: output-bound capture unavailable: {e:#}");
             crate::monitors::DisplayUnavailable
