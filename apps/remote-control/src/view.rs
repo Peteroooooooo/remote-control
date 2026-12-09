@@ -1074,6 +1074,8 @@ fn run_inner(a: &ViewArgs) -> Result<()> {
     // A window popped out of another one shows that display alone and opens no
     // further windows; the one it came from opens sessions to the same host.
     let (secret, proof) = session_key(a)?;
+    let auth_ready = Instant::now();
+    log!("viewer startup: session credentials ready at {} ms", t_start.elapsed().as_millis());
     window::set_parent(a.parent.unwrap_or(0));
     if let Some(display) = a.display.clone() {
         window::set_detached(&display);
@@ -1106,7 +1108,10 @@ fn run_inner(a: &ViewArgs) -> Result<()> {
     crate::cc::set_pacing_gain(a.floor_pacing);
     let mut link = Link::new(a, secret, proof.clone());
     let mut relay_only = a.relay_only || (!link.own().is_empty() && crate::quality::saved(&a.id.to_string()).relay_only);
+    let bind_start = Instant::now();
     let (mut ep, _) = rt.block_on(link.open(relay_only))?;
+    log!("viewer startup: setup {} ms, endpoint creation {} ms",
+        bind_start.duration_since(auth_ready).as_millis(), bind_start.elapsed().as_millis());
     let first_limit = if relay_only && !a.relay_only && !testing_relay() { RELAY_TRY } else { Duration::from_secs(15) };
     let init_parts = link.dial_parts(relay_only);
     log!(
@@ -1115,7 +1120,9 @@ fn run_inner(a: &ViewArgs) -> Result<()> {
         init_parts.0.len(),
         init_parts.1.len()
     );
+    let dial_start = Instant::now();
     let mut first = rt.block_on(dial_link(&ep, &mut link, relay_only, first_limit));
+    log!("viewer startup: first dial took {} ms", dial_start.elapsed().as_millis());
     if relay_only && !a.relay_only && !testing_relay() && !matches!(first, net::DialResult::Connected(_)) {
         log!("no connection through the relay in {} s: 自动 instead", RELAY_TRY.as_secs());
         rt.block_on(async {

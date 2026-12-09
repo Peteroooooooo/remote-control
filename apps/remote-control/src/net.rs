@@ -460,6 +460,31 @@ mod tests {
             .prefer_udp_port(port).bind().await.is_err());
     }
 
+    #[tokio::test]
+    async fn issue32_fresh_viewer_authenticates_on_loopback_without_relay() {
+        // The peer listens only on loopback and is not a running user's node.
+        let peer = Endpoint::builder(presets::Minimal).clear_ip_transports()
+            .bind_addr("127.0.0.1:0").unwrap().alpns(vec![ALPN.to_vec()])
+            .relay_mode(RelayMode::Disabled).bind().await.unwrap();
+        let target = dial_addr(peer.id(), &peer.bound_sockets(), &[]);
+        let start = std::time::Instant::now();
+        let viewer = endpoint(SecretKey::generate(), &Relays::default(), true).await.unwrap();
+        let setup = start.elapsed();
+        let start = std::time::Instant::now();
+        let (outgoing, incoming) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(viewer.connect(target, ALPN), async { peer.accept().await.unwrap().await })
+        }).await.unwrap();
+        let outgoing = outgoing.unwrap();
+        let incoming = incoming.unwrap();
+        assert_eq!(outgoing.remote_id(), peer.id());
+        assert_eq!(incoming.remote_id(), viewer.id());
+        assert_eq!(selected_path(&outgoing).0, PathKind::Direct);
+        eprintln!("issue32: viewer endpoint={setup:?}, authenticated loopback={:?}", start.elapsed());
+        outgoing.close(0u32.into(), b"done");
+        drop(incoming);
+        tokio::join!(viewer.close(), peer.close());
+    }
+
     #[test]
     fn same_prefix_matches_the_home_64() {
         let a: std::net::Ipv6Addr = "240e:3bd:32a0:1340:1::5".parse().unwrap();

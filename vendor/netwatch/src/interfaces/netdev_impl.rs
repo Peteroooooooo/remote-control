@@ -8,6 +8,18 @@
 //! expressed in terms of the types defined in [`crate::interfaces`].
 
 use std::net::IpAddr;
+#[cfg(target_os = "windows")]
+use legacy_netdev as gateway_netdev;
+#[cfg(not(target_os = "windows"))]
+use netdev as gateway_netdev;
+
+#[cfg(target_os = "windows")]
+fn snapshot() -> Vec<netdev::Interface> {
+    netdev::address_snapshot()
+}
+
+#[cfg(not(target_os = "windows"))]
+use netdev::get_interfaces as snapshot;
 
 use super::{Interface, IpNet, Ipv6AddrFlags, State};
 use crate::ip::{LocalAddresses, is_link_local, is_private, is_private_v6};
@@ -73,7 +85,9 @@ fn to_interface(iface: netdev::Interface) -> Interface {
 
 /// Enumerates the machine's network interfaces and assembles the [`State`].
 pub(super) async fn get_state() -> State {
-    let raw = netdev::interface::get_interfaces();
+    let raw = snapshot();
+    #[cfg(target_os = "windows")]
+    let default_route_interface = super::windows::default_route_name(&raw);
     let local_addresses = local_addresses(&raw);
 
     let mut interfaces = std::collections::HashMap::new();
@@ -95,6 +109,7 @@ pub(super) async fn get_state() -> State {
         interfaces.insert(iface.name().to_string(), iface);
     }
 
+    #[cfg(not(target_os = "windows"))]
     let default_route_interface = super::default_route_interface().await;
 
     State {
@@ -114,7 +129,7 @@ pub(super) async fn get_state() -> State {
 /// gateway, so they provide their own implementation.
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
 pub(super) fn home_router() -> Option<super::HomeRouter> {
-    let gateway = netdev::get_default_gateway().ok()?;
+    let gateway = gateway_netdev::get_default_gateway().ok()?;
     let gateway = gateway
         .ipv4
         .iter()
@@ -171,7 +186,7 @@ fn is_usable_v6(ip: &IpAddr) -> bool {
 
 /// The local IP address of this machine, as reported by `netdev`.
 pub(super) fn local_ip() -> Option<IpAddr> {
-    netdev::net::ip::get_local_ipaddr()
+    gateway_netdev::net::ip::get_local_ipaddr()
 }
 
 const fn is_up(interface: &netdev::Interface) -> bool {
@@ -258,7 +273,7 @@ impl LocalAddresses {
     /// IPv6 unique-local addresses, because we know of environments where these
     /// are used with NAT to provide connectivity.
     pub fn new() -> Self {
-        local_addresses(&netdev::interface::get_interfaces())
+        local_addresses(&snapshot())
     }
 }
 
