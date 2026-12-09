@@ -578,6 +578,7 @@ class RcViewModel : ViewModel(), NativeCallback {
                 screenWidthPx,
                 screenHeightPx,
                 screenHz,
+                gen,
             )
             if (err.isEmpty()) {
                 // Before the handshake goes out: the Hub preview starts at its low preset.
@@ -1321,6 +1322,7 @@ class RcViewModel : ViewModel(), NativeCallback {
                     virtualGamepadOpen = if (resetGamepad) false else st.virtualGamepadOpen,
                     gamepadDriverStatus = if (resetGamepad) GDRIVER_UNKNOWN else st.gamepadDriverStatus,
                     gamepadDriverError = if (resetGamepad) "" else st.gamepadDriverError,
+                    remoteRelativeMouse = if (phase == SessionPhase.Connected) st.remoteRelativeMouse else false,
                 ),
             )
         }
@@ -1555,6 +1557,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     override fun onCursorHidden() {
+        _hostCursor.value = _hostCursor.value.copy(visible = false)
         _ui.update { it.copy(cursorVisible = false, cursorMetaKind = 0) }
     }
 
@@ -1563,11 +1566,18 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     override fun onCursorPos(visible: Boolean, x: Int, y: Int) {
-        _hostCursor.value = HostCursor(
-            visible = visible,
-            normX = x.coerceIn(0, 65535) / 65535f,
-            normY = y.coerceIn(0, 65535) / 65535f,
-        )
+        // Position precedes CursorUse/Shape on recovery. Store it immediately; visibility is a draw decision.
+        _hostCursor.value = HostCursor(visible, x, y)
+    }
+
+    override fun onRelativeMouse(sessionToken: Long, active: Boolean) {
+        if (sessionGen.get() == sessionToken && active) {
+            _hostCursor.value = _hostCursor.value.copy(visible = false)
+        }
+        _ui.update { st ->
+            if (sessionGen.get() != sessionToken || st.remoteRelativeMouse == active) st
+            else st.copy(remoteRelativeMouse = active)
+        }
     }
 
     override fun onVdriverStatus(status: Int, error: String) {

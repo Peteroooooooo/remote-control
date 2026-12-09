@@ -158,6 +158,9 @@ import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.isTertiaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
+import com.rc.android.input.GameMouseCapture
+import com.rc.android.input.GameMouseCursor
+import com.rc.android.input.gameMouseCursor
 import com.rc.android.input.ExternalMouseButtons
 import com.rc.android.input.ExternalMouseState
 import androidx.compose.ui.layout.ContentScale
@@ -354,6 +357,7 @@ fun FullscreenScreen(
     onMouseMove: (Float, Float) -> Unit,
     onMouseButton: (Int, Boolean) -> Unit,
     externalMouseState: ExternalMouseState = remember { ExternalMouseState() },
+    gameMouse: GameMouseCapture? = null,
     onPen: (Int, Float, Float, Float, Int, Int, Int) -> Unit,
     onWheel: (Int, Boolean) -> Unit,
     onSendText: (String) -> Unit,
@@ -404,6 +408,28 @@ fun FullscreenScreen(
     var touchTutorialVisible by remember { mutableStateOf(false) }
     var kbTutorialVisible by remember { mutableStateOf(false) }
     var gamepadTutorialVisible by remember { mutableStateOf(false) }
+    var externalMouseActive by remember { mutableStateOf(false) }
+    val gameMouseAvailable = gameMouse != null && state.sessionPhase == SessionPhase.Connected &&
+        state.hasFirstFrame && !inputBarOpen && !imeShown && !state.createDisplayOpen &&
+        !state.virtualGamepadOpen && !touchTutorialVisible && !kbTutorialVisible && !gamepadTutorialVisible
+    LaunchedEffect(gameMouseAvailable, menuExpanded) {
+        if (!gameMouseAvailable || menuExpanded) gameMouse?.release()
+    }
+    LaunchedEffect(state.sessionPhase) {
+        if (state.sessionPhase != SessionPhase.Connected) {
+            externalMouseActive = false
+            gameMouse?.resetSession()
+        }
+    }
+    DisposableEffect(gameMouse, state.activeDevice?.id) { onDispose { gameMouse?.resetSession() } }
+    DisposableEffect(gameMouse, state.activeDevice?.id, state.currentMonitorIndex) {
+        onDispose {
+            externalMouseActive = false
+            gameMouse?.releaseByUser()
+        }
+    }
+    BackHandler(enabled = gameMouse?.armed == true) { gameMouse?.releaseByUser() }
+
     var everConnected by remember { mutableStateOf(false) }
     var wasReconnect by remember { mutableStateOf(false) }
     LaunchedEffect(state.sessionPhase) {
@@ -516,7 +542,10 @@ fun FullscreenScreen(
         // MainActivity sends ReleaseAll on this same window-focus loss. Reset on the UI thread
         // in the focus event itself, not on a later composition after new input could arrive.
         val listener = ViewTreeObserver.OnWindowFocusChangeListener { focused ->
-            if (!focused) modMachine.resetAfterGlobalRelease()
+            if (!focused) {
+                externalMouseActive = false
+                modMachine.resetAfterGlobalRelease()
+            }
         }
         val observer = hostComposeView.viewTreeObserver
         observer.addOnWindowFocusChangeListener(listener)
@@ -1111,7 +1140,16 @@ fun FullscreenScreen(
         return true
     }
 
-    var externalMouseActive by remember { mutableStateOf(false) }
+    LaunchedEffect(state.remoteRelativeMouse, externalMouseActive, gameMouseAvailable, menuExpanded, gameMouse?.granted) {
+        gameMouse?.syncRemote(
+            root = hostComposeView,
+            remoteActive = state.remoteRelativeMouse,
+            externalMouseActive = externalMouseActive,
+            available = gameMouseAvailable && !menuExpanded,
+        )
+    }
+    val mouseCursor = gameMouseCursor(gameMouse?.armed == true, state.remoteRelativeMouse,
+        gameMouse?.absoluteFallback == true, state.cursorVisible)
     val hiddenMousePointerIcon = remember(context) {
         val nativeIcon = runCatching {
             val emptyBmp = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
@@ -1133,6 +1171,8 @@ fun FullscreenScreen(
             while (true) {
                 val event = awaitPointerEvent(PointerEventPass.Initial)
                 val mouseChange = event.changes.firstOrNull { it.type == PointerType.Mouse } ?: continue
+                // Ordinary events still belong to this handler until the OS grants capture.
+                if (gameMouse?.granted == true) continue
                 val now = SystemClock.uptimeMillis()
                 val buttons = ExternalMouseButtons.fromFlags(
                     primary = event.buttons.isPrimaryPressed,
@@ -1171,6 +1211,7 @@ fun FullscreenScreen(
                         externalMouseActive = false
                     }
                     PointerEventType.Press -> {
+                        externalMouseActive = true
                         event.changes.forEach { it.consume() }
                         capsuleDimmed = true
                         if (morphImeMode == MorphImeMode.Draft) {
@@ -1536,7 +1577,8 @@ fun FullscreenScreen(
 
     @Composable
     fun CursorOverlay() {
-        val showLocalCursor = state.cursorVisible && (state.touchMode == TouchMode.Trackpad || externalMouseActive)
+        if (mouseCursor != GameMouseCursor.SESSION) return
+        val showLocalCursor = state.touchMode == TouchMode.Trackpad || externalMouseActive
         val showHostCursor = hostCursorVisible
         val showCursor = showLocalCursor || showHostCursor
         val hasContainer = videoContainerSize.width > 0 && videoContainerSize.height > 0
@@ -1729,7 +1771,8 @@ fun FullscreenScreen(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerHoverIcon(hiddenMousePointerIcon, overrideDescendants = true)
+                    .pointerHoverIcon(if (mouseCursor == GameMouseCursor.NATIVE) PointerIcon.Default else hiddenMousePointerIcon,
+                        overrideDescendants = true)
                     .externalMousePointerInput()
                     .trackpadGestureInput(
                         allowDirectMultiTouch = true,
@@ -1794,6 +1837,18 @@ fun FullscreenScreen(
                 onEditingChange = { gamepadEditing = it },
                 layout = gamepadLayout,
                 onLayoutChange = { updateGamepadLayout(it) },
+            )
+        }
+
+        if (gameMouse?.armed == true) {
+            Text(
+                text = if (gameMouse.granted) {
+                    if (s.isEn) "Release mouse · Esc" else "释放鼠标 · Esc"
+                } else if (s.isEn) "Cancel capture" else "取消捕获",
+                color = Color.White,
+                modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(8.dp)
+                    .clip(RoundedCornerShape(16.dp)).background(Color.Black.copy(alpha = 0.65f))
+                    .clickable { gameMouse.releaseByUser() }.padding(horizontal = 16.dp, vertical = 10.dp),
             )
         }
 
@@ -2589,6 +2644,12 @@ fun FullscreenScreen(
                     state = state,
                     liveStats = liveStats,
                     menuPage = menuPage,
+                    onCaptureMouse = if (!gameMouseAvailable) null else ({
+                        onMenuExpandedChange(false)
+                        gameMouse?.start(hostComposeView) {
+                            onShowToast(if (s.isEn) "Mouse capture unavailable" else "当前无法捕获鼠标")
+                        }
+                    }),
                     onNavigate = { menuPage = it },
                     gamepadLayout = gamepadLayout,
                     onGamepadLayoutChange = { updateGamepadLayout(it) },
@@ -3866,6 +3927,7 @@ private fun FullscreenControlCenterPopover(
     state: RcUiState,
     liveStats: State<LiveStats>,
     menuPage: ControlCenterPage,
+    onCaptureMouse: (() -> Unit)?,
     onNavigate: (ControlCenterPage) -> Unit,
     gamepadLayout: VirtualGamepadLayoutConfig,
     onGamepadLayoutChange: (VirtualGamepadLayoutConfig) -> Unit,
@@ -3956,6 +4018,7 @@ private fun FullscreenControlCenterPopover(
                         edgeAutoHide = edgeAutoHide,
                         onToggleEdgeAutoHide = onToggleEdgeAutoHide,
                         morphOrderCount = morphOrder.size,
+                        onCaptureMouse = onCaptureMouse,
                         onNavigate = onNavigate,
                     )
 
@@ -4047,6 +4110,7 @@ private fun ControlCenterRootPage(
     edgeAutoHide: Boolean,
     onToggleEdgeAutoHide: (Boolean) -> Unit,
     morphOrderCount: Int,
+    onCaptureMouse: (() -> Unit)?,
     onNavigate: (ControlCenterPage) -> Unit,
 ) {
     val s = RcL10n.current
@@ -4195,6 +4259,13 @@ private fun ControlCenterRootPage(
             subtitle = s.fsNavQualitySub,
             summary = qualitySummary,
             onClick = { onNavigate(ControlCenterPage.Quality) },
+        )
+        if (onCaptureMouse != null) P2NavRow(
+            icon = Icons.Rounded.Mouse,
+            title = if (s.isEn) "Game mouse" else "游戏鼠标",
+            subtitle = if (s.isEn) "Capture external mouse · Esc or Back releases" else "捕获外接鼠标 · 按 Esc 或返回即可释放",
+            summary = if (s.isEn) "Capture" else "启用",
+            onClick = onCaptureMouse,
         )
         P2NavRow(
             icon = Icons.Rounded.SportsEsports,

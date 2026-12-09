@@ -272,6 +272,17 @@ impl Callback for JniCallback {
         });
     }
 
+    fn on_relative_mouse(&self, token: u64, active: bool) {
+        self.with_env(|env, obj| {
+            let _ = env.call_method(
+                obj,
+                "onRelativeMouse",
+                "(JZ)V",
+                &[JValue::Long(token as jlong), JValue::Bool(if active { 1 } else { 0 })],
+            );
+        });
+    }
+
     fn on_vdriver_status(&self, _token: u64, status: i32, error: &str) {
         self.with_env(|env, obj| {
             if let Ok(err) = env.new_string(error) {
@@ -671,10 +682,11 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeConnect(
     screen_w: jint,
     screen_h: jint,
     screen_hz: jint,
+    session_token: jlong,
 ) -> jstring {
     let id = jstr(&mut env, id_hex);
     let res = match get_engine() {
-        Some(eng) => eng.connect(
+        Some(eng) => eng.connect_with_watch_windows_token(
             &id,
             fit_w.clamp(0, u16::MAX as i32) as u16,
             fit_h.clamp(0, u16::MAX as i32) as u16,
@@ -683,6 +695,8 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeConnect(
             screen_w.clamp(0, u16::MAX as i32) as u16,
             screen_h.clamp(0, u16::MAX as i32) as u16,
             screen_hz.clamp(0, u16::MAX as i32) as u16,
+            rc_proto::proto::WIN_WATCH_FULL,
+            session_token as u64,
         ),
         None => Err(anyhow::anyhow!("引擎尚未初始化")),
     };

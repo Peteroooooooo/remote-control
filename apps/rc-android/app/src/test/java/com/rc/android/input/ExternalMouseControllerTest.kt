@@ -1,11 +1,27 @@
 package com.rc.android.input
 
+import com.rc.android.model.HostCursor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ExternalMouseControllerTest {
+
+    @Test
+    fun relativeBatchesKeepSubpixelMotionSplitAtWireLimitAndResetOnRelease() {
+        val sent = mutableListOf<Pair<Int, Int>>()
+        val delta = MouseDeltas { x, y -> sent += x to y }
+        delta.add(0.5f, -0.75f)
+        delta.add(0.75f, -0.75f)
+        delta.reset()
+        delta.add(0.75f, -0.5f)
+        delta.add(40_000f, -40_000f)
+        assertEquals(listOf(1 to -1, 32767 to -32768, 7233 to -7232), sent)
+        sent.clear()
+        delta.add(Float.MAX_VALUE, -Float.MAX_VALUE)
+        assertEquals(List(4) { 32767 to -32768 }, sent)
+    }
 
     @Test
     fun buttonFlagsPreserveAllMasksAndReuseTheEmptySet() {
@@ -183,5 +199,91 @@ class ExternalMouseControllerTest {
             events,
         )
         assertTrue(state.currentHeldButtons().isEmpty())
+    }
+
+    @Test
+    fun cursorPositionPrecedingRecoveredShapeRemainsAvailableWithoutAnotherMove() {
+        fun presentation(relative: Boolean, shape: Boolean) = gameMouseCursor(false, relative, false, shape)
+        // The host sends Hidden, releases relative mode, then sends the new position BEFORE Use/Shape.
+        assertEquals(GameMouseCursor.HIDDEN, presentation(relative = true, shape = false))
+        val position = HostCursor(true, 4096, 61439)
+        assertEquals(GameMouseCursor.HIDDEN, presentation(relative = false, shape = false))
+        assertEquals(GameMouseCursor.SESSION, presentation(relative = false, shape = true))
+        assertEquals(4096f / 65535f, position.normX, 0f)
+        assertEquals(61439f / 65535f, position.normY, 0f)
+    }
+
+    @Test
+    fun deniedCaptureReturnsToVisibleAbsoluteInputUntilTheNextHostLock() {
+        val policy = AutoGameMousePolicy()
+        fun sync(lock: Boolean) = policy.sync(lock, externalMouseActive = true, available = true, armed = false)
+        fun cursor(armed: Boolean) = gameMouseCursor(armed, true, policy.suppressed, shapeVisible = false)
+        assertEquals(AutoGameMouseAction.START_AUTO, sync(true))
+        assertEquals(GameMouseCursor.HIDDEN, cursor(armed = true))
+        policy.onSystemRelease() // timed-out request cleaned up before notifying its owner
+        policy.onManualRelease(remoteActive = true)
+        assertEquals(GameMouseCursor.NATIVE, cursor(armed = false))
+        repeat(3) { assertEquals(AutoGameMouseAction.NONE, sync(true)) }
+        assertEquals(AutoGameMouseAction.NONE, sync(false))
+        assertEquals(AutoGameMouseAction.START_AUTO, sync(true))
+        assertEquals(GameMouseCursor.HIDDEN, cursor(armed = true))
+    }
+
+    @Test
+    fun lateCaptureNotificationsDoNotReviveOrCancelAnotherRequest() {
+        assertEquals(CaptureNotice.REJECT, captureNotice(true, validTarget = false, previouslyGranted = false))
+        assertEquals(CaptureNotice.IGNORE, captureNotice(false, validTarget = true, previouslyGranted = false))
+        assertEquals(CaptureNotice.GRANT, captureNotice(true, validTarget = true, previouslyGranted = false))
+        assertEquals(CaptureNotice.LOSS, captureNotice(false, validTarget = true, previouslyGranted = true))
+    }
+
+    @Test
+    fun autoGameMousePolicyOnlyTriggersForExternalMouseAndRespectsSuppression() {
+        val policy = AutoGameMousePolicy()
+
+        // Pure touch (no external mouse) must never auto-capture.
+        assertEquals(
+            AutoGameMouseAction.NONE,
+            policy.sync(remoteActive = true, externalMouseActive = false, available = true, armed = false),
+        )
+
+        // External mouse active + remote locked -> auto start.
+        assertEquals(
+            AutoGameMouseAction.START_AUTO,
+            policy.sync(remoteActive = true, externalMouseActive = true, available = true, armed = false),
+        )
+
+        // Manual release while remote is still locked suppresses re-grabbing.
+        policy.onManualRelease(remoteActive = true)
+        assertEquals(
+            AutoGameMouseAction.NONE,
+            policy.sync(remoteActive = true, externalMouseActive = true, available = true, armed = false),
+        )
+
+        // Remote unlock clears suppression, so the next remote lock auto-starts again.
+        assertEquals(
+            AutoGameMouseAction.NONE,
+            policy.sync(remoteActive = false, externalMouseActive = true, available = true, armed = false),
+        )
+        assertEquals(
+            AutoGameMouseAction.START_AUTO,
+            policy.sync(remoteActive = true, externalMouseActive = true, available = true, armed = false),
+        )
+
+        // Remote unlock stops an auto-started capture.
+        assertEquals(
+            AutoGameMouseAction.STOP_AUTO,
+            policy.sync(remoteActive = false, externalMouseActive = true, available = true, armed = true),
+        )
+    }
+
+    @Test
+    fun autoGameMousePolicyDoesNotStopManualCaptureOnRemoteUnlock() {
+        val policy = AutoGameMousePolicy()
+        policy.onManualStart()
+        assertEquals(
+            AutoGameMouseAction.NONE,
+            policy.sync(remoteActive = false, externalMouseActive = true, available = true, armed = true),
+        )
     }
 }

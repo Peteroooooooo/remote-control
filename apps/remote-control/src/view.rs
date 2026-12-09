@@ -187,6 +187,8 @@ impl CtrlTx {
         Self { tx, epoch }
     }
 
+    pub fn elapsed_ms(&self) -> u64 { self.epoch.elapsed().as_millis() as u64 }
+
     pub fn send(&self, msg: Msg) -> std::result::Result<(), mpsc::error::SendError<StampedMsg>> {
         self.tx.send(StampedMsg::stamp(msg, self.epoch))
     }
@@ -1332,7 +1334,9 @@ fn run_inner(a: &ViewArgs) -> Result<()> {
                 0
             }
             Err(_) => 0,
-        } | crate::proto::CAN_NO_WINDOWS | if a.display.is_some() { crate::proto::CAN_DETACHED_DISPLAY } else { crate::proto::CAN_PRIVATE_POPOUT };
+        } | crate::proto::CAN_NO_WINDOWS
+            | if a.view_only { 0 } else { crate::proto::CAN_RELATIVE_MOUSE }
+            | if a.display.is_some() { crate::proto::CAN_DETACHED_DISPLAY } else { crate::proto::CAN_PRIVATE_POPOUT };
         run_connected(&rt, a, Route { link, ep: ep.clone(), target, relay_only }, &conn, t_start, caps, proof)
     });
     rt.block_on(async {
@@ -1572,6 +1576,7 @@ fn spawn_ctrl_read(
     info_tx: mpsc::UnboundedSender<(u32, u32, String)>,
     pause_route: Option<(Endpoint, Connection)>,
 ) -> AbortHandle {
+    let mouse_stream = window::game_mouse::begin_hint_stream();
     let notify_pause = pause_route.map(|(ep, conn)| {
         let (tx, rx) = tokio::sync::watch::channel((false, 0));
         rt.spawn(watch_public_pause(ep, conn, rx));
@@ -1650,6 +1655,9 @@ fn spawn_ctrl_read(
                 m @ (Msg::CursorShape { .. } | Msg::CursorUse { .. } | Msg::CursorHidden) => window::remote_cursor(m),
                 Msg::CursorPos { visible, x, y } => {
                     window::set_host_cursor(if visible { Some((x, y)) } else { None });
+                }
+                Msg::RelativeMouse { active } => {
+                    window::game_mouse::remote_hint(mouse_stream, active);
                 }
                 Msg::VirtualDisplayDriverStatus { status, error } => {
                     window::set_vdriver_status(status, error);
@@ -1823,6 +1831,16 @@ fn run_connected(
                         pending_move = None;
                         continue;
                     }
+                    let now = input_epoch.elapsed().as_millis() as u64;
+                    if pending_move.is_some_and(|(_, _, t)| !window::game_mouse::accepts_motion(false, t, now)) {
+                        pending_move = None;
+                    }
+                    batch.retain(|p| match p.msg {
+                        Msg::MouseMove { .. } => window::game_mouse::accepts_motion(false, p.tick_ms, now),
+                        Msg::MouseDelta { .. } => window::game_mouse::accepts_motion(true, p.tick_ms, now),
+                        _ => true,
+                    });
+                    if batch.is_empty() { continue; }
                     coalesce_ctrl(&mut batch);
                     if batch.len() == 1
                         && let Msg::MouseMove { x, y } = batch[0].msg
@@ -1859,7 +1877,9 @@ fn run_connected(
                     let due = last_move_sent.map_or_else(Instant::now, |t| t + MOUSE_PACE);
                     tokio::time::sleep_until(tokio::time::Instant::from_std(due)).await;
                 }, if pending_move.is_some() => {
-                    if let Some((x, y, tick_ms)) = pending_move.take() {
+                    if let Some((x, y, tick_ms)) = pending_move.take()
+                        && window::game_mouse::accepts_motion(false, tick_ms, input_epoch.elapsed().as_millis() as u64)
+                    {
                         last_move_sent = Some(Instant::now());
                         if let Some(s) = current.as_mut() {
                             wire.clear();
@@ -2024,6 +2044,7 @@ fn run_connected(
                             on: crate::quality::lock_on_disconnect(),
                         });
                     }
+                    window::game_mouse::connected(true);
                     got = Some((w, h, enc, r_handle, v_handle, u_handle));
                 }
                 Err(fallback_why) => {
@@ -2159,6 +2180,7 @@ fn run_connected(
                 match switch_to {
                     Ok(want) if want == route.relay_only => continue,
                     Ok(want) => {
+                        window::game_mouse::connected(false);
                         log!("route: {}; connecting again", if want { "relay only" } else { "auto" });
                         HOST_POPOUTS.store(false, Ordering::Release);
                         HOST_PRIVATE_SWITCH.store(false, Ordering::Release);
@@ -2193,6 +2215,7 @@ fn run_connected(
                         *sh.active_ep.lock().unwrap() = route.ep.clone();
                     }
                     Err(reason) => {
+                        window::game_mouse::connected(false);
                         let silent = sh.silent.load(Ordering::SeqCst);
                         let leaving = sh.quit.load(Ordering::Relaxed) || wstate.closed.load(Ordering::Relaxed);
                         let why = if leaving { None } else if paired_child && privacy_rebind(&reason) {
@@ -2481,6 +2504,7 @@ fn run_connected(
                         on: crate::quality::lock_on_disconnect(),
                     });
                 }
+                window::game_mouse::connected(true);
                 *sh.last_heard.lock().unwrap() = Instant::now();
                 sh.silent.store(false, Ordering::SeqCst);
                 sh.reconnecting.store(false, Ordering::SeqCst);

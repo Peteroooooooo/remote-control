@@ -441,6 +441,7 @@ enum MonAction {
     TogglePrivacy,
     ToggleAutoPrivacy,
     ToggleLockOnDisconnect,
+    MoreGameMouse,
     MoreSendSas,
     MoreTerminal,
     MoreOpenGuide,
@@ -2132,6 +2133,7 @@ enum BtnStyle {
 enum ActionIconKind {
     Popout,
     PullWindow,
+    GameMouse,
     SendSas,
     Terminal,
     Guide,
@@ -3223,6 +3225,14 @@ fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &Pal)
     let mut items: Vec<(ActionIconKind, &str, Option<&str>, MonAction)> = Vec::new();
     if look.input {
         items.push((
+            ActionIconKind::GameMouse,
+            tr("游戏鼠标", "Game mouse"),
+            Some(tr("释放：Ctrl+Alt+Shift+Z", "Release: Ctrl+Alt+Shift+Z")),
+            MonAction::MoreGameMouse,
+        ));
+    }
+    if look.input {
+        items.push((
             ActionIconKind::SendSas,
             tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del"),
             Some("Ctrl+Alt+End"),
@@ -3647,6 +3657,12 @@ fn paint_action_icon(c: &Canvas, px: &dyn Fn(i32) -> i32, cx: i32, cy: i32, kind
             ln(&[(2.0, 5.2), (12.0, 5.2)]);
             ln(&[(8.8, 7.2), (5.4, 9.6)]);
             ln(&[(5.4, 7.2), (5.4, 9.6), (7.8, 9.6)]);
+        }
+        ActionIconKind::GameMouse => {
+            ln(&[(7.0, 1.0), (7.0, 5.0)]);
+            ln(&[(7.0, 9.0), (7.0, 13.0)]);
+            ln(&[(1.0, 7.0), (5.0, 7.0)]);
+            ln(&[(9.0, 7.0), (13.0, 7.0)]);
         }
         ActionIconKind::SendSas => {
             // Keyboard glyph.
@@ -4095,6 +4111,10 @@ fn run_mon_action(st: &mut State, action: MonAction) {
             st.mon_field = None;
             st.mon_hover = None;
             st.mon_pressed = None;
+        }
+        MonAction::MoreGameMouse => {
+            st.more_menu = false;
+            window::request_game_mouse(); // activate after this popup has closed
         }
         MonAction::MoreSendSas => {
             st.more_menu = false;
