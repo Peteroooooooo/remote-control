@@ -185,6 +185,18 @@ impl std::fmt::Display for LayoutNotReady {
 }
 impl std::error::Error for LayoutNotReady {}
 
+#[derive(Debug)]
+pub(crate) struct PrivatePopoutNeedsGrant;
+
+impl std::fmt::Display for PrivatePopoutNeedsGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(tr("此副窗未获得隐私屏授权。请用支持隐私副窗的新版主控重新连接，再点「新窗口」",
+            "This window has no private display authorization. Reconnect with an updated controller that supports private pop-outs, then open a new window"))
+    }
+}
+
+impl std::error::Error for PrivatePopoutNeedsGrant {}
+
 fn private_sibling_allowed(healthy: bool, owner: &str, peer: &str, primary: &str, id: &str,
     expected: &str, grant: &str, parent_live: bool) -> bool {
     healthy && parent_live && owner == peer && !owner.is_empty() && !id.is_empty()
@@ -361,6 +373,8 @@ impl PrivacyController {
         let state = self.inner.state.lock().unwrap();
         match (state.as_ref(), grant) {
             (None, None) if self.inner.recovery.lock().unwrap().is_none() => register(None),
+            (Some(a), None) if !peer.is_empty() && a.owner_peer_id == peer =>
+                return Err(PrivatePopoutNeedsGrant.into()),
             (Some(a), Some(token)) => {
                 let (parent, expected) = a.popout_parent.as_ref().ok_or(crate::monitors::DisplayUnavailable)?;
                 if !private_sibling_allowed(!a.lock_failed, &a.owner_peer_id, peer,
