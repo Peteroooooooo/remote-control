@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, Once,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -375,16 +375,13 @@ static DETACH: std::sync::OnceLock<DetachSpec> = std::sync::OnceLock::new();
 /// Opens an independent display window starting on `display`, as a second
 /// `view` process with its own ephemeral session key and proof. Never switches
 /// the main window or hijacks focus to another existing display window.
-pub fn detach_display(display: String, label: String) {
-    if !can_detach_display() || window::pending_privacy().is_some() || display.is_empty() { return; }
-    let (_, monitors) = window::monitors_list();
-    let Some(target) = monitors.iter().find(|m| m.id == display) else { return };
-    let private = if window::privacy_screen() {
-        let permit = PARENT_GRANT.lock().unwrap();
-        let Some((grant, primary)) = permit.as_ref() else { return };
-        if primary == &display || !target.is_virtual || monitors.iter().any(|m| !m.is_virtual) { return; }
-        Some(grant.clone())
-    } else { None };
+pub fn detach_display(display: String, label: String, private_intent: bool) {
+    if !can_detach_display() || display.is_empty() { return; }
+    let epoch = PRIVATE_EPOCH.load(Ordering::Acquire);
+    let (selected, monitors) = window::monitors_list();
+    let Some(idx) = monitors.iter().position(|m| m.id == display) else { return };
+    let private = private_intent || window::privacy_screen() || window::pending_privacy().is_some();
+    if private && !private_target(&monitors[idx], idx == selected, private_popout_primary().as_deref()) { return; }
     // Guard only against accidental rapid double-click while a window for this
     // display is still connecting.
     let mut slots = OPENING.lock().unwrap_or_else(|e| e.into_inner());
@@ -398,9 +395,16 @@ pub fn detach_display(display: String, label: String) {
         .name("pop-out".into())
         .spawn(move || {
             let hold = hold;
-            if let Err(e) = detach_in(&hold.0, &label, private.as_deref()) {
+            let result = if private {
+                window::preparing_display(&label, |cancelled| open_private_display(&hold.0, &label, epoch, cancelled))
+            } else {
+                detach_in(&hold.0, &label, None, &|| false).map(|_| ())
+            };
+            if let Err(e) = result {
                 log!("open a display window: {e:#}");
                 window::mark_failed(&hold.0);
+                drop(hold);
+                if private { window::show_popout_error(&label, e.to_string()); }
             }
         })
         .is_err()
@@ -413,6 +417,64 @@ static OPENING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static HOST_POPOUTS: AtomicBool = AtomicBool::new(false);
 static CHILD_GRANT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static PARENT_GRANT: Mutex<Option<(String, String)>> = Mutex::new(None);
+// A click made before the grant arrives must not use a different session's grant.
+static PRIVATE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn clear_private_popout() {
+    let mut grant = PARENT_GRANT.lock().unwrap();
+    *grant = None;
+    PRIVATE_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+pub(crate) fn private_target(target: &crate::proto::MonitorDesc, current: bool, primary: Option<&str>) -> bool {
+    target.is_virtual && !target.id.is_empty() && primary.map_or(!current, |id| id != target.id)
+}
+
+fn wait_private_grant(display: &str, epoch: u64, deadline: Instant, cancelled: &dyn Fn() -> bool) -> Result<Option<String>> {
+    loop {
+        if cancelled() { return Ok(None); }
+        if PRIVATE_EPOCH.load(Ordering::Acquire) != epoch { bail!("{}", tr("隐私会话已结束，请重新打开", "Privacy session changed; open the display again")); }
+        if let Some((grant, primary)) = &*PARENT_GRANT.lock().unwrap() {
+            if primary == display { bail!("{}", tr("这块屏已在主窗口显示", "This display is already in the main window")); }
+            return Ok(Some(grant.clone()));
+        }
+        if Instant::now() >= deadline {
+            bail!("{}", tr("被控端未授权隐私副窗。请确认被控端已更新，再重试。", "No private-window grant from the host. Update the host and try again."));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn open_private_display(display: &str, label: &str, epoch: u64, cancelled: &dyn Fn() -> bool) -> Result<()> {
+    let Some(grant) = wait_private_grant(display, epoch, Instant::now() + Duration::from_secs(10), cancelled)? else { return Ok(()) };
+    let expired = || PRIVATE_EPOCH.load(Ordering::Acquire) != epoch;
+    let pid = match detach_in(display, label, Some(&grant), &|| cancelled() || expired()) {
+        Err(_) if cancelled() => return Ok(()),
+        other => other?,
+    };
+    let deadline = Instant::now() + window::START_GRACE;
+    loop {
+        if cancelled() || expired() || Instant::now() >= deadline {
+            window::cancel_starting_child(pid);
+            if cancelled() { return Ok(()); }
+            bail!("{}", tr("隐私副窗未能打开，主窗口不变", "The private window could not open; the main window is unchanged"));
+        }
+        match window::starting_child_shown(pid) {
+            Some(true) => return Ok(()),
+            Some(false) => std::thread::sleep(Duration::from_millis(150)),
+            None => bail!("{}", tr("被控端未能打开指定的虚拟屏，主窗口不变", "The requested virtual display could not open; the main window is unchanged")),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn private_popout_missing_grant_or_closed_epoch_never_starts_a_child() {
+    let epoch = PRIVATE_EPOCH.load(Ordering::Acquire);
+    assert!(wait_private_grant("B", epoch, Instant::now(), &|| true).unwrap().is_none());
+    assert!(wait_private_grant("B", epoch.wrapping_sub(1), Instant::now(), &|| false).is_err());
+    assert!(wait_private_grant("B", epoch, Instant::now(), &|| false).is_err());
+}
 
 pub fn private_popout_primary() -> Option<String> {
     PARENT_GRANT.lock().unwrap().as_ref().map(|(_, primary)| primary.clone())
@@ -478,7 +540,7 @@ fn same_popout_issuer(session: EndpointId, proof: &str, issuer: EndpointId) -> b
     !proof.is_empty() && crate::ident::identify(session, proof).is_ok_and(|id| id == issuer)
 }
 
-fn detach_in(display: &str, label: &str, private_grant: Option<&str>) -> Result<()> {
+fn detach_in(display: &str, label: &str, private_grant: Option<&str>, cancelled: &dyn Fn() -> bool) -> Result<u32> {
     use std::io::Write;
     let Some(spec) = DETACH.get() else { bail!("no session to open a window from") };
     use std::os::windows::process::CommandExt;
@@ -528,8 +590,8 @@ fn detach_in(display: &str, label: &str, private_grant: Option<&str>) -> Result<
     if spec.relay_only {
         args.push("--relay-only".into());
     }
-    if window::is_closed() {
-        bail!("parent window closed");
+    if window::is_closed() || cancelled() {
+        bail!("{}", tr("打开副窗已取消", "Opening the display was cancelled"));
     }
     log!("a window for {title} ({label}): {}", args.join(" "));
     // The window's own output goes to `popout-<display>.log`, as the lobby's
@@ -573,8 +635,9 @@ fn detach_in(display: &str, label: &str, private_grant: Option<&str>) -> Result<
             let _ = AllowSetForegroundWindow(child.id());
         }
     }
+    let pid = child.id();
     window::track_detached(display.to_string(), child);
-    Ok(())
+    Ok(pid)
 }
 
 pub fn run(a: ViewArgs) -> Result<()> {
@@ -1423,7 +1486,7 @@ fn spawn_ctrl_read(
                     toolbar::refresh();
                 }
                 Msg::PrivacyScreenState { on, error, allowed } => {
-                    *PARENT_GRANT.lock().unwrap() = None;
+                    if !on { clear_private_popout(); }
                     if !error.is_empty() {
                         log!("privacy screen error: {error}");
                     } else {
@@ -1882,7 +1945,7 @@ fn run_connected(
                     Ok(want) => {
                         log!("route: {}; connecting again", if want { "relay only" } else { "auto" });
                         HOST_POPOUTS.store(false, Ordering::Release);
-                        *PARENT_GRANT.lock().unwrap() = None;
+                        clear_private_popout();
                         sh.reconnecting.store(true, Ordering::SeqCst);
                         status("connecting");
                         crate::toolbar::update(
@@ -1946,7 +2009,7 @@ fn run_connected(
                             }
                         };
                         HOST_POPOUTS.store(false, Ordering::Release);
-                        *PARENT_GRANT.lock().unwrap() = None;
+                        clear_private_popout();
                         sh.reconnecting.store(true, Ordering::SeqCst);
                         status("connecting");
                         crate::toolbar::update(crate::toolbar::Tone::Fair, text.into(), vec![], true);

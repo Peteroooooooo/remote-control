@@ -423,7 +423,7 @@ impl Chip {
 enum MonAction {
     SelectMonitor(usize, String),
     /// Open a window of its own for this display: (its id, the name shown here).
-    Detach(String, String),
+    Detach(String, String, bool),
     CloseVirtual(String),
     PullWindow(u64),
     OpenCreate,
@@ -1712,7 +1712,7 @@ fn due_tip(st: &State, look: &Look) -> Option<(Part, String)> {
 
 fn mon_action_tip(action: &MonAction) -> Option<String> {
     match action {
-        MonAction::Detach(_, _) => Some(tr("在新窗口中打开此屏幕", "Open this display in a new window").into()),
+        MonAction::Detach(..) => Some(tr("在新窗口中打开此屏幕", "Open this display in a new window").into()),
         MonAction::CloseVirtual(_) => Some(tr("关闭并移除此虚拟屏", "Close and remove this virtual display").into()),
         _ => None,
     }
@@ -2448,8 +2448,7 @@ fn monitor_menu_layout_inner(
     pal: &Pal,
     popouts_supported: bool,
 ) -> MonLayout {
-    let headless_private = look.private_popout_primary.is_some() && look.monitor_list.iter().all(|m| m.is_virtual);
-    let popouts_enabled = popouts_supported && look.privacy_pending.is_none() && (!look.privacy_screen || headless_private);
+    let private = look.privacy_screen || look.privacy_pending.is_some();
     let mut c = Canvas::offscreen(1, 1, rgb(pal.pop_bg));
     let f = c.font(px(13), false);
     let f_sm = c.font(px(12), false);
@@ -2485,7 +2484,7 @@ fn monitor_menu_layout_inner(
     let failed_w = c.text_width(failed_txt, f_xs) + px(18);
     let has_close_col = !is_detached && look.input && look.monitor_list.iter().any(|m| m.is_virtual);
     let close_col = if has_close_col { close_w + px(8) } else { 0 };
-    let (opening, failed) = if popouts_enabled {
+    let (opening, failed) = if popouts_supported {
         let mut opening = window::opening_ids();
         opening.extend(crate::view::pending_popouts());
         (opening, window::failed_ids())
@@ -2525,10 +2524,10 @@ fn monitor_menu_layout_inner(
         };
         let spec = format!("{}×{} · {}Hz", mon.width, mon.height, mon.hz);
         let tag_w = tag.map_or(0, |(t, _, _)| px(6) + c.text_width(t, f_xs) + px(14));
-        let is_opening = popouts_enabled && opening.contains(&mon.id);
-        let did_fail = popouts_enabled && !is_opening && failed.contains(&mon.id);
-        let detach = popouts_enabled && !mon.id.is_empty() && !is_opening && !did_fail
-            && (!look.privacy_screen || look.private_popout_primary.as_ref() != Some(&mon.id));
+        let is_opening = popouts_supported && opening.contains(&mon.id);
+        let did_fail = popouts_supported && !is_opening && failed.contains(&mon.id);
+        let detach = popouts_supported && !mon.id.is_empty() && !is_opening && !did_fail
+            && (!private || crate::view::private_target(mon, look.monitor_idx == idx, look.private_popout_primary.as_deref()));
         let detach_need = if detach {
             px(8) + detach_w
         } else if is_opening {
@@ -2584,20 +2583,6 @@ fn monitor_menu_layout_inner(
             font: MonFont::Small,
         });
         y += bh + px(6);
-    }
-
-    if popouts_supported && look.privacy_screen && !headless_private && look.monitor_list.len() > 1
-        && st.mon_view == MonView::List
-    {
-        let h = px(24);
-        elems.push(MonElem::Text {
-            r: rect(pad + px(8), y, w - pad - px(8), y + h),
-            text: tr("隐私屏开启时，不能在新窗口打开屏幕", "Pop-out is unavailable while privacy screen is on").into(),
-            color: pal.text,
-            center: false,
-            font: MonFont::Small,
-        });
-        y += h;
     }
 
     let virt_count = look.monitor_list.iter().filter(|m| m.is_virtual).count();
@@ -2834,7 +2819,7 @@ fn monitor_menu_layout_inner(
                     r: rect(bl, bt, bl + detach_w, bt + bh),
                     radius: px(6),
                     text: String::new(),
-                    action: MonAction::Detach(id, row.name.clone()),
+                    action: MonAction::Detach(id, row.name.clone(), private),
                     style: BtnStyle::SubtleIcon,
                     active: false,
                     disabled: false,
@@ -3858,7 +3843,7 @@ fn paint_mon_layout(
                 if !text.is_empty() {
                     c.text(&dr, text, pick_font(*font), rgb(text_col), true);
                 }
-                if matches!(style, BtnStyle::SubtleIcon) && matches!(action, MonAction::Detach(_, _)) {
+                if matches!(style, BtnStyle::SubtleIcon) && matches!(action, MonAction::Detach(..)) {
                     paint_action_icon(c, px, (dr.left + dr.right) / 2, (dr.top + dr.bottom) / 2, ActionIconKind::Popout, text_col);
                 }
                 if !*disabled {
@@ -3961,8 +3946,8 @@ fn run_mon_action(st: &mut State, action: MonAction) {
                 window::request_remote_windows(false);
             }
         }
-        MonAction::Detach(id, label) => {
-            crate::view::detach_display(id, label);
+        MonAction::Detach(id, label, private) => {
+            crate::view::detach_display(id, label, private);
             st.monitor_menu = false;
             st.mon_view = MonView::List;
             st.mon_field = None;
@@ -5727,28 +5712,30 @@ mod tests {
         let hits = paint_hits(&layout, &st);
         let detach_xs: Vec<(i32, i32)> = hits
             .iter()
-            .filter_map(|(a, r)| matches!(a, MonAction::Detach(_, _)).then_some((r.left, r.right)))
+            .filter_map(|(a, r)| matches!(a, MonAction::Detach(..)).then_some((r.left, r.right)))
             .collect();
         assert_eq!(detach_xs.len(), 3, "every display row gets a pop-out button");
         assert!(detach_xs.windows(2).all(|w| w[0] == w[1]), "pop-out buttons must align in one column: {detach_xs:?}");
     }
 
     #[test]
-    fn popouts_follow_confirmed_privacy_state() {
+    fn private_popout_click_does_not_wait_for_grant_or_hide_for_physical_neighbors() {
         let st = test_state();
         let mut look = test_look();
-        look.monitor_list.retain(|m| m.is_virtual);
-        assert_eq!(look.monitor_list.len(), 2);
-        let px = |v: i32| v;
-        let notice = tr("隐私屏开启时，不能在新窗口打开屏幕", "Pop-out is unavailable while privacy screen is on");
-        for on in [false, true, false] {
+        let ids = |look: &Look, supported| paint_hits(&monitor_menu_layout_inner(&|v| v, &st, look, &PAL_DARK, supported), &st)
+            .into_iter().filter_map(|(a, _)| if let MonAction::Detach(id, ..) = a { Some(id) } else { None }).collect::<Vec<_>>();
+        let all = ids(&look, true);
+        assert_eq!(all.len(), 3);
+        look.monitor_idx = 1;
+        for (on, pending) in [(false, Some(true)), (true, None), (true, Some(false))] {
             look.privacy_screen = on;
-            let layout = monitor_menu_layout_inner(&px, &st, &look, &PAL_DARK, true);
-            assert_eq!(layout.elems.iter().any(|e| matches!(e, MonElem::Text { text, .. } if text == notice)), on);
-            let hits = paint_hits(&layout, &st);
-            assert_eq!(hits.iter().any(|(a, _)| matches!(a, MonAction::Detach(_, _))), !on);
-            assert!(hits.iter().any(|(a, _)| matches!(a, MonAction::SelectMonitor(_, _))));
+            look.privacy_pending = pending;
+            assert_eq!(ids(&look, true), vec!["virt-2"]);
+            assert!(ids(&look, false).is_empty());
         }
+        look.privacy_screen = false;
+        look.privacy_pending = None;
+        assert_eq!(ids(&look, true), all);
     }
 
     #[test]
@@ -5759,12 +5746,12 @@ mod tests {
         look.privacy_screen = true;
         look.private_popout_primary = Some(look.monitor_list[0].id.clone());
         let hits = |look: &Look| paint_hits(&monitor_menu_layout_inner(&|v| v, &st, look, &PAL_DARK, true), &st)
-            .into_iter().filter_map(|(a, _)| if let MonAction::Detach(id, _) = a { Some(id) } else { None }).collect::<Vec<_>>();
+            .into_iter().filter_map(|(a, _)| if let MonAction::Detach(id, ..) = a { Some(id) } else { None }).collect::<Vec<_>>();
         assert_eq!(hits(&look), vec![look.monitor_list[1].id.clone()]);
         look.privacy_pending = Some(false);
-        assert!(hits(&look).is_empty());
+        assert_eq!(hits(&look), vec![look.monitor_list[1].id.clone()]);
         look.privacy_pending = None;
-        look.monitor_list[0].is_virtual = false;
+        look.monitor_list[1].is_virtual = false;
         assert!(hits(&look).is_empty());
     }
 
@@ -5786,7 +5773,7 @@ mod tests {
 
     #[test]
     fn mon_action_tip_explains_popout_and_virtual_close() {
-        assert!(mon_action_tip(&MonAction::Detach("phys-1".into(), "主屏 1".into())).is_some());
+        assert!(mon_action_tip(&MonAction::Detach("phys-1".into(), "主屏 1".into(), false)).is_some());
         assert!(mon_action_tip(&MonAction::CloseVirtual("virt-1".into())).is_some());
         assert!(mon_action_tip(&MonAction::SelectMonitor(0, "phys-1".into())).is_none());
 
@@ -5794,7 +5781,7 @@ mod tests {
         let r = rect(280, 36, 306, 58);
         st.mon_hits = vec![
             (MonAction::SelectMonitor(0, "phys-1".into()), rect(8, 30, 340, 64)),
-            (MonAction::Detach("phys-1".into(), "主屏 1".into()), r),
+            (MonAction::Detach("phys-1".into(), "主屏 1".into(), false), r),
         ];
         st.mon_hover = Some(1);
         // Before delay: no tip yet.
