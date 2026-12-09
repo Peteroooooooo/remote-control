@@ -197,7 +197,7 @@ impl std::fmt::Display for PrivatePopoutNeedsGrant {
 
 impl std::error::Error for PrivatePopoutNeedsGrant {}
 
-fn private_sibling_allowed(healthy: bool, owner: &str, peer: &str, primary: &str, id: &str,
+pub(crate) fn private_sibling_allowed(healthy: bool, owner: &str, peer: &str, primary: &str, id: &str,
     expected: &str, grant: &str, parent_live: bool) -> bool {
     healthy && parent_live && owner == peer && !owner.is_empty() && !id.is_empty()
         && !primary.eq_ignore_ascii_case(id) && !grant.is_empty() && expected == grant
@@ -285,7 +285,7 @@ impl PrivacyController {
         self.inner.state.lock().unwrap().is_some() || self.is_recovering()
     }
 
-    fn is_recovering(&self) -> bool {
+    pub(crate) fn is_recovering(&self) -> bool {
         self.inner.recovery.lock().unwrap().is_some()
     }
 
@@ -470,13 +470,16 @@ impl PrivacyController {
             }
             vd.close_privacy_temporary_if_present(id)?;
         }
-        if had_physical && !settle_saved_layout(
-            || query_active_config().ok().map(|(p, m)| same_saved_layout(paths, modes, &p, &m)),
-            || { log!("privacy: display layout drifted after teardown; reapplying saved layout");
-                apply_saved_layout(paths, modes); },
-            || thread::sleep(Duration::from_millis(250)),
-        ) {
-            bail!("原显示器布局未稳定恢复，已保留恢复记录 / Original display layout did not stabilize; recovery data retained");
+        if had_physical {
+            let managed = self.inner.vdisplay.as_ref().map(|vd| vd.list()).unwrap_or_default();
+            if !settle_saved_layout(
+                || query_active_config().ok().map(|(p, m)| same_saved_layout_with_managed(paths, modes, &p, &m, &managed)),
+                || { log!("privacy: display layout drifted after teardown; reapplying saved layout");
+                    apply_saved_layout(paths, modes); },
+                || thread::sleep(Duration::from_millis(250)),
+            ) {
+                bail!("原显示器布局未稳定恢复，已保留恢复记录 / Original display layout did not stabilize; recovery data retained");
+            }
         }
         Ok(())
     }
@@ -556,7 +559,7 @@ impl PrivacyController {
 
         let phys_paths: Vec<&DISPLAYCONFIG_PATH_INFO> = saved_paths
             .iter()
-            .filter(|p| !path_is_virtual(p, &existing_vdisps))
+            .filter(|p| !path_is_virtual(p, &existing_vdisps) && !is_headless_placeholder_path(p))
             .collect();
         let had_physical = !phys_paths.is_empty();
         let primary_spec = primary_physical_spec(&phys_paths, &saved_modes);
@@ -738,7 +741,9 @@ impl PrivacyController {
         drop(active.auto_guard_pause.take());
         if let Err(e) = res {
             log!("privacy: {e:#}; retaining original layout for retry");
-            crate::host::stop_desktops_for_recovery();
+            if lock_first {
+                crate::host::stop_desktops_for_recovery();
+            }
             if should_spawn_unlock_restore(false, active.had_physical, lock_first) {
                 // Never let an old unlock watcher alter a newer privacy session.
                 let ctrl = self.clone();
@@ -1298,9 +1303,18 @@ fn disable_physical_keep_virtual(
     Ok(())
 }
 
-fn original_physical_visible(saved: &[DISPLAYCONFIG_PATH_INFO], live: &[DISPLAYCONFIG_PATH_INFO],
+// Windows CCD marks headless placeholder / forced-availability outputs with
+// targetAvailable == FALSE or DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_{BOOT,PATH,SYSTEM}.
+const DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_MASK: u32 = 0x0000_0004 | 0x0000_0008 | 0x0000_0010;
+
+pub(crate) fn is_headless_placeholder_path(p: &DISPLAYCONFIG_PATH_INFO) -> bool {
+    !p.targetInfo.targetAvailable.as_bool()
+        || (p.targetInfo.statusFlags & DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_MASK) != 0
+}
+
+pub(crate) fn original_physical_visible(saved: &[DISPLAYCONFIG_PATH_INFO], live: &[DISPLAYCONFIG_PATH_INFO],
     managed: &[VirtualDisplayInfo]) -> bool {
-    saved.iter().filter(|p| !path_is_virtual(p, managed)).any(|p| live.iter().any(|q|
+    saved.iter().filter(|p| !path_is_virtual(p, managed) && !is_headless_placeholder_path(p)).any(|p| live.iter().any(|q|
         same_luid(p.targetInfo.adapterId, q.targetInfo.adapterId) && p.targetInfo.id == q.targetInfo.id))
 }
 
@@ -1324,19 +1338,42 @@ fn same_refresh(p: &DISPLAYCONFIG_PATH_INFO, q: &DISPLAYCONFIG_PATH_INFO) -> boo
 
 /// GDI numbering and CCD array order can change when the temporary VDA disappears.
 /// Verify original target identity and desktop geometry, not path count/API success.
-fn same_saved_layout(saved: &[DISPLAYCONFIG_PATH_INFO], saved_modes: &[DISPLAYCONFIG_MODE_INFO],
-    now: &[DISPLAYCONFIG_PATH_INFO], modes: &[DISPLAYCONFIG_MODE_INFO]) -> bool {
-    !saved.is_empty() && saved.len() == now.len() && saved.iter().all(|p| {
+/// Extra live paths are permitted ONLY when they are managed SudoVDA virtual displays
+/// created during privacy mode.
+pub(crate) fn same_saved_layout_with_managed(
+    saved: &[DISPLAYCONFIG_PATH_INFO],
+    saved_modes: &[DISPLAYCONFIG_MODE_INFO],
+    now: &[DISPLAYCONFIG_PATH_INFO],
+    modes: &[DISPLAYCONFIG_MODE_INFO],
+    managed: &[VirtualDisplayInfo],
+) -> bool {
+    if saved.is_empty() || now.len() < saved.len() {
+        return false;
+    }
+    let all_saved_match = saved.iter().all(|p| {
         source_rect(p, saved_modes).is_some_and(|rect| now.iter().any(|q|
             same_luid(p.targetInfo.adapterId, q.targetInfo.adapterId) && p.targetInfo.id == q.targetInfo.id
             && p.targetInfo.rotation == q.targetInfo.rotation && same_refresh(p, q)
             && source_rect(q, modes) == Some(rect)))
+    });
+    if !all_saved_match {
+        return false;
+    }
+    now.iter().all(|q| {
+        saved.iter().any(|p| same_luid(p.targetInfo.adapterId, q.targetInfo.adapterId) && p.targetInfo.id == q.targetInfo.id)
+            || path_is_virtual(q, managed)
     })
+}
+
+#[allow(dead_code)]
+fn same_saved_layout(saved: &[DISPLAYCONFIG_PATH_INFO], saved_modes: &[DISPLAYCONFIG_MODE_INFO],
+    now: &[DISPLAYCONFIG_PATH_INFO], modes: &[DISPLAYCONFIG_MODE_INFO]) -> bool {
+    same_saved_layout_with_managed(saved, saved_modes, now, modes, &[])
 }
 
 /// Seven consecutive observations at 250ms spacing include a full 1.5s after
 /// the last mismatch. One exact retry after two mismatches; never loop forever.
-fn settle_saved_layout(mut observe: impl FnMut() -> Option<bool>, mut repair: impl FnMut(), mut wait: impl FnMut()) -> bool {
+pub(crate) fn settle_saved_layout(mut observe: impl FnMut() -> Option<bool>, mut repair: impl FnMut(), mut wait: impl FnMut()) -> bool {
     let (mut matching, mut missing, mut retried) = (0, 0, false);
     for i in 0..20 {
         match observe() {
@@ -1764,6 +1801,7 @@ mod tests {
     fn issue31_restore_compares_original_target_and_geometry_not_count() {
         let mut p = DISPLAYCONFIG_PATH_INFO::default();
         p.targetInfo.id = 41;
+        p.targetInfo.targetAvailable = true.into();
         p.sourceInfo.Anonymous.modeInfoIdx = 0;
         let mut m = DISPLAYCONFIG_MODE_INFO::default();
         m.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
@@ -1896,5 +1934,95 @@ mod tests {
         assert!(!p.allows_background_vdisplay_reconcile());
         drop(op);
         assert!(p.allows_background_vdisplay_reconcile());
+    }
+
+    #[test]
+    fn headless_placeholder_detection_is_fail_closed() {
+        let cases = [
+            // (target_available, status_flags, expected_placeholder)
+            (true, 0x0000_0000u32, false),
+            (false, 0x0000_0000, true),
+            (true, 0x0000_0004, true),  // FORCED_AVAILABILITY_BOOT
+            (true, 0x0000_0008, true),  // FORCED_AVAILABILITY_PATH
+            (true, 0x0000_0010, true),  // FORCED_AVAILABILITY_SYSTEM
+            (true, 0x0000_0020, false), // unrelated flag stays fail-closed
+        ];
+        for (avail, flags, expected) in cases {
+            let mut p = DISPLAYCONFIG_PATH_INFO::default();
+            p.targetInfo.targetAvailable = avail.into();
+            p.targetInfo.statusFlags = flags;
+            assert_eq!(
+                is_headless_placeholder_path(&p),
+                expected,
+                "avail={avail}, flags={flags:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn same_saved_layout_allows_extra_managed_virtual_but_rejects_extra_physical() {
+        let make_mode = |adapter: LUID, source_id: u32, x: i32, w: u32, h: u32| {
+            let mut m = DISPLAYCONFIG_MODE_INFO::default();
+            m.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
+            m.id = source_id;
+            m.adapterId = adapter;
+            m.Anonymous.sourceMode = windows::Win32::Devices::Display::DISPLAYCONFIG_SOURCE_MODE {
+                width: w,
+                height: h,
+                position: POINTL { x, y: 0 },
+                ..Default::default()
+            };
+            m
+        };
+        let make_path = |adapter: LUID, source_id: u32, target_id: u32, mode_idx: u32| {
+            let mut p = DISPLAYCONFIG_PATH_INFO::default();
+            p.sourceInfo.adapterId = adapter;
+            p.sourceInfo.id = source_id;
+            p.sourceInfo.Anonymous.modeInfoIdx = mode_idx;
+            p.targetInfo.adapterId = adapter;
+            p.targetInfo.id = target_id;
+            p.targetInfo.targetAvailable = true.into();
+            p
+        };
+
+        let gpu = LUID { LowPart: 1, HighPart: 0 };
+        let vda = LUID { LowPart: 2, HighPart: 0 };
+        let saved_paths = [make_path(gpu, 0, 10, 0)];
+        let saved_modes = [make_mode(gpu, 0, 0, 1920, 1080)];
+
+        let v_extra = VirtualDisplayInfo {
+            slot: 2,
+            id: "v-extra".into(),
+            guid: windows::core::GUID::zeroed(),
+            device_name: r"\\.\DISPLAY5".into(),
+            adapter_luid: vda,
+            target_id: 262,
+            width: 1920,
+            height: 1080,
+            hz: 60,
+            dpi_percent: 100,
+            kind: DisplayKind::Temporary,
+            source: crate::vdisplay::DisplaySource::Remote { peer_id: "owner".into(), peer_name: "Owner".into() },
+            peer_slot: 0,
+            expires_at: None,
+        };
+
+        // 1. Original physical restored + extra managed virtual display -> allowed
+        let live_with_vextra = [make_path(gpu, 0, 10, 0), make_path(vda, 1, 262, 1)];
+        let live_modes = [make_mode(gpu, 0, 0, 1920, 1080), make_mode(vda, 1, 1920, 1920, 1080)];
+        assert!(same_saved_layout_with_managed(
+            &saved_paths, &saved_modes, &live_with_vextra, &live_modes, &[v_extra.clone()]
+        ));
+
+        // 2. Same extra path if NOT managed -> rejected
+        assert!(!same_saved_layout_with_managed(
+            &saved_paths, &saved_modes, &live_with_vextra, &live_modes, &[]
+        ));
+
+        // 3. Original physical geometry drifted -> rejected even if extra is managed
+        let drifted_modes = [make_mode(gpu, 0, 100, 1920, 1080), make_mode(vda, 1, 2020, 1920, 1080)];
+        assert!(!same_saved_layout_with_managed(
+            &saved_paths, &saved_modes, &live_with_vextra, &drifted_modes, &[v_extra]
+        ));
     }
 }

@@ -130,21 +130,21 @@ static SESSIONS: std::sync::Mutex<Vec<Connection>> = std::sync::Mutex::new(Vec::
 /// Tracks active desktop sessions and peer-scoped disconnect policy so
 /// `lock_on_disconnect` survives when a primary window closes slightly before
 /// its detached display windows finish disconnecting.
-struct PeerSessions {
+pub(crate) struct PeerSessions {
     active: Vec<(usize, String, bool)>,
     lock_on_disconnect: Vec<String>,
 }
 
 impl PeerSessions {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self { active: Vec::new(), lock_on_disconnect: Vec::new() }
     }
 
-    fn register(&mut self, sid: usize, peer_id: String, primary: bool) {
+    pub(crate) fn register(&mut self, sid: usize, peer_id: String, primary: bool) {
         self.active.push((sid, peer_id, primary));
     }
 
-    fn set_lock_on_disconnect(&mut self, peer_id: &str, on: bool) {
+    pub(crate) fn set_lock_on_disconnect(&mut self, peer_id: &str, on: bool) {
         if on {
             if !self.lock_on_disconnect.iter().any(|p| p == peer_id) {
                 self.lock_on_disconnect.push(peer_id.to_string());
@@ -154,9 +154,14 @@ impl PeerSessions {
         }
     }
 
+    /// Removes a replaced session `sid` immediately without triggering disconnect grace.
+    pub(crate) fn unregister_replaced(&mut self, sid: usize) {
+        self.active.retain(|(id, _, _)| *id != sid);
+    }
+
     /// Removes `sid`. When no session remains for `peer_id`, consumes and
     /// returns `Some(should_lock_on_disconnect)`.
-    fn unregister(&mut self, sid: usize, peer_id: &str) -> Option<bool> {
+    pub(crate) fn unregister(&mut self, sid: usize, peer_id: &str) -> Option<bool> {
         self.active.retain(|(id, _, _)| *id != sid);
         if self.active.iter().any(|(_, p, _)| p == peer_id) {
             return None;
@@ -164,6 +169,12 @@ impl PeerSessions {
         let had_lock = self.lock_on_disconnect.iter().any(|p| p == peer_id);
         self.lock_on_disconnect.retain(|p| p != peer_id);
         Some(had_lock)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_unique_primary(&self, peer: &str, sid: usize) -> bool {
+        let mut primary = self.active.iter().filter(|(_, p, main)| *main && p == peer);
+        primary.next().is_some_and(|(id, _, _)| *id == sid) && primary.next().is_none()
     }
 }
 
@@ -401,6 +412,7 @@ pub async fn session(
 ) -> Result<()> {
     for old in replace_session(&mut SESSIONS.lock().unwrap(), &conn) {
         log!("{} reconnected: ending its old session", conn.remote_id().fmt_short());
+        PEER_SESSIONS.lock().unwrap().unregister_replaced(old.stable_id());
         old.close(0u32.into(), b"replaced");
     }
     let id = conn.stable_id();
@@ -1534,6 +1546,10 @@ async fn control_loop(
                                 error: format!("{e:#}"),
                                 allowed: allow_privacy,
                             });
+                            if privacy.is_recovering() {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                stop_desktops_for_recovery();
+                            }
                         }
                         Err(e) => {
                             let _ = wtx.send(Msg::PrivacyScreenState {

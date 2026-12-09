@@ -574,10 +574,22 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
     // starting a new one (another display: about 0.2 s sooner).
     let mut parked: Option<crate::wgc::Agent> = None;
     let mut result = Ok(());
+    let mut primary_unavail_retries: u8 = 0;
     while !sh.stop.load(Ordering::Relaxed) {
         match run_once(cfg, &tx, &sh, &info, &mut quirks, &mut auto, &mut cached_gpu, &mut parked) {
-            Ok(()) => last_err.clear(),
+            Ok(()) => {
+                last_err.clear();
+                primary_unavail_retries = 0;
+            }
             Err(e) if e.is::<crate::monitors::DisplayUnavailable>() => {
+                if !sh.monitors.is_detached() && primary_unavail_retries < 6 {
+                    primary_unavail_retries += 1;
+                    cached_gpu = None;
+                    parked = None;
+                    log!("capture: transient DisplayUnavailable on primary ({primary_unavail_retries}/6), retrying");
+                    std::thread::sleep(Duration::from_millis(300));
+                    continue;
+                }
                 result = Err(crate::monitors::DisplayUnavailable);
                 break;
             }

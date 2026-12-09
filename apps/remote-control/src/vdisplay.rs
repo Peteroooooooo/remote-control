@@ -765,7 +765,7 @@ impl VirtualDisplayManager {
                 saved.height,
                 saved.hz
             );
-            match attach_sudo_display(self, saved.width, saved.height, saved.hz, saved.dpi_percent, guid) {
+            match attach_sudo_display(saved.width, saved.height, saved.hz, saved.dpi_percent, guid, self.can_reconcile()) {
                 Ok(hw) => {
                     let info = VirtualDisplayInfo {
                         slot: saved.slot,
@@ -859,7 +859,7 @@ impl VirtualDisplayManager {
         };
 
         let guid = derive_persistent_guid(&self.inner.host_id, slot);
-        let hw = attach_sudo_display(self, w, h, hz, dpi_percent, guid)?;
+        let hw = attach_sudo_display(w, h, hz, dpi_percent, guid, true)?;
         let info = VirtualDisplayInfo {
             slot,
             id: guid_to_string(&guid),
@@ -930,7 +930,7 @@ impl VirtualDisplayManager {
         };
 
         let guid = derive_remote_guid(peer_id, peer_slot);
-        let hw = attach_sudo_display(self, w, h, hz, dpi_percent, guid)?;
+        let hw = attach_sudo_display(w, h, hz, dpi_percent, guid, true)?;
         let info = VirtualDisplayInfo {
             slot,
             id: guid_to_string(&guid),
@@ -1437,12 +1437,12 @@ struct AttachedDisplay {
 }
 
 fn attach_sudo_display(
-    manager: &VirtualDisplayManager,
     w: u16,
     h: u16,
     hz: u16,
     dpi_percent: u16,
     guid: GUID,
+    allow_explicit_attach: bool,
 ) -> Result<AttachedDisplay> {
     // In service mode (SYSTEM), attach this thread to the active input desktop
     // (Default or Winlogon) so SetDisplayConfig / ChangeDisplaySettingsExW succeed
@@ -1495,6 +1495,8 @@ fn attach_sudo_display(
                         None => {
                             // Remove it, or the driver keeps an orphan display nobody tracks.
                             let _ = sudo_remove_display(guid);
+                            let _ = turn_off_woken(&before, out.adapter_luid, out.target_id);
+                            crate::desktop_icons::schedule_restore(icon_snap);
                             bail!("SudoVDA 虚拟屏未在系统显示路径中出现");
                         }
                     }
@@ -1523,7 +1525,7 @@ fn attach_sudo_display(
             log!("vdisplay: SetDisplayConfig(SDC_TOPOLOGY_EXTEND) returned {rc}");
         }
         let independent = wait_for_extended_path(out.adapter_luid, out.target_id, Duration::from_secs(3)).is_some();
-        if retry_unconfirmed_extend(rc, independent) && manager.can_reconcile() {
+        if retry_unconfirmed_extend(rc, independent) && allow_explicit_attach {
             log!("vdisplay: Extend returned {rc}, target {} still not independently attached; checking for a free source", out.target_id);
             match retry_clone_on_free_source(&before, &out) {
                 Ok(()) => { let _ = wait_for_extended_path(out.adapter_luid, out.target_id, Duration::from_secs(1)); }
@@ -1690,10 +1692,10 @@ struct ActivePath {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct TargetKey {
-    luid_low: u32,
-    luid_high: i32,
-    target_id: u32,
+pub(crate) struct TargetKey {
+    pub(crate) luid_low: u32,
+    pub(crate) luid_high: i32,
+    pub(crate) target_id: u32,
 }
 
 impl TargetKey {
@@ -2198,11 +2200,11 @@ fn wait_path_removed(timeout: Duration, mut present: impl FnMut() -> Result<bool
 }
 
 #[derive(Clone, Copy, Debug)]
-struct DisplayModeInfo {
-    rect: RECT,
-    width: u32,
-    height: u32,
-    hz: u32,
+pub(crate) struct DisplayModeInfo {
+    pub(crate) rect: RECT,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) hz: u32,
 }
 
 fn refresh_matches(observed: u32, wanted: u32) -> bool {
@@ -2282,29 +2284,29 @@ fn collect_other_displays(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct DisplayMove {
-    device_name: String,
-    x: i32,
-    y: i32,
-    set_primary: bool,
+pub(crate) struct DisplayMove {
+    pub(crate) device_name: String,
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) set_primary: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct VirtualDisplayChange {
-    x: i32,
-    y: i32,
-    set_primary: bool,
-    apply_mode: bool,
+pub(crate) struct VirtualDisplayChange {
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) set_primary: bool,
+    pub(crate) apply_mode: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct LayoutPlan {
-    other_moves: Vec<DisplayMove>,
-    vdisp_change: Option<VirtualDisplayChange>,
+pub(crate) struct LayoutPlan {
+    pub(crate) other_moves: Vec<DisplayMove>,
+    pub(crate) vdisp_change: Option<VirtualDisplayChange>,
 }
 
 impl LayoutPlan {
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.other_moves.is_empty() && self.vdisp_change.is_none()
     }
 }
@@ -2320,7 +2322,7 @@ impl LayoutPlan {
 ///   restoring pre-attach physical displays.
 /// - Preserves valid positive/remembered placements when no mode change or
 ///   reposition is needed.
-fn plan_display_layout(
+pub(crate) fn plan_display_layout(
     before: &[(TargetKey, RECT)],
     current_others: &[(TargetKey, String, RECT)],
     vdisp_mode: Option<DisplayModeInfo>,
