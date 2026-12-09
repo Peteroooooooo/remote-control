@@ -49,6 +49,7 @@ mod pipe;
 mod pipeline;
 mod power;
 mod present;
+mod popout_link;
 mod privacy;
 mod proto;
 mod qsv;
@@ -70,6 +71,8 @@ mod video_rx;
 mod video_tx;
 mod view;
 mod vp;
+#[cfg(test)]
+mod display_matrix_tests;
 #[cfg(test)]
 mod weak_net_tests;
 mod wgc;

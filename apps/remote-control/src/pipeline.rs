@@ -548,10 +548,19 @@ fn nudge_desktop_composition() -> (u32, u32, u32) {
     }
 }
 
+/// A verified private output exists, but neither permitted capture backend opened it.
+#[derive(Debug)]
+pub(crate) struct ExactCaptureUnavailable;
+impl std::fmt::Display for ExactCaptureUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("private output capture could not start")
+    }
+}
+
 /// Runs until `sh.stop` is set. Rebuilds everything after a desktop switch,
 /// mode change or error.
 pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: UnboundedSender<Msg>)
-    -> Result<(), crate::monitors::DisplayUnavailable>
+    -> Result<()>
 {
     if let Err(e) = mf::init_thread() {
         log!("media foundation: {e:#}");
@@ -574,11 +583,23 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
     // starting a new one (another display: about 0.2 s sooner).
     let mut parked: Option<crate::wgc::Agent> = None;
     let mut result = Ok(());
+    let mut primary_unavail_retries: u8 = 0;
     while !sh.stop.load(Ordering::Relaxed) {
         match run_once(cfg, &tx, &sh, &info, &mut quirks, &mut auto, &mut cached_gpu, &mut parked) {
-            Ok(()) => last_err.clear(),
+            Ok(()) => {
+                last_err.clear();
+                primary_unavail_retries = 0;
+            }
             Err(e) if e.is::<crate::monitors::DisplayUnavailable>() => {
-                result = Err(crate::monitors::DisplayUnavailable);
+                if !sh.monitors.is_detached() && primary_unavail_retries < 6 {
+                    primary_unavail_retries += 1;
+                    cached_gpu = None;
+                    parked = None;
+                    log!("capture: transient DisplayUnavailable on primary ({primary_unavail_retries}/6), retrying");
+                    std::thread::sleep(Duration::from_millis(300));
+                    continue;
+                }
+                result = Err(e);
                 break;
             }
             Err(e) => {
@@ -1117,7 +1138,7 @@ fn run_once(
 ) -> Result<()> {
     // Service mode: capture the desktop that is shown now (see desktop.rs).
     let desktop = crate::desktop::follow()?;
-    let (output, rect) = crate::monitors::open_with_gpu(&sh.monitors, cached_gpu)?;
+    let (output, rect, bind_receipt) = crate::monitors::open_with_gpu(&sh.monitors, cached_gpu)?;
     let gpu = cached_gpu.as_ref().expect("gpu initialized by open_with_gpu");
     let display_name = crate::capture::device_name(&output).unwrap_or_default();
     sh.no_display.store(false, Ordering::Relaxed);
@@ -1125,7 +1146,23 @@ fn run_once(
     let _ = info.send(crate::monitors::message(&sh.monitors));
     sh.target_window_changed.store(false, Ordering::Release);
     let target_hwnd = sh.target_window.load(Ordering::Acquire);
-    let mut cap = if target_hwnd != 0 && desktop.as_deref().is_none_or(|d| d.eq_ignore_ascii_case("Default")) {
+    let mut cap = if sh.monitors.needs_output_bound_capture() {
+        // A service's WGC helper resolves a GDI name in another process. For a
+        // newly eligible private sibling use only the already checked output
+        // object (DXGI), or its exact HMONITOR in the interactive process.
+        // An unsupported backend is a closed window, never another desktop.
+        let users_desktop = desktop.as_deref().is_none_or(|d| d.eq_ignore_ascii_case("Default"));
+        let key = (desktop.clone(), display_name.clone());
+        let dxgi = || Capture::dxgi_with_hdr(gpu, &output,
+            allow_dxgi_fp16(users_desktop, &key, quirks.dxgi_no_fp16_for.as_ref()));
+        let opened = if users_desktop && quirks.wgc_after.is_none_or(|t| Instant::now() >= t) {
+            Capture::wgc(gpu, &output).or_else(|_| dxgi())
+        } else { dxgi() };
+        opened.map_err(|e| {
+            log!("private pop-out: output-bound capture unavailable for {display_name}: {e:#}");
+            e.context(ExactCaptureUnavailable).context(crate::monitors::DisplayUnavailable)
+        })?
+    } else if target_hwnd != 0 && desktop.as_deref().is_none_or(|d| d.eq_ignore_ascii_case("Default")) {
         if crate::winlist::is_window_capturable(target_hwnd) {
             let win_cap = if desktop.is_some() {
                 Capture::agent_window(gpu, &output, target_hwnd, parked.take())
@@ -1157,7 +1194,12 @@ fn run_once(
     // GDI captures a rectangle on the combined desktop, not a display-bound
     // surface. A layout change could put another monitor in that rectangle.
     if cap.is_gdi() && sh.monitors.requires_exact_output() {
+        quirks.dxgi_gdi_fallback_for = None;
         return Err(crate::monitors::DisplayUnavailable.into());
+    }
+    // This receipt belongs to the exact DXGI output opened above, not the newest menu click.
+    if let Some(bound) = bind_receipt && !sh.monitors.confirm_handoff(&bound, &display_name)? {
+        return Ok(());
     }
     while !sh.stop.load(Ordering::Relaxed) {
         if let Next::Capture = stream(cfg, tx, sh, info, quirks, auto, gpu, &mut cap, desktop.as_deref(), &display_name)? {
@@ -1313,7 +1355,7 @@ fn stream(
         width: w as u16,
         height: h as u16,
         encoder: enc.name.clone(),
-        streaming: Streaming { fps: fps.min(255) as u8, max_kbps: max_bps / 1000, can444, yuv444, detached_display_supported: true },
+        streaming: Streaming { fps: fps.min(255) as u8, max_kbps: max_bps / 1000, can444, yuv444, detached_display_supported: true, private_primary_switch: true },
     };
     let _ = info.send(info_msg(&enc, can444));
     if let Some(name) = desktop {
@@ -1370,6 +1412,7 @@ fn stream(
     let stream_start = Instant::now();
     let mut nudge_count = 0u8;
     let mut desktop_checked = Instant::now();
+    let mut verify_on_resume = true;
     while !sh.stop.load(Ordering::Relaxed) {
         // The viewer picked another display: at once, not at the next 200 ms check.
         if crate::monitors::switch_pending(&sh.monitors) {
@@ -1418,6 +1461,7 @@ fn stream(
             }
         }
         if tx.is_paused() {
+            verify_on_resume = true;
             cap.set_paused(true);
             pending = None;
             refine_until = None;
@@ -1431,6 +1475,10 @@ fn stream(
                 tx.is_paused() && !sh.stop.load(Ordering::Relaxed)
             });
             continue;
+        }
+        if std::mem::take(&mut verify_on_resume) && let Err(e) = sh.monitors.verify_private_sibling_output(display_name) {
+            if crate::monitors::switch_pending(&sh.monitors) { return Ok(Next::Capture); }
+            return Err(e.into());
         }
         cap.set_paused(false);
         if throttle > 0 {
@@ -1510,7 +1558,7 @@ fn stream(
                         if s1 == 0 || s2 == 0 {
                             log!("nudge SendInput retry partial/failed: sent=({s1}, {s2}), last_err={err}");
                         }
-                    } else if cap.is_dxgi() && elapsed >= Duration::from_millis(2500) {
+                    } else if cap.is_dxgi() && should_fallback_dxgi_to_gdi(sh.monitors.requires_exact_output(), elapsed) {
                         let diag_note = cap.dxgi_diag().map_or_else(String::new, |d| {
                             format!(
                                 " (dxgi timeouts={}, zero_present={}, mouse_only={}, zero_accum={})",
@@ -1520,7 +1568,7 @@ fn stream(
                         log!("no initial DXGI frame after 2.5 s{diag_note}; falling back to GDI BitBlt");
                         quirks.dxgi_gdi_fallback_for = Some((desktop.map(str::to_owned), display_name.to_owned()));
                         return Ok(Next::Capture);
-                    } else if !cap.is_dxgi() && !cap.is_gdi() && elapsed >= Duration::from_secs(4) {
+                    } else if !cap.is_gdi() && elapsed >= Duration::from_secs(4) {
                         log!("no initial frame after 4 s; reopening capture");
                         return Ok(Next::Capture);
                     }
@@ -1882,6 +1930,10 @@ fn should_change(current: u32, wanted: u32, since_last: Duration, expensive: boo
     (ratio < 0.8 && since_last >= Duration::from_secs(1)) || (ratio > 1.25 && since_last >= Duration::from_secs(3))
 }
 
+fn should_fallback_dxgi_to_gdi(requires_exact_output: bool, elapsed: Duration) -> bool {
+    !requires_exact_output && elapsed >= Duration::from_millis(2500)
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
@@ -2236,5 +2288,18 @@ mod tests {
         assert!(!super::allow_dxgi_fp16(true, &default_d1, reenabled.as_ref()));
         reenabled = None;
         assert!(super::allow_dxgi_fp16(true, &default_d1, reenabled.as_ref()));
+    }
+
+    #[test]
+    fn should_fallback_dxgi_to_gdi_blocks_exact_output_sessions() {
+        assert!(!super::should_fallback_dxgi_to_gdi(false, Duration::from_millis(0)));
+        assert!(!super::should_fallback_dxgi_to_gdi(false, Duration::from_millis(2499)));
+        assert!(super::should_fallback_dxgi_to_gdi(false, Duration::from_millis(2500)));
+        assert!(super::should_fallback_dxgi_to_gdi(false, Duration::from_secs(5)));
+
+        assert!(!super::should_fallback_dxgi_to_gdi(true, Duration::from_millis(0)));
+        assert!(!super::should_fallback_dxgi_to_gdi(true, Duration::from_millis(2499)));
+        assert!(!super::should_fallback_dxgi_to_gdi(true, Duration::from_millis(2500)));
+        assert!(!super::should_fallback_dxgi_to_gdi(true, Duration::from_secs(10)));
     }
 }

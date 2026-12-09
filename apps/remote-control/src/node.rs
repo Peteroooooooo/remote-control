@@ -3986,7 +3986,9 @@ async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crate::cc::Floo
         return log!("desktop connection from {}: no control stream", remote.fmt_short());
     };
     let hello = match tokio::time::timeout(Duration::from_secs(5), read_msg(&mut recv)).await {
-        Ok(Ok(Msg::Hello { caps, proof, quality, vdisplay })) => (host::Hello { caps, quality, vdisplay }, proof),
+        Ok(Ok(Msg::Hello { caps, proof, quality, vdisplay })) => (host::Hello { caps, quality, vdisplay, private_grant: None }, proof),
+        Ok(Ok(Msg::PrivateHello { caps, proof, quality, vdisplay, grant })) if caps & proto::CAN_DETACHED_DISPLAY != 0 =>
+            (host::Hello { caps, quality, vdisplay, private_grant: Some(grant) }, proof),
         _ => {
             conn.close(net::CLOSE_NOT_MET.into(), b"expected hello");
             return;

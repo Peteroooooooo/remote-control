@@ -351,7 +351,13 @@ pub fn no_display() -> bool {
 
 pub fn set_privacy_screen(on: bool, error: String, allowed: bool) {
     *PRIVACY_REQUEST.lock().unwrap() = None;
-    PRIVACY_SCREEN.store(on, Ordering::SeqCst);
+    {
+        let mut monitors = MONITORS.lock().unwrap();
+        PRIVACY_SCREEN.store(on, Ordering::SeqCst);
+        if !crate::monitors::roster_allowed(on, &monitors.1) {
+            *monitors = (0, Vec::new());
+        }
+    }
     PRIVACY_ALLOWED.store(allowed, Ordering::SeqCst);
     *PRIVACY_ERR.lock().unwrap() = (!error.is_empty()).then_some(error);
     crate::toolbar::on_privacy_changed();
@@ -392,10 +398,12 @@ pub fn request_privacy_screen(on: bool) {
 
 }
 
+pub fn try_send_ctrl(msg: Msg) -> bool {
+    STATE.get().is_some_and(|s| s.ctrl.send(msg).is_ok())
+}
+
 pub fn send_ctrl(msg: Msg) {
-    if let Some(s) = STATE.get() {
-        let _ = s.ctrl.send(msg);
-    }
+    let _ = try_send_ctrl(msg);
 }
 
 pub fn monitors_list() -> (usize, Vec<MonitorDesc>) {
@@ -419,20 +427,27 @@ pub fn move_window_to_monitor(hwnd: u64, monitor: usize) {
     send_ctrl(Msg::MoveWindowToMonitor { hwnd, monitor: monitor.min(255) as u8 });
 }
 
+pub(crate) fn can_switch_private() -> bool {
+    !detached() && input() && privacy_allowed() && pending_privacy().is_none()
+        && crate::view::HOST_PRIVATE_SWITCH.load(Ordering::Acquire)
+}
+
 pub fn select_monitor_index(index: usize) {
     let id_to_save = {
         let g = MONITORS.lock().unwrap();
+        if privacy_screen() && index != g.0 &&
+            (!can_switch_private() || !g.1.iter().all(|m| m.is_virtual)) { return; }
         g.1.get(index).map(|m| m.id.clone())
     };
+    if id_to_save.is_none() || !try_send_ctrl(Msg::SelectMonitor { index: index.min(255) as u8 }) {
+        return;
+    }
     if detached() {
         if let Some(id) = id_to_save.as_deref() {
             set_detached(id);
         }
-    } else if let (Some(dev), Some(id)) = (crate::quality::current_device_id(), id_to_save) {
+    } else if !privacy_screen() && let (Some(dev), Some(id)) = (crate::quality::current_device_id(), id_to_save) {
         crate::quality::save_vdisp_pref(&dev, |p| p.last_display_id = id);
-    }
-    if let Some(s) = STATE.get() {
-        let _ = s.ctrl.send(Msg::SelectMonitor { index: index.min(255) as u8 });
     }
 }
 
@@ -611,11 +626,18 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
         let pref_device = active_window_pref_device();
         *PREF_DEVICE.lock().unwrap_or_else(|e| e.into_inner()) = pref_device.clone();
         let saved_pref = pref_device.as_deref().and_then(load_window_pref);
-        let (win_x, win_y, win_w, win_h, start_maximized) = if let Some(pref) = saved_pref {
+        let (win_x, win_y, win_w, win_h, start_maximized, start_fullscreen) = if let Some(pref) = saved_pref {
             let clamped = clamp_pref_to_nearest_monitor(pref);
-            (clamped.left, clamped.top, clamped.right - clamped.left, clamped.bottom - clamped.top, pref.maximized)
+            (
+                clamped.left,
+                clamped.top,
+                clamped.right - clamped.left,
+                clamped.bottom - clamped.top,
+                pref.maximized,
+                pref.fullscreen,
+            )
         } else {
-            (CW_USEDEFAULT, CW_USEDEFAULT, default_w, default_h, false)
+            (CW_USEDEFAULT, CW_USEDEFAULT, default_w, default_h, false, false)
         };
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
@@ -632,7 +654,11 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
             None,
         )?;
         WINDOW.store(hwnd.0 as isize, Ordering::Relaxed);
-        set_session_group(hwnd, session_group_root());
+        {
+            let pin = DETACHED.lock().unwrap_or_else(|e| e.into_inner());
+            set_display_prop(hwnd, None, pin.as_deref());
+            set_session_group(hwnd, session_group_root());
+        }
         let pic = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             pic_class,
@@ -665,12 +691,15 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
         } else {
             bring_to_foreground(hwnd, start_maximized);
         }
+        if start_fullscreen {
+            toggle_fullscreen_on_ui(hwnd);
+        }
         Ok(pic)
     }
 }
 
 /// Per-device viewer window placement kept in `%APPDATA%\remote-control\window.txt`:
-/// `<device_id>\t<left>\t<top>\t<right>\t<bottom>\t<maximized 0|1>`.
+/// `<device_id>\t<left>\t<top>\t<right>\t<bottom>\t<maximized 0|1>\t<fullscreen 0|1>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WindowPref {
     left: i32,
@@ -678,6 +707,7 @@ struct WindowPref {
     right: i32,
     bottom: i32,
     maximized: bool,
+    fullscreen: bool,
 }
 
 const MIN_SAVED_WIN_W: i32 = 320;
@@ -698,6 +728,7 @@ static DETACHED: Mutex<Option<String>> = Mutex::new(None);
 struct Detached {
     display: String,
     child: std::process::Child,
+    _state_pipe: crate::popout_link::Pipe,
     since: Instant,
     /// Its window has been seen: no need to look again, or to expire it.
     shown: bool,
@@ -709,7 +740,7 @@ struct Detached {
 /// closes the endpoint (1.5s) and dials again on the automatic route (15s); a
 /// host handing off is retried for 45s before the first frame arrives. So this
 /// is well past the worst of it: a window still without one afterwards is stuck.
-const START_GRACE: Duration = Duration::from_secs(120);
+pub(crate) const START_GRACE: Duration = Duration::from_secs(120);
 
 /// How long the menu says a window could not be opened.
 const FAILED_SHOW: Duration = Duration::from_secs(10);
@@ -776,8 +807,25 @@ pub fn is_closed() -> bool {
     STATE.get().is_some_and(|s| s.closed.load(Ordering::Acquire))
 }
 
+fn display_prop(id: &str) -> Option<HSTRING> {
+    // Keys are host-generated UUIDs or GDI names; don't let a malformed ID alias a property.
+    (!id.is_empty() && !id.contains('\0') && id.encode_utf16().count() < 224)
+        .then(|| HSTRING::from(format!("remote-control.display.{id}")))
+}
+
+fn set_display_prop(hwnd: HWND, old: Option<&str>, new: Option<&str>) {
+    unsafe {
+        if let Some(key) = old.and_then(display_prop) { let _ = RemovePropW(hwnd, &key); }
+        if let Some(key) = new.and_then(display_prop) { let _ = SetPropW(hwnd, &key, Some(HANDLE(1usize as _))); }
+    }
+}
+
 pub fn set_detached(display: &str) {
-    *DETACHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(display.to_string());
+    let mut pin = DETACHED.lock().unwrap_or_else(|e| e.into_inner());
+    if pin.as_deref() == Some(display) { return; }
+    let h = WINDOW.load(Ordering::Relaxed);
+    if h != 0 { set_display_prop(HWND(h as _), pin.as_deref(), Some(display)); }
+    *pin = Some(display.to_owned());
 }
 
 pub fn detached() -> bool {
@@ -800,7 +848,7 @@ pub fn pinned_display() -> Option<String> {
 }
 
 /// Keeps `child` (a viewer for another display) with this process.
-pub fn track_detached(display: String, mut child: std::process::Child) {
+pub fn track_detached(display: String, mut child: std::process::Child, pipe: crate::popout_link::Pipe) {
     if is_closed() {
         let _ = child.kill();
         return;
@@ -822,7 +870,85 @@ pub fn track_detached(display: String, mut child: std::process::Child) {
     DETACHED_WINDOWS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push(Detached { display, child, since, shown: false });
+        .push(Detached { display, child, _state_pipe: pipe, since, shown: false });
+}
+
+/// A native, nonmodal waiting window on the existing pop-out worker. The main
+/// session keeps its normal input and message loop; nothing is polled when idle.
+pub fn preparing_display(label: &str, open: impl FnOnce(&dyn Fn() -> bool) -> Result<()>) -> Result<()> {
+    use windows::Win32::{System::Com::*, UI::Shell::*};
+    use crate::i18n::tr;
+    unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let dialog: Option<IProgressDialog> = if com {
+            CoCreateInstance(&CLSID_ProgressDialog, None, CLSCTX_INPROC_SERVER).ok()
+        } else { None };
+        let parent = HWND(this_window() as *mut _);
+        if let Some(d) = &dialog {
+            let _ = d.SetTitle(&HSTRING::from(label));
+            let _ = d.SetLine(1, &HSTRING::from(tr("正在准备虚拟屏…", "Preparing virtual display…")), false, None);
+            let _ = d.StartProgressDialog(Some(parent), None, PROGDLG_NOTIME | PROGDLG_NOPROGRESSBAR, None);
+        }
+        let result = open(&|| is_closed() || dialog.as_ref().is_some_and(|d| d.HasUserCancelled().as_bool()));
+        if let Some(d) = dialog {
+            let _ = d.StopProgressDialog();
+        }
+        if com { CoUninitialize(); }
+        result
+    }
+}
+
+pub fn show_popout_error(label: &str, message: String) {
+    set_vdisplay_error(message.clone());
+    if !is_closed() {
+        // No owner: acknowledging an error must not lock the parent viewer.
+        let _ = unsafe { MessageBoxW(None, &HSTRING::from(message), &HSTRING::from(label), MB_OK | MB_ICONWARNING) };
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "opens a disposable native window; needs an interactive Windows desktop"]
+fn private_popout_native_wait_window_can_cancel() {
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, IDCANCEL, IsWindowVisible, PostMessageW, WM_COMMAND};
+    let title = format!("Remote Control private pop-out test {}", std::process::id());
+    preparing_display(&title, |cancelled| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let hwnd = loop {
+            if let Ok(w) = unsafe { FindWindowW(None, &HSTRING::from(&title)) } {
+                if unsafe { IsWindowVisible(w) }.as_bool() { break w; }
+            }
+            assert!(Instant::now() < deadline, "native waiting window never appeared");
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        unsafe { PostMessageW(Some(hwnd), WM_COMMAND, WPARAM(IDCANCEL.0 as usize), LPARAM(0))?; }
+        while !cancelled() {
+            assert!(Instant::now() < deadline, "cancel did not reach the worker");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Ok(())
+    }).unwrap();
+}
+
+pub fn starting_child_shown(pid: u32) -> Option<bool> {
+    let mut windows = DETACHED_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    let d = windows.iter_mut().find(|d| d.child.id() == pid)?;
+    if !matches!(d.child.try_wait(), Ok(None)) { return None; }
+    drop(windows);
+    Some(window_of(pid).is_some_and(is_same_session_group))
+}
+
+pub fn cancel_starting_child(pid: u32) {
+    let mut windows = DETACHED_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = windows.iter().position(|d| d.child.id() == pid) {
+        let mut d = windows.swap_remove(i);
+        drop(windows);
+        if !matches!(d.child.try_wait(), Ok(None)) { return; }
+        if let Some(w) = window_of(pid).filter(|w| is_same_session_group(*w)) {
+            if unsafe { PostMessageW(Some(w), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok() { return; }
+        }
+        let _ = d.child.kill();
+    }
 }
 
 /// Ask every popped-out display window to close cleanly (`WM_CLOSE`) so each
@@ -862,6 +988,30 @@ pub fn close_all_detached(timeout: Duration) {
         if matches!(d.child.try_wait(), Ok(None)) {
             log!("window for {}: did not close in {}ms, ending it", d.display, timeout.as_millis());
             let _ = d.child.kill();
+        }
+    }
+}
+
+/// This parent's tracked process continues to own its target while paused or minimized.
+pub fn tracked_child(display: &str) -> Option<u32> {
+    let key = display_prop(display)?;
+    live_children().into_iter().find_map(|(initial, pid, _)| {
+        // Once a HWND exists it can switch screens; its launch ID is no longer authoritative.
+        let matches = match window_of(pid) {
+            Some(w) => !unsafe { GetPropW(w, &key) }.is_invalid(),
+            None => initial == display,
+        };
+        matches.then_some(pid)
+    })
+}
+
+pub fn focus_tracked_child(pid: u32, display: &str) {
+    // Never activate a modal dialog, another display or another host.
+    let Some(key) = display_prop(display) else { return };
+    if let Some(w) = window_of(pid).filter(|w| !unsafe { GetPropW(*w, &key) }.is_invalid()) {
+        unsafe {
+            if IsIconic(w).as_bool() { let _ = ShowWindowAsync(w, SW_RESTORE); }
+            let _ = SetForegroundWindow(w);
         }
     }
 }
@@ -1032,7 +1182,7 @@ fn hand_pointer_in(x: i32, y: i32) {
     send(Msg::MouseMove { x: sx, y: sy });
 }
 
-/// The first visible window the process owns, titled ones first.
+/// Find this parent's session HWND, not a titled warning/toolbar in the same process.
 fn window_of(pid: u32) -> Option<HWND> {
     let mut found = (pid, HWND::default());
     unsafe {
@@ -1041,22 +1191,16 @@ fn window_of(pid: u32) -> Option<HWND> {
     (!found.1.0.is_null()).then_some(found.1)
 }
 
-/// EnumWindows callback: the first titled window the process in lparam.0 owns.
+/// EnumWindows callback: only the tracked process's verified session window.
 unsafe extern "system" fn own_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let found = unsafe { &mut *(lparam.0 as *mut (u32, HWND)) };
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    if pid != found.0 || !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+    if pid != found.0 || !unsafe { IsWindowVisible(hwnd) }.as_bool() || !is_same_session_group(hwnd) {
         return BOOL(1);
     }
-    if unsafe { GetWindowTextLengthW(hwnd) } > 0 {
-        found.1 = hwnd;
-        return BOOL(0);
-    }
-    if found.1.0.is_null() {
-        found.1 = hwnd;
-    }
-    BOOL(1)
+    found.1 = hwnd;
+    BOOL(0)
 }
 
 /// A job that ends its processes when this process exits: when this process
@@ -1094,7 +1238,7 @@ fn active_window_pref_device() -> Option<String> {
 
 fn parse_window_pref_line(line: &str) -> Option<(&str, WindowPref)> {
     let f: Vec<&str> = line.trim_end().split('\t').collect();
-    if f.len() != 6 || f[0].is_empty() {
+    if (f.len() != 6 && f.len() != 7) || f[0].is_empty() {
         return None;
     }
     let left: i32 = f[1].parse().ok()?;
@@ -1106,14 +1250,22 @@ fn parse_window_pref_line(line: &str) -> Option<(&str, WindowPref)> {
         "1" => true,
         _ => return None,
     };
+    let fullscreen = match f.get(6).copied() {
+        None | Some("0") => false,
+        Some("1") => true,
+        _ => return None,
+    };
     if right - left < MIN_SAVED_WIN_W || bottom - top < MIN_SAVED_WIN_H {
         return None;
     }
-    Some((f[0], WindowPref { left, top, right, bottom, maximized }))
+    Some((f[0], WindowPref { left, top, right, bottom, maximized, fullscreen }))
 }
 
 fn format_window_pref_line(device: &str, p: WindowPref) -> String {
-    format!("{device}\t{}\t{}\t{}\t{}\t{}", p.left, p.top, p.right, p.bottom, p.maximized as u8)
+    format!(
+        "{device}\t{}\t{}\t{}\t{}\t{}\t{}",
+        p.left, p.top, p.right, p.bottom, p.maximized as u8, p.fullscreen as u8
+    )
 }
 
 fn load_window_pref_from(path: &std::path::Path, device: &str) -> Option<WindowPref> {
@@ -1188,6 +1340,7 @@ fn clamp_pref_to_nearest_monitor(pref: WindowPref) -> RECT {
 
 fn save_current_window_pref(hwnd: HWND) {
     let full_wp = FULL.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let is_fullscreen = full_wp.is_some();
     let Some(device) = PREF_DEVICE.lock().unwrap_or_else(|e| e.into_inner()).take() else {
         return;
     };
@@ -1217,7 +1370,7 @@ fn save_current_window_pref(hwnd: HWND) {
     }
     let maximized = wp.showCmd == SW_SHOWMAXIMIZED.0 as u32
         || (wp.showCmd == SW_SHOWMINIMIZED.0 as u32 && (wp.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0);
-    let pref = WindowPref { left: rc.left, top: rc.top, right: rc.right, bottom: rc.bottom, maximized };
+    let pref = WindowPref { left: rc.left, top: rc.top, right: rc.right, bottom: rc.bottom, maximized, fullscreen: is_fullscreen };
     save_window_pref_to(&window_pref_path(), &device, pref);
 }
 
@@ -2477,10 +2630,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_DESTROY => {
             set_focused(false);
             save_current_window_pref(hwnd);
-            clear_session_group(hwnd);
+            {
+                let pin = DETACHED.lock().unwrap_or_else(|e| e.into_inner());
+                WINDOW.store(0, Ordering::Relaxed);
+                clear_session_group(hwnd);
+                set_display_prop(hwnd, pin.as_deref(), None);
+            }
             remove_hook();
             *RESIZE_WAKE.lock().unwrap() = None;
-            WINDOW.store(0, Ordering::Relaxed);
             PICTURE.store(0, Ordering::Relaxed);
             BUILT.with_borrow_mut(|built| {
                 for (_, (_, _, h)) in built.drain() {
@@ -2587,8 +2744,8 @@ mod tests {
         let path = dir.join("window.txt");
         let _ = std::fs::remove_file(&path);
 
-        let p1 = super::WindowPref { left: 100, top: 80, right: 1380, bottom: 800, maximized: false };
-        let p2 = super::WindowPref { left: 2000, top: 40, right: 3280, bottom: 900, maximized: true };
+        let p1 = super::WindowPref { left: 100, top: 80, right: 1380, bottom: 800, maximized: false, fullscreen: false };
+        let p2 = super::WindowPref { left: 2000, top: 40, right: 3280, bottom: 900, maximized: true, fullscreen: true };
         super::save_window_pref_to(&path, "host-a", p1);
         super::save_window_pref_to(&path, "host-b", p2);
 
@@ -2597,10 +2754,16 @@ mod tests {
         assert_eq!(super::load_window_pref_from(&path, "host-c"), None);
 
         // Updating host-a keeps host-b untouched.
-        let p1_new = super::WindowPref { left: 200, top: 120, right: 1400, bottom: 840, maximized: true };
+        let p1_new = super::WindowPref { left: 200, top: 120, right: 1400, bottom: 840, maximized: true, fullscreen: false };
         super::save_window_pref_to(&path, "host-a", p1_new);
         assert_eq!(super::load_window_pref_from(&path, "host-a"), Some(p1_new));
         assert_eq!(super::load_window_pref_from(&path, "host-b"), Some(p2));
+
+        // Legacy 6-column format (without fullscreen flag) still parses with fullscreen=false.
+        assert_eq!(
+            super::parse_window_pref_line("legacy-host\t10\t20\t1290\t740\t1"),
+            Some(("legacy-host", super::WindowPref { left: 10, top: 20, right: 1290, bottom: 740, maximized: true, fullscreen: false }))
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2666,6 +2829,7 @@ mod tests {
                         right: 1100 + i * 50,
                         bottom: 780 + i * 30,
                         maximized: i % 2 == 1,
+                        fullscreen: i % 3 == 0,
                     };
                     super::save_window_pref_to(&path, &format!("host-a#disp-{i}"), pref);
                 })
@@ -2681,6 +2845,7 @@ mod tests {
                 right: 1100 + i * 50,
                 bottom: 780 + i * 30,
                 maximized: i % 2 == 1,
+                fullscreen: i % 3 == 0,
             };
             assert_eq!(super::load_window_pref_from(&path, &format!("host-a#disp-{i}")), Some(expected));
         }
@@ -2721,6 +2886,15 @@ mod tests {
         assert_eq!(super::window_session_group(host1_main), super::window_session_group(host1_popout));
         assert_ne!(super::window_session_group(host1_popout), super::window_session_group(host2_main));
 
+        // The same HWND survives a monitor switch; match its current target, not the original ID.
+        let key2 = super::display_prop("virtual-2").unwrap();
+        let key3 = super::display_prop("virtual-3").unwrap();
+        super::set_display_prop(host1_popout, None, Some("virtual-2"));
+        assert!(!unsafe { super::GetPropW(host1_popout, &key2) }.is_invalid());
+        super::set_display_prop(host1_popout, Some("virtual-2"), Some("virtual-3"));
+        assert!(unsafe { super::GetPropW(host1_popout, &key2) }.is_invalid());
+        assert!(!unsafe { super::GetPropW(host1_popout, &key3) }.is_invalid());
+        super::set_display_prop(host1_popout, Some("virtual-3"), None);
         super::clear_session_group(host1_popout);
         assert_eq!(super::window_session_group(host1_popout), 0);
 
