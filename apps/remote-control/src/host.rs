@@ -547,7 +547,8 @@ async fn stream(
         match tokio::task::spawn_blocking(move ||
             DetachedLease::register(&child, &p, &peer, &target, grant.as_deref(), sh, wtx)).await? {
             Ok(lease) => Some(lease),
-            Err(e) if e.is::<crate::privacy::LayoutNotReady>() && private_grant.is_some() =>
+            Err(e) if e.is::<crate::privacy::PrivatePopoutNeedsGrant>()
+                || (private_grant.is_some() && e.is::<crate::privacy::LayoutNotReady>()) =>
                 return refuse_private_start(conn, &mut send, e.to_string(), false, true).await,
             Err(e) => { close_detached(conn); return Err(e); }
         }

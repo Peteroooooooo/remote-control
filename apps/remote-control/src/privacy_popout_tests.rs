@@ -44,6 +44,14 @@ async fn issue34_loopback_child_is_scoped_to_one_authenticated_parent() {
             target_vdisp_id: "A".into(), handoff: None, created_vdisp_id: None, saved_paths: vec![], saved_modes: vec![],
             icon_snap: None, auto_guard_pause: None, input_blocker: None, lock_failed: false,
         });
+        // A legacy controller speaks ordinary detached Hello. Reject it
+        // without adding a lease, but distinguish it from a missing output.
+        let legacy = p.admit_detached(&owner, "B", None, |_| panic!("legacy child admitted"))
+            .unwrap_err();
+        assert!(legacy.is::<PrivatePopoutNeedsGrant>());
+        let other = p.admit_detached("different-device", "B", None, |_| panic!("other child admitted"))
+            .unwrap_err();
+        assert!(other.is::<crate::monitors::DisplayUnavailable>());
         send(&parent_conn, p.popout_grant(&owner, &parent_conn).unwrap()).await;
         let Msg::PrivatePopout { grant, primary } = receive(&main).await else { panic!("missing grant") };
         assert_eq!(primary, "A");
