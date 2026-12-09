@@ -18,6 +18,7 @@
 
 use std::{
     cell::RefCell,
+    collections::HashSet,
     sync::{
         Mutex,
         atomic::{AtomicIsize, Ordering},
@@ -423,7 +424,7 @@ impl Chip {
 enum MonAction {
     SelectMonitor(usize, String),
     /// Open a window of its own for this display: (its id, the name shown here).
-    Detach(String, String),
+    Detach(String, String, bool),
     CloseVirtual(String),
     PullWindow(u64),
     OpenCreate,
@@ -504,6 +505,8 @@ struct Look {
     vdriver_error: String,
     vdisplay_error: Option<String>,
     privacy_screen: bool,
+    private_popout_primary: Option<String>,
+    private_switch: bool,
     privacy_allowed: bool,
     privacy_auto: bool,
     lock_on_disconnect: bool,
@@ -535,6 +538,8 @@ fn look() -> Look {
         vdriver_error,
         vdisplay_error: window::vdisplay_error(),
         privacy_screen: window::privacy_screen(),
+        private_popout_primary: crate::view::private_popout_primary(),
+        private_switch: window::can_switch_private(),
         privacy_allowed: window::privacy_allowed(),
         privacy_auto: quality::auto_privacy(),
         lock_on_disconnect: quality::lock_on_disconnect(),
@@ -590,6 +595,7 @@ struct State {
     mon_field: Option<CreateField>,
     mon_synced_dev: String,
     mon_hits: Vec<(MonAction, RECT)>,
+    mon_closing: HashSet<String>,
     mon_hover: Option<usize>,
     mon_hover_since: Option<Instant>,
     mon_pressed: Option<usize>,
@@ -671,28 +677,45 @@ pub fn follow() {
 /// Closes any open title-bar / floating-bar popup (session window's thread).
 /// Also collapses an open full-screen floating bar immediately on canvas click
 /// without consuming the click (only returns `true` if a popup menu was closed).
+fn prune_mon_closing(st: &mut State, look: &Look) {
+    if st.mon_closing.is_empty() {
+        return;
+    }
+    if look.vdisplay_error.is_some() {
+        st.mon_closing.clear();
+        return;
+    }
+    st.mon_closing.retain(|id| look.monitor_list.iter().any(|m| m.is_virtual && m.id == *id));
+}
+
+fn dismiss_popup_state(s: &mut State) -> bool {
+    let closed = std::mem::take(&mut s.stats)
+        | std::mem::take(&mut s.menu)
+        | std::mem::take(&mut s.audio_menu)
+        | std::mem::take(&mut s.monitor_menu)
+        | std::mem::take(&mut s.more_menu);
+    if closed {
+        s.more_guide = false;
+        s.sliders.clear();
+        s.slider_hover = None;
+        s.slider_drag = None;
+        s.mon_view = MonView::List;
+        s.mon_field = None;
+        s.mon_hover = None;
+        s.mon_hover_since = None;
+        s.mon_pressed = None;
+        s.mon_closing.clear();
+    }
+    closed
+}
+
 pub fn dismiss() -> bool {
     let mut stop_win_watch = false;
     let mut collapse_bar = false;
     let look = look();
     let closed = with(|s| {
         stop_win_watch = s.monitor_menu;
-        let closed = std::mem::take(&mut s.stats)
-            | std::mem::take(&mut s.menu)
-            | std::mem::take(&mut s.audio_menu)
-            | std::mem::take(&mut s.monitor_menu)
-            | std::mem::take(&mut s.more_menu);
-        if closed {
-            s.more_guide = false;
-            s.sliders.clear();
-            s.slider_hover = None;
-            s.slider_drag = None;
-            s.mon_view = MonView::List;
-            s.mon_field = None;
-            s.mon_hover = None;
-            s.mon_hover_since = None;
-            s.mon_pressed = None;
-        }
+        let closed = dismiss_popup_state(s);
         if s.full && s.open && !look.hold && !look.released && !look.no_display && s.slider_drag.is_none() {
             let now = Instant::now();
             s.started = now.checked_sub(FIRST_SHOW).unwrap_or(now);
@@ -958,6 +981,7 @@ fn open(owner: HWND) -> windows::core::Result<()> {
             mon_field: None,
             mon_synced_dev: String::new(),
             mon_hits: Vec::new(),
+            mon_closing: HashSet::new(),
             mon_hover: None,
             mon_hover_since: None,
             mon_pressed: None,
@@ -1710,7 +1734,7 @@ fn due_tip(st: &State, look: &Look) -> Option<(Part, String)> {
 
 fn mon_action_tip(action: &MonAction) -> Option<String> {
     match action {
-        MonAction::Detach(_, _) => Some(tr("在新窗口中打开此屏幕", "Open this display in a new window").into()),
+        MonAction::Detach(..) => Some(tr("在新窗口中打开此屏幕", "Open this display in a new window").into()),
         MonAction::CloseVirtual(_) => Some(tr("关闭并移除此虚拟屏", "Close and remove this virtual display").into()),
         _ => None,
     }
@@ -2435,8 +2459,8 @@ fn resolve_monitor_row(list: &[MonitorDesc], old_index: usize, id: &str) -> Opti
 }
 
 fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &Pal) -> MonLayout {
-    let popouts_enabled = !window::detached() && crate::view::can_detach_display();
-    monitor_menu_layout_inner(px, st, look, pal, popouts_enabled)
+    let popouts_supported = !window::detached() && crate::view::can_detach_display();
+    monitor_menu_layout_inner(px, st, look, pal, popouts_supported)
 }
 
 fn monitor_menu_layout_inner(
@@ -2444,15 +2468,27 @@ fn monitor_menu_layout_inner(
     st: &State,
     look: &Look,
     pal: &Pal,
-    popouts_enabled: bool,
+    popouts_supported: bool,
 ) -> MonLayout {
+    let private = look.privacy_screen || look.privacy_pending == Some(true);
     let mut c = Canvas::offscreen(1, 1, rgb(pal.pop_bg));
     let f = c.font(px(13), false);
     let f_sm = c.font(px(12), false);
     let f_xs = c.font(px(11), false);
     let pad = px(8);
     let close_txt = tr("关闭", "Close");
-    let close_w = c.text_width(close_txt, f_xs) + px(18);
+    let closing_txt = tr("关闭中", "Closing");
+    let protected_txt = tr("保护中", "Protected");
+    let any_closing = !st.mon_closing.is_empty()
+        && look.monitor_list.iter().any(|m| m.is_virtual && st.mon_closing.contains(&m.id));
+    let mut close_w = c.text_width(close_txt, f_xs);
+    if look.privacy_screen {
+        close_w = close_w.max(c.text_width(protected_txt, f_xs));
+    }
+    if any_closing {
+        close_w = close_w.max(c.text_width(closing_txt, f_xs));
+    }
+    close_w += px(18);
 
     struct RowInfo {
         idx: usize,
@@ -2476,7 +2512,7 @@ fn monitor_menu_layout_inner(
     let failed_w = c.text_width(failed_txt, f_xs) + px(18);
     let has_close_col = !is_detached && look.input && look.monitor_list.iter().any(|m| m.is_virtual);
     let close_col = if has_close_col { close_w + px(8) } else { 0 };
-    let (opening, failed) = if popouts_enabled {
+    let (opening, failed) = if popouts_supported {
         let mut opening = window::opening_ids();
         opening.extend(crate::view::pending_popouts());
         (opening, window::failed_ids())
@@ -2516,9 +2552,11 @@ fn monitor_menu_layout_inner(
         };
         let spec = format!("{}×{} · {}Hz", mon.width, mon.height, mon.hz);
         let tag_w = tag.map_or(0, |(t, _, _)| px(6) + c.text_width(t, f_xs) + px(14));
-        let is_opening = popouts_enabled && opening.contains(&mon.id);
-        let did_fail = popouts_enabled && !is_opening && failed.contains(&mon.id);
-        let detach = popouts_enabled && !mon.id.is_empty() && !is_opening && !did_fail;
+        let is_opening = popouts_supported && opening.contains(&mon.id);
+        let did_fail = popouts_supported && !is_opening && failed.contains(&mon.id);
+        let detach = popouts_supported && look.privacy_pending != Some(false)
+            && !mon.id.is_empty() && !is_opening && !did_fail
+            && (!private || crate::view::private_target(mon, look.monitor_idx == idx, look.private_popout_primary.as_deref()));
         let detach_need = if detach {
             px(8) + detach_w
         } else if is_opening {
@@ -2745,7 +2783,8 @@ fn monitor_menu_layout_inner(
                 action: MonAction::SelectMonitor(row.idx, look.monitor_list[row.idx].id.clone()),
                 style: BtnStyle::Row,
                 active: false,
-                disabled: false,
+                disabled: look.privacy_screen && !active &&
+                    !(look.private_switch && look.monitor_list.iter().all(|m| m.is_virtual)),
                 font: MonFont::Regular,
             });
             let radio_cx = pad + px(10) + px(6);
@@ -2789,14 +2828,24 @@ fn monitor_menu_layout_inner(
                 let cl = w - pad - px(8) - close_w;
                 let ct = y + (rh - ch) / 2;
                 let id = look.monitor_list[row.idx].id.clone();
+                let protected = look.privacy_screen && look.monitor_idx == row.idx;
+                let closing = !protected && st.mon_closing.contains(&id);
+                let disabled = protected || closing;
+                let text = if protected {
+                    protected_txt
+                } else if closing {
+                    closing_txt
+                } else {
+                    close_txt
+                };
                 elems.push(MonElem::Button {
                     r: rect(cl, ct, cl + close_w, ct + ch),
                     radius: ch / 2,
-                    text: close_txt.into(),
+                    text: text.into(),
                     action: MonAction::CloseVirtual(id),
-                    style: BtnStyle::Danger,
+                    style: if disabled { BtnStyle::Ghost } else { BtnStyle::Danger },
                     active: false,
-                    disabled: false,
+                    disabled,
                     font: MonFont::Tiny,
                 });
             }
@@ -2809,7 +2858,7 @@ fn monitor_menu_layout_inner(
                     r: rect(bl, bt, bl + detach_w, bt + bh),
                     radius: px(6),
                     text: String::new(),
-                    action: MonAction::Detach(id, row.name.clone()),
+                    action: MonAction::Detach(id, row.name.clone(), private),
                     style: BtnStyle::SubtleIcon,
                     active: false,
                     disabled: false,
@@ -3833,7 +3882,7 @@ fn paint_mon_layout(
                 if !text.is_empty() {
                     c.text(&dr, text, pick_font(*font), rgb(text_col), true);
                 }
-                if matches!(style, BtnStyle::SubtleIcon) && matches!(action, MonAction::Detach(_, _)) {
+                if matches!(style, BtnStyle::SubtleIcon) && matches!(action, MonAction::Detach(..)) {
                     paint_action_icon(c, px, (dr.left + dr.right) / 2, (dr.top + dr.bottom) / 2, ActionIconKind::Popout, text_col);
                 }
                 if !*disabled {
@@ -3886,6 +3935,17 @@ fn submit_mon_create(st: &mut State) {
         let Ok(phz) = st.mon_hz_buf.trim().parse::<u16>() else { return };
         (pw & !1, ph & !1, phz)
     };
+    window::clear_vdisplay_error();
+    if !window::try_send_ctrl(Msg::VirtualDisplayCreate {
+        width: w,
+        height: h,
+        hz,
+        dpi_percent: follow.dpi_percent,
+        auto: is_no_display,
+    }) {
+        window::set_vdisplay_error(tr("连接已断开，未发送创建请求", "Disconnected; display creation was not sent").into());
+        return;
+    }
     st.mon_field = None;
     st.monitor_menu = false;
     st.mon_view = MonView::List;
@@ -3904,23 +3964,13 @@ fn submit_mon_create(st: &mut State) {
             }
         });
     }
-    window::clear_vdisplay_error();
-    window::send_ctrl(Msg::VirtualDisplayCreate {
-        width: w,
-        height: h,
-        hz,
-        dpi_percent: follow.dpi_percent,
-        auto: is_no_display,
-    });
 }
 
 fn run_mon_action(st: &mut State, action: MonAction) {
     match action {
         MonAction::SelectMonitor(idx, id) => {
             let (_, list) = window::monitors_list();
-            let Some(index) = resolve_monitor_row(&list, idx, &id) else {
-                return;
-            };
+            let Some(index) = resolve_monitor_row(&list, idx, &id) else { return };
             window::select_monitor_index(index);
             st.monitor_menu = false;
             st.mon_view = MonView::List;
@@ -3932,8 +3982,8 @@ fn run_mon_action(st: &mut State, action: MonAction) {
                 window::request_remote_windows(false);
             }
         }
-        MonAction::Detach(id, label) => {
-            crate::view::detach_display(id, label);
+        MonAction::Detach(id, label, private) => {
+            crate::view::detach_display(id, label, private);
             st.monitor_menu = false;
             st.mon_view = MonView::List;
             st.mon_field = None;
@@ -3943,8 +3993,21 @@ fn run_mon_action(st: &mut State, action: MonAction) {
             window::request_remote_windows(false);
         }
         MonAction::CloseVirtual(id) => {
+            if st.mon_closing.contains(&id) {
+                return;
+            }
+            if window::privacy_screen() {
+                let (current, list) = window::monitors_list();
+                if list.get(current).is_some_and(|m| m.id == id) {
+                    return;
+                }
+            }
             window::clear_vdisplay_error();
-            window::send_ctrl(Msg::VirtualDisplayClose { id });
+            if window::try_send_ctrl(Msg::VirtualDisplayClose { id: id.clone() }) {
+                st.mon_closing.insert(id);
+            } else {
+                window::set_vdisplay_error(tr("连接已断开，未发送关闭请求", "Disconnected; display closure was not sent").into());
+            }
         }
         MonAction::PullWindow(hwnd) => {
             let (cur, _) = window::monitors_list();
@@ -4235,6 +4298,7 @@ fn clamp_rect(r: RECT, bounds: &RECT, pad: i32) -> RECT {
 fn plan_sync(st: &mut State) -> Option<SyncPlan> {
     sync_mon_pref(st);
     let look = look();
+    prune_mon_closing(st, &look);
     if st.stats && look.rows.is_empty() {
         st.stats = false;
     }
@@ -4677,6 +4741,7 @@ fn paint_bar_window(hwnd: HWND) {
 fn paint_pop_window(hwnd: HWND) {
     let look = look();
     with(|st| {
+        prune_mon_closing(st, &look);
         let px = gdi::scale(st.owner);
         let pal = pal_popup(look.full);
         let (tint, tint_a) = if st.pop_glass && theme::transparency_enabled() {
@@ -5623,6 +5688,7 @@ mod tests {
             mon_field: None,
             mon_synced_dev: String::new(),
             mon_hits: Vec::new(),
+            mon_closing: HashSet::new(),
             mon_hover: None,
             mon_hover_since: None,
             mon_pressed: None,
@@ -5690,15 +5756,141 @@ mod tests {
         let hits = paint_hits(&layout, &st);
         let detach_xs: Vec<(i32, i32)> = hits
             .iter()
-            .filter_map(|(a, r)| matches!(a, MonAction::Detach(_, _)).then_some((r.left, r.right)))
+            .filter_map(|(a, r)| matches!(a, MonAction::Detach(..)).then_some((r.left, r.right)))
             .collect();
         assert_eq!(detach_xs.len(), 3, "every display row gets a pop-out button");
         assert!(detach_xs.windows(2).all(|w| w[0] == w[1]), "pop-out buttons must align in one column: {detach_xs:?}");
     }
 
     #[test]
+    fn private_popout_click_does_not_wait_for_grant_or_hide_for_physical_neighbors() {
+        let st = test_state();
+        let mut look = test_look();
+        let ids = |look: &Look, supported| paint_hits(&monitor_menu_layout_inner(&|v| v, &st, look, &PAL_DARK, supported), &st)
+            .into_iter().filter_map(|(a, _)| if let MonAction::Detach(id, ..) = a { Some(id) } else { None }).collect::<Vec<_>>();
+        let all = ids(&look, true);
+        assert_eq!(all.len(), 3);
+        look.monitor_idx = 1;
+        for (on, pending) in [(false, Some(true)), (true, None)] {
+            look.privacy_screen = on;
+            look.privacy_pending = pending;
+            assert_eq!(ids(&look, true), vec!["virt-2"]);
+            assert!(ids(&look, false).is_empty());
+        }
+        look.privacy_screen = true;
+        look.privacy_pending = Some(false);
+        assert!(ids(&look, true).is_empty());
+        look.privacy_screen = false;
+        look.privacy_pending = None;
+        assert_eq!(ids(&look, true), all);
+    }
+
+    #[test]
+    fn issue34_headless_owner_can_only_pop_the_other_virtual_display() {
+        let st = test_state();
+        let mut look = test_look();
+        look.monitor_list.retain(|m| m.is_virtual);
+        look.privacy_screen = true;
+        look.private_popout_primary = Some(look.monitor_list[0].id.clone());
+        let hits = |look: &Look| paint_hits(&monitor_menu_layout_inner(&|v| v, &st, look, &PAL_DARK, true), &st)
+            .into_iter().filter_map(|(a, _)| if let MonAction::Detach(id, ..) = a { Some(id) } else { None }).collect::<Vec<_>>();
+        assert_eq!(hits(&look), vec![look.monitor_list[1].id.clone()]);
+        look.privacy_pending = Some(false);
+        assert!(hits(&look).is_empty());
+        look.privacy_pending = None;
+        look.monitor_list[1].is_virtual = false;
+        assert!(hits(&look).is_empty());
+    }
+
+    #[test]
+    fn private_primary_switch_menu_requires_new_host_and_all_virtual_roster() {
+        let st = test_state();
+        let mut look = test_look();
+        look.privacy_screen = true;
+        let selectable = |look: &Look| paint_hits(
+            &monitor_menu_layout_inner(&|v| v, &st, look, &PAL_DARK, false), &st).iter()
+            .any(|(a, _)| matches!(a, MonAction::SelectMonitor(_, id) if id == "virt-2"));
+        look.private_switch = true;
+        assert!(!selectable(&look)); // old mixed roster has no actionable secondary row
+        look.monitor_list.retain(|m| m.is_virtual);
+        look.monitor_idx = 0;
+        assert!(selectable(&look));
+        look.private_switch = false;
+        assert!(!selectable(&look));
+    }
+
+    #[test]
+    fn close_hit_is_disabled_only_for_the_current_private_screen() {
+        let st = test_state();
+        let mut look = test_look();
+        look.monitor_idx = 1;
+        let px = |v: i32| v;
+        for on in [false, true, false] {
+            look.privacy_screen = on;
+            let layout = monitor_menu_layout_inner(&px, &st, &look, &PAL_DARK, false);
+            let hits = paint_hits(&layout, &st);
+            assert_eq!(hits.iter().any(|(a, _)| matches!(a, MonAction::CloseVirtual(id) if id == "virt-1")), !on);
+            assert!(hits.iter().any(|(a, _)| matches!(a, MonAction::CloseVirtual(id) if id == "virt-2")));
+            assert_eq!(hits.iter().any(|(a, _)| matches!(a, MonAction::SelectMonitor(_, id) if id == "virt-2")), !on);
+        }
+    }
+
+    #[test]
+    fn closing_virtual_display_disables_only_its_close_button() {
+        let mut st = test_state();
+        let look = test_look();
+        let px = |v: i32| v;
+        st.mon_closing.insert("virt-1".into());
+        let layout = monitor_menu_layout_inner(&px, &st, &look, &PAL_DARK, false);
+        let hits = paint_hits(&layout, &st);
+        assert!(!hits.iter().any(|(a, _)| matches!(a, MonAction::CloseVirtual(id) if id == "virt-1")));
+        assert!(hits.iter().any(|(a, _)| matches!(a, MonAction::CloseVirtual(id) if id == "virt-2")));
+        assert!(layout.elems.iter().any(|e| matches!(
+            e,
+            MonElem::Button {
+                action: MonAction::CloseVirtual(id),
+                style: BtnStyle::Ghost,
+                disabled: true,
+                text,
+                ..
+            } if id == "virt-1" && text == tr("关闭中", "Closing")
+        )));
+    }
+
+    #[test]
+    fn mon_closing_clears_on_removal_error_and_dismiss() {
+        let mut st = test_state();
+        let mut look = test_look();
+        st.mon_closing.insert("virt-1".into());
+        st.mon_closing.insert("virt-2".into());
+
+        // Still present with no error: both remain in-flight.
+        prune_mon_closing(&mut st, &look);
+        assert!(st.mon_closing.contains("virt-1"));
+        assert!(st.mon_closing.contains("virt-2"));
+
+        // Removing virt-1 from monitor_list clears only virt-1.
+        look.monitor_list.retain(|m| m.id != "virt-1");
+        prune_mon_closing(&mut st, &look);
+        assert!(!st.mon_closing.contains("virt-1"));
+        assert!(st.mon_closing.contains("virt-2"));
+
+        // Error clears all remaining in-flight close states so user can retry.
+        look.vdisplay_error = Some("close failed".into());
+        prune_mon_closing(&mut st, &look);
+        assert!(st.mon_closing.is_empty());
+
+        // Dismissing the monitor menu clears in-flight close states.
+        st.monitor_menu = true;
+        st.mon_closing.insert("virt-2".into());
+        assert!(dismiss_popup_state(&mut st));
+        assert!(!st.monitor_menu);
+        assert!(st.mon_closing.is_empty());
+    }
+
+    #[test]
     fn mon_action_tip_explains_popout_and_virtual_close() {
-        assert!(mon_action_tip(&MonAction::Detach("phys-1".into(), "主屏 1".into())).is_some());
+        assert!(mon_action_tip(&MonAction::Detach("phys-1".into(), "主屏 1".into(), false)).is_some());
         assert!(mon_action_tip(&MonAction::CloseVirtual("virt-1".into())).is_some());
         assert!(mon_action_tip(&MonAction::SelectMonitor(0, "phys-1".into())).is_none());
 
@@ -5706,7 +5898,7 @@ mod tests {
         let r = rect(280, 36, 306, 58);
         st.mon_hits = vec![
             (MonAction::SelectMonitor(0, "phys-1".into()), rect(8, 30, 340, 64)),
-            (MonAction::Detach("phys-1".into(), "主屏 1".into()), r),
+            (MonAction::Detach("phys-1".into(), "主屏 1".into(), false), r),
         ];
         st.mon_hover = Some(1);
         // Before delay: no tip yet.
@@ -5814,6 +6006,8 @@ mod tests {
             vdriver_error: String::new(),
             vdisplay_error: None,
             privacy_screen: false,
+            private_popout_primary: None,
+            private_switch: false,
             privacy_allowed: true,
             privacy_auto: false,
             lock_on_disconnect: false,
