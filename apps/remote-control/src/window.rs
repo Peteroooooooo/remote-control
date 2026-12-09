@@ -351,7 +351,13 @@ pub fn no_display() -> bool {
 
 pub fn set_privacy_screen(on: bool, error: String, allowed: bool) {
     *PRIVACY_REQUEST.lock().unwrap() = None;
-    PRIVACY_SCREEN.store(on, Ordering::SeqCst);
+    {
+        let mut monitors = MONITORS.lock().unwrap();
+        PRIVACY_SCREEN.store(on, Ordering::SeqCst);
+        if !crate::monitors::roster_allowed(on, &monitors.1) {
+            *monitors = (0, Vec::new());
+        }
+    }
     PRIVACY_ALLOWED.store(allowed, Ordering::SeqCst);
     *PRIVACY_ERR.lock().unwrap() = (!error.is_empty()).then_some(error);
     crate::toolbar::on_privacy_changed();
