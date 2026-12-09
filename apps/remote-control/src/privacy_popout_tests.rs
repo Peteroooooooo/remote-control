@@ -29,6 +29,7 @@ async fn receive(conn: &Connection) -> Msg {
 
 #[tokio::test]
 async fn issue34_loopback_child_is_scoped_to_one_authenticated_parent() {
+    for had_physical in [false, true] {
     tokio::time::timeout(Duration::from_secs(15), async {
         let (host, main_ep, child_ep) = tokio::join!(endpoint(), endpoint(), endpoint());
         let (main, parent_conn) = connect(&main_ep, &host).await;
@@ -39,7 +40,7 @@ async fn issue34_loopback_child_is_scoped_to_one_authenticated_parent() {
         let _parent = private_fixture::Primary::new(&parent_conn, &owner);
         let p = PrivacyController::new(PathBuf::from("issue34-loopback.key"), false, None);
         *p.inner.state.lock().unwrap() = Some(ActivePrivacy {
-            popout_parent: None, owner_peer_id: owner.clone(), had_physical: false,
+            popout_parent: None, owner_peer_id: owner.clone(), had_physical,
             target_vdisp_id: "A".into(), created_vdisp_id: None, saved_paths: vec![], saved_modes: vec![],
             icon_snap: None, auto_guard_pause: None, input_blocker: None, lock_failed: false,
         });
@@ -56,17 +57,23 @@ async fn issue34_loopback_child_is_scoped_to_one_authenticated_parent() {
         let child_owner = crate::ident::identify(child_conn.remote_id(), &proof).unwrap().to_string();
         let id = vdisplay.last_display_id.as_str();
         let sh = Arc::new(PipeShared { monitors: Selection::detached(id.into()), ..Default::default() });
-        let validate_fixture = || {
+        let validate_fixture = |primary: &str| {
+            assert_eq!(primary, "A");
             // Windows DXGI/CCD checks themselves have separate synthetic-path tests.
             assert_eq!(id, "B");
             Ok(())
         };
         p.admit_with_topology(&child_owner, id, Some(&token), validate_fixture, |private| {
-            assert!(private);
-            private_fixture::scoped_child(&child_conn, id, sh.clone());
+            assert_eq!(private, Some(("A", had_physical)));
+            private_fixture::scoped_child(&child_conn, &child_owner, id, private, sh.clone());
         }).unwrap();
         assert_eq!(p.protected_display().as_deref(), Some("A"));
         assert_eq!(sh.monitors.active_id().as_deref(), Some("B"));
+        assert_eq!(sh.monitors.needs_output_bound_capture(), had_physical);
+        // Synthetic driver-write boundary; no Windows setting or display is touched.
+        crate::host::before_display_driver_write();
+        assert_eq!(sh.stop.load(Ordering::Acquire), had_physical);
+        assert!(main.close_reason().is_none());
         p.end_popout_parent(parent_conn.stable_id());
         assert!(sh.stop.load(Ordering::Acquire));
         let reason = popout.closed().await;
@@ -75,4 +82,5 @@ async fn issue34_loopback_child_is_scoped_to_one_authenticated_parent() {
         assert!(p.admit_with_topology(&child_owner, id, Some(&token), validate_fixture, |_| panic!("stale grant")).is_err());
         assert!(main.close_reason().is_none());
     }).await.expect("loopback test timed out");
+    }
 }

@@ -1125,7 +1125,21 @@ fn run_once(
     let _ = info.send(crate::monitors::message(&sh.monitors));
     sh.target_window_changed.store(false, Ordering::Release);
     let target_hwnd = sh.target_window.load(Ordering::Acquire);
-    let mut cap = if target_hwnd != 0 && desktop.as_deref().is_none_or(|d| d.eq_ignore_ascii_case("Default")) {
+    let mut cap = if sh.monitors.needs_output_bound_capture() {
+        // A service's WGC helper resolves a GDI name in another process. For a
+        // newly eligible private sibling use only the already checked output
+        // object (DXGI), or its exact HMONITOR in the interactive process.
+        // An unsupported backend is a closed window, never another desktop.
+        let opened = if desktop.is_none() {
+            Capture::wgc(gpu, &output).or_else(|_| Capture::dxgi_with_hdr(gpu, &output, false))
+        } else {
+            Capture::dxgi_with_hdr(gpu, &output, false)
+        };
+        opened.map_err(|e| {
+            log!("private pop-out: output-bound capture unavailable: {e:#}");
+            crate::monitors::DisplayUnavailable
+        })?
+    } else if target_hwnd != 0 && desktop.as_deref().is_none_or(|d| d.eq_ignore_ascii_case("Default")) {
         if crate::winlist::is_window_capturable(target_hwnd) {
             let win_cap = if desktop.is_some() {
                 Capture::agent_window(gpu, &output, target_hwnd, parked.take())

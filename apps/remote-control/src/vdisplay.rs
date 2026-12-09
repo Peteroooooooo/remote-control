@@ -822,6 +822,11 @@ impl VirtualDisplayManager {
         Ok(report)
     }
 
+    pub(crate) fn with_stable_topology<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _op = self.inner.op_lock.try_lock().map_err(|_| crate::privacy::LayoutNotReady)?;
+        f()
+    }
+
     pub fn last_local_spec(&self) -> (u16, u16, u16) {
         let st = self.inner.state.lock().unwrap();
         (st.config.last_width, st.config.last_height, st.config.last_hz)
@@ -1156,6 +1161,7 @@ impl VirtualDisplayManager {
             st.driver_override = Some(DriverState::Installing);
         }
         self.notify();
+        crate::host::before_display_driver_write();
         let res = vdisplay_driver::install_driver();
         {
             let mut st = self.inner.state.lock().unwrap();
@@ -1173,6 +1179,7 @@ impl VirtualDisplayManager {
     pub fn uninstall_driver(&self) -> Result<()> {
         self.close_all(true);
         let _op = self.inner.op_lock.lock().unwrap();
+        crate::host::before_display_driver_write();
         let res = vdisplay_driver::uninstall_driver();
         {
             let mut st = self.inner.state.lock().unwrap();
@@ -1442,6 +1449,7 @@ fn attach_sudo_display(
     let _ = crate::desktop::follow();
     let before = snapshot_active_displays();
     let icon_snap = (!before.is_empty()).then(crate::desktop_icons::capture).flatten();
+    crate::host::before_display_driver_write();
     let out = sudo_add_display(w as u32, h as u32, hz as u32, guid)?;
 
     let abort_attach = |e: anyhow::Error| {
@@ -1646,6 +1654,7 @@ fn sudo_add_display(w: u32, h: u32, hz: u32, guid: GUID) -> Result<SudoAddOut> {
 }
 
 fn sudo_remove_display(guid: GUID) -> Result<()> {
+    crate::host::before_display_driver_write();
     let dev = vdisplay_driver::open_sudovda_device()?;
     let params = SudoRemoveParams { monitor_guid: guid };
     let mut returned: u32 = 0;
