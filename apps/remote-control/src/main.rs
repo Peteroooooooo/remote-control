@@ -71,6 +71,8 @@ mod video_tx;
 mod view;
 mod vp;
 #[cfg(test)]
+mod display_matrix_tests;
+#[cfg(test)]
 mod weak_net_tests;
 mod wgc;
 mod window;

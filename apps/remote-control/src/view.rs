@@ -380,7 +380,8 @@ pub fn detach_display(display: String, label: String, private_intent: bool) {
     let epoch = PRIVATE_EPOCH.load(Ordering::Acquire);
     let (selected, monitors) = window::monitors_list();
     let Some(idx) = monitors.iter().position(|m| m.id == display) else { return };
-    let private = private_intent || window::privacy_screen() || window::pending_privacy().is_some();
+    if window::pending_privacy() == Some(false) { return; }
+    let private = private_intent || window::privacy_screen() || window::pending_privacy() == Some(true);
     if private && !private_target(&monitors[idx], idx == selected, private_popout_primary().as_deref()) { return; }
     // Guard only against accidental rapid double-click while a window for this
     // display is still connecting.

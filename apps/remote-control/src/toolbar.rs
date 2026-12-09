@@ -2450,7 +2450,7 @@ fn monitor_menu_layout_inner(
     pal: &Pal,
     popouts_supported: bool,
 ) -> MonLayout {
-    let private = look.privacy_screen || look.privacy_pending.is_some();
+    let private = look.privacy_screen || look.privacy_pending == Some(true);
     let mut c = Canvas::offscreen(1, 1, rgb(pal.pop_bg));
     let f = c.font(px(13), false);
     let f_sm = c.font(px(12), false);
@@ -2528,7 +2528,8 @@ fn monitor_menu_layout_inner(
         let tag_w = tag.map_or(0, |(t, _, _)| px(6) + c.text_width(t, f_xs) + px(14));
         let is_opening = popouts_supported && opening.contains(&mon.id);
         let did_fail = popouts_supported && !is_opening && failed.contains(&mon.id);
-        let detach = popouts_supported && !mon.id.is_empty() && !is_opening && !did_fail
+        let detach = popouts_supported && look.privacy_pending != Some(false)
+            && !mon.id.is_empty() && !is_opening && !did_fail
             && (!private || crate::view::private_target(mon, look.monitor_idx == idx, look.private_popout_primary.as_deref()));
         let detach_need = if detach {
             px(8) + detach_w
