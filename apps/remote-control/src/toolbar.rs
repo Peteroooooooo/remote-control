@@ -504,6 +504,7 @@ struct Look {
     vdriver_error: String,
     vdisplay_error: Option<String>,
     privacy_screen: bool,
+    private_popout_primary: Option<String>,
     privacy_allowed: bool,
     privacy_auto: bool,
     lock_on_disconnect: bool,
@@ -535,6 +536,7 @@ fn look() -> Look {
         vdriver_error,
         vdisplay_error: window::vdisplay_error(),
         privacy_screen: window::privacy_screen(),
+        private_popout_primary: crate::view::private_popout_primary(),
         privacy_allowed: window::privacy_allowed(),
         privacy_auto: quality::auto_privacy(),
         lock_on_disconnect: quality::lock_on_disconnect(),
@@ -2446,7 +2448,8 @@ fn monitor_menu_layout_inner(
     pal: &Pal,
     popouts_supported: bool,
 ) -> MonLayout {
-    let popouts_enabled = popouts_supported && !look.privacy_screen;
+    let headless_private = look.private_popout_primary.is_some() && look.monitor_list.iter().all(|m| m.is_virtual);
+    let popouts_enabled = popouts_supported && look.privacy_pending.is_none() && (!look.privacy_screen || headless_private);
     let mut c = Canvas::offscreen(1, 1, rgb(pal.pop_bg));
     let f = c.font(px(13), false);
     let f_sm = c.font(px(12), false);
@@ -2519,7 +2522,8 @@ fn monitor_menu_layout_inner(
         let tag_w = tag.map_or(0, |(t, _, _)| px(6) + c.text_width(t, f_xs) + px(14));
         let is_opening = popouts_enabled && opening.contains(&mon.id);
         let did_fail = popouts_enabled && !is_opening && failed.contains(&mon.id);
-        let detach = popouts_enabled && !mon.id.is_empty() && !is_opening && !did_fail;
+        let detach = popouts_enabled && !mon.id.is_empty() && !is_opening && !did_fail
+            && (!look.privacy_screen || look.private_popout_primary.as_ref() != Some(&mon.id));
         let detach_need = if detach {
             px(8) + detach_w
         } else if is_opening {
@@ -2577,7 +2581,7 @@ fn monitor_menu_layout_inner(
         y += bh + px(6);
     }
 
-    if popouts_supported && look.privacy_screen && look.monitor_list.len() > 1
+    if popouts_supported && look.privacy_screen && !headless_private && look.monitor_list.len() > 1
         && st.mon_view == MonView::List
     {
         let h = px(24);
@@ -5730,6 +5734,23 @@ mod tests {
     }
 
     #[test]
+    fn issue34_headless_owner_can_only_pop_the_other_virtual_display() {
+        let st = test_state();
+        let mut look = test_look();
+        look.monitor_list.retain(|m| m.is_virtual);
+        look.privacy_screen = true;
+        look.private_popout_primary = Some(look.monitor_list[0].id.clone());
+        let hits = |look: &Look| paint_hits(&monitor_menu_layout_inner(&|v| v, &st, look, &PAL_DARK, true), &st)
+            .into_iter().filter_map(|(a, _)| if let MonAction::Detach(id, _) = a { Some(id) } else { None }).collect::<Vec<_>>();
+        assert_eq!(hits(&look), vec![look.monitor_list[1].id.clone()]);
+        look.privacy_pending = Some(false);
+        assert!(hits(&look).is_empty());
+        look.privacy_pending = None;
+        look.monitor_list[0].is_virtual = false;
+        assert!(hits(&look).is_empty());
+    }
+
+    #[test]
     fn mon_action_tip_explains_popout_and_virtual_close() {
         assert!(mon_action_tip(&MonAction::Detach("phys-1".into(), "主屏 1".into())).is_some());
         assert!(mon_action_tip(&MonAction::CloseVirtual("virt-1".into())).is_some());
@@ -5847,6 +5868,7 @@ mod tests {
             vdriver_error: String::new(),
             vdisplay_error: None,
             privacy_screen: false,
+            private_popout_primary: None,
             privacy_allowed: true,
             privacy_auto: false,
             lock_on_disconnect: false,

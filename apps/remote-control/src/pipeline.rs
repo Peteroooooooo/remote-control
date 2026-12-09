@@ -1370,6 +1370,7 @@ fn stream(
     let stream_start = Instant::now();
     let mut nudge_count = 0u8;
     let mut desktop_checked = Instant::now();
+    let mut verify_on_resume = true;
     while !sh.stop.load(Ordering::Relaxed) {
         // The viewer picked another display: at once, not at the next 200 ms check.
         if crate::monitors::switch_pending(&sh.monitors) {
@@ -1418,6 +1419,7 @@ fn stream(
             }
         }
         if tx.is_paused() {
+            verify_on_resume = true;
             cap.set_paused(true);
             pending = None;
             refine_until = None;
@@ -1432,6 +1434,7 @@ fn stream(
             });
             continue;
         }
+        if std::mem::take(&mut verify_on_resume) { sh.monitors.verify_private_sibling_output(display_name)?; }
         cap.set_paused(false);
         if throttle > 0 {
             refine_until = None;

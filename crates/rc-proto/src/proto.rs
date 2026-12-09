@@ -89,6 +89,8 @@ pub const CAN_NO_WINDOWS: u8 = 4;
 /// Role request for an already-authorized extra display: video and keyboard/mouse
 /// only. The primary viewer owns the device's audio, clipboard and gamepad.
 pub const CAN_DETACHED_DISPLAY: u8 = 8;
+/// Viewer can receive an explicit, session-bound headless privacy pop-out grant.
+pub const CAN_PRIVATE_POPOUT: u8 = 16;
 /// Info.streaming flags byte: this host understands CAN_DETACHED_DISPLAY.
 pub const INFO_DETACHED_DISPLAY_SUPPORTED: u8 = 4;
 
@@ -415,6 +417,8 @@ pub enum Msg {
     /// device proof when the viewer connects with a session key of its own
     /// (see `ident`), empty when it connects with its device key.
     Hello { caps: u8, proof: String, quality: Quality, vdisplay: VdisplayHello },
+    /// Distinct first message: even a legacy host predating detached displays must refuse, never start ordinary capture.
+    PrivateHello { caps: u8, proof: String, quality: Quality, vdisplay: VdisplayHello, grant: String },
     /// Viewer -> host: the picture should be like this from now on.
     Quality(Quality),
     /// Host -> viewer: the host's user is being asked to allow this session.
@@ -529,6 +533,8 @@ pub enum Msg {
     SetPrivacyScreen { on: bool },
     /// Host -> viewer: current privacy screen active state, optional error message, and whether this peer is allowed to toggle it.
     PrivacyScreenState { on: bool, error: String, allowed: bool },
+    /// Sent only to capable, authenticated parent windows, never to legacy viewers.
+    PrivatePopout { grant: String, primary: String },
     /// Viewer -> host: whether to automatically lock the host workstation when this session disconnects (auto-accept devices only).
     SetLockOnDisconnect { on: bool },
     /// Viewer -> host: canonical XInput gamepad state snapshot (14-byte payload).
@@ -767,6 +773,7 @@ impl Msg {
     fn tag(&self) -> u8 {
         match self {
             Msg::Hello { .. } => 1,
+            Msg::PrivateHello { .. } => 89,
             Msg::MouseMove { .. } => 2,
             Msg::MouseButton { .. } => 3,
             Msg::Wheel { .. } => 4,
@@ -818,6 +825,7 @@ impl Msg {
             Msg::MoveWindowToMonitor { .. } => 84,
             Msg::SetPrivacyScreen { .. } => 85,
             Msg::PrivacyScreenState { .. } => 86,
+            Msg::PrivatePopout { .. } => 88,
             Msg::SetLockOnDisconnect { .. } => 87,
             Msg::GamepadState(_) => 90,
             Msg::GamepadRumble { .. } => 91,
@@ -849,7 +857,8 @@ impl Msg {
         let mut w = W(dst);
         w.0.extend_from_slice(&[0, 0, 0, 0, self.tag()]);
         match self {
-            Msg::Hello { caps, proof, quality, vdisplay } => {
+            Msg::Hello { caps, proof, quality, vdisplay } | Msg::PrivateHello { caps, proof, quality, vdisplay, .. } => {
+                if let Msg::PrivateHello { grant, .. } = self { w.str(grant); }
                 w.u8(*caps).long_str(proof);
                 quality.write(&mut w);
                 vdisplay.write(&mut w);
@@ -1044,6 +1053,7 @@ impl Msg {
             Msg::PrivacyScreenState { on, error, allowed } => {
                 w.u8(*on as u8).long_str(error).u8(*allowed as u8);
             }
+            Msg::PrivatePopout { grant, primary } => { w.str(grant).str(primary); }
             Msg::SetLockOnDisconnect { on } => {
                 w.u8(*on as u8);
             }
@@ -1082,6 +1092,8 @@ impl Msg {
                 quality: Quality::read(&mut r)?,
                 vdisplay: VdisplayHello::read(&mut r)?,
             },
+            89 => Msg::PrivateHello { grant: r.str()?, caps: r.u8()?, proof: r.long_str()?,
+                quality: Quality::read(&mut r)?, vdisplay: VdisplayHello::read(&mut r)? },
             17 => Msg::Quality(Quality::read(&mut r)?),
             18 => Msg::InputTick { ms: r.u32()? },
             19 => Msg::Throttle { fps: r.u8()? },
@@ -1235,6 +1247,7 @@ impl Msg {
                 Msg::PrivacyScreenState { on, error, allowed }
             }
             87 => Msg::SetLockOnDisconnect { on: r.u8()? != 0 },
+            88 => Msg::PrivatePopout { grant: r.str()?, primary: r.str()? },
             90 => Msg::GamepadState(GamepadState {
                 slot: r.u8()?.min((MAX_GAMEPAD_SLOTS - 1) as u8),
                 active_mask: r.u8()? & 0x0F,
@@ -1354,6 +1367,7 @@ mod tests {
             Msg::SetPrivacyScreen { on: true },
             Msg::SetPrivacyScreen { on: false },
             Msg::PrivacyScreenState { on: true, error: String::new(), allowed: true },
+            Msg::PrivatePopout { grant: "new-session".into(), primary: "screen-a".into() },
             Msg::PrivacyScreenState { on: false, error: "需要先安装虚拟屏驱动".into(), allowed: true },
             Msg::PrivacyScreenState { on: false, error: String::new(), allowed: false },
             Msg::SetLockOnDisconnect { on: true },
@@ -1436,6 +1450,22 @@ mod tests {
         let Msg::MeetWelcome { name, form, .. } = Msg::decode(&e[4..]).unwrap() else { panic!() };
         assert_eq!(name, "设".repeat(66));
         assert_eq!(form, FORM_DESKTOP);
+    }
+
+    #[test]
+    fn issue34_private_hello_cannot_be_mistaken_for_legacy_mobile_hello() {
+        // Legacy v3 body for a default viewer, tag=1, HEVC capability, no proof.
+        let mut body = [0u8; 36];
+        body[0] = 1;
+        body[1] = CAN_HEVC;
+        let normal = Msg::Hello { caps: CAN_HEVC, proof: String::new(), quality: Default::default(), vdisplay: Default::default() };
+        assert_eq!(normal.encode()[4..], body);
+        assert_eq!(Msg::decode(&body).unwrap(), normal);
+        let private = Msg::PrivateHello { caps: CAN_DETACHED_DISPLAY, proof: "signed".into(),
+            quality: Default::default(), vdisplay: Default::default(), grant: "session-only".into() };
+        let packet = private.encode();
+        assert_eq!(packet[4], 89);
+        assert_eq!(Msg::decode(&packet[4..]).unwrap(), private);
     }
 
     #[test]

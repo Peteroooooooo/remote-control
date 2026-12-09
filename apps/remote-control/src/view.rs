@@ -77,6 +77,9 @@ pub struct ViewArgs {
     /// "New window" (the host's display id, see `MonitorDesc::id`).
     #[arg(long)]
     display: Option<String>,
+    /// Read the host-issued private parent grant from the anonymous stdin pipe.
+    #[arg(long, hide = true, requires = "display")]
+    private_display: bool,
     /// The window that opened this one: a drag past this display's edge is
     /// handed to the window showing the display the mouse is over.
     #[arg(long)]
@@ -316,8 +319,13 @@ fn status(s: &str) {
 
 /// The session's own key and its device proof (see `ident`).
 fn session_key(a: &ViewArgs) -> Result<(SecretKey, String)> {
+    let mut lines = std::io::stdin().lines();
+    if a.private_display {
+        let grant = lines.next().transpose()?.ok_or_else(|| anyhow!("missing private display grant"))?;
+        if grant.parse::<EndpointId>().is_err() { bail!("invalid private display grant"); }
+        CHILD_GRANT.set(grant).map_err(|_| anyhow!("private child was already initialized"))?;
+    }
     if a.proof_stdin {
-        let mut lines = std::io::stdin().lines();
         let mut next = || lines.next().transpose().ok().flatten().unwrap_or_default();
         let (hex, proof) = (next(), next());
         let bytes: Vec<u8> = (0..hex.trim().len() / 2)
@@ -342,6 +350,13 @@ fn hello_vdisplay(device: &str, read_only: bool) -> crate::proto::VdisplayHello 
     hello
 }
 
+fn desktop_hello(caps: u8, proof: String, quality: crate::proto::Quality, vdisplay: crate::proto::VdisplayHello) -> Msg {
+    match CHILD_GRANT.get() {
+        Some(grant) => Msg::PrivateHello { caps, proof, quality, vdisplay, grant: grant.clone() },
+        None => Msg::Hello { caps, proof, quality, vdisplay },
+    }
+}
+
 /// What a window popped out of this one needs to start a session of its own.
 struct DetachSpec {
     device: String,
@@ -361,13 +376,15 @@ static DETACH: std::sync::OnceLock<DetachSpec> = std::sync::OnceLock::new();
 /// `view` process with its own ephemeral session key and proof. Never switches
 /// the main window or hijacks focus to another existing display window.
 pub fn detach_display(display: String, label: String) {
-    if !can_detach_display() || window::privacy_screen() || display.is_empty() {
-        return;
-    }
+    if !can_detach_display() || window::pending_privacy().is_some() || display.is_empty() { return; }
     let (_, monitors) = window::monitors_list();
-    if !monitors.iter().any(|m| m.id == display) {
-        return;
-    }
+    let Some(target) = monitors.iter().find(|m| m.id == display) else { return };
+    let private = if window::privacy_screen() {
+        let permit = PARENT_GRANT.lock().unwrap();
+        let Some((grant, primary)) = permit.as_ref() else { return };
+        if primary == &display || !target.is_virtual || monitors.iter().any(|m| !m.is_virtual) { return; }
+        Some(grant.clone())
+    } else { None };
     // Guard only against accidental rapid double-click while a window for this
     // display is still connecting.
     let mut slots = OPENING.lock().unwrap_or_else(|e| e.into_inner());
@@ -381,7 +398,7 @@ pub fn detach_display(display: String, label: String) {
         .name("pop-out".into())
         .spawn(move || {
             let hold = hold;
-            if let Err(e) = detach_in(&hold.0, &label) {
+            if let Err(e) = detach_in(&hold.0, &label, private.as_deref()) {
                 log!("open a display window: {e:#}");
                 window::mark_failed(&hold.0);
             }
@@ -394,6 +411,12 @@ pub fn detach_display(display: String, label: String) {
 
 static OPENING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static HOST_POPOUTS: AtomicBool = AtomicBool::new(false);
+static CHILD_GRANT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static PARENT_GRANT: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+pub fn private_popout_primary() -> Option<String> {
+    PARENT_GRANT.lock().unwrap().as_ref().map(|(_, primary)| primary.clone())
+}
 
 struct Opening(String);
 impl Drop for Opening {
@@ -455,7 +478,7 @@ fn same_popout_issuer(session: EndpointId, proof: &str, issuer: EndpointId) -> b
     !proof.is_empty() && crate::ident::identify(session, proof).is_ok_and(|id| id == issuer)
 }
 
-fn detach_in(display: &str, label: &str) -> Result<()> {
+fn detach_in(display: &str, label: &str, private_grant: Option<&str>) -> Result<()> {
     use std::io::Write;
     let Some(spec) = DETACH.get() else { bail!("no session to open a window from") };
     use std::os::windows::process::CommandExt;
@@ -478,6 +501,7 @@ fn detach_in(display: &str, label: &str) -> Result<()> {
         spec.key.display().to_string(),
     ];
     args.extend(["--parent".into(), window::this_window().to_string()]);
+    if private_grant.is_some() { args.push("--private-display".into()); }
     if spec.read_only || !window::input() {
         args.push("--view-only".into());
     }
@@ -515,7 +539,7 @@ fn detach_in(display: &str, label: &str) -> Result<()> {
     let mut out = std::fs::File::create(spec.key.with_file_name(name))?;
     let spawned = std::process::Command::new(crate::install::live_exe()?)
         .args(&args)
-        .stdin(if signed.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() })
+        .stdin(if signed.is_some() || private_grant.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() })
         .stdout(std::process::Stdio::from(out.try_clone()?))
         .stderr(std::process::Stdio::from(out.try_clone()?))
         .creation_flags(CREATE_NO_WINDOW)
@@ -527,11 +551,14 @@ fn detach_in(display: &str, label: &str) -> Result<()> {
             return Err(e.into());
         }
     };
-    if let Some((_, key, proof)) = signed {
+    if signed.is_some() || private_grant.is_some() {
         let write_res = (|| -> Result<()> {
-            let mut input = child.stdin.take().ok_or_else(|| anyhow!("missing proof pipe"))?;
-            let hex: String = key.to_bytes().iter().map(|b| format!("{b:02x}")).collect();
-            writeln!(input, "{hex}\n{proof}")?;
+            let mut input = child.stdin.take().ok_or_else(|| anyhow!("missing session pipe"))?;
+            if let Some(grant) = private_grant { writeln!(input, "{grant}")?; }
+            if let Some((_, key, proof)) = signed {
+                let hex: String = key.to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+                writeln!(input, "{hex}\n{proof}")?;
+            }
             Ok(())
         })();
         if let Err(e) = write_res {
@@ -1166,7 +1193,7 @@ fn run_inner(a: &ViewArgs) -> Result<()> {
                 0
             }
             Err(_) => 0,
-        } | crate::proto::CAN_NO_WINDOWS | if a.display.is_some() { crate::proto::CAN_DETACHED_DISPLAY } else { 0 };
+        } | crate::proto::CAN_NO_WINDOWS | if a.display.is_some() { crate::proto::CAN_DETACHED_DISPLAY } else { crate::proto::CAN_PRIVATE_POPOUT };
         run_connected(&rt, a, Route { link, ep: ep.clone(), target, relay_only }, &conn, t_start, caps, proof)
     });
     rt.block_on(async {
@@ -1388,7 +1415,12 @@ fn spawn_ctrl_read(
                     log!("virtual display error: {message}");
                     window::set_vdisplay_error(message);
                 }
+                Msg::PrivatePopout { grant, primary } if !window::detached() && window::privacy_screen() => {
+                    *PARENT_GRANT.lock().unwrap() = Some((grant, primary));
+                    toolbar::refresh();
+                }
                 Msg::PrivacyScreenState { on, error, allowed } => {
+                    *PARENT_GRANT.lock().unwrap() = None;
                     if !error.is_empty() {
                         log!("privacy screen error: {error}");
                     } else {
@@ -1639,12 +1671,7 @@ fn run_connected(
         let streams = match rt.block_on(conn.open_bi()) {
             Ok((mut send, recv)) => {
                 let choice = crate::quality::choice();
-                let hello = Msg::Hello {
-                    caps,
-                    proof: proof.clone(),
-                    quality: choice.quality(init_screen),
-                    vdisplay: hello_vdisplay(&id, a.view_only),
-                };
+                let hello = desktop_hello(caps, proof.clone(), choice.quality(init_screen), hello_vdisplay(&id, a.view_only));
                 match rt.block_on(async {
                     send.write_all(&hello.encode()).await?;
                     if primary { send.write_all(&Msg::Audio(crate::audio::config::choice()).encode()).await } else { Ok(()) }
@@ -1852,6 +1879,7 @@ fn run_connected(
                     Ok(want) => {
                         log!("route: {}; connecting again", if want { "relay only" } else { "auto" });
                         HOST_POPOUTS.store(false, Ordering::Release);
+                        *PARENT_GRANT.lock().unwrap() = None;
                         sh.reconnecting.store(true, Ordering::SeqCst);
                         status("connecting");
                         crate::toolbar::update(
@@ -1915,6 +1943,7 @@ fn run_connected(
                             }
                         };
                         HOST_POPOUTS.store(false, Ordering::Release);
+                        *PARENT_GRANT.lock().unwrap() = None;
                         sh.reconnecting.store(true, Ordering::SeqCst);
                         status("connecting");
                         crate::toolbar::update(crate::toolbar::Tone::Fair, text.into(), vec![], true);
@@ -2009,12 +2038,7 @@ fn run_connected(
                         s => s,
                     };
                     let quality = choice.quality(screen);
-                    let hello = Msg::Hello {
-                        caps,
-                        proof: proof.clone(),
-                        quality,
-                        vdisplay: hello_vdisplay(&dev_id, view_only),
-                    };
+                    let hello = desktop_hello(caps, proof.clone(), quality, hello_vdisplay(&dev_id, view_only));
                     if let Err(e) = async {
                         new_send.write_all(&hello.encode()).await?;
                         if primary { new_send.write_all(&Msg::Audio(crate::audio::config::choice()).encode()).await } else { Ok(()) }
