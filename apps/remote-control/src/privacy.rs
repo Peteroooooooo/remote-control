@@ -206,12 +206,27 @@ struct ActivePrivacy {
     lock_failed: bool,
 }
 
+pub(crate) const RESTORE_INCOMPLETE: &[u8] = b"privacy display restore incomplete";
+
+pub(crate) fn restore_incomplete() -> &'static str {
+    tr("屏幕布局尚未恢复，远程画面已停止；请重新连接以重试",
+       "Display restore incomplete. Remote video stopped; reconnect to retry")
+}
+
+#[derive(Clone)]
+struct PendingRestore {
+    owner: Option<String>, // None only for recovery after a process restart.
+    target: Option<String>,
+    lock_first: bool,
+}
+
 struct Inner {
     recovery_file: PathBuf,
     service: bool,
     vdisplay: Option<VirtualDisplayManager>,
     op_lock: Mutex<()>,
     state: Mutex<Option<ActivePrivacy>>,
+    recovery: Mutex<Option<PendingRestore>>,
     pending_lock_peer: Mutex<Option<String>>,
     grace_gen: AtomicU64,
 }
@@ -231,18 +246,53 @@ impl PrivacyController {
                 vdisplay,
                 op_lock: Mutex::new(()),
                 state: Mutex::new(None),
+                recovery: Mutex::new(None),
                 pending_lock_peer: Mutex::new(None),
                 grace_gen: AtomicU64::new(0),
             }),
         };
         if !cfg!(test) && let Err(e) = ctrl.recover_if_needed() {
+            ctrl.mark_restore_pending(None, None, true);
             log!("privacy: retained recovery file: {e:#}");
         }
         ctrl
     }
 
     pub fn is_active(&self) -> bool {
-        self.inner.state.lock().unwrap().is_some()
+        self.inner.state.lock().unwrap().is_some() || self.is_recovering()
+    }
+
+    fn is_recovering(&self) -> bool {
+        self.inner.recovery.lock().unwrap().is_some()
+    }
+
+    fn mark_restore_pending(&self, owner: Option<String>, target: Option<String>, lock_first: bool) {
+        *self.inner.recovery.lock().unwrap() = Some(PendingRestore { owner, target, lock_first });
+        crate::host::stop_desktops_for_recovery();
+    }
+
+    /// A new authenticated primary may retry its own interrupted restore. No
+    /// desktop producer starts until restoration has been positively verified.
+    pub(crate) fn prepare_primary(&self, peer: &str, trusted: bool) -> Result<bool> {
+        let _op = self.inner.op_lock.lock().unwrap();
+        let pending = self.inner.recovery.lock().unwrap().clone();
+        if let Some(p) = pending {
+            if !trusted || p.owner.as_deref().is_some_and(|id| id != peer) {
+                bail!("{}", restore_incomplete());
+            }
+            self.retry_recovery(p.lock_first)?;
+        }
+        if self.inner.state.lock().unwrap().as_ref().is_some_and(|a| a.owner_peer_id != peer) {
+            bail!("{}", tr("另一台设备正在使用隐私屏", "Privacy screen belongs to a different controller"));
+        }
+        Ok(self.on_peer_connected(peer))
+    }
+
+    fn retry_recovery(&self, lock_first: bool) -> Result<()> {
+        if lock_first && !lock_workstation_and_wait(self.inner.service) {
+            bail!("{}: Windows lock not confirmed", restore_incomplete());
+        }
+        self.recover_if_needed().map_err(|e| anyhow!("{}: {e:#}", restore_incomplete()))
     }
 
     /// The background reconciler must not change topology during a privacy operation.
@@ -302,7 +352,7 @@ impl PrivacyController {
         let _op = self.inner.op_lock.try_lock().map_err(|_| LayoutNotReady)?;
         let state = self.inner.state.lock().unwrap();
         match (state.as_ref(), grant) {
-            (None, None) => register(None),
+            (None, None) if self.inner.recovery.lock().unwrap().is_none() => register(None),
             (Some(a), Some(token)) => {
                 let (parent, expected) = a.popout_parent.as_ref().ok_or(crate::monitors::DisplayUnavailable)?;
                 if !private_sibling_allowed(!a.lock_failed, &a.owner_peer_id, peer,
@@ -334,6 +384,9 @@ impl PrivacyController {
     fn recover_if_needed(&self) -> Result<()> {
         let path = &self.inner.recovery_file;
         if !path.try_exists()? {
+            if self.inner.recovery.lock().unwrap().is_some() {
+                bail!("隐私屏的原布局记录丢失 / Original display recovery record is missing");
+            }
             return Ok(());
         }
         log!("privacy: found stale recovery file {}; restoring physical displays", path.display());
@@ -356,6 +409,7 @@ impl PrivacyController {
         }
         drop(pause);
         self.clear_recovery_file();
+        *self.inner.recovery.lock().unwrap() = None;
         desktop_icons::schedule_restore_when_unlocked(recovered_icons, true);
         Ok(())
     }
@@ -406,6 +460,7 @@ impl PrivacyController {
     /// Returns the active virtual display's stable ID so capture can select it.
     pub fn enable(&self, peer_id: &str, peer_name: &str, preferred: Option<VdisplaySpec>, close_detached: impl FnOnce()) -> Result<String> {
         let _op = self.inner.op_lock.lock().unwrap();
+        if self.inner.recovery.lock().unwrap().is_some() { bail!("{}", restore_incomplete()); }
         if let Some(active) = self.inner.state.lock().unwrap().as_ref() {
             if active.owner_peer_id == peer_id {
                 // Cancel any pending grace timer if re-enabled.
@@ -529,8 +584,10 @@ impl PrivacyController {
             if let Err(e) = disable_physical_keep_virtual(&target_vd, &all_vdisps) {
                 // Even a failed topology change can leave Windows part-way through it.
                 // Verify before discarding the only copy of the pre-privacy layout.
-                self.restore_after_privacy(had_physical, &saved_paths, &saved_modes, created_vdisp_id.as_deref())
-                    .map_err(|restore_err| anyhow!("{e:#}; {restore_err:#}"))?;
+                if let Err(restore_err) = self.restore_after_privacy(had_physical, &saved_paths, &saved_modes, created_vdisp_id.as_deref()) {
+                    self.mark_restore_pending(Some(peer_id.to_owned()), Some(target_vd.id.clone()), false);
+                    bail!("{}: {e:#}; {restore_err:#}", restore_incomplete());
+                }
                 self.clear_recovery_file();
                 drop(auto_guard_pause);
                 desktop_icons::schedule_restore_when_unlocked(icon_snap, true);
@@ -584,9 +641,36 @@ impl PrivacyController {
     ///   FIRST so the unlocked desktop is never exposed on the physical monitor.
     pub fn disable(&self, lock_first: bool) -> Result<()> {
         let _op = self.inner.op_lock.lock().unwrap();
+        self.disable_locked(lock_first)
+    }
+
+    pub fn disable_from_peer(&self, peer: &str) -> Result<()> {
+        let _op = self.inner.op_lock.lock().unwrap();
+        if self.inner.state.lock().unwrap().as_ref().is_some_and(|a| a.owner_peer_id != peer)
+            || self.inner.recovery.lock().unwrap().as_ref().is_some_and(|p| p.owner.as_deref() != Some(peer)) {
+            bail!("仅原主控可关闭隐私屏 / Only the owning controller may disable privacy screen");
+        }
+        self.disable_locked(false)
+    }
+
+    fn disable_locked(&self, lock_first: bool) -> Result<()> {
         crate::host::close_private_popouts();
+        let required_lock = self.inner.recovery.lock().unwrap().as_mut().map(|p| {
+            p.lock_first |= lock_first;
+            p.lock_first
+        });
+        if let Some(required) = required_lock { return self.retry_recovery(required); }
         let epoch = self.inner.grace_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let Some(mut active) = self.inner.state.lock().unwrap().take() else {
+        let mut state = self.inner.state.lock().unwrap();
+        let active = state.take();
+        if let Some(a) = &active {
+            // Publish the restriction before unlocking state: readers must not see OFF mid-restore.
+            *self.inner.recovery.lock().unwrap() = Some(PendingRestore {
+                owner: Some(a.owner_peer_id.clone()), target: Some(a.target_vdisp_id.clone()), lock_first,
+            });
+        }
+        drop(state);
+        let Some(mut active) = active else {
             if lock_first && self.inner.recovery_file.try_exists()? && !lock_workstation_and_wait(self.inner.service) {
                 bail!("未确认 Windows 已锁定，未执行显示恢复");
             }
@@ -600,6 +684,7 @@ impl PrivacyController {
                 log!("privacy: could not confirm the workstation lock; keeping physical displays off");
                 active.lock_failed = true;
                 *self.inner.state.lock().unwrap() = Some(active);
+                *self.inner.recovery.lock().unwrap() = None; // lock failed before touching the layout
                 bail!(
                     "{}",
                     tr(
@@ -625,6 +710,7 @@ impl PrivacyController {
         drop(active.auto_guard_pause.take());
         if let Err(e) = res {
             log!("privacy: {e:#}; retaining original layout for retry");
+            crate::host::stop_desktops_for_recovery();
             if should_spawn_unlock_restore(false, active.had_physical, lock_first) {
                 // Never let an old unlock watcher alter a newer privacy session.
                 let ctrl = self.clone();
@@ -633,7 +719,7 @@ impl PrivacyController {
                     while Instant::now() < deadline && ctrl.inner.grace_gen.load(Ordering::SeqCst) == epoch {
                         if crate::desktop::user_desktop_shown() {
                             let _op = ctrl.inner.op_lock.lock().unwrap();
-                            if ctrl.inner.grace_gen.load(Ordering::SeqCst) == epoch && !ctrl.is_active()
+                            if ctrl.inner.grace_gen.load(Ordering::SeqCst) == epoch && ctrl.is_recovering()
                                 && let Err(e) = ctrl.recover_if_needed() {
                                 log!("privacy: recover on unlock failed: {e:#}");
                             }
@@ -643,10 +729,11 @@ impl PrivacyController {
                     }
                 });
             }
-            return Err(e);
+            return Err(anyhow!("{}: {e:#}", restore_incomplete()));
         }
 
         self.clear_recovery_file();
+        *self.inner.recovery.lock().unwrap() = None;
         desktop_icons::schedule_restore_when_unlocked(active.icon_snap.take(), true);
 
         log!("privacy: disabled and displays restored");
@@ -655,6 +742,7 @@ impl PrivacyController {
 
     pub fn protected_display(&self) -> Option<String> {
         self.inner.state.lock().unwrap().as_ref().map(|a| a.target_vdisp_id.clone())
+            .or_else(|| self.inner.recovery.lock().unwrap().as_ref().and_then(|p| p.target.clone()))
     }
 
     fn check_display_close(&self, vd: &VirtualDisplayManager, id: &str) -> Result<()> {
@@ -817,8 +905,11 @@ impl PrivacyController {
     /// Called when the node/service stops. On OS shutdown/reboot (`os_shutdown`),
     /// restores displays and removes the recovery marker without locking.
     pub fn shutdown(&self, os_shutdown: bool) {
-        if self.is_active() {
-            let _ = self.disable(!os_shutdown);
+        let _op = self.inner.op_lock.lock().unwrap();
+        if os_shutdown && self.is_recovering() {
+            let _ = self.recover_if_needed(); // Windows itself is shutting down; no session can resume.
+        } else if self.is_active() {
+            let _ = self.disable_locked(!os_shutdown);
         }
     }
 }
@@ -1457,6 +1548,33 @@ mod tests {
         assert!(p.admit_detached("owner", "screen-b", None, |_| panic!("transition")).is_err());
         drop(guard);
         p.admit_detached("owner", "screen-b", None, |private| assert!(private.is_none())).unwrap();
+    }
+
+    #[test]
+    fn restore_recovery_preserves_owner_and_retries_verified_headless_marker() {
+        let dir = std::env::temp_dir().join(format!("rc-restore-test-{}", iroh::SecretKey::generate().public()));
+        std::fs::create_dir(&dir).unwrap();
+        let p = PrivacyController::new(dir.join("device.key"), false, None);
+        *p.inner.recovery.lock().unwrap() = Some(PendingRestore {
+            owner: Some("owner".into()), target: Some("virtual-a".into()), lock_first: false,
+        });
+        assert!(p.is_active());
+        assert_eq!(p.protected_display().as_deref(), Some("virtual-a"));
+        assert!(p.prepare_primary("other", true).is_err());
+        assert!(p.prepare_primary("owner", false).is_err());
+        assert!(p.admit_with_topology("owner", "virtual-b", None, || Ok(()), |_| unreachable!()).is_err());
+        assert!(p.prepare_primary("owner", true).is_err()); // missing marker is not a successful restore
+        assert!(p.is_active());
+
+        // Synthetic headless snapshot: no CCD call, driver, lock, input hooks or icon restore.
+        let marker = RecoveryMarker { version: 1, had_physical: false, created_vdisp_id: None,
+            paths_hex: String::new(), modes_hex: String::new(), icon_snap: None };
+        std::fs::write(&p.inner.recovery_file, serde_json::to_vec(&marker).unwrap()).unwrap();
+        assert!(!p.prepare_primary("owner", true).unwrap());
+        assert!(!p.is_active());
+        assert!(p.permits_detached_display());
+        assert!(!p.inner.recovery_file.exists());
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

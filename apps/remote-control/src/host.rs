@@ -248,6 +248,16 @@ fn close_detached_for_privacy() {
     }
 }
 
+/// Display recovery can invalidate every desktop capture source, including
+/// another primary already starting. Keep unrelated terminal/file services up.
+pub(crate) fn stop_desktops_for_recovery() {
+    let ids: Vec<_> = PEER_SESSIONS.lock().unwrap().active.iter().map(|(id, _, _)| *id).collect();
+    for conn in SESSIONS.lock().unwrap().iter().filter(|c| ids.contains(&c.stable_id())) {
+        conn.close(crate::proto::CLOSE_DISPLAY_UNAVAILABLE.into(), crate::privacy::RESTORE_INCOMPLETE);
+    }
+    close_private_popouts();
+}
+
 pub(crate) fn close_private_popouts() {
     close_matching_private_popouts(|entry| entry.private);
 }
@@ -472,9 +482,9 @@ fn private_target_ready(target: Option<&str>, monitors: &[crate::proto::MonitorD
     target.is_some_and(|id| crate::monitors::private_index(monitors, id).is_ok())
 }
 
-async fn refuse_private_start(conn: &Connection, send: &mut SendStream, reason: String, allowed: bool) -> Result<()> {
+async fn refuse_private_start(conn: &Connection, send: &mut SendStream, reason: String, allowed: bool, restricted: bool) -> Result<()> {
     log!("privacy: refusing session before capture: {reason}");
-    let msg = Msg::PrivacyScreenState { on: false, error: reason.clone(), allowed };
+    let msg = Msg::PrivacyScreenState { on: restricted, error: reason.clone(), allowed };
     // An immediate QUIC close can discard the detailed control message. Finish the
     // stream and give the peer a bounded chance to ACK it before the terminal close.
     let _ = tokio::time::timeout(Duration::from_secs(2), async {
@@ -536,17 +546,22 @@ async fn stream(
     let read_only = vdisp_hello.read_only;
     let allow_privacy = shared_services && allow_privacy && !read_only;
 
+    let active_for_peer = if shared_services {
+        let (p, peer) = (privacy.clone(), peer_id.clone());
+        let prepared = tokio::task::spawn_blocking(move || p.prepare_primary(&peer, allow_privacy)).await;
+        match prepared {
+            Ok(Ok(active)) => active,
+            Ok(Err(e)) => return refuse_private_start(conn, &mut send, format!("{e:#}"), allow_privacy, true).await,
+            Err(e) => return refuse_private_start(conn, &mut send, format!("internal error: {e}"), allow_privacy, true).await,
+        }
+    } else {
+        if private_grant.is_none() && !privacy.is_active() { privacy.on_peer_connected(&peer_id); }
+        false
+    };
     crate::monitors::set_vdisplay_manager(&sh.monitors, vdisplay.clone());
     if private_grant.is_none() && let Some(vd) = &vdisplay {
         vd.on_peer_connected(&peer_id);
     }
-    let active_for_peer = if shared_services {
-        privacy.on_peer_connected(&peer_id)
-    } else {
-        // Original non-private pop-outs can still cancel their peer's pending standalone lock.
-        if private_grant.is_none() && !privacy.is_active() { privacy.on_peer_connected(&peer_id); }
-        false
-    };
     // Read-only and detached clients may echo the saved preference; neither can enable it.
     let auto_privacy = shared_services && !read_only && vdisp_hello.auto_privacy;
     let needs_private_target = auto_privacy || active_for_peer || private_grant.is_some();
@@ -576,15 +591,15 @@ async fn stream(
     let privacy_target_id = if auto_privacy {
         if !allow_privacy {
             let reason = crate::i18n::tr("仅免确认设备可自动开启隐私屏", "Only auto-accept devices can start a private session");
-            return refuse_private_start(conn, &mut send, reason.into(), false).await;
+            return refuse_private_start(conn, &mut send, reason.into(), false, privacy.is_active()).await;
         }
         let p = privacy.clone();
         let cid = peer_id.clone();
         let pname = peer_name.clone();
         match tokio::task::spawn_blocking(move || p.enable(&cid, &pname, preferred_spec, close_detached_for_privacy)).await {
             Ok(Ok(target)) => Some(target),
-            Ok(Err(e)) => return refuse_private_start(conn, &mut send, format!("{e:#}"), true).await,
-            Err(e) => return refuse_private_start(conn, &mut send, format!("internal error: {e}"), true).await,
+            Ok(Err(e)) => return refuse_private_start(conn, &mut send, format!("{e:#}"), true, privacy.is_active()).await,
+            Err(e) => return refuse_private_start(conn, &mut send, format!("internal error: {e}"), true, privacy.is_active()).await,
         }
     } else if private_grant.is_some() {
         Some(vdisp_hello.last_display_id.clone())
@@ -628,7 +643,7 @@ async fn stream(
             "未确认隐私虚拟屏已就绪且物理屏已关闭，已停止连接",
             "Could not confirm the private display and that all physical displays are off; session stopped",
         );
-        return refuse_private_start(conn, &mut send, reason.into(), allow_privacy).await;
+        return refuse_private_start(conn, &mut send, reason.into(), allow_privacy, privacy.is_active()).await;
     }
     let last_id = vdisp_hello.last_display_id.as_str();
     if !shared_services {
@@ -1492,7 +1507,7 @@ async fn control_loop(
                 } else {
                     let state = sh.clone();
                     let res = tokio::task::spawn_blocking(move || {
-                        state.monitors.restore_privacy(|| p.disable(false))
+                        state.monitors.restore_privacy(|| p.disable_from_peer(&cid))
                     }).await;
                     match res {
                         Ok(Ok(())) => {
