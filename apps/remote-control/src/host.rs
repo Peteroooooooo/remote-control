@@ -548,7 +548,7 @@ async fn stream(
             DetachedLease::register(&child, &p, &peer, &target, grant.as_deref(), sh, wtx)).await? {
             Ok(lease) => Some(lease),
             Err(e) if e.is::<crate::privacy::LayoutNotReady>() && private_grant.is_some() =>
-                return refuse_private_start(conn, &mut send, e.to_string(), false).await,
+                return refuse_private_start(conn, &mut send, e.to_string(), false, true).await,
             Err(e) => { close_detached(conn); return Err(e); }
         }
     } else { None };
