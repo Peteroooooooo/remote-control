@@ -96,6 +96,8 @@ pub const CAN_NO_WINDOWS: u8 = 4;
 pub const CAN_DETACHED_DISPLAY: u8 = 8;
 /// Viewer can receive an explicit, session-bound headless privacy pop-out grant.
 pub const CAN_PRIVATE_POPOUT: u8 = 16;
+/// This viewer understands the host-to-viewer RelativeMouse hint (tag 35).
+pub const CAN_RELATIVE_MOUSE: u8 = 32;
 /// Info.streaming flags byte: this host understands CAN_DETACHED_DISPLAY.
 pub const INFO_DETACHED_DISPLAY_SUPPORTED: u8 = 4;
 pub const INFO_PRIVATE_PRIMARY_SWITCH: u8 = 8;
@@ -472,6 +474,9 @@ pub enum Msg {
     CursorMeta { kind: u8 },
     /// Host -> viewer: host physical cursor moved locally on the streamed display (`0..=65535`).
     CursorPos { visible: bool, x: u16, y: u16 },
+    /// Host -> viewer: host detected a foreground pointer-locked/confined hidden cursor
+    /// on the streamed display (`true` enter relative mouse, `false` exit).
+    RelativeMouse { active: bool },
     /// Either way: the sender's clipboard changed (its copy `seq`, made after
     /// hearing of the receiver's copy `seen`); the data follows on its own stream.
     ClipOffer { seq: u32, seen: u32, format: u8, bytes: u32 },
@@ -852,6 +857,7 @@ impl Msg {
             Msg::CursorHidden => 32,
             Msg::CursorMeta { .. } => 33,
             Msg::CursorPos { .. } => 34,
+            Msg::RelativeMouse { .. } => 35,
             Msg::TextInput { .. } => 40,
             Msg::Pen { .. } => 44,
             Msg::MouseDelta { .. } => 45,
@@ -957,6 +963,9 @@ impl Msg {
             }
             Msg::CursorPos { visible, x, y } => {
                 w.u8(*visible as u8).u16(*x).u16(*y);
+            }
+            Msg::RelativeMouse { active } => {
+                w.u8(*active as u8);
             }
             Msg::ReleaseAll
             | Msg::RequestKeyframe
@@ -1200,6 +1209,7 @@ impl Msg {
             32 => Msg::CursorHidden,
             33 => Msg::CursorMeta { kind: r.u8()? },
             34 => Msg::CursorPos { visible: r.u8()? != 0, x: r.u16()?, y: r.u16()? },
+            35 => Msg::RelativeMouse { active: r.u8()? != 0 },
             40 => Msg::TextInput { text: r.long_str()? },
             44 => Msg::Pen {
                 phase: r.u8()?,
@@ -1383,6 +1393,8 @@ mod tests {
             Msg::CursorMeta { kind: 2 },
             Msg::CursorPos { visible: true, x: 1024, y: 2048 },
             Msg::CursorPos { visible: false, x: 0, y: 0 },
+            Msg::RelativeMouse { active: true },
+            Msg::RelativeMouse { active: false },
             Msg::ClipOffer { seq: 9, seen: 4, format: 2, bytes: 1 << 24 },
             Msg::MeetHi { name: "书房".into(), home: "https://aps1-1.relay.n0.iroh.link./".into(), token: None, event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP, version: "1.0.4".into(), direct_wan_candidates: Vec::new() },
             Msg::MeetHi { name: "x".repeat(200), home: String::new(), token: Some([7; 8]), event: 2, platform: PLATFORM_ANDROID, form: FORM_TABLET, version: String::new(), direct_wan_candidates: Vec::new() },
