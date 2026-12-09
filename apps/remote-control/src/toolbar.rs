@@ -2435,8 +2435,8 @@ fn resolve_monitor_row(list: &[MonitorDesc], old_index: usize, id: &str) -> Opti
 }
 
 fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &Pal) -> MonLayout {
-    let popouts_enabled = !window::detached() && crate::view::can_detach_display();
-    monitor_menu_layout_inner(px, st, look, pal, popouts_enabled)
+    let popouts_supported = !window::detached() && crate::view::can_detach_display();
+    monitor_menu_layout_inner(px, st, look, pal, popouts_supported)
 }
 
 fn monitor_menu_layout_inner(
@@ -2444,8 +2444,9 @@ fn monitor_menu_layout_inner(
     st: &State,
     look: &Look,
     pal: &Pal,
-    popouts_enabled: bool,
+    popouts_supported: bool,
 ) -> MonLayout {
+    let popouts_enabled = popouts_supported && !look.privacy_screen;
     let mut c = Canvas::offscreen(1, 1, rgb(pal.pop_bg));
     let f = c.font(px(13), false);
     let f_sm = c.font(px(12), false);
@@ -2574,6 +2575,20 @@ fn monitor_menu_layout_inner(
             font: MonFont::Small,
         });
         y += bh + px(6);
+    }
+
+    if popouts_supported && look.privacy_screen && look.monitor_list.len() > 1
+        && st.mon_view == MonView::List
+    {
+        let h = px(24);
+        elems.push(MonElem::Text {
+            r: rect(pad + px(8), y, w - pad - px(8), y + h),
+            text: tr("隐私屏开启时，不能在新窗口打开屏幕", "Pop-out is unavailable while privacy screen is on").into(),
+            color: pal.text,
+            center: false,
+            font: MonFont::Small,
+        });
+        y += h;
     }
 
     let virt_count = look.monitor_list.iter().filter(|m| m.is_virtual).count();
@@ -5694,6 +5709,24 @@ mod tests {
             .collect();
         assert_eq!(detach_xs.len(), 3, "every display row gets a pop-out button");
         assert!(detach_xs.windows(2).all(|w| w[0] == w[1]), "pop-out buttons must align in one column: {detach_xs:?}");
+    }
+
+    #[test]
+    fn popouts_follow_confirmed_privacy_state() {
+        let st = test_state();
+        let mut look = test_look();
+        look.monitor_list.retain(|m| m.is_virtual);
+        assert_eq!(look.monitor_list.len(), 2);
+        let px = |v: i32| v;
+        let notice = tr("隐私屏开启时，不能在新窗口打开屏幕", "Pop-out is unavailable while privacy screen is on");
+        for on in [false, true, false] {
+            look.privacy_screen = on;
+            let layout = monitor_menu_layout_inner(&px, &st, &look, &PAL_DARK, true);
+            assert_eq!(layout.elems.iter().any(|e| matches!(e, MonElem::Text { text, .. } if text == notice)), on);
+            let hits = paint_hits(&layout, &st);
+            assert_eq!(hits.iter().any(|(a, _)| matches!(a, MonAction::Detach(_, _))), !on);
+            assert!(hits.iter().any(|(a, _)| matches!(a, MonAction::SelectMonitor(_, _))));
+        }
     }
 
     #[test]

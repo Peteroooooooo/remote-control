@@ -361,7 +361,7 @@ static DETACH: std::sync::OnceLock<DetachSpec> = std::sync::OnceLock::new();
 /// `view` process with its own ephemeral session key and proof. Never switches
 /// the main window or hijacks focus to another existing display window.
 pub fn detach_display(display: String, label: String) {
-    if !can_detach_display() || display.is_empty() {
+    if !can_detach_display() || window::privacy_screen() || display.is_empty() {
         return;
     }
     let (_, monitors) = window::monitors_list();
