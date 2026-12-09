@@ -388,8 +388,11 @@ pub fn on_own_link(ip: IpAddr) -> bool {
     static NETS: std::sync::Mutex<Option<(std::time::Instant, Vec<(std::net::Ipv6Addr, u8)>)>> = std::sync::Mutex::new(None);
     let mut nets = NETS.lock().unwrap();
     if nets.as_ref().is_none_or(|(t, _)| t.elapsed() > Duration::from_secs(5)) {
-        let list = netdev::get_interfaces()
-            .into_iter()
+        #[cfg(windows)]
+        let interfaces = netdev_snapshot::address_snapshot();
+        #[cfg(not(windows))]
+        let interfaces = netdev::get_interfaces();
+        let list = interfaces.into_iter()
             .filter(|i| i.is_up() && !i.is_loopback())
             .flat_map(|i| i.ipv6.into_iter().map(|n| (n.addr(), n.prefix_len())))
             .filter(|(a, len)| (a.segments()[0] & 0xe000) == 0x2000 && (48..=64).contains(len))

@@ -49,14 +49,16 @@ pub(super) fn default_route_name(ifaces: &[netdev::Interface]) -> Option<String>
             if family != AF_INET && family != AF_INET6 {
                 return None;
             }
-            let iface = ifaces.iter().find(|i| i.index == row.InterfaceIndex && i.flags & 1 != 0)?;
+            let iface = ifaces.iter().find(|i| i.index == row.InterfaceIndex && i.is_up())?;
             let mut ip_iface = MIB_IPINTERFACE_ROW {
                 Family: family,
                 InterfaceLuid: row.InterfaceLuid,
                 ..Default::default()
             };
             // SAFETY: row is initialized with the family and interface LUID required by IP Helper.
-            if unsafe { GetIpInterfaceEntry(&mut ip_iface) } != NO_ERROR {
+            if unsafe { GetIpInterfaceEntry(&mut ip_iface) } != NO_ERROR
+                || ip_iface.DisableDefaultRoutes
+            {
                 return None;
             }
             Some((rank(family == AF_INET6, row.Metric, ip_iface.Metric, row.InterfaceIndex), &iface.name))
