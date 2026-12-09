@@ -394,6 +394,8 @@ fn snap_dpi(target: u16) -> u16 {
 
 struct State {
     displays: Vec<VirtualDisplayInfo>,
+    // Driver acknowledged removal; keep the slot reserved pending Windows' topology update.
+    closing: Vec<GUID>,
     config: PersistentConfig,
     /// `Some(Installing)` or `Some(Failed(_))` overrides live probe; `None` probes driver live.
     driver_override: Option<DriverState>,
@@ -453,6 +455,7 @@ impl VirtualDisplayManager {
             op_lock: Mutex::new(()),
             state: Mutex::new(State {
                 displays: Vec::new(),
+                closing: Vec::new(),
                 config,
                 driver_override: None,
                 driver_probe_cache: None,
@@ -699,7 +702,7 @@ impl VirtualDisplayManager {
 
         let plan = {
             let st = self.inner.state.lock().unwrap();
-            plan_reconcile(&st.displays, &st.config.displays, &active_paths)
+            plan_reconcile(&st.displays, &st.config.displays, &active_paths, &st.closing)
         };
         if plan.is_empty() {
             return Ok(ReconcileReport::default());
@@ -1018,11 +1021,10 @@ impl VirtualDisplayManager {
             .find(|d| d.id.eq_ignore_ascii_case(id)).cloned();
         let Some(item) = item else { return Ok(()) };
         if item.kind != DisplayKind::Temporary { bail!("拒绝移除非临时隐私屏: {id}"); }
-        sudo_remove_display(item.guid).context("关闭临时隐私屏失败 / Could not remove temporary privacy display")?;
-        wait_path_removed(item.adapter_luid, item.target_id, Duration::from_millis(1500));
-        self.inner.state.lock().unwrap().displays.retain(|d| d.id != item.id);
+        close_live_display(&self.inner.state, &self.inner.config_path, id,
+            |d| sudo_remove_display(d.guid).context("关闭临时隐私屏失败 / Could not remove temporary privacy display"),
+            confirm_path_removed, || self.notify())?;
         log!("vdisplay: closed temporary privacy display {}", item.id);
-        self.notify();
         Ok(())
     }
 
@@ -1045,14 +1047,14 @@ impl VirtualDisplayManager {
     }
 
     fn close_by_id_locked(&self, id: &str) -> Result<VirtualDisplayInfo> {
-        close_live_display(&self.inner.state, &self.inner.config_path, id, |item| {
-            let icon_snap = crate::desktop_icons::capture();
-            sudo_remove_display(item.guid).context("驱动未能关闭虚拟屏 / Driver could not close display")?;
-            wait_path_removed(item.adapter_luid, item.target_id, Duration::from_millis(1500));
-            crate::desktop_icons::schedule_restore(icon_snap);
-            log!("vdisplay: closed slot {} ({}) {}", item.slot, item.id, item.device_name);
-            Ok(())
-        }, || self.notify())
+        let mut icons = None;
+        let removed = close_live_display(&self.inner.state, &self.inner.config_path, id, |item| {
+            icons = crate::desktop_icons::capture();
+            sudo_remove_display(item.guid).context("驱动未能关闭虚拟屏 / Driver could not close display")
+        }, confirm_path_removed, || self.notify())?;
+        crate::desktop_icons::schedule_restore(icons);
+        log!("vdisplay: closed slot {} ({}) {}", removed.slot, removed.id, removed.device_name);
+        Ok(removed)
     }
 
     /// Cancels the 2-minute deletion grace timer for all temporary/auto displays owned by `peer_id`.
@@ -1127,6 +1129,7 @@ impl VirtualDisplayManager {
         let _op = self.inner.op_lock.lock().unwrap();
         let items = {
             let mut st = self.inner.state.lock().unwrap();
+            st.closing.clear();
             let items = std::mem::take(&mut st.displays);
             if clear_persistent_config {
                 st.config.displays.clear();
@@ -1283,12 +1286,17 @@ fn plan_reconcile(
     displays: &[VirtualDisplayInfo],
     saved: &[SavedPersistentDisplay],
     active_paths: &[ActivePath],
+    closing: &[GUID],
 ) -> ReconcilePlan {
     let mut plan = ReconcilePlan::default();
     let mut live_slots: Vec<u8> = Vec::new();
     let mut live_persistent_slots: Vec<u8> = Vec::new();
 
     for d in displays {
+        if closing.contains(&d.guid) {
+            live_slots.push(d.slot); // Never reattach or prune a close awaiting confirmation.
+            continue;
+        }
         if let Some(p) = active_paths
             .iter()
             .find(|p| same_luid(p.adapter_luid, d.adapter_luid) && p.target_id == d.target_id)
@@ -1368,21 +1376,37 @@ fn upsert_persistent_config(st: &mut State, info: &VirtualDisplayInfo, path: &Pa
 /// Caller holds op_lock; never hold the state mutex across the driver call or notification.
 fn close_live_display(
     state: &Mutex<State>, path: &Path, id: &str,
-    remove: impl FnOnce(&VirtualDisplayInfo) -> Result<()>, notify: impl FnOnce(),
+    remove: impl FnOnce(&VirtualDisplayInfo) -> Result<()>,
+    confirm: impl FnOnce(&VirtualDisplayInfo) -> Result<()>, notify: impl FnOnce(),
 ) -> Result<VirtualDisplayInfo> {
-    let item = state.lock().unwrap().displays.iter()
-        .find(|d| d.id.eq_ignore_ascii_case(id)).cloned()
-        .with_context(|| format!("虚拟屏不存在: {id}"))?;
-    remove(&item)?;
-    let saved = {
+    let (item, accepted) = {
+        let st = state.lock().unwrap();
+        let d = st.displays.iter().find(|d| d.id.eq_ignore_ascii_case(id))
+            .with_context(|| format!("虚拟屏不存在: {id}"))?;
+        (d.clone(), st.closing.contains(&d.guid))
+    };
+    if !accepted {
+        remove(&item)?;
+        state.lock().unwrap().closing.push(item.guid);
+    }
+    // Do not resurrect an acknowledged removal on restart. The live record is separate:
+    // even after a successful driver call, it is retained until CCD proves absence.
+    let saved = if item.kind == DisplayKind::Persistent {
+        remove_persistent_config(&mut state.lock().unwrap(), item.slot, path)
+    } else { Ok(None) };
+    confirm(&item)?;
+    if let Err(e) = saved {
+        // The target is gone, but the stored slot could still trigger reconciliation.
+        // Keep its close marker and allow the next click to retry the save.
+        notify();
+        return Err(e.context("虚拟屏已关闭，但未能保存配置 / Display closed, but saving failed"));
+    }
+    {
         let mut st = state.lock().unwrap();
         st.displays.retain(|d| d.id != item.id);
-        if item.kind == DisplayKind::Persistent {
-            remove_persistent_config(&mut st, item.slot, path)
-        } else { Ok(None) }
-    };
-    notify(); // A successful driver removal changes the live list even if saving fails.
-    saved.context("虚拟屏已关闭，但未能保存配置 / Display closed, but saving failed")?;
+        st.closing.retain(|g| *g != item.guid);
+    }
+    notify();
     Ok(item)
 }
 
@@ -2049,11 +2073,25 @@ fn wait_for_extended_path(
     independent_target_path(adapter_luid, target_id).filter(|p| query_display_mode(&p.device_name).is_some())
 }
 
-fn wait_path_removed(adapter_luid: LUID, target_id: u32, timeout: Duration) {
+fn confirm_path_removed(item: &VirtualDisplayInfo) -> Result<()> {
+    wait_path_removed(Duration::from_millis(1500), || {
+        let (paths, _) = query_display_config_raw(QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE)?;
+        Ok(raw_target_present(&paths, item.adapter_luid, item.target_id))
+    })
+}
+
+fn raw_target_present(paths: &[DISPLAYCONFIG_PATH_INFO], luid: LUID, id: u32) -> bool {
+    paths.iter().any(|p| p.targetInfo.id == id && same_luid(p.targetInfo.adapterId, luid))
+}
+
+fn wait_path_removed(timeout: Duration, mut present: impl FnMut() -> Result<bool>) -> Result<()> {
     let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if find_target_path(adapter_luid, target_id).is_none() {
-            return;
+    loop {
+        let observed = present();
+        if matches!(observed, Ok(false)) { return Ok(()) }
+        if Instant::now() >= deadline {
+            observed.context("无法确认虚拟屏是否关闭 / Could not query the active display topology")?;
+            bail!("Windows 仍显示此虚拟屏处于活动状态 / Display is still active");
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -2516,7 +2554,7 @@ mod tests {
         // reconnect/disconnect transitions after the watchdog has taken its snapshot.
         let mgr = VirtualDisplayManager { inner: Arc::new(ManagerInner {
             host_id: String::new(), config_path: PathBuf::new(), op_lock: Mutex::new(()),
-            state: Mutex::new(State { displays: vec![display], config: Default::default(),
+            state: Mutex::new(State { displays: vec![display], closing: vec![], config: Default::default(),
                 driver_override: None, driver_probe_cache: None }),
             on_change: Mutex::new(None), reconcile_guard: Mutex::new(None), stop: AtomicBool::new(false),
             wake: std::sync::Condvar::new(), watchdog: Mutex::new(None),
@@ -2664,7 +2702,7 @@ mod tests {
             target_id: 263,
         }];
 
-        let plan = plan_reconcile(&displays, &saved, &active_paths);
+        let plan = plan_reconcile(&displays, &saved, &active_paths, &[]);
         assert_eq!(plan.name_updates, vec![("p3".into(), r"\\.\DISPLAY22".into())]);
         assert_eq!(plan.prune_ephemeral_ids, vec!["t4".to_string()]);
         assert_eq!(
@@ -2674,6 +2712,56 @@ mod tests {
                 SavedPersistentDisplay { slot: 2, width: 2560, height: 1440, hz: 120, dpi_percent: 125 },
             ]
         );
+    }
+
+    #[test]
+    fn raw_close_confirmation_distinguishes_absence_from_visibility_or_query_failure() {
+        let luid = LUID { LowPart: 4, HighPart: 7 };
+        let mut path = DISPLAYCONFIG_PATH_INFO::default(); // no display name lookup
+        path.targetInfo.adapterId = luid;
+        path.targetInfo.id = 17;
+        let paths = [path];
+        assert!(raw_target_present(&paths, luid, 17));
+        assert!(!raw_target_present(&paths, luid, 18));
+        assert!(!raw_target_present(&paths, LUID { LowPart: 4, HighPart: 8 }, 17));
+        assert!(wait_path_removed(Duration::ZERO, || Ok(false)).is_ok());
+        assert!(wait_path_removed(Duration::ZERO, || Ok(true)).unwrap_err().to_string().contains("still active"));
+        let err = wait_path_removed(Duration::ZERO, || bail!("injected CCD error")).unwrap_err();
+        assert!(format!("{err:#}").contains("injected CCD error"));
+    }
+
+    #[test]
+    fn acknowledged_close_retries_confirmation_without_removing_or_restoring_again() {
+        let path = std::env::temp_dir().join(format!("rc-vdisp-pending-{}.txt", std::process::id()));
+        let info = VirtualDisplayInfo {
+            slot: 3, id: "p3".into(), guid: GUID::from_u128(3), device_name: "DISPLAY3".into(),
+            adapter_luid: LUID::default(), target_id: 3, width: 1920, height: 1080, hz: 60,
+            dpi_percent: 100, kind: DisplayKind::Persistent, source: DisplaySource::Local,
+            peer_slot: 0, expires_at: None,
+        };
+        let state = Mutex::new(State { displays: vec![info.clone()], closing: vec![],
+            config: PersistentConfig::default(), driver_override: None, driver_probe_cache: None });
+        upsert_persistent_config(&mut state.lock().unwrap(), &info, &path);
+        assert_eq!(PersistentConfig::load(&path).displays.len(), 1);
+        let calls = std::cell::Cell::new(0);
+        for query_failed in [false, true] {
+            let result = close_live_display(&state, &path, "P3", |_| { calls.set(calls.get()+1); Ok(()) },
+                |_| wait_path_removed(Duration::ZERO, || {
+                    if query_failed { bail!("topology unavailable") } else { Ok(true) }
+                }), || panic!("close did not finish"));
+            assert!(result.is_err());
+            let st = state.lock().unwrap();
+            assert_eq!(st.displays.len(), 1);
+            assert_eq!(st.closing, [info.guid]);
+            assert!(plan_reconcile(&st.displays, &st.config.displays, &[], &st.closing).is_empty());
+            assert!(PersistentConfig::load(&path).displays.is_empty()); // no restore on restart
+        }
+        let done = close_live_display(&state, &path, "p3", |_| panic!("duplicate remove"),
+            |_| Ok(()), || assert!(state.try_lock().unwrap().displays.is_empty())).unwrap();
+        assert_eq!(done.guid, info.guid);
+        assert!(state.lock().unwrap().closing.is_empty());
+        assert_eq!(calls.get(), 1);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -2687,7 +2775,7 @@ mod tests {
             dpi_percent: 100, kind: DisplayKind::Persistent, source: DisplaySource::Local,
             peer_slot: 0, expires_at: None,
         };
-        let state = Mutex::new(State { displays: vec![info.clone()], config: PersistentConfig::default(),
+        let state = Mutex::new(State { displays: vec![info.clone()], closing: vec![], config: PersistentConfig::default(),
             driver_override: None, driver_probe_cache: None });
         upsert_persistent_config(&mut state.lock().unwrap(), &info, &path);
         let original = std::fs::read(&path).unwrap();
@@ -2695,27 +2783,30 @@ mod tests {
         let error = close_live_display(&state, &path, "P2", |_| {
             assert!(state.try_lock().is_ok());
             bail!("injected driver error")
-        }, || panic!("driver failure must not publish a removal")).unwrap_err();
+        }, |_| panic!("failed removal must not be confirmed"), || panic!("driver failure must not publish a removal")).unwrap_err();
         assert!(error.to_string().contains("injected driver error"));
         assert_eq!(state.lock().unwrap().displays.len(), 1);
         assert_eq!(state.lock().unwrap().config.displays.len(), 1);
         assert_eq!(std::fs::read(&path).unwrap(), original);
 
-        // A path below an ordinary file cannot be saved. The driver has now succeeded,
-        // so remove its live entry but keep persistent intent for a slot-based retry.
+        // A path below an ordinary file cannot be saved. Keep the slot marked closing
+        // until a retry can save it; reconciliation must not put the screen back.
         let bad = path.join("impossible");
         let notified = std::cell::Cell::new(false);
-        let error = close_live_display(&state, &bad, "p2", |_| Ok(()), || {
-            assert!(state.try_lock().unwrap().displays.is_empty());
+        let error = close_live_display(&state, &bad, "p2", |_| Ok(()), |_| Ok(()), || {
+            assert_eq!(state.try_lock().unwrap().closing, [info.guid]);
             notified.set(true);
         }).unwrap_err();
         assert!(error.to_string().contains("saving failed"));
         assert!(notified.get());
-        let mut st = state.lock().unwrap();
-        assert!(remove_persistent_config(&mut st, 2, &bad).is_err());
-        assert_eq!(st.config.displays.len(), 1);
+        {
+            let mut st = state.lock().unwrap();
+            assert!(remove_persistent_config(&mut st, 2, &bad).is_err());
+            assert_eq!(st.config.displays.len(), 1);
+            assert!(plan_reconcile(&st.displays, &st.config.displays, &[], &st.closing).is_empty());
+        }
         assert_eq!(std::fs::read(&path).unwrap(), original);
-        assert_eq!(remove_persistent_config(&mut st, 2, &path).unwrap().unwrap().slot, 2);
+        close_live_display(&state, &path, "p2", |_| panic!("already removed"), |_| Ok(()), || {}).unwrap();
         assert!(PersistentConfig::load(&path).displays.is_empty());
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
@@ -2730,6 +2821,7 @@ mod tests {
 
         let mut st = State {
             displays: Vec::new(),
+            closing: vec![],
             config: PersistentConfig {
                 last_width: 1920,
                 last_height: 1080,
