@@ -19,6 +19,11 @@ pub mod stats;
 pub use ipnet;
 
 pub use interface::get_interfaces;
+/// Address-only Windows snapshot: no gateway discovery or traffic counters.
+#[cfg(target_os = "windows")]
+pub fn address_snapshot() -> Vec<Interface> {
+    os::windows::interface::collect_interfaces(false)
+}
 pub use interface::interface::Interface;
 pub use net::device::NetworkDevice;
 pub use net::mac::MacAddr;
