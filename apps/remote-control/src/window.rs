@@ -718,7 +718,7 @@ struct Detached {
 /// closes the endpoint (1.5s) and dials again on the automatic route (15s); a
 /// host handing off is retried for 45s before the first frame arrives. So this
 /// is well past the worst of it: a window still without one afterwards is stuck.
-const START_GRACE: Duration = Duration::from_secs(120);
+pub(crate) const START_GRACE: Duration = Duration::from_secs(120);
 
 /// How long the menu says a window could not be opened.
 const FAILED_SHOW: Duration = Duration::from_secs(10);
@@ -832,6 +832,84 @@ pub fn track_detached(display: String, mut child: std::process::Child) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push(Detached { display, child, since, shown: false });
+}
+
+/// A native, nonmodal waiting window on the existing pop-out worker. The main
+/// session keeps its normal input and message loop; nothing is polled when idle.
+pub fn preparing_display(label: &str, open: impl FnOnce(&dyn Fn() -> bool) -> Result<()>) -> Result<()> {
+    use windows::Win32::{System::Com::*, UI::Shell::*};
+    use crate::i18n::tr;
+    unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let dialog: Option<IProgressDialog> = if com {
+            CoCreateInstance(&CLSID_ProgressDialog, None, CLSCTX_INPROC_SERVER).ok()
+        } else { None };
+        let parent = HWND(this_window() as *mut _);
+        if let Some(d) = &dialog {
+            let _ = d.SetTitle(&HSTRING::from(label));
+            let _ = d.SetLine(1, &HSTRING::from(tr("正在准备虚拟屏…", "Preparing virtual display…")), false, None);
+            let _ = d.StartProgressDialog(Some(parent), None, PROGDLG_NOTIME | PROGDLG_NOPROGRESSBAR, None);
+        }
+        let result = open(&|| is_closed() || dialog.as_ref().is_some_and(|d| d.HasUserCancelled().as_bool()));
+        if let Some(d) = dialog {
+            let _ = d.StopProgressDialog();
+        }
+        if com { CoUninitialize(); }
+        result
+    }
+}
+
+pub fn show_popout_error(label: &str, message: String) {
+    set_vdisplay_error(message.clone());
+    if !is_closed() {
+        // No owner: acknowledging an error must not lock the parent viewer.
+        let _ = unsafe { MessageBoxW(None, &HSTRING::from(message), &HSTRING::from(label), MB_OK | MB_ICONWARNING) };
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "opens a disposable native window; needs an interactive Windows desktop"]
+fn private_popout_native_wait_window_can_cancel() {
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, IDCANCEL, IsWindowVisible, PostMessageW, WM_COMMAND};
+    let title = format!("Remote Control private pop-out test {}", std::process::id());
+    preparing_display(&title, |cancelled| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let hwnd = loop {
+            if let Ok(w) = unsafe { FindWindowW(None, &HSTRING::from(&title)) } {
+                if unsafe { IsWindowVisible(w) }.as_bool() { break w; }
+            }
+            assert!(Instant::now() < deadline, "native waiting window never appeared");
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        unsafe { PostMessageW(Some(hwnd), WM_COMMAND, WPARAM(IDCANCEL.0 as usize), LPARAM(0))?; }
+        while !cancelled() {
+            assert!(Instant::now() < deadline, "cancel did not reach the worker");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Ok(())
+    }).unwrap();
+}
+
+pub fn starting_child_shown(pid: u32) -> Option<bool> {
+    let mut windows = DETACHED_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    let d = windows.iter_mut().find(|d| d.child.id() == pid)?;
+    if !matches!(d.child.try_wait(), Ok(None)) { return None; }
+    drop(windows);
+    Some(window_of(pid).is_some_and(is_same_session_group))
+}
+
+pub fn cancel_starting_child(pid: u32) {
+    let mut windows = DETACHED_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = windows.iter().position(|d| d.child.id() == pid) {
+        let mut d = windows.swap_remove(i);
+        drop(windows);
+        if !matches!(d.child.try_wait(), Ok(None)) { return; }
+        if let Some(w) = window_of(pid).filter(|w| is_same_session_group(*w)) {
+            if unsafe { PostMessageW(Some(w), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok() { return; }
+        }
+        let _ = d.child.kill();
+    }
 }
 
 /// Ask every popped-out display window to close cleanly (`WM_CLOSE`) so each
