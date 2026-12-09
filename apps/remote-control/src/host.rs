@@ -180,6 +180,10 @@ impl PeerSessions {
 
 static PEER_SESSIONS: std::sync::Mutex<PeerSessions> = std::sync::Mutex::new(PeerSessions::new());
 
+pub(crate) fn peer_has_primary(peer: &str) -> bool {
+    PEER_SESSIONS.lock().unwrap().active.iter().any(|(_, p, main)| *main && p == peer)
+}
+
 pub(crate) fn unique_primary(peer: &str, sid: usize) -> bool {
     let peers = PEER_SESSIONS.lock().unwrap();
     let mut primary = peers.active.iter().filter(|(_, p, main)| *main && p == peer);
@@ -251,12 +255,16 @@ impl Drop for DetachedLease {
     }
 }
 
+pub(crate) const POPOUT_REBIND: &[u8] = b"privacy display rebind";
+pub(crate) const POPOUT_LAYOUT_BUSY: &[u8] = b"privacy display layout pending";
+pub(crate) const POPOUT_CAPTURE_UNAVAILABLE: &[u8] = b"private display capture unavailable";
+
 fn close_detached_for_privacy() {
-    for entry in DETACHED_SESSIONS.lock().unwrap().drain(..) {
-        entry.sh.stop.store(true, Ordering::Relaxed);
-        entry.sh.notify_wake();
-        close_detached(&entry.conn);
-    }
+    close_matching_private_popouts(|_| true, POPOUT_REBIND);
+}
+
+pub(crate) fn rebind_private_popouts() {
+    close_matching_private_popouts(|entry| entry.private, POPOUT_REBIND);
 }
 
 /// Display recovery can invalidate every desktop capture source, including
@@ -281,21 +289,21 @@ pub(crate) fn private_popout_uses(id: &str) -> bool {
 }
 
 pub(crate) fn close_private_popouts() {
-    close_matching_private_popouts(|entry| entry.private);
+    close_matching_private_popouts(|entry| entry.private, b"detached display unavailable");
 }
 
 // Called under the virtual display manager's mutation lock, before the first
 // driver write. Closing QUIC synchronously also stops already queued sends.
 pub(crate) fn before_display_driver_write() {
-    close_matching_private_popouts(|entry| entry.revoke_before_display_write);
+    close_matching_private_popouts(|entry| entry.revoke_before_display_write, b"detached display unavailable");
 }
 
-fn close_matching_private_popouts(matches: impl Fn(&DetachedEntry) -> bool) {
+fn close_matching_private_popouts(matches: impl Fn(&DetachedEntry) -> bool, reason: &'static [u8]) {
     DETACHED_SESSIONS.lock().unwrap().retain(|entry| {
         if !matches(entry) { return true; }
         entry.sh.stop.store(true, Ordering::Release);
         entry.sh.notify_wake();
-        close_detached(&entry.conn);
+        entry.conn.close(crate::proto::CLOSE_DISPLAY_UNAVAILABLE.into(), reason);
         false
     });
 }
@@ -505,6 +513,11 @@ fn private_target_ready(target: Option<&str>, monitors: &[crate::proto::MonitorD
 }
 
 async fn refuse_private_start(conn: &Connection, send: &mut SendStream, reason: String, allowed: bool, restricted: bool) -> Result<()> {
+    refuse_private_start_with_reason(conn, send, reason, allowed, restricted, b"privacy screen unavailable").await
+}
+
+async fn refuse_private_start_with_reason(conn: &Connection, send: &mut SendStream, reason: String,
+    allowed: bool, restricted: bool, close_reason: &'static [u8]) -> Result<()> {
     log!("privacy: refusing session before capture: {reason}");
     let msg = Msg::PrivacyScreenState { on: restricted, error: reason.clone(), allowed };
     // An immediate QUIC close can discard the detailed control message. Finish the
@@ -515,7 +528,7 @@ async fn refuse_private_start(conn: &Connection, send: &mut SendStream, reason: 
         let _ = send.stopped().await?;
         Ok::<(), anyhow::Error>(())
     }).await;
-    conn.close(crate::proto::CLOSE_DISPLAY_UNAVAILABLE.into(), b"privacy screen unavailable");
+    conn.close(crate::proto::CLOSE_DISPLAY_UNAVAILABLE.into(), close_reason);
     anyhow::bail!("{reason}")
 }
 
@@ -559,8 +572,9 @@ async fn stream(
         match tokio::task::spawn_blocking(move ||
             DetachedLease::register(&child, &p, &peer, &target, grant.as_deref(), sh, wtx)).await? {
             Ok(lease) => Some(lease),
-            Err(e) if e.is::<crate::privacy::PrivatePopoutNeedsGrant>()
-                || (private_grant.is_some() && e.is::<crate::privacy::LayoutNotReady>()) =>
+            Err(e) if e.is::<crate::privacy::LayoutNotReady>() =>
+                return refuse_private_start_with_reason(conn, &mut send, e.to_string(), false, privacy.is_active(), POPOUT_LAYOUT_BUSY).await,
+            Err(e) if e.is::<crate::privacy::PrivatePopoutNeedsGrant>() =>
                 return refuse_private_start(conn, &mut send, e.to_string(), false, true).await,
             Err(e) => { close_detached(conn); return Err(e); }
         }
@@ -619,8 +633,11 @@ async fn stream(
         let p = privacy.clone();
         let cid = peer_id.clone();
         let pname = peer_name.clone();
-        match tokio::task::spawn_blocking(move || p.enable(&cid, &pname, preferred_spec, close_detached_for_privacy)).await {
-            Ok(Ok(target)) => Some(target),
+        match tokio::task::spawn_blocking(move || p.enable(&cid, &pname, preferred_spec, crate::privacy::PrivacyRequest::Automatic, close_detached_for_privacy)).await {
+            Ok(Ok(Some(target))) => Some(target),
+            Ok(Ok(None)) => return refuse_private_start(conn, &mut send,
+                crate::i18n::tr("未能开启自动隐私屏，连接已停止", "Automatic privacy did not start; connection stopped").into(),
+                true, privacy.is_active()).await,
             Ok(Err(e)) => return refuse_private_start(conn, &mut send, format!("{e:#}"), true, privacy.is_active()).await,
             Err(e) => return refuse_private_start(conn, &mut send, format!("internal error: {e}"), true, privacy.is_active()).await,
         }
@@ -666,6 +683,9 @@ async fn stream(
             "未确认隐私虚拟屏已就绪且物理屏已关闭，已停止连接",
             "Could not confirm the private display and that all physical displays are off; session stopped",
         );
+        if !shared_services && private_grant.is_some() {
+            return refuse_private_start_with_reason(conn, &mut send, reason.into(), false, true, POPOUT_LAYOUT_BUSY).await;
+        }
         return refuse_private_start(conn, &mut send, reason.into(), allow_privacy, privacy.is_active()).await;
     }
     let last_id = vdisp_hello.last_display_id.as_str();
@@ -753,8 +773,12 @@ async fn stream(
         let (tx, sh, info) = (tx.clone(), sh.clone(), wtx.clone());
         let conn = conn.clone();
         std::thread::Builder::new().name("capture".into()).spawn(move || {
-            if pipeline::run(cfg, tx, sh, info).is_err() {
-                close_detached(&conn);
+            if let Err(e) = pipeline::run(cfg, tx, sh, info) {
+                if e.is::<pipeline::ExactCaptureUnavailable>() {
+                    conn.close(crate::proto::CLOSE_DISPLAY_UNAVAILABLE.into(), POPOUT_CAPTURE_UNAVAILABLE);
+                } else {
+                    close_detached(&conn);
+                }
             }
         })?
     };
@@ -1368,16 +1392,12 @@ async fn control_loop(
                     });
                     continue;
                 };
-                if d_kind == DisplayKind::Auto && crate::monitors::has_physical(&sh.monitors) {
-                    let _ = wtx.send(Msg::VirtualDisplayError {
-                        message: crate::i18n::tr("当前已有物理显示器", "A physical display is already attached").into(),
-                    });
-                    continue;
-                }
+                let live_has_physical = crate::monitors::has_physical(&sh.monitors);
                 let cid = peer_id.to_string();
                 let pname = peer_name.to_string();
+                let p = privacy.clone();
                 let res = tokio::task::spawn_blocking(move || {
-                    vd.add_remote(&cid, &pname, d_kind, width, height, hz, dpi_percent)
+                    p.create_display(&vd, &cid, &pname, d_kind, width, height, hz, dpi_percent, live_has_physical)
                 })
                 .await;
                 match res {
@@ -1411,7 +1431,7 @@ async fn control_loop(
                 let closed_id = id.clone();
                 let p = privacy.clone();
                 let res = tokio::task::spawn_blocking(move || {
-                    p.close_display(&vd, &id, || close_detached_for_display(&id))
+                    p.close_display_if_present(&vd, &id, || close_detached_for_display(&id))
                 }).await;
                 match res {
                     Ok(Ok(_)) => {
@@ -1504,9 +1524,13 @@ async fn control_loop(
                 let cid = peer_id.to_string();
                 let pname = peer_name.to_string();
                 if on {
-                    let res = tokio::task::spawn_blocking(move || p.enable(&cid, &pname, preferred_spec, close_detached_for_privacy)).await;
+                    let res = tokio::task::spawn_blocking(move || p.enable(&cid, &pname, preferred_spec, crate::privacy::PrivacyRequest::Manual, close_detached_for_privacy)).await;
                     match res {
-                        Ok(Ok(target_id)) => {
+                        Ok(Ok(None)) => {
+                            let notice = crate::i18n::tr("当前只有虚拟屏在显示，本次未开启隐私屏。", "Only virtual displays are active. Privacy mode was not turned on.");
+                            let _ = wtx.send(Msg::PrivacyScreenState { on: false, error: notice.into(), allowed: allow_privacy });
+                        }
+                        Ok(Ok(Some(target_id))) => {
                             sh.target_window.store(0, Ordering::Release);
                             sh.monitors.protect(target_id, true);
                             let _ = wtx.send(Msg::PrivacyScreenState { on: true, error: String::new(), allowed: allow_privacy });

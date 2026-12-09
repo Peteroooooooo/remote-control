@@ -59,6 +59,18 @@ use crate::{
     vdisplay::{self, DisplayKind, DriverState, VirtualDisplayInfo, VirtualDisplayManager},
 };
 
+#[derive(Clone, Copy)]
+pub(crate) enum PrivacyRequest { Manual, Automatic }
+
+// Switching to privacy revokes ordinary capture leases before touching Windows.
+// A manual request may instead leave a proven virtual-only desktop unchanged.
+pub(crate) fn begin_privacy_switch(request: PrivacyRequest, only_virtual: impl FnOnce() -> Result<bool>,
+    close_children: impl FnOnce()) -> Result<bool> {
+    if matches!(request, PrivacyRequest::Manual) && only_virtual()? { return Ok(false); }
+    close_children();
+    Ok(true)
+}
+
 /// Grace period after an unexpected disconnect before locking & restoring physical displays.
 pub const RECONNECT_GRACE: Duration = Duration::from_secs(12);
 /// Shorter grace period when QUIC already waited `IDLE_TIMEOUT` (10 s) to detect silence.
@@ -232,6 +244,7 @@ struct PendingRestore {
     owner: Option<String>, // None only for recovery after a process restart.
     target: Option<String>,
     lock_first: bool,
+    keep_extra: Option<Vec<(String, bool)>>, // active user-created displays, remembered across in-process retries
 }
 
 impl ActivePrivacy {
@@ -290,7 +303,7 @@ impl PrivacyController {
     }
 
     fn mark_restore_pending(&self, owner: Option<String>, target: Option<String>, lock_first: bool) {
-        *self.inner.recovery.lock().unwrap() = Some(PendingRestore { owner, target, lock_first });
+        *self.inner.recovery.lock().unwrap() = Some(PendingRestore { owner, target, lock_first, keep_extra: None });
         crate::host::stop_desktops_for_recovery();
     }
 
@@ -308,7 +321,129 @@ impl PrivacyController {
         if self.inner.state.lock().unwrap().as_ref().is_some_and(|a| a.owner_peer_id != peer) {
             bail!("{}", tr("另一台设备正在使用隐私屏", "Privacy screen belongs to a different controller"));
         }
-        Ok(self.on_peer_connected(peer))
+        if !self.on_peer_connected(peer) {
+            return Ok(false);
+        }
+        let Some(vd) = self.inner.vdisplay.clone() else {
+            return Ok(true);
+        };
+        let (target_id, had_physical, old_created_id, saved_paths, saved_modes, icon_snap) = {
+            let state = self.inner.state.lock().unwrap();
+            let Some(a) = state.as_ref() else {
+                return Ok(false);
+            };
+            (
+                a.target_vdisp_id.clone(),
+                a.had_physical,
+                a.created_vdisp_id.clone(),
+                a.saved_paths.clone(),
+                a.saved_modes.clone(),
+                a.icon_snap.clone(),
+            )
+        };
+        if confirmed_private_source(&vd, &target_id).is_ok() {
+            return Ok(true);
+        }
+        log!("privacy: active virtual display {target_id} missing on reconnect; reconciling");
+        let _ = vd.reconcile_displays_now(false);
+        if confirmed_private_source(&vd, &target_id).is_ok() {
+            return Ok(true);
+        }
+        if vd.driver_state(true) == DriverState::Installed
+            && self.try_self_heal_active_privacy(
+                &vd,
+                peer,
+                &target_id,
+                had_physical,
+                old_created_id.as_deref(),
+                &saved_paths,
+                &saved_modes,
+                &icon_snap,
+            )
+        {
+            return Ok(true);
+        }
+        log!("privacy: could not recover virtual display {target_id} on reconnect; disabling privacy screen");
+        self.disable_locked(true)?;
+        bail!(
+            "{}",
+            tr(
+                "隐私虚拟屏已异常断开，已恢复原显示器并锁屏，请重新连接",
+                "Private virtual display disconnected unexpectedly; original displays restored and workstation locked. Please reconnect."
+            )
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_self_heal_active_privacy(
+        &self,
+        vd: &VirtualDisplayManager,
+        peer_id: &str,
+        old_target_id: &str,
+        had_physical: bool,
+        old_created_id: Option<&str>,
+        saved_paths: &[DISPLAYCONFIG_PATH_INFO],
+        saved_modes: &[DISPLAYCONFIG_MODE_INFO],
+        icon_snap: &Option<desktop_icons::Snapshot>,
+    ) -> bool {
+        let _ = crate::desktop::follow();
+        let Ok((live_paths, _)) = query_active_config() else {
+            return false;
+        };
+        let existing_vdisps = vd.list();
+        let active_targets = collect_active_targets(&live_paths);
+        let (new_target_vd, new_created_id) =
+            if let Some(existing) = pick_privacy_virtual_display(&existing_vdisps, &active_targets, peer_id, |_| true).cloned() {
+                let kept_created = old_created_id
+                    .filter(|id| id.eq_ignore_ascii_case(&existing.id))
+                    .map(str::to_owned);
+                (existing, kept_created)
+            } else {
+                let phys_paths: Vec<&DISPLAYCONFIG_PATH_INFO> = saved_paths
+                    .iter()
+                    .filter(|p| !path_is_virtual(p, &existing_vdisps) && !is_headless_placeholder_path(p))
+                    .collect();
+                let primary_spec = primary_physical_spec(&phys_paths, saved_modes);
+                let (width, height, hz) = choose_virtual_spec(primary_spec.0, primary_spec.1, primary_spec.2);
+                let Ok(info) = vd.add_remote_with_options(peer_id, "", DisplayKind::Temporary, width, height, hz, primary_spec.3, false) else {
+                    return false;
+                };
+                let id = info.id.clone();
+                (info, Some(id))
+            };
+        if let Err(e) = ensure_private_output(vd, &new_target_vd.id, had_physical) {
+            log!("privacy: self-heal could not confirm target isolation: {e:#}");
+            if let Some(cid) = &new_created_id {
+                let _ = vd.close_privacy_temporary_if_present(cid);
+            }
+            return false;
+        }
+        let marker = RecoveryMarker {
+            version: 1,
+            had_physical,
+            created_vdisp_id: new_created_id.clone(),
+            paths_hex: structs_to_hex(saved_paths),
+            modes_hex: structs_to_hex(saved_modes),
+            icon_snap: icon_snap.clone(),
+        };
+        if let Err(e) = serde_json::to_vec(&marker)
+            .map_err(anyhow::Error::from)
+            .and_then(|json| crate::store::write_atomic(&self.inner.recovery_file, &json))
+        {
+            log!("privacy: self-heal failed to update recovery marker: {e:#}");
+            if let Some(cid) = &new_created_id {
+                let _ = vd.close_privacy_temporary_if_present(cid);
+            }
+            return false;
+        }
+        if let Some(a) = self.inner.state.lock().unwrap().as_mut() {
+            a.target_vdisp_id = new_target_vd.id.clone();
+            a.created_vdisp_id = new_created_id;
+            a.handoff = None;
+            a.popout_parent = None;
+        }
+        log!("privacy: self-healed active virtual display {old_target_id} -> {}", new_target_vd.id);
+        true
     }
 
     fn retry_recovery(&self, lock_first: bool) -> Result<()> {
@@ -450,7 +585,33 @@ impl PrivacyController {
 
     fn restore_after_privacy(&self, had_physical: bool, paths: &[DISPLAYCONFIG_PATH_INFO],
         modes: &[DISPLAYCONFIG_MODE_INFO], temporary: Option<&str>) -> Result<()> {
+        // An exact application of the entry snapshot turns off screens added since entry.
+        // Save only live, managed, non-privacy-owned extras. A failed retry must not
+        // silently forget them after Windows has already dropped them from its live set.
+        let mut keep = Vec::new();
         if had_physical {
+            let managed = self.inner.vdisplay.as_ref().map(|vd| vd.list()).unwrap_or_default();
+            let saved = collect_active_targets(paths);
+            let candidates: Vec<_> = managed.iter().filter(|d| !target_is_active(d, &saved)
+                && !temporary.is_some_and(|t| d.id.eq_ignore_ascii_case(t))).collect();
+            let previous = self.inner.recovery.lock().unwrap().as_ref().and_then(|p| p.keep_extra.clone());
+            let ids = match previous {
+                Some(ids) => ids,
+                None => {
+                    let ids = if candidates.is_empty() { Vec::new() } else {
+                        let (live, live_modes) = query_active_config()?;
+                        candidates.iter().filter(|d| extra_is_restored(d, false, &live, &live_modes)).map(|d|
+                            (d.id.clone(), extra_is_restored(d, true, &live, &live_modes))).collect()
+                    };
+                    if let Some(p) = self.inner.recovery.lock().unwrap().as_mut() { p.keep_extra = Some(ids.clone()); }
+                    ids
+                }
+            };
+            for (id, independent) in ids {
+                let d = candidates.iter().copied().find(|d| d.id == id).ok_or_else(||
+                    anyhow!("无法确认要恢复的虚拟屏 / Cannot identify the additional virtual display: {id}"))?;
+                keep.push((d.clone(), independent));
+            }
             // Light the physical desktop before unplugging the temporary monitor.
             restore_display_config(Some(paths), Some(modes));
         }
@@ -472,10 +633,18 @@ impl PrivacyController {
         }
         if had_physical {
             let managed = self.inner.vdisplay.as_ref().map(|vd| vd.list()).unwrap_or_default();
+            let restore_extras = || {
+                for (d, _) in &keep { vdisplay::activate_inactive_target(d.adapter_luid, d.target_id); }
+            };
+            restore_extras();
             if !settle_saved_layout(
-                || query_active_config().ok().map(|(p, m)| same_saved_layout_with_managed(paths, modes, &p, &m, &managed)),
+                || query_active_config().ok().map(|(p, m)| {
+                    same_saved_layout_with_managed(paths, modes, &p, &m, &managed)
+                        && keep.iter().all(|(d, independent)| extra_is_restored(d, *independent, &p, &m))
+                }),
                 || { log!("privacy: display layout drifted after teardown; reapplying saved layout");
-                    apply_saved_layout(paths, modes); },
+                    apply_saved_layout(paths, modes);
+                    restore_extras(); },
                 || thread::sleep(Duration::from_millis(250)),
             ) {
                 bail!("原显示器布局未稳定恢复，已保留恢复记录 / Original display layout did not stabilize; recovery data retained");
@@ -487,20 +656,68 @@ impl PrivacyController {
     /// Turns privacy screen ON: ensures 1 SudoVDA virtual display exists, saves
     /// the physical display layout + desktop icons + recovery marker, disables
     /// all physical display paths via `SetDisplayConfig`, and blocks local input.
-    /// Returns the active virtual display's stable ID so capture can select it.
-    pub fn enable(&self, peer_id: &str, peer_name: &str, preferred: Option<VdisplaySpec>, close_detached: impl FnOnce()) -> Result<String> {
+    /// Returns the protected target, or None if a manual request found only virtual outputs.
+    pub fn enable(&self, peer_id: &str, peer_name: &str, preferred: Option<VdisplaySpec>, request: PrivacyRequest, close_detached: impl FnOnce()) -> Result<Option<String>> {
         let _op = self.inner.op_lock.lock().unwrap();
         if self.inner.recovery.lock().unwrap().is_some() { bail!("{}", restore_incomplete()); }
-        if let Some(active) = self.inner.state.lock().unwrap().as_ref() {
-            if active.owner_peer_id == peer_id {
-                // Cancel any pending grace timer if re-enabled.
-                self.inner.grace_gen.fetch_add(1, Ordering::SeqCst);
-                return Ok(active.target_vdisp_id.clone());
+        let existing_active = {
+            let st = self.inner.state.lock().unwrap();
+            match st.as_ref() {
+                Some(active) if active.owner_peer_id == peer_id => Some((
+                    active.target_vdisp_id.clone(),
+                    active.had_physical,
+                    active.created_vdisp_id.clone(),
+                    active.saved_paths.clone(),
+                    active.saved_modes.clone(),
+                    active.icon_snap.clone(),
+                )),
+                Some(_) => bail!(
+                    "{}",
+                    tr("另一台设备正在使用隐私屏", "Privacy screen is already active for another controller")
+                ),
+                None => None,
             }
-            bail!(
-                "{}",
-                tr("另一台设备正在使用隐私屏", "Privacy screen is already active for another controller")
-            );
+        };
+        if let Some((target_id, had_physical, old_created_id, saved_paths, saved_modes, icon_snap)) = existing_active {
+            // Cancel any pending grace timer if re-enabled.
+            self.inner.grace_gen.fetch_add(1, Ordering::SeqCst);
+            if let Some(vd) = &self.inner.vdisplay
+                && confirmed_private_source(vd, &target_id).is_err()
+            {
+                log!("privacy: active virtual display {target_id} missing on enable; reconciling");
+                let _ = vd.reconcile_displays_now(false);
+                if confirmed_private_source(vd, &target_id).is_ok() {
+                    return Ok(Some(target_id));
+                }
+                if vd.driver_state(true) == DriverState::Installed
+                    && self.try_self_heal_active_privacy(
+                        vd,
+                        peer_id,
+                        &target_id,
+                        had_physical,
+                        old_created_id.as_deref(),
+                        &saved_paths,
+                        &saved_modes,
+                        &icon_snap,
+                    )
+                {
+                    let healed_id = self.inner.state.lock().unwrap()
+                        .as_ref()
+                        .map(|a| a.target_vdisp_id.clone())
+                        .unwrap_or(target_id);
+                    return Ok(Some(healed_id));
+                }
+                log!("privacy: could not recover virtual display {target_id} on enable; disabling privacy screen");
+                self.disable_locked(true)?;
+                bail!(
+                    "{}",
+                    tr(
+                        "隐私虚拟屏已异常断开，已恢复原显示器并锁屏，请重新连接",
+                        "Private virtual display disconnected unexpectedly; original displays restored and workstation locked. Please reconnect."
+                    )
+                );
+            }
+            return Ok(Some(target_id));
         }
 
         // A previous failed restore owns its snapshot until it succeeds. Never
@@ -525,14 +742,15 @@ impl PrivacyController {
             );
         }
 
-        // Synchronous QUIC close, not a wait/join: no detached stream survives
-        // the topology change. op_lock keeps a concurrent registration from joining.
-        close_detached();
-
-        // Attach to the active input desktop (Default or Winlogon in service mode)
-        // BEFORE querying/reconciling/adding displays so SetDisplayConfig succeeds
-        // even on the login or lock screen.
-        let _ = crate::desktop::follow();
+        // Query the current input desktop, before closing any existing windows.
+        let desktop = crate::desktop::follow();
+        if !begin_privacy_switch(request, || {
+            desktop?;
+            vd.with_stable_topology(|| {
+                let (paths, _) = query_active_config()?;
+                Ok(only_managed_virtual_outputs(&paths, &vd.list()))
+            })
+        }, close_detached)? { return Ok(None); }
 
         // 1. Capture current desktop icons BEFORE changing anything, then pause
         //    vdisplay's automatic icon guard so privacy owns the full icon lifecycle.
@@ -543,7 +761,7 @@ impl PrivacyController {
         // - Serializes behind any in-flight `vdisplay-restore` or attach operation.
         // - No-ops in <0.2 ms when all displays already match Windows CCD.
         // - Restores missing/CCD-inactive persistent displays and prunes dead ghosts.
-        match vd.reconcile_displays_now() {
+        match vd.reconcile_displays_now(true) {
             Ok(rep) if rep.changed() => {
                 log!("privacy: reconciled virtual displays before enable: {rep:?}");
             }
@@ -564,14 +782,11 @@ impl PrivacyController {
         let had_physical = !phys_paths.is_empty();
         let primary_spec = primary_physical_spec(&phys_paths, &saved_modes);
 
-        // Reuse an existing target unchanged. A controller preference applies only
-        // to a new temporary screen; with none, retain the physical-primary policy.
+        // Reuse an existing usable virtual display (preferring one that matches
+        // `preferred`, falling back to any active owned/local virtual display) so
+        // privacy mode never creates an extra temporary screen when one exists.
         let (target_vd, created_vdisp_id) =
-            if let Some(existing) = select_active_virtual_display(&existing_vdisps, &active_targets, |v| {
-                // Another controller can disconnect and expire its temporary screen.
-                if matches!(&v.source, vdisplay::DisplaySource::Remote { peer_id: owner, .. } if owner != peer_id) {
-                    return false;
-                }
+            if let Some(existing) = pick_privacy_virtual_display(&existing_vdisps, &active_targets, peer_id, |v| {
                 preferred.is_none_or(|spec| saved_paths.iter().find(|p| {
                     same_luid(p.targetInfo.adapterId, v.adapter_luid) && p.targetInfo.id == v.target_id
                 }).is_some_and(|p| {
@@ -609,12 +824,25 @@ impl PrivacyController {
         }
 
         // 4. Disable physical displays via CCD (without SDC_SAVE_TO_DATABASE).
-        let same_geometry =
-            target_vd.width as u32 == primary_spec.0 && target_vd.height as u32 == primary_spec.1;
-        if had_physical {
+        // Windows can assign a different source (and scale) when promoting this
+        // target to primary. Preserve the user's live virtual scale, not its
+        // creation-time cache or the physical panel's DPI.
+        let reused = created_vdisp_id.is_none();
+        let wanted_dpi = if !had_physical {
+            None
+        } else if reused {
+            vd.with_stable_topology(|| {
+                let (paths, _) = query_active_config()?;
+                let p = &paths[privacy_path_index(&paths, &target_vd)?];
+                if !independent_source(&paths, p) { return Ok(None); }
+                Ok(vdisplay::query_monitor_dpi(p.sourceInfo.adapterId, p.sourceInfo.id))
+            }).ok().flatten()
+        } else {
+            Some(preferred.map_or(primary_spec.3, |s| s.dpi_percent)).filter(|dpi| *dpi != 0)
+        };
+        {
             let _ = crate::desktop::follow();
-            let all_vdisps = vd.list();
-            if let Err(e) = disable_physical_keep_virtual(&target_vd, &all_vdisps) {
+            if let Err(e) = ensure_private_output(vd, &target_vd.id, had_physical) {
                 // Even a failed topology change can leave Windows part-way through it.
                 // Verify before discarding the only copy of the pre-privacy layout.
                 if let Err(restore_err) = self.restore_after_privacy(had_physical, &saved_paths, &saved_modes, created_vdisp_id.as_deref()) {
@@ -626,17 +854,12 @@ impl PrivacyController {
                 desktop_icons::schedule_restore_when_unlocked(icon_snap, true);
                 return Err(e);
             }
-            let dpi = preferred.map_or(primary_spec.3, |s| s.dpi_percent);
-            // Windows stores scale per topology. Only set DPI on a display we created.
-            let dpi_ok = if created_vdisp_id.is_some() && dpi > 0 {
-                apply_virtual_dpi(&target_vd, dpi) && dpi == primary_spec.3
-            } else {
-                target_vd.dpi_percent == primary_spec.3 && primary_spec.3 != 0
-            };
-            if same_geometry && dpi_ok {
-                // Keep icons in their original grid cells while working in privacy mode too.
-                desktop_icons::schedule_restore_when_unlocked(icon_snap.clone(), false);
-            }
+        }
+        if had_physical && private_virtual_metrics(vd, &target_vd, wanted_dpi, reused)
+            == Some((primary_spec.0, primary_spec.1, primary_spec.3))
+        {
+            // Keep icons in their original grid cells only if their scale and geometry still match.
+            desktop_icons::schedule_restore_when_unlocked(icon_snap.clone(), false);
         }
 
         // 5. Block physical local mouse & keyboard while allowing injected remote input.
@@ -666,7 +889,7 @@ impl PrivacyController {
             primary_spec.2,
             primary_spec.3
         );
-        Ok(target_id)
+        Ok(Some(target_id))
     }
 
     /// Turns privacy screen OFF.
@@ -688,7 +911,12 @@ impl PrivacyController {
     }
 
     fn disable_locked(&self, lock_first: bool) -> Result<()> {
-        crate::host::close_private_popouts();
+        self.restore_locked(lock_first, false)
+    }
+
+    fn restore_locked(&self, lock_first: bool, isolation_unknown: bool) -> Result<()> {
+        if !lock_first && !isolation_unknown { crate::host::rebind_private_popouts(); }
+        else { crate::host::close_private_popouts(); }
         let required_lock = self.inner.recovery.lock().unwrap().as_mut().map(|p| {
             p.lock_first |= lock_first;
             p.lock_first
@@ -700,7 +928,7 @@ impl PrivacyController {
         if let Some(a) = &active {
             // Publish the restriction before unlocking state: readers must not see OFF mid-restore.
             *self.inner.recovery.lock().unwrap() = Some(PendingRestore {
-                owner: Some(a.owner_peer_id.clone()), target: Some(a.target_vdisp_id.clone()), lock_first,
+                owner: Some(a.owner_peer_id.clone()), target: Some(a.target_vdisp_id.clone()), lock_first, keep_extra: None,
             });
         }
         drop(state);
@@ -711,16 +939,16 @@ impl PrivacyController {
 
         if lock_first {
             let locked = lock_workstation_and_wait(self.inner.service);
-            if active.had_physical && !locked {
-                log!("privacy: could not confirm the workstation lock; keeping physical displays off");
+            if !locked && (active.had_physical || isolation_unknown) {
+                log!("privacy: could not confirm workstation lock; not restoring the saved layout");
                 active.lock_failed = true;
                 *self.inner.state.lock().unwrap() = Some(active);
                 *self.inner.recovery.lock().unwrap() = None; // lock failed before touching the layout
                 bail!(
                     "{}",
                     tr(
-                        "未确认 Windows 已锁定，物理屏保持关闭",
-                        "Could not confirm the Windows lock; physical displays remain off",
+                        "未确认 Windows 已锁定，未恢复原显示布局",
+                        "Could not confirm the Windows lock; original layout was not restored",
                     )
                 );
             }
@@ -839,26 +1067,108 @@ impl PrivacyController {
     }
 
     pub fn close_display(&self, vd: &VirtualDisplayManager, id: &str, before: impl FnOnce()) -> Result<VirtualDisplayInfo> {
+        self.close_display_if_present(vd, id, before)?
+            .ok_or_else(|| anyhow!("虚拟屏不存在: {id}"))
+    }
+
+    pub fn close_display_if_present(
+        &self,
+        vd: &VirtualDisplayManager,
+        id: &str,
+        before: impl FnOnce(),
+    ) -> Result<Option<VirtualDisplayInfo>> {
         let _op = self.inner.op_lock.lock().unwrap();
         self.check_display_close(vd, id)?;
         if vd.list().iter().any(|d| d.id.eq_ignore_ascii_case(id)) {
             before();
         }
-        vd.close_by_id(id)
+        let removed = vd.close_by_id_if_present(id, self.is_active());
+        if !matches!(removed, Ok(None)) {
+            self.verify_after_display_change(vd)?;
+        }
+        removed
     }
 
     pub fn close_display_by_slot(&self, vd: &VirtualDisplayManager, slot: u8) -> Result<VirtualDisplayInfo> {
         let _op = self.inner.op_lock.lock().unwrap();
-        vd.close_by_slot(slot, |id| {
+        let removed = vd.close_by_slot(slot, self.is_active(), |id| {
             self.check_display_close(vd, id)?;
             crate::host::close_detached_for_display(id);
             Ok(())
-        })
+        });
+        self.verify_after_display_change(vd)?;
+        removed
+    }
+
+    /// Creates a remote virtual display serialized under `privacy.op_lock`.
+    /// Rejects creation during `PendingRestore` recovery and rejects `Auto`
+    /// displays when physical monitors exist (including suppressed physical
+    /// monitors during active privacy mode). While privacy is active, topology
+    /// persistence is disabled and woken physical monitors are re-suppressed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_display(
+        &self,
+        vd: &VirtualDisplayManager,
+        peer_id: &str,
+        peer_name: &str,
+        kind: DisplayKind,
+        width: u16,
+        height: u16,
+        hz: u16,
+        dpi_percent: u16,
+        live_has_physical: bool,
+    ) -> Result<VirtualDisplayInfo> {
+        let _op = self.inner.op_lock.lock().unwrap();
+        let is_recovering = self.is_recovering();
+        let (privacy_active, privacy_had_physical) = {
+            let st = self.inner.state.lock().unwrap();
+            match st.as_ref() {
+                Some(a) => (true, a.had_physical),
+                None => (false, false),
+            }
+        };
+        let decision = evaluate_create_display_policy(
+            is_recovering,
+            privacy_active,
+            privacy_had_physical,
+            live_has_physical,
+            kind,
+        )?;
+        let info = vd.add_remote_with_options(
+            peer_id,
+            peer_name,
+            kind,
+            width,
+            height,
+            hz,
+            dpi_percent,
+            decision.persist_topology,
+        );
+        if privacy_active {
+            self.verify_after_display_change(vd)?;
+        }
+        info
+    }
+
+    // Called under op_lock, even after a driver operation returned an error: Windows may
+    // already have changed the topology. Don't report a private session we cannot verify.
+    fn verify_after_display_change(&self, vd: &VirtualDisplayManager) -> Result<()> {
+        let target = self.inner.state.lock().unwrap().as_ref().map(|a| (a.target_vdisp_id.clone(), a.had_physical));
+        let Some((id, had_physical)) = target else { return Ok(()); };
+        let Err(e) = ensure_private_output(vd, &id, had_physical) else { return Ok(()); };
+
+        crate::host::stop_desktops_for_recovery();
+        // Keep the existing input guard until Windows confirms a lock; a stale
+        // headless snapshot is not proof that no physical display is visible now.
+        if let Err(recovery) = self.restore_locked(true, true) {
+            bail!("{}: {e:#}; {recovery:#}", restore_incomplete());
+        }
+        Err(e.context("无法保持隐私，已停止远程画面 / Could not keep the desktop private; streaming stopped"))
     }
 
     pub fn lock_error(&self) -> String {
         if self.inner.state.lock().unwrap().as_ref().is_some_and(|a| a.lock_failed) {
-            tr("上次断开后未能确认锁屏，隐私屏仍开启", "Windows lock was not confirmed after disconnect. Privacy screen remains on.").into()
+            tr("未能确认锁屏，未恢复原显示布局", "Windows lock was not confirmed. Original display layout was not restored.").into()
         } else { String::new() }
     }
 
@@ -936,46 +1246,36 @@ impl PrivacyController {
     ///   physical displays (`TIMEOUT_RECONNECT_GRACE` after QUIC idle timeout,
     ///   `RECONNECT_GRACE` for other unexpected drops / route switches).
     pub fn on_peer_disconnected(&self, peer_id: &str, grace: Duration) {
-        let matches = self
-            .inner
-            .state
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|a| a.owner_peer_id == peer_id);
-        if !matches {
-            return;
-        }
+        let owns_privacy = self.inner.state.lock().unwrap().as_ref().is_some_and(|a| a.owner_peer_id == peer_id);
+        if !owns_privacy || crate::host::peer_has_primary(peer_id) { return; }
+
         let epoch = self.inner.grace_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let ctrl = self.clone();
-        if grace.is_zero() {
-            log!("privacy: owner peer closed session cleanly; locking workstation and restoring physical displays");
-            let _ = thread::Builder::new().name("privacy-disconnect".into()).spawn(move || {
-                if ctrl.inner.grace_gen.load(Ordering::SeqCst) != epoch {
-                    return;
-                }
-                let _ = ctrl.disable(true);
-            });
-            return;
-        }
-        log!(
-            "privacy: owner peer disconnected; waiting {} s for reconnect before locking & restoring",
-            grace.as_secs()
-        );
-        let _ = thread::Builder::new().name("privacy-grace".into()).spawn(move || {
+        let owner = peer_id.to_owned();
+        let _ = thread::Builder::new().name("privacy-disconnect".into()).spawn(move || {
             let deadline = Instant::now() + grace;
             while Instant::now() < deadline {
-                if ctrl.inner.grace_gen.load(Ordering::SeqCst) != epoch {
-                    return;
-                }
+                if ctrl.inner.grace_gen.load(Ordering::SeqCst) != epoch { return; }
                 thread::sleep(Duration::from_millis(200));
             }
-            if ctrl.inner.grace_gen.load(Ordering::SeqCst) != epoch {
-                return;
-            }
-            log!("privacy: reconnect grace elapsed; locking workstation and restoring physical displays");
-            let _ = ctrl.disable(true);
+            ctrl.finish_disconnect(epoch, &owner);
         });
+    }
+
+    // Returning the guard makes it impossible for the caller to wait on a new
+    // transaction after checking an old timer.
+    fn current_disconnect(&self, epoch: u64, owner: &str) -> Option<std::sync::MutexGuard<'_, ()>> {
+        let op = self.inner.op_lock.lock().unwrap();
+        (self.inner.grace_gen.load(Ordering::SeqCst) == epoch
+            && self.inner.state.lock().unwrap().as_ref().is_some_and(|a| a.owner_peer_id == owner)
+            && !crate::host::peer_has_primary(owner)).then_some(op)
+    }
+
+    fn finish_disconnect(&self, epoch: u64, owner: &str) {
+        let Some(_op) = self.current_disconnect(epoch, owner) else { return; };
+        if let Err(e) = self.disable_locked(true) {
+            log!("privacy: disconnect restore failed: {e:#}");
+        }
     }
 
     /// Called when the host explicitly disconnects or revokes the active controller.
@@ -1079,6 +1379,31 @@ fn target_is_active(v: &VirtualDisplayInfo, active_targets: &[ActiveTargetKey]) 
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CreateDisplayPolicy {
+    pub persist_topology: bool,
+}
+
+/// Evaluates whether a remote peer may create a virtual display and whether
+/// Windows CCD / registry topology changes should be persisted.
+pub(crate) fn evaluate_create_display_policy(
+    is_recovering: bool,
+    privacy_active: bool,
+    privacy_had_physical: bool,
+    live_has_physical: bool,
+    kind: DisplayKind,
+) -> Result<CreateDisplayPolicy> {
+    if is_recovering {
+        bail!("正在恢复隐私屏前的显示布局，请稍后再新建虚拟屏");
+    }
+    if kind == DisplayKind::Auto && ((privacy_active && privacy_had_physical) || live_has_physical) {
+        bail!("当前主机存在物理显示器，不能新建自动虚拟屏");
+    }
+    Ok(CreateDisplayPolicy {
+        persist_topology: !privacy_active,
+    })
+}
+
 /// Pure selection helper: picks the first virtual display whose `(adapter_luid, target_id)`
 /// is genuinely present in Windows' active CCD paths. Never falls back to GDI device names
 /// (which Windows can recycle across physical monitors).
@@ -1090,10 +1415,42 @@ pub(crate) fn select_active_virtual_display<'a>(
     vdisps.iter().find(|v| target_is_active(v, active_targets) && eligible(v))
 }
 
+/// Picks an active owned/local virtual display for privacy mode: prefers one
+/// matching `matches_preferred`, and falls back to the first active owned/local
+/// virtual display so pre-existing virtual screens are reused instead of spawning
+/// an extra temporary display (never hijacking another peer's Remote display).
+pub(crate) fn pick_privacy_virtual_display<'a>(
+    vdisps: &'a [VirtualDisplayInfo],
+    active_targets: &[ActiveTargetKey],
+    peer_id: &str,
+    matches_preferred: impl Fn(&VirtualDisplayInfo) -> bool,
+) -> Option<&'a VirtualDisplayInfo> {
+    let is_owned = |v: &VirtualDisplayInfo| {
+        !matches!(&v.source, vdisplay::DisplaySource::Remote { peer_id: owner, .. } if owner != peer_id)
+    };
+    select_active_virtual_display(vdisps, active_targets, |v| is_owned(v) && matches_preferred(v))
+        .or_else(|| select_active_virtual_display(vdisps, active_targets, is_owned))
+}
+
 fn path_is_virtual(path: &DISPLAYCONFIG_PATH_INFO, vdisps: &[VirtualDisplayInfo]) -> bool {
     vdisps
         .iter()
         .any(|v| same_luid(v.adapter_luid, path.targetInfo.adapterId) && v.target_id == path.targetInfo.id)
+}
+
+pub(crate) fn only_managed_virtual_outputs(paths: &[DISPLAYCONFIG_PATH_INFO], managed: &[VirtualDisplayInfo]) -> bool {
+    !paths.is_empty() && paths.iter().all(|p| {
+        !is_headless_placeholder_path(p) && managed.iter().filter(|v|
+            same_luid(v.adapter_luid, p.targetInfo.adapterId) && v.target_id == p.targetInfo.id).count() == 1
+    })
+}
+
+pub(crate) fn needs_privacy_reapply_after_sibling_close(
+    privacy_active: bool,
+    live_paths: &[DISPLAYCONFIG_PATH_INFO],
+    all_vdisps: &[VirtualDisplayInfo],
+) -> bool {
+    privacy_active && live_paths.iter().any(|p| !path_is_virtual(p, all_vdisps))
 }
 
 fn primary_physical_spec(
@@ -1128,26 +1485,30 @@ fn primary_physical_spec(
     fallback
 }
 
-fn apply_virtual_dpi(target_vd: &VirtualDisplayInfo, target_dpi: u16) -> bool {
-    let Ok((paths, _)) = query_active_config() else {
-        return false;
-    };
-    let Some(path) = paths.iter().find(|p| {
-        same_luid(p.targetInfo.adapterId, target_vd.adapter_luid) && p.targetInfo.id == target_vd.target_id
-    }) else {
-        return false;
-    };
-    let before = vdisplay::query_monitor_dpi(path.sourceInfo.adapterId, path.sourceInfo.id).unwrap_or(0);
-    let ok = vdisplay::set_monitor_dpi(path.sourceInfo.adapterId, path.sourceInfo.id, target_dpi);
-    let after = vdisplay::query_monitor_dpi(path.sourceInfo.adapterId, path.sourceInfo.id).unwrap_or(0);
-    log!(
-        "privacy: virtual display {} DPI in exclusive topology: {}% -> {}% (want {}%, ok={ok})",
-        target_vd.device_name,
-        before,
-        after,
-        target_dpi
-    );
-    ok && after == target_dpi
+fn private_virtual_metrics(vd: &VirtualDisplayManager, target: &VirtualDisplayInfo,
+    wanted: Option<u16>, reused: bool) -> Option<(u32, u32, u16)> {
+    let metrics = vd.with_stable_topology(|| {
+        let (paths, modes) = query_active_config()?;
+        let managed = vd.list();
+        let p = confirmed_private_path(&paths, &managed, &target.id)?;
+        if !same_luid(p.targetInfo.adapterId, target.adapter_luid) || p.targetInfo.id != target.target_id
+            || !independent_source(&paths, p) {
+            return Err(LayoutNotReady.into());
+        }
+        let src = p.sourceInfo;
+        let observed = vdisplay::query_monitor_dpi(src.adapterId, src.id);
+        let effective = if let (Some(want), Some(now)) = (wanted, observed) && want != now {
+            vdisplay::set_monitor_dpi(src.adapterId, src.id, want, reused.then_some(now));
+            vdisplay::query_monitor_dpi(src.adapterId, src.id)
+        } else { observed };
+        let size = source_rect(p, &modes).map(|(_, _, w, h)| (w, h));
+        log!("privacy: virtual {} size={size:?} dpi wanted={wanted:?} observed={observed:?} effective={effective:?} reused={reused}", target.id);
+        Ok(size.zip(effective).map(|((w, h), dpi)| (w, h, dpi)))
+    });
+    match metrics {
+        Ok(value) => value,
+        Err(e) => { log!("privacy: virtual {} scale unavailable: {e:#}", target.id); None }
+    }
 }
 
 fn privacy_path_index(paths: &[DISPLAYCONFIG_PATH_INFO], target: &VirtualDisplayInfo) -> Result<usize> {
@@ -1193,8 +1554,20 @@ pub(crate) fn confirmed_private_sibling(vd: &VirtualDisplayManager, primary: &st
 // desktop. Use the active source modes in this same CCD result, not the
 // persisted Windows topology. Reject incomplete, overlapping or empty sources.
 fn distinct_desktops(paths: &[DISPLAYCONFIG_PATH_INFO], modes: &[DISPLAYCONFIG_MODE_INFO]) -> bool {
+    paths.len() >= 2 && disjoint_desktops(paths, modes, None)
+}
+
+fn extra_is_restored(d: &VirtualDisplayInfo, independent: bool, paths: &[DISPLAYCONFIG_PATH_INFO],
+    modes: &[DISPLAYCONFIG_MODE_INFO]) -> bool {
+    let Some(i) = paths.iter().position(|p| same_luid(p.targetInfo.adapterId, d.adapter_luid)
+        && p.targetInfo.id == d.target_id) else { return false; };
+    !independent || (independent_source(paths, &paths[i]) && disjoint_desktops(paths, modes, Some(i)))
+}
+
+// When checking a single restored display, keep unrelated existing mirrors legal.
+fn disjoint_desktops(paths: &[DISPLAYCONFIG_PATH_INFO], modes: &[DISPLAYCONFIG_MODE_INFO], only: Option<usize>) -> bool {
     let mut rects = Vec::with_capacity(paths.len());
-    for p in paths {
+    for (i, p) in paths.iter().enumerate() {
         let Some(mode) = modes.get(unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize) else { return false; };
         if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE ||
             !same_luid(mode.adapterId, p.sourceInfo.adapterId) || mode.id != p.sourceInfo.id { return false; }
@@ -1202,10 +1575,11 @@ fn distinct_desktops(paths: &[DISPLAYCONFIG_PATH_INFO], modes: &[DISPLAYCONFIG_M
         if s.width == 0 || s.height == 0 { return false; }
         let (x, y) = (i64::from(s.position.x), i64::from(s.position.y));
         let (right, bottom) = (x + i64::from(s.width), y + i64::from(s.height));
-        if rects.iter().any(|&(l, t, r, b)| x < r && l < right && y < b && t < bottom) { return false; }
+        if rects.iter().enumerate().any(|(j, &(l, t, r, b))| only.is_none_or(|n| n == i || n == j)
+            && x < r && l < right && y < b && t < bottom) { return false; }
         rects.push((x, y, right, bottom));
     }
-    rects.len() >= 2
+    !rects.is_empty()
 }
 
 fn private_sibling_path<'a>(paths: &'a [DISPLAYCONFIG_PATH_INFO], displays: &[VirtualDisplayInfo],
@@ -1240,6 +1614,36 @@ fn confirmed_private_path<'a>(paths: &'a [DISPLAYCONFIG_PATH_INFO], displays: &[
         bail!("存在未受保护的活动输出 / An unprotected display output is active");
     }
     Ok(&paths[privacy_path_index(paths, target)?])
+}
+
+/// Never classify an unknown/forced target as safe to stream. If any non-managed
+/// output is active, suppress it temporarily and verify a fresh CCD snapshot.
+fn ensure_private_output(vd: &VirtualDisplayManager, id: &str, can_restore_outputs: bool) -> Result<()> {
+    confirm_or_suppress(can_restore_outputs, || {
+        let displays = vd.list();
+        let (paths, _) = query_active_config()?;
+        if needs_privacy_reapply_after_sibling_close(true, &paths, &displays) { return Ok(false); }
+        let selected = confirmed_private_path(&paths, &displays, id)?;
+        source_device_name(selected).filter(|name| !name.is_empty())
+            .ok_or_else(|| anyhow!("无法确认隐私屏采集源 / Privacy capture source unavailable"))?;
+        Ok(true)
+    }, || {
+        let displays = vd.list();
+        let target = displays.iter().find(|v| v.id.eq_ignore_ascii_case(id))
+            .ok_or_else(|| anyhow!("未找到目标虚拟屏 / Privacy target not found"))?;
+        disable_physical_keep_virtual(target, &displays)
+    })
+}
+
+fn confirm_or_suppress(can_restore: bool, mut confirmed: impl FnMut() -> Result<bool>,
+    suppress: impl FnOnce() -> Result<()>) -> Result<()> {
+    if confirmed()? { return Ok(()); }
+    // A forced/unknown output may be a real connector. Do not send its pixels
+    // or disable it without a restorable layout.
+    if !can_restore { bail!("仍有无法识别的活动输出 / An unidentified display is active"); }
+    suppress()?;
+    if !confirmed()? { bail!("无法确认所有物理屏已关闭 / A display is still active after re-suppression"); }
+    Ok(())
 }
 
 /// Applies a CCD display topology containing ONLY virtual display path(s), with
@@ -1697,7 +2101,7 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let p = PrivacyController::new(dir.join("device.key"), false, None);
         *p.inner.recovery.lock().unwrap() = Some(PendingRestore {
-            owner: Some("owner".into()), target: Some("virtual-a".into()), lock_first: false,
+            owner: Some("owner".into()), target: Some("virtual-a".into()), lock_first: false, keep_extra: None,
         });
         assert!(p.is_active());
         assert_eq!(p.protected_display().as_deref(), Some("virtual-a"));
@@ -1776,6 +2180,28 @@ mod tests {
         assert_eq!(paths[0].targetInfo.id, 77);
         assert_eq!(modes.len(), 1);
         assert_eq!(modes[0].id, 3);
+    }
+
+    #[test]
+    fn waiting_disconnect_cannot_restore_across_owner_reconnect() {
+        // No display, desktop or input API is called. Exercise the same transaction
+        // guard used by the timer against a reconnect that holds the operation lock.
+        let p = PrivacyController::new(PathBuf::from("stale-disconnect-test.key"), false, None);
+        let owner = "stale-disconnect-test";
+        *p.inner.state.lock().unwrap() = Some(ActivePrivacy {
+            owner_peer_id: owner.into(), target_vdisp_id: "v1".into(), had_physical: true,
+            popout_parent: None, handoff: None, created_vdisp_id: None,
+            saved_paths: vec![], saved_modes: vec![], icon_snap: None, auto_guard_pause: None,
+            input_blocker: None, lock_failed: false,
+        });
+        assert!(p.current_disconnect(0, owner).is_some());
+        let held = p.inner.op_lock.lock().unwrap();
+        let waiting = p.clone();
+        let timer = thread::spawn(move || waiting.current_disconnect(0, owner).is_some());
+        assert!(p.on_peer_connected(owner));
+        drop(held);
+        assert!(!timer.join().unwrap());
+        assert!(p.current_disconnect(1, "different-peer").is_none());
     }
 
     #[test]
@@ -2014,6 +2440,14 @@ mod tests {
             &saved_paths, &saved_modes, &live_with_vextra, &live_modes, &[v_extra.clone()]
         ));
 
+        // Restoring the entry snapshot alone loses v-extra; bringing it back as
+        // a mirror is not a restoration of its previously independent desktop.
+        assert!(!extra_is_restored(&v_extra, true, &saved_paths, &saved_modes));
+        assert!(extra_is_restored(&v_extra, true, &live_with_vextra, &live_modes));
+        let mirrored = [make_mode(gpu, 0, 0, 1920, 1080), make_mode(vda, 1, 0, 1920, 1080)];
+        assert!(!extra_is_restored(&v_extra, true, &live_with_vextra, &mirrored));
+        assert!(extra_is_restored(&v_extra, false, &live_with_vextra, &mirrored));
+
         // 2. Same extra path if NOT managed -> rejected
         assert!(!same_saved_layout_with_managed(
             &saved_paths, &saved_modes, &live_with_vextra, &live_modes, &[]
@@ -2024,5 +2458,122 @@ mod tests {
         assert!(!same_saved_layout_with_managed(
             &saved_paths, &saved_modes, &live_with_vextra, &drifted_modes, &[v_extra]
         ));
+    }
+
+    #[test]
+    fn issue38_pick_privacy_virtual_display_reuses_existing_even_when_preferred_mismatches() {
+        use crate::vdisplay::DisplaySource;
+        let virt_luid = LUID { LowPart: 100, HighPart: 0 };
+        let make = |slot: u8, id: &str, target_id: u32, width: u16, height: u16, source: DisplaySource| VirtualDisplayInfo {
+            slot,
+            id: id.into(),
+            guid: windows::core::GUID::from_u128(slot as u128),
+            device_name: format!(r"\\.\DISPLAY{slot}"),
+            adapter_luid: virt_luid,
+            target_id,
+            width,
+            height,
+            hz: 60,
+            dpi_percent: 100,
+            kind: DisplayKind::Persistent,
+            source,
+            peer_slot: 0,
+            expires_at: None,
+        };
+        let v1 = make(1, "slot-1", 261, 1920, 1080, DisplaySource::Local);
+        let v2 = make(2, "slot-2", 262, 2560, 1600, DisplaySource::Local);
+        let other = make(
+            3,
+            "slot-3",
+            263,
+            2560,
+            1600,
+            DisplaySource::Remote { peer_id: "other-peer".into(), peer_name: "Other".into() },
+        );
+        let active = [
+            ActiveTargetKey { luid_low: virt_luid.LowPart, luid_high: 0, target_id: 261 },
+            ActiveTargetKey { luid_low: virt_luid.LowPart, luid_high: 0, target_id: 262 },
+            ActiveTargetKey { luid_low: virt_luid.LowPart, luid_high: 0, target_id: 263 },
+        ];
+
+        // 1. Two local virtual displays, neither matches preferred -> still reuses first local virtual display.
+        let vdisps = [v1.clone(), v2.clone()];
+        let picked = pick_privacy_virtual_display(&vdisps, &active, "owner", |_| false)
+            .expect("should reuse existing virtual display instead of creating a 3rd one");
+        assert_eq!(picked.id, "slot-1");
+
+        // 2. Second virtual display matches preferred -> prefers the matching one.
+        let picked = pick_privacy_virtual_display(&vdisps, &active, "owner", |v| v.width == 2560)
+            .expect("should prefer matching virtual display");
+        assert_eq!(picked.id, "slot-2");
+
+        // 3. Another peer's Remote virtual display is never hijacked even if it matches preferred.
+        let other_only = [other];
+        assert!(pick_privacy_virtual_display(&other_only, &active, "owner", |_| true).is_none());
+    }
+
+    #[test]
+    fn mutation_requires_observed_isolation_not_a_successful_driver_call() {
+        assert!(confirm_or_suppress(false, || Ok(true), || panic!("already private")).is_ok());
+        assert!(confirm_or_suppress(false, || Ok(false), || panic!("no restorable layout")).is_err());
+        assert!(confirm_or_suppress(true, || Err(anyhow!("CCD unavailable")), || panic!("unknown layout")).is_err());
+        assert!(confirm_or_suppress(true, || Ok(false), || Err(anyhow!("driver rejected"))).is_err());
+        assert!(confirm_or_suppress(true, || Ok(false), || Ok(())).is_err());
+        let mut observations = [false, true].into_iter();
+        assert!(confirm_or_suppress(true, || Ok(observations.next().unwrap()), || Ok(())).is_ok());
+    }
+
+    #[test]
+    fn needs_privacy_reapply_after_sibling_close_detects_woken_physical() {
+        let phys_luid = LUID { LowPart: 10, HighPart: 0 };
+        let virt_luid = LUID { LowPart: 99, HighPart: 0 };
+        let mk_path = |adapter: LUID, target_id: u32| {
+            let mut p = DISPLAYCONFIG_PATH_INFO::default();
+            p.targetInfo.adapterId = adapter;
+            p.targetInfo.id = target_id;
+            p.targetInfo.targetAvailable = true.into();
+            p
+        };
+        let v1 = VirtualDisplayInfo {
+            slot: 1,
+            id: "v1".into(),
+            guid: windows::core::GUID::from_u128(1),
+            device_name: r"\\.\DISPLAY1".into(),
+            adapter_luid: virt_luid,
+            target_id: 261,
+            width: 1920,
+            height: 1080,
+            hz: 60,
+            dpi_percent: 100,
+            kind: DisplayKind::Temporary,
+            source: crate::vdisplay::DisplaySource::Remote {
+                peer_id: "owner".into(),
+                peer_name: "Owner".into(),
+            },
+            peer_slot: 0,
+            expires_at: None,
+        };
+        let p_phys = mk_path(phys_luid, 300);
+        let p_v1 = mk_path(virt_luid, 261);
+
+        // Privacy active + woken physical path -> must re-apply suppression.
+        assert!(needs_privacy_reapply_after_sibling_close(true, &[p_phys, p_v1], &[v1.clone()]));
+        // Privacy active + only virtual path active -> no re-apply needed.
+        assert!(!needs_privacy_reapply_after_sibling_close(true, &[p_v1], &[v1.clone()]));
+        // Privacy off + physical path active -> no re-apply needed.
+        assert!(!needs_privacy_reapply_after_sibling_close(false, &[p_phys, p_v1], &[v1]));
+    }
+
+    #[test]
+    fn evaluate_create_display_policy_guards_recovery_auto_and_persistence() {
+        assert!(evaluate_create_display_policy(true, false, false, false, DisplayKind::Temporary).is_err());
+        assert!(evaluate_create_display_policy(false, true, true, false, DisplayKind::Auto).is_err());
+        assert!(evaluate_create_display_policy(false, false, false, true, DisplayKind::Auto).is_err());
+
+        let temp_in_privacy = evaluate_create_display_policy(false, true, true, false, DisplayKind::Temporary).unwrap();
+        assert!(!temp_in_privacy.persist_topology);
+
+        let temp_normal = evaluate_create_display_policy(false, false, false, true, DisplayKind::Temporary).unwrap();
+        assert!(temp_normal.persist_topology);
     }
 }

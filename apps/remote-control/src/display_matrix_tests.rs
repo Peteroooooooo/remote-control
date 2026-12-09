@@ -9,19 +9,26 @@ use std::cell::Cell;
 
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO,
-    DISPLAYCONFIG_RATIONAL, DISPLAYCONFIG_ROTATION_IDENTITY,
+    DISPLAYCONFIG_RATIONAL, DISPLAYCONFIG_ROTATION_IDENTITY, SDC_SAVE_TO_DATABASE,
+    SET_DISPLAY_CONFIG_FLAGS,
 };
 use windows::Win32::Foundation::{LUID, POINTL, RECT};
+use windows::Win32::Graphics::Gdi::{
+    DISPLAYCONFIG_PATH_ACTIVE, DISPLAYCONFIG_PATH_MODE_IDX_INVALID,
+};
 
 use crate::host::PeerSessions;
 use crate::monitors::{self, Selection};
 use crate::privacy::{
-    is_headless_placeholder_path, original_physical_visible, private_sibling_allowed,
-    same_saved_layout_with_managed, settle_saved_layout,
+    evaluate_create_display_policy, is_headless_placeholder_path,
+    needs_privacy_reapply_after_sibling_close, original_physical_visible,
+    private_sibling_allowed, same_saved_layout_with_managed, settle_saved_layout,
 };
 use crate::proto::{MonitorDesc, Msg, VDISP_KIND_NONE, VDISP_KIND_TEMP};
 use crate::vdisplay::{
-    plan_display_layout, DisplayKind, DisplayModeInfo, DisplaySource, TargetKey, VirtualDisplayInfo,
+    build_restore_dropped_paths, find_dropped_before_targets, plan_display_layout,
+    turn_off_woken_flags, DisplayKind, DisplayModeInfo, DisplaySource, TargetKey,
+    VirtualDisplayInfo,
 };
 
 fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
@@ -141,6 +148,30 @@ fn matrix_headless_placeholder_profiles_fail_closed() {
     // Real physical monitor visible -> true; hidden while only virtual is live -> false
     assert!(original_physical_visible(&[p_rog_phys, p_rog_vdisp], &[p_rog_phys, p_rog_vdisp], &managed));
     assert!(!original_physical_visible(&[p_rog_phys, p_rog_vdisp], &[p_rog_vdisp], &managed));
+}
+
+#[test]
+fn manual_privacy_preserves_four_virtual_windows_without_weakening_automatic_privacy() {
+    use crate::privacy::{PrivacyRequest::{Automatic, Manual}, begin_privacy_switch, only_managed_virtual_outputs};
+    let mut paths = (1..=4).map(|n| mk_ccd_path(99, n, n - 1, 60, true, 0)).collect::<Vec<_>>();
+    let managed = (1..=4).map(|n| mk_managed_vdisp(&format!("v{n}"), 99, n)).collect::<Vec<_>>();
+    let closed = Cell::new(false);
+    let start = |req, p: &[DISPLAYCONFIG_PATH_INFO], m: &[VirtualDisplayInfo]| {
+        closed.set(false);
+        let started = begin_privacy_switch(req, || Ok(only_managed_virtual_outputs(p, m)), || closed.set(true)).unwrap();
+        assert_eq!(started, closed.get());
+        started
+    };
+    assert!(!start(Manual, &paths, &managed), "no driver change or child eviction for a manual headless toggle");
+    assert!(start(Automatic, &paths, &managed), "automatic privacy is a requirement, not a convenience");
+    assert!(start(Manual, &[], &managed));
+    assert!(start(Manual, &paths, &managed[..3]), "unknown target is not a virtual-only desktop");
+    let mut ambiguous = managed.clone();
+    ambiguous.push(managed[3].clone());
+    assert!(start(Manual, &paths, &ambiguous));
+    paths[0].targetInfo.statusFlags |= 0x4;
+    assert!(start(Manual, &paths, &managed), "forced output is not positive proof");
+    assert!(begin_privacy_switch(Manual, || anyhow::bail!("CCD unavailable"), || panic!("must not close")).is_err());
 }
 
 /// 2. Privacy Restore Matrix: {Single, Dual, ROG} × {0..3 extra managed virtual displays} × {clean vs leak/drift}.
@@ -552,4 +583,162 @@ fn matrix_dual_gpu_clone_attach_and_privacy_unlock_sequence() {
         same_saved_layout_with_managed(&saved_paths, &saved_modes, &live_paths, &live_modes, &[managed_v2]),
         "privacy exit must succeed when user-created managed v2 remains attached alongside restored ROG panel"
     );
+}
+
+
+/// 11. Regression for real headless server bug: attaching VDisp #2 causes Windows CCD
+/// topology DB to silently reset VDisp #1 from 1280x720 to 1920x1080. `plan_display_layout`
+/// must restore VDisp #1's pre-attach resolution (1280x720) AND place VDisp #2 flush at x=1280.
+#[test]
+fn matrix_vdisplay_restores_existing_mode_drifted_by_ccd_topology_db() {
+    let v1 = target(99, 1);
+    let before = vec![(v1, rect(0, 0, 1280, 720))];
+    // After attaching VDisp #2, Windows CCD reloaded cached 1920x1080 on VDisp #1.
+    let current_others = vec![(v1, "\\\\.\\DISPLAY3".into(), rect(0, 0, 1920, 1080))];
+    let plan = plan_display_layout(
+        &before,
+        &current_others,
+        Some(DisplayModeInfo { rect: rect(1920, 0, 1920, 1080), width: 1920, height: 1080, hz: 120 }),
+        1920,
+        1080,
+        120,
+    );
+    assert_eq!(plan.other_moves.len(), 1);
+    assert_eq!(plan.other_moves[0].device_name, "\\\\.\\DISPLAY3");
+    assert_eq!(plan.other_moves[0].restore_size, Some((1280, 720)));
+    assert!(plan.other_moves[0].set_primary);
+    let vc = plan.vdisp_change.expect("VDisp #2 must pull flush to restored x=1280");
+    assert_eq!((vc.x, vc.y, vc.set_primary), (1280, 0, false));
+}
+
+/// 12. Attaching a 2nd virtual display when Windows CCD drops the pre-attach physical display:
+/// dropped physical target is detected and restored on a free source, `plan_display_layout`
+/// keeps `phys_rog` primary at (0, 0), and `privacy::enable` sees `had_physical = true`.
+#[test]
+fn matrix_attach_second_vdisp_recovers_dropped_physical_and_keeps_had_physical_true() {
+    let phys_rog = target(10, 300);
+    let v1 = target(99, 1);
+    let v2 = target(99, 2);
+
+    // Before attaching v2: [phys_rog, v1] are active.
+    let before_keys = vec![phys_rog, v1];
+    // After attaching v2, Windows CCD applied a cached topology that dropped phys_rog, leaving [v1, v2].
+    let current_after_attach = vec![v1, v2];
+    let dropped = find_dropped_before_targets(&before_keys, &current_after_attach);
+    assert_eq!(dropped, vec![phys_rog]);
+
+    let mut p_phys = mk_ccd_path(10, 300, 0, 240, true, 0);
+    p_phys.sourceInfo.id = 0;
+    p_phys.flags = 0; // dropped (inactive)
+    let mut p_v1 = mk_ccd_path(99, 1, 1, 60, true, 0);
+    p_v1.sourceInfo.id = 0;
+    p_v1.flags = DISPLAYCONFIG_PATH_ACTIVE;
+    let mut p_v2 = mk_ccd_path(99, 2, 2, 60, true, 0);
+    p_v2.sourceInfo.id = 1;
+    p_v2.flags = DISPLAYCONFIG_PATH_ACTIVE;
+
+    let all_paths = vec![p_phys, p_v1, p_v2];
+    let keep_active = vec![phys_rog, v1, v2];
+    let restored = build_restore_dropped_paths(&all_paths, &dropped, &keep_active)
+        .expect("dropped physical display must be re-activated alongside v1 and v2");
+    assert_eq!(restored.len(), 3);
+    let restored_phys = restored
+        .iter()
+        .find(|p| p.targetInfo.adapterId.LowPart == 10 && p.targetInfo.id == 300)
+        .expect("phys_rog must be present in restored path set");
+    assert_ne!(restored_phys.flags & DISPLAYCONFIG_PATH_ACTIVE, 0);
+    assert_eq!(unsafe { restored_phys.sourceInfo.Anonymous.modeInfoIdx }, DISPLAYCONFIG_PATH_MODE_IDX_INVALID);
+
+    // Layout planner now sees phys_rog back in `current_others` and restores it as primary at (0, 0).
+    let before_rects = vec![
+        (phys_rog, rect(0, 0, 2560, 1600)),
+        (v1, rect(2560, 0, 1920, 1080)),
+    ];
+    let current_others = vec![
+        (phys_rog, r"\\.\DISPLAY44".into(), rect(1920, 0, 2560, 1600)),
+        (v1, r"\\.\DISPLAY_V1".into(), rect(0, 0, 1920, 1080)),
+    ];
+    let plan = plan_display_layout(
+        &before_rects,
+        &current_others,
+        Some(DisplayModeInfo { rect: rect(4480, 0, 1920, 1080), width: 1920, height: 1080, hz: 60 }),
+        1920,
+        1080,
+        60,
+    );
+    let phys_move = plan
+        .other_moves
+        .iter()
+        .find(|m| m.device_name == r"\\.\DISPLAY44")
+        .expect("phys_rog must be moved back to (0, 0) primary");
+    assert_eq!((phys_move.x, phys_move.y, phys_move.set_primary), (0, 0, true));
+
+    // When privacy::enable subsequently snapshots active paths, phys_rog is visible -> had_physical = true.
+    let managed = vec![mk_managed_vdisp("v1", 99, 1), mk_managed_vdisp("v2", 99, 2)];
+    assert!(
+        original_physical_visible(&restored, &restored, &managed),
+        "privacy::enable must see restored physical display (had_physical = true)"
+    );
+}
+
+/// 13. Closing a sibling virtual display during active privacy mode wakes a physical monitor:
+/// `needs_privacy_reapply_after_sibling_close` detects the leak, and after re-suppression
+/// `roster_allowed(true, ...)` and `private_index` remain valid.
+#[test]
+fn matrix_closing_sibling_vdisp_during_privacy_triggers_resuppression() {
+    let p_phys = mk_ccd_path(10, 300, 0, 240, true, 0);
+    let p_v1 = mk_ccd_path(99, 1, 1, 60, true, 0);
+    let managed_remaining = vec![mk_managed_vdisp("v1", 99, 1)];
+
+    // After closing sibling v2, Windows CCD wakes physical monitor alongside v1.
+    let live_after_v2_close = vec![p_phys, p_v1];
+    assert!(
+        needs_privacy_reapply_after_sibling_close(true, &live_after_v2_close, &managed_remaining),
+        "must detect woken physical display after closing sibling virtual display"
+    );
+
+    // Before re-suppression, privacy monitor roster rejects the physical leak.
+    let phys_desc = mk_monitor_desc("phys-rog", "ROG Panel", 0, 0, 2560, 1600, false);
+    let v1_desc = mk_monitor_desc("v1", "Virtual 1", 0, 0, 1920, 1080, true);
+    assert!(!monitors::roster_allowed(true, &[phys_desc, v1_desc.clone()]));
+
+    // After re-applying disable_physical_keep_virtual, only v1 remains active.
+    let live_after_resuppress = vec![p_v1];
+    assert!(!needs_privacy_reapply_after_sibling_close(
+        true,
+        &live_after_resuppress,
+        &managed_remaining
+    ));
+    assert!(monitors::roster_allowed(true, &[v1_desc.clone()]));
+    assert_eq!(monitors::private_index(&[v1_desc], "v1").ok(), Some(0));
+}
+
+/// 14. Creating a virtual display while privacy mode is active:
+/// - rejects creation during recovery,
+/// - rejects `Auto` virtual display when a physical monitor existed or is live,
+/// - allows `Temporary` virtual display with `persist_topology = false`,
+/// - and `turn_off_woken_flags(false)` omits `SDC_SAVE_TO_DATABASE` so Windows CCD
+///   does not persist the privacy-mode topology into the user's normal layout.
+#[test]
+fn matrix_privacy_active_create_display_policy_and_non_persistent_flags() {
+    // Recovery in progress blocks any new virtual display.
+    assert!(evaluate_create_display_policy(true, true, true, false, DisplayKind::Temporary).is_err());
+
+    // Auto virtual display is blocked if privacy suppressed a physical display or one is live.
+    assert!(evaluate_create_display_policy(false, true, true, false, DisplayKind::Auto).is_err());
+    assert!(evaluate_create_display_policy(false, false, false, true, DisplayKind::Auto).is_err());
+
+    // Temporary virtual display during active privacy succeeds without persisting topology.
+    let policy =
+        evaluate_create_display_policy(false, true, true, false, DisplayKind::Temporary).unwrap();
+    assert!(!policy.persist_topology);
+    let flags = turn_off_woken_flags(policy.persist_topology);
+    assert_eq!(flags & SDC_SAVE_TO_DATABASE, SET_DISPLAY_CONFIG_FLAGS(0));
+
+    // Normal mode persists topology and includes SDC_SAVE_TO_DATABASE.
+    let normal_policy =
+        evaluate_create_display_policy(false, false, false, true, DisplayKind::Temporary).unwrap();
+    assert!(normal_policy.persist_topology);
+    let normal_flags = turn_off_woken_flags(normal_policy.persist_topology);
+    assert_ne!(normal_flags & SDC_SAVE_TO_DATABASE, SET_DISPLAY_CONFIG_FLAGS(0));
 }
