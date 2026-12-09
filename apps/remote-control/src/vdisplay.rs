@@ -1522,10 +1522,9 @@ fn attach_sudo_display(
         if rc != ERROR_SUCCESS.0 as i32 {
             log!("vdisplay: SetDisplayConfig(SDC_TOPOLOGY_EXTEND) returned {rc}");
         }
-        if wait_for_extended_path(out.adapter_luid, out.target_id, Duration::from_secs(3)).is_none()
-            && rc == windows::Win32::Foundation::ERROR_GEN_FAILURE.0 as i32
-            && manager.can_reconcile() // Never add this retry during privacy or recovery.
-        {
+        let independent = wait_for_extended_path(out.adapter_luid, out.target_id, Duration::from_secs(3)).is_some();
+        if retry_unconfirmed_extend(rc, independent) && manager.can_reconcile() {
+            log!("vdisplay: Extend returned {rc}, target {} still not independently attached; checking for a free source", out.target_id);
             match retry_clone_on_free_source(&before, &out) {
                 Ok(()) => { let _ = wait_for_extended_path(out.adapter_luid, out.target_id, Duration::from_secs(1)); }
                 Err(e) => log!("vdisplay: target {}: no independent retry after Windows {rc}: {e:#}", out.target_id),
@@ -1765,7 +1764,12 @@ fn query_display_config_raw(
     }
 }
 
-// QDC_ALL_PATHS is expensive; only consult it after the ordinary Extend operation failed.
+// Success means Windows accepted the request, not that the target actually extended.
+fn retry_unconfirmed_extend(rc: i32, independent: bool) -> bool {
+    !independent && (rc == ERROR_SUCCESS.0 as i32 || rc == windows::Win32::Foundation::ERROR_GEN_FAILURE.0 as i32)
+}
+
+// QDC_ALL_PATHS is expensive; only consult it after the ordinary Extend didn't attach the target.
 // Indexes belong to this one snapshot. All existing outputs keep their modes and priority;
 // Windows may choose a mode only for the new target, never rewrite an existing mode.
 fn free_source_plan(
@@ -2633,6 +2637,18 @@ mod tests {
             top,
             right: left + width,
             bottom: top + height,
+        }
+    }
+
+    #[test]
+    fn extend_retry_depends_on_the_observed_layout_not_success_alone() {
+        for rc in [0, 31] {
+            assert!(retry_unconfirmed_extend(rc, false));
+            assert!(!retry_unconfirmed_extend(rc, true));
+        }
+        for rc in [5, 50, 87] {
+            assert!(!retry_unconfirmed_extend(rc, false));
+            assert!(!retry_unconfirmed_extend(rc, true));
         }
     }
 
