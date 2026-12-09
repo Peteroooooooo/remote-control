@@ -512,11 +512,13 @@ impl VirtualDisplayManager {
                         continue;
                     }
                     let now = Instant::now();
-                    let expired_ids: Vec<String> = st
+                    let expired: Vec<_> = st
                         .displays
                         .iter()
-                        .filter(|d| d.expires_at.is_some_and(|t| t <= now))
-                        .map(|d| d.id.clone())
+                        .filter_map(|d| {
+                            let deadline = d.expires_at?;
+                            (deadline <= now).then(|| (d.id.clone(), deadline))
+                        })
                         .collect();
                     drop(st);
 
@@ -552,9 +554,8 @@ impl VirtualDisplayManager {
                         last_tick_ms = Some(unsafe { GetTickCount64() });
                     }
 
-                    for id in expired_ids {
-                        log!("vdisplay: grace period expired, removing virtual display {id}");
-                        if let Err(e) = mgr.close_by_id(&id) {
+                    for (id, deadline) in expired {
+                        if let Err(e) = mgr.close_if_grace_expired(&id, deadline) {
                             log!("vdisplay: failed to remove expired display {id}: {e:#}");
                         }
                         let _ = sudo_ping();
@@ -1025,8 +1026,25 @@ impl VirtualDisplayManager {
         Ok(())
     }
 
+    fn close_if_grace_expired(&self, id: &str, deadline: Instant) -> Result<()> {
+        let _op = self.inner.op_lock.lock().unwrap();
+        // Reconnect, another disconnect, or a replacement may have invalidated the
+        // watchdog's snapshot while it was pinging/reconciling. Never close by ID alone.
+        if self.inner.state.lock().unwrap().displays.iter()
+            .any(|d| d.id == id && d.expires_at == Some(deadline))
+        {
+            log!("vdisplay: grace period expired, removing virtual display {id}");
+            self.close_by_id_locked(id)?;
+        }
+        Ok(())
+    }
+
     pub fn close_by_id(&self, id: &str) -> Result<VirtualDisplayInfo> {
         let _op = self.inner.op_lock.lock().unwrap();
+        self.close_by_id_locked(id)
+    }
+
+    fn close_by_id_locked(&self, id: &str) -> Result<VirtualDisplayInfo> {
         close_live_display(&self.inner.state, &self.inner.config_path, id, |item| {
             let icon_snap = crate::desktop_icons::capture();
             sudo_remove_display(item.guid).context("驱动未能关闭虚拟屏 / Driver could not close display")?;
@@ -1041,6 +1059,7 @@ impl VirtualDisplayManager {
     pub fn on_peer_connected(&self, peer_id: &str) {
         let mut changed = false;
         {
+            let _op = self.inner.op_lock.lock().unwrap();
             let mut st = self.inner.state.lock().unwrap();
             for d in &mut st.displays {
                 if let DisplaySource::Remote { peer_id: owner, .. } = &d.source
@@ -1060,8 +1079,9 @@ impl VirtualDisplayManager {
     /// Starts the 2-minute deletion grace timer for temporary/auto displays owned by `peer_id`.
     pub fn on_peer_disconnected(&self, peer_id: &str, protected_display: Option<&str>) {
         let mut changed = false;
-        let deadline = Instant::now() + TEMP_GRACE_DURATION;
         {
+            let _op = self.inner.op_lock.lock().unwrap();
+            let deadline = Instant::now() + TEMP_GRACE_DURATION;
             let mut st = self.inner.state.lock().unwrap();
             for d in &mut st.displays {
                 if d.kind != DisplayKind::Persistent
@@ -2480,6 +2500,33 @@ mod tests {
             right: left + width,
             bottom: top + height,
         }
+    }
+
+    #[test]
+    fn reconnect_invalidates_a_collected_grace_expiry() {
+        let deadline = Instant::now();
+        let display = VirtualDisplayInfo {
+            slot: 1, id: "test-display".into(), guid: GUID::from_u128(0), device_name: String::new(),
+            adapter_luid: LUID::default(), target_id: 0, width: 1920, height: 1080, hz: 60,
+            dpi_percent: 100, kind: DisplayKind::Temporary, peer_slot: 0,
+            source: DisplaySource::Remote { peer_id: "peer".into(), peer_name: String::new() },
+            expires_at: Some(deadline),
+        };
+        // No background thread, live driver, or real topology. Exercise the actual
+        // reconnect/disconnect transitions after the watchdog has taken its snapshot.
+        let mgr = VirtualDisplayManager { inner: Arc::new(ManagerInner {
+            host_id: String::new(), config_path: PathBuf::new(), op_lock: Mutex::new(()),
+            state: Mutex::new(State { displays: vec![display], config: Default::default(),
+                driver_override: None, driver_probe_cache: None }),
+            on_change: Mutex::new(None), reconcile_guard: Mutex::new(None), stop: AtomicBool::new(false),
+            wake: std::sync::Condvar::new(), watchdog: Mutex::new(None),
+        }) };
+        mgr.on_peer_connected("peer");
+        mgr.close_if_grace_expired("test-display", deadline).unwrap();
+        assert_eq!(mgr.inner.state.lock().unwrap().displays[0].expires_at, None);
+        mgr.on_peer_disconnected("peer", None);
+        mgr.close_if_grace_expired("test-display", deadline).unwrap();
+        assert!(mgr.inner.state.lock().unwrap().displays[0].expires_at.unwrap() > deadline);
     }
 
     #[test]
