@@ -2456,7 +2456,12 @@ fn monitor_menu_layout_inner(
     let f_xs = c.font(px(11), false);
     let pad = px(8);
     let close_txt = tr("关闭", "Close");
-    let close_w = c.text_width(close_txt, f_xs) + px(18);
+    let protected_txt = tr("保护中", "Protected");
+    let close_w = if look.privacy_screen {
+        c.text_width(close_txt, f_xs).max(c.text_width(protected_txt, f_xs))
+    } else {
+        c.text_width(close_txt, f_xs)
+    } + px(18);
 
     struct RowInfo {
         idx: usize,
@@ -2764,7 +2769,7 @@ fn monitor_menu_layout_inner(
                 action: MonAction::SelectMonitor(row.idx, look.monitor_list[row.idx].id.clone()),
                 style: BtnStyle::Row,
                 active: false,
-                disabled: false,
+                disabled: look.privacy_screen && !active,
                 font: MonFont::Regular,
             });
             let radio_cx = pad + px(10) + px(6);
@@ -2808,14 +2813,15 @@ fn monitor_menu_layout_inner(
                 let cl = w - pad - px(8) - close_w;
                 let ct = y + (rh - ch) / 2;
                 let id = look.monitor_list[row.idx].id.clone();
+                let protected = look.privacy_screen && look.monitor_idx == row.idx;
                 elems.push(MonElem::Button {
                     r: rect(cl, ct, cl + close_w, ct + ch),
                     radius: ch / 2,
-                    text: close_txt.into(),
+                    text: if protected { protected_txt } else { close_txt }.into(),
                     action: MonAction::CloseVirtual(id),
-                    style: BtnStyle::Danger,
+                    style: if protected { BtnStyle::Ghost } else { BtnStyle::Danger },
                     active: false,
-                    disabled: false,
+                    disabled: protected,
                     font: MonFont::Tiny,
                 });
             }
@@ -3905,6 +3911,17 @@ fn submit_mon_create(st: &mut State) {
         let Ok(phz) = st.mon_hz_buf.trim().parse::<u16>() else { return };
         (pw & !1, ph & !1, phz)
     };
+    window::clear_vdisplay_error();
+    if !window::try_send_ctrl(Msg::VirtualDisplayCreate {
+        width: w,
+        height: h,
+        hz,
+        dpi_percent: follow.dpi_percent,
+        auto: is_no_display,
+    }) {
+        window::set_vdisplay_error(tr("连接已断开，未发送创建请求", "Disconnected; display creation was not sent").into());
+        return;
+    }
     st.mon_field = None;
     st.monitor_menu = false;
     st.mon_view = MonView::List;
@@ -3923,23 +3940,16 @@ fn submit_mon_create(st: &mut State) {
             }
         });
     }
-    window::clear_vdisplay_error();
-    window::send_ctrl(Msg::VirtualDisplayCreate {
-        width: w,
-        height: h,
-        hz,
-        dpi_percent: follow.dpi_percent,
-        auto: is_no_display,
-    });
 }
 
 fn run_mon_action(st: &mut State, action: MonAction) {
     match action {
         MonAction::SelectMonitor(idx, id) => {
-            let (_, list) = window::monitors_list();
+            let (current, list) = window::monitors_list();
             let Some(index) = resolve_monitor_row(&list, idx, &id) else {
                 return;
             };
+            if window::privacy_screen() && index != current { return; }
             window::select_monitor_index(index);
             st.monitor_menu = false;
             st.mon_view = MonView::List;
@@ -3962,8 +3972,16 @@ fn run_mon_action(st: &mut State, action: MonAction) {
             window::request_remote_windows(false);
         }
         MonAction::CloseVirtual(id) => {
+            if window::privacy_screen() {
+                let (current, list) = window::monitors_list();
+                if list.get(current).is_some_and(|m| m.id == id) {
+                    return;
+                }
+            }
             window::clear_vdisplay_error();
-            window::send_ctrl(Msg::VirtualDisplayClose { id });
+            if !window::try_send_ctrl(Msg::VirtualDisplayClose { id }) {
+                window::set_vdisplay_error(tr("连接已断开，未发送关闭请求", "Disconnected; display closure was not sent").into());
+            }
         }
         MonAction::PullWindow(hwnd) => {
             let (cur, _) = window::monitors_list();
@@ -5748,6 +5766,22 @@ mod tests {
         look.privacy_pending = None;
         look.monitor_list[0].is_virtual = false;
         assert!(hits(&look).is_empty());
+    }
+
+    #[test]
+    fn close_hit_is_disabled_only_for_the_current_private_screen() {
+        let st = test_state();
+        let mut look = test_look();
+        look.monitor_idx = 1;
+        let px = |v: i32| v;
+        for on in [false, true, false] {
+            look.privacy_screen = on;
+            let layout = monitor_menu_layout_inner(&px, &st, &look, &PAL_DARK, false);
+            let hits = paint_hits(&layout, &st);
+            assert_eq!(hits.iter().any(|(a, _)| matches!(a, MonAction::CloseVirtual(id) if id == "virt-1")), !on);
+            assert!(hits.iter().any(|(a, _)| matches!(a, MonAction::CloseVirtual(id) if id == "virt-2")));
+            assert_eq!(hits.iter().any(|(a, _)| matches!(a, MonAction::SelectMonitor(_, id) if id == "virt-2")), !on);
+        }
     }
 
     #[test]

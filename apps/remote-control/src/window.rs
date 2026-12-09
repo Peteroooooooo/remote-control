@@ -392,10 +392,12 @@ pub fn request_privacy_screen(on: bool) {
 
 }
 
+pub fn try_send_ctrl(msg: Msg) -> bool {
+    STATE.get().is_some_and(|s| s.ctrl.send(msg).is_ok())
+}
+
 pub fn send_ctrl(msg: Msg) {
-    if let Some(s) = STATE.get() {
-        let _ = s.ctrl.send(msg);
-    }
+    let _ = try_send_ctrl(msg);
 }
 
 pub fn monitors_list() -> (usize, Vec<MonitorDesc>) {
@@ -422,17 +424,18 @@ pub fn move_window_to_monitor(hwnd: u64, monitor: usize) {
 pub fn select_monitor_index(index: usize) {
     let id_to_save = {
         let g = MONITORS.lock().unwrap();
+        if privacy_screen() && index != g.0 { return; }
         g.1.get(index).map(|m| m.id.clone())
     };
+    if id_to_save.is_none() || !try_send_ctrl(Msg::SelectMonitor { index: index.min(255) as u8 }) {
+        return;
+    }
     if detached() {
         if let Some(id) = id_to_save.as_deref() {
             set_detached(id);
         }
     } else if let (Some(dev), Some(id)) = (crate::quality::current_device_id(), id_to_save) {
         crate::quality::save_vdisp_pref(&dev, |p| p.last_display_id = id);
-    }
-    if let Some(s) = STATE.get() {
-        let _ = s.ctrl.send(Msg::SelectMonitor { index: index.min(255) as u8 });
     }
 }
 
