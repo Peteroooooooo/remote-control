@@ -765,7 +765,7 @@ impl VirtualDisplayManager {
                 saved.height,
                 saved.hz
             );
-            match attach_sudo_display(saved.width, saved.height, saved.hz, saved.dpi_percent, guid) {
+            match attach_sudo_display(self, saved.width, saved.height, saved.hz, saved.dpi_percent, guid) {
                 Ok(hw) => {
                     let info = VirtualDisplayInfo {
                         slot: saved.slot,
@@ -859,7 +859,7 @@ impl VirtualDisplayManager {
         };
 
         let guid = derive_persistent_guid(&self.inner.host_id, slot);
-        let hw = attach_sudo_display(w, h, hz, dpi_percent, guid)?;
+        let hw = attach_sudo_display(self, w, h, hz, dpi_percent, guid)?;
         let info = VirtualDisplayInfo {
             slot,
             id: guid_to_string(&guid),
@@ -930,7 +930,7 @@ impl VirtualDisplayManager {
         };
 
         let guid = derive_remote_guid(peer_id, peer_slot);
-        let hw = attach_sudo_display(w, h, hz, dpi_percent, guid)?;
+        let hw = attach_sudo_display(self, w, h, hz, dpi_percent, guid)?;
         let info = VirtualDisplayInfo {
             slot,
             id: guid_to_string(&guid),
@@ -1437,6 +1437,7 @@ struct AttachedDisplay {
 }
 
 fn attach_sudo_display(
+    manager: &VirtualDisplayManager,
     w: u16,
     h: u16,
     hz: u16,
@@ -1517,13 +1518,19 @@ fn attach_sudo_display(
             path.target_id,
             path.device_name
         );
-        unsafe {
-            let rc = SetDisplayConfig(None, None, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
-            if rc != ERROR_SUCCESS.0 as i32 {
-                log!("vdisplay: SetDisplayConfig(SDC_TOPOLOGY_EXTEND) returned {rc}");
+        let rc = unsafe { SetDisplayConfig(None, None, SDC_TOPOLOGY_EXTEND | SDC_APPLY) };
+        if rc != ERROR_SUCCESS.0 as i32 {
+            log!("vdisplay: SetDisplayConfig(SDC_TOPOLOGY_EXTEND) returned {rc}");
+        }
+        if wait_for_extended_path(out.adapter_luid, out.target_id, Duration::from_secs(3)).is_none()
+            && rc == windows::Win32::Foundation::ERROR_GEN_FAILURE.0 as i32
+            && manager.can_reconcile() // Never add this retry during privacy or recovery.
+        {
+            match retry_clone_on_free_source(&before, &out) {
+                Ok(()) => { let _ = wait_for_extended_path(out.adapter_luid, out.target_id, Duration::from_secs(1)); }
+                Err(e) => log!("vdisplay: target {}: no independent retry after Windows {rc}: {e:#}", out.target_id),
             }
         }
-        let _ = wait_for_extended_path(out.adapter_luid, out.target_id, Duration::from_secs(3));
         let _ = sudo_ping();
     }
     if turn_off_woken(&before, out.adapter_luid, out.target_id) {
@@ -1756,6 +1763,86 @@ fn query_display_config_raw(
         }
         bail!("QueryDisplayConfig failed: ERROR_INSUFFICIENT_BUFFER after retries")
     }
+}
+
+// QDC_ALL_PATHS is expensive; only consult it after the ordinary Extend operation failed.
+// Indexes belong to this one snapshot. All existing outputs keep their modes and priority;
+// Windows may choose a mode only for the new target, never rewrite an existing mode.
+fn free_source_plan(
+    all: &[DISPLAYCONFIG_PATH_INFO], modes: &[DISPLAYCONFIG_MODE_INFO], before: &[BeforeDisplay],
+    out: &SudoAddOut,
+) -> Result<Vec<DISPLAYCONFIG_PATH_INFO>> {
+    use windows::Win32::{Devices::Display::DISPLAYCONFIG_MODE_INFO_TYPE_TARGET,
+        Graphics::Gdi::DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE};
+    let target = |p: &DISPLAYCONFIG_PATH_INFO| same_luid(p.targetInfo.adapterId, out.adapter_luid)
+        && p.targetInfo.id == out.target_id;
+    let active = |p: &DISPLAYCONFIG_PATH_INFO| p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0;
+    let mut keep: Vec<_> = all.iter().copied().filter(|p| active(p) && !target(p)).collect();
+    if before.is_empty() || keep.len() != before.len() || all.iter().filter(|p| active(p) && target(p)).count() != 1 {
+        bail!("active target set changed");
+    }
+    for old in before {
+        let p = keep.iter().find(|p| TargetKey::from_parts(p.targetInfo.adapterId, p.targetInfo.id)
+            == TargetKey::from_path(&old.path)).context("previous output missing")?;
+        if !p.targetInfo.targetAvailable.as_bool() || p.sourceInfo.id != old.path.source_id
+            || !same_luid(p.sourceInfo.adapterId, old.path.source_adapter_luid) {
+            bail!("previous output moved to another source");
+        }
+        let mode_index = |idx: u32| if p.flags & DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE != 0 {
+            (idx >> 16) as usize
+        } else { idx as usize };
+        let (si, ti) = unsafe { (mode_index(p.sourceInfo.Anonymous.modeInfoIdx), mode_index(p.targetInfo.Anonymous.modeInfoIdx)) };
+        let src = modes.get(si).filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
+            && m.id == p.sourceInfo.id && same_luid(m.adapterId, p.sourceInfo.adapterId))
+            .context("active source mode unavailable")?;
+        let tgt = modes.get(ti).filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET
+            && m.id == p.targetInfo.id && same_luid(m.adapterId, p.targetInfo.adapterId))
+            .context("active target mode unavailable")?;
+        let baseline = old.mode.context("previous desktop mode unavailable")?;
+        let sm = unsafe { src.Anonymous.sourceMode };
+        let hz = unsafe { tgt.Anonymous.targetMode.targetVideoSignalInfo.vSyncFreq };
+        let hz = hz.Numerator.checked_div(hz.Denominator).unwrap_or(0);
+        if (sm.width, sm.height, sm.position.x, sm.position.y) !=
+            (baseline.width, baseline.height, baseline.rect.left, baseline.rect.top)
+            || !refresh_matches(hz, u32::from(crate::monitors::normalize_refresh_hz(baseline.hz))) {
+            bail!("previous desktop mode changed");
+        }
+    }
+    let mut spare = all.iter().copied().find(|p| target(p) && !active(p) && p.targetInfo.targetAvailable.as_bool()
+        && same_luid(p.sourceInfo.adapterId, out.adapter_luid)
+        && !all.iter().any(|a| active(a) && same_luid(a.sourceInfo.adapterId, p.sourceInfo.adapterId)
+            && a.sourceInfo.id == p.sourceInfo.id)).context("Windows offered no unused source for this target")?;
+    spare.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+    spare.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+    spare.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+    keep.push(spare);
+    Ok(keep)
+}
+
+fn retry_clone_on_free_source(before: &[BeforeDisplay], out: &SudoAddOut) -> Result<()> {
+    use windows::Win32::{Devices::Display::{QDC_VIRTUAL_REFRESH_RATE_AWARE, SDC_VALIDATE,
+        SDC_VIRTUAL_MODE_AWARE, SDC_VIRTUAL_REFRESH_RATE_AWARE}, Foundation::ERROR_INVALID_PARAMETER};
+    let mut query = QDC_ALL_PATHS | QDC_VIRTUAL_MODE_AWARE;
+    let mut flags = SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VIRTUAL_MODE_AWARE;
+    // Keep dynamic refresh mode on Windows 11; Windows 10 doesn't recognize this flag.
+    let (mut n, mut m) = (0, 0);
+    let version = unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE
+        | QDC_VIRTUAL_REFRESH_RATE_AWARE, &mut n, &mut m) };
+    if version == ERROR_SUCCESS {
+        query |= QDC_VIRTUAL_REFRESH_RATE_AWARE;
+        flags |= SDC_VIRTUAL_REFRESH_RATE_AWARE;
+    } else if version != ERROR_INVALID_PARAMETER {
+        bail!("could not read active display capabilities: {version:?}");
+    }
+    let (all, modes) = query_display_config_raw(query)?;
+    let plan = free_source_plan(&all, &modes, before, out)?;
+    let _ = sudo_ping();
+    for (step, action) in [("validate", SDC_VALIDATE), ("apply", SDC_APPLY)] {
+        let rc = unsafe { SetDisplayConfig(Some(&plan), Some(&modes), flags | action) };
+        if rc != ERROR_SUCCESS.0 as i32 { bail!("temporary independent path {step} returned Windows {rc}"); }
+    }
+    log!("vdisplay: explicitly attached target {} on free source {}", out.target_id, plan.last().unwrap().sourceInfo.id);
+    Ok(())
 }
 
 fn activate_inactive_target(adapter_luid: LUID, target_id: u32) -> bool {
@@ -2547,6 +2634,61 @@ mod tests {
             right: left + width,
             bottom: top + height,
         }
+    }
+
+    #[test]
+    fn free_source_retry_preserves_the_original_path_or_does_nothing() {
+        use windows::Win32::{Devices::Display::{DISPLAYCONFIG_MODE_INFO_TYPE_TARGET, DISPLAYCONFIG_RATIONAL,
+            DISPLAYCONFIG_SOURCE_MODE, DISPLAYCONFIG_TARGET_MODE},
+            Graphics::Gdi::DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE};
+
+        let luid = LUID { LowPart: 7, HighPart: 0 };
+        let out = SudoAddOut { adapter_luid: luid, target_id: 265 };
+        let mut hdmi = DISPLAYCONFIG_PATH_INFO::default();
+        hdmi.flags = DISPLAYCONFIG_PATH_ACTIVE | DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE;
+        hdmi.sourceInfo.adapterId = luid;
+        hdmi.sourceInfo.id = 0;
+        hdmi.sourceInfo.Anonymous.modeInfoIdx = 0xffff; // mode 0, no clone group
+        hdmi.targetInfo.adapterId = luid;
+        hdmi.targetInfo.id = 18;
+        hdmi.targetInfo.Anonymous.modeInfoIdx = 0x1ffff; // mode 1, no desktop-image entry
+        hdmi.targetInfo.targetAvailable = true.into();
+        let mut mirror = hdmi;
+        mirror.targetInfo.id = out.target_id;
+        let mut spare = mirror;
+        spare.flags &= !DISPLAYCONFIG_PATH_ACTIVE;
+        spare.sourceInfo.id = 2;
+        let mut src = DISPLAYCONFIG_MODE_INFO { infoType: DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, id: 0,
+            adapterId: luid, ..Default::default() };
+        src.Anonymous.sourceMode = DISPLAYCONFIG_SOURCE_MODE { width: 3840, height: 2160, ..Default::default() };
+        let mut tgt = DISPLAYCONFIG_MODE_INFO { infoType: DISPLAYCONFIG_MODE_INFO_TYPE_TARGET, id: 18,
+            adapterId: luid, ..Default::default() };
+        let mut target_mode = DISPLAYCONFIG_TARGET_MODE::default();
+        target_mode.targetVideoSignalInfo.vSyncFreq = DISPLAYCONFIG_RATIONAL { Numerator: 60_000, Denominator: 1001 };
+        tgt.Anonymous.targetMode = target_mode;
+        let modes = [src, tgt];
+        let before = [BeforeDisplay { path: ActivePath { device_name: "HDMI".into(), source_adapter_luid: luid,
+            source_id: 0, adapter_luid: luid, target_id: 18 }, mode: Some(DisplayModeInfo {
+            rect: rect(0, 0, 3840, 2160), width: 3840, height: 2160, hz: 60 }) }];
+        let plan = free_source_plan(&[hdmi, mirror, spare], &modes, &before, &out).unwrap();
+        assert_eq!(plan.len(), 2);
+        assert_eq!((plan[0].targetInfo.id, plan[0].sourceInfo.id, plan[0].flags), (18, 0, hdmi.flags));
+        assert_eq!(unsafe { plan[0].targetInfo.Anonymous.modeInfoIdx }, 0x1ffff);
+        assert_eq!((plan[1].targetInfo.id, plan[1].sourceInfo.id), (265, 2));
+        assert_eq!(unsafe { plan[1].sourceInfo.Anonymous.modeInfoIdx }, DISPLAYCONFIG_PATH_MODE_IDX_INVALID);
+        assert_eq!(unsafe { plan[1].targetInfo.Anonymous.modeInfoIdx }, DISPLAYCONFIG_PATH_MODE_IDX_INVALID);
+        assert!(free_source_plan(&[hdmi, mirror], &modes, &before, &out).is_err());
+        let mut bad = spare;
+        bad.sourceInfo.id = hdmi.sourceInfo.id;
+        assert!(free_source_plan(&[hdmi, mirror, bad], &modes, &before, &out).is_err());
+        bad = spare;
+        bad.sourceInfo.adapterId.LowPart += 1;
+        assert!(free_source_plan(&[hdmi, mirror, bad], &modes, &before, &out).is_err());
+        assert!(free_source_plan(&[hdmi, mirror, spare], &modes[..1], &before, &out).is_err());
+        assert!(free_source_plan(&[hdmi, mirror, spare], &modes, &[], &out).is_err());
+        let mut other = hdmi;
+        other.targetInfo.id += 1;
+        assert!(free_source_plan(&[hdmi, mirror, spare, other], &modes, &before, &out).is_err());
     }
 
     #[test]
