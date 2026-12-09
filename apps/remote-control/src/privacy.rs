@@ -173,9 +173,21 @@ pub(crate) fn should_cancel_grace(owner_peer: &str, connected_peer: &str) -> boo
     !owner_peer.is_empty() && owner_peer == connected_peer
 }
 
-fn private_sibling_allowed(headless: bool, owner: &str, peer: &str, primary: &str, id: &str,
+/// A trusted pop-out may wait briefly for Windows to finish changing layout.
+/// Distinct from authentication rejection and from a missing parent session.
+#[derive(Debug)]
+pub(crate) struct LayoutNotReady;
+impl std::fmt::Display for LayoutNotReady {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(tr("尚未确认主、副虚拟屏均独立且物理屏已关闭，未发送画面",
+            "Private displays are not ready or a physical output is active; no picture was sent"))
+    }
+}
+impl std::error::Error for LayoutNotReady {}
+
+fn private_sibling_allowed(healthy: bool, owner: &str, peer: &str, primary: &str, id: &str,
     expected: &str, grant: &str, parent_live: bool) -> bool {
-    headless && parent_live && owner == peer && !owner.is_empty() && !id.is_empty()
+    healthy && parent_live && owner == peer && !owner.is_empty() && !id.is_empty()
         && !primary.eq_ignore_ascii_case(id) && !grant.is_empty() && expected == grant
 }
 
@@ -239,10 +251,13 @@ impl PrivacyController {
     }
 
     pub fn popout_grant(&self, peer: &str, conn: &iroh::endpoint::Connection) -> Option<crate::proto::Msg> {
-        let _op = self.inner.op_lock.try_lock().ok()?;
+        // A concurrent layout operation must not lose the only invitation. The
+        // state lock binds it to this privacy generation; admission separately
+        // acquires both transaction locks before it enables any output.
         let mut state = self.inner.state.lock().unwrap();
         let a = state.as_mut()?;
-        if a.had_physical || a.lock_failed || a.owner_peer_id != peer || conn.close_reason().is_some()
+        // This is an invitation to request an exact output, not permission to transmit frames.
+        if a.lock_failed || a.owner_peer_id != peer || conn.close_reason().is_some()
             || !crate::host::unique_primary(peer, conn.stable_id())
         { return None; }
         if let Some((prior, _)) = &a.popout_parent && prior.stable_id() != conn.stable_id() {
@@ -269,33 +284,40 @@ impl PrivacyController {
 
     /// Keep the admission check and lease insertion in the same topology transaction.
     /// A marked private request is never reinterpreted as an ordinary detached request.
-    pub fn admit_detached(&self, peer: &str, id: &str, grant: Option<&str>, register: impl FnOnce(bool)) -> Result<()> {
-        self.admit_with_topology(peer, id, grant, || {
-            let vd = self.inner.vdisplay.as_ref().ok_or(crate::monitors::DisplayUnavailable)?;
-            if !vd.list().iter().any(|d| d.id == id &&
-                !matches!(&d.source, vdisplay::DisplaySource::Remote { peer_id: owner, .. } if owner != peer)) {
-                return Err(crate::monitors::DisplayUnavailable.into());
-            }
-            confirmed_private_sibling(vd, id).map(|_| ())
-        }, register)
+    pub fn admit_detached(&self, peer: &str, id: &str, grant: Option<&str>,
+        register: impl FnOnce(Option<(&str, bool)>)) -> Result<()> {
+        if grant.is_none() {
+            return self.admit_with_topology(peer, id, grant, |_| unreachable!(), register);
+        }
+        let vd = self.inner.vdisplay.as_ref().ok_or(crate::monitors::DisplayUnavailable)?;
+        // Hold the same lock as local settings, remote controls, and the expiry worker
+        // through the CCD query and actual lease insertion. A host mutation closes
+        // affected transports before touching the driver.
+        vd.with_stable_topology(|| self.admit_with_topology(peer, id, grant, |primary|
+            confirmed_private_sibling(vd, primary, id, peer).map(|_| ()).map_err(|_| LayoutNotReady.into()), register))
     }
 
     fn admit_with_topology(&self, peer: &str, id: &str, grant: Option<&str>,
-        verify_target: impl FnOnce() -> Result<()>, register: impl FnOnce(bool)) -> Result<()> {
-        let _op = self.inner.op_lock.try_lock().map_err(|_| crate::monitors::DisplayUnavailable)?;
+        verify_target: impl FnOnce(&str) -> Result<()>, register: impl FnOnce(Option<(&str, bool)>)) -> Result<()> {
+        let _op = self.inner.op_lock.try_lock().map_err(|_| LayoutNotReady)?;
         let state = self.inner.state.lock().unwrap();
         match (state.as_ref(), grant) {
-            (None, None) => register(false),
+            (None, None) => register(None),
             (Some(a), Some(token)) => {
                 let (parent, expected) = a.popout_parent.as_ref().ok_or(crate::monitors::DisplayUnavailable)?;
-                if !private_sibling_allowed(!a.had_physical && !a.lock_failed, &a.owner_peer_id, peer,
+                if !private_sibling_allowed(!a.lock_failed, &a.owner_peer_id, peer,
                     &a.target_vdisp_id, id, expected, token, parent.close_reason().is_none()
                     && crate::host::unique_primary(peer, parent.stable_id())) {
                     return Err(crate::monitors::DisplayUnavailable.into());
                 }
+                let (primary, guard_mutations) = (a.target_vdisp_id.clone(), a.had_physical);
+                let parent = parent.clone();
                 drop(state); // op_lock still protects the generation; never hold state across a driver call.
-                verify_target()?;
-                register(true);
+                verify_target(&primary)?;
+                if parent.close_reason().is_some() || !crate::host::unique_primary(peer, parent.stable_id()) {
+                    return Err(crate::monitors::DisplayUnavailable.into());
+                }
+                register(Some((&primary, guard_mutations)));
             }
             _ => return Err(crate::monitors::DisplayUnavailable.into()),
         }
@@ -973,12 +995,49 @@ pub(crate) fn confirmed_private_source(vd: &VirtualDisplayManager, id: &str) -> 
 
 /// A sibling must be independently addressable: two virtual targets cloned
 /// from one CCD source do not represent two different capturable desktops.
-pub(crate) fn confirmed_private_sibling(vd: &VirtualDisplayManager, id: &str) -> Result<String> {
+pub(crate) fn confirmed_private_sibling(vd: &VirtualDisplayManager, primary: &str, id: &str, owner: &str) -> Result<String> {
     let displays = vd.list();
-    let (paths, _) = query_active_config()?;
-    let selected = confirmed_private_path(&paths, &displays, id)?;
-    if !independent_source(&paths, selected) { return Err(crate::monitors::DisplayUnavailable.into()); }
+    let (paths, modes) = query_active_config()?;
+    if !distinct_desktops(&paths, &modes) { return Err(crate::monitors::DisplayUnavailable.into()); }
+    let selected = private_sibling_path(&paths, &displays, primary, id, owner)?;
     source_device_name(selected).filter(|s| !s.is_empty()).ok_or_else(|| crate::monitors::DisplayUnavailable.into())
+}
+
+// Different adapters may assign different source IDs to the same mirrored
+// desktop. Use the active source modes in this same CCD result, not the
+// persisted Windows topology. Reject incomplete, overlapping or empty sources.
+fn distinct_desktops(paths: &[DISPLAYCONFIG_PATH_INFO], modes: &[DISPLAYCONFIG_MODE_INFO]) -> bool {
+    let mut rects = Vec::with_capacity(paths.len());
+    for p in paths {
+        let Some(mode) = modes.get(unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize) else { return false; };
+        if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE ||
+            !same_luid(mode.adapterId, p.sourceInfo.adapterId) || mode.id != p.sourceInfo.id { return false; }
+        let s = unsafe { mode.Anonymous.sourceMode };
+        if s.width == 0 || s.height == 0 { return false; }
+        let (x, y) = (i64::from(s.position.x), i64::from(s.position.y));
+        let (right, bottom) = (x + i64::from(s.width), y + i64::from(s.height));
+        if rects.iter().any(|&(l, t, r, b)| x < r && l < right && y < b && t < bottom) { return false; }
+        rects.push((x, y, right, bottom));
+    }
+    rects.len() >= 2
+}
+
+fn private_sibling_path<'a>(paths: &'a [DISPLAYCONFIG_PATH_INFO], displays: &[VirtualDisplayInfo],
+    primary: &str, id: &str, owner: &str) -> Result<&'a DISPLAYCONFIG_PATH_INFO> {
+    let owned = |key: &str| displays.iter().filter(|d| d.id == key).count() == 1
+        && displays.iter().any(|d| d.id == key &&
+            !matches!(&d.source, vdisplay::DisplaySource::Remote { peer_id, .. } if peer_id != owner));
+    if id.eq_ignore_ascii_case(primary) || !owned(primary) || !owned(id)
+        || paths.iter().any(|p| !independent_source(paths, p)) {
+        return Err(crate::monitors::DisplayUnavailable.into());
+    }
+    let main = confirmed_private_path(paths, displays, primary)?;
+    let child = confirmed_private_path(paths, displays, id)?;
+    if same_luid(main.targetInfo.adapterId, child.targetInfo.adapterId)
+        && main.targetInfo.id == child.targetInfo.id {
+        return Err(crate::monitors::DisplayUnavailable.into());
+    }
+    Ok(child)
 }
 
 fn independent_source(paths: &[DISPLAYCONFIG_PATH_INFO], selected: &DISPLAYCONFIG_PATH_INFO) -> bool {
@@ -1397,7 +1456,7 @@ mod tests {
         let guard = p.inner.op_lock.lock().unwrap();
         assert!(p.admit_detached("owner", "screen-b", None, |_| panic!("transition")).is_err());
         drop(guard);
-        p.admit_detached("owner", "screen-b", None, |private| assert!(!private)).unwrap();
+        p.admit_detached("owner", "screen-b", None, |private| assert!(private.is_none())).unwrap();
     }
 
     #[test]
@@ -1568,12 +1627,40 @@ mod tests {
         first.targetInfo.id = 261;
         first.sourceInfo.id = 1;
         virt_path.sourceInfo.id = 2;
+        first.sourceInfo.Anonymous.modeInfoIdx = 0;
+        virt_path.sourceInfo.Anonymous.modeInfoIdx = 1;
         let paths = [first, virt_path];
+        let mut modes = [DISPLAYCONFIG_MODE_INFO::default(); 2];
+        for (i, m) in modes.iter_mut().enumerate() {
+            m.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
+            m.id = paths[i].sourceInfo.id;
+            m.adapterId = paths[i].sourceInfo.adapterId;
+            m.Anonymous.sourceMode = windows::Win32::Devices::Display::DISPLAYCONFIG_SOURCE_MODE {
+                width: 1920, height: 1080, position: POINTL { x: (i * 1920) as i32, y: 0 },
+                ..Default::default()
+            };
+        }
+        assert!(distinct_desktops(&paths, &modes));
+        let mut overlapping = unsafe { modes[1].Anonymous.sourceMode };
+        overlapping.position.x = 0;
+        modes[1].Anonymous.sourceMode = overlapping;
+        assert!(!distinct_desktops(&paths, &modes));
+        assert!(!distinct_desktops(&paths, &[]));
         let second = confirmed_private_path(&paths, &vdisps, "slot-2").unwrap();
         assert_eq!(second.targetInfo.id, 262);
+        // The current topology, not whether panels were previously suspended,
+        // must prove the original privacy output and the requested sibling together.
+        assert!(private_sibling_path(&paths, &vdisps, "slot-1", "slot-2", "owner").is_ok());
+        assert!(private_sibling_path(&paths, &vdisps, "slot-1", "slot-1", "owner").is_err());
+        assert!(private_sibling_path(&[virt_path], &vdisps, "slot-1", "slot-2", "owner").is_err());
+        assert!(private_sibling_path(&[phys_path, first, virt_path], &vdisps, "slot-1", "slot-2", "owner").is_err());
+        let mut other = vdisps.clone();
+        other[1].source = DisplaySource::Remote { peer_id: "other".into(), peer_name: "Other".into() };
+        assert!(private_sibling_path(&paths, &other, "slot-1", "slot-2", "owner").is_err());
         assert!(independent_source(&paths, second));
         first.sourceInfo.id = 2;
         assert!(!independent_source(&[first, virt_path], &virt_path));
+        assert!(private_sibling_path(&[first, virt_path], &vdisps, "slot-1", "slot-2", "owner").is_err());
         assert!(privacy_path_index(&[virt_path], &v1).is_err(), "never promote another virtual target");
         assert_eq!(privacy_path_index(&[phys_path, virt_path], &v2).unwrap(), 1);
         assert!(select_active_virtual_display(&vdisps, &slot2_active, |v| v.id == "slot-1").is_none());

@@ -78,6 +78,18 @@ impl Selection {
         s.switch |= trigger_switch;
     }
 
+    pub fn protect_sibling(&self, id: &str, primary: &str, owner: &str, physical_at_start: bool) {
+        // Before registration; no capture thread exists yet.
+        self.protect(id.to_owned(), false);
+        self.0.lock().unwrap().sibling = Some(SiblingPin {
+            primary: primary.to_owned(), owner: owner.to_owned(), guarded: physical_at_start,
+        });
+    }
+
+    pub fn needs_output_bound_capture(&self) -> bool {
+        self.is_detached() && self.0.lock().unwrap().sibling.as_ref().is_some_and(|pin| pin.guarded)
+    }
+
     /// Keep the pin through the actual restore. A concurrent capture reopen must not
     /// see the restored physical topology as a failure during an intentional turn-off.
     pub fn restore_privacy(&self, restore: impl FnOnce() -> Result<()>) -> Result<()> {
@@ -93,12 +105,13 @@ impl Selection {
     /// before processing resumed frames. Ordinary sessions take no driver trip.
     pub fn verify_private_sibling_output(&self, name: &str) -> Result<(), DisplayUnavailable> {
         if !self.is_detached() { return Ok(()); }
-        let (vd, id) = {
+        let (vd, id, primary, owner) = {
             let s = self.0.lock().unwrap();
             let Some(id) = &s.private_id else { return Ok(()) };
-            (s.vdisp.clone(), id.clone())
+            let pin = s.sibling.as_ref().ok_or(DisplayUnavailable)?;
+            (s.vdisp.clone(), id.clone(), pin.primary.clone(), pin.owner.clone())
         };
-        let source = crate::privacy::confirmed_private_sibling(vd.as_ref().ok_or(DisplayUnavailable)?, &id)
+        let source = crate::privacy::confirmed_private_sibling(vd.as_ref().ok_or(DisplayUnavailable)?, &primary, &id, &owner)
             .map_err(|_| DisplayUnavailable)?;
         if !source.eq_ignore_ascii_case(name) { return Err(DisplayUnavailable); }
         Ok(())
@@ -159,12 +172,20 @@ pub(crate) fn confirm_private_source(
     Ok(())
 }
 
+struct SiblingPin {
+    primary: String,
+    owner: String,
+    guarded: bool,
+}
+
 #[derive(Default)]
 struct State {
     /// Display ID (or GDI name) the viewer asked for; None uses default priority.
     wanted_id: Option<String>,
     /// Set by the privacy controller, independent of ordinary viewer selections.
     private_id: Option<String>,
+    /// Original main output, authenticated owner, and whether physical outputs were suspended.
+    sibling: Option<SiblingPin>,
     /// The displays when the capture was last opened, and the streamed one.
     list: Vec<MonitorDesc>,
     current: usize,

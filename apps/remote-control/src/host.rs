@@ -179,6 +179,7 @@ pub(crate) fn unique_primary(peer: &str, sid: usize) -> bool {
 // display they are currently streaming is closed. The parent connection stays up.
 struct DetachedEntry {
     private: bool,
+    revoke_before_display_write: bool,
     target: String,
     conn: Connection,
     sh: Arc<PipeShared>,
@@ -206,16 +207,29 @@ impl DetachedLease {
         sh: Arc<PipeShared>,
         wtx: mpsc::UnboundedSender<Msg>,
     ) -> Result<Self> {
-        privacy.admit_detached(peer, target, grant, |private| {
-            Self::insert(conn, target, private, sh, wtx);
-        }).inspect_err(|_| close_detached(conn))?;
-        Ok(Self(conn.stable_id()))
+        let until = std::time::Instant::now() + Duration::from_secs(6);
+        loop {
+            if conn.close_reason().is_some() { return Err(crate::monitors::DisplayUnavailable.into()); }
+            let result = privacy.admit_detached(peer, target, grant, |private| {
+                Self::insert(conn, peer, target, private, sh.clone(), wtx.clone());
+            });
+            match result {
+                Ok(()) => return Ok(Self(conn.stable_id())),
+                Err(e) if grant.is_some() && e.is::<crate::privacy::LayoutNotReady>() &&
+                    std::time::Instant::now() < until => std::thread::sleep(Duration::from_millis(150)),
+                Err(e) => return Err(e),
+            }
+        }
     }
 
-    fn insert(conn: &Connection, target: &str, private: bool, sh: Arc<PipeShared>, wtx: mpsc::UnboundedSender<Msg>) {
-        if private { sh.monitors.protect(target.to_owned(), false); }
+    fn insert(conn: &Connection, owner: &str, target: &str, private: Option<(&str, bool)>,
+        sh: Arc<PipeShared>, wtx: mpsc::UnboundedSender<Msg>) {
+        if let Some((primary, guarded)) = private {
+            sh.monitors.protect_sibling(target, primary, owner, guarded);
+        }
         DETACHED_SESSIONS.lock().unwrap().push(DetachedEntry {
-            private, target: target.to_owned(), conn: conn.clone(), sh, wtx,
+            private: private.is_some(), revoke_before_display_write: private.is_some_and(|(_, g)| g),
+            target: target.to_owned(), conn: conn.clone(), sh, wtx,
         });
     }
 }
@@ -235,8 +249,18 @@ fn close_detached_for_privacy() {
 }
 
 pub(crate) fn close_private_popouts() {
+    close_matching_private_popouts(|entry| entry.private);
+}
+
+// Called under the virtual display manager's mutation lock, before the first
+// driver write. Closing QUIC synchronously also stops already queued sends.
+pub(crate) fn before_display_driver_write() {
+    close_matching_private_popouts(|entry| entry.revoke_before_display_write);
+}
+
+fn close_matching_private_popouts(matches: impl Fn(&DetachedEntry) -> bool) {
     DETACHED_SESSIONS.lock().unwrap().retain(|entry| {
-        if !entry.private { return true; }
+        if !matches(entry) { return true; }
         entry.sh.stop.store(true, Ordering::Release);
         entry.sh.notify_wake();
         close_detached(&entry.conn);
@@ -257,8 +281,8 @@ pub(crate) mod private_fixture {
     impl Drop for Primary {
         fn drop(&mut self) { PEER_SESSIONS.lock().unwrap().unregister(self.0, &self.1); }
     }
-    pub fn scoped_child(conn: &Connection, id: &str, sh: Arc<PipeShared>) {
-        DetachedLease::insert(conn, id, true, sh, mpsc::unbounded_channel().0);
+    pub fn scoped_child(conn: &Connection, owner: &str, id: &str, private: Option<(&str, bool)>, sh: Arc<PipeShared>) {
+        DetachedLease::insert(conn, owner, id, private, sh, mpsc::unbounded_channel().0);
     }
 }
 
@@ -498,10 +522,15 @@ async fn stream(
     let (wtx, mut wrx) = mpsc::unbounded_channel::<Msg>();
     let _lease = if !shared_services {
         // CCD can block inside the display driver. Keep it off Tokio's network workers.
-        let (conn, p, peer, target, grant, sh, wtx) = (conn.clone(), privacy.clone(), peer_id.clone(),
+        let (child, p, peer, target, grant, sh, wtx) = (conn.clone(), privacy.clone(), peer_id.clone(),
             vdisp_hello.last_display_id.clone(), private_grant.map(str::to_owned), sh.clone(), wtx.clone());
-        Some(tokio::task::spawn_blocking(move ||
-            DetachedLease::register(&conn, &p, &peer, &target, grant.as_deref(), sh, wtx)).await??)
+        match tokio::task::spawn_blocking(move ||
+            DetachedLease::register(&child, &p, &peer, &target, grant.as_deref(), sh, wtx)).await? {
+            Ok(lease) => Some(lease),
+            Err(e) if e.is::<crate::privacy::LayoutNotReady>() && private_grant.is_some() =>
+                return refuse_private_start(conn, &mut send, e.to_string(), false).await,
+            Err(e) => { close_detached(conn); return Err(e); }
+        }
     } else { None };
     *sh.quality.lock().unwrap() = hello.quality;
     let read_only = vdisp_hello.read_only;
