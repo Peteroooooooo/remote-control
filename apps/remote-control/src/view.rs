@@ -2301,6 +2301,9 @@ fn why_closed(e: &iroh::endpoint::ConnectionError) -> Option<&'static str> {
     use iroh::endpoint::ConnectionError;
     Some(match e {
         ConnectionError::LocallyClosed => return None,
+        ConnectionError::ApplicationClosed(c)
+            if c.error_code.into_inner() == u64::from(crate::proto::CLOSE_DISPLAY_UNAVAILABLE)
+                && c.reason.as_ref() == crate::privacy::RESTORE_INCOMPLETE => crate::privacy::restore_incomplete(),
         ConnectionError::ApplicationClosed(c) => close_text(c.error_code.into_inner() as u32),
         ConnectionError::TimedOut => silent_text(),
         _ => tr("连接已断开", "Disconnected"),
@@ -2313,7 +2316,10 @@ fn refusal(reason: ConnectionError, privacy_error: Option<&str>) -> Option<Strin
         ConnectionError::LocallyClosed => return None,
         ConnectionError::ApplicationClosed(c) => {
             let code = c.error_code.into_inner();
-            let why = close_text(code as u32);
+            let why = if code == u64::from(crate::proto::CLOSE_DISPLAY_UNAVAILABLE)
+                && c.reason.as_ref() == crate::privacy::RESTORE_INCOMPLETE {
+                crate::privacy::restore_incomplete()
+            } else { close_text(code as u32) };
             if code == u64::from(crate::proto::CLOSE_DISPLAY_UNAVAILABLE)
                 && let Some(detail) = privacy_error.map(str::trim).filter(|s| !s.is_empty())
             {
@@ -3427,6 +3433,11 @@ mod tests {
         assert_eq!(refusal(app_close(net::CLOSE_DENIED), detail).as_deref(), Some(close_text(net::CLOSE_DENIED)));
         assert_eq!(refusal(ConnectionError::TimedOut, detail).as_deref(), Some(silent_text()));
         assert_eq!(refusal(app_close(display), None).as_deref(), Some(close_text(display)));
+        let incomplete = ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {
+            error_code: display.into(), reason: crate::privacy::RESTORE_INCOMPLETE.into(),
+        });
+        assert_eq!(why_closed(&incomplete), Some(crate::privacy::restore_incomplete()));
+        assert_eq!(refusal(incomplete, None).as_deref(), Some(crate::privacy::restore_incomplete()));
         assert_eq!(refusal(app_close(display), detail), Some(format!("{}: driver not ready", close_text(display))));
     }
 
