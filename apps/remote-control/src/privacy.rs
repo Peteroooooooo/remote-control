@@ -251,7 +251,7 @@ impl PrivacyController {
                 grace_gen: AtomicU64::new(0),
             }),
         };
-        if !cfg!(test) && let Err(e) = ctrl.recover_if_needed() {
+        if !cfg!(test) && let Err(e) = ctrl.recover_if_needed(false) {
             ctrl.mark_restore_pending(None, None, true);
             log!("privacy: retained recovery file: {e:#}");
         }
@@ -289,10 +289,7 @@ impl PrivacyController {
     }
 
     fn retry_recovery(&self, lock_first: bool) -> Result<()> {
-        if lock_first && !lock_workstation_and_wait(self.inner.service) {
-            bail!("{}: Windows lock not confirmed", restore_incomplete());
-        }
-        self.recover_if_needed().map_err(|e| anyhow!("{}: {e:#}", restore_incomplete()))
+        self.recover_if_needed(lock_first).map_err(|e| anyhow!("{}: {e:#}", restore_incomplete()))
     }
 
     /// The background reconciler must not change topology during a privacy operation.
@@ -381,7 +378,7 @@ impl PrivacyController {
     }
 
     /// Restores physical displays if a previous run exited uncleanly with privacy mode active.
-    fn recover_if_needed(&self) -> Result<()> {
+    fn recover_if_needed(&self, lock_first: bool) -> Result<()> {
         let path = &self.inner.recovery_file;
         if !path.try_exists()? {
             if self.inner.recovery.lock().unwrap().is_some() {
@@ -393,6 +390,11 @@ impl PrivacyController {
         let marker = std::fs::read_to_string(path)
             .ok()
             .and_then(|s| serde_json::from_str::<RecoveryMarker>(&s).ok());
+        // Forced recovery keeps the existing lock-first guarantee. The stored
+        // topology does not prove which monitors are attached right now.
+        if lock_first && !lock_workstation_and_wait(self.inner.service) {
+            bail!("未确认 Windows 已锁定，未执行显示恢复 / Windows lock not confirmed");
+        }
         let _ = crate::desktop::follow();
         let pause = desktop_icons::pause_auto_guard();
         let recovered_icons;
@@ -475,7 +477,10 @@ impl PrivacyController {
 
         // A previous failed restore owns its snapshot until it succeeds. Never
         // replace it with a photograph of the partially restored desktop.
-        self.recover_if_needed()?;
+        if let Err(e) = self.recover_if_needed(false) {
+            self.mark_restore_pending(None, None, true);
+            return Err(anyhow!("{}: {e:#}", restore_incomplete()));
+        }
         let Some(vd) = &self.inner.vdisplay else {
             bail!(
                 "{}",
@@ -671,10 +676,7 @@ impl PrivacyController {
         }
         drop(state);
         let Some(mut active) = active else {
-            if lock_first && self.inner.recovery_file.try_exists()? && !lock_workstation_and_wait(self.inner.service) {
-                bail!("未确认 Windows 已锁定，未执行显示恢复");
-            }
-            return self.recover_if_needed();
+            return self.recover_if_needed(lock_first);
         };
         log!("privacy: disabling (lock_first={lock_first}, had_physical={})", active.had_physical);
 
@@ -720,7 +722,7 @@ impl PrivacyController {
                         if crate::desktop::user_desktop_shown() {
                             let _op = ctrl.inner.op_lock.lock().unwrap();
                             if ctrl.inner.grace_gen.load(Ordering::SeqCst) == epoch && ctrl.is_recovering()
-                                && let Err(e) = ctrl.recover_if_needed() {
+                                && let Err(e) = ctrl.recover_if_needed(false) {
                                 log!("privacy: recover on unlock failed: {e:#}");
                             }
                             return;
@@ -907,7 +909,7 @@ impl PrivacyController {
     pub fn shutdown(&self, os_shutdown: bool) {
         let _op = self.inner.op_lock.lock().unwrap();
         if os_shutdown && self.is_recovering() {
-            let _ = self.recover_if_needed(); // Windows itself is shutting down; no session can resume.
+            let _ = self.recover_if_needed(false); // Windows itself is shutting down; no session can resume.
         } else if self.is_active() {
             let _ = self.disable_locked(!os_shutdown);
         }
