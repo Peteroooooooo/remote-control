@@ -181,6 +181,8 @@ impl CtrlTx {
         Self { tx, epoch }
     }
 
+    pub fn elapsed_ms(&self) -> u64 { self.epoch.elapsed().as_millis() as u64 }
+
     pub fn send(&self, msg: Msg) -> std::result::Result<(), mpsc::error::SendError<StampedMsg>> {
         self.tx.send(StampedMsg::stamp(msg, self.epoch))
     }
@@ -1619,6 +1621,16 @@ fn run_connected(
                         pending_move = None;
                         continue;
                     }
+                    let now = input_epoch.elapsed().as_millis() as u64;
+                    if pending_move.is_some_and(|(_, _, t)| !window::game_mouse::accepts_motion(false, t, now)) {
+                        pending_move = None;
+                    }
+                    batch.retain(|p| match p.msg {
+                        Msg::MouseMove { .. } => window::game_mouse::accepts_motion(false, p.tick_ms, now),
+                        Msg::MouseDelta { .. } => window::game_mouse::accepts_motion(true, p.tick_ms, now),
+                        _ => true,
+                    });
+                    if batch.is_empty() { continue; }
                     coalesce_ctrl(&mut batch);
                     if batch.len() == 1
                         && let Msg::MouseMove { x, y } = batch[0].msg
@@ -1655,7 +1667,9 @@ fn run_connected(
                     let due = last_move_sent.map_or_else(Instant::now, |t| t + MOUSE_PACE);
                     tokio::time::sleep_until(tokio::time::Instant::from_std(due)).await;
                 }, if pending_move.is_some() => {
-                    if let Some((x, y, tick_ms)) = pending_move.take() {
+                    if let Some((x, y, tick_ms)) = pending_move.take()
+                        && window::game_mouse::accepts_motion(false, tick_ms, input_epoch.elapsed().as_millis() as u64)
+                    {
                         last_move_sent = Some(Instant::now());
                         if let Some(s) = current.as_mut() {
                             wire.clear();
@@ -1820,6 +1834,7 @@ fn run_connected(
                     *sh.active_conn.lock().unwrap() = conn.clone();
                     *sh.last_heard.lock().unwrap() = Instant::now();
                     let _ = writer_tx.send(Some(send));
+                    window::game_mouse::connected(true);
                     got = Some((w, h, enc, r_handle, v_handle, u_handle));
                 }
                 Err(fallback_why) => {
@@ -1948,6 +1963,7 @@ fn run_connected(
                 match switch_to {
                     Ok(want) if want == route.relay_only => continue,
                     Ok(want) => {
+                        window::game_mouse::connected(false);
                         log!("route: {}; connecting again", if want { "relay only" } else { "auto" });
                         HOST_POPOUTS.store(false, Ordering::Release);
                         sh.reconnecting.store(true, Ordering::SeqCst);
@@ -1980,6 +1996,7 @@ fn run_connected(
                         *sh.active_ep.lock().unwrap() = route.ep.clone();
                     }
                     Err(reason) => {
+                        window::game_mouse::connected(false);
                         let silent = sh.silent.load(Ordering::SeqCst);
                         let leaving = sh.quit.load(Ordering::Relaxed) || wstate.closed.load(Ordering::Relaxed);
                         let Some(why_rejoin) = (if leaving { None } else { rejoin_for(&reason, silent) }) else {
@@ -2226,6 +2243,7 @@ fn run_connected(
                 audio_reset.store(true, Ordering::Release);
                 *sh.active_conn.lock().unwrap() = new_conn.clone();
                 let _ = writer_tx.send(Some(new_send));
+                window::game_mouse::connected(true);
                 *sh.last_heard.lock().unwrap() = Instant::now();
                 sh.silent.store(false, Ordering::SeqCst);
                 sh.reconnecting.store(false, Ordering::SeqCst);
