@@ -259,7 +259,10 @@ data class HostCursor(
     val visible: Boolean = false,
     val normX: Float = 0.5f,
     val normY: Float = 0.5f,
-)
+) {
+    internal constructor(visible: Boolean, x: Int, y: Int) :
+        this(visible, x.coerceIn(0, 65535) / 65535f, y.coerceIn(0, 65535) / 65535f)
+}
 
 data class QualityPrefs(
     /** 0 = 自动适配屏幕, 1 = 原生(显示器原分辨率), 1440 / 1080 / 720 = 限制短边 */
@@ -434,6 +437,7 @@ data class RcUiState(
     val currentCursorId: Int = 0,
     val cursorVisible: Boolean = true,
     val cursorMetaKind: Int = 0, // 0 normal, 1 interactive/hand/resize, 2 text ibeam
+    val remoteRelativeMouse: Boolean = false,
     val toastMessage: String? = null,
     val initError: String? = null,
     /** Name computers see; empty [customName] means the phone model ([modelName]). */
@@ -481,5 +485,6 @@ data class RcUiState(
         currentCursorId = 0,
         cursorVisible = true,
         cursorMetaKind = 0,
+        remoteRelativeMouse = false,
     )
 }

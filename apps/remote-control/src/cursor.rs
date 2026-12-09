@@ -15,7 +15,7 @@ use anyhow::{Result, bail};
 use tokio::sync::mpsc::UnboundedSender;
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree, POINT},
+        Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree, POINT, RECT},
         Graphics::Gdi::{
             BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateCompatibleDC, CreateDIBSection,
             DIB_RGB_COLORS, DeleteDC, DeleteObject, GetBitmapBits, GetDC, GetDIBits, GetObjectW, HBITMAP, HGDIOBJ,
@@ -34,9 +34,11 @@ use windows::{
             HiDpi::{GetDpiForMonitor, GetDpiForSystem, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI},
             WindowsAndMessaging::{
                 CURSOR_CREATION_SCALING_NONE, CURSOR_SHOWING, CURSOR_SUPPRESSED, CURSORINFO, CreateIconIndirect,
-                DI_NORMAL, DrawIconEx, GetCursorInfo, GetIconInfo, GetSystemMetrics, HCURSOR, HICON, ICONINFO,
-                IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
-                IDC_SIZEWE, LoadCursorW, SM_CXCURSOR, SM_MOUSEPRESENT,
+                DI_NORMAL, DrawIconEx, GetClipCursor, GetCursorInfo, GetForegroundWindow, GetIconInfo,
+                GetSystemMetrics, GetWindowRect, HCURSOR, HICON, ICONINFO, IDC_ARROW, IDC_CROSS, IDC_HAND,
+                IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsIconic, LoadCursorW,
+                SM_CXCURSOR, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_MOUSEPRESENT, SM_XVIRTUALSCREEN,
+                SM_YVIRTUALSCREEN,
             },
         },
     },
@@ -524,12 +526,25 @@ enum CursorDecision {
 /// after touch/pen input (`CURSOR_SUPPRESSED`), even while remote `SendInput`
 /// moves the pointer. Treating that as `CursorHidden` makes the cursor vanish
 /// on every viewer because WGC captures without the cursor.
-fn decide_host_cursor(flags: u32, hcursor_raw: isize, mouse_present: bool, ever_showed: bool) -> CursorDecision {
+fn decide_host_cursor(
+    flags: u32,
+    hcursor_raw: isize,
+    mouse_present: bool,
+    ever_showed: bool,
+    clipped_on_display: bool,
+) -> CursorDecision {
     let has_handle = hcursor_raw != 0;
     let flag_showing = flags & CURSOR_SHOWING.0 != 0;
     let flag_suppressed = flags & CURSOR_SUPPRESSED.0 != 0;
     if flag_showing && has_handle {
         return CursorDecision::Handle(hcursor_raw);
+    }
+    // An active sub-screen cursor clip on the streamed display with no visible
+    // cursor (ShowCursor(FALSE) or SetCursor(NULL)) is an explicit pointer lock /
+    // game hide, even on initial connect (!ever_showed), touch-suppressed hosts,
+    // or headless hosts.
+    if clipped_on_display {
+        return CursorDecision::Hidden;
     }
     if !mouse_present || flag_suppressed || (!flag_showing && !ever_showed) {
         return if has_handle { CursorDecision::Handle(hcursor_raw) } else { CursorDecision::FallbackArrow };
@@ -537,11 +552,108 @@ fn decide_host_cursor(flags: u32, hcursor_raw: isize, mouse_present: bool, ever_
     CursorDecision::Hidden
 }
 
+fn rect_non_empty(r: RECT) -> bool {
+    r.right > r.left && r.bottom > r.top
+}
+
+fn rects_intersect(a: RECT, b: RECT) -> bool {
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+
+fn is_clipped_on_display(
+    disp: RECT,
+    clip: Option<RECT>,
+    virtual_screen: RECT,
+    fg_rect: Option<RECT>,
+) -> bool {
+    if !rect_non_empty(disp) || !rect_non_empty(virtual_screen) {
+        return false;
+    }
+    let Some(clip) = clip else {
+        return false;
+    };
+    if !rect_non_empty(clip) {
+        return false;
+    }
+    let strictly_smaller = clip.left > virtual_screen.left
+        || clip.top > virtual_screen.top
+        || clip.right < virtual_screen.right
+        || clip.bottom < virtual_screen.bottom;
+    if !strictly_smaller || !rects_intersect(clip, disp) {
+        return false;
+    }
+    let Some(fg) = fg_rect else {
+        return false;
+    };
+    rect_non_empty(fg) && rects_intersect(fg, disp)
+}
+
+fn query_clipped_on_display(disp: RECT) -> bool {
+    if !rect_non_empty(disp) {
+        return false;
+    }
+    unsafe {
+        let mut clip = RECT::default();
+        let clip_opt = GetClipCursor(&mut clip).is_ok().then_some(clip);
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        let vs = RECT { left: vx, top: vy, right: vx + vw, bottom: vy + vh };
+        let fg = GetForegroundWindow();
+        let fg_rect = if !fg.is_invalid() && !IsIconic(fg).as_bool() {
+            let mut r = RECT::default();
+            GetWindowRect(fg, &mut r).is_ok().then_some(r)
+        } else {
+            None
+        };
+        is_clipped_on_display(disp, clip_opt, vs, fg_rect)
+    }
+}
+
+// CursorPos describes the host person's pointer, not an echo of remote input.
+#[derive(Default)]
+struct HostPointer {
+    sent: Option<(u16, u16)>,
+    restore: bool,
+}
+
+impl HostPointer {
+    fn observe(&mut self, inside: bool, hidden_here: bool, injected: bool, moved: bool,
+               position: impl FnOnce() -> (u16, u16)) -> Option<Msg> {
+        if injected || !inside {
+            self.restore = !injected && hidden_here && (self.restore || self.sent.is_some());
+            return self.sent.take().map(|_| Msg::CursorPos { visible: false, x: 0, y: 0 });
+        }
+        let restore = std::mem::take(&mut self.restore);
+        if !moved && !restore { return None; }
+        let (x, y) = position();
+        (self.sent.replace((x, y)) != Some((x, y))).then_some(Msg::CursorPos { visible: true, x, y })
+    }
+}
+
+/// Two positive samples to enter; one negative/unknown sample to release.
+#[derive(Default)]
+struct RelativeMouseHint(u8);
+
+impl RelativeMouseHint {
+    fn for_viewer(caps: u8) -> Option<Self> {
+        (caps & crate::proto::CAN_RELATIVE_MOUSE != 0).then(Self::default)
+    }
+
+    fn observe(&mut self, wanted: bool, out: &UnboundedSender<Msg>) -> bool {
+        let was_active = self.0 == 2;
+        self.0 = if wanted { (self.0 + 1).min(2) } else { 0 };
+        let active = self.0 == 2;
+        was_active == active || out.send(Msg::RelativeMouse { active }).is_ok()
+    }
+}
+
 /// Host side, on its own thread until `sh.stop`: watches the cursor and
 /// sends its shape when it changes, at the size the host shows it.
 /// Also emits semantic `Msg::CursorMeta` (`0` normal, `1` interactive/resize, `2` text)
 /// for mobile trackpad Hover Assist without falsely popping up the soft keyboard.
-pub fn watch(out: UnboundedSender<Msg>, sh: Arc<PipeShared>) {
+pub fn watch(out: UnboundedSender<Msg>, sh: Arc<PipeShared>, caps: u8) {
     let arrow_cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.ok();
     let ibeam_cursor = unsafe { LoadCursorW(None, IDC_IBEAM) }.ok();
     let ibeam_img = ibeam_cursor.and_then(read);
@@ -566,9 +678,9 @@ pub fn watch(out: UnboundedSender<Msg>, sh: Arc<PipeShared>) {
     let mut last: Option<(bool, isize, u32, u32)> = None;
     let mut last_meta: Option<u8> = None;
     let mut last_screen_pos: Option<(i32, i32)> = None;
-    let mut host_cursor_shown = false;
-    let mut last_sent_norm: Option<(u16, u16)> = None;
+    let mut host_pointer = HostPointer::default();
     let mut ever_showed = false;
+    let mut relative_hint = RelativeMouseHint::for_viewer(caps);
     let mut shapes_sent = 0u64;
     let mut repeats = 0u32;
     let mut follow_failed = 0u64;
@@ -581,7 +693,8 @@ pub fn watch(out: UnboundedSender<Msg>, sh: Arc<PipeShared>) {
         }
         // In service mode the cursor of the UAC prompt or lock screen is only
         // visible from a thread on that desktop.
-        if let Err(e) = crate::desktop::follow() {
+        let desktop_result = crate::desktop::follow();
+        if let Err(ref e) = desktop_result {
             follow_failed += 1;
             if follow_failed.is_power_of_two() {
                 log!("cursor: cannot follow the input desktop ({follow_failed} times): {e:#}");
@@ -589,62 +702,60 @@ pub fn watch(out: UnboundedSender<Msg>, sh: Arc<PipeShared>) {
         }
         let mut ci = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
         if unsafe { GetCursorInfo(&mut ci) }.is_err() {
+            if let Some(hint) = &mut relative_hint
+                && !hint.observe(false, &out)
+            {
+                break;
+            }
             continue;
         }
-        let mouse_present = unsafe { GetSystemMetrics(SM_MOUSEPRESENT) } != 0;
-        let showing = ci.flags.0 & CURSOR_SHOWING.0 != 0 && !ci.hCursor.is_invalid();
-        if showing {
-            ever_showed = true;
-        }
-        let resolved_cursor = match decide_host_cursor(ci.flags.0, ci.hCursor.0 as isize, mouse_present, ever_showed) {
-            CursorDecision::Handle(_) => Some(ci.hCursor),
-            CursorDecision::FallbackArrow => arrow_cursor,
-            CursorDecision::Hidden => None,
-        };
-
         let pt_now = (ci.ptScreenPos.x, ci.ptScreenPos.y);
         let pt_changed = last_screen_pos.is_some_and(|p| p != pt_now);
         last_screen_pos = Some(pt_now);
         let disp = *sh.display.lock().unwrap();
         let has_disp = disp.right > disp.left && disp.bottom > disp.top;
-        let inside = showing
-            && has_disp
+        let on_display = has_disp
             && pt_now.0 >= disp.left
             && pt_now.0 < disp.right
             && pt_now.1 >= disp.top
             && pt_now.1 < disp.bottom;
+
+        let mouse_present = unsafe { GetSystemMetrics(SM_MOUSEPRESENT) } != 0;
+        let showing = ci.flags.0 & CURSOR_SHOWING.0 != 0 && !ci.hCursor.is_invalid();
+        if showing {
+            ever_showed = true;
+        }
+        let clipped_on_display = !showing && on_display && desktop_result.is_ok() && query_clipped_on_display(disp);
+        let decision = decide_host_cursor(
+            ci.flags.0,
+            ci.hCursor.0 as isize,
+            mouse_present,
+            ever_showed,
+            clipped_on_display,
+        );
+        let resolved_cursor = match decision {
+            CursorDecision::Handle(_) => Some(ci.hCursor),
+            CursorDecision::FallbackArrow => arrow_cursor,
+            CursorDecision::Hidden => None,
+        };
+
+        let wanted_relative = desktop_result.is_ok()
+            && !sh.viewer_away.load(Ordering::Relaxed)
+            && decision == CursorDecision::Hidden
+            && clipped_on_display;
+        if let Some(hint) = &mut relative_hint
+            && !hint.observe(wanted_relative, &out)
+        {
+            break;
+        }
+
+        let inside = showing && decision != CursorDecision::Hidden && !wanted_relative && on_display;
         let recently_injected = sh.ms_since_pointer_inject() < 150;
-        if recently_injected {
-            if host_cursor_shown {
-                host_cursor_shown = false;
-                last_sent_norm = None;
-                if out.send(Msg::CursorPos { visible: false, x: 0, y: 0 }).is_err() {
-                    break;
-                }
-            }
-        } else if pt_changed {
-            if inside {
-                let (nx, ny) = crate::inject::desktop_to_stream(&disp, pt_now.0, pt_now.1);
-                if !host_cursor_shown || last_sent_norm != Some((nx, ny)) {
-                    host_cursor_shown = true;
-                    last_sent_norm = Some((nx, ny));
-                    if out.send(Msg::CursorPos { visible: true, x: nx, y: ny }).is_err() {
-                        break;
-                    }
-                }
-            } else if host_cursor_shown {
-                host_cursor_shown = false;
-                last_sent_norm = None;
-                if out.send(Msg::CursorPos { visible: false, x: 0, y: 0 }).is_err() {
-                    break;
-                }
-            }
-        } else if host_cursor_shown && !inside {
-            host_cursor_shown = false;
-            last_sent_norm = None;
-            if out.send(Msg::CursorPos { visible: false, x: 0, y: 0 }).is_err() {
-                break;
-            }
+        let hidden_here = on_display && desktop_result.is_ok() && decision == CursorDecision::Hidden;
+        if let Some(pos) = host_pointer.observe(inside, hidden_here, recently_injected, pt_changed, || {
+            crate::inject::desktop_to_stream(&disp, pt_now.0, pt_now.1)
+        }) && out.send(pos).is_err() {
+            break;
         }
 
         let (sys_metric, mon_metric, key) = match resolved_cursor {
@@ -841,25 +952,87 @@ mod tests {
     }
 
     #[test]
+    fn game_mouse_host_pointer_restores_only_a_previously_shown_position() {
+        let mut p = HostPointer::default();
+        let pos = || (42, 81);
+        let visible = |msg: Option<Msg>| matches!(msg, Some(Msg::CursorPos { visible: true, x: 42, y: 81 }));
+        let hidden = |msg: Option<Msg>| matches!(msg, Some(Msg::CursorPos { visible: false, .. }));
+        assert!(p.observe(true, false, false, false, pos).is_none()); // no host-side movement yet
+        assert!(visible(p.observe(true, false, false, true, pos)));
+        assert!(hidden(p.observe(false, true, false, false, pos)));
+        assert!(p.observe(false, true, false, false, pos).is_none());
+        assert!(visible(p.observe(true, false, false, false, pos))); // visible again without moving
+        assert!(p.observe(true, false, false, false, pos).is_none());
+        assert!(hidden(p.observe(false, true, false, false, pos)));
+        assert!(p.observe(false, true, true, false, pos).is_none()); // remote moved during lock
+        assert!(p.observe(true, false, false, false, pos).is_none()); // no duplicate pointer
+    }
+
+    #[test]
     fn host_cursor_decision_handles_headless_suppressed_and_app_hidden() {
         let showing = CURSOR_SHOWING.0;
         let suppressed = CURSOR_SUPPRESSED.0;
         // Normal visible cursor on host with mouse.
-        assert_eq!(decide_host_cursor(showing, 0x10003, true, true), CursorDecision::Handle(0x10003));
-        // Headless mini PC without physical mouse: never emit CursorHidden.
-        assert_eq!(decide_host_cursor(0, 0, false, false), CursorDecision::FallbackArrow);
-        assert_eq!(decide_host_cursor(0, 0x10003, false, false), CursorDecision::Handle(0x10003));
-        assert_eq!(decide_host_cursor(0, 0, false, true), CursorDecision::FallbackArrow);
-        // Touch/pen cursor suppression (CURSOR_SUPPRESSED): never emit CursorHidden.
-        assert_eq!(decide_host_cursor(suppressed, 0x10003, true, true), CursorDecision::Handle(0x10003));
-        assert_eq!(decide_host_cursor(suppressed, 0, true, true), CursorDecision::FallbackArrow);
-        // Host with phantom mouse driver whose pointer never showed yet: stay visible on connect.
-        assert_eq!(decide_host_cursor(0, 0, true, false), CursorDecision::FallbackArrow);
-        assert_eq!(decide_host_cursor(0, 0x10003, true, false), CursorDecision::Handle(0x10003));
+        assert_eq!(decide_host_cursor(showing, 0x10003, true, true, false), CursorDecision::Handle(0x10003));
+        assert_eq!(decide_host_cursor(showing, 0x10003, true, true, true), CursorDecision::Handle(0x10003));
+        // Headless mini PC without physical mouse (unclipped): never emit CursorHidden.
+        assert_eq!(decide_host_cursor(0, 0, false, false, false), CursorDecision::FallbackArrow);
+        assert_eq!(decide_host_cursor(0, 0x10003, false, false, false), CursorDecision::Handle(0x10003));
+        assert_eq!(decide_host_cursor(0, 0, false, true, false), CursorDecision::FallbackArrow);
+        // Touch/pen cursor suppression (CURSOR_SUPPRESSED, unclipped): never emit CursorHidden.
+        assert_eq!(decide_host_cursor(suppressed, 0x10003, true, true, false), CursorDecision::Handle(0x10003));
+        assert_eq!(decide_host_cursor(suppressed, 0, true, true, false), CursorDecision::FallbackArrow);
+        // Host with phantom mouse driver whose pointer never showed yet (unclipped): stay visible on connect.
+        assert_eq!(decide_host_cursor(0, 0, true, false, false), CursorDecision::FallbackArrow);
+        assert_eq!(decide_host_cursor(0, 0x10003, true, false, false), CursorDecision::Handle(0x10003));
+        // Active pointer lock / sub-screen clip overrides !ever_showed, CURSOR_SUPPRESSED, and !mouse_present.
+        assert_eq!(decide_host_cursor(0, 0x10003, true, false, true), CursorDecision::Hidden);
+        assert_eq!(decide_host_cursor(suppressed, 0x10003, true, true, true), CursorDecision::Hidden);
+        assert_eq!(decide_host_cursor(0, 0x10003, false, false, true), CursorDecision::Hidden);
+        assert_eq!(decide_host_cursor(showing, 0, false, false, true), CursorDecision::Hidden);
         // Normal host with physical mouse where an app explicitly hides cursor (ShowCursor(FALSE) or SetCursor(NULL)).
-        assert_eq!(decide_host_cursor(0, 0x10003, true, true), CursorDecision::Hidden);
-        assert_eq!(decide_host_cursor(0, 0, true, true), CursorDecision::Hidden);
-        assert_eq!(decide_host_cursor(showing, 0, true, true), CursorDecision::Hidden);
-        assert_eq!(decide_host_cursor(showing, 0, true, false), CursorDecision::Hidden);
+        assert_eq!(decide_host_cursor(0, 0x10003, true, true, false), CursorDecision::Hidden);
+        assert_eq!(decide_host_cursor(0, 0, true, true, false), CursorDecision::Hidden);
+        assert_eq!(decide_host_cursor(showing, 0, true, true, false), CursorDecision::Hidden);
+        assert_eq!(decide_host_cursor(showing, 0, true, false, false), CursorDecision::Hidden);
+    }
+
+    #[test]
+    fn relative_mouse_hint_skips_legacy_and_releases_on_unknown() {
+        use crate::proto::{CAN_DETACHED_DISPLAY, CAN_HEVC, CAN_HEVC444, CAN_NO_WINDOWS, CAN_RELATIVE_MOUSE};
+        let legacy = CAN_HEVC | CAN_HEVC444 | CAN_NO_WINDOWS | CAN_DETACHED_DISPLAY;
+        assert!(RelativeMouseHint::for_viewer(legacy).is_none());
+        let mut hint = RelativeMouseHint::for_viewer(legacy | CAN_RELATIVE_MOUSE).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for sample in [true, true, true, false, false] {
+            assert!(hint.observe(sample, &tx));
+        }
+        assert_eq!(rx.try_recv().unwrap(), Msg::RelativeMouse { active: true });
+        assert_eq!(rx.try_recv().unwrap(), Msg::RelativeMouse { active: false });
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn relative_mouse_clip_requires_a_foreground_window_on_the_streamed_display() {
+        let disp = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let vs_single = disp;
+        let vs_dual = RECT { left: 0, top: 0, right: 3840, bottom: 1080 };
+        let fg_on_disp = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let clip_window = RECT { left: 100, top: 100, right: 1820, bottom: 980 };
+        let clip_1x1 = RECT { left: 960, top: 540, right: 961, bottom: 541 };
+        let other_mon = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
+
+        assert!(is_clipped_on_display(disp, Some(clip_window), vs_single, Some(fg_on_disp)));
+        // Clip rect equals entire virtual screen (unclipped) => false
+        assert!(!is_clipped_on_display(disp, Some(vs_single), vs_single, Some(fg_on_disp)));
+        assert!(!is_clipped_on_display(disp, Some(vs_dual), vs_dual, Some(fg_on_disp)));
+        // Clip rect or foreground window on a different monitor (no intersection with disp) => false
+        assert!(!is_clipped_on_display(disp, Some(other_mon), vs_dual, Some(fg_on_disp)));
+        assert!(!is_clipped_on_display(disp, Some(clip_window), vs_dual, Some(other_mon)));
+        // 1x1 pointer-lock clip rect inside disp => true
+        assert!(is_clipped_on_display(disp, Some(clip_1x1), vs_single, Some(fg_on_disp)));
+        // Missing clip or foreground window => false
+        assert!(!is_clipped_on_display(disp, None, vs_single, Some(fg_on_disp)));
+        assert!(!is_clipped_on_display(disp, Some(clip_window), vs_single, None));
     }
 }

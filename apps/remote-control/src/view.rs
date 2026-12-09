@@ -1180,7 +1180,9 @@ fn run_inner(a: &ViewArgs) -> Result<()> {
                 0
             }
             Err(_) => 0,
-        } | crate::proto::CAN_NO_WINDOWS | if a.display.is_some() { crate::proto::CAN_DETACHED_DISPLAY } else { 0 };
+        } | crate::proto::CAN_NO_WINDOWS
+            | if a.view_only { 0 } else { crate::proto::CAN_RELATIVE_MOUSE }
+            | if a.display.is_some() { crate::proto::CAN_DETACHED_DISPLAY } else { 0 };
         run_connected(&rt, a, Route { link, ep: ep.clone(), target, relay_only }, &conn, t_start, caps, proof)
     });
     rt.block_on(async {
@@ -1382,6 +1384,7 @@ fn spawn_ctrl_read(
     info_tx: mpsc::UnboundedSender<(u32, u32, String)>,
     pause_route: Option<(Endpoint, Connection)>,
 ) -> AbortHandle {
+    let mouse_stream = window::game_mouse::begin_hint_stream();
     let notify_pause = pause_route.map(|(ep, conn)| {
         let (tx, rx) = tokio::sync::watch::channel((false, 0));
         rt.spawn(watch_public_pause(ep, conn, rx));
@@ -1455,6 +1458,9 @@ fn spawn_ctrl_read(
                 m @ (Msg::CursorShape { .. } | Msg::CursorUse { .. } | Msg::CursorHidden) => window::remote_cursor(m),
                 Msg::CursorPos { visible, x, y } => {
                     window::set_host_cursor(if visible { Some((x, y)) } else { None });
+                }
+                Msg::RelativeMouse { active } => {
+                    window::game_mouse::remote_hint(mouse_stream, active);
                 }
                 Msg::VirtualDisplayDriverStatus { status, error } => {
                     window::set_vdriver_status(status, error);

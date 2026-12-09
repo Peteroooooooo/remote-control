@@ -3174,7 +3174,7 @@ fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &Pal)
     let f_xs = c.font(px(11), false);
     let pad = px(6);
     let mut items: Vec<(ActionIconKind, &str, Option<&str>, MonAction)> = Vec::new();
-    if look.input && !look.released {
+    if look.input {
         items.push((
             ActionIconKind::GameMouse,
             tr("游戏鼠标", "Game mouse"),

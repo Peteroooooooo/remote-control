@@ -620,7 +620,8 @@ async fn stream(
     };
     {
         let (out, sh) = (wtx.clone(), sh.clone());
-        std::thread::Builder::new().name("cursor".into()).spawn(move || cursor::watch(out, sh))?;
+        let caps = if read_only { 0 } else { hello.caps };
+        std::thread::Builder::new().name("cursor".into()).spawn(move || cursor::watch(out, sh, caps))?;
     }
     let want_windows = shared_services && (hello.caps & crate::proto::CAN_NO_WINDOWS) == 0;
     let win_watch = if want_windows {

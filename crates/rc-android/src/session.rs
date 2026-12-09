@@ -64,6 +64,8 @@ pub trait Callback: Send + Sync + 'static {
     fn on_cursor_hidden(&self, session_token: u64);
     fn on_cursor_meta(&self, session_token: u64, kind: i32);
     fn on_cursor_pos(&self, session_token: u64, visible: bool, x: i32, y: i32);
+    // Optional on platforms that do not implement game mouse (e.g. the iOS C callback).
+    fn on_relative_mouse(&self, _session_token: u64, _active: bool) {}
     fn on_vdriver_status(&self, session_token: u64, status: i32, error: &str);
     fn on_vdisplay_error(&self, session_token: u64, message: &str);
     fn on_vdisplay_pref(&self, session_token: u64, pref_json: &str);
@@ -557,7 +559,7 @@ impl Peer {
 
         let vs = self.view_state.lock().unwrap().clone();
         let hello = Msg::Hello {
-            caps: CAN_HEVC,
+            caps: CAN_HEVC | if cfg!(target_os = "android") { rc_proto::proto::CAN_RELATIVE_MOUSE } else { 0 },
             proof: line.proof.clone(),
             quality: vs.quality,
             vdisplay: (self.vdisplay.build_hello)(),
@@ -1125,6 +1127,9 @@ async fn run_session(
                     "正在切换到自动线路…"
                 });
 
+                // Manual route switches don't emit "connecting". Don't keep the previous
+                // host hint during the switch or on a fresh link that never sends one.
+                cb.on_relative_mouse(token, false);
                 tasks.abort_all();
                 conn.close(0u32.into(), b"route");
                 // Closed first: a 只走中转 line's next endpoint has the same key.
@@ -1321,6 +1326,9 @@ async fn run_session(
                 }
                 Msg::CursorPos { visible, x, y } => {
                     cb.on_cursor_pos(token, visible, x as i32, y as i32);
+                }
+                Msg::RelativeMouse { active } if !cancel.load(Ordering::Acquire) => {
+                    cb.on_relative_mouse(token, active);
                 }
                 Msg::VirtualDisplayDriverStatus { status, error } => {
                     cb.on_vdriver_status(token, status as i32, &error);
@@ -2037,6 +2045,7 @@ mod tests {
         let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
         ctrl_tx.send(Msg::InputTick { ms: 100 }).unwrap();
+        ctrl_tx.send(Msg::MouseDelta { dx: -4, dy: 9 }).unwrap();
         ctrl_tx.send(Msg::MouseButton { button: 0, down: true }).unwrap();
         ctrl_tx.send(Msg::Key { scan: 0x1E, down: true }).unwrap();
         ctrl_tx.send(Msg::TextInput { text: "stale".into() }).unwrap();
@@ -2057,7 +2066,7 @@ mod tests {
         while let Ok(m) = out_rx.try_recv() {
             sent.push(m);
         }
-        assert!(!sent.iter().any(|m| matches!(m, Msg::MouseButton { .. } | Msg::Key { .. } | Msg::TextInput { .. } | Msg::InputTick { .. } | Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayDriverInstall)));
+        assert!(!sent.iter().any(|m| matches!(m, Msg::MouseDelta { .. } | Msg::MouseButton { .. } | Msg::Key { .. } | Msg::TextInput { .. } | Msg::InputTick { .. } | Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayDriverInstall)));
         assert!(sent.iter().any(|m| matches!(m, Msg::Audio(a) if a.channels == 1 && a.host_volume == 55)));
         assert!(sent.iter().any(|m| matches!(m, Msg::Quality(q) if q.short == 1080)));
         assert!(sent.iter().any(|m| matches!(m, Msg::WatchWindows { mode: 1 })));
