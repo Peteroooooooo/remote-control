@@ -1652,7 +1652,7 @@ mod tests {
         assert_eq!(p.protected_display().as_deref(), Some("virtual-a"));
         assert!(p.prepare_primary("other", true).is_err());
         assert!(p.prepare_primary("owner", false).is_err());
-        assert!(p.admit_with_topology("owner", "virtual-b", None, || Ok(()), |_| unreachable!()).is_err());
+        assert!(p.admit_with_topology("owner", "virtual-b", None, |_| Ok(()), |_| unreachable!()).is_err());
         assert!(p.prepare_primary("owner", true).is_err()); // missing marker is not a successful restore
         assert!(p.is_active());
 
