@@ -41,7 +41,7 @@ async fn issue34_loopback_child_is_scoped_to_one_authenticated_parent() {
         let p = PrivacyController::new(PathBuf::from("issue34-loopback.key"), false, None);
         *p.inner.state.lock().unwrap() = Some(ActivePrivacy {
             popout_parent: None, owner_peer_id: owner.clone(), had_physical,
-            target_vdisp_id: "A".into(), created_vdisp_id: None, saved_paths: vec![], saved_modes: vec![],
+            target_vdisp_id: "A".into(), handoff: None, created_vdisp_id: None, saved_paths: vec![], saved_modes: vec![],
             icon_snap: None, auto_guard_pause: None, input_blocker: None, lock_failed: false,
         });
         send(&parent_conn, p.popout_grant(&owner, &parent_conn).unwrap()).await;

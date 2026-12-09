@@ -5,7 +5,7 @@
 //! primary physical display (or first virtual display on a headless host) when gone.
 
 use std::{
-    sync::Mutex,
+    sync::{Arc, Mutex, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 
@@ -86,8 +86,34 @@ impl Selection {
         });
     }
 
+    pub(crate) fn update_private_witness(&self, owner: &str, old: &str, new_id: &str) {
+        if let Some(pin) = self.0.lock().unwrap().sibling.as_mut()
+            && pin.owner == owner && pin.primary == old { new_id.clone_into(&mut pin.primary); }
+    }
+
     pub fn needs_output_bound_capture(&self) -> bool {
-        self.is_detached() && self.0.lock().unwrap().sibling.as_ref().is_some_and(|pin| pin.guarded)
+        let s = self.0.lock().unwrap();
+        s.guarded_primary || s.sibling.as_ref().is_some_and(|pin| pin.guarded)
+    }
+
+    /// Both pins move or neither does. Use the same lock order as restore_privacy:
+    /// selection first, then the privacy transaction. Never clear the old pin to switch.
+    pub(crate) fn switch_private_primary(&self, index: u8,
+        authorize: impl FnOnce(&str, &MonitorDesc, &Arc<AtomicBool>) -> Result<bool>) -> Result<bool> {
+        let mut s = self.0.lock().unwrap();
+        let old = s.private_id.as_deref().ok_or(DisplayUnavailable)?;
+        let candidate = s.list.get(usize::from(index)).ok_or(DisplayUnavailable)?;
+        if self.is_detached() || !roster_allowed(true, &s.list) || candidate.id.is_empty() {
+            return Err(DisplayUnavailable.into());
+        }
+        if old == candidate.id { return Ok(false); }
+        let bound = Arc::new(AtomicBool::new(false));
+        let guarded = authorize(old, candidate, &bound)?;
+        s.private_id = Some(candidate.id.clone());
+        s.guarded_primary = guarded;
+        s.bind_receipt = Some(bound);
+        s.switch = true;
+        Ok(true)
     }
 
     /// Keep the pin through the actual restore. A concurrent capture reopen must not
@@ -96,6 +122,8 @@ impl Selection {
         let mut s = self.0.lock().unwrap();
         restore()?;
         s.private_id = None;
+        s.bind_receipt = None;
+        s.guarded_primary = false;
         s.wanted_id = None;
         s.switch = true;
         Ok(())
@@ -104,7 +132,16 @@ impl Selection {
     /// Check the actual opened capture's source after GPU setup, and again
     /// before processing resumed frames. Ordinary sessions take no driver trip.
     pub fn verify_private_sibling_output(&self, name: &str) -> Result<(), DisplayUnavailable> {
-        if !self.is_detached() { return Ok(()); }
+        if !self.is_detached() {
+            let (vd, id) = {
+                let s = self.0.lock().unwrap();
+                if s.bind_receipt.is_none() { return Ok(()); }
+                (s.vdisp.clone(), s.private_id.clone().ok_or(DisplayUnavailable)?)
+            };
+            let source = crate::privacy::confirmed_handoff_source(vd.as_ref().ok_or(DisplayUnavailable)?, &id)
+                .map_err(|_| DisplayUnavailable)?;
+            return if source.eq_ignore_ascii_case(name) { Ok(()) } else { Err(DisplayUnavailable) };
+        }
         let (vd, id, primary, owner) = {
             let s = self.0.lock().unwrap();
             let Some(id) = &s.private_id else { return Ok(()) };
@@ -115,6 +152,19 @@ impl Selection {
             .map_err(|_| DisplayUnavailable)?;
         if !source.eq_ignore_ascii_case(name) { return Err(DisplayUnavailable); }
         Ok(())
+    }
+
+    /// Ignore stale capture work after rapid A/B/A selection. Prove the source again
+    /// after capture setup, immediately before releasing protection on the prior output.
+    pub(crate) fn confirm_handoff(&self, receipt: &Arc<AtomicBool>, name: &str) -> Result<bool> {
+        let s = self.0.lock().unwrap();
+        if !s.bind_receipt.as_ref().is_some_and(|r| Arc::ptr_eq(r, receipt)) { return Ok(false); }
+        let id = s.private_id.as_deref().ok_or(DisplayUnavailable)?;
+        let source = crate::privacy::confirmed_handoff_source(s.vdisp.as_ref().ok_or(DisplayUnavailable)?, id)
+            .map_err(|_| DisplayUnavailable)?;
+        if !source.eq_ignore_ascii_case(name) { return Err(DisplayUnavailable.into()); }
+        receipt.store(true, std::sync::atomic::Ordering::Release);
+        Ok(true)
     }
 
     pub fn active_id(&self) -> Option<String> {
@@ -186,6 +236,8 @@ struct State {
     private_id: Option<String>,
     /// Original main output, authenticated owner, and whether physical outputs were suspended.
     sibling: Option<SiblingPin>,
+    bind_receipt: Option<Arc<AtomicBool>>,
+    guarded_primary: bool,
     /// The displays when the capture was last opened, and the streamed one.
     list: Vec<MonitorDesc>,
     current: usize,
@@ -480,7 +532,7 @@ fn apply_refreshed_list(sel: &Selection, list: Vec<MonitorDesc>) -> Msg {
 /// Opens the display to stream, reusing `cached_gpu` when the target display is
 /// driven by the same graphics adapter (saves ~120-200 ms of D3D11 device creation
 /// when switching between monitors on the same GPU).
-pub fn open_with_gpu(sel: &Selection, cached_gpu: &mut Option<Gpu>) -> Result<(IDXGIOutput1, RECT)> {
+pub fn open_with_gpu(sel: &Selection, cached_gpu: &mut Option<Gpu>) -> Result<(IDXGIOutput1, RECT, Option<Arc<AtomicBool>>)> {
     let vdisp = sel.0.lock().unwrap().vdisp.clone();
     let mut found = enumerate(vdisp.as_ref())?;
     if !sel.requires_exact_output() && cleanup_auto_if_physical(sel, vdisp.as_ref(), &found) {
@@ -559,6 +611,7 @@ pub fn open_with_gpu(sel: &Selection, cached_gpu: &mut Option<Gpu>) -> Result<(I
         if let Some(id) = &private_id {
             confirm_private_source(vdisp.as_ref(), id, &f.desc.name)?;
         }
+        let bind_receipt = s.bind_receipt.clone();
         drop(s);
         let target_luid = adapter.GetDesc1()?.AdapterLuid;
         let can_reuse = cached_gpu.as_ref().is_some_and(|g| {
@@ -569,7 +622,7 @@ pub fn open_with_gpu(sel: &Selection, cached_gpu: &mut Option<Gpu>) -> Result<(I
         if !can_reuse {
             *cached_gpu = Some(Gpu::new(adapter)?);
         }
-        Ok((output.cast()?, rect))
+        Ok((output.cast()?, rect, bind_receipt))
     }
 }
 
@@ -640,7 +693,7 @@ pub fn should_reopen(sel: &Selection) -> bool {
         if s.switch { return true; }
         if s.checked.is_some_and(|t| t.elapsed() < CHECK_EVERY) { return false; }
         s.checked = Some(Instant::now());
-        let verify = if sel.is_detached() && s.private_id.is_some() {
+        let verify = if (sel.is_detached() || s.bind_receipt.is_some()) && s.private_id.is_some() {
             Some(s.list.get(s.current).map(|m| m.name.clone()).unwrap_or_default())
         } else { None };
         (s.vdisp.clone(), verify)
@@ -734,6 +787,32 @@ mod tests {
         let _ = apply_refreshed_list(&sel, vec![b.clone()]);
         assert_eq!(sel.active_id().as_deref(), Some("A"));
         assert!(pinned_index(&[b], sel.active_id().as_deref().unwrap()).is_err());
+    }
+
+    #[test]
+    fn private_primary_switch_commits_only_verified_choice_and_preserves_old_on_busy() {
+        let sel = Selection::default();
+        let a = vmon("DISPLAY2", "A", 1);
+        let b = vmon("DISPLAY3", "B", 2);
+        apply_refreshed_list(&sel, vec![a, b]);
+        sel.protect("A".into(), false);
+        assert!(sel.switch_private_primary(1, |_, _, _| anyhow::bail!("topology busy")).is_err());
+        assert_eq!(sel.active_id().as_deref(), Some("A"));
+        let mut receipt = None;
+        assert!(sel.switch_private_primary(1, |old, new, bound| {
+            assert_eq!((old, new.id.as_str()), ("A", "B"));
+            receipt = Some(Arc::clone(bound));
+            Ok(true)
+        }).unwrap());
+        assert!(sel.requires_exact_output() && switch_pending(&sel) && sel.needs_output_bound_capture());
+        assert_eq!(sel.active_id().as_deref(), Some("B"));
+        assert!(!sel.switch_private_primary(1, |_, _, _| unreachable!()).unwrap());
+        assert!(sel.switch_private_primary(7, |_, _, _| unreachable!()).is_err());
+        // Returning to A invalidates B's in-flight open even if its GPU setup finishes later.
+        assert!(sel.switch_private_primary(0, |_, _, _| Ok(true)).unwrap());
+        let stale = receipt.unwrap();
+        assert!(!sel.confirm_handoff(&stale, "DISPLAY3").unwrap());
+        assert!(!stale.load(std::sync::atomic::Ordering::Acquire));
     }
 
     #[test]

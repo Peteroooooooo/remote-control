@@ -93,6 +93,7 @@ pub const CAN_DETACHED_DISPLAY: u8 = 8;
 pub const CAN_PRIVATE_POPOUT: u8 = 16;
 /// Info.streaming flags byte: this host understands CAN_DETACHED_DISPLAY.
 pub const INFO_DETACHED_DISPLAY_SUPPORTED: u8 = 4;
+pub const INFO_PRIVATE_PRIMARY_SWITCH: u8 = 8;
 
 /// `Msg::WatchWindows` modes: off, window list + icons only, or full (with live thumbnails).
 pub const WIN_WATCH_OFF: u8 = 0;
@@ -206,6 +207,7 @@ pub struct Streaming {
     pub yuv444: bool,
     /// False on legacy hosts; do not launch a detached display without this bit.
     pub detached_display_supported: bool,
+    pub private_primary_switch: bool,
 }
 
 /// `AudioCfg::host_volume` sentinel: leave the host's speaker volume untouched
@@ -914,7 +916,8 @@ impl Msg {
                 w.u16(*width).u16(*height).str(encoder);
                 let format = s.can444 as u8 | (s.yuv444 as u8) << 1;
                 let detached = if s.detached_display_supported { INFO_DETACHED_DISPLAY_SUPPORTED } else { 0 };
-                w.u8(s.fps).u32(s.max_kbps).u8(format | detached);
+                let switch = if s.private_primary_switch { INFO_PRIVATE_PRIMARY_SWITCH } else { 0 };
+                w.u8(s.fps).u32(s.max_kbps).u8(format | detached | switch);
             }
             Msg::Desktop { name } => {
                 w.str(name);
@@ -1111,6 +1114,7 @@ impl Msg {
                 Msg::Info { width, height, encoder, streaming: Streaming {
                     fps, max_kbps, can444: f & 1 != 0, yuv444: f & 2 != 0,
                     detached_display_supported: f & INFO_DETACHED_DISPLAY_SUPPORTED != 0,
+                    private_primary_switch: f & INFO_PRIVATE_PRIMARY_SWITCH != 0,
                 } }
             }
             11 => Msg::Stats(HostStats {
@@ -1318,8 +1322,8 @@ mod tests {
             Msg::RequestKeyframe,
             Msg::Ping { t_us: 1 << 40 },
             Msg::Pong { t_us: 7 },
-            Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false, detached_display_supported: true } },
-            Msg::Info { width: 1920, height: 1080, encoder: "Intel® H.264".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true, detached_display_supported: false } },
+            Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false, detached_display_supported: true, private_primary_switch: true } },
+            Msg::Info { width: 1920, height: 1080, encoder: "Intel® H.264".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true, detached_display_supported: false, private_primary_switch: false } },
             Msg::Stats(HostStats { fps: 60, kbps: 19_000, path: 1, host_p95_us: 9_000, rate_kbps: 20_000, size_max_pct: 340, ..Default::default() }),
             Msg::Probe { x: 100, y: 200 },
             Msg::ProbeReply { x: 101, y: 199 },
@@ -1474,7 +1478,7 @@ mod tests {
             for yuv444 in [false, true] {
                 let info = |detached_display_supported| Msg::Info {
                     width: 640, height: 480, encoder: "h264".into(),
-                    streaming: Streaming { fps: 30, max_kbps: 1000, can444, yuv444, detached_display_supported },
+                    streaming: Streaming { fps: 30, max_kbps: 1000, can444, yuv444, detached_display_supported, private_primary_switch: false },
                 };
                 let legacy = info(false).encode();
                 let mut upgraded = info(true).encode();
