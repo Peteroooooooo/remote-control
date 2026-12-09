@@ -59,6 +59,8 @@ use crate::{
     vp::letterbox,
 };
 
+pub(crate) mod game_mouse;
+
 pub struct WindowState {
     pub ctrl: CtrlTx,
     /// Size of the streamed picture, for mapping the pointer.
@@ -117,6 +119,14 @@ const WM_APP_FULLSCREEN: u32 = WM_APP + 3;
 /// A drag that left another window's picture is over the window this lands on:
 /// wparam and lparam hold the screen point.
 const WM_APP_POINT: u32 = WM_APP + 4;
+const WM_APP_GAME_MOUSE: u32 = WM_APP + 5;
+
+pub fn request_game_mouse() {
+    let h = hwnd();
+    if !h.is_invalid() {
+        unsafe { let _ = PostMessageW(Some(h), WM_APP_GAME_MOUSE, WPARAM(1), LPARAM(0)); }
+    }
+}
 /// Maximum cached cursor images kept on the viewer (LRU).
 const MAX_CURSORS: usize = 512;
 
@@ -341,6 +351,7 @@ pub fn clear_vdisplay_error() {
 
 pub fn set_no_display(on: bool) {
     if NO_DISPLAY.swap(on, Ordering::SeqCst) != on {
+        if on { game_mouse::request_stop(); }
         crate::toolbar::on_no_display_changed(on);
     }
 }
@@ -420,6 +431,7 @@ pub fn move_window_to_monitor(hwnd: u64, monitor: usize) {
 }
 
 pub fn select_monitor_index(index: usize) {
+    game_mouse::stop();
     let id_to_save = {
         let g = MONITORS.lock().unwrap();
         g.1.get(index).map(|m| m.id.clone())
@@ -445,7 +457,13 @@ fn remember_reported_monitor(pref: &mut crate::quality::VdisplayPref, id: &str, 
 
 /// The host sent its display list (any thread, also before the window exists).
 pub fn set_monitors(current: usize, list: &[MonitorDesc]) {
-    *MONITORS.lock().unwrap() = (current, list.to_vec());
+    let changed = {
+        let mut previous = MONITORS.lock().unwrap();
+        let changed = previous.1.get(previous.0).map(|m| &m.id) != list.get(current).map(|m| &m.id);
+        *previous = (current, list.to_vec());
+        changed
+    };
+    if changed { game_mouse::request_stop(); }
     if !list.is_empty() {
         NO_DISPLAY.store(false, Ordering::SeqCst);
         if detached() {
@@ -997,6 +1015,7 @@ fn top_window_at(x: i32, y: i32) -> Option<HWND> {
 /// pointer on the same point of the display this window shows, so the window
 /// being dragged is under the mouse and not off by the gap it crossed.
 fn hand_pointer_in(x: i32, y: i32) {
+    if game_mouse::active() { return; }
     if !input() {
         // A window that may not move the pointer can still be the one the point
         // is over — a viewer whose control was switched off while its display
@@ -1340,6 +1359,9 @@ fn active_display_label() -> Option<String> {
 /// appends the currently streamed display name so it tracks display switches.
 pub fn name() -> String {
     let base = STATE.get().map(|s| s.title.lock().unwrap().clone()).unwrap_or_default();
+    if game_mouse::active() {
+        return format!("{base} · {}", crate::i18n::tr("游戏鼠标 · Ctrl+Alt+Shift+Z 释放", "Game mouse · Ctrl+Alt+Shift+Z releases"));
+    }
     if detached()
         && let Some(disp) = active_display_label()
     {
@@ -1482,6 +1504,7 @@ pub fn close() {
 }
 
 fn send(m: Msg) {
+    if game_mouse::active() { game_mouse::flush(); }
     if let Some(s) = STATE.get()
         && s.input
     {
@@ -1612,6 +1635,7 @@ pub fn release_mouse_capture() {
 
 /// Ctrl+Alt+Shift+Z: the host lets go of everything, the local system gets keys and mouse back.
 fn release() {
+    game_mouse::stop();
     if let Some(s) = STATE.get() {
         s.captured.store(false, Ordering::Relaxed);
     }
@@ -1628,6 +1652,7 @@ fn release() {
 /// Releases any keys currently held on the host (called when a local toolbar
 /// popup takes over keyboard routing so modifiers never stick remotely).
 pub fn release_remote_keys() {
+    game_mouse::stop();
     send(Msg::ReleaseAll);
     ROUTER.with_borrow_mut(KeyRouter::clear);
     bump_gamepad_resync();
@@ -1699,6 +1724,7 @@ fn set_focused(on: bool) {
 /// tracked keyboard keys instead of sending `Msg::ReleaseAll`, which would
 /// unplug the shared virtual gamepad on the host.
 fn release_on_focus_loss() {
+    game_mouse::stop();
     if sibling_foreground_state(true).0 {
         let held = ROUTER.with_borrow_mut(KeyRouter::drain_remote);
         for scan in held {
@@ -1845,6 +1871,10 @@ fn set_cursor(lparam: LPARAM) -> bool {
     if (lparam.0 & 0xffff) as u32 != HTCLIENT || local || crate::toolbar::has_modal_popup() || crate::toolbar::has_popup() {
         return false;
     }
+    if game_mouse::active() {
+        unsafe { SetCursor(None); }
+        return true;
+    }
     let (res, to_destroy) = remote_hcursor();
     let handled = match res {
         Some(h) => {
@@ -1931,7 +1961,7 @@ fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
 }
 
 fn mouse_move(hwnd: HWND, lparam: LPARAM) {
-    if !active() || crate::toolbar::has_popup() {
+    if game_mouse::active() || !active() || crate::toolbar::has_popup() {
         return;
     }
     let (x, y, outside) = to_stream(hwnd, lparam);
@@ -2003,11 +2033,16 @@ fn button(pic: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
         _ => return,
     };
     let bit = 1u8 << b;
+    if game_mouse::stale_button_up(bit, pressed) { return; }
     if !pressed && SKIP_UP.get() & bit != 0 {
         SKIP_UP.set(SKIP_UP.get() & !bit);
         return;
     }
     if unsafe { GetForegroundWindow() } != hwnd() {
+        return;
+    }
+    if game_mouse::active() {
+        if captured() { game_mouse::button(b, pressed); }
         return;
     }
     if !captured() {
@@ -2164,6 +2199,11 @@ unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         }
     }
     match msg {
+        WM_INPUT => {
+            game_mouse::raw(lparam);
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        WM_TIMER if wparam.0 == game_mouse::TIMER => game_mouse::flush(),
         WM_MOUSEMOVE => {
             if should_release_mouse_capture(unsafe { GetCapture() } == hwnd, wparam.0) {
                 release_mouse_capture();
@@ -2253,7 +2293,12 @@ unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             release_mouse_capture();
             refresh_cursor(hwnd);
         }
+        WM_CANCELMODE => {
+            game_mouse::stop();
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
         WM_CAPTURECHANGED => {
+            if !RELEASING_CAPTURE.get() { game_mouse::stop(); }
             if !RELEASING_CAPTURE.get() && STATE.get().is_some_and(|s| s.input) {
                 send(Msg::ReleaseAll);
                 ROUTER.with_borrow_mut(KeyRouter::clear);
@@ -2423,6 +2468,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // Keys go to the picture.
             let _ = SetFocus(Some(picture()));
         },
+        WM_APP_GAME_MOUSE if wparam.0 == 1 => game_mouse::start(),
+        WM_APP_GAME_MOUSE => game_mouse::stop(),
         WM_APP_RELEASE => release(),
         WM_APP_POINT => {
             hand_pointer_in(wparam.0 as u32 as i32, lparam.0 as i32);
@@ -2430,6 +2477,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_APP_FULLSCREEN => toggle_fullscreen_on_ui(hwnd),
         WM_SIZE => {
+            game_mouse::stop();
             if wparam.0 == SIZE_MINIMIZED as usize {
                 crate::toolbar::dismiss();
             }
@@ -2444,11 +2492,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         WM_MOVE => {
+            game_mouse::stop();
             crate::toolbar::follow();
             crate::quality::follow_window(hwnd);
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         WM_DISPLAYCHANGE => {
+            game_mouse::stop();
             crate::quality::follow_window(hwnd);
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
@@ -2465,6 +2515,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         WM_DPICHANGED => {
+            game_mouse::stop();
             unsafe {
                 let r = &*(lparam.0 as *const RECT);
                 let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -2475,6 +2526,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             crate::quality::follow_window(hwnd);
         }
         WM_DESTROY => {
+            game_mouse::stop();
             set_focused(false);
             save_current_window_pref(hwnd);
             clear_session_group(hwnd);

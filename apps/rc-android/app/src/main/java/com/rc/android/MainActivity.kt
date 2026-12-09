@@ -72,6 +72,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.rc.android.input.GameMouseCapture
 import com.rc.android.model.AppLayer
 import com.rc.android.model.FullscreenOrientation
 import com.rc.android.model.SessionPhase
@@ -95,6 +96,8 @@ import com.rc.android.ui.resolveRcStrings
 
 class MainActivity : ComponentActivity() {
     private val vm: RcViewModel by viewModels()
+    private val gameMouse by lazy { GameMouseCapture(vm) }
+    private var localEscapeDownTime = -1L
     private val notificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
@@ -452,7 +455,10 @@ class MainActivity : ComponentActivity() {
                                     liveStats = liveStats,
                                     hostCursor = hostCursor,
                                     menuExpanded = fullscreenMenuOpen,
-                                    onMenuExpandedChange = { fullscreenMenuOpen = it },
+                                    onMenuExpandedChange = {
+                                        if (it) gameMouse.release()
+                                        fullscreenMenuOpen = it
+                                    },
                                     onReturnToHub = { vm.returnToHub() },
                                     onDisconnect = { vm.disconnectAndReturnToDevices() },
                                     onToggleOrientation = { toggleOrientation() },
@@ -474,6 +480,7 @@ class MainActivity : ComponentActivity() {
                                     onMouseMove = { x, y -> vm.sendMouseMove(x, y) },
                                     onMouseButton = { b, d -> vm.sendMouseButton(b, d) },
                                     externalMouseState = vm.externalMouseState,
+                                    gameMouse = gameMouse,
                                     onPen = { phase, x, y, p, tx, ty, fl -> vm.sendPen(phase, x, y, p, tx, ty, fl) },
                                     onWheel = { d, h -> vm.sendWheel(d, h) },
                                     onSendText = { vm.sendText(it) },
@@ -654,6 +661,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        gameMouse.release()
         super.onPause()
         if (!isChangingConfigurations) vm.onGamepadPause()
     }
@@ -670,8 +678,13 @@ class MainActivity : ComponentActivity() {
         if (hasFocus) {
             applySystemBars(vm.ui.value.layer, isEffectiveDark())
         } else {
+            gameMouse.release()
             vm.releaseAllInput()
         }
+    }
+
+    override fun onPointerCaptureChanged(hasCapture: Boolean) {
+        gameMouse.onCaptureChanged(hasCapture, window.decorView)
     }
 
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
@@ -713,12 +726,17 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_ESCAPE && (gameMouse.armed || event.downTime == localEscapeDownTime)) {
+            localEscapeDownTime = if (event.action == KeyEvent.ACTION_UP) -1L else event.downTime
+            gameMouse.release()
+            return true
+        }
         if (vm.handleGamepadKeyEvent(event)) {
             return true
         }
         if (
             vm.ui.value.layer == AppLayer.Fullscreen &&
-            event.isFromSource(InputDevice.SOURCE_MOUSE) &&
+            (event.isFromSource(InputDevice.SOURCE_MOUSE) || event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) &&
             (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)
         ) {
             val isDown = event.action == KeyEvent.ACTION_DOWN

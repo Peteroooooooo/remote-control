@@ -8,6 +8,21 @@ import org.junit.Test
 class ExternalMouseControllerTest {
 
     @Test
+    fun relativeBatchesKeepSubpixelMotionSplitAtWireLimitAndResetOnRelease() {
+        val sent = mutableListOf<Pair<Int, Int>>()
+        val delta = MouseDeltas { x, y -> sent += x to y }
+        delta.add(0.5f, -0.75f)
+        delta.add(0.75f, -0.75f)
+        delta.reset()
+        delta.add(0.75f, -0.5f)
+        delta.add(40_000f, -40_000f)
+        assertEquals(listOf(1 to -1, 32767 to -32768, 7233 to -7232), sent)
+        sent.clear()
+        delta.add(Float.MAX_VALUE, -Float.MAX_VALUE)
+        assertEquals(List(4) { 32767 to -32768 }, sent)
+    }
+
+    @Test
     fun buttonFlagsPreserveAllMasksAndReuseTheEmptySet() {
         for (mask in 0..31) {
             fun bit(index: Int) = (mask and (1 shl index)) != 0
