@@ -258,6 +258,17 @@ pub(crate) fn stop_desktops_for_recovery() {
     close_private_popouts();
 }
 
+pub(crate) fn update_private_witness(owner: &str, old: &str, new_id: &str) {
+    for e in DETACHED_SESSIONS.lock().unwrap().iter().filter(|e| e.private) {
+        e.sh.monitors.update_private_witness(owner, old, new_id);
+    }
+}
+
+pub(crate) fn private_popout_uses(id: &str) -> bool {
+    DETACHED_SESSIONS.lock().unwrap().iter().any(|e|
+        e.private && e.target.eq_ignore_ascii_case(id) && e.conn.close_reason().is_none())
+}
+
 pub(crate) fn close_private_popouts() {
     close_matching_private_popouts(|entry| entry.private);
 }
@@ -418,14 +429,13 @@ pub async fn session(
     if private_child { return r; }
     let disconnect = PEER_SESSIONS.lock().unwrap().unregister(id, &peer_id);
     if let Some(lock_on_disconnect) = disconnect {
-        let protected = privacy.protected_display();
         if privacy.is_active() {
             privacy.on_peer_disconnected(&peer_id, disconnect_grace);
         } else if allow_privacy && lock_on_disconnect {
             privacy.lock_on_disconnect(&peer_id, disconnect_grace);
         }
         if let Some(vd) = &vdisplay {
-            vd.on_peer_disconnected(&peer_id, protected.as_deref());
+            vd.on_peer_disconnected(&peer_id, &privacy.restore_targets(vd));
         }
     }
     r
@@ -808,6 +818,7 @@ async fn stream(
         &peer_name,
         preferred_spec,
         eligible_parent,
+        conn.stable_id(),
         allow_privacy,
         read_only,
         want_windows,
@@ -1094,6 +1105,7 @@ async fn control_loop(
     peer_name: &str,
     preferred_spec: Option<VdisplaySpec>,
     eligible_parent: Option<&Connection>,
+    session_id: usize,
     allow_privacy: bool,
     read_only: bool,
     want_windows: bool,
@@ -1602,7 +1614,23 @@ async fn control_loop(
                 if sh.target_window.swap(0, Ordering::AcqRel) != 0 {
                     sh.target_window_changed.store(true, Ordering::Release);
                 }
-                match crate::monitors::select(&sh.monitors, index) {
+                let private_main = shared_services && sh.monitors.requires_exact_output();
+                let changed = if private_main && allow_privacy && !read_only {
+                    let (sel, policy, peer) = (sh.clone(), privacy.clone(), peer_id.to_owned());
+                    tokio::task::spawn_blocking(move || sel.monitors.switch_private_primary(index,
+                        |old, m, bound| policy.move_primary(&peer, session_id, old, m, bound))).await?
+                } else { crate::monitors::select(&sh.monitors, index) };
+                if private_main {
+                    if matches!(changed, Ok(true)) {
+                        sh.notify_wake();
+                        if let Some(c) = eligible_parent && let Some(msg) = privacy.popout_grant(peer_id, c) {
+                            let _ = wtx.send(msg);
+                        }
+                    } else if let Err(e) = &changed {
+                        let _ = wtx.send(Msg::VirtualDisplayError { message: format!("{e:#}") });
+                    }
+                }
+                match changed {
                     // The capture loop reopens and sends the new list itself.
                     Ok(true) => log!("viewer picked display {}", index as u32 + 1),
                     r => {

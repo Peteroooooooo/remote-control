@@ -1084,7 +1084,7 @@ impl VirtualDisplayManager {
     }
 
     /// Starts the 2-minute deletion grace timer for temporary/auto displays owned by `peer_id`.
-    pub fn on_peer_disconnected(&self, peer_id: &str, protected_display: Option<&str>) {
+    pub fn on_peer_disconnected(&self, peer_id: &str, protected: &[String]) {
         let mut changed = false;
         {
             let _op = self.inner.op_lock.lock().unwrap();
@@ -1093,7 +1093,7 @@ impl VirtualDisplayManager {
             for d in &mut st.displays {
                 if d.kind != DisplayKind::Persistent
                     && let DisplaySource::Remote { peer_id: owner, .. } = &d.source
-                    && owner == peer_id && Some(d.id.as_str()) != protected_display
+                    && owner == peer_id && !protected.iter().any(|id| id == &d.id)
                 {
                     d.expires_at = Some(deadline);
                     changed = true;
@@ -2571,7 +2571,7 @@ mod tests {
         mgr.on_peer_connected("peer");
         mgr.close_if_grace_expired("test-display", deadline).unwrap();
         assert_eq!(mgr.inner.state.lock().unwrap().displays[0].expires_at, None);
-        mgr.on_peer_disconnected("peer", None);
+        mgr.on_peer_disconnected("peer", &[]);
         mgr.close_if_grace_expired("test-display", deadline).unwrap();
         assert!(mgr.inner.state.lock().unwrap().displays[0].expires_at.unwrap() > deadline);
     }

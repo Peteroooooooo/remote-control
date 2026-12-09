@@ -1117,7 +1117,7 @@ fn run_once(
 ) -> Result<()> {
     // Service mode: capture the desktop that is shown now (see desktop.rs).
     let desktop = crate::desktop::follow()?;
-    let (output, rect) = crate::monitors::open_with_gpu(&sh.monitors, cached_gpu)?;
+    let (output, rect, bind_receipt) = crate::monitors::open_with_gpu(&sh.monitors, cached_gpu)?;
     let gpu = cached_gpu.as_ref().expect("gpu initialized by open_with_gpu");
     let display_name = crate::capture::device_name(&output).unwrap_or_default();
     sh.no_display.store(false, Ordering::Relaxed);
@@ -1174,6 +1174,10 @@ fn run_once(
     // surface. A layout change could put another monitor in that rectangle.
     if cap.is_gdi() && sh.monitors.requires_exact_output() {
         return Err(crate::monitors::DisplayUnavailable.into());
+    }
+    // This receipt belongs to the exact DXGI output opened above, not the newest menu click.
+    if let Some(bound) = bind_receipt && !sh.monitors.confirm_handoff(&bound, &display_name)? {
+        return Ok(());
     }
     while !sh.stop.load(Ordering::Relaxed) {
         if let Next::Capture = stream(cfg, tx, sh, info, quirks, auto, gpu, &mut cap, desktop.as_deref(), &display_name)? {
@@ -1329,7 +1333,7 @@ fn stream(
         width: w as u16,
         height: h as u16,
         encoder: enc.name.clone(),
-        streaming: Streaming { fps: fps.min(255) as u8, max_kbps: max_bps / 1000, can444, yuv444, detached_display_supported: true },
+        streaming: Streaming { fps: fps.min(255) as u8, max_kbps: max_bps / 1000, can444, yuv444, detached_display_supported: true, private_primary_switch: true },
     };
     let _ = info.send(info_msg(&enc, can444));
     if let Some(name) = desktop {
@@ -1450,7 +1454,10 @@ fn stream(
             });
             continue;
         }
-        if std::mem::take(&mut verify_on_resume) { sh.monitors.verify_private_sibling_output(display_name)?; }
+        if std::mem::take(&mut verify_on_resume) && let Err(e) = sh.monitors.verify_private_sibling_output(display_name) {
+            if crate::monitors::switch_pending(&sh.monitors) { return Ok(Next::Capture); }
+            return Err(e.into());
+        }
         cap.set_paused(false);
         if throttle > 0 {
             refine_until = None;

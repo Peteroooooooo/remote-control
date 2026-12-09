@@ -427,10 +427,16 @@ pub fn move_window_to_monitor(hwnd: u64, monitor: usize) {
     send_ctrl(Msg::MoveWindowToMonitor { hwnd, monitor: monitor.min(255) as u8 });
 }
 
+pub(crate) fn can_switch_private() -> bool {
+    !detached() && input() && privacy_allowed() && pending_privacy().is_none()
+        && crate::view::HOST_PRIVATE_SWITCH.load(Ordering::Acquire)
+}
+
 pub fn select_monitor_index(index: usize) {
     let id_to_save = {
         let g = MONITORS.lock().unwrap();
-        if privacy_screen() && index != g.0 { return; }
+        if privacy_screen() && index != g.0 &&
+            (!can_switch_private() || !g.1.iter().all(|m| m.is_virtual)) { return; }
         g.1.get(index).map(|m| m.id.clone())
     };
     if id_to_save.is_none() || !try_send_ctrl(Msg::SelectMonitor { index: index.min(255) as u8 }) {
@@ -440,7 +446,7 @@ pub fn select_monitor_index(index: usize) {
         if let Some(id) = id_to_save.as_deref() {
             set_detached(id);
         }
-    } else if let (Some(dev), Some(id)) = (crate::quality::current_device_id(), id_to_save) {
+    } else if !privacy_screen() && let (Some(dev), Some(id)) = (crate::quality::current_device_id(), id_to_save) {
         crate::quality::save_vdisp_pref(&dev, |p| p.last_display_id = id);
     }
 }

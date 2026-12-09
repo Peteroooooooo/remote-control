@@ -505,6 +505,7 @@ struct Look {
     vdisplay_error: Option<String>,
     privacy_screen: bool,
     private_popout_primary: Option<String>,
+    private_switch: bool,
     privacy_allowed: bool,
     privacy_auto: bool,
     lock_on_disconnect: bool,
@@ -537,6 +538,7 @@ fn look() -> Look {
         vdisplay_error: window::vdisplay_error(),
         privacy_screen: window::privacy_screen(),
         private_popout_primary: crate::view::private_popout_primary(),
+        private_switch: window::can_switch_private(),
         privacy_allowed: window::privacy_allowed(),
         privacy_auto: quality::auto_privacy(),
         lock_on_disconnect: quality::lock_on_disconnect(),
@@ -2754,7 +2756,8 @@ fn monitor_menu_layout_inner(
                 action: MonAction::SelectMonitor(row.idx, look.monitor_list[row.idx].id.clone()),
                 style: BtnStyle::Row,
                 active: false,
-                disabled: look.privacy_screen && !active,
+                disabled: look.privacy_screen && !active &&
+                    !(look.private_switch && look.monitor_list.iter().all(|m| m.is_virtual)),
                 font: MonFont::Regular,
             });
             let radio_cx = pad + px(10) + px(6);
@@ -3930,11 +3933,8 @@ fn submit_mon_create(st: &mut State) {
 fn run_mon_action(st: &mut State, action: MonAction) {
     match action {
         MonAction::SelectMonitor(idx, id) => {
-            let (current, list) = window::monitors_list();
-            let Some(index) = resolve_monitor_row(&list, idx, &id) else {
-                return;
-            };
-            if window::privacy_screen() && index != current { return; }
+            let (_, list) = window::monitors_list();
+            let Some(index) = resolve_monitor_row(&list, idx, &id) else { return };
             window::select_monitor_index(index);
             st.monitor_menu = false;
             st.mon_view = MonView::List;
@@ -5756,6 +5756,23 @@ mod tests {
     }
 
     #[test]
+    fn private_primary_switch_menu_requires_new_host_and_all_virtual_roster() {
+        let st = test_state();
+        let mut look = test_look();
+        look.privacy_screen = true;
+        let selectable = |look: &Look| paint_hits(
+            &monitor_menu_layout_inner(&|v| v, &st, look, &PAL_DARK, false), &st).iter()
+            .any(|(a, _)| matches!(a, MonAction::SelectMonitor(_, id) if id == "virt-2"));
+        look.private_switch = true;
+        assert!(!selectable(&look)); // old mixed roster has no actionable secondary row
+        look.monitor_list.retain(|m| m.is_virtual);
+        look.monitor_idx = 0;
+        assert!(selectable(&look));
+        look.private_switch = false;
+        assert!(!selectable(&look));
+    }
+
+    #[test]
     fn close_hit_is_disabled_only_for_the_current_private_screen() {
         let st = test_state();
         let mut look = test_look();
@@ -5890,6 +5907,7 @@ mod tests {
             vdisplay_error: None,
             privacy_screen: false,
             private_popout_primary: None,
+            private_switch: false,
             privacy_allowed: true,
             privacy_auto: false,
             lock_on_disconnect: false,

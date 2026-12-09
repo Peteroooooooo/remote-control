@@ -665,7 +665,7 @@ mod tests {
     fn gdi_fallback_captures_live_display_into_d3d11_texture() {
         let state = crate::monitors::Selection::default();
         let mut gpu = None;
-        let Ok((output, _rect)) = crate::monitors::open_with_gpu(&state, &mut gpu) else {
+        let Ok((output, _rect, _)) = crate::monitors::open_with_gpu(&state, &mut gpu) else {
             return;
         };
         let gpu = gpu.expect("gpu initialized by open_with_gpu");

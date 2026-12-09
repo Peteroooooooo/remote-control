@@ -415,6 +415,7 @@ pub fn detach_display(display: String, label: String, private_intent: bool) {
 
 static OPENING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static HOST_POPOUTS: AtomicBool = AtomicBool::new(false);
+pub(crate) static HOST_PRIVATE_SWITCH: AtomicBool = AtomicBool::new(false);
 static CHILD_GRANT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static PARENT_GRANT: Mutex<Option<(String, String)>> = Mutex::new(None);
 // A click made before the grant arrives must not use a different session's grant.
@@ -674,7 +675,7 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
     crate::quality::connect(plain_tx.clone());
     crate::quality::set_streaming(
         (2560, 1440),
-        crate::proto::Streaming { fps: 120, max_kbps: 25_000, can444: true, yuv444: false, detached_display_supported: false },
+        crate::proto::Streaming { fps: 120, max_kbps: 25_000, can444: true, yuv444: false, detached_display_supported: false, private_primary_switch: false },
     );
     let _ = crate::audio::config::start("preview-device");
     crate::audio::config::connect(plain_tx);
@@ -1391,6 +1392,7 @@ fn spawn_ctrl_read(
             match m {
                 Msg::Info { width, height, encoder, streaming: s } => {
                     HOST_POPOUTS.store(s.detached_display_supported, Ordering::Release);
+                    HOST_PRIVATE_SWITCH.store(s.private_primary_switch, Ordering::Release);
                     log!(
                         "host streams {width}x{height} at up to {} fps and {:.1} Mbps, {}",
                         s.fps,
@@ -1945,6 +1947,7 @@ fn run_connected(
                     Ok(want) => {
                         log!("route: {}; connecting again", if want { "relay only" } else { "auto" });
                         HOST_POPOUTS.store(false, Ordering::Release);
+                        HOST_PRIVATE_SWITCH.store(false, Ordering::Release);
                         clear_private_popout();
                         sh.reconnecting.store(true, Ordering::SeqCst);
                         status("connecting");
@@ -2009,6 +2012,7 @@ fn run_connected(
                             }
                         };
                         HOST_POPOUTS.store(false, Ordering::Release);
+                        HOST_PRIVATE_SWITCH.store(false, Ordering::Release);
                         clear_private_popout();
                         sh.reconnecting.store(true, Ordering::SeqCst);
                         status("connecting");
