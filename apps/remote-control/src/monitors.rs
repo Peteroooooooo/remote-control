@@ -82,6 +82,21 @@ impl Selection {
         Ok(())
     }
 
+    /// Check the actual opened capture's source after GPU setup, and again
+    /// before processing resumed frames. Ordinary sessions take no driver trip.
+    pub fn verify_private_sibling_output(&self, name: &str) -> Result<(), DisplayUnavailable> {
+        if !self.is_detached() { return Ok(()); }
+        let (vd, id) = {
+            let s = self.0.lock().unwrap();
+            let Some(id) = &s.private_id else { return Ok(()) };
+            (s.vdisp.clone(), id.clone())
+        };
+        let source = crate::privacy::confirmed_private_sibling(vd.as_ref().ok_or(DisplayUnavailable)?, &id)
+            .map_err(|_| DisplayUnavailable)?;
+        if !source.eq_ignore_ascii_case(name) { return Err(DisplayUnavailable); }
+        Ok(())
+    }
+
     pub fn active_id(&self) -> Option<String> {
         let s = self.0.lock().unwrap();
         s.private_id.clone().or_else(|| s.wanted_id.clone())
@@ -558,20 +573,19 @@ pub fn switch_pending(sel: &Selection) -> bool {
 /// Called often by the capture loop: true when it should reopen, because the
 /// viewer picked another display or the displays changed.
 pub fn should_reopen(sel: &Selection) -> bool {
-    let vdisp = {
+    let (vdisp, verify_source) = {
         let mut s = sel.0.lock().unwrap();
-        if s.switch {
-            return true;
-        }
-        if s.checked.is_some_and(|t| t.elapsed() < CHECK_EVERY) {
-            return false;
-        }
+        if s.switch { return true; }
+        if s.checked.is_some_and(|t| t.elapsed() < CHECK_EVERY) { return false; }
         s.checked = Some(Instant::now());
-        s.vdisp.clone()
+        let verify = if sel.is_detached() && s.private_id.is_some() {
+            Some(s.list.get(s.current).map(|m| m.name.clone()).unwrap_or_default())
+        } else { None };
+        (s.vdisp.clone(), verify)
     };
-    let Ok(found) = enumerate(vdisp.as_ref()) else {
-        return false;
-    };
+    // A clone can change CCD topology while leaving DXGI's display list unchanged.
+    if let Some(name) = &verify_source && sel.verify_private_sibling_output(name).is_err() { return true; }
+    let Ok(found) = enumerate(vdisp.as_ref()) else { return verify_source.is_some() };
     if !sel.requires_exact_output() && let Some(mgr) = &vdisp
         && found.iter().any(|f| !f.desc.is_virtual)
         && mgr.list().iter().any(|d| d.kind == DisplayKind::Auto)

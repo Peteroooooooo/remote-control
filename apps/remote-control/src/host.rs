@@ -131,7 +131,7 @@ static SESSIONS: std::sync::Mutex<Vec<Connection>> = std::sync::Mutex::new(Vec::
 /// `lock_on_disconnect` survives when a primary window closes slightly before
 /// its detached display windows finish disconnecting.
 struct PeerSessions {
-    active: Vec<(usize, String)>,
+    active: Vec<(usize, String, bool)>,
     lock_on_disconnect: Vec<String>,
 }
 
@@ -140,8 +140,8 @@ impl PeerSessions {
         Self { active: Vec::new(), lock_on_disconnect: Vec::new() }
     }
 
-    fn register(&mut self, sid: usize, peer_id: String) {
-        self.active.push((sid, peer_id));
+    fn register(&mut self, sid: usize, peer_id: String, primary: bool) {
+        self.active.push((sid, peer_id, primary));
     }
 
     fn set_lock_on_disconnect(&mut self, peer_id: &str, on: bool) {
@@ -157,8 +157,8 @@ impl PeerSessions {
     /// Removes `sid`. When no session remains for `peer_id`, consumes and
     /// returns `Some(should_lock_on_disconnect)`.
     fn unregister(&mut self, sid: usize, peer_id: &str) -> Option<bool> {
-        self.active.retain(|(id, _)| *id != sid);
-        if self.active.iter().any(|(_, p)| p == peer_id) {
+        self.active.retain(|(id, _, _)| *id != sid);
+        if self.active.iter().any(|(_, p, _)| p == peer_id) {
             return None;
         }
         let had_lock = self.lock_on_disconnect.iter().any(|p| p == peer_id);
@@ -169,9 +169,17 @@ impl PeerSessions {
 
 static PEER_SESSIONS: std::sync::Mutex<PeerSessions> = std::sync::Mutex::new(PeerSessions::new());
 
+pub(crate) fn unique_primary(peer: &str, sid: usize) -> bool {
+    let peers = PEER_SESSIONS.lock().unwrap();
+    let mut primary = peers.active.iter().filter(|(_, p, main)| *main && p == peer);
+    primary.next().is_some_and(|(id, _, _)| *id == sid) && primary.next().is_none()
+}
+
 // Only detached sessions are drained when privacy starts or when the virtual
 // display they are currently streaming is closed. The parent connection stays up.
 struct DetachedEntry {
+    private: bool,
+    target: String,
     conn: Connection,
     sh: Arc<PipeShared>,
     wtx: mpsc::UnboundedSender<Msg>,
@@ -183,22 +191,32 @@ fn close_detached(conn: &Connection) {
     conn.close(crate::proto::CLOSE_DISPLAY_UNAVAILABLE.into(), b"detached display unavailable");
 }
 
+struct ParentLease<'a>(&'a crate::privacy::PrivacyController, usize);
+impl Drop for ParentLease<'_> {
+    fn drop(&mut self) { self.0.end_popout_parent(self.1); }
+}
+
 struct DetachedLease(usize);
 
 impl DetachedLease {
     fn register(
         conn: &Connection,
         privacy: &crate::privacy::PrivacyController,
+        peer: &str, target: &str, grant: Option<&str>,
         sh: Arc<PipeShared>,
         wtx: mpsc::UnboundedSender<Msg>,
     ) -> Result<Self> {
-        let mut registry = DETACHED_SESSIONS.lock().unwrap();
-        if !privacy.permits_detached_display() {
-            close_detached(conn);
-            return Err(crate::monitors::DisplayUnavailable.into());
-        }
-        registry.push(DetachedEntry { conn: conn.clone(), sh, wtx });
+        privacy.admit_detached(peer, target, grant, |private| {
+            Self::insert(conn, target, private, sh, wtx);
+        }).inspect_err(|_| close_detached(conn))?;
         Ok(Self(conn.stable_id()))
+    }
+
+    fn insert(conn: &Connection, target: &str, private: bool, sh: Arc<PipeShared>, wtx: mpsc::UnboundedSender<Msg>) {
+        if private { sh.monitors.protect(target.to_owned(), false); }
+        DETACHED_SESSIONS.lock().unwrap().push(DetachedEntry {
+            private, target: target.to_owned(), conn: conn.clone(), sh, wtx,
+        });
     }
 }
 
@@ -216,14 +234,43 @@ fn close_detached_for_privacy() {
     }
 }
 
+pub(crate) fn close_private_popouts() {
+    DETACHED_SESSIONS.lock().unwrap().retain(|entry| {
+        if !entry.private { return true; }
+        entry.sh.stop.store(true, Ordering::Release);
+        entry.sh.notify_wake();
+        close_detached(&entry.conn);
+        false
+    });
+}
+
+#[cfg(test)]
+pub(crate) mod private_fixture {
+    use super::*;
+    pub struct Primary(usize, String);
+    impl Primary {
+        pub fn new(conn: &Connection, peer: &str) -> Self {
+            PEER_SESSIONS.lock().unwrap().register(conn.stable_id(), peer.to_owned(), true);
+            Self(conn.stable_id(), peer.to_owned())
+        }
+    }
+    impl Drop for Primary {
+        fn drop(&mut self) { PEER_SESSIONS.lock().unwrap().unregister(self.0, &self.1); }
+    }
+    pub fn scoped_child(conn: &Connection, id: &str, sh: Arc<PipeShared>) {
+        DetachedLease::insert(conn, id, true, sh, mpsc::unbounded_channel().0);
+    }
+}
+
 /// Immediately closes any detached session currently viewing `closed_id` so the
 /// detached window exits at once instead of waiting for IddCx teardown or polling.
-fn close_detached_for_display(closed_id: &str) {
+pub(crate) fn close_detached_for_display(closed_id: &str) {
     let entries: Vec<(Connection, Arc<PipeShared>)> = DETACHED_SESSIONS
         .lock()
         .unwrap()
         .iter()
-        .filter(|e| e.sh.monitors.active_id().is_some_and(|id| id.eq_ignore_ascii_case(closed_id)))
+        .filter(|e| if e.private { e.target.eq_ignore_ascii_case(closed_id) }
+            else { e.sh.monitors.active_id().is_some_and(|id| id.eq_ignore_ascii_case(closed_id)) })
         .map(|e| (e.conn.clone(), e.sh.clone()))
         .collect();
     for (conn, sh) in entries {
@@ -275,6 +322,7 @@ pub fn untrack(conn: &Connection) {
 
 /// The viewer's first message, read by the core before admitting it.
 pub struct Hello {
+    pub private_grant: Option<String>,
     pub caps: u8,
     pub quality: Quality,
     pub vdisplay: VdisplayHello,
@@ -311,7 +359,10 @@ pub async fn session(
         old.close(0u32.into(), b"replaced");
     }
     let id = conn.stable_id();
-    PEER_SESSIONS.lock().unwrap().register(id, peer_id.clone());
+    let primary = hello.caps & crate::proto::CAN_DETACHED_DISPLAY == 0;
+    let private_child = hello.private_grant.is_some();
+    // A scoped child must not extend its parent's grace or display ownership.
+    if !private_child { PEER_SESSIONS.lock().unwrap().register(id, peer_id.clone(), primary); }
     let mut disconnect_grace = crate::privacy::RECONNECT_GRACE;
     let r = stream(
         &conn,
@@ -330,7 +381,9 @@ pub async fn session(
     )
     .await;
     SESSIONS.lock().unwrap().retain(|c| c.stable_id() != id);
-    if let Some(lock_on_disconnect) = PEER_SESSIONS.lock().unwrap().unregister(id, &peer_id) {
+    if private_child { return r; }
+    let disconnect = PEER_SESSIONS.lock().unwrap().unregister(id, &peer_id);
+    if let Some(lock_on_disconnect) = disconnect {
         let protected = privacy.protected_display();
         if privacy.is_active() {
             privacy.on_peer_disconnected(&peer_id, disconnect_grace);
@@ -429,9 +482,11 @@ async fn stream(
     // The session is already authenticated. A detached role only removes
     // device-wide services; it never grants admission or elevates permissions.
     let shared_services = hello.caps & crate::proto::CAN_DETACHED_DISPLAY == 0;
+    let parent = shared_services.then(|| ParentLease(&privacy, conn.stable_id()));
     let hevc = cfg.hevc && hello.caps & CAN_HEVC != 0;
     let cfg = PipeConfig { hevc, viewer444: hevc && hello.caps & CAN_HEVC444 != 0, ..cfg };
     let vdisp_hello = hello.vdisplay;
+    let private_grant = hello.private_grant.as_deref();
     let sh = Arc::new(PipeShared {
         monitors: if shared_services {
             Default::default()
@@ -441,21 +496,31 @@ async fn stream(
         ..Default::default()
     });
     let (wtx, mut wrx) = mpsc::unbounded_channel::<Msg>();
-    let _lease = (!shared_services)
-        .then(|| DetachedLease::register(conn, &privacy, sh.clone(), wtx.clone()))
-        .transpose()?;
+    let _lease = if !shared_services {
+        // CCD can block inside the display driver. Keep it off Tokio's network workers.
+        let (conn, p, peer, target, grant, sh, wtx) = (conn.clone(), privacy.clone(), peer_id.clone(),
+            vdisp_hello.last_display_id.clone(), private_grant.map(str::to_owned), sh.clone(), wtx.clone());
+        Some(tokio::task::spawn_blocking(move ||
+            DetachedLease::register(&conn, &p, &peer, &target, grant.as_deref(), sh, wtx)).await??)
+    } else { None };
     *sh.quality.lock().unwrap() = hello.quality;
     let read_only = vdisp_hello.read_only;
     let allow_privacy = shared_services && allow_privacy && !read_only;
 
     crate::monitors::set_vdisplay_manager(&sh.monitors, vdisplay.clone());
-    if let Some(vd) = &vdisplay {
+    if private_grant.is_none() && let Some(vd) = &vdisplay {
         vd.on_peer_connected(&peer_id);
     }
-    let active_for_peer = privacy.on_peer_connected(&peer_id);
+    let active_for_peer = if shared_services {
+        privacy.on_peer_connected(&peer_id)
+    } else {
+        // Original non-private pop-outs can still cancel their peer's pending standalone lock.
+        if private_grant.is_none() && !privacy.is_active() { privacy.on_peer_connected(&peer_id); }
+        false
+    };
     // Read-only and detached clients may echo the saved preference; neither can enable it.
     let auto_privacy = shared_services && !read_only && vdisp_hello.auto_privacy;
-    let needs_private_target = auto_privacy || active_for_peer;
+    let needs_private_target = auto_privacy || active_for_peer || private_grant.is_some();
     let preferred_spec = crate::privacy::preferred_spec(&vdisp_hello);
 
     let rdp_active = tokio::task::spawn_blocking(crate::desktop::active_rdp_session).await.unwrap_or(false);
@@ -492,6 +557,8 @@ async fn stream(
             Ok(Err(e)) => return refuse_private_start(conn, &mut send, format!("{e:#}"), true).await,
             Err(e) => return refuse_private_start(conn, &mut send, format!("internal error: {e}"), true).await,
         }
+    } else if private_grant.is_some() {
+        Some(vdisp_hello.last_display_id.clone())
     } else if active_for_peer {
         privacy.protected_display()
     } else {
@@ -609,6 +676,10 @@ async fn stream(
         error: if needs_private_target { privacy.lock_error() } else { String::new() },
         allowed: allow_privacy,
     });
+    let eligible_parent = (shared_services && allow_privacy && hello.caps & crate::proto::CAN_PRIVATE_POPOUT != 0).then_some(conn);
+    if needs_private_target && let Some(c) = eligible_parent && let Some(grant) = privacy.popout_grant(&peer_id, c) {
+        let _ = wtx.send(grant);
+    }
     let pipe = {
         let (tx, sh, info) = (tx.clone(), sh.clone(), wtx.clone());
         let conn = conn.clone();
@@ -690,11 +761,13 @@ async fn stream(
         &peer_id,
         &peer_name,
         preferred_spec,
+        eligible_parent,
         allow_privacy,
         read_only,
         want_windows,
     )
     .await;
+    drop(parent); // revoke and close children before cleanup or any topology restore
     // Inspect the peer's close reason BEFORE calling `conn.close()` locally,
     // because calling `conn.close()` first would record `LocallyClosed` and hide
     // a clean viewer disconnect (`b"bye"` / `b"viewer disconnected"`).
@@ -974,6 +1047,7 @@ async fn control_loop(
     peer_id: &str,
     peer_name: &str,
     preferred_spec: Option<VdisplaySpec>,
+    eligible_parent: Option<&Connection>,
     allow_privacy: bool,
     read_only: bool,
     want_windows: bool,
@@ -1365,6 +1439,7 @@ async fn control_loop(
                             sh.target_window.store(0, Ordering::Release);
                             sh.monitors.protect(target_id, true);
                             let _ = wtx.send(Msg::PrivacyScreenState { on: true, error: String::new(), allowed: allow_privacy });
+                            if let Some(c) = eligible_parent && let Some(msg) = privacy.popout_grant(peer_id, c) { let _ = wtx.send(msg); }
                             tokio::time::sleep(Duration::from_millis(150)).await;
                             let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));
                         }
@@ -1609,9 +1684,9 @@ mod tests {
     #[test]
     fn peer_lock_on_disconnect_survives_primary_closing_before_detached() {
         let mut peers = super::PeerSessions::new();
-        peers.register(1, "peer-a".into());
-        peers.register(2, "peer-a".into());
-        peers.register(3, "peer-b".into());
+        peers.register(1, "peer-a".into(), true);
+        peers.register(2, "peer-a".into(), false);
+        peers.register(3, "peer-b".into(), true);
         peers.set_lock_on_disconnect("peer-a", true);
 
         // Primary session closes first while detached display session is still active.
@@ -1622,11 +1697,11 @@ mod tests {
         assert_eq!(peers.unregister(3, "peer-b"), Some(false));
 
         // Subsequent session for peer-a starts clean without stale policy.
-        peers.register(4, "peer-a".into());
+        peers.register(4, "peer-a".into(), true);
         assert_eq!(peers.unregister(4, "peer-a"), Some(false));
 
         // Explicitly disabling clears the pending lock.
-        peers.register(5, "peer-a".into());
+        peers.register(5, "peer-a".into(), true);
         peers.set_lock_on_disconnect("peer-a", true);
         peers.set_lock_on_disconnect("peer-a", false);
         assert_eq!(peers.unregister(5, "peer-a"), Some(false));
