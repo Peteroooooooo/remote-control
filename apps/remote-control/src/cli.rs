@@ -122,6 +122,56 @@ async fn scan(total: Duration, s: &Store, me: &iroh::EndpointId) -> Result<()> {
 }
 
 #[derive(Args)]
+pub struct CodeArgs {
+    /// Output machine-readable JSON (code, device_id, addrs, relays).
+    #[arg(long)]
+    json: bool,
+}
+
+/// Requests a one-time `rc1…` connection code from the running node
+/// (background service, lobby, or headless host) and prints it to stdout.
+pub fn code(a: CodeArgs) -> Result<()> {
+    let reply = node::call_here("code-cli").with_context(|| {
+        "cannot reach a local Remote Control node; start the lobby, the background service, or `remote-control host` in this session"
+    })?;
+    println!("{}", format_code_output(&reply, a.json)?);
+    Ok(())
+}
+
+fn format_code_output(reply: &str, json: bool) -> Result<String> {
+    // Never echo a malformed reply: it may still contain a usable invitation.
+    if reply.trim() == "err\tunknown request code-cli" {
+        bail!("update and restart the running Remote Control service, lobby, or host to match this CLI");
+    }
+    if reply.starts_with("err\t") {
+        bail!("the node could not issue a connection code; in service mode, open the Remote Control lobby first");
+    }
+    let code = reply.strip_prefix("ok\t").ok_or_else(|| anyhow!("unexpected node reply to code request"))?.trim();
+    let parsed = ConnCode::decode(code).map_err(|_| anyhow!("invalid connection code returned by node"))?;
+    if !json {
+        return Ok(code.to_string());
+    }
+    let (find, relays, public_relay) = match parsed.find {
+        Find::Relay(urls) => (
+            "relay",
+            urls.into_iter().map(|u| u.to_string()).collect::<Vec<_>>(),
+            None,
+        ),
+        Find::Public(idx) => ("public", Vec::new(), Some(idx)),
+        Find::Nowhere => ("nowhere", Vec::new(), None),
+    };
+    let out = serde_json::json!({
+        "code": code,
+        "device_id": parsed.device.to_string(),
+        "addrs": parsed.addrs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "find": find,
+        "relays": relays,
+        "public_relay": public_relay,
+    });
+    Ok(serde_json::to_string(&out)?)
+}
+
+#[derive(Args)]
 pub struct CtlArgs {
     /// The request and its fields (see `node::Node::request`), e.g. `snapshot`,
     /// `code`, `paste <text>`, `auto <id> 1`.
@@ -638,5 +688,62 @@ mod tests {
         ] {
             assert!(set_requests(&items(bad)).is_err(), "{bad:?}");
         }
+    }
+
+    fn code_fixture() -> ConnCode {
+        ConnCode {
+            device: iroh::SecretKey::from_bytes(&[11; 32]).public(),
+            token: [3; 8],
+            find: Find::Public(2),
+            addrs: vec!["192.168.1.20:51820".parse().unwrap(), "10.66.66.2:51820".parse().unwrap()],
+        }
+    }
+
+    #[test]
+    fn code_output_plain_and_json() {
+        let fixture = code_fixture();
+        let encoded = fixture.encode();
+        let reply = format!("ok\t  {encoded}\r\n");
+        assert_eq!(format_code_output(&reply, false).unwrap(), encoded);
+
+        let parsed: serde_json::Value = serde_json::from_str(&format_code_output(&reply, true).unwrap()).unwrap();
+        assert_eq!(parsed["code"], encoded);
+        assert_eq!(parsed["device_id"], fixture.device.to_string());
+        assert_eq!(parsed["find"], "public");
+        assert_eq!(parsed["public_relay"], 2);
+        assert_eq!(parsed["relays"], serde_json::json!([]));
+        assert_eq!(
+            parsed["addrs"],
+            serde_json::json!(["192.168.1.20:51820", "10.66.66.2:51820"])
+        );
+    }
+
+    #[test]
+    fn code_output_rejects_invalid_reply() {
+        let code = code_fixture().encode();
+        for reply in [
+            "ok\t".to_string(),
+            "ok\tnot-a-code".into(),
+            format!("ok\tuse {code}"),
+            format!("ok\t{code} trailing text"),
+            format!("ok\t{code}\t{code}"),
+            format!("ok\t{}", &code[..code.len() - 1]),
+            code.clone(),
+            format!("bad\t{code}"),
+            format!("err\t{code}"),
+        ] {
+            for json in [false, true] {
+                let err = format_code_output(&reply, json).unwrap_err().to_string();
+                assert!(!err.contains("rc1"));
+            }
+        }
+    }
+
+    #[test]
+    fn code_output_explains_old_node_and_closed_lobby() {
+        let old = format_code_output("err\tunknown request code-cli\r\n", false).unwrap_err();
+        assert!(old.to_string().contains("update and restart"));
+        let closed = format_code_output("err\tOpen the Remote Control lobby before generating a connection code", true);
+        assert!(closed.unwrap_err().to_string().contains("open the Remote Control lobby"));
     }
 }
