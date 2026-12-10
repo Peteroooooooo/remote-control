@@ -136,22 +136,24 @@ remote-control ui tree laptop --hwnd 12345              # 读界面控件树，�
 <details>
 <summary>查看全部 CLI 命令</summary>
 
-| 命令                                        | 作用                                                                                                            |
-| ------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `remote-control`                          | 打开大厅窗口                                                                                                    |
-| `devices`                                 | 列出设备及在线状态（支持 `--json`）                                                                           |
-| `shell <设备>`                            | 进入远程交互式 PowerShell                                                                                       |
-| `exec <设备> "<命令>"`                    | 远程执行命令（支持 `--shell`、`--stdin`、`-f`、`--timeout`、`--detach`、`--admin`）                 |
-| `cp <源> <目标>`                          | 传文件或文件夹（支持 `--exclude`、`--max-size`，远程侧写 `设备:路径`）                                    |
-| `windows <设备>`                          | 列出远程窗口（支持 `--filter`、`--wait`、`--json`）                                                       |
-| `shot <设备> [输出路径]`                  | 远程截屏（默认 JPEG，支持 `--hwnd`、`--monitor`、`--region`、`--vdisplay`、`--format`）               |
-| `ui <子命令> <设备>`                      | 远程操控界面（`tree` / `invoke` / `set-value` / `click` / `type` / `key` / `scroll` / `focus`） |
-| `set <设置> <值> …`                      | 修改设置，见[第 6 节](#6-命令行配置与批量部署)                                                                   |
-| `install-service` / `uninstall-service` | 安装 / 卸载后台服务（需管理员）                                                                                 |
-| `service-status`                          | 查看后台服务状态                                                                                                |
-| `doctor`                                  | 网络诊断（IPv6 / 防火墙 / 中转）                                                                                |
-| `update`                                  | 检查并安装更新                                                                                                  |
-| `id` / `host`                           | 显示本机 ID / 无窗口后台在线                                                                                    |
+| 命令 | 作用 |
+| --- | --- |
+| `remote-control` | 打开大厅窗口 |
+| `devices` | 列出设备及在线状态（支持 `--json`） |
+| `code` | 生成一次性连接码 `rc1…`（`--json` 看详情）；主控加 `--batch` 生成批量装机码（`--ttl` / `--max-devices` / `--revoke`） |
+| `shell <设备>` | 进入远程交互式 PowerShell |
+| `exec <设备> "<命令>"` | 远程执行命令（支持 `--shell`、`--stdin`、`-f`、`--timeout`、`--detach`、`--admin`） |
+| `cp <源> <目标>` | 传文件或文件夹（支持 `--exclude`、`--max-size`，远程侧写 `设备:路径`） |
+| `windows <设备>` | 列出远程窗口（支持 `--filter`、`--wait`、`--json`） |
+| `shot <设备> [输出路径]` | 远程截屏（默认 JPEG，支持 `--hwnd`、`--monitor`、`--region`、`--vdisplay`、`--format`） |
+| `ui <子命令> <设备>` | 远程操控界面（`tree` / `invoke` / `set-value` / `click` / `type` / `key` / `scroll` / `focus`） |
+| `deploy --config <文件>` | 按 `deploy.toml` 一键初始化配置并安装服务 |
+| `set <设置> <值> …` | 修改本机设置，见[第 6 节](#6-命令行配置与批量部署) |
+| `install-service` / `uninstall-service` | 安装 / 卸载后台服务（需管理员） |
+| `service-status` | 查看后台服务状态 |
+| `doctor` | 网络诊断（IPv6 / 防火墙 / 中转） |
+| `update` | 检查并安装更新（`--check` / `-y`） |
+| `id` / `host` | 显示本机 64 位设备 ID / 无窗口后台在线 |
 
 </details>
 
@@ -172,58 +174,52 @@ volumes:
 ```
 
 1. 防火墙与安全组放行 `7843/TCP`、`7843/UDP`（中转与 UDP 快速通道）和 `7842/UDP`（NAT 打洞）。
-2. 从 `docker logs rc-relay` 或 `docker exec -it rc-relay ui` 复制中转码，粘贴到各端 **「设置 → 自建中转」**。
+2. 从 `docker logs rc-relay` 或 `docker exec -it rc-relay ui` 复制中转码 `rcr1…`，粘贴到各端 **「设置 → 自建中转」**（批量部署时直接填进 `deploy.toml` 或 `set relay`）。
 3. 家宽 / 树莓派部署见 [家宽自建中转说明](docs/guides/home-relay.md)，自定义域名与证书见 [apps/rc-relay/README.md](apps/rc-relay/README.md)。
 
-   ![中转管理界面](docs/images/relay-tui.png)
+   [docs/images/relay-tui.png]
 
 ### 6. 命令行配置与批量部署
 
-支持通过 `deploy.toml` 配置文件一键装机、远程改配置与远程升级，完整流程见 [批量部署、远程配置与远程升级说明](docs/guides/remote-deploy.md)（设置页里的批量部署面板**默认隐藏**，执行 `remote-control set fleet on` 即可打开）。
+面向多台被控电脑的**零确认批量装机、远程改配置/换中转与一键批量升级**，完整指南见 [批量部署与远程运维](docs/guides/remote-deploy.md)。
+
+- **图形界面（发给他人双击安装）**：主控端运行 `remote-control set fleet on` 开启设置页「远程运维与批量部署」，点击 **导出 `deploy.toml`**（或 **复制 PowerShell 命令**），发给目标电脑执行即可自动装服务并加入主控列表，双端免确认。
+- **命令行部署**：
 
 ```powershell
-remote-control deploy --config .\deploy.toml              # 按配置文件一键部署并安装服务
-remote-control set relay rcr1… public off host-only on   # 加入自建中转、关公网辅助、只被控
-remote-control set allow <主控设备ID或连接码>              # 授权主控机免确认连接（可重复多次添加多台运维机）
-remote-control set relay rcr1A… relay rcr1B…             # 多中转自动择优
-remote-control code                                      # 输出一次性连接码 rc1…；加 --json 可查看码中的候选地址
-remote-control install-service                           # 安装后台服务（需管理员）
+# 主控端：生成批量码 rcb1…（默认 24 小时 / 50 台，随时 --revoke 作废）
+remote-control code --batch
+
+# 被控端：配置并安装后台服务（纯局域网可省略 relay rcr1…）
+remote-control set relay rcr1… public off host-only on allow <主控批量码>
+remote-control install-service
 ```
 
-请先运行与 CLI 同版本的 Remote Control；升级后也要重启正在运行的大厅、后台服务或独立 `remote-control host`。使用后台服务时，生成和使用连接码期间需保持大厅打开；独立运行 `host` 不需要大厅。连接码不会授予免确认权限：未经免确认授权的设备请求控制时，仍需被控端同意。`--json` 的 `addrs` 只列出实际写入码中的地址，不保证包含 WireGuard 地址。
+> 批量加入为**单向授权**（主控可免确认控制、改配置和升级，被控不能反控主控）；制作系统克隆母盘时请勿打包 `%APPDATA%\remote-control\device.key`。
 
 <details>
-<summary>查看全部 <code>set</code> 参数与批量部署 <code>.bat</code> 模板</summary>
+<summary>查看 <code>set</code> 参数速查与 <code>.bat</code> 模板</summary>
 
-| 设置                            | 值                                              | 对应界面 / 说明                                                            |
-| ------------------------------- | ----------------------------------------------- | -------------------------------------------------------------------------- |
-| `relay`                       | 中转码 `rcr1…`                               | 自建中转                                                                   |
-| `allow`                       | 主控设备 ID（64 位十六进制）或 `rc1…` 连接码 | 授权为「我的电脑」免确认连接，可重复多次添加多台运维机，热生效无需重启服务 |
-| `revoke`                      | 主控设备 ID 或 `rc1…` 连接码                 | 撤销该主控机授权并断开其连接                                               |
-| `public` / `lan`            | `on` / `off`                                | 公网辅助连接 / 局域网发现                                                  |
-| `name`                        | 名称（`""` 用计算机名）                       | 设备名称                                                                   |
-| `language`                    | `auto` / `zh` / `en`                      | 语言                                                                       |
-| `boot` / `lock` / `awake` | `on` / `off`                                | 开机自启 / 锁屏控制 / 接通电源不睡眠（需后台服务）                         |
-| `host-only`                   | `on` / `off`                                | 只被控（仅命令行可开关，隐藏主控入口）                                     |
-| `fleet`                       | `on` / `off`                                | 显示 / 隐藏设置页「远程运维与批量部署」及右键「远程配置」                  |
-| `ai-admin`                    | `on` / `off`                                | 允许 AI / CLI 使用 `--admin` 提权执行（默认开启，需后台服务）            |
+| 设置 | 值 | 说明 |
+| --- | --- | --- |
+| `relay` | `rcr1…` | 加入自建中转（可重复填写多个，自动择优） |
+| `allow` | `rcb1…` / `rc1…` / 64 位 ID | 推荐填批量码 `rcb1…`（自动加入主控列表，同网跨网通用）；填设备 ID 仅开启本机免确认，仅适合同局域网自动发现或主控已有该设备记录时 |
+| `revoke` | 64 位 ID 或 `rc1…` | 撤销该主控权限并立即断开连接 |
+| `public` / `lan` | `on` / `off` | 公网辅助连接 / 局域网发现 |
+| `name` | 名称（`""` 用计算机名） | 设备名称 |
+| `language` | `auto` / `zh` / `en` | 界面语言 |
+| `boot` / `lock` / `awake` | `on` / `off` | 开机自启 / 锁屏控制 / 插电防休眠（需后台服务） |
+| `host-only` | `on` / `off` | 仅被控模式（隐藏主控入口） |
+| `fleet` | `on` / `off` | 显示 / 隐藏设置页「远程运维与批量部署」及右键「远程配置」 |
+| `ai-admin` | `on` / `off` | 允许 AI / CLI 使用 `--admin` 提权（默认开启，需后台服务） |
 
-> 在主控电脑或手机的 **「设置 → 本机 → 设备 ID」** 点击复制（或在主控电脑运行 `remote-control id`），即可获取 64 位设备 ID；也可直接粘贴主控端生成的 `rc1…` 连接码。
-
-把 `部署.bat` 和 `remote-control.exe` 放同一文件夹（需要后台服务时右键「以管理员身份运行」）：
+将 `部署.bat` 与 `remote-control.exe` 放在同一文件夹，右键「以管理员身份运行」：
 
 ```bat
 @echo off
-"%~dp0remote-control.exe" set relay rcr1… public off host-only on allow <主控机1的ID或rc1连接码>
+"%~dp0remote-control.exe" set relay rcr1… public off host-only on allow <主控批量码>
 "%~dp0remote-control.exe" install-service
 pause
-```
-
-后续新增第二台运维机或移除离职运维机时，无需重装，直接在被控机（或经远程终端）运行即可热生效：
-
-```powershell
-remote-control set allow <新运维机ID或rc1连接码>
-remote-control set revoke <旧运维机ID>
 ```
 
 </details>
