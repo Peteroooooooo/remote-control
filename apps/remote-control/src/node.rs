@@ -4701,7 +4701,7 @@ async fn serve_term(sh: Arc<Shared>, conn: Connection) {
             sh.changed();
             host::track(&conn);
             let r = term::serve(open.clone(), conn.clone(), send, recv, sh.opts.service, ai_admin, sh.vdisplay.clone()).await;
-            host::untrack(&conn);
+            host::untrack(&conn, &sh.privacy).await;
             if let Err(e) = &r {
                 log!("{what:?} for {name}: {e:#}");
             }

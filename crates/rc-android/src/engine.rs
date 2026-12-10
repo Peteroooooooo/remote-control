@@ -1103,10 +1103,21 @@ impl Engine {
         let inner_hello = self.inner.clone();
         let target_hello = target_str.clone();
         let inner_active = self.inner.clone();
+        let inner_dpi = self.inner.clone();
+        let target_dpi = target_str.clone();
+        let target_mon = target_str.clone();
         let target_active = target_str;
         let inner_mon = self.inner.clone();
         let inner_vd_err = self.inner.clone();
         let vdisplay = VdisplayHook {
+            save_monitor_dpi: Arc::new(move |id, dpi| {
+                let pref = inner_dpi.store.lock().unwrap().save_vdisplay_pref(&target_dpi, |p| {
+                    if dpi == 0 { p.monitor_dpi.remove(id); } else { p.monitor_dpi.insert(id.to_owned(), dpi); }
+                });
+                if let Ok(json) = serde_json::to_string(&pref) {
+                    inner_dpi.cb.on_vdisplay_pref(session_token, &json);
+                }
+            }),
             build_hello: Arc::new(move || {
                 let pref = inner_hello.store.lock().unwrap().vdisplay_pref(&target_hello);
                 let auto_mode = if !pref.has_auto {
@@ -1150,6 +1161,7 @@ impl Engine {
             }),
             on_monitors: Arc::new(move |list| {
                 apply_vdisplay_monitors(&inner_mon, session_token, list);
+                inner_mon.store.lock().unwrap().vdisplay_pref(&target_mon).monitor_dpi
             }),
             on_vdisplay_error: Arc::new(move || {
                 let mut pending = inner_vd_err.pending_vdisplay.lock().unwrap();
@@ -1557,6 +1569,12 @@ impl Engine {
         self.send_current_audio_cfg();
         if let Some(json) = json {
             self.inner.cb.on_audio_state(token, &json);
+        }
+    }
+
+    pub fn set_monitor_dpi(&self, id: String, dpi: u16) {
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
+            s.send(Msg::SetMonitorDpi { monitor_id: id, dpi_percent: dpi });
         }
     }
 
@@ -4143,6 +4161,7 @@ mod keep_tests {
             is_virtual: true,
             kind: rc_proto::proto::VDISP_KIND_TEMP,
             slot: 1,
+            ..Default::default()
         };
         apply_vdisplay_monitors(&inner, 10, &[temp_mon]);
         let saved = inner.store.lock().unwrap().vdisplay_pref(&dev_id);
@@ -4177,6 +4196,7 @@ mod keep_tests {
             is_virtual: true,
             kind: VDISP_KIND_AUTO,
             slot: 2,
+            ..Default::default()
         };
         apply_vdisplay_monitors(&inner, 10, &[auto_mon]);
         let committed = inner.store.lock().unwrap().vdisplay_pref(&dev_id);

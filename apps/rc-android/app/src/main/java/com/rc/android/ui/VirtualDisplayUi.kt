@@ -9,6 +9,7 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -58,6 +59,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rc.android.model.MAX_VIRTUAL_DISPLAYS
 import com.rc.android.model.MonitorInfo
+import com.rc.android.model.RcUiState
 import com.rc.android.model.PhoneDisplaySpec
 import com.rc.android.model.VDRIVER_FAILED
 import com.rc.android.model.VDRIVER_INSTALLED
@@ -986,6 +988,29 @@ fun PrivacyAndLockSection(
 }
 
 @Composable
+internal fun MonitorDpiRow(state: RcUiState, onSet: (String, Int) -> Unit, modifier: Modifier = Modifier) {
+    val monitor = state.dpiMonitor ?: return
+    val remembered = state.vdisplayPref.monitorDpi[monitor.id] ?: 0
+    val c = RcThemeColors.current
+    val s = RcL10n.current
+    Row(
+        modifier.horizontalScroll(rememberScrollState()).padding(vertical = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(if (s.isEn) "Display scale" else "当前屏缩放", color = c.label2,
+            modifier = Modifier.background(c.segTrack, RoundedCornerShape(8.dp)).padding(4.dp), fontSize = 11.sp)
+        for (dpi in listOf(0) + monitor.dpiSteps) {
+            val label = if (dpi != 0) "$dpi%" else if (s.isEn) "Follow" else "跟随"
+            Text(label, fontSize = 12.sp, color = if (dpi == remembered) Color.White else c.label,
+                modifier = Modifier.clip(RoundedCornerShape(999.dp))
+                    .background(if (dpi == remembered) c.accent else c.segTrack)
+                    .clickable { onSet(monitor.id, dpi) }.padding(horizontal = 10.dp, vertical = 5.dp))
+        }
+    }
+}
+
+@Composable
 fun MonitorManagementSection(
     monitors: List<MonitorInfo>,
     currentIndex: Int,
@@ -1099,7 +1124,7 @@ fun MonitorManagementSection(
                                 }
                             }
                             Text(
-                                text = "${m.width}×${m.height} · ${m.hz.coerceAtLeast(1)} Hz",
+                                text = "${m.width}×${m.height} · ${m.hz.coerceAtLeast(1)} Hz${m.scaleLabel}",
                                 color = RcInk.secondary,
                                 fontSize = 11.sp,
                                 style = TextStyle(fontFeatureSettings = "tnum"),

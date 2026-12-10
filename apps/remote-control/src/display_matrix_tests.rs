@@ -102,6 +102,7 @@ fn mk_monitor_desc(id: &str, name: &str, x: i32, y: i32, w: u32, h: u32, is_virt
         rotation: 0,
         kind: if is_virtual { VDISP_KIND_TEMP } else { VDISP_KIND_NONE },
         slot: if is_virtual { 1 } else { 0 },
+        ..Default::default()
     }
 }
 
