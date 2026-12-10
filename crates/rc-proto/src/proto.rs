@@ -98,6 +98,8 @@ pub const CAN_DETACHED_DISPLAY: u8 = 8;
 pub const CAN_PRIVATE_POPOUT: u8 = 16;
 /// This viewer understands the host-to-viewer RelativeMouse hint (tag 35).
 pub const CAN_RELATIVE_MOUSE: u8 = 32;
+/// Interactive Windows viewer supports LockKeysReady / LockKeys (tags 46/47).
+pub const CAN_LOCK_KEYS: u8 = 64;
 /// Info.streaming flags byte: this host understands CAN_DETACHED_DISPLAY.
 pub const INFO_DETACHED_DISPLAY_SUPPORTED: u8 = 4;
 pub const INFO_PRIVATE_PRIMARY_SWITCH: u8 = 8;
@@ -443,6 +445,10 @@ pub enum Msg {
     Wheel { delta: i16, horizontal: bool },
     /// Set-1 scan code; 0xE0xx for extended keys.
     Key { scan: u16, down: bool },
+    /// Host -> capable viewer, after accepting interactive input on this connection.
+    LockKeysReady,
+    /// Viewer -> host: desired toggles (Caps=1, Num=2, Scroll=4), not key presses.
+    LockKeys { mask: u8 },
     /// Viewer -> host: direct UTF-8 text input (Chinese/voice IME), injected via KEYEVENTF_UNICODE.
     TextInput { text: String },
     /// Viewer -> host: stylus/pen input (`phase`: 0 hover, 1 down, 2 move, 3 up, 4 cancel).
@@ -840,6 +846,8 @@ impl Msg {
             Msg::MouseButton { .. } => 3,
             Msg::Wheel { .. } => 4,
             Msg::Key { .. } => 5,
+            Msg::LockKeysReady => 46,
+            Msg::LockKeys { .. } => 47,
             Msg::ReleaseAll => 6,
             Msg::RequestKeyframe => 7,
             Msg::Ping { .. } => 8,
@@ -927,7 +935,8 @@ impl Msg {
                 vdisplay.write(&mut w);
             }
             Msg::Quality(q) => q.write(&mut w),
-            Msg::Waiting => {}
+            Msg::Waiting | Msg::LockKeysReady => {}
+            Msg::LockKeys { mask } => { w.u8(*mask); }
             Msg::Paused { on } => {
                 w.u8(*on as u8);
             }
@@ -1158,6 +1167,8 @@ impl Msg {
             3 => Msg::MouseButton { button: r.u8()?, down: r.u8()? != 0 },
             4 => Msg::Wheel { delta: r.u16()? as i16, horizontal: r.u8()? != 0 },
             5 => Msg::Key { scan: r.u16()?, down: r.u8()? != 0 },
+            46 => Msg::LockKeysReady,
+            47 => Msg::LockKeys { mask: r.u8()? },
             6 => Msg::ReleaseAll,
             7 => Msg::RequestKeyframe,
             8 => Msg::Ping { t_us: r.u64()? },
@@ -1373,6 +1384,9 @@ mod tests {
             Msg::MouseButton { button: 2, down: true },
             Msg::Wheel { delta: -120, horizontal: false },
             Msg::Key { scan: 0xE01D, down: false },
+            Msg::LockKeysReady,
+            Msg::LockKeys { mask: 0 },
+            Msg::LockKeys { mask: 7 },
             Msg::ReleaseAll,
             Msg::RequestKeyframe,
             Msg::Ping { t_us: 1 << 40 },

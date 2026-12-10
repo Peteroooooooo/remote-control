@@ -18,11 +18,12 @@ use windows::Win32::{
         },
         Input::{
             KeyboardAndMouse::{
-                INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-                KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE,
-                MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
-                MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-                MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
+                GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+                KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS,
+                MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+                MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+                MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP,
+                MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_NUMLOCK,
             },
             Pointer::{
                 InjectSyntheticPointerInput, POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT,
@@ -31,7 +32,7 @@ use windows::Win32::{
             },
         },
         WindowsAndMessaging::{
-            GetCursorPos, GetSystemMetrics, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_NONE, PEN_MASK_NONE,
+            GetCursorPos, GetSystemMetrics, MSG, PM_NOREMOVE, PeekMessageW, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_NONE, PEN_MASK_NONE,
             PEN_MASK_PRESSURE, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
             SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, XBUTTON1, XBUTTON2,
         },
@@ -91,6 +92,40 @@ fn mouse(dx: i32, dy: i32, data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
             mi: MOUSEINPUT { dx, dy, mouseData: data as u32, dwFlags: flags, time: 0, dwExtraInfo: 0 },
         },
     }
+}
+
+fn keyboard(scan: u16, vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+    }
+}
+
+fn lock_key_input(vk: VIRTUAL_KEY, scan: u16, down: bool) -> INPUT {
+    let mut flags = KEYBD_EVENT_FLAGS::default();
+    if vk == VK_NUMLOCK {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if !down {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    keyboard(scan & 0xff, vk, flags)
+}
+
+fn scan_key_input(scan: u16, down: bool) -> INPUT {
+    if scan == 0xE045 {
+        // Older viewers already send this identifier. Use a virtual Num
+        // Lock key instead of asking Windows to replay the extended scan.
+        return lock_key_input(VK_NUMLOCK, scan, down);
+    }
+    let mut flags = KEYEVENTF_SCANCODE;
+    if scan & 0xFF00 == 0xE000 {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if !down {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    keyboard(scan & 0xFF, VIRTUAL_KEY::default(), flags)
 }
 
 /// Moves the mouse one pixel and back: input, without a visible change.
@@ -298,31 +333,33 @@ impl Injector {
     }
 
     pub fn key(&mut self, scan: u16, down: bool) {
-        let mut flags: KEYBD_EVENT_FLAGS = KEYEVENTF_SCANCODE;
-        if scan & 0xFF00 == 0xE000 {
-            flags |= KEYEVENTF_EXTENDEDKEY;
-        }
-        if !down {
-            flags |= KEYEVENTF_KEYUP;
-        }
         if down {
             self.keys.insert(scan);
         } else {
             self.keys.remove(&scan);
         }
-        let input = INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: Default::default(),
-                    wScan: scan & 0xFF,
-                    dwFlags: flags,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        };
-        send(&[input]);
+        send(&[scan_key_input(scan, down)]);
+    }
+
+    pub fn sync_lock_keys(&mut self, target: u8) {
+        if crate::desktop::enabled() && crate::desktop::follow_cached(Duration::from_millis(100)).is_err() {
+            return;
+        }
+        // The injection worker normally has no Windows message loop.
+        // Create its input queue before asking Windows for toggle state.
+        let mut msg = MSG::default();
+        unsafe { let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE); }
+        let changed = crate::keys::lock_keys() ^ target;
+        let mut inputs = Vec::with_capacity(6);
+        for &(bit, vk, scan) in &crate::keys::LOCK_KEYS {
+            if changed & bit == 0 || self.keys.contains(&scan) || unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0 {
+                continue;
+            }
+            inputs.extend([lock_key_input(vk, scan, true), lock_key_input(vk, scan, false)]);
+        }
+        if !inputs.is_empty() {
+            send(&inputs);
+        }
     }
 
     /// Injects arbitrary UTF-8 text directly via `KEYEVENTF_UNICODE`.
@@ -474,6 +511,23 @@ fn desktop_to_synthetic_pointer(virt: &RECT, px: i32, py: i32) -> (i32, i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn num_lock_injection_uses_virtual_key_without_rewriting_other_scans() {
+        for down in [true, false] {
+            let num = unsafe { scan_key_input(0xE045, down).Anonymous.ki };
+            assert_eq!(num.wVk, VK_NUMLOCK);
+            assert_eq!(num.wScan, 0x45);
+            assert!(!num.dwFlags.contains(KEYEVENTF_SCANCODE));
+            assert!(num.dwFlags.contains(KEYEVENTF_EXTENDEDKEY));
+            assert_eq!(num.dwFlags.contains(KEYEVENTF_KEYUP), !down);
+            let pause = unsafe { scan_key_input(0x0045, down).Anonymous.ki };
+            assert!(pause.dwFlags.contains(KEYEVENTF_SCANCODE));
+            assert!(!pause.dwFlags.contains(KEYEVENTF_EXTENDEDKEY));
+            let arrow = unsafe { scan_key_input(0xE04B, down).Anonymous.ki };
+            assert!(arrow.dwFlags.contains(KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY));
+        }
+    }
 
     fn windows_pixel(virt: &RECT, ax: i32, ay: i32) -> (i32, i32) {
         let (vw, vh) = ((virt.right - virt.left) as i64, (virt.bottom - virt.top) as i64);

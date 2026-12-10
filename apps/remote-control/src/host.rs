@@ -749,6 +749,8 @@ async fn stream(
     }
     // Send initial virtual display driver status right away so the viewer knows whether
     // rule 5 (create popup) or rule 6 (remote install prompt) applies if no display exists.
+    let lock_keys = !read_only && hello.caps & crate::proto::CAN_LOCK_KEYS != 0;
+    if lock_keys { let _ = wtx.send(Msg::LockKeysReady); }
     let _ = wtx.send(driver_status_msg(init_driver_state));
     if shared_services {
         let _ = wtx.send(Msg::GamepadDriverStatus {
@@ -859,6 +861,7 @@ async fn stream(
         conn.stable_id(),
         allow_privacy,
         read_only,
+        lock_keys,
         want_windows,
     )
     .await;
@@ -1103,6 +1106,7 @@ enum InjectCmd {
     Pen { display: windows::Win32::Foundation::RECT, phase: u8, x: u16, y: u16, pressure: u16, tilt_x: i8, tilt_y: i8, flags: u8 },
     Wheel { display: windows::Win32::Foundation::RECT, delta: i16, horizontal: bool },
     Key { display: windows::Win32::Foundation::RECT, scan: u16, down: bool },
+    LockKeys(u8),
     Text { display: windows::Win32::Foundation::RECT, text: String },
     FocusWindow {
         hwnd: u64,
@@ -1146,6 +1150,7 @@ async fn control_loop(
     session_id: usize,
     allow_privacy: bool,
     read_only: bool,
+    lock_keys: bool,
     want_windows: bool,
 ) -> Result<()> {
     let init_display = *sh.display.lock().unwrap();
@@ -1189,6 +1194,7 @@ async fn control_loop(
                     inj.set_display(display);
                     inj.wheel(delta, horizontal);
                 }
+                InjectCmd::LockKeys(mask) => inj.sync_lock_keys(mask),
                 InjectCmd::Key { display, scan, down } => {
                     inj.set_display(display);
                     inj.key(scan, down);
@@ -1275,6 +1281,11 @@ async fn control_loop(
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
                     sh.mark_pointer_inject();
                     let _ = inj_tx.send(InjectCmd::Wheel { display, delta, horizontal });
+                }
+            }
+            Msg::LockKeys { mask } if lock_keys && mask & !7 == 0 => {
+                if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
+                    let _ = inj_tx.send(InjectCmd::LockKeys(mask));
                 }
             }
             Msg::Key { scan, down } => {

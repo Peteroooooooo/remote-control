@@ -151,6 +151,7 @@ pub fn is_input_msg(m: &Msg) -> bool {
             | Msg::Pen { .. }
             | Msg::Wheel { .. }
             | Msg::Key { .. }
+            | Msg::LockKeys { .. }
             | Msg::TextInput { .. }
             | Msg::GamepadState(_)
     )
@@ -1335,7 +1336,7 @@ fn run_inner(a: &ViewArgs) -> Result<()> {
             }
             Err(_) => 0,
         } | crate::proto::CAN_NO_WINDOWS
-            | if a.view_only { 0 } else { crate::proto::CAN_RELATIVE_MOUSE }
+            | if a.view_only { 0 } else { crate::proto::CAN_RELATIVE_MOUSE | crate::proto::CAN_LOCK_KEYS }
             | if a.display.is_some() { crate::proto::CAN_DETACHED_DISPLAY } else { crate::proto::CAN_PRIVATE_POPOUT };
         run_connected(&rt, a, Route { link, ep: ep.clone(), target, relay_only }, &conn, t_start, caps, proof)
     });
@@ -1575,17 +1576,21 @@ fn spawn_ctrl_read(
     clip: Option<Arc<ClipSync>>,
     info_tx: mpsc::UnboundedSender<(u32, u32, String)>,
     pause_route: Option<(Endpoint, Connection)>,
-) -> AbortHandle {
+) -> (AbortHandle, Arc<AtomicBool>) {
+    // The ack must belong to this exact reader, never a failed/replaced attempt.
+    let lock_keys = Arc::new(AtomicBool::new(false));
+    let ack = lock_keys.clone();
     let mouse_stream = window::game_mouse::begin_hint_stream();
     let notify_pause = pause_route.map(|(ep, conn)| {
         let (tx, rx) = tokio::sync::watch::channel((false, 0));
         rt.spawn(watch_public_pause(ep, conn, rx));
         tx
     });
-    rt.spawn(async move {
+    let task = rt.spawn(async move {
         while let Ok(m) = read_msg(&mut recv).await {
             *sh.last_heard.lock().unwrap() = Instant::now();
             match m {
+                Msg::LockKeysReady => ack.store(true, Ordering::Release),
                 Msg::Info { width, height, encoder, streaming: s } => {
                     HOST_POPOUTS.store(s.detached_display_supported, Ordering::Release);
                     HOST_PRIVATE_SWITCH.store(s.private_primary_switch, Ordering::Release);
@@ -1726,7 +1731,8 @@ fn spawn_ctrl_read(
             }
         }
     })
-    .abort_handle()
+    .abort_handle();
+    (task, lock_keys)
 }
 
 fn spawn_watchdog(rt: &tokio::runtime::Handle, sh: Arc<Shared>, conn: Connection) -> AbortHandle {
@@ -1775,7 +1781,7 @@ fn run_connected(
             }
         }
     });
-    let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<Option<SendStream>>();
+    let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<Option<(SendStream, bool)>>();
     rt.spawn(async move {
         // Coalesce high-polling-rate mouse moves (e.g. 500–1000 Hz gaming mice)
         // to ~125 Hz during continuous motion while sending the first move
@@ -1792,7 +1798,8 @@ fn run_connected(
             tokio::select! {
                 biased;
                 w = writer_rx.recv() => match w {
-                    Some(Some(mut stream)) => {
+                    Some(Some((mut stream, lock_keys))) => {
+                        window::enable_lock_keys(false);
                         pending_move = None;
                         last_move_sent = None;
                         // Prioritize input/control ahead of audio and clipboard streams.
@@ -1811,8 +1818,10 @@ fn run_connected(
                             }
                         }
                         current = Some(stream);
+                        window::enable_lock_keys(lock_keys);
                     }
                     Some(None) => {
+                        window::enable_lock_keys(false);
                         pending_move = None;
                         last_move_sent = None;
                         current = None;
@@ -1836,6 +1845,7 @@ fn run_connected(
                         pending_move = None;
                     }
                     batch.retain(|p| match p.msg {
+                        Msg::LockKeys { .. } => window::lock_keys_enabled(),
                         Msg::MouseMove { .. } => window::game_mouse::accepts_motion(false, p.tick_ms, now),
                         Msg::MouseDelta { .. } => window::game_mouse::accepts_motion(true, p.tick_ms, now),
                         _ => true,
@@ -1866,6 +1876,7 @@ fn run_connected(
                         wire.clear();
                         encode_stamped_batch(&mut wire, batch.drain(..));
                         if s.write_all(&wire).await.is_err() {
+                            window::enable_lock_keys(false);
                             current = None;
                             pending_move = None;
                         }
@@ -1888,6 +1899,7 @@ fn run_connected(
                                 std::iter::once(StampedMsg { msg: Msg::MouseMove { x, y }, tick_ms }),
                             );
                             if s.write_all(&wire).await.is_err() {
+                                window::enable_lock_keys(false);
                                 current = None;
                             }
                         }
@@ -2004,7 +2016,7 @@ fn run_connected(
                     primary.then(|| audio_tx.clone()),
                 ))
                 .abort_handle();
-            let r_handle = spawn_ctrl_read(rt.handle(), sh.clone(), recv, clip, info_tx, route.public_pause_route(&conn));
+            let (r_handle, lock_keys) = spawn_ctrl_read(rt.handle(), sh.clone(), recv, clip, info_tx, route.public_pause_route(&conn));
             let v_handle = rt
                 .spawn(video_rx::run(conn.clone(), frames.clone(), plain_tx.clone(), counters.clone(), make_sim(a), primary.then(|| audio_tx.clone())));
             let asked = Instant::now();
@@ -2038,7 +2050,7 @@ fn run_connected(
                 Ok((w, h, enc)) => {
                     *sh.active_conn.lock().unwrap() = conn.clone();
                     *sh.last_heard.lock().unwrap() = Instant::now();
-                    let _ = writer_tx.send(Some(send));
+                    let _ = writer_tx.send(Some((send, lock_keys.load(Ordering::Acquire))));
                     if window::privacy_allowed() && !window::detached() {
                         let _ = sh.ctrl.send(Msg::SetLockOnDisconnect {
                             on: crate::quality::lock_on_disconnect(),
@@ -2280,7 +2292,7 @@ fn run_connected(
                 let deadline = started + REJOIN_FOR;
                 let mut tries = 0u32;
                 let mut terminal_reason: Option<ConnectionError> = None;
-                let mut reconnected: Option<(Connection, SendStream, AbortHandle, tokio::task::JoinHandle<()>, AbortHandle)> = None;
+                let mut reconnected = None;
                 let mut attempt_scope = bound_scope;
                 let mut layout_retries = (bound_scope, 0);
                 loop {
@@ -2408,7 +2420,7 @@ fn run_connected(
                         primary.then(|| audio_tx.clone()),
                     ))
                     .abort_handle();
-                    let new_read = spawn_ctrl_read(&rt_handle, sh.clone(), new_recv, new_clip, info_tx, route.public_pause_route(&new_conn));
+                    let (new_read, lock_keys) = spawn_ctrl_read(&rt_handle, sh.clone(), new_recv, new_clip, info_tx, route.public_pause_route(&new_conn));
                     let start_video = || tokio::spawn(video_rx::run(new_conn.clone(), frames.clone(), plain_tx.clone(),
                         counters.clone(), (sim_loss > 0.0).then(|| crate::lossim::LossSim::new(sim_loss, sim_burst, now_us() ^ 0x9E37_79B9_7F4A_7C15)),
                         primary.then(|| audio_tx.clone())));
@@ -2452,7 +2464,7 @@ fn run_connected(
                             frames.wake();
                         }
                         let running = new_video.take().unwrap_or_else(start_video);
-                        reconnected = Some((new_conn, new_send, new_read, running, new_uni));
+                        reconnected = Some((new_conn, new_send, new_read, running, new_uni, lock_keys.load(Ordering::Acquire)));
                         break;
                     }
                     new_read.abort();
@@ -2483,7 +2495,7 @@ fn run_connected(
                     }
                     return;
                 }
-                let Some((new_conn, new_send, new_read, new_video, new_uni)) = reconnected else {
+                let Some((new_conn, new_send, new_read, new_video, new_uni, lock_keys)) = reconnected else {
                     if !sh.quit.load(Ordering::Relaxed) && !wstate.closed.load(Ordering::Relaxed) {
                         log!("reconnect timed out after {} s", REJOIN_FOR.as_secs());
                         status(&format!("closed\t{}", tr("重连超时", "Reconnect timed out")));
@@ -2498,7 +2510,7 @@ fn run_connected(
                 log!("reconnected via {} {addr} (rtt {rtt:.0} ms)", k.label());
                 audio_reset.store(true, Ordering::Release);
                 *sh.active_conn.lock().unwrap() = new_conn.clone();
-                let _ = writer_tx.send(Some(new_send));
+                let _ = writer_tx.send(Some((new_send, lock_keys)));
                 if window::privacy_allowed() && !window::detached() {
                     let _ = sh.ctrl.send(Msg::SetLockOnDisconnect {
                         on: crate::quality::lock_on_disconnect(),
@@ -3758,6 +3770,7 @@ mod tests {
         ctrl.send(Msg::Throttle { fps: 5 }).unwrap();
         ctrl.send(Msg::MouseButton { button: 0, down: true }).unwrap();
         ctrl.send(Msg::Key { scan: 0x1E, down: true }).unwrap();
+        ctrl.send(Msg::LockKeys { mask: 2 }).unwrap();
         ctrl.send(Msg::RequestKeyframe).unwrap();
         ctrl.send(Msg::Wheel { delta: 120, horizontal: false }).unwrap();
         ctrl.send(Msg::ReleaseAll).unwrap();
