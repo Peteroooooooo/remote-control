@@ -182,7 +182,11 @@ data class MonitorInfo(
     val isVirtual: Boolean = false,
     val kind: Int = VDISP_KIND_NONE,
     val slot: Int = 0,
+    val dpiPercent: Int = 0,
+    val dpiSteps: List<Int> = emptyList(),
 ) {
+    val scaleLabel: String get() = if (dpiPercent > 0) " · $dpiPercent%" else ""
+
     val displayTitle: String
         get() = when {
             isVirtual -> if (slot > 0) "虚拟屏 $slot" else "虚拟屏 ${index + 1}"
@@ -328,6 +332,7 @@ data class VdisplayPref(
     val customHz: Int = 60,
     val autoPrivacy: Boolean = false,
     val lockOnDisconnect: Boolean = false,
+    val monitorDpi: Map<String, Int> = emptyMap(),
 )
 
 data class PhoneDisplaySpec(
@@ -447,6 +452,11 @@ data class RcUiState(
     val appLanguage: AppLanguage = AppLanguage.System,
     val networkCheck: NetworkCheckPhase = NetworkCheckPhase.Idle,
 ) {
+    val dpiMonitor: MonitorInfo?
+        get() = monitors.getOrNull(currentMonitorIndex)?.takeIf {
+            sessionPhase == SessionPhase.Connected && it.id.isNotEmpty() && it.dpiSteps.isNotEmpty()
+        }
+
     /** Back on the computer list with nothing left of the last session (connect and disconnect start here). */
     fun withoutSession(): RcUiState = copy(
         layer = AppLayer.Devices,

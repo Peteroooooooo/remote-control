@@ -410,6 +410,9 @@ impl VdisplayHello {
     }
 }
 
+/// Windows per-monitor scale steps, ordered by DisplayConfigDpiGet relative index.
+pub const DPI_SCALE_STEPS: &[u16] = &[100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
+
 /// One of the host's displays, as placed on its virtual desktop.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MonitorDesc {
@@ -432,6 +435,10 @@ pub struct MonitorDesc {
     pub kind: u8,
     /// 1-based virtual display slot (`虚拟屏 1`, ...); 0 for physical displays.
     pub slot: u8,
+    /// Effective Windows scale and range; zero means unavailable.
+    pub dpi_percent: u16,
+    pub dpi_min_percent: u16,
+    pub dpi_max_percent: u16,
 }
 
 /// One visible top-level window running on the host desktop.
@@ -559,6 +566,8 @@ pub enum Msg {
     VirtualDisplayDriverStatus { status: u8, error: String },
     /// Host -> controller: user-visible error from virtual display creation/removal.
     VirtualDisplayError { message: String },
+    /// Viewer -> host: per-monitor Windows scale. Zero restores the physical screen baseline.
+    SetMonitorDpi { monitor_id: String, dpi_percent: u16 },
     VdisplayMemory(VdisplayMemoryEvent),
     /// Host -> viewer: why there is no picture now, or what did not work
     /// (`HINT_*`); `HINT_NONE` when the picture is back.
@@ -927,6 +936,7 @@ impl Msg {
             Msg::Audio(_) => 80,
             Msg::VirtualDisplayError { .. } => 81,
             Msg::VdisplayMemory(_) => 94,
+            Msg::SetMonitorDpi { .. } => 95,
             Msg::WatchWindows { .. } => 82,
             Msg::HostAudioState { .. } => 83,
             Msg::MoveWindowToMonitor { .. } => 84,
@@ -1092,7 +1102,10 @@ impl Msg {
                         .u16(m.hz)
                         .u8(m.is_virtual as u8)
                         .u8(m.kind)
-                        .u8(m.slot);
+                        .u8(m.slot)
+                        .u16(m.dpi_percent)
+                        .u16(m.dpi_min_percent)
+                        .u16(m.dpi_max_percent);
                 }
             }
             Msg::SelectMonitor { index } | Msg::Hint { what: index } => {
@@ -1131,6 +1144,9 @@ impl Msg {
             }
             Msg::VirtualDisplayDriverStatus { status, error } => {
                 w.u8(*status).long_str(error);
+            }
+            Msg::SetMonitorDpi { monitor_id, dpi_percent } => {
+                w.str(monitor_id).u16(*dpi_percent);
             }
             Msg::VirtualDisplayError { message } => {
                 w.long_str(message);
@@ -1330,7 +1346,9 @@ impl Msg {
                     let (x, y, width, height) = (r.u32()? as i32, r.u32()? as i32, r.u32()?, r.u32()?);
                     let (primary, rotation, name) = (r.u8()? != 0, r.u16()?, r.str()?);
                     let (id, hz, is_virtual, kind, slot) = (r.str()?, r.u16()?, r.u8()? != 0, r.u8()?, r.u8()?);
-                    list.push(MonitorDesc { name, id, x, y, width, height, primary, rotation, hz, is_virtual, kind, slot });
+                    let (dpi_percent, dpi_min_percent, dpi_max_percent) = (r.u16()?, r.u16()?, r.u16()?);
+                    list.push(MonitorDesc { name, id, x, y, width, height, primary, rotation, hz, is_virtual, kind, slot,
+                        dpi_percent, dpi_min_percent, dpi_max_percent });
                 }
                 Msg::Monitors { list, current }
             }
@@ -1379,6 +1397,7 @@ impl Msg {
                 Msg::Audio(AudioCfg { enabled, channels, lossless, max_rate_hz, host_volume })
             }
             81 => Msg::VirtualDisplayError { message: r.long_str()? },
+            95 => Msg::SetMonitorDpi { monitor_id: r.str()?, dpi_percent: r.u16()? },
             94 => Msg::VdisplayMemory(match r.u8()? {
                 0 => {
                     let count = r.u8()? as usize;
@@ -1542,14 +1561,16 @@ mod tests {
             Msg::MeetRefuse { reason: 3 },
             Msg::Monitors {
                 list: vec![
-                    MonitorDesc { name: r"\\.\DISPLAY2".into(), id: r"\\.\DISPLAY2".into(), x: -1080, y: -200, width: 1080, height: 1920, primary: false, rotation: 90, hz: 60, is_virtual: false, kind: VDISP_KIND_NONE, slot: 0 },
-                    MonitorDesc { name: r"\\.\DISPLAY1".into(), id: r"\\.\DISPLAY1".into(), x: 0, y: 0, width: 2560, height: 1440, primary: true, rotation: 0, hz: 144, is_virtual: false, kind: VDISP_KIND_NONE, slot: 0 },
-                    MonitorDesc { name: r"\\.\DISPLAY5".into(), id: "uuid-1".into(), x: 2560, y: 0, width: 2400, height: 1080, primary: false, rotation: 0, hz: 120, is_virtual: true, kind: VDISP_KIND_TEMP, slot: 1 },
+                    MonitorDesc { name: r"\\.\DISPLAY2".into(), id: r"\\.\DISPLAY2".into(), x: -1080, y: -200, width: 1080, height: 1920, primary: false, rotation: 90, hz: 60, is_virtual: false, kind: VDISP_KIND_NONE, slot: 0, dpi_percent: 150, dpi_min_percent: 100, dpi_max_percent: 225 },
+                    MonitorDesc { name: r"\\.\DISPLAY1".into(), id: r"\\.\DISPLAY1".into(), x: 0, y: 0, width: 2560, height: 1440, primary: true, rotation: 0, hz: 144, is_virtual: false, kind: VDISP_KIND_NONE, slot: 0, dpi_percent: 100, dpi_min_percent: 100, dpi_max_percent: 500 },
+                    MonitorDesc { name: r"\\.\DISPLAY5".into(), id: "uuid-1".into(), x: 2560, y: 0, width: 2400, height: 1080, primary: false, rotation: 0, hz: 120, is_virtual: true, kind: VDISP_KIND_TEMP, slot: 1, ..Default::default() },
                 ],
                 current: 1,
             },
             Msg::Monitors { list: vec![], current: 0 },
             Msg::SelectMonitor { index: 7 },
+            Msg::SetMonitorDpi { monitor_id: "screen-a".into(), dpi_percent: 0 },
+            Msg::SetMonitorDpi { monitor_id: "screen-b".into(), dpi_percent: 450 },
             Msg::VirtualDisplayCreate { width: 2560, height: 1440, hz: 120, dpi_percent: 150, auto: true },
             Msg::VirtualDisplayClose { id: "uuid-1".into() },
             Msg::VirtualDisplayDriverInstall,

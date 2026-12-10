@@ -77,7 +77,7 @@ const IOCTL_SUDO_PING: u32 = (0x22 << 16) | (0x888 << 2);
 // Undocumented DisplayConfig DPI packets used by Windows Settings.
 const DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE: i32 = -3;
 const DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE: i32 = -4;
-const DPI_SCALE_STEPS: &[u16] = &[100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
+use crate::proto::DPI_SCALE_STEPS;
 
 #[repr(C)]
 struct SudoAddParams {
@@ -389,7 +389,6 @@ fn snap_dpi(target: u16) -> u16 {
         .copied()
         .min_by_key(|&v| v.abs_diff(target))
         .unwrap_or(100)
-        .clamp(100, 300)
 }
 
 struct State {
@@ -714,6 +713,10 @@ impl VirtualDisplayManager {
         let Ok(active_paths) = list_active_paths_result() else {
             return self.list();
         };
+        self.list_live_with_paths(&active_paths)
+    }
+
+    pub(crate) fn list_live_with_paths(&self, active_paths: &[ActivePath]) -> Vec<VirtualDisplayInfo> {
         let mut st = self.inner.state.lock().unwrap();
         let mut live = Vec::with_capacity(st.displays.len());
         for d in &mut st.displays {
@@ -919,6 +922,28 @@ impl VirtualDisplayManager {
     pub(crate) fn with_stable_topology<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         let _op = self.inner.op_lock.try_lock().map_err(|_| crate::privacy::LayoutNotReady)?;
         f()
+    }
+
+    pub(crate) fn lock_for_dpi(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.inner.op_lock.lock().unwrap()
+    }
+
+    // Caller holds the display operation lock through target validation and readback.
+    pub(crate) fn set_virtual_dpi(&self, id: &str, path: &ActivePath, percent: u16) -> Result<()> {
+        let mut st = self.inner.state.lock().unwrap();
+        let display = st.displays.iter_mut().find(|d| d.id == id
+            && same_luid(d.adapter_luid, path.adapter_luid) && d.target_id == path.target_id)
+            .context("Virtual display is no longer active")?;
+        let current = path.dpi().context("Windows scaling unavailable")?.0;
+        if percent != 0 { path.apply_dpi(percent, current, None)?; }
+        display.dpi_percent = if percent == 0 { current } else { percent };
+        if display.kind == DisplayKind::Persistent {
+            let (slot, dpi) = (display.slot, display.dpi_percent);
+            st.config.displays.iter_mut().find(|d| d.slot == slot)
+                .context("Persistent display entry missing")?.dpi_percent = dpi;
+            st.config.save(&self.inner.config_path)?;
+        }
+        Ok(())
     }
 
     pub fn last_local_spec(&self) -> (u16, u16, u16) {
@@ -2109,12 +2134,59 @@ fn sudo_remove_display(guid: GUID) -> Result<()> {
 }
 
 #[derive(Clone, Debug)]
-struct ActivePath {
-    device_name: String,
+pub(crate) struct ActivePath {
+    pub(crate) device_name: String,
     source_adapter_luid: LUID,
     adapter_luid: LUID,
     source_id: u32,
     target_id: u32,
+}
+
+impl ActivePath {
+    pub(crate) fn unique<'a>(paths: &'a [Self], name: &str) -> Option<&'a Self> {
+        let mut found = paths.iter().filter(|p| p.device_name.eq_ignore_ascii_case(name));
+        let path = found.next()?;
+        // DPI belongs to the source; cloned targets cannot be scaled independently.
+        found.next().is_none().then_some(path)
+    }
+
+    pub(crate) fn physical_id(&self) -> Option<String> {
+        use windows::Win32::Devices::Display::{DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME};
+        let mut info = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                size: size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+                adapterId: self.adapter_luid, id: self.target_id,
+            },
+            ..Default::default()
+        };
+        if unsafe { DisplayConfigGetDeviceInfo(&mut info.header) } != ERROR_SUCCESS.0 as i32 { return None; }
+        let n = info.monitorDevicePath.iter().position(|&c| c == 0)?;
+        if n == 0 { return None; }
+        let path = String::from_utf16(&info.monitorDevicePath[..n]).ok()?.to_ascii_lowercase();
+        Some(format!("monitor-{}", crate::term::encode_hex_32(&Sha256::digest(path.as_bytes()).into())))
+    }
+
+    pub(crate) fn dpi(&self) -> Option<(u16, u16, u16)> {
+        query_monitor_dpi_info(self.source_adapter_luid, self.source_id)
+    }
+
+    pub(crate) fn apply_dpi(&self, percent: u16, current: u16, physical_id: Option<&str>) -> Result<()> {
+        let same_target = |p: &Self| p.source_id == self.source_id && same_luid(p.source_adapter_luid, self.source_adapter_luid)
+            && TargetKey::from_path(p) == TargetKey::from_path(self)
+            && physical_id.is_none_or(|id| p.physical_id().as_deref() == Some(id));
+        let before = list_active_paths_result()?;
+        if !Self::unique(&before, &self.device_name).is_some_and(same_target)
+            || !set_monitor_dpi(self.source_adapter_luid, self.source_id, percent, Some(current)) {
+            bail!("Cannot set {} to {percent}%", self.device_name);
+        }
+        let after = list_active_paths_result()?;
+        if Self::unique(&after, &self.device_name).filter(|p| same_target(p))
+            .and_then(Self::dpi).map(|i| i.0) != Some(percent) {
+            bail!("Windows did not confirm {percent}% on {}", self.device_name);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2562,7 +2634,7 @@ fn repair_and_confirm(before: &[RetainedOutput]) -> Result<()> {
     confirm_retained_outputs(before)
 }
 
-fn list_active_paths_result() -> Result<Vec<ActivePath>> {
+pub(crate) fn list_active_paths_result() -> Result<Vec<ActivePath>> {
     let (paths, _) = query_display_config_raw(QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE)?;
     Ok(named_active_paths(&paths))
 }
@@ -2601,7 +2673,7 @@ fn named_active_paths(paths: &[DISPLAYCONFIG_PATH_INFO]) -> Vec<ActivePath> {
     }
 }
 
-fn list_active_paths() -> Vec<ActivePath> {
+pub(crate) fn list_active_paths() -> Vec<ActivePath> {
     list_active_paths_result().unwrap_or_default()
 }
 
@@ -3485,7 +3557,7 @@ enum DpiApply {
 }
 
 fn dpi_percent_from_rel(min_scale_rel: i32, cur_scale_rel: i32) -> Option<u16> {
-    let recommended_idx = min_scale_rel.unsigned_abs() as i32;
+    let recommended_idx = min_scale_rel.checked_neg()?;
     let cur_idx = recommended_idx.checked_add(cur_scale_rel)?;
     usize::try_from(cur_idx).ok().and_then(|i| DPI_SCALE_STEPS.get(i).copied())
 }
@@ -3493,6 +3565,10 @@ fn dpi_percent_from_rel(min_scale_rel: i32, cur_scale_rel: i32) -> Option<u16> {
 /// Queries the current per-monitor DPI scaling percentage (e.g. `100`, `125`, `150`, `175`)
 /// for a display source via `DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE`.
 pub(crate) fn query_monitor_dpi(adapter_luid: LUID, source_id: u32) -> Option<u16> {
+    query_monitor_dpi_info(adapter_luid, source_id).map(|info| info.0)
+}
+
+pub(crate) fn query_monitor_dpi_info(adapter_luid: LUID, source_id: u32) -> Option<(u16, u16, u16)> {
     let mut get_pkt = DisplayConfigDpiGet {
         header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
             r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE),
@@ -3507,7 +3583,10 @@ pub(crate) fn query_monitor_dpi(adapter_luid: LUID, source_id: u32) -> Option<u1
     if unsafe { DisplayConfigGetDeviceInfo(&mut get_pkt.header) } != ERROR_SUCCESS.0 as i32 {
         return None;
     }
-    dpi_percent_from_rel(get_pkt.min_scale_rel, get_pkt.cur_scale_rel)
+    let (min, cur, max) = (get_pkt.min_scale_rel, get_pkt.cur_scale_rel, get_pkt.max_scale_rel);
+    if min > 0 || !(min..=max).contains(&cur) { return None; }
+    let max_idx = max.checked_sub(min)? as usize;
+    Some((dpi_percent_from_rel(min, cur)?, DPI_SCALE_STEPS[0], DPI_SCALE_STEPS[max_idx.min(DPI_SCALE_STEPS.len() - 1)]))
 }
 
 /// With an observed scale, restore exactly, without clamping or changing a source
@@ -4158,6 +4237,7 @@ mod tests {
         assert_eq!(compute_dpi_scale_rel(0, 2, 2, 300, None), Some((2, false)));
         // Invalid step returns None.
         assert_eq!(compute_dpi_scale_rel(0, 0, 4, 110, None), None);
+        assert_eq!(snap_dpi(500), 500);
     }
 
     #[test]

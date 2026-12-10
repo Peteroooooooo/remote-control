@@ -350,6 +350,7 @@ fun FullscreenScreen(
     onSelectMonitor: (Int) -> Unit,
     onOpenCreateVirtualDisplay: () -> Unit,
     onCloseVirtualDisplay: (String) -> Unit,
+    onSetMonitorDpi: (String, Int) -> Unit,
     onInstallVirtualDisplayDriver: () -> Unit,
     onTogglePrivacyScreen: () -> Unit = {},
     onToggleAutoPrivacy: () -> Unit = {},
@@ -2661,6 +2662,7 @@ fun FullscreenScreen(
                         onOpenCreateVirtualDisplay()
                     },
                     onCloseVirtualDisplay = onCloseVirtualDisplay,
+                    onSetMonitorDpi = onSetMonitorDpi,
                     onUpdateQuality = onUpdateQuality,
                     onToggleAudioEnabled = onToggleAudioEnabled,
                     onSetAudioVolume = onSetAudioVolume,
@@ -3934,6 +3936,7 @@ private fun FullscreenControlCenterPopover(
     onSelectMonitor: (Int) -> Unit,
     onOpenCreateVirtualDisplay: () -> Unit,
     onCloseVirtualDisplay: (String) -> Unit,
+    onSetMonitorDpi: (String, Int) -> Unit,
     onUpdateQuality: ((QualityPrefs) -> QualityPrefs) -> Unit,
     onToggleAudioEnabled: () -> Unit,
     onSetAudioVolume: (Int, Boolean) -> Unit,
@@ -4023,8 +4026,8 @@ private fun FullscreenControlCenterPopover(
                     )
 
                     ControlCenterPage.Display -> ControlCenterDisplayPage(
-                        monitors = state.monitors,
-                        currentIndex = state.currentMonitorIndex,
+                        state = state,
+                        onSetMonitorDpi = onSetMonitorDpi,
                         canCreate = canCreateVirtualDisplay,
                         onBack = { onNavigate(ControlCenterPage.Root) },
                         onSelectMonitor = onSelectMonitor,
@@ -4316,16 +4319,18 @@ private fun ControlCenterRootPage(
 
 @Composable
 private fun ControlCenterDisplayPage(
-    monitors: List<MonitorInfo>,
-    currentIndex: Int,
+    state: RcUiState,
     canCreate: Boolean,
     onBack: () -> Unit,
     onSelectMonitor: (Int) -> Unit,
     onCloseVirtualDisplay: (String) -> Unit,
+    onSetMonitorDpi: (String, Int) -> Unit,
     onOpenCreateVirtualDisplay: () -> Unit,
 ) {
     val s = RcL10n.current
     Column(modifier = Modifier.fillMaxWidth()) {
+        val monitors = state.monitors
+        val currentIndex = state.currentMonitorIndex
         P2SubHeader(title = s.fsNavDisplayTitle, onBack = onBack)
         P2SectionLabel(s.fsAllDisplays)
 
@@ -4342,7 +4347,7 @@ private fun ControlCenterDisplayPage(
                 val title = s.monitorTitle(m.index, m.primary, m.isVirtual, m.slot)
                 val kind = s.monitorKind(m.kind)
                 val spec = buildString {
-                    append("${m.width}×${m.height} · ${m.hz} Hz")
+                    append("${m.width}×${m.height} · ${m.hz} Hz${m.scaleLabel}")
                     if (m.isVirtual) {
                         append(" · ${s.monVirtual}")
                         if (kind.isNotEmpty()) append(" ($kind)")
@@ -4415,6 +4420,7 @@ private fun ControlCenterDisplayPage(
         }
 
         Spacer(modifier = Modifier.height(6.dp))
+        MonitorDpiRow(state, onSetMonitorDpi)
         // Full-width bottom "+ 新建虚拟屏" button
         Box(
             modifier = Modifier

@@ -25,7 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use windows::Win32::{
     Devices::Display::{
@@ -292,7 +292,46 @@ impl PrivacyController {
             ctrl.mark_restore_pending(None, None, true);
             log!("privacy: retained recovery file: {e:#}");
         }
+        if !cfg!(test) { ctrl.restore_dpi_if_idle(); }
         ctrl
+    }
+
+    pub(crate) fn set_display_dpi(&self, m: &crate::proto::MonitorDesc, percent: u16,
+        peer: &str, session_id: usize) -> Result<()> {
+        let _op = self.inner.op_lock.lock().unwrap();
+        let vd = self.inner.vdisplay.as_ref().context("Display manager unavailable")?;
+        let _topology = vd.lock_for_dpi();
+        if self.is_recovering() { bail!("{}", restore_incomplete()); }
+        if let Some(a) = self.inner.state.lock().unwrap().as_ref() {
+            if !m.is_virtual || a.lock_failed || a.owner_peer_id != peer {
+                return Err(crate::monitors::DisplayUnavailable.into());
+            }
+            let name = if a.target_vdisp_id == m.id { confirmed_private_source(vd, &m.id)? }
+                else { confirmed_private_sibling(vd, &a.target_vdisp_id, &m.id, peer)? };
+            if name != m.name { return Err(crate::monitors::DisplayUnavailable.into()); }
+        }
+        let _ = crate::desktop::follow();
+        crate::host::with_dpi_session(Some(session_id), || crate::monitors::change_dpi(
+            m, percent, &self.inner.recovery_file.with_file_name("dpi-restore.json"), vd))
+    }
+
+    pub(crate) fn restore_dpi_if_idle(&self) {
+        let _op = self.inner.op_lock.lock().unwrap();
+        self.restore_idle_dpi_locked();
+    }
+
+    fn restore_idle_dpi_locked(&self) {
+        if self.is_active() { return; }
+        let Some(vd) = &self.inner.vdisplay else { return; };
+        let file = self.inner.recovery_file.with_file_name("dpi-restore.json");
+        let _topology = vd.lock_for_dpi();
+        if let Err(e) = crate::host::with_dpi_session(None, || {
+            if file.try_exists()? {
+                let _ = crate::desktop::follow();
+                crate::monitors::restore_all_physical_dpi(&file)?;
+            }
+            Ok(())
+        }) { log!("dpi: restore pending: {e:#}"); }
     }
 
     pub fn is_active(&self) -> bool {
@@ -641,6 +680,7 @@ impl PrivacyController {
         drop(pause);
         self.clear_recovery_file();
         *self.inner.recovery.lock().unwrap() = None;
+        self.restore_idle_dpi_locked();
         desktop_icons::schedule_restore_when_unlocked(recovered_icons, true);
         Ok(())
     }
@@ -1075,6 +1115,7 @@ impl PrivacyController {
 
         self.clear_recovery_file();
         *self.inner.recovery.lock().unwrap() = None;
+        self.restore_idle_dpi_locked();
         desktop_icons::schedule_restore_when_unlocked(active.icon_snap.take(), true);
 
         log!("privacy: disabled and displays restored");

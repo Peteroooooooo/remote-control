@@ -668,6 +668,26 @@ pub fn set_monitors(current: usize, list: &[MonitorDesc]) {
     }
 }
 
+pub fn set_monitor_dpi(monitor_id: String, dpi_percent: u16) {
+    if !input() { return; }
+    {
+        let (idx, list) = &*MONITORS.lock().unwrap();
+        let Some(m) = list.get(*idx).filter(|m| m.id == monitor_id) else { return };
+        if dpi_percent != 0 && !supports_dpi(m, dpi_percent) { return; }
+    }
+    let Some(dev) = crate::quality::current_device_id() else { return };
+    crate::quality::save_vdisp_pref(&dev, |p| {
+        if dpi_percent == 0 { p.monitor_dpi.remove(&monitor_id); }
+        else { p.monitor_dpi.insert(monitor_id.clone(), dpi_percent); }
+    });
+    send_ctrl(Msg::SetMonitorDpi { monitor_id, dpi_percent });
+}
+
+pub(crate) fn supports_dpi(m: &MonitorDesc, dpi: u16) -> bool {
+    m.dpi_min_percent != 0 && (m.dpi_min_percent..=m.dpi_max_percent).contains(&dpi)
+        && crate::proto::DPI_SCALE_STEPS.contains(&dpi)
+}
+
 fn current_monitor_wh() -> Option<(u32, u32)> {
     let m = MONITORS.lock().unwrap();
     m.1.get(m.0).map(|d| (d.width, d.height))
