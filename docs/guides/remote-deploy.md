@@ -31,17 +31,24 @@ remote-control.exe set fleet off    # 隐藏界面（命令行 deploy / ctl 照�
 
 ### 方式 1：导出 `deploy.toml`（给非技术人员）
 
-1. 主控端打开 **设置 → 远程运维与批量部署**，按需勾选 **仅被控模式** 和 **安装后台服务**，点 **导出 `deploy.toml`**（生成在 `remote-control.exe` 同目录，已自动填入主控 ID 和当前中转）；
-2. 把 `remote-control.exe` 和 `deploy.toml` 放在同一文件夹发给对方，双击 `remote-control.exe` 即可自动生效；
-3. 生效后 `deploy.toml` 会改名为 `deploy.toml.applied`，之后不会再覆盖本地设置，**这个 `.applied` 文件直接删掉就行**（如果开启了自动安装服务，原下载目录里的 exe 也可以删）。
+1. 主控端打开 **设置 → 远程运维与批量部署**，按需勾选 **仅被控模式** 和 **安装后台服务**，在 **导出批量部署配置** 中点 **导出 `deploy.toml`**。文件放在 `%LOCALAPPDATA%\remote-control\deploy-export`，内含有期限和数量上限的批量入组码；只发给目标设备的管理员。
+2. 在被控机上把 `remote-control.exe` 和 `deploy.toml` 放在同一文件夹再运行，或者显式执行 `remote-control.exe deploy --config .\deploy.toml`。不要把给被控机的配置放到主控端程序旁边。
+3. 本机应用配置或安装服务完成，不等于主控已经收到入组。主控离线时，保持被控服务运行，连通后会继续尝试。**安装 Windows 服务前，把 EXE 放在仅管理员可写的长期目录（如 `C:\Program Files\Remote Control`）。不要从下载或临时目录安装服务；服务注册后也不要删除或移动此 EXE。**
 
 ### 方式 2：PowerShell 一键命令（适合批量装机）
 
 在主控端点击 **复制 PowerShell 命令**，到目标电脑管理员 PowerShell 的程序目录下粘贴执行即可（自动写出配置、安装后台服务并放行防火墙）。
 
+### 方式 3：命令行批量入组
+
+- 主控生成：`remote-control.exe code --batch`，默认有效 24 小时、最多 50 台；可用 `--ttl` 和 `--max-devices` 修改。主控同一时间只保留一个批次，用命令重新生成会替换旧码。
+- 被控应用：`remote-control.exe set allow <rcb1…>`，需要后台运行时再安装服务；也可以把码填入目标机 `deploy.toml` 的 `allow`。命令返回成功表示已提交配置，不表示主控已经把设备加进列表。
+- 主控停止接受同一批新设备：`remote-control.exe code --batch --revoke`。它不会移除已经入组的设备；要收回某台设备的控制授权，在该被控机撤销主控设备。
+- 普通 `code` 仍生成单次连接码。批量码不是远控密码，也不会给予被控机免确认反控主控的权限。批量码不要贴进公开日志、工单或聊天。
+
 ### 跨网部署注意
 
-如果主控和被控不在同一局域网、又没配自建中转，把 `deploy.toml` 里的 `allow` 填成主控端的 `rc1…` 连接码，或在 `relays` 里填上共用自建中转码 `rcr1…`，避免首次上线找不到对方。
+双方必须有一条能找到对方的路线，例如可路由的 LAN／VPN 地址、已启用的公网辅助，或配置正确且双方可用的自建中转。批量码里的中转地址不是私有中转会员凭证，也不会替你开启禁用的公网辅助。
 
 ---
 
@@ -66,7 +73,7 @@ remote-control.exe set fleet off    # 隐藏界面（命令行 deploy / ctl 照�
 
 ### UAC 权限说明
 
-程序放在 `C:\Program Files` 等受保护目录且未装后台服务时，远控中升级无法弹 UAC。新版会在断连前做权限预检并直接提示；建议批量被控机统一安装后台服务，或放到用户可写目录。
+程序放在 `C:\Program Files` 等受保护目录且未装后台服务时，远控中升级无法弹 UAC。新版会在断连前做权限预检并直接提示；建议批量被控机把程序放在仅管理员可写的长期目录，再统一安装后台服务。
 
 ---
 
@@ -83,7 +90,7 @@ remote-control.exe set fleet off    # 隐藏界面（命令行 deploy / ctl 照�
 # 显示名称，不填默认用计算机名
 name = "Lab-PC-01"
 
-# 允许免确认控制本机的主控列表（64 位设备 ID 或 rc1... 连接码）
+# 主控列表（64 个十六进制字符的设备 ID、rc1... 连接码或 rcb1... 批量入组码）
 allow = [
   "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 ]

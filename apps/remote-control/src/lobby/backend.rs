@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use iroh::{EndpointId, SecretKey};
 
 use crate::{host::HostArgs, install, log, net::{self, PathKind}, node};
@@ -51,9 +51,18 @@ pub struct Snap {
     pub notice: Option<(String, String)>,
     pub suggest: Option<String>,
     pub codes: Vec<Code>,
+    pub batch: Option<BatchSnap>,
     pub devs: Vec<Dev>,
     pub vdriver: Option<VDriverSnap>,
     pub vdisplays: Vec<VDispSnap>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchSnap {
+    pub enrolled: usize,
+    pub max_devices: usize,
+    pub remaining_secs: u64,
+    pub usable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -254,6 +263,14 @@ fn parse_snap(text: &str) -> (Snap, bool, bool, bool) {
             "notice" => s.notice = Some((g(1), g(2))),
             "suggest" => s.suggest = Some(g(1)),
             "code" => s.codes.push(Code { token: g(1), age_s: g(2).parse().unwrap_or(0), text: g(3) }),
+            "batch" => {
+                s.batch = Some(BatchSnap {
+                    enrolled: g(1).parse().unwrap_or(0),
+                    max_devices: g(2).parse().unwrap_or(0),
+                    remaining_secs: g(3).parse().unwrap_or(0),
+                    usable: g(4) == "1",
+                });
+            }
             "dev" => {
                 let Ok(id) = g(1).parse() else { continue };
                 let st = g(5);
@@ -1036,6 +1053,14 @@ impl Backend {
 
     /// Installs (`true`) or removes the service: one UAC prompt.
     pub fn service(&self, install: bool) {
+        self.start_service_setup(install, None);
+    }
+
+    pub fn service_after_deploy(&self, receipt: crate::deploy::DeployReceipt) {
+        self.start_service_setup(true, Some(receipt));
+    }
+
+    fn start_service_setup(&self, install: bool, receipt: Option<crate::deploy::DeployReceipt>) {
         if PREVIEW {
             return self.preview_only();
         }
@@ -1062,7 +1087,13 @@ impl Backend {
                 sh.stop_local_handoff();
             }
             let update = install && install::service_running().is_some();
-            let r = run_elevated(install, &sh.key);
+            let r = run_elevated(install, &sh.key).and_then(|msg| {
+                if let Some(receipt) = receipt {
+                    crate::deploy::ensure_running().context("deploy.toml retained for retry")?;
+                    receipt.finish()?;
+                }
+                Ok(msg)
+            });
             match r {
                 Ok(_) if update => sh.note(
                     Tone::Ok,

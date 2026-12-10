@@ -39,6 +39,12 @@ pub const REFUSE_CODE_EXPIRED: u8 = 3;
 pub const REFUSE_CODE_USED: u8 = 4;
 /// The code was revoked, or its sender restarted since.
 pub const REFUSE_CODE_UNKNOWN: u8 = 5;
+/// The batch enrollment code has expired.
+pub const REFUSE_BATCH_EXPIRED: u8 = 6;
+/// The batch enrollment code has reached its maximum device count.
+pub const REFUSE_BATCH_FULL: u8 = 7;
+/// The batch enrollment code was revoked or does not match the active slot.
+pub const REFUSE_BATCH_INVALID: u8 = 8;
 
 /// Application close codes on the desktop connection (0 is a normal end).
 /// The host has not met the viewer (no connection code, not on its LAN, not
@@ -503,6 +509,10 @@ pub enum Msg {
     AdminReq { kind: u8, payload: String },
     /// Answer to `AdminReq`.
     AdminResp { ok: bool, payload: String },
+    /// On the meet ALPN: a controlled host enrolling itself with a controller's
+    /// reusable batch enrollment code (`rcb1…`). The controller replies with
+    /// `MeetWelcome` or `MeetRefuse` (`REFUSE_BATCH_*`).
+    BatchEnroll { name: String, home: String, token: [u8; 16], platform: u8, form: u8, version: String },
     /// Host -> viewer, on connect and whenever the displays or the streamed one
     /// change: all displays, left to right, and the index of the streamed one.
     Monitors { list: Vec<MonitorDesc>, current: u8 },
@@ -875,6 +885,7 @@ impl Msg {
             Msg::MeetRefuse { .. } => 62,
             Msg::AdminReq { .. } => 63,
             Msg::AdminResp { .. } => 64,
+            Msg::BatchEnroll { .. } => 65,
             Msg::Monitors { .. } => 70,
             Msg::SelectMonitor { .. } => 71,
             Msg::Windows { .. } => 72,
@@ -1015,6 +1026,11 @@ impl Msg {
             }
             Msg::AdminResp { ok, payload } => {
                 w.u8(*ok as u8).long_str(payload);
+            }
+            Msg::BatchEnroll { name, home, token, platform, form, version } => {
+                w.str(name).long_str(home);
+                w.0.extend_from_slice(token);
+                w.u8(*platform).u8(*form).str(version);
             }
             Msg::Stats(s) => {
                 w.u16(s.fps).u32(s.kbps).u16(s.skipped_pm);
@@ -1250,6 +1266,15 @@ impl Msg {
             62 => Msg::MeetRefuse { reason: r.u8()? },
             63 => Msg::AdminReq { kind: r.u8()?, payload: r.long_str()? },
             64 => Msg::AdminResp { ok: r.u8()? != 0, payload: r.long_str()? },
+            65 => {
+                let name = r.str()?;
+                let home = r.long_str()?;
+                let token: [u8; 16] = r.take()?;
+                let platform = r.u8()?;
+                let form = r.u8()?;
+                let version = r.str()?;
+                Msg::BatchEnroll { name, home, token, platform, form, version }
+            }
             70 => {
                 let (current, n) = (r.u8()?, r.u8()?);
                 let mut list = Vec::with_capacity(n as usize);
@@ -1421,6 +1446,8 @@ mod tests {
             Msg::AdminReq { kind: ADMIN_SET_CONFIG, payload: "public_relays=0\nhost_only=1\n".into() },
             Msg::AdminResp { ok: true, payload: "version=1.0.5\n".into() },
             Msg::AdminResp { ok: false, payload: "unauthorized".into() },
+            Msg::BatchEnroll { name: "server-01".into(), home: "https://relay.example.com/".into(), token: [0xAB; 16], platform: PLATFORM_PC, form: FORM_DESKTOP, version: "1.2.3".into() },
+            Msg::BatchEnroll { name: String::new(), home: String::new(), token: [0; 16], platform: PLATFORM_PC, form: FORM_UNKNOWN, version: String::new() },
             Msg::Hint { what: HINT_LOCKED },
             Msg::MeetRefuse { reason: 3 },
             Msg::Monitors {
