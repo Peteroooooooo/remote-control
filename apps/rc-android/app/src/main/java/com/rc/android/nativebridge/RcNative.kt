@@ -75,6 +75,7 @@ object RcNative {
     external fun nativeSetRelayOnly(relayOnly: Boolean)
     external fun nativeDisconnect()
     external fun nativeSelectMonitor(index: Int)
+    external fun nativeSetMonitorDpi(monitorId: String, dpiPercent: Int)
     external fun nativeFocusWindow(hwnd: Long)
     external fun nativeMoveWindowToMonitor(hwnd: Long, monitor: Int)
     external fun nativeCreateVirtualDisplay(

@@ -437,6 +437,7 @@ class MainActivity : ComponentActivity() {
                                     onSelectMonitor = { vm.selectMonitor(it) },
                                     onOpenCreateVirtualDisplay = { vm.openCreateVirtualDisplay(forNoDisplay = false) },
                                     onCloseVirtualDisplay = { vm.closeVirtualDisplay(it) },
+                                    onSetMonitorDpi = vm::setMonitorDpi,
                                     onInstallVirtualDisplayDriver = { vm.installVirtualDisplayDriver() },
                                     onReconnect = {
                                         val (w, h) = currentScreenPixels()
@@ -478,6 +479,7 @@ class MainActivity : ComponentActivity() {
                                     onSelectMonitor = { vm.selectMonitor(it) },
                                     onOpenCreateVirtualDisplay = { vm.openCreateVirtualDisplay(forNoDisplay = false) },
                                     onCloseVirtualDisplay = { vm.closeVirtualDisplay(it) },
+                                    onSetMonitorDpi = vm::setMonitorDpi,
                                     onInstallVirtualDisplayDriver = { vm.installVirtualDisplayDriver() },
                                     onTogglePrivacyScreen = { vm.togglePrivacyScreen() },
                                     onToggleAutoPrivacy = { vm.toggleAutoPrivacy() },

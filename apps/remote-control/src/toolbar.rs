@@ -423,6 +423,7 @@ impl Chip {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum MonAction {
     SelectMonitor(usize, String),
+    SetMonitorDpi(String, u16),
     /// Open a window of its own for this display: (its id, the name shown here).
     Detach(String, String, bool),
     CloseVirtual(String),
@@ -502,6 +503,7 @@ struct Look {
     full: bool,
     monitor_idx: usize,
     monitor_list: Vec<MonitorDesc>,
+    remembered_dpi: u16,
     windows: Vec<WindowDesc>,
     vdriver_status: u8,
     vdriver_error: String,
@@ -528,6 +530,8 @@ fn look() -> Look {
     let input = window::input();
     let (monitor_idx, monitor_list) = window::monitors_list();
     let (vdriver_status, vdriver_error) = window::vdriver_status();
+    let pref = quality::current_device_id().map(|dev| quality::vdisp_pref(&dev)).unwrap_or_default();
+    let remembered_dpi = monitor_list.get(monitor_idx).and_then(|m| pref.monitor_dpi.get(&m.id)).copied().unwrap_or(0);
     Look {
         tone: i.tone,
         badge,
@@ -538,6 +542,7 @@ fn look() -> Look {
         full: window::fullscreen(),
         monitor_idx,
         monitor_list,
+        remembered_dpi,
         windows: window::remote_windows(),
         vdriver_status,
         vdriver_error,
@@ -546,10 +551,10 @@ fn look() -> Look {
         private_popout_primary: crate::view::private_popout_primary(),
         private_switch: window::can_switch_private(),
         privacy_allowed: window::privacy_allowed(),
-        privacy_auto: quality::auto_privacy(),
-        lock_on_disconnect: quality::lock_on_disconnect(),
-        remember_vdisplays: quality::remember_vdisplays(),
-        remembered_vdisplay_count: quality::remembered_vdisplays().len(),
+        privacy_auto: pref.auto_privacy,
+        lock_on_disconnect: pref.lock_on_disconnect,
+        remember_vdisplays: pref.remember_vdisplays,
+        remembered_vdisplay_count: pref.remembered_vdisplays.len(),
         vdisplay_memory_supported: window::vdisplay_memory_supported(),
         privacy_pending: window::pending_privacy(),
         privacy_error: window::privacy_error(),
@@ -2559,7 +2564,8 @@ fn monitor_menu_layout_inner(
             };
             (name, None)
         };
-        let spec = format!("{}×{} · {}Hz", mon.width, mon.height, mon.hz);
+        let mut spec = format!("{}×{} · {}Hz", mon.width, mon.height, mon.hz);
+        if mon.dpi_percent != 0 { spec.push_str(&format!(" · {}%", mon.dpi_percent)); }
         let tag_w = tag.map_or(0, |(t, _, _)| px(6) + c.text_width(t, f_xs) + px(14));
         let is_opening = popouts_supported && opening.contains(&mon.id);
         let did_fail = popouts_supported && !is_opening && failed.contains(&mon.id);
@@ -2925,6 +2931,34 @@ fn monitor_menu_layout_inner(
             });
             y += rh;
         }
+    }
+
+    if look.input && let Some(mon) = look.monitor_list.get(look.monitor_idx)
+        && !mon.id.is_empty() && (mon.dpi_min_percent != 0 || look.remembered_dpi != 0)
+    {
+        let left = pad + px(6);
+        let right = w - left;
+        let h = px(24);
+        elems.push(MonElem::Text {
+            r: rect(left, y, right, y + h), text: tr("当前屏缩放", "Current display scale").into(),
+            color: pal.text2, center: false, font: MonFont::Small,
+        });
+        y += h;
+        let mut x = left;
+        for dpi in std::iter::once(0).chain(crate::proto::DPI_SCALE_STEPS.iter().copied()
+            .filter(|v| mon.dpi_min_percent != 0 && (mon.dpi_min_percent..=mon.dpi_max_percent).contains(v)))
+        {
+            let text = if dpi == 0 { tr("跟随", "Follow").into() } else { format!("{dpi}%") };
+            let width = c.text_width(&text, f_sm) + px(16);
+            if x + width > right { x = left; y += h + px(4); }
+            elems.push(MonElem::Button {
+                r: rect(x, y, x + width, y + h), radius: h / 2, text,
+                action: MonAction::SetMonitorDpi(mon.id.clone(), dpi),
+                style: BtnStyle::Chip, active: look.remembered_dpi == dpi, disabled: false, font: MonFont::Small,
+            });
+            x += width + px(4);
+        }
+        y += h + px(4);
     }
 
     if !is_detached {
@@ -4052,6 +4086,7 @@ fn submit_mon_create(st: &mut State) {
 
 fn run_mon_action(st: &mut State, action: MonAction) {
     match action {
+        MonAction::SetMonitorDpi(id, dpi) => window::set_monitor_dpi(id, dpi),
         MonAction::SelectMonitor(idx, id) => {
             let (_, list) = window::monitors_list();
             let Some(index) = resolve_monitor_row(&list, idx, &id) else { return };
@@ -6034,6 +6069,7 @@ mod tests {
             released: false,
             full: false,
             monitor_idx: 0,
+            remembered_dpi: 0,
             monitor_list: vec![
                 MonitorDesc {
                     name: "DISPLAY1".into(),
@@ -6048,6 +6084,7 @@ mod tests {
                     is_virtual: false,
                     kind: 0,
                     slot: 0,
+                    dpi_percent: 100, dpi_min_percent: 100, dpi_max_percent: 300,
                 },
                 MonitorDesc {
                     name: "DISPLAY2".into(),
@@ -6062,6 +6099,7 @@ mod tests {
                     is_virtual: true,
                     kind: crate::proto::VDISP_KIND_TEMP,
                     slot: 1,
+                    dpi_percent: 100, dpi_min_percent: 100, dpi_max_percent: 300,
                 },
                 MonitorDesc {
                     name: "DISPLAY3".into(),
@@ -6076,6 +6114,7 @@ mod tests {
                     is_virtual: true,
                     kind: crate::proto::VDISP_KIND_PERSISTENT,
                     slot: 2,
+                    dpi_percent: 100, dpi_min_percent: 100, dpi_max_percent: 300,
                 },
             ],
             windows: vec![

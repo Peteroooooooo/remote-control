@@ -379,9 +379,29 @@ pub fn track(conn: &Connection) {
     SESSIONS.lock().unwrap().push(conn.clone());
 }
 
-pub fn untrack(conn: &Connection) {
-    let id = conn.stable_id();
-    SESSIONS.lock().unwrap().retain(|c| c.stable_id() != id);
+pub async fn untrack(conn: &Connection, privacy: &crate::privacy::PrivacyController) {
+    let idle = {
+        let mut sessions = SESSIONS.lock().unwrap();
+        sessions.retain(|c| c.stable_id() != conn.stable_id());
+        sessions.is_empty()
+    };
+    if idle {
+        let privacy = privacy.clone();
+        if let Err(e) = tokio::task::spawn_blocking(move || privacy.restore_dpi_if_idle()).await {
+            log!("dpi: restore task failed: {e}");
+        }
+    }
+}
+
+// Keep admission, revocation and the last-session restore ordered with the actual OS write.
+pub(crate) fn with_dpi_session(sid: Option<usize>, f: impl FnOnce() -> Result<()>) -> Result<()> {
+    let sessions = SESSIONS.lock().unwrap();
+    let allowed = match sid {
+        Some(id) => sessions.iter().any(|c| c.stable_id() == id && c.close_reason().is_none()),
+        None => sessions.is_empty(),
+    };
+    if allowed { f()?; }
+    Ok(())
 }
 
 /// The viewer's first message, read by the core before admitting it.
@@ -446,7 +466,7 @@ pub async fn session(
         &mut disconnect_grace,
     )
     .await;
-    SESSIONS.lock().unwrap().retain(|c| c.stable_id() != id);
+    untrack(&conn, &privacy).await;
     if private_child { return r; }
     let disconnect = PEER_SESSIONS.lock().unwrap().unregister(id, &peer_id);
     if let Some(lock_on_disconnect) = disconnect {
@@ -764,6 +784,9 @@ async fn stream(
             let mut private = needs_private_target;
             while let Some(mut m) = wrx.recv().await {
                 if let Msg::Info { streaming, .. } = &mut m { streaming.multi_touch_supported = !read_only; }
+                if read_only && let Msg::Monitors { list, .. } = &mut m {
+                    for screen in list { screen.dpi_min_percent = 0; screen.dpi_max_percent = 0; }
+                }
                 if !crate::monitors::publish_after_privacy(&m, &mut private) { continue; }
                 tx.notify_ctrl();
                 if send.write_all(&m.encode()).await.is_err() {
@@ -1528,6 +1551,18 @@ async fn control_loop(
                         let _ = wtx.send(Msg::Windows { list });
                     }
                 }
+            }
+            Msg::SetMonitorDpi { monitor_id, dpi_percent } if !read_only => {
+                let Some(m) = crate::monitors::snapshot(&sh.monitors).into_iter().find(|m| m.id == monitor_id)
+                    else { continue; };
+                if !shared_services && sh.monitors.active_id().as_deref() != Some(monitor_id.as_str()) { continue; }
+                let (p, peer, sh) = (privacy.clone(), peer_id.to_owned(), sh.clone());
+                let (result, roster) = tokio::task::spawn_blocking(move || {
+                    let result = p.set_display_dpi(&m, dpi_percent, &peer, session_id);
+                    (result, crate::monitors::refresh_after_change(&sh.monitors))
+                }).await?;
+                if let Err(e) = result { let _ = wtx.send(Msg::VirtualDisplayError { message: format!("{e:#}") }); }
+                let _ = wtx.send(roster);
             }
             Msg::VirtualDisplayCreate { width, height, hz, dpi_percent, auto } if shared_services => {
                 if read_only {
