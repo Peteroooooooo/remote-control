@@ -13,7 +13,7 @@
 //! frame rate is that screen's refresh rate (at most `AUTO_FPS_MAX`); the
 //! host sends no more frames than its own screen shows.
 
-use std::{path::PathBuf, sync::Mutex};
+use std::{collections::BTreeMap, path::PathBuf, sync::Mutex};
 
 use tokio::sync::mpsc::UnboundedSender;
 use windows::{
@@ -312,6 +312,7 @@ pub struct VdisplayPref {
     pub lock_on_disconnect: bool,
     pub remember_vdisplays: bool,
     pub remembered_vdisplays: Vec<VdisplaySpec>,
+    pub monitor_dpi: BTreeMap<String, u16>,
 }
 
 impl Default for VdisplayPref {
@@ -327,6 +328,7 @@ impl Default for VdisplayPref {
             lock_on_disconnect: false,
             remember_vdisplays: false,
             remembered_vdisplays: Vec::new(),
+            monitor_dpi: BTreeMap::new(),
         }
     }
 }
@@ -364,8 +366,9 @@ fn format_remembered_vdisplays(specs: &[VdisplaySpec]) -> String {
 fn format_vdisp_pref_line(device: &str, p: &VdisplayPref) -> String {
     let clean_id = p.last_display_id.replace(['\t', '\r', '\n'], "");
     let remembered = format_remembered_vdisplays(&p.remembered_vdisplays);
+    let dpi = serde_json::to_string(&p.monitor_dpi).expect("string keys and integer values");
     format!(
-        "{device}\t{clean_id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{remembered}",
+        "{device}\t{clean_id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{remembered}\t{dpi}",
         p.has_auto as u8,
         p.auto_mode as u8,
         p.custom_w,
@@ -399,6 +402,7 @@ fn parse_vdisp_pref_line(line: &str) -> Option<(&str, VdisplayPref)> {
             lock_on_disconnect: f.get(8).is_some_and(|s| *s == "1"),
             remember_vdisplays: f.get(9).is_some_and(|s| *s == "1"),
             remembered_vdisplays: f.get(10).map(|s| parse_remembered_vdisplays(s)).unwrap_or_default(),
+            monitor_dpi: f.get(11).and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default(),
         },
     ))
 }
@@ -474,10 +478,6 @@ pub fn build_vdisp_hello(device: &str, read_only: bool) -> VdisplayHello {
         read_only,
         auto_privacy: pref.auto_privacy,
     }
-}
-
-pub fn auto_privacy() -> bool {
-    current_device_id().is_some_and(|dev| vdisp_pref(&dev).auto_privacy)
 }
 
 pub fn toggle_auto_privacy() -> bool {
@@ -724,6 +724,7 @@ mod tests {
             assert_eq!(dev, "peer");
             assert!(!p.remember_vdisplays);
             assert!(p.remembered_vdisplays.is_empty());
+            assert!(p.monitor_dpi.is_empty());
         }
 
         let specs = vec![
@@ -734,6 +735,7 @@ mod tests {
             last_display_id: "id-1".into(),
             remember_vdisplays: true,
             remembered_vdisplays: specs.clone(),
+            monitor_dpi: BTreeMap::from([("panel\\with\ttab".into(), 225)]),
             ..Default::default()
         };
         let line = format_vdisp_pref_line("peer", &pref);

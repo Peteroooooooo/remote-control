@@ -5,6 +5,8 @@
 //! primary physical display (or first virtual display on a headless host) when gone.
 
 use std::{
+    collections::BTreeMap,
+    path::Path,
     sync::{Arc, Mutex, atomic::AtomicBool},
     time::{Duration, Instant},
 };
@@ -31,7 +33,7 @@ use crate::{
     gpu::Gpu,
     log,
     proto::{MonitorDesc, Msg, VDISP_KIND_NONE},
-    vdisplay::{DisplayKind, VirtualDisplayManager},
+    vdisplay::{self, ActivePath, DisplayKind, VirtualDisplayManager},
 };
 
 /// How often the capture loop looks for added, removed or changed displays.
@@ -317,7 +319,12 @@ fn is_attaching_unregistered_output(
 /// Displays attached to the desktop: physical displays first (left-to-right),
 /// followed by our managed virtual displays ordered by slot.
 fn enumerate(vdisp: Option<&VirtualDisplayManager>) -> Result<Vec<Found>> {
-    let vlist = vdisp.map(|m| m.list_live()).unwrap_or_default();
+    let paths = vdisplay::list_active_paths_result();
+    let vlist = vdisp.map(|m| match &paths {
+        Ok(paths) => m.list_live_with_paths(paths),
+        Err(_) => m.list(),
+    }).unwrap_or_default();
+    let paths = paths.unwrap_or_default();
     let attaching_names = vdisp.map(|m| m.attaching_device_names()).unwrap_or_default();
     let mut found = Vec::new();
     unsafe {
@@ -344,10 +351,15 @@ fn enumerate(vdisp: Option<&VirtualDisplayManager>) -> Result<Vec<Found>> {
                         continue;
                     }
                     let queried_hz = query_refresh_hz(&name);
+                    let path = ActivePath::unique(&paths, &name);
+                    let physical_id = if vd.is_none() { path.and_then(ActivePath::physical_id) } else { None };
+                    let (dpi_percent, dpi_min_percent, dpi_max_percent) = path
+                        .filter(|_| vd.is_some() || physical_id.is_some()).and_then(ActivePath::dpi).unwrap_or_default();
                     let desc = if let Some(vd) = vd {
                         MonitorDesc {
                             name,
                             id: vd.id.clone(),
+                            dpi_percent, dpi_min_percent, dpi_max_percent,
                             x: r.left,
                             y: r.top,
                             width: (r.right - r.left).max(0) as u32,
@@ -361,7 +373,8 @@ fn enumerate(vdisp: Option<&VirtualDisplayManager>) -> Result<Vec<Found>> {
                         }
                     } else {
                         MonitorDesc {
-                            id: name.clone(),
+                            id: physical_id.unwrap_or_else(|| name.clone()),
+                            dpi_percent, dpi_min_percent, dpi_max_percent,
                             name,
                             x: r.left,
                             y: r.top,
@@ -651,6 +664,77 @@ pub fn open_with_gpu(sel: &Selection, cached_gpu: &mut Option<Gpu>) -> Result<(I
     }
 }
 
+type DpiOriginals = BTreeMap<String, u16>;
+
+fn read_dpi_originals(file: &Path) -> Result<DpiOriginals> {
+    match std::fs::read(file) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn save_dpi_originals(file: &Path, originals: &DpiOriginals) -> Result<()> {
+    if originals.is_empty() {
+        match std::fs::remove_file(file) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    } else {
+        crate::store::write_atomic(file, &serde_json::to_vec(originals)?)
+    }
+}
+
+// Called under the privacy and virtual-display operation locks.
+pub(crate) fn change_dpi(m: &MonitorDesc, percent: u16, file: &Path, vd: &VirtualDisplayManager) -> Result<()> {
+    let paths = vdisplay::list_active_paths();
+    let path = ActivePath::unique(&paths, &m.name).context("Display is absent or cloned")?;
+    if m.is_virtual { return vd.set_virtual_dpi(&m.id, path, percent); }
+    if path.physical_id().as_deref() != Some(m.id.as_str()) { bail!("Physical display changed"); }
+    let (current, min, max) = path.dpi().context("Windows scaling unavailable")?;
+    if percent != 0 && (!(min..=max).contains(&percent) || !crate::proto::DPI_SCALE_STEPS.contains(&percent)) {
+        bail!("Unsupported Windows scaling: {percent}%");
+    }
+    change_physical_dpi(file, &m.id, current, percent, |target| path.apply_dpi(target, current, Some(&m.id)))
+}
+
+fn change_physical_dpi(file: &Path, id: &str, current: u16, percent: u16, apply: impl FnOnce(u16) -> Result<()>) -> Result<()> {
+    let mut originals = read_dpi_originals(file)?;
+    if percent == 0 {
+        if let Some(original) = originals.remove(id) {
+            apply(original)?;
+            save_dpi_originals(file, &originals)?;
+        }
+    } else if percent != current {
+        if let std::collections::btree_map::Entry::Vacant(e) = originals.entry(id.to_owned()) {
+            e.insert(current);
+            save_dpi_originals(file, &originals)?;
+        }
+        apply(percent)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn restore_all_physical_dpi(file: &Path) -> Result<()> {
+    let mut originals = read_dpi_originals(file)?;
+    if originals.is_empty() { return Ok(()); }
+    let paths = vdisplay::list_active_paths();
+    let before = originals.len();
+    for path in &paths {
+        if ActivePath::unique(&paths, &path.device_name).is_none() { continue; }
+        if let Some(id) = path.physical_id() && let Some(original) = originals.get(&id)
+            && let Some((current, _, _)) = path.dpi() {
+            match path.apply_dpi(*original, current, Some(&id)) {
+                Ok(()) => { originals.remove(&id); }
+                Err(e) => log!("dpi: retaining original scale for {}: {e:#}", path.device_name),
+            }
+        }
+    }
+    if originals.len() != before { save_dpi_originals(file, &originals)?; }
+    Ok(())
+}
+
 /// The list for the viewer, with the streamed display index.
 pub fn message(sel: &Selection) -> Msg {
     let s = sel.0.lock().unwrap();
@@ -757,10 +841,27 @@ mod tests {
     use super::*;
     use crate::proto::VDISP_KIND_TEMP;
 
+    #[test]
+    fn physical_dpi_keeps_first_scale_until_restoration_is_confirmed() {
+        let file = std::env::temp_dir().join(format!("rc-dpi-{}-{}.json", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        for (current, selected) in [(125, 150), (150, 200)] {
+            change_physical_dpi(&file, "screen", current, selected, |target| {
+                assert_eq!(target, selected);
+                assert_eq!(read_dpi_originals(&file)?["screen"], 125);
+                Ok(())
+            }).unwrap();
+        }
+        assert!(change_physical_dpi(&file, "screen", 200, 0, |_| bail!("disconnected")).is_err());
+        change_physical_dpi(&file, "screen", 200, 0, |target| { assert_eq!(target, 125); Ok(()) }).unwrap();
+        assert!(!file.exists());
+    }
+
     fn mon(name: &str, x: i32, primary: bool) -> MonitorDesc {
         MonitorDesc {
             name: name.into(),
             id: name.into(),
+            dpi_percent: 0, dpi_min_percent: 0, dpi_max_percent: 0,
             x,
             y: 0,
             width: 1920,
@@ -778,6 +879,7 @@ mod tests {
         MonitorDesc {
             name: name.into(),
             id: id.into(),
+            dpi_percent: 0, dpi_min_percent: 0, dpi_max_percent: 0,
             x: 1920,
             y: 0,
             width: 2400,

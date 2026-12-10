@@ -778,6 +778,13 @@ class RcViewModel : ViewModel(), NativeCallback {
         ioExecutor.execute { RcNative.nativeSetLockOnDisconnect(devId, next) }
     }
 
+    fun setMonitorDpi(id: String, dpi: Int) {
+        val generation = sessionGen.get()
+        ioExecutor.execute {
+            if (sessionGen.get() == generation) RcNative.nativeSetMonitorDpi(id, dpi)
+        }
+    }
+
     fun selectMonitor(index: Int) {
         if (_ui.value.currentMonitorIndex != index) {
             if (_ui.value.hostSupportsMultiTouch) sendTouchFrame(IntArray(0))
@@ -1411,6 +1418,10 @@ class RcViewModel : ViewModel(), NativeCallback {
                     isVirtual = o.optBoolean("is_virtual", false),
                     kind = o.optInt("kind", 0),
                     slot = o.optInt("slot", 0),
+                    dpiPercent = o.optInt("dpi_percent"),
+                    dpiSteps = o.optJSONArray("dpi_steps")?.let { steps ->
+                        List(steps.length()) { steps.getInt(it) }
+                    }.orEmpty(),
                 ),
             )
         }
@@ -1683,6 +1694,9 @@ class RcViewModel : ViewModel(), NativeCallback {
             customHz = o.optInt("custom_hz", 60),
             autoPrivacy = o.optBoolean("auto_privacy", false),
             lockOnDisconnect = o.optBoolean("lock_on_disconnect", false),
+            monitorDpi = o.optJSONObject("monitor_dpi")?.let { values ->
+                values.keys().asSequence().associateWith { values.getInt(it) }
+            }.orEmpty(),
         )
         _ui.update { st ->
             maybeAutoOpenNoDisplay(st.copy(vdisplayPref = pref))

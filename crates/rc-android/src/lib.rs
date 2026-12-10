@@ -802,6 +802,18 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeToggleHos
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetMonitorDpi(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    id: JString<'_>,
+    dpi: jint,
+) {
+    if let (Some(eng), Ok(dpi)) = (get_engine(), u16::try_from(dpi)) {
+        eng.set_monitor_dpi(jstr(&mut env, id), dpi);
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSelectMonitor(
     _env: JNIEnv<'_>,
     _cls: JClass<'_>,

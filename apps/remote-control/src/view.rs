@@ -1,6 +1,7 @@
 //! `remote-control view <id>`: connects to a host and shows its screen in a window.
 
 use std::{
+    collections::HashSet,
     net::SocketAddr,
     path::PathBuf,
     sync::{
@@ -28,7 +29,7 @@ use crate::{
     mf::{self, Codec},
     net,
     present::{Presenter, is_minimized},
-    proto::{CAN_HEVC, CAN_HEVC444, HostStats, Msg, read_msg},
+    proto::{CAN_HEVC, CAN_HEVC444, HostStats, MonitorDesc, Msg, read_msg},
     stats::{now_us, percentile},
     toolbar,
     video_rx::{self, Delivered, FrameQueue, RxCounters},
@@ -771,6 +772,7 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
                 is_virtual: false,
                 kind: 0,
                 slot: 0,
+                dpi_percent: 150, dpi_min_percent: 100, dpi_max_percent: 300,
             },
             crate::proto::MonitorDesc {
                 name: "DISPLAY2".into(),
@@ -785,6 +787,7 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
                 is_virtual: true,
                 kind: crate::proto::VDISP_KIND_TEMP,
                 slot: 1,
+                dpi_percent: 100, dpi_min_percent: 100, dpi_max_percent: 300,
             },
         ]
     };
@@ -892,6 +895,7 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
                         is_virtual: true,
                         kind: if auto { crate::proto::VDISP_KIND_AUTO } else { crate::proto::VDISP_KIND_TEMP },
                         slot: mons.len() as u8,
+                        dpi_percent: 100, dpi_min_percent: 100, dpi_max_percent: 300,
                     });
                     idx = mons.len() - 1;
                     window::set_no_display(false);
@@ -1581,6 +1585,43 @@ async fn watch_public_pause(ep: Endpoint, conn: Connection, mut paused: tokio::s
     }
 }
 
+// Monitors may arrive before this attempt is selected as the control writer.
+struct DpiRestore {
+    device: Option<String>,
+    seen: HashSet<String>,
+    early: Option<Vec<MonitorDesc>>,
+}
+
+impl DpiRestore {
+    fn first_reports<'a>(&mut self, list: &'a [MonitorDesc]) -> Vec<&'a MonitorDesc> {
+        if self.device.is_none() { return Vec::new(); }
+        if let Some(early) = &mut self.early {
+            list.clone_into(early);
+            return Vec::new();
+        }
+        list.iter().filter(|m| m.dpi_percent != 0 && !m.id.is_empty()
+            && !self.seen.contains(&m.id) && self.seen.insert(m.id.clone())).collect()
+    }
+
+    fn observe(&mut self, list: &[MonitorDesc], ctrl: &CtrlTx) {
+        let new = self.first_reports(list);
+        if new.is_empty() { return; }
+        // Another window can change or clear a preference before this screen appears.
+        let saved = crate::quality::vdisp_pref(self.device.as_deref().unwrap()).monitor_dpi;
+        for m in new {
+            if let Some(&dpi) = saved.get(&m.id)
+                && dpi != m.dpi_percent && window::supports_dpi(m, dpi)
+            {
+                let _ = ctrl.send(Msg::SetMonitorDpi { monitor_id: m.id.clone(), dpi_percent: dpi });
+            }
+        }
+    }
+
+    fn connected(&mut self, ctrl: &CtrlTx) {
+        if let Some(early) = self.early.take() { self.observe(&early, ctrl); }
+    }
+}
+
 fn spawn_ctrl_read(
     rt: &tokio::runtime::Handle,
     sh: Arc<Shared>,
@@ -1588,7 +1629,11 @@ fn spawn_ctrl_read(
     clip: Option<Arc<ClipSync>>,
     info_tx: mpsc::UnboundedSender<(u32, u32, String)>,
     pause_route: Option<(Endpoint, Connection)>,
-) -> (AbortHandle, Arc<AtomicBool>) {
+    input: bool,
+) -> (AbortHandle, Arc<AtomicBool>, Arc<Mutex<DpiRestore>>) {
+    let device = input.then(crate::quality::current_device_id).flatten();
+    let dpi = Arc::new(Mutex::new(DpiRestore { device, seen: HashSet::new(), early: Some(Vec::new()) }));
+    let reader_dpi = dpi.clone();
     // The ack must belong to this exact reader, never a failed/replaced attempt.
     let lock_keys = Arc::new(AtomicBool::new(false));
     let ack = lock_keys.clone();
@@ -1665,7 +1710,10 @@ fn spawn_ctrl_read(
                             log!("display {pin} is gone; closing this window");
                             window::disconnect();
                         }
-                        _ => window::set_monitors(current as usize, &list),
+                        _ => {
+                            reader_dpi.lock().unwrap().observe(&list, &sh.ctrl);
+                            window::set_monitors(current as usize, &list);
+                        }
                     }
                     publish_popout_scope(false);
                 }
@@ -1747,7 +1795,7 @@ fn spawn_ctrl_read(
         }
     })
     .abort_handle();
-    (task, lock_keys)
+    (task, lock_keys, dpi)
 }
 
 fn spawn_watchdog(rt: &tokio::runtime::Handle, sh: Arc<Shared>, conn: Connection) -> AbortHandle {
@@ -2033,7 +2081,7 @@ fn run_connected(
                     primary.then(|| audio_tx.clone()),
                 ))
                 .abort_handle();
-            let (r_handle, lock_keys) = spawn_ctrl_read(rt.handle(), sh.clone(), recv, clip, info_tx, route.public_pause_route(&conn));
+            let (r_handle, lock_keys, dpi) = spawn_ctrl_read(rt.handle(), sh.clone(), recv, clip, info_tx, route.public_pause_route(&conn), !a.view_only);
             let v_handle = rt
                 .spawn(video_rx::run(conn.clone(), frames.clone(), plain_tx.clone(), counters.clone(), make_sim(a), primary.then(|| audio_tx.clone())));
             let asked = Instant::now();
@@ -2068,6 +2116,7 @@ fn run_connected(
                     *sh.active_conn.lock().unwrap() = conn.clone();
                     *sh.last_heard.lock().unwrap() = Instant::now();
                     let _ = writer_tx.send(Some((send, lock_keys.load(Ordering::Acquire))));
+                    dpi.lock().unwrap().connected(&sh.ctrl);
                     if window::privacy_allowed() && !window::detached() {
                         let _ = sh.ctrl.send(Msg::SetLockOnDisconnect {
                             on: crate::quality::lock_on_disconnect(),
@@ -2439,7 +2488,7 @@ fn run_connected(
                         primary.then(|| audio_tx.clone()),
                     ))
                     .abort_handle();
-                    let (new_read, lock_keys) = spawn_ctrl_read(&rt_handle, sh.clone(), new_recv, new_clip, info_tx, route.public_pause_route(&new_conn));
+                    let (new_read, lock_keys, dpi) = spawn_ctrl_read(&rt_handle, sh.clone(), new_recv, new_clip, info_tx, route.public_pause_route(&new_conn), !view_only);
                     let start_video = || tokio::spawn(video_rx::run(new_conn.clone(), frames.clone(), plain_tx.clone(),
                         counters.clone(), (sim_loss > 0.0).then(|| crate::lossim::LossSim::new(sim_loss, sim_burst, now_us() ^ 0x9E37_79B9_7F4A_7C15)),
                         primary.then(|| audio_tx.clone())));
@@ -2483,7 +2532,7 @@ fn run_connected(
                             frames.wake();
                         }
                         let running = new_video.take().unwrap_or_else(start_video);
-                        reconnected = Some((new_conn, new_send, new_read, running, new_uni, lock_keys.load(Ordering::Acquire)));
+                        reconnected = Some((new_conn, new_send, new_read, running, new_uni, lock_keys.load(Ordering::Acquire), dpi));
                         break;
                     }
                     new_read.abort();
@@ -2514,7 +2563,7 @@ fn run_connected(
                     }
                     return;
                 }
-                let Some((new_conn, new_send, new_read, new_video, new_uni, lock_keys)) = reconnected else {
+                let Some((new_conn, new_send, new_read, new_video, new_uni, lock_keys, dpi)) = reconnected else {
                     if !sh.quit.load(Ordering::Relaxed) && !wstate.closed.load(Ordering::Relaxed) {
                         log!("reconnect timed out after {} s", REJOIN_FOR.as_secs());
                         status(&format!("closed\t{}", tr("重连超时", "Reconnect timed out")));
@@ -2530,6 +2579,7 @@ fn run_connected(
                 audio_reset.store(true, Ordering::Release);
                 *sh.active_conn.lock().unwrap() = new_conn.clone();
                 let _ = writer_tx.send(Some((new_send, lock_keys)));
+                dpi.lock().unwrap().connected(&sh.ctrl);
                 if window::privacy_allowed() && !window::detached() {
                     let _ = sh.ctrl.send(Msg::SetLockOnDisconnect {
                         on: crate::quality::lock_on_disconnect(),
@@ -3628,6 +3678,21 @@ mod tests {
             buf = &buf[4 + len..];
         }
         out
+    }
+
+    #[test]
+    fn monitor_dpi_applies_once_after_writer_selection_and_on_hotplug() {
+        let mut restore = DpiRestore { device: Some("host".into()), seen: HashSet::new(), early: Some(Vec::new()) };
+        let mon = |id: &str, dpi| MonitorDesc {
+            id: id.into(), dpi_percent: dpi, dpi_min_percent: 100, dpi_max_percent: 300, ..Default::default()
+        };
+        assert!(restore.first_reports(&[mon("a", 150)]).is_empty());
+        let early = restore.early.take().unwrap();
+        assert_eq!(restore.first_reports(&early)[0].id, "a");
+        assert!(restore.first_reports(&[mon("a", 125), mon("b", 0)]).is_empty());
+        assert_eq!(restore.first_reports(&[mon("a", 150), mon("b", 100)])[0].id, "b");
+        restore.device = None;
+        assert!(restore.first_reports(&[mon("c", 100)]).is_empty());
     }
 
     #[test]
