@@ -41,6 +41,7 @@ use std::collections::HashMap;
 use anyhow::{Context, Result, anyhow, bail};
 use iroh::{Endpoint, EndpointId, RelayConfig, RelayUrl, SecretKey, Watcher, endpoint::Connection};
 use rc_ident::{
+    batch_code::BatchCode,
     conn_code::{ConnCode, Find},
     relay_code::RelayCode,
 };
@@ -335,6 +336,8 @@ struct St {
     store: Store,
     peers: BTreeMap<EndpointId, Peer>,
     codes: Vec<Issued>,
+    batch: Option<crate::batch::ActiveBatch>,
+    pending_enrolls: crate::batch::PendingEnrolls,
     /// The confirmation popup is up, for this device.
     asking: Option<String>,
     hosting: Option<Hosting>,
@@ -746,7 +749,7 @@ impl Shared {
         if self.is_stopped() {
             return false;
         }
-        if st.store.devices.iter().any(|d| d.id == *id) {
+        if st.store.devices.iter().any(|d| d.id == *id) || st.pending_enrolls.entries.contains_key(id) {
             return true;
         }
         let Some(p) = st.peers.get(id) else { return false };
@@ -827,8 +830,9 @@ impl Shared {
 
     /// Removes `id` from the device list or active temporary peers and tells
     /// it to forget this computer too.
-    fn drop_guest(self: &Arc<Self>, id: EndpointId, why: &str) -> bool {
+    fn drop_guest(self: &Arc<Self>, id: EndpointId, why: &str) -> Result<bool> {
         let mut st = self.st.lock().unwrap();
+        let cancelled = self.clear_pending(&mut st, &id)?;
         let deleted = if st.store.forget(&id) {
             log!("{why}: deleted {} from the device list", id.fmt_short());
             true
@@ -861,7 +865,7 @@ impl Shared {
             }
             self.ensure(&mut st, id);
         }
-        deleted
+        Ok(deleted || cancelled)
     }
 
     /// Replaces this computer's guest list on `relay` (its addresses),
@@ -1014,7 +1018,8 @@ impl Shared {
     fn dial_plan(&self, st: &St, id: &EndpointId, round: u32) -> (Vec<SocketAddr>, Vec<RelayUrl>) {
         let p = st.peers.get(id);
         let d = st.store.devices.iter().find(|d| d.id == *id);
-        let mut addrs: Vec<SocketAddr> = Vec::new();
+        let pending = st.pending_enrolls.code(id);
+        let mut addrs: Vec<SocketAddr> = pending.map(|c| c.addrs.clone()).unwrap_or_default();
         if let Some(p) = p {
             if let Some((a, _)) = p.lan.filter(|_| p.on_lan()) {
                 addrs.push(a);
@@ -1028,12 +1033,19 @@ impl Shared {
         let mut seen = BTreeSet::new();
         addrs.retain(|a| seen.insert(*a));
         // A LAN-only temporary peer stays on the LAN; never dial it via relays.
-        if d.is_none() && p.is_some_and(|p| p.met == Some(Met::Lan)) {
+        if pending.is_none() && d.is_none() && p.is_some_and(|p| p.met == Some(Met::Lan)) {
             addrs.retain(|a| net::is_lan(a.ip()));
             return (addrs, Vec::new());
         }
         let public_ok = st.settings.public_relays;
         let mut relays: Vec<RelayUrl> = Vec::new();
+        if let Some(c) = pending {
+            match &c.find {
+                Find::Relay(urls) => relays.extend(urls.iter().filter(|u| public_ok || net::public_index(u).is_none()).cloned()),
+                Find::Public(n) if public_ok => relays.extend(net::public_relay(*n)),
+                _ => {}
+            }
+        }
         let home: Vec<RelayUrl> = match p.map(|p| &p.home).filter(|h| !h.is_empty()) {
             Some(h) => h.clone(),
             None => d.map(|d| d.relays.clone()).unwrap_or_default(),
@@ -1314,7 +1326,53 @@ impl Shared {
         p.wan_hints = Some(MeetWanHints { source: conn.weak_handle(), received: Instant::now(), last_probe, addrs });
     }
 
+    fn clear_pending(&self, st: &mut St, id: &EndpointId) -> Result<bool> {
+        if !st.pending_enrolls.entries.contains_key(id) { return Ok(false); }
+        let mut next = st.pending_enrolls.clone();
+        next.remove(id);
+        next.save(&crate::batch::pending_path(&self.opts.key))?;
+        st.pending_enrolls = next;
+        Ok(true)
+    }
+
+    // Only called for the authenticated reply to the exact BatchEnroll request.
+    fn confirm_pending(&self, st: &mut St, id: EndpointId) -> Result<()> {
+        let code = st.pending_enrolls.code(&id).context("no pending enrollment")?;
+        let addrs = code.addrs.clone();
+        let relays: Vec<RelayUrl> = match &code.find {
+            Find::Relay(urls) => urls.iter().filter(|u| st.settings.public_relays || net::public_index(u).is_none()).cloned().collect(),
+            Find::Public(n) if st.settings.public_relays => net::public_relay(*n).into_iter().collect(),
+            _ => vec![],
+        };
+        let previous = st.store.devices.iter().find(|d| d.id == id).cloned();
+        let d = st.store.add(id);
+        d.auto_accept = true;
+        d.tell = false;
+        for a in addrs { if !d.addrs.contains(&a) { d.addrs.push(a); } }
+        for u in relays { if !d.relays.contains(&u) { d.relays.push(u); } }
+        if let Err(e) = st.store.save() {
+            st.store.remove(&id);
+            if let Some(d) = previous { st.store.devices.push(d); }
+            return Err(e);
+        }
+        self.clear_pending(st, &id)?;
+        Ok(())
+    }
+
     fn hello(&self, st: &St, id: &EndpointId) -> (Msg, u8) {
+        if let Some(token) = st.pending_enrolls.get(id) {
+            return (
+                Msg::BatchEnroll {
+                    name: st.settings.shown_name(),
+                    home: url_list(&self.home_list(st)),
+                    token,
+                    platform: proto::PLATFORM_PC,
+                    form: discovery::local_device_form(),
+                    version: crate::update::APP_VERSION.to_string(),
+                },
+                meet::EVENT_NONE,
+            );
+        }
         let event = self.wish(st, id);
         let home = url_list(&self.home_list(st));
         let token = st.peers.get(id).and_then(|p| p.token);
@@ -1491,6 +1549,10 @@ impl Shared {
                     }
                 }
             }
+            meet::REFUSE_BATCH_EXPIRED | meet::REFUSE_BATCH_FULL | meet::REFUSE_BATCH_INVALID => {
+                let prefix = crate::i18n::tr("批量注册失败：", "Batch enrollment failed: ");
+                self.notice(st, format!("{prefix}{}", meet::refusal_text(reason)));
+            }
             _ => {
                 if st.store.get(id).is_none()
                     && let Some(p) = st.peers.get_mut(id)
@@ -1651,6 +1713,87 @@ impl Shared {
         drop(st);
         self.changed();
         w
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_batch_enroll(
+        self: &Arc<Self>,
+        from: EndpointId,
+        name: String,
+        home: String,
+        token: [u8; 16],
+        platform: u8,
+        form: u8,
+        version: String,
+    ) -> Result<Msg> {
+        let mut st = self.st.lock().unwrap();
+        let clean_name = clean(&name);
+        let refuse = |reason| Ok(Msg::MeetRefuse { reason });
+        if from == self.me || st.store.is_forgotten(&from) {
+            return refuse(meet::REFUSE_BATCH_INVALID);
+        }
+        let path = crate::batch::batch_path(&self.opts.key);
+        let recover_listed = st.batch.as_ref().and_then(|b| b.in_flight).is_some_and(|id| st.store.get(&id).is_some());
+        let known = st.store.get(&from).is_some();
+        let Some(batch) = st.batch.as_mut() else { return refuse(meet::REFUSE_BATCH_INVALID) };
+        batch.reconcile(&path, recover_listed)?;
+        let newly_enrolled = match batch.try_redeem(from, &token, rc_ident::proof::unix_now()) {
+            Ok(false) if !known => return refuse(meet::REFUSE_BATCH_INVALID), // deleted after successful enrollment
+            Ok(newly) => newly,
+            Err(reason) => return refuse(reason),
+        };
+        if newly_enrolled {
+            batch.in_flight = Some(from);
+            if let Err(e) = batch.save(&path) {
+                batch.enrolled.pop();
+                batch.in_flight = None;
+                return Err(e);
+            }
+        }
+        let home_urls = relay_urls(&home);
+        let previous = st.store.get(&from).cloned();
+        let d = st.store.add(from); // new devices require consent; do not overwrite existing manual grants or nicknames
+        if d.name.is_empty() { d.name.clone_from(&clean_name); }
+        if !home_urls.is_empty() { d.relays.clone_from(&home_urls); }
+        if previous.as_ref() != Some(d)
+            && let Err(e) = st.store.save()
+        {
+            st.store.remove(&from);
+            if let Some(d) = previous { st.store.devices.push(d); }
+            return Err(e); // no ACK: the journal repairs the incomplete reservation on the next attempt
+        }
+        if let Some(batch) = st.batch.as_mut() { batch.reconcile(&path, true)?; }
+        {
+            let p = st.peers.entry(from).or_insert_with(Peer::new);
+            if !clean_name.is_empty() {
+                p.name = clean_name.clone();
+            }
+            if !home_urls.is_empty() {
+                p.home = home_urls;
+            }
+            if !version.is_empty() {
+                p.version = version;
+            }
+            p.ask = Ask::None;
+            p.say_no = false;
+        }
+        self.said_platform(&mut st, &from, platform, form);
+        if st.peers.get(&from).is_none_or(|p| !p.running || p.conn.is_none()) {
+            self.ensure(&mut st, from);
+        }
+        log!("{} ({clean_name}) batch-enrolled (newly={newly_enrolled})", from.fmt_short());
+        let w = Msg::MeetWelcome {
+            name: st.settings.shown_name(),
+            home: url_list(&self.home_list(&st)),
+            event: meet::EVENT_NONE,
+            platform: proto::PLATFORM_PC,
+            form: discovery::local_device_form(),
+            version: crate::update::APP_VERSION.to_string(),
+            direct_wan_candidates: Vec::new(),
+        };
+        drop(st);
+        self.changed();
+        Ok(w)
     }
 }
 
@@ -1899,11 +2042,18 @@ impl Node {
                 lobby_was_open = true;
             }
         }
+        let batch_path = crate::batch::batch_path(&opts.key);
+        let batch = crate::batch::ActiveBatch::load(&batch_path).filter(|b|
+            BatchCode::decode(&b.code_text).is_ok_and(|c| c.controller == me && b.token_matches(&c.token))
+        );
+        let pending_enrolls = crate::batch::PendingEnrolls::load(&crate::batch::pending_path(&opts.key));
         let st = St {
             settings,
             store,
             peers,
             codes,
+            batch,
+            pending_enrolls,
             asking: None,
             hosting: None,
             lobby_seen,
@@ -1966,6 +2116,7 @@ impl Node {
             // a burst): devices met before first, deleted ones last.
             let mut st = sh.st.lock().unwrap();
             let mut ids: Vec<EndpointId> = st.peers.keys().copied().collect();
+            ids.extend(st.pending_enrolls.entries.keys().copied());
             ids.extend(st.store.devices.iter().map(|d| d.id).filter(|id| !st.store.is_forgotten(id)));
             ids.extend(st.store.devices.iter().map(|d| d.id).filter(|id| st.store.is_forgotten(id)));
             let mut seen = BTreeSet::new();
@@ -2176,15 +2327,34 @@ impl Node {
             "log" => self.log_tail(f.get(1).and_then(|n| n.parse().ok()).unwrap_or(200)),
             // A new CLI must not fall back to the old, unguarded `code` request.
             "code" | "code-cli" => self.issue_code(),
+            "batch-code" => (|| -> Result<String> {
+                let ttl_hours: u64 = f
+                    .get(1)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.parse().context("bad ttl_hours"))
+                    .transpose()?
+                    .unwrap_or(crate::batch::DEFAULT_TTL_HOURS);
+                let max_devices: usize = f
+                    .get(2)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.parse().context("bad max_devices"))
+                    .transpose()?
+                    .unwrap_or(crate::batch::DEFAULT_MAX_DEVICES);
+                self.issue_batch_code(ttl_hours, max_devices, false)
+            })(),
+            "batch-code-reuse" => self.issue_batch_code(crate::batch::DEFAULT_TTL_HOURS, crate::batch::DEFAULT_MAX_DEVICES, true),
+            "batch-revoke" => self.revoke_batch_code(),
             "revoke" => self.revoke(f.get(1).copied().unwrap_or("")),
             "paste" => self.paste(f.get(1).copied().unwrap_or("")),
             "rename" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.rename(i, f.get(2).copied().unwrap_or(""))),
-            "remove" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.remove(i)),
-            "allow-device" => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i| {
+            "remove" => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i| self.remove(i)),
+            "batch-capable" => Ok(String::new()),
+            "allow-batch" if f.len() == 2 => self.allow_batch(f[1]),
+            "allow-device" if f.len() <= 4 => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i|
                 self.allow_device(i, f.get(2).copied().unwrap_or(""), f.get(3).copied().unwrap_or(""))
-            }),
-            "revoke-device" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.revoke_device(i)),
-            "auto" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.set_auto(i, f.get(2) == Some(&"1"))),
+            ),
+            "revoke-device" => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i| self.revoke_device(i)),
+            "auto" => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i| self.set_auto(i, f.get(2) == Some(&"1"))),
             "remember" => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i| self.remember(i)),
             "agree" => id(1).ok_or_else(|| anyhow!("bad id")).and_then(|i| self.agree(i)),
             "refuse" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.refuse(i)),
@@ -2382,6 +2552,16 @@ impl Node {
         for c in st.codes.iter().filter(|c| c.by.is_none() && !c.expired()) {
             out += &format!("code\t{}\t{}\t{}\n", hex(&c.token), c.made.elapsed().as_secs(), c.text);
         }
+        if let Some(b) = &st.batch {
+            let now = rc_ident::proof::unix_now();
+            out += &format!(
+                "batch\t{}\t{}\t{}\t{}\n",
+                b.enrolled.len(),
+                b.max_devices,
+                b.remaining_secs(now),
+                b.is_usable(now) as u8,
+            );
+        }
         let open = sh.lobby_open(&st);
         let mut rows: Vec<String> = Vec::new();
         for d in st.store.listed() {
@@ -2507,6 +2687,71 @@ impl Node {
         Ok(text)
     }
 
+    fn issue_batch_code(&self, ttl_hours: u64, max_devices: usize, reuse: bool) -> Result<String> {
+        if !(1..=crate::batch::MAX_TTL_HOURS).contains(&ttl_hours) {
+            bail!("ttl must be between 1 and {} hours", crate::batch::MAX_TTL_HOURS);
+        }
+        if !(1..=crate::batch::MAX_DEVICES_CAP).contains(&max_devices) {
+            bail!("max-devices must be between 1 and {}", crate::batch::MAX_DEVICES_CAP);
+        }
+        let mut st = self.sh.st.lock().unwrap();
+        let now = rc_ident::proof::unix_now();
+        let recover_listed = st.batch.as_ref().and_then(|b| b.in_flight).is_some_and(|id| st.store.get(&id).is_some());
+        if let Some(batch) = st.batch.as_mut() { batch.reconcile(&crate::batch::batch_path(&self.sh.opts.key), recover_listed)?; }
+        let existing = st.batch.as_ref().filter(|b| reuse && b.is_usable(now));
+        let token = if let Some(b) = existing { b.token } else {
+            let mut fresh = [0u8; 16];
+            getrandom::fill(&mut fresh).map_err(|e| anyhow!("random: {e}"))?;
+            fresh
+        };
+        let home = net::home_relay(&self.sh.ep());
+        let own: Vec<RelayUrl> = st.settings.relays.iter().flatten().cloned().collect();
+        let find = match home {
+            _ if !own.is_empty() => Find::Relay(own),
+            Some(h) if st.settings.public_relays || net::public_index(&h).is_none() => {
+                net::public_index(&h).map_or_else(|| Find::Relay(vec![h.clone()]), Find::Public)
+            }
+            _ => Find::Nowhere,
+        };
+        let code = BatchCode {
+            controller: self.sh.me,
+            token,
+            find,
+            addrs: code_addrs(&self.sh.ep()),
+        };
+        let text = code.encode();
+        if let Some(b) = existing {
+            if b.code_text != text {
+                let mut refreshed = b.clone();
+                refreshed.code_text.clone_from(&text);
+                refreshed.save(&crate::batch::batch_path(&self.sh.opts.key))?;
+                st.batch = Some(refreshed);
+            }
+            return Ok(text);
+        }
+        let batch = crate::batch::ActiveBatch {
+            token,
+            created_at: now,
+            expires_at: now + ttl_hours * 3600,
+            max_devices,
+            enrolled: Vec::new(),
+            in_flight: None,
+            code_text: text.clone(),
+        };
+        batch.save(&crate::batch::batch_path(&self.sh.opts.key))?;
+        st.batch = Some(batch);
+        log!("issued a batch enrollment code (ttl={ttl_hours}h, max_devices={max_devices}, {} addresses)", code.addrs.len());
+        Ok(text)
+    }
+
+    fn revoke_batch_code(&self) -> Result<String> {
+        let mut st = self.sh.st.lock().unwrap();
+        crate::batch::ActiveBatch::clear(&crate::batch::batch_path(&self.sh.opts.key))?;
+        st.batch = None;
+        log!("revoked active batch enrollment code");
+        Ok(String::new())
+    }
+
     fn revoke(&self, token: &str) -> Result<String> {
         let t = unhex8(token).ok_or_else(|| anyhow!("bad token"))?;
         let own = {
@@ -2524,6 +2769,12 @@ impl Node {
     /// A connection code someone sent: meet its sender.
     fn paste(&self, text: &str) -> Result<String> {
         let Some((code, _)) = ConnCode::find(text) else {
+            if BatchCode::find(text).is_some() || text.contains("rcb1") {
+                return Err(anyhow!("{}", crate::i18n::tr(
+                    "这是批量注册码，请通过 `remote-control set allow <注册码>` 或 deploy.toml 使用",
+                    "This is a batch enrollment code; use `remote-control set allow <code>` or deploy.toml",
+                )));
+            }
             if RelayCode::find(text).is_some() {
                 return Err(anyhow!("{}", crate::i18n::tr(
                     "这是中转码，请贴到「设置 → 自建中转」里",
@@ -2592,9 +2843,9 @@ impl Node {
 
     /// Deletes a device from the list, or a device met with a code; it is
     /// told (now, or when next reached) and forgets this computer too.
-    fn remove(&self, id: EndpointId) -> String {
-        self.sh.drop_guest(id, "deleted");
-        String::new()
+    fn remove(&self, id: EndpointId) -> Result<String> {
+        self.sh.drop_guest(id, "deleted")?;
+        Ok(String::new())
     }
 
     /// Authorizes `id` to control this computer without confirmation ("My PC"),
@@ -2604,6 +2855,7 @@ impl Node {
             return Err(anyhow!("cannot allow this device itself"));
         }
         let mut st = self.sh.st.lock().unwrap();
+        self.sh.clear_pending(&mut st, &id)?;
         let d = st.store.add(id);
         d.auto_accept = true;
         d.tell = true;
@@ -2627,8 +2879,29 @@ impl Node {
         Ok(id.fmt_short().to_string())
     }
 
+
+    fn allow_batch(&self, text: &str) -> Result<String> {
+        let code = BatchCode::decode(text).map_err(|_| anyhow!("invalid batch enrollment code"))?;
+        let id = code.controller;
+        if id == self.sh.me { bail!("cannot allow this device itself"); }
+        let mut st = self.sh.st.lock().unwrap();
+        let mut next = st.pending_enrolls.clone();
+        next.insert_code(code);
+        next.save(&crate::batch::pending_path(&self.sh.opts.key))?;
+        st.pending_enrolls = next;
+        if let Some(p) = st.peers.get_mut(&id) {
+            p.redial = p.redial.wrapping_add(1);
+            if let Some(old) = p.conn.take() {
+                p.since = None;
+                old.close(0u32.into(), b"redial");
+            }
+        }
+        self.sh.ensure(&mut st, id);
+        Ok(id.fmt_short().to_string())
+    }
+
     /// Revokes `id` from the device list, disconnecting any active session from it.
-    fn revoke_device(&self, id: EndpointId) -> String {
+    fn revoke_device(&self, id: EndpointId) -> Result<String> {
         let active_match = {
             let st = self.sh.st.lock().unwrap();
             if let Some(h) = st.hosting.as_ref().filter(|h| h.id == id) {
@@ -2647,12 +2920,8 @@ impl Node {
                     .spawn(move || privacy.on_host_disconnect());
             }
         }
-        let removed = self.sh.drop_guest(id, "revoked");
-        if removed {
-            id.fmt_short().to_string()
-        } else {
-            format!("{} (not listed)", id.fmt_short())
-        }
+        let removed = self.sh.drop_guest(id, "revoked")?;
+        Ok(if removed { id.fmt_short().to_string() } else { format!("{} (not listed)", id.fmt_short()) })
     }
 
     /// A relay code (`rcr1…`) pasted in the settings: this computer becomes
@@ -2735,8 +3004,10 @@ impl Node {
     }
 
     /// 我的电脑 (`on`) or 信任设备: only what this computer lets it do.
-    fn set_auto(&self, id: EndpointId, on: bool) -> String {
+    fn set_auto(&self, id: EndpointId, on: bool) -> Result<String> {
         let mut st = self.sh.st.lock().unwrap();
+        // The user's later "ask me" wins even if the controller's batch ACK is in flight.
+        if !on { self.sh.clear_pending(&mut st, &id)?; }
         if let Some(d) = st.store.get_mut(&id) {
             d.auto_accept = on;
             self.sh.save(&mut st);
@@ -2745,7 +3016,7 @@ impl Node {
             }
             self.sh.ensure(&mut st, id);
         }
-        String::new()
+        Ok(String::new())
     }
 
     /// 「记住」 on a temporary device: asks it; the two remember each other
@@ -3477,7 +3748,7 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
                     let mut st = sh.st.lock().unwrap();
                     // A deleted device that stays away is told next run (or
                     // when it shows up), not tried forever.
-                    let give_up = round >= FORGOTTEN_TRIES && st.store.is_forgotten(&id);
+                    let give_up = round >= FORGOTTEN_TRIES && st.store.is_forgotten(&id) && st.pending_enrolls.code(&id).is_none();
                     if let Some(p) = st.peers.get_mut(&id) {
                         // Its own connection to this computer still shows the card.
                         if p.conn.as_ref().is_none_or(|c| c.close_reason().is_some()) {
@@ -3547,6 +3818,7 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
 
 fn is_lan_temp(st: &St, id: &EndpointId) -> bool {
     !st.store.devices.iter().any(|d| d.id == *id)
+        && st.pending_enrolls.code(id).is_none()
         && st.peers.get(id).is_some_and(|p| p.met == Some(Met::Lan))
 }
 
@@ -3602,6 +3874,7 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
             let probe = matches!((answered, called), (Some(a), Some(c)) if c > a);
             (hi, sent, is_lan_temp(&st, &id), probe)
         };
+        let batch_token = match &hi { Msg::BatchEnroll { token, .. } => Some(*token), _ => None };
         let regular_hi = matches!(&hi, Msg::MeetHi { token: None, event: meet::EVENT_NONE, .. });
         let reply = if lan_temp {
             meet::ask_within(conn, &hi, LAN_ASK_WAIT).await
@@ -3617,6 +3890,11 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
             Ok(Msg::MeetWelcome { name, home, event, platform, form, version, direct_wan_candidates }) => {
                 let (first, done) = {
                     let mut st = sh.st.lock().unwrap();
+                    if st.pending_enrolls.get(&id) != batch_token { return false; } // a replaced or cancelled request
+                    if batch_token.is_some() {
+                        if event != meet::EVENT_NONE || conn.remote_id() != id { return false; }
+                        if let Err(e) = sh.confirm_pending(&mut st, id) { log!("save batch confirmation: {e:#}"); return false; }
+                    }
                     let first = sent != meet::EVENT_FORGET && st.peers.get(&id).is_none_or(|p| p.conn.is_none());
                     let regular = regular_hi && event == meet::EVENT_NONE && conn.remote_id() == id
                         && st.store.get(&id).is_some_and(|d| !d.tell);
@@ -3638,6 +3916,11 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
             }
             Ok(Msg::MeetRefuse { reason }) => {
                 let mut st = sh.st.lock().unwrap();
+                if st.pending_enrolls.get(&id) != batch_token { return false; }
+                if batch_token.is_some() {
+                    if !matches!(reason, meet::REFUSE_BATCH_EXPIRED | meet::REFUSE_BATCH_FULL | meet::REFUSE_BATCH_INVALID) { return false; }
+                    if let Err(e) = sh.clear_pending(&mut st, &id) { log!("save batch refusal: {e:#}"); return false; }
+                }
                 sh.refused(&mut st, &id, reason, sent);
                 drop(st);
                 sh.changed();
@@ -3846,6 +4129,21 @@ async fn serve_meet(sh: Arc<Shared>, conn: Connection) {
                     break;
                 }
                 if forget {
+                    break;
+                }
+                if welcomed && !watching {
+                    watching = true;
+                    tokio::spawn(watch_incoming(sh.clone(), conn.clone()));
+                }
+            }
+            Ok(Some((Msg::BatchEnroll { name, home, token, platform, form, version }, send))) => {
+                let reply = match sh.on_batch_enroll(from, name, home, token, platform, form, version) {
+                    Ok(reply) => reply,
+                    Err(e) => { log!("save batch enrollment: {e:#}"); break; } // retry; never signal success on a disk error
+                };
+                let welcomed = matches!(reply, Msg::MeetWelcome { .. });
+                if let Err(e) = meet::answer(send, &reply).await {
+                    log!("batch-enroll answer to {}: {e:#}", from.fmt_short());
                     break;
                 }
                 if welcomed && !watching {
@@ -4933,7 +5231,10 @@ async fn guests_loop(sh: Arc<Shared>) {
                 if !dropped.is_empty() {
                     let mut changed = false;
                     for id in dropped {
-                        changed |= sh.drop_guest(id, "kicked on relay");
+                        match sh.drop_guest(id, "kicked on relay") {
+                            Ok(v) => changed |= v,
+                            Err(e) => log!("persist relay removal: {e:#}"),
+                        }
                     }
                     // The relays before this one in the list get the shorter list too.
                     sh.guests_wake.notify_one();
@@ -7469,5 +7770,144 @@ mod handoff_tests {
         rt.block_on(host_node.stop());
         let _ = std::fs::remove_dir_all(&root);
         println!("{COMPLETED}");
+    }
+
+    #[test]
+    fn batch_enroll_one_way_cap_and_revoke_e2e() {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let root = std::env::temp_dir().join(format!("rc-batch-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ctrl_dir = root.join("ctrl");
+        let host1_dir = root.join("host1");
+        let host2_dir = root.join("host2");
+        std::fs::create_dir_all(&ctrl_dir).unwrap();
+        std::fs::create_dir_all(&host1_dir).unwrap();
+        std::fs::create_dir_all(&host2_dir).unwrap();
+        for dir in [&ctrl_dir, &host1_dir, &host2_dir] {
+            std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
+        }
+
+        let make_opts = |dir: &Path| {
+            let mut o = crate::host::HostArgs::defaults().node_options(false);
+            o.key = dir.join("device.key");
+            o.lan = false;
+            o.manage_vdisplays = false;
+            o
+        };
+
+        let ctrl_node = rt.block_on(Node::start(make_opts(&ctrl_dir))).unwrap();
+        let host1_node = rt.block_on(Node::start(make_opts(&host1_dir))).unwrap();
+        let host2_node = rt.block_on(Node::start(make_opts(&host2_dir))).unwrap();
+        let ctrl_id = ctrl_node.sh.me;
+        let host1_id = host1_node.sh.me;
+        let host2_id = host2_node.sh.me;
+        let bound = ctrl_node.sh.ep().bound_sockets().into_iter().find(|a| a.is_ipv4()).expect("IPv4 test socket");
+        let ctrl_addr = std::net::SocketAddr::from(([127, 0, 0, 1], bound.port()));
+
+        // Controller issues a max_devices=1 batch code while lobby_open == false.
+        let reply = ctrl_node.request("batch-code\t24\t1");
+        let bcode = reply.strip_prefix("ok\t").expect("batch-code ok").trim().to_string();
+        let mut parsed = BatchCode::decode(&bcode).expect("valid rcb1 code");
+        assert_eq!(parsed.controller, ctrl_id);
+
+        // Pasting rcb1 into the regular paste box returns a guidance error without echoing rcb1.
+        let paste_err = host1_node.request(&format!("paste\t{bcode}"));
+        assert!(paste_err.starts_with("err\t"));
+        assert!(!paste_err.contains("rcb1"));
+
+        // Snapshot shows batch status without leaking the rcb1 code.
+        let snap = ctrl_node.request("snapshot\t0");
+        assert!(snap.contains("batch\t0\t1\t"), "snap={snap}");
+        assert!(!snap.contains("rcb1"));
+
+        // No path to the controller during deployment: never grant access as a side effect of queuing.
+        parsed.addrs = vec![ctrl_addr];
+        parsed.find = Find::Nowhere;
+        let allow = format!("allow-batch\t{}", parsed.encode());
+        live::NO_DIAL.lock().unwrap().insert(host1_id);
+        assert!(host1_node.request("batch-capable").starts_with("ok"));
+        let legacy_error = host1_node.request(&format!("allow-device\t{ctrl_id}\t\t{ctrl_addr}\tunused"));
+        assert!(legacy_error.starts_with("err"));
+        assert!(host1_node.request(&allow).starts_with("ok"));
+        {
+            let st = host1_node.sh.st.lock().unwrap();
+            assert!(st.store.get(&ctrl_id).is_none());
+            assert_eq!(st.pending_enrolls.code(&ctrl_id).unwrap().addrs, vec![ctrl_addr]);
+        }
+        rt.block_on(host1_node.stop());
+        drop(host1_node);
+        assert!(crate::batch::pending_path(&host1_dir.join("device.key")).exists());
+        live::NO_DIAL.lock().unwrap().remove(&host1_id);
+        let host1_node = rt.block_on(Node::start(make_opts(&host1_dir))).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let enrolled = {
+                let st = ctrl_node.sh.st.lock().unwrap();
+                st.store.get(&host1_id).cloned()
+            };
+            let pending_cleared = {
+                let st = host1_node.sh.st.lock().unwrap();
+                st.pending_enrolls.entries.is_empty()
+            };
+            if let Some(d) = enrolled
+                && pending_cleared
+            {
+                assert!(!d.auto_accept, "batch enrollment must be strictly one-way (auto_accept=false)");
+                break;
+            }
+            assert!(Instant::now() < deadline, "host1 did not complete batch enrollment in time");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!crate::batch::pending_path(&host1_dir.join("device.key")).exists());
+        assert!(host1_node.sh.st.lock().unwrap().store.get(&ctrl_id).is_some_and(|d| d.auto_accept));
+        assert!(ctrl_node.sh.st.lock().unwrap().batch.as_ref().is_some_and(|b| b.enrolled == vec![host1_id]));
+        let online = |n: &Node, id| n.sh.st.lock().unwrap().peers.get(&id)
+            .and_then(|p| p.conn.as_ref()).is_some_and(|c| c.close_reason().is_none());
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !online(&ctrl_node, host1_id) || !online(&host1_node, ctrl_id) {
+            assert!(Instant::now() < deadline, "enrolled peers did not come online");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(ctrl_node.request(&format!("admin-get-config\t{host1_id}")).starts_with("ok\nversion="));
+        let reverse = host1_node.request(&format!("admin-get-config\t{ctrl_id}"));
+        assert!(reverse.starts_with("err\t") && (reverse.contains("无权限") || reverse.contains("Unauthorized")));
+
+        // Host 2 tries the same batch code after cap (1) is full -> REFUSE_BATCH_FULL & pending cleared.
+        assert!(host2_node.request(&allow).starts_with("ok"));
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let refused_full = {
+                let st = host2_node.sh.st.lock().unwrap();
+                st.notice.as_ref().is_some_and(|(_, s)| s.contains(meet::refusal_text(meet::REFUSE_BATCH_FULL)))
+                    && st.pending_enrolls.entries.is_empty() && st.store.get(&ctrl_id).is_none()
+            };
+            if refused_full {
+                break;
+            }
+            assert!(Instant::now() < deadline, "host2 was not refused with REFUSE_BATCH_FULL in time");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(ctrl_node.sh.st.lock().unwrap().store.get(&host2_id).is_none());
+
+        // A later explicit downgrade cancels a queued re-enrollment of an existing controller.
+        live::NO_DIAL.lock().unwrap().insert(host1_id);
+        assert!(host1_node.request(&allow).starts_with("ok"));
+        assert!(host1_node.sh.st.lock().unwrap().pending_enrolls.code(&ctrl_id).is_some());
+        assert!(host1_node.request(&format!("auto\t{ctrl_id}\t0")).starts_with("ok"));
+        assert!(host1_node.sh.st.lock().unwrap().pending_enrolls.code(&ctrl_id).is_none());
+        assert!(Store::load(&store::devices_path(&host1_dir.join("device.key"))).unwrap()
+            .get(&ctrl_id).is_some_and(|d| !d.auto_accept));
+        live::NO_DIAL.lock().unwrap().remove(&host1_id);
+
+        // Revoking the active batch code keeps Host 1 in the controller's device list.
+        assert!(ctrl_node.request("batch-revoke").starts_with("ok"));
+        assert!(ctrl_node.sh.st.lock().unwrap().batch.is_none());
+        assert!(!crate::batch::batch_path(&ctrl_dir.join("device.key")).exists());
+        assert!(ctrl_node.sh.st.lock().unwrap().store.get(&host1_id).is_some_and(|d| !d.auto_accept));
+
+        rt.block_on(host2_node.stop());
+        rt.block_on(host1_node.stop());
+        rt.block_on(ctrl_node.stop());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

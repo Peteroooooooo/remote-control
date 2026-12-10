@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand};
 
 mod agent_gui;
 mod audio;
+mod batch;
 mod capture;
 mod cc;
 mod cli;

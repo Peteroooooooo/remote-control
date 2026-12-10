@@ -6112,7 +6112,7 @@ impl App {
         }
     }
 
-    fn build_deploy_config(&self, snap: &Snap) -> crate::deploy::DeployConfig {
+    fn build_deploy_config(&self, snap: &Snap, allow_entry: String) -> crate::deploy::DeployConfig {
         let mut relays = Vec::new();
         for r in &snap.relays {
             if !r.url.is_empty() {
@@ -6122,7 +6122,7 @@ impl App {
         let relay_primary = snap.relays.first().is_some_and(|r| r.state == "home" || r.state == "pdown");
         crate::deploy::DeployConfig {
             name: None,
-            allow: if snap.me.is_empty() { Vec::new() } else { vec![snap.me.clone()] },
+            allow: if allow_entry.is_empty() { Vec::new() } else { vec![allow_entry] },
             relays,
             relay_primary: if snap.relays.is_empty() { None } else { Some(relay_primary) },
             public_relays: Some(snap.public),
@@ -7023,38 +7023,85 @@ impl App {
                     .show(ui, |ui| {
                         switch(ui, &mut self.deploy_opts.install_service, true, "deploy-install-svc");
                     });
+                if let Some(batch) = &snap.batch {
+                    let rem = if batch.remaining_secs == 0 {
+                        tr("已过期", "expired").to_string()
+                    } else if batch.remaining_secs >= 3600 {
+                        if is_en() {
+                            format!("{}h left", batch.remaining_secs / 3600)
+                        } else {
+                            format!("剩余 {} 小时", batch.remaining_secs / 3600)
+                        }
+                    } else {
+                        let mins = (batch.remaining_secs / 60).max(1);
+                        if is_en() {
+                            format!("{mins}m left")
+                        } else {
+                            format!("剩余 {mins} 分钟")
+                        }
+                    };
+                    let status_desc = if is_en() {
+                        format!(
+                            "Enrolled {}/{} ({}){}",
+                            batch.enrolled,
+                            batch.max_devices,
+                            rem,
+                            if batch.usable { "" } else { " — inactive" }
+                        )
+                    } else {
+                        format!(
+                            "已注册 {}/{} 台（{}）{}",
+                            batch.enrolled,
+                            batch.max_devices,
+                            rem,
+                            if batch.usable { "" } else { " — 已失效" }
+                        )
+                    };
+                    Item::new(Lead::Icon(ic::SHIELD), tr("当前批量注册码", "Active Batch Code"))
+                        .desc(&status_desc)
+                        .show(ui, |ui| {
+                            if Btn::new(tr("撤销注册码", "Revoke")).show(ui).clicked() {
+                                if super::backend::PREVIEW {
+                                    self.b.preview_only();
+                                } else {
+                                    match self.b.request("batch-revoke") {
+                                        Ok(reply) if reply.is_empty() => self.toast(Tone::Ok, tr(
+                                            "已撤销批量注册码（已注册设备不受影响）", "Batch code revoked (enrolled devices kept)",
+                                        )),
+                                        _ => self.toast(Tone::Err, tr("撤销失败，请检查后台服务版本和连接", "Revocation failed; check the service version and connection")),
+                                    }
+                                }
+                            }
+                        });
+                }
                 Item::new(Lead::Icon(ic::COPY), tr("导出批量部署配置", "Export Batch Deploy Config"))
                     .desc(tr(
-                        "生成含本机免确认授权与当前中转的 deploy.toml，放 exe 同目录双击或运行 deploy 命令即可",
-                        "Generate deploy.toml with this PC pre-authorized and current relays; place next to exe or run `deploy`",
+                        "生成含批量注册码与当前中转的 deploy.toml，放 exe 同目录双击或运行 deploy 命令即可",
+                        "Generate deploy.toml with a batch enrollment code and current relays; place next to exe or run `deploy`",
                     ))
                     .show(ui, |ui| {
-                        if Btn::new(tr("导出 deploy.toml", "Export deploy.toml")).show(ui).clicked() {
-                            let cfg = self.build_deploy_config(snap);
-                            let content = crate::deploy::render_deploy_toml(&cfg);
-                            match crate::install::live_exe()
-                                .map(|e| e.with_file_name("deploy.toml"))
-                                .and_then(|p| std::fs::write(&p, content).map(|_| p).map_err(Into::into))
-                            {
-                                Ok(path) => {
-                                    let msg = if is_en() {
-                                        format!("Saved {}", path.display())
-                                    } else {
-                                        format!("已导出至 {}", path.display())
-                                    };
-                                    self.toast(Tone::Ok, msg);
-                                }
+                        let export = Btn::new(tr("导出 deploy.toml", "Export deploy.toml")).show(ui).clicked();
+                        let copy = Btn::new(tr("复制 PowerShell 命令", "Copy PowerShell")).look(Look::Primary).show(ui).clicked();
+                        if !export && !copy { return; }
+                        if super::backend::PREVIEW { self.b.preview_only(); return; }
+                        let Ok(code) = self.b.request("batch-code-reuse") else {
+                            self.toast(Tone::Err, tr("未能生成批量注册码，请检查后台服务是否在线且已更新", "Could not get a batch code; check that the service is online and up to date"));
+                            return;
+                        };
+                        let code = code.trim();
+                        if !rc_ident::batch_code::BatchCode::decode(code).is_ok_and(|c| c.controller.to_string() == snap.me) {
+                            self.toast(Tone::Err, tr("未收到本机的有效批量注册码", "No valid batch code for this controller"));
+                            return;
+                        }
+                        let cfg = self.build_deploy_config(snap, code.to_owned());
+                        if export {
+                            match crate::deploy::export_config(&cfg) {
+                                Ok(path) => self.toast(Tone::Ok, format!("{} {}", tr("已导出至", "Saved to"), path.display())),
                                 Err(e) => self.toast(Tone::Err, format!("{e:#}")),
                             }
-                        }
-                        if Btn::new(tr("复制 PowerShell 命令", "Copy PowerShell")).look(Look::Primary).show(ui).clicked() {
-                            let cfg = self.build_deploy_config(snap);
-                            let ps = crate::deploy::render_powershell_command(&cfg);
-                            ui.ctx().copy_text(ps);
-                            self.toast(
-                                Tone::Ok,
-                                tr("已复制 PowerShell 部署命令", "Copied PowerShell deploy command"),
-                            );
+                        } else {
+                            ui.ctx().copy_text(crate::deploy::render_powershell_command(&cfg));
+                            self.toast(Tone::Ok, tr("已复制；命令含有效注册码，请仅交给管理员", "Copied; this command contains a live enrollment code. Share only with administrators."));
                         }
                     });
             });

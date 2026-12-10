@@ -43,6 +43,10 @@ fn is_base58(c: char) -> bool {
 /// checksum is right. A code starts where the text has no letter or digit
 /// right before it and runs as long as Base58 characters follow.
 pub fn find<'a>(prefix: &str, text: &'a str) -> Option<&'a str> {
+    find_with(prefix, text, |code| decode(prefix, code).ok().map(|_| code))
+}
+
+pub(crate) fn find_with<'a, T>(prefix: &str, text: &'a str, mut parse: impl FnMut(&'a str) -> Option<T>) -> Option<T> {
     let mut from = 0;
     while let Some(i) = text[from..].find(prefix).map(|i| i + from) {
         from = i + prefix.len();
@@ -51,9 +55,10 @@ pub fn find<'a>(prefix: &str, text: &'a str) -> Option<&'a str> {
         }
         let len = text[from..].find(|c: char| !is_base58(c)).unwrap_or(text.len() - from);
         let code = &text[i..from + len];
-        if decode(prefix, code).is_ok() {
-            return Some(code);
+        if let Some(value) = parse(code) {
+            return Some(value);
         }
+        from += len;
     }
     None
 }
