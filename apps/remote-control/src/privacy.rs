@@ -600,9 +600,11 @@ impl PrivacyController {
             let want = collect_active_targets(&paths);
             let live = collect_active_targets(&baseline);
             // Reconnect may retire its own temporary display, never rewrite a mismatched visible desktop.
-            let may_restore = !reconnect && temp.is_none() && live.len() == want.len()
-                && live.iter().all(|id| want.contains(id));
+            // Startup recovery (!reconnect) may also restore partial physical wake-ups or crash-leftover temp displays
+            // as long as no unknown output is active.
+            let may_restore = !reconnect && !live.is_empty() && live.iter().all(|id| want.contains(id));
             let temp_slice = temp.map(std::slice::from_ref).unwrap_or_default();
+            let baseline_managed: Vec<_> = managed.iter().filter(|d| temp.is_none_or(|t| d.id != t.id)).cloned().collect();
             if (ready && temp.is_some()) || (!ready && may_restore) {
                 log_recovery_outputs("before", &before, &before_modes);
                 self.lock_for_recovery(lock_first)?;
@@ -619,15 +621,17 @@ impl PrivacyController {
                         apply_exact_layout("rollback", &baseline, &before_modes)
                     } else {
                         if let (Some(d), Some(vd)) = (temp, &self.inner.vdisplay) {
-                            vd.close_privacy_temporary_if_present(&d.id)
-                        } else {
-                            apply_exact_layout("restore", &paths, &modes)
+                            vd.close_privacy_temporary_if_present(&d.id)?;
                         }
+                        if !ready {
+                            apply_exact_layout("restore", &paths, &modes)?;
+                        }
+                        Ok(())
                     }
                 },
                 |rollback| query_active_config().ok().map(|(p, q)| {
                     if rollback { same_saved_layout_with_managed(&baseline, &before_modes, &p, &q, temp_slice) }
-                    else { matches(&p, &q) && (!ready || same_saved_layout(&baseline, &before_modes, &p, &q)) }
+                    else { matches(&p, &q) && (!ready || same_saved_layout_with_managed(&baseline, &before_modes, &p, &q, &baseline_managed)) }
                 }),
                 || thread::sleep(Duration::from_millis(250)))?;
         } else {
@@ -1927,10 +1931,10 @@ fn apply_exact_layout(operation: &str, paths: &[DISPLAYCONFIG_PATH_INFO], modes:
 }
 
 fn apply_saved_layout(paths: &[DISPLAYCONFIG_PATH_INFO], modes: &[DISPLAYCONFIG_MODE_INFO]) -> bool {
-    !paths.is_empty() && unsafe {
-        SetDisplayConfig(Some(paths), Some(modes), SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES)
-            == ERROR_SUCCESS.0 as i32
-    }
+    if paths.is_empty() { return false; }
+    let rc = unsafe { SetDisplayConfig(Some(paths), Some(modes), SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES) };
+    log!("privacy: saved fallback SetDisplayConfig={rc}");
+    rc == ERROR_SUCCESS.0 as i32
 }
 
 /// Restores the physical display layout from `saved_paths`/`saved_modes`, falling
@@ -2406,6 +2410,15 @@ mod tests {
             },
             |rollback| Some(rollback && writes.get() == 2), || {}).is_err());
         assert_eq!(writes.get(), 2, "one strict restore, then restore the pre-attempt mode");
+
+        // Startup recovery with an orphaned temp display and woken/partial physical monitors.
+        writes.set(0);
+        assert!(recover_visible_layout(false, true, true, |rollback| {
+            assert!(!rollback);
+            writes.set(writes.get() + 1);
+            Ok(())
+        }, |_| Some(true), || {}).is_ok());
+        assert_eq!(writes.get(), 1);
     }
 
     #[test]
