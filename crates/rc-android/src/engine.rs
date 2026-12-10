@@ -1637,6 +1637,12 @@ impl Engine {
         }
     }
 
+    pub fn send_touch_frame(&self, frame: rc_proto::proto::TouchFrame) {
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
+            s.send_input(Msg::TouchFrame(frame));
+        }
+    }
+
     pub fn send_pen(&self, phase: u8, x: u16, y: u16, pressure: u16, tilt_x: i8, tilt_y: i8, flags: u8) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
             s.send_input(Msg::Pen {

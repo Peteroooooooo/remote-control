@@ -466,6 +466,8 @@ class MainActivity : ComponentActivity() {
                                     onDisconnect = { vm.disconnectAndReturnToDevices() },
                                     onToggleOrientation = { toggleOrientation() },
                                     onSetTouchMode = { vm.setTouchMode(it) },
+                                    onNativeMultiTouchChange = vm::setNativeMultiTouch,
+                                    onTouchFrame = vm::sendTouchFrame,
                                     onUpdateQuality = { vm.setQuality(it) },
                                     onToggleAudioEnabled = { vm.toggleAudioEnabled() },
                                     onSetAudioVolume = { vol, commit -> vm.setAudioVolume(vol, commit) },
