@@ -55,6 +55,15 @@ impl Selection {
         )
     }
 
+    /// Selection changes before the new capture publishes its rectangle.
+    /// No touch may start in this gap using the previous monitor's coordinates.
+    pub fn touch_output_ready(&self, rect: RECT, windowed: bool) -> bool {
+        let s = self.0.lock().unwrap();
+        !s.switch && s.list.get(s.current).is_some_and(|m| windowed ||
+            (m.x, m.y, m.width, m.height) ==
+            (rect.left, rect.top, rect.right.abs_diff(rect.left), rect.bottom.abs_diff(rect.top)))
+    }
+
     pub fn is_detached(&self) -> bool {
         self.1
     }
@@ -780,6 +789,20 @@ mod tests {
             kind: VDISP_KIND_TEMP,
             slot,
         }
+    }
+
+    #[test]
+    fn touch_waits_for_selected_monitor_and_capture_rect_to_agree() {
+        let sel = Selection::default();
+        let left = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+        let primary = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        sel.0.lock().unwrap().list = vec![mon("A", 0, true), mon("B", -1920, false)];
+        assert!(sel.touch_output_ready(primary, false));
+        assert!(select(&sel, 1).unwrap());
+        assert!(!sel.touch_output_ready(primary, false)); // Before capture starts opening.
+        { let mut s = sel.0.lock().unwrap(); s.current = 1; s.switch = false; }
+        assert!(!sel.touch_output_ready(primary, false)); // Opened, rectangle not published yet.
+        assert!(sel.touch_output_ready(left, false));
     }
 
     #[test]
