@@ -3050,25 +3050,37 @@ fn chrome_titlebar(ui: &mut egui::Ui) {
             p.rect_filled(rect, 0.0, fill.gamma_multiply(t));
         }
         let color = pal().text2.lerp_to_gamma(on, t);
-        // The demo's 16-unit glyphs drawn 11 points wide.
-        let k = if b == host::CaptionBtn::Max && maxed { 11.0 / 16.0 * 0.85 } else { 11.0 / 16.0 };
+        // Windows 11 caption glyphs (~10pt wide, 1.1pt stroke) matching the viewer toolbar.
         let c = rect.center();
-        let at = |x: f32, y: f32| c + vec2((x - 8.0) * k, (y - 8.0) * k);
-        let stroke = Stroke::new(1.3 * k, color);
-        // Round caps, as the SVG has them.
-        let cap = 0.65 * k;
+        let s = 4.8;
+        let stroke = Stroke::new(1.1, color);
         match b {
             host::CaptionBtn::Min => {
-                p.line_segment([at(3.0, 8.0) - vec2(cap, 0.0), at(13.0, 8.0) + vec2(cap, 0.0)], stroke);
+                p.line_segment([c - vec2(s, 0.0), c + vec2(s, 0.0)], stroke);
+            }
+            host::CaptionBtn::Max if maxed => {
+                // Overlapping double-square restore icon: 8x8 front square + 2pt offset back L.
+                let o = 2.0;
+                let front = Rect::from_min_max(c + vec2(-s, -s + o), c + vec2(s - o, s));
+                p.rect_stroke(front, 1.0, stroke, StrokeKind::Middle);
+                p.add(egui::Shape::line(
+                    vec![
+                        c + vec2(-s + o, -s + o),
+                        c + vec2(-s + o, -s),
+                        c + vec2(s, -s),
+                        c + vec2(s, s - o),
+                        c + vec2(s - o, s - o),
+                    ],
+                    stroke,
+                ));
             }
             host::CaptionBtn::Max => {
-                let sq = Rect::from_min_max(at(3.0, 3.0), at(13.0, 13.0));
-                p.rect_stroke(sq, 0.8 * k, stroke, StrokeKind::Middle);
+                let sq = Rect::from_center_size(c, vec2(s * 2.0, s * 2.0));
+                p.rect_stroke(sq, 1.2, stroke, StrokeKind::Middle);
             }
             host::CaptionBtn::Close => {
-                let d = vec2(cap, cap) * std::f32::consts::FRAC_1_SQRT_2;
-                p.line_segment([at(3.5, 3.5) - d, at(12.5, 12.5) + d], stroke);
-                p.line_segment([at(12.5, 3.5) + vec2(d.x, -d.y), at(3.5, 12.5) - vec2(d.x, -d.y)], stroke);
+                p.line_segment([c + vec2(-s, -s), c + vec2(s, s)], stroke);
+                p.line_segment([c + vec2(s, -s), c + vec2(-s, s)], stroke);
             }
         }
     }
