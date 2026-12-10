@@ -627,8 +627,7 @@ async fn stream(
     }
 
     let supports_vdisplay_memory = shared_services && !read_only && hello.caps & crate::proto::CAN_VDISPLAY_MEMORY != 0;
-    let want_vdisplay_restore = shared_services
-        && !read_only
+    let want_vdisplay_restore = supports_vdisplay_memory
         && !needs_private_target
         && !rdp_active
         && !hello.restore_vdisplays.is_empty()
@@ -718,8 +717,11 @@ async fn stream(
         // Headless host: restore the first remembered display synchronously so capture can start
         // immediately (without triggering Rule 4 auto-display); remaining slots restore async below.
         let (cid, pname, first) = (peer_id.clone(), peer_name.clone(), vec![hello.restore_vdisplays[0]]);
-        if let Ok(out) = tokio::task::spawn_blocking(move || vd.restore_remote_displays(&cid, &pname, &first, || false)).await
-            && let Some(entry) = out.snapshot.first()
+        let (p, connection) = (privacy.clone(), conn.clone());
+        if let Ok(out) = tokio::task::spawn_blocking(move || p.restore_remembered_displays(
+            &vd, &cid, &pname, &first, || connection.close_reason().is_some(),
+        )).await
+            && let Some(entry) = out.snapshot.iter().find(|e| e.saved_index == Some(0))
         {
             crate::monitors::set_wanted_id(&sh.monitors, Some(entry.id.clone()), false);
         }
@@ -774,7 +776,7 @@ async fn stream(
     let lock_keys = !read_only && hello.caps & crate::proto::CAN_LOCK_KEYS != 0;
     if lock_keys { let _ = wtx.send(Msg::LockKeysReady); }
     let _ = wtx.send(driver_status_msg(init_driver_state));
-    if supports_vdisplay_memory {
+    if supports_vdisplay_memory && !want_vdisplay_restore {
         let initial_snap = if let Some(vd) = vdisplay.clone() {
             let cid = peer_id.clone();
             tokio::task::spawn_blocking(move || vd.owned_temporary_snapshot(&cid)).await.unwrap_or_default()
@@ -815,7 +817,8 @@ async fn stream(
             }
         })?
     };
-    let restore_task = if want_vdisplay_restore && let Some(vd) = vdisplay.clone() {
+    let mut restore_task = if want_vdisplay_restore && let Some(vd) = vdisplay.clone() {
+        let p = privacy.clone();
         let (conn, wtx, sh) = (conn.clone(), wtx.clone(), sh.clone());
         let (cid, pname, req) = (peer_id.clone(), peer_name.clone(), hello.restore_vdisplays.clone());
         Some(tokio::spawn(async move {
@@ -824,7 +827,7 @@ async fn stream(
             }
             let (conn_cancel, sh_cancel) = (conn.clone(), sh.clone());
             match tokio::task::spawn_blocking(move || {
-                vd.restore_remote_displays(&cid, &pname, &req, move || {
+                p.restore_remembered_displays(&vd, &cid, &pname, &req, move || {
                     conn_cancel.close_reason().is_some() || sh_cancel.stop.load(Ordering::Relaxed)
                 })
             }).await {
@@ -832,16 +835,20 @@ async fn stream(
                     if conn.close_reason().is_some() || sh.stop.load(Ordering::Relaxed) {
                         return;
                     }
-                    if supports_vdisplay_memory {
-                        let _ = wtx.send(Msg::VdisplayMemory(crate::proto::VdisplayMemoryEvent::Snapshot(out.snapshot)));
-                    }
+                    let _ = wtx.send(Msg::VdisplayMemory(crate::proto::VdisplayMemoryEvent::Snapshot(out.snapshot)));
                     if let Some(message) = out.error {
                         let _ = wtx.send(Msg::VirtualDisplayError { message });
                     }
                     let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));
                     notify_detached_monitors_changed();
                 }
-                Err(e) => log!("vdisplay: restore remembered displays task panicked: {e}"),
+                Err(e) => {
+                    log!("vdisplay: restore remembered displays task failed: {e}");
+                    let _ = wtx.send(Msg::VirtualDisplayError { message: crate::i18n::tr(
+                        "未能确认虚拟屏恢复结果，已保留原配置",
+                        "Could not confirm virtual display restoration; saved settings were kept",
+                    ).into() });
+                }
             }
         }))
     } else {
@@ -927,6 +934,7 @@ async fn stream(
         lock_keys,
         want_windows,
         supports_vdisplay_memory,
+        &mut restore_task,
     )
     .await;
     drop(parent); // revoke and close children before cleanup or any topology restore
@@ -1220,6 +1228,7 @@ async fn control_loop(
     lock_keys: bool,
     want_windows: bool,
     supports_vdisplay_memory: bool,
+    restore_task: &mut Option<tokio::task::JoinHandle<()>>,
 ) -> Result<()> {
     let init_display = *sh.display.lock().unwrap();
     let (inj_tx, inj_rx) = std::sync::mpsc::channel::<InjectCmd>();
@@ -1311,6 +1320,13 @@ async fn control_loop(
             Ok(m) => m,
             Err(e) => break Err(e),
         };
+        // Queue manual topology changes behind the initial restore snapshot.
+        if matches!(msg, Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. }
+            | Msg::VirtualDisplayDriverInstall | Msg::SetPrivacyScreen { .. })
+            && let Some(task) = restore_task.take()
+        {
+            let _ = task.await;
+        }
         let display = *sh.display.lock().unwrap();
         match msg {
             Msg::InputTick { ms } => {
