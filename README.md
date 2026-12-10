@@ -186,8 +186,11 @@ remote-control deploy --config .\deploy.toml              # 按配置文件一�
 remote-control set relay rcr1… public off host-only on   # 加入自建中转、关公网辅助、只被控
 remote-control set allow <主控设备ID或连接码>              # 授权主控机免确认连接（可重复多次添加多台运维机）
 remote-control set relay rcr1A… relay rcr1B…             # 多中转自动择优
+remote-control code                                      # 输出一次性连接码 rc1…；加 --json 可查看码中的候选地址
 remote-control install-service                           # 安装后台服务（需管理员）
 ```
+
+请先运行与 CLI 同版本的 Remote Control；升级后也要重启正在运行的大厅、后台服务或独立 `remote-control host`。使用后台服务时，生成和使用连接码期间需保持大厅打开；独立运行 `host` 不需要大厅。连接码不会授予免确认权限：未经免确认授权的设备请求控制时，仍需被控端同意。`--json` 的 `addrs` 只列出实际写入码中的地址，不保证包含 WireGuard 地址。
 
 <details>
 <summary>查看全部 <code>set</code> 参数与批量部署 <code>.bat</code> 模板</summary>
