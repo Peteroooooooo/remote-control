@@ -16,7 +16,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, LazyLock, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -41,7 +41,7 @@ use windows::{
             HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi},
             Input::KeyboardAndMouse::{
                 GetAsyncKeyState, GetCapture, GetFocus, GetKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
-                ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_END, VK_ESCAPE, VK_MENU, VK_SHIFT,
+                ReleaseCapture, SetCapture, SetFocus, VK_CAPITAL, VK_CONTROL, VK_END, VK_ESCAPE, VK_MENU, VK_NUMLOCK, VK_SCROLL, VK_SHIFT,
             },
             WindowsAndMessaging::*,
         },
@@ -120,6 +120,31 @@ const WM_APP_FULLSCREEN: u32 = WM_APP + 3;
 /// wparam and lparam hold the screen point.
 const WM_APP_POINT: u32 = WM_APP + 4;
 const WM_APP_GAME_MOUSE: u32 = WM_APP + 5;
+const WM_APP_LOCK_KEYS: u32 = WM_APP + 6;
+// 0: old/disconnected host; 1: needs initial snapshot; 2: snapshot queued.
+static LOCK_KEYS: AtomicU8 = AtomicU8::new(0);
+
+pub fn lock_keys_enabled() -> bool { LOCK_KEYS.load(Ordering::Acquire) != 0 }
+
+/// Only the selected control writer enables this after draining its old input queue.
+pub fn enable_lock_keys(enabled: bool) {
+    LOCK_KEYS.store(u8::from(enabled), Ordering::Release);
+    if enabled && !hwnd().is_invalid() {
+        unsafe { let _ = PostMessageW(Some(hwnd()), WM_APP_LOCK_KEYS, WPARAM(0), LPARAM(0)); }
+    }
+}
+
+/// On the picture UI thread: GetKeyState belongs to the thread's input queue.
+fn sync_lock_keys() {
+    if lock_keys_enabled() && active() && unsafe { GetFocus() } == picture()
+        && !crate::toolbar::has_popup() && !crate::toolbar::has_modal_popup()
+    {
+        let _ = LOCK_KEYS.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire);
+        if let Some(s) = STATE.get() {
+            let _ = s.ctrl.send(Msg::LockKeys { mask: keys::lock_keys() });
+        }
+    }
+}
 
 pub fn request_game_mouse() {
     let h = hwnd();
@@ -1673,6 +1698,8 @@ pub fn close() {
 }
 
 fn send(m: Msg) {
+    // A low-level keyboard callback can preempt the posted connection-ready message.
+    if matches!(m, Msg::Key { .. }) && LOCK_KEYS.load(Ordering::Acquire) == 1 { sync_lock_keys(); }
     if game_mouse::active() { game_mouse::flush(); }
     if let Some(s) = STATE.get()
         && s.input
@@ -1790,6 +1817,7 @@ fn capture() {
     if unsafe { GetFocus() } == pic {
         install_hook();
     }
+    sync_lock_keys();
     log!("input captured");
     show_title(hwnd());
     refresh_cursor(pic);
@@ -2100,11 +2128,7 @@ fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
         return false;
     }
     let down = kb.flags.0 & LLKHF_UP.0 == 0;
-    let scan = match kb.scanCode {
-        // Some keys (media keys) come without a scan code.
-        0 => unsafe { MapVirtualKeyW(kb.vkCode, MAPVK_VK_TO_VSC_EX) as u16 },
-        raw => keys::scan_code(raw, kb.flags.0 & LLKHF_EXTENDED.0 != 0),
-    };
+    let scan = event_scan(kb.vkCode, kb.scanCode, kb.flags.0 & LLKHF_EXTENDED.0 != 0);
     // Keys the hook swallows never reach this state, so it holds only what
     // the local system saw.
     let local = Mods { ctrl: async_down(VK_CONTROL), alt: async_down(VK_MENU), shift: async_down(VK_SHIFT) };
@@ -2116,7 +2140,9 @@ fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
         Route::Local => false,
         Route::Remote { scan, down } => {
             send(Msg::Key { scan, down });
-            true
+            // Our own keyboard must see the lock toggle too, or refocusing would undo it.
+            // The hook still forwards it here, in order before the next keypad key.
+            !(lock_keys_enabled() && [VK_CAPITAL, VK_NUMLOCK, VK_SCROLL].iter().any(|k| u32::from(k.0) == kb.vkCode))
         }
         Route::Drop => true,
         Route::Monitor(m) => {
@@ -2258,6 +2284,18 @@ fn button(pic: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
     send(Msg::MouseButton { button: b, down: pressed });
 }
 
+fn event_scan(vk: u32, raw: u32, extended: bool) -> u16 {
+    if raw == 0 {
+        // Preserve full legacy mappings (including E1) when Windows omitted the scan.
+        let mapped = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX) } as u16;
+        if vk == u32::from(VK_NUMLOCK.0) {
+            return keys::event_scan_code(vk, u32::from(mapped & 0xff), true);
+        }
+        return mapped;
+    }
+    keys::event_scan_code(vk, raw, extended)
+}
+
 /// Keys that reach the window: all of them when the hook is not installed,
 /// none while it is (it swallows what it sends). False to let Windows handle the key.
 fn key(wparam: WPARAM, lparam: LPARAM, pressed: bool) -> bool {
@@ -2290,18 +2328,8 @@ fn key(wparam: WPARAM, lparam: LPARAM, pressed: bool) -> bool {
         send(Msg::SendSas);
         return true;
     }
-    let mut scan = ((lparam.0 >> 16) & 0xff) as u16;
-    let extended = (lparam.0 >> 24) & 1 == 1;
-    if scan == 0 {
-        // Some keys (media keys) come without a scan code.
-        let s = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX) } as u16;
-        if s == 0 {
-            return true;
-        }
-        scan = s;
-    } else if extended {
-        scan |= 0xE000;
-    }
+    let scan = event_scan(vk, ((lparam.0 >> 16) & 0xff) as u32, (lparam.0 >> 24) & 1 == 1);
+    if scan == 0 { return true; }
     send(Msg::Key { scan, down: pressed });
     true
 }
@@ -2480,6 +2508,7 @@ unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         WM_SETFOCUS => {
             install_hook();
             set_focused(true);
+            sync_lock_keys();
             if captured()
                 && !crate::toolbar::has_popup()
                 && !crate::toolbar::has_modal_popup()
@@ -2676,6 +2705,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             2 | 3 => game_mouse::apply_hint(lparam.0 as u32, wparam.0 == 2),
             _ => game_mouse::reset("session/display reset"),
         },
+        WM_APP_LOCK_KEYS => {
+            if LOCK_KEYS.load(Ordering::Acquire) == 1 { sync_lock_keys(); }
+        }
         WM_APP_RELEASE => release(),
         WM_APP_POINT => {
             hand_pointer_in(wparam.0 as u32 as i32, lparam.0 as i32);
