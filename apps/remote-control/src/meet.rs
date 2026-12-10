@@ -66,6 +66,18 @@ pub async fn ask_within(conn: &Connection, hi: &Msg, wait: Duration) -> Result<M
     }
 }
 
+// The request was written, but the peer's answer did not reach us.
+#[derive(Debug)]
+pub struct AdminAnswerUnknown(anyhow::Error);
+
+impl std::fmt::Display for AdminAnswerUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+impl std::error::Error for AdminAnswerUnknown {}
+
 /// Sends an authenticated remote management request on a meet connection.
 pub async fn ask_admin(conn: &Connection, kind: u8, payload: String, wait: Duration) -> Result<(bool, String)> {
     let (mut send, mut recv) = conn.open_bi().await?;
@@ -74,9 +86,9 @@ pub async fn ask_admin(conn: &Connection, kind: u8, payload: String, wait: Durat
     let m = tokio::time::timeout(wait, read_msg(&mut recv)).await;
     match m {
         Ok(Ok(Msg::AdminResp { ok, payload })) => Ok((ok, payload)),
-        Ok(Ok(m)) => bail!("unexpected admin answer {m:?}"),
-        Ok(Err(e)) => Err(e),
-        Err(_) => bail!("no admin answer within {} s", wait.as_secs()),
+        Ok(Ok(m)) => Err(AdminAnswerUnknown(anyhow::anyhow!("unexpected admin answer {m:?}")).into()),
+        Ok(Err(e)) => Err(AdminAnswerUnknown(e.into()).into()),
+        Err(_) => Err(AdminAnswerUnknown(anyhow::anyhow!("no admin answer within {} s", wait.as_secs())).into()),
     }
 }
 
