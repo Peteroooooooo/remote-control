@@ -408,6 +408,40 @@ pub struct Backend {
     sh: Arc<Sh>,
 }
 
+fn parse_node_reply(answer: &str) -> Result<String> {
+    // Admin replies use a newline before the payload, which can contain tabs.
+    if let Some(payload) = answer.strip_prefix("ok\n") {
+        return Ok(payload.to_string());
+    }
+    match answer.split_once('\t') {
+        Some(("ok", rest)) => Ok(rest.to_string()),
+        Some(("err", e)) => Err(anyhow!("{e}")),
+        _ if answer == "ok" => Ok(String::new()),
+        _ => Err(anyhow!("bad answer: {answer}")),
+    }
+}
+
+#[cfg(test)]
+mod admin_reply_tests {
+    use super::*;
+
+    #[test]
+    fn remote_update_service_reply_preserves_tabbed_and_multiline_payload() {
+        for (wire, expected) in [
+            ("ok\nupdating\t1.2.9", "updating\t1.2.9"),
+            ("ok\nup_to_date\t1.2.9", "up_to_date\t1.2.9"),
+            ("ok\nunknown\tstream closed", "unknown\tstream closed"),
+            ("ok\nversion=1.2.9\nservice=1\n", "version=1.2.9\nservice=1\n"),
+            ("ok\tlegacy", "legacy"),
+            ("ok", ""),
+        ] {
+            assert_eq!(parse_node_reply(wire).unwrap(), expected);
+        }
+        assert_eq!(parse_node_reply("err\tdenied\n").unwrap_err().to_string(), "denied\n");
+        assert!(parse_node_reply("bad\nupdating\t1.2.9").is_err());
+    }
+}
+
 impl Sh {
     fn changed(&self) {
         if let Some(f) = self.repaint.lock().unwrap().as_ref() {
@@ -434,12 +468,7 @@ impl Sh {
             Some(n) => n.request(line),
             None => crate::pipe::call(node::PIPE, line, Duration::from_secs(1))?,
         };
-        match answer.split_once('\t') {
-            Some(("ok", rest)) => Ok(rest.to_string()),
-            Some(("err", e)) => Err(anyhow!("{e}")),
-            _ if answer == "ok" => Ok(String::new()),
-            _ => Err(anyhow!("bad answer: {answer}")),
-        }
+        parse_node_reply(&answer)
     }
 
     fn start_local(&self) {

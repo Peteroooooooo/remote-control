@@ -2132,7 +2132,15 @@ impl Node {
             }
             "admin-trigger-update" => {
                 return match parse_id(1) {
-                    Some(id) => self.format_admin_res(self.admin_call(id, proto::ADMIN_TRIGGER_UPDATE, String::new(), Duration::from_secs(190))),
+                    Some(id) => {
+                        let result = self.admin_call(id, proto::ADMIN_TRIGGER_UPDATE, String::new(), Duration::from_secs(190));
+                        match result {
+                            Err(e) if e.is::<meet::AdminAnswerUnknown>() => {
+                                format!("ok\nunknown\t{}", format!("{e:#}").replace(['\t', '\r', '\n'], " "))
+                            }
+                            other => self.format_admin_res(other),
+                        }
+                    }
                     None => "err\tbad id\n".into(),
                 };
             }
