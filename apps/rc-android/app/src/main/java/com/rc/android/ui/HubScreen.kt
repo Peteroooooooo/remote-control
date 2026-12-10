@@ -975,7 +975,7 @@ private fun WideHubTopBar(
 private fun HubDisplayScale(state: RcUiState, onSetDpi: (String, Int) -> Unit, canCreate: Boolean,
     onOpenCreate: () -> Unit, modifier: Modifier) {
     if (state.dpiMonitor == null) return
-    Column(modifier.height(60.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
         MonitorDpiRow(state, onSetDpi)
         Text("＋ ${RcL10n.current.createVirtualDisplay}", fontSize = 12.sp, color = RcThemeColors.current.label,
             modifier = Modifier.alpha(if (canCreate) 1f else 0.4f)

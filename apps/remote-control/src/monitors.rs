@@ -667,8 +667,11 @@ fn read_dpi_originals(file: &Path) -> Result<DpiOriginals> {
 
 fn save_dpi_originals(file: &Path, originals: &DpiOriginals) -> Result<()> {
     if originals.is_empty() {
-        std::fs::remove_file(file)?;
-        Ok(())
+        match std::fs::remove_file(file) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
     } else {
         crate::store::write_atomic(file, &serde_json::to_vec(originals)?)
     }

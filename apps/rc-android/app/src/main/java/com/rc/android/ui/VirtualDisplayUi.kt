@@ -988,23 +988,33 @@ fun PrivacyAndLockSection(
 }
 
 @Composable
-internal fun MonitorDpiRow(state: RcUiState, onSet: (String, Int) -> Unit, modifier: Modifier = Modifier) {
+internal fun MonitorDpiRow(
+    state: RcUiState,
+    onSet: (String, Int) -> Unit,
+    modifier: Modifier = Modifier,
+    darkSurface: Boolean = false,
+) {
     val monitor = state.dpiMonitor ?: return
     val remembered = state.vdisplayPref.monitorDpi[monitor.id] ?: 0
     val c = RcThemeColors.current
     val s = RcL10n.current
+    val titleColor = if (darkSurface) Color(0x80EBEBF5) else c.label2
+    val chipBg = if (darkSurface) Color(0x1FFFFFFF) else c.segTrack
+    val chipText = if (darkSurface) Color.White else c.label
+    val activeBg = if (darkSurface) Color.White else c.accent
+    val activeText = if (darkSurface) Color(0xFF141519) else c.onPrimary
     Row(
         modifier.horizontalScroll(rememberScrollState()).padding(vertical = 2.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(if (s.isEn) "Display scale" else "当前屏缩放", color = c.label2,
-            modifier = Modifier.background(c.segTrack, RoundedCornerShape(8.dp)).padding(4.dp), fontSize = 11.sp)
+        Text(if (s.isEn) "Display scale" else "当前屏缩放", color = titleColor,
+            modifier = Modifier.background(chipBg, RoundedCornerShape(8.dp)).padding(4.dp), fontSize = 11.sp)
         for (dpi in listOf(0) + monitor.dpiSteps) {
             val label = if (dpi != 0) "$dpi%" else if (s.isEn) "Follow" else "跟随"
-            Text(label, fontSize = 12.sp, color = if (dpi == remembered) Color.White else c.label,
+            Text(label, fontSize = 12.sp, color = if (dpi == remembered) activeText else chipText,
                 modifier = Modifier.clip(RoundedCornerShape(999.dp))
-                    .background(if (dpi == remembered) c.accent else c.segTrack)
+                    .background(if (dpi == remembered) activeBg else chipBg)
                     .clickable { onSet(monitor.id, dpi) }.padding(horizontal = 10.dp, vertical = 5.dp))
         }
     }
