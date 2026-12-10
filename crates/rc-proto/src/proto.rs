@@ -112,6 +112,8 @@ pub const MAX_REMEMBERED_VDISPLAYS: usize = 4;
 /// Info.streaming flags byte: this host understands CAN_DETACHED_DISPLAY.
 pub const INFO_DETACHED_DISPLAY_SUPPORTED: u8 = 4;
 pub const INFO_PRIVATE_PRIMARY_SWITCH: u8 = 8;
+/// A writable host session accepting native touch frames (tag 48).
+pub const INFO_MULTI_TOUCH_SUPPORTED: u8 = 16;
 
 /// `Msg::WatchWindows` modes: off, window list + icons only, or full (with live thumbnails).
 pub const WIN_WATCH_OFF: u8 = 0;
@@ -226,6 +228,60 @@ pub struct Streaming {
     /// False on legacy hosts; do not launch a detached display without this bit.
     pub detached_display_supported: bool,
     pub private_primary_switch: bool,
+    pub multi_touch_supported: bool,
+}
+
+pub const MAX_TOUCH_CONTACTS: usize = 10;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TouchPhase {
+    Down = 1,
+    Move = 2,
+    Up = 3,
+    Cancel = 4,
+}
+
+impl TryFrom<u8> for TouchPhase {
+    type Error = anyhow::Error;
+    fn try_from(phase: u8) -> Result<Self> {
+        Ok(match phase {
+            1 => Self::Down,
+            2 => Self::Move,
+            3 => Self::Up,
+            4 => Self::Cancel,
+            _ => bail!("invalid touch phase {phase}"),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TouchContact {
+    pub id: u8,
+    pub phase: TouchPhase,
+    pub x: u16,
+    pub y: u16,
+}
+
+/// All active fingers plus fingers released/canceled in this sample. Empty cancels all.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TouchFrame(Vec<TouchContact>);
+
+impl TouchFrame {
+    pub fn new(contacts: Vec<TouchContact>) -> Result<Self> {
+        let mut seen = 0u16;
+        for c in &contacts {
+            if usize::from(c.id) >= MAX_TOUCH_CONTACTS || seen & (1 << c.id) != 0 {
+                bail!("invalid or repeated touch slot {}", c.id);
+            }
+            seen |= 1 << c.id;
+        }
+        Ok(Self(contacts))
+    }
+
+    pub fn contacts(&self) -> &[TouchContact] {
+        &self.0
+    }
 }
 
 /// `AudioCfg::host_volume` sentinel: leave the host's speaker volume untouched
@@ -482,6 +538,8 @@ pub enum Msg {
     TextInput { text: String },
     /// Viewer -> host: stylus/pen input (`phase`: 0 hover, 1 down, 2 move, 3 up, 4 cancel).
     Pen { phase: u8, x: u16, y: u16, pressure: u16, tilt_x: i8, tilt_y: i8, flags: u8 },
+    /// Viewer -> host on the reliable control stream, only when Info advertises support.
+    TouchFrame(TouchFrame),
     /// Viewer -> host: external physical mouse relative motion.
     MouseDelta { dx: i16, dy: i16 },
     /// Viewer lost focus: let go of every key and button.
@@ -882,6 +940,7 @@ impl Msg {
             Msg::Key { .. } => 5,
             Msg::LockKeysReady => 46,
             Msg::LockKeys { .. } => 47,
+            Msg::TouchFrame(_) => 48,
             Msg::ReleaseAll => 6,
             Msg::RequestKeyframe => 7,
             Msg::Ping { .. } => 8,
@@ -954,6 +1013,9 @@ impl Msg {
             // Reserve the whole frame at once, just as extending by the encoded slice did.
             dst.reserve(9);
             self.encode_at_end(dst);
+        } else if let Msg::TouchFrame(frame) = self {
+            dst.reserve(6 + frame.0.len() * 6);
+            self.encode_at_end(dst);
         } else {
             dst.extend_from_slice(&self.encode());
         }
@@ -995,6 +1057,12 @@ impl Msg {
             Msg::TextInput { text } => {
                 w.long_str(text);
             }
+            Msg::TouchFrame(frame) => {
+                w.u8(frame.0.len() as u8);
+                for c in frame.contacts() {
+                    w.u8(c.id).u8(c.phase as u8).u16(c.x).u16(c.y);
+                }
+            }
             Msg::Pen { phase, x, y, pressure, tilt_x, tilt_y, flags } => {
                 w.u8(*phase)
                     .u16(*x)
@@ -1030,7 +1098,8 @@ impl Msg {
                 let format = s.can444 as u8 | (s.yuv444 as u8) << 1;
                 let detached = if s.detached_display_supported { INFO_DETACHED_DISPLAY_SUPPORTED } else { 0 };
                 let switch = if s.private_primary_switch { INFO_PRIVATE_PRIMARY_SWITCH } else { 0 };
-                w.u8(s.fps).u32(s.max_kbps).u8(format | detached | switch);
+                let touch = if s.multi_touch_supported { INFO_MULTI_TOUCH_SUPPORTED } else { 0 };
+                w.u8(s.fps).u32(s.max_kbps).u8(format | detached | switch | touch);
             }
             Msg::Desktop { name } => {
                 w.str(name);
@@ -1231,6 +1300,19 @@ impl Msg {
             3 => Msg::MouseButton { button: r.u8()?, down: r.u8()? != 0 },
             4 => Msg::Wheel { delta: r.u16()? as i16, horizontal: r.u8()? != 0 },
             5 => Msg::Key { scan: r.u16()?, down: r.u8()? != 0 },
+            48 => {
+                let n = usize::from(r.u8()?);
+                if n > MAX_TOUCH_CONTACTS || r.0.len() != n * 6 {
+                    bail!("invalid touch frame length");
+                }
+                let mut contacts = Vec::with_capacity(n);
+                for _ in 0..n {
+                    contacts.push(TouchContact {
+                        id: r.u8()?, phase: r.u8()?.try_into()?, x: r.u16()?, y: r.u16()?,
+                    });
+                }
+                Msg::TouchFrame(TouchFrame::new(contacts)?)
+            }
             46 => Msg::LockKeysReady,
             47 => Msg::LockKeys { mask: r.u8()? },
             6 => Msg::ReleaseAll,
@@ -1244,6 +1326,7 @@ impl Msg {
                     fps, max_kbps, can444: f & 1 != 0, yuv444: f & 2 != 0,
                     detached_display_supported: f & INFO_DETACHED_DISPLAY_SUPPORTED != 0,
                     private_primary_switch: f & INFO_PRIVATE_PRIMARY_SWITCH != 0,
+                    multi_touch_supported: f & INFO_MULTI_TOUCH_SUPPORTED != 0,
                 } }
             }
             11 => Msg::Stats(HostStats {
@@ -1474,6 +1557,32 @@ mod tests {
     }
 
     #[test]
+    fn touch_frame_wire_contract() {
+        let contacts: Vec<_> = (0..MAX_TOUCH_CONTACTS as u8).map(|id| TouchContact {
+            id, phase: [TouchPhase::Down, TouchPhase::Move, TouchPhase::Up, TouchPhase::Cancel][id as usize % 4],
+            x: u16::MAX, y: 0,
+        }).collect();
+        for frame in [TouchFrame::default(), TouchFrame::new(contacts).unwrap()] {
+            let msg = Msg::TouchFrame(frame);
+            let mut bytes = Vec::new();
+            msg.append_encoded(&mut bytes);
+            assert_eq!(Msg::decode(&bytes[4..]).unwrap(), msg);
+        }
+        let valid = [48, 1, 9, 3, 0, 0, 0xff, 0xff]; // Last finger lifted.
+        assert!(Msg::decode(&valid).is_ok());
+        for (index, bad) in [(1, 11), (2, 10), (3, 0)] {
+            let mut bytes = valid;
+            bytes[index] = bad;
+            assert!(Msg::decode(&bytes).is_err());
+        }
+        let mut repeated = valid.to_vec();
+        repeated.extend_from_slice(&valid[2..]);
+        assert!(Msg::decode(&repeated).is_err()); // Extra undeclared contact.
+        repeated[1] = 2;
+        assert!(Msg::decode(&repeated).is_err()); // Duplicate slot.
+    }
+
+    #[test]
     fn messages_round_trip() {
         let all = [
             Msg::Hello { caps: CAN_HEVC, proof: String::new(), quality: Quality::default(), vdisplay: VdisplayHello::default() },
@@ -1506,8 +1615,8 @@ mod tests {
             Msg::RequestKeyframe,
             Msg::Ping { t_us: 1 << 40 },
             Msg::Pong { t_us: 7 },
-            Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false, detached_display_supported: true, private_primary_switch: true } },
-            Msg::Info { width: 1920, height: 1080, encoder: "Intel® H.264".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true, detached_display_supported: false, private_primary_switch: false } },
+            Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false, detached_display_supported: true, private_primary_switch: true, multi_touch_supported: true } },
+            Msg::Info { width: 1920, height: 1080, encoder: "Intel® H.264".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false } },
             Msg::Stats(HostStats { fps: 60, kbps: 19_000, path: 1, host_p95_us: 9_000, rate_kbps: 20_000, size_max_pct: 340, ..Default::default() }),
             Msg::Probe { x: 100, y: 200 },
             Msg::ProbeReply { x: 101, y: 199 },
@@ -1672,7 +1781,7 @@ mod tests {
             for yuv444 in [false, true] {
                 let info = |detached_display_supported| Msg::Info {
                     width: 640, height: 480, encoder: "h264".into(),
-                    streaming: Streaming { fps: 30, max_kbps: 1000, can444, yuv444, detached_display_supported, private_primary_switch: false },
+                    streaming: Streaming { fps: 30, max_kbps: 1000, can444, yuv444, detached_display_supported, private_primary_switch: false, multi_touch_supported: false },
                 };
                 let legacy = info(false).encode();
                 let mut upgraded = info(true).encode();
