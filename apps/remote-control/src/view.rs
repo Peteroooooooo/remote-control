@@ -740,7 +740,7 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
     crate::quality::connect(plain_tx.clone());
     crate::quality::set_streaming(
         (2560, 1440),
-        crate::proto::Streaming { fps: 120, max_kbps: 25_000, can444: true, yuv444: false, detached_display_supported: false, private_primary_switch: false },
+        crate::proto::Streaming { fps: 120, max_kbps: 25_000, can444: true, yuv444: false, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false },
     );
     let _ = crate::audio::config::start("preview-device");
     crate::audio::config::connect(plain_tx);
