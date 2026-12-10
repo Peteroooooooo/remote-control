@@ -51,6 +51,7 @@ pub struct Injector {
     pen_device: Option<Option<HSYNTHETICPOINTERDEVICE>>,
     touch_device: Option<HSYNTHETICPOINTERDEVICE>,
     touch_slots: TouchSlots,
+    touch_flush_at: Option<Instant>,
     pen_down: bool,
     pen_last_pos: (i32, i32),
 }
@@ -154,6 +155,14 @@ fn touch_error(operation: &str, e: &windows::core::Error) {
     if n.is_power_of_two() { crate::log!("input: native touch {operation} failed ({n}): {e}"); }
 }
 
+/// Minimum interval after the first contact's `DOWN` before a standalone `UPDATE`
+/// makes Windows `win32k` commit the gesture to the app (~8–10 ms threshold under
+/// 1 ms timer resolution). Sending the first `UPDATE` earlier leaves the contact
+/// buffered until drag/lift, and adding 2+ fingers before commit triggers OS
+/// multi-finger gesture interception.
+const TOUCH_COMMIT_DELAY: Duration = Duration::from_millis(12);
+const TOUCH_POST_COMMIT_GAP: Duration = Duration::from_millis(1);
+
 type TouchSlots = [Option<POINT>; MAX_TOUCH_CONTACTS];
 
 fn touch_input(id: usize, flags: POINTER_FLAGS, point: POINT) -> POINTER_TYPE_INFO {
@@ -209,6 +218,7 @@ impl Injector {
             pen_device: None,
             touch_device: None,
             touch_slots: [None; MAX_TOUCH_CONTACTS],
+            touch_flush_at: None,
             pen_down: false,
             pen_last_pos: (0, 0),
         }
@@ -216,6 +226,44 @@ impl Injector {
 
     pub fn touching(&self) -> bool {
         self.touch_slots.iter().any(Option::is_some)
+    }
+
+    pub fn touch_flush_deadline(&self) -> Option<Instant> {
+        self.touch_flush_at
+    }
+
+    fn touch_target_valid(&mut self, ready: &impl Fn(RECT) -> bool) -> bool {
+        if ready(self.display) && crate::desktop::user_desktop_shown() && !crate::desktop::switched() {
+            return true;
+        }
+        self.cancel_touch();
+        false
+    }
+
+    /// Windows `win32k` holds a newly-injected `POINTER_FLAG_DOWN` until either a
+    /// subsequent `UPDATE` frame or `UP` arrives. Sending a 0-delta `UPDATE`
+    /// shortly after `DOWN` flushes `WM_POINTERDOWN` immediately for stationary taps/holds.
+    pub fn flush_touch_update(&mut self, ready: &impl Fn(RECT) -> bool) {
+        if self.touch_flush_at.take().is_none() || !self.touch_target_valid(ready) {
+            return;
+        }
+        let Some(dev) = self.touch_device else { return; };
+        let mut inputs = [POINTER_TYPE_INFO::default(); MAX_TOUCH_CONTACTS];
+        let mut count = 0;
+        for (id, slot) in self.touch_slots.iter().enumerate() {
+            if let Some(p) = *slot {
+                inputs[count] = touch_input(id, POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT, p);
+                count += 1;
+            }
+        }
+        if count > 0 {
+            if let Err(e) = unsafe { InjectSyntheticPointerInput(dev, &inputs[..count]) } {
+                touch_error("flushing touch update", &e);
+                self.cancel_touch();
+            } else {
+                std::thread::sleep(TOUCH_POST_COMMIT_GAP);
+            }
+        }
     }
 
     pub fn cancel_touch(&mut self) {
@@ -230,9 +278,10 @@ impl Injector {
             unsafe { DestroySyntheticPointerDevice(dev) };
         }
         self.touch_slots.fill(None);
+        self.touch_flush_at = None;
     }
 
-    pub fn touch(&mut self, frame: &TouchFrame) {
+    pub fn touch(&mut self, frame: &TouchFrame, ready: &impl Fn(RECT) -> bool) {
         if frame.contacts().is_empty() || self.display.right <= self.display.left
             || self.display.bottom <= self.display.top || !crate::desktop::user_desktop_shown()
         {
@@ -246,6 +295,7 @@ impl Injector {
             }
         }
         self.refresh_virtual_desktop(!self.touching());
+        let was_touching = self.touching();
         let mut inputs = [POINTER_TYPE_INFO::default(); MAX_TOUCH_CONTACTS];
         let Some(next) = prepare_touch(&self.touch_slots, frame, &self.display, &self.virt, &mut inputs) else {
             // A MOVE arriving after a display change must not become a DOWN.
@@ -256,11 +306,48 @@ impl Injector {
             self.touch_device = unsafe { CreateSyntheticPointerDevice(PT_TOUCH, MAX_TOUCH_CONTACTS as u32, POINTER_FEEDBACK_DEFAULT) }
                 .inspect_err(|e| touch_error("creating device", e)).ok();
         }
-        if let Some(dev) = self.touch_device {
-            match unsafe { InjectSyntheticPointerInput(dev, &inputs[..frame.contacts().len()]) } {
-                Ok(()) => self.touch_slots = next,
-                Err(e) => { touch_error("injecting frame", &e); self.cancel_touch(); }
+        let Some(dev) = self.touch_device else { return; };
+
+        let has_down = frame.contacts().iter().any(|c| c.phase == TouchPhase::Down);
+
+        // For a simultaneous first frame, commit finger 1 before submitting the rest.
+        let simultaneous = !was_touching && frame.contacts().len() > 1;
+        if simultaneous {
+            let id = usize::from(frame.contacts()[0].id);
+            if let Err(e) = unsafe { InjectSyntheticPointerInput(dev, &inputs[..1]) } {
+                touch_error("injecting initial contact", &e);
+                self.cancel_touch();
+                return;
             }
+            self.touch_slots[id] = next[id];
+            self.touch_flush_at = Some(Instant::now() + TOUCH_COMMIT_DELAY);
+            if let Some(p) = next[id] {
+                inputs[0] = touch_input(id, POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT, p);
+            }
+        }
+
+        if has_down && let Some(at) = self.touch_flush_at {
+            std::thread::sleep(at.saturating_duration_since(Instant::now()));
+            self.flush_touch_update(ready);
+            if self.touch_device.is_none() || !self.touch_target_valid(ready) { return; }
+        }
+
+        match unsafe { InjectSyntheticPointerInput(dev, &inputs[..frame.contacts().len()]) } {
+            Ok(()) => {
+                self.touch_slots = next;
+                if !self.touching() {
+                    self.touch_flush_at = None;
+                } else if !was_touching && !simultaneous && has_down {
+                    self.touch_flush_at = Some(Instant::now() + TOUCH_COMMIT_DELAY);
+                } else if let Some(at) = self.touch_flush_at
+                    && !has_down
+                    && Instant::now() >= at
+                {
+                    // A MOVE at or after the commit deadline already flushed win32k.
+                    self.touch_flush_at = None;
+                }
+            }
+            Err(e) => { touch_error("injecting frame", &e); self.cancel_touch(); }
         }
     }
 
@@ -619,6 +706,16 @@ fn desktop_to_synthetic_pointer(virt: &RECT, px: i32, py: i32) -> (i32, i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_touch_flush_drops_contacts_on_a_retired_target() {
+        let mut inj = Injector::new(RECT { left: 0, top: 0, right: 100, bottom: 100 });
+        inj.touch_slots[0] = Some(POINT { x: 20, y: 20 });
+        inj.touch_flush_at = Some(Instant::now());
+        inj.flush_touch_update(&|_| false);
+        assert!(!inj.touching());
+        assert!(inj.touch_flush_deadline().is_none());
+    }
 
     #[test]
     fn touch_keeps_ids_through_partial_lift_and_rejects_stale_streams() {

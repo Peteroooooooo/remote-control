@@ -1165,7 +1165,9 @@ async fn control_loop(
         let mut gamepad_host = shared_services.then(|| crate::gamepad::GamepadHost::new(wtx_gamepad));
         let mut last_move_pos: Option<(u16, u16)> = None;
         let mut last_move_at = Instant::now() - Duration::from_secs(1);
-        let touch_ready = |display| !touch_output.no_display.load(Ordering::Relaxed)
+        let touch_ready = |display| !touch_output.stop.load(Ordering::Relaxed)
+            && !touch_output.viewer_away.load(Ordering::Relaxed) && !touch_output.no_display.load(Ordering::Relaxed)
+            && display == *touch_output.display.lock().unwrap()
             && touch_output.monitors.touch_output_ready(display, touch_output.target_window.load(Ordering::Acquire) != 0);
         let mut last_touch_check = Instant::now();
         loop {
@@ -1181,7 +1183,15 @@ async fn control_loop(
                     }
                     last_touch_check = Instant::now();
                 }
-                match inj_rx.recv_timeout(poll.saturating_sub(last_touch_check.elapsed())) {
+                let now = Instant::now();
+                if inj.touch_flush_deadline().is_some_and(|at| now >= at) {
+                    inj.flush_touch_update(&touch_ready);
+                }
+                let mut wait = poll.saturating_sub(last_touch_check.elapsed());
+                if let Some(at) = inj.touch_flush_deadline() {
+                    wait = wait.min(at.saturating_duration_since(now));
+                }
+                match inj_rx.recv_timeout(wait) {
                     Ok(cmd) => cmd,
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
@@ -1190,12 +1200,12 @@ async fn control_loop(
             match cmd {
                 InjectCmd::CancelTouch => inj.cancel_touch(),
                 InjectCmd::Touch { display, frame } => {
-                    if display != *touch_output.display.lock().unwrap() || !touch_ready(display) {
+                    if !touch_ready(display) {
                         inj.cancel_touch();
                         continue;
                     }
                     inj.set_display(display);
-                    inj.touch(&frame);
+                    inj.touch(&frame, &touch_ready);
                 }
                 InjectCmd::Move { display, x, y } => {
                     inj.set_display(display);
@@ -1291,6 +1301,7 @@ async fn control_loop(
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept)
                     && !sh.viewer_away.load(Ordering::Relaxed) && !frame.contacts().is_empty()
                 {
+                    sh.mark_pointer_inject();
                     let _ = inj_tx.send(InjectCmd::Touch { display, frame });
                 } else {
                     let _ = inj_tx.send(InjectCmd::CancelTouch);

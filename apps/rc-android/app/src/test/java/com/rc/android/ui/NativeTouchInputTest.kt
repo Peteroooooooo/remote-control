@@ -5,6 +5,20 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NativeTouchInputTest {
+    @Test fun finalMotionPrecedesLiftButNotCancelOrStationaryTap() {
+        val sent = mutableListOf<IntArray>()
+        val input = NativeTouchInput({}, { sent.add(it) })
+        fun frame(phase: Int, x: Float) = input.frame(1, 0, phase, { 7 }) { _, _ -> x to .5f }
+        frame(1, .1f)
+        frame(3, .9f) // A device can report the final position only in ACTION_UP.
+        assertEquals(listOf(1, 2, 3), sent.map { it[1] })
+        assertEquals(sent.last()[2], sent[1][2])
+        sent.clear()
+        frame(1, .2f); frame(3, .2f)
+        frame(1, .2f); frame(4, .7f)
+        assertEquals(listOf(1, 3, 1, 4), sent.map { it[1] })
+    }
+
     @Test fun slotsSurviveIndexChangesAndOnlyMovesCoalesce() {
         var next: Runnable? = null
         val sent = mutableListOf<IntArray>()
@@ -15,7 +29,7 @@ class NativeTouchInputTest {
         frame(listOf(17, 3), 1, 1)
         frame(listOf(17, 3), -1, 2, .2f)
         frame(listOf(17, 3), -1, 2, .8f)
-        frame(listOf(17, 3), 0, 3)
+        frame(listOf(17, 3), 0, 3, .8f)
         assertEquals(4, sent.size)
         assertEquals((.8f * 65535f).toInt(), sent[2][2])
         assertEquals(listOf(0, 3, 1, 2), sent.last().filterIndexed { i, _ -> i % 4 < 2 })
