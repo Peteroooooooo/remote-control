@@ -779,10 +779,40 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     fun setMonitorDpi(id: String, dpi: Int) {
+        _ui.update { st ->
+            val next = if (dpi == 0) st.sessionMonitorDpi - id else st.sessionMonitorDpi + (id to dpi)
+            st.copy(sessionMonitorDpi = next)
+        }
         val generation = sessionGen.get()
         ioExecutor.execute {
             if (sessionGen.get() == generation) RcNative.nativeSetMonitorDpi(id, dpi)
         }
+    }
+
+    fun toggleRememberMonitorDpi() {
+        val st = _ui.value
+        val devId = st.activeDevice?.id ?: return
+        val next = !st.vdisplayPref.rememberMonitorDpi
+        _ui.update { cur ->
+            val nextSession = if (next) {
+                cur.sessionMonitorDpi
+            } else {
+                cur.vdisplayPref.monitorDpi.filterValues { it != 0 } + cur.sessionMonitorDpi
+            }
+            val updatedDpi = if (next) {
+                cur.vdisplayPref.monitorDpi + cur.sessionMonitorDpi.filterValues { it != 0 }
+            } else {
+                emptyMap()
+            }
+            cur.copy(
+                sessionMonitorDpi = nextSession,
+                vdisplayPref = cur.vdisplayPref.copy(
+                    rememberMonitorDpi = next,
+                    monitorDpi = updatedDpi,
+                )
+            )
+        }
+        ioExecutor.execute { RcNative.nativeSetRememberMonitorDpi(devId, next) }
     }
 
     fun selectMonitor(index: Int) {
@@ -1694,6 +1724,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             customHz = o.optInt("custom_hz", 60),
             autoPrivacy = o.optBoolean("auto_privacy", false),
             lockOnDisconnect = o.optBoolean("lock_on_disconnect", false),
+            rememberMonitorDpi = o.optBoolean("remember_monitor_dpi", false),
             monitorDpi = o.optJSONObject("monitor_dpi")?.let { values ->
                 values.keys().asSequence().associateWith { values.getInt(it) }
             }.orEmpty(),

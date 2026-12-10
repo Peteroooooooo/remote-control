@@ -991,11 +991,14 @@ fun PrivacyAndLockSection(
 internal fun MonitorDpiRow(
     state: RcUiState,
     onSet: (String, Int) -> Unit,
+    onToggleRememberMonitorDpi: () -> Unit = {},
     modifier: Modifier = Modifier,
     darkSurface: Boolean = false,
 ) {
     val monitor = state.dpiMonitor ?: return
-    val remembered = state.vdisplayPref.monitorDpi[monitor.id] ?: 0
+    val activeDpi = state.sessionMonitorDpi[monitor.id]
+        ?: if (state.vdisplayPref.rememberMonitorDpi) (state.vdisplayPref.monitorDpi[monitor.id] ?: 0) else 0
+    val rememberOn = state.vdisplayPref.rememberMonitorDpi
     val c = RcThemeColors.current
     val s = RcL10n.current
     val titleColor = if (darkSurface) Color(0x80EBEBF5) else c.label2
@@ -1003,19 +1006,80 @@ internal fun MonitorDpiRow(
     val chipText = if (darkSurface) Color.White else c.label
     val activeBg = if (darkSurface) Color.White else c.accent
     val activeText = if (darkSurface) Color(0xFF141519) else c.onPrimary
-    Row(
-        modifier.horizontalScroll(rememberScrollState()).padding(vertical = 2.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(if (s.isEn) "Display scale" else "当前屏缩放", color = titleColor,
-            modifier = Modifier.background(chipBg, RoundedCornerShape(8.dp)).padding(4.dp), fontSize = 11.sp)
-        for (dpi in listOf(0) + monitor.dpiSteps) {
-            val label = if (dpi != 0) "$dpi%" else if (s.isEn) "Follow" else "跟随"
-            Text(label, fontSize = 12.sp, color = if (dpi == remembered) activeText else chipText,
-                modifier = Modifier.clip(RoundedCornerShape(999.dp))
-                    .background(if (dpi == remembered) activeBg else chipBg)
-                    .clickable { onSet(monitor.id, dpi) }.padding(horizontal = 10.dp, vertical = 5.dp))
+    val switchTrack = if (rememberOn) {
+        if (darkSurface) Color(0xE8FFFFFF) else c.accent
+    } else {
+        if (darkSurface) Color(0x22FFFFFF) else c.segTrack
+    }
+    val switchRim = if (rememberOn) Color.Transparent else if (darkSurface) Color(0x2AFFFFFF) else c.label2.copy(alpha = 0.25f)
+    val switchKnob = if (rememberOn) {
+        if (darkSurface) Color(0xFF18191D) else c.onPrimary
+    } else {
+        if (darkSurface) Color(0xB8FFFFFF) else c.label2
+    }
+    Column(modifier = modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = if (s.isEn) "Display scale" else "当前屏缩放",
+                color = titleColor,
+                fontSize = 11.sp,
+            )
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = onToggleRememberMonitorDpi,
+                    ),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = if (s.isEn) "Remember" else "记住缩放",
+                    color = titleColor,
+                    fontSize = 11.sp,
+                )
+                Box(
+                    modifier = Modifier
+                        .size(width = 32.dp, height = 18.dp)
+                        .clip(CircleShape)
+                        .background(switchTrack)
+                        .border(0.75.dp, switchRim, CircleShape)
+                        .padding(2.dp),
+                    contentAlignment = if (rememberOn) Alignment.CenterEnd else Alignment.CenterStart,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(14.dp)
+                            .clip(CircleShape)
+                            .background(switchKnob),
+                    )
+                }
+            }
+        }
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(top = 4.dp, bottom = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            for (dpi in listOf(0) + monitor.dpiSteps) {
+                val label = if (dpi != 0) "$dpi%" else if (s.isEn) "Restore" else "还原"
+                Text(
+                    label,
+                    fontSize = 12.sp,
+                    color = if (dpi == activeDpi) activeText else chipText,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(if (dpi == activeDpi) activeBg else chipBg)
+                        .clickable { onSet(monitor.id, dpi) }
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                )
+            }
         }
     }
 }

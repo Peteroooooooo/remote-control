@@ -313,6 +313,7 @@ pub struct VdisplayPref {
     pub remember_vdisplays: bool,
     pub remembered_vdisplays: Vec<VdisplaySpec>,
     pub monitor_dpi: BTreeMap<String, u16>,
+    pub remember_monitor_dpi: bool,
 }
 
 impl Default for VdisplayPref {
@@ -329,6 +330,7 @@ impl Default for VdisplayPref {
             remember_vdisplays: false,
             remembered_vdisplays: Vec::new(),
             monitor_dpi: BTreeMap::new(),
+            remember_monitor_dpi: false,
         }
     }
 }
@@ -368,7 +370,7 @@ fn format_vdisp_pref_line(device: &str, p: &VdisplayPref) -> String {
     let remembered = format_remembered_vdisplays(&p.remembered_vdisplays);
     let dpi = serde_json::to_string(&p.monitor_dpi).expect("string keys and integer values");
     format!(
-        "{device}\t{clean_id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{remembered}\t{dpi}",
+        "{device}\t{clean_id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{remembered}\t{dpi}\t{}",
         p.has_auto as u8,
         p.auto_mode as u8,
         p.custom_w,
@@ -377,6 +379,7 @@ fn format_vdisp_pref_line(device: &str, p: &VdisplayPref) -> String {
         p.auto_privacy as u8,
         p.lock_on_disconnect as u8,
         p.remember_vdisplays as u8,
+        p.remember_monitor_dpi as u8,
     )
 }
 
@@ -403,6 +406,7 @@ fn parse_vdisp_pref_line(line: &str) -> Option<(&str, VdisplayPref)> {
             remember_vdisplays: f.get(9).is_some_and(|s| *s == "1"),
             remembered_vdisplays: f.get(10).map(|s| parse_remembered_vdisplays(s)).unwrap_or_default(),
             monitor_dpi: f.get(11).and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default(),
+            remember_monitor_dpi: f.get(12).is_some_and(|s| *s == "1"),
         },
     ))
 }
@@ -725,6 +729,7 @@ mod tests {
             assert!(!p.remember_vdisplays);
             assert!(p.remembered_vdisplays.is_empty());
             assert!(p.monitor_dpi.is_empty());
+            assert!(!p.remember_monitor_dpi);
         }
 
         let specs = vec![
@@ -736,6 +741,7 @@ mod tests {
             remember_vdisplays: true,
             remembered_vdisplays: specs.clone(),
             monitor_dpi: BTreeMap::from([("panel\\with\ttab".into(), 225)]),
+            remember_monitor_dpi: true,
             ..Default::default()
         };
         let line = format_vdisp_pref_line("peer", &pref);

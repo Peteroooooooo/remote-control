@@ -1607,9 +1607,10 @@ impl DpiRestore {
         let new = self.first_reports(list);
         if new.is_empty() { return; }
         // Another window can change or clear a preference before this screen appears.
-        let saved = crate::quality::vdisp_pref(self.device.as_deref().unwrap()).monitor_dpi;
+        let pref = crate::quality::vdisp_pref(self.device.as_deref().unwrap());
+        if !pref.remember_monitor_dpi { return; }
         for m in new {
-            if let Some(&dpi) = saved.get(&m.id)
+            if let Some(&dpi) = pref.monitor_dpi.get(&m.id)
                 && dpi != m.dpi_percent && window::supports_dpi(m, dpi)
             {
                 let _ = ctrl.send(Msg::SetMonitorDpi { monitor_id: m.id.clone(), dpi_percent: dpi });
@@ -2036,7 +2037,10 @@ fn run_connected(
         let mut privacy_error = None;
         let streams = match rt.block_on(conn.open_bi()) {
             Ok((mut send, recv)) => {
-                if primary { window::reset_vdisplay_memory(); }
+                if primary {
+                    window::reset_vdisplay_memory();
+                    window::reset_session_monitor_dpi();
+                }
                 let choice = crate::quality::choice();
                 let restore = if primary { crate::quality::restore_vdisplays(&id, a.view_only) } else { Vec::new() };
                 let hello = desktop_hello(caps, proof.clone(), choice.quality(init_screen), hello_vdisplay(&id, a.view_only), restore);
@@ -2450,7 +2454,10 @@ fn run_connected(
                         s if s.size == (0, 0) => init_screen,
                         s => s,
                     };
-                    if primary { window::reset_vdisplay_memory(); }
+                    if primary {
+                        window::reset_vdisplay_memory();
+                        window::reset_session_monitor_dpi();
+                    }
                     let quality = choice.quality(screen);
                     let restore = if primary { crate::quality::restore_vdisplays(&dev_id, view_only) } else { Vec::new() };
                     let hello = desktop_hello(caps, proof.clone(), quality, hello_vdisplay(&dev_id, view_only), restore);

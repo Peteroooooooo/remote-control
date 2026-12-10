@@ -424,6 +424,7 @@ impl Chip {
 enum MonAction {
     SelectMonitor(usize, String),
     SetMonitorDpi(String, u16),
+    ToggleRememberMonitorDpi,
     /// Open a window of its own for this display: (its id, the name shown here).
     Detach(String, String, bool),
     CloseVirtual(String),
@@ -504,6 +505,7 @@ struct Look {
     monitor_idx: usize,
     monitor_list: Vec<MonitorDesc>,
     remembered_dpi: u16,
+    remember_monitor_dpi: bool,
     windows: Vec<WindowDesc>,
     vdriver_status: u8,
     vdriver_error: String,
@@ -531,7 +533,7 @@ fn look() -> Look {
     let (monitor_idx, monitor_list) = window::monitors_list();
     let (vdriver_status, vdriver_error) = window::vdriver_status();
     let pref = quality::current_device_id().map(|dev| quality::vdisp_pref(&dev)).unwrap_or_default();
-    let remembered_dpi = monitor_list.get(monitor_idx).and_then(|m| pref.monitor_dpi.get(&m.id)).copied().unwrap_or(0);
+    let remembered_dpi = monitor_list.get(monitor_idx).map(|m| window::active_monitor_dpi(&m.id, &pref)).unwrap_or(0);
     Look {
         tone: i.tone,
         badge,
@@ -543,6 +545,7 @@ fn look() -> Look {
         monitor_idx,
         monitor_list,
         remembered_dpi,
+        remember_monitor_dpi: pref.remember_monitor_dpi,
         windows: window::remote_windows(),
         vdriver_status,
         vdriver_error,
@@ -2939,16 +2942,55 @@ fn monitor_menu_layout_inner(
         let left = pad + px(6);
         let right = w - left;
         let h = px(24);
+        let sw_w = px(28);
+        let sw_h = px(16);
+        let knob_d = px(12);
+        let sw_r = right;
+        let sw_l = sw_r - sw_w;
+        let rem_txt = tr("记住缩放", "Remember");
+        let rem_w = c.text_width(rem_txt, f_sm);
+        let rem_l = sw_l - px(6) - rem_w;
         elems.push(MonElem::Text {
-            r: rect(left, y, right, y + h), text: tr("当前屏缩放", "Current display scale").into(),
+            r: rect(left, y, rem_l - px(10), y + h), text: tr("当前屏缩放", "Current display scale").into(),
             color: pal.text2, center: false, font: MonFont::Small,
+        });
+        elems.push(MonElem::Button {
+            r: rect(rem_l - px(6), y, sw_r + px(2), y + h),
+            radius: px(6),
+            text: String::new(),
+            action: MonAction::ToggleRememberMonitorDpi,
+            style: BtnStyle::Row,
+            active: false,
+            disabled: false,
+            font: MonFont::Small,
+        });
+        elems.push(MonElem::Text {
+            r: rect(rem_l, y, sw_l - px(6), y + h),
+            text: rem_txt.into(),
+            color: if look.remember_monitor_dpi { pal.text } else { pal.text2 },
+            center: false,
+            font: MonFont::Small,
+        });
+        let sw_t = y + (h - sw_h) / 2;
+        elems.push(MonElem::Fill {
+            r: rect(sw_l, sw_t, sw_r, sw_t + sw_h),
+            radius: sw_h / 2,
+            fill: Some(if look.remember_monitor_dpi { pal.green } else { pal.slider_track }),
+            outline: None,
+        });
+        let knob_x = if look.remember_monitor_dpi { sw_r - px(2) - knob_d } else { sw_l + px(2) };
+        elems.push(MonElem::Fill {
+            r: rect(knob_x, sw_t + px(2), knob_x + knob_d, sw_t + px(2) + knob_d),
+            radius: knob_d / 2,
+            fill: Some(pal.slider_knob),
+            outline: None,
         });
         y += h;
         let mut x = left;
         for dpi in std::iter::once(0).chain(crate::proto::DPI_SCALE_STEPS.iter().copied()
             .filter(|v| mon.dpi_min_percent != 0 && (mon.dpi_min_percent..=mon.dpi_max_percent).contains(v)))
         {
-            let text = if dpi == 0 { tr("跟随", "Follow").into() } else { format!("{dpi}%") };
+            let text = if dpi == 0 { tr("还原", "Restore").into() } else { format!("{dpi}%") };
             let width = c.text_width(&text, f_sm) + px(16);
             if x + width > right { x = left; y += h + px(4); }
             elems.push(MonElem::Button {
@@ -4087,6 +4129,12 @@ fn submit_mon_create(st: &mut State) {
 fn run_mon_action(st: &mut State, action: MonAction) {
     match action {
         MonAction::SetMonitorDpi(id, dpi) => window::set_monitor_dpi(id, dpi),
+        MonAction::ToggleRememberMonitorDpi => {
+            if !window::input() {
+                return;
+            }
+            window::toggle_remember_monitor_dpi();
+        }
         MonAction::SelectMonitor(idx, id) => {
             let (_, list) = window::monitors_list();
             let Some(index) = resolve_monitor_row(&list, idx, &id) else { return };
@@ -6070,6 +6118,7 @@ mod tests {
             full: false,
             monitor_idx: 0,
             remembered_dpi: 0,
+            remember_monitor_dpi: false,
             monitor_list: vec![
                 MonitorDesc {
                     name: "DISPLAY1".into(),
@@ -6183,6 +6232,7 @@ mod tests {
         let idx = mon_hit_at(&st, lp).expect("hit");
         assert!(matches!(st.mon_hits[idx].0, MonAction::CloseVirtual(ref id) if id == "virt-1"));
         assert!(st.mon_hits.iter().any(|(a, _)| matches!(a, MonAction::ToggleRememberVdisplays)));
+        assert!(st.mon_hits.iter().any(|(a, _)| matches!(a, MonAction::ToggleRememberMonitorDpi)));
 
         // Unsupported host disables turning remember ON, but still allows turning it OFF.
         look.vdisplay_memory_supported = false;
