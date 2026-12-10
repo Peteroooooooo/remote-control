@@ -356,9 +356,17 @@ fn hello_vdisplay(device: &str, read_only: bool) -> crate::proto::VdisplayHello 
     hello
 }
 
-fn desktop_hello(caps: u8, proof: String, quality: crate::proto::Quality, vdisplay: crate::proto::VdisplayHello) -> Msg {
+fn desktop_hello(
+    caps: u8,
+    proof: String,
+    quality: crate::proto::Quality,
+    vdisplay: crate::proto::VdisplayHello,
+    restore_vdisplays: Vec<crate::proto::VdisplaySpec>,
+) -> Msg {
     match CHILD_GRANT.lock().unwrap().as_ref() {
         Some(grant) => Msg::PrivateHello { caps, proof, quality, vdisplay, grant: grant.clone() },
+        None if caps & crate::proto::CAN_VDISPLAY_MEMORY != 0 =>
+            Msg::HelloWithVdisplayMemory { caps, proof, quality, vdisplay, restore_vdisplays },
         None => Msg::Hello { caps, proof, quality, vdisplay },
     }
 }
@@ -1337,7 +1345,11 @@ fn run_inner(a: &ViewArgs) -> Result<()> {
             Err(_) => 0,
         } | crate::proto::CAN_NO_WINDOWS
             | if a.view_only { 0 } else { crate::proto::CAN_RELATIVE_MOUSE | crate::proto::CAN_LOCK_KEYS }
-            | if a.display.is_some() { crate::proto::CAN_DETACHED_DISPLAY } else { crate::proto::CAN_PRIVATE_POPOUT };
+            | if a.display.is_some() {
+                crate::proto::CAN_DETACHED_DISPLAY
+            } else {
+                crate::proto::CAN_PRIVATE_POPOUT | if a.view_only { 0 } else { crate::proto::CAN_VDISPLAY_MEMORY }
+            };
         run_connected(&rt, a, Route { link, ep: ep.clone(), target, relay_only }, &conn, t_start, caps, proof)
     });
     rt.block_on(async {
@@ -1696,6 +1708,9 @@ fn spawn_ctrl_read(
                     log!("virtual display error: {message}");
                     window::set_vdisplay_error(message);
                 }
+                Msg::VdisplayMemory(event) if !window::detached() => {
+                    window::on_vdisplay_memory(event);
+                }
                 Msg::PrivatePopout { grant, primary } if !window::detached() && window::privacy_screen() => {
                     *PARENT_GRANT.lock().unwrap() = Some((grant, primary));
                     publish_popout_scope(true);
@@ -1973,8 +1988,10 @@ fn run_connected(
         let mut privacy_error = None;
         let streams = match rt.block_on(conn.open_bi()) {
             Ok((mut send, recv)) => {
+                if primary { window::reset_vdisplay_memory(); }
                 let choice = crate::quality::choice();
-                let hello = desktop_hello(caps, proof.clone(), choice.quality(init_screen), hello_vdisplay(&id, a.view_only));
+                let restore = if primary { crate::quality::restore_vdisplays(&id, a.view_only) } else { Vec::new() };
+                let hello = desktop_hello(caps, proof.clone(), choice.quality(init_screen), hello_vdisplay(&id, a.view_only), restore);
                 match rt.block_on(async {
                     send.write_all(&hello.encode()).await?;
                     if primary { send.write_all(&Msg::Audio(crate::audio::config::choice()).encode()).await } else { Ok(()) }
@@ -2384,8 +2401,10 @@ fn run_connected(
                         s if s.size == (0, 0) => init_screen,
                         s => s,
                     };
+                    if primary { window::reset_vdisplay_memory(); }
                     let quality = choice.quality(screen);
-                    let hello = desktop_hello(caps, proof.clone(), quality, hello_vdisplay(&dev_id, view_only));
+                    let restore = if primary { crate::quality::restore_vdisplays(&dev_id, view_only) } else { Vec::new() };
+                    let hello = desktop_hello(caps, proof.clone(), quality, hello_vdisplay(&dev_id, view_only), restore);
                     if let Err(e) = async {
                         new_send.write_all(&hello.encode()).await?;
                         if primary { new_send.write_all(&Msg::Audio(crate::audio::config::choice()).encode()).await } else { Ok(()) }
