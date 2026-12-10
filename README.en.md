@@ -29,12 +29,12 @@
 
 ## Key Highlights
 
-- **High-FPS Desktop & Virtual Displays**: GPU-accelerated up to 144 fps with 4:4:4 crisp text and lossless audio; supports virtual screens for headless PCs, cross-monitor window pulling, file clipboard sync, and lock-screen control.
+- **High-FPS Desktop & Virtual Displays**: GPU-accelerated up to 144 fps with 4:4:4 crisp text and lossless audio; supports virtual screens for headless PCs (with per-host remember & auto-restore), per-monitor Windows DPI scaling (opt-in memory, auto-restored on disconnect), pop-out multi-monitor windows, cross-monitor window pulling, automatic relative game mouse, file clipboard sync, and lock-screen control.
 - **Privacy Screen**: One click blanks the remote monitor and locks local mouse and keyboard input against onlookers, with optional auto-enable on connect.
 - **Xbox 360 Gamepad Support**: Physical controller passthrough on Windows, plus Bluetooth / USB-C controllers and a customizable on-screen virtual gamepad on Android (up to 4 slots with rumble; ViGEmBus driver installed on demand on the host).
-- **Android PC Hub (~7.4 MB)**: Live multi-display and window hub with cross-monitor window pulling; full screen supports Trackpad / Direct-Touch modes, stylus, Bluetooth / external mouse, and a floating quick keyboard & shortcut bar. See the [Android Guide](docs/guides/android.en.md).
+- **Android PC Hub (~7.4 MB)**: Live multi-display and window hub with cross-monitor window pulling; full screen supports Trackpad / Direct-Touch modes, opt-in native multitouch, stylus, Bluetooth / external mouse (with relative game mouse), per-monitor scaling, and a floating quick keyboard & shortcut bar. See the [Android Guide](docs/guides/android.en.md).
 - **Native AI Agent & CLI**: One-click Skill install lets Claude Code and Codex run commands, transfer files, capture screenshots, and drive Windows desktop apps—even when locked or headless with the background service installed.
-- **Single Portable Exe, Zero Accounts**: One ~26 MB Windows `.exe` (optional drivers installed on demand) with light, dark, and custom glass themes plus QR code sharing.
+- **Single Portable Exe, Zero Accounts**: One ~28 MB Windows `.exe` (optional drivers installed on demand) with light, dark, and custom glass themes plus QR code sharing.
 - **P2P-First & Self-Hosted Relays**: Built on QUIC for direct connections and steadier weak-network streaming; supports self-hosted relays with automatic best-route switching.
 - **End-to-End Encrypted & Built-in Diagnostics**: Full end-to-end encryption plus one-click Network Diagnostics.
 
@@ -48,8 +48,8 @@
 | **Account, License & Pricing** | No account · Open-source (AGPL-3.0) · Free | No account · Open-source · Free core (Pro paid) | No account · Open-source · Free | Login required · Closed-source · Free tier + paid VIP for 144 fps / virtual display | Account required · Closed-source · Free tier + paid tiers for high quality / peripherals |
 | **Connection & Relay** | P2P first · Self-hosted `rc-relay` required when P2P fails (no free public relay) | P2P first · Free public relays or self-hosted `hbbs`+`hbbr` | LAN / port-forward / VPN (no official relay) | Vendor multi-route public relays (out of the box) | Vendor public relays (out of the box); Sunlogin also has hardware wake ecosystem |
 | **Video & Audio** | Up to 144 fps · 4:4:4 (Win-to-Win) · 24-bit lossless; no true HDR / AV1 / mic passthrough | Up to 120 fps · 4:4:4 · AV1 | 120+ fps · 4:4:4 · AV1 & True HDR | Free: HD 30 fps (incl. mic); VIP: 4K 144 fps / 4:4:4 / HDR | ToDesk free: 1080p 30 fps; paid: 4K 144 Hz / 4:4:4 / HDR |
-| **Virtual & Multi-Display** | Built-in virtual display driver (on-demand) + Privacy Screen + window pulling (one monitor at a time) | Virtual display (IDD) + Privacy Mode + multi-monitor switching | Apollo auto-creates per-client virtual displays (with HDR); stock Sunshine needs separate driver | Free: basic privacy screen; VIP: virtual display / wireless secondary / multi-to-multi | Virtual display, privacy screen, multi-monitor (mostly paid tiers) |
-| **Mobile UX** | Android only: PC Hub + Dock + Trackpad / Direct-Touch + external mouse + floating keyboard | Standard full-screen + trackpad mode | Stock Moonlight is full-screen; Artemis adds trackpad / direct-touch / local cursor / custom buttons | Full-screen + game overlay (VIP adds 500+ keymaps & external KB/mouse) | Full-screen + trackpad / Bluetooth KB & mouse / game overlay (some paid) |
+| **Virtual & Multi-Display** | Built-in virtual display driver (on-demand, with remember/restore) + Privacy Screen + per-monitor scaling + pop-out windows + window pulling | Virtual display (IDD) + Privacy Mode + multi-monitor switching | Apollo auto-creates per-client virtual displays (with HDR); stock Sunshine needs separate driver | Free: basic privacy screen; VIP: virtual display / wireless secondary / multi-to-multi | Virtual display, privacy screen, multi-monitor (mostly paid tiers) |
+| **Mobile UX** | Android only: PC Hub + Dock + Trackpad / Direct-Touch / native multitouch + external game mouse + floating keyboard | Standard full-screen + trackpad mode | Stock Moonlight is full-screen; Artemis adds trackpad / direct-touch / local cursor / custom buttons | Full-screen + game overlay (VIP adds 500+ keymaps & external KB/mouse) | Full-screen + trackpad / Bluetooth KB & mouse / game overlay (some paid) |
 | **Gamepad Support** | Virtual Xbox 360 (up to 4 slots, physical passthrough + Android virtual pad + rumble; requires ViGEmBus) | No | Native multi-gamepad (incl. DualShock 4 emulation, gyro & rumble) + virtual pad | Free tier includes physical & virtual gamepad (VIP adds 500+ KB/M-to-touch cloud profiles) | Gamepad & peripheral mapping (mostly paid tiers) |
 | **Transport & Network** | QUIC + dynamic FEC + UDP/TCP self-hosted relay | TCP / KCP / WebRTC direct (incl. Web direct in 1.5.0) + self-hosted TCP relay | Raw UDP + fixed FEC (LAN / good-network focused) | Proprietary + commercial backbone | Proprietary + commercial backbone |
 | **AI Agent / CLI** | Native CLI + remote GUI control (Windows hosts only, bundled Skill, no account, works headless) | No official AI/GUI CLI (community third-party MCPs exist) | No | Free `uuyc-cli` (Win/Mac device list, connect, persistent shell; no remote GUI control, requires logged-in client) | No official CLI (ToDesk has GUI remote terminal) |
@@ -69,7 +69,7 @@
 - **Narrow platform coverage**: Desktop only supports **Windows 10/11 (x86_64)** — no macOS, Linux desktop, Windows ARM64, or web client (Linux is server-only for `rc-relay`). Mobile officially supports **Android 10+ (arm64) as a controller** (cannot be controlled), with no official iOS / iPadOS release (a sideload-only test build is maintained on the `ios` branch).
 - **Basic hole-punching only, no free public relay**: Built-in `iroh` NAT traversal is kept intentionally lightweight, and public nodes only exchange addresses without forwarding media. On restrictive networks, try [EasyTier](https://github.com/EasyTier/EasyTier) first; if it still cannot punch through, **self-host `rc-relay`**.
 - **Limited gaming & peripheral ecosystem**: Gamepad support emulates Xbox 360 (XInput) only—no gyro, PlayStation native features, or preset cloud keymaps for KB/M-only games—and the host relies on the officially EOL third-party ViGEmBus kernel driver (which strict anti-cheat games may block). No true HDR passthrough (HDR hosts are tone-mapped to SDR), no AV1 encoding, and no USB or printer redirection; HEVC 4:4:4 currently requires hardware support on both Windows ends.
-- **One-way audio & one monitor at a time**: Audio streams from the remote PC to you (no mic passthrough); only one controller can connect at a time, and if the remote PC has multiple monitors you view one at a time and switch between them (no side-by-side multi-monitor view), with no Wake-on-LAN.
+- **One-way audio & single active controller**: Audio streams from the remote PC to you (no mic passthrough); only one controller can connect at a time (Windows can pop out multiple remote monitors into separate windows simultaneously, while Android views one at a time and switches between them), with no Wake-on-LAN.
 
 ---
 
@@ -101,13 +101,13 @@ The Windows node prefers UDP port `47820` so paired devices can reconnect at a s
 
 Download `remote-control.exe` from [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) or [CNB](https://cnb.cool/peteroooooooo/remote-control/-/releases) and run it on both PCs.
 
-PCs on the same LAN appear automatically—click **Control** to connect. Across networks, copy the host's connection code (or QR code) and press `Ctrl+V` on the controller. Click **Remember** and mark frequent PCs as **My Devices** for prompt-free access. Virtual displays, cross-monitor window pulling, and Privacy Screen (blanks the remote monitor and locks local input) are all in the toolbar's **Displays** menu.
+PCs on the same LAN appear automatically—click **Control** to connect. Across networks, copy the host's connection code (or QR code) and press `Ctrl+V` on the controller. Click **Remember** and mark frequent PCs as **My Devices** for prompt-free access. Virtual displays (with auto-restore on reconnect), per-monitor scaling, pop-out windows, cross-monitor window pulling, and Privacy Screen (blanks the remote monitor and locks local input) are all in the toolbar's **Displays** menu.
 
 ### 2. Control a PC from Your Phone / Tablet
 
 Install `remote-control.apk` (~7.4 MB, Android 10+, arm64). LAN PCs appear automatically; across networks, tap **+** to paste a code or **scan a QR code offline / pick a QR image from your gallery** (no Google Play Services required; long-press **+** for direct scan).
 
-- Connects into the **PC Hub** (live preview + display switcher + running window cards + cross-monitor window pulling + bottom Dock): tap once to focus, tap again for full screen. Full screen includes **Trackpad & Direct-Touch modes**, two-finger scroll, stylus, **Bluetooth / external mouse** (pointer capture may vary across Android vendor ROMs), a **floating quick keyboard & shortcut bar**, and **physical / customizable on-screen Xbox 360 gamepads** — see the [Android Guide](docs/guides/android.en.md) for details.
+- Connects into the **PC Hub** (live preview + display switcher + running window cards + cross-monitor window pulling + bottom Dock): tap once to focus, tap again for full screen. Full screen includes **Trackpad & Direct-Touch modes**, opt-in **native multitouch**, two-finger scroll, stylus, **Bluetooth / external mouse** (with relative game mouse; pointer capture may vary across Android vendor ROMs), **per-monitor scaling**, a **floating quick keyboard & shortcut bar**, and **physical / customizable on-screen Xbox 360 gamepads** — see the [Android Guide](docs/guides/android.en.md) for details.
 
 <p align="center">
   <img src="docs/images/android-hub-en.png" width="760" alt="Android PC Hub" />
@@ -140,12 +140,14 @@ remote-control ui tree laptop --hwnd 12345              # Inspect UI tree and dr
 |---|---|
 | `remote-control` | Open the lobby window |
 | `devices` | List devices and online status (`--json`) |
+| `code` | Print a one-time connection code `rc1…` (`--json`); add `--batch` on a controller to issue a reusable batch enrollment code (`--ttl` / `--max-devices` / `--revoke`) |
 | `shell <device>` | Interactive remote PowerShell |
 | `exec <device> "<command>"` | Run a remote command (`--shell`, `--stdin`, `-f`, `--timeout`, `--detach`, `--admin`) |
 | `cp <from> <to>` | Copy files/folders (`--exclude`, `--max-size`, `device:path` for remote side) |
 | `windows <device>` | List remote windows (`--filter`, `--wait`, `--json`) |
 | `shot <device> [out]` | Capture remote screen (JPEG by default; `--hwnd`, `--monitor`, `--region`, `--vdisplay`, `--format`) |
 | `ui <action> <device>` | Drive remote GUI (`tree` / `invoke` / `set-value` / `click` / `type` / `key` / `scroll` / `focus`) |
+| `deploy --config <file>` | Provision settings and install the service from `deploy.toml` |
 | `set <setting> <value> …` | Change settings, see [section 6](#6-command-line-setup--batch-deployment) |
 | `install-service` / `uninstall-service` | Install / remove background service (admin) |
 | `service-status` | Show background service status |
@@ -179,48 +181,45 @@ volumes:
 
 ### 6. Command-Line Setup & Batch Deployment
 
-Supports one-click provisioning via `deploy.toml`, remote config updates, and remote self-updates (the Fleet panel in Settings is hidden by default — run `remote-control set fleet on` to show it).
+Supports zero-prompt batch enrollment, remote config / relay updates, and one-click fleet upgrades.
+
+- **GUI (share to run on target PCs)**: Enable the Fleet panel on your controller with `remote-control set fleet on`, then export `deploy.toml` (or copy the PowerShell command) and run it on target PCs to install the service and auto-enroll with zero prompts on either side.
+- **CLI deployment**:
 
 ```powershell
-remote-control deploy --config .\deploy.toml             # One-click deploy & install service from config
-remote-control set relay rcr1… public off host-only on   # Join private relay, disable public assist, host only
-remote-control set allow <controller-id-or-rc1-code>     # Authorize controller for auto-accept (repeatable)
-remote-control set relay rcr1A… relay rcr1B…             # Multiple relays with auto-selection
-remote-control install-service                           # Install background service (admin)
+# Controller: issue a reusable batch code rcb1… (default 24h / 50 devices; revoke anytime with --revoke)
+remote-control code --batch
+
+# Host: configure and install the background service (omit relay rcr1… on LAN-only setups)
+remote-control set relay rcr1… public off host-only on allow <batch-code>
+remote-control install-service
 ```
+
+> Batch enrollment is **one-way** (the controller can connect, change config, and upgrade without prompts; hosts cannot control the controller). Exclude `%APPDATA%\remote-control\device.key` when capturing golden OS images.
 
 <details>
 <summary>All <code>set</code> options &amp; batch <code>deploy.bat</code> template</summary>
 
 | Setting | Value | In the window / Notes |
 |---|---|---|
-| `relay` | relay code `rcr1…` | Private Relays |
-| `allow` | 64-char hex device ID or `rc1…` code | Authorize controller as "My PC" (auto-accept); repeatable, hot-reloaded without restarting the service |
+| `relay` | relay code `rcr1…` | Private Relays (repeatable, auto-selects best route) |
+| `allow` | `rcb1…` / `rc1…` / 64-char device ID | Recommend `rcb1…` batch code (auto-adds to controller across LAN/WAN); device ID only enables local auto-accept |
 | `revoke` | device ID or `rc1…` code | Revoke controller authorization and disconnect active sessions |
 | `public` / `lan` | `on` / `off` | Public Relay Assist / LAN Discovery |
 | `name` | name (`""` for computer name) | Device Name |
 | `language` | `auto` / `zh` / `en` | Language |
 | `boot` / `lock` / `awake` | `on` / `off` | Auto-start / Lock-screen / Keep awake (service) |
-| `host-only` | `on` / `off` | Host Only (CLI-only, hides controller UI) |
+| `host-only` | `on` / `off` | Host Only (hides controller UI) |
 | `fleet` | `on` / `off` | Show / hide Fleet & remote-config UI in Settings |
 | `ai-admin` | `on` / `off` | Allow AI / CLI `--admin` elevation (on by default, requires service) |
 
-> Copy your controller's 64-char Device ID under **Settings → This Device → Device ID** (PC or Android), run `remote-control id` on the controller PC, or pass its `rc1…` connection code.
-
-Place `deploy.bat` next to `remote-control.exe` (**Run as administrator** if installing the service):
+Place `deploy.bat` next to `remote-control.exe` (**Run as administrator**):
 
 ```bat
 @echo off
-"%~dp0remote-control.exe" set relay rcr1… public off host-only on allow <controller-id-or-rc1-code>
+"%~dp0remote-control.exe" set relay rcr1… public off host-only on allow <batch-code>
 "%~dp0remote-control.exe" install-service
 pause
-```
-
-To authorize additional ops machines or revoke an old one later (live, no service restart needed):
-
-```powershell
-remote-control set allow <second-controller-id-or-rc1-code>
-remote-control set revoke <old-controller-id>
 ```
 
 </details>
