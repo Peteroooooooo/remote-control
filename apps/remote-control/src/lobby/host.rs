@@ -707,6 +707,7 @@ enum SwapMode {
 enum PresentOutcome {
     Ok,
     Occluded,
+    Recreated,
     Skipped,
 }
 
@@ -729,6 +730,10 @@ struct GpuCore {
     ib: Option<(ID3D11Buffer, usize)>,
     samplers: HashMap<(u8, u8, u8), ID3D11SamplerState>,
     max_texture_side: usize,
+    // A replacement device must get its own first attempt at the flip fallback.
+    present_occluded: bool,
+    occluded_streak: u32,
+    flip_fallback_failed: bool,
 }
 
 struct Renderer {
@@ -964,6 +969,9 @@ fn create_gpu_core(hwnd: HWND, size: (u32, u32), mode: SwapMode) -> Result<GpuCo
         ib: None,
         samplers: HashMap::new(),
         max_texture_side,
+        present_occluded: false,
+        occluded_streak: 0,
+        flip_fallback_failed: false,
     })
 }
 
@@ -1077,10 +1085,8 @@ impl Renderer {
         self.gpu.swap.as_ref().context("swap chain unavailable")
     }
 
-    fn switch_swap_mode(&mut self, mode: SwapMode) -> Result<()> {
-        if self.swap_mode == mode {
-            return Ok(());
-        }
+    fn release_swap_target(&mut self) {
+        self.has_cached_frame = false;
         unsafe {
             self.gpu.ctx.OMSetRenderTargets(Some(&[None]), None);
         }
@@ -1089,23 +1095,27 @@ impl Renderer {
         unsafe {
             self.gpu.ctx.Flush();
         }
-        match create_swap_chain(&self.gpu.device, self.hwnd, self.size, mode) {
-            Ok(swap) => {
-                let rtv = create_rtv(&self.gpu.device, &swap)?;
-                self.gpu.swap = Some(swap);
-                self.gpu.rtv = Some(rtv);
-                self.swap_mode = mode;
-                self.has_cached_frame = false;
-                Ok(())
-            }
-            Err(e) => {
-                if let Ok(swap) = create_swap_chain(&self.gpu.device, self.hwnd, self.size, self.swap_mode) {
-                    self.gpu.rtv = create_rtv(&self.gpu.device, &swap).ok();
-                    self.gpu.swap = Some(swap);
-                }
-                Err(e)
-            }
+    }
+
+    fn install_swap_target(&mut self, mode: SwapMode) -> Result<()> {
+        let swap = create_swap_chain(&self.gpu.device, self.hwnd, self.size, mode)?;
+        let rtv = create_rtv(&self.gpu.device, &swap)?;
+        self.gpu.swap = Some(swap);
+        self.gpu.rtv = Some(rtv);
+        self.swap_mode = mode;
+        Ok(())
+    }
+
+    fn switch_swap_mode(&mut self, mode: SwapMode) -> Result<()> {
+        self.release_swap_target();
+        if let Err(e) = self.install_swap_target(mode) {
+            // Creating the HWND chain may have succeeded before its RTV failed.
+            unsafe { self.gpu.ctx.Flush(); }
+            self.install_swap_target(self.swap_mode)
+                .with_context(|| format!("switch to {mode:?} failed ({e:#}); restoring previous chain"))?;
+            return Err(e);
         }
+        Ok(())
     }
 
     fn max_texture_side(&self) -> usize {
@@ -1113,6 +1123,7 @@ impl Renderer {
     }
 
     fn recreate_after_device_lost(&mut self) -> Result<()> {
+        self.release_swap_target();
         let new_gpu = create_gpu_core(self.hwnd, self.size, self.swap_mode)?;
         let mut rebuilt = HashMap::with_capacity(self.textures.len());
         for (id, old) in &self.textures {
@@ -1131,7 +1142,6 @@ impl Renderer {
         }
         self.gpu = new_gpu;
         self.textures = rebuilt;
-        self.has_cached_frame = false;
         Ok(())
     }
 
@@ -1147,9 +1157,20 @@ impl Renderer {
     }
 
     fn resize(&mut self, width: u32, height: u32) -> Result<()> {
-        if width == 0 || height == 0 || (width, height) == self.size {
+        if width == 0 || height == 0 {
             return Ok(());
         }
+        if self.gpu.swap.is_none() {
+            self.size = (width, height);
+            if !self.recover()? {
+                self.install_swap_target(self.swap_mode)?;
+            }
+            return Ok(());
+        }
+        if (width, height) == self.size {
+            return Ok(());
+        }
+        self.has_cached_frame = false;
         unsafe {
             self.gpu.ctx.OMSetRenderTargets(Some(&[None]), None);
         }
@@ -1167,7 +1188,6 @@ impl Renderer {
         }
         self.size = (width, height);
         self.gpu.rtv = Some(create_rtv(&self.gpu.device, self.swap()?)?);
-        self.has_cached_frame = false;
         Ok(())
     }
 
@@ -1356,14 +1376,16 @@ impl Renderer {
         }
         self.draw_bg(bg, bg_time)?;
         self.replay_egui_draws()?;
-        let hr = unsafe { self.swap()?.Present(1, DXGI_PRESENT(0)) };
-        if hr.is_err() {
-            if is_device_lost(hr) {
-                self.recreate_after_device_lost()?;
-            } else {
-                hr.ok().context("Present(bg)")?;
-            }
+        self.present(1)
+    }
+
+    fn present(&mut self, sync_interval: u32) -> Result<PresentOutcome> {
+        let hr = unsafe { self.swap()?.Present(sync_interval, DXGI_PRESENT(0)) };
+        if is_device_lost(hr) {
+            self.recreate_after_device_lost()?;
+            return Ok(PresentOutcome::Recreated);
         }
+        hr.ok().context("Present")?;
         Ok(if hr == DXGI_STATUS_OCCLUDED { PresentOutcome::Occluded } else { PresentOutcome::Ok })
     }
 
@@ -1476,14 +1498,7 @@ impl Renderer {
         self.replay_egui_draws()?;
         self.has_cached_frame = true;
 
-        let hr = unsafe { self.swap()?.Present(sync_interval, DXGI_PRESENT(0)) };
-        if hr.is_err() {
-            if is_device_lost(hr) {
-                self.recreate_after_device_lost()?;
-            } else {
-                hr.ok().context("Present")?;
-            }
-        }
+        let outcome = self.present(sync_interval)?;
 
         for id in &textures_delta.free {
             if self.cached_draws.iter().any(|c| c.tex == *id) {
@@ -1491,7 +1506,7 @@ impl Renderer {
             }
             self.textures.remove(id);
         }
-        Ok(if hr == DXGI_STATUS_OCCLUDED { PresentOutcome::Occluded } else { PresentOutcome::Ok })
+        Ok(outcome)
     }
 }
 
@@ -1518,9 +1533,6 @@ struct ActiveHost<A: LobbyApp> {
     /// frame unless egui or input actually asked for another one.
     skip_next_redraw: bool,
     window_focused: bool,
-    present_occluded: bool,
-    occluded_streak: u32,
-    flip_fallback_failed: bool,
     bg_time: f32,
     bg_last_step: Instant,
     next_bg_tick: Option<Instant>,
@@ -1535,42 +1547,53 @@ impl<A: LobbyApp> ActiveHost<A> {
         });
     }
 
+    fn retry_missing_target(&mut self) {
+        if self.renderer.gpu.rtv.is_none() && self.is_window_drawable() {
+            self.schedule_repaint(Instant::now() + Duration::from_secs(1));
+        }
+    }
+
     fn handle_present_outcome(&mut self, outcome: PresentOutcome) {
         match outcome {
             PresentOutcome::Skipped => {}
+            PresentOutcome::Recreated => self.schedule_repaint(Instant::now()),
             PresentOutcome::Ok => {
-                if self.present_occluded {
-                    self.present_occluded = false;
+                let gpu = &mut self.renderer.gpu;
+                gpu.occluded_streak = 0;
+                if gpu.present_occluded {
+                    gpu.present_occluded = false;
+                    gpu.flip_fallback_failed = false;
                     crate::log!("lobby: Present recovered (S_OK, mode={:?})", self.renderer.swap_mode());
                 }
-                self.occluded_streak = 0;
             }
             PresentOutcome::Occluded => {
                 let drawable = self.is_window_drawable();
                 let mode = self.renderer.swap_mode();
-                if !self.present_occluded {
-                    self.present_occluded = true;
+                let gpu = &mut self.renderer.gpu;
+                if !gpu.present_occluded {
+                    gpu.present_occluded = true;
                     crate::log!("lobby: Present returned DXGI_STATUS_OCCLUDED (visible={drawable}, mode={mode:?})");
                 }
-                if drawable && mode == SwapMode::Sequential && !self.flip_fallback_failed {
-                    self.occluded_streak = self.occluded_streak.saturating_add(1);
-                    if self.occluded_streak >= OCCLUDED_FALLBACK_THRESHOLD {
-                        self.occluded_streak = 0;
+                if drawable && mode == SwapMode::Sequential && !gpu.flip_fallback_failed {
+                    gpu.occluded_streak = gpu.occluded_streak.saturating_add(1);
+                    if gpu.occluded_streak >= OCCLUDED_FALLBACK_THRESHOLD {
+                        gpu.occluded_streak = 0;
                         match self.renderer.switch_swap_mode(SwapMode::FlipDiscard) {
                             Ok(()) => {
                                 crate::log!("lobby: switched swap chain to FlipDiscard after repeated DXGI_STATUS_OCCLUDED");
                                 self.schedule_repaint(Instant::now());
                             }
                             Err(e) => {
-                                self.flip_fallback_failed = true;
+                                self.renderer.gpu.flip_fallback_failed = true;
                                 crate::log!("lobby: failed to switch swap chain to FlipDiscard: {e:#}");
+                                self.schedule_repaint(Instant::now() + OCCLUDED_RETRY_DELAY);
                             }
                         }
                     } else {
                         self.schedule_repaint(Instant::now() + OCCLUDED_RETRY_DELAY);
                     }
                 } else {
-                    self.occluded_streak = 0;
+                    gpu.occluded_streak = 0;
                 }
             }
         }
@@ -1604,6 +1627,7 @@ impl<A: LobbyApp> ActiveHost<A> {
         }
         if let Err(e) = self.renderer.resize(size.width, size.height) {
             crate::log!("lobby resize failed: {e:#}");
+            self.retry_missing_target();
             return;
         }
 
@@ -1672,6 +1696,7 @@ impl<A: LobbyApp> ActiveHost<A> {
                     Ok(false) => {}
                     Err(e) => crate::log!("lobby: graphics device lost, not made again: {e:#}"),
                 }
+                self.retry_missing_target();
             }
         }
         self.update_bg_schedule(&bg);
@@ -1771,9 +1796,6 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> Runner<A, F> {
             next_repaint: None,
             skip_next_redraw: false,
             window_focused: true,
-            present_occluded: false,
-            occluded_streak: 0,
-            flip_fallback_failed: false,
             bg_time: 0.0,
             bg_last_step: Instant::now(),
             next_bg_tick: None,
@@ -1900,6 +1922,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
                         if let Ok(true) = host.renderer.recover() {
                             host.schedule_repaint(Instant::now());
                         }
+                        host.retry_missing_target();
                     }
                 }
                 host.next_bg_tick = Some(Instant::now() + BG_FRAME_INTERVAL);
