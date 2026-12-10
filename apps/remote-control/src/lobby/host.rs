@@ -730,6 +730,10 @@ struct GpuCore {
     ib: Option<(ID3D11Buffer, usize)>,
     samplers: HashMap<(u8, u8, u8), ID3D11SamplerState>,
     max_texture_side: usize,
+    // A replacement device must get its own first attempt at the flip fallback.
+    present_occluded: bool,
+    occluded_streak: u32,
+    flip_fallback_failed: bool,
 }
 
 struct Renderer {
@@ -965,6 +969,9 @@ fn create_gpu_core(hwnd: HWND, size: (u32, u32), mode: SwapMode) -> Result<GpuCo
         ib: None,
         samplers: HashMap::new(),
         max_texture_side,
+        present_occluded: false,
+        occluded_streak: 0,
+        flip_fallback_failed: false,
     })
 }
 
@@ -1526,9 +1533,6 @@ struct ActiveHost<A: LobbyApp> {
     /// frame unless egui or input actually asked for another one.
     skip_next_redraw: bool,
     window_focused: bool,
-    present_occluded: bool,
-    occluded_streak: u32,
-    flip_fallback_failed: bool,
     bg_time: f32,
     bg_last_step: Instant,
     next_bg_tick: Option<Instant>,
@@ -1554,31 +1558,33 @@ impl<A: LobbyApp> ActiveHost<A> {
             PresentOutcome::Skipped => {}
             PresentOutcome::Recreated => self.schedule_repaint(Instant::now()),
             PresentOutcome::Ok => {
-                if self.present_occluded {
-                    self.present_occluded = false;
-                    self.flip_fallback_failed = false;
+                let gpu = &mut self.renderer.gpu;
+                gpu.occluded_streak = 0;
+                if gpu.present_occluded {
+                    gpu.present_occluded = false;
+                    gpu.flip_fallback_failed = false;
                     crate::log!("lobby: Present recovered (S_OK, mode={:?})", self.renderer.swap_mode());
                 }
-                self.occluded_streak = 0;
             }
             PresentOutcome::Occluded => {
                 let drawable = self.is_window_drawable();
                 let mode = self.renderer.swap_mode();
-                if !self.present_occluded {
-                    self.present_occluded = true;
+                let gpu = &mut self.renderer.gpu;
+                if !gpu.present_occluded {
+                    gpu.present_occluded = true;
                     crate::log!("lobby: Present returned DXGI_STATUS_OCCLUDED (visible={drawable}, mode={mode:?})");
                 }
-                if drawable && mode == SwapMode::Sequential && !self.flip_fallback_failed {
-                    self.occluded_streak = self.occluded_streak.saturating_add(1);
-                    if self.occluded_streak >= OCCLUDED_FALLBACK_THRESHOLD {
-                        self.occluded_streak = 0;
+                if drawable && mode == SwapMode::Sequential && !gpu.flip_fallback_failed {
+                    gpu.occluded_streak = gpu.occluded_streak.saturating_add(1);
+                    if gpu.occluded_streak >= OCCLUDED_FALLBACK_THRESHOLD {
+                        gpu.occluded_streak = 0;
                         match self.renderer.switch_swap_mode(SwapMode::FlipDiscard) {
                             Ok(()) => {
                                 crate::log!("lobby: switched swap chain to FlipDiscard after repeated DXGI_STATUS_OCCLUDED");
                                 self.schedule_repaint(Instant::now());
                             }
                             Err(e) => {
-                                self.flip_fallback_failed = true;
+                                self.renderer.gpu.flip_fallback_failed = true;
                                 crate::log!("lobby: failed to switch swap chain to FlipDiscard: {e:#}");
                                 self.schedule_repaint(Instant::now() + OCCLUDED_RETRY_DELAY);
                             }
@@ -1587,7 +1593,7 @@ impl<A: LobbyApp> ActiveHost<A> {
                         self.schedule_repaint(Instant::now() + OCCLUDED_RETRY_DELAY);
                     }
                 } else {
-                    self.occluded_streak = 0;
+                    gpu.occluded_streak = 0;
                 }
             }
         }
@@ -1790,9 +1796,6 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> Runner<A, F> {
             next_repaint: None,
             skip_next_redraw: false,
             window_focused: true,
-            present_occluded: false,
-            occluded_streak: 0,
-            flip_fallback_failed: false,
             bg_time: 0.0,
             bg_last_step: Instant::now(),
             next_bg_tick: None,
