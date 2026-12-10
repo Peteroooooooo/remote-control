@@ -432,6 +432,8 @@ data class RcUiState(
     val pasteBusy: Boolean = false,
     val hasFirstFrame: Boolean = false,
     val touchMode: TouchMode = TouchMode.Trackpad,
+    val nativeMultiTouch: Boolean = false,
+    val hostSupportsMultiTouch: Boolean = false,
     val fullscreenOrientation: FullscreenOrientation = FullscreenOrientation.Auto,
     val cursorGlyphs: Map<Int, CursorGlyph> = emptyMap(),
     val currentCursorId: Int = 0,
@@ -478,6 +480,7 @@ data class RcUiState(
         hintCode = 0,
         hintMessage = "",
         hasFirstFrame = false,
+        hostSupportsMultiTouch = false,
         // Keep user's global preferences (touchMode, fullscreenOrientation, showStatsHud),
         // while clearing per-host quality overrides until the next device connects.
         quality = QualityPrefs(showStatsHud = quality.showStatsHud),

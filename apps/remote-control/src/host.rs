@@ -760,7 +760,8 @@ async fn stream(
         let tx = tx.clone();
         tokio::spawn(async move {
             let mut private = needs_private_target;
-            while let Some(m) = wrx.recv().await {
+            while let Some(mut m) = wrx.recv().await {
+                if let Msg::Info { streaming, .. } = &mut m { streaming.multi_touch_supported = !read_only; }
                 if !crate::monitors::publish_after_privacy(&m, &mut private) { continue; }
                 tx.notify_ctrl();
                 if send.write_all(&m.encode()).await.is_err() {
@@ -1170,6 +1171,8 @@ enum InjectCmd {
     Move { display: windows::Win32::Foundation::RECT, x: u16, y: u16 },
     MouseDelta { display: windows::Win32::Foundation::RECT, dx: i16, dy: i16 },
     Button { display: windows::Win32::Foundation::RECT, button: u8, down: bool },
+    Touch { display: windows::Win32::Foundation::RECT, frame: crate::proto::TouchFrame },
+    CancelTouch,
     Pen { display: windows::Win32::Foundation::RECT, phase: u8, x: u16, y: u16, pressure: u16, tilt_x: i8, tilt_y: i8, flags: u8 },
     Wheel { display: windows::Win32::Foundation::RECT, delta: i16, horizontal: bool },
     Key { display: windows::Win32::Foundation::RECT, scan: u16, down: bool },
@@ -1224,13 +1227,54 @@ async fn control_loop(
     let init_display = *sh.display.lock().unwrap();
     let (inj_tx, inj_rx) = std::sync::mpsc::channel::<InjectCmd>();
     let wtx_gamepad = wtx.clone();
+    let touch_output = sh.clone();
     let inj_thread = std::thread::Builder::new().name("inject".into()).spawn(move || {
         let mut inj = Injector::new(init_display);
         let mut gamepad_host = shared_services.then(|| crate::gamepad::GamepadHost::new(wtx_gamepad));
         let mut last_move_pos: Option<(u16, u16)> = None;
         let mut last_move_at = Instant::now() - Duration::from_secs(1);
-        while let Ok(cmd) = inj_rx.recv() {
+        let touch_ready = |display| !touch_output.stop.load(Ordering::Relaxed)
+            && !touch_output.viewer_away.load(Ordering::Relaxed) && !touch_output.no_display.load(Ordering::Relaxed)
+            && display == *touch_output.display.lock().unwrap()
+            && touch_output.monitors.touch_output_ready(display, touch_output.target_window.load(Ordering::Acquire) != 0);
+        let mut last_touch_check = Instant::now();
+        loop {
+            // While fingers are held Windows may switch desktops with no more packets from the tablet.
+            // Outside an active gesture the input thread remains fully asleep.
+            let cmd = if inj.touching() {
+                let poll = Duration::from_millis(100);
+                if last_touch_check.elapsed() >= poll {
+                    let display = *touch_output.display.lock().unwrap();
+                    inj.set_display(display);
+                    if !touch_ready(display) || !crate::desktop::user_desktop_shown() {
+                        inj.cancel_touch();
+                    }
+                    last_touch_check = Instant::now();
+                }
+                let now = Instant::now();
+                if inj.touch_flush_deadline().is_some_and(|at| now >= at) {
+                    inj.flush_touch_update(&touch_ready);
+                }
+                let mut wait = poll.saturating_sub(last_touch_check.elapsed());
+                if let Some(at) = inj.touch_flush_deadline() {
+                    wait = wait.min(at.saturating_duration_since(now));
+                }
+                match inj_rx.recv_timeout(wait) {
+                    Ok(cmd) => cmd,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                }
+            } else if let Ok(cmd) = inj_rx.recv() { cmd } else { break };
             match cmd {
+                InjectCmd::CancelTouch => inj.cancel_touch(),
+                InjectCmd::Touch { display, frame } => {
+                    if !touch_ready(display) {
+                        inj.cancel_touch();
+                        continue;
+                    }
+                    inj.set_display(display);
+                    inj.touch(&frame, &touch_ready);
+                }
                 InjectCmd::Move { display, x, y } => {
                     inj.set_display(display);
                     let moved = last_move_pos.is_none_or(|(px, py)| px.abs_diff(x) > 8 || py.abs_diff(y) > 8);
@@ -1319,6 +1363,16 @@ async fn control_loop(
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Drop { release_all: true }) {
                     log!("stale input (>2 s late): dropping buffered events and releasing held keys");
                     let _ = inj_tx.send(InjectCmd::ReleaseAll { display });
+                }
+            }
+            Msg::TouchFrame(frame) if !read_only => {
+                if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept)
+                    && !sh.viewer_away.load(Ordering::Relaxed) && !frame.contacts().is_empty()
+                {
+                    sh.mark_pointer_inject();
+                    let _ = inj_tx.send(InjectCmd::Touch { display, frame });
+                } else {
+                    let _ = inj_tx.send(InjectCmd::CancelTouch);
                 }
             }
             Msg::MouseMove { x, y } => {
@@ -1417,6 +1471,7 @@ async fn control_loop(
                 }
             }
             Msg::FocusWindow { hwnd } if shared_services => {
+                let _ = inj_tx.send(InjectCmd::CancelTouch);
                 if hwnd == 0 {
                     if sh.target_window.swap(0, Ordering::AcqRel) != 0 {
                         log!("viewer exited single-window mode: returning to full display");
@@ -1695,6 +1750,7 @@ async fn control_loop(
                 let _ = inj_tx.send(InjectCmd::ReleaseAll { display });
             }
             Msg::Throttle { fps } if fps == crate::proto::THROTTLE_AWAY => {
+                let _ = inj_tx.send(InjectCmd::CancelTouch);
                 if !sh.viewer_away.swap(true, Ordering::Relaxed) {
                     log!("viewer went to the background: picture paused");
                 }
@@ -1752,6 +1808,7 @@ async fn control_loop(
                 }
             }
             Msg::SelectMonitor { index } => {
+                let _ = inj_tx.send(InjectCmd::CancelTouch);
                 if sh.target_window.swap(0, Ordering::AcqRel) != 0 {
                     sh.target_window_changed.store(true, Ordering::Release);
                 }
