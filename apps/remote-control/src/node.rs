@@ -46,7 +46,7 @@ use rc_ident::{
     relay_code::RelayCode,
 };
 use rc_relay::api::{Guest, Invite, Kind as GuestKind, Refusal};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 use crate::{
     consent::{self, Answer, Kind},
@@ -378,6 +378,7 @@ struct Shared {
     detoured: std::sync::atomic::AtomicBool,
     /// Meet connections open in either direction, to say goodbye on.
     meets: Mutex<Vec<Connection>>,
+    lan_visibility: watch::Sender<bool>,
     st: Mutex<St>,
     repaint: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     rt: tokio::runtime::Handle,
@@ -637,12 +638,9 @@ impl Shared {
         (!self.opts.service && st.lobby_window.is_none()) || st.lobby_seen.is_some_and(|t| t.elapsed() < LOBBY_GONE)
     }
 
-    /// Whether devices met on the LAN (not listed) are welcome: always while
-    /// "visible on the LAN" is on, so a new phone finds this computer and can ask
-    /// to connect even with the lobby in the tray; otherwise only while the lobby
-    /// shows. Devices met with a code stay tied to the lobby window.
+    /// Opening the lobby does not opt in to automatic discovery of strangers.
     fn lan_open(&self, st: &St) -> bool {
-        st.settings.lan_visible || self.lobby_open(st)
+        st.settings.lan_visible
     }
 
     /// Acts on the lobby window opening or closing (or going to the tray).
@@ -785,6 +783,21 @@ impl Shared {
     /// Another relay in use voids the connection codes not used yet: they
     /// point at where this computer no longer is.
     fn settings_changed(&self, st: &mut St, before: net::Relays) {
+        let visible = self.lan_open(st);
+        let toggled = self.lan_visibility.send_if_modified(|old| {
+            if *old == visible { return false; }
+            *old = visible;
+            true
+        });
+        if toggled && !visible {
+            let closed = clear_lan_discovery_peers(&mut st.peers, &st.store, &st.pending_enrolls);
+            for conn in self.meets.lock().unwrap().iter() {
+                if closed.contains(&conn.remote_id()) {
+                    // This is only the lobby connection, not an authorized remote session.
+                    conn.close(0u32.into(), b"lan discovery disabled");
+                }
+            }
+        }
         if let Err(e) = st.settings.save(&store::settings_path(&self.opts.key)) {
             let prefix = crate::i18n::tr("设置保存失败：", "Failed to save settings: ");
             let msg = format!("{prefix}{e:#}");
@@ -1186,10 +1199,16 @@ impl Shared {
                     st.asking = Some(name.clone());
                     let sh = Arc::clone(self);
                     let req_name = name.clone();
+                    let mut visibility = st.peers.get(&from).filter(|p| p.met == Some(Met::Lan))
+                        .map(|_| self.lan_visibility.subscribe());
                     self.rt.spawn(async move {
                         let mut asking = consent::ask(&req_name, Kind::Remember, ASK_WAIT);
                         let answer = tokio::select! {
                             a = &mut asking.rx => a.unwrap_or(Answer::Cancelled),
+                            _ = lan_visibility_changed(&mut visibility) => {
+                                asking.cancel();
+                                Answer::Cancelled
+                            }
                             _ = tokio::time::sleep(ASK_WAIT + Duration::from_secs(2)) => {
                                 asking.cancel();
                                 Answer::NoAnswer
@@ -1201,8 +1220,8 @@ impl Shared {
                             if st.asking.as_deref() == Some(req_name.as_str()) {
                                 st.asking = None;
                             }
-                            let still_pending =
-                                st.store.get(&from).is_none() && st.peers.get(&from).is_some_and(|p| p.ask == Ask::In);
+                            let still_pending = !lan_consent_expired(st.settings.lan_visible, visibility.as_ref())
+                                && st.store.get(&from).is_none() && st.peers.get(&from).is_some_and(|p| p.ask == Ask::In);
                             if still_pending {
                                 match answer {
                                     Answer::Allow => sh.befriend(&mut st, from, true),
@@ -1599,6 +1618,9 @@ impl Shared {
         };
         let name = clean(&name);
         if event == meet::EVENT_FORGET && token.is_none() {
+            if !self.lan_open(&st) && !self.knows(&st, &from) && !st.store.is_forgotten(&from) {
+                return Msg::MeetRefuse { reason: meet::REFUSE_UNKNOWN };
+            }
             log!("{} deleted this computer: deleting it too", from.fmt_short());
             let shown = self.shown_name(&st, &from);
             let mut had = st.store.get(&from).is_some();
@@ -2080,7 +2102,9 @@ impl Node {
             opts.service,
             vdisplay.clone(),
         );
+        let lan_visibility = watch::channel(st.settings.lan_visible).0;
         let sh = Arc::new(Shared { opts, secret, me, ep: std::sync::RwLock::new(ep.clone()), st: Mutex::new(st), repaint: Mutex::default(), rt: tokio::runtime::Handle::current(),
+            lan_visibility,
             detoured: detoured.into(),
             meets: Mutex::default(),
             lock: Mutex::new(Some(lock)),
@@ -2573,7 +2597,7 @@ impl Node {
             }
             let shown = match p.met {
                 Some(Met::Code) => !matches!(p.status, Status::Refused(_)),
-                Some(Met::Lan) => p.lan_active(),
+                Some(Met::Lan) => sh.lan_open(&st) && p.lan_active(),
                 None => false,
             };
             if shown {
@@ -3026,7 +3050,8 @@ impl Node {
         if st.store.get(&id).is_some() {
             return Ok("both".into());
         }
-        let Some(p) = st.peers.get_mut(&id) else {
+        let available = self.sh.lan_open(&st) || self.sh.knows(&st, &id);
+        let Some(p) = st.peers.get_mut(&id).filter(|_| available) else {
             return Err(anyhow!("{}", crate::i18n::tr("对方已经不在了", "The other device is no longer available")));
         };
         if p.ask == Ask::In {
@@ -3890,6 +3915,7 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
             Ok(Msg::MeetWelcome { name, home, event, platform, form, version, direct_wan_candidates }) => {
                 let (first, done) = {
                     let mut st = sh.st.lock().unwrap();
+                    if lan_temp && (conn.close_reason().is_some() || !sh.lan_open(&st)) { return false; }
                     if st.pending_enrolls.get(&id) != batch_token { return false; } // a replaced or cancelled request
                     if batch_token.is_some() {
                         if event != meet::EVENT_NONE || conn.remote_id() != id { return false; }
@@ -3916,6 +3942,7 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
             }
             Ok(Msg::MeetRefuse { reason }) => {
                 let mut st = sh.st.lock().unwrap();
+                if lan_temp && (conn.close_reason().is_some() || !sh.lan_open(&st)) { return false; }
                 if st.pending_enrolls.get(&id) != batch_token { return false; }
                 if batch_token.is_some() {
                     if !matches!(reason, meet::REFUSE_BATCH_EXPIRED | meet::REFUSE_BATCH_FULL | meet::REFUSE_BATCH_INVALID) { return false; }
@@ -4766,7 +4793,7 @@ async fn admit_inner(
     waiting: &[u8],
     allow_locked_auto: bool,
 ) -> Result<Admitted, u32> {
-    let (kind, name) = {
+    let (kind, name, mut visibility) = {
         let mut st = sh.st.lock().unwrap();
         if device == sh.me {
             return Err(net::CLOSE_NOT_MET);
@@ -4838,7 +4865,8 @@ async fn admit_inner(
             return Err(net::CLOSE_BUSY);
         }
         st.asking = Some(name.clone());
-        (kind, name)
+        let visibility = (kind == Kind::New { via_code: false }).then(|| sh.lan_visibility.subscribe());
+        (kind, name, visibility)
     };
     sh.changed();
     let _ = send.write_all(waiting).await;
@@ -4846,6 +4874,10 @@ async fn admit_inner(
     let mut asking = consent::ask(&name, kind, ASK_WAIT);
     let answer = tokio::select! {
         a = &mut asking.rx => a.unwrap_or(Answer::Cancelled),
+        _ = lan_visibility_changed(&mut visibility) => {
+            asking.cancel();
+            Answer::Cancelled
+        }
         _ = conn.closed() => {
             asking.cancel();
             Answer::Cancelled
@@ -4863,7 +4895,7 @@ async fn admit_inner(
         Answer::NoAnswer | Answer::Cancelled => return Err(net::CLOSE_NO_ANSWER),
         Answer::Allow => {}
     }
-    if conn.close_reason().is_some() {
+    if conn.close_reason().is_some() || lan_consent_expired(st.settings.lan_visible, visibility.as_ref()) {
         return Err(net::CLOSE_NO_ANSWER);
     }
     if st.hosting.as_ref().is_some_and(|h| h.id != device) {
@@ -4872,6 +4904,18 @@ async fn admit_inner(
     let auto_accept = st.store.get(&device).is_some_and(|d| d.auto_accept);
     start_hosting(sh, &mut st, device, &name);
     Ok(Admitted { name, auto_accept })
+}
+
+async fn lan_visibility_changed(visibility: &mut Option<watch::Receiver<bool>>) {
+    if let Some(visibility) = visibility {
+        let _ = visibility.changed().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+fn lan_consent_expired(visible: bool, visibility: Option<&watch::Receiver<bool>>) -> bool {
+    visibility.is_some_and(|v| !visible || v.has_changed().unwrap_or(true))
 }
 
 /// Whether an incoming `remember` request (`meet::EVENT_ASK`) should pop up a
@@ -4947,11 +4991,18 @@ async fn discovery_loop(sh: Arc<Shared>) {
         if sh.is_stopped() {
             return;
         }
-        if !sh.lobby_open(&sh.st.lock().unwrap()) {
+        let mut visibility = sh.lan_visibility.subscribe();
+        let visible = *visibility.borrow_and_update();
+        if !visible || !sh.lobby_open(&sh.st.lock().unwrap()) {
             tokio::time::sleep(Duration::from_secs(1)).await;
             continue;
         }
-        let found = match discovery::scan(Duration::from_millis(1500), &sh.me).await {
+        let scan = tokio::select! {
+            biased;
+            _ = visibility.changed() => continue,
+            result = discovery::scan(Duration::from_millis(1500), &sh.me) => result,
+        };
+        let found = match scan {
             Ok(f) => f,
             Err(e) => {
                 log!("LAN search: {e:#}");
@@ -4961,6 +5012,10 @@ async fn discovery_loop(sh: Arc<Shared>) {
         let mut try_direct = Vec::new();
         {
             let mut st = sh.st.lock().unwrap();
+            // A result from before a toggle (even off then on) is no longer current.
+            if !sh.lan_open(&st) || visibility.has_changed().unwrap_or(true) {
+                continue;
+            }
             for f in found {
                 if logged.insert(f.id) {
                     log!("found {} ({}) on the LAN at {}", f.name, f.id.fmt_short(), f.addr);
@@ -5059,6 +5114,33 @@ fn process_alive(pid: &str) -> bool {
         let _ = CloseHandle(h);
         alive
     }
+}
+
+/// Clears temporary discovery state without revoking an existing authorization.
+fn clear_lan_discovery_peers(
+    peers: &mut BTreeMap<EndpointId, Peer>,
+    store: &Store,
+    pending: &crate::batch::PendingEnrolls,
+) -> BTreeSet<EndpointId> {
+    let mut closed = BTreeSet::new();
+    for (id, p) in peers {
+        if p.met != Some(Met::Lan) || store.get(id).is_some() {
+            continue;
+        }
+        p.met = None;
+        p.lan = None;
+        p.ask = Ask::None;
+        p.say_no = false;
+        if !store.is_forgotten(id) && pending.code(id).is_none() {
+            p.redial = p.redial.wrapping_add(1);
+            p.conn = None;
+            p.since = None;
+            p.status = Status::Offline;
+            closed.insert(*id);
+        }
+        p.wake.notify_one();
+    }
+    closed
 }
 
 /// What follows from the lobby window closing in service mode.
@@ -6470,6 +6552,50 @@ mod handoff_tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn disabling_lan_discovery_preserves_explicit_device_relationships() {
+        let [lan, saved, code, forgotten, enrollment] = [31, 32, 33, 34, 35].map(id);
+        let dir = temp_dir("lan-discovery-off");
+        let mut store = Store::load(&dir.join("devices.txt")).unwrap();
+        store.add(saved).auto_accept = true;
+        store.add(forgotten).forgotten = true;
+        let mut pending = crate::batch::PendingEnrolls::default();
+        pending.entries.insert(enrollment, BatchCode {
+            controller: enrollment, token: [0; 16], find: rc_ident::conn_code::Find::Nowhere, addrs: Vec::new(),
+        });
+        let mut peers = BTreeMap::new();
+        for peer in [lan, saved, code, forgotten, enrollment] {
+            let mut p = Peer::new();
+            p.met = Some(if peer == code { Met::Code } else { Met::Lan });
+            p.ask = Ask::In;
+            p.say_no = true;
+            peers.insert(peer, p);
+        }
+
+        assert_eq!(clear_lan_discovery_peers(&mut peers, &store, &pending), BTreeSet::from([lan]));
+        assert_eq!((peers[&lan].met, peers[&lan].ask, peers[&lan].say_no, peers[&lan].redial), (None, Ask::None, false, 1));
+        assert_eq!(peers[&code].met, Some(Met::Code));
+        assert_eq!(peers[&code].ask, Ask::In);
+        assert_eq!(peers[&saved].met, Some(Met::Lan));
+        assert!(store.get(&saved).unwrap().auto_accept);
+        assert!(store.is_forgotten(&forgotten));
+        assert!(pending.code(&enrollment).is_some());
+        assert!(clear_lan_discovery_peers(&mut peers, &store, &pending).is_empty());
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn old_lan_consent_does_not_survive_disabling_and_reenabling_discovery() {
+        let (setting, old) = watch::channel(true);
+        assert!(!lan_consent_expired(true, Some(&old)));
+        setting.send_replace(false);
+        assert!(lan_consent_expired(false, Some(&old)));
+        assert!(!lan_consent_expired(false, None)); // Explicit code or saved-device consent.
+        setting.send_replace(true);
+        assert!(lan_consent_expired(true, Some(&old)));
+        assert!(!lan_consent_expired(true, Some(&setting.subscribe())));
     }
 
     #[test]
