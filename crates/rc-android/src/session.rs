@@ -66,6 +66,7 @@ pub trait Callback: Send + Sync + 'static {
     fn on_cursor_pos(&self, session_token: u64, visible: bool, x: i32, y: i32);
     // Optional on platforms that do not implement game mouse (e.g. the iOS C callback).
     fn on_relative_mouse(&self, _session_token: u64, _active: bool) {}
+    fn on_touch_capability(&self, _token: u64, _supported: bool) {}
     fn on_vdriver_status(&self, session_token: u64, status: i32, error: &str);
     fn on_vdisplay_error(&self, session_token: u64, message: &str);
     fn on_vdisplay_pref(&self, session_token: u64, pref_json: &str);
@@ -1053,6 +1054,7 @@ async fn run_session(
         &peer.away,
     );
     let mut connected_notified = false;
+    let mut touch_supported = false;
     let mut fast_rtt = net_util::FastRtt::default();
     let mut last_fps: i32 = 0;
     let mut last_kbps: i32 = 0;
@@ -1090,6 +1092,7 @@ async fn run_session(
         let mut lost: Option<Rejoin> = None;
         let mut fresh = None;
         match ev {
+            LoopEvent::Outbound(Some(Msg::TouchFrame(_))) if !touch_supported => {}
             LoopEvent::Outbound(Some(msg)) => {
                 let _ = tasks.out_tx.send(msg);
             }
@@ -1130,6 +1133,7 @@ async fn run_session(
                 // Manual route switches don't emit "connecting". Don't keep the previous
                 // host hint during the switch or on a fresh link that never sends one.
                 cb.on_relative_mouse(token, false);
+                cb.on_touch_capability(token, false);
                 tasks.abort_all();
                 conn.close(0u32.into(), b"route");
                 // Closed first: a 只走中转 line's next endpoint has the same key.
@@ -1211,6 +1215,8 @@ async fn run_session(
                     }
                 }
                 Msg::Info { width, height, encoder, streaming: s } => {
+                    touch_supported = s.multi_touch_supported;
+                    cb.on_touch_capability(token, touch_supported);
                     cb.on_stream_info(token, width as i32, height as i32, &encoder, s.fps as i32, s.max_kbps as i32);
                     live = true;
                     consent = false;
@@ -1424,6 +1430,7 @@ async fn run_session(
         // `Info` on the new connection says "connected" again (the host may
         // ask its user first).
         connected_notified = false;
+        touch_supported = false;
     }
 
     if !cancel.load(Ordering::Relaxed) {
@@ -1462,6 +1469,7 @@ fn flush_takeover_ctrl(
             | Msg::MouseMove { .. }
             | Msg::MouseDelta { .. }
             | Msg::MouseButton { .. }
+            | Msg::TouchFrame(_)
             | Msg::Pen { .. }
             | Msg::GamepadState(_)
             | Msg::Wheel { .. }

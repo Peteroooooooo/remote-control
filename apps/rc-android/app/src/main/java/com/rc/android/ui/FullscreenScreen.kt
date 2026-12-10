@@ -173,6 +173,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -340,6 +341,8 @@ fun FullscreenScreen(
     onDisconnect: () -> Unit,
     onToggleOrientation: () -> Unit,
     onSetTouchMode: (TouchMode) -> Unit,
+    onNativeMultiTouchChange: (Boolean) -> Unit,
+    onTouchFrame: (IntArray) -> Unit,
     onUpdateQuality: ((QualityPrefs) -> QualityPrefs) -> Unit,
     onToggleAudioEnabled: () -> Unit,
     onSetAudioVolume: (Int, Boolean) -> Unit,
@@ -401,6 +404,10 @@ fun FullscreenScreen(
     var kbDraftField by remember { mutableStateOf(TextFieldValue(MORPH_DRAFT_SENTINEL, TextRange(1))) }
     val morphCtx = LocalContext.current
     val hostComposeView = LocalView.current
+    val sendNativeFrame by rememberUpdatedState(onTouchFrame)
+    val nativeInput = remember(hostComposeView) {
+        NativeTouchInput({ hostComposeView.postOnAnimation(it) }, { sendNativeFrame(it) })
+    }
     var customMorphKeys by remember { mutableStateOf(MorphKeyStore.loadCustomKeys(morphCtx)) }
     var morphOrder by remember { mutableStateOf(MorphKeyStore.loadOrder(morphCtx, customMorphKeys)) }
     var morphWidthPct by remember { mutableIntStateOf(MorphKeyStore.loadWidthPct(morphCtx)) }
@@ -544,6 +551,7 @@ fun FullscreenScreen(
         val listener = ViewTreeObserver.OnWindowFocusChangeListener { focused ->
             if (!focused) {
                 externalMouseActive = false
+                nativeInput.cancel()
                 modMachine.resetAfterGlobalRelease()
             }
         }
@@ -745,13 +753,23 @@ fun FullscreenScreen(
     // Set once the user touches the screen: from then on window updates from the PC no longer
     // re-frame the view or move the cursor back to the window's centre. Reset per window/monitor.
     // (A plain state, not keyed, so gesture handlers that outlive a window switch still see it.)
+    val nativeMode = state.nativeMultiTouch && state.hostSupportsMultiTouch && state.touchMode == TouchMode.Direct &&
+        state.sessionPhase == SessionPhase.Connected
+    // Removing a surface, opening the controls or changing display must end the gesture on its old target.
+    val nativeInteractive = nativeMode && !menuExpanded && !state.createDisplayOpen &&
+        !touchTutorialVisible && !kbTutorialVisible && !gamepadTutorialVisible
+    DisposableEffect(nativeInteractive, state.currentMonitorIndex, state.activeWindow?.hwnd,
+        state.streamMeta.width, state.streamMeta.height, videoContainerSize) {
+        onDispose { nativeInput.cancel() }
+    }
     var userAdjustedViewport by remember { mutableStateOf(false) }
-    LaunchedEffect(state.activeWindow?.hwnd, state.currentMonitorIndex) {
-        userAdjustedViewport = false
+    LaunchedEffect(nativeMode, state.activeWindow?.hwnd, state.currentMonitorIndex) {
+        userAdjustedViewport = nativeMode
+        if (nativeMode) { zoomScale = 1f; panX = 0f; panY = 0f }
     }
 
     fun applyInitialWindowFocus(size: IntSize) {
-        if (size.width <= 0 || size.height <= 0) return
+        if (nativeMode || size.width <= 0 || size.height <= 0) return
         val win = state.activeWindow
         if (win == null) {
             if (!userAdjustedViewport) {
@@ -987,7 +1005,7 @@ fun FullscreenScreen(
         py = liveEffectivePanY(),
     )
 
-    fun liveMapToStream(offset: Offset): Pair<Float, Float>? = mapScreenToStream(
+    fun liveMapToStream(offset: Offset, clamp: Boolean = true): Pair<Float, Float>? = mapScreenToStream(
         offset = offset,
         cw = videoContainerSize.width.toFloat(),
         ch = videoContainerSize.height.toFloat(),
@@ -996,6 +1014,7 @@ fun FullscreenScreen(
         scale = zoomScale,
         px = panX,
         py = liveEffectivePanY(),
+        clamp = clamp,
     )
 
     fun liveClampPan(px: Float, py: Float, scale: Float): Pair<Float, Float> = clampPanOffset(
@@ -1419,7 +1438,9 @@ fun FullscreenScreen(
         try {
             awaitEachGesture {
                 val firstDown = awaitFirstDown(requireUnconsumed = false)
-                if (firstDown.type == PointerType.Mouse) {
+                if (firstDown.type == PointerType.Mouse || (allowDirectMultiTouch && firstDown.type == PointerType.Touch &&
+                    currentState.nativeMultiTouch && currentState.hostSupportsMultiTouch && currentState.touchMode == TouchMode.Direct &&
+                    currentState.sessionPhase == SessionPhase.Connected && !currentMenuExpanded)) {
                     return@awaitEachGesture
                 }
                 firstDown.consume()
@@ -1774,6 +1795,9 @@ fun FullscreenScreen(
                     .pointerHoverIcon(if (mouseCursor == GameMouseCursor.NATIVE) PointerIcon.Default else hiddenMousePointerIcon,
                         overrideDescendants = true)
                     .externalMousePointerInput()
+                    .then(if (nativeInteractive) Modifier.pointerInteropFilter { ev ->
+                        nativeInput.motion(ev, ::liveMapToStream)
+                    } else Modifier)
                     .trackpadGestureInput(
                         allowDirectMultiTouch = true,
                     ),
@@ -2422,6 +2446,8 @@ fun FullscreenScreen(
                                         } else {
                                             "触控板：单指移光标，双指缩放拖动，右下轮盘滚动"
                                         }
+                                    } else if (state.nativeMultiTouch && state.hostSupportsMultiTouch) {
+                                        if (s.isEn) "Native touch: fingers control Windows directly" else "原生触控：多指直接操作 Windows"
                                     } else {
                                         if (s.isEn) {
                                             "Touch: tap directly, 2-finger pinch/pan, bottom-right wheel to scroll"
@@ -2708,6 +2734,7 @@ fun FullscreenScreen(
                         onDisconnect()
                     },
                 edgeAutoHide = edgeAutoHide,
+                onNativeMultiTouchChange = onNativeMultiTouchChange,
                 onToggleEdgeAutoHide = { next ->
                     edgeAutoHide = next
                     CapsuleLayoutStore.setEdgeAutoHide(context, next)
@@ -3951,6 +3978,7 @@ private fun FullscreenControlCenterPopover(
     onDisconnect: () -> Unit,
     edgeAutoHide: Boolean,
     onToggleEdgeAutoHide: (Boolean) -> Unit,
+    onNativeMultiTouchChange: (Boolean) -> Unit,
     morphOrder: List<String>,
     onMorphOrderChange: (List<String>) -> Unit,
     customMorphKeys: List<MorphShortcutDef>,
@@ -4017,6 +4045,7 @@ private fun FullscreenControlCenterPopover(
                         onSetHostAudioVolume = onSetHostAudioVolume,
                         edgeAutoHide = edgeAutoHide,
                         onToggleEdgeAutoHide = onToggleEdgeAutoHide,
+                        onNativeMultiTouchChange = onNativeMultiTouchChange,
                         morphOrderCount = morphOrder.size,
                         onCaptureMouse = onCaptureMouse,
                         onNavigate = onNavigate,
@@ -4109,6 +4138,7 @@ private fun ControlCenterRootPage(
     onSetHostAudioVolume: (Int, Boolean) -> Unit,
     edgeAutoHide: Boolean,
     onToggleEdgeAutoHide: (Boolean) -> Unit,
+    onNativeMultiTouchChange: (Boolean) -> Unit,
     morphOrderCount: Int,
     onCaptureMouse: (() -> Unit)?,
     onNavigate: (ControlCenterPage) -> Unit,
@@ -4296,6 +4326,16 @@ private fun ControlCenterRootPage(
             subtitle = if (s.isEn) "Fold into a light bar at screen edges; tap to expand" else "拖到屏幕边缘自动藏成光条，轻触弹回",
             checked = edgeAutoHide,
             onCheckedChange = onToggleEdgeAutoHide,
+        )
+        P2ToggleRow(
+            title = if (s.isEn) "Native multi-touch" else "原生多点触控",
+            subtitle = if (!state.hostSupportsMultiTouch) {
+                if (s.isEn) "Requires a supported Windows host and input permission" else "需要支持此功能的 Windows 被控端和输入权限"
+            } else if (s.isEn) "In Direct mode, pinch the remote content instead of the local picture"
+            else "直触时用双指缩放远程内容，而不是本地画面",
+            checked = state.nativeMultiTouch,
+            enabled = state.hostSupportsMultiTouch,
+            onCheckedChange = onNativeMultiTouchChange,
         )
 
         P2MenuSep()
@@ -5776,6 +5816,7 @@ internal fun mapScreenToStream(
     scale: Float,
     px: Float,
     py: Float,
+    clamp: Boolean = true,
 ): Pair<Float, Float>? {
     val (baseW, baseH) = computeVideoRect(cw, ch, sw, sh) ?: return null
     // Exact mirror of GlVideoSurfaceView.drawFrame() & fragment shader uVideoRect math
@@ -5783,6 +5824,7 @@ internal fun mapScreenToStream(
     val scaledH = baseH * scale
     val left = cw * 0.5f + px - scaledW * 0.5f
     val top = ch * 0.5f + py - scaledH * 0.5f
+    if (!clamp && (offset.x !in left..(left + scaledW) || offset.y !in top..(top + scaledH))) return null
     val nx = ((offset.x - left) / scaledW).coerceIn(0f, 1f)
     val ny = ((offset.y - top) / scaledH).coerceIn(0f, 1f)
     return nx to ny

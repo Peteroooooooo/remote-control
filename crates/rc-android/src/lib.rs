@@ -272,6 +272,13 @@ impl Callback for JniCallback {
         });
     }
 
+    fn on_touch_capability(&self, token: u64, supported: bool) {
+        self.with_env(|env, obj| {
+            let _ = env.call_method(obj, "onTouchCapability", "(JZ)V",
+                &[JValue::Long(token as jlong), JValue::Bool(supported.into())]);
+        });
+    }
+
     fn on_relative_mouse(&self, token: u64, active: bool) {
         self.with_env(|env, obj| {
             let _ = env.call_method(
@@ -909,6 +916,27 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendMouse
 ) {
     if let Some(eng) = get_engine() {
         eng.send_mouse_button(button.clamp(0, 4) as u8, down != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendTouchFrame(
+    env: JNIEnv<'_>, _cls: JClass<'_>, words: jni::objects::JIntArray<'_>,
+) {
+    use rc_proto::proto::{MAX_TOUCH_CONTACTS, TouchContact, TouchFrame};
+    let Ok(len) = env.get_array_length(&words) else { return };
+    let mut buf = [0i32; MAX_TOUCH_CONTACTS * 4];
+    let Some(words_buf) = buf.get_mut(..len as usize) else { return };
+    if words_buf.len() % 4 != 0 || env.get_int_array_region(&words, 0, words_buf).is_err() { return; }
+    let mut contacts = Vec::with_capacity(words_buf.len() / 4);
+    for v in words_buf.chunks_exact(4) {
+        let (Ok(id), Ok(raw_phase), Ok(x), Ok(y)) =
+            (u8::try_from(v[0]), u8::try_from(v[1]), u16::try_from(v[2]), u16::try_from(v[3])) else { return };
+        let Ok(phase) = raw_phase.try_into() else { return };
+        contacts.push(TouchContact { id, phase, x, y });
+    }
+    if let (Ok(frame), Some(eng)) = (TouchFrame::new(contacts), get_engine()) {
+        eng.send_touch_frame(frame);
     }
 }
 
