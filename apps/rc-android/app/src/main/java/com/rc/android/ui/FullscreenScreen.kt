@@ -4420,7 +4420,10 @@ private fun ControlCenterDisplayPage(
         }
 
         Spacer(modifier = Modifier.height(6.dp))
-        MonitorDpiRow(state, onSetMonitorDpi)
+        if (state.dpiMonitor != null) {
+            MonitorDpiRow(state, onSetMonitorDpi, darkSurface = true)
+            Spacer(modifier = Modifier.height(6.dp))
+        }
         // Full-width bottom "+ 新建虚拟屏" button
         Box(
             modifier = Modifier

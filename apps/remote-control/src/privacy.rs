@@ -322,9 +322,8 @@ impl PrivacyController {
 
     fn restore_idle_dpi_locked(&self) {
         if self.is_active() { return; }
-        let Some(vd) = &self.inner.vdisplay else { return; };
         let file = self.inner.recovery_file.with_file_name("dpi-restore.json");
-        let _topology = vd.lock_for_dpi();
+        let _topology = self.inner.vdisplay.as_ref().map(|vd| vd.lock_for_dpi());
         if let Err(e) = crate::host::with_dpi_session(None, || {
             if file.try_exists()? {
                 let _ = crate::desktop::follow();
