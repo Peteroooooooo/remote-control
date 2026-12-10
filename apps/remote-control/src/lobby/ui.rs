@@ -6690,7 +6690,7 @@ impl App {
             let mut lan = snap.lan;
             let lan_title = tr("局域网发现", "LAN Discovery");
             Item::new(Lead::Icon(ic::WIFI), lan_title)
-                .desc(tr("允许同一局域网内的设备自动发现本机", "Allow devices on the same LAN to discover this PC"))
+                .desc(tr("允许与同一局域网的陌生设备自动互相发现", "Allow automatic mutual discovery with new devices on the same LAN"))
                 .show(ui, |ui| {
                     if switch(ui, &mut lan, true, lan_title).changed() {
                         b.act(&format!("set\tlan\t{}", lan as u8));
