@@ -332,6 +332,7 @@ data class VdisplayPref(
     val customHz: Int = 60,
     val autoPrivacy: Boolean = false,
     val lockOnDisconnect: Boolean = false,
+    val rememberMonitorDpi: Boolean = false,
     val monitorDpi: Map<String, Int> = emptyMap(),
 )
 
@@ -424,6 +425,7 @@ data class RcUiState(
     val privacyAllowed: Boolean = true,
     val pendingPrivacy: Boolean? = null,
     val vdisplayPref: VdisplayPref = VdisplayPref(),
+    val sessionMonitorDpi: Map<String, Int> = emptyMap(),
     val phoneSpec: PhoneDisplaySpec = PhoneDisplaySpec(),
     val createDisplayOpen: Boolean = false,
     val createDisplayForNoDisplay: Boolean = false,
@@ -481,6 +483,7 @@ data class RcUiState(
         privacyAllowed = true,
         pendingPrivacy = null,
         vdisplayPref = VdisplayPref(),
+        sessionMonitorDpi = emptyMap(),
         createDisplayOpen = false,
         createDisplayForNoDisplay = false,
         noDisplayDismissed = false,

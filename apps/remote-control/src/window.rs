@@ -228,6 +228,8 @@ static MONITORS: Mutex<(usize, Vec<MonitorDesc>)> = Mutex::new((0, Vec::new()));
 static VDRIVER: Mutex<(u8, String)> = Mutex::new((VDRIVER_NOT_INSTALLED, String::new()));
 /// Last virtual display error sent by host (`Msg::VirtualDisplayError`).
 static VDISP_ERR: Mutex<Option<String>> = Mutex::new(None);
+/// Active monitor DPI scaling chosen in the current session (monitor_id -> dpi_percent).
+static SESSION_MONITOR_DPI: LazyLock<Mutex<HashMap<String, u16>>> = LazyLock::new(Mutex::default);
 /// Host-confirmed temporary displays owned by this controller in the active session.
 static VDISP_MEMORY: Mutex<VdisplayMemoryState> = Mutex::new(VdisplayMemoryState {
     supported: false,
@@ -652,6 +654,75 @@ pub fn set_monitors(current: usize, list: &[MonitorDesc]) {
     }
 }
 
+pub fn reset_session_monitor_dpi() {
+    SESSION_MONITOR_DPI.lock().unwrap().clear();
+}
+
+pub(crate) fn active_monitor_dpi(monitor_id: &str, pref: &crate::quality::VdisplayPref) -> u16 {
+    if let Some(&dpi) = SESSION_MONITOR_DPI.lock().unwrap().get(monitor_id) {
+        return dpi;
+    }
+    if pref.remember_monitor_dpi {
+        pref.monitor_dpi.get(monitor_id).copied().unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+fn apply_set_monitor_dpi(
+    sess: &mut HashMap<String, u16>,
+    pref: &mut crate::quality::VdisplayPref,
+    monitor_id: &str,
+    dpi_percent: u16,
+) {
+    if dpi_percent == 0 {
+        sess.remove(monitor_id);
+        pref.monitor_dpi.remove(monitor_id);
+    } else {
+        sess.insert(monitor_id.to_string(), dpi_percent);
+        if pref.remember_monitor_dpi {
+            pref.monitor_dpi.insert(monitor_id.to_string(), dpi_percent);
+        }
+    }
+}
+
+fn apply_toggle_remember_monitor_dpi(
+    sess: &mut HashMap<String, u16>,
+    pref: &mut crate::quality::VdisplayPref,
+    next_on: bool,
+) {
+    pref.remember_monitor_dpi = next_on;
+    if next_on {
+        for (id, &dpi) in sess.iter() {
+            if dpi != 0 {
+                pref.monitor_dpi.insert(id.clone(), dpi);
+            }
+        }
+    } else {
+        for (id, &dpi) in &pref.monitor_dpi {
+            if dpi != 0 {
+                sess.entry(id.clone()).or_insert(dpi);
+            }
+        }
+        pref.monitor_dpi.clear();
+    }
+}
+
+pub fn toggle_remember_monitor_dpi() -> bool {
+    let Some(dev) = crate::quality::current_device_id() else {
+        return false;
+    };
+    let mut next_on = false;
+    let mut sess = SESSION_MONITOR_DPI.lock().unwrap();
+    crate::quality::save_vdisp_pref(&dev, |p| {
+        next_on = !p.remember_monitor_dpi;
+        apply_toggle_remember_monitor_dpi(&mut sess, p, next_on);
+    });
+    drop(sess);
+    crate::toolbar::refresh();
+    next_on
+}
+
 pub fn set_monitor_dpi(monitor_id: String, dpi_percent: u16) {
     if !input() { return; }
     let mirrored = {
@@ -661,10 +732,11 @@ pub fn set_monitor_dpi(monitor_id: String, dpi_percent: u16) {
         m.dpi_min_percent == 0
     };
     let Some(dev) = crate::quality::current_device_id() else { return };
+    let mut sess = SESSION_MONITOR_DPI.lock().unwrap();
     crate::quality::save_vdisp_pref(&dev, |p| {
-        if dpi_percent == 0 { p.monitor_dpi.remove(&monitor_id); }
-        else { p.monitor_dpi.insert(monitor_id.clone(), dpi_percent); }
+        apply_set_monitor_dpi(&mut sess, p, &monitor_id, dpi_percent);
     });
+    drop(sess);
     if dpi_percent != 0 || !mirrored {
         send_ctrl(Msg::SetMonitorDpi { monitor_id, dpi_percent });
     }
@@ -2938,6 +3010,40 @@ mod tests {
     };
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn remember_monitor_dpi_session_and_persistence_rules() {
+        let mut sess = std::collections::HashMap::new();
+        let mut pref = crate::quality::VdisplayPref::default();
+        assert!(!pref.remember_monitor_dpi);
+
+        // OFF: updates session only, does not persist.
+        super::apply_set_monitor_dpi(&mut sess, &mut pref, "m1", 150);
+        assert_eq!(sess.get("m1"), Some(&150));
+        assert!(pref.monitor_dpi.is_empty());
+
+        // Turn ON: immediately saves non-zero session DPIs.
+        super::apply_toggle_remember_monitor_dpi(&mut sess, &mut pref, true);
+        assert!(pref.remember_monitor_dpi);
+        assert_eq!(pref.monitor_dpi.get("m1"), Some(&150));
+
+        // Future DPI selection while ON persists too.
+        super::apply_set_monitor_dpi(&mut sess, &mut pref, "m2", 125);
+        assert_eq!(pref.monitor_dpi.get("m2"), Some(&125));
+
+        // Turn OFF: clears persisted DPIs while keeping active session DPIs.
+        super::apply_toggle_remember_monitor_dpi(&mut sess, &mut pref, false);
+        assert!(!pref.remember_monitor_dpi);
+        assert!(pref.monitor_dpi.is_empty());
+        assert_eq!(sess.get("m1"), Some(&150));
+        assert_eq!(sess.get("m2"), Some(&125));
+
+        // Restore (0) clears both session and persisted DPI.
+        super::apply_toggle_remember_monitor_dpi(&mut sess, &mut pref, true);
+        super::apply_set_monitor_dpi(&mut sess, &mut pref, "m1", 0);
+        assert_eq!(sess.get("m1"), None);
+        assert_eq!(pref.monitor_dpi.get("m1"), None);
+    }
 
     #[test]
     fn passive_physical_fallback_preserves_remembered_privacy_display() {

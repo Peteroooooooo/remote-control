@@ -354,6 +354,7 @@ fun FullscreenScreen(
     onOpenCreateVirtualDisplay: () -> Unit,
     onCloseVirtualDisplay: (String) -> Unit,
     onSetMonitorDpi: (String, Int) -> Unit,
+    onToggleRememberMonitorDpi: () -> Unit = {},
     onInstallVirtualDisplayDriver: () -> Unit,
     onTogglePrivacyScreen: () -> Unit = {},
     onToggleAutoPrivacy: () -> Unit = {},
@@ -2689,6 +2690,7 @@ fun FullscreenScreen(
                     },
                     onCloseVirtualDisplay = onCloseVirtualDisplay,
                     onSetMonitorDpi = onSetMonitorDpi,
+                    onToggleRememberMonitorDpi = onToggleRememberMonitorDpi,
                     onUpdateQuality = onUpdateQuality,
                     onToggleAudioEnabled = onToggleAudioEnabled,
                     onSetAudioVolume = onSetAudioVolume,
@@ -3964,6 +3966,7 @@ private fun FullscreenControlCenterPopover(
     onOpenCreateVirtualDisplay: () -> Unit,
     onCloseVirtualDisplay: (String) -> Unit,
     onSetMonitorDpi: (String, Int) -> Unit,
+    onToggleRememberMonitorDpi: () -> Unit,
     onUpdateQuality: ((QualityPrefs) -> QualityPrefs) -> Unit,
     onToggleAudioEnabled: () -> Unit,
     onSetAudioVolume: (Int, Boolean) -> Unit,
@@ -4057,6 +4060,7 @@ private fun FullscreenControlCenterPopover(
                     ControlCenterPage.Display -> ControlCenterDisplayPage(
                         state = state,
                         onSetMonitorDpi = onSetMonitorDpi,
+                        onToggleRememberMonitorDpi = onToggleRememberMonitorDpi,
                         canCreate = canCreateVirtualDisplay,
                         onBack = { onNavigate(ControlCenterPage.Root) },
                         onSelectMonitor = onSelectMonitor,
@@ -4365,6 +4369,7 @@ private fun ControlCenterDisplayPage(
     onSelectMonitor: (Int) -> Unit,
     onCloseVirtualDisplay: (String) -> Unit,
     onSetMonitorDpi: (String, Int) -> Unit,
+    onToggleRememberMonitorDpi: () -> Unit,
     onOpenCreateVirtualDisplay: () -> Unit,
 ) {
     val s = RcL10n.current
@@ -4461,7 +4466,12 @@ private fun ControlCenterDisplayPage(
 
         Spacer(modifier = Modifier.height(6.dp))
         if (state.dpiMonitor != null) {
-            MonitorDpiRow(state, onSetMonitorDpi, darkSurface = true)
+            MonitorDpiRow(
+                state = state,
+                onSet = onSetMonitorDpi,
+                onToggleRememberMonitorDpi = onToggleRememberMonitorDpi,
+                darkSurface = true,
+            )
             Spacer(modifier = Modifier.height(6.dp))
         }
         // Full-width bottom "+ 新建虚拟屏" button

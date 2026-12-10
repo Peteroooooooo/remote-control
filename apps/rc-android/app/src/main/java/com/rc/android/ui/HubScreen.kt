@@ -185,7 +185,6 @@ fun HubScreen(
     onSelectMonitor: (Int) -> Unit,
     onOpenCreateVirtualDisplay: () -> Unit,
     onCloseVirtualDisplay: (String) -> Unit,
-    onSetMonitorDpi: (String, Int) -> Unit,
     onInstallVirtualDisplayDriver: () -> Unit,
     onReconnect: () -> Unit,
     onToggleOrientation: () -> Unit,
@@ -416,7 +415,7 @@ fun HubScreen(
             if (sideBySide) {
                 val availH = maxHeight
                 val topBarH = if (compactBar) 44.dp else 48.dp
-                val contentTopOffset = topBarH + 4.dp + if (state.dpiMonitor == null) 0.dp else 60.dp
+                val contentTopOffset = topBarH + 4.dp
                 val layout = HubLayout.compute(
                     w = (maxWidth.value - HUB_PAD_H * 2).coerceAtLeast(1f),
                     h = (availH.value - contentTopOffset.value).coerceAtLeast(1f),
@@ -491,8 +490,6 @@ fun HubScreen(
                         onToggleOrientation = onToggleOrientation,
                         modifier = Modifier.align(Alignment.TopStart),
                     )
-                    HubDisplayScale(state, onSetMonitorDpi, canCreateVirtual, onOpenCreateVirtualDisplay,
-                        Modifier.offset(x = HUB_PAD_H.dp, y = topBarH).width(layout.tv.w.dp))
                 }
             } else {
                 Column(modifier = Modifier.fillMaxSize()) {
@@ -511,13 +508,10 @@ fun HubScreen(
                                 hotMonitorIndex = hotMonitorPillIndex,
                                 onMonitorPillBounds = { idx, rect -> monitorPillBounds[idx] = rect },
                                 onSelect = onSelectMonitor,
-                                inlineCreate = state.dpiMonitor == null,
                                 onOpenCreate = onOpenCreateVirtualDisplay,
                                 onCloseVirtual = onCloseVirtualDisplay,
                             )
                         }
-                        HubDisplayScale(state, onSetMonitorDpi, canCreateVirtual, onOpenCreateVirtualDisplay,
-                            Modifier.fillMaxWidth().padding(horizontal = HUB_PAD_H.dp))
                     }
 
                     BoxWithConstraints(
@@ -939,22 +933,23 @@ private fun WideHubTopBar(
         }
 
         // Inline compact full-pill monitor switcher aligned over the left desktop video
-        if (showSpacesPill) {
-            MonitorSpacesPill(
-                monitors = state.monitors,
-                currentIndex = state.currentMonitorIndex,
-                canCreate = canCreateVirtual,
-                hotMonitorIndex = hotMonitorIndex,
-                onMonitorPillBounds = onMonitorPillBounds,
-                onSelect = onSelectMonitor,
-                inlineCreate = state.dpiMonitor == null,
-                onOpenCreate = onOpenCreateVirtualDisplay,
-                onCloseVirtual = onCloseVirtualDisplay,
-                modifier = Modifier.weight(1f, fill = false),
-            )
+        Box(
+            modifier = Modifier.weight(1f),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            if (showSpacesPill) {
+                MonitorSpacesPill(
+                    monitors = state.monitors,
+                    currentIndex = state.currentMonitorIndex,
+                    canCreate = canCreateVirtual,
+                    hotMonitorIndex = hotMonitorIndex,
+                    onMonitorPillBounds = onMonitorPillBounds,
+                    onSelect = onSelectMonitor,
+                    onOpenCreate = onOpenCreateVirtualDisplay,
+                    onCloseVirtual = onCloseVirtualDisplay,
+                )
+            }
         }
-
-        Spacer(modifier = Modifier.weight(1f))
 
         LiquidNavCircleButton(
             onClick = onToggleOrientation,
@@ -971,18 +966,6 @@ private fun WideHubTopBar(
     }
 }
 
-@Composable
-private fun HubDisplayScale(state: RcUiState, onSetDpi: (String, Int) -> Unit, canCreate: Boolean,
-    onOpenCreate: () -> Unit, modifier: Modifier) {
-    if (state.dpiMonitor == null) return
-    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
-        MonitorDpiRow(state, onSetDpi)
-        Text("＋ ${RcL10n.current.createVirtualDisplay}", fontSize = 12.sp, color = RcThemeColors.current.label,
-            modifier = Modifier.alpha(if (canCreate) 1f else 0.4f)
-                .liquidPress(enabled = canCreate, onClick = onOpenCreate).padding(4.dp))
-    }
-}
-
 /**
  * Compact centered full-rounded pill capsule (`999dp`) for monitors + `＋` create virtual display button.
  * Features a true gliding elastic selection thumb matching `android.html` `.mons` + `glideAll()`.
@@ -990,7 +973,6 @@ private fun HubDisplayScale(state: RcUiState, onSetDpi: (String, Int) -> Unit, c
 @Composable
 private fun MonitorSpacesPill(
     monitors: List<MonitorInfo>,
-    inlineCreate: Boolean,
     currentIndex: Int,
     canCreate: Boolean,
     hotMonitorIndex: Int? = null,
@@ -1149,7 +1131,7 @@ private fun MonitorSpacesPill(
                     }
                     if (m.shortRes.isNotEmpty()) {
                         Text(
-                            text = m.shortRes + m.scaleLabel,
+                            text = m.shortRes,
                             color = textColor.copy(alpha = 0.58f),
                             style = TextStyle(
                                 fontSize = 11.sp,
@@ -1180,7 +1162,7 @@ private fun MonitorSpacesPill(
                 }
             }
 
-            if (inlineCreate) Box(
+            Box(
                 modifier = Modifier
                     .alpha(if (canCreate) 1f else 0.35f)
                     .size(30.dp)
