@@ -1246,6 +1246,7 @@ impl VirtualDisplayManager {
         peer_id: &str,
         peer_name: &str,
         requested: &[crate::proto::VdisplaySpec],
+        should_cancel: impl Fn() -> bool,
     ) -> RestoreOutcome {
         let req = &requested[..requested.len().min(crate::proto::MAX_REMEMBERED_VDISPLAYS)];
         if req.is_empty() {
@@ -1265,6 +1266,10 @@ impl VirtualDisplayManager {
         let mut matched = snapshot.iter().filter(|e| e.saved_index.is_some()).count();
         let mut first_err: Option<String> = None;
         for (idx, spec) in plan.to_create {
+            if should_cancel() {
+                log!("vdisplay: cancelled remaining remembered restore for {peer_name} after disconnect");
+                break;
+            }
             match self.add_remote(peer_id, peer_name, DisplayKind::Temporary, spec.width, spec.height, spec.hz, spec.dpi_percent) {
                 Ok(info) => {
                     let mut entry = memory_entry_from_info(&info);

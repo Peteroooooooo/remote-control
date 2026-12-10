@@ -718,7 +718,7 @@ async fn stream(
         // Headless host: restore the first remembered display synchronously so capture can start
         // immediately (without triggering Rule 4 auto-display); remaining slots restore async below.
         let (cid, pname, first) = (peer_id.clone(), peer_name.clone(), vec![hello.restore_vdisplays[0]]);
-        if let Ok(out) = tokio::task::spawn_blocking(move || vd.restore_remote_displays(&cid, &pname, &first)).await
+        if let Ok(out) = tokio::task::spawn_blocking(move || vd.restore_remote_displays(&cid, &pname, &first, || false)).await
             && let Some(entry) = out.snapshot.first()
         {
             crate::monitors::set_wanted_id(&sh.monitors, Some(entry.id.clone()), false);
@@ -815,16 +815,21 @@ async fn stream(
             }
         })?
     };
-    if want_vdisplay_restore && let Some(vd) = vdisplay.clone() {
+    let restore_task = if want_vdisplay_restore && let Some(vd) = vdisplay.clone() {
         let (conn, wtx, sh) = (conn.clone(), wtx.clone(), sh.clone());
         let (cid, pname, req) = (peer_id.clone(), peer_name.clone(), hello.restore_vdisplays.clone());
-        tokio::spawn(async move {
-            if conn.close_reason().is_some() {
+        Some(tokio::spawn(async move {
+            if conn.close_reason().is_some() || sh.stop.load(Ordering::Relaxed) {
                 return;
             }
-            match tokio::task::spawn_blocking(move || vd.restore_remote_displays(&cid, &pname, &req)).await {
+            let (conn_cancel, sh_cancel) = (conn.clone(), sh.clone());
+            match tokio::task::spawn_blocking(move || {
+                vd.restore_remote_displays(&cid, &pname, &req, move || {
+                    conn_cancel.close_reason().is_some() || sh_cancel.stop.load(Ordering::Relaxed)
+                })
+            }).await {
                 Ok(out) => {
-                    if conn.close_reason().is_some() {
+                    if conn.close_reason().is_some() || sh.stop.load(Ordering::Relaxed) {
                         return;
                     }
                     if supports_vdisplay_memory {
@@ -838,8 +843,10 @@ async fn stream(
                 }
                 Err(e) => log!("vdisplay: restore remembered displays task panicked: {e}"),
             }
-        });
-    }
+        }))
+    } else {
+        None
+    };
     {
         let (out, sh) = (wtx.clone(), sh.clone());
         let caps = if read_only { 0 } else { hello.caps };
@@ -952,6 +959,9 @@ async fn stream(
             let _ = h.join();
         }
     }).await;
+    if let Some(task) = restore_task {
+        let _ = task.await;
+    }
     result
 }
 
