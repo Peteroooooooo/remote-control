@@ -758,7 +758,7 @@ fun FullscreenScreen(
     // Removing a surface, opening the controls or changing display must end the gesture on its old target.
     val nativeInteractive = nativeMode && !menuExpanded && !state.createDisplayOpen &&
         !touchTutorialVisible && !kbTutorialVisible && !gamepadTutorialVisible
-    DisposableEffect(nativeInteractive, state.currentMonitorIndex, state.activeWindow?.hwnd,
+    DisposableEffect(nativeInteractive, state.currentMonitorIndex,
         state.streamMeta.width, state.streamMeta.height, videoContainerSize) {
         onDispose { nativeInput.cancel() }
     }

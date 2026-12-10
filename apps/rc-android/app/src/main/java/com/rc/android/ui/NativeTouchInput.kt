@@ -11,6 +11,7 @@ internal class NativeTouchInput(
     private val send: (IntArray) -> Unit,
 ) {
     private val slots = IntArray(10) { -1 }
+    private val lastPosition = IntArray(slots.size)
     private var tracking = false
     private var pending: IntArray? = null
     private var scheduled = false
@@ -59,6 +60,7 @@ internal class NativeTouchInput(
         val words = IntArray(count.coerceAtMost(slots.size) * 4)
         var n = 0
         var release = -1
+        var finalMove = -1
         var transition = false
         for (i in 0 until count) {
             val id = idAt(i)
@@ -77,18 +79,25 @@ internal class NativeTouchInput(
                 if (slot >= 0) slots[slot] = id
             }
             if (slot < 0) continue
+            val x = (xy.first.coerceIn(0f, 1f) * 65535f).toInt()
+            val y = (xy.second.coerceIn(0f, 1f) * 65535f).toInt()
+            val position = (x shl 16) or y
             words[n++] = slot
+            if (step == UP && lastPosition[slot] != position) finalMove = n
+            lastPosition[slot] = position
             words[n++] = step
-            words[n++] = (xy.first.coerceIn(0f, 1f) * 65535f).toInt()
-            words[n++] = (xy.second.coerceIn(0f, 1f) * 65535f).toInt()
+            words[n++] = x
+            words[n++] = y
             if (step != MOVE) transition = true
             if (step == UP || step == CANCEL) release = slot
         }
         if (n == 0) return
         val packet = if (n == words.size) words else words.copyOf(n)
         if (transition) {
+            // The host lifts at the last injected point. Android may put the final movement in UP itself.
             pending?.let(send)
             pending = null
+            if (finalMove >= 0) send(packet.copyOf().also { it[finalMove] = MOVE })
             send(packet)
         } else {
             pending = packet
