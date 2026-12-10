@@ -609,13 +609,14 @@ impl PrivacyController {
                 log_recovery_outputs("before", &before, &before_modes);
                 self.lock_for_recovery(lock_first)?;
             }
+            let mut requested_targets = &[][..];
             recover_visible_layout(ready, temp.is_some(), may_restore,
                 |rollback| {
                     if rollback {
                         let (current, current_modes) = query_active_config()?;
                         log_recovery_outputs("before rollback", &current, &current_modes);
                         let original = collect_active_targets(&before);
-                        if collect_active_targets(&current).iter().any(|t| !original.contains(t)) {
+                        if !rollback_covers_targets(&collect_active_targets(&current), &original, requested_targets) {
                             bail!("检测到新显示器；未覆盖当前布局 / New output attached; refusing to overwrite its layout");
                         }
                         apply_exact_layout("rollback", &baseline, &before_modes)
@@ -624,6 +625,7 @@ impl PrivacyController {
                             vd.close_privacy_temporary_if_present(&d.id)?;
                         }
                         if !ready {
+                            requested_targets = &want;
                             apply_exact_layout("restore", &paths, &modes)?;
                         }
                         Ok(())
@@ -1178,6 +1180,21 @@ impl PrivacyController {
         });
         self.verify_after_display_change(vd)?;
         removed
+    }
+
+    pub(crate) fn restore_remembered_displays(
+        &self, vd: &VirtualDisplayManager, peer: &str, name: &str, req: &[crate::proto::VdisplaySpec],
+        cancelled: impl Fn() -> bool,
+    ) -> vdisplay::RestoreOutcome {
+        let _op = self.inner.op_lock.lock().unwrap();
+        if self.is_active() {
+            return vdisplay::RestoreOutcome {
+                snapshot: vd.owned_temporary_snapshot(peer),
+                error: (!req.is_empty()).then(|| tr("隐私屏正在使用或恢复，未恢复已记住的虚拟屏",
+                    "Privacy mode is active or recovering; remembered displays were not restored").into()),
+            };
+        }
+        vd.restore_remote_displays(peer, name, req, cancelled)
     }
 
     /// Creates a remote virtual display serialized under `privacy.op_lock`.
@@ -1885,6 +1902,11 @@ pub(crate) fn settle_saved_layout(mut observe: impl FnMut() -> Option<bool>, mut
     false
 }
 
+// A strict restore can itself wake an originally inactive target before its mode is verified.
+fn rollback_covers_targets(live: &[ActiveTargetKey], before: &[ActiveTargetKey], requested: &[ActiveTargetKey]) -> bool {
+    live.iter().all(|t| before.contains(t) || requested.contains(t))
+}
+
 fn recover_visible_layout(
     matches: bool, retire_temporary: bool, may_restore: bool, mut apply: impl FnMut(bool) -> Result<()>,
     mut observe: impl FnMut(bool) -> Option<bool>, mut wait: impl FnMut(),
@@ -2419,6 +2441,16 @@ mod tests {
             Ok(())
         }, |_| Some(true), || {}).is_ok());
         assert_eq!(writes.get(), 1);
+    }
+
+    #[test]
+    fn issue43_rollback_allows_requested_wake_but_not_hotplug() {
+        let a = ActiveTargetKey { luid_low: 1, luid_high: 0, target_id: 1 };
+        let b = ActiveTargetKey { target_id: 2, ..a };
+        let c = ActiveTargetKey { luid_low: 2, ..b };
+        assert!(!rollback_covers_targets(&[a, b], &[a], &[]));
+        assert!(rollback_covers_targets(&[a, b], &[a], &[a, b]));
+        assert!(!rollback_covers_targets(&[a, b, c], &[a], &[a, b]));
     }
 
     #[test]

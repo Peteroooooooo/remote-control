@@ -3001,7 +3001,7 @@ fn monitor_menu_layout_inner(
                 font: MonFont::Small,
             });
             let mem_aux: Option<String> = if !look.vdisplay_memory_supported {
-                Some(tr("对方需更新版本", "Host update required").to_string())
+                Some(tr("对方尚未确认支持", "Host support unconfirmed").to_string())
             } else if look.remember_vdisplays && look.remembered_vdisplay_count > 0 {
                 let n = look.remembered_vdisplay_count;
                 Some(tr("已记住 {n} 块", "{n} saved").replace("{n}", &n.to_string()))
