@@ -4,6 +4,7 @@
 //! plus Base58 (Bitcoin alphabet: no 0, O, I, l, so a double click selects
 //! the whole code) of a versioned payload and a 4-byte checksum ([`text`]).
 
+pub mod batch_code;
 pub mod conn_code;
 pub mod proof;
 pub mod relay_code;
