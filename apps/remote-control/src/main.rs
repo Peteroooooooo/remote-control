@@ -111,6 +111,8 @@ enum Cmd {
         #[arg(long)]
         key: Option<std::path::PathBuf>,
     },
+    /// Print a one-time `rc1…` connection code from the running service, lobby, or host.
+    Code(cli::CodeArgs),
     /// Be online without the lobby window: devices in the list may connect
     /// (strangers on the LAN and with codes too, after the confirmation popup).
     Host(host::HostArgs),
@@ -516,6 +518,7 @@ fn main() -> Result<()> {
             println!("{}", k.public());
             Ok(())
         }
+        Cmd::Code(a) => cli::code(a),
         Cmd::Host(a) => {
             update::schedule_stale_cleanup();
             trace::init("host");

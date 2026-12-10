@@ -2166,7 +2166,8 @@ impl Node {
             }
             "lobby-closed" => Ok(self.lobby_closing(f.get(1).copied().unwrap_or(""))),
             "log" => self.log_tail(f.get(1).and_then(|n| n.parse().ok()).unwrap_or(200)),
-            "code" => self.issue_code(),
+            // A new CLI must not fall back to the old, unguarded `code` request.
+            "code" | "code-cli" => self.issue_code(),
             "revoke" => self.revoke(f.get(1).copied().unwrap_or("")),
             "paste" => self.paste(f.get(1).copied().unwrap_or("")),
             "rename" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.rename(i, f.get(2).copied().unwrap_or(""))),
@@ -2465,10 +2466,17 @@ impl Node {
     }
 
     fn issue_code(&self) -> Result<String> {
-        let mut token = [0u8; 8];
-        getrandom::fill(&mut token).map_err(|e| anyhow!("random: {e}"))?;
         let (text, own) = {
             let mut st = self.sh.st.lock().unwrap();
+            // A code issued while the lobby is closed cannot admit a guest.
+            if !self.sh.lobby_open(&st) {
+                return Err(anyhow!("{}", crate::i18n::tr(
+                    "请先打开 Remote Control 大厅，再生成连接码",
+                    "Open the Remote Control lobby before generating a connection code",
+                )));
+            }
+            let mut token = [0u8; 8];
+            getrandom::fill(&mut token).map_err(|e| anyhow!("random: {e}"))?;
             let home = net::home_relay(&self.sh.ep());
             // Every own relay (the primary first, it is first in the list):
             // the computer is on all of them, the receiver tries all at once.
@@ -6153,6 +6161,41 @@ mod handoff_tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn cli_code_requires_open_lobby_but_standalone_host_can_issue() {
+        let dir = temp_dir("cli-code-lobby");
+        std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
+        // Do not start a service in this test: service startup updates SCM settings.
+        let mut opts = host::HostArgs::defaults().node_options(false);
+        opts.key = dir.join("device.key");
+        opts.lan = false;
+        opts.manage_vdisplays = false;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let node = rt.block_on(Node::start(opts)).unwrap();
+        let issue = || {
+            let reply = node.request("code-cli");
+            let code = ConnCode::decode(reply.strip_prefix("ok\t").expect("connection code")).unwrap();
+            assert_eq!(code.device, node.sh.me);
+        };
+
+        issue(); // Standalone host has no lobby to open.
+        let window = format!("{}-1", std::process::id());
+        node.request(&format!("snapshot\t{window}"));
+        issue(); // A visible lobby remains compatible with the CLI.
+        node.request(&format!("lobby-closed\t{window}"));
+        for verb in ["code-cli", "code"] {
+            let rejected = node.request(verb);
+            assert!(rejected.starts_with("err\t"));
+            assert!(!rejected.contains("rc1"));
+        }
+        assert!(node.sh.st.lock().unwrap().codes.is_empty());
+
+        rt.block_on(node.stop());
+        drop(node);
+        drop(rt);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A remembered host starts a fresh node on a new UDP port. Its controller
