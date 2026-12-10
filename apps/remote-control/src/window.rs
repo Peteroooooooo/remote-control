@@ -432,19 +432,7 @@ fn apply_vdisplay_memory_event(
             if !remember_on {
                 return false;
             }
-            let rm_idx = removed
-                .saved_index
-                .map(usize::from)
-                .filter(|&i| i < remembered.len())
-                .or_else(|| remembered.iter().position(|s| *s == removed.spec))
-                .or_else(|| {
-                    remembered.iter().position(|s| {
-                        s.width == removed.spec.width
-                            && s.height == removed.spec.height
-                            && s.hz == removed.spec.hz
-                    })
-                });
-            let Some(rm_idx) = rm_idx else {
+            let Some(rm_idx) = removed.saved_index.map(usize::from).filter(|&i| i < remembered.len()) else {
                 return false;
             };
             remembered.remove(rm_idx);
@@ -478,33 +466,29 @@ fn apply_toggle_remember_vdisplays(
 }
 
 pub fn on_vdisplay_memory(event: crate::proto::VdisplayMemoryEvent) {
+    let mut g = VDISP_MEMORY.lock().unwrap();
+    if matches!(event, crate::proto::VdisplayMemoryEvent::Snapshot(_)) {
+        g.supported = true;
+    }
     let remember_on = crate::quality::remember_vdisplays();
     let mut remembered = crate::quality::remembered_vdisplays();
-    let changed = {
-        let mut g = VDISP_MEMORY.lock().unwrap();
-        if matches!(event, crate::proto::VdisplayMemoryEvent::Snapshot(_)) {
-            g.supported = true;
-        }
-        apply_vdisplay_memory_event(&mut g.owned, &mut remembered, remember_on, event)
-    };
-    if changed {
+    if apply_vdisplay_memory_event(&mut g.owned, &mut remembered, remember_on, event) {
         crate::quality::set_remembered_vdisplays(remembered);
     }
+    drop(g);
     crate::toolbar::refresh();
 }
 
 pub fn toggle_remember_vdisplays() -> bool {
+    let mut g = VDISP_MEMORY.lock().unwrap();
     let next_on = !crate::quality::remember_vdisplays();
-    let specs_to_save = {
-        let mut g = VDISP_MEMORY.lock().unwrap();
-        if next_on && !g.supported {
-            return false;
-        }
-        let mut remembered = Vec::new();
-        apply_toggle_remember_vdisplays(&mut g.owned, &mut remembered, next_on);
-        next_on.then_some(remembered)
-    };
-    crate::quality::set_remember_vdisplays(next_on, specs_to_save);
+    if next_on && !g.supported {
+        return false;
+    }
+    let mut remembered = Vec::new();
+    apply_toggle_remember_vdisplays(&mut g.owned, &mut remembered, next_on);
+    crate::quality::set_remember_vdisplays(next_on, next_on.then_some(remembered));
+    drop(g);
     crate::toolbar::refresh();
     next_on
 }
@@ -2965,6 +2949,13 @@ mod tests {
             ]),
         );
         assert!(!changed);
+        assert_eq!(remembered, vec![s1, s2, s3]);
+
+        // An untracked display with identical settings does not own the missing slot.
+        owned.push(VdisplayMemoryEntry { id: "extra".into(), spec: s2, saved_index: None });
+        assert!(!super::apply_vdisplay_memory_event(
+            &mut owned, &mut remembered, true, VdisplayMemoryEvent::Closed { id: "extra".into() },
+        ));
         assert_eq!(remembered, vec![s1, s2, s3]);
 
         // Manual close of slot 0 removes only slot 0 and shifts slot 2 -> 1, keeping unrestored s2.
