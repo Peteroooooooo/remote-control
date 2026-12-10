@@ -441,6 +441,7 @@ enum MonAction {
     TogglePrivacy,
     ToggleAutoPrivacy,
     ToggleLockOnDisconnect,
+    ToggleRememberVdisplays,
     MoreGameMouse,
     MoreSendSas,
     MoreTerminal,
@@ -511,6 +512,9 @@ struct Look {
     privacy_allowed: bool,
     privacy_auto: bool,
     lock_on_disconnect: bool,
+    remember_vdisplays: bool,
+    remembered_vdisplay_count: usize,
+    vdisplay_memory_supported: bool,
     privacy_pending: Option<bool>,
     privacy_error: Option<String>,
     no_display: bool,
@@ -544,6 +548,9 @@ fn look() -> Look {
         privacy_allowed: window::privacy_allowed(),
         privacy_auto: quality::auto_privacy(),
         lock_on_disconnect: quality::lock_on_disconnect(),
+        remember_vdisplays: quality::remember_vdisplays(),
+        remembered_vdisplay_count: quality::remembered_vdisplays().len(),
+        vdisplay_memory_supported: window::vdisplay_memory_supported(),
         privacy_pending: window::pending_privacy(),
         privacy_error: window::privacy_error(),
         no_display: window::no_display(),
@@ -2974,6 +2981,67 @@ fn monitor_menu_layout_inner(
             });
         }
         y += add_h;
+
+        if look.input {
+            let mem_h = px(34);
+            let mem_disabled = !look.vdisplay_memory_supported && !look.remember_vdisplays;
+            let sw_w = px(28);
+            let sw_h = px(16);
+            let sw_r = w - pad - px(8);
+            let sw_l = sw_r - sw_w;
+            let knob_d = px(12);
+            elems.push(MonElem::Button {
+                r: rect(pad, y, w - pad, y + mem_h),
+                radius: px(8),
+                text: String::new(),
+                action: MonAction::ToggleRememberVdisplays,
+                style: BtnStyle::Row,
+                active: false,
+                disabled: mem_disabled,
+                font: MonFont::Small,
+            });
+            let mem_aux: Option<String> = if !look.vdisplay_memory_supported {
+                Some(tr("对方需更新版本", "Host update required").to_string())
+            } else if look.remember_vdisplays && look.remembered_vdisplay_count > 0 {
+                let n = look.remembered_vdisplay_count;
+                Some(tr("已记住 {n} 块", "{n} saved").replace("{n}", &n.to_string()))
+            } else {
+                None
+            };
+            let mem_aux_w = mem_aux.as_deref().map_or(0, |t| c.text_width(t, f_xs) + px(8));
+            elems.push(MonElem::Text {
+                r: rect(pad + px(10), y, sw_l - px(8) - mem_aux_w, y + mem_h),
+                text: tr("连接此电脑时恢复虚拟屏", "Restore virtual displays").into(),
+                color: if mem_disabled { pal.text3 } else { pal.text2 },
+                center: false,
+                font: MonFont::Small,
+            });
+            if let Some(aux) = mem_aux {
+                let tw = c.text_width(&aux, f_xs);
+                elems.push(MonElem::Text {
+                    r: rect(sw_l - px(8) - tw - 2, y, sw_l - px(8), y + mem_h),
+                    text: aux,
+                    color: pal.text3,
+                    center: false,
+                    font: MonFont::Tiny,
+                });
+            }
+            let sw_t = y + (mem_h - sw_h) / 2;
+            elems.push(MonElem::Fill {
+                r: rect(sw_l, sw_t, sw_r, sw_t + sw_h),
+                radius: sw_h / 2,
+                fill: Some(if look.remember_vdisplays { pal.green } else { pal.slider_track }),
+                outline: None,
+            });
+            let knob_x = if look.remember_vdisplays { sw_r - px(2) - knob_d } else { sw_l + px(2) };
+            elems.push(MonElem::Fill {
+                r: rect(knob_x, sw_t + px(2), knob_x + knob_d, sw_t + px(2) + knob_d),
+                radius: knob_d / 2,
+                fill: Some(pal.slider_knob),
+                outline: None,
+            });
+            y += mem_h;
+        }
     }
 
     // Other displays' open windows: click an individual app to pull it onto the current display.
@@ -4099,6 +4167,12 @@ fn run_mon_action(st: &mut State, action: MonAction) {
             }
             let on = quality::toggle_lock_on_disconnect();
             window::send_ctrl(Msg::SetLockOnDisconnect { on });
+        }
+        MonAction::ToggleRememberVdisplays => {
+            if !window::input() || window::detached() {
+                return;
+            }
+            window::toggle_remember_vdisplays();
         }
         MonAction::OpenNoDisplayCreate => {
             st.no_disp_create_open = true;
@@ -6031,6 +6105,9 @@ mod tests {
             privacy_allowed: true,
             privacy_auto: false,
             lock_on_disconnect: false,
+            remember_vdisplays: false,
+            remembered_vdisplay_count: 0,
+            vdisplay_memory_supported: true,
             privacy_pending: None,
             privacy_error: None,
             no_display: false,
@@ -6052,7 +6129,7 @@ mod tests {
     #[test]
     fn mon_hit_prefers_close_over_row() {
         let mut st = test_state();
-        let look = test_look();
+        let mut look = test_look();
         let px = |v: i32| v;
         let layout = monitor_menu_layout(&px, &st, &look, &PAL_DARK);
         let hits = paint_hits(&layout, &st);
@@ -6066,6 +6143,16 @@ mod tests {
         let lp = LPARAM(((cy & 0xffff) << 16) as isize | (cx & 0xffff) as isize);
         let idx = mon_hit_at(&st, lp).expect("hit");
         assert!(matches!(st.mon_hits[idx].0, MonAction::CloseVirtual(ref id) if id == "virt-1"));
+        assert!(st.mon_hits.iter().any(|(a, _)| matches!(a, MonAction::ToggleRememberVdisplays)));
+
+        // Unsupported host disables turning remember ON, but still allows turning it OFF.
+        look.vdisplay_memory_supported = false;
+        look.remember_vdisplays = false;
+        let hits_legacy_off = paint_hits(&monitor_menu_layout(&px, &st, &look, &PAL_DARK), &st);
+        assert!(!hits_legacy_off.iter().any(|(a, _)| matches!(a, MonAction::ToggleRememberVdisplays)));
+        look.remember_vdisplays = true;
+        let hits_legacy_on = paint_hits(&monitor_menu_layout(&px, &st, &look, &PAL_DARK), &st);
+        assert!(hits_legacy_on.iter().any(|(a, _)| matches!(a, MonAction::ToggleRememberVdisplays)));
     }
 
     #[test]

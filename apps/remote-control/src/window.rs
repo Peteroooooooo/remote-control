@@ -228,6 +228,16 @@ static MONITORS: Mutex<(usize, Vec<MonitorDesc>)> = Mutex::new((0, Vec::new()));
 static VDRIVER: Mutex<(u8, String)> = Mutex::new((VDRIVER_NOT_INSTALLED, String::new()));
 /// Last virtual display error sent by host (`Msg::VirtualDisplayError`).
 static VDISP_ERR: Mutex<Option<String>> = Mutex::new(None);
+/// Host-confirmed temporary displays owned by this controller in the active session.
+static VDISP_MEMORY: Mutex<VdisplayMemoryState> = Mutex::new(VdisplayMemoryState {
+    supported: false,
+    owned: Vec::new(),
+});
+
+struct VdisplayMemoryState {
+    supported: bool,
+    owned: Vec<crate::proto::VdisplayMemoryEntry>,
+}
 /// True when host privacy screen is active (`Msg::PrivacyScreenState`).
 static PRIVACY_SCREEN: AtomicBool = AtomicBool::new(false);
 static PRIVACY_ALLOWED: AtomicBool = AtomicBool::new(true);
@@ -377,6 +387,126 @@ pub fn vdisplay_error() -> Option<String> {
 
 pub fn clear_vdisplay_error() {
     *VDISP_ERR.lock().unwrap() = None;
+}
+
+pub fn reset_vdisplay_memory() {
+    let mut g = VDISP_MEMORY.lock().unwrap();
+    g.supported = false;
+    g.owned.clear();
+}
+
+pub fn vdisplay_memory_supported() -> bool {
+    VDISP_MEMORY.lock().unwrap().supported
+}
+
+fn apply_vdisplay_memory_event(
+    owned: &mut Vec<crate::proto::VdisplayMemoryEntry>,
+    remembered: &mut Vec<crate::proto::VdisplaySpec>,
+    remember_on: bool,
+    event: crate::proto::VdisplayMemoryEvent,
+) -> bool {
+    match event {
+        crate::proto::VdisplayMemoryEvent::Snapshot(entries) => {
+            *owned = entries;
+            false
+        }
+        crate::proto::VdisplayMemoryEvent::Created { id, spec } => {
+            if let Some(existing) = owned.iter_mut().find(|e| e.id.eq_ignore_ascii_case(&id)) {
+                existing.spec = spec;
+                return false;
+            }
+            let saved_index = if remember_on && remembered.len() < crate::proto::MAX_REMEMBERED_VDISPLAYS {
+                remembered.push(spec);
+                Some((remembered.len() - 1) as u8)
+            } else {
+                None
+            };
+            owned.push(crate::proto::VdisplayMemoryEntry { id, spec, saved_index });
+            saved_index.is_some()
+        }
+        crate::proto::VdisplayMemoryEvent::Closed { id } => {
+            let Some(pos) = owned.iter().position(|e| e.id.eq_ignore_ascii_case(&id)) else {
+                return false;
+            };
+            let removed = owned.remove(pos);
+            if !remember_on {
+                return false;
+            }
+            let rm_idx = removed
+                .saved_index
+                .map(usize::from)
+                .filter(|&i| i < remembered.len())
+                .or_else(|| remembered.iter().position(|s| *s == removed.spec))
+                .or_else(|| {
+                    remembered.iter().position(|s| {
+                        s.width == removed.spec.width
+                            && s.height == removed.spec.height
+                            && s.hz == removed.spec.hz
+                    })
+                });
+            let Some(rm_idx) = rm_idx else {
+                return false;
+            };
+            remembered.remove(rm_idx);
+            for e in owned.iter_mut() {
+                if let Some(si) = &mut e.saved_index
+                    && usize::from(*si) > rm_idx
+                {
+                    *si -= 1;
+                }
+            }
+            true
+        }
+    }
+}
+
+fn apply_toggle_remember_vdisplays(
+    owned: &mut [crate::proto::VdisplayMemoryEntry],
+    remembered: &mut Vec<crate::proto::VdisplaySpec>,
+    next_on: bool,
+) {
+    if next_on {
+        *remembered = owned
+            .iter()
+            .take(crate::proto::MAX_REMEMBERED_VDISPLAYS)
+            .map(|e| e.spec)
+            .collect();
+        for (i, e) in owned.iter_mut().enumerate() {
+            e.saved_index = (i < crate::proto::MAX_REMEMBERED_VDISPLAYS).then_some(i as u8);
+        }
+    }
+}
+
+pub fn on_vdisplay_memory(event: crate::proto::VdisplayMemoryEvent) {
+    let remember_on = crate::quality::remember_vdisplays();
+    let mut remembered = crate::quality::remembered_vdisplays();
+    let changed = {
+        let mut g = VDISP_MEMORY.lock().unwrap();
+        if matches!(event, crate::proto::VdisplayMemoryEvent::Snapshot(_)) {
+            g.supported = true;
+        }
+        apply_vdisplay_memory_event(&mut g.owned, &mut remembered, remember_on, event)
+    };
+    if changed {
+        crate::quality::set_remembered_vdisplays(remembered);
+    }
+    crate::toolbar::refresh();
+}
+
+pub fn toggle_remember_vdisplays() -> bool {
+    let next_on = !crate::quality::remember_vdisplays();
+    let specs_to_save = {
+        let mut g = VDISP_MEMORY.lock().unwrap();
+        if next_on && !g.supported {
+            return false;
+        }
+        let mut remembered = Vec::new();
+        apply_toggle_remember_vdisplays(&mut g.owned, &mut remembered, next_on);
+        next_on.then_some(remembered)
+    };
+    crate::quality::set_remember_vdisplays(next_on, specs_to_save);
+    crate::toolbar::refresh();
+    next_on
 }
 
 pub fn set_no_display(on: bool) {
@@ -2813,6 +2943,59 @@ mod tests {
         p.auto_privacy = false;
         super::remember_reported_monitor(&mut p, "normal-physical", false);
         assert_eq!(p.last_display_id, "normal-physical");
+    }
+
+    #[test]
+    fn vdisplay_memory_tracks_ownership_and_preserves_unrestored_slots() {
+        use crate::proto::{VdisplayMemoryEntry, VdisplayMemoryEvent, VdisplaySpec};
+        let s1 = VdisplaySpec { width: 2560, height: 1440, hz: 120, dpi_percent: 125 };
+        let s2 = VdisplaySpec { width: 1920, height: 1080, hz: 60, dpi_percent: 100 };
+        let s3 = VdisplaySpec { width: 1280, height: 720, hz: 60, dpi_percent: 100 };
+
+        // Partial restore (slots 0 and 2 alive, slot 1 missing) must not shrink remembered list.
+        let mut owned = Vec::new();
+        let mut remembered = vec![s1, s2, s3];
+        let changed = super::apply_vdisplay_memory_event(
+            &mut owned,
+            &mut remembered,
+            true,
+            VdisplayMemoryEvent::Snapshot(vec![
+                VdisplayMemoryEntry { id: "id-1".into(), spec: s1, saved_index: Some(0) },
+                VdisplayMemoryEntry { id: "id-3".into(), spec: s3, saved_index: Some(2) },
+            ]),
+        );
+        assert!(!changed);
+        assert_eq!(remembered, vec![s1, s2, s3]);
+
+        // Manual close of slot 0 removes only slot 0 and shifts slot 2 -> 1, keeping unrestored s2.
+        let changed = super::apply_vdisplay_memory_event(
+            &mut owned,
+            &mut remembered,
+            true,
+            VdisplayMemoryEvent::Closed { id: "id-1".into() },
+        );
+        assert!(changed);
+        assert_eq!(remembered, vec![s2, s3]);
+        assert_eq!(owned.len(), 1);
+        assert_eq!(owned[0].saved_index, Some(1));
+
+        // Created appends when remember is ON.
+        let changed = super::apply_vdisplay_memory_event(
+            &mut owned,
+            &mut remembered,
+            true,
+            VdisplayMemoryEvent::Created { id: "id-4".into(), spec: s1 },
+        );
+        assert!(changed);
+        assert_eq!(remembered, vec![s2, s3, s1]);
+        assert_eq!(owned[1].saved_index, Some(2));
+
+        // Turning remember ON mid-session snapshots currently owned displays.
+        let mut remembered2 = Vec::new();
+        super::apply_toggle_remember_vdisplays(&mut owned, &mut remembered2, true);
+        assert_eq!(remembered2, vec![s3, s1]);
+        assert_eq!(owned[0].saved_index, Some(0));
+        assert_eq!(owned[1].saved_index, Some(1));
     }
 
     #[test]

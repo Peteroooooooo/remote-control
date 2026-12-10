@@ -106,6 +106,9 @@ pub const CAN_PRIVATE_POPOUT: u8 = 16;
 pub const CAN_RELATIVE_MOUSE: u8 = 32;
 /// Interactive Windows viewer supports LockKeysReady / LockKeys (tags 46/47).
 pub const CAN_LOCK_KEYS: u8 = 64;
+/// Viewer accepts a snapshot and acknowledgements for its own temporary displays.
+pub const CAN_VDISPLAY_MEMORY: u8 = 128;
+pub const MAX_REMEMBERED_VDISPLAYS: usize = 4;
 /// Info.streaming flags byte: this host understands CAN_DETACHED_DISPLAY.
 pub const INFO_DETACHED_DISPLAY_SUPPORTED: u8 = 4;
 pub const INFO_PRIVATE_PRIMARY_SWITCH: u8 = 8;
@@ -332,6 +335,20 @@ pub struct VdisplaySpec {
     pub dpi_percent: u16,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VdisplayMemoryEntry {
+    pub id: String,
+    pub spec: VdisplaySpec,
+    pub saved_index: Option<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VdisplayMemoryEvent {
+    Snapshot(Vec<VdisplayMemoryEntry>),
+    Created { id: String, spec: VdisplaySpec },
+    Closed { id: String },
+}
+
 impl VdisplaySpec {
     fn write(&self, w: &mut W<'_>) {
         w.u16(self.width).u16(self.height).u16(self.hz).u16(self.dpi_percent);
@@ -360,13 +377,18 @@ pub struct VdisplayHello {
 }
 
 impl VdisplayHello {
-    fn write(&self, w: &mut W<'_>) {
+    fn write(&self, w: &mut W<'_>, restore: &[VdisplaySpec]) {
         self.auto_spec.write(w);
         w.u8(self.auto_mode);
         self.saved_spec.write(w);
         w.str(&self.last_display_id).u8(self.read_only as u8);
-        if self.auto_privacy {
-            w.u8(1);
+        if self.auto_privacy || !restore.is_empty() {
+            // v1.2.9 reads the first optional byte as auto_privacy, even in a new hello.
+            w.u8(self.auto_privacy as u8);
+        }
+        if !restore.is_empty() {
+            w.u8(restore.len().min(MAX_REMEMBERED_VDISPLAYS) as u8);
+            for spec in restore.iter().take(MAX_REMEMBERED_VDISPLAYS) { spec.write(w); }
         }
     }
 
@@ -434,6 +456,7 @@ pub enum Msg {
     /// device proof when the viewer connects with a session key of its own
     /// (see `ident`), empty when it connects with its device key.
     Hello { caps: u8, proof: String, quality: Quality, vdisplay: VdisplayHello },
+    HelloWithVdisplayMemory { caps: u8, proof: String, quality: Quality, vdisplay: VdisplayHello, restore_vdisplays: Vec<VdisplaySpec> },
     /// Distinct first message: even a legacy host predating detached displays must refuse, never start ordinary capture.
     PrivateHello { caps: u8, proof: String, quality: Quality, vdisplay: VdisplayHello, grant: String },
     /// Viewer -> host: the picture should be like this from now on.
@@ -536,6 +559,7 @@ pub enum Msg {
     VirtualDisplayDriverStatus { status: u8, error: String },
     /// Host -> controller: user-visible error from virtual display creation/removal.
     VirtualDisplayError { message: String },
+    VdisplayMemory(VdisplayMemoryEvent),
     /// Host -> viewer: why there is no picture now, or what did not work
     /// (`HINT_*`); `HINT_NONE` when the picture is back.
     Hint { what: u8 },
@@ -850,7 +874,7 @@ impl R<'_> {
 impl Msg {
     fn tag(&self) -> u8 {
         match self {
-            Msg::Hello { .. } => 1,
+            Msg::Hello { .. } | Msg::HelloWithVdisplayMemory { .. } => 1,
             Msg::PrivateHello { .. } => 89,
             Msg::MouseMove { .. } => 2,
             Msg::MouseButton { .. } => 3,
@@ -902,6 +926,7 @@ impl Msg {
             Msg::Throttle { .. } => 19,
             Msg::Audio(_) => 80,
             Msg::VirtualDisplayError { .. } => 81,
+            Msg::VdisplayMemory(_) => 94,
             Msg::WatchWindows { .. } => 82,
             Msg::HostAudioState { .. } => 83,
             Msg::MoveWindowToMonitor { .. } => 84,
@@ -939,11 +964,15 @@ impl Msg {
         let mut w = W(dst);
         w.0.extend_from_slice(&[0, 0, 0, 0, self.tag()]);
         match self {
-            Msg::Hello { caps, proof, quality, vdisplay } | Msg::PrivateHello { caps, proof, quality, vdisplay, .. } => {
+            Msg::Hello { caps, proof, quality, vdisplay } | Msg::HelloWithVdisplayMemory { caps, proof, quality, vdisplay, .. }
+            | Msg::PrivateHello { caps, proof, quality, vdisplay, .. } => {
                 if let Msg::PrivateHello { grant, .. } = self { w.str(grant); }
                 w.u8(*caps).long_str(proof);
                 quality.write(&mut w);
-                vdisplay.write(&mut w);
+                vdisplay.write(&mut w, match self {
+                    Msg::HelloWithVdisplayMemory { restore_vdisplays, .. } => restore_vdisplays,
+                    _ => &[],
+                });
             }
             Msg::Quality(q) => q.write(&mut w),
             Msg::Waiting | Msg::LockKeysReady => {}
@@ -1106,6 +1135,17 @@ impl Msg {
             Msg::VirtualDisplayError { message } => {
                 w.long_str(message);
             }
+            Msg::VdisplayMemory(event) => match event {
+                VdisplayMemoryEvent::Snapshot(entries) => {
+                    w.u8(0).u8(entries.len().min(MAX_REMEMBERED_VDISPLAYS) as u8);
+                    for e in entries.iter().take(MAX_REMEMBERED_VDISPLAYS) {
+                        w.u8(e.saved_index.unwrap_or(u8::MAX)).str(&e.id);
+                        e.spec.write(&mut w);
+                    }
+                }
+                VdisplayMemoryEvent::Created { id, spec } => { w.u8(1).str(id); spec.write(&mut w); }
+                VdisplayMemoryEvent::Closed { id } => { w.u8(2).str(id); }
+            },
             Msg::Audio(c) => {
                 let host_vol = if c.host_volume <= 100 { c.host_volume } else { HOST_VOL_UNCHANGED };
                 w.u8(c.enabled as u8)
@@ -1168,12 +1208,20 @@ impl Msg {
         let (&tag, body) = b.split_first().ok_or_else(|| anyhow::anyhow!("empty message"))?;
         let mut r = R(body);
         Ok(match tag {
-            1 => Msg::Hello {
-                caps: r.u8()?,
-                proof: r.long_str()?,
-                quality: Quality::read(&mut r)?,
-                vdisplay: VdisplayHello::read(&mut r)?,
-            },
+            1 => {
+                let caps = r.u8()?;
+                let proof = r.long_str()?;
+                let quality = Quality::read(&mut r)?;
+                let vdisplay = VdisplayHello::read(&mut r)?;
+                if caps & CAN_VDISPLAY_MEMORY != 0 || !r.0.is_empty() {
+                    let count = if r.0.is_empty() { 0 } else { r.u8()? as usize };
+                    if count > MAX_REMEMBERED_VDISPLAYS { bail!("too many remembered virtual displays: {count}"); }
+                    let restore_vdisplays = (0..count).map(|_| VdisplaySpec::read(&mut r)).collect::<Result<_>>()?;
+                    Msg::HelloWithVdisplayMemory { caps, proof, quality, vdisplay, restore_vdisplays }
+                } else {
+                    Msg::Hello { caps, proof, quality, vdisplay }
+                }
+            }
             89 => Msg::PrivateHello { grant: r.str()?, caps: r.u8()?, proof: r.long_str()?,
                 quality: Quality::read(&mut r)?, vdisplay: VdisplayHello::read(&mut r)? },
             17 => Msg::Quality(Quality::read(&mut r)?),
@@ -1331,6 +1379,25 @@ impl Msg {
                 Msg::Audio(AudioCfg { enabled, channels, lossless, max_rate_hz, host_volume })
             }
             81 => Msg::VirtualDisplayError { message: r.long_str()? },
+            94 => Msg::VdisplayMemory(match r.u8()? {
+                0 => {
+                    let count = r.u8()? as usize;
+                    if count > MAX_REMEMBERED_VDISPLAYS { bail!("too many owned virtual displays: {count}"); }
+                    let mut entries = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let saved_index = match r.u8()? {
+                            u8::MAX => None,
+                            i if usize::from(i) < MAX_REMEMBERED_VDISPLAYS => Some(i),
+                            i => bail!("invalid remembered display index: {i}"),
+                        };
+                        entries.push(VdisplayMemoryEntry { saved_index, id: r.str()?, spec: VdisplaySpec::read(&mut r)? });
+                    }
+                    VdisplayMemoryEvent::Snapshot(entries)
+                }
+                1 => VdisplayMemoryEvent::Created { id: r.str()?, spec: VdisplaySpec::read(&mut r)? },
+                2 => VdisplayMemoryEvent::Closed { id: r.str()? },
+                op => bail!("unknown virtual display memory event: {op}"),
+            }),
             82 => Msg::WatchWindows { mode: r.u8()? },
             83 => Msg::HostAudioState { volume: r.u8()?.min(100), muted: r.u8()? != 0 },
             84 => Msg::MoveWindowToMonitor { hwnd: r.u64()?, monitor: r.u8()? },
@@ -1382,6 +1449,29 @@ pub async fn read_msg(recv: &mut iroh::endpoint::RecvStream) -> Result<Msg> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vdisplay_memory_hello_preserves_legacy_privacy_and_bounds_the_list() {
+        let hello = |restore_vdisplays| Msg::HelloWithVdisplayMemory {
+            caps: CAN_VDISPLAY_MEMORY, proof: String::new(), quality: Default::default(),
+            vdisplay: Default::default(), restore_vdisplays,
+        };
+        let spec = VdisplaySpec { width: 2560, height: 1440, hz: 120, dpi_percent: 150 };
+        let frame = hello(vec![spec; 2]).encode();
+        let mut old = R(&frame[5..]);
+        old.u8().unwrap();
+        old.long_str().unwrap();
+        Quality::read(&mut old).unwrap();
+        assert!(!VdisplayHello::read(&mut old).unwrap().auto_privacy);
+        assert_eq!(old.0[0], 2);
+        assert_eq!(Msg::decode(&frame[4..]).unwrap(), hello(vec![spec; 2]));
+        assert!(Msg::decode(&frame[4..frame.len() - 1]).is_err());
+        let mut oversized = frame.clone();
+        oversized[frame.len() - old.0.len()] = 5;
+        assert!(Msg::decode(&oversized[4..]).is_err());
+        assert_eq!(Msg::decode(&hello(vec![spec; 5]).encode()[4..]).unwrap(), hello(vec![spec; 4]));
+        assert_eq!(Msg::decode(&hello(vec![]).encode()[4..]).unwrap(), hello(vec![]));
+    }
 
     #[test]
     fn messages_round_trip() {
@@ -1466,6 +1556,12 @@ mod tests {
             Msg::VirtualDisplayDriverStatus { status: VDRIVER_INSTALLED, error: String::new() },
             Msg::VirtualDisplayDriverStatus { status: VDRIVER_FAILED, error: "denied".into() },
             Msg::VirtualDisplayError { message: "最多 4 块虚拟屏".into() },
+            Msg::VdisplayMemory(VdisplayMemoryEvent::Snapshot(vec![
+                VdisplayMemoryEntry { id: "a".into(), spec: Default::default(), saved_index: Some(2) },
+                VdisplayMemoryEntry { id: "b".into(), spec: Default::default(), saved_index: None },
+            ])),
+            Msg::VdisplayMemory(VdisplayMemoryEvent::Created { id: "b".into(), spec: Default::default() }),
+            Msg::VdisplayMemory(VdisplayMemoryEvent::Closed { id: "b".into() }),
             Msg::SetPrivacyScreen { on: true },
             Msg::SetPrivacyScreen { on: false },
             Msg::PrivacyScreenState { on: true, error: String::new(), allowed: true },

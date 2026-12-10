@@ -310,6 +310,8 @@ pub struct VdisplayPref {
     pub custom_hz: u16,
     pub auto_privacy: bool,
     pub lock_on_disconnect: bool,
+    pub remember_vdisplays: bool,
+    pub remembered_vdisplays: Vec<VdisplaySpec>,
 }
 
 impl Default for VdisplayPref {
@@ -323,12 +325,56 @@ impl Default for VdisplayPref {
             custom_hz: crate::vdisplay::DEFAULT_HZ,
             auto_privacy: false,
             lock_on_disconnect: false,
+            remember_vdisplays: false,
+            remembered_vdisplays: Vec::new(),
         }
     }
 }
 
 fn vdisp_pref_path() -> PathBuf {
     crate::net::default_key_path().with_file_name("vdisplay-view.txt")
+}
+
+fn parse_remembered_vdisplays(s: &str) -> Vec<VdisplaySpec> {
+    if s.is_empty() {
+        return Vec::new();
+    }
+    s.split(',')
+        .filter_map(|item| {
+            let (wh, hz_dpi) = item.split_once('@')?;
+            let (w, h) = wh.split_once('x')?;
+            let (hz, dpi) = hz_dpi.split_once(':')?;
+            let (w, h, hz) = crate::vdisplay::validate_spec(w.parse().ok()?, h.parse().ok()?, hz.parse().ok()?).ok()?;
+            let dpi_percent = dpi.parse::<u16>().ok()?;
+            Some(VdisplaySpec { width: w, height: h, hz, dpi_percent })
+        })
+        .take(crate::proto::MAX_REMEMBERED_VDISPLAYS)
+        .collect()
+}
+
+fn format_remembered_vdisplays(specs: &[VdisplaySpec]) -> String {
+    specs
+        .iter()
+        .take(crate::proto::MAX_REMEMBERED_VDISPLAYS)
+        .map(|s| format!("{}x{}@{}:{}", s.width, s.height, s.hz, s.dpi_percent))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn format_vdisp_pref_line(device: &str, p: &VdisplayPref) -> String {
+    let clean_id = p.last_display_id.replace(['\t', '\r', '\n'], "");
+    let remembered = format_remembered_vdisplays(&p.remembered_vdisplays);
+    format!(
+        "{device}\t{clean_id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{remembered}",
+        p.has_auto as u8,
+        p.auto_mode as u8,
+        p.custom_w,
+        p.custom_h,
+        p.custom_hz,
+        p.auto_privacy as u8,
+        p.lock_on_disconnect as u8,
+        p.remember_vdisplays as u8,
+    )
 }
 
 fn parse_vdisp_pref_line(line: &str) -> Option<(&str, VdisplayPref)> {
@@ -351,6 +397,8 @@ fn parse_vdisp_pref_line(line: &str) -> Option<(&str, VdisplayPref)> {
             custom_hz: f.get(6).and_then(|s| s.parse().ok()).unwrap_or(crate::vdisplay::DEFAULT_HZ),
             auto_privacy: f.get(7).is_some_and(|s| *s == "1"),
             lock_on_disconnect: f.get(8).is_some_and(|s| *s == "1"),
+            remember_vdisplays: f.get(9).is_some_and(|s| *s == "1"),
+            remembered_vdisplays: f.get(10).map(|s| parse_remembered_vdisplays(s)).unwrap_or_default(),
         },
     ))
 }
@@ -393,17 +441,7 @@ pub fn save_vdisp_pref(device: &str, f: impl FnOnce(&mut VdisplayPref)) {
             .filter(|l| parse_vdisp_pref_line(l).is_some_and(|(d, _)| d != device))
             .map(|l| format!("{l}\n"))
             .collect();
-        let clean_id = p.last_display_id.replace(['\t', '\r', '\n'], "");
-        out += &format!(
-            "{device}\t{clean_id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-            p.has_auto as u8,
-            p.auto_mode as u8,
-            p.custom_w,
-            p.custom_h,
-            p.custom_hz,
-            p.auto_privacy as u8,
-            p.lock_on_disconnect as u8
-        );
+        out += &format!("{}\n", format_vdisp_pref_line(device, &p));
         Some(out.into_bytes())
     });
 }
@@ -468,6 +506,44 @@ pub fn toggle_lock_on_disconnect() -> bool {
         next = p.lock_on_disconnect;
     });
     next
+}
+
+pub fn remember_vdisplays() -> bool {
+    current_device_id().is_some_and(|dev| vdisp_pref(&dev).remember_vdisplays)
+}
+
+pub fn remembered_vdisplays() -> Vec<VdisplaySpec> {
+    current_device_id().map(|dev| vdisp_pref(&dev).remembered_vdisplays).unwrap_or_default()
+}
+
+pub fn set_remember_vdisplays(on: bool, specs: Option<Vec<VdisplaySpec>>) {
+    let Some(dev) = current_device_id() else { return };
+    save_vdisp_pref(&dev, |p| {
+        p.remember_vdisplays = on;
+        if let Some(mut list) = specs {
+            list.truncate(crate::proto::MAX_REMEMBERED_VDISPLAYS);
+            p.remembered_vdisplays = list;
+        }
+    });
+}
+
+pub fn set_remembered_vdisplays(mut specs: Vec<VdisplaySpec>) {
+    let Some(dev) = current_device_id() else { return };
+    specs.truncate(crate::proto::MAX_REMEMBERED_VDISPLAYS);
+    save_vdisp_pref(&dev, |p| {
+        p.remembered_vdisplays = specs;
+    });
+}
+
+pub fn restore_vdisplays(device: &str, read_only: bool) -> Vec<VdisplaySpec> {
+    if read_only {
+        return Vec::new();
+    }
+    let pref = vdisp_pref(device);
+    if !pref.remember_vdisplays {
+        return Vec::new();
+    }
+    pref.remembered_vdisplays.into_iter().take(crate::proto::MAX_REMEMBERED_VDISPLAYS).collect()
 }
 
 /// The menu changed the choice: keep it and tell the host, or for 线路 the
@@ -634,6 +710,43 @@ mod tests {
         assert_eq!(vdisplay_hello_mode(&p), crate::privacy::PRIVACY_CUSTOM_ONLY);
         assert!(!p.has_auto);
         assert_eq!(vdisplay_hello_mode(&VdisplayPref { has_auto: true, ..p }), 2);
+    }
+
+    #[test]
+    fn vdisp_pref_remember_round_trip_and_legacy_compat() {
+        for legacy in [
+            "peer\tdisp1\t1\t0\t1920\t1080",
+            "peer\tdisp1\t1\t0\t1920\t1080\t120",
+            "peer\tdisp1\t1\t0\t1920\t1080\t120\t1",
+            "peer\tdisp1\t1\t0\t1920\t1080\t120\t1\t1",
+        ] {
+            let (dev, p) = parse_vdisp_pref_line(legacy).unwrap();
+            assert_eq!(dev, "peer");
+            assert!(!p.remember_vdisplays);
+            assert!(p.remembered_vdisplays.is_empty());
+        }
+
+        let specs = vec![
+            VdisplaySpec { width: 2560, height: 1440, hz: 120, dpi_percent: 150 },
+            VdisplaySpec { width: 1920, height: 1080, hz: 60, dpi_percent: 0 },
+        ];
+        let pref = VdisplayPref {
+            last_display_id: "id-1".into(),
+            remember_vdisplays: true,
+            remembered_vdisplays: specs.clone(),
+            ..Default::default()
+        };
+        let line = format_vdisp_pref_line("peer", &pref);
+        assert_eq!(parse_vdisp_pref_line(&line), Some(("peer", pref)));
+
+        // Toggle ON with empty list must survive trim_end() on trailing tab.
+        let empty_on = VdisplayPref { remember_vdisplays: true, ..Default::default() };
+        let line = format_vdisp_pref_line("peer", &empty_on);
+        assert_eq!(parse_vdisp_pref_line(&line), Some(("peer", empty_on)));
+
+        // Cap at MAX_REMEMBERED_VDISPLAYS and skip malformed entries.
+        let raw = "1920x1080@60:100,bad,2560x1440@120:125,1280x720@60:100,3840x2160@60:200,1920x1080@144:100";
+        assert_eq!(parse_remembered_vdisplays(raw).len(), crate::proto::MAX_REMEMBERED_VDISPLAYS);
     }
 
     #[test]
