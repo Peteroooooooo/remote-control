@@ -746,22 +746,32 @@ html[data-theme="glass-light"] { --rd-bar-bg: #f3f4f7; --rd-full-bg: rgba(247, 2
 .vd-card.hint .vt { padding: 0 0 6px; }
 .vd-card .vs { font-size: 12.5px; color: var(--text-2); margin-bottom: 16px; }
 .vd-card.hint button { margin: 0 auto; height: 36px; padding: 0 18px; }
-.vd-menu { top: 46px; width: 380px; max-width: none; font-size: 13px; transform-origin: top center; z-index: 9; }
+.vd-menu { top: 46px; width: 380px; max-width: none; max-height: calc(100% - 62px); overflow-y: auto; font-size: 13px; transform-origin: top center; z-index: 9; }
+.rd-win.full .vd-menu { max-height: calc(100% - 68px); }
 .vd-menu .mh { display: flex; align-items: center; gap: 6px; padding: 5px 9px 7px; font-size: 12px; color: var(--text-3); font-weight: 600; }
 .vd-menu .mh .back { cursor: pointer; color: var(--text); padding: 0 7px; border-radius: 99px; font-size: 16px; line-height: 1.2; }
 .vd-menu .mh .back:hover { background: var(--fill); }
-.vd-it { display: flex; align-items: center; gap: 10px; height: 38px; padding: 0 8px 0 11px; border-radius: 10px; cursor: pointer; transition: background .12s; }
+.vd-it { display: flex; align-items: center; gap: 8px; height: 38px; padding: 0 8px 0 11px; border-radius: 10px; cursor: pointer; transition: background .12s; }
 .vd-it:hover { background: var(--fill); }
 .vd-it .radio { width: 15px; height: 15px; border-radius: 50%; box-shadow: inset 0 0 0 1.5px var(--text-3); flex: none; transition: box-shadow .3s var(--spring); }
 .vd-it.cur .radio { box-shadow: inset 0 0 0 4.5px var(--accent), 0 0 8px var(--accent-glow); }
-.vd-it .nm2 { flex: 1; display: flex; align-items: center; white-space: nowrap; font-weight: 550; }
+.vd-it .nm2 { flex: 1; display: flex; align-items: center; white-space: nowrap; font-weight: 550; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .vd-it .spec { color: var(--text-2); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .vd-it button { height: 24px; padding: 0 10px; font-size: 11.5px; }
+.vd-it button.pop-btn { background: var(--fill); color: var(--text-2); }
+.vd-it button.pop-btn:hover { background: var(--fill-hover); color: var(--text); }
 .vd-it.add { color: var(--accent-text); font-weight: 600; }
 .vd-it.add.dis { color: var(--text-3); cursor: default; }
 .vd-it.add.dis:hover { background: none; }
 .vd-it .aux { margin-left: auto; font-size: 11px; color: var(--text-3); }
 .vd-menu .ft { padding: 5px 10px 3px; font-size: 11.5px; color: var(--text-3); }
+.vd-dpi-head { display: flex; align-items: center; justify-content: space-between; padding: 6px 9px 4px; font-size: 12px; color: var(--text-3); font-weight: 600; }
+.vd-dpi-mem { display: inline-flex; align-items: center; gap: 6px; font-weight: 500; color: var(--text-2); cursor: pointer; }
+.vd-dpi-chips { display: flex; flex-wrap: wrap; gap: 4px; padding: 2px 9px 6px; }
+.vd-mem-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 10px; border-radius: 9px; cursor: pointer; font-size: 12.5px; color: var(--text-2); transition: background .12s; }
+.vd-mem-row:hover { background: var(--fill); }
+.vd-mem-row .aux { font-size: 11px; color: var(--accent-text); font-weight: 600; margin-left: auto; margin-right: 4px; }
+.rd-win.popout-win { width: 620px; height: 400px; z-index: 15; }
 .pv-card { margin: 4px 4px 6px; border-radius: 10px; background: var(--fill); border: 1px solid var(--stroke); overflow: hidden; transition: background .2s, border-color .2s; }
 .pv-card.on { background: rgba(34, 197, 94, .12); border-color: rgba(34, 197, 94, .42); }
 .pv-card.locked { opacity: .82; }
@@ -774,11 +784,13 @@ html[data-theme="glass-light"] { --rd-bar-bg: #f3f4f7; --rd-full-bg: rgba(247, 2
 .pv-btn:disabled { opacity: .42; cursor: not-allowed; }
 .pv-auto { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 7px 10px; border-top: 1px solid var(--sep); cursor: pointer; font-size: 12px; color: var(--text-2); transition: background .12s; }
 .pv-auto:hover { background: var(--fill); }
+.pv-auto.dis { opacity: .6; cursor: default; }
+.pv-auto.dis:hover { background: none; }
 .pv-chk { width: 32px; height: 18px; border-radius: 99px; background: rgba(128, 128, 128, .34); position: relative; flex: none; transition: background .18s; }
 .pv-chk::after { content: ''; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.25); transition: transform .18s var(--spring, ease); }
 .pv-chk.on { background: var(--accent, #2563eb); }
 .pv-chk.on::after { transform: translateX(14px); }
-#rd-mon.on-pv { color: #22c55e; }
+#rd-mon.on-pv, #rd-more.on-pv { color: #22c55e; }
 .dev-id-copy { display: inline-flex; align-items: center; gap: 5px; font: 12px var(--mono); color: var(--text-2); cursor: pointer; transition: color .15s; }
 .dev-id-copy:hover { color: var(--accent-text); }
 .dev-id-copy svg { width: 12px; height: 12px; }
@@ -1965,6 +1977,195 @@ html[data-theme="glass-light"] .rd-reconn-card {
 .rd-reconn-card .rc-t { font-size: 13px; font-weight: 600; line-height: 1.3; }
 .rd-reconn-card .rc-s { font-size: 11.5px; color: var(--text-2); margin-top: 2px; }
 .rd-reconn-card button { height: 26px; padding: 0 10px; font-size: 11.5px; flex: none; }
+
+/* ── Animated Cursor Guided Tour (mounted on document.body, outside morphed DOM) ── */
+#rc-tour-layer {
+  position: fixed; inset: 0; z-index: 300000;
+  pointer-events: none; opacity: 0; visibility: hidden;
+  transition: opacity .26s cubic-bezier(.22, 1, .36, 1), visibility .26s ease;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+}
+#rc-tour-layer.active { opacity: 1; visibility: visible; }
+#rc-tour-spot {
+  position: fixed; left: 0; top: 0; width: 0; height: 0;
+  border-radius: 10px; pointer-events: none; opacity: 0;
+  border: 2px solid rgba(96, 165, 250, .95);
+  box-shadow: 0 0 0 4px rgba(59, 130, 246, .22), 0 0 24px rgba(59, 130, 246, .35);
+  transition: left .36s cubic-bezier(.22, 1, .36, 1), top .36s cubic-bezier(.22, 1, .36, 1),
+              width .36s cubic-bezier(.22, 1, .36, 1), height .36s cubic-bezier(.22, 1, .36, 1),
+              border-radius .36s ease, opacity .22s ease;
+  animation: rc-tour-spot-breathe 2.2s ease-in-out infinite;
+}
+html[data-theme="glass-light"] #rc-tour-spot {
+  border-color: rgba(37, 99, 235, .92);
+  box-shadow: 0 0 0 4px rgba(37, 99, 235, .18), 0 0 22px rgba(37, 99, 235, .28);
+}
+@keyframes rc-tour-spot-breathe {
+  0%, 100% { box-shadow: 0 0 0 4px rgba(59, 130, 246, .22), 0 0 20px rgba(59, 130, 246, .30); }
+  50% { box-shadow: 0 0 0 8px rgba(59, 130, 246, .08), 0 0 30px rgba(96, 165, 250, .48); }
+}
+#rc-tour-arc-svg {
+  position: fixed; inset: 0; width: 100vw; height: 100vh;
+  pointer-events: none; overflow: visible; opacity: 0;
+  transition: opacity .24s ease;
+}
+#rc-tour-arc-svg.show { opacity: 1; }
+#rc-tour-arc-path {
+  fill: none; stroke: url(#rc-tour-arc-grad); stroke-width: 2.6;
+  stroke-linecap: round; stroke-dasharray: 7 7;
+  filter: drop-shadow(0 0 6px rgba(96, 165, 250, .72));
+  animation: rc-tour-dash 1.1s linear infinite;
+}
+@keyframes rc-tour-dash {
+  to { stroke-dashoffset: -28; }
+}
+#rc-tour-cursor {
+  position: fixed; left: 0; top: 0; width: 30px; height: 30px;
+  pointer-events: none; z-index: 300003; opacity: 0;
+  transform: translate3d(-80px, -80px, 0);
+  transition: transform .54s cubic-bezier(.22, 1, .36, 1), opacity .22s ease;
+  will-change: transform;
+  filter: drop-shadow(0 5px 10px rgba(0, 0, 0, .42));
+}
+#rc-tour-cursor.show { opacity: 1; }
+#rc-tour-cursor.gliding { transition: transform .68s cubic-bezier(.22, 1, .36, 1), opacity .22s ease; }
+#rc-tour-cursor svg {
+  width: 28px; height: 28px; display: block;
+  transform-origin: 4px 3px;
+  transition: transform .13s cubic-bezier(.34, 1.56, .64, 1);
+}
+#rc-tour-cursor.pressing svg { transform: scale(.82) translate(1px, 2px); }
+.rc-tour-ripple {
+  position: fixed; width: 16px; height: 16px; margin: -8px 0 0 -8px;
+  border-radius: 50%; pointer-events: none; z-index: 300002;
+  border: 2px solid rgba(96, 165, 250, .95);
+  box-shadow: 0 0 12px rgba(96, 165, 250, .55);
+  animation: rc-tour-ripple-out .62s cubic-bezier(.16, 1, .3, 1) forwards;
+}
+.rc-tour-ripple.r2 {
+  animation-delay: .1s;
+  border-color: rgba(147, 197, 253, .75);
+}
+@keyframes rc-tour-ripple-out {
+  0% { transform: scale(.45); opacity: .95; }
+  100% { transform: scale(3.4); opacity: 0; }
+}
+#rc-tour-card {
+  position: fixed; left: 0; top: 0; width: 312px; max-width: calc(100vw - 24px);
+  pointer-events: auto; z-index: 300004;
+  padding: 12px 14px 11px; border-radius: 16px;
+  background: rgba(22, 25, 35, .82); color: #f5f5f7;
+  backdrop-filter: blur(26px) saturate(185%);
+  -webkit-backdrop-filter: blur(26px) saturate(185%);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .15), 0 18px 46px -12px rgba(0, 0, 0, .62);
+  transition: left .36s cubic-bezier(.22, 1, .36, 1), top .36s cubic-bezier(.22, 1, .36, 1), opacity .22s ease;
+  user-select: none;
+}
+html[data-theme="glass-light"] #rc-tour-card {
+  background: rgba(252, 253, 255, .88); color: #1d1d1f;
+  box-shadow: inset 0 0 0 1px rgba(15, 23, 42, .10), 0 18px 42px -12px rgba(15, 23, 42, .24);
+}
+.rc-tour-top { display: flex; align-items: center; gap: 7px; }
+.rc-tour-badge {
+  flex: none; font-size: 11px; font-weight: 600; letter-spacing: .02em;
+  padding: 2px 7px; border-radius: 99px;
+  background: rgba(59, 130, 246, .22); color: #93c5fd;
+  box-shadow: inset 0 0 0 1px rgba(96, 165, 250, .32);
+}
+html[data-theme="glass-light"] .rc-tour-badge {
+  background: rgba(37, 99, 235, .12); color: #1d4ed8;
+  box-shadow: inset 0 0 0 1px rgba(37, 99, 235, .24);
+}
+.rc-tour-title {
+  flex: 1; min-width: 0; font-size: 13.5px; font-weight: 650; line-height: 1.25;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.rc-tour-auto {
+  flex: none; height: 22px; padding: 0 8px; border-radius: 99px; border: 0;
+  font-size: 11px; font-weight: 550; cursor: pointer;
+  background: rgba(255, 255, 255, .09); color: rgba(245, 245, 247, .82);
+  transition: background .16s ease, color .16s ease, box-shadow .16s ease;
+}
+.rc-tour-auto:hover { background: rgba(255, 255, 255, .16); color: #fff; }
+.rc-tour-auto.on {
+  background: rgba(59, 130, 246, .28); color: #bfdbfe;
+  box-shadow: inset 0 0 0 1px rgba(96, 165, 250, .48);
+}
+html[data-theme="glass-light"] .rc-tour-auto {
+  background: rgba(15, 23, 42, .06); color: rgba(29, 29, 31, .76);
+}
+html[data-theme="glass-light"] .rc-tour-auto:hover { background: rgba(15, 23, 42, .11); color: #1d1d1f; }
+html[data-theme="glass-light"] .rc-tour-auto.on {
+  background: rgba(37, 99, 235, .15); color: #1d4ed8;
+  box-shadow: inset 0 0 0 1px rgba(37, 99, 235, .36);
+}
+.rc-tour-close {
+  flex: none; width: 22px; height: 22px; border-radius: 50%; border: 0;
+  display: grid; place-items: center; cursor: pointer; font-size: 14px; line-height: 1;
+  background: transparent; color: rgba(245, 245, 247, .65);
+  transition: background .15s ease, color .15s ease;
+}
+.rc-tour-close:hover { background: rgba(255, 255, 255, .12); color: #fff; }
+html[data-theme="glass-light"] .rc-tour-close { color: rgba(29, 29, 31, .56); }
+html[data-theme="glass-light"] .rc-tour-close:hover { background: rgba(15, 23, 42, .08); color: #1d1d1f; }
+.rc-tour-hint {
+  margin-top: 6px; font-size: 12px; line-height: 1.48;
+  color: rgba(245, 245, 247, .78);
+}
+html[data-theme="glass-light"] .rc-tour-hint { color: rgba(29, 29, 31, .72); }
+.rc-tour-dots {
+  display: flex; align-items: center; gap: 5px; margin-top: 9px;
+}
+.rc-tour-dot {
+  width: 6px; height: 6px; border-radius: 99px; border: 0; padding: 0; cursor: pointer;
+  background: rgba(255, 255, 255, .22);
+  transition: width .24s cubic-bezier(.22, 1, .36, 1), background .2s ease;
+}
+.rc-tour-dot.on { width: 18px; background: #60a5fa; }
+html[data-theme="glass-light"] .rc-tour-dot { background: rgba(15, 23, 42, .16); }
+html[data-theme="glass-light"] .rc-tour-dot.on { background: #2563eb; }
+.rc-tour-acts {
+  display: flex; align-items: center; gap: 6px; margin-top: 10px;
+}
+.rc-tour-btn {
+  height: 28px; padding: 0 10px; border-radius: 9px; border: 0;
+  font-size: 12px; font-weight: 550; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  background: rgba(255, 255, 255, .10); color: #f5f5f7;
+  transition: background .15s ease, transform .12s ease, opacity .15s ease;
+}
+.rc-tour-btn:hover:not(:disabled) { background: rgba(255, 255, 255, .18); }
+.rc-tour-btn:active:not(:disabled) { transform: scale(.96); }
+.rc-tour-btn:disabled { opacity: .38; cursor: default; }
+html[data-theme="glass-light"] .rc-tour-btn {
+  background: rgba(15, 23, 42, .07); color: #1d1d1f;
+}
+html[data-theme="glass-light"] .rc-tour-btn:hover:not(:disabled) { background: rgba(15, 23, 42, .13); }
+.rc-tour-btn.play {
+  flex: 1; background: linear-gradient(180deg, #3b82f6, #2563eb); color: #fff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .28), 0 4px 14px -4px rgba(37, 99, 235, .58);
+}
+.rc-tour-btn.play:hover:not(:disabled) { background: linear-gradient(180deg, #60a5fa, #3b82f6); }
+#rc-tour-fab {
+  position: fixed; left: 16px; bottom: 60px; z-index: 299990;
+  height: 34px; padding: 0 13px; border-radius: 99px; border: 0;
+  display: inline-flex; align-items: center; gap: 7px; cursor: pointer;
+  font-size: 12.5px; font-weight: 600;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+  background: rgba(22, 25, 35, .78); color: #f5f5f7;
+  backdrop-filter: blur(22px) saturate(180%);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .15), 0 10px 26px -8px rgba(0, 0, 0, .52);
+  transition: transform .18s cubic-bezier(.22, 1, .36, 1), opacity .2s ease, background .16s ease;
+}
+#rc-tour-fab:hover { transform: translateY(-1px); background: rgba(30, 35, 50, .88); }
+#rc-tour-fab:active { transform: scale(.96); }
+#rc-tour-fab.hidden { opacity: 0; pointer-events: none; transform: translateY(6px); }
+html[data-theme="glass-light"] #rc-tour-fab {
+  background: rgba(252, 253, 255, .86); color: #1d1d1f;
+  box-shadow: inset 0 0 0 1px rgba(15, 23, 42, .11), 0 10px 24px -8px rgba(15, 23, 42, .22);
+}
+html[data-theme="glass-light"] #rc-tour-fab:hover { background: rgba(255, 255, 255, .96); }
 </style>
 
 </head>
@@ -2633,7 +2834,7 @@ const XT = {
 const xt = (k, ...a) => { const v = (XT[lang] || XT.en)[k]; return typeof v === 'function' ? v(...a) : v; };
 
 /* ---------- 本机桌面外壳：窗口位置、层叠、拖动、任务栏 ---------- */
-let shell = { lobbyMin: false, lobbyMax: false, viewerMin: false, termMin: false, deskSel: null };
+let shell = { lobbyMin: false, lobbyMax: false, viewerMin: false, termMin: false, termMax: false, deskSel: null };
 const winGeo = {};
 const winZ = { lobby: 10 };
 let zTop = 12;
@@ -2653,8 +2854,11 @@ function placeWin(el, id, dx = 0, dy = 0) {
 function raiseWin(id) {
   if (winZ[id] === zTop) return;
   winZ[id] = ++zTop;
-  const el = id === 'lobby' ? document.getElementById('win') : document.querySelector(id === 'viewer' ? '#overlay .rd-win' : '#overlay .term-win');
+  const el = id === 'lobby' ? document.getElementById('win') : document.querySelector(id === 'viewer' ? '#overlay .rd-modal .rd-win' : '#overlay .term-win');
   if (el) el.style.zIndex = zTop;
+  if (id === 'viewer') {
+    document.querySelectorAll('#overlay .popout-win').forEach((pw, idx) => { pw.style.zIndex = Math.max(winZ.viewer + 1, 20) + idx; });
+  }
   renderDesk();
 }
 function topWin() {
@@ -2794,7 +2998,7 @@ function afterRender() {
 }
 /* 每次远程窗口重绘后 */
 function afterOverlay(focusId, caret) {
-  placeWin(document.querySelector('#overlay .rd-win'), 'viewer', 36, 4);
+  placeWin(document.querySelector('#overlay .rd-modal .rd-win'), 'viewer', 36, 4);
   placeWin(document.querySelector('#overlay .term-win'), 'term', 150, 50);
   osFit();
   renderDesk();
@@ -2924,15 +3128,19 @@ function osSel(k, el) {
 }
 function osStart() { const o = osS(); o.start = !o.start; renderOverlay(); }
 function osFit() {
-  const scr = document.querySelector('#overlay .rd-screen'), os = scr?.querySelector('.os');
-  if (!os) return;
-  const W = scr.clientWidth, H = scr.clientHeight, w = +os.dataset.w, h = +os.dataset.h;
-  if (!W || !H) return;
-  const s = Math.min(W / w, H / h);
-  os._s = s;
-  os.style.transform = `translate(${((W - w * s) / 2).toFixed(1)}px, ${((H - h * s) / 2).toFixed(1)}px) scale(${s.toFixed(4)})`;
+  const scrs = [...document.querySelectorAll('#overlay .rd-screen')];
   if (!window._osRO) window._osRO = new ResizeObserver(() => osFit());
-  if (window._osRO._el !== scr) { window._osRO.disconnect(); window._osRO.observe(scr); window._osRO._el = scr; }
+  window._osRO.disconnect();
+  scrs.forEach(scr => {
+    window._osRO.observe(scr);
+    const os = scr.querySelector('.os');
+    if (!os) return;
+    const W = scr.clientWidth, H = scr.clientHeight, w = +os.dataset.w, h = +os.dataset.h;
+    if (!W || !H) return;
+    const s = Math.min(W / w, H / h);
+    os._s = s;
+    os.style.transform = `translate(${((W - w * s) / 2).toFixed(1)}px, ${((H - h * s) / 2).toFixed(1)}px) scale(${s.toFixed(4)})`;
+  });
 }
 
 const osCaps = id => `<div class="os-caps"><span onclick="osMin('${id}')">${OSLsvg('min')}</span><span onclick="osMax('${id}')">${OSLsvg(osS().wins[id]?.max ? 'restore' : 'max')}</span><span class="x" onclick="osClose('${id}')">${OSLsvg('x')}</span></div>`;
@@ -2955,7 +3163,7 @@ function npHtml() {
 const EX_FILES = () => ({
   home: [['desktop', 'folder'], ['downloads', 'folder'], ['documents', 'folder'], ['pictures', 'folder'], ['music', 'folder'], ['videos', 'folder']],
   desktop: [['README.md', 'txt', '2026/11/30 21:10', 2], ['Windows PowerShell', 'lnk', '2026/11/02 09:12', 2]],
-  downloads: [['remote-control.exe', 'exe', '2026/12/06 01:02', 26820], ['RemoteControl-1.2.2.zip', 'zip', '2026/12/06 01:02', 26140], ['SudoVDA-setup.exe', 'exe', '2026/11/21 18:02', 3302]],
+  downloads: [['remote-control.exe', 'exe', '2026/12/11 09:00', 28672], ['RemoteControl-1.2.10.zip', 'zip', '2026/12/11 09:00', 28416], ['SudoVDA-setup.exe', 'exe', '2026/11/21 18:02', 3302]],
   documents: [['Projects', 'folder', '2026/11/28 19:40'], ['会议纪要.txt', 'txt', '2026/11/26 10:15', 4], ['budget-2027.txt', 'txt', '2026/11/20 16:42', 3]],
   pictures: [['Screenshots', 'folder', '2026/11/30 20:01'], ['wallpaper.png', 'png', '2026/11/12 12:30', 2480], ['team.png', 'png', '2026/10/03 18:22', 1910]],
   music: [], videos: [], bin: [],
@@ -3218,6 +3426,9 @@ if (EMBED) {
       else if (m.action === 'copy-sample') copySamplePeerCode();
       else if (m.action === 'reset') reset();
     }
+    if (m.rc === 'tour' && window.rcTour) {
+      window.rcTour.handleMsg(m.action);
+    }
   });
 }
 </script>
@@ -3271,6 +3482,8 @@ const SVG = {
   palette: `<path d="M8 2.2a5.8 5.8 0 1 0 0 11.6h.8a1.5 1.5 0 0 0 1.4-2c-.3-.8.3-1.6 1.1-1.6h.9a1.8 1.8 0 0 0 1.8-1.8A6.2 6.2 0 0 0 8 2.2z"/><circle cx="5.2" cy="7.2" r=".75" fill="currentColor" stroke="none"/><circle cx="7.4" cy="5.2" r=".75" fill="currentColor" stroke="none"/><circle cx="10.2" cy="5.8" r=".75" fill="currentColor" stroke="none"/>`,
   sparkle: `<path d="M8 2l1.4 4.1L13.5 7.5 9.4 8.9 8 13l-1.4-4.1L2.5 7.5l4.1-1.4z"/>`,
   pullWin: `<rect x="2" y="2.5" width="12" height="10" rx="1.2"/><path d="M2 5.2h12M9.5 7.4L6 9.8M6 7.4v2.4h2.5"/>`,
+  popOut: `<rect x="2.5" y="4.5" width="9" height="9" rx="1.2"/><path d="M8.5 2.5h5v5M13.5 2.5l-5 5"/>`,
+  mouse: `<rect x="4.5" y="2" width="7" height="12" rx="3.5"/><path d="M8 2v4.5M4.5 6.5h7"/>`,
 };
 const ic = (k, cls = '') => `<svg class="ic ${cls}" viewBox="0 0 16 16">${SVG[k] || ''}</svg>`;
 
@@ -3383,7 +3596,7 @@ const I18N = {
     connecting: '正在连接…',
     via_lan: '局域网',
     via_code: '连接码',
-    notepadText: 'README.md — 记事本\n\n- 画面优先走两端直连\n- 剪贴板在会话内自动同步\n- 装上后台服务后，锁屏、登录界面与 UAC 弹窗下照常控制',
+    notepadText: 'README.md — 记事本\n\n- 画面优先走两端直连，支持 144 fps 与 4:4:4 清晰模式\n- 文字与文件剪贴板在会话内自动同步，支持 Xbox 360 手柄透传\n- 支持虚拟屏、独立副窗、分屏 DPI 缩放与记忆，装上后台服务后锁屏、登录与 UAC 下照常控制',
     termConnecting: n => `正在连接「${n}」……`,
     termDemoExec: (n, c) => `[演示输出] 已在 ${n} 上执行：${c}`,
     codeCopiedAt: age => `${age}复制`,
@@ -3624,15 +3837,23 @@ const I18N = {
     badgeRelay: '中转',
     tipMonitor: '屏幕（切屏、虚拟屏、拉取其他屏窗口）', tipCad: '发送 Ctrl+Alt+Del（Ctrl+Alt+End）', tipQuality: '画面：分辨率、帧率、码率',
     tipAudioOn: '声音：点开调音量，右键静音', tipAudioOff: '声音：已静音（点开设置，右键恢复）', tipAudioMenu: '声音设置：传回音量、对方扬声器、音质、声道', tipSpkMuted: ' · 对方扬声器已静音',
-    tipMore: '更多：Ctrl+Alt+Del、远程终端', moreSendSas: '发送 Ctrl+Alt+Del', moreTerm: '打开远程终端',
+    tipMore: '更多：隐私屏、游戏鼠标、Ctrl+Alt+Del、远程终端', moreSendSas: '发送 Ctrl+Alt+Del', moreTerm: '打开远程终端',
     tipTerm: '终端', tipFull: '全屏', tipExitFull: '退出全屏', tipStats: '连接详情',
     ctlBy: n => `「${n}」正在控制`,
-    qRes: '分辨率', qFps: '帧率', qRate: '码率', qText: '文字', qStd: '标准', qSharp: '清晰', qPath: '线路', qAuto: '自动', qNative: '原生', qRelayOnly: '只走中转',
-    qFoot: (w, h, f, m, sh) => `现在 ${w}×${h} · ${f} 帧/秒 · 最高 ${m} Mbps${sh ? ' · 文字清晰' : ''}`,
+    qRes: '分辨率', qFps: '帧率', qRate: '码率', qText: '文字', qStd: '标准', qSharp: '清晰 (4:4:4)', qPath: '线路', qAuto: '自动', qNative: '原生', qRelayOnly: '只走中转',
+    qFoot: (w, h, f, m, sh) => `现在 ${w}×${h} · ${f} 帧/秒 · 最高 ${m} Mbps${sh ? ' · 文字清晰 4:4:4' : ''}`,
     aRemote: '传回本机', aOn: '开启', aMutedChip: '静音',
     aVol: '传回音量', aSpk: '对方扬声器', aQ: '音质', aStd: '标准', aLossless: '无损',
     aCh: '声道', aStereo: '立体声', aMono: '单声道', aOff: '未传回本机', aMuted: ' · 对方已静音', aPcm: '无损 PCM',
     vdOtherWins: '其他屏的窗口（点选拉到此屏）', rdPulledWin: n => `已将「${n}」拉到当前屏幕`,
+    vdDpiTitle: '当前屏缩放', vdDpiRemember: '记住缩放', vdDpiRestore: '还原', vdDpiToast: (n, l) => `已将${n}缩放设为 ${l}`,
+    vdRememberToggle: '连接此电脑时恢复虚拟屏', vdRememberSaved: n => `已记住 ${n} 块`,
+    toastVdRememberOn: '已开启：下次重连此电脑时自动恢复虚拟屏', toastVdRememberOff: '已关闭虚拟屏记忆',
+    toastVdRestored: n => `已按记忆恢复 ${n} 块虚拟屏`,
+    vdPopOut: '独立副窗', vdPopOutToast: n => `已将${n}弹出为独立副窗`, vdPopOutClose: '已关闭独立副窗',
+    pvLockLabel: '断开后自动锁屏', pvLockForced: '断开后自动锁屏（隐私屏已强制开启）',
+    moreGameMouse: '游戏鼠标', moreGameMouseHint: '释放：Ctrl+Alt+Shift+Z',
+    toastGameMouseOn: '已开启游戏鼠标（相对位移锁定，按 Ctrl+Alt+Shift+Z 释放）', toastGameMouseOff: '已关闭游戏鼠标',
     stFrame: '画面', stPath: '线路', stLat: '画面延迟约', stBreak: '被控端 + 网络 + 本机', stInput: '键鼠往返', stDrop: '跳帧',
     fpsUnit: '帧/秒', viaRelay: h => `中转 · ${h}`,
   },
@@ -3699,7 +3920,7 @@ const I18N = {
     connecting: 'Connecting…',
     via_lan: 'LAN',
     via_code: 'Connection code',
-    notepadText: 'README.md — Notepad\n\n- Video prefers direct P2P connection\n- Clipboard syncs automatically during the session\n- With Background Service installed, lock screen, sign-in & UAC prompts remain controllable',
+    notepadText: 'README.md — Notepad\n\n- Direct P2P preferred, with up to 144 fps & 4:4:4 Sharp text mode\n- Text & file clipboard sync automatically; Xbox 360 gamepad passthrough supported\n- Virtual displays, pop-out windows & per-monitor DPI scaling; Background Service keeps lock screen & UAC controllable',
     termConnecting: n => `Connecting to "${n}"...`,
     termDemoExec: (n, c) => `[Demo] Executed on ${n}: ${c}`,
     codeCopiedAt: age => `Copied ${age}`,
@@ -3940,15 +4161,23 @@ const I18N = {
     badgeRelay: 'Relay',
     tipMonitor: 'Displays (switch, virtual displays, pull windows)', tipCad: 'Send Ctrl+Alt+Del (Ctrl+Alt+End)', tipQuality: 'Display: resolution, frame rate, bitrate',
     tipAudioOn: 'Audio: click for settings, right-click to mute', tipAudioOff: 'Audio: muted (click for settings, right-click to unmute)', tipAudioMenu: 'Audio settings: volume, host speakers, quality, channels', tipSpkMuted: ' · Host speakers muted',
-    tipMore: 'More: Ctrl+Alt+Del, terminal', moreSendSas: 'Send Ctrl+Alt+Del', moreTerm: 'Open remote terminal',
+    tipMore: 'More: privacy screen, game mouse, Ctrl+Alt+Del, terminal', moreSendSas: 'Send Ctrl+Alt+Del', moreTerm: 'Open remote terminal',
     tipTerm: 'Terminal', tipFull: 'Full screen', tipExitFull: 'Exit full screen', tipStats: 'Connection details',
-    ctlBy: n => `"${n}" is controlling`,
-    qRes: 'Resolution', qFps: 'Frame rate', qRate: 'Bitrate', qText: 'Text', qStd: 'Standard', qSharp: 'Sharp', qPath: 'Route', qAuto: 'Auto', qNative: 'Native', qRelayOnly: 'Relay only',
-    qFoot: (w, h, f, m, sh) => `Now ${w}×${h} · ${f} fps · max ${m} Mbps${sh ? ' · Sharp text' : ''}`,
+    ctlBy: n => `\"${n}\" is controlling`,
+    qRes: 'Resolution', qFps: 'Frame rate', qRate: 'Bitrate', qText: 'Text', qStd: 'Standard', qSharp: 'Sharp (4:4:4)', qPath: 'Route', qAuto: 'Auto', qNative: 'Native', qRelayOnly: 'Relay only',
+    qFoot: (w, h, f, m, sh) => `Now ${w}×${h} · ${f} fps · max ${m} Mbps${sh ? ' · Sharp 4:4:4' : ''}`,
     aRemote: 'Remote audio', aOn: 'On', aMutedChip: 'Muted',
     aVol: 'Volume', aSpk: 'Host speakers', aQ: 'Quality', aStd: 'Standard', aLossless: 'Lossless',
     aCh: 'Channels', aStereo: 'Stereo', aMono: 'Mono', aOff: 'Remote audio off', aMuted: ' · Host muted', aPcm: 'Lossless PCM',
-    vdOtherWins: 'Other displays (click to pull here)', rdPulledWin: n => `Pulled "${n}" to current display`,
+    vdOtherWins: 'Other displays (click to pull here)', rdPulledWin: n => `Pulled \"${n}\" to current display`,
+    vdDpiTitle: 'Display scaling', vdDpiRemember: 'Remember', vdDpiRestore: 'Restore', vdDpiToast: (n, l) => `Set ${n} scaling to ${l}`,
+    vdRememberToggle: 'Restore virtual displays', vdRememberSaved: n => `${n} saved`,
+    toastVdRememberOn: 'Enabled: virtual displays will restore on reconnect', toastVdRememberOff: 'Virtual display memory off',
+    toastVdRestored: n => `Restored ${n} saved virtual display(s)`,
+    vdPopOut: 'Pop out', vdPopOutToast: n => `Popped out ${n} into its own window`, vdPopOutClose: 'Closed pop-out window',
+    pvLockLabel: 'Auto-lock on disconnect', pvLockForced: 'Auto-lock on disconnect (forced by privacy)',
+    moreGameMouse: 'Game mouse', moreGameMouseHint: 'Release: Ctrl+Alt+Shift+Z',
+    toastGameMouseOn: 'Game mouse on (relative lock; press Ctrl+Alt+Shift+Z to release)', toastGameMouseOff: 'Game mouse off',
     stFrame: 'Picture', stPath: 'Route', stLat: 'Picture latency', stBreak: 'Host + network + this PC', stInput: 'Input round trip', stDrop: 'Skipped frames',
     fpsUnit: 'fps', viaRelay: h => `Relay · ${h}`,
   },
@@ -4020,7 +4249,7 @@ function applyLangChrome() {
       sp.classList.toggle('on', sp.dataset.l === lang);
     });
   }
-  const closeCap = document.querySelector('#win .titlebar .caps span.x');
+  const closeCap = document.querySelector('#win .win-top .caps span.x');
   if (closeCap) closeCap.title = t('closeToTray');
 }
 
@@ -4053,6 +4282,7 @@ function setUiLang(next, auto, fromParent) {
   if (EMBED && !fromParent) parent.postMessage({ rc: 'lang', lang }, '*');
   render();
   renderOverlay();
+  if (window.rcTour) window.rcTour.onLangChange();
 }
 
 let S, menu = null, modal = null, copied = 0, why = null, renaming = null, ui, codeSeq = 0;
@@ -4125,7 +4355,7 @@ function reset() {
     ],
   };
   menu = null; modal = null; copied = 0; why = null; renaming = null; remote = null; term = null;
-  Object.assign(shell, { lobbyMin: false, lobbyMax: false, viewerMin: false, termMin: false, deskSel: null });
+  Object.assign(shell, { lobbyMin: false, lobbyMax: false, viewerMin: false, termMin: false, termMax: false, deskSel: null });
   vdResetState();
   ui = { adding: false, busy: null, saved: 0, probing: false, vdHelp: false, vdAdding: false, vdDraft: null, net: null, upd: 'idle', transOff: false, whiteBg: false, settingsTab: 'general' };
   document.documentElement.classList.remove('trans-off');
@@ -4632,11 +4862,11 @@ function openRemote(d, noteKey) {
     if (el) el.textContent = rdBadgeText();
     const tm = document.getElementById('rd-tm');
     if (tm) tm.textContent = rdElapsed();
-    if (remote.pop === 'stats') renderOverlay();
+    if (remote.pop === 'stats') renderRdStats();
   }, 1100);
   render();
   renderOverlay();
-  setTimeout(() => { if (remote && seq0 === rdFlashSeq) { remote.toastKey = ''; renderOverlay(); } }, 2600);
+  setTimeout(() => { if (remote && seq0 === rdFlashSeq) { remote.toastKey = ''; renderRdToast(); } }, 2600);
 }
 
 function openTerm(id) {
@@ -4916,8 +5146,8 @@ function copyCode() {
   setTimeout(render, 2100);
 }
 function toggleQrPop(btnEl) {
-  if (qrPop) { qrPop = null; render(); return; }
-  menu = null;
+  if (qrPop) { qrPop = null; renderQrPop(); return; }
+  if (menu) { menu = null; renderMenu(); }
   const split = document.getElementById('code-split-bar') || btnEl;
   const r = split.getBoundingClientRect();
   const w = document.getElementById('win').getBoundingClientRect();
@@ -4989,6 +5219,7 @@ function renderQrPop() {
   if (!qrPop.scannedBy && !S.codes.some(c => c.n === qrPop.codeObj.n)) {
     qrPop = null; layer.innerHTML = ''; return;
   }
+  const hadPop = !!layer.querySelector('.qr-pop');
   const zh = lang === 'zh';
   const code = qrPop.codeObj.str;
   const shortCode = code.slice(0, 12) + '…' + code.slice(-6);
@@ -5004,7 +5235,7 @@ function renderQrPop() {
         <div class="qr-hd-t">${zh ? '扫码连接这台电脑' : 'Scan to Connect'}</div>
         <div class="qr-hd-sub"><i></i><span>${esc(selfName())} · ${zh ? '一次性 · 1 小时有效' : 'Single-use · 1 hr'}</span></div>
       </div>
-      <button class="qr-close" onclick="qrPop=null;render()" title="${zh ? '关闭' : 'Close'}">${ic('close')}</button>
+      <button class="qr-close" onclick="qrPop=null;renderQrPop()" title="${zh ? '关闭' : 'Close'}">${ic('close')}</button>
     </div>
     <div class="qr-stage ${fresh ? 'fresh' : ''}">
       ${qrSvg}
@@ -5027,6 +5258,10 @@ function renderQrPop() {
       <button type="button" class="qr-demo-btn" onclick="simPhoneScanQr()">▶ ${zh ? '模拟手机扫这个二维码连入' : 'Simulate phone scanning this QR'}</button>
     </div>
   </div>`;
+  if (hadPop) {
+    const np = layer.querySelector('.qr-pop');
+    if (np) np.style.animation = 'none';
+  }
 }
 
 function revoke(n) {
@@ -5362,10 +5597,11 @@ function renderMenu() {
     }
   }
 }
-document.addEventListener('click', () => {
+document.addEventListener('click', e => {
+  if (e.target?.closest?.('#rc-tour-layer, #rc-tour-fab')) return;
   if (scMenuOpen) { scMenuOpen = false; renderScMenu(); }
   if (menu) { menu = null; renderMenu(); }
-  if (qrPop) { qrPop = null; render(); }
+  if (qrPop) { qrPop = null; renderQrPop(); }
 });
 document.addEventListener('keydown', e => {
   if (remote && e.ctrlKey && e.altKey && e.shiftKey) {
@@ -5373,14 +5609,15 @@ document.addEventListener('keydown', e => {
     if (e.code === 'KeyF' || k === 'f') { e.preventDefault(); rdFull(); return; }
     if (e.code === 'KeyP' || k === 'p') { e.preventDefault(); pvToggle(); return; }
     if (e.code === 'KeyZ' || k === 'z') { e.preventDefault(); rdToggleRelease(); return; }
+    if (e.code === 'ArrowRight' || e.key === 'ArrowRight') { e.preventDefault(); vdCycle(); return; }
   }
   if (e.key !== 'Escape') return;
   if (scMenuOpen) { scMenuOpen = false; renderScMenu(); return; }
   if (term) { term = null; renderOverlay(); return; }
-  if (remote?.pop) { remote.pop = null; renderOverlay(); rdBarArm(); return; }
-  if (remote?.vmenu) { remote.vmenu = null; if (!remote.noDisplay) remote.draft = null; renderOverlay(); rdBarArm(); return; }
+  if (remote?.pop) { remote.pop = null; renderViewerMenus(); rdBarArm(); return; }
+  if (remote?.vmenu) { remote.vmenu = null; if (!remote.noDisplay) remote.draft = null; renderViewerMenus(); rdBarArm(); return; }
   if (remote?.full) { rdFull(); return; }
-  if (qrPop) { qrPop = null; render(); return; }
+  if (qrPop) { qrPop = null; renderQrPop(); return; }
   if (menu) { menu = null; renderMenu(); return; }
   if (modal) {
     const cb = modal.onCancel;
@@ -5603,7 +5840,7 @@ function setSettingsTab(tab) {
 }
 
 function copyBatchDeployCmd() {
-  const cmd = 'remote-control.exe deploy --service --relay relay-a.example.com:7843 --trust-self';
+  const cmd = 'remote-control.exe deploy --config deploy.toml';
   if (navigator.clipboard?.writeText) navigator.clipboard.writeText(cmd).catch(() => {});
   toast(lang === 'zh' ? '已复制批量部署命令行' : 'Batch deployment CLI command copied', 'ok');
 }
@@ -5641,7 +5878,7 @@ function settingsHtml() {
     const updRight = upd === 'checking' ? `<button disabled>${t('checkingShort')}</button>`
       : `<button onclick="checkUpdate()">${t(upd === 'latest' ? 'recheck' : 'checkUpd')}</button>`;
     h += `<div class="sec" id="sec-about"><div class="sh"><b>${t('secAbout')}</b><a class="sh-gh" href="https://github.com/Peteroooooooo/remote-control" target="_blank" rel="noopener" title="https://github.com/Peteroooooooo/remote-control">GitHub<svg viewBox="0 0 24 24"><path d="M14 3h7v7M10 14L21 3M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"/></svg></a></div><div class="group">
-      ${item('info', 'Remote Control v1.2.2', t(upd === 'checking' ? 'updChecking' : upd === 'latest' ? 'updLatest' : 'updIdle'), updRight)}
+      ${item('info', 'Remote Control v1.2.10', t(upd === 'checking' ? 'updChecking' : upd === 'latest' ? 'updLatest' : 'updIdle'), updRight)}
     </div></div>`;
   } else if (tab === 'network') {
     h += `<div class="sec" id="sec-net"><div class="sh"><b>${t('secNet')}</b></div><div class="group">
@@ -5811,6 +6048,7 @@ function render() {
     void sc.offsetWidth;
     sc.classList.add('page-enter');
   } else {
+    sc.classList.remove('page-enter');
     sc.scrollTop = top;
   }
 
@@ -5868,7 +6106,7 @@ const VD_KEEP_MS = 120000;
 let vdTimers = {}, vdSeq = 0;
 
 function vdMakeHost(driver, phys) {
-  return { driver, phys: phys.map(([w, h, hz], i) => ({ id: 'p' + i, idx: i + 1, w, h, hz, virtual: false })), virt: [], last: null, pref: null, autoPrivacy: false };
+  return { driver, phys: phys.map(([w, h, hz], i) => ({ id: 'p' + i, idx: i + 1, w, h, hz, virtual: false })), virt: [], last: null, pref: null, autoPrivacy: false, lockOnDisconnect: false, rememberVdisplays: false, savedVdisplays: [], rememberDpi: false, dpiMap: {} };
 }
 function vdResetState() {
   Object.values(vdTimers).forEach(clearTimeout);
@@ -5898,7 +6136,10 @@ function vdAdd(h, sp, owner, auto) {
 function vdRemove(devId, vid) {
   const h = vdHost(devId);
   h.virt = h.virt.filter(v => v.id !== vid);
-  if (remote && remote.id === devId && remote.cur === vid) vdFallback();
+  if (remote && remote.id === devId) {
+    if (Array.isArray(remote.popouts)) remote.popouts = remote.popouts.filter(x => x !== vid);
+    if (remote.cur === vid) vdFallback();
+  }
 }
 function vdSpecOf(d) { return d.mode === 'auto' ? { ...VD_CTRL_SPEC } : { w: d.w - d.w % 2, h: d.h - d.h % 2, hz: d.hz }; }
 function vdSpecError(d) {
@@ -5918,29 +6159,90 @@ function rdToggleRelease(forceVal) {
   const next = typeof forceVal === 'boolean' ? forceVal : !remote.released;
   remote.released = next;
   remote.releaseCompact = false;
-  renderOverlay();
+  renderRdRelPill();
   if (next) {
     const r = remote;
     rdRelTimer = setTimeout(() => {
       if (remote !== r || !remote.released) return;
       remote.releaseCompact = true;
-      renderOverlay();
+      renderRdRelPill();
     }, 1800);
   }
 }
 function pvToggle() {
   if (!remote) return;
   const h = vdHost(remote.id);
-  if (!pvCanUse(remote.id)) { vdRdToast(t('pvToastNoPerm'), 1200, true); renderOverlay(); return; }
-  if (!remote.privacy && h.driver !== 'ok') { vdRdToast(t('pvToastNeedDriver'), 1200, true); renderOverlay(); return; }
+  if (!pvCanUse(remote.id)) { vdRdToast(t('pvToastNoPerm'), 1200, true); return; }
+  if (!remote.privacy && h.driver !== 'ok') { vdRdToast(t('pvToastNeedDriver'), 1200, true); return; }
   remote.privacy = !remote.privacy;
   vdRdToast(t(remote.privacy ? 'pvToastOn' : 'pvToastOff'), 1200, true);
-  renderOverlay();
+  syncRdToolbar();
+  renderViewerMenus();
 }
 function pvToggleAuto() {
   if (!remote || !pvCanUse(remote.id)) return;
   const h = vdHost(remote.id);
   h.autoPrivacy = !h.autoPrivacy;
+  renderViewerMenus();
+}
+function pvToggleLock() {
+  if (!remote || !pvCanUse(remote.id) || remote.privacy) return;
+  const h = vdHost(remote.id);
+  h.lockOnDisconnect = !h.lockOnDisconnect;
+  renderViewerMenus();
+}
+function vdToggleGameMouse() {
+  if (!remote) return;
+  remote.gameMouse = !remote.gameMouse;
+  vdRdToast(t(remote.gameMouse ? 'toastGameMouseOn' : 'toastGameMouseOff'), 1800, true);
+  renderViewerMenus();
+}
+function vdToggleRemember() {
+  if (!remote) return;
+  const h = vdHost(remote.id);
+  h.rememberVdisplays = !h.rememberVdisplays;
+  if (h.rememberVdisplays) {
+    h.savedVdisplays = h.virt.map(v => ({ w: v.w, h: v.h, hz: v.hz }));
+  }
+  vdRdToast(t(h.rememberVdisplays ? 'toastVdRememberOn' : 'toastVdRememberOff'), 1800, true);
+  renderViewerMenus();
+}
+function vdSetDpi(sid, dpi) {
+  if (!remote) return;
+  const h = vdHost(remote.id);
+  if (!h.dpiMap) h.dpiMap = {};
+  if (dpi === 0) delete h.dpiMap[sid];
+  else h.dpiMap[sid] = dpi;
+  const s = vdScreen(remote.id, sid);
+  vdRdToast(t('vdDpiToast', vdName(s), dpi === 0 ? t('vdDpiRestore') : `${dpi}%`), 1500, true);
+  renderViewerMenus();
+}
+function vdToggleRememberDpi() {
+  if (!remote) return;
+  const h = vdHost(remote.id);
+  h.rememberDpi = !h.rememberDpi;
+  renderViewerMenus();
+}
+function vdPopOut(sid, ev) {
+  ev?.stopPropagation();
+  if (!remote) return;
+  if (!Array.isArray(remote.popouts)) remote.popouts = [];
+  if (!remote.popouts.includes(sid)) remote.popouts.push(sid);
+  remote.vmenu = null;
+  const s = vdScreen(remote.id, sid);
+  vdRdToast(t('vdPopOutToast', vdName(s)), 1600, true);
+  renderViewerMenus();
+  syncRdPopouts();
+  osFit();
+}
+function vdCycle() {
+  if (!remote) return;
+  const list = vdScreens(remote.id);
+  if (list.length < 2) return;
+  const idx = list.findIndex(s => s.id === remote.cur);
+  const next = list[(idx + 1) % list.length];
+  vdView(next.id);
+  vdRdToast(t('rdMonitorToast', vdName(next)));
   renderOverlay();
 }
 
@@ -5948,7 +6250,11 @@ function pvToggleAuto() {
 function vdConnect() {
   const h = vdHost(remote.id);
   clearTimeout(vdTimers[remote.id]);
-  Object.assign(remote, { vmenu: null, draft: null, noDisplay: false, needDriver: false, installing: false, privacy: false });
+  Object.assign(remote, { vmenu: null, draft: null, noDisplay: false, needDriver: false, installing: false, privacy: false, gameMouse: false, popouts: [] });
+  if (h.rememberVdisplays && h.savedVdisplays?.length && h.driver === 'ok' && !h.virt.length) {
+    h.savedVdisplays.slice(0, VD_MAX).forEach(sp => vdAdd(h, sp, 'me', true));
+    vdRdToast(t('toastVdRestored', h.virt.length));
+  }
   if (h.last && vdScreen(remote.id, h.last)) remote.cur = h.last;
   else if (h.phys.length) remote.cur = h.phys[0].id;
   else if (h.virt.length) remote.cur = h.virt[0].id;
@@ -5980,13 +6286,14 @@ let rdFlashSeq = 0;
 function rdFlash(key, msg) {
   remote.toastKey = key; remote.toastMsg = msg || '';
   const r = remote, seq = ++rdFlashSeq;
-  renderOverlay();
-  setTimeout(() => { if (remote === r && seq === rdFlashSeq) { remote.toastKey = ''; renderOverlay(); } }, 2600);
+  renderRdToast();
+  setTimeout(() => { if (remote === r && seq === rdFlashSeq) { remote.toastKey = ''; renderRdToast(); } }, 2600);
 }
 function vdRdToast(msg, ms = 2600, light = false) {
   remote.toastKey = 'vd'; remote.toastMsg = msg; remote.toastLight = !!light;
   const r = remote, seq = ++rdFlashSeq;
-  setTimeout(() => { if (remote === r && seq === rdFlashSeq) { remote.toastKey = ''; remote.toastLight = false; renderOverlay(); } }, ms);
+  renderRdToast();
+  setTimeout(() => { if (remote === r && seq === rdFlashSeq) { remote.toastKey = ''; remote.toastLight = false; renderRdToast(); } }, ms);
 }
 function vdOnDisconnect(id) {
   const h = vdHost(id);
@@ -6037,7 +6344,7 @@ function vdToggleMenu() {
   remote.vmenu = remote.vmenu ? null : 'list';
   remote.pop = null;
   if (!remote.noDisplay) remote.draft = null;
-  renderOverlay();
+  renderViewerMenus();
 }
 function vdSelect(sid) {
   vdView(sid);
@@ -6055,12 +6362,12 @@ function vdCloseScreen(sid, ev) {
 function vdOpenCreate() {
   const h = vdHost(remote.id);
   if (h.virt.length >= VD_MAX) return;
-  if (h.driver !== 'ok') { remote.vmenu = 'nodriver'; renderOverlay(); return; }
+  if (h.driver !== 'ok') { remote.vmenu = 'nodriver'; renderViewerMenus(); return; }
   remote.vmenu = 'create';
   remote.draft = vdDefaultDraft(h, 'menu');
-  renderOverlay();
+  renderViewerMenus();
 }
-function vdSetMode(m) { remote.draft.mode = m; renderOverlay(); }
+function vdSetMode(m) { remote.draft.mode = m; renderViewerMenus(); }
 function vdCreateRemote() {
   const h = vdHost(remote.id), d = remote.draft;
   if (vdSpecError(d)) return;
@@ -6111,30 +6418,43 @@ function vdCenterHtml() {
   }
   return card ? `<div class="vd-center">${card}</div>` : '';
 }
-function vdScreenHtml(rName, rToast) {
+function rdToastHtml() {
+  const rToast = remoteToastText();
+  return rToast ? `<div class="rd-toast ${remote.toastLight ? 'light-pill' : ''}">${esc(rToast)}</div>` : '';
+}
+function rdRelPillHtml() {
+  if (!remote?.released) return '';
+  const relTxt = remote.releaseCompact
+    ? (lang === 'zh' ? '键鼠已释放 · 点击恢复' : 'Input released · Click to resume')
+    : (lang === 'zh' ? '键鼠已释放，点击画面或按 Ctrl+Alt+Shift+Z 恢复' : 'Input released — click screen or press Ctrl+Alt+Shift+Z to resume');
+  return `<div class="rd-rel-pill ${remote.releaseCompact ? 'compact' : ''}" onclick="event.stopPropagation();rdToggleRelease(false)"><span class="rel-dot"></span><span>${esc(relTxt)}</span></div>`;
+}
+function rdReconnHtml() {
+  if (!remote || (remote.drop !== 'lost' && remote.drop !== 'fail')) return '';
+  const isFail = remote.drop === 'fail';
+  return `<div class="rd-reconn-card" onclick="event.stopPropagation()">
+    ${isFail ? '<span class="pdot red"></span>' : '<span class="spin"></span>'}
+    <div class="rc-tx">
+      <div class="rc-t">${esc(dropText())}</div>
+      <div class="rc-s">${isFail ? (lang === 'zh' ? '请检查网络或中转节点' : 'Check network or relay node') : (lang === 'zh' ? '正在保持会话画面与剪贴板…' : 'Keeping session state & clipboard…')}</div>
+    </div>
+    <button class="ghost" onclick="disconnect()">${t('disconnect')}</button>
+  </div>`;
+}
+function rdOsInnerHtml() {
   const list = vdScreens(remote.id), cur = vdScreen(remote.id, remote.cur);
   const primary = !!cur && list[0] === cur;
-  let inner = cur ? osHtml(cur, primary) : '';
-  inner += vdCenterHtml();
-  if (rToast) inner += `<div class="rd-toast ${remote.toastLight ? 'light-pill' : ''}">${esc(rToast)}</div>`;
-  if (remote.released) {
-    const relTxt = remote.releaseCompact
-      ? (lang === 'zh' ? '键鼠已释放 · 点击恢复' : 'Input released · Click to resume')
-      : (lang === 'zh' ? '键鼠已释放，点击画面或按 Ctrl+Alt+Shift+Z 恢复' : 'Input released — click screen or press Ctrl+Alt+Shift+Z to resume');
-    inner += `<div class="rd-rel-pill ${remote.releaseCompact ? 'compact' : ''}" onclick="event.stopPropagation();rdToggleRelease(false)"><span class="rel-dot"></span><span>${esc(relTxt)}</span></div>`;
-  }
-  if (remote.drop === 'lost' || remote.drop === 'fail') {
-    const isFail = remote.drop === 'fail';
-    inner += `<div class="rd-reconn-card" onclick="event.stopPropagation()">
-      ${isFail ? '<span class="pdot red"></span>' : '<span class="spin"></span>'}
-      <div class="rc-tx">
-        <div class="rc-t">${esc(dropText())}</div>
-        <div class="rc-s">${isFail ? (lang === 'zh' ? '请检查网络或中转节点' : 'Check network or relay node') : (lang === 'zh' ? '正在保持会话画面与剪贴板…' : 'Keeping session state & clipboard…')}</div>
-      </div>
-      <button class="ghost" onclick="disconnect()">${t('disconnect')}</button>
-    </div>`;
-  }
-  return `<div class="rd-screen ${cur ? '' : 'none'}" data-ak="${remote.cur || 'none'}" onclick="if(remote?.released)rdToggleRelease(false)">${inner}</div>`;
+  return cur ? osHtml(cur, primary) : '';
+}
+function vdScreenHtml() {
+  const cur = vdScreen(remote.id, remote.cur);
+  return `<div class="rd-screen ${cur ? '' : 'none'}" data-ak="${remote.cur || 'none'}" onclick="if(remote?.released)rdToggleRelease(false)">
+    <div id="rd-os-slot" style="display:contents">${rdOsInnerHtml()}</div>
+    <div id="rd-center-slot" style="display:contents">${vdCenterHtml()}</div>
+    <div id="rd-toast-slot" style="display:contents">${rdToastHtml()}</div>
+    <div id="rd-rel-slot" style="display:contents">${rdRelPillHtml()}</div>
+    <div id="rd-reconn-slot" style="display:contents">${rdReconnHtml()}</div>
+  </div>`;
 }
 function vdPullWin(title) {
   remote.vmenu = null;
@@ -6144,27 +6464,27 @@ function vdPullWin(title) {
 function vdMenuHtml() {
   if (!remote.vmenu) return '';
   const h = vdHost(remote.id), list = vdScreens(remote.id);
-  const back = `<span class="back" onclick="remote.vmenu='list';remote.draft=null;renderOverlay()">‹</span>`;
+  const back = `<span class="back" onclick="remote.vmenu='list';remote.draft=null;renderViewerMenus()">‹</span>`;
   let body = '';
   if (remote.vmenu === 'list') {
-    const allowed = pvCanUse(remote.id), pvOn = !!remote.privacy;
-    const pvSub = !allowed ? t('pvNoPerm') : pvOn ? t('pvOnDesc') : t('pvOffDesc');
-    const pvCard = `<div class="pv-card ${pvOn ? 'on' : ''} ${allowed ? '' : 'locked'}">
-      <div class="pv-top">
-        <div class="pv-meta">
-          <div class="pv-t">${t(pvOn ? 'pvActive' : 'pvTitle')}</div>
-          <div class="pv-sub">${pvSub}</div>
-        </div>
-        <button class="pv-btn ${pvOn ? 'danger' : 'primary'}" ${allowed ? '' : 'disabled'} onclick="pvToggle()">${t(pvOn ? 'pvTurnOff' : 'pvTurnOn')}</button>
-      </div>
-      ${allowed ? `<div class="pv-auto" onclick="pvToggleAuto()"><span>${t('pvAutoLabel')}</span><span class="pv-chk ${h.autoPrivacy ? 'on' : ''}"></span></div>` : ''}
-    </div><div class="sep"></div>`;
-    body = pvCard + `<div class="mh">${t('rdMonitorTitle')}</div>` + list.map(s =>
+    body = `<div class="mh">${t('rdMonitorTitle')}</div>` + list.map(s =>
       `<div class="vd-it ${s.id === remote.cur ? 'cur' : ''}" onclick="vdSelect('${s.id}')"><span class="radio"></span>
         <span class="nm2">${esc(vdName(s))}${vdTag(s)}</span><span class="spec">${vdFmt(s)}</span>
+        ${list.length > 1 ? `<button class="pop-btn" onclick="vdPopOut('${s.id}',event)">${t('vdPopOut')}</button>` : ''}
         ${s.virtual ? `<button class="danger" onclick="vdCloseScreen('${s.id}',event)">${t('vdClose')}</button>` : ''}</div>`).join('');
+    const curDpi = (h.dpiMap && h.dpiMap[remote.cur]) || 0;
+    body += `<div class="sep"></div><div class="vd-dpi-head"><span>${t('vdDpiTitle')}</span>
+      <span class="vd-dpi-mem" onclick="vdToggleRememberDpi()"><span>${t('vdDpiRemember')}</span><span class="pv-chk ${h.rememberDpi ? 'on' : ''}"></span></span></div>
+      <div class="vd-dpi-chips">
+        <span class="vd-chip ${curDpi === 0 ? 'on' : ''}" onclick="vdSetDpi('${remote.cur}',0)">${t('vdDpiRestore')}</span>
+        ${[100, 125, 150, 175, 200].map(p => `<span class="vd-chip ${curDpi === p ? 'on' : ''}" onclick="vdSetDpi('${remote.cur}',${p})">${p}%</span>`).join('')}
+      </div>`;
     const full = h.virt.length >= VD_MAX;
     body += `<div class="sep"></div><div class="vd-it add ${full ? 'dis' : ''}" onclick="vdOpenCreate()">${ic('add')}${t('vdAdd')}${full ? `<span class="aux">${t('vdMax')}</span>` : ''}</div>`;
+    const savedCount = h.rememberVdisplays ? (h.virt.length || h.savedVdisplays?.length || 0) : 0;
+    body += `<div class="vd-mem-row" onclick="vdToggleRemember()"><span>${t('vdRememberToggle')}</span>
+      ${savedCount ? `<span class="aux">${t('vdRememberSaved', savedCount)}</span>` : ''}
+      <span class="pv-chk ${h.rememberVdisplays ? 'on' : ''}"></span></div>`;
     if (list.length > 1) {
       const others = list.filter(s => s.id !== remote.cur).slice(0, 2);
       const sampleApps = [['README.md', lang === 'zh' ? '记事本' : 'Notepad'], ['Windows PowerShell', 'PowerShell']];
@@ -6175,7 +6495,7 @@ function vdMenuHtml() {
     }
     body += `<div class="ft">${t('vdShortcut')}</div>`;
   } else if (remote.vmenu === 'create') {
-    body = `<div class="mh">${back}${t('vdAdd')}</div>${vdCreatePanel()}${vdCreateBtns("remote.vmenu='list';remote.draft=null;renderOverlay()")}`;
+    body = `<div class="mh">${back}${t('vdAdd')}</div>${vdCreatePanel()}${vdCreateBtns("remote.vmenu='list';remote.draft=null;renderViewerMenus()")}`;
   } else if (remote.vmenu === 'nodriver') {
     body = `<div class="mh">${back}${t('vdAdd')}</div><div style="padding:2px 10px 0">${t('vdNoDriverHint')}</div>
       <div class="vd-btns"><span class="fn">${t('vdNoDriverSubHas')}</span><button class="primary" onclick="vdRemoteInstall()">${t('vdRemoteInstall')}</button></div>`;
@@ -6188,16 +6508,17 @@ function vdMenuHtml() {
 function vdPlaceMenu() {
   const m = document.querySelector('.vd-menu');
   const b = document.getElementById(remote.vmenu ? 'rd-mon' : 'rd-' + remote.pop);
-  if (!m || !b) return;
-  const w = m.parentElement.getBoundingClientRect(), r = b.getBoundingClientRect();
+  const host = m?.closest('.rd-win');
+  if (!m || !b || !host) return;
+  const w = host.getBoundingClientRect(), r = b.getBoundingClientRect();
   m.style.left = Math.max(8, Math.min(r.left - w.left - 8, w.width - m.offsetWidth - 8)) + 'px';
   m.style.top = (r.bottom - w.top + 8) + 'px';
 }
 document.addEventListener('click', e => {
-  if (!(remote?.vmenu || remote?.pop) || !document.body.contains(e.target) || e.target.closest('.vd-menu, #rd-mon, #rd-stats, #rd-quality, #rd-audio, #rd-more')) return;
+  if (!(remote?.vmenu || remote?.pop) || !document.body.contains(e.target) || e.target.closest('.vd-menu, #rd-mon, #rd-stats, #rd-quality, #rd-audio, #rd-more, #rc-tour-layer, #rc-tour-fab')) return;
   remote.vmenu = null; remote.pop = null;
   if (!remote.noDisplay) remote.draft = null;
-  renderOverlay();
+  renderViewerMenus();
   rdBarArm();
 });
 
@@ -6298,23 +6619,26 @@ function rdPop(k) {
   remote.pop = remote.pop === k ? null : k;
   remote.vmenu = null;
   if (!remote.noDisplay) remote.draft = null;
-  renderOverlay();
+  renderViewerMenus();
 }
 function rdQ(k, v) {
   remote.q[k] = k === 'sharp' ? v === 'true' : v;
   if (k === 'path') remote.pathKey = v === 'relay' ? 'relay' : remote.connKey;
-  renderOverlay();
+  syncRdToolbar();
+  renderViewerMenus();
 }
 function rdA(k, v) {
   remote.au[k] = k === 'on' ? v === 'true' : v;
   if (k === 'on' && remote.au.on && !remote.au.vol) remote.au.vol = remote.au.last || 100;
-  renderOverlay();
+  syncRdToolbar();
+  renderViewerMenus();
 }
 function rdAudioToggle() {
   const a = remote.au;
   a.on = !a.on;
   if (a.on && !a.vol) a.vol = a.last || 1;
-  renderOverlay();
+  syncRdToolbar();
+  renderViewerMenus();
 }
 function rdAudioFoot() {
   const a = remote.au, m = a.hvol ? '' : t('aMuted');
@@ -6375,15 +6699,7 @@ function rdPopHtml() {
   const sp = rdSpec();
   let body = '';
   if (k === 'stats') {
-    const kv = (a, b) => `<div class="kv"><span>${a}</span><span>${b}</span></div>`;
-    const r0 = S.relays.find(r => r.state === 'home' && !r.hidden) || S.relays.find(r => !r.hidden);
-    const ms = remote.ms, enc = 7, dec = 5;
-    body = kv(t('stFrame'), `${sp.w}×${sp.h} · ${sp.fps} ${t('fpsUnit')}`)
-      + kv(t('stPath'), remote.pathKey === 'direct' ? `${t('pathDirect')} · P2P` : t('viaRelay', r0 ? shortHost(r0.host) : '—'))
-      + kv(t('stLat'), `${enc + ms + dec} ms`)
-      + kv(t('stBreak'), `${enc} + ${ms} + ${dec} ms`)
-      + kv(t('stInput'), `${ms + 2} ms`)
-      + kv(t('stDrop'), '0');
+    body = rdStatsBodyHtml();
   } else if (k === 'quality') {
     const q = remote.q, A = t('qAuto');
     body = row(t('qRes'), chips(q, 'rdQ', 'res', [['auto', A], ['native', t('qNative')], ['1440p', '1440p'], ['1080p', '1080p'], ['720p', '720p']]))
@@ -6393,15 +6709,30 @@ function rdPopHtml() {
       + row(t('qPath'), chips(q, 'rdQ', 'path', [['auto', A], ['relay', t('qRelayOnly')]]))
       + `<div class="ft">${t('qFoot', sp.w, sp.h, sp.fps, sp.mbps, !!q.sharp)}</div>`;
   } else if (k === 'more') {
-    body = `<div class="vd-it" onclick="remote.pop=null;rdToggleRelease()"><span style="color:var(--text-2);display:flex">${ic('lock')}</span><span class="nm2">${esc(t('rdReleaseTitle'))}</span><span class="more-hint">Ctrl+Alt+Shift+Z</span></div>`
-      + `<div class="vd-it" onclick="remote.pop=null;pvToggle()"><span style="color:var(--text-2);display:flex">${ic('monitor')}</span><span class="nm2">${esc(t('pvTitle'))}</span><span class="more-hint">Ctrl+Alt+Shift+P</span></div>`
+    const h = vdHost(remote.id), allowed = pvCanUse(remote.id), pvOn = !!remote.privacy;
+    const pvSub = !allowed ? t('pvNoPerm') : pvOn ? t('pvOnDesc') : t('pvOffDesc');
+    const lockOn = pvOn || !!h.lockOnDisconnect;
+    const pvCard = `<div class="pv-card ${pvOn ? 'on' : ''} ${allowed ? '' : 'locked'}">
+      <div class="pv-top">
+        <div class="pv-meta">
+          <div class="pv-t">${t(pvOn ? 'pvActive' : 'pvTitle')}</div>
+          <div class="pv-sub">${pvSub}</div>
+        </div>
+        <button class="pv-btn ${pvOn ? 'danger' : 'primary'}" ${allowed ? '' : 'disabled'} onclick="pvToggle()">${t(pvOn ? 'pvTurnOff' : 'pvTurnOn')}</button>
+      </div>
+      ${allowed ? `<div class="pv-auto" onclick="pvToggleAuto()"><span>${t('pvAutoLabel')}</span><span class="pv-chk ${h.autoPrivacy ? 'on' : ''}"></span></div>
+        <div class="pv-auto ${pvOn ? 'dis' : ''}" onclick="pvToggleLock()"><span>${t(pvOn ? 'pvLockForced' : 'pvLockLabel')}</span><span class="pv-chk ${lockOn ? 'on' : ''}"></span></div>` : ''}
+    </div>`;
+    body = pvCard + `<div class="sep"></div>`
+      + `<div class="vd-it" onclick="remote.pop=null;vdToggleGameMouse()"><span style="color:${remote.gameMouse ? 'var(--accent-text)' : 'var(--text-2)'};display:flex">${ic('mouse')}</span><span class="nm2">${esc(t('moreGameMouse'))}</span><span class="more-hint">${remote.gameMouse ? esc(t('moreGameMouseHint')) : ''}</span></div>`
+      + `<div class="vd-it" onclick="remote.pop=null;rdToggleRelease()"><span style="color:var(--text-2);display:flex">${ic('lock')}</span><span class="nm2">${esc(t('rdReleaseTitle'))}</span><span class="more-hint">Ctrl+Alt+Shift+Z</span></div>`
       + `<div class="sep"></div>`
       + `<div class="vd-it" onclick="remote.pop=null;rdFlash('cad')"><span style="color:var(--text-2);display:flex">${ic('cad')}</span><span class="nm2">${esc(t('moreSendSas'))}</span><span class="more-hint">Ctrl+Alt+End</span></div>`
       + `<div class="vd-it" onclick="remote.pop=null;openTerm('${remote.id}')"><span style="color:var(--text-2);display:flex">${ic('term')}</span><span class="nm2">${esc(t('moreTerm'))}</span><span class="more-hint">PowerShell</span></div>`;
   } else {
     const a = remote.au;
     const slider = (k, lb, v) => `<div class="vd-row ${v ? '' : 'zero'} ${k === 'hvol' && !v ? 'muted' : ''}"><span class="vd-lb">${lb}</span><input type="range" name="rd-${k}" min="0" max="100" value="${v}"
-          oninput="rdVol('${k}',+this.value,this)" onchange="renderOverlay()"><span class="vol">${v}%</span></div>`;
+          oninput="rdVol('${k}',+this.value,this)" onchange="syncRdToolbar()"><span class="vol">${v}%</span></div>`;
     body = row(t('aRemote'), chips({ on: String(!!a.on) }, 'rdA', 'on', [['true', t('aOn')], ['false', t('aMutedChip')]]))
       + slider('vol', t('aVol'), a.on ? a.vol : 0)
       + slider('hvol', t('aSpk'), a.hvol)
@@ -6425,44 +6756,267 @@ function remoteToastText() {
   return '';
 }
 
+function rdStatsBodyHtml() {
+  const sp = rdSpec();
+  const kv = (a, b) => `<div class="kv"><span>${a}</span><span>${b}</span></div>`;
+  const r0 = S.relays.find(r => r.state === 'home' && !r.hidden) || S.relays.find(r => !r.hidden);
+  const ms = remote.ms, enc = 7, dec = 5;
+  return kv(t('stFrame'), `${sp.w}×${sp.h} · ${sp.fps} ${t('fpsUnit')}`)
+    + kv(t('stPath'), remote.pathKey === 'direct' ? `${t('pathDirect')} · P2P` : t('viaRelay', r0 ? shortHost(r0.host) : '—'))
+    + kv(t('stLat'), `${enc + ms + dec} ms`)
+    + kv(t('stBreak'), `${enc} + ${ms} + ${dec} ms`)
+    + kv(t('stInput'), `${ms + 2} ms`)
+    + kv(t('stDrop'), '0');
+}
+function renderRdStats() {
+  const pop = document.querySelector('#rd-menu-slot .rd-pop[data-ak="stats"]');
+  if (pop && remote?.pop === 'stats') pop.innerHTML = rdStatsBodyHtml();
+}
+function renderRdToast() {
+  const slot = document.getElementById('rd-toast-slot');
+  if (!slot || !remote) return;
+  const html = rdToastHtml();
+  if (slot._lastHtml === html) return;
+  const before = animKeys(slot, '.rd-toast');
+  slot.innerHTML = html;
+  slot._lastHtml = html;
+  calmAnims(slot, '.rd-toast', before);
+}
+function renderRdRelPill() {
+  const slot = document.getElementById('rd-rel-slot');
+  if (!slot || !remote) return;
+  const html = rdRelPillHtml();
+  if (slot._lastHtml === html) return;
+  slot.innerHTML = html;
+  slot._lastHtml = html;
+}
+function syncRdToolbar() {
+  const rw = document.querySelector('#overlay .rd-modal .rd-win');
+  if (!rw || !remote) return;
+  const rName = devNameById(remote.id), a = remote.au, full = remote.full, relay = remote.pathKey !== 'direct';
+  const nmEl = rw.querySelector('.rd-bar .rd-name');
+  if (nmEl && nmEl.textContent !== rName) nmEl.textContent = rName;
+  const stBadge = document.getElementById('rd-stats');
+  if (stBadge) {
+    stBadge.className = `rd-badge ${remote.pop === 'stats' ? 'on' : ''} ${remote.drop ? 'drop ' + remote.drop : ''}`;
+    stBadge.title = t('tipStats');
+    const ind = remote.drop === 'lost' ? '<span class="spin"></span>' : `<span class="pdot ${remote.drop === 'fail' ? 'red' : remote.drop === 'ok' ? '' : relay ? 'amber' : ''}"></span>`;
+    const nextStatsHtml = `${ind}<span id="rd-stat">${rdBadgeText()}</span>`;
+    if (stBadge._lastHtml !== nextStatsHtml) { stBadge.innerHTML = nextStatsHtml; stBadge._lastHtml = nextStatsHtml; }
+  }
+  const monBtn = document.getElementById('rd-mon');
+  if (monBtn) {
+    monBtn.disabled = !remote.cur;
+    monBtn.title = t('tipMonitor');
+    monBtn.classList.toggle('on-mon', Boolean(remote.vmenu));
+  }
+  const qBtn = document.getElementById('rd-quality');
+  if (qBtn) {
+    qBtn.title = t('tipQuality');
+    qBtn.classList.toggle('on-mon', remote.pop === 'quality');
+  }
+  const auBtn = document.getElementById('rd-audio');
+  if (auBtn) {
+    const auHtml = ic(a.on ? 'spk' : 'spkoff') + (a.hvol ? '' : '<span class="mdot"></span>');
+    if (auBtn._lastHtml !== auHtml) { auBtn.innerHTML = auHtml; auBtn._lastHtml = auHtml; }
+    auBtn.title = t(a.on ? 'tipAudioOn' : 'tipAudioOff') + (a.hvol ? '' : t('tipSpkMuted'));
+    auBtn.classList.toggle('on-mon', remote.pop === 'audio');
+  }
+  const mBtn = document.getElementById('rd-more');
+  if (mBtn) {
+    mBtn.title = t('tipMore');
+    mBtn.classList.toggle('on-mon', remote.pop === 'more');
+    mBtn.classList.toggle('on-pv', Boolean(remote.privacy));
+  }
+  const fullBtn = document.getElementById('rd-full-btn');
+  if (fullBtn) {
+    const fHtml = ic(full ? 'unfull' : 'full');
+    if (fullBtn._lastHtml !== fHtml) { fullBtn.innerHTML = fHtml; fullBtn._lastHtml = fHtml; }
+    fullBtn.title = t(full ? 'tipExitFull' : 'tipFull');
+  }
+  const discBtn = rw.querySelector('.rd-bar .rd-disc');
+  if (discBtn && discBtn.textContent !== t('disconnect')) discBtn.textContent = t('disconnect');
+  let hot = rw.querySelector('.rd-hot');
+  if (full) {
+    if (!hot) {
+      rw.querySelector('.rd-bar')?.insertAdjacentHTML('afterend', `<div class="rd-hot" onmouseenter="rdBarShow();rdBarArm()"><div class="rd-hot-pill"></div></div>`);
+      hot = rw.querySelector('.rd-hot');
+    }
+    const pill = hot?.querySelector('.rd-hot-pill');
+    if (pill) {
+      pill.classList.toggle('has-pv', Boolean(remote.privacy));
+      const pHtml = remote.privacy ? '<span class="pv-micro-dot"></span><span class="pv-bar-line"></span>' : '';
+      if (pill._lastHtml !== pHtml) { pill.innerHTML = pHtml; pill._lastHtml = pHtml; }
+    }
+  } else if (hot) {
+    hot.remove();
+  }
+}
+function syncRdScreen() {
+  const scr = document.querySelector('#overlay .rd-modal .rd-screen');
+  if (!scr || !remote) return;
+  const cur = vdScreen(remote.id, remote.cur);
+  scr.classList.toggle('none', !cur);
+  scr.dataset.ak = remote.cur || 'none';
+  const osSlot = document.getElementById('rd-os-slot');
+  if (osSlot) {
+    const nextOsHtml = rdOsInnerHtml();
+    if (osSlot._lastHtml !== nextOsHtml) {
+      const exMain = osSlot.querySelector('.ex-main'), exScroll = exMain?.scrollTop || 0;
+      const psBody = osSlot.querySelector('.ps-body'), psScroll = psBody?.scrollTop || 0;
+      const before = animKeys(osSlot, '.os-win, .os-start');
+      osSlot.innerHTML = nextOsHtml;
+      osSlot._lastHtml = nextOsHtml;
+      calmAnims(osSlot, '.os-win, .os-start', before);
+      const nextEx = osSlot.querySelector('.ex-main'); if (nextEx && exScroll) nextEx.scrollTop = exScroll;
+      const nextPs = osSlot.querySelector('.ps-body'); if (nextPs && psScroll) nextPs.scrollTop = psScroll;
+    }
+  }
+  const cSlot = document.getElementById('rd-center-slot');
+  if (cSlot) {
+    const nextCenter = vdCenterHtml();
+    if (cSlot._lastHtml !== nextCenter) {
+      const before = animKeys(cSlot, '.vd-card');
+      cSlot.innerHTML = nextCenter;
+      cSlot._lastHtml = nextCenter;
+      calmAnims(cSlot, '.vd-card', before);
+    }
+  }
+  renderRdToast();
+  renderRdRelPill();
+  const rSlot = document.getElementById('rd-reconn-slot');
+  if (rSlot) {
+    const nextReconn = rdReconnHtml();
+    if (rSlot._lastHtml !== nextReconn) {
+      rSlot.innerHTML = nextReconn;
+      rSlot._lastHtml = nextReconn;
+    }
+  }
+}
+function syncRdPopouts() {
+  const slot = document.getElementById('rd-popouts-slot');
+  if (!slot) return;
+  if (!remote || !Array.isArray(remote.popouts) || !remote.popouts.length) {
+    if (slot.innerHTML) slot.innerHTML = '';
+    return;
+  }
+  const rName = devNameById(remote.id);
+  const want = [];
+  remote.popouts.forEach(sid => {
+    const ps = vdScreen(remote.id, sid);
+    if (ps) want.push([sid, ps]);
+  });
+  const wantIds = new Set(want.map(([sid]) => sid));
+  [...slot.querySelectorAll('.popout-win')].forEach(el => {
+    if (!wantIds.has(el.dataset.sid)) el.remove();
+  });
+  want.forEach(([sid, ps], idx) => {
+    const off = 36 + idx * 24;
+    const z = Math.max(winZ.viewer + 1, 20) + idx;
+    let pw = slot.querySelector(`.popout-win[data-sid="${sid}"]`);
+    if (!pw) {
+      slot.insertAdjacentHTML('beforeend', `<div class="rd-win popout-win" data-sid="${sid}" style="left:${off}px;top:${off}px;z-index:${z}" onclick="event.stopPropagation()">
+        <div class="rd-bar"><b class="rd-name">${esc(rName)} · ${esc(vdName(ps))}</b>
+          <div class="rd-tools"><span class="rd-badge"><span class="pdot"></span><span>${vdFmt(ps)}</span></span></div>
+          <div class="caps"><span class="x" onclick="remote.popouts=remote.popouts.filter(x=>x!=='${sid}');vdRdToast(t('vdPopOutClose'),1200,true);syncRdPopouts()">${ic('close')}</span></div>
+        </div>
+        <div class="rd-body-wrap" style="position:relative;flex:1;display:flex;min-height:0">
+          <div class="rd-screen">${osHtml(ps, vdScreens(remote.id)[0] === ps)}</div>
+        </div>
+      </div>`);
+    } else {
+      pw.style.zIndex = z;
+      const nm = pw.querySelector('.rd-bar .rd-name');
+      const nextNm = `${rName} · ${vdName(ps)}`;
+      if (nm && nm.textContent !== nextNm) nm.textContent = nextNm;
+    }
+  });
+}
+
+function ensureOverlaySlots(box) {
+  let rdSlot = document.getElementById('rd-modal-slot');
+  if (!rdSlot) {
+    box.innerHTML = `<div id="rd-modal-slot" style="display:contents"></div><div id="rd-popouts-slot" style="display:contents"></div><div id="term-modal-slot" style="display:contents"></div>`;
+    rdSlot = document.getElementById('rd-modal-slot');
+  }
+  return {
+    rdSlot,
+    popSlot: document.getElementById('rd-popouts-slot'),
+    termSlot: document.getElementById('term-modal-slot'),
+  };
+}
+
 function renderOverlay() {
   const box = document.getElementById('overlay');
   const ae = document.activeElement, fid = ae && box.contains(ae) ? ae.id : '', caret = fid ? ae.selectionStart : null;
-  const before = animKeys(box, OVERLAY_ANIM);
-  const parts = [];
+  const { rdSlot, termSlot } = ensureOverlaySlots(box);
+
   if (remote) {
-    const rName = devNameById(remote.id);
-    const rToast = remoteToastText();
-    const a = remote.au, full = remote.full, relay = remote.pathKey !== 'direct';
-    const tb = (id, icon, tip, js, cls = '', extra = '') =>
-      `<button class="tb ${cls}" ${id ? `id="${id}"` : ''} title="${esc(tip)}" onclick="${js}" ${extra}>${icon}</button>`;
-    parts.push(`<div class="overlay-modal rd-modal ${full ? 'full' : ''}" onclick="if(event.target===this)disconnect()">
-      <div class="rd-win ${full ? 'full' : ''} ${remote.max && !full ? 'max' : ''} ${shell.viewerMin ? 'hidden' : ''}">
-        <div class="rd-bar ${full && remote.barHide ? 'hide' : ''}" ${full && remote.pillX ? `style="left:${remote.pillX}px;transform:none"` : ''} data-drag="viewer" ondblclick="if(remote?.full && event.target.closest('.rd-pill-grip')){remote.pillX=null;try{localStorage.removeItem('rc-v2-pill-x')}catch{};renderOverlay()}" onmouseenter="rdBarShow()" onmouseleave="rdBarArm()">
-          <span class="rd-pill-grip" title="${lang === 'zh' ? '拖动悬浮条（双击居中）' : 'Drag pill (double-click to center)'}"></span>
-          <b class="rd-name">${esc(rName)}</b>
-          <div class="rd-tools">
-            <span class="rd-badge ${remote.pop === 'stats' ? 'on' : ''} ${remote.drop ? 'drop ' + remote.drop : ''}" id="rd-stats" title="${esc(t('tipStats'))}" onclick="rdPop('stats')">${remote.drop === 'lost' ? '<span class="spin"></span>' : `<span class="pdot ${remote.drop === 'fail' ? 'red' : remote.drop === 'ok' ? '' : relay ? 'amber' : ''}"></span>`}<span id="rd-stat">${rdBadgeText()}</span></span>
-            <span class="rd-sep"></span>
-            ${tb('rd-mon', ic('monitor'), t('tipMonitor'), 'vdToggleMenu()', [remote.vmenu ? 'on-mon' : '', remote.privacy ? 'on-pv' : ''].filter(Boolean).join(' '), remote.cur ? '' : 'disabled')}
-            ${tb('rd-quality', ic('sliders'), t('tipQuality'), "rdPop('quality')", remote.pop === 'quality' ? 'on-mon' : '')}
-            ${tb('rd-audio', ic(a.on ? 'spk' : 'spkoff') + (a.hvol ? '' : '<span class="mdot"></span>'), t(a.on ? 'tipAudioOn' : 'tipAudioOff') + (a.hvol ? '' : t('tipSpkMuted')), "rdPop('audio')", remote.pop === 'audio' ? 'on-mon' : '', 'oncontextmenu="event.preventDefault();rdAudioToggle()"')}
-            ${tb('rd-more', ic('more'), t('tipMore'), "rdPop('more')", remote.pop === 'more' ? 'on-mon' : '')}
-            ${tb('', ic(full ? 'unfull' : 'full'), t(full ? 'tipExitFull' : 'tipFull'), 'rdFull()')}
-            <span class="rd-sep"></span>
-            <button class="rd-disc" onclick="disconnect()">${t('disconnect')}</button>
+    const existingModal = rdSlot.querySelector('.rd-modal');
+    const sameSession = existingModal && existingModal.dataset.rid === remote.id;
+    const full = remote.full;
+    if (sameSession) {
+      existingModal.classList.toggle('full', Boolean(full));
+      const rw = existingModal.querySelector('.rd-win');
+      if (rw) {
+        rw.classList.toggle('full', Boolean(full));
+        rw.classList.toggle('max', Boolean(remote.max && !full));
+        rw.classList.toggle('hidden', Boolean(shell.viewerMin));
+      }
+      const bar = existingModal.querySelector('.rd-bar');
+      if (bar) {
+        bar.classList.toggle('hide', Boolean(full && remote.barHide));
+        if (full && remote.pillX) {
+          bar.style.left = remote.pillX + 'px';
+          bar.style.transform = 'none';
+        } else {
+          bar.style.left = '';
+          bar.style.transform = '';
+        }
+      }
+      syncRdToolbar();
+      syncRdScreen();
+      renderViewerMenus();
+      syncRdPopouts();
+    } else {
+      const rName = devNameById(remote.id), a = remote.au, relay = remote.pathKey !== 'direct';
+      const tb = (id, icon, tip, js, cls = '', extra = '') =>
+        `<button class="tb ${cls}" ${id ? `id="${id}"` : ''} title="${esc(tip)}" onclick="${js}" ${extra}>${icon}</button>`;
+      const before = animKeys(rdSlot, OVERLAY_ANIM);
+      rdSlot.innerHTML = `<div class="overlay-modal rd-modal ${full ? 'full' : ''}" data-rid="${remote.id}" onclick="if(event.target===this)disconnect()">
+        <div class="rd-win ${full ? 'full' : ''} ${remote.max && !full ? 'max' : ''} ${shell.viewerMin ? 'hidden' : ''}">
+          <div class="rd-bar ${full && remote.barHide ? 'hide' : ''}" ${full && remote.pillX ? `style="left:${remote.pillX}px;transform:none"` : ''} data-drag="viewer" ondblclick="if(remote?.full && event.target.closest('.rd-pill-grip')){remote.pillX=null;try{localStorage.removeItem('rc-v2-pill-x')}catch{};renderOverlay()}" onmouseenter="rdBarShow()" onmouseleave="rdBarArm()">
+            <span class="rd-pill-grip" title="${lang === 'zh' ? '拖动悬浮条（双击居中）' : 'Drag pill (double-click to center)'}"></span>
+            <b class="rd-name">${esc(rName)}</b>
+            <div class="rd-tools">
+              <span class="rd-badge ${remote.pop === 'stats' ? 'on' : ''} ${remote.drop ? 'drop ' + remote.drop : ''}" id="rd-stats" title="${esc(t('tipStats'))}" onclick="rdPop('stats')">${remote.drop === 'lost' ? '<span class="spin"></span>' : `<span class="pdot ${remote.drop === 'fail' ? 'red' : remote.drop === 'ok' ? '' : relay ? 'amber' : ''}"></span>`}<span id="rd-stat">${rdBadgeText()}</span></span>
+              <span class="rd-sep"></span>
+              ${tb('rd-mon', ic('monitor'), t('tipMonitor'), 'vdToggleMenu()', remote.vmenu ? 'on-mon' : '', remote.cur ? '' : 'disabled')}
+              ${tb('rd-quality', ic('sliders'), t('tipQuality'), "rdPop('quality')", remote.pop === 'quality' ? 'on-mon' : '')}
+              ${tb('rd-audio', ic(a.on ? 'spk' : 'spkoff') + (a.hvol ? '' : '<span class="mdot"></span>'), t(a.on ? 'tipAudioOn' : 'tipAudioOff') + (a.hvol ? '' : t('tipSpkMuted')), "rdPop('audio')", remote.pop === 'audio' ? 'on-mon' : '', 'oncontextmenu="event.preventDefault();rdAudioToggle()"')}
+              ${tb('rd-more', ic('more'), t('tipMore'), "rdPop('more')", [remote.pop === 'more' ? 'on-mon' : '', remote.privacy ? 'on-pv' : ''].filter(Boolean).join(' '))}
+              ${tb('rd-full-btn', ic(full ? 'unfull' : 'full'), t(full ? 'tipExitFull' : 'tipFull'), 'rdFull()')}
+              <span class="rd-sep"></span>
+              <button class="rd-disc" onclick="disconnect()">${t('disconnect')}</button>
+            </div>
+            <div class="caps"><span onclick="deskMin('viewer')">${ic('min')}</span><span onclick="remote.max=!remote.max;renderOverlay()">${ic('max')}</span><span class="x" onclick="disconnect()">${ic('close')}</span></div>
           </div>
-          <div class="caps"><span onclick="deskMin('viewer')">${ic('min')}</span><span onclick="remote.max=!remote.max;renderOverlay()">${ic('max')}</span><span class="x" onclick="disconnect()">${ic('close')}</span></div>
+          ${full ? `<div class="rd-hot" onmouseenter="rdBarShow();rdBarArm()"><div class="rd-hot-pill ${remote.privacy ? 'has-pv' : ''}">${remote.privacy ? '<span class="pv-micro-dot"></span><span class="pv-bar-line"></span>' : ''}</div></div>` : ''}
+          <div class="rd-body-wrap" style="position:relative;flex:1;display:flex;min-height:0">
+            ${vdScreenHtml()}
+            <div id="rd-menu-catch" style="position:absolute;inset:0;z-index:6;display:${(remote.pop || remote.vmenu) ? 'block' : 'none'}" onclick="event.stopPropagation();remote.pop=null;remote.vmenu=null;if(!remote.noDisplay)remote.draft=null;renderViewerMenus();rdBarArm()"></div>
+          </div>
+          <div id="rd-menu-slot" style="display:contents">${vdMenuHtml()}${rdPopHtml()}</div>
         </div>
-        ${full ? `<div class="rd-hot" onmouseenter="rdBarShow();rdBarArm()"><div class="rd-hot-pill ${remote.privacy ? 'has-pv' : ''}">${remote.privacy ? '<span class="pv-micro-dot"></span><span class="pv-bar-line"></span>' : ''}</div></div>` : ''}
-        <div class="rd-body-wrap" style="position:relative;flex:1;display:flex;min-height:0">
-          ${vdScreenHtml(rName, rToast)}
-          ${(remote.pop || remote.vmenu) ? `<div style="position:absolute;inset:0;z-index:6" onclick="event.stopPropagation();remote.pop=null;remote.vmenu=null;if(!remote.noDisplay)remote.draft=null;renderOverlay();rdBarArm()"></div>` : ''}
-        </div>
-        ${vdMenuHtml()}${rdPopHtml()}
-      </div>
-    </div>`);
+      </div>`;
+      calmAnims(rdSlot, OVERLAY_ANIM, before);
+      syncRdPopouts();
+    }
+  } else {
+    if (rdSlot.innerHTML) rdSlot.innerHTML = '';
+    syncRdPopouts();
   }
+
   if (term) {
     const tName = devNameById(term.id, term.fallbackKey);
     const lines = term.entries.map(e => {
@@ -6470,36 +7024,82 @@ function renderOverlay() {
       if (e.type === 'demoExec') return t('termDemoExec', devNameById(e.devId, e.fallbackKey), e.cmd);
       return e.text;
     });
-    parts.push(`<div class="overlay-modal term-modal" onclick="if(event.target===this){term=null;renderOverlay()}">
-      <div class="term-win ${shell.termMin ? 'hidden' : ''}">
-        <div class="term-bar" data-drag="term">
-          <div class="term-tab">${ic('term')}<span>${esc(t('termHeader', tName))}</span><span class="x" onclick="term=null;renderOverlay()">✕</span></div>
-          <div class="grow"></div>
-          <div class="caps"><span onclick="deskMin('term')">${ic('min')}</span><span>${ic('max')}</span><span class="x" onclick="term=null;renderOverlay()">${ic('close')}</span></div>
+    const bodyText = lines.join('\n');
+    const existingTerm = termSlot.querySelector('.term-modal');
+    if (existingTerm && existingTerm.dataset.tid === term.id) {
+      const tw = existingTerm.querySelector('.term-win');
+      if (tw) {
+        tw.classList.toggle('maxed', Boolean(shell.termMax));
+        tw.classList.toggle('hidden', Boolean(shell.termMin));
+      }
+      const tabSp = existingTerm.querySelector('.term-tab > span:first-of-type');
+      const nextHdr = t('termHeader', tName);
+      if (tabSp && tabSp.textContent !== nextHdr) tabSp.textContent = nextHdr;
+      const tb = existingTerm.querySelector('.term-body');
+      if (tb && tb.textContent !== bodyText) {
+        tb.textContent = bodyText;
+        tb.scrollTop = tb.scrollHeight;
+      }
+      const promptEl = existingTerm.querySelector('.term-in > span');
+      const nextPrompt = `PS ${term.cwd}>`;
+      if (promptEl && promptEl.textContent !== nextPrompt) promptEl.textContent = nextPrompt;
+    } else {
+      const before = animKeys(termSlot, OVERLAY_ANIM);
+      termSlot.innerHTML = `<div class="overlay-modal term-modal" data-tid="${term.id}" onclick="if(event.target===this){term=null;renderOverlay()}">
+        <div class="term-win ${shell.termMax ? 'maxed' : ''} ${shell.termMin ? 'hidden' : ''}">
+          <div class="term-bar" data-drag="term">
+            <div class="term-tab">${ic('term')}<span>${esc(t('termHeader', tName))}</span><span class="x" onclick="term=null;renderOverlay()">✕</span></div>
+            <div class="grow"></div>
+            <div class="caps"><span onclick="deskMin('term')">${ic('min')}</span><span onclick="shell.termMax=!shell.termMax;renderOverlay()">${ic('max')}</span><span class="x" onclick="term=null;renderOverlay()">${ic('close')}</span></div>
+          </div>
+          <div class="term-body">${esc(bodyText)}</div>
+          <div class="term-in">
+            <span>PS ${esc(term.cwd)}&gt;</span>
+            <input id="term-cmd" name="term-cmd" autocomplete="off" onkeydown="if(event.key==='Enter'){runTermCmd(this.value);this.value=''}">
+          </div>
         </div>
-        <div class="term-body">${esc(lines.join('\n'))}</div>
-        <div class="term-in">
-          <span>PS ${esc(term.cwd)}&gt;</span>
-          <input id="term-cmd" name="term-cmd" autocomplete="off" onkeydown="if(event.key==='Enter'){runTermCmd(this.value);this.value=''}">
-        </div>
-      </div>
-    </div>`);
+      </div>`;
+      calmAnims(termSlot, OVERLAY_ANIM, before);
+      const tb = termSlot.querySelector('.term-body');
+      if (tb) tb.scrollTop = tb.scrollHeight;
+    }
+  } else {
+    if (termSlot.innerHTML) termSlot.innerHTML = '';
   }
-  box.innerHTML = parts.join('');
-  calmAnims(box, OVERLAY_ANIM, before);
-  const tb = box.querySelector('.term-body');
-  if (tb) tb.scrollTop = tb.scrollHeight;
-  if (remote) vdPlaceMenu();
+
   afterOverlay(fid, caret);
+  if (remote) vdPlaceMenu();
+}
+
+function renderViewerMenus() {
+  const slot = document.getElementById('rd-menu-slot');
+  if (!remote || !slot) { renderOverlay(); return; }
+  const prevMenu = slot.querySelector('.vd-menu');
+  const prevScroll = prevMenu ? prevMenu.scrollTop : 0;
+  const before = animKeys(slot, '.vd-menu, .rd-pop');
+  slot.innerHTML = vdMenuHtml() + rdPopHtml();
+  calmAnims(slot, '.vd-menu, .rd-pop', before);
+  const nextMenu = slot.querySelector('.vd-menu');
+  if (nextMenu && prevScroll) nextMenu.scrollTop = prevScroll;
+  const catchEl = document.getElementById('rd-menu-catch');
+  if (catchEl) catchEl.style.display = (remote.pop || remote.vmenu) ? 'block' : 'none';
+  document.getElementById('rd-mon')?.classList.toggle('on-mon', Boolean(remote.vmenu));
+  document.getElementById('rd-quality')?.classList.toggle('on-mon', remote.pop === 'quality');
+  document.getElementById('rd-audio')?.classList.toggle('on-mon', remote.pop === 'audio');
+  document.getElementById('rd-more')?.classList.toggle('on-mon', remote.pop === 'more');
+  document.getElementById('rd-stats')?.classList.toggle('on', remote.pop === 'stats');
+  vdPlaceMenu();
 }
 
 /* Re-renders rebuild the DOM; keep elements that were already on screen from replaying their entry animation. */
-const OVERLAY_ANIM = '.overlay-modal, .rd-win, .term-win, .rd-screen, .vd-menu, .vd-card, .rd-toast, .os-win, .os-start';
-const PAGE_ANIM = '.banner, .codes, .codes .chip, .why, .add-form, .vd-help, .vd-form, .doc, .saved, .empty, .veil, .dialog, .closed, .theme-diy-drawer';
+const OVERLAY_ANIM = '.overlay-modal, .rd-win, .term-win, .rd-screen, .vd-menu, .rd-pop, .vd-card, .rd-toast, .os-win, .os-start';
+const PAGE_ANIM = '.banner, .codes, .codes .chip, .connect .act-paste, .connect .act-go, .why, .add-form, .vd-help, .vd-form, .doc, .saved, .empty, .veil, .dialog, .closed, .theme-diy-drawer, .menu, .qr-pop, .local-ctlbar';
+const ANIM_KEY_CLS = ['overlay-modal','rd-win','popout-win','term-win','rd-screen','vd-menu','rd-pop','vd-card','rd-toast','os-win','os-start','banner','codes','chip','act-paste','act-go','why','add-form','vd-help','vd-form','doc','saved','empty','veil','dialog','closed','theme-diy-drawer','menu','qr-pop','local-ctlbar'];
 function animKeyList(root, sel) {
   const seen = {};
   return [...root.querySelectorAll(sel)].map(el => {
-    const base = el.className + '|' + (el.dataset.ak || '') + '|' + (el.matches('.rd-toast, .saved, .codes .chip') ? el.textContent : '');
+    const stable = ANIM_KEY_CLS.filter(c => el.classList.contains(c)).join('.');
+    const base = (stable || el.tagName) + '|' + (el.id || '') + '|' + (el.dataset.ak || '') + '|' + (el.matches('.rd-toast, .saved, .codes .chip') ? el.textContent : '');
     seen[base] = (seen[base] || 0) + 1;
     return [el, base + '|' + seen[base]];
   });
@@ -6518,6 +7118,594 @@ document.addEventListener('paste', e => {
 
 reset();
 if (EMBED) parent.postMessage({ rc: 'hello', theme: curThemeId(), lang }, '*');
+
+/* ── Animated Cursor Guided Tour (Desktop V2) ── */
+(function initDesktopV2Tour() {
+  function ensureLobby() {
+    if (savedDevsForEmpty !== null) toggleEmptyMode();
+    if (remote) disconnect();
+    if (term) { term = null; }
+    if (modal) { modal = null; }
+    if (qrPop) { qrPop = null; renderQrPop(); }
+    if (S.closed) S.closed = false;
+    if (shell.lobbyMin) shell.lobbyMin = false;
+    if (S.page !== 'devices') S.page = 'devices';
+    render();
+    renderOverlay();
+  }
+
+  function ensureViewer(opts) {
+    if (savedDevsForEmpty !== null) toggleEmptyMode();
+    if (qrPop) { qrPop = null; renderQrPop(); }
+    if (term) { term = null; }
+    if (modal) { modal = null; }
+    if (!remote) {
+      const target = dev('laptop') || S.devs.find(d => d.online && !d.phone);
+      if (target) openRemote(target);
+    }
+    if (shell.viewerMin) shell.viewerMin = false;
+    if (opts && opts.needTwoScreens && vdScreens(remote.id).length < 2) {
+      vdAdd(vdHost(remote.id), { w: 1920, h: 1080, hz: 60 }, 'me', false);
+    }
+    if (opts && opts.clearPopouts) remote.popouts = [];
+    if (opts && opts.vmenu !== undefined) remote.vmenu = opts.vmenu;
+    if (opts && opts.pop !== undefined) remote.pop = opts.pop;
+    renderOverlay();
+    if (remote) renderViewerMenus();
+  }
+
+  const STEPS = [
+    {
+      id: 'lobby-connect-pc',
+      gesture: 'tap',
+      selector: '#win .row[data-id="laptop"]',
+      zh_title: '点选电脑秒连',
+      zh_hint: '点击在线主机直接开启远程桌面',
+      en_title: 'Instant Connect',
+      en_hint: 'Click online PC to launch desktop',
+      precondition: () => ensureLobby(),
+      action: () => cardTap('laptop'),
+      holdMs: 950,
+    },
+    {
+      id: 'viewer-displays-menu',
+      gesture: 'tap',
+      selector: '#rd-mon',
+      zh_title: '打开显示器菜单',
+      zh_hint: '点击工具栏显示器图标，管理多屏与虚拟屏',
+      en_title: 'Displays Menu',
+      en_hint: 'Open Displays for screen controls',
+      precondition: () => ensureViewer({ vmenu: null, pop: null }),
+      action: () => vdToggleMenu(),
+      holdMs: 900,
+    },
+    {
+      id: 'viewer-popout-display',
+      gesture: 'arc',
+      selector: '.vd-menu .vd-it:not(.cur) .pop-btn',
+      arcDest: () => {
+        const w = document.querySelector('#overlay .rd-win');
+        if (w) {
+          const r = w.getBoundingClientRect();
+          return { x: Math.min(window.innerWidth - 90, r.right - 90), y: Math.min(window.innerHeight - 120, r.top + r.height * 0.56) };
+        }
+        return { x: window.innerWidth * 0.72, y: window.innerHeight * 0.56 };
+      },
+      zh_title: '弹出独立副屏窗口',
+      zh_hint: '点弹出把副屏拆成独立窗口，多屏同时看',
+      en_title: 'Pop Out Display',
+      en_hint: 'Split a monitor into its own window',
+      precondition: () => ensureViewer({ needTwoScreens: true, pop: null, vmenu: 'list' }),
+      action: () => {
+        const sid = vdScreens(remote.id).find(s => s.id !== remote.cur)?.id || remote.cur;
+        vdPopOut(sid);
+      },
+      holdMs: 1200,
+    },
+    {
+      id: 'viewer-dpi-scale',
+      gesture: 'tap',
+      selector: '.vd-menu .vd-dpi-chips .vd-chip:nth-child(4)',
+      zh_title: '调节单屏缩放并记住',
+      zh_hint: '点选 150% 缩放并开启记住，重连自动沿用',
+      en_title: 'Set & Save DPI',
+      en_hint: 'Pick 150% scale and Remember DPI',
+      precondition: () => ensureViewer({ clearPopouts: true, pop: null, vmenu: 'list' }),
+      action: () => {
+        vdSetDpi(remote.cur, 150);
+        if (!vdHost(remote.id).rememberDpi) vdToggleRememberDpi();
+      },
+      holdMs: 1050,
+    },
+    {
+      id: 'viewer-pull-window',
+      gesture: 'arc',
+      selector: '.vd-menu .vd-it[onclick^="vdPullWin"]',
+      arcDest: () => {
+        const scr = document.querySelector('#overlay .rd-win .rd-screen');
+        if (scr) {
+          const r = scr.getBoundingClientRect();
+          return { x: r.left + r.width * 0.42, y: r.top + r.height * 0.52 };
+        }
+        return { x: window.innerWidth * 0.44, y: window.innerHeight * 0.52 };
+      },
+      zh_title: '把副屏窗口拉过来',
+      zh_hint: '点击其他屏幕的窗口项，一键拉回当前屏',
+      en_title: 'Pull Window Here',
+      en_hint: 'Click an app row to pull it here',
+      precondition: () => ensureViewer({ needTwoScreens: true, clearPopouts: true, pop: null, vmenu: 'list' }),
+      action: () => vdPullWin(lang === 'zh' ? '记事本' : 'Notepad'),
+      holdMs: 1150,
+    },
+    {
+      id: 'viewer-more-privacy',
+      gesture: 'tap',
+      selector: '#rd-more',
+      zh_title: '隐私屏与游戏鼠标',
+      zh_hint: '打开更多菜单，一键开启隐私黑屏或游戏鼠标',
+      en_title: 'Privacy & Mouse',
+      en_hint: 'Open More for Privacy or Game Mouse',
+      precondition: () => ensureViewer({ clearPopouts: true, vmenu: null, pop: null }),
+      action: () => {
+        rdPop('more');
+        schedule(() => {
+          if (remote) {
+            if (pvCanUse(remote.id)) pvToggle();
+            else vdToggleGameMouse();
+          }
+        }, 450);
+      },
+      holdMs: 1450,
+    },
+    {
+      id: 'lobby-qr-share',
+      gesture: 'tap',
+      selector: '#code-split-bar button.split-qr',
+      zh_title: '扫码跨网直连',
+      zh_hint: '生成一次性二维码或复制连接码给好友',
+      en_title: 'Share QR Code',
+      en_hint: 'Share one-time QR or copy peer code',
+      precondition: () => ensureLobby(),
+      action: () => {
+        const btn = document.querySelector('#code-split-bar button.split-qr');
+        if (btn) toggleQrPop(btn);
+      },
+      holdMs: 1150,
+    },
+    {
+      id: 'lobby-settings-advanced',
+      gesture: 'tap',
+      selector: '#win .pane .nav[onclick*="S.page=\'settings\'"]',
+      zh_title: '进入设置高级项',
+      zh_hint: '配置后台服务、虚拟屏驱动与 AI 技能',
+      en_title: 'Open Settings',
+      en_hint: 'Manage service, virtual screen & AI',
+      precondition: () => ensureLobby(),
+      action: () => jumpToSettings('sec-vd'),
+      holdMs: 1150,
+    },
+  ];
+
+  let active = false;
+  let idx = 0;
+  let playing = false;
+  let autoPlay = false;
+  let rafId = 0;
+  let timers = [];
+  let layer = null, spotEl = null, arcSvg = null, arcPath = null, cursorEl = null, cardEl = null, fabEl = null;
+  let cursorPos = { x: -80, y: -80 };
+  let arcOverride = false;
+
+  function schedule(fn, ms) {
+    const id = setTimeout(() => {
+      timers = timers.filter(t => t !== id);
+      fn();
+    }, ms);
+    timers.push(id);
+    return id;
+  }
+  function clearTimers() {
+    timers.forEach(clearTimeout);
+    timers = [];
+  }
+
+  function notifyParent(state) {
+    try {
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ rc: 'tour-state', active: Boolean(state) }, '*');
+      }
+    } catch {}
+  }
+
+  function ensureDom() {
+    if (!layer) {
+      layer = document.createElement('div');
+      layer.id = 'rc-tour-layer';
+      layer.innerHTML = `
+        <div id="rc-tour-spot"></div>
+        <svg id="rc-tour-arc-svg" aria-hidden="true">
+          <defs>
+            <linearGradient id="rc-tour-arc-grad" x1="0%" y1="0%" x2="100%" y2="0%">
+              <stop offset="0%" stop-color="#60a5fa" stop-opacity="0.95"/>
+              <stop offset="100%" stop-color="#a78bfa" stop-opacity="0.98"/>
+            </linearGradient>
+            <marker id="rc-tour-arrow" viewBox="0 0 12 12" refX="9" refY="6" markerWidth="8" markerHeight="8" orient="auto">
+              <path d="M1.5 1.5 L10.5 6 L1.5 10.5 L3.6 6 Z" fill="#93c5fd"/>
+            </marker>
+          </defs>
+          <path id="rc-tour-arc-path" marker-end="url(#rc-tour-arrow)"/>
+        </svg>
+        <div id="rc-tour-cursor" aria-hidden="true">
+          <svg viewBox="0 0 28 28" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <path d="M4.5 2.8 L4.5 22.6 L9.6 17.8 L13.4 25.2 L16.5 23.6 L12.7 16.2 L19.8 16.2 Z"
+                  fill="#111827" stroke="#ffffff" stroke-width="1.9" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div id="rc-tour-card" role="dialog" aria-live="polite"></div>
+      `;
+      document.body.appendChild(layer);
+      spotEl = layer.querySelector('#rc-tour-spot');
+      arcSvg = layer.querySelector('#rc-tour-arc-svg');
+      arcPath = layer.querySelector('#rc-tour-arc-path');
+      cursorEl = layer.querySelector('#rc-tour-cursor');
+      cardEl = layer.querySelector('#rc-tour-card');
+      cardEl.addEventListener('click', ev => ev.stopPropagation());
+    }
+    if (!fabEl && !EMBED) {
+      fabEl = document.createElement('button');
+      fabEl.id = 'rc-tour-fab';
+      fabEl.type = 'button';
+      fabEl.addEventListener('click', () => start());
+      document.body.appendChild(fabEl);
+      renderFab();
+    }
+  }
+
+  function renderFab() {
+    if (!fabEl) return;
+    const zh = lang === 'zh';
+    fabEl.innerHTML = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 2.5 L12.5 8 L8 9.2 L6.5 13.5 Z"/></svg><span>${zh ? '引导演示' : 'Guided Tour'}</span>`;
+    fabEl.classList.toggle('hidden', active || EMBED);
+  }
+
+  function spawnRipple(x, y) {
+    if (!layer) return;
+    [false, true].forEach(second => {
+      const r = document.createElement('div');
+      r.className = 'rc-tour-ripple' + (second ? ' r2' : '');
+      r.style.left = x + 'px';
+      r.style.top = y + 'px';
+      layer.appendChild(r);
+      schedule(() => r.remove(), 760);
+    });
+  }
+
+  function moveCursor(x, y, glide) {
+    const moved = Math.round(x) !== Math.round(cursorPos.x) || Math.round(y) !== Math.round(cursorPos.y);
+    cursorPos = { x, y };
+    if (!cursorEl) return;
+    if (glide) cursorEl.classList.add('gliding');
+    else if (moved) cursorEl.classList.remove('gliding');
+    cursorEl.classList.add('show');
+    if (moved || glide) {
+      cursorEl.style.transform = `translate3d(${Math.round(x - 4)}px, ${Math.round(y - 3)}px, 0)`;
+    }
+  }
+
+  function renderCard() {
+    if (!cardEl) return;
+    const s = STEPS[idx];
+    const zh = lang === 'zh';
+    const title = zh ? s.zh_title : s.en_title;
+    const hint = zh ? s.zh_hint : s.en_hint;
+    const isFirst = idx === 0;
+    const isLast = idx === STEPS.length - 1;
+    const dots = STEPS.map((_, i) => `<button type="button" class="rc-tour-dot ${i === idx ? 'on' : ''}" data-dot="${i}" aria-label="Step ${i + 1}"></button>`).join('');
+    cardEl.innerHTML = `
+      <div class="rc-tour-top">
+        <span class="rc-tour-badge">${idx + 1} / ${STEPS.length}</span>
+        <div class="rc-tour-title">${esc(title)}</div>
+        <button type="button" class="rc-tour-auto ${autoPlay ? 'on' : ''}" data-act="auto">${zh ? (autoPlay ? '自动中' : '自动') : (autoPlay ? 'Auto On' : 'Auto')}</button>
+        <button type="button" class="rc-tour-close" data-act="close" title="${zh ? '关闭指引' : 'Close tour'}">×</button>
+      </div>
+      <div class="rc-tour-hint">${esc(hint)}</div>
+      <div class="rc-tour-dots">${dots}</div>
+      <div class="rc-tour-acts">
+        <button type="button" class="rc-tour-btn" data-act="prev" ${isFirst || playing ? 'disabled' : ''}>${zh ? '上一步' : 'Prev'}</button>
+        <button type="button" class="rc-tour-btn play" data-act="play" ${playing ? 'disabled' : ''}>
+          <svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor"><path d="M2.5 1.8 L10.2 6 L2.5 10.2 Z"/></svg>
+          <span>${playing ? (zh ? '演示中…' : 'Playing…') : (zh ? '演示这一步' : 'Play')}</span>
+        </button>
+        <button type="button" class="rc-tour-btn" data-act="next" ${playing ? 'disabled' : ''}>${isLast ? (zh ? '完成' : 'Done') : (zh ? '下一步' : 'Next')}</button>
+      </div>
+    `;
+    cardEl.querySelectorAll('[data-act]').forEach(btn => {
+      btn.addEventListener('click', ev => {
+        ev.stopPropagation();
+        const act = btn.dataset.act;
+        if (act === 'close') stop();
+        else if (act === 'prev' && idx > 0) goTo(idx - 1);
+        else if (act === 'next') {
+          if (idx < STEPS.length - 1) goTo(idx + 1);
+          else stop();
+        }
+        else if (act === 'play') playCurrentStep();
+        else if (act === 'auto') toggleAutoPlay();
+      });
+    });
+    cardEl.querySelectorAll('[data-dot]').forEach(dot => {
+      dot.addEventListener('click', ev => {
+        ev.stopPropagation();
+        if (playing) return;
+        const targetIdx = Number(dot.dataset.dot);
+        if (!Number.isNaN(targetIdx)) goTo(targetIdx);
+      });
+    });
+  }
+
+  function getTargetEl() {
+    const s = STEPS[idx];
+    return s ? document.querySelector(s.selector) : null;
+  }
+
+  function computeArcPath(sx, sy, ex, ey) {
+    const mx = (sx + ex) / 2;
+    const my = Math.min(sy, ey) - Math.max(36, Math.min(110, Math.hypot(ex - sx, ey - sy) * 0.28));
+    return `M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`;
+  }
+
+  function syncLayout(glideCursor) {
+    if (!active || !layer) return;
+    const s = STEPS[idx];
+    const el = getTargetEl();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    if (!el) {
+      spotEl.style.opacity = '0';
+      arcSvg.classList.remove('show');
+      return;
+    }
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 && r.height === 0) {
+      spotEl.style.opacity = '0';
+      return;
+    }
+    const pad = 4;
+    const br = parseFloat(getComputedStyle(el).borderRadius) || 8;
+    spotEl.style.opacity = '1';
+    spotEl.style.left = (r.left - pad) + 'px';
+    spotEl.style.top = (r.top - pad) + 'px';
+    spotEl.style.width = (r.width + pad * 2) + 'px';
+    spotEl.style.height = (r.height + pad * 2) + 'px';
+    spotEl.style.borderRadius = Math.min(20, br + 3) + 'px';
+
+    const cx = r.left + r.width * 0.5;
+    const cy = r.top + r.height * 0.52;
+    if (!arcOverride) {
+      moveCursor(cx, cy, glideCursor);
+    }
+
+    if (s.gesture === 'arc' && typeof s.arcDest === 'function') {
+      const dest = s.arcDest();
+      arcPath.setAttribute('d', computeArcPath(cx, cy, dest.x, dest.y));
+      arcSvg.classList.add('show');
+    } else {
+      arcSvg.classList.remove('show');
+    }
+
+    const cw = cardEl.offsetWidth || 312;
+    const ch = cardEl.offsetHeight || 136;
+    const margin = 14;
+    const safeBottom = vh - 58;
+    let left = cx - cw / 2;
+    let top = r.bottom + margin;
+    if (top + ch > safeBottom) {
+      top = r.top - ch - margin;
+    }
+    if (top < 12) {
+      if (r.right + margin + cw <= vw - 12) {
+        left = r.right + margin;
+        top = Math.max(12, Math.min(safeBottom - ch, cy - ch / 2));
+      } else if (r.left - margin - cw >= 12) {
+        left = r.left - margin - cw;
+        top = Math.max(12, Math.min(safeBottom - ch, cy - ch / 2));
+      } else {
+        top = Math.max(12, Math.min(safeBottom - ch, vh - ch - 62));
+      }
+    }
+    left = Math.max(12, Math.min(vw - cw - 12, left));
+    top = Math.max(12, Math.min(safeBottom - ch, top));
+    cardEl.style.left = Math.round(left) + 'px';
+    cardEl.style.top = Math.round(top) + 'px';
+  }
+
+  function startTrackLoop() {
+    cancelAnimationFrame(rafId);
+    const tick = () => {
+      if (!active) return;
+      syncLayout(false);
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+  }
+
+  function goTo(nextIdx, autoRun) {
+    clearTimers();
+    playing = false;
+    arcOverride = false;
+    idx = Math.max(0, Math.min(STEPS.length - 1, nextIdx));
+    const s = STEPS[idx];
+    try { s.precondition(); } catch {}
+    renderCard();
+    schedule(() => {
+      if (!active) return;
+      syncLayout(true);
+      if (autoPlay || autoRun) {
+        schedule(() => {
+          if (active && autoPlay && !playing) playCurrentStep();
+        }, 620);
+      }
+    }, 60);
+  }
+
+  function playCurrentStep() {
+    if (!active || playing) return;
+    const s = STEPS[idx];
+    let el = getTargetEl();
+    if (!el) {
+      try { s.precondition(); } catch {}
+      el = getTargetEl();
+    }
+    if (!el) return;
+    playing = true;
+    renderCard();
+    const r = el.getBoundingClientRect();
+    const cx = r.left + r.width * 0.5;
+    const cy = r.top + r.height * 0.52;
+    moveCursor(cx, cy, true);
+
+    schedule(() => {
+      if (!active) return;
+      cursorEl.classList.add('pressing');
+      spawnRipple(cx, cy);
+      schedule(() => {
+        if (!active) return;
+        cursorEl.classList.remove('pressing');
+        if (s.gesture === 'arc' && typeof s.arcDest === 'function') {
+          const dest = s.arcDest();
+          arcOverride = true;
+          moveCursor(dest.x, dest.y, true);
+          schedule(() => {
+            if (!active) return;
+            spawnRipple(dest.x, dest.y);
+            try { s.action(); } catch {}
+          }, 360);
+        } else {
+          try { s.action(); } catch {}
+        }
+        schedule(() => {
+          if (!active) return;
+          playing = false;
+          arcOverride = false;
+          if (idx < STEPS.length - 1) {
+            goTo(idx + 1, autoPlay);
+          } else {
+            if (autoPlay) {
+              schedule(() => stop(), 900);
+            } else {
+              renderCard();
+            }
+          }
+        }, s.holdMs || 1100);
+      }, 170);
+    }, 280);
+  }
+
+  function toggleAutoPlay() {
+    autoPlay = !autoPlay;
+    renderCard();
+    if (autoPlay && !playing) {
+      playCurrentStep();
+    }
+  }
+
+  function onDocClick(ev) {
+    if (!active || playing) return;
+    if (cardEl && cardEl.contains(ev.target)) return;
+    if (fabEl && fabEl.contains(ev.target)) return;
+    const el = getTargetEl();
+    if (el && (ev.target === el || el.contains(ev.target))) {
+      spawnRipple(ev.clientX, ev.clientY);
+      cursorEl.classList.add('pressing');
+      schedule(() => cursorEl && cursorEl.classList.remove('pressing'), 160);
+      playing = true;
+      schedule(() => {
+        if (!active) return;
+        playing = false;
+        if (idx < STEPS.length - 1) goTo(idx + 1, autoPlay);
+        else stop();
+      }, 780);
+    }
+  }
+
+  function onKeyDown(ev) {
+    if (!active) return;
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      stop();
+    } else if (ev.key === 'ArrowRight' && !playing) {
+      if (idx < STEPS.length - 1) goTo(idx + 1);
+      else stop();
+    } else if (ev.key === 'ArrowLeft' && !playing && idx > 0) {
+      goTo(idx - 1);
+    }
+  }
+
+  function start() {
+    ensureDom();
+    if (active) return;
+    active = true;
+    autoPlay = false;
+    playing = false;
+    layer.classList.add('active');
+    renderFab();
+    notifyParent(true);
+    document.addEventListener('click', onDocClick, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    goTo(0);
+    startTrackLoop();
+  }
+
+  function stop() {
+    if (!active) return;
+    clearTimers();
+    cancelAnimationFrame(rafId);
+    active = false;
+    playing = false;
+    autoPlay = false;
+    arcOverride = false;
+    if (layer) layer.classList.remove('active');
+    if (arcSvg) arcSvg.classList.remove('show');
+    if (cursorEl) cursorEl.classList.remove('show', 'pressing', 'gliding');
+    document.removeEventListener('click', onDocClick, true);
+    document.removeEventListener('keydown', onKeyDown, true);
+    renderFab();
+    notifyParent(false);
+  }
+
+  function toggle() {
+    if (active) stop();
+    else start();
+  }
+
+  function handleMsg(action) {
+    if (action === 'start') start();
+    else if (action === 'stop') stop();
+    else if (action === 'toggle') toggle();
+  }
+
+  function onLangChange() {
+    renderFab();
+    if (active) {
+      renderCard();
+      syncLayout(false);
+    }
+  }
+
+  ensureDom();
+  window.rcTour = {
+    start,
+    stop,
+    toggle,
+    handleMsg,
+    onLangChange,
+    isActive: () => active,
+  };
+  if (!EMBED && new URLSearchParams(location.search).get('tour') !== '0') {
+    setTimeout(() => { if (!active) start(); }, 420);
+  }
+})();
 </script>
 </body>
 </html>
