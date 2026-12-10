@@ -390,6 +390,7 @@ pub struct Hello {
     pub caps: u8,
     pub quality: Quality,
     pub vdisplay: VdisplayHello,
+    pub restore_vdisplays: Vec<VdisplaySpec>,
 }
 
 fn driver_status_msg(state: DriverState) -> Msg {
@@ -625,6 +626,14 @@ async fn stream(
         }
     }
 
+    let supports_vdisplay_memory = shared_services && !read_only && hello.caps & crate::proto::CAN_VDISPLAY_MEMORY != 0;
+    let want_vdisplay_restore = shared_services
+        && !read_only
+        && !needs_private_target
+        && !rdp_active
+        && !hello.restore_vdisplays.is_empty()
+        && vdisplay.is_some();
+
     let privacy_target_id = if auto_privacy {
         if !allow_privacy {
             let reason = crate::i18n::tr("仅免确认设备可自动开启隐私屏", "Only auto-accept devices can start a private session");
@@ -702,6 +711,19 @@ async fn stream(
         // Rule 1: controller's previously viewed display on this host is still present.
         crate::monitors::set_wanted_id(&sh.monitors, Some(last_id.to_string()), false);
     } else if initial_mons.is_empty()
+        && want_vdisplay_restore
+        && init_driver_state == DriverState::Installed
+        && let Some(vd) = vdisplay.clone()
+    {
+        // Headless host: restore the first remembered display synchronously so capture can start
+        // immediately (without triggering Rule 4 auto-display); remaining slots restore async below.
+        let (cid, pname, first) = (peer_id.clone(), peer_name.clone(), vec![hello.restore_vdisplays[0]]);
+        if let Ok(out) = tokio::task::spawn_blocking(move || vd.restore_remote_displays(&cid, &pname, &first, || false)).await
+            && let Some(entry) = out.snapshot.first()
+        {
+            crate::monitors::set_wanted_id(&sh.monitors, Some(entry.id.clone()), false);
+        }
+    } else if initial_mons.is_empty()
         && !rdp_active
         && !read_only
         && init_driver_state == DriverState::Installed
@@ -752,6 +774,15 @@ async fn stream(
     let lock_keys = !read_only && hello.caps & crate::proto::CAN_LOCK_KEYS != 0;
     if lock_keys { let _ = wtx.send(Msg::LockKeysReady); }
     let _ = wtx.send(driver_status_msg(init_driver_state));
+    if supports_vdisplay_memory {
+        let initial_snap = if let Some(vd) = vdisplay.clone() {
+            let cid = peer_id.clone();
+            tokio::task::spawn_blocking(move || vd.owned_temporary_snapshot(&cid)).await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let _ = wtx.send(Msg::VdisplayMemory(crate::proto::VdisplayMemoryEvent::Snapshot(initial_snap)));
+    }
     if shared_services {
         let _ = wtx.send(Msg::GamepadDriverStatus {
             status: if crate::gamepad::driver_installed() {
@@ -783,6 +814,38 @@ async fn stream(
                 }
             }
         })?
+    };
+    let restore_task = if want_vdisplay_restore && let Some(vd) = vdisplay.clone() {
+        let (conn, wtx, sh) = (conn.clone(), wtx.clone(), sh.clone());
+        let (cid, pname, req) = (peer_id.clone(), peer_name.clone(), hello.restore_vdisplays.clone());
+        Some(tokio::spawn(async move {
+            if conn.close_reason().is_some() || sh.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let (conn_cancel, sh_cancel) = (conn.clone(), sh.clone());
+            match tokio::task::spawn_blocking(move || {
+                vd.restore_remote_displays(&cid, &pname, &req, move || {
+                    conn_cancel.close_reason().is_some() || sh_cancel.stop.load(Ordering::Relaxed)
+                })
+            }).await {
+                Ok(out) => {
+                    if conn.close_reason().is_some() || sh.stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if supports_vdisplay_memory {
+                        let _ = wtx.send(Msg::VdisplayMemory(crate::proto::VdisplayMemoryEvent::Snapshot(out.snapshot)));
+                    }
+                    if let Some(message) = out.error {
+                        let _ = wtx.send(Msg::VirtualDisplayError { message });
+                    }
+                    let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));
+                    notify_detached_monitors_changed();
+                }
+                Err(e) => log!("vdisplay: restore remembered displays task panicked: {e}"),
+            }
+        }))
+    } else {
+        None
     };
     {
         let (out, sh) = (wtx.clone(), sh.clone());
@@ -863,6 +926,7 @@ async fn stream(
         read_only,
         lock_keys,
         want_windows,
+        supports_vdisplay_memory,
     )
     .await;
     drop(parent); // revoke and close children before cleanup or any topology restore
@@ -895,6 +959,9 @@ async fn stream(
             let _ = h.join();
         }
     }).await;
+    if let Some(task) = restore_task {
+        let _ = task.await;
+    }
     result
 }
 
@@ -1152,6 +1219,7 @@ async fn control_loop(
     read_only: bool,
     lock_keys: bool,
     want_windows: bool,
+    supports_vdisplay_memory: bool,
 ) -> Result<()> {
     let init_display = *sh.display.lock().unwrap();
     let (inj_tx, inj_rx) = std::sync::mpsc::channel::<InjectCmd>();
@@ -1416,6 +1484,17 @@ async fn control_loop(
                     Ok(Ok(info)) => {
                         sh.target_window.store(0, Ordering::Release);
                         crate::monitors::set_wanted_id(&sh.monitors, Some(info.id.clone()), true);
+                        if supports_vdisplay_memory && info.kind == DisplayKind::Temporary {
+                            let _ = wtx.send(Msg::VdisplayMemory(crate::proto::VdisplayMemoryEvent::Created {
+                                id: info.id.clone(),
+                                spec: VdisplaySpec {
+                                    width: info.width,
+                                    height: info.height,
+                                    hz: info.hz,
+                                    dpi_percent: info.dpi_percent,
+                                },
+                            }));
+                        }
                         let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));
                         notify_detached_monitors_changed();
                     }
@@ -1446,7 +1525,16 @@ async fn control_loop(
                     p.close_display_if_present(&vd, &id, || close_detached_for_display(&id))
                 }).await;
                 match res {
-                    Ok(Ok(_)) => {
+                    Ok(Ok(closed)) => {
+                        if supports_vdisplay_memory
+                            && let Some(info) = closed
+                            && info.kind == DisplayKind::Temporary
+                            && matches!(&info.source, crate::vdisplay::DisplaySource::Remote { peer_id: owner, .. } if owner == &peer_id)
+                        {
+                            let _ = wtx.send(Msg::VdisplayMemory(crate::proto::VdisplayMemoryEvent::Closed {
+                                id: info.id,
+                            }));
+                        }
                         let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));
                         close_detached_for_display(&closed_id);
                         notify_detached_monitors_changed();

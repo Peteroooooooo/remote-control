@@ -1225,6 +1225,90 @@ impl VirtualDisplayManager {
         Ok(Some(removed))
     }
 
+    /// Returns live temporary displays currently owned by `peer_id`.
+    pub fn owned_temporary_snapshot(&self, peer_id: &str) -> Vec<crate::proto::VdisplayMemoryEntry> {
+        let st = self.inner.state.lock().unwrap();
+        st.displays
+            .iter()
+            .filter(|d| {
+                d.kind == DisplayKind::Temporary
+                    && matches!(&d.source, DisplaySource::Remote { peer_id: owner, .. } if owner == peer_id)
+            })
+            .take(crate::proto::MAX_REMEMBERED_VDISPLAYS)
+            .map(memory_entry_from_info)
+            .collect()
+    }
+
+    /// Restores missing remembered temporary displays for `peer_id` on reconnect,
+    /// respecting the host-wide 4-display cap without evicting existing displays.
+    pub fn restore_remote_displays(
+        &self,
+        peer_id: &str,
+        peer_name: &str,
+        requested: &[crate::proto::VdisplaySpec],
+        should_cancel: impl Fn() -> bool,
+    ) -> RestoreOutcome {
+        let req = &requested[..requested.len().min(crate::proto::MAX_REMEMBERED_VDISPLAYS)];
+        if req.is_empty() {
+            return RestoreOutcome { snapshot: self.owned_temporary_snapshot(peer_id), error: None };
+        }
+        if !vdisplay_driver::driver_installed() {
+            return RestoreOutcome {
+                snapshot: self.owned_temporary_snapshot(peer_id),
+                error: Some(crate::i18n::tr(
+                    "对方未安装虚拟屏驱动，无法恢复已记住的虚拟屏",
+                    "Virtual display driver not installed; could not restore remembered displays",
+                ).into()),
+            };
+        }
+        let plan = plan_remote_restore(&self.list(), peer_id, req, MAX_VIRTUAL_DISPLAYS);
+        let mut snapshot = plan.existing;
+        let mut matched = snapshot.iter().filter(|e| e.saved_index.is_some()).count();
+        let mut first_err: Option<String> = None;
+        for (idx, spec) in plan.to_create {
+            if should_cancel() {
+                log!("vdisplay: cancelled remaining remembered restore for {peer_name} after disconnect");
+                break;
+            }
+            match self.add_remote(peer_id, peer_name, DisplayKind::Temporary, spec.width, spec.height, spec.hz, spec.dpi_percent) {
+                Ok(info) => {
+                    let mut entry = memory_entry_from_info(&info);
+                    entry.saved_index = Some(idx);
+                    snapshot.push(entry);
+                    matched += 1;
+                }
+                Err(e) => {
+                    log!("vdisplay: failed to restore remembered slot {idx} for {peer_name}: {e:#}");
+                    first_err.get_or_insert_with(|| format!("{e:#}"));
+                }
+            }
+        }
+        let error = if matched < req.len() {
+            if plan.skipped_due_to_limit > 0 && first_err.is_none() {
+                Some(format!(
+                    "{} {matched}/{}",
+                    crate::i18n::tr("虚拟屏名额不足，已恢复", "Virtual display limit reached; restored"),
+                    req.len(),
+                ))
+            } else if let Some(err) = first_err {
+                Some(format!(
+                    "{} {matched}/{} ({err})",
+                    crate::i18n::tr("部分虚拟屏未能恢复，已恢复", "Restored"),
+                    req.len(),
+                ))
+            } else {
+                Some(format!(
+                    "{} {matched}/{}",
+                    crate::i18n::tr("已恢复虚拟屏", "Restored virtual displays"),
+                    req.len(),
+                ))
+            }
+        } else {
+            None
+        };
+        RestoreOutcome { snapshot, error }
+    }
+
     /// Cancels the 2-minute deletion grace timer for all temporary/auto displays owned by `peer_id`.
     pub fn on_peer_connected(&self, peer_id: &str) {
         let mut changed = false;
@@ -1427,6 +1511,89 @@ fn next_free_persistent_slot(
     (1..=MAX_VIRTUAL_DISPLAYS as u8).find(|s| {
         !displays.iter().any(|d| d.slot == *s) && !saved.iter().any(|d| d.slot == *s)
     })
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RestoreOutcome {
+    pub snapshot: Vec<crate::proto::VdisplayMemoryEntry>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RestorePlan {
+    existing: Vec<crate::proto::VdisplayMemoryEntry>,
+    to_create: Vec<(u8, crate::proto::VdisplaySpec)>,
+    skipped_due_to_limit: usize,
+}
+
+fn memory_entry_from_info(d: &VirtualDisplayInfo) -> crate::proto::VdisplayMemoryEntry {
+    crate::proto::VdisplayMemoryEntry {
+        id: d.id.clone(),
+        spec: crate::proto::VdisplaySpec {
+            width: d.width,
+            height: d.height,
+            hz: d.hz,
+            dpi_percent: d.dpi_percent,
+        },
+        saved_index: None,
+    }
+}
+
+fn plan_remote_restore(
+    displays: &[VirtualDisplayInfo],
+    peer_id: &str,
+    requested: &[crate::proto::VdisplaySpec],
+    max_total: usize,
+) -> RestorePlan {
+    let mut existing: Vec<crate::proto::VdisplayMemoryEntry> = displays
+        .iter()
+        .filter(|d| {
+            d.kind == DisplayKind::Temporary
+                && matches!(&d.source, DisplaySource::Remote { peer_id: owner, .. } if owner == peer_id)
+        })
+        .take(crate::proto::MAX_REMEMBERED_VDISPLAYS)
+        .map(memory_entry_from_info)
+        .collect();
+    let req = &requested[..requested.len().min(crate::proto::MAX_REMEMBERED_VDISPLAYS)];
+    let mut matched_req = vec![false; req.len()];
+
+    // Pass 1: exact (w, h, hz, dpi_percent) match.
+    for (i, want) in req.iter().enumerate() {
+        if let Some(entry) = existing.iter_mut().find(|e| e.saved_index.is_none() && e.spec == *want) {
+            entry.saved_index = Some(i as u8);
+            matched_req[i] = true;
+        }
+    }
+    // Pass 2: fallback (w, h, hz) match when Windows clamped the requested DPI.
+    for (i, want) in req.iter().enumerate() {
+        if matched_req[i] {
+            continue;
+        }
+        if let Some(entry) = existing.iter_mut().find(|e| {
+            e.saved_index.is_none()
+                && e.spec.width == want.width
+                && e.spec.height == want.height
+                && e.spec.hz == want.hz
+        }) {
+            entry.saved_index = Some(i as u8);
+            matched_req[i] = true;
+        }
+    }
+
+    let free_slots = max_total.saturating_sub(displays.len());
+    let mut to_create = Vec::new();
+    let mut skipped_due_to_limit = 0;
+    for (i, want) in req.iter().enumerate() {
+        if matched_req[i] {
+            continue;
+        }
+        if to_create.len() < free_slots {
+            to_create.push((i as u8, *want));
+        } else {
+            skipped_due_to_limit += 1;
+        }
+    }
+    RestorePlan { existing, to_create, skipped_due_to_limit }
 }
 
 fn next_free_remote_slot(
@@ -3864,6 +4031,54 @@ mod tests {
         assert_eq!(reloaded.displays[0].slot, 1);
         assert_eq!(reloaded.displays[1].slot, 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_remote_restore_fills_missing_slots_and_respects_cap() {
+        let mk = |slot: u8, id: &str, kind: DisplayKind, source: DisplaySource, w: u16, h: u16, hz: u16, dpi: u16| VirtualDisplayInfo {
+            slot,
+            id: id.into(),
+            guid: GUID::from_u128(slot as u128),
+            device_name: format!(r"\\.\DISPLAY{slot}"),
+            adapter_luid: LUID::default(),
+            target_id: slot as u32,
+            width: w,
+            height: h,
+            hz,
+            dpi_percent: dpi,
+            kind,
+            source,
+            peer_slot: slot.saturating_sub(1),
+            expires_at: None,
+        };
+        let peer_a = || DisplaySource::Remote { peer_id: "peer-a".into(), peer_name: "A".into() };
+        let peer_b = || DisplaySource::Remote { peer_id: "peer-b".into(), peer_name: "B".into() };
+        let spec_a = crate::proto::VdisplaySpec { width: 2560, height: 1440, hz: 120, dpi_percent: 125 };
+        let spec_b = crate::proto::VdisplaySpec { width: 1920, height: 1080, hz: 60, dpi_percent: 100 };
+        let spec_c = crate::proto::VdisplaySpec { width: 1280, height: 720, hz: 60, dpi_percent: 100 };
+
+        // 2 alive (one with clamped DPI 100 vs saved 125) out of 3 remembered -> only create the 3rd.
+        let displays = vec![
+            mk(1, "d1", DisplayKind::Temporary, peer_a(), 2560, 1440, 120, 100),
+            mk(2, "d2", DisplayKind::Temporary, peer_a(), 1920, 1080, 60, 100),
+        ];
+        let plan = plan_remote_restore(&displays, "peer-a", &[spec_a, spec_b, spec_c], MAX_VIRTUAL_DISPLAYS);
+        assert_eq!(plan.existing.len(), 2);
+        assert_eq!(plan.existing[0].saved_index, Some(0));
+        assert_eq!(plan.existing[1].saved_index, Some(1));
+        assert_eq!(plan.to_create, vec![(2, spec_c)]);
+        assert_eq!(plan.skipped_due_to_limit, 0);
+
+        // Host-wide cap: 2 persistent + 1 other peer = 3 occupied -> only 1 free slot, never evict.
+        let busy = vec![
+            mk(1, "p1", DisplayKind::Persistent, DisplaySource::Local, 1920, 1080, 60, 100),
+            mk(2, "p2", DisplayKind::Persistent, DisplaySource::Local, 1920, 1080, 60, 100),
+            mk(3, "b1", DisplayKind::Temporary, peer_b(), 1920, 1080, 60, 100),
+        ];
+        let plan = plan_remote_restore(&busy, "peer-a", &[spec_a, spec_b, spec_c], MAX_VIRTUAL_DISPLAYS);
+        assert!(plan.existing.is_empty());
+        assert_eq!(plan.to_create, vec![(0, spec_a)]);
+        assert_eq!(plan.skipped_due_to_limit, 2);
     }
 
     #[test]
