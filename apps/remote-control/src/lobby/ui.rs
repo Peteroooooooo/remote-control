@@ -38,6 +38,55 @@ use crate::{
     theme::{self, ThemePref},
 };
 
+enum RemoteUpdateReply<'a> {
+    Updating(&'a str),
+    UpToDate(&'a str),
+    Unknown,
+}
+
+fn remote_update_reply(body: &str) -> RemoteUpdateReply<'_> {
+    match body.trim().split_once('\t') {
+        Some(("updating", version)) if !version.trim().is_empty() => RemoteUpdateReply::Updating(version.trim()),
+        Some(("up_to_date", version)) if !version.trim().is_empty() => RemoteUpdateReply::UpToDate(version.trim()),
+        _ => RemoteUpdateReply::Unknown,
+    }
+}
+
+fn confirms_remote_version(config: &str, target: &str) -> bool {
+    config.lines().any(|line| {
+        line.strip_prefix("version=").is_some_and(|v| {
+            v.trim().trim_start_matches('v') == target.trim_start_matches('v')
+        })
+    })
+}
+
+fn verify_remote_versions(backend: &Backend, pending: &mut Vec<(EndpointId, String)>) {
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while !pending.is_empty() && Instant::now() < deadline {
+        pending.retain(|(id, version)| {
+            Instant::now() >= deadline
+                || !backend.request(&format!("admin-get-config\t{id}"))
+                    .is_ok_and(|config| confirms_remote_version(&config, version))
+        });
+        if !pending.is_empty() {
+            std::thread::sleep(Duration::from_secs(3).min(deadline.saturating_duration_since(Instant::now())));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn remote_update_replies_require_a_running_target_version() {
+    assert!(matches!(remote_update_reply("updating\t1.2.9"), RemoteUpdateReply::Updating("1.2.9")));
+    assert!(matches!(remote_update_reply("up_to_date\t1.2.9"), RemoteUpdateReply::UpToDate("1.2.9")));
+    for unknown in ["unknown\tclosed", "updating", "updating\t ", "anything"] {
+        assert!(matches!(remote_update_reply(unknown), RemoteUpdateReply::Unknown));
+    }
+    assert!(confirms_remote_version("version=1.2.9\nservice=1\n", "v1.2.9"));
+    assert!(!confirms_remote_version("version=1.2.8\n", "1.2.9"));
+    assert!(!confirms_remote_version("next_version=1.2.9\n", "1.2.9"));
+}
+
 const fn hex(c: u32) -> Color32 {
     Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
 }
@@ -6112,34 +6161,46 @@ impl App {
         std::thread::spawn(move || {
             let res = b.request(&format!("admin-trigger-update\t{id}"));
             let (tone, text) = match res {
-                Ok(body) => {
-                    let line = body.trim();
-                    if let Some(ver) = line.strip_prefix("updating\t") {
+                Ok(body) => match remote_update_reply(&body) {
+                    RemoteUpdateReply::Updating(ver) => {
                         let t = if is_en() {
-                            format!("\"{name}\" is updating to v{ver} and will reconnect automatically")
+                            format!("\"{name}\" is updating to v{ver}; checking the running version…")
                         } else {
-                            format!("「{name}」正在更新至 v{ver}，完成后将自动恢复在线")
+                            format!("「{name}」正在更新至 v{ver}，等待确认运行版本…")
                         };
-                        (Tone::Ok, t)
-                    } else if let Some(ver) = line.strip_prefix("up_to_date\t") {
-                        let t = if is_en() {
-                            format!("\"{name}\" is already up to date (v{ver})")
+                        Self::push_admin_event(&events, &ctx, RemoteAdminEvent::Toast { tone: Tone::Info, text: t });
+                        let mut pending = vec![(id, ver.to_string())];
+                        verify_remote_versions(&b, &mut pending);
+                        if pending.is_empty() {
+                            (Tone::Ok, if is_en() {
+                                format!("\"{name}\" is now running v{ver}")
+                            } else {
+                                format!("「{name}」已升级至 v{ver}")
+                            })
                         } else {
-                            format!("「{name}」已是最新版本（v{ver}）")
-                        };
-                        (Tone::Info, t)
-                    } else {
-                        (Tone::Ok, format!("「{name}」: {line}"))
+                            (Tone::Info, if is_en() {
+                                format!("Update result for \"{name}\" is not confirmed yet (target v{ver})")
+                            } else {
+                                format!("「{name}」升级结果尚未确认（目标 v{ver}）")
+                            })
+                        }
                     }
-                }
-                Err(e) => {
-                    let t = if is_en() {
-                        format!("Remote update for \"{name}\" failed: {e:#}")
+                    RemoteUpdateReply::UpToDate(ver) => (Tone::Info, if is_en() {
+                        format!("\"{name}\" is already up to date (v{ver})")
                     } else {
-                        format!("「{name}」远程升级失败：{e:#}")
-                    };
-                    (Tone::Warn, t)
-                }
+                        format!("「{name}」已是最新版本（v{ver}）")
+                    }),
+                    RemoteUpdateReply::Unknown => (Tone::Info, if is_en() {
+                        format!("Update result for \"{name}\" is unknown; check its version when it is online")
+                    } else {
+                        format!("「{name}」升级结果未确认，请在设备上线后查看版本")
+                    }),
+                },
+                Err(e) => (Tone::Warn, if is_en() {
+                    format!("Remote update for \"{name}\" failed: {e:#}")
+                } else {
+                    format!("「{name}」远程升级失败：{e:#}")
+                }),
             };
             Self::push_admin_event(&events, &ctx, RemoteAdminEvent::Toast { tone, text });
         });
@@ -6161,21 +6222,29 @@ impl App {
         let events = self.admin_events.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let mut ok = 0usize;
+            let mut pending = Vec::new();
             let mut up_to_date = 0usize;
             let mut failed = 0usize;
+            let mut unknown = 0usize;
             for (id, _) in targets {
                 match b.request(&format!("admin-trigger-update\t{id}")) {
-                    Ok(body) if body.trim().starts_with("up_to_date\t") => up_to_date += 1,
-                    Ok(_) => ok += 1,
+                    Ok(body) => match remote_update_reply(&body) {
+                        RemoteUpdateReply::Updating(ver) => pending.push((id, ver.to_string())),
+                        RemoteUpdateReply::UpToDate(_) => up_to_date += 1,
+                        RemoteUpdateReply::Unknown => unknown += 1,
+                    },
                     Err(_) => failed += 1,
                 }
             }
-            let tone = if failed > 0 && ok == 0 { Tone::Warn } else { Tone::Ok };
+            let accepted = pending.len();
+            verify_remote_versions(&b, &mut pending);
+            let updated = accepted - pending.len();
+            unknown += pending.len();
+            let tone = if failed > 0 { Tone::Warn } else if unknown > 0 { Tone::Info } else { Tone::Ok };
             let text = if is_en() {
-                format!("Batch update: {ok} updating, {up_to_date} up to date, {failed} failed")
+                format!("Batch update: {updated} updated, {up_to_date} up to date, {unknown} unconfirmed, {failed} failed")
             } else {
-                format!("批量升级完成：{ok} 台更新中，{up_to_date} 台已是最新，{failed} 台失败")
+                format!("批量升级：{updated} 台已升级，{up_to_date} 台已是最新，{unknown} 台未确认，{failed} 台失败")
             };
             Self::push_admin_event(&events, &ctx, RemoteAdminEvent::Toast { tone, text });
         });
