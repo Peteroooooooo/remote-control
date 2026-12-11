@@ -572,6 +572,8 @@ class RcViewModel : ViewModel(), NativeCallback {
                 sessionMessage = "正在连接 ${device.name}…",
                 phoneSpec = phoneSpec,
                 quality = devQuality,
+                // The host's Info says for sure; until then, what it was last time (no Windows UI flash for a Mac).
+                hostMac = appContext?.let { loadHostMacHint(it, device.id) } ?: false,
             )
         }
         _liveStats.value = LiveStats()
@@ -671,6 +673,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     fun openCreateVirtualDisplay(forNoDisplay: Boolean = false) {
+        if (_ui.value.hostMac) return // A Mac host has no virtual displays.
         _ui.update {
             it.copy(
                 createDisplayOpen = true,
@@ -749,7 +752,8 @@ class RcViewModel : ViewModel(), NativeCallback {
     fun togglePrivacyScreen() {
         val st = _ui.value
         if (!st.privacyAllowed || st.pendingPrivacy != null) return
-        if (!st.privacyScreen && st.vdriverStatus != VDRIVER_INSTALLED) {
+        // A Mac host reports no virtual display driver, but its privacy cover works without one.
+        if (!st.privacyScreen && st.vdriverStatus != VDRIVER_INSTALLED && !st.hostMac) {
             openCreateVirtualDisplay(forNoDisplay = false)
             return
         }
@@ -1343,6 +1347,7 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     private fun maybeAutoOpenNoDisplay(st: RcUiState): RcUiState {
         val shouldOpen = st.sessionPhase == SessionPhase.Connected &&
+            !st.hostMac &&
             st.hintCode == HINT_NO_DISPLAY &&
             st.vdriverStatus == VDRIVER_INSTALLED &&
             !st.vdisplayPref.hasAuto &&
@@ -1645,6 +1650,20 @@ class RcViewModel : ViewModel(), NativeCallback {
     override fun onHostMac(sessionToken: Long, mac: Boolean) {
         if (sessionGen.get() != sessionToken) return
         _ui.update { if (sessionGen.get() == sessionToken && it.hostMac != mac) it.copy(hostMac = mac) else it }
+        val devId = _ui.value.activeDevice?.id
+        val ctx = appContext
+        if (sessionGen.get() == sessionToken && !devId.isNullOrEmpty() && ctx != null) saveHostMacHint(ctx, devId, mac)
+    }
+
+    /** Whether this device was a Mac host last time (`host_mac_<id>`; only Macs are stored). */
+    private fun loadHostMacHint(ctx: Context, deviceId: String): Boolean =
+        ctx.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE).getBoolean(HOST_MAC_PREFIX + deviceId, false)
+
+    private fun saveHostMacHint(ctx: Context, deviceId: String, mac: Boolean) {
+        val sp = ctx.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+        val key = HOST_MAC_PREFIX + deviceId
+        if (sp.getBoolean(key, false) == mac) return
+        if (mac) sp.edit().putBoolean(key, true).apply() else sp.edit().remove(key).apply()
     }
 
     override fun onRelativeMouse(sessionToken: Long, active: Boolean) {
@@ -2060,6 +2079,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     companion object {
         private const val TAG = "RcViewModel"
         private const val SETTINGS_PREFS = "rc_settings"
+        private const val HOST_MAC_PREFIX = "host_mac_"
         private const val QUALITY_PREFS = "rc_quality_prefs"
         const val MAX_NAME_LEN = 32
         private const val NETWORK_SETTLE_MS = 1000L

@@ -1058,8 +1058,9 @@ internal fun ControlCenterGuidePage(
     onBack: () -> Unit,
     onReplayTouchDemo: () -> Unit,
     onResetGuide: () -> Unit,
+    macHost: Boolean = false,
 ) {
-    val sections = GuideCatalog.guideSections(activeMode, isEn)
+    val sections = if (macHost) macGuideSections(activeMode, isEn) else GuideCatalog.guideSections(activeMode, isEn)
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
