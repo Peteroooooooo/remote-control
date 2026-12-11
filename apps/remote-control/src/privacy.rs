@@ -678,6 +678,7 @@ impl PrivacyController {
         drop(pause);
         self.clear_recovery_file();
         *self.inner.recovery.lock().unwrap() = None;
+        if let Some(vd) = &self.inner.vdisplay { vd.resume_idle_expiry(); }
         self.restore_idle_dpi_locked();
         desktop_icons::schedule_restore_when_unlocked(recovered_icons, true);
         Ok(())
@@ -1117,6 +1118,7 @@ impl PrivacyController {
 
         self.clear_recovery_file();
         *self.inner.recovery.lock().unwrap() = None;
+        if let Some(vd) = &self.inner.vdisplay { vd.resume_idle_expiry(); }
         self.restore_idle_dpi_locked();
         desktop_icons::schedule_restore_when_unlocked(active.icon_snap.take(), true);
 

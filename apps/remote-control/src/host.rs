@@ -180,6 +180,10 @@ impl PeerSessions {
 
 static PEER_SESSIONS: std::sync::Mutex<PeerSessions> = std::sync::Mutex::new(PeerSessions::new());
 
+pub(crate) fn peer_has_desktop(peer: &str) -> bool {
+    PEER_SESSIONS.lock().unwrap().active.iter().any(|(_, p, _)| p == peer)
+}
+
 pub(crate) fn peer_has_primary(peer: &str) -> bool {
     PEER_SESSIONS.lock().unwrap().active.iter().any(|(_, p, main)| *main && p == peer)
 }
