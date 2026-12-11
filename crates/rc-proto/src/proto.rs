@@ -8,11 +8,16 @@
 //! 80-89 audio, 90-99 gamepad.
 
 use anyhow::{Result, bail};
+use std::net::{IpAddr, SocketAddr};
 
 /// 3: the hello carries a device proof; the host may ask its user first.
 pub const ALPN: &[u8] = b"rc/desktop/3";
 /// Meeting between the cores of two devices (`Msg::MeetHi` and its answers).
 pub const MEET_ALPN: &[u8] = b"rc/meet/1";
+
+/// Maximum number of unverified WAN hints in an optional Meet trailer.
+pub const MAX_MEET_WAN_CANDIDATES: usize = 4;
+const MEET_WAN_V1: &[u8; 3] = b"WA\x01";
 
 pub const EVENT_NONE: u8 = 0;
 /// I put you in my device list.
@@ -34,6 +39,12 @@ pub const REFUSE_CODE_EXPIRED: u8 = 3;
 pub const REFUSE_CODE_USED: u8 = 4;
 /// The code was revoked, or its sender restarted since.
 pub const REFUSE_CODE_UNKNOWN: u8 = 5;
+/// The batch enrollment code has expired.
+pub const REFUSE_BATCH_EXPIRED: u8 = 6;
+/// The batch enrollment code has reached its maximum device count.
+pub const REFUSE_BATCH_FULL: u8 = 7;
+/// The batch enrollment code was revoked or does not match the active slot.
+pub const REFUSE_BATCH_INVALID: u8 = 8;
 
 /// Application close codes on the desktop connection (0 is a normal end).
 /// The host has not met the viewer (no connection code, not on its LAN, not
@@ -56,6 +67,8 @@ pub const CLOSE_NO_DIRECT: u32 = 8;
 pub const CLOSE_DISCONNECTED: u32 = 9;
 /// The host node is handing off to/from the background service and will be back shortly.
 pub const CLOSE_HANDOFF: u32 = 10;
+/// A pinned display disappeared or cannot be shown (including privacy mode).
+pub const CLOSE_DISPLAY_UNAVAILABLE: u32 = 11;
 
 
 /// Largest control message accepted. Bulk data (clipboard) goes on its own streams.
@@ -84,6 +97,25 @@ pub const CAN_HEVC444: u8 = 2;
 /// Viewer never consumes host window list/thumbnails (desktop PC viewer);
 /// host skips spawning `watch_windows` entirely.
 pub const CAN_NO_WINDOWS: u8 = 4;
+/// Role request for an already-authorized extra display: video and keyboard/mouse
+/// only. The primary viewer owns the device's audio, clipboard and gamepad.
+pub const CAN_DETACHED_DISPLAY: u8 = 8;
+/// Viewer can receive an explicit, session-bound headless privacy pop-out grant.
+pub const CAN_PRIVATE_POPOUT: u8 = 16;
+/// This viewer understands the host-to-viewer RelativeMouse hint (tag 35).
+pub const CAN_RELATIVE_MOUSE: u8 = 32;
+/// Interactive Windows viewer supports LockKeysReady / LockKeys (tags 46/47).
+pub const CAN_LOCK_KEYS: u8 = 64;
+/// Viewer accepts a snapshot and acknowledgements for its own temporary displays.
+pub const CAN_VDISPLAY_MEMORY: u8 = 128;
+pub const MAX_REMEMBERED_VDISPLAYS: usize = 4;
+/// Info.streaming flags byte: this host understands CAN_DETACHED_DISPLAY.
+pub const INFO_DETACHED_DISPLAY_SUPPORTED: u8 = 4;
+pub const INFO_PRIVATE_PRIMARY_SWITCH: u8 = 8;
+/// A writable host session accepting native touch frames (tag 48).
+pub const INFO_MULTI_TOUCH_SUPPORTED: u8 = 16;
+/// The host is a Mac (see `Streaming::host_mac`).
+pub const INFO_HOST_MAC: u8 = 32;
 
 /// `Msg::WatchWindows` modes: off, window list + icons only, or full (with live thumbnails).
 pub const WIN_WATCH_OFF: u8 = 0;
@@ -163,7 +195,7 @@ pub struct Quality {
 }
 
 impl Quality {
-    fn write(&self, w: &mut W) {
+    fn write(&self, w: &mut W<'_>) {
         w.u16(self.fit_w)
             .u16(self.fit_h)
             .u16(self.short)
@@ -195,10 +227,69 @@ pub struct Streaming {
     /// Both ends can do 4:4:4 (the menu offers it).
     pub can444: bool,
     pub yuv444: bool,
-    /// The host is a Mac: it turns the PC keys it gets into Mac keys by what
-    /// they do (Ctrl is ⌘ Command, Win is ⌃ Control), so a Mac viewer sends
-    /// its ⌘ as Ctrl and gets ⌘ there. Older viewers ignore it.
+    /// False on legacy hosts; do not launch a detached display without this bit.
+    pub detached_display_supported: bool,
+    pub private_primary_switch: bool,
+    pub multi_touch_supported: bool,
+    /// The host is a Mac (INFO_HOST_MAC): it turns the PC keys it gets into Mac
+    /// keys by what they do (Ctrl is ⌘ Command, Win is ⌃ Control), so a Mac
+    /// viewer sends its ⌘ as Ctrl and gets ⌘ there; viewers also show the Mac
+    /// controls (keyboard, shortcuts) instead of the Windows ones. Older viewers
+    /// ignore it.
     pub host_mac: bool,
+}
+
+pub const MAX_TOUCH_CONTACTS: usize = 10;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TouchPhase {
+    Down = 1,
+    Move = 2,
+    Up = 3,
+    Cancel = 4,
+}
+
+impl TryFrom<u8> for TouchPhase {
+    type Error = anyhow::Error;
+    fn try_from(phase: u8) -> Result<Self> {
+        Ok(match phase {
+            1 => Self::Down,
+            2 => Self::Move,
+            3 => Self::Up,
+            4 => Self::Cancel,
+            _ => bail!("invalid touch phase {phase}"),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TouchContact {
+    pub id: u8,
+    pub phase: TouchPhase,
+    pub x: u16,
+    pub y: u16,
+}
+
+/// All active fingers plus fingers released/canceled in this sample. Empty cancels all.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TouchFrame(Vec<TouchContact>);
+
+impl TouchFrame {
+    pub fn new(contacts: Vec<TouchContact>) -> Result<Self> {
+        let mut seen = 0u16;
+        for c in &contacts {
+            if usize::from(c.id) >= MAX_TOUCH_CONTACTS || seen & (1 << c.id) != 0 {
+                bail!("invalid or repeated touch slot {}", c.id);
+            }
+            seen |= 1 << c.id;
+        }
+        Ok(Self(contacts))
+    }
+
+    pub fn contacts(&self) -> &[TouchContact] {
+        &self.0
+    }
 }
 
 /// `AudioCfg::host_volume` sentinel: leave the host's speaker volume untouched
@@ -308,8 +399,22 @@ pub struct VdisplaySpec {
     pub dpi_percent: u16,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VdisplayMemoryEntry {
+    pub id: String,
+    pub spec: VdisplaySpec,
+    pub saved_index: Option<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VdisplayMemoryEvent {
+    Snapshot(Vec<VdisplayMemoryEntry>),
+    Created { id: String, spec: VdisplaySpec },
+    Closed { id: String },
+}
+
 impl VdisplaySpec {
-    fn write(&self, w: &mut W) {
+    fn write(&self, w: &mut W<'_>) {
         w.u16(self.width).u16(self.height).u16(self.hz).u16(self.dpi_percent);
     }
 
@@ -336,13 +441,18 @@ pub struct VdisplayHello {
 }
 
 impl VdisplayHello {
-    fn write(&self, w: &mut W) {
+    fn write(&self, w: &mut W<'_>, restore: &[VdisplaySpec]) {
         self.auto_spec.write(w);
         w.u8(self.auto_mode);
         self.saved_spec.write(w);
         w.str(&self.last_display_id).u8(self.read_only as u8);
-        if self.auto_privacy {
-            w.u8(1);
+        if self.auto_privacy || !restore.is_empty() {
+            // v1.2.9 reads the first optional byte as auto_privacy, even in a new hello.
+            w.u8(self.auto_privacy as u8);
+        }
+        if !restore.is_empty() {
+            w.u8(restore.len().min(MAX_REMEMBERED_VDISPLAYS) as u8);
+            for spec in restore.iter().take(MAX_REMEMBERED_VDISPLAYS) { spec.write(w); }
         }
     }
 
@@ -363,6 +473,9 @@ impl VdisplayHello {
         })
     }
 }
+
+/// Windows per-monitor scale steps, ordered by DisplayConfigDpiGet relative index.
+pub const DPI_SCALE_STEPS: &[u16] = &[100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
 
 /// One of the host's displays, as placed on its virtual desktop.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -386,6 +499,10 @@ pub struct MonitorDesc {
     pub kind: u8,
     /// 1-based virtual display slot (`虚拟屏 1`, ...); 0 for physical displays.
     pub slot: u8,
+    /// Effective Windows scale and range; zero means unavailable.
+    pub dpi_percent: u16,
+    pub dpi_min_percent: u16,
+    pub dpi_max_percent: u16,
 }
 
 /// One visible top-level window running on the host desktop.
@@ -410,6 +527,9 @@ pub enum Msg {
     /// device proof when the viewer connects with a session key of its own
     /// (see `ident`), empty when it connects with its device key.
     Hello { caps: u8, proof: String, quality: Quality, vdisplay: VdisplayHello },
+    HelloWithVdisplayMemory { caps: u8, proof: String, quality: Quality, vdisplay: VdisplayHello, restore_vdisplays: Vec<VdisplaySpec> },
+    /// Distinct first message: even a legacy host predating detached displays must refuse, never start ordinary capture.
+    PrivateHello { caps: u8, proof: String, quality: Quality, vdisplay: VdisplayHello, grant: String },
     /// Viewer -> host: the picture should be like this from now on.
     Quality(Quality),
     /// Host -> viewer: the host's user is being asked to allow this session.
@@ -425,10 +545,16 @@ pub enum Msg {
     Wheel { delta: i16, horizontal: bool },
     /// Set-1 scan code; 0xE0xx for extended keys.
     Key { scan: u16, down: bool },
+    /// Host -> capable viewer, after accepting interactive input on this connection.
+    LockKeysReady,
+    /// Viewer -> host: desired toggles (Caps=1, Num=2, Scroll=4), not key presses.
+    LockKeys { mask: u8 },
     /// Viewer -> host: direct UTF-8 text input (Chinese/voice IME), injected via KEYEVENTF_UNICODE.
     TextInput { text: String },
     /// Viewer -> host: stylus/pen input (`phase`: 0 hover, 1 down, 2 move, 3 up, 4 cancel).
     Pen { phase: u8, x: u16, y: u16, pressure: u16, tilt_x: i8, tilt_y: i8, flags: u8 },
+    /// Viewer -> host on the reliable control stream, only when Info advertises support.
+    TouchFrame(TouchFrame),
     /// Viewer -> host: external physical mouse relative motion.
     MouseDelta { dx: i16, dy: i16 },
     /// Viewer lost focus: let go of every key and button.
@@ -456,6 +582,9 @@ pub enum Msg {
     CursorMeta { kind: u8 },
     /// Host -> viewer: host physical cursor moved locally on the streamed display (`0..=65535`).
     CursorPos { visible: bool, x: u16, y: u16 },
+    /// Host -> viewer: host detected a foreground pointer-locked/confined hidden cursor
+    /// on the streamed display (`true` enter relative mouse, `false` exit).
+    RelativeMouse { active: bool },
     /// Either way: the sender's clipboard changed (its copy `seq`, made after
     /// hearing of the receiver's copy `seen`); the data follows on its own stream.
     ClipOffer { seq: u32, seen: u32, format: u8, bytes: u32 },
@@ -463,12 +592,12 @@ pub enum Msg {
     /// reachable (my home relay), the token of the other side's connection
     /// code if I am redeeming one, a change to its place in my device
     /// list (`meet::EVENT_*`), what I am (`PLATFORM_*`), and optional hardware
-    /// form factor (`FORM_*`, trailing byte ignored by older peers).
-    MeetHi { name: String, home: String, token: Option<[u8; 8]>, event: u8, platform: u8, form: u8, version: String },
+    /// form factor, version and unverified direct WAN candidates (optional trailer).
+    MeetHi { name: String, home: String, token: Option<[u8; 8]>, event: u8, platform: u8, form: u8, version: String, direct_wan_candidates: Vec<SocketAddr> },
     /// The answer: the other side knows me, where I stand in its device
     /// list (`meet::EVENT_*`, as in a hello), what it is (`PLATFORM_*`), and
-    /// optional hardware form factor (`FORM_*`, trailing byte ignored by older peers).
-    MeetWelcome { name: String, home: String, event: u8, platform: u8, form: u8, version: String },
+    /// the same optional form, version and direct WAN candidates as a hello.
+    MeetWelcome { name: String, home: String, event: u8, platform: u8, form: u8, version: String, direct_wan_candidates: Vec<SocketAddr> },
     /// The answer: it does not (`meet::REFUSE_*`).
     MeetRefuse { reason: u8 },
     /// On the meet ALPN, from an `auto_accept`-authorized controller: remote
@@ -476,6 +605,10 @@ pub enum Msg {
     AdminReq { kind: u8, payload: String },
     /// Answer to `AdminReq`.
     AdminResp { ok: bool, payload: String },
+    /// On the meet ALPN: a controlled host enrolling itself with a controller's
+    /// reusable batch enrollment code (`rcb1…`). The controller replies with
+    /// `MeetWelcome` or `MeetRefuse` (`REFUSE_BATCH_*`).
+    BatchEnroll { name: String, home: String, token: [u8; 16], platform: u8, form: u8, version: String },
     /// Host -> viewer, on connect and whenever the displays or the streamed one
     /// change: all displays, left to right, and the index of the streamed one.
     Monitors { list: Vec<MonitorDesc>, current: u8 },
@@ -499,6 +632,9 @@ pub enum Msg {
     VirtualDisplayDriverStatus { status: u8, error: String },
     /// Host -> controller: user-visible error from virtual display creation/removal.
     VirtualDisplayError { message: String },
+    /// Viewer -> host: per-monitor Windows scale. Zero restores the physical screen baseline.
+    SetMonitorDpi { monitor_id: String, dpi_percent: u16 },
+    VdisplayMemory(VdisplayMemoryEvent),
     /// Host -> viewer: why there is no picture now, or what did not work
     /// (`HINT_*`); `HINT_NONE` when the picture is back.
     Hint { what: u8 },
@@ -524,6 +660,8 @@ pub enum Msg {
     SetPrivacyScreen { on: bool },
     /// Host -> viewer: current privacy screen active state, optional error message, and whether this peer is allowed to toggle it.
     PrivacyScreenState { on: bool, error: String, allowed: bool },
+    /// Sent only to capable, authenticated parent windows, never to legacy viewers.
+    PrivatePopout { grant: String, primary: String },
     /// Viewer -> host: whether to automatically lock the host workstation when this session disconnects (auto-accept devices only).
     SetLockOnDisconnect { on: bool },
     /// Viewer -> host: canonical XInput gamepad state snapshot (14-byte payload).
@@ -616,9 +754,9 @@ pub struct GamepadState {
     pub ry: i16,
 }
 
-struct W(Vec<u8>);
+struct W<'a>(&'a mut Vec<u8>);
 
-impl W {
+impl W<'_> {
     fn u8(&mut self, v: u8) -> &mut Self {
         self.0.push(v);
         self
@@ -711,6 +849,56 @@ pub fn form_from_word(w: &str) -> u8 {
     }
 }
 
+/// Older decoders stop after version. When writing a trailer, explicitly
+/// emit both preceding fields even if they are unknown or empty.
+fn write_meet_tail(w: &mut W<'_>, form: u8, version: &str, candidates: &[SocketAddr]) {
+    if form != FORM_UNKNOWN || !version.is_empty() || !candidates.is_empty() {
+        w.u8(form);
+    }
+    if !version.is_empty() || !candidates.is_empty() {
+        w.str(version);
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    let n = candidates.len().min(MAX_MEET_WAN_CANDIDATES);
+    w.0.extend_from_slice(MEET_WAN_V1);
+    w.u8(n as u8);
+    for addr in &candidates[..n] {
+        match addr.ip() {
+            IpAddr::V4(ip) => w.u8(4).0.extend_from_slice(&ip.octets()),
+            IpAddr::V6(ip) => w.u8(6).0.extend_from_slice(&ip.octets()),
+        }
+        w.u16(addr.port());
+    }
+}
+
+fn read_meet_tail(r: &mut R<'_>) -> (String, Vec<SocketAddr>) {
+    let Ok(version) = r.str() else { return (String::new(), Vec::new()) };
+    let hints = r.0.strip_prefix(MEET_WAN_V1).and_then(read_meet_wan_v1).unwrap_or_default();
+    (version, hints)
+}
+
+// Ignore unknown/malformed optional trailers, not an otherwise valid Meet.
+// These are only hints: callers still decide whether and where to try them.
+fn read_meet_wan_v1(bytes: &[u8]) -> Option<Vec<SocketAddr>> {
+    let mut r = R(bytes);
+    let n = usize::from(r.u8().ok()?);
+    if n > MAX_MEET_WAN_CANDIDATES {
+        return None;
+    }
+    let mut addrs = Vec::with_capacity(n);
+    for _ in 0..n {
+        let ip = match r.u8().ok()? {
+            4 => IpAddr::from(r.take::<4>().ok()?),
+            6 => IpAddr::from(r.take::<16>().ok()?),
+            _ => return None,
+        };
+        addrs.push(SocketAddr::new(ip, r.u16().ok()?));
+    }
+    r.0.is_empty().then_some(addrs)
+}
+
 struct R<'a>(&'a [u8]);
 
 impl R<'_> {
@@ -765,11 +953,15 @@ impl R<'_> {
 impl Msg {
     fn tag(&self) -> u8 {
         match self {
-            Msg::Hello { .. } => 1,
+            Msg::Hello { .. } | Msg::HelloWithVdisplayMemory { .. } => 1,
+            Msg::PrivateHello { .. } => 89,
             Msg::MouseMove { .. } => 2,
             Msg::MouseButton { .. } => 3,
             Msg::Wheel { .. } => 4,
             Msg::Key { .. } => 5,
+            Msg::LockKeysReady => 46,
+            Msg::LockKeys { .. } => 47,
+            Msg::TouchFrame(_) => 48,
             Msg::ReleaseAll => 6,
             Msg::RequestKeyframe => 7,
             Msg::Ping { .. } => 8,
@@ -787,6 +979,7 @@ impl Msg {
             Msg::CursorHidden => 32,
             Msg::CursorMeta { .. } => 33,
             Msg::CursorPos { .. } => 34,
+            Msg::RelativeMouse { .. } => 35,
             Msg::TextInput { .. } => 40,
             Msg::Pen { .. } => 44,
             Msg::MouseDelta { .. } => 45,
@@ -796,6 +989,7 @@ impl Msg {
             Msg::MeetRefuse { .. } => 62,
             Msg::AdminReq { .. } => 63,
             Msg::AdminResp { .. } => 64,
+            Msg::BatchEnroll { .. } => 65,
             Msg::Monitors { .. } => 70,
             Msg::SelectMonitor { .. } => 71,
             Msg::Windows { .. } => 72,
@@ -812,11 +1006,14 @@ impl Msg {
             Msg::Throttle { .. } => 19,
             Msg::Audio(_) => 80,
             Msg::VirtualDisplayError { .. } => 81,
+            Msg::VdisplayMemory(_) => 94,
+            Msg::SetMonitorDpi { .. } => 95,
             Msg::WatchWindows { .. } => 82,
             Msg::HostAudioState { .. } => 83,
             Msg::MoveWindowToMonitor { .. } => 84,
             Msg::SetPrivacyScreen { .. } => 85,
             Msg::PrivacyScreenState { .. } => 86,
+            Msg::PrivatePopout { .. } => 88,
             Msg::SetLockOnDisconnect { .. } => 87,
             Msg::GamepadState(_) => 90,
             Msg::GamepadRumble { .. } => 91,
@@ -827,15 +1024,43 @@ impl Msg {
 
     /// The full framed message, length prefix included.
     pub fn encode(&self) -> Vec<u8> {
-        let mut w = W(vec![0, 0, 0, 0, self.tag()]);
+        let mut frame = Vec::with_capacity(5);
+        self.encode_at_end(&mut frame);
+        frame
+    }
+
+    /// Appends one complete frame, avoiding a temporary Vec for high-rate mouse moves and ticks.
+    pub fn append_encoded(&self, dst: &mut Vec<u8>) {
+        if matches!(self, Msg::MouseMove { .. } | Msg::InputTick { .. }) {
+            // Reserve the whole frame at once, just as extending by the encoded slice did.
+            dst.reserve(9);
+            self.encode_at_end(dst);
+        } else if let Msg::TouchFrame(frame) = self {
+            dst.reserve(6 + frame.0.len() * 6);
+            self.encode_at_end(dst);
+        } else {
+            dst.extend_from_slice(&self.encode());
+        }
+    }
+
+    fn encode_at_end(&self, dst: &mut Vec<u8>) {
+        let start = dst.len();
+        let mut w = W(dst);
+        w.0.extend_from_slice(&[0, 0, 0, 0, self.tag()]);
         match self {
-            Msg::Hello { caps, proof, quality, vdisplay } => {
+            Msg::Hello { caps, proof, quality, vdisplay } | Msg::HelloWithVdisplayMemory { caps, proof, quality, vdisplay, .. }
+            | Msg::PrivateHello { caps, proof, quality, vdisplay, .. } => {
+                if let Msg::PrivateHello { grant, .. } = self { w.str(grant); }
                 w.u8(*caps).long_str(proof);
                 quality.write(&mut w);
-                vdisplay.write(&mut w);
+                vdisplay.write(&mut w, match self {
+                    Msg::HelloWithVdisplayMemory { restore_vdisplays, .. } => restore_vdisplays,
+                    _ => &[],
+                });
             }
             Msg::Quality(q) => q.write(&mut w),
-            Msg::Waiting => {}
+            Msg::Waiting | Msg::LockKeysReady => {}
+            Msg::LockKeys { mask } => { w.u8(*mask); }
             Msg::Paused { on } => {
                 w.u8(*on as u8);
             }
@@ -853,6 +1078,12 @@ impl Msg {
             }
             Msg::TextInput { text } => {
                 w.long_str(text);
+            }
+            Msg::TouchFrame(frame) => {
+                w.u8(frame.0.len() as u8);
+                for c in frame.contacts() {
+                    w.u8(c.id).u8(c.phase as u8).u16(c.x).u16(c.y);
+                }
             }
             Msg::Pen { phase, x, y, pressure, tilt_x, tilt_y, flags } => {
                 w.u8(*phase)
@@ -872,6 +1103,9 @@ impl Msg {
             Msg::CursorPos { visible, x, y } => {
                 w.u8(*visible as u8).u16(*x).u16(*y);
             }
+            Msg::RelativeMouse { active } => {
+                w.u8(*active as u8);
+            }
             Msg::ReleaseAll
             | Msg::RequestKeyframe
             | Msg::SendSas
@@ -883,32 +1117,27 @@ impl Msg {
             }
             Msg::Info { width, height, encoder, streaming: s } => {
                 w.u16(*width).u16(*height).str(encoder);
-                w.u8(s.fps).u32(s.max_kbps).u8(s.can444 as u8 | (s.yuv444 as u8) << 1 | (s.host_mac as u8) << 2);
+                let format = s.can444 as u8 | (s.yuv444 as u8) << 1;
+                let detached = if s.detached_display_supported { INFO_DETACHED_DISPLAY_SUPPORTED } else { 0 };
+                let switch = if s.private_primary_switch { INFO_PRIVATE_PRIMARY_SWITCH } else { 0 };
+                let touch = if s.multi_touch_supported { INFO_MULTI_TOUCH_SUPPORTED } else { 0 };
+                let mac = if s.host_mac { INFO_HOST_MAC } else { 0 };
+                w.u8(s.fps).u32(s.max_kbps).u8(format | detached | switch | touch | mac);
             }
             Msg::Desktop { name } => {
                 w.str(name);
             }
-            Msg::MeetHi { name, home, token, event, platform, form, version } => {
+            Msg::MeetHi { name, home, token, event, platform, form, version, direct_wan_candidates } => {
                 w.str(name).long_str(home).u8(*event).u8(token.is_some() as u8);
                 if let Some(t) = token {
                     w.0.extend_from_slice(t);
                 }
                 w.u8(*platform);
-                if *form != FORM_UNKNOWN || !version.is_empty() {
-                    w.u8(*form);
-                }
-                if !version.is_empty() {
-                    w.str(version);
-                }
+                write_meet_tail(&mut w, *form, version, direct_wan_candidates);
             }
-            Msg::MeetWelcome { name, home, event, platform, form, version } => {
+            Msg::MeetWelcome { name, home, event, platform, form, version, direct_wan_candidates } => {
                 w.str(name).long_str(home).u8(*event).u8(*platform);
-                if *form != FORM_UNKNOWN || !version.is_empty() {
-                    w.u8(*form);
-                }
-                if !version.is_empty() {
-                    w.str(version);
-                }
+                write_meet_tail(&mut w, *form, version, direct_wan_candidates);
             }
             Msg::MeetRefuse { reason } => {
                 w.u8(*reason);
@@ -918,6 +1147,11 @@ impl Msg {
             }
             Msg::AdminResp { ok, payload } => {
                 w.u8(*ok as u8).long_str(payload);
+            }
+            Msg::BatchEnroll { name, home, token, platform, form, version } => {
+                w.str(name).long_str(home);
+                w.0.extend_from_slice(token);
+                w.u8(*platform).u8(*form).str(version);
             }
             Msg::Stats(s) => {
                 w.u16(s.fps).u32(s.kbps).u16(s.skipped_pm);
@@ -950,7 +1184,10 @@ impl Msg {
                         .u16(m.hz)
                         .u8(m.is_virtual as u8)
                         .u8(m.kind)
-                        .u8(m.slot);
+                        .u8(m.slot)
+                        .u16(m.dpi_percent)
+                        .u16(m.dpi_min_percent)
+                        .u16(m.dpi_max_percent);
                 }
             }
             Msg::SelectMonitor { index } | Msg::Hint { what: index } => {
@@ -990,9 +1227,23 @@ impl Msg {
             Msg::VirtualDisplayDriverStatus { status, error } => {
                 w.u8(*status).long_str(error);
             }
+            Msg::SetMonitorDpi { monitor_id, dpi_percent } => {
+                w.str(monitor_id).u16(*dpi_percent);
+            }
             Msg::VirtualDisplayError { message } => {
                 w.long_str(message);
             }
+            Msg::VdisplayMemory(event) => match event {
+                VdisplayMemoryEvent::Snapshot(entries) => {
+                    w.u8(0).u8(entries.len().min(MAX_REMEMBERED_VDISPLAYS) as u8);
+                    for e in entries.iter().take(MAX_REMEMBERED_VDISPLAYS) {
+                        w.u8(e.saved_index.unwrap_or(u8::MAX)).str(&e.id);
+                        e.spec.write(&mut w);
+                    }
+                }
+                VdisplayMemoryEvent::Created { id, spec } => { w.u8(1).str(id); spec.write(&mut w); }
+                VdisplayMemoryEvent::Closed { id } => { w.u8(2).str(id); }
+            },
             Msg::Audio(c) => {
                 let host_vol = if c.host_volume <= 100 { c.host_volume } else { HOST_VOL_UNCHANGED };
                 w.u8(c.enabled as u8)
@@ -1022,6 +1273,7 @@ impl Msg {
             Msg::PrivacyScreenState { on, error, allowed } => {
                 w.u8(*on as u8).long_str(error).u8(*allowed as u8);
             }
+            Msg::PrivatePopout { grant, primary } => { w.str(grant).str(primary); }
             Msg::SetLockOnDisconnect { on } => {
                 w.u8(*on as u8);
             }
@@ -1045,9 +1297,8 @@ impl Msg {
                 w.u8(*status).long_str(error);
             }
         }
-        let len = (w.0.len() - 4) as u32;
-        w.0[..4].copy_from_slice(&len.to_be_bytes());
-        w.0
+        let len = (w.0.len() - start - 4) as u32;
+        w.0[start..start + 4].copy_from_slice(&len.to_be_bytes());
     }
 
     /// Parses one message without its length prefix (type byte first).
@@ -1055,12 +1306,22 @@ impl Msg {
         let (&tag, body) = b.split_first().ok_or_else(|| anyhow::anyhow!("empty message"))?;
         let mut r = R(body);
         Ok(match tag {
-            1 => Msg::Hello {
-                caps: r.u8()?,
-                proof: r.long_str()?,
-                quality: Quality::read(&mut r)?,
-                vdisplay: VdisplayHello::read(&mut r)?,
-            },
+            1 => {
+                let caps = r.u8()?;
+                let proof = r.long_str()?;
+                let quality = Quality::read(&mut r)?;
+                let vdisplay = VdisplayHello::read(&mut r)?;
+                if caps & CAN_VDISPLAY_MEMORY != 0 || !r.0.is_empty() {
+                    let count = if r.0.is_empty() { 0 } else { r.u8()? as usize };
+                    if count > MAX_REMEMBERED_VDISPLAYS { bail!("too many remembered virtual displays: {count}"); }
+                    let restore_vdisplays = (0..count).map(|_| VdisplaySpec::read(&mut r)).collect::<Result<_>>()?;
+                    Msg::HelloWithVdisplayMemory { caps, proof, quality, vdisplay, restore_vdisplays }
+                } else {
+                    Msg::Hello { caps, proof, quality, vdisplay }
+                }
+            }
+            89 => Msg::PrivateHello { grant: r.str()?, caps: r.u8()?, proof: r.long_str()?,
+                quality: Quality::read(&mut r)?, vdisplay: VdisplayHello::read(&mut r)? },
             17 => Msg::Quality(Quality::read(&mut r)?),
             18 => Msg::InputTick { ms: r.u32()? },
             19 => Msg::Throttle { fps: r.u8()? },
@@ -1068,6 +1329,21 @@ impl Msg {
             3 => Msg::MouseButton { button: r.u8()?, down: r.u8()? != 0 },
             4 => Msg::Wheel { delta: r.u16()? as i16, horizontal: r.u8()? != 0 },
             5 => Msg::Key { scan: r.u16()?, down: r.u8()? != 0 },
+            48 => {
+                let n = usize::from(r.u8()?);
+                if n > MAX_TOUCH_CONTACTS || r.0.len() != n * 6 {
+                    bail!("invalid touch frame length");
+                }
+                let mut contacts = Vec::with_capacity(n);
+                for _ in 0..n {
+                    contacts.push(TouchContact {
+                        id: r.u8()?, phase: r.u8()?.try_into()?, x: r.u16()?, y: r.u16()?,
+                    });
+                }
+                Msg::TouchFrame(TouchFrame::new(contacts)?)
+            }
+            46 => Msg::LockKeysReady,
+            47 => Msg::LockKeys { mask: r.u8()? },
             6 => Msg::ReleaseAll,
             7 => Msg::RequestKeyframe,
             8 => Msg::Ping { t_us: r.u64()? },
@@ -1075,7 +1351,13 @@ impl Msg {
             10 => {
                 let (width, height, encoder) = (r.u16()?, r.u16()?, r.str()?);
                 let (fps, max_kbps, f) = (r.u8()?, r.u32()?, r.u8()?);
-                Msg::Info { width, height, encoder, streaming: Streaming { fps, max_kbps, can444: f & 1 != 0, yuv444: f & 2 != 0, host_mac: f & 4 != 0 } }
+                Msg::Info { width, height, encoder, streaming: Streaming {
+                    fps, max_kbps, can444: f & 1 != 0, yuv444: f & 2 != 0,
+                    detached_display_supported: f & INFO_DETACHED_DISPLAY_SUPPORTED != 0,
+                    private_primary_switch: f & INFO_PRIVATE_PRIMARY_SWITCH != 0,
+                    multi_touch_supported: f & INFO_MULTI_TOUCH_SUPPORTED != 0,
+                    host_mac: f & INFO_HOST_MAC != 0,
+                } }
             }
             11 => Msg::Stats(HostStats {
                 fps: r.u16()?,
@@ -1115,6 +1397,7 @@ impl Msg {
             32 => Msg::CursorHidden,
             33 => Msg::CursorMeta { kind: r.u8()? },
             34 => Msg::CursorPos { visible: r.u8()? != 0, x: r.u16()?, y: r.u16()? },
+            35 => Msg::RelativeMouse { active: r.u8()? != 0 },
             40 => Msg::TextInput { text: r.long_str()? },
             44 => Msg::Pen {
                 phase: r.u8()?,
@@ -1132,18 +1415,27 @@ impl Msg {
                 let token = if r.u8()? != 0 { Some(r.take()?) } else { None };
                 let platform = r.u8()?;
                 let form = r.u8().unwrap_or(FORM_UNKNOWN);
-                let version = r.str().unwrap_or_default();
-                Msg::MeetHi { name, home, token, event, platform, form, version }
+                let (version, direct_wan_candidates) = read_meet_tail(&mut r);
+                Msg::MeetHi { name, home, token, event, platform, form, version, direct_wan_candidates }
             }
             61 => {
                 let (name, home, event, platform) = (r.str()?, r.long_str()?, r.u8()?, r.u8()?);
                 let form = r.u8().unwrap_or(FORM_UNKNOWN);
-                let version = r.str().unwrap_or_default();
-                Msg::MeetWelcome { name, home, event, platform, form, version }
+                let (version, direct_wan_candidates) = read_meet_tail(&mut r);
+                Msg::MeetWelcome { name, home, event, platform, form, version, direct_wan_candidates }
             }
             62 => Msg::MeetRefuse { reason: r.u8()? },
             63 => Msg::AdminReq { kind: r.u8()?, payload: r.long_str()? },
             64 => Msg::AdminResp { ok: r.u8()? != 0, payload: r.long_str()? },
+            65 => {
+                let name = r.str()?;
+                let home = r.long_str()?;
+                let token: [u8; 16] = r.take()?;
+                let platform = r.u8()?;
+                let form = r.u8()?;
+                let version = r.str()?;
+                Msg::BatchEnroll { name, home, token, platform, form, version }
+            }
             70 => {
                 let (current, n) = (r.u8()?, r.u8()?);
                 let mut list = Vec::with_capacity(n as usize);
@@ -1151,7 +1443,9 @@ impl Msg {
                     let (x, y, width, height) = (r.u32()? as i32, r.u32()? as i32, r.u32()?, r.u32()?);
                     let (primary, rotation, name) = (r.u8()? != 0, r.u16()?, r.str()?);
                     let (id, hz, is_virtual, kind, slot) = (r.str()?, r.u16()?, r.u8()? != 0, r.u8()?, r.u8()?);
-                    list.push(MonitorDesc { name, id, x, y, width, height, primary, rotation, hz, is_virtual, kind, slot });
+                    let (dpi_percent, dpi_min_percent, dpi_max_percent) = (r.u16()?, r.u16()?, r.u16()?);
+                    list.push(MonitorDesc { name, id, x, y, width, height, primary, rotation, hz, is_virtual, kind, slot,
+                        dpi_percent, dpi_min_percent, dpi_max_percent });
                 }
                 Msg::Monitors { list, current }
             }
@@ -1200,6 +1494,26 @@ impl Msg {
                 Msg::Audio(AudioCfg { enabled, channels, lossless, max_rate_hz, host_volume })
             }
             81 => Msg::VirtualDisplayError { message: r.long_str()? },
+            95 => Msg::SetMonitorDpi { monitor_id: r.str()?, dpi_percent: r.u16()? },
+            94 => Msg::VdisplayMemory(match r.u8()? {
+                0 => {
+                    let count = r.u8()? as usize;
+                    if count > MAX_REMEMBERED_VDISPLAYS { bail!("too many owned virtual displays: {count}"); }
+                    let mut entries = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let saved_index = match r.u8()? {
+                            u8::MAX => None,
+                            i if usize::from(i) < MAX_REMEMBERED_VDISPLAYS => Some(i),
+                            i => bail!("invalid remembered display index: {i}"),
+                        };
+                        entries.push(VdisplayMemoryEntry { saved_index, id: r.str()?, spec: VdisplaySpec::read(&mut r)? });
+                    }
+                    VdisplayMemoryEvent::Snapshot(entries)
+                }
+                1 => VdisplayMemoryEvent::Created { id: r.str()?, spec: VdisplaySpec::read(&mut r)? },
+                2 => VdisplayMemoryEvent::Closed { id: r.str()? },
+                op => bail!("unknown virtual display memory event: {op}"),
+            }),
             82 => Msg::WatchWindows { mode: r.u8()? },
             83 => Msg::HostAudioState { volume: r.u8()?.min(100), muted: r.u8()? != 0 },
             84 => Msg::MoveWindowToMonitor { hwnd: r.u64()?, monitor: r.u8()? },
@@ -1211,6 +1525,7 @@ impl Msg {
                 Msg::PrivacyScreenState { on, error, allowed }
             }
             87 => Msg::SetLockOnDisconnect { on: r.u8()? != 0 },
+            88 => Msg::PrivatePopout { grant: r.str()?, primary: r.str()? },
             90 => Msg::GamepadState(GamepadState {
                 slot: r.u8()?.min((MAX_GAMEPAD_SLOTS - 1) as u8),
                 active_mask: r.u8()? & 0x0F,
@@ -1252,6 +1567,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn vdisplay_memory_hello_preserves_legacy_privacy_and_bounds_the_list() {
+        let hello = |restore_vdisplays| Msg::HelloWithVdisplayMemory {
+            caps: CAN_VDISPLAY_MEMORY, proof: String::new(), quality: Default::default(),
+            vdisplay: Default::default(), restore_vdisplays,
+        };
+        let spec = VdisplaySpec { width: 2560, height: 1440, hz: 120, dpi_percent: 150 };
+        let frame = hello(vec![spec; 2]).encode();
+        let mut old = R(&frame[5..]);
+        old.u8().unwrap();
+        old.long_str().unwrap();
+        Quality::read(&mut old).unwrap();
+        assert!(!VdisplayHello::read(&mut old).unwrap().auto_privacy);
+        assert_eq!(old.0[0], 2);
+        assert_eq!(Msg::decode(&frame[4..]).unwrap(), hello(vec![spec; 2]));
+        assert!(Msg::decode(&frame[4..frame.len() - 1]).is_err());
+        let mut oversized = frame.clone();
+        oversized[frame.len() - old.0.len()] = 5;
+        assert!(Msg::decode(&oversized[4..]).is_err());
+        assert_eq!(Msg::decode(&hello(vec![spec; 5]).encode()[4..]).unwrap(), hello(vec![spec; 4]));
+        assert_eq!(Msg::decode(&hello(vec![]).encode()[4..]).unwrap(), hello(vec![]));
+    }
+
+    #[test]
+    fn touch_frame_wire_contract() {
+        let contacts: Vec<_> = (0..MAX_TOUCH_CONTACTS as u8).map(|id| TouchContact {
+            id, phase: [TouchPhase::Down, TouchPhase::Move, TouchPhase::Up, TouchPhase::Cancel][id as usize % 4],
+            x: u16::MAX, y: 0,
+        }).collect();
+        for frame in [TouchFrame::default(), TouchFrame::new(contacts).unwrap()] {
+            let msg = Msg::TouchFrame(frame);
+            let mut bytes = Vec::new();
+            msg.append_encoded(&mut bytes);
+            assert_eq!(Msg::decode(&bytes[4..]).unwrap(), msg);
+        }
+        let valid = [48, 1, 9, 3, 0, 0, 0xff, 0xff]; // Last finger lifted.
+        assert!(Msg::decode(&valid).is_ok());
+        for (index, bad) in [(1, 11), (2, 10), (3, 0)] {
+            let mut bytes = valid;
+            bytes[index] = bad;
+            assert!(Msg::decode(&bytes).is_err());
+        }
+        let mut repeated = valid.to_vec();
+        repeated.extend_from_slice(&valid[2..]);
+        assert!(Msg::decode(&repeated).is_err()); // Extra undeclared contact.
+        repeated[1] = 2;
+        assert!(Msg::decode(&repeated).is_err()); // Duplicate slot.
+    }
+
+    #[test]
     fn messages_round_trip() {
         let all = [
             Msg::Hello { caps: CAN_HEVC, proof: String::new(), quality: Quality::default(), vdisplay: VdisplayHello::default() },
@@ -1277,12 +1641,15 @@ mod tests {
             Msg::MouseButton { button: 2, down: true },
             Msg::Wheel { delta: -120, horizontal: false },
             Msg::Key { scan: 0xE01D, down: false },
+            Msg::LockKeysReady,
+            Msg::LockKeys { mask: 0 },
+            Msg::LockKeys { mask: 7 },
             Msg::ReleaseAll,
             Msg::RequestKeyframe,
             Msg::Ping { t_us: 1 << 40 },
             Msg::Pong { t_us: 7 },
-            Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false, host_mac: false } },
-            Msg::Info { width: 1920, height: 1080, encoder: "Intel® H.264".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true, host_mac: true } },
+            Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false, detached_display_supported: true, private_primary_switch: true, multi_touch_supported: true, host_mac: false } },
+            Msg::Info { width: 1920, height: 1080, encoder: "Intel® H.264".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: true } },
             Msg::Stats(HostStats { fps: 60, kbps: 19_000, path: 1, host_p95_us: 9_000, rate_kbps: 20_000, size_max_pct: 340, ..Default::default() }),
             Msg::Probe { x: 100, y: 200 },
             Msg::ProbeReply { x: 101, y: 199 },
@@ -1297,39 +1664,52 @@ mod tests {
             Msg::CursorMeta { kind: 2 },
             Msg::CursorPos { visible: true, x: 1024, y: 2048 },
             Msg::CursorPos { visible: false, x: 0, y: 0 },
+            Msg::RelativeMouse { active: true },
+            Msg::RelativeMouse { active: false },
             Msg::ClipOffer { seq: 9, seen: 4, format: 2, bytes: 1 << 24 },
-            Msg::MeetHi { name: "书房".into(), home: "https://aps1-1.relay.n0.iroh.link./".into(), token: None, event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP, version: "1.0.4".into() },
-            Msg::MeetHi { name: "x".repeat(200), home: String::new(), token: Some([7; 8]), event: 2, platform: PLATFORM_ANDROID, form: FORM_TABLET, version: String::new() },
-            Msg::MeetHi { name: "y".into(), home: String::new(), token: None, event: 0, platform: PLATFORM_PC, form: FORM_UNKNOWN, version: String::new() },
-            Msg::MeetWelcome { name: "laptop".into(), home: String::new(), event: 0, platform: PLATFORM_PC, form: FORM_LAPTOP, version: "1.0.5".into() },
-            Msg::MeetWelcome { name: "书房".into(), home: "https://a/,https://b/".into(), event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP, version: String::new() },
-            Msg::MeetWelcome { name: "书房".into(), home: String::new(), event: 3, platform: PLATFORM_ANDROID, form: FORM_PHONE, version: String::new() },
-            Msg::MeetWelcome { name: "x".into(), home: String::new(), event: 1, platform: PLATFORM_PC, form: FORM_UNKNOWN, version: String::new() },
+            Msg::MeetHi { name: "书房".into(), home: "https://aps1-1.relay.n0.iroh.link./".into(), token: None, event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP, version: "1.0.4".into(), direct_wan_candidates: Vec::new() },
+            Msg::MeetHi { name: "x".repeat(200), home: String::new(), token: Some([7; 8]), event: 2, platform: PLATFORM_ANDROID, form: FORM_TABLET, version: String::new(), direct_wan_candidates: Vec::new() },
+            Msg::MeetHi { name: "y".into(), home: String::new(), token: None, event: 0, platform: PLATFORM_PC, form: FORM_UNKNOWN, version: String::new(), direct_wan_candidates: Vec::new() },
+            Msg::MeetWelcome { name: "laptop".into(), home: String::new(), event: 0, platform: PLATFORM_PC, form: FORM_LAPTOP, version: "1.0.5".into(), direct_wan_candidates: Vec::new() },
+            Msg::MeetWelcome { name: "书房".into(), home: "https://a/,https://b/".into(), event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP, version: String::new(), direct_wan_candidates: Vec::new() },
+            Msg::MeetWelcome { name: "书房".into(), home: String::new(), event: 3, platform: PLATFORM_ANDROID, form: FORM_PHONE, version: String::new(), direct_wan_candidates: Vec::new() },
+            Msg::MeetWelcome { name: "x".into(), home: String::new(), event: 1, platform: PLATFORM_PC, form: FORM_UNKNOWN, version: String::new(), direct_wan_candidates: Vec::new() },
             Msg::AdminReq { kind: ADMIN_GET_CONFIG, payload: String::new() },
             Msg::AdminReq { kind: ADMIN_SET_CONFIG, payload: "public_relays=0\nhost_only=1\n".into() },
             Msg::AdminResp { ok: true, payload: "version=1.0.5\n".into() },
             Msg::AdminResp { ok: false, payload: "unauthorized".into() },
+            Msg::BatchEnroll { name: "server-01".into(), home: "https://relay.example.com/".into(), token: [0xAB; 16], platform: PLATFORM_PC, form: FORM_DESKTOP, version: "1.2.3".into() },
+            Msg::BatchEnroll { name: String::new(), home: String::new(), token: [0; 16], platform: PLATFORM_PC, form: FORM_UNKNOWN, version: String::new() },
             Msg::Hint { what: HINT_LOCKED },
             Msg::MeetRefuse { reason: 3 },
             Msg::Monitors {
                 list: vec![
-                    MonitorDesc { name: r"\\.\DISPLAY2".into(), id: r"\\.\DISPLAY2".into(), x: -1080, y: -200, width: 1080, height: 1920, primary: false, rotation: 90, hz: 60, is_virtual: false, kind: VDISP_KIND_NONE, slot: 0 },
-                    MonitorDesc { name: r"\\.\DISPLAY1".into(), id: r"\\.\DISPLAY1".into(), x: 0, y: 0, width: 2560, height: 1440, primary: true, rotation: 0, hz: 144, is_virtual: false, kind: VDISP_KIND_NONE, slot: 0 },
-                    MonitorDesc { name: r"\\.\DISPLAY5".into(), id: "uuid-1".into(), x: 2560, y: 0, width: 2400, height: 1080, primary: false, rotation: 0, hz: 120, is_virtual: true, kind: VDISP_KIND_TEMP, slot: 1 },
+                    MonitorDesc { name: r"\\.\DISPLAY2".into(), id: r"\\.\DISPLAY2".into(), x: -1080, y: -200, width: 1080, height: 1920, primary: false, rotation: 90, hz: 60, is_virtual: false, kind: VDISP_KIND_NONE, slot: 0, dpi_percent: 150, dpi_min_percent: 100, dpi_max_percent: 225 },
+                    MonitorDesc { name: r"\\.\DISPLAY1".into(), id: r"\\.\DISPLAY1".into(), x: 0, y: 0, width: 2560, height: 1440, primary: true, rotation: 0, hz: 144, is_virtual: false, kind: VDISP_KIND_NONE, slot: 0, dpi_percent: 100, dpi_min_percent: 100, dpi_max_percent: 500 },
+                    MonitorDesc { name: r"\\.\DISPLAY5".into(), id: "uuid-1".into(), x: 2560, y: 0, width: 2400, height: 1080, primary: false, rotation: 0, hz: 120, is_virtual: true, kind: VDISP_KIND_TEMP, slot: 1, ..Default::default() },
                 ],
                 current: 1,
             },
             Msg::Monitors { list: vec![], current: 0 },
             Msg::SelectMonitor { index: 7 },
+            Msg::SetMonitorDpi { monitor_id: "screen-a".into(), dpi_percent: 0 },
+            Msg::SetMonitorDpi { monitor_id: "screen-b".into(), dpi_percent: 450 },
             Msg::VirtualDisplayCreate { width: 2560, height: 1440, hz: 120, dpi_percent: 150, auto: true },
             Msg::VirtualDisplayClose { id: "uuid-1".into() },
             Msg::VirtualDisplayDriverInstall,
             Msg::VirtualDisplayDriverStatus { status: VDRIVER_INSTALLED, error: String::new() },
             Msg::VirtualDisplayDriverStatus { status: VDRIVER_FAILED, error: "denied".into() },
             Msg::VirtualDisplayError { message: "最多 4 块虚拟屏".into() },
+            Msg::VdisplayMemory(VdisplayMemoryEvent::Snapshot(vec![
+                VdisplayMemoryEntry { id: "a".into(), spec: Default::default(), saved_index: Some(2) },
+                VdisplayMemoryEntry { id: "b".into(), spec: Default::default(), saved_index: None },
+            ])),
+            Msg::VdisplayMemory(VdisplayMemoryEvent::Created { id: "b".into(), spec: Default::default() }),
+            Msg::VdisplayMemory(VdisplayMemoryEvent::Closed { id: "b".into() }),
             Msg::SetPrivacyScreen { on: true },
             Msg::SetPrivacyScreen { on: false },
             Msg::PrivacyScreenState { on: true, error: String::new(), allowed: true },
+            Msg::PrivatePopout { grant: "new-session".into(), primary: "screen-a".into() },
             Msg::PrivacyScreenState { on: false, error: "需要先安装虚拟屏驱动".into(), allowed: true },
             Msg::PrivacyScreenState { on: false, error: String::new(), allowed: false },
             Msg::SetLockOnDisconnect { on: true },
@@ -1408,10 +1788,49 @@ mod tests {
 
     #[test]
     fn long_names_are_cut_on_a_character_boundary() {
-        let e = Msg::MeetWelcome { name: "设".repeat(100), home: String::new(), event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP, version: String::new() }.encode();
+        let e = Msg::MeetWelcome { name: "设".repeat(100), home: String::new(), event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP, version: String::new(), direct_wan_candidates: Vec::new() }.encode();
         let Msg::MeetWelcome { name, form, .. } = Msg::decode(&e[4..]).unwrap() else { panic!() };
         assert_eq!(name, "设".repeat(66));
         assert_eq!(form, FORM_DESKTOP);
+    }
+
+    #[test]
+    fn issue34_private_hello_cannot_be_mistaken_for_legacy_mobile_hello() {
+        // Legacy v3 body for a default viewer, tag=1, HEVC capability, no proof.
+        let mut body = [0u8; 36];
+        body[0] = 1;
+        body[1] = CAN_HEVC;
+        let normal = Msg::Hello { caps: CAN_HEVC, proof: String::new(), quality: Default::default(), vdisplay: Default::default() };
+        assert_eq!(normal.encode()[4..], body);
+        assert_eq!(Msg::decode(&body).unwrap(), normal);
+        let private = Msg::PrivateHello { caps: CAN_DETACHED_DISPLAY, proof: "signed".into(),
+            quality: Default::default(), vdisplay: Default::default(), grant: "session-only".into() };
+        let packet = private.encode();
+        assert_eq!(packet[4], 89);
+        assert_eq!(Msg::decode(&packet[4..]).unwrap(), private);
+    }
+
+    #[test]
+    fn detached_display_is_one_bit_in_the_existing_info_flags() {
+        for can444 in [false, true] {
+            for yuv444 in [false, true] {
+                let info = |detached_display_supported| Msg::Info {
+                    width: 640, height: 480, encoder: "h264".into(),
+                    streaming: Streaming { fps: 30, max_kbps: 1000, can444, yuv444, detached_display_supported, private_primary_switch: false, multi_touch_supported: false, host_mac: false },
+                };
+                let legacy = info(false).encode();
+                let mut upgraded = info(true).encode();
+                let (legacy_flags, legacy_prefix) = legacy.split_last().unwrap();
+                let (new_flags, new_prefix) = upgraded.split_last_mut().unwrap();
+                assert_eq!(legacy_prefix, new_prefix);
+                assert_eq!(*legacy_flags, (can444 as u8) | ((yuv444 as u8) << 1));
+                assert_eq!(*new_flags, *legacy_flags | INFO_DETACHED_DISPLAY_SUPPORTED);
+                assert_eq!(Msg::decode(&legacy[4..]).unwrap(), info(false));
+                // Unknown future bits must not affect codec or capability reporting.
+                *new_flags |= 0x80;
+                assert_eq!(Msg::decode(&upgraded[4..]).unwrap(), info(true));
+            }
+        }
     }
 
     #[test]
@@ -1425,6 +1844,7 @@ mod tests {
             platform: PLATFORM_PC,
             form: FORM_UNKNOWN,
             version: String::new(),
+            direct_wan_candidates: Vec::new(),
         }.encode();
         let with_form = Msg::MeetHi {
             name: "old-pc".into(),
@@ -1434,6 +1854,7 @@ mod tests {
             platform: PLATFORM_PC,
             form: FORM_LAPTOP,
             version: String::new(),
+            direct_wan_candidates: Vec::new(),
         }.encode();
         assert_eq!(with_form.len(), legacy_hi.len() + 1);
         assert_eq!(&with_form[4..with_form.len() - 1], &legacy_hi[4..]);
@@ -1447,6 +1868,64 @@ mod tests {
         assert!(is_mobile(PLATFORM_ANDROID, FORM_TABLET));
         assert_eq!(normalize_form(PLATFORM_ANDROID, FORM_UNKNOWN), FORM_PHONE);
         assert_eq!(normalize_form(PLATFORM_PC, FORM_LAPTOP), FORM_LAPTOP);
+    }
+
+    #[test]
+    fn meet_wan_tail_is_optional_and_preserves_v127_prefixes() {
+        let addrs = vec!["192.0.2.42:12345".parse().unwrap(), "[2001:db8::2]:443".parse().unwrap()];
+        for tag in [60, 61] {
+            for form in [FORM_UNKNOWN, FORM_DESKTOP] {
+                for version in ["", "1.2.7"] {
+                    let make = |direct_wan_candidates| match tag {
+                        60 => Msg::MeetHi { name: "p".into(), home: String::new(), token: Some([8; 8]),
+                            event: 0, platform: PLATFORM_PC, form, version: version.into(), direct_wan_candidates },
+                        _ => Msg::MeetWelcome { name: "p".into(), home: String::new(), event: 0,
+                            platform: PLATFORM_PC, form, version: version.into(), direct_wan_candidates },
+                    };
+                    // Independent old wire fixture, through platform inclusive.
+                    let mut base = vec![tag, 1, b'p', 0, 0, 0];
+                    if tag == 60 {
+                        base.push(1);
+                        base.extend_from_slice(&[8; 8]);
+                    }
+                    base.push(PLATFORM_PC);
+                    let mut old = base.clone();
+                    if form != FORM_UNKNOWN || !version.is_empty() { old.push(form); }
+                    if !version.is_empty() {
+                        old.push(version.len() as u8);
+                        old.extend_from_slice(version.as_bytes());
+                    }
+                    assert_eq!(&make(Vec::new()).encode()[4..], old.as_slice());
+                    assert_eq!(Msg::decode(&old).unwrap(), make(Vec::new()));
+
+                    let with = make(addrs.clone()).encode();
+                    let mut legacy_reader = R(&with[4 + base.len()..]);
+                    assert_eq!(legacy_reader.u8().unwrap(), form);
+                    assert_eq!(legacy_reader.str().unwrap(), version);
+                    assert_eq!(legacy_reader.0, &[b'W', b'A', 1, 2, 4, 192, 0, 2, 42, 0x30, 0x39,
+                        6, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0x01, 0xbb]);
+                    assert_eq!(Msg::decode(&with[4..]).unwrap(), make(addrs.clone()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn meet_wan_tail_is_bounded_and_malformed_hints_do_not_break_meet() {
+        let make = |direct_wan_candidates| Msg::MeetWelcome {
+            name: "p".into(), home: String::new(), event: 0, platform: PLATFORM_PC,
+            form: FORM_DESKTOP, version: "v".into(), direct_wan_candidates,
+        };
+        let addrs: Vec<_> = (1..=6).map(|p| SocketAddr::from(([192, 0, 2, 7], p))).collect();
+        let frame = make(addrs.clone()).encode();
+        assert_eq!(Msg::decode(&frame[4..]).unwrap(), make(addrs[..MAX_MEET_WAN_CANDIDATES].to_vec()));
+        let old = make(Vec::new()).encode();
+        for bad_tail in [&b"WA\x02\x00"[..], b"WA\x01\xff", b"WA\x01\x01\x09",
+                         b"WA\x01\x01\x04\xc0\x00", b"WA\x01\x00\xff"] {
+            let mut body = old[4..].to_vec();
+            body.extend_from_slice(bad_tail);
+            assert_eq!(Msg::decode(&body).unwrap(), make(Vec::new()));
+        }
     }
 
     #[test]

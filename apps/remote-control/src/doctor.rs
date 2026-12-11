@@ -793,18 +793,8 @@ fn identify_system_proxy_brand(proxy: &str) -> Option<&'static str> {
 }
 
 async fn check_dns_anomaly(urls: &[RelayUrl]) -> Option<DnsAnomaly> {
-    let mut seen = HashSet::new();
     let mut first_sinkhole: Option<DnsAnomaly> = None;
-    for u in urls {
-        let Some(host) = u.host_str() else { continue };
-        let host = host.trim_end_matches('.');
-        if host.eq_ignore_ascii_case("localhost")
-            || host.parse::<IpAddr>().is_ok()
-            || !seen.insert(host.to_ascii_lowercase())
-        {
-            continue;
-        }
-        let port = u.port().unwrap_or(443);
+    for (host, port) in rc_proto::net::doctor_dns_targets(urls) {
         if let Ok(Ok(addrs)) =
             tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host((host, port))).await
         {
@@ -824,9 +814,6 @@ async fn check_dns_anomaly(urls: &[RelayUrl]) -> Option<DnsAnomaly> {
                     });
                 }
             }
-        }
-        if seen.len() >= 6 {
-            break;
         }
     }
     first_sinkhole
@@ -3391,7 +3378,7 @@ fn build_report(
             id: "lan",
             level: Level::Info,
             title: tr("局域网发现已关闭", "LAN Discovery is turned off").into(),
-            detail: tr("同局域网设备不会自动出现在临时设备列表中", "Devices on the same LAN won't auto-discover this PC").into(),
+            detail: tr("和同一局域网的陌生设备不会自动互相发现；已保存设备和连接码仍可用", "New devices on the same LAN will not discover each other automatically. Saved devices and connection codes still work.").into(),
             guidance: tr(
                 "如需同局域网免连接码直连，点击下方一键开启。",
                 "Enable it if you want automatic same-LAN discovery without codes.",

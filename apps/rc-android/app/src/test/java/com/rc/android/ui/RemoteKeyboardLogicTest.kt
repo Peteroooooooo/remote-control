@@ -148,6 +148,58 @@ class RemoteKeyboardLogicTest {
     }
 
     @Test
+    fun globalReleaseForgetsLockedArmedAndInFlightFingersWithoutExtraPackets() {
+        val states = mutableMapOf<Int, KeyBarModState>()
+        val keys = mutableListOf<Pair<Int, Boolean>>()
+        val taps = mutableListOf<Int>()
+        val sm = ModifierStateMachine(states, { scan, down -> keys += scan to down }, { taps += it })
+
+        sm.onModifierDown(Scan.CTRL)
+        assertTrue(sm.onModifierLongPress(Scan.CTRL)) // Locked finger remains down.
+        sm.onModifierDown(Scan.SHIFT)
+        sm.onModifierUp(Scan.SHIFT) // Armed.
+        sm.onModifierDown(Scan.ALT)
+        sm.promoteHeldModifiersForChord() // HoldChord on the wire.
+        sm.onModifierDown(Scan.WIN) // Pending long press.
+        assertEquals(listOf(Scan.CTRL to true, Scan.ALT to true), keys)
+
+        sm.resetAfterGlobalRelease()
+        sm.resetAfterGlobalRelease() // Repeated focus-loss notification.
+        assertFalse(sm.hasActiveModifier())
+        assertFalse(sm.onModifierLongPress(Scan.WIN)) // Late timeout/lifts have no effect.
+        for (scan in listOf(Scan.WIN, Scan.ALT, Scan.CTRL)) sm.onModifierUp(scan)
+        sm.fireKey(Scan.TAB)
+        sm.releaseAll() // Disposal must not queue stale KeyUps.
+        assertEquals(listOf(Scan.TAB), taps)
+        assertEquals(listOf(Scan.CTRL to true, Scan.ALT to true), keys)
+        assertFalse(sm.hasActiveModifier())
+
+        // A real new press after focus returns must send a fresh wire-down.
+        sm.onModifierDown(Scan.CTRL)
+        assertTrue(sm.onModifierLongPress(Scan.CTRL))
+        assertEquals(listOf(Scan.CTRL to true, Scan.ALT to true, Scan.CTRL to true), keys)
+    }
+
+    @Test
+    fun oldGestureCannotAlterNewPressOfSameModifierAfterGlobalRelease() {
+        val states = mutableMapOf<Int, KeyBarModState>()
+        val keys = mutableListOf<Pair<Int, Boolean>>()
+        val sm = ModifierStateMachine(states, { scan, down -> keys += scan to down }, {})
+
+        val oldGesture = sm.onModifierDown(Scan.CTRL)
+        sm.resetAfterGlobalRelease()
+        val newGesture = sm.onModifierDown(Scan.CTRL)
+        assertFalse(sm.onModifierLongPress(Scan.CTRL, oldGesture))
+        sm.onModifierUp(Scan.CTRL, gesture = oldGesture)
+        assertTrue(keys.isEmpty())
+
+        assertTrue(sm.onModifierLongPress(Scan.CTRL, newGesture))
+        sm.onModifierUp(Scan.CTRL, gesture = newGesture)
+        assertEquals(KeyBarModState.Locked, states[Scan.CTRL])
+        assertEquals(listOf(Scan.CTRL to true), keys)
+    }
+
+    @Test
     fun modifierShortTapArmsWithoutPrematureKeyDownAndCancelsCleanly() {
         val states = mutableMapOf<Int, KeyBarModState>()
         val events = mutableListOf<String>()

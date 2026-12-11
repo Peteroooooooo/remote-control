@@ -648,12 +648,13 @@ internal class GlVideoRenderer(
             GLES20.glUniform2f(uTexSizeLoc, sw, sh)
             GLES20.glUniform1f(uTexelsPerPxLoc, texelsPerPx)
             GLES20.glUniform3f(uBgColorLoc, bgR, bgG, bgB)
-            GLES20.glUniform2f(uPrevTexSizeLoc, animFromTexW.coerceAtLeast(1f), animFromTexH.coerceAtLeast(1f))
-            GLES20.glUniform1f(uMixLoc, activeMix)
-            GLES20.glUniform1f(uTransparentBgLoc, if (transparentMode) 1f else 0f)
-            GLES20.glUniform1f(uTrayAlphaLoc, activeTray)
-            GLES20.glUniform1f(uDarkThemeLoc, if (darkTheme) 1f else 0f)
-            GLES20.glUniform1f(uDensityLoc, dens)
+            if (transparentMode) {
+                GLES20.glUniform2f(uPrevTexSizeLoc, animFromTexW.coerceAtLeast(1f), animFromTexH.coerceAtLeast(1f))
+                GLES20.glUniform1f(uMixLoc, activeMix)
+                GLES20.glUniform1f(uTrayAlphaLoc, activeTray)
+                GLES20.glUniform1f(uDarkThemeLoc, if (darkTheme) 1f else 0f)
+                GLES20.glUniform1f(uDensityLoc, dens)
+            }
 
             quadBuffer.position(0)
             GLES20.glEnableVertexAttribArray(aPosLoc)
@@ -1041,6 +1042,7 @@ internal class GlVideoRenderer(
             uDensityLoc = GLES20.glGetUniformLocation(program, "uDensity")
 
             GLES20.glUseProgram(program)
+            GLES20.glUniform1f(uTransparentBgLoc, if (transparentMode) 1f else 0f)
             val uTexLoc = GLES20.glGetUniformLocation(program, "uTex")
             if (uTexLoc >= 0) GLES20.glUniform1i(uTexLoc, 0)
             val uPrevTexLoc = GLES20.glGetUniformLocation(program, "uPrevTex")

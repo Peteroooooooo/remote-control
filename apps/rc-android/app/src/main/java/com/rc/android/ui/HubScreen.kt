@@ -933,21 +933,23 @@ private fun WideHubTopBar(
         }
 
         // Inline compact full-pill monitor switcher aligned over the left desktop video
-        if (showSpacesPill) {
-            MonitorSpacesPill(
-                monitors = state.monitors,
-                currentIndex = state.currentMonitorIndex,
-                canCreate = canCreateVirtual,
-                hotMonitorIndex = hotMonitorIndex,
-                onMonitorPillBounds = onMonitorPillBounds,
-                onSelect = onSelectMonitor,
-                onOpenCreate = onOpenCreateVirtualDisplay,
-                onCloseVirtual = onCloseVirtualDisplay,
-                modifier = Modifier.weight(1f, fill = false),
-            )
+        Box(
+            modifier = Modifier.weight(1f),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            if (showSpacesPill) {
+                MonitorSpacesPill(
+                    monitors = state.monitors,
+                    currentIndex = state.currentMonitorIndex,
+                    canCreate = canCreateVirtual,
+                    hotMonitorIndex = hotMonitorIndex,
+                    onMonitorPillBounds = onMonitorPillBounds,
+                    onSelect = onSelectMonitor,
+                    onOpenCreate = onOpenCreateVirtualDisplay,
+                    onCloseVirtual = onCloseVirtualDisplay,
+                )
+            }
         }
-
-        Spacer(modifier = Modifier.weight(1f))
 
         LiquidNavCircleButton(
             onClick = onToggleOrientation,

@@ -67,6 +67,11 @@ pub fn requested() -> bool {
     *code().borrow() != 0
 }
 
+/// Process exit code after `goaway` completes (Windows has a sign-out handoff code).
+pub fn exit_code() -> i32 {
+    0
+}
+
 /// Resolves with the close code once someone asks the host to go away.
 pub async fn wait() -> u32 {
     let mut rx = code().subscribe();

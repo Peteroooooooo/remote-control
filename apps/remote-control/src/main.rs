@@ -11,6 +11,7 @@ use clap::{Parser, Subcommand};
 #[cfg_attr(target_os = "macos", path = "mac/agent_gui.rs")]
 mod agent_gui;
 mod audio;
+mod batch;
 #[cfg(windows)]
 mod capture;
 mod cc;
@@ -76,6 +77,7 @@ mod pipeline;
 mod power;
 #[cfg(windows)]
 mod present;
+mod popout_link;
 #[cfg_attr(target_os = "macos", path = "mac/privacy.rs")]
 mod privacy;
 mod proto;
@@ -107,6 +109,8 @@ mod video_tx;
 mod view;
 #[cfg(windows)]
 mod vp;
+#[cfg(all(test, windows))]
+mod display_matrix_tests;
 #[cfg(all(test, windows))]
 mod weak_net_tests;
 #[cfg(windows)]
@@ -170,6 +174,8 @@ enum Cmd {
         #[arg(long)]
         key: Option<std::path::PathBuf>,
     },
+    /// Print a one-time `rc1…` connection code from the running service, lobby, or host.
+    Code(cli::CodeArgs),
     /// Be online without the lobby window: devices in the list may connect
     /// (strangers on the LAN and with codes too, after the confirmation popup).
     Host(host::HostArgs),
@@ -591,6 +597,7 @@ fn main() -> Result<()> {
             println!("{}", k.public());
             Ok(())
         }
+        Cmd::Code(a) => cli::code(a),
         Cmd::Host(a) => {
             update::schedule_stale_cleanup();
             trace::init("host");
@@ -780,8 +787,9 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 /// on the clipboard; dropping the runtime would wait for them.
 fn leave_after_goodbye(r: Result<()>) -> Result<()> {
     if r.is_ok() && goaway::requested() {
-        log!("closed the sessions; exiting");
-        std::process::exit(0);
+        let code = goaway::exit_code();
+        log!("closed the sessions; exiting (code {code})");
+        std::process::exit(code);
     }
     r
 }

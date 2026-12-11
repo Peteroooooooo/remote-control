@@ -217,6 +217,10 @@ unsafe fn from_wide_string(ptr: *const u16) -> String {
 // Get network interfaces using the IP Helper API
 // Reference: https://docs.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-getadaptersaddresses
 pub fn interfaces() -> Vec<Interface> {
+    collect_interfaces(true)
+}
+
+pub(crate) fn collect_interfaces(details: bool) -> Vec<Interface> {
     #[cfg(feature = "gateway")]
     let local_ip: IpAddr = match get_local_ipaddr() {
         Some(local_ip) => local_ip,
@@ -231,7 +235,7 @@ pub fn interfaces() -> Vec<Interface> {
         let ret_val = unsafe {
             GetAdaptersAddresses(
                 AF_UNSPEC as u32,
-                GAA_FLAG_INCLUDE_GATEWAYS,
+                if details { GAA_FLAG_INCLUDE_GATEWAYS } else { 0 },
                 std::ptr::null_mut(),
                 mem.as_mut_ptr().cast(),
                 &mut dwsize,
@@ -263,7 +267,8 @@ pub fn interfaces() -> Vec<Interface> {
             let index = {
                 let anon1 = cur.Anonymous1;
                 let anon = unsafe { &anon1.Anonymous };
-                anon.IfIndex
+                // IPv6-only adapters can lack an IPv4 index.
+                if !details && anon.IfIndex == 0 { cur.Ipv6IfIndex } else { anon.IfIndex }
             };
             // Flags and Status
             let mut flags: u32 = 0;
@@ -353,7 +358,7 @@ pub fn interfaces() -> Vec<Interface> {
             #[cfg(feature = "gateway")]
             let mut gateway_candidates = GatewayCandidates::default();
             #[cfg(feature = "gateway")]
-            if flags & flags::IFF_UP != 0 {
+            if details && flags & flags::IFF_UP != 0 {
                 for gateway in gateway_addresses {
                     let neighbor_mac = get_neighbor_mac(gateway.sockaddr, cur.Luid);
                     match gateway.ip_addr {
@@ -383,7 +388,7 @@ pub fn interfaces() -> Vec<Interface> {
                 IpAddr::V4(local_ipv4) => ipv4_vec.iter().any(|x| x.addr() == local_ipv4),
                 IpAddr::V6(local_ipv6) => ipv6_vec.iter().any(|x| x.addr() == local_ipv6),
             };
-            let stats: Option<InterfaceStats> = super::stats::get_stats_from_index(index);
+            let stats: Option<InterfaceStats> = details.then(|| super::stats::get_stats_from_index(index)).flatten();
             let interface: Interface = Interface {
                 index,
                 name: adapter_name,

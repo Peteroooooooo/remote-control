@@ -21,7 +21,7 @@ use crate::{
     },
     macviewer::Handle,
     proto::CAN_HEVC,
-    video_rx::FrameQueue,
+    video_rx::{Delivered, FrameQueue},
 };
 
 /// What this Mac decodes in hardware (sent in the hello).
@@ -32,6 +32,13 @@ pub fn hevc_caps() -> Result<u8> {
     } else {
         0
     })
+}
+
+/// Returns the index of the latest keyframe in `batch` (or `0` when none), so
+/// decoding skips older superseded frames and avoids spurious keyframe requests
+/// when a keyframe is already queued behind earlier delta frames.
+fn decode_batch_start(batch: &[Delivered]) -> usize {
+    batch.iter().rposition(|f| f.header.key).unwrap_or(0)
 }
 
 /// Decodes every frame and shows the newest, until the session ends.
@@ -51,7 +58,7 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
         let Some(batch) = frames.take_wait(Duration::from_millis(50)) else {
             break;
         };
-        let start = super::decode_batch_start(&batch);
+        let start = decode_batch_start(&batch);
         let mut newest = None;
         for f in batch.into_iter().skip(start) {
             let t0 = Instant::now();
@@ -91,12 +98,10 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
             last_shown = Some(Instant::now());
             *sh.last_picture.lock().unwrap() = last_shown;
             drop(rs);
-            let mut first = sh.first_present.lock().unwrap();
-            if first.is_none() {
-                *first = Some(Instant::now());
+            super::note_first_present(true, &sh.first_present, || {
                 crate::window::mark_frame_shown();
                 log!("first picture shown");
-            }
+            });
         }
     }
     Ok(())

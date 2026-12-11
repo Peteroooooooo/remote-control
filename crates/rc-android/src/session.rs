@@ -1,7 +1,7 @@
 //! Active desktop control session (`rc/desktop/3`): control stream + video FEC/reorder + input.
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, HashSet, VecDeque},
     net::SocketAddr,
     sync::{
         Arc, Mutex,
@@ -64,6 +64,9 @@ pub trait Callback: Send + Sync + 'static {
     fn on_cursor_hidden(&self, session_token: u64);
     fn on_cursor_meta(&self, session_token: u64, kind: i32);
     fn on_cursor_pos(&self, session_token: u64, visible: bool, x: i32, y: i32);
+    // Optional on platforms that do not implement game mouse (e.g. the iOS C callback).
+    fn on_relative_mouse(&self, _session_token: u64, _active: bool) {}
+    fn on_touch_capability(&self, _token: u64, _supported: bool) {}
     fn on_vdriver_status(&self, session_token: u64, status: i32, error: &str);
     fn on_vdisplay_error(&self, session_token: u64, message: &str);
     fn on_vdisplay_pref(&self, session_token: u64, pref_json: &str);
@@ -89,8 +92,9 @@ pub trait Callback: Send + Sync + 'static {
 pub struct VdisplayHook {
     pub build_hello: Arc<dyn Fn() -> VdisplayHello + Send + Sync>,
     pub on_active_display_id: Arc<dyn Fn(&str) + Send + Sync>,
-    pub on_monitors: Arc<dyn Fn(&[rc_proto::proto::MonitorDesc]) + Send + Sync>,
+    pub on_monitors: Arc<dyn Fn(&[rc_proto::proto::MonitorDesc]) -> BTreeMap<String, u16> + Send + Sync>,
     pub on_vdisplay_error: Arc<dyn Fn() + Send + Sync>,
+    pub save_monitor_dpi: Arc<dyn Fn(&str, u16) + Send + Sync>,
 }
 
 pub struct AudioHook {
@@ -115,6 +119,18 @@ struct MonitorJson<'a> {
     is_virtual: bool,
     kind: u8,
     slot: u8,
+    dpi_percent: u16,
+    dpi_min_percent: u16,
+    dpi_max_percent: u16,
+    dpi_steps: &'static [u16],
+}
+
+fn dpi_steps(m: &rc_proto::proto::MonitorDesc) -> &'static [u16] {
+    let steps = rc_proto::proto::DPI_SCALE_STEPS;
+    if m.dpi_percent == 0 || m.dpi_min_percent == 0 || m.dpi_max_percent < m.dpi_min_percent {
+        return &[];
+    }
+    &steps[steps.partition_point(|&d| d < m.dpi_min_percent)..steps.partition_point(|&d| d <= m.dpi_max_percent)]
 }
 
 #[derive(Serialize)]
@@ -558,7 +574,7 @@ impl Peer {
 
         let vs = self.view_state.lock().unwrap().clone();
         let hello = Msg::Hello {
-            caps: CAN_HEVC,
+            caps: CAN_HEVC | if cfg!(target_os = "android") { rc_proto::proto::CAN_RELATIVE_MOUSE } else { 0 },
             proof: line.proof.clone(),
             quality: vs.quality,
             vdisplay: (self.vdisplay.build_hello)(),
@@ -1052,6 +1068,9 @@ async fn run_session(
         &peer.away,
     );
     let mut connected_notified = false;
+    let mut touch_supported = false;
+    let mut seen_dpi = HashSet::new();
+    let mut dpi_ranges: BTreeMap<String, &'static [u16]> = BTreeMap::new();
     let mut fast_rtt = net_util::FastRtt::default();
     let mut last_fps: i32 = 0;
     let mut last_kbps: i32 = 0;
@@ -1089,7 +1108,13 @@ async fn run_session(
         let mut lost: Option<Rejoin> = None;
         let mut fresh = None;
         match ev {
+            LoopEvent::Outbound(Some(Msg::TouchFrame(_))) if !touch_supported => {}
             LoopEvent::Outbound(Some(msg)) => {
+                if let Msg::SetMonitorDpi { monitor_id, dpi_percent } = &msg {
+                    let Some(steps) = dpi_ranges.get(monitor_id).copied() else { continue };
+                    if *dpi_percent != 0 && !steps.contains(dpi_percent) { continue; }
+                    (peer.vdisplay.save_monitor_dpi)(monitor_id, *dpi_percent);
+                }
                 let _ = tasks.out_tx.send(msg);
             }
             LoopEvent::Outbound(None) => break,
@@ -1126,6 +1151,10 @@ async fn run_session(
                     "正在切换到自动线路…"
                 });
 
+                // Manual route switches don't emit "connecting". Don't keep the previous
+                // host hint during the switch or on a fresh link that never sends one.
+                cb.on_relative_mouse(token, false);
+                cb.on_touch_capability(token, false);
                 tasks.abort_all();
                 conn.close(0u32.into(), b"route");
                 // Closed first: a 只走中转 line's next endpoint has the same key.
@@ -1207,6 +1236,8 @@ async fn run_session(
                     }
                 }
                 Msg::Info { width, height, encoder, streaming: s } => {
+                    touch_supported = s.multi_touch_supported;
+                    cb.on_touch_capability(token, touch_supported);
                     cb.on_stream_info(token, width as i32, height as i32, &encoder, s.fps as i32, s.max_kbps as i32);
                     live = true;
                     consent = false;
@@ -1219,7 +1250,19 @@ async fn run_session(
                     }
                 }
                 Msg::Monitors { list, current } => {
-                    (peer.vdisplay.on_monitors)(&list);
+                    let remembered_dpi = (peer.vdisplay.on_monitors)(&list);
+                    dpi_ranges.clear();
+                    for m in &list {
+                        let steps = dpi_steps(m);
+                        if m.id.is_empty() || steps.is_empty() { continue; }
+                        dpi_ranges.insert(m.id.clone(), steps);
+                        if seen_dpi.insert(m.id.clone())
+                            && let Some(&dpi) = remembered_dpi.get(&m.id)
+                            && dpi != m.dpi_percent && steps.contains(&dpi)
+                        {
+                            let _ = tasks.out_tx.send(Msg::SetMonitorDpi { monitor_id: m.id.clone(), dpi_percent: dpi });
+                        }
+                    }
                     if let Some(cur) = list.get(current as usize)
                         && !cur.id.is_empty()
                     {
@@ -1242,6 +1285,10 @@ async fn run_session(
                             is_virtual: m.is_virtual,
                             kind: m.kind,
                             slot: m.slot,
+                            dpi_percent: m.dpi_percent,
+                            dpi_min_percent: m.dpi_min_percent,
+                            dpi_max_percent: m.dpi_max_percent,
+                            dpi_steps: dpi_steps(m),
                         })
                         .collect();
                     if let Ok(json) = serde_json::to_string(&items) {
@@ -1322,6 +1369,9 @@ async fn run_session(
                 }
                 Msg::CursorPos { visible, x, y } => {
                     cb.on_cursor_pos(token, visible, x as i32, y as i32);
+                }
+                Msg::RelativeMouse { active } if !cancel.load(Ordering::Acquire) => {
+                    cb.on_relative_mouse(token, active);
                 }
                 Msg::VirtualDisplayDriverStatus { status, error } => {
                     cb.on_vdriver_status(token, status as i32, &error);
@@ -1405,6 +1455,8 @@ async fn run_session(
         conn = new_conn;
         *conn_slot.lock().unwrap() = Some(conn.clone());
         *ep_slot.lock().unwrap() = line.own_ep();
+        seen_dpi.clear();
+        dpi_ranges.clear();
         fast_rtt.reset();
         last_emitted_rtt = 0;
         peer.audio.runtime.request_reset();
@@ -1417,6 +1469,7 @@ async fn run_session(
         // `Info` on the new connection says "connected" again (the host may
         // ask its user first).
         connected_notified = false;
+        touch_supported = false;
     }
 
     if !cancel.load(Ordering::Relaxed) {
@@ -1455,12 +1508,14 @@ fn flush_takeover_ctrl(
             | Msg::MouseMove { .. }
             | Msg::MouseDelta { .. }
             | Msg::MouseButton { .. }
+            | Msg::TouchFrame(_)
             | Msg::Pen { .. }
             | Msg::GamepadState(_)
             | Msg::Wheel { .. }
             | Msg::Key { .. }
             | Msg::TextInput { .. }
-            | Msg::ReleaseAll => {}
+            | Msg::ReleaseAll
+            | Msg::SetMonitorDpi { .. } => {}
             Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. } => {
                 dropped_vdisplay_op = true;
             }
@@ -1771,6 +1826,17 @@ fn send_probe_result(
 mod tests {
     use super::*;
 
+    #[test]
+    fn display_scale_menu_respects_reported_range_and_read_only() {
+        let mut m = rc_proto::proto::MonitorDesc {
+            dpi_percent: 225, dpi_min_percent: 175, dpi_max_percent: 300, ..Default::default()
+        };
+        assert_eq!(dpi_steps(&m), &[175, 200, 225, 250, 300]);
+        m.dpi_min_percent = 0;
+        m.dpi_max_percent = 0;
+        assert!(dpi_steps(&m).is_empty());
+    }
+
     fn app_close(code: u32) -> ConnectionError {
         ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {
             error_code: code.into(),
@@ -1809,7 +1875,8 @@ mod tests {
             vdisplay: VdisplayHook {
                 build_hello: Arc::new(VdisplayHello::default),
                 on_active_display_id: Arc::new(|_| {}),
-                on_monitors: Arc::new(|_| {}),
+                on_monitors: Arc::new(|_| BTreeMap::new()),
+                save_monitor_dpi: Arc::new(|_, _| {}),
                 on_vdisplay_error: Arc::new(|| {}),
             },
             audio: AudioHook {
@@ -1856,7 +1923,8 @@ mod tests {
             vdisplay: VdisplayHook {
                 build_hello: Arc::new(move || vdisplay_hello.clone()),
                 on_active_display_id: Arc::new(|_| {}),
-                on_monitors: Arc::new(|_| {}),
+                on_monitors: Arc::new(|_| BTreeMap::new()),
+                save_monitor_dpi: Arc::new(|_, _| {}),
                 on_vdisplay_error: Arc::new(|| {}),
             },
             ..peer
@@ -2023,7 +2091,8 @@ mod tests {
             vdisplay: VdisplayHook {
                 build_hello: Arc::new(VdisplayHello::default),
                 on_active_display_id: Arc::new(|_| {}),
-                on_monitors: Arc::new(|_| {}),
+                on_monitors: Arc::new(|_| BTreeMap::new()),
+                save_monitor_dpi: Arc::new(|_, _| {}),
                 on_vdisplay_error: Arc::new(|| {}),
             },
             audio: AudioHook {
@@ -2038,11 +2107,13 @@ mod tests {
         let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
         ctrl_tx.send(Msg::InputTick { ms: 100 }).unwrap();
+        ctrl_tx.send(Msg::MouseDelta { dx: -4, dy: 9 }).unwrap();
         ctrl_tx.send(Msg::MouseButton { button: 0, down: true }).unwrap();
         ctrl_tx.send(Msg::Key { scan: 0x1E, down: true }).unwrap();
         ctrl_tx.send(Msg::TextInput { text: "stale".into() }).unwrap();
         ctrl_tx.send(Msg::VirtualDisplayCreate { width: 1920, height: 1080, hz: 60, dpi_percent: 100, auto: false }).unwrap();
         ctrl_tx.send(Msg::VirtualDisplayDriverInstall).unwrap();
+        ctrl_tx.send(Msg::SetMonitorDpi { monitor_id: "screen".into(), dpi_percent: 150 }).unwrap();
         ctrl_tx.send(Msg::Audio(AudioCfg::default())).unwrap();
         ctrl_tx.send(Msg::Quality(quality.clone())).unwrap();
         ctrl_tx.send(Msg::WatchWindows { mode: 1 }).unwrap();
@@ -2058,7 +2129,7 @@ mod tests {
         while let Ok(m) = out_rx.try_recv() {
             sent.push(m);
         }
-        assert!(!sent.iter().any(|m| matches!(m, Msg::MouseButton { .. } | Msg::Key { .. } | Msg::TextInput { .. } | Msg::InputTick { .. } | Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayDriverInstall)));
+        assert!(!sent.iter().any(|m| matches!(m, Msg::MouseDelta { .. } | Msg::MouseButton { .. } | Msg::Key { .. } | Msg::TextInput { .. } | Msg::InputTick { .. } | Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayDriverInstall | Msg::SetMonitorDpi { .. })));
         assert!(sent.iter().any(|m| matches!(m, Msg::Audio(a) if a.channels == 1 && a.host_volume == 55)));
         assert!(sent.iter().any(|m| matches!(m, Msg::Quality(q) if q.short == 1080)));
         assert!(sent.iter().any(|m| matches!(m, Msg::WatchWindows { mode: 1 })));

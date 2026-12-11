@@ -99,6 +99,8 @@ pub(crate) enum TransportConfig {
     Ip {
         /// The actual IP Config
         config: ip::Config,
+        /// Preferred port for an otherwise ephemeral socket; zero disables the preference.
+        preferred_port: u16,
         /// Was this added explicitly by the user.
         is_user_defined: bool,
     },
@@ -129,6 +131,7 @@ impl TransportConfig {
                 is_required: true,
                 is_default: false,
             },
+            preferred_port: 0,
             is_user_defined: false,
         }
     }
@@ -146,6 +149,7 @@ impl TransportConfig {
                 is_required: false,
                 is_default: false,
             },
+            preferred_port: 0,
             is_user_defined: false,
         }
     }
@@ -205,6 +209,7 @@ impl Transports {
             for config in configs {
                 if let TransportConfig::Ip {
                     config,
+                    preferred_port,
                     is_user_defined,
                 } = config
                 {
@@ -214,7 +219,7 @@ impl Transports {
                     {
                         continue;
                     }
-                    ip_configs.push(*config);
+                    ip_configs.push((*config, *preferred_port));
                 }
             }
             ip_configs
@@ -412,7 +417,13 @@ impl Transports {
         })
     }
 
-    /// Returns the bound addresses for IP based transports
+    /// Sockets to release after QUIC drains, before another endpoint claims the port.
+    #[cfg(not(wasm_browser))]
+    pub(crate) fn preferred_sockets(&self) -> Vec<Arc<netwatch::UdpSocket>> {
+        self.ip.iter().filter_map(|t| t.preferred_socket()).collect()
+    }
+
+    /// Returns the configured bind addresses for IP transports.
     #[cfg(not(wasm_browser))]
     pub(crate) fn ip_bind_addrs(&self) -> Vec<SocketAddr> {
         self.ip.iter().map(|t| t.bind_addr()).collect()
@@ -1327,7 +1338,7 @@ mod tests {
             let (sender, receiver) = RelaySender::bounded_for_test(capacity);
             let sender = TransportsSender {
                 #[cfg(not(wasm_browser))]
-                ip: IpTransports::bind(ip_configs, &EndpointMetrics::default())
+                ip: IpTransports::bind(ip_configs.map(|c| (c, 0)), &EndpointMetrics::default())
                     .expect("test transports must bind")
                     .create_sender(),
                 relay: vec![sender],

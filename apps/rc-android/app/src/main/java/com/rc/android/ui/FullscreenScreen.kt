@@ -9,6 +9,7 @@ import android.os.VibratorManager
 import android.graphics.Bitmap
 import android.view.PointerIcon as AndroidPointerIcon
 import android.view.Surface
+import android.view.ViewTreeObserver
 import android.view.inputmethod.InputMethodManager
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
@@ -157,6 +158,9 @@ import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.isTertiaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
+import com.rc.android.input.GameMouseCapture
+import com.rc.android.input.GameMouseCursor
+import com.rc.android.input.gameMouseCursor
 import com.rc.android.input.ExternalMouseButtons
 import com.rc.android.input.ExternalMouseState
 import androidx.compose.ui.layout.ContentScale
@@ -169,6 +173,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -337,6 +342,8 @@ fun FullscreenScreen(
     onDisconnect: () -> Unit,
     onToggleOrientation: () -> Unit,
     onSetTouchMode: (TouchMode) -> Unit,
+    onNativeMultiTouchChange: (Boolean) -> Unit,
+    onTouchFrame: (IntArray) -> Unit,
     onUpdateQuality: ((QualityPrefs) -> QualityPrefs) -> Unit,
     onToggleAudioEnabled: () -> Unit,
     onSetAudioVolume: (Int, Boolean) -> Unit,
@@ -347,6 +354,8 @@ fun FullscreenScreen(
     onSelectMonitor: (Int) -> Unit,
     onOpenCreateVirtualDisplay: () -> Unit,
     onCloseVirtualDisplay: (String) -> Unit,
+    onSetMonitorDpi: (String, Int) -> Unit,
+    onToggleRememberMonitorDpi: () -> Unit = {},
     onInstallVirtualDisplayDriver: () -> Unit,
     onTogglePrivacyScreen: () -> Unit = {},
     onToggleAutoPrivacy: () -> Unit = {},
@@ -354,6 +363,7 @@ fun FullscreenScreen(
     onMouseMove: (Float, Float) -> Unit,
     onMouseButton: (Int, Boolean) -> Unit,
     externalMouseState: ExternalMouseState = remember { ExternalMouseState() },
+    gameMouse: GameMouseCapture? = null,
     onPen: (Int, Float, Float, Float, Int, Int, Int) -> Unit,
     onWheel: (Int, Boolean) -> Unit,
     onSendText: (String) -> Unit,
@@ -397,6 +407,10 @@ fun FullscreenScreen(
     var kbDraftField by remember { mutableStateOf(TextFieldValue(MORPH_DRAFT_SENTINEL, TextRange(1))) }
     val morphCtx = LocalContext.current
     val hostComposeView = LocalView.current
+    val sendNativeFrame by rememberUpdatedState(onTouchFrame)
+    val nativeInput = remember(hostComposeView) {
+        NativeTouchInput({ hostComposeView.postOnAnimation(it) }, { sendNativeFrame(it) })
+    }
     var customMorphKeys by remember { mutableStateOf(MorphKeyStore.loadCustomKeys(morphCtx)) }
     var morphOrder by remember { mutableStateOf(MorphKeyStore.loadOrder(morphCtx, customMorphKeys)) }
     var morphWidthPct by remember { mutableIntStateOf(MorphKeyStore.loadWidthPct(morphCtx)) }
@@ -404,6 +418,28 @@ fun FullscreenScreen(
     var touchTutorialVisible by remember { mutableStateOf(false) }
     var kbTutorialVisible by remember { mutableStateOf(false) }
     var gamepadTutorialVisible by remember { mutableStateOf(false) }
+    var externalMouseActive by remember { mutableStateOf(false) }
+    val gameMouseAvailable = gameMouse != null && state.sessionPhase == SessionPhase.Connected &&
+        state.hasFirstFrame && !inputBarOpen && !imeShown && !state.createDisplayOpen &&
+        !state.virtualGamepadOpen && !touchTutorialVisible && !kbTutorialVisible && !gamepadTutorialVisible
+    LaunchedEffect(gameMouseAvailable, menuExpanded) {
+        if (!gameMouseAvailable || menuExpanded) gameMouse?.release()
+    }
+    LaunchedEffect(state.sessionPhase) {
+        if (state.sessionPhase != SessionPhase.Connected) {
+            externalMouseActive = false
+            gameMouse?.resetSession()
+        }
+    }
+    DisposableEffect(gameMouse, state.activeDevice?.id) { onDispose { gameMouse?.resetSession() } }
+    DisposableEffect(gameMouse, state.activeDevice?.id, state.currentMonitorIndex) {
+        onDispose {
+            externalMouseActive = false
+            gameMouse?.releaseByUser()
+        }
+    }
+    BackHandler(enabled = gameMouse?.armed == true) { gameMouse?.releaseByUser() }
+
     var everConnected by remember { mutableStateOf(false) }
     var wasReconnect by remember { mutableStateOf(false) }
     LaunchedEffect(state.sessionPhase) {
@@ -512,8 +548,25 @@ fun FullscreenScreen(
         modMachine.onModifierUp(scan)
     }
 
-    DisposableEffect(Unit) {
-        onDispose { releaseAllModifiers() }
+    DisposableEffect(hostComposeView, modMachine) {
+        // MainActivity sends ReleaseAll on this same window-focus loss. Reset on the UI thread
+        // in the focus event itself, not on a later composition after new input could arrive.
+        val listener = ViewTreeObserver.OnWindowFocusChangeListener { focused ->
+            if (!focused) {
+                externalMouseActive = false
+                nativeInput.cancel()
+                modMachine.resetAfterGlobalRelease()
+            }
+        }
+        val observer = hostComposeView.viewTreeObserver
+        observer.addOnWindowFocusChangeListener(listener)
+        if (!hostComposeView.hasWindowFocus()) modMachine.resetAfterGlobalRelease()
+        onDispose {
+            // A floating observer may be merged into the window observer during attach.
+            val current = if (observer.isAlive) observer else hostComposeView.viewTreeObserver
+            current.removeOnWindowFocusChangeListener(listener)
+            releaseAllModifiers()
+        }
     }
 
     fun sendDraftToRemote(text: String, withEnter: Boolean) {
@@ -703,13 +756,23 @@ fun FullscreenScreen(
     // Set once the user touches the screen: from then on window updates from the PC no longer
     // re-frame the view or move the cursor back to the window's centre. Reset per window/monitor.
     // (A plain state, not keyed, so gesture handlers that outlive a window switch still see it.)
+    val nativeMode = state.nativeMultiTouch && state.hostSupportsMultiTouch && state.touchMode == TouchMode.Direct &&
+        state.sessionPhase == SessionPhase.Connected
+    // Removing a surface, opening the controls or changing display must end the gesture on its old target.
+    val nativeInteractive = nativeMode && !menuExpanded && !state.createDisplayOpen &&
+        !touchTutorialVisible && !kbTutorialVisible && !gamepadTutorialVisible
+    DisposableEffect(nativeInteractive, state.currentMonitorIndex,
+        state.streamMeta.width, state.streamMeta.height, videoContainerSize) {
+        onDispose { nativeInput.cancel() }
+    }
     var userAdjustedViewport by remember { mutableStateOf(false) }
-    LaunchedEffect(state.activeWindow?.hwnd, state.currentMonitorIndex) {
-        userAdjustedViewport = false
+    LaunchedEffect(nativeMode, state.activeWindow?.hwnd, state.currentMonitorIndex) {
+        userAdjustedViewport = nativeMode
+        if (nativeMode) { zoomScale = 1f; panX = 0f; panY = 0f }
     }
 
     fun applyInitialWindowFocus(size: IntSize) {
-        if (size.width <= 0 || size.height <= 0) return
+        if (nativeMode || size.width <= 0 || size.height <= 0) return
         val win = state.activeWindow
         if (win == null) {
             if (!userAdjustedViewport) {
@@ -945,7 +1008,7 @@ fun FullscreenScreen(
         py = liveEffectivePanY(),
     )
 
-    fun liveMapToStream(offset: Offset): Pair<Float, Float>? = mapScreenToStream(
+    fun liveMapToStream(offset: Offset, clamp: Boolean = true): Pair<Float, Float>? = mapScreenToStream(
         offset = offset,
         cw = videoContainerSize.width.toFloat(),
         ch = videoContainerSize.height.toFloat(),
@@ -954,6 +1017,7 @@ fun FullscreenScreen(
         scale = zoomScale,
         px = panX,
         py = liveEffectivePanY(),
+        clamp = clamp,
     )
 
     fun liveClampPan(px: Float, py: Float, scale: Float): Pair<Float, Float> = clampPanOffset(
@@ -1098,7 +1162,16 @@ fun FullscreenScreen(
         return true
     }
 
-    var externalMouseActive by remember { mutableStateOf(false) }
+    LaunchedEffect(state.remoteRelativeMouse, externalMouseActive, gameMouseAvailable, menuExpanded, gameMouse?.granted) {
+        gameMouse?.syncRemote(
+            root = hostComposeView,
+            remoteActive = state.remoteRelativeMouse,
+            externalMouseActive = externalMouseActive,
+            available = gameMouseAvailable && !menuExpanded,
+        )
+    }
+    val mouseCursor = gameMouseCursor(gameMouse?.armed == true, state.remoteRelativeMouse,
+        gameMouse?.absoluteFallback == true, state.cursorVisible)
     val hiddenMousePointerIcon = remember(context) {
         val nativeIcon = runCatching {
             val emptyBmp = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
@@ -1120,6 +1193,8 @@ fun FullscreenScreen(
             while (true) {
                 val event = awaitPointerEvent(PointerEventPass.Initial)
                 val mouseChange = event.changes.firstOrNull { it.type == PointerType.Mouse } ?: continue
+                // Ordinary events still belong to this handler until the OS grants capture.
+                if (gameMouse?.granted == true) continue
                 val now = SystemClock.uptimeMillis()
                 val buttons = ExternalMouseButtons.fromFlags(
                     primary = event.buttons.isPrimaryPressed,
@@ -1158,6 +1233,7 @@ fun FullscreenScreen(
                         externalMouseActive = false
                     }
                     PointerEventType.Press -> {
+                        externalMouseActive = true
                         event.changes.forEach { it.consume() }
                         capsuleDimmed = true
                         if (morphImeMode == MorphImeMode.Draft) {
@@ -1365,7 +1441,9 @@ fun FullscreenScreen(
         try {
             awaitEachGesture {
                 val firstDown = awaitFirstDown(requireUnconsumed = false)
-                if (firstDown.type == PointerType.Mouse) {
+                if (firstDown.type == PointerType.Mouse || (allowDirectMultiTouch && firstDown.type == PointerType.Touch &&
+                    currentState.nativeMultiTouch && currentState.hostSupportsMultiTouch && currentState.touchMode == TouchMode.Direct &&
+                    currentState.sessionPhase == SessionPhase.Connected && !currentMenuExpanded)) {
                     return@awaitEachGesture
                 }
                 firstDown.consume()
@@ -1523,7 +1601,8 @@ fun FullscreenScreen(
 
     @Composable
     fun CursorOverlay() {
-        val showLocalCursor = state.cursorVisible && (state.touchMode == TouchMode.Trackpad || externalMouseActive)
+        if (mouseCursor != GameMouseCursor.SESSION) return
+        val showLocalCursor = state.touchMode == TouchMode.Trackpad || externalMouseActive
         val showHostCursor = hostCursorVisible
         val showCursor = showLocalCursor || showHostCursor
         val hasContainer = videoContainerSize.width > 0 && videoContainerSize.height > 0
@@ -1716,8 +1795,12 @@ fun FullscreenScreen(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerHoverIcon(hiddenMousePointerIcon, overrideDescendants = true)
+                    .pointerHoverIcon(if (mouseCursor == GameMouseCursor.NATIVE) PointerIcon.Default else hiddenMousePointerIcon,
+                        overrideDescendants = true)
                     .externalMousePointerInput()
+                    .then(if (nativeInteractive) Modifier.pointerInteropFilter { ev ->
+                        nativeInput.motion(ev, ::liveMapToStream)
+                    } else Modifier)
                     .trackpadGestureInput(
                         allowDirectMultiTouch = true,
                     ),
@@ -1781,6 +1864,18 @@ fun FullscreenScreen(
                 onEditingChange = { gamepadEditing = it },
                 layout = gamepadLayout,
                 onLayoutChange = { updateGamepadLayout(it) },
+            )
+        }
+
+        if (gameMouse?.armed == true) {
+            Text(
+                text = if (gameMouse.granted) {
+                    if (s.isEn) "Release mouse · Esc" else "释放鼠标 · Esc"
+                } else if (s.isEn) "Cancel capture" else "取消捕获",
+                color = Color.White,
+                modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(8.dp)
+                    .clip(RoundedCornerShape(16.dp)).background(Color.Black.copy(alpha = 0.65f))
+                    .clickable { gameMouse.releaseByUser() }.padding(horizontal = 16.dp, vertical = 10.dp),
             )
         }
 
@@ -2354,6 +2449,8 @@ fun FullscreenScreen(
                                         } else {
                                             "触控板：单指移光标，双指缩放拖动，右下轮盘滚动"
                                         }
+                                    } else if (state.nativeMultiTouch && state.hostSupportsMultiTouch) {
+                                        if (s.isEn) "Native touch: fingers control Windows directly" else "原生触控：多指直接操作 Windows"
                                     } else {
                                         if (s.isEn) {
                                             "Touch: tap directly, 2-finger pinch/pan, bottom-right wheel to scroll"
@@ -2576,6 +2673,12 @@ fun FullscreenScreen(
                     state = state,
                     liveStats = liveStats,
                     menuPage = menuPage,
+                    onCaptureMouse = if (!gameMouseAvailable) null else ({
+                        onMenuExpandedChange(false)
+                        gameMouse?.start(hostComposeView) {
+                            onShowToast(if (s.isEn) "Mouse capture unavailable" else "当前无法捕获鼠标")
+                        }
+                    }),
                     onNavigate = { menuPage = it },
                     gamepadLayout = gamepadLayout,
                     onGamepadLayoutChange = { updateGamepadLayout(it) },
@@ -2587,6 +2690,8 @@ fun FullscreenScreen(
                         onOpenCreateVirtualDisplay()
                     },
                     onCloseVirtualDisplay = onCloseVirtualDisplay,
+                    onSetMonitorDpi = onSetMonitorDpi,
+                    onToggleRememberMonitorDpi = onToggleRememberMonitorDpi,
                     onUpdateQuality = onUpdateQuality,
                     onToggleAudioEnabled = onToggleAudioEnabled,
                     onSetAudioVolume = onSetAudioVolume,
@@ -2634,6 +2739,7 @@ fun FullscreenScreen(
                         onDisconnect()
                     },
                 edgeAutoHide = edgeAutoHide,
+                onNativeMultiTouchChange = onNativeMultiTouchChange,
                 onToggleEdgeAutoHide = { next ->
                     edgeAutoHide = next
                     CapsuleLayoutStore.setEdgeAutoHide(context, next)
@@ -3087,9 +3193,9 @@ fun FullscreenScreen(
                     onTapKey(Scan.BACKSPACE)
                 },
                 onHitShortcut = { def -> hitMorphShortcut(def) },
-                onModifierDown = { modMachine.onModifierDown(it) },
-                onModifierLongPress = { modMachine.onModifierLongPress(it) },
-                onModifierUp = { scan, canceled -> modMachine.onModifierUp(scan, canceled) },
+                onModifierDown = modMachine::onModifierDown,
+                onModifierLongPress = modMachine::onModifierLongPress,
+                onModifierUp = modMachine::onModifierUp,
                 onTogglePcKeyboard = {
                     pcKeyboardOpen = !pcKeyboardOpen
                     if (pcKeyboardOpen) {
@@ -3252,9 +3358,9 @@ fun FullscreenScreen(
                 activeTab = KbTab.Pc,
                 suspendDirectIme = true,
                 onToggleModifier = { toggleStickyModifier(it) },
-                onModifierDown = { modMachine.onModifierDown(it) },
-                onModifierLongPress = { modMachine.onModifierLongPress(it) },
-                onModifierUp = { scan, canceled -> modMachine.onModifierUp(scan, canceled) },
+                onModifierDown = modMachine::onModifierDown,
+                onModifierLongPress = modMachine::onModifierLongPress,
+                onModifierUp = modMachine::onModifierUp,
                 onKey = { scan ->
                     modMachine.fireKey(scan)
                 },
@@ -3853,12 +3959,15 @@ private fun FullscreenControlCenterPopover(
     state: RcUiState,
     liveStats: State<LiveStats>,
     menuPage: ControlCenterPage,
+    onCaptureMouse: (() -> Unit)?,
     onNavigate: (ControlCenterPage) -> Unit,
     gamepadLayout: VirtualGamepadLayoutConfig,
     onGamepadLayoutChange: (VirtualGamepadLayoutConfig) -> Unit,
     onSelectMonitor: (Int) -> Unit,
     onOpenCreateVirtualDisplay: () -> Unit,
     onCloseVirtualDisplay: (String) -> Unit,
+    onSetMonitorDpi: (String, Int) -> Unit,
+    onToggleRememberMonitorDpi: () -> Unit,
     onUpdateQuality: ((QualityPrefs) -> QualityPrefs) -> Unit,
     onToggleAudioEnabled: () -> Unit,
     onSetAudioVolume: (Int, Boolean) -> Unit,
@@ -3876,6 +3985,7 @@ private fun FullscreenControlCenterPopover(
     onDisconnect: () -> Unit,
     edgeAutoHide: Boolean,
     onToggleEdgeAutoHide: (Boolean) -> Unit,
+    onNativeMultiTouchChange: (Boolean) -> Unit,
     morphOrder: List<String>,
     onMorphOrderChange: (List<String>) -> Unit,
     customMorphKeys: List<MorphShortcutDef>,
@@ -3942,13 +4052,16 @@ private fun FullscreenControlCenterPopover(
                         onSetHostAudioVolume = onSetHostAudioVolume,
                         edgeAutoHide = edgeAutoHide,
                         onToggleEdgeAutoHide = onToggleEdgeAutoHide,
+                        onNativeMultiTouchChange = onNativeMultiTouchChange,
                         morphOrderCount = morphOrder.size,
+                        onCaptureMouse = onCaptureMouse,
                         onNavigate = onNavigate,
                     )
 
                     ControlCenterPage.Display -> ControlCenterDisplayPage(
-                        monitors = state.monitors,
-                        currentIndex = state.currentMonitorIndex,
+                        state = state,
+                        onSetMonitorDpi = onSetMonitorDpi,
+                        onToggleRememberMonitorDpi = onToggleRememberMonitorDpi,
                         canCreate = canCreateVirtualDisplay,
                         onBack = { onNavigate(ControlCenterPage.Root) },
                         onSelectMonitor = onSelectMonitor,
@@ -4033,7 +4146,9 @@ private fun ControlCenterRootPage(
     onSetHostAudioVolume: (Int, Boolean) -> Unit,
     edgeAutoHide: Boolean,
     onToggleEdgeAutoHide: (Boolean) -> Unit,
+    onNativeMultiTouchChange: (Boolean) -> Unit,
     morphOrderCount: Int,
+    onCaptureMouse: (() -> Unit)?,
     onNavigate: (ControlCenterPage) -> Unit,
 ) {
     val s = RcL10n.current
@@ -4183,6 +4298,13 @@ private fun ControlCenterRootPage(
             summary = qualitySummary,
             onClick = { onNavigate(ControlCenterPage.Quality) },
         )
+        if (onCaptureMouse != null) P2NavRow(
+            icon = Icons.Rounded.Mouse,
+            title = if (s.isEn) "Game mouse" else "游戏鼠标",
+            subtitle = if (s.isEn) "Capture external mouse · Esc or Back releases" else "捕获外接鼠标 · 按 Esc 或返回即可释放",
+            summary = if (s.isEn) "Capture" else "启用",
+            onClick = onCaptureMouse,
+        )
         P2NavRow(
             icon = Icons.Rounded.SportsEsports,
             title = s.fsNavGamepadTitle,
@@ -4213,6 +4335,16 @@ private fun ControlCenterRootPage(
             checked = edgeAutoHide,
             onCheckedChange = onToggleEdgeAutoHide,
         )
+        P2ToggleRow(
+            title = if (s.isEn) "Native multi-touch" else "原生多点触控",
+            subtitle = if (!state.hostSupportsMultiTouch) {
+                if (s.isEn) "Requires a supported Windows host and input permission" else "需要支持此功能的 Windows 被控端和输入权限"
+            } else if (s.isEn) "In Direct mode, pinch the remote content instead of the local picture"
+            else "直触时用双指缩放远程内容，而不是本地画面",
+            checked = state.nativeMultiTouch,
+            enabled = state.hostSupportsMultiTouch,
+            onCheckedChange = onNativeMultiTouchChange,
+        )
 
         P2MenuSep()
 
@@ -4232,16 +4364,19 @@ private fun ControlCenterRootPage(
 
 @Composable
 private fun ControlCenterDisplayPage(
-    monitors: List<MonitorInfo>,
-    currentIndex: Int,
+    state: RcUiState,
     canCreate: Boolean,
     onBack: () -> Unit,
     onSelectMonitor: (Int) -> Unit,
     onCloseVirtualDisplay: (String) -> Unit,
+    onSetMonitorDpi: (String, Int) -> Unit,
+    onToggleRememberMonitorDpi: () -> Unit,
     onOpenCreateVirtualDisplay: () -> Unit,
 ) {
     val s = RcL10n.current
     Column(modifier = Modifier.fillMaxWidth()) {
+        val monitors = state.monitors
+        val currentIndex = state.currentMonitorIndex
         P2SubHeader(title = s.fsNavDisplayTitle, onBack = onBack)
         P2SectionLabel(s.fsAllDisplays)
 
@@ -4258,7 +4393,7 @@ private fun ControlCenterDisplayPage(
                 val title = s.monitorTitle(m.index, m.primary, m.isVirtual, m.slot)
                 val kind = s.monitorKind(m.kind)
                 val spec = buildString {
-                    append("${m.width}×${m.height} · ${m.hz} Hz")
+                    append("${m.width}×${m.height} · ${m.hz} Hz${m.scaleLabel}")
                     if (m.isVirtual) {
                         append(" · ${s.monVirtual}")
                         if (kind.isNotEmpty()) append(" ($kind)")
@@ -4331,6 +4466,15 @@ private fun ControlCenterDisplayPage(
         }
 
         Spacer(modifier = Modifier.height(6.dp))
+        if (state.dpiMonitor != null) {
+            MonitorDpiRow(
+                state = state,
+                onSet = onSetMonitorDpi,
+                onToggleRememberMonitorDpi = onToggleRememberMonitorDpi,
+                darkSurface = true,
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+        }
         // Full-width bottom "+ 新建虚拟屏" button
         Box(
             modifier = Modifier
@@ -5692,6 +5836,7 @@ internal fun mapScreenToStream(
     scale: Float,
     px: Float,
     py: Float,
+    clamp: Boolean = true,
 ): Pair<Float, Float>? {
     val (baseW, baseH) = computeVideoRect(cw, ch, sw, sh) ?: return null
     // Exact mirror of GlVideoSurfaceView.drawFrame() & fragment shader uVideoRect math
@@ -5699,6 +5844,7 @@ internal fun mapScreenToStream(
     val scaledH = baseH * scale
     val left = cw * 0.5f + px - scaledW * 0.5f
     val top = ch * 0.5f + py - scaledH * 0.5f
+    if (!clamp && (offset.x !in left..(left + scaledW) || offset.y !in top..(top + scaledH))) return null
     val nx = ((offset.x - left) / scaledW).coerceIn(0f, 1f)
     val ny = ((offset.y - top) / scaledH).coerceIn(0f, 1f)
     return nx to ny

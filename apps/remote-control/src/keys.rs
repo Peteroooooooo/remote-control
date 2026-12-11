@@ -6,6 +6,23 @@
 
 use std::collections::HashSet;
 
+#[cfg(windows)]
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, VIRTUAL_KEY, VK_CAPITAL, VK_NUMLOCK, VK_PAUSE, VK_SCROLL,
+};
+
+#[cfg(windows)]
+pub const LOCK_KEYS: [(u8, VIRTUAL_KEY, u16); 3] =
+    [(1, VK_CAPITAL, 0x3A), (2, VK_NUMLOCK, 0xE045), (4, VK_SCROLL, 0x46)];
+
+/// Windows reports the toggle in bit zero, not in the pressed bit.
+#[cfg(windows)]
+pub fn lock_keys() -> u8 {
+    LOCK_KEYS
+        .iter()
+        .fold(0, |mask, &(bit, vk, _)| mask | if unsafe { GetKeyState(i32::from(vk.0)) } & 1 != 0 { bit } else { 0 })
+}
+
 const CTRL: [u16; 2] = [0x1D, 0xE01D];
 const ALT: [u16; 2] = [0x38, 0xE038];
 const SHIFT: [u16; 2] = [0x2A, 0x36];
@@ -78,6 +95,17 @@ pub fn scan_code(raw: u32, extended: bool) -> u16 {
     }
 }
 
+/// Keep the established Num Lock wire code separate from Pause, even if
+/// Windows supplies the same low scan byte on a given keyboard.
+#[cfg(windows)]
+pub fn event_scan_code(vk: u32, raw: u32, extended: bool) -> u16 {
+    if vk == u32::from(VK_NUMLOCK.0) {
+        0xE045
+    } else {
+        scan_code(raw, extended && !(vk == u32::from(VK_PAUSE.0) && raw == 0x45))
+    }
+}
+
 impl KeyRouter {
     /// `local` is what the local system thinks is held (keys it saw before
     /// the hook took over); keys sent to the host never reach it.
@@ -105,6 +133,12 @@ impl KeyRouter {
         }
         self.remote.insert(scan);
         Route::Remote { scan, down }
+    }
+
+    /// Takes and clears every scan code currently held on the host, so the
+    /// viewer can release held keys without sending a device-wide `ReleaseAll`.
+    pub fn drain_remote(&mut self) -> Vec<u16> {
+        self.remote.drain().collect()
     }
 
     /// The host was told to let go of everything.
@@ -177,6 +211,28 @@ mod tests {
         r.route(0x5B, 0xE05B, true, NONE);
         r.clear();
         assert_eq!(r.route(0x5B, 0xE05B, false, NONE), Route::Local);
+    }
+
+    #[test]
+    fn drain_remote_returns_held_keys_and_clears_router() {
+        let mut r = KeyRouter::default();
+        assert_eq!(r.route(0x57, 0x11, true, NONE), Route::Remote { scan: 0x11, down: true });
+        assert_eq!(r.route(0xA2, 0x1D, true, NONE), Route::Remote { scan: 0x1D, down: true });
+        let mut held = r.drain_remote();
+        held.sort_unstable();
+        assert_eq!(held, vec![0x11, 0x1D]);
+        assert!(r.drain_remote().is_empty());
+        assert_eq!(r.route(0x57, 0x11, false, NONE), Route::Local);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lock_wire_code_does_not_consume_pause_or_navigation() {
+        assert_eq!(event_scan_code(VK_NUMLOCK.0.into(), 0x45, true), 0xE045);
+        assert_eq!(event_scan_code(VK_NUMLOCK.0.into(), 0x45, false), 0xE045);
+        assert_eq!(event_scan_code(VK_PAUSE.0.into(), 0x45, true), 0x0045);
+        assert_eq!(event_scan_code(VK_LEFT, 0x4B, true), 0xE04B);
+        assert_eq!(event_scan_code(VK_LEFT, 0x4B, false), 0x004B);
     }
 
     #[test]

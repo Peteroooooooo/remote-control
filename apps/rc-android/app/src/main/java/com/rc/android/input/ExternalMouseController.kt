@@ -31,6 +31,7 @@ object ExternalMouseButtons {
         back: Boolean,
         forward: Boolean,
     ): Set<Int> {
+        if (!primary && !secondary && !tertiary && !back && !forward) return emptySet()
         val result = LinkedHashSet<Int>(2)
         if (primary) result.add(HOST_LEFT)
         if (secondary) result.add(HOST_RIGHT)

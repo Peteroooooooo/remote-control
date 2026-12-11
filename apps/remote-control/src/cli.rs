@@ -8,6 +8,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Subcommand};
 use iroh::EndpointId;
 use rc_ident::{
+    batch_code::BatchCode,
     conn_code::{ConnCode, Find},
     relay_code::RelayCode,
 };
@@ -122,6 +123,137 @@ async fn scan(total: Duration, s: &Store, me: &iroh::EndpointId) -> Result<()> {
 }
 
 #[derive(Args)]
+pub struct CodeArgs {
+    /// Issue a reusable `rcb1…` batch enrollment code instead of a one-time `rc1…` code.
+    #[arg(long)]
+    batch: bool,
+    /// Batch code lifetime in hours (1..=720, default 24; requires --batch).
+    #[arg(long, requires = "batch")]
+    ttl: Option<u64>,
+    /// Maximum number of devices allowed to enroll (1..=5000, default 50; requires --batch).
+    #[arg(long, requires = "batch")]
+    max_devices: Option<usize>,
+    /// Revoke the active batch enrollment code without removing enrolled devices (requires --batch).
+    #[arg(long, requires = "batch", conflicts_with_all = ["ttl", "max_devices"])]
+    revoke: bool,
+    /// Output machine-readable JSON (code, device_id, addrs, relays).
+    #[arg(long)]
+    json: bool,
+}
+
+/// Requests a one-time `rc1…` connection code (or with `--batch`, a reusable
+/// `rcb1…` batch enrollment code) from the running node and prints it to stdout.
+pub fn code(a: CodeArgs) -> Result<()> {
+    if a.batch {
+        if a.revoke {
+            let reply = node::call_here("batch-revoke").with_context(|| {
+                "cannot reach a local Remote Control node; start the lobby, the background service, or `remote-control host` in this session"
+            })?;
+            if reply.trim() == "err\tunknown request batch-revoke" {
+                bail!("update and restart the running Remote Control service, lobby, or host to match this CLI");
+            }
+            if reply.starts_with("err\t") {
+                bail!("the node could not revoke the active batch code");
+            }
+            if reply.trim() != "ok" {
+                bail!("unexpected node reply to batch-revoke request");
+            }
+            if a.json {
+                println!("{}", serde_json::json!({ "revoked": true }));
+            } else {
+                println!("revoked");
+            }
+            return Ok(());
+        }
+        let ttl = a.ttl.unwrap_or(crate::batch::DEFAULT_TTL_HOURS);
+        let max_devices = a.max_devices.unwrap_or(crate::batch::DEFAULT_MAX_DEVICES);
+        if !(1..=crate::batch::MAX_TTL_HOURS).contains(&ttl) {
+            bail!("ttl must be between 1 and {} hours", crate::batch::MAX_TTL_HOURS);
+        }
+        if !(1..=crate::batch::MAX_DEVICES_CAP).contains(&max_devices) {
+            bail!("max-devices must be between 1 and {}", crate::batch::MAX_DEVICES_CAP);
+        }
+        let reply = node::call_here(&format!("batch-code\t{ttl}\t{max_devices}")).with_context(|| {
+            "cannot reach a local Remote Control node; start the lobby, the background service, or `remote-control host` in this session"
+        })?;
+        println!("{}", format_batch_code_output(&reply, ttl, max_devices, a.json)?);
+        return Ok(());
+    }
+    let reply = node::call_here("code-cli").with_context(|| {
+        "cannot reach a local Remote Control node; start the lobby, the background service, or `remote-control host` in this session"
+    })?;
+    println!("{}", format_code_output(&reply, a.json)?);
+    Ok(())
+}
+
+fn format_batch_code_output(reply: &str, ttl_hours: u64, max_devices: usize, json: bool) -> Result<String> {
+    if reply.trim().starts_with("err\tunknown request batch-code") {
+        bail!("update and restart the running Remote Control service, lobby, or host to match this CLI");
+    }
+    if reply.starts_with("err\t") {
+        bail!("the node could not issue a batch enrollment code");
+    }
+    let code = reply.strip_prefix("ok\t").ok_or_else(|| anyhow!("unexpected node reply to batch-code request"))?.trim();
+    let parsed = BatchCode::decode(code).map_err(|_| anyhow!("invalid batch enrollment code returned by node"))?;
+    if !json {
+        return Ok(code.to_string());
+    }
+    let (find, relays, public_relay) = match parsed.find {
+        Find::Relay(urls) => (
+            "relay",
+            urls.into_iter().map(|u| u.to_string()).collect::<Vec<_>>(),
+            None,
+        ),
+        Find::Public(idx) => ("public", Vec::new(), Some(idx)),
+        Find::Nowhere => ("nowhere", Vec::new(), None),
+    };
+    let out = serde_json::json!({
+        "code": code,
+        "controller_id": parsed.controller.to_string(),
+        "ttl_hours": ttl_hours,
+        "max_devices": max_devices,
+        "addrs": parsed.addrs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "find": find,
+        "relays": relays,
+        "public_relay": public_relay,
+    });
+    Ok(serde_json::to_string(&out)?)
+}
+
+fn format_code_output(reply: &str, json: bool) -> Result<String> {
+    // Never echo a malformed reply: it may still contain a usable invitation.
+    if reply.trim() == "err\tunknown request code-cli" {
+        bail!("update and restart the running Remote Control service, lobby, or host to match this CLI");
+    }
+    if reply.starts_with("err\t") {
+        bail!("the node could not issue a connection code; in service mode, open the Remote Control lobby first");
+    }
+    let code = reply.strip_prefix("ok\t").ok_or_else(|| anyhow!("unexpected node reply to code request"))?.trim();
+    let parsed = ConnCode::decode(code).map_err(|_| anyhow!("invalid connection code returned by node"))?;
+    if !json {
+        return Ok(code.to_string());
+    }
+    let (find, relays, public_relay) = match parsed.find {
+        Find::Relay(urls) => (
+            "relay",
+            urls.into_iter().map(|u| u.to_string()).collect::<Vec<_>>(),
+            None,
+        ),
+        Find::Public(idx) => ("public", Vec::new(), Some(idx)),
+        Find::Nowhere => ("nowhere", Vec::new(), None),
+    };
+    let out = serde_json::json!({
+        "code": code,
+        "device_id": parsed.device.to_string(),
+        "addrs": parsed.addrs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "find": find,
+        "relays": relays,
+        "public_relay": public_relay,
+    });
+    Ok(serde_json::to_string(&out)?)
+}
+
+#[derive(Args)]
 pub struct CtlArgs {
     /// The request and its fields (see `node::Node::request`), e.g. `snapshot`,
     /// `code`, `paste <text>`, `auto <id> 1`.
@@ -146,7 +278,7 @@ pub fn ctl(a: CtlArgs) -> Result<()> {
 pub const SET_HELP: &str = "\
 Settings (as on the Settings page; the ones not given stay as they are):
   relay <rcr1…>        join a private relay with its relay code (repeatable: the first is the chosen one)
-  allow <id|rc1…>      allow a controller without confirmation (\"My PC\"); accepts 64-char hex device ID or rc1… connection code (repeatable)
+  allow <id|rc1…|rcb1…> allow a controller without confirmation (\"My PC\"); accepts 64-char hex device ID, rc1… code, or rcb1… batch code (repeatable)
   revoke <id|rc1…>     remove an authorized controller from the device list (repeatable)
   public on|off        public relay assist
   lan on|off           LAN discovery
@@ -177,12 +309,21 @@ pub struct SetArgs {
     items: Vec<String>,
 }
 
-/// Parses either a 64-char hex `EndpointId` or an `rc1…` connection code (also
-/// extracting any relay URLs and LAN/direct addresses embedded in the code).
-fn parse_device_target(value: &str) -> Result<(EndpointId, Vec<String>, Vec<String>)> {
+enum DeviceTarget<'a> {
+    Normal { id: EndpointId, relays: Vec<String>, addrs: Vec<String> },
+    Batch { controller: EndpointId, code: &'a str },
+}
+
+fn parse_device_target(value: &str) -> Result<DeviceTarget<'_>> {
     let trimmed = value.trim();
     if let Ok(id) = trimmed.parse::<EndpointId>() {
-        return Ok((id, Vec::new(), Vec::new()));
+        return Ok(DeviceTarget::Normal { id, relays: Vec::new(), addrs: Vec::new() });
+    }
+    if let Some((code, text)) = BatchCode::find(trimmed) {
+        return Ok(DeviceTarget::Batch { controller: code.controller, code: text });
+    }
+    if trimmed.starts_with(rc_ident::batch_code::PREFIX) {
+        bail!("invalid batch enrollment code");
     }
     if let Some((code, _)) = ConnCode::find(trimmed) {
         let relays = match code.find {
@@ -190,11 +331,9 @@ fn parse_device_target(value: &str) -> Result<(EndpointId, Vec<String>, Vec<Stri
             Find::Public(_) | Find::Nowhere => Vec::new(),
         };
         let addrs = code.addrs.into_iter().map(|a| a.to_string()).collect();
-        return Ok((code.device, relays, addrs));
+        return Ok(DeviceTarget::Normal { id: code.device, relays, addrs });
     }
-    bail!(
-        "`{value}` is not a device ID (64-char hex from `remote-control id` or Settings) or connection code (`rc1…`)"
-    )
+    bail!("expected a device ID (from `remote-control id` or Settings), connection code, or valid batch enrollment code");
 }
 
 /// The node requests for `set`'s pairs, each with what it sets: the name
@@ -208,8 +347,14 @@ fn set_requests(items: &[String]) -> Result<Vec<(String, String)>> {
     let mut devices = Vec::new();
     let mut it = items.iter();
     while let Some(key) = it.next() {
+        if key.trim_start().starts_with(rc_ident::batch_code::PREFIX) {
+            bail!("pass a batch enrollment code as the value of `set allow`");
+        }
         let value = it.next().ok_or_else(|| anyhow!("`{key}` needs a value"))?;
         let value = value.replace(['\t', '\r', '\n'], " ").trim().to_string();
+        if !matches!(key.as_str(), "allow" | "revoke") && BatchCode::find(&value).is_some() {
+            bail!("pass a batch enrollment code as the value of `set allow`");
+        }
         let on = || match value.as_str() {
             "on" => Ok(1),
             "off" => Ok(0),
@@ -222,17 +367,23 @@ fn set_requests(items: &[String]) -> Result<Vec<(String, String)>> {
                 }
                 relays.push(("relay".to_string(), format!("relay-claim\t{value}")));
             }
-            "allow" => {
-                let (id, code_relays, code_addrs) = parse_device_target(&value)?;
-                devices.push((
+            "allow" => match parse_device_target(&value)? {
+                DeviceTarget::Normal { id, relays, addrs } => devices.push((
                     format!("allow {}", id.fmt_short()),
-                    format!("allow-device\t{id}\t{}\t{}", code_relays.join(","), code_addrs.join(",")),
-                ));
-            }
-            "revoke" => {
-                let (id, _, _) = parse_device_target(&value)?;
-                devices.push((format!("revoke {}", id.fmt_short()), format!("revoke-device\t{id}")));
-            }
+                    format!("allow-device\t{id}\t{}\t{}", relays.join(","), addrs.join(",")),
+                )),
+                DeviceTarget::Batch { controller, code } => {
+                    devices.push((format!("allow {}", controller.fmt_short()), format!("allow-batch\t{code}")));
+                }
+            },
+            "revoke" => match parse_device_target(&value)? {
+                DeviceTarget::Normal { id, .. } => {
+                    devices.push((format!("revoke {}", id.fmt_short()), format!("revoke-device\t{id}")));
+                }
+                DeviceTarget::Batch { .. } => {
+                    bail!("`revoke` needs a device ID or a single-use connection code; `remote-control code --batch --revoke` revokes an enrollment code");
+                }
+            },
             "name" => name.push((format!("name {value}"), format!("set-name\t{value}"))),
             "language" => {
                 if !matches!(value.as_str(), "auto" | "zh" | "en") {
@@ -267,40 +418,46 @@ pub fn set(a: SetArgs) -> Result<()> {
         let n = rt.block_on(node::Node::start(opts)).context("start remote-control")?;
         here = Some((rt, n));
     }
-    let mut failed = None;
-    for (what, line) in &requests {
-        let answer = match &here {
-            Some((_, n)) => n.request(line),
-            None => match node::call_here(line) {
-                Ok(a) => a,
-                Err(e) => {
-                    failed = Some(anyhow!("{what}: {e:#}"));
-                    break;
-                }
-            },
-        };
-        match answer.split_once('\t') {
-            Some(("ok", rest)) if !rest.trim().is_empty() => println!("{what}: ok ({})", rest.trim()),
-            Some(("ok", _)) => println!("{what}: ok"),
-            _ if answer == "ok" => println!("{what}: ok"),
-            Some(("err", e)) => {
-                failed = Some(anyhow!("{what}: {e}"));
-                break;
-            }
-            _ => {
-                failed = Some(anyhow!("{what}: unexpected answer {answer:?}"));
-                break;
-            }
-        }
-    }
+    let result = submit_set_requests(&requests, |line| match &here {
+        Some((_, n)) => Ok(n.request(line)),
+        None => node::call_here(line),
+    });
     if let Some((rt, n)) = here {
         rt.block_on(n.stop());
         rt.shutdown_timeout(Duration::from_secs(1));
     }
-    match failed {
-        Some(e) => Err(e),
-        None => Ok(()),
+    result
+}
+
+fn submit_set_requests(requests: &[(String, String)], mut request: impl FnMut(&str) -> Result<String>) -> Result<()> {
+    let needs_batch = requests.iter().any(|(_, line)| line.starts_with("allow-batch\t"));
+    // Check before touching settings: an older node must not apply host-only
+    // mode and then leave the machine waiting for enrollment it can't do.
+    if needs_batch {
+        let capability = request("batch-capable").context("could not check batch enrollment support on the local node")?;
+        if capability.trim() != "ok" {
+            bail!("update and restart the running Remote Control service, lobby, or host before using a batch enrollment code");
+        }
     }
+    for (what, line) in requests {
+        if line.starts_with("allow-batch\t") {
+            let answer = request(line).map_err(|_| anyhow!("{what}: could not submit batch enrollment"))?;
+            if answer.trim() != "ok" && !answer.starts_with("ok\t") {
+                bail!("{what}: the node did not accept batch enrollment");
+            }
+            println!("{what}: batch enrollment queued");
+            continue;
+        }
+        let answer = request(line).with_context(|| what.clone())?;
+        match answer.split_once('\t') {
+            Some(("ok", rest)) if !rest.trim().is_empty() => println!("{what}: ok ({})", rest.trim()),
+            Some(("ok", _)) => println!("{what}: ok"),
+            _ if answer == "ok" => println!("{what}: ok"),
+            Some(("err", e)) => bail!("{what}: {e}"),
+            _ => bail!("{what}: unexpected answer {answer:?}"),
+        }
+    }
+    Ok(())
 }
 
 #[derive(Args)]
@@ -637,6 +794,135 @@ mod tests {
             &["lan", "off", "relay", "rcr1xyz"],
         ] {
             assert!(set_requests(&items(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    fn code_fixture() -> ConnCode {
+        ConnCode {
+            device: iroh::SecretKey::from_bytes(&[11; 32]).public(),
+            token: [3; 8],
+            find: Find::Public(2),
+            addrs: vec!["192.168.1.20:51820".parse().unwrap(), "10.66.66.2:51820".parse().unwrap()],
+        }
+    }
+
+    #[test]
+    fn code_output_plain_and_json() {
+        let fixture = code_fixture();
+        let encoded = fixture.encode();
+        let reply = format!("ok\t  {encoded}\r\n");
+        assert_eq!(format_code_output(&reply, false).unwrap(), encoded);
+
+        let parsed: serde_json::Value = serde_json::from_str(&format_code_output(&reply, true).unwrap()).unwrap();
+        assert_eq!(parsed["code"], encoded);
+        assert_eq!(parsed["device_id"], fixture.device.to_string());
+        assert_eq!(parsed["find"], "public");
+        assert_eq!(parsed["public_relay"], 2);
+        assert_eq!(parsed["relays"], serde_json::json!([]));
+        assert_eq!(
+            parsed["addrs"],
+            serde_json::json!(["192.168.1.20:51820", "10.66.66.2:51820"])
+        );
+    }
+
+    #[test]
+    fn code_output_rejects_invalid_reply() {
+        let code = code_fixture().encode();
+        for reply in [
+            "ok\t".to_string(),
+            "ok\tnot-a-code".into(),
+            format!("ok\tuse {code}"),
+            format!("ok\t{code} trailing text"),
+            format!("ok\t{code}\t{code}"),
+            format!("ok\t{}", &code[..code.len() - 1]),
+            code.clone(),
+            format!("bad\t{code}"),
+            format!("err\t{code}"),
+        ] {
+            for json in [false, true] {
+                let err = format_code_output(&reply, json).unwrap_err().to_string();
+                assert!(!err.contains("rc1"));
+            }
+        }
+    }
+
+    #[test]
+    fn code_output_explains_old_node_and_closed_lobby() {
+        let old = format_code_output("err\tunknown request code-cli\r\n", false).unwrap_err();
+        assert!(old.to_string().contains("update and restart"));
+        let closed = format_code_output("err\tOpen the Remote Control lobby before generating a connection code", true);
+        assert!(closed.unwrap_err().to_string().contains("open the Remote Control lobby"));
+    }
+
+    #[test]
+    fn allow_accepts_batch_code_and_revoke_rejects_it_without_leaking() {
+        let ctrl = iroh::SecretKey::from_bytes(&[19u8; 32]).public();
+        let bcode = BatchCode {
+            controller: ctrl,
+            token: [0xAB; 16],
+            find: Find::Relay(vec!["https://203.0.113.7:7843".parse().unwrap()]),
+            addrs: vec!["192.168.1.55:5555".parse().unwrap()],
+        }
+        .encode();
+        let reqs = lines(&["allow", &bcode]);
+        assert_eq!(reqs, [format!("allow-batch\t{bcode}")]);
+        let rev_err = set_requests(&items(&["revoke", &bcode])).unwrap_err().to_string();
+        assert!(!rev_err.contains(&bcode));
+        let bad_err = set_requests(&items(&["allow", &bcode[..bcode.len() - 2]])).unwrap_err().to_string();
+        assert!(!bad_err.contains("rcb1") && !bad_err.contains(&bcode[..12]));
+        for args in [&[bcode.as_str()][..], &["relay", bcode.as_str()][..], &["name", bcode.as_str()][..]] {
+            assert!(!set_requests(&items(args)).unwrap_err().to_string().contains(&bcode));
+        }
+    }
+
+    #[test]
+    fn old_node_never_receives_settings_when_batch_is_requested() {
+        let requests = [
+            ("host-only on".into(), "set\thost-only\t1".into()),
+            ("allow demo".into(), "allow-batch\tfixture".into()),
+        ];
+        let mut seen = Vec::new();
+        let error = submit_set_requests(&requests, |line| {
+            seen.push(line.to_owned());
+            Ok("err\tunknown request batch-capable".into())
+        }).unwrap_err();
+        assert_eq!(seen, ["batch-capable"]);
+        assert!(error.to_string().contains("update and restart"));
+
+        seen.clear();
+        submit_set_requests(&requests, |line| {
+            seen.push(line.to_owned());
+            Ok(if line.starts_with("allow-batch\t") { "ok\t1234abcd" } else { "ok" }.into())
+        }).unwrap();
+        assert_eq!(seen, ["batch-capable", "set\thost-only\t1", "allow-batch\tfixture"]);
+    }
+
+    #[test]
+    fn batch_code_output_plain_json_and_no_leak() {
+        let ctrl = iroh::SecretKey::from_bytes(&[23u8; 32]).public();
+        let bcode = BatchCode {
+            controller: ctrl,
+            token: [0x11; 16],
+            find: Find::Public(1),
+            addrs: vec!["10.0.0.2:5555".parse().unwrap()],
+        }
+        .encode();
+        let reply = format!("ok\t{bcode}\n");
+        assert_eq!(format_batch_code_output(&reply, 24, 50, false).unwrap(), bcode);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&format_batch_code_output(&reply, 24, 50, true).unwrap()).unwrap();
+        assert_eq!(parsed["code"], bcode);
+        assert_eq!(parsed["controller_id"], ctrl.to_string());
+        assert_eq!(parsed["ttl_hours"], 24);
+        assert_eq!(parsed["max_devices"], 50);
+
+        for bad in [
+            "ok\t".to_string(),
+            format!("err\t{bcode}"),
+            format!("ok\t{}", &bcode[..bcode.len() - 1]),
+        ] {
+            let err = format_batch_code_output(&bad, 24, 50, false).unwrap_err().to_string();
+            assert!(!err.contains("rcb1"));
         }
     }
 }

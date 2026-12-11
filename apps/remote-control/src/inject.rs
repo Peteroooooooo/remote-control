@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::proto::{MAX_TOUCH_CONTACTS, TouchFrame, TouchPhase};
 use windows::Win32::{
     Foundation::{POINT, RECT},
     UI::{
@@ -18,21 +19,22 @@ use windows::Win32::{
         },
         Input::{
             KeyboardAndMouse::{
-                INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-                KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE,
-                MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
-                MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-                MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
+                GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+                KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS,
+                MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+                MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+                MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP,
+                MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_NUMLOCK,
             },
             Pointer::{
                 InjectSyntheticPointerInput, POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT,
                 POINTER_FLAG_INRANGE, POINTER_FLAG_PRIMARY, POINTER_FLAG_UP, POINTER_FLAG_UPDATE, POINTER_INFO,
-                POINTER_PEN_INFO,
+                POINTER_FLAGS, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
             },
         },
         WindowsAndMessaging::{
-            GetCursorPos, GetSystemMetrics, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_NONE, PEN_MASK_NONE,
-            PEN_MASK_PRESSURE, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+            GetCursorPos, GetSystemMetrics, MSG, PM_NOREMOVE, PeekMessageW, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_NONE, PEN_MASK_NONE,
+            PEN_MASK_PRESSURE, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
             SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, XBUTTON1, XBUTTON2,
         },
     },
@@ -47,6 +49,9 @@ pub struct Injector {
     keys: HashSet<u16>,
     buttons: [bool; 5],
     pen_device: Option<Option<HSYNTHETICPOINTERDEVICE>>,
+    touch_device: Option<HSYNTHETICPOINTERDEVICE>,
+    touch_slots: TouchSlots,
+    touch_flush_at: Option<Instant>,
     pen_down: bool,
     pen_last_pos: (i32, i32),
 }
@@ -93,6 +98,40 @@ fn mouse(dx: i32, dy: i32, data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
     }
 }
 
+fn keyboard(scan: u16, vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+    }
+}
+
+fn lock_key_input(vk: VIRTUAL_KEY, scan: u16, down: bool) -> INPUT {
+    let mut flags = KEYBD_EVENT_FLAGS::default();
+    if vk == VK_NUMLOCK {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if !down {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    keyboard(scan & 0xff, vk, flags)
+}
+
+fn scan_key_input(scan: u16, down: bool) -> INPUT {
+    if scan == 0xE045 {
+        // Older viewers already send this identifier. Use a virtual Num
+        // Lock key instead of asking Windows to replay the extended scan.
+        return lock_key_input(VK_NUMLOCK, scan, down);
+    }
+    let mut flags = KEYEVENTF_SCANCODE;
+    if scan & 0xFF00 == 0xE000 {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if !down {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    keyboard(scan & 0xFF, VIRTUAL_KEY::default(), flags)
+}
+
 /// Moves the mouse one pixel and back: input, without a visible change.
 pub fn nudge() {
     send(&[mouse(1, 0, 0, MOUSEEVENTF_MOVE), mouse(-1, 0, 0, MOUSEEVENTF_MOVE)]);
@@ -110,6 +149,64 @@ fn query_virtual_desktop() -> RECT {
     }
 }
 
+fn touch_error(operation: &str, e: &windows::core::Error) {
+    static FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n.is_power_of_two() { crate::log!("input: native touch {operation} failed ({n}): {e}"); }
+}
+
+/// Minimum interval after the first contact's `DOWN` before a standalone `UPDATE`
+/// makes Windows `win32k` commit the gesture to the app (~8–10 ms threshold under
+/// 1 ms timer resolution). Sending the first `UPDATE` earlier leaves the contact
+/// buffered until drag/lift, and adding 2+ fingers before commit triggers OS
+/// multi-finger gesture interception.
+const TOUCH_COMMIT_DELAY: Duration = Duration::from_millis(12);
+const TOUCH_POST_COMMIT_GAP: Duration = Duration::from_millis(1);
+
+type TouchSlots = [Option<POINT>; MAX_TOUCH_CONTACTS];
+
+fn touch_input(id: usize, flags: POINTER_FLAGS, point: POINT) -> POINTER_TYPE_INFO {
+    POINTER_TYPE_INFO {
+        r#type: PT_TOUCH,
+        Anonymous: POINTER_TYPE_INFO_0 { touchInfo: POINTER_TOUCH_INFO {
+            pointerInfo: POINTER_INFO {
+                pointerType: PT_TOUCH, pointerId: id as u32 + 1,
+                pointerFlags: flags, ptPixelLocation: point, ..Default::default()
+            },
+            ..Default::default()
+        } },
+    }
+}
+
+/// Prepare atomically: every old finger must be present, including when it lifts.
+/// Keep the last successfully injected position for Windows' UP/CANCEL transition.
+fn prepare_touch(
+    active: &TouchSlots, frame: &TouchFrame, display: &RECT, virt: &RECT,
+    out: &mut [POINTER_TYPE_INFO; MAX_TOUCH_CONTACTS],
+) -> Option<TouchSlots> {
+    let mut next = [None; MAX_TOUCH_CONTACTS];
+    let mut remaining = *active;
+    for (i, c) in frame.contacts().iter().enumerate() {
+        let id = usize::from(c.id);
+        let last = remaining[id].take();
+        let (flags, point) = match (c.phase, last) {
+            (TouchPhase::Down, None) | (TouchPhase::Move, Some(_)) => {
+                let (x, y) = stream_to_desktop(display, c.x, c.y);
+                let (x, y) = desktop_to_synthetic_pointer(virt, x, y);
+                let point = POINT { x, y };
+                next[id] = Some(point);
+                let change = if last.is_none() { POINTER_FLAG_DOWN } else { POINTER_FLAG_UPDATE };
+                (change | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT, point)
+            }
+            (TouchPhase::Up, Some(p)) => (POINTER_FLAG_UP, p),
+            (TouchPhase::Cancel, Some(p)) => (POINTER_FLAG_CANCELED | POINTER_FLAG_UP, p),
+            _ => return None,
+        };
+        out[i] = touch_input(id, flags, point);
+    }
+    remaining.iter().all(Option::is_none).then_some(next)
+}
+
 impl Injector {
     pub fn new(display: RECT) -> Injector {
         Injector {
@@ -119,8 +216,138 @@ impl Injector {
             keys: HashSet::new(),
             buttons: [false; 5],
             pen_device: None,
+            touch_device: None,
+            touch_slots: [None; MAX_TOUCH_CONTACTS],
+            touch_flush_at: None,
             pen_down: false,
             pen_last_pos: (0, 0),
+        }
+    }
+
+    pub fn touching(&self) -> bool {
+        self.touch_slots.iter().any(Option::is_some)
+    }
+
+    pub fn touch_flush_deadline(&self) -> Option<Instant> {
+        self.touch_flush_at
+    }
+
+    fn touch_target_valid(&mut self, ready: &impl Fn(RECT) -> bool) -> bool {
+        if ready(self.display) && crate::desktop::user_desktop_shown() && !crate::desktop::switched() {
+            return true;
+        }
+        self.cancel_touch();
+        false
+    }
+
+    /// Windows `win32k` holds a newly-injected `POINTER_FLAG_DOWN` until either a
+    /// subsequent `UPDATE` frame or `UP` arrives. Sending a 0-delta `UPDATE`
+    /// shortly after `DOWN` flushes `WM_POINTERDOWN` immediately for stationary taps/holds.
+    pub fn flush_touch_update(&mut self, ready: &impl Fn(RECT) -> bool) {
+        if self.touch_flush_at.take().is_none() || !self.touch_target_valid(ready) {
+            return;
+        }
+        let Some(dev) = self.touch_device else { return; };
+        let mut inputs = [POINTER_TYPE_INFO::default(); MAX_TOUCH_CONTACTS];
+        let mut count = 0;
+        for (id, slot) in self.touch_slots.iter().enumerate() {
+            if let Some(p) = *slot {
+                inputs[count] = touch_input(id, POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT, p);
+                count += 1;
+            }
+        }
+        if count > 0 {
+            if let Err(e) = unsafe { InjectSyntheticPointerInput(dev, &inputs[..count]) } {
+                touch_error("flushing touch update", &e);
+                self.cancel_touch();
+            } else {
+                std::thread::sleep(TOUCH_POST_COMMIT_GAP);
+            }
+        }
+    }
+
+    pub fn cancel_touch(&mut self) {
+        if let Some(dev) = self.touch_device.take() {
+            // Never replay old contacts onto a new desktop.
+            if self.touching() && crate::desktop::user_desktop_shown() && !crate::desktop::switched() {
+                let contacts: Vec<_> = self.touch_slots.iter().enumerate().filter_map(|(id, p)| {
+                    p.map(|p| touch_input(id, POINTER_FLAG_CANCELED | POINTER_FLAG_UP, p))
+                }).collect();
+                let _ = unsafe { InjectSyntheticPointerInput(dev, &contacts) };
+            }
+            unsafe { DestroySyntheticPointerDevice(dev) };
+        }
+        self.touch_slots.fill(None);
+        self.touch_flush_at = None;
+    }
+
+    pub fn touch(&mut self, frame: &TouchFrame, ready: &impl Fn(RECT) -> bool) {
+        if frame.contacts().is_empty() || self.display.right <= self.display.left
+            || self.display.bottom <= self.display.top || !crate::desktop::user_desktop_shown()
+        {
+            self.cancel_touch();
+            return;
+        }
+        if crate::desktop::switched() {
+            self.cancel_touch();
+            if !matches!(crate::desktop::follow(), Ok(Some(name)) if name.eq_ignore_ascii_case("Default")) {
+                return;
+            }
+        }
+        self.refresh_virtual_desktop(!self.touching());
+        let was_touching = self.touching();
+        let mut inputs = [POINTER_TYPE_INFO::default(); MAX_TOUCH_CONTACTS];
+        let Some(next) = prepare_touch(&self.touch_slots, frame, &self.display, &self.virt, &mut inputs) else {
+            // A MOVE arriving after a display change must not become a DOWN.
+            self.cancel_touch();
+            return;
+        };
+        if self.touch_device.is_none() {
+            self.touch_device = unsafe { CreateSyntheticPointerDevice(PT_TOUCH, MAX_TOUCH_CONTACTS as u32, POINTER_FEEDBACK_DEFAULT) }
+                .inspect_err(|e| touch_error("creating device", e)).ok();
+        }
+        let Some(dev) = self.touch_device else { return; };
+
+        let has_down = frame.contacts().iter().any(|c| c.phase == TouchPhase::Down);
+
+        // For a simultaneous first frame, commit finger 1 before submitting the rest.
+        let simultaneous = !was_touching && frame.contacts().len() > 1;
+        if simultaneous {
+            let id = usize::from(frame.contacts()[0].id);
+            if let Err(e) = unsafe { InjectSyntheticPointerInput(dev, &inputs[..1]) } {
+                touch_error("injecting initial contact", &e);
+                self.cancel_touch();
+                return;
+            }
+            self.touch_slots[id] = next[id];
+            self.touch_flush_at = Some(Instant::now() + TOUCH_COMMIT_DELAY);
+            if let Some(p) = next[id] {
+                inputs[0] = touch_input(id, POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT, p);
+            }
+        }
+
+        if has_down && let Some(at) = self.touch_flush_at {
+            std::thread::sleep(at.saturating_duration_since(Instant::now()));
+            self.flush_touch_update(ready);
+            if self.touch_device.is_none() || !self.touch_target_valid(ready) { return; }
+        }
+
+        match unsafe { InjectSyntheticPointerInput(dev, &inputs[..frame.contacts().len()]) } {
+            Ok(()) => {
+                self.touch_slots = next;
+                if !self.touching() {
+                    self.touch_flush_at = None;
+                } else if !was_touching && !simultaneous && has_down {
+                    self.touch_flush_at = Some(Instant::now() + TOUCH_COMMIT_DELAY);
+                } else if let Some(at) = self.touch_flush_at
+                    && !has_down
+                    && Instant::now() >= at
+                {
+                    // A MOVE at or after the commit deadline already flushed win32k.
+                    self.touch_flush_at = None;
+                }
+            }
+            Err(e) => { touch_error("injecting frame", &e); self.cancel_touch(); }
         }
     }
 
@@ -147,6 +374,7 @@ impl Injector {
         }
         let virt_now = query_virtual_desktop();
         let changed = virt_now != self.virt;
+        if changed { self.cancel_touch(); }
         self.virt = virt_now;
         self.virt_at = Instant::now();
         if changed
@@ -251,6 +479,7 @@ impl Injector {
 
     pub fn set_display(&mut self, display: RECT) {
         if self.display != display {
+            self.cancel_touch();
             self.display = display;
             self.refresh_virtual_desktop(true);
         }
@@ -298,31 +527,33 @@ impl Injector {
     }
 
     pub fn key(&mut self, scan: u16, down: bool) {
-        let mut flags: KEYBD_EVENT_FLAGS = KEYEVENTF_SCANCODE;
-        if scan & 0xFF00 == 0xE000 {
-            flags |= KEYEVENTF_EXTENDEDKEY;
-        }
-        if !down {
-            flags |= KEYEVENTF_KEYUP;
-        }
         if down {
             self.keys.insert(scan);
         } else {
             self.keys.remove(&scan);
         }
-        let input = INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: Default::default(),
-                    wScan: scan & 0xFF,
-                    dwFlags: flags,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        };
-        send(&[input]);
+        send(&[scan_key_input(scan, down)]);
+    }
+
+    pub fn sync_lock_keys(&mut self, target: u8) {
+        if crate::desktop::enabled() && crate::desktop::follow_cached(Duration::from_millis(100)).is_err() {
+            return;
+        }
+        // The injection worker normally has no Windows message loop.
+        // Create its input queue before asking Windows for toggle state.
+        let mut msg = MSG::default();
+        unsafe { let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE); }
+        let changed = crate::keys::lock_keys() ^ target;
+        let mut inputs = Vec::with_capacity(6);
+        for &(bit, vk, scan) in &crate::keys::LOCK_KEYS {
+            if changed & bit == 0 || self.keys.contains(&scan) || unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0 {
+                continue;
+            }
+            inputs.extend([lock_key_input(vk, scan, true), lock_key_input(vk, scan, false)]);
+        }
+        if !inputs.is_empty() {
+            send(&inputs);
+        }
     }
 
     /// Injects arbitrary UTF-8 text directly via `KEYEVENTF_UNICODE`.
@@ -383,6 +614,7 @@ impl Injector {
 
     /// Lets go of everything the viewer pressed (focus lost or disconnected).
     pub fn release_all(&mut self) {
+        self.cancel_touch();
         if self.pen_down
             && let Some(Some(dev)) = self.pen_device
         {
@@ -474,6 +706,59 @@ fn desktop_to_synthetic_pointer(virt: &RECT, px: i32, py: i32) -> (i32, i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_touch_flush_drops_contacts_on_a_retired_target() {
+        let mut inj = Injector::new(RECT { left: 0, top: 0, right: 100, bottom: 100 });
+        inj.touch_slots[0] = Some(POINT { x: 20, y: 20 });
+        inj.touch_flush_at = Some(Instant::now());
+        inj.flush_touch_update(&|_| false);
+        assert!(!inj.touching());
+        assert!(inj.touch_flush_deadline().is_none());
+    }
+
+    #[test]
+    fn touch_keeps_ids_through_partial_lift_and_rejects_stale_streams() {
+        use crate::proto::TouchContact;
+        let c = |id, phase, x| TouchContact { id, phase, x, y: 0 };
+        let make = |contacts| TouchFrame::new(contacts).unwrap();
+        let empty = [None; MAX_TOUCH_CONTACTS];
+        let display = RECT { left: -1920, top: 120, right: 0, bottom: 1200 };
+        let virt = RECT { left: -1920, top: 0, right: 2560, bottom: 1440 };
+        let mut out = [POINTER_TYPE_INFO::default(); MAX_TOUCH_CONTACTS];
+        let down = make(vec![c(8, TouchPhase::Down, 0), c(2, TouchPhase::Down, u16::MAX)]);
+        let held = prepare_touch(&empty, &down, &display, &virt, &mut out).unwrap();
+        assert_eq!(held[8], Some(POINT { x: 0, y: 120 }));
+        assert_eq!(held[2], Some(POINT { x: 1919, y: 120 }));
+        let lift = make(vec![c(2, TouchPhase::Move, 300), c(8, TouchPhase::Up, u16::MAX)]);
+        let one = prepare_touch(&held, &lift, &display, &virt, &mut out).unwrap();
+        assert!(one[2].is_some() && one[8].is_none());
+        let up = unsafe { out[1].Anonymous.touchInfo.pointerInfo };
+        assert_eq!((up.pointerId, up.ptPixelLocation), (9, held[8].unwrap()));
+        assert_eq!(up.pointerFlags, POINTER_FLAG_UP);
+        let cancel = make(vec![c(2, TouchPhase::Cancel, 300)]);
+        assert_eq!(prepare_touch(&one, &cancel, &display, &virt, &mut out), Some(empty));
+        assert!(unsafe { out[0].Anonymous.touchInfo.pointerInfo.pointerFlags }.contains(POINTER_FLAG_CANCELED | POINTER_FLAG_UP));
+        assert!(prepare_touch(&empty, &lift, &display, &virt, &mut out).is_none());
+        assert!(prepare_touch(&held, &cancel, &display, &virt, &mut out).is_none()); // Missing held slot.
+    }
+
+    #[test]
+    fn num_lock_injection_uses_virtual_key_without_rewriting_other_scans() {
+        for down in [true, false] {
+            let num = unsafe { scan_key_input(0xE045, down).Anonymous.ki };
+            assert_eq!(num.wVk, VK_NUMLOCK);
+            assert_eq!(num.wScan, 0x45);
+            assert!(!num.dwFlags.contains(KEYEVENTF_SCANCODE));
+            assert!(num.dwFlags.contains(KEYEVENTF_EXTENDEDKEY));
+            assert_eq!(num.dwFlags.contains(KEYEVENTF_KEYUP), !down);
+            let pause = unsafe { scan_key_input(0x0045, down).Anonymous.ki };
+            assert!(pause.dwFlags.contains(KEYEVENTF_SCANCODE));
+            assert!(!pause.dwFlags.contains(KEYEVENTF_EXTENDEDKEY));
+            let arrow = unsafe { scan_key_input(0xE04B, down).Anonymous.ki };
+            assert!(arrow.dwFlags.contains(KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY));
+        }
+    }
 
     fn windows_pixel(virt: &RECT, ax: i32, ay: i32) -> (i32, i32) {
         let (vw, vh) = ((virt.right - virt.left) as i64, (virt.bottom - virt.top) as i64);

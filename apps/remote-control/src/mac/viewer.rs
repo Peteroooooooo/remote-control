@@ -433,7 +433,7 @@ define_class!(
                 item.setState(on(window::privacy_screen()));
                 window::privacy_allowed()
             } else if action == Some(sel!(toggleAutoPrivacy:)) {
-                item.setState(on(crate::quality::auto_privacy()));
+                item.setState(on(crate::quality::current_device_id().is_some_and(|dev| crate::quality::vdisp_pref(&dev).auto_privacy)));
                 true
             } else if action == Some(sel!(toggleLockOnDisconnect:)) {
                 item.setState(on(crate::quality::lock_on_disconnect()));

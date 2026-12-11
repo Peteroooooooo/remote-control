@@ -137,6 +137,23 @@ impl Presenter {
         }
     }
 
+    /// Replaces the submitted picture, not just its CPU-side cache. Retry on restore/occlusion.
+    pub fn blank(&mut self, gpu: &Gpu) -> Result<bool> {
+        if is_minimized(self.hwnd) || !self.wait_ready(0) {
+            return Ok(false);
+        }
+        unsafe {
+            let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
+            let mut target = None;
+            gpu.device.CreateRenderTargetView(&back, None, Some(&mut target))?;
+            gpu.ctx.ClearRenderTargetView(target.as_ref().context("no blanking render target")?, &[0.0, 0.0, 0.0, 1.0]);
+            self.wait_acquired = false;
+            let hr = self.swap.Present(0, DXGI_PRESENT(0));
+            hr.ok().context("blank Present")?;
+            Ok(hr == windows::Win32::Foundation::S_OK)
+        }
+    }
+
     /// Draws `pic` (showing the top-left `stream` pixels of it) letterboxed into the window.
     /// Returns `Ok(None)` when skipped (window minimized, zero-sized, or wait timed out).
     pub fn present(&mut self, gpu: &Gpu, pic: &Picture, stream: (u32, u32)) -> Result<Option<()>> {

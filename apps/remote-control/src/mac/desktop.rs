@@ -26,6 +26,11 @@ pub fn user_desktop_shown() -> bool {
     !screen_locked()
 }
 
+/// The lock screen is up (Windows: so the session picks the main display).
+pub fn lock_screen_shown() -> bool {
+    screen_locked()
+}
+
 pub fn switched() -> bool {
     false
 }

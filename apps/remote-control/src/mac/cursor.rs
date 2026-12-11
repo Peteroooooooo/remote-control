@@ -118,8 +118,9 @@ fn scale_at(x: f64, y: f64) -> f64 {
     1.0
 }
 
-/// Host side, on its own thread until `sh.stop`.
-pub fn watch(out: UnboundedSender<Msg>, sh: Arc<PipeShared>) {
+/// Host side, on its own thread until `sh.stop`. `_caps`: the viewer's; a
+/// Mac host sends no relative-mouse (game) hints, so they do not matter here.
+pub fn watch(out: UnboundedSender<Msg>, sh: Arc<PipeShared>, _caps: u8) {
     // Shapes that mean "click here" or "type here" (`Msg::CursorMeta`), as
     // digests at each scale they were seen at.
     let mut kinds: HashMap<(u64, u64), u8> = HashMap::new();

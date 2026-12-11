@@ -499,6 +499,7 @@ impl RemoteStateActor {
 
         // Store the connection
         let fast = is_fast_failover_alpn(alpn_of(&conn).as_deref());
+        let is_client = conn.side().is_client();
         let conn_state = self
             .connections
             .entry(conn_id)
@@ -510,6 +511,7 @@ impl RemoteStateActor {
                 has_been_direct: false,
                 heard: Default::default(),
                 fast_failover: fast,
+                is_client,
                 _fast_guard: fast.then(crate::socket::FastConnGuard::new),
             })
             .into_mut();
@@ -525,7 +527,7 @@ impl RemoteStateActor {
             // a relay. A remote can be at more than one relay (its public home
             // and a self-hosted one), and the first packets often arrive over
             // the public one; without this the other relay never got a path.
-            if path_remote.is_some() && conn.side().is_client() {
+            if path_remote.is_some() && is_client {
                 // We may have raced this with a relay address.  Try and add any
                 // relay addresses we have back.
                 let relays = self
@@ -541,7 +543,7 @@ impl RemoteStateActor {
                 }
             }
         }
-        if conn.side().is_client() && !conn_state.paths.values().any(|a| a.is_ip()) {
+        if is_client && !conn_state.paths.values().any(|a| a.is_ip()) {
             self.state.direct_retries_left = INITIAL_DIRECT_RETRIES;
         }
         self.trigger_holepunching();
@@ -609,12 +611,12 @@ impl RemoteStateActor {
         }
     }
 
-    /// Closes the dead paths of session connections; see [`DEAD_PATH_AFTER`].
+    /// Only the client closes dead session paths; see [`DEAD_PATH_AFTER`].
     /// Never the last path that heard something: with nothing else alive the
     /// connection waits for its idle timeout as before.
     fn close_dead_paths(&mut self) {
         let now = Instant::now();
-        for conn_state in self.connections.values_mut().filter(|c| c.fast_failover) {
+        for conn_state in self.connections.values_mut().filter(|c| c.fast_failover && c.is_client) {
             let Some(conn) = conn_state.handle.upgrade() else {
                 continue;
             };
@@ -640,7 +642,7 @@ impl RemoteStateActor {
             }
             let paths = &conn_state.paths;
             conn_state.heard.retain(|id, _| paths.contains_key(id));
-            if alive == 0 || !conn.side().is_client() {
+            if alive == 0 {
                 continue;
             }
             for path_id in dead {
@@ -1682,6 +1684,8 @@ struct ConnectionState {
     /// remote-control patch: its ALPN asks for fast direct-path failover
     /// ([`DIRECT_PATH_MAX_IDLE_TIMEOUT`], [`PATH_PING_INTERVAL`]).
     fast_failover: bool,
+    /// Fixed at registration: only clients track dead paths for closure.
+    is_client: bool,
     /// Keeps the relay UDP keepalive on while this session lives
     /// ([`crate::socket::fast_conns_open`]).
     _fast_guard: Option<crate::socket::FastConnGuard>,

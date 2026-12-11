@@ -479,6 +479,7 @@ struct Inner {
     session_gen: AtomicU64,
     known_virtual_ids: Mutex<HashSet<String>>,
     pending_vdisplay: Mutex<Option<PendingAutoVdisplay>>,
+    session_monitor_dpi: Mutex<BTreeMap<String, u16>>,
     audio: Mutex<AudioEngineState>,
     audio_runtime: Arc<AudioRuntime>,
     cb: Arc<dyn Callback>,
@@ -600,6 +601,7 @@ impl Engine {
             session_gen: AtomicU64::new(0),
             known_virtual_ids: Mutex::new(HashSet::new()),
             pending_vdisplay: Mutex::new(None),
+            session_monitor_dpi: Mutex::new(BTreeMap::new()),
             audio: Mutex::new(AudioEngineState { allowed: audio_allowed, ..Default::default() }),
             audio_runtime: Arc::new(AudioRuntime::new(audio_allowed, 100)),
             cb,
@@ -1103,10 +1105,49 @@ impl Engine {
         let inner_hello = self.inner.clone();
         let target_hello = target_str.clone();
         let inner_active = self.inner.clone();
+        let inner_dpi = self.inner.clone();
+        let target_dpi = target_str.clone();
+        let target_mon = target_str.clone();
         let target_active = target_str;
         let inner_mon = self.inner.clone();
         let inner_vd_err = self.inner.clone();
         let vdisplay = VdisplayHook {
+            save_monitor_dpi: Arc::new(move |id, dpi| {
+                {
+                    let mut sess_dpi = inner_dpi.session_monitor_dpi.lock().unwrap();
+                    if dpi == 0 {
+                        sess_dpi.remove(id);
+                    } else {
+                        sess_dpi.insert(id.to_owned(), dpi);
+                    }
+                }
+                let updated = {
+                    let mut st = inner_dpi.store.lock().unwrap();
+                    let cur = st.vdisplay_pref(&target_dpi);
+                    if cur.remember_monitor_dpi || dpi == 0 {
+                        let before = cur.monitor_dpi.get(id).copied();
+                        let pref = st.save_vdisplay_pref(&target_dpi, |p| {
+                            if dpi == 0 {
+                                p.monitor_dpi.remove(id);
+                            } else {
+                                p.monitor_dpi.insert(id.to_owned(), dpi);
+                            }
+                        });
+                        if pref.monitor_dpi.get(id).copied() != before {
+                            Some(pref)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(pref) = updated
+                    && let Ok(json) = serde_json::to_string(&pref)
+                {
+                    inner_dpi.cb.on_vdisplay_pref(session_token, &json);
+                }
+            }),
             build_hello: Arc::new(move || {
                 let pref = inner_hello.store.lock().unwrap().vdisplay_pref(&target_hello);
                 let auto_mode = if !pref.has_auto {
@@ -1150,6 +1191,12 @@ impl Engine {
             }),
             on_monitors: Arc::new(move |list| {
                 apply_vdisplay_monitors(&inner_mon, session_token, list);
+                let pref = inner_mon.store.lock().unwrap().vdisplay_pref(&target_mon);
+                if pref.remember_monitor_dpi {
+                    pref.monitor_dpi
+                } else {
+                    BTreeMap::new()
+                }
             }),
             on_vdisplay_error: Arc::new(move || {
                 let mut pending = inner_vd_err.pending_vdisplay.lock().unwrap();
@@ -1300,6 +1347,7 @@ impl Engine {
         let had = self.inner.session.lock().unwrap().take();
         *self.inner.pending_vdisplay.lock().unwrap() = None;
         self.inner.known_virtual_ids.lock().unwrap().clear();
+        self.inner.session_monitor_dpi.lock().unwrap().clear();
         {
             let mut a = self.inner.audio.lock().unwrap();
             a.session_token = 0;
@@ -1560,6 +1608,52 @@ impl Engine {
         }
     }
 
+    pub fn set_monitor_dpi(&self, id: String, dpi: u16) {
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
+            s.send(Msg::SetMonitorDpi { monitor_id: id, dpi_percent: dpi });
+        }
+    }
+
+    pub fn set_remember_monitor_dpi(&self, id_hex: &str, enabled: bool) {
+        let Ok(target) = id_hex.trim().parse::<EndpointId>() else {
+            return;
+        };
+        let target_str = target.to_string();
+        let sess_dpi = if enabled {
+            self.inner.session_monitor_dpi.lock().unwrap().clone()
+        } else {
+            BTreeMap::new()
+        };
+        let pref = self
+            .inner
+            .store
+            .lock()
+            .unwrap()
+            .save_vdisplay_pref(&target_str, |p| {
+                p.remember_monitor_dpi = enabled;
+                if enabled {
+                    for (id, dpi) in sess_dpi {
+                        if dpi != 0 {
+                            p.monitor_dpi.insert(id, dpi);
+                        }
+                    }
+                } else {
+                    p.monitor_dpi.clear();
+                }
+            });
+        let token = self
+            .inner
+            .session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.token)
+            .unwrap_or(0);
+        if let Ok(json) = serde_json::to_string(&pref) {
+            self.inner.cb.on_vdisplay_pref(token, &json);
+        }
+    }
+
     pub fn select_monitor(&self, index: u8) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
             s.send(Msg::SelectMonitor { index });
@@ -1634,6 +1728,12 @@ impl Engine {
     pub fn send_mouse_button(&self, button: u8, down: bool) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
             s.send_input(Msg::MouseButton { button, down });
+        }
+    }
+
+    pub fn send_touch_frame(&self, frame: rc_proto::proto::TouchFrame) {
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
+            s.send_input(Msg::TouchFrame(frame));
         }
     }
 
@@ -2553,6 +2653,9 @@ async fn scan_once(inner: &Arc<Inner>) {
         let mut st = inner.store.lock().unwrap();
         let mut peers = inner.peers.lock().unwrap();
         for f in found {
+            if matches!(f.form, rc_proto::proto::FORM_PHONE | rc_proto::proto::FORM_TABLET) {
+                continue;
+            }
             let forgotten = st.is_forgotten(&f.id);
             let p = peers.entry(f.id).or_insert_with(|| {
                 if !forgotten {
@@ -3028,6 +3131,13 @@ fn on_hi(
             platform: PLATFORM_ANDROID,
             form: my_form,
             version: env!("CARGO_PKG_VERSION").into(),
+            direct_wan_candidates: Vec::new(),
+        };
+    }
+
+    if rc_proto::proto::is_mobile(platform, form) {
+        return Msg::MeetRefuse {
+            reason: REFUSE_UNKNOWN,
         };
     }
 
@@ -3132,6 +3242,7 @@ fn on_hi(
         platform: PLATFORM_ANDROID,
         form: my_form,
         version: env!("CARGO_PKG_VERSION").into(),
+        direct_wan_candidates: Vec::new(),
     }
 }
 
@@ -3289,6 +3400,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
             platform: PLATFORM_ANDROID,
             form: inner.self_form.load(Ordering::Relaxed),
             version: env!("CARGO_PKG_VERSION").into(),
+            direct_wan_candidates: Vec::new(),
         };
 
         match meet_ask(&conn, &hi).await {
@@ -3323,6 +3435,26 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                         inner.peers.lock().unwrap().remove(&id);
                         emit_devices(&inner);
                         return;
+                    }
+                    emit_devices(&inner);
+                    continue;
+                }
+
+                if rc_proto::proto::is_mobile(platform, form) {
+                    conn.close(0u32.into(), b"mobile");
+                    let is_rem = inner.store.lock().unwrap().is_remembered(&id);
+                    if !is_rem {
+                        inner.peers.lock().unwrap().remove(&id);
+                        emit_devices(&inner);
+                        return;
+                    }
+                    {
+                        let mut peers = inner.peers.lock().unwrap();
+                        if let Some(p) = peers.get_mut(&id) {
+                            p.conn = None;
+                            p.conn_since = None;
+                            p.status = PeerStatus::Offline;
+                        }
                     }
                     emit_devices(&inner);
                     continue;
@@ -4117,6 +4249,7 @@ mod keep_tests {
             session_gen: AtomicU64::new(0),
             known_virtual_ids: Mutex::new(HashSet::new()),
             pending_vdisplay: Mutex::new(None),
+            session_monitor_dpi: Mutex::new(BTreeMap::new()),
             audio: Mutex::new(AudioEngineState::default()),
             audio_runtime: Arc::new(AudioRuntime::new(false, 100)),
             cb: cb.clone(),
@@ -4140,6 +4273,7 @@ mod keep_tests {
             is_virtual: true,
             kind: rc_proto::proto::VDISP_KIND_TEMP,
             slot: 1,
+            ..Default::default()
         };
         apply_vdisplay_monitors(&inner, 10, &[temp_mon]);
         let saved = inner.store.lock().unwrap().vdisplay_pref(&dev_id);
@@ -4174,12 +4308,115 @@ mod keep_tests {
             is_virtual: true,
             kind: VDISP_KIND_AUTO,
             slot: 2,
+            ..Default::default()
         };
         apply_vdisplay_monitors(&inner, 10, &[auto_mon]);
         let committed = inner.store.lock().unwrap().vdisplay_pref(&dev_id);
         assert!(committed.has_auto && !committed.auto_mode);
         assert_eq!((committed.custom_w, committed.custom_h, committed.custom_hz), (1080, 1920, 90));
         assert_eq!(cb.0.load(Ordering::Relaxed), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mobile_meet_hi_is_refused_and_does_not_trigger_ask_in() {
+        struct NoopCb;
+        impl Callback for NoopCb {
+            fn on_devices_updated(&self, _: &str) {}
+            fn on_session_state(&self, _: u64, _: &str, _: &str) {}
+            fn on_stream_info(&self, _: u64, _: i32, _: i32, _: &str, _: i32, _: i32) {}
+            fn on_monitors(&self, _: u64, _: &str, _: i32) {}
+            fn on_windows(&self, _: u64, _: &str) {}
+            fn on_app_icon(&self, _: u64, _: &str, _: &[u8]) {}
+            fn on_window_thumb(&self, _: u64, _: u64, _: &[u8]) {}
+            fn on_stats(&self, _: u64, _: i32, _: i32, _: i32, _: &str) {}
+            fn on_hint(&self, _: u64, _: i32, _: &str) {}
+            fn on_notice(&self, _: u64, _: &str) {}
+            fn on_cursor_shape(&self, _: u64, _: i32, _: i32, _: i32, _: i32, _: i32, _: i32, _: i32, _: &[u8]) {}
+            fn on_cursor_use(&self, _: u64, _: i32) {}
+            fn on_cursor_hidden(&self, _: u64) {}
+            fn on_cursor_meta(&self, _: u64, _: i32) {}
+            fn on_cursor_pos(&self, _: u64, _: bool, _: i32, _: i32) {}
+            fn on_vdriver_status(&self, _: u64, _: i32, _: &str) {}
+            fn on_vdisplay_error(&self, _: u64, _: &str) {}
+            fn on_vdisplay_pref(&self, _: u64, _: &str) {}
+            fn on_audio_state(&self, _: u64, _: &str) {}
+            fn on_audio_pcm(&self, _: u64, _: i32, _: i32, _: &[u8]) {}
+            fn on_route_changed(&self, _: u64, _: bool) {}
+            fn on_video_frame(&self, _: u64, _: i32, _: bool, _: i32, _: i32, _: i64, _: &[u8]) {}
+        }
+
+        let dir = std::env::temp_dir().join(format!("rc-mobile-hi-{}", SecretKey::generate().public()));
+        let (secret, store) = Store::load(&dir).unwrap();
+        let inner = Arc::new(Inner {
+            secret: secret.clone(),
+            me: secret.public(),
+            device_name: Mutex::new("Tablet".into()),
+            self_form: AtomicU8::new(FORM_TABLET),
+            last_lan_ifaces: Mutex::new(None),
+            store: Mutex::new(store),
+            relay_active: Mutex::new(BTreeMap::new()),
+            fallback: AtomicBool::new(false),
+            endpoint: Mutex::new(None),
+            rebuild_lock: tokio::sync::Mutex::new(()),
+            peers: Mutex::new(BTreeMap::new()),
+            broadcasts: Mutex::new(Vec::new()),
+            session: Mutex::new(None),
+            session_gen: AtomicU64::new(0),
+            known_virtual_ids: Mutex::new(HashSet::new()),
+            pending_vdisplay: Mutex::new(None),
+            session_monitor_dpi: Mutex::new(BTreeMap::new()),
+            audio: Mutex::new(AudioEngineState::default()),
+            audio_runtime: Arc::new(AudioRuntime::new(false, 100)),
+            cb: Arc::new(NoopCb),
+            detoured: AtomicBool::new(false),
+            bg_tx: watch::channel(false).0,
+            background_gen: AtomicU64::new(0),
+            guests_wake: Arc::new(Notify::new()),
+        });
+
+        let server_ep = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .alpns(vec![MEET_ALPN.to_vec()])
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let client_ep = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let client_id = client_ep.id();
+        let port = server_ep
+            .bound_sockets()
+            .into_iter()
+            .find(|addr| addr.is_ipv4())
+            .unwrap()
+            .port();
+        let server_addr = iroh::EndpointAddr::new(server_ep.id())
+            .with_ip_addr(SocketAddr::from(([127, 0, 0, 1], port)));
+        let (server_conn, client_conn) = tokio::join!(
+            async { server_ep.accept().await.unwrap().await.unwrap() },
+            client_ep.connect(server_addr, MEET_ALPN),
+        );
+        let _client_conn = client_conn.unwrap();
+
+        let reply = on_hi(
+            &inner,
+            client_id,
+            &server_conn,
+            "OtherPhone".into(),
+            String::new(),
+            EVENT_REMEMBER,
+            PLATFORM_ANDROID,
+            rc_proto::proto::FORM_PHONE,
+            false,
+        );
+        assert!(matches!(reply, Msg::MeetRefuse { reason: REFUSE_UNKNOWN }));
+        assert!(inner.peers.lock().unwrap().get(&client_id).is_none());
+
+        server_ep.close().await;
+        client_ep.close().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

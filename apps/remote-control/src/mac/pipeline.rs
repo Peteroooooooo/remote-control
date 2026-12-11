@@ -449,8 +449,17 @@ impl Drop for StreamingBoost {
     }
 }
 
+/// A Windows private display that could not be captured; never on the Mac.
+#[derive(Debug)]
+pub(crate) struct ExactCaptureUnavailable;
+impl std::fmt::Display for ExactCaptureUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("private output capture could not start")
+    }
+}
+
 /// Runs until `sh.stop` is set. Starts again after a display change or error.
-pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: UnboundedSender<Msg>) {
+pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: UnboundedSender<Msg>) -> Result<()> {
     let _boost = StreamingBoost::enter();
     let _wlan = crate::wlan::LowLatency::enter();
     let _display_awake = crate::power::DisplayAwakeGuard::enter();
@@ -472,6 +481,7 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
             }
         }
     }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -628,7 +638,17 @@ fn stream(
         width: w as u16,
         height: h as u16,
         encoder: enc.name.clone(),
-        streaming: Streaming { fps: fps.min(255) as u8, max_kbps: max_bps / 1000, can444, yuv444: enc.yuv444, host_mac: true },
+        streaming: Streaming {
+            fps: fps.min(255) as u8,
+            max_kbps: max_bps / 1000,
+            can444,
+            yuv444: enc.yuv444,
+            // No pop-out windows, private display switching or native touch on a Mac host.
+            detached_display_supported: false,
+            private_primary_switch: false,
+            multi_touch_supported: false,
+            host_mac: true,
+        },
     };
     let _ = info.send(info_msg(&enc));
     sh.want_key.store(true, Ordering::Relaxed);

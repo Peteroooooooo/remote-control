@@ -16,8 +16,9 @@ use iroh::endpoint::{Connection, RecvStream, SendStream};
 use crate::proto::{Msg, read_msg};
 
 pub use rc_proto::proto::{
-    EVENT_ASK, EVENT_FORGET, EVENT_NO, EVENT_NONE, EVENT_REMEMBER, MEET_ALPN as ALPN, REFUSE_CODE_EXPIRED,
-    REFUSE_CODE_UNKNOWN, REFUSE_CODE_USED, REFUSE_FORGOTTEN, REFUSE_UNKNOWN,
+    EVENT_ASK, EVENT_FORGET, EVENT_NO, EVENT_NONE, EVENT_REMEMBER, MEET_ALPN as ALPN, REFUSE_BATCH_EXPIRED,
+    REFUSE_BATCH_FULL, REFUSE_BATCH_INVALID, REFUSE_CODE_EXPIRED, REFUSE_CODE_UNKNOWN, REFUSE_CODE_USED,
+    REFUSE_FORGOTTEN, REFUSE_UNKNOWN,
 };
 
 pub fn refusal_text(reason: u8) -> &'static str {
@@ -37,6 +38,18 @@ pub fn refusal_text(reason: u8) -> &'static str {
         REFUSE_CODE_UNKNOWN => crate::i18n::tr(
             "连接码已被撤销，或者对方重启过软件，请对方重新复制一个",
             "Connection code was revoked or the other device restarted; ask them to copy a new one",
+        ),
+        REFUSE_BATCH_EXPIRED => crate::i18n::tr(
+            "批量注册码已过期，请在控制端重新生成",
+            "Batch enrollment code has expired; generate a new one on the controller",
+        ),
+        REFUSE_BATCH_FULL => crate::i18n::tr(
+            "批量注册码已达到设备上限，请在控制端重新生成",
+            "Batch enrollment code reached its device limit; generate a new one on the controller",
+        ),
+        REFUSE_BATCH_INVALID => crate::i18n::tr(
+            "批量注册码无效或已被撤销，请在控制端重新生成",
+            "Batch enrollment code is invalid or revoked; generate a new one on the controller",
         ),
         _ => crate::i18n::tr(
             "对方不认识这台电脑",
@@ -60,11 +73,23 @@ pub async fn ask_within(conn: &Connection, hi: &Msg, wait: Duration) -> Result<M
     let m = tokio::time::timeout(wait, read_msg(&mut recv)).await;
     match m {
         Ok(Ok(m @ (Msg::MeetWelcome { .. } | Msg::MeetRefuse { .. }))) => Ok(m),
-        Ok(Ok(m)) => bail!("unexpected answer {m:?}"),
+        Ok(Ok(_)) => bail!("unexpected answer message type"),
         Ok(Err(e)) => Err(e),
         Err(_) => bail!("no answer within {} s", wait.as_secs()),
     }
 }
+
+// The request was written, but the peer's answer did not reach us.
+#[derive(Debug)]
+pub struct AdminAnswerUnknown(anyhow::Error);
+
+impl std::fmt::Display for AdminAnswerUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+impl std::error::Error for AdminAnswerUnknown {}
 
 /// Sends an authenticated remote management request on a meet connection.
 pub async fn ask_admin(conn: &Connection, kind: u8, payload: String, wait: Duration) -> Result<(bool, String)> {
@@ -74,9 +99,9 @@ pub async fn ask_admin(conn: &Connection, kind: u8, payload: String, wait: Durat
     let m = tokio::time::timeout(wait, read_msg(&mut recv)).await;
     match m {
         Ok(Ok(Msg::AdminResp { ok, payload })) => Ok((ok, payload)),
-        Ok(Ok(m)) => bail!("unexpected admin answer {m:?}"),
-        Ok(Err(e)) => Err(e),
-        Err(_) => bail!("no admin answer within {} s", wait.as_secs()),
+        Ok(Ok(_)) => Err(AdminAnswerUnknown(anyhow::anyhow!("unexpected admin answer message type")).into()),
+        Ok(Err(e)) => Err(AdminAnswerUnknown(e.into()).into()),
+        Err(_) => Err(AdminAnswerUnknown(anyhow::anyhow!("no admin answer within {} s", wait.as_secs())).into()),
     }
 }
 
@@ -88,8 +113,8 @@ pub async fn next_hi(conn: &Connection) -> Result<Option<(Msg, SendStream)>> {
     };
     let m = tokio::time::timeout(Duration::from_secs(5), read_msg(&mut recv)).await;
     match m {
-        Ok(Ok(m @ (Msg::MeetHi { .. } | Msg::AdminReq { .. }))) => Ok(Some((m, send))),
-        Ok(Ok(m)) => bail!("expected a hello or admin request, got {m:?}"),
+        Ok(Ok(m @ (Msg::MeetHi { .. } | Msg::AdminReq { .. } | Msg::BatchEnroll { .. }))) => Ok(Some((m, send))),
+        Ok(Ok(_)) => bail!("expected a hello, batch enroll, or admin request"),
         Ok(Err(e)) => Err(e),
         Err(_) => bail!("no hello within 5 s"),
     }

@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use iroh::{EndpointId, SecretKey};
 
 use crate::{host::HostArgs, install, log, net::{self, PathKind}, node};
@@ -51,9 +51,18 @@ pub struct Snap {
     pub notice: Option<(String, String)>,
     pub suggest: Option<String>,
     pub codes: Vec<Code>,
+    pub batch: Option<BatchSnap>,
     pub devs: Vec<Dev>,
     pub vdriver: Option<VDriverSnap>,
     pub vdisplays: Vec<VDispSnap>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchSnap {
+    pub enrolled: usize,
+    pub max_devices: usize,
+    pub remaining_secs: u64,
+    pub usable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -254,6 +263,14 @@ fn parse_snap(text: &str) -> (Snap, bool, bool, bool) {
             "notice" => s.notice = Some((g(1), g(2))),
             "suggest" => s.suggest = Some(g(1)),
             "code" => s.codes.push(Code { token: g(1), age_s: g(2).parse().unwrap_or(0), text: g(3) }),
+            "batch" => {
+                s.batch = Some(BatchSnap {
+                    enrolled: g(1).parse().unwrap_or(0),
+                    max_devices: g(2).parse().unwrap_or(0),
+                    remaining_secs: g(3).parse().unwrap_or(0),
+                    usable: g(4) == "1",
+                });
+            }
             "dev" => {
                 let Ok(id) = g(1).parse() else { continue };
                 let st = g(5);
@@ -408,6 +425,40 @@ pub struct Backend {
     sh: Arc<Sh>,
 }
 
+fn parse_node_reply(answer: &str) -> Result<String> {
+    // Admin replies use a newline before the payload, which can contain tabs.
+    if let Some(payload) = answer.strip_prefix("ok\n") {
+        return Ok(payload.to_string());
+    }
+    match answer.split_once('\t') {
+        Some(("ok", rest)) => Ok(rest.to_string()),
+        Some(("err", e)) => Err(anyhow!("{e}")),
+        _ if answer == "ok" => Ok(String::new()),
+        _ => Err(anyhow!("bad answer: {answer}")),
+    }
+}
+
+#[cfg(test)]
+mod admin_reply_tests {
+    use super::*;
+
+    #[test]
+    fn remote_update_service_reply_preserves_tabbed_and_multiline_payload() {
+        for (wire, expected) in [
+            ("ok\nupdating\t1.2.9", "updating\t1.2.9"),
+            ("ok\nup_to_date\t1.2.9", "up_to_date\t1.2.9"),
+            ("ok\nunknown\tstream closed", "unknown\tstream closed"),
+            ("ok\nversion=1.2.9\nservice=1\n", "version=1.2.9\nservice=1\n"),
+            ("ok\tlegacy", "legacy"),
+            ("ok", ""),
+        ] {
+            assert_eq!(parse_node_reply(wire).unwrap(), expected);
+        }
+        assert_eq!(parse_node_reply("err\tdenied\n").unwrap_err().to_string(), "denied\n");
+        assert!(parse_node_reply("bad\nupdating\t1.2.9").is_err());
+    }
+}
+
 impl Sh {
     fn changed(&self) {
         if let Some(f) = self.repaint.lock().unwrap().as_ref() {
@@ -434,12 +485,7 @@ impl Sh {
             Some(n) => n.request(line),
             None => crate::pipe::call(node::PIPE, line, Duration::from_secs(1))?,
         };
-        match answer.split_once('\t') {
-            Some(("ok", rest)) => Ok(rest.to_string()),
-            Some(("err", e)) => Err(anyhow!("{e}")),
-            _ if answer == "ok" => Ok(String::new()),
-            _ => Err(anyhow!("bad answer: {answer}")),
-        }
+        parse_node_reply(&answer)
     }
 
     fn start_local(&self) {
@@ -1023,6 +1069,14 @@ impl Backend {
 
     /// Installs (`true`) or removes the service: one UAC prompt.
     pub fn service(&self, install: bool) {
+        self.start_service_setup(install, None);
+    }
+
+    pub fn service_after_deploy(&self, receipt: crate::deploy::DeployReceipt) {
+        self.start_service_setup(true, Some(receipt));
+    }
+
+    fn start_service_setup(&self, install: bool, receipt: Option<crate::deploy::DeployReceipt>) {
         if PREVIEW {
             return self.preview_only();
         }
@@ -1049,7 +1103,13 @@ impl Backend {
                 sh.stop_local_handoff();
             }
             let update = install && install::service_running().is_some();
-            let r = run_elevated(install, &sh.key);
+            let r = run_elevated(install, &sh.key).and_then(|msg| {
+                if let Some(receipt) = receipt {
+                    crate::deploy::ensure_running().context("deploy.toml retained for retry")?;
+                    receipt.finish()?;
+                }
+                Ok(msg)
+            });
             match r {
                 Ok(_) if update => sh.note(
                     Tone::Ok,
@@ -1271,6 +1331,32 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// Keep the most recent two lobby attempts for a device. Do not truncate the
+/// current file: a successful retry used to destroy the only record of failure.
+fn open_session_log(latest: &Path) -> std::io::Result<std::fs::File> {
+    use std::io::ErrorKind;
+    let previous = latest.with_extension("previous.log");
+    for _ in 0..4 {
+        match std::fs::File::create_new(latest) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            result => return result,
+        }
+        match std::fs::symlink_metadata(latest) {
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Ok(m) if m.is_file() => {}
+            Ok(_) => return Err(std::io::Error::other("session log is not a regular file")),
+            Err(e) => return Err(e),
+        }
+        // Two lobby processes may race. Each new writer gets its own handle;
+        // if the other process just moved the file, retry without truncating it.
+        match std::fs::rename(latest, &previous) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            result => result?,
+        }
+    }
+    std::fs::File::create_new(latest)
+}
+
 /// Runs `view` with a session key of its own and the node's proof for it,
 /// following its `@status` lines. Errors are what the user is told.
 fn session(sh: &Arc<Sh>, id: EndpointId, name: &str) -> Result<()> {
@@ -1305,7 +1391,18 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str) -> Result<()> {
     if sh.sessions.lock().unwrap().get(&id).is_some_and(|e| e.cancelled) {
         return Ok(());
     }
-    let mut log_file = std::fs::File::create(&log_path)?;
+    let (mut log_file, child_stderr) = match open_session_log(&log_path).and_then(|file| {
+        let stderr = file.try_clone()?;
+        Ok((file, stderr))
+    }) {
+        Ok((file, stderr)) => (Some(file), std::process::Stdio::from(stderr)),
+        Err(e) => {
+            // For example, an external log viewer may hold the old file without
+            // delete sharing. Never erase it or prevent the connection for this.
+            log!("lobby: could not open {}: {e}", log_path.display());
+            (None, std::process::Stdio::null())
+        }
+    };
     #[cfg(windows)]
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut cmd = std::process::Command::new(install::live_exe()?);
@@ -1315,7 +1412,7 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str) -> Result<()> {
     }
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(log_file.try_clone()?);
+        .stderr(child_stderr);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     let mut child = cmd.spawn()?;
@@ -1344,7 +1441,9 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str) -> Result<()> {
     let mut ending: Option<Result<(), String>> = None;
     for line in std::io::BufReader::new(out).lines() {
         let Ok(line) = line else { break };
-        let _ = writeln!(log_file, "{line}");
+        if let Some(file) = &mut log_file {
+            let _ = writeln!(file, "{line}");
+        }
         let Some(st) = line.strip_prefix("@status ") else { continue };
         let (word, text) = st.split_once('\t').unwrap_or((st, ""));
         let state = match word {
@@ -1385,6 +1484,9 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str) -> Result<()> {
     }
     match ending {
         Some(Err(e)) => Err(anyhow!("{e}")),
+        None if !status.success() && log_file.is_none() => Err(anyhow!(
+            "{} ({status})", crate::i18n::tr("会话窗口异常退出，无法写入会话日志", "Session window exited unexpectedly; could not write session log")
+        )),
         None if !status.success() => Err(anyhow!(
             "{}",
             if crate::i18n::is_en() {
@@ -1550,6 +1652,34 @@ fn run_elevated(install: bool, key: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_log_retry_preserves_previous_attempt_and_bounds_history() {
+        let dir = std::env::temp_dir().join(format!("rc-session-log-{}", SecretKey::generate().public()));
+        std::fs::create_dir(&dir).unwrap();
+        let latest = dir.join("session-one.log");
+        let previous = latest.with_extension("previous.log");
+        let other = dir.join("session-other.log");
+        std::fs::write(&other, b"unrelated").unwrap();
+        std::fs::write(&latest, b"failed").unwrap(); // Includes logs from an older build.
+        let mut retry = open_session_log(&latest).unwrap();
+        retry.write_all(b"retry").unwrap();
+        assert_eq!(std::fs::read(&previous).unwrap(), b"failed");
+        let mut next = open_session_log(&latest).unwrap();
+        next.write_all(b"current").unwrap();
+        retry.write_all(b"-finished").unwrap(); // Other lobby still holds its own handle.
+        drop((retry, next));
+        assert_eq!(std::fs::read(&previous).unwrap(), b"retry-finished");
+        assert_eq!(std::fs::read(&latest).unwrap(), b"current");
+        assert_eq!(std::fs::read(&other).unwrap(), b"unrelated");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+
+        std::fs::remove_file(&previous).unwrap();
+        std::fs::create_dir(&previous).unwrap(); // Never clobber an obstructed archive.
+        assert!(open_session_log(&latest).is_err());
+        assert_eq!(std::fs::read(&latest).unwrap(), b"current");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn parse_snap_reads_phone_flag_and_defaults_false_for_older_helpers() {

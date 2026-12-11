@@ -119,6 +119,8 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     @Volatile
     private var appInForeground = true
+    // UI monitor selection is optimistic; do not touch it until the host confirms the target.
+    @Volatile private var confirmedTouchMonitor = -1
 
     @Volatile
     private var initialized = false
@@ -189,6 +191,7 @@ class RcViewModel : ViewModel(), NativeCallback {
                 themeMode = themeMode,
                 appLanguage = appLanguage,
                 touchMode = touchMode,
+                nativeMultiTouch = sp.getBoolean("native_multi_touch", false),
                 fullscreenOrientation = fullscreenOrientation,
             )
         }
@@ -388,6 +391,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     /** The app left the screen: the picture pauses; after 3 minutes the engine ends the session. */
     fun onBackground() {
         appInForeground = false
+        if (_ui.value.hostSupportsMultiTouch) sendTouchFrame(IntArray(0))
         onGamepadPause()
         releaseMulticastLock()
         audioPlayer.stopAndRelease()
@@ -523,6 +527,12 @@ class RcViewModel : ViewModel(), NativeCallback {
         showToast("已复制网络检测报告")
     }
 
+    fun setNativeMultiTouch(enabled: Boolean) {
+        _ui.update { it.copy(nativeMultiTouch = enabled) }
+        appContext?.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean("native_multi_touch", enabled)?.apply()
+    }
+
     fun setTouchMode(mode: TouchMode) {
         _ui.update { it.copy(touchMode = mode) }
         appContext?.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
@@ -578,6 +588,7 @@ class RcViewModel : ViewModel(), NativeCallback {
                 screenWidthPx,
                 screenHeightPx,
                 screenHz,
+                gen,
             )
             if (err.isEmpty()) {
                 // Before the handshake goes out: the Hub preview starts at its low preset.
@@ -767,8 +778,46 @@ class RcViewModel : ViewModel(), NativeCallback {
         ioExecutor.execute { RcNative.nativeSetLockOnDisconnect(devId, next) }
     }
 
+    fun setMonitorDpi(id: String, dpi: Int) {
+        _ui.update { st ->
+            val next = if (dpi == 0) st.sessionMonitorDpi - id else st.sessionMonitorDpi + (id to dpi)
+            st.copy(sessionMonitorDpi = next)
+        }
+        val generation = sessionGen.get()
+        ioExecutor.execute {
+            if (sessionGen.get() == generation) RcNative.nativeSetMonitorDpi(id, dpi)
+        }
+    }
+
+    fun toggleRememberMonitorDpi() {
+        val st = _ui.value
+        val devId = st.activeDevice?.id ?: return
+        val next = !st.vdisplayPref.rememberMonitorDpi
+        _ui.update { cur ->
+            val nextSession = if (next) {
+                cur.sessionMonitorDpi
+            } else {
+                cur.vdisplayPref.monitorDpi.filterValues { it != 0 } + cur.sessionMonitorDpi
+            }
+            val updatedDpi = if (next) {
+                cur.vdisplayPref.monitorDpi + cur.sessionMonitorDpi.filterValues { it != 0 }
+            } else {
+                emptyMap()
+            }
+            cur.copy(
+                sessionMonitorDpi = nextSession,
+                vdisplayPref = cur.vdisplayPref.copy(
+                    rememberMonitorDpi = next,
+                    monitorDpi = updatedDpi,
+                )
+            )
+        }
+        ioExecutor.execute { RcNative.nativeSetRememberMonitorDpi(devId, next) }
+    }
+
     fun selectMonitor(index: Int) {
         if (_ui.value.currentMonitorIndex != index) {
+            if (_ui.value.hostSupportsMultiTouch) sendTouchFrame(IntArray(0))
             decoder.markStreamSwitch()
         }
         _ui.update { it.copy(currentMonitorIndex = index, activeWindow = null) }
@@ -779,6 +828,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         val stNow = _ui.value
         val alreadyPreviewing = stNow.layer == AppLayer.Hub && stNow.activeWindow?.hwnd == window.hwnd
         if (window.monitor in stNow.monitors.indices && window.monitor != stNow.currentMonitorIndex) {
+            if (stNow.hostSupportsMultiTouch) sendTouchFrame(IntArray(0))
             decoder.markStreamSwitch()
         }
         _ui.update { st ->
@@ -1105,6 +1155,15 @@ class RcViewModel : ViewModel(), NativeCallback {
     fun handleMouseForwardKey(isDown: Boolean, isRepeat: Boolean, nowMs: Long): Boolean =
         externalMouseState.handleMouseForwardKey(isDown, isRepeat, nowMs, ::sendMouseButton)
 
+    fun sendTouchFrame(words: IntArray) {
+        val st = _ui.value
+        if (!st.hostSupportsMultiTouch) return
+        if (words.isNotEmpty() &&
+            (!appInForeground || st.sessionPhase != SessionPhase.Connected || confirmedTouchMonitor != st.currentMonitorIndex ||
+             !st.nativeMultiTouch || st.touchMode != TouchMode.Direct || st.layer != AppLayer.Fullscreen)) return
+        RcNative.nativeSendTouchFrame(words)
+    }
+
     fun sendPen(
         phase: Int,
         normX: Float,
@@ -1310,10 +1369,13 @@ class RcViewModel : ViewModel(), NativeCallback {
         val leave = (phase == SessionPhase.Disconnected || phase == SessionPhase.Error) &&
             _ui.value.layer == AppLayer.Fullscreen
         val resetGamepad = phase != SessionPhase.Connected && phase != SessionPhase.Paused
+        if (resetGamepad) confirmedTouchMonitor = -1
+        if (phase == SessionPhase.Paused && _ui.value.hostSupportsMultiTouch) sendTouchFrame(IntArray(0))
         _ui.update { st ->
             maybeAutoOpenNoDisplay(
                 st.copy(
                     sessionPhase = phase,
+                    hostSupportsMultiTouch = if (phase == SessionPhase.Connected || phase == SessionPhase.Paused) st.hostSupportsMultiTouch else false,
                     pendingPrivacy = if (phase == SessionPhase.Connected) st.pendingPrivacy else null,
                     sessionMessage = message,
                     layer = if (leave) AppLayer.Hub else st.layer,
@@ -1321,6 +1383,7 @@ class RcViewModel : ViewModel(), NativeCallback {
                     virtualGamepadOpen = if (resetGamepad) false else st.virtualGamepadOpen,
                     gamepadDriverStatus = if (resetGamepad) GDRIVER_UNKNOWN else st.gamepadDriverStatus,
                     gamepadDriverError = if (resetGamepad) "" else st.gamepadDriverError,
+                    remoteRelativeMouse = if (phase == SessionPhase.Connected) st.remoteRelativeMouse else false,
                 ),
             )
         }
@@ -1385,10 +1448,15 @@ class RcViewModel : ViewModel(), NativeCallback {
                     isVirtual = o.optBoolean("is_virtual", false),
                     kind = o.optInt("kind", 0),
                     slot = o.optInt("slot", 0),
+                    dpiPercent = o.optInt("dpi_percent"),
+                    dpiSteps = o.optJSONArray("dpi_steps")?.let { steps ->
+                        List(steps.length()) { steps.getInt(it) }
+                    }.orEmpty(),
                 ),
             )
         }
         val clamped = currentIndex.coerceIn(0, (list.size - 1).coerceAtLeast(0))
+        confirmedTouchMonitor = if (list.isEmpty()) -1 else clamped
         val prevState = _ui.value
         val prevId = prevState.monitors.getOrNull(prevState.currentMonitorIndex)?.id
         val nextId = list.getOrNull(clamped)?.id
@@ -1555,6 +1623,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     override fun onCursorHidden() {
+        _hostCursor.value = _hostCursor.value.copy(visible = false)
         _ui.update { it.copy(cursorVisible = false, cursorMetaKind = 0) }
     }
 
@@ -1563,11 +1632,24 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     override fun onCursorPos(visible: Boolean, x: Int, y: Int) {
-        _hostCursor.value = HostCursor(
-            visible = visible,
-            normX = x.coerceIn(0, 65535) / 65535f,
-            normY = y.coerceIn(0, 65535) / 65535f,
-        )
+        // Position precedes CursorUse/Shape on recovery. Store it immediately; visibility is a draw decision.
+        _hostCursor.value = HostCursor(visible, x, y)
+    }
+
+    override fun onTouchCapability(sessionToken: Long, supported: Boolean) {
+        if (sessionGen.get() != sessionToken) return
+        if (!supported) confirmedTouchMonitor = -1
+        _ui.update { if (sessionGen.get() == sessionToken) it.copy(hostSupportsMultiTouch = supported) else it }
+    }
+
+    override fun onRelativeMouse(sessionToken: Long, active: Boolean) {
+        if (sessionGen.get() == sessionToken && active) {
+            _hostCursor.value = _hostCursor.value.copy(visible = false)
+        }
+        _ui.update { st ->
+            if (sessionGen.get() != sessionToken || st.remoteRelativeMouse == active) st
+            else st.copy(remoteRelativeMouse = active)
+        }
     }
 
     override fun onVdriverStatus(status: Int, error: String) {
@@ -1642,6 +1724,10 @@ class RcViewModel : ViewModel(), NativeCallback {
             customHz = o.optInt("custom_hz", 60),
             autoPrivacy = o.optBoolean("auto_privacy", false),
             lockOnDisconnect = o.optBoolean("lock_on_disconnect", false),
+            rememberMonitorDpi = o.optBoolean("remember_monitor_dpi", false),
+            monitorDpi = o.optJSONObject("monitor_dpi")?.let { values ->
+                values.keys().asSequence().associateWith { values.getInt(it) }
+            }.orEmpty(),
         )
         _ui.update { st ->
             maybeAutoOpenNoDisplay(st.copy(vdisplayPref = pref))

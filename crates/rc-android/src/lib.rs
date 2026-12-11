@@ -272,6 +272,24 @@ impl Callback for JniCallback {
         });
     }
 
+    fn on_touch_capability(&self, token: u64, supported: bool) {
+        self.with_env(|env, obj| {
+            let _ = env.call_method(obj, "onTouchCapability", "(JZ)V",
+                &[JValue::Long(token as jlong), JValue::Bool(supported.into())]);
+        });
+    }
+
+    fn on_relative_mouse(&self, token: u64, active: bool) {
+        self.with_env(|env, obj| {
+            let _ = env.call_method(
+                obj,
+                "onRelativeMouse",
+                "(JZ)V",
+                &[JValue::Long(token as jlong), JValue::Bool(if active { 1 } else { 0 })],
+            );
+        });
+    }
+
     fn on_vdriver_status(&self, _token: u64, status: i32, error: &str) {
         self.with_env(|env, obj| {
             if let Ok(err) = env.new_string(error) {
@@ -671,10 +689,11 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeConnect(
     screen_w: jint,
     screen_h: jint,
     screen_hz: jint,
+    session_token: jlong,
 ) -> jstring {
     let id = jstr(&mut env, id_hex);
     let res = match get_engine() {
-        Some(eng) => eng.connect(
+        Some(eng) => eng.connect_with_watch_windows_token(
             &id,
             fit_w.clamp(0, u16::MAX as i32) as u16,
             fit_h.clamp(0, u16::MAX as i32) as u16,
@@ -683,6 +702,8 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeConnect(
             screen_w.clamp(0, u16::MAX as i32) as u16,
             screen_h.clamp(0, u16::MAX as i32) as u16,
             screen_hz.clamp(0, u16::MAX as i32) as u16,
+            rc_proto::proto::WIN_WATCH_FULL,
+            session_token as u64,
         ),
         None => Err(anyhow::anyhow!("引擎尚未初始化")),
     };
@@ -777,6 +798,31 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeToggleHos
 ) {
     if let Some(eng) = get_engine() {
         eng.toggle_host_audio_mute();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetMonitorDpi(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    id: JString<'_>,
+    dpi: jint,
+) {
+    if let (Some(eng), Ok(dpi)) = (get_engine(), u16::try_from(dpi)) {
+        eng.set_monitor_dpi(jstr(&mut env, id), dpi);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetRememberMonitorDpi(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    id_hex: JString<'_>,
+    enabled: jboolean,
+) {
+    let id = jstr(&mut env, id_hex);
+    if let Some(eng) = get_engine() {
+        eng.set_remember_monitor_dpi(&id, enabled != 0);
     }
 }
 
@@ -895,6 +941,27 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendMouse
 ) {
     if let Some(eng) = get_engine() {
         eng.send_mouse_button(button.clamp(0, 4) as u8, down != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendTouchFrame(
+    env: JNIEnv<'_>, _cls: JClass<'_>, words: jni::objects::JIntArray<'_>,
+) {
+    use rc_proto::proto::{MAX_TOUCH_CONTACTS, TouchContact, TouchFrame};
+    let Ok(len) = env.get_array_length(&words) else { return };
+    let mut buf = [0i32; MAX_TOUCH_CONTACTS * 4];
+    let Some(words_buf) = buf.get_mut(..len as usize) else { return };
+    if words_buf.len() % 4 != 0 || env.get_int_array_region(&words, 0, words_buf).is_err() { return; }
+    let mut contacts = Vec::with_capacity(words_buf.len() / 4);
+    for v in words_buf.chunks_exact(4) {
+        let (Ok(id), Ok(raw_phase), Ok(x), Ok(y)) =
+            (u8::try_from(v[0]), u8::try_from(v[1]), u16::try_from(v[2]), u16::try_from(v[3])) else { return };
+        let Ok(phase) = raw_phase.try_into() else { return };
+        contacts.push(TouchContact { id, phase, x, y });
+    }
+    if let (Ok(frame), Some(eng)) = (TouchFrame::new(contacts), get_engine()) {
+        eng.send_touch_frame(frame);
     }
 }
 

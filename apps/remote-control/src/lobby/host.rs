@@ -56,12 +56,14 @@ use windows::{
             },
             Dxgi::{
                 Common::{
-                    DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
-                    DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+                    DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_UNKNOWN,
+                    DXGI_SAMPLE_DESC,
                 },
                 DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
-                DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_SEQUENTIAL,
-                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
+                DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+                DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
             },
             Gdi::{CreateSolidBrush, DeleteObject, HBRUSH, InvalidateRect, ScreenToClient},
         },
@@ -695,10 +697,24 @@ struct GpuTexture {
     pixels: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SwapMode {
+    Sequential,
+    FlipDiscard,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PresentOutcome {
+    Ok,
+    Occluded,
+    Recreated,
+    Skipped,
+}
+
 struct GpuCore {
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
-    swap: IDXGISwapChain1,
+    swap: Option<IDXGISwapChain1>,
     rtv: Option<ID3D11RenderTargetView>,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
@@ -714,11 +730,16 @@ struct GpuCore {
     ib: Option<(ID3D11Buffer, usize)>,
     samplers: HashMap<(u8, u8, u8), ID3D11SamplerState>,
     max_texture_side: usize,
+    // A replacement device must get its own first attempt at the flip fallback.
+    present_occluded: bool,
+    occluded_streak: u32,
+    flip_fallback_failed: bool,
 }
 
 struct Renderer {
     hwnd: HWND,
     size: (u32, u32),
+    swap_mode: SwapMode,
     gpu: GpuCore,
     textures: HashMap<TextureId, GpuTexture>,
     scratch_verts: Vec<epaint::Vertex>,
@@ -769,11 +790,17 @@ fn create_rtv(device: &ID3D11Device, swap: &IDXGISwapChain1) -> Result<ID3D11Ren
     }
 }
 
-fn create_gpu_core(hwnd: HWND, size: (u32, u32)) -> Result<GpuCore> {
-    let (device, ctx, level) = create_device()?;
-    let max_texture_side = if level.0 >= D3D_FEATURE_LEVEL_11_0.0 { 16384 } else { 8192 };
-
-    let swap = unsafe {
+fn create_swap_chain(
+    device: &ID3D11Device,
+    hwnd: HWND,
+    size: (u32, u32),
+    mode: SwapMode,
+) -> Result<IDXGISwapChain1> {
+    let (swap_effect, alpha_mode) = match mode {
+        SwapMode::Sequential => (DXGI_SWAP_EFFECT_SEQUENTIAL, DXGI_ALPHA_MODE_UNSPECIFIED),
+        SwapMode::FlipDiscard => (DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_ALPHA_MODE_IGNORE),
+    };
+    unsafe {
         let dxgi_dev: IDXGIDevice = device.cast().context("IDXGIDevice")?;
         let adapter = dxgi_dev.GetAdapter().context("GetAdapter")?;
         let factory: IDXGIFactory2 = adapter.GetParent().context("IDXGIFactory2")?;
@@ -785,17 +812,24 @@ fn create_gpu_core(hwnd: HWND, size: (u32, u32)) -> Result<GpuCore> {
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
             BufferCount: 2,
             Scaling: DXGI_SCALING_STRETCH,
-            SwapEffect: DXGI_SWAP_EFFECT_SEQUENTIAL,
-            AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
+            SwapEffect: swap_effect,
+            AlphaMode: alpha_mode,
             Flags: 0,
             ..Default::default()
         };
         let swap = factory
-            .CreateSwapChainForHwnd(&device, hwnd, &desc, None, None)
-            .context("CreateSwapChainForHwnd")?;
+            .CreateSwapChainForHwnd(device, hwnd, &desc, None, None)
+            .with_context(|| format!("CreateSwapChainForHwnd({mode:?})"))?;
         let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
-        swap
-    };
+        Ok(swap)
+    }
+}
+
+fn create_gpu_core(hwnd: HWND, size: (u32, u32), mode: SwapMode) -> Result<GpuCore> {
+    let (device, ctx, level) = create_device()?;
+    let max_texture_side = if level.0 >= D3D_FEATURE_LEVEL_11_0.0 { 16384 } else { 8192 };
+
+    let swap = create_swap_chain(&device, hwnd, size, mode)?;
 
     let rtv = create_rtv(&device, &swap)?;
 
@@ -919,7 +953,7 @@ fn create_gpu_core(hwnd: HWND, size: (u32, u32)) -> Result<GpuCore> {
     Ok(GpuCore {
         device,
         ctx,
-        swap,
+        swap: Some(swap),
         rtv: Some(rtv),
         vs,
         ps,
@@ -935,6 +969,9 @@ fn create_gpu_core(hwnd: HWND, size: (u32, u32)) -> Result<GpuCore> {
         ib: None,
         samplers: HashMap::new(),
         max_texture_side,
+        present_occluded: false,
+        occluded_streak: 0,
+        flip_fallback_failed: false,
     })
 }
 
@@ -1024,10 +1061,12 @@ fn is_device_lost(err: windows::core::HRESULT) -> bool {
 impl Renderer {
     fn new(hwnd: HWND, size: (u32, u32)) -> Result<Self> {
         let size = (size.0.max(1), size.1.max(1));
-        let gpu = create_gpu_core(hwnd, size)?;
+        let swap_mode = SwapMode::Sequential;
+        let gpu = create_gpu_core(hwnd, size, swap_mode)?;
         Ok(Self {
             hwnd,
             size,
+            swap_mode,
             gpu,
             textures: HashMap::new(),
             scratch_verts: Vec::new(),
@@ -1038,12 +1077,54 @@ impl Renderer {
         })
     }
 
+    fn swap_mode(&self) -> SwapMode {
+        self.swap_mode
+    }
+
+    fn swap(&self) -> Result<&IDXGISwapChain1> {
+        self.gpu.swap.as_ref().context("swap chain unavailable")
+    }
+
+    fn release_swap_target(&mut self) {
+        self.has_cached_frame = false;
+        unsafe {
+            self.gpu.ctx.OMSetRenderTargets(Some(&[None]), None);
+        }
+        self.gpu.rtv = None;
+        self.gpu.swap = None;
+        unsafe {
+            self.gpu.ctx.Flush();
+        }
+    }
+
+    fn install_swap_target(&mut self, mode: SwapMode) -> Result<()> {
+        let swap = create_swap_chain(&self.gpu.device, self.hwnd, self.size, mode)?;
+        let rtv = create_rtv(&self.gpu.device, &swap)?;
+        self.gpu.swap = Some(swap);
+        self.gpu.rtv = Some(rtv);
+        self.swap_mode = mode;
+        Ok(())
+    }
+
+    fn switch_swap_mode(&mut self, mode: SwapMode) -> Result<()> {
+        self.release_swap_target();
+        if let Err(e) = self.install_swap_target(mode) {
+            // Creating the HWND chain may have succeeded before its RTV failed.
+            unsafe { self.gpu.ctx.Flush(); }
+            self.install_swap_target(self.swap_mode)
+                .with_context(|| format!("switch to {mode:?} failed ({e:#}); restoring previous chain"))?;
+            return Err(e);
+        }
+        Ok(())
+    }
+
     fn max_texture_side(&self) -> usize {
         self.gpu.max_texture_side
     }
 
     fn recreate_after_device_lost(&mut self) -> Result<()> {
-        let new_gpu = create_gpu_core(self.hwnd, self.size)?;
+        self.release_swap_target();
+        let new_gpu = create_gpu_core(self.hwnd, self.size, self.swap_mode)?;
         let mut rebuilt = HashMap::with_capacity(self.textures.len());
         for (id, old) in &self.textures {
             let (tex, srv) = create_texture_and_srv(&new_gpu.device, old.width, old.height, &old.pixels)?;
@@ -1061,7 +1142,6 @@ impl Renderer {
         }
         self.gpu = new_gpu;
         self.textures = rebuilt;
-        self.has_cached_frame = false;
         Ok(())
     }
 
@@ -1077,16 +1157,26 @@ impl Renderer {
     }
 
     fn resize(&mut self, width: u32, height: u32) -> Result<()> {
-        if width == 0 || height == 0 || (width, height) == self.size {
+        if width == 0 || height == 0 {
             return Ok(());
         }
+        if self.gpu.swap.is_none() {
+            self.size = (width, height);
+            if !self.recover()? {
+                self.install_swap_target(self.swap_mode)?;
+            }
+            return Ok(());
+        }
+        if (width, height) == self.size {
+            return Ok(());
+        }
+        self.has_cached_frame = false;
         unsafe {
             self.gpu.ctx.OMSetRenderTargets(Some(&[None]), None);
         }
         self.gpu.rtv = None;
         let res = unsafe {
-            self.gpu
-                .swap
+            self.swap()?
                 .ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))
         };
         if let Err(e) = res {
@@ -1097,8 +1187,7 @@ impl Renderer {
             return Err(e).context("ResizeBuffers");
         }
         self.size = (width, height);
-        self.gpu.rtv = Some(create_rtv(&self.gpu.device, &self.gpu.swap)?);
-        self.has_cached_frame = false;
+        self.gpu.rtv = Some(create_rtv(&self.gpu.device, self.swap()?)?);
         Ok(())
     }
 
@@ -1278,26 +1367,26 @@ impl Renderer {
 
     /// Background-only animation tick (~24 fps): updates only the 80-byte bg cbuf
     /// and replays cached GPU egui buffers with zero CPU layout/tessellation.
-    fn paint_bg_only(&mut self, bg: &BgAmbient, bg_time: f32) -> Result<()> {
+    fn paint_bg_only(&mut self, bg: &BgAmbient, bg_time: f32) -> Result<PresentOutcome> {
         if !self.has_cached_frame {
-            return Ok(());
+            return Ok(PresentOutcome::Skipped);
         }
         if self.gpu.rtv.is_none() {
-            self.gpu.rtv = Some(create_rtv(&self.gpu.device, &self.gpu.swap)?);
+            self.gpu.rtv = Some(create_rtv(&self.gpu.device, self.swap()?)?);
         }
         self.draw_bg(bg, bg_time)?;
         self.replay_egui_draws()?;
-        unsafe {
-            let hr = self.gpu.swap.Present(1, DXGI_PRESENT(0));
-            if hr.is_err() {
-                if is_device_lost(hr) {
-                    self.recreate_after_device_lost()?;
-                } else {
-                    hr.ok().context("Present(bg)")?;
-                }
-            }
+        self.present(1)
+    }
+
+    fn present(&mut self, sync_interval: u32) -> Result<PresentOutcome> {
+        let hr = unsafe { self.swap()?.Present(sync_interval, DXGI_PRESENT(0)) };
+        if is_device_lost(hr) {
+            self.recreate_after_device_lost()?;
+            return Ok(PresentOutcome::Recreated);
         }
-        Ok(())
+        hr.ok().context("Present")?;
+        Ok(if hr == DXGI_STATUS_OCCLUDED { PresentOutcome::Occluded } else { PresentOutcome::Ok })
     }
 
     fn paint(
@@ -1309,13 +1398,13 @@ impl Renderer {
         textures_delta: &egui::TexturesDelta,
         primitives: &[egui::ClippedPrimitive],
         sync_interval: u32,
-    ) -> Result<()> {
+    ) -> Result<PresentOutcome> {
         for (id, delta) in &textures_delta.set {
             self.update_texture(*id, delta)?;
         }
 
         if self.gpu.rtv.is_none() {
-            self.gpu.rtv = Some(create_rtv(&self.gpu.device, &self.gpu.swap)?);
+            self.gpu.rtv = Some(create_rtv(&self.gpu.device, self.swap()?)?);
         }
 
         let (w, h) = self.size;
@@ -1409,16 +1498,7 @@ impl Renderer {
         self.replay_egui_draws()?;
         self.has_cached_frame = true;
 
-        unsafe {
-            let hr = self.gpu.swap.Present(sync_interval, DXGI_PRESENT(0));
-            if hr.is_err() {
-                if is_device_lost(hr) {
-                    self.recreate_after_device_lost()?;
-                } else {
-                    hr.ok().context("Present")?;
-                }
-            }
-        }
+        let outcome = self.present(sync_interval)?;
 
         for id in &textures_delta.free {
             if self.cached_draws.iter().any(|c| c.tex == *id) {
@@ -1426,7 +1506,7 @@ impl Renderer {
             }
             self.textures.remove(id);
         }
-        Ok(())
+        Ok(outcome)
     }
 }
 
@@ -1434,7 +1514,10 @@ impl Renderer {
 // winit + egui-winit runner
 // ---------------------------------------------------------------------------
 
+const DXGI_STATUS_OCCLUDED: windows::core::HRESULT = windows::core::HRESULT(0x087A_0001);
 const BG_FRAME_INTERVAL: Duration = Duration::from_millis(42); // ~24 fps
+const OCCLUDED_FALLBACK_THRESHOLD: u32 = 3;
+const OCCLUDED_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 struct ActiveHost<A: LobbyApp> {
     window: Arc<Window>,
@@ -1462,6 +1545,58 @@ impl<A: LobbyApp> ActiveHost<A> {
             Some(prev) => prev.min(when),
             None => when,
         });
+    }
+
+    fn retry_missing_target(&mut self) {
+        if self.renderer.gpu.rtv.is_none() && self.is_window_drawable() {
+            self.schedule_repaint(Instant::now() + Duration::from_secs(1));
+        }
+    }
+
+    fn handle_present_outcome(&mut self, outcome: PresentOutcome) {
+        match outcome {
+            PresentOutcome::Skipped => {}
+            PresentOutcome::Recreated => self.schedule_repaint(Instant::now()),
+            PresentOutcome::Ok => {
+                let gpu = &mut self.renderer.gpu;
+                gpu.occluded_streak = 0;
+                if gpu.present_occluded {
+                    gpu.present_occluded = false;
+                    gpu.flip_fallback_failed = false;
+                    crate::log!("lobby: Present recovered (S_OK, mode={:?})", self.renderer.swap_mode());
+                }
+            }
+            PresentOutcome::Occluded => {
+                let drawable = self.is_window_drawable();
+                let mode = self.renderer.swap_mode();
+                let gpu = &mut self.renderer.gpu;
+                if !gpu.present_occluded {
+                    gpu.present_occluded = true;
+                    crate::log!("lobby: Present returned DXGI_STATUS_OCCLUDED (visible={drawable}, mode={mode:?})");
+                }
+                if drawable && mode == SwapMode::Sequential && !gpu.flip_fallback_failed {
+                    gpu.occluded_streak = gpu.occluded_streak.saturating_add(1);
+                    if gpu.occluded_streak >= OCCLUDED_FALLBACK_THRESHOLD {
+                        gpu.occluded_streak = 0;
+                        match self.renderer.switch_swap_mode(SwapMode::FlipDiscard) {
+                            Ok(()) => {
+                                crate::log!("lobby: switched swap chain to FlipDiscard after repeated DXGI_STATUS_OCCLUDED");
+                                self.schedule_repaint(Instant::now());
+                            }
+                            Err(e) => {
+                                self.renderer.gpu.flip_fallback_failed = true;
+                                crate::log!("lobby: failed to switch swap chain to FlipDiscard: {e:#}");
+                                self.schedule_repaint(Instant::now() + OCCLUDED_RETRY_DELAY);
+                            }
+                        }
+                    } else {
+                        self.schedule_repaint(Instant::now() + OCCLUDED_RETRY_DELAY);
+                    }
+                } else {
+                    gpu.occluded_streak = 0;
+                }
+            }
+        }
     }
 
     fn is_window_drawable(&self) -> bool {
@@ -1492,6 +1627,7 @@ impl<A: LobbyApp> ActiveHost<A> {
         }
         if let Err(e) = self.renderer.resize(size.width, size.height) {
             crate::log!("lobby resize failed: {e:#}");
+            self.retry_missing_target();
             return;
         }
 
@@ -1548,15 +1684,19 @@ impl<A: LobbyApp> ActiveHost<A> {
         // redirection surface without stalling the modal drag loop; normal
         // frames VSync with Present(1, 0).
         let sync_interval = if in_resize { 0 } else { 1 };
-        if let Err(e) = self.renderer.paint(clear, &bg, self.bg_time, ppp, &full_output.textures_delta, &primitives, sync_interval) {
-            crate::log!("lobby paint failed: {e:#}");
-            match self.renderer.recover() {
-                Ok(true) => {
-                    crate::log!("lobby: graphics device lost; made again");
-                    self.schedule_repaint(Instant::now());
+        match self.renderer.paint(clear, &bg, self.bg_time, ppp, &full_output.textures_delta, &primitives, sync_interval) {
+            Ok(outcome) => self.handle_present_outcome(outcome),
+            Err(e) => {
+                crate::log!("lobby paint failed: {e:#}");
+                match self.renderer.recover() {
+                    Ok(true) => {
+                        crate::log!("lobby: graphics device lost; made again");
+                        self.schedule_repaint(Instant::now());
+                    }
+                    Ok(false) => {}
+                    Err(e) => crate::log!("lobby: graphics device lost, not made again: {e:#}"),
                 }
-                Ok(false) => {}
-                Err(e) => crate::log!("lobby: graphics device lost, not made again: {e:#}"),
+                self.retry_missing_target();
             }
         }
         self.update_bg_schedule(&bg);
@@ -1775,10 +1915,14 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
             let bg = host.app.bg_ambient();
             if bg.animate && host.window_focused && host.is_window_drawable() && host.renderer.has_cached_frame {
                 host.advance_bg_time(&bg);
-                if let Err(e) = host.renderer.paint_bg_only(&bg, host.bg_time) {
-                    crate::log!("lobby bg paint failed: {e:#}");
-                    if let Ok(true) = host.renderer.recover() {
-                        host.schedule_repaint(Instant::now());
+                match host.renderer.paint_bg_only(&bg, host.bg_time) {
+                    Ok(outcome) => host.handle_present_outcome(outcome),
+                    Err(e) => {
+                        crate::log!("lobby bg paint failed: {e:#}");
+                        if let Ok(true) = host.renderer.recover() {
+                            host.schedule_repaint(Instant::now());
+                        }
+                        host.retry_missing_target();
                     }
                 }
                 host.next_bg_tick = Some(Instant::now() + BG_FRAME_INTERVAL);

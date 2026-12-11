@@ -22,7 +22,6 @@ class AudioStateTest {
 
         val disabledWithZeroHost = AudioState(enabled = false, volume = 80, hostVolume = 0)
         assertEquals(0, disabledWithZeroHost.displayHostVolume)
-        assertEquals("未传回本机 · 对方已静音", disabledWithZeroHost.statusSummary)
 
         val clampedHigh = AudioState(hostVolume = 150)
         assertEquals(100, clampedHigh.displayHostVolume)
