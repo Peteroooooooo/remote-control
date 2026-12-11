@@ -443,16 +443,24 @@ pub async fn session(
     allow_privacy: bool,
     floor: crate::cc::Floor,
 ) -> Result<()> {
-    for old in replace_session(&mut SESSIONS.lock().unwrap(), &conn) {
-        log!("{} reconnected: ending its old session", conn.remote_id().fmt_short());
-        PEER_SESSIONS.lock().unwrap().unregister_replaced(old.stable_id());
-        old.close(0u32.into(), b"replaced");
-    }
     let id = conn.stable_id();
     let primary = hello.caps & crate::proto::CAN_DETACHED_DISPLAY == 0;
     let private_child = hello.private_grant.is_some();
-    // A scoped child must not extend its parent's grace or display ownership.
-    if !private_child { PEER_SESSIONS.lock().unwrap().register(id, peer_id.clone(), primary); }
+    let replaced = replace_session(&mut SESSIONS.lock().unwrap(), &conn);
+    {
+        let mut peers = PEER_SESSIONS.lock().unwrap();
+        for old in &replaced {
+            peers.unregister_replaced(old.stable_id());
+        }
+        // A scoped child must not extend its parent's grace or display ownership.
+        if !private_child {
+            peers.register(id, peer_id.clone(), primary);
+        }
+    }
+    for old in replaced {
+        log!("{} reconnected: ending its old session", conn.remote_id().fmt_short());
+        old.close(0u32.into(), b"replaced");
+    }
     let mut disconnect_grace = crate::privacy::RECONNECT_GRACE;
     let r = stream(
         &conn,
@@ -720,14 +728,39 @@ async fn stream(
         }
         return refuse_private_start(conn, &mut send, reason.into(), allow_privacy, privacy.is_active()).await;
     }
+    let on_winlogon = if shared_services && initial_mons.len() > 1 {
+        tokio::task::spawn_blocking(crate::desktop::lock_screen_shown).await.unwrap_or(false)
+    } else {
+        false
+    };
     let last_id = vdisp_hello.last_display_id.as_str();
     if !shared_services {
         if last_id.is_empty() || !initial_mons.iter().any(|m| m.id == last_id) {
             close_detached(conn);
             return Err(crate::monitors::DisplayUnavailable.into());
         }
-    } else if let Some(target_id) = privacy_target_id {
+    } else if let Some(mut target_id) = privacy_target_id {
+        // Windows only renders the Winlogon lock/login UI on the primary display.
+        // If privacy kept a secondary virtual screen selected across a lock, move
+        // the protected primary back to the Windows primary virtual display.
+        if on_winlogon
+            && allow_privacy
+            && !read_only
+            && let Some(primary) = initial_mons.iter().find(|m| m.primary && m.is_virtual && m.id != target_id).cloned()
+        {
+            let (p, peer, sid, old) = (privacy.clone(), peer_id.clone(), conn.stable_id(), target_id.clone());
+            let moved = tokio::task::spawn_blocking(move || {
+                let bound = Arc::new(AtomicBool::new(true));
+                p.move_primary(&peer, sid, &old, &primary, &bound).map(|_| primary.id)
+            }).await;
+            if let Ok(Ok(new_id)) = moved {
+                target_id = new_id;
+            }
+        }
         sh.monitors.protect(target_id, false);
+    } else if on_winlogon && let Some(primary) = initial_mons.iter().find(|m| m.primary) {
+        // Windows only renders the Winlogon lock/login UI on the primary display.
+        crate::monitors::set_wanted_id(&sh.monitors, Some(primary.id.clone()), false);
     } else if !last_id.is_empty()
         && initial_mons.iter().any(|m| m.id == last_id || m.name == last_id)
     {
@@ -806,8 +839,8 @@ async fn stream(
     let _ = wtx.send(driver_status_msg(init_driver_state));
     if supports_vdisplay_memory && !want_vdisplay_restore {
         let initial_snap = if let Some(vd) = vdisplay.clone() {
-            let cid = peer_id.clone();
-            tokio::task::spawn_blocking(move || vd.owned_temporary_snapshot(&cid)).await.unwrap_or_default()
+            let (cid, req) = (peer_id.clone(), hello.restore_vdisplays.clone());
+            tokio::task::spawn_blocking(move || vd.owned_temporary_snapshot_matched(&cid, &req)).await.unwrap_or_default()
         } else {
             Vec::new()
         };

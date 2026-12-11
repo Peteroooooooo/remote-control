@@ -1207,6 +1207,7 @@ impl VirtualDisplayManager {
         pre_icons: Option<Option<crate::desktop_icons::Snapshot>>,
         private: bool,
     ) -> Result<Option<VirtualDisplayInfo>> {
+        let _ = crate::desktop::follow();
         let mut icons = None;
         let Some(removed) = close_live_display_if_present(&self.inner.state, &self.inner.config_path, id, |item| {
             icons = pre_icons.unwrap_or_else(capture_icons_if_user_desktop);
@@ -1262,6 +1263,17 @@ impl VirtualDisplayManager {
             .take(crate::proto::MAX_REMEMBERED_VDISPLAYS)
             .map(memory_entry_from_info)
             .collect()
+    }
+
+    /// Returns live temporary displays currently owned by `peer_id`, preserving
+    /// `saved_index` matches against `requested` remembered specs without creating displays.
+    pub fn owned_temporary_snapshot_matched(
+        &self,
+        peer_id: &str,
+        requested: &[crate::proto::VdisplaySpec],
+    ) -> Vec<crate::proto::VdisplayMemoryEntry> {
+        let st = self.inner.state.lock().unwrap();
+        plan_remote_restore(&st.displays, peer_id, requested, st.displays.len()).existing
     }
 
     /// Restores missing remembered temporary displays for `peer_id` on reconnect,
@@ -2279,11 +2291,12 @@ impl CloseLayout {
 
     fn prepare(item: &VirtualDisplayInfo, managed: &[VirtualDisplayInfo], private: bool) -> Result<Option<Self>> {
         let (query, flags) = supplied_topology_flags()?;
-        let (all, modes) = query_display_config_raw(QDC_ALL_PATHS | query)?;
+        let (all, mut modes) = query_display_config_raw(QDC_ALL_PATHS | query)?;
         let Some((mut guard, keep)) = Self::plan(&all, TargetKey::from_parts(item.adapter_luid, item.target_id), managed, private)
             else { return Ok(None); };
         // Normal machines have no connected-but-disabled monitors to accidentally light.
         if !guard.dormant.is_empty() {
+            normalize_topology_positions(&keep, &mut modes);
             let rc = unsafe { SetDisplayConfig(Some(&keep), Some(&modes), SDC_APPLY | flags) };
             guard.detached = rc == ERROR_SUCCESS.0 as i32;
             if !guard.detached { log!("vdisplay: targeted pre-detach unavailable ({rc}); checking layout after driver removal"); }
@@ -2294,16 +2307,21 @@ impl CloseLayout {
     fn finish(&self) -> Result<()> {
         // With no dormant connector this is just a survivor check. Otherwise account for
         // the asynchronous driver unplug even when pre-detach already removed the path.
-        let settle = Instant::now() + Duration::from_millis(if self.dormant.is_empty() { 0 } else { 300 });
-        let deadline = settle + Duration::from_millis(600);
+        let mut settle = Instant::now() + Duration::from_millis(if self.dormant.is_empty() { 0 } else { 300 });
+        let deadline = settle + Duration::from_millis(3000);
         let (query, flags) = supplied_topology_flags()?;
+        let mut repairs = 0u8;
         loop {
-            let (mut active, modes) = query_display_config_raw(QDC_ONLY_ACTIVE_PATHS | query)?;
+            let (mut active, mut modes) = query_display_config_raw(QDC_ONLY_ACTIVE_PATHS | query)?;
             if self.retained.iter().any(|k| !active.iter().any(|p| path_key(p) == k.key))
                 && update_retained_outputs(&self.retained, true, &[])? {
                 // A mutation invalidates this snapshot, including its mode indices.
                 confirm_retained_outputs(&self.retained)?;
-                if Instant::now() >= deadline { bail!("关闭虚拟屏后布局未稳定 / Display layout did not settle after close"); }
+                repairs += 1;
+                if repairs > 3 || Instant::now() >= deadline {
+                    bail!("关闭虚拟屏后布局未稳定 / Display layout did not settle after close");
+                }
+                settle = Instant::now() + Duration::from_millis(200);
                 continue;
             }
             if active.iter().any(|p| self.dormant.contains(&path_key(p))) {
@@ -2312,14 +2330,170 @@ impl CloseLayout {
                 if !active.iter().any(|p| self.retained.iter().any(|k| k.key == path_key(p))) {
                     bail!("关闭虚拟屏后，原显示器已不可用 / No previous display available after close");
                 }
+                if repairs >= 3 {
+                    bail!("关闭虚拟屏后布局未稳定 / Display layout did not settle after close");
+                }
                 active.retain(|p| !self.dormant.contains(&path_key(p)));
-                let rc = unsafe { SetDisplayConfig(Some(&active), Some(&modes), SDC_APPLY | flags) };
+                normalize_topology_positions(&active, &mut modes);
+                let mut rc = unsafe { SetDisplayConfig(Some(&active), Some(&modes), SDC_APPLY | flags) };
+                if rc != ERROR_SUCCESS.0 as i32 {
+                    // Virtual-mode/VRR flags cannot always be combined with SDC_ALLOW_CHANGES or
+                    // may be rejected after a topology shift; fall back to a plain active snapshot
+                    // with SDC_ALLOW_CHANGES (same pattern as privacy::disable_physical_keep_virtual).
+                    if let Ok((mut plain_active, mut plain_modes)) = query_display_config_raw(QDC_ONLY_ACTIVE_PATHS) {
+                        plain_active.retain(|p| !self.dormant.contains(&path_key(p)));
+                        if plain_active.iter().any(|p| self.retained.iter().any(|k| k.key == path_key(p))) {
+                            normalize_topology_positions(&plain_active, &mut plain_modes);
+                            let fallback_rc = unsafe {
+                                SetDisplayConfig(
+                                    Some(&plain_active),
+                                    Some(&plain_modes),
+                                    SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+                                )
+                            };
+                            if fallback_rc != ERROR_SUCCESS.0 as i32 {
+                                log!("vdisplay: close-layout fallback failed (primary={rc}, fallback={fallback_rc})");
+                            }
+                            rc = fallback_rc;
+                        }
+                    }
+                }
                 if rc != ERROR_SUCCESS.0 as i32 { bail!("关闭虚拟屏后无法保留原布局 / Keep existing outputs after close: SetDisplayConfig={rc}"); }
+                // Modeset succeeded; always observe the settled layout on the next iteration
+                // rather than bailing immediately if SetDisplayConfig consumed the initial budget.
+                repairs += 1;
+                settle = Instant::now() + Duration::from_millis(200);
+                continue;
             } else if Instant::now() >= settle {
                 return confirm_retained_outputs(&self.retained);
             }
-            if Instant::now() >= deadline { bail!("关闭虚拟屏后布局未稳定 / Display layout did not settle after close"); }
+            if Instant::now() >= deadline {
+                return confirm_retained_outputs(&self.retained);
+            }
             thread::sleep(Duration::from_millis(75));
+        }
+    }
+}
+
+fn source_mode_index(p: &DISPLAYCONFIG_PATH_INFO) -> usize {
+    let raw = unsafe { p.sourceInfo.Anonymous.modeInfoIdx };
+    if (p.flags & windows::Win32::Graphics::Gdi::DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE) != 0 {
+        (raw >> 16) as usize
+    } else {
+        raw as usize
+    }
+}
+
+/// Ensure remaining active paths form a contiguous desktop with one source anchored at `(0, 0)`.
+/// Dropping a primary or middle monitor (such as a woken physical screen under privacy mode)
+/// otherwise leaves non-origin or disconnected `sourceMode.position`s, which `SetDisplayConfig`
+/// rejects with `ERROR_INVALID_PARAMETER` (87).
+fn normalize_topology_positions(
+    paths: &[DISPLAYCONFIG_PATH_INFO],
+    modes: &mut [DISPLAYCONFIG_MODE_INFO],
+) {
+    let mut idxs: Vec<usize> = Vec::new();
+    for p in paths {
+        let idx = source_mode_index(p);
+        if idx < modes.len()
+            && modes[idx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
+            && !idxs.contains(&idx)
+        {
+            idxs.push(idx);
+        }
+    }
+    if idxs.is_empty() {
+        return;
+    }
+    let rect_of = |modes: &[DISPLAYCONFIG_MODE_INFO], idx: usize| -> (i32, i32, u32, u32) {
+        let s = unsafe { modes[idx].Anonymous.sourceMode };
+        (s.position.x, s.position.y, s.width, s.height)
+    };
+    let touch = |a: (i32, i32, u32, u32), b: (i32, i32, u32, u32)| -> bool {
+        let (ax1, ay1, ax2, ay2) = (a.0 as i64, a.1 as i64, a.0 as i64 + a.2 as i64, a.1 as i64 + a.3 as i64);
+        let (bx1, by1, bx2, by2) = (b.0 as i64, b.1 as i64, b.0 as i64 + b.2 as i64, b.1 as i64 + b.3 as i64);
+        let x_overlap = ax1.max(bx1) < ax2.min(bx2);
+        let y_overlap = ay1.max(by1) < ay2.min(by2);
+        let x_touch = ax1.max(bx1) <= ax2.min(bx2);
+        let y_touch = ay1.max(by1) <= ay2.min(by2);
+        (x_touch && y_overlap) || (y_touch && x_overlap)
+    };
+    if idxs.len() > 1 {
+        for _ in 0..idxs.len() {
+            let mut comp = vec![false; idxs.len()];
+            let mut stack = vec![0usize];
+            comp[0] = true;
+            while let Some(u) = stack.pop() {
+                let ru = rect_of(modes, idxs[u]);
+                for v in 0..idxs.len() {
+                    if !comp[v] && touch(ru, rect_of(modes, idxs[v])) {
+                        comp[v] = true;
+                        stack.push(v);
+                    }
+                }
+            }
+            if comp.iter().all(|&c| c) {
+                break;
+            }
+            let mut best: Option<(i64, usize, i32, i32)> = None;
+            for u in 0..idxs.len() {
+                if !comp[u] { continue; }
+                let a = rect_of(modes, idxs[u]);
+                let (ax1, ay1, ax2, ay2) = (a.0 as i64, a.1 as i64, a.0 as i64 + a.2 as i64, a.1 as i64 + a.3 as i64);
+                for v in 0..idxs.len() {
+                    if comp[v] { continue; }
+                    let b = rect_of(modes, idxs[v]);
+                    let (bx1, by1, bx2, by2) = (b.0 as i64, b.1 as i64, b.0 as i64 + b.2 as i64, b.1 as i64 + b.3 as i64);
+                    let mut dx = if bx1 > ax2 { ax2 - bx1 } else if bx2 < ax1 { ax1 - bx2 } else { 0 };
+                    let mut dy = if by1 > ay2 { ay2 - by1 } else if by2 < ay1 { ay1 - by2 } else { 0 };
+                    let shifted = ((b.0 as i64 + dx) as i32, (b.1 as i64 + dy) as i32, b.2, b.3);
+                    if !touch(a, shifted) {
+                        if dx != 0 || ax1 == bx2 || ax2 == bx1 {
+                            dy = ay1 - by1;
+                        } else {
+                            dx = ax1 - bx1;
+                        }
+                    }
+                    let dist = dx.abs() + dy.abs();
+                    if best.is_none_or(|(d, _, _, _)| dist < d) {
+                        best = Some((dist, v, dx as i32, dy as i32));
+                    }
+                }
+            }
+            let Some((_, seed, dx, dy)) = best else { break; };
+            let mut move_set = vec![false; idxs.len()];
+            let mut mstack = vec![seed];
+            move_set[seed] = true;
+            while let Some(u) = mstack.pop() {
+                let ru = rect_of(modes, idxs[u]);
+                for v in 0..idxs.len() {
+                    if !comp[v] && !move_set[v] && touch(ru, rect_of(modes, idxs[v])) {
+                        move_set[v] = true;
+                        mstack.push(v);
+                    }
+                }
+            }
+            for (i, &mv) in move_set.iter().enumerate() {
+                if mv {
+                    unsafe {
+                        modes[idxs[i]].Anonymous.sourceMode.position.x += dx;
+                        modes[idxs[i]].Anonymous.sourceMode.position.y += dy;
+                    }
+                }
+            }
+        }
+    }
+    let has_origin = idxs.iter().any(|&idx| {
+        let p = unsafe { modes[idx].Anonymous.sourceMode.position };
+        p.x == 0 && p.y == 0
+    });
+    if !has_origin {
+        let anchor = unsafe { modes[idxs[0]].Anonymous.sourceMode.position };
+        for &idx in &idxs {
+            unsafe {
+                modes[idx].Anonymous.sourceMode.position.x -= anchor.x;
+                modes[idx].Anonymous.sourceMode.position.y -= anchor.y;
+            }
         }
     }
 }
@@ -4508,6 +4682,54 @@ mod tests {
         assert_eq!(guard.dormant, [all[5], all[6], all[9]].iter().map(path_key).collect::<Vec<_>>());
         assert!(CloseLayout::plan(&all[1..2], target, &[], false).is_none());
         assert!(CloseLayout::plan(&[all[1], path(1, 4, true, false)], target, &[], false).is_none());
+    }
+
+    #[test]
+    fn normalize_topology_positions_reanchors_origin_and_compacts_gap_for_virtual_and_plain_modes() {
+        use windows::Win32::Graphics::Gdi::DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE;
+        let make_mode = |x: i32, y: i32, w: u32, h: u32| {
+            let mut m = DISPLAYCONFIG_MODE_INFO::default();
+            m.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
+            m.Anonymous.sourceMode.width = w;
+            m.Anonymous.sourceMode.height = h;
+            m.Anonymous.sourceMode.position = POINTL { x, y };
+            m
+        };
+
+        // Case 1: QDC_VIRTUAL_MODE_AWARE (sourceModeInfoIdx in high 16 bits); woken physical at (0,0)
+        // was stripped, leaving virtual display at (2880, 0). Must re-anchor to (0, 0).
+        let mut p_vma = DISPLAYCONFIG_PATH_INFO::default();
+        p_vma.flags = DISPLAYCONFIG_PATH_ACTIVE | DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE;
+        p_vma.sourceInfo.Anonymous.modeInfoIdx = (1u32 << 16) | 0x0003;
+        let mut modes_vma = vec![make_mode(0, 0, 2880, 1800), make_mode(2880, 0, 2560, 1440)];
+        normalize_topology_positions(&[p_vma], &mut modes_vma);
+        assert_eq!(unsafe { modes_vma[1].Anonymous.sourceMode.position }, POINTL { x: 0, y: 0 });
+
+        // Case 2: Plain modeInfoIdx; middle display stripped leaving a horizontal gap and no (0,0).
+        let mut p1 = DISPLAYCONFIG_PATH_INFO::default();
+        p1.flags = DISPLAYCONFIG_PATH_ACTIVE;
+        p1.sourceInfo.Anonymous.modeInfoIdx = 1;
+        let mut p2 = DISPLAYCONFIG_PATH_INFO::default();
+        p2.flags = DISPLAYCONFIG_PATH_ACTIVE;
+        p2.sourceInfo.Anonymous.modeInfoIdx = 2;
+        let mut modes_plain = vec![
+            make_mode(0, 0, 1920, 1080),
+            make_mode(1920, 0, 2560, 1440),
+            make_mode(6400, 0, 1920, 1080),
+        ];
+        normalize_topology_positions(&[p1, p2], &mut modes_plain);
+        assert_eq!(unsafe { modes_plain[1].Anonymous.sourceMode.position }, POINTL { x: 0, y: 0 });
+        assert_eq!(unsafe { modes_plain[2].Anonymous.sourceMode.position }, POINTL { x: 2560, y: 0 });
+
+        // Case 3: Corner-only touching monitors must align to share a positive-length edge.
+        let mut modes_corner = vec![
+            make_mode(0, 0, 1920, 1080),
+            make_mode(0, 0, 1920, 1080),
+            make_mode(1920, 1080, 1920, 1080),
+        ];
+        normalize_topology_positions(&[p1, p2], &mut modes_corner);
+        assert_eq!(unsafe { modes_corner[1].Anonymous.sourceMode.position }, POINTL { x: 0, y: 0 });
+        assert_eq!(unsafe { modes_corner[2].Anonymous.sourceMode.position }, POINTL { x: 1920, y: 0 });
     }
 
     #[test]

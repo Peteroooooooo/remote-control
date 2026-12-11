@@ -123,6 +123,58 @@ pub fn user_desktop_shown() -> bool {
     }
 }
 
+/// Whether the lock/login screen is currently active (either via WTS session lock —
+/// including Windows 11's LockApp on the Default desktop — or on the Winlogon desktop).
+pub fn lock_screen_shown() -> bool {
+    if session_locked(enabled()) {
+        return true;
+    }
+    match open_input() {
+        Ok((d, name)) => {
+            unsafe {
+                let _ = CloseDesktop(d);
+            }
+            name.eq_ignore_ascii_case("Winlogon")
+        }
+        Err(_) => false,
+    }
+}
+
+fn session_locked(service: bool) -> bool {
+    use windows::Win32::System::RemoteDesktop::{
+        WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSINFOEXW, WTSQuerySessionInformationW,
+        WTSSessionInfoEx, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK,
+    };
+    let mut buf = windows::core::PWSTR::null();
+    let mut len = 0;
+    unsafe {
+        let session_id = if service {
+            let console = WTSGetActiveConsoleSessionId();
+            if console != u32::MAX { console } else { WTS_CURRENT_SESSION }
+        } else {
+            WTS_CURRENT_SESSION
+        };
+        if WTSQuerySessionInformationW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            session_id,
+            WTSSessionInfoEx,
+            &mut buf,
+            &mut len,
+        )
+        .is_err()
+            || buf.is_null()
+        {
+            return false;
+        }
+        let locked = len as usize >= size_of::<WTSINFOEXW>() && {
+            let info = &*buf.0.cast::<WTSINFOEXW>();
+            info.Level == 1 && info.Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK as i32
+        };
+        WTSFreeMemory(buf.0.cast());
+        locked
+    }
+}
+
 /// Whether the input desktop is no longer the one this thread follows.
 pub fn switched() -> bool {
     if !enabled() {

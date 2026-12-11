@@ -31,6 +31,7 @@ use windows::Win32::{
     Devices::Display::{
         DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
         DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_MODE_INFO_TYPE_TARGET,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED,
         DISPLAYCONFIG_RATIONAL, DISPLAYCONFIG_VIDEO_SIGNAL_INFO,
         DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo,
         GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig, SDC_ALLOW_CHANGES,
@@ -612,8 +613,13 @@ impl PrivacyController {
             bail!("隐私屏恢复记录无法读取 / Could not read the saved display layout");
         };
         let recovered_icons = m.icon_snap;
-        let paths = structs_from_hex::<DISPLAYCONFIG_PATH_INFO>(&m.paths_hex).unwrap_or_default();
-        let modes = structs_from_hex::<DISPLAYCONFIG_MODE_INFO>(&m.modes_hex).unwrap_or_default();
+        let raw_paths = structs_from_hex::<DISPLAYCONFIG_PATH_INFO>(&m.paths_hex).unwrap_or_default();
+        let raw_modes = structs_from_hex::<DISPLAYCONFIG_MODE_INFO>(&m.modes_hex).unwrap_or_default();
+        let (paths, modes) = if m.had_physical {
+            physical_recovery_snapshot(&raw_paths, &raw_modes, &managed)
+        } else {
+            (raw_paths, raw_modes)
+        };
         let temporary = m.created_vdisp_id.as_deref();
         if m.had_physical && physical_visible {
             let temp = temporary.and_then(|id| managed.iter().find(|d| d.id.eq_ignore_ascii_case(id)));
@@ -633,7 +639,8 @@ impl PrivacyController {
                 same_saved_layout_with_managed(&paths, &modes, p, q, &managed);
             let ready = matches(&before, &before_modes);
             let want = collect_active_targets(&paths);
-            let live = collect_active_targets(&baseline);
+            let live_phys: Vec<_> = baseline.iter().copied().filter(|p| !path_is_virtual(p, &managed)).collect();
+            let live = collect_active_targets(&live_phys);
             // Reconnect may retire its own temporary display, never rewrite a mismatched visible desktop.
             // Startup recovery (!reconnect) may also restore partial physical wake-ups or crash-leftover temp displays
             // as long as no unknown output is active.
@@ -931,6 +938,7 @@ impl PrivacyController {
             };
 
         // 3. Persist recovery marker BEFORE disabling physical monitors.
+        let (saved_paths, saved_modes) = physical_recovery_snapshot(&saved_paths, &saved_modes, &existing_vdisps);
         let marker = RecoveryMarker {
             version: 1,
             had_physical,
@@ -1173,10 +1181,6 @@ impl PrivacyController {
         let mut ids = vec![a.target_vdisp_id.clone()];
         ids.extend(a.created_vdisp_id.iter().cloned());
         ids.extend(a.retiring_target().map(str::to_owned));
-        if a.had_physical {
-            ids.extend(vd.list().into_iter().filter(|d| a.saved_paths.iter().any(|p|
-                same_luid(p.targetInfo.adapterId, d.adapter_luid) && p.targetInfo.id == d.target_id)).map(|d| d.id));
-        }
         ids
     }
 
@@ -1232,7 +1236,7 @@ impl PrivacyController {
         let _op = self.inner.op_lock.lock().unwrap();
         if self.is_active() {
             return vdisplay::RestoreOutcome {
-                snapshot: vd.owned_temporary_snapshot(peer),
+                snapshot: vd.owned_temporary_snapshot_matched(peer, req),
                 error: (!req.is_empty()).then(|| tr("隐私屏正在使用或恢复，未恢复已记住的虚拟屏",
                     "Privacy mode is active or recovering; remembered displays were not restored").into()),
             };
@@ -1341,16 +1345,17 @@ impl PrivacyController {
     /// Locks the host workstation when `peer_id` disconnects with "lock on disconnect"
     /// enabled (without privacy screen active). Cancels if `peer_id` reconnects within `grace`.
     pub fn lock_on_disconnect(&self, peer_id: &str, grace: Duration) {
-        if self.is_active() {
+        if self.is_active() || crate::host::peer_has_desktop(peer_id) {
             return;
         }
         *self.inner.pending_lock_peer.lock().unwrap() = Some(peer_id.to_string());
         let epoch = self.inner.grace_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let ctrl = self.clone();
+        let peer = peer_id.to_string();
         if grace.is_zero() {
             log!("privacy: lock-on-disconnect enabled and session closed cleanly; locking workstation");
             let _ = thread::Builder::new().name("disconnect-lock".into()).spawn(move || {
-                if ctrl.inner.grace_gen.load(Ordering::SeqCst) != epoch {
+                if ctrl.inner.grace_gen.load(Ordering::SeqCst) != epoch || crate::host::peer_has_desktop(&peer) {
                     return;
                 }
                 *ctrl.inner.pending_lock_peer.lock().unwrap() = None;
@@ -1365,12 +1370,12 @@ impl PrivacyController {
         let _ = thread::Builder::new().name("disconnect-lock-grace".into()).spawn(move || {
             let deadline = Instant::now() + grace;
             while Instant::now() < deadline {
-                if ctrl.inner.grace_gen.load(Ordering::SeqCst) != epoch {
+                if ctrl.inner.grace_gen.load(Ordering::SeqCst) != epoch || crate::host::peer_has_desktop(&peer) {
                     return;
                 }
                 thread::sleep(Duration::from_millis(200));
             }
-            if ctrl.inner.grace_gen.load(Ordering::SeqCst) != epoch {
+            if ctrl.inner.grace_gen.load(Ordering::SeqCst) != epoch || crate::host::peer_has_desktop(&peer) {
                 return;
             }
             *ctrl.inner.pending_lock_peer.lock().unwrap() = None;
@@ -1888,10 +1893,151 @@ fn target_signal(p: &DISPLAYCONFIG_PATH_INFO, modes: &[DISPLAYCONFIG_MODE_INFO])
         && s.vSyncFreq.Denominator != 0).then_some(s)
 }
 
+fn path_is_saved_virtual(path: &DISPLAYCONFIG_PATH_INFO, vdisps: &[VirtualDisplayInfo]) -> bool {
+    path_is_virtual(path, vdisps)
+        || matches!(
+            path.targetInfo.outputTechnology,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED
+                | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL
+        )
+}
+
+fn rects_touch_edge(a: (i32, i32, u32, u32), b: (i32, i32, u32, u32)) -> bool {
+    let (ax1, ay1, ax2, ay2) = (a.0 as i64, a.1 as i64, a.0 as i64 + a.2 as i64, a.1 as i64 + a.3 as i64);
+    let (bx1, by1, bx2, by2) = (b.0 as i64, b.1 as i64, b.0 as i64 + b.2 as i64, b.1 as i64 + b.3 as i64);
+    let x_overlap = ax1.max(bx1) < ax2.min(bx2);
+    let y_overlap = ay1.max(by1) < ay2.min(by2);
+    let x_touch = ax1.max(bx1) <= ax2.min(bx2);
+    let y_touch = ay1.max(by1) <= ay2.min(by2);
+    (x_touch && y_overlap) || (y_touch && x_overlap)
+}
+
+fn compact_disconnected_sources(phys: &[DISPLAYCONFIG_PATH_INFO], modes: &mut [DISPLAYCONFIG_MODE_INFO]) {
+    let mut idxs: Vec<usize> = Vec::new();
+    for p in phys {
+        let idx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize;
+        if !idxs.contains(&idx) && source_rect(p, modes).is_some() {
+            idxs.push(idx);
+        }
+    }
+    if idxs.len() <= 1 {
+        return;
+    }
+    let rect_of = |modes: &[DISPLAYCONFIG_MODE_INFO], idx: usize| -> (i32, i32, u32, u32) {
+        let s = unsafe { modes[idx].Anonymous.sourceMode };
+        (s.position.x, s.position.y, s.width, s.height)
+    };
+    for _ in 0..idxs.len() {
+        let mut comp = vec![false; idxs.len()];
+        let mut stack = vec![0usize];
+        comp[0] = true;
+        while let Some(u) = stack.pop() {
+            let ru = rect_of(modes, idxs[u]);
+            for v in 0..idxs.len() {
+                if !comp[v] && rects_touch_edge(ru, rect_of(modes, idxs[v])) {
+                    comp[v] = true;
+                    stack.push(v);
+                }
+            }
+        }
+        if comp.iter().all(|&c| c) {
+            break;
+        }
+        // Find the closest disconnected source to the primary component and translate its component to touch.
+        let mut best: Option<(i64, usize, i32, i32)> = None;
+        for u in 0..idxs.len() {
+            if !comp[u] { continue; }
+            let a = rect_of(modes, idxs[u]);
+            let (ax1, ay1, ax2, ay2) = (a.0 as i64, a.1 as i64, a.0 as i64 + a.2 as i64, a.1 as i64 + a.3 as i64);
+            for v in 0..idxs.len() {
+                if comp[v] { continue; }
+                let b = rect_of(modes, idxs[v]);
+                let (bx1, by1, bx2, by2) = (b.0 as i64, b.1 as i64, b.0 as i64 + b.2 as i64, b.1 as i64 + b.3 as i64);
+                let mut dx = if bx1 > ax2 { ax2 - bx1 } else if bx2 < ax1 { ax1 - bx2 } else { 0 };
+                let mut dy = if by1 > ay2 { ay2 - by1 } else if by2 < ay1 { ay1 - by2 } else { 0 };
+                // Ensure the translated rectangle shares a positive-length edge, never just a corner.
+                let shifted = ((b.0 as i64 + dx) as i32, (b.1 as i64 + dy) as i32, b.2, b.3);
+                if !rects_touch_edge(a, shifted) {
+                    if dx != 0 || ax1 == bx2 || ax2 == bx1 {
+                        dy = ay1 - by1;
+                    } else {
+                        dx = ax1 - bx1;
+                    }
+                }
+                let dist = dx.abs() + dy.abs();
+                if best.is_none_or(|(d, _, _, _)| dist < d) {
+                    best = Some((dist, v, dx as i32, dy as i32));
+                }
+            }
+        }
+        let Some((_, seed, dx, dy)) = best else { break; };
+        let mut move_set = vec![false; idxs.len()];
+        let mut mstack = vec![seed];
+        move_set[seed] = true;
+        while let Some(u) = mstack.pop() {
+            let ru = rect_of(modes, idxs[u]);
+            for v in 0..idxs.len() {
+                if !comp[v] && !move_set[v] && rects_touch_edge(ru, rect_of(modes, idxs[v])) {
+                    move_set[v] = true;
+                    mstack.push(v);
+                }
+            }
+        }
+        for (i, &mv) in move_set.iter().enumerate() {
+            if mv {
+                unsafe {
+                    modes[idxs[i]].Anonymous.sourceMode.position.x += dx;
+                    modes[idxs[i]].Anonymous.sourceMode.position.y += dy;
+                }
+            }
+        }
+    }
+}
+
+/// Strip managed or indirect virtual displays from the physical recovery snapshot so
+/// closing or changing an optional virtual screen can never block restoring the physical
+/// desktop. Compacts any gap left by a removed middle virtual display and anchors `(0, 0)`
+/// when a virtual display was previously primary.
+pub(crate) fn physical_recovery_snapshot(
+    paths: &[DISPLAYCONFIG_PATH_INFO],
+    modes: &[DISPLAYCONFIG_MODE_INFO],
+    managed: &[VirtualDisplayInfo],
+) -> (Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>) {
+    let phys: Vec<DISPLAYCONFIG_PATH_INFO> = paths
+        .iter()
+        .copied()
+        .filter(|p| !path_is_saved_virtual(p, managed) && !is_headless_placeholder_path(p))
+        .collect();
+    if phys.is_empty() {
+        return (paths.to_vec(), modes.to_vec());
+    }
+    let mut out_modes = modes.to_vec();
+    compact_disconnected_sources(&phys, &mut out_modes);
+    let has_origin = phys.iter().any(|p| source_rect(p, &out_modes).is_some_and(|(x, y, _, _)| x == 0 && y == 0));
+    if !has_origin
+        && let Some((dx, dy, _, _)) = phys.iter().find_map(|p| source_rect(p, &out_modes))
+    {
+        let mut shifted = std::collections::HashSet::new();
+        for p in &phys {
+            let idx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize;
+            if shifted.insert(idx)
+                && let Some(m) = out_modes.get_mut(idx)
+                && m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
+            {
+                unsafe {
+                    m.Anonymous.sourceMode.position.x -= dx;
+                    m.Anonymous.sourceMode.position.y -= dy;
+                }
+            }
+        }
+    }
+    (phys, out_modes)
+}
+
 /// GDI numbering and CCD array order can change when the temporary VDA disappears.
 /// Verify original target identity and desktop geometry, not path count/API success.
-/// Extra live paths are permitted ONLY when they are managed SudoVDA virtual displays
-/// created during privacy mode.
+/// Extra live paths are permitted ONLY when they are managed SudoVDA virtual displays.
+/// Managed/indirect virtual outputs in legacy snapshots are optional when physical outputs exist.
 pub(crate) fn same_saved_layout_with_managed(
     saved: &[DISPLAYCONFIG_PATH_INFO],
     saved_modes: &[DISPLAYCONFIG_MODE_INFO],
@@ -1899,24 +2045,61 @@ pub(crate) fn same_saved_layout_with_managed(
     modes: &[DISPLAYCONFIG_MODE_INFO],
     managed: &[VirtualDisplayInfo],
 ) -> bool {
-    if saved.is_empty() || now.len() < saved.len() {
+    let required: Vec<&DISPLAYCONFIG_PATH_INFO> = saved
+        .iter()
+        .filter(|p| !path_is_saved_virtual(p, managed))
+        .collect();
+    let expected: Vec<&DISPLAYCONFIG_PATH_INFO> = if required.is_empty() {
+        saved.iter().collect()
+    } else {
+        required
+    };
+    if expected.is_empty() || now.len() < expected.len() {
         return false;
     }
-    let all_saved_match = saved.iter().all(|p| {
-        source_rect(p, saved_modes).is_some_and(|rect| now.iter().any(|q|
-            same_luid(p.targetInfo.adapterId, q.targetInfo.adapterId) && p.targetInfo.id == q.targetInfo.id
-            && p.targetInfo.rotation == q.targetInfo.rotation
-            && same_refresh(p.targetInfo.refreshRate, q.targetInfo.refreshRate)
-            && source_rect(q, modes) == Some(rect)
-            && (path_is_virtual(p, managed) || target_signal(p, saved_modes).is_none_or(|want| target_signal(q, modes).is_some_and(|got|
-                want.activeSize == got.activeSize && want.scanLineOrdering == got.scanLineOrdering
-                    && same_refresh(want.vSyncFreq, got.vSyncFreq))))))
+    let virtual_at_origin = now.iter().any(|q| {
+        path_is_virtual(q, managed) && source_rect(q, modes).is_some_and(|(x, y, _, _)| x == 0 && y == 0)
+    });
+    let saved_has_origin = expected.iter().any(|p| {
+        source_rect(p, saved_modes).is_some_and(|(x, y, _, _)| x == 0 && y == 0)
+    });
+    let live_expected_has_origin = expected.iter().any(|p| {
+        now.iter().any(|q| {
+            same_luid(p.targetInfo.adapterId, q.targetInfo.adapterId)
+                && p.targetInfo.id == q.targetInfo.id
+                && source_rect(q, modes).is_some_and(|(x, y, _, _)| x == 0 && y == 0)
+        })
+    });
+    let (dx, dy) = if virtual_at_origin || (!saved_has_origin && live_expected_has_origin) {
+        expected.first().and_then(|p| {
+            let (sx, sy, _, _) = source_rect(p, saved_modes)?;
+            let q = now.iter().find(|q| {
+                same_luid(p.targetInfo.adapterId, q.targetInfo.adapterId) && p.targetInfo.id == q.targetInfo.id
+            })?;
+            let (lx, ly, _, _) = source_rect(q, modes)?;
+            Some((lx - sx, ly - sy))
+        }).unwrap_or((0, 0))
+    } else {
+        (0, 0)
+    };
+    let all_saved_match = expected.iter().all(|p| {
+        source_rect(p, saved_modes).is_some_and(|(sx, sy, sw, sh)| {
+            let want_rect = (sx + dx, sy + dy, sw, sh);
+            now.iter().any(|q|
+                same_luid(p.targetInfo.adapterId, q.targetInfo.adapterId) && p.targetInfo.id == q.targetInfo.id
+                && p.targetInfo.rotation == q.targetInfo.rotation
+                && same_refresh(p.targetInfo.refreshRate, q.targetInfo.refreshRate)
+                && source_rect(q, modes) == Some(want_rect)
+                && (path_is_virtual(p, managed) || target_signal(p, saved_modes).is_none_or(|want| target_signal(q, modes).is_some_and(|got|
+                    want.activeSize == got.activeSize && want.scanLineOrdering == got.scanLineOrdering
+                        && same_refresh(want.vSyncFreq, got.vSyncFreq)))))
+        })
     });
     if !all_saved_match {
         return false;
     }
     now.iter().all(|q| {
-        saved.iter().any(|p| same_luid(p.targetInfo.adapterId, q.targetInfo.adapterId) && p.targetInfo.id == q.targetInfo.id)
+        expected.iter().any(|p| same_luid(p.targetInfo.adapterId, q.targetInfo.adapterId) && p.targetInfo.id == q.targetInfo.id)
             || path_is_virtual(q, managed)
     })
 }
@@ -2755,8 +2938,59 @@ mod tests {
         // 3. Original physical geometry drifted -> rejected even if extra is managed
         let drifted_modes = [make_mode(gpu, 0, 100, 1920, 1080), make_mode(vda, 1, 2020, 1920, 1080)];
         assert!(!same_saved_layout_with_managed(
-            &saved_paths, &saved_modes, &live_with_vextra, &drifted_modes, &[v_extra]
+            &saved_paths, &saved_modes, &live_with_vextra, &drifted_modes, &[v_extra.clone()]
         ));
+
+        // 4. Legacy snapshot containing a pre-existing managed virtual display still
+        // verifies when that virtual display is closed or resized/moved.
+        assert!(same_saved_layout_with_managed(
+            &live_with_vextra, &live_modes, &saved_paths, &saved_modes, &[v_extra.clone()]
+        ));
+        let resized_vextra_modes = [make_mode(gpu, 0, 0, 1920, 1080), make_mode(vda, 1, 1920, 2560, 1440)];
+        assert!(same_saved_layout_with_managed(
+            &live_with_vextra, &live_modes, &live_with_vextra, &resized_vextra_modes, &[v_extra.clone()]
+        ));
+
+        // 5. physical_recovery_snapshot strips pre-existing virtual displays and
+        // re-anchors physical outputs to (0, 0) when a virtual display was primary.
+        let (stripped_paths, stripped_modes) = physical_recovery_snapshot(
+            &live_with_vextra, &live_modes, &[v_extra.clone()]
+        );
+        assert_eq!(stripped_paths.len(), 1);
+        assert_eq!(source_rect(&stripped_paths[0], &stripped_modes), Some((0, 0, 1920, 1080)));
+
+        let vprimary_paths = [make_path(vda, 0, 262, 0), make_path(gpu, 1, 10, 1)];
+        let vprimary_modes = [make_mode(vda, 0, 0, 1920, 1080), make_mode(gpu, 1, 1920, 2560, 1440)];
+        let (reanchored_paths, reanchored_modes) = physical_recovery_snapshot(
+            &vprimary_paths, &vprimary_modes, &[v_extra.clone()]
+        );
+        assert_eq!(reanchored_paths.len(), 1);
+        assert_eq!(source_rect(&reanchored_paths[0], &reanchored_modes), Some((0, 0, 2560, 1440)));
+
+        // When Windows restores [V@(0,0), P@(1920,0)], re-anchored saved P@(0,0) still matches.
+        assert!(same_saved_layout_with_managed(
+            &reanchored_paths, &reanchored_modes, &vprimary_paths, &vprimary_modes, &[v_extra.clone()]
+        ));
+
+        // Legacy snapshot with an indirect virtual display no longer in `managed` still strips cleanly.
+        let mut stale_v = make_path(LUID { LowPart: 999, HighPart: 0 }, 0, 500, 0);
+        stale_v.targetInfo.outputTechnology = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL;
+        let legacy_paths = [stale_v, make_path(gpu, 1, 10, 1)];
+        let (legacy_clean, legacy_modes) = physical_recovery_snapshot(&legacy_paths, &vprimary_modes, &[]);
+        assert_eq!(legacy_clean.len(), 1);
+        assert_eq!(source_rect(&legacy_clean[0], &legacy_modes), Some((0, 0, 2560, 1440)));
+
+        // Virtual display sitting between two physical monitors compacts the gap on strip.
+        let sand_paths = [make_path(gpu, 0, 10, 0), make_path(vda, 1, 262, 1), make_path(gpu, 2, 11, 2)];
+        let sand_modes = [
+            make_mode(gpu, 0, 0, 1920, 1080),
+            make_mode(vda, 1, 1920, 1920, 1080),
+            make_mode(gpu, 2, 3840, 1920, 1080),
+        ];
+        let (compact_paths, compact_modes) = physical_recovery_snapshot(&sand_paths, &sand_modes, &[v_extra]);
+        assert_eq!(compact_paths.len(), 2);
+        assert_eq!(source_rect(&compact_paths[0], &compact_modes), Some((0, 0, 1920, 1080)));
+        assert_eq!(source_rect(&compact_paths[1], &compact_modes), Some((1920, 0, 1920, 1080)));
     }
 
     #[test]
