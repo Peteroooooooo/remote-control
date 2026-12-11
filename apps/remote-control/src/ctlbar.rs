@@ -25,7 +25,7 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-        Graphics::Gdi::InvalidateRect,
+        Graphics::Gdi::{BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetStockObject, InvalidateRect, NULL_PEN, PAINTSTRUCT, RoundRect, SelectObject},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
@@ -36,7 +36,7 @@ use windows::{
 };
 
 use crate::{
-    gdi::{self, Canvas, coverage, rect, rgb},
+    gdi::{self, Canvas, rect, rgb},
     i18n::{is_en, tr},
     log, theme,
 };
@@ -70,6 +70,7 @@ const TAB_H: i32 = 5;
 const TAB_Y: i32 = 5;
 const TAB_PAD_X: i32 = 6;
 const TAB_PAD_B: i32 = 5;
+const TAB_COLOR_KEY: u32 = 0x000000;
 const TAB_DRAG_THRESHOLD: i32 = 8;
 const SCREEN_MARGIN: i32 = 16;
 /// Shown in full this long when the session starts.
@@ -412,6 +413,11 @@ fn track_leave(hwnd: HWND) {
 unsafe extern "system" fn tab_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            WM_ERASEBKGND => LRESULT(1),
+            WM_PAINT => {
+                paint_tab(hwnd);
+                LRESULT(0)
+            }
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_NCHITTEST => LRESULT(if LOCAL.get() { HTCLIENT as isize } else { HTTRANSPARENT as isize }),
             WM_SETCURSOR => {
@@ -504,9 +510,19 @@ fn run(mut st: State, hwnd_out: &AtomicIsize, gone: &AtomicBool) -> windows::cor
         );
         let tab_hwnd = match tab {
             Ok(tab) => {
-                exclude_from_capture(tab);
-                st.tab_hwnd = tab.0 as isize;
-                tab
+                // Older DWM versions reject capture exclusion on per-pixel UpdateLayeredWindow surfaces.
+                match SetLayeredWindowAttributes(tab, rgb(TAB_COLOR_KEY), 0, LWA_ALPHA | LWA_COLORKEY) {
+                    Ok(()) => {
+                        exclude_from_capture(tab);
+                        st.tab_hwnd = tab.0 as isize;
+                        tab
+                    }
+                    Err(e) => {
+                        log!("control bar: could not initialize pill paint: {e}");
+                        let _ = DestroyWindow(tab);
+                        HWND::default()
+                    }
+                }
             }
             Err(e) => {
                 log!("control bar: could not create the pill: {e}");
@@ -629,24 +645,34 @@ fn draw_tab(hwnd: HWND, st: &mut State, tab_a: f32) {
     let (w, h) = (tw + pad_x * 2, pad_t + th + pad_b);
     let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
     let tx = anchored_left(screen_w, w, st.tab_x_ratio, px(SCREEN_MARGIN));
-    let c = Canvas::offscreen(w, h, rgb(0x000000));
-    let tr = [pad_x as f32, pad_t as f32, (pad_x + tw) as f32, (pad_t + th) as f32];
-    let rad = th as f32 / 2.0;
-    let active = st.tab_hover || st.tab_pressed;
-    let fill_max = if active { 0.96 } else { 0.80 };
-    // Keep alpha >= 1/255 across the hit-box so clicks anywhere on the pill target tab_wndproc.
-    let hit_floor = if tab_a > 0.5 { 1.0 / 255.0 } else { 0.0 };
-    c.present_layered_with(tab_hwnd, tx, st.y, |x, y, _| {
-        let cov = coverage(tr, rad, x, y) * tab_a;
-        let a = (cov * fill_max).clamp(hit_floor, 1.0);
-        ([255.0 * cov * fill_max, 69.0 * cov * fill_max, 58.0 * cov * fill_max], a)
-    });
-    if !st.tab_visible {
-        unsafe {
-            let _ = ShowWindow(tab_hwnd, SW_SHOWNOACTIVATE);
-            let _ = SetWindowPos(tab_hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        }
-        st.tab_visible = true;
+    let max_alpha = if st.tab_hover || st.tab_pressed { 245.0 } else { 204.0 };
+    unsafe {
+        let _ = SetLayeredWindowAttributes(tab_hwnd, rgb(TAB_COLOR_KEY), (tab_a * max_alpha).round() as u8, LWA_ALPHA | LWA_COLORKEY);
+        let flags = SWP_NOACTIVATE | if st.tab_visible { SWP_NOZORDER } else { SWP_SHOWWINDOW };
+        let _ = SetWindowPos(tab_hwnd, Some(HWND_TOPMOST), tx, st.y, w, h, flags);
+    }
+    st.tab_visible = true;
+}
+
+fn paint_tab(hwnd: HWND) {
+    let px = gdi::scale(BAR.get());
+    let (x, y) = (px(TAB_PAD_X), px(TAB_Y));
+    let (w, h) = (px(TAB_W), px(TAB_H).max(3));
+    unsafe {
+        let mut ps = PAINTSTRUCT::default();
+        let dc = BeginPaint(hwnd, &mut ps);
+        let key = CreateSolidBrush(rgb(TAB_COLOR_KEY));
+        FillRect(dc, &ps.rcPaint, key);
+        let _ = DeleteObject(key.into());
+
+        let red = CreateSolidBrush(rgb(0xff453a));
+        let brush = SelectObject(dc, red.into());
+        let pen = SelectObject(dc, GetStockObject(NULL_PEN));
+        let _ = RoundRect(dc, x, y, x + w, y + h, h, h);
+        SelectObject(dc, pen);
+        SelectObject(dc, brush);
+        let _ = DeleteObject(red.into());
+        let _ = EndPaint(hwnd, &ps);
     }
 }
 
