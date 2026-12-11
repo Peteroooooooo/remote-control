@@ -39,52 +39,115 @@ use crate::{
 };
 
 enum RemoteUpdateReply<'a> {
-    Updating(&'a str),
+    Updating(&'a str, Option<&'a str>),
     UpToDate(&'a str),
     Unknown,
 }
 
 fn remote_update_reply(body: &str) -> RemoteUpdateReply<'_> {
-    match body.trim().split_once('\t') {
-        Some(("updating", version)) if !version.trim().is_empty() => RemoteUpdateReply::Updating(version.trim()),
-        Some(("up_to_date", version)) if !version.trim().is_empty() => RemoteUpdateReply::UpToDate(version.trim()),
+    let mut fields = body.trim().split('\t');
+    let (kind, version, attempt) = (fields.next(), fields.next().unwrap_or("").trim(), fields.next());
+    if version.is_empty() || fields.next().is_some() {
+        return RemoteUpdateReply::Unknown;
+    }
+    match (kind, attempt) {
+        (Some("updating"), None) => RemoteUpdateReply::Updating(version, None),
+        (Some("updating"), Some(id)) if id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()) => {
+            RemoteUpdateReply::Updating(version, Some(id))
+        }
+        (Some("up_to_date"), None) => RemoteUpdateReply::UpToDate(version),
         _ => RemoteUpdateReply::Unknown,
     }
 }
 
-fn confirms_remote_version(config: &str, target: &str) -> bool {
-    config.lines().any(|line| {
-        line.strip_prefix("version=").is_some_and(|v| {
-            v.trim().trim_start_matches('v') == target.trim_start_matches('v')
-        })
+#[derive(Debug, PartialEq, Eq)]
+enum RemoteVerifyOutcome {
+    Updated,
+    Failed { running: Option<String>, reason: String },
+    Unconfirmed { running: Option<String> },
+}
+
+fn parse_config_field<'a>(config: &'a str, key: &str) -> Option<&'a str> {
+    config.lines().find_map(|line| {
+        let (k, v) = line.split_once('=')?;
+        (k.trim() == key).then(|| v.trim())
     })
 }
 
-fn verify_remote_versions(backend: &Backend, pending: &mut Vec<(EndpointId, String)>) {
+fn inspect_remote_update_config(config: &str, target: &str, attempt: &str) -> RemoteVerifyOutcome {
+    let target = target.trim().trim_start_matches('v');
+    let running = parse_config_field(config, "version")
+        .map(|v| v.trim_start_matches('v').to_string())
+        .filter(|v| !v.is_empty());
+    let upd_target = parse_config_field(config, "update_target").map(|v| v.trim_start_matches('v'));
+    if upd_target == Some(target) && parse_config_field(config, "update_attempt") == Some(attempt) {
+        match parse_config_field(config, "update_status") {
+            Some("ok") if running.as_deref() == Some(target) => return RemoteVerifyOutcome::Updated,
+            Some("rolled_back" | "failed") => {
+                let reason = parse_config_field(config, "update_error").unwrap_or("").to_string();
+                return RemoteVerifyOutcome::Failed { running, reason };
+            }
+            _ => {}
+        }
+    }
+    RemoteVerifyOutcome::Unconfirmed { running }
+}
+
+fn verify_remote_versions(
+    backend: &Backend,
+    pending: &mut Vec<(EndpointId, String, String)>,
+) -> Vec<(EndpointId, RemoteVerifyOutcome)> {
     let deadline = Instant::now() + Duration::from_secs(45);
+    let mut outcomes: Vec<(EndpointId, RemoteVerifyOutcome)> = Vec::new();
+    let mut last_running: std::collections::HashMap<EndpointId, String> = std::collections::HashMap::new();
     while !pending.is_empty() && Instant::now() < deadline {
-        pending.retain(|(id, version)| {
-            Instant::now() >= deadline
-                || !backend.request(&format!("admin-get-config\t{id}"))
-                    .is_ok_and(|config| confirms_remote_version(&config, version))
-        });
+        let mut still_pending = Vec::new();
+        for (id, version, attempt) in pending.drain(..) {
+            if Instant::now() >= deadline {
+                still_pending.push((id, version, attempt));
+                continue;
+            }
+            match backend.request(&format!("admin-get-config\t{id}")) {
+                Ok(config) => match inspect_remote_update_config(&config, &version, &attempt) {
+                    RemoteVerifyOutcome::Updated => outcomes.push((id, RemoteVerifyOutcome::Updated)),
+                    failed @ RemoteVerifyOutcome::Failed { .. } => outcomes.push((id, failed)),
+                    RemoteVerifyOutcome::Unconfirmed { running } => {
+                        if let Some(r) = running {
+                            last_running.insert(id, r);
+                        }
+                        still_pending.push((id, version, attempt));
+                    }
+                },
+                Err(_) => still_pending.push((id, version, attempt)),
+            }
+        }
+        *pending = still_pending;
         if !pending.is_empty() {
             std::thread::sleep(Duration::from_secs(3).min(deadline.saturating_duration_since(Instant::now())));
         }
     }
+    for (id, _, _) in pending.iter() {
+        outcomes.push((*id, RemoteVerifyOutcome::Unconfirmed { running: last_running.remove(id) }));
+    }
+    outcomes
 }
 
 #[cfg(test)]
 #[test]
-fn remote_update_replies_require_a_running_target_version() {
-    assert!(matches!(remote_update_reply("updating\t1.2.9"), RemoteUpdateReply::Updating("1.2.9")));
+fn remote_update_requires_matching_receipt_and_running_version() {
+    let attempt = "ff34ff34ff34ff34ff34ff34ff34ff34";
+    assert!(matches!(remote_update_reply("updating\t1.2.9"), RemoteUpdateReply::Updating("1.2.9", None)));
+    assert!(matches!(remote_update_reply(&format!("updating\t1.2.9\t{attempt}")), RemoteUpdateReply::Updating("1.2.9", Some(id)) if id == attempt));
     assert!(matches!(remote_update_reply("up_to_date\t1.2.9"), RemoteUpdateReply::UpToDate("1.2.9")));
-    for unknown in ["unknown\tclosed", "updating", "updating\t ", "anything"] {
-        assert!(matches!(remote_update_reply(unknown), RemoteUpdateReply::Unknown));
+    assert!(matches!(remote_update_reply("unknown\tclosed"), RemoteUpdateReply::Unknown));
+    let cfg = |running: &str, id: &str, status: &str| {
+        format!("version={running}\nupdate_target=1.2.9\nupdate_attempt={id}\nupdate_status={status}\n")
+    };
+    for response in ["version=1.2.9\n".into(), cfg("1.2.9", "prior", "ok"), cfg("1.2.8", "prior", "rolled_back"), cfg("1.2.8", attempt, "ok")] {
+        assert!(matches!(inspect_remote_update_config(&response, "v1.2.9", attempt), RemoteVerifyOutcome::Unconfirmed { .. }));
     }
-    assert!(confirms_remote_version("version=1.2.9\nservice=1\n", "v1.2.9"));
-    assert!(!confirms_remote_version("version=1.2.8\n", "1.2.9"));
-    assert!(!confirms_remote_version("next_version=1.2.9\n", "1.2.9"));
+    assert_eq!(inspect_remote_update_config(&cfg("1.2.9", attempt, "ok"), "1.2.9", attempt), RemoteVerifyOutcome::Updated);
+    assert!(matches!(inspect_remote_update_config(&cfg("1.2.8", attempt, "rolled_back"), "1.2.9", attempt), RemoteVerifyOutcome::Failed { .. }));
 }
 
 const fn hex(c: u32) -> Color32 {
@@ -596,7 +659,7 @@ enum UpdatePhase {
         done: u64,
         total: Option<u64>,
     },
-    ReadyToApply(std::path::PathBuf),
+    ReadyToApply(std::path::PathBuf, String),
     Error(String),
 }
 
@@ -610,10 +673,10 @@ impl SelfUpdate {
         self.state.lock().unwrap().clone()
     }
 
-    fn take_ready(&self) -> Option<std::path::PathBuf> {
+    fn take_ready(&self) -> Option<(std::path::PathBuf, String)> {
         let mut s = self.state.lock().unwrap();
-        if let UpdatePhase::ReadyToApply(path) = &*s {
-            let out = path.clone();
+        if let UpdatePhase::ReadyToApply(path, ver) = &*s {
+            let out = (path.clone(), ver.clone());
             *s = UpdatePhase::Idle;
             Some(out)
         } else {
@@ -640,7 +703,7 @@ impl SelfUpdate {
         }
         {
             let mut s = self.state.lock().unwrap();
-            if matches!(*s, UpdatePhase::Checking | UpdatePhase::Downloading { .. } | UpdatePhase::ReadyToApply(_)) {
+            if matches!(*s, UpdatePhase::Checking | UpdatePhase::Downloading { .. } | UpdatePhase::ReadyToApply(..)) {
                 return;
             }
             *s = UpdatePhase::Checking;
@@ -667,7 +730,7 @@ impl SelfUpdate {
         let version = manifest.version.trim().trim_start_matches('v').to_string();
         {
             let mut s = self.state.lock().unwrap();
-            if matches!(*s, UpdatePhase::Downloading { .. } | UpdatePhase::ReadyToApply(_)) {
+            if matches!(*s, UpdatePhase::Downloading { .. } | UpdatePhase::ReadyToApply(..)) {
                 return;
             }
             *s = UpdatePhase::Downloading { version: version.clone(), done: 0, total: None };
@@ -689,7 +752,7 @@ impl SelfUpdate {
                         worker_ctx.request_repaint();
                     }
                 })) {
-                    Ok(path) => UpdatePhase::ReadyToApply(path),
+                    Ok(path) => UpdatePhase::ReadyToApply(path, version.clone()),
                     Err(e) => UpdatePhase::Error(format!("{e:#}")),
                 },
                 Err(e) => UpdatePhase::Error(format!("{e:#}")),
@@ -4125,7 +4188,7 @@ impl host::LobbyApp for App {
                 }
             }
         }
-        if let Some(stage) = self.self_update.take_ready() {
+        if let Some((stage, expected_ver)) = self.self_update.take_ready() {
             let controlling_others = !self.b.sessions().is_empty();
             let being_controlled = snap.hosting.is_some();
             if controlling_others {
@@ -4142,7 +4205,7 @@ impl host::LobbyApp for App {
                     self.toast(Tone::Warn, msg);
                 } else {
                     self.b.prepare_for_self_update();
-                    if let Err(e) = crate::update::launch_apply_and_exit(&stage, svc, true) {
+                    if let Err(e) = crate::update::launch_apply_and_exit(&stage, svc, true, Some(&expected_ver), None) {
                         let msg = format!("{e:#}");
                         self.self_update.fail(msg.clone());
                         self.toast(Tone::Err, msg);
@@ -6171,30 +6234,51 @@ impl App {
         let events = self.admin_events.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let res = b.request(&format!("admin-trigger-update\t{id}"));
+            let res = b.request(&format!("admin-trigger-update\t{id}\treceipt-v1"));
             let (tone, text) = match res {
                 Ok(body) => match remote_update_reply(&body) {
-                    RemoteUpdateReply::Updating(ver) => {
+                    RemoteUpdateReply::Updating(ver, None) => (Tone::Info, if is_en() {
+                        format!("\"{name}\" accepted the update to v{ver}; this host cannot confirm the result")
+                    } else {
+                        format!("「{name}」已受理 v{ver} 更新；此版本无法回报结果，升级未确认")
+                    }),
+                    RemoteUpdateReply::Updating(ver, Some(attempt)) => {
                         let t = if is_en() {
                             format!("\"{name}\" is updating to v{ver}; checking the running version…")
                         } else {
                             format!("「{name}」正在更新至 v{ver}，等待确认运行版本…")
                         };
                         Self::push_admin_event(&events, &ctx, RemoteAdminEvent::Toast { tone: Tone::Info, text: t });
-                        let mut pending = vec![(id, ver.to_string())];
-                        verify_remote_versions(&b, &mut pending);
-                        if pending.is_empty() {
-                            (Tone::Ok, if is_en() {
+                        let mut pending = vec![(id, ver.to_string(), attempt.to_string())];
+                        let outcomes = verify_remote_versions(&b, &mut pending);
+                        match outcomes.into_iter().next().map(|(_, o)| o) {
+                            Some(RemoteVerifyOutcome::Updated) => (Tone::Ok, if is_en() {
                                 format!("\"{name}\" is now running v{ver}")
                             } else {
                                 format!("「{name}」已升级至 v{ver}")
-                            })
-                        } else {
-                            (Tone::Info, if is_en() {
+                            }),
+                            Some(RemoteVerifyOutcome::Failed { running, reason }) => {
+                                let detail = if reason.is_empty() {
+                                    running.map(|r| format!("v{r}")).unwrap_or_default()
+                                } else {
+                                    reason
+                                };
+                                (Tone::Warn, if is_en() {
+                                    format!("\"{name}\" update to v{ver} failed ({detail})")
+                                } else {
+                                    format!("「{name}」升级至 v{ver} 失败（{detail}）")
+                                })
+                            }
+                            Some(RemoteVerifyOutcome::Unconfirmed { running: Some(cur) }) => (Tone::Info, if is_en() {
+                                format!("Update result for \"{name}\" is unconfirmed (still running v{cur}, target v{ver})")
+                            } else {
+                                format!("「{name}」升级结果待确认（当前仍运行 v{cur}，目标 v{ver}）")
+                            }),
+                            _ => (Tone::Info, if is_en() {
                                 format!("Update result for \"{name}\" is not confirmed yet (target v{ver})")
                             } else {
-                                format!("「{name}」升级结果尚未确认（目标 v{ver}）")
-                            })
+                                format!("「{name}」升级结果待确认（目标 v{ver}）")
+                            }),
                         }
                     }
                     RemoteUpdateReply::UpToDate(ver) => (Tone::Info, if is_en() {
@@ -6239,19 +6323,25 @@ impl App {
             let mut failed = 0usize;
             let mut unknown = 0usize;
             for (id, _) in targets {
-                match b.request(&format!("admin-trigger-update\t{id}")) {
+                match b.request(&format!("admin-trigger-update\t{id}\treceipt-v1")) {
                     Ok(body) => match remote_update_reply(&body) {
-                        RemoteUpdateReply::Updating(ver) => pending.push((id, ver.to_string())),
+                        RemoteUpdateReply::Updating(ver, Some(attempt)) => pending.push((id, ver.to_string(), attempt.to_string())),
+                        RemoteUpdateReply::Updating(_, None) => unknown += 1,
                         RemoteUpdateReply::UpToDate(_) => up_to_date += 1,
                         RemoteUpdateReply::Unknown => unknown += 1,
                     },
                     Err(_) => failed += 1,
                 }
             }
-            let accepted = pending.len();
-            verify_remote_versions(&b, &mut pending);
-            let updated = accepted - pending.len();
-            unknown += pending.len();
+            let outcomes = verify_remote_versions(&b, &mut pending);
+            let mut updated = 0usize;
+            for (_, outcome) in outcomes {
+                match outcome {
+                    RemoteVerifyOutcome::Updated => updated += 1,
+                    RemoteVerifyOutcome::Failed { .. } => failed += 1,
+                    RemoteVerifyOutcome::Unconfirmed { .. } => unknown += 1,
+                }
+            }
             let tone = if failed > 0 { Tone::Warn } else if unknown > 0 { Tone::Info } else { Tone::Ok };
             let text = if is_en() {
                 format!("Batch update: {updated} updated, {up_to_date} up to date, {unknown} unconfirmed, {failed} failed")
@@ -7159,7 +7249,7 @@ impl App {
                     }
                 }
             },
-            UpdatePhase::ReadyToApply(_) => tr("正在应用更新并重启…", "Applying update and restarting…").to_string(),
+            UpdatePhase::ReadyToApply(..) => tr("正在应用更新并重启…", "Applying update and restarting…").to_string(),
             UpdatePhase::Error(e) => {
                 if is_en() {
                     format!("Update check failed: {e}")
@@ -7220,7 +7310,7 @@ impl App {
                         }
                     }
                 }
-                UpdatePhase::Downloading { .. } | UpdatePhase::ReadyToApply(_) => {
+                UpdatePhase::Downloading { .. } | UpdatePhase::ReadyToApply(..) => {
                     Btn::new(tr("更新中…", "Updating…")).enabled(false).show(ui);
                 }
                 UpdatePhase::Error(_) => {
