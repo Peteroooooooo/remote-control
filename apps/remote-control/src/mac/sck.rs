@@ -470,3 +470,56 @@ impl Drop for Capture {
 pub fn check_permission() -> Result<()> {
     shareable_content().map(|_| ()).inspect_err(|e| log!("{e:#}"))
 }
+
+thread_local! {
+    /// The window list for snapshots, fetched at most once a second per thread.
+    static SNAP_CONTENT: std::cell::RefCell<Option<(Instant, Retained<SCShareableContent>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A picture of window `id` alone (even where others cover it), fitted into
+/// `max_w` × `max_h` pixels, as a PNG. Needs macOS 14 (`SCScreenshotManager`).
+pub fn window_png(id: u32, max_w: u32, max_h: u32) -> Option<Vec<u8>> {
+    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
+    use objc2_core_graphics::CGImage;
+    use objc2_screen_capture_kit::SCScreenshotManager;
+
+    objc2::runtime::AnyClass::get(c"SCScreenshotManager")?;
+    let content = SNAP_CONTENT.with_borrow_mut(|slot| {
+        if let Some((at, c)) = slot.as_ref()
+            && at.elapsed() < Duration::from_secs(1)
+        {
+            return Some(c.clone());
+        }
+        let c = shareable_content().ok()?;
+        *slot = Some((Instant::now(), c.clone()));
+        Some(c)
+    })?;
+    let window = unsafe { content.windows() }.iter().find(|w| unsafe { w.windowID() } == id)?;
+    let frame = unsafe { window.frame() };
+    if frame.size.width < 1.0 || frame.size.height < 1.0 {
+        return None;
+    }
+    // Twice the points at most: thumbnails stay sharp on Retina without being big.
+    let scale = (max_w as f64 / frame.size.width).min(max_h as f64 / frame.size.height).min(2.0);
+    let (w, h) = ((frame.size.width * scale).round().max(1.0), (frame.size.height * scale).round().max(1.0));
+    let filter = unsafe { SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window) };
+    let config = unsafe { SCStreamConfiguration::new() };
+    unsafe {
+        config.setWidth(w as usize);
+        config.setHeight(h as usize);
+        config.setShowsCursor(false);
+        config.setScalesToFit(true);
+        config.setIgnoreShadowsSingleWindow(true);
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Option<Retained<CGImage>>>(1);
+    let block = RcBlock::new(move |image: *mut CGImage, _error: *mut NSError| {
+        let _ = tx.try_send(unsafe { Retained::retain(image) });
+    });
+    unsafe { SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(&filter, &config, Some(&block)) };
+    let image = rx.recv_timeout(Duration::from_secs(2)).ok()??;
+    objc2::rc::autoreleasepool(|_| {
+        let rep = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), &image);
+        let png = unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &objc2_foundation::NSDictionary::new()) }?;
+        Some(png.to_vec())
+    })
+}
