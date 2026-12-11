@@ -47,6 +47,7 @@ pub struct PipeConfig {
 }
 
 pub struct PipeShared {
+    pub output: Arc<crate::video_tx::OutputFence>,
     pub want_key: Arc<AtomicBool>,
     pub stop: AtomicBool,
     /// The captured display in desktop pixels, for mapping input.
@@ -81,6 +82,7 @@ pub struct PipeShared {
 impl Default for PipeShared {
     fn default() -> Self {
         Self {
+            output: Default::default(),
             want_key: Arc::new(AtomicBool::new(false)),
             stop: AtomicBool::new(false),
             display: Mutex::new(Rect::default()),
@@ -863,7 +865,7 @@ fn stream(
             }
         }
         let hdr = FrameHeader { key: e.key, hevc, yuv444: enc.yuv444, width: w as u16, height: h as u16, host_us };
-        let f = tx.submit(hdr, &e.data, normal, budget, host_us, encode_us);
+        let f = tx.submit(sh.output.generation(), hdr, &e.data, normal, budget, host_us, encode_us);
         if crate::trace::on() {
             crate::trace::mark(f, "update", Some(shown_at as i64));
             crate::trace::mark(f, "enc_start", Some(enc_start_ns as i64));

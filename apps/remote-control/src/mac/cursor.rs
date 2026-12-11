@@ -120,7 +120,7 @@ fn scale_at(x: f64, y: f64) -> f64 {
 
 /// Host side, on its own thread until `sh.stop`. `_caps`: the viewer's; a
 /// Mac host sends no relative-mouse (game) hints, so they do not matter here.
-pub fn watch(out: UnboundedSender<Msg>, sh: Arc<PipeShared>, _caps: u8) {
+pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, _caps: u8) {
     // Shapes that mean "click here" or "type here" (`Msg::CursorMeta`), as
     // digests at each scale they were seen at.
     let mut kinds: HashMap<(u64, u64), u8> = HashMap::new();
@@ -186,7 +186,8 @@ pub fn watch(out: UnboundedSender<Msg>, sh: Arc<PipeShared>, _caps: u8) {
             shown = p.is_some();
             last_norm = p;
             let (x, y) = p.unwrap_or((0, 0));
-            if out.send(Msg::CursorPos { visible: shown, x, y }).is_err() {
+            let generation = sh.output.generation();
+            if out.send((generation, Msg::CursorPos { visible: shown, x, y })).is_err() {
                 break;
             }
         }
@@ -195,7 +196,7 @@ pub fn watch(out: UnboundedSender<Msg>, sh: Arc<PipeShared>, _caps: u8) {
             if !was_hidden {
                 was_hidden = true;
                 last_key = None;
-                if out.send(Msg::CursorHidden).is_err() {
+                if out.send((sh.output.generation(), Msg::CursorHidden)).is_err() {
                     break;
                 }
             }
@@ -230,12 +231,13 @@ pub fn watch(out: UnboundedSender<Msg>, sh: Arc<PipeShared>, _caps: u8) {
             shapes_sent += 1;
             Msg::CursorShape { id, image: img }
         };
-        if out.send(msg).is_err() {
+        let generation = sh.output.generation();
+        if out.send((generation, msg)).is_err() {
             break;
         }
         if last_meta != Some(kind) {
             last_meta = Some(kind);
-            if out.send(Msg::CursorMeta { kind }).is_err() {
+            if out.send((generation, Msg::CursorMeta { kind })).is_err() {
                 break;
             }
         }
