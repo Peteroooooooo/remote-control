@@ -459,6 +459,7 @@ fn run(mut st: State, hwnd_out: &AtomicIsize, gone: &AtomicBool) -> windows::cor
         RegisterClassW(&wc);
         let tab_class = w!("remote-control-bar-tab");
         let tab_wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(tab_wndproc),
             hInstance: inst.into(),
             lpszClassName: tab_class,
@@ -668,7 +669,8 @@ fn paint_tab(hwnd: HWND) {
         let red = CreateSolidBrush(rgb(0xff453a));
         let brush = SelectObject(dc, red.into());
         let pen = SelectObject(dc, GetStockObject(NULL_PEN));
-        let _ = RoundRect(dc, x, y, x + w, y + h, h, h);
+        // With NULL_PEN, GDI RoundRect excludes the bottom-right 1px boundary.
+        let _ = RoundRect(dc, x, y, x + w + 1, y + h + 1, h, h);
         SelectObject(dc, pen);
         SelectObject(dc, brush);
         let _ = DeleteObject(red.into());
@@ -831,6 +833,24 @@ fn tab_contains(tab: HWND, p: POINT) -> bool {
     !tab.0.is_null() && unsafe { GetWindowRect(tab, &mut r) }.is_ok() && gdi::inside(&r, p.x, p.y)
 }
 
+fn tab_hit(hwnd: HWND, tab: HWND, p: POINT) -> bool {
+    let mut r = RECT::default();
+    if tab.0.is_null() || unsafe { GetWindowRect(tab, &mut r) }.is_err() || !gdi::inside(&r, p.x, p.y) {
+        return false;
+    }
+    // Color-keyed padding around the pill is click-through to WindowFromPoint,
+    // so fall back to the painted pill center to confirm the tab is unobstructed.
+    if unsafe { WindowFromPoint(p) } == tab {
+        return true;
+    }
+    let px = gdi::scale(hwnd);
+    let center = POINT {
+        x: (r.left + r.right) / 2,
+        y: (r.top + px(TAB_Y) + px(TAB_H).max(3) / 2).clamp(r.top, (r.bottom - 1).max(r.top)),
+    };
+    unsafe { WindowFromPoint(center) == tab }
+}
+
 fn tab_motion(hwnd: HWND, st: &mut State, x: i32) {
     let px = gdi::scale(hwnd);
     let dx = x.saturating_sub(st.tab_drag_start_x);
@@ -861,7 +881,7 @@ fn tab_mouse(event: u32, pt: POINT) -> bool {
             return false;
         }
         match event {
-            WM_LBUTTONDOWN if tab_contains(tab, pt) && unsafe { WindowFromPoint(pt) } == tab => {
+            WM_LBUTTONDOWN if tab_hit(hwnd, tab, pt) => {
                 st.tab_pressed = true;
                 st.tab_dragging = false;
                 st.tab_hover = true;
@@ -872,6 +892,13 @@ fn tab_mouse(event: u32, pt: POINT) -> bool {
             }
             WM_MOUSEMOVE if st.tab_pressed => {
                 tab_motion(hwnd, st, pt.x);
+                false
+            }
+            WM_MOUSEMOVE => {
+                let over = tab_hit(hwnd, tab, pt);
+                if std::mem::replace(&mut st.tab_hover, over) != over {
+                    request_refresh();
+                }
                 false
             }
             WM_LBUTTONUP if st.tab_pressed => {
@@ -1140,6 +1167,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     s.tab_dragging = false;
                     recompute_layout(hwnd, s);
                     sync_windows(hwnd, s);
+                    if let Some(tab) = s.tab() {
+                        repaint(tab);
+                    }
                 });
                 LRESULT(0)
             }
@@ -1272,7 +1302,8 @@ mod tests {
         assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool(), "drag must not pop open the bar");
 
         let moved = bounds();
-        let (x, y) = ((moved.left + moved.right) / 2, (moved.top + moved.bottom) / 2);
+        // Top-edge transparent padding (y == moved.top) must still open the bar.
+        let (x, y) = ((moved.left + moved.right) / 2, moved.top);
         assert_eq!(send(WM_LBUTTONDOWN, x, y), 1);
         assert_eq!(send(WM_LBUTTONUP, x, y), 1);
         wait_for(|| unsafe { IsWindowVisible(hwnd) }.as_bool());
