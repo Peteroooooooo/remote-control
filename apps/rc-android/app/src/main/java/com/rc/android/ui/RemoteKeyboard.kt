@@ -90,13 +90,18 @@ internal const val MODIFIER_LONG_PRESS_MS = 350L
  *     - Cancels long-press lock, promotes modifier to HoldChord (sends KeyDown right before the
  *       companion input), stays held for repeated chords (e.g. Alt+Tabx3 or Ctrl+multi-click),
  *       and sends KeyUp + returns to Off the instant the finger lifts.
+ * - Mac host ([macHost]): Win is ⌃ Control there, so it behaves like Ctrl / Alt / Shift (no Start-menu tap).
  */
 internal class ModifierStateMachine(
     private val states: MutableMap<Int, KeyBarModState>,
     private val onSendKey: (scan: Int, down: Boolean) -> Unit,
     private val onTapKey: (scan: Int) -> Unit,
     private val onSendText: (text: String) -> Unit = {},
+    private val macHost: () -> Boolean = { false },
 ) {
+    /** The Windows-only Win rules: a lone tap opens Start, a long press arms instead of locking. */
+    private fun isStartKey(scan: Int): Boolean = scan == Scan.WIN && !macHost()
+
     private val pressedModifiers = LinkedHashSet<Int>()
     private val chordActiveModifiers = LinkedHashSet<Int>()
     private val lockedByHoldModifiers = LinkedHashSet<Int>()
@@ -129,7 +134,7 @@ internal class ModifierStateMachine(
     fun onModifierLongPress(scan: Int, gesture: Long = gestureGeneration): Boolean {
         if (gesture != gestureGeneration || scan !in pressedModifiers || scan in chordActiveModifiers) return false
         lockedByHoldModifiers.add(scan)
-        if (scan == Scan.WIN) {
+        if (isStartKey(scan)) {
             states[scan] = KeyBarModState.Armed
         } else {
             states[scan] = KeyBarModState.Locked
@@ -152,7 +157,7 @@ internal class ModifierStateMachine(
         if (!wasPressed || canceled) return
 
         val prev = states[scan] ?: KeyBarModState.Off
-        if (scan == Scan.WIN) {
+        if (isStartKey(scan)) {
             when (prev) {
                 KeyBarModState.Off -> onTapKey(Scan.WIN)
                 KeyBarModState.Armed -> states[scan] = KeyBarModState.Off

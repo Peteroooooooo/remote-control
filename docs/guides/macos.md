@@ -8,7 +8,7 @@ macOS 版和 Windows 版是**同一个 crate、同一套协议**：Windows 专�
 
 - 大厅（设备列表、连接码、二维码、设置）、菜单栏图标；关窗只是隐藏，菜单栏里可再打开或退出
 - 会话窗口：VideoToolbox 硬解 H.264 / HEVC（含 HEVC 4:4:4）、对方声音、剪贴板同步、全屏
-- 「会话」菜单：全屏、发送 Ctrl+Alt+Del、显示器、文字清晰（4:4:4）、隐私屏、连接时自动开启隐私屏、断开后锁屏、⌘ 当作 Ctrl
+- 「会话」菜单：全屏、发送 Ctrl+Alt+Del、显示器、文字清晰（4:4:4）、隐私屏、连接时自动开启隐私屏、断开后锁屏、⌘ 当作 Ctrl（对方是 Mac 时换成「发送快捷键」，见下文）
 - 终端与 CLI：`remote-control shell / exec / cp / windows / shot …` 与 Windows 用法相同
 
 **Mac 作被控**（被 Windows、Android、iOS 或另一台 Mac 控制）
@@ -16,12 +16,13 @@ macOS 版和 Windows 版是**同一个 crate、同一套协议**：Windows 专�
 - ScreenCaptureKit 采集屏幕 + VideoToolbox 硬件编码（H.264 / HEVC 4:2:0；主控端开「文字清晰」时为 HEVC 4:4:4）
 - 系统声音采集（macOS 13+），主控端可调 Mac 的音量
 - 键盘、鼠标、滚轮、手写笔（按鼠标处理）、手机输入法文字（CGEvent）
-- 光标形状同步、多显示器切换、窗口列表（手机的任务切换器）与窗口置前
+- 光标形状同步、多显示器切换、窗口列表（手机的任务切换器、导播台）与窗口置前；窗口缩略图（ScreenCaptureKit 截图，macOS 14+）、最小化的窗口排在后面，「甩至屏幕」把窗口移到目标显示器的可用区域内并置前（必要时先取消最小化、缩小到放得下）
 - 剪贴板：文字、图片、文件（双向；对端复制的文件在访达里直接粘贴，粘贴时才下载，保留修改时间）
 - 有人连接时 Mac 与显示器保持唤醒；接通电源时阻止系统睡眠（可选，显示器照常熄屏、锁屏）
 - 隐私屏：Mac 的所有显示器盖上黑色遮罩、屏蔽本地键鼠，主控端看到的仍是真实画面；断开后可自动锁屏
 - 远程终端（登录 shell，一般是 zsh）、`exec`、`cp`，Agent 的 `windows` / `shot`
-- 被控弹窗确认（`osascript` 系统对话框）与「允许列表」，规则同 Windows
+- 被控弹窗确认（`osascript` 系统对话框）与「允许列表」，规则同 Windows；信任设备的弹窗多一个「始终允许」，点了等于在大厅里设为「我的设备」，以后免确认（人不在 Mac 前也能连）
+- Ctrl+Alt+Del（各主控端的按钮、Windows 主控的 Ctrl+Alt+End）在 Mac 上是「强制退出应用」（⌥⌘Esc）
 
 ### 快捷键映射
 
@@ -44,6 +45,18 @@ macOS 版和 Windows 版是**同一个 crate、同一套协议**：Windows 专�
 「⌘ 当作 Ctrl」在会话窗口的「会话」菜单里，保存在本机设置（`cmd_as_ctrl`），适合习惯用 ⌘C / ⌘V 的人。**Mac 控制 Mac** 时修饰键原样传递，不受这个选项影响。
 
 同时带 ⌃ 和 ⌘ 的组合留在 Mac 本地，用于会话菜单：⌃⌘F 全屏、⌃⌘⌫ 发送 Ctrl+Alt+Del、⌃⌘W 断开。
+
+## 主控端识别 Mac 被控
+
+被控端在 `Info` 的 flags 里带 `INFO_HOST_MAC = 32`（`crates/rc-proto`），各主控端据此换一套 Mac 专用界面；对方是 Windows 时界面**完全不变**。旧版被控不带这一位，一律按 Windows 处理。
+
+| 主控端 | Mac 被控时 |
+| --- | --- |
+| Windows | 「显示器」菜单只列 Mac 的显示器和其他屏的窗口（无虚拟屏、缩放、弹出窗口）；「···」菜单：隐私屏、游戏鼠标、Mac 快捷键（点按发送）、强制退出应用、终端（zsh）、使用指南（按键对应）；代码在 `toolbar/mac_host.rs`，Windows 菜单未改 |
+| macOS | 「会话」菜单隐藏「发送 Ctrl+Alt+Del」「⌘ 当作 Ctrl」，多一个「发送快捷键」子菜单（⌘Tab、聚焦搜索、调度中心、切换桌面、输入法、截屏、强制退出这些本机会自己截走的组合） |
+| Android / iOS | Mac 键盘与快捷键栏、Mac 快捷键目录，去掉虚拟屏 / 缩放 / 手柄等 Mac 不支持的项 |
+
+快捷键目录在 `apps/remote-control/src/mac_keys.rs`：按的是 PC 扫描码（Ctrl / Win / Alt），由被控端换成 ⌘ / ⌃ / ⌥，所以菜单发送与直接在键盘上按效果一样。
 
 ## 系统要求
 
@@ -125,7 +138,6 @@ Mac 上没有 Windows 那样的系统服务，大厅本身就是被控端。设�
 - 虚拟屏、虚拟 Xbox 手柄（被控端）不支持；Mac 主控暂不转发手柄（手柄主要是手机端的功能）。
 - HEVC 4:4:4 编码只用 Apple 芯片的硬件编码器（非低延迟模式），首个关键帧会检查码流确实是 4:4:4，不是就自动退回 4:2:0；Intel Mac 为 4:2:0。
 - Agent 的 `ui tree / invoke / set-value`（Windows UI Automation）在 Mac 上没有对应实现。
-- Ctrl+Alt+Del 对 Mac 被控端没有意义。
 - 自动更新：Mac 版检查的是发布附件 `latest-macos.json`（与 Windows 的 `latest.json` 分开），发版流程还没有产出它，所以目前只能手动更新。
 
 ## 测试情况
@@ -139,6 +151,7 @@ Mac 上没有 Windows 那样的系统服务，大厅本身就是被控端。设�
 | 隐私屏 | ✅ 遮罩上屏且不进采集画面、注入的键鼠可通过、关闭干净；本地键鼠屏蔽待真机手动确认 |
 | 后台运行 | ✅ launchd 启动的大厅可采集，kill -9 后 10 秒内重启，电源断言生效 |
 | 断开后锁屏 | 待测试（不在开发机上锁屏） |
-| Android / iOS → Mac 被控 | 待测试 |
+| Android → Mac 被控 | ✅ 画面、鼠标拖动 / 单击 / 双击（真机）；MuMu 模拟器经连接码连入、弹窗确认后推流；导播台缩略图与甩屏待测（本机只有一块屏） |
+| iOS → Mac 被控 | 待测试 |
 
 单元测试：`cargo test -p rc-ident -p rc-proto -p rc-stream -p remote-control` 在 macOS 上全部通过（Windows 专用测试已用 `#[cfg(windows)]` 隔开）。

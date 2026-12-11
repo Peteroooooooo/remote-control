@@ -248,7 +248,7 @@ internal const val MIN_MORPH_WIDTH_PCT = 50
 internal const val MAX_MORPH_WIDTH_PCT = 100
 internal const val DEFAULT_MORPH_WIDTH_PCT = 80
 
-private data class CustomKeyChoice(val label: String, val scan: Int)
+internal data class CustomKeyChoice(val label: String, val scan: Int)
 
 private val CUSTOM_KEY_CHOICES: List<CustomKeyChoice> = buildList {
     for (ch in 'A'..'Z') {
@@ -420,6 +420,7 @@ internal fun MorphKeyboardBar(
     onKeysStripBoundsChanged: (Rect) -> Unit = {},
     maxWidthDp: Dp? = null,
     modifier: Modifier = Modifier,
+    macHost: Boolean = false,
 ) {
     val cleanDraft = draftField.text.removePrefix(MORPH_DRAFT_SENTINEL)
     val hasDraft = cleanDraft.isNotEmpty()
@@ -434,7 +435,9 @@ internal fun MorphKeyboardBar(
             else -> 20.dp
         },
     )
-    val keyMap = remember(customKeys) { (ALL_MORPH_KEYS + customKeys).associateBy { it.id } }
+    val keyMap = remember(customKeys, macHost) {
+        ((if (macHost) MAC_MORPH_KEYS else ALL_MORPH_KEYS) + customKeys).associateBy { it.id }
+    }
     val repeatScope = rememberCoroutineScope()
     val density = androidx.compose.ui.platform.LocalDensity.current
     val repeatCancelPx = with(density) { 8.dp.toPx() }
@@ -532,7 +535,7 @@ internal fun MorphKeyboardBar(
             ) {
                 shortcutOrder.forEach { id ->
                     val def = keyMap[id] ?: return@forEach
-                    val isRepeatKey = id in REPEAT_MORPH_KEY_IDS
+                    val isRepeatKey = id in REPEAT_MORPH_KEY_IDS || id in MAC_REPEAT_MORPH_KEY_IDS
                     var holding by remember(id) { mutableStateOf(false) }
                     val modSt = def.modifierScan?.let { modStates[it] ?: KeyBarModState.Off } ?: KeyBarModState.Off
                     val bg = when {
@@ -559,8 +562,8 @@ internal fun MorphKeyboardBar(
                         label = "morphKeyScale_$id",
                     )
                     val chipMinW = when (id) {
-                        "enter" -> if (slim) 44.dp else 54.dp
-                        "bksp", "del" -> if (slim) 36.dp else 44.dp
+                        "enter", MAC_RETURN_ID -> if (slim) 44.dp else 54.dp
+                        "bksp", "del", MAC_DELETE_ID, MAC_FWD_DELETE_ID -> if (slim) 36.dp else 44.dp
                         else -> if (slim) 30.dp else 36.dp
                     }
                     Box(
@@ -672,7 +675,7 @@ internal fun MorphKeyboardBar(
                             .padding(horizontal = if (slim) 7.dp else 9.dp),
                         contentAlignment = Alignment.Center,
                     ) {
-                        if (def.id == "bksp") {
+                        if (def.id == "bksp" || def.id == MAC_DELETE_ID) {
                             MorphBackspaceIcon(
                                 tint = fg,
                                 modifier = Modifier.size(
@@ -1165,17 +1168,19 @@ internal fun MorphShortcutCustomizerContent(
     onOrderChange: (List<String>) -> Unit,
     onResetDefault: () -> Unit,
     onShowToast: (String) -> Unit,
+    macHost: Boolean = false,
 ) {
     val haptics = LocalHapticFeedback.current
-    val allKeys = remember(customKeys) { ALL_MORPH_KEYS + customKeys }
+    val allKeys = remember(customKeys, macHost) { (if (macHost) MAC_MORPH_KEYS else ALL_MORPH_KEYS) + customKeys }
     val keyMap = remember(allKeys) { allKeys.associateBy { it.id } }
     val chipBounds = remember { mutableStateMapOf<String, Rect>() }
     var draggingId by remember { mutableStateOf<String?>(null) }
     var overId by remember { mutableStateOf<String?>(null) }
     var widthSliderDragging by remember { mutableStateOf(false) }
     var customBuilderOpen by remember { mutableStateOf(false) }
-    var customMods by remember { mutableStateOf<List<Int>>(listOf(Scan.WIN)) }
-    var customKeyChoice by remember { mutableStateOf(CUSTOM_KEY_CHOICES.first { it.label == "M" }) }
+    val keyChoices = if (macHost) MAC_CUSTOM_KEY_CHOICES else CUSTOM_KEY_CHOICES
+    var customMods by remember(macHost) { mutableStateOf<List<Int>>(listOf(if (macHost) MacScan.COMMAND else Scan.WIN)) }
+    var customKeyChoice by remember(macHost) { mutableStateOf(keyChoices.first { it.label == "M" }) }
     var customNameDraft by remember { mutableStateOf("") }
     val latestOrder by rememberUpdatedState(order)
     val latestOnOrderChange by rememberUpdatedState(onOrderChange)
@@ -1468,7 +1473,7 @@ internal fun MorphShortcutCustomizerContent(
                         fontSize = 9.5.sp,
                         fontFamily = FontFamily.Monospace,
                     )
-                    if (def.id == "bksp") {
+                    if (def.id == "bksp" || def.id == MAC_DELETE_ID) {
                         MorphBackspaceIcon(
                             tint = if (isDrag) Color(0xFF141519) else Color.White,
                             modifier = Modifier.size(width = 17.dp, height = 12.dp),
@@ -1554,14 +1559,22 @@ internal fun MorphShortcutCustomizerContent(
 
         if (customBuilderOpen) {
             val builderShape = RoundedCornerShape(14.dp)
-            val modDefs = listOf(
-                Scan.CTRL to "Ctrl",
-                Scan.SHIFT to "Shift",
-                Scan.ALT to "Alt",
-                Scan.WIN to "Win",
-            )
+            val modDefs = if (macHost) {
+                MAC_CUSTOM_MODIFIERS
+            } else {
+                listOf(
+                    Scan.CTRL to "Ctrl",
+                    Scan.SHIFT to "Shift",
+                    Scan.ALT to "Alt",
+                    Scan.WIN to "Win",
+                )
+            }
             val orderedModLabels = modDefs.filter { it.first in customMods }.map { it.second }
-            val autoLabel = (orderedModLabels + customKeyChoice.label).joinToString("+")
+            val autoLabel = if (macHost) {
+                macComboLabel(customMods, customKeyChoice.label)
+            } else {
+                (orderedModLabels + customKeyChoice.label).joinToString("+")
+            }
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1613,7 +1626,7 @@ internal fun MorphShortcutCustomizerContent(
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    CUSTOM_KEY_CHOICES.forEach { choice ->
+                    keyChoices.forEach { choice ->
                         val selected = choice == customKeyChoice
                         Box(
                             modifier = Modifier
@@ -1751,7 +1764,7 @@ internal fun MorphShortcutCustomizerContent(
                         )
                     } else {
                         Text(
-                            text = "＋ ${def.labelEn}",
+                            text = if (macHost) "＋ ${macMorphPoolLabel(def, isEn)}" else "＋ ${def.labelEn}",
                             color = Color(0xD6FFFFFF),
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.Medium,

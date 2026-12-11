@@ -63,6 +63,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.outlined.DesktopMac
 import androidx.compose.material.icons.outlined.DesktopWindows
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
@@ -508,8 +509,8 @@ fun HubScreen(
                                 hotMonitorIndex = hotMonitorPillIndex,
                                 onMonitorPillBounds = { idx, rect -> monitorPillBounds[idx] = rect },
                                 onSelect = onSelectMonitor,
-                                onOpenCreate = onOpenCreateVirtualDisplay,
-                                onCloseVirtual = onCloseVirtualDisplay,
+                                onOpenCreate = if (state.hostMac) null else onOpenCreateVirtualDisplay,
+                                onCloseVirtual = if (state.hostMac) null else onCloseVirtualDisplay,
                             )
                         }
                     }
@@ -784,7 +785,7 @@ private fun PortraitHubTopBar(
 ) {
     val c = RcThemeColors.current
     val s = RcL10n.current
-    val devName = state.activeDevice?.name ?: "Windows"
+    val devName = state.activeDevice?.name ?: if (state.hostMac) "Mac" else "Windows"
     val connStatus = formatConnectionStatus(state, liveStats.value, s)
     val isLive = state.sessionPhase == SessionPhase.Connected
 
@@ -871,7 +872,7 @@ private fun WideHubTopBar(
 ) {
     val c = RcThemeColors.current
     val s = RcL10n.current
-    val devName = state.activeDevice?.name ?: "Windows"
+    val devName = state.activeDevice?.name ?: if (state.hostMac) "Mac" else "Windows"
     val connStatus = formatConnectionStatus(state, liveStats.value, s)
     val isLive = state.sessionPhase == SessionPhase.Connected
 
@@ -945,8 +946,8 @@ private fun WideHubTopBar(
                     hotMonitorIndex = hotMonitorIndex,
                     onMonitorPillBounds = onMonitorPillBounds,
                     onSelect = onSelectMonitor,
-                    onOpenCreate = onOpenCreateVirtualDisplay,
-                    onCloseVirtual = onCloseVirtualDisplay,
+                    onOpenCreate = if (state.hostMac) null else onOpenCreateVirtualDisplay,
+                    onCloseVirtual = if (state.hostMac) null else onCloseVirtualDisplay,
                 )
             }
         }
@@ -978,8 +979,8 @@ private fun MonitorSpacesPill(
     hotMonitorIndex: Int? = null,
     onMonitorPillBounds: ((Int, Rect) -> Unit)? = null,
     onSelect: (Int) -> Unit,
-    onOpenCreate: () -> Unit,
-    onCloseVirtual: (String) -> Unit,
+    onOpenCreate: (() -> Unit)?,
+    onCloseVirtual: ((String) -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
     val c = RcThemeColors.current
@@ -1094,7 +1095,7 @@ private fun MonitorSpacesPill(
                         )
                         .height(30.dp)
                         .liquidPress(pressedScale = 0.94f) { onSelect(m.index) }
-                        .padding(start = 12.dp, end = if (m.isVirtual && m.id.isNotEmpty()) 8.dp else 12.dp),
+                        .padding(start = 12.dp, end = if (m.isVirtual && m.id.isNotEmpty() && onCloseVirtual != null) 8.dp else 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
@@ -1142,7 +1143,7 @@ private fun MonitorSpacesPill(
                             maxLines = 1,
                         )
                     }
-                    if (m.isVirtual && m.id.isNotEmpty()) {
+                    if (m.isVirtual && m.id.isNotEmpty() && onCloseVirtual != null) {
                         Box(
                             modifier = Modifier
                                 .size(17.dp)
@@ -1162,7 +1163,7 @@ private fun MonitorSpacesPill(
                 }
             }
 
-            Box(
+            if (onOpenCreate != null) Box(
                 modifier = Modifier
                     .alpha(if (canCreate) 1f else 0.35f)
                     .size(30.dp)
@@ -1675,7 +1676,7 @@ private fun HubLiveDesktop(
                             SessionPhase.Connecting, SessionPhase.WaitingConsent -> {
                                 SubtleGlassRing(size = 58.dp, lightSurface = !c.isDark) {
                                     Icon(
-                                        imageVector = Icons.Outlined.DesktopWindows,
+                                        imageVector = if (state.hostMac) Icons.Outlined.DesktopMac else Icons.Outlined.DesktopWindows,
                                         contentDescription = null,
                                         tint = overInk.copy(alpha = 0.85f),
                                         modifier = Modifier.size(22.dp),
@@ -1696,7 +1697,9 @@ private fun HubLiveDesktop(
                             }
 
                             SessionPhase.Connected -> {
-                                if (state.hintCode == HINT_NO_DISPLAY) {
+                                if (state.hintCode == HINT_NO_DISPLAY && state.hostMac) {
+                                    MacNoDisplayHintContent(compact = true)
+                                } else if (state.hintCode == HINT_NO_DISPLAY) {
                                     NoDisplayHintContent(
                                         vdriverStatus = state.vdriverStatus,
                                         vdriverError = state.vdriverError,

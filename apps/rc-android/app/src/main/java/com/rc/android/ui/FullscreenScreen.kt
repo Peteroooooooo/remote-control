@@ -92,6 +92,7 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.DesktopMac
 import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Keyboard
@@ -411,8 +412,10 @@ fun FullscreenScreen(
     val nativeInput = remember(hostComposeView) {
         NativeTouchInput({ hostComposeView.postOnAnimation(it) }, { sendNativeFrame(it) })
     }
-    var customMorphKeys by remember { mutableStateOf(MorphKeyStore.loadCustomKeys(morphCtx)) }
-    var morphOrder by remember { mutableStateOf(MorphKeyStore.loadOrder(morphCtx, customMorphKeys)) }
+    // A Mac host has its own shortcut catalogue, order and custom keys; a Windows host keeps MorphKeyStore's.
+    val morphKeys = morphKeySet(state.hostMac)
+    var customMorphKeys by remember(morphKeys) { mutableStateOf(morphKeys.loadCustomKeys(morphCtx)) }
+    var morphOrder by remember(morphKeys) { mutableStateOf(morphKeys.loadOrder(morphCtx, customMorphKeys)) }
     var morphWidthPct by remember { mutableIntStateOf(MorphKeyStore.loadWidthPct(morphCtx)) }
     var onboardingResetTick by remember { mutableIntStateOf(0) }
     var touchTutorialVisible by remember { mutableStateOf(false) }
@@ -529,6 +532,7 @@ fun FullscreenScreen(
     val currentOnSendKey by rememberUpdatedState(onSendKey)
     val currentOnSendText by rememberUpdatedState(onSendText)
     val currentOnTapKey by rememberUpdatedState(onTapKey)
+    val currentHostMac by rememberUpdatedState(state.hostMac)
 
     val modMachine = remember {
         ModifierStateMachine(
@@ -536,6 +540,7 @@ fun FullscreenScreen(
             onSendKey = { scan, down -> currentOnSendKey(scan, down) },
             onTapKey = { scan -> currentOnTapKey(scan) },
             onSendText = { text -> currentOnSendText(text) },
+            macHost = { currentHostMac },
         )
     }
 
@@ -720,6 +725,10 @@ fun FullscreenScreen(
         if (!state.virtualGamepadOpen) {
             gamepadEditing = false
         }
+    }
+    // No gamepad driver on a Mac host: never leave the virtual gamepad up there.
+    LaunchedEffect(state.hostMac, state.virtualGamepadOpen) {
+        if (state.hostMac && state.virtualGamepadOpen) onToggleVirtualGamepad(false)
     }
     BackHandler(enabled = menuExpanded) {
         if (menuPage != ControlCenterPage.Root) {
@@ -1815,13 +1824,17 @@ fun FullscreenScreen(
                         .background(Color(0xCC0B0C10)),
                     contentAlignment = Alignment.Center,
                 ) {
-                    NoDisplayHintContent(
-                        vdriverStatus = state.vdriverStatus,
-                        vdriverError = state.vdriverError,
-                        compact = false,
-                        onInstallDriver = onInstallVirtualDisplayDriver,
-                        onOpenCreate = onOpenCreateVirtualDisplay,
-                    )
+                    if (state.hostMac) {
+                        MacNoDisplayHintContent(compact = false)
+                    } else {
+                        NoDisplayHintContent(
+                            vdriverStatus = state.vdriverStatus,
+                            vdriverError = state.vdriverError,
+                            compact = false,
+                            onInstallDriver = onInstallVirtualDisplayDriver,
+                            onOpenCreate = onOpenCreateVirtualDisplay,
+                        )
+                    }
                 }
             } else if (state.hintCode == HINT_RDP || state.hintCode == HINT_MAC_PERMISSION) {
                 Box(
@@ -1853,7 +1866,7 @@ fun FullscreenScreen(
         // shields & black OLED backdrop cover only the video canvas, and BELOW the floating capsule /
         // Control Center so controls are never blocked or hidden.
         AnimatedVisibility(
-            visible = state.virtualGamepadOpen && !menuExpanded,
+            visible = state.virtualGamepadOpen && !menuExpanded && !state.hostMac,
             enter = fadeIn(tween(160)),
             exit = fadeOut(tween(130)),
             modifier = Modifier.fillMaxSize(),
@@ -2617,7 +2630,7 @@ fun FullscreenScreen(
                                 .width(if (isLandCap) 36.dp else 42.dp)
                                 .padding(vertical = if (isLandCap) 4.dp else 5.dp),
                         ) {
-                            if (state.virtualGamepadOpen) {
+                            if (state.virtualGamepadOpen && !state.hostMac) {
                                 gamepadQuickButton()
                                 sep()
                             }
@@ -2631,7 +2644,7 @@ fun FullscreenScreen(
                                 .padding(horizontal = if (isLandCap) 4.dp else 5.dp),
                         ) {
                             capsuleButtons()
-                            if (state.virtualGamepadOpen) {
+                            if (state.virtualGamepadOpen && !state.hostMac) {
                                 sep()
                                 gamepadQuickButton()
                             }
@@ -2725,14 +2738,27 @@ fun FullscreenScreen(
                     onTogglePrivacyScreen = onTogglePrivacyScreen,
                     onToggleAutoPrivacy = onToggleAutoPrivacy,
                     onToggleLockOnDisconnect = onToggleLockOnDisconnect,
-                    onSendCtrlAltDel = {
-                        onSendKey(Scan.CTRL, true)
-                        onSendKey(Scan.ALT, true)
-                        onSendKey(Scan.DELETE, true)
-                        onSendKey(Scan.DELETE, false)
-                        onSendKey(Scan.ALT, false)
-                        onSendKey(Scan.CTRL, false)
-                        onShowToast(s.fsSentCtrlAltDel)
+                    onSendCtrlAltDel = if (state.hostMac) {
+                        {
+                            // A Mac has no Ctrl+Alt+Del: its counterpart is Force Quit, ⌥⌘Esc (Alt+Ctrl+Esc).
+                            onSendKey(MacScan.OPTION, true)
+                            onSendKey(MacScan.COMMAND, true)
+                            onSendKey(Scan.ESC, true)
+                            onSendKey(Scan.ESC, false)
+                            onSendKey(MacScan.COMMAND, false)
+                            onSendKey(MacScan.OPTION, false)
+                            onShowToast(s.fsSentForceQuitMac)
+                        }
+                    } else {
+                        {
+                            onSendKey(Scan.CTRL, true)
+                            onSendKey(Scan.ALT, true)
+                            onSendKey(Scan.DELETE, true)
+                            onSendKey(Scan.DELETE, false)
+                            onSendKey(Scan.ALT, false)
+                            onSendKey(Scan.CTRL, false)
+                            onShowToast(s.fsSentCtrlAltDel)
+                        }
                     },
                     onDisconnect = {
                         onMenuExpandedChange(false)
@@ -2747,26 +2773,26 @@ fun FullscreenScreen(
                 morphOrder = morphOrder,
                 onMorphOrderChange = { next ->
                     morphOrder = next
-                    MorphKeyStore.saveOrder(context, next)
+                    morphKeys.saveOrder(context, next)
                 },
                 customMorphKeys = customMorphKeys,
                 onAddCustomMorphKey = { created ->
                     val nextCustom = customMorphKeys + created
                     customMorphKeys = nextCustom
-                    MorphKeyStore.saveCustomKeys(context, nextCustom)
+                    morphKeys.saveCustomKeys(context, nextCustom)
                     val nextOrder = morphOrder + created.id
                     morphOrder = nextOrder
-                    MorphKeyStore.saveOrder(context, nextOrder)
+                    morphKeys.saveOrder(context, nextOrder)
                     onShowToast(if (s.isEn) "Added ${created.labelEn}" else "已添加 ${created.labelEn}")
                 },
                 onDeleteCustomMorphKey = { id ->
                     val nextCustom = customMorphKeys.filter { it.id != id }
                     customMorphKeys = nextCustom
-                    MorphKeyStore.saveCustomKeys(context, nextCustom)
+                    morphKeys.saveCustomKeys(context, nextCustom)
                     if (id in morphOrder) {
-                        val nextOrder = morphOrder.filter { it != id }.ifEmpty { DEFAULT_MORPH_KEY_IDS }
+                        val nextOrder = morphOrder.filter { it != id }.ifEmpty { morphKeys.defaultIds }
                         morphOrder = nextOrder
-                        MorphKeyStore.saveOrder(context, nextOrder)
+                        morphKeys.saveOrder(context, nextOrder)
                     }
                 },
                 morphWidthPct = morphWidthPct,
@@ -2775,8 +2801,8 @@ fun FullscreenScreen(
                     MorphKeyStore.saveWidthPct(context, next)
                 },
                 onResetMorphShortcuts = {
-                    morphOrder = DEFAULT_MORPH_KEY_IDS
-                    MorphKeyStore.saveOrder(context, DEFAULT_MORPH_KEY_IDS)
+                    morphOrder = morphKeys.defaultIds
+                    morphKeys.saveOrder(context, morphKeys.defaultIds)
                     morphWidthPct = DEFAULT_MORPH_WIDTH_PCT
                     MorphKeyStore.clearWidthPct(context)
                     MorphKeyStore.clearPos(context, capLandscape)
@@ -2938,7 +2964,7 @@ fun FullscreenScreen(
                 state.gamepadDriverStatus == GDRIVER_INSTALLING ||
                 state.gamepadDriverStatus == GDRIVER_FAILED)
         GamepadDriverBanner(
-            visible = showGamepadDriverBanner,
+            visible = showGamepadDriverBanner && !state.hostMac,
             status = state.gamepadDriverStatus,
             error = state.gamepadDriverError,
             onInstall = onInstallGamepadDriver,
@@ -3209,6 +3235,7 @@ fun FullscreenScreen(
                 onDraftBoxBoundsChanged = { rect -> morphDraftRect = rect },
                 onKeysStripBoundsChanged = { rect -> morphKeysRect = rect },
                 maxWidthDp = morphMaxWidthDp,
+                macHost = state.hostMac,
             )
         }
 
@@ -3379,6 +3406,7 @@ fun FullscreenScreen(
                 onSendKey = onSendKey,
                 onCollapse = { pcKeyboardOpen = false },
                 onShowToast = onShowToast,
+                macHost = state.hostMac,
             )
         }
     }
@@ -4118,6 +4146,7 @@ private fun FullscreenControlCenterPopover(
                         onOrderChange = onMorphOrderChange,
                         onResetDefault = onResetMorphShortcuts,
                         onShowToast = onShowToast,
+                        macHost = state.hostMac,
                     )
 
                     ControlCenterPage.Guide -> ControlCenterGuidePage(
@@ -4126,6 +4155,7 @@ private fun FullscreenControlCenterPopover(
                         onBack = { onNavigate(ControlCenterPage.Root) },
                         onReplayTouchDemo = onReplayTouchDemo,
                         onResetGuide = onResetOnboarding,
+                        macHost = state.hostMac,
                     )
                 }
             }
@@ -4229,7 +4259,7 @@ private fun ControlCenterRootPage(
                     modifier = Modifier.weight(1f),
                 )
             }
-            Box(
+            if (!state.hostMac) Box(
                 modifier = Modifier
                     .size(34.dp)
                     .clip(CircleShape)
@@ -4285,9 +4315,9 @@ private fun ControlCenterRootPage(
 
         // 4 navigation rows
         P2NavRow(
-            icon = Icons.Rounded.DesktopWindows,
-            title = s.fsNavDisplayTitle,
-            subtitle = s.fsNavDisplaySub,
+            icon = if (state.hostMac) Icons.Rounded.DesktopMac else Icons.Rounded.DesktopWindows,
+            title = if (state.hostMac) s.fsNavDisplayTitleMac else s.fsNavDisplayTitle,
+            subtitle = if (state.hostMac) s.fsNavDisplaySubMac else s.fsNavDisplaySub,
             summary = monitorCountSummary,
             onClick = { onNavigate(ControlCenterPage.Display) },
         )
@@ -4305,7 +4335,7 @@ private fun ControlCenterRootPage(
             summary = if (s.isEn) "Capture" else "启用",
             onClick = onCaptureMouse,
         )
-        P2NavRow(
+        if (!state.hostMac) P2NavRow(
             icon = Icons.Rounded.SportsEsports,
             title = s.fsNavGamepadTitle,
             subtitle = s.fsNavGamepadSub,
@@ -4335,7 +4365,7 @@ private fun ControlCenterRootPage(
             checked = edgeAutoHide,
             onCheckedChange = onToggleEdgeAutoHide,
         )
-        P2ToggleRow(
+        if (!state.hostMac) P2ToggleRow(
             title = if (s.isEn) "Native multi-touch" else "原生多点触控",
             subtitle = if (!state.hostSupportsMultiTouch) {
                 if (s.isEn) "Requires a supported Windows host and input permission" else "需要支持此功能的 Windows 被控端和输入权限"
@@ -4351,7 +4381,9 @@ private fun ControlCenterRootPage(
         P2NavRow(
             icon = Icons.Rounded.TouchApp,
             title = if (s.isEn) "Gesture & UI Guide" else "操作指南",
-            subtitle = if (s.isEn) "Touch gestures · keyboard · gamepad" else "手势说明 · 键盘自定义 · 手柄",
+            subtitle = if (state.hostMac) {
+                if (s.isEn) "Touch gestures · keyboard · Mac keys" else "手势说明 · 键盘自定义 · Mac 按键"
+            } else if (s.isEn) "Touch gestures · keyboard · gamepad" else "手势说明 · 键盘自定义 · 手柄",
             summary = if (state.touchMode == TouchMode.Direct) {
                 if (s.isEn) "Direct" else "直触"
             } else {
@@ -4377,7 +4409,7 @@ private fun ControlCenterDisplayPage(
     Column(modifier = Modifier.fillMaxWidth()) {
         val monitors = state.monitors
         val currentIndex = state.currentMonitorIndex
-        P2SubHeader(title = s.fsNavDisplayTitle, onBack = onBack)
+        P2SubHeader(title = if (state.hostMac) s.fsNavDisplayTitleMac else s.fsNavDisplayTitle, onBack = onBack)
         P2SectionLabel(s.fsAllDisplays)
 
         if (monitors.isEmpty()) {
@@ -4448,7 +4480,7 @@ private fun ControlCenterDisplayPage(
                         )
                     }
 
-                    if (m.isVirtual) {
+                    if (m.isVirtual && !state.hostMac) {
                         P2PillButton(
                             label = s.fsRemove,
                             danger = true,
@@ -4466,7 +4498,7 @@ private fun ControlCenterDisplayPage(
         }
 
         Spacer(modifier = Modifier.height(6.dp))
-        if (state.dpiMonitor != null) {
+        if (state.dpiMonitor != null && !state.hostMac) {
             MonitorDpiRow(
                 state = state,
                 onSet = onSetMonitorDpi,
@@ -4476,7 +4508,7 @@ private fun ControlCenterDisplayPage(
             Spacer(modifier = Modifier.height(6.dp))
         }
         // Full-width bottom "+ 新建虚拟屏" button
-        Box(
+        if (!state.hostMac) Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(36.dp)
@@ -4874,7 +4906,11 @@ private fun ControlCenterSecurityPage(
 
         P2ToggleRow(
             title = s.lockOnDisconnect,
-            subtitle = if (lockForced) s.fsPrivacyForcedLockSub else s.fsLockOnDiscNormalSub,
+            subtitle = when {
+                lockForced -> s.fsPrivacyForcedLockSub
+                state.hostMac -> s.fsLockOnDiscMacSub
+                else -> s.fsLockOnDiscNormalSub
+            },
             checked = state.vdisplayPref.lockOnDisconnect || lockForced,
             enabled = state.privacyAllowed && !lockForced,
             lockedBadge = if (lockForced) s.fsPrivacyLockedBadge else null,
@@ -4888,11 +4924,19 @@ private fun ControlCenterSecurityPage(
 
         P2MenuSep()
 
-        P2ActionRow(
-            title = s.fsSendCtrlAltDel,
-            trailingText = s.fsSecurityScreenHint,
-            onClick = onSendCtrlAltDel,
-        )
+        if (state.hostMac) {
+            P2ActionRow(
+                title = s.fsForceQuitMac,
+                trailingText = "⌥⌘Esc",
+                onClick = onSendCtrlAltDel,
+            )
+        } else {
+            P2ActionRow(
+                title = s.fsSendCtrlAltDel,
+                trailingText = s.fsSecurityScreenHint,
+                onClick = onSendCtrlAltDel,
+            )
+        }
         Spacer(modifier = Modifier.height(6.dp))
         P2ActionRow(
             title = s.fsDisconnectRemote,
