@@ -352,11 +352,11 @@ pub(super) fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look,
         items.push((
             ActionIconKind::GameMouse,
             tr("游戏鼠标", "Game mouse"),
-            Some(tr("释放：Ctrl+Alt+Shift+Z", "Release: Ctrl+Alt+Shift+Z")),
+            Some(window::game_mouse_how_to_leave()),
             MonAction::MoreGameMouse,
         ));
         items.push((ActionIconKind::SendSas, tr("Mac 快捷键", "Mac shortcuts"), Some(tr("切换应用等 ›", "App switcher… ›")), MonAction::MoreOpenMacKeys));
-        items.push((ActionIconKind::ForceQuit, tr("强制退出应用", "Force Quit"), Some("Ctrl+Alt+End"), MonAction::MoreSendSas));
+        items.push((ActionIconKind::ForceQuit, tr("强制退出应用", "Force Quit"), Some(mac_keys::FORCE_QUIT_PC), MonAction::MoreSendSas));
     }
     items.push((ActionIconKind::Terminal, tr("打开远程终端", "Open remote terminal"), Some("zsh"), MonAction::MoreTerminal));
     items.push((ActionIconKind::Guide, tr("使用指南", "User guide"), Some(tr("按键对应 ›", "Key map ›")), MonAction::MoreOpenGuide));
@@ -551,11 +551,12 @@ fn guide_layout(px: &dyn Fn(i32) -> i32, pal: &Pal) -> MonLayout {
     let f_xs = c.font(px(11), false);
     let pad = px(6);
     let map = mac_keys::key_map();
-    let shortcuts: [(&str, &str); 4] = [
+    let shortcuts: [(&str, &str); 5] = [
         (tr("释放键鼠（切回本机）", "Release mouse & keyboard"), "Ctrl+Alt+Shift+Z"),
+        (tr("退出游戏鼠标", "Leave game mouse"), tr("长按 Esc", "Hold Esc")),
         (tr("退出远程会话", "Close remote session"), "Ctrl+Alt+Shift+Q"),
         (tr("切换远端显示器", "Switch remote display"), "Ctrl+Alt+Shift+←/→/1-9"),
-        (tr("强制退出应用", "Force Quit"), "Ctrl+Alt+End"),
+        (tr("强制退出应用", "Force Quit"), tr("Ctrl+Alt+Esc 或 End", "Ctrl+Alt+Esc or End")),
     ];
     let tips: [&str; 3] = [
         tr("复制粘贴照常按 Ctrl+C / Ctrl+V", "Copy and paste: Ctrl+C / Ctrl+V as usual"),

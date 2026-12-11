@@ -7,7 +7,10 @@
 
 #![allow(dead_code)]
 
-use std::{ffi::c_void, time::Instant};
+use std::{
+    ffi::c_void,
+    time::{Duration, Instant},
+};
 
 use crate::{log, macsys::Rect};
 
@@ -47,6 +50,13 @@ const FLAG_ALTERNATE: u64 = 0x0008_0000;
 const FLAG_COMMAND: u64 = 0x0010_0000;
 const FLAG_NUMERIC_PAD: u64 = 0x0020_0000;
 const FLAG_SECONDARY_FN: u64 = 0x0080_0000;
+/// The modifier flags, with the left / right ones a keyboard sets as well.
+const MODIFIER_FLAGS: u64 = 0x00FF_0000 | 0x207F;
+
+/// How long a modifier is held before the next key goes down. A shortcut sent
+/// from a menu (or Force Quit for Ctrl+Alt+Del) arrives all at once, and macOS
+/// may not take ⌥⌘Esc for its system shortcut when the keys come together.
+const MOD_SETTLE: Duration = Duration::from_millis(30);
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
@@ -59,6 +69,7 @@ unsafe extern "C" {
     fn CGEventCreateScrollWheelEvent2(src: CGEventSourceRef, units: u32, count: u32, w1: i32, w2: i32, w3: i32) -> CGEventRef;
     fn CGEventKeyboardSetUnicodeString(e: CGEventRef, len: usize, s: *const u16);
     fn CGEventSetFlags(e: CGEventRef, flags: u64);
+    fn CGEventGetFlags(e: CGEventRef) -> u64;
     fn CGEventSetIntegerValueField(e: CGEventRef, field: u32, v: i64);
     fn CGEventSetDoubleValueField(e: CGEventRef, field: u32, v: f64);
     fn CGEventGetLocation(e: CGEventRef) -> CGPoint;
@@ -242,6 +253,26 @@ pub fn scan_to_mac(scan: u16) -> Option<u16> {
     })
 }
 
+/// The flag a keyboard sets for which of the two keys of a modifier is held.
+fn side_flag(mac_key: u16) -> u64 {
+    match mac_key {
+        0x3B => 0x0001,
+        0x38 => 0x0002,
+        0x3C => 0x0004,
+        0x37 => 0x0008,
+        0x36 => 0x0010,
+        0x3A => 0x0020,
+        0x3D => 0x0040,
+        0x3E => 0x2000,
+        _ => 0,
+    }
+}
+
+/// The modifier flags for these held Mac keys, as a keyboard sets them.
+fn flags_of(keys: &[u16]) -> u64 {
+    keys.iter().filter_map(|&k| modifier_of(k).map(|m| m.flag() | side_flag(k))).fold(0, |f, k| f | k)
+}
+
 fn modifier_of(mac_key: u16) -> Option<Mod> {
     match mac_key {
         0x38 | 0x3C => Some(Mod::Shift),
@@ -273,6 +304,8 @@ pub struct Injector {
     /// For double clicks: when and where the last press was, and its count.
     last_click: Option<(Instant, u8, (f64, f64), i64)>,
     pen_down: bool,
+    /// When a modifier last went down or up (`MOD_SETTLE`).
+    mod_changed: Option<Instant>,
 }
 
 unsafe impl Send for Injector {}
@@ -291,7 +324,16 @@ impl Injector {
             log!("input: this app may not control the Mac yet (System Settings > Privacy & Security > Accessibility)");
             crate::macsys::request_post_events();
         }
-        Injector { src, display, keys: Vec::new(), buttons: 0, pos: cursor_location(), last_click: None, pen_down: false }
+        Injector {
+            src,
+            display,
+            keys: Vec::new(),
+            buttons: 0,
+            pos: cursor_location(),
+            last_click: None,
+            pen_down: false,
+            mod_changed: None,
+        }
     }
 
     pub fn set_display(&mut self, display: Rect) {
@@ -299,13 +341,7 @@ impl Injector {
     }
 
     fn flags(&self) -> u64 {
-        let mut f = 0;
-        for &k in &self.keys {
-            if let Some(m) = modifier_of(k) {
-                f |= m.flag();
-            }
-        }
-        f
+        flags_of(&self.keys)
     }
 
     fn stream_to_desktop(&self, x: u16, y: u16) -> (f64, f64) {
@@ -472,6 +508,13 @@ impl Injector {
             log!("input: no Mac key for scan code 0x{scan:04x}");
             return;
         };
+        let modifier = modifier_of(mac).is_some();
+        if down && !modifier {
+            let wait = self.mod_changed.map_or(Duration::ZERO, |t| MOD_SETTLE.saturating_sub(t.elapsed()));
+            if !wait.is_zero() {
+                std::thread::sleep(wait);
+            }
+        }
         if down {
             if !self.keys.contains(&mac) {
                 self.keys.push(mac);
@@ -479,11 +522,18 @@ impl Injector {
         } else {
             self.keys.retain(|&k| k != mac);
         }
+        // A modifier's event is a "flags changed" one; its flags say which are held after it.
         let e = unsafe { CGEventCreateKeyboardEvent(self.src, mac, down) };
         if !e.is_null() {
-            unsafe { CGEventSetFlags(e, self.flags() | key_flags(mac)) };
+            unsafe {
+                let other = CGEventGetFlags(e) & !MODIFIER_FLAGS;
+                CGEventSetFlags(e, other | self.flags() | key_flags(mac));
+            }
         }
         post(e);
+        if modifier {
+            self.mod_changed = Some(Instant::now());
+        }
     }
 
     /// Text from the viewer's input method, typed as Unicode.
@@ -577,3 +627,18 @@ fn double_click_interval() -> f64 {
 }
 
 pub fn nudge() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modifier_flags_say_which_side_as_a_keyboard_does() {
+        // ⌥⌘ from a PC's left Alt and left Ctrl.
+        let held = [scan_to_mac(0x38).unwrap(), scan_to_mac(0x1D).unwrap()];
+        assert_eq!(flags_of(&held), FLAG_ALTERNATE | 0x20 | FLAG_COMMAND | 0x08);
+        assert_eq!(flags_of(&[0x36, 0x3E]), FLAG_COMMAND | 0x10 | FLAG_CONTROL | 0x2000);
+        assert_eq!(flags_of(&[0x35, 0x0C]), 0);
+        assert_eq!(flags_of(&held) & !MODIFIER_FLAGS, 0);
+    }
+}

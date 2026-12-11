@@ -60,6 +60,7 @@ use crate::{
 };
 
 pub(crate) mod game_mouse;
+mod notice;
 
 pub struct WindowState {
     pub ctrl: CtrlTx,
@@ -1763,7 +1764,7 @@ fn active_display_label() -> Option<String> {
 pub fn name() -> String {
     let base = STATE.get().map(|s| s.title.lock().unwrap().clone()).unwrap_or_default();
     if game_mouse::active() {
-        return format!("{base} · {}", crate::i18n::tr("游戏鼠标 · Ctrl+Alt+Shift+Z 释放", "Game mouse · Ctrl+Alt+Shift+Z releases"));
+        return format!("{base} · {}", game_mouse::how_to_leave());
     }
     if detached()
         && let Some(disp) = active_display_label()
@@ -1817,6 +1818,11 @@ fn show_title(hwnd: HWND) {
 pub fn monitors() -> (usize, usize) {
     let m = MONITORS.lock().unwrap();
     (m.0, m.1.len())
+}
+
+/// The keys that leave game mouse, in words.
+pub fn game_mouse_how_to_leave() -> &'static str {
+    game_mouse::how_to_leave()
 }
 
 /// Keyboard and mouse may go to the host (not watching only).
@@ -2350,6 +2356,12 @@ fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
         return false;
     }
     let down = kb.flags.0 & LLKHF_UP.0 == 0;
+    // Esc still goes to the host; held long enough, it also ends game mouse.
+    if kb.vkCode == u32::from(VK_ESCAPE.0) && game_mouse::esc_held(down, kb.time) {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_APP_GAME_MOUSE, WPARAM(4), LPARAM(0));
+        }
+    }
     let scan = event_scan(kb.vkCode, kb.scanCode, kb.flags.0 & LLKHF_EXTENDED.0 != 0);
     // Keys the hook swallows never reach this state, so it holds only what
     // the local system saw.
@@ -2925,6 +2937,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_APP_GAME_MOUSE => match wparam.0 {
             1 => game_mouse::start_manual(),
             2 | 3 => game_mouse::apply_hint(lparam.0 as u32, wparam.0 == 2),
+            4 => game_mouse::manual_release(),
             _ => game_mouse::reset("session/display reset"),
         },
         WM_APP_LOCK_KEYS => {

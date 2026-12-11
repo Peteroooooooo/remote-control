@@ -372,3 +372,36 @@ pub fn self_as_user(args: &str, _timeout: std::time::Duration) -> Result<Vec<u8>
     let out = Command::new(exe).args(args.split_whitespace()).output()?;
     Ok(out.stdout)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+
+    use super::*;
+
+    /// The shell a viewer gets (`serve_shell`): keys in, the screen out, the exit code.
+    #[test]
+    fn a_shell_on_a_pty_takes_keys_and_says_how_it_ended() {
+        let (pty, io) = Pty::spawn_with(false, Some("read line; echo \"got:$line\"; stty size; exit 3"), 100, 30).unwrap();
+        let mut output = io.output;
+        let (said, text) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut all = Vec::new();
+            let _ = output.read_to_end(&mut all);
+            let _ = said.send(String::from_utf8_lossy(&all).into_owned());
+        });
+        let mut input = io.input;
+        // A Windows console sends Enter as a carriage return.
+        input.write_all("hi 你好\r".as_bytes()).unwrap();
+        let (ended, code) = std::sync::mpsc::channel();
+        std::thread::spawn(move || ended.send(pty.wait()));
+        // One deadline for both: the shell ending and its output closing.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let left = || deadline.saturating_duration_since(std::time::Instant::now());
+        let code = code.recv_timeout(left()).expect("the shell did not end within 10 s");
+        assert_eq!(code, 3);
+        let text = text.recv_timeout(left()).expect("the shell's output did not close within 10 s");
+        assert!(text.contains("got:hi 你好"), "{text}");
+        assert!(text.contains("30 100"), "{text}");
+    }
+}

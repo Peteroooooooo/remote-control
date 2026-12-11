@@ -3260,8 +3260,9 @@ fn more_guide_layout(px: &dyn Fn(i32) -> i32, pal: &Pal) -> MonLayout {
     let f_xs = c.font(px(11), false);
     let pad = px(6);
 
-    let shortcuts: [(&str, &str); 4] = [
+    let shortcuts: [(&str, &str); 5] = [
         (tr("释放键鼠（切回本机）", "Release mouse & keyboard"), "Ctrl+Alt+Shift+Z"),
+        (tr("退出游戏鼠标", "Leave game mouse"), tr("长按 Esc", "Hold Esc")),
         (tr("退出远程会话", "Close remote session"), "Ctrl+Alt+Shift+Q"),
         (tr("切换远端显示器", "Switch remote display"), "Ctrl+Alt+Shift+←/→/1-9"),
         (tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del"), "Ctrl+Alt+End"),
@@ -3397,7 +3398,7 @@ fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &Pal)
         items.push((
             ActionIconKind::GameMouse,
             tr("游戏鼠标", "Game mouse"),
-            Some(tr("释放：Ctrl+Alt+Shift+Z", "Release: Ctrl+Alt+Shift+Z")),
+            Some(window::game_mouse_how_to_leave()),
             MonAction::MoreGameMouse,
         ));
     }
@@ -6419,6 +6420,8 @@ mod tests {
             assert!(hits.iter().any(|(a, _)| *a == want), "{want:?}");
         }
         assert!(!texts(&more).iter().any(|t| t.contains("Ctrl+Alt+Del") || t.contains("PowerShell")));
+        // Force Quit names the same keys here as in the shortcut list.
+        assert!(texts(&more).iter().any(|t| t == crate::mac_keys::FORCE_QUIT_PC));
 
         run_mon_action(&mut st, MonAction::MoreOpenMacKeys);
         let keys = more_menu_layout(&px, &st, &look, &PAL_DARK);
@@ -6427,13 +6430,14 @@ mod tests {
         let sends = hits.iter().filter(|(a, _)| matches!(a, MonAction::SendMacShortcut(_))).count();
         assert_eq!(sends, crate::mac_keys::SHORTCUTS.len());
         assert!(texts(&keys).iter().any(|t| t == "Ctrl+Tab"));
+        assert!(texts(&keys).iter().any(|t| t == crate::mac_keys::FORCE_QUIT_PC));
         run_mon_action(&mut st, MonAction::MoreBackFromMacKeys);
         assert!(!st.more_mac_keys);
 
         run_mon_action(&mut st, MonAction::MoreOpenGuide);
         let guide = texts(&more_menu_layout(&px, &st, &look, &PAL_DARK));
         assert!(guide.iter().any(|t| t == "Command"));
-        assert!(guide.iter().any(|t| t == "Ctrl+Alt+End"));
+        assert!(guide.iter().any(|t| t.starts_with(crate::mac_keys::FORCE_QUIT_PC) && t.ends_with("End")));
         // No Mac key symbols: the Windows UI font has none.
         assert!(!guide.iter().any(|t| t.contains(['⌘', '⌥', '⌃', '⇧'])));
     }
