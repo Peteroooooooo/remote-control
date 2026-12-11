@@ -579,14 +579,21 @@ fn main() -> Result<()> {
     if needs_parent_console() {
         attach_parent_console();
     }
+    let parsed = Cli::parse();
+    // The remote shell owns the console: a library's warning (a relay out of
+    // reach) would land in the middle of the remote prompt.
+    let console_is_remote = matches!(parsed.cmd, Some(Cmd::Shell { .. }));
     let level = std::env::var("RUST_LOG")
         .ok()
         .and_then(|s| s.parse::<tracing_subscriber::filter::LevelFilter>().ok())
-        .unwrap_or(tracing_subscriber::filter::LevelFilter::WARN);
+        .unwrap_or(if console_is_remote {
+            tracing_subscriber::filter::LevelFilter::OFF
+        } else {
+            tracing_subscriber::filter::LevelFilter::WARN
+        });
     tracing_subscriber::fmt().with_max_level(level).init();
     stats::now_us();
     setup_process();
-    let parsed = Cli::parse();
     let cmd = parsed.cmd.unwrap_or(Cmd::Lobby(Default::default()));
     match cmd {
         Cmd::Lobby(a) => {

@@ -1147,8 +1147,9 @@ async fn try_connect_pooled(id: iroh::EndpointId, open: &Open) -> Result<Option<
                 let is_v2 = payload.starts_with(READY_V2);
                 return Ok(Some(Transport::Pooled(PooledSession { send, recv, is_v2 })));
             }
+            // `\r`: the shell's console is raw (no carriage return at a line end).
             Ok(Some((WAITING, _))) => eprintln!(
-                "{}",
+                "{}\r",
                 tr(
                     "等对方在弹窗里点【允许控制】……",
                     "Waiting for the remote user to click \"Allow Control\" in the popup...",
@@ -1315,8 +1316,9 @@ pub async fn connect(id: iroh::EndpointId, mut open: Open) -> Result<Session> {
                 let is_v2 = payload.starts_with(READY_V2);
                 return Ok(Session { ep, conn, send, recv, is_v2 });
             }
+            // `\r`: the shell's console is raw (no carriage return at a line end).
             Ok(Some((WAITING, _))) => eprintln!(
-                "{}",
+                "{}\r",
                 tr(
                     "等对方在弹窗里点【允许控制】……",
                     "Waiting for the remote user to click \"Allow Control\" in the popup...",

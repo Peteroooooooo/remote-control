@@ -371,28 +371,74 @@ fn ax_window(pid: i32, frame: &CGRect, title: &str) -> Option<Cf> {
     }
 }
 
+/// Makes app `pid` the active app, with its front window only:
+/// `SetFrontProcessWithOptions`, looked up at run time (deprecated, but unlike
+/// `NSRunningApplication::activate` it works from an app in the background).
+fn set_front_process(pid: i32) -> bool {
+    #[repr(C)]
+    struct Psn {
+        high: u32,
+        low: u32,
+    }
+    const FRONT_WINDOW_ONLY: u32 = 1;
+    unsafe {
+        let get = libc::dlsym(libc::RTLD_DEFAULT, c"GetProcessForPID".as_ptr());
+        let set = libc::dlsym(libc::RTLD_DEFAULT, c"SetFrontProcessWithOptions".as_ptr());
+        if get.is_null() || set.is_null() {
+            return false;
+        }
+        let get: extern "C" fn(i32, *mut Psn) -> i32 = std::mem::transmute(get);
+        let set: extern "C" fn(*const Psn, u32) -> i32 = std::mem::transmute(set);
+        let mut psn = Psn { high: 0, low: 0 };
+        get(pid, &mut psn) == 0 && set(&psn, FRONT_WINDOW_ONLY) == 0
+    }
+}
+
+/// Brings the window and its app to the front. Since macOS 14 only the active
+/// app may activate another (`activate` from the background is ignored), and
+/// the host is in the background unless its consent dialog was just clicked,
+/// so the window is raised first, then its app made frontmost by the process
+/// manager or, failing that, through the Accessibility API.
 pub fn bring_to_front(hwnd: u64) -> bool {
     let Some(w) = windows(Some(hwnd as u32)).into_iter().find(|w| w.id as u64 == hwnd) else {
         return false;
     };
-    let activated = autoreleasepool(|_| {
-        NSRunningApplication::runningApplicationWithProcessIdentifier(w.pid)
-            .is_some_and(|app| app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows))
-    });
-    if let Some(ax) = ax_window(w.pid, &w.frame, &w.title) {
+    let ax = ax_window(w.pid, &w.frame, &w.title);
+    let raise = cf_str("AXRaise");
+    if let Some(ax) = &ax {
         if ax_bool(ax.ptr(), "AXMinimized") == Some(true) {
             ax_set_bool(ax.ptr(), "AXMinimized", false);
         }
-        let raise = cf_str("AXRaise");
+        ax_set_bool(ax.ptr(), "AXMain", true);
         unsafe { AXUIElementPerformAction(ax.ptr(), raise.ptr()) };
     }
-    activated
+    let front = set_front_process(w.pid) || {
+        let app = Cf(unsafe { AXUIElementCreateApplication(w.pid) });
+        !app.is_null() && {
+            unsafe { AXUIElementSetMessagingTimeout(app.ptr(), AX_TIMEOUT_S) };
+            ax_set_bool(app.ptr(), "AXFrontmost", true)
+        }
+    };
+    let front = front
+        || autoreleasepool(|_| {
+            NSRunningApplication::runningApplicationWithProcessIdentifier(w.pid)
+                .is_some_and(|app| app.activateWithOptions(NSApplicationActivationOptions::empty()))
+        });
+    // Activation may bring another of the app's windows along; this one goes on top.
+    if let Some(ax) = &ax {
+        unsafe { AXUIElementPerformAction(ax.ptr(), raise.ptr()) };
+    }
+    front
 }
 
-/// Brings the window forward; the display it is on.
+/// Brings the window forward; the display it is on. Unlike Windows, the
+/// display is still given when its app would not come to the front: the window
+/// itself has been raised, and the viewer should show the display it is on.
 pub fn focus_window_only(hwnd: u64, monitors: &[MonitorDesc]) -> Option<u8> {
     let w = windows(Some(hwnd as u32)).into_iter().find(|w| w.id as u64 == hwnd)?;
-    bring_to_front(hwnd);
+    if !bring_to_front(hwnd) {
+        crate::log!("focus window {hwnd:#x}: {} (pid {}) did not come to the front", w.owner, w.pid);
+    }
     Some(monitor_of(&w.frame, monitors).0)
 }
 

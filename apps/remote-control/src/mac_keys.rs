@@ -11,6 +11,10 @@ const WIN: u16 = 0xE05B;
 const ALT: u16 = 0x38;
 const SHIFT: u16 = 0x2A;
 
+/// Force Quit (⌥⌘Esc) on a PC keyboard. A viewer's Ctrl+Alt+Del (Ctrl+Alt+End
+/// in the Windows viewer) sends it too: a Mac host takes it as Force Quit.
+pub const FORCE_QUIT_PC: &str = "Ctrl+Alt+Esc";
+
 pub struct Shortcut {
     zh: &'static str,
     en: &'static str,
@@ -38,7 +42,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     Shortcut { zh: "右边的桌面", en: "Desktop on the right", mac: "⌃→", pc: "Win+→", scans: &[WIN, 0xE04D] },
     Shortcut { zh: "切换输入法", en: "Input source", mac: "⌃Space", pc: "Win+Space", scans: &[WIN, 0x39] },
     Shortcut { zh: "截屏与录屏", en: "Screenshot", mac: "⇧⌘5", pc: "Ctrl+Shift+5", scans: &[SHIFT, CTRL, 0x06] },
-    Shortcut { zh: "强制退出应用", en: "Force Quit", mac: "⌥⌘Esc", pc: "Ctrl+Alt+Esc", scans: &[ALT, CTRL, 0x01] },
+    Shortcut { zh: "强制退出应用", en: "Force Quit", mac: "⌥⌘Esc", pc: FORCE_QUIT_PC, scans: &[ALT, CTRL, 0x01] },
 ];
 
 /// Which PC key is which Mac key (`mac/inject.rs`), in words: the Windows
