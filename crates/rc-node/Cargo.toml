@@ -7,7 +7,6 @@ publish.workspace = true
 [dependencies]
 anyhow = "1.0.104"
 iroh-base = { version = "1.4.1", default-features = false, features = ["key"] }
-rc-ident = { path = "../rc-ident" }
 rc-net = { path = "../rc-net" }
 rc-proto = { path = "../rc-proto" }
 serde = { version = "1", features = ["derive"] }

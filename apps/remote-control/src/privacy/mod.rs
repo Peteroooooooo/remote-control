@@ -74,7 +74,7 @@ use driver::{
     private_virtual_metrics,
 };
 pub(crate) use popout::{
-    CreateDisplayPolicy, LayoutNotReady, PrivatePopoutNeedsGrant, begin_privacy_switch,
+    LayoutNotReady, PrivatePopoutNeedsGrant, begin_privacy_switch,
     evaluate_create_display_policy, private_sibling_allowed, should_cancel_grace,
 };
 use popout::pending_source;
