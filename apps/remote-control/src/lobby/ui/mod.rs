@@ -242,15 +242,15 @@ struct QrPop {
 pub struct App {
     pub(super) hwnd: HWND,
     pub(super) b: Backend,
-    pub(super) page: Page,
+    page: Page,
     pub(super) paste: String,
     pub(super) copied: Option<Instant>,
-    pub(super) qr: Option<QrPop>,
-    pub(super) toasts: Vec<Toast>,
+    qr: Option<QrPop>,
+    toasts: Vec<Toast>,
     pub(super) next_id: u64,
     /// The node's notice already shown.
     pub(super) seen_notice: Option<String>,
-    pub(super) cards: Cards,
+    cards: Cards,
     /// 「以后」 on the banner saying so, until the window closes.
     pub(super) update_later: bool,
     /// 「不再提示」 on the Windows transparency-effects banner (also persisted in settings).
@@ -261,7 +261,7 @@ pub struct App {
     pub(super) renaming: Option<(EndpointId, String)>,
     /// The unreachable device whose explanation is open.
     pub(super) why: Option<EndpointId>,
-    pub(super) confirm: Option<Confirm>,
+    confirm: Option<Confirm>,
     /// The name in the settings while it is edited.
     pub(super) name: String,
     pub(super) saved: Option<Instant>,
@@ -271,12 +271,12 @@ pub struct App {
     pub(super) page_anim: Option<Instant>,
     pub(super) scroll_to_dev: Option<EndpointId>,
     pub(super) highlight_dev: Option<(EndpointId, Instant)>,
-    pub(super) scroll_to_settings: Option<SettingsTarget>,
-    pub(super) highlight_settings: Option<(SettingsTarget, Instant)>,
+    scroll_to_settings: Option<SettingsTarget>,
+    highlight_settings: Option<(SettingsTarget, Instant)>,
     pub(super) focus_name: bool,
     pub(super) skill_state: crate::term::SkillState,
-    pub(super) self_update: SelfUpdate,
-    pub(super) net_check: NetCheck,
+    self_update: SelfUpdate,
+    net_check: NetCheck,
     /// 只被控 in this frame's snapshot: no way of controlling other devices.
     pub(super) host_only: bool,
     /// 远程运维与批量部署 UI 开关（默认隐藏，通过 `remote-control set fleet on` 开启）。
@@ -291,10 +291,10 @@ pub struct App {
     pub(super) theme_diy_open: bool,
     pub(super) theme_save_due: Option<(theme::ThemeAxes, Instant)>,
     pub(super) hosting_active: bool,
-    pub(super) remote_cfg: Option<RemoteConfigModal>,
+    remote_cfg: Option<RemoteConfigModal>,
     pub(super) remote_cfg_generation: u64,
-    pub(super) admin_events: Arc<Mutex<Vec<RemoteAdminEvent>>>,
-    pub(super) deploy_opts: DeployExportOpts,
+    admin_events: Arc<Mutex<Vec<RemoteAdminEvent>>>,
+    deploy_opts: DeployExportOpts,
 }
 
 /// `hidden`: started at sign-in, with only the icon in the tray.

@@ -14,17 +14,19 @@ mod protocol;
 mod shell;
 
 pub use cli::{
-    CP_HELP, CpCliOpts, EXEC_HELP, ExecCliOpts, SkillState, cp, cp_with_opts, exec, exec_with_opts,
-    install_skill, parse_region, shot, skill_state, truncate_output, ui, uninstall_skill, windows,
+    CP_HELP, CpCliOpts, EXEC_HELP, ExecCliOpts, SkillState, cp_with_opts, exec_with_opts,
+    install_skill, shot, skill_state, ui, uninstall_skill, windows,
 };
-pub use client::{PooledSession, Session, Transport, connect, connect_session, devices, find};
+pub use client::devices;
 pub use host::{ServeOutcome, serve};
+pub use protocol::{ALPN, ERROR, OPEN, Open, WAITING, What, encode_hex_32, frame, read_frame, read_frame_io, write_frame, write_frame_io};
+#[cfg(test)]
+pub use cli::truncate_output;
+#[cfg(test)]
 pub use protocol::{
-    ALPN, DATA, DIR, DONE, END, ERROR, EXIT, EXIT_TIMEOUT, FILE, FLAG_DETACH, FLAG_ELEVATED,
-    FLAG_SCRIPT_STDIN, Fields, Frame, INPUT, INPUT_END, OPEN, OUTPUT, Open, READY, READY_V2,
-    RESIZE, SCRIPT, SCRIPT_END, STDERR, TIMEOUT, WAITING, What, decode_hex_32, encode_hex_32,
-    frame, glob_match, matches_exclude, read_frame, read_frame_io, recv_tree, recv_tree_limited,
-    resize, send_tree, send_tree_filtered, write_frame, write_frame_io,
+    EXIT, EXIT_TIMEOUT, FLAG_DETACH, FLAG_ELEVATED, FLAG_SCRIPT_STDIN, Fields, Frame, INPUT_END,
+    OUTPUT, READY, READY_V2, SCRIPT, SCRIPT_END, STDERR, TIMEOUT, decode_hex_32, glob_match,
+    matches_exclude, recv_tree_limited, send_tree_filtered,
 };
 pub use shell::{open_for_session, open_window, set_session, shell};
 

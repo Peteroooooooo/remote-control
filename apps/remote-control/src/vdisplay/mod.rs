@@ -23,19 +23,16 @@ mod tests;
 pub use config::{
     DEFAULT_HEIGHT, DEFAULT_HZ, DEFAULT_WIDTH, DisplayKind, DisplaySource, DriverState,
     MAX_HZ, MAX_LONG_SIDE, MAX_SHORT_SIDE, MAX_VIRTUAL_DISPLAYS, MIN_HZ, MIN_LONG_SIDE,
-    MIN_SHORT_SIDE, PersistentConfig, SavedPersistentDisplay, TEMP_GRACE_DURATION,
-    VirtualDisplayInfo, config_path, derive_persistent_guid, derive_remote_guid, guid_to_string,
+    MIN_SHORT_SIDE, PersistentConfig, SavedPersistentDisplay, VirtualDisplayInfo, config_path,
     validate_spec,
 };
 pub use manager::VirtualDisplayManager;
-pub use reconcile::{ReconcileReport, RestoreOutcome};
+pub use reconcile::RestoreOutcome;
 
-pub(crate) use driver::sudo_ping;
 #[cfg(test)]
 pub(crate) use topology::find_dropped_before_targets;
 pub(crate) use topology::{
-    ActivePath, DisplayModeInfo, DisplayMove, LayoutPlan, TargetKey, VirtualDisplayChange,
-    activate_inactive_target, active_mode_matches, build_restore_dropped_paths,
-    list_active_paths, list_active_paths_result, patch_ccd_modes_for_layout, plan_display_layout,
-    plan_other_hz_restores, turn_off_woken_flags,
+    ActivePath, DisplayModeInfo, TargetKey, activate_inactive_target, active_mode_matches,
+    build_restore_dropped_paths, list_active_paths, list_active_paths_result, plan_display_layout,
+    turn_off_woken_flags,
 };
