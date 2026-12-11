@@ -32,7 +32,7 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use tokio::sync::mpsc::UnboundedSender;
 use windows::Win32::{
-    Foundation::RECT,
+    Foundation::{E_ACCESSDENIED, LUID, RECT},
     Graphics::{
         Direct3D11::{
             D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_FLAG, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE,
@@ -41,7 +41,7 @@ use windows::Win32::{
         },
         Dxgi::{
             Common::{DXGI_FORMAT_AYUV, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
-            IDXGIOutput1,
+            DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_UNSUPPORTED, IDXGIOutput1,
         },
     },
     System::{
@@ -581,6 +581,7 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
     let mut quirks = RateQuirks::default();
     let mut auto = AutoSize::default();
     let mut cached_gpu: Option<Gpu> = None;
+    let mut previous_desktop = None;
     // The capture agent between captures, moved to the next target instead of
     // starting a new one (another display: about 0.2 s sooner).
     let mut parked: Option<crate::wgc::Agent> = None;
@@ -590,7 +591,7 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
     while !sh.stop.load(Ordering::Relaxed) {
         let generation = sh.output.generation();
         if generation != previous { parked = None; previous = generation; }
-        match run_once(cfg, &tx, &sh, &info, &mut quirks, &mut auto, &mut cached_gpu, &mut parked, generation) {
+        match run_once(cfg, &tx, &sh, &info, &mut quirks, &mut auto, &mut cached_gpu, &mut previous_desktop, &mut parked, generation) {
             _ if !sh.output.permits(generation) => { primary_unavail_retries = 0; }
             Ok(()) => {
                 last_err.clear();
@@ -647,11 +648,8 @@ struct RateQuirks {
     /// Suppress DXGI FP16 capture for this `(desktop_name, display_device_name)`
     /// after `AcquireNextFrame` delivered SDR frames on an HDR output.
     dxgi_no_fp16_for: Option<(Option<String>, String)>,
-    /// Fall back to GDI `BitBlt` for this `(desktop_name, display_device_name)`
-    /// after DXGI desktop duplication delivered no initial frame despite wake
-    /// nudges (e.g. static Winlogon / post-RDP disconnect). Automatically
-    /// clears as soon as the desktop or display changes (e.g. back to Default).
-    dxgi_gdi_fallback_for: Option<(Option<String>, String)>,
+    /// A hardware encoder that failed before its first output is skipped until capture reopens.
+    failed_encoders: Vec<LUID>,
 }
 
 /// After WGC fails, how long to capture with DXGI before trying it again.
@@ -676,6 +674,7 @@ fn open_capture(
     desktop: Option<&str>,
     quirks: &mut RateQuirks,
     prev: Option<crate::wgc::Agent>,
+    exact: bool,
 ) -> Result<Capture> {
     let users_desktop = desktop.is_none_or(|d| d.eq_ignore_ascii_case("Default"));
     let display_name = crate::capture::device_name(output).unwrap_or_default();
@@ -683,29 +682,26 @@ fn open_capture(
     if quirks.dxgi_no_fp16_for.as_ref() != Some(&key) {
         quirks.dxgi_no_fp16_for = None;
     }
-    if quirks.dxgi_gdi_fallback_for.as_ref() != Some(&key) {
-        quirks.dxgi_gdi_fallback_for = None;
-    }
-    if quirks.dxgi_gdi_fallback_for.as_ref() == Some(&key) {
-        match Capture::gdi(output) {
-            Ok(c) => return Ok(c),
-            Err(e) => {
-                log!("GDI fallback open failed: {e:#}; staying on DXGI duplication");
-                quirks.dxgi_gdi_fallback_for = None;
-            }
-        }
-    }
+    if allow_gdi(exact, gpu.is_warp, None) { return Capture::gdi(output); }
     if users_desktop && quirks.wgc_after.is_none_or(|t| Instant::now() >= t) {
         let r = if desktop.is_some() { Capture::agent(gpu, output, prev) } else { Capture::wgc(gpu, output) };
         match r {
             Ok(c) => return Ok(c),
+            Err(e) if protected_error(&e) => return Err(capture_error(exact, e)),
             Err(e) => {
                 log!("WGC: {e:#}; DXGI duplication for at least {} s", WGC_RETRY.as_secs());
                 quirks.wgc_after = Some(Instant::now() + WGC_RETRY);
             }
         }
     }
-    Capture::dxgi_with_hdr(gpu, output, allow_dxgi_fp16(users_desktop, &key, quirks.dxgi_no_fp16_for.as_ref()))
+    match Capture::dxgi_with_hdr(gpu, output, allow_dxgi_fp16(users_desktop, &key, quirks.dxgi_no_fp16_for.as_ref())) {
+        Ok(cap) => Ok(cap),
+        Err(e) if e.downcast_ref::<windows::core::Error>().is_some_and(|e| allow_gdi(exact, false, Some(e.code()))) => {
+            log!("desktop duplication unsupported: {e:#}; using GDI");
+            Capture::gdi(output)
+        }
+        Err(e) => Err(capture_error(exact, e)),
+    }
 }
 
 /// Whether this graphics card encodes HEVC 4:4:4 from AYUV and can make the
@@ -920,7 +916,22 @@ fn should_readback_nv12(cached: Option<(usize, u64)>, slot: usize, slot_gen: u64
     slot_gen == 0 || cached != Some((slot, slot_gen))
 }
 
+#[derive(Debug)]
+struct SourceReadback;
+impl std::fmt::Display for SourceReadback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Map cross-GPU source NV12") }
+}
+
 impl EncodeBridge {
+    fn reject_first(&self, gpu: &Gpu, failed: &mut Vec<LUID>) -> bool {
+        failed.push(match self {
+            Self::Direct => gpu.luid,
+            Self::CrossGpu { alt_gpu, .. } => alt_gpu.luid,
+            Self::Software { .. } => return false,
+        });
+        true
+    }
+
     fn tag(&self) -> String {
         match self {
             EncodeBridge::Direct => String::new(),
@@ -978,7 +989,7 @@ impl EncodeBridge {
                         let mut src_map = D3D11_MAPPED_SUBRESOURCE::default();
                         gpu.ctx
                             .Map(&*src_staging, 0, D3D11_MAP_READ, 0, Some(&mut src_map))
-                            .context("Map cross-GPU src staging")?;
+                            .context(SourceReadback)?;
                         let mut dst_map = D3D11_MAPPED_SUBRESOURCE::default();
                         let map_dst = alt_gpu.ctx.Map(&*dst_staging, 0, D3D11_MAP_WRITE, 0, Some(&mut dst_map));
                         match map_dst {
@@ -1053,16 +1064,17 @@ fn open_encoder_with_fallback(
         let enc = new_hw_encoder(gpu, w, h, fps, cfg, quirks, bitrate, true)?;
         return Ok((enc, EncodeBridge::Direct, (w, h)));
     }
-    let primary_err = match new_hw_encoder(gpu, w, h, fps, cfg, quirks, bitrate, false) {
-        Ok(enc) => {
-            let pic_size = enc.preferred_input_size().unwrap_or((w, h));
-            return Ok((enc, EncodeBridge::Direct, pic_size));
+    if !gpu.is_warp && !quirks.failed_encoders.contains(&gpu.luid) {
+        match new_hw_encoder(gpu, w, h, fps, cfg, quirks, bitrate, false) {
+            Ok(enc) => {
+                let pic_size = enc.preferred_input_size().unwrap_or((w, h));
+                return Ok((enc, EncodeBridge::Direct, pic_size));
+            }
+            Err(e) => log!("hardware encoder on {} failed: {e:#}", gpu.name),
         }
-        Err(e) => e,
-    };
-
-    log!("hardware encoder on {} failed ({primary_err:#}); trying fallback adapters", gpu.name);
-    for adapter in Gpu::fallback_hardware_adapters(gpu.luid) {
+    }
+    for adapter in Gpu::fallback_hardware_adapters(gpu.target_luid) {
+        if unsafe { adapter.GetDesc1() }.is_ok_and(|d| quirks.failed_encoders.contains(&d.AdapterLuid)) { continue; }
         let alt_gpu = match Gpu::new(adapter) {
             Ok(g) => g,
             Err(e) => {
@@ -1078,8 +1090,8 @@ fn open_encoder_with_fallback(
             }
         };
         let (pic_w, pic_h) = enc.preferred_input_size().unwrap_or((w, h));
+        let src_staging = nv12_staging_texture(gpu, pic_w, pic_h, D3D11_CPU_ACCESS_READ)?;
         let bridge_res = (|| -> Result<EncodeBridge> {
-            let src_staging = nv12_staging_texture(gpu, pic_w, pic_h, D3D11_CPU_ACCESS_READ)?;
             let dst_staging = nv12_staging_texture(&alt_gpu, pic_w, pic_h, D3D11_CPU_ACCESS_WRITE)?;
             let dst_pics = (0..PIC_RING)
                 .map(|_| yuv_texture(&alt_gpu, pic_w, pic_h, false))
@@ -1116,7 +1128,7 @@ fn open_encoder_with_fallback(
                 (w, h),
             ))
         }
-        Err(sw_err) => Err(primary_err.context(format!("all hardware and software encoders failed (software: {sw_err:#})"))),
+        Err(e) => Err(e.context("no hardware or software encoder available")),
     }
 }
 
@@ -1140,6 +1152,7 @@ fn run_once(
     quirks: &mut RateQuirks,
     auto: &mut AutoSize,
     cached_gpu: &mut Option<Gpu>,
+    previous_desktop: &mut Option<String>,
     parked: &mut Option<crate::wgc::Agent>,
     generation: u64,
 ) -> Result<()> {
@@ -1152,6 +1165,10 @@ fn run_once(
     }
     // Service mode: capture the desktop that is shown now (see desktop.rs).
     let desktop = crate::desktop::follow()?;
+    if *previous_desktop != desktop {
+        if cached_gpu.as_ref().is_some_and(|g| g.is_warp) { *cached_gpu = None; }
+        previous_desktop.clone_from(&desktop);
+    }
     let (output, rect, bind_receipt) = crate::monitors::open_with_gpu(&sh.monitors, cached_gpu)?;
     let gpu = cached_gpu.as_ref().expect("gpu initialized by open_with_gpu");
     let display_name = crate::capture::device_name(&output).unwrap_or_default();
@@ -1160,6 +1177,7 @@ fn run_once(
     let _ = info.send(crate::monitors::message(&sh.monitors));
     sh.target_window_changed.store(false, Ordering::Release);
     let target_hwnd = sh.target_window.load(Ordering::Acquire);
+    let exact = sh.monitors.requires_exact_output() || sh.monitors.needs_output_bound_capture();
     let mut cap = if sh.monitors.needs_output_bound_capture() {
         // A service's WGC helper resolves a GDI name in another process. For a
         // newly eligible private sibling use only the already checked output
@@ -1170,11 +1188,11 @@ fn run_once(
         let dxgi = || Capture::dxgi_with_hdr(gpu, &output,
             allow_dxgi_fp16(users_desktop, &key, quirks.dxgi_no_fp16_for.as_ref()));
         let opened = if users_desktop && quirks.wgc_after.is_none_or(|t| Instant::now() >= t) {
-            Capture::wgc(gpu, &output).or_else(|_| dxgi())
+            Capture::wgc(gpu, &output).or_else(|e| if protected_error(&e) { Err(e) } else { dxgi() })
         } else { dxgi() };
         opened.map_err(|e| {
             log!("private pop-out: output-bound capture unavailable for {display_name}: {e:#}");
-            e.context(ExactCaptureUnavailable).context(crate::monitors::DisplayUnavailable)
+            capture_error(true, e)
         })?
     } else if target_hwnd != 0 && desktop.as_deref().is_none_or(|d| d.eq_ignore_ascii_case("Default")) {
         if crate::winlist::is_window_capturable(target_hwnd) {
@@ -1191,30 +1209,31 @@ fn run_once(
                     log!("streaming single window 0x{target_hwnd:x} ({}x{})", c.width, c.height);
                     c
                 }
+                Err(e) if protected_error(&e) => return Err(capture_error(exact, e)),
                 Err(e) => {
                     log!("single-window WGC 0x{target_hwnd:x} failed: {e:#}; falling back to full display");
                     sh.target_window.store(0, Ordering::Release);
-                    open_capture(gpu, &output, desktop.as_deref(), quirks, parked.take())?
+                    open_capture(gpu, &output, desktop.as_deref(), quirks, parked.take(), exact)?
                 }
             }
         } else {
             log!("target window 0x{target_hwnd:x} is no longer capturable; falling back to full display");
             sh.target_window.store(0, Ordering::Release);
-            open_capture(gpu, &output, desktop.as_deref(), quirks, parked.take())?
+            open_capture(gpu, &output, desktop.as_deref(), quirks, parked.take(), exact)?
         }
     } else {
-        open_capture(gpu, &output, desktop.as_deref(), quirks, parked.take())?
+        open_capture(gpu, &output, desktop.as_deref(), quirks, parked.take(), exact)?
     };
     // GDI captures a rectangle on the combined desktop, not a display-bound
     // surface. A layout change could put another monitor in that rectangle.
-    if cap.is_gdi() && sh.monitors.requires_exact_output() {
-        quirks.dxgi_gdi_fallback_for = None;
+    if cap.is_gdi() && (sh.monitors.requires_exact_output() || sh.monitors.needs_output_bound_capture()) {
         return Err(crate::monitors::DisplayUnavailable.into());
     }
     // This receipt belongs to the exact DXGI output opened above, not the newest menu click.
     if let Some(bound) = bind_receipt && !sh.monitors.confirm_handoff(&bound, &display_name)? {
         return Ok(());
     }
+    quirks.failed_encoders.clear();
     while !sh.stop.load(Ordering::Relaxed) && sh.output.permits(generation) {
         if let Next::Capture = stream(cfg, tx, sh, info, quirks, auto, gpu, &mut cap, desktop.as_deref(), &display_name, generation)? {
             break;
@@ -1270,7 +1289,7 @@ fn stream(
     let ((w, h), fps) = auto.pick(quality, full, full_fps);
     tx.configure(fps, max_bps as f64);
     // The shader that makes the 4:4:4 picture does not turn it.
-    let mut can444 = cfg.viewer444 && !quirks.no_hevc && !quirks.no_444 && cap.rotation == 0 && can_encode_444(gpu);
+    let mut can444 = !gpu.is_warp && !quirks.failed_encoders.contains(&gpu.luid) && cfg.viewer444 && !quirks.no_hevc && !quirks.no_444 && cap.rotation == 0 && can_encode_444(gpu);
     let yuv444 = can444 && quality.yuv444;
     // Mid-session (another picture) at the rate the link carries, not the
     // highest: the encoder's first frame is a key frame.
@@ -1574,16 +1593,7 @@ fn stream(
                         if s1 == 0 || s2 == 0 {
                             log!("nudge SendInput retry partial/failed: sent=({s1}, {s2}), last_err={err}");
                         }
-                    } else if cap.is_dxgi() && should_fallback_dxgi_to_gdi(sh.monitors.requires_exact_output(), elapsed) {
-                        let diag_note = cap.dxgi_diag().map_or_else(String::new, |d| {
-                            format!(
-                                " (dxgi timeouts={}, zero_present={}, mouse_only={}, zero_accum={})",
-                                d.wait_timeouts, d.zero_present_ok, d.mouse_only_updates, d.zero_accumulated
-                            )
-                        });
-                        log!("no initial DXGI frame after 2.5 s{diag_note}; falling back to GDI BitBlt");
-                        quirks.dxgi_gdi_fallback_for = Some((desktop.map(str::to_owned), display_name.to_owned()));
-                        return Ok(Next::Capture);
+
                     } else if !cap.is_gdi() && elapsed >= Duration::from_secs(4) {
                         log!("no initial frame after 4 s; reopening capture");
                         return Ok(Next::Capture);
@@ -1819,6 +1829,7 @@ fn stream(
                 }
                 continue;
             }
+            Err(err) if err.is::<SourceReadback>() || gpu.device_removed_reason().is_some() => return Err(err),
             Err(err) if enc.yuv444 => {
                 log!("4:4:4 encoder failed ({err:#}); 4:2:0 from now on");
                 quirks.no_444 = true;
@@ -1826,7 +1837,7 @@ fn stream(
             }
             Err(err) if enc.format == Codec::Hevc => {
                 quirks.hevc_failures += 1;
-                if quirks.hevc_failures < HEVC_TRIES {
+                if frames != 0 && quirks.hevc_failures < HEVC_TRIES {
                     log!("HEVC encoder failed ({err:#}); trying a new HEVC encoder");
                 } else {
                     log!("HEVC encoder failed ({err:#}); using H.264 from now on");
@@ -1838,7 +1849,14 @@ fn stream(
                 inflight = None;
                 let prev_bitrate = enc.bitrate;
                 let init_bitrate = if quirks.dies { prev_bitrate } else { max_bps };
-                enc = bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, init_bitrate, false)?;
+                drop(enc);
+                enc = match bridge.rebuild_encoder(gpu, w, h, fps, &cfg, quirks, init_bitrate, false) {
+                    Err(e) if frames == 0 && bridge.reject_first(gpu, &mut quirks.failed_encoders) => {
+                        log!("same-adapter H.264 initialization failed ({e:#}); trying the next encoder");
+                        return Ok(Next::Picture);
+                    }
+                    r => r?,
+                };
                 if !quirks.dies && prev_bitrate < max_bps {
                     enc.set_bitrate(prev_bitrate);
                 }
@@ -1850,6 +1868,10 @@ fn stream(
                     pending = Some(frame_meta.shown_at);
                 }
                 continue;
+            }
+            Err(err) if frames == 0 && bridge.reject_first(gpu, &mut quirks.failed_encoders) => {
+                log!("{}{} failed before first output ({err:#}); trying the next encoder", enc.name, bridge.tag());
+                return Ok(Next::Picture);
             }
             // Not QSV: it takes rate changes in place (a failed reset keeps the
             // old rate), so its errors, such as one slow frame's sync timeout,
@@ -1946,13 +1968,120 @@ fn should_change(current: u32, wanted: u32, since_last: Duration, expensive: boo
     (ratio < 0.8 && since_last >= Duration::from_secs(1)) || (ratio > 1.25 && since_last >= Duration::from_secs(3))
 }
 
-fn should_fallback_dxgi_to_gdi(requires_exact_output: bool, elapsed: Duration) -> bool {
-    !requires_exact_output && elapsed >= Duration::from_millis(2500)
+fn allow_gdi(exact: bool, warp: bool, error: Option<windows::core::HRESULT>) -> bool {
+    !exact && (error == Some(DXGI_ERROR_UNSUPPORTED) || (warp && error.is_none()))
+}
+
+fn capture_error(exact: bool, e: anyhow::Error) -> anyhow::Error {
+    if exact && !matches!(e.downcast_ref::<windows::core::Error>().map(|e| e.code()), Some(DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET)) {
+        e.context(ExactCaptureUnavailable).context(crate::monitors::DisplayUnavailable)
+    } else { e }
+}
+
+fn protected_error(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref::<windows::core::Error>().map(|e| e.code()),
+        Some(E_ACCESSDENIED | DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use super::*;
+    fn assert_four_corners(
+        gpu: &Gpu, enc: &mut Encoder, bridge: &mut EncodeBridge, (w, h): (u32, u32), padded: (u32, u32),
+    ) -> Result<()> {
+        use crate::{capture::bgra_texture, decode::Decoder, nv12::ToNv12, torgb::ToRgb};
+        let colors = [[24u8, 32, 218, 255], [28, 208, 32, 255], [216, 32, 25, 255], [35, 201, 215, 255]];
+        let pixels: Vec<[u8; 4]> = (0..w*h).map(|i| colors[(i%w >= w/2) as usize + 2*(i/w >= h/2) as usize]).collect();
+        let src = bgra_texture(gpu, w, h, 0)?;
+        unsafe { gpu.ctx.UpdateSubresource(&src, 0, None, pixels.as_ptr().cast(), w*4, 0) };
+        let yuv = nv12_texture(gpu, padded.0, padded.1)?;
+        let convert = ToNv12::new_with_hdr(gpu, (w,h), 1.0)?;
+        convert.run(gpu, &convert.make_views(gpu, &src, &yuv)?);
+        let mut dec = Decoder::new_software(gpu, w, h, Codec::H264)?;
+        let start = Instant::now();
+        let pic = loop {
+            anyhow::ensure!(start.elapsed() < Duration::from_secs(5), "no decoded first picture");
+            let output = if bridge.has_pending_output(enc) { bridge.poll_output(enc, ENCODE_TIMEOUT)? }
+                else { bridge.encode(gpu, enc, &yuv, 0, 1, ENCODE_TIMEOUT)? };
+            if let Some(frame) = output && let Some(pic) = dec.decode(&frame.data)? { break pic; }
+        };
+        let rgb = bgra_texture(gpu, w, h, 0)?;
+        let mut rtv = None;
+        unsafe { gpu.device.CreateRenderTargetView(&rgb, None, Some(&mut rtv))?; }
+        let rect = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
+        ToRgb::new(gpu)?.draw(gpu, &pic, (w,h), &rtv.unwrap(), rect)?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { rgb.GetDesc(&mut desc); }
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        unsafe {
+            let mut read = None;
+            gpu.device.CreateTexture2D(&desc, None, Some(&mut read))?;
+            let read = read.unwrap();
+            gpu.ctx.CopyResource(&read, &rgb);
+            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+            gpu.ctx.Map(&read, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+            let got = std::array::from_fn::<[u8;4],4,_>(|i| {
+                let (x, y) = (w/4 + (i as u32 % 2)*w/2, h/4 + (i as u32 / 2)*h/2);
+                *map.pData.byte_add((y*map.RowPitch + 4*x) as usize).cast::<[u8;4]>()
+            });
+            gpu.ctx.Unmap(&read, 0);
+            for (got, want) in got.iter().zip(colors) {
+                assert!((0..3).all(|c| got[c].abs_diff(want[c]) < 40), "wrong corner at {w}x{h}: {got:?} vs {want:?}");
+            }
+        }
+        Ok(())
+    }
+
+    fn h264_test_config() -> PipeConfig {
+        PipeConfig { max_fps: 30, max_bps: None, max_width: 0, enc: EncOptions::default(), hevc: false, viewer444: false }
+    }
+
+    #[test]
+    fn warp_h264_four_corners_survive_size_change() -> Result<()> {
+        let gpu = Gpu::warp()?;
+        let mut quirks = RateQuirks::default();
+        for adapter in Gpu::fallback_hardware_adapters(gpu.target_luid) {
+            quirks.failed_encoders.push(unsafe { adapter.GetDesc1()? }.AdapterLuid);
+        }
+        for size in [(320,192), (192,320)] {
+            let (mut enc, mut bridge, padded) =
+                open_encoder_with_fallback(&gpu, size.0, size.1, 30, &h264_test_config(), &quirks, 2_000_000, false)?;
+            assert!(matches!(bridge, EncodeBridge::Software { .. }));
+            assert_four_corners(&gpu, &mut enc, &mut bridge, size, padded)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cross_adapter_first_picture_and_rejected_target_fall_back_to_software() -> Result<()> {
+        let gpu = Gpu::warp()?;
+        if Gpu::fallback_hardware_adapters(gpu.target_luid).is_empty() {
+            eprintln!("SKIP cross-adapter hardware: no independent hardware adapter"); return Ok(());
+        }
+        let size = (320,192);
+        let mut quirks = RateQuirks::default();
+        loop {
+            let (mut enc, mut bridge, padded) =
+                open_encoder_with_fallback(&gpu, size.0, size.1, 30, &h264_test_config(), &quirks, 2_000_000, false)?;
+            if matches!(bridge, EncodeBridge::Software { .. }) {
+                anyhow::ensure!(!quirks.failed_encoders.is_empty(), "hardware adapters present but no H.264 bridge opened");
+                assert_four_corners(&gpu, &mut enc, &mut bridge, size, padded)?;
+                break;
+            }
+            assert!(matches!(bridge, EncodeBridge::CrossGpu { .. }));
+            eprintln!("testing {}", bridge.tag());
+            assert_four_corners(&gpu, &mut enc, &mut bridge, size, padded)?;
+            // This MFT rejects DXGI texture input, so the real bridge returns a target-side error.
+            let mut reject = Encoder::new_software(size.0, size.1, 30, 2_000_000)?;
+            let nv12 = nv12_texture(&gpu, padded.0, padded.1)?;
+            let err = bridge.encode(&gpu, &mut reject, &nv12, 0, 2, ENCODE_TIMEOUT).err().expect("target rejected texture");
+            assert!(!err.is::<SourceReadback>(), "target rejection misclassified as source readback: {err:#}");
+            assert!(bridge.reject_first(&gpu, &mut quirks.failed_encoders));
+        }
+        Ok(())
+    }
 
     #[test]
     fn a_slow_link_streams_a_smaller_picture() {
@@ -2307,15 +2436,16 @@ mod tests {
     }
 
     #[test]
-    fn should_fallback_dxgi_to_gdi_blocks_exact_output_sessions() {
-        assert!(!super::should_fallback_dxgi_to_gdi(false, Duration::from_millis(0)));
-        assert!(!super::should_fallback_dxgi_to_gdi(false, Duration::from_millis(2499)));
-        assert!(super::should_fallback_dxgi_to_gdi(false, Duration::from_millis(2500)));
-        assert!(super::should_fallback_dxgi_to_gdi(false, Duration::from_secs(5)));
-
-        assert!(!super::should_fallback_dxgi_to_gdi(true, Duration::from_millis(0)));
-        assert!(!super::should_fallback_dxgi_to_gdi(true, Duration::from_millis(2499)));
-        assert!(!super::should_fallback_dxgi_to_gdi(true, Duration::from_millis(2500)));
-        assert!(!super::should_fallback_dxgi_to_gdi(true, Duration::from_secs(10)));
+    fn gdi_is_only_allowed_for_unrestricted_warp_or_unsupported_duplication() {
+        use super::*;
+        for warp in [false, true] {
+            assert!(allow_gdi(false, warp, Some(DXGI_ERROR_UNSUPPORTED)));
+            for code in [E_ACCESSDENIED, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET] {
+                assert!(!allow_gdi(false, warp, Some(code)));
+            }
+            for code in [None, Some(DXGI_ERROR_UNSUPPORTED)] { assert!(!allow_gdi(true, warp, code)); }
+        }
+        assert!(allow_gdi(false, true, None));
+        assert!(!allow_gdi(false, false, None));
     }
 }

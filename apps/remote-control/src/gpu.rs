@@ -59,28 +59,37 @@ pub struct Gpu {
     pub ctx: ID3D11DeviceContext,
     pub adapter: IDXGIAdapter1,
     pub luid: LUID,
+    pub target_luid: LUID,
     pub name: String,
+    pub is_warp: bool,
 }
 
 impl Gpu {
-    /// A device on `adapter` that video encoders, decoders and the video
-    /// processor can use from several threads.
+    /// A multithreaded device on `adapter`; media operations probe their own support.
     pub fn new(adapter: IDXGIAdapter1) -> Result<Gpu> {
         unsafe {
-            let mut device = None;
-            let mut ctx = None;
-            D3D11CreateDevice(
-                &adapter,
-                D3D_DRIVER_TYPE_UNKNOWN,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut ctx),
-            )
-            .context("D3D11CreateDevice")?;
+            let create = |flags| {
+                let mut device = None;
+                let mut ctx = None;
+                D3D11CreateDevice(
+                    &adapter,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    HMODULE::default(),
+                    flags,
+                    Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut ctx),
+                )?;
+                Ok::<_, windows::core::Error>((device, ctx))
+            };
+            let (device, ctx) = create(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
+                .or_else(|e| {
+                    crate::log!("D3D11 video device unavailable ({e}); retrying BGRA on the same adapter");
+                    create(D3D11_CREATE_DEVICE_BGRA_SUPPORT)
+                })
+                .context("D3D11CreateDevice")?;
             let device: ID3D11Device = device.context("no device")?;
             let ctx = ctx.context("no context")?;
             let _ = device.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
@@ -92,8 +101,18 @@ impl Gpu {
             let desc = adapter.GetDesc1()?;
             let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
             let name = String::from_utf16_lossy(&desc.Description[..len]);
-            Ok(Gpu { device, ctx, adapter, luid: desc.AdapterLuid, name })
+            Ok(Gpu { device, ctx, adapter, luid: desc.AdapterLuid, target_luid: desc.AdapterLuid, name, is_warp: false })
         }
+    }
+
+    pub fn new_or_warp(adapter: IDXGIAdapter1) -> Result<Gpu> {
+        let target_luid = unsafe { adapter.GetDesc1()? }.AdapterLuid;
+        Self::new(adapter).or_else(|err| {
+            crate::log!("D3D11 target device unavailable ({err:#}); falling back to WARP");
+            let mut gpu = Self::warp().with_context(|| format!("target adapter failed: {err:#}"))?;
+            gpu.target_luid = target_luid;
+            Ok(gpu)
+        })
     }
 
     /// The adapter that drives the main display (the one at desktop 0,0), and that output.
@@ -150,7 +169,7 @@ impl Gpu {
             let desc = adapter.GetDesc1()?;
             let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
             let name = format!("{} (WARP)", String::from_utf16_lossy(&desc.Description[..len]));
-            Ok(Gpu { device, ctx, adapter, luid: desc.AdapterLuid, name })
+            Ok(Gpu { device, ctx, adapter, luid: desc.AdapterLuid, target_luid: desc.AdapterLuid, name, is_warp: true })
         }
     }
 
