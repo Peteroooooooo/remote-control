@@ -4,9 +4,10 @@
 #![allow(dead_code)]
 
 use std::{
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, LazyLock, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -51,6 +52,7 @@ impl WindowState {
 
 pub(crate) static STATE: OnceLock<Arc<WindowState>> = OnceLock::new();
 
+static SESSION_MONITOR_DPI: LazyLock<Mutex<HashMap<String,u16>>> = LazyLock::new(Mutex::default);
 static HAS_FRAME: AtomicBool = AtomicBool::new(false);
 static HOST_CURSOR: Mutex<Option<(u16, u16)>> = Mutex::new(None);
 static HOST_CURSOR_DIRTY: AtomicBool = AtomicBool::new(false);
@@ -65,7 +67,9 @@ static PRIVACY_ALLOWED: AtomicBool = AtomicBool::new(true);
 static PRIVACY_ERR: Mutex<Option<String>> = Mutex::new(None);
 static PRIVACY_REQUEST: Mutex<Option<(bool, Instant)>> = Mutex::new(None);
 static MONITORS: Mutex<(usize, Vec<MonitorDesc>)> = Mutex::new((0, Vec::new()));
-static REMOTE_WINDOWS: Mutex<Vec<WindowDesc>> = Mutex::new(Vec::new());
+// A row token is only valid for the particular list from which it was built.
+static REMOTE_WINDOWS: Mutex<(u64, Vec<WindowDesc>)> = Mutex::new((0, Vec::new()));
+static CLOSING_DISPLAYS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
 
 /// The host's cursor shapes by id, and the one in use (`None`: hidden).
 #[derive(Default)]
@@ -141,6 +145,8 @@ pub fn vdriver_status() -> (u8, String) {
 }
 
 pub fn set_vdisplay_error(msg: String) {
+    // The protocol has no per-screen error ID; on an error allow an explicit retry.
+    CLOSING_DISPLAYS.lock().unwrap().clear();
     *VDISP_ERR.lock().unwrap() = Some(msg);
     crate::toolbar::refresh();
 }
@@ -203,6 +209,20 @@ pub fn request_privacy_screen(on: bool) {
     }
 }
 
+pub fn clear_privacy_error() {
+    *PRIVACY_ERR.lock().unwrap() = None;
+}
+
+pub fn try_send_ctrl(msg: Msg) -> bool {
+    STATE.get().is_some_and(|s| !s.closed.load(Ordering::Acquire) && s.ctrl.send(msg).is_ok())
+}
+
+pub fn move_window_to_monitor(hwnd: u64, monitor: usize) {
+    if input() && hwnd != 0 && monitor <= u8::MAX as usize {
+        send_ctrl(Msg::MoveWindowToMonitor { hwnd, monitor: monitor as u8 });
+    }
+}
+
 pub fn send_ctrl(msg: Msg) {
     if let Some(s) = STATE.get() {
         let _ = s.ctrl.send(msg);
@@ -223,34 +243,93 @@ pub fn monitors_list() -> (usize, Vec<MonitorDesc>) {
 }
 
 pub fn set_remote_windows(list: Vec<WindowDesc>) {
-    *REMOTE_WINDOWS.lock().unwrap() = list;
+    {
+        let mut snapshot = REMOTE_WINDOWS.lock().unwrap();
+        snapshot.0 = snapshot.0.wrapping_add(1);
+        snapshot.1 = list;
+    }
     crate::toolbar::refresh();
 }
 
 pub fn remote_windows() -> Vec<WindowDesc> {
-    REMOTE_WINDOWS.lock().unwrap().clone()
+    REMOTE_WINDOWS.lock().unwrap().1.clone()
+}
+
+pub(crate) fn remote_windows_revision() -> u64 {
+    REMOTE_WINDOWS.lock().unwrap().0
+}
+
+pub(crate) fn remote_windows_since(baseline: u64) -> Option<(u64, Vec<WindowDesc>)> {
+    let snapshot = REMOTE_WINDOWS.lock().unwrap();
+    (snapshot.0 != baseline).then(|| (snapshot.0, snapshot.1.clone()))
+}
+
+pub(crate) fn closing_displays() -> HashSet<String> {
+    CLOSING_DISPLAYS.lock().unwrap().clone()
+}
+
+pub(crate) fn request_close_virtual(id: &str) {
+    if id.is_empty() || !input() || crate::quality::host_mac() || is_closed() {
+        return;
+    }
+    let (current, monitors) = monitors_list();
+    if !monitors.iter().any(|m| m.is_virtual && m.id == id)
+        || pending_privacy().is_some()
+        || (privacy_screen() && (!other_displays_selectable(&monitors) || monitors.get(current).is_none_or(|m| m.id == id)))
+    {
+        return;
+    }
+    if !CLOSING_DISPLAYS.lock().unwrap().insert(id.to_owned()) {
+        return;
+    }
+    clear_vdisplay_error();
+    if !try_send_ctrl(Msg::VirtualDisplayClose { id: id.to_owned() }) {
+        CLOSING_DISPLAYS.lock().unwrap().remove(id);
+        *VDISP_ERR.lock().unwrap() = Some(crate::i18n::tr(
+            "连接已断开，未发送关闭请求", "Disconnected; display closure was not sent",
+        ).into());
+    }
+    crate::toolbar::refresh();
 }
 
 pub fn request_remote_windows(on: bool) {
     send_ctrl(Msg::WatchWindows { mode: if on { WIN_WATCH_LIST } else { WIN_WATCH_OFF } });
 }
 
+/// Other screens are selectable during privacy only when both ends allow a
+/// private switch and the advertised list consists exclusively of virtual screens.
+pub(crate) fn other_displays_selectable(list: &[MonitorDesc]) -> bool {
+    pending_privacy().is_none()
+        && (!privacy_screen()
+            || (input() && privacy_allowed() && crate::view::HOST_PRIVATE_SWITCH.load(Ordering::Acquire)
+                && !list.is_empty() && list.iter().all(|m| m.is_virtual)))
+}
+
 pub fn select_monitor_index(index: usize) {
-    let id_to_save = MONITORS.lock().unwrap().1.get(index).map(|m| m.id.clone());
-    if let (Some(dev), Some(id)) = (crate::quality::current_device_id(), id_to_save) {
-        crate::quality::save_vdisp_pref(&dev, |p| p.last_display_id = id);
+    let (current, list) = monitors_list();
+    if index == current || index > u8::MAX as usize || list.get(index).is_none()
+        || !other_displays_selectable(&list)
+    {
+        return;
     }
-    send_ctrl(Msg::SelectMonitor { index: index.min(255) as u8 });
+    // Wait for a host-reported selection rather than persisting a request that might fail.
+    let _ = try_send_ctrl(Msg::SelectMonitor { index: index as u8 });
+}
+
+fn remember_reported_monitor(pref: &mut crate::quality::VdisplayPref, m: &MonitorDesc) {
+    if !m.id.is_empty() && (!pref.auto_privacy || m.is_virtual || pref.last_display_id.is_empty()) {
+        m.id.clone_into(&mut pref.last_display_id);
+    }
 }
 
 /// The host sent its display list (any thread, also before the window exists).
 pub fn set_monitors(current: usize, list: &[MonitorDesc]) {
     *MONITORS.lock().unwrap() = (current, list.to_vec());
+    CLOSING_DISPLAYS.lock().unwrap().retain(|id| list.iter().any(|m| m.is_virtual && &m.id == id));
     if !list.is_empty() {
         NO_DISPLAY.store(false, Ordering::SeqCst);
         if let (Some(dev), Some(m)) = (crate::quality::current_device_id(), list.get(current)) {
-            let id = m.id.clone();
-            crate::quality::save_vdisp_pref(&dev, |p| p.last_display_id = id);
+            crate::quality::save_vdisp_pref(&dev, |p| remember_reported_monitor(p, m));
         }
     }
     crate::toolbar::refresh();
@@ -362,7 +441,128 @@ pub(crate) fn supports_dpi(m: &MonitorDesc, dpi: u16) -> bool {
         && crate::proto::DPI_SCALE_STEPS.contains(&dpi)
 }
 
-pub fn reset_session_monitor_dpi() {}
+pub fn reset_session_monitor_dpi() {
+    SESSION_MONITOR_DPI.lock().unwrap().clear();
+}
+
+pub(crate) fn active_monitor_dpi(monitor_id: &str, pref: &crate::quality::VdisplayPref) -> u16 {
+    if let Some(&dpi) = SESSION_MONITOR_DPI.lock().unwrap().get(monitor_id) {
+        return dpi;
+    }
+    if pref.remember_monitor_dpi {
+        pref.monitor_dpi.get(monitor_id).copied().unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+fn apply_set_monitor_dpi(
+    sess: &mut HashMap<String, u16>,
+    pref: &mut crate::quality::VdisplayPref,
+    monitor_id: &str,
+    dpi_percent: u16,
+) {
+    if dpi_percent == 0 {
+        sess.remove(monitor_id);
+        pref.monitor_dpi.remove(monitor_id);
+    } else {
+        sess.insert(monitor_id.to_string(), dpi_percent);
+        if pref.remember_monitor_dpi {
+            pref.monitor_dpi.insert(monitor_id.to_string(), dpi_percent);
+        }
+    }
+}
+
+fn apply_toggle_remember_monitor_dpi(
+    sess: &mut HashMap<String, u16>,
+    pref: &mut crate::quality::VdisplayPref,
+    next_on: bool,
+) {
+    pref.remember_monitor_dpi = next_on;
+    if next_on {
+        for (id, &dpi) in sess.iter() {
+            if dpi != 0 {
+                pref.monitor_dpi.insert(id.clone(), dpi);
+            }
+        }
+    } else {
+        for (id, &dpi) in &pref.monitor_dpi {
+            if dpi != 0 {
+                sess.entry(id.clone()).or_insert(dpi);
+            }
+        }
+        pref.monitor_dpi.clear();
+    }
+}
+
+pub fn toggle_remember_monitor_dpi() -> bool {
+    let Some(dev) = crate::quality::current_device_id() else {
+        return false;
+    };
+    let mut next_on = false;
+    let mut sess = SESSION_MONITOR_DPI.lock().unwrap();
+    crate::quality::save_vdisp_pref(&dev, |p| {
+        next_on = !p.remember_monitor_dpi;
+        apply_toggle_remember_monitor_dpi(&mut sess, p, next_on);
+    });
+    drop(sess);
+    crate::toolbar::refresh();
+    next_on
+}
+
+pub fn set_monitor_dpi(monitor_id: String, dpi_percent: u16) {
+    if !input() { return; }
+    let mirrored = {
+        let (idx, list) = &*MONITORS.lock().unwrap();
+        let Some(m) = list.get(*idx).filter(|m| m.id == monitor_id) else { return };
+        if dpi_percent != 0 && !supports_dpi(m, dpi_percent) { return; }
+        m.dpi_min_percent == 0
+    };
+    let Some(dev) = crate::quality::current_device_id() else { return };
+    let mut sess = SESSION_MONITOR_DPI.lock().unwrap();
+    crate::quality::save_vdisp_pref(&dev, |p| {
+        apply_set_monitor_dpi(&mut sess, p, &monitor_id, dpi_percent);
+    });
+    drop(sess);
+    if dpi_percent != 0 || !mirrored {
+        send_ctrl(Msg::SetMonitorDpi { monitor_id, dpi_percent });
+    }
+}
+
+#[cfg(test)]
+mod dpi_tests {
+    use super::*;
+
+    #[test]
+    fn transient_physical_display_does_not_replace_remembered_choice() {
+        let mut pref = crate::quality::VdisplayPref::default();
+        pref.auto_privacy = true;
+        pref.last_display_id = "previous".into();
+        let mut monitor = MonitorDesc { id: "screen".into(), ..Default::default() };
+        remember_reported_monitor(&mut pref, &monitor);
+        assert_eq!(pref.last_display_id, "previous");
+        monitor.is_virtual = true;
+        remember_reported_monitor(&mut pref, &monitor);
+        assert_eq!(pref.last_display_id, "screen");
+    }
+
+    #[test]
+    fn remembering_and_restoring_preserve_session_override() {
+        let mut session = HashMap::new();
+        let mut pref = crate::quality::VdisplayPref::default();
+        apply_toggle_remember_monitor_dpi(&mut session, &mut pref, false);
+        apply_set_monitor_dpi(&mut session, &mut pref, "a", 125);
+        assert!(pref.monitor_dpi.is_empty());
+        apply_toggle_remember_monitor_dpi(&mut session, &mut pref, true);
+        assert_eq!(pref.monitor_dpi.get("a"), Some(&125));
+        pref.monitor_dpi.insert("b".into(), 150);
+        apply_toggle_remember_monitor_dpi(&mut session, &mut pref, false);
+        assert_eq!(session.get("b"), Some(&150));
+        assert!(pref.monitor_dpi.is_empty());
+        apply_set_monitor_dpi(&mut session, &mut pref, "b", 0);
+        assert!(!session.contains_key("b"));
+    }
+}
 
 // Things the Mac viewer does not do, so it never asks for them in its hello
 // (`view.rs`): virtual display memory, lock-key sync, pop-out windows.

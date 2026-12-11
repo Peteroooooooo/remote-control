@@ -9,7 +9,7 @@
 #![allow(dead_code)]
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::VecDeque,
     ffi::c_void,
     sync::{
@@ -18,9 +18,13 @@ use std::{
     },
 };
 
+#[path = "session_menu.rs"]
+mod session_menu;
+use session_menu::{Action, Row};
+
 use anyhow::{Result, bail};
 use objc2::{
-    AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::{Retained, autoreleasepool},
     runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel},
     sel,
@@ -28,9 +32,11 @@ use objc2::{
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSControlStateValueOff, NSControlStateValueOn, NSCursor,
     NSEvent, NSEventMask, NSEventModifierFlags, NSImage, NSMenu, NSMenuItem, NSMenuItemValidation, NSResponder,
-    NSScreen, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSScreen, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSApplicationPresentationOptions,
+    NSAlert, NSMenuDelegate, NSMenuToolbarItem, NSToolbar, NSToolbarDelegate, NSToolbarDisplayMode,
+    NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem, NSToolbarItemIdentifier, NSWindowToolbarStyle,
 };
-use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSNotification, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSArray, NSDate, NSDefaultRunLoopMode, NSNotification, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::{CALayer, CATransaction, kCAGravityResizeAspect};
 
 use crate::{
@@ -94,8 +100,6 @@ struct Ui {
     window: Retained<NSWindow>,
     view: Retained<PictureView>,
     target: Retained<Target>,
-    displays: Retained<NSMenu>,
-    menus: HostMenus,
     /// What `menus` were last set up for (None: not yet).
     menus_mac: Option<bool>,
     cursor: Option<Retained<NSCursor>>,
@@ -105,6 +109,7 @@ struct Ui {
 /// Session menu items that depend on the host: a PC gets Ctrl+Alt+Del and
 /// "⌘ acts as Ctrl", a Mac gets its shortcuts (which this Mac would keep for
 /// itself if typed).
+#[derive(Clone)]
 struct HostMenus {
     pc_only: Vec<Retained<NSMenuItem>>,
     mac_only: Vec<Retained<NSMenuItem>>,
@@ -400,7 +405,13 @@ define_class!(
 
         #[unsafe(method(resetCursorRects))]
         fn reset_cursor_rects(&self) {
-            let cursor = UI.with_borrow(|ui| ui.as_ref().and_then(|u| u.cursor.clone()));
+            let cursor = UI.with(|cell| match cell.try_borrow() {
+                Ok(ui) => ui.as_ref().and_then(|u| u.cursor.clone()),
+                Err(_) => {
+                    CURSOR_DIRTY.store(true, Ordering::Relaxed);
+                    None
+                }
+            });
             if let Some(c) = cursor {
                 self.addCursorRect_cursor(self.bounds(), &c);
             }
@@ -434,6 +445,418 @@ impl PictureView {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Panel {
+    Status,
+    Displays,
+    Picture,
+    Sound,
+    Pull,
+}
+
+impl Panel {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Status => tr("连接信息", "Connection Info"),
+            Self::Displays => tr("显示器", "Displays"),
+            Self::Picture => tr("画面", "Picture"),
+            Self::Sound => tr("声音", "Sound"),
+            Self::Pull => tr("拉窗口到当前屏", "Move Window to This Display"),
+        }
+    }
+}
+
+// Commands retain typed, immutable row values instead of indexing a stale snapshot.
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "RcSessionMenuCommand"]
+    #[ivars = Action]
+    struct Command;
+    unsafe impl NSObjectProtocol for Command {}
+);
+
+#[derive(Default)]
+struct TargetState {
+    sessions: RefCell<Vec<HostMenus>>,
+    badge: RefCell<Option<Retained<NSToolbarItem>>>,
+    watching: Cell<bool>,
+    window_baseline: Cell<Option<u64>>,
+}
+
+fn privacy_status() -> session_menu::PrivacyStatus {
+    session_menu::privacy_status(session_menu::PrivacyState {
+        input: window::input(),
+        allowed: window::privacy_allowed(),
+        pending: window::pending_privacy(),
+        on: window::privacy_screen(),
+        mac: crate::quality::host_mac(),
+        driver: window::vdriver_status().0,
+    })
+}
+
+/// Tags of the rows under "Privacy Screen" in a session menu (found again by
+/// tag, also in a copy AppKit makes of a toolbar menu).
+const PRIVACY_NOTE_TAG: isize = 0x5243_0100;
+const PRIVACY_INSTALL_TAG: isize = 0x5243_0101;
+/// The "Privacy Screen" item's tag: what clicking it asks for, as shown when the
+/// menu opened (the state may change before the click).
+const PRIVACY_TURN_ON: isize = 1;
+const PRIVACY_TURN_OFF: isize = 2;
+
+fn update_privacy_rows(menu: &NSMenu) {
+    let status = privacy_status();
+    if let Some(note) = menu.itemWithTag(PRIVACY_NOTE_TAG) {
+        note.setTitle(&NSString::from_str(status.note));
+    }
+    if let Some(install) = menu.itemWithTag(PRIVACY_INSTALL_TAG) {
+        if let Some(title) = status.install {
+            install.setTitle(&NSString::from_str(title));
+        }
+        install.setHidden(status.install.is_none());
+    }
+}
+
+/// Asks a Windows host to install its virtual display driver (as the Windows
+/// viewer's "Install driver" button does).
+fn install_driver() {
+    if window::is_closed()
+        || crate::quality::host_mac()
+        || !window::input()
+        || matches!(window::vdriver_status().0, crate::proto::VDRIVER_INSTALLED | crate::proto::VDRIVER_INSTALLING)
+    {
+        return;
+    }
+    window::clear_vdisplay_error();
+    window::send_ctrl(Msg::VirtualDisplayDriverInstall);
+}
+
+// Preserve identity across language changes and AppKit's toolbar overflow copies:
+// a private disabled, hidden item carries the stable tag along with the copied rows.
+fn panel_tag(panel: Panel) -> isize {
+    0x5243_0000 + panel as isize
+}
+
+fn panel_kind(menu: &NSMenu) -> Option<Panel> {
+    [Panel::Status, Panel::Displays, Panel::Picture, Panel::Sound, Panel::Pull]
+        .into_iter()
+        .find(|panel| menu.itemWithTag(panel_tag(*panel)).is_some())
+}
+
+fn add_panel_tag(mtm: MainThreadMarker, menu: &NSMenu, kind: Panel) {
+    let marker = item(mtm, "", None, "", None);
+    marker.setTag(panel_tag(kind));
+    marker.setEnabled(false);
+    marker.setHidden(true);
+    menu.addItem(&marker);
+}
+
+fn dynamic_menu(mtm: MainThreadMarker, target: &Target, kind: Panel) -> Retained<NSMenu> {
+    let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(kind.title()));
+    menu.setAutoenablesItems(false);
+    add_panel_tag(mtm, &menu, kind);
+    menu.setDelegate(Some(ProtocolObject::from_ref(target)));
+    // AppKit treats an entirely empty submenu as disabled before asking its delegate.
+    let placeholder = item(mtm, kind.title(), None, "", None);
+    placeholder.setEnabled(false);
+    menu.addItem(&placeholder);
+    menu
+}
+
+fn add_rows(mtm: MainThreadMarker, dst: &NSMenu, target: &Target, rows: Vec<Row>) {
+    for row in rows {
+        match row {
+            Row::Note(text) => {
+                let it = item(mtm, &text, None, "", None);
+                it.setEnabled(false);
+                dst.addItem(&it);
+            }
+            Row::Option { title, action, checked, enabled } => {
+                let this = Command::alloc(mtm).set_ivars(action);
+                let command: Retained<Command> = unsafe { msg_send![super(this), init] };
+                let it = item(mtm, &title, Some(sel!(applySessionChoice:)), "", Some(target));
+                // SAFETY: Command is an NSObject, retained by this item for its lifetime.
+                unsafe { it.setRepresentedObject(Some(&command)) };
+                it.setState(if checked { NSControlStateValueOn } else { NSControlStateValueOff });
+                it.setEnabled(enabled);
+                dst.addItem(&it);
+            }
+            Row::Group(title, children) => {
+                let submenu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(&title));
+                submenu.setAutoenablesItems(false);
+                add_rows(mtm, &submenu, target, children);
+                let it = item(mtm, &title, None, "", None);
+                it.setSubmenu(Some(&submenu));
+                dst.addItem(&it);
+            }
+            Row::Pull => {
+                let it = item(mtm, Panel::Pull.title(), None, "", None);
+                it.setSubmenu(Some(&dynamic_menu(mtm, target, Panel::Pull)));
+                dst.addItem(&it);
+            }
+        }
+    }
+}
+
+fn panel_rows(kind: Panel, window_baseline: Option<u64>) -> Vec<Row> {
+    use crate::{audio::config as audio, quality};
+    match kind {
+        Panel::Picture => {
+            let stream = quality::streaming();
+            let sharp = stream.as_ref().is_some_and(|(_, s)| s.can444);
+            let footer = stream.map_or_else(
+                || tr("等对方发来画面…", "Waiting for remote display…").into(),
+                |((w, h), s)| {
+                    format!(
+                        "{} {w}×{h} · {} fps · {} {:.1} Mbps",
+                        tr("现在", "Now"),
+                        s.fps,
+                        tr("最高", "max"),
+                        s.max_kbps as f64 / 1000.,
+                    )
+                },
+            );
+            session_menu::picture(quality::choice(), sharp, quality::line_offered(), footer)
+        }
+        Panel::Sound => {
+            let c = audio::choice();
+            let footer = if !c.enabled {
+                tr("未传回本机", "Remote audio off").into()
+            } else {
+                format!(
+                    "{} · {} · {:.1} kHz",
+                    if c.lossless { "PCM" } else { "Opus" },
+                    if c.channels == 1 { tr("单声道", "Mono") } else { tr("立体声", "Stereo") },
+                    audio::active_rate_hz() as f64 / 1000.,
+                )
+            };
+            let footer = if audio::host_muted() {
+                format!("{footer} · {}", tr("对方已静音", "Host muted"))
+            } else {
+                footer
+            };
+            session_menu::sound(c, audio::display_volume(), audio::display_host_volume(), window::input(), footer)
+        }
+        Panel::Status => {
+            let i = crate::toolbar::info();
+            let title = if i.badge.is_empty() { tr("连接信息", "Connection Info").into() } else { i.badge };
+            let mut rows = vec![Row::Note(title)];
+            rows.extend(i.rows.into_iter().map(|(k, v)| Row::Note(format!("{k}   {v}"))));
+            if let Some(why) = i.closed {
+                rows.push(Row::Note(why));
+            }
+            rows
+        }
+        Panel::Pull => {
+            let (idx, list) = window::monitors_list();
+            let Some((revision, windows)) = window_baseline.and_then(window::remote_windows_since) else {
+                return vec![Row::Note(tr("正在获取窗口…", "Loading windows…").into())];
+            };
+            let mut rows = if window::input() {
+                session_menu::pull(idx, &list, &windows, revision)
+            } else {
+                vec![]
+            };
+            if rows.is_empty() {
+                rows.push(Row::Note(tr("暂无可移动的窗口", "No Windows Available").into()));
+            }
+            rows
+        }
+        Panel::Displays => {
+            let (current, list) = window::monitors_list();
+            let pref = quality::current_device_id().map(|d| quality::vdisp_pref(&d)).unwrap_or_default();
+            let scale = list.get(current).map_or(0, |m| window::active_monitor_dpi(&m.id, &pref));
+            let (driver, driver_error) = window::vdriver_status();
+            let mut rows: Vec<Row> = [
+                window::vdisplay_error(),
+                window::privacy_error(),
+                (!driver_error.is_empty()).then_some(driver_error),
+            ]
+            .into_iter()
+            .flatten()
+            .map(Row::Note)
+            .collect();
+            rows.extend(session_menu::displays(&session_menu::DisplayState {
+                mac: quality::host_mac(),
+                input: window::input(),
+                current,
+                list: &list,
+                scale,
+                remember: pref.remember_monitor_dpi,
+                privacy: window::privacy_screen() || window::pending_privacy().is_some(),
+                can_switch: window::other_displays_selectable(&list),
+                closing: &window::closing_displays(),
+                driver,
+                follow: quality::follow_vdisplay_spec(),
+            }));
+            rows
+        }
+    }
+}
+
+fn choose_session(action: &Action, window_baseline: Option<u64>) {
+    use crate::{audio::config as audio, quality};
+    use Action::*;
+    if window::is_closed() {
+        return;
+    }
+    match action {
+        Res(r) => quality::choose(|c| c.res = *r),
+        Fps(f) => quality::choose(|c| c.fps = *f),
+        Rate(v) => quality::choose(|c| c.mbps = *v),
+        Sharp(on) if quality::streaming().is_some_and(|(_, s)| s.can444) => quality::choose(|c| c.sharp = *on),
+        Relay(on) if quality::line_offered() => quality::choose(|c| c.relay_only = *on),
+        Sound(on) => audio::choose(|c| c.enabled = *on),
+        Lossless(on) => audio::choose(|c| c.lossless = *on),
+        Channels(n) => audio::choose(|c| c.channels = *n),
+        Volume(v) => {
+            audio::set_volume_live(*v);
+            audio::commit_volume();
+        }
+        HostVolume(v) if window::input() => {
+            audio::set_host_volume_live(*v);
+            audio::commit_host_volume();
+        }
+        Display(idx, id) => {
+            let (_, ms) = window::monitors_list();
+            // Legacy peers may omit IDs. In that case require the original row to still lack an ID.
+            let i = if id.is_empty() {
+                ms.get(*idx).filter(|m| m.id.is_empty()).map(|_| *idx)
+            } else {
+                ms.iter().position(|m| m.id == *id)
+            };
+            if let Some(i) = i {
+                window::select_monitor_index(i);
+            }
+        }
+        Dpi(id, d) if !quality::host_mac() && window::input() => window::set_monitor_dpi(id.clone(), *d),
+        RememberDpi if !quality::host_mac() && window::input() => {
+            window::toggle_remember_monitor_dpi();
+        }
+        Move(hwnd, to, shown_revision) if window::input() => {
+            let Some((revision, windows)) = window_baseline.and_then(window::remote_windows_since) else {
+                return;
+            };
+            let (i, ms) = window::monitors_list();
+            if revision == *shown_revision && ms.get(i).is_some_and(|m| m.id == *to)
+                && windows.iter()
+                    .any(|w| w.hwnd == *hwnd && usize::from(w.monitor) != i && usize::from(w.monitor) < ms.len())
+            {
+                window::move_window_to_monitor(*hwnd, i);
+            }
+        }
+        Create(s, follow)
+            if !quality::host_mac()
+                && window::input()
+                && window::vdriver_status().0 == crate::proto::VDRIVER_INSTALLED =>
+        {
+            let (_, monitors) = window::monitors_list();
+            if monitors.iter().filter(|m| m.is_virtual).count() >= session_menu::HOST_VDISPLAY_LIMIT {
+                return;
+            }
+            let s = if *follow { quality::follow_vdisplay_spec() } else { *s };
+            if crate::vdisplay::validate_spec(s.width, s.height, s.hz).is_err() {
+                return;
+            }
+            let auto = window::no_display();
+            window::clear_vdisplay_error();
+            if window::try_send_ctrl(Msg::VirtualDisplayCreate {
+                width: s.width,
+                height: s.height,
+                hz: s.hz,
+                dpi_percent: s.dpi_percent,
+                auto,
+            }) {
+                if let Some(dev) = quality::current_device_id() {
+                    quality::save_vdisp_pref(&dev, |p| {
+                        p.auto_mode = *follow;
+                        if auto {
+                            p.has_auto = true
+                        }
+                        if !*follow {
+                            p.custom_w = s.width;
+                            p.custom_h = s.height;
+                            p.custom_hz = s.hz;
+                        }
+                    });
+                }
+            } else {
+                window::set_vdisplay_error(tr("未发送创建请求：连接已断开", "Disconnected; display creation was not sent").into());
+            }
+        }
+        Close(id) => window::request_close_virtual(id),
+        InstallDriver => install_driver(),
+        _ => {}
+    }
+}
+
+const TOOL_IDS: [&str; 7] = ["rc.status", "rc.displays", "rc.picture", "rc.sound", "rc.session", "rc.full", "rc.leave"];
+
+fn toolbar_ids() -> Retained<NSArray<NSToolbarItemIdentifier>> {
+    let mut ids: Vec<_> = TOOL_IDS.iter().map(|id| NSString::from_str(id)).collect();
+    ids.insert(5, NSString::from_str(&unsafe { NSToolbarFlexibleSpaceItemIdentifier }.to_string()));
+    NSArray::from_retained_slice(&ids)
+}
+
+fn set_badge_text(item: &NSToolbarItem, label: &NSString) {
+    item.setLabel(label);
+    // Some toolbar presentations display the control title rather than its label.
+    // Older systems can still display the label without this optional setter.
+    if item.respondsToSelector(sel!(setTitle:)) {
+        item.setTitle(label);
+    }
+}
+
+fn toolbar_item(target: &Target, id: &NSToolbarItemIdentifier, insert: bool) -> Option<Retained<NSToolbarItem>> {
+    let mtm = target.mtm();
+    let key = id.to_string();
+    let (title, symbol, kind) = match key.as_str() {
+        "rc.status" => (Panel::Status.title(), "waveform.path.ecg", Some(Panel::Status)),
+        "rc.displays" => (Panel::Displays.title(), "display", Some(Panel::Displays)),
+        "rc.picture" => (Panel::Picture.title(), "slider.horizontal.3", Some(Panel::Picture)),
+        "rc.sound" => (Panel::Sound.title(), "speaker.wave.2", Some(Panel::Sound)),
+        "rc.session" => (tr("会话", "Session"), "ellipsis.circle", None),
+        "rc.full" => (tr("全屏", "Full Screen"), "arrow.up.left.and.arrow.down.right", None),
+        "rc.leave" => (tr("断开连接", "Disconnect"), "xmark.circle", None),
+        _ => return None,
+    };
+    let it = if kind.is_some() || key == "rc.session" {
+        let button = NSMenuToolbarItem::initWithItemIdentifier(NSMenuToolbarItem::alloc(mtm), id);
+        let menu = if let Some(k) = kind {
+            dynamic_menu(mtm, target, k)
+        } else {
+            session(mtm, target, false, insert)
+        };
+        button.setMenu(&menu);
+        button.setShowsIndicator(true);
+        Retained::into_super(button)
+    } else {
+        let button = NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(mtm), id);
+        unsafe {
+            button.setTarget(Some(target));
+            button.setAction(Some(if key == "rc.full" { sel!(toggleFull:) } else { sel!(disconnect:) }));
+        }
+        button
+    };
+    it.setLabel(&NSString::from_str(title));
+    it.setPaletteLabel(&NSString::from_str(title));
+    it.setToolTip(Some(&NSString::from_str(title)));
+    if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str(symbol),
+        Some(&NSString::from_str(title)),
+    ) {
+        it.setImage(Some(&img));
+    }
+    if insert && key == "rc.status" {
+        let badge = crate::toolbar::info().badge;
+        if !badge.is_empty() {
+            set_badge_text(&it, &NSString::from_str(&badge));
+        }
+        target.ivars().badge.replace(Some(it.clone()));
+    }
+    Some(it)
+}
+
 // ---- window delegate and menu actions
 
 define_class!(
@@ -441,9 +864,65 @@ define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "RcSessionTarget"]
+    #[ivars = TargetState]
     struct Target;
 
     unsafe impl NSObjectProtocol for Target {}
+
+    unsafe impl NSMenuDelegate for Target {
+        #[unsafe(method(menuNeedsUpdate:))]
+        fn menu_needs_update(&self, menu: &NSMenu) {
+            if let Some(kind) = panel_kind(menu) {
+                menu.removeAllItems();
+                add_panel_tag(self.mtm(), menu, kind);
+                add_rows(self.mtm(), menu, self, panel_rows(kind, self.ivars().window_baseline.get()));
+            } else {
+                // A session menu (menubar or toolbar): its privacy rows.
+                update_privacy_rows(menu);
+            }
+        }
+
+        #[unsafe(method(menuWillOpen:))]
+        fn menu_will_open(&self, menu: &NSMenu) {
+            if panel_kind(menu) == Some(Panel::Displays)
+                && window::input()
+                && window::monitors().1 > 1
+                && !self.ivars().watching.replace(true)
+            {
+                self.ivars().window_baseline.set(Some(window::remote_windows_revision()));
+                window::request_remote_windows(true);
+            }
+        }
+
+        #[unsafe(method(menuDidClose:))]
+        fn menu_did_close(&self, menu: &NSMenu) {
+            if panel_kind(menu) == Some(Panel::Displays) && self.ivars().watching.replace(false) {
+                window::request_remote_windows(false);
+            }
+        }
+    }
+
+    unsafe impl NSToolbarDelegate for Target {
+        #[unsafe(method_id(toolbarDefaultItemIdentifiers:))]
+        fn default_ids(&self, _toolbar: &NSToolbar) -> Retained<NSArray<NSToolbarItemIdentifier>> {
+            toolbar_ids()
+        }
+
+        #[unsafe(method_id(toolbarAllowedItemIdentifiers:))]
+        fn allowed_ids(&self, _toolbar: &NSToolbar) -> Retained<NSArray<NSToolbarItemIdentifier>> {
+            toolbar_ids()
+        }
+
+        #[unsafe(method_id(toolbar:itemForItemIdentifier:willBeInsertedIntoToolbar:))]
+        fn item_for_id(
+            &self,
+            _bar: &NSToolbar,
+            id: &NSToolbarItemIdentifier,
+            insert: bool,
+        ) -> Option<Retained<NSToolbarItem>> {
+            toolbar_item(self, id, insert)
+        }
+    }
 
     unsafe impl NSMenuItemValidation for Target {
         /// The switches show what they are now each time the menu opens.
@@ -452,14 +931,25 @@ define_class!(
             let on = |b: bool| if b { NSControlStateValueOn } else { NSControlStateValueOff };
             let action = item.action();
             if action == Some(sel!(togglePrivacy:)) {
+                let status = privacy_status();
+                item.setTitle(&NSString::from_str(status.title));
                 item.setState(on(window::privacy_screen()));
-                window::privacy_allowed()
+                item.setTag(if window::privacy_screen() { PRIVACY_TURN_OFF } else { PRIVACY_TURN_ON });
+                status.enabled
+            } else if action == Some(sel!(installDriver:)) {
+                privacy_status().install.is_some()
             } else if action == Some(sel!(toggleAutoPrivacy:)) {
-                item.setState(on(crate::quality::current_device_id().is_some_and(|dev| crate::quality::vdisp_pref(&dev).auto_privacy)));
-                true
+                let auto = crate::quality::current_device_id()
+                    .is_some_and(|dev| crate::quality::vdisp_pref(&dev).auto_privacy);
+                item.setState(on(auto));
+                window::input() && window::privacy_allowed()
             } else if action == Some(sel!(toggleLockOnDisconnect:)) {
                 item.setState(on(crate::quality::lock_on_disconnect()));
-                window::privacy_allowed() && !window::privacy_screen()
+                window::input() && window::privacy_allowed() && !window::privacy_screen()
+            } else if action == Some(sel!(sendSas:)) {
+                window::input() && !crate::quality::host_mac()
+            } else if action == Some(sel!(sendShortcut:)) {
+                window::input() && crate::quality::host_mac()
             } else if action == Some(sel!(toggleSharp:)) {
                 item.setState(on(crate::quality::choice().sharp));
                 crate::quality::streaming().is_some_and(|(_, s)| s.can444)
@@ -473,8 +963,26 @@ define_class!(
     }
 
     unsafe impl NSWindowDelegate for Target {
+        #[unsafe(method(window:willUseFullScreenPresentationOptions:))]
+        fn full_presentation(
+            &self,
+            _window: &NSWindow,
+            options: NSApplicationPresentationOptions,
+        ) -> NSApplicationPresentationOptions {
+            let required = NSApplicationPresentationOptions::FullScreen
+                | NSApplicationPresentationOptions::AutoHideMenuBar;
+            if options.contains(required) {
+                options | NSApplicationPresentationOptions::AutoHideToolbar
+            } else {
+                options
+            }
+        }
+
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _n: &NSNotification) {
+            if self.ivars().watching.replace(false) {
+                window::request_remote_windows(false);
+            }
             release_all();
             CLOSED.store(true, Ordering::SeqCst);
             if let Some(s) = window::STATE.get() {
@@ -515,6 +1023,49 @@ define_class!(
     }
 
     impl Target {
+        #[unsafe(method(applySessionChoice:))]
+        fn apply_session_choice(&self, sender: &NSMenuItem) {
+            if let Some(obj) = sender.representedObject()
+                && let Some(cmd) = obj.downcast_ref::<Command>()
+            {
+                choose_session(cmd.ivars(), self.ivars().window_baseline.get());
+            }
+        }
+
+        #[unsafe(method(shortcutGuide:))]
+        fn shortcut_guide(&self, _sender: Option<&AnyObject>) {
+            // Release the UI borrow before calling AppKit: presenting a sheet can re-enter the delegate.
+            let owner = UI.with(|cell| {
+                cell.try_borrow().ok().and_then(|ui| ui.as_ref().map(|ui| ui.window.clone()))
+            });
+            let Some(owner) = owner else { return };
+            if window::is_closed() || owner.attachedSheet().is_some() {
+                return;
+            }
+            let alert = NSAlert::new(self.mtm());
+            alert.setMessageText(&NSString::from_str(tr("快捷键指南", "Keyboard Shortcuts")));
+            let shortcuts = tr(
+                "⌃⌘F 全屏 · ⌃⌘W 断开 · ⌃⌘Q 断开并退出",
+                "⌃⌘F full screen · ⌃⌘W disconnect · ⌃⌘Q disconnect and quit",
+            );
+            let keys = if crate::quality::host_mac() {
+                tr("⌘、⌃、⌥ 原样发送到另一台 Mac。", "⌘, ⌃ and ⌥ retain their meanings on the remote Mac.")
+            } else if CMD_AS_CTRL.load(Ordering::Relaxed) {
+                tr(
+                    "⌃⌘⌫ 发送 Ctrl+Alt+Del；⌘ → Ctrl，⌃ → Win，⌥ → Alt。",
+                    "⌃⌘⌫ sends Ctrl+Alt+Del; ⌘ → Ctrl, ⌃ → Win, ⌥ → Alt.",
+                )
+            } else {
+                tr(
+                    "⌃⌘⌫ 发送 Ctrl+Alt+Del；⌘ → Win，⌃ → Ctrl，⌥ → Alt。",
+                    "⌃⌘⌫ sends Ctrl+Alt+Del; ⌘ → Win, ⌃ → Ctrl, ⌥ → Alt.",
+                )
+            };
+            alert.setInformativeText(&NSString::from_str(&format!("{shortcuts}\n\n{keys}")));
+            alert.addButtonWithTitle(&NSString::from_str(tr("好", "OK")));
+            alert.beginSheetModalForWindow_completionHandler(&owner, None);
+        }
+
         #[unsafe(method(toggleFull:))]
         fn toggle_full(&self, _sender: Option<&AnyObject>) {
             FULLSCREEN_REQ.store(true, Ordering::SeqCst);
@@ -522,12 +1073,17 @@ define_class!(
 
         #[unsafe(method(sendSas:))]
         fn send_sas(&self, _sender: Option<&AnyObject>) {
-            window::send_sas();
+            if window::input() && !crate::quality::host_mac() {
+                window::send_sas();
+            }
         }
 
         /// A Mac host's shortcut (`mac_keys::SHORTCUTS[tag]`).
         #[unsafe(method(sendShortcut:))]
         fn send_shortcut(&self, sender: Option<&NSMenuItem>) {
+            if !window::input() || !crate::quality::host_mac() {
+                return;
+            }
             let Some(k) = sender.and_then(|it| crate::mac_keys::SHORTCUTS.get(it.tag().max(0) as usize)) else { return };
             release_all();
             for &scan in k.scans {
@@ -549,20 +1105,42 @@ define_class!(
         }
 
         #[unsafe(method(togglePrivacy:))]
-        fn toggle_privacy(&self, _sender: Option<&AnyObject>) {
-            if window::privacy_allowed() {
-                window::request_privacy_screen(!window::privacy_screen());
+        fn toggle_privacy(&self, sender: Option<&NSMenuItem>) {
+            let on = window::privacy_screen();
+            // What the menu offered: if the host changed it meanwhile, do not
+            // send the opposite of what was chosen.
+            let want = match sender.map(|it| it.tag()) {
+                Some(PRIVACY_TURN_ON) => true,
+                Some(PRIVACY_TURN_OFF) => false,
+                _ => !on,
+            };
+            if want != on && privacy_status().enabled {
+                window::request_privacy_screen(want);
             }
+        }
+
+        #[unsafe(method(installDriver:))]
+        fn install_driver_now(&self, _sender: Option<&AnyObject>) {
+            install_driver();
+        }
+
+        /// A Terminal window with `remote-control shell` to the host (as the
+        /// Windows viewer's "Open remote terminal"; the host decides whether to allow it).
+        #[unsafe(method(openTerminal:))]
+        fn open_terminal(&self, _sender: Option<&AnyObject>) {
+            crate::term::open_for_session();
         }
 
         #[unsafe(method(toggleAutoPrivacy:))]
         fn toggle_auto_privacy(&self, _sender: Option<&AnyObject>) {
-            crate::quality::toggle_auto_privacy();
+            if window::input() && window::privacy_allowed() {
+                crate::quality::toggle_auto_privacy();
+            }
         }
 
         #[unsafe(method(toggleLockOnDisconnect:))]
         fn toggle_lock_on_disconnect(&self, _sender: Option<&AnyObject>) {
-            if window::privacy_allowed() && !window::privacy_screen() {
+            if window::input() && window::privacy_allowed() && !window::privacy_screen() {
                 let on = crate::quality::toggle_lock_on_disconnect();
                 window::send_ctrl(Msg::SetLockOnDisconnect { on });
             }
@@ -588,7 +1166,7 @@ define_class!(
 
 impl Target {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(());
+        let this = Self::alloc(mtm).set_ivars(TargetState::default());
         unsafe { msg_send![super(this), init] }
     }
 }
@@ -603,7 +1181,7 @@ fn item(mtm: MainThreadMarker, title: &str, action: Option<Sel>, key: &str, targ
     it
 }
 
-fn build_menus(mtm: MainThreadMarker, app: &NSApplication, target: &Target) -> (Retained<NSMenu>, HostMenus) {
+fn build_menus(mtm: MainThreadMarker, app: &NSApplication, target: &Target) {
     let bar = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(""));
     let ctl_cmd = NSEventModifierFlags::Control | NSEventModifierFlags::Command;
 
@@ -615,11 +1193,38 @@ fn build_menus(mtm: MainThreadMarker, app: &NSApplication, target: &Target) -> (
     app_item.setSubmenu(Some(&app_menu));
     bar.addItem(&app_item);
 
+    for kind in [Panel::Displays, Panel::Picture, Panel::Sound] {
+        let it = item(mtm, kind.title(), None, "", None);
+        it.setSubmenu(Some(&dynamic_menu(mtm, target, kind)));
+        bar.addItem(&it);
+    }
+    let session = session(mtm, target, true, true);
+    let session_item = item(mtm, tr("会话", "Session"), None, "", None);
+    session_item.setSubmenu(Some(&session));
+    bar.addItem(&session_item);
+
+    app.setMainMenu(Some(&bar));
+}
+
+fn session(mtm: MainThreadMarker, target: &Target, shortcuts: bool, keep: bool) -> Retained<NSMenu> {
+    let ctl_cmd = NSEventModifierFlags::Control | NSEventModifierFlags::Command;
     let session = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(tr("会话", "Session")));
-    let full = item(mtm, tr("全屏", "Full Screen"), Some(sel!(toggleFull:)), "f", Some(target));
+    let full = item(
+        mtm,
+        tr("全屏", "Full Screen"),
+        Some(sel!(toggleFull:)),
+        if shortcuts { "f" } else { "" },
+        Some(target),
+    );
     full.setKeyEquivalentModifierMask(ctl_cmd);
     session.addItem(&full);
-    let sas = item(mtm, tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del"), Some(sel!(sendSas:)), "\u{8}", Some(target));
+    let sas = item(
+        mtm,
+        tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del"),
+        Some(sel!(sendSas:)),
+        if shortcuts { "\u{8}" } else { "" },
+        Some(target),
+    );
     sas.setKeyEquivalentModifierMask(ctl_cmd);
     session.addItem(&sas);
     let keys = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(tr("发送快捷键", "Send Shortcut")));
@@ -632,13 +1237,25 @@ fn build_menus(mtm: MainThreadMarker, app: &NSApplication, target: &Target) -> (
     keys_item.setSubmenu(Some(&keys));
     keys_item.setHidden(true);
     session.addItem(&keys_item);
-    let displays = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(tr("显示器", "Displays")));
-    let displays_item = item(mtm, tr("显示器", "Displays"), None, "", None);
-    displays_item.setSubmenu(Some(&displays));
-    session.addItem(&displays_item);
-    session.addItem(&item(mtm, tr("文字清晰（4:4:4）", "Sharp Text (4:4:4)"), Some(sel!(toggleSharp:)), "", Some(target)));
+    session.addItem(&item(
+        mtm,
+        tr("打开远程终端", "Open Remote Terminal"),
+        Some(sel!(openTerminal:)),
+        "",
+        Some(target),
+    ));
     session.addItem(&NSMenuItem::separatorItem(mtm));
+    // The privacy screen, in the menubar's and the toolbar's session menu alike.
     session.addItem(&item(mtm, tr("隐私屏", "Privacy Screen"), Some(sel!(togglePrivacy:)), "", Some(target)));
+    let note = item(mtm, "", None, "", None);
+    note.setTag(PRIVACY_NOTE_TAG);
+    note.setEnabled(false);
+    note.setIndentationLevel(1);
+    session.addItem(&note);
+    let install = item(mtm, "", Some(sel!(installDriver:)), "", Some(target));
+    install.setTag(PRIVACY_INSTALL_TAG);
+    install.setIndentationLevel(1);
+    session.addItem(&install);
     session.addItem(&item(
         mtm,
         tr("连接时自动开启隐私屏", "Privacy Screen on Connect"),
@@ -646,8 +1263,16 @@ fn build_menus(mtm: MainThreadMarker, app: &NSApplication, target: &Target) -> (
         "",
         Some(target),
     ));
-    session.addItem(&item(mtm, tr("断开后锁屏", "Lock on Disconnect"), Some(sel!(toggleLockOnDisconnect:)), "", Some(target)));
+    session.addItem(&item(
+        mtm,
+        tr("断开后锁屏", "Lock on Disconnect"),
+        Some(sel!(toggleLockOnDisconnect:)),
+        "",
+        Some(target),
+    ));
     session.addItem(&NSMenuItem::separatorItem(mtm));
+    update_privacy_rows(&session);
+    session.setDelegate(Some(ProtocolObject::from_ref(target)));
     let cmd = item(
         mtm,
         tr("⌘ 当作 Ctrl（Mac 习惯，控制 Windows 时）", "⌘ Acts as Ctrl (Mac Habits, on Windows)"),
@@ -658,15 +1283,32 @@ fn build_menus(mtm: MainThreadMarker, app: &NSApplication, target: &Target) -> (
     session.addItem(&cmd);
     let cmd_sep = NSMenuItem::separatorItem(mtm);
     session.addItem(&cmd_sep);
-    let close = item(mtm, tr("断开连接", "Disconnect"), Some(sel!(disconnect:)), "w", Some(target));
+    let status_item = item(mtm, Panel::Status.title(), None, "", None);
+    status_item.setSubmenu(Some(&dynamic_menu(mtm, target, Panel::Status)));
+    session.addItem(&status_item);
+    session.addItem(&item(
+        mtm,
+        tr("快捷键指南", "Keyboard Shortcuts"),
+        Some(sel!(shortcutGuide:)),
+        "",
+        Some(target),
+    ));
+    let close = item(
+        mtm,
+        tr("断开连接", "Disconnect"),
+        Some(sel!(disconnect:)),
+        if shortcuts { "w" } else { "" },
+        Some(target),
+    );
     close.setKeyEquivalentModifierMask(ctl_cmd);
     session.addItem(&close);
-    let session_item = item(mtm, tr("会话", "Session"), None, "", None);
-    session_item.setSubmenu(Some(&session));
-    bar.addItem(&session_item);
 
-    app.setMainMenu(Some(&bar));
-    (displays, HostMenus { pc_only: vec![sas, cmd, cmd_sep], mac_only: vec![keys_item] })
+    let items = HostMenus { pc_only: vec![sas, cmd, cmd_sep], mac_only: vec![keys_item] };
+    items.show(crate::quality::host_mac());
+    if keep {
+        target.ivars().sessions.borrow_mut().push(items);
+    }
+    session
 }
 
 /// Makes the session window (on the main thread).
@@ -680,7 +1322,7 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
     app.finishLaunching();
     let target = Target::new(mtm);
-    let (displays, menus) = build_menus(mtm, &app, &target);
+    build_menus(mtm, &app, &target);
     let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(client.0 as f64, client.1 as f64));
     let style = NSWindowStyleMask::Titled
         | NSWindowStyleMask::Closable
@@ -702,13 +1344,20 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
     let layer_ptr = Retained::into_raw(layer) as usize;
     LAYER.store(layer_ptr, Ordering::SeqCst);
     win.setContentView(Some(&view));
+    let toolbar = NSToolbar::initWithIdentifier(NSToolbar::alloc(mtm), &NSString::from_str("RcSessionToolbar"));
+    toolbar.setAllowsUserCustomization(false);
+    toolbar.setDisplayMode(NSToolbarDisplayMode::IconAndLabel);
+    toolbar.setDelegate(Some(ProtocolObject::from_ref(&*target)));
+    win.setToolbarStyle(NSWindowToolbarStyle::Unified);
+    win.setToolbar(Some(&toolbar));
+    win.setContentSize(rect.size);
     win.center();
     win.makeKeyAndOrderFront(None);
     win.makeFirstResponder(Some(&view));
     #[allow(deprecated)]
     app.activateIgnoringOtherApps(true);
     UI.with_borrow_mut(|ui| {
-        *ui = Some(Ui { app, window: win, view, target, displays, menus, menus_mac: None, cursor: None, cursor_gen: u64::MAX });
+        *ui = Some(Ui { app, window: win, view, target, menus_mac: None, cursor: None, cursor_gen: u64::MAX });
     });
     Ok(Handle { layer: layer_ptr })
 }
@@ -752,7 +1401,7 @@ pub fn cursor_changed() {
     CURSOR_DIRTY.store(true, Ordering::Relaxed);
 }
 
-fn update_chrome(ui: &Ui, mtm: MainThreadMarker) {
+fn update_chrome(win: &NSWindow, target: &Target) {
     let info = crate::toolbar::info();
     let mut title = window::name();
     if let Some(why) = &info.closed {
@@ -760,24 +1409,20 @@ fn update_chrome(ui: &Ui, mtm: MainThreadMarker) {
     } else if !info.badge.is_empty() {
         title = format!("{title} — {}", info.badge);
     }
-    ui.window.setTitle(&NSString::from_str(&title));
-    ui.displays.removeAllItems();
-    let (current, list) = window::monitors_list();
-    for (i, m) in list.iter().enumerate() {
-        let label = format!("{} {} ({}x{}{})", tr("显示器", "Display"), i + 1, m.width, m.height, if m.primary { ", main" } else { "" });
-        let it = item(mtm, &label, Some(sel!(pickDisplay:)), "", Some(&ui.target));
-        it.setTag(i as isize);
-        it.setState(if i == current { 1 } else { 0 });
-        ui.displays.addItem(&it);
+    win.setTitle(&NSString::from_str(&title));
+    let status = target.ivars().badge.borrow().clone();
+    if let Some(status) = status {
+        let label = if info.badge.is_empty() { Panel::Status.title() } else { &info.badge };
+        set_badge_text(&status, &NSString::from_str(label));
     }
 }
 
 /// The host's cursor as an NSCursor at the size it has on the host's screen.
-fn build_cursor(ui: &Ui) -> Option<Retained<NSCursor>> {
+fn build_cursor(view: &PictureView) -> Option<Retained<NSCursor>> {
     let g = window::CURSORS.lock().unwrap();
     let c = g.as_ref()?;
     let img = if c.hidden { None } else { c.current.and_then(|id| c.shapes.get(&id)) };
-    let bounds = ui.view.bounds().size;
+    let bounds = view.bounds().size;
     let pic = picture_rect(bounds);
     let Some(img) = img else {
         // Hidden on the host: an empty cursor here.
@@ -842,34 +1487,49 @@ pub fn run_loop() {
             if let Some(ev) = app.nextEventMatchingMask_untilDate_inMode_dequeue(NSEventMask::Any, Some(&until), mode, true) {
                 app.sendEvent(&ev);
             }
-            UI.with_borrow_mut(|ui| {
-                let Some(ui) = ui.as_mut() else { return };
-                if CLOSE_REQ.swap(false, Ordering::SeqCst) && !CLOSED.load(Ordering::SeqCst) {
-                    ui.window.close();
-                }
-                if FULLSCREEN_REQ.swap(false, Ordering::SeqCst) {
-                    ui.window.toggleFullScreen(None);
-                }
-                if CHROME_DIRTY.swap(false, Ordering::Relaxed) {
-                    update_chrome(ui, mtm);
-                }
-                // Known once the host has said what it is; until then a PC.
-                let mac = crate::quality::host_mac();
-                if ui.menus_mac != Some(mac) {
-                    ui.menus_mac = Some(mac);
-                    ui.menus.show(mac);
-                }
-                let generation = window::CURSORS.lock().unwrap().as_ref().map_or(0, |c| c.generation);
-                if CURSOR_DIRTY.swap(false, Ordering::Relaxed) || generation != ui.cursor_gen {
-                    ui.cursor_gen = generation;
-                    ui.cursor = build_cursor(ui);
-                    ui.window.invalidateCursorRectsForView(&ui.view);
-                }
+            let mac = crate::quality::host_mac();
+            let generation = window::CURSORS.lock().unwrap().as_ref().map_or(0, |c| c.generation);
+            let work = UI.with_borrow_mut(|slot| {
+                let ui = slot.as_mut()?;
+                let changed = ui.menus_mac != Some(mac);
+                ui.menus_mac = Some(mac);
+                let cursor = CURSOR_DIRTY.swap(false, Ordering::Relaxed) || generation != ui.cursor_gen;
+                ui.cursor_gen = generation;
+                Some((ui.window.clone(), ui.view.clone(), ui.target.clone(), changed, cursor))
             });
+            let Some((win, view, target, menus_changed, cursor_changed)) = work else { return };
+            // All AppKit calls below may synchronously invoke delegates. No UI borrow
+            // may span them, including while disposing of an old retained object.
+            if CLOSED.load(Ordering::SeqCst) {
+                return;
+            }
+            if CLOSE_REQ.swap(false, Ordering::SeqCst) {
+                win.close();
+                return;
+            }
+            if FULLSCREEN_REQ.swap(false, Ordering::SeqCst) {
+                win.toggleFullScreen(None);
+            }
+            if CHROME_DIRTY.swap(false, Ordering::Relaxed) {
+                update_chrome(&win, &target);
+            }
+            if menus_changed {
+                let menus = target.ivars().sessions.borrow().clone();
+                for menu in menus {
+                    menu.show(mac);
+                }
+            }
+            if cursor_changed {
+                let next = build_cursor(&view);
+                let old = UI.with_borrow_mut(|slot| slot.as_mut().and_then(|ui| std::mem::replace(&mut ui.cursor, next)));
+                drop(old);
+                win.invalidateCursorRectsForView(&view);
+            }
         });
         if CLOSED.load(Ordering::SeqCst) {
             break;
         }
     }
-    UI.with_borrow_mut(|ui| *ui = None);
+    let released = UI.with_borrow_mut(Option::take);
+    drop(released);
 }
