@@ -230,6 +230,7 @@ static VDRIVER: Mutex<(u8, String)> = Mutex::new((VDRIVER_NOT_INSTALLED, String:
 static VDISP_ERR: Mutex<Option<String>> = Mutex::new(None);
 /// Active monitor DPI scaling chosen in the current session (monitor_id -> dpi_percent).
 static SESSION_MONITOR_DPI: LazyLock<Mutex<HashMap<String, u16>>> = LazyLock::new(Mutex::default);
+static REQUESTED_MONITOR_DPI: LazyLock<Mutex<HashMap<String, u16>>> = LazyLock::new(Mutex::default);
 /// Host-confirmed temporary displays owned by this controller in the active session.
 static VDISP_MEMORY: Mutex<VdisplayMemoryState> = Mutex::new(VdisplayMemoryState {
     supported: false,
@@ -417,14 +418,22 @@ fn apply_vdisplay_memory_event(
                 existing.spec = spec;
                 return false;
             }
-            let saved_index = if remember_on && remembered.len() < crate::proto::MAX_REMEMBERED_VDISPLAYS {
-                remembered.push(spec);
-                Some((remembered.len() - 1) as u8)
-            } else {
-                None
-            };
+            // A manual retry may fill a missing remembered slot, even at the four-slot limit.
+            let before = remembered.len();
+            let mut saved_index = None;
+            if remember_on {
+                saved_index = remembered.iter().enumerate()
+                    .filter(|(i, s)| (s.width, s.height, s.hz) == (spec.width, spec.height, spec.hz)
+                        && !owned.iter().any(|e| e.saved_index == Some(*i as u8)))
+                    .min_by_key(|(_, s)| s.dpi_percent != spec.dpi_percent)
+                    .map(|(i, _)| i as u8);
+                if saved_index.is_none() && before < crate::proto::MAX_REMEMBERED_VDISPLAYS {
+                    saved_index = Some(before as u8);
+                    remembered.push(spec);
+                }
+            }
             owned.push(crate::proto::VdisplayMemoryEntry { id, spec, saved_index });
-            saved_index.is_some()
+            remembered.len() != before
         }
         crate::proto::VdisplayMemoryEvent::Closed { id } => {
             let Some(pos) = owned.iter().position(|e| e.id.eq_ignore_ascii_case(&id)) else {
@@ -632,6 +641,14 @@ pub fn set_monitors(current: usize, list: &[MonitorDesc]) {
         changed
     };
     if changed { game_mouse::request_stop(); }
+    let mut pending = REQUESTED_MONITOR_DPI.lock().unwrap();
+    for m in list {
+        if pending.get(&m.id) == Some(&m.dpi_percent) {
+            pending.remove(&m.id);
+            remember_confirmed_dpi(&m.id, m.dpi_percent);
+        }
+    }
+    drop(pending);
     if !list.is_empty() {
         NO_DISPLAY.store(false, Ordering::SeqCst);
         if detached() {
@@ -655,6 +672,7 @@ pub fn set_monitors(current: usize, list: &[MonitorDesc]) {
 }
 
 pub fn reset_session_monitor_dpi() {
+    REQUESTED_MONITOR_DPI.lock().unwrap().clear();
     SESSION_MONITOR_DPI.lock().unwrap().clear();
 }
 
@@ -725,21 +743,28 @@ pub fn toggle_remember_monitor_dpi() -> bool {
 
 pub fn set_monitor_dpi(monitor_id: String, dpi_percent: u16) {
     if !input() { return; }
-    let mirrored = {
+    let (current, mirrored) = {
         let (idx, list) = &*MONITORS.lock().unwrap();
         let Some(m) = list.get(*idx).filter(|m| m.id == monitor_id) else { return };
         if dpi_percent != 0 && !supports_dpi(m, dpi_percent) { return; }
-        m.dpi_min_percent == 0
+        (m.dpi_percent, m.dpi_min_percent == 0)
     };
+    let mut pending = REQUESTED_MONITOR_DPI.lock().unwrap();
+    pending.remove(&monitor_id);
+    if dpi_percent == 0 || dpi_percent == current {
+        remember_confirmed_dpi(&monitor_id, dpi_percent);
+    } else {
+        pending.insert(monitor_id.clone(), dpi_percent);
+    }
+    if !mirrored && !try_send_ctrl(Msg::SetMonitorDpi { monitor_id: monitor_id.clone(), dpi_percent }) {
+        pending.remove(&monitor_id);
+    }
+}
+
+fn remember_confirmed_dpi(id: &str, dpi: u16) {
     let Some(dev) = crate::quality::current_device_id() else { return };
     let mut sess = SESSION_MONITOR_DPI.lock().unwrap();
-    crate::quality::save_vdisp_pref(&dev, |p| {
-        apply_set_monitor_dpi(&mut sess, p, &monitor_id, dpi_percent);
-    });
-    drop(sess);
-    if dpi_percent != 0 || !mirrored {
-        send_ctrl(Msg::SetMonitorDpi { monitor_id, dpi_percent });
-    }
+    crate::quality::save_vdisp_pref(&dev, |p| apply_set_monitor_dpi(&mut sess, p, id, dpi));
 }
 
 pub(crate) fn supports_dpi(m: &MonitorDesc, dpi: u16) -> bool {
@@ -3080,8 +3105,9 @@ mod tests {
         assert!(!changed);
         assert_eq!(remembered, vec![s1, s2, s3]);
 
-        // An untracked display with identical settings does not own the missing slot.
+        // Three desired, two restored; an extra live output is not a third restored slot.
         owned.push(VdisplayMemoryEntry { id: "extra".into(), spec: s2, saved_index: None });
+        assert_eq!((remembered.len(), owned.iter().filter(|e| e.saved_index.is_some()).count(), owned.len()), (3, 2, 3));
         assert!(!super::apply_vdisplay_memory_event(
             &mut owned, &mut remembered, true, VdisplayMemoryEvent::Closed { id: "extra".into() },
         ));
@@ -3109,6 +3135,15 @@ mod tests {
         assert!(changed);
         assert_eq!(remembered, vec![s2, s3, s1]);
         assert_eq!(owned[1].saved_index, Some(2));
+
+        // Manually recreating missing slot 0 binds the new ID without counting another display.
+        assert!(!super::apply_vdisplay_memory_event(&mut owned, &mut remembered, true,
+            VdisplayMemoryEvent::Created { id: "recreated".into(), spec: VdisplaySpec { dpi_percent: 125, ..s2 } }));
+        assert_eq!(owned.last().unwrap().saved_index, Some(0));
+        assert_eq!(remembered, vec![s2, s3, s1]);
+        assert!(super::apply_vdisplay_memory_event(&mut owned, &mut remembered, true,
+            VdisplayMemoryEvent::Closed { id: "recreated".into() }));
+        assert_eq!(remembered, vec![s3, s1]);
 
         // Turning remember ON mid-session snapshots currently owned displays.
         let mut remembered2 = Vec::new();

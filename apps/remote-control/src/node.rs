@@ -2130,8 +2130,6 @@ impl Node {
                     sh.changed();
                 }
             }));
-            let privacy_guard = sh.privacy.clone();
-            vd.set_reconcile_guard(Arc::new(move || privacy_guard.allows_background_vdisplay_reconcile()));
             let vd_restore = vd.clone();
             let _ = std::thread::Builder::new()
                 .name("vdisplay-restore".into())
@@ -2467,6 +2465,7 @@ impl Node {
                 _ => Err(anyhow!("bad dimensions")),
             },
             "vdisplay-close" => self.vdisplay_close(f.get(1).copied().unwrap_or("")),
+            "vdisplay-recover" => self.sh.privacy.recover_local_layout().map(|()| String::new()),
             "vdisplay-install" => self.vdisplay_install(),
             "vdisplay-uninstall" => self.vdisplay_uninstall(),
             other => Err(anyhow!("unknown request {other}")),
@@ -2611,6 +2610,9 @@ impl Node {
         for r in rows {
             out += &r;
         }
+        if sh.privacy.is_recovering() {
+            out += "vdisplay-recovery\n";
+        }
         if let Some(vd) = &sh.vdisplay {
             let (state, err) = format_driver_state(&vd.driver_state(false));
             let (lw, lh, lhz) = vd.last_local_spec();
@@ -2648,7 +2650,7 @@ impl Node {
 
     fn vdisplay_add(&self, w: u16, h: u16, hz: u16) -> Result<String> {
         let vd = self.vdisplay_mgr()?;
-        let info = vd.add_persistent(w, h, hz)?;
+        let info = self.sh.privacy.create_local_display(vd, w, h, hz)?;
         Ok(format!(
             "{}\t{}\t{}\t{}\t{}\t{}",
             info.slot, info.id, info.device_name, info.width, info.height, info.hz
@@ -2664,7 +2666,7 @@ impl Node {
         let removed = if let Ok(slot) = target.parse::<u8>() {
             self.sh.privacy.close_display_by_slot(vd, slot)?
         } else {
-            self.sh.privacy.close_display(vd, target, || {})?
+            self.sh.privacy.close_local_display(vd, target)?
         };
         Ok(format!("{}\t{}", removed.slot, removed.id))
     }

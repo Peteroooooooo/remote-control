@@ -29,16 +29,15 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use windows::Win32::{
     Devices::Display::{
-        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
         DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_MODE_INFO_TYPE_TARGET,
         DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED,
         DISPLAYCONFIG_RATIONAL, DISPLAYCONFIG_VIDEO_SIGNAL_INFO,
-        DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo,
-        GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig, SDC_ALLOW_CHANGES,
+        DISPLAYCONFIG_PATH_INFO,
+        SDC_ALLOW_CHANGES,
         SDC_APPLY, SDC_TOPOLOGY_EXTEND, SDC_TOPOLOGY_INTERNAL, SDC_USE_DATABASE_CURRENT,
-        SDC_USE_SUPPLIED_DISPLAY_CONFIG, SetDisplayConfig,
+        SDC_USE_SUPPLIED_DISPLAY_CONFIG,
     },
-    Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LPARAM, LRESULT, LUID, POINTL, WPARAM},
+    Foundation::{ERROR_SUCCESS, LPARAM, LRESULT, LUID, POINTL, WPARAM},
     Graphics::Gdi::{DEVMODEW, DISPLAYCONFIG_PATH_ACTIVE, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW},
     System::{
         LibraryLoader::GetModuleHandleW,
@@ -54,6 +53,7 @@ use windows::Win32::{
 use windows::core::HSTRING;
 
 use crate::{
+    ccd::{self, normalize_topology_positions, query_active_config, same_luid, set_display_config, source_device_name, source_rect},
     desktop_icons,
     i18n::tr,
     log,
@@ -61,8 +61,18 @@ use crate::{
     vdisplay::{self, DisplayKind, DriverState, VirtualDisplayInfo, VirtualDisplayManager},
 };
 
+#[path = "display.rs"]
+mod display;
+
 #[derive(Clone, Copy)]
-pub(crate) enum PrivacyRequest { Manual, Automatic }
+pub(crate) enum PrivacyRequest { Manual, Automatic, AutomaticReuseOnly }
+
+pub(crate) fn confirmed_headless(vd: Option<&VirtualDisplayManager>) -> Result<bool> {
+    crate::desktop::follow()?;
+    let (paths, _) = query_active_config()?;
+    let managed = vd.map(VirtualDisplayManager::list).unwrap_or_default();
+    Ok(paths.iter().all(|p| is_headless_placeholder_path(p) || path_is_virtual(p, &managed)))
+}
 
 // Switching to privacy revokes ordinary capture leases before touching Windows.
 // A manual request may instead leave a proven virtual-only desktop unchanged.
@@ -148,10 +158,6 @@ fn structs_from_hex<T: Copy + Default>(hex: &str) -> Option<Vec<T>> {
         }
     }
     Some(out)
-}
-
-fn same_luid(a: LUID, b: LUID) -> bool {
-    a.LowPart == b.LowPart && a.HighPart == b.HighPart
 }
 
 /// Clamps a physical primary display's `(width, height, hz)` into SudoVDA's
@@ -258,7 +264,7 @@ fn pending_source(handoff: Option<&(String, Weak<AtomicBool>)>) -> Option<&str> 
     receipt.upgrade().filter(|r| !r.load(Ordering::Acquire)).map(|_| id.as_str())
 }
 
-struct Inner {
+pub(crate) struct Inner {
     recovery_file: PathBuf,
     service: bool,
     vdisplay: Option<VirtualDisplayManager>,
@@ -289,49 +295,13 @@ impl PrivacyController {
                 grace_gen: AtomicU64::new(0),
             }),
         };
+        if let Some(vd) = &ctrl.inner.vdisplay { vd.bind_display_gate(Arc::downgrade(&ctrl.inner)); }
         if !cfg!(test) && let Err(e) = ctrl.recover_if_needed(false) {
             ctrl.mark_restore_pending(None, None, true);
             log!("privacy: retained recovery file: {e:#}");
         }
         if !cfg!(test) { ctrl.restore_dpi_if_idle(); }
         ctrl
-    }
-
-    pub(crate) fn set_display_dpi(&self, m: &crate::proto::MonitorDesc, percent: u16,
-        peer: &str, session_id: usize) -> Result<()> {
-        let _op = self.inner.op_lock.lock().unwrap();
-        let vd = self.inner.vdisplay.as_ref().context("Display manager unavailable")?;
-        let _topology = vd.lock_for_dpi();
-        if self.is_recovering() { bail!("{}", restore_incomplete()); }
-        if let Some(a) = self.inner.state.lock().unwrap().as_ref() {
-            if !m.is_virtual || a.lock_failed || a.owner_peer_id != peer {
-                return Err(crate::monitors::DisplayUnavailable.into());
-            }
-            let name = if a.target_vdisp_id == m.id { confirmed_private_source(vd, &m.id)? }
-                else { confirmed_private_sibling(vd, &a.target_vdisp_id, &m.id, peer)? };
-            if name != m.name { return Err(crate::monitors::DisplayUnavailable.into()); }
-        }
-        let _ = crate::desktop::follow();
-        crate::host::with_dpi_session(Some(session_id), || crate::monitors::change_dpi(
-            m, percent, &self.inner.recovery_file.with_file_name("dpi-restore.json"), vd))
-    }
-
-    pub(crate) fn restore_dpi_if_idle(&self) {
-        let _op = self.inner.op_lock.lock().unwrap();
-        self.restore_idle_dpi_locked();
-    }
-
-    fn restore_idle_dpi_locked(&self) {
-        if self.is_active() { return; }
-        let file = self.inner.recovery_file.with_file_name("dpi-restore.json");
-        let _topology = self.inner.vdisplay.as_ref().map(|vd| vd.lock_for_dpi());
-        if let Err(e) = crate::host::with_dpi_session(None, || {
-            if file.try_exists()? {
-                let _ = crate::desktop::follow();
-                crate::monitors::restore_all_physical_dpi(&file)?;
-            }
-            Ok(())
-        }) { log!("dpi: restore pending: {e:#}"); }
     }
 
     pub fn is_active(&self) -> bool {
@@ -491,11 +461,6 @@ impl PrivacyController {
         self.recover_if_needed(lock_first).map_err(|e| anyhow!("{}: {e:#}", restore_incomplete()))
     }
 
-    /// The background reconciler must not change topology during a privacy operation.
-    pub fn permits_detached_display(&self) -> bool {
-        self.inner.op_lock.try_lock().is_ok_and(|_op| !self.is_active())
-    }
-
     pub fn popout_grant(&self, peer: &str, conn: &iroh::endpoint::Connection) -> Option<crate::proto::Msg> {
         // A concurrent layout operation must not lose the only invitation. The
         // state lock binds it to this privacy generation; admission separately
@@ -572,12 +537,6 @@ impl PrivacyController {
         Ok(())
     }
 
-    /// Background virtual-display reconciliation must not touch Windows display
-    /// topology while privacy screen is active or mid-transition.
-    pub fn allows_background_vdisplay_reconcile(&self) -> bool {
-        self.permits_detached_display()
-    }
-
     /// Restores physical displays if a previous run exited uncleanly with privacy mode active.
     fn recover_if_needed(&self, lock_first: bool) -> Result<()> {
         self.recover_from_marker(lock_first, false)
@@ -613,8 +572,8 @@ impl PrivacyController {
             bail!("隐私屏恢复记录无法读取 / Could not read the saved display layout");
         };
         let recovered_icons = m.icon_snap;
-        let raw_paths = structs_from_hex::<DISPLAYCONFIG_PATH_INFO>(&m.paths_hex).unwrap_or_default();
-        let raw_modes = structs_from_hex::<DISPLAYCONFIG_MODE_INFO>(&m.modes_hex).unwrap_or_default();
+        let raw_paths = structs_from_hex::<DISPLAYCONFIG_PATH_INFO>(&m.paths_hex).context("Invalid recovery path array")?;
+        let raw_modes = structs_from_hex::<DISPLAYCONFIG_MODE_INFO>(&m.modes_hex).context("Invalid recovery mode array")?;
         let (paths, modes) = if m.had_physical {
             physical_recovery_snapshot(&raw_paths, &raw_modes, &managed)
         } else {
@@ -683,7 +642,7 @@ impl PrivacyController {
             self.restore_after_privacy(m.had_physical, &paths, &modes, temporary)?;
         }
         drop(pause);
-        self.clear_recovery_file();
+        self.clear_recovery_file()?;
         *self.inner.recovery.lock().unwrap() = None;
         if let Some(vd) = &self.inner.vdisplay { vd.resume_idle_expiry(); }
         self.restore_idle_dpi_locked();
@@ -699,11 +658,12 @@ impl PrivacyController {
         Ok(())
     }
 
-    fn clear_recovery_file(&self) {
+    fn clear_recovery_file(&self) -> Result<()> {
         if let Err(e) = std::fs::remove_file(&self.inner.recovery_file)
             && e.kind() != std::io::ErrorKind::NotFound {
-            log!("privacy: layout restored, but recovery-file cleanup failed: {e}");
+            return Err(e).context("Restored layout, but could not clear recovery journal");
         }
+        Ok(())
     }
 
     fn restore_after_privacy(&self, had_physical: bool, paths: &[DISPLAYCONFIG_PATH_INFO],
@@ -738,8 +698,10 @@ impl PrivacyController {
                 }
             }
             // Do not reapply the snapshot when the physical desktop is already correct.
-            if !query_active_config().is_ok_and(|(p, m)|
-                same_saved_layout_with_managed(paths, modes, &p, &m, &managed)) {
+            let (live, live_modes) = query_active_config()?;
+            keep_new_outputs(paths, &live, &managed)?;
+            if let Err(diff) = check_saved_layout(paths, modes, &live, &live_modes, &managed) {
+                log!("privacy: restoring physical layout: {diff}");
                 restore_display_config(Some(paths), Some(modes));
             }
         }
@@ -761,23 +723,35 @@ impl PrivacyController {
         }
         if had_physical {
             let managed = self.inner.vdisplay.as_ref().map(|vd| vd.list()).unwrap_or_default();
-            let restore_extras = || {
-                for (d, _) in &keep { vdisplay::activate_inactive_target(d.adapter_luid, d.target_id); }
+            let mut last_error = None;
+            let mut observe = || match query_active_config() {
+                Ok((p, m)) => {
+                    let result = check_saved_layout(paths, modes, &p, &m, &managed);
+                    let ready = result.is_ok();
+                    if let Err(e) = result { last_error = Some(e); }
+                    Some(ready)
+                }
+                Err(e) => { last_error = Some(e); None }
             };
-            restore_extras();
-            match settle_display_restore(
-                || query_active_config().ok().map(|(p, m)| (
-                    same_saved_layout_with_managed(paths, modes, &p, &m, &managed),
-                    keep.iter().all(|(d, independent)| extra_is_restored(d, *independent, &p, &m)),
-                )),
-                || { log!("privacy: display layout drifted after teardown; reapplying saved layout");
-                    let _ = apply_exact_layout("drift retry", paths, modes);
-                    restore_extras(); },
-                || thread::sleep(Duration::from_millis(250)),
-            ) {
-                Some(true) => {}
-                Some(false) => log!("privacy: original layout restored; not all additional virtual displays returned"),
-                None => bail!("原显示器布局未稳定恢复，已保留恢复记录 / Original display layout did not stabilize; recovery data retained"),
+            let wait = || thread::sleep(Duration::from_millis(250));
+            if !settle_saved_layout(&mut observe, || {
+                if let Err(e) = query_active_config().and_then(|(live, _)| keep_new_outputs(paths, &live, &managed))
+                    .and_then(|()| apply_exact_layout("physical restore retry", paths, modes)) {
+                    log!("privacy: physical restore retry: {e:#}");
+                }
+            }, wait) {
+                return Err(last_error.unwrap_or_else(|| anyhow!("unstable readback")).context("原显示器布局未稳定恢复，已保留恢复记录 / Original layout did not stabilize"));
+            }
+            // Physical layout is settled. Never renegotiate its modes to attach an optional output.
+            for (d, independent) in &keep {
+                if !vdisplay::activate_inactive_target(d.adapter_luid, d.target_id, false)
+                    || !query_active_config().is_ok_and(|(p, m)| extra_is_restored(d, *independent, &p, &m)) {
+                    log!("privacy: additional virtual display {} target {}:{}:{} could not be restored independently",
+                        d.id, d.adapter_luid.HighPart, d.adapter_luid.LowPart, d.target_id);
+                }
+            }
+            if !keep.is_empty() && !settle_saved_layout(observe, || {}, wait) {
+                return Err(last_error.unwrap_or_else(|| anyhow!("unstable readback")).context("附加屏激活后物理布局未稳定，已保留恢复记录 / Physical layout after attaching additional displays"));
             }
         }
         Ok(())
@@ -910,6 +884,12 @@ impl PrivacyController {
             .filter(|p| !path_is_virtual(p, &existing_vdisps) && !is_headless_placeholder_path(p))
             .collect();
         let had_physical = !phys_paths.is_empty();
+        for p in &phys_paths {
+            if source_rect(p, &saved_modes).is_none() || target_signal(p, &saved_modes).is_none() {
+                bail!("target={}:{}:{}: missing physical source geometry or signal timing, not entering privacy mode",
+                    p.targetInfo.adapterId.HighPart, p.targetInfo.adapterId.LowPart, p.targetInfo.id);
+            }
+        }
         let primary_spec = primary_physical_spec(&phys_paths, &saved_modes);
 
         // Reuse an existing usable virtual display (preferring one that matches
@@ -921,11 +901,13 @@ impl PrivacyController {
                     same_luid(p.targetInfo.adapterId, v.adapter_luid) && p.targetInfo.id == v.target_id
                 }).is_some_and(|p| {
                     source_device_name(p).is_some_and(|name| vdisplay::active_mode_matches(&name, spec))
-                        && (spec.dpi_percent == 0 || vdisplay::query_monitor_dpi(
+                        && (spec.dpi_percent == 0 || ccd::query_monitor_dpi(
                             p.sourceInfo.adapterId, p.sourceInfo.id) == Some(spec.dpi_percent))
                 }))
             }).cloned() {
                 (existing, None)
+            } else if !had_physical && matches!(request, PrivacyRequest::AutomaticReuseOnly) {
+                bail!("{}", tr("未找到可安全采集的虚拟屏", "No usable virtual display to capture"));
             } else {
                 let spec = preferred.unwrap_or_else(|| {
                     let (width, height, hz) = choose_virtual_spec(primary_spec.0, primary_spec.1, primary_spec.2);
@@ -950,7 +932,7 @@ impl PrivacyController {
         if let Err(e) = serde_json::to_vec(&marker).map_err(anyhow::Error::from)
             .and_then(|json| crate::store::write_atomic(&self.inner.recovery_file, &json))
         {
-            if let Some(cid) = &created_vdisp_id { let _ = vd.close_by_id(cid); }
+            if let Some(cid) = &created_vdisp_id { let _ = vd.close_by_id_if_present(cid, false); }
             return Err(e.context("无法保存隐私屏布局恢复记录 / Could not save display recovery data"));
         }
 
@@ -966,7 +948,7 @@ impl PrivacyController {
                 let (paths, _) = query_active_config()?;
                 let p = &paths[privacy_path_index(&paths, &target_vd)?];
                 if !independent_source(&paths, p) { return Ok(None); }
-                Ok(vdisplay::query_monitor_dpi(p.sourceInfo.adapterId, p.sourceInfo.id))
+                Ok(ccd::query_monitor_dpi(p.sourceInfo.adapterId, p.sourceInfo.id))
             }).ok().flatten()
         } else {
             Some(preferred.map_or(primary_spec.3, |s| s.dpi_percent)).filter(|dpi| *dpi != 0)
@@ -980,7 +962,10 @@ impl PrivacyController {
                     self.mark_restore_pending(Some(peer_id.to_owned()), Some(target_vd.id.clone()), false);
                     bail!("{}: {e:#}; {restore_err:#}", restore_incomplete());
                 }
-                self.clear_recovery_file();
+                if let Err(cleanup) = self.clear_recovery_file() {
+                    self.mark_restore_pending(Some(peer_id.to_owned()), None, false);
+                    return Err(cleanup);
+                }
                 drop(auto_guard_pause);
                 desktop_icons::schedule_restore_when_unlocked(icon_snap, true);
                 return Err(e);
@@ -1100,9 +1085,7 @@ impl PrivacyController {
         drop(active.auto_guard_pause.take());
         if let Err(e) = res {
             log!("privacy: {e:#}; retaining original layout for retry");
-            if lock_first {
-                crate::host::stop_desktops_for_recovery();
-            }
+            crate::host::stop_desktops_for_recovery();
             if should_spawn_unlock_restore(false, active.had_physical, lock_first) {
                 // Never let an old unlock watcher alter a newer privacy session.
                 let ctrl = self.clone();
@@ -1124,7 +1107,7 @@ impl PrivacyController {
             return Err(anyhow!("{}: {e:#}", restore_incomplete()));
         }
 
-        self.clear_recovery_file();
+        self.clear_recovery_file()?;
         *self.inner.recovery.lock().unwrap() = None;
         if let Some(vd) = &self.inner.vdisplay { vd.resume_idle_expiry(); }
         self.restore_idle_dpi_locked();
@@ -1136,7 +1119,7 @@ impl PrivacyController {
 
     /// The owner may select another verified private desktop without altering Windows'
     /// topology or the original recovery snapshot. Registration and close use this same lock.
-    pub(crate) fn move_primary(&self, peer: &str, sid: usize, old: &str, target: &crate::proto::MonitorDesc, bound: &Arc<AtomicBool>) -> Result<bool> {
+    pub(crate) fn move_primary(&self, peer: &str, sid: usize, old: &str, target: &crate::proto::MonitorDesc, bound: &Arc<AtomicBool>, for_close: bool) -> Result<bool> {
         let _op = self.inner.op_lock.try_lock().map_err(|_| crate::monitors::DisplayUnavailable)?;
         {
             let state = self.inner.state.lock().unwrap();
@@ -1145,7 +1128,7 @@ impl PrivacyController {
                 bail!("正在切换屏幕，请稍后重试 / Display switch is still in progress");
             }
             if a.lock_failed || a.owner_peer_id != peer || a.target_vdisp_id != old
-                || !crate::host::unique_primary(peer, sid) || crate::host::private_popout_uses(&target.id) {
+                || !crate::host::unique_primary(peer, sid) || (!for_close && crate::host::private_popout_uses(&target.id)) {
                 return Err(crate::monitors::DisplayUnavailable.into());
             }
         }
@@ -1157,6 +1140,7 @@ impl PrivacyController {
                 || !crate::host::unique_primary(peer, sid) {
                 return Err(crate::monitors::DisplayUnavailable.into());
             }
+            if for_close { crate::host::rebind_private_popout_for_display(&target.id); }
             let mut state = self.inner.state.lock().unwrap();
             let a = state.as_mut().ok_or(crate::monitors::DisplayUnavailable)?;
             a.handoff = Some((old.to_owned(), Arc::downgrade(bound)));
@@ -1182,132 +1166,6 @@ impl PrivacyController {
         ids.extend(a.created_vdisp_id.iter().cloned());
         ids.extend(a.retiring_target().map(str::to_owned));
         ids
-    }
-
-    fn check_display_close(&self, vd: &VirtualDisplayManager, id: &str) -> Result<()> {
-        if self.is_recovering() { bail!("{}", restore_incomplete()); }
-        if self.is_active()
-            && (self.restore_targets(vd).iter().any(|p| p.eq_ignore_ascii_case(id)) || vd.active_display_count() <= 1)
-        {
-            bail!("{}", tr("这块屏正在显示、切换或用于恢复原布局。请先切到另一块虚拟屏；若仍不能关闭，须先关闭隐私模式。",
-                "This display is in use or needed to restore the original layout. Switch screens first; if it is still protected, turn privacy off before closing it."));
-        }
-        Ok(())
-    }
-
-    pub fn close_display(&self, vd: &VirtualDisplayManager, id: &str, before: impl FnOnce()) -> Result<VirtualDisplayInfo> {
-        self.close_display_if_present(vd, id, before)?
-            .ok_or_else(|| anyhow!("虚拟屏不存在: {id}"))
-    }
-
-    pub fn close_display_if_present(
-        &self,
-        vd: &VirtualDisplayManager,
-        id: &str,
-        before: impl FnOnce(),
-    ) -> Result<Option<VirtualDisplayInfo>> {
-        let _op = self.inner.op_lock.lock().unwrap();
-        self.check_display_close(vd, id)?;
-        if vd.list().iter().any(|d| d.id.eq_ignore_ascii_case(id)) {
-            before();
-        }
-        let removed = vd.close_by_id_if_present(id, self.is_active());
-        if !matches!(removed, Ok(None)) {
-            self.verify_after_display_change(vd)?;
-        }
-        removed
-    }
-
-    pub fn close_display_by_slot(&self, vd: &VirtualDisplayManager, slot: u8) -> Result<VirtualDisplayInfo> {
-        let _op = self.inner.op_lock.lock().unwrap();
-        let removed = vd.close_by_slot(slot, self.is_active(), |id| {
-            self.check_display_close(vd, id)?;
-            crate::host::close_detached_for_display(id);
-            Ok(())
-        });
-        self.verify_after_display_change(vd)?;
-        removed
-    }
-
-    pub(crate) fn restore_remembered_displays(
-        &self, vd: &VirtualDisplayManager, peer: &str, name: &str, req: &[crate::proto::VdisplaySpec],
-        cancelled: impl Fn() -> bool,
-    ) -> vdisplay::RestoreOutcome {
-        let _op = self.inner.op_lock.lock().unwrap();
-        if self.is_active() {
-            return vdisplay::RestoreOutcome {
-                snapshot: vd.owned_temporary_snapshot_matched(peer, req),
-                error: (!req.is_empty()).then(|| tr("隐私屏正在使用或恢复，未恢复已记住的虚拟屏",
-                    "Privacy mode is active or recovering; remembered displays were not restored").into()),
-            };
-        }
-        vd.restore_remote_displays(peer, name, req, cancelled)
-    }
-
-    /// Creates a remote virtual display serialized under `privacy.op_lock`.
-    /// Rejects creation during `PendingRestore` recovery and rejects `Auto`
-    /// displays when physical monitors exist (including suppressed physical
-    /// monitors during active privacy mode). While privacy is active, topology
-    /// persistence is disabled and woken physical monitors are re-suppressed.
-    #[allow(clippy::too_many_arguments)]
-    pub fn create_display(
-        &self,
-        vd: &VirtualDisplayManager,
-        peer_id: &str,
-        peer_name: &str,
-        kind: DisplayKind,
-        width: u16,
-        height: u16,
-        hz: u16,
-        dpi_percent: u16,
-        live_has_physical: bool,
-    ) -> Result<VirtualDisplayInfo> {
-        let _op = self.inner.op_lock.lock().unwrap();
-        let is_recovering = self.is_recovering();
-        let (privacy_active, privacy_had_physical) = {
-            let st = self.inner.state.lock().unwrap();
-            match st.as_ref() {
-                Some(a) => (true, a.had_physical),
-                None => (false, false),
-            }
-        };
-        let decision = evaluate_create_display_policy(
-            is_recovering,
-            privacy_active,
-            privacy_had_physical,
-            live_has_physical,
-            kind,
-        )?;
-        let info = vd.add_remote_with_options(
-            peer_id,
-            peer_name,
-            kind,
-            width,
-            height,
-            hz,
-            dpi_percent,
-            decision.persist_topology,
-        );
-        if privacy_active {
-            self.verify_after_display_change(vd)?;
-        }
-        info
-    }
-
-    // Called under op_lock, even after a driver operation returned an error: Windows may
-    // already have changed the topology. Don't report a private session we cannot verify.
-    fn verify_after_display_change(&self, vd: &VirtualDisplayManager) -> Result<()> {
-        let target = self.inner.state.lock().unwrap().as_ref().map(|a| (a.target_vdisp_id.clone(), a.had_physical));
-        let Some((id, had_physical)) = target else { return Ok(()); };
-        let Err(e) = ensure_private_output(vd, &id, had_physical) else { return Ok(()); };
-
-        crate::host::stop_desktops_for_recovery();
-        // Keep the existing input guard until Windows confirms a lock; a stale
-        // headless snapshot is not proof that no physical display is visible now.
-        if let Err(recovery) = self.restore_locked(true, true) {
-            bail!("{}: {e:#}; {recovery:#}", restore_incomplete());
-        }
-        Err(e.context("无法保持隐私，已停止远程画面 / Could not keep the desktop private; streaming stopped"))
     }
 
     pub fn lock_error(&self) -> String {
@@ -1442,67 +1300,6 @@ impl PrivacyController {
     }
 }
 
-fn query_active_config() -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
-    unsafe {
-        let flags = QDC_ONLY_ACTIVE_PATHS;
-        for _ in 0..4 {
-            let mut path_count = 0u32;
-            let mut mode_count = 0u32;
-            let rc = GetDisplayConfigBufferSizes(flags, &mut path_count, &mut mode_count);
-            if rc != ERROR_SUCCESS {
-                bail!("GetDisplayConfigBufferSizes failed: {rc:?}");
-            }
-            if path_count == 0 {
-                return Ok((Vec::new(), Vec::new()));
-            }
-            let mode_alloc = mode_count.max(1);
-            mode_count = mode_alloc;
-            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
-            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_alloc as usize];
-            let rc = QueryDisplayConfig(
-                flags,
-                &mut path_count,
-                paths.as_mut_ptr(),
-                &mut mode_count,
-                modes.as_mut_ptr(),
-                None,
-            );
-            if rc == ERROR_SUCCESS {
-                paths.truncate(path_count as usize);
-                modes.truncate(mode_count as usize);
-                return Ok((paths, modes));
-            }
-            if rc != ERROR_INSUFFICIENT_BUFFER {
-                bail!("QueryDisplayConfig failed: {rc:?}");
-            }
-        }
-        bail!("QueryDisplayConfig failed: ERROR_INSUFFICIENT_BUFFER after retries")
-    }
-}
-
-fn source_device_name(path: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
-    unsafe {
-        let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
-            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-                size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
-                adapterId: path.sourceInfo.adapterId,
-                id: path.sourceInfo.id,
-            },
-            ..Default::default()
-        };
-        if DisplayConfigGetDeviceInfo(&mut src_name.header) != ERROR_SUCCESS.0 as i32 {
-            return None;
-        }
-        let len = src_name
-            .viewGdiDeviceName
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(src_name.viewGdiDeviceName.len());
-        Some(String::from_utf16_lossy(&src_name.viewGdiDeviceName[..len]))
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ActiveTargetKey {
     pub luid_low: u32,
@@ -1624,7 +1421,7 @@ fn primary_physical_spec(
                     .then_some(crate::monitors::normalize_refresh_hz(dm.dmDisplayFrequency) as u32)
             })
             .unwrap_or(60);
-        let dpi = vdisplay::query_monitor_dpi(p.sourceInfo.adapterId, p.sourceInfo.id).unwrap_or(0);
+        let dpi = ccd::query_monitor_dpi(p.sourceInfo.adapterId, p.sourceInfo.id).unwrap_or(0);
         if pos.x == 0 && pos.y == 0 && w > 0 && h > 0 {
             return (w, h, hz, dpi);
         }
@@ -1646,10 +1443,10 @@ fn private_virtual_metrics(vd: &VirtualDisplayManager, target: &VirtualDisplayIn
             return Err(LayoutNotReady.into());
         }
         let src = p.sourceInfo;
-        let observed = vdisplay::query_monitor_dpi(src.adapterId, src.id);
+        let observed = ccd::query_monitor_dpi(src.adapterId, src.id);
         let effective = if let (Some(want), Some(now)) = (wanted, observed) && want != now {
-            vdisplay::set_monitor_dpi(src.adapterId, src.id, want, reused.then_some(now));
-            vdisplay::query_monitor_dpi(src.adapterId, src.id)
+            ccd::set_monitor_dpi(src.adapterId, src.id, want, reused.then_some(now));
+            ccd::query_monitor_dpi(src.adapterId, src.id)
         } else { observed };
         let size = source_rect(p, &modes).map(|(_, _, w, h)| (w, h));
         log!("privacy: virtual {} size={size:?} dpi wanted={wanted:?} observed={observed:?} effective={effective:?} reused={reused}", target.id);
@@ -1841,13 +1638,7 @@ fn disable_physical_keep_virtual(
     }
 
     // IMPORTANT: omit SDC_SAVE_TO_DATABASE so a power loss or reboot restores physical monitors automatically.
-    let rc = unsafe {
-        SetDisplayConfig(
-            Some(&virt_paths),
-            Some(&modes),
-            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
-        )
-    };
+    let rc = set_display_config(Some(&virt_paths), Some(&modes), SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
     if rc != ERROR_SUCCESS.0 as i32 {
         bail!(
             "{} (SetDisplayConfig={rc})",
@@ -1866,18 +1657,19 @@ pub(crate) fn is_headless_placeholder_path(p: &DISPLAYCONFIG_PATH_INFO) -> bool 
         || (p.targetInfo.statusFlags & DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_MASK) != 0
 }
 
+fn keep_new_outputs(saved: &[DISPLAYCONFIG_PATH_INFO], live: &[DISPLAYCONFIG_PATH_INFO], managed: &[VirtualDisplayInfo]) -> Result<()> {
+    if let Some(p) = live.iter().find(|p| !path_is_virtual(p, managed) && !is_headless_placeholder_path(p)
+        && !saved.iter().any(|s| same_luid(s.targetInfo.adapterId, p.targetInfo.adapterId) && s.targetInfo.id == p.targetInfo.id)) {
+        let t = p.targetInfo;
+        bail!("new physical output target={}:{}:{}; refusing to overwrite it", t.adapterId.HighPart, t.adapterId.LowPart, t.id);
+    }
+    Ok(())
+}
+
 pub(crate) fn original_physical_visible(saved: &[DISPLAYCONFIG_PATH_INFO], live: &[DISPLAYCONFIG_PATH_INFO],
     managed: &[VirtualDisplayInfo]) -> bool {
     saved.iter().filter(|p| !path_is_virtual(p, managed) && !is_headless_placeholder_path(p)).any(|p| live.iter().any(|q|
         same_luid(p.targetInfo.adapterId, q.targetInfo.adapterId) && p.targetInfo.id == q.targetInfo.id))
-}
-
-fn source_rect(p: &DISPLAYCONFIG_PATH_INFO, modes: &[DISPLAYCONFIG_MODE_INFO]) -> Option<(i32, i32, u32, u32)> {
-    let idx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize;
-    let m = modes.get(idx)?;
-    if m.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE { return None; }
-    let src = unsafe { m.Anonymous.sourceMode };
-    Some((src.position.x, src.position.y, src.width, src.height))
 }
 
 fn same_refresh(want: DISPLAYCONFIG_RATIONAL, got: DISPLAYCONFIG_RATIONAL) -> bool {
@@ -1907,98 +1699,6 @@ fn path_is_saved_virtual(path: &DISPLAYCONFIG_PATH_INFO, vdisps: &[VirtualDispla
         )
 }
 
-fn rects_touch_edge(a: (i32, i32, u32, u32), b: (i32, i32, u32, u32)) -> bool {
-    let (ax1, ay1, ax2, ay2) = (a.0 as i64, a.1 as i64, a.0 as i64 + a.2 as i64, a.1 as i64 + a.3 as i64);
-    let (bx1, by1, bx2, by2) = (b.0 as i64, b.1 as i64, b.0 as i64 + b.2 as i64, b.1 as i64 + b.3 as i64);
-    let x_overlap = ax1.max(bx1) < ax2.min(bx2);
-    let y_overlap = ay1.max(by1) < ay2.min(by2);
-    let x_touch = ax1.max(bx1) <= ax2.min(bx2);
-    let y_touch = ay1.max(by1) <= ay2.min(by2);
-    (x_touch && y_overlap) || (y_touch && x_overlap)
-}
-
-fn compact_disconnected_sources(phys: &[DISPLAYCONFIG_PATH_INFO], modes: &mut [DISPLAYCONFIG_MODE_INFO]) {
-    let mut idxs: Vec<usize> = Vec::new();
-    for p in phys {
-        let idx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize;
-        if !idxs.contains(&idx) && source_rect(p, modes).is_some() {
-            idxs.push(idx);
-        }
-    }
-    if idxs.len() <= 1 {
-        return;
-    }
-    let rect_of = |modes: &[DISPLAYCONFIG_MODE_INFO], idx: usize| -> (i32, i32, u32, u32) {
-        let s = unsafe { modes[idx].Anonymous.sourceMode };
-        (s.position.x, s.position.y, s.width, s.height)
-    };
-    for _ in 0..idxs.len() {
-        let mut comp = vec![false; idxs.len()];
-        let mut stack = vec![0usize];
-        comp[0] = true;
-        while let Some(u) = stack.pop() {
-            let ru = rect_of(modes, idxs[u]);
-            for v in 0..idxs.len() {
-                if !comp[v] && rects_touch_edge(ru, rect_of(modes, idxs[v])) {
-                    comp[v] = true;
-                    stack.push(v);
-                }
-            }
-        }
-        if comp.iter().all(|&c| c) {
-            break;
-        }
-        // Find the closest disconnected source to the primary component and translate its component to touch.
-        let mut best: Option<(i64, usize, i32, i32)> = None;
-        for u in 0..idxs.len() {
-            if !comp[u] { continue; }
-            let a = rect_of(modes, idxs[u]);
-            let (ax1, ay1, ax2, ay2) = (a.0 as i64, a.1 as i64, a.0 as i64 + a.2 as i64, a.1 as i64 + a.3 as i64);
-            for v in 0..idxs.len() {
-                if comp[v] { continue; }
-                let b = rect_of(modes, idxs[v]);
-                let (bx1, by1, bx2, by2) = (b.0 as i64, b.1 as i64, b.0 as i64 + b.2 as i64, b.1 as i64 + b.3 as i64);
-                let mut dx = if bx1 > ax2 { ax2 - bx1 } else if bx2 < ax1 { ax1 - bx2 } else { 0 };
-                let mut dy = if by1 > ay2 { ay2 - by1 } else if by2 < ay1 { ay1 - by2 } else { 0 };
-                // Ensure the translated rectangle shares a positive-length edge, never just a corner.
-                let shifted = ((b.0 as i64 + dx) as i32, (b.1 as i64 + dy) as i32, b.2, b.3);
-                if !rects_touch_edge(a, shifted) {
-                    if dx != 0 || ax1 == bx2 || ax2 == bx1 {
-                        dy = ay1 - by1;
-                    } else {
-                        dx = ax1 - bx1;
-                    }
-                }
-                let dist = dx.abs() + dy.abs();
-                if best.is_none_or(|(d, _, _, _)| dist < d) {
-                    best = Some((dist, v, dx as i32, dy as i32));
-                }
-            }
-        }
-        let Some((_, seed, dx, dy)) = best else { break; };
-        let mut move_set = vec![false; idxs.len()];
-        let mut mstack = vec![seed];
-        move_set[seed] = true;
-        while let Some(u) = mstack.pop() {
-            let ru = rect_of(modes, idxs[u]);
-            for v in 0..idxs.len() {
-                if !comp[v] && !move_set[v] && rects_touch_edge(ru, rect_of(modes, idxs[v])) {
-                    move_set[v] = true;
-                    mstack.push(v);
-                }
-            }
-        }
-        for (i, &mv) in move_set.iter().enumerate() {
-            if mv {
-                unsafe {
-                    modes[idxs[i]].Anonymous.sourceMode.position.x += dx;
-                    modes[idxs[i]].Anonymous.sourceMode.position.y += dy;
-                }
-            }
-        }
-    }
-}
-
 /// Strip managed or indirect virtual displays from the physical recovery snapshot so
 /// closing or changing an optional virtual screen can never block restoring the physical
 /// desktop. Compacts any gap left by a removed middle virtual display and anchors `(0, 0)`
@@ -2017,25 +1717,7 @@ pub(crate) fn physical_recovery_snapshot(
         return (paths.to_vec(), modes.to_vec());
     }
     let mut out_modes = modes.to_vec();
-    compact_disconnected_sources(&phys, &mut out_modes);
-    let has_origin = phys.iter().any(|p| source_rect(p, &out_modes).is_some_and(|(x, y, _, _)| x == 0 && y == 0));
-    if !has_origin
-        && let Some((dx, dy, _, _)) = phys.iter().find_map(|p| source_rect(p, &out_modes))
-    {
-        let mut shifted = std::collections::HashSet::new();
-        for p in &phys {
-            let idx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize;
-            if shifted.insert(idx)
-                && let Some(m) = out_modes.get_mut(idx)
-                && m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
-            {
-                unsafe {
-                    m.Anonymous.sourceMode.position.x -= dx;
-                    m.Anonymous.sourceMode.position.y -= dy;
-                }
-            }
-        }
-    }
+    normalize_topology_positions(&phys, &mut out_modes);
     (phys, out_modes)
 }
 
@@ -2043,13 +1725,18 @@ pub(crate) fn physical_recovery_snapshot(
 /// Verify original target identity and desktop geometry, not path count/API success.
 /// Extra live paths are permitted ONLY when they are managed SudoVDA virtual displays.
 /// Managed/indirect virtual outputs in legacy snapshots are optional when physical outputs exist.
-pub(crate) fn same_saved_layout_with_managed(
+pub(crate) fn same_saved_layout_with_managed(saved: &[DISPLAYCONFIG_PATH_INFO], saved_modes: &[DISPLAYCONFIG_MODE_INFO],
+    now: &[DISPLAYCONFIG_PATH_INFO], modes: &[DISPLAYCONFIG_MODE_INFO], managed: &[VirtualDisplayInfo]) -> bool {
+    check_saved_layout(saved, saved_modes, now, modes, managed).is_ok()
+}
+
+fn check_saved_layout(
     saved: &[DISPLAYCONFIG_PATH_INFO],
     saved_modes: &[DISPLAYCONFIG_MODE_INFO],
     now: &[DISPLAYCONFIG_PATH_INFO],
     modes: &[DISPLAYCONFIG_MODE_INFO],
     managed: &[VirtualDisplayInfo],
-) -> bool {
+) -> Result<()> {
     let required: Vec<&DISPLAYCONFIG_PATH_INFO> = saved
         .iter()
         .filter(|p| !path_is_saved_virtual(p, managed))
@@ -2059,9 +1746,7 @@ pub(crate) fn same_saved_layout_with_managed(
     } else {
         required
     };
-    if expected.is_empty() || now.len() < expected.len() {
-        return false;
-    }
+    if expected.is_empty() { bail!("no targets in recovery snapshot"); }
     let virtual_at_origin = now.iter().any(|q| {
         path_is_virtual(q, managed) && source_rect(q, modes).is_some_and(|(x, y, _, _)| x == 0 && y == 0)
     });
@@ -2087,26 +1772,31 @@ pub(crate) fn same_saved_layout_with_managed(
     } else {
         (0, 0)
     };
-    let all_saved_match = expected.iter().all(|p| {
-        source_rect(p, saved_modes).is_some_and(|(sx, sy, sw, sh)| {
-            let want_rect = (sx + dx, sy + dy, sw, sh);
-            now.iter().any(|q|
-                same_luid(p.targetInfo.adapterId, q.targetInfo.adapterId) && p.targetInfo.id == q.targetInfo.id
-                && p.targetInfo.rotation == q.targetInfo.rotation
-                && same_refresh(p.targetInfo.refreshRate, q.targetInfo.refreshRate)
-                && source_rect(q, modes) == Some(want_rect)
-                && (path_is_virtual(p, managed) || target_signal(p, saved_modes).is_none_or(|want| target_signal(q, modes).is_some_and(|got|
-                    want.activeSize == got.activeSize && want.scanLineOrdering == got.scanLineOrdering
-                        && same_refresh(want.vSyncFreq, got.vSyncFreq)))))
-        })
-    });
-    if !all_saved_match {
-        return false;
+    let same_target = |p: &DISPLAYCONFIG_PATH_INFO, q: &DISPLAYCONFIG_PATH_INFO|
+        same_luid(p.targetInfo.adapterId, q.targetInfo.adapterId) && p.targetInfo.id == q.targetInfo.id;
+    for p in &expected {
+        let id = p.targetInfo;
+        let error = |field: &str| anyhow!("target={}:{}:{} differs: {field}", id.adapterId.HighPart, id.adapterId.LowPart, id.id);
+        let q = now.iter().find(|q| same_target(p, q)).ok_or_else(|| error("missing output"))?;
+        let (x,y,w,h) = source_rect(p, saved_modes).ok_or_else(|| error("saved source mode"))?;
+        let (lx,ly,lw,lh) = source_rect(q, modes).ok_or_else(|| error("live source mode"))?;
+        if (w,h) != (lw,lh) { return Err(error("resolution")); }
+        if (x + dx,y + dy) != (lx,ly) { return Err(error("position")); }
+        if p.targetInfo.rotation != q.targetInfo.rotation { return Err(error("rotation")); }
+        if !same_refresh(p.targetInfo.refreshRate, q.targetInfo.refreshRate) { return Err(error("refresh rate")); }
+        if !path_is_virtual(p, managed) {
+            let want = target_signal(p, saved_modes).ok_or_else(|| error("saved target signal"))?;
+            let got = target_signal(q, modes).ok_or_else(|| error("target signal"))?;
+            if want.activeSize != got.activeSize { return Err(error("signal resolution")); }
+            if want.scanLineOrdering != got.scanLineOrdering { return Err(error("scan order")); }
+            if !same_refresh(want.vSyncFreq, got.vSyncFreq) { return Err(error("signal refresh rate")); }
+        }
     }
-    now.iter().all(|q| {
-        expected.iter().any(|p| same_luid(p.targetInfo.adapterId, q.targetInfo.adapterId) && p.targetInfo.id == q.targetInfo.id)
-            || path_is_virtual(q, managed)
-    })
+    if let Some(q) = now.iter().find(|q| !expected.iter().any(|p| same_target(p,q)) && !path_is_virtual(q, managed)) {
+        let t = q.targetInfo;
+        bail!("unexpected output target={}:{}:{}", t.adapterId.HighPart, t.adapterId.LowPart, t.id);
+    }
+    Ok(())
 }
 
 #[allow(dead_code)]
@@ -2118,29 +1808,21 @@ fn same_saved_layout(saved: &[DISPLAYCONFIG_PATH_INFO], saved_modes: &[DISPLAYCO
 /// Seven consecutive observations at 250ms spacing include a full 1.5s after
 /// the last mismatch. One exact retry after two mismatches; never loop forever.
 pub(crate) fn settle_saved_layout(mut observe: impl FnMut() -> Option<bool>, repair: impl FnMut(), wait: impl FnMut()) -> bool {
-    settle_display_restore(|| observe().map(|matches| (matches, true)), repair, wait).is_some()
-}
-
-// Additional virtual displays are best effort; only the original layout can clear recovery.
-fn settle_display_restore(mut observe: impl FnMut() -> Option<(bool, bool)>, mut repair: impl FnMut(), mut wait: impl FnMut()) -> Option<bool> {
-    let (mut original, mut complete, mut missing, mut retried) = (0, 0, 0, false);
+    let mut repair = Some(repair);
+    let mut wait = wait;
+    let (mut stable, mut missing) = (0, 0);
     for i in 0..20 {
         match observe() {
-            Some((true, extras)) => {
-                original += 1;
-                complete = if extras { complete + 1 } else { 0 };
-                missing = 0;
-                if complete >= 7 { return Some(true); }
+            Some(true) => { stable += 1; missing = 0; if stable >= 7 { return true; } }
+            Some(false) => {
+                stable = 0; missing += 1;
+                if missing >= 2 && let Some(mut fix) = repair.take() { fix(); }
             }
-            Some((false, _)) => {
-                original = 0; complete = 0; missing += 1;
-                if missing >= 2 && !retried { retried = true; repair(); }
-            }
-            None => { original = 0; complete = 0; missing = 0; }
+            None => { stable = 0; missing = 0; }
         }
         if i < 19 { wait(); }
     }
-    (original >= 7).then_some(false)
+    false
 }
 
 // A strict restore can itself wake an originally inactive target before its mode is verified.
@@ -2187,7 +1869,7 @@ fn log_recovery_outputs(stage: &str, paths: &[DISPLAYCONFIG_PATH_INFO], modes: &
 }
 
 fn apply_exact_layout(operation: &str, paths: &[DISPLAYCONFIG_PATH_INFO], modes: &[DISPLAYCONFIG_MODE_INFO]) -> Result<()> {
-    let rc = unsafe { SetDisplayConfig(Some(paths), Some(modes), SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG) };
+    let rc = set_display_config(Some(paths), Some(modes), SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG);
     log!("privacy: exact {operation} SetDisplayConfig={rc}");
     if rc != ERROR_SUCCESS.0 as i32 { bail!("SetDisplayConfig {operation} failed: {rc}"); }
     Ok(())
@@ -2195,7 +1877,7 @@ fn apply_exact_layout(operation: &str, paths: &[DISPLAYCONFIG_PATH_INFO], modes:
 
 fn apply_saved_layout(paths: &[DISPLAYCONFIG_PATH_INFO], modes: &[DISPLAYCONFIG_MODE_INFO]) -> bool {
     if paths.is_empty() { return false; }
-    let rc = unsafe { SetDisplayConfig(Some(paths), Some(modes), SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES) };
+    let rc = set_display_config(Some(paths), Some(modes), SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
     log!("privacy: saved fallback SetDisplayConfig={rc}");
     rc == ERROR_SUCCESS.0 as i32
 }
@@ -2208,30 +1890,28 @@ fn restore_display_config(
     saved_paths: Option<&[DISPLAYCONFIG_PATH_INFO]>,
     saved_modes: Option<&[DISPLAYCONFIG_MODE_INFO]>,
 ) -> bool {
-    unsafe {
-        if let (Some(paths), Some(modes)) = (saved_paths, saved_modes)
-            && !paths.is_empty()
-        {
-            if apply_exact_layout("restore", paths, modes).is_ok() || apply_saved_layout(paths, modes) { return true; }
-            log!("privacy: saved SetDisplayConfig restore failed; trying SDC_USE_DATABASE_CURRENT");
-        }
-        let rc = SetDisplayConfig(None, None, SDC_APPLY | SDC_USE_DATABASE_CURRENT);
-        if rc == ERROR_SUCCESS.0 as i32 {
-            return true;
-        }
-        log!("privacy: SDC_USE_DATABASE_CURRENT returned {rc}; trying SDC_TOPOLOGY_EXTEND / INTERNAL");
-        // Note: SDC_TOPOLOGY_* flags must NOT be combined with SDC_ALLOW_CHANGES (returns ERROR_INVALID_PARAMETER 87).
-        let rc_ext = SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND);
-        if rc_ext == ERROR_SUCCESS.0 as i32 {
-            return true;
-        }
-        let rc_int = SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_INTERNAL);
-        if rc_int == ERROR_SUCCESS.0 as i32 {
-            return true;
-        }
-        log!("privacy: fallback topology restore returned ext={rc_ext}, int={rc_int}");
-        false
+    if let (Some(paths), Some(modes)) = (saved_paths, saved_modes)
+        && !paths.is_empty()
+    {
+        if apply_exact_layout("restore", paths, modes).is_ok() || apply_saved_layout(paths, modes) { return true; }
+        log!("privacy: saved SetDisplayConfig restore failed; trying SDC_USE_DATABASE_CURRENT");
     }
+    let rc = set_display_config(None, None, SDC_APPLY | SDC_USE_DATABASE_CURRENT);
+    if rc == ERROR_SUCCESS.0 as i32 {
+        return true;
+    }
+    log!("privacy: SDC_USE_DATABASE_CURRENT returned {rc}; trying SDC_TOPOLOGY_EXTEND / INTERNAL");
+    // Note: SDC_TOPOLOGY_* flags must NOT be combined with SDC_ALLOW_CHANGES (returns ERROR_INVALID_PARAMETER 87).
+    let rc_ext = set_display_config(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND);
+    if rc_ext == ERROR_SUCCESS.0 as i32 {
+        return true;
+    }
+    let rc_int = set_display_config(None, None, SDC_APPLY | SDC_TOPOLOGY_INTERNAL);
+    if rc_int == ERROR_SUCCESS.0 as i32 {
+        return true;
+    }
+    log!("privacy: fallback topology restore returned ext={rc_ext}, int={rc_int}");
+    false
 }
 
 /// Pure helper: whether `disable` should spawn the background unlock-restore
@@ -2469,16 +2149,6 @@ mod tests {
     }
 
     #[test]
-    fn detached_display_blocked_while_privacy_topology_is_changing() {
-        let p = PrivacyController::new(PathBuf::from("detached-test.key"), false, None);
-        assert!(p.permits_detached_display());
-        let op = p.inner.op_lock.lock().unwrap();
-        assert!(!p.permits_detached_display());
-        drop(op);
-        assert!(p.permits_detached_display());
-    }
-
-    #[test]
     fn issue34_private_grant_only_accepts_a_distinct_screen_for_its_live_owner() {
         let ok = private_sibling_allowed;
         assert!(ok(true, "owner", "owner", "screen-a", "screen-b", "grant", "grant", true));
@@ -2504,6 +2174,8 @@ mod tests {
             owner: Some("owner".into()), target: Some("virtual-a".into()), lock_first: false, keep_extra: None,
         });
         assert!(p.is_active());
+        assert!(p.recover_local_layout().is_err(), "a missing journal cannot release remote capture");
+        assert!(p.is_recovering());
         assert_eq!(p.protected_display().as_deref(), Some("virtual-a"));
         assert!(p.prepare_primary("other", true).is_err());
         assert!(p.prepare_primary("owner", false).is_err());
@@ -2515,9 +2187,9 @@ mod tests {
         let marker = RecoveryMarker { version: 1, had_physical: false, created_vdisp_id: None,
             paths_hex: String::new(), modes_hex: String::new(), icon_snap: None };
         std::fs::write(&p.inner.recovery_file, serde_json::to_vec(&marker).unwrap()).unwrap();
-        assert!(!p.prepare_primary("owner", true).unwrap());
+        p.recover_local_layout().expect("the local console can complete the journal without the original owner");
         assert!(!p.is_active());
-        assert!(p.permits_detached_display());
+        p.admit_detached("owner", "virtual-b", None, |lease| assert!(lease.is_none())).unwrap();
         assert!(!p.inner.recovery_file.exists());
         std::fs::remove_dir(dir).unwrap();
     }
@@ -2623,20 +2295,12 @@ mod tests {
         assert!(!settle_saved_layout(|| None, || panic!("query failure is not evidence of drift"), || {}));
     }
 
-    #[test]
-    fn issue45_missing_virtual_extra_does_not_hold_a_verified_original_layout() {
-        assert_eq!(settle_display_restore(|| Some((true, false)),
-            || panic!("do not rewrite the original layout for an optional screen"), || {}),
-            Some(false));
-
-        let mut samples = [Some((true, false)); 20];
-        samples[14] = None;
-        let mut samples = samples.into_iter();
-        assert_eq!(settle_display_restore(|| samples.next().flatten(), || {}, || {}), None);
-
-        let mut repairs = 0;
-        assert_eq!(settle_display_restore(|| Some((false, true)), || repairs += 1, || {}), None);
-        assert_eq!(repairs, 1);
+    fn fixture_signal(adapter: LUID, id: u32) -> DISPLAYCONFIG_MODE_INFO {
+        let mut target = DISPLAYCONFIG_MODE_INFO { infoType: DISPLAYCONFIG_MODE_INFO_TYPE_TARGET, adapterId: adapter, id, ..Default::default() };
+        target.Anonymous.targetMode.targetVideoSignalInfo.activeSize.cx = 1920;
+        target.Anonymous.targetMode.targetVideoSignalInfo.activeSize.cy = 1080;
+        target.Anonymous.targetMode.targetVideoSignalInfo.vSyncFreq = DISPLAYCONFIG_RATIONAL { Numerator: 60, Denominator: 1 };
+        target
     }
 
     #[test]
@@ -2649,18 +2313,21 @@ mod tests {
         m.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
         m.Anonymous.sourceMode.width = 1920;
         m.Anonymous.sourceMode.height = 1080;
-        let mut q = p; q.targetInfo.id = 42;
+        let sig = fixture_signal(LUID::default(), 41);
+        p.targetInfo.Anonymous.modeInfoIdx = 1;
+        let mut q = p; q.targetInfo.id = 42; q.targetInfo.Anonymous.modeInfoIdx = 2;
         assert!(!original_physical_visible(&[p], &[q], &[]));
         assert!(original_physical_visible(&[p], &[p], &[]));
-        assert!(!same_saved_layout(&[p], &[m], &[q], &[m]));
-        assert!(same_saved_layout(&[p, q], &[m], &[q, p], &[m]));
+        assert!(!same_saved_layout(&[p], &[m,sig], &[q], &[m,sig]));
+        let modes = [m, sig, fixture_signal(LUID::default(), 42)];
+        assert!(same_saved_layout(&[p, q], &modes, &[q, p], &modes));
         let mut shifted = m; shifted.Anonymous.sourceMode.position = POINTL { x: 1920, y: 0 };
-        assert!(!same_saved_layout(&[p], &[m], &[p], &[shifted]));
+        assert!(!same_saved_layout(&[p], &[m,sig], &[p], &[shifted,sig]));
         p.targetInfo.refreshRate.Numerator = 60; p.targetInfo.refreshRate.Denominator = 1;
         q = p; q.targetInfo.refreshRate.Numerator = 30;
-        assert!(!same_saved_layout(&[p], &[m], &[q], &[m]));
+        assert!(!same_saved_layout(&[p], &[m,sig], &[q], &[m,sig]));
         q.targetInfo.refreshRate.Numerator = 60000; q.targetInfo.refreshRate.Denominator = 1001;
-        assert!(same_saved_layout(&[p], &[m], &[q], &[m]));
+        assert!(same_saved_layout(&[p], &[m,sig], &[q], &[m,sig]));
     }
 
     #[test]
@@ -2725,6 +2392,7 @@ mod tests {
         target.Anonymous.targetMode.targetVideoSignalInfo.activeSize.cy = 1080;
         target.Anonymous.targetMode.targetVideoSignalInfo.vSyncFreq = path.targetInfo.refreshRate;
         let saved = [source, target];
+        assert!(check_saved_layout(&[path], &[source], &[path], &saved, &[]).unwrap_err().to_string().contains("saved target signal"));
         assert!(same_saved_layout(&[path], &saved, &[path], &saved));
         target.Anonymous.targetMode.targetVideoSignalInfo.activeSize.cx = 3840;
         target.Anonymous.targetMode.targetVideoSignalInfo.activeSize.cy = 2160;
@@ -2840,13 +2508,18 @@ mod tests {
     }
 
     #[test]
-    fn background_vdisplay_reconcile_blocked_during_privacy_transition() {
-        let p = PrivacyController::new(PathBuf::from("reconcile-guard-test.key"), false, None);
-        assert!(p.allows_background_vdisplay_reconcile());
-        let op = p.inner.op_lock.lock().unwrap();
-        assert!(!p.allows_background_vdisplay_reconcile());
-        drop(op);
-        assert!(p.allows_background_vdisplay_reconcile());
+    fn background_work_holds_the_display_gate_until_the_last_write() {
+        let vd = VirtualDisplayManager::new("gate-test".into(), PathBuf::from("gate-test.txt"), None);
+        let p = PrivacyController::new(PathBuf::from("gate.key"), false, Some(vd.clone()));
+        let gate = Arc::downgrade(&p.inner);
+        let run = || PrivacyController::background(&gate, &vd, None, |_| Ok(p.inner.op_lock.try_lock().is_err())).unwrap();
+        assert_eq!(run(), Some(true));
+        let held = p.inner.op_lock.lock().unwrap();
+        assert_eq!(run(), None);
+        drop(held);
+        *p.inner.recovery.lock().unwrap() = Some(PendingRestore { owner: None, target: None, lock_first: false, keep_extra: None });
+        assert_eq!(run(), None);
+        vd.shutdown(false);
     }
 
     #[test]
@@ -2894,6 +2567,7 @@ mod tests {
             p.sourceInfo.Anonymous.modeInfoIdx = mode_idx;
             p.targetInfo.adapterId = adapter;
             p.targetInfo.id = target_id;
+            p.targetInfo.Anonymous.modeInfoIdx = 2;
             p.targetInfo.targetAvailable = true.into();
             p
         };
@@ -2901,7 +2575,8 @@ mod tests {
         let gpu = LUID { LowPart: 1, HighPart: 0 };
         let vda = LUID { LowPart: 2, HighPart: 0 };
         let saved_paths = [make_path(gpu, 0, 10, 0)];
-        let saved_modes = [make_mode(gpu, 0, 0, 1920, 1080)];
+        let sig = fixture_signal(gpu, 10);
+        let saved_modes = [make_mode(gpu, 0, 0, 1920, 1080), Default::default(), sig];
 
         let v_extra = VirtualDisplayInfo {
             slot: 2,
@@ -2922,7 +2597,7 @@ mod tests {
 
         // 1. Original physical restored + extra managed virtual display -> allowed
         let live_with_vextra = [make_path(gpu, 0, 10, 0), make_path(vda, 1, 262, 1)];
-        let live_modes = [make_mode(gpu, 0, 0, 1920, 1080), make_mode(vda, 1, 1920, 1920, 1080)];
+        let live_modes = [make_mode(gpu, 0, 0, 1920, 1080), make_mode(vda, 1, 1920, 1920, 1080), sig];
         assert!(same_saved_layout_with_managed(
             &saved_paths, &saved_modes, &live_with_vextra, &live_modes, &[v_extra.clone()]
         ));
@@ -2941,7 +2616,7 @@ mod tests {
         ));
 
         // 3. Original physical geometry drifted -> rejected even if extra is managed
-        let drifted_modes = [make_mode(gpu, 0, 100, 1920, 1080), make_mode(vda, 1, 2020, 1920, 1080)];
+        let drifted_modes = [make_mode(gpu, 0, 100, 1920, 1080), make_mode(vda, 1, 2020, 1920, 1080), sig];
         assert!(!same_saved_layout_with_managed(
             &saved_paths, &saved_modes, &live_with_vextra, &drifted_modes, &[v_extra.clone()]
         ));
@@ -2951,7 +2626,7 @@ mod tests {
         assert!(same_saved_layout_with_managed(
             &live_with_vextra, &live_modes, &saved_paths, &saved_modes, &[v_extra.clone()]
         ));
-        let resized_vextra_modes = [make_mode(gpu, 0, 0, 1920, 1080), make_mode(vda, 1, 1920, 2560, 1440)];
+        let resized_vextra_modes = [make_mode(gpu, 0, 0, 1920, 1080), make_mode(vda, 1, 1920, 2560, 1440), sig];
         assert!(same_saved_layout_with_managed(
             &live_with_vextra, &live_modes, &live_with_vextra, &resized_vextra_modes, &[v_extra.clone()]
         ));
@@ -2965,7 +2640,7 @@ mod tests {
         assert_eq!(source_rect(&stripped_paths[0], &stripped_modes), Some((0, 0, 1920, 1080)));
 
         let vprimary_paths = [make_path(vda, 0, 262, 0), make_path(gpu, 1, 10, 1)];
-        let vprimary_modes = [make_mode(vda, 0, 0, 1920, 1080), make_mode(gpu, 1, 1920, 2560, 1440)];
+        let vprimary_modes = [make_mode(vda, 0, 0, 1920, 1080), make_mode(gpu, 1, 1920, 2560, 1440), sig];
         let (reanchored_paths, reanchored_modes) = physical_recovery_snapshot(
             &vprimary_paths, &vprimary_modes, &[v_extra.clone()]
         );

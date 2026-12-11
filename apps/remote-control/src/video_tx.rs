@@ -6,7 +6,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -50,6 +50,17 @@ const PROBE_TIME: Duration = Duration::from_millis(200);
 const PROBE_STEP: Duration = Duration::from_millis(5);
 const PROBE_QUIET: Duration = Duration::from_millis(300);
 
+/// Odd generations block output. Work begun before a privacy switch never becomes valid again.
+#[derive(Default)]
+pub struct OutputFence(AtomicU64);
+
+impl OutputFence {
+    pub fn generation(&self) -> u64 { self.0.load(Ordering::Acquire) }
+    pub fn permits(&self, generation: u64) -> bool { generation & 1 == 0 && self.generation() == generation }
+    pub fn block(&self) -> bool { self.0.fetch_or(1, Ordering::AcqRel) & 1 == 0 }
+    pub fn resume(&self) { self.0.fetch_add(1, Ordering::Release); }
+}
+
 pub enum Plan {
     Skip,
     /// Encode it. `chosen` is the rate controller's bitrate, `normal` the
@@ -80,6 +91,7 @@ struct Second {
 /// `RESEND_KEEP` and no more than `RESEND_KEEP_BYTES` in all.
 #[derive(Default)]
 struct Sent {
+    generation: u64,
     frames: VecDeque<(u32, Instant, Vec<Bytes>)>,
     bytes: usize,
 }
@@ -88,7 +100,8 @@ const RESEND_KEEP: Duration = Duration::from_secs(2);
 const RESEND_KEEP_BYTES: usize = 16 << 20;
 
 impl Sent {
-    fn add(&mut self, frame: u32, now: Instant, packets: Vec<Bytes>, wire_bytes: usize) {
+    fn add(&mut self, generation: u64, frame: u32, now: Instant, packets: Vec<Bytes>, wire_bytes: usize) {
+        if self.generation != generation { *self = Self { generation, ..Self::default() }; }
         self.bytes += wire_bytes;
         self.frames.push_back((frame, now, packets));
         while let Some((_, at, p)) = self.frames.front()
@@ -166,6 +179,7 @@ struct State {
 
 /// A frame queued for the pacer task.
 struct PaceFrame {
+    generation: u64,
     packets: Vec<Bytes>,
     bytes: usize,
     link_bps: f64,
@@ -176,6 +190,7 @@ struct PaceFrame {
 }
 
 pub struct VideoTx {
+    output: Arc<OutputFence>,
     conn: Connection,
     /// Per-connection congestion-controller floor shared with this connection's BBR instance.
     floor: cc::Floor,
@@ -211,7 +226,7 @@ const MIN_TYPICAL: f64 = 0.5;
 
 impl VideoTx {
     /// Starts the pacing, feedback and rate-control tasks on the current runtime.
-    pub fn start(conn: Connection, floor: cc::Floor, fps: u32, max_bps: f64, want_key: Arc<AtomicBool>) -> Arc<Self> {
+    pub fn start(conn: Connection, floor: cc::Floor, fps: u32, max_bps: f64, want_key: Arc<AtomicBool>, output: Arc<OutputFence>) -> Arc<Self> {
         let (ptx, prx) = mpsc::unbounded_channel();
         let fps = Arc::new(AtomicU32::new(fps.max(1)));
         let pacer_bytes = Arc::new(AtomicUsize::new(0));
@@ -219,6 +234,7 @@ impl VideoTx {
         let audio_red_level = Arc::new(AtomicU8::new(0));
         let now = Instant::now();
         let tx = Arc::new(VideoTx {
+            output: output.clone(),
             conn: conn.clone(),
             floor,
             st: Mutex::new(State {
@@ -253,7 +269,7 @@ impl VideoTx {
             paused: AtomicBool::new(false),
             audio_red_level,
         });
-        tokio::spawn(pace(conn, prx, fps, pacer_bytes, ctrl_pending));
+        tokio::spawn(pace(conn, prx, fps, pacer_bytes, ctrl_pending, output));
         tokio::spawn(tx.clone().read_feedback());
         tokio::spawn(tx.clone().control());
         tx
@@ -330,6 +346,7 @@ impl VideoTx {
     /// encoder was asked for. Returns the frame's number on the wire.
     pub fn submit(
         &self,
+        generation: u64,
         header: crate::proto::FrameHeader,
         body: &[u8],
         normal: usize,
@@ -337,7 +354,7 @@ impl VideoTx {
         host_us: u32,
         encode_us: u32,
     ) -> u32 {
-        if self.paused.load(Ordering::Relaxed) {
+        if !self.output.permits(generation) || self.paused.load(Ordering::Relaxed) {
             return 0;
         }
         let max = self.conn.max_datagram_size().unwrap_or(1200).min(MAX_DATAGRAM);
@@ -385,7 +402,7 @@ impl VideoTx {
             .map(Bytes::from)
             .collect();
         let bytes: usize = packets.iter().map(Bytes::len).sum();
-        self.sent.lock().unwrap().add(f, Instant::now(), packets.clone(), bytes);
+        self.sent.lock().unwrap().add(generation, f, Instant::now(), packets.clone(), bytes);
         {
             let mut s = self.st.lock().unwrap();
             s.wire_sent += bytes as u64;
@@ -400,6 +417,7 @@ impl VideoTx {
         if self
             .pacer
             .send(PaceFrame {
+                generation,
                 packets,
                 bytes,
                 link_bps,
@@ -506,10 +524,15 @@ impl VideoTx {
                 }
                 Some(&T_RESEND) => {
                     let Some(r) = Resend::parse(&d) else { continue };
-                    let again = self.sent.lock().unwrap().wanted(&r);
+                    let sent = self.sent.lock().unwrap();
+                    let generation = sent.generation;
+                    if !self.output.permits(generation) { continue; }
+                    let again = sent.wanted(&r);
+                    drop(sent);
                     s.sec.resend_requests += 1;
                     s.sec.resent_shards += again.len() as u64;
                     for p in again {
+                        if !self.output.permits(generation) { break; }
                         s.wire_sent += p.len() as u64;
                         if self.conn.send_datagram(p).is_err() {
                             break;
@@ -795,9 +818,10 @@ async fn pace(
     fps: Arc<AtomicU32>,
     pacer_bytes: Arc<AtomicUsize>,
     ctrl_pending: Arc<AtomicBool>,
+    output: Arc<OutputFence>,
 ) {
     let ctrl_backlog_threshold = MAX_DATAGRAM * 4;
-    while let Some(frame) = rx.recv().await {
+    'frames: while let Some(frame) = rx.recv().await {
         let mut guard = PacerBytesGuard { counter: &pacer_bytes, remaining: frame.bytes };
         let spread = pace_spread(frame.packets.len(), frame.bytes, fps.load(Ordering::Relaxed), frame.link_bps, frame.fast_lan);
         let plan = pacer::plan(frame.packets.len(), spread, PACE_GAP);
@@ -822,6 +846,7 @@ async fn pace(
                         }
                     }
                 }
+                if !output.permits(frame.generation) { continue 'frames; }
                 let len = p.len();
                 let _ = conn.send_datagram(p);
                 guard.take(len);
@@ -838,6 +863,17 @@ async fn pace(
 mod tests {
     use super::*;
     use rc_stream::rate::MIN_PARITY;
+
+    #[test]
+    fn privacy_switch_never_revalidates_queued_output() {
+        let fence = OutputFence::default();
+        let old = fence.generation();
+        fence.block();
+        let blocked = fence.generation();
+        assert!(!fence.permits(old) && !fence.permits(blocked));
+        fence.resume();
+        assert!(!fence.permits(old) && !fence.permits(blocked) && fence.permits(fence.generation()));
+    }
 
     #[test]
     fn short_or_starved_probes_do_not_lower_the_link() {

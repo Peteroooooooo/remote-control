@@ -6,14 +6,11 @@ use std::mem::size_of;
 use windows::{
     Win32::{
         Devices::Display::{
-            DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
-            DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+            DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
             DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO,
-            DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
-            DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
-            QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+            DISPLAYCONFIG_SDR_WHITE_LEVEL, DisplayConfigGetDeviceInfo,
         },
-        Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS},
+        Foundation::ERROR_SUCCESS,
         Graphics::Dxgi::{Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, IDXGIOutput1, IDXGIOutput6},
     },
     core::Interface,
@@ -90,63 +87,12 @@ pub fn query_display_hdr(device_name: &str, output: &IDXGIOutput1) -> DisplayHdr
     if !hdr10 {
         return DisplayHdrInfo::sdr();
     }
-    let mut paths = Vec::<DISPLAYCONFIG_PATH_INFO>::new();
-    let mut modes = Vec::<DISPLAYCONFIG_MODE_INFO>::new();
-
-    // Retry briefly if topology changes between GetDisplayConfigBufferSizes and QueryDisplayConfig.
-    let mut queried = false;
-    for _ in 0..4 {
-        let mut path_count = 0u32;
-        let mut mode_count = 0u32;
-        let err = unsafe {
-            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
-        };
-        if err != ERROR_SUCCESS || path_count == 0 {
-            return DisplayHdrInfo::sdr();
-        }
-        paths.resize(path_count as usize, DISPLAYCONFIG_PATH_INFO::default());
-        modes.resize(mode_count as usize, DISPLAYCONFIG_MODE_INFO::default());
-        let err = unsafe {
-            QueryDisplayConfig(
-                QDC_ONLY_ACTIVE_PATHS,
-                &mut path_count,
-                paths.as_mut_ptr(),
-                &mut mode_count,
-                modes.as_mut_ptr(),
-                None,
-            )
-        };
-        if err == ERROR_SUCCESS {
-            paths.truncate(path_count as usize);
-            queried = true;
-            break;
-        }
-        if err != ERROR_INSUFFICIENT_BUFFER {
-            return DisplayHdrInfo::sdr();
-        }
-    }
-    if !queried {
+    let Ok((paths, _)) = crate::ccd::query_active_config() else {
         return DisplayHdrInfo::sdr();
-    }
+    };
 
     for path in &paths {
-        let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
-        src_name.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
-            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-            size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
-            adapterId: path.sourceInfo.adapterId,
-            id: path.sourceInfo.id,
-        };
-        if unsafe { DisplayConfigGetDeviceInfo(&mut src_name.header) } != ERROR_SUCCESS.0 as i32 {
-            continue;
-        }
-        let len = src_name
-            .viewGdiDeviceName
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(src_name.viewGdiDeviceName.len());
-        let gdi_name = String::from_utf16_lossy(&src_name.viewGdiDeviceName[..len]);
-        if !gdi_name.eq_ignore_ascii_case(device_name) {
+        if !crate::ccd::source_device_name(path).is_some_and(|name| name.eq_ignore_ascii_case(device_name)) {
             continue;
         }
 

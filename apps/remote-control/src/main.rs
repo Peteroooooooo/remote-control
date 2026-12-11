@@ -17,6 +17,7 @@ mod ctlbar;
 mod clipboard;
 mod clipfiles;
 mod clipsync;
+mod ccd;
 mod cursor;
 mod decode;
 mod deploy;

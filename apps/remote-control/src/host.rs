@@ -263,8 +263,17 @@ pub(crate) const POPOUT_REBIND: &[u8] = b"privacy display rebind";
 pub(crate) const POPOUT_LAYOUT_BUSY: &[u8] = b"privacy display layout pending";
 pub(crate) const POPOUT_CAPTURE_UNAVAILABLE: &[u8] = b"private display capture unavailable";
 
-fn close_detached_for_privacy() {
+fn close_detached_for_privacy(keep_primary: usize) {
+    let other: Vec<_> = PEER_SESSIONS.lock().unwrap().active.iter()
+        .filter(|(id, _, main)| *main && *id != keep_primary).map(|(id, _, _)| *id).collect();
+    for conn in SESSIONS.lock().unwrap().iter().filter(|c| other.contains(&c.stable_id())) {
+        conn.close(crate::proto::CLOSE_DISPLAY_UNAVAILABLE.into(), b"another primary enabled privacy");
+    }
     close_matching_private_popouts(|_| true, POPOUT_REBIND);
+}
+
+pub(crate) fn rebind_private_popout_for_display(id: &str) {
+    close_matching_private_popouts(|entry| entry.private && entry.target.eq_ignore_ascii_case(id), POPOUT_REBIND);
 }
 
 pub(crate) fn rebind_private_popouts() {
@@ -299,7 +308,7 @@ pub(crate) fn close_private_popouts() {
 // Called under the virtual display manager's mutation lock, before the first
 // driver write. Closing QUIC synchronously also stops already queued sends.
 pub(crate) fn before_display_driver_write() {
-    close_matching_private_popouts(|entry| entry.revoke_before_display_write, b"detached display unavailable");
+    close_matching_private_popouts(|entry| entry.revoke_before_display_write, POPOUT_REBIND);
 }
 
 fn close_matching_private_popouts(matches: impl Fn(&DetachedEntry) -> bool, reason: &'static [u8]) {
@@ -346,6 +355,53 @@ pub(crate) fn close_detached_for_display(closed_id: &str) {
         sh.notify_wake();
         close_detached(&conn);
     }
+}
+
+// Retire the old output only after capture has reopened and confirmed its exact replacement.
+fn handoff_before_close(sh: &PipeShared, privacy: &crate::privacy::PrivacyController, peer: &str,
+    sid: usize, closing: &str) -> Result<()> {
+    let mut candidates: Vec<_> = crate::monitors::snapshot(&sh.monitors).into_iter().enumerate()
+        .filter(|(_, m)| m.is_virtual && m.id != closing).collect();
+    candidates.sort_by_key(|(_, m)| private_popout_uses(&m.id));
+    for (i, candidate) in candidates {
+        let mut receipt = None;
+        let switched = sh.monitors.switch_private_primary(i as u8, |old, target, bound| {
+            if old != closing || target.id != candidate.id { return Err(crate::monitors::DisplayUnavailable.into()); }
+            let guarded = privacy.move_primary(peer, sid, old, target, bound, true)?;
+            receipt = Some(bound.clone());
+            Ok(guarded)
+        });
+        if let (Ok(true), Some(bound)) = (switched, receipt) {
+            if sh.target_window.swap(0, Ordering::AcqRel) != 0 { sh.target_window_changed.store(true, Ordering::Release); }
+            sh.notify_wake();
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while !bound.load(Ordering::Acquire) {
+                if sh.stop.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    anyhow::bail!("替代虚拟屏尚未出画面，原屏未关闭 / Replacement capture not confirmed; original display kept");
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            return Ok(());
+        }
+    }
+    anyhow::bail!("没有可安全切换的虚拟屏，已保留当前屏 / No safe replacement; current display kept")
+}
+
+fn during_private_display_change<T>(sh: &PipeShared, privacy: &crate::privacy::PrivacyController,
+    vd: Option<&VirtualDisplayManager>, change: impl FnOnce() -> T) -> T {
+    let gated = privacy.is_active() && sh.monitors.requires_exact_output() && sh.output.block();
+    let result = change();
+    if gated {
+        let live = crate::monitors::observe_now(&sh.monitors);
+        let verified = !privacy.is_recovering() && sh.monitors.active_id().is_some_and(|id|
+            crate::monitors::private_index(&live, &id).is_ok_and(|i|
+                crate::monitors::confirm_private_source(vd, &id, &live[i].name).is_ok()));
+        if verified { sh.output.resume(); }
+        else { log!("privacy: output still blocked after display change; exact target not confirmed"); }
+        sh.notify_wake();
+        sh.wake_win_watch();
+    }
+    result
 }
 
 fn notify_detached_monitors_changed() {
@@ -634,6 +690,10 @@ async fn stream(
     }
     // Read-only and detached clients may echo the saved preference; neither can enable it.
     let auto_privacy = shared_services && !read_only && vdisp_hello.auto_privacy;
+    if auto_privacy && !allow_privacy {
+        let reason = crate::i18n::tr("仅免确认设备可自动开启隐私屏", "Only auto-accept devices can start a private session");
+        return refuse_private_start(conn, &mut send, reason.into(), false, privacy.is_active()).await;
+    }
     let needs_private_target = auto_privacy || active_for_peer || private_grant.is_some();
     let preferred_spec = crate::privacy::preferred_spec(&vdisp_hello);
 
@@ -658,22 +718,65 @@ async fn stream(
         }
     }
 
+    let init_driver_state = match &vdisplay {
+        Some(vd) => {
+            let vd = vd.clone();
+            tokio::task::spawn_blocking(move || vd.driver_state(true))
+                .await
+                .unwrap_or(DriverState::NotInstalled)
+        }
+        None => DriverState::NotInstalled,
+    };
+    let driver_ready = init_driver_state == DriverState::Installed;
     let supports_vdisplay_memory = shared_services && !read_only && hello.caps & crate::proto::CAN_VDISPLAY_MEMORY != 0;
     let want_vdisplay_restore = supports_vdisplay_memory
-        && !needs_private_target
         && !rdp_active
         && !hello.restore_vdisplays.is_empty()
         && vdisplay.is_some();
 
-    let privacy_target_id = if auto_privacy {
-        if !allow_privacy {
-            let reason = crate::i18n::tr("仅免确认设备可自动开启隐私屏", "Only auto-accept devices can start a private session");
-            return refuse_private_start(conn, &mut send, reason.into(), false, privacy.is_active()).await;
+    let headless_spec = match vdisp_hello.auto_mode {
+        1 => Some(vdisp_hello.auto_spec),
+        2 => Some(vdisp_hello.saved_spec),
+        _ => None,
+    };
+    let (headless, first_restored) = if shared_services && !read_only && !rdp_active && !active_for_peer
+        && (auto_privacy || want_vdisplay_restore || headless_spec.is_some())
+        && let Some(vd) = vdisplay.clone()
+    {
+        let (cid, pname, p, selection, connection) =
+            (peer_id.clone(), peer_name.clone(), privacy.clone(), sh.clone(), conn.clone());
+        let first = want_vdisplay_restore.then(|| hello.restore_vdisplays[0]);
+        let prepared = tokio::task::spawn_blocking(move || -> Result<_> {
+            if !crate::privacy::confirmed_headless(Some(&vd))? { return Ok((false, None)); }
+            let target = if let Some(first) = first && driver_ready {
+                let out = p.restore_remembered_displays(&vd, &cid, &pname, &[first], || connection.close_reason().is_some());
+                if let Some(err) = out.error { log!("vdisplay: first remembered display: {err}"); }
+                out.snapshot.into_iter().find(|e| e.saved_index == Some(0)).map(|e| e.id)
+            } else if let Some(spec) = headless_spec
+                && driver_ready
+                && !crate::monitors::observe_now(&selection.monitors).iter().any(|m| m.is_virtual)
+            {
+                Some(p.create_display(&vd, &cid, &pname, DisplayKind::Auto,
+                    spec.width, spec.height, spec.hz, spec.dpi_percent, false)?.id)
+            } else { None };
+            Ok((true, target))
+        }).await?;
+        match prepared {
+            Ok(headless) => headless,
+            Err(e) if auto_privacy =>
+                return refuse_private_start(conn, &mut send, format!("{e:#}"), allow_privacy, privacy.is_active()).await,
+            Err(e) => { log!("vdisplay: could not prepare a headless output: {e:#}"); (false, None) }
         }
+    } else { (false, None) };
+
+    let privacy_target_id = if auto_privacy {
         let p = privacy.clone();
         let cid = peer_id.clone();
         let pname = peer_name.clone();
-        match tokio::task::spawn_blocking(move || p.enable(&cid, &pname, preferred_spec, crate::privacy::PrivacyRequest::Automatic, close_detached_for_privacy)).await {
+        let request = if headless { crate::privacy::PrivacyRequest::AutomaticReuseOnly } else { crate::privacy::PrivacyRequest::Automatic };
+        let spec = hello.restore_vdisplays.first().copied().filter(|_| want_vdisplay_restore).or(preferred_spec);
+        let sid = conn.stable_id();
+        match tokio::task::spawn_blocking(move || p.enable(&cid, &pname, spec, request, || close_detached_for_privacy(sid))).await {
             Ok(Ok(Some(target))) => Some(target),
             Ok(Ok(None)) => return refuse_private_start(conn, &mut send,
                 crate::i18n::tr("未能开启自动隐私屏，连接已停止", "Automatic privacy did not start; connection stopped").into(),
@@ -689,16 +792,6 @@ async fn stream(
         None
     };
 
-    // Plan §3.7 initial monitor selection (rules 1-6) before capture starts.
-    let init_driver_state = match &vdisplay {
-        Some(vd) => {
-            let vd = vd.clone();
-            tokio::task::spawn_blocking(move || vd.driver_state(true))
-                .await
-                .unwrap_or(DriverState::NotInstalled)
-        }
-        None => DriverState::NotInstalled,
-    };
     let initial_mons = {
         let sh = sh.clone();
         let private_id = privacy_target_id.clone();
@@ -751,7 +844,7 @@ async fn stream(
             let (p, peer, sid, old) = (privacy.clone(), peer_id.clone(), conn.stable_id(), target_id.clone());
             let moved = tokio::task::spawn_blocking(move || {
                 let bound = Arc::new(AtomicBool::new(true));
-                p.move_primary(&peer, sid, &old, &primary, &bound).map(|_| primary.id)
+                p.move_primary(&peer, sid, &old, &primary, &bound, false).map(|_| primary.id)
             }).await;
             if let Ok(Ok(new_id)) = moved {
                 target_id = new_id;
@@ -766,60 +859,29 @@ async fn stream(
     {
         // Rule 1: controller's previously viewed display on this host is still present.
         crate::monitors::set_wanted_id(&sh.monitors, Some(last_id.to_string()), false);
-    } else if initial_mons.is_empty()
-        && want_vdisplay_restore
-        && init_driver_state == DriverState::Installed
-        && let Some(vd) = vdisplay.clone()
-    {
-        // Headless host: restore the first remembered display synchronously so capture can start
-        // immediately (without triggering Rule 4 auto-display); remaining slots restore async below.
-        let (cid, pname, first) = (peer_id.clone(), peer_name.clone(), vec![hello.restore_vdisplays[0]]);
-        let (p, connection) = (privacy.clone(), conn.clone());
-        if let Ok(out) = tokio::task::spawn_blocking(move || p.restore_remembered_displays(
-            &vd, &cid, &pname, &first, || connection.close_reason().is_some(),
-        )).await
-            && let Some(entry) = out.snapshot.iter().find(|e| e.saved_index == Some(0))
-        {
-            crate::monitors::set_wanted_id(&sh.monitors, Some(entry.id.clone()), false);
-        }
-    } else if initial_mons.is_empty()
-        && !rdp_active
-        && !read_only
-        && init_driver_state == DriverState::Installed
-        && let (Some(vd), Some(spec)) = (
-            &vdisplay,
-            match vdisp_hello.auto_mode {
-                1 => Some(vdisp_hello.auto_spec),
-                2 => Some(vdisp_hello.saved_spec),
-                _ => None,
-            },
-        )
-    {
-        // Rule 4: headless host with driver installed and prior auto-display preference.
-        let vd = vd.clone();
-        let cid = peer_id.clone();
-        let pname = peer_name.clone();
-        match tokio::task::spawn_blocking(move || {
-            vd.add_remote(&cid, &pname, DisplayKind::Auto, spec.width, spec.height, spec.hz, spec.dpi_percent)
-        })
-        .await
-        {
-            Ok(Ok(info)) => {
-                crate::monitors::set_wanted_id(&sh.monitors, Some(info.id), false);
-            }
-            Ok(Err(e)) => log!("vdisplay: failed to auto-create display on connect: {e:#}"),
-            Err(e) => log!("vdisplay: auto-create task panicked: {e}"),
-        }
+    } else if let Some(target) = first_restored {
+        crate::monitors::set_wanted_id(&sh.monitors, Some(target), false);
     }
 
     // The capture loop sets the real rate and highest bitrate before the first frame.
-    let tx = VideoTx::start(conn.clone(), floor, 60, 20e6, sh.want_key.clone());
+    let tx = VideoTx::start(conn.clone(), floor, 60, 20e6, sh.want_key.clone(), sh.output.clone());
+    let (sampled, mut samples) = mpsc::unbounded_channel::<(u64, Msg)>();
     let _ = send.set_priority(100);
     {
-        let tx = tx.clone();
+        let (tx, sh) = (tx.clone(), sh.clone());
         tokio::spawn(async move {
             let mut private = needs_private_target;
-            while let Some(mut m) = wrx.recv().await {
+            loop {
+                let mut m = tokio::select! {
+                    m = wrx.recv() => match m { Some(m) => m, None => break },
+                    Some((generation, m)) = samples.recv() => {
+                        if !sh.output.permits(generation) { continue; }
+                        m
+                    }
+                };
+                if let Msg::Monitors { list, .. } = &m
+                    && (sh.output.generation() & 1 != 0 || !crate::monitors::roster_allowed(sh.monitors.requires_exact_output() && !sh.monitors.is_detached(), list))
+                { continue; }
                 if let Msg::Info { streaming, .. } = &mut m { streaming.multi_touch_supported = !read_only; }
                 if read_only && let Msg::Monitors { list, .. } = &mut m {
                     for screen in list { screen.dpi_min_percent = 0; screen.dpi_max_percent = 0; }
@@ -888,9 +950,8 @@ async fn stream(
             }
             let (conn_cancel, sh_cancel) = (conn.clone(), sh.clone());
             match tokio::task::spawn_blocking(move || {
-                p.restore_remembered_displays(&vd, &cid, &pname, &req, move || {
-                    conn_cancel.close_reason().is_some() || sh_cancel.stop.load(Ordering::Relaxed)
-                })
+                during_private_display_change(&sh_cancel, &p, Some(&vd), || p.restore_remembered_displays(&vd, &cid, &pname, &req, ||
+                    conn_cancel.close_reason().is_some() || sh_cancel.stop.load(Ordering::Relaxed)))
             }).await {
                 Ok(out) => {
                     if conn.close_reason().is_some() || sh.stop.load(Ordering::Relaxed) {
@@ -916,7 +977,7 @@ async fn stream(
         None
     };
     {
-        let (out, sh) = (wtx.clone(), sh.clone());
+        let (out, sh) = (sampled.clone(), sh.clone());
         let caps = if read_only { 0 } else { hello.caps };
         std::thread::Builder::new().name("cursor".into()).spawn(move || cursor::watch(out, sh, caps))?;
     }
@@ -924,21 +985,22 @@ async fn stream(
     let win_watch = if want_windows {
         // Icons and thumbnails go on their own low-priority stream: a burst of
         // them must not hold up the control stream (pongs, cursor, stats).
-        let (aux_out, mut arx) = mpsc::unbounded_channel::<Msg>();
-        let aconn = conn.clone();
+        let (aux_out, mut arx) = mpsc::unbounded_channel::<(u64, Msg)>();
+        let (aconn, output) = (conn.clone(), sh.output.clone());
         tokio::spawn(async move {
             let Ok(mut s) = aconn.open_uni().await else { return };
             let _ = s.set_priority(-1);
             if s.write_all(&[crate::proto::STREAM_AUX]).await.is_err() {
                 return;
             }
-            while let Some(m) = arx.recv().await {
+            while let Some((generation, m)) = arx.recv().await {
+                if !output.permits(generation) { continue; }
                 if s.write_all(&m.encode()).await.is_err() {
                     break;
                 }
             }
         });
-        let (out, sh) = (wtx.clone(), sh.clone());
+        let (out, sh) = (sampled.clone(), sh.clone());
         Some(std::thread::Builder::new().name("windows".into()).spawn(move || watch_windows(out, aux_out, sh))?)
     } else {
         sh.win_watch_mode.store(crate::proto::WIN_WATCH_OFF, Ordering::Relaxed);
@@ -980,6 +1042,7 @@ async fn stream(
         recv,
         &sh,
         &wtx,
+        &sampled,
         clip.as_deref(),
         audio_host.as_ref(),
         shared_services,
@@ -1038,7 +1101,7 @@ async fn stream(
 /// never leaks onto Tokio worker threads), pushes `Msg::Windows` on change,
 /// real Windows process icons (`Msg::AppIcon`) once per app_key, and live
 /// window thumbnails (`Msg::WindowThumb`) whenever a window's image changes.
-fn watch_windows(out: mpsc::UnboundedSender<Msg>, aux_out: mpsc::UnboundedSender<Msg>, sh: Arc<PipeShared>) {
+fn watch_windows(out: mpsc::UnboundedSender<(u64, Msg)>, aux_out: mpsc::UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>) {
     use std::collections::{HashMap, HashSet};
 
     let mut last: Option<Vec<crate::proto::WindowDesc>> = None;
@@ -1047,6 +1110,7 @@ fn watch_windows(out: mpsc::UnboundedSender<Msg>, aux_out: mpsc::UnboundedSender
     let mut waited_for_monitors = 0u32;
     let mut cycle: u32 = 0;
     let mut prev_mode: u8 = crate::proto::WIN_WATCH_OFF;
+    let mut previous = sh.output.generation();
 
     fn fnv64(data: &[u8]) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1067,8 +1131,15 @@ fn watch_windows(out: mpsc::UnboundedSender<Msg>, aux_out: mpsc::UnboundedSender
     };
 
     while !sh.stop.load(Ordering::Relaxed) {
+        let generation = sh.output.generation();
+        if generation != previous {
+            previous = generation;
+            last = None;
+            sent_icons.clear();
+            thumb_hashes.clear();
+        }
         let mode = sh.win_watch_mode.load(Ordering::Relaxed);
-        if mode == crate::proto::WIN_WATCH_OFF || sh.viewer_away.load(Ordering::Relaxed) {
+        if !sh.output.permits(generation) || mode == crate::proto::WIN_WATCH_OFF || sh.viewer_away.load(Ordering::Relaxed) {
             prev_mode = crate::proto::WIN_WATCH_OFF;
             wait_or_wake(&sh, Duration::from_millis(500));
             continue;
@@ -1084,7 +1155,7 @@ fn watch_windows(out: mpsc::UnboundedSender<Msg>, aux_out: mpsc::UnboundedSender
         }
         let list = crate::winlist::enumerate(&mons);
         let list_changed = last.as_ref() != Some(&list);
-        if list_changed && out.send(Msg::Windows { list: list.clone() }).is_err() {
+        if list_changed && out.send((generation, Msg::Windows { list: list.clone() })).is_err() {
             return;
         }
 
@@ -1096,7 +1167,7 @@ fn watch_windows(out: mpsc::UnboundedSender<Msg>, aux_out: mpsc::UnboundedSender
             if !sent_icons.contains(&win.app_key) {
                 if let Some(png) = crate::winlist::extract_app_icon_png(win.hwnd) {
                     sent_icons.insert(win.app_key.clone());
-                    if aux_out.send(Msg::AppIcon { app_key: win.app_key.clone(), png }).is_err() {
+                    if aux_out.send((generation, Msg::AppIcon { app_key: win.app_key.clone(), png })).is_err() {
                         return;
                     }
                 }
@@ -1128,7 +1199,7 @@ fn watch_windows(out: mpsc::UnboundedSender<Msg>, aux_out: mpsc::UnboundedSender
                     let h = fnv64(&png);
                     if thumb_hashes.get(&win.hwnd) != Some(&h) {
                         thumb_hashes.insert(win.hwnd, h);
-                        if aux_out.send(Msg::WindowThumb { hwnd: win.hwnd, png }).is_err() {
+                        if aux_out.send((generation, Msg::WindowThumb { hwnd: win.hwnd, png })).is_err() {
                             return;
                         }
                     }
@@ -1276,6 +1347,7 @@ async fn control_loop(
     recv: &mut RecvStream,
     sh: &Arc<PipeShared>,
     wtx: &mpsc::UnboundedSender<Msg>,
+    sampled: &mpsc::UnboundedSender<(u64, Msg)>,
     clip: Option<&ClipSync>,
     audio_host: Option<&AudioHost>,
     shared_services: bool,
@@ -1426,11 +1498,12 @@ async fn control_loop(
         };
         // Queue manual topology changes behind the initial restore snapshot.
         if matches!(msg, Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. }
-            | Msg::VirtualDisplayDriverInstall | Msg::SetPrivacyScreen { .. })
+            | Msg::VirtualDisplayDriverInstall | Msg::SetPrivacyScreen { .. } | Msg::SetMonitorDpi { .. })
             && let Some(task) = restore_task.take()
         {
             let _ = task.await;
         }
+        let generation = sh.output.generation();
         let display = *sh.display.lock().unwrap();
         match msg {
             Msg::InputTick { ms } => {
@@ -1585,7 +1658,7 @@ async fn control_loop(
                                 );
                             }
                         }
-                        let _ = wtx.send(Msg::Windows { list });
+                        let _ = sampled.send((generation, Msg::Windows { list }));
                     }
                 }
             }
@@ -1593,9 +1666,9 @@ async fn control_loop(
                 let Some(m) = crate::monitors::snapshot(&sh.monitors).into_iter().find(|m| m.id == monitor_id)
                     else { continue; };
                 if !shared_services && sh.monitors.active_id().as_deref() != Some(monitor_id.as_str()) { continue; }
-                let (p, peer, sh) = (privacy.clone(), peer_id.to_owned(), sh.clone());
+                let (p, peer, sh, vd) = (privacy.clone(), peer_id.to_owned(), sh.clone(), vdisplay.cloned());
                 let (result, roster) = tokio::task::spawn_blocking(move || {
-                    let result = p.set_display_dpi(&m, dpi_percent, &peer, session_id);
+                    let result = during_private_display_change(&sh, &p, vd.as_ref(), || p.set_display_dpi(&m, dpi_percent, &peer, session_id));
                     (result, crate::monitors::refresh_after_change(&sh.monitors))
                 }).await?;
                 if let Err(e) = result { let _ = wtx.send(Msg::VirtualDisplayError { message: format!("{e:#}") }); }
@@ -1618,10 +1691,9 @@ async fn control_loop(
                 let live_has_physical = crate::monitors::has_physical(&sh.monitors);
                 let cid = peer_id.to_string();
                 let pname = peer_name.to_string();
-                let p = privacy.clone();
-                let res = tokio::task::spawn_blocking(move || {
-                    p.create_display(&vd, &cid, &pname, d_kind, width, height, hz, dpi_percent, live_has_physical)
-                })
+                let (p, state) = (privacy.clone(), sh.clone());
+                let res = tokio::task::spawn_blocking(move || during_private_display_change(&state, &p, Some(&vd), ||
+                    p.create_display(&vd, &cid, &pname, d_kind, width, height, hz, dpi_percent, live_has_physical)))
                 .await;
                 match res {
                     Ok(Ok(info)) => {
@@ -1662,11 +1734,19 @@ async fn control_loop(
                     });
                     continue;
                 };
+                let closing_primary = allow_privacy && sh.monitors.requires_exact_output()
+                    && sh.monitors.active_id().as_deref() == Some(&id);
+                if closing_primary { let _ = inj_tx.send(InjectCmd::CancelTouch); }
                 let closed_id = id.clone();
-                let p = privacy.clone();
+                let (p, peer, state) = (privacy.clone(), peer_id.to_owned(), sh.clone());
                 let res = tokio::task::spawn_blocking(move || {
-                    p.close_display_if_present(&vd, &id, || close_detached_for_display(&id))
+                    if closing_primary { handoff_before_close(&state, &p, &peer, session_id, &id)?; }
+                    during_private_display_change(&state, &p, Some(&vd), ||
+                        p.close_display_if_present(&vd, &id, || close_detached_for_display(&id)))
                 }).await;
+                if closing_primary && let Some(c) = eligible_parent && let Some(grant) = privacy.popout_grant(peer_id, c) {
+                    let _ = wtx.send(grant);
+                }
                 match res {
                     Ok(Ok(closed)) => {
                         if supports_vdisplay_memory
@@ -1763,19 +1843,24 @@ async fn control_loop(
                     });
                     continue;
                 }
+                sh.output.block();
+                sh.notify_wake();
+                sh.wake_win_watch();
                 let p = privacy.clone();
                 let cid = peer_id.to_string();
                 let pname = peer_name.to_string();
                 if on {
-                    let res = tokio::task::spawn_blocking(move || p.enable(&cid, &pname, preferred_spec, crate::privacy::PrivacyRequest::Manual, close_detached_for_privacy)).await;
+                    let res = tokio::task::spawn_blocking(move || p.enable(&cid, &pname, preferred_spec, crate::privacy::PrivacyRequest::Manual, || close_detached_for_privacy(session_id))).await;
                     match res {
                         Ok(Ok(None)) => {
+                            sh.output.resume();
                             let notice = crate::i18n::tr("当前只有虚拟屏在显示，本次未开启隐私屏。", "Only virtual displays are active. Privacy mode was not turned on.");
                             let _ = wtx.send(Msg::PrivacyScreenState { on: false, error: notice.into(), allowed: allow_privacy });
                         }
                         Ok(Ok(Some(target_id))) => {
                             sh.target_window.store(0, Ordering::Release);
                             sh.monitors.protect(target_id, true);
+                            sh.output.resume();
                             let _ = wtx.send(Msg::PrivacyScreenState { on: true, error: String::new(), allowed: allow_privacy });
                             if let Some(c) = eligible_parent && let Some(msg) = privacy.popout_grant(peer_id, c) { let _ = wtx.send(msg); }
                             tokio::time::sleep(Duration::from_millis(150)).await;
@@ -1804,6 +1889,7 @@ async fn control_loop(
                     match res {
                         Ok(Ok(())) => {
                             sh.target_window.store(0, Ordering::Release);
+                            sh.output.resume();
                             let _ = wtx.send(Msg::PrivacyScreenState { on: false, error: String::new(), allowed: allow_privacy });
                             let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));
                         }
@@ -1827,6 +1913,8 @@ async fn control_loop(
                         }
                     }
                 }
+                sh.notify_wake();
+                sh.wake_win_watch();
             }
             Msg::SetLockOnDisconnect { on } => {
                 if allow_privacy {
@@ -1868,7 +1956,7 @@ async fn control_loop(
                     if inj_tx.send(InjectCmd::ListWindows { monitors, reply: reply_tx }).is_ok()
                         && let Ok(list) = reply_rx.await
                     {
-                        let _ = wtx.send(Msg::Windows { list });
+                        let _ = sampled.send((generation, Msg::Windows { list }));
                     }
                 }
             }
@@ -1882,7 +1970,7 @@ async fn control_loop(
                         && let Ok(list) = reply_rx.await
                     {
                         log!("moved window 0x{hwnd:x} onto display {}", monitor as u32 + 1);
-                        let _ = wtx.send(Msg::Windows { list });
+                        let _ = sampled.send((generation, Msg::Windows { list }));
                     }
                 }
             }
@@ -1904,7 +1992,7 @@ async fn control_loop(
                 let changed = if private_main && allow_privacy && !read_only {
                     let (sel, policy, peer) = (sh.clone(), privacy.clone(), peer_id.to_owned());
                     tokio::task::spawn_blocking(move || sel.monitors.switch_private_primary(index,
-                        |old, m, bound| policy.move_primary(&peer, session_id, old, m, bound))).await?
+                        |old, m, bound| policy.move_primary(&peer, session_id, old, m, bound, false))).await?
                 } else { crate::monitors::select(&sh.monitors, index) };
                 if private_main {
                     if matches!(changed, Ok(true)) {
@@ -1950,7 +2038,7 @@ async fn control_loop(
                 if inj_tx.send(InjectCmd::Cursor { display: cur_display, reply: reply_tx }).is_ok()
                     && let Ok((cx, cy)) = reply_rx.await
                 {
-                    let _ = wtx.send(Msg::ProbeReply { x: cx, y: cy });
+                    let _ = sampled.send((generation, Msg::ProbeReply { x: cx, y: cy }));
                 }
             }
             Msg::ClipOffer { seq, .. } => {

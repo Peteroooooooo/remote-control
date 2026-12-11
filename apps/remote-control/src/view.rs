@@ -1645,6 +1645,7 @@ fn spawn_ctrl_read(
         tx
     });
     let task = rt.spawn(async move {
+        let mut missing_pin = None;
         while let Ok(m) = read_msg(&mut recv).await {
             *sh.last_heard.lock().unwrap() = Instant::now();
             match m {
@@ -1705,13 +1706,22 @@ fn spawn_ctrl_read(
                     log!("host displays: {} (streaming {})", names.join("; "), current as u32 + 1);
                     match window::pinned_display() {
                         Some(pin) if !still_there(&list, &pin) => {
-                            // Its display is gone (a virtual one was closed, or a
-                            // monitor was unplugged): the host would show this
-                            // window some other display, so close instead.
-                            log!("display {pin} is gone; closing this window");
-                            window::disconnect();
+                            // Only the host can distinguish a temporary topology change from deletion.
+                            if missing_pin.is_none() && POPOUT_PICTURE_EPOCH.load(Ordering::Acquire) & 1 == 0 {
+                                popout_picture_wait(true);
+                                missing_pin = Some(POPOUT_PICTURE_EPOCH.load(Ordering::Acquire));
+                            }
+                            log!("display {pin} is unavailable; waiting for the host to rebind or close");
+                            toolbar::update(toolbar::Tone::Fair,
+                                tr("窗口已暂停，等待此屏可用", "Window paused until this display is available").into(), vec![], true);
                         }
-                        _ => {
+                        pin => {
+                            if pin.as_deref().is_some_and(|id| list.get(current as usize).is_some_and(|m| m.id == id))
+                                && !sh.reconnecting.load(Ordering::Acquire)
+                                && missing_pin.take() == Some(POPOUT_PICTURE_EPOCH.load(Ordering::Acquire))
+                            {
+                                popout_picture_wait(false);
+                            }
                             reader_dpi.lock().unwrap().observe(&list, &sh.ctrl);
                             window::set_monitors(current as usize, &list);
                         }

@@ -8,7 +8,7 @@
 use std::cell::Cell;
 
 use windows::Win32::Devices::Display::{
-    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_MODE_INFO_TYPE_TARGET, DISPLAYCONFIG_PATH_INFO,
     DISPLAYCONFIG_RATIONAL, DISPLAYCONFIG_ROTATION_IDENTITY, SDC_SAVE_TO_DATABASE,
     SET_DISPLAY_CONFIG_FLAGS,
 };
@@ -67,6 +67,22 @@ fn mk_ccd_source_mode(luid_low: u32, x: i32, y: i32, w: u32, h: u32) -> DISPLAYC
     m.Anonymous.sourceMode.width = w;
     m.Anonymous.sourceMode.height = h;
     m
+}
+
+fn mk_physical_path(
+    modes: &mut Vec<DISPLAYCONFIG_MODE_INFO>, luid: u32, tid: u32, x: i32, y: i32, w: u32, h: u32, hz: u32,
+) -> DISPLAYCONFIG_PATH_INFO {
+    let mut path = mk_ccd_path(luid, tid, modes.len() as u32, hz, true, 0);
+    modes.push(mk_ccd_source_mode(luid, x, y, w, h));
+    path.targetInfo.Anonymous.modeInfoIdx = modes.len() as u32;
+    let mut target = DISPLAYCONFIG_MODE_INFO {
+        infoType: DISPLAYCONFIG_MODE_INFO_TYPE_TARGET, adapterId: path.targetInfo.adapterId, id: tid, ..Default::default()
+    };
+    target.Anonymous.targetMode.targetVideoSignalInfo.activeSize.cx = w;
+    target.Anonymous.targetMode.targetVideoSignalInfo.activeSize.cy = h;
+    target.Anonymous.targetMode.targetVideoSignalInfo.vSyncFreq = path.targetInfo.refreshRate;
+    modes.push(target);
+    path
 }
 
 fn mk_managed_vdisp(id: &str, luid_low: u32, target_id: u32) -> VirtualDisplayInfo {
@@ -187,9 +203,8 @@ fn matrix_privacy_restore_with_0_to_3_managed_virtual_displays() {
     for (name, phys_specs) in profiles {
         let mut saved_paths = Vec::new();
         let mut saved_modes = Vec::new();
-        for (i, &(luid, tid, x, y, w, h, hz)) in phys_specs.iter().enumerate() {
-            saved_paths.push(mk_ccd_path(luid, tid, i as u32, hz, true, 0));
-            saved_modes.push(mk_ccd_source_mode(luid, x, y, w, h));
+        for &(luid, tid, x, y, w, h, hz) in &phys_specs {
+            saved_paths.push(mk_physical_path(&mut saved_modes, luid, tid, x, y, w, h, hz));
         }
 
         // Test 0..=3 extra managed virtual displays created during privacy mode
@@ -534,11 +549,9 @@ fn matrix_toolbar_privacy_pending_button_gating() {
 /// 10. End-to-End ROG Dual-GPU Sequence: Privacy ON -> Create 2nd VDisp -> New Window -> Privacy OFF.
 #[test]
 fn matrix_dual_gpu_clone_attach_and_privacy_unlock_sequence() {
-    let _rog_phys_key = target(10, 300);
-    let rog_phys_path = mk_ccd_path(10, 300, 0, 240, true, 0);
-    let rog_phys_mode = mk_ccd_source_mode(10, 0, 0, 2560, 1600);
+    let mut saved_modes = Vec::new();
+    let rog_phys_path = mk_physical_path(&mut saved_modes, 10, 300, 0, 0, 2560, 1600, 240);
     let saved_paths = vec![rog_phys_path];
-    let saved_modes = vec![rog_phys_mode];
 
     // Step 1: Privacy enabled -> only vdisp1 (target 1) is live; original physical is hidden
     let v1_key = target(99, 1);
@@ -575,10 +588,10 @@ fn matrix_dual_gpu_clone_attach_and_privacy_unlock_sequence() {
     ));
 
     // Step 4: User disables Privacy -> physical ROG panel restores to (0,0) while persistent v2 remains attached
-    let v2_after_path = mk_ccd_path(99, 2, 1, 60, true, 0);
-    let v2_after_mode = mk_ccd_source_mode(99, 2560, 0, 1920, 1080);
+    let mut live_modes = saved_modes.clone();
+    let v2_after_path = mk_ccd_path(99, 2, live_modes.len() as u32, 60, true, 0);
+    live_modes.push(mk_ccd_source_mode(99, 2560, 0, 1920, 1080));
     let live_paths = vec![rog_phys_path, v2_after_path];
-    let live_modes = vec![rog_phys_mode, v2_after_mode];
 
     assert!(
         same_saved_layout_with_managed(&saved_paths, &saved_modes, &live_paths, &live_modes, &[managed_v2]),

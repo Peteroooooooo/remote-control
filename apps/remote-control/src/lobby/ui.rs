@@ -7828,6 +7828,11 @@ impl App {
                 }
             });
 
+            if snap.vdisplay_recovery
+                && Btn::new(tr("恢复显示布局", "Restore display layout")).enabled(!busy).show(ui).clicked()
+            {
+                self.b.vdisplay_recover();
+            }
             if !installed {
                 return;
             }
