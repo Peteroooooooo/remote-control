@@ -511,7 +511,7 @@ pub fn set_privacy_screen(on: bool, error: String, allowed: bool) {
     {
         let mut monitors = MONITORS.lock().unwrap();
         PRIVACY_SCREEN.store(on, Ordering::SeqCst);
-        if !crate::monitors::roster_allowed(on, &monitors.1) {
+        if !crate::monitors::roster_allowed(on && !crate::quality::host_mac(), &monitors.1) {
             *monitors = (0, Vec::new());
         }
     }

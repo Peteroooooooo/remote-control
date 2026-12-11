@@ -27,6 +27,8 @@ interface NativeCallback {
     fun onCursorPos(visible: Boolean, x: Int, y: Int)
     fun onRelativeMouse(sessionToken: Long, active: Boolean)
     fun onTouchCapability(sessionToken: Long, supported: Boolean)
+    /** The host is a Mac: the session shows the Mac keyboard, shortcuts and controls. */
+    fun onHostMac(sessionToken: Long, mac: Boolean)
     fun onVdriverStatus(status: Int, error: String)
     fun onVdisplayError(message: String)
     fun onGamepadRumble(slot: Int, largeMotor: Int, smallMotor: Int)
