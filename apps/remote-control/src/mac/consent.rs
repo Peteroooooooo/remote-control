@@ -3,7 +3,9 @@
 //! a headless `host` has none), so the popup is a system dialog shown by
 //! `osascript` in a process of its own. As on Windows: Return does not
 //! allow (the default button is Deny), Esc denies, and no answer within the
-//! countdown denies.
+//! countdown denies. A trusted device also gets "Always allow", which makes
+//! it one of "my devices" so it is not asked again (reaching the Mac from
+//! outside would otherwise need someone at it to click).
 
 use std::{
     process::{Child, Command, Stdio},
@@ -26,6 +28,8 @@ pub enum Kind {
 #[allow(clippy::enum_variant_names)]
 pub enum Answer {
     Allow,
+    /// Allow, and from now on without asking (makes it "my device").
+    AllowAlways,
     Deny,
     NoAnswer,
     Cancelled,
@@ -76,12 +80,19 @@ pub fn ask(name: &str, kind: Kind, wait: Duration) -> Asking {
     };
     let allow = if kind == Kind::Remember { tr("同意", "Agree") } else { tr("允许", "Allow") };
     let deny = tr("拒绝", "Deny");
+    let always = tr("始终允许", "Always Allow");
+    // Only a remembered device can become "my device"; a temporary one is
+    // remembered first.
+    let buttons = if kind == Kind::Trusted {
+        format!("{{{}, {}, {}}}", quote(deny), quote(always), quote(allow))
+    } else {
+        format!("{{{}, {}}}", quote(deny), quote(allow))
+    };
     let script = format!(
-        "display dialog {} with title {} buttons {{{}, {}}} default button {} cancel button {} giving up after {} with icon caution",
+        "display dialog {} with title {} buttons {} default button {} cancel button {} giving up after {} with icon caution",
         quote(&format!("{heading}\n\n{left}")),
         quote(tr("远程控制", "Remote Control")),
-        quote(deny),
-        quote(allow),
+        buttons,
         quote(deny),
         quote(deny),
         wait_s
@@ -119,6 +130,8 @@ pub fn ask(name: &str, kind: Kind, wait: Duration) -> Asking {
                 Answer::Cancelled
             } else if out.contains("gave up:true") {
                 Answer::NoAnswer
+            } else if status.is_some_and(|s| s.success()) && out.contains(&format!("button returned:{always}")) {
+                Answer::AllowAlways
             } else if status.is_some_and(|s| s.success()) && out.contains(&format!("button returned:{allow}")) {
                 Answer::Allow
             } else {
