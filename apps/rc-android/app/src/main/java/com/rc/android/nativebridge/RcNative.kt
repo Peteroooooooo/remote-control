@@ -2,16 +2,17 @@ package com.rc.android.nativebridge
 
 interface NativeCallback {
     fun onDevicesUpdated(devicesJson: String)
-    fun onSessionState(state: String, message: String)
-    fun onStreamInfo(width: Int, height: Int, encoder: String, fps: Int, maxKbps: Int)
-    fun onMonitors(monitorsJson: String, currentIndex: Int)
-    fun onWindows(windowsJson: String)
-    fun onAppIcon(appKey: String, pngBytes: ByteArray)
-    fun onWindowThumb(hwnd: Long, pngBytes: ByteArray)
-    fun onStats(fps: Int, kbps: Int, rttMs: Int, pathKind: String)
-    fun onHint(code: Int, message: String)
-    fun onNotice(message: String)
+    fun onSessionState(sessionToken: Long, state: String, message: String)
+    fun onStreamInfo(sessionToken: Long, width: Int, height: Int, encoder: String, fps: Int, maxKbps: Int)
+    fun onMonitors(sessionToken: Long, monitorsJson: String, currentIndex: Int)
+    fun onWindows(sessionToken: Long, windowsJson: String)
+    fun onAppIcon(sessionToken: Long, appKey: String, pngBytes: ByteArray)
+    fun onWindowThumb(sessionToken: Long, hwnd: Long, pngBytes: ByteArray)
+    fun onStats(sessionToken: Long, fps: Int, kbps: Int, rttMs: Int, pathKind: String)
+    fun onHint(sessionToken: Long, code: Int, message: String)
+    fun onNotice(sessionToken: Long, message: String)
     fun onCursorShape(
+        sessionToken: Long,
         id: Int,
         width: Int,
         height: Int,
@@ -21,24 +22,24 @@ interface NativeCallback {
         hotY: Int,
         rgba: ByteArray,
     )
-    fun onCursorUse(id: Int)
-    fun onCursorHidden()
-    fun onCursorMeta(kind: Int)
-    fun onCursorPos(visible: Boolean, x: Int, y: Int)
+    fun onCursorUse(sessionToken: Long, id: Int)
+    fun onCursorHidden(sessionToken: Long)
+    fun onCursorMeta(sessionToken: Long, kind: Int)
+    fun onCursorPos(sessionToken: Long, visible: Boolean, x: Int, y: Int)
     fun onRelativeMouse(sessionToken: Long, active: Boolean)
     fun onTouchCapability(sessionToken: Long, supported: Boolean)
     /** The host is a Mac: the session shows the Mac keyboard, shortcuts and controls. */
     fun onHostMac(sessionToken: Long, mac: Boolean)
-    fun onVdriverStatus(status: Int, error: String)
-    fun onVdisplayError(message: String)
-    fun onGamepadRumble(slot: Int, largeMotor: Int, smallMotor: Int)
-    fun onGamepadDriverStatus(status: Int, error: String)
-    fun onPrivacyScreenState(on: Boolean, error: String, allowed: Boolean)
-    fun onVdisplayPref(prefJson: String)
-    fun onRouteChanged(relayOnly: Boolean)
-    fun onVideoFrame(codec: Int, key: Boolean, width: Int, height: Int, hostUs: Long, data: ByteArray)
-    fun onAudioState(audioJson: String)
-    fun onAudioPcm(sampleRate: Int, channels: Int, pcm16: ByteArray)
+    fun onVdriverStatus(sessionToken: Long, status: Int, error: String)
+    fun onVdisplayError(sessionToken: Long, message: String)
+    fun onGamepadRumble(sessionToken: Long, slot: Int, largeMotor: Int, smallMotor: Int)
+    fun onGamepadDriverStatus(sessionToken: Long, status: Int, error: String)
+    fun onPrivacyScreenState(sessionToken: Long, on: Boolean, error: String, allowed: Boolean)
+    fun onVdisplayPref(sessionToken: Long, prefJson: String)
+    fun onRouteChanged(sessionToken: Long, relayOnly: Boolean)
+    fun onVideoFrame(sessionToken: Long, codec: Int, key: Boolean, width: Int, height: Int, hostUs: Long, data: ByteArray)
+    fun onAudioState(sessionToken: Long, audioJson: String)
+    fun onAudioPcm(sessionToken: Long, sampleRate: Int, channels: Int, pcm16: ByteArray)
 }
 
 object RcNative {

@@ -186,17 +186,23 @@ impl Store {
         fs::create_dir_all(dir)
             .with_context(|| format!("create files dir {}", dir.display()))?;
         let key_path = dir.join("device.key");
-        let key = if let Ok(bytes) = std::fs::read(&key_path) {
-            let arr: [u8; 32] = bytes
-                .as_slice()
-                .try_into()
-                .context("device.key must be 32 bytes")?;
-            SecretKey::from_bytes(&arr)
-        } else {
-            let k = SecretKey::generate();
-            std::fs::write(&key_path, k.to_bytes())
-                .with_context(|| format!("write {}", key_path.display()))?;
-            k
+        let key = match std::fs::read(&key_path) {
+            Ok(bytes) => {
+                let arr: [u8; 32] = bytes
+                    .as_slice()
+                    .try_into()
+                    .context("device.key must be 32 bytes")?;
+                SecretKey::from_bytes(&arr)
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                let k = SecretKey::generate();
+                std::fs::write(&key_path, k.to_bytes())
+                    .with_context(|| format!("write {}", key_path.display()))?;
+                k
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("read {}", key_path.display()));
+            }
         };
 
         let store_path = dir.join("store.json");
@@ -739,6 +745,18 @@ mod tests {
         }
         let (_, reloaded) = Store::load(&dir).unwrap();
         assert!(reloaded.data.devices[0].addrs.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_device_key_is_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("rc_android_key_io_err_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let key_path = dir.join("device.key");
+        std::fs::create_dir_all(&key_path).unwrap();
+        let err = Store::load(&dir).err().expect("directory at device.key must fail load");
+        assert!(err.to_string().contains("device.key"), "unexpected error: {err:#}");
+        assert!(key_path.is_dir(), "existing path must not be overwritten");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

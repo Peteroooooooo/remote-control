@@ -1149,7 +1149,7 @@ async fn run_session(
     let frame_q_rx = frame_q.clone();
     let cb_frame = cb.clone();
     let cancel_frame = cancel.clone();
-    std::thread::Builder::new()
+    if let Err(err) = std::thread::Builder::new()
         .name("rc-frame-cb".into())
         .spawn(move || {
             while let Some(d) = frame_q_rx.pop() {
@@ -1168,7 +1168,17 @@ async fn run_session(
                 );
             }
         })
-        .ok();
+    {
+        tracing::error!("failed to spawn rc-frame-cb thread: {err}");
+        conn.close(0u32.into(), b"frame-thread-failed");
+        line.close().await;
+        cb.on_session_state(
+            token,
+            "error",
+            &format!("Could not start video frame worker: {err}"),
+        );
+        return;
+    }
 
     // Dedicated OS audio decode/jitter/output worker so JNI/AudioTrack never stalls QUIC.
     let (audio_tx, audio_rx) = std::sync::mpsc::channel::<crate::audio::AudioPacket>();
