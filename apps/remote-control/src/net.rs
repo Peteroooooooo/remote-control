@@ -82,30 +82,33 @@ pub fn set_primary(relay: Vec<RelayUrl>) {
 
 /// An endpoint for dialing one session or terminal (the viewer, `exec`).
 pub async fn endpoint(secret: SecretKey, relays: &Relays, ip: bool) -> Result<Endpoint> {
-    bind(secret, relays, ip, transport_config()).await
-}
-
-/// The node's long-lived endpoint: lobby links, and the host side of sessions.
-pub async fn node_endpoint(secret: SecretKey, relays: &Relays) -> Result<Endpoint> {
-    bind(secret, relays, true, meet_transport_config()).await
-}
-
-async fn bind(secret: SecretKey, relays: &Relays, ip: bool, transport: QuicTransportConfig) -> Result<Endpoint> {
-    let mut b = builder(secret, &[ALPN, crate::meet::ALPN, crate::term::ALPN], transport);
-    // No relay of its own: an empty map, not RelayMode::Disabled, which
-    // would also refuse the other side's relay named in a connection code.
-    let map = relays.map().unwrap_or_else(iroh::RelayMap::empty);
-    b = b.relay_mode(RelayMode::Custom(map));
+    let mut b = builder(secret, transport_config());
     if !ip {
         b = b.clear_ip_transports();
     }
-    b.bind().await.map_err(|e| anyhow!("bind: {e:#}"))
+    bind(b, relays).await
 }
 
-fn builder(secret: SecretKey, alpns: &[&[u8]], transport: QuicTransportConfig) -> iroh::endpoint::Builder {
+/// Stable listener for paired LAN/VPN peers. UDP 47821 is reserved for discovery.
+const NODE_UDP_PORT: u16 = 47820;
+
+/// The node's long-lived endpoint: lobby links, and the host side of sessions.
+pub async fn node_endpoint(secret: SecretKey, relays: &Relays) -> Result<Endpoint> {
+    let b = builder(secret, meet_transport_config());
+    bind(b.prefer_udp_port(NODE_UDP_PORT), relays).await
+}
+
+async fn bind(b: iroh::endpoint::Builder, relays: &Relays) -> Result<Endpoint> {
+    // No relay of its own: an empty map, not RelayMode::Disabled, which
+    // would also refuse the other side's relay named in a connection code.
+    let map = relays.map().unwrap_or_else(iroh::RelayMap::empty);
+    b.relay_mode(RelayMode::Custom(map)).bind().await.map_err(|e| anyhow!("bind: {e:#}"))
+}
+
+fn builder(secret: SecretKey, transport: QuicTransportConfig) -> iroh::endpoint::Builder {
     let b = Endpoint::builder(presets::Minimal)
         .secret_key(secret)
-        .alpns(alpns.iter().map(|a| a.to_vec()).collect())
+        .alpns([ALPN, crate::meet::ALPN, crate::term::ALPN].into_iter().map(|a| a.to_vec()).collect())
         .transport_config(transport)
         .ca_tls_config(rc_relay::tls::ca())
         .path_selector(Arc::new(rc_proto::select::Prefer::new(is_public)));
@@ -425,8 +428,11 @@ pub fn on_own_link(ip: IpAddr) -> bool {
     static NETS: std::sync::Mutex<Option<(std::time::Instant, Vec<(std::net::Ipv6Addr, u8)>)>> = std::sync::Mutex::new(None);
     let mut nets = NETS.lock().unwrap();
     if nets.as_ref().is_none_or(|(t, _)| t.elapsed() > Duration::from_secs(5)) {
-        let list = netdev::get_interfaces()
-            .into_iter()
+        #[cfg(windows)]
+        let interfaces = netdev_snapshot::address_snapshot();
+        #[cfg(not(windows))]
+        let interfaces = netdev::get_interfaces();
+        let list = interfaces.into_iter()
             .filter(|i| i.is_up() && !i.is_loopback())
             .flat_map(|i| i.ipv6.into_iter().map(|n| (n.addr(), n.prefix_len())))
             .filter(|(a, len)| (a.segments()[0] & 0xe000) == 0x2000 && (48..=64).contains(len))
@@ -463,6 +469,64 @@ pub fn dial_addr(id: EndpointId, ips: &[SocketAddr], relays: &[RelayUrl]) -> End
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A collision affects only its address family. Closing the old endpoint must
+    /// release the socket even while another part of the app still holds a clone.
+    #[tokio::test]
+    async fn preferred_udp_port_conflict_and_renewal() {
+        use std::net::{Ipv4Addr, Ipv6Addr, UdpSocket};
+
+        let occupied = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = occupied.local_addr().unwrap().port();
+        let mut b = Endpoint::builder(presets::Minimal)
+            .clear_ip_transports().bind_addr((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let v6 = UdpSocket::bind((Ipv6Addr::LOCALHOST, port)).is_ok();
+        if v6 {
+            b = b.bind_addr((Ipv6Addr::LOCALHOST, 0)).unwrap();
+        }
+        let ep = b.prefer_udp_port(port).bind().await.unwrap();
+        let sockets = ep.bound_sockets();
+        let fallback = sockets.iter().find(|a| a.is_ipv4()).unwrap();
+        assert_ne!(fallback.port(), 0);
+        assert_ne!(fallback.port(), port);
+        if v6 {
+            assert!(sockets.iter().any(|a| a.is_ipv6() && a.port() == port));
+        }
+        ep.close().await;
+        assert!(UdpSocket::bind(fallback).is_ok(), "closed endpoint kept its fallback port");
+        if v6 {
+            assert!(UdpSocket::bind((Ipv6Addr::LOCALHOST, port)).is_ok(), "closed endpoint kept its preferred port");
+        }
+        // An explicit nonzero bind retains its existing strict semantics.
+        assert!(Endpoint::builder(presets::Minimal).clear_ip_transports()
+            .bind_addr((Ipv4Addr::LOCALHOST, port)).unwrap()
+            .prefer_udp_port(port).bind().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn issue32_fresh_viewer_authenticates_on_loopback_without_relay() {
+        // The peer listens only on loopback and is not a running user's node.
+        let peer = Endpoint::builder(presets::Minimal).clear_ip_transports()
+            .bind_addr("127.0.0.1:0").unwrap().alpns(vec![ALPN.to_vec()])
+            .relay_mode(RelayMode::Disabled).bind().await.unwrap();
+        let target = dial_addr(peer.id(), &peer.bound_sockets(), &[]);
+        let start = std::time::Instant::now();
+        let viewer = endpoint(SecretKey::generate(), &Relays::default(), true).await.unwrap();
+        let setup = start.elapsed();
+        let start = std::time::Instant::now();
+        let (outgoing, incoming) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(viewer.connect(target, ALPN), async { peer.accept().await.unwrap().await })
+        }).await.unwrap();
+        let outgoing = outgoing.unwrap();
+        let incoming = incoming.unwrap();
+        assert_eq!(outgoing.remote_id(), peer.id());
+        assert_eq!(incoming.remote_id(), viewer.id());
+        assert_eq!(selected_path(&outgoing).0, PathKind::Direct);
+        eprintln!("issue32: viewer endpoint={setup:?}, authenticated loopback={:?}", start.elapsed());
+        outgoing.close(0u32.into(), b"done");
+        drop(incoming);
+        tokio::join!(viewer.close(), peer.close());
+    }
 
     #[test]
     fn same_prefix_matches_the_home_64() {

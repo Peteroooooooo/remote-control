@@ -183,7 +183,11 @@ data class MonitorInfo(
     val isVirtual: Boolean = false,
     val kind: Int = VDISP_KIND_NONE,
     val slot: Int = 0,
+    val dpiPercent: Int = 0,
+    val dpiSteps: List<Int> = emptyList(),
 ) {
+    val scaleLabel: String get() = if (dpiPercent > 0) " · $dpiPercent%" else ""
+
     val displayTitle: String
         get() = when {
             isVirtual -> if (slot > 0) "虚拟屏 $slot" else "虚拟屏 ${index + 1}"
@@ -260,7 +264,10 @@ data class HostCursor(
     val visible: Boolean = false,
     val normX: Float = 0.5f,
     val normY: Float = 0.5f,
-)
+) {
+    internal constructor(visible: Boolean, x: Int, y: Int) :
+        this(visible, x.coerceIn(0, 65535) / 65535f, y.coerceIn(0, 65535) / 65535f)
+}
 
 data class QualityPrefs(
     /** 0 = 自动适配屏幕, 1 = 原生(显示器原分辨率), 1440 / 1080 / 720 = 限制短边 */
@@ -326,6 +333,8 @@ data class VdisplayPref(
     val customHz: Int = 60,
     val autoPrivacy: Boolean = false,
     val lockOnDisconnect: Boolean = false,
+    val rememberMonitorDpi: Boolean = false,
+    val monitorDpi: Map<String, Int> = emptyMap(),
 )
 
 data class PhoneDisplaySpec(
@@ -417,6 +426,7 @@ data class RcUiState(
     val privacyAllowed: Boolean = true,
     val pendingPrivacy: Boolean? = null,
     val vdisplayPref: VdisplayPref = VdisplayPref(),
+    val sessionMonitorDpi: Map<String, Int> = emptyMap(),
     val phoneSpec: PhoneDisplaySpec = PhoneDisplaySpec(),
     val createDisplayOpen: Boolean = false,
     val createDisplayForNoDisplay: Boolean = false,
@@ -430,11 +440,14 @@ data class RcUiState(
     val pasteBusy: Boolean = false,
     val hasFirstFrame: Boolean = false,
     val touchMode: TouchMode = TouchMode.Trackpad,
+    val nativeMultiTouch: Boolean = false,
+    val hostSupportsMultiTouch: Boolean = false,
     val fullscreenOrientation: FullscreenOrientation = FullscreenOrientation.Auto,
     val cursorGlyphs: Map<Int, CursorGlyph> = emptyMap(),
     val currentCursorId: Int = 0,
     val cursorVisible: Boolean = true,
     val cursorMetaKind: Int = 0, // 0 normal, 1 interactive/hand/resize, 2 text ibeam
+    val remoteRelativeMouse: Boolean = false,
     val toastMessage: String? = null,
     val initError: String? = null,
     /** Name computers see; empty [customName] means the phone model ([modelName]). */
@@ -444,6 +457,11 @@ data class RcUiState(
     val appLanguage: AppLanguage = AppLanguage.System,
     val networkCheck: NetworkCheckPhase = NetworkCheckPhase.Idle,
 ) {
+    val dpiMonitor: MonitorInfo?
+        get() = monitors.getOrNull(currentMonitorIndex)?.takeIf {
+            sessionPhase == SessionPhase.Connected && it.id.isNotEmpty() && it.dpiSteps.isNotEmpty()
+        }
+
     /** Back on the computer list with nothing left of the last session (connect and disconnect start here). */
     fun withoutSession(): RcUiState = copy(
         layer = AppLayer.Devices,
@@ -466,6 +484,7 @@ data class RcUiState(
         privacyAllowed = true,
         pendingPrivacy = null,
         vdisplayPref = VdisplayPref(),
+        sessionMonitorDpi = emptyMap(),
         createDisplayOpen = false,
         createDisplayForNoDisplay = false,
         noDisplayDismissed = false,
@@ -475,6 +494,7 @@ data class RcUiState(
         hintCode = 0,
         hintMessage = "",
         hasFirstFrame = false,
+        hostSupportsMultiTouch = false,
         // Keep user's global preferences (touchMode, fullscreenOrientation, showStatsHud),
         // while clearing per-host quality overrides until the next device connects.
         quality = QualityPrefs(showStatsHud = quality.showStatsHud),
@@ -482,5 +502,6 @@ data class RcUiState(
         currentCursorId = 0,
         cursorVisible = true,
         cursorMetaKind = 0,
+        remoteRelativeMouse = false,
     )
 }

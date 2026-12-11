@@ -9,6 +9,7 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -58,6 +59,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rc.android.model.MAX_VIRTUAL_DISPLAYS
 import com.rc.android.model.MonitorInfo
+import com.rc.android.model.RcUiState
 import com.rc.android.model.PhoneDisplaySpec
 import com.rc.android.model.VDRIVER_FAILED
 import com.rc.android.model.VDRIVER_INSTALLED
@@ -986,6 +988,103 @@ fun PrivacyAndLockSection(
 }
 
 @Composable
+internal fun MonitorDpiRow(
+    state: RcUiState,
+    onSet: (String, Int) -> Unit,
+    onToggleRememberMonitorDpi: () -> Unit = {},
+    modifier: Modifier = Modifier,
+    darkSurface: Boolean = false,
+) {
+    val monitor = state.dpiMonitor ?: return
+    val activeDpi = state.sessionMonitorDpi[monitor.id]
+        ?: if (state.vdisplayPref.rememberMonitorDpi) (state.vdisplayPref.monitorDpi[monitor.id] ?: 0) else 0
+    val rememberOn = state.vdisplayPref.rememberMonitorDpi
+    val c = RcThemeColors.current
+    val s = RcL10n.current
+    val titleColor = if (darkSurface) Color(0x80EBEBF5) else c.label2
+    val chipBg = if (darkSurface) Color(0x1FFFFFFF) else c.segTrack
+    val chipText = if (darkSurface) Color.White else c.label
+    val activeBg = if (darkSurface) Color.White else c.accent
+    val activeText = if (darkSurface) Color(0xFF141519) else c.onPrimary
+    val switchTrack = if (rememberOn) {
+        if (darkSurface) Color(0xE8FFFFFF) else c.accent
+    } else {
+        if (darkSurface) Color(0x22FFFFFF) else c.segTrack
+    }
+    val switchRim = if (rememberOn) Color.Transparent else if (darkSurface) Color(0x2AFFFFFF) else c.label2.copy(alpha = 0.25f)
+    val switchKnob = if (rememberOn) {
+        if (darkSurface) Color(0xFF18191D) else c.onPrimary
+    } else {
+        if (darkSurface) Color(0xB8FFFFFF) else c.label2
+    }
+    Column(modifier = modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = if (s.isEn) "Display scale" else "当前屏缩放",
+                color = titleColor,
+                fontSize = 11.sp,
+            )
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = onToggleRememberMonitorDpi,
+                    ),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = if (s.isEn) "Remember" else "记住缩放",
+                    color = titleColor,
+                    fontSize = 11.sp,
+                )
+                Box(
+                    modifier = Modifier
+                        .size(width = 32.dp, height = 18.dp)
+                        .clip(CircleShape)
+                        .background(switchTrack)
+                        .border(0.75.dp, switchRim, CircleShape)
+                        .padding(2.dp),
+                    contentAlignment = if (rememberOn) Alignment.CenterEnd else Alignment.CenterStart,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(14.dp)
+                            .clip(CircleShape)
+                            .background(switchKnob),
+                    )
+                }
+            }
+        }
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(top = 4.dp, bottom = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            for (dpi in listOf(0) + monitor.dpiSteps) {
+                val label = if (dpi != 0) "$dpi%" else if (s.isEn) "Restore" else "还原"
+                Text(
+                    label,
+                    fontSize = 12.sp,
+                    color = if (dpi == activeDpi) activeText else chipText,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(if (dpi == activeDpi) activeBg else chipBg)
+                        .clickable { onSet(monitor.id, dpi) }
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
 fun MonitorManagementSection(
     monitors: List<MonitorInfo>,
     currentIndex: Int,
@@ -1099,7 +1198,7 @@ fun MonitorManagementSection(
                                 }
                             }
                             Text(
-                                text = "${m.width}×${m.height} · ${m.hz.coerceAtLeast(1)} Hz",
+                                text = "${m.width}×${m.height} · ${m.hz.coerceAtLeast(1)} Hz${m.scaleLabel}",
                                 color = RcInk.secondary,
                                 fontSize = 11.sp,
                                 style = TextStyle(fontFeatureSettings = "tnum"),

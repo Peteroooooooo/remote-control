@@ -29,6 +29,102 @@ const CHECK_EVERY: Duration = Duration::from_secs(1);
 #[derive(Default)]
 pub struct Selection(Mutex<State>);
 
+/// The Windows API for detached (pop-out) and private displays. The Mac has
+/// neither: its privacy screen covers the physical displays, so nothing is
+/// pinned, and a detached session is never admitted (see `privacy.rs`).
+impl Selection {
+    pub fn detached(id: String) -> Self {
+        Self(Mutex::new(State { wanted_id: Some(id), ..Default::default() }))
+    }
+
+    /// No native touch on the Mac.
+    pub fn touch_output_ready(&self, _rect: Rect, _windowed: bool) -> bool {
+        false
+    }
+
+    pub fn is_detached(&self) -> bool {
+        false
+    }
+
+    pub fn requires_exact_output(&self) -> bool {
+        false
+    }
+
+    /// Only a Windows host pins a private display; here it is a plain choice.
+    pub fn protect(&self, id: String, trigger_switch: bool) {
+        set_wanted_id(self, Some(id), trigger_switch);
+    }
+
+    pub fn protect_sibling(&self, _id: &str, _primary: &str, _owner: &str, _physical_at_start: bool) {}
+
+    pub(crate) fn update_private_witness(&self, _owner: &str, _old: &str, _new_id: &str) {}
+
+    pub fn needs_output_bound_capture(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn switch_private_primary(
+        &self,
+        _index: u8,
+        _authorize: impl FnOnce(&str, &MonitorDesc, &std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<bool>,
+    ) -> Result<bool> {
+        Err(DisplayUnavailable.into())
+    }
+
+    /// The privacy screen goes; the display the viewer looks at stays.
+    pub fn restore_privacy(&self, restore: impl FnOnce() -> Result<()>) -> Result<()> {
+        restore()
+    }
+
+    pub fn active_id(&self) -> Option<String> {
+        let s = self.0.lock().unwrap();
+        s.wanted_id.clone().or_else(|| s.list.get(s.current).map(|m| m.id.clone()))
+    }
+}
+
+/// A pinned display went away (Windows pop-outs); never happens on the Mac.
+#[derive(Debug)]
+pub struct DisplayUnavailable;
+
+impl std::fmt::Display for DisplayUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("pinned display unavailable")
+    }
+}
+
+impl std::error::Error for DisplayUnavailable {}
+
+/// The display a private session streams. The Mac privacy screen answers an
+/// empty id ("any"): the display looked at, or the main one.
+pub(crate) fn private_index(list: &[MonitorDesc], id: &str) -> Result<usize, DisplayUnavailable> {
+    if id.is_empty() {
+        return choose(list, None).map(|(i, _)| i).ok_or(DisplayUnavailable);
+    }
+    list.iter().position(|m| m.id == id).ok_or(DisplayUnavailable)
+}
+
+/// On Windows a private roster is virtual displays only; the Mac covers its
+/// real ones, so every roster may be shown.
+pub(crate) fn roster_allowed(_private: bool, _list: &[MonitorDesc]) -> bool {
+    true
+}
+
+pub(crate) fn publish_after_privacy(msg: &Msg, private: &mut bool) -> bool {
+    if let Msg::PrivacyScreenState { on, .. } = msg {
+        *private = *on;
+    }
+    true
+}
+
+pub(crate) fn confirm_private_source(_vd: Option<&VirtualDisplayManager>, _id: &str, _name: &str) -> Result<(), DisplayUnavailable> {
+    Ok(())
+}
+
+/// The displays now, without changing the selection's state.
+pub(crate) fn observe_now(_sel: &Selection) -> Vec<MonitorDesc> {
+    enumerate().into_iter().map(|(_, m)| m).collect()
+}
+
 #[derive(Default)]
 struct State {
     wanted_id: Option<String>,
@@ -79,6 +175,10 @@ fn describe(d: CGDirectDisplayID) -> MonitorDesc {
         is_virtual: false,
         kind: crate::proto::VDISP_KIND_NONE,
         slot: 0,
+        // No remote scaling control on the Mac.
+        dpi_percent: 0,
+        dpi_min_percent: 0,
+        dpi_max_percent: 0,
     }
 }
 

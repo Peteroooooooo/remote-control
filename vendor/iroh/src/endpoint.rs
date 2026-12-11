@@ -468,6 +468,7 @@ impl Builder {
                 let ip_net = Ipv4Net::new(*addr.ip(), opts.prefix_len())
                     .map_err(|_| e!(InvalidSocketAddr::InvalidPrefixLength))?;
                 self.transports.push(TransportConfig::Ip {
+                    preferred_port: 0,
                     config: IpConfig::V4 {
                         ip_net,
                         port: addr.port(),
@@ -489,6 +490,7 @@ impl Builder {
                 let ip_net = Ipv6Net::new(*addr.ip(), opts.prefix_len())
                     .map_err(|_| e!(InvalidSocketAddr::InvalidPrefixLength))?;
                 self.transports.push(TransportConfig::Ip {
+                    preferred_port: 0,
                     config: IpConfig::V6 {
                         ip_net,
                         scope_id: addr.scope_id(),
@@ -501,6 +503,19 @@ impl Builder {
             }
         }
         Ok(self)
+    }
+
+    /// Prefer `port` on each currently configured ephemeral IP socket. If that port is
+    /// occupied or reserved, bind a free port on that family instead. Explicit nonzero
+    /// binds, disabled families, and required/optional transport settings are unchanged.
+    #[cfg(not(wasm_browser))]
+    pub fn prefer_udp_port(mut self, port: u16) -> Self {
+        for transport in &mut self.transports {
+            if let TransportConfig::Ip { preferred_port, .. } = transport {
+                *preferred_port = port;
+            }
+        }
+        self
     }
 
     /// Removes all IP based transports.

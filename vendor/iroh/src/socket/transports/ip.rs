@@ -19,6 +19,7 @@ use crate::metrics::{EndpointMetrics, SocketMetrics};
 #[derive(Debug)]
 pub(crate) struct IpTransport {
     config: Config,
+    release_on_close: bool,
     socket: Arc<UdpSocket>,
     local_addr: Watchable<SocketAddr>,
     metrics: Arc<SocketMetrics>,
@@ -168,12 +169,26 @@ impl From<Config> for SocketAddr {
 }
 
 impl IpTransport {
-    pub(crate) fn bind(config: Config, metrics: Arc<SocketMetrics>) -> io::Result<Self> {
+    pub(crate) fn bind(config: Config, preferred_port: u16, metrics: Arc<SocketMetrics>) -> io::Result<Self> {
         let addr: SocketAddr = config.into();
         debug!(?addr, "binding");
-        let socket = netwatch::UdpSocket::bind_full(addr).inspect_err(|err| {
-            debug!(%addr, "failed to bind: {err:#}");
-        })?;
+        let socket = if addr.port() == 0 && preferred_port != 0 {
+            let mut preferred = addr;
+            preferred.set_port(preferred_port);
+            match netwatch::UdpSocket::bind_full(preferred) {
+                // Winsock can return WSAEACCES for an exclusive owner or excluded range.
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse
+                    || (cfg!(windows) && e.raw_os_error() == Some(10013)) =>
+                {
+                    info!(%preferred, %e, "preferred UDP port unavailable, using a free port");
+                    netwatch::UdpSocket::bind_full(addr)
+                }
+                other => other,
+            }
+        } else {
+            netwatch::UdpSocket::bind_full(addr)
+        }
+        .inspect_err(|err| debug!(%addr, "failed to bind: {err:#}"))?;
         let local_addr = socket.local_addr()?;
         debug!(%addr, %local_addr, "successfully bound");
         // Currently gets updated on manual rebind
@@ -182,6 +197,7 @@ impl IpTransport {
 
         Ok(Self {
             config,
+            release_on_close: addr.port() == 0 && preferred_port != 0,
             socket: Arc::new(socket),
             local_addr,
             metrics,
@@ -228,6 +244,10 @@ impl IpTransport {
             }
             Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
         }
+    }
+
+    pub(super) fn preferred_socket(&self) -> Option<Arc<UdpSocket>> {
+        self.release_on_close.then(|| self.socket.clone())
     }
 
     pub(super) fn local_addr_watch(&self) -> n0_watcher::Direct<SocketAddr> {
@@ -414,7 +434,7 @@ impl IpTransports {
     }
 
     pub(super) fn bind(
-        configs: impl Iterator<Item = Config>,
+        configs: impl Iterator<Item = (Config, u16)>,
         metrics: &EndpointMetrics,
     ) -> io::Result<Self> {
         let mut has_v4_default = false;
@@ -423,8 +443,8 @@ impl IpTransports {
         let mut has_v6_default = false;
         let mut ip_v6 = Vec::new();
 
-        for config in configs {
-            match IpTransport::bind(config, metrics.socket.clone()) {
+        for (config, preferred_port) in configs {
+            match IpTransport::bind(config, preferred_port, metrics.socket.clone()) {
                 Ok(transport) => {
                     if config.is_ipv4() {
                         if config.is_default() {
@@ -529,7 +549,7 @@ mod tests {
             },
         ];
 
-        let transports = IpTransports::bind(config.into_iter(), &metrics)?;
+        let transports = IpTransports::bind(config.into_iter().map(|c| (c, 0)), &metrics)?;
         assert_eq!(transports.v4[0].config.prefix_len(), 24);
         assert_eq!(transports.v4[1].config.prefix_len(), 8);
         assert_eq!(transports.v4[2].config.prefix_len(), 0);

@@ -86,8 +86,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Run unit tests
-        run: cargo test --locked -p rc-ident -p rc-stream -p remote-control update::tests
+      - name: Test identity and stream crates
+        run: cargo test --locked -p rc-ident -p rc-stream
+
+      - name: Test Windows updater
+        run: cargo test --locked -p remote-control --bin remote-control update::tests
 
       - name: Build remote-control.exe
         env:
@@ -138,6 +141,9 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.11.1"
+
+      - name: Run Android unit tests
+        run: gradle --no-daemon -p apps/rc-android :app:testDebugUnitTest
 
       - name: Build remote-control.apk
         env:

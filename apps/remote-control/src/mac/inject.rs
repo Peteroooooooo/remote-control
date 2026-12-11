@@ -528,6 +528,25 @@ impl Injector {
         let (x, y) = cursor_location();
         desktop_to_stream(&self.display, x, y)
     }
+
+    // Native multitouch is Windows only: the Mac host never offers it
+    // (`Streaming::multi_touch_supported`), so no touch frame is applied.
+    pub fn touching(&self) -> bool {
+        false
+    }
+
+    pub fn touch_flush_deadline(&self) -> Option<Instant> {
+        None
+    }
+
+    pub fn flush_touch_update(&mut self, _ready: &impl Fn(Rect) -> bool) {}
+
+    pub fn cancel_touch(&mut self) {}
+
+    pub fn touch(&mut self, _frame: &crate::proto::TouchFrame, _ready: &impl Fn(Rect) -> bool) {}
+
+    /// Caps Lock goes through as a key; the Mac has no Num or Scroll Lock to line up.
+    pub fn sync_lock_keys(&mut self, _target: u8) {}
 }
 
 impl Drop for Injector {

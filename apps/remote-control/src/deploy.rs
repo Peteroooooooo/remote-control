@@ -8,16 +8,19 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use iroh::{EndpointId, RelayUrl};
 use rc_ident::{
+    batch_code::BatchCode,
     conn_code::{ConnCode, Find},
     relay_code::RelayCode,
 };
 
 use crate::{
+    batch::{self, PendingEnrolls},
     log, net,
     store::{self, Settings, Store},
 };
@@ -132,7 +135,7 @@ fn parse_bool(raw: &str, key: &str) -> Result<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "true" | "1" | "on" | "yes" => Ok(true),
         "false" | "0" | "off" | "no" => Ok(false),
-        other => bail!("invalid boolean for `{key}`: {other}"),
+        _ => bail!("invalid boolean for `{key}`"),
     }
 }
 
@@ -182,14 +185,14 @@ fn parse_string_list(raw: &str) -> Result<Vec<String>> {
 /// Parses a `deploy.toml` document (subset of TOML: strings, booleans, string arrays, `#` comments).
 pub fn parse_deploy_toml(text: &str) -> Result<DeployConfig> {
     let mut cfg = DeployConfig::default();
-    let mut lines = text.lines().peekable();
+    let mut lines = text.trim_start_matches('\u{feff}').lines().peekable();
     while let Some(raw_line) = lines.next() {
         let line = strip_comment(raw_line).trim();
         if line.is_empty() || line.starts_with('[') {
             continue;
         }
         let Some((k, v_first)) = line.split_once('=') else {
-            bail!("invalid line in deploy.toml: {line}");
+            bail!("invalid deploy.toml: expected key = value");
         };
         let key = k.trim();
         let mut val = v_first.trim().to_string();
@@ -274,55 +277,142 @@ pub fn render_deploy_toml(cfg: &DeployConfig) -> String {
     out
 }
 
-/// Renders a single copy-paste PowerShell deployment snippet that writes
-/// `deploy.toml` next to `remote-control.exe` and runs `deploy`.
-pub fn render_powershell_command(cfg: &DeployConfig) -> String {
-    let toml = render_deploy_toml(cfg);
-    format!(
-        "$cfg = @'\n{toml}'@\nSet-Content -Encoding UTF8 -Path .\\deploy.toml -Value $cfg\n.\\remote-control.exe deploy --config .\\deploy.toml"
-    )
+/// The export belongs to the controller, not its next startup's bootstrap.
+pub fn export_config(cfg: &DeployConfig) -> Result<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA").context("cannot locate the current user's local app data")?;
+    let path = PathBuf::from(base).join("remote-control").join("deploy-export").join("deploy.toml");
+    let exe = crate::install::live_exe()?;
+    if exe.parent().and_then(|p| p.canonicalize().ok()).zip(path.parent().and_then(|p| p.canonicalize().ok()))
+        .is_some_and(|(a, b)| a == b)
+    {
+        bail!("export directory contains the running controller; cannot place a bootstrap config there");
+    }
+    store::write_atomic(&path, render_deploy_toml(cfg).as_bytes())?;
+    Ok(path)
 }
 
-fn parse_allow_entry(raw: &str) -> Result<(EndpointId, Vec<RelayUrl>, Vec<std::net::SocketAddr>)> {
+/// Use a private, one-use temp file; never leave a live bootstrap beside the executable.
+pub fn render_powershell_command(cfg: &DeployConfig) -> String {
+    let toml = render_deploy_toml(cfg);
+    format!("$cfg = @'\n{toml}'@\n$p = New-TemporaryFile -ErrorAction Stop\ntry {{\n  Set-Content -Encoding UTF8 -LiteralPath $p.FullName -Value $cfg -ErrorAction Stop\n  $proc = Start-Process -FilePath '.\\remote-control.exe' -ArgumentList ('deploy --config \"' + $p.FullName + '\"') -PassThru -ErrorAction Stop\n  $proc.WaitForExit()\n  if ($proc.ExitCode -ne 0) {{ throw \"Deployment failed ($($proc.ExitCode))\" }}\n}} finally {{ Remove-Item -LiteralPath $p.FullName -Force }}")
+}
+
+fn find_to_relays(find: Find) -> Vec<RelayUrl> {
+    match find {
+        Find::Relay(urls) => urls,
+        Find::Public(n) => net::public_relay(n).into_iter().collect(),
+        Find::Nowhere => Vec::new(),
+    }
+}
+
+type AllowEntry = (EndpointId, Vec<RelayUrl>, Vec<std::net::SocketAddr>, Option<BatchCode>);
+fn parse_allow_entry(raw: &str) -> Result<AllowEntry> {
     let s = raw.trim();
     if let Ok(id) = s.parse::<EndpointId>() {
-        return Ok((id, Vec::new(), Vec::new()));
+        return Ok((id, Vec::new(), Vec::new(), None));
+    }
+    if s.contains("rcb1") {
+        let code = BatchCode::decode(s).map_err(|_| anyhow::anyhow!("invalid rcb1 batch enrollment code in allow"))?;
+        return Ok((code.controller, Vec::new(), Vec::new(), Some(code)));
     }
     if let Some((code, _)) = ConnCode::find(s) {
-        let relays = match code.find {
-            Find::Relay(urls) => urls,
-            Find::Public(n) => net::public_relay(n).into_iter().collect(),
-            Find::Nowhere => Vec::new(),
-        };
-        return Ok((code.device, relays, code.addrs));
+        return Ok((code.device, find_to_relays(code.find), code.addrs, None));
     }
-    bail!("invalid allow entry `{s}`: expected 64-char device ID or rc1... connection code")
+    bail!("invalid allow entry: expected a device ID, rc1... connection code, or rcb1... batch code")
 }
 
 fn parse_relay_entry(raw: &str) -> Result<Vec<RelayUrl>> {
     let s = raw.trim();
     if s.starts_with("rcr1") || s.contains("rcr1") {
-        let code = RelayCode::decode(s).with_context(|| format!("decode relay code `{s}`"))?;
+        let code = RelayCode::decode(s).map_err(|_| anyhow::anyhow!("invalid relay code in deploy.toml"))?;
         let urls = code.urls;
         if urls.is_empty() {
-            bail!("relay code `{s}` has no valid URLs");
+            bail!("relay code has no valid URLs");
         }
-        rc_relay::tls::learn_all(&urls);
         return Ok(urls);
     }
-    let urls = store::relay_urls(s);
+    let mut urls = Vec::new();
+    for part in s.split([',', ' ']).filter(|part| !part.is_empty()) {
+        let url = part.parse::<RelayUrl>().map_err(|_| anyhow::anyhow!("invalid relay URL in deploy.toml"))?;
+        if !urls.contains(&url) { urls.push(url); }
+    }
     if urls.is_empty() {
-        bail!("invalid relay entry `{s}`");
+        bail!("empty relay entry in deploy.toml");
     }
     Ok(urls)
 }
 
 /// Applies `cfg` to `settings.txt` and `devices.txt` next to `key_path`.
 pub fn apply_config(cfg: &DeployConfig, key_path: &Path) -> Result<ApplySummary> {
-    let device_id = net::load_key(key_path)
-        .with_context(|| format!("load or create key {}", key_path.display()))?
-        .public();
+    // Validate every entry before creating the identity or changing any local settings.
+    let entries = cfg.allow.iter().map(|s| parse_allow_entry(s)).collect::<Result<Vec<_>>>()?;
+    let mut modes = std::collections::BTreeMap::new();
+    for (id, _, _, batch) in &entries {
+        let token = batch.as_ref().map(|code| code.token);
+        if modes.insert(*id, token).is_some_and(|old| old != token) {
+            bail!("conflicting allow entries for the same controller");
+        }
+    }
+    let relay_groups = cfg.relays.iter().map(|s| parse_relay_entry(s)).collect::<Result<Vec<_>>>()?;
+    if let Some(parent) = key_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let apply = || -> Result<ApplySummary> {
+        let device_id = net::load_key(key_path)?.public();
+        if entries.iter().any(|e| e.0 == device_id) {
+            bail!("refusing to deploy this controller's own configuration onto itself");
+        }
+        persist_config(cfg, key_path, device_id, entries, relay_groups)
+    };
+    match net::IdLock::acquire(key_path, Duration::ZERO) {
+        Ok(_lock) => return apply(),
+        Err(lock_error) => {
+            // Never interrupt an active lobby or an unrelated service. Only
+            // pause the service pipe that advertises this exact device ID.
+            let service_owns_key = std::fs::read(key_path).ok()
+                .and_then(|v| <[u8; 32]>::try_from(v).ok())
+                .and_then(|bytes| {
+                    let id = iroh::SecretKey::from_bytes(&bytes).public();
+                    if modes.contains_key(&id) { return None; }
+                    let reply = crate::pipe::call(crate::node::PIPE, "peek", Duration::from_secs(1)).ok()?;
+                    let prefix = format!("ok\tme\t{id}\t1\t");
+                    Some(reply.starts_with(&prefix))
+                }).unwrap_or(false);
+            if !service_owns_key || !crate::install::can_control_service() {
+                return Err(lock_error.context("close the active lobby/host before file deployment, or use online set allow"));
+            }
+            if !cfg.install_service && modes.values().any(Option::is_some)
+                && !crate::pipe::call(crate::node::PIPE, "batch-capable", Duration::from_secs(1)).is_ok_and(|s| s.trim() == "ok")
+            {
+                bail!("the running service does not support batch enrollment; update it first");
+            }
+        }
+    }
+    // Even a failed stop may already have signaled the service. Always
+    // attempt to restart it, including failed configuration writes.
+    let applied = (|| {
+        crate::install::stop_service_now()?;
+        let _lock = net::IdLock::acquire(key_path, Duration::from_secs(3))?;
+        apply()
+    })();
+    let restart = crate::install::start_service().and_then(|_| ensure_running());
+    match (applied, restart) {
+        (Ok(summary), Ok(())) => Ok(summary),
+        (Err(e), Ok(())) => Err(e),
+        (Ok(_), Err(e)) => Err(e.context("deployment written, but the previous service did not restart")),
+        (Err(e), Err(r)) => Err(anyhow::anyhow!("deployment failed: {e:#}; restoring the previous service also failed: {r:#}")),
+    }
+}
 
+pub(super) fn ensure_running() -> Result<()> {
+    for _ in 0..25 {
+        if crate::install::service_running() == Some(true) { return Ok(()); }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    bail!("service is not running")
+}
+
+fn persist_config(cfg: &DeployConfig, key_path: &Path, device_id: EndpointId, entries: Vec<AllowEntry>, relay_groups: Vec<Vec<RelayUrl>>) -> Result<ApplySummary> {
     let settings_path = store::settings_path(key_path);
     let mut settings = Settings::load(&settings_path);
     if let Some(name) = &cfg.name {
@@ -330,8 +420,8 @@ pub fn apply_config(cfg: &DeployConfig, key_path: &Path) -> Result<ApplySummary>
     }
     if !cfg.relays.is_empty() {
         let mut next_relays: Vec<Vec<RelayUrl>> = Vec::new();
-        for entry in &cfg.relays {
-            let urls = parse_relay_entry(entry)?;
+        for urls in relay_groups {
+            rc_relay::tls::learn_all(&urls);
             if !next_relays.iter().flatten().any(|u| urls.contains(u)) {
                 next_relays.push(urls);
             }
@@ -362,16 +452,27 @@ pub fn apply_config(cfg: &DeployConfig, key_path: &Path) -> Result<ApplySummary>
     if let Some(v) = cfg.ai_admin {
         settings.ai_admin = v;
     }
-    settings.save(&settings_path)?;
-
     let devices_path = store::devices_path(key_path);
     let mut store = Store::load(&devices_path)?;
+    let pending_path = batch::pending_path(key_path);
+    let mut pending_enrolls = PendingEnrolls::load(&pending_path);
+    let mut pending_dirty = false;
+    let mut entries_changed = false;
     let mut allowed_ids = Vec::new();
-    for entry in &cfg.allow {
-        let (id, relays, addrs) = parse_allow_entry(entry)?;
-        if id == device_id {
+    for (id, mut relays, addrs, pending_tok) in entries {
+        if !settings.public_relays {
+            relays.retain(|relay| net::public_index(relay).is_none());
+        }
+        if !allowed_ids.contains(&id) { allowed_ids.push(id); }
+        if let Some(code) = pending_tok {
+            // The controller may be offline. Save only the route and credential;
+            // node creates the device permission after an authenticated ACK.
+            pending_enrolls.insert_code(code);
+            pending_dirty = true;
             continue;
         }
+        pending_dirty |= pending_enrolls.remove(&id);
+        entries_changed = true;
         let dev = store.add(id);
         dev.auto_accept = true;
         dev.tell = true;
@@ -381,11 +482,12 @@ pub fn apply_config(cfg: &DeployConfig, key_path: &Path) -> Result<ApplySummary>
         if !addrs.is_empty() {
             dev.addrs = addrs;
         }
-        if !allowed_ids.contains(&id) {
-            allowed_ids.push(id);
-        }
     }
-    store.save()?;
+    // Publish new credentials last: after a failed settings/device save the
+    // service must not pick up an enrollment this deployment did not finish.
+    settings.save(&settings_path)?;
+    if entries_changed { store.save()?; }
+    if pending_dirty { pending_enrolls.save(&pending_path)?; }
 
     Ok(ApplySummary {
         device_id,
@@ -404,20 +506,22 @@ pub fn run_cli(args: DeployArgs) -> Result<()> {
     };
     let text = std::fs::read_to_string(&config_path)
         .with_context(|| format!("read {}", config_path.display()))?;
-    let cfg = parse_deploy_toml(&text)?;
+    let mut cfg = parse_deploy_toml(&text)?;
+    cfg.install_service &= !args.no_service;
     let key_path = args.key.unwrap_or_else(net::default_key_path);
     let summary = apply_config(&cfg, &key_path)?;
 
     println!("Device ID: {}", summary.device_id);
     println!(
-        "Applied deploy config: {} authorized controller(s), {} private relay(s).",
+        "Deployment configured: {} controller(s), {} private relay(s). Batch enrollment completes when the controller acknowledges.",
         summary.allowed_ids.len(),
         summary.relay_count
     );
 
-    if cfg.install_service && !args.no_service {
+    if cfg.install_service {
         println!("Installing background service...");
-        crate::install::install(&summary.allowed_ids, Some(&key_path), None)?;
+        crate::install::install(&[], Some(&key_path), None)?;
+        ensure_running().context("deployment configured, but service startup failed")?;
     }
 
     if cfg.open_lobby {
@@ -427,89 +531,92 @@ pub fn run_cli(args: DeployArgs) -> Result<()> {
     Ok(())
 }
 
-/// Outcome of applying an adjacent `deploy.toml` during lobby startup.
-#[derive(Clone, Debug, Default)]
+/// Bind acknowledgment to the configuration read before a possibly long UAC prompt.
+pub struct DeployReceipt {
+    path: PathBuf,
+    input: String,
+}
+
+impl DeployReceipt {
+    #[cfg(not(windows))]
+    pub fn finish(self) -> Result<()> {
+        let current = std::fs::read_to_string(&self.path)?;
+        if current != self.input {
+            bail!("deploy.toml changed during installation; leaving the new configuration for the next run");
+        }
+        // The receipt is not a reusable config: never archive an enrollment credential.
+        store::write_atomic(&self.path.with_extension("toml.applied"), b"# Local deployment setup completed. No enrollment credentials are retained here.\n")?;
+        std::fs::remove_file(&self.path).context("consume the applied deploy.toml")
+    }
+
+    #[cfg(windows)]
+    pub fn finish(self) -> Result<()> {
+        use std::{io::Read, os::windows::{fs::OpenOptionsExt, io::AsRawHandle}};
+        use windows::Win32::{
+            Foundation::{GENERIC_READ, HANDLE},
+            Storage::FileSystem::{DELETE, FILE_DISPOSITION_INFO, FILE_SHARE_READ, FileDispositionInfo, SetFileInformationByHandle},
+        };
+
+        // Deny concurrent writes/replacements from the comparison until we mark
+        // this exact handle for deletion. A new bootstrap belongs to the next run.
+        let mut input = std::fs::OpenOptions::new()
+            .access_mode(GENERIC_READ.0 | DELETE.0)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(&self.path)?;
+        let mut current = String::new();
+        input.read_to_string(&mut current)?;
+        if current != self.input {
+            bail!("deploy.toml changed during installation; leaving the new configuration for the next run");
+        }
+        // The receipt is not a reusable config: never archive an enrollment credential.
+        store::write_atomic(&self.path.with_extension("toml.applied"), b"# Local deployment setup completed. No enrollment credentials are retained here.\n")?;
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+        unsafe {
+            SetFileInformationByHandle(
+                HANDLE(input.as_raw_handle()),
+                FileDispositionInfo,
+                (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+                size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        }.context("consume the applied deploy.toml")
+
+    }
+}
+
 pub struct AdjacentDeployOutcome {
-    /// `deploy.toml` requested `install_service = true`, but the lobby was
-    /// launched without administrator privileges so it should trigger a UAC
-    /// `install-service` flow once the lobby backend is ready.
-    pub need_elevated_service: bool,
-    /// Whether `deploy.toml` requested opening the lobby window (`open_lobby`).
+    pub after_elevation: Option<DeployReceipt>,
     pub open_lobby: bool,
 }
 
-/// Checks for an adjacent `deploy.toml` next to `remote-control.exe` on startup.
-/// If present, applies it once and renames it to `deploy.toml.applied`.
-pub fn maybe_apply_adjacent_deploy_toml() -> Option<AdjacentDeployOutcome> {
-    let exe = crate::install::live_exe().ok()?;
-    let cfg_path = exe.with_file_name("deploy.toml");
-    if !cfg_path.exists() {
-        return None;
-    }
-    let text = match std::fs::read_to_string(&cfg_path) {
-        Ok(t) => t,
-        Err(e) => {
-            log!("deploy.toml read failed: {e:#}");
-            return None;
-        }
-    };
-    let cfg = match parse_deploy_toml(&text) {
-        Ok(c) => c,
-        Err(e) => {
-            log!("deploy.toml parse failed: {e:#}");
-            return None;
-        }
-    };
-    let key_path = net::default_key_path();
-    match apply_config(&cfg, &key_path) {
-        Ok(summary) => {
-            let applied = exe.with_file_name("deploy.toml.applied");
-            let _ = std::fs::remove_file(&applied);
-            if let Err(e) = std::fs::rename(&cfg_path, &applied) {
-                log!("rename deploy.toml -> deploy.toml.applied failed: {e:#}");
-            }
-            let svc_state = crate::install::service_running();
+/// Consume an adjacent bootstrap only once requested local setup succeeds.
+/// Enrollment itself may remain pending while the controller is offline.
+pub fn maybe_apply_adjacent_deploy_toml(key: &Path) -> Option<AdjacentDeployOutcome> {
+    let path = crate::install::live_exe().ok()?.with_file_name("deploy.toml");
+    if !path.exists() { return None; }
+    let run = || -> Result<AdjacentDeployOutcome> {
+        let input = std::fs::read_to_string(&path)?;
+        let cfg = parse_deploy_toml(&input)?;
+        let summary = apply_config(&cfg, key)?;
+        let receipt = DeployReceipt { path, input };
+        if cfg.install_service {
             #[cfg(windows)]
             let is_admin = unsafe { windows::Win32::UI::Shell::IsUserAnAdmin() }.as_bool();
             #[cfg(not(windows))]
             let is_admin = unsafe { libc::geteuid() } == 0;
-            let mut need_elevated_service = false;
-            if cfg.install_service {
-                if is_admin {
-                    if let Err(e) = crate::install::install(&summary.allowed_ids, Some(&key_path), None) {
-                        log!("deploy.toml auto install_service failed: {e:#}");
-                        if svc_state == Some(true) && crate::install::can_control_service() {
-                            let _ = crate::install::stop_service_now();
-                            if let Err(re) = crate::install::start_service() {
-                                log!("deploy.toml service restart failed: {re:#}");
-                            }
-                        }
-                    }
-                } else {
-                    log!("deploy.toml requests install_service without admin privileges; scheduling UAC install in lobby");
-                    need_elevated_service = true;
-                }
-            } else if svc_state == Some(true) && crate::install::can_control_service() {
-                let _ = crate::install::stop_service_now();
-                if let Err(re) = crate::install::start_service() {
-                    log!("deploy.toml service reload restart failed: {re:#}");
-                }
+            if !is_admin {
+                return Ok(AdjacentDeployOutcome { after_elevation: Some(receipt), open_lobby: cfg.open_lobby });
             }
-            log!(
-                "Applied deploy.toml ({} controller(s), {} relay(s), need_elevated_service={need_elevated_service}, open_lobby={})",
-                summary.allowed_ids.len(),
-                summary.relay_count,
-                cfg.open_lobby
-            );
-            Some(AdjacentDeployOutcome {
-                need_elevated_service,
-                open_lobby: cfg.open_lobby,
-            })
+            crate::install::install(&[], Some(key), None)?;
+            ensure_running().context("installed service did not start")?;
         }
-        Err(e) => {
-            log!("deploy.toml apply failed: {e:#}");
-            None
-        }
+        receipt.finish()?;
+        log!("Deployment configured ({} controller(s), {} relay(s)); batch enrollment is acknowledged separately",
+            summary.allowed_ids.len(), summary.relay_count);
+        Ok(AdjacentDeployOutcome { after_elevation: None, open_lobby: cfg.open_lobby })
+    };
+    match run() {
+        Ok(outcome) => Some(outcome),
+        Err(e) => { log!("deploy.toml was not consumed: {e:#}"); None }
     }
 }
 
@@ -537,7 +644,7 @@ mod tests {
             open_lobby: false,
         };
         let text = render_deploy_toml(&cfg);
-        let parsed = parse_deploy_toml(&text).expect("parse rendered toml");
+        let parsed = parse_deploy_toml(&format!("\u{feff}{text}")).expect("PowerShell 5 UTF-8 BOM");
         assert_eq!(parsed, cfg);
     }
 
@@ -580,6 +687,63 @@ mod tests {
         let dev = store.get(&ctrl).expect("controller stored");
         assert!(dev.auto_accept);
         assert!(dev.tell);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_allow_does_not_apply_settings_or_echo_credentials() {
+        let dir = std::env::temp_dir().join(format!("rc-deploy-invalid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let key = dir.join("device.key");
+        let invalid = "broken-enrollment-value";
+        let cfg = DeployConfig { host_only: Some(true), allow: vec![invalid.into()], ..DeployConfig::default() };
+        let err = apply_config(&cfg, &key).unwrap_err();
+        assert!(!err.to_string().contains(invalid));
+        assert!(!store::settings_path(&key).exists());
+        assert!(!key.exists());
+    }
+
+    #[test]
+    fn batch_code_allow_persists_pending_and_scrubs_deploy_toml() {
+        let dir = std::env::temp_dir().join(format!("rc-deploy-batch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key_path = dir.join("device.key");
+
+        let ctrl = SecretKey::from_bytes(&[77u8; 32]).public();
+        let token = [0x5Au8; 16];
+        let code = BatchCode {
+            controller: ctrl,
+            token,
+            find: Find::Relay(vec!["https://relay.example.com/".parse().unwrap()]),
+            addrs: vec!["192.168.1.50:5555".parse().unwrap()],
+        }
+        .encode();
+        let cfg = DeployConfig {
+            allow: vec![code.clone()],
+            ..DeployConfig::default()
+        };
+
+        let summary = apply_config(&cfg, &key_path).expect("apply config with rcb1");
+        assert_eq!(summary.allowed_ids, vec![ctrl]);
+
+        let store = Store::load(&store::devices_path(&key_path)).unwrap();
+        assert!(store.get(&ctrl).is_none(), "an offline controller has not acknowledged this host");
+
+        let pending = PendingEnrolls::load(&batch::pending_path(&key_path));
+        assert_eq!(pending.get(&ctrl), Some(token));
+
+        let input = render_deploy_toml(&cfg);
+        let path = dir.join("deploy.toml");
+        std::fs::write(&path, &input).unwrap();
+        let modified = DeployReceipt { path: path.clone(), input: "older config".into() };
+        assert!(modified.finish().is_err());
+        assert!(!path.with_extension("toml.applied").exists());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), input);
+        DeployReceipt { path: path.clone(), input }.finish().unwrap();
+        assert!(!path.exists());
+        assert!(!std::fs::read_to_string(path.with_extension("toml.applied")).unwrap().contains(&code));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -13,7 +13,7 @@
 //! frame rate is that screen's refresh rate (at most `AUTO_FPS_MAX`); the
 //! host sends no more frames than its own screen shows.
 
-use std::{path::PathBuf, sync::Mutex};
+use std::{collections::BTreeMap, path::PathBuf, sync::Mutex};
 
 use tokio::sync::mpsc::UnboundedSender;
 #[cfg(windows)]
@@ -185,26 +185,23 @@ fn load(device: &str) -> Option<Choice> {
     text.lines().filter_map(Choice::parse).find(|(d, _)| *d == device).map(|(_, c)| c)
 }
 
-fn store(device: &str, choice: &Choice) -> std::io::Result<()> {
+fn store(device: &str, choice: &Choice) -> anyhow::Result<()> {
     if cfg!(feature = "preview") {
         return Ok(());
     }
     let path = path();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut out: String = text
-        .lines()
-        .filter(|l| Choice::parse(l).is_some_and(|(d, _)| d != device))
-        .map(|l| format!("{l}\n"))
-        .collect();
-    if *choice != Choice::default() {
-        out += &format!("{}\n", choice.line(device));
-    }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    std::fs::write(&tmp, out)?;
-    std::fs::rename(&tmp, &path)
+    crate::store::update_locked(&path, |current| {
+        let text = current.unwrap_or_default();
+        let mut out: String = text
+            .lines()
+            .filter(|l| Choice::parse(l).is_some_and(|(d, _)| d != device))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        if *choice != Choice::default() {
+            out += &format!("{}\n", choice.line(device));
+        }
+        Some(out.into_bytes())
+    })
 }
 
 #[cfg(windows)]
@@ -347,6 +344,10 @@ pub struct VdisplayPref {
     pub custom_hz: u16,
     pub auto_privacy: bool,
     pub lock_on_disconnect: bool,
+    pub remember_vdisplays: bool,
+    pub remembered_vdisplays: Vec<VdisplaySpec>,
+    pub monitor_dpi: BTreeMap<String, u16>,
+    pub remember_monitor_dpi: bool,
 }
 
 impl Default for VdisplayPref {
@@ -360,12 +361,60 @@ impl Default for VdisplayPref {
             custom_hz: crate::vdisplay::DEFAULT_HZ,
             auto_privacy: false,
             lock_on_disconnect: false,
+            remember_vdisplays: false,
+            remembered_vdisplays: Vec::new(),
+            monitor_dpi: BTreeMap::new(),
+            remember_monitor_dpi: false,
         }
     }
 }
 
 fn vdisp_pref_path() -> PathBuf {
     crate::net::default_key_path().with_file_name("vdisplay-view.txt")
+}
+
+fn parse_remembered_vdisplays(s: &str) -> Vec<VdisplaySpec> {
+    if s.is_empty() {
+        return Vec::new();
+    }
+    s.split(',')
+        .filter_map(|item| {
+            let (wh, hz_dpi) = item.split_once('@')?;
+            let (w, h) = wh.split_once('x')?;
+            let (hz, dpi) = hz_dpi.split_once(':')?;
+            let (w, h, hz) = crate::vdisplay::validate_spec(w.parse().ok()?, h.parse().ok()?, hz.parse().ok()?).ok()?;
+            let dpi_percent = dpi.parse::<u16>().ok()?;
+            Some(VdisplaySpec { width: w, height: h, hz, dpi_percent })
+        })
+        .take(crate::proto::MAX_REMEMBERED_VDISPLAYS)
+        .collect()
+}
+
+fn format_remembered_vdisplays(specs: &[VdisplaySpec]) -> String {
+    specs
+        .iter()
+        .take(crate::proto::MAX_REMEMBERED_VDISPLAYS)
+        .map(|s| format!("{}x{}@{}:{}", s.width, s.height, s.hz, s.dpi_percent))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn format_vdisp_pref_line(device: &str, p: &VdisplayPref) -> String {
+    let clean_id = p.last_display_id.replace(['\t', '\r', '\n'], "");
+    let remembered = format_remembered_vdisplays(&p.remembered_vdisplays);
+    let dpi = serde_json::to_string(&p.monitor_dpi).expect("string keys and integer values");
+    format!(
+        "{device}\t{clean_id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{remembered}\t{dpi}\t{}",
+        p.has_auto as u8,
+        p.auto_mode as u8,
+        p.custom_w,
+        p.custom_h,
+        p.custom_hz,
+        p.auto_privacy as u8,
+        p.lock_on_disconnect as u8,
+        p.remember_vdisplays as u8,
+        p.remember_monitor_dpi as u8,
+    )
 }
 
 fn parse_vdisp_pref_line(line: &str) -> Option<(&str, VdisplayPref)> {
@@ -388,6 +437,10 @@ fn parse_vdisp_pref_line(line: &str) -> Option<(&str, VdisplayPref)> {
             custom_hz: f.get(6).and_then(|s| s.parse().ok()).unwrap_or(crate::vdisplay::DEFAULT_HZ),
             auto_privacy: f.get(7).is_some_and(|s| *s == "1"),
             lock_on_disconnect: f.get(8).is_some_and(|s| *s == "1"),
+            remember_vdisplays: f.get(9).is_some_and(|s| *s == "1"),
+            remembered_vdisplays: f.get(10).map(|s| parse_remembered_vdisplays(s)).unwrap_or_default(),
+            monitor_dpi: f.get(11).and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default(),
+            remember_monitor_dpi: f.get(12).is_some_and(|s| *s == "1"),
         },
     ))
 }
@@ -411,36 +464,37 @@ pub fn save_vdisp_pref(device: &str, f: impl FnOnce(&mut VdisplayPref)) {
     if cfg!(feature = "preview") {
         return;
     }
-    let mut p = vdisp_pref(device);
-    let before = p.clone();
-    f(&mut p);
-    if p == before {
-        return;
-    }
     let path = vdisp_pref_path();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut out: String = text
-        .lines()
-        .filter(|l| parse_vdisp_pref_line(l).is_some_and(|(d, _)| d != device))
-        .map(|l| format!("{l}\n"))
-        .collect();
-    let clean_id = p.last_display_id.replace(['\t', '\r', '\n'], "");
-    out += &format!(
-        "{device}\t{clean_id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-        p.has_auto as u8,
-        p.auto_mode as u8,
-        p.custom_w,
-        p.custom_h,
-        p.custom_hz,
-        p.auto_privacy as u8,
-        p.lock_on_disconnect as u8
-    );
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    if std::fs::write(&tmp, out).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+    let _ = crate::store::update_locked(&path, |current| {
+        let text = current.unwrap_or_default();
+        let mut p = text
+            .lines()
+            .filter_map(parse_vdisp_pref_line)
+            .find(|(d, _)| *d == device)
+            .map(|(_, p)| p)
+            .unwrap_or_default();
+        let before = p.clone();
+        f(&mut p);
+        if p == before {
+            return None;
+        }
+        let mut out: String = text
+            .lines()
+            .filter(|l| parse_vdisp_pref_line(l).is_some_and(|(d, _)| d != device))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        out += &format!("{}\n", format_vdisp_pref_line(device, &p));
+        Some(out.into_bytes())
+    });
+}
+
+fn vdisplay_hello_mode(pref: &VdisplayPref) -> u8 {
+    match (pref.has_auto, pref.auto_mode) {
+        (true, true) => 1,
+        (true, false) => 2,
+        // auto_mode defaults to true; false means the user explicitly chose custom.
+        (false, false) => crate::privacy::PRIVACY_CUSTOM_ONLY,
+        (false, true) => 0,
     }
 }
 
@@ -453,13 +507,7 @@ pub fn build_vdisp_hello(device: &str, read_only: bool) -> VdisplayHello {
         hz: pref.custom_hz,
         dpi_percent: follow.dpi_percent,
     };
-    let auto_mode = if !pref.has_auto {
-        0
-    } else if pref.auto_mode {
-        1
-    } else {
-        2
-    };
+    let auto_mode = vdisplay_hello_mode(&pref);
     VdisplayHello {
         auto_spec: follow,
         auto_mode,
@@ -468,10 +516,6 @@ pub fn build_vdisp_hello(device: &str, read_only: bool) -> VdisplayHello {
         read_only,
         auto_privacy: pref.auto_privacy,
     }
-}
-
-pub fn auto_privacy() -> bool {
-    current_device_id().is_some_and(|dev| vdisp_pref(&dev).auto_privacy)
 }
 
 pub fn toggle_auto_privacy() -> bool {
@@ -500,6 +544,44 @@ pub fn toggle_lock_on_disconnect() -> bool {
         next = p.lock_on_disconnect;
     });
     next
+}
+
+pub fn remember_vdisplays() -> bool {
+    current_device_id().is_some_and(|dev| vdisp_pref(&dev).remember_vdisplays)
+}
+
+pub fn remembered_vdisplays() -> Vec<VdisplaySpec> {
+    current_device_id().map(|dev| vdisp_pref(&dev).remembered_vdisplays).unwrap_or_default()
+}
+
+pub fn set_remember_vdisplays(on: bool, specs: Option<Vec<VdisplaySpec>>) {
+    let Some(dev) = current_device_id() else { return };
+    save_vdisp_pref(&dev, |p| {
+        p.remember_vdisplays = on;
+        if let Some(mut list) = specs {
+            list.truncate(crate::proto::MAX_REMEMBERED_VDISPLAYS);
+            p.remembered_vdisplays = list;
+        }
+    });
+}
+
+pub fn set_remembered_vdisplays(mut specs: Vec<VdisplaySpec>) {
+    let Some(dev) = current_device_id() else { return };
+    specs.truncate(crate::proto::MAX_REMEMBERED_VDISPLAYS);
+    save_vdisp_pref(&dev, |p| {
+        p.remembered_vdisplays = specs;
+    });
+}
+
+pub fn restore_vdisplays(device: &str, read_only: bool) -> Vec<VdisplaySpec> {
+    if read_only {
+        return Vec::new();
+    }
+    let pref = vdisp_pref(device);
+    if !pref.remember_vdisplays {
+        return Vec::new();
+    }
+    pref.remembered_vdisplays.into_iter().take(crate::proto::MAX_REMEMBERED_VDISPLAYS).collect()
 }
 
 /// The menu changed the choice: keep it and tell the host, or for 线路 the
@@ -585,6 +667,62 @@ fn follow_screen(screen: Screen) {
     }
 }
 
+/// Every window of a device takes the picture its siblings chose: the choice
+/// is kept in the device's line, so a window only has to watch that file and
+/// ask its own host session for the same picture.
+pub fn follow_shared(device: String) {
+    std::thread::Builder::new()
+        .name("follow-picture".into())
+        .spawn(move || {
+            let mut seen = stamp();
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(1200));
+                let now = stamp();
+                if now == seen {
+                    continue;
+                }
+                seen = now;
+                if reload(&device) {
+                    crate::toolbar::refresh();
+                }
+            }
+        })
+        .ok();
+}
+
+/// When the file last changed, to notice a choice made in another window.
+fn stamp() -> Option<std::time::SystemTime> {
+    std::fs::metadata(path()).and_then(|m| m.modified()).ok()
+}
+
+/// The file's picture is not this window's: one of the four settings the
+/// windows share differs. 线路 is not one of them: a window keeps its route.
+fn takes(now: &Choice, file: &Choice) -> bool {
+    now.res != file.res || now.fps != file.fps || now.mbps != file.mbps || now.sharp != file.sharp
+}
+
+/// Take the file's picture and ask the host for it. A device without a line is
+/// back at the defaults, which is a choice too.
+fn reload(device: &str) -> bool {
+    let want = load(device).unwrap_or_default();
+    let mut g = STATE.lock().unwrap();
+    let Some(s) = g.as_mut() else { return false };
+    // The command line said what this window shows: it is not in the file.
+    if !s.save {
+        return false;
+    }
+    if !takes(&s.choice, &want) {
+        return false;
+    }
+    s.choice.res = want.res;
+    s.choice.fps = want.fps;
+    s.choice.mbps = want.mbps;
+    s.choice.sharp = want.sharp;
+    log!("picture: the same as the other windows: {:?}", s.choice);
+    send(s);
+    true
+}
+
 /// The host said what it streams now (`Msg::Info`).
 pub fn set_streaming(size: (u32, u32), streaming: Streaming) {
     if let Some(s) = STATE.lock().unwrap().as_mut() {
@@ -615,6 +753,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn issue33_manual_custom_does_not_enable_headless_auto() {
+        assert_eq!(vdisplay_hello_mode(&VdisplayPref::default()), 0);
+        let (_, p) = parse_vdisp_pref_line("peer\t\t0\t0\t2560\t1440\t120\t1\t0").unwrap();
+        assert_eq!(vdisplay_hello_mode(&p), crate::privacy::PRIVACY_CUSTOM_ONLY);
+        assert!(!p.has_auto);
+        assert_eq!(vdisplay_hello_mode(&VdisplayPref { has_auto: true, ..p }), 2);
+    }
+
+    #[test]
+    fn vdisp_pref_remember_round_trip_and_legacy_compat() {
+        for legacy in [
+            "peer\tdisp1\t1\t0\t1920\t1080",
+            "peer\tdisp1\t1\t0\t1920\t1080\t120",
+            "peer\tdisp1\t1\t0\t1920\t1080\t120\t1",
+            "peer\tdisp1\t1\t0\t1920\t1080\t120\t1\t1",
+        ] {
+            let (dev, p) = parse_vdisp_pref_line(legacy).unwrap();
+            assert_eq!(dev, "peer");
+            assert!(!p.remember_vdisplays);
+            assert!(p.remembered_vdisplays.is_empty());
+            assert!(p.monitor_dpi.is_empty());
+            assert!(!p.remember_monitor_dpi);
+        }
+
+        let specs = vec![
+            VdisplaySpec { width: 2560, height: 1440, hz: 120, dpi_percent: 150 },
+            VdisplaySpec { width: 1920, height: 1080, hz: 60, dpi_percent: 0 },
+        ];
+        let pref = VdisplayPref {
+            last_display_id: "id-1".into(),
+            remember_vdisplays: true,
+            remembered_vdisplays: specs.clone(),
+            monitor_dpi: BTreeMap::from([("panel\\with\ttab".into(), 225)]),
+            remember_monitor_dpi: true,
+            ..Default::default()
+        };
+        let line = format_vdisp_pref_line("peer", &pref);
+        assert_eq!(parse_vdisp_pref_line(&line), Some(("peer", pref)));
+
+        // Toggle ON with empty list must survive trim_end() on trailing tab.
+        let empty_on = VdisplayPref { remember_vdisplays: true, ..Default::default() };
+        let line = format_vdisp_pref_line("peer", &empty_on);
+        assert_eq!(parse_vdisp_pref_line(&line), Some(("peer", empty_on)));
+
+        // Cap at MAX_REMEMBERED_VDISPLAYS and skip malformed entries.
+        let raw = "1920x1080@60:100,bad,2560x1440@120:125,1280x720@60:100,3840x2160@60:200,1920x1080@144:100";
+        assert_eq!(parse_remembered_vdisplays(raw).len(), crate::proto::MAX_REMEMBERED_VDISPLAYS);
+    }
+
+    #[test]
     fn lines_round_trip() {
         for c in [
             Choice::default(),
@@ -633,6 +821,17 @@ mod tests {
         let before_line = Choice { sharp: true, ..before_sharp };
         assert_eq!(Choice::parse("abc\t720\t30\t5\t1"), Some(("abc", before_line)));
         assert_eq!(Choice::parse("abc\t720\t30\t5\t1\t2"), None);
+    }
+
+    #[test]
+    fn a_picture_from_another_window_leaves_the_route_alone() {
+        let mine = Choice { res: Res::Short(1080), fps: 60, mbps: 20, sharp: true, relay_only: true };
+        assert!(!takes(&mine, &mine));
+        assert!(!takes(&mine, &Choice { relay_only: false, ..mine }), "线路 is each window's own");
+        assert!(takes(&mine, &Choice { fps: 30, ..mine }));
+        assert!(takes(&mine, &Choice { sharp: false, ..mine }));
+        assert!(takes(&mine, &Choice { res: Res::Native, ..mine }));
+        assert!(takes(&mine, &Choice { mbps: 5, ..mine }));
     }
 
     #[test]

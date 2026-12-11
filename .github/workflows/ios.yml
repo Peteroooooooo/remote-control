@@ -93,7 +93,6 @@ jobs:
       - name: Rust tests
         run: |
           cargo test --locked -p rc-proto -p rc-stream -p rc-ios
-          cargo check --locked -p rc-android
           cargo test --locked -p rc-android --lib
 
       - name: Generate Xcode project

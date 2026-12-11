@@ -35,7 +35,12 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use crate::{i18n::tr, log, vdisplay::VirtualDisplayManager};
+use crate::{
+    i18n::tr,
+    log,
+    proto::{VdisplayHello, VdisplaySpec},
+    vdisplay::{self, DisplayKind, VirtualDisplayInfo, VirtualDisplayManager},
+};
 
 /// Grace period after an unexpected disconnect before locking and taking the cover away.
 pub const RECONNECT_GRACE: Duration = Duration::from_secs(12);
@@ -71,6 +76,54 @@ pub fn recovery_path(key_path: &Path) -> PathBuf {
 
 pub(crate) fn should_cancel_grace(owner_peer: &str, connected_peer: &str) -> bool {
     !owner_peer.is_empty() && owner_peer == connected_peer
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PrivacyRequest {
+    Manual,
+    Automatic,
+}
+
+/// A saved custom size without permission to auto-create a headless display
+/// (the viewer's `VdisplayHello::auto_mode`; same value as on Windows).
+pub(crate) const PRIVACY_CUSTOM_ONLY: u8 = 3;
+
+/// The privacy screen needs no virtual display on the Mac.
+pub(crate) fn preferred_spec(_hello: &VdisplayHello) -> Option<VdisplaySpec> {
+    None
+}
+
+/// A Windows pop-out waiting for a display layout; never on the Mac.
+#[derive(Debug)]
+pub(crate) struct LayoutNotReady;
+impl std::fmt::Display for LayoutNotReady {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(tr("隐私屏副窗尚未就绪", "Private displays are not ready"))
+    }
+}
+impl std::error::Error for LayoutNotReady {}
+
+/// A Windows private pop-out without its grant; never on the Mac.
+#[derive(Debug)]
+pub(crate) struct PrivatePopoutNeedsGrant;
+impl std::fmt::Display for PrivatePopoutNeedsGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(tr("此副窗未获得隐私屏授权", "This window has no private display authorization"))
+    }
+}
+impl std::error::Error for PrivatePopoutNeedsGrant {}
+
+/// The close reason a Windows host gives when its display layout is not back
+/// yet (viewers on a Mac show the text for it too).
+pub(crate) const RESTORE_INCOMPLETE: &[u8] = b"privacy display restore incomplete";
+
+pub(crate) fn restore_incomplete() -> &'static str {
+    tr("屏幕布局尚未恢复，远程画面已停止；请重新连接以重试",
+       "Display restore incomplete. Remote video stopped; reconnect to retry")
+}
+
+fn no_virtual_displays() -> anyhow::Error {
+    anyhow!(tr("这台 Mac 暂不支持虚拟屏", "Virtual displays are not supported on this Mac yet"))
 }
 
 struct Active {
@@ -117,13 +170,122 @@ impl PrivacyController {
         self.inner.state.lock().unwrap().is_some()
     }
 
+    /// Nothing is left half restored on the Mac (see `recover_if_needed`).
+    pub(crate) fn is_recovering(&self) -> bool {
+        false
+    }
+
+    /// A controller's desktop session starts: true when the privacy screen is
+    /// already on for it (it came back within the grace period).
+    pub(crate) fn prepare_primary(&self, peer: &str, _trusted: bool) -> Result<bool> {
+        let _op = self.inner.op_lock.lock().unwrap();
+        if self.inner.state.lock().unwrap().as_ref().is_some_and(|a| a.owner_peer_id != peer) {
+            bail!("{}", tr("另一台设备正在使用隐私屏", "Privacy screen belongs to a different controller"));
+        }
+        Ok(self.on_peer_connected(peer))
+    }
+
+    /// No remote scaling on the Mac (the host offers no range).
+    pub(crate) fn set_display_dpi(&self, _m: &crate::proto::MonitorDesc, _percent: u16, _peer: &str, _session_id: usize) -> Result<()> {
+        bail!("{}", tr("这台 Mac 不支持远程调整缩放", "This Mac does not support remote display scaling"))
+    }
+
+    pub(crate) fn restore_dpi_if_idle(&self) {}
+
+    /// The Mac has no pop-out (detached display) windows.
+    pub fn permits_detached_display(&self) -> bool {
+        false
+    }
+
+    pub fn popout_grant(&self, _peer: &str, _conn: &iroh::endpoint::Connection) -> Option<crate::proto::Msg> {
+        None
+    }
+
+    pub fn end_popout_parent(&self, _sid: usize) {}
+
+    pub fn admit_detached(&self, _peer: &str, _id: &str, _grant: Option<&str>, _register: impl FnOnce(Option<(&str, bool)>)) -> Result<()> {
+        Err(crate::monitors::DisplayUnavailable.into())
+    }
+
+    pub fn allows_background_vdisplay_reconcile(&self) -> bool {
+        false
+    }
+
+    /// Virtual displays a disconnect must keep: none on the Mac.
+    pub(crate) fn restore_targets(&self, _vd: &VirtualDisplayManager) -> Vec<String> {
+        Vec::new()
+    }
+
+    pub(crate) fn move_primary(
+        &self,
+        _peer: &str,
+        _sid: usize,
+        _old: &str,
+        _target: &crate::proto::MonitorDesc,
+        _bound: &Arc<AtomicBool>,
+    ) -> Result<bool> {
+        Err(crate::monitors::DisplayUnavailable.into())
+    }
+
+    pub(crate) fn restore_remembered_displays(
+        &self,
+        _vd: &VirtualDisplayManager,
+        _peer: &str,
+        _name: &str,
+        _req: &[VdisplaySpec],
+        _cancelled: impl Fn() -> bool,
+    ) -> vdisplay::RestoreOutcome {
+        vdisplay::RestoreOutcome { snapshot: Vec::new(), error: None }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_display(
+        &self,
+        _vd: &VirtualDisplayManager,
+        _peer_id: &str,
+        _peer_name: &str,
+        _kind: DisplayKind,
+        _width: u16,
+        _height: u16,
+        _hz: u16,
+        _dpi_percent: u16,
+        _live_has_physical: bool,
+    ) -> Result<VirtualDisplayInfo> {
+        Err(no_virtual_displays())
+    }
+
+    pub fn close_display(&self, vd: &VirtualDisplayManager, id: &str, before: impl FnOnce()) -> Result<VirtualDisplayInfo> {
+        self.close_display_if_present(vd, id, before)?.ok_or_else(|| anyhow!("虚拟屏不存在: {id}"))
+    }
+
+    pub fn close_display_if_present(&self, _vd: &VirtualDisplayManager, _id: &str, _before: impl FnOnce()) -> Result<Option<VirtualDisplayInfo>> {
+        Ok(None)
+    }
+
+    pub fn close_display_by_slot(&self, _vd: &VirtualDisplayManager, _slot: u8) -> Result<VirtualDisplayInfo> {
+        Err(no_virtual_displays())
+    }
+
     /// Nothing to put back after a crash: the cover is a process, and it
     /// locks the screen and goes when the host does.
     pub fn recover_if_needed(&self) {}
 
     /// Turns the privacy screen on for `peer_id`. The answer is the display
-    /// the controller should look at; empty: whichever it looks at now.
-    pub fn enable(&self, peer_id: &str, peer_name: &str) -> Result<String> {
+    /// the controller should look at: always `Some("")` here, whichever it
+    /// looks at now (Windows answers its private virtual display, or `None`
+    /// when it did not turn on). There are no pop-out windows to close first.
+    pub fn enable(
+        &self,
+        peer_id: &str,
+        peer_name: &str,
+        _preferred: Option<VdisplaySpec>,
+        _request: PrivacyRequest,
+        _close_detached: impl FnOnce(),
+    ) -> Result<Option<String>> {
+        self.cover(peer_id, peer_name).map(Some)
+    }
+
+    fn cover(&self, peer_id: &str, peer_name: &str) -> Result<String> {
         let _op = self.inner.op_lock.lock().unwrap();
         if let Some(active) = self.inner.state.lock().unwrap().as_ref() {
             if active.owner_peer_id == peer_id {
@@ -178,6 +340,14 @@ impl PrivacyController {
         Ok(String::new())
     }
 
+    /// The controller turns it off: only the one that turned it on may.
+    pub fn disable_from_peer(&self, peer: &str) -> Result<()> {
+        if self.inner.state.lock().unwrap().as_ref().is_some_and(|a| a.owner_peer_id != peer) {
+            bail!("仅原主控可关闭隐私屏 / Only the owning controller may disable privacy screen");
+        }
+        self.disable(false)
+    }
+
     /// Turns the privacy screen off. `lock_first`: the controller left or
     /// the host stops, so the screen is locked before the cover goes (the
     /// cover waits for the lock screen); else the cover goes at once.
@@ -209,8 +379,10 @@ impl PrivacyController {
         Ok(())
     }
 
+    /// The display a reconnecting owner looks at: `Some("")` (any) while the
+    /// cover is up, as every display is covered.
     pub fn protected_display(&self) -> Option<String> {
-        None
+        self.is_active().then(String::new)
     }
 
     pub fn lock_error(&self) -> String {

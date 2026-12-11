@@ -81,6 +81,7 @@ impl FrameQueue {
 
     /// Blocks until at least one frame arrives, `wake()` is called, the queue
     /// closes, or `timeout` elapses. Returns `None` once closed and empty.
+    /// A drain contains at most one keyframe, at the front: `push` drops its predecessors.
     pub fn take_wait(&self, timeout: Duration) -> Option<Vec<Delivered>> {
         let mut s = self.inner.lock().unwrap();
         if s.frames.is_empty() && !s.woken && !s.closed {
@@ -332,9 +333,18 @@ mod tests {
         let batch = q.take_wait(Duration::ZERO).expect("queue open");
         let ids: Vec<u32> = batch.iter().map(|f| f.frame).collect();
         assert_eq!(ids, vec![6, 7]);
+        assert!(q.take_wait(Duration::ZERO).expect("queue open").is_empty());
+
+        // Back-to-back keys after a fresh drain retain only the latest.
+        assert!(q.push(mk_frame(8, true)));
+        assert!(q.push(mk_frame(9, true)));
+        let batch = q.take_wait(Duration::ZERO).expect("queue open");
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].frame, 9);
+        assert!(batch[0].header.key);
 
         q.close();
-        assert!(!q.push(mk_frame(8, true)));
+        assert!(!q.push(mk_frame(10, true)));
         assert!(q.take_wait(Duration::ZERO).is_none());
     }
 }

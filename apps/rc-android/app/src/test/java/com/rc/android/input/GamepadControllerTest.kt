@@ -179,6 +179,61 @@ class GamepadControllerTest {
     }
 
     @Test
+    fun virtualStickReturningToSentValueDiscardsPendingMove() {
+        var now = 100L
+        val sent = mutableListOf<GamepadState>()
+        val p = GamepadPipeline(clockMs = { now }, onEmit = { sent.add(it) })
+        p.setVirtualActive(true)
+        fun move(x: Int) = p.updateVirtualState(0, 0, 0, x, 0, 0, 0)
+        move(1000)
+        val count = sent.size
+        now++
+        move(2000)
+        assertTrue(p.hasPendingAnalog())
+        now++
+        move(1000)
+        assertFalse(p.hasPendingAnalog())
+        now += 8L
+        p.flushPending()
+        assertEquals(count, sent.size)
+        assertEquals(1000, sent.last().lx)
+    }
+
+    @Test
+    fun pendingVirtualMoveUsesNewPhysicalMaskAndStopsRearming() {
+        var now = 100L
+        val sent = mutableListOf<GamepadState>()
+        val p = GamepadPipeline(clockMs = { now }, onEmit = { sent.add(it) })
+        p.setVirtualActive(true)
+        p.registerDevice(10) // Shares bit 0 with the virtual controller.
+        fun move(x: Int) = p.updateVirtualState(0, 0, 0, x, 0, 0, 0)
+        move(1000)
+        for (mask in listOf(3, 1)) {
+            val x = if (mask == 3) 2000 else 3000
+            now++
+            move(x)
+            assertTrue(p.hasPendingAnalog())
+            if (mask == 3) assertEquals(1, p.registerDevice(11)) else assertTrue(p.unregisterDevice(11))
+            val count = sent.size
+            now += 6L
+            p.flushPending()
+            assertEquals(count, sent.size) // Still inside the original eight-millisecond interval.
+            now++
+            p.flushPending()
+            assertEquals(count + 1, sent.size)
+            assertEquals(0, sent.last().slot)
+            assertEquals(mask, sent.last().activeMask)
+            assertEquals(x, sent.last().lx)
+            assertFalse(p.hasPendingAnalog())
+            now += 8L
+            p.flushPending()
+            assertEquals(count + 1, sent.size)
+            // Establish a new last-send timestamp for the next coalesced move.
+            move(x + 1)
+        }
+    }
+
+    @Test
     fun stickReleaseWithinCoalesceWindowEmitsZeroImmediately() {
         var nowMs = 100L
         val emitted = mutableListOf<GamepadState>()

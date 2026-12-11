@@ -244,6 +244,29 @@ pub fn validate_spec(width: u16, height: u16, hz: u16) -> Result<(u16, u16, u16)
     Ok((width & !1, height & !1, hz))
 }
 
+/// What `reconcile_displays` changed (nothing on the Mac).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReconcileReport {
+    pub pruned_ephemeral: usize,
+    pub restored_persistent: usize,
+    pub failed_persistent: usize,
+    pub refreshed_names: usize,
+    pub skipped: bool,
+}
+
+impl ReconcileReport {
+    pub fn changed(self) -> bool {
+        self.pruned_ephemeral > 0 || self.restored_persistent > 0 || self.failed_persistent > 0 || self.refreshed_names > 0
+    }
+}
+
+/// The remembered displays a reconnecting controller got back.
+#[derive(Debug, Default)]
+pub struct RestoreOutcome {
+    pub snapshot: Vec<crate::proto::VdisplayMemoryEntry>,
+    pub error: Option<String>,
+}
+
 fn unsupported() -> anyhow::Error {
     anyhow::anyhow!(crate::i18n::tr("这台 Mac 暂不支持虚拟屏", "Virtual displays are not supported on this Mac yet"))
 }
@@ -260,6 +283,20 @@ impl VirtualDisplayManager {
     }
 
     pub fn set_on_change(&self, _cb: Arc<dyn Fn() + Send + Sync>) {}
+
+    pub fn set_reconcile_guard(&self, _guard: Arc<dyn Fn() -> bool + Send + Sync>) {}
+
+    pub fn reconcile_displays(&self) -> Result<ReconcileReport> {
+        Ok(ReconcileReport::default())
+    }
+
+    pub fn owned_temporary_snapshot_matched(
+        &self,
+        _peer_id: &str,
+        _requested: &[crate::proto::VdisplaySpec],
+    ) -> Vec<crate::proto::VdisplayMemoryEntry> {
+        Vec::new()
+    }
 
     pub fn restore_persistent(&self) {}
 
@@ -304,7 +341,7 @@ impl VirtualDisplayManager {
 
     pub fn on_peer_connected(&self, _peer_id: &str) {}
 
-    pub fn on_peer_disconnected(&self, _peer_id: &str, _protected_display: Option<&str>) {}
+    pub fn on_peer_disconnected(&self, _peer_id: &str, _protected: &[String]) {}
 
     pub fn remove_auto_displays(&self) -> usize {
         0

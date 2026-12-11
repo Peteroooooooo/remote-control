@@ -5,7 +5,6 @@
 //! and per-relay HTTPS `/ping` fallback probes.
 
 use std::{
-    collections::HashSet,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     time::{Duration, Instant},
 };
@@ -1166,18 +1165,8 @@ async fn inspect_relay_group_addrs(urls: &[RelayUrl]) -> (bool, bool, bool) {
 }
 
 async fn check_dns_anomaly(urls: &[RelayUrl]) -> Option<DnsAnomaly> {
-    let mut seen = HashSet::new();
     let mut first_sinkhole: Option<DnsAnomaly> = None;
-    for u in urls {
-        let Some(host) = u.host_str() else { continue };
-        let host = host.trim_end_matches('.');
-        if host.eq_ignore_ascii_case("localhost")
-            || host.parse::<IpAddr>().is_ok()
-            || !seen.insert(host.to_ascii_lowercase())
-        {
-            continue;
-        }
-        let port = u.port().unwrap_or(443);
+    for (host, port) in rc_proto::net::doctor_dns_targets(urls) {
         if let Ok(Ok(addrs)) =
             tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host((host, port))).await
         {
@@ -1197,9 +1186,6 @@ async fn check_dns_anomaly(urls: &[RelayUrl]) -> Option<DnsAnomaly> {
                     });
                 }
             }
-        }
-        if seen.len() >= 6 {
-            break;
         }
     }
     first_sinkhole

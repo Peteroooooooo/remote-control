@@ -9,7 +9,7 @@ use std::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
@@ -183,7 +183,20 @@ pub fn privacy_error() -> Option<String> {
     PRIVACY_ERR.lock().unwrap().clone()
 }
 
+/// A privacy screen request the host has not answered yet (dropped after 15 s).
+pub fn pending_privacy() -> Option<bool> {
+    let mut request = PRIVACY_REQUEST.lock().unwrap();
+    if request.is_some_and(|(_, when)| when.elapsed().as_secs() >= 15) {
+        *request = None;
+        *PRIVACY_ERR.lock().unwrap() = Some(crate::i18n::tr("主机尚未确认，请重试", "No confirmation from host. Try again.").into());
+    }
+    request.map(|(on, _)| on)
+}
+
 pub fn request_privacy_screen(on: bool) {
+    if pending_privacy().is_some() {
+        return;
+    }
     *PRIVACY_ERR.lock().unwrap() = None;
     if STATE.get().is_some_and(|s| s.ctrl.send(Msg::SetPrivacyScreen { on }).is_ok()) {
         *PRIVACY_REQUEST.lock().unwrap() = Some((on, Instant::now()));
@@ -337,4 +350,92 @@ pub fn captured() -> bool {
 
 pub(crate) fn init_state(state: Arc<WindowState>) -> Result<()> {
     STATE.set(state).map_err(|_| anyhow::anyhow!("the session window was already made"))
+}
+
+pub fn is_closed() -> bool {
+    STATE.get().is_some_and(|s| s.closed.load(Ordering::Acquire))
+}
+
+/// The Windows viewer's remembered-DPI check, for a Windows host's displays.
+pub(crate) fn supports_dpi(m: &MonitorDesc, dpi: u16) -> bool {
+    m.dpi_min_percent != 0 && (m.dpi_min_percent..=m.dpi_max_percent).contains(&dpi)
+        && crate::proto::DPI_SCALE_STEPS.contains(&dpi)
+}
+
+pub fn reset_session_monitor_dpi() {}
+
+// Things the Mac viewer does not do, so it never asks for them in its hello
+// (`view.rs`): virtual display memory, lock-key sync, pop-out windows.
+
+pub fn on_vdisplay_memory(_event: crate::proto::VdisplayMemoryEvent) {}
+
+pub fn reset_vdisplay_memory() {}
+
+pub fn lock_keys_enabled() -> bool {
+    false
+}
+
+pub fn enable_lock_keys(_enabled: bool) {}
+
+/// How long a pop-out window may take to show itself (Windows).
+pub(crate) const START_GRACE: Duration = Duration::from_secs(120);
+
+pub fn set_parent(_parent: isize) {}
+
+pub fn set_detached(_display: &str) {}
+
+pub fn detached() -> bool {
+    false
+}
+
+pub fn pinned_display() -> Option<String> {
+    None
+}
+
+pub fn this_window() -> isize {
+    0
+}
+
+pub fn track_detached(_display: String, mut child: std::process::Child, _pipe: crate::popout_link::Pipe) {
+    let _ = child.kill();
+}
+
+pub fn tracked_child(_display: &str) -> Option<u32> {
+    None
+}
+
+pub fn focus_tracked_child(_pid: u32, _display: &str) {}
+
+pub fn preparing_display(_label: &str, open: impl FnOnce(&dyn Fn() -> bool) -> Result<()>) -> Result<()> {
+    open(&is_closed)
+}
+
+pub fn show_popout_error(_label: &str, message: String) {
+    set_vdisplay_error(message);
+}
+
+pub fn starting_child_shown(_pid: u32) -> Option<bool> {
+    None
+}
+
+pub fn cancel_starting_child(_pid: u32) {}
+
+pub fn mark_failed(_display: &str) {}
+
+pub fn close_all_detached(_timeout: Duration) {}
+
+/// No game (relative) mouse on the Mac viewer: only absolute motion is sent,
+/// as a Windows viewer does while its capture is off.
+pub(crate) mod game_mouse {
+    pub(crate) fn accepts_motion(relative: bool, tick: Option<u32>, now: u64) -> bool {
+        !relative && tick.is_none_or(|t| u64::from((now as u32).wrapping_sub(t)) <= now)
+    }
+
+    pub(crate) fn connected(_on: bool) {}
+
+    pub(crate) fn begin_hint_stream() -> u32 {
+        0
+    }
+
+    pub(crate) fn remote_hint(_stream: u32, _want: bool) {}
 }

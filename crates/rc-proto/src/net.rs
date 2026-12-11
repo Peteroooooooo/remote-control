@@ -28,6 +28,23 @@ pub fn public_relays() -> Vec<RelayUrl> {
     PUBLIC_RELAYS.iter().map(|u| u.parse().expect("valid relay URL")).collect()
 }
 
+/// DNS names checked by the network doctors. Literal IPs and localhost need no lookup;
+/// probe each other name once, on its first configured port, up to the six-name budget.
+pub fn doctor_dns_targets(urls: &[RelayUrl]) -> impl Iterator<Item = (&str, u16)> {
+    let mut seen = std::collections::HashSet::new();
+    urls.iter().filter_map(move |url| {
+        let host = url.domain()?.trim_end_matches('.');
+        if host.eq_ignore_ascii_case("localhost")
+            // Non-special URL schemes can report an IPv4 literal as a domain.
+            || host.parse::<IpAddr>().is_ok()
+            || !seen.insert(host.to_ascii_lowercase())
+        {
+            return None;
+        }
+        Some((host, url.port().unwrap_or(443)))
+    }).take(6)
+}
+
 /// The number of a public relay, if `url` is one.
 pub fn public_index(url: &RelayUrl) -> Option<u8> {
     let host = url.host_str()?.trim_end_matches('.');
@@ -479,6 +496,23 @@ mod tests {
         assert_eq!(rounds(&[]), (0..8).collect::<Vec<u32>>(), "home unknown: always");
         assert_eq!(rounds(&public), [1, 3, 5, 7], "public home: every other try");
         assert_eq!(rounds(&own), [3, 7], "self-hosted home: every 4th try");
+    }
+
+    #[test]
+    fn doctor_dns_targets_budget_counts_names_not_ip_literals() {
+        let urls: Vec<RelayUrl> = [
+            "https://[2001:db8::1]/", "https://[2001:db8::2]/", "https://[2001:db8::3]/",
+            "https://[2001:db8::4]/", "https://[2001:db8::5]/", "https://[2001:db8::6]/",
+            "https://192.0.2.10/", "foo://192.0.2.10/", "https://LOCALHOST./",
+            "https://One.example.:8443/",
+            "https://one.example:9999/", "https://two.example/", "https://three.example/",
+            "https://four.example/", "https://five.example/", "https://six.example/",
+            "https://seven.example/",
+        ].into_iter().map(|url| url.parse().unwrap()).collect();
+        assert_eq!(doctor_dns_targets(&urls).collect::<Vec<_>>(), [
+            ("one.example", 8443), ("two.example", 443), ("three.example", 443),
+            ("four.example", 443), ("five.example", 443), ("six.example", 443),
+        ]);
     }
 
     #[test]

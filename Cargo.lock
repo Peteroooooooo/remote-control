@@ -569,7 +569,6 @@ checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
 dependencies = [
  "iana-time-zone",
  "num-traits",
- "serde",
  "windows-link",
 ]
 
@@ -2959,7 +2958,7 @@ dependencies = [
 
 [[package]]
 name = "netshape"
-version = "1.2.6"
+version = "1.2.12"
 dependencies = [
  "anyhow",
  "clap",
@@ -2969,7 +2968,7 @@ dependencies = [
 
 [[package]]
 name = "nettest"
-version = "1.2.6"
+version = "1.2.12"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2984,8 +2983,6 @@ dependencies = [
 [[package]]
 name = "netwatch"
 version = "0.19.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39da9cad5f23aa43401f09497d3b280e51b5feba115d9ffbf38ca35d6ff95e96"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -3007,7 +3004,6 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-system-configuration",
  "pin-project-lite",
- "serde",
  "socket2",
  "time",
  "tokio",
@@ -3016,7 +3012,6 @@ dependencies = [
  "web-sys",
  "windows",
  "windows-result",
- "wmi",
 ]
 
 [[package]]
@@ -4330,7 +4325,7 @@ dependencies = [
 
 [[package]]
 name = "rc-android"
-version = "1.2.6"
+version = "1.2.12"
 dependencies = [
  "android_logger",
  "anyhow",
@@ -4354,7 +4349,7 @@ dependencies = [
 
 [[package]]
 name = "rc-ident"
-version = "1.2.6"
+version = "1.2.12"
 dependencies = [
  "blake3",
  "bs58",
@@ -4363,7 +4358,7 @@ dependencies = [
 
 [[package]]
 name = "rc-ios"
-version = "1.2.6"
+version = "1.2.12"
 dependencies = [
  "anyhow",
  "libc",
@@ -4373,7 +4368,7 @@ dependencies = [
 
 [[package]]
 name = "rc-proto"
-version = "1.2.6"
+version = "1.2.12"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4387,7 +4382,7 @@ dependencies = [
 
 [[package]]
 name = "rc-relay"
-version = "1.2.6"
+version = "1.2.12"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -4418,7 +4413,7 @@ dependencies = [
 
 [[package]]
 name = "rc-stream"
-version = "1.2.6"
+version = "1.2.12"
 dependencies = [
  "reed-solomon-simd",
 ]
@@ -4540,7 +4535,7 @@ dependencies = [
 
 [[package]]
 name = "remote-control"
-version = "1.2.6"
+version = "1.2.12"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -4556,6 +4551,7 @@ dependencies = [
  "iroh-relay",
  "libc",
  "netdev 0.45.1",
+ "netdev 0.46.3",
  "noq-proto",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -6704,21 +6700,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2bc6d36480b829272a5bdabf08e6dca8004761c1da7e35efef800540c66221b"
 dependencies = [
  "version_check",
-]
-
-[[package]]
-name = "wmi"
-version = "0.18.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c81b85c57a57500e56669586496bf2abd5cf082b9d32995251185d105208b64"
-dependencies = [
- "chrono",
- "futures",
- "log",
- "serde",
- "thiserror 2.0.21",
- "windows",
- "windows-core",
 ]
 
 [[package]]

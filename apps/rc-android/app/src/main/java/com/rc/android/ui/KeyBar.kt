@@ -229,9 +229,9 @@ internal fun RemoteKeyBar(
     onSendKey: ((Int, Boolean) -> Unit)? = null,
     onCollapse: (() -> Unit)? = null,
     onShowToast: ((String) -> Unit)? = null,
-    onModifierDown: ((Int) -> Unit)? = null,
-    onModifierLongPress: ((Int) -> Boolean)? = null,
-    onModifierUp: ((Int, Boolean) -> Unit)? = null,
+    onModifierDown: ((Int) -> Long)? = null,
+    onModifierLongPress: ((Int, Long) -> Boolean)? = null,
+    onModifierUp: ((Int, Boolean, Long) -> Unit)? = null,
 ) {
     val isZh = !RcL10n.current.isEn
     val context = LocalContext.current
@@ -1107,9 +1107,9 @@ private fun RowScope.PcKey(
     capsOn: Boolean,
     modStates: Map<Int, KeyBarModState>,
     onToggleModifier: (Int) -> Unit,
-    onModifierDown: ((Int) -> Unit)?,
-    onModifierLongPress: ((Int) -> Boolean)?,
-    onModifierUp: ((Int, Boolean) -> Unit)?,
+    onModifierDown: ((Int) -> Long)?,
+    onModifierLongPress: ((Int, Long) -> Boolean)?,
+    onModifierUp: ((Int, Boolean, Long) -> Unit)?,
     onToggleCaps: () -> Unit,
     onKey: (Int) -> Unit,
 ) {
@@ -1127,8 +1127,8 @@ private fun RowScope.PcKey(
             highlight = st,
             modifier = Modifier.weight(k.w),
             onDown = { onModifierDown(k.scan) },
-            onLongPress = { onModifierLongPress(k.scan) },
-            onUp = { canceled -> onModifierUp(k.scan, canceled) },
+            onLongPress = { gesture -> onModifierLongPress(k.scan, gesture) },
+            onUp = { canceled, gesture -> onModifierUp(k.scan, canceled, gesture) },
         )
     } else {
         KeyCap(label, height, st, k.repeat, Modifier.weight(k.w)) {
@@ -1153,9 +1153,9 @@ private fun ModifierKeyCap(
     height: Dp,
     highlight: KeyBarModState,
     modifier: Modifier,
-    onDown: () -> Unit,
-    onLongPress: () -> Boolean,
-    onUp: (canceled: Boolean) -> Unit,
+    onDown: () -> Long,
+    onLongPress: (gesture: Long) -> Boolean,
+    onUp: (canceled: Boolean, gesture: Long) -> Unit,
 ) {
     val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
@@ -1192,10 +1192,10 @@ private fun ModifierKeyCap(
                     awaitFirstDown(requireUnconsumed = false).consume()
                     pressed = true
                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    currentOnDown()
+                    val gesture = currentOnDown()
                     val longPressJob = scope.launch {
                         delay(MODIFIER_LONG_PRESS_MS)
-                        if (currentOnLongPress()) {
+                        if (currentOnLongPress(gesture)) {
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                         }
                     }
@@ -1205,7 +1205,7 @@ private fun ModifierKeyCap(
                         longPressJob.cancel()
                         pressed = false
                     }
-                    currentOnUp(up == null)
+                    currentOnUp(up == null, gesture)
                 }
             },
         contentAlignment = Alignment.Center,

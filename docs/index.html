@@ -3,17 +3,17 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Remote Control · 交互演示</title>
-<meta name="description" content="单 exe、P2P 直连优先的 Windows 远程桌面、终端与 AI Agent 跨设备控制工具，支持 Android 控制端、二维码扫码互联、虚拟显示器与免确认隐私屏。在线体验电脑与手机交互演示。">
+<title>Remote Control v1.2.10 · 交互演示</title>
+<meta name="description" content="Remote Control v1.2.10：单 exe（~28 MB）、P2P 直连优先的 Windows 远程桌面、终端与 AI Agent 跨设备控制工具。支持 144 fps / 4:4:4、虚拟屏记忆恢复、按屏 DPI 缩放、多屏独立副窗与跨屏拉窗、隐私屏、Xbox 360 手柄、Android 导播台（~7.4 MB）及自建 rc-relay 多中转切换。">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Remote Control">
-<meta property="og:title" content="Remote Control · 单 exe、P2P 直连优先的远程桌面与 AI 跨设备控制">
-<meta property="og:description" content="基于 Rust 与 iroh，免账号、直连优先；支持 Windows / Android、二维码扫码互联、虚拟显示器、隐私屏与 Claude Code / Codex 跨设备控制。">
+<meta property="og:title" content="Remote Control v1.2.10 · 单 exe、P2P 直连优先的远程桌面与 AI 跨设备控制">
+<meta property="og:description" content="基于 Rust 与 iroh，免账号、144 fps / 4:4:4；支持虚拟屏、按屏 DPI 缩放、隐私屏、Xbox 360 手柄、Android 导播台（~7.4 MB）、原生 AI Agent / CLI 远程 GUI 操控与自建 rc-relay 多中转故障切换。">
 <meta property="og:url" content="https://peteroooooooo.github.io/remote-control/">
 <meta property="og:image" content="https://peteroooooooo.github.io/remote-control/images/lobby-devices.png">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="Remote Control · Interactive Demo">
-<meta name="twitter:description" content="Single-exe, P2P-first Windows remote desktop, terminal & AI Agent cross-device control tool with Android controller, virtual displays, and privacy screen.">
+<meta name="twitter:title" content="Remote Control v1.2.10 · Interactive Demo">
+<meta name="twitter:description" content="Single ~28 MB Windows exe & ~7.4 MB Android APK: P2P-first 144 fps / 4:4:4 remote desktop, virtual display auto-restore, per-monitor DPI scaling, Privacy Screen, Xbox 360 gamepad, native AI Agent & CLI, and self-hosted rc-relay.">
 <meta name="twitter:image" content="https://peteroooooooo.github.io/remote-control/images/lobby-devices-en.png">
 <meta name="theme-color" content="#12141b" media="(prefers-color-scheme: dark)">
 <meta name="theme-color" content="#f6f7fa" media="(prefers-color-scheme: light)">
@@ -106,6 +106,17 @@
     flex: none;
   }
   .brand-ic svg { width: 22px; height: 22px; display: block; }
+  .ver-badge {
+    padding: 2px 6px;
+    border-radius: 99px;
+    background: var(--fill);
+    box-shadow: inset 0 0 0 1px var(--stroke);
+    color: var(--text-2);
+    font-size: 10.5px;
+    font-weight: 600;
+    line-height: 1.2;
+    letter-spacing: 0;
+  }
 
   .grow { flex: 1; min-width: 6px; }
   .vsep { width: 1px; height: 16px; background: var(--bar-sep); flex: none; }
@@ -141,7 +152,10 @@
     border-radius: 99px;
     background: transparent;
     color: var(--text-2);
-    font: 560 12px/1 inherit;
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 560;
+    line-height: 1;
     cursor: pointer;
     display: inline-flex;
     align-items: center;
@@ -161,7 +175,10 @@
     background: var(--fill);
     box-shadow: inset 0 0 0 1px var(--stroke), inset 0 1px 0 var(--rim);
     color: var(--text);
-    font: 560 12px/1 inherit;
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 560;
+    line-height: 1;
     text-decoration: none;
     cursor: pointer;
     display: inline-flex;
@@ -174,6 +191,24 @@
   .tbtn:hover { background: var(--fill-h); }
   .tbtn:active { transform: scale(.96); }
   .tbtn.open { background: var(--accent-bg); color: var(--accent-fg); box-shadow: inset 0 0 0 1px var(--accent); }
+  .tbtn.tour-btn { box-shadow: inset 0 0 0 1px rgba(61, 142, 234, .34), inset 0 1px 0 var(--rim); }
+  .tbtn.tour-active { background: var(--accent-bg); color: var(--accent-fg); box-shadow: inset 0 0 0 1px var(--accent); }
+  .tour-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: currentColor;
+    display: none;
+    flex: none;
+  }
+  .tbtn.tour-active .tour-dot {
+    display: inline-block;
+    animation: tourPulse 1.6s ease-in-out infinite;
+  }
+  @keyframes tourPulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: .42; transform: scale(.76); }
+  }
   .tbtn.dl { background: var(--accent-bg); color: var(--accent-fg); box-shadow: inset 0 0 0 1px rgba(61, 142, 234, .28); }
   .tbtn.dl:hover { filter: brightness(1.06); }
   .tbtn.ic { width: 30px; padding: 0; justify-content: center; }
@@ -185,12 +220,14 @@
   #form-wrap, #ver-wrap { display: none; align-items: center; gap: 10px; }
   #form-wrap.show, #ver-wrap.show { display: inline-flex; }
 
+  [hidden] { display: none !important; }
   .menu-wrap { position: relative; }
   .menu-pop {
-    position: absolute;
-    top: calc(100% + 7px);
-    right: 0;
+    position: fixed;
+    top: calc(var(--top-h) + 7px);
+    right: 16px;
     min-width: 214px;
+    max-width: calc(100vw - 20px);
     padding: 5px;
     border-radius: 14px;
     background: var(--pop-bg);
@@ -213,7 +250,10 @@
     border-radius: 9px;
     background: transparent;
     color: var(--text);
-    font: 520 12.5px/1 inherit;
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 520;
+    line-height: 1;
     cursor: pointer;
     display: flex;
     align-items: center;
@@ -288,6 +328,8 @@
     display: flex;
     align-items: center;
     gap: 6px;
+    min-width: 0;
+    flex: 1 1 auto;
     overflow-x: auto;
     scrollbar-width: none;
     white-space: nowrap;
@@ -315,7 +357,10 @@
     height: 22px;
     padding: 0 8px;
     border-radius: 999px;
-    font: 550 11px/1 inherit;
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 550;
+    line-height: 1;
     cursor: pointer;
     flex: none;
     transition: background .14s, color .14s;
@@ -373,7 +418,10 @@
     backdrop-filter: blur(18px);
     box-shadow: 0 6px 18px rgba(0, 0, 0, .28), inset 0 0 0 1px var(--stroke);
     color: var(--text-2);
-    font: 540 11px/1 inherit;
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 540;
+    line-height: 1;
     cursor: pointer;
     opacity: .68;
     transition: opacity .15s, color .15s;
@@ -381,8 +429,9 @@
   .tips-mini:hover { opacity: 1; color: var(--text); }
 
   @media (max-width: 860px) {
-    .shell-top { padding: 0 10px; gap: 6px; overflow-x: auto; }
-    .brand-txt { display: none; }
+    .shell-top { padding: 0 10px; gap: 6px; overflow-x: auto; scrollbar-width: none; }
+    .shell-top::-webkit-scrollbar { display: none; }
+    .brand-txt, .ver-badge { display: none; }
     .vsep { display: none; }
     .tips-dock { bottom: 6px; }
   }
@@ -393,53 +442,58 @@
   <span class="brand">
     <span class="brand-ic"><svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="bi-b" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#B5D2F2"/><stop offset="1" stop-color="#7DA6D8"/></linearGradient><linearGradient id="bi-f" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#4C76AD"/><stop offset="1" stop-color="#2E5180"/></linearGradient></defs><rect x="8" y="2" width="15" height="12" rx="2.4" fill="url(#bi-b)"/><rect x="9.3" y="5.3" width="12.4" height="7.4" rx="1.1" fill="#FFF" fill-opacity="0.38"/><rect x="1" y="8" width="16.5" height="14" rx="2.6" fill="url(#bi-f)"/><rect x="2.9" y="9.5" width="2.6" height="1.3" rx="0.55" fill="#9EC8F7"/><rect x="2.5" y="11.8" width="13.5" height="8.7" rx="1.2" fill="#1F375B" fill-opacity="0.82"/><g shape-rendering="crispEdges"><path fill="#1A2F4E" d="M15,10h1v1h-1zM15,11h2v1h-2zM15,12h1v1h-1zM17,12h1v1h-1zM15,13h1v1h-1zM18,13h1v1h-1zM15,14h1v1h-1zM19,14h1v1h-1zM15,15h1v1h-1zM20,15h1v1h-1zM15,16h1v1h-1zM21,16h1v1h-1zM15,17h1v1h-1zM22,17h1v1h-1zM15,18h1v1h-1zM20,18h3v1h-3zM15,19h1v1h-1zM17,19h1v1h-1zM20,19h1v1h-1zM15,20h2v1h-2zM18,20h1v1h-1zM21,20h1v1h-1zM18,21h1v1h-1zM21,21h1v1h-1zM19,22h2v1h-2z"/><path fill="#FFF" d="M16,12h1v1h-1zM16,13h2v1h-2zM16,14h3v1h-3zM16,15h4v1h-4zM16,16h5v1h-5zM16,17h3v1h-3zM16,18h3v1h-3zM16,19h1v1h-1zM18,19h1v1h-1zM19,20h1v1h-1zM19,21h1v1h-1z"/><path fill="#C6DEF8" d="M19,17h3v1h-3zM19,18h1v1h-1zM19,19h1v1h-1zM20,20h1v1h-1zM20,21h1v1h-1z"/></g></svg></span>
     <span class="brand-txt">Remote Control</span>
+    <span class="ver-badge">v1.2.10</span>
   </span>
   <div class="seg" id="demo-seg">
     <span class="thumb"></span>
-    <button data-v="pc" onclick="show('pc')"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg><span data-i="pc"></span></button>
-    <button data-v="phone" onclick="show('phone')"><svg viewBox="0 0 24 24"><rect x="7" y="2.5" width="10" height="19" rx="2.2"/><path d="M11 18h2"/></svg><span data-i="phone"></span></button>
+    <button type="button" data-v="pc" onclick="show('pc')"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg><span data-i="pc"></span></button>
+    <button type="button" data-v="phone" onclick="show('phone')"><svg viewBox="0 0 24 24"><rect x="7" y="2.5" width="10" height="19" rx="2.2"/><path d="M11 18h2"/></svg><span data-i="phone"></span></button>
   </div>
   <span id="ver-wrap">
     <span class="vsep"></span>
     <div class="seg" id="ver-seg">
       <span class="thumb"></span>
-      <button data-v="v2" onclick="setVer('v2')">V2</button>
-      <button data-v="v1" onclick="setVer('v1')">V1</button>
+      <button type="button" data-v="v2" onclick="setVer('v2')">V2</button>
+      <button type="button" data-v="v1" onclick="setVer('v1')">V1</button>
     </div>
   </span>
   <span id="form-wrap">
     <span class="vsep"></span>
     <div class="seg" id="form-seg">
       <span class="thumb"></span>
-      <button data-v="portrait" onclick="setForm('portrait')" data-i="fPortrait"></button>
-      <button data-v="landscape" onclick="setForm('landscape')" data-i="fLandscape"></button>
-      <button data-v="fold" onclick="setForm('fold')" data-i="fFold"></button>
-      <button data-v="tablet" onclick="setForm('tablet')" data-i="fTablet"></button>
+      <button type="button" data-v="portrait" onclick="setForm('portrait')" data-i="fPortrait"></button>
+      <button type="button" data-v="landscape" onclick="setForm('landscape')" data-i="fLandscape"></button>
+      <button type="button" data-v="fold" onclick="setForm('fold')" data-i="fFold"></button>
+      <button type="button" data-v="tablet" onclick="setForm('tablet')" data-i="fTablet"></button>
     </div>
   </span>
   <div class="grow"></div>
+  <button type="button" class="tbtn tour-btn" id="btn-tour" aria-pressed="false" onclick="toggleTour()">
+    <svg viewBox="0 0 24 24"><path d="M5.5 3.5l13 7.5-5.6 1.7-2.2 5.3-5.2-14.5z"/></svg>
+    <span class="tour-dot" aria-hidden="true"></span>
+    <span id="btn-tour-lbl" data-i="tour"></span>
+  </button>
   <div class="menu-wrap">
-    <button class="tbtn" id="btn-scenarios" onclick="toggleMenu(event)">
+    <button type="button" class="tbtn" id="btn-scenarios" aria-expanded="false" onclick="toggleMenu(event)">
       <svg viewBox="0 0 24 24"><path d="M4 7h16M7 12h10M10 17h4"/></svg>
       <span data-i="scenarios"></span>
       <svg class="chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
     </button>
-    <div class="menu-pop" id="menu-pop"></div>
   </div>
-  <button class="tbtn" id="btn-reset" onclick="runAction('reset')">
+  <button type="button" class="tbtn" id="btn-reset" onclick="runAction('reset')">
     <svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
     <span data-i="reset"></span>
   </button>
   <span class="vsep"></span>
   <div class="seg" id="theme-seg">
     <span class="thumb"></span>
-    <button data-v="glass-dark" onclick="setTheme('glass-dark')" data-i="dark"></button>
-    <button data-v="glass-light" onclick="setTheme('glass-light')" data-i="light"></button>
+    <button type="button" data-v="glass-dark" onclick="setTheme('glass-dark')" data-i="dark"></button>
+    <button type="button" data-v="glass-light" onclick="setTheme('glass-light')" data-i="light"></button>
   </div>
   <div class="seg" id="lang-seg">
     <span class="thumb"></span>
-    <button data-v="zh" onclick="setLang('zh')">中文</button>
-    <button data-v="en" onclick="setLang('en')">EN</button>
+    <button type="button" data-v="zh" onclick="setLang('zh')">中文</button>
+    <button type="button" data-v="en" onclick="setLang('en')">EN</button>
   </div>
   <span class="vsep"></span>
   <a class="tbtn dl" href="https://github.com/Peteroooooooo/remote-control/releases/latest" target="_blank" rel="noopener">
@@ -450,6 +504,7 @@
     <svg class="fill-ic" viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.58 2 12.23c0 4.52 2.87 8.35 6.84 9.7.5.1.68-.22.68-.49 0-.24-.01-.88-.01-1.72-2.78.62-3.37-1.37-3.37-1.37-.45-1.18-1.11-1.5-1.11-1.5-.91-.64.07-.62.07-.62 1 .07 1.53 1.06 1.53 1.06.89 1.56 2.34 1.11 2.91.85.09-.66.35-1.11.63-1.37-2.22-.26-4.56-1.14-4.56-5.06 0-1.12.39-2.03 1.03-2.75-.1-.26-.45-1.3.1-2.71 0 0 .84-.28 2.75 1.05A9.38 9.38 0 0 1 12 6.84c.85 0 1.71.12 2.51.35 1.91-1.33 2.75-1.05 2.75-1.05.55 1.41.2 2.45.1 2.71.64.72 1.03 1.63 1.03 2.75 0 3.93-2.34 4.8-4.57 5.05.36.32.68.94.68 1.9 0 1.37-.01 2.48-.01 2.82 0 .27.18.6.69.49A10.22 10.22 0 0 0 22 12.23C22 6.58 17.52 2 12 2z"/></svg>
   </a>
 </header>
+<div class="menu-pop" id="menu-pop" onclick="event.stopPropagation()"></div>
 
 <main class="stage-wrap">
   <iframe id="frame-pc" class="stage-frame" title="Remote Control Desktop Demo"></iframe>
@@ -462,10 +517,12 @@
 (() => {
   const TXT = {
     zh: {
-      title: 'Remote Control · 交互演示',
+      title: 'Remote Control v1.2.10 · 交互演示',
+      metaDesc: 'Remote Control v1.2.10：单 exe（~28 MB）、P2P 直连优先的 Windows 远程桌面、终端与 AI Agent 跨设备控制工具。支持 144 fps / 4:4:4、虚拟屏记忆恢复、按屏 DPI 缩放、多屏独立副窗与跨屏拉窗、隐私屏、Xbox 360 手柄、Android 导播台（~7.4 MB）及自建 rc-relay 多中转切换。',
       pc: '电脑', phone: '手机',
       dark: '深色', light: '浅色',
       fPortrait: '竖屏', fLandscape: '横屏', fFold: '折叠屏', fTablet: '平板',
+      tour: '指引演示', tourStop: '停止指引', tourStart: '开始指引演示',
       scenarios: '模拟场景', reset: '重置', download: '下载',
       pcIncoming: '模拟他人连入本机',
       pcAskIn: '模拟请求记住',
@@ -480,15 +537,17 @@
       phBack: '◁ 模拟系统返回',
       tipsMore: '玩法速查',
       tipsHide: '收起',
-      tipsShow: '💡 玩法提示',
-      tipsTitlePhone: '手机端隐藏玩法速查（v1.2.2）',
-      tipsTitlePc: '电脑端 V2 核心功能与快捷键速查',
+      tipsShow: '玩法提示',
+      tipsTitlePhone: 'Android 导播台与手势速查（v1.2.10 · ~7.4 MB）',
+      tipsTitlePc: '电脑端 V2 核心特性与快捷键（v1.2.10 · ~28 MB）',
     },
     en: {
-      title: 'Remote Control · Interactive Demo',
+      title: 'Remote Control v1.2.10 · Interactive Demo',
+      metaDesc: 'Remote Control v1.2.10: Single ~28 MB Windows exe & ~7.4 MB Android APK. P2P-first 144 fps / 4:4:4 remote desktop, virtual display auto-restore, per-monitor DPI scaling, pop-out multi-monitor & window pulling, Privacy Screen, Xbox 360 gamepad, native AI Agent & CLI, and self-hosted rc-relay.',
       pc: 'Desktop', phone: 'Android',
       dark: 'Dark', light: 'Light',
       fPortrait: 'Portrait', fLandscape: 'Landscape', fFold: 'Fold', fTablet: 'Tablet',
+      tour: 'Guided Tour', tourStop: 'Stop Tour', tourStart: 'Start Guided Tour',
       scenarios: 'Scenarios', reset: 'Reset', download: 'Download',
       pcIncoming: 'Simulate Incoming Control',
       pcAskIn: 'Simulate Remember Request',
@@ -503,45 +562,47 @@
       phBack: '◁ System Back',
       tipsMore: 'All Tips',
       tipsHide: 'Hide',
-      tipsShow: '💡 Quick Tips',
-      tipsTitlePhone: 'Android Hidden Features & Gestures (v1.2.2)',
-      tipsTitlePc: 'Desktop V2 Highlights & Shortcuts',
+      tipsShow: 'Quick Tips',
+      tipsTitlePhone: 'Android PC Hub & Gestures (v1.2.10 · ~7.4 MB)',
+      tipsTitlePc: 'Desktop V2 Highlights & Shortcuts (v1.2.10 · ~28 MB)',
     },
   };
 
   const TIPS = {
     phone: {
       zh: [
-        { k: '甩卡片分屏', s: '导播台长按窗口卡片拖进顶部显示器', d: '连接多屏电脑后，在导播台首页长按任意运行中的窗口卡片，直接向上拖进顶部显示器或预览框，秒速跨屏移动窗口。' },
-        { k: '直触统一手势', s: '轻点左键 · 放大后单指滑画布 · 按住震一下右键/划选', d: '直触模式下：轻点 0 延迟左键（连点双击）；双指放大后单指直接滑平移画布；按住震一下松手右键，拖走变蓝环即可划选文字或拖拽窗口。' },
-        { k: '触控板模式', s: '单指移光标 · 双击按住拖拽 · 双指右键/惯性滚轮', d: '点顶部悬浮胶囊可随时切换直触/触控板；双指轻点呼出右键，双指捏合缩放，双指平行滑带惯性滚轮。' },
-        { k: '变形键盘条', s: '拖最右 6 点移位 · 草稿 / Aa 直输 / 全键盘', d: '三指轻点或点胶囊键盘图标展开；草稿框支持多行编辑再发，Aa 键实时直输，右侧键盘图标展开 PC 全键盘，按住最右 6 点把手自由拖动位置。' },
-        { k: '快捷键与预览', s: '控制中心 1:1 实时预览宽度 · ＋ 自定义组合键', d: '点胶囊「…」→ 自定义键盘快捷键，顶部会浮现真实 1:1 半透明键盘条预览；支持滑条调横屏宽度（默认 80%）、拖拽排键，以及点「＋ 自定义」组合任意快捷键。' },
-        { k: '虚拟手柄', s: '胶囊右侧一键开关 · 编辑时可先「试用」测手感', d: '内置 Xbox 360 虚拟手柄（支持纯黑省电手柄模式）；在控制中心编辑键位大小、位置与震动时，可先点「试用」在本地直接测手感再保存。' },
+        { k: '导播台与跨屏拉窗', s: '约 7.4 MB · 长按窗口卡片拖进顶部显示器', d: '连接多屏电脑先进入导播台（实时预览 + 多屏切换 + 底部 Dock），长按运行中的窗口卡片直接拖进顶部显示器，秒速跨屏拉窗。' },
+        { k: '直触与原生多点触控', s: '0 延迟点击 · 放大单指平移 · 按住右键/划选', d: '直触模式轻点 0 延迟点击，双指放大后单指滑平移画布，按住震一下松手右键、拖走变蓝环划选；可选开启原生多点触控与手写笔。' },
+        { k: '触控板与游戏鼠标', s: '双指右键/惯性滚轮 · 外接鼠标相对移动 · 按屏缩放', d: '悬浮胶囊随时切换触控板/直触；支持蓝牙与外接鼠标（含游戏相对移动，受部分厂商 ROM 限制）及按屏独立缩放。' },
+        { k: '悬浮快捷键盘与条', s: '1:1 宽度预览 · 拖拽排键 · ＋ 自定义组合键', d: '三指轻点或胶囊展开变形键盘条（草稿框 / Aa 直输 / PC 全键盘，拖最右 6 点移位）；控制中心可 1:1 实时预览宽度并自定义组合键。' },
+        { k: 'Xbox 360 手柄', s: '蓝牙/有线直连 + 自定义屏幕手柄（最多 4 槽震动）', d: '支持蓝牙/有线手柄及可自定义键位、大小与震动的屏幕虚拟手柄（含纯黑省电模式），编辑时可先「试用」测手感再保存。' },
+        { k: '离线扫码与多中转', s: '免 Google 服务长按 + 扫码 · rc-relay 多中转择优', d: '同局域网自动发现；跨网络长按「+」直接离线扫码或相册识码，支持自建 rc-relay 多中转自动择优与故障切换。' },
       ],
       en: [
-        { k: 'Fling Window Cards', s: 'Long-press a card in Hub & drag to a top display', d: 'On multi-monitor hosts, long-press any running window card in Hub and drag it onto a top monitor pill or preview to move it across displays.' },
-        { k: 'Unified Direct Touch', s: 'Tap click · Drag zoomed canvas · Hold to right-click/select', d: 'In Direct mode: instant tap to click; drag with 1 finger to pan when zoomed; hold until buzz — release for right-click or drag out to select text.' },
-        { k: 'Trackpad Mode', s: '1-finger cursor · Double-tap hold to drag · 2-finger scroll', d: 'Switch Touch/Trackpad anytime on the floating capsule; 2-finger tap right-clicks, pinch zooms, and parallel swipe scrolls with inertia.' },
-        { k: 'Morph Keyboard Bar', s: 'Drag right 6-dot grip · Draft / Aa Live / PC Keyboard', d: '3-finger tap or tap Keyboard on the capsule; Draft box edits multiline text, Aa streams live, right icon opens full PC keys, right 6-dot grip moves the bar.' },
-        { k: 'Custom Keys & Preview', s: 'Live 1:1 width preview · ＋ Custom key combos', d: 'Open Control Center → Keyboard Shortcuts to see a live 1:1 dimmed bar preview, resize width (default 80%), reorder keys, or create custom combos.' },
-        { k: 'Virtual Gamepad', s: '1-tap capsule toggle · Test mode in Layout Editor', d: 'Built-in Xbox 360 overlay with power-saving pure gamepad mode; customize positions, sizes & haptics and try Test mode before saving.' },
+        { k: 'PC Hub & Window Pulling', s: '~7.4 MB APK · Long-press cards to fling across displays', d: 'Connects into PC Hub (live preview, display switcher & Dock). Long-press any running window card and drag it onto a top monitor to pull across displays.' },
+        { k: 'Direct-Touch & Multitouch', s: '0-delay tap · Pan when zoomed · Opt-in native multitouch', d: 'Instant tap to click, 1-finger pan when zoomed, hold until buzz for right-click or drag to select; supports opt-in native multitouch and stylus.' },
+        { k: 'Trackpad & Game Mouse', s: '2-finger right-click/scroll · External relative mouse', d: 'Toggle Trackpad/Direct-Touch on the capsule; supports Bluetooth/external mice (with relative game mouse) and per-monitor DPI scaling.' },
+        { k: 'Floating Keyboard & Bar', s: '1:1 width preview · Drag 6-dot grip · ＋ Custom combos', d: '3-finger tap or capsule opens Draft / Aa Live / PC Keyboard (drag right 6-dot grip to move); preview 1:1 width and build custom combos in Control Center.' },
+        { k: 'Xbox 360 Gamepad', s: 'Bluetooth/USB-C + customizable on-screen pad (4 slots)', d: 'Supports physical controllers and a customizable on-screen Xbox 360 gamepad with rumble, pure black power-saving mode, and Test mode before saving.' },
+        { k: 'Offline QR & Multi-Relay', s: 'No Play Services · Long-press + to scan · Auto failover', d: 'Auto-discovers LAN PCs; long-press + for offline QR scan or gallery pick, with self-hosted rc-relay best-route selection and failover.' },
       ],
     },
     pc: {
       zh: [
-        { k: '4px 顶部悬浮药丸', s: '点击展开工具条 · 左右拖拽记位置 · 隐私屏亮翡翠微点', d: '远控主窗顶部仅保留 4px 极简药丸，支持水平拖拽并记忆位置；开启隐私屏时左端亮 4px 翡翠绿微点。' },
-        { k: '全屏与隐私屏快捷键', s: 'Ctrl+Alt+Shift+F 全屏 · Ctrl+Alt+Shift+P 隐私屏', d: '远控中按 Ctrl+Alt+Shift+F 切换全屏，按 Ctrl+Alt+Shift+P 秒切隐私屏并弹出 1.2s 轻胶囊提示。' },
-        { k: '释放键鼠不遮挡', s: 'Ctrl+Alt+Shift+Z 释放，1.8s 缩回琥珀呼吸药丸', d: '需要操作本机窗口时按 Ctrl+Alt+Shift+Z 释放键鼠，1.8s 后自动缩回顶部琥珀呼吸药丸，绝不遮挡远端顶栏。' },
-        { k: '3 分段设置与单槽 Banner', s: '通用 / 网络与中转 / 高级 · 高级项按需折叠', d: 'macOS 风格侧栏贯通顶边，大厅仅显示最高优先级单条 Banner；后台服务、虚拟屏、AI Skills 折叠在「高级」中。' },
-        { k: '无痛断连恢复', s: '断连弹出轻毛玻璃卡 · 重试 / 切中转 / 返回大厅', d: '网络波动时保留画面并弹出轻毛玻璃重连卡片，支持一键重试或切换中转，不强行闪退回大厅；手柄插入按需浮现微图标。' },
+        { k: '144 fps / 4:4:4 与多屏', s: '虚拟屏记忆恢复 · 按屏 DPI 缩放 · 独立副窗/拉窗', d: 'GPU 硬解最高 144 fps、4:4:4（Win 互控）与 24-bit 无损音频；支持无屏建虚拟屏（按主机记忆自动恢复）、按屏缩放（断开自动还原）、独立副窗与跨屏拉窗。' },
+        { k: '4px 悬浮药丸与快捷键', s: 'Ctrl+Alt+Shift+F 全屏 · +P 隐私屏 · +Z 释放键鼠', d: '顶部 4px 极简药丸可左右拖拽记位置；+P 秒切隐私屏（熄屏锁本地键鼠，亮翡翠微点），+Z 释放键鼠 1.8s 缩回琥珀呼吸药丸。' },
+        { k: '游戏鼠标与 Xbox 手柄', s: '相对移动自动切换 · 实体 Xbox 360 直通（4 槽震动）', d: '游戏内自动切换相对移动鼠标；支持 Windows 实体 Xbox 360 手柄直通（最多 4 槽、震动回传，按需安装 ViGEmBus 驱动）。' },
+        { k: '原生 AI Agent 与 CLI', s: '一键装 Skill · exec / cp / shot / ui 远程控界面', d: '安装 AI Skills 后 Claude Code / Codex 可跨设备跑命令、传文件、截屏及操控桌面窗口，装后台服务后锁屏或无显示器也能运行。' },
+        { k: '自建中转与无痛重连', s: 'QUIC + 动态 FEC · rc-relay 多中转故障切换', d: 'P2P 直连优先，支持自建 rc-relay（7843/UDP 快速通道 + TCP 回退）与多中转自动择优；断连弹出轻毛玻璃卡，支持一键重试或切中转。' },
+        { k: '单 exe ~28 MB 免账号', s: '3 分段设置 · 端到端加密 · 一键网络诊断 doctor', d: '单个约 28 MB 可执行文件（驱动按需安装），macOS 风格 3 分段设置，内置「网络诊断」一键排查 IPv6、防火墙与中转连通性。' },
       ],
       en: [
-        { k: '4px Floating Pill', s: 'Click to expand · Drag X to reposition · Emerald privacy dot', d: 'Zero-distraction 4px top pill remembers its horizontal drag position and lights a 4px emerald dot when Privacy Screen is active.' },
-        { k: 'Fullscreen & Privacy Keys', s: 'Ctrl+Alt+Shift+F Fullscreen · Ctrl+Alt+Shift+P Privacy', d: 'Press Ctrl+Alt+Shift+F for fullscreen or Ctrl+Alt+Shift+P to toggle Privacy Screen with a 1.2s lightweight capsule toast.' },
-        { k: 'Non-Blocking Release', s: 'Ctrl+Alt+Shift+Z shrinks to amber breathing pill in 1.8s', d: 'Press Ctrl+Alt+Shift+Z to release local input; after 1.8s it shrinks into an amber breathing pill without blocking remote menus.' },
-        { k: '3-Segment Settings', s: 'General / Network & Relay / Advanced · Single-slot banner', d: 'Sidebar-to-top macOS shell with one priority lobby banner; Service, Virtual Display, AI Skills & Batch CLI fold cleanly under Advanced.' },
-        { k: 'Calm Reconnect Card', s: 'Retry Now / Switch Relay / Back to Lobby without crash', d: 'Network drops show a frosted reconnect card preserving session state, and gamepad micro-icons surface only when plugged in.' },
+        { k: '144 fps / 4:4:4 & Displays', s: 'Virtual display restore · Per-monitor DPI · Pop-out', d: 'Up to 144 fps, 4:4:4 (Win-to-Win) & 24-bit lossless audio; virtual display remember/auto-restore, per-monitor DPI scaling (restored on disconnect), pop-out windows & window pulling.' },
+        { k: '4px Pill & Hotkeys', s: 'Ctrl+Alt+Shift+F Fullscreen · +P Privacy · +Z Release', d: 'Draggable 4px top pill; +P toggles Privacy Screen (blanks monitor, locks local input, emerald dot); +Z releases input and shrinks to an amber pill in 1.8s.' },
+        { k: 'Game Mouse & Xbox Pad', s: 'Auto relative mouse · Physical Xbox 360 passthrough', d: 'Auto-switches to relative mouse in games; physical Xbox 360 controller passthrough on Windows (up to 4 slots with rumble; ViGEmBus on demand).' },
+        { k: 'Native AI Agent & CLI', s: '1-click Skill · exec / cp / shot / ui remote GUI control', d: 'Claude Code & Codex can run commands, copy files, capture screenshots, and drive Windows UI remotely—even when locked or headless via background service.' },
+        { k: 'Self-Hosted Relay & Recovery', s: 'QUIC + dynamic FEC · Multi-relay auto failover', d: 'P2P-first with self-hosted rc-relay (7843/UDP fast path + TCP fallback) and best-route failover; network drops show a frosted reconnect card without crashing.' },
+        { k: 'Single ~28 MB Portable Exe', s: '3-segment Settings · E2E encrypted · Network Diagnostics', d: 'Zero accounts, ~28 MB single exe with on-demand drivers, 3-segment macOS-style Settings, and one-click Network Diagnostics (doctor).' },
       ],
     },
   };
@@ -550,7 +611,8 @@
   const THEMES = new Set(['glass-dark', 'glass-light']);
   let curDemo = qs.get('demo') === 'phone' ? 'phone' : 'pc';
   let curVer = qs.get('v') === '1' ? 'v1' : 'v2';
-  let curLang = qs.get('lang') === 'en' ? 'en' : qs.get('lang') === 'zh' ? 'zh' : null;
+  const ql = (qs.get('lang') || '').toLowerCase();
+  let curLang = ql.startsWith('en') ? 'en' : ql.startsWith('zh') ? 'zh' : null;
   if (!curLang) {
     try {
       const sl = localStorage.getItem('rc-demo-lang');
@@ -571,6 +633,7 @@
     pcTransOff: false,
     pcWhiteBg: false,
     phEmpty: false,
+    tourActive: false,
     menuOpen: false,
     tipsOpen: false,
     tipsHidden: (() => { try { return localStorage.getItem('rc-demo-tips-hidden') === '1'; } catch { return false; } })(),
@@ -581,6 +644,11 @@
     phone: document.getElementById('frame-phone'),
   };
   const loaded = { pc: false, phone: false };
+  let booted = false;
+  let lastLang = null;
+  let lastMenuKey = null;
+  let lastTipsKey = null;
+  let glideRaf = 0;
 
   const t = k => (TXT[curLang] || TXT.zh)[k] || k;
 
@@ -596,83 +664,166 @@
     });
     const thumb = seg.querySelector('.thumb');
     if (!thumb || !onBtn || !onBtn.offsetWidth) return;
-    if (instant) thumb.style.transition = 'none';
-    thumb.style.width = onBtn.offsetWidth + 'px';
-    thumb.style.transform = `translateX(${onBtn.offsetLeft}px)`;
+    const nextW = onBtn.offsetWidth + 'px';
+    const nextT = `translateX(${onBtn.offsetLeft}px)`;
+    if (thumb.dataset.init === '1' && thumb.style.width === nextW && thumb.style.transform === nextT && thumb.style.opacity === '1') {
+      return;
+    }
+    const snap = instant || thumb.dataset.init !== '1';
+    if (snap) thumb.style.transition = 'none';
+    thumb.style.width = nextW;
+    thumb.style.transform = nextT;
     thumb.style.opacity = '1';
-    if (instant) {
+    thumb.dataset.init = '1';
+    if (snap) {
       thumb.offsetHeight;
       thumb.style.transition = '';
     }
   }
 
-  function renderTop(instant) {
-    document.documentElement.lang = curLang === 'en' ? 'en' : 'zh-CN';
-    document.title = t('title');
-    document.querySelectorAll('[data-i]').forEach(el => { el.textContent = t(el.dataset.i); });
-    document.getElementById('form-wrap').classList.toggle('show', curDemo === 'phone');
-    document.getElementById('ver-wrap').classList.toggle('show', curDemo === 'pc');
-    const baseForm = st.form.startsWith('fold') ? 'fold' : st.form.startsWith('tablet') ? 'tablet' : st.form;
-    requestAnimationFrame(() => {
+  const baseFormOf = f => (f && f.startsWith('fold') ? 'fold' : f && f.startsWith('tablet') ? 'tablet' : f || 'portrait');
+
+  function glideAll(instant) {
+    if (glideRaf) cancelAnimationFrame(glideRaf);
+    const baseForm = baseFormOf(st.form);
+    glideRaf = requestAnimationFrame(() => {
+      glideRaf = 0;
       glide('demo-seg', curDemo, instant);
       glide('theme-seg', curTheme, instant);
       glide('lang-seg', curLang, instant);
       if (curDemo === 'pc') glide('ver-seg', curVer, instant);
       if (curDemo === 'phone') glide('form-seg', baseForm, instant);
     });
+  }
+
+  function renderTourBtn() {
+    const btn = document.getElementById('btn-tour');
+    const lbl = document.getElementById('btn-tour-lbl');
+    if (!btn || !lbl) return;
+    btn.classList.toggle('tour-active', st.tourActive);
+    btn.setAttribute('aria-pressed', st.tourActive ? 'true' : 'false');
+    const nextLbl = t(st.tourActive ? 'tourStop' : 'tour');
+    if (lbl.textContent !== nextLbl) lbl.textContent = nextLbl;
+  }
+
+  function renderTop(instant) {
+    if (curLang !== lastLang) {
+      lastLang = curLang;
+      document.documentElement.lang = curLang === 'en' ? 'en' : 'zh-CN';
+      document.title = t('title');
+      const md = document.querySelector('meta[name="description"]');
+      if (md) md.setAttribute('content', t('metaDesc'));
+      document.querySelectorAll('[data-i]').forEach(el => { el.textContent = t(el.dataset.i); });
+    }
+    document.getElementById('form-wrap').classList.toggle('show', curDemo === 'phone');
+    document.getElementById('ver-wrap').classList.toggle('show', curDemo === 'pc');
+    renderTourBtn();
+    glideAll(instant);
     renderMenu();
     renderTips();
   }
 
-  function renderTips() {
+  let tipsDom = null;
+  function ensureTipsDom() {
+    if (tipsDom) return tipsDom;
     const dock = document.getElementById('tips-dock');
-    if (!dock) return;
-    if (st.tipsHidden) {
-      dock.innerHTML = `<button class="tips-mini" onclick="toggleTipsHidden(false, event)">${t('tipsShow')}</button>`;
-      return;
-    }
-    const list = (TIPS[curDemo] || TIPS.pc)[curLang] || (TIPS[curDemo] || TIPS.pc).zh;
-    const title = curDemo === 'phone' ? t('tipsTitlePhone') : t('tipsTitlePc');
-    const sheet = `<div class="tips-sheet ${st.tipsOpen ? 'open' : ''}" onclick="event.stopPropagation()">
+    if (!dock) return null;
+    dock.innerHTML = `<div class="tips-sheet" onclick="event.stopPropagation()">
       <div class="tips-sheet-hd">
-        <span>${title}</span>
-        <button class="tips-btn" onclick="toggleTipsOpen(false, event)">${t('tipsHide')}</button>
+        <span class="tips-sheet-title"></span>
+        <button type="button" class="tips-btn tips-sheet-close" onclick="toggleTipsOpen(false, event)"></button>
       </div>
-      <div class="tips-grid">
-        ${list.map(x => `<div class="tips-item"><b>${x.k}</b><span>${x.d}</span></div>`).join('')}
-      </div>
-    </div>`;
-    const bar = `<div class="tips-bar ${st.tipsOpen ? 'expanded' : ''}" onclick="event.stopPropagation()">
-      <div class="tips-scroll">
-        ${list.slice(0, 4).map(x => `<span class="tip-pill" onclick="toggleTipsOpen(true, event)"><b>${x.k}</b> ${x.s}</span>`).join('')}
-      </div>
-      <button class="tips-btn" onclick="toggleTipsOpen(!st.tipsOpen, event)">${st.tipsOpen ? t('tipsHide') : t('tipsMore') + ' ▴'}</button>
-      <button class="tips-btn" onclick="toggleTipsHidden(true, event)" title="${t('tipsHide')}">×</button>
-    </div>`;
-    dock.innerHTML = sheet + bar;
+      <div class="tips-grid"></div>
+    </div>
+    <div class="tips-bar" onclick="event.stopPropagation()">
+      <div class="tips-scroll"></div>
+      <button type="button" class="tips-btn tips-more-btn" onclick="toggleTipsOpen(undefined, event)"></button>
+      <button type="button" class="tips-btn tips-hide-btn" onclick="toggleTipsHidden(true, event)">×</button>
+    </div>
+    <button type="button" class="tips-mini" onclick="toggleTipsHidden(false, event)"></button>`;
+    tipsDom = {
+      sheet: dock.querySelector('.tips-sheet'),
+      sheetTitle: dock.querySelector('.tips-sheet-title'),
+      sheetClose: dock.querySelector('.tips-sheet-close'),
+      grid: dock.querySelector('.tips-grid'),
+      bar: dock.querySelector('.tips-bar'),
+      scroll: dock.querySelector('.tips-scroll'),
+      moreBtn: dock.querySelector('.tips-more-btn'),
+      hideBtn: dock.querySelector('.tips-hide-btn'),
+      mini: dock.querySelector('.tips-mini'),
+    };
+    return tipsDom;
+  }
+
+  function renderTips() {
+    const dom = ensureTipsDom();
+    if (!dom) return;
+    const key = `${curDemo}:${curLang}`;
+    if (key !== lastTipsKey) {
+      lastTipsKey = key;
+      const list = (TIPS[curDemo] || TIPS.pc)[curLang] || (TIPS[curDemo] || TIPS.pc).zh;
+      dom.sheetTitle.textContent = curDemo === 'phone' ? t('tipsTitlePhone') : t('tipsTitlePc');
+      dom.sheetClose.textContent = t('tipsHide');
+      dom.grid.innerHTML = list.map(x => `<div class="tips-item"><b>${x.k}</b><span>${x.d}</span></div>`).join('');
+      dom.scroll.innerHTML = list.slice(0, 4).map(x => `<span class="tip-pill" onclick="toggleTipsOpen(true, event)"><b>${x.k}</b> ${x.s}</span>`).join('');
+      dom.hideBtn.title = t('tipsHide');
+      dom.mini.textContent = t('tipsShow');
+    }
+    dom.mini.hidden = !st.tipsHidden;
+    dom.bar.hidden = st.tipsHidden;
+    dom.sheet.hidden = st.tipsHidden;
+    const showSheet = !st.tipsHidden && st.tipsOpen;
+    dom.sheet.classList.toggle('open', showSheet);
+    dom.bar.classList.toggle('expanded', showSheet);
+    dom.moreBtn.textContent = showSheet ? t('tipsHide') : t('tipsMore') + ' ▴';
   }
 
   window.toggleTipsOpen = (open, ev) => {
     if (ev) ev.stopPropagation();
-    st.tipsOpen = !!open;
+    const next = open === undefined ? !st.tipsOpen : !!open;
+    if (next && st.menuOpen) {
+      st.menuOpen = false;
+      renderMenu();
+    }
+    if (st.tipsOpen === next) return;
+    st.tipsOpen = next;
     renderTips();
   };
   window.toggleTipsHidden = (hidden, ev) => {
     if (ev) ev.stopPropagation();
-    st.tipsHidden = !!hidden;
-    if (hidden) st.tipsOpen = false;
-    try { localStorage.setItem('rc-demo-tips-hidden', hidden ? '1' : '0'); } catch {}
+    const next = !!hidden;
+    if (st.tipsHidden === next) return;
+    st.tipsHidden = next;
+    if (next) st.tipsOpen = false;
+    try { localStorage.setItem('rc-demo-tips-hidden', next ? '1' : '0'); } catch {}
     renderTips();
   };
+
+  function positionMenu() {
+    const pop = document.getElementById('menu-pop');
+    const btn = document.getElementById('btn-scenarios');
+    if (!pop || !btn || !st.menuOpen) return;
+    const r = btn.getBoundingClientRect();
+    pop.style.top = Math.round(r.bottom + 7) + 'px';
+    pop.style.right = Math.max(10, Math.round(window.innerWidth - r.right)) + 'px';
+  }
 
   function renderMenu() {
     const pop = document.getElementById('menu-pop');
     const btn = document.getElementById('btn-scenarios');
     pop.classList.toggle('open', st.menuOpen);
     btn.classList.toggle('open', st.menuOpen);
+    btn.setAttribute('aria-expanded', st.menuOpen ? 'true' : 'false');
     if (!st.menuOpen) return;
+    positionMenu();
+    const menuKey = `${curDemo}:${curLang}:${st.tourActive}:${st.pcWhiteBg}:${st.pcTransOff}:${st.pcEmpty}:${st.phEmpty}`;
+    if (menuKey === lastMenuKey) return;
+    lastMenuKey = menuKey;
+    const tourItem = { a: 'tour-toggle', label: st.tourActive ? t('tourStop') : t('tourStart'), checked: st.tourActive };
     const items = curDemo === 'pc'
       ? [
+          tourItem,
+          { sep: true },
           { a: 'incoming', label: t('pcIncoming') },
           { a: 'askin', label: t('pcAskIn') },
           { a: 'drop', label: t('pcDrop') },
@@ -683,6 +834,8 @@
           { a: 'copy-sample', label: t('pcCopySample') },
         ]
       : [
+          tourItem,
+          { sep: true },
           { a: 'ask', label: t('phAsk') },
           { a: 'drop', label: t('phDrop') },
           { sep: true },
@@ -691,7 +844,7 @@
         ];
     pop.innerHTML = items.map(it => it.sep
       ? '<div class="menu-sep"></div>'
-      : `<button class="menu-it" onclick="runAction('${it.a}')"><span>${it.label}</span>${it.checked ? '<span class="tick">✓</span>' : ''}</button>`
+      : `<button type="button" class="menu-it" data-action="${it.a}" onclick="runAction('${it.a}')"><span>${it.label}</span>${it.checked ? '<span class="tick">✓</span>' : ''}</button>`
     ).join('');
   }
 
@@ -708,20 +861,34 @@
     return (which === 'phone' ? 'android.html' : pcFile) + '?' + p.toString();
   }
 
+  const autoTourDefault = qs.get('tour') !== '0';
+  let tourDismissed = false;
+  let internalTourStop = false;
+
   function ensureLoaded(which) {
-    if (loaded[which]) return;
+    if (loaded[which]) return false;
     loaded[which] = true;
     const fr = frames[which];
     fr.addEventListener('load', () => {
       try { fr.contentWindow.postMessage({ rc: 'theme', theme: curTheme }, '*'); } catch {}
       try { fr.contentWindow.postMessage({ rc: 'lang', lang: curLang }, '*'); } catch {}
+      if (which === 'phone' && st.form !== 'portrait') {
+        try { fr.contentWindow.postMessage({ rc: 'form', form: st.form }, '*'); } catch {}
+      }
       try { fr.contentWindow.dispatchEvent(new Event('resize')); } catch {}
+      if (autoTourDefault && !tourDismissed && which === curDemo) {
+        setTimeout(() => {
+          if (!tourDismissed && curDemo === which && !st.tourActive) postTour('start', which);
+        }, 320);
+      }
     });
     fr.src = buildSrc(which);
+    return true;
   }
 
   function syncTheme(theme, fromWin) {
     if (!THEMES.has(theme)) return;
+    if (theme === curTheme && document.documentElement.dataset.theme === theme) return;
     curTheme = theme;
     document.documentElement.dataset.theme = theme;
     try { localStorage.setItem('rc-redesign-theme', theme); } catch {}
@@ -741,6 +908,7 @@
 
   function syncLang(nextLang, fromWin) {
     if (nextLang !== 'zh' && nextLang !== 'en') return;
+    if (nextLang === curLang && lastLang === nextLang) return;
     curLang = nextLang;
     try { localStorage.setItem('rc-demo-lang', nextLang); } catch {}
     try {
@@ -757,18 +925,48 @@
     renderTop();
   }
 
+  function postTour(action, target = curDemo) {
+    if (action !== 'toggle' && action !== 'start' && action !== 'stop') return;
+    if (!loaded[target]) return;
+    try { frames[target].contentWindow?.postMessage({ rc: 'tour', action }, '*'); } catch {}
+  }
+
+  window.toggleTour = () => {
+    if (st.menuOpen) { st.menuOpen = false; renderMenu(); }
+    if (st.tipsOpen) { st.tipsOpen = false; renderTips(); }
+    tourDismissed = st.tourActive;
+    postTour('toggle');
+  };
+
   window.show = function show(which) {
-    curDemo = which === 'phone' ? 'phone' : 'pc';
+    const next = which === 'phone' ? 'phone' : 'pc';
+    if (booted && next === curDemo) {
+      if (st.menuOpen) { st.menuOpen = false; renderMenu(); }
+      return;
+    }
+    if (booted && next !== curDemo) {
+      internalTourStop = true;
+      postTour('stop', curDemo);
+      if (st.tourActive) {
+        st.tourActive = false;
+        renderTourBtn();
+      }
+      setTimeout(() => { internalTourStop = false; }, 120);
+    }
+    booted = true;
+    curDemo = next;
     st.menuOpen = false;
-    ensureLoaded(curDemo);
+    const justStarted = ensureLoaded(curDemo);
     frames.pc.classList.toggle('active', curDemo === 'pc');
     frames.phone.classList.toggle('active', curDemo === 'phone');
-    const active = frames[curDemo];
-    try {
-      active.contentWindow?.postMessage({ rc: 'theme', theme: curTheme }, '*');
-      active.contentWindow?.postMessage({ rc: 'lang', lang: curLang }, '*');
-      active.contentWindow?.dispatchEvent(new Event('resize'));
-    } catch {}
+    if (!justStarted) {
+      const active = frames[curDemo];
+      try {
+        active.contentWindow?.postMessage({ rc: 'theme', theme: curTheme }, '*');
+        active.contentWindow?.postMessage({ rc: 'lang', lang: curLang }, '*');
+        active.contentWindow?.dispatchEvent(new Event('resize'));
+      } catch {}
+    }
     try {
       const u = new URL(location.href);
       if (curDemo === 'pc') u.searchParams.delete('demo'); else u.searchParams.set('demo', 'phone');
@@ -782,6 +980,11 @@
   window.setVer = v => {
     const next = v === 'v1' ? 'v1' : 'v2';
     if (next === curVer) return;
+    postTour('stop', 'pc');
+    if (st.tourActive) {
+      st.tourActive = false;
+      renderTourBtn();
+    }
     curVer = next;
     st.menuOpen = false;
     st.pcEmpty = false;
@@ -792,25 +995,41 @@
       if (curVer === 'v2') u.searchParams.delete('v'); else u.searchParams.set('v', '1');
       history.replaceState(null, '', u.toString());
     } catch {}
-    loaded.pc = true;
-    frames.pc.src = buildSrc('pc');
+    if (!ensureLoaded('pc')) {
+      frames.pc.src = buildSrc('pc');
+    }
     renderTop();
   };
   window.setForm = f => {
+    if (st.menuOpen) { st.menuOpen = false; renderMenu(); }
+    if (baseFormOf(st.form) === f) return;
     st.form = f;
-    st.menuOpen = false;
-    renderMenu();
-    glide('form-seg', f);
+    glide('form-seg', baseFormOf(f));
     try { frames.phone.contentWindow?.postMessage({ rc: 'form', form: f }, '*'); } catch {}
   };
   window.toggleMenu = ev => {
     ev.stopPropagation();
     st.menuOpen = !st.menuOpen;
+    if (st.menuOpen && st.tipsOpen) {
+      st.tipsOpen = false;
+      renderTips();
+    }
     renderMenu();
   };
   window.runAction = action => {
     st.menuOpen = false;
     renderMenu();
+    if (action === 'tour-toggle') {
+      postTour('toggle');
+      return;
+    }
+    if (action === 'reset') {
+      postTour('stop', curDemo);
+      if (st.tourActive) {
+        st.tourActive = false;
+        renderTourBtn();
+      }
+    }
     try { frames[curDemo].contentWindow?.postMessage({ rc: 'action', action }, '*'); } catch {}
   };
 
@@ -820,17 +1039,24 @@
   });
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape') {
+      const hadPopup = st.menuOpen || st.tipsOpen;
       if (st.menuOpen) { st.menuOpen = false; renderMenu(); }
       if (st.tipsOpen) { st.tipsOpen = false; renderTips(); }
+      if (!hadPopup && st.tourActive) { postTour('stop'); }
     }
   });
-  window.addEventListener('resize', () => renderTop(true));
+  window.addEventListener('resize', () => {
+    glideAll(true);
+    positionMenu();
+  });
+  document.getElementById('shell-top')?.addEventListener('scroll', positionMenu, { passive: true });
 
   window.addEventListener('message', e => {
     const m = e.data;
     if (!m || !m.rc) return;
     if (m.rc === 'close-menu') {
       if (st.menuOpen) { st.menuOpen = false; renderMenu(); }
+      if (st.tipsOpen) { st.tipsOpen = false; renderTips(); }
     } else if (m.rc === 'hello') {
       if (m.theme && m.theme !== curTheme) {
         try { e.source?.postMessage({ rc: 'theme', theme: curTheme }, '*'); } catch {}
@@ -838,9 +1064,8 @@
       if (m.lang && m.lang !== curLang) {
         try { e.source?.postMessage({ rc: 'lang', lang: curLang }, '*'); } catch {}
       }
-      if (e.source === frames.phone.contentWindow && m.form) {
-        st.form = m.form;
-        if (curDemo === 'phone') renderTop(true);
+      if (e.source === frames.phone.contentWindow && m.form && m.form !== st.form) {
+        try { e.source?.postMessage({ rc: 'form', form: st.form }, '*'); } catch {}
       }
     } else if (m.rc === 'theme' && m.theme) {
       syncTheme(m.theme, e.source);
@@ -854,8 +1079,18 @@
       } else if (e.source === frames.phone.contentWindow) {
         if (typeof m.empty === 'boolean') st.phEmpty = m.empty;
         if (m.form) st.form = m.form;
+        if (curDemo === 'phone') glide('form-seg', baseFormOf(st.form));
       }
-      renderTop();
+      if (st.menuOpen) renderMenu();
+    } else if (m.rc === 'tour-state') {
+      if (e.source === frames[curDemo].contentWindow) {
+        const wasActive = st.tourActive;
+        st.tourActive = !!m.active;
+        if (wasActive && !st.tourActive && !internalTourStop) tourDismissed = true;
+        if (st.tourActive) tourDismissed = false;
+        renderTourBtn();
+        if (st.menuOpen) renderMenu();
+      }
     } else if (m.rc === 'switch') {
       if (m.theme) syncTheme(m.theme, e.source);
       if (m.lang) syncLang(m.lang, e.source);
