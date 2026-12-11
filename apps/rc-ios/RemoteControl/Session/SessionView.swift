@@ -87,13 +87,26 @@ struct SessionView: View {
                     StatsHud(telemetry: model.telemetry)
                         .allowsHitTesting(false)
                 }
+
+                if let req = model.incomingRememberRequest {
+                    RememberRequestBanner(
+                        device: req,
+                        onAgree: { model.agreeRemember(req) },
+                        onRefuse: { model.refuseRemember(req) }
+                    )
+                    .frame(maxWidth: .infinity)
+                    .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+                }
             }
+            .opacity(screen.capturingMouse ? 0 : 1)
+            .accessibilityHidden(screen.capturingMouse)
             .padding(.top, Theme.Spacing.s)
             .padding(.horizontal, Theme.Spacing.m)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .animation(Theme.Motion.quick, value: model.incomingRememberRequest?.id)
             .onPreferenceChange(TopControlsBottomKey.self) { topControlsBottom = $0 }
 
-            if isStreaming {
+            if isStreaming && !screen.capturingMouse {
                 wheels
             }
 

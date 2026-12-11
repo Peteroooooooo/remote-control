@@ -232,10 +232,10 @@ pub struct Streaming {
     pub private_primary_switch: bool,
     pub multi_touch_supported: bool,
     /// The host is a Mac (INFO_HOST_MAC): it turns the PC keys it gets into Mac
-    /// keys by what they do (Ctrl is ⌘ Command, Win is ⌃ Control), so a Mac
-    /// viewer sends its ⌘ as Ctrl and gets ⌘ there; viewers also show the Mac
-    /// controls (keyboard, shortcuts) instead of the Windows ones. Older viewers
-    /// ignore it.
+    /// keys by what they do (Ctrl is ⌘ Command, Win is ⌃ Control, Alt is ⌥
+    /// Option), so a Mac viewer sends its ⌘ as Ctrl and gets ⌘ there; viewers
+    /// also show the Mac controls (keyboard, shortcuts) instead of the Windows
+    /// ones. Older viewers ignore it.
     pub host_mac: bool,
 }
 
@@ -1649,7 +1649,8 @@ mod tests {
             Msg::Ping { t_us: 1 << 40 },
             Msg::Pong { t_us: 7 },
             Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false, detached_display_supported: true, private_primary_switch: true, multi_touch_supported: true, host_mac: false } },
-            Msg::Info { width: 1920, height: 1080, encoder: "Intel® H.264".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: true } },
+            Msg::Info { width: 1920, height: 1080, encoder: "Intel® H.264".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: false } },
+            Msg::Info { width: 3456, height: 2234, encoder: "Apple HEVC".into(), streaming: Streaming { fps: 120, max_kbps: 80_000, can444: true, yuv444: false, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: true } },
             Msg::Stats(HostStats { fps: 60, kbps: 19_000, path: 1, host_p95_us: 9_000, rate_kbps: 20_000, size_max_pct: 340, ..Default::default() }),
             Msg::Probe { x: 100, y: 200 },
             Msg::ProbeReply { x: 101, y: 199 },
@@ -1784,6 +1785,33 @@ mod tests {
             assert_eq!(u32::from_be_bytes([e[0], e[1], e[2], e[3]]) as usize, e.len() - 4);
             assert_eq!(Msg::decode(&e[4..]).unwrap(), m);
         }
+    }
+
+    #[test]
+    fn info_flags_carry_host_mac_next_to_the_444_bits() {
+        let info = |host_mac| Msg::Info {
+            width: 1920,
+            height: 1080,
+            encoder: "x".into(),
+            streaming: Streaming {
+                fps: 60,
+                max_kbps: 1000,
+                can444: true,
+                yuv444: true,
+                detached_display_supported: false,
+                private_primary_switch: false,
+                multi_touch_supported: false,
+                host_mac,
+            },
+        };
+        let (pc, mac) = (info(false).encode(), info(true).encode());
+        assert_eq!(*pc.last().unwrap(), 1 | 2);
+        assert_eq!(*mac.last().unwrap(), 1 | 2 | INFO_HOST_MAC);
+        // Bits this viewer does not know (a newer Windows host's 4/8/16) are not a Mac.
+        let mut newer = pc.clone();
+        *newer.last_mut().unwrap() |= 4 | 8 | 16;
+        let Msg::Info { streaming, .. } = Msg::decode(&newer[4..]).unwrap() else { panic!() };
+        assert!(streaming.can444 && streaming.yuv444 && !streaming.host_mac);
     }
 
     #[test]

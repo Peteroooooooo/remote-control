@@ -93,3 +93,62 @@ enum HubLayout {
         )
     }
 }
+
+/// Computes the inner video viewport inside the hub desktop preview stage ("Universal Liquid Glass Stage",
+/// matching Android's `HubStageFit`). When the monitor aspect ratio matches the outer frame within 4%,
+/// the video fills the entire frame (`hasStage == false`). When an aspect mismatch occurs (e.g. switching
+/// between 16:9, 21:9, 16:10, or portrait monitors while the outer card animates), the video floats
+/// inside an inset glass stage with concentric corner radii.
+struct HubStageFit: Equatable {
+    var rect: CGRect
+    var innerR: CGFloat
+    var hasStage: Bool
+    var padH: CGFloat
+    var padV: CGFloat
+
+    static func compute(
+        fw: CGFloat,
+        fh: CGFloat,
+        pw: Int,
+        ph: Int,
+        outerR: CGFloat
+    ) -> HubStageFit {
+        guard fw > 1, fh > 1 else {
+            return HubStageFit(
+                rect: CGRect(x: 0, y: 0, width: max(fw, 0), height: max(fh, 0)),
+                innerR: outerR,
+                hasStage: false,
+                padH: 0,
+                padV: 0
+            )
+        }
+        let pRatio: CGFloat = (pw > 0 && ph > 0) ? (CGFloat(pw) / CGFloat(ph)) : (fw / fh)
+        let fRatio = fw / fh
+        let mismatch = abs(pRatio - fRatio) / max(fRatio, 0.01) > 0.04
+        let pad: CGFloat = mismatch ? min(max(min(fw, fh) * 0.028, 7), 11) : 0
+        let availW = max(fw - 2 * pad, 1)
+        let availH = max(fh - 2 * pad, 1)
+        let vw: CGFloat
+        let vh: CGFloat
+        if !mismatch {
+            vw = fw
+            vh = fh
+        } else if availW / availH > pRatio {
+            vh = availH
+            vw = vh * pRatio
+        } else {
+            vw = availW
+            vh = vw / pRatio
+        }
+        let ox = (fw - vw) * 0.5
+        let oy = (fh - vh) * 0.5
+        let innerR: CGFloat = mismatch ? min(max(outerR - pad * 0.55, 5), 10) : outerR
+        return HubStageFit(
+            rect: CGRect(x: ox, y: oy, width: vw, height: vh),
+            innerR: innerR,
+            hasStage: mismatch,
+            padH: ox,
+            padV: oy
+        )
+    }
+}

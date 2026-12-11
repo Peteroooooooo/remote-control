@@ -41,6 +41,7 @@ typedef struct RcCallbacks {
     void (*on_cursor_pos)(void *ctx, uint64_t session_token, bool visible, int32_t x, int32_t y);
     void (*on_vdriver_status)(void *ctx, uint64_t session_token, int32_t status, const char *error);
     void (*on_vdisplay_error)(void *ctx, uint64_t session_token, const char *message);
+    void (*on_privacy_screen_state)(void *ctx, uint64_t session_token, bool on, const char *error, bool allowed);
     void (*on_vdisplay_pref)(void *ctx, uint64_t session_token, const char *pref_json);
     void (*on_audio_state)(void *ctx, uint64_t session_token, const char *audio_json);
     void (*on_route_changed)(void *ctx, uint64_t session_token, bool relay_only);
@@ -49,12 +50,17 @@ typedef struct RcCallbacks {
                            const uint8_t *data, size_t len);
     /// Optional. Interleaved signed PCM16, frames * channels samples, borrowed for the call.
     void (*on_audio_pcm)(void *ctx, uint64_t session_token, uint32_t sample_rate, uint8_t channels, const int16_t *pcm, size_t frames);
+    /// Optional. Remote clipboard payload from host (format: 1 = UTF-8 text, 2 = PNG image), borrowed for the call.
+    void (*on_clipboard)(void *ctx, uint64_t session_token, uint8_t format, const uint8_t *data, size_t len);
+    /// Optional. With every stream info: whether the host is a Mac (it maps PC Ctrl to Command,
+    /// Win to Control, Alt to Option), so the app shows its Mac controls.
+    void (*on_host_mac)(void *ctx, uint64_t session_token, bool mac);
 } RcCallbacks;
 
 #ifdef __cplusplus
-static_assert(sizeof(RcCallbacks) == 23 * sizeof(void *), "Unexpected RcCallbacks layout");
+static_assert(sizeof(RcCallbacks) == 26 * sizeof(void *), "Unexpected RcCallbacks layout");
 #else
-_Static_assert(sizeof(RcCallbacks) == 23 * sizeof(void *), "Unexpected RcCallbacks layout");
+_Static_assert(sizeof(RcCallbacks) == 26 * sizeof(void *), "Unexpected RcCallbacks layout");
 #endif
 
 void rc_string_free(char *s);
@@ -65,6 +71,10 @@ void rc_set_broadcasts(const char *csv);
 /// Current LAN interface IPv4 addresses and prefix lengths, comma-separated (e.g. 192.168.1.10/24).
 void rc_set_local_subnets(const char *csv);
 void rc_set_device_name(const char *name);
+/// Sets this device's hardware form factor (3 = phone, 4 = tablet).
+void rc_set_self_form(int32_t form);
+/// Sets or clears a local display alias for peer id_hex.
+void rc_rename_device(const char *id_hex, const char *alias);
 void rc_trigger_scan(void);
 /// Sets the primary self-hosted relay by one of its URLs; "" clears it (best relay per connection).
 void rc_set_primary_relay(const char *url);
@@ -86,9 +96,12 @@ char *rc_paste_code(const char *text);
 /// Returns "" on success, otherwise the error text.
 /// screen_w/screen_h are physical pixels; screen_hz is the screen's refresh-rate limit.
 /// watch_windows: 0 off, 1 list and icons, 2 list, icons and thumbnails.
+/// display_override: NULL for the saved preference, or a nonempty ID with a nonzero session token.
 char *rc_connect(const char *id_hex, int32_t fit_w, int32_t fit_h, int32_t fps, bool relay_only,
                  int32_t screen_w, int32_t screen_h, int32_t screen_hz, uint8_t watch_windows,
-                 uint64_t session_token);
+                 uint64_t session_token, const char *display_override);
+/// Confirms a presented picture from the requested initial display and releases the input gate.
+bool rc_confirm_initial_display(uint64_t session_token);
 void rc_set_relay_only(bool relay_only);
 void rc_disconnect(void);
 void rc_select_monitor(int32_t index);
@@ -104,10 +117,16 @@ void rc_toggle_host_audio_mute(void);
 void rc_set_audio_options(bool lossless, int32_t channels);
 /// hwnd 0 returns to the entire desktop.
 void rc_focus_window(uint64_t hwnd);
+/// One-shot raise on the matching session; its monitor reports do not update the saved display.
+void rc_focus_window_for_preview(uint64_t session_token, uint64_t hwnd);
+/// Resume normal preference tracking after a same-capture raise has been confirmed.
+void rc_finish_live_preview_focus(uint64_t session_token);
 void rc_create_virtual_display(const char *id_hex, bool follow_controller, int32_t width, int32_t height,
                                int32_t hz, bool mark_has_auto, bool is_auto_kind);
 void rc_close_virtual_display(const char *id);
 void rc_install_virtual_display_driver(void);
+void rc_set_privacy_screen(bool on);
+void rc_set_auto_privacy(const char *id_hex, bool on);
 void rc_request_keyframe(void);
 void rc_set_quality(int32_t fit_w, int32_t fit_h, int32_t short_side, int32_t fps, int32_t kbps, bool yuv444,
                     bool auto_fps);
@@ -124,6 +143,8 @@ void rc_send_wheel(int32_t delta, bool horizontal);
 void rc_send_key(int32_t scan, bool down);
 void rc_send_text(const char *text);
 void rc_release_all(void);
+/// Sends local clipboard data to the host (format: 1 = UTF-8 text, 2 = PNG image).
+void rc_send_clipboard(uint8_t format, const uint8_t *data, size_t len);
 
 void rc_remember_device(const char *id_hex);
 void rc_forget_device(const char *id_hex);

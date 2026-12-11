@@ -5,16 +5,22 @@ import UIKit
 /// active (fullscreen takes ownership when it shows), fitted into the frame with the picture's aspect.
 final class HubPreviewView: UIView {
     var streamSize = CGSize(width: 1920, height: 1080) { didSet { if streamSize != oldValue { setNeedsLayout() } } }
+    var outerRadius: CGFloat = 12 { didSet { if outerRadius != oldValue { setNeedsLayout() } } }
     var isActive = false
     private let video: VideoPipeline
     private weak var model: AppModel?
+    private let stageBorderLayer = CALayer()
 
     init(video: VideoPipeline, model: AppModel) {
         self.video = video
         self.model = model
         super.init(frame: .zero)
-        backgroundColor = UIColor(red: 0.067, green: 0.071, blue: 0.082, alpha: 1)
+        backgroundColor = UIColor(red: 0.055, green: 0.059, blue: 0.071, alpha: 1)
         layer.masksToBounds = true
+        stageBorderLayer.borderColor = UIColor(white: 1.0, alpha: 0.14).cgColor
+        stageBorderLayer.borderWidth = 0.75
+        stageBorderLayer.isHidden = true
+        layer.addSublayer(stageBorderLayer)
         isUserInteractionEnabled = false
         // Smart Invert must not turn the remote desktop into a negative.
         accessibilityIgnoresInvertColors = true
@@ -39,9 +45,19 @@ final class HubPreviewView: UIView {
         if video.displayLayer.superlayer !== layer {
             layer.insertSublayer(video.displayLayer, at: 0)
         }
-        if let f = ViewMapping.videoFrame(container: bounds.size, stream: streamSize, scale: 1, pan: .zero) {
-            video.displayLayer.frame = f
-        }
+        let fit = HubStageFit.compute(
+            fw: bounds.width,
+            fh: bounds.height,
+            pw: Int(streamSize.width),
+            ph: Int(streamSize.height),
+            outerR: outerRadius
+        )
+        video.displayLayer.frame = fit.rect
+        video.displayLayer.cornerRadius = fit.hasStage ? fit.innerR : 0
+        video.displayLayer.masksToBounds = fit.hasStage
+        stageBorderLayer.frame = fit.rect
+        stageBorderLayer.cornerRadius = fit.innerR
+        stageBorderLayer.isHidden = !fit.hasStage
         CATransaction.commit()
     }
 }
@@ -50,10 +66,12 @@ struct HubPreview: UIViewRepresentable {
     let model: AppModel
     let streamSize: CGSize
     let active: Bool
+    var outerRadius: CGFloat = 12
 
     func makeUIView(context: Context) -> HubPreviewView {
         let v = HubPreviewView(video: RcBridge.shared.video, model: model)
         v.isActive = active
+        v.outerRadius = outerRadius
         v.streamSize = streamSize
         if active && model.layer == .hub {
             RcBridge.shared.video.claimHost(v)
@@ -63,6 +81,7 @@ struct HubPreview: UIViewRepresentable {
 
     func updateUIView(_ v: HubPreviewView, context: Context) {
         v.isActive = active
+        v.outerRadius = outerRadius
         v.streamSize = streamSize
         if active && model.layer == .hub {
             RcBridge.shared.video.claimHost(v)
@@ -159,17 +178,28 @@ struct AppIconTile: View {
     let icon: UIImage?
     let size: CGFloat
     let radius: CGFloat
+    var unboxed: Bool = false
 
     var body: some View {
         if let icon {
-            Image(uiImage: icon)
-                .resizable()
-                .interpolation(.high)
-                .scaledToFit()
-                .frame(width: size, height: size)
-                .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
-                .accessibilityIgnoresInvertColors()
-                .accessibilityHidden(true)
+            if unboxed {
+                Image(uiImage: icon)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+                    .frame(width: size, height: size)
+                    .accessibilityIgnoresInvertColors()
+                    .accessibilityHidden(true)
+            } else {
+                Image(uiImage: icon)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+                    .frame(width: size, height: size)
+                    .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+                    .accessibilityIgnoresInvertColors()
+                    .accessibilityHidden(true)
+            }
         } else {
             let v = AppVisual.of(appKey)
             RoundedRectangle(cornerRadius: radius, style: .continuous)

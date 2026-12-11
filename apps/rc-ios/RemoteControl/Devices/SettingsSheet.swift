@@ -7,6 +7,7 @@ struct SettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var saved = false
+    @State private var idCopied = false
     @State private var showAddRelay = false
     @State private var relayToRemove: OwnRelay?
     @FocusState private var nameFocused: Bool
@@ -20,6 +21,16 @@ struct SettingsSheet: View {
         Binding(get: { model.defaultTouchMode }, set: { model.setDefaultTouchMode($0) })
     }
 
+    private var languageBinding: Binding<AppLanguage> {
+        Binding(get: { model.appLanguage }, set: { model.setAppLanguage($0) })
+    }
+
+    private var shortLocalId: String {
+        let id = model.localDeviceId
+        guard id.count > 18 else { return id }
+        return "\(id.prefix(8))…\(id.suffix(8))"
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -30,22 +41,51 @@ struct SettingsSheet: View {
                             .focused($nameFocused)
                             .onSubmit(save)
                             .submitLabel(.done)
-                            .accessibilityLabel("设备名称")
+                            .accessibilityLabel(model.tr("设备名称", "Device Name"))
                             .accessibilityHint("留空时使用 \(model.modelName)")
                     } label: {
-                        Label("设备名称", systemImage: "ipad.and.iphone")
+                        Label(model.tr("设备名称", "Device Name"), systemImage: "ipad.and.iphone")
                     }
+                    if !model.localDeviceId.isEmpty {
+                        LabeledContent {
+                            HStack(spacing: Theme.Spacing.s) {
+                                Text(shortLocalId)
+                                    .font(.system(.footnote, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                Button(idCopied ? model.tr("已复制", "Copied") : model.tr("复制", "Copy")) {
+                                    UIPasteboard.general.string = model.localDeviceId
+                                    idCopied = true
+                                    UIAccessibility.post(notification: .announcement, argument: model.tr("已复制完整本机 ID", "Copied full device ID"))
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(idCopied)
+                            }
+                        } label: {
+                            Label(model.tr("本机 ID", "Device ID"), systemImage: "number")
+                        }
+                    }
+                } header: {
+                    Text(model.tr("本机", "This Device"))
                 } footer: {
-                    Text(saved ? "已保存设备名称" : "电脑上看到的这台设备的名称，最多 \(AppModel.maxNameLength) 个字，留空则使用设备型号")
+                    Text(saved ? model.tr("已保存设备名称", "Device name saved") : model.tr("电脑上看到的这台设备的名称，最多 \(AppModel.maxNameLength) 个字，留空则使用设备型号", "Name shown to computers (up to \(AppModel.maxNameLength) chars; leave empty for model name)"))
                 }
 
-                Section("外观") {
+                Section(model.tr("外观与语言", "Appearance & Language")) {
                     Picker(selection: $appearance) {
-                        Text("跟随系统").tag(AppAppearance.system)
-                        Text("浅色").tag(AppAppearance.light)
-                        Text("深色").tag(AppAppearance.dark)
+                        Text(model.tr("跟随系统", "System")).tag(AppAppearance.system)
+                        Text(model.tr("浅色", "Light")).tag(AppAppearance.light)
+                        Text(model.tr("深色", "Dark")).tag(AppAppearance.dark)
                     } label: {
-                        Label("主题", systemImage: "circle.lefthalf.filled")
+                        Label(model.tr("主题", "Theme"), systemImage: "circle.lefthalf.filled")
+                    }
+                    Picker(selection: languageBinding) {
+                        ForEach(AppLanguage.allCases) { lang in
+                            Text(lang.label(isEnglish: model.isEnglish)).tag(lang)
+                        }
+                    } label: {
+                        Label(model.tr("语言", "Language"), systemImage: "globe")
                     }
                 }
 
@@ -77,33 +117,42 @@ struct SettingsSheet: View {
                     Text("开启后可在远程会话中调节本机播放音量。关闭不影响电脑自身的音量。")
                 }
 
+                Section {
+                    Toggle(isOn: Binding(get: { model.clipboardSyncEnabled }, set: model.setClipboardSyncEnabled)) {
+                        Label(model.tr("剪贴板双向同步", "Clipboard Sync"), systemImage: "doc.on.clipboard")
+                    }
+                    if model.clipboardSyncEnabled {
+                        Toggle(isOn: Binding(get: { model.clipboardAutoPush }, set: model.setClipboardAutoPush)) {
+                            Label(model.tr("切回前台自动发送到电脑", "Auto-Send on Foreground"), systemImage: "arrow.up.doc")
+                        }
+                    }
+                } header: {
+                    Text(model.tr("剪贴板", "Clipboard"))
+                } footer: {
+                    Text(model.tr(
+                        "与电脑双向同步文字和图片。若不希望 iOS 每次询问粘贴权限，可在系统「设置 → Remote Control → 从其他 App 粘贴」中设为「允许」。",
+                        "Syncs text and images both ways. To skip iOS paste prompts, set Paste from Other Apps to Allow in iOS Settings."
+                    ))
+                }
+
                 ownRelaysSection
 
                 NetworkCheckSection(model: model)
 
-                Section("关于") {
+                Section(model.tr("关于", "About")) {
                     LabeledContent {
                         Text(Self.version)
                     } label: {
-                        Label("版本", systemImage: "info.circle")
+                        Label(model.tr("版本", "Version"), systemImage: "info.circle")
                     }
                     UpdateCheckRow(model: model)
-                    if !model.localDeviceId.isEmpty {
-                        LabeledContent {
-                            Text(String(model.localDeviceId.prefix(10)))
-                                .font(.system(.body, design: .monospaced))
-                                .textSelection(.enabled)
-                        } label: {
-                            Label("本机 ID", systemImage: "number")
-                        }
-                    }
                 }
             }
-            .navigationTitle("设置")
+            .navigationTitle(model.tr("设置", "Settings"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("完成", action: saveAndClose)
+                    Button(model.tr("完成", "Done"), action: saveAndClose)
                 }
             }
             .onAppear { name = model.customName }
@@ -121,6 +170,11 @@ struct SettingsSheet: View {
                 guard saved else { return }
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                 if !Task.isCancelled { saved = false }
+            }
+            .task(id: idCopied) {
+                guard idCopied else { return }
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                if !Task.isCancelled { idCopied = false }
             }
             .sheet(isPresented: $showAddRelay) {
                 AddDeviceSheet(model: model).modifier(AppAppearanceModifier())

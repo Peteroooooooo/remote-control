@@ -4,6 +4,7 @@ import SwiftUI
 struct DeviceMenuItems: View {
     let model: AppModel
     let device: DeviceItem
+    var onRename: (() -> Void)? = nil
 
     private var isRetryableOrOffline: Bool {
         device.status == "refused" || device.status == "unreachable" || device.status == "offline"
@@ -11,6 +12,11 @@ struct DeviceMenuItems: View {
 
     var body: some View {
         Text(device.remembered ? "已互相记住 · 电脑关掉大厅也能直接连" : "未记住 · 需要双方同意后才能长期保存")
+        if let onRename {
+            Button(action: onRename) {
+                Label(model.tr("修改备注名", "Rename"), systemImage: "pencil")
+            }
+        }
         if !device.remembered && device.isOnline && device.ask == "none" {
             Button(action: remember) {
                 Label("记住这台电脑", systemImage: "star")
