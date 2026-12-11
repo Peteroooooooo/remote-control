@@ -79,27 +79,28 @@ impl Callback for JniCallback {
         });
     }
 
-    fn on_session_state(&self, _token: u64, state: &str, message: &str) {
+    fn on_session_state(&self, token: u64, state: &str, message: &str) {
         self.with_env(|env, obj| {
             if let (Ok(s), Ok(m)) = (env.new_string(state), env.new_string(message)) {
                 let _ = env.call_method(
                     obj,
                     "onSessionState",
-                    "(Ljava/lang/String;Ljava/lang/String;)V",
-                    &[JValue::Object(&s), JValue::Object(&m)],
+                    "(JLjava/lang/String;Ljava/lang/String;)V",
+                    &[JValue::Long(token as jlong), JValue::Object(&s), JValue::Object(&m)],
                 );
             }
         });
     }
 
-    fn on_stream_info(&self, _token: u64, width: i32, height: i32, encoder: &str, fps: i32, max_kbps: i32) {
+    fn on_stream_info(&self, token: u64, width: i32, height: i32, encoder: &str, fps: i32, max_kbps: i32) {
         self.with_env(|env, obj| {
             if let Ok(enc) = env.new_string(encoder) {
                 let _ = env.call_method(
                     obj,
                     "onStreamInfo",
-                    "(IILjava/lang/String;II)V",
+                    "(JIILjava/lang/String;II)V",
                     &[
+                        JValue::Long(token as jlong),
                         JValue::Int(width),
                         JValue::Int(height),
                         JValue::Object(&enc),
@@ -111,66 +112,75 @@ impl Callback for JniCallback {
         });
     }
 
-    fn on_monitors(&self, _token: u64, monitors_json: &str, current_index: i32) {
+    fn on_monitors(&self, token: u64, monitors_json: &str, current_index: i32) {
         self.with_env(|env, obj| {
             if let Ok(js) = env.new_string(monitors_json) {
                 let _ = env.call_method(
                     obj,
                     "onMonitors",
-                    "(Ljava/lang/String;I)V",
-                    &[JValue::Object(&js), JValue::Int(current_index)],
+                    "(JLjava/lang/String;I)V",
+                    &[
+                        JValue::Long(token as jlong),
+                        JValue::Object(&js),
+                        JValue::Int(current_index),
+                    ],
                 );
             }
         });
     }
 
-    fn on_windows(&self, _token: u64, windows_json: &str) {
+    fn on_windows(&self, token: u64, windows_json: &str) {
         self.with_env(|env, obj| {
             if let Ok(js) = env.new_string(windows_json) {
                 let _ = env.call_method(
                     obj,
                     "onWindows",
-                    "(Ljava/lang/String;)V",
-                    &[JValue::Object(&js)],
+                    "(JLjava/lang/String;)V",
+                    &[JValue::Long(token as jlong), JValue::Object(&js)],
                 );
             }
         });
     }
 
-    fn on_app_icon(&self, _token: u64, app_key: &str, png: &[u8]) {
+    fn on_app_icon(&self, token: u64, app_key: &str, png: &[u8]) {
         self.with_env(|env, obj| {
             if let (Ok(k), Ok(arr)) = (env.new_string(app_key), env.byte_array_from_slice(png)) {
                 let _ = env.call_method(
                     obj,
                     "onAppIcon",
-                    "(Ljava/lang/String;[B)V",
-                    &[JValue::Object(&k), JValue::Object(&arr)],
+                    "(JLjava/lang/String;[B)V",
+                    &[JValue::Long(token as jlong), JValue::Object(&k), JValue::Object(&arr)],
                 );
             }
         });
     }
 
-    fn on_window_thumb(&self, _token: u64, hwnd: u64, png: &[u8]) {
+    fn on_window_thumb(&self, token: u64, hwnd: u64, png: &[u8]) {
         self.with_env(|env, obj| {
             if let Ok(arr) = env.byte_array_from_slice(png) {
                 let _ = env.call_method(
                     obj,
                     "onWindowThumb",
-                    "(J[B)V",
-                    &[JValue::Long(hwnd as i64), JValue::Object(&arr)],
+                    "(JJ[B)V",
+                    &[
+                        JValue::Long(token as jlong),
+                        JValue::Long(hwnd as i64),
+                        JValue::Object(&arr),
+                    ],
                 );
             }
         });
     }
 
-    fn on_stats(&self, _token: u64, fps: i32, kbps: i32, rtt_ms: i32, path_kind: &str) {
+    fn on_stats(&self, token: u64, fps: i32, kbps: i32, rtt_ms: i32, path_kind: &str) {
         self.with_env(|env, obj| {
             if let Ok(pk) = env.new_string(path_kind) {
                 let _ = env.call_method(
                     obj,
                     "onStats",
-                    "(IIILjava/lang/String;)V",
+                    "(JIIILjava/lang/String;)V",
                     &[
+                        JValue::Long(token as jlong),
                         JValue::Int(fps),
                         JValue::Int(kbps),
                         JValue::Int(rtt_ms),
@@ -181,27 +191,31 @@ impl Callback for JniCallback {
         });
     }
 
-    fn on_hint(&self, _token: u64, code: i32, message: &str) {
+    fn on_hint(&self, token: u64, code: i32, message: &str) {
         self.with_env(|env, obj| {
             if let Ok(msg) = env.new_string(message) {
                 let _ = env.call_method(
                     obj,
                     "onHint",
-                    "(ILjava/lang/String;)V",
-                    &[JValue::Int(code), JValue::Object(&msg)],
+                    "(JILjava/lang/String;)V",
+                    &[
+                        JValue::Long(token as jlong),
+                        JValue::Int(code),
+                        JValue::Object(&msg),
+                    ],
                 );
             }
         });
     }
 
-    fn on_notice(&self, _token: u64, message: &str) {
+    fn on_notice(&self, token: u64, message: &str) {
         self.with_env(|env, obj| {
             if let Ok(msg) = env.new_string(message) {
                 let _ = env.call_method(
                     obj,
                     "onNotice",
-                    "(Ljava/lang/String;)V",
-                    &[JValue::Object(&msg)],
+                    "(JLjava/lang/String;)V",
+                    &[JValue::Long(token as jlong), JValue::Object(&msg)],
                 );
             }
         });
@@ -209,7 +223,7 @@ impl Callback for JniCallback {
 
     fn on_cursor_shape(
         &self,
-        _token: u64,
+        token: u64,
         id: i32,
         width: i32,
         height: i32,
@@ -224,8 +238,9 @@ impl Callback for JniCallback {
                 let _ = env.call_method(
                     obj,
                     "onCursorShape",
-                    "(IIIIIII[B)V",
+                    "(JIIIIIII[B)V",
                     &[
+                        JValue::Long(token as jlong),
                         JValue::Int(id),
                         JValue::Int(width),
                         JValue::Int(height),
@@ -240,31 +255,47 @@ impl Callback for JniCallback {
         });
     }
 
-    fn on_cursor_use(&self, _token: u64, id: i32) {
+    fn on_cursor_use(&self, token: u64, id: i32) {
         self.with_env(|env, obj| {
-            let _ = env.call_method(obj, "onCursorUse", "(I)V", &[JValue::Int(id)]);
+            let _ = env.call_method(
+                obj,
+                "onCursorUse",
+                "(JI)V",
+                &[JValue::Long(token as jlong), JValue::Int(id)],
+            );
         });
     }
 
-    fn on_cursor_hidden(&self, _token: u64) {
+    fn on_cursor_hidden(&self, token: u64) {
         self.with_env(|env, obj| {
-            let _ = env.call_method(obj, "onCursorHidden", "()V", &[]);
+            let _ = env.call_method(
+                obj,
+                "onCursorHidden",
+                "(J)V",
+                &[JValue::Long(token as jlong)],
+            );
         });
     }
 
-    fn on_cursor_meta(&self, _token: u64, kind: i32) {
+    fn on_cursor_meta(&self, token: u64, kind: i32) {
         self.with_env(|env, obj| {
-            let _ = env.call_method(obj, "onCursorMeta", "(I)V", &[JValue::Int(kind)]);
+            let _ = env.call_method(
+                obj,
+                "onCursorMeta",
+                "(JI)V",
+                &[JValue::Long(token as jlong), JValue::Int(kind)],
+            );
         });
     }
 
-    fn on_cursor_pos(&self, _token: u64, visible: bool, x: i32, y: i32) {
+    fn on_cursor_pos(&self, token: u64, visible: bool, x: i32, y: i32) {
         self.with_env(|env, obj| {
             let _ = env.call_method(
                 obj,
                 "onCursorPos",
-                "(ZII)V",
+                "(JZII)V",
                 &[
+                    JValue::Long(token as jlong),
                     JValue::Bool(if visible { 1 } else { 0 }),
                     JValue::Int(x),
                     JValue::Int(y),
@@ -298,26 +329,31 @@ impl Callback for JniCallback {
         });
     }
 
-    fn on_vdriver_status(&self, _token: u64, status: i32, error: &str) {
+    fn on_vdriver_status(&self, token: u64, status: i32, error: &str) {
         self.with_env(|env, obj| {
             if let Ok(err) = env.new_string(error) {
                 let _ = env.call_method(
                     obj,
                     "onVdriverStatus",
-                    "(ILjava/lang/String;)V",
-                    &[JValue::Int(status), JValue::Object(&err)],
+                    "(JILjava/lang/String;)V",
+                    &[
+                        JValue::Long(token as jlong),
+                        JValue::Int(status),
+                        JValue::Object(&err),
+                    ],
                 );
             }
         });
     }
 
-    fn on_gamepad_rumble(&self, _token: u64, slot: i32, large_motor: i32, small_motor: i32) {
+    fn on_gamepad_rumble(&self, token: u64, slot: i32, large_motor: i32, small_motor: i32) {
         self.with_env(|env, obj| {
             let _ = env.call_method(
                 obj,
                 "onGamepadRumble",
-                "(III)V",
+                "(JIII)V",
                 &[
+                    JValue::Long(token as jlong),
                     JValue::Int(slot),
                     JValue::Int(large_motor),
                     JValue::Int(small_motor),
@@ -326,40 +362,45 @@ impl Callback for JniCallback {
         });
     }
 
-    fn on_gamepad_driver_status(&self, _token: u64, status: i32, error: &str) {
+    fn on_gamepad_driver_status(&self, token: u64, status: i32, error: &str) {
         self.with_env(|env, obj| {
             if let Ok(err) = env.new_string(error) {
                 let _ = env.call_method(
                     obj,
                     "onGamepadDriverStatus",
-                    "(ILjava/lang/String;)V",
-                    &[JValue::Int(status), JValue::Object(&err)],
+                    "(JILjava/lang/String;)V",
+                    &[
+                        JValue::Long(token as jlong),
+                        JValue::Int(status),
+                        JValue::Object(&err),
+                    ],
                 );
             }
         });
     }
 
-    fn on_vdisplay_error(&self, _token: u64, message: &str) {
+    fn on_vdisplay_error(&self, token: u64, message: &str) {
         self.with_env(|env, obj| {
             if let Ok(msg) = env.new_string(message) {
                 let _ = env.call_method(
                     obj,
                     "onVdisplayError",
-                    "(Ljava/lang/String;)V",
-                    &[JValue::Object(&msg)],
+                    "(JLjava/lang/String;)V",
+                    &[JValue::Long(token as jlong), JValue::Object(&msg)],
                 );
             }
         });
     }
 
-    fn on_privacy_screen_state(&self, _token: u64, on: bool, error: &str, allowed: bool) {
+    fn on_privacy_screen_state(&self, token: u64, on: bool, error: &str, allowed: bool) {
         self.with_env(|env, obj| {
             if let Ok(err) = env.new_string(error) {
                 let _ = env.call_method(
                     obj,
                     "onPrivacyScreenState",
-                    "(ZLjava/lang/String;Z)V",
+                    "(JZLjava/lang/String;Z)V",
                     &[
+                        JValue::Long(token as jlong),
                         JValue::Bool(if on { 1 } else { 0 }),
                         JValue::Object(&err),
                         JValue::Bool(if allowed { 1 } else { 0 }),
@@ -369,40 +410,41 @@ impl Callback for JniCallback {
         });
     }
 
-    fn on_vdisplay_pref(&self, _token: u64, pref_json: &str) {
+    fn on_vdisplay_pref(&self, token: u64, pref_json: &str) {
         self.with_env(|env, obj| {
             if let Ok(js) = env.new_string(pref_json) {
                 let _ = env.call_method(
                     obj,
                     "onVdisplayPref",
-                    "(Ljava/lang/String;)V",
-                    &[JValue::Object(&js)],
+                    "(JLjava/lang/String;)V",
+                    &[JValue::Long(token as jlong), JValue::Object(&js)],
                 );
             }
         });
     }
 
-    fn on_audio_state(&self, _token: u64, audio_json: &str) {
+    fn on_audio_state(&self, token: u64, audio_json: &str) {
         self.with_env(|env, obj| {
             if let Ok(js) = env.new_string(audio_json) {
                 let _ = env.call_method(
                     obj,
                     "onAudioState",
-                    "(Ljava/lang/String;)V",
-                    &[JValue::Object(&js)],
+                    "(JLjava/lang/String;)V",
+                    &[JValue::Long(token as jlong), JValue::Object(&js)],
                 );
             }
         });
     }
 
-    fn on_audio_pcm(&self, _token: u64, sample_rate: i32, channels: i32, pcm16: &[u8]) {
+    fn on_audio_pcm(&self, token: u64, sample_rate: i32, channels: i32, pcm16: &[u8]) {
         self.with_env(|env, obj| {
             if let Ok(arr) = env.byte_array_from_slice(pcm16) {
                 let _ = env.call_method(
                     obj,
                     "onAudioPcm",
-                    "(II[B)V",
+                    "(JII[B)V",
                     &[
+                        JValue::Long(token as jlong),
                         JValue::Int(sample_rate),
                         JValue::Int(channels),
                         JValue::Object(&arr),
@@ -413,20 +455,23 @@ impl Callback for JniCallback {
         });
     }
 
-    fn on_route_changed(&self, _token: u64, relay_only: bool) {
+    fn on_route_changed(&self, token: u64, relay_only: bool) {
         self.with_env(|env, obj| {
             let _ = env.call_method(
                 obj,
                 "onRouteChanged",
-                "(Z)V",
-                &[JValue::Bool(if relay_only { 1 } else { 0 })],
+                "(JZ)V",
+                &[
+                    JValue::Long(token as jlong),
+                    JValue::Bool(if relay_only { 1 } else { 0 }),
+                ],
             );
         });
     }
 
     fn on_video_frame(
         &self,
-        _token: u64,
+        token: u64,
         codec: i32,
         key: bool,
         width: i32,
@@ -439,8 +484,9 @@ impl Callback for JniCallback {
                 let _ = env.call_method(
                     obj,
                     "onVideoFrame",
-                    "(IZIIJ[B)V",
+                    "(JIZIIJ[B)V",
                     &[
+                        JValue::Long(token as jlong),
                         JValue::Int(codec),
                         JValue::Bool(if key { 1 } else { 0 }),
                         JValue::Int(width),

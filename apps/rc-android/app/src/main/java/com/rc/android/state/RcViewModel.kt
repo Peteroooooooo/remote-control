@@ -1360,7 +1360,8 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    override fun onSessionState(state: String, message: String) {
+    override fun onSessionState(sessionToken: Long, state: String, message: String) {
+        if (sessionGen.get() != sessionToken) return
         val phase = when (state) {
             "connecting" -> SessionPhase.Connecting
             "waiting_consent" -> SessionPhase.WaitingConsent
@@ -1413,7 +1414,8 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    override fun onStreamInfo(width: Int, height: Int, encoder: String, fps: Int, maxKbps: Int) {
+    override fun onStreamInfo(sessionToken: Long, width: Int, height: Int, encoder: String, fps: Int, maxKbps: Int) {
+        if (sessionGen.get() != sessionToken) return
         decoder.onStreamInfo()
         _ui.update { st ->
             // Once video is live, let VideoDecoder.onOutputSizeChanged drive rendered width/height
@@ -1433,7 +1435,8 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    override fun onMonitors(monitorsJson: String, currentIndex: Int) {
+    override fun onMonitors(sessionToken: Long, monitorsJson: String, currentIndex: Int) {
+        if (sessionGen.get() != sessionToken) return
         val arr = runCatching { JSONArray(monitorsJson) }.getOrNull() ?: return
         val list = ArrayList<MonitorInfo>(arr.length())
         for (i in 0 until arr.length()) {
@@ -1476,7 +1479,8 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    override fun onWindows(windowsJson: String) {
+    override fun onWindows(sessionToken: Long, windowsJson: String) {
+        if (sessionGen.get() != sessionToken) return
         val arr = runCatching { JSONArray(windowsJson) }.getOrNull() ?: return
         val list = ArrayList<RunningWindowItem>(arr.length())
         for (i in 0 until arr.length()) {
@@ -1512,18 +1516,17 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    override fun onAppIcon(appKey: String, pngBytes: ByteArray) {
-        if (pngBytes.isEmpty()) return
-        val gen = sessionGen.get()
+    override fun onAppIcon(sessionToken: Long, appKey: String, pngBytes: ByteArray) {
+        if (pngBytes.isEmpty() || sessionGen.get() != sessionToken) return
         imageExecutor.execute {
-            if (sessionGen.get() != gen || _ui.value.activeDevice == null) return@execute
+            if (sessionGen.get() != sessionToken || _ui.value.activeDevice == null) return@execute
             val rawBmp = runCatching {
                 BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)
             }.getOrNull() ?: return@execute
             val imgBmp = rawBmp.asImageBitmap()
             val dockAsset = runCatching { DockIconNormalizer.normalize(rawBmp) }.getOrNull()
             _ui.update { st ->
-                if (sessionGen.get() != gen || st.activeDevice == null || st.layer == AppLayer.Devices) {
+                if (sessionGen.get() != sessionToken || st.activeDevice == null || st.layer == AppLayer.Devices) {
                     st
                 } else {
                     st.copy(
@@ -1535,16 +1538,15 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    override fun onWindowThumb(hwnd: Long, pngBytes: ByteArray) {
-        if (pngBytes.isEmpty()) return
-        val gen = sessionGen.get()
+    override fun onWindowThumb(sessionToken: Long, hwnd: Long, pngBytes: ByteArray) {
+        if (pngBytes.isEmpty() || sessionGen.get() != sessionToken) return
         imageExecutor.execute {
-            if (sessionGen.get() != gen || _ui.value.activeDevice == null) return@execute
+            if (sessionGen.get() != sessionToken || _ui.value.activeDevice == null) return@execute
             val bmp = runCatching {
                 BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)?.asImageBitmap()
             }.getOrNull() ?: return@execute
             _ui.update { st ->
-                if (sessionGen.get() != gen || st.activeDevice == null || st.layer == AppLayer.Devices) {
+                if (sessionGen.get() != sessionToken || st.activeDevice == null || st.layer == AppLayer.Devices) {
                     st
                 } else {
                     st.copy(windowThumbs = st.windowThumbs + (hwnd to bmp))
@@ -1553,11 +1555,13 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    override fun onStats(fps: Int, kbps: Int, rttMs: Int, pathKind: String) {
+    override fun onStats(sessionToken: Long, fps: Int, kbps: Int, rttMs: Int, pathKind: String) {
+        if (sessionGen.get() != sessionToken) return
         _liveStats.value = LiveStats(fps = fps, kbps = kbps, rttMs = rttMs, pathKind = pathKind)
     }
 
-    override fun onHint(code: Int, message: String) {
+    override fun onHint(sessionToken: Long, code: Int, message: String) {
+        if (sessionGen.get() != sessionToken) return
         _ui.update { st ->
             val cleared = code != HINT_NO_DISPLAY
             val next = st.copy(
@@ -1571,13 +1575,15 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    override fun onNotice(message: String) {
+    override fun onNotice(sessionToken: Long, message: String) {
+        if (sessionToken != 0L && sessionGen.get() != sessionToken) return
         if (message.isNotEmpty()) {
             mainHandler.post { showToast(message) }
         }
     }
 
     override fun onCursorShape(
+        sessionToken: Long,
         id: Int,
         width: Int,
         height: Int,
@@ -1587,6 +1593,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         hotY: Int,
         rgba: ByteArray,
     ) {
+        if (sessionGen.get() != sessionToken) return
         if (width <= 0 || height <= 0 || rgba.size < width * height * 4) return
         val effectiveDispW = if (dispWidth > 0) dispWidth else width
         val effectiveDispH = if (dispHeight > 0) dispHeight else height
@@ -1618,7 +1625,8 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    override fun onCursorUse(id: Int) {
+    override fun onCursorUse(sessionToken: Long, id: Int) {
+        if (sessionGen.get() != sessionToken) return
         _ui.update { st ->
             st.copy(
                 currentCursorId = id,
@@ -1627,16 +1635,19 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    override fun onCursorHidden() {
+    override fun onCursorHidden(sessionToken: Long) {
+        if (sessionGen.get() != sessionToken) return
         _hostCursor.value = _hostCursor.value.copy(visible = false)
         _ui.update { it.copy(cursorVisible = false, cursorMetaKind = 0) }
     }
 
-    override fun onCursorMeta(kind: Int) {
+    override fun onCursorMeta(sessionToken: Long, kind: Int) {
+        if (sessionGen.get() != sessionToken) return
         _ui.update { it.copy(cursorMetaKind = kind) }
     }
 
-    override fun onCursorPos(visible: Boolean, x: Int, y: Int) {
+    override fun onCursorPos(sessionToken: Long, visible: Boolean, x: Int, y: Int) {
+        if (sessionGen.get() != sessionToken) return
         // Position precedes CursorUse/Shape on recovery. Store it immediately; visibility is a draw decision.
         _hostCursor.value = HostCursor(visible, x, y)
     }
@@ -1676,7 +1687,8 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    override fun onVdriverStatus(status: Int, error: String) {
+    override fun onVdriverStatus(sessionToken: Long, status: Int, error: String) {
+        if (sessionGen.get() != sessionToken) return
         _ui.update { st ->
             maybeAutoOpenNoDisplay(
                 st.copy(
@@ -1687,18 +1699,21 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    override fun onVdisplayError(message: String) {
+    override fun onVdisplayError(sessionToken: Long, message: String) {
+        if (sessionGen.get() != sessionToken) return
         if (message.isNotEmpty()) {
             _ui.update { it.copy(vdisplayError = message) }
             mainHandler.post { showToast(message) }
         }
     }
 
-    override fun onGamepadRumble(slot: Int, largeMotor: Int, smallMotor: Int) {
+    override fun onGamepadRumble(sessionToken: Long, slot: Int, largeMotor: Int, smallMotor: Int) {
+        if (sessionGen.get() != sessionToken) return
         gamepadController?.onRumble(slot, largeMotor, smallMotor)
     }
 
-    override fun onGamepadDriverStatus(status: Int, error: String) {
+    override fun onGamepadDriverStatus(sessionToken: Long, status: Int, error: String) {
+        if (sessionGen.get() != sessionToken) return
         val prevStatus = _ui.value.gamepadDriverStatus
         val strings = com.rc.android.ui.resolveRcStrings(_ui.value.appLanguage)
         _ui.update {
@@ -1725,7 +1740,8 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    override fun onPrivacyScreenState(on: Boolean, error: String, allowed: Boolean) {
+    override fun onPrivacyScreenState(sessionToken: Long, on: Boolean, error: String, allowed: Boolean) {
+        if (sessionGen.get() != sessionToken) return
         mainHandler.removeCallbacks(privacyTimeout)
         _ui.update { it.copy(privacyScreen = on, privacyAllowed = allowed, pendingPrivacy = null) }
         if (allowed) {
@@ -1737,7 +1753,8 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    override fun onVdisplayPref(prefJson: String) {
+    override fun onVdisplayPref(sessionToken: Long, prefJson: String) {
+        if (sessionGen.get() != sessionToken) return
         val o = runCatching { JSONObject(prefJson) }.getOrNull() ?: return
         val pref = VdisplayPref(
             lastDisplayId = o.optString("last_display_id"),
@@ -1758,10 +1775,10 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    override fun onRouteChanged(relayOnly: Boolean) {
-        val gen = sessionGen.get()
+    override fun onRouteChanged(sessionToken: Long, relayOnly: Boolean) {
+        if (sessionGen.get() != sessionToken) return
         mainHandler.post {
-            if (sessionGen.get() != gen) return@post
+            if (sessionGen.get() != sessionToken) return@post
             val st = _ui.value
             val prev = st.quality
             if (prev.relayOnly != relayOnly) {
@@ -1776,6 +1793,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     override fun onVideoFrame(
+        sessionToken: Long,
         codec: Int,
         key: Boolean,
         width: Int,
@@ -1783,12 +1801,14 @@ class RcViewModel : ViewModel(), NativeCallback {
         hostUs: Long,
         data: ByteArray,
     ) {
+        if (sessionGen.get() != sessionToken) return
         // The shown size follows the decoder (onOutputSizeChanged), not the
         // packet, so a new monitor's aspect never stretches the old picture.
         decoder.submitFrame(codec, key, width, height, data)
     }
 
-    override fun onAudioState(audioJson: String) {
+    override fun onAudioState(sessionToken: Long, audioJson: String) {
+        if (sessionGen.get() != sessionToken) return
         val o = runCatching { JSONObject(audioJson) }.getOrNull() ?: return
         val enabled = o.optBoolean("enabled", true)
         val volume = o.optInt("volume", 100).coerceIn(0, 100)
@@ -1814,7 +1834,8 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    override fun onAudioPcm(sampleRate: Int, channels: Int, pcm16: ByteArray) {
+    override fun onAudioPcm(sessionToken: Long, sampleRate: Int, channels: Int, pcm16: ByteArray) {
+        if (sessionGen.get() != sessionToken) return
         val st = _ui.value
         if (appInForeground &&
             st.sessionPhase == SessionPhase.Connected &&
