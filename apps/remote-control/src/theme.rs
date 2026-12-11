@@ -88,10 +88,20 @@ pub fn set_icon(hwnd: HWND) {
 
 /// Whether the lobby's window has the system's acrylic backdrop attached.
 static BACKDROP: AtomicBool = AtomicBool::new(false);
+/// Whether the lobby's active DXGI swap chain preserves alpha for DWM glass
+/// (`Sequential` = true, `FlipDiscard` with `DXGI_ALPHA_MODE_IGNORE` = false).
+static LOBBY_SWAP_ALPHA: AtomicBool = AtomicBool::new(true);
 /// Whether Windows' system-wide "Transparency effects" toggle is on
 /// (`Personalize\EnableTransparency`). Read once and again on `WM_SETTINGCHANGE`.
 static SYS_TRANSPARENCY: AtomicBool = AtomicBool::new(true);
 static SYS_TRANSPARENCY_READ: Once = Once::new();
+
+/// Updates whether the lobby's swap chain can composite alpha onto the DWM
+/// acrylic backdrop. When false, [`glass`] returns false so the lobby paints
+/// its opaque `solid` surface instead of premultiplied low-alpha RGB.
+pub fn set_lobby_swap_alpha(enabled: bool) {
+    LOBBY_SWAP_ALPHA.store(enabled, Ordering::Relaxed);
+}
 
 /// Whether the lobby window has `DWMSBT_TRANSIENTWINDOW` attached (regardless
 /// of whether Windows' transparency effects toggle is currently enabled).
@@ -122,10 +132,11 @@ fn read_system_transparency() -> bool {
 }
 
 /// Whether the lobby's window currently shows the system's translucent acrylic
-/// backdrop; when false (older Windows, failed DWM call, or Windows'
-/// "Transparency effects" disabled), the lobby paints its opaque `solid` surface.
+/// backdrop; when false (older Windows, failed DWM call, Windows'
+/// "Transparency effects" disabled, or an opaque `FlipDiscard` swap chain),
+/// the lobby paints its opaque `solid` surface.
 pub fn glass() -> bool {
-    has_backdrop() && transparency_enabled()
+    has_backdrop() && transparency_enabled() && LOBBY_SWAP_ALPHA.load(Ordering::Relaxed)
 }
 
 fn win_build() -> u32 {
