@@ -3549,7 +3549,7 @@ fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &Pal)
                 text: if look.privacy_screen {
                     tr("断开后自动锁屏（隐私屏已强制开启）", "Auto-lock on disconnect (forced by privacy)")
                 } else {
-                    tr("断开后自动锁屏", "Auto-lock on disconnect")
+                    tr("断开后自动锁屏（不开隐私屏也生效）", "Auto-lock on disconnect (even without privacy)")
                 }
                 .into(),
                 color: if look.privacy_screen { pal.text3 } else { pal.text2 },

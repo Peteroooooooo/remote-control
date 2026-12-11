@@ -1063,6 +1063,7 @@ impl Renderer {
         let size = (size.0.max(1), size.1.max(1));
         let swap_mode = SwapMode::Sequential;
         let gpu = create_gpu_core(hwnd, size, swap_mode)?;
+        theme::set_lobby_swap_alpha(swap_mode == SwapMode::Sequential);
         Ok(Self {
             hwnd,
             size,
@@ -1103,6 +1104,7 @@ impl Renderer {
         self.gpu.swap = Some(swap);
         self.gpu.rtv = Some(rtv);
         self.swap_mode = mode;
+        theme::set_lobby_swap_alpha(mode == SwapMode::Sequential);
         Ok(())
     }
 
