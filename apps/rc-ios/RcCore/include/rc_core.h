@@ -50,12 +50,14 @@ typedef struct RcCallbacks {
                            const uint8_t *data, size_t len);
     /// Optional. Interleaved signed PCM16, frames * channels samples, borrowed for the call.
     void (*on_audio_pcm)(void *ctx, uint64_t session_token, uint32_t sample_rate, uint8_t channels, const int16_t *pcm, size_t frames);
+    /// Optional. Remote clipboard payload from host (format: 1 = UTF-8 text, 2 = PNG image), borrowed for the call.
+    void (*on_clipboard)(void *ctx, uint64_t session_token, uint8_t format, const uint8_t *data, size_t len);
 } RcCallbacks;
 
 #ifdef __cplusplus
-static_assert(sizeof(RcCallbacks) == 24 * sizeof(void *), "Unexpected RcCallbacks layout");
+static_assert(sizeof(RcCallbacks) == 25 * sizeof(void *), "Unexpected RcCallbacks layout");
 #else
-_Static_assert(sizeof(RcCallbacks) == 24 * sizeof(void *), "Unexpected RcCallbacks layout");
+_Static_assert(sizeof(RcCallbacks) == 25 * sizeof(void *), "Unexpected RcCallbacks layout");
 #endif
 
 void rc_string_free(char *s);
@@ -138,6 +140,8 @@ void rc_send_wheel(int32_t delta, bool horizontal);
 void rc_send_key(int32_t scan, bool down);
 void rc_send_text(const char *text);
 void rc_release_all(void);
+/// Sends local clipboard data to the host (format: 1 = UTF-8 text, 2 = PNG image).
+void rc_send_clipboard(uint8_t format, const uint8_t *data, size_t len);
 
 void rc_remember_device(const char *id_hex);
 void rc_forget_device(const char *id_hex);

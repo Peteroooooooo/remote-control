@@ -1903,6 +1903,15 @@ impl Engine {
         }
     }
 
+    pub fn send_clipboard(&self, format: u8, data: Vec<u8>) {
+        if !crate::clipboard::validate_payload(format, data.len()) {
+            return;
+        }
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
+            s.send_clipboard(format, data);
+        }
+    }
+
     pub fn remember_device(&self, id_hex: &str) {
         let Ok(target) = id_hex.trim().parse::<EndpointId>() else {
             return;
