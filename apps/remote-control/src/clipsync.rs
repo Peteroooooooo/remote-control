@@ -24,7 +24,6 @@ use std::{
 };
 
 use anyhow::{Result, bail};
-use bytes::Bytes;
 use iroh::endpoint::{Connection, RecvStream};
 use tokio::{sync::mpsc, task::AbortHandle};
 
@@ -32,7 +31,7 @@ use crate::{
     clipboard::{Clipboard, Content, FORMAT_FILES, MAX_TRANSFER, Remote},
     clipfiles::{self, Source},
     log,
-    proto::{Msg, STREAM_AUDIO, STREAM_CLIPBOARD, STREAM_FILE},
+    proto::{Msg, STREAM_CLIPBOARD, STREAM_FILE},
 };
 
 /// Copies of files here whose files the other side may still read (a paste
@@ -103,8 +102,8 @@ pub struct ClipSync {
 
 impl ClipSync {
     /// Starts watching the local clipboard and serving pasted files without
-    /// claiming `conn.accept_uni()`. Pair with [`accept_uni_loop`] so audio
-    /// uni-streams still run even if the clipboard fails to start.
+    /// claiming `conn.accept_uni()`. Pair with [`crate::uni_demux::accept_uni_loop`]
+    /// so audio uni-streams still run even if the clipboard fails to start.
     pub fn start_clip(
         conn: &Connection,
         ctrl: mpsc::UnboundedSender<Msg>,
@@ -247,50 +246,18 @@ async fn send_one(conn: &Connection, seq: u32, seen: u32, format: u8, data: &[u8
     Ok(())
 }
 
-/// Accepts incoming unidirectional streams on `conn`, dispatching clipboard
-/// transfers to `clip` (when alive) and lossless audio frames to `audio_tx`.
-pub async fn accept_uni_loop(
-    conn: Connection,
+/// Handles an incoming `STREAM_CLIPBOARD` unidirectional stream.
+pub(crate) async fn handle_incoming_stream(
+    mut recv: RecvStream,
     clip: Option<Weak<ClipSync>>,
-    audio_tx: Option<mpsc::UnboundedSender<Bytes>>,
+    conn: Connection,
 ) {
-    loop {
-        let mut recv = tokio::select! {
-            _ = conn.closed() => break,
-            r = conn.accept_uni() => match r {
-                Ok(r) => r,
-                Err(_) => break,
-            },
-        };
-        let (clip, conn, audio_tx) = (clip.clone(), conn.clone(), audio_tx.clone());
-        tokio::spawn(async move {
-            let mut kind = [0u8; 1];
-            if recv.read_exact(&mut kind).await.is_err() {
-                return;
-            }
-            match kind[0] {
-                STREAM_CLIPBOARD => {
-                    let Some(sync) = clip.as_ref().and_then(Weak::upgrade) else {
-                        let _ = recv.stop(0u32.into());
-                        return;
-                    };
-                    if let Err(e) = receive_clipboard(recv, &sync, &conn).await {
-                        log!("clipboard: receive failed: {e:#}");
-                    }
-                }
-                STREAM_AUDIO => {
-                    if let Some(tx) = audio_tx {
-                        crate::audio::wasapi::recv_lossless_stream(recv, tx).await;
-                    } else {
-                        let _ = recv.stop(0u32.into());
-                    }
-                }
-                other => {
-                    let _ = recv.stop(0u32.into());
-                    log!("uni stream: unknown kind {other}");
-                }
-            }
-        });
+    let Some(sync) = clip.as_ref().and_then(Weak::upgrade) else {
+        let _ = recv.stop(0u32.into());
+        return;
+    };
+    if let Err(e) = receive_clipboard(recv, &sync, &conn).await {
+        log!("clipboard: receive failed: {e:#}");
     }
 }
 

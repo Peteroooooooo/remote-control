@@ -52,7 +52,7 @@ use super::codec::{
     CODEC_OPUS, CODEC_PCM24, Decoder, DownmixResampler, Encoder, FRAME_SAMPLES, MAX_PACKET_BYTES, PcmFormat,
     SAMPLE_RATE, SampleFmt, SilenceGate, decode_pcm24, encode_pcm24, normalize_lossless_rate,
 };
-use rc_proto::audio::{JitterCtrl, volume_gain};
+use rc_audio::{JitterCtrl, volume_gain};
 use crate::{log, proto::HOST_VOL_UNCHANGED};
 
 /// Maximum lossless audio frame payload size accepted over the uni-stream (64 KB).

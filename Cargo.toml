@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["apps/remote-control", "apps/rc-relay", "crates/rc-ident", "crates/rc-stream", "crates/rc-proto", "crates/rc-android", "crates/rc-ios", "spikes/nettest", "spikes/netshape"]
+members = ["apps/remote-control", "apps/rc-relay", "crates/rc-ident", "crates/rc-stream", "crates/rc-proto", "crates/rc-audio", "crates/rc-net", "crates/rc-node", "crates/rc-viewer", "crates/rc-mobile", "crates/rc-android", "crates/rc-ios", "spikes/nettest", "spikes/netshape"]
 exclude = ["vendor/iroh-relay", "vendor/iroh", "vendor/netdev", "vendor/netwatch"]
 
 [workspace.package]
@@ -26,6 +26,12 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.rc-proto]
+opt-level = 3
+
+[profile.release.package.rc-audio]
+opt-level = 3
+
+[profile.release.package.rc-net]
 opt-level = 3
 
 [profile.release.package.rc-ident]
@@ -71,6 +77,12 @@ opt-level = 3
 
 [profile.android-dist.package.rc-proto]
 opt-level = "s"
+
+[profile.android-dist.package.rc-audio]
+opt-level = 3
+
+[profile.android-dist.package.rc-net]
+opt-level = 3
 
 [profile.android-dist.package.iroh]
 opt-level = 3

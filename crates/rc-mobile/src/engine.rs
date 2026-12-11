@@ -18,16 +18,13 @@ use rc_ident::{
     conn_code::{ConnCode, Find},
     relay_code::RelayCode,
 };
-use rc_proto::{
-    audio::{SAMPLE_RATE, normalize_lossless_rate},
-    discovery,
-    proto::{
-        AudioCfg, EVENT_ASK, EVENT_FORGET, EVENT_NO, EVENT_NONE, EVENT_REMEMBER, FORM_PHONE,
-        FORM_TABLET, FORM_UNKNOWN, GamepadState, HOST_VOL_UNCHANGED, MEET_ALPN, Msg,
-        PLATFORM_ANDROID, REFUSE_CODE_EXPIRED, REFUSE_CODE_UNKNOWN, REFUSE_CODE_USED,
-        REFUSE_FORGOTTEN, REFUSE_UNKNOWN, THROTTLE_AWAY, VdisplayHello, VdisplaySpec, form_word,
-        normalize_form, MonitorDesc, VDISP_KIND_AUTO, WIN_WATCH_FULL, read_msg,
-    },
+use rc_audio::{SAMPLE_RATE, normalize_lossless_rate};
+use rc_net::{discovery, read_msg};
+use rc_proto::proto::{
+    AudioCfg, EVENT_ASK, EVENT_FORGET, EVENT_NO, EVENT_NONE, EVENT_REMEMBER, FORM_PHONE,
+    FORM_TABLET, FORM_UNKNOWN, GamepadState, HOST_VOL_UNCHANGED, MEET_ALPN, Msg,
+    PLATFORM_ANDROID, REFUSE_FORGOTTEN, REFUSE_UNKNOWN, THROTTLE_AWAY, VdisplayHello, VdisplaySpec, form_word,
+    normalize_form, MonitorDesc, VDISP_KIND_AUTO, WIN_WATCH_FULL,
 };
 use rc_relay::api::{Guest, Kind as GuestKind};
 use serde::Serialize;
@@ -37,10 +34,12 @@ use tokio::{
 };
 
 use crate::{
-    audio::AudioRuntime,
     net_util::{self, PathKind},
-    session::{ActiveSession, AudioHook, Callback, LobbyEndpoint, VdisplayHook},
     store::Store,
+};
+use rc_viewer::{
+    audio::AudioRuntime,
+    session::{ActiveSession, AudioHook, Callback, LobbyEndpoint, NetHook, PeerCandidates, VdisplayHook},
 };
 
 const LAN_SCAN_INTERVAL: Duration = Duration::from_millis(2500);
@@ -53,9 +52,8 @@ const KEEP_EVERY: Duration = Duration::from_secs(5);
 /// A new connection gets this long for its path through the relay to come up.
 const KEEP_OPEN: Duration = Duration::from_secs(10);
 /// After a keeper that did not get through, the next one waits this long,
-/// twice as long after each one more, up to `KEEP_WAIT_MAX`.
+/// twice as long after each one more, up to `rc_node::peer_book::KEEP_WAIT_MAX`.
 const KEEP_WAIT: Duration = Duration::from_secs(15);
-const KEEP_WAIT_MAX: Duration = Duration::from_secs(300);
 const KEEP_CONNECT_WAIT: Duration = Duration::from_secs(10);
 /// After this long in the background a control session ends (as if the user
 /// left it); until then the host only pauses the picture.
@@ -63,9 +61,6 @@ const BACKGROUND_LIMIT: Duration = Duration::from_secs(180);
 /// Stuck on a public relay without a direct path for this long: `Unreachable`
 /// (matching Windows `node::UNREACHABLE_AFTER`).
 const UNREACHABLE_AFTER: Duration = Duration::from_secs(10);
-/// Connected only through a public relay while the peer has a self-hosted relay:
-/// give direct hole-punching this long before redialing over the peer's relay.
-const RELAY_UPGRADE_AFTER: Duration = Duration::from_secs(3);
 /// Cooldown before closing a public-only lobby connection to redial over a
 /// newly available self-hosted relay.
 const RELAY_UPGRADE_COOLDOWN: Duration = Duration::from_secs(20);
@@ -75,28 +70,22 @@ const FALLBACK_EVERY: Duration = Duration::from_secs(5);
 const GUESTS_RETRY: Duration = Duration::from_secs(30);
 
 fn pairing_feedback(meet: Result<()>, has_direct: bool) -> Result<&'static str> {
-    match meet {
-        Ok(()) => Ok("连接码已识别，正在与对方握手…"),
-        Err(e) if e.is::<rc_relay::client::RelayUnreachable>() => {
-            if has_direct {
-                Ok("连接码已识别。中转未响应，正在尝试直连电脑…")
-            } else {
-                Err(anyhow!("连接码已识别，但中转未响应，也没有可用的直连地址。请让两台设备连同一 Wi-Fi，或检查中转网络后重试。"))
-            }
+    let mapped = meet.map_err(|e| {
+        if e.is::<rc_relay::client::RelayUnreachable>() {
+            rc_node::peer_book::PairingMeetError::RelayUnreachable
+        } else if e.downcast_ref::<rc_relay::api::Refusal>()
+            == Some(&rc_relay::api::Refusal::UnknownInvite)
+        {
+            rc_node::peer_book::PairingMeetError::UnknownInvite
+        } else {
+            rc_node::peer_book::PairingMeetError::Other(e)
         }
-        Err(e) if e.downcast_ref::<rc_relay::api::Refusal>() == Some(&rc_relay::api::Refusal::UnknownInvite) => {
-            Err(anyhow!("中转未找到有效邀请，连接码可能已用过或过期。请在电脑上生成新码。"))
-        }
-        Err(e) => Err(anyhow!("连接码已识别，但中转握手失败：{e:#}")),
-    }
+    });
+    rc_node::peer_book::pairing_feedback(mapped, has_direct)
 }
 
 /// Decides whether a lobby connection stuck on a public relay without a direct
-/// path should be closed and redialed over a self-hosted relay:
-/// - when the peer itself advertises a self-hosted relay, wait `RELAY_UPGRADE_AFTER`
-///   (3 s) for direct hole-punching before switching;
-/// - when only this phone has a self-hosted relay, wait `UNREACHABLE_AFTER` (10 s)
-///   so the peer's `keep_loop` has time to attach to it.
+/// path should be closed and redialed over a self-hosted relay.
 fn should_upgrade_public_relay(
     kind: PathKind,
     has_direct: bool,
@@ -105,16 +94,11 @@ fn should_upgrade_public_relay(
     own_has_self_hosted: bool,
     cooldown_ok: bool,
 ) -> bool {
-    if kind != PathKind::Public || has_direct || !cooldown_ok {
-        return false;
-    }
-    if peer_has_self_hosted {
-        elapsed >= RELAY_UPGRADE_AFTER
-    } else if own_has_self_hosted {
-        elapsed >= UNREACHABLE_AFTER
-    } else {
-        false
-    }
+    kind == PathKind::Public
+        && !has_direct
+        && cooldown_ok
+        && rc_node::policy::RelayUpgradePolicy::mobile()
+            .should_upgrade_public_relay(peer_has_self_hosted, own_has_self_hosted, elapsed)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -586,16 +570,6 @@ pub struct Engine {
     inner: Arc<Inner>,
 }
 
-fn refusal_text(reason: u8) -> String {
-    match reason {
-        REFUSE_FORGOTTEN => "对方已把这台手机从设备列表中删除".into(),
-        REFUSE_CODE_EXPIRED => "连接码已过期（超过 1 小时），请在电脑重新复制".into(),
-        REFUSE_CODE_USED => "连接码已被其他设备使用，请在电脑重新复制".into(),
-        REFUSE_CODE_UNKNOWN => "连接码无效或对方软件已重启，请重新复制".into(),
-        _ => "对方尚未认识这台手机".into(),
-    }
-}
-
 impl Engine {
     pub fn start(files_dir: PathBuf, device_name: String, cb: Arc<dyn Callback>) -> Result<Self> {
         Self::start_with_audio_allowed(files_dir, device_name, cb, true)
@@ -633,7 +607,7 @@ impl Engine {
         })?;
         let me = secret.public();
         let own_relays = store.own_relay_map_urls(&BTreeMap::new());
-        rc_proto::select::set_primary(store.primary_group().unwrap_or_default());
+        rc_net::select::set_primary(store.primary_group().unwrap_or_default());
 
         let mut initial_peers = BTreeMap::new();
         for d in &store.data.devices {
@@ -769,7 +743,7 @@ impl Engine {
             st.primary_group()
         };
         tracing::info!("primary relay: {}", group.as_ref().and_then(|g| g.first()).map_or_else(|| "none (best relay per connection)".to_string(), ToString::to_string));
-        rc_proto::select::set_primary(group.unwrap_or_default());
+        rc_net::select::set_primary(group.unwrap_or_default());
         redial_all(&self.inner);
         emit_devices(&self.inner);
     }
@@ -788,7 +762,7 @@ impl Engine {
         if !removed {
             return;
         }
-        rc_proto::select::set_primary(primary_group.unwrap_or_default());
+        rc_net::select::set_primary(primary_group.unwrap_or_default());
         emit_devices(&self.inner);
         let inner = self.inner.clone();
         self.rt.spawn(async move {
@@ -1391,7 +1365,7 @@ impl Engine {
         // Read again on every dial: after a network change the session redials
         // with the addresses and relay addresses that work on the new network.
         let weak = Arc::downgrade(&self.inner);
-        let candidates: crate::session::PeerCandidates = Arc::new(move || {
+        let candidates: PeerCandidates = Arc::new(move || {
             let Some(i) = weak.upgrade() else {
                 return (Vec::new(), Vec::new(), Vec::new());
             };
@@ -1404,7 +1378,7 @@ impl Engine {
                         .and_then(net_util::direct_addr);
                     let existing = p.candidate_addrs();
                     let addrs = if live.is_some() {
-                        rc_proto::net::merge_live_addrs(live, p.lan_addr(), &existing)
+                        rc_net::net::merge_live_addrs(live, p.lan_addr(), &existing)
                     } else {
                         existing
                     };
@@ -1429,6 +1403,16 @@ impl Engine {
                 tokio::spawn(async move { recheck_v6(&inner).await; });
             }
         };
+        let net = NetHook {
+            create_session_endpoint: Arc::new(|secret, own, extra, relay_only, token| {
+                Box::pin(async move {
+                    net_util::create_session_endpoint(secret, &own, &extra, relay_only, &token).await
+                })
+            }),
+            learn_relays: Arc::new(|relays| {
+                rc_relay::tls::learn_all(relays);
+            }),
+        };
         let sess = ActiveSession::start(
             self.inner.secret.clone(),
             target,
@@ -1441,6 +1425,7 @@ impl Engine {
             lobby,
             vdisplay,
             audio,
+            net,
             self.inner.cb.clone(),
             watch_windows,
             session_token,
@@ -2057,7 +2042,7 @@ impl Engine {
     }
 
     pub fn send_clipboard(&self, format: u8, data: Vec<u8>) {
-        if !crate::clipboard::validate_payload(format, data.len()) {
+        if !rc_viewer::clipboard::validate_payload(format, data.len()) {
             return;
         }
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
@@ -2455,10 +2440,6 @@ fn keeper_state(open: bool, through: bool, age: Duration) -> KeeperState {
     }
 }
 
-fn next_keep_wait(wait: Duration) -> Duration {
-    (wait * 2).min(KEEP_WAIT_MAX)
-}
-
 /// Parks while the app is in the background.
 /// Returns `Some(false)` if already foreground, `Some(true)` after waking from
 /// a background pause, or `None` if the watch channel closed.
@@ -2565,7 +2546,7 @@ async fn keep_loop(inner: Arc<Inner>) {
                     && p.keep_after.is_none_or(|t| now >= t)
                 {
                     p.keep_after = Some(now + p.keep_wait);
-                    p.keep_wait = next_keep_wait(p.keep_wait);
+                    p.keep_wait = rc_node::peer_book::keep_wait(p.keep_wait);
                     dial.push((*id, r));
                 }
             }
@@ -2721,7 +2702,7 @@ async fn fallback_loop(inner: Arc<Inner>) {
             let Ok((g, Some(at))) = res else { continue };
             any_up = true;
             let mut active = inner.relay_active.lock().unwrap();
-            if let Some(cur) = crate::store::active_url(&g, &active)
+            if let Some(cur) = rc_node::peer_book::active_url(&g, &active)
                 && cur != at
             {
                 tracing::info!("relay {}: switching endpoint address {cur} -> {at}", g[0]);
@@ -3508,7 +3489,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                 // The peer's relays may be pinned self-signed ones (`?rc-cert=`).
                 rc_relay::tls::learn_all(&relays);
                 tracing::info!("dialing {} ({} addresses, {} relays)", id.fmt_short(), addrs.len(), relays.len());
-                let outcome = rc_proto::net::connect_with_fallback(
+                let outcome = rc_net::net::connect_with_fallback(
                     &ep,
                     id,
                     &addrs,
@@ -3526,13 +3507,13 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                     );
                 }
                 match outcome.result {
-                    rc_proto::net::DialResult::Connected(c) => {
+                    rc_net::net::DialResult::Connected(c) => {
                         own = Some(c.stable_id());
                         c
                     }
                     other => {
                         match other {
-                            rc_proto::net::DialResult::Failed(e) => tracing::info!("{} not reached: {e:#}", id.fmt_short()),
+                            rc_net::net::DialResult::Failed(e) => tracing::info!("{} not reached: {e:#}", id.fmt_short()),
                             _ => tracing::info!("{} not reached within {} s", id.fmt_short(), MEET_TIMEOUT.as_secs()),
                         }
                         let wait = {
@@ -3843,7 +3824,11 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                 }
             }
             Ok(Msg::MeetRefuse { reason }) => {
-                tracing::info!("{} refused the hello: {}", id.fmt_short(), refusal_text(reason));
+                tracing::info!(
+                    "{} refused the hello: {}",
+                    id.fmt_short(),
+                    rc_node::peer_book::refusal_text(reason)
+                );
                 conn.close(0u32.into(), b"refused");
                 if event == EVENT_FORGET {
                     forget_peer_local(&inner, &id, None);
@@ -3879,7 +3864,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                     };
                     forget_peer_local(&inner, &id, notice);
                 }
-                let text = refusal_text(reason);
+                let text = rc_node::peer_book::refusal_text(reason).to_string();
                 let wait = {
                     let mut peers = inner.peers.lock().unwrap();
                     match peers.get_mut(&id) {
@@ -4203,7 +4188,7 @@ mod keep_tests {
         let mut w = KEEP_WAIT;
         let mut seen = vec![w.as_secs()];
         for _ in 0..6 {
-            w = next_keep_wait(w);
+            w = rc_node::peer_book::keep_wait(w);
             seen.push(w.as_secs());
         }
         assert_eq!(seen, [15, 30, 60, 120, 240, 300, 300]);

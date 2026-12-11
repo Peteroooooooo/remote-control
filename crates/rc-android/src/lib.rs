@@ -1,13 +1,5 @@
 //! JNI entrypoints for the Android controller app (`com.rc.android.nativebridge.RcNative`).
 
-mod audio;
-pub mod clipboard;
-pub mod doctor;
-pub mod engine;
-mod net_util;
-pub mod session;
-mod store;
-
 use std::{
     net::Ipv4Addr,
     path::PathBuf,
@@ -20,7 +12,11 @@ use jni::{
     sys::{jboolean, jint, jlong, jstring},
 };
 
-use crate::{engine::Engine, session::Callback};
+use rc_mobile::{
+    doctor,
+    engine::{self, Engine},
+};
+use rc_viewer::session::Callback;
 
 static ENGINE: OnceLock<Mutex<Option<Arc<Engine>>>> = OnceLock::new();
 

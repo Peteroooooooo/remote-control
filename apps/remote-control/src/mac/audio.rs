@@ -1,7 +1,7 @@
 //! macOS: system sound capture (ScreenCaptureKit), the host speaker's volume
 //! (CoreAudio) and the viewer's playback (the default output audio unit), with
 //! the same API as `audio/wasapi.rs`. Packets, jitter handling, codecs and
-//! the wire format are shared with Windows (`codec`, `red`, `rc_proto::audio`).
+//! the wire format are shared with Windows (`codec`, `red`, `rc_audio`).
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -17,7 +17,7 @@ use std::{
 use anyhow::{Result, bail};
 use bytes::Bytes;
 use iroh::endpoint::RecvStream;
-use rc_proto::audio::{JitterCtrl, volume_gain};
+use rc_audio::{JitterCtrl, volume_gain};
 use rc_stream::wire::{T_AUDIO, T_AUDIO_PCM24};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, error::TryRecvError};
 

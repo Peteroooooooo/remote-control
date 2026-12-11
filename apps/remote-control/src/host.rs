@@ -1011,7 +1011,7 @@ async fn stream(
         let clip = ClipSync::start_clip(conn, wtx.clone(), true, service)
             .inspect_err(|e| log!("clipboard sharing off: {e:#}"))
             .ok();
-        tokio::spawn(crate::clipsync::accept_uni_loop(conn.clone(), clip.as_ref().map(Arc::downgrade), None));
+        tokio::spawn(crate::uni_demux::accept_uni_loop(conn.clone(), clip.as_ref().map(Arc::downgrade), None));
         clip
     } else {
         None
@@ -1759,7 +1759,7 @@ async fn control_loop(
                         if supports_vdisplay_memory
                             && let Some(info) = closed
                             && info.kind == DisplayKind::Temporary
-                            && matches!(&info.source, crate::vdisplay::DisplaySource::Remote { peer_id: owner, .. } if owner == &peer_id)
+                            && matches!(&info.source, crate::vdisplay::DisplaySource::Remote { peer_id: owner, .. } if owner == peer_id)
                         {
                             let _ = wtx.send(Msg::VdisplayMemory(crate::proto::VdisplayMemoryEvent::Closed {
                                 id: info.id,

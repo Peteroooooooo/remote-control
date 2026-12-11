@@ -15,11 +15,11 @@ use std::{
     sync::{Arc, Mutex, OnceLock, RwLock},
 };
 
-use rc_android::{
+use rc_mobile::{
     doctor::{AndroidNetInfo, DoctorReport, Level},
     engine::{Engine, PasteResult},
-    session::Callback,
 };
+use rc_viewer::session::Callback;
 
 /// Callback table filled in by the app. `ctx` is handed back unchanged to every function.
 /// All function pointers except the optional ones (`Option`: audio, clipboard, host Mac) must be non-null.
@@ -560,7 +560,7 @@ fn retitle_report(mut report: DoctorReport, platform: &str) -> DoctorReport {
 }
 
 /// Read-only network check. Blocks for a few seconds: never call it on the main thread or on a
-/// queue that carries input. `net_info_json` uses the fields of `rc_android::doctor::AndroidNetInfo`
+/// queue that carries input. `net_info_json` uses the fields of `rc_mobile::doctor::AndroidNetInfo`
 /// (`android_version` carries the iOS version); `platform` is "iOS" or "iPadOS". Returns the
 /// report as JSON `{ok, level, summary, elapsed_ms, checks: [{id, level, title, value, detail}],
 /// plain_text}`; free it with [`rc_string_free`].
@@ -878,7 +878,7 @@ pub extern "C" fn rc_release_all() {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rc_send_clipboard(format: u8, data: *const u8, len: usize) {
     ffi(|| (), || {
-        if data.is_null() || !rc_android::clipboard::validate_payload(format, len) {
+        if data.is_null() || !rc_viewer::clipboard::validate_payload(format, len) {
             return;
         }
         let payload = unsafe { std::slice::from_raw_parts(data, len) }.to_vec();

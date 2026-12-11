@@ -17,8 +17,8 @@ use iroh::{
 use rc_proto::proto::{ALPN, MEET_ALPN};
 
 // The public relays, the transport settings and the path checks the Windows app uses too.
-pub use rc_proto::net::*;
-pub use rc_proto::select::same_relay;
+pub use rc_net::net::*;
+pub use rc_net::select::same_relay;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PathKind {
@@ -39,9 +39,9 @@ impl PathKind {
     }
 }
 
-/// The path selector shared with the Windows host (`rc_proto::select`).
-fn selector() -> Arc<rc_proto::select::Prefer> {
-    Arc::new(rc_proto::select::Prefer::new(|u| public_index(u).is_some()))
+/// The path selector shared with the Windows host (`rc_net::select`).
+fn selector() -> Arc<rc_net::select::Prefer> {
+    Arc::new(rc_net::select::Prefer::new(|u| public_index(u).is_some()))
 }
 
 pub fn has_self_hosted_relay(own: &[RelayUrl], extra: &[RelayUrl]) -> bool {
@@ -57,7 +57,7 @@ pub fn self_hosted_relays(own: &[RelayUrl], extra: &[RelayUrl]) -> Vec<RelayUrl>
             out.push(u.clone());
         }
     }
-    let primary = rc_proto::select::primary();
+    let primary = rc_net::select::primary();
     let only: Vec<RelayUrl> = out.iter().filter(|u| primary.iter().any(|p| same_relay(p, u))).cloned().collect();
     if only.is_empty() { out } else { only }
 }

@@ -4329,22 +4329,24 @@ version = "1.2.13"
 dependencies = [
  "android_logger",
  "anyhow",
- "bytes",
  "iroh",
- "iroh-base",
- "iroh-relay",
  "jni 0.21.1",
  "libc",
  "log",
- "rc-ident",
+ "rc-mobile",
  "rc-proto",
- "rc-relay",
- "rc-stream",
- "reqwest",
- "serde",
+ "rc-viewer",
  "serde_json",
- "tokio",
- "tracing",
+]
+
+[[package]]
+name = "rc-audio"
+version = "1.2.13"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "rc-stream",
+ "rusty-opus",
 ]
 
 [[package]]
@@ -4362,7 +4364,62 @@ version = "1.2.13"
 dependencies = [
  "anyhow",
  "libc",
- "rc-android",
+ "rc-mobile",
+ "rc-viewer",
+ "serde_json",
+]
+
+[[package]]
+name = "rc-mobile"
+version = "1.2.13"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "iroh",
+ "iroh-base",
+ "iroh-relay",
+ "libc",
+ "rc-audio",
+ "rc-ident",
+ "rc-net",
+ "rc-node",
+ "rc-proto",
+ "rc-relay",
+ "rc-stream",
+ "rc-viewer",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "rc-net"
+version = "1.2.13"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "iroh",
+ "iroh-base",
+ "noq-proto",
+ "rc-proto",
+ "rc-stream",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "rc-node"
+version = "1.2.13"
+dependencies = [
+ "anyhow",
+ "iroh-base",
+ "rc-ident",
+ "rc-net",
+ "rc-proto",
+ "serde",
  "serde_json",
 ]
 
@@ -4372,12 +4429,8 @@ version = "1.2.13"
 dependencies = [
  "anyhow",
  "bytes",
- "iroh",
- "iroh-base",
- "noq-proto",
  "rc-stream",
- "rusty-opus",
- "tokio",
+ "serde_json",
 ]
 
 [[package]]
@@ -4416,6 +4469,25 @@ name = "rc-stream"
 version = "1.2.13"
 dependencies = [
  "reed-solomon-simd",
+]
+
+[[package]]
+name = "rc-viewer"
+version = "1.2.13"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "iroh",
+ "iroh-base",
+ "rc-audio",
+ "rc-ident",
+ "rc-net",
+ "rc-proto",
+ "rc-stream",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -4568,7 +4640,10 @@ dependencies = [
  "png 0.17.16",
  "pollster",
  "raw-window-handle",
+ "rc-audio",
  "rc-ident",
+ "rc-net",
+ "rc-node",
  "rc-proto",
  "rc-relay",
  "rc-stream",

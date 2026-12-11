@@ -32,8 +32,10 @@ noq-proto = { version = "1.4.0", default-features = false }
 png = "0.17"
 # The lobby window's HWND, to colour its frame; the version eframe uses.
 raw-window-handle = "0.6"
+rc-audio = { path = "../../crates/rc-audio" }
 rc-ident = { path = "../../crates/rc-ident" }
-# The path selector shared with Android.
+rc-net = { path = "../../crates/rc-net" }
+rc-node = { path = "../../crates/rc-node" }
 rc-proto = { path = "../../crates/rc-proto" }
 # Claiming the own relay and asking it for a code for another computer.
 rc-relay = { path = "../rc-relay", default-features = false }

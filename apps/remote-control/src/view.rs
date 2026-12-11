@@ -1060,15 +1060,15 @@ impl Link {
 
     fn own_with_primary(&self, primary: &[RelayUrl]) -> Vec<RelayUrl> {
         let own: Vec<RelayUrl> = self.via.iter().filter(|u| net::public_index(u).is_none()).cloned().collect();
-        let only: Vec<RelayUrl> = own.iter().filter(|u| primary.iter().any(|p| rc_proto::select::same_relay(p, u))).cloned().collect();
+        let only: Vec<RelayUrl> = own.iter().filter(|u| primary.iter().any(|p| rc_net::select::same_relay(p, u))).cloned().collect();
         if only.is_empty() { own } else { only }
     }
 
     /// The self-hosted relays to the host: what 只走中转 goes through (a
-    /// public relay carries no session, see `rc_proto::select`). With a
+    /// public relay carries no session, see `rc_net::select`). With a
     /// primary relay set and offered by the host, only that one.
     fn own(&self) -> Vec<RelayUrl> {
-        let primary = rc_proto::select::primary();
+        let primary = rc_net::select::primary();
         self.own_with_primary(&primary)
     }
 
@@ -1084,7 +1084,7 @@ impl Link {
     }
 
     fn dial_parts(&self, relay_only: bool) -> (Vec<SocketAddr>, Vec<RelayUrl>) {
-        let primary = rc_proto::select::primary();
+        let primary = rc_net::select::primary();
         self.dial_parts_with_primary(relay_only, &primary)
     }
 
@@ -1094,7 +1094,7 @@ impl Link {
     }
 
     fn dial_target(&self, relay_only: bool) -> EndpointAddr {
-        let primary = rc_proto::select::primary();
+        let primary = rc_net::select::primary();
         self.dial_target_with_primary(relay_only, &primary)
     }
 
@@ -1211,7 +1211,7 @@ const RELAY_TRY: Duration = Duration::from_secs(10);
 
 /// 只走中转 with a primary relay: a test of that relay, which stays on it.
 fn testing_relay() -> bool {
-    !rc_proto::select::primary().is_empty()
+    !rc_net::select::primary().is_empty()
 }
 
 fn notify_clear_addrs(from_lobby: bool, id: EndpointId) {
@@ -2145,7 +2145,7 @@ fn run_connected(
                 }
             };
             let u_handle = rt
-                .spawn(crate::clipsync::accept_uni_loop(
+                .spawn(crate::uni_demux::accept_uni_loop(
                     conn.clone(),
                     clip.as_ref().map(Arc::downgrade),
                     primary.then(|| audio_tx.clone()),
@@ -2576,7 +2576,7 @@ fn run_connected(
                             None
                         }
                     }};
-                    let new_uni = tokio::spawn(crate::clipsync::accept_uni_loop(
+                    let new_uni = tokio::spawn(crate::uni_demux::accept_uni_loop(
                         new_conn.clone(),
                         new_clip.as_ref().map(Arc::downgrade),
                         primary.then(|| audio_tx.clone()),
