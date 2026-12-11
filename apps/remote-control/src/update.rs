@@ -298,6 +298,17 @@ impl Drop for UpdateLock {
     }
 }
 
+#[cfg(windows)]
+fn is_user_admin() -> bool {
+    unsafe { windows::Win32::UI::Shell::IsUserAnAdmin() }.as_bool()
+}
+
+#[cfg(not(windows))]
+fn is_user_admin() -> bool {
+    false
+}
+
+#[cfg(windows)]
 fn acquire_update_lock() -> Result<UpdateLock> {
     use std::sync::mpsc;
     use windows::{
@@ -355,12 +366,18 @@ fn acquire_update_lock() -> Result<UpdateLock> {
     }
 }
 
+#[cfg(not(windows))]
+fn acquire_update_lock() -> Result<UpdateLock> {
+    Ok(UpdateLock { release: None, holder: None })
+}
+
 fn protected_staging_dir() -> PathBuf {
     crate::service::old_install_dir().join("update-staging")
 }
 
 /// Ensures `dir` exists and restricts its DACL to SYSTEM and Administrators so
 /// an unprivileged local process cannot tamper with a SYSTEM-staged update.
+#[cfg(windows)]
 fn ensure_protected_staging_dir() -> Result<PathBuf> {
     use windows::{
         Win32::{
@@ -416,8 +433,15 @@ fn ensure_protected_staging_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
+#[cfg(not(windows))]
+fn ensure_protected_staging_dir() -> Result<PathBuf> {
+    let dir = protected_staging_dir();
+    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    Ok(dir)
+}
+
 fn staging_path_for(sha256: &str) -> Result<PathBuf> {
-    if crate::install::current_process_is_system() || unsafe { windows::Win32::UI::Shell::IsUserAnAdmin() }.as_bool() {
+    if crate::install::current_process_is_system() || is_user_admin() {
         let dir = ensure_protected_staging_dir()?;
         return Ok(dir.join(format!("remote-control-{sha256}.new.exe")));
     }
@@ -679,6 +703,7 @@ fn file_sha256(path: &Path) -> io::Result<String> {
     Ok(encode_hex(&sum.finalize()))
 }
 
+#[cfg(windows)]
 fn replace_file_atomic(target: &Path, replacement: &Path, backup: Option<&Path>) -> io::Result<()> {
     use windows::{
         Win32::Storage::FileSystem::{REPLACE_FILE_FLAGS, ReplaceFileW},
@@ -691,6 +716,16 @@ fn replace_file_atomic(target: &Path, replacement: &Path, backup: Option<&Path>)
             backup.as_ref().map_or(PCWSTR::null(), |b| PCWSTR(b.as_ptr())), REPLACE_FILE_FLAGS(0), None, None,
         ).map_err(|e| io::Error::from_raw_os_error(e.code().0 & 0xffff))
     }
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomic(target: &Path, replacement: &Path, backup: Option<&Path>) -> io::Result<()> {
+    if let Some(backup) = backup
+        && target.exists()
+    {
+        std::fs::copy(target, backup)?;
+    }
+    std::fs::rename(replacement, target)
 }
 
 // ReplaceFileW error 1177 can leave the original under the backup name and no target.
@@ -868,7 +903,7 @@ fn verify_service_image(pid: u32, target: &Path) -> Result<()> {
         return Ok(());
     }
     let privileged = crate::install::current_process_is_system()
-        || unsafe { windows::Win32::UI::Shell::IsUserAnAdmin() }.as_bool();
+        || is_user_admin();
     if privileged {
         bail!("cannot verify running service image for PID {pid}");
     }
@@ -1070,7 +1105,7 @@ pub fn apply_update(args: ApplyUpdateArgs) -> Result<()> {
     })();
     if let Err(e) = stage {
         let _ = std::fs::remove_file(&tmp);
-        if !system && !args.elevated && !unsafe { windows::Win32::UI::Shell::IsUserAnAdmin() }.as_bool() && e.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied) {
+        if !system && !args.elevated && !is_user_admin() && e.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied) {
             drop(_lock);
             run_elevated_update(&target)?;
             let actual = verify_binary_runnable(&target, None)?.context("updated version unknown")?;
@@ -1195,7 +1230,7 @@ pub fn cleanup_stale_files() {
             let _ = std::fs::remove_file(candidate);
         }
     }
-    let staging = if crate::install::current_process_is_system() || unsafe { windows::Win32::UI::Shell::IsUserAnAdmin() }.as_bool() {
+    let staging = if crate::install::current_process_is_system() || is_user_admin() {
         protected_staging_dir()
     } else {
         std::env::temp_dir().join("remote-control-updates")

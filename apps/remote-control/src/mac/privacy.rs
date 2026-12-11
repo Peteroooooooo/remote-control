@@ -82,6 +82,11 @@ pub(crate) fn should_cancel_grace(owner_peer: &str, connected_peer: &str) -> boo
 pub(crate) enum PrivacyRequest {
     Manual,
     Automatic,
+    AutomaticReuseOnly,
+}
+
+pub(crate) fn confirmed_headless(_vd: Option<&VirtualDisplayManager>) -> Result<bool> {
+    Ok(false)
 }
 
 /// A saved custom size without permission to auto-create a headless display
@@ -223,8 +228,31 @@ impl PrivacyController {
         _old: &str,
         _target: &crate::proto::MonitorDesc,
         _bound: &Arc<AtomicBool>,
+        _for_close: bool,
     ) -> Result<bool> {
         Err(crate::monitors::DisplayUnavailable.into())
+    }
+
+    pub(crate) fn recover_local_layout(&self) -> Result<()> {
+        Ok(())
+    }
+
+    pub(crate) fn create_local_display(
+        &self,
+        _vd: &VirtualDisplayManager,
+        _w: u16,
+        _h: u16,
+        _hz: u16,
+    ) -> Result<VirtualDisplayInfo> {
+        Err(no_virtual_displays())
+    }
+
+    pub(crate) fn close_local_display(
+        &self,
+        _vd: &VirtualDisplayManager,
+        _id: &str,
+    ) -> Result<VirtualDisplayInfo> {
+        Err(no_virtual_displays())
     }
 
     pub(crate) fn restore_remembered_displays(

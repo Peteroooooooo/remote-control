@@ -134,3 +134,27 @@ pub fn status() -> Result<()> {
     println!("service: not available on macOS (the lobby hosts; start at login: {})", if auto_start_enabled() { "on" } else { "off" });
     Ok(())
 }
+
+pub fn current_process_is_system() -> bool {
+    false
+}
+
+pub fn process_image_path(_pid: u32) -> Option<PathBuf> {
+    None
+}
+
+pub fn service_pid() -> Option<u32> {
+    None
+}
+
+pub fn spawn_in_active_console_user(_exe: &Path) -> Result<u32> {
+    bail!("the background service is Windows only")
+}
+
+pub fn stop_service_and_wait_exit() -> Result<Option<u32>> {
+    Ok(None)
+}
+
+pub fn start_service_fresh() -> Result<u32> {
+    bail!("the background service is Windows only")
+}
