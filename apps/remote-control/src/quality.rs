@@ -736,6 +736,11 @@ pub fn streaming() -> Option<((u32, u32), Streaming)> {
     STATE.lock().unwrap().as_ref().and_then(|s| s.streaming)
 }
 
+/// The host is a Mac (it said so in `Msg::Info`).
+pub fn host_mac() -> bool {
+    streaming().is_some_and(|(_, s)| s.host_mac)
+}
+
 /// Frames come no faster than the screen the session window is on shows
 /// them: what the host said it streams, else what was asked for.
 pub fn frames_fit_screen() -> bool {

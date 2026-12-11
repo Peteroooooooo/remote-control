@@ -1642,6 +1642,11 @@ class RcViewModel : ViewModel(), NativeCallback {
         _ui.update { if (sessionGen.get() == sessionToken) it.copy(hostSupportsMultiTouch = supported) else it }
     }
 
+    override fun onHostMac(sessionToken: Long, mac: Boolean) {
+        if (sessionGen.get() != sessionToken) return
+        _ui.update { if (sessionGen.get() == sessionToken && it.hostMac != mac) it.copy(hostMac = mac) else it }
+    }
+
     override fun onRelativeMouse(sessionToken: Long, active: Boolean) {
         if (sessionGen.get() == sessionToken && active) {
             _hostCursor.value = _hostCursor.value.copy(visible = false)

@@ -67,6 +67,8 @@ pub trait Callback: Send + Sync + 'static {
     // Optional on platforms that do not implement game mouse (e.g. the iOS C callback).
     fn on_relative_mouse(&self, _session_token: u64, _active: bool) {}
     fn on_touch_capability(&self, _token: u64, _supported: bool) {}
+    /// The host is a Mac (`Streaming::host_mac`): the viewer shows its Mac controls.
+    fn on_host_mac(&self, _token: u64, _mac: bool) {}
     fn on_vdriver_status(&self, session_token: u64, status: i32, error: &str);
     fn on_vdisplay_error(&self, session_token: u64, message: &str);
     fn on_vdisplay_pref(&self, session_token: u64, pref_json: &str);
@@ -1238,6 +1240,7 @@ async fn run_session(
                 Msg::Info { width, height, encoder, streaming: s } => {
                     touch_supported = s.multi_touch_supported;
                     cb.on_touch_capability(token, touch_supported);
+                    cb.on_host_mac(token, s.host_mac);
                     cb.on_stream_info(token, width as i32, height as i32, &encoder, s.fps as i32, s.max_kbps as i32);
                     live = true;
                     consent = false;

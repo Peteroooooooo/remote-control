@@ -1740,7 +1740,8 @@ fn spawn_ctrl_read(
                 Msg::Monitors { list, current } => {
                     // Legacy hosts can still send a transitional roster. Ignore it
                     // before changing the menu, saving preferences, or closing a pop-out.
-                    if !crate::monitors::roster_allowed(window::privacy_screen(), &list) { continue; }
+                    // A Mac's privacy screen covers its real displays, so its list stays real.
+                    if !crate::monitors::roster_allowed(window::privacy_screen() && !crate::quality::host_mac(), &list) { continue; }
                     let names: Vec<String> = list
                         .iter()
                         .map(|m| format!("{} {}x{} at ({}, {})", m.name, m.width, m.height, m.x, m.y))
