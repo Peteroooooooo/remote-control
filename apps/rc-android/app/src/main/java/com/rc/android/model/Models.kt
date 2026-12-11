@@ -166,6 +166,7 @@ data class GamepadState(
 
 const val HINT_NO_DISPLAY = 1
 const val HINT_RDP = 4
+const val HINT_MAC_PERMISSION = 5
 const val MAX_VIRTUAL_DISPLAYS = 4
 
 data class MonitorInfo(
@@ -441,6 +442,8 @@ data class RcUiState(
     val touchMode: TouchMode = TouchMode.Trackpad,
     val nativeMultiTouch: Boolean = false,
     val hostSupportsMultiTouch: Boolean = false,
+    /** The host is a Mac (`Streaming::host_mac`): Mac keyboard, shortcuts and controls; no virtual displays. */
+    val hostMac: Boolean = false,
     val fullscreenOrientation: FullscreenOrientation = FullscreenOrientation.Auto,
     val cursorGlyphs: Map<Int, CursorGlyph> = emptyMap(),
     val currentCursorId: Int = 0,
@@ -494,6 +497,7 @@ data class RcUiState(
         hintMessage = "",
         hasFirstFrame = false,
         hostSupportsMultiTouch = false,
+        hostMac = false,
         // Keep user's global preferences (touchMode, fullscreenOrientation, showStatsHud),
         // while clearing per-host quality overrides until the next device connects.
         quality = QualityPrefs(showStatsHud = quality.showStatsHud),

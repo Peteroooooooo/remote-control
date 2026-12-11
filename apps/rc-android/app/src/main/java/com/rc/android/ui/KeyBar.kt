@@ -74,7 +74,7 @@ internal enum class KbTab { Ime, Pc, Shortcuts }
 private enum class ScCategory { Edit, Sys, Dev, Num }
 
 /** One key on the full PC keyboard. `mod` marks Ctrl/Alt/Shift/Win (sticky). */
-private data class K(
+internal data class K(
     val label: String,
     val scan: Int,
     val w: Float = 1f,
@@ -232,6 +232,7 @@ internal fun RemoteKeyBar(
     onModifierDown: ((Int) -> Long)? = null,
     onModifierLongPress: ((Int, Long) -> Boolean)? = null,
     onModifierUp: ((Int, Boolean, Long) -> Unit)? = null,
+    macHost: Boolean = false,
 ) {
     val isZh = !RcL10n.current.isEn
     val context = LocalContext.current
@@ -457,7 +458,7 @@ internal fun RemoteKeyBar(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(gap),
                 ) {
-                    PcRows.forEachIndexed { ri, row ->
+                    (if (macHost) MacPcRows else PcRows).forEachIndexed { ri, row ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(if (ri == 0) 2.5.dp else 3.5.dp),

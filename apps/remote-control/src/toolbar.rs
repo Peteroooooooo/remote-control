@@ -16,6 +16,9 @@
 //! click-through outside its shapes. It lives on the session window's thread
 //! and message loop.
 
+/// The menus for a Mac host, kept apart from the Windows ones.
+mod mac_host;
+
 use std::{
     cell::RefCell,
     collections::HashSet,
@@ -449,6 +452,11 @@ enum MonAction {
     MoreTerminal,
     MoreOpenGuide,
     MoreBackFromGuide,
+    /// Mac host: the list of Mac shortcuts in the ··· menu.
+    MoreOpenMacKeys,
+    MoreBackFromMacKeys,
+    /// Mac host: send `mac_keys::SHORTCUTS[i]`.
+    SendMacShortcut(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -524,6 +532,8 @@ struct Look {
     no_display: bool,
     audio_enabled: bool,
     audio_mute_host: bool,
+    /// The host is a Mac: its own menus (`mac_host`).
+    host_mac: bool,
 }
 
 fn look() -> Look {
@@ -564,6 +574,7 @@ fn look() -> Look {
         no_display: window::no_display(),
         audio_enabled: audio::config::viewer_enabled(),
         audio_mute_host: audio::config::host_muted(),
+        host_mac: quality::host_mac(),
     }
 }
 
@@ -602,6 +613,8 @@ struct State {
     more_menu: bool,
     /// The 使用指南 sub-view inside the ··· menu is open.
     more_guide: bool,
+    /// Mac host: the Mac shortcuts sub-view inside the ··· menu is open.
+    more_mac_keys: bool,
     mon_view: MonView,
     no_disp_create_open: bool,
     mon_preset: MonPreset,
@@ -712,6 +725,7 @@ fn dismiss_popup_state(s: &mut State) -> bool {
         | std::mem::take(&mut s.more_menu);
     if closed {
         s.more_guide = false;
+        s.more_mac_keys = false;
         s.sliders.clear();
         s.slider_hover = None;
         s.slider_drag = None;
@@ -988,6 +1002,7 @@ fn open(owner: HWND) -> windows::core::Result<()> {
             monitor_menu: false,
             more_menu: false,
             more_guide: false,
+            more_mac_keys: false,
             mon_view: MonView::List,
             no_disp_create_open: false,
             mon_preset: MonPreset::Follow,
@@ -1108,6 +1123,9 @@ fn invalidate_caption(owner: HWND) {
 }
 
 fn tip(part: Part, look: &Look) -> Option<String> {
+    if look.host_mac && let Some(t) = mac_host::tip(part, look) {
+        return Some(t);
+    }
     Some(match part {
         Part::Badge | Part::Disconnect => return None,
         Part::Monitor => {
@@ -2152,6 +2170,8 @@ enum ActionIconKind {
     SendSas,
     Terminal,
     Guide,
+    /// Mac host: Force Quit.
+    ForceQuit,
 }
 
 enum MonElem {
@@ -2476,6 +2496,9 @@ fn resolve_monitor_row(list: &[MonitorDesc], old_index: usize, id: &str) -> Opti
 }
 
 fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &Pal) -> MonLayout {
+    if look.host_mac {
+        return mac_host::monitor_menu_layout(px, st, look, pal);
+    }
     let popouts_supported = !window::detached() && crate::view::can_detach_display();
     monitor_menu_layout_inner(px, st, look, pal, popouts_supported)
 }
@@ -3237,8 +3260,9 @@ fn more_guide_layout(px: &dyn Fn(i32) -> i32, pal: &Pal) -> MonLayout {
     let f_xs = c.font(px(11), false);
     let pad = px(6);
 
-    let shortcuts: [(&str, &str); 4] = [
+    let shortcuts: [(&str, &str); 5] = [
         (tr("释放键鼠（切回本机）", "Release mouse & keyboard"), "Ctrl+Alt+Shift+Z"),
+        (tr("退出游戏鼠标", "Leave game mouse"), tr("长按 Esc", "Hold Esc")),
         (tr("退出远程会话", "Close remote session"), "Ctrl+Alt+Shift+Q"),
         (tr("切换远端显示器", "Switch remote display"), "Ctrl+Alt+Shift+←/→/1-9"),
         (tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del"), "Ctrl+Alt+End"),
@@ -3359,6 +3383,9 @@ fn more_guide_layout(px: &dyn Fn(i32) -> i32, pal: &Pal) -> MonLayout {
 }
 
 fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &Pal) -> MonLayout {
+    if look.host_mac {
+        return mac_host::more_menu_layout(px, st, look, pal);
+    }
     if st.more_guide {
         return more_guide_layout(px, pal);
     }
@@ -3371,7 +3398,7 @@ fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &Pal)
         items.push((
             ActionIconKind::GameMouse,
             tr("游戏鼠标", "Game mouse"),
-            Some(tr("释放：Ctrl+Alt+Shift+Z", "Release: Ctrl+Alt+Shift+Z")),
+            Some(window::game_mouse_how_to_leave()),
             MonAction::MoreGameMouse,
         ));
     }
@@ -3619,6 +3646,9 @@ fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &Pal)
 }
 
 fn no_display_card_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &Pal) -> MonLayout {
+    if look.host_mac {
+        return mac_host::no_display_card_layout(px, look, pal);
+    }
     let mut c = Canvas::offscreen(1, 1, rgb(pal.pop_bg));
     let f = c.font(px(13), false);
     let f_sm = c.font(px(12), false);
@@ -3825,6 +3855,12 @@ fn paint_action_icon(c: &Canvas, px: &dyn Fn(i32) -> i32, cx: i32, cy: i32, kind
             // Open book / guide glyph.
             ln(&[(1.8, 3.0), (6.4, 3.8), (6.4, 11.4), (1.8, 10.6), (1.8, 3.0)]);
             ln(&[(12.2, 3.0), (7.6, 3.8), (7.6, 11.4), (12.2, 10.6), (12.2, 3.0)]);
+        }
+        ActionIconKind::ForceQuit => {
+            // Stop sign with a cross.
+            ln(&[(4.8, 1.5), (9.2, 1.5), (12.5, 4.8), (12.5, 9.2), (9.2, 12.5), (4.8, 12.5), (1.5, 9.2), (1.5, 4.8), (4.8, 1.5)]);
+            ln(&[(5.0, 5.0), (9.0, 9.0)]);
+            ln(&[(9.0, 5.0), (5.0, 9.0)]);
         }
     }
 }
@@ -4227,7 +4263,8 @@ fn run_mon_action(st: &mut State, action: MonAction) {
             if !window::privacy_allowed() {
                 return;
             }
-            if !window::privacy_screen() && window::vdriver_status().0 != VDRIVER_INSTALLED {
+            // A Mac covers its displays itself; no driver to install first.
+            if !window::privacy_screen() && !quality::host_mac() && window::vdriver_status().0 != VDRIVER_INSTALLED {
                 st.more_menu = false;
                 st.monitor_menu = true;
                 st.mon_view = MonView::Create;
@@ -4292,6 +4329,23 @@ fn run_mon_action(st: &mut State, action: MonAction) {
             st.more_guide = false;
             st.mon_hover = None;
             st.mon_pressed = None;
+        }
+        MonAction::MoreOpenMacKeys => {
+            st.more_mac_keys = true;
+            st.mon_hover = None;
+            st.mon_pressed = None;
+        }
+        MonAction::MoreBackFromMacKeys => {
+            st.more_mac_keys = false;
+            st.mon_hover = None;
+            st.mon_pressed = None;
+        }
+        MonAction::SendMacShortcut(i) => {
+            if let Some(k) = crate::mac_keys::SHORTCUTS.get(i) {
+                st.more_menu = false;
+                st.more_mac_keys = false;
+                window::send_chord(k.scans);
+            }
         }
     }
 }
@@ -5320,6 +5374,7 @@ fn act(part: Part) {
                 stop_win_watch = s.monitor_menu;
                 s.more_menu = !s.more_menu;
                 s.more_guide = false;
+                s.more_mac_keys = false;
                 s.stats = false;
                 s.menu = false;
                 s.audio_menu = false;
@@ -5856,6 +5911,7 @@ mod tests {
             monitor_menu: true,
             more_menu: false,
             more_guide: false,
+            more_mac_keys: false,
             mon_view: MonView::List,
             no_disp_create_open: false,
             mon_preset: MonPreset::Custom,
@@ -6201,6 +6257,7 @@ mod tests {
             no_display: false,
             audio_enabled: true,
             audio_mute_host: false,
+            host_mac: false,
         }
     }
 
@@ -6311,6 +6368,90 @@ mod tests {
 
         run_mon_action(&mut st, MonAction::MoreBackFromGuide);
         assert!(!st.more_guide);
+    }
+
+    fn texts(layout: &MonLayout) -> Vec<String> {
+        layout
+            .elems
+            .iter()
+            .filter_map(|e| match e {
+                MonElem::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mac_host_menus_offer_no_virtual_displays_or_ctrl_alt_del() {
+        let mut st = test_state();
+        let mut look = test_look();
+        look.host_mac = true;
+        for m in &mut look.monitor_list {
+            m.is_virtual = false;
+            m.dpi_percent = 0;
+            m.dpi_min_percent = 0;
+            m.dpi_max_percent = 0;
+        }
+        let px = |v: i32| v;
+        let mon = monitor_menu_layout(&px, &st, &look, &PAL_DARK);
+        let hits = paint_hits(&mon, &st);
+        assert_eq!(hits.iter().filter(|(a, _)| matches!(a, MonAction::SelectMonitor(..))).count(), 3);
+        assert!(hits.iter().any(|(a, _)| matches!(a, MonAction::PullWindow(_))));
+        assert!(!hits.iter().any(|(a, _)| matches!(
+            a,
+            MonAction::OpenCreate
+                | MonAction::CloseVirtual(_)
+                | MonAction::Detach(..)
+                | MonAction::ToggleRememberVdisplays
+                | MonAction::SetMonitorDpi(..)
+                | MonAction::ToggleRememberMonitorDpi
+        )));
+        assert!(!texts(&mon).iter().any(|t| t.contains("虚拟") || t.contains("Virtual")));
+
+        // The privacy screen of a Mac covers every display: switching stays open.
+        look.privacy_screen = true;
+        let hits = paint_hits(&monitor_menu_layout(&px, &st, &look, &PAL_DARK), &st);
+        assert_eq!(hits.iter().filter(|(a, _)| matches!(a, MonAction::SelectMonitor(..))).count(), 3);
+        look.privacy_screen = false;
+
+        let more = more_menu_layout(&px, &st, &look, &PAL_DARK);
+        let hits = paint_hits(&more, &st);
+        for want in [MonAction::TogglePrivacy, MonAction::MoreOpenMacKeys, MonAction::MoreSendSas, MonAction::MoreTerminal, MonAction::MoreOpenGuide] {
+            assert!(hits.iter().any(|(a, _)| *a == want), "{want:?}");
+        }
+        assert!(!texts(&more).iter().any(|t| t.contains("Ctrl+Alt+Del") || t.contains("PowerShell")));
+        // Force Quit names the same keys here as in the shortcut list.
+        assert!(texts(&more).iter().any(|t| t == crate::mac_keys::FORCE_QUIT_PC));
+
+        run_mon_action(&mut st, MonAction::MoreOpenMacKeys);
+        let keys = more_menu_layout(&px, &st, &look, &PAL_DARK);
+        let hits = paint_hits(&keys, &st);
+        assert!(hits.iter().any(|(a, _)| *a == MonAction::MoreBackFromMacKeys));
+        let sends = hits.iter().filter(|(a, _)| matches!(a, MonAction::SendMacShortcut(_))).count();
+        assert_eq!(sends, crate::mac_keys::SHORTCUTS.len());
+        assert!(texts(&keys).iter().any(|t| t == "Ctrl+Tab"));
+        assert!(texts(&keys).iter().any(|t| t == crate::mac_keys::FORCE_QUIT_PC));
+        run_mon_action(&mut st, MonAction::MoreBackFromMacKeys);
+        assert!(!st.more_mac_keys);
+
+        run_mon_action(&mut st, MonAction::MoreOpenGuide);
+        let guide = texts(&more_menu_layout(&px, &st, &look, &PAL_DARK));
+        assert!(guide.iter().any(|t| t == "Command"));
+        assert!(guide.iter().any(|t| t.starts_with(crate::mac_keys::FORCE_QUIT_PC) && t.ends_with("End")));
+        // No Mac key symbols: the Windows UI font has none.
+        assert!(!guide.iter().any(|t| t.contains(['⌘', '⌥', '⌃', '⇧'])));
+    }
+
+    #[test]
+    fn windows_host_menus_are_unchanged_by_the_mac_ones() {
+        let st = test_state();
+        let look = test_look();
+        let px = |v: i32| v;
+        let hits = paint_hits(&monitor_menu_layout(&px, &st, &look, &PAL_DARK), &st);
+        assert!(hits.iter().any(|(a, _)| *a == MonAction::OpenCreate));
+        let more = more_menu_layout(&px, &st, &look, &PAL_DARK);
+        assert!(!paint_hits(&more, &st).iter().any(|(a, _)| *a == MonAction::MoreOpenMacKeys));
+        assert!(texts(&more).iter().any(|t| t.contains("Ctrl+Alt+Del")));
     }
 
     #[test]

@@ -279,6 +279,13 @@ impl Callback for JniCallback {
         });
     }
 
+    fn on_host_mac(&self, token: u64, mac: bool) {
+        self.with_env(|env, obj| {
+            let _ = env.call_method(obj, "onHostMac", "(JZ)V",
+                &[JValue::Long(token as jlong), JValue::Bool(mac.into())]);
+        });
+    }
+
     fn on_relative_mouse(&self, token: u64, active: bool) {
         self.with_env(|env, obj| {
             let _ = env.call_method(

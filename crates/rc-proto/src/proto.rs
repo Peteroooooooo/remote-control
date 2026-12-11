@@ -114,6 +114,8 @@ pub const INFO_DETACHED_DISPLAY_SUPPORTED: u8 = 4;
 pub const INFO_PRIVATE_PRIMARY_SWITCH: u8 = 8;
 /// A writable host session accepting native touch frames (tag 48).
 pub const INFO_MULTI_TOUCH_SUPPORTED: u8 = 16;
+/// The host is a Mac (see `Streaming::host_mac`).
+pub const INFO_HOST_MAC: u8 = 32;
 
 /// `Msg::WatchWindows` modes: off, window list + icons only, or full (with live thumbnails).
 pub const WIN_WATCH_OFF: u8 = 0;
@@ -229,6 +231,12 @@ pub struct Streaming {
     pub detached_display_supported: bool,
     pub private_primary_switch: bool,
     pub multi_touch_supported: bool,
+    /// The host is a Mac (INFO_HOST_MAC): it turns the PC keys it gets into Mac
+    /// keys by what they do (Ctrl is ⌘ Command, Win is ⌃ Control), so a Mac
+    /// viewer sends its ⌘ as Ctrl and gets ⌘ there; viewers also show the Mac
+    /// controls (keyboard, shortcuts) instead of the Windows ones. Older viewers
+    /// ignore it.
+    pub host_mac: bool,
 }
 
 pub const MAX_TOUCH_CONTACTS: usize = 10;
@@ -681,6 +689,10 @@ pub const HINT_LOCKED: u8 = 3;
 /// An active Windows Remote Desktop (RDP) session owns the desktop;
 /// disconnect RDP on the host to resume remote control.
 pub const HINT_RDP: u8 = 4;
+/// A Mac host may not record its screen yet: its user has to allow Remote
+/// Control in System Settings › Privacy & Security › Screen Recording (then
+/// reopen it). Older viewers show their generic "no picture" text.
+pub const HINT_MAC_PERMISSION: u8 = 5;
 /// No service: Ctrl+Alt+Del cannot be sent.
 pub const HINT_NO_SAS: u8 = 10;
 
@@ -1109,7 +1121,8 @@ impl Msg {
                 let detached = if s.detached_display_supported { INFO_DETACHED_DISPLAY_SUPPORTED } else { 0 };
                 let switch = if s.private_primary_switch { INFO_PRIVATE_PRIMARY_SWITCH } else { 0 };
                 let touch = if s.multi_touch_supported { INFO_MULTI_TOUCH_SUPPORTED } else { 0 };
-                w.u8(s.fps).u32(s.max_kbps).u8(format | detached | switch | touch);
+                let mac = if s.host_mac { INFO_HOST_MAC } else { 0 };
+                w.u8(s.fps).u32(s.max_kbps).u8(format | detached | switch | touch | mac);
             }
             Msg::Desktop { name } => {
                 w.str(name);
@@ -1343,6 +1356,7 @@ impl Msg {
                     detached_display_supported: f & INFO_DETACHED_DISPLAY_SUPPORTED != 0,
                     private_primary_switch: f & INFO_PRIVATE_PRIMARY_SWITCH != 0,
                     multi_touch_supported: f & INFO_MULTI_TOUCH_SUPPORTED != 0,
+                    host_mac: f & INFO_HOST_MAC != 0,
                 } }
             }
             11 => Msg::Stats(HostStats {
@@ -1634,8 +1648,8 @@ mod tests {
             Msg::RequestKeyframe,
             Msg::Ping { t_us: 1 << 40 },
             Msg::Pong { t_us: 7 },
-            Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false, detached_display_supported: true, private_primary_switch: true, multi_touch_supported: true } },
-            Msg::Info { width: 1920, height: 1080, encoder: "Intel® H.264".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false } },
+            Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false, detached_display_supported: true, private_primary_switch: true, multi_touch_supported: true, host_mac: false } },
+            Msg::Info { width: 1920, height: 1080, encoder: "Intel® H.264".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: true } },
             Msg::Stats(HostStats { fps: 60, kbps: 19_000, path: 1, host_p95_us: 9_000, rate_kbps: 20_000, size_max_pct: 340, ..Default::default() }),
             Msg::Probe { x: 100, y: 200 },
             Msg::ProbeReply { x: 101, y: 199 },
@@ -1802,7 +1816,7 @@ mod tests {
             for yuv444 in [false, true] {
                 let info = |detached_display_supported| Msg::Info {
                     width: 640, height: 480, encoder: "h264".into(),
-                    streaming: Streaming { fps: 30, max_kbps: 1000, can444, yuv444, detached_display_supported, private_primary_switch: false, multi_touch_supported: false },
+                    streaming: Streaming { fps: 30, max_kbps: 1000, can444, yuv444, detached_display_supported, private_primary_switch: false, multi_touch_supported: false, host_mac: false },
                 };
                 let legacy = info(false).encode();
                 let mut upgraded = info(true).encode();

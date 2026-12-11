@@ -30,7 +30,7 @@ use crate::{
     net,
     pipeline::{self, PipeConfig, PipeShared},
     proto::{
-        CAN_HEVC, CAN_HEVC444, HINT_NO_DISPLAY, HINT_NO_SAS, HINT_NONE, HINT_RDP, Msg, Quality,
+        CAN_HEVC, CAN_HEVC444, HINT_NO_DISPLAY, HINT_NONE, HINT_RDP, Msg, Quality,
         VDRIVER_FAILED, VDRIVER_INSTALLED, VDRIVER_INSTALLING, VDRIVER_NOT_INSTALLED,
         VdisplayHello, VdisplaySpec, read_msg,
     },
@@ -832,7 +832,8 @@ async fn stream(
             close_detached(conn);
             return Err(crate::monitors::DisplayUnavailable.into());
         }
-    } else if let Some(mut target_id) = privacy_target_id {
+    } else if let Some(mut target_id) = privacy_target_id.filter(|t| !t.is_empty()) {
+        // (An empty answer is a Mac: its privacy screen covers every display.)
         // Windows only renders the Winlogon lock/login UI on the primary display.
         // If privacy kept a secondary virtual screen selected across a lock, move
         // the protected primary back to the Windows primary virtual display.
@@ -882,7 +883,7 @@ async fn stream(
                 if let Msg::Monitors { list, .. } = &m
                     && (sh.output.generation() & 1 != 0 || !crate::monitors::roster_allowed(sh.monitors.requires_exact_output() && !sh.monitors.is_detached(), list))
                 { continue; }
-                if let Msg::Info { streaming, .. } = &mut m { streaming.multi_touch_supported = !read_only; }
+                if let Msg::Info { streaming, .. } = &mut m { streaming.multi_touch_supported = cfg!(windows) && !read_only; }
                 if read_only && let Msg::Monitors { list, .. } = &mut m {
                     for screen in list { screen.dpi_min_percent = 0; screen.dpi_max_percent = 0; }
                 }
@@ -1306,17 +1307,23 @@ async fn watch_hint(conn: Connection, sh: Arc<PipeShared>, wtx: mpsc::UnboundedS
     }
 }
 
+/// The streamed display (or window) on the desktop, for mapping input.
+#[cfg(windows)]
+type DisplayRect = windows::Win32::Foundation::RECT;
+#[cfg(not(windows))]
+type DisplayRect = crate::macsys::Rect;
+
 enum InjectCmd {
-    Move { display: windows::Win32::Foundation::RECT, x: u16, y: u16 },
-    MouseDelta { display: windows::Win32::Foundation::RECT, dx: i16, dy: i16 },
-    Button { display: windows::Win32::Foundation::RECT, button: u8, down: bool },
-    Touch { display: windows::Win32::Foundation::RECT, frame: crate::proto::TouchFrame },
+    Move { display: DisplayRect, x: u16, y: u16 },
+    MouseDelta { display: DisplayRect, dx: i16, dy: i16 },
+    Button { display: DisplayRect, button: u8, down: bool },
+    Touch { display: DisplayRect, frame: crate::proto::TouchFrame },
     CancelTouch,
-    Pen { display: windows::Win32::Foundation::RECT, phase: u8, x: u16, y: u16, pressure: u16, tilt_x: i8, tilt_y: i8, flags: u8 },
-    Wheel { display: windows::Win32::Foundation::RECT, delta: i16, horizontal: bool },
-    Key { display: windows::Win32::Foundation::RECT, scan: u16, down: bool },
+    Pen { display: DisplayRect, phase: u8, x: u16, y: u16, pressure: u16, tilt_x: i8, tilt_y: i8, flags: u8 },
+    Wheel { display: DisplayRect, delta: i16, horizontal: bool },
+    Key { display: DisplayRect, scan: u16, down: bool },
     LockKeys(u8),
-    Text { display: windows::Win32::Foundation::RECT, text: String },
+    Text { display: DisplayRect, text: String },
     FocusWindow {
         hwnd: u64,
         monitors: Vec<crate::proto::MonitorDesc>,
@@ -1332,10 +1339,10 @@ enum InjectCmd {
         monitors: Vec<crate::proto::MonitorDesc>,
         reply: tokio::sync::oneshot::Sender<Vec<crate::proto::WindowDesc>>,
     },
-    ReleaseAll { display: windows::Win32::Foundation::RECT },
+    ReleaseAll { display: DisplayRect },
     Gamepad(crate::proto::GamepadState),
     GamepadResetNotice,
-    Cursor { display: windows::Win32::Foundation::RECT, reply: tokio::sync::oneshot::Sender<(u16, u16)> },
+    Cursor { display: DisplayRect, reply: tokio::sync::oneshot::Sender<(u16, u16)> },
 }
 
 /// Applies the viewer's input until the control stream ends.
@@ -1858,8 +1865,11 @@ async fn control_loop(
                             let _ = wtx.send(Msg::PrivacyScreenState { on: false, error: notice.into(), allowed: allow_privacy });
                         }
                         Ok(Ok(Some(target_id))) => {
-                            sh.target_window.store(0, Ordering::Release);
-                            sh.monitors.protect(target_id, true);
+                            // An empty id (a Mac): every display is covered; keep the one looked at.
+                            if !target_id.is_empty() {
+                                sh.target_window.store(0, Ordering::Release);
+                                sh.monitors.protect(target_id, true);
+                            }
                             sh.output.resume();
                             let _ = wtx.send(Msg::PrivacyScreenState { on: true, error: String::new(), allowed: allow_privacy });
                             if let Some(c) = eligible_parent && let Some(msg) = privacy.popout_grant(peer_id, c) { let _ = wtx.send(msg); }
@@ -2015,6 +2025,17 @@ async fn control_loop(
                     }
                 }
             }
+            // A Mac has no Ctrl+Alt+Del; its counterpart is Force Quit, ⌥⌘Esc
+            // (Alt+Ctrl+Esc to the injector, which maps Ctrl to ⌘).
+            #[cfg(target_os = "macos")]
+            Msg::SendSas => {
+                if !read_only {
+                    for (scan, down) in [(0x38, true), (0x1D, true), (0x01, true), (0x01, false), (0x1D, false), (0x38, false)] {
+                        let _ = inj_tx.send(InjectCmd::Key { display, scan, down });
+                    }
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
             Msg::SendSas => {
                 let r = tokio::task::spawn_blocking(crate::service::request_sas).await;
                 let sent = matches!(r, Ok(Ok(())));
@@ -2024,7 +2045,7 @@ async fn control_loop(
                     Err(e) => format!("{e}"),
                 });
                 if !sent {
-                    let _ = wtx.send(Msg::Hint { what: HINT_NO_SAS });
+                    let _ = wtx.send(Msg::Hint { what: crate::proto::HINT_NO_SAS });
                 }
             }
             Msg::Ping { t_us } => {
@@ -2066,6 +2087,7 @@ mod tests {
     use super::{SessionConn, replace_session};
     use iroh::{EndpointId, SecretKey};
 
+    #[cfg(windows)]
     #[test]
     fn private_start_requires_exact_target_and_no_physical_output() {
         let monitor = |id: &str, is_virtual| crate::proto::MonitorDesc {
@@ -2076,6 +2098,17 @@ mod tests {
         assert!(!super::private_target_ready(None, &[monitor("other", true)]));
         assert!(!super::private_target_ready(Some("target"), &[monitor("other", true)]));
         assert!(!super::private_target_ready(Some("target"), &[monitor("target", true), monitor("physical", false)]));
+    }
+
+    /// A Mac's privacy screen covers its real displays and answers no target ("").
+    #[cfg(not(windows))]
+    #[test]
+    fn mac_private_start_takes_any_real_display() {
+        let monitor = |id: &str| crate::proto::MonitorDesc { id: id.into(), ..Default::default() };
+        assert!(super::private_target_ready(Some(""), &[monitor("built-in"), monitor("external")]));
+        assert!(super::private_target_ready(Some("external"), &[monitor("built-in"), monitor("external")]));
+        assert!(!super::private_target_ready(Some(""), &[]));
+        assert!(!super::private_target_ready(None, &[monitor("built-in")]));
     }
 
     #[derive(Clone, Debug, PartialEq)]

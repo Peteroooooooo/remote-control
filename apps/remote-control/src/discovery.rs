@@ -26,9 +26,13 @@ pub use rc_proto::discovery::{Found, PORT};
 /// Cached for the lifetime of the process (zero WMI, zero admin rights).
 pub fn local_device_form() -> u8 {
     static FORM: OnceLock<u8> = OnceLock::new();
-    *FORM.get_or_init(detect_windows_form)
+    #[cfg(windows)]
+    return *FORM.get_or_init(detect_windows_form);
+    #[cfg(not(windows))]
+    *FORM.get_or_init(|| if crate::macsys::has_battery() { proto::FORM_LAPTOP } else { proto::FORM_DESKTOP })
 }
 
+#[cfg(windows)]
 fn detect_windows_form() -> u8 {
     use windows::Win32::System::Power::{
         GetSystemPowerStatus, POWER_PLATFORM_ROLE_V2, PlatformRoleAppliancePC, PlatformRoleDesktop,

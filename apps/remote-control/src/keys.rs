@@ -6,14 +6,17 @@
 
 use std::collections::HashSet;
 
+#[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VIRTUAL_KEY, VK_CAPITAL, VK_NUMLOCK, VK_PAUSE, VK_SCROLL,
 };
 
+#[cfg(windows)]
 pub const LOCK_KEYS: [(u8, VIRTUAL_KEY, u16); 3] =
     [(1, VK_CAPITAL, 0x3A), (2, VK_NUMLOCK, 0xE045), (4, VK_SCROLL, 0x46)];
 
 /// Windows reports the toggle in bit zero, not in the pressed bit.
+#[cfg(windows)]
 pub fn lock_keys() -> u8 {
     LOCK_KEYS
         .iter()
@@ -94,6 +97,7 @@ pub fn scan_code(raw: u32, extended: bool) -> u16 {
 
 /// Keep the established Num Lock wire code separate from Pause, even if
 /// Windows supplies the same low scan byte on a given keyboard.
+#[cfg(windows)]
 pub fn event_scan_code(vk: u32, raw: u32, extended: bool) -> u16 {
     if vk == u32::from(VK_NUMLOCK.0) {
         0xE045
@@ -221,6 +225,7 @@ mod tests {
         assert_eq!(r.route(0x57, 0x11, false, NONE), Route::Local);
     }
 
+    #[cfg(windows)]
     #[test]
     fn lock_wire_code_does_not_consume_pause_or_navigation() {
         assert_eq!(event_scan_code(VK_NUMLOCK.0.into(), 0x45, true), 0xE045);

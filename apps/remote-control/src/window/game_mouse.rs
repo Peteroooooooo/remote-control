@@ -79,9 +79,76 @@ thread_local! {
     static RELEASED_BUTTONS: Cell<u8> = const { Cell::new(0) };
     static MOTION: Cell<Motion> = const { Cell::new(Motion::EMPTY) };
     static AUTO: Cell<AutoState> = const { Cell::new(AutoState::DEFAULT) };
+    static ESC: Cell<EscHold> = const { Cell::new(EscHold { since: None, fired: false }) };
+    /// An automatic start (the host's game hid its cursor) told how to leave once.
+    static AUTO_NOTICE_SHOWN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// From the keyboard hook: an Esc event. True when Esc has been held long
+/// enough to leave game mouse.
+pub(super) fn esc_held(down: bool, time: u32) -> bool {
+    // Only a press while game mouse is on counts (not one held as it started).
+    if !active() {
+        ESC.set(EscHold::default());
+        return false;
+    }
+    ESC.with(|e| {
+        let mut s = e.get();
+        let fired = s.on_esc(down, time);
+        e.set(s);
+        fired
+    })
 }
 
 pub(super) fn active() -> bool { MODE.load(Ordering::Acquire) & 1 != 0 }
+
+/// How long the notice "game mouse is on, here is how to leave" stays up.
+const NOTICE_SHOWN: Duration = Duration::from_secs(5);
+/// Holding Esc this long (ms) leaves game mouse, for whoever does not know
+/// Ctrl+Alt+Shift+Z; Esc itself still goes to the host as always.
+const ESC_HOLD_MS: u32 = 1000;
+
+/// The keys that leave game mouse, in words (title bar, menu, notice).
+pub(crate) fn how_to_leave() -> &'static str {
+    crate::i18n::tr("Ctrl+Alt+Shift+Z 或长按 Esc 退出", "Ctrl+Alt+Shift+Z or hold Esc to leave")
+}
+
+/// Longest wait (ms) for the next auto-repeated Esc while it is held: the
+/// first repeat comes after the keyboard delay (up to 1 s in Windows' settings).
+/// A longer gap means a key-up was missed and this is a new press.
+const ESC_REPEAT_GAP_MS: u32 = 1500;
+
+/// Esc held down: auto-repeated presses come until it is let go.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct EscHold {
+    /// When it went down and when it last came (the hook's milliseconds).
+    since: Option<(u32, u32)>,
+    /// This press already ended game mouse.
+    fired: bool,
+}
+
+impl EscHold {
+    /// An Esc event at `time`; true when it is the one that has held Esc long enough.
+    fn on_esc(&mut self, down: bool, time: u32) -> bool {
+        if !down {
+            *self = Self::default();
+            return false;
+        }
+        let since = match self.since {
+            Some((since, last)) if time.wrapping_sub(last) <= ESC_REPEAT_GAP_MS => since,
+            _ => {
+                self.fired = false;
+                time
+            }
+        };
+        self.since = Some((since, time));
+        if self.fired || time.wrapping_sub(since) < ESC_HOLD_MS {
+            return false;
+        }
+        self.fired = true;
+        true
+    }
+}
 
 fn set_active(on: bool) {
     if let Some(s) = STATE.get() {
@@ -279,6 +346,10 @@ fn start_with(manual: bool) {
     set_host_cursor(None);
     log!("game mouse: started ({})", if manual { "manual" } else { "auto" });
     show_title(hwnd());
+    // The pointer is gone now; say how to get it back (an automatic start, once a session).
+    if manual || !AUTO_NOTICE_SHOWN.replace(true) {
+        super::notice::show(crate::i18n::tr("游戏鼠标已开启", "Game mouse is on"), how_to_leave(), NOTICE_SHOWN);
+    }
 }
 
 pub(super) fn stop(reason: &'static str) { end_capture(true, reason); }
@@ -291,6 +362,9 @@ fn end_capture(release_buttons: bool, reason: &'static str) {
     });
     let Some(ours) = LOCK.take() else { return };
     set_active(false);
+    super::notice::hide();
+    // A press that was going on belongs to this capture, not the next one.
+    ESC.set(EscHold::default());
     unsafe {
         // Don't undo a *different* app's clip after it has taken foreground.
         let mut current = RECT::default();
@@ -403,6 +477,34 @@ pub(super) fn raw(lp: LPARAM) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn holding_esc_leaves_game_mouse_once_per_press() {
+        let mut e = EscHold::default();
+        assert!(!e.on_esc(true, 5000));
+        // Auto-repeat while held; a quick tap never gets there.
+        assert!(!e.on_esc(true, 5500));
+        assert!(e.on_esc(true, 6000));
+        assert!(!e.on_esc(true, 6100));
+        assert!(!e.on_esc(false, 6200));
+        assert!(!e.on_esc(true, 9000));
+        assert!(!e.on_esc(false, 9100));
+        assert!(!e.on_esc(true, 9200));
+        // Its key-up was missed (focus went elsewhere): a later tap is a new press.
+        let mut e = EscHold::default();
+        assert!(!e.on_esc(true, 20_000));
+        assert!(!e.on_esc(true, 30_000));
+        assert!(!e.on_esc(true, 30_400));
+        assert!(e.on_esc(true, 31_000));
+        // The slowest keyboard delay: the first repeat a second after the press.
+        let mut e = EscHold::default();
+        assert!(!e.on_esc(true, 40_000));
+        assert!(e.on_esc(true, 41_000));
+        // The hook's clock wraps.
+        let mut e = EscHold::default();
+        assert!(!e.on_esc(true, u32::MAX - 100));
+        assert!(e.on_esc(true, 900));
+    }
 
     #[test]
     fn game_mouse_absolute_press_has_relative_release() {

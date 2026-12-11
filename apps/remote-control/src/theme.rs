@@ -13,6 +13,7 @@ use std::{
     },
 };
 
+#[cfg(windows)]
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
@@ -35,6 +36,7 @@ use windows::{
     core::PCWSTR,
 };
 
+#[cfg(windows)]
 use crate::gdi::rgb;
 
 /// Fallback dark surface for the lobby host window before first frame.
@@ -46,6 +48,7 @@ pub const BORDER: u32 = 0x313338;
 /// the caption in `caption` (the surface right below it), a quiet border,
 /// round corners. Call it before the window is first shown, or the light
 /// frame flashes.
+#[cfg(windows)]
 pub fn frame(hwnd: HWND, caption: u32) {
     set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &1i32); // TRUE
     set(hwnd, DWMWA_CAPTION_COLOR, &rgb(caption));
@@ -58,21 +61,25 @@ pub fn frame(hwnd: HWND, caption: u32) {
 /// the desktop compositor draw every frame instead (measured 2026-11-20 on a
 /// 120 Hz laptop: 15-20 ms from Present to the screen and 10% of frames never
 /// shown, against 5-11 ms and none).
+#[cfg(windows)]
 pub fn system_corners(hwnd: HWND) {
     set(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_DEFAULT);
 }
 
 /// The exe's icon resource (see build.rs).
+#[cfg(windows)]
 const ICON_ID: PCWSTR = PCWSTR(1 as _);
 
 /// The app's icon for a window class; Windows takes the small one from the
 /// same resource. A null icon if it is missing, so the window still opens.
+#[cfg(windows)]
 pub fn icon() -> HICON {
     unsafe { LoadIconW(GetModuleHandleW(None).ok().map(Into::into), ICON_ID).unwrap_or_default() }
 }
 
 /// Gives a window whose class is not ours (the lobby's) the app's icon, each
 /// size drawn for its place instead of scaled from one picture.
+#[cfg(windows)]
 pub fn set_icon(hwnd: HWND) {
     unsafe {
         let inst = GetModuleHandleW(None).ok().map(Into::into);
@@ -124,6 +131,7 @@ pub fn refresh_transparency() -> bool {
     now != before
 }
 
+#[cfg(windows)]
 fn read_system_transparency() -> bool {
     winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
         .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
@@ -139,6 +147,7 @@ pub fn glass() -> bool {
     has_backdrop() && transparency_enabled() && LOBBY_SWAP_ALPHA.load(Ordering::Relaxed)
 }
 
+#[cfg(windows)]
 fn win_build() -> u32 {
     winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
         .open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
@@ -151,6 +160,7 @@ fn win_build() -> u32 {
 /// Suppresses DWM's default caption background so Windows' "Show accent color
 /// on title bars and window borders" (`DWM\ColorPrevalence = 1`) never paints
 /// a solid accent stripe across the top of a custom-drawn translucent frame.
+#[cfg(windows)]
 fn suppress_caption_color(hwnd: HWND) {
     if !set_ok(hwnd, DWMWA_CAPTION_COLOR, &DWMWA_COLOR_NONE) {
         set(hwnd, DWMWA_CAPTION_COLOR, &DWMWA_COLOR_DEFAULT);
@@ -163,6 +173,7 @@ fn suppress_caption_color(hwnd: HWND) {
 /// While Windows' transparency effects are off, [`glass`] returns false so the
 /// lobby paints its clean opaque palette, and switches back to acrylic live
 /// when transparency is re-enabled.
+#[cfg(windows)]
 pub fn backdrop(hwnd: HWND) -> bool {
     let build = win_build();
     if build < 22621 {
@@ -202,6 +213,7 @@ pub fn backdrop(hwnd: HWND) -> bool {
 /// Applies Windows 11 native Acrylic (`DWMSBT_TRANSIENTWINDOW`), borderless frame
 /// (`DWMWA_COLOR_NONE`), native rounded corners (`DWMWCP_ROUND`), and active
 /// dark/light mode to a floating bar or popup window (`WS_POPUP`, not `WS_EX_LAYERED`).
+#[cfg(windows)]
 pub fn floating_backdrop(hwnd: HWND) -> bool {
     set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &i32::from(!light()));
     set(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND);
@@ -225,6 +237,7 @@ pub fn floating_backdrop(hwnd: HWND) -> bool {
 
 /// Re-applies dark/light DWM tone and borderless attribute to an existing
 /// floating glass window when the theme changes.
+#[cfg(windows)]
 pub fn refresh_floating_backdrop(hwnd: HWND) {
     set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &i32::from(!light()));
     set(hwnd, DWMWA_BORDER_COLOR, &DWMWA_COLOR_NONE);
@@ -639,6 +652,7 @@ pub fn refresh_light() -> bool {
     light() != before
 }
 
+#[cfg(windows)]
 fn read_system_light() -> bool {
     winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
         .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
@@ -648,6 +662,7 @@ fn read_system_light() -> bool {
 
 /// The lobby's frame in the app theme: caption buttons, the backdrop's
 /// own tone, the border.
+#[cfg(windows)]
 pub fn lobby_frame(hwnd: HWND) {
     set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &i32::from(!light()));
     set(hwnd, DWMWA_BORDER_COLOR, &DWMWA_COLOR_NONE);
@@ -656,19 +671,37 @@ pub fn lobby_frame(hwnd: HWND) {
 
 /// Colours the native frame of the remote-session window in the active theme,
 /// leaving corners to the system (`system_corners`) so fullscreen flip stays direct.
+#[cfg(windows)]
 pub fn viewer_frame(hwnd: HWND, caption: u32) {
     set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &i32::from(!light()));
     set(hwnd, DWMWA_CAPTION_COLOR, &rgb(caption));
     set(hwnd, DWMWA_BORDER_COLOR, &DWMWA_COLOR_DEFAULT);
 }
 
+#[cfg(windows)]
 fn set_ok<T>(hwnd: HWND, attr: DWMWINDOWATTRIBUTE, value: &T) -> bool {
     unsafe { DwmSetWindowAttribute(hwnd, attr, value as *const T as *const _, size_of::<T>() as u32) }.is_ok()
 }
 
+#[cfg(windows)]
 fn set<T>(hwnd: HWND, attr: DWMWINDOWATTRIBUTE, value: &T) {
     // Unknown attributes fail on older Windows; the frame then stays as it was.
     let _ = set_ok(hwnd, attr, value);
+}
+
+/// macOS: "Reduce transparency" is not read; translucency stays on.
+#[cfg(not(windows))]
+fn read_system_transparency() -> bool {
+    true
+}
+
+/// macOS: light unless the system appearance is Dark (`AppleInterfaceStyle`).
+#[cfg(not(windows))]
+fn read_system_light() -> bool {
+    std::process::Command::new("/usr/bin/defaults")
+        .args(["read", "-g", "AppleInterfaceStyle"])
+        .output()
+        .map_or(true, |o| !String::from_utf8_lossy(&o.stdout).trim().eq_ignore_ascii_case("dark"))
 }
 
 #[cfg(test)]

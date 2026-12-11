@@ -2,86 +2,150 @@
 //! arguments it opens the lobby; the subcommands work without it.
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
+// macOS: Windows-only parts of shared modules (service, drivers, D3D) are left unused.
+#![cfg_attr(not(windows), allow(dead_code))]
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
+#[cfg_attr(target_os = "macos", path = "mac/agent_gui.rs")]
 mod agent_gui;
 mod audio;
 mod batch;
+#[cfg(windows)]
 mod capture;
 mod cc;
 mod cli;
+#[cfg_attr(target_os = "macos", path = "mac/consent.rs")]
 mod consent;
+#[cfg_attr(target_os = "macos", path = "mac/ctlbar.rs")]
 mod ctlbar;
+#[cfg_attr(target_os = "macos", path = "mac/clipboard.rs")]
 mod clipboard;
 mod clipfiles;
 mod clipsync;
+#[cfg(windows)]
 mod ccd;
+#[cfg_attr(target_os = "macos", path = "mac/cursor.rs")]
 mod cursor;
+#[cfg(windows)]
 mod decode;
 mod deploy;
+#[cfg_attr(target_os = "macos", path = "mac/desktop.rs")]
 mod desktop;
+#[cfg(windows)]
 mod desktop_icons;
 mod discovery;
 mod doctor;
+#[cfg_attr(target_os = "macos", path = "mac/encode.rs")]
 mod encode;
+#[cfg_attr(target_os = "macos", path = "mac/gamepad.rs")]
 mod gamepad;
+#[cfg(windows)]
 mod gdi;
+#[cfg_attr(target_os = "macos", path = "mac/enctest.rs")]
 mod enctest;
+#[cfg_attr(target_os = "macos", path = "mac/goaway.rs")]
 mod goaway;
+#[cfg(windows)]
 mod gpu;
+#[cfg(windows)]
 mod hdr;
 mod host;
 mod i18n;
 mod ident;
+#[cfg_attr(target_os = "macos", path = "mac/inject.rs")]
 mod inject;
 mod input_guard;
+#[cfg_attr(target_os = "macos", path = "mac/install.rs")]
 mod install;
 mod keys;
+mod mac_keys;
 mod lobby;
 mod lossim;
 mod meet;
+#[cfg_attr(target_os = "macos", path = "mac/mf.rs")]
 mod mf;
+#[cfg_attr(target_os = "macos", path = "mac/monitors.rs")]
 mod monitors;
 mod net;
 mod node;
+#[cfg(windows)]
 mod nv12;
+#[cfg_attr(target_os = "macos", path = "mac/pipe.rs")]
 mod pipe;
+#[cfg_attr(target_os = "macos", path = "mac/pipeline.rs")]
 mod pipeline;
+#[cfg_attr(target_os = "macos", path = "mac/power.rs")]
 mod power;
+#[cfg(windows)]
 mod present;
 mod popout_link;
+#[cfg_attr(target_os = "macos", path = "mac/privacy.rs")]
 mod privacy;
 mod proto;
+#[cfg(windows)]
 mod qsv;
 mod quality;
+#[cfg_attr(target_os = "macos", path = "mac/service.rs")]
 mod service;
+#[cfg(windows)]
 mod snapshot;
 mod stats;
 mod store;
 mod term;
+#[cfg_attr(target_os = "macos", path = "mac/term_proc.rs")]
 mod term_proc;
 mod theme;
+#[cfg_attr(target_os = "macos", path = "mac/toolbar.rs")]
 mod toolbar;
+#[cfg(windows)]
 mod torgb;
 mod trace;
 mod update;
+#[cfg_attr(target_os = "macos", path = "mac/vdisplay.rs")]
 mod vdisplay;
+#[cfg_attr(target_os = "macos", path = "mac/vdisplay_driver.rs")]
 mod vdisplay_driver;
 mod video_rx;
 mod video_tx;
 mod view;
+#[cfg(windows)]
 mod vp;
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod display_matrix_tests;
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod weak_net_tests;
+#[cfg(windows)]
 mod wgc;
+#[cfg_attr(target_os = "macos", path = "mac/window.rs")]
 mod window;
+#[cfg_attr(target_os = "macos", path = "mac/winlist.rs")]
 mod winlist;
+#[cfg_attr(target_os = "macos", path = "mac/wlan.rs")]
 mod wlan;
+#[cfg(windows)]
 mod yuv444;
+/// macOS plumbing shared by the `mac/` modules (Objective-C, CoreFoundation, CoreGraphics helpers).
+#[cfg(target_os = "macos")]
+#[path = "mac/sys.rs"]
+mod macsys;
+/// CoreMedia / CoreVideo / VideoToolbox declarations (encoder and viewer).
+#[cfg(target_os = "macos")]
+#[path = "mac/media.rs"]
+mod macmedia;
+/// ScreenCaptureKit: the host's picture and sound.
+#[cfg(target_os = "macos")]
+#[path = "mac/sck.rs"]
+mod macsck;
+/// VideoToolbox decoding for the viewer.
+#[cfg(target_os = "macos")]
+#[path = "mac/decode.rs"]
+mod macdecode;
+/// The viewer's AppKit window.
+#[cfg(target_os = "macos")]
+#[path = "mac/viewer.rs"]
+mod macviewer;
 
 /// `log!(...)`: one line to the active log file (or stdout) with the seconds since start.
 #[macro_export]
@@ -97,7 +161,7 @@ macro_rules! log {
 }
 
 #[derive(Parser)]
-#[command(version = update::APP_VERSION, about = "remote control: remote desktop for Windows")]
+#[command(version = update::APP_VERSION, about = "remote control: remote desktop for Windows and macOS")]
 struct Cli {
     /// Without a command: the lobby.
     #[command(subcommand)]
@@ -285,6 +349,15 @@ enum Cmd {
     /// the input desktop.
     #[command(hide = true)]
     Helper(host::HostArgs),
+    /// macOS: the privacy screen's cover, started by the host while a
+    /// controller has it on (see `privacy.rs`).
+    #[cfg(target_os = "macos")]
+    #[command(hide = true)]
+    PrivacyCover {
+        /// The controller's name, shown on the cover.
+        #[arg(long, default_value = "")]
+        name: String,
+    },
     /// Started by the helper as the user: capture this display (`\\.\DISPLAY1`)
     /// with the pointer left out, for the helper.
     #[command(hide = true)]
@@ -432,6 +505,7 @@ enum UiCmd {
     },
 }
 
+#[cfg(windows)]
 fn needs_parent_console() -> bool {
     let mut args = std::env::args_os().skip(1);
     let Some(first) = args.next() else {
@@ -461,6 +535,7 @@ fn needs_parent_console() -> bool {
 
 /// Attaches to the caller's console (if any) for CLI invocations so interactive
 /// commands print to PowerShell/CMD while preserving any redirected/piped stdio.
+#[cfg(windows)]
 fn attach_parent_console() {
     use windows::Win32::{
         Foundation::HANDLE,
@@ -489,6 +564,10 @@ fn attach_parent_console() {
     }
 }
 
+#[cfg(not(windows))]
+fn setup_process() {}
+
+#[cfg(windows)]
 fn setup_process() {
     use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
     unsafe {
@@ -498,17 +577,25 @@ fn setup_process() {
 }
 
 fn main() -> Result<()> {
+    #[cfg(windows)]
     if needs_parent_console() {
         attach_parent_console();
     }
+    let parsed = Cli::parse();
+    // The remote shell owns the console: a library's warning (a relay out of
+    // reach) would land in the middle of the remote prompt.
+    let console_is_remote = matches!(parsed.cmd, Some(Cmd::Shell { .. }));
     let level = std::env::var("RUST_LOG")
         .ok()
         .and_then(|s| s.parse::<tracing_subscriber::filter::LevelFilter>().ok())
-        .unwrap_or(tracing_subscriber::filter::LevelFilter::WARN);
+        .unwrap_or(if console_is_remote {
+            tracing_subscriber::filter::LevelFilter::OFF
+        } else {
+            tracing_subscriber::filter::LevelFilter::WARN
+        });
     tracing_subscriber::fmt().with_max_level(level).init();
     stats::now_us();
     setup_process();
-    let parsed = Cli::parse();
     let cmd = parsed.cmd.unwrap_or(Cmd::Lobby(Default::default()));
     match cmd {
         Cmd::Lobby(a) => {
@@ -525,7 +612,18 @@ fn main() -> Result<()> {
             update::schedule_stale_cleanup();
             trace::init("host");
             goaway::install(false);
-            let r = runtime()?.block_on(node::run_headless(a.node_options(false)));
+            #[cfg(target_os = "macos")]
+            {
+                macsys::ask_host_permissions();
+                power::stay_awake_on_mains();
+            }
+            let opts = a.node_options(false);
+            // macOS: the main thread serves AppKit's requests (the other
+            // side's files when Finder pastes them) while the node runs.
+            #[cfg(target_os = "macos")]
+            let r = macsys::with_main_run_loop(move || runtime()?.block_on(node::run_headless(opts)));
+            #[cfg(not(target_os = "macos"))]
+            let r = runtime()?.block_on(node::run_headless(opts));
             leave_after_goodbye(r)
         }
         Cmd::View(a) => {
@@ -635,6 +733,8 @@ fn main() -> Result<()> {
             update::schedule_stale_cleanup();
             service::run(key)
         }
+        #[cfg(target_os = "macos")]
+        Cmd::PrivacyCover { name } => privacy::run_cover(&name),
         Cmd::Helper(mut a) => {
             service::set_key(a.key.clone());
             service::redirect_output("helper")?;
@@ -651,10 +751,16 @@ fn main() -> Result<()> {
             }
             leave_after_goodbye(r)
         }
+        #[cfg(windows)]
         Cmd::CaptureAgent { device } => wgc::serve(&device),
+        #[cfg(not(windows))]
+        Cmd::CaptureAgent { .. } => anyhow::bail!("capture-agent is only used by the Windows service"),
         Cmd::ClipFiles => clipboard::print_copied_files(),
         Cmd::AudioAgent => audio::agent::serve(),
+        #[cfg(windows)]
         Cmd::DesktopIcons { action } => desktop_icons::run_cli(&action),
+        #[cfg(not(windows))]
+        Cmd::DesktopIcons { .. } => anyhow::bail!("desktop-icons is only used on Windows"),
         #[cfg(feature = "preview")]
         Cmd::PreviewView { name, no_display, fullscreen } => view::run_preview(&name, no_display, fullscreen),
         #[cfg(feature = "preview")]

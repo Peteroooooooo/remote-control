@@ -16,6 +16,7 @@
 use std::{collections::BTreeMap, path::PathBuf, sync::Mutex};
 
 use tokio::sync::mpsc::UnboundedSender;
+#[cfg(windows)]
 use windows::{
     Win32::{
         Foundation::{HWND, POINT},
@@ -203,6 +204,7 @@ fn store(device: &str, choice: &Choice) -> anyhow::Result<()> {
     })
 }
 
+#[cfg(windows)]
 fn screen_of(m: HMONITOR) -> Screen {
     let mut mi = MONITORINFOEXW::default();
     mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
@@ -244,12 +246,44 @@ pub fn start(device: &str, fps: Option<u8>, mbps: Option<f64>) {
     if let Some(m) = mbps {
         choice.mbps = m.clamp(1.0, 1000.0).round() as u16;
     }
-    let mut p = POINT::default();
-    let _ = unsafe { GetCursorPos(&mut p) };
-    let screen = screen_of(unsafe { MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST) });
+    let screen = screen_at_pointer();
     log!("picture: {choice:?} on a {}x{} screen at {} Hz", screen.size.0, screen.size.1, screen.hz);
     *STATE.lock().unwrap() =
         Some(State { device: device.to_string(), choice, save, screen, ctrl: None, line: None, streaming: None });
+}
+
+/// The screen under the pointer.
+#[cfg(windows)]
+fn screen_at_pointer() -> Screen {
+    let mut p = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut p) };
+    screen_of(unsafe { MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST) })
+}
+
+/// The screen under the pointer (size in pixels).
+#[cfg(not(windows))]
+fn screen_at_pointer() -> Screen {
+    let (x, y) = crate::inject::cursor_location();
+    let displays = crate::macsys::active_displays();
+    let d = displays
+        .iter()
+        .copied()
+        .find(|&d| {
+            let b = crate::macsys::display_bounds(d);
+            (x as i32) >= b.left && (x as i32) < b.right && (y as i32) >= b.top && (y as i32) < b.bottom
+        })
+        .or(displays.first().copied());
+    let Some(d) = d else {
+        return Screen { size: (0, 0), hz: 0, dpi_percent: 100 };
+    };
+    let (pw, ph) = crate::macsys::display_pixels(d);
+    let b = crate::macsys::display_bounds(d);
+    let scale = if b.width() > 0 { pw as f64 / b.width() as f64 } else { 1.0 };
+    Screen {
+        size: (pw.min(65535) as u16, ph.min(65535) as u16),
+        hz: crate::monitors::normalize_refresh_hz(crate::macsys::display_hz(d)).min(1000),
+        dpi_percent: ((scale * 100.0).round() as u16).clamp(100, 300),
+    }
 }
 
 /// Where to send later choices.
@@ -604,8 +638,19 @@ fn send(s: &State) {
 /// The session window moved or changed size, or a display changed (its
 /// thread): with 自动, another screen size or refresh rate asks the host for
 /// another picture.
+#[cfg(windows)]
 pub fn follow_window(hwnd: HWND) {
-    let screen = screen_of(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) });
+    follow_screen(screen_of(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }));
+}
+
+/// The session window is on another screen now (the Mac viewer: the screen
+/// under the pointer when the window moved).
+#[cfg(not(windows))]
+pub fn follow_window() {
+    follow_screen(screen_at_pointer());
+}
+
+fn follow_screen(screen: Screen) {
     if screen.size.0 == 0 {
         return;
     }
@@ -689,6 +734,11 @@ pub fn set_streaming(size: (u32, u32), streaming: Streaming) {
 /// For the menu's last line: what the host streams now, if it said.
 pub fn streaming() -> Option<((u32, u32), Streaming)> {
     STATE.lock().unwrap().as_ref().and_then(|s| s.streaming)
+}
+
+/// The host is a Mac (it said so in `Msg::Info`).
+pub fn host_mac() -> bool {
+    streaming().is_some_and(|(_, s)| s.host_mac)
 }
 
 /// Frames come no faster than the screen the session window is on shows

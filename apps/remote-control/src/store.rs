@@ -99,10 +99,45 @@ pub fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
     res
 }
 
+/// The same on the Mac, with `flock` on the companion lock file.
+#[cfg(not(windows))]
+pub fn update_locked<F>(path: &Path, f: F) -> Result<()>
+where
+    F: FnOnce(Option<&str>) -> Option<Vec<u8>>,
+{
+    use std::os::fd::AsRawFd;
+
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    }
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("data");
+    let lock_path = path.with_file_name(format!(".{name}.lock"));
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("open lock {}", lock_path.display()))?;
+    // Released when `lock_file` is closed at the end of this function.
+    if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error()).with_context(|| format!("lock {}", lock_path.display()));
+    }
+    let current = std::fs::read_to_string(path).ok();
+    if let Some(next) = f(current.as_deref()) {
+        write_atomic(path, &next)?;
+    }
+    drop(lock_file);
+    Ok(())
+}
+
 /// Serializes a read-modify-write cycle on `path` across processes and threads
 /// using a companion `.<name>.lock` file locked with `LockFileEx`, then writes
 /// atomically via [`write_atomic`]. Returning `None` from `f` leaves `path`
 /// untouched.
+#[cfg(windows)]
 pub fn update_locked<F>(path: &Path, f: F) -> Result<()>
 where
     F: FnOnce(Option<&str>) -> Option<Vec<u8>>,
@@ -349,6 +384,10 @@ pub struct Settings {
     pub fleet_mode: bool,
     /// Allow remote AI / CLI `exec --admin` requests to elevate to Administrator in service mode.
     pub ai_admin: bool,
+    /// Mac viewer controlling a PC: ⌘ is sent as Ctrl and ⌃ as the Windows
+    /// key (Mac habits: ⌘C copies). Off: the keys go where they sit, ⌘ is the
+    /// Windows key and ⌃ is Ctrl. A Mac host always gets ⌘ as ⌘.
+    pub cmd_as_ctrl: bool,
 }
 
 impl Default for Settings {
@@ -369,6 +408,7 @@ impl Default for Settings {
             hide_trans_tip: false,
             fleet_mode: false,
             ai_admin: true,
+            cmd_as_ctrl: false,
         }
     }
 }
@@ -407,6 +447,7 @@ impl Settings {
                     Some(("hide_trans_tip", v)) => s.hide_trans_tip = v.trim() == "1",
                     Some(("fleet_mode", v)) => s.fleet_mode = v.trim() == "1",
                     Some(("ai_admin", v)) => s.ai_admin = v.trim() != "0",
+                    Some(("cmd_as_ctrl", v)) => s.cmd_as_ctrl = v.trim() == "1",
                     _ => {}
                 }
             }
@@ -422,7 +463,7 @@ impl Settings {
         }
         text += &format!("relay_primary={}\n", self.primary as u8);
         text += &format!(
-            "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nstay_awake={}\nlanguage={}\ntheme={}\ntheme_axis={}\nhost_only={}\nhide_trans_tip={}\nfleet_mode={}\nai_admin={}\n",
+            "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nstay_awake={}\nlanguage={}\ntheme={}\ntheme_axis={}\nhost_only={}\nhide_trans_tip={}\nfleet_mode={}\nai_admin={}\ncmd_as_ctrl={}\n",
             self.public_relays as u8,
             self.lan_visible as u8,
             self.boot_online as u8,
@@ -435,6 +476,7 @@ impl Settings {
             self.hide_trans_tip as u8,
             self.fleet_mode as u8,
             self.ai_admin as u8,
+            self.cmd_as_ctrl as u8,
         );
         write_atomic(path, text.as_bytes())
     }
@@ -444,6 +486,12 @@ impl Settings {
         if !self.name.is_empty() {
             return self.name.clone();
         }
+        #[cfg(target_os = "macos")]
+        {
+            static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            NAME.get_or_init(crate::macsys::computer_name).clone()
+        }
+        #[cfg(not(target_os = "macos"))]
         std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into())
     }
 }
@@ -618,6 +666,7 @@ mod tests {
             hide_trans_tip: true,
             fleet_mode: true,
             ai_admin: false,
+            cmd_as_ctrl: true,
         };
         s.save(&p).unwrap();
         assert_eq!(Settings::load(&p), s);
