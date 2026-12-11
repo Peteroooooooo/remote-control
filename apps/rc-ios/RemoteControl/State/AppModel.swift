@@ -69,6 +69,10 @@ final class AppModel: ObservableObject {
     @Published private(set) var privacyScreen = false
     @Published private(set) var privacyAllowed = false
     @Published private(set) var pendingPrivacy: Bool?
+    /// The host is a Mac (`Streaming::host_mac`, sent with every stream info): the session shows
+    /// the Mac keys, shortcuts and display controls instead of the Windows ones. Remembered per
+    /// computer, so a reconnect does not flash the Windows controls first.
+    @Published private(set) var hostMac = false
     @Published var hintCode = 0
     @Published var hintMessage = ""
     @Published var toast: String?
@@ -86,7 +90,7 @@ final class AppModel: ObservableObject {
     /// Controller-wide audio opt-in, separate from the per-computer stream volume and mute.
     @Published private(set) var audioEnabled = false
     @Published private(set) var audio = SessionAudioState()
-    /// Bidirectional clipboard sync with the connected Windows PC.
+    /// Bidirectional clipboard sync with the connected computer.
     @Published private(set) var clipboardSyncEnabled = true
     /// Automatically push newly copied iOS clipboard content when returning to foreground.
     @Published private(set) var clipboardAutoPush = true
@@ -285,14 +289,18 @@ final class AppModel: ObservableObject {
     var canCancelDisplaySwitch: Bool { monitorSwitch.isPending && monitorSwitch.step != .waitingForFocus }
     var currentDisplayIsVirtual: Bool { monitors.contains { $0.index == currentMonitor && $0.isVirtual } }
     var virtualDisplayCount: Int { monitors.filter(\.isVirtual).count }
+    /// A Mac host has no virtual displays: never offer to create one or install a driver.
     var canOpenVirtualDisplay: Bool {
-        !monitorSwitch.isPending && (phase == .connected || hasNoDisplay) && virtualDisplayCount < Self.maxVirtualDisplays
+        !hostMac && !monitorSwitch.isPending && (phase == .connected || hasNoDisplay) && virtualDisplayCount < Self.maxVirtualDisplays
     }
     var canTogglePrivacy: Bool {
-        !monitorSwitch.isPending
-            && (phase == .connected || hasNoDisplay)
-            && (privacyScreen || privacyAllowed || monitors.contains(where: \.isVirtual) || vdriverStatus == .installed)
+        guard !monitorSwitch.isPending, phase == .connected || hasNoDisplay else { return false }
+        // A Mac covers its own displays: no virtual display or driver involved.
+        if hostMac { return privacyScreen || privacyAllowed }
+        return privacyScreen || privacyAllowed || monitors.contains(where: \.isVirtual) || vdriverStatus == .installed
     }
+    /// The computer in short English text: Mac for a Mac host, else PC.
+    var hostShortName: String { hostMac ? "Mac" : "PC" }
     // A headless host can send the hint after consent but before it can send stream metadata.
     var hasNoDisplay: Bool {
         sessionIsAlive && phase != .paused && hintCode == Self.noDisplayHintCode
@@ -649,6 +657,8 @@ final class AppModel: ObservableObject {
         audioPlayer.reset(sessionToken: generation)
         layer = targetLayer
         activeDevice = device
+        let seenMac = rememberedHostMac(device.id)
+        if hostMac != seenMac { hostMac = seenMac }
         phase = .connecting
         sessionMessage = initialDisplay == nil ? "正在连接 \(device.displayName)…" : "正在连接所选显示器…"
         syncAudioPlayback()
@@ -731,6 +741,7 @@ final class AppModel: ObservableObject {
         }
         layer = .devices
         activeDevice = nil
+        hostMac = false
         phase = .idle
         syncAudioPlayback()
         sessionMessage = ""
@@ -985,7 +996,7 @@ final class AppModel: ObservableObject {
             summary: payload.summary(isEnglish: isEnglish),
             timestamp: Date()
         )
-        showToast(payload.toastText(direction: .fromHost, isEnglish: isEnglish))
+        showToast(payload.toastText(direction: .fromHost, isEnglish: isEnglish, host: hostShortName))
     }
 
     private func autoPushLocalClipboardIfNeeded() {
@@ -1020,7 +1031,7 @@ final class AppModel: ObservableObject {
             timestamp: Date()
         )
         if manual {
-            showToast(validated.toastText(direction: .toHost, isEnglish: isEnglish))
+            showToast(validated.toastText(direction: .toHost, isEnglish: isEnglish, host: hostShortName))
         }
     }
 
@@ -1161,7 +1172,7 @@ final class AppModel: ObservableObject {
 
     func togglePrivacyScreen() {
         guard !monitorSwitch.isPending, phase == .connected || hasNoDisplay else { return }
-        if !privacyScreen && vdriverStatus != .installed {
+        if !hostMac && !privacyScreen && vdriverStatus != .installed {
             if canOpenVirtualDisplay {
                 openCreateVirtualDisplay()
             }
@@ -1600,6 +1611,28 @@ final class AppModel: ObservableObject {
             vdisplayError = adapted
             showToast(adapted)
         }
+    }
+
+    func onHostMac(_ mac: Bool) {
+        guard sessionIsAlive else { return }
+        if hostMac != mac { hostMac = mac }
+        // Opened while the host was taken for Windows; a Mac has no virtual displays.
+        if mac && createVirtualDisplayOpen { dismissCreateVirtualDisplay() }
+        if let id = activeDevice?.id, !id.isEmpty { rememberHostMac(mac, for: id) }
+    }
+
+    /// Ids of the computers that last said they are a Mac.
+    private static let macHostsKey = "mac_host_ids"
+
+    private func rememberedHostMac(_ id: String) -> Bool {
+        (defaults.stringArray(forKey: Self.macHostsKey) ?? []).contains(id)
+    }
+
+    private func rememberHostMac(_ mac: Bool, for id: String) {
+        var ids = defaults.stringArray(forKey: Self.macHostsKey) ?? []
+        guard ids.contains(id) != mac else { return }
+        if mac { ids.append(id) } else { ids.removeAll { $0 == id } }
+        defaults.set(ids, forKey: Self.macHostsKey)
     }
 
     func onVdisplayPref(_ json: String) {

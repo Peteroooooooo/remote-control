@@ -136,6 +136,9 @@ final class RcBridge {
             let payload = Data(bytes: data, count: len)
             RcBridge.sessionMain(ctx, token: token) { $0.onRemoteClipboard(format: format, data: payload) }
         }
+        cb.on_host_mac = { ctx, token, mac in
+            RcBridge.sessionMain(ctx, token: token) { $0.onHostMac(mac) }
+        }
         let err = RcBridge.take(rc_init(filesDir, deviceName, cb))
         return err.isEmpty ? nil : err
     }

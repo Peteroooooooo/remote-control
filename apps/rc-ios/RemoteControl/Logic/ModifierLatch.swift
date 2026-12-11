@@ -27,7 +27,8 @@ struct ModifierLatch {
 
     var anyActive: Bool { states.values.contains { $0 != .off } }
 
-    var shiftActive: Bool { state(Scan.shift) != .off }
+    /// Either Shift (only the Mac keyboard has a right one).
+    var shiftActive: Bool { state(Scan.shift) != .off || state(Scan.rightShift) != .off }
 
     /// Scan codes of the modifiers held now, in a stable order.
     var activeScans: [Int] {

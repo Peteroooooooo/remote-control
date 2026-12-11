@@ -25,12 +25,13 @@ struct ClipboardSyncStatus: Equatable, Sendable {
     let summary: String
     let timestamp: Date
 
-    func label(isEnglish: Bool) -> String {
+    /// `host` names the computer in English: PC, or Mac for a Mac host.
+    func label(isEnglish: Bool, host: String = "PC") -> String {
         switch direction {
         case .fromHost:
-            return isEnglish ? "From PC · \(summary)" : "来自电脑 · \(summary)"
+            return isEnglish ? "From \(host) · \(summary)" : "来自电脑 · \(summary)"
         case .toHost:
-            return isEnglish ? "Sent to PC · \(summary)" : "已发到电脑 · \(summary)"
+            return isEnglish ? "Sent to \(host) · \(summary)" : "已发到电脑 · \(summary)"
         }
     }
 }
@@ -124,16 +125,17 @@ enum ClipboardPayload: Equatable, Sendable {
         }
     }
 
-    func toastText(direction: ClipboardSyncDirection, isEnglish: Bool) -> String {
+    /// `host` names the computer in English: PC, or Mac for a Mac host.
+    func toastText(direction: ClipboardSyncDirection, isEnglish: Bool, host: String = "PC") -> String {
         switch (direction, self) {
         case (.fromHost, .text):
-            return isEnglish ? "Synced text from PC clipboard" : "已同步电脑剪贴板文字"
+            return isEnglish ? "Synced text from \(host) clipboard" : "已同步电脑剪贴板文字"
         case (.fromHost, .png):
-            return isEnglish ? "Synced image from PC clipboard" : "已同步电脑剪贴板图片"
+            return isEnglish ? "Synced image from \(host) clipboard" : "已同步电脑剪贴板图片"
         case (.toHost, .text):
-            return isEnglish ? "Sent text to PC clipboard" : "已发送文字到电脑剪贴板"
+            return isEnglish ? "Sent text to \(host) clipboard" : "已发送文字到电脑剪贴板"
         case (.toHost, .png):
-            return isEnglish ? "Sent image to PC clipboard" : "已发送图片到电脑剪贴板"
+            return isEnglish ? "Sent image to \(host) clipboard" : "已发送图片到电脑剪贴板"
         }
     }
 

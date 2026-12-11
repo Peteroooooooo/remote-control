@@ -219,6 +219,7 @@ final class RemoteScreenView: UIView {
     private var heldKeys = Set<Int>()
     /// Cmd (sent as Win) is held back: iPadOS keeps Cmd+Tab, Cmd+Space, Cmd+H for itself, so
     /// Win goes down only with the next key, or as one tap when Cmd is let go on its own.
+    /// Not for a Mac host, where Cmd is sent as Ctrl (the Mac's ⌘) and a lone ⌘ does nothing.
     private var pendingWin: Int?
     /// Something else happened while Cmd was held back: letting it go is then not a Win tap.
     private var pendingWinUsed = false
@@ -1375,6 +1376,15 @@ final class RemoteScreenView: UIView {
         return Scan.forHIDUsage(k.keyCode.rawValue)
     }
 
+    /// A Mac host gets ⌘ as Ctrl and ⌃ as Win, so each arrives on the Mac as itself.
+    private func remoteScan(_ p: UIPress) -> Int {
+        let s = Self.scan(p)
+        return model?.hostMac == true ? MacKeys.hardwareScan(s) : s
+    }
+
+    /// Windows hosts only: a lone Cmd is the Start menu (see `pendingWin`).
+    private var holdsBackWin: Bool { model?.hostMac != true }
+
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if window != nil {
@@ -1408,7 +1418,7 @@ final class RemoteScreenView: UIView {
         var unhandled = Set<UIPress>()
         var scans: [Int] = []
         for press in presses {
-            let scan = Self.scan(press)
+            let scan = remoteScan(press)
             if scan == 0 {
                 unhandled.insert(press)
             } else {
@@ -1448,7 +1458,7 @@ final class RemoteScreenView: UIView {
         var unhandled = Set<UIPress>()
         var scans: [Int] = []
         for press in presses {
-            let scan = Self.scan(press)
+            let scan = remoteScan(press)
             if scan == 0 {
                 unhandled.insert(press)
             } else {
@@ -1472,7 +1482,7 @@ final class RemoteScreenView: UIView {
 
     private func hardwareKeyDown(_ s: Int) {
         // The key bar already holds this modifier down on the computer.
-        if Self.winScans.contains(s) {
+        if holdsBackWin && Self.winScans.contains(s) {
             if pendingWin == nil && !heldKeys.contains(s) {
                 pendingWin = s
                 pendingWinUsed = false

@@ -8,7 +8,7 @@ private enum ClipboardTransferError: Error {
 }
 
 /// Transferable wrapper for iOS 16+ `PasteButton` so both plain text and images can be sent
-/// directly to the Windows host without triggering an iOS paste confirmation alert.
+/// directly to the host without triggering an iOS paste confirmation alert.
 private struct ClipboardTransferItem: Transferable {
     let payload: ClipboardPayload
 
@@ -38,7 +38,7 @@ private struct ClipboardTransferItem: Transferable {
     }
 }
 
-/// Session options section for bidirectional clipboard sync with the connected Windows PC.
+/// Session options section for bidirectional clipboard sync with the connected computer.
 struct SessionClipboardSection: View {
     @ObservedObject var model: AppModel
 
@@ -53,7 +53,7 @@ struct SessionClipboardSection: View {
                 }
             }
             HStack {
-                Label(model.tr("发送本机剪贴板到电脑", "Send to PC"), systemImage: "paperplane")
+                Label(model.tr("发送本机剪贴板到电脑", "Send to \(model.hostShortName)"), systemImage: "paperplane")
                 Spacer()
                 PasteButton(payloadType: ClipboardTransferItem.self) { items in
                     if let first = items.first {
@@ -80,7 +80,7 @@ struct SessionClipboardSection: View {
 
     private var footerText: String {
         if let status = model.lastClipboardStatus {
-            return status.label(isEnglish: model.isEnglish)
+            return status.label(isEnglish: model.isEnglish, host: model.hostShortName)
         }
         if model.clipboardSyncEnabled {
             return model.tr(

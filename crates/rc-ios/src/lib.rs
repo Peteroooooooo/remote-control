@@ -22,7 +22,7 @@ use rc_android::{
 };
 
 /// Callback table filled in by the app. `ctx` is handed back unchanged to every function.
-/// All function pointers except the optional audio callback must be non-null.
+/// All function pointers except the optional ones (`Option`: audio, clipboard, host Mac) must be non-null.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct RcCallbacks {
@@ -90,9 +90,12 @@ pub struct RcCallbacks {
     pub on_clipboard: Option<extern "C" fn(
         ctx: *mut c_void, session_token: u64, format: u8, data: *const u8, len: usize,
     )>,
+    /// Optional. With every stream info: whether the host is a Mac (it maps PC Ctrl to ⌘,
+    /// Win to ⌃, Alt to ⌥), so the app shows its Mac controls.
+    pub on_host_mac: Option<extern "C" fn(ctx: *mut c_void, session_token: u64, mac: bool)>,
 }
 
-const _: () = assert!(size_of::<RcCallbacks>() == 25 * size_of::<usize>());
+const _: () = assert!(size_of::<RcCallbacks>() == 26 * size_of::<usize>());
 
 // SAFETY: the app promises `ctx` may be used from any thread and stays valid for callbacks
 // already in flight even when the table is replaced.
@@ -291,6 +294,12 @@ impl Callback for CCallback {
             return;
         }
         callback(cb.ctx, session_token, format, data.as_ptr(), data.len());
+    }
+
+    fn on_host_mac(&self, session_token: u64, mac: bool) {
+        let cb = self.current();
+        let Some(callback) = cb.on_host_mac else { return };
+        callback(cb.ctx, session_token, mac);
     }
 }
 
@@ -972,6 +981,7 @@ mod tests {
             offset_of!(RcCallbacks, on_video_frame),
             offset_of!(RcCallbacks, on_audio_pcm),
             offset_of!(RcCallbacks, on_clipboard),
+            offset_of!(RcCallbacks, on_host_mac),
         ];
         for (index, offset) in offsets.into_iter().enumerate() {
             assert_eq!(offset, index * size_of::<usize>());
@@ -1080,6 +1090,7 @@ mod tests {
             on_video_frame,
             on_audio_pcm: None,
             on_clipboard: None,
+            on_host_mac: None,
         };
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
