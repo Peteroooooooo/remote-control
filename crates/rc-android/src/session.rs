@@ -20,7 +20,7 @@ use rc_proto::{
         ALPN, AudioCfg, CAN_HEVC, CLOSE_BUSY, CLOSE_DENIED, CLOSE_DISCONNECTED, CLOSE_HANDOFF,
         CLOSE_LOCKED, CLOSE_NO_ANSWER, CLOSE_NO_DIRECT, CLOSE_NOT_MET, CLOSE_SHUTDOWN,
         CLOSE_STOPPED, CursorImage, FrameHeader, HINT_LOCKED, HINT_NO_DISPLAY, HINT_NONE, HINT_RDP,
-        HINT_UAC, Msg, Quality, STREAM_AUDIO, STREAM_AUX, THROTTLE_AWAY, VdisplayHello,
+        HINT_UAC, Msg, Quality, STREAM_AUDIO, STREAM_AUX, STREAM_CLIPBOARD, THROTTLE_AWAY, VdisplayHello,
         WIN_WATCH_FULL, read_msg,
     },
     reorder::{
@@ -71,6 +71,8 @@ pub trait Callback: Send + Sync + 'static {
     fn on_audio_pcm(&self, session_token: u64, sample_rate: i32, channels: i32, pcm16: &[u8]);
     fn on_route_changed(&self, session_token: u64, relay_only: bool);
     fn on_privacy_screen_state(&self, _token: u64, _on: bool, _error: &str, _allowed: bool) {}
+    /// Remote clipboard payload received from host (`format`: 1 = UTF-8 text, 2 = PNG image).
+    fn on_clipboard(&self, _session_token: u64, _format: u8, _data: &[u8]) {}
     /// `codec`: 0 = H.264, 1 = HEVC
     fn on_video_frame(
         &self,
@@ -171,6 +173,7 @@ pub struct ActiveSession {
     initial_display: DisplaySelection,
     pub(crate) generation: u64,
     ctrl_tx: mpsc::UnboundedSender<Msg>,
+    clip_tx: mpsc::UnboundedSender<(u8, Vec<u8>)>,
     route_tx: mpsc::UnboundedSender<bool>,
     view_state: Arc<Mutex<SessionViewState>>,
     cancel: Arc<AtomicBool>,
@@ -215,6 +218,7 @@ impl ActiveSession {
         ready: tokio::sync::oneshot::Receiver<()>,
     ) -> Self {
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<Msg>();
+        let (clip_tx, clip_rx) = mpsc::unbounded_channel::<(u8, Vec<u8>)>();
         let (route_tx, route_rx) = mpsc::unbounded_channel::<bool>();
         let target_fps = if fps == 0 { 60 } else { fps };
         let view_state = Arc::new(Mutex::new(SessionViewState {
@@ -263,6 +267,7 @@ impl ActiveSession {
             relay_only,
             ctrl_tx.clone(),
             ctrl_rx,
+            clip_rx,
             route_rx,
             cancel.clone(),
             conn_slot.clone(),
@@ -284,6 +289,7 @@ impl ActiveSession {
             initial_display,
             generation,
             ctrl_tx,
+            clip_tx,
             route_tx,
             view_state,
             cancel,
@@ -351,6 +357,10 @@ impl ActiveSession {
 
     pub fn set_relay_only(&self, relay_only: bool) {
         let _ = self.route_tx.send(relay_only);
+    }
+
+    pub fn send_clipboard(&self, format: u8, data: Vec<u8>) {
+        let _ = self.clip_tx.send((format, data));
     }
 
     /// Monitor reports caused by a preliminary focus command are not preferences.
@@ -787,6 +797,7 @@ async fn rejoin(
 struct ConnTasks {
     out_tx: mpsc::UnboundedSender<Msg>,
     inbound_rx: mpsc::UnboundedReceiver<Msg>,
+    clip: Arc<crate::clipboard::ClipSession>,
     ping_epoch: Instant,
     writer: tokio::task::JoinHandle<()>,
     reader: tokio::task::JoinHandle<()>,
@@ -797,6 +808,7 @@ struct ConnTasks {
 
 impl ConnTasks {
     fn abort_all(&self) {
+        self.clip.abort_pending();
         self.writer.abort();
         self.reader.abort();
         self.pinger.abort();
@@ -891,25 +903,31 @@ impl Drop for FrameQueueCloseGuard {
     }
 }
 
-/// The host's one-way streams, each opened with its kind: lossless audio
-/// (`STREAM_AUDIO`) or messages kept off the control stream (`STREAM_AUX`),
-/// which go where the control stream's go.
+/// The host's one-way streams, each opened with its kind: clipboard transfers
+/// (`STREAM_CLIPBOARD`), lossless audio (`STREAM_AUDIO`), or messages kept off
+/// the control stream (`STREAM_AUX`), which go where the control stream's go.
 async fn accept_uni_loop(
     conn: Connection,
     audio_tx: std::sync::mpsc::Sender<crate::audio::AudioPacket>,
     aux_in_tx: mpsc::UnboundedSender<Msg>,
+    clip: Arc<crate::clipboard::ClipSession>,
+    cb: Arc<dyn Callback>,
+    token: u64,
 ) {
     let mut children = tokio::task::JoinSet::new();
     while let Ok(mut recv) = conn.accept_uni().await {
         while children.try_join_next().is_some() {}
         let audio_tx = audio_tx.clone();
         let aux_in_tx = aux_in_tx.clone();
+        let clip = clip.clone();
+        let cb = cb.clone();
         children.spawn(async move {
             let mut kind = [0u8; 1];
             if recv.read_exact(&mut kind).await.is_err() {
                 return;
             }
             match kind[0] {
+                STREAM_CLIPBOARD => clip.receive_stream(recv, cb, token).await,
                 STREAM_AUDIO => crate::audio::recv_lossless_stream(recv, audio_tx).await,
                 STREAM_AUX => {
                     while let Ok(msg) = read_msg(&mut recv).await {
@@ -918,7 +936,9 @@ async fn accept_uni_loop(
                         }
                     }
                 }
-                _ => {}
+                _ => {
+                    let _ = recv.stop(0u32.into());
+                }
             }
         });
     }
@@ -933,10 +953,13 @@ fn spawn_conn_tasks(
     frame_q: &Arc<FrameQueue>,
     audio_tx: &std::sync::mpsc::Sender<crate::audio::AudioPacket>,
     away: &Arc<watch::Sender<bool>>,
+    cb: &Arc<dyn Callback>,
+    token: u64,
 ) -> ConnTasks {
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Msg>();
     let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<Msg>();
     let aux_in_tx = inbound_tx.clone();
+    let clip = Arc::new(crate::clipboard::ClipSession::new(conn.clone(), out_tx.clone()));
 
     let writer = tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
@@ -1009,11 +1032,15 @@ fn spawn_conn_tasks(
         conn.clone(),
         audio_tx.clone(),
         aux_in_tx,
+        clip.clone(),
+        cb.clone(),
+        token,
     ));
 
     ConnTasks {
         out_tx,
         inbound_rx,
+        clip,
         ping_epoch,
         writer,
         reader,
@@ -1030,6 +1057,7 @@ async fn run_session(
     initial_relay_only: bool,
     ctrl_tx: mpsc::UnboundedSender<Msg>,
     mut ctrl_rx: mpsc::UnboundedReceiver<Msg>,
+    mut clip_rx: mpsc::UnboundedReceiver<(u8, Vec<u8>)>,
     mut route_rx: mpsc::UnboundedReceiver<bool>,
     cancel: Arc<AtomicBool>,
     conn_slot: Arc<Mutex<Option<Connection>>>,
@@ -1131,6 +1159,8 @@ async fn run_session(
         &frame_q,
         &audio_tx,
         &peer.away,
+        &cb,
+        token,
     );
     sync_viewer_lifecycle(&peer.throttle, &tasks.out_tx);
     let mut connected_notified = false;
@@ -1153,6 +1183,7 @@ async fn run_session(
         enum LoopEvent {
             Inbound(Option<Msg>),
             Outbound(Option<Msg>),
+            Clipboard(Option<(u8, Vec<u8>)>),
             SwitchRoute(Option<bool>),
             Watch,
         }
@@ -1160,6 +1191,7 @@ async fn run_session(
         let ev = tokio::select! {
             m = tasks.inbound_rx.recv() => LoopEvent::Inbound(m),
             m = ctrl_rx.recv() => LoopEvent::Outbound(m),
+            c = clip_rx.recv() => LoopEvent::Clipboard(c),
             r = route_rx.recv() => LoopEvent::SwitchRoute(r),
             _ = &mut silence => LoopEvent::Watch,
         };
@@ -1178,6 +1210,12 @@ async fn run_session(
                 let _ = tasks.out_tx.send(msg);
             }
             LoopEvent::Outbound(None) => break,
+            LoopEvent::Clipboard(Some((format, data))) => {
+                if live {
+                    tasks.clip.send_local(format, data);
+                }
+            }
+            LoopEvent::Clipboard(None) => break,
             LoopEvent::SwitchRoute(None) => break,
             LoopEvent::Watch => {
                 let now = tokio::time::Instant::now();
@@ -1477,6 +1515,9 @@ async fn run_session(
                         cb.on_stats(token, last_fps, last_kbps, rtt, &last_path_kind);
                     }
                 }
+                Msg::ClipOffer { seq, .. } => {
+                    tasks.clip.on_offer(seq);
+                }
                 _ => {}
             },
         }
@@ -1537,7 +1578,8 @@ async fn run_session(
         fast_rtt.reset();
         last_emitted_rtt = 0;
         peer.audio.runtime.request_reset();
-        tasks = spawn_conn_tasks(&conn, new_send, new_recv, &ctrl_tx, &frame_q, &audio_tx, &peer.away);
+        while clip_rx.try_recv().is_ok() {}
+        tasks = spawn_conn_tasks(&conn, new_send, new_recv, &ctrl_tx, &frame_q, &audio_tx, &peer.away, &cb, token);
         flush_takeover_ctrl(&mut ctrl_rx, &peer, &tasks.out_tx, &cb, token);
         last_heard = tokio::time::Instant::now();
         live = false;

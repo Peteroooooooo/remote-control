@@ -131,6 +131,11 @@ final class RcBridge {
             bridge.audioLock.unlock()
             handler?(token, rate, channels, UnsafeBufferPointer(start: pcm, count: frames * Int(channels)))
         }
+        cb.on_clipboard = { ctx, token, format, data, len in
+            guard let data, len > 0 else { return }
+            let payload = Data(bytes: data, count: len)
+            RcBridge.sessionMain(ctx, token: token) { $0.onRemoteClipboard(format: format, data: payload) }
+        }
         let err = RcBridge.take(rc_init(filesDir, deviceName, cb))
         return err.isEmpty ? nil : err
     }
@@ -232,7 +237,7 @@ final class RcBridge {
 
     func mouseButton(_ button: Int, down: Bool) { rc_send_mouse_button(Int32(clamping: button), down) }
 
-    /// `phase`: 1 down, 2 move, 3 up. `pressure` 0…1.
+    /// phase：0 悬停、1 落笔、2 移动、3 抬笔、4 取消；悬停压力始终为零。
     func pen(phase: Int, _ nx: CGFloat, _ ny: CGFloat, pressure: CGFloat,
              tiltX: Int = 0, tiltY: Int = 0, flags: Int = 0) {
         let normalizedPressure = pressure.isFinite ? min(max(pressure, 0), 1) : 0
@@ -245,6 +250,15 @@ final class RcBridge {
     func key(_ scan: Int, down: Bool) { rc_send_key(Int32(scan), down) }
     func text(_ s: String) { if !s.isEmpty { rc_send_text(s) } }
     func releaseAll() { rc_release_all() }
+
+    /// Sends a local clipboard payload (`format`: 1 = UTF-8 text, 2 = PNG image).
+    func sendClipboard(format: UInt8, data: Data) {
+        guard !data.isEmpty else { return }
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            rc_send_clipboard(format, base, raw.count)
+        }
+    }
 
     func remember(_ id: String) { rc_remember_device(id) }
     func forget(_ id: String) { rc_forget_device(id) }

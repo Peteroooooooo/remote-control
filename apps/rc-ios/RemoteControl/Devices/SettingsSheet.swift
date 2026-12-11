@@ -117,6 +117,24 @@ struct SettingsSheet: View {
                     Text("开启后可在远程会话中调节本机播放音量。关闭不影响电脑自身的音量。")
                 }
 
+                Section {
+                    Toggle(isOn: Binding(get: { model.clipboardSyncEnabled }, set: model.setClipboardSyncEnabled)) {
+                        Label(model.tr("剪贴板双向同步", "Clipboard Sync"), systemImage: "doc.on.clipboard")
+                    }
+                    if model.clipboardSyncEnabled {
+                        Toggle(isOn: Binding(get: { model.clipboardAutoPush }, set: model.setClipboardAutoPush)) {
+                            Label(model.tr("切回前台自动发送到电脑", "Auto-Send on Foreground"), systemImage: "arrow.up.doc")
+                        }
+                    }
+                } header: {
+                    Text(model.tr("剪贴板", "Clipboard"))
+                } footer: {
+                    Text(model.tr(
+                        "与电脑双向同步文字和图片。若不希望 iOS 每次询问粘贴权限，可在系统「设置 → Remote Control → 从其他 App 粘贴」中设为「允许」。",
+                        "Syncs text and images both ways. To skip iOS paste prompts, set Paste from Other Apps to Allow in iOS Settings."
+                    ))
+                }
+
                 ownRelaysSection
 
                 NetworkCheckSection(model: model)
