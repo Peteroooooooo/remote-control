@@ -1224,7 +1224,7 @@ impl Shared {
                                 && st.store.get(&from).is_none() && st.peers.get(&from).is_some_and(|p| p.ask == Ask::In);
                             if still_pending {
                                 match answer {
-                                    Answer::Allow => sh.befriend(&mut st, from, true),
+                                    Answer::Allow | Answer::AllowAlways => sh.befriend(&mut st, from, true),
                                     Answer::Deny => {
                                         if let Some(p) = st.peers.get_mut(&from) {
                                             p.ask = Ask::None;
@@ -4898,6 +4898,15 @@ async fn admit_inner(
         Answer::Deny => return Err(net::CLOSE_DENIED),
         Answer::NoAnswer | Answer::Cancelled => return Err(net::CLOSE_NO_ANSWER),
         Answer::Allow => {}
+        Answer::AllowAlways => {
+            // As if the user had made it "my device" in the lobby.
+            if let Some(d) = st.store.get_mut(&device).filter(|d| !d.auto_accept) {
+                d.auto_accept = true;
+                sh.save(&mut st);
+                log!("{name} ({}) is now allowed without asking", device.fmt_short());
+                sh.ensure(&mut st, device);
+            }
+        }
     }
     if conn.close_reason().is_some() || lan_consent_expired(st.settings.lan_visible, visibility.as_ref()) {
         return Err(net::CLOSE_NO_ANSWER);
