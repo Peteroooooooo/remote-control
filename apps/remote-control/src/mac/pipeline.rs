@@ -469,7 +469,9 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
     let mut quirks = Quirks::default();
     let mut auto = AutoSize::default();
     while !sh.stop.load(Ordering::Relaxed) {
-        match run_once(cfg, &tx, &sh, &info, &mut quirks, &mut auto) {
+        let generation = sh.output.generation();
+        match run_once(cfg, &tx, &sh, &info, &mut quirks, &mut auto, generation) {
+            _ if !sh.output.permits(generation) => {}
             Ok(()) => last_err.clear(),
             Err(e) => {
                 let s = format!("{e:#}");
@@ -529,7 +531,15 @@ fn run_once(
     info: &UnboundedSender<Msg>,
     quirks: &mut Quirks,
     auto: &mut AutoSize,
+    generation: u64,
 ) -> Result<()> {
+    if !sh.output.permits(generation) {
+        let (lock, cv) = &sh.pause_wake;
+        let _ = cv.wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(1), |_| {
+            sh.output.generation() == generation && !sh.stop.load(Ordering::Relaxed)
+        });
+        return Ok(());
+    }
     let (display, rect, msg) = crate::monitors::open(&sh.monitors)?;
     sh.no_display.store(false, Ordering::Relaxed);
     *sh.display.lock().unwrap() = rect;
@@ -555,8 +565,8 @@ fn run_once(
         }
     }
     let mut cap: Option<Capture> = None;
-    while !sh.stop.load(Ordering::Relaxed) {
-        if let Next::Capture = stream(cfg, tx, sh, info, quirks, auto, &mut cap, &target, (cw, ch))? {
+    while !sh.stop.load(Ordering::Relaxed) && sh.output.permits(generation) {
+        if let Next::Capture = stream(cfg, tx, sh, info, quirks, auto, &mut cap, &target, (cw, ch), generation)? {
             break;
         }
     }
@@ -597,6 +607,7 @@ fn stream(
     cap_slot: &mut Option<Capture>,
     target: &Target,
     (cw, ch): (u32, u32),
+    generation: u64,
 ) -> Result<Next> {
     let mut quality = {
         let g = sh.quality.lock().unwrap();
@@ -673,6 +684,9 @@ fn stream(
     let mut checked = Instant::now();
     let cover_gen = crate::privacy::cover_gen();
     while !sh.stop.load(Ordering::Relaxed) {
+        if !sh.output.permits(generation) {
+            return Ok(Next::Capture);
+        }
         if crate::monitors::switch_pending(&sh.monitors) {
             return Ok(Next::Capture);
         }
@@ -811,6 +825,9 @@ fn stream(
         if sh.want_key.swap(false, Ordering::Relaxed) {
             enc.request_key();
         }
+        if !sh.output.permits(generation) {
+            return Ok(Next::Capture);
+        }
         pending = None;
         let t_enc = Instant::now();
         let enc_start_ns = macsys::host_time_ns();
@@ -865,7 +882,7 @@ fn stream(
             }
         }
         let hdr = FrameHeader { key: e.key, hevc, yuv444: enc.yuv444, width: w as u16, height: h as u16, host_us };
-        let f = tx.submit(sh.output.generation(), hdr, &e.data, normal, budget, host_us, encode_us);
+        let f = tx.submit(generation, hdr, &e.data, normal, budget, host_us, encode_us);
         if crate::trace::on() {
             crate::trace::mark(f, "update", Some(shown_at as i64));
             crate::trace::mark(f, "enc_start", Some(enc_start_ns as i64));

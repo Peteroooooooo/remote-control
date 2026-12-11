@@ -160,8 +160,23 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, _caps: u8) {
     let mut shapes_sent = 0u64;
     let mut repeats = 0u64;
     let mut was_hidden = false;
+    let mut previous = sh.output.generation();
     while !sh.stop.load(Ordering::Relaxed) {
         std::thread::sleep(if sh.viewer_away.load(Ordering::Relaxed) { Duration::from_millis(250) } else { POLL });
+        let generation = sh.output.generation();
+        if !sh.output.permits(generation) {
+            continue;
+        }
+        if previous != generation {
+            previous = generation;
+            ids.clear();
+            last_key = None;
+            last_meta = None;
+            last_pos = None;
+            shown = false;
+            last_norm = None;
+            was_hidden = false;
+        }
         let (x, y) = crate::inject::cursor_location();
         let moved = last_pos.is_some_and(|p| p != (x, y));
         last_pos = Some((x, y));
@@ -186,7 +201,6 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, _caps: u8) {
             shown = p.is_some();
             last_norm = p;
             let (x, y) = p.unwrap_or((0, 0));
-            let generation = sh.output.generation();
             if out.send((generation, Msg::CursorPos { visible: shown, x, y })).is_err() {
                 break;
             }
@@ -196,7 +210,7 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, _caps: u8) {
             if !was_hidden {
                 was_hidden = true;
                 last_key = None;
-                if out.send((sh.output.generation(), Msg::CursorHidden)).is_err() {
+                if out.send((generation, Msg::CursorHidden)).is_err() {
                     break;
                 }
             }
@@ -231,7 +245,6 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, _caps: u8) {
             shapes_sent += 1;
             Msg::CursorShape { id, image: img }
         };
-        let generation = sh.output.generation();
         if out.send((generation, msg)).is_err() {
             break;
         }

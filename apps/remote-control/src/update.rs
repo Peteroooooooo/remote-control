@@ -284,11 +284,13 @@ pub async fn check() -> Result<CheckResult> {
     bail!("all update sources failed: {}", errors.join("; "))
 }
 
+#[cfg(windows)]
 struct UpdateLock {
     release: Option<std::sync::mpsc::Sender<()>>,
     holder: Option<std::thread::JoinHandle<()>>,
 }
 
+#[cfg(windows)]
 impl Drop for UpdateLock {
     fn drop(&mut self) {
         self.release.take();
@@ -298,6 +300,11 @@ impl Drop for UpdateLock {
     }
 }
 
+#[cfg(not(windows))]
+struct UpdateLock {
+    _file: std::fs::File,
+}
+
 #[cfg(windows)]
 fn is_user_admin() -> bool {
     unsafe { windows::Win32::UI::Shell::IsUserAnAdmin() }.as_bool()
@@ -305,7 +312,7 @@ fn is_user_admin() -> bool {
 
 #[cfg(not(windows))]
 fn is_user_admin() -> bool {
-    false
+    unsafe { libc::geteuid() == 0 }
 }
 
 #[cfg(windows)]
@@ -368,11 +375,40 @@ fn acquire_update_lock() -> Result<UpdateLock> {
 
 #[cfg(not(windows))]
 fn acquire_update_lock() -> Result<UpdateLock> {
-    Ok(UpdateLock { release: None, holder: None })
+    use std::os::fd::AsRawFd;
+    let lock_path = std::env::temp_dir().join("remote-control-update.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("open update lock {}", lock_path.display()))?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(libc::EWOULDBLOCK) | Some(libc::EAGAIN)) {
+            bail!(
+                "{}",
+                crate::i18n::tr("已有另一个更新任务正在进行，请稍后重试", "Another update is already in progress")
+            );
+        }
+        return Err(err).with_context(|| format!("lock {}", lock_path.display()));
+    }
+    Ok(UpdateLock { _file: file })
 }
 
+#[cfg(windows)]
 fn protected_staging_dir() -> PathBuf {
     crate::service::old_install_dir().join("update-staging")
+}
+
+#[cfg(not(windows))]
+fn protected_staging_dir() -> PathBuf {
+    if is_user_admin() {
+        PathBuf::from("/Library/Caches/remote-control/update-staging")
+    } else {
+        crate::service::old_install_dir().join("update-staging")
+    }
 }
 
 /// Ensures `dir` exists and restricts its DACL to SYSTEM and Administrators so
@@ -435,8 +471,29 @@ fn ensure_protected_staging_dir() -> Result<PathBuf> {
 
 #[cfg(not(windows))]
 fn ensure_protected_staging_dir() -> Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     let dir = protected_staging_dir();
-    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .with_context(|| format!("create {}", dir.display()))?;
+    let meta = std::fs::symlink_metadata(&dir)
+        .with_context(|| format!("stat {}", dir.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        bail!("refusing to use non-directory staging path {}", dir.display());
+    }
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        bail!("staging dir {} is owned by uid {}, expected {euid}", dir.display(), meta.uid());
+    }
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("chmod 0700 {}", dir.display()))?;
+    let meta = std::fs::symlink_metadata(&dir)
+        .with_context(|| format!("re-stat {}", dir.display()))?;
+    if meta.mode() & 0o022 != 0 {
+        bail!("staging dir {} has unsafe permissions {:o}", dir.display(), meta.mode() & 0o777);
+    }
     Ok(dir)
 }
 
