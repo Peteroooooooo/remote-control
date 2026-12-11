@@ -17,7 +17,7 @@ use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayUrl, SecretKey,
     endpoint::{Connection, ConnectionError, RecvStream, SendStream},
 };
-use tokio::{sync::mpsc, task::AbortHandle};
+use tokio::{sync::{mpsc, watch}, task::AbortHandle};
 use windows::Win32::Foundation::HWND;
 
 use crate::{
@@ -198,6 +198,7 @@ impl CtrlTx {
 
 struct Shared {
     ctrl: CtrlTx,
+    caps: watch::Sender<u8>,
     active_conn: Mutex<Connection>,
     /// Its endpoint (another one after a 线路 change).
     active_ep: Mutex<Endpoint>,
@@ -357,13 +358,22 @@ fn hello_vdisplay(device: &str, read_only: bool) -> crate::proto::VdisplayHello 
     hello
 }
 
+fn require_h264(caps: &watch::Sender<u8>) {
+    caps.send_if_modified(|bits| {
+        let before = *bits;
+        *bits &= !(CAN_HEVC | CAN_HEVC444);
+        *bits != before
+    });
+}
+
 fn desktop_hello(
-    caps: u8,
+    caps: &mut watch::Receiver<u8>,
     proof: String,
     quality: crate::proto::Quality,
     vdisplay: crate::proto::VdisplayHello,
     restore_vdisplays: Vec<crate::proto::VdisplaySpec>,
 ) -> Msg {
+    let caps = *caps.borrow_and_update();
     match CHILD_GRANT.lock().unwrap().as_ref() {
         Some(grant) => Msg::PrivateHello { caps, proof, quality, vdisplay, grant: grant.clone() },
         None if caps & crate::proto::CAN_VDISPLAY_MEMORY != 0 =>
@@ -1983,8 +1993,10 @@ fn run_connected(
         }
     });
 
+    let (caps, mut hello_caps) = watch::channel(caps);
     let sh = Arc::new(Shared {
         ctrl: ctrl_tx.clone(),
+        caps,
         active_conn: Mutex::new(conn.clone()),
         active_ep: Mutex::new(route.ep.clone()),
         reconnecting: AtomicBool::new(false),
@@ -2053,7 +2065,7 @@ fn run_connected(
                 }
                 let choice = crate::quality::choice();
                 let restore = if primary { crate::quality::restore_vdisplays(&id, a.view_only) } else { Vec::new() };
-                let hello = desktop_hello(caps, proof.clone(), choice.quality(init_screen), hello_vdisplay(&id, a.view_only), restore);
+                let hello = desktop_hello(&mut hello_caps, proof.clone(), choice.quality(init_screen), hello_vdisplay(&id, a.view_only), restore);
                 match rt.block_on(async {
                     send.write_all(&hello.encode()).await?;
                     if primary { send.write_all(&Msg::Audio(crate::audio::config::choice()).encode()).await } else { Ok(()) }
@@ -2219,7 +2231,13 @@ fn run_connected(
         let (sh, frames) = (sh.clone(), frames.clone());
         std::thread::Builder::new().name("render".into()).spawn(move || {
             if let Err(e) = render_loop(&sh, frames, HWND(hwnd_raw as *mut _)) {
+                let why = format!("{}: {e:#}", tr("本机无法显示远程画面", "This PC cannot display the remote picture"));
                 log!("render: {e:#}");
+                sh.quit.store(true, Ordering::Release);
+                status(&format!("closed\t{why}"));
+                crate::toolbar::closed(&why);
+                std::thread::sleep(CLOSED_NOTICE);
+                window::close();
             }
         })?
     };
@@ -2263,8 +2281,15 @@ fn run_connected(
         rt.spawn(async move {
             let mut watchdog_handle = spawn_watchdog(&rt_handle, sh.clone(), conn.clone());
             loop {
+                let mut codec_change = false;
                 let switch_to = tokio::select! {
+                    biased;
                     reason = conn.closed() => Err(reason),
+                    Ok(()) = hello_caps.changed() => {
+                        codec_change = true;
+                        conn.close(0u32.into(), b"retry");
+                        Err(conn.closed().await)
+                    }
                     Some(want) = line_rx.recv() => Ok(want),
                 };
                 let handoff_wait = switch_to.is_err();
@@ -2310,7 +2335,9 @@ fn run_connected(
                         window::game_mouse::connected(false);
                         let silent = sh.silent.load(Ordering::SeqCst);
                         let leaving = sh.quit.load(Ordering::Relaxed) || wstate.closed.load(Ordering::Relaxed);
-                        let why = if leaving { None } else if paired_child && privacy_rebind(&reason) {
+                        let why = if leaving { None } else if codec_change && matches!(reason, ConnectionError::LocallyClosed) {
+                            Some(Rejoin::Lost)
+                        } else if paired_child && privacy_rebind(&reason) {
                             Some(Rejoin::Privacy)
                         } else { rejoin_for(&reason, silent) };
                         let Some(why_rejoin) = why else {
@@ -2343,6 +2370,7 @@ fn run_connected(
                                 log!("host is handing off (CLOSE_HANDOFF); reconnecting...");
                                 tr("对方正在切换后台服务，正在重连…", "Remote PC switching to service, reconnecting…")
                             }
+                            Rejoin::Lost if codec_change => tr("正切换至 H.264 软件解码…", "Switching to H.264 software decoding…"),
                             Rejoin::Lost => {
                                 log!("connection lost ({}); reconnecting...", if silent { "host silent".to_string() } else { reason.to_string() });
                                 tr("连接中断，正在重连…", "Connection lost, reconnecting…")
@@ -2470,7 +2498,7 @@ fn run_connected(
                     }
                     let quality = choice.quality(screen);
                     let restore = if primary { crate::quality::restore_vdisplays(&dev_id, view_only) } else { Vec::new() };
-                    let hello = desktop_hello(caps, proof.clone(), quality, hello_vdisplay(&dev_id, view_only), restore);
+                    let hello = desktop_hello(&mut hello_caps, proof.clone(), quality, hello_vdisplay(&dev_id, view_only), restore);
                     if let Err(e) = async {
                         new_send.write_all(&hello.encode()).await?;
                         if primary { new_send.write_all(&Msg::Audio(crate::audio::config::choice()).encode()).await } else { Ok(()) }
@@ -2777,6 +2805,23 @@ struct DecodeState {
 }
 
 impl DecodeState {
+    fn present_failed(&mut self, gpu: &Gpu, err: anyhow::Error) -> Result<()> {
+        use windows::Win32::{Foundation::{E_NOINTERFACE, E_NOTIMPL},
+            Graphics::Dxgi::{DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_UNSUPPORTED}};
+        let hr = err.downcast_ref::<windows::core::Error>().map(|e| e.code());
+        if !matches!(hr, Some(DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET | DXGI_ERROR_DEVICE_HUNG))
+            && gpu.device_removed_reason().is_none()
+        {
+            if gpu.is_warp || !matches!(hr, Some(DXGI_ERROR_UNSUPPORTED | E_NOINTERFACE | E_NOTIMPL)) {
+                return Err(err);
+            }
+            self.use_warp = true;
+        }
+        log!("presentation failed ({err:#}); rebuilding renderer (WARP: {})", self.use_warp);
+        self.needs_rebuild = true;
+        Ok(())
+    }
+
     fn note_decode_ok(&mut self) {
         self.init_fails = 0;
         self.hw_decode_fails = 0;
@@ -2813,6 +2858,8 @@ fn decode_batch(
     let mut newest = None;
     for f in batch {
         let size = (f.header.width as u32, f.header.height as u32);
+        // Frames from the old HEVC stream can arrive until the new Hello takes effect.
+        if state.prefer_software && f.header.hevc { continue; }
         let codec = if f.header.hevc { Codec::Hevc } else { Codec::H264 };
         if dec.as_ref().is_none_or(|d| d.1 != size || d.2 != codec || d.3 != f.header.yuv444) {
             if !f.header.key {
@@ -2844,14 +2891,11 @@ fn decode_batch(
                             size.0,
                             size.1
                         );
-                        match Decoder::new_software(gpu, size.0, size.1, codec) {
-                            Ok(sw) => {
-                                state.prefer_software = true;
-                                log!("decoding {}x{} {} in software", size.0, size.1, codec.name());
-                                Ok(sw)
-                            }
-                            Err(sw_err) => Err(sw_err.context(format!("hardware: {hw_err:#}; software"))),
-                        }
+                        state.prefer_software = true;
+                        require_h264(&sh.caps);
+                        if f.header.hevc { break; }
+                        Decoder::new_software(gpu, size.0, size.1, Codec::H264)
+                            .map_err(|e| e.context(format!("hardware: {hw_err:#}; software")))
                     }
                 }
             };
@@ -2905,6 +2949,7 @@ fn decode_batch(
                     break;
                 }
                 if state.note_decode_err() {
+                    require_h264(&sh.caps);
                     log!(
                         "hardware decoder failed {} consecutive times; switching to software decoder",
                         state.hw_decode_fails
@@ -2917,27 +2962,15 @@ fn decode_batch(
     newest
 }
 
-/// After a failed present or device loss: drop the old flip-model swap chain
-/// first (DXGI rejects a second flip swap chain on the same HWND), then build
-/// a fresh D3D11 device and presenter.
-fn rebuild(gpu: &mut Gpu, pres: &mut Option<Presenter>, hwnd: HWND, use_warp: bool) -> bool {
-    *pres = None;
-    let build_hw = || Gpu::default_adapter().and_then(|g| Presenter::new(&g, hwnd).map(|p| (g, p)));
-    let build_warp = || Gpu::warp().and_then(|g| Presenter::new(&g, hwnd).map(|p| (g, p)));
-    let res = if use_warp { build_warp() } else { build_hw().or_else(|_| build_warp()) };
-    match res {
-        Ok((g, p)) => {
-            log!("renderer rebuilt on {}", g.name);
-            *gpu = g;
-            *pres = Some(p);
-            true
-        }
-        Err(e) => {
-            log!("renderer rebuild failed: {e:#}");
-            std::thread::sleep(Duration::from_millis(100));
-            false
+fn build_renderer(hwnd: HWND, warp_only: bool) -> Result<(Gpu, Presenter)> {
+    let with_presenter = |gpu: Gpu| Presenter::new(&gpu, hwnd).map(|p| (gpu, p));
+    if !warp_only {
+        match Gpu::default_adapter().and_then(with_presenter) {
+            Ok(pair) => return Ok(pair),
+            Err(e) => log!("hardware renderer unavailable ({e:#}); trying WARP"),
         }
     }
+    Gpu::warp().and_then(with_presenter)
 }
 
 // A detached window survives a privacy transition, but none of its old pixels may.
@@ -2979,11 +3012,12 @@ fn popout_picture_rejects_pre_transition_and_paused_frames_after_reopen() {
 fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
     mf::init_thread()?;
     let _wlan = crate::wlan::LowLatency::enter();
-    let mut gpu = Gpu::default_adapter().or_else(|_| Gpu::warp())?;
-    let mut pres = Some(Presenter::new(&gpu, hwnd)?);
+    let (mut gpu, presenter) = build_renderer(hwnd, false)?;
+    let mut pres = Some(presenter);
     log!("decoding on {}", gpu.name);
     let mut dstate = DecodeState::default();
-    if gpu.name.contains("(WARP)") {
+    if gpu.is_warp {
+        require_h264(&sh.caps);
         dstate.prefer_software = true;
         dstate.use_warp = true;
     }
@@ -3020,7 +3054,7 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
                 maybe_request_key(sh, &mut last_key_req, Instant::now());
             }
         }
-        if dstate.needs_rebuild || pres.is_none() {
+        if dstate.needs_rebuild {
             let was_hw_dec = dec.as_ref().is_some_and(|d| !d.0.is_software()) || !dstate.prefer_software;
             let device_lost = gpu.device_removed_reason().is_some();
             dec = None;
@@ -3039,13 +3073,15 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
                     log!("GPU device lost in software decode mode; switching renderer to WARP");
                 }
             }
-            if rebuild(&mut gpu, &mut pres, hwnd, dstate.use_warp) {
-                if gpu.name.contains("(WARP)") {
-                    dstate.prefer_software = true;
-                    dstate.use_warp = true;
-                }
-                maybe_request_key(sh, &mut last_key_req, Instant::now());
-            }
+            // DXGI allows only one flip-model swap chain per HWND.
+            drop(pres.take());
+            let (next, presenter) = build_renderer(hwnd, dstate.use_warp)?;
+            gpu = next;
+            pres = Some(presenter);
+            dstate.use_warp = gpu.is_warp;
+            dstate.prefer_software |= gpu.is_warp;
+            if dstate.prefer_software { require_h264(&sh.caps); }
+            maybe_request_key(sh, &mut last_key_req, Instant::now());
             continue;
         }
         if dstate.init_fails >= MAX_DECODER_INIT_FAILS {
@@ -3073,8 +3109,7 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
             match pres.as_mut().expect("present above").blank(&gpu) {
                 Ok(shown) => blank_pending = !shown,
                 Err(e) => {
-                    log!("blank present failed ({e:#}); rebuilding renderer");
-                    dstate.needs_rebuild = true;
+                    dstate.present_failed(&gpu, e)?;
                     continue;
                 }
             }
@@ -3190,13 +3225,8 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
                 }
                 Ok(Show::Closed) => break,
                 Err(e) => {
-                    if let Some(reason) = gpu.device_removed_reason() {
-                        log!("present failed ({e:#}; device removed reason: {reason}); rebuilding renderer");
-                    } else {
-                        log!("present failed ({e:#}); rebuilding renderer");
-                    }
                     sh.render.lock().unwrap().errors += 1;
-                    dstate.needs_rebuild = true;
+                    dstate.present_failed(&gpu, e)?;
                     continue;
                 }
             }
@@ -3222,12 +3252,7 @@ fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND) -> Result<()> {
                 }
                 Ok(Show::Closed) => break,
                 Err(e) => {
-                    if let Some(reason) = gpu.device_removed_reason() {
-                        log!("present on resize failed ({e:#}; device removed reason: {reason}); rebuilding renderer");
-                    } else {
-                        log!("present on resize failed ({e:#}); rebuilding renderer");
-                    }
-                    dstate.needs_rebuild = true;
+                    dstate.present_failed(&gpu, e)?;
                 }
             }
         }
@@ -4049,6 +4074,31 @@ mod tests {
         assert_eq!(ms, [500, 1000, 2000, 2000, 2000, 2000]);
         assert_eq!(rejoin_backoff(u32::MAX), Duration::from_secs(2));
         assert!(REJOIN_FOR >= Duration::from_secs(30) && REJOIN_FOR <= Duration::from_secs(60));
+    }
+
+    #[tokio::test]
+    async fn software_fallback_renegotiates_h264_once_and_preserves_noncodec_caps() {
+        let kept = crate::proto::CAN_LOCK_KEYS | crate::proto::CAN_PRIVATE_POPOUT;
+        let hw = kept | CAN_HEVC | CAN_HEVC444;
+        let (caps, mut rx) = watch::channel(hw);
+        let send_hello = |rx: &mut watch::Receiver<u8>| {
+            let wire = desktop_hello(rx, "proof".into(), Default::default(), Default::default(), vec![]).encode();
+            match Msg::decode(&wire[4..]).unwrap() {
+                Msg::Hello { caps, proof, .. } | Msg::PrivateHello { caps, proof, .. } => {
+                    assert_eq!(proof, "proof");
+                    caps
+                }
+                other => panic!("unexpected hello: {other:?}"),
+            }
+        };
+        assert_eq!(send_hello(&mut rx), hw);
+        require_h264(&caps);
+        assert!(rx.has_changed().unwrap());
+        rx.changed().await.unwrap();
+        assert_eq!(send_hello(&mut rx), kept);
+        require_h264(&caps);
+        assert!(!rx.has_changed().unwrap());
+        assert_eq!(send_hello(&mut rx), kept); // Later network reconnect.
     }
 
     #[test]

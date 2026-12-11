@@ -188,7 +188,12 @@ impl Capture {
             {
                 let fmts = [DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM];
                 out5.DuplicateOutput1(&gpu.device, 0, &fmts)
-                    .or_else(|_| output.DuplicateOutput(&gpu.device))
+                    .or_else(|e| match e.code() {
+                        windows::Win32::Foundation::E_ACCESSDENIED
+                        | windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED
+                        | windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_RESET => Err(e),
+                        _ => output.DuplicateOutput(&gpu.device),
+                    })
                     .context("DuplicateOutput")?
             } else {
                 output.DuplicateOutput(&gpu.device).context("DuplicateOutput")?
@@ -210,10 +215,8 @@ impl Capture {
     }
 
     /// GDI `BitBlt` fallback capture for a display (SDR `B8G8R8A8_UNORM`).
-    /// Used when DXGI desktop duplication stalls without delivering an initial
-    /// frame (e.g. static Winlogon / post-RDP disconnect where DWM does not
-    /// submit a new Present). Always captures top-down 32bpp BGRX from the
-    /// monitor's virtual-screen coordinates.
+    /// Only for unrestricted desktop capture: these pixels come from a rectangle
+    /// in virtual-screen coordinates, not a surface bound to an output.
     pub fn gdi(output: &IDXGIOutput1) -> Result<Capture> {
         unsafe {
             let desc = output.GetDesc().context("IDXGIOutput1::GetDesc")?;
@@ -387,11 +390,6 @@ impl Capture {
     /// Whether the image comes from WGC (without the pointer).
     pub fn is_wgc(&self) -> bool {
         matches!(self.src, Source::Wgc(_) | Source::Agent(_))
-    }
-
-    /// Whether the image comes from DXGI desktop duplication.
-    pub fn is_dxgi(&self) -> bool {
-        matches!(self.src, Source::Dxgi { .. })
     }
 
     /// Whether the image comes from the GDI `BitBlt` fallback backend.
@@ -592,7 +590,7 @@ fn grab_gdi(gdi: &mut GdiCapture, image: &ID3D11Texture2D, gpu: &Gpu, timeout_ms
     unsafe {
         let hdc_screen = GetDC(None);
         if hdc_screen.is_invalid() {
-            return Ok(Grab::Timeout);
+            anyhow::bail!("GetDC(NULL) failed while capturing desktop");
         }
         let ok = BitBlt(
             gdi.dc_mem,
@@ -606,9 +604,7 @@ fn grab_gdi(gdi: &mut GdiCapture, image: &ID3D11Texture2D, gpu: &Gpu, timeout_ms
             SRCCOPY | CAPTUREBLT,
         );
         let _ = ReleaseDC(None, hdc_screen);
-        if ok.is_err() {
-            return Ok(Grab::Timeout);
-        }
+        ok.context("BitBlt desktop capture")?;
         gdi.last_grab = Some(Instant::now());
         let byte_len = (gdi.width as usize) * (gdi.height as usize) * 4;
         let slice = std::slice::from_raw_parts(gdi.bits, byte_len);
@@ -671,7 +667,6 @@ mod tests {
         let gpu = gpu.expect("gpu initialized by open_with_gpu");
         let mut cap = Capture::gdi(&output).expect("Capture::gdi must open on active display");
         assert!(cap.is_gdi());
-        assert!(!cap.is_dxgi());
         assert!(!cap.is_wgc());
         assert!(!cap.fp16);
         assert!(cap.width > 0 && cap.height > 0);

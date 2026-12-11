@@ -117,7 +117,10 @@ impl Selection {
         if self.is_detached() || !roster_allowed(true, &s.list) || candidate.id.is_empty() {
             return Err(DisplayUnavailable.into());
         }
-        if old == candidate.id { return Ok(false); }
+        if old == candidate.id {
+            if s.warp_factory.is_some() { s.switch = true; return Ok(true); }
+            return Ok(false);
+        }
         let bound = Arc::new(AtomicBool::new(false));
         let guarded = authorize(old, candidate, &bound)?;
         s.private_id = Some(candidate.id.clone());
@@ -255,6 +258,7 @@ struct State {
     /// The capture loop should reopen on the wanted display.
     switch: bool,
     checked: Option<Instant>,
+    warp_factory: Option<IDXGIFactory1>,
     vdisp: Option<VirtualDisplayManager>,
 }
 
@@ -627,6 +631,7 @@ pub fn open_with_gpu(sel: &Selection, cached_gpu: &mut Option<Gpu>) -> Result<(I
         bottom: m.y + m.height as i32,
     };
     log!("streaming display {}/{} ({})", i + 1, list.len(), m.name);
+    let reprobe = s.switch || s.list != list || s.warp_factory.as_ref().is_some_and(|f| !unsafe { f.IsCurrent() }.as_bool());
     s.list = list;
     s.current = i;
     s.switch = false;
@@ -653,12 +658,13 @@ pub fn open_with_gpu(sel: &Selection, cached_gpu: &mut Option<Gpu>) -> Result<(I
         drop(s);
         let target_luid = adapter.GetDesc1()?.AdapterLuid;
         let can_reuse = cached_gpu.as_ref().is_some_and(|g| {
-            g.luid.LowPart == target_luid.LowPart
-                && g.luid.HighPart == target_luid.HighPart
+            g.target_luid == target_luid && !(g.is_warp && reprobe)
                 && g.device.GetDeviceRemovedReason().is_ok()
         });
         if !can_reuse {
-            *cached_gpu = Some(Gpu::new(adapter)?);
+            let gpu = Gpu::new_or_warp(adapter)?;
+            sel.0.lock().unwrap().warp_factory = gpu.is_warp.then_some(factory);
+            *cached_gpu = Some(gpu);
         }
         Ok((output.cast()?, rect, bind_receipt))
     }
@@ -782,6 +788,7 @@ pub fn select(sel: &Selection, index: u8) -> Result<bool> {
         .is_some_and(|m| m.id == target.id && m.name == target.name);
     if already_streaming {
         s.wanted_id = Some(target.id);
+        if s.warp_factory.is_some() { s.switch = true; return Ok(true); }
         return Ok(false);
     }
     s.wanted_id = Some(target.id);
@@ -802,6 +809,7 @@ pub fn should_reopen(sel: &Selection) -> bool {
         if s.switch { return true; }
         if s.checked.is_some_and(|t| t.elapsed() < CHECK_EVERY) { return false; }
         s.checked = Some(Instant::now());
+        if s.warp_factory.as_ref().is_some_and(|f| !unsafe { f.IsCurrent() }.as_bool()) { return true; }
         let verify = if (sel.is_detached() || s.bind_receipt.is_some()) && s.private_id.is_some() {
             Some(s.list.get(s.current).map(|m| m.name.clone()).unwrap_or_default())
         } else { None };

@@ -99,6 +99,14 @@ impl Presenter {
                 .CreateSwapChainForHwnd(&gpu.device, hwnd, &desc, None, None)
                 .context("CreateSwapChainForHwnd")?;
             let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+            let shader = match ToRgb::new(gpu) {
+                Ok(shader) => Some(shader),
+                Err(e) if gpu.is_warp => return Err(e.context("WARP picture shader")),
+                Err(e) => {
+                    crate::log!("picture shader: {e:#}; using video processor");
+                    None
+                }
+            };
             let waitable = if let Ok(sc2) = swap.cast::<IDXGISwapChain2>() {
                 let _ = sc2.SetMaximumFrameLatency(1);
                 let h = sc2.GetFrameLatencyWaitableObject();
@@ -109,7 +117,6 @@ impl Presenter {
                 }
                 None
             };
-            let shader = ToRgb::new(gpu).inspect_err(|e| crate::log!("picture shader: {e:#}; the video processor draws")).ok();
             Ok(Presenter { hwnd, swap, waitable, wait_acquired: false, cur_latency: 1, size, shader, rtv: None, vp: None })
         }
     }
@@ -186,6 +193,10 @@ impl Presenter {
             let dest = vp::letterbox(stream, self.size);
             let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
             if !self.shade(gpu, pic, stream, &back, dest) {
+                if gpu.is_warp {
+                    return Err(windows::core::Error::new(windows::Win32::Graphics::Dxgi::DXGI_ERROR_UNSUPPORTED,
+                        "WARP has no usable picture shader").into());
+                }
                 if self.vp.as_ref().is_none_or(|v| v.input != stream) {
                     self.vp = Some(Vp::new(gpu, stream, self.size, vp::YUV_709, vp::RGB_FULL)?);
                 }
@@ -246,7 +257,8 @@ impl Presenter {
             Ok(())
         })();
         if let Err(e) = r {
-            crate::log!("picture shader: {e:#}; the video processor draws");
+            let fallback = if gpu.is_warp { "" } else { "; the video processor draws" };
+            crate::log!("picture shader: {e:#}{fallback}");
             self.shader = None;
             self.rtv = None;
             return false;
