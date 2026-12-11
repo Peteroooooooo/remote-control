@@ -74,6 +74,23 @@ const FALLBACK_AFTER: Duration = Duration::from_secs(10);
 const FALLBACK_EVERY: Duration = Duration::from_secs(5);
 const GUESTS_RETRY: Duration = Duration::from_secs(30);
 
+fn pairing_feedback(meet: Result<()>, has_direct: bool) -> Result<&'static str> {
+    match meet {
+        Ok(()) => Ok("连接码已识别，正在与对方握手…"),
+        Err(e) if e.is::<rc_relay::client::RelayUnreachable>() => {
+            if has_direct {
+                Ok("连接码已识别。中转未响应，正在尝试直连电脑…")
+            } else {
+                Err(anyhow!("连接码已识别，但中转未响应，也没有可用的直连地址。请让两台设备连同一 Wi-Fi，或检查中转网络后重试。"))
+            }
+        }
+        Err(e) if e.downcast_ref::<rc_relay::api::Refusal>() == Some(&rc_relay::api::Refusal::UnknownInvite) => {
+            Err(anyhow!("中转未找到有效邀请，连接码可能已用过或过期。请在电脑上生成新码。"))
+        }
+        Err(e) => Err(anyhow!("连接码已识别，但中转握手失败：{e:#}")),
+    }
+}
+
 /// Decides whether a lobby connection stuck on a public relay without a direct
 /// path should be closed and redialed over a self-hosted relay:
 /// - when the peer itself advertises a self-hosted relay, wait `RELAY_UPGRADE_AFTER`
@@ -477,6 +494,8 @@ struct Inner {
     last_lan_ifaces: Mutex<Option<Vec<(Ipv4Addr, u8)>>>,
     session: Mutex<Option<ActiveSession>>,
     session_gen: AtomicU64,
+    display_save_revision: AtomicU64,
+    confirmed_display_writes: Mutex<BTreeMap<String, (u64, String)>>,
     known_virtual_ids: Mutex<HashSet<String>>,
     pending_vdisplay: Mutex<Option<PendingAutoVdisplay>>,
     session_monitor_dpi: Mutex<BTreeMap<String, u16>>,
@@ -499,6 +518,68 @@ impl Inner {
         *self.bg_tx.borrow()
     }
 }
+
+/// Overlay accepted choices while their disk writes are still queued.
+fn current_vdisplay_pref(inner: &Inner, store: &Store, device_id: &str) -> crate::store::VdisplayPref {
+    let mut pref = store.vdisplay_pref(device_id);
+    if let Some((_, id)) = inner.confirmed_display_writes.lock().unwrap().get(device_id) {
+        pref.last_display_id.clone_from(id);
+    }
+    pref
+}
+
+/// A normal monitor report may refresh the preference, but must not race a pending commit.
+fn save_active_display(inner: &Inner, device_id: &str, generation: u64, disp_id: &str, still_current: impl FnOnce() -> bool) -> Option<crate::store::VdisplayPref> {
+    let mut store = inner.store.lock().unwrap();
+    let writes = inner.confirmed_display_writes.lock().unwrap();
+    if inner.session_gen.load(Ordering::SeqCst) != generation
+        || !still_current()
+        || writes.contains_key(device_id)
+        || store.vdisplay_pref(device_id).last_display_id == disp_id
+    {
+        return None;
+    }
+    drop(writes);
+    Some(store.save_vdisplay_pref(device_id, |p| p.last_display_id = disp_id.to_owned()))
+}
+
+/// Persist an accepted display even if the connection has since closed. Each device's
+/// newest confirmation supersedes its older workers, not confirmations for other devices.
+fn save_confirmed_display(inner: &Inner, device_id: &str, revision: u64) -> Option<crate::store::VdisplayPref> {
+    let mut store = inner.store.lock().unwrap();
+    let id = {
+        let writes = inner.confirmed_display_writes.lock().unwrap();
+        let (latest, id) = writes.get(device_id)?;
+        if *latest != revision { return None; }
+        id.clone()
+    };
+    // Keep the pending entry visible during disk I/O without holding its mutex across fsync.
+    let pref = store.save_vdisplay_pref(device_id, |p| p.last_display_id = id);
+    let mut writes = inner.confirmed_display_writes.lock().unwrap();
+    if writes.get(device_id).is_some_and(|(latest, _)| *latest == revision) {
+        writes.remove(device_id);
+        Some(pref)
+    } else {
+        None
+    }
+}
+
+fn take_session(inner: &Inner, generation: Option<u64>) -> Option<ActiveSession> {
+    let mut session = inner.session.lock().unwrap();
+    if generation.is_some_and(|g| session.as_ref().is_none_or(|s| s.generation != g)) {
+        return None;
+    }
+    let old = session.take();
+    *inner.pending_vdisplay.lock().unwrap() = None;
+    inner.known_virtual_ids.lock().unwrap().clear();
+    inner.session_monitor_dpi.lock().unwrap().clear();
+    let mut audio = inner.audio.lock().unwrap();
+    audio.session_token = 0;
+    audio.device_id = None;
+    audio.host_vol_dragging = false;
+    old
+}
+
 
 pub struct Engine {
     rt: Runtime,
@@ -599,6 +680,8 @@ impl Engine {
             last_lan_ifaces: Mutex::new(None),
             session: Mutex::new(None),
             session_gen: AtomicU64::new(0),
+            display_save_revision: AtomicU64::new(0),
+            confirmed_display_writes: Mutex::new(BTreeMap::new()),
             known_virtual_ids: Mutex::new(HashSet::new()),
             pending_vdisplay: Mutex::new(None),
             session_monitor_dpi: Mutex::new(BTreeMap::new()),
@@ -806,20 +889,14 @@ impl Engine {
             {
                 return;
             }
-            let sess = {
-                let mut guard = inner.session.lock().unwrap();
-                match (guard.as_ref(), bg_sess_gen) {
-                    (Some(s), Some(g)) if s.generation == g => guard.take(),
-                    _ => None,
-                }
-            };
-            if let Some(sess) = sess {
+            if let Some(sess) = bg_sess_gen.and_then(|g| take_session(&inner, Some(g))) {
                 let token = sess.token;
                 tracing::info!("in the background for {} s: ending the session", BACKGROUND_LIMIT.as_secs());
                 sess.close();
                 inner
                     .cb
                     .on_session_state(token, "disconnected", "手机在后台超过 3 分钟，已断开连接");
+                recheck_v6(&inner).await;
             }
         });
     }
@@ -893,10 +970,11 @@ impl Engine {
             let res = self.rt.block_on(async move {
                 let mut invite_relays = Vec::new();
                 let mut home_relays = Vec::new();
+                let mut meet = Ok(());
                 match &cc.find {
                     Find::Relay(urls) => {
                         rc_relay::tls::learn_all(urls);
-                        tokio::time::timeout(
+                        meet = tokio::time::timeout(
                             CODE_NET_TIMEOUT,
                             rc_relay::client::meet(
                                 urls,
@@ -908,7 +986,7 @@ impl Engine {
                             ),
                         )
                         .await
-                        .map_err(|_| anyhow!("中转握手超时，请检查网络"))??;
+                        .unwrap_or_else(|_| Err(rc_relay::client::RelayUnreachable.into()));
                         invite_relays = urls.clone();
                         home_relays = urls.clone();
                     }
@@ -920,6 +998,11 @@ impl Engine {
                     Find::Nowhere => {}
                 }
 
+                let has_direct = meet.is_err() && (
+                    inner.peers.lock().unwrap().get(&target).and_then(PeerState::lan_addr).is_some()
+                    || !net_util::usable_here(cc.addrs.clone()).is_empty()
+                );
+                let feedback = pairing_feedback(meet, has_direct)?;
                 let wake = {
                     let mut peers = inner.peers.lock().unwrap();
                     let p = peers.entry(target).or_insert_with(PeerState::new);
@@ -956,20 +1039,22 @@ impl Engine {
                 inner.guests_wake.notify_one();
                 emit_devices(&inner);
                 wake.notify_one();
-                Ok::<(), anyhow::Error>(())
+                Ok::<_, anyhow::Error>(feedback)
             });
-            ensure_peer_loop(&self.rt, self.inner.clone(), target);
             return match res {
-                Ok(()) => PasteResult {
-                    ok: true,
-                    kind: "conn".into(),
-                    message: "连接码已识别，正在与对方握手…".into(),
-                    device_id: Some(target.to_string()),
-                },
+                Ok(message) => {
+                    ensure_peer_loop(&self.rt, self.inner.clone(), target);
+                    PasteResult {
+                        ok: true,
+                        kind: "conn".into(),
+                        message: message.into(),
+                        device_id: Some(target.to_string()),
+                    }
+                }
                 Err(e) => PasteResult {
                     ok: false,
                     kind: "conn".into(),
-                    message: format!("连接码处理失败: {e:#}"),
+                    message: e.to_string(),
                     device_id: None,
                 },
             };
@@ -1037,18 +1122,46 @@ impl Engine {
         watch_windows: u8,
         session_token: u64,
     ) -> Result<()> {
+        self.connect_with_initial_display(
+            id_hex, fit_w, fit_h, fps, relay_only, screen_w, screen_h, screen_hz,
+            watch_windows, session_token, None,
+        )
+    }
+
+    /// Use a per-connection override instead of changing the saved display before it is confirmed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_with_initial_display(
+        &self,
+        id_hex: &str,
+        fit_w: u16,
+        fit_h: u16,
+        fps: u8,
+        relay_only: bool,
+        screen_w: u16,
+        screen_h: u16,
+        screen_hz: u16,
+        watch_windows: u8,
+        session_token: u64,
+        display_override: Option<String>,
+    ) -> Result<()> {
         let target: EndpointId = id_hex
             .trim()
             .parse()
             .map_err(|_| anyhow!("无效的设备 ID"))?;
-        self.disconnect();
-
+        if display_override.as_ref().is_some_and(|id| id.is_empty() || session_token == 0) {
+            return Err(anyhow!("An explicit display requires a nonempty ID and a nonzero session token"));
+        }
         let generation = self.inner.session_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        // Replacing a session must not schedule the idle-only IPv6 endpoint rebuild.
+        let _guard = self.rt.enter();
+        if let Some(old) = take_session(&self.inner, None) {
+            old.close();
+        }
         let target_str = target.to_string();
         let (initial_pref, initial_audio) = {
             let st = self.inner.store.lock().unwrap();
             (
-                st.vdisplay_pref(&target_str),
+                current_vdisplay_pref(&self.inner, &st, &target_str),
                 st.audio_pref(&target_str),
             )
         };
@@ -1149,7 +1262,7 @@ impl Engine {
                 }
             }),
             build_hello: Arc::new(move || {
-                let pref = inner_hello.store.lock().unwrap().vdisplay_pref(&target_hello);
+                let pref = current_vdisplay_pref(&inner_hello, &inner_hello.store.lock().unwrap(), &target_hello);
                 let auto_mode = if !pref.has_auto {
                     0
                 } else if pref.auto_mode {
@@ -1172,19 +1285,16 @@ impl Engine {
                 }
             }),
             on_active_display_id: Arc::new(move |disp_id| {
-                let updated = {
-                    let mut st = inner_active.store.lock().unwrap();
-                    let cur = st.vdisplay_pref(&target_active);
-                    if cur.last_display_id == disp_id {
-                        None
-                    } else {
-                        Some(st.save_vdisplay_pref(&target_active, |p| {
-                            p.last_display_id = disp_id.to_string();
-                        }))
+                let revision = {
+                    let session = inner_active.session.lock().unwrap();
+                    if !session.as_ref().is_some_and(|s| s.generation == generation && s.can_commit_display()) {
+                        return;
                     }
+                    inner_active.display_save_revision.fetch_add(1, Ordering::SeqCst) + 1
                 };
-                if let Some(pref) = updated
-                    && let Ok(json) = serde_json::to_string(&pref)
+                if let Some(pref) = save_active_display(&inner_active, &target_active, generation, disp_id, || {
+                    inner_active.display_save_revision.load(Ordering::SeqCst) == revision
+                }) && let Ok(json) = serde_json::to_string(&pref)
                 {
                     inner_active.cb.on_vdisplay_pref(session_token, &json);
                 }
@@ -1275,7 +1385,6 @@ impl Engine {
             }),
         };
 
-        let _guard = self.rt.enter();
         // Weak: the session lives in `inner`.
         let weak = Arc::downgrade(&self.inner);
         let lobby: LobbyEndpoint = Arc::new(move || weak.upgrade().and_then(|i| i.endpoint.lock().unwrap().clone()));
@@ -1312,6 +1421,14 @@ impl Engine {
             }
         });
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let weak = Arc::downgrade(&self.inner);
+        let on_finished = move || {
+            if let Some(inner) = weak.upgrade()
+                && take_session(&inner, Some(generation)).is_some()
+            {
+                tokio::spawn(async move { recheck_v6(&inner).await; });
+            }
+        };
         let sess = ActiveSession::start(
             self.inner.secret.clone(),
             target,
@@ -1328,10 +1445,26 @@ impl Engine {
             watch_windows,
             session_token,
             generation,
+            display_override,
+            on_finished,
             ready_rx,
         );
-        *self.inner.session.lock().unwrap() = Some(sess);
-        let _ = ready_tx.send(());
+        {
+            let mut slot = self.inner.session.lock().unwrap();
+            if self.inner.session_gen.load(Ordering::SeqCst) != generation {
+                sess.close();
+                return Err(anyhow!("The connection was superseded"));
+            }
+            let away = self.inner.is_background();
+            sess.send(Msg::Throttle { fps: if away { THROTTLE_AWAY } else { 0 } });
+            *slot = Some(sess);
+        }
+        let inner = self.inner.clone();
+        // If a rebuild was already in progress, get the endpoint only after it finishes.
+        self.rt.spawn(async move {
+            let _rebuild_guard = inner.rebuild_lock.lock().await;
+            let _ = ready_tx.send(());
+        });
         Ok(())
     }
 
@@ -1344,17 +1477,8 @@ impl Engine {
     pub fn disconnect(&self) {
         // Called from a Java thread: closing spawns the endpoint shutdown on the runtime.
         let _guard = self.rt.enter();
-        let had = self.inner.session.lock().unwrap().take();
-        *self.inner.pending_vdisplay.lock().unwrap() = None;
-        self.inner.known_virtual_ids.lock().unwrap().clear();
-        self.inner.session_monitor_dpi.lock().unwrap().clear();
-        {
-            let mut a = self.inner.audio.lock().unwrap();
-            a.session_token = 0;
-            a.device_id = None;
-            a.host_vol_dragging = false;
-        }
-        if let Some(sess) = had {
+        self.inner.session_gen.fetch_add(1, Ordering::SeqCst);
+        if let Some(sess) = take_session(&self.inner, None) {
             sess.close();
             // An IPv6 change seen during the session waited for it to end.
             let inner = self.inner.clone();
@@ -1654,9 +1778,42 @@ impl Engine {
         }
     }
 
+    /// Commit the explicit target only once the caller has presented the new picture.
+    pub fn confirm_initial_display(&self, token: u64) -> bool {
+        let (device_id, revision) = {
+            let session = self.inner.session.lock().unwrap();
+            let Some(s) = session.as_ref().filter(|s| s.token == token && token != 0 && s.generation == self.inner.session_gen.load(Ordering::SeqCst)) else { return false };
+            let Some(id) = s.confirm_initial_display() else { return false };
+            let device_id = s.target.to_string();
+            let revision = self.inner.display_save_revision.fetch_add(1, Ordering::SeqCst) + 1;
+            self.inner.confirmed_display_writes.lock().unwrap().insert(device_id.clone(), (revision, id));
+            (device_id, revision)
+        };
+        let inner = self.inner.clone();
+        self.rt.spawn_blocking(move || {
+            let updated = save_confirmed_display(&inner, &device_id, revision);
+            if let Some(pref) = updated && let Ok(json) = serde_json::to_string(&pref) {
+                inner.cb.on_vdisplay_pref(token, &json);
+            }
+        });
+        true
+    }
+
     pub fn select_monitor(&self, index: u8) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
             s.send(Msg::SelectMonitor { index });
+        }
+    }
+
+    pub fn focus_window_for_preview(&self, token: u64, hwnd: u64) {
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref().filter(|s| s.token == token) {
+            s.focus_window_for_preview(hwnd);
+        }
+    }
+
+    pub fn finish_live_preview_focus(&self, token: u64) {
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref().filter(|s| s.token == token) {
+            s.finish_live_preview_focus();
         }
     }
 
@@ -1896,6 +2053,15 @@ impl Engine {
     pub fn send_release_all(&self) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
             s.send(Msg::ReleaseAll);
+        }
+    }
+
+    pub fn send_clipboard(&self, format: u8, data: Vec<u8>) {
+        if !crate::clipboard::validate_payload(format, data.len()) {
+            return;
+        }
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
+            s.send_clipboard(format, data);
         }
     }
 
@@ -2158,6 +2324,10 @@ fn own_map_urls(inner: &Inner) -> Vec<RelayUrl> {
 
 async fn rebuild_endpoint(inner: &Arc<Inner>) -> Result<()> {
     let _rebuild_guard = inner.rebuild_lock.lock().await;
+    rebuild_endpoint_locked(inner).await
+}
+
+async fn rebuild_endpoint_locked(inner: &Arc<Inner>) -> Result<()> {
     // Close the old endpoint BEFORE binding the new one (matching Windows `renew`)
     // so the relay never sees two endpoints with the same device key at once.
     let old = inner.endpoint.lock().unwrap().take();
@@ -2221,6 +2391,10 @@ fn redial_all(inner: &Arc<Inner>) {
 /// offline for a moment and come back. True if it rebuilt.
 async fn recheck_v6(inner: &Arc<Inner>) -> bool {
     let now = net_util::ipv6_detour().is_some();
+    if now == inner.detoured.load(Ordering::SeqCst) {
+        return false;
+    }
+    let _rebuild_guard = inner.rebuild_lock.lock().await;
     if now == inner.detoured.load(Ordering::SeqCst) || inner.session.lock().unwrap().is_some() {
         return false;
     }
@@ -2231,7 +2405,7 @@ async fn recheck_v6(inner: &Arc<Inner>) -> bool {
     {
         return false;
     }
-    match rebuild_endpoint(inner).await {
+    match rebuild_endpoint_locked(inner).await {
         Ok(()) => {
             redial_all(inner);
             true
@@ -3974,6 +4148,27 @@ mod keep_tests {
         s.parse().unwrap()
     }
 
+    #[tokio::test]
+    async fn pairing_with_an_unreachable_relay_needs_a_direct_candidate() {
+        // 只完成 TCP 建连，不应答 TLS；验证真实 HTTP 超时经过 race 之后仍可分类。
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay = url(&format!("https://{}/", socket.local_addr().unwrap()));
+        let device = SecretKey::generate();
+        let error = rc_relay::client::meet(&[relay], &device, "test", &rc_relay::tls::ca(),
+            SecretKey::generate().public(), [0; 8]).await.unwrap_err();
+        assert!(error.is::<rc_relay::client::RelayUnreachable>(), "{error:#}");
+        assert!(pairing_feedback(Err(error), true).unwrap().contains("尝试直连"));
+        assert!(pairing_feedback(Err(rc_relay::client::RelayUnreachable.into()), false).is_err());
+    }
+
+    #[test]
+    fn pairing_does_not_override_a_relay_answer() {
+        assert!(pairing_feedback(Ok(()), false).is_ok());
+        for error in [rc_relay::api::Refusal::UnknownInvite.into(), rc_relay::api::Refusal::NotOwner.into(), anyhow!("unexpected response")] {
+            assert!(pairing_feedback(Err(error), true).is_err());
+        }
+    }
+
     #[test]
     fn their_relay_only_self_hosted() {
         assert_eq!(their_relay(&[]), None);
@@ -4214,6 +4409,7 @@ mod keep_tests {
             fn on_cursor_pos(&self, _: u64, _: bool, _: i32, _: i32) {}
             fn on_vdriver_status(&self, _: u64, _: i32, _: &str) {}
             fn on_vdisplay_error(&self, _: u64, _: &str) {}
+            fn on_privacy_screen_state(&self, _: u64, _: bool, _: &str, _: bool) {}
             fn on_vdisplay_pref(&self, _: u64, _: &str) {
                 self.0.fetch_add(1, Ordering::Relaxed);
             }
@@ -4247,6 +4443,8 @@ mod keep_tests {
             broadcasts: Mutex::new(Vec::new()),
             session: Mutex::new(None),
             session_gen: AtomicU64::new(0),
+            display_save_revision: AtomicU64::new(0),
+            confirmed_display_writes: Mutex::new(BTreeMap::new()),
             known_virtual_ids: Mutex::new(HashSet::new()),
             pending_vdisplay: Mutex::new(None),
             session_monitor_dpi: Mutex::new(BTreeMap::new()),
@@ -4315,6 +4513,33 @@ mod keep_tests {
         assert!(committed.has_auto && !committed.auto_mode);
         assert_eq!((committed.custom_w, committed.custom_h, committed.custom_hz), (1080, 1920, 90));
         assert_eq!(cb.0.load(Ordering::Relaxed), 1);
+
+        // The next Hello sees a confirmed selection even before the worker runs.
+        inner.confirmed_display_writes.lock().unwrap().insert(dev_id.clone(), (1, "B".into()));
+        inner.session_gen.store(2, Ordering::SeqCst); // A subsequent disconnect/reconnect.
+        {
+            let st = inner.store.lock().unwrap();
+            assert!(st.vdisplay_pref(&dev_id).last_display_id.is_empty());
+            assert_eq!(current_vdisplay_pref(&inner, &st, &dev_id).last_display_id, "B");
+        }
+        assert!(save_active_display(&inner, &dev_id, 2, "A", || true).is_none());
+        // A newer choice for the same host supersedes an older worker, without losing
+        // a separate accepted choice for another host.
+        let other = SecretKey::generate().public().to_string();
+        {
+            let mut writes = inner.confirmed_display_writes.lock().unwrap();
+            writes.insert(dev_id.clone(), (2, "C".into()));
+            writes.insert(other.clone(), (3, "X".into()));
+        }
+        assert!(save_confirmed_display(&inner, &dev_id, 1).is_none());
+        let saved = save_confirmed_display(&inner, &dev_id, 2).unwrap();
+        assert_eq!(saved.last_display_id, "C");
+        assert!(saved.has_auto && !saved.auto_mode);
+        assert_eq!(save_confirmed_display(&inner, &other, 3).unwrap().last_display_id, "X");
+        assert!(inner.confirmed_display_writes.lock().unwrap().is_empty());
+        let (_, reloaded) = Store::load(&dir).unwrap();
+        assert_eq!(reloaded.vdisplay_pref(&dev_id).last_display_id, "C");
+        assert_eq!(reloaded.vdisplay_pref(&other).last_display_id, "X");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4365,6 +4590,8 @@ mod keep_tests {
             session_gen: AtomicU64::new(0),
             known_virtual_ids: Mutex::new(HashSet::new()),
             pending_vdisplay: Mutex::new(None),
+            display_save_revision: AtomicU64::new(0),
+            confirmed_display_writes: Mutex::new(BTreeMap::new()),
             session_monitor_dpi: Mutex::new(BTreeMap::new()),
             audio: Mutex::new(AudioEngineState::default()),
             audio_runtime: Arc::new(AudioRuntime::new(false, 100)),

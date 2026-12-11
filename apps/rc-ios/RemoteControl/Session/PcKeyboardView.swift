@@ -5,14 +5,16 @@ import UIKit
 /// fire on press like a real keyboard; arrows, Backspace and Delete repeat while held.
 struct PcKeyboardView: View {
     @ObservedObject var modifiers: KeyModifiers
+    /// The PC rows, or a Mac host's (`MacKeyboardLayout.rows`).
+    var rows: [[PcKeyboardLayout.Key]] = PcKeyboardLayout.rows
     let onKey: (Int) -> Void
 
     static let gap: CGFloat = 5
 
     var body: some View {
         VStack(spacing: Self.gap) {
-            ForEach(PcKeyboardLayout.rows.indices, id: \.self) { index in
-                PcKeyRow(keys: PcKeyboardLayout.rows[index], modifiers: modifiers, onKey: onKey)
+            ForEach(rows.indices, id: \.self) { index in
+                PcKeyRow(keys: rows[index], modifiers: modifiers, onKey: onKey)
             }
         }
     }
@@ -107,7 +109,7 @@ private struct PcKeyCap: View {
             }
             .onDisappear { release() }
             .accessibilityElement()
-            .accessibilityLabel(key.label(shifted: shifted))
+            .accessibilityLabel(key.spoken ?? key.label(shifted: shifted))
             .accessibilityValue(key.modifier ? KeyCap.stateName(state) : "")
             .accessibilityHint(key.modifier ? KeyCap.modifierHint : "")
             .accessibilityAddTraits(state != .off ? [.isButton, .isSelected] : .isButton)

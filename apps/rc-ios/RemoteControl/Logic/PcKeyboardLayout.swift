@@ -13,6 +13,8 @@ enum PcKeyboardLayout {
         var modifier = false
         /// Shown while Shift is on.
         var shiftLabel: String?
+        /// What VoiceOver reads instead of the label (the Mac keyboard's symbols); nil reads the label.
+        var spoken: String?
 
         var id: String { "\(scan)-\(label)" }
 

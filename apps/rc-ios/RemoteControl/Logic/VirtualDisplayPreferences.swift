@@ -3,10 +3,12 @@ struct VirtualDisplayPreferences: Decodable, Equatable {
     var hasAuto = false
     var autoMode = true
     var custom = VirtualDisplaySpec()
+    var autoPrivacy = false
 
     enum CodingKeys: String, CodingKey {
         case lastDisplayID = "last_display_id", hasAuto = "has_auto", autoMode = "auto_mode"
         case customW = "custom_w", customH = "custom_h", customHz = "custom_hz"
+        case autoPrivacy = "auto_privacy"
     }
 
     init() {}
@@ -21,5 +23,6 @@ struct VirtualDisplayPreferences: Decodable, Equatable {
             height: try c.decodeIfPresent(Int.self, forKey: .customH) ?? 1080,
             hz: try c.decodeIfPresent(Int.self, forKey: .customHz) ?? 60
         )
+        autoPrivacy = try c.decodeIfPresent(Bool.self, forKey: .autoPrivacy) ?? false
     }
 }

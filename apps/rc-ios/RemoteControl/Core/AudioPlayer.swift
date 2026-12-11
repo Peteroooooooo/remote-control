@@ -22,6 +22,7 @@ final class AudioPlayer {
 
     // Audio queue only.
     private var activeSession = false
+    private var pipOwnsSession = false
     private var interrupted = false
     private var mediaServicesResetPending = false
     private var format: AVAudioFormat?
@@ -84,6 +85,27 @@ final class AudioPlayer {
         }
     }
 
+    /// PiP needs a playback-category session even with remote sound disabled. This does not
+    /// admit PCM packets, start the engine or generate audio to keep the app running.
+    func preparePictureInPicture(completion: @escaping (Bool) -> Void) {
+        queue.async {
+            self.pipOwnsSession = true
+            // A new user-initiated PiP request can reactivate the replacement audio session,
+            // even when remote PCM playback remains disabled after a media-services reset.
+            self.mediaServicesResetPending = false
+            self.activateSessionIfNeeded()
+            let ready = self.activeSession
+            DispatchQueue.main.async { completion(ready) }
+        }
+    }
+
+    func endPictureInPicture() {
+        queue.async {
+            self.pipOwnsSession = false
+            if !self.wantsPlayback { self.stopOnQueue() }
+        }
+    }
+
     /// Starts playback (idempotent). The first packet, not a full preroll, starts the node.
     func start() {
         admissionLock.lock()
@@ -142,7 +164,7 @@ final class AudioPlayer {
     }
 
     private func activateSessionIfNeeded(allowInterruptionRecovery: Bool = false) {
-        guard !activeSession, !mediaServicesResetPending, wantsPlayback else { return }
+        guard !activeSession, !mediaServicesResetPending, wantsPlayback || pipOwnsSession else { return }
         guard !interrupted || allowInterruptionRecovery else { return }
         let session = AVAudioSession.sharedInstance()
         do {
@@ -160,7 +182,7 @@ final class AudioPlayer {
     }
 
     private func reportDeviceRate() {
-        guard activeSession, !interrupted, wantsPlayback else { return }
+        guard activeSession, !interrupted, wantsPlayback || pipOwnsSession else { return }
         let rate = AVAudioSession.sharedInstance().sampleRate
         guard rate.isFinite, rate > 0, rate <= Double(Int32.max) else { return }
         let hz = Int(rate.rounded())
@@ -172,6 +194,7 @@ final class AudioPlayer {
     private func stopOnQueue() {
         player.stop()
         engine.stop()
+        guard !pipOwnsSession else { return }
         let wasActive = activeSession
         activeSession = false
         reportedRate = 0

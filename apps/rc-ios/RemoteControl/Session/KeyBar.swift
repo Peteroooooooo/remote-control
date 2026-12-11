@@ -30,6 +30,8 @@ struct KeyBar: View {
         let label: String
         let scan: Int
         var chord: Int? = nil
+        /// A Mac shortcut's modifiers, pressed in order (see `MacShortcut.mods`); used instead of `chord`.
+        var mods: [Int] = []
         var mod = false
         /// SF Symbol drawn instead of `label` where the symbol is clearer.
         var symbol: String? = nil
@@ -81,6 +83,9 @@ struct KeyBar: View {
         shortcutKeys, escapeKeys, modifierKeys, arrowKeys, pageKeys, editKeys, functionKeys,
     ]
 
+    /// A Mac host gets its own keys and shortcuts (`MacShortcuts.swift`).
+    private var keyClusters: [[Key]] { model.hostMac ? Self.macClusters : Self.clusters }
+
     /// Panel padding: panel radius minus inner radius, so the field and keys read concentric.
     private static let panelPadding: CGFloat = Theme.Radius.panel - Theme.Radius.inner
     /// Label height inside the bordered 发送 button; with the style's own insets the
@@ -110,8 +115,13 @@ struct KeyBar: View {
                 toggleButtons
             }
             if pcKeyboardOpen {
-                PcKeyboardView(modifiers: modifiers) { scan in tapKey(scan) }
-                    .transition(.opacity)
+                if model.hostMac {
+                    PcKeyboardView(modifiers: modifiers, rows: MacKeyboardLayout.rows) { scan in tapKey(scan) }
+                        .transition(.opacity)
+                } else {
+                    PcKeyboardView(modifiers: modifiers) { scan in tapKey(scan) }
+                        .transition(.opacity)
+                }
             } else {
                 keyRow
             }
@@ -248,7 +258,7 @@ struct KeyBar: View {
                 }
                 .padding(.horizontal, Theme.Spacing.m)
                 .fixedSize()
-                Text("PC")
+                Text(model.hostShortName)
                     .padding(.horizontal, Theme.Spacing.s)
                     .fixedSize()
             }
@@ -298,12 +308,13 @@ struct KeyBar: View {
     private var keyRow: some View {
         ScrollView(.horizontal) {
             HStack(spacing: Theme.Spacing.s) {
-                ForEach(Self.clusters.indices, id: \.self) { index in
+                let clusters = keyClusters
+                ForEach(clusters.indices, id: \.self) { index in
                     if index > 0 {
                         clusterSeparator
                     }
                     HStack(spacing: Theme.Spacing.xs) {
-                        ForEach(Self.clusters[index]) { key in
+                        ForEach(clusters[index]) { key in
                             KeyCap(
                                 key: key,
                                 state: key.mod ? modifiers.state(key.scan) : .off,
@@ -369,7 +380,10 @@ struct KeyBar: View {
         }
         guard model.canSendSessionInput else { return }
         beforeRemoteInput()
-        if let c = k.chord, !modifiers.isHeld(c) {
+        if !k.mods.isEmpty {
+            let mods = MacShortcuts.unheld(k.mods, isHeld: modifiers.isHeld)
+            if mods.isEmpty { model.tapKey(k.scan) } else { model.chord(mods, k.scan) }
+        } else if let c = k.chord, !modifiers.isHeld(c) {
             model.chord([c], k.scan)
         } else {
             // A shortcut borrows Ctrl only when neither the key bar nor the keyboard holds it.

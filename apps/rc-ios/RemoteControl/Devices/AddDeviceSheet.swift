@@ -1,11 +1,12 @@
 import SwiftUI
 import UIKit
 
-/// Paste a connection code (rc1…) or a self-hosted relay code (rcr1…).
+/// Scan or paste a connection code (rc1…) or a self-hosted relay code (rcr1…).
 struct AddDeviceSheet: View {
     @ObservedObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @State private var code = ""
+    @State private var showScanner = false
 
     private var isCodeEmpty: Bool {
         code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -15,6 +16,10 @@ struct AddDeviceSheet: View {
         NavigationStack {
             Form {
                 Section {
+                    Button { showScanner = true } label: {
+                        Label("扫描二维码", systemImage: "qrcode.viewfinder")
+                    }
+                    .disabled(model.pasteBusy || model.pasteFeedback?.ok == true)
                     TextField("粘贴 rc1… 连接码或 rcr1… 中转码", text: $code, axis: .vertical)
                         .lineLimit(3...6)
                         .autocorrectionDisabled()
@@ -26,7 +31,7 @@ struct AddDeviceSheet: View {
                     }
                     .labelStyle(.titleAndIcon)
                 } footer: {
-                    Text("电脑上点「复制本机连接码」，发到这台设备后粘贴到这里。自建中转码添加后，同一中转下的电脑都能连。")
+                    Text("扫描电脑显示的二维码，或粘贴电脑复制的连接码，再点「添加」。自建中转码添加后，同一中转下的电脑都能连。")
                 }
                 if let feedback = model.pasteFeedback {
                     Section {
@@ -49,6 +54,13 @@ struct AddDeviceSheet: View {
                             .disabled(isCodeEmpty)
                     }
                 }
+            }
+            .sheet(isPresented: $showScanner) {
+                PairingScannerSheet(onCode: { scanned in
+                    code = scanned
+                    model.beginPasteSession()
+                    showScanner = false
+                }, openSettings: model.openAppSettings)
             }
             // A late result from a paste made in an earlier sheet must not land here.
             .onAppear { model.beginPasteSession() }

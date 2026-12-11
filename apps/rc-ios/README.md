@@ -6,16 +6,36 @@ controls a Windows PC running `remote-control.exe`; the phone or tablet is only 
 The network engine is the same Rust code as on Android: `crates/rc-ios` puts a C ABI over the
 engine in `crates/rc-android` (LAN discovery, `rc/meet/1` handshake, QUIC session, input). The UI
 is SwiftUI + UIKit, video is decoded by VideoToolbox through `AVSampleBufferDisplayLayer`.
-Use the **v0.5.7 Windows host** with iOS 0.5.1. Upstream removed legacy message layouts and
+Use the **v1.0.4+ (or v0.5.7+) Windows host** with iOS 0.5.6. Upstream removed legacy message layouts and
 native touch injection in this protocol revision. Compatibility with v0.5.6 or older hosts
 is not guaranteed; upgrading the iOS app does not upgrade the PC.
 
-## What works (iOS 0.5.1, host v0.5.7)
+## Cumulative iOS version history
+
+This section records the intermediate generations included in the cumulative iOS update, including
+versions that were not published as separate upstream releases.
+
+- **0.5.2** — Added camera scanning for computer pairing codes and relay codes as an alternative to paste.
+- **0.5.3** — Improved the camera scanner with a framing guide, continuous focus/exposure, torch,
+  interruption recovery, duplicate-scan gating, and rotation-aware capture. This is the upstream
+  iOS baseline for the cumulative update.
+- **0.5.4** — Added session and display-switch reliability: display-identity validation, fresh-frame
+  gating before input, safer window-focus handoff, reconnect and background recovery, explicit virtual
+  display targeting, and regression checklists for consent, cancellation, and vanished displays.
+- **0.5.5** — Added direct-touch optimizations and Android parity: accurate tap-to-drag anchoring,
+  drag-slop tuning, inertial two-finger scrolling, throttled pointer updates, cursor feedback, privacy
+  screen controls, device rename and icon improvements, photo-library QR scanning, and language preference.
+- **0.5.6** — Keeps same-display app/window switching on the existing live session instead of showing
+  a reconnect transition. Cross-display switching still verifies the target display. The zoom reset
+  control now keeps a stable toolbar slot while the multiplier changes during pinch zoom.
+
+## What works (iOS 0.5.6, host v1.0.4+)
 
 - Computer list: LAN computers show up by themselves (with a Local Network permission check
   and Settings shortcut if access was denied); `rc1…` connection codes and `rcr1…` relay codes
-  can be pasted; remember / agree / refuse / forget, retry (including `unreachable` and live
-  direct-upgrade status).
+  can be scanned with the camera or pasted, then confirmed with Add. The scanner has a
+  framing guide and a torch control on supported devices. Device actions include remember,
+  agree, refuse, forget, and retry (including `unreachable` and live direct-upgrade status).
 - Hub after connecting: live desktop preview, stable-order cards for the PC's running windows
   with thumbnails and app icons, a dock that floats one app's windows to the top, monitor
   switch, floating remember-request banner, and double-tap back guard while live. Tap a card to
@@ -76,8 +96,9 @@ open RemoteControl.xcodeproj               # pick your team under Signing, then 
 The `iOS` GitHub Actions workflow runs Rust tests, runs Swift logic tests (`RemoteControlLogicTests`
 scheme) on a simulator, builds `RcCore.xcframework`, and uploads an unsigned `remote-control.ipa`
 as the `remote-control-ios-unsigned` artifact. Verify the downloaded file with
-`python3 -I scripts/verify-ipa.py <ipa> 0.5.1 <run-number>` from this directory.
-For device/host acceptance scenarios, see [the 0.5.0 test checklist](TESTING-0.5.0.md).
+`python3 -I scripts/verify-ipa.py <ipa> 0.5.6 <run-number>` from this directory.
+For device/host acceptance scenarios, see the [session recovery and display switching checklist](TESTING-SESSION.md),
+[the 0.5.0 test checklist](TESTING-0.5.0.md), and [the QR scanner checklist](TESTING-QR.md).
 
 ## Installing without a Mac
 
