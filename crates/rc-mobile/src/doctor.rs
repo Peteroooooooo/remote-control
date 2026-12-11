@@ -134,7 +134,12 @@ pub async fn diagnose(env: AndroidNetInfo, own_relays: Vec<Vec<RelayUrl>>) -> Do
             }
         }
     }
-    let pub_urls = net_util::public_relays();
+    let policy = rc_node::policy::DoctorPolicy::mobile();
+    let pub_urls = if policy.include_public_relays {
+        net_util::public_relays()
+    } else {
+        Vec::new()
+    };
     let mut all_probe_urls = own_flat.clone();
     for u in &pub_urls {
         if !all_probe_urls.contains(u) {
@@ -1166,7 +1171,7 @@ async fn inspect_relay_group_addrs(urls: &[RelayUrl]) -> (bool, bool, bool) {
 
 async fn check_dns_anomaly(urls: &[RelayUrl]) -> Option<DnsAnomaly> {
     let mut first_sinkhole: Option<DnsAnomaly> = None;
-    for (host, port) in rc_proto::net::doctor_dns_targets(urls) {
+    for (host, port) in rc_net::net::doctor_dns_targets(urls) {
         if let Ok(Ok(addrs)) =
             tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host((host, port))).await
         {

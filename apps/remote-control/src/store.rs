@@ -31,11 +31,13 @@ pub struct Device {
     pub phone: bool,
     /// Hardware form factor (`rc_proto::proto::FORM_*`: 0 = unknown, 1 = desktop, 2 = laptop, 3 = phone, 4 = tablet).
     pub form: u8,
+    /// Origin of this device entry (manual pairing vs. deploy-manifest).
+    pub source: rc_node::peer_book::PeerSource,
 }
 
 impl Device {
     pub fn new(id: EndpointId) -> Device {
-        Device { id, name: String::new(), auto_accept: false, relays: Vec::new(), addrs: Vec::new(), forgotten: false, tell: false, phone: false, form: 0 }
+        Device { id, name: String::new(), auto_accept: false, relays: Vec::new(), addrs: Vec::new(), forgotten: false, tell: false, phone: false, form: 0, source: rc_node::peer_book::PeerSource::default() }
     }
 }
 
@@ -248,6 +250,7 @@ impl Store {
                         tell: flags.contains('t'),
                         phone: flags.contains('p') || matches!(form, rc_proto::proto::FORM_PHONE | rc_proto::proto::FORM_TABLET),
                         form,
+                        source: rc_node::peer_book::PeerSource::default(),
                     }
                 } else {
                     if flags.contains('s') {

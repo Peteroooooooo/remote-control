@@ -45,6 +45,7 @@ use rc_ident::{
     conn_code::{ConnCode, Find},
     relay_code::RelayCode,
 };
+use rc_node::peer_book::own_map;
 use rc_relay::api::{Guest, Invite, Kind as GuestKind, Refusal};
 use tokio::sync::{Notify, watch};
 
@@ -432,10 +433,8 @@ const LAN_ASK_WAIT: Duration = Duration::from_secs(2);
 const REFIND_EVERY: Duration = Duration::from_secs(15);
 /// A device that is not connected is tried again `REDIAL_FIRST` after the
 /// first failed try, twice as long after each one more, up to `REDIAL_CAP`
-/// (`redial_wait`). Any wake-up (another network, the device on the LAN or
-/// calling in, a retry, the lobby window opening) starts over.
-const REDIAL_FIRST: Duration = Duration::from_secs(4);
-const REDIAL_CAP: Duration = Duration::from_secs(120);
+/// (`rc_node::peer_book::redial_wait`). Any wake-up (another network, the
+/// device on the LAN or calling in, a retry, the lobby window opening) starts over.
 /// A deleted device that was not told yet is tried this many times per run.
 const FORGOTTEN_TRIES: u32 = 2;
 /// At start, the devices are tried this far apart, not all at once.
@@ -456,9 +455,6 @@ const HANDOFF_CLOSE_WAIT: Duration = Duration::from_millis(1500);
 const CONNECT_WAIT: Duration = Duration::from_secs(10);
 /// Connected only through a public relay for this long: "cannot get through".
 const UNREACHABLE_AFTER: Duration = Duration::from_secs(10);
-/// Connected only through a public relay while the peer has a self-hosted relay:
-/// give direct hole-punching this long before redialing over the peer's relay.
-const RELAY_UPGRADE_AFTER: Duration = Duration::from_secs(3);
 /// Cooldown before upgrading a public-only lobby connection to the peer's
 /// self-hosted relay.
 const RELAY_UPGRADE_COOLDOWN: Duration = Duration::from_secs(20);
@@ -483,13 +479,11 @@ const KEEP_EVERY: Duration = Duration::from_secs(5);
 /// A new connection gets this long for its path through the relay to come up.
 const KEEP_OPEN: Duration = Duration::from_secs(10);
 /// After a keeper that did not get through, the next one waits this long,
-/// twice as long after each one more, up to `KEEP_WAIT_MAX`.
+/// twice as long after each one more, up to `rc_node::peer_book::KEEP_WAIT_MAX`.
 const KEEP_WAIT: Duration = Duration::from_secs(15);
-const KEEP_WAIT_MAX: Duration = Duration::from_secs(300);
 
 /// Whether a lobby connection stuck on a public relay without a direct path
-/// should upgrade onto the peer's self-hosted relay (after giving direct
-/// hole-punching `RELAY_UPGRADE_AFTER` = 3 s).
+/// should upgrade onto the peer's self-hosted relay.
 fn should_upgrade_public_relay(
     kind: PathKind,
     has_direct: bool,
@@ -499,15 +493,9 @@ fn should_upgrade_public_relay(
 ) -> bool {
     kind == PathKind::Public
         && !has_direct
-        && peer_has_self_hosted
         && cooldown_ok
-        && elapsed >= RELAY_UPGRADE_AFTER
-}
-
-/// Wait before the next try after `fails` failed tries in a row: 4, 8, 16,
-/// 32, 64, then 120 s.
-fn redial_wait(fails: u32) -> Duration {
-    REDIAL_FIRST.saturating_mul(1 << fails.saturating_sub(1).min(16)).min(REDIAL_CAP)
+        && rc_node::policy::RelayUpgradePolicy::desktop()
+            .should_upgrade_public_relay(peer_has_self_hosted, false, elapsed)
 }
 
 fn short(id: &EndpointId) -> String {
@@ -530,47 +518,11 @@ fn unhex8(s: &str) -> Option<[u8; 8]> {
     Some(out)
 }
 
-/// The own relay `url` is an address of.
-fn group_of<'a>(s: &'a Settings, url: &RelayUrl) -> Option<&'a Vec<RelayUrl>> {
-    s.relays.iter().find(|g| g.contains(url))
-}
-
-/// `group` with `first` first.
-fn first_of(group: &[RelayUrl], first: &RelayUrl) -> Vec<RelayUrl> {
-    let mut v = vec![first.clone()];
-    v.extend(group.iter().filter(|u| *u != first).cloned());
-    v
-}
-
-/// The address currently used for relay group `g`: the last reachable
-/// override from `relay_watch_loop` if still in `g`, else `g[0]`.
-fn active_url(g: &[RelayUrl], active: &BTreeMap<String, RelayUrl>) -> Option<RelayUrl> {
-    let key = g.first()?.to_string();
-    if let Some(u) = active.get(&key)
-        && g.contains(u)
-    {
-        return Some(u.clone());
-    }
-    g.first().cloned()
-}
-
-/// The own relays the endpoint stays connected to: every one, at its active
-/// reachable address (one connection per relay: a second one from the same key
-/// would push the first off). Others reach this computer through any of them.
-fn own_map(s: &Settings, active: &BTreeMap<String, RelayUrl>) -> Option<Vec<RelayUrl>> {
-    let v: Vec<RelayUrl> = s.relays.iter().filter_map(|g| active_url(g, active)).collect();
-    (!v.is_empty()).then_some(v)
-}
-
-/// The primary relay, if one is set: the first of the list.
-fn primary_of(s: &Settings) -> Option<&Vec<RelayUrl>> {
-    s.relays.first().filter(|_| s.primary)
-}
-
 /// Every own relay gets the guest list (`guests_loop`), and the endpoint is
 /// at all of them.
 fn relays_of(s: &Settings, active: &BTreeMap<String, RelayUrl>) -> net::Relays {
-    net::Relays { own: own_map(s, active).unwrap_or_default(), public: s.public_relays, theirs: Vec::new(), token: None, keep: true }
+    let r = rc_node::peer_book::relays_of(&s.relays, s.public_relays, active);
+    net::Relays { own: r.own, public: r.public, theirs: r.theirs, token: r.token, keep: r.keep }
 }
 
 /// The relays in the endpoint's map for `r` (public fallback aside).
@@ -809,7 +761,7 @@ impl Shared {
         }
         st.relay_active.retain(|k, u| st.settings.relays.iter().any(|g| g.first().is_some_and(|f| f.to_string() == *k) && g.contains(u)));
         let after = relays_of(&st.settings, &st.relay_active);
-        net::set_primary(primary_of(&st.settings).cloned().unwrap_or_default());
+        net::set_primary(rc_node::peer_book::primary_of(&st.settings.relays, st.settings.primary).cloned().unwrap_or_default());
         let (old, new) = (map_urls(&before), map_urls(&after));
         if old.iter().any(|u| !new.contains(u)) {
             let n = st.codes.iter().filter(|c| c.by.is_none()).count();
@@ -955,7 +907,7 @@ impl Shared {
         let at = home.as_ref().and_then(|h| own.iter().position(|g| g.contains(h)));
         let mut v = Vec::new();
         match (at, home.as_ref()) {
-            (Some(i), Some(h)) => v.extend(first_of(&own[i], h)),
+            (Some(i), Some(h)) => v.extend(rc_node::peer_book::first_of(&own[i], h)),
             // At a public relay while no own one answers (`fallback_loop`).
             (None, Some(h)) => v.push(h.clone()),
             _ => {}
@@ -1065,7 +1017,7 @@ impl Shared {
             None => d.map(|d| d.relays.clone()).unwrap_or_default(),
         };
         relays.extend(home.iter().filter(|h| public_ok || net::public_index(h).is_none()).cloned());
-        relays.extend(own_map(&st.settings, &st.relay_active).unwrap_or_default());
+        relays.extend(own_map(&st.settings.relays, &st.relay_active).unwrap_or_default());
         if public_ok && net::public_round(&home, round) {
             relays.extend(net::public_relays());
         }
@@ -2029,7 +1981,7 @@ impl Node {
         }
         let handoff = load_handoff(&handoff_path(&opts.key));
         let detoured = net::ipv6_detour().is_some();
-        net::set_primary(primary_of(&settings).cloned().unwrap_or_default());
+        net::set_primary(rc_node::peer_book::primary_of(&settings.relays, settings.primary).cloned().unwrap_or_default());
         let ep = net::node_endpoint(secret.clone(), &relays_of(&settings, &BTreeMap::new())).await?;
         let me = ep.id();
         log!("node: device id {me}{}", if opts.service { " (service)" } else { "" });
@@ -2986,7 +2938,7 @@ impl Node {
     fn own_relay(&self, urls: &str) -> Result<Vec<RelayUrl>> {
         let urls = relay_urls(urls);
         let st = self.sh.st.lock().unwrap();
-        urls.iter().find_map(|u| group_of(&st.settings, u).cloned()).ok_or_else(|| {
+        urls.iter().find_map(|u| rc_node::peer_book::group_of(&st.settings.relays, u).cloned()).ok_or_else(|| {
             anyhow!("{}", crate::i18n::tr("还没有这个自建中转", "This private relay has not been added"))
         })
     }
@@ -3175,13 +3127,13 @@ impl Node {
             // and include the remaining public relays so a cold session window
             // does not time out if the peer switched public home relays.
             for u in net::public_relays() {
-                if !relays.iter().any(|r| rc_proto::select::same_relay(r, &u)) {
+                if !relays.iter().any(|r| rc_net::select::same_relay(r, &u)) {
                     relays.push(u);
                 }
             }
         }
         let own_relays: Vec<String> =
-            own_map(&st.settings, &st.relay_active).unwrap_or_default().iter().map(|r| r.to_string()).collect();
+            own_map(&st.settings.relays, &st.relay_active).unwrap_or_default().iter().map(|r| r.to_string()).collect();
         format!(
             "{}\t{}\t{}\t{}\t{}",
             list(addrs.iter().map(|a| a.to_string()).collect()),
@@ -3782,7 +3734,7 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
                 if sh.is_stopped() {
                     continue;
                 }
-                let wait = redial_wait(round);
+                let wait = rc_node::peer_book::redial_wait(round);
                 let forgotten = sh.st.lock().unwrap().store.is_forgotten(&id);
                 if round <= 2 || round.is_multiple_of(20) {
                     let next = if forgotten && round >= FORGOTTEN_TRIES {
@@ -4454,13 +4406,13 @@ async fn dial_term_fresh(sh: &Arc<Shared>, target: EndpointId) -> Result<Connect
             relays.retain(|r| net::public_index(r).is_none());
         } else if st.settings.public_relays {
             for u in net::public_relays() {
-                if !relays.iter().any(|r| rc_proto::select::same_relay(r, &u)) {
+                if !relays.iter().any(|r| rc_net::select::same_relay(r, &u)) {
                     relays.push(u);
                 }
             }
         }
         if relays.is_empty() {
-            relays = own_map(&st.settings, &st.relay_active).unwrap_or_default();
+            relays = own_map(&st.settings.relays, &st.relay_active).unwrap_or_default();
             if st.settings.public_relays && relays.is_empty() {
                 relays.extend(net::public_relays());
             }
@@ -5475,7 +5427,7 @@ async fn fallback_loop(sh: Arc<Shared>) {
         let mut probes = tokio::task::JoinSet::new();
         for g in groups.iter().cloned() {
             let key = g[0].to_string();
-            let cur = active_url(&g, &cur_active).unwrap_or_else(|| g[0].clone());
+            let cur = rc_node::peer_book::active_url(&g, &cur_active).unwrap_or_else(|| g[0].clone());
             let was_up = prev_up.get(&key).copied().flatten().is_some();
             probes.spawn(async move {
                 let res = rc_relay::client::ping_rtt_url(&g, &rc_relay::tls::ca(), RELAY_PROBE_WAIT).await.ok();
@@ -5518,7 +5470,7 @@ async fn fallback_loop(sh: Arc<Shared>) {
         let relay_swap = {
             let mut st = sh.st.lock().unwrap();
             let was: Vec<bool> = st.relay_up.values().map(Option::is_some).collect();
-            let primary = primary_of(&st.settings).map(|g| g[0].to_string());
+            let primary = rc_node::peer_book::primary_of(&st.settings.relays, st.settings.primary).map(|g| g[0].to_string());
             if let Some(p) = &primary
                 && st.relay_up.get(p).is_some_and(Option::is_some) != seen.get(p).is_some_and(Option::is_some)
             {
@@ -5655,7 +5607,7 @@ async fn keep_loop(sh: Arc<Shared>) {
         {
             let mut guard = sh.st.lock().unwrap();
             let St { settings, store, peers, .. } = &mut *guard;
-            let at_own = net::home_relay(&ep).is_some_and(|h| group_of(settings, &h).is_some());
+            let at_own = net::home_relay(&ep).is_some_and(|h| rc_node::peer_book::group_of(&settings.relays, &h).is_some());
             for (id, p) in peers.iter_mut() {
                 let main = p.conn.as_ref().filter(|c| c.close_reason().is_none());
                 let want = main.filter(|_| !at_own).and_then(|c| {
@@ -5695,7 +5647,7 @@ async fn keep_loop(sh: Arc<Shared>) {
                     && p.keep_after.is_none_or(|t| Instant::now() >= t)
                 {
                     p.keep_after = Some(Instant::now() + p.keep_wait);
-                    p.keep_wait = (p.keep_wait * 2).min(KEEP_WAIT_MAX);
+                    p.keep_wait = rc_node::peer_book::keep_wait(p.keep_wait);
                     dial.push((*id, r));
                 }
             }
@@ -6845,9 +6797,9 @@ mod handoff_tests {
 
     #[test]
     fn redial_wait_doubles_up_to_the_cap() {
-        let secs: Vec<u64> = (0..=9).map(|n| redial_wait(n).as_secs()).collect();
+        let secs: Vec<u64> = (0..=9).map(|n| rc_node::peer_book::redial_wait(n).as_secs()).collect();
         assert_eq!(secs, [4, 4, 8, 16, 32, 64, 120, 120, 120, 120]);
-        assert_eq!(redial_wait(u32::MAX), REDIAL_CAP);
+        assert_eq!(rc_node::peer_book::redial_wait(u32::MAX), rc_node::peer_book::REDIAL_CAP);
     }
 
     #[test]
@@ -7397,12 +7349,12 @@ mod handoff_tests {
         let other: RelayUrl = "https://198.51.100.9:7843/".parse().unwrap();
         let group = vec![v6.clone(), v4.clone()];
         let mut active = BTreeMap::new();
-        assert_eq!(active_url(&group, &active), Some(v6.clone()));
+        assert_eq!(rc_node::peer_book::active_url(&group, &active), Some(v6.clone()));
         active.insert(v6.to_string(), v4.clone());
-        assert_eq!(active_url(&group, &active), Some(v4.clone()));
+        assert_eq!(rc_node::peer_book::active_url(&group, &active), Some(v4.clone()));
         // Override not in group falls back safely to g[0].
         active.insert(v6.to_string(), other);
-        assert_eq!(active_url(&group, &active), Some(v6));
+        assert_eq!(rc_node::peer_book::active_url(&group, &active), Some(v6));
     }
 
     #[test]

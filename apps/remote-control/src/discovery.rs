@@ -15,11 +15,12 @@ use std::{
 
 use anyhow::Result;
 use iroh::{Endpoint, EndpointId};
-use rc_proto::{discovery as proto_disc, proto};
+use rc_net::discovery as proto_disc;
+use rc_proto::proto;
 
 use crate::log;
 
-pub use rc_proto::discovery::{Found, PORT};
+pub use rc_net::discovery::{Found, PORT};
 
 /// Detects whether this Windows PC is a laptop or desktop using native Win32
 /// power platform role (`PowerDeterminePlatformRoleEx`) with a battery fallback.

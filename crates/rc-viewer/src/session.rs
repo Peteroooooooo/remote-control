@@ -2,7 +2,9 @@
 
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
+    future::Future,
     net::SocketAddr,
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, Ordering},
@@ -11,17 +13,20 @@ use std::{
 };
 
 use iroh::{
-    Endpoint, EndpointId, RelayUrl, SecretKey,
+    Endpoint, EndpointId, RelayUrl, SecretKey, TransportAddr,
     endpoint::{Connection, ConnectionError, RecvStream, SendStream},
 };
 use rc_ident::proof::{DeviceProof, unix_now};
+use rc_net::net::{FastRtt, public_index, public_relays, transport_config};
+use rc_net::read_msg;
+use rc_net::select::same_relay;
 use rc_proto::{
     proto::{
         ALPN, AudioCfg, CAN_HEVC, CLOSE_BUSY, CLOSE_DENIED, CLOSE_DISCONNECTED, CLOSE_HANDOFF,
         CLOSE_LOCKED, CLOSE_NO_ANSWER, CLOSE_NO_DIRECT, CLOSE_NOT_MET, CLOSE_SHUTDOWN,
         CLOSE_STOPPED, CursorImage, FrameHeader, HINT_LOCKED, HINT_MAC_PERMISSION, HINT_NO_DISPLAY,
         HINT_NONE, HINT_RDP, HINT_UAC, Msg, Quality, STREAM_AUDIO, STREAM_AUX, STREAM_CLIPBOARD,
-        THROTTLE_AWAY, VdisplayHello, WIN_WATCH_FULL, read_msg,
+        THROTTLE_AWAY, VdisplayHello, WIN_WATCH_FULL,
     },
     reorder::{
         CHECK_EVERY, Delivered, FRAME_LINGER, PROBE_DONE, REPORT_EVERY, RESEND_SLACK, Reorder,
@@ -34,9 +39,64 @@ use rc_stream::{
 use serde::Serialize;
 use tokio::sync::{mpsc, watch};
 
-use crate::net_util;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathKind {
+    None,
+    Direct,
+    Relay,
+    Public,
+}
 
-/// Callbacks from Rust engine/session into Kotlin (or tests).
+impl PathKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PathKind::None => "none",
+            PathKind::Direct => "direct",
+            PathKind::Relay => "relay",
+            PathKind::Public => "public",
+        }
+    }
+}
+
+pub fn has_self_hosted_relay(own: &[RelayUrl], extra: &[RelayUrl]) -> bool {
+    !own.is_empty() || extra.iter().any(|u| public_index(u).is_none())
+}
+
+/// The self-hosted relays to use with "只走中转": only the primary relay when
+/// one is set and listed (testing that relay, no rollover), else all of them.
+pub fn self_hosted_relays(own: &[RelayUrl], extra: &[RelayUrl]) -> Vec<RelayUrl> {
+    let mut out = Vec::new();
+    for u in own.iter().chain(extra.iter()) {
+        if public_index(u).is_none() && !out.contains(u) {
+            out.push(u.clone());
+        }
+    }
+    let primary = rc_net::select::primary();
+    let only: Vec<RelayUrl> = out
+        .iter()
+        .filter(|u| primary.iter().any(|p| same_relay(p, u)))
+        .cloned()
+        .collect();
+    if only.is_empty() { out } else { only }
+}
+
+pub fn selected_path(conn: &Connection) -> (PathKind, f64) {
+    for p in conn.paths().iter() {
+        if p.is_selected() {
+            let rtt = p.rtt().as_secs_f64() * 1000.0;
+            let kind = match p.remote_addr() {
+                TransportAddr::Relay(u) if public_index(u).is_some() => PathKind::Public,
+                TransportAddr::Relay(_) => PathKind::Relay,
+                TransportAddr::Ip(_) => PathKind::Direct,
+                _ => PathKind::Direct,
+            };
+            return (kind, rtt);
+        }
+    }
+    (PathKind::None, 0.0)
+}
+
+/// Callbacks from Rust engine/session into platform UI (Kotlin/Swift) or tests.
 pub trait Callback: Send + Sync + 'static {
     fn on_devices_updated(&self, devices_json: &str);
     fn on_session_state(&self, session_token: u64, state: &str, message: &str);
@@ -106,6 +166,23 @@ pub struct AudioHook {
     pub runtime: Arc<crate::audio::AudioRuntime>,
     pub on_active_rate: Arc<dyn Fn(u32) + Send + Sync>,
     pub on_host_audio_state: Arc<dyn Fn(u8, bool) + Send + Sync>,
+}
+
+pub type SessionEndpointFactory = Arc<
+    dyn Fn(
+            SecretKey,
+            Vec<RelayUrl>,
+            Vec<RelayUrl>,
+            bool,
+            String,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<Endpoint>> + Send>>
+        + Send
+        + Sync,
+>;
+
+pub struct NetHook {
+    pub create_session_endpoint: SessionEndpointFactory,
+    pub learn_relays: Arc<dyn Fn(&[RelayUrl]) + Send + Sync>,
 }
 
 #[derive(Serialize)]
@@ -188,10 +265,10 @@ fn fail_pending_display(selection: &DisplaySelection) -> bool {
 }
 
 pub struct ActiveSession {
-    pub(crate) token: u64,
-    pub(crate) target: EndpointId,
+    pub token: u64,
+    pub target: EndpointId,
     initial_display: DisplaySelection,
-    pub(crate) generation: u64,
+    pub generation: u64,
     ctrl_tx: mpsc::UnboundedSender<Msg>,
     clip_tx: mpsc::UnboundedSender<(u8, Vec<u8>)>,
     route_tx: mpsc::UnboundedSender<bool>,
@@ -217,7 +294,7 @@ pub struct ActiveSession {
 
 impl ActiveSession {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn start(
+    pub fn start(
         device_secret: SecretKey,
         target: EndpointId,
         candidates: PeerCandidates,
@@ -229,6 +306,7 @@ impl ActiveSession {
         lobby: LobbyEndpoint,
         vdisplay: VdisplayHook,
         audio: AudioHook,
+        net: NetHook,
         cb: Arc<dyn Callback>,
         watch_windows: u8,
         token: u64,
@@ -280,6 +358,7 @@ impl ActiveSession {
                 lobby,
                 vdisplay,
                 audio,
+                net,
                 throttle: throttle.clone(),
                 away: away.clone(),
             },
@@ -384,26 +463,28 @@ impl ActiveSession {
     }
 
     /// Monitor reports caused by a preliminary focus command are not preferences.
-    pub(crate) fn focus_window_for_preview(&self, hwnd: u64) {
+    pub fn focus_window_for_preview(&self, hwnd: u64) {
         self.suppress_display_save.store(true, Ordering::Release);
         // This is a one-shot raise, not a focus command to replay on future dials.
         let _ = self.ctrl_tx.send(Msg::FocusWindow { hwnd });
     }
 
-    pub(crate) fn finish_live_preview_focus(&self) {
+    pub fn finish_live_preview_focus(&self) {
         self.suppress_display_save.store(false, Ordering::Release);
     }
 
-    pub(crate) fn can_commit_display(&self) -> bool {
+    pub fn can_commit_display(&self) -> bool {
         !self.suppress_display_save.load(Ordering::Acquire)
     }
 
     /// Release the input gate only after a matching report on a still-open transport.
-    pub(crate) fn confirm_initial_display(&self) -> Option<String> {
+    pub fn confirm_initial_display(&self) -> Option<String> {
         let mut initial = self.initial_display.lock().unwrap();
         initial.as_ref().filter(|d| d.reported && !d.failed)?;
         let conn = self.conn.lock().unwrap();
-        if conn.as_ref()?.close_reason().is_some() { return None; }
+        if conn.as_ref()?.close_reason().is_some() {
+            return None;
+        }
         initial.take().map(|display| display.id)
     }
 
@@ -478,6 +559,7 @@ struct Peer {
     lobby: LobbyEndpoint,
     vdisplay: VdisplayHook,
     audio: AudioHook,
+    net: NetHook,
     throttle: Arc<AtomicU8>,
     away: Arc<watch::Sender<bool>>,
 }
@@ -541,12 +623,12 @@ impl Peer {
         }
         let (_, own_relays, extra_relays) = (self.candidates)();
         let proof = DeviceProof::issue(&self.device_secret, self.session_key.public(), unix_now() + 86_400).encode();
-        let ep = net_util::create_session_endpoint(
+        let ep = (self.net.create_session_endpoint)(
             self.session_key.clone(),
-            &own_relays,
-            &extra_relays,
+            own_relays,
+            extra_relays,
             relay_only,
-            &proof,
+            proof.clone(),
         )
         .await
         .map_err(|e| format!("初始化线路失败: {e:#}"))?;
@@ -578,19 +660,19 @@ impl Peer {
         let (dial_addrs, dial_relays): (Vec<SocketAddr>, Vec<RelayUrl>) = if line.relay_only {
             (
                 Vec::new(),
-                net_util::self_hosted_relays(own_relays, extra_relays),
+                self_hosted_relays(own_relays, extra_relays),
             )
         } else {
             // Match Windows `node::dial` + `view::connect`: peer's home relays first,
             // then own relays; drop public relays when any self-hosted relay exists,
             // and fall back to public relays if both are empty.
-            let has_own_or_peer_self = net_util::has_self_hosted_relay(own_relays, extra_relays);
+            let has_own_or_peer_self = has_self_hosted_relay(own_relays, extra_relays);
             let mut r = Vec::new();
             for u in extra_relays.iter().chain(own_relays.iter()) {
-                if has_own_or_peer_self && net_util::public_index(u).is_some() {
+                if has_own_or_peer_self && public_index(u).is_some() {
                     continue;
                 }
-                if !r.iter().any(|x| net_util::same_relay(x, u)) {
+                if !r.iter().any(|x| same_relay(x, u)) {
                     r.push(u.clone());
                 }
             }
@@ -598,22 +680,22 @@ impl Peer {
                 // Peer has no self-hosted relay: keep its reported public home first
                 // and include remaining public relays so a session dial does not fail
                 // if the peer recently switched public home relays.
-                for u in net_util::public_relays() {
-                    if !r.iter().any(|x| net_util::same_relay(x, &u)) {
+                for u in public_relays() {
+                    if !r.iter().any(|x| same_relay(x, &u)) {
                         r.push(u);
                     }
                 }
             } else if r.is_empty() {
-                r = net_util::public_relays();
+                r = public_relays();
             }
             (addrs, r)
         };
 
         let ep = &line.ep;
-        rc_relay::tls::learn_all(&dial_relays);
+        (self.net.learn_relays)(&dial_relays);
         // The lobby endpoint defaults to the relaxed lobby keepalive; a
         // session always uses the session transport settings.
-        let outcome = rc_proto::net::connect_with_fallback(
+        let outcome = rc_net::net::connect_with_fallback(
             ep,
             self.target,
             &dial_addrs,
@@ -621,7 +703,7 @@ impl Peer {
             &[],
             ALPN,
             limit,
-            || Some(iroh::endpoint::ConnectOptions::new().with_transport_config(net_util::transport_config())),
+            || Some(iroh::endpoint::ConnectOptions::new().with_transport_config(transport_config())),
         )
         .await;
         if outcome.poisoned_addrs {
@@ -632,9 +714,9 @@ impl Peer {
             (self.on_poisoned_addrs)();
         }
         let conn = match outcome.result {
-            rc_proto::net::DialResult::Connected(c) => c,
-            rc_proto::net::DialResult::Failed(e) => return Err(DialErr::Retry(format!("连接失败: {e:#}"))),
-            rc_proto::net::DialResult::TimedOut => {
+            rc_net::net::DialResult::Connected(c) => c,
+            rc_net::net::DialResult::Failed(e) => return Err(DialErr::Retry(format!("连接失败: {e:#}"))),
+            rc_net::net::DialResult::TimedOut => {
                 return Err(DialErr::Retry(if line.relay_only {
                     "自建中转连接超时，请确认电脑与手机已接入同一中转".into()
                 } else {
@@ -759,7 +841,7 @@ const RELAY_TRY: Duration = Duration::from_secs(10);
 
 /// 只走中转 with a primary relay: a test of that relay, which stays on it.
 fn testing_relay() -> bool {
-    !rc_proto::select::primary().is_empty()
+    !rc_net::select::primary().is_empty()
 }
 const REDIAL_LIMIT: Duration = Duration::from_secs(5);
 
@@ -867,7 +949,7 @@ struct FrameQueueState {
 }
 
 /// Bounded non-blocking video frame queue between the Tokio datagram loop and
-/// the JNI callback thread. Keyframes clear stale backlog instead of blocking
+/// the callback thread. Keyframes clear stale backlog instead of blocking
 /// the async network task; dropped P-frames signal immediate keyframe recovery.
 struct FrameQueue {
     inner: Mutex<FrameQueueState>,
@@ -1099,7 +1181,7 @@ async fn run_session(
     cb.on_session_state(token, "connecting", "正在连接电脑…");
 
     let (_, init_own, init_extra) = (peer.candidates)();
-    let can_relay_only = net_util::has_self_hosted_relay(&init_own, &init_extra);
+    let can_relay_only = has_self_hosted_relay(&init_own, &init_extra);
     let cur_relay_only = initial_relay_only && can_relay_only;
     if initial_relay_only && !can_relay_only {
         cb.on_route_changed(token, false);
@@ -1143,7 +1225,7 @@ async fn run_session(
     *conn_slot.lock().unwrap() = Some(conn.clone());
     *ep_slot.lock().unwrap() = line.own_ep();
 
-    // Dedicated non-blocking frame queue so JNI/MediaCodec never stalls QUIC acks.
+    // Dedicated non-blocking frame queue so platform decoder callbacks never stall QUIC acks.
     let frame_q = Arc::new(FrameQueue::new());
     let _frame_q_guard = FrameQueueCloseGuard(frame_q.clone());
     let frame_q_rx = frame_q.clone();
@@ -1180,7 +1262,7 @@ async fn run_session(
         return;
     }
 
-    // Dedicated OS audio decode/jitter/output worker so JNI/AudioTrack never stalls QUIC.
+    // Dedicated OS audio decode/jitter/output worker so platform audio output never stalls QUIC.
     let (audio_tx, audio_rx) = std::sync::mpsc::channel::<crate::audio::AudioPacket>();
     crate::audio::spawn_audio_worker(
         audio_rx,
@@ -1207,10 +1289,10 @@ async fn run_session(
     let mut touch_supported = false;
     let mut seen_dpi = HashSet::new();
     let mut dpi_ranges: BTreeMap<String, &'static [u16]> = BTreeMap::new();
-    let mut fast_rtt = net_util::FastRtt::default();
+    let mut fast_rtt = FastRtt::default();
     let mut last_fps: i32 = 0;
     let mut last_kbps: i32 = 0;
-    let mut last_path_kind: String = net_util::selected_path(&conn).0.as_str().to_string();
+    let mut last_path_kind: String = selected_path(&conn).0.as_str().to_string();
     let mut last_emitted_rtt: i32 = 0;
     // The silence check (as on Windows): when the host last sent anything,
     // whether this connection got its picture going (`Info`), whether the
@@ -1514,7 +1596,7 @@ async fn run_session(
                     }
                 }
                 Msg::Stats(s) => {
-                    let (kind, rtt_ms) = net_util::selected_path(&conn);
+                    let (kind, rtt_ms) = selected_path(&conn);
                     let host_rtt = if s.path_rtt_us > 0 {
                         (s.path_rtt_us / 1000) as i32
                     } else {
@@ -1588,8 +1670,8 @@ async fn run_session(
                     let sample_ms = now_us.saturating_sub(t_us) as f64 / 1000.0;
                     let rtt = fast_rtt.push(sample_ms).round() as i32;
                     if last_emitted_rtt == 0 || (rtt - last_emitted_rtt).abs() >= 3 {
-                        let (kind, _) = net_util::selected_path(&conn);
-                        if kind != net_util::PathKind::None {
+                        let (kind, _) = selected_path(&conn);
+                        if kind != PathKind::None {
                             last_path_kind = kind.as_str().to_string();
                         }
                         last_emitted_rtt = rtt;
@@ -1802,10 +1884,10 @@ fn cursor_to_rgba(img: &CursorImage) -> Option<Vec<u8>> {
         (byte & (0x80 >> (x & 7))) != 0
     };
 
-    // Pixels Windows draws by inverting the screen (AND bit 1, XOR value non-zero). Android cannot
+    // Pixels Windows draws by inverting the screen (AND bit 1, XOR value non-zero). Mobile cannot
     // invert what is under an overlay, so they are drawn light with a dark halo instead.
     let mut invert_pts = vec![false; w * h];
-    // Android copyPixelsFromBuffer expects premultiplied RGBA8888.
+    // Premultiplied RGBA8888.
     const INVERT_PX: [u8; 4] = [245, 245, 248, 245];
 
     if img.is_color() {
@@ -1902,7 +1984,7 @@ async fn run_video_rx(
             d = conn.read_datagram() => {
                 let Ok(d) = d else { return };
                 if matches!(d.first(), Some(&T_AUDIO | &T_AUDIO_RED)) {
-                    if let Some(frames) = rc_proto::audio::decode_audio_datagram(&d) {
+                    if let Some(frames) = rc_audio::decode_audio_datagram(&d) {
                         for f in frames {
                             let _ = audio_tx.send(crate::audio::AudioPacket::Opus {
                                 seq: f.seq,
@@ -1997,7 +2079,7 @@ async fn run_video_rx(
             }
             _ = tick.tick(), if reporting => {
                 let now = Instant::now();
-                let (_, rtt_ms) = net_util::selected_path(&conn);
+                let (_, rtt_ms) = selected_path(&conn);
                 ro.rtt = Duration::from_secs_f64(rtt_ms.max(0.0) / 1000.0);
                 asm.set_linger(FRAME_LINGER.max(ro.rtt * 2 + RESEND_SLACK));
                 asm.expire(now);
@@ -2037,6 +2119,26 @@ fn send_probe_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_net_hook() -> NetHook {
+        NetHook {
+            create_session_endpoint: Arc::new(|secret, _own, _extra, relay_only, _proof| {
+                Box::pin(async move {
+                    let mut b = Endpoint::builder(iroh::endpoint::presets::Minimal)
+                        .secret_key(secret)
+                        .alpns(vec![ALPN.to_vec()])
+                        .transport_config(transport_config());
+                    if relay_only {
+                        b = b
+                            .clear_ip_transports()
+                            .relay_mode(iroh::RelayMode::Default);
+                    }
+                    Ok(b.bind().await?)
+                })
+            }),
+            learn_relays: Arc::new(|_| {}),
+        }
+    }
 
     #[test]
     fn display_scale_menu_respects_reported_range_and_read_only() {
@@ -2097,6 +2199,7 @@ mod tests {
                 on_active_rate: Arc::new(|_| {}),
                 on_host_audio_state: Arc::new(|_, _| {}),
             },
+            net: test_net_hook(),
             throttle: Arc::new(AtomicU8::new(0)),
             away: Arc::new(watch::channel(false).0),
         };
@@ -2340,6 +2443,7 @@ mod tests {
                 on_active_rate: Arc::new(|_| {}),
                 on_host_audio_state: Arc::new(|_, _| {}),
             },
+            net: test_net_hook(),
             throttle: Arc::new(AtomicU8::new(0)),
             away: Arc::new(watch::channel(false).0),
         };

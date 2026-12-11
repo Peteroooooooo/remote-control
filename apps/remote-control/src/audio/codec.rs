@@ -3,7 +3,7 @@
 use anyhow::{Result, bail};
 use rusty_opus::{Application, Bandwidth, OpusEncoder, SignalType};
 
-pub use rc_proto::audio::{CODEC_OPUS, CODEC_PCM24, Decoder, FRAME_SAMPLES, SAMPLE_RATE, decode_pcm24, encode_pcm24, normalize_lossless_rate};
+pub use rc_audio::{CODEC_OPUS, CODEC_PCM24, Decoder, FRAME_SAMPLES, SAMPLE_RATE, decode_pcm24, encode_pcm24, normalize_lossless_rate};
 
 /// Largest Opus packet expected for a 20 ms frame.
 pub const MAX_PACKET_BYTES: usize = 1500;

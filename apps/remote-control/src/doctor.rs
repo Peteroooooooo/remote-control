@@ -499,7 +499,8 @@ pub async fn diagnose(input: DoctorInput) -> DoctorReport {
             }
         }
     }
-    let pub_urls: Vec<RelayUrl> = if input.public_relays {
+    let policy = rc_node::policy::DoctorPolicy::desktop(input.public_relays);
+    let pub_urls: Vec<RelayUrl> = if policy.include_public_relays {
         net::public_relays()
     } else {
         Vec::new()
@@ -794,7 +795,7 @@ fn identify_system_proxy_brand(proxy: &str) -> Option<&'static str> {
 
 async fn check_dns_anomaly(urls: &[RelayUrl]) -> Option<DnsAnomaly> {
     let mut first_sinkhole: Option<DnsAnomaly> = None;
-    for (host, port) in rc_proto::net::doctor_dns_targets(urls) {
+    for (host, port) in rc_net::net::doctor_dns_targets(urls) {
         if let Ok(Ok(addrs)) =
             tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host((host, port))).await
         {

@@ -45,7 +45,7 @@ pub fn answer_packet(id: &PublicKey, port: u16, name: &str, form: u8) -> Vec<u8>
     }
     v.push(n as u8);
     v.extend_from_slice(&name.as_bytes()[..n]);
-    if form != crate::proto::FORM_UNKNOWN {
+    if form != rc_proto::proto::FORM_UNKNOWN {
         v.push(form);
     }
     v
@@ -58,7 +58,7 @@ pub fn parse_answer(b: &[u8], from: SocketAddr) -> Option<Found> {
     let port = u16::from_be_bytes(rest.get(32..34)?.try_into().ok()?);
     let n = *rest.get(34)? as usize;
     let name = String::from_utf8_lossy(rest.get(35..35 + n)?).into_owned();
-    let form = rest.get(35 + n).copied().unwrap_or(crate::proto::FORM_UNKNOWN);
+    let form = rest.get(35 + n).copied().unwrap_or(rc_proto::proto::FORM_UNKNOWN);
     Some(Found {
         id,
         name,
@@ -309,7 +309,7 @@ pub async fn scan_targets(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::{FORM_DESKTOP, FORM_LAPTOP, FORM_PHONE, FORM_UNKNOWN};
+    use rc_proto::proto::{FORM_DESKTOP, FORM_LAPTOP, FORM_PHONE, FORM_UNKNOWN};
 
     #[test]
     fn answer_packet_round_trips_and_decodes_legacy() {

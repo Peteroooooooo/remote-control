@@ -11,7 +11,7 @@ use iroh::{
     endpoint::{ConnectError, ConnectOptions, ConnectingError, Connection, ConnectionError, IdleTimeout, QuicTransportConfig},
 };
 
-use crate::proto::ALPN;
+use rc_proto::proto::ALPN;
 use crate::select::same_relay;
 
 /// The free public relays run by n0 (iroh's defaults), by the number a

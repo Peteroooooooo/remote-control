@@ -102,6 +102,7 @@ mod toolbar;
 #[cfg(windows)]
 mod torgb;
 mod trace;
+mod uni_demux;
 mod update;
 #[cfg_attr(target_os = "macos", path = "mac/vdisplay.rs")]
 mod vdisplay;

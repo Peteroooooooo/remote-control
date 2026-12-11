@@ -10,8 +10,9 @@ use std::{
 
 use anyhow::{Context, Result};
 use iroh::{EndpointId, RelayUrl, SecretKey};
-use rc_proto::proto::HOST_VOL_UNCHANGED;
 use serde::{Deserialize, Serialize};
+
+pub use rc_viewer::audio::AudioPref;
 
 fn default_true() -> bool {
     true
@@ -24,71 +25,6 @@ fn default_vdisp_h() -> u16 {
 }
 fn default_vdisp_hz() -> u16 {
     60
-}
-fn default_audio_vol() -> u8 {
-    100
-}
-fn default_audio_ch() -> u8 {
-    2
-}
-fn default_host_volume() -> u8 {
-    HOST_VOL_UNCHANGED
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AudioPref {
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    #[serde(default = "default_audio_vol")]
-    pub volume: u8,
-    #[serde(default = "default_audio_ch")]
-    pub channels: u8,
-    #[serde(default)]
-    pub lossless: bool,
-    #[serde(default = "default_host_volume")]
-    pub host_volume: u8,
-}
-
-impl Default for AudioPref {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            volume: 100,
-            channels: 2,
-            lossless: false,
-            host_volume: HOST_VOL_UNCHANGED,
-        }
-    }
-}
-
-impl AudioPref {
-    pub fn normalized(mut self) -> Self {
-        self.volume = if self.volume == 0 {
-            100
-        } else {
-            self.volume.min(100)
-        };
-        self.channels = self.channels.clamp(1, 2);
-        if self.host_volume > 100 {
-            self.host_volume = HOST_VOL_UNCHANGED;
-        }
-        self
-    }
-
-    pub fn to_cfg(&self, max_rate_hz: u32) -> rc_proto::proto::AudioCfg {
-        let host_volume = if self.host_volume <= 100 {
-            self.host_volume
-        } else {
-            HOST_VOL_UNCHANGED
-        };
-        rc_proto::proto::AudioCfg {
-            enabled: self.enabled,
-            channels: self.channels.clamp(1, 2),
-            lossless: self.lossless,
-            max_rate_hz,
-            host_volume,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +68,10 @@ impl Default for VdisplayPref {
     }
 }
 
+fn is_manual_source(source: &rc_node::peer_book::PeerSource) -> bool {
+    *source == rc_node::peer_book::PeerSource::Manual
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedDevice {
     pub id: String,
@@ -147,6 +87,8 @@ pub struct SavedDevice {
     /// `rc_proto::proto::FORM_*` (0 = unknown, 1 = desktop, 2 = laptop, 3 = phone, 4 = tablet).
     #[serde(default)]
     pub form: u8,
+    #[serde(default, skip_serializing_if = "is_manual_source")]
+    pub source: rc_node::peer_book::PeerSource,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -269,11 +211,11 @@ impl Store {
     /// One URL per self-hosted relay group, matching Windows `own_map`, so
     /// iroh never opens duplicate connections with the same device key to a
     /// multi-URL relay: the address `active` holds for it (see
-    /// [`active_url`]), else its first URL.
+    /// [`rc_node::peer_book::active_url`]), else its first URL.
     pub fn own_relay_map_urls(&self, active: &BTreeMap<String, RelayUrl>) -> Vec<RelayUrl> {
         self.own_relay_groups()
             .iter()
-            .filter_map(|g| active_url(g, active))
+            .filter_map(|g| rc_node::peer_book::active_url(g, active))
             .collect()
     }
 
@@ -404,6 +346,7 @@ impl Store {
                     remembered: false,
                     tell_remember: false,
                     form: 0,
+                    source: rc_node::peer_book::PeerSource::default(),
                 });
                 (self.data.devices.last_mut().unwrap(), None)
             }
@@ -415,7 +358,7 @@ impl Store {
         }
         if let Some(a) = direct {
             let mut parsed: Vec<SocketAddr> = entry.addrs.iter().filter_map(|s| s.parse().ok()).collect();
-            if rc_proto::net::remember_direct_addr(&mut parsed, a) {
+            if rc_net::net::remember_direct_addr(&mut parsed, a) {
                 entry.addrs = parsed.into_iter().map(|x| x.to_string()).collect();
             }
         }
@@ -586,17 +529,6 @@ impl Store {
     }
 }
 
-/// The address a self-hosted relay group `g` is used at: the one
-/// `fallback_loop` found answering (`active`, keyed by the group's first URL)
-/// while it is still in the group, else the first (matching Windows `active_url`).
-pub fn active_url(g: &[RelayUrl], active: &BTreeMap<String, RelayUrl>) -> Option<RelayUrl> {
-    let first = g.first()?;
-    match active.get(&first.to_string()) {
-        Some(u) if g.contains(u) => Some(u.clone()),
-        _ => Some(first.clone()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -608,11 +540,11 @@ mod tests {
         let u_stale: RelayUrl = "https://9.9.9.9:8443/".parse().unwrap();
         let g = vec![u_v6.clone(), u_v4.clone()];
         let mut active = BTreeMap::new();
-        assert_eq!(active_url(&g, &active), Some(u_v6.clone()));
+        assert_eq!(rc_node::peer_book::active_url(&g, &active), Some(u_v6.clone()));
         active.insert(u_v6.to_string(), u_v4.clone());
-        assert_eq!(active_url(&g, &active), Some(u_v4));
+        assert_eq!(rc_node::peer_book::active_url(&g, &active), Some(u_v4));
         active.insert(u_v6.to_string(), u_stale);
-        assert_eq!(active_url(&g, &active), Some(u_v6));
+        assert_eq!(rc_node::peer_book::active_url(&g, &active), Some(u_v6));
     }
 
     #[test]

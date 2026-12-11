@@ -19,7 +19,7 @@ use crate::log;
 use crate::proto::ALPN;
 
 // The public relays, the transport settings and the path checks Android uses too.
-pub use rc_proto::net::*;
+pub use rc_net::net::*;
 
 pub use rc_proto::proto::{
     CLOSE_BUSY, CLOSE_DENIED, CLOSE_DISCONNECTED, CLOSE_HANDOFF, CLOSE_LOCKED, CLOSE_NO_ANSWER, CLOSE_NO_DIRECT,
@@ -75,9 +75,9 @@ fn is_public(url: &RelayUrl) -> bool {
 }
 
 /// The primary relay (its addresses) for the path choice; empty for none
-/// (`rc_proto::select`). Set from the settings by the node and the viewer.
+/// (`rc_net::select`). Set from the settings by the node and the viewer.
 pub fn set_primary(relay: Vec<RelayUrl>) {
-    rc_proto::select::set_primary(relay);
+    rc_net::select::set_primary(relay);
 }
 
 /// An endpoint for dialing one session or terminal (the viewer, `exec`).
@@ -111,7 +111,7 @@ fn builder(secret: SecretKey, transport: QuicTransportConfig) -> iroh::endpoint:
         .alpns([ALPN, crate::meet::ALPN, crate::term::ALPN].into_iter().map(|a| a.to_vec()).collect())
         .transport_config(transport)
         .ca_tls_config(rc_relay::tls::ca())
-        .path_selector(Arc::new(rc_proto::select::Prefer::new(is_public)));
+        .path_selector(Arc::new(rc_net::select::Prefer::new(is_public)));
     match ipv6_detour() {
         Some(src) => {
             log!("IPv6 to the internet leaves from {src}, not a public address of this computer (a gateway in between, such as a proxy router): no IPv6 for direct connections");

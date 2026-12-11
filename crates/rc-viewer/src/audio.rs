@@ -1,5 +1,5 @@
 //! Audio reception, Opus + lossless PCM24 decoding, RED/jitter/PLC, volume scaling,
-//! and dedicated PCM16 output worker for Android.
+//! and dedicated PCM16 output worker for viewer controllers.
 
 use std::{
     collections::BTreeMap,
@@ -13,9 +13,11 @@ use std::{
 
 use bytes::Bytes;
 use iroh::endpoint::RecvStream;
-use rc_proto::audio::{
+use rc_audio::{
     CODEC_OPUS, CODEC_PCM24, Decoder, FRAME_SAMPLES, JitterCtrl, SAMPLE_RATE, decode_pcm24, normalize_lossless_rate, volume_gain,
 };
+use rc_proto::proto::{AudioCfg, HOST_VOL_UNCHANGED};
+use serde::{Deserialize, Serialize};
 
 use crate::session::Callback;
 
@@ -23,6 +25,75 @@ use crate::session::Callback;
 const MAX_LOSSLESS_FRAME: usize = 65_536;
 /// Playback buffer kept beyond the jitter target.
 const PLAYOUT_HEADROOM_MS: u32 = 35;
+
+fn default_true() -> bool {
+    true
+}
+fn default_audio_vol() -> u8 {
+    100
+}
+fn default_audio_ch() -> u8 {
+    2
+}
+fn default_host_volume() -> u8 {
+    HOST_VOL_UNCHANGED
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioPref {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_audio_vol")]
+    pub volume: u8,
+    #[serde(default = "default_audio_ch")]
+    pub channels: u8,
+    #[serde(default)]
+    pub lossless: bool,
+    #[serde(default = "default_host_volume")]
+    pub host_volume: u8,
+}
+
+impl Default for AudioPref {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            volume: 100,
+            channels: 2,
+            lossless: false,
+            host_volume: HOST_VOL_UNCHANGED,
+        }
+    }
+}
+
+impl AudioPref {
+    pub fn normalized(mut self) -> Self {
+        self.volume = if self.volume == 0 {
+            100
+        } else {
+            self.volume.min(100)
+        };
+        self.channels = self.channels.clamp(1, 2);
+        if self.host_volume > 100 {
+            self.host_volume = HOST_VOL_UNCHANGED;
+        }
+        self
+    }
+
+    pub fn to_cfg(&self, max_rate_hz: u32) -> AudioCfg {
+        let host_volume = if self.host_volume <= 100 {
+            self.host_volume
+        } else {
+            HOST_VOL_UNCHANGED
+        };
+        AudioCfg {
+            enabled: self.enabled,
+            channels: self.channels.clamp(1, 2),
+            lossless: self.lossless,
+            max_rate_hz,
+            host_volume,
+        }
+    }
+}
 
 /// Converts interleaved `f32` samples clamped to `[-1.0, 1.0]` into little-endian `i16` bytes.
 pub fn pcm_f32_to_i16_le(samples: &[f32], out: &mut Vec<u8>) {
@@ -622,9 +693,6 @@ mod tests {
 
     #[test]
     fn audio_pref_serde_defaults_and_normalization() {
-        use crate::store::AudioPref;
-        use rc_proto::proto::HOST_VOL_UNCHANGED;
-
         let empty: AudioPref = serde_json::from_str("{}").unwrap();
         assert_eq!(
             empty,
