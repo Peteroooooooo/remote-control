@@ -1835,6 +1835,19 @@ pub fn send_sas() {
     send(Msg::SendSas);
 }
 
+/// A shortcut from a menu (a Mac host's ⌘Tab…): `scans` pressed in order,
+/// then let go in reverse, after letting go of whatever is held.
+pub fn send_chord(scans: &[u16]) {
+    send(Msg::ReleaseAll);
+    ROUTER.with_borrow_mut(KeyRouter::clear);
+    for &scan in scans {
+        send(Msg::Key { scan, down: true });
+    }
+    for &scan in scans.iter().rev() {
+        send(Msg::Key { scan, down: false });
+    }
+}
+
 /// Ends the session.
 pub fn disconnect() {
     send(Msg::ReleaseAll);

@@ -30,7 +30,7 @@ use crate::{
     net,
     pipeline::{self, PipeConfig, PipeShared},
     proto::{
-        CAN_HEVC, CAN_HEVC444, HINT_NO_DISPLAY, HINT_NO_SAS, HINT_NONE, HINT_RDP, Msg, Quality,
+        CAN_HEVC, CAN_HEVC444, HINT_NO_DISPLAY, HINT_NONE, HINT_RDP, Msg, Quality,
         VDRIVER_FAILED, VDRIVER_INSTALLED, VDRIVER_INSTALLING, VDRIVER_NOT_INSTALLED,
         VdisplayHello, VdisplaySpec, read_msg,
     },
@@ -1937,6 +1937,17 @@ async fn control_loop(
                     }
                 }
             }
+            // A Mac has no Ctrl+Alt+Del; its counterpart is Force Quit, ⌥⌘Esc
+            // (Alt+Ctrl+Esc to the injector, which maps Ctrl to ⌘).
+            #[cfg(target_os = "macos")]
+            Msg::SendSas => {
+                if !read_only {
+                    for (scan, down) in [(0x38, true), (0x1D, true), (0x01, true), (0x01, false), (0x1D, false), (0x38, false)] {
+                        let _ = inj_tx.send(InjectCmd::Key { display, scan, down });
+                    }
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
             Msg::SendSas => {
                 let r = tokio::task::spawn_blocking(crate::service::request_sas).await;
                 let sent = matches!(r, Ok(Ok(())));
@@ -1946,7 +1957,7 @@ async fn control_loop(
                     Err(e) => format!("{e}"),
                 });
                 if !sent {
-                    let _ = wtx.send(Msg::Hint { what: HINT_NO_SAS });
+                    let _ = wtx.send(Msg::Hint { what: crate::proto::HINT_NO_SAS });
                 }
             }
             Msg::Ping { t_us } => {

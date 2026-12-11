@@ -95,8 +95,30 @@ struct Ui {
     view: Retained<PictureView>,
     target: Retained<Target>,
     displays: Retained<NSMenu>,
+    menus: HostMenus,
+    /// What `menus` were last set up for (None: not yet).
+    menus_mac: Option<bool>,
     cursor: Option<Retained<NSCursor>>,
     cursor_gen: u64,
+}
+
+/// Session menu items that depend on the host: a PC gets Ctrl+Alt+Del and
+/// "⌘ acts as Ctrl", a Mac gets its shortcuts (which this Mac would keep for
+/// itself if typed).
+struct HostMenus {
+    pc_only: Vec<Retained<NSMenuItem>>,
+    mac_only: Vec<Retained<NSMenuItem>>,
+}
+
+impl HostMenus {
+    fn show(&self, mac: bool) {
+        for it in &self.pc_only {
+            it.setHidden(mac);
+        }
+        for it in &self.mac_only {
+            it.setHidden(!mac);
+        }
+    }
 }
 
 thread_local! {
@@ -503,6 +525,19 @@ define_class!(
             window::send_sas();
         }
 
+        /// A Mac host's shortcut (`mac_keys::SHORTCUTS[tag]`).
+        #[unsafe(method(sendShortcut:))]
+        fn send_shortcut(&self, sender: Option<&NSMenuItem>) {
+            let Some(k) = sender.and_then(|it| crate::mac_keys::SHORTCUTS.get(it.tag().max(0) as usize)) else { return };
+            release_all();
+            for &scan in k.scans {
+                window::send_input(Msg::Key { scan, down: true });
+            }
+            for &scan in k.scans.iter().rev() {
+                window::send_input(Msg::Key { scan, down: false });
+            }
+        }
+
         #[unsafe(method(disconnect:))]
         fn disconnect(&self, _sender: Option<&AnyObject>) {
             window::disconnect();
@@ -568,7 +603,7 @@ fn item(mtm: MainThreadMarker, title: &str, action: Option<Sel>, key: &str, targ
     it
 }
 
-fn build_menus(mtm: MainThreadMarker, app: &NSApplication, target: &Target) -> Retained<NSMenu> {
+fn build_menus(mtm: MainThreadMarker, app: &NSApplication, target: &Target) -> (Retained<NSMenu>, HostMenus) {
     let bar = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(""));
     let ctl_cmd = NSEventModifierFlags::Control | NSEventModifierFlags::Command;
 
@@ -587,6 +622,16 @@ fn build_menus(mtm: MainThreadMarker, app: &NSApplication, target: &Target) -> R
     let sas = item(mtm, tr("发送 Ctrl+Alt+Del", "Send Ctrl+Alt+Del"), Some(sel!(sendSas:)), "\u{8}", Some(target));
     sas.setKeyEquivalentModifierMask(ctl_cmd);
     session.addItem(&sas);
+    let keys = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(tr("发送快捷键", "Send Shortcut")));
+    for (i, k) in crate::mac_keys::SHORTCUTS.iter().enumerate() {
+        let it = item(mtm, &format!("{}（{}）", k.label(), k.mac), Some(sel!(sendShortcut:)), "", Some(target));
+        it.setTag(i as isize);
+        keys.addItem(&it);
+    }
+    let keys_item = item(mtm, tr("发送快捷键", "Send Shortcut"), None, "", None);
+    keys_item.setSubmenu(Some(&keys));
+    keys_item.setHidden(true);
+    session.addItem(&keys_item);
     let displays = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(tr("显示器", "Displays")));
     let displays_item = item(mtm, tr("显示器", "Displays"), None, "", None);
     displays_item.setSubmenu(Some(&displays));
@@ -611,7 +656,8 @@ fn build_menus(mtm: MainThreadMarker, app: &NSApplication, target: &Target) -> R
         Some(target),
     );
     session.addItem(&cmd);
-    session.addItem(&NSMenuItem::separatorItem(mtm));
+    let cmd_sep = NSMenuItem::separatorItem(mtm);
+    session.addItem(&cmd_sep);
     let close = item(mtm, tr("断开连接", "Disconnect"), Some(sel!(disconnect:)), "w", Some(target));
     close.setKeyEquivalentModifierMask(ctl_cmd);
     session.addItem(&close);
@@ -620,7 +666,7 @@ fn build_menus(mtm: MainThreadMarker, app: &NSApplication, target: &Target) -> R
     bar.addItem(&session_item);
 
     app.setMainMenu(Some(&bar));
-    displays
+    (displays, HostMenus { pc_only: vec![sas, cmd, cmd_sep], mac_only: vec![keys_item] })
 }
 
 /// Makes the session window (on the main thread).
@@ -634,7 +680,7 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
     app.finishLaunching();
     let target = Target::new(mtm);
-    let displays = build_menus(mtm, &app, &target);
+    let (displays, menus) = build_menus(mtm, &app, &target);
     let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(client.0 as f64, client.1 as f64));
     let style = NSWindowStyleMask::Titled
         | NSWindowStyleMask::Closable
@@ -662,7 +708,7 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
     #[allow(deprecated)]
     app.activateIgnoringOtherApps(true);
     UI.with_borrow_mut(|ui| {
-        *ui = Some(Ui { app, window: win, view, target, displays, cursor: None, cursor_gen: u64::MAX });
+        *ui = Some(Ui { app, window: win, view, target, displays, menus, menus_mac: None, cursor: None, cursor_gen: u64::MAX });
     });
     Ok(Handle { layer: layer_ptr })
 }
@@ -806,6 +852,12 @@ pub fn run_loop() {
                 }
                 if CHROME_DIRTY.swap(false, Ordering::Relaxed) {
                     update_chrome(ui, mtm);
+                }
+                // Known once the host has said what it is; until then a PC.
+                let mac = crate::quality::host_mac();
+                if ui.menus_mac != Some(mac) {
+                    ui.menus_mac = Some(mac);
+                    ui.menus.show(mac);
                 }
                 let generation = window::CURSORS.lock().unwrap().as_ref().map_or(0, |c| c.generation);
                 if CURSOR_DIRTY.swap(false, Ordering::Relaxed) || generation != ui.cursor_gen {

@@ -58,6 +58,7 @@ mod input_guard;
 #[cfg_attr(target_os = "macos", path = "mac/install.rs")]
 mod install;
 mod keys;
+mod mac_keys;
 mod lobby;
 mod lossim;
 mod meet;
