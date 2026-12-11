@@ -1,0 +1,479 @@
+use std::sync::atomic::Ordering;
+
+use windows::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Graphics::Gdi::{
+        BLACK_BRUSH, BeginPaint, EndPaint, FillRect, GetStockObject, HBRUSH, InvalidateRect, PAINTSTRUCT,
+        ScreenToClient,
+    },
+    UI::{
+        HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
+        Input::KeyboardAndMouse::{GetCapture, SetFocus, VK_ESCAPE},
+        WindowsAndMessaging::*,
+    },
+};
+
+use crate::{proto::Msg, theme};
+
+use super::{
+    HAS_FRAME, PICTURE, RESIZE_WAKE, STATE, WM_APP_CURSOR, WM_APP_FULLSCREEN, WM_APP_GAME_MOUSE,
+    WM_APP_LOCK_KEYS, WM_APP_POINT, WM_APP_RELEASE, active, bump_gamepad_resync, button, captured,
+    caption_px, clear_built_cursors, clear_router, clear_window_props, deactivate, fullscreen, game_mouse,
+    hand_pointer_in, handle_app_cursor, install_hook, key, lock_keys_pending, mouse_down_outside_picture,
+    mouse_move, picture, place_picture, refresh_cursor, release, release_mouse_capture,
+    release_on_focus_loss, releasing_capture, remove_hook, save_current_window_pref, send, set_cursor,
+    set_focused, should_release_mouse_capture, sync_lock_keys, toggle_fullscreen_on_ui,
+};
+
+#[cfg(feature = "preview")]
+use super::{PREVIEW_MODE, name, no_display, toggle_fullscreen};
+
+#[cfg(feature = "preview")]
+fn paint_preview_desktop(hwnd: HWND) {
+    use crate::gdi::{Canvas, rect, rgb};
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut r);
+    }
+    let (w, h) = (r.right.max(1), r.bottom.max(1));
+    let px = crate::gdi::scale(hwnd);
+    let mut c = Canvas::begin_top(hwnd, rgb(0x161b26), h);
+    if no_display() {
+        return;
+    }
+    // Soft dusk-blue multi-band wallpaper so dark-glass alpha shows clearly.
+    let bands = 16;
+    for i in 0..bands {
+        let y0 = h * i / bands;
+        let y1 = h * (i + 1) / bands;
+        let t = i as f32 / (bands - 1) as f32;
+        let mix = |a: u32, b: u32| (a as f32 + (b as f32 - a as f32) * t).round() as u32;
+        let col = (mix(0x1e, 0x2b) << 16) | (mix(0x28, 0x3b) << 8) | mix(0x42, 0x5c);
+        c.fill(&rect(0, y0, w, y1), rgb(col));
+    }
+    // Simulated desktop app window in the middle.
+    let mw = (w * 3 / 5).clamp(px(360), px(760)).min(w - px(48));
+    let mh = (h * 3 / 5).clamp(px(220), px(460)).min(h - px(96));
+    let ml = (w - mw) / 2;
+    let mt = (h - px(44) - mh) / 2;
+    let win_r = rect(ml, mt, ml + mw, mt + mh);
+    c.round(&win_r, px(12), Some(rgb(0xf4f5f8)), Some((rgb(0xd4d8e2), 1)));
+    let bar_h = px(32);
+    c.fill(&rect(ml + 1, mt + bar_h, ml + mw - 1, mt + bar_h + 1), rgb(0xe1e4ec));
+    let f = c.font(px(12), false);
+    let title = format!("{} — 模拟远程桌面（按 F11 可切换全屏预览）", name());
+    c.text(&rect(ml + px(14), mt, ml + mw - px(14), mt + bar_h), &title, f, rgb(0x3a3d47), false);
+    // Subtle mock document lines inside the remote window.
+    for row in 0..6 {
+        let ly = mt + bar_h + px(22) + row * px(22);
+        if ly + px(10) >= win_r.bottom - px(16) {
+            break;
+        }
+        let frac = [72, 58, 84, 46, 68, 52][row as usize];
+        let lw = (mw - px(40)) * frac / 100;
+        c.round(&rect(ml + px(20), ly, ml + px(20) + lw, ly + px(9)), px(4), Some(rgb(0xe2e5ee)), None);
+    }
+    // Bottom taskbar strip.
+    let tb_h = px(42);
+    c.fill(&rect(0, h - tb_h, w, h), rgb(0x14171f));
+    c.fill(&rect(0, h - tb_h, w, h - tb_h + 1), rgb(0x2a2f3c));
+    let pill_w = px(180);
+    c.round(
+        &rect((w - pill_w) / 2, h - tb_h + px(8), (w + pill_w) / 2, h - px(8)),
+        px(6),
+        Some(rgb(0x232836)),
+        None,
+    );
+}
+
+pub(super) unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    #[cfg(feature = "preview")]
+    if PREVIEW_MODE.load(Ordering::Relaxed) {
+        match msg {
+            WM_PAINT => {
+                paint_preview_desktop(hwnd);
+                return LRESULT(0);
+            }
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_SIZE => {
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                return LRESULT(0);
+            }
+            WM_KEYDOWN => {
+                if !crate::toolbar::wants_keyboard() && !crate::toolbar::has_popup() {
+                    if wparam.0 == windows::Win32::UI::Input::KeyboardAndMouse::VK_F11.0 as usize
+                        || (wparam.0 == VK_ESCAPE.0 as usize && fullscreen())
+                    {
+                        toggle_fullscreen();
+                        return LRESULT(0);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    match msg {
+        WM_INPUT => {
+            game_mouse::raw(lparam);
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        WM_TIMER if wparam.0 == game_mouse::TIMER => game_mouse::flush(),
+        WM_MOUSEMOVE => {
+            if should_release_mouse_capture(unsafe { GetCapture() } == hwnd, wparam.0) {
+                release_mouse_capture();
+            }
+            // A menu, window move or off-picture pointer may have deferred the host hint.
+            game_mouse::sync_auto();
+            mouse_move(hwnd, lparam);
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP
+        | WM_XBUTTONDOWN | WM_XBUTTONUP => {
+            if matches!(msg, WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP)
+                && should_release_mouse_capture(unsafe { GetCapture() } == hwnd, wparam.0)
+            {
+                release_mouse_capture();
+            }
+            if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+                if crate::toolbar::dismiss() {
+                    let bit = match msg {
+                        WM_LBUTTONDOWN => 1u8 << 0,
+                        WM_RBUTTONDOWN => 1u8 << 1,
+                        _ => 1u8 << 2,
+                    };
+                    super::input::SKIP_UP.set(super::input::SKIP_UP.get() | bit);
+                    refresh_cursor(hwnd);
+                    return LRESULT(0);
+                }
+                if crate::toolbar::has_modal_popup() {
+                    return LRESULT(0);
+                }
+            }
+            if crate::toolbar::has_modal_popup() || crate::toolbar::has_popup() {
+                return LRESULT(0);
+            }
+            button(hwnd, msg, wparam, lparam);
+            if matches!(msg, WM_XBUTTONDOWN | WM_XBUTTONUP) {
+                return LRESULT(1);
+            }
+        }
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            if active() && !crate::toolbar::has_modal_popup() && !crate::toolbar::has_popup() {
+                let delta = ((wparam.0 >> 16) & 0xffff) as u16 as i16;
+                send(Msg::Wheel { delta, horizontal: msg == WM_MOUSEHWHEEL });
+            }
+        }
+        WM_CHAR => {
+            if crate::toolbar::wants_keyboard() {
+                if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                    crate::toolbar::on_char(ch);
+                }
+                return LRESULT(0);
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
+            if crate::toolbar::wants_keyboard() {
+                if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
+                    crate::toolbar::on_key(wparam.0 as u32);
+                }
+                return LRESULT(0);
+            }
+            if crate::toolbar::has_popup() {
+                if msg == WM_KEYDOWN && wparam.0 == VK_ESCAPE.0 as usize {
+                    crate::toolbar::dismiss();
+                    refresh_cursor(hwnd);
+                    return LRESULT(0);
+                }
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            }
+            if !key(wparam, lparam, matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN)) {
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            }
+        }
+        WM_MOUSEACTIVATE => {
+            // Clicking the picture focuses it, so keys and the hook follow.
+            unsafe {
+                let _ = SetFocus(Some(hwnd));
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        WM_SETFOCUS => {
+            install_hook();
+            set_focused(true);
+            sync_lock_keys();
+            if captured()
+                && !crate::toolbar::has_popup()
+                && !crate::toolbar::has_modal_popup()
+                && !mouse_down_outside_picture(hwnd)
+            {
+                game_mouse::sync_auto();
+            }
+        }
+        WM_KILLFOCUS => {
+            set_focused(false);
+            release_on_focus_loss();
+            super::input::SKIP_UP.set(0);
+            remove_hook();
+            release_mouse_capture();
+            refresh_cursor(hwnd);
+        }
+        WM_CANCELMODE => {
+            game_mouse::stop("cancel mode");
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        WM_CAPTURECHANGED => {
+            if !releasing_capture() {
+                game_mouse::stop("capture changed");
+            }
+            if !releasing_capture() && STATE.get().is_some_and(|s| s.input) {
+                send(Msg::ReleaseAll);
+                clear_router();
+                bump_gamepad_resync();
+                super::input::SKIP_UP.set(0);
+            }
+        }
+        WM_SETCURSOR => {
+            if !set_cursor(lparam) {
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            }
+            return LRESULT(1);
+        }
+        WM_APP_CURSOR => handle_app_cursor(hwnd),
+        WM_PAINT => {
+            if !HAS_FRAME.load(Ordering::Acquire) {
+                unsafe {
+                    let mut ps = PAINTSTRUCT::default();
+                    let hdc = BeginPaint(hwnd, &mut ps);
+                    if !hdc.0.is_null() {
+                        let brush = HBRUSH(GetStockObject(BLACK_BRUSH).0);
+                        let _ = FillRect(hdc, &ps.rcPaint, brush);
+                    }
+                    let _ = EndPaint(hwnd, &ps);
+                }
+                return LRESULT(0);
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        WM_ERASEBKGND => return LRESULT(1),
+        _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+    LRESULT(0)
+}
+
+/// The frame Windows keeps around the window (which a maximised window
+/// pushes off the screen): none at the top, where the title bar is client area.
+fn calc_size(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        let p = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+        let (top, left) = (p.rgrc[0].top, p.rgrc[0].left);
+        let r = DefWindowProcW(hwnd, WM_NCCALCSIZE, wparam, lparam);
+        p.rgrc[0].top = top;
+        if IsZoomed(hwnd).as_bool() && !fullscreen() {
+            p.rgrc[0].top += p.rgrc[0].left - left;
+        }
+        r
+    }
+}
+
+fn hit_test(hwnd: HWND, lparam: LPARAM) -> LRESULT {
+    let mut p = POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
+    unsafe {
+        let def = DefWindowProcW(hwnd, WM_NCHITTEST, WPARAM(0), lparam);
+        if def.0 as u32 != HTCLIENT || fullscreen() {
+            return def;
+        }
+        let _ = ScreenToClient(hwnd, &mut p);
+        let dpi = GetDpiForWindow(hwnd);
+        let border = GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+        let cap_hit = (p.y < caption_px(hwnd)).then(|| crate::toolbar::caption_hit(p.x, p.y));
+        if p.y < border && !IsZoomed(hwnd).as_bool() {
+            if let Some(ht) = cap_hit {
+                if ht == HTCLIENT {
+                    return LRESULT(HTCLIENT as isize);
+                }
+                if matches!(ht, HTMINBUTTON | HTMAXBUTTON | HTCLOSE) {
+                    let edge = (border / 3).clamp(2, 3);
+                    if p.y >= edge {
+                        return LRESULT(ht as isize);
+                    }
+                    let mut c = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut c);
+                    let resize = if p.x >= c.right - border { HTTOPRIGHT } else { HTTOP };
+                    return LRESULT(resize as isize);
+                }
+            }
+            let mut c = RECT::default();
+            let _ = GetClientRect(hwnd, &mut c);
+            let ht = if p.x < border * 2 {
+                HTTOPLEFT
+            } else if p.x >= c.right - border * 2 {
+                HTTOPRIGHT
+            } else {
+                HTTOP
+            };
+            return LRESULT(ht as isize);
+        }
+        if let Some(ht) = cap_hit {
+            return LRESULT(ht as isize);
+        }
+        def
+    }
+}
+
+pub(super) fn invalidate_caption(hwnd: HWND) {
+    let mut c = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut c);
+        c.bottom = c.bottom.min(caption_px(hwnd));
+        let _ = InvalidateRect(Some(hwnd), Some(&c), false);
+    }
+}
+
+/// The window itself: its title bar, frame and size; the picture has the rest.
+pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if let Some(r) = crate::toolbar::caption_mouse(hwnd, msg, wparam, lparam) {
+        return r;
+    }
+    match msg {
+        WM_NCCALCSIZE if wparam.0 != 0 => return calc_size(hwnd, wparam, lparam),
+        WM_NCHITTEST => return hit_test(hwnd, lparam),
+        WM_PAINT => crate::toolbar::paint_caption(hwnd),
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_CHAR => {
+            if crate::toolbar::wants_keyboard() {
+                if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                    crate::toolbar::on_char(ch);
+                }
+                return LRESULT(0);
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            if crate::toolbar::wants_keyboard() {
+                crate::toolbar::on_key(wparam.0 as u32);
+                return LRESULT(0);
+            }
+            if crate::toolbar::has_popup() {
+                if msg == WM_KEYDOWN && wparam.0 == VK_ESCAPE.0 as usize {
+                    crate::toolbar::dismiss();
+                    refresh_cursor(picture());
+                    return LRESULT(0);
+                }
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xffff) as u32 == WA_INACTIVE {
+                deactivate();
+            } else {
+                set_focused(true);
+                refresh_cursor(picture());
+            }
+            invalidate_caption(hwnd);
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        WM_ACTIVATEAPP => {
+            if wparam.0 == 0 {
+                deactivate();
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        WM_SETFOCUS => unsafe {
+            // Keys go to the picture.
+            let _ = SetFocus(Some(picture()));
+        },
+        WM_APP_GAME_MOUSE => match wparam.0 {
+            1 => game_mouse::start_manual(),
+            2 | 3 => game_mouse::apply_hint(lparam.0 as u32, wparam.0 == 2),
+            4 => game_mouse::manual_release(),
+            _ => game_mouse::reset("session/display reset"),
+        },
+        WM_APP_LOCK_KEYS => {
+            if lock_keys_pending() {
+                sync_lock_keys();
+            }
+        }
+        WM_APP_RELEASE => release(),
+        WM_APP_POINT => {
+            hand_pointer_in(wparam.0 as u32 as i32, lparam.0 as i32);
+            return LRESULT(0);
+        }
+        WM_APP_FULLSCREEN => toggle_fullscreen_on_ui(hwnd),
+        WM_SIZE => {
+            game_mouse::stop("window size");
+            if wparam.0 == SIZE_MINIMIZED as usize {
+                crate::toolbar::dismiss();
+            }
+            place_picture(hwnd);
+            invalidate_caption(hwnd);
+            crate::toolbar::follow();
+            crate::quality::follow_window(hwnd);
+            let cb = RESIZE_WAKE.lock().unwrap().clone();
+            if let Some(f) = cb {
+                f();
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        WM_MOVE => {
+            game_mouse::stop("window move");
+            crate::toolbar::follow();
+            crate::quality::follow_window(hwnd);
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        WM_DISPLAYCHANGE => {
+            game_mouse::stop("display change");
+            crate::quality::follow_window(hwnd);
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        WM_SETTINGCHANGE => {
+            let light_changed = theme::refresh_light();
+            let trans_changed = theme::refresh_transparency();
+            if light_changed || trans_changed {
+                if light_changed {
+                    theme::viewer_frame(hwnd, crate::toolbar::caption_bg());
+                    invalidate_caption(hwnd);
+                }
+                crate::toolbar::refresh();
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        WM_DPICHANGED => {
+            game_mouse::stop("DPI change");
+            unsafe {
+                let r = &*(lparam.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            place_picture(hwnd);
+            invalidate_caption(hwnd);
+            crate::toolbar::refresh();
+            crate::quality::follow_window(hwnd);
+        }
+        WM_DESTROY => {
+            game_mouse::reset("window closed");
+            set_focused(false);
+            save_current_window_pref(hwnd);
+            clear_window_props(hwnd);
+            remove_hook();
+            *RESIZE_WAKE.lock().unwrap() = None;
+            PICTURE.store(0, Ordering::Relaxed);
+            clear_built_cursors();
+            if let Some(s) = STATE.get() {
+                s.closed.store(true, Ordering::SeqCst);
+            }
+            unsafe { PostQuitMessage(0) };
+        }
+        _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+    LRESULT(0)
+}

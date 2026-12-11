@@ -1,0 +1,191 @@
+//! The remote terminal: an interactive shell, one-shot commands and file
+//! copies on a computer this one may control, on a connection of its own
+//! (ALPN `rc/term/1`). Who may is decided as for a desktop session
+//! (`node::admit`); the processes are in `term_proc`.
+//!
+//! One stream each way of frames `[kind u8][length u32 BE][payload]`. The
+//! client opens with `OPEN`; the host may answer `WAITING` (asking its user),
+//! then `READY`, or closes the connection with a `net::CLOSE_*` code.
+
+mod cli;
+mod client;
+mod host;
+mod protocol;
+mod shell;
+
+pub use cli::{
+    CP_HELP, CpCliOpts, EXEC_HELP, ExecCliOpts, SkillState, cp, cp_with_opts, exec, exec_with_opts,
+    install_skill, parse_region, shot, skill_state, truncate_output, ui, uninstall_skill, windows,
+};
+pub use client::{PooledSession, Session, Transport, connect, connect_session, devices, find};
+pub use host::{ServeOutcome, serve};
+pub use protocol::{
+    ALPN, DATA, DIR, DONE, END, ERROR, EXIT, EXIT_TIMEOUT, FILE, FLAG_DETACH, FLAG_ELEVATED,
+    FLAG_SCRIPT_STDIN, Fields, Frame, INPUT, INPUT_END, OPEN, OUTPUT, Open, READY, READY_V2,
+    RESIZE, SCRIPT, SCRIPT_END, STDERR, TIMEOUT, WAITING, What, decode_hex_32, encode_hex_32,
+    frame, glob_match, matches_exclude, read_frame, read_frame_io, recv_tree, recv_tree_limited,
+    resize, send_tree, send_tree_filtered, write_frame, write_frame_io,
+};
+pub use shell::{open_for_session, open_window, set_session, shell};
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::i18n::tr;
+    use crate::term_proc::{self, Pty};
+    use cli::{install_skill_in, remote_side, skill_state_in, uninstall_skill_in};
+    use protocol::dest;
+
+    #[test]
+    fn open_round_trips() {
+        let mut o = Open::basic(What::Exec, "dir 你好".into(), r"D:\a".into());
+        o.proof = "rcd1x".into();
+        o.cols = 80;
+        o.rows = 25;
+        assert!(!o.has_ext());
+        assert_eq!(Open::decode(&o.encode()).unwrap(), o);
+
+        // Extended v2 Open round-trip.
+        let mut o2 = o.clone();
+        o2.flags = FLAG_SCRIPT_STDIN | FLAG_DETACH | FLAG_ELEVATED;
+        o2.shell = term_proc::ShellKind::Wsl;
+        o2.timeout_ms = 45_000;
+        o2.max_bytes = 123_456_789;
+        o2.excludes = vec![".git".into(), "target".into(), "*.log".into()];
+        assert!(o2.has_ext());
+        assert!(o2.requires_v2());
+        assert_eq!(Open::decode(&o2.encode()).unwrap(), o2);
+
+        assert_eq!(remote_side(r"laptop:D:\x"), Some(("laptop", r"D:\x")));
+        assert_eq!(remote_side(r"C:\x"), None);
+        assert_eq!(dest(Path::new("T"), true, "a/b").unwrap(), Path::new("T").join("a").join("b"));
+        assert_eq!(dest(Path::new("T"), false, "a/b").unwrap(), Path::new("T").join("b"));
+        assert!(dest(Path::new("T"), true, "a/../x").is_err());
+    }
+
+    #[test]
+    fn glob_and_exclude_matching() {
+        assert!(glob_match("*.log", "app.LOG"));
+        assert!(glob_match("foo?bar", "fooXbar"));
+        assert!(!glob_match("*.log", "app.txt"));
+        let pats = vec![".git".into(), "target".into(), "*.tmp".into(), "dist/cache".into()];
+        assert!(matches_exclude("proj/.git", ".git", &pats));
+        assert!(matches_exclude("proj/target/debug/a.exe", "a.exe", &pats));
+        assert!(matches_exclude("proj/foo.TMP", "foo.TMP", &pats));
+        assert!(matches_exclude("proj/dist/cache", "cache", &pats));
+        assert!(!matches_exclude("proj/src/main.rs", "main.rs", &pats));
+    }
+
+    #[test]
+    fn truncate_output_preserves_utf8_boundaries() {
+        let s = "你好世界-".repeat(200);
+        let (out, truncated) = truncate_output(s.as_bytes(), 120);
+        assert!(truncated);
+        let text = std::str::from_utf8(&out).expect("valid UTF-8 after truncation");
+        assert!(text.contains("[... truncated "));
+        assert!(text.starts_with("你好"));
+        assert!(text.ends_with("世界-"));
+
+        let (same, trunc2) = truncate_output(b"short", 100);
+        assert!(!trunc2);
+        assert_eq!(same, b"short");
+    }
+
+    #[test]
+    fn send_recv_tree_with_exclude_and_max_size() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("rc-cp-test-{}-{nanos}", std::process::id()));
+        let src = root.join("src");
+        let dst = root.join("dst");
+        std::fs::create_dir_all(src.join("keep")).unwrap();
+        std::fs::create_dir_all(src.join("target")).unwrap();
+        std::fs::write(src.join("keep/a.txt"), b"hello").unwrap();
+        std::fs::write(src.join("keep/b.log"), b"ignored").unwrap();
+        std::fs::write(src.join("target/big.bin"), vec![0u8; 4096]).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Frame>(64);
+        let src_c = src.clone();
+        let excludes = vec!["target".into(), "*.log".into()];
+        let h = std::thread::spawn(move || send_tree_filtered(&src_c, &tx, &excludes, 1024));
+        let (files, bytes) = recv_tree_limited(&dst, &mut rx, 1024).unwrap();
+        h.join().unwrap().unwrap();
+        assert_eq!(files, 1);
+        assert_eq!(bytes, 5);
+        assert!(dst.join("src/keep/a.txt").is_file());
+        assert!(!dst.join("src/keep/b.log").exists());
+        assert!(!dst.join("src/target").exists());
+
+        // Exceeding max_bytes fails cleanly.
+        let (tx2, _rx2) = tokio::sync::mpsc::channel::<Frame>(64);
+        assert!(send_tree_filtered(&src, &tx2, &[], 100).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hex_32_round_trip() {
+        let mut raw = [0u8; 32];
+        for (i, b) in raw.iter_mut().enumerate() {
+            *b = (i * 7 + 3) as u8;
+        }
+        let h = encode_hex_32(&raw);
+        assert_eq!(h.len(), 64);
+        assert_eq!(decode_hex_32(&h), Some(raw));
+        assert_eq!(decode_hex_32("bad"), None);
+    }
+
+    #[test]
+    fn skill_state_transitions() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let home = std::env::temp_dir().join(format!("rc-skill-test-{}-{nanos}", std::process::id()));
+        let exe_a = Path::new(r"C:\a\remote-control.exe");
+        let exe_b = Path::new(r"C:\b\remote-control.exe");
+
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(skill_state_in(&home, exe_a), SkillState::NotInstalled);
+
+        let where_msg = install_skill_in(&home, exe_a).unwrap();
+        assert_eq!(where_msg, format!(r"~\.claude\skills{}~\.agents\skills", tr(" 和 ", " and ")));
+        assert_eq!(skill_state_in(&home, exe_a), SkillState::Installed);
+        assert_eq!(skill_state_in(&home, exe_b), SkillState::Outdated);
+
+        // Removing one target leaves it Outdated; uninstalling cleans up the rest.
+        std::fs::remove_file(home.join(".claude").join("skills").join("remote-control").join("SKILL.md")).unwrap();
+        assert_eq!(skill_state_in(&home, exe_a), SkillState::Outdated);
+
+        uninstall_skill_in(&home).unwrap();
+        assert_eq!(skill_state_in(&home, exe_a), SkillState::NotInstalled);
+        uninstall_skill_in(&home).unwrap();
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A real shell over the network: `RC_EXE` (this program), `RC_SHELL_ID` (a host that lets this computer in).
+    #[test]
+    #[ignore]
+    fn shell_through_a_pty() {
+        use std::io::{Read, Write};
+        let (exe, id) = (std::env::var("RC_EXE").unwrap(), std::env::var("RC_SHELL_ID").unwrap());
+        let (pty, io) = Pty::spawn_with(false, Some(&format!("\"{exe}\" shell {id}")), 100, 30).unwrap();
+        let mut output = io.output;
+        let reader = std::thread::spawn(move || {
+            let mut all = Vec::new();
+            let _ = output.read_to_end(&mut all);
+            String::from_utf8_lossy(&all).into_owned()
+        });
+        let mut input = io.input;
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        input.write_all("Write-Output ('x'+'yz'+'你好'); $Host.UI.RawUI.WindowSize.Width\r".as_bytes()).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        input.write_all(b"exit 4\r").unwrap();
+        let code = pty.wait();
+        let text = reader.join().unwrap();
+        println!("{text}");
+        assert!(text.contains("xyz你好"));
+        assert!(text.contains("100"));
+        assert_eq!(code, 4);
+    }
+}
