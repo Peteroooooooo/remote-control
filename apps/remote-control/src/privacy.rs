@@ -629,11 +629,8 @@ impl PrivacyController {
             if !complete(&baseline, &before_modes) || !complete(&paths, &modes) {
                 bail!("无法核实物理屏实际信号；未改动显示配置 / Physical output timing unavailable; display settings left unchanged");
             }
-            let kept = pending.as_ref().and_then(|p| p.keep_extra.as_deref()).unwrap_or_default();
             let matches = |p: &[DISPLAYCONFIG_PATH_INFO], q: &[DISPLAYCONFIG_MODE_INFO]|
-                same_saved_layout_with_managed(&paths, &modes, p, q, &managed)
-                && kept.iter().all(|(id, independent)| managed.iter().any(|d|
-                    d.id == *id && extra_is_restored(d, *independent, p, q)));
+                same_saved_layout_with_managed(&paths, &modes, p, q, &managed);
             let ready = matches(&before, &before_modes);
             let want = collect_active_targets(&paths);
             let live = collect_active_targets(&baseline);
@@ -726,9 +723,11 @@ impl PrivacyController {
                 }
             };
             for (id, independent) in ids {
-                let d = candidates.iter().copied().find(|d| d.id == id).ok_or_else(||
-                    anyhow!("无法确认要恢复的虚拟屏 / Cannot identify the additional virtual display: {id}"))?;
-                keep.push((d.clone(), independent));
+                if let Some(d) = candidates.iter().copied().find(|d| d.id == id) {
+                    keep.push((d.clone(), independent));
+                } else {
+                    log!("privacy: additional virtual display {id} is no longer available");
+                }
             }
             // Do not reapply the snapshot when the physical desktop is already correct.
             if !query_active_config().is_ok_and(|(p, m)|
@@ -758,17 +757,19 @@ impl PrivacyController {
                 for (d, _) in &keep { vdisplay::activate_inactive_target(d.adapter_luid, d.target_id); }
             };
             restore_extras();
-            if !settle_saved_layout(
-                || query_active_config().ok().map(|(p, m)| {
-                    same_saved_layout_with_managed(paths, modes, &p, &m, &managed)
-                        && keep.iter().all(|(d, independent)| extra_is_restored(d, *independent, &p, &m))
-                }),
+            match settle_display_restore(
+                || query_active_config().ok().map(|(p, m)| (
+                    same_saved_layout_with_managed(paths, modes, &p, &m, &managed),
+                    keep.iter().all(|(d, independent)| extra_is_restored(d, *independent, &p, &m)),
+                )),
                 || { log!("privacy: display layout drifted after teardown; reapplying saved layout");
                     let _ = apply_exact_layout("drift retry", paths, modes);
                     restore_extras(); },
                 || thread::sleep(Duration::from_millis(250)),
             ) {
-                bail!("原显示器布局未稳定恢复，已保留恢复记录 / Original display layout did not stabilize; recovery data retained");
+                Some(true) => {}
+                Some(false) => log!("privacy: original layout restored; not all additional virtual displays returned"),
+                None => bail!("原显示器布局未稳定恢复，已保留恢复记录 / Original display layout did not stabilize; recovery data retained"),
             }
         }
         Ok(())
@@ -1926,20 +1927,30 @@ fn same_saved_layout(saved: &[DISPLAYCONFIG_PATH_INFO], saved_modes: &[DISPLAYCO
 
 /// Seven consecutive observations at 250ms spacing include a full 1.5s after
 /// the last mismatch. One exact retry after two mismatches; never loop forever.
-pub(crate) fn settle_saved_layout(mut observe: impl FnMut() -> Option<bool>, mut repair: impl FnMut(), mut wait: impl FnMut()) -> bool {
-    let (mut matching, mut missing, mut retried) = (0, 0, false);
+pub(crate) fn settle_saved_layout(mut observe: impl FnMut() -> Option<bool>, repair: impl FnMut(), wait: impl FnMut()) -> bool {
+    settle_display_restore(|| observe().map(|matches| (matches, true)), repair, wait).is_some()
+}
+
+// Additional virtual displays are best effort; only the original layout can clear recovery.
+fn settle_display_restore(mut observe: impl FnMut() -> Option<(bool, bool)>, mut repair: impl FnMut(), mut wait: impl FnMut()) -> Option<bool> {
+    let (mut original, mut complete, mut missing, mut retried) = (0, 0, 0, false);
     for i in 0..20 {
         match observe() {
-            Some(true) => { matching += 1; missing = 0; if matching >= 7 { return true; } }
-            Some(false) => {
-                matching = 0; missing += 1;
+            Some((true, extras)) => {
+                original += 1;
+                complete = if extras { complete + 1 } else { 0 };
+                missing = 0;
+                if complete >= 7 { return Some(true); }
+            }
+            Some((false, _)) => {
+                original = 0; complete = 0; missing += 1;
                 if missing >= 2 && !retried { retried = true; repair(); }
             }
-            None => { matching = 0; missing = 0; }
+            None => { original = 0; complete = 0; missing = 0; }
         }
         if i < 19 { wait(); }
     }
-    false
+    (original >= 7).then_some(false)
 }
 
 // A strict restore can itself wake an originally inactive target before its mode is verified.
@@ -2420,6 +2431,22 @@ mod tests {
         assert!(!settle_saved_layout(|| Some(false), || attempts += 1, || {}));
         assert_eq!(attempts, 1, "no endless topology repairs");
         assert!(!settle_saved_layout(|| None, || panic!("query failure is not evidence of drift"), || {}));
+    }
+
+    #[test]
+    fn issue45_missing_virtual_extra_does_not_hold_a_verified_original_layout() {
+        assert_eq!(settle_display_restore(|| Some((true, false)),
+            || panic!("do not rewrite the original layout for an optional screen"), || {}),
+            Some(false));
+
+        let mut samples = [Some((true, false)); 20];
+        samples[14] = None;
+        let mut samples = samples.into_iter();
+        assert_eq!(settle_display_restore(|| samples.next().flatten(), || {}, || {}), None);
+
+        let mut repairs = 0;
+        assert_eq!(settle_display_restore(|| Some((false, true)), || repairs += 1, || {}), None);
+        assert_eq!(repairs, 1);
     }
 
     #[test]
