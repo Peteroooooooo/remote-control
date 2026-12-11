@@ -4,15 +4,17 @@
 //! Strictly respects the user's relay settings: never contacts public relays
 //! when `public_relays` is disabled.
 
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::{
     collections::HashSet,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
-    os::windows::process::CommandExt,
     path::PathBuf,
     process::Command,
     time::{Duration, Instant},
 };
 
+#[cfg_attr(not(windows), allow(unused_imports))]
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, Subcommand};
 use iroh::{
@@ -21,6 +23,7 @@ use iroh::{
     unstable_net_report::{NetReport, Probe},
 };
 use netdev::interface::types::InterfaceType;
+#[cfg(windows)]
 use winreg::{RegKey, enums::*};
 
 use crate::{
@@ -28,6 +31,7 @@ use crate::{
     install, net, store,
 };
 
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const FIREWALL_ALLOW_RULE: &str = "remote-control-allow";
 const CLASH_DIRECT_RULE: &str = "PROCESS-NAME,remote-control.exe,DIRECT";
@@ -256,6 +260,7 @@ pub fn run_fix_net(args: FixNetArgs) -> Result<()> {
 }
 
 /// Launches `remote-control fix-net` elevated via UAC and returns the result message.
+#[cfg(windows)]
 pub fn run_fix_elevated(action: &FixAction) -> Result<String> {
     use windows::{
         Win32::{
@@ -331,6 +336,7 @@ pub fn run_fix_elevated(action: &FixAction) -> Result<String> {
 }
 
 /// Safely opens an http/https URL, `ms-settings:...`, or `ncpa.cpl` via ShellExecuteW.
+#[cfg(windows)]
 pub fn open_shell_target(target: &str) -> Result<()> {
     let allowed = target.starts_with("http://")
         || target.starts_with("https://")
@@ -1509,6 +1515,7 @@ fn is_tun_adapter(label_lower: &str, if_type: InterfaceType) -> bool {
     matches!(if_type, InterfaceType::Tunnel | InterfaceType::ProprietaryVirtual)
 }
 
+#[cfg(windows)]
 fn check_ipv6_registry_disabled() -> bool {
     let Ok(key) = RegKey::predef(HKEY_LOCAL_MACHINE)
         .open_subkey(r"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters")
@@ -1522,6 +1529,7 @@ fn check_ipv6_registry_disabled() -> bool {
     (val & 0x10) != 0 || (val & 0xff) == 0xff
 }
 
+#[cfg(windows)]
 fn read_system_proxy() -> Option<String> {
     let key = RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
@@ -1585,7 +1593,9 @@ fn current_exe_normalized() -> Option<String> {
     Some(normalize_exe_path(&p.to_string_lossy()))
 }
 
+#[cfg(windows)]
 struct ComGuard(bool);
+#[cfg(windows)]
 impl ComGuard {
     fn init() -> Self {
         use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
@@ -1593,6 +1603,7 @@ impl ComGuard {
         Self(hr.is_ok())
     }
 }
+#[cfg(windows)]
 impl Drop for ComGuard {
     fn drop(&mut self) {
         if self.0 {
@@ -1601,6 +1612,7 @@ impl Drop for ComGuard {
     }
 }
 
+#[cfg(windows)]
 unsafe fn variant_to_fw_rule(
     item: &windows::Win32::System::Variant::VARIANT,
 ) -> Option<windows::Win32::NetworkManagement::WindowsFirewall::INetFwRule> {
@@ -1618,6 +1630,7 @@ unsafe fn variant_to_fw_rule(
     }
 }
 
+#[cfg(windows)]
 fn check_firewall_state() -> FirewallState {
     use windows::{
         Win32::{
@@ -1787,6 +1800,7 @@ fn check_firewall_state() -> FirewallState {
     }
 }
 
+#[cfg(windows)]
 fn check_network_profile_state() -> NetProfileState {
     use windows::Win32::{
         Networking::NetworkListManager::{
@@ -1856,6 +1870,7 @@ fn check_network_profile_state() -> NetProfileState {
 // Elevated system fixes (invoked via `remote-control fix-net ...`)
 // ---------------------------------------------------------------------------
 
+#[cfg(windows)]
 fn fix_allow_firewall() -> Result<String> {
     let exe = install::live_exe().or_else(|_| std::env::current_exe().map_err(anyhow::Error::from))?;
     let my_exe = normalize_exe_path(&exe.to_string_lossy());
@@ -1940,6 +1955,12 @@ pub(crate) fn remove_blocking_firewall_rules_for(exe: &std::path::Path) -> Resul
     remove_blocking_firewall_rules(&my_exe)
 }
 
+#[cfg(not(windows))]
+fn remove_blocking_firewall_rules(_my_exe_norm: &str) -> Result<usize> {
+    Ok(0)
+}
+
+#[cfg(windows)]
 fn remove_blocking_firewall_rules(my_exe_norm: &str) -> Result<usize> {
     use windows::{
         Win32::{
@@ -1997,6 +2018,7 @@ fn remove_blocking_firewall_rules(my_exe_norm: &str) -> Result<usize> {
     Ok(removed)
 }
 
+#[cfg(windows)]
 fn fix_enable_ipv6(adapter: Option<&str>, fix_registry: bool) -> Result<String> {
     if fix_registry {
         let (key, _) = RegKey::predef(HKEY_LOCAL_MACHINE)
@@ -2046,6 +2068,7 @@ fn fix_enable_ipv6(adapter: Option<&str>, fix_registry: bool) -> Result<String> 
     }
 }
 
+#[cfg(windows)]
 fn fix_set_private_network() -> Result<String> {
     use windows::Win32::{
         Networking::NetworkListManager::{
@@ -2103,6 +2126,84 @@ fn fix_set_private_network() -> Result<String> {
         ));
     }
     Ok(tr("已切换为专用网络", "Switched network profile to Private").into())
+}
+
+// ---------------------------------------------------------------------------
+// macOS: the system checks and fixes the report uses
+// ---------------------------------------------------------------------------
+
+/// The Windows fixes (firewall rule, IPv6, network category) have no Mac
+/// counterpart here.
+#[cfg(not(windows))]
+pub fn run_fix_elevated(_action: &FixAction) -> Result<String> {
+    Err(anyhow!("{}", tr("此修复仅适用于 Windows", "This fix is only available on Windows")))
+}
+
+/// Opens an http/https URL in the browser.
+#[cfg(not(windows))]
+pub fn open_shell_target(target: &str) -> Result<()> {
+    if !(target.starts_with("http://") || target.starts_with("https://")) {
+        return Err(anyhow!("disallowed target"));
+    }
+    Command::new("/usr/bin/open").arg(target).spawn().map(|_| ()).map_err(|e| anyhow!("open: {e}"))
+}
+
+#[cfg(not(windows))]
+fn check_ipv6_registry_disabled() -> bool {
+    false
+}
+
+/// The HTTP proxy set in System Settings (`scutil --proxy`), as `host:port`.
+#[cfg(not(windows))]
+fn read_system_proxy() -> Option<String> {
+    let out = Command::new("/usr/sbin/scutil").arg("--proxy").output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let value = |key: &str| {
+        text.lines()
+            .find_map(|l| l.trim().strip_prefix(key).and_then(|r| r.trim().strip_prefix(':')).map(|v| v.trim().to_string()))
+    };
+    for (enable, host, port) in [("HTTPSEnable", "HTTPSProxy", "HTTPSPort"), ("HTTPEnable", "HTTPProxy", "HTTPPort"), ("SOCKSEnable", "SOCKSProxy", "SOCKSPort")] {
+        if value(enable).as_deref() == Some("1")
+            && let Some(h) = value(host)
+        {
+            return Some(match value(port) {
+                Some(p) => format!("{h}:{p}"),
+                None => h,
+            });
+        }
+    }
+    None
+}
+
+/// The application firewall (`socketfilterfw`): off, or on (it asks the
+/// user per app, so nothing to check further).
+#[cfg(not(windows))]
+fn check_firewall_state() -> FirewallState {
+    let out = Command::new("/usr/libexec/ApplicationFirewall/socketfilterfw").arg("--getglobalstate").output();
+    match out {
+        Ok(o) if String::from_utf8_lossy(&o.stdout).contains("disabled") => FirewallState::Disabled,
+        _ => FirewallState::Unknown,
+    }
+}
+
+#[cfg(not(windows))]
+fn check_network_profile_state() -> NetProfileState {
+    NetProfileState::Unknown
+}
+
+#[cfg(not(windows))]
+fn fix_allow_firewall() -> Result<String> {
+    Err(anyhow!("not available on this system"))
+}
+
+#[cfg(not(windows))]
+fn fix_enable_ipv6(_adapter: Option<&str>, _fix_registry: bool) -> Result<String> {
+    Err(anyhow!("not available on this system"))
+}
+
+#[cfg(not(windows))]
+fn fix_set_private_network() -> Result<String> {
+    Err(anyhow!("not available on this system"))
 }
 
 // ---------------------------------------------------------------------------
@@ -3544,6 +3645,7 @@ mod tests {
         assert!(!is_virtual_lan_adapter("wintun userspace tunnel"));
     }
 
+    #[cfg(windows)]
     #[test]
     fn normalize_exe_path_expands_env_vars() {
         let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());

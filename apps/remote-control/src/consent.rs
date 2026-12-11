@@ -55,6 +55,9 @@ pub enum Kind {
 #[allow(clippy::enum_variant_names)]
 pub enum Answer {
     Allow,
+    /// Allow and stop asking (the Mac popup's "Always allow"; never here).
+    #[allow(dead_code)]
+    AllowAlways,
     Deny,
     NoAnswer,
     /// Closed by the program (the viewer gave up).

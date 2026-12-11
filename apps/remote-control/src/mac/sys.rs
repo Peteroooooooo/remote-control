@@ -1,0 +1,473 @@
+//! macOS plumbing shared by the `mac/` modules: the display rectangle the
+//! host maps input into, CoreGraphics display queries, permission checks and
+//! a few CoreFoundation helpers. Everything here is plain C API (no AppKit),
+//! so it may run on any thread.
+
+#![allow(dead_code)]
+
+use std::ffi::c_void;
+
+/// A rectangle on the global desktop, in points (CoreGraphics global display
+/// coordinates: origin at the top-left of the main display, y down). The same
+/// field names as Win32's `RECT` so the shared host code reads the same.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl Rect {
+    pub fn width(&self) -> i32 {
+        self.right - self.left
+    }
+
+    pub fn height(&self) -> i32 {
+        self.bottom - self.top
+    }
+}
+
+pub type CGDirectDisplayID = u32;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CGPoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CGSize {
+    pub width: f64,
+    pub height: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CGRect {
+    pub origin: CGPoint,
+    pub size: CGSize,
+}
+
+impl CGRect {
+    pub fn to_rect(self) -> Rect {
+        Rect {
+            left: self.origin.x.round() as i32,
+            top: self.origin.y.round() as i32,
+            right: (self.origin.x + self.size.width).round() as i32,
+            bottom: (self.origin.y + self.size.height).round() as i32,
+        }
+    }
+}
+
+pub type CFTypeRef = *const c_void;
+pub type CFStringRef = *const c_void;
+pub type CFDictionaryRef = *const c_void;
+pub type CFArrayRef = *const c_void;
+pub type CGDisplayModeRef = *const c_void;
+pub type CGColorSpaceRef = *const c_void;
+pub type CGImageRef = *const c_void;
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    pub fn CGMainDisplayID() -> CGDirectDisplayID;
+    pub fn CGGetActiveDisplayList(max: u32, displays: *mut CGDirectDisplayID, count: *mut u32) -> i32;
+    pub fn CGGetOnlineDisplayList(max: u32, displays: *mut CGDirectDisplayID, count: *mut u32) -> i32;
+    pub fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
+    pub fn CGDisplayPixelsWide(display: CGDirectDisplayID) -> usize;
+    pub fn CGDisplayPixelsHigh(display: CGDirectDisplayID) -> usize;
+    pub fn CGDisplayRotation(display: CGDirectDisplayID) -> f64;
+    pub fn CGDisplayIsBuiltin(display: CGDirectDisplayID) -> u32;
+    pub fn CGDisplayIsMain(display: CGDirectDisplayID) -> u32;
+    pub fn CGDisplayIsAsleep(display: CGDirectDisplayID) -> u32;
+    pub fn CGDisplayCopyDisplayMode(display: CGDirectDisplayID) -> CGDisplayModeRef;
+    pub fn CGDisplayModeGetRefreshRate(mode: CGDisplayModeRef) -> f64;
+    pub fn CGDisplayModeGetPixelWidth(mode: CGDisplayModeRef) -> usize;
+    pub fn CGDisplayModeGetPixelHeight(mode: CGDisplayModeRef) -> usize;
+    pub fn CGDisplayModeGetWidth(mode: CGDisplayModeRef) -> usize;
+    pub fn CGDisplayModeGetHeight(mode: CGDisplayModeRef) -> usize;
+    pub fn CGDisplayModeRelease(mode: CGDisplayModeRef);
+    pub fn CGDisplayVendorNumber(display: CGDirectDisplayID) -> u32;
+    pub fn CGDisplayModelNumber(display: CGDirectDisplayID) -> u32;
+    pub fn CGDisplaySerialNumber(display: CGDirectDisplayID) -> u32;
+    pub fn CGPreflightScreenCaptureAccess() -> bool;
+    pub fn CGRequestScreenCaptureAccess() -> bool;
+    pub fn CGPreflightPostEventAccess() -> bool;
+    pub fn CGRequestPostEventAccess() -> bool;
+    pub fn CGPreflightListenEventAccess() -> bool;
+}
+
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    pub fn AXIsProcessTrusted() -> bool;
+    pub fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
+    pub static kAXTrustedCheckOptionPrompt: CFStringRef;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    pub fn CFRelease(cf: CFTypeRef);
+    pub fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
+    pub static kCFBooleanTrue: CFTypeRef;
+    pub static kCFTypeDictionaryKeyCallBacks: c_void;
+    pub static kCFTypeDictionaryValueCallBacks: c_void;
+    pub fn CFDictionaryCreate(
+        allocator: *const c_void,
+        keys: *const *const c_void,
+        values: *const *const c_void,
+        count: isize,
+        key_cb: *const c_void,
+        value_cb: *const c_void,
+    ) -> CFDictionaryRef;
+}
+
+/// The active displays, main display first, then in the order CoreGraphics
+/// lists them.
+pub fn active_displays() -> Vec<CGDirectDisplayID> {
+    let mut ids = [0u32; 32];
+    let mut n = 0u32;
+    if unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut n) } != 0 {
+        return Vec::new();
+    }
+    let mut v: Vec<u32> = ids[..n as usize].to_vec();
+    let main = unsafe { CGMainDisplayID() };
+    v.sort_by_key(|&d| d != main);
+    v
+}
+
+/// Bounds in points on the global desktop.
+pub fn display_bounds(d: CGDirectDisplayID) -> Rect {
+    unsafe { CGDisplayBounds(d) }.to_rect()
+}
+
+/// Size in pixels of the display's current mode (Retina: twice its points).
+pub fn display_pixels(d: CGDirectDisplayID) -> (u32, u32) {
+    unsafe {
+        let mode = CGDisplayCopyDisplayMode(d);
+        if mode.is_null() {
+            return (CGDisplayPixelsWide(d) as u32, CGDisplayPixelsHigh(d) as u32);
+        }
+        let r = (CGDisplayModeGetPixelWidth(mode) as u32, CGDisplayModeGetPixelHeight(mode) as u32);
+        CGDisplayModeRelease(mode);
+        r
+    }
+}
+
+/// Refresh rate in Hz; 60 when the display does not say (most built-in panels
+/// report 0, ProMotion ones 120).
+pub fn display_hz(d: CGDirectDisplayID) -> u32 {
+    unsafe {
+        let mode = CGDisplayCopyDisplayMode(d);
+        if mode.is_null() {
+            return 60;
+        }
+        let hz = CGDisplayModeGetRefreshRate(mode);
+        CGDisplayModeRelease(mode);
+        if hz >= 1.0 { hz.round() as u32 } else { 60 }
+    }
+}
+
+/// Whether this process may read the screen (Screen Recording permission).
+pub fn can_capture_screen() -> bool {
+    unsafe { CGPreflightScreenCaptureAccess() }
+}
+
+/// Asks for Screen Recording permission once (the system shows its prompt the
+/// first time; later it only opens nothing). Returns whether it is granted.
+pub fn request_capture_screen() -> bool {
+    unsafe { CGRequestScreenCaptureAccess() }
+}
+
+/// Whether this process may post keyboard and mouse events (Accessibility).
+pub fn can_post_events() -> bool {
+    unsafe { AXIsProcessTrusted() || CGPreflightPostEventAccess() }
+}
+
+/// Shows the system's Accessibility prompt if the permission is missing.
+pub fn request_post_events() -> bool {
+    unsafe {
+        let keys = [kAXTrustedCheckOptionPrompt as *const c_void];
+        let values = [kCFBooleanTrue];
+        let dict = CFDictionaryCreate(
+            std::ptr::null(),
+            keys.as_ptr(),
+            values.as_ptr(),
+            1,
+            &kCFTypeDictionaryKeyCallBacks as *const c_void,
+            &kCFTypeDictionaryValueCallBacks as *const c_void,
+        );
+        let ok = AXIsProcessTrustedWithOptions(dict);
+        if !dict.is_null() {
+            CFRelease(dict);
+        }
+        ok || CGRequestPostEventAccess()
+    }
+}
+
+/// The two permissions a host needs, as the lobby shows them: (Screen
+/// Recording, Accessibility). Each check asks the TCC daemon: at most every 2 s.
+pub fn host_permissions() -> (bool, bool) {
+    use std::{
+        sync::Mutex,
+        time::{Duration, Instant},
+    };
+    static LAST: Mutex<Option<(Instant, (bool, bool))>> = Mutex::new(None);
+    let mut g = LAST.lock().unwrap();
+    if let Some((at, v)) = *g
+        && at.elapsed() < Duration::from_secs(2)
+    {
+        return v;
+    }
+    let v = (can_capture_screen(), can_post_events());
+    *g = Some((Instant::now(), v));
+    v
+}
+
+/// The app's bundle id (Info.plist), which macOS keys the permissions by.
+const BUNDLE_ID: &str = "com.rc.remote-control";
+
+/// Opens System Settings › Privacy & Security at one list
+/// (`Privacy_ScreenCapture`, `Privacy_Accessibility`).
+pub fn open_privacy_pane(anchor: &str) {
+    let url = format!("x-apple.systempreferences:com.apple.preference.security?{anchor}");
+    if let Err(e) = std::process::Command::new("/usr/bin/open").arg(&url).spawn() {
+        crate::log!("open {url}: {e}");
+    }
+}
+
+/// The lobby's 「去开启」 for Screen Recording: the request puts the app in
+/// the list (the system asks once), and the list opens with its switch.
+pub fn ask_screen_recording() {
+    request_capture_screen();
+    open_privacy_pane("Privacy_ScreenCapture");
+}
+
+/// The same for Accessibility (keyboard and mouse).
+pub fn ask_accessibility() {
+    request_post_events();
+    open_privacy_pane("Privacy_Accessibility");
+}
+
+/// For a switch that is on in System Settings but does not work: the grant
+/// belongs to an earlier build with another signature. Forgets both grants
+/// of this app (no admin rights needed) so that asking again lists it anew.
+pub fn reset_permissions() {
+    for service in ["ScreenCapture", "Accessibility"] {
+        let r = std::process::Command::new("/usr/bin/tccutil").args(["reset", service, BUNDLE_ID]).output();
+        crate::log!("tccutil reset {service}: {:?}", r.map(|o| o.status));
+    }
+}
+
+/// Logs which of the two permissions are missing (the lobby shows the way to them).
+pub fn log_host_permissions() {
+    let (screen, input) = host_permissions();
+    crate::log!(
+        "macOS permissions: screen recording {}, accessibility {}",
+        if screen { "granted" } else { "missing" },
+        if input { "granted" } else { "missing" }
+    );
+}
+
+/// Being controlled needs Screen Recording (the picture, system sound) and
+/// Accessibility (keyboard and mouse): asks for whichever is missing, so the
+/// system's prompts come when the Mac goes online, not when someone connects.
+pub fn ask_host_permissions() {
+    let screen = can_capture_screen() || request_capture_screen();
+    let input = can_post_events() || request_post_events();
+    crate::log!(
+        "macOS permissions: screen recording {}, accessibility {}",
+        if screen { "granted" } else { "missing (System Settings > Privacy & Security > Screen & System Audio Recording)" },
+        if input { "granted" } else { "missing (System Settings > Privacy & Security > Accessibility)" }
+    );
+}
+
+/// Runs `f` on a thread of its own while the main thread runs its run loop
+/// (what AppKit asks of this process arrives there: the pasteboard's
+/// requests for data given lazily), and gives back what `f` returns.
+pub fn with_main_run_loop<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    use std::sync::mpsc::RecvTimeoutError;
+    unsafe extern "C" {
+        fn CFRunLoopRunInMode(mode: CFStringRef, seconds: f64, return_after_source_handled: bool) -> i32;
+        static kCFRunLoopDefaultMode: CFStringRef;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("node".into())
+        .stack_size(8 << 20)
+        .spawn(move || {
+            let _ = tx.send(f());
+        })
+        .expect("starting the node thread");
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(20)) {
+            Ok(r) => return r,
+            Err(RecvTimeoutError::Disconnected) => panic!("the node thread ended without an answer"),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        // Returns at once while there is nothing to serve.
+        unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.2, false) };
+    }
+}
+
+/// Mach absolute time in nanoseconds (the clock ScreenCaptureKit and
+/// CoreMedia stamp frames with).
+pub fn host_time_ns() -> u64 {
+    #[repr(C)]
+    struct TimebaseInfo {
+        numer: u32,
+        denom: u32,
+    }
+    unsafe extern "C" {
+        fn mach_absolute_time() -> u64;
+        fn mach_timebase_info(info: *mut TimebaseInfo) -> i32;
+    }
+    static TB: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    let (n, d) = *TB.get_or_init(|| {
+        let mut i = TimebaseInfo { numer: 1, denom: 1 };
+        unsafe { mach_timebase_info(&mut i) };
+        (i.numer.max(1), i.denom.max(1))
+    });
+    let t = unsafe { mach_absolute_time() };
+    (t as u128 * n as u128 / d as u128) as u64
+}
+
+/// The computer's name as the Sharing settings show it ("Fernando's MacBook Pro").
+pub fn computer_name() -> String {
+    let out = std::process::Command::new("/usr/sbin/scutil").arg("--get").arg("ComputerName").output();
+    if let Ok(o) = out
+        && o.status.success()
+    {
+        let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    hostname()
+}
+
+pub fn hostname() -> String {
+    let mut buf = [0u8; 256];
+    if unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) } == 0 {
+        let n = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let s = String::from_utf8_lossy(&buf[..n]).to_string();
+        return s.trim_end_matches(".local").to_string();
+    }
+    "Mac".into()
+}
+
+/// `hw.model`, e.g. `MacBookPro18,3` or `Mac15,8`.
+pub fn hw_model() -> String {
+    let mut size: libc::size_t = 0;
+    let name = c"hw.model";
+    unsafe {
+        if libc::sysctlbyname(name.as_ptr(), std::ptr::null_mut(), &mut size, std::ptr::null_mut(), 0) != 0 || size == 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u8; size];
+        if libc::sysctlbyname(name.as_ptr(), buf.as_mut_ptr() as *mut c_void, &mut size, std::ptr::null_mut(), 0) != 0 {
+            return String::new();
+        }
+        let n = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        String::from_utf8_lossy(&buf[..n]).to_string()
+    }
+}
+
+/// Whether this Mac has a battery (a laptop): `pmset` lists an internal one.
+pub fn has_battery() -> bool {
+    let model = hw_model();
+    if model.starts_with("MacBook") {
+        return true;
+    }
+    std::process::Command::new("/usr/bin/pmset")
+        .args(["-g", "batt"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains("InternalBattery"))
+        .unwrap_or(false)
+}
+
+/// The logged-in user's home folder.
+pub fn home_dir() -> std::path::PathBuf {
+    std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+}
+
+// ---- one line of text into a picture (CoreText), for the QR card's caption
+
+#[link(name = "CoreText", kind = "framework")]
+unsafe extern "C" {
+    fn CTFontCreateWithName(name: CFStringRef, size: f64, matrix: *const c_void) -> CFTypeRef;
+    fn CTLineCreateWithAttributedString(s: CFTypeRef) -> CFTypeRef;
+    fn CTLineGetTypographicBounds(line: CFTypeRef, ascent: *mut f64, descent: *mut f64, leading: *mut f64) -> f64;
+    fn CTLineDraw(line: CFTypeRef, ctx: *mut c_void);
+    static kCTFontAttributeName: CFStringRef;
+    static kCTForegroundColorAttributeName: CFStringRef;
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
+    fn CGColorSpaceRelease(cs: *mut c_void);
+    fn CGBitmapContextCreate(data: *mut c_void, w: usize, h: usize, bpc: usize, bpr: usize, cs: *mut c_void, info: u32) -> *mut c_void;
+    fn CGContextRelease(ctx: *mut c_void);
+    fn CGContextSetTextPosition(ctx: *mut c_void, x: f64, y: f64);
+    fn CGColorCreateGenericRGB(r: f64, g: f64, b: f64, a: f64) -> CFTypeRef;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFStringCreateWithBytes(alloc: *const c_void, bytes: *const u8, len: isize, encoding: u32, external: bool) -> CFStringRef;
+    fn CFAttributedStringCreate(alloc: *const c_void, s: CFStringRef, attrs: CFDictionaryRef) -> CFTypeRef;
+}
+
+pub fn cf_string(s: &str) -> CFStringRef {
+    unsafe { CFStringCreateWithBytes(std::ptr::null(), s.as_ptr(), s.len() as isize, 0x0800_0100, false) }
+}
+
+/// Draws `text` centred on one line into an opaque RGBA picture `w`×`h`
+/// (`bottom_pad` pixels kept free at the bottom), `px` pixels high.
+pub fn draw_text_line(rgba: &mut [u8], w: usize, h: usize, bottom_pad: usize, text: &str, px: f64, bold: bool, rgb: (u8, u8, u8)) {
+    if rgba.len() < w * h * 4 || w == 0 || h == 0 {
+        return;
+    }
+    unsafe {
+        let cs = CGColorSpaceCreateDeviceRGB();
+        // kCGImageAlphaPremultipliedLast: RGBA, as the picture is (opaque here).
+        let ctx = CGBitmapContextCreate(rgba.as_mut_ptr() as *mut c_void, w, h, 8, w * 4, cs, 1);
+        CGColorSpaceRelease(cs);
+        if ctx.is_null() {
+            return;
+        }
+        let name = cf_string(if bold { "PingFangSC-Semibold" } else { "PingFangSC-Regular" });
+        let font = CTFontCreateWithName(name, px, std::ptr::null());
+        CFRelease(name as CFTypeRef);
+        let color = CGColorCreateGenericRGB(rgb.0 as f64 / 255.0, rgb.1 as f64 / 255.0, rgb.2 as f64 / 255.0, 1.0);
+        let keys = [kCTFontAttributeName as *const c_void, kCTForegroundColorAttributeName as *const c_void];
+        let values = [font as *const c_void, color as *const c_void];
+        let attrs = CFDictionaryCreate(
+            std::ptr::null(),
+            keys.as_ptr(),
+            values.as_ptr(),
+            2,
+            &kCFTypeDictionaryKeyCallBacks as *const c_void,
+            &kCFTypeDictionaryValueCallBacks as *const c_void,
+        );
+        let s = cf_string(text);
+        let astr = CFAttributedStringCreate(std::ptr::null(), s, attrs);
+        let line = CTLineCreateWithAttributedString(astr);
+        let (mut ascent, mut descent, mut leading) = (0.0, 0.0, 0.0);
+        let width = CTLineGetTypographicBounds(line, &mut ascent, &mut descent, &mut leading);
+        // CoreGraphics counts y up from the bottom row.
+        let x = ((w as f64 - width) / 2.0).max(0.0);
+        let mid = bottom_pad as f64 + (h - bottom_pad.min(h)) as f64 / 2.0;
+        let y = mid - (ascent - descent) / 2.0;
+        CGContextSetTextPosition(ctx, x, y);
+        CTLineDraw(line, ctx);
+        for r in [line, astr, s as CFTypeRef, attrs as CFTypeRef, color, font] {
+            if !r.is_null() {
+                CFRelease(r);
+            }
+        }
+        CGContextRelease(ctx);
+    }
+}

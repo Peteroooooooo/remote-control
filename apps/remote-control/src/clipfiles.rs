@@ -11,10 +11,10 @@
 //! length` then the bytes, or `u8 1, u32 length` and a message. Only files of
 //! the other side's own recent copies are served (`seq`, `index` into its list).
 
+#[cfg_attr(not(windows), allow(unused_imports))]
 use std::{
     ffi::OsString,
     io::{Read as _, Seek, SeekFrom},
-    os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -22,6 +22,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
+#[cfg(windows)]
 use windows::{
     Win32::{
         Foundation::{
@@ -42,8 +43,10 @@ use windows::{
     },
     core::{HRESULT, PCWSTR},
 };
+#[cfg(windows)]
 use windows_core::{BOOL, Ref, implement};
 
+#[cfg_attr(not(windows), allow(unused_imports))]
 use crate::{log, proto::STREAM_FILE};
 
 /// Most entries (files and folders) in one copy; Explorer's list of them is 592 bytes each.
@@ -167,7 +170,9 @@ pub fn decode_list(b: &[u8]) -> Result<Vec<Entry>> {
 /// The paths in CF_HDROP data (what Explorer puts on the clipboard): a
 /// DROPFILES header (offset of the list, point, two flags), then the paths,
 /// each ending with a NUL, and one more NUL.
+#[cfg(windows)]
 pub fn dropfiles_paths(b: &[u8]) -> Vec<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
     let at = |i: usize| b.get(i..i + 4).map(|s| u32::from_le_bytes(s.try_into().expect("4 bytes")));
     let (Some(start), Some(wide)) = (at(0), at(16)) else { return Vec::new() };
     let Some(list) = b.get(start as usize..) else { return Vec::new() };
@@ -255,6 +260,7 @@ pub struct Source {
     pub seq: u32,
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 async fn open(conn: &Connection, seq: u32, index: u32, offset: u64) -> Result<(RecvStream, u64)> {
     let (mut send, mut recv) = conn.open_bi().await?;
     let mut req = vec![STREAM_FILE];
@@ -277,12 +283,45 @@ async fn open(conn: &Connection, seq: u32, index: u32, offset: u64) -> Result<(R
     bail!("{}", String::from_utf8_lossy(&msg))
 }
 
+/// macOS paste: the whole file `index` of the other side's copy into `dest`
+/// (made anew), with its last write time. Blocks until it is all there.
+#[cfg(target_os = "macos")]
+pub fn fetch_file(src: &Source, index: u32, entry: &Entry, dest: &Path) -> Result<()> {
+    use std::io::Write as _;
+    let mut f = std::fs::File::create(dest).with_context(|| dest.display().to_string())?;
+    src.rt.block_on(async {
+        let (mut recv, mut left) = tokio::time::timeout(READ_TIMEOUT, open(&src.conn, src.seq, index, 0)).await??;
+        let mut buf = vec![0u8; CHUNK];
+        while left > 0 {
+            let want = buf.len().min(left as usize);
+            match tokio::time::timeout(READ_TIMEOUT, recv.read(&mut buf[..want])).await? {
+                Ok(Some(k)) => {
+                    f.write_all(&buf[..k])?;
+                    left -= k as u64;
+                }
+                Ok(None) => bail!("the transfer ended {left} bytes early"),
+                Err(e) => return Err(anyhow!(e)),
+            }
+        }
+        anyhow::Ok(())
+    })?;
+    // FILETIME (100 ns since 1601) to Unix time.
+    const UNIX_1601: u64 = 116_444_736_000_000_000;
+    if entry.mtime > UNIX_1601 {
+        let t = UNIX_EPOCH + Duration::from_nanos((entry.mtime - UNIX_1601) * 100);
+        let _ = f.set_modified(t);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 struct StreamState {
     pos: u64,
     /// The open transfer and how much of it is still to come.
     open: Option<(RecvStream, u64)>,
 }
 
+#[cfg(windows)]
 #[implement(IStream)]
 struct FileStream {
     src: Arc<Source>,
@@ -291,6 +330,7 @@ struct FileStream {
     st: Mutex<StreamState>,
 }
 
+#[cfg(windows)]
 impl FileStream {
     /// Fills `buf` from the current position; fewer bytes only at the end.
     fn read_into(&self, buf: &mut [u8]) -> Result<usize> {
@@ -333,6 +373,7 @@ impl FileStream {
     }
 }
 
+#[cfg(windows)]
 impl ISequentialStream_Impl for FileStream_Impl {
     fn Read(&self, pv: *mut core::ffi::c_void, cb: u32, pcbread: *mut u32) -> HRESULT {
         if pv.is_null() {
@@ -358,6 +399,7 @@ impl ISequentialStream_Impl for FileStream_Impl {
     }
 }
 
+#[cfg(windows)]
 impl IStream_Impl for FileStream_Impl {
     fn Seek(&self, dlibmove: i64, dworigin: STREAM_SEEK, plibnewposition: *mut u64) -> windows_core::Result<()> {
         let mut st = self.st.lock().unwrap();
@@ -464,10 +506,12 @@ impl IStream_Impl for FileStream_Impl {
     }
 }
 
+#[cfg(windows)]
 fn ft(v: u64) -> FILETIME {
     FILETIME { dwLowDateTime: v as u32, dwHighDateTime: (v >> 32) as u32 }
 }
 
+#[cfg(windows)]
 fn global(bytes: &[u8]) -> windows_core::Result<HGLOBAL> {
     unsafe {
         let g = GlobalAlloc(GMEM_MOVEABLE, bytes.len())?;
@@ -482,15 +526,18 @@ fn global(bytes: &[u8]) -> windows_core::Result<HGLOBAL> {
     }
 }
 
+#[cfg(windows)]
 fn format(name: PCWSTR) -> u16 {
     unsafe { RegisterClipboardFormatW(name) as u16 }
 }
 
+#[cfg(windows)]
 fn formatetc(cf: u16, lindex: i32, tymed: TYMED) -> FORMATETC {
     FORMATETC { cfFormat: cf, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex, tymed: tymed.0 as u32 }
 }
 
 /// The other side's copied files, as this clipboard's data object.
+#[cfg(windows)]
 #[implement(IDataObject)]
 pub struct FilesData {
     src: Arc<Source>,
@@ -500,6 +547,7 @@ pub struct FilesData {
     cf_effect: u16,
 }
 
+#[cfg(windows)]
 pub fn data_object(src: Arc<Source>, entries: Arc<Vec<Entry>>) -> IDataObject {
     FilesData {
         src,
@@ -511,6 +559,7 @@ pub fn data_object(src: Arc<Source>, entries: Arc<Vec<Entry>>) -> IDataObject {
     .into()
 }
 
+#[cfg(windows)]
 impl FilesData {
     fn descriptors(&self) -> Vec<u8> {
         let size = size_of::<FILEDESCRIPTORW>();
@@ -555,6 +604,7 @@ impl FilesData {
     }
 }
 
+#[cfg(windows)]
 impl IDataObject_Impl for FilesData_Impl {
     fn GetData(&self, pformatetcin: *const FORMATETC) -> windows_core::Result<STGMEDIUM> {
         let f = unsafe { pformatetcin.as_ref() }.ok_or(windows_core::Error::from(E_INVALIDARG))?;
@@ -670,6 +720,7 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    #[cfg(windows)]
     #[test]
     fn dropfiles_wide_and_narrow() {
         let mut b = vec![20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0];

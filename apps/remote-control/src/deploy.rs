@@ -419,7 +419,7 @@ fn persist_config(cfg: &DeployConfig, key_path: &Path, device_id: EndpointId, en
         settings.name = store::clean(name);
     }
     if !cfg.relays.is_empty() {
-        let mut next_relays = Vec::new();
+        let mut next_relays: Vec<Vec<RelayUrl>> = Vec::new();
         for urls in relay_groups {
             rc_relay::tls::learn_all(&urls);
             if !next_relays.iter().flatten().any(|u| urls.contains(u)) {
@@ -538,6 +538,18 @@ pub struct DeployReceipt {
 }
 
 impl DeployReceipt {
+    #[cfg(not(windows))]
+    pub fn finish(self) -> Result<()> {
+        let current = std::fs::read_to_string(&self.path)?;
+        if current != self.input {
+            bail!("deploy.toml changed during installation; leaving the new configuration for the next run");
+        }
+        // The receipt is not a reusable config: never archive an enrollment credential.
+        store::write_atomic(&self.path.with_extension("toml.applied"), b"# Local deployment setup completed. No enrollment credentials are retained here.\n")?;
+        std::fs::remove_file(&self.path).context("consume the applied deploy.toml")
+    }
+
+    #[cfg(windows)]
     pub fn finish(self) -> Result<()> {
         use std::{io::Read, os::windows::{fs::OpenOptionsExt, io::AsRawHandle}};
         use windows::Win32::{
@@ -587,7 +599,11 @@ pub fn maybe_apply_adjacent_deploy_toml(key: &Path) -> Option<AdjacentDeployOutc
         let summary = apply_config(&cfg, key)?;
         let receipt = DeployReceipt { path, input };
         if cfg.install_service {
-            if !unsafe { windows::Win32::UI::Shell::IsUserAnAdmin() }.as_bool() {
+            #[cfg(windows)]
+            let is_admin = unsafe { windows::Win32::UI::Shell::IsUserAnAdmin() }.as_bool();
+            #[cfg(not(windows))]
+            let is_admin = unsafe { libc::geteuid() } == 0;
+            if !is_admin {
                 return Ok(AdjacentDeployOutcome { after_elevation: Some(receipt), open_lobby: cfg.open_lobby });
             }
             crate::install::install(&[], Some(key), None)?;
