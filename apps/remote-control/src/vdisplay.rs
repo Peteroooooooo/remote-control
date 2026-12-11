@@ -2290,8 +2290,7 @@ impl CloseLayout {
     }
 
     fn prepare(item: &VirtualDisplayInfo, managed: &[VirtualDisplayInfo], private: bool) -> Result<Option<Self>> {
-        let (query, flags) = supplied_topology_flags()?;
-        let (all, mut modes) = query_display_config_raw(QDC_ALL_PATHS | query)?;
+        let (all, mut modes, flags) = query_supplied_topology(QDC_ALL_PATHS)?;
         let Some((mut guard, keep)) = Self::plan(&all, TargetKey::from_parts(item.adapter_luid, item.target_id), managed, private)
             else { return Ok(None); };
         // Normal machines have no connected-but-disabled monitors to accidentally light.
@@ -2309,10 +2308,9 @@ impl CloseLayout {
         // the asynchronous driver unplug even when pre-detach already removed the path.
         let mut settle = Instant::now() + Duration::from_millis(if self.dormant.is_empty() { 0 } else { 300 });
         let deadline = settle + Duration::from_millis(3000);
-        let (query, flags) = supplied_topology_flags()?;
         let mut repairs = 0u8;
         loop {
-            let (mut active, mut modes) = query_display_config_raw(QDC_ONLY_ACTIVE_PATHS | query)?;
+            let (mut active, mut modes, flags) = query_supplied_topology(QDC_ONLY_ACTIVE_PATHS)?;
             if self.retained.iter().any(|k| !active.iter().any(|p| path_key(p) == k.key))
                 && update_retained_outputs(&self.retained, true, &[])? {
                 // A mutation invalidates this snapshot, including its mode indices.
@@ -2519,19 +2517,29 @@ fn snapshot_active_displays(managed: &[VirtualDisplayInfo], private: bool) -> Re
     Ok((before, retained))
 }
 
-fn query_display_config_raw(
+fn query_display_config_win32(
     flags: windows::Win32::Devices::Display::QUERY_DISPLAY_CONFIG_FLAGS,
-) -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
+) -> std::result::Result<
+    (Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>),
+    (&'static str, windows::Win32::Foundation::WIN32_ERROR),
+> {
     unsafe {
         for _ in 0..4 {
             let mut path_count = 0u32;
             let mut mode_count = 0u32;
             let rc = GetDisplayConfigBufferSizes(flags, &mut path_count, &mut mode_count);
             if rc != ERROR_SUCCESS {
-                bail!("GetDisplayConfigBufferSizes failed: {rc:?}");
+                return Err(("GetDisplayConfigBufferSizes", rc));
             }
+            if path_count == 0 {
+                return Ok((Vec::new(), Vec::new()));
+            }
+            // QueryDisplayConfig rejects a 0-element mode buffer with ERROR_INVALID_PARAMETER (87)
+            // even on headless setups where inactive paths report 0 modes.
+            let mode_alloc = mode_count.max(1);
+            mode_count = mode_alloc;
             let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
-            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_alloc as usize];
             let rc = QueryDisplayConfig(
                 flags,
                 &mut path_count,
@@ -2546,11 +2554,23 @@ fn query_display_config_raw(
                 return Ok((paths, modes));
             }
             if rc != ERROR_INSUFFICIENT_BUFFER {
-                bail!("QueryDisplayConfig failed: {rc:?}");
+                return Err(("QueryDisplayConfig", rc));
             }
         }
-        bail!("QueryDisplayConfig failed: ERROR_INSUFFICIENT_BUFFER after retries")
+        Err(("QueryDisplayConfig", ERROR_INSUFFICIENT_BUFFER))
     }
+}
+
+fn query_display_config_raw(
+    flags: windows::Win32::Devices::Display::QUERY_DISPLAY_CONFIG_FLAGS,
+) -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
+    query_display_config_win32(flags).map_err(|(api, rc)| {
+        if rc == ERROR_INSUFFICIENT_BUFFER {
+            anyhow::anyhow!("{api} failed: ERROR_INSUFFICIENT_BUFFER after retries")
+        } else {
+            anyhow::anyhow!("{api} failed: {rc:?}")
+        }
+    })
 }
 
 // Success means Windows accepted the request, not that the target actually extended.
@@ -2612,28 +2632,68 @@ fn free_source_plan(
     Ok(keep)
 }
 
-fn supplied_topology_flags() -> Result<(windows::Win32::Devices::Display::QUERY_DISPLAY_CONFIG_FLAGS, SET_DISPLAY_CONFIG_FLAGS)> {
-    use windows::Win32::{Devices::Display::{QDC_VIRTUAL_REFRESH_RATE_AWARE,
-        SDC_VIRTUAL_MODE_AWARE, SDC_VIRTUAL_REFRESH_RATE_AWARE}, Foundation::ERROR_INVALID_PARAMETER};
-    let mut query = QDC_VIRTUAL_MODE_AWARE;
-    let mut flags = SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VIRTUAL_MODE_AWARE;
-    // Keep dynamic refresh mode on Windows 11; Windows 10 doesn't recognize this flag.
-    let (mut n, mut m) = (0, 0);
-    let version = unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE
-        | QDC_VIRTUAL_REFRESH_RATE_AWARE, &mut n, &mut m) };
-    if version == ERROR_SUCCESS {
-        query |= QDC_VIRTUAL_REFRESH_RATE_AWARE;
-        flags |= SDC_VIRTUAL_REFRESH_RATE_AWARE;
-    } else if version != ERROR_INVALID_PARAMETER {
-        bail!("could not read active display capabilities: {version:?}");
+fn supplied_topology_candidates(
+    base_qdc: windows::Win32::Devices::Display::QUERY_DISPLAY_CONFIG_FLAGS,
+) -> [(windows::Win32::Devices::Display::QUERY_DISPLAY_CONFIG_FLAGS, SET_DISPLAY_CONFIG_FLAGS); 3] {
+    use windows::Win32::Devices::Display::{
+        QDC_VIRTUAL_REFRESH_RATE_AWARE, SDC_VIRTUAL_MODE_AWARE, SDC_VIRTUAL_REFRESH_RATE_AWARE,
+    };
+    [
+        (
+            base_qdc | QDC_VIRTUAL_MODE_AWARE | QDC_VIRTUAL_REFRESH_RATE_AWARE,
+            SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VIRTUAL_MODE_AWARE | SDC_VIRTUAL_REFRESH_RATE_AWARE,
+        ),
+        (
+            base_qdc | QDC_VIRTUAL_MODE_AWARE,
+            SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VIRTUAL_MODE_AWARE,
+        ),
+        (base_qdc, SDC_USE_SUPPLIED_DISPLAY_CONFIG),
+    ]
+}
+
+fn query_supplied_topology_with<T>(
+    base_qdc: windows::Win32::Devices::Display::QUERY_DISPLAY_CONFIG_FLAGS,
+    mut query_fn: impl FnMut(
+        windows::Win32::Devices::Display::QUERY_DISPLAY_CONFIG_FLAGS,
+    ) -> std::result::Result<T, (&'static str, windows::Win32::Foundation::WIN32_ERROR)>,
+) -> Result<(T, SET_DISPLAY_CONFIG_FLAGS)> {
+    use windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED};
+    // Probe with the real QueryDisplayConfig call: GetDisplayConfigBufferSizes silently ignores
+    // unrecognized modifier bits (e.g. Windows 11's QDC_VIRTUAL_REFRESH_RATE_AWARE on Windows 10),
+    // which would otherwise cause QueryDisplayConfig to fail with ERROR_INVALID_PARAMETER (87).
+    let candidates = supplied_topology_candidates(base_qdc);
+    let mut last_err = None;
+    for (idx, (qdc, sdc)) in candidates.into_iter().enumerate() {
+        match query_fn(qdc) {
+            Ok(data) => return Ok((data, sdc)),
+            Err((api, rc))
+                if idx + 1 < 3
+                    && (rc == ERROR_INVALID_PARAMETER || rc == ERROR_NOT_SUPPORTED) =>
+            {
+                last_err = Some((api, rc));
+            }
+            Err((api, rc)) => {
+                if rc == ERROR_INSUFFICIENT_BUFFER {
+                    bail!("{api} failed: ERROR_INSUFFICIENT_BUFFER after retries");
+                }
+                bail!("{api} failed: {rc:?}");
+            }
+        }
     }
-    Ok((query, flags))
+    let (api, rc) = last_err.unwrap();
+    bail!("{api} failed: {rc:?}")
+}
+
+fn query_supplied_topology(
+    base_qdc: windows::Win32::Devices::Display::QUERY_DISPLAY_CONFIG_FLAGS,
+) -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>, SET_DISPLAY_CONFIG_FLAGS)> {
+    let ((paths, modes), flags) = query_supplied_topology_with(base_qdc, query_display_config_win32)?;
+    Ok((paths, modes, flags))
 }
 
 fn retry_clone_on_free_source(before: &[BeforeDisplay], out: &SudoAddOut) -> Result<()> {
     use windows::Win32::Devices::Display::SDC_VALIDATE;
-    let (query, flags) = supplied_topology_flags()?;
-    let (all, modes) = query_display_config_raw(QDC_ALL_PATHS | query)?;
+    let (all, modes, flags) = query_supplied_topology(QDC_ALL_PATHS)?;
     let plan = free_source_plan(&all, &modes, before, out)?;
     let _ = sudo_ping();
     for (step, action) in [("validate", SDC_VALIDATE), ("apply", SDC_APPLY)] {
@@ -4730,6 +4790,77 @@ mod tests {
         normalize_topology_positions(&[p1, p2], &mut modes_corner);
         assert_eq!(unsafe { modes_corner[1].Anonymous.sourceMode.position }, POINTL { x: 0, y: 0 });
         assert_eq!(unsafe { modes_corner[2].Anonymous.sourceMode.position }, POINTL { x: 1920, y: 0 });
+    }
+
+    #[test]
+    fn query_supplied_topology_degrades_cleanly_on_win10_flag_rejection() {
+        use windows::Win32::{
+            Devices::Display::{
+                QDC_VIRTUAL_REFRESH_RATE_AWARE, SDC_VIRTUAL_MODE_AWARE,
+                SDC_VIRTUAL_REFRESH_RATE_AWARE,
+            },
+            Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED},
+        };
+
+        // Win10: QDC_VIRTUAL_REFRESH_RATE_AWARE is rejected by QueryDisplayConfig with 87.
+        let mut seen = Vec::new();
+        let (tag, flags) = query_supplied_topology_with(QDC_ALL_PATHS, |qdc| {
+            seen.push(qdc);
+            if (qdc.0 & QDC_VIRTUAL_REFRESH_RATE_AWARE.0) != 0 {
+                Err(("QueryDisplayConfig", ERROR_INVALID_PARAMETER))
+            } else {
+                Ok("win10-vma")
+            }
+        })
+        .unwrap();
+        assert_eq!(tag, "win10-vma");
+        assert_eq!(flags, SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VIRTUAL_MODE_AWARE);
+        assert_eq!(
+            seen,
+            vec![
+                QDC_ALL_PATHS | QDC_VIRTUAL_MODE_AWARE | QDC_VIRTUAL_REFRESH_RATE_AWARE,
+                QDC_ALL_PATHS | QDC_VIRTUAL_MODE_AWARE,
+            ]
+        );
+
+        // Deeper fallback: both modifier flags rejected -> falls back to plain base_qdc.
+        let mut seen_plain = Vec::new();
+        let (tag, flags) = query_supplied_topology_with(QDC_ONLY_ACTIVE_PATHS, |qdc| {
+            seen_plain.push(qdc);
+            if qdc != QDC_ONLY_ACTIVE_PATHS {
+                Err(("QueryDisplayConfig", ERROR_NOT_SUPPORTED))
+            } else {
+                Ok("plain")
+            }
+        })
+        .unwrap();
+        assert_eq!(tag, "plain");
+        assert_eq!(flags, SDC_USE_SUPPLIED_DISPLAY_CONFIG);
+        assert_eq!(seen_plain.len(), 3);
+
+        // Win11: succeeds on the first attempt with full VRR flags.
+        let mut win11_calls = 0;
+        let (tag, flags) = query_supplied_topology_with(QDC_ALL_PATHS, |_| {
+            win11_calls += 1;
+            Ok("win11-vrr")
+        })
+        .unwrap();
+        assert_eq!(tag, "win11-vrr");
+        assert_eq!(
+            flags,
+            SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VIRTUAL_MODE_AWARE | SDC_VIRTUAL_REFRESH_RATE_AWARE
+        );
+        assert_eq!(win11_calls, 1);
+
+        // Non-flag error (e.g. ERROR_ACCESS_DENIED) must fail immediately without downgrading.
+        let mut err_calls = 0;
+        let err = query_supplied_topology_with::<()>(QDC_ALL_PATHS, |_| {
+            err_calls += 1;
+            Err(("QueryDisplayConfig", ERROR_ACCESS_DENIED))
+        })
+        .unwrap_err();
+        assert_eq!(err_calls, 1);
+        assert!(format!("{err:#}").contains("QueryDisplayConfig failed"));
     }
 
     #[test]

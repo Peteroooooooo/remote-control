@@ -1452,8 +1452,13 @@ fn query_active_config() -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCON
             if rc != ERROR_SUCCESS {
                 bail!("GetDisplayConfigBufferSizes failed: {rc:?}");
             }
+            if path_count == 0 {
+                return Ok((Vec::new(), Vec::new()));
+            }
+            let mode_alloc = mode_count.max(1);
+            mode_count = mode_alloc;
             let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
-            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_alloc as usize];
             let rc = QueryDisplayConfig(
                 flags,
                 &mut path_count,
