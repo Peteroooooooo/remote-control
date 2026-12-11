@@ -548,7 +548,7 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeInit(
         let (level, filter) = if cfg!(debug_assertions) {
             (log::LevelFilter::Info, "info,iroh=warn,iroh_relay=warn,noq_proto=warn,noq=warn")
         } else {
-            (log::LevelFilter::Info, "warn,rc_android=info")
+            (log::LevelFilter::Info, "warn,rc_android=info,rc_mobile=info,rc_viewer=info")
         };
         android_logger::init_once(
             android_logger::Config::default()

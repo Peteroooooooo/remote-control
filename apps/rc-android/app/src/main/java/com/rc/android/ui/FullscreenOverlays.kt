@@ -208,7 +208,7 @@ internal fun FullscreenTapRippleOverlay(
     directHoldArmedPos: Offset?,
     directDragPos: Offset?,
 ) {
-    val showOverlay by remember {
+    val showOverlay by remember(tapPos, longPressAnchor, directHoldArmedPos, directDragPos) {
         derivedStateOf {
             (tapPos != null && rippleProgress.value < 1f) ||
                 (longPressAnchor != null && longPressProgress.value > 0f) ||
