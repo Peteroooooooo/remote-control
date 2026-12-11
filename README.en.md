@@ -230,3 +230,11 @@ pause
 
 - Check **Settings → Check for Updates** or run `remote-control update` to upgrade manually (GitHub + CNB mirrors).
 - Licensed under AGPL-3.0, see [LICENSE](LICENSE). Community: [GitHub Discussions](https://github.com/Peteroooooooo/remote-control/discussions) · [Telegram](https://t.me/+ajbWIp_ct8kwNzc0).
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+- **Committers and reviewers**: [Peteroooooooo](https://github.com/Peteroooooooo)
+- **Approvers**: [Peteroooooooo](https://github.com/Peteroooooooo)
+- **Privacy policy**: This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.

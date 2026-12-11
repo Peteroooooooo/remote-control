@@ -230,3 +230,11 @@ pause
 
 - 在 **「设置 → 检查更新」** 或运行 `remote-control update` 手动升级（GitHub + CNB 源）。
 - AGPL-3.0 许可证，见 [LICENSE](LICENSE)。社区交流：[GitHub Discussions](https://github.com/Peteroooooooo/remote-control/discussions) · [Telegram 群](https://t.me/+ajbWIp_ct8kwNzc0) · [LINUX DO 讨论帖](https://linux.do/t/topic/3226554)。
+
+## 代码签名政策（Code signing policy）
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+- **Committers and reviewers**: [Peteroooooooo](https://github.com/Peteroooooooo)
+- **Approvers**: [Peteroooooooo](https://github.com/Peteroooooooo)
+- **Privacy policy**: This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. (本程序不会向任何其他网络系统传输信息，除非由用户或安装/操作者明确发起连接、中转或检查更新。)
