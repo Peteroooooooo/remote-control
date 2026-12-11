@@ -1360,10 +1360,12 @@ impl VirtualDisplayManager {
         let mut changed = false;
         {
             let _op = self.inner.op_lock.lock().unwrap();
+            // A reconnect may register before this idle notification acquires the display lock.
+            if crate::host::peer_has_desktop(peer_id) { return; }
             let deadline = Instant::now() + TEMP_GRACE_DURATION;
             let mut st = self.inner.state.lock().unwrap();
             for d in &mut st.displays {
-                if d.kind != DisplayKind::Persistent
+                if d.kind != DisplayKind::Persistent && d.expires_at.is_none()
                     && let DisplaySource::Remote { peer_id: owner, .. } = &d.source
                     && owner == peer_id && !protected.iter().any(|id| id == &d.id)
                 {
@@ -1379,6 +1381,19 @@ impl VirtualDisplayManager {
             );
             self.notify();
         }
+    }
+
+    /// Recovery can postpone expiry for more than just the privacy owner.
+    pub(crate) fn resume_idle_expiry(&self) {
+        let owners = {
+            let st = self.inner.state.lock().unwrap();
+            st.displays.iter().filter_map(|d| match &d.source {
+                DisplaySource::Remote { peer_id, .. }
+                    if d.kind != DisplayKind::Persistent && d.expires_at.is_none() => Some(peer_id.clone()),
+                _ => None,
+            }).collect::<std::collections::BTreeSet<_>>()
+        };
+        for peer in owners { self.on_peer_disconnected(&peer, &[]); }
     }
 
     /// Deletes all `Auto` displays immediately (called when a physical display attaches).
@@ -3773,6 +3788,17 @@ mod tests {
         mgr.on_peer_disconnected("peer", &[]);
         mgr.close_if_grace_expired("test-display", deadline).unwrap();
         assert!(mgr.inner.state.lock().unwrap().displays[0].expires_at.unwrap() > deadline);
+
+        mgr.on_peer_connected("peer");
+        mgr.on_peer_disconnected("peer", &["test-display".into()]);
+        assert_eq!(mgr.inner.state.lock().unwrap().displays[0].expires_at, None);
+        mgr.resume_idle_expiry();
+        let resumed = mgr.inner.state.lock().unwrap().displays[0].expires_at.unwrap();
+        mgr.resume_idle_expiry();
+        assert_eq!(mgr.inner.state.lock().unwrap().displays[0].expires_at, Some(resumed));
+        mgr.on_peer_connected("peer");
+        mgr.close_if_grace_expired("test-display", resumed).unwrap();
+        assert_eq!(mgr.inner.state.lock().unwrap().displays[0].expires_at, None);
     }
 
     #[test]
