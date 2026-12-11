@@ -103,6 +103,7 @@ fun SettingsScreen(
     update: UpdatePhase,
     onCheckUpdate: () -> Unit,
     onUpdateNow: () -> Unit,
+    onCancelUpdate: () -> Unit,
     onRetryUpdate: () -> Unit,
     onInstall: () -> Unit,
     onOpenReleaseNotes: () -> Unit = {},
@@ -213,7 +214,7 @@ fun SettingsScreen(
                 Spacer(Modifier.height(22.dp))
                 SectionHead(s.secAbout)
                 SettingsGroup {
-                    AboutRow(version, update, onCheckUpdate, onUpdateNow, onRetryUpdate, onInstall, onOpenReleaseNotes)
+                    AboutRow(version, update, onCheckUpdate, onUpdateNow, onCancelUpdate, onRetryUpdate, onInstall, onOpenReleaseNotes)
                 }
                 Spacer(Modifier.height(24.dp))
             }
@@ -718,6 +719,7 @@ private fun AboutRow(
     phase: UpdatePhase,
     onCheck: () -> Unit,
     onUpdateNow: () -> Unit,
+    onCancel: () -> Unit,
     onRetry: () -> Unit,
     onInstall: () -> Unit,
     onOpenReleaseNotes: () -> Unit = {},
@@ -784,7 +786,11 @@ private fun AboutRow(
                 UpdatePhase.Checking -> PillButton(s.updCheckingBtn, enabled = false, onClick = {})
                 UpdatePhase.UpToDate -> PillButton(s.updRecheckBtn, onClick = onCheck)
                 is UpdatePhase.Available -> PillButton(s.updNowBtn, primary = true, onClick = onUpdateNow)
-                is UpdatePhase.Downloading -> PillButton(s.updUpdatingBtn, enabled = false, onClick = {})
+                is UpdatePhase.Downloading -> if (phase.cancelling) {
+                    PillButton(if (s.isEn) "Cancelling…" else "取消中…", enabled = false, onClick = {})
+                } else {
+                    PillButton(s.cancel, onClick = onCancel)
+                }
                 is UpdatePhase.Ready -> PillButton(s.updInstallBtn, primary = true, onClick = onInstall)
                 is UpdatePhase.Failed -> PillButton(s.retry, onClick = onRetry)
             }

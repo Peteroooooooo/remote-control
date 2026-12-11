@@ -394,6 +394,7 @@ class MainActivity : ComponentActivity() {
                                         update = updatePhase,
                                         onCheckUpdate = { updater.check() },
                                         onUpdateNow = { updater.update() },
+                                        onCancelUpdate = { updater.cancel() },
                                         onRetryUpdate = { updater.retry() },
                                         onInstall = { updater.install() },
                                         onOpenReleaseNotes = {

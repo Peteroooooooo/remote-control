@@ -60,6 +60,33 @@ pub struct ApplyUpdateArgs {
     pub open_lobby: bool,
     #[arg(long)]
     pub elevated: bool,
+    #[arg(long)]
+    pub expected_version: Option<String>,
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
+    #[arg(long)]
+    pub attempt_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct UpdateResult {
+    pub target_version: String,
+    pub status: String,
+    #[serde(default)]
+    pub attempt_id: Option<String>,
+    #[serde(default)]
+    pub error: String,
+    pub ts_unix: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct UpdateState {
+    old_sha256: String,
+    new_sha256: String,
+    old_version: String,
+    expected_version: String,
+    attempt_id: Option<String>,
+    service: bool,
 }
 
 pub fn manifest_urls() -> Vec<String> {
@@ -193,6 +220,14 @@ async fn fetch_manifest(client: &reqwest::Client, url: &str) -> Result<Manifest>
     Ok(manifest)
 }
 
+fn select_newest_manifest(manifests: Vec<Manifest>) -> Option<Manifest> {
+    manifests.into_iter().max_by(|a, b| {
+        let va = parse_semver(&a.version);
+        let vb = parse_semver(&b.version);
+        va.cmp(&vb)
+    })
+}
+
 pub async fn check() -> Result<CheckResult> {
     let client = http_client(CHECK_TIMEOUT)?;
     let urls = manifest_urls();
@@ -205,23 +240,187 @@ pub async fn check() -> Result<CheckResult> {
         });
     }
 
+    // Collect valid manifests from all reachable mirrors so a fast but stale
+    // mirror never hides a newer release on another mirror. Once the first
+    // valid manifest arrives, allow a brief grace window for remaining mirrors.
+    let mut valid = Vec::new();
     let mut errors = Vec::new();
-    while let Some(joined) = set.join_next().await {
+    let mut grace_deadline: Option<tokio::time::Instant> = None;
+    loop {
+        let next = match grace_deadline {
+            Some(deadline) => match tokio::time::timeout_at(deadline, set.join_next()).await {
+                Ok(joined) => joined,
+                Err(_) => {
+                    set.abort_all();
+                    break;
+                }
+            },
+            None => set.join_next().await,
+        };
+        let Some(joined) = next else { break };
         match joined {
             Ok((_url, Ok(manifest))) => {
-                set.abort_all();
-                let ver = manifest.version.trim().trim_start_matches('v').to_string();
-                if is_newer(&ver, APP_VERSION) {
-                    return Ok(CheckResult::Available(manifest));
+                valid.push(manifest);
+                if grace_deadline.is_none() {
+                    grace_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(3));
                 }
-                return Ok(CheckResult::UpToDate { current: APP_VERSION.to_string() });
             }
             Ok((url, Err(e))) => errors.push(format!("{url}: {e:#}")),
             Err(e) => errors.push(format!("task failed: {e}")),
         }
     }
 
+    if let Some(manifest) = select_newest_manifest(valid) {
+        let ver = manifest.version.trim().trim_start_matches('v').to_string();
+        if is_newer(&ver, APP_VERSION) {
+            return Ok(CheckResult::Available(manifest));
+        }
+        return Ok(CheckResult::UpToDate { current: APP_VERSION.to_string() });
+    }
+
     bail!("all update sources failed: {}", errors.join("; "))
+}
+
+struct UpdateLock {
+    release: Option<std::sync::mpsc::Sender<()>>,
+    holder: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for UpdateLock {
+    fn drop(&mut self) {
+        self.release.take();
+        if let Some(h) = self.holder.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn acquire_update_lock() -> Result<UpdateLock> {
+    use std::sync::mpsc;
+    use windows::{
+        Win32::{
+            Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0},
+            System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
+        },
+        core::w,
+    };
+
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
+    let (rel_tx, rel_rx) = mpsc::channel::<()>();
+    let holder = std::thread::Builder::new()
+        .name("rc-update-lock".into())
+        .spawn(move || {
+            let h = unsafe { CreateMutexW(None, false, w!("Global\\remote-control-update-lock")) }
+                .context("create update mutex");
+            let h = match h {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                    return;
+                }
+            };
+            let wait = unsafe { WaitForSingleObject(h, 0) };
+            if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+                let _ = ready_tx.send(Err(anyhow!(
+                    "{}",
+                    crate::i18n::tr("已有另一个更新任务正在进行，请稍后重试", "Another update is already in progress")
+                )));
+                return;
+            }
+            let _ = ready_tx.send(Ok(()));
+            let _ = rel_rx.recv();
+            unsafe {
+                let _ = ReleaseMutex(h);
+                let _ = CloseHandle(h);
+            }
+        })
+        .context("spawn update lock thread")?;
+
+    match ready_rx.recv() {
+        Ok(Ok(())) => Ok(UpdateLock { release: Some(rel_tx), holder: Some(holder) }),
+        Ok(Err(e)) => {
+            let _ = holder.join();
+            Err(e)
+        }
+        Err(_) => {
+            let _ = holder.join();
+            bail!("update lock thread exited unexpectedly")
+        }
+    }
+}
+
+fn protected_staging_dir() -> PathBuf {
+    crate::service::old_install_dir().join("update-staging")
+}
+
+/// Ensures `dir` exists and restricts its DACL to SYSTEM and Administrators so
+/// an unprivileged local process cannot tamper with a SYSTEM-staged update.
+fn ensure_protected_staging_dir() -> Result<PathBuf> {
+    use windows::{
+        Win32::{
+            Foundation::{HLOCAL, LocalFree},
+            Security::{
+                ACL, Authorization::{
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT,
+                    SetNamedSecurityInfoW,
+                },
+                DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, PSECURITY_DESCRIPTOR,
+                PROTECTED_DACL_SECURITY_INFORMATION,
+            },
+        },
+        core::{BOOL, HSTRING},
+    };
+    let dir = protected_staging_dir();
+    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let sddl = HSTRING::from("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(&sddl, SDDL_REVISION_1, &mut sd, None)
+            .context("parse staging SDDL")?;
+    }
+    let mut present = BOOL::default();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut defaulted = BOOL::default();
+    let acl_res = unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) };
+    let set_res = if acl_res.is_ok() && present.as_bool() && !dacl.is_null() {
+        let path_w = HSTRING::from(dir.as_os_str());
+        let err = unsafe {
+            SetNamedSecurityInfoW(
+                &path_w,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(dacl),
+                None,
+            )
+        };
+        if err.0 == 0 {
+            Ok(())
+        } else {
+            Err(anyhow!("SetNamedSecurityInfoW failed with error {}", err.0))
+        }
+    } else {
+        Err(anyhow!("extract staging DACL failed"))
+    };
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+    }
+    set_res?;
+    Ok(dir)
+}
+
+fn staging_path_for(sha256: &str) -> Result<PathBuf> {
+    if crate::install::current_process_is_system() || unsafe { windows::Win32::UI::Shell::IsUserAnAdmin() }.as_bool() {
+        let dir = ensure_protected_staging_dir()?;
+        return Ok(dir.join(format!("remote-control-{sha256}.new.exe")));
+    }
+    let dir = std::env::temp_dir().join("remote-control-updates");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir.join(format!("remote-control-{sha256}.new.exe")))
 }
 
 pub fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -235,17 +434,22 @@ pub async fn download_and_stage(
     mut on_progress: impl FnMut(u64, Option<u64>),
 ) -> Result<PathBuf> {
     verify_manifest(manifest)?;
-    let exe = crate::install::live_exe().context("locate current executable")?;
-    let stage = with_suffix(&exe, ".new");
+    let _lock = acquire_update_lock()?;
+    let stage = staging_path_for(&manifest.sha256)?;
+    if stage.is_file() && file_sha256(&stage)?.eq_ignore_ascii_case(&manifest.sha256) {
+        return Ok(stage);
+    }
     let client = http_client(DOWNLOAD_TIMEOUT)?;
-
+    let part = with_suffix(&stage, ".part");
     let mut errors = Vec::new();
     for url in manifest.urls.iter().filter(|u| u.starts_with("https://")) {
-        let _ = std::fs::remove_file(&stage);
-        match download_one(&client, url, &stage, &manifest.sha256, &mut on_progress).await {
-            Ok(()) => return Ok(stage),
+        match download_one(&client, url, &part, &manifest.sha256, &mut on_progress).await {
+            Ok(()) => {
+                std::fs::rename(&part, &stage)?;
+                return Ok(stage);
+            }
             Err(e) => {
-                let _ = std::fs::remove_file(&stage);
+                let _ = std::fs::remove_file(&part);
                 errors.push(format!("{url}: {e:#}"));
             }
         }
@@ -294,8 +498,31 @@ pub fn service_uses_current_exe() -> bool {
     crate::install::same_file(&me, &svc_exe)
 }
 
-pub fn launch_apply_and_exit(stage: &Path, service: bool, open_lobby: bool) -> Result<()> {
-    let target = crate::install::live_exe().context("locate current executable")?;
+pub fn launch_apply_and_exit(
+    stage: &Path,
+    service: bool,
+    open_lobby: bool,
+    expected_version: Option<&str>,
+    state_dir: Option<&Path>,
+) -> Result<()> {
+    spawn_apply_for_attempt(stage, service, open_lobby, expected_version, state_dir, None)?;
+    crate::goaway::done();
+    std::process::exit(0);
+}
+
+pub fn spawn_apply_for_attempt(
+    stage: &Path,
+    service: bool,
+    open_lobby: bool,
+    expected_version: Option<&str>,
+    state_dir: Option<&Path>,
+    attempt_id: Option<&str>,
+) -> Result<()> {
+    let target = if service {
+        crate::install::service_exe().context("read configured service executable")?
+    } else {
+        crate::install::live_exe()?
+    };
     let pid = std::process::id();
     let mut cmd = Command::new(stage);
     cmd.arg("apply-update").arg("--target").arg(&target).arg("--pid").arg(pid.to_string());
@@ -305,29 +532,49 @@ pub fn launch_apply_and_exit(stage: &Path, service: bool, open_lobby: bool) -> R
     if open_lobby {
         cmd.arg("--open-lobby");
     }
+    if let Some(ver) = expected_version.map(|v| v.trim().trim_start_matches('v')).filter(|v| !v.is_empty()) {
+        cmd.arg("--expected-version").arg(ver);
+    }
+    if let Some(dir) = state_dir {
+        cmd.arg("--state-dir").arg(dir);
+    }
+    if let Some(id) = attempt_id {
+        cmd.arg("--attempt-id").arg(id);
+    }
     cmd.spawn().with_context(|| format!("launch {}", stage.display()))?;
-    crate::goaway::done();
-    std::process::exit(0);
+    Ok(())
 }
 
-fn wait_pid_exit(pid: u32, timeout_ms: u32) {
-    if pid == 0 {
-        return;
-    }
+fn wait_pid_exit(pid: u32, timeout_ms: u32) -> Result<()> {
     use windows::Win32::{
-        Foundation::CloseHandle,
+        Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
         System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
     };
-    unsafe {
-        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
-            let _ = WaitForSingleObject(h, timeout_ms);
+    if pid != 0 {
+        unsafe {
+            let h = match OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                Ok(h) => h,
+                Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Ok(()),
+                Err(e) => return Err(e.into()),
+            };
+            let result = WaitForSingleObject(h, timeout_ms);
             let _ = CloseHandle(h);
+            if result != WAIT_OBJECT_0 {
+                bail!("old updater process {pid} did not exit");
+            }
         }
     }
+    Ok(())
 }
 
 pub fn can_apply_unattended(service_mode: bool) -> Result<()> {
-    let exe = crate::install::live_exe().context("locate current executable")?;
+    let exe = if service_mode {
+        crate::install::service_exe()
+            .or_else(|| crate::install::live_exe().ok())
+            .context("locate service executable")?
+    } else {
+        crate::install::live_exe().context("locate current executable")?
+    };
     let probe = with_suffix(&exe, &format!(".probe.{}", std::process::id()));
     match std::fs::File::create(&probe) {
         Ok(f) => {
@@ -357,34 +604,98 @@ pub fn can_apply_unattended(service_mode: bool) -> Result<()> {
     Ok(())
 }
 
-fn move_aside_old(target: &Path) -> io::Result<PathBuf> {
-    for idx in 0..5 {
-        let suffix = if idx == 0 { ".old".to_string() } else { format!(".old.{idx}") };
-        let old = with_suffix(target, &suffix);
-        if old.exists() && std::fs::remove_file(&old).is_err() {
-            continue;
-        }
-        std::fs::rename(target, &old)?;
-        return Ok(old);
-    }
-    let old = with_suffix(target, ".old");
-    std::fs::rename(target, &old)?;
-    Ok(old)
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
-fn rollback_old(target: &Path, old: Option<&Path>, tmp: &Path) {
-    let _ = std::fs::remove_file(tmp);
-    if let Some(backup) = old
-        && backup.exists()
-    {
-        if target.exists() {
-            let _ = std::fs::remove_file(target);
-        }
-        let _ = std::fs::rename(backup, target);
+fn result_dir(state_dir: Option<&Path>, target: &Path, service: bool) -> PathBuf {
+    if let Some(d) = state_dir {
+        return d.to_path_buf();
+    }
+    if service {
+        return crate::service::data_dir();
+    }
+    target.parent().map(Path::to_path_buf).unwrap_or_else(crate::service::data_dir)
+}
+
+pub fn read_update_result(dir: &Path) -> Option<UpdateResult> {
+    let dir = if crate::install::current_process_is_system() { protected_staging_dir() } else { dir.to_path_buf() };
+    let text = std::fs::read_to_string(dir.join("update-result.json")).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let tmp = with_suffix(path, ".tmp");
+    let mut f = std::fs::File::create(&tmp)?;
+    serde_json::to_writer(&mut f, value)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+
+fn write_update_result(dir: &Path, target_version: &str, attempt_id: Option<&str>, status: &str, error: &str) -> Result<()> {
+    let res = UpdateResult {
+        target_version: target_version.trim().trim_start_matches('v').to_string(),
+        status: status.to_string(),
+        attempt_id: attempt_id.map(str::to_owned),
+        error: error.replace(['\r', '\n', '\t'], " ").trim().to_string(),
+        ts_unix: now_unix(),
+    };
+    write_json_atomic(&dir.join("update-result.json"), &res)
+}
+
+fn file_sha256(path: &Path) -> io::Result<String> {
+    let mut sum = Sha256::new();
+    let mut f = std::fs::File::open(path)?;
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        let n = io::Read::read(&mut f, &mut buf)?;
+        if n == 0 { break; }
+        sum.update(&buf[..n]);
+    }
+    Ok(encode_hex(&sum.finalize()))
+}
+
+fn replace_file_atomic(target: &Path, replacement: &Path, backup: Option<&Path>) -> io::Result<()> {
+    use windows::{
+        Win32::Storage::FileSystem::{REPLACE_FILE_FLAGS, ReplaceFileW},
+        core::{HSTRING, PCWSTR},
+    };
+    let backup = backup.map(|b| HSTRING::from(b.as_os_str()));
+    unsafe {
+        ReplaceFileW(
+            &HSTRING::from(target.as_os_str()), &HSTRING::from(replacement.as_os_str()),
+            backup.as_ref().map_or(PCWSTR::null(), |b| PCWSTR(b.as_ptr())), REPLACE_FILE_FLAGS(0), None, None,
+        ).map_err(|e| io::Error::from_raw_os_error(e.code().0 & 0xffff))
     }
 }
 
-fn run_elevated_apply(target: &Path, service: bool) -> Result<()> {
+// ReplaceFileW error 1177 can leave the original under the backup name and no target.
+fn restore_original(target: &Path, backup: &Path, old_sha: &str) -> Result<()> {
+    if file_sha256(target).is_ok_and(|s| s == old_sha) {
+        return Ok(());
+    }
+    if file_sha256(backup)? != old_sha {
+        bail!("backup is not the original executable; left it intact");
+    }
+    let restore = with_suffix(target, ".restore.tmp");
+    std::fs::copy(backup, &restore)?;
+    if target.try_exists()? {
+        replace_file_atomic(target, &restore, None)?;
+    } else {
+        std::fs::rename(&restore, target)?;
+    }
+    if file_sha256(target)? != old_sha {
+        bail!("restored executable does not match original backup");
+    }
+    Ok(())
+}
+
+fn run_elevated_update(target: &Path) -> Result<()> {
     use windows::{
         Win32::{
             Foundation::CloseHandle,
@@ -396,12 +707,10 @@ fn run_elevated_apply(target: &Path, service: bool) -> Result<()> {
         },
         core::{HSTRING, w},
     };
-    let self_exe = crate::install::live_exe()?;
-    let mut params = format!("apply-update --target \"{}\" --pid 0 --elevated", target.display());
-    if service {
-        params.push_str(" --service");
-    }
-    let (file, params) = (HSTRING::from(self_exe.as_os_str()), HSTRING::from(params));
+    // Elevate the installed copy, not a download in a user-writable directory.
+    // The elevated updater obtains and verifies its own artifact.
+    let file = HSTRING::from(target.as_os_str());
+    let params = HSTRING::from("update --yes");
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS,
@@ -425,7 +734,15 @@ fn run_elevated_apply(target: &Path, service: bool) -> Result<()> {
     Ok(())
 }
 
-fn verify_binary_runnable(exe: &Path) -> Result<()> {
+fn parse_version_output(stdout: &str) -> Option<String> {
+    stdout
+        .split_whitespace()
+        .rev()
+        .find(|tok| parse_semver(tok).is_some())
+        .map(|tok| tok.trim().trim_start_matches('v').to_string())
+}
+
+fn verify_binary_runnable(exe: &Path, expected_version: Option<&str>) -> Result<Option<String>> {
     use std::os::windows::process::CommandExt;
     use std::process::Stdio;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -442,7 +759,20 @@ fn verify_binary_runnable(exe: &Path) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match child.try_wait().context("poll update sanity check")? {
-            Some(status) if status.success() => return Ok(()),
+            Some(status) if status.success() => {
+                let output = child.wait_with_output().context("read --version output")?;
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let actual = parse_version_output(&stdout);
+                if let Some(exp) = expected_version.map(|v| v.trim().trim_start_matches('v')).filter(|v| !v.is_empty()) {
+                    if actual.as_deref() != Some(exp) {
+                        bail!(
+                            "new binary reported version {:?}, expected {exp}",
+                            actual.as_deref().unwrap_or(stdout.trim())
+                        );
+                    }
+                }
+                return Ok(actual);
+            }
             Some(status) => bail!("new binary sanity check exited with {status}"),
             None if Instant::now() >= deadline => {
                 let _ = child.kill();
@@ -454,26 +784,116 @@ fn verify_binary_runnable(exe: &Path) -> Result<()> {
     }
 }
 
-fn verify_service_healthy(hold: Duration) -> Result<()> {
-    let start_deadline = Instant::now() + Duration::from_secs(6);
-    while crate::install::service_running() != Some(true) {
-        if Instant::now() >= start_deadline {
-            bail!("service failed to reach running state after update");
-        }
-        std::thread::sleep(Duration::from_millis(200));
+fn parse_pipe_version(reply: &str) -> Option<String> {
+    let mut lines = reply.lines();
+    if lines.next()?.trim() != "ok" {
+        return None;
     }
-    let stable_deadline = Instant::now() + hold;
+    let ver = lines.next()?.trim().trim_start_matches('v');
+    (!ver.is_empty()).then(|| ver.to_string())
+}
+
+fn parse_pipe_peek_service(reply: &str) -> bool {
+    let Some(rest) = reply.strip_prefix("ok\t") else {
+        return false;
+    };
+    let Some(line) = rest.lines().next() else {
+        return false;
+    };
+    let mut fields = line.split('\t');
+    fields.next() == Some("me") && fields.nth(1) == Some("1")
+}
+
+fn wait_helper_ready(expected_version: Option<&str>, timeout: Duration) -> Result<String> {
+    let deadline = Instant::now() + timeout;
+    let mut last_err = String::from("helper pipe did not respond");
+    let exp = expected_version.map(|v| v.trim().trim_start_matches('v')).filter(|v| !v.is_empty());
+    while Instant::now() < deadline {
+        match crate::pipe::call(crate::node::PIPE, "version", Duration::from_secs(2)) {
+            Ok(reply) => {
+                if let Some(ver) = parse_pipe_version(&reply) {
+                    if exp.is_none_or(|e| e == ver) {
+                        return Ok(ver);
+                    }
+                    last_err = format!("helper reported version {ver}, expected {}", exp.unwrap_or(""));
+                } else {
+                    last_err = format!("unexpected helper version reply: {}", reply.trim());
+                }
+            }
+            Err(e) => {
+                last_err = format!("{e:#}");
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    bail!("helper failed post-update readiness check: {last_err}")
+}
+
+fn verify_service_image(pid: u32, target: &Path) -> Result<()> {
+    if let Some(img) = crate::install::process_image_path(pid) {
+        if !crate::install::same_file(&img, target) {
+            bail!("service PID {pid} is running {}, expected {}", img.display(), target.display());
+        }
+        return Ok(());
+    }
+    let privileged = crate::install::current_process_is_system()
+        || unsafe { windows::Win32::UI::Shell::IsUserAnAdmin() }.as_bool();
+    if privileged {
+        bail!("cannot verify running service image for PID {pid}");
+    }
+    let cfg = crate::install::service_exe().context("read configured service executable")?;
+    if !crate::install::same_file(&cfg, target) {
+        bail!("service is configured for {}, expected {}", cfg.display(), target.display());
+    }
+    Ok(())
+}
+
+fn verify_service_healthy(target: &Path, pid: u32, version: &str, legacy_rollback: bool) -> Result<()> {
+    verify_service_image(pid, target)?;
+    // Earlier helpers have no "version" operation. Verify the restored on-disk hash,
+    // running service image and a real, side-effect-free service-mode peek instead.
+    if legacy_rollback {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            let r = crate::pipe::call(crate::node::PIPE, "peek", Duration::from_secs(1));
+            if r.is_ok_and(|body| parse_pipe_peek_service(&body)) { break; }
+            if Instant::now() >= deadline { bail!("restored service helper is not ready"); }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    } else {
+        wait_helper_ready(Some(version), Duration::from_secs(12))?;
+    }
+    let stable_deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < stable_deadline {
         std::thread::sleep(Duration::from_millis(250));
-        if crate::install::service_running() != Some(true) {
+        if crate::install::service_running() != Some(true) || crate::install::service_pid() != Some(pid) {
             bail!("service exited unexpectedly during post-update health check");
         }
     }
     Ok(())
 }
 
+fn spawn_lobby_for_current_context(exe: &Path) -> Result<()> {
+    if crate::install::current_process_is_system() {
+        let _ = crate::install::spawn_in_active_console_user(exe)?;
+        return Ok(());
+    }
+    Command::new(exe)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("relaunch lobby")?;
+    Ok(())
+}
+
 fn spawn_lobby_checked(exe: &Path) -> Result<()> {
-    let mut child = Command::new(exe).spawn().context("relaunch lobby")?;
+    let mut child = Command::new(exe)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("relaunch lobby")?;
     let deadline = Instant::now() + Duration::from_millis(1500);
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(150));
@@ -487,109 +907,214 @@ fn spawn_lobby_checked(exe: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn apply_update(args: ApplyUpdateArgs) -> Result<()> {
-    wait_pid_exit(args.pid, 15_000);
-
-    if args.service {
-        if let Err(e) = crate::install::stop_service_now() {
-            if !args.elevated {
-                run_elevated_apply(&args.target, true)?;
-                if args.open_lobby {
-                    Command::new(&args.target).spawn().context("relaunch lobby")?;
-                }
-                return Ok(());
-            }
-            return Err(e).context("stop service for update");
-        }
-        if args.elevated {
-            crate::install::kill_helpers_for(&args.target);
-        }
-    }
-
-    let self_exe = crate::install::live_exe().context("locate staged executable")?;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut moved = false;
-    let mut old_backup: Option<PathBuf> = None;
-    let mut last_err = None;
-
-    if !args.target.exists() {
-        moved = true;
+fn journal_path(target: &Path) -> PathBuf {
+    if crate::install::current_process_is_system() {
+        protected_staging_dir().join("update-state.json")
     } else {
-        loop {
-            match move_aside_old(&args.target) {
-                Ok(backup) => {
-                    old_backup = Some(backup);
-                    moved = true;
-                    break;
-                }
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied && !args.elevated => {
-                    last_err = Some(e);
-                    break;
-                }
-                Err(e) => {
-                    last_err = Some(e);
-                    if Instant::now() >= deadline {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(250));
+        with_suffix(target, ".update-state.json")
+    }
+}
+
+/// Remove the completed update backup, or retire it to `.old*` if another
+/// running process (such as an already-open lobby window) still holds the old
+/// executable mapped. `cleanup_stale_files` removes `.old*` once that process exits.
+fn retire_completed_backup(target: &Path, backup: &Path) -> Result<()> {
+    match std::fs::remove_file(backup) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(first_err) => {
+            for suffix in [".old", ".old.1", ".old.2", ".old.3", ".old.4"] {
+                let slot = with_suffix(target, suffix);
+                let _ = std::fs::remove_file(&slot);
+                if std::fs::rename(backup, &slot).is_ok() {
+                    crate::log!(
+                        "completed update backup is still in use; retired to {} for deferred cleanup",
+                        slot.display()
+                    );
+                    return Ok(());
                 }
             }
+            Err(first_err).with_context(|| format!("remove completed update backup {}", backup.display()))
         }
     }
+}
 
-    if !moved {
-        if !args.elevated
-            && last_err
-                .as_ref()
-                .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
-        {
-            run_elevated_apply(&args.target, args.service)?;
-            if args.open_lobby {
-                Command::new(&args.target).spawn().context("relaunch lobby")?;
-            }
-            return Ok(());
-        }
-        let e = last_err.unwrap_or_else(|| io::Error::other("unknown rename failure"));
-        if args.service {
-            let _ = crate::install::start_service();
-        }
-        return Err(e).with_context(|| format!("replace {}", args.target.display()));
+fn finish_attempt(target: &Path, res_dir: &Path, state: &UpdateState, status: &str, error: &str) -> Result<()> {
+    write_update_result(res_dir, &state.expected_version, state.attempt_id.as_deref(), status, error)?;
+    let backup = with_suffix(target, ".update-backup");
+    retire_completed_backup(target, &backup)?;
+    std::fs::remove_file(journal_path(target))?;
+    Ok(())
+}
+
+fn restore_attempt(target: &Path, state: &UpdateState, open_lobby: bool) -> Result<()> {
+    if state.service {
+        crate::install::stop_service_and_wait_exit()?;
     }
+    restore_original(target, &with_suffix(target, ".update-backup"), &state.old_sha256)?;
+    if state.service {
+        let pid = crate::install::start_service_fresh()?;
+        verify_service_healthy(target, pid, &state.old_version, true)?;
+    } else if open_lobby {
+        spawn_lobby_checked(target)?;
+    }
+    Ok(())
+}
 
-    let tmp = with_suffix(&args.target, ".tmp");
-    let install_res = (|| -> Result<()> {
+fn load_pending(target: &Path) -> Result<Option<UpdateState>> {
+    match std::fs::read(journal_path(target)) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).context("invalid update journal; backup preserved")?)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+// A restarted process confirms its own installed image; no paths from the journal are executed.
+fn confirm_interrupted_start(target: &Path, state: &UpdateState, result: &Path) -> Result<bool> {
+    let sha = match file_sha256(target) {
+        Ok(sha) => sha,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let status = if sha == state.new_sha256 {
+        "ok"
+    } else if sha == state.old_sha256 {
+        "rolled_back"
+    } else {
+        return Ok(false);
+    };
+    if state.attempt_id.is_some() && read_update_result(result).is_some_and(|receipt|
+        receipt.attempt_id == state.attempt_id && receipt.target_version == state.expected_version && receipt.status == status
+    ) {
+        finish_attempt(target, result, state, status, if status == "ok" { "" } else { "previous rollback confirmed" })?;
+        return Ok(true);
+    }
+    if state.service {
+        let Some(pid) = crate::install::service_pid() else { return Ok(false) };
+        if !crate::install::service_exe().is_some_and(|p| crate::install::same_file(&p, target)) { return Ok(false); }
+        if let Err(e) = verify_service_healthy(target, pid, &state.expected_version, status == "rolled_back") {
+            crate::log!("interrupted update: service not ready: {e:#}");
+            return Ok(false);
+        }
+    } else if verify_binary_runnable(target, Some(if status == "ok" { &state.expected_version } else { &state.old_version })).is_err() {
+        return Ok(false);
+    }
+    finish_attempt(target, result, state, status, if status == "rolled_back" { "original version recovered" } else { "" })?;
+    Ok(true)
+}
+
+pub fn apply_update(args: ApplyUpdateArgs) -> Result<()> {
+    let target = if args.service {
+        let target = crate::install::service_exe().context("read configured service executable")?;
+        if !target.is_absolute() || !target.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
+            bail!("invalid configured service executable: {}", target.display());
+        }
+        target
+    } else {
+        args.target.clone()
+    };
+    let system = crate::install::current_process_is_system();
+    let res_dir = if system { ensure_protected_staging_dir()? } else { result_dir(args.state_dir.as_deref(), &target, args.service) };
+    let _lock = acquire_update_lock()?;
+    wait_pid_exit(args.pid, 15_000)?;
+    let self_exe = crate::install::live_exe()?;
+    let tmp = with_suffix(&target, ".update.tmp");
+    let backup = with_suffix(&target, ".update-backup");
+    if let Some(state) = load_pending(&target)? {
+        if state.service != args.service { bail!("unfinished update belongs to a different mode"); }
+        if !confirm_interrupted_start(&target, &state, &res_dir)? {
+            restore_attempt(&target, &state, false).context("recover interrupted update; backup preserved")?;
+            finish_attempt(&target, &res_dir, &state, "rolled_back", "recovered interrupted update")?;
+        }
+    }
+    if backup.try_exists()? {
+        bail!("unclaimed update backup {}; not overwriting it", backup.display());
+    }
+    // Finish elevation, flushing and version checks before changing the running service.
+    let stage = (|| -> Result<()> {
         let _ = std::fs::remove_file(&tmp);
-        std::fs::copy(&self_exe, &tmp).with_context(|| format!("copy update to {}", tmp.display()))?;
-        std::fs::rename(&tmp, &args.target).with_context(|| format!("install {}", args.target.display()))?;
-        verify_binary_runnable(&args.target)?;
-        if args.service {
-            crate::install::start_service().context("restart service after update")?;
-            verify_service_healthy(Duration::from_secs(3))?;
-        } else if args.open_lobby {
-            spawn_lobby_checked(&args.target)?;
-        }
+        std::fs::copy(&self_exe, &tmp)?;
+        std::fs::OpenOptions::new().write(true).open(&tmp)?.sync_all()?;
         Ok(())
     })();
-
-    if let Err(e) = install_res {
-        if args.service {
-            let _ = crate::install::stop_service_now();
-            if args.elevated {
-                crate::install::kill_helpers_for(&args.target);
+    if let Err(e) = stage {
+        let _ = std::fs::remove_file(&tmp);
+        if !system && !args.elevated && !unsafe { windows::Win32::UI::Shell::IsUserAnAdmin() }.as_bool() && e.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied) {
+            drop(_lock);
+            run_elevated_update(&target)?;
+            let actual = verify_binary_runnable(&target, None)?.context("updated version unknown")?;
+            if let Some(exp) = args.expected_version.as_deref().map(|v| v.trim().trim_start_matches('v')).filter(|v| !v.is_empty())
+                && actual != exp
+                && !is_newer(&actual, exp)
+            {
+                bail!("elevated update installed version {actual}, expected at least {exp}");
             }
-        }
-        rollback_old(&args.target, old_backup.as_deref(), &tmp);
-        if args.service {
-            let _ = crate::install::start_service();
-        }
-        if args.open_lobby && args.target.exists() {
-            let _ = Command::new(&args.target).spawn();
+            if args.open_lobby { spawn_lobby_for_current_context(&target)?; }
+            return Ok(());
         }
         return Err(e);
     }
-
-    if args.service && args.open_lobby {
-        Command::new(&args.target).spawn().context("relaunch lobby")?;
+    let prepared = (|| -> Result<UpdateState> {
+        let expected_version = verify_binary_runnable(&self_exe, args.expected_version.as_deref())?.context("staged version unknown")?;
+        let old_version = verify_binary_runnable(&target, None)?.context("installed version unknown")?;
+        let new_sha256 = file_sha256(&self_exe)?;
+        if file_sha256(&tmp)? != new_sha256 { bail!("staged executable changed"); }
+        let state = UpdateState {
+            old_sha256: file_sha256(&target)?, old_version, new_sha256, expected_version,
+            attempt_id: args.attempt_id.clone(), service: args.service,
+        };
+        write_json_atomic(&journal_path(&target), &state).context("persist update journal before stopping service")?;
+        Ok(state)
+    })();
+    let state = match prepared {
+        Ok(state) => state,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            write_update_result(&res_dir, args.expected_version.as_deref().unwrap_or(""), args.attempt_id.as_deref(), "failed", &format!("{e:#}"))?;
+            return Err(e);
+        }
+    };
+    let install = (|| -> Result<()> {
+        let old_pid = if args.service {
+            crate::install::stop_service_and_wait_exit()?
+        } else {
+            None
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match replace_file_atomic(&target, &tmp, Some(&backup)) {
+                Ok(()) => break,
+                Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                Err(e) => return Err(e).context("replace installed executable"),
+            }
+        }
+        if file_sha256(&target)? != state.new_sha256 { bail!("installed executable differs from staged update"); }
+        if args.service {
+            let pid = crate::install::start_service_fresh()?;
+            if Some(pid) == old_pid {
+                bail!("service PID did not change after restart (still {pid})");
+            }
+            verify_service_healthy(&target, pid, &state.expected_version, false)?;
+        } else if args.open_lobby && !args.elevated {
+            spawn_lobby_checked(&target)?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = install {
+        let _ = std::fs::remove_file(&tmp);
+        if let Err(restore) = restore_attempt(&target, &state, args.open_lobby && !system && !args.elevated) {
+            let msg = format!("{e:#}; rollback failed: {restore:#}");
+            write_update_result(&res_dir, &state.expected_version, state.attempt_id.as_deref(), "failed", &msg)?;
+            bail!("{msg}; backup and journal retained");
+        }
+        finish_attempt(&target, &res_dir, &state, "rolled_back", &format!("{e:#}"))?;
+        return Err(e);
+    }
+    finish_attempt(&target, &res_dir, &state, "ok", "")?;
+    if args.service && args.open_lobby && !args.elevated {
+        if let Err(e) = spawn_lobby_for_current_context(&target) { crate::log!("update succeeded; lobby not reopened: {e:#}"); }
     }
     Ok(())
 }
@@ -611,6 +1136,14 @@ pub fn cleanup_stale_files() {
     if name.ends_with(".new") {
         return;
     }
+    // Re-read the journal under the same lock that commits the update.
+    let Ok(_lock) = acquire_update_lock() else { return; };
+    if let Ok(Some(pending)) = load_pending(&exe) {
+        let result = if crate::install::current_process_is_system() { protected_staging_dir() } else { result_dir(None, &exe, pending.service) };
+        if let Err(e) = confirm_interrupted_start(&exe, &pending, &result) {
+            crate::log!("interrupted update not confirmed, retained backup: {e:#}");
+        }
+    }
     let now = std::time::SystemTime::now();
     for suffix in [".new", ".tmp"] {
         let candidate = with_suffix(&exe, suffix);
@@ -629,6 +1162,26 @@ pub fn cleanup_stale_files() {
         let candidate = with_suffix(&exe, suffix);
         if candidate.exists() {
             let _ = std::fs::remove_file(candidate);
+        }
+    }
+    let staging = if crate::install::current_process_is_system() || unsafe { windows::Win32::UI::Shell::IsUserAnAdmin() }.as_bool() {
+        protected_staging_dir()
+    } else {
+        std::env::temp_dir().join("remote-control-updates")
+    };
+    if let Ok(entries) = std::fs::read_dir(staging) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.file_name().and_then(|s| s.to_str()).is_some_and(|s| s.starts_with("remote-control-") && (s.ends_with(".new.exe") || s.ends_with(".new.exe.part")))
+                && p.is_file()
+                && p.metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|m| now.duration_since(m).ok())
+                    .is_none_or(|age| age >= Duration::from_secs(600))
+            {
+                let _ = std::fs::remove_file(p);
+            }
         }
     }
 }
@@ -679,7 +1232,13 @@ pub fn run_cli(args: UpdateArgs) -> Result<()> {
             let target = crate::install::live_exe()?;
             println!("Applying update...");
             let mut cmd = Command::new(&stage);
-            cmd.arg("apply-update").arg("--target").arg(&target).arg("--pid").arg("0");
+            cmd.arg("apply-update")
+                .arg("--target")
+                .arg(&target)
+                .arg("--pid")
+                .arg("0")
+                .arg("--expected-version")
+                .arg(next);
             if service {
                 cmd.arg("--service");
             }
@@ -728,24 +1287,45 @@ mod tests {
     }
 
     #[test]
-    fn move_aside_and_rollback_restores_original_binary() {
+    fn select_newest_manifest_prefers_higher_semver() {
+        let mk = |v: &str| Manifest {
+            version: v.into(),
+            sha256: "0".repeat(64),
+            notes: String::new(),
+            urls: vec!["https://example.com/rc.exe".into()],
+            sig: "0".repeat(128),
+        };
+        let picked = select_newest_manifest(vec![mk("1.2.10"), mk("1.2.12"), mk("1.2.11")]).unwrap();
+        assert_eq!(picked.version, "1.2.12");
+    }
+
+    #[test]
+    fn atomic_replace_and_rollback_restores_original_binary() {
         let dir = std::env::temp_dir().join(format!("rc-update-rollback-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let target = dir.join("remote-control.exe");
         let tmp = with_suffix(&target, ".tmp");
+        let backup = with_suffix(&target, ".update-backup");
         std::fs::write(&target, b"old-binary-v057").unwrap();
+        std::fs::write(&tmp, b"broken-new").unwrap();
 
-        let backup = move_aside_old(&target).expect("move aside");
-        assert!(!target.exists());
+        replace_file_atomic(&target, &tmp, Some(&backup)).expect("atomic replace");
+        assert!(!tmp.exists());
+        assert_eq!(std::fs::read(&target).unwrap(), b"broken-new");
         assert_eq!(std::fs::read(&backup).unwrap(), b"old-binary-v057");
 
-        std::fs::write(&tmp, b"partial-new").unwrap();
-        std::fs::write(&target, b"broken-new").unwrap();
-        rollback_old(&target, Some(&backup), &tmp);
+        let old_hash = file_sha256(&backup).unwrap();
+        restore_original(&target, &backup, &old_hash).unwrap();
+        // An interrupted replacement (ERROR_UNABLE_TO_MOVE_REPLACEMENT_2) leaves only its backup and staged file.
+        std::fs::remove_file(&target).unwrap();
+        std::fs::write(&tmp, b"staged").unwrap();
+        restore_original(&target, &backup, &old_hash).unwrap();
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"staged");
+        std::fs::remove_file(&tmp).unwrap();
 
         assert!(!tmp.exists());
-        assert!(!backup.exists());
+        assert!(backup.exists());
         assert_eq!(std::fs::read(&target).unwrap(), b"old-binary-v057");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -757,7 +1337,32 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let bad = dir.join("broken.exe");
         std::fs::write(&bad, b"not-a-valid-pe-binary").unwrap();
-        assert!(verify_binary_runnable(&bad).is_err());
+        assert!(verify_binary_runnable(&bad, None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_version_and_pipe_replies() {
+        assert_eq!(parse_version_output("remote-control 1.2.12\n"), Some("1.2.12".into()));
+        assert_eq!(parse_version_output("v1.2.13"), Some("1.2.13".into()));
+        assert_eq!(parse_pipe_version("ok\n1.2.12\n"), Some("1.2.12".into()));
+        assert_eq!(parse_pipe_version("err\tboom\n"), None);
+        assert!(parse_pipe_peek_service("ok\tme\tabc123\t1\tdesktop\nsettings\tfoo\n"));
+        assert!(!parse_pipe_peek_service("ok\tme\tabc123\t0\tdesktop\nsettings\tfoo\n"));
+        assert!(!parse_pipe_peek_service("err\tboom\n"));
+    }
+
+    #[test]
+    fn update_result_round_trip() {
+        let dir = std::env::temp_dir().join(format!("rc-update-res-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_update_result(&dir, "v1.2.13", Some("retry-2"), "rolled_back", "service failed\nline2").unwrap();
+        let got = read_update_result(&dir).expect("read result");
+        assert_eq!(got.target_version, "1.2.13");
+        assert_eq!(got.status, "rolled_back");
+        assert_eq!(got.attempt_id.as_deref(), Some("retry-2"));
+        assert_eq!(got.error, "service failed line2");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

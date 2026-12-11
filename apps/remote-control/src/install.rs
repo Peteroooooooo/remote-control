@@ -18,16 +18,21 @@ use anyhow::{Context, Result, bail};
 use iroh::EndpointId;
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE},
+        Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, WAIT_OBJECT_0},
         Security::{GetTokenInformation, IsWellKnownSid, TOKEN_QUERY, TOKEN_USER, TokenUser, WinLocalSystemSid},
         System::{
             Diagnostics::ToolHelp::{
                 CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
             },
+            Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock},
+            RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken},
+            Services::{
+                QueryServiceStatusEx, SC_HANDLE, SC_STATUS_PROCESS_INFO, SERVICE_STATUS_PROCESS,
+            },
             Threading::{
-                GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
-                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
-                WaitForSingleObject,
+                CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, GetCurrentProcess, OpenProcess, OpenProcessToken,
+                PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+                PROCESS_TERMINATE, QueryFullProcessImageNameW, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
             },
         },
     },
@@ -98,11 +103,15 @@ fn stop_service(mgr: &ServiceManager) -> Result<bool> {
 fn wait_stopped(svc: &windows_service::service::Service) -> Result<()> {
     for _ in 0..75 {
         if svc.query_status()?.current_state == ServiceState::Stopped {
-            break;
+            return Ok(());
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    Ok(())
+    let state = svc.query_status()?.current_state;
+    if state == ServiceState::Stopped {
+        return Ok(());
+    }
+    bail!("timed out waiting for service {SERVICE_NAME} to stop (state: {state:?})")
 }
 
 /// The exe in a service command line (`"C:\…\remote-control.exe" service --key …`).
@@ -257,10 +266,6 @@ fn leftover_helpers(exes: &[PathBuf], keep: Option<u32>) -> Vec<u32> {
     found
 }
 
-pub fn kill_helpers_for(exe: &Path) {
-    kill_leftover_helpers(&[exe.to_path_buf()], None);
-}
-
 fn kill_leftover_helpers(exes: &[PathBuf], keep: Option<u32>) {
     for pid in leftover_helpers(exes, keep) {
         unsafe {
@@ -391,6 +396,197 @@ pub fn can_control_service() -> bool {
         return false;
     };
     mgr.open_service(SERVICE_NAME, ServiceAccess::STOP | ServiceAccess::START | ServiceAccess::QUERY_STATUS).is_ok()
+}
+
+pub fn current_process_is_system() -> bool {
+    unsafe { is_system(GetCurrentProcess()) }
+}
+
+pub fn process_image_path(pid: u32) -> Option<PathBuf> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = vec![0u16; 1024];
+        let path = loop {
+            let mut len = buf.len() as u32;
+            match QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len) {
+                Ok(()) if len > 0 => break Some(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]))),
+                Err(e) if e.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() && buf.len() < 32_768 => {
+                    buf.resize(buf.len() * 2, 0);
+                }
+                _ => break None,
+            }
+        };
+        let _ = CloseHandle(h);
+        path
+    }
+}
+
+/// Returns the PID of the running service process (`None` if not installed or stopped).
+pub fn service_pid() -> Option<u32> {
+    let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).ok()?;
+    let svc = mgr.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS).ok()?;
+    let mut ssp = SERVICE_STATUS_PROCESS::default();
+    let mut needed = 0u32;
+    let buf = unsafe {
+        std::slice::from_raw_parts_mut(
+            (&mut ssp as *mut SERVICE_STATUS_PROCESS).cast::<u8>(),
+            size_of::<SERVICE_STATUS_PROCESS>(),
+        )
+    };
+    unsafe {
+        QueryServiceStatusEx(
+            SC_HANDLE(svc.raw_handle() as *mut _),
+            SC_STATUS_PROCESS_INFO,
+            Some(buf),
+            &mut needed,
+        )
+        .ok()?;
+    }
+    (ssp.dwProcessId != 0).then_some(ssp.dwProcessId)
+}
+
+/// Stops the service and waits until both SCM reports `Stopped` and the old
+/// service OS process has actually exited. Returns the old service PID if it
+/// was running.
+pub fn stop_service_and_wait_exit() -> Result<Option<u32>> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    let svc = mgr.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS | ServiceAccess::STOP)?;
+    let status = svc.query_status()?;
+    if status.current_state == ServiceState::Stopped { return Ok(None); }
+    let pid = service_pid().context("cannot verify old service PID")?;
+    let privileged = current_process_is_system() || unsafe { windows::Win32::UI::Shell::IsUserAnAdmin() }.as_bool();
+    let old = match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+        Ok(h) => Some(unsafe { OwnedHandle::from_raw_handle(h.0) }),
+        Err(_) if !privileged => None,
+        Err(e) => return Err(e.into()),
+    };
+    // Only retain verified child handles of this still-live service, never kill by filename alone.
+    let mut children = vec![];
+    if privileged {
+        let target = service_exe().context("read service image")?;
+        let mut images = vec![target.clone(), crate::update::with_suffix(&target, ".old")];
+        for i in 1..5 { images.push(crate::update::with_suffix(&target, &format!(".old.{i}"))); }
+        unsafe {
+            let snapshot_owner = OwnedHandle::from_raw_handle(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)?.0);
+            let snapshot = HANDLE(snapshot_owner.as_raw_handle());
+            let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut ok = Process32FirstW(snapshot, &mut entry).is_ok();
+            while ok {
+                let child = entry.th32ProcessID;
+                if entry.th32ParentProcessID == pid && child != std::process::id()
+                    && let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, child)
+                {
+                    let owner = OwnedHandle::from_raw_handle(h.0);
+                    if is_system(h) && process_image_path(child).is_some_and(|p| images.iter().any(|i| same_file(i, &p))) {
+                        children.push((child, owner));
+                    }
+                }
+                ok = Process32NextW(snapshot, &mut entry).is_ok();
+            }
+        }
+    }
+    if status.current_state != ServiceState::StopPending { svc.stop()?; }
+    wait_stopped(&svc)?;
+    if let Some(old) = old {
+        unsafe {
+            if WaitForSingleObject(HANDLE(old.as_raw_handle()), 10_000) != WAIT_OBJECT_0 {
+                bail!("old service process {pid} did not exit");
+            }
+        }
+    } else {
+        for _ in 0..25 {
+            if service_pid().is_none() { break; }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    unsafe {
+        for (child, h) in children {
+            let h = HANDLE(h.as_raw_handle());
+            if WaitForSingleObject(h, 500) == WAIT_OBJECT_0 { continue; }
+            let stop = OwnedHandle::from_raw_handle(OpenProcess(PROCESS_TERMINATE, false, child)?.0);
+            TerminateProcess(HANDLE(stop.as_raw_handle()), 1)?;
+            if WaitForSingleObject(h, 5_000) != WAIT_OBJECT_0 { bail!("old helper {child} did not exit"); }
+        }
+    }
+    Ok(Some(pid))
+}
+
+/// Starts the service strictly from a stopped state (does NOT ignore
+/// `ERROR_SERVICE_ALREADY_RUNNING`) and waits until it reaches `Running`,
+/// returning the new service PID.
+pub fn start_service_fresh() -> Result<u32> {
+    let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    let svc = mgr.open_service(SERVICE_NAME, ServiceAccess::START | ServiceAccess::QUERY_STATUS)?;
+    svc.start::<&str>(&[]).context("start service")?;
+    for _ in 0..50 {
+        if svc.query_status()?.current_state == ServiceState::Running
+            && let Some(pid) = service_pid()
+        {
+            return Ok(pid);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let state = svc.query_status()?.current_state;
+    bail!("service did not reach Running with a valid PID (state: {state:?})")
+}
+
+/// Launches `exe` (the lobby) under the active interactive console user's token
+/// when called from SYSTEM. Returns `Ok(false)` if no interactive user is signed
+/// in on the console session.
+pub fn spawn_in_active_console_user(exe: &Path) -> Result<bool> {
+    let session = unsafe { WTSGetActiveConsoleSessionId() };
+    if session == u32::MAX {
+        return Ok(false);
+    }
+    let mut tok = HANDLE::default();
+    if unsafe { WTSQueryUserToken(session, &mut tok) }.is_err() {
+        return Ok(false);
+    }
+    let mut env = std::ptr::null_mut();
+    let has_env = unsafe { CreateEnvironmentBlock(&mut env, Some(tok), false) }.is_ok();
+    let cmd_str = format!("\"{}\"", exe.display());
+    let mut cmd: Vec<u16> = cmd_str.encode_utf16().chain([0]).collect();
+    let mut desktop: Vec<u16> = "winsta0\\default".encode_utf16().chain([0]).collect();
+    let si = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        lpDesktop: PWSTR(desktop.as_mut_ptr()),
+        ..Default::default()
+    };
+    let mut pi = PROCESS_INFORMATION::default();
+    let flags = if has_env { CREATE_UNICODE_ENVIRONMENT } else { Default::default() };
+    let res = unsafe {
+        CreateProcessAsUserW(
+            Some(tok),
+            None,
+            Some(PWSTR(cmd.as_mut_ptr())),
+            None,
+            None,
+            false,
+            flags,
+            has_env.then_some(env as *const _),
+            None,
+            &si,
+            &mut pi,
+        )
+    };
+    if has_env {
+        unsafe {
+            let _ = DestroyEnvironmentBlock(env);
+        }
+    }
+    unsafe {
+        let _ = CloseHandle(tok);
+    }
+    res.context("CreateProcessAsUserW for active console user")?;
+    unsafe {
+        let _ = CloseHandle(pi.hThread);
+        let _ = CloseHandle(pi.hProcess);
+    }
+    Ok(true)
 }
 
 /// Starts the service. Works for an interactive non-admin user once SDDL is set.

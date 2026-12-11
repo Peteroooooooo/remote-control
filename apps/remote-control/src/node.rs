@@ -370,6 +370,7 @@ struct St {
 
 struct Shared {
     opts: Options,
+    pending_update: tokio::sync::Semaphore,
     secret: SecretKey,
     me: EndpointId,
     /// Replaced when IPv6 comes or goes (`renew`); see `ep()`.
@@ -2108,6 +2109,7 @@ impl Node {
             detoured: detoured.into(),
             meets: Mutex::default(),
             lock: Mutex::new(Some(lock)),
+            pending_update: tokio::sync::Semaphore::new(1),
             stopped: Default::default(),
             leaving: Default::default(),
             sending_guests: Default::default(),
@@ -2282,6 +2284,7 @@ impl Node {
         let f: Vec<&str> = line.split('\t').collect();
         let parse_id = |i: usize| f.get(i).and_then(|s| s.trim().parse::<EndpointId>().ok());
         match f[0] {
+            "version" => return format!("ok\n{}\n", crate::update::APP_VERSION),
             "prepare-update" => {
                 self.sh.rt.block_on(self.stop_for_handoff());
                 return "ok\n".into();
@@ -2308,7 +2311,8 @@ impl Node {
             "admin-trigger-update" => {
                 return match parse_id(1) {
                     Some(id) => {
-                        let result = self.admin_call(id, proto::ADMIN_TRIGGER_UPDATE, String::new(), Duration::from_secs(190));
+                        let request = if f.get(2) == Some(&"receipt-v1") { "receipt-v1" } else { "" };
+                        let result = self.admin_call(id, proto::ADMIN_TRIGGER_UPDATE, request.into(), Duration::from_secs(190));
                         match result {
                             Err(e) if e.is::<meet::AdminAnswerUnknown>() => {
                                 format!("ok\nunknown\t{}", format!("{e:#}").replace(['\t', '\r', '\n'], " "))
@@ -3323,6 +3327,18 @@ impl Shared {
         out += &format!("lock_control={}\n", s.lock_control as u8);
         out += &format!("stay_awake={}\n", s.stay_awake as u8);
         out += &format!("host_only={}\n", s.host_only as u8);
+        if let Some(dir) = self.opts.key.parent()
+            && let Some(res) = crate::update::read_update_result(dir)
+        {
+            out += &format!("update_target={}\n", res.target_version);
+            out += &format!("update_status={}\n", res.status);
+            if let Some(attempt) = res.attempt_id {
+                out += &format!("update_attempt={attempt}\n");
+            }
+            if !res.error.is_empty() {
+                out += &format!("update_error={}\n", res.error);
+            }
+        }
         out
     }
 
@@ -3419,7 +3435,10 @@ impl Shared {
                 Err(e) => Msg::AdminResp { ok: false, payload: format!("{e:#}") },
             },
             proto::ADMIN_TRIGGER_UPDATE => {
-                let svc = crate::update::service_uses_current_exe();
+                let Ok(permit) = self.pending_update.try_acquire() else {
+                    return Msg::AdminResp { ok: false, payload: crate::i18n::tr("更新正在进行", "An update is already in progress").into() };
+                };
+                let svc = self.opts.service;
                 if let Err(e) = crate::update::can_apply_unattended(svc) {
                     return Msg::AdminResp { ok: false, payload: format!("{e:#}") };
                 }
@@ -3431,34 +3450,35 @@ impl Shared {
                         let next_ver = manifest.version.trim().trim_start_matches('v').to_string();
                         match crate::update::download_and_stage(&manifest, |_, _| {}).await {
                             Ok(stage) => {
-                                let sh = self.clone();
+                                let mut nonce = [0; 16];
+                                if let Err(e) = getrandom::fill(&mut nonce) {
+                                    return Msg::AdminResp { ok: false, payload: format!("update receipt: {e}") };
+                                }
+                                let attempt = hex(&nonce);
                                 let open_lobby = !svc || {
                                     let st = self.st.lock().unwrap();
                                     self.lobby_open(&st)
                                 };
+                                // The updater waits for this PID. A spawn error must leave the current node online.
+                                if let Err(e) = crate::update::spawn_apply_for_attempt(
+                                    &stage, svc, open_lobby, Some(&next_ver), self.opts.key.parent(), Some(&attempt),
+                                ) {
+                                    return Msg::AdminResp { ok: false, payload: format!("{e:#}") };
+                                }
+                                permit.forget();
+                                let node = Node { sh: self.clone() };
                                 tokio::spawn(async move {
                                     tokio::time::sleep(Duration::from_millis(250)).await;
-                                    {
-                                        let st = sh.st.lock().unwrap();
-                                        let _ = save_handoff(&handoff_path(&sh.opts.key), &st);
-                                    }
-                                    sh.close_meets(net::CLOSE_HANDOFF, b"handoff");
-                                    sh.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
-                                    for p in sh.st.lock().unwrap().peers.values() {
-                                        p.wake.notify_one();
-                                    }
-                                    host::close_sessions(net::CLOSE_HANDOFF);
-                                    sh.close_endpoint(HANDOFF_CLOSE_WAIT).await;
-                                    sh.privacy.shutdown(false);
-                                    if let Some(vd) = &sh.vdisplay {
-                                        vd.shutdown(true);
-                                    }
-                                    sh.lock.lock().unwrap().take();
-                                    if let Err(e) = crate::update::launch_apply_and_exit(&stage, svc, open_lobby) {
-                                        log!("remote trigger update launch failed: {e:#}");
-                                    }
+                                    node.stop_for_handoff().await;
+                                    crate::goaway::done();
+                                    std::process::exit(0);
                                 });
-                                Msg::AdminResp { ok: true, payload: format!("updating\t{next_ver}") }
+                                let reply = if payload == "receipt-v1" {
+                                    format!("updating\t{next_ver}\t{attempt}")
+                                } else {
+                                    format!("updating\t{next_ver}")
+                                };
+                                Msg::AdminResp { ok: true, payload: reply }
                             }
                             Err(e) => Msg::AdminResp { ok: false, payload: format!("{e:#}") },
                         }

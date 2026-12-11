@@ -17,7 +17,10 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutorCompletionService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /** One published APK, read from `latest-android.json`. */
 data class UpdateManifest(
@@ -34,7 +37,7 @@ sealed interface UpdatePhase {
     data object Checking : UpdatePhase
     data object UpToDate : UpdatePhase
     data class Available(val m: UpdateManifest) : UpdatePhase
-    data class Downloading(val m: UpdateManifest, val done: Long, val total: Long) : UpdatePhase
+    data class Downloading(val m: UpdateManifest, val done: Long, val total: Long, val cancelling: Boolean = false) : UpdatePhase
     data class Ready(val m: UpdateManifest, val file: File) : UpdatePhase
     data class Failed(val message: String, val m: UpdateManifest?) : UpdatePhase
 }
@@ -64,28 +67,57 @@ class AppUpdater(context: Context) {
         _phase.value = UpdatePhase.Checking
         io.execute {
             cleanupOld()
-            val m = fetchManifest()
-            _phase.value = when {
-                m == null -> UpdatePhase.Failed("无法获取版本信息，请检查网络", null)
-                m.code > currentCode -> UpdatePhase.Available(m)
-                else -> UpdatePhase.UpToDate
+            _phase.value = try {
+                val m = fetchManifest()
+                when {
+                    m == null -> UpdatePhase.Failed("无法获取版本信息，请检查网络", null)
+                    m.code > currentCode -> UpdatePhase.Available(m)
+                    else -> UpdatePhase.UpToDate
+                }
+            } catch (e: IllegalStateException) {
+                UpdatePhase.Failed(e.message ?: "无法获取版本信息", null)
             }
         }
     }
 
+    @Volatile
+    private var cancelRequested = false
+
+    @Volatile
+    private var activeConn: HttpURLConnection? = null
+
     /** 立即更新: download (or reuse an already verified file), then open the system installer. */
     fun update() {
         val m = (_phase.value as? UpdatePhase.Available)?.m ?: return
+        cancelRequested = false
         _phase.value = UpdatePhase.Downloading(m, 0L, m.size)
         io.execute {
             val next = try {
                 UpdatePhase.Ready(m, readyFileFor(m) ?: downloadAndVerify(m))
             } catch (e: Exception) {
-                Log.w(TAG, "update download failed", e)
+                if (!cancelRequested) Log.w(TAG, "update download failed", e)
                 UpdatePhase.Failed(e.message ?: "下载失败", m)
             }
-            _phase.value = next
-            if (next is UpdatePhase.Ready) install()
+            // UI cancellation and installer handoff must be ordered on the same thread.
+            ctx.mainExecutor.execute {
+                if (cancelRequested) {
+                    _phase.value = UpdatePhase.Available(m)
+                } else {
+                    _phase.value = next
+                    if (next is UpdatePhase.Ready) install()
+                }
+            }
+        }
+    }
+
+    fun cancel() {
+        val cur = _phase.value as? UpdatePhase.Downloading ?: return
+        if (cancelRequested) return
+        cancelRequested = true
+        _phase.value = cur.copy(cancelling = true)
+        val conn = activeConn
+        if (conn != null) {
+            Thread({ runCatching { conn.disconnect() } }, "rc-update-cancel").apply { isDaemon = true }.start()
         }
     }
 
@@ -138,37 +170,45 @@ class AppUpdater(context: Context) {
     }
 
     private fun fetchManifest(): UpdateManifest? {
-        for (url in BuildConfig.UPDATE_MANIFEST_URLS.split(',').map { it.trim() }.filter { it.isNotEmpty() }) {
+        val mirrors = BuildConfig.UPDATE_MANIFEST_URLS.split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val connections = mirrors.mapNotNull { url ->
             try {
-                val text = open(url, 8_000).run {
-                    try {
-                        if (responseCode !in 200..299) throw IllegalStateException("HTTP $responseCode")
-                        inputStream.bufferedReader().use { it.readText() }
-                    } finally {
-                        disconnect()
-                    }
-                }
-                // Shared release manifest (`latest.json`): the PC reads the top level, the
-                // phone reads its own `android` section.
-                val root = JSONObject(text)
-                val j = root.optJSONObject("android") ?: throw IllegalStateException("no android entry")
-                val urls = j.getJSONArray("urls").let { a -> List(a.length()) { a.getString(it) } }
-                    .filter { it.startsWith("https://") || it.startsWith("http://127.0.0.1") }
-                if (urls.isEmpty()) throw IllegalStateException("no download url")
-                return UpdateManifest(
-                    version = j.optString("version").ifEmpty { root.getString("version") }.trim().removePrefix("v"),
-                    code = j.getLong("code"),
-                    sha256 = j.getString("sha256").lowercase(),
-                    size = j.optLong("size", -1L),
-                    notes = j.optString("notes").ifEmpty { root.optString("notes", "") },
-                    urls = urls,
-                )
+                open(url, 8_000)
             } catch (e: Exception) {
                 Log.w(TAG, "manifest $url: ${e.message}")
+                null
             }
         }
-        return null
+        return try {
+            queryUpdateMirrors(currentCode, connections.map { conn -> Callable { readManifest(conn) } })
+        } finally {
+            connections.forEach { it.disconnect() }
+        }
     }
+
+    private fun readManifest(conn: HttpURLConnection): UpdateManifest? =
+        try {
+            if (conn.responseCode !in 200..299) throw IllegalStateException("HTTP ${conn.responseCode}")
+            val text = conn.inputStream.bufferedReader().use { it.readText() }
+            // Shared release manifest (`latest.json`): the PC reads the top level, the
+            // phone reads its own `android` section.
+            val root = JSONObject(text)
+            val j = root.optJSONObject("android") ?: throw IllegalStateException("no android entry")
+            val urls = j.getJSONArray("urls").let { a -> List(a.length()) { a.getString(it) } }
+                .filter { it.startsWith("https://") || it.startsWith("http://127.0.0.1") }
+            require(urls.isNotEmpty()) { "no download url" }
+            UpdateManifest(
+                version = j.optString("version").ifEmpty { root.getString("version") }.trim().removePrefix("v"),
+                code = j.getLong("code"),
+                sha256 = j.getString("sha256").lowercase(),
+                size = j.optLong("size", -1L),
+                notes = j.optString("notes").ifEmpty { root.optString("notes", "") },
+                urls = urls,
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "manifest ${conn.url}: ${e.message}")
+            null
+        }
 
     private fun downloadAndVerify(m: UpdateManifest): File {
         dir.mkdirs()
@@ -178,7 +218,9 @@ class AppUpdater(context: Context) {
             try {
                 val digest = MessageDigest.getInstance("SHA-256")
                 val conn = open(url, 15_000)
+                activeConn = conn
                 try {
+                    if (cancelRequested) throw DownloadCancelledException()
                     if (conn.responseCode !in 200..299) throw IllegalStateException("HTTP ${conn.responseCode}")
                     val total = m.size.takeIf { it > 0 } ?: conn.contentLengthLong
                     var got = 0L
@@ -187,6 +229,7 @@ class AppUpdater(context: Context) {
                         part.outputStream().use { out ->
                             val buf = ByteArray(64 * 1024)
                             while (true) {
+                                if (cancelRequested) throw DownloadCancelledException()
                                 val n = input.read(buf)
                                 if (n < 0) break
                                 out.write(buf, 0, n)
@@ -194,40 +237,66 @@ class AppUpdater(context: Context) {
                                 got += n
                                 if (got - lastEmit > 256 * 1024) {
                                     lastEmit = got
-                                    _phase.value = UpdatePhase.Downloading(m, got, total)
+                                    if (!cancelRequested) {
+                                        _phase.value = UpdatePhase.Downloading(m, got, total)
+                                    }
                                 }
                             }
                         }
                     }
                 } finally {
+                    activeConn = null
                     conn.disconnect()
                 }
+                if (cancelRequested) throw DownloadCancelledException()
                 val hex = digest.digest().joinToString("") { "%02x".format(it) }
-                if (hex != m.sha256) throw IllegalStateException("安装包校验失败，请重试")
-                checkSignedLikeMe(part)
+                verifyApk(part, m, precomputedSha256 = hex)
                 val apk = apkFile(m)
                 apk.delete()
                 if (!part.renameTo(apk)) throw IllegalStateException("保存安装包失败")
                 return apk
             } catch (e: Exception) {
-                lastError = e
                 part.delete()
+                if (cancelRequested) throw DownloadCancelledException()
+                lastError = e
                 Log.w(TAG, "download $url: ${e.message}")
             }
         }
         throw lastError ?: IllegalStateException("没有可用的下载地址")
     }
 
-    private fun checkSignedLikeMe(apk: File) {
+    private fun verifyApk(apk: File, m: UpdateManifest, precomputedSha256: String? = null) {
+        val hex = precomputedSha256 ?: sha256Of(apk)
+        if (hex != m.sha256) throw IllegalStateException("安装包校验失败，请重试")
         val pm = ctx.packageManager
         val theirs = pm.getPackageArchiveInfo(apk.path, PackageManager.GET_SIGNING_CERTIFICATES)
             ?: throw IllegalStateException("安装包已损坏")
         if (theirs.packageName != ctx.packageName) throw IllegalStateException("安装包不是本应用")
+        if (theirs.longVersionCode <= currentCode) {
+            throw IllegalStateException("安装包版本不高于当前版本，已拒绝安装")
+        }
+        if (theirs.longVersionCode != m.code) {
+            throw IllegalStateException("安装包版本号与清单不一致，已拒绝安装")
+        }
         val mine = packageInfo(PackageManager.GET_SIGNING_CERTIFICATES)
             ?: throw IllegalStateException("读取本机签名失败")
-        if (signers(theirs) != signers(mine) || signers(mine).isEmpty()) {
+        val installedSigners = signers(mine)
+        if (installedSigners.isEmpty() || signers(theirs) != installedSigners) {
             throw IllegalStateException("安装包签名不一致，已拒绝安装")
         }
+    }
+
+    private fun sha256Of(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                digest.update(buf, 0, n)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
     private fun signers(info: PackageInfo): Set<String> {
@@ -242,17 +311,14 @@ class AppUpdater(context: Context) {
     private fun readyFileFor(m: UpdateManifest): File? {
         val f = apkFile(m)
         if (!f.isFile) return null
-        val digest = MessageDigest.getInstance("SHA-256")
-        f.inputStream().use { input ->
-            val buf = ByteArray(64 * 1024)
-            while (true) {
-                val n = input.read(buf)
-                if (n < 0) break
-                digest.update(buf, 0, n)
-            }
+        return try {
+            verifyApk(f, m)
+            f
+        } catch (e: Exception) {
+            Log.w(TAG, "cached apk rejected: ${e.message}")
+            f.delete()
+            null
         }
-        val hex = digest.digest().joinToString("") { "%02x".format(it) }
-        return f.takeIf { hex == m.sha256 }
     }
 
     /** Drop downloaded APKs that are already installed (or older). */
@@ -277,7 +343,33 @@ class AppUpdater(context: Context) {
         ctx.packageManager.getPackageInfo(ctx.packageName, flags)
     }.getOrNull()
 
+    private class DownloadCancelledException : Exception()
+
     companion object {
         private const val TAG = "AppUpdater"
     }
+}
+
+/** Wait for both mirrors up to one deadline; a usable update only waits briefly for a newer peer. */
+internal fun queryUpdateMirrors(installedCode: Long, mirrors: List<Callable<UpdateManifest?>>): UpdateManifest? {
+    val pool = Executors.newFixedThreadPool(2)
+    val completed = ExecutorCompletionService<UpdateManifest?>(pool)
+    var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+    val replies = mutableListOf<UpdateManifest>()
+    try {
+        mirrors.forEach { completed.submit(it) }
+        for (i in mirrors.indices) {
+            val result = completed.poll(deadline - System.nanoTime(), TimeUnit.NANOSECONDS) ?: break
+            val m = result.get() ?: continue
+            replies += m
+            if (m.code > installedCode) {
+                deadline = minOf(deadline, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500))
+            }
+        }
+    } finally {
+        pool.shutdownNow()
+    }
+    val latest = replies.maxByOrNull { it.code } ?: return null
+    check(replies.none { it.code == latest.code && it.sha256 != latest.sha256 }) { "更新源的同一版本校验值不一致，请稍后重试" }
+    return latest
 }
