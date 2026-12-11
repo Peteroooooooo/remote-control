@@ -52,12 +52,15 @@ typedef struct RcCallbacks {
     void (*on_audio_pcm)(void *ctx, uint64_t session_token, uint32_t sample_rate, uint8_t channels, const int16_t *pcm, size_t frames);
     /// Optional. Remote clipboard payload from host (format: 1 = UTF-8 text, 2 = PNG image), borrowed for the call.
     void (*on_clipboard)(void *ctx, uint64_t session_token, uint8_t format, const uint8_t *data, size_t len);
+    /// Optional. With every stream info: whether the host is a Mac (it maps PC Ctrl to Command,
+    /// Win to Control, Alt to Option), so the app shows its Mac controls.
+    void (*on_host_mac)(void *ctx, uint64_t session_token, bool mac);
 } RcCallbacks;
 
 #ifdef __cplusplus
-static_assert(sizeof(RcCallbacks) == 25 * sizeof(void *), "Unexpected RcCallbacks layout");
+static_assert(sizeof(RcCallbacks) == 26 * sizeof(void *), "Unexpected RcCallbacks layout");
 #else
-_Static_assert(sizeof(RcCallbacks) == 25 * sizeof(void *), "Unexpected RcCallbacks layout");
+_Static_assert(sizeof(RcCallbacks) == 26 * sizeof(void *), "Unexpected RcCallbacks layout");
 #endif
 
 void rc_string_free(char *s);

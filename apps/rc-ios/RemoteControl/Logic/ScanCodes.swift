@@ -8,6 +8,7 @@ enum Scan {
     static let enter = 0x1C
     static let ctrl = 0x1D
     static let shift = 0x2A
+    static let rightShift = 0x36
     static let alt = 0x38
     static let space = 0x39
     static let win = 0xE05B

@@ -195,7 +195,16 @@ pub struct Streaming {
     /// Both ends can do 4:4:4 (the menu offers it).
     pub can444: bool,
     pub yuv444: bool,
+    /// The host is a Mac (INFO_HOST_MAC): it turns the PC keys it gets into Mac
+    /// keys by what they do (Ctrl is ⌘ Command, Win is ⌃ Control, Alt is ⌥
+    /// Option), so viewers show the Mac controls (keyboard, shortcuts) instead
+    /// of the Windows ones. Older viewers ignore it.
+    pub host_mac: bool,
 }
+
+/// Info.streaming flags byte: bit 1 is `can444`, bit 2 `yuv444`; the host is a
+/// Mac (see `Streaming::host_mac`).
+pub const INFO_HOST_MAC: u8 = 32;
 
 /// `AudioCfg::host_volume` sentinel: leave the host's speaker volume untouched
 /// (or restore the original volume if this session previously overrode it).
@@ -532,6 +541,10 @@ pub const HINT_LOCKED: u8 = 3;
 /// An active Windows Remote Desktop (RDP) session owns the desktop;
 /// disconnect RDP on the host to resume remote control.
 pub const HINT_RDP: u8 = 4;
+/// A Mac host may not record its screen yet: its user has to allow Remote
+/// Control in System Settings › Privacy & Security › Screen Recording (then
+/// reopen it). Older viewers show their generic "no picture" text.
+pub const HINT_MAC_PERMISSION: u8 = 5;
 /// No service: Ctrl+Alt+Del cannot be sent.
 pub const HINT_NO_SAS: u8 = 10;
 
@@ -794,7 +807,8 @@ impl Msg {
             }
             Msg::Info { width, height, encoder, streaming: s } => {
                 w.u16(*width).u16(*height).str(encoder);
-                w.u8(s.fps).u32(s.max_kbps).u8(s.can444 as u8 | (s.yuv444 as u8) << 1);
+                let mac = if s.host_mac { INFO_HOST_MAC } else { 0 };
+                w.u8(s.fps).u32(s.max_kbps).u8(s.can444 as u8 | (s.yuv444 as u8) << 1 | mac);
             }
             Msg::Desktop { name } => {
                 w.str(name);
@@ -952,7 +966,12 @@ impl Msg {
             10 => {
                 let (width, height, encoder) = (r.u16()?, r.u16()?, r.str()?);
                 let (fps, max_kbps, f) = (r.u8()?, r.u32()?, r.u8()?);
-                Msg::Info { width, height, encoder, streaming: Streaming { fps, max_kbps, can444: f & 1 != 0, yuv444: f & 2 != 0 } }
+                Msg::Info {
+                    width,
+                    height,
+                    encoder,
+                    streaming: Streaming { fps, max_kbps, can444: f & 1 != 0, yuv444: f & 2 != 0, host_mac: f & INFO_HOST_MAC != 0 },
+                }
             }
             11 => Msg::Stats(HostStats {
                 fps: r.u16()?,
@@ -1135,8 +1154,9 @@ mod tests {
             Msg::RequestKeyframe,
             Msg::Ping { t_us: 1 << 40 },
             Msg::Pong { t_us: 7 },
-            Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false } },
-            Msg::Info { width: 1920, height: 1080, encoder: "Intel® H.264".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true } },
+            Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false, host_mac: false } },
+            Msg::Info { width: 1920, height: 1080, encoder: "Intel® H.264".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true, host_mac: false } },
+            Msg::Info { width: 3456, height: 2234, encoder: "Apple HEVC".into(), streaming: Streaming { fps: 120, max_kbps: 80_000, can444: true, yuv444: false, host_mac: true } },
             Msg::Stats(HostStats { fps: 60, kbps: 19_000, path: 1, host_p95_us: 9_000, rate_kbps: 20_000, size_max_pct: 340, ..Default::default() }),
             Msg::Probe { x: 100, y: 200 },
             Msg::ProbeReply { x: 101, y: 199 },
@@ -1236,6 +1256,24 @@ mod tests {
             assert_eq!(u32::from_be_bytes([e[0], e[1], e[2], e[3]]) as usize, e.len() - 4);
             assert_eq!(Msg::decode(&e[4..]).unwrap(), m);
         }
+    }
+
+    #[test]
+    fn info_flags_carry_host_mac_next_to_the_444_bits() {
+        let info = |host_mac| Msg::Info {
+            width: 1920,
+            height: 1080,
+            encoder: "x".into(),
+            streaming: Streaming { fps: 60, max_kbps: 1000, can444: true, yuv444: true, host_mac },
+        };
+        let (pc, mac) = (info(false).encode(), info(true).encode());
+        assert_eq!(*pc.last().unwrap(), 1 | 2);
+        assert_eq!(*mac.last().unwrap(), 1 | 2 | INFO_HOST_MAC);
+        // Bits this viewer does not know (a newer Windows host's 4/8/16) are not a Mac.
+        let mut newer = pc.clone();
+        *newer.last_mut().unwrap() |= 4 | 8 | 16;
+        let Msg::Info { streaming, .. } = Msg::decode(&newer[4..]).unwrap() else { panic!() };
+        assert!(streaming.can444 && streaming.yuv444 && !streaming.host_mac);
     }
 
     #[test]
