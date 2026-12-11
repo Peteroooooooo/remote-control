@@ -641,11 +641,11 @@ impl RelativeMouseHint {
         (caps & crate::proto::CAN_RELATIVE_MOUSE != 0).then(Self::default)
     }
 
-    fn observe(&mut self, wanted: bool, out: &UnboundedSender<Msg>) -> bool {
+    fn observe(&mut self, wanted: bool) -> Option<Msg> {
         let was_active = self.0 == 2;
         self.0 = if wanted { (self.0 + 1).min(2) } else { 0 };
         let active = self.0 == 2;
-        was_active == active || out.send(Msg::RelativeMouse { active }).is_ok()
+        (was_active != active).then_some(Msg::RelativeMouse { active })
     }
 }
 
@@ -653,7 +653,7 @@ impl RelativeMouseHint {
 /// sends its shape when it changes, at the size the host shows it.
 /// Also emits semantic `Msg::CursorMeta` (`0` normal, `1` interactive/resize, `2` text)
 /// for mobile trackpad Hover Assist without falsely popping up the soft keyboard.
-pub fn watch(out: UnboundedSender<Msg>, sh: Arc<PipeShared>, caps: u8) {
+pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, caps: u8) {
     let arrow_cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.ok();
     let ibeam_cursor = unsafe { LoadCursorW(None, IDC_IBEAM) }.ok();
     let ibeam_img = ibeam_cursor.and_then(read);
@@ -684,9 +684,22 @@ pub fn watch(out: UnboundedSender<Msg>, sh: Arc<PipeShared>, caps: u8) {
     let mut shapes_sent = 0u64;
     let mut repeats = 0u32;
     let mut follow_failed = 0u64;
+    let mut previous = sh.output.generation();
     while !sh.stop.load(Ordering::Relaxed) {
         // Nothing to show while the viewer is in the background: look less often.
         std::thread::sleep(if sh.viewer_away.load(Ordering::Relaxed) { Duration::from_millis(250) } else { POLL });
+        let generation = sh.output.generation();
+        if !sh.output.permits(generation) { continue; }
+        let send = |m| out.send((generation, m)).is_ok();
+        if previous != generation {
+            previous = generation;
+            ids.clear();
+            last = None;
+            last_meta = None;
+            last_screen_pos = None;
+            host_pointer = HostPointer::default();
+            if let Some(m) = relative_hint.as_mut().and_then(|h| h.observe(false)) && !send(m) { break; }
+        }
         poll_ticks = poll_ticks.wrapping_add(1);
         if poll_ticks.is_multiple_of(50) {
             base_size = read_console_cursor_base_size();
@@ -702,8 +715,8 @@ pub fn watch(out: UnboundedSender<Msg>, sh: Arc<PipeShared>, caps: u8) {
         }
         let mut ci = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
         if unsafe { GetCursorInfo(&mut ci) }.is_err() {
-            if let Some(hint) = &mut relative_hint
-                && !hint.observe(false, &out)
+            if let Some(m) = relative_hint.as_mut().and_then(|h| h.observe(false))
+                && !send(m)
             {
                 break;
             }
@@ -743,8 +756,8 @@ pub fn watch(out: UnboundedSender<Msg>, sh: Arc<PipeShared>, caps: u8) {
             && !sh.viewer_away.load(Ordering::Relaxed)
             && decision == CursorDecision::Hidden
             && clipped_on_display;
-        if let Some(hint) = &mut relative_hint
-            && !hint.observe(wanted_relative, &out)
+        if let Some(m) = relative_hint.as_mut().and_then(|h| h.observe(wanted_relative))
+            && !send(m)
         {
             break;
         }
@@ -754,7 +767,7 @@ pub fn watch(out: UnboundedSender<Msg>, sh: Arc<PipeShared>, caps: u8) {
         let hidden_here = on_display && desktop_result.is_ok() && decision == CursorDecision::Hidden;
         if let Some(pos) = host_pointer.observe(inside, hidden_here, recently_injected, pt_changed, || {
             crate::inject::desktop_to_stream(&disp, pt_now.0, pt_now.1)
-        }) && out.send(pos).is_err() {
+        }) && !send(pos) {
             break;
         }
 
@@ -825,12 +838,12 @@ pub fn watch(out: UnboundedSender<Msg>, sh: Arc<PipeShared>, caps: u8) {
             }
         };
         last = Some(key);
-        if out.send(msg).is_err() {
+        if !send(msg) {
             break;
         }
         if last_meta != Some(meta_kind) {
             last_meta = Some(meta_kind);
-            if out.send(Msg::CursorMeta { kind: meta_kind }).is_err() {
+            if !send(Msg::CursorMeta { kind: meta_kind }) {
                 break;
             }
         }
@@ -1005,13 +1018,8 @@ mod tests {
         assert!(RelativeMouseHint::for_viewer(legacy | CAN_PRIVATE_POPOUT).is_none());
         assert!(RelativeMouseHint::for_viewer(CAN_HEVC | CAN_RELATIVE_MOUSE).is_some());
         let mut hint = RelativeMouseHint::for_viewer(legacy | CAN_PRIVATE_POPOUT | CAN_RELATIVE_MOUSE).unwrap();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        for sample in [true, true, true, false, false] {
-            assert!(hint.observe(sample, &tx));
-        }
-        assert_eq!(rx.try_recv().unwrap(), Msg::RelativeMouse { active: true });
-        assert_eq!(rx.try_recv().unwrap(), Msg::RelativeMouse { active: false });
-        assert!(rx.try_recv().is_err());
+        let updates: Vec<_> = [true, true, true, false, false].into_iter().filter_map(|sample| hint.observe(sample)).collect();
+        assert_eq!(updates, [Msg::RelativeMouse { active: true }, Msg::RelativeMouse { active: false }]);
     }
 
     #[test]

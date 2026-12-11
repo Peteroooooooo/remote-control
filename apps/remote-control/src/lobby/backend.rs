@@ -53,6 +53,7 @@ pub struct Snap {
     pub codes: Vec<Code>,
     pub batch: Option<BatchSnap>,
     pub devs: Vec<Dev>,
+    pub vdisplay_recovery: bool,
     pub vdriver: Option<VDriverSnap>,
     pub vdisplays: Vec<VDispSnap>,
 }
@@ -302,6 +303,7 @@ fn parse_snap(text: &str) -> (Snap, bool, bool, bool) {
                     version: g(13),
                 });
             }
+            "vdisplay-recovery" => s.vdisplay_recovery = true,
             "vdriver" => {
                 s.vdriver = Some(VDriverSnap {
                     status: g(1),
@@ -483,7 +485,10 @@ impl Sh {
         };
         let answer = match local {
             Some(n) => n.request(line),
-            None => crate::pipe::call(node::PIPE, line, Duration::from_secs(1))?,
+            None => {
+                let seconds = if line == "vdisplay-recover" || line.starts_with("vdisplay-close\t") { 30 } else { 1 };
+                crate::pipe::call(node::PIPE, line, Duration::from_secs(seconds))?
+            }
         };
         parse_node_reply(&answer)
     }
@@ -1152,19 +1157,30 @@ impl Backend {
     }
 
     pub fn vdisplay_close(&self, id: String) {
+        self.vdisplay_layout_request(format!("vdisplay-close\t{id}"));
+    }
+
+    pub fn vdisplay_recover(&self) {
+        self.vdisplay_layout_request("vdisplay-recover".into());
+    }
+
+    fn vdisplay_layout_request(&self, request: String) {
         if self.sh.vdisplay_busy.swap(true, Ordering::SeqCst) {
             return;
         }
         let b = self.clone();
         b.sh.changed();
-        let _ = std::thread::Builder::new().name("vdisplay-close".into()).spawn(move || {
+        if let Err(e) = std::thread::Builder::new().name("vdisplay-layout".into()).spawn(move || {
             b.sh.snap_gen.fetch_add(1, Ordering::SeqCst);
-            if let Err(e) = b.sh.request(&format!("vdisplay-close\t{id}")) {
+            if let Err(e) = b.sh.request(&request) {
                 b.sh.note(Tone::Err, format!("{e:#}"));
             }
             b.sh.vdisplay_busy.store(false, Ordering::SeqCst);
             b.refresh();
-        });
+        }) {
+            self.sh.vdisplay_busy.store(false, Ordering::SeqCst);
+            self.sh.note(Tone::Err, e.to_string());
+        }
     }
 
     pub fn vdisplay_driver(&self, install: bool, service_running: bool) {
@@ -1637,6 +1653,12 @@ mod tests {
         assert!(snap.devs[0].phone);
         assert!(!snap.devs[1].phone);
         assert!(!snap.devs[2].phone);
+    }
+
+    #[test]
+    fn recovery_action_requires_pending_layout() {
+        assert!(!parse_snap("").0.vdisplay_recovery);
+        assert!(parse_snap("vdisplay-recovery\n").0.vdisplay_recovery);
     }
 
     #[test]

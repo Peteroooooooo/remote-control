@@ -78,6 +78,7 @@ pub struct PipeConfig {
 }
 
 pub struct PipeShared {
+    pub output: Arc<crate::video_tx::OutputFence>,
     pub want_key: Arc<AtomicBool>,
     pub stop: AtomicBool,
     /// The captured display in desktop pixels, for mapping input.
@@ -112,6 +113,7 @@ pub struct PipeShared {
 impl Default for PipeShared {
     fn default() -> Self {
         Self {
+            output: Default::default(),
             want_key: Arc::new(AtomicBool::new(false)),
             stop: AtomicBool::new(false),
             display: Mutex::new(RECT::default()),
@@ -584,8 +586,12 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
     let mut parked: Option<crate::wgc::Agent> = None;
     let mut result = Ok(());
     let mut primary_unavail_retries: u8 = 0;
+    let mut previous = sh.output.generation();
     while !sh.stop.load(Ordering::Relaxed) {
-        match run_once(cfg, &tx, &sh, &info, &mut quirks, &mut auto, &mut cached_gpu, &mut parked) {
+        let generation = sh.output.generation();
+        if generation != previous { parked = None; previous = generation; }
+        match run_once(cfg, &tx, &sh, &info, &mut quirks, &mut auto, &mut cached_gpu, &mut parked, generation) {
+            _ if !sh.output.permits(generation) => { primary_unavail_retries = 0; }
             Ok(()) => {
                 last_err.clear();
                 primary_unavail_retries = 0;
@@ -1135,7 +1141,15 @@ fn run_once(
     auto: &mut AutoSize,
     cached_gpu: &mut Option<Gpu>,
     parked: &mut Option<crate::wgc::Agent>,
+    generation: u64,
 ) -> Result<()> {
+    if !sh.output.permits(generation) {
+        let (lock, cv) = &sh.pause_wake;
+        let _ = cv.wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(1), |_| {
+            sh.output.generation() == generation && !sh.stop.load(Ordering::Relaxed)
+        });
+        return Ok(());
+    }
     // Service mode: capture the desktop that is shown now (see desktop.rs).
     let desktop = crate::desktop::follow()?;
     let (output, rect, bind_receipt) = crate::monitors::open_with_gpu(&sh.monitors, cached_gpu)?;
@@ -1201,12 +1215,12 @@ fn run_once(
     if let Some(bound) = bind_receipt && !sh.monitors.confirm_handoff(&bound, &display_name)? {
         return Ok(());
     }
-    while !sh.stop.load(Ordering::Relaxed) {
-        if let Next::Capture = stream(cfg, tx, sh, info, quirks, auto, gpu, &mut cap, desktop.as_deref(), &display_name)? {
+    while !sh.stop.load(Ordering::Relaxed) && sh.output.permits(generation) {
+        if let Next::Capture = stream(cfg, tx, sh, info, quirks, auto, gpu, &mut cap, desktop.as_deref(), &display_name, generation)? {
             break;
         }
     }
-    *parked = cap.into_agent();
+    *parked = if sh.output.permits(generation) { cap.into_agent() } else { None };
     Ok(())
 }
 
@@ -1235,6 +1249,7 @@ fn stream(
     cap: &mut Capture,
     desktop: Option<&str>,
     display_name: &str,
+    generation: u64,
 ) -> Result<Next> {
     let (cw, ch) = cap.upright_size();
     let mut quality = {
@@ -1414,6 +1429,7 @@ fn stream(
     let mut desktop_checked = Instant::now();
     let mut verify_on_resume = true;
     while !sh.stop.load(Ordering::Relaxed) {
+        if !sh.output.permits(generation) { return Ok(Next::Capture); }
         // The viewer picked another display: at once, not at the next 200 ms check.
         if crate::monitors::switch_pending(&sh.monitors) {
             return Ok(Next::Capture);
@@ -1898,7 +1914,7 @@ fn stream(
         }
         let hevc = enc.format == Codec::Hevc;
         let hdr = FrameHeader { key: e.key, hevc, yuv444: enc.yuv444, width: w as u16, height: h as u16, host_us };
-        let f = tx.submit(hdr, &e.data, frame_meta.normal, budget, host_us, encode_us);
+        let f = tx.submit(generation, hdr, &e.data, frame_meta.normal, budget, host_us, encode_us);
         if crate::trace::on() {
             // The encoder hands frames out in order, one in flight, so the
             // start time belongs to this frame unless it came late (rare).

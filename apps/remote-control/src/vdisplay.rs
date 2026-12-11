@@ -28,17 +28,16 @@ use sha2::{Digest, Sha256};
 use windows::{
     Win32::{
         Devices::Display::{
-            DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
-            DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_MODE_INFO,
+            DISPLAYCONFIG_DEVICE_INFO_HEADER,
+            DISPLAYCONFIG_MODE_INFO,
             DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO,
-            DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TOPOLOGY_CLONE,
-            DISPLAYCONFIG_TOPOLOGY_ID, DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo,
-            GetDisplayConfigBufferSizes, QDC_ALL_PATHS, QDC_DATABASE_CURRENT, QDC_ONLY_ACTIVE_PATHS,
-            QDC_VIRTUAL_MODE_AWARE, QueryDisplayConfig, SDC_ALLOW_CHANGES, SDC_APPLY,
+            DisplayConfigGetDeviceInfo,
+            QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS,
+            QDC_VIRTUAL_MODE_AWARE, SDC_ALLOW_CHANGES, SDC_APPLY,
             SDC_SAVE_TO_DATABASE, SDC_TOPOLOGY_EXTEND, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
-            SET_DISPLAY_CONFIG_FLAGS, SetDisplayConfig,
+            SET_DISPLAY_CONFIG_FLAGS,
         },
-        Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LUID, POINTL, RECT},
+        Foundation::{ERROR_SUCCESS, LUID, POINTL, RECT},
         Graphics::Gdi::{
             CDS_NORESET, CDS_SET_PRIMARY, CDS_TYPE, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW,
             DEVMODEW, DISP_CHANGE_SUCCESSFUL, DISPLAYCONFIG_PATH_ACTIVE,
@@ -50,7 +49,9 @@ use windows::{
     core::{GUID, HSTRING, PCWSTR},
 };
 
-use crate::{log, store, vdisplay_driver};
+use crate::{log, store, vdisplay_driver, ccd::{self, DpiApply, apply_monitor_dpi, current_topology_is_clone,
+    normalize_topology_positions, query_display_config_raw, query_monitor_dpi, query_monitor_dpi_info,
+    query_supplied_topology, same_luid, set_monitor_dpi, snap_dpi}};
 
 pub const MAX_VIRTUAL_DISPLAYS: usize = 4;
 pub const MIN_LONG_SIDE: u16 = 1280;
@@ -74,11 +75,6 @@ const IOCTL_SUDO_ADD: u32 = (0x22 << 16) | (0x800 << 2);
 const IOCTL_SUDO_REMOVE: u32 = (0x22 << 16) | (0x801 << 2);
 const IOCTL_SUDO_PING: u32 = (0x22 << 16) | (0x888 << 2);
 
-// Undocumented DisplayConfig DPI packets used by Windows Settings.
-const DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE: i32 = -3;
-const DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE: i32 = -4;
-use crate::proto::DPI_SCALE_STEPS;
-
 #[repr(C)]
 struct SudoAddParams {
     width: u32,
@@ -99,20 +95,6 @@ struct SudoAddOut {
 #[repr(C)]
 struct SudoRemoveParams {
     monitor_guid: GUID,
-}
-
-#[repr(C)]
-struct DisplayConfigDpiGet {
-    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
-    min_scale_rel: i32,
-    cur_scale_rel: i32,
-    max_scale_rel: i32,
-}
-
-#[repr(C)]
-struct DisplayConfigDpiSet {
-    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
-    scale_rel: i32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -383,14 +365,6 @@ fn serial_from_guid(g: &GUID) -> [u8; 14] {
     buf
 }
 
-fn snap_dpi(target: u16) -> u16 {
-    DPI_SCALE_STEPS
-        .iter()
-        .copied()
-        .min_by_key(|&v| v.abs_diff(target))
-        .unwrap_or(100)
-}
-
 struct State {
     displays: Vec<VirtualDisplayInfo>,
     // Driver acknowledged removal; keep the slot reserved pending Windows' topology update.
@@ -473,7 +447,7 @@ struct ManagerInner {
     on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Optional gate returning `false` while background display reconciliation
     /// must not run (e.g. while privacy screen is active with physical monitors off).
-    reconcile_guard: Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
+    display_gate: Mutex<Option<std::sync::Weak<crate::privacy::Inner>>>,
     stop: AtomicBool,
     /// Wakes the watchdog when a display is added or on shutdown.
     wake: std::sync::Condvar,
@@ -524,7 +498,7 @@ impl VirtualDisplayManager {
                 driver_probe_cache: None,
             }),
             on_change: Mutex::new(on_change),
-            reconcile_guard: Mutex::new(None),
+            display_gate: Mutex::new(None),
             stop: AtomicBool::new(false),
             wake: std::sync::Condvar::new(),
             watchdog: Mutex::new(None),
@@ -538,19 +512,17 @@ impl VirtualDisplayManager {
         *self.inner.on_change.lock().unwrap() = Some(cb);
     }
 
-    /// Installs a predicate that must return `true` before background
-    /// reconciliation may mutate Windows display topology.
-    pub fn set_reconcile_guard(&self, guard: Arc<dyn Fn() -> bool + Send + Sync>) {
-        *self.inner.reconcile_guard.lock().unwrap() = Some(guard);
+    pub(crate) fn bind_display_gate(&self, gate: std::sync::Weak<crate::privacy::Inner>) {
+        *self.inner.display_gate.lock().unwrap() = Some(gate);
     }
 
-    fn can_reconcile(&self) -> bool {
-        self.inner
-            .reconcile_guard
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_none_or(|g| g())
+    fn background<T>(&self, expired: Option<&str>, op: impl FnOnce(bool) -> Result<T>) -> Result<Option<T>> {
+        // Never take the privacy operation lock while holding the driver lock.
+        let gate = self.inner.display_gate.lock().unwrap().clone();
+        match gate {
+            None => op(false).map(Some),
+            Some(gate) => crate::privacy::PrivacyController::background(&gate, self, expired, op),
+        }
     }
 
     fn notify(&self) {
@@ -652,22 +624,21 @@ impl VirtualDisplayManager {
 
     /// Restores all persistent displays saved in `vdisplays.txt` if the driver is installed.
     pub fn restore_persistent(&self) {
-        if !vdisplay_driver::driver_installed() {
-            return;
-        }
-        let saved = {
-            let st = self.inner.state.lock().unwrap();
-            st.config.displays.clone()
-        };
-        if saved.is_empty() {
-            return;
-        }
-        log!("vdisplay: restoring {} persistent virtual display(s)", saved.len());
-        for d in saved {
-            if let Err(e) = self.create_persistent(Some(d.slot), d.width, d.height, d.hz, d.dpi_percent) {
-                log!("vdisplay: failed to restore persistent slot {}: {e:#}", d.slot);
+        if let Err(e) = self.background(None, |_| {
+            if !vdisplay_driver::driver_installed() { return Ok(()); }
+            let saved = {
+                let st = self.inner.state.lock().unwrap();
+                st.config.displays.clone()
+            };
+            if saved.is_empty() { return Ok(()); }
+            log!("vdisplay: restoring {} persistent virtual display(s)", saved.len());
+            for d in saved {
+                if let Err(e) = self.create_persistent(Some(d.slot), d.width, d.height, d.hz, d.dpi_percent, true) {
+                    log!("vdisplay: failed to restore persistent slot {}: {e:#}", d.slot);
+                }
             }
-        }
+            Ok(())
+        }) { log!("vdisplay: persistent restore: {e:#}"); }
     }
 
     /// The driver's state. `fresh` probes the driver now (before acting on
@@ -769,25 +740,22 @@ impl VirtualDisplayManager {
     /// - Re-attaches missing or CCD-inactive `Persistent` displays from `vdisplays.txt`
     ///   without discarding their saved config if a transient attach attempt fails.
     ///
-    /// Skipped immediately when `reconcile_guard` returns `false` (e.g. while privacy
-    /// screen is active or transitioning) so background recovery can never wake physical
+    /// Skipped while the display controller is private or busy, so recovery cannot wake physical
     /// displays or overwrite Windows' persistent CCD database with a physical-off topology.
     pub fn reconcile_displays(&self) -> Result<ReconcileReport> {
-        self.reconcile_displays_inner(false, true)
+        Ok(self.background(None, |_| self.reconcile_displays_inner(true, true))?
+            .unwrap_or(ReconcileReport { skipped: true, ..Default::default() }))
     }
 
     /// Reconciles displays on behalf of `PrivacyController::enable` (which already holds
     /// its own transition lock before disabling physical displays, so it bypasses the
     /// background privacy guard while still serializing on `self.inner.op_lock`).
     pub(crate) fn reconcile_displays_now(&self, persist_topology: bool) -> Result<ReconcileReport> {
-        self.reconcile_displays_inner(true, persist_topology)
+        self.reconcile_displays_inner(!persist_topology, persist_topology)
     }
 
-    fn reconcile_displays_inner(&self, bypass_guard: bool, persist_topology: bool) -> Result<ReconcileReport> {
+    fn reconcile_displays_inner(&self, explicit_attach: bool, persist_topology: bool) -> Result<ReconcileReport> {
         let _op = self.inner.op_lock.lock().unwrap();
-        if !bypass_guard && !self.can_reconcile() {
-            return Ok(ReconcileReport { skipped: true, ..Default::default() });
-        }
         if !vdisplay_driver::driver_installed() {
             return Ok(ReconcileReport::default());
         }
@@ -847,10 +815,6 @@ impl VirtualDisplayManager {
         }
 
         for saved in plan.restore_persistent {
-            if !bypass_guard && !self.can_reconcile() {
-                report.skipped = true;
-                break;
-            }
             let guid = derive_persistent_guid(&self.inner.host_id, saved.slot);
             log!(
                 "vdisplay: reconcile restoring persistent slot {} ({}x{}@{}Hz)",
@@ -860,7 +824,7 @@ impl VirtualDisplayManager {
                 saved.hz
             );
             let mut attach_guard = AttachGuard::enter(&self.inner.state);
-            match attach_sudo_display(&self.list(), saved.width, saved.height, saved.hz, saved.dpi_percent, guid, !persist_topology || self.can_reconcile(), persist_topology, None, Some(&mut attach_guard)) {
+            match attach_sudo_display(&self.list(), saved.width, saved.height, saved.hz, saved.dpi_percent, guid, explicit_attach, persist_topology, None, Some(&mut attach_guard)) {
                 Ok(hw) => {
                     let info = VirtualDisplayInfo {
                         slot: saved.slot,
@@ -952,9 +916,9 @@ impl VirtualDisplayManager {
     }
 
     /// Creates a locally owned persistent virtual display (Settings page / CLI).
-    pub fn add_persistent(&self, width: u16, height: u16, hz: u16) -> Result<VirtualDisplayInfo> {
+    pub fn add_persistent(&self, width: u16, height: u16, hz: u16, persist_topology: bool) -> Result<VirtualDisplayInfo> {
         let (w, h, hz) = validate_spec(width, height, hz)?;
-        self.create_persistent(None, w, h, hz, 0)
+        self.create_persistent(None, w, h, hz, 0, persist_topology)
     }
 
     fn create_persistent(
@@ -964,6 +928,7 @@ impl VirtualDisplayManager {
         h: u16,
         hz: u16,
         dpi_percent: u16,
+        persist_topology: bool,
     ) -> Result<VirtualDisplayInfo> {
         let _op = self.inner.op_lock.lock().unwrap();
         if !vdisplay_driver::driver_installed() {
@@ -979,7 +944,7 @@ impl VirtualDisplayManager {
 
         let guid = derive_persistent_guid(&self.inner.host_id, slot);
         let mut attach_guard = AttachGuard::enter(&self.inner.state);
-        let hw = attach_sudo_display(&self.list(), w, h, hz, dpi_percent, guid, true, true, None, Some(&mut attach_guard))?;
+        let hw = attach_sudo_display(&self.list(), w, h, hz, dpi_percent, guid, true, persist_topology, None, Some(&mut attach_guard))?;
         let info = VirtualDisplayInfo {
             slot,
             id: guid_to_string(&guid),
@@ -1169,36 +1134,20 @@ impl VirtualDisplayManager {
     }
 
     fn close_if_grace_expired(&self, id: &str, deadline: Instant) -> Result<()> {
-        let _op = self.inner.op_lock.lock().unwrap();
-        // Reconnect, another disconnect, or a replacement may have invalidated the
-        // watchdog's snapshot while it was pinging/reconciling. Never close by ID alone.
-        if self.inner.state.lock().unwrap().displays.iter()
-            .any(|d| d.id == id && d.expires_at == Some(deadline))
-        {
-            log!("vdisplay: grace period expired, removing virtual display {id}");
-            self.close_by_id_locked(id)?;
-        }
+        self.background(Some(id), |private| {
+            let _op = self.inner.op_lock.lock().unwrap();
+            if self.inner.state.lock().unwrap().displays.iter().any(|d| d.id == id && d.expires_at == Some(deadline)) {
+                self.close_by_id_if_present_locked_with_icons(id, None, private)?;
+            }
+            Ok(())
+        })?;
         Ok(())
-    }
-
-    pub fn close_by_id(&self, id: &str) -> Result<VirtualDisplayInfo> {
-        let _op = self.inner.op_lock.lock().unwrap();
-        self.close_by_id_locked(id)
     }
 
     pub fn close_by_id_if_present(&self, id: &str, private: bool) -> Result<Option<VirtualDisplayInfo>> {
         let pre_icons = capture_icons_if_user_desktop();
         let _op = self.inner.op_lock.lock().unwrap();
         self.close_by_id_if_present_locked_with_icons(id, Some(pre_icons), private)
-    }
-
-    fn close_by_id_locked(&self, id: &str) -> Result<VirtualDisplayInfo> {
-        self.close_by_id_if_present_locked(id)?
-            .with_context(|| format!("虚拟屏不存在: {id}"))
-    }
-
-    fn close_by_id_if_present_locked(&self, id: &str) -> Result<Option<VirtualDisplayInfo>> {
-        self.close_by_id_if_present_locked_with_icons(id, None, !self.can_reconcile())
     }
 
     fn close_by_id_if_present_locked_with_icons(
@@ -1284,6 +1233,7 @@ impl VirtualDisplayManager {
         peer_name: &str,
         requested: &[crate::proto::VdisplaySpec],
         should_cancel: impl Fn() -> bool,
+        mut create: impl FnMut(crate::proto::VdisplaySpec) -> Result<VirtualDisplayInfo>,
     ) -> RestoreOutcome {
         let req = &requested[..requested.len().min(crate::proto::MAX_REMEMBERED_VDISPLAYS)];
         if req.is_empty() {
@@ -1307,7 +1257,7 @@ impl VirtualDisplayManager {
                 log!("vdisplay: cancelled remaining remembered restore for {peer_name} after disconnect");
                 break;
             }
-            match self.add_remote(peer_id, peer_name, DisplayKind::Temporary, spec.width, spec.height, spec.hz, spec.dpi_percent) {
+            match create(spec) {
                 Ok(info) => {
                     let mut entry = memory_entry_from_info(&info);
                     entry.saved_index = Some(idx);
@@ -1410,21 +1360,18 @@ impl VirtualDisplayManager {
 
     /// Deletes all `Auto` displays immediately (called when a physical display attaches).
     pub fn remove_auto_displays(&self) -> usize {
-        let ids: Vec<String> = {
-            let st = self.inner.state.lock().unwrap();
-            st.displays
-                .iter()
-                .filter(|d| d.kind == DisplayKind::Auto)
-                .map(|d| d.id.clone())
-                .collect()
-        };
-        let mut removed = 0usize;
-        for id in ids {
-            if self.close_by_id(&id).is_ok() {
-                removed += 1;
+        self.background(None, |_| {
+            let ids: Vec<_> = self.list().into_iter().filter(|d| d.kind == DisplayKind::Auto).map(|d| d.id).collect();
+            let mut removed = 0;
+            for id in ids {
+                match self.close_by_id_if_present(&id, false) {
+                    Ok(Some(_)) => removed += 1,
+                    Ok(None) => {}
+                    Err(e) => log!("vdisplay: could not remove automatic display {id}: {e:#}"),
+                }
             }
-        }
-        removed
+            Ok(removed)
+        }).unwrap_or_else(|e| { log!("vdisplay: remove auto displays: {e:#}"); None }).unwrap_or(0)
     }
 
     /// Closes every active virtual display. When `clear_persistent_config` is true
@@ -1930,7 +1877,7 @@ fn attach_sudo_display(
             // QDC_ALL_PATHS so we bypass stale Extend database entries and avoid
             // waking unrelated disabled physical panels.
             let _ = sudo_ping();
-            let activated = activate_inactive_target(out.adapter_luid, out.target_id);
+            let activated = activate_inactive_target(out.adapter_luid, out.target_id, true);
             let _ = sudo_ping();
             let maybe = if activated {
                 wait_for_target_path(out.adapter_luid, out.target_id, Duration::from_millis(1500))
@@ -1947,11 +1894,9 @@ fn attach_sudo_display(
                         "vdisplay: target {} did not appear active; falling back to Extend topology",
                         out.target_id
                     );
-                    unsafe {
-                        let rc = SetDisplayConfig(None, None, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
-                        if rc != ERROR_SUCCESS.0 as i32 {
-                            log!("vdisplay: SetDisplayConfig(SDC_TOPOLOGY_EXTEND) returned {rc}");
-                        }
+                    let rc = ccd::set_display_config(None, None, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
+                    if rc != ERROR_SUCCESS.0 as i32 {
+                        log!("vdisplay: SetDisplayConfig(SDC_TOPOLOGY_EXTEND) returned {rc}");
                     }
                     let _ = sudo_ping();
                     match wait_for_target_path(out.adapter_luid, out.target_id, Duration::from_secs(3)) {
@@ -1982,7 +1927,7 @@ fn attach_sudo_display(
                 path.target_id,
                 path.device_name
             );
-            let rc = unsafe { SetDisplayConfig(None, None, SDC_TOPOLOGY_EXTEND | SDC_APPLY) };
+            let rc = ccd::set_display_config(None, None, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
             if rc != ERROR_SUCCESS.0 as i32 {
                 log!("vdisplay: SetDisplayConfig(SDC_TOPOLOGY_EXTEND) returned {rc}");
             }
@@ -2243,10 +2188,6 @@ struct BeforeDisplay {
     mode: Option<DisplayModeInfo>,
 }
 
-fn same_luid(a: LUID, b: LUID) -> bool {
-    a.LowPart == b.LowPart && a.HighPart == b.HighPart
-}
-
 #[derive(Clone, Copy)]
 struct RetainedOutput { key: TargetKey, managed: bool }
 
@@ -2296,7 +2237,7 @@ impl CloseLayout {
         // Normal machines have no connected-but-disabled monitors to accidentally light.
         if !guard.dormant.is_empty() {
             normalize_topology_positions(&keep, &mut modes);
-            let rc = unsafe { SetDisplayConfig(Some(&keep), Some(&modes), SDC_APPLY | flags) };
+            let rc = ccd::set_display_config(Some(&keep), Some(&modes), SDC_APPLY | flags);
             guard.detached = rc == ERROR_SUCCESS.0 as i32;
             if !guard.detached { log!("vdisplay: targeted pre-detach unavailable ({rc}); checking layout after driver removal"); }
         }
@@ -2333,7 +2274,7 @@ impl CloseLayout {
                 }
                 active.retain(|p| !self.dormant.contains(&path_key(p)));
                 normalize_topology_positions(&active, &mut modes);
-                let mut rc = unsafe { SetDisplayConfig(Some(&active), Some(&modes), SDC_APPLY | flags) };
+                let mut rc = ccd::set_display_config(Some(&active), Some(&modes), SDC_APPLY | flags);
                 if rc != ERROR_SUCCESS.0 as i32 {
                     // Virtual-mode/VRR flags cannot always be combined with SDC_ALLOW_CHANGES or
                     // may be rejected after a topology shift; fall back to a plain active snapshot
@@ -2342,13 +2283,11 @@ impl CloseLayout {
                         plain_active.retain(|p| !self.dormant.contains(&path_key(p)));
                         if plain_active.iter().any(|p| self.retained.iter().any(|k| k.key == path_key(p))) {
                             normalize_topology_positions(&plain_active, &mut plain_modes);
-                            let fallback_rc = unsafe {
-                                SetDisplayConfig(
+                            let fallback_rc = ccd::set_display_config(
                                     Some(&plain_active),
                                     Some(&plain_modes),
                                     SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
-                                )
-                            };
+                                );
                             if fallback_rc != ERROR_SUCCESS.0 as i32 {
                                 log!("vdisplay: close-layout fallback failed (primary={rc}, fallback={fallback_rc})");
                             }
@@ -2373,129 +2312,6 @@ impl CloseLayout {
     }
 }
 
-fn source_mode_index(p: &DISPLAYCONFIG_PATH_INFO) -> usize {
-    let raw = unsafe { p.sourceInfo.Anonymous.modeInfoIdx };
-    if (p.flags & windows::Win32::Graphics::Gdi::DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE) != 0 {
-        (raw >> 16) as usize
-    } else {
-        raw as usize
-    }
-}
-
-/// Ensure remaining active paths form a contiguous desktop with one source anchored at `(0, 0)`.
-/// Dropping a primary or middle monitor (such as a woken physical screen under privacy mode)
-/// otherwise leaves non-origin or disconnected `sourceMode.position`s, which `SetDisplayConfig`
-/// rejects with `ERROR_INVALID_PARAMETER` (87).
-fn normalize_topology_positions(
-    paths: &[DISPLAYCONFIG_PATH_INFO],
-    modes: &mut [DISPLAYCONFIG_MODE_INFO],
-) {
-    let mut idxs: Vec<usize> = Vec::new();
-    for p in paths {
-        let idx = source_mode_index(p);
-        if idx < modes.len()
-            && modes[idx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
-            && !idxs.contains(&idx)
-        {
-            idxs.push(idx);
-        }
-    }
-    if idxs.is_empty() {
-        return;
-    }
-    let rect_of = |modes: &[DISPLAYCONFIG_MODE_INFO], idx: usize| -> (i32, i32, u32, u32) {
-        let s = unsafe { modes[idx].Anonymous.sourceMode };
-        (s.position.x, s.position.y, s.width, s.height)
-    };
-    let touch = |a: (i32, i32, u32, u32), b: (i32, i32, u32, u32)| -> bool {
-        let (ax1, ay1, ax2, ay2) = (a.0 as i64, a.1 as i64, a.0 as i64 + a.2 as i64, a.1 as i64 + a.3 as i64);
-        let (bx1, by1, bx2, by2) = (b.0 as i64, b.1 as i64, b.0 as i64 + b.2 as i64, b.1 as i64 + b.3 as i64);
-        let x_overlap = ax1.max(bx1) < ax2.min(bx2);
-        let y_overlap = ay1.max(by1) < ay2.min(by2);
-        let x_touch = ax1.max(bx1) <= ax2.min(bx2);
-        let y_touch = ay1.max(by1) <= ay2.min(by2);
-        (x_touch && y_overlap) || (y_touch && x_overlap)
-    };
-    if idxs.len() > 1 {
-        for _ in 0..idxs.len() {
-            let mut comp = vec![false; idxs.len()];
-            let mut stack = vec![0usize];
-            comp[0] = true;
-            while let Some(u) = stack.pop() {
-                let ru = rect_of(modes, idxs[u]);
-                for v in 0..idxs.len() {
-                    if !comp[v] && touch(ru, rect_of(modes, idxs[v])) {
-                        comp[v] = true;
-                        stack.push(v);
-                    }
-                }
-            }
-            if comp.iter().all(|&c| c) {
-                break;
-            }
-            let mut best: Option<(i64, usize, i32, i32)> = None;
-            for u in 0..idxs.len() {
-                if !comp[u] { continue; }
-                let a = rect_of(modes, idxs[u]);
-                let (ax1, ay1, ax2, ay2) = (a.0 as i64, a.1 as i64, a.0 as i64 + a.2 as i64, a.1 as i64 + a.3 as i64);
-                for v in 0..idxs.len() {
-                    if comp[v] { continue; }
-                    let b = rect_of(modes, idxs[v]);
-                    let (bx1, by1, bx2, by2) = (b.0 as i64, b.1 as i64, b.0 as i64 + b.2 as i64, b.1 as i64 + b.3 as i64);
-                    let mut dx = if bx1 > ax2 { ax2 - bx1 } else if bx2 < ax1 { ax1 - bx2 } else { 0 };
-                    let mut dy = if by1 > ay2 { ay2 - by1 } else if by2 < ay1 { ay1 - by2 } else { 0 };
-                    let shifted = ((b.0 as i64 + dx) as i32, (b.1 as i64 + dy) as i32, b.2, b.3);
-                    if !touch(a, shifted) {
-                        if dx != 0 || ax1 == bx2 || ax2 == bx1 {
-                            dy = ay1 - by1;
-                        } else {
-                            dx = ax1 - bx1;
-                        }
-                    }
-                    let dist = dx.abs() + dy.abs();
-                    if best.is_none_or(|(d, _, _, _)| dist < d) {
-                        best = Some((dist, v, dx as i32, dy as i32));
-                    }
-                }
-            }
-            let Some((_, seed, dx, dy)) = best else { break; };
-            let mut move_set = vec![false; idxs.len()];
-            let mut mstack = vec![seed];
-            move_set[seed] = true;
-            while let Some(u) = mstack.pop() {
-                let ru = rect_of(modes, idxs[u]);
-                for v in 0..idxs.len() {
-                    if !comp[v] && !move_set[v] && touch(ru, rect_of(modes, idxs[v])) {
-                        move_set[v] = true;
-                        mstack.push(v);
-                    }
-                }
-            }
-            for (i, &mv) in move_set.iter().enumerate() {
-                if mv {
-                    unsafe {
-                        modes[idxs[i]].Anonymous.sourceMode.position.x += dx;
-                        modes[idxs[i]].Anonymous.sourceMode.position.y += dy;
-                    }
-                }
-            }
-        }
-    }
-    let has_origin = idxs.iter().any(|&idx| {
-        let p = unsafe { modes[idx].Anonymous.sourceMode.position };
-        p.x == 0 && p.y == 0
-    });
-    if !has_origin {
-        let anchor = unsafe { modes[idxs[0]].Anonymous.sourceMode.position };
-        for &idx in &idxs {
-            unsafe {
-                modes[idx].Anonymous.sourceMode.position.x -= anchor.x;
-                modes[idx].Anonymous.sourceMode.position.y -= anchor.y;
-            }
-        }
-    }
-}
-
 fn snapshot_active_displays(managed: &[VirtualDisplayInfo], private: bool) -> Result<(Vec<BeforeDisplay>, Vec<RetainedOutput>)> {
     let (paths, _) = query_display_config_raw(QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE)?;
     let mut retained = Vec::new();
@@ -2515,62 +2331,6 @@ fn snapshot_active_displays(managed: &[VirtualDisplayInfo], private: bool) -> Re
         BeforeDisplay { path, mode }
     }).collect();
     Ok((before, retained))
-}
-
-fn query_display_config_win32(
-    flags: windows::Win32::Devices::Display::QUERY_DISPLAY_CONFIG_FLAGS,
-) -> std::result::Result<
-    (Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>),
-    (&'static str, windows::Win32::Foundation::WIN32_ERROR),
-> {
-    unsafe {
-        for _ in 0..4 {
-            let mut path_count = 0u32;
-            let mut mode_count = 0u32;
-            let rc = GetDisplayConfigBufferSizes(flags, &mut path_count, &mut mode_count);
-            if rc != ERROR_SUCCESS {
-                return Err(("GetDisplayConfigBufferSizes", rc));
-            }
-            if path_count == 0 {
-                return Ok((Vec::new(), Vec::new()));
-            }
-            // QueryDisplayConfig rejects a 0-element mode buffer with ERROR_INVALID_PARAMETER (87)
-            // even on headless setups where inactive paths report 0 modes.
-            let mode_alloc = mode_count.max(1);
-            mode_count = mode_alloc;
-            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
-            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_alloc as usize];
-            let rc = QueryDisplayConfig(
-                flags,
-                &mut path_count,
-                paths.as_mut_ptr(),
-                &mut mode_count,
-                modes.as_mut_ptr(),
-                None,
-            );
-            if rc == ERROR_SUCCESS {
-                paths.truncate(path_count as usize);
-                modes.truncate(mode_count as usize);
-                return Ok((paths, modes));
-            }
-            if rc != ERROR_INSUFFICIENT_BUFFER {
-                return Err(("QueryDisplayConfig", rc));
-            }
-        }
-        Err(("QueryDisplayConfig", ERROR_INSUFFICIENT_BUFFER))
-    }
-}
-
-fn query_display_config_raw(
-    flags: windows::Win32::Devices::Display::QUERY_DISPLAY_CONFIG_FLAGS,
-) -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
-    query_display_config_win32(flags).map_err(|(api, rc)| {
-        if rc == ERROR_INSUFFICIENT_BUFFER {
-            anyhow::anyhow!("{api} failed: ERROR_INSUFFICIENT_BUFFER after retries")
-        } else {
-            anyhow::anyhow!("{api} failed: {rc:?}")
-        }
-    })
 }
 
 // Success means Windows accepted the request, not that the target actually extended.
@@ -2632,79 +2392,20 @@ fn free_source_plan(
     Ok(keep)
 }
 
-fn supplied_topology_candidates(
-    base_qdc: windows::Win32::Devices::Display::QUERY_DISPLAY_CONFIG_FLAGS,
-) -> [(windows::Win32::Devices::Display::QUERY_DISPLAY_CONFIG_FLAGS, SET_DISPLAY_CONFIG_FLAGS); 3] {
-    use windows::Win32::Devices::Display::{
-        QDC_VIRTUAL_REFRESH_RATE_AWARE, SDC_VIRTUAL_MODE_AWARE, SDC_VIRTUAL_REFRESH_RATE_AWARE,
-    };
-    [
-        (
-            base_qdc | QDC_VIRTUAL_MODE_AWARE | QDC_VIRTUAL_REFRESH_RATE_AWARE,
-            SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VIRTUAL_MODE_AWARE | SDC_VIRTUAL_REFRESH_RATE_AWARE,
-        ),
-        (
-            base_qdc | QDC_VIRTUAL_MODE_AWARE,
-            SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VIRTUAL_MODE_AWARE,
-        ),
-        (base_qdc, SDC_USE_SUPPLIED_DISPLAY_CONFIG),
-    ]
-}
-
-fn query_supplied_topology_with<T>(
-    base_qdc: windows::Win32::Devices::Display::QUERY_DISPLAY_CONFIG_FLAGS,
-    mut query_fn: impl FnMut(
-        windows::Win32::Devices::Display::QUERY_DISPLAY_CONFIG_FLAGS,
-    ) -> std::result::Result<T, (&'static str, windows::Win32::Foundation::WIN32_ERROR)>,
-) -> Result<(T, SET_DISPLAY_CONFIG_FLAGS)> {
-    use windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED};
-    // Probe with the real QueryDisplayConfig call: GetDisplayConfigBufferSizes silently ignores
-    // unrecognized modifier bits (e.g. Windows 11's QDC_VIRTUAL_REFRESH_RATE_AWARE on Windows 10),
-    // which would otherwise cause QueryDisplayConfig to fail with ERROR_INVALID_PARAMETER (87).
-    let candidates = supplied_topology_candidates(base_qdc);
-    let mut last_err = None;
-    for (idx, (qdc, sdc)) in candidates.into_iter().enumerate() {
-        match query_fn(qdc) {
-            Ok(data) => return Ok((data, sdc)),
-            Err((api, rc))
-                if idx + 1 < 3
-                    && (rc == ERROR_INVALID_PARAMETER || rc == ERROR_NOT_SUPPORTED) =>
-            {
-                last_err = Some((api, rc));
-            }
-            Err((api, rc)) => {
-                if rc == ERROR_INSUFFICIENT_BUFFER {
-                    bail!("{api} failed: ERROR_INSUFFICIENT_BUFFER after retries");
-                }
-                bail!("{api} failed: {rc:?}");
-            }
-        }
-    }
-    let (api, rc) = last_err.unwrap();
-    bail!("{api} failed: {rc:?}")
-}
-
-fn query_supplied_topology(
-    base_qdc: windows::Win32::Devices::Display::QUERY_DISPLAY_CONFIG_FLAGS,
-) -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>, SET_DISPLAY_CONFIG_FLAGS)> {
-    let ((paths, modes), flags) = query_supplied_topology_with(base_qdc, query_display_config_win32)?;
-    Ok((paths, modes, flags))
-}
-
 fn retry_clone_on_free_source(before: &[BeforeDisplay], out: &SudoAddOut) -> Result<()> {
     use windows::Win32::Devices::Display::SDC_VALIDATE;
     let (all, modes, flags) = query_supplied_topology(QDC_ALL_PATHS)?;
     let plan = free_source_plan(&all, &modes, before, out)?;
     let _ = sudo_ping();
     for (step, action) in [("validate", SDC_VALIDATE), ("apply", SDC_APPLY)] {
-        let rc = unsafe { SetDisplayConfig(Some(&plan), Some(&modes), flags | action) };
+        let rc = ccd::set_display_config(Some(&plan), Some(&modes), flags | action);
         if rc != ERROR_SUCCESS.0 as i32 { bail!("temporary independent path {step} returned Windows {rc}"); }
     }
     log!("vdisplay: explicitly attached target {} on free source {}", out.target_id, plan.last().unwrap().sourceInfo.id);
     Ok(())
 }
 
-pub(crate) fn activate_inactive_target(adapter_luid: LUID, target_id: u32) -> bool {
+pub(crate) fn activate_inactive_target(adapter_luid: LUID, target_id: u32, allow_changes: bool) -> bool {
     let Ok((all_paths, modes)) = query_display_config_raw(QDC_ALL_PATHS) else {
         return false;
     };
@@ -2737,13 +2438,9 @@ pub(crate) fn activate_inactive_target(adapter_luid: LUID, target_id: u32) -> bo
     chosen.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
     active_paths.push(chosen);
     let mode_arg = (!modes.is_empty()).then_some(modes.as_slice());
-    let rc = unsafe {
-        SetDisplayConfig(
-            Some(&active_paths),
-            mode_arg,
-            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
-        )
-    };
+    let mut flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG;
+    if allow_changes { flags |= SDC_ALLOW_CHANGES; }
+    let rc = ccd::set_display_config(Some(&active_paths), mode_arg, flags);
     if rc == ERROR_SUCCESS.0 as i32 {
         log!(
             "vdisplay: explicitly activated inactive CCD target {} on source {}",
@@ -2861,8 +2558,8 @@ fn update_retained_outputs(before: &[RetainedOutput], repair: bool, keep_active:
     if !repair { bail!("原显示器未全部激活 / Previous outputs not all active: {missing:?}"); }
     let plan = build_restore_dropped_paths(&all, &missing, keep_active).ok_or_else(||
         anyhow!("无法同时恢复原显示器 / Cannot restore all previous outputs together: {missing:?}"))?;
-    let rc = unsafe { SetDisplayConfig(Some(&plan), (!modes.is_empty()).then_some(modes.as_slice()),
-        SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES) };
+    let rc = ccd::set_display_config(Some(&plan), (!modes.is_empty()).then_some(modes.as_slice()),
+        SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
     if rc != ERROR_SUCCESS.0 as i32 { bail!("Restore previous outputs: SetDisplayConfig={rc}"); }
     Ok(true) // requested, not yet observed
 }
@@ -2889,37 +2586,13 @@ pub(crate) fn list_active_paths_result() -> Result<Vec<ActivePath>> {
 }
 
 fn named_active_paths(paths: &[DISPLAYCONFIG_PATH_INFO]) -> Vec<ActivePath> {
-    unsafe {
-        let mut out = Vec::with_capacity(paths.len());
-        for p in paths {
-            let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
-                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-                    size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
-                    adapterId: p.sourceInfo.adapterId,
-                    id: p.sourceInfo.id,
-                },
-                ..Default::default()
-            };
-            if DisplayConfigGetDeviceInfo(&mut src_name.header) != ERROR_SUCCESS.0 as i32 {
-                continue;
-            }
-            let len = src_name
-                .viewGdiDeviceName
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(src_name.viewGdiDeviceName.len());
-            let device_name = String::from_utf16_lossy(&src_name.viewGdiDeviceName[..len]);
-            out.push(ActivePath {
-                device_name,
-                source_adapter_luid: p.sourceInfo.adapterId,
-                adapter_luid: p.targetInfo.adapterId,
-                source_id: p.sourceInfo.id,
-                target_id: p.targetInfo.id,
-            });
-        }
-        out
-    }
+    paths.iter().filter_map(|p| Some(ActivePath {
+        device_name: crate::ccd::source_device_name(p)?,
+        source_adapter_luid: p.sourceInfo.adapterId,
+        adapter_luid: p.targetInfo.adapterId,
+        source_id: p.sourceInfo.id,
+        target_id: p.targetInfo.id,
+    })).collect()
 }
 
 pub(crate) fn list_active_paths() -> Vec<ActivePath> {
@@ -2969,27 +2642,7 @@ fn turn_off_woken(before: &[BeforeDisplay], keep_luid: LUID, keep_target: u32, p
         !(same_luid(luid, keep_luid) && id == keep_target) && !was_on(luid, id)
     };
     unsafe {
-        let flags = QDC_ONLY_ACTIVE_PATHS;
-        let mut path_count = 0u32;
-        let mut mode_count = 0u32;
-        if GetDisplayConfigBufferSizes(flags, &mut path_count, &mut mode_count) != ERROR_SUCCESS {
-            return false;
-        }
-        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
-        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
-        if QueryDisplayConfig(
-            flags,
-            &mut path_count,
-            paths.as_mut_ptr(),
-            &mut mode_count,
-            modes.as_mut_ptr(),
-            None,
-        ) != ERROR_SUCCESS
-        {
-            return false;
-        }
-        paths.truncate(path_count as usize);
-        modes.truncate(mode_count as usize);
+        let Ok((mut paths, mut modes)) = crate::ccd::query_active_config() else { return false; };
         // None of the screens from before is on (or there was none): the
         // screens changed some other way, leave them.
         if !paths.iter().any(|p| was_on(p.targetInfo.adapterId, p.targetInfo.id)) {
@@ -3072,7 +2725,7 @@ fn turn_off_woken(before: &[BeforeDisplay], keep_luid: LUID, keep_target: u32, p
         }
 
         let sdc_flags = turn_off_woken_flags(persist_topology);
-        let mut rc = SetDisplayConfig(
+        let mut rc = ccd::set_display_config(
             Some(&paths),
             Some(&modes),
             sdc_flags,
@@ -3081,7 +2734,7 @@ fn turn_off_woken(before: &[BeforeDisplay], keep_luid: LUID, keep_target: u32, p
             log!(
                 "vdisplay: position-preserving turn_off_woken returned {rc}; retrying with default positions"
             );
-            rc = SetDisplayConfig(
+            rc = ccd::set_display_config(
                 Some(&paths),
                 Some(&orig_modes),
                 sdc_flags,
@@ -3100,33 +2753,6 @@ fn find_target_path(adapter_luid: LUID, target_id: u32) -> Option<ActivePath> {
     list_active_paths()
         .into_iter()
         .find(|p| same_luid(p.adapter_luid, adapter_luid) && p.target_id == target_id)
-}
-
-fn current_topology_is_clone() -> bool {
-    unsafe {
-        let mut path_count = 0u32;
-        let mut mode_count = 0u32;
-        if GetDisplayConfigBufferSizes(QDC_DATABASE_CURRENT, &mut path_count, &mut mode_count)
-            != ERROR_SUCCESS
-        {
-            return false;
-        }
-        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
-        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
-        let mut topo = DISPLAYCONFIG_TOPOLOGY_ID::default();
-        if QueryDisplayConfig(
-            QDC_DATABASE_CURRENT,
-            &mut path_count,
-            paths.as_mut_ptr(),
-            &mut mode_count,
-            modes.as_mut_ptr(),
-            Some(&mut topo),
-        ) != ERROR_SUCCESS
-        {
-            return false;
-        }
-        topo == DISPLAYCONFIG_TOPOLOGY_CLONE
-    }
 }
 
 fn independent_target_path(adapter_luid: LUID, target_id: u32) -> Option<ActivePath> {
@@ -3628,36 +3254,12 @@ fn apply_layout_via_ccd(
     persist_topology: bool,
 ) -> Result<()> {
     let (mut paths, mut modes) = query_display_config_raw(QDC_ONLY_ACTIVE_PATHS)?;
-    let path_names: Vec<String> = paths
-        .iter()
-        .map(|p| {
-            let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
-                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-                    size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
-                    adapterId: p.sourceInfo.adapterId,
-                    id: p.sourceInfo.id,
-                },
-                ..Default::default()
-            };
-            let ok = unsafe { DisplayConfigGetDeviceInfo(&mut src_name.header) } == ERROR_SUCCESS.0 as i32;
-            if ok {
-                let end = src_name
-                    .viewGdiDeviceName
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(src_name.viewGdiDeviceName.len());
-                String::from_utf16_lossy(&src_name.viewGdiDeviceName[..end])
-            } else {
-                String::new()
-            }
-        })
-        .collect();
+    let path_names: Vec<_> = paths.iter().map(|p| crate::ccd::source_device_name(p).unwrap_or_default()).collect();
     if !patch_ccd_modes_for_layout(&mut paths, &mut modes, &path_names, vdisp_name, w, h, plan) {
         bail!("SetDisplayConfig layout patch matched no active displays");
     }
     let flags = turn_off_woken_flags(persist_topology);
-    let rc = unsafe { SetDisplayConfig(Some(&paths), Some(&modes), flags) };
+    let rc = ccd::set_display_config(Some(&paths), Some(&modes), flags);
     if rc != ERROR_SUCCESS.0 as i32 {
         bail!("SetDisplayConfig layout commit failed: {rc}");
     }
@@ -3798,125 +3400,6 @@ fn restore_other_display_hz(
     changed
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DpiApply {
-    Unchanged,
-    Applied,
-    Failed,
-}
-
-fn dpi_percent_from_rel(min_scale_rel: i32, cur_scale_rel: i32) -> Option<u16> {
-    let recommended_idx = min_scale_rel.checked_neg()?;
-    let cur_idx = recommended_idx.checked_add(cur_scale_rel)?;
-    usize::try_from(cur_idx).ok().and_then(|i| DPI_SCALE_STEPS.get(i).copied())
-}
-
-/// Queries the current per-monitor DPI scaling percentage (e.g. `100`, `125`, `150`, `175`)
-/// for a display source via `DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE`.
-pub(crate) fn query_monitor_dpi(adapter_luid: LUID, source_id: u32) -> Option<u16> {
-    query_monitor_dpi_info(adapter_luid, source_id).map(|info| info.0)
-}
-
-pub(crate) fn query_monitor_dpi_info(adapter_luid: LUID, source_id: u32) -> Option<(u16, u16, u16)> {
-    let mut get_pkt = DisplayConfigDpiGet {
-        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-            r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE),
-            size: size_of::<DisplayConfigDpiGet>() as u32,
-            adapterId: adapter_luid,
-            id: source_id,
-        },
-        min_scale_rel: 0,
-        cur_scale_rel: 0,
-        max_scale_rel: 0,
-    };
-    if unsafe { DisplayConfigGetDeviceInfo(&mut get_pkt.header) } != ERROR_SUCCESS.0 as i32 {
-        return None;
-    }
-    let (min, cur, max) = (get_pkt.min_scale_rel, get_pkt.cur_scale_rel, get_pkt.max_scale_rel);
-    if min > 0 || !(min..=max).contains(&cur) { return None; }
-    let max_idx = max.checked_sub(min)? as usize;
-    Some((dpi_percent_from_rel(min, cur)?, DPI_SCALE_STEPS[0], DPI_SCALE_STEPS[max_idx.min(DPI_SCALE_STEPS.len() - 1)]))
-}
-
-/// With an observed scale, restore exactly, without clamping or changing a source
-/// that no longer reports that scale. New-display preferences may snap to a valid step.
-pub(crate) fn set_monitor_dpi(adapter_luid: LUID, source_id: u32, target_percent: u16, exact_from: Option<u16>) -> bool {
-    let target = if exact_from.is_some() { target_percent } else { snap_dpi(target_percent) };
-    target_percent != 0 && apply_monitor_dpi(adapter_luid, source_id, target, exact_from) != DpiApply::Failed
-}
-
-fn compute_dpi_scale_rel(
-    min_scale_rel: i32,
-    cur_scale_rel: i32,
-    max_scale_rel: i32,
-    target_percent: u16,
-    exact_from: Option<u16>,
-) -> Option<(i32, bool)> {
-    if min_scale_rel > max_scale_rel { return None; }
-    let recommended_idx = min_scale_rel.checked_neg()?;
-    let target_idx = DPI_SCALE_STEPS
-        .iter()
-        .position(|&v| v == target_percent)
-        .map(|i| i as i32)?;
-    let requested = target_idx.checked_sub(recommended_idx)?;
-    // Restoring a user's existing scale must not clamp it to a *different* value,
-    // or overwrite a change that happened since we measured it.
-    if let Some(observed) = exact_from
-        && (dpi_percent_from_rel(min_scale_rel, cur_scale_rel) != Some(observed)
-            || !(min_scale_rel..=max_scale_rel).contains(&requested))
-    { return None; }
-    let rel = requested.clamp(min_scale_rel, max_scale_rel);
-    Some((rel, rel != cur_scale_rel))
-}
-
-/// Immediately sets per-monitor DPI scaling (`target_percent` in `DPI_SCALE_STEPS`)
-/// using Windows' `DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE` packet. Skips the
-/// write when the monitor is already at the requested scale.
-fn apply_monitor_dpi(adapter_luid: LUID, source_id: u32, target_percent: u16, exact_from: Option<u16>) -> DpiApply {
-    let mut get_pkt = DisplayConfigDpiGet {
-        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-            r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE),
-            size: size_of::<DisplayConfigDpiGet>() as u32,
-            adapterId: adapter_luid,
-            id: source_id,
-        },
-        min_scale_rel: 0,
-        cur_scale_rel: 0,
-        max_scale_rel: 0,
-    };
-    if unsafe { DisplayConfigGetDeviceInfo(&mut get_pkt.header) } != ERROR_SUCCESS.0 as i32 {
-        return DpiApply::Failed;
-    }
-
-    let Some((rel, needs_change)) = compute_dpi_scale_rel(
-        get_pkt.min_scale_rel,
-        get_pkt.cur_scale_rel,
-        get_pkt.max_scale_rel,
-        target_percent,
-        exact_from,
-    ) else {
-        return DpiApply::Failed;
-    };
-    if !needs_change {
-        return DpiApply::Unchanged;
-    }
-
-    let mut set_pkt = DisplayConfigDpiSet {
-        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-            r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE),
-            size: size_of::<DisplayConfigDpiSet>() as u32,
-            adapterId: adapter_luid,
-            id: source_id,
-        },
-        scale_rel: rel,
-    };
-    if unsafe { DisplayConfigSetDeviceInfo(&mut set_pkt.header) } == ERROR_SUCCESS.0 as i32 {
-        DpiApply::Applied
-    } else {
-        DpiApply::Failed
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4013,7 +3496,7 @@ mod tests {
             host_id: String::new(), config_path: PathBuf::new(), op_lock: Mutex::new(()),
             state: Mutex::new(State { displays: vec![display], closing: vec![], attaching_count: 0, attaching_targets: vec![], config: Default::default(),
                 driver_override: None, driver_probe_cache: None }),
-            on_change: Mutex::new(None), reconcile_guard: Mutex::new(None), stop: AtomicBool::new(false),
+            on_change: Mutex::new(None), display_gate: Mutex::new(None), stop: AtomicBool::new(false),
             wake: std::sync::Condvar::new(), watchdog: Mutex::new(None),
         }) };
         mgr.on_peer_connected("peer");
@@ -4426,7 +3909,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mgr = VirtualDisplayManager::new("host-guard".into(), dir.join("vdisplays.txt"), None);
-        mgr.set_reconcile_guard(Arc::new(|| false));
+        mgr.bind_display_gate(std::sync::Weak::new());
         let rep = mgr.reconcile_displays().unwrap();
         assert!(rep.skipped);
         assert!(!rep.changed());
@@ -4481,48 +3964,6 @@ mod tests {
         assert_eq!(loaded, cfg);
         assert_eq!(loaded.next_free_slot(), Some(2));
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn dpi_scale_rel_skips_redundant_writes() {
-        // Recommended 100% (min=0), currently 100% (cur=0): asking for 100% is a no-op.
-        assert_eq!(compute_dpi_scale_rel(0, 0, 4, 100, None), Some((0, false)));
-        // Asking for 150% (index 2) needs change to rel=2.
-        assert_eq!(compute_dpi_scale_rel(0, 0, 4, 150, None), Some((2, true)));
-        // Recommended 150% (min=-2), currently 100% (cur=-2): asking for 100% is a no-op.
-        assert_eq!(compute_dpi_scale_rel(-2, -2, 2, 100, None), Some((-2, false)));
-        // Recommended 150% (min=-2), currently 150% (cur=0): asking for 100% changes to -2.
-        assert_eq!(compute_dpi_scale_rel(-2, 0, 2, 100, None), Some((-2, true)));
-        // Clamped to max_scale_rel and compared against cur_scale_rel.
-        assert_eq!(compute_dpi_scale_rel(0, 2, 2, 300, None), Some((2, false)));
-        // Invalid step returns None.
-        assert_eq!(compute_dpi_scale_rel(0, 0, 4, 110, None), None);
-        assert_eq!(snap_dpi(500), 500);
-    }
-
-    #[test]
-    fn restore_reused_virtual_dpi_is_exact_and_preserves_later_edits() {
-        // Before the switch this screen was at 125%; Windows then reported 225%.
-        assert_eq!(compute_dpi_scale_rel(-3, 2, 3, 125, Some(225)), Some((-2, true)));
-        assert_eq!(compute_dpi_scale_rel(-3, -2, 3, 125, Some(225)), None);
-        // A different device limit must never turn a request to restore 350% into 150%.
-        assert_eq!(compute_dpi_scale_rel(0, 0, 2, 350, Some(100)), None);
-        assert_eq!(compute_dpi_scale_rel(0, 0, 8, 350, Some(100)), Some((8, true)));
-    }
-
-    #[test]
-    fn dpi_percent_from_rel_decodes_steps() {
-        // Recommended 100% (min=0), current 100% (cur=0) -> 100.
-        assert_eq!(dpi_percent_from_rel(0, 0), Some(100));
-        // Recommended 175% (min=-3), current 175% (cur=0) -> 175.
-        assert_eq!(dpi_percent_from_rel(-3, 0), Some(175));
-        // Recommended 175% (min=-3), current 150% (cur=-1) -> 150.
-        assert_eq!(dpi_percent_from_rel(-3, -1), Some(150));
-        // Recommended 175% (min=-3), current 200% (cur=1) -> 200.
-        assert_eq!(dpi_percent_from_rel(-3, 1), Some(200));
-        // Out of bounds returns None.
-        assert_eq!(dpi_percent_from_rel(0, -1), None);
-        assert_eq!(dpi_percent_from_rel(0, 99), None);
     }
 
     #[test]
@@ -4790,77 +4231,6 @@ mod tests {
         normalize_topology_positions(&[p1, p2], &mut modes_corner);
         assert_eq!(unsafe { modes_corner[1].Anonymous.sourceMode.position }, POINTL { x: 0, y: 0 });
         assert_eq!(unsafe { modes_corner[2].Anonymous.sourceMode.position }, POINTL { x: 1920, y: 0 });
-    }
-
-    #[test]
-    fn query_supplied_topology_degrades_cleanly_on_win10_flag_rejection() {
-        use windows::Win32::{
-            Devices::Display::{
-                QDC_VIRTUAL_REFRESH_RATE_AWARE, SDC_VIRTUAL_MODE_AWARE,
-                SDC_VIRTUAL_REFRESH_RATE_AWARE,
-            },
-            Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED},
-        };
-
-        // Win10: QDC_VIRTUAL_REFRESH_RATE_AWARE is rejected by QueryDisplayConfig with 87.
-        let mut seen = Vec::new();
-        let (tag, flags) = query_supplied_topology_with(QDC_ALL_PATHS, |qdc| {
-            seen.push(qdc);
-            if (qdc.0 & QDC_VIRTUAL_REFRESH_RATE_AWARE.0) != 0 {
-                Err(("QueryDisplayConfig", ERROR_INVALID_PARAMETER))
-            } else {
-                Ok("win10-vma")
-            }
-        })
-        .unwrap();
-        assert_eq!(tag, "win10-vma");
-        assert_eq!(flags, SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VIRTUAL_MODE_AWARE);
-        assert_eq!(
-            seen,
-            vec![
-                QDC_ALL_PATHS | QDC_VIRTUAL_MODE_AWARE | QDC_VIRTUAL_REFRESH_RATE_AWARE,
-                QDC_ALL_PATHS | QDC_VIRTUAL_MODE_AWARE,
-            ]
-        );
-
-        // Deeper fallback: both modifier flags rejected -> falls back to plain base_qdc.
-        let mut seen_plain = Vec::new();
-        let (tag, flags) = query_supplied_topology_with(QDC_ONLY_ACTIVE_PATHS, |qdc| {
-            seen_plain.push(qdc);
-            if qdc != QDC_ONLY_ACTIVE_PATHS {
-                Err(("QueryDisplayConfig", ERROR_NOT_SUPPORTED))
-            } else {
-                Ok("plain")
-            }
-        })
-        .unwrap();
-        assert_eq!(tag, "plain");
-        assert_eq!(flags, SDC_USE_SUPPLIED_DISPLAY_CONFIG);
-        assert_eq!(seen_plain.len(), 3);
-
-        // Win11: succeeds on the first attempt with full VRR flags.
-        let mut win11_calls = 0;
-        let (tag, flags) = query_supplied_topology_with(QDC_ALL_PATHS, |_| {
-            win11_calls += 1;
-            Ok("win11-vrr")
-        })
-        .unwrap();
-        assert_eq!(tag, "win11-vrr");
-        assert_eq!(
-            flags,
-            SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VIRTUAL_MODE_AWARE | SDC_VIRTUAL_REFRESH_RATE_AWARE
-        );
-        assert_eq!(win11_calls, 1);
-
-        // Non-flag error (e.g. ERROR_ACCESS_DENIED) must fail immediately without downgrading.
-        let mut err_calls = 0;
-        let err = query_supplied_topology_with::<()>(QDC_ALL_PATHS, |_| {
-            err_calls += 1;
-            Err(("QueryDisplayConfig", ERROR_ACCESS_DENIED))
-        })
-        .unwrap_err();
-        assert_eq!(err_calls, 1);
-        assert!(format!("{err:#}").contains("QueryDisplayConfig failed"));
     }
 
     #[test]
