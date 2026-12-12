@@ -6,10 +6,11 @@ on:
       - "v*"
       - "pc-v*"
       - "android-v*"
+      - "macos-v*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Optional release tag to publish (e.g. v1.2.3, pc-v1.2.3, android-v1.2.3); leave empty to build only"
+        description: "Optional release tag to publish (e.g. v1.3.0, pc-v1.3.0, android-v1.3.0, macos-v1.3.0); leave empty to build only"
         required: false
         default: ""
       target:
@@ -19,9 +20,10 @@ on:
         default: auto
         options:
           - auto
-          - both
+          - all
           - pc
           - android
+          - macos
 
 permissions:
   contents: write
@@ -34,6 +36,7 @@ jobs:
       version: ${{ steps.detect.outputs.version }}
       build_windows: ${{ steps.detect.outputs.build_windows }}
       build_android: ${{ steps.detect.outputs.build_android }}
+      build_macos: ${{ steps.detect.outputs.build_macos }}
     steps:
       - id: detect
         shell: bash
@@ -45,9 +48,10 @@ jobs:
             TAG="${{ inputs.tag }}"
           fi
 
-          # Strip pc- / android- / v prefix so build.rs and build.gradle.kts receive pure semver (e.g. 1.2.3)
+          # Strip pc- / android- / macos- / v prefix so build.rs, build.gradle.kts, and make-app.sh receive pure semver
           VERSION="${TAG#pc-}"
           VERSION="${VERSION#android-}"
+          VERSION="${VERSION#macos-}"
           VERSION="${VERSION#v}"
 
           TARGET="${{ inputs.target || 'auto' }}"
@@ -56,24 +60,39 @@ jobs:
               TARGET="pc"
             elif [[ "$TAG" == android-v* ]]; then
               TARGET="android"
+            elif [[ "$TAG" == macos-v* ]]; then
+              TARGET="macos"
             else
-              TARGET="both"
+              TARGET="all"
             fi
           fi
 
-          BUILD_WINDOWS="true"
-          BUILD_ANDROID="true"
-          if [[ "$TARGET" == "pc" ]]; then
-            BUILD_ANDROID="false"
-          elif [[ "$TARGET" == "android" ]]; then
-            BUILD_WINDOWS="false"
-          fi
+          BUILD_WINDOWS="false"
+          BUILD_ANDROID="false"
+          BUILD_MACOS="false"
+          case "$TARGET" in
+            all)
+              BUILD_WINDOWS="true"
+              BUILD_ANDROID="true"
+              BUILD_MACOS="true"
+              ;;
+            pc)
+              BUILD_WINDOWS="true"
+              ;;
+            android)
+              BUILD_ANDROID="true"
+              ;;
+            macos)
+              BUILD_MACOS="true"
+              ;;
+          esac
 
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "build_windows=${BUILD_WINDOWS}" >> "$GITHUB_OUTPUT"
           echo "build_android=${BUILD_ANDROID}" >> "$GITHUB_OUTPUT"
-          echo "Release plan: tag=${TAG:-<none>} version=${VERSION:-<none>} target=${TARGET} windows=${BUILD_WINDOWS} android=${BUILD_ANDROID}"
+          echo "build_macos=${BUILD_MACOS}" >> "$GITHUB_OUTPUT"
+          echo "Release plan: tag=${TAG:-<none>} version=${VERSION:-<none>} target=${TARGET} windows=${BUILD_WINDOWS} android=${BUILD_ANDROID} macos=${BUILD_MACOS}"
 
   windows:
     needs: [plan]
@@ -167,15 +186,63 @@ jobs:
           path: dist/remote-control.apk
           if-no-files-found: error
 
+  macos:
+    needs: [plan]
+    if: needs.plan.outputs.build_macos == 'true'
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: x86_64
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-${{ matrix.arch }}
+
+      - name: Build remote-control (macOS ${{ matrix.arch }})
+        env:
+          RC_BUILD_VERSION: ${{ needs.plan.outputs.version }}
+        run: cargo build --release --locked --target ${{ matrix.target }} -p remote-control
+
+      - name: Package Remote Control.app
+        env:
+          RC_BUILD_VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          bash apps/remote-control/macos/make-app.sh \
+            "target/${{ matrix.target }}/release/remote-control" \
+            "target/macos-${{ matrix.arch }}"
+          mkdir -p dist
+          ditto -c -k --keepParent \
+            "target/macos-${{ matrix.arch }}/Remote Control.app" \
+            "dist/remote-control-macos-${{ matrix.arch }}.zip"
+          ls -lh "dist/remote-control-macos-${{ matrix.arch }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remote-control-macos-${{ matrix.arch }}
+          path: dist/remote-control-macos-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
   publish:
-    needs: [plan, windows, android]
+    needs: [plan, windows, android, macos]
     if: >-
       always()
       && needs.plan.outputs.tag != ''
       && needs.plan.result == 'success'
       && (needs.windows.result == 'success' || needs.windows.result == 'skipped')
       && (needs.android.result == 'success' || needs.android.result == 'skipped')
-      && (needs.windows.result == 'success' || needs.android.result == 'success')
+      && (needs.macos.result == 'success' || needs.macos.result == 'skipped')
+      && (needs.windows.result == 'success' || needs.android.result == 'success' || needs.macos.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -192,7 +259,20 @@ jobs:
           name: remote-control-android-arm64
           path: release-dist
 
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_macos == 'true'
+        with:
+          name: remote-control-macos-arm64
+          path: release-dist
+
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_macos == 'true'
+        with:
+          name: remote-control-macos-x86_64
+          path: release-dist
+
       - name: Generate and sign latest.json
+        if: needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true'
         env:
           TAG: ${{ needs.plan.outputs.tag }}
           EXE_PATH: ${{ needs.plan.outputs.build_windows == 'true' && 'release-dist/remote-control.exe' || '' }}
@@ -210,10 +290,12 @@ jobs:
         with:
           tag_name: ${{ needs.plan.outputs.tag }}
           files: release-dist/*
+          body: ${{ needs.plan.outputs.build_macos == 'true' && '> **macOS 测试版说明**：下载对应架构的 `.zip`（Apple Silicon 选 `arm64`，Intel 选 `x86_64`），解压后将 `Remote Control.app` 拖入「应用程序」。未签名公证，首次打开如被拦截请在「系统设置 → 隐私与安全性」点击「仍要打开」；若提示「已损坏」，在终端执行 `xattr -cr "/Applications/Remote Control.app"` 后再打开。' || '' }}
           generate_release_notes: true
-          make_latest: "true"
+          make_latest: ${{ (needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true') && 'true' || 'false' }}
 
       - name: Sync release to CNB
+        if: needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true'
         env:
           TAG: ${{ needs.plan.outputs.tag }}
           EXE_PATH: ${{ needs.plan.outputs.build_windows == 'true' && 'release-dist/remote-control.exe' || '' }}

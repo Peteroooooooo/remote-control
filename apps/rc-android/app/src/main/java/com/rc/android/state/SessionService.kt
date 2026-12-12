@@ -14,6 +14,7 @@ import android.os.Looper
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import com.rc.android.BuildConfig
 import com.rc.android.MainActivity
 import com.rc.android.R
 import com.rc.android.nativebridge.RcNative
@@ -130,7 +131,7 @@ class SessionService : Service() {
         private const val CHANNEL_ID = "session"
         private const val NOTIFICATION_ID = 7843
         private const val EXTRA_NAME = "name"
-        private const val ACTION_DISCONNECT = "com.rc.android.DISCONNECT"
+        private val ACTION_DISCONNECT = "${BuildConfig.APPLICATION_ID}.DISCONNECT"
 
         /** How long the network stays after a session ends, so its close reaches the computer. */
         const val STOP_DELAY_MS = 1000L
