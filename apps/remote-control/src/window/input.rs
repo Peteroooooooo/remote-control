@@ -394,8 +394,11 @@ fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
                 && [VK_CAPITAL, VK_NUMLOCK, VK_SCROLL].iter().any(|k| u32::from(k.0) == kb.vkCode))
         }
         Route::Drop => true,
-        Route::Monitor(m) => {
-            pick_monitor(m);
+        Route::Monitor(_) => {
+            // The UI may write the selected display to disk; keep it out of the low-level hook.
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), super::WM_APP_PICK_MONITOR, WPARAM(kb.vkCode as usize), LPARAM(0));
+            }
             true
         }
         Route::Quit => {

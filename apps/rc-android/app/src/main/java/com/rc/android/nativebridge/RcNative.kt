@@ -79,7 +79,7 @@ object RcNative {
     external fun nativeDisconnect()
     external fun nativeSelectMonitor(index: Int)
     external fun nativeSetMonitorDpi(monitorId: String, dpiPercent: Int)
-    external fun nativeSetRememberMonitorDpi(idHex: String, enabled: Boolean)
+    external fun nativeSetRememberMonitorDpi(idHex: String, sessionToken: Long, enabled: Boolean)
     external fun nativeFocusWindow(hwnd: Long)
     external fun nativeMoveWindowToMonitor(hwnd: Long, monitor: Int)
     external fun nativeCreateVirtualDisplay(
@@ -95,9 +95,9 @@ object RcNative {
     external fun nativeInstallVirtualDisplayDriver()
     external fun nativeInstallGamepadDriver()
     external fun nativeSetPrivacyScreen(on: Boolean)
-    external fun nativeSetAutoPrivacy(idHex: String, on: Boolean)
-    external fun nativeSetLockOnDisconnect(idHex: String, on: Boolean)
-    external fun nativeSendLockOnDisconnect(on: Boolean)
+    external fun nativeSetAutoPrivacy(idHex: String, sessionToken: Long, on: Boolean)
+    external fun nativeSetLockOnDisconnect(idHex: String, sessionToken: Long, on: Boolean)
+    external fun nativeSendLockOnDisconnect(idHex: String, sessionToken: Long, on: Boolean)
     const val WIN_WATCH_OFF = 0
     const val WIN_WATCH_LIST = 1
     const val WIN_WATCH_FULL = 2

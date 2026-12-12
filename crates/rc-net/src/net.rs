@@ -55,6 +55,23 @@ pub fn public_relay(n: u8) -> Option<RelayUrl> {
     PUBLIC_RELAYS.get(n as usize).map(|u| u.parse().expect("valid relay URL"))
 }
 
+pub fn has_self_hosted_relay(own: &[RelayUrl], extra: &[RelayUrl]) -> bool {
+    !own.is_empty() || extra.iter().any(|u| public_index(u).is_none())
+}
+
+/// For relay-only connections, prefer the configured primary when it is listed.
+pub fn self_hosted_relays(own: &[RelayUrl], extra: &[RelayUrl]) -> Vec<RelayUrl> {
+    let mut out = Vec::new();
+    for u in own.iter().chain(extra) {
+        if public_index(u).is_none() && !out.contains(u) {
+            out.push(u.clone());
+        }
+    }
+    let primary = crate::select::primary();
+    let only: Vec<_> = out.iter().filter(|u| primary.iter().any(|p| same_relay(p, u))).cloned().collect();
+    if only.is_empty() { out } else { only }
+}
+
 /// A peer whose home is a self-hosted relay is looked for at the public
 /// relays too only every this many failed tries.
 pub const PUBLIC_EVERY_SELF_HOSTED: u32 = 4;
@@ -424,6 +441,59 @@ impl FastRtt {
         self.value = None;
         self.prev_high = None;
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathKind {
+    None,
+    Direct,
+    /// Through a self-hosted relay.
+    Relay,
+    /// Through a public relay: fine for meeting, not for video.
+    Public,
+}
+
+impl PathKind {
+    pub fn code(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Direct => 1,
+            Self::Relay => 2,
+            Self::Public => 3,
+        }
+    }
+
+    pub fn from_code(c: u8) -> Self {
+        match c {
+            1 => Self::Direct,
+            2 => Self::Relay,
+            3 => Self::Public,
+            _ => Self::None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Direct => "direct",
+            Self::Relay => "relay",
+            Self::Public => "public",
+        }
+    }
+}
+
+pub fn path_kind(addr: &TransportAddr) -> PathKind {
+    match addr {
+        TransportAddr::Relay(u) if public_index(u).is_some() => PathKind::Public,
+        TransportAddr::Relay(_) => PathKind::Relay,
+        _ => PathKind::Direct,
+    }
+}
+
+pub fn selected_path(conn: &Connection) -> (PathKind, f64) {
+    conn.paths().iter().find(|p| p.is_selected()).map_or((PathKind::None, 0.0), |p| {
+        (path_kind(p.remote_addr()), p.rtt().as_secs_f64() * 1000.0)
+    })
 }
 
 /// Whether the connection has a direct path open, selected or not.

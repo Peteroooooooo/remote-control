@@ -3,75 +3,16 @@ use std::time::Duration;
 
 use anyhow::anyhow;
 use iroh_base::RelayUrl;
-use rc_net::{net, select};
 use rc_proto::proto::{
     REFUSE_BATCH_EXPIRED, REFUSE_BATCH_FULL, REFUSE_BATCH_INVALID, REFUSE_CODE_EXPIRED,
     REFUSE_CODE_UNKNOWN, REFUSE_CODE_USED, REFUSE_FORGOTTEN,
 };
-use serde::{Deserialize, Serialize};
 
 pub const REDIAL_FIRST: Duration = Duration::from_secs(4);
 pub const REDIAL_CAP: Duration = Duration::from_secs(120);
 
 pub const KEEP_WAIT: Duration = Duration::from_secs(15);
 pub const KEEP_WAIT_MAX: Duration = Duration::from_secs(300);
-
-/// Origin of a trusted peer entry, reserved for deploy-manifest idempotent
-/// revocation without disturbing manually paired peers.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PeerSource {
-    #[default]
-    Manual,
-    Manifest,
-}
-
-/// Pending mutual-remember request state.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Ask {
-    #[default]
-    None,
-    In,
-    Out,
-}
-
-impl Ask {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Ask::None => "none",
-            Ask::In => "in",
-            Ask::Out => "out",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PathKind {
-    None,
-    Direct,
-    Relay,
-    Public,
-}
-
-impl PathKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            PathKind::None => "none",
-            PathKind::Direct => "direct",
-            PathKind::Relay => "relay",
-            PathKind::Public => "public",
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PeerStatus {
-    Checking,
-    Online { rtt_ms: i32, path: PathKind },
-    Unreachable,
-    Offline,
-    Refused(String),
-}
 
 #[derive(Debug)]
 pub enum PairingMeetError {
@@ -158,16 +99,6 @@ pub fn primary_of(relays: &[Vec<RelayUrl>], primary: bool) -> Option<&Vec<RelayU
     relays.first().filter(|_| primary)
 }
 
-/// Relay configuration for an endpoint.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Relays {
-    pub own: Vec<RelayUrl>,
-    pub public: bool,
-    pub theirs: Vec<RelayUrl>,
-    pub token: Option<String>,
-    pub keep: bool,
-}
-
 /// Active reachable URL for each configured own relay group, or `None` if empty.
 pub fn own_map(
     relays: &[Vec<RelayUrl>],
@@ -180,79 +111,12 @@ pub fn own_map(
     (!v.is_empty()).then_some(v)
 }
 
-/// Own relay configuration for the endpoint: stays connected to every own relay
-/// at its active reachable address, plus optional public relay fallback.
-pub fn relays_of(
-    relays: &[Vec<RelayUrl>],
-    public_relays: bool,
-    active: &BTreeMap<String, RelayUrl>,
-) -> Relays {
-    Relays {
-        own: own_map(relays, active).unwrap_or_default(),
-        public: public_relays,
-        theirs: Vec::new(),
-        token: None,
-        keep: true,
-    }
-}
-
-/// Computes the deduplicated relay list for a lobby dial: peer's home/invite
-/// relays + own self-hosted relays, with public relays added on `net::public_round`
-/// when `public_ok` is enabled. Unlisted LAN-only temporary peers return empty.
-pub fn dial_relays(
-    is_lan_only_temp: bool,
-    home: &[RelayUrl],
-    own: &[RelayUrl],
-    round: u32,
-    public_ok: bool,
-) -> Vec<RelayUrl> {
-    if is_lan_only_temp {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    let mut push = |u: &RelayUrl| {
-        if !out.iter().any(|x| select::same_relay(x, u)) {
-            out.push(u.clone());
-        }
-    };
-    for u in home.iter().chain(own) {
-        if public_ok || net::public_index(u).is_none() {
-            push(u);
-        }
-    }
-    if public_ok && net::public_round(home, round) {
-        for u in net::public_relays() {
-            push(&u);
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn url(s: &str) -> RelayUrl {
         s.parse().expect("valid relay url")
-    }
-
-    #[test]
-    fn peer_source_serde_default_and_variants() {
-        #[derive(Deserialize, Serialize)]
-        struct Entry {
-            #[serde(default)]
-            source: PeerSource,
-        }
-
-        let defaulted: Entry = serde_json::from_str("{}").unwrap();
-        assert_eq!(defaulted.source, PeerSource::Manual);
-
-        let manifest: Entry = serde_json::from_str(r#"{"source":"manifest"}"#).unwrap();
-        assert_eq!(manifest.source, PeerSource::Manifest);
-        assert_eq!(
-            serde_json::to_string(&manifest).unwrap(),
-            r#"{"source":"manifest"}"#
-        );
     }
 
     #[test]
@@ -298,7 +162,7 @@ mod tests {
     }
 
     #[test]
-    fn relay_group_helpers_and_dial_relays() {
+    fn relay_group_helpers() {
         let a1 = url("https://relay-a1.example.com/");
         let a2 = url("https://relay-a2.example.com/");
         let b1 = url("https://relay-b1.example.com/");
@@ -316,19 +180,6 @@ mod tests {
         assert_eq!(primary_of(&relays, false), None);
         assert_eq!(primary_of(&relays, true), Some(&relays[0]));
 
-        let built = relays_of(&relays, true, &active);
-        assert_eq!(built.own, vec![a2.clone(), b1.clone()]);
-        assert!(built.public);
-        assert!(built.keep);
-
-        assert!(dial_relays(true, &[a1.clone()], &[b1.clone()], 0, true).is_empty());
-
-        let pub_u = net::public_relay(0).unwrap();
-        let r0 = dial_relays(false, &[pub_u.clone()], &[b1.clone()], 0, true);
-        assert_eq!(r0, vec![pub_u.clone(), b1.clone()]);
-
-        let r1 = dial_relays(false, &[pub_u.clone()], &[b1.clone()], 1, true);
-        assert!(r1.len() > 2);
-        assert!(r1.contains(&b1));
+        assert_eq!(own_map(&relays, &active), Some(vec![a2, b1]));
     }
 }

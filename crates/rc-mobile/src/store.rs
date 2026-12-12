@@ -68,10 +68,6 @@ impl Default for VdisplayPref {
     }
 }
 
-fn is_manual_source(source: &rc_node::peer_book::PeerSource) -> bool {
-    *source == rc_node::peer_book::PeerSource::Manual
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedDevice {
     pub id: String,
@@ -87,8 +83,6 @@ pub struct SavedDevice {
     /// `rc_proto::proto::FORM_*` (0 = unknown, 1 = desktop, 2 = laptop, 3 = phone, 4 = tablet).
     #[serde(default)]
     pub form: u8,
-    #[serde(default, skip_serializing_if = "is_manual_source")]
-    pub source: rc_node::peer_book::PeerSource,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -346,7 +340,6 @@ impl Store {
                     remembered: false,
                     tell_remember: false,
                     form: 0,
-                    source: rc_node::peer_book::PeerSource::default(),
                 });
                 (self.data.devices.last_mut().unwrap(), None)
             }

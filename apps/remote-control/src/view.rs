@@ -1896,7 +1896,7 @@ fn run_connected(
         window::set_cursor_dump(dir.clone());
     }
     let (k, addr, rtt) = net::selected_path(&conn);
-    log!("connected in {} ms via {} {addr} (rtt {rtt:.0} ms)", t_start.elapsed().as_millis(), k.label());
+    log!("connected in {} ms via {} {addr} (rtt {rtt:.0} ms)", t_start.elapsed().as_millis(), net::path_label(k));
 
     let input_epoch = Instant::now();
     let (stamped_tx, mut ctrl_rx) = mpsc::unbounded_channel::<StampedMsg>();
@@ -2669,7 +2669,7 @@ fn run_connected(
                 };
 
                 let (k, addr, rtt) = net::selected_path(&new_conn);
-                log!("reconnected via {} {addr} (rtt {rtt:.0} ms)", k.label());
+                log!("reconnected via {} {addr} (rtt {rtt:.0} ms)", net::path_label(k));
                 audio_reset.store(true, Ordering::Release);
                 *sh.active_conn.lock().unwrap() = new_conn.clone();
                 let _ = writer_tx.send(Some((new_send, lock_keys)));
@@ -3493,7 +3493,7 @@ async fn stats_loop(
         println!(
             "{t:>4}s {:>3} fps {mbps:>5.1}/{rate_mbps:>4.1} Mbps {} {path_rtt:>5.1} ms | host {host_ms:>5.1} (enc {:>4.1}) net {net_ms:>5.1} local {local_ms:>5.1} = {total:>5.1} ms | decode {decode_ms:>4.1} ms | input {in50:>5.1}/{in95:>5.1} ms | skip {skipped:>4.1}% | size {:>3}/{:>4}% | lost {} keyreq {} resent {}/{} | fec {} rec {} fail {} gap {:.0} ms | own window {my_window} KB",
             r.presented,
-            path.label(),
+            net::path_label(path),
             ms(host.encode_p50_us),
             host.size_p50_pct,
             host.size_max_pct,
@@ -3511,7 +3511,7 @@ async fn stats_loop(
                 f,
                 "{t},{},{mbps:.2},{rate_mbps:.2},{},{path_rtt:.2},{frame_rtt:.2},{:.2},{host_ms:.2},{:.2},{:.2},{decode_ms:.2},{local_ms:.2},{:.2},{total:.2},{in50:.2},{in95:.2},{skipped:.1},{},{},{},{},{},{},{},{},{},{:.1},{},{}",
                 r.presented,
-                path.label(),
+                net::path_label(path),
                 ms(host.frame_rtt_p95_us),
                 percentile(&r.host_ms, 95.0),
                 ms(host.encode_p50_us),

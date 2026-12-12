@@ -969,6 +969,7 @@ fun FullscreenScreen(
         return true
     }
 
+    val currentToggleKeyboard by rememberUpdatedState { toggleKeyboard() }
     val gestureBridge = remember(scope, density, haptics, doubleTapMaxDistPx, pinchSlopPx, hostCursor) {
         FullscreenGestureBridge(
             scope = scope,
@@ -1022,7 +1023,7 @@ fun FullscreenScreen(
             },
             onWheel = { delta, horiz -> currentOnWheel(delta, horiz) },
             onReleaseModifiers = ::releaseArmedModifiers,
-            onToggleKeyboard = ::toggleKeyboard,
+            onToggleKeyboard = { currentToggleKeyboard() },
         )
     }
 
@@ -1235,7 +1236,6 @@ fun FullscreenScreen(
 
         FullscreenCapsuleOverlay(
             state = state,
-            rootSizePx = rootSizePx,
             screenW = screenW,
             screenH = screenH,
             edgePadPx = edgePadPx,

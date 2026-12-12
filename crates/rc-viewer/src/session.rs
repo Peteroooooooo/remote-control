@@ -13,11 +13,11 @@ use std::{
 };
 
 use iroh::{
-    Endpoint, EndpointId, RelayUrl, SecretKey, TransportAddr,
+    Endpoint, EndpointId, RelayUrl, SecretKey,
     endpoint::{Connection, ConnectionError, RecvStream, SendStream},
 };
 use rc_ident::proof::{DeviceProof, unix_now};
-use rc_net::net::{FastRtt, public_index, public_relays, transport_config};
+use rc_net::net::{FastRtt, PathKind, has_self_hosted_relay, public_index, public_relays, selected_path, self_hosted_relays, transport_config};
 use rc_net::read_msg;
 use rc_net::select::same_relay;
 use rc_proto::{
@@ -38,63 +38,6 @@ use rc_stream::{
 };
 use serde::Serialize;
 use tokio::sync::{mpsc, watch};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PathKind {
-    None,
-    Direct,
-    Relay,
-    Public,
-}
-
-impl PathKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            PathKind::None => "none",
-            PathKind::Direct => "direct",
-            PathKind::Relay => "relay",
-            PathKind::Public => "public",
-        }
-    }
-}
-
-pub fn has_self_hosted_relay(own: &[RelayUrl], extra: &[RelayUrl]) -> bool {
-    !own.is_empty() || extra.iter().any(|u| public_index(u).is_none())
-}
-
-/// The self-hosted relays to use with "只走中转": only the primary relay when
-/// one is set and listed (testing that relay, no rollover), else all of them.
-pub fn self_hosted_relays(own: &[RelayUrl], extra: &[RelayUrl]) -> Vec<RelayUrl> {
-    let mut out = Vec::new();
-    for u in own.iter().chain(extra.iter()) {
-        if public_index(u).is_none() && !out.contains(u) {
-            out.push(u.clone());
-        }
-    }
-    let primary = rc_net::select::primary();
-    let only: Vec<RelayUrl> = out
-        .iter()
-        .filter(|u| primary.iter().any(|p| same_relay(p, u)))
-        .cloned()
-        .collect();
-    if only.is_empty() { out } else { only }
-}
-
-pub fn selected_path(conn: &Connection) -> (PathKind, f64) {
-    for p in conn.paths().iter() {
-        if p.is_selected() {
-            let rtt = p.rtt().as_secs_f64() * 1000.0;
-            let kind = match p.remote_addr() {
-                TransportAddr::Relay(u) if public_index(u).is_some() => PathKind::Public,
-                TransportAddr::Relay(_) => PathKind::Relay,
-                TransportAddr::Ip(_) => PathKind::Direct,
-                _ => PathKind::Direct,
-            };
-            return (kind, rtt);
-        }
-    }
-    (PathKind::None, 0.0)
-}
 
 /// Callbacks from Rust engine/session into platform UI (Kotlin/Swift) or tests.
 pub trait Callback: Send + Sync + 'static {

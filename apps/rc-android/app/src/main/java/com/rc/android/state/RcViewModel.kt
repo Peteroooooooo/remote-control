@@ -81,6 +81,10 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
+internal fun RcUiState.withDecodedFrame(activeToken: Long, frameToken: Long, width: Int, height: Int): RcUiState =
+    if (frameToken != activeToken) this
+    else copy(hasFirstFrame = true, streamMeta = streamMeta.copy(width = width, height = height))
+
 class RcViewModel : ViewModel(), NativeCallback {
     private val _ui = MutableStateFlow(RcUiState())
     val ui: StateFlow<RcUiState> = _ui.asStateFlow()
@@ -133,26 +137,15 @@ class RcViewModel : ViewModel(), NativeCallback {
         appUpdater ?: AppUpdater(context).also { appUpdater = it }
 
     val decoder = VideoDecoder(
+        sessionGen = sessionGen,
         onRequestKeyframe = { RcNative.nativeRequestKeyframe() },
-        onFirstFrameRendered = {
+        onOutputSizeChanged = { token, width, height ->
             mainHandler.post {
-                _ui.update { it.copy(hasFirstFrame = true) }
+                _ui.update { it.withDecodedFrame(sessionGen.get(), token, width, height) }
             }
         },
-        onOutputSizeChanged = { outW, outH ->
-            mainHandler.post {
-                val cur = _ui.value.streamMeta
-                if (cur.width != outW || cur.height != outH) {
-                    _ui.update {
-                        it.copy(streamMeta = it.streamMeta.copy(width = outW, height = outH))
-                    }
-                }
-            }
-        },
-        onDecodeError = { msg ->
-            mainHandler.post {
-                showToast(msg)
-            }
+        onDecodeError = { token, msg ->
+            mainHandler.post { if (sessionGen.get() == token) showToast(msg) }
         },
     )
 
@@ -552,7 +545,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         screenHz: Int = 60,
     ) {
         val gen = sessionGen.incrementAndGet()
-        decoder.resetSession()
+        decoder.resetSession(gen)
         audioPlayer.stopAndRelease()
         val phoneSpec = normalizePhoneDisplaySpec(screenWidthPx, screenHeightPx, screenHz)
         // Mobile users routinely zoom in to inspect desktop text: start at native resolution
@@ -659,10 +652,10 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     fun disconnectAndReturnToDevices() {
-        sessionGen.incrementAndGet()
+        val gen = sessionGen.incrementAndGet()
         gamepadController?.disconnectAll()
         decoder.setActiveLayer(AppLayer.Devices.ordinal)
-        decoder.resetSession()
+        decoder.resetSession(gen)
         audioPlayer.stopAndRelease()
         pendingLiveVolume.set(-1)
         pendingLiveHostVolume.set(-1)
@@ -765,21 +758,23 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     fun toggleAutoPrivacy() {
+        val token = sessionGen.get()
         val st = _ui.value
         if (!st.privacyAllowed) return
         val devId = st.activeDevice?.id ?: return
         val next = !st.vdisplayPref.autoPrivacy
         _ui.update { it.copy(vdisplayPref = it.vdisplayPref.copy(autoPrivacy = next)) }
-        ioExecutor.execute { RcNative.nativeSetAutoPrivacy(devId, next) }
+        sessionCtrlExecutor.execute { RcNative.nativeSetAutoPrivacy(devId, token, next) }
     }
 
     fun toggleLockOnDisconnect() {
+        val token = sessionGen.get()
         val st = _ui.value
         if (!st.privacyAllowed || st.privacyScreen) return
         val devId = st.activeDevice?.id ?: return
         val next = !st.vdisplayPref.lockOnDisconnect
         _ui.update { it.copy(vdisplayPref = it.vdisplayPref.copy(lockOnDisconnect = next)) }
-        ioExecutor.execute { RcNative.nativeSetLockOnDisconnect(devId, next) }
+        sessionCtrlExecutor.execute { RcNative.nativeSetLockOnDisconnect(devId, token, next) }
     }
 
     fun setMonitorDpi(id: String, dpi: Int) {
@@ -788,12 +783,13 @@ class RcViewModel : ViewModel(), NativeCallback {
             st.copy(sessionMonitorDpi = next)
         }
         val generation = sessionGen.get()
-        ioExecutor.execute {
+        sessionCtrlExecutor.execute {
             if (sessionGen.get() == generation) RcNative.nativeSetMonitorDpi(id, dpi)
         }
     }
 
     fun toggleRememberMonitorDpi() {
+        val token = sessionGen.get()
         val st = _ui.value
         val devId = st.activeDevice?.id ?: return
         val next = !st.vdisplayPref.rememberMonitorDpi
@@ -816,13 +812,13 @@ class RcViewModel : ViewModel(), NativeCallback {
                 )
             )
         }
-        ioExecutor.execute { RcNative.nativeSetRememberMonitorDpi(devId, next) }
+        sessionCtrlExecutor.execute { RcNative.nativeSetRememberMonitorDpi(devId, token, next) }
     }
 
     fun selectMonitor(index: Int) {
         if (_ui.value.currentMonitorIndex != index) {
             if (_ui.value.hostSupportsMultiTouch) sendTouchFrame(IntArray(0))
-            decoder.markStreamSwitch()
+            decoder.markStreamSwitch(sessionGen.get())
         }
         _ui.update { it.copy(currentMonitorIndex = index, activeWindow = null) }
         ioExecutor.execute { RcNative.nativeSelectMonitor(index) }
@@ -833,7 +829,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         val alreadyPreviewing = stNow.layer == AppLayer.Hub && stNow.activeWindow?.hwnd == window.hwnd
         if (window.monitor in stNow.monitors.indices && window.monitor != stNow.currentMonitorIndex) {
             if (stNow.hostSupportsMultiTouch) sendTouchFrame(IntArray(0))
-            decoder.markStreamSwitch()
+            decoder.markStreamSwitch(sessionGen.get())
         }
         _ui.update { st ->
             val nextMonitor = if (window.monitor in st.monitors.indices) {
@@ -1416,8 +1412,9 @@ class RcViewModel : ViewModel(), NativeCallback {
 
     override fun onStreamInfo(sessionToken: Long, width: Int, height: Int, encoder: String, fps: Int, maxKbps: Int) {
         if (sessionGen.get() != sessionToken) return
-        decoder.onStreamInfo()
+        decoder.onStreamInfo(sessionToken)
         _ui.update { st ->
+            if (sessionGen.get() != sessionToken) return@update st
             // Once video is live, let VideoDecoder.onOutputSizeChanged drive rendered width/height
             // atomically when the new monitor's decoded frame hits SurfaceTexture (prevents
             // stretching the previous monitor's frame to the new monitor's aspect ratio).
@@ -1469,9 +1466,10 @@ class RcViewModel : ViewModel(), NativeCallback {
         val prevId = prevState.monitors.getOrNull(prevState.currentMonitorIndex)?.id
         val nextId = list.getOrNull(clamped)?.id
         if (prevState.hasFirstFrame && prevId != null && nextId != null && prevId != nextId) {
-            decoder.markStreamSwitch()
+            decoder.markStreamSwitch(sessionToken)
         }
         _ui.update {
+            if (sessionGen.get() != sessionToken) return@update it
             it.copy(
                 monitors = list,
                 currentMonitorIndex = clamped,
@@ -1743,13 +1741,21 @@ class RcViewModel : ViewModel(), NativeCallback {
     override fun onPrivacyScreenState(sessionToken: Long, on: Boolean, error: String, allowed: Boolean) {
         if (sessionGen.get() != sessionToken) return
         mainHandler.removeCallbacks(privacyTimeout)
-        _ui.update { it.copy(privacyScreen = on, privacyAllowed = allowed, pendingPrivacy = null) }
+        _ui.update {
+            if (sessionGen.get() != sessionToken) it
+            else it.copy(privacyScreen = on, privacyAllowed = allowed, pendingPrivacy = null)
+        }
         if (allowed) {
-            val lockOn = _ui.value.vdisplayPref.lockOnDisconnect
-            ioExecutor.execute { RcNative.nativeSendLockOnDisconnect(lockOn) }
+            val devId = _ui.value.activeDevice?.id ?: return
+            sessionCtrlExecutor.execute {
+                val lockOn = _ui.value.vdisplayPref.lockOnDisconnect
+                if (sessionGen.get() == sessionToken) {
+                    RcNative.nativeSendLockOnDisconnect(devId, sessionToken, lockOn)
+                }
+            }
         }
         if (error.isNotEmpty()) {
-            mainHandler.post { showToast(error) }
+            mainHandler.post { if (sessionGen.get() == sessionToken) showToast(error) }
         }
     }
 
@@ -1771,7 +1777,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             }.orEmpty(),
         )
         _ui.update { st ->
-            maybeAutoOpenNoDisplay(st.copy(vdisplayPref = pref))
+            if (sessionGen.get() == sessionToken) maybeAutoOpenNoDisplay(st.copy(vdisplayPref = pref)) else st
         }
     }
 
@@ -1804,7 +1810,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         if (sessionGen.get() != sessionToken) return
         // The shown size follows the decoder (onOutputSizeChanged), not the
         // packet, so a new monitor's aspect never stretches the old picture.
-        decoder.submitFrame(codec, key, width, height, data)
+        decoder.submitFrame(sessionToken, codec, key, width, height, data)
     }
 
     override fun onAudioState(sessionToken: Long, audioJson: String) {

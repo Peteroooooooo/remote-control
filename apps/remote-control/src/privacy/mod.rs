@@ -58,15 +58,14 @@ use windows::Win32::{
     Graphics::Gdi::DISPLAYCONFIG_PATH_ACTIVE,
 };
 pub(crate) use driver::{
-    ActiveTargetKey, choose_virtual_spec, confirmed_handoff_source, confirmed_headless,
+    choose_virtual_spec, confirmed_handoff_source, confirmed_headless,
     confirmed_private_sibling, confirmed_private_source, is_headless_placeholder_path,
-    needs_privacy_reapply_after_sibling_close, only_managed_virtual_outputs,
-    pick_privacy_virtual_display, select_active_virtual_display,
+    only_managed_virtual_outputs, pick_privacy_virtual_display,
 };
 #[cfg(test)]
 use driver::{
-    confirm_or_suppress, confirmed_private_path, distinct_desktops, extra_is_restored,
-    private_sibling_path,
+    ActiveTargetKey, confirm_or_suppress, confirmed_private_path, distinct_desktops,
+    extra_is_restored, private_sibling_path, select_active_virtual_display,
 };
 use driver::{
     InputBlocker, collect_active_targets, ensure_private_output, independent_source,
@@ -75,13 +74,16 @@ use driver::{
 };
 pub(crate) use popout::{
     LayoutNotReady, PrivatePopoutNeedsGrant, begin_privacy_switch,
-    evaluate_create_display_policy, private_sibling_allowed, should_cancel_grace,
+    evaluate_create_display_policy, should_cancel_grace,
 };
 use popout::pending_source;
 pub use recovery::recovery_path;
-pub(crate) use recovery::{
-    original_physical_visible, physical_recovery_snapshot, same_saved_layout_with_managed,
-    settle_saved_layout, should_spawn_unlock_restore,
+pub(crate) use recovery::{physical_recovery_snapshot, should_spawn_unlock_restore};
+#[cfg(test)]
+pub(crate) use {
+    driver::needs_privacy_reapply_after_sibling_close,
+    popout::private_sibling_allowed,
+    recovery::{original_physical_visible, same_saved_layout_with_managed, settle_saved_layout},
 };
 #[cfg(test)]
 use recovery::{

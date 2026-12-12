@@ -168,7 +168,6 @@ internal object CapsuleLayoutStore {
 @Composable
 internal fun FullscreenCapsuleOverlay(
     state: RcUiState,
-    rootSizePx: IntSize,
     screenW: Float,
     screenH: Float,
     edgePadPx: Float,

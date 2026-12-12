@@ -559,13 +559,14 @@ impl host::LobbyApp for App {
                     let msg = format!("{e:#}");
                     self.self_update.fail(msg.clone());
                     self.toast(Tone::Warn, msg);
+                } else if let Err(e) = crate::update::spawn_apply_for_attempt(&stage, svc, true, Some(&expected_ver), None, None) {
+                    let msg = format!("{e:#}");
+                    self.self_update.fail(msg.clone());
+                    self.toast(Tone::Err, msg);
                 } else {
                     self.b.prepare_for_self_update();
-                    if let Err(e) = crate::update::launch_apply_and_exit(&stage, svc, true, Some(&expected_ver), None) {
-                        let msg = format!("{e:#}");
-                        self.self_update.fail(msg.clone());
-                        self.toast(Tone::Err, msg);
-                    }
+                    crate::goaway::done();
+                    std::process::exit(0);
                 }
             }
         }
