@@ -254,19 +254,7 @@ pub fn selected_path(conn: &Connection) -> (PathKind, String, f64) {
     (PathKind::None, String::new(), 0.0)
 }
 
-/// Kind and round trip in ms of the path used for sending, without formatting
-/// or allocating the address string.
-pub fn selected_path_kind_rtt(conn: &Connection) -> (PathKind, f64) {
-    selected_path_sample(conn).map_or((PathKind::None, 0.0), |(_, kind, rtt)| (kind, rtt))
-}
-
-/// ID, kind and RTT from the same selected-path snapshot. Path IDs are scoped
-/// to the connection; unlike a kind alone they distinguish two direct paths.
-pub fn selected_path_sample(conn: &Connection) -> Option<(iroh::endpoint::PathId, PathKind, f64)> {
-    conn.paths().iter().find(|p| p.is_selected()).map(|p| {
-        (p.id(), path_kind(p.remote_addr()), p.rtt().as_secs_f64() * 1000.0)
-    })
-}
+pub use rc_net::net::selected_path as selected_path_kind_rtt;
 
 /// A LAN address the connection reaches the other side on: the selected path
 /// if it is one, else any other live direct path to a LAN address. A device

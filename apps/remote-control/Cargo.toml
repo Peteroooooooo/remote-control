@@ -40,6 +40,7 @@ rc-proto = { path = "../../crates/rc-proto" }
 # Claiming the own relay and asking it for a code for another computer.
 rc-relay = { path = "../rc-relay", default-features = false }
 rc-stream = { path = "../../crates/rc-stream" }
+rc-viewer = { path = "../../crates/rc-viewer" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rusty-opus = "1.2"
 serde = { version = "1", features = ["derive"] }

@@ -1,6 +1,7 @@
 use super::*;
 use super::connection::watch_public_pause;
 use super::stats::hint_text;
+pub(super) use rc_viewer::control::encode_stamped_batch;
 
 /// Whether the display a window was pinned to is still one of the host's.
 fn still_there(list: &[crate::proto::MonitorDesc], pinned: &str) -> bool {
@@ -276,25 +277,6 @@ pub(super) fn coalesce_ctrl(batch: &mut Vec<StampedMsg>) {
         }
     }
     batch.truncate(write);
-}
-
-/// Encodes a batch of stamped control messages into one wire buffer, emitting
-/// `Msg::InputTick` before any stamped input message whenever its enqueue
-/// timestamp changes (or after `Msg::Throttle`, which may reset `InputGuard`
-/// on the host).
-pub(super) fn encode_stamped_batch(wire: &mut Vec<u8>, items: impl IntoIterator<Item = StampedMsg>) {
-    let mut last_tick: Option<u32> = None;
-    for item in items {
-        if let Some(ms) = item.tick_ms {
-            if last_tick != Some(ms) {
-                Msg::InputTick { ms }.append_encoded(wire);
-                last_tick = Some(ms);
-            }
-        } else if matches!(item.msg, Msg::Throttle { .. }) {
-            last_tick = None;
-        }
-        item.msg.append_encoded(wire);
-    }
 }
 
 /// Drains `ctrl_rx` on stream reconnect, dropping any stale queued input events

@@ -11,6 +11,7 @@ use iroh::{
     endpoint::{ConnectError, ConnectOptions, ConnectingError, Connection, ConnectionError, IdleTimeout, QuicTransportConfig},
 };
 
+pub use iroh::endpoint::PathId;
 use rc_proto::proto::ALPN;
 use crate::select::same_relay;
 
@@ -491,8 +492,13 @@ pub fn path_kind(addr: &TransportAddr) -> PathKind {
 }
 
 pub fn selected_path(conn: &Connection) -> (PathKind, f64) {
-    conn.paths().iter().find(|p| p.is_selected()).map_or((PathKind::None, 0.0), |p| {
-        (path_kind(p.remote_addr()), p.rtt().as_secs_f64() * 1000.0)
+    selected_path_sample(conn).map_or((PathKind::None, 0.0), |(_, kind, rtt)| (kind, rtt))
+}
+
+/// ID, kind and RTT from the same selected path. IDs are scoped to the connection.
+pub fn selected_path_sample(conn: &Connection) -> Option<(PathId, PathKind, f64)> {
+    conn.paths().iter().find(|p| p.is_selected()).map(|p| {
+        (p.id(), path_kind(p.remote_addr()), p.rtt().as_secs_f64() * 1000.0)
     })
 }
 

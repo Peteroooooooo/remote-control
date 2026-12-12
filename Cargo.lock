@@ -4641,6 +4641,7 @@ dependencies = [
  "rc-proto",
  "rc-relay",
  "rc-stream",
+ "rc-viewer",
  "reqwest",
  "rusty-opus",
  "serde",

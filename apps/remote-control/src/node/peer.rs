@@ -29,37 +29,6 @@ const PATH_LOG_WAIT: Duration = Duration::from_secs(1);
 /// self-hosted relay.
 const RELAY_UPGRADE_COOLDOWN: Duration = Duration::from_secs(20);
 
-/// Smooth samples only while the same path stays selected on this meet
-/// connection. Zero in the snapshot means "no RTT measurement".
-#[derive(Default)]
-pub(super) struct MeetRtt {
-    route: Option<(iroh::endpoint::PathId, PathKind)>,
-    filter: net::FastRtt,
-}
-
-impl MeetRtt {
-    pub(super) fn reset(&mut self) {
-        self.route = None;
-        self.filter.reset();
-    }
-
-    pub(super) fn sample(&mut self, sample: Option<(iroh::endpoint::PathId, PathKind, f64)>) -> (PathKind, f64) {
-        let Some((id, kind, ms)) = sample else {
-            self.reset();
-            return (PathKind::None, 0.0);
-        };
-        if !ms.is_finite() || ms <= 0.0 {
-            self.reset();
-            return (kind, 0.0);
-        }
-        if self.route != Some((id, kind)) {
-            self.filter.reset();
-            self.route = Some((id, kind));
-        }
-        (kind, self.filter.push(ms))
-    }
-}
-
 impl Peer {
     pub(super) fn new() -> Peer {
         Peer {
@@ -754,11 +723,10 @@ async fn serve_meet(sh: Arc<Shared>, conn: Connection) {
                 }
                 if refused_forgotten {
                     let mut st = sh.st.lock().unwrap();
-                    if st.store.is_forgotten(&from) {
-                        log!("{} told via refusal that it was deleted here", from.fmt_short());
-                        st.store.remove(&from);
-                        sh.save(&mut st);
-                    }
+                    if !st.store.is_forgotten(&from) { break; }
+                    log!("{} told via refusal that it was deleted here", from.fmt_short());
+                    st.store.remove(&from);
+                    sh.save(&mut st);
                     if let Some(p) = st.peers.get_mut(&from) {
                         p.lan = None;
                         p.met = None;
