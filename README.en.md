@@ -3,11 +3,11 @@
   <h1>Remote Control</h1>
   <p><a href="README.md">简体中文</a> · <strong>English</strong></p>
   <p>
-    <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS%2013%2B%20(Beta)%20%7C%20Android%2010%2B%20%7C%20iOS%2016%2B%20(Beta)-475569?style=flat-square" alt="Platform" />
+    <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS%2013%2B%20(Beta)%20%7C%20Linux%20(Beta)%20%7C%20Android%2010%2B%20%7C%20iOS%2016%2B%20(Beta)-475569?style=flat-square" alt="Platform" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-64748b?style=flat-square" alt="License" /></a>
   </p>
   <p><strong>Open-source, account-free cross-platform remote desktop, terminal &amp; AI Agent control tool</strong></p>
-  <p>Rust &amp; iroh · Single Windows exe / Native macOS App (Beta) · 144 fps / 4:4:4 · Virtual &amp; Privacy Display · Xbox Gamepad · Self-hosted relay</p>
+  <p>Rust &amp; iroh · Windows / macOS / Linux Cross-Control · 144 fps / 4:4:4 · Virtual &amp; Privacy Display · Xbox Gamepad · Self-hosted relay</p>
   <p>
     <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><strong>Download (GitHub)</strong></a> ·
     <a href="https://cnb.cool/peteroooooooo/remote-control/-/releases"><strong>CNB Mirror</strong></a>
@@ -23,18 +23,18 @@
 </div>
 
 > [!IMPORTANT]
-> **Updating & Compatibility**: Major releases are **not guaranteed to stay backward-compatible**. When upgrading across major versions, please **update all Windows / macOS desktops, Android / iOS devices, and self-hosted `rc-relay` servers together** — mixing old and new versions may cause connection failures or mid-session disconnects.
+> **Updating & Compatibility**: Major releases are **not guaranteed to stay backward-compatible**. When upgrading across major versions, please **update all Windows / macOS / Linux desktops, Android / iOS devices, and self-hosted `rc-relay` servers together** — mixing old and new versions may cause connection failures or mid-session disconnects.
 
 ---
 
 ## Key Highlights
 
-- **High-FPS Cross-Platform Desktop**: Windows and macOS (Beta) can both host and control—up to 144 fps, 4:4:4 crisp text, lossless audio, two-way file clipboard, and cross-monitor window pulling. Windows hosts also support virtual screens, per-monitor scaling, pop-out windows, game mouse, and lock-screen control.
-- **Privacy Screen**: One click hides the remote screen and locks local input against onlookers, with optional auto-enable on connect and auto-lock on disconnect.
-- **Mobile & Tablet PC Hub**: Both Android and iOS (Beta) control Windows and Mac with a live desktop & window hub, Trackpad / Direct-Touch modes, floating keyboard, and external mouse/keyboard. Android adds native multitouch and virtual gamepads ([Android Guide](docs/guides/android.en.md)); iOS adds Picture-in-Picture and Apple Pencil ([iOS Guide](docs/guides/ios.en.md)).
+- **High-FPS Cross-Platform Desktop**: Windows, macOS (Beta), and Linux (Beta, X11 / Wayland & headless) can all host and control—up to 144 fps, 4:4:4 crisp text, lossless audio, two-way file clipboard, and cross-monitor window pulling. Windows hosts also support virtual screens, per-monitor scaling, pop-out windows, game mouse, and lock-screen control.
+- **Privacy Screen**: One click hides the remote screen and locks local input against onlookers, with optional auto-enable on connect and auto-lock on disconnect (Windows and macOS hosts).
+- **Mobile & Tablet PC Hub**: Both Android and iOS (Beta) control Windows, macOS, and Linux with a live desktop & window hub, Trackpad / Direct-Touch modes, floating keyboard, and external mouse/keyboard. Android adds native multitouch and virtual gamepads ([Android Guide](docs/guides/android.en.md)); iOS adds Picture-in-Picture and Apple Pencil ([iOS Guide](docs/guides/ios.en.md)).
 - **Xbox Gamepad**: Windows hosts support physical controller passthrough and Android on-screen virtual gamepads (up to 4 slots with rumble).
 - **Native AI Agent & CLI**: One-click Skill install lets Claude Code and Codex run commands, transfer files, capture screenshots, and drive desktop apps across devices.
-- **Lightweight & Account-Free**: One ~28 MB portable Windows exe and a native macOS app ([macOS Guide](docs/guides/macos.md))—no sign-in required, with custom themes and QR pairing.
+- **Lightweight & Account-Free**: One ~28 MB portable Windows exe, a native macOS app ([macOS Guide](docs/guides/macos.md)), and Linux desktop/headless `.deb` & `.tar.gz` packages—no sign-in required, with custom themes and QR pairing.
 - **Steady on Weak Networks**: End-to-end encrypted over QUIC with dynamic loss recovery; when direct connections fail, self-host `rc-relay` with automatic multi-relay failover and built-in Network Diagnostics.
 
 ---
@@ -43,7 +43,7 @@
 
 | | Remote Control | RustDesk | Sunshine / Apollo + Moonlight | UU Remote | ToDesk / Sunlogin |
 | --- | --- | --- | --- | --- | --- |
-| **Platforms** | Win + macOS (Beta); Android + iOS (Beta, controller only) | All platforms (incl. Web) | All platforms (Apollo host is Win-only) | All platforms | All platforms |
+| **Platforms** | Win + macOS / Linux (Beta); Android + iOS (Beta, controller only) | All platforms (incl. Web) | All platforms (Apollo host is Win-only) | All platforms | All platforms |
 | **Account & Pricing** | No account · Open-source & free | No account · Open-source (Pro paid) | No account · Open-source & free | Login required · Closed-source (VIP for high quality) | Account required · Closed-source (paid tiers) |
 | **Connection** | Direct first · No free public relay (self-hostable) | Direct first · Free public relays or self-hosted | LAN / own VPN (no relay) | Built-in commercial relays | Built-in relays; Sunlogin adds wake hardware |
 | **Video & Audio** | Up to 144 fps · 4:4:4 · Lossless audio (no HDR / mic) | Up to 120 fps · 4:4:4 · AV1 | 120+ fps · 4:4:4 · AV1 & True HDR | Free: 30 fps (with mic); VIP: 4K 144 fps / HDR | Free: 1080p 30 fps; Paid: 4K 144 Hz / HDR |
@@ -56,7 +56,7 @@
 
 **When is another tool a better fit?**
 
-- Need **Linux desktop / mobile hosting**, or a **notarized, out-of-the-box macOS host** → **RustDesk** or commercial tools.
+- Need **mobile hosting / web client**, or a **notarized, out-of-the-box commercial macOS / Linux suite** → **RustDesk** or commercial tools.
 - Primary goal is **AAA game streaming** (true HDR, AV1, PlayStation gyro) → **Sunshine / Apollo + Moonlight / Artemis**.
 - Want **zero network or relay setup** with built-in public relays, cloud game keymaps, or wake hardware → **UU Remote, ToDesk, or Sunlogin**.
 
@@ -64,7 +64,7 @@
 
 ## Current Limitations
 
-- **Platforms & Beta**: No Linux desktop, Windows ARM64, or web client yet; mobile devices can only control computers, not be controlled. macOS and iOS are currently in Beta—Mac does not yet support virtual displays, gamepads, or pre-login access, iOS requires sideloading, and both require manual updates.
+- **Platforms & Beta**: No Windows ARM64 or web client yet; mobile devices can only control computers, not be controlled. macOS, Linux, and iOS are currently in Beta—macOS and Linux do not yet support virtual displays, gamepads, or auto-updates (Linux desktop also lacks Privacy Screen and relies on system FFmpeg / PipeWire or X11 libraries), and iOS requires sideloading.
 - **No free public relay**: Relies on direct connections and basic NAT hole-punching; on strict corporate or campus networks, try [EasyTier](https://github.com/EasyTier/EasyTier) first or self-host `rc-relay`.
 - **Video & peripherals**: No true HDR, AV1 encoding, or USB / printer redirection; gamepad support emulates Xbox 360 on Windows hosts only (no PS gyro or cloud KB/M game profiles).
 - **Audio & sessions**: Audio streams one way from the remote computer (no mic passthrough); only one controller can connect at a time, and Wake-on-LAN is not supported.
@@ -95,16 +95,17 @@ Desktop nodes prefer UDP port `47820` so paired devices can reconnect at a stabl
 
 ## Quick Start
 
-### 1. Remote Desktop (Windows & macOS Beta)
+### 1. Remote Desktop (Windows / macOS / Linux)
 
 - **Windows**: Download `remote-control.exe` from [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) or [CNB](https://cnb.cool/peteroooooooo/remote-control/-/releases) and run it directly.
 - **macOS (Beta, macOS 13+)**: Download the `arm64` or `x86_64` `.zip` from [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) and move `Remote Control.app` to `/Applications`; for Gatekeeper bypass, permissions, and keymaps, see the [macOS Guide (Chinese)](docs/guides/macos.md).
+- **Linux (Beta, amd64 / arm64)**: Download `.deb` or `.tar.gz` packages from [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) in either `desktop` (X11 / Wayland Portal GUI host & viewer, built on Ubuntu 24.04) or `headless` (terminal / `exec` / `cp` service only, built on Ubuntu 22.04/24.04) flavors.
 
 Computers on the same LAN appear automatically—click **Control** to connect. Across networks, copy the host's connection code (or QR code) and press `Ctrl+V` / `⌘V` on the controller. Click **Remember** and mark frequent devices as **My Devices** for prompt-free access; virtual displays, per-monitor scaling, pop-out windows (Windows hosts only), window pulling, and Privacy Screen are all in the toolbar menus.
 
 ### 2. Control a Computer from Your Phone / Tablet (Android & iOS Beta)
 
-Both mobile apps control **Windows and macOS** hosts (automatically switching to Mac keymaps and shortcuts on Mac hosts):
+Both mobile apps control **Windows, macOS, and Linux** hosts (automatically switching to Mac keymaps and shortcuts on Mac hosts):
 
 - **Android**: Install `remote-control.apk` (~7.4 MB, Android 10+, arm64) for LAN discovery, offline QR scan, PC Hub, Trackpad / Direct-Touch modes, external game mouse, and virtual gamepads—see the [Android Guide](docs/guides/android.en.md).
 - **iOS / iPadOS (Beta, iOS 16+)**: Sideload the unsigned IPA from GitHub Actions for PC Hub, live Picture-in-Picture (PiP), Apple Pencil, and iPad external keyboard & mouse—see the [iOS Guide](docs/guides/ios.en.md).
@@ -117,10 +118,11 @@ Both mobile apps control **Windows and macOS** hosts (automatically switching to
 
 - **Windows**: Enable in **Settings → Background Service → Install** (admin) for boot auto-start, background presence, and lock-screen / sign-in / UAC control (lock-screen applies to **My Devices** only). Config lives in `%APPDATA%\remote-control`.
 - **macOS (Beta)**: No system daemon—enable **Start at Login** in Settings to install a per-user LaunchAgent that runs hidden in the menu bar. Data lives in `~/Library/Application Support/remote-control`; pre-login (FileVault), sign-out login window, and lock-screen capture are not supported.
+- **Linux (Beta)**: Supports windowless hosting via `remote-control host` or `systemd --user`; headless servers can install the `headless` package for remote shell and file transfers.
 
 ### 4. AI Agent & CLI
 
-Install via **Settings → AI Integration → AI Skills → Install** on the controller so Claude Code / Codex can write code, troubleshoot, or drive desktop apps (**My Devices** run without prompts). Both Windows and macOS hosts support `shell`, `exec`, `cp`, and `windows`; screenshots (`shot`), UI Automation (`ui`), and locked/headless background execution are Windows-host only. For safety, even with the Windows background service installed, commands run as a standard user by default and only elevate when `--admin` is passed (disable elevation on a host with `remote-control set ai-admin off`). Every call is logged locally for auditing.
+Install via **Settings → AI Integration → AI Skills → Install** on the controller so Claude Code / Codex can write code, troubleshoot, or drive desktop apps (**My Devices** run without prompts). Windows, macOS, and Linux hosts all support `shell`, `exec`, and `cp` (`windows` is supported on Windows and macOS); screenshots (`shot`), UI Automation (`ui`), and locked/headless GUI execution are Windows-host only. For safety, even with the Windows background service installed, commands run as a standard user by default and only elevate when `--admin` is passed (disable elevation on a host with `remote-control set ai-admin off`). Every call is logged locally for auditing.
 
 On Windows the exe is not added to PATH; pass its full path on the CLI (in PowerShell: `& "D:\path\remote-control.exe" devices`):
 
@@ -232,7 +234,7 @@ pause
 ## Updating & License
 
 - **Windows & Android**: Check **Settings → Check for Updates** or run `remote-control update` to upgrade manually (GitHub + CNB mirrors).
-- **macOS & iOS (Beta)**: macOS does not yet have auto-update or CNB mirror sync—download updates manually from [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases); iOS requires re-sideloading the updated IPA.
+- **macOS, Linux & iOS (Beta)**: macOS and Linux do not yet have auto-update or CNB mirror sync—download updates manually from [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases) (upgrade Linux `.deb` via your package manager); iOS requires re-sideloading the updated IPA.
 - Licensed under AGPL-3.0, see [LICENSE](LICENSE). Community: [GitHub Discussions](https://github.com/Peteroooooooo/remote-control/discussions) · [Telegram](https://t.me/+ajbWIp_ct8kwNzc0).
 
 ## Code signing policy

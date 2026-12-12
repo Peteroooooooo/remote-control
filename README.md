@@ -3,11 +3,11 @@
   <h1>Remote Control</h1>
   <p><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
   <p>
-    <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS%2013%2B%20(Beta)%20%7C%20Android%2010%2B%20%7C%20iOS%2016%2B%20(Beta)-475569?style=flat-square" alt="Platform" />
+    <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS%2013%2B%20(Beta)%20%7C%20Linux%20(Beta)%20%7C%20Android%2010%2B%20%7C%20iOS%2016%2B%20(Beta)-475569?style=flat-square" alt="Platform" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-64748b?style=flat-square" alt="License" /></a>
   </p>
   <p><strong>开源、免账号的跨平台远程桌面、终端与 AI Agent 控制工具</strong></p>
-  <p>基于 Rust & iroh · Windows 单 exe / macOS 原生 App（测试版）· 144 fps / 4:4:4 · 虚拟屏 / 隐私屏 / Xbox 手柄 · 支持自建中转</p>
+  <p>基于 Rust & iroh · Windows / macOS / Linux 三端互控 · 144 fps / 4:4:4 · 虚拟屏 / 隐私屏 / Xbox 手柄 · 支持自建中转</p>
   <p>
     <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><strong>下载最新版 (GitHub)</strong></a> ·
     <a href="https://cnb.cool/peteroooooooo/remote-control/-/releases"><strong>国内镜像 (CNB)</strong></a>
@@ -23,18 +23,18 @@
 </div>
 
 > [!IMPORTANT]
-> **更新须知**：大版本迭代**不保证向后兼容**。升级时请将**所有 Windows / macOS 电脑端、Android / iOS 端及自建中转（`rc-relay`）同时更新到最新版本**，新旧混用可能导致连不上或中途断连。
+> **更新须知**：大版本迭代**不保证向后兼容**。升级时请将**所有 Windows / macOS / Linux 电脑端、Android / iOS 端及自建中转（`rc-relay`）同时更新到最新版本**，新旧混用可能导致连不上或中途断连。
 
 ---
 
 ## 核心特性
 
-- **高刷高清、跨平台互控**：Windows 与 macOS（测试版）均可互控，最高 144 fps、4:4:4 清晰文字和无损音质，支持双向文件剪贴板与跨屏拉窗；Windows 被控另支持无屏建虚拟屏、按屏独立缩放、多屏独立副窗、游戏鼠标与锁屏控制。
-- **隐私屏**：远控时一键遮住对方屏幕并锁住本地键鼠，防旁人偷看，支持连上自动开、断开自动锁屏。
-- **手机 / 平板导播台**：Android 与 iOS（测试版）都能控 Windows 和 Mac，连上就能实时预览桌面与所有窗口；支持触控板 / 直触双模式、悬浮键盘和外接键鼠；Android 另有原生多点触控与虚拟手柄（[Android 指南](docs/guides/android.md)），iOS 另有画中画与 Apple Pencil（[iOS 指南](docs/guides/ios.md)）。
+- **高刷高清、跨平台互控**：Windows、macOS（测试版）与 Linux（测试版，支持 X11 / Wayland 及无头服务端）均可互控，最高 144 fps、4:4:4 清晰文字和无损音质，支持双向文件剪贴板与跨屏拉窗；Windows 被控另支持无屏建虚拟屏、按屏独立缩放、多屏独立副窗、游戏鼠标与锁屏控制。
+- **隐私屏**：远控时一键遮住对方屏幕并锁住本地键鼠，防旁人偷看，支持连上自动开、断开自动锁屏（支持 Windows 与 macOS 被控）。
+- **手机 / 平板导播台**：Android 与 iOS（测试版）都能控 Windows、macOS 与 Linux，连上就能实时预览桌面与所有窗口；支持触控板 / 直触双模式、悬浮键盘和外接键鼠；Android 另有原生多点触控与虚拟手柄（[Android 指南](docs/guides/android.md)），iOS 另有画中画与 Apple Pencil（[iOS 指南](docs/guides/ios.md)）。
 - **Xbox 手柄**：Windows 被控支持实体手柄直通与 Android 屏幕虚拟手柄（最多 4 个、带震动）。
 - **原生 AI Agent 与命令行**：一键装 Skill，让 Claude Code、Codex 直接跨电脑跑命令、传文件、截屏并操作桌面软件。
-- **轻量免账号**：Windows 单个约 28 MB exe 双击即用，macOS 为原生 App（[macOS 指南](docs/guides/macos.md)），免注册登录，支持自定义主题与扫码连接。
+- **轻量免账号**：Windows 单个约 28 MB exe 双击即用，macOS 为原生 App（[macOS 指南](docs/guides/macos.md)），Linux 提供桌面版与无头服务版 `.deb` / `.tar.gz`，免注册登录，支持自定义主题与扫码连接。
 - **弱网稳定、可自建中转**：全程端到端加密，基于 QUIC 抗丢包，热点和跨境也稳；直连不通时可自建中转，支持多中转自动择优和一键网络诊断。
 
 ---
@@ -43,7 +43,7 @@
 
 | 维度 | Remote Control | RustDesk | Sunshine / Apollo + Moonlight | UU 远程 | ToDesk / 向日葵 |
 | --- | --- | --- | --- | --- | --- |
-| **平台** | Win + macOS（测试版）；Android + iOS（测试版，仅主控） | 全平台（含网页版） | 全平台（Apollo 服务端仅 Win） | 全平台 | 全平台 |
+| **平台** | Win + macOS / Linux（测试版）；Android + iOS（测试版，仅主控） | 全平台（含网页版） | 全平台（Apollo 服务端仅 Win） | 全平台 | 全平台 |
 | **账号与收费** | 免账号 · 开源免费 | 免账号 · 开源（商用收费） | 免账号 · 开源免费 | 需登录 · 闭源（高画质需 VIP） | 需注册 · 闭源（高画质需付费） |
 | **连接方式** | 直连优先 · 无免费中转（可自建） | 直连优先 · 有免费公共中转，也可自建 | 局域网 / 自己组网（无中转） | 官方多线中转，开箱即用 | 官方中转，开箱即用；向日葵有开机硬件 |
 | **画质与声音** | 最高 144 fps · 4:4:4 · 无损音质（无 HDR / 麦克风） | 最高 120 fps · 4:4:4 · 支持 AV1 | 120+ fps · 4:4:4 · 支持 AV1 和真 HDR | 免费 30 fps（含麦克风）；VIP 支持 4K 144 fps / HDR | 免费 1080p 30 fps；付费支持 4K 144 Hz / HDR |
@@ -56,7 +56,7 @@
 
 **什么情况下更建议选别的工具？**
 
-- 需要 **Linux 桌面 / 手机被控**，或者需要**开箱即用的成熟 macOS 版** → 选 **RustDesk** 或商业远控。
+- 需要 **手机被控 / 网页版**，或者需要**开箱即用的成熟 macOS / Linux 商业方案** → 选 **RustDesk** 或商业远控。
 - 主要用来**串流 3A 游戏**（真 HDR、AV1、PS 手柄陀螺仪）→ 选 **Sunshine / Apollo + Moonlight / Artemis**。
 - **不想折腾组网或自建中转**，想要直接连、网游云键位或硬件开机棒 → 选 **UU 远程、ToDesk 或向日葵**。
 
@@ -64,7 +64,7 @@
 
 ## 目前的局限
 
-- **平台与测试版**：暂不支持 Linux 桌面、Windows ARM64 和网页版；手机只能控电脑，不能被控。macOS 和 iOS 目前是测试版——Mac 端暂不支持虚拟屏、手柄和开机登录前连接，iOS 需要自己签名安装，两端目前都需要手动更新。
+- **平台与测试版**：暂不支持 Windows ARM64 和网页版；手机只能控电脑，不能被控。macOS、Linux 和 iOS 目前是测试版——macOS 与 Linux 暂不支持虚拟屏、手柄与自动更新（Linux 桌面端暂不支持隐私屏，且需系统 FFmpeg / PipeWire 或 X11 运行库），iOS 需要自己签名安装。
 - **没有免费公共中转**：默认靠直连和基础打洞；公司或校园网连不上时，建议先用 [EasyTier](https://github.com/EasyTier/EasyTier) 组网，或者自己搭一个 `rc-relay` 中转。
 - **画质与外设**：不支持真 HDR、AV1 编码，也没有 USB / 打印机转发；手柄只支持在 Windows 端模拟 Xbox 360，不含 PS 陀螺仪和网游云键位。
 - **声音与连接**：只能听对方电脑的声音，不能传本机麦克风；同一时间只允许一台设备控制，不支持远程开机。
@@ -95,16 +95,17 @@
 
 ## 快速上手
 
-### 1. 远程桌面（Windows & macOS 测试版）
+### 1. 远程桌面（Windows / macOS / Linux）
 
 - **Windows**：从 [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) 或 [CNB 国内镜像](https://cnb.cool/peteroooooooo/remote-control/-/releases) 下载 `remote-control.exe` 直接运行。
 - **macOS（测试版，macOS 13+）**：从 [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) 下载 `arm64` 或 `x86_64` 压缩包，拖入「应用程序」运行；未公证放行、系统权限与键位说明见 [macOS 使用指南](docs/guides/macos.md)。
+- **Linux（测试版，amd64 / arm64）**：从 [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) 下载 `desktop`（含 X11 / Wayland Portal 图形桌面与查看器，基于 Ubuntu 24.04）或 `headless`（纯终端 / `exec` / `cp` 无头服务，基于 Ubuntu 22.04/24.04）的 `.deb` 或 `.tar.gz` 安装包。
 
 局域网内自动发现对方，点「控制」即连；跨网络复制连接码（或扫码），主控端直接 `Ctrl+V` / `⌘V` 粘贴。常用电脑点「记住」并设为「我的设备」后可免确认直连；虚拟屏、按屏缩放、独立副窗（仅 Windows 被控）、跨屏拉窗与隐私屏均在工具栏菜单一键开启。
 
 ### 2. 手机 / 平板控制电脑（Android & iOS 测试版）
 
-双端均支持控制 **Windows 与 macOS**（连接 Mac 自动切换 Mac 键位与快捷键）：
+双端均支持控制 **Windows、macOS 与 Linux**（连接 Mac 自动切换 Mac 键位与快捷键）：
 
 - **Android**：下载 `remote-control.apk`（约 7.4 MB，Android 10+，arm64），支持局域网发现、离线扫码、电脑导播台、触控板 / 直触双模式、外接游戏鼠标与虚拟手柄，详见 [Android 使用指南](docs/guides/android.md)。
 - **iOS / iPadOS（测试版，iOS 16+）**：从 GitHub Actions 获取未签名 IPA 自签安装，支持导播台、画中画（PiP）、Apple Pencil 与 iPad 外接键鼠，详见 [iOS 使用指南](docs/guides/ios.md)。
@@ -117,10 +118,11 @@
 
 - **Windows**：在 **「设置 → 后台服务 → 安装」** 启用（需管理员），支持开机自启、关窗后台常驻、锁屏 / 登录界面 / UAC 控制（锁屏控制仅对「我的设备」生效），配置保存在 `%APPDATA%\remote-control`。
 - **macOS（测试版）**：无系统服务，在设置开启 **「登录后自动上线」** 会写入用户级 LaunchAgent 并在菜单栏隐藏常驻，数据目录位于 `~/Library/Application Support/remote-control`；不支持开机首次登录前、注销登录界面以及锁屏画面采集。
+- **Linux（测试版）**：支持 `remote-control host` 无窗口常驻，也可通过 `systemd --user` 托管后台运行；无头服务器可直接安装 `headless` 包提供远程终端与文件传输。
 
 ### 4. AI Agent 与 CLI
 
-主控端打开 **「设置 → AI 集成 → 配置 AI Skills → 安装」**，Claude Code / Codex 就能直接跨设备写代码、排查故障或操作桌面软件（「我的设备」免确认）。Windows 与 macOS 被控均支持 `shell`、`exec`、`cp`、`windows`；截屏（`shot`）、界面控件自动化（`ui`）及后台服务下的锁屏 / 无屏运行仅限 Windows 被控。为避免误操作，Windows 即使装了后台服务也默认按普通用户权限执行，仅在显式加 `--admin` 时提权（可在被控端用 `remote-control set ai-admin off` 彻底禁用）；所有调用都会自动记录到本地审计日志。
+主控端打开 **「设置 → AI 集成 → 配置 AI Skills → 安装」**，Claude Code / Codex 就能直接跨设备写代码、排查故障或操作桌面软件（「我的设备」免确认）。Windows、macOS 与 Linux 被控均支持 `shell`、`exec`、`cp`（`windows` 支持 Windows 与 macOS）；截屏（`shot`）、界面控件自动化（`ui`）及后台服务下的锁屏 / 无屏图形运行仅限 Windows 被控。为避免误操作，Windows 即使装了后台服务也默认按普通用户权限执行，仅在显式加 `--admin` 时提权（可在被控端用 `remote-control set ai-admin off` 彻底禁用）；所有调用都会自动记录到本地审计日志。
 
 Windows 程序默认不加入 PATH，命令行需写 exe 完整路径（PowerShell 带空格写成 `& "D:\路径\remote-control.exe" devices`）：
 
@@ -232,7 +234,7 @@ pause
 ## 更新与许可
 
 - **Windows 与 Android**：在 **「设置 → 检查更新」** 或运行 `remote-control update` 手动升级（GitHub + CNB 双源）。
-- **macOS 与 iOS（测试版）**：macOS 暂未支持自动更新与 CNB 同步，需从 [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases) 手动下载替换；iOS 需重新自签安装。
+- **macOS、Linux 与 iOS（测试版）**：macOS 与 Linux 暂未支持自动更新与 CNB 同步，需从 [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases) 手动下载升级（Linux `.deb` 可通过包管理器覆盖安装）；iOS 需重新自签安装。
 - AGPL-3.0 许可证，见 [LICENSE](LICENSE)。社区交流：[GitHub Discussions](https://github.com/Peteroooooooo/remote-control/discussions) · [Telegram 群](https://t.me/+ajbWIp_ct8kwNzc0) · [LINUX DO 讨论帖](https://linux.do/t/topic/3226554)。
 
 ## 代码签名政策（Code signing policy）
