@@ -186,7 +186,6 @@ impl PrivacyController {
         height: u16,
         hz: u16,
         dpi_percent: u16,
-        live_has_physical: bool,
     ) -> Result<VirtualDisplayInfo> {
         let _op = self.inner.op_lock.lock().unwrap();
         let is_recovering = self.is_recovering();
@@ -201,7 +200,7 @@ impl PrivacyController {
             is_recovering,
             privacy_active,
             privacy_had_physical,
-            live_has_physical,
+            kind == DisplayKind::Auto && (crate::desktop::active_rdp_session() || !confirmed_headless(Some(vd))?),
             kind,
         )?;
         let info = vd.add_remote_with_options(

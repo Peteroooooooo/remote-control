@@ -160,6 +160,7 @@ impl VirtualDisplayManager {
                         continue;
                     }
                     let now = Instant::now();
+                    let has_auto = st.displays.iter().any(|d| d.kind == DisplayKind::Auto);
                     let expired: Vec<_> = st
                         .displays
                         .iter()
@@ -200,6 +201,12 @@ impl VirtualDisplayManager {
                             Err(e) => log!("vdisplay: watchdog reconcile failed: {e:#}"),
                         }
                         last_tick_ms = Some(unsafe { GetTickCount64() });
+                    }
+
+                    if has_auto && !last_ping_failed && !inner.stop.load(Ordering::Relaxed)
+                        && let Err(e) = mgr.retire_auto_if_physical()
+                    {
+                        log!("vdisplay: auto display cleanup deferred: {e:#}");
                     }
 
                     if !expired.is_empty() && !expiry_running.swap(true, Ordering::AcqRel) {
@@ -1124,30 +1131,23 @@ impl VirtualDisplayManager {
         }
     }
 
-    /// Deletes all `Auto` displays immediately (called when a physical display attaches).
-    pub fn remove_auto_displays(&self) -> usize {
+    fn retire_auto_if_physical(&self) -> Result<()> {
         self.background(None, |_| {
-            let ids: Vec<_> = self
-                .list()
-                .into_iter()
-                .filter(|d| d.kind == DisplayKind::Auto)
-                .map(|d| d.id)
-                .collect();
-            let mut removed = 0;
-            for id in ids {
-                match self.close_by_id_if_present(&id, false) {
-                    Ok(Some(_)) => removed += 1,
-                    Ok(None) => {}
-                    Err(e) => log!("vdisplay: could not remove automatic display {id}: {e:#}"),
+            // Recheck both the slot and the live replacement under the display + driver locks.
+            let Ok(_op) = self.inner.op_lock.try_lock() else { return Ok(()); };
+            if crate::desktop::active_rdp_session() { return Ok(()); }
+            crate::desktop::follow()?;
+            let managed = self.list();
+            let (paths, modes) = crate::ccd::query_active_config()?;
+            if crate::privacy::physical_output_ready(&paths, &modes, &managed) {
+                for d in managed.iter().filter(|d| d.kind == DisplayKind::Auto) {
+                    self.close_by_id_if_present_locked_with_icons(&d.id, None, false)?;
+                    log!("vdisplay: physical output returned; removed auto display {}", d.id);
                 }
             }
-            Ok(removed)
-        })
-        .unwrap_or_else(|e| {
-            log!("vdisplay: remove auto displays: {e:#}");
-            None
-        })
-        .unwrap_or(0)
+            Ok(())
+        })?;
+        Ok(())
     }
 
     /// Closes every active virtual display. When `clear_persistent_config` is true

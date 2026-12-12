@@ -58,7 +58,7 @@ use windows::Win32::{
     Graphics::Gdi::DISPLAYCONFIG_PATH_ACTIVE,
 };
 pub(crate) use driver::{
-    choose_virtual_spec, confirmed_handoff_source, confirmed_headless,
+    choose_virtual_spec, confirmed_handoff_source, confirmed_headless, physical_output_ready,
     confirmed_private_sibling, confirmed_private_source, is_headless_placeholder_path,
     only_managed_virtual_outputs, pick_privacy_virtual_display,
 };
@@ -92,7 +92,7 @@ use recovery::{
 use recovery::{RecoveryMarker, structs_to_hex, target_signal};
 
 #[derive(Clone, Copy)]
-pub(crate) enum PrivacyRequest { Manual, Automatic, AutomaticReuseOnly }
+pub(crate) enum PrivacyRequest { Manual, Automatic }
 
 /// Grace period after an unexpected disconnect before locking & restoring physical displays.
 pub const RECONNECT_GRACE: Duration = Duration::from_secs(12);
@@ -430,9 +430,8 @@ impl PrivacyController {
         }
 
         // Query the current input desktop, before closing any existing windows.
-        let desktop = crate::desktop::follow();
+        crate::desktop::follow()?;
         if !begin_privacy_switch(request, || {
-            desktop?;
             vd.with_stable_topology(|| {
                 let (paths, _) = query_active_config()?;
                 Ok(only_managed_virtual_outputs(&paths, &vd.list()))
@@ -489,8 +488,6 @@ impl PrivacyController {
                 }))
             }).cloned() {
                 (existing, None)
-            } else if !had_physical && matches!(request, PrivacyRequest::AutomaticReuseOnly) {
-                bail!("{}", tr("未找到可安全采集的虚拟屏", "No usable virtual display to capture"));
             } else {
                 let spec = preferred.unwrap_or_else(|| {
                     let (width, height, hz) = choose_virtual_spec(primary_spec.0, primary_spec.1, primary_spec.2);

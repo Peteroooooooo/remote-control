@@ -40,6 +40,20 @@ pub(crate) fn confirmed_headless(vd: Option<&VirtualDisplayManager>) -> Result<b
     Ok(paths.iter().all(|p| is_headless_placeholder_path(p) || path_is_virtual(p, &managed)))
 }
 
+/// An unrecognized target blocks auto-creation, but cannot justify deleting a working output.
+pub(crate) fn physical_output_ready(paths: &[DISPLAYCONFIG_PATH_INFO], modes: &[DISPLAYCONFIG_MODE_INFO],
+    managed: &[VirtualDisplayInfo]) -> bool {
+    use windows::Win32::Devices::Display::{
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER,
+    };
+    paths.iter().any(|p| !is_headless_placeholder_path(p) && !path_is_virtual(p, managed)
+        && !matches!(p.targetInfo.outputTechnology, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL)
+        && source_rect(p, modes).is_some_and(|(_, _, w, h)| w != 0 && h != 0)
+        && super::target_signal(p, modes).is_some())
+}
+
 /// Clamps a physical primary display's `(width, height, hz)` into SudoVDA's
 /// accepted bounds (even dimensions, long side 1280..=3840, short side 720..=2160,
 /// hz 60..=240).
@@ -287,7 +301,7 @@ pub(super) fn confirmed_private_path<'a>(paths: &'a [DISPLAYCONFIG_PATH_INFO], d
 {
     let target = displays.iter().find(|v| v.id.eq_ignore_ascii_case(id))
         .ok_or_else(|| anyhow!("未找到目标虚拟屏 / Privacy target not found"))?;
-    if paths.iter().any(|p| !path_is_virtual(p, displays)) {
+    if !only_managed_virtual_outputs(paths, displays) {
         bail!("存在未受保护的活动输出 / An unprotected display output is active");
     }
     Ok(&paths[privacy_path_index(paths, target)?])

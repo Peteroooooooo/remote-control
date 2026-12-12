@@ -595,6 +595,18 @@ impl SessionConn for Connection {
     }
 }
 
+// Automatic privacy owns its temporary output. Never pre-create an ordinary Auto
+// display for it; a remembered first slot instead belongs to the controller.
+fn headless_target(hello: &VdisplayHello, first: Option<VdisplaySpec>) -> Option<(DisplayKind, VdisplaySpec)> {
+    if let Some(spec) = first { return Some((DisplayKind::Temporary, spec)); }
+    if hello.auto_privacy { return None; }
+    match hello.auto_mode {
+        1 => Some((DisplayKind::Auto, hello.auto_spec)),
+        2 => Some((DisplayKind::Auto, hello.saved_spec)),
+        _ => None,
+    }
+}
+
 /// Do not start any desktop or thumbnail producer until the selected virtual output is
 /// visible to the capture backend and no physical output is attached to the desktop.
 fn private_target_ready(target: Option<&str>, monitors: &[crate::proto::MonitorDesc]) -> bool {
@@ -697,7 +709,7 @@ async fn stream(
     let needs_private_target = auto_privacy || active_for_peer || private_grant.is_some();
     let preferred_spec = crate::privacy::preferred_spec(&vdisp_hello);
 
-    let rdp_active = tokio::task::spawn_blocking(crate::desktop::active_rdp_session).await.unwrap_or(false);
+    let rdp_active = tokio::task::spawn_blocking(crate::desktop::active_rdp_session).await?;
     if rdp_active {
         log!("vdisplay: active Windows RDP session detected; skipping auto virtual display creation");
     }
@@ -734,47 +746,38 @@ async fn stream(
         && !hello.restore_vdisplays.is_empty()
         && vdisplay.is_some();
 
-    let headless_spec = match vdisp_hello.auto_mode {
-        1 => Some(vdisp_hello.auto_spec),
-        2 => Some(vdisp_hello.saved_spec),
-        _ => None,
-    };
-    let (headless, first_restored) = if shared_services && !read_only && !rdp_active && !active_for_peer
-        && (auto_privacy || want_vdisplay_restore || headless_spec.is_some())
+    let first = want_vdisplay_restore.then(|| hello.restore_vdisplays[0]);
+    let first_restored = if shared_services && !read_only && !rdp_active && !active_for_peer && driver_ready
+        && let Some((kind, spec)) = headless_target(&vdisp_hello, first)
         && let Some(vd) = vdisplay.clone()
     {
         let (cid, pname, p, selection, connection) =
             (peer_id.clone(), peer_name.clone(), privacy.clone(), sh.clone(), conn.clone());
-        let first = want_vdisplay_restore.then(|| hello.restore_vdisplays[0]);
         let prepared = tokio::task::spawn_blocking(move || -> Result<_> {
-            if !crate::privacy::confirmed_headless(Some(&vd))? { return Ok((false, None)); }
-            let target = if let Some(first) = first && driver_ready {
-                let out = p.restore_remembered_displays(&vd, &cid, &pname, &[first], || connection.close_reason().is_some());
+            if !crate::privacy::confirmed_headless(Some(&vd))? { return Ok(None); }
+            if kind == DisplayKind::Temporary {
+                let out = p.restore_remembered_displays(&vd, &cid, &pname, &[spec], || connection.close_reason().is_some());
                 if let Some(err) = out.error { log!("vdisplay: first remembered display: {err}"); }
-                out.snapshot.into_iter().find(|e| e.saved_index == Some(0)).map(|e| e.id)
-            } else if let Some(spec) = headless_spec
-                && driver_ready
-                && !crate::monitors::observe_now(&selection.monitors).iter().any(|m| m.is_virtual)
-            {
-                Some(p.create_display(&vd, &cid, &pname, DisplayKind::Auto,
-                    spec.width, spec.height, spec.hz, spec.dpi_percent, false)?.id)
-            } else { None };
-            Ok((true, target))
+                return Ok(out.snapshot.into_iter().find(|e| e.saved_index == Some(0)).map(|e| e.id));
+            }
+            if crate::monitors::observe_now(&selection.monitors).iter().any(|m| m.is_virtual) { return Ok(None); }
+            Ok(Some(p.create_display(&vd, &cid, &pname, kind,
+                spec.width, spec.height, spec.hz, spec.dpi_percent)?.id))
         }).await?;
         match prepared {
-            Ok(headless) => headless,
+            Ok(target) => target,
             Err(e) if auto_privacy =>
                 return refuse_private_start(conn, &mut send, format!("{e:#}"), allow_privacy, privacy.is_active()).await,
-            Err(e) => { log!("vdisplay: could not prepare a headless output: {e:#}"); (false, None) }
+            Err(e) => { log!("vdisplay: could not prepare a headless output: {e:#}"); None }
         }
-    } else { (false, None) };
+    } else { None };
 
     let privacy_target_id = if auto_privacy {
         let p = privacy.clone();
         let cid = peer_id.clone();
         let pname = peer_name.clone();
-        let request = if headless { crate::privacy::PrivacyRequest::AutomaticReuseOnly } else { crate::privacy::PrivacyRequest::Automatic };
-        let spec = hello.restore_vdisplays.first().copied().filter(|_| want_vdisplay_restore).or(preferred_spec);
+        let request = crate::privacy::PrivacyRequest::Automatic;
+        let spec = first.or(preferred_spec);
         let sid = conn.stable_id();
         match tokio::task::spawn_blocking(move || p.enable(&cid, &pname, spec, request, || close_detached_for_privacy(sid))).await {
             Ok(Ok(Some(target))) => Some(target),
@@ -798,7 +801,6 @@ async fn stream(
         let vd = vdisplay.clone();
         tokio::task::spawn_blocking(move || {
             if needs_private_target {
-                // Observe the topology without the normal probe's auto-display cleanup.
                 let list = crate::monitors::observe_now(&sh.monitors);
                 if let Some(id) = private_id
                     && let Ok(i) = crate::monitors::private_index(&list, &id)
@@ -1038,7 +1040,7 @@ async fn stream(
         wtx.clone(),
     ));
     tokio::spawn(watch_path(conn.clone(), tx.clone(), audio_paused, sh.clone(), wtx.clone()));
-    tokio::spawn(watch_hint(conn.clone(), sh.clone(), wtx.clone()));
+    tokio::spawn(watch_hint(conn.clone(), sh.clone(), wtx.clone(), rdp_active));
     let result = control_loop(
         recv,
         &sh,
@@ -1281,13 +1283,14 @@ async fn watch_path(
 /// Tells the viewer why no picture comes (`Msg::Hint`), and when it comes
 /// again. The session stays: the capture loop keeps trying and the picture
 /// comes back by itself.
-async fn watch_hint(conn: Connection, sh: Arc<PipeShared>, wtx: mpsc::UnboundedSender<Msg>) {
-    let mut last = HINT_NONE;
+async fn watch_hint(conn: Connection, sh: Arc<PipeShared>, wtx: mpsc::UnboundedSender<Msg>, rdp_active: bool) {
+    let mut last = if rdp_active { HINT_RDP } else { HINT_NONE };
+    if rdp_active { let _ = wtx.send(Msg::Hint { what: last }); }
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     while conn.close_reason().is_none() {
         tick.tick().await;
         let no_display = sh.no_display.load(Ordering::Relaxed);
-        let hint = tokio::task::spawn_blocking(move || {
+        let Ok(hint) = tokio::task::spawn_blocking(move || {
             if crate::desktop::active_rdp_session() {
                 HINT_RDP
             } else if no_display {
@@ -1295,19 +1298,27 @@ async fn watch_hint(conn: Connection, sh: Arc<PipeShared>, wtx: mpsc::UnboundedS
             } else {
                 crate::desktop::secure_screen_hint()
             }
-        })
-        .await
-        .unwrap_or(HINT_NONE);
+        }).await else { continue; };
         if hint != last {
             log!("hint to the viewer: {hint} (was {last})");
+            apply_hint_change(&sh, last, hint);
             last = hint;
-            if hint == HINT_NONE {
-                sh.want_key.store(true, Ordering::Relaxed);
-            }
             if wtx.send(Msg::Hint { what: hint }).is_err() {
                 return;
             }
         }
+    }
+}
+
+fn apply_hint_change(sh: &PipeShared, last: u8, hint: u8) {
+    if last == HINT_RDP {
+        // An RDP handoff can replace the capture source without changing its DXGI name.
+        #[cfg(windows)]
+        sh.monitors.request_reopen();
+        sh.notify_wake();
+    }
+    if hint == HINT_NONE {
+        sh.want_key.store(true, Ordering::Relaxed);
     }
 }
 
@@ -1699,12 +1710,11 @@ async fn control_loop(
                     });
                     continue;
                 };
-                let live_has_physical = crate::monitors::has_physical(&sh.monitors);
                 let cid = peer_id.to_string();
                 let pname = peer_name.to_string();
                 let (p, state) = (privacy.clone(), sh.clone());
                 let res = tokio::task::spawn_blocking(move || during_private_display_change(&state, &p, Some(&vd), ||
-                    p.create_display(&vd, &cid, &pname, d_kind, width, height, hz, dpi_percent, live_has_physical)))
+                    p.create_display(&vd, &cid, &pname, d_kind, width, height, hz, dpi_percent)))
                 .await;
                 match res {
                     Ok(Ok(info)) => {
@@ -2102,6 +2112,38 @@ async fn control_loop(
 mod tests {
     use super::{SessionConn, replace_session};
     use iroh::{EndpointId, SecretKey};
+
+    #[cfg(windows)]
+    #[test]
+    fn issue11_headless_auto_privacy_never_precreates_an_auto_display() {
+        use super::{DisplayKind, VdisplayHello, VdisplaySpec, headless_target};
+        let mut hello = VdisplayHello {
+            auto_spec: VdisplaySpec { width: 1920, ..Default::default() },
+            saved_spec: VdisplaySpec { width: 2560, ..Default::default() },
+            ..Default::default()
+        };
+        for (mode, expected) in [(0, None), (1, Some(hello.auto_spec)), (2, Some(hello.saved_spec)), (3, None)] {
+            hello.auto_mode = mode;
+            hello.auto_privacy = false;
+            assert_eq!(headless_target(&hello, None), expected.map(|s| (DisplayKind::Auto, s)));
+            hello.auto_privacy = true;
+            assert_eq!(headless_target(&hello, None), None);
+            assert_eq!(headless_target(&hello, Some(hello.saved_spec)), Some((DisplayKind::Temporary, hello.saved_spec)));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn issue11_rdp_exit_reopens_without_unpinning_the_private_target() {
+        use super::{HINT_NO_DISPLAY, HINT_NONE, HINT_RDP, PipeShared, apply_hint_change};
+        let sh = PipeShared::default();
+        sh.monitors.protect("private".into(), false);
+        apply_hint_change(&sh, HINT_NONE, HINT_RDP);
+        assert!(!crate::monitors::switch_pending(&sh.monitors));
+        apply_hint_change(&sh, HINT_RDP, HINT_NO_DISPLAY);
+        assert!(crate::monitors::switch_pending(&sh.monitors));
+        assert!(sh.monitors.requires_exact_output());
+    }
 
     #[cfg(windows)]
     #[test]

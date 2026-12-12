@@ -33,7 +33,7 @@ use crate::{
     gpu::Gpu,
     log,
     proto::{MonitorDesc, Msg, VDISP_KIND_NONE},
-    vdisplay::{self, ActivePath, DisplayKind, VirtualDisplayManager},
+    vdisplay::{self, ActivePath, VirtualDisplayManager},
 };
 
 /// How often the capture loop looks for added, removed or changed displays.
@@ -68,6 +68,10 @@ impl Selection {
 
     pub fn is_detached(&self) -> bool {
         self.1
+    }
+
+    pub(crate) fn request_reopen(&self) {
+        self.0.lock().unwrap().switch = true;
     }
 
     /// A private primary window keeps its normal services, but like a detached window
@@ -414,39 +418,6 @@ fn enumerate(vdisp: Option<&VirtualDisplayManager>) -> Result<Vec<Found>> {
     Ok(found)
 }
 
-/// Removes `Auto` virtual displays whenever at least one physical display is attached.
-fn cleanup_auto_if_physical(sel: &Selection, vdisp: Option<&VirtualDisplayManager>, found: &[Found]) -> bool {
-    let Some(mgr) = vdisp else {
-        return false;
-    };
-    let has_phys = found.iter().any(|f| !f.desc.is_virtual);
-    if !has_phys {
-        return false;
-    }
-    let auto_ids: Vec<String> = mgr
-        .list()
-        .into_iter()
-        .filter(|d| d.kind == DisplayKind::Auto)
-        .map(|d| d.id)
-        .collect();
-    if auto_ids.is_empty() {
-        return false;
-    }
-    let removed = mgr.remove_auto_displays();
-    if removed > 0 {
-        log!("physical display attached: removed {removed} auto virtual display(s)");
-        let mut s = sel.0.lock().unwrap();
-        if let Some(w) = &s.wanted_id
-            && auto_ids.iter().any(|id| id == w)
-        {
-            s.wanted_id = None;
-        }
-        true
-    } else {
-        false
-    }
-}
-
 /// The display to stream:
 /// 1. `wanted_id` (matching `m.id` or `m.name`) if present
 /// 2. Primary physical display
@@ -485,22 +456,12 @@ pub fn set_wanted_id(sel: &Selection, id: Option<String>, trigger_switch: bool) 
     }
 }
 
-pub fn has_physical(sel: &Selection) -> bool {
-    sel.0.lock().unwrap().list.iter().any(|m| !m.is_virtual)
-}
-
-/// Probes current displays at session startup (and cleans up stale `Auto` displays
-/// if a physical monitor is already present).
+/// Probes current displays without changing the Windows topology.
 pub fn probe(sel: &Selection) -> Vec<MonitorDesc> {
     let vdisp = sel.0.lock().unwrap().vdisp.clone();
-    let Ok(mut found) = enumerate(vdisp.as_ref()) else {
+    let Ok(found) = enumerate(vdisp.as_ref()) else {
         return Vec::new();
     };
-    if !sel.requires_exact_output() && cleanup_auto_if_physical(sel, vdisp.as_ref(), &found)
-        && let Ok(refreshed) = enumerate(vdisp.as_ref())
-    {
-        found = refreshed;
-    }
     let list: Vec<MonitorDesc> = found.into_iter().map(|f| f.desc).collect();
     let mut s = sel.0.lock().unwrap();
     if let Some(id) = &s.private_id {
@@ -576,10 +537,7 @@ fn apply_refreshed_list(sel: &Selection, list: Vec<MonitorDesc>) -> Msg {
 /// when switching between monitors on the same GPU).
 pub fn open_with_gpu(sel: &Selection, cached_gpu: &mut Option<Gpu>) -> Result<(IDXGIOutput1, RECT, Option<Arc<AtomicBool>>)> {
     let vdisp = sel.0.lock().unwrap().vdisp.clone();
-    let mut found = enumerate(vdisp.as_ref())?;
-    if !sel.requires_exact_output() && cleanup_auto_if_physical(sel, vdisp.as_ref(), &found) {
-        found = enumerate(vdisp.as_ref())?;
-    }
+    let found = enumerate(vdisp.as_ref())?;
     let list: Vec<MonitorDesc> = found.iter().map(|f| f.desc.clone()).collect();
     let mut s = sel.0.lock().unwrap();
     let private_id = s.private_id.clone();
@@ -821,12 +779,6 @@ pub fn should_reopen(sel: &Selection) -> bool {
     // A clone can change CCD topology while leaving DXGI's display list unchanged.
     if let Some(name) = &verify_source && sel.verify_private_sibling_output(name).is_err() { return true; }
     let Ok(found) = enumerate(vdisp.as_ref()) else { return verify_source.is_some() };
-    if !sel.requires_exact_output() && let Some(mgr) = &vdisp
-        && found.iter().any(|f| !f.desc.is_virtual)
-        && mgr.list().iter().any(|d| d.kind == DisplayKind::Auto)
-    {
-        return true;
-    }
     let s = sel.0.lock().unwrap();
     let changed = found.len() != s.list.len() || found.iter().zip(&s.list).any(|(f, m)| f.desc != *m);
     if changed {

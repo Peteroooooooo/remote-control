@@ -327,6 +327,8 @@ fn select_active_virtual_display_skips_ghosts_and_ignores_recycled_names() {
     virt_path.targetInfo.adapterId = virt_luid;
     virt_path.targetInfo.id = 262;
     assert!(path_is_virtual(&virt_path, &vdisps));
+    assert!(confirmed_private_path(&[virt_path], &vdisps, "slot-2").is_err(), "unavailable target");
+    virt_path.targetInfo.targetAvailable = true.into();
     assert!(confirmed_private_path(&[phys_path, virt_path], &vdisps, "slot-2").is_err(),
         "a shared GDI source can drive a physical clone; inspect its CCD target");
     assert!(confirmed_private_path(&[virt_path], &vdisps, "slot-1").is_err());

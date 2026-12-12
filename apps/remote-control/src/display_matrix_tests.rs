@@ -122,6 +122,23 @@ fn mk_monitor_desc(id: &str, name: &str, x: i32, y: i32, w: u32, h: u32, is_virt
     }
 }
 
+#[test]
+fn issue11_auto_cleanup_requires_a_live_physical_replacement() {
+    use crate::privacy::physical_output_ready;
+    use windows::Win32::Devices::Display::DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL;
+    let mut modes = Vec::new();
+    let mut real = mk_physical_path(&mut modes, 1, 10, 0, 0, 1920, 1080, 60);
+    let managed = mk_managed_vdisp("auto", 1, 10);
+    assert!(physical_output_ready(&[real], &modes, &[]));
+    assert!(!physical_output_ready(&[real], &modes, &[managed]));
+    assert!(!physical_output_ready(&[real], &modes[..1], &[]));
+    real.targetInfo.statusFlags = 0x4;
+    assert!(!physical_output_ready(&[real], &modes, &[]));
+    real.targetInfo.statusFlags = 0;
+    real.targetInfo.outputTechnology = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL;
+    assert!(!physical_output_ready(&[real], &modes, &[]));
+}
+
 /// 1. 5 Host Profiles × Fail-Closed Headless Placeholder Detection.
 #[test]
 fn matrix_headless_placeholder_profiles_fail_closed() {

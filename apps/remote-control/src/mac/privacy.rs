@@ -82,7 +82,6 @@ pub(crate) fn should_cancel_grace(owner_peer: &str, connected_peer: &str) -> boo
 pub(crate) enum PrivacyRequest {
     Manual,
     Automatic,
-    AutomaticReuseOnly,
 }
 
 pub(crate) fn confirmed_headless(_vd: Option<&VirtualDisplayManager>) -> Result<bool> {
@@ -300,7 +299,6 @@ impl PrivacyController {
         _height: u16,
         _hz: u16,
         _dpi_percent: u16,
-        _live_has_physical: bool,
     ) -> Result<VirtualDisplayInfo> {
         Err(no_virtual_displays())
     }
