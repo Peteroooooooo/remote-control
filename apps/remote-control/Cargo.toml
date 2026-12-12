@@ -35,7 +35,7 @@ raw-window-handle = "0.6"
 rc-audio = { path = "../../crates/rc-audio" }
 rc-ident = { path = "../../crates/rc-ident" }
 rc-net = { path = "../../crates/rc-net" }
-rc-node = { path = "../../crates/rc-node" }
+rc-node = { path = "../../crates/rc-node", features = ["doctor"] }
 rc-proto = { path = "../../crates/rc-proto" }
 # Claiming the own relay and asking it for a code for another computer.
 rc-relay = { path = "../rc-relay", default-features = false }

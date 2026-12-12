@@ -8,7 +8,7 @@
 use std::os::windows::process::CommandExt;
 use std::{
     collections::HashSet,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket},
     path::PathBuf,
     process::Command,
     time::{Duration, Instant},
@@ -18,11 +18,11 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, Subcommand};
 use iroh::{
-    Endpoint, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey, Watcher,
-    endpoint::presets,
+    RelayUrl,
     unstable_net_report::{NetReport, Probe},
 };
 use netdev::interface::types::InterfaceType;
+use rc_node::doctor::{self as probes, DnsAnomaly, ProbeError, RelayTimings, is_cgnat_v4, is_fake_ip};
 #[cfg(windows)]
 use winreg::{RegKey, enums::*};
 
@@ -440,12 +440,6 @@ struct LocalEnv {
     router_url: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum DnsAnomaly {
-    FakeIp { host: String, ip: Ipv4Addr },
-    Sinkhole { host: String, ip: IpAddr },
-}
-
 #[derive(Clone, Debug)]
 struct OwnRelayProbe {
     display_host: String,
@@ -490,27 +484,14 @@ pub async fn diagnose(input: DoctorInput) -> DoctorReport {
         });
 
     // Build probe URLs strictly honoring `input.public_relays`.
-    let mut own_flat: Vec<RelayUrl> = Vec::new();
-    for group in &input.own_relays {
-        rc_relay::tls::learn_all(group);
-        for u in group {
-            if !own_flat.contains(u) {
-                own_flat.push(u.clone());
-            }
-        }
-    }
+    rc_relay::tls::learn_all(input.own_relays.iter().flatten());
     let policy = rc_node::policy::DoctorPolicy::desktop(input.public_relays);
     let pub_urls: Vec<RelayUrl> = if policy.include_public_relays {
         net::public_relays()
     } else {
         Vec::new()
     };
-    let mut all_probe_urls = own_flat.clone();
-    for u in &pub_urls {
-        if !all_probe_urls.contains(u) {
-            all_probe_urls.push(u.clone());
-        }
-    }
+    let all_probe_urls = probes::probe_urls(&input.own_relays, &pub_urls);
 
     let distinct_hosts: HashSet<String> = all_probe_urls
         .iter()
@@ -519,15 +500,10 @@ pub async fn diagnose(input: DoctorInput) -> DoctorReport {
     let distinct_host_count = distinct_hosts.len();
 
     let gw_v4 = local.primary_physical.as_ref().and_then(|a| a.gateway_v4);
+    let has_v6_detour = local.ipv6_detour.is_some();
     let (dns_anomaly, net_report, router_url) = tokio::join!(
-        check_dns_anomaly(&all_probe_urls),
-        async {
-            if !all_probe_urls.is_empty() {
-                run_iroh_net_report(&all_probe_urls, local.ipv6_detour.is_some()).await
-            } else {
-                None
-            }
-        },
+        probes::check_dns_anomaly(&all_probe_urls),
+        probes::net_report(&all_probe_urls, rc_relay::tls::ca(), has_v6_detour),
         probe_router_url(gw_v4),
     );
     local.router_url = router_url;
@@ -537,7 +513,6 @@ pub async fn diagnose(input: DoctorInput) -> DoctorReport {
     // an own relay's QAD probe; probing each missed own relay directly prevents false "7842/UDP" warnings.
     let all_probe_urls_len = all_probe_urls.len();
     let local_has_v6 = !local.all_global_v6.is_empty();
-    let has_v6_detour = local.ipv6_detour.is_some();
     let main_has_global_v4 = net_report.as_ref().and_then(|r| r.global_v4).is_some();
     let mut own_handles = Vec::new();
     for (group_idx, group) in input.own_relays.iter().enumerate() {
@@ -545,26 +520,16 @@ pub async fn diagnose(input: DoctorInput) -> DoctorReport {
             continue;
         }
         let display_host = group.first().map(clean_relay_label).unwrap_or_default();
-        let (mut https_ms, mut qad_v4_ms, mut qad_v6_ms) = (None, None, None);
+        let mut timings = RelayTimings::default();
         if let Some(rep) = &net_report {
-            for (probe, url, dur) in rep.relay_latency.iter() {
-                if group.contains(url) {
-                    let ms = dur.as_millis().max(1) as u64;
-                    match probe {
-                        Probe::Https => https_ms = Some(https_ms.map_or(ms, |old: u64| old.min(ms))),
-                        Probe::QadIpv4 => qad_v4_ms = Some(qad_v4_ms.map_or(ms, |old: u64| old.min(ms))),
-                        Probe::QadIpv6 => qad_v6_ms = Some(qad_v6_ms.map_or(ms, |old: u64| old.min(ms))),
-                        _ => {}
-                    }
-                }
-            }
+            timings.observe(rep, group);
         }
         let group_owned = group.clone();
         own_handles.push(tokio::spawn(async move {
-            let need_initial_inspect =
-                https_ms.is_none() || (qad_v4_ms.is_none() && qad_v6_ms.is_none());
-            let (is_lan_relay, has_ipv4, has_ipv6) = if need_initial_inspect {
-                inspect_relay_group_addrs(&group_owned).await
+            let mut https_ms = timings.https_ms;
+            let need_qad_recheck = timings.qad_v4_ms.is_none() && timings.qad_v6_ms.is_none();
+            let (is_lan_relay, has_ipv4, has_ipv6) = if https_ms.is_none() || need_qad_recheck {
+                probes::inspect_relay_group_addrs(&group_owned).await
             } else {
                 (false, true, false)
             };
@@ -600,8 +565,7 @@ pub async fn diagnose(input: DoctorInput) -> DoctorReport {
             }
 
             let v6_only_skipped_udp = https_ms.is_some()
-                && qad_v4_ms.is_none()
-                && qad_v6_ms.is_none()
+                && need_qad_recheck
                 && !is_lan_relay
                 && has_v6_detour
                 && !has_ipv4;
@@ -611,34 +575,24 @@ pub async fn diagnose(input: DoctorInput) -> DoctorReport {
             // (b) it's the primary non-LAN own relay and we have another probe server (so we can
             //     independently observe its external IPv4 to detect split-exit / side-router proxies).
             let mut observed_v4: Option<Ipv4Addr> = None;
-            let need_qad_recheck = qad_v4_ms.is_none() && qad_v6_ms.is_none();
             let need_split_exit_sample = group_idx == 0 && main_has_global_v4;
             if https_ms.is_some()
                 && (need_qad_recheck || need_split_exit_sample)
                 && !is_lan_relay
                 && !v6_only_skipped_udp
                 && all_probe_urls_len > group_owned.len()
-                && let Some(sub_rep) = run_iroh_net_report(&group_owned, has_v6_detour).await
+                && let Some(sub_rep) =
+                    probes::net_report(&group_owned, rc_relay::tls::ca(), has_v6_detour).await
             {
                 observed_v4 = sub_rep.global_v4.map(|g| *g.ip());
-                for (probe, url, dur) in sub_rep.relay_latency.iter() {
-                    if group_owned.contains(url) {
-                        let ms = dur.as_millis().max(1) as u64;
-                        match probe {
-                            Probe::QadIpv4 => {
-                                qad_v4_ms = Some(qad_v4_ms.map_or(ms, |old: u64| old.min(ms)));
-                            }
-                            Probe::QadIpv6 => {
-                                qad_v6_ms = Some(qad_v6_ms.map_or(ms, |old: u64| old.min(ms)));
-                            }
-                            _ => {}
-                        }
-                    }
-                }
+                timings.observe(&sub_rep, &group_owned);
             }
 
             let ws_upgrade_err = if https_ms.is_some() {
-                probe_own_relay_ws_upgrade(&group_owned).await.err()
+                probes::probe_ws_upgrade(&group_owned, rc_relay::tls::ca())
+                    .await
+                    .err()
+                    .map(probe_error)
             } else {
                 None
             };
@@ -646,8 +600,8 @@ pub async fn diagnose(input: DoctorInput) -> DoctorReport {
             OwnRelayProbe {
                 display_host,
                 https_ms,
-                qad_v4_ms,
-                qad_v6_ms,
+                qad_v4_ms: timings.qad_v4_ms,
+                qad_v6_ms: timings.qad_v6_ms,
                 https_err,
                 ws_upgrade_err,
                 observed_v4,
@@ -702,83 +656,6 @@ pub async fn diagnose(input: DoctorInput) -> DoctorReport {
     )
 }
 
-async fn run_iroh_net_report(urls: &[RelayUrl], disable_v6: bool) -> Option<NetReport> {
-    let map = RelayMap::from_iter(urls.iter().cloned().map(RelayConfig::from));
-    let mut builder = Endpoint::builder(presets::Minimal)
-        .secret_key(SecretKey::generate())
-        .ca_tls_config(rc_relay::tls::ca())
-        .relay_mode(RelayMode::Custom(map));
-    if disable_v6 {
-        builder = builder
-            .clear_ip_transports()
-            .bind_addr("0.0.0.0:0".parse::<SocketAddr>().expect("valid"))
-            .expect("valid bind address");
-    }
-    let ep = tokio::time::timeout(Duration::from_secs(3), builder.bind())
-        .await
-        .ok()?
-        .ok()?;
-    let report = tokio::time::timeout(Duration::from_secs(7), ep.net_report().initialized())
-        .await
-        .ok();
-    let _ = tokio::time::timeout(Duration::from_secs(1), ep.close()).await;
-    report
-}
-
-/// Inspects resolved addresses of a relay group: returns `(is_lan_relay, has_ipv4, has_ipv6)`.
-async fn inspect_relay_group_addrs(urls: &[RelayUrl]) -> (bool, bool, bool) {
-    let mut saw_any = false;
-    let mut all_lan = true;
-    let mut has_v4 = false;
-    let mut has_v6 = false;
-    let mut check_ip = |ip: IpAddr| {
-        saw_any = true;
-        match ip {
-            IpAddr::V4(v4) => {
-                has_v4 = true;
-                if !(v4.is_private() || v4.is_loopback() || v4.is_link_local()) {
-                    all_lan = false;
-                }
-            }
-            IpAddr::V6(v6) => {
-                has_v6 = true;
-                let is_ula = (v6.segments()[0] & 0xfe00) == 0xfc00;
-                if !(is_ula || is_link_local_v6(v6) || v6.is_loopback()) {
-                    all_lan = false;
-                }
-            }
-        }
-    };
-    for u in urls {
-        let Some(host) = u.host_str() else { continue };
-        let host = host.trim_end_matches('.');
-        if let Ok(v4) = host.parse::<Ipv4Addr>() {
-            check_ip(IpAddr::V4(v4));
-            continue;
-        }
-        if let Ok(v6) = host.trim_matches(['[', ']']).parse::<Ipv6Addr>() {
-            check_ip(IpAddr::V6(v6));
-            continue;
-        }
-        let port = u.port().unwrap_or(443);
-        if let Ok(Ok(addrs)) =
-            tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host((host, port))).await
-        {
-            for a in addrs {
-                check_ip(a.ip());
-            }
-        }
-    }
-    (saw_any && all_lan, has_v4, has_v6)
-}
-
-fn is_sinkhole_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_unspecified() || v4.is_loopback(),
-        IpAddr::V6(v6) => v6.is_unspecified() || v6.is_loopback(),
-    }
-}
-
 fn identify_system_proxy_brand(proxy: &str) -> Option<&'static str> {
     if proxy.contains(":7897") {
         Some("Clash Verge / Mihomo")
@@ -791,33 +668,6 @@ fn identify_system_proxy_brand(proxy: &str) -> Option<&'static str> {
     } else {
         None
     }
-}
-
-async fn check_dns_anomaly(urls: &[RelayUrl]) -> Option<DnsAnomaly> {
-    let mut first_sinkhole: Option<DnsAnomaly> = None;
-    for (host, port) in rc_net::net::doctor_dns_targets(urls) {
-        if let Ok(Ok(addrs)) =
-            tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host((host, port))).await
-        {
-            for addr in addrs {
-                if let IpAddr::V4(ip) = addr.ip()
-                    && is_fake_ip(ip)
-                {
-                    return Some(DnsAnomaly::FakeIp {
-                        host: host.to_string(),
-                        ip,
-                    });
-                }
-                if first_sinkhole.is_none() && is_sinkhole_ip(addr.ip()) {
-                    first_sinkhole = Some(DnsAnomaly::Sinkhole {
-                        host: host.to_string(),
-                        ip: addr.ip(),
-                    });
-                }
-            }
-        }
-    }
-    first_sinkhole
 }
 
 async fn probe_router_url(gateway: Option<Ipv4Addr>) -> Option<String> {
@@ -849,101 +699,12 @@ async fn probe_router_url(gateway: Option<Ipv4Addr>) -> Option<String> {
     }
 }
 
-fn build_https_probe_client(pinned: Option<(&str, SocketAddr)>) -> Result<reqwest::Client, String> {
-    let tls = rc_relay::tls::ca()
-        .client_config(iroh_relay::tls::default_provider())
-        .map_err(|e| format!("{e}"))?;
-    let mut builder = reqwest::Client::builder()
-        .tls_backend_preconfigured(tls)
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(4));
-    if let Some((host, addr)) = pinned {
-        builder = builder.resolve(host, addr);
-    }
-    builder.build().map_err(|e| format!("{e:#}"))
-}
-
-async fn probe_one_https_target(client: reqwest::Client, target: String) -> Result<u64, (String, bool)> {
-    let t0 = Instant::now();
-    match client.get(&target).send().await {
-        Ok(resp) if resp.status().is_success() => Ok(t0.elapsed().as_millis().max(1) as u64),
-        Ok(resp) => Err((format!("HTTP {}", resp.status().as_u16()), false)),
-        Err(e) => {
-            let chain = error_chain_lower(&e);
-            let is_unreach = is_net_unreachable(&chain);
-            Err((classify_reqwest_error(&e), is_unreach))
-        }
-    }
-}
-
 async fn probe_own_relay_https(urls: &[RelayUrl]) -> Result<u64, String> {
-    let default_client = build_https_probe_client(None)?;
-    let mut last_err = String::new();
-    for u in urls {
-        let mut target = u.to_string();
-        if let Some((base, q)) = target.split_once('?') {
-            target = format!("{}/ping?{q}", base.trim_end_matches('/'));
-        } else {
-            target = format!("{}/ping", target.trim_end_matches('/'));
-        }
-
-        // For dual-stack domains, race IPv6 and IPv4 concurrently so a broken or
-        // blackholed address family cannot consume the whole connect timeout.
-        if let Some(host) = u.host_str().map(|h| h.trim_end_matches('.'))
-            && host.parse::<Ipv4Addr>().is_err()
-            && host.trim_matches(['[', ']']).parse::<Ipv6Addr>().is_err()
-        {
-            let port = u.port().unwrap_or(443);
-            if let Ok(Ok(addrs)) =
-                tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host((host, port))).await
-            {
-                let mut v4 = None;
-                let mut v6 = None;
-                for a in addrs {
-                    if a.is_ipv4() && v4.is_none() {
-                        v4 = Some(a);
-                    } else if a.is_ipv6() && v6.is_none() {
-                        v6 = Some(a);
-                    }
-                }
-                if let (Some(a4), Some(a6)) = (v4, v6) {
-                    let mut set = tokio::task::JoinSet::new();
-                    for addr in [a6, a4] {
-                        if let Ok(c) = build_https_probe_client(Some((host, addr))) {
-                            let t = target.clone();
-                            set.spawn(async move { probe_one_https_target(c, t).await });
-                        }
-                    }
-                    let mut best_err: Option<(String, bool)> = None;
-                    while let Some(res) = set.join_next().await {
-                        match res {
-                            Ok(Ok(ms)) => {
-                                set.abort_all();
-                                return Ok(ms);
-                            }
-                            Ok(Err((msg, is_unreach))) => {
-                                if best_err.as_ref().is_none_or(|(_, prev_unreach)| *prev_unreach && !is_unreach) {
-                                    best_err = Some((msg, is_unreach));
-                                }
-                            }
-                            Err(_) => {}
-                        }
-                    }
-                    if let Some((msg, _)) = best_err {
-                        last_err = msg;
-                        continue;
-                    }
-                }
-            }
-        }
-
-        match probe_one_https_target(default_client.clone(), target).await {
-            Ok(ms) => return Ok(ms),
-            Err((msg, _)) => last_err = msg,
-        }
-    }
-    if (last_err.contains("TLS") || last_err.contains("证书") || last_err.contains("certificate"))
+    let err = match probes::probe_https(urls, rc_relay::tls::ca()).await {
+        Ok(ms) => return Ok(ms),
+        Err(err) => err,
+    };
+    if matches!(err, ProbeError::Tls)
         && let Some(skew_mins) = probe_system_clock_skew_mins().await
     {
         return Err(if is_en() {
@@ -956,115 +717,7 @@ async fn probe_own_relay_https(urls: &[RelayUrl]) -> Result<u64, String> {
             )
         });
     }
-    Err(last_err)
-}
-
-fn build_ws_upgrade_client(pinned: Option<(&str, SocketAddr)>) -> Result<reqwest::Client, String> {
-    let tls = rc_relay::tls::ca()
-        .client_config(iroh_relay::tls::default_provider())
-        .map_err(|e| format!("{e}"))?;
-    let mut builder = reqwest::Client::builder()
-        .tls_backend_preconfigured(tls)
-        .http1_only()
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(4));
-    if let Some((host, addr)) = pinned {
-        builder = builder.resolve(host, addr);
-    }
-    builder.build().map_err(|e| format!("{e:#}"))
-}
-
-async fn probe_one_ws_upgrade(client: reqwest::Client, target: String) -> Result<(), String> {
-    let resp = client
-        .get(&target)
-        .header("Connection", "Upgrade")
-        .header("Upgrade", "websocket")
-        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
-        .header("Sec-WebSocket-Version", "13")
-        .header("Sec-WebSocket-Protocol", "iroh-relay-v2, iroh-relay-v1")
-        .send()
-        .await
-        .map_err(|e| classify_reqwest_error(&e))?;
-    let status = resp.status().as_u16();
-    if status == 101 {
-        Ok(())
-    } else {
-        Err(if is_en() {
-            format!("HTTP {status} on /relay (expected 101 Switching Protocols)")
-        } else {
-            format!("/relay 返回 HTTP {status}（期望 101 WebSocket 升级）")
-        })
-    }
-}
-
-/// Verifies that a reachable relay actually supports HTTP/1.1 WebSocket upgrade on `/relay`.
-/// Catches reverse proxies (Nginx/Caddy/Cloudflare/Baota) where `/ping` returns 200 OK
-/// but `Upgrade`/`Connection` headers are not forwarded. Strips internal query params
-/// (e.g. `?rc-cert=...`, already learned into `rc_relay::tls::ca()`) and races IPv6/IPv4
-/// for dual-stack domains so an IPv6 blackhole does not cause a false proxy alarm.
-async fn probe_own_relay_ws_upgrade(urls: &[RelayUrl]) -> Result<(), String> {
-    let default_client = build_ws_upgrade_client(None)?;
-    let mut last_err = String::new();
-    for u in urls {
-        let base = u.to_string();
-        let base = base.split_once('?').map_or(base.as_str(), |(b, _)| b);
-        let target = format!("{}/relay", base.trim_end_matches('/'));
-
-        if let Some(host) = u.host_str().map(|h| h.trim_end_matches('.'))
-            && host.parse::<Ipv4Addr>().is_err()
-            && host.trim_matches(['[', ']']).parse::<Ipv6Addr>().is_err()
-        {
-            let port = u.port().unwrap_or(443);
-            if let Ok(Ok(addrs)) =
-                tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host((host, port))).await
-            {
-                let mut v4 = None;
-                let mut v6 = None;
-                for a in addrs {
-                    if a.is_ipv4() && v4.is_none() {
-                        v4 = Some(a);
-                    } else if a.is_ipv6() && v6.is_none() {
-                        v6 = Some(a);
-                    }
-                }
-                if let (Some(a4), Some(a6)) = (v4, v6) {
-                    let mut set = tokio::task::JoinSet::new();
-                    for addr in [a6, a4] {
-                        if let Ok(c) = build_ws_upgrade_client(Some((host, addr))) {
-                            let t = target.clone();
-                            set.spawn(async move { probe_one_ws_upgrade(c, t).await });
-                        }
-                    }
-                    let mut best_err: Option<String> = None;
-                    while let Some(res) = set.join_next().await {
-                        match res {
-                            Ok(Ok(())) => {
-                                set.abort_all();
-                                return Ok(());
-                            }
-                            Ok(Err(e)) => {
-                                if best_err.is_none() || e.contains("HTTP ") {
-                                    best_err = Some(e);
-                                }
-                            }
-                            Err(_) => {}
-                        }
-                    }
-                    if let Some(e) = best_err {
-                        last_err = e;
-                        continue;
-                    }
-                }
-            }
-        }
-
-        match probe_one_ws_upgrade(default_client.clone(), target).await {
-            Ok(()) => return Ok(()),
-            Err(e) => last_err = e,
-        }
-    }
-    Err(last_err)
+    Err(probe_error(err))
 }
 
 /// Parses an HTTP `Date` header (IMF-fixdate, e.g. `Thu, 04 Dec 2026 10:15:00 GMT`)
@@ -1145,58 +798,19 @@ async fn probe_system_clock_skew_mins() -> Option<u64> {
     clock_skew_mins_from_date_header(date_hdr, now_unix)
 }
 
-fn error_chain_parts(e: &dyn std::error::Error) -> Vec<String> {
-    let mut parts = vec![e.to_string()];
-    let mut cur = e.source();
-    while let Some(src) = cur {
-        parts.push(src.to_string());
-        cur = src.source();
-    }
-    parts
-}
-
-fn error_chain_lower(e: &dyn std::error::Error) -> String {
-    error_chain_parts(e).join(": ").to_ascii_lowercase()
-}
-
-fn is_net_unreachable(s: &str) -> bool {
-    s.contains("network is unreachable")
-        || s.contains("no route to host")
-        || s.contains("10051")
-        || s.contains("10065")
-        || s.contains("enetunreach")
-        || s.contains("ehostunreach")
-}
-
-fn classify_reqwest_error(e: &reqwest::Error) -> String {
-    let parts = error_chain_parts(e);
-    let s = parts.join(": ").to_ascii_lowercase();
-    if e.is_timeout() || s.contains("timed out") {
-        tr("连接超时（检查服务器 7843/TCP 防火墙或网络）", "Timed out (check server 7843/TCP firewall or network)").into()
-    } else if s.contains("dns")
-        || s.contains("failed to lookup")
-        || s.contains("no such host")
-        || s.contains("no address associated")
-        || s.contains("name or service not known")
-        || s.contains("nodename nor servname")
-        || s.contains("temporary failure in name resolution")
-        || s.contains("11001")
-    {
-        tr("域名无法解析（检查 DNS 或域名记录）", "DNS lookup failed (check DNS or domain record)").into()
-    } else if s.contains("certificate")
-        || s.contains("tls")
-        || s.contains("handshake")
-        || s.contains("unknownissuer")
-        || s.contains("badcert")
-        || s.contains("invalidpeer")
-    {
-        tr("TLS 证书校验失败（中转码可能已过期，建议重新复制粘贴）", "TLS certificate mismatch (relay code may be outdated)").into()
-    } else if s.contains("refused") || s.contains("10061") || s.contains("econnrefused") {
-        tr("端口拒绝连接（检查 rc-relay 容器是否在运行及 7843/TCP 端口）", "Connection refused (check rc-relay container & port 7843/TCP)").into()
-    } else if is_net_unreachable(&s) {
-        tr("网络不可达（检查本机网络连接或路由）", "Network unreachable (check local connection or route)").into()
-    } else {
-        parts.last().cloned().unwrap_or_else(|| format!("{e:#}"))
+fn probe_error(error: ProbeError) -> String {
+    match error {
+        ProbeError::Timeout => tr("连接超时（检查服务器 7843/TCP 防火墙或网络）", "Timed out (check server 7843/TCP firewall or network)").into(),
+        ProbeError::Dns => tr("域名无法解析（检查 DNS 或域名记录）", "DNS lookup failed (check DNS or domain record)").into(),
+        ProbeError::Tls => tr("TLS 证书校验失败（中转码可能已过期，建议重新复制粘贴）", "TLS certificate mismatch (relay code may be outdated)").into(),
+        ProbeError::Refused => tr("端口拒绝连接（检查 rc-relay 容器是否在运行及 7843/TCP 端口）", "Connection refused (check rc-relay container & port 7843/TCP)").into(),
+        ProbeError::Unreachable => tr("网络不可达（检查本机网络连接或路由）", "Network unreachable (check local connection or route)").into(),
+        ProbeError::Http(status) => format!("HTTP {status}"),
+        ProbeError::Upgrade(status) if is_en() => {
+            format!("HTTP {status} on /relay (expected 101 Switching Protocols)")
+        }
+        ProbeError::Upgrade(status) => format!("/relay 返回 HTTP {status}（期望 101 WebSocket 升级）"),
+        ProbeError::Other(message) => message,
     }
 }
 
@@ -1402,16 +1016,6 @@ fn inspect_local_env() -> LocalEnv {
         net_profile: check_network_profile_state(),
         router_url: None,
     }
-}
-
-fn is_fake_ip(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    o[0] == 198 && (o[1] & 0xfe) == 18 // 198.18.0.0/15
-}
-
-fn is_cgnat_v4(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    o[0] == 100 && (o[1] & 0xc0) == 64 // 100.64.0.0/10 (RFC 6598)
 }
 
 fn is_public_v6(ip: Ipv6Addr) -> bool {
@@ -3991,9 +3595,10 @@ mod tests {
                 let _ = s.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             }
         });
-        let client_bad = build_ws_upgrade_client(None).unwrap();
+        let bad = format!("http://127.0.0.1:{port_bad}/?rc-cert=test").parse().unwrap();
         let err = rt
-            .block_on(probe_one_ws_upgrade(client_bad, format!("http://127.0.0.1:{port_bad}/relay")))
+            .block_on(probes::probe_ws_upgrade(&[bad], rc_relay::tls::ca()))
+            .map_err(probe_error)
             .expect_err("400 must fail ws upgrade probe");
         assert!(err.contains("400"), "expected 400 in error, got: {err}");
         let _ = h_bad.join();
@@ -4010,8 +3615,8 @@ mod tests {
                 );
             }
         });
-        let client_ok = build_ws_upgrade_client(None).unwrap();
-        rt.block_on(probe_one_ws_upgrade(client_ok, format!("http://127.0.0.1:{port_ok}/relay")))
+        let ok = format!("http://127.0.0.1:{port_ok}/").parse().unwrap();
+        rt.block_on(probes::probe_ws_upgrade(&[ok], rc_relay::tls::ca()))
             .expect("101 must pass ws upgrade probe");
         let _ = h_ok.join();
     }
@@ -4166,10 +3771,6 @@ mod tests {
 
     #[test]
     fn dns_sinkhole_dual_proxy_tun_and_udp_qos_asymmetry_detected() {
-        assert!(is_sinkhole_ip(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0))));
-        assert!(is_sinkhole_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
-        assert!(is_sinkhole_ip(IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
-        assert!(!is_sinkhole_ip(IpAddr::V4(Ipv4Addr::new(183, 16, 14, 180))));
         assert_eq!(identify_system_proxy_brand("127.0.0.1:7897"), Some("Clash Verge / Mihomo"));
         assert_eq!(identify_system_proxy_brand("127.0.0.1:10808"), Some("v2rayN"));
 
