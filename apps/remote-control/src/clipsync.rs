@@ -5,7 +5,7 @@
 //! Data stream: u8 kind (`proto::STREAM_CLIPBOARD`), u32 seq, u32 seen,
 //! u8 format, u32 length, then the data.
 //!
-//! The newest copy wins (see `Order`): a transfer is dropped when a newer
+//! The newest copy wins (see `ClipOrder`): a transfer is dropped when a newer
 //! offer came from the other side, or when the user copied something here
 //! after it was offered. Each copy carries the newest seq the sender had
 //! heard of from the other side (`seen`), so two copies made at the same
@@ -25,75 +25,23 @@ use std::{
 
 use anyhow::{Result, bail};
 use iroh::endpoint::{Connection, RecvStream};
+use rc_proto::clipboard::{ClipOrder, decode_stream_header, encode_stream_header};
 use tokio::{sync::mpsc, task::AbortHandle};
 
 use crate::{
     clipboard::{Clipboard, Content, FORMAT_FILES, MAX_TRANSFER, Remote},
     clipfiles::{self, Source},
     log,
-    proto::{Msg, STREAM_CLIPBOARD, STREAM_FILE},
+    proto::{Msg, STREAM_FILE},
 };
 
 /// Copies of files here whose files the other side may still read (a paste
 /// in progress can outlast a newer copy).
 const SERVED: usize = 8;
 
-/// Which copy is the newest. Seqs count each side's own copies from 1.
-#[derive(Debug)]
-pub struct Order {
-    host: bool,
-    /// Our newest copy, and the newest remote seq we knew of when it was made.
-    local: u32,
-    local_seen: u32,
-    /// The newest remote seq heard of (offer or data).
-    remote: u32,
-    applied: u32,
-}
-
-impl Order {
-    pub fn new(host: bool) -> Order {
-        Order { host, local: 0, local_seen: 0, remote: 0, applied: 0 }
-    }
-
-    /// The user copied here: the new copy's (seq, seen).
-    pub fn local_copy(&mut self) -> (u32, u32) {
-        self.local += 1;
-        self.local_seen = self.remote;
-        (self.local, self.local_seen)
-    }
-
-    /// The copy just numbered was not sent: the next one takes its seq, or the
-    /// other side's `seen` could never reach `local` and the host would drop
-    /// every copy from the viewer.
-    pub fn unsent(&mut self) {
-        self.local -= 1;
-    }
-
-    pub fn heard(&mut self, seq: u32) {
-        self.remote = self.remote.max(seq);
-    }
-
-    /// Whether remote copy `seq` can still be the newest (else stop receiving it).
-    pub fn wanted(&self, seq: u32) -> bool {
-        seq >= self.remote && seq > self.applied && self.local_seen < seq
-    }
-
-    /// Remote copy `seq`, made knowing our copy `seen`, has arrived: true to put it on the clipboard.
-    pub fn apply(&mut self, seq: u32, seen: u32) -> bool {
-        self.heard(seq);
-        // Made after our newest copy reached the other side, or at the same
-        // moment as it (neither knew of the other): then the host's wins.
-        let ok = self.wanted(seq) && (seen >= self.local || !self.host);
-        if ok {
-            self.applied = seq;
-        }
-        ok
-    }
-}
-
 pub struct ClipSync {
     clip: Clipboard,
-    order: Mutex<Order>,
+    order: Mutex<ClipOrder>,
     /// Files copied here, by copy seq: where each entry of the list sent is.
     served: Mutex<VecDeque<(u32, Arc<Vec<PathBuf>>)>>,
     /// Files are read as the console user (a host running as the service).
@@ -113,7 +61,7 @@ impl ClipSync {
         let (changed_tx, changed_rx) = mpsc::unbounded_channel();
         let sync = Arc::new(ClipSync {
             clip: Clipboard::start(changed_tx, service)?,
-            order: Mutex::new(Order::new(host)),
+            order: Mutex::new(ClipOrder::new(host)),
             served: Mutex::default(),
             service,
         });
@@ -234,11 +182,7 @@ async fn send_loop(
 async fn send_one(conn: &Connection, seq: u32, seen: u32, format: u8, data: &[u8]) -> Result<()> {
     let mut s = conn.open_uni().await?;
     s.set_priority(-1)?;
-    let mut head = vec![STREAM_CLIPBOARD];
-    head.extend_from_slice(&seq.to_be_bytes());
-    head.extend_from_slice(&seen.to_be_bytes());
-    head.push(format);
-    head.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let head = encode_stream_header(seq, seen, format, data.len() as u32);
     s.write_all(&head).await?;
     s.write_all(data).await?;
     s.finish()?;
@@ -295,8 +239,7 @@ async fn serve_loop(conn: Connection, sync: Weak<ClipSync>) {
 async fn receive_clipboard(mut r: RecvStream, sync: &ClipSync, conn: &Connection) -> Result<()> {
     let mut head = [0u8; 13];
     r.read_exact(&mut head).await?;
-    let be = |i: usize| u32::from_be_bytes(head[i..i + 4].try_into().expect("4 bytes"));
-    let (seq, seen, format, len) = (be(0), be(4), head[8], be(9) as usize);
+    let (seq, seen, format, len) = decode_stream_header(&head);
     if len > MAX_TRANSFER {
         let _ = r.stop(0u32.into());
         bail!("{len} bytes is over the limit");
@@ -335,7 +278,7 @@ async fn receive_clipboard(mut r: RecvStream, sync: &ClipSync, conn: &Connection
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::ClipOrder as Order;
 
     #[test]
     fn a_copy_made_after_the_other_arrived_wins() {

@@ -49,19 +49,13 @@ impl Shared {
     /// welcome (`meet::EVENT_*`).
     pub(super) fn wish(&self, st: &St, id: &EndpointId) -> u8 {
         let p = st.peers.get(id);
-        if st.store.is_forgotten(id) {
-            meet::EVENT_FORGET
-        } else if st.store.get(id).is_some_and(|d| d.tell) {
-            meet::EVENT_REMEMBER
-        } else if st.store.get(id).is_some() {
-            meet::EVENT_NONE
-        } else if p.is_some_and(|p| p.say_no) {
-            meet::EVENT_NO
-        } else if p.is_some_and(|p| p.ask == Ask::Out) {
-            meet::EVENT_ASK
-        } else {
-            meet::EVENT_NONE
-        }
+        let saved = st.store.get(id);
+        p.map_or(Ask::None, |p| p.ask).wish(
+            st.store.is_forgotten(id),
+            saved.is_some(),
+            saved.is_some_and(|d| d.tell),
+            p.is_some_and(|p| p.say_no),
+        )
     }
 
     /// `id` and this computer remember each other now: in the device list as
@@ -129,11 +123,8 @@ impl Shared {
         let ask = st.peers.get(&from).map_or(Ask::None, |p| p.ask);
         let refusing = st.peers.get(&from).is_some_and(|p| p.say_no);
         let name = self.shown_name(st, &from);
-        match event {
-            // Asked again before it heard the refusal (which goes back now).
-            meet::EVENT_ASK | meet::EVENT_REMEMBER if !listed && refusing => {}
-            // It asks though this computer lists it: it lost this one; it is told again.
-            meet::EVENT_ASK if listed => {
+        match ask.heard(event, listed, refusing) {
+            Remember::Tell => {
                 if let Some(d) = st.store.get_mut(&from)
                     && !d.tell
                 {
@@ -142,7 +133,7 @@ impl Shared {
                     self.ensure(st, from);
                 }
             }
-            meet::EVENT_ASK | meet::EVENT_REMEMBER if !listed && ask == Ask::Out => {
+            Remember::Accept => {
                 self.befriend(st, from, event == meet::EVENT_ASK);
                 let text = if crate::i18n::is_en() {
                     if event == meet::EVENT_ASK {
@@ -157,9 +148,7 @@ impl Shared {
                 };
                 self.notice(st, text);
             }
-            // Listing this computer without being asked (an older version, or
-            // a request that lapsed here) counts as a request.
-            meet::EVENT_ASK | meet::EVENT_REMEMBER if !listed && ask == Ask::None => {
+            Remember::Prompt => {
                 if let Some(p) = st.peers.get_mut(&from) {
                     p.ask = Ask::In;
                     log!("{} ({name}) asks to remember each other", from.fmt_short());
@@ -215,7 +204,7 @@ impl Shared {
                     });
                 }
             }
-            meet::EVENT_NO => {
+            Remember::Declined => {
                 if let Some(p) = st.peers.get_mut(&from) {
                     p.ask = Ask::None;
                 }
@@ -248,7 +237,7 @@ impl Shared {
                     self.notice(st, msg);
                 }
             }
-            meet::EVENT_FORGET => {
+            Remember::Forget => {
                 let mut had = st.store.get(&from).is_some();
                 if st.store.devices.iter().any(|d| d.id == from) {
                     st.store.remove(&from);
@@ -272,7 +261,7 @@ impl Shared {
                     self.notice(st, msg);
                 }
             }
-            _ => {}
+            Remember::Ignore => {}
         }
     }
 
@@ -512,6 +501,7 @@ impl Shared {
         log!("{} refused: {}", id.fmt_short(), meet::refusal_text(reason));
         let name = self.shown_name(st, id);
         if sent == meet::EVENT_FORGET {
+            if !st.store.is_forgotten(id) { return; }
             st.store.remove(id);
             self.save(st);
         }

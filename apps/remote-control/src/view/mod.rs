@@ -17,6 +17,7 @@ use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayUrl, SecretKey,
     endpoint::{Connection, ConnectionError, RecvStream, SendStream},
 };
+pub use rc_viewer::control::StampedMsg;
 use tokio::{sync::{mpsc, watch}, task::AbortHandle};
 #[cfg(windows)]
 use windows::Win32::Foundation::HWND;
@@ -163,36 +164,7 @@ struct RenderSecond {
 
 /// Input events gated by the host's `InputGuard` (`host.rs`).
 pub fn is_input_msg(m: &Msg) -> bool {
-    matches!(
-        m,
-        Msg::MouseMove { .. }
-            | Msg::MouseDelta { .. }
-            | Msg::MouseButton { .. }
-            | Msg::Pen { .. }
-            | Msg::Wheel { .. }
-            | Msg::Key { .. }
-            | Msg::LockKeys { .. }
-            | Msg::TextInput { .. }
-            | Msg::GamepadState(_)
-    )
-}
-
-/// Control message paired with its enqueue-time `InputTick` timestamp (if input).
-#[derive(Debug)]
-pub struct StampedMsg {
-    pub msg: Msg,
-    pub tick_ms: Option<u32>,
-}
-
-impl StampedMsg {
-    pub fn plain(msg: Msg) -> Self {
-        Self { msg, tick_ms: None }
-    }
-
-    pub fn stamp(msg: Msg, epoch: Instant) -> Self {
-        let tick_ms = is_input_msg(&msg).then(|| epoch.elapsed().as_millis() as u32);
-        Self { msg, tick_ms }
-    }
+    rc_viewer::control::is_common_input(m) || matches!(m, Msg::LockKeys { .. })
 }
 
 /// Cloneable control-stream sender that stamps input events at enqueue time so
@@ -211,7 +183,8 @@ impl CtrlTx {
     pub fn elapsed_ms(&self) -> u64 { self.epoch.elapsed().as_millis() as u64 }
 
     pub fn send(&self, msg: Msg) -> std::result::Result<(), mpsc::error::SendError<StampedMsg>> {
-        self.tx.send(StampedMsg::stamp(msg, self.epoch))
+        let tick_ms = is_input_msg(&msg).then(|| self.epoch.elapsed().as_millis() as u32);
+        self.tx.send(StampedMsg { msg, tick_ms })
     }
 }
 

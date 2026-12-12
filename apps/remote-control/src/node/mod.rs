@@ -45,7 +45,7 @@ use rc_ident::{
     conn_code::{ConnCode, Find},
     relay_code::RelayCode,
 };
-use rc_node::peer_book::own_map;
+use rc_node::peer_book::{Ask, KEEP_WAIT, MeetRtt, Remember, own_map};
 use rc_relay::api::{Guest, Invite, Kind as GuestKind, Refusal};
 use tokio::sync::{Notify, watch};
 
@@ -69,7 +69,6 @@ mod request;
 mod state;
 
 pub use lifecycle::run_headless;
-use peer::MeetRtt;
 pub use request::{PIPE, call, call_here, call_here_with_wait, serve_pipe};
 
 pub struct Options {
@@ -90,17 +89,6 @@ pub struct Options {
 pub enum Met {
     Lan,
     Code,
-}
-
-/// A request to remember each other (`devices-and-relay.md` 3.3), until
-/// the other side answers or one of the two windows closes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Ask {
-    None,
-    /// This computer asked; waiting for the other side.
-    Out,
-    /// The other side asked; waiting for this computer's user.
-    In,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -305,9 +293,6 @@ pub struct Node {
 const CONNECT_WAIT: Duration = Duration::from_secs(10);
 const CODE_LIFETIME: Duration = Duration::from_secs(3600);
 const ASK_WAIT: Duration = Duration::from_secs(30);
-/// After a keeper that did not get through, the next one waits this long,
-/// twice as long after each one more, up to `rc_node::peer_book::KEEP_WAIT_MAX`.
-const KEEP_WAIT: Duration = Duration::from_secs(15);
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()

@@ -1,4 +1,5 @@
 use super::*;
+use rc_node::peer_book::{KEEP_OPEN, KeeperState, keep_wanted, keeper_state, relay_switch};
 
 /// No own relay connected for this long: the public relays help (if allowed).
 const FALLBACK_AFTER: Duration = Duration::from_secs(10);
@@ -8,8 +9,6 @@ const RELAY_PROBE_EVERY: Duration = Duration::from_secs(5);
 const RELAY_PROBE_WAIT: Duration = Duration::from_secs(3);
 /// How often `keep_loop` looks at the devices.
 const KEEP_EVERY: Duration = Duration::from_secs(5);
-/// A new connection gets this long for its path through the relay to come up.
-const KEEP_OPEN: Duration = Duration::from_secs(10);
 
 /// Every own relay gets the guest list (`guests_loop`), and the endpoint is
 /// at all of them.
@@ -507,17 +506,10 @@ pub(super) async fn fallback_loop(sh: Arc<Shared>) {
         let mut switches = Vec::new();
         while let Some(r) = probes.join_next().await {
             if let Ok((k, v, sw)) = r {
-                seen.insert(k.clone(), v);
-                if let Some((cur, winner, cur_dead)) = sw {
-                    if cur_dead || pending_switch.get(&k) == Some(&winner) {
-                        pending_switch.remove(&k);
-                        switches.push((k, cur, winner));
-                    } else {
-                        pending_switch.insert(k, winner);
-                    }
-                } else {
-                    pending_switch.remove(&k);
+                if let Some((cur, winner)) = relay_switch(&mut pending_switch, &k, sw) {
+                    switches.push((k.clone(), cur, winner));
                 }
+                seen.insert(k, v);
             }
         }
         pending_switch.retain(|k, _| seen.contains_key(k));
@@ -563,7 +555,9 @@ pub(super) async fn fallback_loop(sh: Arc<Shared>) {
                         .settings
                         .relays
                         .iter()
-                        .any(|g| g.first().is_some_and(|f| f.to_string() == key) && g.contains(&winner));
+                        .any(|g| g.first().is_some_and(|f| f.to_string() == key)
+                            && g.contains(&winner)
+                            && rc_node::peer_book::active_url(g, &st.relay_active).as_ref() == Some(&cur));
                     if still_in_group {
                         log!("relay {key}: switching endpoint address {cur} -> {winner}");
                         st.relay_active.insert(key, winner);
@@ -672,23 +666,23 @@ pub(super) async fn keep_loop(sh: Arc<Shared>) {
                         return None;
                     }
                     their_relay(p, saved).filter(|r| {
-                        !net::through_relay(c, r) && p.since.is_some_and(|t| t.elapsed() >= KEEP_OPEN)
+                        keep_wanted(net::through_relay(c, r), p.since.map(|t| t.elapsed()))
                     })
                 });
                 if let (Some(r), Some(k)) = (&want, &mut p.keeper)
                     && k.relay == *r
-                    && k.conn.close_reason().is_none()
                 {
-                    if net::through_relay(&k.conn, r) {
-                        if !k.held {
-                            k.held = true;
-                            p.keep_wait = KEEP_WAIT;
-                            log!("staying at the relay of {} ({}) over a second connection", id.fmt_short(), r[0]);
+                    match keeper_state(k.conn.close_reason().is_none(), net::through_relay(&k.conn, r), k.since.elapsed()) {
+                        KeeperState::Holds => {
+                            if !k.held {
+                                k.held = true;
+                                p.keep_wait = KEEP_WAIT;
+                                log!("staying at the relay of {} ({}) over a second connection", id.fmt_short(), r[0]);
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    if k.since.elapsed() < KEEP_OPEN {
-                        continue;
+                        KeeperState::Opening => continue,
+                        KeeperState::Failed => {}
                     }
                 }
                 if let Some(k) = p.keeper.take() {

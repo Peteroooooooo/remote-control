@@ -19,7 +19,8 @@ use rc_ident::{
     relay_code::RelayCode,
 };
 use rc_audio::{SAMPLE_RATE, normalize_lossless_rate};
-use rc_net::{discovery, read_msg};
+use rc_net::{discovery, net::selected_path_sample, read_msg};
+use rc_node::peer_book::{Ask, KEEP_WAIT, KeeperState, MeetRtt, Remember, keep_wanted, keeper_state, relay_switch};
 use rc_proto::proto::{
     AudioCfg, EVENT_ASK, EVENT_FORGET, EVENT_NO, EVENT_NONE, EVENT_REMEMBER, FORM_PHONE,
     FORM_TABLET, FORM_UNKNOWN, GamepadState, HOST_VOL_UNCHANGED, MEET_ALPN, Msg,
@@ -49,11 +50,6 @@ const MEET_TIMEOUT: Duration = Duration::from_secs(6);
 const CODE_NET_TIMEOUT: Duration = Duration::from_secs(12);
 /// How often `keep_loop` looks at the computers.
 const KEEP_EVERY: Duration = Duration::from_secs(5);
-/// A new connection gets this long for its path through the relay to come up.
-const KEEP_OPEN: Duration = Duration::from_secs(10);
-/// After a keeper that did not get through, the next one waits this long,
-/// twice as long after each one more, up to `rc_node::peer_book::KEEP_WAIT_MAX`.
-const KEEP_WAIT: Duration = Duration::from_secs(15);
 const KEEP_CONNECT_WAIT: Duration = Duration::from_secs(10);
 /// After this long in the background a control session ends (as if the user
 /// left it); until then the host only pauses the picture.
@@ -101,23 +97,6 @@ fn should_upgrade_public_relay(
             .should_upgrade_public_relay(peer_has_self_hosted, own_has_self_hosted, elapsed)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Ask {
-    None,
-    In,
-    Out,
-}
-
-impl Ask {
-    fn as_str(self) -> &'static str {
-        match self {
-            Ask::None => "none",
-            Ask::In => "in",
-            Ask::Out => "out",
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PeerStatus {
     Checking,
@@ -145,7 +124,7 @@ struct PeerState {
     ask: Ask,
     say_no: bool,
     status: PeerStatus,
-    rtt_filter: net_util::FastRtt,
+    rtt_filter: MeetRtt,
     conn: Option<Connection>,
     /// When `conn` (current `stable_id`) first came up, for `UNREACHABLE_AFTER`.
     conn_since: Option<Instant>,
@@ -153,8 +132,7 @@ struct PeerState {
     last_relay_upgrade: Option<Instant>,
     /// Last time LAN discovery woke `peer_loop` to upgrade a relay-only lobby connection.
     last_lan_upgrade: Option<Instant>,
-    /// Bumped by `redial_all()` (network change, foreground resume, primary relay change)
-    /// so `peer_loop` immediately re-probes existing connections instead of sleeping.
+    /// Invalidates asynchronous dial and hello results when the code or network changes.
     redial_gen: u64,
     wake: Arc<Notify>,
     running: bool,
@@ -205,7 +183,7 @@ impl PeerState {
             ask: Ask::None,
             say_no: false,
             status: PeerStatus::Checking,
-            rtt_filter: net_util::FastRtt::default(),
+            rtt_filter: MeetRtt::default(),
             conn: None,
             conn_since: None,
             last_relay_upgrade: None,
@@ -219,6 +197,40 @@ impl PeerState {
             keep_after: None,
             keep_wait: KEEP_WAIT,
         }
+    }
+
+    fn redial(&mut self) -> Arc<Notify> {
+        self.redial_gen = self.redial_gen.wrapping_add(1);
+        self.fails = 0;
+        self.keep_after = None;
+        self.keep_wait = KEEP_WAIT;
+        self.wake.clone()
+    }
+
+    fn dial_key(&self) -> (Arc<Notify>, u64) {
+        (self.wake.clone(), self.redial_gen)
+    }
+
+    fn matches_dial(&self, key: &(Arc<Notify>, u64)) -> bool {
+        self.redial_gen == key.1 && Arc::ptr_eq(&self.wake, &key.0)
+    }
+
+    fn replace_code(&mut self, token: [u8; 8], addrs: Vec<SocketAddr>, invite: Vec<RelayUrl>, home: &[RelayUrl]) -> Arc<Notify> {
+        self.code_addrs = addrs;
+        self.token = Some(token);
+        self.met_lan = false;
+        self.invite_relays = invite;
+        if !home.is_empty() {
+            self.home_relays = home.to_vec();
+        }
+        self.status = PeerStatus::Checking;
+        self.ask = Ask::None;
+        self.say_no = false;
+        self.keeper = None;
+        if let Some(old) = self.conn.take() {
+            old.close(0u32.into(), b"redial with code");
+        }
+        self.redial()
     }
 
     fn lan_addr(&self) -> Option<SocketAddr> {
@@ -912,7 +924,6 @@ impl Engine {
                 }
                 rebuild_endpoint(&inner).await?;
                 inner.guests_wake.notify_one();
-                sync_own_relay_guests(&inner).await;
                 emit_devices(&inner);
                 Ok::<usize, anyhow::Error>(urls.len())
             });
@@ -945,6 +956,7 @@ impl Engine {
             let inner = self.inner.clone();
             let target = cc.device;
             let my_name = inner.device_name.lock().unwrap().clone();
+            let previous = inner.peers.lock().unwrap().get(&target).map(PeerState::dial_key);
             let res = self.rt.block_on(async move {
                 let mut invite_relays = Vec::new();
                 let mut home_relays = Vec::new();
@@ -982,29 +994,16 @@ impl Engine {
                 );
                 let feedback = pairing_feedback(meet, has_direct)?;
                 let wake = {
-                    let mut peers = inner.peers.lock().unwrap();
-                    let p = peers.entry(target).or_insert_with(PeerState::new);
-                    p.code_addrs = cc.addrs.clone();
-                    p.token = Some(cc.token);
-                    p.met_lan = false;
-                    if !invite_relays.is_empty() {
-                        p.invite_relays = invite_relays.clone();
-                    }
-                    if !home_relays.is_empty() {
-                        p.home_relays = home_relays.clone();
-                    }
-                    p.status = PeerStatus::Checking;
-                    p.ask = Ask::None;
-                    p.say_no = false;
-                    p.fails = 0;
-                    if let Some(old) = p.conn.take() {
-                        old.close(0u32.into(), b"redial with code");
-                    }
-                    p.wake.clone()
-                };
-
-                {
                     let mut st = inner.store.lock().unwrap();
+                    let mut peers = inner.peers.lock().unwrap();
+                    let current = peers.get(&target);
+                    let stale = match previous {
+                        Some(ref key) => current.is_none_or(|p| !p.matches_dial(key)),
+                        None => current.is_some_and(|p| p.redial_gen != 0),
+                    };
+                    if stale {
+                        return Err(anyhow!("设备状态已更新，请重新粘贴连接码"));
+                    }
                     st.upsert_device(
                         &target,
                         None,
@@ -1013,7 +1012,9 @@ impl Engine {
                         None,
                         FORM_UNKNOWN,
                     );
-                }
+                    peers.entry(target).or_insert_with(PeerState::new)
+                        .replace_code(cc.token, cc.addrs, invite_relays, &home_relays)
+                };
                 inner.guests_wake.notify_one();
                 emit_devices(&inner);
                 wake.notify_one();
@@ -1371,12 +1372,15 @@ impl Engine {
         // Read again on every dial: after a network change the session redials
         // with the addresses and relay addresses that work on the new network.
         let weak = Arc::downgrade(&self.inner);
+        let dial_key = Arc::new(Mutex::new(None));
+        let key_for_dial = dial_key.clone();
         let candidates: PeerCandidates = Arc::new(move || {
             let Some(i) = weak.upgrade() else {
                 return (Vec::new(), Vec::new(), Vec::new());
             };
             let (addrs, extra) = match i.peers.lock().unwrap().get(&target) {
                 Some(p) => {
+                    *key_for_dial.lock().unwrap() = Some(p.dial_key());
                     let live = p
                         .conn
                         .as_ref()
@@ -1396,8 +1400,13 @@ impl Engine {
         });
         let weak_purge = Arc::downgrade(&self.inner);
         let on_poisoned_addrs: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            if let Some(i) = weak_purge.upgrade() {
-                purge_cached_addrs(&i, &target);
+            if let Some(i) = weak_purge.upgrade()
+                && i.session_gen.load(Ordering::SeqCst) == generation
+            {
+                let key = dial_key.lock().unwrap().take();
+                if let Some(key) = key {
+                    purge_cached_addrs(&i, &target, &key);
+                }
             }
         });
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
@@ -2035,9 +2044,7 @@ impl Engine {
                 let mut peers = self.inner.peers.lock().unwrap();
                 match peers.get_mut(&target) {
                     Some(p) if p.ask == Ask::In => {
-                        drop(peers);
-                        drop(st);
-                        befriend(&self.inner, target, true);
+                        befriend(&mut st, p, target, true, &self.inner.guests_wake);
                         Act::Both
                     }
                     Some(p) => {
@@ -2067,19 +2074,15 @@ impl Engine {
         let Ok(target) = id_hex.trim().parse::<EndpointId>() else {
             return;
         };
-        let has_in = self
-            .inner
-            .peers
-            .lock()
-            .unwrap()
-            .get(&target)
-            .is_some_and(|p| p.ask == Ask::In);
-        if has_in {
-            befriend(&self.inner, target, true);
-            let name = shown_name(&self.inner, &target);
-            self.inner.cb.on_notice(0, &format!("已和「{name}」互相记住"));
-            emit_devices(&self.inner);
+        {
+            let mut st = self.inner.store.lock().unwrap();
+            let mut peers = self.inner.peers.lock().unwrap();
+            let Some(p) = peers.get_mut(&target).filter(|p| p.ask == Ask::In) else { return };
+            befriend(&mut st, p, target, true, &self.inner.guests_wake);
         }
+        let name = shown_name(&self.inner, &target);
+        self.inner.cb.on_notice(0, &format!("已和「{name}」互相记住"));
+        emit_devices(&self.inner);
     }
 
     pub fn refuse_remember(&self, id_hex: &str) {
@@ -2135,8 +2138,7 @@ impl Engine {
                     c.close(0u32.into(), b"retry");
                 }
                 p.status = PeerStatus::Checking;
-                p.fails = 0;
-                p.wake.clone()
+                p.redial()
             })
         };
         if let Some(w) = wake {
@@ -2166,7 +2168,7 @@ impl Engine {
                 .filter_map(|p| {
                     let c = p.conn.take()?;
                     c.close(0u32.into(), b"rename");
-                    Some(p.wake.clone())
+                    Some(p.redial())
                 })
                 .collect()
         };
@@ -2193,7 +2195,7 @@ impl Engine {
                 .filter_map(|p| {
                     let c = p.conn.take()?;
                     c.close(0u32.into(), b"form");
-                    Some(p.wake.clone())
+                    Some(p.redial())
                 })
                 .collect()
         };
@@ -2218,17 +2220,14 @@ impl Engine {
         let Ok(target) = id_hex.trim().parse::<EndpointId>() else {
             return;
         };
-        let was_remembered = {
+        let wake = {
             let mut st = self.inner.store.lock().unwrap();
-            let was_rem = st.is_remembered(&target);
-            if was_rem {
+            let was_remembered = st.is_remembered(&target);
+            if was_remembered {
                 st.mark_forgotten(&target);
             } else {
                 st.remove_device(&target);
             }
-            was_rem
-        };
-        let wake = {
             let mut peers = self.inner.peers.lock().unwrap();
             if was_remembered {
                 peers.get_mut(&target).map(|p| {
@@ -2237,6 +2236,8 @@ impl Engine {
                     p.ask = Ask::None;
                     p.say_no = false;
                     p.keeper = None;
+                    p.token = None;
+                    p.invite_relays.clear();
                     // Close an incoming connection opened by the peer (matching Windows
                     // `drop_guest`) so it redials, receives REFUSE_FORGOTTEN, and drops us.
                     if let Some(c) = p.conn.take_if(|c| c.side().is_server()) {
@@ -2244,7 +2245,7 @@ impl Engine {
                         p.conn_since = None;
                         p.status = PeerStatus::Offline;
                     }
-                    p.wake.clone()
+                    p.redial()
                 })
             } else {
                 if let Some(p) = peers.get_mut(&target) {
@@ -2253,7 +2254,6 @@ impl Engine {
                         if let Some(c) = p.conn.take() {
                             c.close(0u32.into(), b"removed");
                         }
-                        p.wake.notify_one();
                         peers.remove(&target);
                     }
                 }
@@ -2304,9 +2304,7 @@ async fn rebuild_endpoint_locked(inner: &Arc<Inner>) -> Result<()> {
             p.conn = None;
             p.conn_since = None;
             p.keeper = None;
-            p.keep_after = None;
-            p.keep_wait = KEEP_WAIT;
-            p.wake.clone()
+            p.redial()
         })
         .collect();
     for w in wakes {
@@ -2324,13 +2322,7 @@ fn redial_all(inner: &Arc<Inner>) {
         .lock()
         .unwrap()
         .values_mut()
-        .map(|p| {
-            p.fails = 0;
-            p.redial_gen = p.redial_gen.wrapping_add(1);
-            p.keep_after = None;
-            p.keep_wait = KEEP_WAIT;
-            p.wake.clone()
-        })
+        .map(PeerState::redial)
         .collect();
     for w in wakes {
         w.notify_one();
@@ -2358,10 +2350,7 @@ async fn recheck_v6(inner: &Arc<Inner>) -> bool {
         return false;
     }
     match rebuild_endpoint_locked(inner).await {
-        Ok(()) => {
-            redial_all(inner);
-            true
-        }
+        Ok(()) => true,
         Err(_) => {
             inner.detoured.store(!now, Ordering::SeqCst);
             false
@@ -2377,34 +2366,6 @@ fn their_relay(home: &[RelayUrl]) -> Option<Vec<RelayUrl>> {
         .cloned()
         .collect();
     (!own.is_empty()).then_some(own)
-}
-
-/// A keeper is wanted when the meet connection has been open for `KEEP_OPEN`
-/// and still has no path through the computer's relay.
-fn keep_wanted(main_through: bool, main_age: Option<Duration>) -> bool {
-    !main_through && main_age.is_some_and(|a| a >= KEEP_OPEN)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum KeeperState {
-    /// It has its path through the relay.
-    Holds,
-    /// Not yet, but still within `KEEP_OPEN`.
-    Opening,
-    /// Closed, no path within `KEEP_OPEN`, or lost it: closed and tried again.
-    Failed,
-}
-
-fn keeper_state(open: bool, through: bool, age: Duration) -> KeeperState {
-    if !open {
-        KeeperState::Failed
-    } else if through {
-        KeeperState::Holds
-    } else if age < KEEP_OPEN {
-        KeeperState::Opening
-    } else {
-        KeeperState::Failed
-    }
 }
 
 /// Parks while the app is in the background.
@@ -2514,18 +2475,18 @@ async fn keep_loop(inner: Arc<Inner>) {
                 {
                     p.keep_after = Some(now + p.keep_wait);
                     p.keep_wait = rc_node::peer_book::keep_wait(p.keep_wait);
-                    dial.push((*id, r));
+                    dial.push((*id, r, p.dial_key()));
                 }
             }
         }
-        for (id, relay) in dial {
-            tokio::spawn(keep_dial(inner.clone(), ep.clone(), id, relay));
+        for (id, relay, key) in dial {
+            tokio::spawn(keep_dial(inner.clone(), ep.clone(), id, relay, key));
         }
     }
 }
 
 /// Opens a keeper to `id` over `relay` only (see `keep_loop`).
-async fn keep_dial(inner: Arc<Inner>, ep: Endpoint, id: EndpointId, relay: Vec<RelayUrl>) {
+async fn keep_dial(inner: Arc<Inner>, ep: Endpoint, id: EndpointId, relay: Vec<RelayUrl>, key: (Arc<Notify>, u64)) {
     rc_relay::tls::learn_all(&relay);
     let target = net_util::endpoint_addr(id, &[], &relay);
     let Ok(Ok(conn)) = tokio::time::timeout(KEEP_CONNECT_WAIT, ep.connect(target, MEET_ALPN)).await
@@ -2534,7 +2495,7 @@ async fn keep_dial(inner: Arc<Inner>, ep: Endpoint, id: EndpointId, relay: Vec<R
     };
     let mut peers = inner.peers.lock().unwrap();
     match peers.get_mut(&id) {
-        Some(p) if p.keeper.is_none() => {
+        Some(p) if p.matches_dial(&key) && p.keeper.is_none() => {
             p.keeper = Some(Keeper {
                 conn,
                 relay,
@@ -2546,31 +2507,31 @@ async fn keep_dial(inner: Arc<Inner>, ep: Endpoint, id: EndpointId, relay: Vec<R
     }
 }
 
+fn guest_roster(st: &Store) -> Option<Vec<Guest>> {
+    st.data.devices.iter().map(|d| {
+        let id = d.id.parse::<EndpointId>().ok()?;
+        let kind = if d.remembered { GuestKind::Trusted } else { GuestKind::Temp };
+        Some(Guest::new(id, d.name.clone(), kind).with_form(d.form))
+    }).collect()
+}
+
 /// Pushes the device list to all own self-hosted relays, returns `true` when
 /// every relay accepted it. Kicked guests returned by a relay are forgotten.
 async fn sync_own_relay_guests(inner: &Arc<Inner>) -> bool {
-    let (relay_groups, guests) = {
+    let (relay_groups, guests, mut sent) = {
         let st = inner.store.lock().unwrap();
         let groups = st.own_relay_groups();
-        let guests: Vec<Guest> = st
-            .data
-            .devices
-            .iter()
-            .filter_map(|d| {
-                let id = d.id.parse::<EndpointId>().ok()?;
-                let kind = if d.remembered {
-                    GuestKind::Trusted
-                } else {
-                    GuestKind::Temp
-                };
-                Some(Guest::new(id, d.name.clone(), kind).with_form(d.form))
-            })
-            .collect();
-        (groups, guests)
+        if groups.is_empty() { return true; }
+        let Some(guests) = guest_roster(&st) else {
+            tracing::warn!("cannot sync guests: invalid device ID in local roster");
+            return false;
+        };
+        let peers = inner.peers.lock().unwrap();
+        let sent: BTreeMap<_, _> = guests.iter().filter_map(|g| {
+            peers.get(&g.id).map(|p| (g.id, p.dial_key()))
+        }).collect();
+        (groups, guests, sent)
     };
-    if relay_groups.is_empty() {
-        return true;
-    }
     let ca = rc_relay::tls::ca();
     let mut all_ok = true;
     let mut dropped_any = Vec::new();
@@ -2586,7 +2547,14 @@ async fn sync_own_relay_guests(inner: &Arc<Inner>) -> bool {
     if !dropped_any.is_empty() {
         for id in dropped_any {
             let name = shown_name(inner, &id);
-            forget_peer_local(inner, &id, Some(format!("中转服务器已移除了「{name}」")));
+            {
+                let mut st = inner.store.lock().unwrap();
+                let mut peers = inner.peers.lock().unwrap();
+                let Some(key) = sent.remove(&id) else { continue };
+                if peers.get(&id).is_none_or(|p| !p.matches_dial(&key)) { continue; }
+                forget_peer_local(&mut st, &mut peers, &id, &inner.guests_wake);
+            }
+            inner.cb.on_notice(0, &format!("中转服务器已移除了「{name}」"));
         }
         emit_devices(inner);
     }
@@ -2623,11 +2591,13 @@ async fn guests_loop(inner: Arc<Inner>) {
 async fn fallback_loop(inner: Arc<Inner>) {
     let mut bg_rx = inner.bg_tx.subscribe();
     let mut down_since: Option<Instant> = None;
+    let mut pending = BTreeMap::new();
     loop {
         match sleep_while_foreground(FALLBACK_EVERY, &mut bg_rx).await {
             None => break,
             Some(false) => {
                 down_since = None;
+                pending.clear();
                 if wait_foreground(&mut bg_rx).await.is_none() {
                     break;
                 }
@@ -2638,10 +2608,12 @@ async fn fallback_loop(inner: Arc<Inner>) {
         let groups = inner.store.lock().unwrap().own_relay_groups();
         if groups.is_empty() {
             down_since = None;
+            pending.clear();
             inner.fallback.store(false, Ordering::SeqCst);
             continue;
         }
         let Some(ep) = inner.endpoint.lock().unwrap().clone() else {
+            pending.clear();
             continue;
         };
         let fallback = inner.fallback.load(Ordering::SeqCst);
@@ -2652,37 +2624,53 @@ async fn fallback_loop(inner: Arc<Inner>) {
             .any(|h| own_urls.iter().any(|o| net_util::same_relay(o, h)));
         if on_own && !fallback {
             down_since = None;
+            pending.clear();
             continue;
         }
         let ca = rc_relay::tls::ca();
+        let active = inner.relay_active.lock().unwrap().clone();
         let mut probes = tokio::task::JoinSet::new();
-        for g in groups {
+        let background_gen = inner.background_gen.load(Ordering::SeqCst);
+        for g in groups.iter().cloned() {
             let ca = ca.clone();
+            let cur = rc_node::peer_book::active_url(&g, &active).unwrap();
             probes.spawn(async move {
-                let up = rc_relay::client::ping_rtt_url(&g, &ca, Duration::from_secs(3)).await;
-                (g, up.ok().map(|(u, _)| u))
+                let result = rc_relay::client::ping_rtt_url(&g, &ca, Duration::from_secs(3)).await;
+                let up = result.is_ok();
+                let alternative = if let Ok((winner, _)) = result && winner != cur {
+                    let dead = rc_relay::client::ping_rtt(std::slice::from_ref(&cur), &ca, Duration::from_secs(2)).await.is_err();
+                    Some((cur, winner, dead))
+                } else {
+                    None
+                };
+                (g[0].to_string(), up, alternative)
             });
         }
         let mut any_up = false;
         let mut moved = Vec::new();
+        pending.retain(|key, _| groups.iter().any(|g| g[0].to_string() == *key));
         while let Some(res) = probes.join_next().await {
-            let Ok((g, Some(at))) = res else { continue };
-            any_up = true;
-            let mut active = inner.relay_active.lock().unwrap();
-            if let Some(cur) = rc_node::peer_book::active_url(&g, &active)
-                && cur != at
-            {
-                tracing::info!("relay {}: switching endpoint address {cur} -> {at}", g[0]);
-                active.insert(g[0].to_string(), at.clone());
-                moved.push((cur, at));
+            let Ok((key, up, alternative)) = res else {
+                pending.clear();
+                continue;
+            };
+            any_up |= up;
+            if let Some((cur, at)) = relay_switch(&mut pending, &key, alternative) {
+                moved.push((key, cur, at));
             }
         }
-        if inner.is_background() {
+        let _rebuild = inner.rebuild_lock.lock().await;
+        if inner.is_background() || background_gen != inner.background_gen.load(Ordering::SeqCst)
+            || ep.is_closed() || groups != inner.store.lock().unwrap().own_relay_groups()
+        {
             down_since = None;
+            pending.clear();
             continue;
         }
         let mut changed = !moved.is_empty();
-        for (cur, at) in moved {
+        for (key, cur, at) in moved {
+            tracing::info!("relay {key}: switching endpoint address {cur} -> {at}");
+            inner.relay_active.lock().unwrap().insert(key, at.clone());
             ep.remove_relay(&cur).await;
             ep.insert_relay(at.clone(), Arc::new(iroh::RelayConfig::from(at).keep_connected())).await;
         }
@@ -2834,7 +2822,7 @@ async fn scan_once(inner: &Arc<Inner>) {
             }
             if !p.running {
                 p.running = true;
-                new_ids.push(f.id);
+                new_ids.push((f.id, p.wake.clone()));
             }
         }
         // Expire stale LAN-only peers that are no longer online.
@@ -2865,11 +2853,8 @@ async fn scan_once(inner: &Arc<Inner>) {
             ep.try_direct_addr(id, addr);
         }
     }
-    for id in new_ids {
-        let inner_clone = inner.clone();
-        tokio::spawn(async move {
-            peer_loop(inner_clone, id).await;
-        });
+    for (id, wake) in new_ids {
+        tokio::spawn(peer_loop(inner.clone(), id, wake));
     }
     if changed {
         emit_devices(inner);
@@ -2969,16 +2954,15 @@ async fn serve_meet(inner: Arc<Inner>, conn: Connection) {
                 }
                 let _ = send.finish();
                 if refused_forgotten {
-                    inner.store.lock().unwrap().clear_forgotten(&from);
+                    let mut st = inner.store.lock().unwrap();
+                    if !st.is_forgotten(&from) { break; }
+                    st.clear_forgotten(&from);
                     let mut peers = inner.peers.lock().unwrap();
-                    if let Some(p) = peers.get_mut(&from)
-                        && !p.remembered
-                    {
+                    if let Some(p) = peers.get_mut(&from) {
                         reset_peer_for_lan(p);
                         if p.lan_addr().is_none() {
                             p.conn = None;
                             p.conn_since = None;
-                            p.wake.notify_one();
                             peers.remove(&from);
                         }
                     }
@@ -3038,65 +3022,32 @@ fn shown_name(inner: &Inner, id: &EndpointId) -> String {
     id_str.chars().take(8).collect()
 }
 
-fn wish_for(inner: &Inner, id: &EndpointId) -> u8 {
-    let st = inner.store.lock().unwrap();
-    if st.is_forgotten(id) {
-        return EVENT_FORGET;
-    }
-    let peers = inner.peers.lock().unwrap();
-    let p = peers.get(id);
-    if p.is_some_and(|p| p.tell_remember) {
-        EVENT_REMEMBER
-    } else if st.is_remembered(id) || p.is_some_and(|p| p.remembered) {
-        EVENT_NONE
-    } else if p.is_some_and(|p| p.say_no) {
-        EVENT_NO
-    } else if p.is_some_and(|p| p.ask == Ask::Out) {
-        EVENT_ASK
-    } else {
-        EVENT_NONE
-    }
+fn wish_for(st: &Store, id: &EndpointId, p: &PeerState) -> u8 {
+    p.ask.wish(st.is_forgotten(id), st.is_remembered(id) || p.remembered, p.tell_remember, p.say_no)
 }
 
-fn befriend(inner: &Arc<Inner>, id: EndpointId, tell: bool) {
-    let (name, form, direct, home) = {
-        let mut peers = inner.peers.lock().unwrap();
-        let p = peers.entry(id).or_insert_with(PeerState::new);
-        p.remembered = true;
-        p.tell_remember = tell;
-        p.ask = Ask::None;
-        p.say_no = false;
-        (p.name.clone(), p.form, p.reached_at, p.home_relays.clone())
-    };
-    {
-        let mut st = inner.store.lock().unwrap();
-        st.upsert_device(&id, Some(&name), direct, &home, Some(true), form);
-        st.set_tell_remember(&id, tell);
-    }
-    if let Some(w) = inner.peers.lock().unwrap().get(&id).map(|p| p.wake.clone()) {
-        w.notify_one();
-    }
-    inner.guests_wake.notify_one();
+fn befriend(st: &mut Store, p: &mut PeerState, id: EndpointId, tell: bool, guests: &Notify) {
+    p.remembered = true;
+    p.tell_remember = tell;
+    p.ask = Ask::None;
+    p.say_no = false;
+    st.upsert_device(&id, Some(&p.name), p.reached_at, &p.home_relays, Some(true), p.form);
+    st.set_tell_remember(&id, tell);
+    p.wake.notify_one();
+    guests.notify_one();
 }
 
 /// Clears stale cached direct addresses for `id` (both in memory and persisted
 /// store) after an active QUIC handshake abort from a poisoned IP, while
 /// keeping any fresh live LAN discovery address intact.
-fn purge_cached_addrs(inner: &Inner, id: &EndpointId) -> bool {
-    let mut changed = inner.store.lock().unwrap().clear_addrs(id);
-    if let Some(p) = inner.peers.lock().unwrap().get_mut(id) {
-        if !p.saved_addrs.is_empty() {
-            p.saved_addrs.clear();
-            changed = true;
-        }
-        if !p.code_addrs.is_empty() {
-            p.code_addrs.clear();
-            changed = true;
-        }
-        if p.reached_at.take().is_some() {
-            changed = true;
-        }
-    }
+fn purge_cached_addrs(inner: &Inner, id: &EndpointId, key: &(Arc<Notify>, u64)) -> bool {
+    let mut st = inner.store.lock().unwrap();
+    let mut peers = inner.peers.lock().unwrap();
+    let Some(p) = peers.get_mut(id).filter(|p| p.matches_dial(key)) else { return false };
+    let changed = st.clear_addrs(id) || !p.saved_addrs.is_empty() || !p.code_addrs.is_empty() || p.reached_at.is_some();
+    p.saved_addrs.clear();
+    p.code_addrs.clear();
+    p.reached_at = None;
     changed
 }
 
@@ -3113,113 +3064,77 @@ fn reset_peer_for_lan(p: &mut PeerState) {
     p.reached_at = None;
     p.keeper = None;
     p.met_lan = true;
+    p.redial().notify_one();
 }
 
-fn forget_peer_local(inner: &Arc<Inner>, id: &EndpointId, notice: Option<String>) {
-    {
-        let mut st = inner.store.lock().unwrap();
-        st.remove_device(id);
-    }
-    {
-        let mut peers = inner.peers.lock().unwrap();
-        if let Some(p) = peers.get_mut(id) {
-            reset_peer_for_lan(p);
-            if p.lan_addr().is_none() {
-                if let Some(c) = p.conn.take() {
-                    c.close(0u32.into(), b"forgotten");
-                }
-                p.conn_since = None;
-                p.wake.notify_one();
-                peers.remove(id);
+fn forget_peer_local(st: &mut Store, peers: &mut BTreeMap<EndpointId, PeerState>, id: &EndpointId, guests: &Notify) {
+    st.remove_device(id);
+    if let Some(p) = peers.get_mut(id) {
+        reset_peer_for_lan(p);
+        if p.lan_addr().is_none() {
+            if let Some(c) = p.conn.take() {
+                c.close(0u32.into(), b"forgotten");
             }
+            peers.remove(id);
         }
     }
-    inner.guests_wake.notify_one();
-    if let Some(msg) = notice {
-        inner.cb.on_notice(0, &msg);
-    }
+    guests.notify_one();
 }
 
-fn heard(inner: &Arc<Inner>, from: EndpointId, event: u8) {
-    let (listed, ask, refusing, name) = {
-        let st = inner.store.lock().unwrap();
-        let peers = inner.peers.lock().unwrap();
-        let listed = st.is_remembered(&from) || peers.get(&from).is_some_and(|p| p.remembered);
-        let ask = peers.get(&from).map_or(Ask::None, |p| p.ask);
-        let refusing = peers.get(&from).is_some_and(|p| p.say_no);
-        let name = peers
-            .get(&from)
-            .filter(|p| !p.name.is_empty())
-            .map(|p| p.name.clone())
-            .unwrap_or_else(|| from.to_string().chars().take(8).collect());
-        (listed, ask, refusing, name)
-    };
-    match event {
-        EVENT_ASK | EVENT_REMEMBER if !listed && refusing => {}
-        EVENT_ASK if listed => {
-            let mut need_wake = false;
-            {
-                let mut st = inner.store.lock().unwrap();
-                let mut peers = inner.peers.lock().unwrap();
-                if let Some(p) = peers.get_mut(&from)
-                    && !p.tell_remember
-                {
-                    p.tell_remember = true;
-                    need_wake = true;
-                }
+// Commit the handshake under the same store → peers locks as its dial check.
+// UI callbacks run only after both locks are released.
+fn heard(
+    st: &mut Store,
+    peers: &mut BTreeMap<EndpointId, PeerState>,
+    from: EndpointId,
+    event: u8,
+    guests: &Notify,
+) -> Option<String> {
+    let p = peers.get_mut(&from)?;
+    let listed = st.is_remembered(&from) || p.remembered;
+    let ask = p.ask;
+    let name = || if p.name.is_empty() { from.to_string().chars().take(8).collect() } else { p.name.clone() };
+    match ask.heard(event, listed, p.say_no) {
+        Remember::Tell => {
+            if !p.tell_remember {
+                p.tell_remember = true;
                 st.set_tell_remember(&from, true);
-            }
-            if need_wake
-                && let Some(w) = inner.peers.lock().unwrap().get(&from).map(|p| p.wake.clone())
-            {
-                w.notify_one();
+                p.wake.notify_one();
             }
         }
-        EVENT_ASK | EVENT_REMEMBER if !listed && ask == Ask::Out => {
-            befriend(inner, from, event == EVENT_ASK);
-            let msg = if event == EVENT_ASK {
+        Remember::Accept => {
+            let name = name();
+            befriend(st, p, from, event == EVENT_ASK, guests);
+            return Some(if event == EVENT_ASK {
                 format!("已和「{name}」互相记住")
             } else {
                 format!("「{name}」同意了，已互相记住")
-            };
-            inner.cb.on_notice(0, &msg);
+            });
         }
-        EVENT_ASK | EVENT_REMEMBER if !listed && ask == Ask::None => {
-            let mut changed = false;
-            {
-                let mut peers = inner.peers.lock().unwrap();
-                if let Some(p) = peers.get_mut(&from)
-                    && p.ask != Ask::In
-                {
-                    p.ask = Ask::In;
-                    changed = true;
-                }
-            }
-            if changed {
-                inner.cb.on_notice(0, &format!("「{name}」想记住这台手机"));
-            }
+        Remember::Prompt => {
+            p.ask = Ask::In;
+            return Some(format!("「{}」想记住这台手机", name()));
         }
-        EVENT_NO => {
-            if let Some(p) = inner.peers.lock().unwrap().get_mut(&from) {
-                p.ask = Ask::None;
+        Remember::Declined => {
+            p.ask = Ask::None;
+            if listed {
+                st.remove_device(&from);
+                p.remembered = false;
+                p.tell_remember = false;
+                guests.notify_one();
             }
             if ask == Ask::Out || listed {
-                if listed {
-                    let mut st = inner.store.lock().unwrap();
-                    st.remove_device(&from);
-                    if let Some(p) = inner.peers.lock().unwrap().get_mut(&from) {
-                        p.remembered = false;
-                        p.tell_remember = false;
-                    }
-                }
-                inner.cb.on_notice(0, &format!("「{name}」没有同意"));
+                return Some(format!("「{}」没有同意", name()));
             }
         }
-        EVENT_FORGET => {
-            forget_peer_local(inner, &from, Some(format!("「{name}」把这台手机删除了")));
+        Remember::Forget => {
+            let name = name();
+            forget_peer_local(st, peers, &from, guests);
+            return Some(format!("「{name}」把这台手机删除了"));
         }
-        _ => {}
+        Remember::Ignore => {}
     }
+    None
 }
 
 fn on_hi(
@@ -3239,13 +3154,16 @@ fn on_hi(
     let my_form = inner.self_form.load(Ordering::Relaxed);
 
     if forget {
-        let had = inner.store.lock().unwrap().is_remembered(&from);
-        let notice = if had {
-            Some(format!("「{shown}」把这台手机删除了"))
-        } else {
-            None
+        let notify = {
+            let mut st = inner.store.lock().unwrap();
+            let mut peers = inner.peers.lock().unwrap();
+            let had = st.is_remembered(&from);
+            forget_peer_local(&mut st, &mut peers, &from, &inner.guests_wake);
+            had
         };
-        forget_peer_local(inner, &from, notice);
+        if notify {
+            inner.cb.on_notice(0, &format!("「{shown}」把这台手机删除了"));
+        }
         return Msg::MeetWelcome {
             name: inner.device_name.lock().unwrap().clone(),
             home: home_reply,
@@ -3263,22 +3181,20 @@ fn on_hi(
         };
     }
 
-    if inner.store.lock().unwrap().is_forgotten(&from) {
+    let mut st = inner.store.lock().unwrap();
+    if st.is_forgotten(&from) {
         return Msg::MeetRefuse {
             reason: REFUSE_FORGOTTEN,
         };
     }
 
     let lan_direct = net_util::lan_addr(conn);
-    let known_or_lan = {
-        let st = inner.store.lock().unwrap();
-        let peers = inner.peers.lock().unwrap();
-        st.is_remembered(&from)
-            || peers
-                .get(&from)
-                .is_some_and(|p| p.lan_addr().is_some() || !p.is_lan_only_temp())
-            || lan_direct.is_some()
-    };
+    let mut peers = inner.peers.lock().unwrap();
+    let known_or_lan = st.is_remembered(&from)
+        || peers
+            .get(&from)
+            .is_some_and(|p| p.lan_addr().is_some() || !p.is_lan_only_temp())
+        || lan_direct.is_some();
     if !known_or_lan {
         return Msg::MeetRefuse {
             reason: REFUSE_UNKNOWN,
@@ -3287,12 +3203,11 @@ fn on_hi(
 
     let parsed_home = net_util::parse_relay_urls(&home);
     let direct = net_util::direct_addr(conn);
-    let (kind, rtt) = net_util::selected_path(conn);
+    let sample = selected_path_sample(conn);
     let peer_form = normalize_form(platform, form);
     let mut spawn_id = None;
     let mut wake_existing = None;
     {
-        let mut peers = inner.peers.lock().unwrap();
         let p = peers.entry(from).or_insert_with(|| PeerState {
             met_lan: lan_direct.is_some(),
             ..PeerState::new()
@@ -3318,9 +3233,9 @@ fn on_hi(
             p.conn = Some(conn.clone());
             p.conn_since = Some(Instant::now());
             p.rtt_filter.reset();
-            let shown_rtt = p.rtt_filter.push(rtt).round() as i32;
+            let (kind, rtt) = p.rtt_filter.sample(sample);
             p.status = PeerStatus::Online {
-                rtt_ms: shown_rtt,
+                rtt_ms: rtt.round() as i32,
                 path: kind,
             };
             if p.running {
@@ -3329,32 +3244,33 @@ fn on_hi(
         }
         if !p.running {
             p.running = true;
-            spawn_id = Some(from);
+            spawn_id = Some(p.wake.clone());
         }
     }
     if peer_form != FORM_UNKNOWN || !name.is_empty() || direct.is_some() || !parsed_home.is_empty() {
-        let mut st = inner.store.lock().unwrap();
         let id_str = from.to_string();
         if st.data.devices.iter().any(|d| d.id == id_str) {
             st.upsert_device(&from, Some(&name), direct, &parsed_home, None, peer_form);
         }
     }
+    let notice = heard(&mut st, &mut peers, from, event, &inner.guests_wake);
+    let mine = if let Some(p) = peers.get_mut(&from) {
+        let mine = wish_for(&st, &from, p);
+        if mine == EVENT_NO { p.say_no = false; }
+        mine
+    } else {
+        EVENT_NONE
+    };
+    drop(peers);
+    drop(st);
     if let Some(w) = wake_existing {
         w.notify_one();
     }
-    if let Some(id) = spawn_id {
-        let inner_clone = inner.clone();
-        tokio::spawn(async move {
-            peer_loop(inner_clone, id).await;
-        });
+    if let Some(wake) = spawn_id {
+        tokio::spawn(peer_loop(inner.clone(), from, wake));
     }
-
-    heard(inner, from, event);
-    let mine = wish_for(inner, &from);
-    if mine == EVENT_NO
-        && let Some(p) = inner.peers.lock().unwrap().get_mut(&from)
-    {
-        p.say_no = false;
+    if let Some(msg) = notice {
+        inner.cb.on_notice(0, &msg);
     }
 
     Msg::MeetWelcome {
@@ -3369,31 +3285,16 @@ fn on_hi(
 }
 
 fn ensure_peer_loop(rt: &Runtime, inner: Arc<Inner>, id: EndpointId) {
-    let should_spawn = {
+    let wake = {
         let mut peers = inner.peers.lock().unwrap();
-        match peers.get_mut(&id) {
-            Some(p) if !p.running => {
-                p.running = true;
-                true
-            }
-            _ => false,
-        }
+        let Some(p) = peers.get_mut(&id).filter(|p| !p.running) else { return };
+        p.running = true;
+        p.wake.clone()
     };
-    if should_spawn {
-        rt.spawn(async move {
-            peer_loop(inner, id).await;
-        });
-    }
+    rt.spawn(peer_loop(inner, id, wake));
 }
 
-async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
-    let (wake, mut seen_redial_gen) = {
-        let peers = inner.peers.lock().unwrap();
-        match peers.get(&id) {
-            Some(p) => (p.wake.clone(), p.redial_gen),
-            None => return,
-        }
-    };
+async fn peer_loop(inner: Arc<Inner>, id: EndpointId, wake: Arc<Notify>) {
     let mut settled_path: Option<(usize, PathKind)> = None;
     // The connection this loop dialed. A computer answers hellos only on
     // connections it accepted, so one it dialed in (`on_hi`) shows the card
@@ -3407,7 +3308,8 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
         };
 
         let own_relays = own_map_urls(&inner);
-        let (addrs, relays, lan_fallback, token, existing_conn) = {
+        let (addrs, relays, lan_fallback, token, existing_conn, key, event) = {
+            let st = inner.store.lock().unwrap();
             let peers = inner.peers.lock().unwrap();
             // Gone, or deleted and added again (that entry has its own loop).
             let Some(p) = peers.get(&id).filter(|p| Arc::ptr_eq(&p.wake, &wake)) else { return };
@@ -3426,21 +3328,16 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                     .as_ref()
                     .filter(|c| c.close_reason().is_none() && own == Some(c.stable_id()))
                     .cloned(),
+                p.dial_key(),
+                wish_for(&st, &id, p),
             )
         };
-        let event = wish_for(&inner, &id);
 
         let conn = match existing_conn {
             Some(c) => c,
             None => {
                 if addrs.is_empty() && relays.is_empty() {
-                    if inner.store.lock().unwrap().is_forgotten(&id) {
-                        let mut st = inner.store.lock().unwrap();
-                        st.clear_forgotten(&id);
-                        drop(st);
-                        inner.peers.lock().unwrap().remove(&id);
-                        return;
-                    }
+                    // Keep a pending deletion until an authenticated reply, even off-LAN.
                     tokio::select! {
                         _ = wake.notified() => {}
                         _ = tokio::time::sleep(Duration::from_secs(5)) => {}
@@ -3467,7 +3364,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                     || None,
                 )
                 .await;
-                if outcome.poisoned_addrs && purge_cached_addrs(&inner, &id) {
+                if outcome.poisoned_addrs && purge_cached_addrs(&inner, &id, &key) {
                     tracing::info!(
                         "{}: purged stale cached direct addresses after handshake abort",
                         id.fmt_short()
@@ -3475,6 +3372,10 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                 }
                 match outcome.result {
                     rc_net::net::DialResult::Connected(c) => {
+                        if !inner.peers.lock().unwrap().get(&id).is_some_and(|p| p.matches_dial(&key)) {
+                            c.close(0u32.into(), b"superseded");
+                            continue;
+                        }
                         own = Some(c.stable_id());
                         c
                     }
@@ -3485,19 +3386,15 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                         }
                         let wait = {
                             let mut peers = inner.peers.lock().unwrap();
-                            match peers.get_mut(&id) {
-                                Some(p) => {
-                                    // A connection the computer dialed in meanwhile still shows the card.
-                                    if p.conn.as_ref().is_none_or(|c| c.close_reason().is_some()) {
-                                        p.status = PeerStatus::Offline;
-                                        p.rtt_filter.reset();
-                                        p.conn = None;
-                                    }
-                                    p.fails = p.fails.saturating_add(1);
-                                    net_util::redial_backoff(p.fails)
-                                }
-                                None => net_util::redial_backoff(1),
+                            let Some(p) = peers.get_mut(&id).filter(|p| p.matches_dial(&key)) else { continue };
+                            // An incoming connection established meanwhile still shows the card.
+                            if p.conn.as_ref().is_none_or(|c| c.close_reason().is_some()) {
+                                p.status = PeerStatus::Offline;
+                                p.rtt_filter.reset();
+                                p.conn = None;
                             }
+                            p.fails = p.fails.saturating_add(1);
+                            net_util::redial_backoff(p.fails)
                         };
                         emit_devices(&inner);
                         // LAN discovery, an incoming hello, a tap, the app coming
@@ -3534,116 +3431,78 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                 form,
                 ..
             }) => {
-                if event == EVENT_FORGET {
+                if event == EVENT_FORGET || rc_proto::proto::is_mobile(platform, form) {
                     {
                         let mut st = inner.store.lock().unwrap();
-                        st.remove_device(&id);
-                    }
-                    let stay_on_lan = {
                         let mut peers = inner.peers.lock().unwrap();
-                        if let Some(p) = peers.get_mut(&id) {
-                            reset_peer_for_lan(p);
-                            p.conn = None;
-                            p.conn_since = None;
+                        let Some(p) = peers.get_mut(&id).filter(|p| p.matches_dial(&key)) else { continue };
+                        if event == EVENT_FORGET && !st.is_forgotten(&id) { continue; }
+                        p.conn = None;
+                        p.conn_since = None;
+                        if event == EVENT_FORGET {
                             p.status = PeerStatus::Checking;
-                            p.fails = 0;
-                            p.lan_addr().is_some()
-                        } else {
-                            false
-                        }
-                    };
-                    conn.close(0u32.into(), b"forgotten");
-                    if !stay_on_lan {
-                        inner.peers.lock().unwrap().remove(&id);
-                        emit_devices(&inner);
-                        return;
-                    }
-                    emit_devices(&inner);
-                    continue;
-                }
-
-                if rc_proto::proto::is_mobile(platform, form) {
-                    conn.close(0u32.into(), b"mobile");
-                    let is_rem = inner.store.lock().unwrap().is_remembered(&id);
-                    if !is_rem {
-                        inner.peers.lock().unwrap().remove(&id);
-                        emit_devices(&inner);
-                        return;
-                    }
-                    {
-                        let mut peers = inner.peers.lock().unwrap();
-                        if let Some(p) = peers.get_mut(&id) {
-                            p.conn = None;
-                            p.conn_since = None;
+                            forget_peer_local(&mut st, &mut peers, &id, &inner.guests_wake);
+                        } else if st.is_remembered(&id) {
                             p.status = PeerStatus::Offline;
+                        } else {
+                            peers.remove(&id);
                         }
                     }
+                    conn.close(0u32.into(), if event == EVENT_FORGET { b"forgotten" } else { b"mobile" });
                     emit_devices(&inner);
                     continue;
                 }
 
-                let (path_kind, rtt_ms) = net_util::selected_path(&conn);
+                let sample = selected_path_sample(&conn);
                 let direct = net_util::direct_addr(&conn);
                 let parsed_home = net_util::parse_relay_urls(&home);
                 let peer_form = normalize_form(platform, form);
-                let is_remembered;
-                let has_lan;
-                {
-                    let mut peers = inner.peers.lock().unwrap();
-                    if let Some(p) = peers.get_mut(&id) {
-                        if !name.is_empty() {
-                            p.name = name.clone();
-                        }
-                        if peer_form != FORM_UNKNOWN {
-                            p.form = peer_form;
-                        }
-                        rc_relay::tls::learn_all(&parsed_home);
-                        if !parsed_home.is_empty() {
-                            p.home_relays = parsed_home.clone();
-                        }
-                        if direct.is_some() {
-                            p.reached_at = direct;
-                        }
-                        p.token = None;
-                        p.invite_relays.clear();
-                        if event == EVENT_REMEMBER {
-                            p.tell_remember = false;
-                        }
-                        if event == EVENT_NO {
-                            p.say_no = false;
-                        }
-                        if p.conn.as_ref().is_none_or(|c| c.stable_id() != conn.stable_id()) {
-                            p.rtt_filter.reset();
-                            p.conn_since = Some(Instant::now());
-                        }
-                        p.fails = 0;
-                        p.conn = Some(conn.clone());
-                        let has_direct = net_util::has_direct_path(&conn);
-                        let stuck = path_kind == PathKind::Public
-                            && !has_direct
-                            && p.conn_since.is_some_and(|t| t.elapsed() >= UNREACHABLE_AFTER);
-                        let shown_rtt = p.rtt_filter.push(rtt_ms).round() as i32;
-                        p.status = if stuck {
-                            PeerStatus::Unreachable
-                        } else {
-                            PeerStatus::Online {
-                                rtt_ms: shown_rtt,
-                                path: path_kind,
-                            }
-                        };
-                        is_remembered = p.remembered;
-                        has_lan = p.lan_addr().is_some();
-                    } else {
-                        is_remembered = false;
-                        has_lan = false;
-                    }
-                }
-                if event == EVENT_REMEMBER {
-                    inner.store.lock().unwrap().set_tell_remember(&id, false);
-                }
-                heard(&inner, id, reply_ev);
-                {
+                let (is_remembered, has_lan, path_kind, rtt_ms, notice) = {
                     let mut st = inner.store.lock().unwrap();
+                    let mut peers = inner.peers.lock().unwrap();
+                    let Some(p) = peers.get_mut(&id).filter(|p| p.matches_dial(&key)) else { continue };
+                    if !name.is_empty() {
+                        p.name = name.clone();
+                    }
+                    if peer_form != FORM_UNKNOWN {
+                        p.form = peer_form;
+                    }
+                    rc_relay::tls::learn_all(&parsed_home);
+                    if !parsed_home.is_empty() {
+                        p.home_relays = parsed_home.clone();
+                    }
+                    if direct.is_some() {
+                        p.reached_at = direct;
+                    }
+                    p.token = None;
+                    p.invite_relays.clear();
+                    if event == EVENT_REMEMBER {
+                        p.tell_remember = false;
+                    }
+                    if event == EVENT_NO {
+                        p.say_no = false;
+                    }
+                    if p.conn.as_ref().is_none_or(|c| c.stable_id() != conn.stable_id()) {
+                        p.rtt_filter.reset();
+                        p.conn_since = Some(Instant::now());
+                    }
+                    p.fails = 0;
+                    p.conn = Some(conn.clone());
+                    let has_direct = net_util::has_direct_path(&conn);
+                    let (path_kind, shown_rtt) = p.rtt_filter.sample(sample);
+                    let stuck = path_kind == PathKind::Public
+                        && !has_direct
+                        && p.conn_since.is_some_and(|t| t.elapsed() >= UNREACHABLE_AFTER);
+                    p.status = if stuck {
+                        PeerStatus::Unreachable
+                    } else {
+                        PeerStatus::Online { rtt_ms: shown_rtt.round() as i32, path: path_kind }
+                    };
+                    let flags = (p.remembered, p.lan_addr().is_some());
+                    if event == EVENT_REMEMBER {
+                        st.set_tell_remember(&id, false);
+                    }
+                    let notice = heard(&mut st, &mut peers, id, reply_ev, &inner.guests_wake);
                     let in_store = st.data.devices.iter().any(|d| d.id == id.to_string());
                     if in_store
                         && (!name.is_empty()
@@ -3653,14 +3512,19 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                     {
                         st.upsert_device(&id, Some(&name), direct, &parsed_home, None, peer_form);
                     }
+                    (flags.0, flags.1, path_kind, sample.map_or(0.0, |(_, _, ms)| ms), notice)
+                };
+                if let Some(msg) = notice {
+                    inner.cb.on_notice(0, &msg);
                 }
                 emit_devices(&inner);
+                if reply_ev == EVENT_FORGET { continue; }
 
                 let mut last_settle = Instant::now();
                 // Once per connection and path: a path that really is slow
                 // stays slow, and settling it again at every hello only adds
                 // a burst of datagrams every ~12 s.
-                let path = (conn.stable_id(), net_util::selected_path(&conn).0);
+                let path = (conn.stable_id(), path_kind);
                 if rtt_ms > 240.0 && settled_path != Some(path) {
                     settled_path = Some(path);
                     spawn_rtt_settle(conn.clone());
@@ -3683,8 +3547,8 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                             tracing::info!("meet connection to {} closed: {reason}", id.fmt_short());
                             {
                                 let mut peers = inner.peers.lock().unwrap();
-                                if let Some(p) = peers.get_mut(&id)
-                                    && p.conn.as_ref().is_none_or(|c| c.stable_id() == conn.stable_id() || c.close_reason().is_some())
+                                if let Some(p) = peers.get_mut(&id).filter(|p| p.matches_dial(&key))
+                                    && p.conn.as_ref().is_some_and(|c| c.stable_id() == conn.stable_id())
                                 {
                                     p.conn = None;
                                     p.rtt_filter.reset();
@@ -3695,39 +3559,37 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                             break;
                         }
                         _ = wake.notified() => {
-                            let wish = wish_for(&inner, &id);
-                            let (need_rehello, next_gen) = {
-                                let peers = inner.peers.lock().unwrap();
-                                let cur_gen = peers.get(&id).map_or(seen_redial_gen, |p| p.redial_gen);
-                                let need = wish != EVENT_NONE
-                                    || cur_gen != seen_redial_gen
-                                    || peers.get(&id).is_none_or(|p| p.token.is_some() || p.conn.is_none());
-                                (need, cur_gen)
-                            };
-                            seen_redial_gen = next_gen;
-                            if need_rehello {
+                            let st = inner.store.lock().unwrap();
+                            let peers = inner.peers.lock().unwrap();
+                            if peers.get(&id).is_none_or(|p| {
+                                !p.matches_dial(&key) || p.token.is_some() || p.conn.is_none() || wish_for(&st, &id, p) != EVENT_NONE
+                            }) {
                                 break;
                             }
                         }
                         _ = tokio::time::sleep(interval) => {
-                            let (kind, rtt) = net_util::selected_path(&conn);
+                            let sample = selected_path_sample(&conn);
                             let has_direct = net_util::has_direct_path(&conn);
                             let direct_now = net_util::direct_addr(&conn);
-                            if rtt > 280.0 && last_settle.elapsed() >= Duration::from_secs(15) {
+                            if sample.is_some_and(|(_, _, rtt)| rtt > 280.0) && last_settle.elapsed() >= Duration::from_secs(15) {
                                 last_settle = Instant::now();
                                 spawn_rtt_settle(conn.clone());
                             }
                             let own_now = own_map_urls(&inner);
                             let mut changed = false;
                             let mut upgrade_relay = false;
-                            let mut save_direct: Option<SocketAddr> = None;
-                            if let Some(p) = inner.peers.lock().unwrap().get_mut(&id) {
+                            {
+                                let mut st = inner.store.lock().unwrap();
+                                let mut peers = inner.peers.lock().unwrap();
+                                let Some(p) = peers.get_mut(&id).filter(|p| p.matches_dial(&key)) else { break };
+                                if p.conn.as_ref().is_none_or(|c| c.stable_id() != conn.stable_id()) { break; }
+                                let (kind, rtt) = p.rtt_filter.sample(sample);
                                 if let Some(a) = direct_now
                                     && p.reached_at != Some(a)
                                 {
                                     p.reached_at = Some(a);
                                     if p.remembered {
-                                        save_direct = Some(a);
+                                        st.upsert_device(&id, None, Some(a), &[], None, FORM_UNKNOWN);
                                     }
                                 }
                                 let elapsed = p.conn_since.map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
@@ -3755,7 +3617,7 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                                     p.fails = 0;
                                     upgrade_relay = true;
                                 } else {
-                                    let shown_rtt = p.rtt_filter.push(rtt).round() as i32;
+                                    let shown_rtt = rtt.round() as i32;
                                     let next = if stuck {
                                         PeerStatus::Unreachable
                                     } else {
@@ -3766,10 +3628,6 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                                         changed = true;
                                     }
                                 }
-                            }
-                            if let Some(a) = save_direct {
-                                let mut st = inner.store.lock().unwrap();
-                                st.upsert_device(&id, None, Some(a), &[], None, FORM_UNKNOWN);
                             }
                             if upgrade_relay {
                                 tracing::info!(
@@ -3797,65 +3655,33 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                     rc_node::peer_book::refusal_text(reason)
                 );
                 conn.close(0u32.into(), b"refused");
-                if event == EVENT_FORGET {
-                    forget_peer_local(&inner, &id, None);
-                    let stay = {
-                        let mut peers = inner.peers.lock().unwrap();
-                        if let Some(p) = peers.get_mut(&id) {
-                            p.conn = None;
-                            p.conn_since = None;
-                            p.fails = 0;
-                            p.status = PeerStatus::Checking;
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    emit_devices(&inner);
-                    if !stay {
-                        return;
-                    }
-                    tokio::select! {
-                        _ = wake.notified() => {}
-                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-                    }
-                    continue;
-                }
-                if reason == REFUSE_FORGOTTEN {
-                    let was_listed = inner.store.lock().unwrap().is_remembered(&id);
-                    let notice = if was_listed {
-                        let name = shown_name(&inner, &id);
-                        Some(format!("「{name}」把这台手机删除了"))
-                    } else {
-                        None
-                    };
-                    forget_peer_local(&inner, &id, notice);
-                }
-                let text = rc_node::peer_book::refusal_text(reason).to_string();
+                let mut notice = None;
                 let wait = {
+                    let mut st = inner.store.lock().unwrap();
                     let mut peers = inner.peers.lock().unwrap();
-                    match peers.get_mut(&id) {
-                        Some(p) if reason == REFUSE_FORGOTTEN && p.lan_addr().is_some() => {
-                            // Peer already cleared its forgotten mark after telling us; redial
-                            // briefly as a fresh untrusted LAN device.
-                            p.conn = None;
-                            p.conn_since = None;
-                            p.status = PeerStatus::Checking;
-                            p.fails = 0;
-                            Some(Duration::from_secs(2))
+                    let Some(p) = peers.get_mut(&id).filter(|p| p.matches_dial(&key)) else { continue };
+                    if event == EVENT_FORGET && !st.is_forgotten(&id) { continue; }
+                    p.conn = None;
+                    p.conn_since = None;
+                    if event == EVENT_FORGET || reason == REFUSE_FORGOTTEN {
+                        if event != EVENT_FORGET && st.is_remembered(&id) {
+                            let name = st.alias_for(&id.to_string()).unwrap_or(&p.name);
+                            notice = Some(format!("「{name}」把这台手机删除了"));
                         }
-                        Some(p) => {
-                            p.token = None;
-                            p.conn = None;
-                            p.conn_since = None;
-                            p.ask = Ask::None;
-                            p.status = PeerStatus::Refused(text);
-                            p.fails = p.fails.saturating_add(1);
-                            Some(net_util::redial_backoff(p.fails).max(Duration::from_secs(8)))
-                        }
-                        None => None,
+                        p.status = PeerStatus::Checking;
+                        forget_peer_local(&mut st, &mut peers, &id, &inner.guests_wake);
+                        peers.contains_key(&id).then_some(Duration::from_secs(2))
+                    } else {
+                        p.token = None;
+                        p.ask = Ask::None;
+                        p.status = PeerStatus::Refused(rc_node::peer_book::refusal_text(reason).into());
+                        p.fails = p.fails.saturating_add(1);
+                        Some(net_util::redial_backoff(p.fails).max(Duration::from_secs(8)))
                     }
                 };
+                if let Some(msg) = notice {
+                    inner.cb.on_notice(0, &msg);
+                }
                 emit_devices(&inner);
                 let Some(wait) = wait else {
                     return;
@@ -3872,17 +3698,13 @@ async fn peer_loop(inner: Arc<Inner>, id: EndpointId) {
                 }
                 let wait = {
                     let mut peers = inner.peers.lock().unwrap();
-                    match peers.get_mut(&id) {
-                        Some(p) => {
-                            if p.conn.as_ref().is_none_or(|c| c.stable_id() == conn.stable_id() || c.close_reason().is_some()) {
-                                p.conn = None;
-                                p.status = PeerStatus::Offline;
-                            }
-                            p.fails = p.fails.saturating_add(1);
-                            net_util::redial_backoff(p.fails)
-                        }
-                        None => net_util::redial_backoff(1),
+                    let Some(p) = peers.get_mut(&id).filter(|p| p.matches_dial(&key)) else { continue };
+                    if p.conn.as_ref().is_none_or(|c| c.stable_id() == conn.stable_id() || c.close_reason().is_some()) {
+                        p.conn = None;
+                        p.status = PeerStatus::Offline;
                     }
+                    p.fails = p.fails.saturating_add(1);
+                    net_util::redial_backoff(p.fails)
                 };
                 emit_devices(&inner);
                 tokio::select! {
@@ -4129,6 +3951,46 @@ mod keep_tests {
         let mut home = net_util::public_relays();
         home.push(own.clone());
         assert_eq!(their_relay(&home), Some(vec![own]));
+    }
+
+    #[test]
+    fn guest_roster_distinguishes_corrupt_data_from_last_revocation() {
+        let id = SecretKey::generate().public();
+        let dir = std::env::temp_dir().join(format!("rc-guest-{id}"));
+        let (_, mut st) = Store::load(&dir).unwrap();
+        st.upsert_device(&id, None, None, &[], Some(true), FORM_UNKNOWN);
+        assert_eq!(guest_roster(&st).unwrap()[0].id, id);
+        st.data.devices[0].id.clear();
+        assert!(guest_roster(&st).is_none());
+        st.data.devices[0].id = id.to_string();
+        st.mark_forgotten(&id);
+        assert!(guest_roster(&st).unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn new_code_rejects_late_results_even_for_the_same_peer() {
+        let mut p = PeerState::new();
+        p.replace_code([1; 8], Vec::new(), Vec::new(), &[]);
+        let stale = p.dial_key();
+        let fresh_lan = "192.168.1.23:47820".parse().unwrap();
+        p.lan = Some((fresh_lan, Instant::now()));
+        p.replace_code([2; 8], vec![fresh_lan], Vec::new(), &[]);
+        assert!(!p.matches_dial(&stale));
+        assert!(p.matches_dial(&p.dial_key()));
+        assert_eq!(p.token, Some([2; 8]));
+        assert_eq!(p.lan_addr(), Some(fresh_lan));
+        let replaced = PeerState::new();
+        assert!(!p.matches_dial(&(replaced.wake, p.redial_gen)));
+    }
+
+    #[test]
+    fn meet_rtt_does_not_mix_two_direct_paths() {
+        let mut p = PeerState::new();
+        let sample = |id: u32, ms| Some((rc_net::net::PathId::from(id), PathKind::Direct, ms));
+        p.rtt_filter.sample(sample(1, 2.0));
+        assert_eq!(p.rtt_filter.sample(sample(2, 120.0)).1, 120.0);
+        assert_eq!(p.rtt_filter.sample(None), (PathKind::None, 0.0));
     }
 
     #[test]

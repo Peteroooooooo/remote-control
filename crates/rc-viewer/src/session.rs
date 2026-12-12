@@ -24,20 +24,17 @@ use rc_proto::{
     proto::{
         ALPN, AudioCfg, CAN_HEVC, CLOSE_BUSY, CLOSE_DENIED, CLOSE_DISCONNECTED, CLOSE_HANDOFF,
         CLOSE_LOCKED, CLOSE_NO_ANSWER, CLOSE_NO_DIRECT, CLOSE_NOT_MET, CLOSE_SHUTDOWN,
-        CLOSE_STOPPED, CursorImage, FrameHeader, HINT_LOCKED, HINT_MAC_PERMISSION, HINT_NO_DISPLAY,
+        CLOSE_STOPPED, CursorImage, HINT_LOCKED, HINT_MAC_PERMISSION, HINT_NO_DISPLAY,
         HINT_NONE, HINT_RDP, HINT_UAC, Msg, Quality, STREAM_AUDIO, STREAM_AUX, STREAM_CLIPBOARD,
         THROTTLE_AWAY, VdisplayHello, WIN_WATCH_FULL,
     },
-    reorder::{
-        CHECK_EVERY, Delivered, FRAME_LINGER, PROBE_DONE, REPORT_EVERY, RESEND_SLACK, Reorder,
-    },
-};
-use rc_stream::{
-    fec::Assembler,
-    wire::{self, Ack, ProbeResult, Resend, ShardHeader, T_AUDIO, T_AUDIO_RED, T_PROBE},
+    reorder::Delivered,
 };
 use serde::Serialize;
 use tokio::sync::{mpsc, watch};
+
+use crate::control::{StampedMsg, encode_stamped_batch, is_common_input};
+use crate::video_rx::{self, FramePush};
 
 /// Callbacks from Rust engine/session into platform UI (Kotlin/Swift) or tests.
 pub trait Callback: Send + Sync + 'static {
@@ -880,12 +877,6 @@ impl Drop for ConnTasks {
 
 const FRAME_QUEUE_CAP: usize = 8;
 
-enum FramePush {
-    Queued,
-    DroppedPFrame,
-    Closed,
-}
-
 struct FrameQueueState {
     frames: VecDeque<Delivered>,
     closed: bool,
@@ -1017,8 +1008,13 @@ fn spawn_conn_tasks(
     let clip = Arc::new(crate::clipboard::ClipSession::new(conn.clone(), out_tx.clone()));
 
     let writer = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
-            if send.write_all(&msg.encode()).await.is_err() {
+        let mut batch = Vec::with_capacity(16);
+        let mut wire = Vec::with_capacity(256);
+        // Mobile already enqueues InputTick; batch only ready messages, without retiming them.
+        while out_rx.recv_many(&mut batch, 16).await > 0 {
+            wire.clear();
+            encode_stamped_batch(&mut wire, batch.drain(..).map(StampedMsg::plain));
+            if send.write_all(&wire).await.is_err() {
                 break;
             }
         }
@@ -1076,11 +1072,26 @@ fn spawn_conn_tasks(
         }
     });
 
-    let video = tokio::spawn(run_video_rx(
+    let frames = frame_q.clone();
+    let audio = audio_tx.clone();
+    let video = tokio::spawn(video_rx::run(
         conn.clone(),
         ctrl_tx.clone(),
-        frame_q.clone(),
-        audio_tx.clone(),
+        move |f| frames.push(f),
+        move |d| {
+            if let Some(frames) = rc_audio::decode_audio_datagram(&d) {
+                for f in frames {
+                    let _ = audio.send(crate::audio::AudioPacket::Opus {
+                        seq: f.seq,
+                        ch: f.ch,
+                        payload: f.payload,
+                        is_redundant: f.is_redundant,
+                    });
+                }
+            }
+        },
+        || false,
+        |_| {},
     ));
 
     let uni_tasks = tokio::spawn(accept_uni_loop(
@@ -1739,18 +1750,8 @@ fn flush_takeover_ctrl(
 
     while let Ok(msg) = ctrl_rx.try_recv() {
         match msg {
-            Msg::InputTick { .. }
-            | Msg::MouseMove { .. }
-            | Msg::MouseDelta { .. }
-            | Msg::MouseButton { .. }
-            | Msg::TouchFrame(_)
-            | Msg::Pen { .. }
-            | Msg::GamepadState(_)
-            | Msg::Wheel { .. }
-            | Msg::Key { .. }
-            | Msg::TextInput { .. }
-            | Msg::ReleaseAll
-            | Msg::SetMonitorDpi { .. } => {}
+            ref input if is_common_input(input) => {}
+            Msg::InputTick { .. } | Msg::TouchFrame(_) | Msg::ReleaseAll | Msg::SetMonitorDpi { .. } => {}
             Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. } => {
                 dropped_vdisplay_op = true;
             }
@@ -1900,165 +1901,6 @@ fn cursor_to_rgba(img: &CursorImage) -> Option<Vec<u8>> {
     Some(out)
 }
 
-async fn run_video_rx(
-    conn: Connection,
-    ctrl: mpsc::UnboundedSender<Msg>,
-    frame_q: Arc<FrameQueue>,
-    audio_tx: std::sync::mpsc::Sender<crate::audio::AudioPacket>,
-) {
-    let mut asm = Assembler::new(FRAME_LINGER);
-    let mut ro = Reorder::default();
-    let mut tick = tokio::time::interval(REPORT_EVERY);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut check = tokio::time::interval(CHECK_EVERY);
-    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut recent_acked = VecDeque::<u32>::with_capacity(64);
-    // Video and probe datagram bytes received so far: what the host counts as
-    // sent while it probes (audio is not counted there).
-    let mut total = 0u64;
-    let mut probe: Option<(u16, Instant, u64, Instant, u64)> = None;
-    let mut probe_again: Option<ProbeResult> = None;
-
-    loop {
-        // Both timers stop while there is nothing to look for or report.
-        let busy = ro.busy();
-        let reporting = busy || asm.has_partials() || probe.is_some() || probe_again.is_some();
-        tokio::select! {
-            d = conn.read_datagram() => {
-                let Ok(d) = d else { return };
-                if matches!(d.first(), Some(&T_AUDIO | &T_AUDIO_RED)) {
-                    if let Some(frames) = rc_audio::decode_audio_datagram(&d) {
-                        for f in frames {
-                            let _ = audio_tx.send(crate::audio::AudioPacket::Opus {
-                                seq: f.seq,
-                                ch: f.ch,
-                                payload: f.payload,
-                                is_redundant: f.is_redundant,
-                            });
-                        }
-                    }
-                    continue;
-                }
-                if d.first() == Some(&T_PROBE) && d.len() >= 3 {
-                    total += d.len() as u64;
-                    let (id, now) = (u16::from_be_bytes([d[1], d[2]]), Instant::now());
-                    match probe.as_mut() {
-                        Some(p) if p.0 == id => (p.3, p.4) = (now, total),
-                        _ => {
-                            if let Some(p) = probe.take() {
-                                probe_again = send_probe_result(&conn, p);
-                            }
-                            probe = Some((id, now, total, now, total));
-                        }
-                    }
-                    continue;
-                }
-                if !wire::is_shard(&d) {
-                    continue;
-                }
-                total += d.len() as u64;
-                let now = Instant::now();
-                if let Some((h, payload)) = ShardHeader::parse(&d) {
-                    let key_hint = if h.index == 0 {
-                        FrameHeader::parse(payload).map(|(fh, _)| fh.key)
-                    } else {
-                        None
-                    };
-                    ro.on_shard_meta(h.frame, h.index, h.data, key_hint, now);
-                }
-                let Some(c) = asm.push(&d, now) else { continue };
-                let mut prev_mask = 0u32;
-                for &f in &recent_acked {
-                    let diff = c.frame.wrapping_sub(f);
-                    if (1..=32).contains(&diff) {
-                        prev_mask |= 1u32 << (diff - 1);
-                    }
-                }
-                if recent_acked.len() == 64 {
-                    recent_acked.pop_front();
-                }
-                recent_acked.push_back(c.frame);
-                let _ = conn.send_datagram(bytes::Bytes::copy_from_slice(
-                    &Ack {
-                        frame: c.frame,
-                        recovered: c.recovered,
-                        resent: c.resent,
-                        prev_mask,
-                    }
-                    .encode(),
-                ));
-                let Some((header, body)) = FrameHeader::parse(&c.data) else { continue };
-                let body_at = c.data.len() - body.len();
-                let delivered = Delivered {
-                    header,
-                    data: bytes::Bytes::from(c.data).slice(body_at..),
-                    complete_at: now,
-                    frame: c.frame,
-                };
-                for f in ro.push(c.frame, delivered, now) {
-                    match frame_q.push(f) {
-                        FramePush::Queued => {}
-                        FramePush::DroppedPFrame => {
-                            // The frames after it cannot be decoded either.
-                            if ro.mark_need_key(now) {
-                                let _ = ctrl.send(Msg::RequestKeyframe);
-                            }
-                            break;
-                        }
-                        FramePush::Closed => return,
-                    }
-                }
-            }
-            _ = check.tick(), if busy => {
-                let now = Instant::now();
-                for f in ro.resends(now) {
-                    if let Some(shards) = asm.wanted(f) {
-                        let _ = conn.send_datagram(Resend { frame: f, shards }.encode().into());
-                    }
-                }
-                if ro.tick(now) {
-                    let _ = ctrl.send(Msg::RequestKeyframe);
-                }
-            }
-            _ = tick.tick(), if reporting => {
-                let now = Instant::now();
-                let (_, rtt_ms) = selected_path(&conn);
-                ro.rtt = Duration::from_secs_f64(rtt_ms.max(0.0) / 1000.0);
-                asm.set_linger(FRAME_LINGER.max(ro.rtt * 2 + RESEND_SLACK));
-                asm.expire(now);
-                let r = asm.take_report();
-                if r.shards_expected > 0 {
-                    let _ = conn.send_datagram(r.encode().into());
-                }
-                if let Some(r) = probe_again.take() {
-                    let _ = conn.send_datagram(bytes::Bytes::copy_from_slice(&r.encode()));
-                }
-                if let Some(p) = probe.take_if(|p| now.duration_since(p.3) >= PROBE_DONE) {
-                    probe_again = send_probe_result(&conn, p);
-                }
-            }
-        }
-    }
-}
-
-fn send_probe_result(
-    conn: &Connection,
-    p: (u16, Instant, u64, Instant, u64),
-) -> Option<ProbeResult> {
-    let (id, first, first_total, last, last_total) = p;
-    let span = last.duration_since(first);
-    if span.is_zero() {
-        return None;
-    }
-    let r = ProbeResult {
-        id,
-        bytes: (last_total - first_total).min(u32::MAX as u64) as u32,
-        span_us: span.as_micros().min(u32::MAX as u128) as u32,
-    };
-    let _ = conn.send_datagram(bytes::Bytes::copy_from_slice(&r.encode()));
-    Some(r)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2081,6 +1923,27 @@ mod tests {
             }),
             learn_relays: Arc::new(|_| {}),
         }
+    }
+
+    #[test]
+    fn mobile_queue_reports_overflow_and_keeps_the_new_keyframe() {
+        let q = FrameQueue::new();
+        let picture = |frame, key| Delivered {
+            header: rc_proto::proto::FrameHeader { key, hevc: false, yuv444: false, width: 64, height: 48, host_us: 0 },
+            data: bytes::Bytes::new(),
+            complete_at: Instant::now(),
+            frame,
+        };
+        for i in 0..8 {
+            assert!(matches!(q.push(picture(i, i == 0)), FramePush::Queued));
+        }
+        assert!(matches!(q.push(picture(8, false)), FramePush::DroppedPFrame));
+        assert!(matches!(q.push(picture(9, true)), FramePush::Queued));
+        assert_eq!(q.pop().unwrap().frame, 9);
+        assert!(matches!(q.push(picture(10, false)), FramePush::Queued));
+        q.close();
+        assert!(q.pop().is_none());
+        assert!(matches!(q.push(picture(10, true)), FramePush::Closed));
     }
 
     #[test]
@@ -2395,6 +2258,7 @@ mod tests {
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
         ctrl_tx.send(Msg::InputTick { ms: 100 }).unwrap();
         ctrl_tx.send(Msg::MouseDelta { dx: -4, dy: 9 }).unwrap();
+        ctrl_tx.send(Msg::ReleaseAll).unwrap();
         ctrl_tx.send(Msg::MouseButton { button: 0, down: true }).unwrap();
         ctrl_tx.send(Msg::Key { scan: 0x1E, down: true }).unwrap();
         ctrl_tx.send(Msg::TextInput { text: "stale".into() }).unwrap();
@@ -2417,6 +2281,7 @@ mod tests {
             sent.push(m);
         }
         assert!(!sent.iter().any(|m| matches!(m, Msg::MouseDelta { .. } | Msg::MouseButton { .. } | Msg::Key { .. } | Msg::TextInput { .. } | Msg::InputTick { .. } | Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayDriverInstall | Msg::SetMonitorDpi { .. })));
+        assert!(!sent.iter().any(|m| matches!(m, Msg::ReleaseAll)));
         assert!(sent.iter().any(|m| matches!(m, Msg::Audio(a) if a.channels == 1 && a.host_volume == 55)));
         assert!(sent.iter().any(|m| matches!(m, Msg::Quality(q) if q.short == 1080)));
         assert!(sent.iter().any(|m| matches!(m, Msg::WatchWindows { mode: 1 })));

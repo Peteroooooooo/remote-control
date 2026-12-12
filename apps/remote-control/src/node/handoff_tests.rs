@@ -15,6 +15,14 @@ use super::peer::{
 use super::relay::{Track, relays_of};
 use super::state::clear_lan_discovery_peers;
 
+fn wait(what: &str, ok: &dyn Fn() -> bool) {
+    let t = Instant::now();
+    while !ok() {
+        assert!(t.elapsed() < Duration::from_secs(20), "{what}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn id(n: u8) -> EndpointId {
     SecretKey::from_bytes(&[n; 32]).public()
 }
@@ -758,13 +766,6 @@ fn paste_after_pending_forgotten_succeeds_first_try() {
     let row = |n: &Node, id: EndpointId| {
         ask(n, "snapshot").lines().find(|l| l.starts_with(&format!("dev\t{id}\t"))).map(str::to_string)
     };
-    let wait = |what: &str, ok: &dyn Fn() -> bool| {
-        let t = Instant::now();
-        while !ok() {
-            assert!(t.elapsed() < Duration::from_secs(20), "{what}");
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    };
 
     // Simulate an undelivered prior delete of A left in B's store (and A
     // does not know B), plus an in-flight dial on B.
@@ -867,13 +868,6 @@ fn refuse_forgotten_clears_tombstone_for_lan_rediscovery() {
     let ask = |n: &Node, req: &str| {
         let r = n.request(req);
         r.strip_prefix("ok\t").unwrap_or_else(|| panic!("{req}: {r}")).to_string()
-    };
-    let wait = |what: &str, ok: &dyn Fn() -> bool| {
-        let t = Instant::now();
-        while !ok() {
-            assert!(t.elapsed() < Duration::from_secs(20), "{what}");
-            std::thread::sleep(Duration::from_millis(100));
-        }
     };
 
     // A remembers B, then deletes B while A cannot dial out (NO_DIAL).
@@ -1364,6 +1358,12 @@ fn agent_cli_v2_pooled_multistream_e2e() {
 
     // 7. Verify structured agent-audit.jsonl was written on host.
     let audit_path = host_dir.join("agent-audit.jsonl");
+    // EXIT can reach the client before the host appends the final audit record.
+    wait("fifth host audit record", &|| {
+        std::fs::read_to_string(&audit_path).is_ok_and(|s| {
+            s.ends_with('\n') && s.lines().filter(|l| !l.trim().is_empty()).count() >= 5
+        })
+    });
     let audit_text = std::fs::read_to_string(&audit_path).expect("agent-audit.jsonl exists");
     let audit_lines: Vec<&str> = audit_text.lines().filter(|l| !l.trim().is_empty()).collect();
     assert!(audit_lines.len() >= 5, "expected >=5 audit lines, got {}", audit_lines.len());
