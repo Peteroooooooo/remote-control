@@ -1,0 +1,605 @@
+use super::*;
+use super::relay::{relay_error, relays_of, same_relay};
+
+/// Up to three addresses for a connection code (`target-plan` 4.3): public
+/// IPv6 first, then the IPv4 of a network with a default gateway, then
+/// other IPv4 (virtual LANs); never loopback, link-local, temporary IPv6 or
+/// networks that only reach virtual machines on this computer.
+fn code_addrs(ep: &Endpoint) -> Vec<SocketAddr> {
+    let socks = ep.bound_sockets();
+    let port4 = socks.iter().find(|a| a.is_ipv4()).map(|a| a.port());
+    let port6 = socks.iter().find(|a| a.is_ipv6()).map(|a| a.port());
+    let (mut v6, mut gw4, mut other4) = (Vec::new(), Vec::new(), Vec::new());
+    for i in netdev::get_interfaces() {
+        if !i.is_up() || i.is_loopback() {
+            continue;
+        }
+        let label = format!("{} {} {}", i.name, i.friendly_name.clone().unwrap_or_default(), i.description.clone().unwrap_or_default())
+            .to_lowercase();
+        if ["vethernet", "wsl", "hyper-v", "vmware", "virtualbox", "docker"].iter().any(|k| label.contains(k)) {
+            continue;
+        }
+        if let Some(p) = port6 {
+            let global = i.ipv6.iter().zip(i.ipv6_addr_flags.iter().map(Some).chain(std::iter::repeat(None))).find(|(n, f)| {
+                let a = n.addr();
+                (a.segments()[0] & 0xe000) == 0x2000 && f.is_none_or(|f| !f.temporary && !f.deprecated && !f.tentative)
+            });
+            if let Some((n, _)) = global {
+                v6.push(SocketAddr::new(IpAddr::V6(n.addr()), p));
+            }
+        }
+        if let Some(p) = port4
+            && let Some(n) = i.ipv4.iter().find(|n| !n.addr().is_link_local() && !n.addr().is_loopback())
+        {
+            let a = SocketAddr::new(IpAddr::V4(n.addr()), p);
+            if i.gateway.is_some() { gw4.push(a) } else { other4.push(a) }
+        }
+    }
+    v6.into_iter().chain(gw4).chain(other4).take(rc_ident::conn_code::MAX_ADDRS).collect()
+}
+
+impl Node {
+    pub(super) fn issue_code(&self) -> Result<String> {
+        let (text, own) = {
+            let mut st = self.sh.st.lock().unwrap();
+            // A code issued while the lobby is closed cannot admit a guest.
+            if !self.sh.lobby_open(&st) {
+                return Err(anyhow!("{}", crate::i18n::tr(
+                    "请先打开 Remote Control 大厅，再生成连接码",
+                    "Open the Remote Control lobby before generating a connection code",
+                )));
+            }
+            let mut token = [0u8; 8];
+            getrandom::fill(&mut token).map_err(|e| anyhow!("random: {e}"))?;
+            let home = net::home_relay(&self.sh.ep());
+            // Every own relay (the primary first, it is first in the list):
+            // the computer is on all of them, the receiver tries all at once.
+            let own: Vec<RelayUrl> = st.settings.relays.iter().flatten().cloned().collect();
+            let find = match home {
+                _ if !own.is_empty() => Find::Relay(own),
+                Some(h) => net::public_index(&h).map_or_else(|| Find::Relay(vec![h.clone()]), Find::Public),
+                None => Find::Nowhere,
+            };
+            let code = ConnCode { device: self.sh.me, token, find, addrs: code_addrs(&self.sh.ep()) };
+            let text = code.encode();
+            log!("issued a connection code ({} addresses, {:?})", code.addrs.len(), code.find);
+            let expires = rc_ident::proof::unix_now() + CODE_LIFETIME.as_secs();
+            st.codes.push(Issued { token, text: text.clone(), made: Instant::now(), expires, by: None });
+            (text, !st.settings.relays.is_empty())
+        };
+        if own {
+            self.sh.send_invites_now();
+        }
+        Ok(text)
+    }
+
+    pub(super) fn issue_batch_code(&self, ttl_hours: u64, max_devices: usize, reuse: bool) -> Result<String> {
+        if !(1..=crate::batch::MAX_TTL_HOURS).contains(&ttl_hours) {
+            bail!("ttl must be between 1 and {} hours", crate::batch::MAX_TTL_HOURS);
+        }
+        if !(1..=crate::batch::MAX_DEVICES_CAP).contains(&max_devices) {
+            bail!("max-devices must be between 1 and {}", crate::batch::MAX_DEVICES_CAP);
+        }
+        let mut st = self.sh.st.lock().unwrap();
+        let now = rc_ident::proof::unix_now();
+        let recover_listed = st.batch.as_ref().and_then(|b| b.in_flight).is_some_and(|id| st.store.get(&id).is_some());
+        if let Some(batch) = st.batch.as_mut() { batch.reconcile(&crate::batch::batch_path(&self.sh.opts.key), recover_listed)?; }
+        let existing = st.batch.as_ref().filter(|b| reuse && b.is_usable(now));
+        let token = if let Some(b) = existing { b.token } else {
+            let mut fresh = [0u8; 16];
+            getrandom::fill(&mut fresh).map_err(|e| anyhow!("random: {e}"))?;
+            fresh
+        };
+        let home = net::home_relay(&self.sh.ep());
+        let own: Vec<RelayUrl> = st.settings.relays.iter().flatten().cloned().collect();
+        let find = match home {
+            _ if !own.is_empty() => Find::Relay(own),
+            Some(h) if st.settings.public_relays || net::public_index(&h).is_none() => {
+                net::public_index(&h).map_or_else(|| Find::Relay(vec![h.clone()]), Find::Public)
+            }
+            _ => Find::Nowhere,
+        };
+        let code = BatchCode {
+            controller: self.sh.me,
+            token,
+            find,
+            addrs: code_addrs(&self.sh.ep()),
+        };
+        let text = code.encode();
+        if let Some(b) = existing {
+            if b.code_text != text {
+                let mut refreshed = b.clone();
+                refreshed.code_text.clone_from(&text);
+                refreshed.save(&crate::batch::batch_path(&self.sh.opts.key))?;
+                st.batch = Some(refreshed);
+            }
+            return Ok(text);
+        }
+        let batch = crate::batch::ActiveBatch {
+            token,
+            created_at: now,
+            expires_at: now + ttl_hours * 3600,
+            max_devices,
+            enrolled: Vec::new(),
+            in_flight: None,
+            code_text: text.clone(),
+        };
+        batch.save(&crate::batch::batch_path(&self.sh.opts.key))?;
+        st.batch = Some(batch);
+        log!("issued a batch enrollment code (ttl={ttl_hours}h, max_devices={max_devices}, {} addresses)", code.addrs.len());
+        Ok(text)
+    }
+
+    pub(super) fn revoke_batch_code(&self) -> Result<String> {
+        let mut st = self.sh.st.lock().unwrap();
+        crate::batch::ActiveBatch::clear(&crate::batch::batch_path(&self.sh.opts.key))?;
+        st.batch = None;
+        log!("revoked active batch enrollment code");
+        Ok(String::new())
+    }
+
+    pub(super) fn revoke(&self, token: &str) -> Result<String> {
+        let t = unhex8(token).ok_or_else(|| anyhow!("bad token"))?;
+        let own = {
+            let mut st = self.sh.st.lock().unwrap();
+            st.codes.retain(|c| c.token != t);
+            !st.settings.relays.is_empty()
+        };
+        self.sh.guests_wake.notify_one();
+        if own {
+            self.sh.send_invites_now();
+        }
+        Ok(String::new())
+    }
+
+    /// A connection code someone sent: meet its sender.
+    pub(super) fn paste(&self, text: &str) -> Result<String> {
+        let Some((code, _)) = ConnCode::find(text) else {
+            if BatchCode::find(text).is_some() || text.contains("rcb1") {
+                return Err(anyhow!("{}", crate::i18n::tr(
+                    "这是批量注册码，请通过 `remote-control set allow <注册码>` 或 deploy.toml 使用",
+                    "This is a batch enrollment code; use `remote-control set allow <code>` or deploy.toml",
+                )));
+            }
+            if RelayCode::find(text).is_some() {
+                return Err(anyhow!("{}", crate::i18n::tr(
+                    "这是中转码，请贴到「设置 → 自建中转」里",
+                    "This is a relay code; paste it under Settings → Private Relay",
+                )));
+            }
+            return Err(anyhow!("{}", if text.contains("rc1") {
+                crate::i18n::tr(
+                    "连接码不完整或者有错字，请对方重新复制一次",
+                    "Connection code is incomplete or has a typo; ask them to copy it again",
+                )
+            } else {
+                crate::i18n::tr("这不是连接码", "This is not a connection code")
+            }));
+        };
+        if code.device == self.sh.me {
+            return Err(anyhow!("{}", crate::i18n::tr(
+                "这是本机发出的连接码，要发给对方用",
+                "This connection code is from this computer; send it to the other device",
+            )));
+        }
+        let mut st = self.sh.st.lock().unwrap();
+        // A fresh code cancels any undelivered delete of this device; otherwise
+        // our next hello would send EVENT_FORGET instead of redeeming the token.
+        if st.store.is_forgotten(&code.device) {
+            st.store.remove(&code.device);
+            self.sh.save(&mut st);
+        }
+        let p = st.peers.entry(code.device).or_insert_with(Peer::new);
+        p.token = Some(code.token);
+        p.code_addrs = code.addrs.clone();
+        p.home = match &code.find {
+            Find::Relay(u) => u.clone(),
+            Find::Public(n) => net::public_relay(*n).into_iter().collect(),
+            Find::Nowhere => p.home.clone(),
+        };
+        p.invite = match &code.find {
+            Find::Relay(u) if u.iter().all(|u| net::public_index(u).is_none()) => Some(u.clone()),
+            _ => None,
+        };
+        rc_relay::tls::learn_all(&p.home);
+        // Found on the LAN before: its code makes it a device met with a code
+        // (it stays when the LAN no longer shows it).
+        p.met = Some(Met::Code);
+        p.redial = p.redial.wrapping_add(1);
+        // Drop any stale connection so peer_loop dials the new code's addresses
+        // and relay right away instead of waiting for `hello` to time out.
+        if let Some(old) = p.conn.take() {
+            p.since = None;
+            old.close(0u32.into(), b"redial");
+        }
+        p.status = Status::Checking;
+        log!("pasted a connection code of {}", code.device.fmt_short());
+        self.sh.ensure(&mut st, code.device);
+        Ok(code.device.to_string())
+    }
+
+    pub(super) fn rename(&self, id: EndpointId, name: &str) -> String {
+        let mut st = self.sh.st.lock().unwrap();
+        if let Some(d) = st.store.get_mut(&id) {
+            d.name = clean(name);
+            self.sh.save(&mut st);
+        }
+        String::new()
+    }
+
+    /// Deletes a device from the list, or a device met with a code; it is
+    /// told (now, or when next reached) and forgets this computer too.
+    pub(super) fn remove(&self, id: EndpointId) -> Result<String> {
+        self.sh.drop_guest(id, "deleted")?;
+        Ok(String::new())
+    }
+
+    /// Authorizes `id` to control this computer without confirmation ("My PC"),
+    /// optionally seeding relay URLs / direct addresses parsed from an `rc1…` code.
+    pub(super) fn allow_device(&self, id: EndpointId, relays_csv: &str, addrs_csv: &str) -> Result<String> {
+        if id == self.sh.me {
+            return Err(anyhow!("cannot allow this device itself"));
+        }
+        let mut st = self.sh.st.lock().unwrap();
+        self.sh.clear_pending(&mut st, &id)?;
+        let d = st.store.add(id);
+        d.auto_accept = true;
+        d.tell = true;
+        for u in relay_urls(relays_csv) {
+            if !d.relays.contains(&u) {
+                d.relays.push(u);
+            }
+        }
+        for a in addrs_csv.split(',').filter_map(|s| s.trim().parse::<SocketAddr>().ok()) {
+            if !d.addrs.contains(&a) {
+                d.addrs.push(a);
+            }
+        }
+        if let Some(p) = st.peers.get_mut(&id) {
+            p.ask = Ask::None;
+            p.say_no = false;
+        }
+        self.sh.save(&mut st);
+        log!("CLI allow: authorized {} as auto-accept (My PC)", id.fmt_short());
+        self.sh.ensure(&mut st, id);
+        Ok(id.fmt_short().to_string())
+    }
+
+
+    pub(super) fn allow_batch(&self, text: &str) -> Result<String> {
+        let code = BatchCode::decode(text).map_err(|_| anyhow!("invalid batch enrollment code"))?;
+        let id = code.controller;
+        if id == self.sh.me { bail!("cannot allow this device itself"); }
+        let mut st = self.sh.st.lock().unwrap();
+        let mut next = st.pending_enrolls.clone();
+        next.insert_code(code);
+        next.save(&crate::batch::pending_path(&self.sh.opts.key))?;
+        st.pending_enrolls = next;
+        if let Some(p) = st.peers.get_mut(&id) {
+            p.redial = p.redial.wrapping_add(1);
+            if let Some(old) = p.conn.take() {
+                p.since = None;
+                old.close(0u32.into(), b"redial");
+            }
+        }
+        self.sh.ensure(&mut st, id);
+        Ok(id.fmt_short().to_string())
+    }
+
+    /// Revokes `id` from the device list, disconnecting any active session from it.
+    pub(super) fn revoke_device(&self, id: EndpointId) -> Result<String> {
+        let active_match = {
+            let st = self.sh.st.lock().unwrap();
+            if let Some(h) = st.hosting.as_ref().filter(|h| h.id == id) {
+                h.cut.store(true, std::sync::atomic::Ordering::SeqCst);
+                true
+            } else {
+                false
+            }
+        };
+        if active_match {
+            host::close_sessions(net::CLOSE_DISCONNECTED);
+            let privacy = self.sh.privacy.clone();
+            if privacy.is_active() {
+                let _ = std::thread::Builder::new()
+                    .name("privacy-revoke".into())
+                    .spawn(move || privacy.on_host_disconnect());
+            }
+        }
+        let removed = self.sh.drop_guest(id, "revoked")?;
+        Ok(if removed { id.fmt_short().to_string() } else { format!("{} (not listed)", id.fmt_short()) })
+    }
+
+    /// A relay code (`rcr1…`) pasted in the settings: this computer becomes
+    /// an owner of that relay and uses it from now on. Waits for the relay.
+    pub(super) fn claim_relay(&self, text: &str) -> Result<String> {
+        let Some(code) = RelayCode::find(text) else {
+            return Err(anyhow!(
+                "{}",
+                if text.contains(rc_ident::relay_code::PREFIX) {
+                    crate::i18n::tr(
+                        "中转码不完整或者有错字，请重新复制一次",
+                        "Relay code is incomplete or has a typo; please copy it again",
+                    )
+                } else {
+                    crate::i18n::tr(
+                        "这不是中转码（中转码以 rcr1 开头）",
+                        "This is not a relay code (relay codes start with rcr1)",
+                    )
+                }
+            ));
+        };
+        let ca = rc_relay::tls::ca();
+        let name = self.sh.st.lock().unwrap().settings.shown_name();
+        let claim = rc_relay::client::claim(&code, &self.sh.secret, &name, &ca);
+        let urls = self.sh.rt.block_on(claim).map_err(relay_error)?;
+        log!("joined the relay {}", url_list(&urls));
+        self.put_relay(urls.clone(), false);
+        Ok(url_list(&urls))
+    }
+
+    /// The own relay one of `urls` belongs to (all its addresses).
+    fn own_relay(&self, urls: &str) -> Result<Vec<RelayUrl>> {
+        let urls = relay_urls(urls);
+        let st = self.sh.st.lock().unwrap();
+        urls.iter().find_map(|u| rc_node::peer_book::group_of(&st.settings.relays, u).cloned()).ok_or_else(|| {
+            anyhow!("{}", crate::i18n::tr("还没有这个自建中转", "This private relay has not been added"))
+        })
+    }
+
+    pub(super) fn remove_relay(&self, urls: &str) -> Result<String> {
+        let relay = self.own_relay(urls)?;
+        self.settings(|s| {
+            // The next one does not become the primary by moving up.
+            s.primary &= s.relays.first() != Some(&relay);
+            s.relays.retain(|g| *g != relay);
+        });
+        Ok(String::new())
+    }
+
+    /// 「设为首选」 on a relay of the list: the primary one from now on.
+    pub(super) fn use_relay(&self, urls: &str) -> Result<String> {
+        let relay = self.own_relay(urls)?;
+        log!("the relay {} is the primary one from now on", url_list(&relay));
+        self.put_relay(relay, true);
+        Ok(String::new())
+    }
+
+    /// 「取消首选」: no primary relay; every connection takes the best one.
+    pub(super) fn no_primary(&self) -> String {
+        log!("no primary relay from now on: each connection takes the best one");
+        self.settings(|s| s.primary = false)
+    }
+
+    /// Puts `relay` in the list: first and the primary one with `primary`,
+    /// else last (where it is when already listed). The same relay at other
+    /// addresses gives way to it.
+    fn put_relay(&self, relay: Vec<RelayUrl>, primary: bool) {
+        let mut st = self.sh.st.lock().unwrap();
+        let before = relays_of(&st.settings, &st.relay_active);
+        let at = st.settings.relays.iter().position(|g| *g == relay || g.iter().any(|u| relay.contains(u) || same_relay(u, &relay)));
+        st.settings.relays.retain(|g| *g != relay && !g.iter().any(|u| relay.contains(u) || same_relay(u, &relay)));
+        if primary {
+            st.settings.relays.insert(0, relay);
+            st.settings.primary = true;
+        } else {
+            let at = at.unwrap_or(st.settings.relays.len()).min(st.settings.relays.len());
+            st.settings.relays.insert(at, relay);
+        }
+        self.sh.settings_changed(&mut st, before);
+    }
+
+    /// 我的电脑 (`on`) or 信任设备: only what this computer lets it do.
+    pub(super) fn set_auto(&self, id: EndpointId, on: bool) -> Result<String> {
+        let mut st = self.sh.st.lock().unwrap();
+        // The user's later "ask me" wins even if the controller's batch ACK is in flight.
+        if !on { self.sh.clear_pending(&mut st, &id)?; }
+        if let Some(d) = st.store.get_mut(&id) {
+            d.auto_accept = on;
+            self.sh.save(&mut st);
+            // The Mac has no service to install (the lobby is the host).
+            if on && !self.sh.opts.service && !cfg!(target_os = "macos") && crate::install::service_running().is_none() {
+                st.suggest = Some(self.sh.shown_name(&st, &id));
+            }
+            self.sh.ensure(&mut st, id);
+        }
+        Ok(String::new())
+    }
+
+    /// 「记住」 on a temporary device: asks it; the two remember each other
+    /// once it agrees (or asked too). "both" when that is now.
+    pub(super) fn remember(&self, id: EndpointId) -> Result<String> {
+        let mut st = self.sh.st.lock().unwrap();
+        if st.store.get(&id).is_some() {
+            return Ok("both".into());
+        }
+        let available = self.sh.lan_open(&st) || self.sh.knows(&st, &id);
+        let Some(p) = st.peers.get_mut(&id).filter(|_| available) else {
+            return Err(anyhow!("{}", crate::i18n::tr("对方已经不在了", "The other device is no longer available")));
+        };
+        if p.ask == Ask::In {
+            self.sh.befriend(&mut st, id, true);
+            return Ok("both".into());
+        }
+        p.ask = Ask::Out;
+        p.say_no = false;
+        log!("asked {} to remember each other", id.fmt_short());
+        self.sh.ensure(&mut st, id);
+        Ok(String::new())
+    }
+
+    pub(super) fn agree(&self, id: EndpointId) -> Result<String> {
+        let mut st = self.sh.st.lock().unwrap();
+        if st.peers.get(&id).is_none_or(|p| p.ask != Ask::In) {
+            return Err(anyhow!("{}", crate::i18n::tr("对方的请求已经没了", "The request is no longer active")));
+        }
+        self.sh.befriend(&mut st, id, true);
+        Ok(String::new())
+    }
+
+    pub(super) fn refuse(&self, id: EndpointId) -> String {
+        let mut st = self.sh.st.lock().unwrap();
+        if let Some(p) = st.peers.get_mut(&id).filter(|p| p.ask == Ask::In) {
+            p.ask = Ask::None;
+            p.say_no = true;
+            log!("did not agree to remember {}", id.fmt_short());
+            self.sh.ensure(&mut st, id);
+        }
+        String::new()
+    }
+
+    pub(super) fn cancel_remember(&self, id: EndpointId) -> String {
+        let mut st = self.sh.st.lock().unwrap();
+        if let Some(p) = st.peers.get_mut(&id).filter(|p| p.ask == Ask::Out) {
+            p.ask = Ask::None;
+            p.say_no = true;
+            log!("cancelled remember request to {}", id.fmt_short());
+            self.sh.ensure(&mut st, id);
+        }
+        String::new()
+    }
+
+    pub(super) fn retry(&self, id: EndpointId) -> String {
+        let mut st = self.sh.st.lock().unwrap();
+        if let Some(p) = st.peers.get_mut(&id) {
+            // Wake alone is intentionally ignored during a dial unless its
+            // generation changed. A user's Retry must abandon that attempt.
+            p.redial = p.redial.wrapping_add(1);
+            if let Some(c) = p.conn.take() {
+                c.close(0u32.into(), b"retry");
+            }
+            p.status = Status::Checking;
+            p.since = None;
+        }
+        self.sh.ensure(&mut st, id);
+        String::new()
+    }
+
+    /// Clears stale cached direct addresses for `id` (both on disk and in the
+    /// running endpoint's remote state) when a viewer/terminal detects an active
+    /// QUIC handshake abort from a poisoned IP.
+    pub(super) fn clear_addrs(&self, id: EndpointId) -> String {
+        let purged = {
+            let mut st = self.sh.st.lock().unwrap();
+            self.sh.purge_cached_addrs(&mut st, &id)
+        };
+        let ep = self.sh.ep();
+        self.sh.rt.spawn(async move {
+            ep.clear_ip_addrs(id).await;
+        });
+        if purged {
+            log!("{}: purged stale cached direct addresses on session request", id.fmt_short());
+        }
+        String::new()
+    }
+
+    /// How a session window reaches `id`: addresses, relays to try, this
+    /// computer's own relay, whether public relays are on.
+    pub(super) fn dial(&self, id: EndpointId) -> String {
+        let st = self.sh.st.lock().unwrap();
+        let (mut addrs, mut relays) = self.sh.dial_plan(&st, &id, 0);
+        // Prefer the lobby's live direct path and fresh LAN address first, while
+        // keeping distinct saved buckets (OverlayV4, IPv6, LAN) so a session
+        // window on a fresh ephemeral UDP port still has fallback routes if a
+        // restricted WAN NAT pinhole does not accept packets from the new port.
+        let live = st
+            .peers
+            .get(&id)
+            .and_then(|p| p.conn.as_ref())
+            .filter(|c| c.close_reason().is_none())
+            .and_then(net::direct_addr);
+        let lan = st.peers.get(&id).and_then(|p| p.lan.filter(|_| p.on_lan()).map(|(a, _)| a));
+        if live.is_some() || lan.is_some() {
+            addrs = net::merge_live_addrs(live, lan, &addrs);
+        }
+        // Only seed an otherwise cold viewer. Never displace or mix a socket-specific
+        // NAT mapping with addresses that the node itself has reached.
+        if addrs.is_empty() && st.store.get(&id).is_some_and(|d| !d.tell)
+            && let Some(peer) = st.peers.get(&id)
+        {
+            addrs.extend(peer.view_hints.iter().filter(|(_, t)| t.elapsed() < VIEW_HINT_TTL).map(|(a, _)| *a));
+        }
+        let list = |v: Vec<String>| v.join(",");
+        // Video never goes through a public relay: when the other side is at
+        // a self-hosted relay, a session has no use for them.
+        let home = st.peers.get(&id).map(|p| p.home.clone()).filter(|h| !h.is_empty());
+        let home = home.or_else(|| st.store.get(&id).map(|d| d.relays.clone())).unwrap_or_default();
+        if home.iter().any(|r| net::public_index(r).is_none()) {
+            relays.retain(|r| net::public_index(r).is_none());
+        } else if st.settings.public_relays {
+            // Peer has no self-hosted relay: keep its reported public home first
+            // and include the remaining public relays so a cold session window
+            // does not time out if the peer switched public home relays.
+            for u in net::public_relays() {
+                if !relays.iter().any(|r| rc_net::select::same_relay(r, &u)) {
+                    relays.push(u);
+                }
+            }
+        }
+        let own_relays: Vec<String> =
+            own_map(&st.settings.relays, &st.relay_active).unwrap_or_default().iter().map(|r| r.to_string()).collect();
+        format!(
+            "{}\t{}\t{}\t{}\t{}",
+            list(addrs.iter().map(|a| a.to_string()).collect()),
+            list(relays.iter().map(|r| r.to_string()).collect()),
+            list(own_relays),
+            st.settings.public_relays as u8,
+            self.sh.shown_name(&st, &id),
+        )
+    }
+
+    /// A viewer's selected direct path is a hint for a different local socket.
+    /// Only path_status on this node's own connection may promote it to Store.
+    pub(super) fn direct_seen(&self, id: EndpointId, addr: SocketAddr) -> Result<String> {
+        let ip = addr.ip().to_canonical();
+        let usable = addr.port() != 0
+            && !ip.is_unspecified()
+            && !ip.is_loopback()
+            && !ip.is_multicast()
+            && match ip {
+                std::net::IpAddr::V4(v4) => !v4.is_link_local() && !v4.is_broadcast(),
+                std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) != 0xfe80,
+            };
+        if !usable {
+            return Err(anyhow!("unusable direct addr"));
+        }
+        let probe = {
+            let mut st = self.sh.st.lock().unwrap();
+            if st.store.get(&id).is_none_or(|d| d.tell) {
+                return Ok(String::new());
+            }
+            let p = st.peers.entry(id).or_insert_with(Peer::new);
+            let recent = p.view_hints.iter().any(|(a, t)| *a == addr && t.elapsed() < Duration::from_secs(5));
+            p.view_hints.retain(|(a, t)| *a != addr && t.elapsed() < VIEW_HINT_TTL);
+            p.view_hints.insert(0, (addr, Instant::now()));
+            p.view_hints.truncate(2);
+            !recent && p.conn.as_ref().is_some_and(|conn| {
+                conn.close_reason().is_none() && net::selected_path_kind_rtt(conn).0 == PathKind::Public
+                    && !net::has_direct_path(conn)
+            })
+        };
+        if probe {
+            self.sh.ep().try_direct_addr(id, addr);
+        }
+        Ok(String::new())
+    }
+
+    pub(super) fn settings(&self, f: impl FnOnce(&mut Settings)) -> String {
+        let mut st = self.sh.st.lock().unwrap();
+        let before = relays_of(&st.settings, &st.relay_active);
+        let before_boot = st.settings.boot_online;
+        f(&mut st.settings);
+        crate::power::STAY_AWAKE.store(st.settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
+        crate::i18n::set_pref(st.settings.language);
+        crate::theme::set_pref(st.settings.theme);
+        crate::theme::set_axes(st.settings.theme_axes);
+        if self.sh.opts.service
+            && before_boot != st.settings.boot_online
+            && let Err(e) = crate::install::set_auto_start(st.settings.boot_online)
+        {
+            log!("set auto start: {e:#}");
+        }
+        self.sh.settings_changed(&mut st, before);
+        String::new()
+    }
+}
