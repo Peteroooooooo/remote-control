@@ -4399,14 +4399,10 @@ name = "rc-net"
 version = "1.2.13"
 dependencies = [
  "anyhow",
- "bytes",
  "iroh",
  "iroh-base",
  "noq-proto",
  "rc-proto",
- "rc-stream",
- "serde",
- "serde_json",
  "tokio",
 ]
 
@@ -4416,10 +4412,7 @@ version = "1.2.13"
 dependencies = [
  "anyhow",
  "iroh-base",
- "rc-net",
  "rc-proto",
- "serde",
- "serde_json",
 ]
 
 [[package]]

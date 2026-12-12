@@ -163,6 +163,24 @@ class TouchGestureLogicTest {
     }
 
     @Test
+    fun threeFingerTapTogglesKeyboardOnceInBothModes() {
+        val points = listOf(Offset(50f, 40f), Offset(90f, 50f), Offset(140f, 40f))
+        val pad = FakeTrackpadHost()
+        val direct = FakeDirectHost()
+        val trackpad = pad.newController()
+        val touch = direct.newController()
+        trackpad.onFirstDown(points.first(), 10L)
+        touch.onFirstDown(points.first(), 10L)
+        trackpad.onPointerUpdate(points, 40L)
+        touch.onPointerUpdate(points, 40L)
+        trackpad.onPointerUpdate(emptyList(), 90L)
+        touch.onPointerUpdate(emptyList(), 90L)
+        assertEquals(1, pad.keyboardToggleCount)
+        assertEquals(1, direct.keyboardToggleCount)
+        assertTrue(pad.wheels.isEmpty() && direct.wheels.isEmpty())
+    }
+
+    @Test
     fun trackpadSingleTapFlushesAfter190ms() {
         val host = FakeTrackpadHost()
         val ctrl = host.newController()

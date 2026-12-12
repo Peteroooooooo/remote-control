@@ -30,6 +30,7 @@ use crate::{
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_APP_DISPLAY_RESTORED: u32 = WM_APP + 4;
 
 /// The latest numbers (any thread).
 pub fn update(tone: Tone, badge: String, rows: Vec<(String, String)>, hold: bool) {
@@ -104,13 +105,7 @@ pub fn has_popup() -> bool {
 }
 
 pub fn on_no_display_changed(on: bool) {
-    if !on {
-        with(|s| {
-            s.no_disp_create_open = false;
-            s.mon_field = None;
-        });
-    }
-    post(WM_APP_UPDATE);
+    post(if on { WM_APP_UPDATE } else { WM_APP_DISPLAY_RESTORED });
 }
 
 pub fn on_privacy_changed() {
@@ -603,28 +598,26 @@ fn submit_mon_create(st: &mut State) {
     }
 }
 
-pub(super) fn run_mon_action(st: &mut State, action: MonAction) {
+/// Selecting a display can synchronously re-enter the toolbar. Return its index to the caller.
+pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<usize> {
     match action {
         MonAction::SetMonitorDpi(id, dpi) => window::set_monitor_dpi(id, dpi),
         MonAction::ToggleRememberMonitorDpi => {
             if !window::input() {
-                return;
+                return None;
             }
             window::toggle_remember_monitor_dpi();
         }
         MonAction::SelectMonitor(idx, id) => {
             let (_, list) = window::monitors_list();
-            let Some(index) = resolve_monitor_row(&list, idx, &id) else { return };
-            window::select_monitor_index(index);
+            let index = resolve_monitor_row(&list, idx, &id)?;
             st.monitor_menu = false;
             st.mon_view = MonView::List;
             st.mon_field = None;
             st.mon_hover = None;
             st.mon_hover_since = None;
             st.mon_pressed = None;
-            if !window::detached() {
-                window::request_remote_windows(false);
-            }
+            return Some(index);
         }
         MonAction::Detach(id, label, private) => {
             crate::view::detach_display(id, label, private);
@@ -638,12 +631,12 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) {
         }
         MonAction::CloseVirtual(id) => {
             if st.mon_closing.contains(&id) {
-                return;
+                return None;
             }
             if window::privacy_screen() {
                 let (current, list) = window::monitors_list();
                 if list.get(current).is_some_and(|m| m.id == id) {
-                    return;
+                    return None;
                 }
             }
             window::clear_vdisplay_error();
@@ -702,7 +695,7 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) {
         }
         MonAction::TogglePrivacy => {
             if !window::privacy_allowed() {
-                return;
+                return None;
             }
             // A Mac covers its displays itself; no driver to install first.
             if !window::privacy_screen() && !quality::host_mac() && window::vdriver_status().0 != VDRIVER_INSTALLED {
@@ -718,20 +711,20 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) {
         }
         MonAction::ToggleAutoPrivacy => {
             if !window::privacy_allowed() {
-                return;
+                return None;
             }
             quality::toggle_auto_privacy();
         }
         MonAction::ToggleLockOnDisconnect => {
             if !window::privacy_allowed() || window::privacy_screen() {
-                return;
+                return None;
             }
             let on = quality::toggle_lock_on_disconnect();
             window::send_ctrl(Msg::SetLockOnDisconnect { on });
         }
         MonAction::ToggleRememberVdisplays => {
             if !window::input() || window::detached() {
-                return;
+                return None;
             }
             window::toggle_remember_vdisplays();
         }
@@ -789,6 +782,7 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) {
             }
         }
     }
+    None
 }
 
 fn start_animation(hwnd: HWND, st: &mut State) {
@@ -1098,6 +1092,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 LRESULT(0)
             }
+            WM_APP_DISPLAY_RESTORED => {
+                with(|s| {
+                    if s.no_disp_create_open {
+                        s.no_disp_create_open = false;
+                        if !(s.monitor_menu && s.mon_view == MonView::Create) {
+                            s.mon_field = None;
+                            s.mon_hover = None;
+                            s.mon_pressed = None;
+                        }
+                    }
+                });
+                changed();
+                LRESULT(0)
+            }
             WM_APP_UPDATE => {
                 changed();
                 LRESULT(0)
@@ -1347,26 +1355,26 @@ unsafe extern "system" fn pop_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     changed();
                     return LRESULT(0);
                 }
-                let (chip, ran_mon) = with(|s| {
+                let (chip, mon) = with(|s| {
                     let chip = s.chip_pressed.take().filter(|c| chip_at(s, lp) == Some(*c));
                     let mon = s
                         .mon_pressed
                         .take()
                         .filter(|i| mon_hit_at(s, lp) == Some(*i))
                         .and_then(|i| s.mon_hits.get(i).map(|(a, _)| a.clone()));
-                    let ran = if let Some(action) = mon {
-                        run_mon_action(s, action);
-                        true
-                    } else {
-                        false
-                    };
-                    (chip, ran)
+                    (chip, mon)
                 })
-                .unwrap_or((None, false));
+                .unwrap_or_default();
                 if let Some(c) = chip {
                     c.choose();
                     changed();
-                } else if ran_mon {
+                } else if let Some(action) = mon {
+                    if let Some(index) = with(|s| run_mon_action(s, action)).flatten() {
+                        window::select_monitor_index(index);
+                        if !window::detached() {
+                            window::request_remote_windows(false);
+                        }
+                    }
                     changed();
                 } else {
                     let _ = InvalidateRect(Some(hwnd), None, false);

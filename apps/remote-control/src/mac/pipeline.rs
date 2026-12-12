@@ -104,6 +104,20 @@ impl Default for PipeShared {
 }
 
 impl PipeShared {
+    /// Only a known, unchanged desktop can resume after a failed cover start.
+    /// Reopening a missing window or monitor would otherwise pick a different source.
+    pub(crate) fn uncovered_output(&self) -> Option<crate::proto::MonitorDesc> {
+        if self.target_window.load(Ordering::Acquire) != 0 || self.no_display.load(Ordering::Relaxed)
+            || self.monitors.requires_exact_output() || crate::monitors::switch_pending(&self.monitors)
+            || crate::privacy::cover_pid() != 0
+        {
+            return None;
+        }
+        let Msg::Monitors { list, current } = crate::monitors::message(&self.monitors) else { return None };
+        let screen = list.get(current as usize)?;
+        (list == crate::monitors::observe_now(&self.monitors)).then(|| screen.clone())
+    }
+
     pub fn mark_pointer_inject(&self) {
         let ms = self.session_epoch.elapsed().as_millis() as u64;
         self.last_inject_ms.store(ms.max(1), Ordering::Relaxed);

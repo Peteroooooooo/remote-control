@@ -105,6 +105,9 @@ async fn bind(b: iroh::endpoint::Builder, relays: &Relays) -> Result<Endpoint> {
     b.relay_mode(RelayMode::Custom(map)).bind().await.map_err(|e| anyhow!("bind: {e:#}"))
 }
 
+#[cfg(all(test, windows))]
+pub(crate) const POOLED_CLI_TEST_CHILD: &str = "RC_TEST_ISOLATED_POOLED_CLI";
+
 fn builder(secret: SecretKey, transport: QuicTransportConfig) -> iroh::endpoint::Builder {
     let b = Endpoint::builder(presets::Minimal)
         .secret_key(secret)
@@ -112,6 +115,10 @@ fn builder(secret: SecretKey, transport: QuicTransportConfig) -> iroh::endpoint:
         .transport_config(transport)
         .ca_tls_config(rc_relay::tls::ca())
         .path_selector(Arc::new(rc_net::select::Prefer::new(is_public)));
+    #[cfg(all(test, windows))]
+    if std::env::var_os(POOLED_CLI_TEST_CHILD).as_deref() == Some(std::ffi::OsStr::new("1")) {
+        return b.clear_ip_transports().bind_addr("127.0.0.1:0").expect("loopback test bind address");
+    }
     match ipv6_detour() {
         Some(src) => {
             log!("IPv6 to the internet leaves from {src}, not a public address of this computer (a gateway in between, such as a proxy router): no IPv6 for direct connections");
@@ -222,51 +229,12 @@ pub fn load_key(p: &Path) -> Result<SecretKey> {
     Ok(k)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PathKind {
-    None,
-    Direct,
-    /// Through a self-hosted relay.
-    Relay,
-    /// Through a public relay: fine for meeting, not for video.
-    Public,
-}
-
-impl PathKind {
-    pub fn code(self) -> u8 {
-        match self {
-            PathKind::None => 0,
-            PathKind::Direct => 1,
-            PathKind::Relay => 2,
-            PathKind::Public => 3,
-        }
-    }
-
-    pub fn from_code(c: u8) -> PathKind {
-        match c {
-            1 => PathKind::Direct,
-            2 => PathKind::Relay,
-            3 => PathKind::Public,
-            _ => PathKind::None,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            PathKind::None => crate::i18n::tr("无通路", "No path"),
-            PathKind::Direct => crate::i18n::tr("直连", "Direct"),
-            PathKind::Relay => crate::i18n::tr("中转", "Private Relay"),
-            PathKind::Public => crate::i18n::tr("公共节点", "Public Relay"),
-        }
-    }
-}
-
-fn path_kind(addr: &TransportAddr) -> PathKind {
-    match addr {
-        TransportAddr::Relay(u) if public_index(u).is_some() => PathKind::Public,
-        TransportAddr::Relay(_) => PathKind::Relay,
-        TransportAddr::Ip(_) => PathKind::Direct,
-        _ => PathKind::Direct,
+pub fn path_label(kind: PathKind) -> &'static str {
+    match kind {
+        PathKind::None => crate::i18n::tr("无通路", "No path"),
+        PathKind::Direct => crate::i18n::tr("直连", "Direct"),
+        PathKind::Relay => crate::i18n::tr("中转", "Private Relay"),
+        PathKind::Public => crate::i18n::tr("公共节点", "Public Relay"),
     }
 }
 

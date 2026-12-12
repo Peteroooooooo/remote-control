@@ -1079,7 +1079,11 @@ async fn stream(
         );
     }
     // Close first: writes still waiting on the link (lossless audio) end at once.
-    conn.close(0u32.into(), b"bye");
+    if result.as_ref().is_err_and(|e| e.is::<crate::monitors::DisplayUnavailable>()) {
+        conn.close(crate::proto::CLOSE_DISPLAY_UNAVAILABLE.into(), b"privacy screen unavailable");
+    } else {
+        conn.close(0u32.into(), b"bye");
+    }
     if let Some(audio_host) = audio_host {
         let _ = tokio::task::spawn_blocking(move || drop(audio_host)).await;
     }
@@ -1255,7 +1259,7 @@ async fn watch_path(
                 return;
             }
             (false, Some(t)) => {
-                log!("{} again after {:.1} s: picture goes on", kind.label(), t.elapsed().as_secs_f64());
+                log!("{} again after {:.1} s: picture goes on", net::path_label(kind), t.elapsed().as_secs_f64());
                 since = None;
                 let _ = wtx.send(Msg::Paused { on: false });
             }
@@ -1850,6 +1854,10 @@ async fn control_loop(
                     });
                     continue;
                 }
+                #[cfg(target_os = "macos")]
+                let previous = if on && sh.output.permits(generation) && !privacy.is_active() {
+                    sh.uncovered_output().map(|screen| (crate::privacy::cover_gen(), screen))
+                } else { None };
                 sh.output.block();
                 sh.notify_wake();
                 sh.wake_win_watch();
@@ -1882,6 +1890,10 @@ async fn control_loop(
                                 error: format!("{e:#}"),
                                 allowed: allow_privacy,
                             });
+                            #[cfg(target_os = "macos")]
+                            if let Some((epoch, screen)) = previous && sh.uncovered_output() == Some(screen) {
+                                privacy.resume_failed_cover(&e, epoch, &sh.output);
+                            }
                         }
                         Err(e) => {
                             let _ = wtx.send(Msg::PrivacyScreenState {
@@ -1922,6 +1934,10 @@ async fn control_loop(
                             });
                         }
                     }
+                }
+                #[cfg(target_os = "macos")]
+                if sh.output.generation() & 1 != 0 {
+                    break Err(crate::monitors::DisplayUnavailable.into());
                 }
                 sh.notify_wake();
                 sh.wake_win_watch();

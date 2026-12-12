@@ -98,10 +98,10 @@ object DecodedFrameSizeLedger {
  * changes avoid tearing down the hardware decoder.
  */
 class VideoDecoder(
+    private val sessionGen: AtomicLong,
     private val onRequestKeyframe: () -> Unit,
-    private val onFirstFrameRendered: () -> Unit,
-    private val onOutputSizeChanged: (Int, Int) -> Unit = { _, _ -> },
-    private val onDecodeError: (String) -> Unit = {},
+    private val onOutputSizeChanged: (Long, Int, Int) -> Unit,
+    private val onDecodeError: (Long, String) -> Unit,
 ) {
     private val executor = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "rc-video-decoder").apply { priority = Thread.MAX_PRIORITY }
@@ -132,7 +132,8 @@ class VideoDecoder(
     private var maxConfiguredWidth: Int = 0
     private var maxConfiguredHeight: Int = 0
     private var waitingForKeyframe: Boolean = true
-    @Volatile private var firstFrameReported: Boolean = false
+    // Reset only after the previous codec's last output pass has finished.
+    private var decoderToken = 0L
     private var outputFormatWidth: Int = 0
     private var outputFormatHeight: Int = 0
     private var lastReportedWidth: Int = 0
@@ -164,6 +165,10 @@ class VideoDecoder(
         outputThread.start()
     }
 
+    private fun requestKeyframe() {
+        if (decoderToken == sessionGen.get()) onRequestKeyframe()
+    }
+
     private fun waitForKeyframe() {
         // The recovery key frame went in but its chain broke before it showed: it is used
         // up, so ask for a new one now instead of on the next retry tick.
@@ -175,12 +180,12 @@ class VideoDecoder(
             recoveryGen.incrementAndGet()
         }
         if (retry != null || activeSurface?.isValid != true || executor.isShutdown) return
-        onRequestKeyframe()
+        requestKeyframe()
         retry = executor.scheduleWithFixedDelay({
             if (activeSurface?.isValid != true) {
                 stopRecovery()
             } else if (retry != null) {
-                onRequestKeyframe()
+                requestKeyframe()
             }
         }, RECOVERY_RETRY_MS, RECOVERY_RETRY_MS, TimeUnit.MILLISECONDS)
     }
@@ -192,18 +197,20 @@ class VideoDecoder(
     }
 
     /** Marks that a monitor switch was requested so the next keyframe gets a new stream generation. */
-    fun markStreamSwitch() {
+    fun markStreamSwitch(token: Long) {
         runCatching {
             executor.execute {
+                if (token != sessionGen.get()) return@execute
                 pendingStreamSwitch = true
                 lastKeyData = null
             }
         }
     }
 
-    fun onStreamInfo() {
+    fun onStreamInfo(token: Long) {
         runCatching {
             executor.execute {
+                if (token != sessionGen.get()) return@execute
                 // If the host's new-monitor keyframe beat Msg::Info over QUIC datagrams within
                 // the last 120ms, advance immediately so the very next frame triggers the crossfade.
                 val now = SystemClock.uptimeMillis()
@@ -247,7 +254,7 @@ class VideoDecoder(
                 if (waitingForKeyframe) {
                     waitForKeyframe()
                 } else {
-                    onRequestKeyframe()
+                    requestKeyframe()
                 }
                 return
             } catch (e: Throwable) {
@@ -338,12 +345,12 @@ class VideoDecoder(
         }
     }
 
-    fun resetSession() {
+    fun resetSession(token: Long) {
         executor.execute {
             stopRecovery()
             releaseCodecLocked()
             DecodedFrameSizeLedger.clear()
-            firstFrameReported = false
+            decoderToken = token
             outputFormatWidth = 0
             outputFormatHeight = 0
             lastReportedWidth = 0
@@ -365,12 +372,12 @@ class VideoDecoder(
         }
     }
 
-    fun submitFrame(codecType: Int, key: Boolean, width: Int, height: Int, data: ByteArray) {
+    fun submitFrame(token: Long, codecType: Int, key: Boolean, width: Int, height: Int, data: ByteArray) {
         if (!key && queuedFrames.get() >= MAX_QUEUED_FRAMES) {
             // Every dropped P frame breaks the chain, also one right after a recovery key
             // frame; a repeat call while already waiting does nothing.
             runCatching {
-                executor.execute { waitForKeyframe() }
+                executor.execute { if (token == sessionGen.get()) waitForKeyframe() }
             }
             return
         }
@@ -378,7 +385,7 @@ class VideoDecoder(
         val submitted = runCatching {
             executor.execute {
                 try {
-                    submitFrameLocked(codecType, key, width, height, data)
+                    if (token == sessionGen.get()) submitFrameLocked(codecType, key, width, height, data)
                 } finally {
                     queuedFrames.decrementAndGet()
                 }
@@ -633,7 +640,7 @@ class VideoDecoder(
         val now = SystemClock.uptimeMillis()
         if (now - lastErrorReportedMs > 4_000L) {
             lastErrorReportedMs = now
-            onDecodeError("视频解码器初始化失败（${if (codecType == 1) "HEVC" else "H.264"} ${w}x${h}）：${lastError ?: "不支持"}")
+            onDecodeError(decoderToken, "视频解码器初始化失败（${if (codecType == 1) "HEVC" else "H.264"} ${w}x${h}）：${lastError ?: "不支持"}")
         }
         releaseCodecLocked()
         return false
@@ -735,7 +742,7 @@ class VideoDecoder(
                 continue
             }
             try {
-                drainOutputPass(c)
+                drainOutputPass(c, decoderToken)
             } catch (e: Throwable) {
                 Log.w(TAG, "Output drain error, resetting codec: ${e.message}")
                 runCatching {
@@ -755,7 +762,7 @@ class VideoDecoder(
         }
     }
 
-    private fun drainOutputPass(c: MediaCodec) {
+    private fun drainOutputPass(c: MediaCodec, token: Long) {
         // Block natively inside MediaCodec for up to 8 ms so each decoded frame is
         // rendered the instant the hardware finishes (eliminating the +1 frame delay
         // and frozen final frame before still screens) while keeping lifecycle pauses
@@ -797,6 +804,10 @@ class VideoDecoder(
                     ) {
                         DecodedFrameSizeLedger.record(ptsNs, frameW, frameH)
                     }
+                    if (token != sessionGen.get()) {
+                        c.releaseOutputBuffer(outIdx, false)
+                        return
+                    }
                     c.releaseOutputBuffer(outIdx, true)
                     inputsWithoutOutput.set(0)
                     val gen = recoveryGen.get()
@@ -820,11 +831,7 @@ class VideoDecoder(
                     ) {
                         lastReportedWidth = frameW
                         lastReportedHeight = frameH
-                        onOutputSizeChanged(frameW, frameH)
-                    }
-                    if (!firstFrameReported) {
-                        firstFrameReported = true
-                        onFirstFrameRendered()
+                        onOutputSizeChanged(token, frameW, frameH)
                     }
                 }
                 outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {

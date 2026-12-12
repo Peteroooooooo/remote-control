@@ -1022,4 +1022,3 @@ pub(super) fn theme_diy_drawer(ui: &mut egui::Ui, axes: theme::ThemeAxes, is_las
     ui.painter().set(under, egui::Shape::Vec(shapes));
     action
 }
-

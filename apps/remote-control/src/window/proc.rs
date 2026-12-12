@@ -396,6 +396,11 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARA
                 sync_lock_keys();
             }
         }
+        super::WM_APP_PICK_MONITOR => {
+            if let Some(key) = crate::keys::monitor_key(wparam.0 as u32) {
+                super::pick_monitor(key);
+            }
+        }
         WM_APP_RELEASE => release(),
         WM_APP_POINT => {
             hand_pointer_in(wparam.0 as u32 as i32, lparam.0 as i32);

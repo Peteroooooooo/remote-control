@@ -31,13 +31,11 @@ pub struct Device {
     pub phone: bool,
     /// Hardware form factor (`rc_proto::proto::FORM_*`: 0 = unknown, 1 = desktop, 2 = laptop, 3 = phone, 4 = tablet).
     pub form: u8,
-    /// Origin of this device entry (manual pairing vs. deploy-manifest).
-    pub source: rc_node::peer_book::PeerSource,
 }
 
 impl Device {
     pub fn new(id: EndpointId) -> Device {
-        Device { id, name: String::new(), auto_accept: false, relays: Vec::new(), addrs: Vec::new(), forgotten: false, tell: false, phone: false, form: 0, source: rc_node::peer_book::PeerSource::default() }
+        Device { id, name: String::new(), auto_accept: false, relays: Vec::new(), addrs: Vec::new(), forgotten: false, tell: false, phone: false, form: 0 }
     }
 }
 
@@ -219,48 +217,50 @@ impl Store {
     /// other paired devices = trusted; the services' own ids are dropped
     /// (a service now uses its computer's device key).
     pub fn load(path: &Path) -> Result<Store> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::empty(path)),
+            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+        };
         let mut devices = Vec::new();
-        if let Ok(text) = std::fs::read_to_string(path) {
-            let v2 = text.starts_with("# remote-control devices v2");
-            for line in text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')) {
-                let f: Vec<&str> = line.split('\t').collect();
-                let id: EndpointId =
-                    f[0].trim().parse().map_err(|e| anyhow!("{}: bad id {}: {e}", path.display(), f[0]))?;
-                let flags = f.get(1).copied().unwrap_or("");
-                let name = f.get(2).map_or(String::new(), |n| clean(n));
-                let d = if v2 {
-                    let form = if flags.contains('T') {
-                        rc_proto::proto::FORM_TABLET
-                    } else if flags.contains('P') {
-                        rc_proto::proto::FORM_PHONE
-                    } else if flags.contains('l') {
-                        rc_proto::proto::FORM_LAPTOP
-                    } else if flags.contains('d') {
-                        rc_proto::proto::FORM_DESKTOP
-                    } else {
-                        rc_proto::proto::FORM_UNKNOWN
-                    };
-                    Device {
-                        id,
-                        name,
-                        auto_accept: flags.contains('a'),
-                        relays: relay_urls(f.get(3).copied().unwrap_or("")),
-                        addrs: addrs(f.get(4).copied()),
-                        forgotten: flags.contains('f'),
-                        tell: flags.contains('t'),
-                        phone: flags.contains('p') || matches!(form, rc_proto::proto::FORM_PHONE | rc_proto::proto::FORM_TABLET),
-                        form,
-                        source: rc_node::peer_book::PeerSource::default(),
-                    }
+        let v2 = text.starts_with("# remote-control devices v2");
+        for line in text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')) {
+            let f: Vec<&str> = line.split('\t').collect();
+            let id: EndpointId =
+                f[0].trim().parse().map_err(|e| anyhow!("{}: bad id {}: {e}", path.display(), f[0]))?;
+            let flags = f.get(1).copied().unwrap_or("");
+            let name = f.get(2).map_or(String::new(), |n| clean(n));
+            let d = if v2 {
+                let form = if flags.contains('T') {
+                    rc_proto::proto::FORM_TABLET
+                } else if flags.contains('P') {
+                    rc_proto::proto::FORM_PHONE
+                } else if flags.contains('l') {
+                    rc_proto::proto::FORM_LAPTOP
+                } else if flags.contains('d') {
+                    rc_proto::proto::FORM_DESKTOP
                 } else {
-                    if flags.contains('s') {
-                        continue;
-                    }
-                    Device { name, auto_accept: flags.contains('c'), addrs: addrs(f.get(3).copied()), ..Device::new(id) }
+                    rc_proto::proto::FORM_UNKNOWN
                 };
-                if !devices.iter().any(|x: &Device| x.id == id) {
-                    devices.push(d);
+                Device {
+                    id,
+                    name,
+                    auto_accept: flags.contains('a'),
+                    relays: relay_urls(f.get(3).copied().unwrap_or("")),
+                    addrs: addrs(f.get(4).copied()),
+                    forgotten: flags.contains('f'),
+                    tell: flags.contains('t'),
+                    phone: flags.contains('p') || matches!(form, rc_proto::proto::FORM_PHONE | rc_proto::proto::FORM_TABLET),
+                    form,
                 }
+            } else {
+                if flags.contains('s') {
+                    continue;
+                }
+                Device { name, auto_accept: flags.contains('c'), addrs: addrs(f.get(3).copied()), ..Device::new(id) }
+            };
+            if !devices.iter().any(|x: &Device| x.id == id) {
+                devices.push(d);
             }
         }
         Ok(Store { path: path.to_path_buf(), devices })
@@ -593,6 +593,9 @@ mod tests {
     fn bad_lines() {
         let dir = temp("bad");
         let p = dir.join("devices.txt");
+        assert!(Store::load(&dir).is_err());
+        std::fs::write(&p, [0xff]).unwrap();
+        assert!(Store::load(&p).is_err());
         std::fs::write(&p, "# comment\n\nnot-an-id\tc\tx\t\n").unwrap();
         assert!(Store::load(&p).is_err());
         std::fs::write(&p, format!("{}\n", id(5))).unwrap();

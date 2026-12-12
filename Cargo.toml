@@ -72,6 +72,15 @@ opt-level = "s"
 # strip setting, so it is repeated here.
 strip = "symbols"
 
+[profile.android-dist.package.rc-viewer]
+opt-level = "s"
+
+[profile.android-dist.package.rc-mobile]
+opt-level = "s"
+
+[profile.android-dist.package.rc-node]
+opt-level = "s"
+
 [profile.android-dist.package.rc-stream]
 opt-level = 3
 

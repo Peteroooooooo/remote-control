@@ -521,8 +521,12 @@ fn unhex8(s: &str) -> Option<[u8; 8]> {
 /// Every own relay gets the guest list (`guests_loop`), and the endpoint is
 /// at all of them.
 fn relays_of(s: &Settings, active: &BTreeMap<String, RelayUrl>) -> net::Relays {
-    let r = rc_node::peer_book::relays_of(&s.relays, s.public_relays, active);
-    net::Relays { own: r.own, public: r.public, theirs: r.theirs, token: r.token, keep: r.keep }
+    net::Relays {
+        own: own_map(&s.relays, active).unwrap_or_default(),
+        public: s.public_relays,
+        keep: true,
+        ..Default::default()
+    }
 }
 
 /// The relays in the endpoint's map for `r` (public fallback aside).
@@ -1953,10 +1957,8 @@ impl Node {
         crate::i18n::set_pref(settings.language);
         crate::theme::set_pref(settings.theme);
         crate::theme::set_axes(settings.theme_axes);
-        let mut store = Store::load(&store::devices_path(&opts.key)).unwrap_or_else(|e| {
-            log!("{e:#}; starting with an empty device list");
-            Store::empty(&store::devices_path(&opts.key))
-        });
+        // Publishing a guessed empty list would revoke all relay guests.
+        let mut store = Store::load(&store::devices_path(&opts.key))?;
         let mut dirty = false;
         // Phase 1 kept test viewers in allowed.txt.
         let allowed = opts.key.with_file_name("allowed.txt");
@@ -3905,7 +3907,7 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &Connection, wake: &Notify
                 };
                 if first {
                     let (k, addr, rtt) = net::selected_path(conn);
-                    log!("met {} ({name}) via {} {addr}, {rtt:.0} ms", id.fmt_short(), k.label());
+                    log!("met {} ({name}) via {} {addr}, {rtt:.0} ms", id.fmt_short(), net::path_label(k));
                     if rtt > 240.0 {
                         spawn_rtt_settle(conn.clone());
                     }
@@ -4227,7 +4229,7 @@ async fn watch_incoming(sh: Arc<Shared>, conn: Connection) {
                     let (k, addr, rtt) = net::selected_path(&conn);
                     if k != PathKind::None || attached.elapsed() >= PATH_LOG_WAIT {
                         path_logged = true;
-                        log!("{} reached this computer: shown over its connection, {} {addr}, {rtt:.0} ms", from.fmt_short(), k.label());
+                        log!("{} reached this computer: shown over its connection, {} {addr}, {rtt:.0} ms", from.fmt_short(), net::path_label(k));
                         if rtt > 240.0 && !initial_checked {
                             initial_checked = true;
                             last_settle = Instant::now();
@@ -7354,7 +7356,12 @@ mod handoff_tests {
         assert_eq!(rc_node::peer_book::active_url(&group, &active), Some(v4.clone()));
         // Override not in group falls back safely to g[0].
         active.insert(v6.to_string(), other);
-        assert_eq!(rc_node::peer_book::active_url(&group, &active), Some(v6));
+        assert_eq!(rc_node::peer_book::active_url(&group, &active), Some(v6.clone()));
+        let settings = Settings { relays: vec![group], public_relays: true, ..Default::default() };
+        let built = relays_of(&settings, &active);
+        assert_eq!(built.own, vec![v6]);
+        assert!(built.public);
+        assert!(built.keep);
     }
 
     #[test]
@@ -7716,7 +7723,7 @@ mod handoff_tests {
 
         // A running app has its own process-wide session registry. Other Node tests
         // call goodbye(), which deliberately closes every tracked session in their process.
-        const CHILD: &str = "RC_TEST_ISOLATED_POOLED_CLI";
+        const CHILD: &str = net::POOLED_CLI_TEST_CHILD;
         const COMPLETED: &str = "isolated pooled CLI assertions complete";
         if std::env::var_os(CHILD).as_deref() != Some(std::ffi::OsStr::new("1")) {
             let thread = std::thread::current();

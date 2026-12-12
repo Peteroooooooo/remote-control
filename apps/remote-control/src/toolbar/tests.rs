@@ -8,6 +8,7 @@ use windows::Win32::{
     UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER},
 };
 
+use super::actions::{mon_hit_at, run_mon_action, slider_at, slider_vol};
 use super::*;
 use crate::{
     gdi::{Canvas, rect, rgb},
@@ -468,7 +469,7 @@ fn more_menu_opens_and_closes_user_guide_subview() {
     let look = test_look();
     let px = |v: i32| v;
 
-    run_mon_action(&mut st, MonAction::MoreOpenGuide);
+    assert_eq!(run_mon_action(&mut st, MonAction::MoreOpenGuide), None);
     assert!(st.more_guide);
     let guide = more_menu_layout(&px, &st, &look, &PAL_DARK);
     assert!(guide.size.0 >= 324 && guide.size.1 > 160);
@@ -486,7 +487,7 @@ fn more_menu_opens_and_closes_user_guide_subview() {
     assert!(texts.contains(&"Ctrl+Alt+Shift+Q"));
     assert!(texts.contains(&"Ctrl+Alt+End"));
 
-    run_mon_action(&mut st, MonAction::MoreBackFromGuide);
+    assert_eq!(run_mon_action(&mut st, MonAction::MoreBackFromGuide), None);
     assert!(!st.more_guide);
 }
 
@@ -543,7 +544,7 @@ fn mac_host_menus_offer_no_virtual_displays_or_ctrl_alt_del() {
     // Force Quit names the same keys here as in the shortcut list.
     assert!(texts(&more).iter().any(|t| t == crate::mac_keys::FORCE_QUIT_PC));
 
-    run_mon_action(&mut st, MonAction::MoreOpenMacKeys);
+    assert_eq!(run_mon_action(&mut st, MonAction::MoreOpenMacKeys), None);
     let keys = more_menu_layout(&px, &st, &look, &PAL_DARK);
     let hits = paint_hits(&keys, &st);
     assert!(hits.iter().any(|(a, _)| *a == MonAction::MoreBackFromMacKeys));
@@ -551,10 +552,10 @@ fn mac_host_menus_offer_no_virtual_displays_or_ctrl_alt_del() {
     assert_eq!(sends, crate::mac_keys::SHORTCUTS.len());
     assert!(texts(&keys).iter().any(|t| t == "Ctrl+Tab"));
     assert!(texts(&keys).iter().any(|t| t == crate::mac_keys::FORCE_QUIT_PC));
-    run_mon_action(&mut st, MonAction::MoreBackFromMacKeys);
+    assert_eq!(run_mon_action(&mut st, MonAction::MoreBackFromMacKeys), None);
     assert!(!st.more_mac_keys);
 
-    run_mon_action(&mut st, MonAction::MoreOpenGuide);
+    assert_eq!(run_mon_action(&mut st, MonAction::MoreOpenGuide), None);
     let guide = texts(&more_menu_layout(&px, &st, &look, &PAL_DARK));
     assert!(guide.iter().any(|t| t == "Command"));
     assert!(guide.iter().any(|t| t.starts_with(crate::mac_keys::FORCE_QUIT_PC) && t.ends_with("End")));

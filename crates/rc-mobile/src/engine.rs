@@ -503,6 +503,10 @@ impl Inner {
     }
 }
 
+fn display_setting_matches(id: &str, token: u64, target: EndpointId, active_token: u64) -> bool {
+    token != 0 && token == active_token && id.trim().parse::<EndpointId>().is_ok_and(|id| id == target)
+}
+
 /// Overlay accepted choices while their disk writes are still queued.
 fn current_vdisplay_pref(inner: &Inner, store: &Store, device_id: &str) -> crate::store::VdisplayPref {
     let mut pref = store.vdisplay_pref(device_id);
@@ -1202,6 +1206,7 @@ impl Engine {
             save_monitor_dpi: Arc::new(move |id, dpi| {
                 {
                     let mut sess_dpi = inner_dpi.session_monitor_dpi.lock().unwrap();
+                    if inner_dpi.session_gen.load(Ordering::SeqCst) != generation { return; }
                     if dpi == 0 {
                         sess_dpi.remove(id);
                     } else {
@@ -1210,6 +1215,7 @@ impl Engine {
                 }
                 let updated = {
                     let mut st = inner_dpi.store.lock().unwrap();
+                    if inner_dpi.session_gen.load(Ordering::SeqCst) != generation { return; }
                     let cur = st.vdisplay_pref(&target_dpi);
                     if cur.remember_monitor_dpi || dpi == 0 {
                         let before = cur.monitor_dpi.get(id).copied();
@@ -1723,44 +1729,16 @@ impl Engine {
         }
     }
 
-    pub fn set_remember_monitor_dpi(&self, id_hex: &str, enabled: bool) {
-        let Ok(target) = id_hex.trim().parse::<EndpointId>() else {
-            return;
-        };
-        let target_str = target.to_string();
-        let sess_dpi = if enabled {
-            self.inner.session_monitor_dpi.lock().unwrap().clone()
-        } else {
-            BTreeMap::new()
-        };
-        let pref = self
-            .inner
-            .store
-            .lock()
-            .unwrap()
-            .save_vdisplay_pref(&target_str, |p| {
-                p.remember_monitor_dpi = enabled;
-                if enabled {
-                    for (id, dpi) in sess_dpi {
-                        if dpi != 0 {
-                            p.monitor_dpi.insert(id, dpi);
-                        }
-                    }
-                } else {
-                    p.monitor_dpi.clear();
-                }
-            });
-        let token = self
-            .inner
-            .session
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|s| s.token)
-            .unwrap_or(0);
-        if let Ok(json) = serde_json::to_string(&pref) {
-            self.inner.cb.on_vdisplay_pref(token, &json);
-        }
+    pub fn set_remember_monitor_dpi(&self, id_hex: &str, token: u64, enabled: bool) {
+        let dpi = enabled.then(|| self.inner.session_monitor_dpi.lock().unwrap().clone());
+        self.save_display_setting(id_hex, token, |p| {
+            p.remember_monitor_dpi = enabled;
+            if let Some(dpi) = dpi {
+                p.monitor_dpi.extend(dpi);
+            } else {
+                p.monitor_dpi.clear();
+            }
+        });
     }
 
     /// Commit the explicit target only once the caller has presented the new picture.
@@ -1971,54 +1949,43 @@ impl Engine {
         }
     }
 
-    pub fn set_auto_privacy(&self, id_hex: &str, on: bool) {
-        let Ok(target) = id_hex.trim().parse::<EndpointId>() else {
-            return;
-        };
-        let target_str = target.to_string();
-        let pref = self
-            .inner
-            .store
-            .lock()
-            .unwrap()
-            .save_vdisplay_pref(&target_str, |p| {
-                p.auto_privacy = on;
-            });
-        let token = self.inner.session.lock().unwrap().as_ref().map(|s| s.token).unwrap_or(0);
-        if let Ok(json) = serde_json::to_string(&pref) {
-            self.inner.cb.on_vdisplay_pref(token, &json);
-        }
-    }
-
-    pub fn set_lock_on_disconnect(&self, id_hex: &str, on: bool) {
-        let Ok(target) = id_hex.trim().parse::<EndpointId>() else {
-            return;
-        };
-        let target_str = target.to_string();
-        let pref = self
-            .inner
-            .store
-            .lock()
-            .unwrap()
-            .save_vdisplay_pref(&target_str, |p| {
-                p.lock_on_disconnect = on;
-            });
-        let token = {
+    fn save_display_setting(&self, id: &str, token: u64, update: impl FnOnce(&mut crate::store::VdisplayPref)) {
+        let (target, generation) = {
             let guard = self.inner.session.lock().unwrap();
-            if let Some(s) = guard.as_ref() {
-                s.send(Msg::SetLockOnDisconnect { on });
-                s.token
-            } else {
-                0
-            }
+            let Some(s) = guard.as_ref().filter(|s| display_setting_matches(id, token, s.target, s.token)) else {
+                return;
+            };
+            (s.target, s.generation)
+        };
+        let pref = {
+            let mut store = self.inner.store.lock().unwrap();
+            if self.inner.session_gen.load(Ordering::SeqCst) != generation { return; }
+            store.save_vdisplay_pref(&target.to_string(), update)
         };
         if let Ok(json) = serde_json::to_string(&pref) {
             self.inner.cb.on_vdisplay_pref(token, &json);
         }
     }
 
-    pub fn send_lock_on_disconnect(&self, on: bool) {
-        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
+    pub fn set_auto_privacy(&self, id_hex: &str, on: bool) {
+        let Some(token) = self.inner.session.lock().unwrap().as_ref().map(|s| s.token) else { return };
+        self.set_session_auto_privacy(id_hex, token, on);
+    }
+
+    pub fn set_session_auto_privacy(&self, id_hex: &str, token: u64, on: bool) {
+        self.save_display_setting(id_hex, token, |p| p.auto_privacy = on);
+    }
+
+    pub fn set_lock_on_disconnect(&self, id_hex: &str, token: u64, on: bool) {
+        self.save_display_setting(id_hex, token, |p| p.lock_on_disconnect = on);
+        self.send_lock_on_disconnect(id_hex, token, on);
+    }
+
+    pub fn send_lock_on_disconnect(&self, id_hex: &str, token: u64, on: bool) {
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref()
+            && display_setting_matches(id_hex, token, s.target, s.token)
+            && s.generation == self.inner.session_gen.load(Ordering::SeqCst)
+        {
             s.send(Msg::SetLockOnDisconnect { on });
         }
     }
@@ -4369,6 +4336,17 @@ mod keep_tests {
         assert!(!should_upgrade_public_relay(PathKind::Relay, false, s10, true, true, true));
         assert!(!should_upgrade_public_relay(PathKind::Public, false, s10, true, true, false));
         assert!(!should_upgrade_public_relay(PathKind::Public, false, s10, false, false, true));
+    }
+
+    #[test]
+    fn delayed_display_settings_cannot_follow_a_reconnect_or_switch_device() {
+        let a = SecretKey::generate().public();
+        let b = SecretKey::generate().public();
+        let id = a.to_string();
+        assert!(display_setting_matches(&id, 7, a, 7));
+        assert!(!display_setting_matches(&id, 7, a, 8));
+        assert!(!display_setting_matches(&id, 7, b, 7));
+        assert!(!display_setting_matches(&id, 0, a, 0));
     }
 
     #[test]

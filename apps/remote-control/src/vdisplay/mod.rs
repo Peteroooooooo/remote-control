@@ -30,9 +30,10 @@ pub use manager::VirtualDisplayManager;
 pub use reconcile::RestoreOutcome;
 
 #[cfg(test)]
-pub(crate) use topology::find_dropped_before_targets;
 pub(crate) use topology::{
-    ActivePath, DisplayModeInfo, TargetKey, activate_inactive_target, active_mode_matches,
-    build_restore_dropped_paths, list_active_paths, list_active_paths_result, plan_display_layout,
-    turn_off_woken_flags,
+    DisplayModeInfo, TargetKey, build_restore_dropped_paths, find_dropped_before_targets,
+    plan_display_layout, turn_off_woken_flags,
+};
+pub(crate) use topology::{
+    ActivePath, activate_inactive_target, active_mode_matches, list_active_paths, list_active_paths_result,
 };

@@ -157,6 +157,7 @@ const WM_APP_FULLSCREEN: u32 = WM_APP + 3;
 const WM_APP_POINT: u32 = WM_APP + 4;
 const WM_APP_GAME_MOUSE: u32 = WM_APP + 5;
 const WM_APP_LOCK_KEYS: u32 = WM_APP + 6;
+const WM_APP_PICK_MONITOR: u32 = WM_APP + 7;
 
 pub fn mark_frame_shown() {
     HAS_FRAME.store(true, Ordering::Release);

@@ -521,7 +521,7 @@ pub async fn download_and_stage(
     let _lock = acquire_update_lock()?;
     let stage = staging_path_for(&manifest.sha256)?;
     if stage.is_file() && file_sha256(&stage)?.eq_ignore_ascii_case(&manifest.sha256) {
-        return Ok(stage);
+        return ready_stage(stage);
     }
     let client = http_client(DOWNLOAD_TIMEOUT)?;
     let part = with_suffix(&stage, ".part");
@@ -530,7 +530,7 @@ pub async fn download_and_stage(
         match download_one(&client, url, &part, &manifest.sha256, &mut on_progress).await {
             Ok(()) => {
                 std::fs::rename(&part, &stage)?;
-                return Ok(stage);
+                return ready_stage(stage);
             }
             Err(e) => {
                 let _ = std::fs::remove_file(&part);
@@ -540,6 +540,21 @@ pub async fn download_and_stage(
     }
 
     bail!("download failed from all sources: {}", errors.join("; "))
+}
+
+fn ready_stage(stage: PathBuf) -> Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&stage)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            bail!("invalid staged file: {}", stage.display());
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("make {} executable", stage.display()))?;
+    }
+    Ok(stage)
 }
 
 async fn download_one(
@@ -580,18 +595,6 @@ pub fn service_uses_current_exe() -> bool {
         return false;
     };
     crate::install::same_file(&me, &svc_exe)
-}
-
-pub fn launch_apply_and_exit(
-    stage: &Path,
-    service: bool,
-    open_lobby: bool,
-    expected_version: Option<&str>,
-    state_dir: Option<&Path>,
-) -> Result<()> {
-    spawn_apply_for_attempt(stage, service, open_lobby, expected_version, state_dir, None)?;
-    crate::goaway::done();
-    std::process::exit(0);
 }
 
 pub fn spawn_apply_for_attempt(
@@ -870,11 +873,6 @@ fn verify_binary_runnable(exe: &Path, expected_version: Option<&str>) -> Result<
     cmd.arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(exe, std::fs::Permissions::from_mode(0o755));
-    }
     let mut child = cmd
         .spawn()
         .with_context(|| format!("launch {} --version", exe.display()))?;
@@ -1461,6 +1459,19 @@ mod tests {
         let bad = dir.join("broken.exe");
         std::fs::write(&bad, b"not-a-valid-pe-binary").unwrap();
         assert!(verify_binary_runnable(&bad, None).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(bad.metadata().unwrap().permissions().mode() & 0o111, 0);
+            let stage = dir.join("staged");
+            std::fs::hard_link(&bad, &stage).unwrap();
+            assert!(ready_stage(stage.clone()).is_err());
+            std::fs::remove_file(&stage).unwrap();
+            std::fs::copy(&bad, &stage).unwrap();
+            ready_stage(stage.clone()).unwrap();
+            assert_ne!(stage.metadata().unwrap().permissions().mode() & 0o100, 0);
+            assert_eq!(bad.metadata().unwrap().permissions().mode() & 0o111, 0);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

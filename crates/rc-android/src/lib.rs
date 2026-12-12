@@ -868,11 +868,12 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetRememb
     mut env: JNIEnv<'_>,
     _cls: JClass<'_>,
     id_hex: JString<'_>,
+    session_token: jlong,
     enabled: jboolean,
 ) {
     let id = jstr(&mut env, id_hex);
     if let Some(eng) = get_engine() {
-        eng.set_remember_monitor_dpi(&id, enabled != 0);
+        eng.set_remember_monitor_dpi(&id, session_token as u64, enabled != 0);
     }
 }
 
@@ -1159,11 +1160,12 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetAutoPr
     mut env: JNIEnv<'_>,
     _cls: JClass<'_>,
     id_hex: JString<'_>,
+    session_token: jlong,
     on: jboolean,
 ) {
     let id = jstr(&mut env, id_hex);
     if let Some(eng) = get_engine() {
-        eng.set_auto_privacy(&id, on != 0);
+        eng.set_session_auto_privacy(&id, session_token as u64, on != 0);
     }
 }
 
@@ -1172,22 +1174,25 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetLockOn
     mut env: JNIEnv<'_>,
     _cls: JClass<'_>,
     id_hex: JString<'_>,
+    session_token: jlong,
     on: jboolean,
 ) {
     let id = jstr(&mut env, id_hex);
     if let Some(eng) = get_engine() {
-        eng.set_lock_on_disconnect(&id, on != 0);
+        eng.set_lock_on_disconnect(&id, session_token as u64, on != 0);
     }
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSendLockOnDisconnect(
-    _env: JNIEnv<'_>,
+    mut env: JNIEnv<'_>,
     _cls: JClass<'_>,
+    id_hex: JString<'_>,
+    session_token: jlong,
     on: jboolean,
 ) {
     if let Some(eng) = get_engine() {
-        eng.send_lock_on_disconnect(on != 0);
+        eng.send_lock_on_disconnect(&jstr(&mut env, id_hex), session_token as u64, on != 0);
     }
 }
 

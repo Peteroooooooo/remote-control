@@ -384,7 +384,7 @@ pub fn set_monitors(current: usize, list: &[MonitorDesc]) {
     }
     drop(pending);
     if !list.is_empty() {
-        DISPLAYS.no_display.store(false, Ordering::SeqCst);
+        set_no_display(false);
         if detached() {
             if let Some(m) = list.get(current) {
                 set_detached(&m.id);

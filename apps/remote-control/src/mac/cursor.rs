@@ -168,6 +168,9 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, _caps: u8) {
             continue;
         }
         if previous != generation {
+            if out.send((generation, Msg::CursorPos { visible: false, x: 0, y: 0 })).is_err() {
+                break;
+            }
             previous = generation;
             ids.clear();
             last_key = None;

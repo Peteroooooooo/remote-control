@@ -35,7 +35,6 @@ use crate::{
     window,
 };
 
-pub(in crate::toolbar) use actions::*;
 pub(in crate::toolbar) use layout::*;
 pub(in crate::toolbar) use menu::*;
 pub(in crate::toolbar) use monitor::*;

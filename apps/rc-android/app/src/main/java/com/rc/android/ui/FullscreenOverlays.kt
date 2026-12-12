@@ -622,8 +622,8 @@ internal fun VirtualScrollWheel(
                                 } finally {
                                     currentOnCenterDragEnd()
                                 }
-                                return@awaitEachGesture
                             }
+                            return@awaitEachGesture
                         }
                         do {
                             val ev = awaitPointerEvent()

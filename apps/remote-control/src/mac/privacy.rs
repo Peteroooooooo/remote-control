@@ -131,6 +131,29 @@ fn no_virtual_displays() -> anyhow::Error {
     anyhow!(tr("这台 Mac 暂不支持虚拟屏", "Virtual displays are not supported on this Mac yet"))
 }
 
+/// The helper either never started or was confirmed gone before it became ready.
+#[derive(Debug)]
+struct CoverNotStarted;
+impl std::fmt::Display for CoverNotStarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(tr("隐私屏没能打开", "The privacy screen did not start"))
+    }
+}
+
+#[test]
+fn only_a_confirmed_failed_cover_can_reopen_the_same_output_epoch() {
+    let privacy = PrivacyController::default();
+    let output = crate::video_tx::OutputFence::default();
+    let epoch = cover_gen();
+    let failure = anyhow!("startup timeout").context(CoverNotStarted);
+    assert!(output.block());
+    privacy.resume_failed_cover(&anyhow!("unknown child state"), epoch, &output);
+    privacy.resume_failed_cover(&failure, epoch.wrapping_add(1), &output);
+    assert_eq!(output.generation(), 1);
+    privacy.resume_failed_cover(&failure, epoch, &output);
+    assert!(output.permits(2));
+}
+
 struct Active {
     owner_peer_id: String,
     child: Child,
@@ -234,7 +257,7 @@ impl PrivacyController {
     }
 
     pub(crate) fn recover_local_layout(&self) -> Result<()> {
-        Ok(())
+        Err(no_virtual_displays())
     }
 
     pub(crate) fn create_local_display(
@@ -313,6 +336,14 @@ impl PrivacyController {
         self.cover(peer_id, peer_name).map(Some)
     }
 
+    pub(crate) fn resume_failed_cover(&self, err: &anyhow::Error, epoch: u64, output: &crate::video_tx::OutputFence) {
+        if err.is::<CoverNotStarted>() && let Ok(_op) = self.inner.op_lock.try_lock()
+            && cover_gen() == epoch && !self.is_active()
+        {
+            output.resume();
+        }
+    }
+
     fn cover(&self, peer_id: &str, peer_name: &str) -> Result<String> {
         let _op = self.inner.op_lock.lock().unwrap();
         if let Some(active) = self.inner.state.lock().unwrap().as_ref() {
@@ -322,14 +353,14 @@ impl PrivacyController {
             }
             bail!("{}", tr("另一台设备正在使用隐私屏", "Privacy screen is already active for another controller"));
         }
-        let exe = std::env::current_exe().context("this program's path")?;
+        let exe = std::env::current_exe().context("this program's path").context(CoverNotStarted)?;
         let mut child = Command::new(exe)
             .args(["privacy-cover", "--name", peer_name])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
-            .context("starting the privacy cover")?;
+            .context("starting the privacy cover").context(CoverNotStarted)?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow!("no cover stdout"))?;
         let stdin = Arc::new(Mutex::new(child.stdin.take().ok_or_else(|| anyhow!("no cover stdin"))?));
         // The cover says "ready" once its windows are up.
@@ -344,9 +375,11 @@ impl PrivacyController {
         let ready = match rx.recv_timeout(Duration::from_secs(8)) {
             Ok(l) if l.starts_with("ready") => l,
             other => {
-                let _ = child.kill();
-                let _ = child.wait();
-                bail!("{} ({other:?})", tr("隐私屏没能打开", "The privacy screen did not start"));
+                if child.try_wait()?.is_none() {
+                    child.kill().context("stop unready privacy cover")?;
+                    child.wait().context("confirm privacy cover stopped")?;
+                }
+                return Err(anyhow!("{other:?}").context(CoverNotStarted));
             }
         };
         COVER_PID.store(child.id(), Ordering::SeqCst);
