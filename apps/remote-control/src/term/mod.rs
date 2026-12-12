@@ -24,9 +24,13 @@ pub use protocol::{ALPN, ERROR, OPEN, Open, WAITING, What, encode_hex_32, frame,
 pub use cli::truncate_output;
 #[cfg(test)]
 pub use protocol::{
-    EXIT, EXIT_TIMEOUT, FLAG_DETACH, FLAG_ELEVATED, FLAG_SCRIPT_STDIN, Fields, Frame, INPUT_END,
-    OUTPUT, READY, READY_V2, SCRIPT, SCRIPT_END, STDERR, TIMEOUT, decode_hex_32, glob_match,
+    FLAG_DETACH, FLAG_ELEVATED, FLAG_SCRIPT_STDIN, Frame, decode_hex_32, glob_match,
     matches_exclude, recv_tree_limited, send_tree_filtered,
+};
+#[cfg(all(test, windows))]
+pub use protocol::{
+    EXIT, EXIT_TIMEOUT, Fields, INPUT_END, OUTPUT, READY, READY_V2, SCRIPT, SCRIPT_END, STDERR,
+    TIMEOUT,
 };
 pub use shell::{open_for_session, open_window, set_session, shell};
 
