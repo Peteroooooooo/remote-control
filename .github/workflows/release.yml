@@ -308,7 +308,9 @@ jobs:
           cargo build --locked --release -p remote-control --bin remote-control "${args[@]}"
 
       - name: Validate and package the Linux artifact
-        run: bash .github/scripts/package-linux.sh target/release/remote-control "$FLAVOR" "$ARCH" "$RC_BUILD_VERSION" dist
+        run: |
+          strip --strip-all target/release/remote-control
+          bash .github/scripts/package-linux.sh target/release/remote-control "$FLAVOR" "$ARCH" "$RC_BUILD_VERSION" dist
 
       - uses: actions/upload-artifact@v4
         with:
