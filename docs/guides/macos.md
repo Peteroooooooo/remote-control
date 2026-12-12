@@ -25,7 +25,7 @@ macOS 版和 Windows 版是**同一个 crate、同一套协议**：Windows 专�
 - 剪贴板：文字、图片、文件（双向；对端复制的文件在访达里直接粘贴，粘贴时才下载，保留修改时间）
 - 有人连接时 Mac 与显示器保持唤醒；接通电源时阻止系统睡眠（可选，显示器照常熄屏、锁屏）
 - 隐私屏：Mac 的所有显示器盖上黑色遮罩、屏蔽本地键鼠，主控端看到的仍是真实画面；断开后可自动锁屏
-- 远程终端（登录 shell，一般是 zsh）、`exec`、`cp`，Agent 的 `windows` / `shot`
+- 远程终端（登录 shell，一般是 zsh）、`exec`、`cp`，以及 Agent 的 `windows`
 - 被控弹窗确认（`osascript` 系统对话框）与「允许列表」，规则同 Windows；信任设备的弹窗多一个「始终允许」，点了等于在大厅里设为「我的设备」，以后免确认（人不在 Mac 前也能连）
 - Ctrl+Alt+Del（各主控端的按钮、Windows 主控的 Ctrl+Alt+End）在 Mac 上是「强制退出应用」（⌥⌘Esc）
 
@@ -82,7 +82,7 @@ open "target/macos/Remote Control.app"          # 启动大厅
 
 ```bash
 cargo build --release -p remote-control
-RC_BUILD_VERSION=1.2.6 RC_SIGN_IDENTITY="Developer ID Application: …" \
+RC_BUILD_VERSION=1.3.0 RC_SIGN_IDENTITY="Developer ID Application: …" \
   apps/remote-control/macos/make-app.sh target/release/remote-control
 ```
 
@@ -142,7 +142,7 @@ Mac 上没有 Windows 那样的系统服务，大厅本身就是被控端。设�
 - 首次登录前、登录窗口不能被控（见「后台运行」）。
 - 虚拟屏、虚拟 Xbox 手柄（被控端）不支持；Mac 主控暂不转发手柄（手柄主要是手机端的功能）。
 - HEVC 4:4:4 编码只用 Apple 芯片的硬件编码器（非低延迟模式），首个关键帧会检查码流确实是 4:4:4，不是就自动退回 4:2:0；Intel Mac 为 4:2:0。
-- Agent 的 `ui tree / invoke / set-value`（Windows UI Automation）在 Mac 上没有对应实现。
+- Agent 的 `shot` 与 `ui`（Windows UI Automation）在 Mac 被控端暂未支持。
 - 自动更新：Mac 版检查的是发布附件 `latest-macos.json`（与 Windows 的 `latest.json` 分开），发版流程还没有产出它，所以目前只能手动更新。
 
 ## 测试情况
