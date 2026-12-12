@@ -328,7 +328,7 @@ pub fn initial_client_size(stream: (u32, u32)) -> (u32, u32) {
 }
 
 pub fn fullscreen() -> bool {
-    PLACEMENT.full_wp.lock().unwrap().is_some()
+    PLACEMENT.full_wp.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
 /// The window fills its display without a frame, or gets its frame back.
@@ -348,7 +348,7 @@ pub fn toggle_fullscreen() {
 }
 
 pub(super) fn toggle_fullscreen_on_ui(hwnd: HWND) {
-    let before = PLACEMENT.full_wp.lock().unwrap().take();
+    let before = PLACEMENT.full_wp.lock().unwrap_or_else(|e| e.into_inner()).take();
     unsafe {
         match before {
             Some(wp) => {
@@ -363,7 +363,7 @@ pub(super) fn toggle_fullscreen_on_ui(hwnd: HWND) {
                 let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
                 let _ = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi);
                 let r = mi.rcMonitor;
-                *PLACEMENT.full_wp.lock().unwrap() = Some(wp);
+                *PLACEMENT.full_wp.lock().unwrap_or_else(|e| e.into_inner()) = Some(wp);
                 SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_POPUP | WS_CLIPCHILDREN | WS_VISIBLE).0 as isize);
                 let _ = SetWindowPos(
                     hwnd,

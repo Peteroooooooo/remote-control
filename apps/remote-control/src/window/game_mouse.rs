@@ -221,10 +221,19 @@ pub(super) fn apply_hint(stream: u32, want: bool) {
     if let Some(suppressed) = suppressed { set_remote(want, suppressed); }
 }
 pub(super) fn request_stop() {
+    let owner = hwnd();
+    let on_ui = !owner.is_invalid() && unsafe {
+        GetWindowThreadProcessId(owner, None) == windows::Win32::System::Threading::GetCurrentThreadId()
+    };
     let mut hint = HINT.lock().unwrap();
     hint.want = false;
     hint.suppressed = false;
-    post(0, hint.stream);
+    if on_ui {
+        drop(hint); // Releasing capture can reenter the window procedure.
+        reset("session/display reset");
+    } else {
+        post(0, hint.stream);
+    }
 }
 
 fn register(target: Option<HWND>) -> windows::core::Result<()> {

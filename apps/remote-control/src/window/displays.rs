@@ -323,7 +323,6 @@ pub(crate) fn can_switch_private() -> bool {
 
 pub fn select_monitor_index(index: usize) {
     game_mouse::request_stop(); // also invalidate a queued auto-start for the old screen
-    game_mouse::reset("select display");
     let id_to_save = {
         let g = DISPLAYS.monitors.lock().unwrap();
         if privacy_screen()

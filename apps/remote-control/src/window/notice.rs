@@ -8,16 +8,20 @@ const CLASS: PCWSTR = w!("remote-control-notice");
 const HIDE_TIMER: usize = 1;
 const BG: u32 = 0x1f2228;
 
-static NOTICE: AtomicIsize = AtomicIsize::new(0);
+thread_local! {
+    static NOTICE: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+}
 
-fn notice() -> HWND {
-    HWND(NOTICE.load(Ordering::Relaxed) as *mut _)
+fn forget(hwnd: HWND) {
+    if NOTICE.get() == hwnd {
+        NOTICE.set(HWND::default());
+    }
 }
 
 /// The notice window, made on first use (again if its owner is not `owner`).
 fn window_for(owner: HWND) -> Option<HWND> {
     unsafe {
-        let h = notice();
+        let h = NOTICE.get();
         if !h.is_invalid() && IsWindow(Some(h)).as_bool() && GetWindow(h, GW_OWNER).ok() == Some(owner) {
             return Some(h);
         }
@@ -42,7 +46,7 @@ fn window_for(owner: HWND) -> Option<HWND> {
             None,
         )
         .ok()?;
-        NOTICE.store(h.0 as isize, Ordering::Relaxed);
+        NOTICE.set(h);
         Some(h)
     }
 }
@@ -78,7 +82,7 @@ pub(super) fn show(title: &str, line: &str, shown: Duration) {
 }
 
 pub(super) fn hide() {
-    let h = notice();
+    let h = NOTICE.get();
     if !h.is_invalid() {
         unsafe {
             let _ = KillTimer(Some(h), HIDE_TIMER);
@@ -97,9 +101,19 @@ unsafe extern "system" fn notice_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         // Gone with its owner: never touch the handle again (it may be reused).
         WM_NCDESTROY => {
-            let _ = NOTICE.compare_exchange(hwnd.0 as isize, 0, Ordering::Relaxed, Ordering::Relaxed);
+            forget(hwnd);
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
+}
+
+#[test]
+fn notice_is_thread_local_and_only_its_own_destroy_clears_it() {
+    NOTICE.set(HWND_MESSAGE);
+    std::thread::spawn(|| assert!(NOTICE.get().is_invalid())).join().unwrap();
+    forget(HWND_BOTTOM);
+    assert_eq!(NOTICE.get(), HWND_MESSAGE);
+    forget(HWND_MESSAGE);
+    assert!(NOTICE.get().is_invalid());
 }

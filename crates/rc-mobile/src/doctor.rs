@@ -4,16 +4,13 @@
 //! with iroh's `net_report` (UDP / IPv6 / NAT / captive-portal / relay QAD probes)
 //! and per-relay HTTPS `/ping` fallback probes.
 
-use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    time::{Duration, Instant},
-};
+use std::{net::Ipv4Addr, time::Instant};
 
 use iroh::{
-    Endpoint, RelayConfig, RelayMap, RelayMode, RelayUrl, Watcher,
-    endpoint::presets,
+    RelayUrl,
     unstable_net_report::{NetReport as IrohNetReport, Probe},
 };
+use rc_node::doctor::{self as probes, DnsAnomaly, ProbeError, RelayTimings, is_cgnat_v4};
 use serde::{Deserialize, Serialize};
 
 use crate::net_util;
@@ -83,12 +80,6 @@ pub struct DoctorReport {
     pub plain_text: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum DnsAnomaly {
-    FakeIp { host: String, ip: Ipv4Addr },
-    Sinkhole { host: String, ip: IpAddr },
-}
-
 #[derive(Clone, Debug)]
 struct OwnRelayProbe {
     label: String,
@@ -125,31 +116,18 @@ pub async fn diagnose(env: AndroidNetInfo, own_relays: Vec<Vec<RelayUrl>>) -> Do
         );
     }
 
-    let mut own_flat: Vec<RelayUrl> = Vec::new();
-    for group in &own_relays {
-        rc_relay::tls::learn_all(group);
-        for u in group {
-            if !own_flat.contains(u) {
-                own_flat.push(u.clone());
-            }
-        }
-    }
+    rc_relay::tls::learn_all(own_relays.iter().flatten());
     let policy = rc_node::policy::DoctorPolicy::mobile();
     let pub_urls = if policy.include_public_relays {
         net_util::public_relays()
     } else {
         Vec::new()
     };
-    let mut all_probe_urls = own_flat.clone();
-    for u in &pub_urls {
-        if !all_probe_urls.contains(u) {
-            all_probe_urls.push(u.clone());
-        }
-    }
+    let all_probe_urls = probes::probe_urls(&own_relays, &pub_urls);
 
     let (dns_anomaly, net_report) = tokio::join!(
-        check_dns_anomaly(&all_probe_urls),
-        run_iroh_net_report(&all_probe_urls),
+        probes::check_dns_anomaly(&all_probe_urls),
+        probes::net_report(&all_probe_urls, rc_relay::tls::ca(), false),
     );
 
     // Per-own-relay concurrent follow-up: HTTPS `/ping` if missed, plus dedicated QAD
@@ -162,32 +140,23 @@ pub async fn diagnose(env: AndroidNetInfo, own_relays: Vec<Vec<RelayUrl>>) -> Do
             continue;
         }
         let label = group.first().map(clean_relay_label).unwrap_or_default();
-        let (mut https_ms, mut qad_v4_ms, mut qad_v6_ms) = (None, None, None);
+        let mut timings = RelayTimings::default();
         if let Some(rep) = &net_report {
-            for (probe, url, dur) in rep.relay_latency.iter() {
-                if group.contains(url) {
-                    let ms = dur.as_millis().max(1) as u64;
-                    match probe {
-                        Probe::Https => https_ms = Some(https_ms.map_or(ms, |old: u64| old.min(ms))),
-                        Probe::QadIpv4 => qad_v4_ms = Some(qad_v4_ms.map_or(ms, |old: u64| old.min(ms))),
-                        Probe::QadIpv6 => qad_v6_ms = Some(qad_v6_ms.map_or(ms, |old: u64| old.min(ms))),
-                        _ => {}
-                    }
-                }
-            }
+            timings.observe(rep, group);
         }
         let group_owned = group.clone();
         own_handles.push(tokio::spawn(async move {
-            let need_inspect = https_ms.is_none() || (qad_v4_ms.is_none() && qad_v6_ms.is_none());
-            let (is_lan_relay, has_ipv4, has_ipv6) = if need_inspect {
-                inspect_relay_group_addrs(&group_owned).await
+            let mut https_ms = timings.https_ms;
+            let need_qad_recheck = timings.qad_v4_ms.is_none() && timings.qad_v6_ms.is_none();
+            let (is_lan_relay, has_ipv4, has_ipv6) = if https_ms.is_none() || need_qad_recheck {
+                probes::inspect_relay_group_addrs(&group_owned).await
             } else {
                 (false, true, false)
             };
 
             let mut https_err = None;
             if https_ms.is_none() {
-                match probe_own_relay_https(&group_owned).await {
+                match probes::probe_https(&group_owned, rc_relay::tls::ca()).await {
                     Ok(ms) => https_ms = Some(ms),
                     Err(e) => {
                         if !has_ipv4 && has_ipv6 && !local_has_v6 {
@@ -195,37 +164,26 @@ pub async fn diagnose(env: AndroidNetInfo, own_relays: Vec<Vec<RelayUrl>>) -> Do
                                 "该中转域名仅解析到 IPv6，但手机当前网络无公网 IPv6".into(),
                             );
                         } else {
-                            https_err = Some(e);
+                            https_err = Some(probe_error(e));
                         }
                     }
                 }
             }
 
             if https_ms.is_some()
-                && qad_v4_ms.is_none()
-                && qad_v6_ms.is_none()
+                && need_qad_recheck
                 && !is_lan_relay
                 && all_probe_urls_len > group_owned.len()
-                && let Some(sub_rep) = run_iroh_net_report(&group_owned).await
+                && let Some(sub_rep) = probes::net_report(&group_owned, rc_relay::tls::ca(), false).await
             {
-                for (probe, url, dur) in sub_rep.relay_latency.iter() {
-                    if group_owned.contains(url) {
-                        let ms = dur.as_millis().max(1) as u64;
-                        match probe {
-                            Probe::QadIpv4 => {
-                                qad_v4_ms = Some(qad_v4_ms.map_or(ms, |old: u64| old.min(ms)));
-                            }
-                            Probe::QadIpv6 => {
-                                qad_v6_ms = Some(qad_v6_ms.map_or(ms, |old: u64| old.min(ms)));
-                            }
-                            _ => {}
-                        }
-                    }
-                }
+                timings.observe(&sub_rep, &group_owned);
             }
 
             let ws_upgrade_err = if https_ms.is_some() {
-                probe_own_relay_ws_upgrade(&group_owned).await.err()
+                probes::probe_ws_upgrade(&group_owned, rc_relay::tls::ca())
+                    .await
+                    .err()
+                    .map(probe_error)
             } else {
                 None
             };
@@ -233,8 +191,8 @@ pub async fn diagnose(env: AndroidNetInfo, own_relays: Vec<Vec<RelayUrl>>) -> Do
             OwnRelayProbe {
                 label,
                 https_ms,
-                qad_v4_ms,
-                qad_v6_ms,
+                qad_v4_ms: timings.qad_v4_ms,
+                qad_v6_ms: timings.qad_v6_ms,
                 https_err,
                 ws_upgrade_err,
                 is_lan_relay,
@@ -839,377 +797,16 @@ fn format_plain_text(
     out
 }
 
-async fn run_iroh_net_report(urls: &[RelayUrl]) -> Option<IrohNetReport> {
-    if urls.is_empty() {
-        return None;
-    }
-    let map = RelayMap::from_iter(urls.iter().cloned().map(RelayConfig::from));
-    let builder = Endpoint::builder(presets::Minimal)
-        .relay_mode(RelayMode::Custom(map))
-        .ca_tls_config(rc_relay::tls::ca());
-    let ep = tokio::time::timeout(Duration::from_secs(3), builder.bind())
-        .await
-        .ok()?
-        .ok()?;
-    let report = tokio::time::timeout(Duration::from_secs(7), ep.net_report().initialized())
-        .await
-        .ok();
-    let _ = tokio::time::timeout(Duration::from_secs(1), ep.close()).await;
-    report
-}
-
-fn build_https_probe_client(
-    pinned: Option<(&str, std::net::SocketAddr)>,
-) -> Result<reqwest::Client, String> {
-    let tls = rc_relay::tls::ca()
-        .client_config(iroh_relay::tls::default_provider())
-        .map_err(|e| format!("{e}"))?;
-    let mut builder = reqwest::Client::builder()
-        .tls_backend_preconfigured(tls)
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(4));
-    if let Some((host, addr)) = pinned {
-        builder = builder.resolve(host, addr);
-    }
-    builder.build().map_err(|e| format!("{e:#}"))
-}
-
-async fn probe_one_https_target(
-    client: reqwest::Client,
-    target: String,
-) -> Result<u64, (String, bool)> {
-    let t0 = Instant::now();
-    match client.get(&target).send().await {
-        Ok(resp) if resp.status().is_success() => Ok(t0.elapsed().as_millis().max(1) as u64),
-        Ok(resp) => Err((format!("HTTP {}", resp.status().as_u16()), false)),
-        Err(e) => {
-            let chain = error_chain_lower(&e);
-            let is_unreach = is_net_unreachable(&chain);
-            Err((classify_reqwest_error(&e), is_unreach))
-        }
-    }
-}
-
-fn build_ws_upgrade_client(
-    pinned: Option<(&str, std::net::SocketAddr)>,
-) -> Result<reqwest::Client, String> {
-    let tls = rc_relay::tls::ca()
-        .client_config(iroh_relay::tls::default_provider())
-        .map_err(|e| format!("{e}"))?;
-    let mut builder = reqwest::Client::builder()
-        .tls_backend_preconfigured(tls)
-        .http1_only()
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(4));
-    if let Some((host, addr)) = pinned {
-        builder = builder.resolve(host, addr);
-    }
-    builder.build().map_err(|e| format!("{e:#}"))
-}
-
-async fn probe_one_ws_upgrade(client: reqwest::Client, target: String) -> Result<(), String> {
-    let resp = client
-        .get(&target)
-        .header("Connection", "Upgrade")
-        .header("Upgrade", "websocket")
-        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
-        .header("Sec-WebSocket-Version", "13")
-        .header("Sec-WebSocket-Protocol", "iroh-relay-v2, iroh-relay-v1")
-        .send()
-        .await
-        .map_err(|e| classify_reqwest_error(&e))?;
-    let status = resp.status().as_u16();
-    if status == 101 {
-        Ok(())
-    } else {
-        Err(format!("/relay 返回 HTTP {status}（期望 101 WebSocket 升级）"))
-    }
-}
-
-async fn probe_own_relay_ws_upgrade(urls: &[RelayUrl]) -> Result<(), String> {
-    let default_client = build_ws_upgrade_client(None)?;
-    let mut last_err = String::new();
-    for u in urls {
-        let base = u.to_string();
-        let base = base.split_once('?').map_or(base.as_str(), |(b, _)| b);
-        let target = format!("{}/relay", base.trim_end_matches('/'));
-
-        if let Some(host) = u.host_str().map(|h| h.trim_end_matches('.'))
-            && host.parse::<Ipv4Addr>().is_err()
-            && host.trim_matches(['[', ']']).parse::<Ipv6Addr>().is_err()
-        {
-            let port = u.port().unwrap_or(443);
-            if let Ok(Ok(addrs)) =
-                tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host((host, port)))
-                    .await
-            {
-                let mut v4 = None;
-                let mut v6 = None;
-                for a in addrs {
-                    if a.is_ipv4() && v4.is_none() {
-                        v4 = Some(a);
-                    } else if a.is_ipv6() && v6.is_none() {
-                        v6 = Some(a);
-                    }
-                }
-                if let (Some(a4), Some(a6)) = (v4, v6) {
-                    let mut set = tokio::task::JoinSet::new();
-                    for addr in [a6, a4] {
-                        if let Ok(c) = build_ws_upgrade_client(Some((host, addr))) {
-                            let t = target.clone();
-                            set.spawn(async move { probe_one_ws_upgrade(c, t).await });
-                        }
-                    }
-                    let mut best_err: Option<String> = None;
-                    while let Some(res) = set.join_next().await {
-                        match res {
-                            Ok(Ok(())) => {
-                                set.abort_all();
-                                return Ok(());
-                            }
-                            Ok(Err(e)) => {
-                                if best_err.is_none() || e.contains("HTTP ") {
-                                    best_err = Some(e);
-                                }
-                            }
-                            Err(_) => {}
-                        }
-                    }
-                    if let Some(e) = best_err {
-                        last_err = e;
-                        continue;
-                    }
-                }
-            }
-        }
-
-        match probe_one_ws_upgrade(default_client.clone(), target).await {
-            Ok(()) => return Ok(()),
-            Err(e) => last_err = e,
-        }
-    }
-    Err(last_err)
-}
-
-async fn probe_own_relay_https(urls: &[RelayUrl]) -> Result<u64, String> {
-    let default_client = build_https_probe_client(None)?;
-    let mut last_err = String::new();
-    for u in urls {
-        let mut target = u.to_string();
-        if let Some((base, q)) = target.split_once('?') {
-            target = format!("{}/ping?{q}", base.trim_end_matches('/'));
-        } else {
-            target = format!("{}/ping", target.trim_end_matches('/'));
-        }
-
-        // For dual-stack domains, race IPv6 and IPv4 concurrently so a broken or
-        // blackholed address family cannot consume the whole connect timeout.
-        if let Some(host) = u.host_str().map(|h| h.trim_end_matches('.'))
-            && host.parse::<Ipv4Addr>().is_err()
-            && host.trim_matches(['[', ']']).parse::<Ipv6Addr>().is_err()
-        {
-            let port = u.port().unwrap_or(443);
-            if let Ok(Ok(addrs)) =
-                tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host((host, port)))
-                    .await
-            {
-                let mut v4 = None;
-                let mut v6 = None;
-                for a in addrs {
-                    if a.is_ipv4() && v4.is_none() {
-                        v4 = Some(a);
-                    } else if a.is_ipv6() && v6.is_none() {
-                        v6 = Some(a);
-                    }
-                }
-                if let (Some(a4), Some(a6)) = (v4, v6) {
-                    let mut set = tokio::task::JoinSet::new();
-                    for addr in [a6, a4] {
-                        if let Ok(c) = build_https_probe_client(Some((host, addr))) {
-                            let t = target.clone();
-                            set.spawn(async move { probe_one_https_target(c, t).await });
-                        }
-                    }
-                    let mut best_err: Option<(String, bool)> = None;
-                    while let Some(res) = set.join_next().await {
-                        match res {
-                            Ok(Ok(ms)) => {
-                                set.abort_all();
-                                return Ok(ms);
-                            }
-                            Ok(Err((msg, is_unreach))) => {
-                                if best_err
-                                    .as_ref()
-                                    .is_none_or(|(_, prev_unreach)| *prev_unreach && !is_unreach)
-                                {
-                                    best_err = Some((msg, is_unreach));
-                                }
-                            }
-                            Err(_) => {}
-                        }
-                    }
-                    if let Some((msg, _)) = best_err {
-                        last_err = msg;
-                        continue;
-                    }
-                }
-            }
-        }
-
-        match probe_one_https_target(default_client.clone(), target).await {
-            Ok(ms) => return Ok(ms),
-            Err((msg, _)) => last_err = msg,
-        }
-    }
-    Err(last_err)
-}
-
-fn error_chain_parts(e: &dyn std::error::Error) -> Vec<String> {
-    let mut parts = vec![e.to_string()];
-    let mut cur = e.source();
-    while let Some(src) = cur {
-        parts.push(src.to_string());
-        cur = src.source();
-    }
-    parts
-}
-
-fn error_chain_lower(e: &dyn std::error::Error) -> String {
-    error_chain_parts(e).join(": ").to_ascii_lowercase()
-}
-
-fn is_net_unreachable(s: &str) -> bool {
-    s.contains("network is unreachable")
-        || s.contains("no route to host")
-        || s.contains("10051")
-        || s.contains("10065")
-        || s.contains("enetunreach")
-        || s.contains("ehostunreach")
-}
-
-fn classify_reqwest_error(e: &reqwest::Error) -> String {
-    let parts = error_chain_parts(e);
-    let s = parts.join(": ").to_ascii_lowercase();
-    if e.is_timeout() || s.contains("timed out") {
-        "连接超时（检查服务器 7843/TCP 防火墙或网络）".into()
-    } else if s.contains("dns")
-        || s.contains("failed to lookup")
-        || s.contains("no such host")
-        || s.contains("no address associated")
-        || s.contains("name or service not known")
-        || s.contains("nodename nor servname")
-        || s.contains("temporary failure in name resolution")
-        || s.contains("11001")
-    {
-        "域名无法解析（检查 DNS 或域名记录）".into()
-    } else if s.contains("certificate")
-        || s.contains("tls")
-        || s.contains("handshake")
-        || s.contains("unknownissuer")
-        || s.contains("badcert")
-        || s.contains("invalidpeer")
-    {
-        "TLS 证书校验失败（中转码可能已过期，建议重新粘贴）".into()
-    } else if s.contains("refused") || s.contains("10061") || s.contains("econnrefused") {
-        "端口拒绝连接（检查 rc-relay 服务与 7843/TCP 端口）".into()
-    } else if is_net_unreachable(&s) {
-        "网络不可达（检查网络连接或路由）".into()
-    } else {
-        parts.last().cloned().unwrap_or_else(|| format!("{e:#}"))
-    }
-}
-
-/// Inspects resolved addresses of a relay group: returns `(is_lan_relay, has_ipv4, has_ipv6)`.
-async fn inspect_relay_group_addrs(urls: &[RelayUrl]) -> (bool, bool, bool) {
-    let mut saw_any = false;
-    let mut all_lan = true;
-    let mut has_v4 = false;
-    let mut has_v6 = false;
-    let mut check_ip = |ip: IpAddr| {
-        saw_any = true;
-        match ip {
-            IpAddr::V4(v4) => {
-                has_v4 = true;
-                if !(v4.is_private() || v4.is_loopback() || v4.is_link_local()) {
-                    all_lan = false;
-                }
-            }
-            IpAddr::V6(v6) => {
-                has_v6 = true;
-                let is_ula = (v6.segments()[0] & 0xfe00) == 0xfc00;
-                let is_ll = (v6.segments()[0] & 0xffc0) == 0xfe80;
-                if !(is_ula || is_ll || v6.is_loopback()) {
-                    all_lan = false;
-                }
-            }
-        }
-    };
-    for u in urls {
-        let Some(host) = u.host_str() else { continue };
-        let host = host.trim_end_matches('.');
-        if let Ok(v4) = host.parse::<Ipv4Addr>() {
-            check_ip(IpAddr::V4(v4));
-            continue;
-        }
-        if let Ok(v6) = host.trim_matches(['[', ']']).parse::<Ipv6Addr>() {
-            check_ip(IpAddr::V6(v6));
-            continue;
-        }
-        let port = u.port().unwrap_or(443);
-        if let Ok(Ok(addrs)) =
-            tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host((host, port))).await
-        {
-            for a in addrs {
-                check_ip(a.ip());
-            }
-        }
-    }
-    (saw_any && all_lan, has_v4, has_v6)
-}
-
-async fn check_dns_anomaly(urls: &[RelayUrl]) -> Option<DnsAnomaly> {
-    let mut first_sinkhole: Option<DnsAnomaly> = None;
-    for (host, port) in rc_net::net::doctor_dns_targets(urls) {
-        if let Ok(Ok(addrs)) =
-            tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host((host, port))).await
-        {
-            for addr in addrs {
-                if let IpAddr::V4(ip) = addr.ip()
-                    && is_fake_ip(ip)
-                {
-                    return Some(DnsAnomaly::FakeIp {
-                        host: host.to_string(),
-                        ip,
-                    });
-                }
-                if first_sinkhole.is_none() && is_sinkhole_ip(addr.ip()) {
-                    first_sinkhole = Some(DnsAnomaly::Sinkhole {
-                        host: host.to_string(),
-                        ip: addr.ip(),
-                    });
-                }
-            }
-        }
-    }
-    first_sinkhole
-}
-
-fn is_fake_ip(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    o[0] == 198 && (o[1] == 18 || o[1] == 19)
-}
-
-fn is_cgnat_v4(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    o[0] == 100 && (o[1] & 0xc0) == 64
-}
-
-fn is_sinkhole_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_unspecified() || v4.is_loopback(),
-        IpAddr::V6(v6) => v6.is_unspecified() || v6.is_loopback(),
+fn probe_error(error: ProbeError) -> String {
+    match error {
+        ProbeError::Timeout => "连接超时（检查服务器 7843/TCP 防火墙或网络）".into(),
+        ProbeError::Dns => "域名无法解析（检查 DNS 或域名记录）".into(),
+        ProbeError::Tls => "TLS 证书校验失败（中转码可能已过期，建议重新粘贴）".into(),
+        ProbeError::Refused => "端口拒绝连接（检查 rc-relay 服务与 7843/TCP 端口）".into(),
+        ProbeError::Unreachable => "网络不可达（检查网络连接或路由）".into(),
+        ProbeError::Http(status) => format!("HTTP {status}"),
+        ProbeError::Upgrade(status) => format!("/relay 返回 HTTP {status}（期望 101 WebSocket 升级）"),
+        ProbeError::Other(message) => message,
     }
 }
 
@@ -1236,7 +833,16 @@ fn format_rtt(ms: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::net::IpAddr;
+
     use super::*;
+
+    #[test]
+    fn mobile_labels_omit_port_query_and_public_suffix() {
+        let url: RelayUrl = "https://aps1-1.relay.n0.iroh.link.:7843/?rc-cert=test".parse().unwrap();
+        assert_eq!(clean_relay_label(&url), "aps1-1.relay.n0.iroh.link");
+        assert_eq!(short_public_relay_name(&url), "aps1-1");
+    }
 
     fn sample_env(transport: &str) -> AndroidNetInfo {
         AndroidNetInfo {
@@ -1400,7 +1006,8 @@ mod tests {
             .build()
             .unwrap();
         let err = rt
-            .block_on(probe_own_relay_https(&[url]))
+            .block_on(probes::probe_https(&[url], rc_relay::tls::ca()))
+            .map_err(probe_error)
             .expect_err("closed port must fail");
         assert!(
             err.contains("端口拒绝连接"),
