@@ -386,7 +386,7 @@ fn acquire_update_lock() -> Result<UpdateLock> {
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc != 0 {
         let err = io::Error::last_os_error();
-        if matches!(err.raw_os_error(), Some(libc::EWOULDBLOCK) | Some(libc::EAGAIN)) {
+        if err.kind() == io::ErrorKind::WouldBlock {
             bail!(
                 "{}",
                 crate::i18n::tr("已有另一个更新任务正在进行，请稍后重试", "Another update is already in progress")
