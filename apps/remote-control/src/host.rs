@@ -387,6 +387,17 @@ fn handoff_before_close(sh: &PipeShared, privacy: &crate::privacy::PrivacyContro
     anyhow::bail!("没有可安全切换的虚拟屏，已保留当前屏 / No safe replacement; current display kept")
 }
 
+#[cfg(windows)]
+fn uncovered_screen(sh: &PipeShared) -> Option<crate::proto::MonitorDesc> {
+    if sh.target_window.load(Ordering::Acquire) != 0 || sh.no_display.load(Ordering::Relaxed)
+        || sh.monitors.requires_exact_output() || crate::monitors::switch_pending(&sh.monitors)
+    {
+        return None;
+    }
+    let Msg::Monitors { list, current } = crate::monitors::message(&sh.monitors) else { return None };
+    list.get(current as usize).cloned()
+}
+
 fn during_private_display_change<T>(conn: &Connection, sh: &PipeShared, privacy: &crate::privacy::PrivacyController,
     vd: Option<&VirtualDisplayManager>, change: impl FnOnce() -> T) -> T {
     let blocked = (privacy.is_active() && sh.monitors.requires_exact_output() && sh.output.block())
@@ -1878,14 +1889,32 @@ async fn control_loop(
                 let previous = if on && sh.output.permits(generation) && !privacy.is_active() {
                     sh.uncovered_output().map(|screen| (crate::privacy::cover_gen(), screen))
                 } else { None };
-                sh.output.block();
+                let acquired = sh.output.block();
+                if cfg!(windows) && !acquired { break Err(crate::monitors::DisplayUnavailable.into()); }
                 sh.notify_wake();
                 sh.wake_win_watch();
                 let p = privacy.clone();
                 let cid = peer_id.to_string();
                 let pname = peer_name.to_string();
                 if on {
-                    let res = tokio::task::spawn_blocking(move || p.enable(&cid, &pname, preferred_spec, crate::privacy::PrivacyRequest::Manual, || close_detached_for_privacy(session_id))).await;
+                    #[cfg(windows)]
+                    let state = sh.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        #[cfg(windows)]
+                        let previous = if !p.is_active() {
+                            uncovered_screen(&state).zip(crate::desktop::follow().ok())
+                        } else { None };
+                        let result = p.enable(&cid, &pname, preferred_spec, crate::privacy::PrivacyRequest::Manual,
+                            || close_detached_for_privacy(session_id));
+                        #[cfg(windows)]
+                        if let Err(e) = &result && let Some((before, desktop)) = previous {
+                            p.resume_failed_enable(e, &state.output, generation | 1, &before, || {
+                                if crate::desktop::follow().ok()? != desktop || uncovered_screen(&state)? != before { return None; }
+                                crate::monitors::observe_now(&state.monitors).into_iter().find(|m| m.id == before.id)
+                            });
+                        }
+                        result
+                    }).await;
                     match res {
                         Ok(Ok(None)) => {
                             sh.output.resume();

@@ -262,15 +262,12 @@ pub fn session_username(session_id: u32) -> Option<String> {
     }
 }
 
-/// Whether this process runs inside RDP or any active Windows RDP session
-/// (`WTSActive` + `WTSClientProtocolType == 2`) currently occupies the host.
+/// An active Windows RDP session (`WTSActive` and protocol 2) occupies the host.
+/// A disconnected session may still report `SM_REMOTESESSION` in its processes.
 pub fn active_rdp_session() -> bool {
     use windows::Win32::System::RemoteDesktop::{
         WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW, WTSActive, WTSEnumerateSessionsW, WTSFreeMemory,
     };
-    if in_rdp_session() {
-        return true;
-    }
     unsafe {
         let mut ptr: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
         let mut count = 0u32;

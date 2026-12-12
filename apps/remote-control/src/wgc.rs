@@ -40,7 +40,7 @@ use windows::{
                 ID3D11Device1, ID3D11Texture2D,
             },
             Dxgi::{
-                Common::DXGI_FORMAT_R16G16B16A16_FLOAT, CreateDXGIFactory1, DXGI_SHARED_RESOURCE_READ,
+                Common::DXGI_FORMAT_R16G16B16A16_FLOAT, CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, DXGI_SHARED_RESOURCE_READ,
                 DXGI_SHARED_RESOURCE_WRITE, IDXGIDevice, IDXGIFactory1, IDXGIKeyedMutex, IDXGIOutput1,
                 IDXGIResource1,
             },
@@ -326,10 +326,15 @@ fn find_output(device: &str, gpu: &mut Option<Gpu>) -> Result<IDXGIOutput1> {
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
         let mut i = 0;
-        while let Ok(adapter) = factory.EnumAdapters1(i) {
+        loop {
+            let adapter = factory.EnumAdapters1(i).with_context(|| format!("finding display {device}"))?;
             i += 1;
             let mut j = 0;
-            while let Ok(output) = adapter.EnumOutputs(j) {
+            loop {
+                let output = match adapter.EnumOutputs(j) {
+                    Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                    output => output?,
+                };
                 j += 1;
                 let output: IDXGIOutput1 = output.cast()?;
                 if crate::capture::device_name(&output)? == device {
@@ -347,7 +352,6 @@ fn find_output(device: &str, gpu: &mut Option<Gpu>) -> Result<IDXGIOutput1> {
             }
         }
     }
-    bail!("no display {device}")
 }
 
 /// Starts WGC on `target`: a display (`\\.\DISPLAY1`) or `window:<hwnd>|<display>`.
@@ -410,7 +414,11 @@ pub fn serve(first: &str) -> Result<()> {
     // stdout carries the frames.
     crate::stats::QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
     let _boost = crate::pipeline::StreamingBoost::enter();
-    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.context("RoInitialize")?;
+    if let Err(e) = unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
+        let e = anyhow::Error::new(e).context("RoInitialize");
+        let _ = Msg::failed(&e).write(&mut std::io::stdout().lock());
+        return Err(e);
+    }
     let (cmd_tx, cmd_rx) = mpsc::channel::<AgentCmd>();
     std::thread::spawn(move || {
         for line in BufReader::new(std::io::stdin()).lines().map_while(Result::ok) {
@@ -720,7 +728,7 @@ impl Agent {
         let first = match self.rx.recv_timeout(Duration::from_millis(timeout_ms as u64)) {
             Ok(m) => m,
             Err(RecvTimeoutError::Timeout) => return Ok(Grab::Timeout),
-            Err(RecvTimeoutError::Disconnected) => return Err(anyhow!("the capture agent ended")),
+            Err(RecvTimeoutError::Disconnected) => return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)).context("WGC agent ended"),
         };
         let msgs: Vec<Msg> = std::iter::once(first).chain(self.rx.try_iter()).collect();
         if let Some(m) = msgs.iter().find(|m| m.kind == FAILED) { return Err(m.failure()); }

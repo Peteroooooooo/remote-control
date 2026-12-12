@@ -158,6 +158,15 @@ pub(crate) struct Inner {
     grace_gen: AtomicU64,
 }
 
+#[derive(Debug)]
+struct PrivacyUnavailable(&'static str);
+
+impl std::error::Error for PrivacyUnavailable {}
+
+impl std::fmt::Display for PrivacyUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.0) }
+}
+
 #[derive(Clone)]
 pub struct PrivacyController {
     inner: Arc<Inner>,
@@ -340,6 +349,15 @@ impl PrivacyController {
         true
     }
 
+    // A rollback or a rejected owner is not evidence that the old capture is still authorized.
+    pub(crate) fn resume_failed_enable(&self, err: &anyhow::Error, fence: &crate::video_tx::OutputFence,
+        blocked: u64, before: &crate::proto::MonitorDesc, observe: impl FnOnce() -> Option<crate::proto::MonitorDesc>) {
+        if err.is::<PrivacyUnavailable>() && let Ok(_op) = self.inner.op_lock.try_lock() && !self.is_active() {
+            // A recycled GDI name alone does not identify the original physical monitor.
+            fence.resume_verified(blocked, !before.id.is_empty() && before.id != before.name && observe().as_ref() == Some(before));
+        }
+    }
+
     /// Turns privacy screen ON: ensures 1 SudoVDA virtual display exists, saves
     /// the physical display layout + desktop icons + recovery marker, disables
     /// all physical display paths via `SetDisplayConfig`, and blocks local input.
@@ -414,19 +432,13 @@ impl PrivacyController {
             return Err(anyhow!("{}: {e:#}", restore_incomplete()));
         }
         let Some(vd) = &self.inner.vdisplay else {
-            bail!(
-                "{}",
-                tr("当前模式不支持虚拟屏与隐私屏", "Virtual display manager is unavailable in this mode")
-            );
+            bail!(PrivacyUnavailable(tr("当前模式不支持虚拟屏与隐私屏", "Virtual display manager is unavailable in this mode")));
         };
         if vd.driver_state(true) != DriverState::Installed {
-            bail!(
-                "{}",
-                tr(
-                    "需要先安装虚拟屏驱动（SudoVDA）才能开启隐私屏",
-                    "Install the virtual display driver (SudoVDA) first to enable privacy screen",
-                )
-            );
+            bail!(PrivacyUnavailable(tr(
+                "需要先安装虚拟屏驱动（SudoVDA）才能开启隐私屏",
+                "Install the virtual display driver (SudoVDA) first to enable privacy screen",
+            )));
         }
 
         // Query the current input desktop, before closing any existing windows.

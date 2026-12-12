@@ -21,7 +21,7 @@ use windows::{
                     DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180,
                     DXGI_MODE_ROTATION_ROTATE270,
                 },
-                CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput1,
+                CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, IDXGIFactory1, IDXGIOutput1,
             },
             Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW},
         },
@@ -326,21 +326,28 @@ fn is_attaching_unregistered_output(
 
 /// Displays attached to the desktop: physical displays first (left-to-right),
 /// followed by our managed virtual displays ordered by slot.
-fn enumerate(vdisp: Option<&VirtualDisplayManager>) -> Result<Vec<Found>> {
-    let paths = vdisplay::list_active_paths_result();
+fn enumerate(vdisp: Option<&VirtualDisplayManager>) -> Result<(Vec<Found>, Vec<ActivePath>)> {
+    let paths = vdisplay::active_path_snapshot();
     let vlist = vdisp.map(|m| match &paths {
-        Ok(paths) => m.list_live_with_paths(paths),
+        Ok((paths, _)) => m.list_live_with_paths(paths),
         Err(_) => m.list(),
     }).unwrap_or_default();
-    let paths = paths.unwrap_or_default();
     let attaching_names = vdisp.map(|m| m.attaching_device_names()).unwrap_or_default();
     let mut found = Vec::new();
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
         let mut i = 0;
-        while let Ok(adapter) = factory.EnumAdapters1(i) {
+        loop {
+            let adapter = match factory.EnumAdapters1(i) {
+                Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                adapter => adapter?,
+            };
             let mut j = 0;
-            while let Ok(output) = adapter.EnumOutputs(j) {
+            loop {
+                let output = match adapter.EnumOutputs(j) {
+                    Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                    output => output?,
+                };
                 let d = output.GetDesc()?;
                 let r = d.DesktopCoordinates;
                 let len = d
@@ -359,7 +366,7 @@ fn enumerate(vdisp: Option<&VirtualDisplayManager>) -> Result<Vec<Found>> {
                         continue;
                     }
                     let queried_hz = query_refresh_hz(&name);
-                    let path = ActivePath::unique(&paths, &name);
+                    let path = paths.as_ref().ok().and_then(|(p, _)| ActivePath::unique(p, &name));
                     let physical_id = if vd.is_none() { path.and_then(ActivePath::physical_id) } else { None };
                     let (dpi_percent, dpi_min_percent, dpi_max_percent) = path
                         .filter(|_| vd.is_some() || physical_id.is_some()).and_then(ActivePath::dpi).unwrap_or_default();
@@ -415,33 +422,50 @@ fn enumerate(vdisp: Option<&VirtualDisplayManager>) -> Result<Vec<Found>> {
             f.desc.y,
         )
     });
-    Ok(found)
+    let paths = if found.is_empty() {
+        // Only a confirmed empty desktop can wait indefinitely for a display.
+        let (active, has_output) = paths?;
+        if !attaching_names.is_empty() || has_output {
+            bail!("Active display is not available in DXGI");
+        }
+        active
+    } else {
+        paths.unwrap_or_default().0
+    };
+    Ok((found, paths))
 }
 
-/// The display to stream:
-/// 1. `wanted_id` (matching `m.id` or `m.name`) if present
-/// 2. Primary physical display
-/// 3. First physical display
-/// 4. Primary virtual display
-/// 5. First virtual display
-/// The bool is true when `wanted_id` was set and is no longer present.
-fn choose(list: &[MonitorDesc], wanted_id: Option<&str>) -> Option<(usize, bool)> {
+/// Explicit targets win. The bool marks a missing request, not a change of default.
+fn choose(list: &[MonitorDesc], wanted_id: Option<&str>, paths: &[ActivePath]) -> Option<(usize, bool)> {
     if let Some(w) = wanted_id
         && let Some(i) = list.iter().position(|m| m.id == w || m.name == w)
     {
         return Some((i, false));
     }
-    let i = list
-        .iter()
-        .position(|m| !m.is_virtual && m.primary)
-        .or_else(|| list.iter().position(|m| !m.is_virtual))
-        .or_else(|| list.iter().position(|m| m.primary))
-        .unwrap_or(0);
-    (!list.is_empty()).then_some((i, wanted_id.is_some()))
+    // DXGI can keep a forced headless output marked primary alongside a real managed screen.
+    let placeholder = |m: &MonitorDesc| ActivePath::unique(paths, &m.name).map(|p| p.placeholder);
+    let ready = |m: &MonitorDesc| m.is_virtual && m.width > 0 && m.height > 0 && placeholder(m) == Some(false);
+    let has_virtual = list.iter().any(ready);
+    let (i, _) = list.iter().enumerate().min_by_key(|(_, m)| {
+        let defer = has_virtual && if m.is_virtual { !ready(m) } else { placeholder(m) == Some(true) };
+        (defer, m.is_virtual, !m.primary)
+    })?;
+    Some((i, wanted_id.is_some()))
 }
 
 /// The error when the desktop has no display at all (see `PipeShared::no_display`).
 pub const NO_DISPLAY: &str = "no display attached to the desktop";
+
+#[derive(Debug)]
+pub struct NoDisplay;
+
+impl std::fmt::Display for NoDisplay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(NO_DISPLAY)
+    }
+}
+
+impl std::error::Error for NoDisplay {}
 
 pub fn set_vdisplay_manager(sel: &Selection, mgr: Option<VirtualDisplayManager>) {
     sel.0.lock().unwrap().vdisp = mgr;
@@ -459,7 +483,7 @@ pub fn set_wanted_id(sel: &Selection, id: Option<String>, trigger_switch: bool) 
 /// Probes current displays without changing the Windows topology.
 pub fn probe(sel: &Selection) -> Vec<MonitorDesc> {
     let vdisp = sel.0.lock().unwrap().vdisp.clone();
-    let Ok(found) = enumerate(vdisp.as_ref()) else {
+    let Ok((found, _)) = enumerate(vdisp.as_ref()) else {
         return Vec::new();
     };
     let list: Vec<MonitorDesc> = found.into_iter().map(|f| f.desc).collect();
@@ -480,7 +504,9 @@ pub fn probe(sel: &Selection) -> Vec<MonitorDesc> {
 /// display) and triggers a capture reopen whenever the display list or active
 /// selection changed.
 pub fn refresh_after_change(sel: &Selection) -> Msg {
-    apply_refreshed_list(sel, observe_now(sel))
+    let vdisp = sel.0.lock().unwrap().vdisp.clone();
+    let (found, paths) = enumerate(vdisp.as_ref()).unwrap_or_default();
+    apply_refreshed_list(sel, &paths, found.into_iter().map(|f| f.desc).collect())
 }
 
 /// Unfiltered live observation for the initial private capture eligibility check.
@@ -488,11 +514,11 @@ pub fn refresh_after_change(sel: &Selection) -> Msg {
 pub(crate) fn observe_now(sel: &Selection) -> Vec<MonitorDesc> {
     let vdisp = sel.0.lock().unwrap().vdisp.clone();
     enumerate(vdisp.as_ref())
-        .map(|f| f.into_iter().map(|x| x.desc).collect())
+        .map(|(found, _)| found.into_iter().map(|f| f.desc).collect())
         .unwrap_or_default()
 }
 
-fn apply_refreshed_list(sel: &Selection, list: Vec<MonitorDesc>) -> Msg {
+fn apply_refreshed_list(sel: &Selection, paths: &[ActivePath], list: Vec<MonitorDesc>) -> Msg {
     let mut s = sel.0.lock().unwrap();
     if !roster_allowed(s.private_id.is_some(), &list) {
         // Enumeration and driver naming may settle at different times. Keep the
@@ -506,7 +532,7 @@ fn apply_refreshed_list(sel: &Selection, list: Vec<MonitorDesc>) -> Msg {
     s.checked = Some(Instant::now());
     let selected = match s.private_id.as_deref() {
         Some(id) => private_index(&s.list, id).ok().map(|i| (i, false)),
-        None => choose(&s.list, s.wanted_id.as_deref()),
+        None => choose(&s.list, s.wanted_id.as_deref(), paths),
     };
     if let Some((idx, gone)) = selected {
         if gone && !sel.1 {
@@ -537,7 +563,7 @@ fn apply_refreshed_list(sel: &Selection, list: Vec<MonitorDesc>) -> Msg {
 /// when switching between monitors on the same GPU).
 pub fn open_with_gpu(sel: &Selection, cached_gpu: &mut Option<Gpu>) -> Result<(IDXGIOutput1, RECT, Option<Arc<AtomicBool>>)> {
     let vdisp = sel.0.lock().unwrap().vdisp.clone();
-    let found = enumerate(vdisp.as_ref())?;
+    let (found, paths) = enumerate(vdisp.as_ref())?;
     let list: Vec<MonitorDesc> = found.iter().map(|f| f.desc.clone()).collect();
     let mut s = sel.0.lock().unwrap();
     let private_id = s.private_id.clone();
@@ -546,14 +572,14 @@ pub fn open_with_gpu(sel: &Selection, cached_gpu: &mut Option<Gpu>) -> Result<(I
     } else if sel.1 {
         Some((pinned_index(&list, s.wanted_id.as_deref().unwrap_or(""))?, false))
     } else {
-        choose(&list, s.wanted_id.as_deref())
+        choose(&list, s.wanted_id.as_deref(), &paths)
     };
     let Some((i, gone)) = selected else {
         s.list.clear();
         s.current = 0;
         s.switch = false;
         s.checked = Some(Instant::now());
-        bail!("{NO_DISPLAY}");
+        return Err(NoDisplay.into());
     };
     if gone {
         log!(
@@ -778,7 +804,7 @@ pub fn should_reopen(sel: &Selection) -> bool {
     }
     // A clone can change CCD topology while leaving DXGI's display list unchanged.
     if let Some(name) = &verify_source && sel.verify_private_sibling_output(name).is_err() { return true; }
-    let Ok(found) = enumerate(vdisp.as_ref()) else { return verify_source.is_some() };
+    let Ok((found, _)) = enumerate(vdisp.as_ref()) else { return verify_source.is_some() };
     let s = sel.0.lock().unwrap();
     let changed = found.len() != s.list.len() || found.iter().zip(&s.list).any(|(f, m)| f.desc != *m);
     if changed {
@@ -884,11 +910,11 @@ mod tests {
         assert!(switch_pending(&sel));
         assert_eq!(sel.active_id().as_deref(), Some("A"));
         // Removing virtual display B keeps wanted_id = A intact.
-        let _ = apply_refreshed_list(&sel, vec![a.clone()]);
+        let _ = apply_refreshed_list(&sel, &[], vec![a.clone()]);
         assert_eq!(sel.active_id().as_deref(), Some("A"));
         assert_eq!(pinned_index(&[a.clone()], sel.active_id().as_deref().unwrap()).unwrap(), 0);
         // If the active display vanishes, wanted_id stays set so open_with_gpu fails with DisplayUnavailable.
-        let _ = apply_refreshed_list(&sel, vec![b.clone()]);
+        let _ = apply_refreshed_list(&sel, &[], vec![b.clone()]);
         assert_eq!(sel.active_id().as_deref(), Some("A"));
         assert!(pinned_index(&[b], sel.active_id().as_deref().unwrap()).is_err());
     }
@@ -898,7 +924,7 @@ mod tests {
         let sel = Selection::default();
         let a = vmon("DISPLAY2", "A", 1);
         let b = vmon("DISPLAY3", "B", 2);
-        apply_refreshed_list(&sel, vec![a, b]);
+        apply_refreshed_list(&sel, &[], vec![a, b]);
         sel.protect("A".into(), false);
         assert!(sel.switch_private_primary(1, |_, _, _| anyhow::bail!("topology busy")).is_err());
         assert_eq!(sel.active_id().as_deref(), Some("A"));
@@ -931,7 +957,7 @@ mod tests {
         assert!(!sel.is_detached());
         assert_eq!(private_index(&[other.clone(), target.clone()], "uuid-B").unwrap(), 1);
         assert!(private_index(&[target.clone(), physical.clone()], "uuid-B").is_err());
-        apply_refreshed_list(&sel, vec![other.clone(), physical]);
+        apply_refreshed_list(&sel, &[], vec![other.clone(), physical]);
         assert!(select(&sel, 0).is_err());
         set_wanted_id(&sel, Some(other.id.clone()), true);
         assert_eq!(sel.active_id().as_deref(), Some("uuid-B"));
@@ -940,7 +966,7 @@ mod tests {
         assert!(sel.requires_exact_output());
         sel.restore_privacy(|| Ok(())).unwrap();
         assert!(!sel.requires_exact_output());
-        apply_refreshed_list(&sel, vec![other, mon("P", 0, true)]);
+        apply_refreshed_list(&sel, &[], vec![other, mon("P", 0, true)]);
         assert!(select(&sel, 1).is_ok());
     }
 
@@ -965,13 +991,13 @@ mod tests {
         let first = vmon("V1", "target", 1);
         let second = vmon("V2", "sibling", 2);
         let mixed = vec![p.clone(), first.clone(), second.clone()];
-        apply_refreshed_list(&sel, mixed.clone());
+        apply_refreshed_list(&sel, &[], mixed.clone());
         sel.protect(first.id.clone(), false);
         assert!(snapshot(&sel).is_empty(), "ordinary menu must not cross the privacy boundary");
 
         let safe = vec![second.clone(), first.clone()];
-        apply_refreshed_list(&sel, safe.clone());
-        let transient = apply_refreshed_list(&sel, mixed.clone());
+        apply_refreshed_list(&sel, &[], safe.clone());
+        let transient = apply_refreshed_list(&sel, &[], mixed.clone());
         for m in [transient, message(&sel)] {
             assert!(matches!(m, Msg::Monitors { list, current: 1 } if list == safe));
         }
@@ -982,10 +1008,10 @@ mod tests {
         assert!(!roster_allowed(true, &mixed));
 
         let settled = vec![first, second, vmon("V3", "new", 3)];
-        assert!(matches!(apply_refreshed_list(&sel, settled.clone()),
+        assert!(matches!(apply_refreshed_list(&sel, &[], settled.clone()),
             Msg::Monitors { list, current: 0 } if list == settled));
         sel.restore_privacy(|| Ok(())).unwrap();
-        assert!(matches!(apply_refreshed_list(&sel, mixed.clone()),
+        assert!(matches!(apply_refreshed_list(&sel, &[], mixed.clone()),
             Msg::Monitors { list, .. } if list == mixed));
     }
 
@@ -1004,19 +1030,33 @@ mod tests {
     #[test]
     fn choose_wanted_then_primary() {
         let list = [mon("B", -1920, false), mon("A", 0, true), mon("C", 1920, false)];
-        assert_eq!(choose(&list, None), Some((1, false)));
-        assert_eq!(choose(&list, Some("C")), Some((2, false)));
-        assert_eq!(choose(&list, Some("gone")), Some((1, true)), "falls back to the primary");
+        assert_eq!(choose(&list, None, &[]), Some((1, false)));
+        assert_eq!(choose(&list, Some("C"), &[]), Some((2, false)));
+        assert_eq!(choose(&list, Some("gone"), &[]), Some((1, true)), "falls back to the primary");
         let no_primary = [mon("B", -1920, false), mon("C", 1920, false)];
-        assert_eq!(choose(&no_primary, None), Some((0, false)));
-        assert_eq!(choose(&[], Some("A")), None);
+        assert_eq!(choose(&no_primary, None, &[]), Some((0, false)));
+        assert_eq!(choose(&[], Some("A"), &[]), None);
 
         // Prefers physical primary over virtual, and first virtual when no physical exist.
         let mixed = [vmon("V1", "uuid-1", 1), mon("P1", 0, false)];
-        assert_eq!(choose(&mixed, None), Some((1, false)));
-        assert_eq!(choose(&mixed, Some("uuid-1")), Some((0, false)));
+        assert_eq!(choose(&mixed, None, &[]), Some((1, false)));
+        assert_eq!(choose(&mixed, Some("uuid-1"), &[]), Some((0, false)));
         let virt_only = [vmon("V1", "uuid-1", 1), vmon("V2", "uuid-2", 2)];
-        assert_eq!(choose(&virt_only, None), Some((0, false)));
+        assert_eq!(choose(&virt_only, None, &[]), Some((0, false)));
+    }
+
+    #[test]
+    fn issue11_headless_default_needs_a_live_managed_alternative() {
+        let mut list = [mon("P", 0, true), vmon("V", "uuid", 1)];
+        let mut paths = [ActivePath::default(), ActivePath::default()];
+        paths[0].device_name = "P".into();
+        paths[0].placeholder = true;
+        paths[1].device_name = "V".into();
+        assert_eq!(choose(&list, None, &paths), Some((1, false)));
+        assert_eq!(choose(&list, Some("P"), &paths), Some((0, false)));
+        assert_eq!(choose(&list, None, &paths[..1]), Some((0, false)));
+        list[1].width = 0;
+        assert_eq!(choose(&list, None, &paths), Some((0, false)));
     }
 
     #[test]
@@ -1042,7 +1082,7 @@ mod tests {
             s.switch = false;
         }
         // Closing V1 while staying on primary A must still request a capture reopen.
-        let msg = apply_refreshed_list(&sel, vec![mon("A", 0, true)]);
+        let msg = apply_refreshed_list(&sel, &[], vec![mon("A", 0, true)]);
         assert!(matches!(msg, Msg::Monitors { ref list, current: 0 } if list.len() == 1));
         assert!(switch_pending(&sel));
         assert!(should_reopen(&sel));
@@ -1050,7 +1090,7 @@ mod tests {
 
         // Identical list with no selection change should not trigger a spurious reopen.
         sel.0.lock().unwrap().switch = false;
-        let _ = apply_refreshed_list(&sel, vec![mon("A", 0, true)]);
+        let _ = apply_refreshed_list(&sel, &[], vec![mon("A", 0, true)]);
         assert!(!switch_pending(&sel));
 
         // Closing the currently streamed virtual display falls back to primary and reopens.
@@ -1061,7 +1101,7 @@ mod tests {
             s.wanted_id = Some("uuid-1".into());
             s.switch = false;
         }
-        let msg = apply_refreshed_list(&sel, vec![mon("A", 0, true)]);
+        let msg = apply_refreshed_list(&sel, &[], vec![mon("A", 0, true)]);
         assert!(matches!(msg, Msg::Monitors { ref list, current: 0 } if list.len() == 1));
         assert!(switch_pending(&sel));
         assert_eq!(sel.0.lock().unwrap().wanted_id, None);

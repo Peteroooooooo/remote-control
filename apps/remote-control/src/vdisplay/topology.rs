@@ -38,8 +38,10 @@ use crate::{
 };
 
 #[derive(Clone, Debug)]
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct ActivePath {
     pub(crate) device_name: String,
+    pub(crate) placeholder: bool,
     pub(super) source_adapter_luid: LUID,
     pub(super) adapter_luid: LUID,
     pub(super) source_id: u32,
@@ -723,8 +725,14 @@ pub(super) fn repair_and_confirm(before: &[RetainedOutput]) -> Result<()> {
 }
 
 pub(crate) fn list_active_paths_result() -> Result<Vec<ActivePath>> {
+    Ok(active_path_snapshot()?.0)
+}
+
+pub(crate) fn active_path_snapshot() -> Result<(Vec<ActivePath>, bool)> {
     let (paths, _) = query_display_config_raw(QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE)?;
-    Ok(named_active_paths(&paths))
+    // An unnamed CCD path must still count when deciding that the desktop is empty.
+    let has_output = paths.iter().any(|p| !crate::privacy::is_headless_placeholder_path(p));
+    Ok((named_active_paths(&paths), has_output))
 }
 
 fn named_active_paths(paths: &[DISPLAYCONFIG_PATH_INFO]) -> Vec<ActivePath> {
@@ -733,6 +741,7 @@ fn named_active_paths(paths: &[DISPLAYCONFIG_PATH_INFO]) -> Vec<ActivePath> {
         .filter_map(|p| {
             Some(ActivePath {
                 device_name: crate::ccd::source_device_name(p)?,
+                placeholder: crate::privacy::is_headless_placeholder_path(p),
                 source_adapter_luid: p.sourceInfo.adapterId,
                 adapter_luid: p.targetInfo.adapterId,
                 source_id: p.sourceInfo.id,

@@ -785,7 +785,7 @@ pub struct FirstVideo {
 impl FirstVideo {
     pub fn deadline(&mut self, paused: bool, hint: u8, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
         if self.received.load(Ordering::Relaxed) { return None; }
-        if paused || matches!(hint, HINT_NO_DISPLAY | HINT_LOCKED | HINT_UAC | HINT_MAC_PERMISSION) {
+        if paused || matches!(hint, HINT_NO_DISPLAY | HINT_LOCKED | HINT_UAC | HINT_RDP | HINT_MAC_PERMISSION) {
             self.due = None;
             return None;
         }
@@ -1365,6 +1365,7 @@ async fn run_session(
                     conn.close(0u32.into(), b"host silent");
                     lost = Some(Rejoin::Lost);
                 } else if picture_due.is_some_and(|due| now >= due) && !tasks.first_video.received.load(Ordering::Relaxed) {
+                    tasks.abort_all();
                     conn.close(0u32.into(), b"no first video frame");
                     cb.on_session_state(token, "disconnected", "已连接，但 10 秒内未收到完整视频帧");
                     line.close().await;
@@ -2253,12 +2254,16 @@ mod tests {
         assert_eq!(video.deadline(true, HINT_NONE, t), None);
         let due = t + REJOIN_INFO_WAIT;
         assert_eq!(video.deadline(false, HINT_NONE, t), Some(due));
-        assert_eq!(video.deadline(false, HINT_RDP, due), Some(due));
-        assert_eq!(video.deadline(true, HINT_NONE, due), None);
-        assert_eq!(video.deadline(false, HINT_NONE, due), Some(due + REJOIN_INFO_WAIT));
+        assert_eq!(video.deadline(false, HINT_NONE, due), Some(due));
+        assert_eq!(video.deadline(false, HINT_RDP, due), None);
+        let resume = due + REJOIN_INFO_WAIT;
+        assert_eq!(video.deadline(false, HINT_RDP, resume), None);
+        let next = resume + REJOIN_INFO_WAIT;
+        assert_eq!(video.deadline(false, HINT_NONE, resume), Some(next));
+        assert_eq!(video.deadline(false, HINT_NONE, next), Some(next));
         video.received.store(true, Ordering::Relaxed);
-        assert_eq!(video.deadline(false, HINT_NONE, due), None);
-        assert!(FirstVideo::default().deadline(false, HINT_NONE, due).is_some());
+        assert_eq!(video.deadline(false, HINT_NONE, next), None);
+        assert!(FirstVideo::default().deadline(false, HINT_NONE, next).is_some());
         for code in [CLOSE_DISPLAY_UNAVAILABLE, CLOSE_CAPTURE_FAILED] {
             let reason = app_close(code);
             assert_eq!(rejoin_for(Some(&reason)), None);

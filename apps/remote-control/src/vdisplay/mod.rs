@@ -35,5 +35,5 @@ pub(crate) use topology::{
     plan_display_layout, turn_off_woken_flags,
 };
 pub(crate) use topology::{
-    ActivePath, activate_inactive_target, active_mode_matches, list_active_paths, list_active_paths_result,
+    ActivePath, activate_inactive_target, active_mode_matches, active_path_snapshot, list_active_paths,
 };

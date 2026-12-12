@@ -1132,7 +1132,8 @@ impl VirtualDisplayManager {
     }
 
     fn retire_auto_if_physical(&self) -> Result<()> {
-        self.background(None, |_| {
+        let mut retired = Vec::new();
+        let result = self.background(None, |_| {
             // Recheck both the slot and the live replacement under the display + driver locks.
             let Ok(_op) = self.inner.op_lock.try_lock() else { return Ok(()); };
             if crate::desktop::active_rdp_session() { return Ok(()); }
@@ -1141,13 +1142,19 @@ impl VirtualDisplayManager {
             let (paths, modes) = crate::ccd::query_active_config()?;
             if crate::privacy::physical_output_ready(&paths, &modes, &managed) {
                 for d in managed.iter().filter(|d| d.kind == DisplayKind::Auto) {
-                    self.close_by_id_if_present_locked_with_icons(&d.id, None, false)?;
-                    log!("vdisplay: physical output returned; removed auto display {}", d.id);
+                    if let Some(removed) = self.close_by_id_if_present_locked_with_icons(&d.id, None, false)? {
+                        retired.push(removed.id);
+                    }
                 }
             }
             Ok(())
-        })?;
-        Ok(())
+        });
+        // Notify only confirmed removals, outside the display and driver locks.
+        for id in retired {
+            crate::host::close_detached_for_display(&id);
+            log!("vdisplay: physical output returned; removed auto display {id}");
+        }
+        result.map(|_| ())
     }
 
     /// Closes every active virtual display. When `clear_persistent_config` is true

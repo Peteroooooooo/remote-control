@@ -42,7 +42,7 @@ use windows::Win32::{
         Dxgi::{
             Common::{DXGI_FORMAT_AYUV, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
             DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
-            DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED,
+            DXGI_ERROR_NOT_FOUND, DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED,
         },
     },
     System::{
@@ -601,22 +601,38 @@ impl Recovery {
         self.deadline = Some(self.begin(now).min(now + Duration::from_secs(3)));
     }
 
+    fn denied(hr: windows::core::HRESULT) -> bool {
+        matches!(hr, E_ACCESSDENIED | DXGI_ERROR_ACCESS_DENIED | DXGI_ERROR_SESSION_DISCONNECTED)
+    }
+
     fn recheck(&mut self, now: Instant, backend: Option<Backend>, hr: Option<windows::core::HRESULT>) -> bool {
-        if !hr.is_some_and(crate::capture::needs_recheck) { return false; }
-        if matches!(hr, Some(E_ACCESSDENIED | DXGI_ERROR_ACCESS_DENIED | DXGI_ERROR_SESSION_DISCONNECTED)) {
+        if !hr.is_some_and(crate::capture::needs_recheck) && hr != Some(DXGI_ERROR_NOT_FOUND) { return false; }
+        if hr.is_some_and(Self::denied) {
             self.restrict(now);
         }
         self.retry = backend.or(self.retry);
         true
     }
 
+    fn wait_for_output(&self, exact: bool, e: &anyhow::Error, rdp: bool) -> bool {
+        if exact { return false; }
+        if e.is::<crate::monitors::NoDisplay>() { return !self.restricted; }
+        rdp && self.restricted && (e.is::<CaptureFailed>() ||
+            e.downcast_ref::<windows::core::Error>().is_some_and(|e| Self::denied(e.code())))
+    }
+
     fn fallback(&self, from: Backend, exact: bool, e: &anyhow::Error) -> Option<Backend> {
+        use std::io::ErrorKind;
+        use windows::{Win32::Foundation::{ERROR_NOT_SUPPORTED, ERROR_SERVICE_DOES_NOT_EXIST}, core::HRESULT};
         if self.restricted { return None; }
         let hr = e.downcast_ref::<windows::core::Error>().map(|e| e.code());
-        let stalled = e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut);
+        let io = e.downcast_ref::<std::io::Error>().map(|e| e.kind());
+        let stalled = io == Some(ErrorKind::TimedOut);
         match from {
-            Backend::Wgc if stalled || matches!(hr, Some(DXGI_ERROR_UNSUPPORTED | E_NOINTERFACE | E_NOTIMPL | REGDB_E_CLASSNOTREG)) =>
-                Some(Backend::Dxgi),
+            Backend::Wgc if stalled || io == Some(ErrorKind::BrokenPipe)
+                || matches!(hr, Some(DXGI_ERROR_UNSUPPORTED | E_NOINTERFACE | E_NOTIMPL | REGDB_E_CLASSNOTREG))
+                || hr == Some(HRESULT::from_win32(ERROR_SERVICE_DOES_NOT_EXIST.0))
+                || hr == Some(HRESULT::from_win32(ERROR_NOT_SUPPORTED.0)) => Some(Backend::Dxgi),
             Backend::Dxgi if !exact && (stalled || hr == Some(DXGI_ERROR_UNSUPPORTED)) => Some(Backend::Gdi),
             _ => None,
         }
@@ -662,17 +678,33 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
         let exact = sh.monitors.requires_exact_output() || sh.monitors.needs_output_bound_capture();
         let backend = e.downcast_ref::<Backend>().copied();
         let code = e.downcast_ref::<windows::core::Error>().map(|e| e.code());
-        let missing = e.is::<crate::monitors::DisplayUnavailable>() || e.to_string() == crate::monitors::NO_DISPLAY
-            || (e.is::<CaptureFailed>() && sh.no_display.load(Ordering::Relaxed));
-        if missing {
-            sh.no_display.store(true, Ordering::Relaxed);
-            if sh.monitors.is_detached() { result = Err(e); break; }
+        let no_display = e.is::<crate::monitors::NoDisplay>();
+        let missing = e.is::<crate::monitors::DisplayUnavailable>();
+        if missing && sh.monitors.is_detached() { result = Err(e); break; }
+        let recheck = recovery.recheck(now, backend, code);
+        let rdp = recovery.restricted && !exact && sh.target_window.load(Ordering::Acquire) == 0
+            && crate::desktop::active_rdp_session();
+        if recovery.wait_for_output(exact, &e, rdp) {
+            if no_display && !sh.no_display.swap(true, Ordering::Relaxed) {
+                log!("capture: no display attached; waiting for an output");
+                let _ = info.send(crate::monitors::message(&sh.monitors));
+            }
+            // Deliberate waits are not failed capture attempts. A denied desktop
+            // must still be revalidated on the same backend when RDP releases it.
+            loop {
+                std::thread::sleep(Duration::from_millis(500));
+                if !rdp || sh.stop.load(Ordering::Relaxed) || !sh.output.permits(generation)
+                    || !crate::desktop::active_rdp_session() { break; }
+            }
+            recovery.deadline = None;
+            if recovery.restricted { recovery.restrict(Instant::now()); } else { recovery.retry = None; }
+            continue;
         }
         recovery.begin(now);
         if recovery.check(now).is_ok() {
             let lost = matches!(code, Some(DXGI_ERROR_DEVICE_HUNG | DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET))
                 || cached_gpu.as_ref().is_some_and(|g| g.device_removed_reason().is_some());
-            if recovery.recheck(now, backend, code) || lost || missing {
+            if recheck || lost || missing {
                 if lost { cached_gpu = None; }
                 log!("capture: {e:#}; rechecking desktop and output");
                 std::thread::sleep(Duration::from_millis(180));
@@ -2476,7 +2508,33 @@ mod tests {
         }
         assert_eq!(capture_backend(None, true, true, false), Gdi);
         assert_ne!(capture_backend(None, true, true, true), Gdi);
+        let broken = std::io::Error::from(std::io::ErrorKind::BrokenPipe).into();
+        let no_service = windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(1060)).into();
+        for e in [&broken, &no_service] {
+            assert_eq!(recovery.fallback(Wgc, false, e), Some(Dxgi));
+            assert_eq!(recovery.fallback(Window, false, e), None);
+            assert_eq!(recovery.fallback(Dxgi, false, e), None);
+        }
+        assert_eq!(recovery.fallback(Wgc, false, &anyhow!("unknown")), None);
         assert_eq!(recovery.fallback(Dxgi, false, &anyhow!("unknown")), None);
+    }
+
+    #[test]
+    fn issue11_only_confirmed_no_display_and_active_rdp_can_wait() {
+        let mut recovery = Recovery::default();
+        let absent = crate::monitors::NoDisplay.into();
+        let timeout = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::TimedOut)).context(Backend::Dxgi);
+        assert!(recovery.wait_for_output(false, &absent, false));
+        assert!(!recovery.wait_for_output(true, &absent, false));
+        assert!(!recovery.wait_for_output(false, &crate::monitors::DisplayUnavailable.into(), true));
+        assert!(!recovery.wait_for_output(false, &timeout, false));
+        assert!(!recovery.wait_for_output(false, &timeout, true));
+        assert!(!recovery.wait_for_output(true, &timeout, true));
+        recovery.restrict(Instant::now());
+        assert!(!recovery.wait_for_output(false, &absent, false));
+        let denied = recovery.check(recovery.deadline.unwrap()).unwrap_err();
+        assert!(!recovery.wait_for_output(false, &denied, false));
+        assert!(recovery.wait_for_output(false, &denied, true));
     }
 
     #[test]
@@ -2487,8 +2545,12 @@ mod tests {
             let mut r = Recovery::default();
             r.begin(now);
             let err = windows::core::Error::from_hresult(code).into();
+            assert_eq!(r.fallback(Wgc, false, &err), None);
             assert_eq!(r.fallback(Dxgi, false, &err), None);
             assert!(r.recheck(now, Some(Dxgi), Some(code)));
+            assert!(r.wait_for_output(false, &err, true));
+            assert!(!r.wait_for_output(true, &err, true));
+            assert!(!r.wait_for_output(false, &err, false));
             assert!(r.recheck(now + Duration::from_secs(1), Some(Dxgi), Some(code)));
             assert_eq!(capture_backend(r.retry, true, true, r.restricted), Dxgi);
             assert_eq!(r.fallback(Dxgi, false, &windows::core::Error::from_hresult(DXGI_ERROR_UNSUPPORTED).into()), None);

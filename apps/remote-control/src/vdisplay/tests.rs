@@ -93,6 +93,7 @@ fn free_source_retry_preserves_the_original_path_or_does_nothing() {
     let modes = [src, tgt];
     let before = [BeforeDisplay {
         path: ActivePath {
+            placeholder: false,
             device_name: "HDMI".into(),
             source_adapter_luid: luid,
             source_id: 0,
@@ -215,6 +216,7 @@ fn issue31_requested_mode_requires_real_matching_observation() {
 #[test]
 fn issue31_do_not_apply_modes_to_shared_or_missing_targets() {
     let p = ActivePath {
+        placeholder: false,
         device_name: "DISPLAY-A".into(),
         adapter_luid: LUID::default(),
         target_id: 10,
@@ -388,6 +390,7 @@ fn plan_reconcile_prunes_ephemeral_restores_persistent_and_refreshes_names() {
         },
     ];
     let active_paths = vec![ActivePath {
+        placeholder: false,
         device_name: r"\\.\DISPLAY22".into(),
         source_adapter_luid: luid,
         adapter_luid: luid,
@@ -741,7 +744,7 @@ fn upsert_and_remove_persistent_config_preserve_unrestored_slots() {
 }
 
 #[test]
-fn issue11_plan_remote_restore_fills_missing_slots_and_respects_cap() {
+fn plan_remote_restore_fills_missing_slots_and_respects_cap() {
     let mk = |slot: u8,
               id: &str,
               kind: DisplayKind,
@@ -1602,6 +1605,7 @@ fn attaching_device_names_maps_only_registered_targets() {
     };
     let paths = vec![
         ActivePath {
+            placeholder: false,
             device_name: r"\\.\DISPLAY1".into(),
             source_adapter_luid: LUID { LowPart: 7, HighPart: 0 },
             adapter_luid: LUID { LowPart: 7, HighPart: 0 },
@@ -1609,6 +1613,7 @@ fn attaching_device_names_maps_only_registered_targets() {
             target_id: 99,
         },
         ActivePath {
+            placeholder: false,
             device_name: r"\\.\DISPLAY2".into(),
             source_adapter_luid: LUID { LowPart: 7, HighPart: 0 },
             adapter_luid: LUID { LowPart: 7, HighPart: 0 },

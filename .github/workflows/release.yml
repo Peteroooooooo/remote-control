@@ -114,15 +114,18 @@ jobs:
       - name: Test display fallback without hardware
         shell: pwsh
         run: |
-          function Test-DisplayFallback($package, $target) {
-            cargo test --locked -p $package @target issue11_ | Tee-Object -Variable result
+          function Test-DisplayFallback($package, $target, $filter) {
+            cargo test --locked -p $package @target $filter | Tee-Object -Variable result
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             if (-not ($result -match '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;')) {
-              throw "Expected display fallback tests in $package; none ran without skips"
+              throw "Expected display fallback tests in $package ($filter); none ran without skips"
             }
           }
-          Test-DisplayFallback remote-control @('--bin', 'remote-control')
-          Test-DisplayFallback rc-viewer @('--lib')
+          Test-DisplayFallback remote-control @('--bin', 'remote-control') issue11_
+          Test-DisplayFallback remote-control @('--bin', 'remote-control') privacy::tests
+          Test-DisplayFallback remote-control @('--bin', 'remote-control') display_matrix_tests::
+          Test-DisplayFallback remote-control @('--bin', 'remote-control') plan_remote_restore_fills_missing_slots_and_respects_cap
+          Test-DisplayFallback rc-viewer @('--lib') issue11_
 
       - name: Build remote-control.exe
         env:
