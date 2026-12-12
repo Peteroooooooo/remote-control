@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.3.0
+- 新增 macOS 桌面端（测试版，支持主控与被控、Apple Silicon 与 Intel 架构）：ScreenCaptureKit 抓屏与系统声音采集、VideoToolbox 硬编解码、键鼠注入、隐私屏、窗口缩略图与 Mac 专属快捷键菜单
+- 同步集成 iOS v0.6.0 与全端 Mac 被控适配界面（Windows / macOS / Android / iOS）
+- 完成跨平台三层模块化架构重构：抽离全平台公共库（`rc-audio`、`rc-net`、`rc-node`、`rc-viewer`）与移动端公共引擎（`rc-mobile`），拆分桌面端与 Android 巨石模块，统一音视频/剪贴板单向流解复用
+- Android 调试构建（`debug`）新增 `.debug` 包名后缀，支持本地开发版与正式版同机共存
+
 ## v1.2.6
 - 修复 Android 端竖屏进横屏全屏时退场 Hub TextureView 劫持并销毁解码器 Surface 导致画面卡死模糊、无法切屏的严重回归，并按 AppLayer 隔离解码器 Surface 所有权
 - 修复 Android 端全屏退回导播台偶发黑屏 1.5s 问题：缓存最近 IDR 关键帧实现新 Surface 首帧秒出，并将恢复重试间隔缩短至 350ms
