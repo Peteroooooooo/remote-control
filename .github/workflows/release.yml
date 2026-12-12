@@ -7,10 +7,11 @@ on:
       - "pc-v*"
       - "android-v*"
       - "macos-v*"
+      - "linux-v*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Optional release tag to publish (e.g. v1.3.0, pc-v1.3.0, android-v1.3.0, macos-v1.3.0); leave empty to build only"
+        description: "Optional release tag to publish (e.g. v1.3.1, pc-v1.3.1, android-v1.3.1, macos-v1.3.1, linux-v1.3.1); leave empty to build only"
         required: false
         default: ""
       target:
@@ -24,6 +25,7 @@ on:
           - pc
           - android
           - macos
+          - linux
 
 permissions:
   contents: write
@@ -37,6 +39,7 @@ jobs:
       build_windows: ${{ steps.detect.outputs.build_windows }}
       build_android: ${{ steps.detect.outputs.build_android }}
       build_macos: ${{ steps.detect.outputs.build_macos }}
+      build_linux: ${{ steps.detect.outputs.build_linux }}
     steps:
       - id: detect
         shell: bash
@@ -48,10 +51,11 @@ jobs:
             TAG="${{ inputs.tag }}"
           fi
 
-          # Strip pc- / android- / macos- / v prefix so build.rs, build.gradle.kts, and make-app.sh receive pure semver
+          # Strip pc- / android- / macos- / linux- / v prefix so build scripts receive pure semver
           VERSION="${TAG#pc-}"
           VERSION="${VERSION#android-}"
           VERSION="${VERSION#macos-}"
+          VERSION="${VERSION#linux-}"
           VERSION="${VERSION#v}"
 
           TARGET="${{ inputs.target || 'auto' }}"
@@ -62,6 +66,8 @@ jobs:
               TARGET="android"
             elif [[ "$TAG" == macos-v* ]]; then
               TARGET="macos"
+            elif [[ "$TAG" == linux-v* ]]; then
+              TARGET="linux"
             else
               TARGET="all"
             fi
@@ -70,11 +76,13 @@ jobs:
           BUILD_WINDOWS="false"
           BUILD_ANDROID="false"
           BUILD_MACOS="false"
+          BUILD_LINUX="false"
           case "$TARGET" in
             all)
               BUILD_WINDOWS="true"
               BUILD_ANDROID="true"
               BUILD_MACOS="true"
+              BUILD_LINUX="true"
               ;;
             pc)
               BUILD_WINDOWS="true"
@@ -85,6 +93,9 @@ jobs:
             macos)
               BUILD_MACOS="true"
               ;;
+            linux)
+              BUILD_LINUX="true"
+              ;;
           esac
 
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
@@ -92,7 +103,8 @@ jobs:
           echo "build_windows=${BUILD_WINDOWS}" >> "$GITHUB_OUTPUT"
           echo "build_android=${BUILD_ANDROID}" >> "$GITHUB_OUTPUT"
           echo "build_macos=${BUILD_MACOS}" >> "$GITHUB_OUTPUT"
-          echo "Release plan: tag=${TAG:-<none>} version=${VERSION:-<none>} target=${TARGET} windows=${BUILD_WINDOWS} android=${BUILD_ANDROID} macos=${BUILD_MACOS}"
+          echo "build_linux=${BUILD_LINUX}" >> "$GITHUB_OUTPUT"
+          echo "Release plan: tag=${TAG:-<none>} version=${VERSION:-<none>} target=${TARGET} windows=${BUILD_WINDOWS} android=${BUILD_ANDROID} macos=${BUILD_MACOS} linux=${BUILD_LINUX}"
 
   windows:
     needs: [plan]
@@ -249,8 +261,63 @@ jobs:
           path: dist/remote-control-macos-${{ matrix.arch }}.zip
           if-no-files-found: error
 
+  linux:
+    needs: [plan]
+    if: needs.plan.outputs.build_linux == 'true'
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-22.04, base: '22.04', arch: amd64, flavor: headless }
+          - { runner: ubuntu-24.04, base: '24.04', arch: amd64, flavor: desktop }
+          - { runner: ubuntu-24.04-arm, base: '24.04', arch: arm64, flavor: headless }
+          - { runner: ubuntu-24.04-arm, base: '24.04', arch: arm64, flavor: desktop }
+    runs-on: '${{ matrix.runner }}'
+    container: 'ubuntu:${{ matrix.base }}'
+    defaults:
+      run:
+        shell: bash
+    env:
+      RC_BUILD_VERSION: '${{ needs.plan.outputs.version || ''0.0.0'' }}'
+      FLAVOR: '${{ matrix.flavor }}'
+      ARCH: '${{ matrix.arch }}'
+    steps:
+      - name: Install target release dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            binutils build-essential ca-certificates cmake curl dpkg-dev git pkg-config
+          if [[ $FLAVOR == desktop ]]; then
+            apt-get install -y --no-install-recommends \
+              libclang-dev libpipewire-0.3-dev libspa-0.2-dev libavcodec-dev libavutil-dev libswscale-dev \
+              libxkbcommon-dev libx11-dev libwayland-dev libegl-dev libasound2-dev libvulkan-dev libpulse-dev
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build remote-control (Linux ${{ matrix.flavor }} ${{ matrix.arch }})
+        run: |
+          dpkg --validate-version "$RC_BUILD_VERSION"
+          args=()
+          if [[ $FLAVOR == headless ]]; then args+=(--no-default-features); fi
+          cargo build --locked --release -p remote-control --bin remote-control "${args[@]}"
+
+      - name: Validate and package the Linux artifact
+        run: bash .github/scripts/package-linux.sh target/release/remote-control "$FLAVOR" "$ARCH" "$RC_BUILD_VERSION" dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 'remote-control-linux-${{ matrix.flavor }}-${{ matrix.arch }}'
+          path: dist/*
+          if-no-files-found: error
+
   publish:
-    needs: [plan, windows, android, macos]
+    needs: [plan, windows, android, macos, linux]
     if: >-
       always()
       && needs.plan.outputs.tag != ''
@@ -258,7 +325,8 @@ jobs:
       && (needs.windows.result == 'success' || needs.windows.result == 'skipped')
       && (needs.android.result == 'success' || needs.android.result == 'skipped')
       && (needs.macos.result == 'success' || needs.macos.result == 'skipped')
-      && (needs.windows.result == 'success' || needs.android.result == 'success' || needs.macos.result == 'success')
+      && (needs.linux.result == 'success' || needs.linux.result == 'skipped')
+      && (needs.windows.result == 'success' || needs.android.result == 'success' || needs.macos.result == 'success' || needs.linux.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -285,6 +353,30 @@ jobs:
         if: needs.plan.outputs.build_macos == 'true'
         with:
           name: remote-control-macos-x86_64
+          path: release-dist
+
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_linux == 'true'
+        with:
+          name: remote-control-linux-headless-amd64
+          path: release-dist
+
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_linux == 'true'
+        with:
+          name: remote-control-linux-desktop-amd64
+          path: release-dist
+
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_linux == 'true'
+        with:
+          name: remote-control-linux-headless-arm64
+          path: release-dist
+
+      - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.build_linux == 'true'
+        with:
+          name: remote-control-linux-desktop-arm64
           path: release-dist
 
       - name: Generate and sign latest.json

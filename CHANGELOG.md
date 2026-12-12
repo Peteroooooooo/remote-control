@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.3.1
+- 新增 Linux 桌面端与无头服务端（amd64 / arm64，提供 `.deb` 与 `.tar.gz`）：支持 X11 与 Wayland（xdg-desktop-portal）抓屏/键鼠/剪贴板、音频、大厅与查看器，实现 Windows / macOS / Linux 三端双向互控
+- 新增 macOS 首次使用权限分步向导，按「辅助功能 → 录屏与系统录音」顺序精准跳转系统设置，降低首次配置门槛
+- 优化 Windows 显示切换与抓屏恢复策略，稳定无物理屏/热插拔场景下的会话衔接
+
 ## v1.3.0
 - 新增 macOS 桌面端（测试版，支持主控与被控、Apple Silicon 与 Intel 架构）：ScreenCaptureKit 抓屏与系统声音采集、VideoToolbox 硬编解码、键鼠注入、隐私屏、窗口缩略图与 Mac 专属快捷键菜单
 - 同步集成 iOS v0.6.0 与全端 Mac 被控适配界面（Windows / macOS / Android / iOS）
