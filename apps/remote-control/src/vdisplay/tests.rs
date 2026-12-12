@@ -741,7 +741,7 @@ fn upsert_and_remove_persistent_config_preserve_unrestored_slots() {
 }
 
 #[test]
-fn plan_remote_restore_fills_missing_slots_and_respects_cap() {
+fn issue11_plan_remote_restore_fills_missing_slots_and_respects_cap() {
     let mk = |slot: u8,
               id: &str,
               kind: DisplayKind,

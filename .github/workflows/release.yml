@@ -111,6 +111,19 @@ jobs:
       - name: Test Windows updater
         run: cargo test --locked -p remote-control --bin remote-control update::tests
 
+      - name: Test display fallback without hardware
+        shell: pwsh
+        run: |
+          function Test-DisplayFallback($package, $target) {
+            cargo test --locked -p $package @target issue11_ | Tee-Object -Variable result
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not ($result -match '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;')) {
+              throw "Expected display fallback tests in $package; none ran without skips"
+            }
+          }
+          Test-DisplayFallback remote-control @('--bin', 'remote-control')
+          Test-DisplayFallback rc-viewer @('--lib')
+
       - name: Build remote-control.exe
         env:
           RC_BUILD_VERSION: ${{ needs.plan.outputs.version }}
