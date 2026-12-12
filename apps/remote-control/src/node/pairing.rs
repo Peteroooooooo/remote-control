@@ -1,5 +1,7 @@
 use super::*;
+#[cfg(win_mac_desktop)]
 use super::hosting::{lan_consent_expired, lan_visibility_changed, should_prompt_remember_popup};
+#[cfg(win_mac_desktop)]
 use super::state::LOBBY_GONE;
 
 /// Connected only through a public relay for this long: "cannot get through".
@@ -153,7 +155,9 @@ impl Shared {
                     p.ask = Ask::In;
                     log!("{} ({name}) asks to remember each other", from.fmt_short());
                 }
+                #[cfg(win_mac_desktop)]
                 let lobby_ui_visible = st.lobby_seen.is_some_and(|t| t.elapsed() < LOBBY_GONE);
+                #[cfg(win_mac_desktop)]
                 if !cfg!(test)
                     && should_prompt_remember_popup(lobby_ui_visible, st.asking.is_some(), desktop::user_desktop_shown())
                 {
@@ -348,7 +352,7 @@ impl Shared {
                     token,
                     platform: proto::PLATFORM_PC,
                     form: discovery::local_device_form(),
-                    version: crate::update::APP_VERSION.to_string(),
+                    version: crate::release::APP_VERSION.to_string(),
                 },
                 meet::EVENT_NONE,
             );
@@ -364,7 +368,7 @@ impl Shared {
                 event,
                 platform: proto::PLATFORM_PC,
                 form: discovery::local_device_form(),
-                version: crate::update::APP_VERSION.to_string(),
+                version: crate::release::APP_VERSION.to_string(),
                 direct_wan_candidates: self.local_meet_wan(st, id, event == meet::EVENT_NONE && token.is_none()),
             },
             event,
@@ -575,7 +579,7 @@ impl Shared {
             event,
             platform: proto::PLATFORM_PC,
             form: discovery::local_device_form(),
-            version: crate::update::APP_VERSION.to_string(),
+            version: crate::release::APP_VERSION.to_string(),
             direct_wan_candidates: self.local_meet_wan(st, &from, regular && event == meet::EVENT_NONE),
         };
         let name = clean(&name);
@@ -772,7 +776,7 @@ impl Shared {
             event: meet::EVENT_NONE,
             platform: proto::PLATFORM_PC,
             form: discovery::local_device_form(),
-            version: crate::update::APP_VERSION.to_string(),
+            version: crate::release::APP_VERSION.to_string(),
             direct_wan_candidates: Vec::new(),
         };
         drop(st);

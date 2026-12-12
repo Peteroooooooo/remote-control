@@ -222,7 +222,12 @@ pub fn watch(out: UnboundedSender<(u64, Msg)>, sh: Arc<PipeShared>, _caps: u8) {
         was_hidden = false;
         let scale = scale_at(x, y);
         known(scale, &mut kinds);
-        let img = autoreleasepool(|_| NSCursor::currentSystemCursor().and_then(|c| render(&c, scale)));
+        let img = autoreleasepool(|_| {
+            // We send the system-wide cursor separately, not composited into ScreenCaptureKit frames.
+            #[allow(deprecated)]
+            let cursor = NSCursor::currentSystemCursor()?;
+            render(&cursor, scale)
+        });
         let Some(img) = img else { continue };
         let hash = digest(&img);
         let key = (img.width as usize, hash);

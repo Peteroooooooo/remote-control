@@ -467,15 +467,10 @@ fn file_safe(id: &str) -> String {
 fn lobby_popout(spec: &'static DetachSpec, issuer: EndpointId) -> Result<(DialPlan, SecretKey, String)> {
     // pipe::call bounds busy-pipe retries, not a stalled reply on an open
     // handle. Keep the user-facing deadline independent and bound stragglers.
-    use std::sync::atomic::AtomicUsize;
-    static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
-    struct Permit;
-    impl Drop for Permit {
-        fn drop(&mut self) { IN_FLIGHT.fetch_sub(1, Ordering::Relaxed); }
-    }
-    IN_FLIGHT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 4).then_some(n + 1))
+    use tokio::sync::Semaphore;
+    static IN_FLIGHT: Semaphore = Semaphore::const_new(4);
+    let permit = IN_FLIGHT.try_acquire()
         .map_err(|_| anyhow!("local node is busy opening other display windows"))?;
-    let permit = Permit;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new().name("popout-node".into()).spawn(move || {
         let _permit = permit;
@@ -837,24 +832,7 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
 /// How long the window stays open to show why the connection ended.
 const CLOSED_NOTICE: Duration = Duration::from_secs(2);
 
-/// Why the host closed the connection, in words.
-pub fn close_text(code: u32) -> &'static str {
-    match code {
-        net::CLOSE_NOT_MET => tr("对方不认识本机，先贴对方的连接码", "Not paired yet — enter their connection code first"),
-        crate::proto::CLOSE_DISPLAY_UNAVAILABLE => tr("目标显示器不可用", "Target display unavailable"),
-        crate::proto::CLOSE_CAPTURE_FAILED => tr("对方无法采集画面", "Remote capture failed"),
-        net::CLOSE_BUSY => tr("对方正被别的设备控制", "Remote PC is being controlled by another device"),
-        net::CLOSE_SHUTDOWN => tr("对方在重启或关机", "Remote PC is restarting or shutting down"),
-        net::CLOSE_STOPPED => tr("对方关闭了软件", "Remote PC closed the app"),
-        net::CLOSE_DENIED => tr("对方拒绝了", "Connection was denied"),
-        net::CLOSE_NO_ANSWER => tr("对方没有确认", "No response on remote PC"),
-        net::CLOSE_LOCKED => tr("对方锁屏了", "Remote PC is locked"),
-        net::CLOSE_NO_DIRECT => tr("找不到直连", "Could not establish direct connection"),
-        net::CLOSE_DISCONNECTED => tr("对方点了断开", "Disconnected by remote PC"),
-        net::CLOSE_HANDOFF => tr("对方正在切换后台服务", "Remote PC is switching to background service"),
-        _ => tr("对方结束了会话", "Session ended by remote PC"),
-    }
-}
+pub use crate::net::close_text;
 
 fn capture_unavailable_text() -> &'static str {
     tr("已找到指定的虚拟屏，但被控端未能开始抓取这块屏的画面", "The requested virtual display was found, but the host could not start capturing it")

@@ -1,15 +1,12 @@
-//! macOS: processes for the remote terminal (`shell`, `exec`, `cp`). There is
-//! no service, so everything runs as the logged-in user already. The shell
-//! kinds of the protocol map to Unix shells: `pwsh` (the default) is the
-//! user's login shell (`$SHELL`, zsh), `cmd` is `/bin/sh`, `wsl` is bash; a
-//! `pwsh` that is really installed (`pwsh` on the PATH) is not guessed at.
+//! POSIX child processes and PTYs. Existing protocol shell kinds select the
+//! login shell, plain sh, or bash. All run as the current, unprivileged user.
 
 #![allow(dead_code)]
 
 use std::{
     fs::File,
-    os::fd::{FromRawFd, IntoRawFd, OwnedFd},
-    os::unix::process::CommandExt,
+    os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd},
+    os::unix::{fs::OpenOptionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -18,59 +15,27 @@ use std::{
     },
 };
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum ShellKind {
-    #[default]
-    Pwsh,
-    Cmd,
-    Wsl,
+pub use crate::term::ShellKind;
+
+#[cfg(target_os = "macos")]
+use crate::macsys::home_dir;
+#[cfg(target_os = "linux")]
+use crate::service::home_dir;
+
+#[cfg(target_os = "linux")]
+pub fn env_state() -> &'static str {
+    "headless"
 }
 
-impl ShellKind {
-    pub fn to_u8(self) -> u8 {
-        match self {
-            ShellKind::Pwsh => 0,
-            ShellKind::Cmd => 1,
-            ShellKind::Wsl => 2,
-        }
-    }
-
-    pub fn from_u8(v: u8) -> Result<Self> {
-        match v {
-            0 => Ok(ShellKind::Pwsh),
-            1 => Ok(ShellKind::Cmd),
-            2 => Ok(ShellKind::Wsl),
-            _ => Err(anyhow!("unknown shell kind {v}")),
-        }
-    }
-
-    pub fn parse(s: &str) -> Result<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "pwsh" | "powershell" | "ps" | "zsh" | "default" => Ok(ShellKind::Pwsh),
-            "cmd" | "sh" => Ok(ShellKind::Cmd),
-            "wsl" | "bash" => Ok(ShellKind::Wsl),
-            other => Err(anyhow!("unknown shell `{other}` (expected pwsh, cmd, or wsl; on a Mac: zsh, sh or bash)")),
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ShellKind::Pwsh => "pwsh",
-            ShellKind::Cmd => "cmd",
-            ShellKind::Wsl => "wsl",
-        }
-    }
-}
-
-/// "desktop" while someone can see the screen, "locked" on the lock screen.
+#[cfg(target_os = "macos")]
 pub fn env_state() -> &'static str {
     if crate::desktop::user_desktop_shown() { "desktop" } else { "locked" }
 }
 
 pub fn home(_service: bool) -> Result<PathBuf> {
-    Ok(crate::macsys::home_dir())
+    Ok(home_dir())
 }
 
 pub fn as_user<T>(_service: bool, f: impl FnOnce() -> T) -> Result<T> {
@@ -79,14 +44,16 @@ pub fn as_user<T>(_service: bool, f: impl FnOnce() -> T) -> Result<T> {
 
 pub fn as_user_with<T>(_service: bool, elevated: bool, f: impl FnOnce() -> T) -> Result<T> {
     if elevated {
-        bail!("--admin is not supported on a Mac host (run the command with sudo yourself)");
+        bail!("--admin is not supported on a Unix host");
     }
     Ok(f())
 }
 
 /// The user's login shell.
 fn login_shell() -> PathBuf {
-    std::env::var_os("SHELL").map(PathBuf::from).filter(|p| p.exists()).unwrap_or_else(|| PathBuf::from("/bin/zsh"))
+    let fallback = if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/sh" };
+    std::env::var_os("SHELL").map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_file()).unwrap_or_else(|| PathBuf::from(fallback))
 }
 
 fn shell_for(kind: ShellKind) -> (PathBuf, Vec<&'static str>) {
@@ -182,6 +149,12 @@ impl Pty {
         }
         let master = unsafe { OwnedFd::from_raw_fd(master) };
         let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+        // Unrelated concurrent shell children must not inherit either PTY endpoint.
+        for fd in [&master, &slave] {
+            if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+                return Err(std::io::Error::last_os_error()).context("PTY close-on-exec");
+            }
+        }
         let shell = login_shell();
         let mut cmd = match cmdline {
             Some(c) => {
@@ -191,12 +164,11 @@ impl Pty {
             }
             None => {
                 let mut cmd = Command::new(&shell);
-                // A login shell, as Terminal.app starts it.
                 cmd.arg("-l");
                 cmd
             }
         };
-        cmd.current_dir(crate::macsys::home_dir())
+        cmd.current_dir(home_dir())
             .env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor")
             .env("LANG", std::env::var("LANG").unwrap_or_else(|_| "en_US.UTF-8".into()))
@@ -217,8 +189,7 @@ impl Pty {
         }
         let child = cmd.spawn().with_context(|| format!("start {}", shell.display()))?;
         let proc = Proc::new(child.id());
-        // Reaped by `Proc::wait`, not by `Child`.
-        std::mem::forget(child);
+        // Proc::wait reaps the child. Dropping Child does not wait.
         let input = File::from(master.try_clone()?);
         let output = File::from(master.try_clone()?);
         Ok((Pty { proc, master: Mutex::new(Some(master)) }, PtyIo { input, output }))
@@ -226,7 +197,6 @@ impl Pty {
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
         if let Some(m) = self.master.lock().unwrap().as_ref() {
-            use std::os::fd::AsRawFd;
             set_winsize(m.as_raw_fd(), cols, rows);
         }
         Ok(())
@@ -279,35 +249,44 @@ pub struct Detached {
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn unique_temp_path(prefix: &str, ext: &str) -> PathBuf {
+fn new_temp_file(prefix: &str, ext: &str) -> Result<(PathBuf, File)> {
+    #[cfg(target_os = "macos")]
+    let dir = std::env::temp_dir();
+    #[cfg(target_os = "linux")]
+    let dir = crate::pipe::runtime_dir()?;
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    std::env::temp_dir().join(format!("{prefix}-{}-{ts}-{seq}.{ext}", std::process::id()))
+    let path = dir.join(format!("{prefix}-{}-{ts}-{seq}.{ext}", std::process::id()));
+    let file = File::options().write(true).create_new(true).mode(0o600).open(&path)
+        .with_context(|| format!("create {}", path.display()))?;
+    Ok((path, file))
 }
 
 fn command_for(command: &str, opts: &ExecOptions) -> Result<(Command, Option<TempScript>)> {
     if opts.elevated {
-        bail!("--admin is not supported on a Mac host (run the command with sudo yourself)");
+        bail!("--admin is not supported on a Unix host");
     }
     let (shell, args) = shell_for(opts.shell);
     // Long or multi-line commands go through a script file, as on Windows.
     let (mut cmd, temp) = if command.len() > 8 * 1024 || command.contains('\n') {
-        let path = unique_temp_path("rc-exec", "sh");
-        std::fs::write(&path, command).with_context(|| format!("write {}", path.display()))?;
+        use std::io::Write;
+        let (path, mut file) = new_temp_file("rc-exec", "sh")?;
+        let script = TempScript(path);
+        file.write_all(command.as_bytes()).context("write temporary script")?;
         let mut cmd = Command::new(&shell);
         // `-l` (login) before the script path keeps the user's PATH.
         if args.contains(&"-l") {
             cmd.arg("-l");
         }
-        cmd.arg(&path);
-        (cmd, Some(TempScript(path)))
+        cmd.arg(&script.0);
+        (cmd, Some(script))
     } else {
         let mut cmd = Command::new(&shell);
         cmd.args(&args).arg(command);
         (cmd, None)
     };
-    let cwd = opts.cwd.clone().map(|c| if c.is_relative() { crate::macsys::home_dir().join(c) } else { c });
-    cmd.current_dir(cwd.unwrap_or_else(crate::macsys::home_dir));
+    let cwd = opts.cwd.clone().map(|c| if c.is_relative() { home_dir().join(c) } else { c });
+    cmd.current_dir(cwd.unwrap_or_else(home_dir));
     Ok((cmd, temp))
 }
 
@@ -316,7 +295,9 @@ fn spawn_piped(mut cmd: Command, temp: Option<TempScript>) -> Result<Exec> {
     unsafe {
         // Its own process group, so a kill ends what it started too.
         cmd.pre_exec(|| {
-            libc::setpgid(0, 0);
+            if libc::setpgid(0, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
             Ok(())
         });
     }
@@ -325,7 +306,6 @@ fn spawn_piped(mut cmd: Command, temp: Option<TempScript>) -> Result<Exec> {
     let stdout = unsafe { File::from_raw_fd(child.stdout.take().expect("piped").into_raw_fd()) };
     let stderr = unsafe { File::from_raw_fd(child.stderr.take().expect("piped").into_raw_fd()) };
     let proc = Proc::new(child.id());
-    std::mem::forget(child);
     Ok(Exec { proc, stdin, stdout, stderr, _temp_script: temp })
 }
 
@@ -341,20 +321,23 @@ pub fn exec_with(_service: bool, command: &str, opts: &ExecOptions) -> Result<Ex
 /// Starts `command` in the background, its output in a log file.
 pub fn exec_detached(_service: bool, command: &str, opts: &ExecOptions) -> Result<Detached> {
     let (mut cmd, temp) = command_for(command, opts)?;
-    let log_path = unique_temp_path("rc-detached", "log");
-    let log = File::create(&log_path).with_context(|| format!("create {}", log_path.display()))?;
+    let (log_path, log) = new_temp_file("rc-detached", "log")?;
     cmd.stdin(Stdio::null()).stdout(Stdio::from(log.try_clone()?)).stderr(Stdio::from(log));
     unsafe {
         cmd.pre_exec(|| {
-            libc::setsid();
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
             Ok(())
         });
     }
-    let child = cmd.spawn().context("start the shell")?;
+    let mut child = cmd.spawn().context("start the shell")?;
     let pid = child.id();
-    // The script file must outlive us: leave it (it is small, in the temp folder).
-    std::mem::forget(temp);
-    std::mem::forget(child);
+    // Reap without blocking the caller and keep a multi-line script alive until exit.
+    std::thread::Builder::new().name("exec-reap".into()).spawn(move || {
+        let _ = child.wait();
+        drop(temp);
+    })?;
     Ok(Detached { pid, log_path })
 }
 

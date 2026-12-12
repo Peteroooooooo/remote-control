@@ -192,7 +192,9 @@ impl Node {
         let lock = tokio::task::spawn_blocking(move || net::IdLock::acquire(&key, wait)).await??;
         let settings = Settings::load(&store::settings_path(&opts.key));
         crate::i18n::set_pref(settings.language);
+        #[cfg(win_mac_desktop)]
         crate::theme::set_pref(settings.theme);
+        #[cfg(win_mac_desktop)]
         crate::theme::set_axes(settings.theme_axes);
         // Publishing a guessed empty list would revoke all relay guests.
         let mut store = Store::load(&store::devices_path(&opts.key))?;
@@ -227,7 +229,9 @@ impl Node {
         for a in ep.bound_sockets() {
             log!("node: listening on {a}");
         }
+        #[cfg(win_mac_desktop)]
         crate::power::STAY_AWAKE.store(settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(win_mac_desktop)]
         if opts.service
             && let Err(e) = crate::install::set_auto_start(settings.boot_online)
         {
@@ -282,6 +286,7 @@ impl Node {
             relay_active: BTreeMap::new(),
             handoff_host,
         };
+        #[cfg(win_mac_desktop)]
         let vdisplay = opts.manage_vdisplays.then(|| {
             crate::vdisplay::VirtualDisplayManager::new(
                 me.to_string(),
@@ -289,6 +294,7 @@ impl Node {
                 None,
             )
         });
+        #[cfg(win_mac_desktop)]
         let privacy = crate::privacy::PrivacyController::new(
             opts.key.clone(),
             opts.service,
@@ -299,7 +305,10 @@ impl Node {
             lan_visibility,
             detoured: detoured.into(),
             meets: Mutex::default(),
+            #[cfg(target_os = "linux")]
+            listener: Mutex::default(),
             lock: Mutex::new(Some(lock)),
+            #[cfg(win_mac_desktop)]
             pending_update: tokio::sync::Semaphore::new(1),
             stopped: Default::default(),
             leaving: Default::default(),
@@ -309,11 +318,14 @@ impl Node {
             watching: Mutex::default(),
             fallback: Default::default(),
             fallback_wake: Notify::new(),
+            #[cfg(win_mac_desktop)]
             vdisplay,
+            #[cfg(win_mac_desktop)]
             privacy,
             term_proxy: Mutex::default(),
             term_pool: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         });
+        #[cfg(win_mac_desktop)]
         if let Some(vd) = &sh.vdisplay {
             let weak = Arc::downgrade(&sh);
             vd.set_on_change(Arc::new(move || {
@@ -353,12 +365,28 @@ impl Node {
         Ok(Node { sh })
     }
 
+    #[cfg(win_mac_desktop)]
     /// Returns the host's virtual display manager when enabled on this node.
     #[allow(dead_code)]
     pub fn vdisplay(&self) -> Option<crate::vdisplay::VirtualDisplayManager> {
         self.sh.vdisplay.clone()
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn serve_local(&self, mut listener: crate::pipe::Listener) -> Result<()> {
+        let weak = Arc::downgrade(&self.sh);
+        listener.serve(move |req| {
+            let Some(sh) = weak.upgrade().filter(|sh| !sh.is_stopped()) else {
+                return "err\tnode stopped\n".into();
+            };
+            Node { sh }.request(req)
+        })?;
+        *self.sh.listener.lock().unwrap() = Some(listener);
+        Ok(())
+    }
+
+
+    #[cfg(any(test, feature = "desktop"))]
     /// Goes offline for good (the service takes over): sessions end, the
     /// endpoint closes, the device key is free for another process.
     pub async fn stop(&self) {
@@ -385,6 +413,8 @@ impl Node {
         // First, with the handoff code (a closed connection keeps its first code).
         self.sh.close_meets(net::CLOSE_HANDOFF, b"handoff");
         self.sh.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(target_os = "linux")]
+        self.sh.listener.lock().unwrap().take();
         // Their dials in flight go too (`peer_loop`).
         for p in self.sh.st.lock().unwrap().peers.values() {
             p.wake.notify_one();
@@ -399,7 +429,9 @@ impl Node {
         // start: it would not know the controllers' displays (they would
         // never expire), and the persistent ones need pings until it does.
         // Restore physical displays BEFORE tearing down virtual displays on handoff.
+        #[cfg(win_mac_desktop)]
         self.sh.privacy.shutdown(false);
+        #[cfg(win_mac_desktop)]
         if let Some(vd) = &self.sh.vdisplay {
             vd.shutdown(true);
         }
@@ -418,6 +450,8 @@ impl Node {
         self.sh.close_meets(net::CLOSE_STOPPED, b"leaving");
         // No new dials, and those in flight go (`peer_loop`).
         self.sh.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(target_os = "linux")]
+        self.sh.listener.lock().unwrap().take();
         for p in self.sh.st.lock().unwrap().peers.values() {
             p.wake.notify_one();
         }
@@ -455,7 +489,9 @@ impl Node {
         let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(500));
         self.sh.close_endpoint(left).await;
         // Always restore physical displays BEFORE closing SudoVDA virtual displays.
+        #[cfg(win_mac_desktop)]
         self.sh.privacy.shutdown(code == net::CLOSE_SHUTDOWN);
+        #[cfg(win_mac_desktop)]
         if let Some(vd) = &self.sh.vdisplay {
             // In service mode, helper stops on user switch / logoff are followed
             // by a new helper within ~0.5s: keeping the persistent displays
@@ -606,6 +642,7 @@ async fn resume_loop(sh: Arc<Shared>) {
         sh.fallback_wake.notify_one();
         sh.guests_wake.notify_one();
         sh.changed();
+        #[cfg(win_mac_desktop)]
         if let Some(vd) = sh.vdisplay.clone() {
             let sh_vd = sh.clone();
             tokio::spawn(async move {
@@ -672,9 +709,24 @@ pub(super) async fn renew(sh: &Arc<Shared>, detoured: bool) -> Result<()> {
 }
 
 /// The node of `remote-control host` and of the service's helper: no window.
-pub async fn run_headless(opts: Options) -> Result<()> {
+pub(crate) async fn start_local(opts: Options) -> Result<Node> {
+    // Bind before going online: a bad runtime directory or an occupied
+    // socket must fail startup, not leave an unreachable background node.
+    #[cfg(target_os = "linux")]
+    let listener = super::request::listen().context("bind the local node socket")?;
     let node = Node::start(opts).await.context("start the node")?;
+    #[cfg(win_mac_desktop)]
     serve_pipe(&node);
+    #[cfg(target_os = "linux")]
+    if let Err(err) = node.serve_local(listener) {
+        node.goodbye(net::CLOSE_STOPPED).await;
+        return Err(err);
+    }
+    Ok(node)
+}
+
+pub async fn run_headless(opts: Options) -> Result<()> {
+    let node = start_local(opts).await?;
     let code = crate::goaway::wait().await;
     if code == net::CLOSE_HANDOFF {
         node.stop_for_handoff().await;

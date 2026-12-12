@@ -10,7 +10,12 @@ impl Node {
         let f: Vec<&str> = line.split('\t').collect();
         let parse_id = |i: usize| f.get(i).and_then(|s| s.trim().parse::<EndpointId>().ok());
         match f[0] {
-            "version" => return format!("ok\n{}\n", crate::update::APP_VERSION),
+            "version" => return format!("ok\n{}\n", crate::release::APP_VERSION),
+            #[cfg(not(win_mac_desktop))]
+            "prepare-update" | "admin-check-update" | "admin-trigger-update" => {
+                return "err\tself-update is not supported on Linux\n".into();
+            }
+            #[cfg(win_mac_desktop)]
             "prepare-update" => {
                 self.sh.rt.block_on(self.stop_for_handoff());
                 return "ok\n".into();
@@ -28,12 +33,14 @@ impl Node {
                     None => "err\tbad id\n".into(),
                 };
             }
+            #[cfg(win_mac_desktop)]
             "admin-check-update" => {
                 return match parse_id(1) {
                     Some(id) => self.format_admin_res(self.admin_call(id, proto::ADMIN_CHECK_UPDATE, String::new(), Duration::from_secs(20))),
                     None => "err\tbad id\n".into(),
                 };
             }
+            #[cfg(win_mac_desktop)]
             "admin-trigger-update" => {
                 return match parse_id(1) {
                     Some(id) => {
@@ -161,7 +168,9 @@ impl Node {
                     h.cut.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
                 host::close_sessions(net::CLOSE_DISCONNECTED);
+                #[cfg(win_mac_desktop)]
                 let privacy = self.sh.privacy.clone();
+                #[cfg(win_mac_desktop)]
                 if privacy.is_active() {
                     let _ = std::thread::Builder::new()
                         .name("privacy-disconnect".into())
@@ -180,8 +189,11 @@ impl Node {
                 self.sh.st.lock().unwrap().suggest = None;
                 Ok(String::new())
             }
+            #[cfg(win_mac_desktop)]
             "vdisplay-status" => self.vdisplay_status(),
+            #[cfg(win_mac_desktop)]
             "vdisplay-list" => self.vdisplay_list(),
+            #[cfg(win_mac_desktop)]
             "vdisplay-add" => match (
                 f.get(1).and_then(|s| s.parse::<u16>().ok()),
                 f.get(2).and_then(|s| s.parse::<u16>().ok()),
@@ -192,9 +204,13 @@ impl Node {
                 }
                 _ => Err(anyhow!("bad dimensions")),
             },
+            #[cfg(win_mac_desktop)]
             "vdisplay-close" => self.vdisplay_close(f.get(1).copied().unwrap_or("")),
+            #[cfg(win_mac_desktop)]
             "vdisplay-recover" => self.sh.privacy.recover_local_layout().map(|()| String::new()),
+            #[cfg(win_mac_desktop)]
             "vdisplay-install" => self.vdisplay_install(),
+            #[cfg(win_mac_desktop)]
             "vdisplay-uninstall" => self.vdisplay_uninstall(),
             other => Err(anyhow!("unknown request {other}")),
         };
@@ -338,9 +354,11 @@ impl Node {
         for r in rows {
             out += &r;
         }
+        #[cfg(win_mac_desktop)]
         if sh.privacy.is_recovering() {
             out += "vdisplay-recovery\n";
         }
+        #[cfg(win_mac_desktop)]
         if let Some(vd) = &sh.vdisplay {
             let (state, err) = format_driver_state(&vd.driver_state(false));
             let (lw, lh, lhz) = vd.last_local_spec();
@@ -352,6 +370,10 @@ impl Node {
         out
     }
 
+}
+
+#[cfg(win_mac_desktop)]
+impl Node {
     fn vdisplay_mgr(&self) -> Result<&crate::vdisplay::VirtualDisplayManager> {
         self.sh
             .vdisplay
@@ -411,6 +433,9 @@ impl Node {
         Ok(String::new())
     }
 
+}
+
+impl Node {
     fn format_admin_res(&self, r: Result<String>) -> String {
         match r {
             Ok(body) => format!("ok\n{body}"),
@@ -480,7 +505,7 @@ impl Shared {
         let st = self.st.lock().unwrap();
         let s = &st.settings;
         let mut out = String::new();
-        out += &format!("version={}\n", crate::update::APP_VERSION);
+        out += &format!("version={}\n", crate::release::APP_VERSION);
         out += &format!("service={}\n", self.opts.service as u8);
         out += &format!("name={}\n", clean(&s.name));
         out += &format!("shown_name={}\n", s.shown_name());
@@ -494,6 +519,7 @@ impl Shared {
         out += &format!("lock_control={}\n", s.lock_control as u8);
         out += &format!("stay_awake={}\n", s.stay_awake as u8);
         out += &format!("host_only={}\n", s.host_only as u8);
+        #[cfg(win_mac_desktop)]
         if let Some(dir) = self.opts.key.parent()
             && let Some(res) = crate::update::read_update_result(dir)
         {
@@ -515,6 +541,7 @@ impl Shared {
         {
             let mut st = self.st.lock().unwrap();
             let before = relays_of(&st.settings, &st.relay_active);
+            #[cfg(win_mac_desktop)]
             let before_boot = st.settings.boot_online;
             for line in payload.lines() {
                 let Some((k, v)) = line.split_once('=') else { continue };
@@ -543,7 +570,9 @@ impl Shared {
                 st.settings.relays.clear();
                 st.settings.primary = false;
             }
+            #[cfg(win_mac_desktop)]
             crate::power::STAY_AWAKE.store(st.settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
+            #[cfg(win_mac_desktop)]
             if self.opts.service
                 && before_boot != st.settings.boot_online
                 && let Err(e) = crate::install::set_auto_start(st.settings.boot_online)
@@ -591,6 +620,11 @@ impl Shared {
                 Ok(cfg) => Msg::AdminResp { ok: true, payload: cfg },
                 Err(e) => Msg::AdminResp { ok: false, payload: format!("{e:#}") },
             },
+            #[cfg(not(win_mac_desktop))]
+            proto::ADMIN_CHECK_UPDATE | proto::ADMIN_TRIGGER_UPDATE => {
+                Msg::AdminResp { ok: false, payload: "self-update is not supported on Linux".into() }
+            }
+            #[cfg(win_mac_desktop)]
             proto::ADMIN_CHECK_UPDATE => match crate::update::check().await {
                 Ok(crate::update::CheckResult::UpToDate { current }) => {
                     Msg::AdminResp { ok: true, payload: format!("up_to_date\t{current}") }
@@ -601,6 +635,7 @@ impl Shared {
                 }
                 Err(e) => Msg::AdminResp { ok: false, payload: format!("{e:#}") },
             },
+            #[cfg(win_mac_desktop)]
             proto::ADMIN_TRIGGER_UPDATE => {
                 let Ok(permit) = self.pending_update.try_acquire() else {
                     return Msg::AdminResp { ok: false, payload: crate::i18n::tr("更新正在进行", "An update is already in progress").into() };
@@ -658,6 +693,7 @@ impl Shared {
     }
 }
 
+#[cfg(win_mac_desktop)]
 fn format_driver_state(s: &crate::vdisplay::DriverState) -> (&'static str, String) {
     match s {
         crate::vdisplay::DriverState::Installed => ("installed", String::new()),
@@ -667,6 +703,7 @@ fn format_driver_state(s: &crate::vdisplay::DriverState) -> (&'static str, Strin
     }
 }
 
+#[cfg(win_mac_desktop)]
 fn format_vdisp_row(d: &crate::vdisplay::VirtualDisplayInfo) -> String {
     let (src_kind, src_name) = match &d.source {
         crate::vdisplay::DisplaySource::Local => ("local", String::new()),
@@ -749,12 +786,19 @@ fn my_session() -> u32 {
     s
 }
 
-/// macOS: one node per user; the user id names its socket.
-#[cfg(not(windows))]
+/// Unix: one node per user; the user id names its socket.
+#[cfg(unix)]
 fn my_session() -> u32 {
     unsafe { libc::getuid() }
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn listen() -> Result<crate::pipe::Listener> {
+    let name = test_pipe().unwrap_or_else(|| user_pipe(my_session()));
+    crate::pipe::listen(&name)
+}
+
+#[cfg(win_mac_desktop)]
 /// Serves `node.request` on its pipe: the service's to the user signed in
 /// on the helper's session, else this session's to this user only.
 pub fn serve_pipe(node: &Node) {
@@ -806,11 +850,13 @@ pub fn call(req: &str) -> Result<String> {
 
 /// One request to the node whose settings are this user's: the service's,
 /// else the one in this Windows session, never another session's.
+#[cfg(win_mac_desktop)]
 pub fn call_here(req: &str) -> Result<String> {
     call_here_with_wait(req, Duration::from_secs(2))
 }
 
 /// Like [`call_here`], with a custom pipe connect/reply timeout.
+#[cfg(win_mac_desktop)]
 pub fn call_here_with_wait(req: &str, wait: Duration) -> Result<String> {
     if let Some(p) = test_pipe() {
         return crate::pipe::call(&p, req, wait);

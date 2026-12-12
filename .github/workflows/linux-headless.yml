@@ -1,0 +1,81 @@
+name: Linux headless
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    # A fresh Jammy userspace, not the desktop libraries preinstalled on hosted runners.
+    container: ubuntu:22.04
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - name: Install build prerequisites only
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates curl git cmake pkg-config
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check native target and headless dependency graph
+        run: |
+          rustc -vV | grep -Fx 'host: x86_64-unknown-linux-gnu'
+          cargo tree --locked -p remote-control --no-default-features -e normal,build --prefix none --format '{p}' > deps.txt
+          if grep -E '^(pipewire|libspa|ffmpeg|winit|egui|eframe|wgpu|clang-sys|libclang)([- ]|$)' deps.txt; then
+            echo 'Unexpected desktop/build dependency' >&2
+            exit 1
+          fi
+      - name: Build and test the headless CLI
+        run: |
+          cargo build --locked -p remote-control --no-default-features
+          # Apply the warning gate to this binary, not vendored dependencies.
+          cargo rustc --locked -p remote-control --no-default-features --bin remote-control -- -D warnings
+          cargo test --locked -p remote-control --no-default-features --bin remote-control
+          ldd target/debug/remote-control | tee libs.txt
+          grep -F 'libc.so.6' libs.txt
+          if grep -E 'not found|lib(pipewire|spa-|avcodec|avformat|avutil|swscale|clang|X11|xcb|wayland|gtk|vulkan|EGL|GL)' libs.txt; then
+            echo 'Unexpected native dependency' >&2
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: headless-jammy
+          path: target/debug/remote-control
+          if-no-files-found: error
+          retention-days: 1
+
+  smoke:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: headless-jammy
+          path: bin
+      - name: Smoke the same Ubuntu 22.04 binary on loopback only
+        run: |
+          chmod +x bin/remote-control
+          sudo unshare --net -- bash -ec '
+            ip link set lo up
+            exec runuser -u "$SUDO_USER" -- python3 -I .github/scripts/smoke-linux-headless.py bin/remote-control
+          '

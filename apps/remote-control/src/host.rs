@@ -125,8 +125,9 @@ impl HostArgs {
     }
 }
 
-/// Desktop sessions in progress, for `close_sessions`.
-static SESSIONS: std::sync::Mutex<Vec<Connection>> = std::sync::Mutex::new(Vec::new());
+use crate::sessions::SESSIONS;
+pub use crate::sessions::{close_sessions, session_count, track};
+
 /// Tracks active desktop sessions and peer-scoped disconnect policy so
 /// `lock_on_disconnect` survives when a primary window closes slightly before
 /// its detached display windows finish disconnecting.
@@ -431,34 +432,8 @@ fn notify_detached_monitors_changed() {
     }
 }
 
-/// Closes every desktop session with `code` (`net::CLOSE_*`), so viewers
-/// learn why at once instead of at the idle timeout.
-pub fn close_sessions(code: u32) {
-    let reason: &[u8] = match code {
-        net::CLOSE_SHUTDOWN => b"restarting or shutting down",
-        net::CLOSE_DISCONNECTED => b"disconnected on the host",
-        _ => b"host stopped",
-    };
-    for c in SESSIONS.lock().unwrap().drain(..) {
-        c.close(code.into(), reason);
-    }
-}
-
-pub fn session_count() -> usize {
-    SESSIONS.lock().unwrap().len()
-}
-
-/// A shell, command or copy (`term`) counts as a session: 【断开】 and going away end it too.
-pub fn track(conn: &Connection) {
-    SESSIONS.lock().unwrap().push(conn.clone());
-}
-
 pub async fn untrack(conn: &Connection, privacy: &crate::privacy::PrivacyController) {
-    let idle = {
-        let mut sessions = SESSIONS.lock().unwrap();
-        sessions.retain(|c| c.stable_id() != conn.stable_id());
-        sessions.is_empty()
-    };
+    let idle = crate::sessions::remove(conn);
     if idle {
         let privacy = privacy.clone();
         if let Err(e) = tokio::task::spawn_blocking(move || privacy.restore_dpi_if_idle()).await {

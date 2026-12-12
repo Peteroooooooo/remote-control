@@ -2,6 +2,7 @@ use super::*;
 
 pub(super) const LINGER: Duration = Duration::from_secs(60);
 
+#[cfg(feature = "desktop")]
 /// A desktop session request: who it is (its proof), whether it may, then the session.
 pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crate::cc::Floor) {
     let remote = conn.remote_id();
@@ -29,7 +30,7 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
             return;
         }
     };
-    let Admitted { name, auto_accept } = match admit(&sh, device, &conn, &mut send, &Msg::Waiting.encode()).await {
+    let admission = match admit_inner(&sh, device, &conn, &mut send, &Msg::Waiting.encode(), Access::Desktop).await {
         Ok(a) => a,
         Err(code) => {
             log!("refused a session from {} (close code {code})", device.fmt_short());
@@ -37,8 +38,16 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
             return;
         }
     };
-    log!("{name} ({}) controls this computer now", device.fmt_short());
+    let name = admission.name;
+    log!("desktop request from {name} ({})", device.fmt_short());
     sh.changed();
+    #[cfg(linux_desktop)]
+    let paired = sh.st.lock().unwrap().store.get(&device).is_some();
+    #[cfg(linux_desktop)]
+    let r = host::session(
+        conn.clone(), send, recv, hello.0, format!("{name} ({device})"), paired, floor,
+    ).await;
+    #[cfg(win_mac_desktop)]
     let r = host::session(
         conn.clone(),
         send,
@@ -50,7 +59,7 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
         name.clone(),
         sh.vdisplay.clone(),
         sh.privacy.clone(),
-        auto_accept,
+        admission.auto_accept,
         floor,
     )
     .await;
@@ -62,7 +71,7 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
     // with the same session for a while, and is let in again without asking.
     let lost = transport_lost(conn.close_reason().as_ref());
     if lost {
-        log!("the connection to {name} was lost: let in again without asking for {} s", LINGER.as_secs());
+        log!("the connection to {name} was lost: reserving its slot for {} s", LINGER.as_secs());
     }
     end_use(&mut sh.st.lock().unwrap(), lost);
     sh.changed();
@@ -72,6 +81,7 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
 /// (no packets for the idle timeout, or a stateless reset after the other
 /// side's endpoint went away): not the viewer leaving, nor this computer
 /// ending it (【断开】, stopping, a refusal).
+#[cfg(any(test, feature = "desktop"))]
 pub(super) fn transport_lost(reason: Option<&iroh::endpoint::ConnectionError>) -> bool {
     use iroh::endpoint::ConnectionError;
     matches!(reason, Some(ConnectionError::TimedOut | ConnectionError::Reset))
@@ -337,9 +347,9 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
             return conn.close(net::CLOSE_NOT_MET.into(), b"bad proof");
         }
     };
-    let allow_locked = open.what != term::What::Shell;
+    let access = Access::terminal(open.what);
     let Admitted { name, auto_accept } =
-        match admit_inner(&sh, device, &conn, &mut send, &term::frame(term::WAITING, &[]), allow_locked).await {
+        match admit_inner(&sh, device, &conn, &mut send, &term::frame(term::WAITING, &[]), access).await {
             Ok(a) => a,
             Err(code) => {
                 log!("refused a terminal request from {} (close code {code})", device.fmt_short());
@@ -383,8 +393,15 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
             );
             sh.changed();
             host::track(&conn);
-            let r = term::serve(open.clone(), conn.clone(), send, recv, sh.opts.service, ai_admin, sh.vdisplay.clone()).await;
+            let r = term::serve(
+                open.clone(), conn.clone(), send, recv, sh.opts.service, ai_admin,
+                #[cfg(win_mac_desktop)]
+                sh.vdisplay.clone(),
+            ).await;
+            #[cfg(win_mac_desktop)]
             host::untrack(&conn, &sh.privacy).await;
+            #[cfg(not(win_mac_desktop))]
+            host::remove(&conn);
             if let Err(e) = &r {
                 log!("{what:?} for {name}: {e:#}");
             }
@@ -416,6 +433,11 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
                         if let Some(open2) = open2 {
                             let re_admitted = {
                                 let mut st = sh.st.lock().unwrap();
+                                #[cfg(target_os = "linux")]
+                                if let Err(code) = linux_access(&st, &device, Access::terminal(open2.what)) {
+                                    conn.close(code.into(), b"terminal no longer authorized");
+                                    break;
+                                }
                                 hosting_over(&mut st);
                                 match &st.hosting {
                                     Some(h) if h.id == device => {
@@ -461,29 +483,55 @@ struct Admitted {
     auto_accept: bool,
 }
 
-/// Whether `device` may control this computer now (`target-plan` 2, 6):
-/// "my computer" goes in; otherwise the user is asked (one popup at a time,
-/// not on the lock screen). On success the
-/// session is marked as hosted and its bar shows. Errors are close codes.
-async fn admit(sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &mut iroh::endpoint::SendStream, waiting: &[u8]) -> Result<Admitted, u32> {
-    admit_inner(sh, device, conn, send, waiting, false).await
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Access {
+    #[cfg(feature = "desktop")]
+    Desktop,
+    Shell,
+    Command,
 }
 
-/// When `allow_locked_auto` is true (non-desktop `exec`/`cp` from an `auto_accept`
-/// "my computer" peer), admission succeeds even when the host is locked or headless.
+impl Access {
+    fn terminal(what: term::What) -> Self {
+        if what == term::What::Shell { Self::Shell } else { Self::Command }
+    }
+}
+
+// Check each request before considering an existing hosting slot or handoff.
+// A paired desktop peer can only proceed to host::session, which separately
+// requires an unlocked login and local approval, even for auto-accept devices.
+// Pairing or desktop approval never authorizes shell, command or file access.
+#[cfg(target_os = "linux")]
+pub(super) fn linux_access(st: &St, device: &EndpointId, access: Access) -> Result<(), u32> {
+    let saved = st.store.get(device).ok_or(net::CLOSE_NOT_MET)?;
+    match access {
+        #[cfg(linux_desktop)]
+        Access::Desktop => Ok(()),
+        Access::Command if saved.auto_accept => Ok(()),
+        Access::Shell if saved.auto_accept && st.settings.lock_control => Ok(()),
+        _ => Err(net::CLOSE_LOCKED),
+    }
+}
+
 async fn admit_inner(
     sh: &Arc<Shared>,
     device: EndpointId,
     conn: &Connection,
     send: &mut iroh::endpoint::SendStream,
     waiting: &[u8],
-    allow_locked_auto: bool,
+    access: Access,
 ) -> Result<Admitted, u32> {
-    let (kind, name, mut visibility) = {
+    #[cfg(win_mac_desktop)]
+    let prompt;
+    {
+        #[cfg(win_mac_desktop)]
+        let desktop_shown = desktop::user_desktop_shown;
         let mut st = sh.st.lock().unwrap();
         if device == sh.me {
             return Err(net::CLOSE_NOT_MET);
         }
+        #[cfg(target_os = "linux")]
+        linux_access(&st, &device, access)?;
         let name = sh.shown_name(&st, &device);
         let listed = st.store.get(&device).cloned();
         let auto_accept = listed.as_ref().is_some_and(|d| d.auto_accept);
@@ -493,7 +541,8 @@ async fn admit_inner(
                 if !can_yield_idle_hosting(h.id, h.uses, device, auto_accept) {
                     return Err(net::CLOSE_BUSY);
                 }
-                if !(allow_locked_auto && auto_accept) && !st.settings.lock_control && !desktop::user_desktop_shown() {
+                #[cfg(win_mac_desktop)]
+                if !(access == Access::Command && auto_accept) && !st.settings.lock_control && !desktop_shown() {
                     return Err(net::CLOSE_LOCKED);
                 }
                 log!(
@@ -512,7 +561,8 @@ async fn admit_inner(
             }
             None => {}
         }
-        if !(allow_locked_auto && auto_accept) && !st.settings.lock_control && !desktop::user_desktop_shown() {
+        #[cfg(win_mac_desktop)]
+        if !(access == Access::Command && auto_accept) && !st.settings.lock_control && !desktop_shown() {
             return Err(net::CLOSE_LOCKED);
         }
         if st.handoff_host.as_ref().is_some_and(|(hid, _, deadline)| *hid == device && Instant::now() < *deadline) {
@@ -526,81 +576,101 @@ async fn admit_inner(
             start_hosting(sh, &mut st, device, &name);
             return Ok(Admitted { name, auto_accept: true });
         }
-        if !desktop::user_desktop_shown() {
+        // Linux paired devices reach the local approval UI, not an implicit
+        // grant. This branch is unreachable for a non-auto terminal.
+        #[cfg(not(win_mac_desktop))]
+        {
+            let _ = (conn, send, waiting);
+            #[cfg(linux_desktop)]
+            if access == Access::Desktop && listed.is_some() {
+                start_hosting(sh, &mut st, device, &name);
+                return Ok(Admitted { name, auto_accept });
+            }
             return Err(net::CLOSE_LOCKED);
         }
-        let met = st.peers.get(&device).and_then(|p| p.met).filter(|m| match m {
-            Met::Lan => sh.lan_open(&st),
-            Met::Code => sh.lobby_open(&st),
-        });
-        // A device asking from the LAN is met on the LAN, as its hello would
-        // be (`on_hi`), even if its lobby connection just went away.
-        let met = met.or_else(|| {
-            let on_lan = st.peers.get(&device).is_some_and(|p| p.on_lan()) || net::lan_addr(conn).is_some();
-            (on_lan && st.settings.lan_visible && !st.store.is_forgotten(&device)).then(|| {
-                st.peers.entry(device).or_insert_with(Peer::new).met = Some(Met::Lan);
-                Met::Lan
-            })
-        });
-        let kind = match (&listed, met) {
-            (Some(_), _) => Kind::Trusted,
-            (None, Some(m)) => Kind::New { via_code: m == Met::Code },
-            (None, None) => return Err(net::CLOSE_NOT_MET),
+        #[cfg(win_mac_desktop)]
+        {
+            if !desktop_shown() {
+                return Err(net::CLOSE_LOCKED);
+            }
+            let met = st.peers.get(&device).and_then(|p| p.met).filter(|m| match m {
+                Met::Lan => sh.lan_open(&st),
+                Met::Code => sh.lobby_open(&st),
+            });
+            // A device asking from the LAN is met on the LAN, as its hello would
+            // be (`on_hi`), even if its lobby connection just went away.
+            let met = met.or_else(|| {
+                let on_lan = st.peers.get(&device).is_some_and(|p| p.on_lan()) || net::lan_addr(conn).is_some();
+                (on_lan && st.settings.lan_visible && !st.store.is_forgotten(&device)).then(|| {
+                    st.peers.entry(device).or_insert_with(Peer::new).met = Some(Met::Lan);
+                    Met::Lan
+                })
+            });
+            let kind = match (&listed, met) {
+                (Some(_), _) => Kind::Trusted,
+                (None, Some(m)) => Kind::New { via_code: m == Met::Code },
+                (None, None) => return Err(net::CLOSE_NOT_MET),
+            };
+            if st.asking.is_some() {
+                return Err(net::CLOSE_BUSY);
+            }
+            st.asking = Some(name.clone());
+            let visibility = (kind == Kind::New { via_code: false }).then(|| sh.lan_visibility.subscribe());
+            prompt = (kind, name, visibility);
+        }
+    }
+    #[cfg(win_mac_desktop)]
+    {
+        let (kind, name, mut visibility) = prompt;
+        sh.changed();
+        let _ = send.write_all(waiting).await;
+        log!("asking whether {name} ({}) may control this computer", device.fmt_short());
+        let mut asking = consent::ask(&name, kind, ASK_WAIT);
+        let answer = tokio::select! {
+            a = &mut asking.rx => a.unwrap_or(Answer::Cancelled),
+            _ = lan_visibility_changed(&mut visibility) => {
+                asking.cancel();
+                Answer::Cancelled
+            }
+            _ = conn.closed() => {
+                asking.cancel();
+                Answer::Cancelled
+            }
+            _ = tokio::time::sleep(ASK_WAIT + Duration::from_secs(2)) => {
+                asking.cancel();
+                Answer::NoAnswer
+            }
         };
-        if st.asking.is_some() {
-            return Err(net::CLOSE_BUSY);
-        }
-        st.asking = Some(name.clone());
-        let visibility = (kind == Kind::New { via_code: false }).then(|| sh.lan_visibility.subscribe());
-        (kind, name, visibility)
-    };
-    sh.changed();
-    let _ = send.write_all(waiting).await;
-    log!("asking whether {name} ({}) may control this computer", device.fmt_short());
-    let mut asking = consent::ask(&name, kind, ASK_WAIT);
-    let answer = tokio::select! {
-        a = &mut asking.rx => a.unwrap_or(Answer::Cancelled),
-        _ = lan_visibility_changed(&mut visibility) => {
-            asking.cancel();
-            Answer::Cancelled
-        }
-        _ = conn.closed() => {
-            asking.cancel();
-            Answer::Cancelled
-        }
-        _ = tokio::time::sleep(ASK_WAIT + Duration::from_secs(2)) => {
-            asking.cancel();
-            Answer::NoAnswer
-        }
-    };
-    log!("answer for {name}: {answer:?}");
-    let mut st = sh.st.lock().unwrap();
-    st.asking = None;
-    match answer {
-        Answer::Deny => return Err(net::CLOSE_DENIED),
-        Answer::NoAnswer | Answer::Cancelled => return Err(net::CLOSE_NO_ANSWER),
-        Answer::Allow => {}
-        Answer::AllowAlways => {
-            // As if the user had made it "my device" in the lobby.
-            if let Some(d) = st.store.get_mut(&device).filter(|d| !d.auto_accept) {
-                d.auto_accept = true;
-                sh.save(&mut st);
-                log!("{name} ({}) is now allowed without asking", device.fmt_short());
-                sh.ensure(&mut st, device);
+        log!("answer for {name}: {answer:?}");
+        let mut st = sh.st.lock().unwrap();
+        st.asking = None;
+        match answer {
+            Answer::Deny => return Err(net::CLOSE_DENIED),
+            Answer::NoAnswer | Answer::Cancelled => return Err(net::CLOSE_NO_ANSWER),
+            Answer::Allow => {}
+            Answer::AllowAlways => {
+                // As if the user had made it "my device" in the lobby.
+                if let Some(d) = st.store.get_mut(&device).filter(|d| !d.auto_accept) {
+                    d.auto_accept = true;
+                    sh.save(&mut st);
+                    log!("{name} ({}) is now allowed without asking", device.fmt_short());
+                    sh.ensure(&mut st, device);
+                }
             }
         }
+        if conn.close_reason().is_some() || lan_consent_expired(st.settings.lan_visible, visibility.as_ref()) {
+            return Err(net::CLOSE_NO_ANSWER);
+        }
+        if st.hosting.as_ref().is_some_and(|h| h.id != device) {
+            return Err(net::CLOSE_BUSY);
+        }
+        let auto_accept = st.store.get(&device).is_some_and(|d| d.auto_accept);
+        start_hosting(sh, &mut st, device, &name);
+        Ok(Admitted { name, auto_accept })
     }
-    if conn.close_reason().is_some() || lan_consent_expired(st.settings.lan_visible, visibility.as_ref()) {
-        return Err(net::CLOSE_NO_ANSWER);
-    }
-    if st.hosting.as_ref().is_some_and(|h| h.id != device) {
-        return Err(net::CLOSE_BUSY);
-    }
-    let auto_accept = st.store.get(&device).is_some_and(|d| d.auto_accept);
-    start_hosting(sh, &mut st, device, &name);
-    Ok(Admitted { name, auto_accept })
 }
 
+#[cfg(win_mac_desktop)]
 pub(super) async fn lan_visibility_changed(visibility: &mut Option<watch::Receiver<bool>>) {
     if let Some(visibility) = visibility {
         let _ = visibility.changed().await;
@@ -609,12 +679,14 @@ pub(super) async fn lan_visibility_changed(visibility: &mut Option<watch::Receiv
     }
 }
 
+#[cfg(any(test, win_mac_desktop))]
 pub(super) fn lan_consent_expired(visible: bool, visibility: Option<&watch::Receiver<bool>>) -> bool {
     visibility.is_some_and(|v| !visible || v.has_changed().unwrap_or(true))
 }
 
 /// Whether an incoming `remember` request (`meet::EVENT_ASK`) should pop up a
 /// native desktop consent dialog instead of waiting silently for a closed lobby.
+#[cfg(any(test, win_mac_desktop))]
 pub(super) fn should_prompt_remember_popup(lobby_ui_visible: bool, asking_busy: bool, user_desktop: bool) -> bool {
     !lobby_ui_visible && !asking_busy && user_desktop
 }
@@ -626,17 +698,19 @@ pub(super) fn can_yield_idle_hosting(host_id: EndpointId, uses: u32, incoming: E
     host_id != incoming && uses == 0 && auto_accept
 }
 
-fn start_hosting(sh: &Arc<Shared>, st: &mut St, id: EndpointId, name: &str) {
+fn start_hosting(_sh: &Arc<Shared>, st: &mut St, id: EndpointId, name: &str) {
     if let Some(h) = st.hosting.as_mut().filter(|h| h.id == id) {
         h.uses += 1;
         h.idle_since = None;
         return;
     }
+    #[cfg(win_mac_desktop)]
     crate::power::wake_screen();
     let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(win_mac_desktop)]
     let bar = {
         let cut = cut.clone();
-        let privacy = sh.privacy.clone();
+        let privacy = _sh.privacy.clone();
         ctlbar::show(name, move || {
             cut.store(true, std::sync::atomic::Ordering::SeqCst);
             host::close_sessions(net::CLOSE_DISCONNECTED);
@@ -648,7 +722,11 @@ fn start_hosting(sh: &Arc<Shared>, st: &mut St, id: EndpointId, name: &str) {
             }
         })
     };
-    st.hosting = Some(Hosting { id, name: name.to_string(), _bar: bar, uses: 1, idle_since: None, cut });
+    st.hosting = Some(Hosting {
+        id, name: name.to_string(), uses: 1, idle_since: None, cut,
+        #[cfg(win_mac_desktop)]
+        _bar: bar,
+    });
 }
 
 /// One use of the hosting ended. `linger`: it was a command or a copy, or a

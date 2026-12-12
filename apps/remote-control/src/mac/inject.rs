@@ -320,9 +320,9 @@ impl Injector {
                 CGEventSourceSetUserData(src, crate::privacy::INJECTED_MARK);
             }
         }
+        // View-only sessions also create an injector. Only ask from an explicit local action.
         if !crate::macsys::can_post_events() {
             log!("input: this app may not control the Mac yet (System Settings > Privacy & Security > Accessibility)");
-            crate::macsys::request_post_events();
         }
         Injector {
             src,

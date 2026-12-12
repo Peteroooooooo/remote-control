@@ -49,12 +49,17 @@ use rc_node::peer_book::{Ask, KEEP_WAIT, MeetRtt, Remember, own_map};
 use rc_relay::api::{Guest, Invite, Kind as GuestKind, Refusal};
 use tokio::sync::{Notify, watch};
 
+#[cfg(win_mac_desktop)]
+use crate::{consent::{self, Answer, Kind}, ctlbar, desktop, pipeline::PipeConfig};
+#[cfg(not(feature = "desktop"))]
+use crate::sessions as host;
+#[cfg(feature = "desktop")]
+use crate::{host, proto::read_msg};
+
 use crate::{
-    consent::{self, Answer, Kind},
-    ctlbar, desktop, discovery, host, ident, log, meet, net,
+    discovery, ident, log, meet, net,
     net::PathKind,
-    pipeline::PipeConfig,
-    proto::{self, Msg, read_msg},
+    proto::{self, Msg},
     store::{self, Settings, Store, clean, relay_urls, url_list},
     term,
 };
@@ -69,7 +74,11 @@ mod request;
 mod state;
 
 pub use lifecycle::run_headless;
-pub use request::{PIPE, call, call_here, call_here_with_wait, serve_pipe};
+#[cfg(linux_desktop)]
+pub(crate) use lifecycle::start_local;
+pub use request::call;
+#[cfg(win_mac_desktop)]
+pub use request::{PIPE, call_here, call_here_with_wait, serve_pipe};
 
 pub struct Options {
     pub key: PathBuf,
@@ -80,7 +89,9 @@ pub struct Options {
     pub allow: Vec<EndpointId>,
     /// Answer LAN discovery and look for devices on the LAN.
     pub lan: bool,
+    #[cfg(win_mac_desktop)]
     pub pipe: PipeConfig,
+    #[cfg(win_mac_desktop)]
     /// Own the SudoVDA virtual display manager (true for helper/lobby/host; false for short-lived CLI/tests).
     pub manage_vdisplays: bool,
 }
@@ -197,6 +208,7 @@ struct Issued {
 struct Hosting {
     id: EndpointId,
     name: String,
+    #[cfg(win_mac_desktop)]
     _bar: ctlbar::Bar,
     uses: u32,
     idle_since: Option<Instant>,
@@ -243,6 +255,7 @@ struct St {
 
 struct Shared {
     opts: Options,
+    #[cfg(win_mac_desktop)]
     pending_update: tokio::sync::Semaphore,
     secret: SecretKey,
     me: EndpointId,
@@ -256,6 +269,9 @@ struct Shared {
     st: Mutex<St>,
     repaint: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     rt: tokio::runtime::Handle,
+    // Declared before the identity lock for the implicit drop path, too.
+    #[cfg(target_os = "linux")]
+    listener: Mutex<Option<crate::pipe::Listener>>,
     lock: Mutex<Option<net::IdLock>>,
     /// `Node::stop` was called: every loop ends.
     stopped: std::sync::atomic::AtomicBool,
@@ -275,8 +291,10 @@ struct Shared {
     fallback: std::sync::atomic::AtomicBool,
     /// Wakes `fallback_loop` to probe the relays now (re-test, relay list changed).
     fallback_wake: Notify,
+    #[cfg(win_mac_desktop)]
     /// Host virtual display manager (present when `opts.manage_vdisplays` is true).
     vdisplay: Option<crate::vdisplay::VirtualDisplayManager>,
+    #[cfg(win_mac_desktop)]
     /// Host privacy screen controller (exclusive virtual display + physical displays off).
     privacy: crate::privacy::PrivacyController,
     /// Local loopback proxy for pooled `rc/term/1` CLI connections (`(addr, token)`).
@@ -292,6 +310,7 @@ pub struct Node {
 
 const CONNECT_WAIT: Duration = Duration::from_secs(10);
 const CODE_LIFETIME: Duration = Duration::from_secs(3600);
+#[cfg(win_mac_desktop)]
 const ASK_WAIT: Duration = Duration::from_secs(30);
 
 fn hex(b: &[u8]) -> String {
@@ -308,6 +327,14 @@ fn unhex8(s: &str) -> Option<[u8; 8]> {
         *o = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
     }
     Some(out)
+}
+
+#[cfg(test)]
+fn test_options() -> Options {
+    #[cfg(win_mac_desktop)]
+    return host::HostArgs::defaults().node_options(false);
+    #[cfg(not(win_mac_desktop))]
+    Options { key: PathBuf::new(), service: false, allow: Vec::new(), lan: true }
 }
 
 #[cfg(test)]

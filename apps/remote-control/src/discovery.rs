@@ -29,7 +29,9 @@ pub fn local_device_form() -> u8 {
     static FORM: OnceLock<u8> = OnceLock::new();
     #[cfg(windows)]
     return *FORM.get_or_init(detect_windows_form);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    return *FORM.get_or_init(|| proto::FORM_UNKNOWN);
+    #[cfg(target_os = "macos")]
     *FORM.get_or_init(|| if crate::macsys::has_battery() { proto::FORM_LAPTOP } else { proto::FORM_DESKTOP })
 }
 

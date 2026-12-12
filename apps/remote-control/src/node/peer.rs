@@ -1,5 +1,5 @@
 use super::*;
-use super::hosting::{serve_desktop, serve_term};
+use super::hosting::serve_term;
 use super::relay::their_relay;
 
 /// A device not seen on the LAN for this long loses its LAN card (if not listed).
@@ -630,11 +630,7 @@ pub(super) async fn accept_loop(sh: Arc<Shared>, ep: Endpoint) {
             let from = sh.incoming_from(&incoming.remote_addr());
             let floor = crate::cc::Floor::new();
             let server_cfg = ep
-                .create_server_config_builder(vec![
-                    proto::ALPN.to_vec(),
-                    meet::ALPN.to_vec(),
-                    term::ALPN.to_vec(),
-                ])
+                .create_server_config_builder(net::node_protocols())
                 .set_transport_config(net::meet_transport_config_with_floor(floor.clone()))
                 .build();
             let accepting = match incoming.accept_with(Arc::new(server_cfg)) {
@@ -648,7 +644,10 @@ pub(super) async fn accept_loop(sh: Arc<Shared>, ep: Endpoint) {
             if conn.alpn() == meet::ALPN {
                 serve_meet(sh, conn).await;
             } else if conn.alpn() == proto::ALPN {
-                serve_desktop(sh, conn, floor).await;
+                #[cfg(feature = "desktop")]
+                super::hosting::serve_desktop(sh, conn, floor).await;
+                #[cfg(not(feature = "desktop"))]
+                conn.close(proto::CLOSE_DISPLAY_UNAVAILABLE.into(), b"headless host");
             } else if conn.alpn() == term::ALPN {
                 serve_term(sh, conn).await;
             } else {

@@ -1,7 +1,6 @@
 //! macOS plumbing shared by the `mac/` modules: the display rectangle the
 //! host maps input into, CoreGraphics display queries, permission checks and
-//! a few CoreFoundation helpers. Everything here is plain C API (no AppKit),
-//! so it may run on any thread.
+//! a few CoreFoundation helpers. Only the permission UI uses NSWorkspace.
 
 #![allow(dead_code)]
 
@@ -95,7 +94,6 @@ unsafe extern "C" {
     pub fn CGPreflightScreenCaptureAccess() -> bool;
     pub fn CGRequestScreenCaptureAccess() -> bool;
     pub fn CGPreflightPostEventAccess() -> bool;
-    pub fn CGRequestPostEventAccess() -> bool;
     pub fn CGPreflightListenEventAccess() -> bool;
 }
 
@@ -185,7 +183,8 @@ pub fn can_post_events() -> bool {
     unsafe { AXIsProcessTrusted() || CGPreflightPostEventAccess() }
 }
 
-/// Shows the system's Accessibility prompt if the permission is missing.
+/// One explicit prompt per click. AX's return value is the state *before* the
+/// asynchronous prompt, not a refusal; do not follow it with a second request.
 pub fn request_post_events() -> bool {
     unsafe {
         let keys = [kAXTrustedCheckOptionPrompt as *const c_void];
@@ -198,26 +197,33 @@ pub fn request_post_events() -> bool {
             &kCFTypeDictionaryKeyCallBacks as *const c_void,
             &kCFTypeDictionaryValueCallBacks as *const c_void,
         );
-        let ok = AXIsProcessTrustedWithOptions(dict);
-        if !dict.is_null() {
-            CFRelease(dict);
+        if dict.is_null() {
+            return false;
         }
-        ok || CGRequestPostEventAccess()
+        let ok = AXIsProcessTrustedWithOptions(dict);
+        CFRelease(dict);
+        ok || CGPreflightPostEventAccess()
     }
 }
 
-/// The two permissions a host needs, as the lobby shows them: (Screen
-/// Recording, Accessibility). Each check asks the TCC daemon: at most every 2 s.
+/// Lobby: (Screen Recording, Accessibility). Never use this cache to authorize input.
 pub fn host_permissions() -> (bool, bool) {
+    read_host_permissions(false)
+}
+
+/// A manual recheck or a return from Settings must not see the last cached value.
+pub fn refresh_host_permissions() -> (bool, bool) {
+    read_host_permissions(true)
+}
+
+fn read_host_permissions(force: bool) -> (bool, bool) {
     use std::{
         sync::Mutex,
         time::{Duration, Instant},
     };
     static LAST: Mutex<Option<(Instant, (bool, bool))>> = Mutex::new(None);
     let mut g = LAST.lock().unwrap();
-    if let Some((at, v)) = *g
-        && at.elapsed() < Duration::from_secs(2)
-    {
+    if !force && let Some((at, v)) = *g && at.elapsed() < Duration::from_secs(2) {
         return v;
     }
     let v = (can_capture_screen(), can_post_events());
@@ -225,38 +231,93 @@ pub fn host_permissions() -> (bool, bool) {
     v
 }
 
-/// The app's bundle id (Info.plist), which macOS keys the permissions by.
-const BUNDLE_ID: &str = "com.rc.remote-control";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostPermission {
+    Screen,
+    Input,
+}
 
-/// Opens System Settings › Privacy & Security at one list
-/// (`Privacy_ScreenCapture`, `Privacy_Accessibility`).
-pub fn open_privacy_pane(anchor: &str) {
-    let url = format!("x-apple.systempreferences:com.apple.preference.security?{anchor}");
-    if let Err(e) = std::process::Command::new("/usr/bin/open").arg(&url).spawn() {
-        crate::log!("open {url}: {e}");
+impl HostPermission {
+    fn service(self) -> &'static str {
+        match self {
+            Self::Screen => "ScreenCapture",
+            Self::Input => "Accessibility",
+        }
+    }
+
+    pub fn request(self) -> bool {
+        match self {
+            Self::Screen => can_capture_screen() || request_capture_screen(),
+            Self::Input => can_post_events() || request_post_events(),
+        }
+    }
+
+    pub fn open_settings(self) -> anyhow::Result<()> {
+        use objc2_foundation::{NSString, NSURL};
+        let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace();
+        let opened = self.open_pane(objc2::available!(macos = 13.0), |url| {
+            NSURL::URLWithString(&NSString::from_str(url)).is_some_and(|url| workspace.openURL(&url))
+        });
+        anyhow::ensure!(opened, "Could not open Privacy & Security");
+        Ok(())
+    }
+
+    // Launch Services confirms a handoff, not which row Settings displayed.
+    // Only try the legacy pane if the modern handoff failed, never on a timer.
+    fn open_pane(self, modern: bool, mut open: impl FnMut(&str) -> bool) -> bool {
+        let mut go = |pane: &str| open(&format!("x-apple.systempreferences:{pane}?Privacy_{}", self.service()));
+        (modern && go("com.apple.settings.PrivacySecurity.extension")) || go("com.apple.preference.security")
+    }
+
+    /// Only after explicit confirmation for this one permission; never re-prompt here.
+    pub fn reset(self) -> anyhow::Result<()> {
+        running_app()?;
+        let status = std::process::Command::new("/usr/bin/tccutil")
+            .args(["reset", self.service(), BUNDLE_ID])
+            .status()?;
+        anyhow::ensure!(status.success(), "Could not reset {} ({status})", self.service());
+        Ok(())
     }
 }
 
-/// The lobby's 「去开启」 for Screen Recording: the request puts the app in
-/// the list (the system asks once), and the list opens with its switch.
-pub fn ask_screen_recording() {
-    request_capture_screen();
-    open_privacy_pane("Privacy_ScreenCapture");
+const BUNDLE_ID: &str = "com.rc.remote-control";
+
+/// Do not point at another installed copy or reset its permissions from a bare CLI.
+fn running_app() -> anyhow::Result<objc2::rc::Retained<objc2_foundation::NSURL>> {
+    let bundle = objc2_foundation::NSBundle::mainBundle();
+    anyhow::ensure!(
+        bundle.bundleIdentifier().is_some_and(|id| id.to_string() == BUNDLE_ID)
+            && bundle.bundlePath().to_string().ends_with(".app"),
+        "Launch Remote Control.app first"
+    );
+    Ok(bundle.bundleURL())
 }
 
-/// The same for Accessibility (keyboard and mouse).
-pub fn ask_accessibility() {
-    request_post_events();
-    open_privacy_pane("Privacy_Accessibility");
+pub fn reveal_running_app() -> anyhow::Result<()> {
+    let selection = objc2_foundation::NSArray::from_retained_slice(&[running_app()?]);
+    objc2_app_kit::NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&selection);
+    Ok(())
 }
 
-/// For a switch that is on in System Settings but does not work: the grant
-/// belongs to an earlier build with another signature. Forgets both grants
-/// of this app (no admin rights needed) so that asking again lists it anew.
-pub fn reset_permissions() {
-    for service in ["ScreenCapture", "Accessibility"] {
-        let r = std::process::Command::new("/usr/bin/tccutil").args(["reset", service, BUNDLE_ID]).output();
-        crate::log!("tccutil reset {service}: {:?}", r.map(|o| o.status));
+#[cfg(test)]
+#[test]
+fn permission_links_only_retry_failed_handoffs_and_keep_the_selected_permission() {
+    for (item, name) in [(HostPermission::Screen, "ScreenCapture"), (HostPermission::Input, "Accessibility")] {
+        let modern = format!("x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_{name}");
+        let legacy = format!("x-apple.systempreferences:com.apple.preference.security?Privacy_{name}");
+        for (use_modern, first_ok, expected) in [
+            (true, true, vec![&modern]),
+            (true, false, vec![&modern, &legacy]),
+            (false, true, vec![&legacy]),
+        ] {
+            let mut calls = Vec::new();
+            assert!(item.open_pane(use_modern, |url| {
+                calls.push(url.to_owned());
+                first_ok || calls.len() == 2
+            }));
+            assert_eq!(calls.iter().collect::<Vec<_>>(), expected);
+        }
+        assert!(!item.open_pane(true, |_| false));
     }
 }
 

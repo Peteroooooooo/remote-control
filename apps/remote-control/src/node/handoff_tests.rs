@@ -78,15 +78,35 @@ fn old_lan_consent_does_not_survive_disabling_and_reenabling_discovery() {
     assert!(!lan_consent_expired(true, Some(&setting.subscribe())));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_rejects_updater_ipc_without_stopping_the_node() {
+    let dir = temp_dir("no-self-update");
+    std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
+    let mut opts = test_options();
+    opts.key = dir.join("device.key");
+    opts.lan = false;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let node = rt.block_on(Node::start(opts)).unwrap();
+    for verb in ["prepare-update", "admin-check-update", "admin-trigger-update"] {
+        let reply = node.request(verb);
+        assert!(reply.starts_with("err\tself-update"), "{verb}: {reply}");
+    }
+    assert!(node.request("version").starts_with("ok\n"));
+    rt.block_on(node.stop());
+    drop(node);
+    drop(rt);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn cli_code_requires_open_lobby_but_standalone_host_can_issue() {
     let dir = temp_dir("cli-code-lobby");
     std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
     // Do not start a service in this test: service startup updates SCM settings.
-    let mut opts = host::HostArgs::defaults().node_options(false);
+    let mut opts = test_options();
     opts.key = dir.join("device.key");
     opts.lan = false;
-    opts.manage_vdisplays = false;
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let node = rt.block_on(Node::start(opts)).unwrap();
     let issue = || {
@@ -120,10 +140,9 @@ fn cli_code_requires_open_lobby_but_standalone_host_can_issue() {
 fn remembered_host_cold_restart_new_port_reconnects_without_new_code() {
     let dir = temp_dir("cold-restart-new-port");
     let opts = |name: &str| {
-        let mut o = host::HostArgs::defaults().node_options(false);
+        let mut o = test_options();
         o.key = dir.join(name).join("device.key");
         o.lan = false;
-        o.manage_vdisplays = false;
         o
     };
     for name in ["controller", "host"] {
@@ -198,10 +217,9 @@ fn remembered_host_cold_restart_new_port_reconnects_without_new_code() {
 fn manual_retry_bumps_redial_and_wakes_in_flight_dial() {
     let dir = temp_dir("manual_retry");
     std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
-    let mut opts = host::HostArgs::defaults().node_options(false);
+    let mut opts = test_options();
     opts.key = dir.join("device.key");
     opts.lan = false;
-    opts.manage_vdisplays = false;
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let node = rt.block_on(Node::start(opts)).unwrap();
     let peer = id(71);
@@ -298,10 +316,9 @@ fn issue28_wan_filter_bounds_and_order() {
 fn view_direct_seen_hint_does_not_override_verified_route() {
     let dir = temp_dir("view_direct_seen");
     std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
-    let mut opts = host::HostArgs::defaults().node_options(false);
+    let mut opts = test_options();
     opts.key = dir.join("device.key");
     opts.lan = false;
-    opts.manage_vdisplays = false;
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let node = rt.block_on(Node::start(opts)).unwrap();
     let (peer, unknown) = (id(81), id(82));
@@ -346,10 +363,9 @@ fn view_direct_seen_hint_does_not_override_verified_route() {
 fn issue28_existing_meet_hands_only_same_saved_wan_ip_to_local_viewer() {
     let dir = temp_dir("issue28-meet");
     std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
-    let mut opts = host::HostArgs::defaults().node_options(false);
+    let mut opts = test_options();
     opts.key = dir.join("device.key");
     opts.lan = false;
-    opts.manage_vdisplays = false;
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
         let node = Node::start(opts).await.unwrap();
@@ -407,10 +423,9 @@ fn issue28_existing_meet_hands_only_same_saved_wan_ip_to_local_viewer() {
 fn dial_preserves_other_buckets_and_falls_back_to_all_public_relays() {
     let dir = temp_dir("dial_plan_fallback");
     std::fs::write(dir.join("settings.txt"), "public_relays=1\nlan_visible=0\n").unwrap();
-    let mut opts = host::HostArgs::defaults().node_options(false);
+    let mut opts = test_options();
     opts.key = dir.join("device.key");
     opts.lan = false;
-    opts.manage_vdisplays = false;
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let node = rt.block_on(Node::start(opts)).unwrap();
     let peer = id(73);
@@ -590,7 +605,7 @@ fn expired_missing_and_malformed_handoff_are_ignored() {
 fn lan_temp_peer_stays_strictly_on_lan_and_never_uses_relays() {
     let dir = temp_dir("lan_only");
     std::fs::write(dir.join("settings.txt"), "public_relays=1\nlan_visible=1\n").unwrap();
-    let mut o = host::HostArgs::defaults().node_options(false);
+    let mut o = test_options();
     o.key = dir.join("device.key");
     o.lan = false;
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
@@ -664,7 +679,7 @@ fn lan_temp_peer_stays_strictly_on_lan_and_never_uses_relays() {
 #[test]
 fn a_phone_says_so_and_the_relay_guest_list_carries_it() {
     let dir = temp_dir("phone_guest");
-    let mut o = host::HostArgs::defaults().node_options(false);
+    let mut o = test_options();
     o.key = dir.join("device.key");
     o.lan = false;
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
@@ -715,7 +730,7 @@ fn a_phone_says_so_and_the_relay_guest_list_carries_it() {
 fn goodbye_does_not_wait_for_a_dial_in_flight() {
     let dir = temp_dir("goodbye_dial");
     std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
-    let mut o = host::HostArgs::defaults().node_options(false);
+    let mut o = test_options();
     o.key = dir.join("device.key");
     o.lan = false;
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
@@ -750,7 +765,7 @@ fn paste_after_pending_forgotten_succeeds_first_try() {
         std::fs::write(d.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
     }
     let opts = |d: &std::path::Path| {
-        let mut o = host::HostArgs::defaults().node_options(false);
+        let mut o = test_options();
         o.key = d.join("device.key");
         o.lan = false;
         o
@@ -856,7 +871,7 @@ fn refuse_forgotten_clears_tombstone_for_lan_rediscovery() {
         std::fs::write(d.join("settings.txt"), "public_relays=0\nlan_visible=1\n").unwrap();
     }
     let opts = |d: &std::path::Path| {
-        let mut o = host::HostArgs::defaults().node_options(false);
+        let mut o = test_options();
         o.key = d.join("device.key");
         o.lan = false;
         o
@@ -1071,10 +1086,9 @@ fn allow_and_revoke_device_requests_mutate_store() {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let key = dir.join("device.key");
-    let mut opts = crate::host::HostArgs::defaults().node_options(false);
+    let mut opts = test_options();
     opts.key = key.clone();
     opts.lan = false;
-    opts.manage_vdisplays = false;
     let node = rt.block_on(Node::start(opts)).unwrap();
     let peer = SecretKey::from_bytes(&[42u8; 32]).public();
 
@@ -1137,10 +1151,9 @@ fn event_no_preserves_auto_accept_allow_but_removes_normal_listed_peer() {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let key = dir.join("device.key");
-    let mut opts = crate::host::HostArgs::defaults().node_options(false);
+    let mut opts = test_options();
     opts.key = key.clone();
     opts.lan = false;
-    opts.manage_vdisplays = false;
     let node = rt.block_on(Node::start(opts)).unwrap();
     let allowed_peer = SecretKey::from_bytes(&[43u8; 32]).public();
     let normal_peer = SecretKey::from_bytes(&[44u8; 32]).public();
@@ -1208,10 +1221,9 @@ fn agent_cli_v2_pooled_multistream_e2e() {
     }
 
     let make_opts = |dir: &Path| {
-        let mut o = crate::host::HostArgs::defaults().node_options(false);
+        let mut o = test_options();
         o.key = dir.join("device.key");
         o.lan = false;
-        o.manage_vdisplays = false;
         o
     };
 
@@ -1392,10 +1404,9 @@ fn batch_enroll_one_way_cap_and_revoke_e2e() {
     }
 
     let make_opts = |dir: &Path| {
-        let mut o = crate::host::HostArgs::defaults().node_options(false);
+        let mut o = test_options();
         o.key = dir.join("device.key");
         o.lan = false;
-        o.manage_vdisplays = false;
         o
     };
 
@@ -1513,4 +1524,86 @@ fn batch_enroll_one_way_cap_and_revoke_e2e() {
     rt.block_on(host1_node.stop());
     rt.block_on(ctrl_node.stop());
     let _ = std::fs::remove_dir_all(&root);
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_pairing_only_reaches_desktop_consent() -> Result<()> {
+    use super::hosting::{Access, linux_access};
+    let dir = temp_dir("linux-permissions");
+    std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n")?;
+    let mut opts = test_options();
+    opts.key = dir.join("device.key");
+    opts.lan = false;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let node = rt.block_on(Node::start(opts))?;
+    {
+        let mut st = node.sh.st.lock().unwrap();
+        let paired = id(93);
+        let allowed = id(94);
+        let removed = id(95);
+        st.store.add(paired);
+        st.store.add(allowed).auto_accept = true;
+        st.store.add(removed).auto_accept = true;
+        st.store.forget(&removed);
+        for lock_control in [false, true] {
+            st.settings.lock_control = lock_control;
+            #[cfg(linux_desktop)]
+            {
+                assert_eq!(linux_access(&st, &paired, Access::Desktop), Ok(()));
+                assert_eq!(linux_access(&st, &allowed, Access::Desktop), Ok(()));
+                assert_eq!(linux_access(&st, &removed, Access::Desktop), Err(net::CLOSE_NOT_MET));
+                assert_eq!(linux_access(&st, &id(96), Access::Desktop), Err(net::CLOSE_NOT_MET));
+            }
+            for access in [Access::Shell, Access::Command] {
+                assert_eq!(linux_access(&st, &paired, access), Err(net::CLOSE_LOCKED));
+                assert_eq!(linux_access(&st, &removed, access), Err(net::CLOSE_NOT_MET));
+            }
+            assert_eq!(linux_access(&st, &allowed, Access::Shell).is_ok(), lock_control);
+            assert_eq!(linux_access(&st, &allowed, Access::Command), Ok(()));
+        }
+    }
+    rt.block_on(node.stop());
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_ipc_stops_before_identity_reuse_and_preserves_replacements() -> Result<()> {
+    use std::{io::{Read, Write}, net::Shutdown, os::unix::net::UnixStream};
+    let dir = temp_dir("linux-ipc");
+    std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n")?;
+    let path = dir.join("node.sock");
+    let key = dir.join("device.key");
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    for handoff in [false, true] {
+        let mut opts = test_options();
+        opts.key = key.clone();
+        opts.lan = false;
+        let node = rt.block_on(Node::start(opts))?;
+        node.serve_local(crate::pipe::Listener::bind(path.clone())?)?;
+        let mut client = UnixStream::connect(&path)?;
+        client.set_read_timeout(Some(Duration::from_secs(2)))?;
+        client.write_all(b"version")?;
+        client.shutdown(Shutdown::Write)?;
+        let mut reply = String::new();
+        client.read_to_string(&mut reply)?;
+        assert!(reply.starts_with("ok\n"));
+        if handoff {
+            rt.block_on(node.stop_for_handoff());
+        } else {
+            rt.block_on(node.stop());
+        }
+        assert!(!path.exists());
+        let _lock = net::IdLock::acquire(&key, Duration::ZERO)?;
+        let original = crate::pipe::Listener::bind(path.clone())?;
+        std::fs::remove_file(&path)?;
+        let replacement = crate::pipe::Listener::bind(path.clone())?;
+        drop(original);
+        assert!(UnixStream::connect(&path).is_ok());
+        drop(replacement);
+        assert!(!path.exists());
+    }
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
 }

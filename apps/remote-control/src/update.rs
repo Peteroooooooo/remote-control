@@ -12,11 +12,7 @@ use rc_ident::{PublicKey, Signature};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const APP_VERSION: &str = env!("RC_APP_VERSION");
-
-const GITHUB_REPO: &str = "Peteroooooooo/remote-control";
-pub const GITHUB_URL: &str = "https://github.com/Peteroooooooo/remote-control";
-const CNB_REPO: &str = "peteroooooooo/remote-control";
+pub use crate::release::{APP_VERSION, GITHUB_URL, manifest_urls};
 const UPDATE_PUBLIC_KEY_HEX: &str = "9690e91c5328bd0ab4199ade23d4db93a66d37c9fc83a8baeb5efee017841686";
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -87,18 +83,6 @@ struct UpdateState {
     expected_version: String,
     attempt_id: Option<String>,
     service: bool,
-}
-
-/// The release manifest of this platform's build (the Mac build has its own).
-const MANIFEST: &str = if cfg!(target_os = "macos") { "latest-macos.json" } else { "latest.json" };
-
-pub fn manifest_urls() -> Vec<String> {
-    let mut urls = Vec::with_capacity(2);
-    if !CNB_REPO.is_empty() {
-        urls.push(format!("https://cnb.cool/{CNB_REPO}/-/releases/download/latest/{MANIFEST}"));
-    }
-    urls.push(format!("https://github.com/{GITHUB_REPO}/releases/latest/download/{MANIFEST}"));
-    urls
 }
 
 fn canonical_payload(version: &str, sha256: &str) -> Vec<u8> {

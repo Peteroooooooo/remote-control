@@ -12,14 +12,17 @@ mod client;
 mod host;
 mod protocol;
 mod shell;
+#[cfg(any(test, win_mac_desktop))]
+mod skill;
 
-pub use cli::{
-    CP_HELP, CpCliOpts, EXEC_HELP, ExecCliOpts, SkillState, cp_with_opts, exec_with_opts,
-    install_skill, shot, skill_state, ui, uninstall_skill, windows,
-};
+pub use cli::{CP_HELP, CpCliOpts, EXEC_HELP, ExecCliOpts, cp_with_opts, exec_with_opts};
+#[cfg(win_mac_desktop)]
+pub use cli::{shot, ui, windows};
+#[cfg(win_mac_desktop)]
+pub use skill::{SkillState, install_skill, skill_state, uninstall_skill};
 pub use client::devices;
 pub use host::{ServeOutcome, serve};
-pub use protocol::{ALPN, ERROR, OPEN, Open, WAITING, What, encode_hex_32, frame, read_frame, read_frame_io, write_frame, write_frame_io};
+pub use protocol::{ALPN, ERROR, OPEN, Open, ShellKind, WAITING, What, encode_hex_32, frame, read_frame, read_frame_io, write_frame, write_frame_io};
 #[cfg(test)]
 pub use cli::truncate_output;
 #[cfg(test)]
@@ -32,7 +35,9 @@ pub use protocol::{
     EXIT, EXIT_TIMEOUT, Fields, INPUT_END, OUTPUT, READY, READY_V2, SCRIPT, SCRIPT_END, STDERR,
     TIMEOUT,
 };
-pub use shell::{open_for_session, open_window, set_session, shell};
+pub use shell::shell;
+#[cfg(win_mac_desktop)]
+pub use shell::{open_for_session, open_window, set_session};
 
 #[cfg(test)]
 mod tests {
@@ -41,8 +46,28 @@ mod tests {
     use super::*;
     use crate::i18n::tr;
     use crate::term_proc::{self, Pty};
-    use cli::{install_skill_in, remote_side, skill_state_in, uninstall_skill_in};
+    use cli::remote_side;
+    use skill::{SkillState, install_skill_in, skill_state_in, uninstall_skill_in};
     use protocol::dest;
+
+    #[test]
+    fn shell_kind_aliases() {
+        for (kind, wire, names) in [
+            (ShellKind::Pwsh, 0, &["pwsh", "powershell", "ps", "default", "zsh"][..]),
+            (ShellKind::Cmd, 1, &["cmd", "sh", " SH "][..]),
+            (ShellKind::Wsl, 2, &["wsl", "bash"][..]),
+        ] {
+            assert_eq!(kind.to_u8(), wire);
+            assert_eq!(ShellKind::from_u8(wire).unwrap(), kind);
+            assert_eq!(kind.as_str(), names[0]);
+            for name in names {
+                assert_eq!(ShellKind::parse(name).unwrap(), kind, "{name}");
+            }
+        }
+        assert!(ShellKind::parse("fish").is_err());
+        assert!(ShellKind::parse(" ").is_err());
+        assert!(ShellKind::from_u8(3).is_err());
+    }
 
     #[test]
     fn open_round_trips() {

@@ -1,5 +1,4 @@
-//! One-click ("wheelchair") network diagnostics and guided / one-click fixes
-//! for Windows (`remote-control doctor` and Lobby Settings → Network Check).
+//! Network diagnostics for `remote-control doctor` and Lobby Settings → Network Check.
 //!
 //! Strictly respects the user's relay settings: never contacts public relays
 //! when `public_relays` is disabled.
@@ -10,13 +9,19 @@ use std::{
     collections::HashSet,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket},
     path::PathBuf,
-    process::Command,
     time::{Duration, Instant},
 };
 
-#[cfg_attr(not(windows), allow(unused_imports))]
-use anyhow::{Context, Result, anyhow};
-use clap::{Args, Subcommand};
+#[cfg(win_mac_desktop)]
+use std::process::Command;
+#[cfg(windows)]
+use anyhow::Context;
+use anyhow::Result;
+#[cfg(win_mac_desktop)]
+use anyhow::anyhow;
+use clap::Args;
+#[cfg(win_mac_desktop)]
+use clap::Subcommand;
 use iroh::{
     RelayUrl,
     unstable_net_report::{NetReport, Probe},
@@ -26,15 +31,28 @@ use rc_node::doctor::{self as probes, DnsAnomaly, ProbeError, RelayTimings, is_c
 #[cfg(windows)]
 use winreg::{RegKey, enums::*};
 
+#[cfg(windows)]
+use crate::install;
 use crate::{
     i18n::{is_en, tr},
-    install, net, store,
+    net, store,
 };
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
 const FIREWALL_ALLOW_RULE: &str = "remote-control-allow";
-const CLASH_DIRECT_RULE: &str = "PROCESS-NAME,remote-control.exe,DIRECT";
+#[cfg(windows)]
+const OS_NAME: &str = "Windows";
+#[cfg(target_os = "macos")]
+const OS_NAME: &str = "macOS";
+#[cfg(target_os = "linux")]
+const OS_NAME: &str = "Linux";
+const CLASH_DIRECT_RULE: &str = if cfg!(windows) {
+    "PROCESS-NAME,remote-control.exe,DIRECT"
+} else {
+    "PROCESS-NAME,remote-control,DIRECT"
+};
 const CAPTIVE_PORTAL_URL: &str = "http://captive.apple.com/hotspot-detect.html";
 
 #[derive(Clone, Debug)]
@@ -81,6 +99,7 @@ pub enum FixAction {
     JumpRelays,
 }
 
+#[cfg(win_mac_desktop)]
 impl FixAction {
     pub fn label(&self) -> &'static str {
         match self {
@@ -139,7 +158,7 @@ impl DoctorReport {
         };
         out.push_str(&format!(
             "Remote Control {} — {} ({} ms)\n",
-            crate::update::APP_VERSION,
+            crate::release::APP_VERSION,
             tr("网络诊断报告", "Network Diagnostics"),
             self.elapsed_ms
         ));
@@ -196,6 +215,7 @@ pub struct DoctorArgs {
 }
 
 /// Hidden elevated helper: `remote-control fix-net ...`.
+#[cfg(win_mac_desktop)]
 #[derive(Args)]
 pub struct FixNetArgs {
     /// File path to write status/error output for the lobby.
@@ -205,6 +225,7 @@ pub struct FixNetArgs {
     pub action: FixNetCmd,
 }
 
+#[cfg(win_mac_desktop)]
 #[derive(Subcommand)]
 pub enum FixNetCmd {
     AllowFirewall,
@@ -241,6 +262,7 @@ pub fn run_cli(args: DoctorArgs) -> Result<()> {
 }
 
 /// Executes a whitelisted elevated system fix (`remote-control fix-net ...`).
+#[cfg(win_mac_desktop)]
 pub fn run_fix_net(args: FixNetArgs) -> Result<()> {
     let res = match args.action {
         FixNetCmd::AllowFirewall => fix_allow_firewall(),
@@ -400,24 +422,28 @@ struct AdapterSummary {
     is_vlan: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Only the Windows policy probe can determine per-app rules.
+#[cfg_attr(target_os = "linux", allow(dead_code, reason = "Linux does not infer per-app firewall rules"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum FirewallState {
     Disabled,
     Allowed,
     MissingAllow,
     Blocked,
     OutboundBlocked,
+    #[default]
     Unknown,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum NetProfileState {
     PrivateOrDomain,
     Public,
+    #[default]
     Unknown,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct LocalEnv {
     egress_v4: Option<Ipv4Addr>,
     egress_adapter: Option<AdapterSummary>,
@@ -463,25 +489,7 @@ struct OwnRelayProbe {
 /// Runs the full local + network diagnostic suite.
 pub async fn diagnose(input: DoctorInput) -> DoctorReport {
     let started = Instant::now();
-    let mut local = tokio::task::spawn_blocking(inspect_local_env)
-        .await
-        .unwrap_or_else(|_| LocalEnv {
-            egress_v4: None,
-            egress_adapter: None,
-            primary_physical: None,
-            all_local_v4: Vec::new(),
-            all_global_v6: Vec::new(),
-            virtual_lans: Vec::new(),
-            tun_adapter_name: None,
-            split_tun_adapter_name: None,
-            ipv6_reg_disabled: false,
-            ipv6_detour: None,
-            ipv6_detour_tun: None,
-            system_proxy: None,
-            firewall: FirewallState::Unknown,
-            net_profile: NetProfileState::Unknown,
-            router_url: None,
-        });
+    let mut local = tokio::task::spawn_blocking(inspect_local_env).await.unwrap_or_default();
 
     // Build probe URLs strictly honoring `input.public_relays`.
     rc_relay::tls::learn_all(input.own_relays.iter().flatten());
@@ -709,7 +717,7 @@ async fn probe_own_relay_https(urls: &[RelayUrl]) -> Result<u64, String> {
     {
         return Err(if is_en() {
             format!(
-                "TLS certificate check failed — local PC clock is off by ~{skew_mins} min (sync Windows time first)"
+                "TLS certificate check failed — local PC clock is off by ~{skew_mins} min (sync the system clock first)"
             )
         } else {
             format!(
@@ -815,7 +823,7 @@ fn probe_error(error: ProbeError) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Local Windows inspection
+// Local network inspection
 // ---------------------------------------------------------------------------
 
 fn probe_egress_v4(target: &str) -> Option<Ipv4Addr> {
@@ -1152,6 +1160,7 @@ fn read_system_proxy() -> Option<String> {
     }
 }
 
+#[cfg(windows)]
 fn expand_env_vars(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
@@ -1180,6 +1189,7 @@ fn expand_env_vars(raw: &str) -> String {
     out
 }
 
+#[cfg(windows)]
 fn normalize_exe_path(raw: &str) -> String {
     let trimmed = raw.trim().trim_matches('"');
     let expanded = if trimmed.contains('%') {
@@ -1191,6 +1201,7 @@ fn normalize_exe_path(raw: &str) -> String {
     stripped.to_ascii_lowercase()
 }
 
+#[cfg(windows)]
 fn current_exe_normalized() -> Option<String> {
     let p = install::live_exe()
         .ok()
@@ -1555,14 +1566,10 @@ fn fix_allow_firewall() -> Result<String> {
     Ok(tr("已添加 Windows 防火墙放行规则", "Added Windows Firewall allow rule").into())
 }
 
+#[cfg(windows)]
 pub(crate) fn remove_blocking_firewall_rules_for(exe: &std::path::Path) -> Result<usize> {
     let my_exe = normalize_exe_path(&exe.to_string_lossy());
     remove_blocking_firewall_rules(&my_exe)
-}
-
-#[cfg(not(windows))]
-fn remove_blocking_firewall_rules(_my_exe_norm: &str) -> Result<usize> {
-    Ok(0)
 }
 
 #[cfg(windows)]
@@ -1739,13 +1746,13 @@ fn fix_set_private_network() -> Result<String> {
 
 /// The Windows fixes (firewall rule, IPv6, network category) have no Mac
 /// counterpart here.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 pub fn run_fix_elevated(_action: &FixAction) -> Result<String> {
     Err(anyhow!("{}", tr("此修复仅适用于 Windows", "This fix is only available on Windows")))
 }
 
 /// Opens an http/https URL in the browser.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 pub fn open_shell_target(target: &str) -> Result<()> {
     if !(target.starts_with("http://") || target.starts_with("https://")) {
         return Err(anyhow!("disallowed target"));
@@ -1759,7 +1766,7 @@ fn check_ipv6_registry_disabled() -> bool {
 }
 
 /// The HTTP proxy set in System Settings (`scutil --proxy`), as `host:port`.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn read_system_proxy() -> Option<String> {
     let out = Command::new("/usr/sbin/scutil").arg("--proxy").output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
@@ -1782,13 +1789,26 @@ fn read_system_proxy() -> Option<String> {
 
 /// The application firewall (`socketfilterfw`): off, or on (it asks the
 /// user per app, so nothing to check further).
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn check_firewall_state() -> FirewallState {
     let out = Command::new("/usr/libexec/ApplicationFirewall/socketfilterfw").arg("--getglobalstate").output();
     match out {
-        Ok(o) if String::from_utf8_lossy(&o.stdout).contains("disabled") => FirewallState::Disabled,
+        Ok(o) if o.status.success() && String::from_utf8_lossy(&o.stdout).contains("disabled") => {
+            FirewallState::Disabled
+        }
         _ => FirewallState::Unknown,
     }
+}
+
+// Desktop proxy and firewall configuration vary by Linux distribution.
+#[cfg(target_os = "linux")]
+fn read_system_proxy() -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn check_firewall_state() -> FirewallState {
+    FirewallState::Unknown
 }
 
 #[cfg(not(windows))]
@@ -1796,17 +1816,17 @@ fn check_network_profile_state() -> NetProfileState {
     NetProfileState::Unknown
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn fix_allow_firewall() -> Result<String> {
     Err(anyhow!("not available on this system"))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn fix_enable_ipv6(_adapter: Option<&str>, _fix_registry: bool) -> Result<String> {
     Err(anyhow!("not available on this system"))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn fix_set_private_network() -> Result<String> {
     Err(anyhow!("not available on this system"))
 }
@@ -1953,14 +1973,14 @@ fn build_report(
             }
         } else if fake_ip.is_some() {
             tr(
-                "最简单通用解法（无需写任何规则）：在 Clash / v2rayN 等代理软件中关闭「TUN 模式 / 虚拟网卡」，只保留「系统代理」——本软件会自动绕过系统代理，上网与远程控制互不干扰。若必须开 TUN，请为 remote-control.exe 添加进程直连，并将 *.relay.n0.iroh.link 及自建中转域名加入 fake-ip-filter。",
-                "Simplest zero-rule fix: turn OFF TUN / Virtual NIC mode in Clash/v2rayN and keep only System Proxy — Remote Control bypasses system proxies automatically. If you must keep TUN on, exclude remote-control.exe and add *.relay.n0.iroh.link (and your private relay domain) to fake-ip-filter.",
+                "最简单通用解法（无需写任何规则）：在 Clash / v2rayN 等代理软件中关闭「TUN 模式 / 虚拟网卡」，只保留「系统代理」——本软件会自动绕过系统代理，上网与远程控制互不干扰。若必须开 TUN，请为 Remote Control 添加进程直连，并将 *.relay.n0.iroh.link 及自建中转域名加入 fake-ip-filter。",
+                "Simplest zero-rule fix: turn OFF TUN / Virtual NIC mode in Clash/v2rayN and keep only System Proxy — Remote Control bypasses system proxies automatically. If you must keep TUN on, exclude Remote Control and add *.relay.n0.iroh.link (and your private relay domain) to fake-ip-filter.",
             )
             .into()
         } else {
             tr(
-                "最简单通用解法（无需写任何规则）：在代理软件中关闭「TUN 模式 / 虚拟网卡」，只保留「系统代理」——本软件会自动绕过系统代理，上网与远程控制互不干扰。若必须开 TUN，请将 remote-control.exe 设为进程直连（Clash/Mihomo 可点击下方复制规则；v2rayN 在「设置 → 路由设置」添加进程直连）；若已配好直连且下方检测正常可忽略。",
-                "Simplest zero-rule fix: turn OFF TUN / Virtual NIC mode in your proxy app and keep System Proxy only — Remote Control bypasses system proxies automatically. If you must keep TUN on, exclude remote-control.exe (ignore this if process bypass is already set and checks below pass).",
+                "最简单通用解法（无需写任何规则）：在代理软件中关闭「TUN 模式 / 虚拟网卡」，只保留「系统代理」——本软件会自动绕过系统代理，上网与远程控制互不干扰。若必须开 TUN，请将 Remote Control 设为进程直连；若已配好直连且下方检测正常可忽略。",
+                "Simplest zero-rule fix: turn OFF TUN / Virtual NIC mode in your proxy app and keep System Proxy only — Remote Control bypasses system proxies automatically. If you must keep TUN on, exclude Remote Control (ignore this if process bypass is already set and checks below pass).",
             )
             .into()
         };
@@ -2036,8 +2056,8 @@ fn build_report(
             )
             .into(),
             detail: tr(
-                "检测到 Windows 系统代理已开启，本软件默认直连不走系统代理，无需关闭",
-                "Windows system proxy is active; Remote Control bypasses it automatically",
+                "检测到系统代理已开启，本软件默认直连不走系统代理，无需关闭",
+                "The system proxy is active; Remote Control bypasses it automatically",
             )
             .into(),
             guidance: String::new(),
@@ -2047,7 +2067,7 @@ fn build_report(
         items.push(CheckItem {
             id: "proxy",
             level: Level::Ok,
-            title: tr("无代理或 TUN 干扰", "No proxy or TUN interference").into(),
+            title: tr("未检测到 TUN 干扰", "No TUN interference detected").into(),
             detail: String::new(),
             guidance: String::new(),
             actions: Vec::new(),
@@ -2432,7 +2452,7 @@ fn build_report(
         .as_ref()
         .is_some_and(|a| !a.has_link_local_v6);
 
-    if local.ipv6_reg_disabled || phys_missing_v6_binding {
+    if cfg!(windows) && (local.ipv6_reg_disabled || phys_missing_v6_binding) {
         let detail = match (local.ipv6_reg_disabled, &phys_name) {
             (true, Some(n)) if phys_missing_v6_binding => {
                 if is_en() {
@@ -2493,8 +2513,8 @@ fn build_report(
                     format!("出网 IPv6 经过虚拟网卡 {tun_name}（{src}），非本机公网地址")
                 },
                 guidance: tr(
-                    "最简单通用解法：在代理软件中关闭「TUN 模式」只留「系统代理」（本程序自动绕过系统代理）。若需保留 TUN，请在 TUN 设置中关闭 IPv6，或为 remote-control.exe 添加直连规则。",
-                    "Simplest fix: turn OFF TUN mode and keep System Proxy only (Remote Control bypasses system proxies). To keep TUN on, disable IPv6 in TUN settings or exclude remote-control.exe.",
+                    "最简单通用解法：在代理软件中关闭「TUN 模式」只留「系统代理」（本程序自动绕过系统代理）。若需保留 TUN，请在 TUN 设置中关闭 IPv6，或为 Remote Control 添加直连规则。",
+                    "Simplest fix: turn OFF TUN mode and keep System Proxy only (Remote Control bypasses system proxies). To keep TUN on, disable IPv6 in TUN settings or exclude Remote Control.",
                 )
                 .into(),
                 actions: vec![FixAction::CopyText {
@@ -2616,10 +2636,17 @@ fn build_report(
                 } else {
                     format!("本机公网地址：{local_v6}，但外网 IPv6 UDP 探测未收到回包")
                 },
-                guidance: tr(
-                    "常见原因：1) Windows 防火墙拦截；2) 光猫或路由器 IPv6 防火墙拦截；3) 部分网卡驱动的「IPv6 校验和卸载」异常（可在「网络连接 → 网卡属性 → 配置 → 高级」中排查）。若上游策略无法调整，IPv4 圆锥型 NAT 仍可正常建立直连。",
-                    "Common causes: Windows Firewall, router/ONT IPv6 firewall, or NIC IPv6 checksum offload bug (check Adapter Properties → Configure → Advanced). If IPv4 Cone NAT works, direct P2P still works.",
-                )
+                guidance: if cfg!(windows) {
+                    tr(
+                        "请检查 Windows 防火墙、光猫或路由器的 IPv6 防火墙，以及网卡的 IPv6 校验和卸载设置。",
+                        "Check Windows Firewall, the router/ONT IPv6 firewall, and NIC IPv6 checksum offload.",
+                    )
+                } else {
+                    tr(
+                        "请检查本机、光猫或路由器的防火墙是否限制 IPv6 UDP。IPv4 直连不受此检测结果影响。",
+                        "Check whether the local or router firewall restricts IPv6 UDP. IPv4 direct connections can still work.",
+                    )
+                }
                 .into(),
                 actions,
             });
@@ -2633,6 +2660,19 @@ fn build_report(
                 actions: Vec::new(),
             });
         }
+    } else if cfg!(unix) && phys_missing_v6_binding {
+        items.push(CheckItem {
+            id: "ipv6",
+            level: Level::Info,
+            title: tr("主网卡未检测到 IPv6 地址", "No IPv6 address detected on the primary interface").into(),
+            detail: phys_name.unwrap_or_default(),
+            guidance: tr(
+                "如需使用 IPv6，请检查网卡和路由器的 IPv6 配置。",
+                "If you need IPv6, check the network interface and router settings.",
+            )
+            .into(),
+            actions: Vec::new(),
+        });
     } else {
         let mut actions = Vec::new();
         if let Some(url) = &router_url {
@@ -2664,7 +2704,7 @@ fn build_report(
         });
     }
 
-    // 5. Windows Firewall
+    // 5. Only Windows can report per-application rules.
     match local.firewall {
         FirewallState::Blocked => {
             items.push(CheckItem {
@@ -2742,6 +2782,16 @@ fn build_report(
                 actions: Vec::new(),
             });
         }
+        FirewallState::Disabled if cfg!(unix) => {
+            items.push(CheckItem {
+                id: "firewall",
+                level: Level::Info,
+                title: format!("{OS_NAME} {}", tr("应用防火墙已关闭", "application firewall is off")),
+                detail: String::new(),
+                guidance: String::new(),
+                actions: Vec::new(),
+            });
+        }
         FirewallState::Disabled => {
             items.push(CheckItem {
                 id: "firewall",
@@ -2750,6 +2800,20 @@ fn build_report(
                 detail: tr(
                     "系统自带防火墙已关闭；若安装了火绒、360、电脑管家等第三方安全软件，请确认已放行本程序",
                     "System firewall is disabled; if you use third-party antivirus/firewall software, ensure this app is allowed",
+                )
+                .into(),
+                guidance: String::new(),
+                actions: Vec::new(),
+            });
+        }
+        FirewallState::Unknown if cfg!(target_os = "linux") => {
+            items.push(CheckItem {
+                id: "firewall",
+                level: Level::Info,
+                title: tr("未检测 Linux 防火墙规则", "Linux firewall rules not checked").into(),
+                detail: tr(
+                    "如直连异常，请核对本机防火墙的 UDP 规则。",
+                    "If direct connections fail, check local UDP firewall rules.",
                 )
                 .into(),
                 guidance: String::new(),
@@ -2985,7 +3049,7 @@ fn build_report(
             title: tr("局域网发现已关闭", "LAN Discovery is turned off").into(),
             detail: tr("和同一局域网的陌生设备不会自动互相发现；已保存设备和连接码仍可用", "New devices on the same LAN will not discover each other automatically. Saved devices and connection codes still work.").into(),
             guidance: tr(
-                "如需同局域网免连接码直连，点击下方一键开启。",
+                "如需自动发现同一局域网的设备，请开启局域网发现。",
                 "Enable it if you want automatic same-LAN discovery without codes.",
             )
             .into(),
@@ -3012,7 +3076,7 @@ fn build_report(
             .into(),
             actions: vec![FixAction::SetPrivateNetwork, FixAction::OpenNetworkSettings],
         });
-    } else {
+    } else if local.net_profile == NetProfileState::PrivateOrDomain {
         items.push(CheckItem {
             id: "lan",
             level: Level::Ok,
@@ -3025,6 +3089,21 @@ fn build_report(
             guidance: String::new(),
             actions: Vec::new(),
         });
+    } else {
+        items.push(CheckItem {
+            id: "lan",
+            level: Level::Info,
+            title: tr("局域网发现已开启", "LAN discovery enabled").into(),
+            detail: String::new(),
+            guidance: String::new(),
+            actions: Vec::new(),
+        });
+    }
+
+    // Do not offer Windows Control Panel shortcuts in the macOS lobby.
+    #[cfg(unix)]
+    for item in &mut items {
+        item.actions.retain(|a| !matches!(a, FixAction::OpenNetworkAdapters | FixAction::OpenNetworkSettings));
     }
 
     // Sort: Err → Warn → Ok → Info (problems always on top!).
@@ -3033,15 +3112,16 @@ fn build_report(
     let err_count = items.iter().filter(|i| i.level == Level::Err).count();
     let warn_count = items.iter().filter(|i| i.level == Level::Warn).count();
     let is_direct_fix = |a: &FixAction| {
-        matches!(
-            a,
-            FixAction::EnablePublicRelays
-                | FixAction::EnableLanDiscovery
-                | FixAction::EnableIpv6 { .. }
-                | FixAction::AllowFirewall
-                | FixAction::SetPrivateNetwork
-        )
-    };
+        cfg!(win_mac_desktop)
+            && matches!(
+                a,
+                FixAction::EnablePublicRelays
+                    | FixAction::EnableLanDiscovery
+                    | FixAction::EnableIpv6 { .. }
+                    | FixAction::AllowFirewall
+                    | FixAction::SetPrivateNetwork
+            )
+        };
     let fixable_err_count = items
         .iter()
         .filter(|i| i.level == Level::Err && i.actions.iter().any(is_direct_fix))
@@ -3120,8 +3200,8 @@ fn build_report(
 
     let mut raw_lines = Vec::new();
     raw_lines.push(format!(
-        "app=Remote Control v{} (Windows; iroh QUIC P2P + optional rc-relay TCP/7843 WebSocket & UDP/7842 QAD; auto-bypasses Windows System Proxy)",
-        crate::update::APP_VERSION
+        "app=Remote Control v{} ({OS_NAME}; iroh QUIC P2P + optional rc-relay TCP/7843 WebSocket & UDP/7842 QAD)",
+        crate::release::APP_VERSION
     ));
     raw_lines.push(format!(
         "config=public_relays:{} lan_visible:{} own_relays:{}",
@@ -3172,6 +3252,7 @@ fn build_report(
             rep.captive_portal
         ));
     }
+    #[cfg(windows)]
     raw_lines.push(format!(
         "security=firewall:{:?} profile:{:?} ipv6_reg_disabled:{} ipv6_detour:{:?} ipv6_detour_tun:{:?}",
         local.firewall,
@@ -3179,6 +3260,11 @@ fn build_report(
         local.ipv6_reg_disabled,
         local.ipv6_detour,
         local.ipv6_detour_tun
+    ));
+    #[cfg(unix)]
+    raw_lines.push(format!(
+        "security=firewall:{:?} ipv6_detour:{:?} ipv6_detour_tun:{:?}",
+        local.firewall, local.ipv6_detour, local.ipv6_detour_tun
     ));
     for (i, p) in own_probes.iter().enumerate() {
         let ws = match &p.ws_upgrade_err {
@@ -3263,6 +3349,35 @@ mod tests {
     fn plain_text_omits_query_secrets() {
         let u: RelayUrl = "https://relay.example.com:7843/?rc-cert=secretpin123".parse().unwrap();
         assert_eq!(clean_relay_label(&u), "relay.example.com:7843");
+    }
+
+    #[test]
+    fn report_uses_native_platform_and_only_observed_network_settings() {
+        let input = DoctorInput { public_relays: true, lan_visible: true, own_relays: vec![] };
+        let local = LocalEnv {
+            firewall: if cfg!(target_os = "linux") { FirewallState::Unknown } else { FirewallState::Disabled },
+            system_proxy: Some("127.0.0.1:7890".into()),
+            all_global_v6: vec!["2001:db8::1".parse().unwrap()],
+            ..LocalEnv::default()
+        };
+        let rep = build_report(&input, &local, None, None, 0, &[], None, None, 0);
+        let text = rep.to_plain_text();
+        let expected = match std::env::consts::OS {
+            "windows" => "Windows",
+            "macos" => "macOS",
+            "linux" => "Linux",
+            other => panic!("unexpected OS: {other}"),
+        };
+        assert!(text.contains(&format!("({expected};")));
+        let firewall = rep.items.iter().find(|i| i.id == "firewall").unwrap();
+        assert!(firewall.title.contains(expected));
+        assert!(!text.contains("Private/Domain") && !text.contains("专用/域网络"));
+        if cfg!(unix) {
+            assert_eq!(firewall.level, Level::Info);
+            for wrong in ["Windows", "火绒", "360", "电脑管家", "ipv6_reg_disabled", "Adapter Properties"] {
+                assert!(!text.contains(wrong), "{wrong}: {text}");
+            }
+        }
     }
 
     #[test]
@@ -3396,8 +3511,13 @@ mod tests {
         assert!(proxy.actions.iter().any(|a| matches!(a, FixAction::CopyText { text, .. } if text == CLASH_DIRECT_RULE)));
 
         let ipv6 = rep.items.iter().find(|i| i.id == "ipv6").unwrap();
-        assert_eq!(ipv6.level, Level::Warn);
-        assert!(ipv6.actions.iter().any(|a| matches!(a, FixAction::EnableIpv6 { adapter_name: Some(n), fix_registry: false } if n == "Ethernet")));
+        if cfg!(windows) {
+            assert_eq!(ipv6.level, Level::Warn);
+            assert!(ipv6.actions.iter().any(|a| matches!(a, FixAction::EnableIpv6 { adapter_name: Some(n), fix_registry: false } if n == "Ethernet")));
+        } else {
+            assert_eq!(ipv6.level, Level::Info);
+            assert!(ipv6.actions.is_empty());
+        }
 
         let fw = rep.items.iter().find(|i| i.id == "firewall").unwrap();
         assert_eq!(fw.level, Level::Err);

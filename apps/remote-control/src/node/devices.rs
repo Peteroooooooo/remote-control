@@ -299,7 +299,9 @@ impl Node {
         };
         if active_match {
             host::close_sessions(net::CLOSE_DISCONNECTED);
+            #[cfg(win_mac_desktop)]
             let privacy = self.sh.privacy.clone();
+            #[cfg(win_mac_desktop)]
             if privacy.is_active() {
                 let _ = std::thread::Builder::new()
                     .name("privacy-revoke".into())
@@ -397,8 +399,8 @@ impl Node {
         if let Some(d) = st.store.get_mut(&id) {
             d.auto_accept = on;
             self.sh.save(&mut st);
-            // The Mac has no service to install (the lobby is the host).
-            if on && !self.sh.opts.service && !cfg!(target_os = "macos") && crate::install::service_running().is_none() {
+            #[cfg(windows)]
+            if on && !self.sh.opts.service && crate::install::service_running().is_none() {
                 st.suggest = Some(self.sh.shown_name(&st, &id));
             }
             self.sh.ensure(&mut st, id);
@@ -587,12 +589,17 @@ impl Node {
     pub(super) fn settings(&self, f: impl FnOnce(&mut Settings)) -> String {
         let mut st = self.sh.st.lock().unwrap();
         let before = relays_of(&st.settings, &st.relay_active);
+        #[cfg(win_mac_desktop)]
         let before_boot = st.settings.boot_online;
         f(&mut st.settings);
+        #[cfg(win_mac_desktop)]
         crate::power::STAY_AWAKE.store(st.settings.stay_awake, std::sync::atomic::Ordering::SeqCst);
         crate::i18n::set_pref(st.settings.language);
+        #[cfg(win_mac_desktop)]
         crate::theme::set_pref(st.settings.theme);
+        #[cfg(win_mac_desktop)]
         crate::theme::set_axes(st.settings.theme_axes);
+        #[cfg(win_mac_desktop)]
         if self.sh.opts.service
             && before_boot != st.settings.boot_online
             && let Err(e) = crate::install::set_auto_start(st.settings.boot_online)

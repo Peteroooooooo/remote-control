@@ -99,8 +99,8 @@ pub fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
     res
 }
 
-/// The same on the Mac, with `flock` on the companion lock file.
-#[cfg(not(windows))]
+/// The same on Unix, with `flock` on the companion lock file.
+#[cfg(all(unix, any(test, win_mac_desktop)))]
 pub fn update_locked<F>(path: &Path, f: F) -> Result<()>
 where
     F: FnOnce(Option<&str>) -> Option<Vec<u8>>,
@@ -494,7 +494,23 @@ impl Settings {
             static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
             NAME.get_or_init(crate::macsys::computer_name).clone()
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            // Linux UTS nodenames are at most 64 bytes plus the NUL.
+            let mut buf = [0u8; 65];
+            // SAFETY: buf is writable for exactly the length passed to gethostname.
+            if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0
+                && let Ok(raw) = std::ffi::CStr::from_bytes_until_nul(&buf)
+                && let Ok(name) = raw.to_str()
+            {
+                let name = clean(name);
+                if !name.is_empty() {
+                    return name;
+                }
+            }
+            "Linux".into()
+        }
+        #[cfg(windows)]
         std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into())
     }
 }
@@ -512,6 +528,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn default_name_matches_the_kernel_hostname() {
+        let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+        let name = clean(&hostname);
+        assert_eq!(Settings::default().shown_name(), if name.is_empty() { "Linux" } else { &name });
     }
 
     #[test]

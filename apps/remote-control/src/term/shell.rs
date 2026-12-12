@@ -104,13 +104,13 @@ fn read_keys(input: windows::Win32::Foundation::HANDLE, tx: Sender<Vec<u8>>) {
 
 /// Unix: the terminal in raw mode while the shell runs (keys go to the remote
 /// shell as typed, Ctrl+C included); the old settings come back when dropped.
-#[cfg(not(windows))]
+#[cfg(unix)]
 struct RawConsole {
     input: i32,
     saved: libc::termios,
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 impl RawConsole {
     fn new() -> Result<RawConsole> {
         let input = libc::STDIN_FILENO;
@@ -148,7 +148,7 @@ impl RawConsole {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 impl Drop for RawConsole {
     fn drop(&mut self) {
         unsafe { libc::tcsetattr(self.input, libc::TCSANOW, &self.saved) };
@@ -156,7 +156,7 @@ impl Drop for RawConsole {
 }
 
 /// Unix: bytes typed here, on a thread of their own.
-#[cfg(not(windows))]
+#[cfg(unix)]
 fn read_keys(input: i32, tx: Sender<Vec<u8>>) {
     std::thread::spawn(move || {
         let mut buf = [0u8; 1024];
@@ -185,13 +185,16 @@ fn show(carry: &mut Vec<u8>, b: &[u8]) {
     let _ = o.flush();
 }
 
+#[cfg(win_mac_desktop)]
 /// The device of this session window, for its 【终端】 button.
 static SESSION: std::sync::Mutex<Option<(iroh::EndpointId, String)>> = std::sync::Mutex::new(None);
 
+#[cfg(win_mac_desktop)]
 pub fn set_session(id: iroh::EndpointId, name: &str) {
     *SESSION.lock().unwrap() = Some((id, name.to_string()));
 }
 
+#[cfg(win_mac_desktop)]
 pub fn open_for_session() {
     if let Some((id, name)) = SESSION.lock().unwrap().clone()
         && let Err(e) = open_window(id, &name)
@@ -247,7 +250,7 @@ pub fn open_window(id: iroh::EndpointId, _name: &str) -> Result<()> {
 }
 
 /// macOS: a Terminal window with `remote-control shell` to `id`.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 pub fn open_window(id: iroh::EndpointId, _name: &str) -> Result<()> {
     use std::process::Stdio;
     let exe = crate::install::live_exe()?;
@@ -355,7 +358,7 @@ fn ensure_console() {
 }
 
 /// Unix: a terminal is there or it is not; `RawConsole::new` says which.
-#[cfg(not(windows))]
+#[cfg(unix)]
 fn ensure_console() {}
 
 /// `remote-control shell`: PowerShell there, in this console window. A

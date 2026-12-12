@@ -58,6 +58,8 @@ use windows::{
     core::{PCWSTR, PWSTR},
 };
 
+pub use crate::term::ShellKind;
+
 /// A handle closed when dropped.
 struct Owned(HANDLE);
 
@@ -71,51 +73,6 @@ impl Drop for Owned {
             unsafe {
                 let _ = CloseHandle(self.0);
             }
-        }
-    }
-}
-
-/// Target shell for `exec`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum ShellKind {
-    #[default]
-    Pwsh,
-    Cmd,
-    Wsl,
-}
-
-impl ShellKind {
-    pub fn to_u8(self) -> u8 {
-        match self {
-            ShellKind::Pwsh => 0,
-            ShellKind::Cmd => 1,
-            ShellKind::Wsl => 2,
-        }
-    }
-
-    pub fn from_u8(v: u8) -> Result<Self> {
-        match v {
-            0 => Ok(ShellKind::Pwsh),
-            1 => Ok(ShellKind::Cmd),
-            2 => Ok(ShellKind::Wsl),
-            _ => Err(anyhow!("unknown shell kind {v}")),
-        }
-    }
-
-    pub fn parse(s: &str) -> Result<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "pwsh" | "powershell" | "ps" => Ok(ShellKind::Pwsh),
-            "cmd" => Ok(ShellKind::Cmd),
-            "wsl" | "bash" => Ok(ShellKind::Wsl),
-            other => Err(anyhow!("unknown shell `{other}` (expected pwsh, cmd, or wsl)")),
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ShellKind::Pwsh => "pwsh",
-            ShellKind::Cmd => "cmd",
-            ShellKind::Wsl => "wsl",
         }
     }
 }
@@ -979,14 +936,5 @@ mod tests {
         }
         let _ = std::fs::remove_file(&d.log_path);
         assert!(content.contains("detached-ok-你好"), "log content={content:?}");
-    }
-
-    #[test]
-    fn shell_kind_round_trip() {
-        for s in [ShellKind::Pwsh, ShellKind::Cmd, ShellKind::Wsl] {
-            assert_eq!(ShellKind::from_u8(s.to_u8()).unwrap(), s);
-            assert_eq!(ShellKind::parse(s.as_str()).unwrap(), s);
-        }
-        assert!(ShellKind::parse("fish").is_err());
     }
 }

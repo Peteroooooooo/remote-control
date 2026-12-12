@@ -81,6 +81,20 @@ pub fn system_lang() -> Lang {
     })
 }
 
+#[cfg(target_os = "linux")]
+pub fn system_lang() -> Lang {
+    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .find(|value| !value.is_empty())
+        .unwrap_or_default();
+    if locale.split(['_', '-', '.', '@']).next().is_some_and(|s| s.eq_ignore_ascii_case("zh")) {
+        Lang::Zh
+    } else {
+        Lang::En
+    }
+}
+
 pub fn set_pref(pref: LangPref) {
     PREF.store(pref.to_u8(), Ordering::Relaxed);
 }

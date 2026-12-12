@@ -1,5 +1,6 @@
 //! Small helpers for per-second statistics.
 
+#[cfg(feature = "desktop")]
 /// Nearest-rank percentile; NaN for an empty slice.
 pub fn percentile(v: &[f64], p: f64) -> f64 {
     if v.is_empty() {

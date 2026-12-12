@@ -45,6 +45,9 @@ use crate::{
 mod chrome;
 mod devices;
 mod doctor;
+#[cfg(target_os = "macos")]
+#[path = "../../mac/lobby_permissions.rs"]
+mod mac_permissions;
 mod palette;
 mod remote_admin;
 mod settings;
@@ -255,9 +258,8 @@ pub struct App {
     pub(super) update_later: bool,
     /// 「不再提示」 on the Windows transparency-effects banner (also persisted in settings).
     pub(super) trans_tip_dismissed: bool,
-    /// macOS: 「以后」 on the permission banners, until the window closes.
     #[cfg(target_os = "macos")]
-    pub(super) perm_later: bool,
+    permissions: mac_permissions::PermissionGuide,
     pub(super) renaming: Option<(EndpointId, String)>,
     /// The unreachable device whose explanation is open.
     pub(super) why: Option<EndpointId>,
@@ -333,7 +335,7 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 update_later: false,
                 trans_tip_dismissed: false,
                 #[cfg(target_os = "macos")]
-                perm_later: false,
+                permissions: mac_permissions::PermissionGuide::default(),
                 relay_probe_at: None,
                 page_anim: None,
                 scroll_to_dev: None,

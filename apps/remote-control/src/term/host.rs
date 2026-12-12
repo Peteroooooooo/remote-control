@@ -11,8 +11,10 @@ use anyhow::{Result, anyhow, bail};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use tokio::sync::mpsc::Sender;
 
+#[cfg(win_mac_desktop)]
+use super::protocol::DATA;
 use super::protocol::{
-    CHUNK, DATA, DONE, END, ERROR, EXIT, EXIT_TIMEOUT, Fields, Frame, INPUT, INPUT_END,
+    CHUNK, DONE, END, ERROR, EXIT, EXIT_TIMEOUT, Fields, Frame, INPUT, INPUT_END,
     MAX_SCRIPT_BYTES, OUTPUT, Open, READY, READY_V2, RESIZE, SCRIPT, SCRIPT_END, STDERR, TIMEOUT,
     What, read_frame, recv_tree_limited, send_tree_filtered, size_text, write_frame,
 };
@@ -91,6 +93,7 @@ pub async fn serve(
     recv: RecvStream,
     service: bool,
     ai_admin: bool,
+    #[cfg(win_mac_desktop)]
     vdisplay: Option<crate::vdisplay::VirtualDisplayManager>,
 ) -> Result<ServeOutcome> {
     let out = writer(send);
@@ -109,10 +112,18 @@ pub async fn serve(
             serve_get(open, out, service, ai_admin).await?;
             Ok(ServeOutcome::default())
         }
+        #[cfg(win_mac_desktop)]
         What::Gui => serve_gui(open, out, vdisplay).await,
+        #[cfg(not(win_mac_desktop))]
+        What::Gui => {
+            out.send((STDERR, b"GUI requests are unavailable on this headless host\n".to_vec())).await?;
+            out.send(exit_frame(1)).await?;
+            Ok(ServeOutcome { exit_code: Some(1), timed_out: false })
+        }
     }
 }
 
+#[cfg(win_mac_desktop)]
 async fn serve_gui(
     open: Open,
     out: Sender<Frame>,

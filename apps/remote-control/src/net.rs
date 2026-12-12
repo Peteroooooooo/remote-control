@@ -10,12 +10,13 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr,
-    endpoint::{
-        Connection, PathStats, QuicTransportConfig, presets,
-    },
+    endpoint::{Connection, QuicTransportConfig, presets},
 };
 
+#[cfg(any(test, feature = "desktop"))]
+use iroh::endpoint::PathStats;
 use crate::log;
+#[cfg(any(test, feature = "desktop"))]
 use crate::proto::ALPN;
 
 // The public relays, the transport settings and the path checks Android uses too.
@@ -25,6 +26,35 @@ pub use rc_proto::proto::{
     CLOSE_BUSY, CLOSE_DENIED, CLOSE_DISCONNECTED, CLOSE_HANDOFF, CLOSE_LOCKED, CLOSE_NO_ANSWER, CLOSE_NO_DIRECT,
     CLOSE_NOT_MET, CLOSE_SHUTDOWN, CLOSE_STOPPED,
 };
+
+/// Why the host closed the connection, in words.
+pub fn close_text(code: u32) -> &'static str {
+    use crate::i18n::tr;
+    match code {
+        CLOSE_NOT_MET => tr("对方不认识本机，先贴对方的连接码", "Not paired yet — enter their connection code first"),
+        crate::proto::CLOSE_DISPLAY_UNAVAILABLE => tr("目标显示器不可用", "Target display unavailable"),
+        crate::proto::CLOSE_CAPTURE_FAILED => tr("对方无法采集画面", "Remote capture failed"),
+        CLOSE_BUSY => tr("对方正被别的设备控制", "Remote PC is being controlled by another device"),
+        CLOSE_SHUTDOWN => tr("对方在重启或关机", "Remote PC is restarting or shutting down"),
+        CLOSE_STOPPED => tr("对方关闭了软件", "Remote PC closed the app"),
+        CLOSE_DENIED => tr("对方拒绝了", "Connection was denied"),
+        CLOSE_NO_ANSWER => tr("对方没有确认", "No response on remote PC"),
+        CLOSE_LOCKED => tr("对方锁屏了", "Remote PC is locked"),
+        CLOSE_NO_DIRECT => tr("找不到直连", "Could not establish direct connection"),
+        CLOSE_DISCONNECTED => tr("对方点了断开", "Disconnected by remote PC"),
+        CLOSE_HANDOFF => tr("对方正在切换后台服务", "Remote PC is switching to background service"),
+        _ => tr("对方结束了会话", "Session ended by remote PC"),
+    }
+}
+
+pub fn node_protocols() -> Vec<Vec<u8>> {
+    vec![
+        #[cfg(feature = "desktop")]
+        ALPN.to_vec(),
+        crate::meet::ALPN.to_vec(),
+        crate::term::ALPN.to_vec(),
+    ]
+}
 
 /// Which relays an endpoint keeps a connection to (its home is the fastest).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -111,7 +141,7 @@ pub(crate) const POOLED_CLI_TEST_CHILD: &str = "RC_TEST_ISOLATED_POOLED_CLI";
 fn builder(secret: SecretKey, transport: QuicTransportConfig) -> iroh::endpoint::Builder {
     let b = Endpoint::builder(presets::Minimal)
         .secret_key(secret)
-        .alpns([ALPN, crate::meet::ALPN, crate::term::ALPN].into_iter().map(|a| a.to_vec()).collect())
+        .alpns(node_protocols())
         .transport_config(transport)
         .ca_tls_config(rc_relay::tls::ca())
         .path_selector(Arc::new(rc_net::select::Prefer::new(is_public)));
@@ -140,8 +170,8 @@ pub fn default_key_path() -> PathBuf {
     base.join("remote-control").join("device.key")
 }
 
-/// `~/Library/Application Support/remote-control/device.key` unless overridden.
-#[cfg(not(windows))]
+/// The platform's per-user data directory unless overridden.
+#[cfg(unix)]
 pub fn default_key_path() -> PathBuf {
     crate::service::user_data_dir().join("device.key")
 }
@@ -182,9 +212,9 @@ impl IdLock {
         }
     }
 
-    /// The same on macOS: an exclusive `flock` on the file, which the system
+    /// Unix: an exclusive `flock` on the file, which the system
     /// lets go of when the process ends, however it ends.
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     pub fn acquire(key: &Path, wait: Duration) -> Result<IdLock> {
         use std::os::fd::AsRawFd;
         let mut name = key.file_name().unwrap_or_default().to_os_string();
@@ -307,6 +337,7 @@ pub async fn wait_lan_addr(conn: &Connection, limit: Duration) -> Option<SocketA
     }
 }
 
+#[cfg(feature = "desktop")]
 /// Congestion state of the path carrying the data: (window bytes, bandwidth
 /// estimate bits/s, packets lost so far, congestion events so far). The
 /// selected path, unless noq already dropped it (all zero): then the live path
@@ -316,6 +347,7 @@ pub fn path_congestion(conn: &Connection) -> Option<(u64, Option<u64>, u64, u64)
     select_path_congestion(paths.iter().map(|p| (p.is_selected(), p.stats())))
 }
 
+#[cfg(any(test, feature = "desktop"))]
 fn select_path_congestion(paths: impl IntoIterator<Item = (bool, PathStats)>) -> Option<(u64, Option<u64>, u64, u64)> {
     let mut best: Option<PathStats> = None;
     for (is_selected, s) in paths {
@@ -333,6 +365,7 @@ fn select_path_congestion(paths: impl IntoIterator<Item = (bool, PathStats)>) ->
     Some((s.cwnd, s.bandwidth_estimate, s.lost_packets, s.congestion_events))
 }
 
+#[cfg(feature = "desktop")]
 /// Single-snapshot path stats for video pacing: `(bandwidth_estimate_bps, selected_kind, selected_rtt_ms)`.
 ///
 /// Reads `conn.paths()` once and `p.stats()` at most once per path, returning
@@ -344,6 +377,7 @@ pub fn pacing_path(conn: &Connection) -> (Option<u64>, PathKind, f64) {
     select_pacing_path(paths.iter(), |p| p.is_selected(), |p| path_kind(p.remote_addr()), |p| p.stats())
 }
 
+#[cfg(any(test, feature = "desktop"))]
 fn select_pacing_path<P>(
     paths: impl IntoIterator<Item = P>,
     mut is_selected: impl FnMut(&P) -> bool,
@@ -386,7 +420,7 @@ pub fn on_own_link(ip: IpAddr) -> bool {
     if nets.as_ref().is_none_or(|(t, _)| t.elapsed() > Duration::from_secs(5)) {
         #[cfg(windows)]
         let interfaces = netdev_snapshot::address_snapshot();
-        #[cfg(not(windows))]
+        #[cfg(unix)]
         let interfaces = netdev::get_interfaces();
         let list = interfaces.into_iter()
             .filter(|i| i.is_up() && !i.is_loopback())

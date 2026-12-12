@@ -14,6 +14,9 @@ use crate::{
 
 /// One request to the running node; its answer without the `ok`.
 fn ask(req: &str) -> Result<String> {
+    #[cfg(not(win_mac_desktop))]
+    let a = node::call(req).map_err(|e| anyhow!("cannot contact the local node (start remote-control host): {e:#}"))?;
+    #[cfg(win_mac_desktop)]
     let a = node::call(req).map_err(|_| {
         anyhow!(
             "{}",
@@ -78,10 +81,10 @@ pub fn find(query: &str) -> Result<(iroh::EndpointId, String)> {
     let names: Vec<&str> = all.iter().map(|d| d.1.as_str()).collect();
     if is_en() {
         let list = if names.is_empty() { "(none)".to_string() } else { names.join(", ") };
-        bail!("Device \"{query}\" not found. Available in lobby: {list}");
+        bail!("Device \"{query}\" not found. Known devices: {list}");
     } else {
         let list = if names.is_empty() { "（没有设备）".to_string() } else { names.join("、") };
-        bail!("找不到「{query}」。大厅里有：{list}");
+        bail!("找不到「{query}」。已知设备：{list}");
     }
 }
 
@@ -236,13 +239,13 @@ fn bye_on_console_exit(conn: &Connection, ep: &iroh::Endpoint) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 static EXIT_PIPE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
 /// Unix: closing the terminal window sends SIGHUP (and `kill` SIGTERM); the
 /// raw terminal passes Ctrl+C to the remote shell as a key. Says goodbye, then
 /// ends the process as the signal would have.
-#[cfg(not(windows))]
+#[cfg(unix)]
 fn bye_on_console_exit(conn: &Connection, ep: &iroh::Endpoint) {
     extern "C" fn on_signal(sig: libc::c_int) {
         let fd = EXIT_PIPE.load(Ordering::Relaxed);
@@ -341,7 +344,7 @@ pub async fn connect(id: iroh::EndpointId, mut open: Open) -> Result<Session> {
     };
     bye_on_console_exit(&conn, &ep);
     let refused = |conn: &Connection, e: &dyn std::fmt::Display| match conn.close_reason() {
-        Some(iroh::endpoint::ConnectionError::ApplicationClosed(c)) => anyhow!("{}", crate::view::close_text(c.error_code.into_inner() as u32)),
+        Some(iroh::endpoint::ConnectionError::ApplicationClosed(c)) => anyhow!("{}", crate::net::close_text(c.error_code.into_inner() as u32)),
         _ => anyhow!("{}{e}", tr("连接断开：", "Connection lost: ")),
     };
     let (mut send, mut recv) = conn.open_bi().await.map_err(|e| refused(&conn, &e))?;

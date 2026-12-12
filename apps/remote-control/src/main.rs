@@ -1,152 +1,56 @@
-//! remote-control: one exe that is both the viewer and the host. Without
-//! arguments it opens the lobby; the subcommands work without it.
+//! remote-control: a shared node and CLI, plus host/viewer windows in desktop builds.
+//! With no arguments the desktop opens the lobby; headless builds show help.
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 // macOS: Windows-only parts of shared modules (service, drivers, D3D) are left unused.
-#![cfg_attr(not(windows), allow(dead_code))]
+#![cfg_attr(target_os = "macos", allow(dead_code))]
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-#[cfg_attr(target_os = "macos", path = "mac/agent_gui.rs")]
-mod agent_gui;
-mod audio;
 mod batch;
-#[cfg(windows)]
-mod capture;
 mod cc;
-mod cli;
-#[cfg_attr(target_os = "macos", path = "mac/consent.rs")]
-mod consent;
-#[cfg_attr(target_os = "macos", path = "mac/ctlbar.rs")]
-mod ctlbar;
-#[cfg_attr(target_os = "macos", path = "mac/clipboard.rs")]
-mod clipboard;
-mod clipfiles;
-mod clipsync;
-#[cfg(windows)]
-mod ccd;
-#[cfg_attr(target_os = "macos", path = "mac/cursor.rs")]
-mod cursor;
-#[cfg(windows)]
-mod decode;
-mod deploy;
-#[cfg_attr(target_os = "macos", path = "mac/desktop.rs")]
-mod desktop;
-#[cfg(windows)]
-mod desktop_icons;
 mod discovery;
+#[cfg(feature = "desktop")]
 mod doctor;
-#[cfg_attr(target_os = "macos", path = "mac/encode.rs")]
-mod encode;
-#[cfg_attr(target_os = "macos", path = "mac/gamepad.rs")]
-mod gamepad;
-#[cfg(windows)]
-mod gdi;
-#[cfg_attr(target_os = "macos", path = "mac/enctest.rs")]
-mod enctest;
-#[cfg_attr(target_os = "macos", path = "mac/goaway.rs")]
+#[cfg_attr(unix, path = "unix/goaway.rs")]
 mod goaway;
-#[cfg(windows)]
-mod gpu;
-#[cfg(windows)]
-mod hdr;
-mod host;
 mod i18n;
 mod ident;
-#[cfg_attr(target_os = "macos", path = "mac/inject.rs")]
-mod inject;
-mod input_guard;
-#[cfg_attr(target_os = "macos", path = "mac/install.rs")]
-mod install;
-mod keys;
-mod mac_keys;
-mod lobby;
-mod lossim;
 mod meet;
-#[cfg_attr(target_os = "macos", path = "mac/mf.rs")]
-mod mf;
-#[cfg_attr(target_os = "macos", path = "mac/monitors.rs")]
-mod monitors;
 mod net;
 mod node;
-#[cfg(windows)]
-mod nv12;
-#[cfg_attr(target_os = "macos", path = "mac/pipe.rs")]
+#[cfg_attr(unix, path = "unix/pipe.rs")]
 mod pipe;
-#[cfg_attr(target_os = "macos", path = "mac/pipeline.rs")]
-mod pipeline;
-#[cfg_attr(target_os = "macos", path = "mac/power.rs")]
-mod power;
-#[cfg(windows)]
-mod present;
-mod popout_link;
-#[cfg_attr(target_os = "macos", path = "mac/privacy.rs")]
-mod privacy;
 mod proto;
-#[cfg(windows)]
-mod qsv;
-mod quality;
+mod release;
 #[cfg_attr(target_os = "macos", path = "mac/service.rs")]
+#[cfg_attr(target_os = "linux", path = "linux/service.rs")]
 mod service;
-#[cfg(windows)]
-mod snapshot;
+mod sessions;
 mod stats;
 mod store;
 mod term;
-#[cfg_attr(target_os = "macos", path = "mac/term_proc.rs")]
+#[cfg_attr(unix, path = "unix/term_proc.rs")]
 mod term_proc;
+#[cfg_attr(not(win_mac_desktop), path = "theme_settings.rs")]
 mod theme;
-#[cfg_attr(target_os = "macos", path = "mac/toolbar.rs")]
-mod toolbar;
-#[cfg(windows)]
-mod torgb;
-mod trace;
-mod uni_demux;
-mod update;
-#[cfg_attr(target_os = "macos", path = "mac/vdisplay.rs")]
-mod vdisplay;
-#[cfg_attr(target_os = "macos", path = "mac/vdisplay_driver.rs")]
-mod vdisplay_driver;
-mod video_rx;
+
+#[cfg(win_mac_desktop)]
+include!("desktop_modules.rs");
+#[cfg(linux_desktop)]
+include!("linux/modules.rs");
+#[cfg(linux_desktop)]
 mod video_tx;
-mod view;
-#[cfg(windows)]
-mod vp;
-#[cfg(all(test, windows))]
-mod display_matrix_tests;
-#[cfg(all(test, windows))]
-mod weak_net_tests;
-#[cfg(windows)]
-mod wgc;
-#[cfg_attr(target_os = "macos", path = "mac/window.rs")]
-mod window;
-#[cfg_attr(target_os = "macos", path = "mac/winlist.rs")]
-mod winlist;
-#[cfg_attr(target_os = "macos", path = "mac/wlan.rs")]
-mod wlan;
-#[cfg(windows)]
-mod yuv444;
-/// macOS plumbing shared by the `mac/` modules (Objective-C, CoreFoundation, CoreGraphics helpers).
-#[cfg(target_os = "macos")]
-#[path = "mac/sys.rs"]
-mod macsys;
-/// CoreMedia / CoreVideo / VideoToolbox declarations (encoder and viewer).
-#[cfg(target_os = "macos")]
-#[path = "mac/media.rs"]
-mod macmedia;
-/// ScreenCaptureKit: the host's picture and sound.
-#[cfg(target_os = "macos")]
-#[path = "mac/sck.rs"]
-mod macsck;
-/// VideoToolbox decoding for the viewer.
-#[cfg(target_os = "macos")]
-#[path = "mac/decode.rs"]
-mod macdecode;
-/// The viewer's AppKit window.
-#[cfg(target_os = "macos")]
-#[path = "mac/viewer.rs"]
-mod macviewer;
+#[cfg(linux_desktop)]
+pub mod audio {
+    #[cfg(test)]
+    pub mod codec;
+    pub mod red;
+}
+#[cfg(not(win_mac_desktop))]
+#[path = "linux/headless.rs"]
+mod headless;
 
 /// `log!(...)`: one line to the active log file (or stdout) with the seconds since start.
 #[macro_export]
@@ -162,32 +66,51 @@ macro_rules! log {
 }
 
 #[derive(Parser)]
-#[command(version = update::APP_VERSION, about = "remote control: remote desktop for Windows and macOS")]
+#[command(version = release::APP_VERSION)]
+#[cfg_attr(feature = "desktop", command(about = "remote control: desktop, terminal and file transfer"))]
+#[cfg_attr(not(feature = "desktop"), command(about = "remote control: headless terminal and file transfer", arg_required_else_help = true))]
 struct Cli {
-    /// Without a command: the lobby.
+    /// Without a command: the lobby on desktop builds, usage on headless builds.
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
+    #[cfg(feature = "desktop")]
     /// Open the lobby window (what running without a command does).
     Lobby(lobby::LobbyArgs),
+    #[cfg(feature = "desktop")]
+    /// Diagnose P2P hole-punching, IPv6, proxy/TUN, firewall and relay connectivity.
+    Doctor(doctor::DoctorArgs),
     /// Show this device's id.
     Id {
         #[arg(long)]
         key: Option<std::path::PathBuf>,
     },
+    #[cfg(win_mac_desktop)]
     /// Print a one-time `rc1…` connection code from the running service, lobby, or host.
     Code(cli::CodeArgs),
+    #[cfg(win_mac_desktop)]
     /// Be online without the lobby window: devices in the list may connect
     /// (strangers on the LAN and with codes too, after the confirmation popup).
     Host(host::HostArgs),
+    #[cfg(feature = "desktop")]
     /// Connect to a host and show its screen.
     View(view::ViewArgs),
+    #[cfg(win_mac_desktop)]
     /// List the device list (and, with --scan, devices on the LAN).
     Devices(cli::DevicesArgs),
-    /// Open an interactive PowerShell session on a remote device in this terminal.
+    #[cfg(not(win_mac_desktop))]
+    /// Run the node for explicitly authorized devices without a lobby.
+    Host(headless::HostArgs),
+    #[cfg(not(win_mac_desktop))]
+    /// List devices known to the running node.
+    Devices,
+    #[cfg(not(win_mac_desktop))]
+    /// Self-update is unavailable on this build.
+    Update,
+    /// Open an interactive shell on a remote device in this terminal.
     Shell {
         /// Device name (exact or partial match from the lobby) or device id.
         device: String,
@@ -200,8 +123,9 @@ enum Cmd {
         /// Working directory on the remote device (default: remote user's home folder).
         #[arg(long)]
         cwd: Option<String>,
-        /// Target shell: pwsh (default), cmd, or wsl.
-        #[arg(long, default_value = "pwsh")]
+        /// Target shell: default, sh or bash on Unix; pwsh, cmd or wsl on Windows.
+        #[cfg_attr(unix, arg(long, default_value = "default"))]
+        #[cfg_attr(windows, arg(long, default_value = "pwsh"))]
         shell: String,
         /// Read the script body from stdin (zero quoting/escaping; bypasses 12KB command-line limit).
         #[arg(long)]
@@ -243,6 +167,14 @@ enum Cmd {
         from: String,
         to: String,
     },
+    #[cfg(win_mac_desktop)]
+    #[command(flatten)]
+    Desktop(DesktopCmd),
+}
+
+#[cfg(win_mac_desktop)]
+#[derive(Subcommand)]
+enum DesktopCmd {
     /// List monitors, desktop environment state, and visible windows on a remote device.
     Windows {
         /// Device name (exact or partial match) or device id.
@@ -332,8 +264,6 @@ enum Cmd {
     Update(update::UpdateArgs),
     /// Provision this computer from a deploy.toml config file (batch deployment).
     Deploy(deploy::DeployArgs),
-    /// Diagnose P2P hole-punching, IPv6, proxy/TUN, firewall and relay connectivity.
-    Doctor(doctor::DoctorArgs),
     /// Elevated network fix helper invoked by the lobby.
     #[command(hide = true)]
     FixNet(doctor::FixNetArgs),
@@ -392,6 +322,7 @@ enum Cmd {
     },
 }
 
+#[cfg(win_mac_desktop)]
 #[derive(Subcommand)]
 enum UiCmd {
     /// Dump the UI Automation control tree for a remote window.
@@ -565,7 +496,7 @@ fn attach_parent_console() {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 fn setup_process() {}
 
 #[cfg(windows)]
@@ -583,6 +514,8 @@ fn main() -> Result<()> {
         attach_parent_console();
     }
     let parsed = Cli::parse();
+    #[cfg(target_os = "linux")]
+    service::init()?;
     // The remote shell owns the console: a library's warning (a relay out of
     // reach) would land in the middle of the remote prompt.
     let console_is_remote = matches!(parsed.cmd, Some(Cmd::Shell { .. }));
@@ -597,18 +530,29 @@ fn main() -> Result<()> {
     tracing_subscriber::fmt().with_max_level(level).init();
     stats::now_us();
     setup_process();
+    #[cfg(feature = "desktop")]
     let cmd = parsed.cmd.unwrap_or(Cmd::Lobby(Default::default()));
+    #[cfg(not(feature = "desktop"))]
+    let Some(cmd) = parsed.cmd else {
+        return Ok(());
+    };
     match cmd {
+        #[cfg(feature = "desktop")]
         Cmd::Lobby(a) => {
+            #[cfg(win_mac_desktop)]
             update::schedule_stale_cleanup();
             lobby::run(a)
         }
+        #[cfg(feature = "desktop")]
+        Cmd::Doctor(a) => doctor::run_cli(a),
         Cmd::Id { key } => {
             let k = net::load_key(&key.unwrap_or_else(net::default_key_path))?;
             println!("{}", k.public());
             Ok(())
         }
+        #[cfg(win_mac_desktop)]
         Cmd::Code(a) => cli::code(a),
+        #[cfg(win_mac_desktop)]
         Cmd::Host(a) => {
             update::schedule_stale_cleanup();
             trace::init("host");
@@ -627,10 +571,13 @@ fn main() -> Result<()> {
             let r = runtime()?.block_on(node::run_headless(opts));
             leave_after_goodbye(r)
         }
+        #[cfg(feature = "desktop")]
         Cmd::View(a) => {
+            #[cfg(win_mac_desktop)]
             trace::init("view");
             view::run(a)
         }
+        #[cfg(win_mac_desktop)]
         Cmd::Devices(a) => cli::devices(a),
         Cmd::Shell { device } => exit_with(term::shell(&device)),
         Cmd::Exec {
@@ -672,11 +619,25 @@ fn main() -> Result<()> {
                 admin,
             },
         ),
-        Cmd::Windows { device, filter, wait, json } => term::windows(&device, filter.as_deref(), wait, json),
-        Cmd::Shot { device, out, hwnd, monitor, region, max_width, vdisplay, format, quality, json } => {
+        #[cfg(not(win_mac_desktop))]
+        Cmd::Host(a) => headless::run(a),
+        #[cfg(not(win_mac_desktop))]
+        Cmd::Devices => headless::devices(),
+        #[cfg(not(win_mac_desktop))]
+        Cmd::Update => anyhow::bail!("self-update is not supported on Linux ({})", release::MANIFEST),
+        #[cfg(win_mac_desktop)]
+        Cmd::Desktop(a) => run_desktop(a),
+    }
+}
+
+#[cfg(win_mac_desktop)]
+fn run_desktop(cmd: DesktopCmd) -> Result<()> {
+    match cmd {
+        DesktopCmd::Windows { device, filter, wait, json } => term::windows(&device, filter.as_deref(), wait, json),
+        DesktopCmd::Shot { device, out, hwnd, monitor, region, max_width, vdisplay, format, quality, json } => {
             term::shot(&device, out, hwnd, monitor, region.as_deref(), max_width, vdisplay, format.as_deref(), quality, json)
         }
-        Cmd::Ui { action } => match action {
+        DesktopCmd::Ui { action } => match action {
             UiCmd::Tree { device, hwnd, max_depth, max_nodes, json } => {
                 term::ui(&device, agent_gui::GuiReq::UiTree { hwnd, max_depth, max_nodes }, json)
             }
@@ -708,35 +669,34 @@ fn main() -> Result<()> {
                 term::ui(&device, agent_gui::GuiReq::UiFocus { hwnd, vdisplay }, json)
             }
         },
-        Cmd::Set(a) => cli::set(a),
-        Cmd::Ctl(a) => cli::ctl(a),
-        Cmd::EncTest(a) => enctest::run(a),
-        Cmd::InstallService { allow, from_lobby, lobby_pid } => {
+        DesktopCmd::Set(a) => cli::set(a),
+        DesktopCmd::Ctl(a) => cli::ctl(a),
+        DesktopCmd::EncTest(a) => enctest::run(a),
+        DesktopCmd::InstallService { allow, from_lobby, lobby_pid } => {
             if from_lobby.is_some() {
                 install::report_to_lobby(from_lobby.as_deref())?;
             }
             install::install(&allow, from_lobby.as_deref(), lobby_pid)
         }
-        Cmd::UninstallService { from_lobby, lobby_pid } => {
+        DesktopCmd::UninstallService { from_lobby, lobby_pid } => {
             if from_lobby.is_some() {
                 install::report_to_lobby(from_lobby.as_deref())?;
             }
             install::uninstall(from_lobby.as_deref(), lobby_pid)
         }
-        Cmd::ServiceStatus => install::status(),
-        Cmd::Vdisplay(a) => cli::vdisplay(a),
-        Cmd::Update(a) => update::run_cli(a),
-        Cmd::Deploy(a) => deploy::run_cli(a),
-        Cmd::Doctor(a) => doctor::run_cli(a),
-        Cmd::FixNet(a) => doctor::run_fix_net(a),
-        Cmd::ApplyUpdate(a) => update::apply_update(a),
-        Cmd::Service { key } => {
+        DesktopCmd::ServiceStatus => install::status(),
+        DesktopCmd::Vdisplay(a) => cli::vdisplay(a),
+        DesktopCmd::Update(a) => update::run_cli(a),
+        DesktopCmd::Deploy(a) => deploy::run_cli(a),
+        DesktopCmd::FixNet(a) => doctor::run_fix_net(a),
+        DesktopCmd::ApplyUpdate(a) => update::apply_update(a),
+        DesktopCmd::Service { key } => {
             update::schedule_stale_cleanup();
             service::run(key)
         }
         #[cfg(target_os = "macos")]
-        Cmd::PrivacyCover { name } => privacy::run_cover(&name),
-        Cmd::Helper(mut a) => {
+        DesktopCmd::PrivacyCover { name } => privacy::run_cover(&name),
+        DesktopCmd::Helper(mut a) => {
             service::set_key(a.key.clone());
             service::redirect_output("helper")?;
             if let Err(e) = service::allow_com_from_user() {
@@ -753,19 +713,19 @@ fn main() -> Result<()> {
             leave_after_goodbye(r)
         }
         #[cfg(windows)]
-        Cmd::CaptureAgent { device } => wgc::serve(&device),
-        #[cfg(not(windows))]
-        Cmd::CaptureAgent { .. } => anyhow::bail!("capture-agent is only used by the Windows service"),
-        Cmd::ClipFiles => clipboard::print_copied_files(),
-        Cmd::AudioAgent => audio::agent::serve(),
+        DesktopCmd::CaptureAgent { device } => wgc::serve(&device),
+        #[cfg(target_os = "macos")]
+        DesktopCmd::CaptureAgent { .. } => anyhow::bail!("capture-agent is only used by the Windows service"),
+        DesktopCmd::ClipFiles => clipboard::print_copied_files(),
+        DesktopCmd::AudioAgent => audio::agent::serve(),
         #[cfg(windows)]
-        Cmd::DesktopIcons { action } => desktop_icons::run_cli(&action),
-        #[cfg(not(windows))]
-        Cmd::DesktopIcons { .. } => anyhow::bail!("desktop-icons is only used on Windows"),
+        DesktopCmd::DesktopIcons { action } => desktop_icons::run_cli(&action),
+        #[cfg(target_os = "macos")]
+        DesktopCmd::DesktopIcons { .. } => anyhow::bail!("desktop-icons is only used on Windows"),
         #[cfg(feature = "preview")]
-        Cmd::PreviewView { name, no_display, fullscreen } => view::run_preview(&name, no_display, fullscreen),
+        DesktopCmd::PreviewView { name, no_display, fullscreen } => view::run_preview(&name, no_display, fullscreen),
         #[cfg(feature = "preview")]
-        Cmd::PreviewCtlbar { name } => {
+        DesktopCmd::PreviewCtlbar { name } => {
             let key = net::default_key_path();
             crate::i18n::init_from_key(&key);
             crate::theme::init_from_key(&key);

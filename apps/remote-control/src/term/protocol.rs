@@ -7,10 +7,7 @@ use anyhow::{Result, anyhow, bail};
 use iroh::endpoint::{RecvStream, SendStream};
 use tokio::sync::mpsc::{Receiver, Sender};
 
-use crate::{
-    i18n::{is_en, tr},
-    term_proc,
-};
+use crate::i18n::{is_en, tr};
 
 pub const ALPN: &[u8] = b"rc/term/1";
 
@@ -126,6 +123,53 @@ pub enum What {
     Gui,
 }
 
+/// The host interprets the wire kind; the client accepts aliases for either platform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ShellKind {
+    #[default]
+    Pwsh,
+    Cmd,
+    Wsl,
+}
+
+impl ShellKind {
+    pub fn to_u8(self) -> u8 {
+        match self {
+            ShellKind::Pwsh => 0,
+            ShellKind::Cmd => 1,
+            ShellKind::Wsl => 2,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            0 => Ok(ShellKind::Pwsh),
+            1 => Ok(ShellKind::Cmd),
+            2 => Ok(ShellKind::Wsl),
+            _ => Err(anyhow!("unknown shell kind {v}")),
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pwsh" | "powershell" | "ps" | "zsh" | "default" => Ok(ShellKind::Pwsh),
+            "cmd" | "sh" => Ok(ShellKind::Cmd),
+            "wsl" | "bash" => Ok(ShellKind::Wsl),
+            other => bail!(
+                "unknown shell `{other}` (expected pwsh/powershell/ps, cmd or wsl; on Unix: default/zsh, sh or bash)"
+            ),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ShellKind::Pwsh => "pwsh",
+            ShellKind::Cmd => "cmd",
+            ShellKind::Wsl => "wsl",
+        }
+    }
+}
+
 /// The client's first frame. Trailing extension fields are backward-compatible with v1 hosts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Open {
@@ -141,7 +185,7 @@ pub struct Open {
     /// Bitmask of `FLAG_*` options (v2 extension).
     pub flags: u16,
     /// Target shell for `Exec` (v2 extension).
-    pub shell: term_proc::ShellKind,
+    pub shell: ShellKind,
     /// Optional server-side timeout in milliseconds (0 = none; v2 extension).
     pub timeout_ms: u32,
     /// Exclude globs/names for `Get` file copies (v2 extension).
@@ -160,7 +204,7 @@ impl Open {
             text,
             cwd,
             flags: 0,
-            shell: term_proc::ShellKind::Pwsh,
+            shell: ShellKind::Pwsh,
             timeout_ms: 0,
             excludes: Vec::new(),
             max_bytes: 0,
@@ -182,7 +226,7 @@ impl Open {
     /// True if any v2 extension field is non-default.
     pub fn has_ext(&self) -> bool {
         self.flags != 0
-            || self.shell != term_proc::ShellKind::Pwsh
+            || self.shell != ShellKind::Pwsh
             || self.timeout_ms != 0
             || !self.excludes.is_empty()
             || self.max_bytes != 0
@@ -193,7 +237,7 @@ impl Open {
         self.what == What::Gui
             || self.is_script_stdin()
             || self.is_detach()
-            || self.shell != term_proc::ShellKind::Pwsh
+            || self.shell != ShellKind::Pwsh
             || (self.what == What::Get && (!self.excludes.is_empty() || self.max_bytes != 0))
     }
 }
@@ -291,7 +335,7 @@ impl Open {
             text,
             cwd,
             flags: 0,
-            shell: term_proc::ShellKind::Pwsh,
+            shell: ShellKind::Pwsh,
             timeout_ms: 0,
             excludes: Vec::new(),
             max_bytes: 0,
@@ -300,7 +344,7 @@ impl Open {
             let ver = f.take(1)?[0];
             if ver == 1 {
                 open.flags = f.u16()?;
-                open.shell = term_proc::ShellKind::from_u8(f.take(1)?[0])?;
+                open.shell = ShellKind::from_u8(f.take(1)?[0])?;
                 open.timeout_ms = f.u32()?;
                 open.max_bytes = f.u64()?;
                 let n = f.u16()? as usize;

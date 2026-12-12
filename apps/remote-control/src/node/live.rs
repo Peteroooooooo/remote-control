@@ -16,7 +16,7 @@ fn one_way_reach_shows_on_both_sides() {
         std::fs::write(d.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
     }
     let opts = |d: &std::path::Path| {
-        let mut o = host::HostArgs::defaults().node_options(false);
+        let mut o = test_options();
         o.key = d.join("device.key");
         o.lan = false;
         o
@@ -73,7 +73,7 @@ fn stranger_meets_through_the_owners_relay(name: &str, own: Option<&str>) {
     let b_own = own.map(|u| format!("relay={u}\n")).unwrap_or_default();
     std::fs::write(b.join("settings.txt"), format!("{b_own}public_relays=1\n")).unwrap();
     let opts = |d: &std::path::Path| {
-        let mut o = host::HostArgs::defaults().node_options(false);
+        let mut o = test_options();
         o.key = d.join("device.key");
         o.lan = false;
         o
@@ -156,7 +156,7 @@ fn the_relay_stops_forwarding_for_a_forgotten_stranger() {
         std::fs::write(a.join("settings.txt"), format!("relay={relay}\npublic_relays=0\nlan_visible=0\n")).unwrap();
     }
     let opts = |d: &std::path::Path| {
-        let mut o = host::HostArgs::defaults().node_options(false);
+        let mut o = test_options();
         o.key = d.join("device.key");
         o.lan = false;
         o
@@ -239,7 +239,7 @@ fn meet_then_forget(name: &str, one_way: bool, forget: impl Fn(&Node, EndpointId
         std::fs::write(d.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
     }
     let opts = |d: &std::path::Path| {
-        let mut o = host::HostArgs::defaults().node_options(false);
+        let mut o = test_options();
         o.key = d.join("device.key");
         o.lan = false;
         o
@@ -312,7 +312,7 @@ fn a_new_endpoint_keeps_the_cards() {
         std::fs::write(d.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
     }
     let opts = |d: &std::path::Path| {
-        let mut o = host::HostArgs::defaults().node_options(false);
+        let mut o = test_options();
         o.key = d.join("device.key");
         o.lan = false;
         o
@@ -389,7 +389,7 @@ fn remembering_takes_both_sides(name: &str, one_way: bool) {
         std::fs::write(d.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
     }
     let opts = |d: &std::path::Path| {
-        let mut o = host::HostArgs::defaults().node_options(false);
+        let mut o = test_options();
         o.key = d.join("device.key");
         o.lan = false;
         o
@@ -481,7 +481,7 @@ fn both_asking_remember_each_other() {
         std::fs::write(d.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
     }
     let opts = |d: &std::path::Path| {
-        let mut o = host::HostArgs::defaults().node_options(false);
+        let mut o = test_options();
         o.key = d.join("device.key");
         o.lan = false;
         o
