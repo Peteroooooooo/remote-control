@@ -15,6 +15,10 @@ fn issue11_only_an_unchanged_screen_can_resume_after_privacy_preflight_refusal()
     p.resume_failed_enable(&anyhow!("rollback"), &fence, blocked, &screen, same);
     p.resume_failed_enable(&err, &fence, blocked, &screen, || None);
     p.resume_failed_enable(&err, &fence, blocked, &screen, || Some(swapped));
+    for id in ["", screen.name.as_str()] {
+        let unstable = crate::proto::MonitorDesc { id: id.into(), ..screen.clone() };
+        p.resume_failed_enable(&err, &fence, blocked, &unstable, || Some(unstable.clone()));
+    }
     assert_eq!(fence.generation(), blocked);
     p.resume_failed_enable(&err, &fence, blocked, &screen, same);
     assert!(fence.permits(blocked + 1));

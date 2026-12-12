@@ -423,16 +423,32 @@ fn enumerate(vdisp: Option<&VirtualDisplayManager>) -> Result<(Vec<Found>, Vec<A
         )
     });
     let paths = if found.is_empty() {
-        // Only a confirmed empty desktop can wait indefinitely for a display.
-        let (active, has_output) = paths?;
-        if !attaching_names.is_empty() || has_output {
-            bail!("Active display is not available in DXGI");
-        }
-        active
+        empty_dxgi_paths(paths, !attaching_names.is_empty())?
     } else {
         paths.unwrap_or_default().0
     };
     Ok((found, paths))
+}
+
+#[derive(Debug)]
+pub(crate) struct DisplayPending;
+
+impl std::fmt::Display for DisplayPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("display topology has not settled between CCD and DXGI")
+    }
+}
+
+// Only a confirmed empty desktop can wait indefinitely for a display.
+fn empty_dxgi_paths(paths: Result<(Vec<ActivePath>, bool)>, attaching: bool) -> Result<Vec<ActivePath>> {
+    use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+    match paths {
+        Ok((active, false)) if !attaching => Ok(active),
+        Ok(_) => bail!(DisplayPending),
+        Err(e) if e.downcast_ref::<windows::core::Error>().is_some_and(|e| e.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult()) =>
+            Err(e.context(DisplayPending)),
+        Err(e) => Err(e),
+    }
 }
 
 /// Explicit targets win. The bool marks a missing request, not a change of default.
@@ -1043,6 +1059,19 @@ mod tests {
         assert_eq!(choose(&mixed, Some("uuid-1"), &[]), Some((0, false)));
         let virt_only = [vmon("V1", "uuid-1", 1), vmon("V2", "uuid-2", 2)];
         assert_eq!(choose(&virt_only, None, &[]), Some((0, false)));
+    }
+
+    #[test]
+    fn issue11_empty_dxgi_distinguishes_headless_from_display_handoff() {
+        use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER};
+        let ccd = |rc: windows::Win32::Foundation::WIN32_ERROR| Err(windows::core::Error::from_hresult(rc.to_hresult()).into());
+        assert!(empty_dxgi_paths(Ok((vec![], false)), false).is_ok());
+        for pending in [empty_dxgi_paths(Ok((vec![], false)), true),
+                        empty_dxgi_paths(Ok((vec![], true)), false),
+                        empty_dxgi_paths(ccd(ERROR_INSUFFICIENT_BUFFER), false)] {
+            assert!(pending.is_err_and(|e| e.is::<DisplayPending>() && !e.is::<DisplayUnavailable>()));
+        }
+        assert!(empty_dxgi_paths(ccd(ERROR_ACCESS_DENIED), true).is_err_and(|e| !e.is::<DisplayPending>()));
     }
 
     #[test]

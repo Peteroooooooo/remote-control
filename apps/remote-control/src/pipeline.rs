@@ -32,7 +32,7 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use tokio::sync::mpsc::UnboundedSender;
 use windows::Win32::{
-    Foundation::{E_ACCESSDENIED, E_NOINTERFACE, E_NOTIMPL, REGDB_E_CLASSNOTREG, LUID, RECT},
+    Foundation::{CLASS_E_CLASSNOTAVAILABLE, E_ACCESSDENIED, E_NOINTERFACE, E_NOTIMPL, REGDB_E_CLASSNOTREG, LUID, RECT},
     Graphics::{
         Direct3D11::{
             D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_FLAG, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE,
@@ -629,8 +629,8 @@ impl Recovery {
         let io = e.downcast_ref::<std::io::Error>().map(|e| e.kind());
         let stalled = io == Some(ErrorKind::TimedOut);
         match from {
-            Backend::Wgc if stalled || io == Some(ErrorKind::BrokenPipe)
-                || matches!(hr, Some(DXGI_ERROR_UNSUPPORTED | E_NOINTERFACE | E_NOTIMPL | REGDB_E_CLASSNOTREG))
+            Backend::Wgc if stalled || io == Some(ErrorKind::BrokenPipe) || e.is::<crate::wgc::Unavailable>()
+                || matches!(hr, Some(DXGI_ERROR_UNSUPPORTED | E_NOINTERFACE | E_NOTIMPL | REGDB_E_CLASSNOTREG | CLASS_E_CLASSNOTAVAILABLE))
                 || hr == Some(HRESULT::from_win32(ERROR_SERVICE_DOES_NOT_EXIST.0))
                 || hr == Some(HRESULT::from_win32(ERROR_NOT_SUPPORTED.0)) => Some(Backend::Dxgi),
             Backend::Dxgi if !exact && (stalled || hr == Some(DXGI_ERROR_UNSUPPORTED)) => Some(Backend::Gdi),
@@ -704,7 +704,7 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
         if recovery.check(now).is_ok() {
             let lost = matches!(code, Some(DXGI_ERROR_DEVICE_HUNG | DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET))
                 || cached_gpu.as_ref().is_some_and(|g| g.device_removed_reason().is_some());
-            if recheck || lost || missing {
+            if recheck || lost || missing || e.is::<crate::monitors::DisplayPending>() {
                 if lost { cached_gpu = None; }
                 log!("capture: {e:#}; rechecking desktop and output");
                 std::thread::sleep(Duration::from_millis(180));
@@ -2509,9 +2509,16 @@ mod tests {
         assert_eq!(capture_backend(None, true, true, false), Gdi);
         assert_ne!(capture_backend(None, true, true, true), Gdi);
         let broken = std::io::Error::from(std::io::ErrorKind::BrokenPipe).into();
-        let no_service = windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(1060)).into();
-        for e in [&broken, &no_service] {
+        use windows::Win32::Foundation::{ERROR_NOT_SUPPORTED, ERROR_SERVICE_DOES_NOT_EXIST};
+        let no_service = windows::core::Error::from_hresult(ERROR_SERVICE_DOES_NOT_EXIST.to_hresult()).into();
+        let not_supported = windows::core::Error::from_hresult(ERROR_NOT_SUPPORTED.to_hresult()).into();
+        let no_class = windows::core::Error::from_hresult(CLASS_E_CLASSNOTAVAILABLE).into();
+        let unavailable = anyhow::Error::msg(crate::wgc::Unavailable);
+        let restricted = Recovery { restricted: true, ..Recovery::default() };
+        for e in [&broken, &no_service, &not_supported, &no_class, &unavailable] {
             assert_eq!(recovery.fallback(Wgc, false, e), Some(Dxgi));
+            assert_eq!(recovery.fallback(Wgc, true, e), Some(Dxgi));
+            assert_eq!(restricted.fallback(Wgc, false, e), None);
             assert_eq!(recovery.fallback(Window, false, e), None);
             assert_eq!(recovery.fallback(Dxgi, false, e), None);
         }
@@ -2527,6 +2534,9 @@ mod tests {
         assert!(recovery.wait_for_output(false, &absent, false));
         assert!(!recovery.wait_for_output(true, &absent, false));
         assert!(!recovery.wait_for_output(false, &crate::monitors::DisplayUnavailable.into(), true));
+        let pending = anyhow::Error::msg(crate::monitors::DisplayPending);
+        assert!(!recovery.wait_for_output(false, &pending, false));
+        assert!(!recovery.wait_for_output(true, &pending, true));
         assert!(!recovery.wait_for_output(false, &timeout, false));
         assert!(!recovery.wait_for_output(false, &timeout, true));
         assert!(!recovery.wait_for_output(true, &timeout, true));

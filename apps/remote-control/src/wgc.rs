@@ -84,6 +84,19 @@ impl Drop for Event {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct Unavailable;
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WGC unavailable")
+    }
+}
+
+fn empty_item() -> anyhow::Error {
+    anyhow!("WGC item has zero size").context(Unavailable)
+}
+
 pub struct Wgc {
     item: GraphicsCaptureItem,
     pool: Direct3D11CaptureFramePool,
@@ -119,7 +132,7 @@ impl Wgc {
     fn start_item(gpu: &Gpu, item: GraphicsCaptureItem, want_fp16: bool) -> Result<Wgc> {
         let size = item.Size()?;
         if size.Width <= 0 || size.Height <= 0 {
-            bail!("WGC item has zero size");
+            return Err(empty_item());
         }
         let dxgi: IDXGIDevice = gpu.device.cast()?;
         let d3d: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }?.cast()?;
@@ -268,7 +281,7 @@ const START_WAIT: Duration = Duration::from_secs(5);
 const TEXTURE: u32 = 1; // a: the shared handle in the agent, b: width | height << 32
 const FRAME: u32 = 2; // a: when it was captured (QPC)
 const RESIZED: u32 = 3; // the display changed size; the agent ends
-const FAILED: u32 = 4; // a: HRESULT bits, or zero for a non-Windows error
+const FAILED: u32 = 4; // a: HRESULT bits or zero; b: 1 for an empty WGC item
 
 /// How long the agent waits for a frame before looking for a new target.
 const COMMAND_POLL_MS: u32 = 30;
@@ -284,11 +297,13 @@ struct Msg {
 impl Msg {
     fn failed(e: &anyhow::Error) -> Self {
         let a = e.downcast_ref::<windows::core::Error>().map_or(0, |e| e.code().0 as u32 as u64);
-        Self { kind: FAILED, slot: 0, a, b: 0 }
+        Self { kind: FAILED, slot: 0, a, b: e.is::<Unavailable>() as u64 }
     }
 
     fn failure(self) -> anyhow::Error {
-        if self.a == 0 { return anyhow!("the capture agent could not capture the target"); }
+        if self.a == 0 {
+            return if self.b == 1 { empty_item() } else { anyhow!("the capture agent could not capture the target") };
+        }
         windows::core::Error::from_hresult(windows::core::HRESULT(self.a as i32)).into()
     }
 
@@ -586,6 +601,14 @@ pub struct Agent {
     pub fp16: bool,
 }
 
+fn launch_failure(e: anyhow::Error) -> anyhow::Error {
+    use windows::Win32::Foundation::{ERROR_BAD_EXE_FORMAT, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+    let unavailable = e.downcast_ref::<windows::core::Error>().is_some_and(|e| {
+        [ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_BAD_EXE_FORMAT].iter().any(|code| e.code() == code.to_hresult())
+    }) || e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    if unavailable { e.context(Unavailable) } else { e }
+}
+
 impl Agent {
     /// The agent on `target` (see `serve`): `prev` moved there when given and
     /// still running, else a new one.
@@ -636,7 +659,7 @@ impl Agent {
     /// textures on `gpu` (the adapter that drives that display).
     fn start(gpu: &Gpu, target: &str, deadline: Instant) -> Result<Agent> {
         let t0 = Instant::now();
-        let exec = term_proc::self_piped(&format!("capture-agent \"{target}\""))?;
+        let exec = term_proc::self_piped(&format!("capture-agent \"{target}\"")).map_err(launch_failure)?;
         let err = exec.stderr.try_clone()?;
         std::thread::Builder::new().name("capture-agent-err".into()).spawn(move || {
             for line in BufReader::new(err).lines().map_while(Result::ok) {
@@ -784,7 +807,7 @@ impl Agent {
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentCmd, Msg, drain_agent_cmds, parse_agent_cmd};
+    use super::{AgentCmd, Msg, Unavailable, drain_agent_cmds, empty_item, launch_failure, parse_agent_cmd};
 
     #[test]
     fn issue11_wgc_failure_preserves_hresult() {
@@ -795,6 +818,18 @@ mod tests {
             Msg::failed(&e).write(&mut bytes).unwrap();
             let err = Msg::read(&mut bytes.as_slice()).unwrap().failure();
             assert_eq!(err.downcast_ref::<windows::core::Error>().unwrap().code(), code);
+        }
+    }
+
+    #[test]
+    fn issue11_wgc_unavailable_is_not_a_catch_all() {
+        use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, E_ACCESSDENIED};
+        assert!(Msg::failed(&empty_item()).failure().is::<Unavailable>());
+        assert!(!Msg::failed(&anyhow::anyhow!("unknown")).failure().is::<Unavailable>());
+        for (hr, expected) in [(ERROR_FILE_NOT_FOUND.to_hresult(), true), (E_ACCESSDENIED, false)] {
+            let e = launch_failure(windows::core::Error::from_hresult(hr).into());
+            assert_eq!(e.is::<Unavailable>(), expected);
+            assert_eq!(e.downcast_ref::<windows::core::Error>().unwrap().code(), hr);
         }
     }
 

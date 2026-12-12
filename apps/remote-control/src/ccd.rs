@@ -53,11 +53,8 @@ fn query_config(flags: QUERY_DISPLAY_CONFIG_FLAGS, mut topology: Option<&mut DIS
 }
 
 fn query_error((api, rc): QueryError) -> anyhow::Error {
-    if rc == ERROR_INSUFFICIENT_BUFFER {
-        anyhow::anyhow!("{api} failed: ERROR_INSUFFICIENT_BUFFER after retries")
-    } else {
-        anyhow::anyhow!("{api} failed: {rc:?}")
-    }
+    anyhow::Error::new(windows::core::Error::from_hresult(rc.to_hresult()))
+        .context(format!("{api} failed: {rc:?}"))
 }
 
 pub(crate) fn query_display_config_raw(flags: QUERY_DISPLAY_CONFIG_FLAGS) -> Result<Config> {
@@ -508,6 +505,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(err_calls, 1);
         assert!(format!("{err:#}").contains("QueryDisplayConfig failed"));
+        assert_eq!(err.downcast_ref::<windows::core::Error>().unwrap().code(), ERROR_ACCESS_DENIED.to_hresult());
     }
 
 }
