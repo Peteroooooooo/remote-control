@@ -842,6 +842,7 @@ pub fn close_text(code: u32) -> &'static str {
     match code {
         net::CLOSE_NOT_MET => tr("对方不认识本机，先贴对方的连接码", "Not paired yet — enter their connection code first"),
         crate::proto::CLOSE_DISPLAY_UNAVAILABLE => tr("目标显示器不可用", "Target display unavailable"),
+        crate::proto::CLOSE_CAPTURE_FAILED => tr("对方无法采集画面", "Remote capture failed"),
         net::CLOSE_BUSY => tr("对方正被别的设备控制", "Remote PC is being controlled by another device"),
         net::CLOSE_SHUTDOWN => tr("对方在重启或关机", "Remote PC is restarting or shutting down"),
         net::CLOSE_STOPPED => tr("对方关闭了软件", "Remote PC closed the app"),

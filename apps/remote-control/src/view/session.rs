@@ -27,6 +27,7 @@ fn terminal_close_code(reason: &ConnectionError) -> Option<u32> {
                 | net::CLOSE_DISCONNECTED
                 | net::CLOSE_STOPPED
                 | crate::proto::CLOSE_DISPLAY_UNAVAILABLE
+                | crate::proto::CLOSE_CAPTURE_FAILED
                 // Asked its user again and got no answer: asking once more
                 // would only pop the question up again.
                 | net::CLOSE_NO_ANSWER
@@ -95,7 +96,7 @@ fn park_refused_scope(reason: &ConnectionError, attempt: u64, bound: &mut u64, r
 }
 
 pub(super) fn rejoin_for(reason: &ConnectionError, silent: bool) -> Option<Rejoin> {
-    if terminal_close_code(reason) == Some(crate::proto::CLOSE_DISPLAY_UNAVAILABLE) { return None; }
+    if terminal_close_code(reason).is_some() { return None; }
     if silent {
         return Some(Rejoin::Lost);
     }
@@ -340,7 +341,8 @@ pub(super) fn run_connected(
     // once, at a size of its own until the picture comes.
     let mut handoff_deadline: Option<Instant> = None;
     let mut bound_scope = crate::popout_link::revision();
-    let (sw, sh_, encoder, mut read_handle, mut video_handle, mut uni_handle) = loop {
+    let (sw, sh_, encoder, mut read_handle, mut video_handle, mut uni_handle, first_video) = loop {
+        let first_video = rc_viewer::session::FirstVideo::default();
         let mut open_err: Option<String> = None;
         let mut privacy_error = None;
         let streams = match rt.block_on(conn.open_bi()) {
@@ -395,11 +397,11 @@ pub(super) fn run_connected(
                 .abort_handle();
             let (r_handle, lock_keys, dpi) = spawn_ctrl_read(rt.handle(), sh.clone(), recv, clip, info_tx, route.public_pause_route(&conn), !a.view_only);
             let v_handle = rt
-                .spawn(video_rx::run(conn.clone(), frames.clone(), plain_tx.clone(), counters.clone(), make_sim(a), primary.then(|| audio_tx.clone())));
+                .spawn(video_rx::run(conn.clone(), frames.clone(), first_video.received.clone(), plain_tx.clone(), counters.clone(), make_sim(a), primary.then(|| audio_tx.clone())));
             let asked = Instant::now();
             let res = rt.block_on(async {
                 loop {
-                    if sh.hint.load(Ordering::SeqCst) != crate::proto::HINT_NONE {
+                    if sh.paused.load(Ordering::SeqCst) || sh.hint.load(Ordering::SeqCst) != crate::proto::HINT_NONE {
                         break Ok((1280, 720, String::new()));
                     }
                     let limit = if sh.waiting.load(Ordering::SeqCst) { 40 } else { 10 };
@@ -458,7 +460,7 @@ pub(super) fn run_connected(
         }
 
         if let Some((w, h, enc, r_h, v_h, u_h)) = got {
-            break (w, h, enc, r_h, v_h, u_h);
+            break (w, h, enc, r_h, v_h, u_h, first_video);
         }
 
         if is_handoff_close(&conn) {
@@ -570,7 +572,7 @@ pub(super) fn run_connected(
         let dev_id = id.clone();
         let rt_handle = rt.handle().clone();
         rt.spawn(async move {
-            let mut watchdog_handle = spawn_watchdog(&rt_handle, sh.clone(), conn.clone());
+            let mut watchdog_handle = spawn_watchdog(&rt_handle, sh.clone(), conn.clone(), first_video);
             loop {
                 let mut codec_change = false;
                 let switch_to = tokio::select! {
@@ -636,16 +638,16 @@ pub(super) fn run_connected(
                                 && terminal_close_code(&reason) == Some(crate::proto::CLOSE_DISPLAY_UNAVAILABLE)
                             {
                                 log!("detached display closed/unavailable; closing window immediately");
-                                status(&format!("closed\t{}", why_closed(&reason).unwrap_or_else(|| close_text(crate::proto::CLOSE_DISPLAY_UNAVAILABLE))));
+                                status(&format!("closed\t{}", why_closed(&reason).unwrap_or_else(|| close_text(crate::proto::CLOSE_DISPLAY_UNAVAILABLE).into())));
                                 window::close();
                                 return;
                             }
-                            let why = if silent { Some(silent_text()) } else { why_closed(&reason) };
+                            let why = why_closed(&reason).or_else(|| silent.then(|| silent_text().into()));
                             let Some(why) = why else { return };
                             let since = sh.last_picture.lock().unwrap().map_or(f64::NAN, |t| t.elapsed().as_secs_f64());
                             log!("connection closed: {reason} ({why}); last picture {since:.2} s before");
                             status(&format!("closed\t{why}"));
-                            crate::toolbar::closed(why);
+                            crate::toolbar::closed(&why);
                             tokio::time::sleep(CLOSED_NOTICE).await;
                             window::close();
                             return;
@@ -825,7 +827,8 @@ pub(super) fn run_connected(
                     ))
                     .abort_handle();
                     let (new_read, lock_keys, dpi) = spawn_ctrl_read(&rt_handle, sh.clone(), new_recv, new_clip, info_tx, route.public_pause_route(&new_conn), !view_only);
-                    let start_video = || tokio::spawn(video_rx::run(new_conn.clone(), frames.clone(), plain_tx.clone(),
+                    let first_video = rc_viewer::session::FirstVideo::default();
+                    let start_video = || tokio::spawn(video_rx::run(new_conn.clone(), frames.clone(), first_video.received.clone(), plain_tx.clone(),
                         counters.clone(), (sim_loss > 0.0).then(|| crate::lossim::LossSim::new(sim_loss, sim_burst, now_us() ^ 0x9E37_79B9_7F4A_7C15)),
                         primary.then(|| audio_tx.clone())));
                     // In a privacy handoff do not let a candidate produce pixels before the host accepts the exact display.
@@ -839,7 +842,7 @@ pub(super) fn run_connected(
                             new_conn.close(0u32.into(), b"bye");
                             return;
                         }
-                        if !rescope && sh.hint.load(Ordering::SeqCst) != crate::proto::HINT_NONE {
+                        if !rescope && (sh.paused.load(Ordering::SeqCst) || sh.hint.load(Ordering::SeqCst) != crate::proto::HINT_NONE) {
                             break true;
                         }
                         let rem = info_deadline.saturating_duration_since(Instant::now());
@@ -868,7 +871,7 @@ pub(super) fn run_connected(
                             frames.wake();
                         }
                         let running = new_video.take().unwrap_or_else(start_video);
-                        reconnected = Some((new_conn, new_send, new_read, running, new_uni, lock_keys.load(Ordering::Acquire), dpi));
+                        reconnected = Some((new_conn, new_send, new_read, running, new_uni, lock_keys.load(Ordering::Acquire), dpi, first_video));
                         break;
                     }
                     new_read.abort();
@@ -899,7 +902,7 @@ pub(super) fn run_connected(
                     }
                     return;
                 }
-                let Some((new_conn, new_send, new_read, new_video, new_uni, lock_keys, dpi)) = reconnected else {
+                let Some((new_conn, new_send, new_read, new_video, new_uni, lock_keys, dpi, first_video)) = reconnected else {
                     if !sh.quit.load(Ordering::Relaxed) && !wstate.closed.load(Ordering::Relaxed) {
                         log!("reconnect timed out after {} s", REJOIN_FOR.as_secs());
                         status(&format!("closed\t{}", tr("重连超时", "Reconnect timed out")));
@@ -932,7 +935,7 @@ pub(super) fn run_connected(
                     (false, false) => tr("已切到自动线路", "Now on Auto route"),
                 };
                 crate::toolbar::update(crate::toolbar::Tone::Good, done.into(), vec![], false);
-                let new_watchdog = spawn_watchdog(&rt_handle, sh.clone(), new_conn.clone());
+                let new_watchdog = spawn_watchdog(&rt_handle, sh.clone(), new_conn.clone(), first_video);
 
                 conn = new_conn;
                 read_handle = new_read;
@@ -971,22 +974,25 @@ fn silent_text() -> &'static str {
     tr("对方没有回应，连接已断开", "Remote PC stopped responding; disconnected")
 }
 
-fn peer_close_text(code: u64, reason: &[u8]) -> &'static str {
+fn peer_close_text(code: u64, reason: &[u8]) -> String {
     if code == u64::from(crate::proto::CLOSE_DISPLAY_UNAVAILABLE) {
-        if reason == crate::privacy::RESTORE_INCOMPLETE { return crate::privacy::restore_incomplete(); }
-        if reason == crate::host::POPOUT_CAPTURE_UNAVAILABLE { return capture_unavailable_text(); }
+        if reason == crate::privacy::RESTORE_INCOMPLETE { return crate::privacy::restore_incomplete().into(); }
+        if reason == crate::host::POPOUT_CAPTURE_UNAVAILABLE { return capture_unavailable_text().into(); }
     }
-    close_text(code as u32)
+    if code == u64::from(crate::proto::CLOSE_CAPTURE_FAILED) {
+        return rc_viewer::session::capture_failure_text(close_text(code as u32), reason);
+    }
+    close_text(code as u32).into()
 }
 
 /// Why the connection ended, for the window title; None when this side closed it.
-fn why_closed(e: &iroh::endpoint::ConnectionError) -> Option<&'static str> {
+fn why_closed(e: &iroh::endpoint::ConnectionError) -> Option<String> {
     use iroh::endpoint::ConnectionError;
     Some(match e {
         ConnectionError::LocallyClosed => return None,
         ConnectionError::ApplicationClosed(c) => peer_close_text(c.error_code.into_inner(), c.reason.as_ref()),
-        ConnectionError::TimedOut => silent_text(),
-        _ => tr("连接已断开", "Disconnected"),
+        ConnectionError::TimedOut => silent_text().into(),
+        _ => tr("连接已断开", "Disconnected").into(),
     })
 }
 
@@ -1003,7 +1009,7 @@ fn refusal(reason: ConnectionError, privacy_error: Option<&str>) -> Option<Strin
                 // The lobby reads one @status line; preserve that boundary.
                 format!("{why}: {}", detail.replace(['\r', '\n', '\t'], " "))
             } else {
-                why.to_owned()
+                why
             }
         }
         ConnectionError::TimedOut => silent_text().to_string(),
@@ -1052,9 +1058,23 @@ mod tests {
         let incomplete = ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {
             error_code: display.into(), reason: crate::privacy::RESTORE_INCOMPLETE.into(),
         });
-        assert_eq!(why_closed(&incomplete), Some(crate::privacy::restore_incomplete()));
+        assert_eq!(why_closed(&incomplete).as_deref(), Some(crate::privacy::restore_incomplete()));
         assert_eq!(refusal(incomplete, None).as_deref(), Some(crate::privacy::restore_incomplete()));
         assert_eq!(refusal(app_close(display), detail), Some(format!("{}: driver not ready", close_text(display))));
+    }
+
+    #[test]
+    fn issue11_capture_failure_ends_startup_live_and_reconnect() {
+        let code = crate::proto::CLOSE_CAPTURE_FAILED;
+        let err = ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {
+            error_code: code.into(), reason: bytes::Bytes::from_static(b"first frame unavailable"),
+        });
+        let text = format!("{}: first frame unavailable", close_text(code));
+        assert_eq!(rejoin_for(&err, true), None);
+        assert_eq!(terminal_close_code(&err), Some(code));
+        assert_eq!(why_closed(&err).as_ref(), Some(&text));
+        assert_eq!(refusal(err.clone(), None).as_ref(), Some(&text));
+        assert_eq!(reconnect_refusal_action(true, &err, None), ReconnectRefusal::NotifyAndClose(text));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Desktop video queue and diagnostics. Transport, repair and ordering live in rc-viewer.
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
     time::Duration,
 };
 
@@ -96,16 +96,22 @@ impl FrameQueue {
 pub async fn run(
     conn: Connection,
     frames: Arc<FrameQueue>,
+    first_video: Arc<AtomicBool>,
     ctrl: mpsc::UnboundedSender<Msg>,
     counters: Arc<Mutex<RxCounters>>,
     mut sim: Option<crate::lossim::LossSim>,
     audio: Option<mpsc::UnboundedSender<bytes::Bytes>>,
 ) {
     let mut last_first: Option<u32> = None;
+    let mut first = Some(first_video);
     video_rx::run(
         conn,
         ctrl,
-        |f| if frames.push(f) { FramePush::Queued } else { FramePush::Closed },
+        |f| {
+            if !frames.push(f) { return FramePush::Closed; }
+            if let Some(flag) = first.take() { flag.store(true, Ordering::Relaxed); }
+            FramePush::Queued
+        },
         |d| {
             if let Some(a) = &audio {
                 let _ = a.send(d);

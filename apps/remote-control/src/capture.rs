@@ -42,6 +42,16 @@ use crate::{
     wgc::{Agent, Wgc},
 };
 
+/// Keep desktop/session and device errors intact across optional HDR and GPU retries.
+pub(crate) fn needs_recheck(hr: windows::core::HRESULT) -> bool {
+    use windows::Win32::{Foundation::E_ACCESSDENIED, Graphics::Dxgi::{
+        DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+        DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_SESSION_DISCONNECTED,
+    }};
+    matches!(hr, E_ACCESSDENIED | DXGI_ERROR_ACCESS_DENIED | DXGI_ERROR_SESSION_DISCONNECTED | DXGI_ERROR_ACCESS_LOST
+        | DXGI_ERROR_NOT_CURRENTLY_AVAILABLE | DXGI_ERROR_DEVICE_HUNG | DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET)
+}
+
 pub enum Grab {
     /// A new image is in `Capture::image`. `present_qpc` is when the screen
     /// was updated, in QueryPerformanceCounter ticks.
@@ -188,12 +198,7 @@ impl Capture {
             {
                 let fmts = [DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM];
                 out5.DuplicateOutput1(&gpu.device, 0, &fmts)
-                    .or_else(|e| match e.code() {
-                        windows::Win32::Foundation::E_ACCESSDENIED
-                        | windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED
-                        | windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_RESET => Err(e),
-                        _ => output.DuplicateOutput(&gpu.device),
-                    })
+                    .or_else(|e| if needs_recheck(e.code()) { Err(e) } else { output.DuplicateOutput(&gpu.device) })
                     .context("DuplicateOutput")?
             } else {
                 output.DuplicateOutput(&gpu.device).context("DuplicateOutput")?
@@ -305,10 +310,10 @@ impl Capture {
 
     /// WGC in an agent running as the console user (for the service's helper).
     /// `prev`: the last capture's agent, moved to this display when it still runs.
-    pub fn agent(gpu: &Gpu, output: &IDXGIOutput1, prev: Option<Agent>) -> Result<Capture> {
+    pub fn agent(gpu: &Gpu, output: &IDXGIOutput1, prev: Option<Agent>, deadline: Instant) -> Result<Capture> {
         let dev = device_name(output)?;
         let hdr_info = crate::hdr::query_display_hdr(&dev, output);
-        let a = Agent::open(gpu, &dev, prev)?;
+        let a = Agent::open(gpu, &dev, prev, deadline)?;
         let (width, height, fp16) = (a.width, a.height, a.fp16);
         Ok(Capture {
             src: Source::Agent(a),
@@ -340,10 +345,10 @@ impl Capture {
     }
 
     /// Single-window WGC in the console-user capture agent (for the service's helper).
-    pub fn agent_window(gpu: &Gpu, output: &IDXGIOutput1, hwnd_raw: u64, prev: Option<Agent>) -> Result<Capture> {
+    pub fn agent_window(gpu: &Gpu, output: &IDXGIOutput1, hwnd_raw: u64, prev: Option<Agent>, deadline: Instant) -> Result<Capture> {
         let dev = device_name(output)?;
         let target = format!("window:{hwnd_raw}|{dev}");
-        let a = Agent::open(gpu, &target, prev)?;
+        let a = Agent::open(gpu, &target, prev, deadline)?;
         let (width, height, fp16) = (a.width, a.height, a.fp16);
         Ok(Capture {
             src: Source::Agent(a),
@@ -388,6 +393,7 @@ impl Capture {
     }
 
     /// Whether the image comes from WGC (without the pointer).
+    #[cfg(test)]
     pub fn is_wgc(&self) -> bool {
         matches!(self.src, Source::Wgc(_) | Source::Agent(_))
     }
@@ -533,8 +539,8 @@ fn grab_dxgi(
                 diag.zero_accumulated = diag.zero_accumulated.saturating_add(1);
             }
         }
-        if fresh && let Some(r) = res {
-            let tex: ID3D11Texture2D = r.cast()?;
+        if fresh {
+            let tex: ID3D11Texture2D = res.context("DXGI returned a frame without a texture")?.cast()?;
             let mut td = D3D11_TEXTURE2D_DESC::default();
             tex.GetDesc(&mut td);
             let actual_fp16 = td.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;

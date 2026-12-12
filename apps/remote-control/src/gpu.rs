@@ -86,6 +86,7 @@ impl Gpu {
             };
             let (device, ctx) = create(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
                 .or_else(|e| {
+                    if crate::capture::needs_recheck(e.code()) { return Err(e); }
                     crate::log!("D3D11 video device unavailable ({e}); retrying BGRA on the same adapter");
                     create(D3D11_CREATE_DEVICE_BGRA_SUPPORT)
                 })
@@ -108,6 +109,9 @@ impl Gpu {
     pub fn new_or_warp(adapter: IDXGIAdapter1) -> Result<Gpu> {
         let target_luid = unsafe { adapter.GetDesc1()? }.AdapterLuid;
         Self::new(adapter).or_else(|err| {
+            if err.downcast_ref::<windows::core::Error>().is_some_and(|e| crate::capture::needs_recheck(e.code())) {
+                return Err(err);
+            }
             crate::log!("D3D11 target device unavailable ({err:#}); falling back to WARP");
             let mut gpu = Self::warp().with_context(|| format!("target adapter failed: {err:#}"))?;
             gpu.target_luid = target_luid;

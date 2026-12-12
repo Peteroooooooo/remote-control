@@ -387,17 +387,20 @@ fn handoff_before_close(sh: &PipeShared, privacy: &crate::privacy::PrivacyContro
     anyhow::bail!("没有可安全切换的虚拟屏，已保留当前屏 / No safe replacement; current display kept")
 }
 
-fn during_private_display_change<T>(sh: &PipeShared, privacy: &crate::privacy::PrivacyController,
+fn during_private_display_change<T>(conn: &Connection, sh: &PipeShared, privacy: &crate::privacy::PrivacyController,
     vd: Option<&VirtualDisplayManager>, change: impl FnOnce() -> T) -> T {
-    let gated = privacy.is_active() && sh.monitors.requires_exact_output() && sh.output.block();
+    let blocked = (privacy.is_active() && sh.monitors.requires_exact_output() && sh.output.block())
+        .then(|| sh.output.generation());
     let result = change();
-    if gated {
+    if let Some(blocked) = blocked {
         let live = crate::monitors::observe_now(&sh.monitors);
         let verified = !privacy.is_recovering() && sh.monitors.active_id().is_some_and(|id|
             crate::monitors::private_index(&live, &id).is_ok_and(|i|
                 crate::monitors::confirm_private_source(vd, &id, &live[i].name).is_ok()));
-        if verified { sh.output.resume(); }
-        else { log!("privacy: output still blocked after display change; exact target not confirmed"); }
+        if !sh.output.resume_verified(blocked, verified) {
+            log!("privacy: exact target not confirmed after display change; stopping the session");
+            conn.close(crate::proto::CLOSE_DISPLAY_UNAVAILABLE.into(), b"privacy screen unavailable");
+        }
         sh.notify_wake();
         sh.wake_win_watch();
     }
@@ -935,11 +938,17 @@ async fn stream(
         let conn = conn.clone();
         std::thread::Builder::new().name("capture".into()).spawn(move || {
             if let Err(e) = pipeline::run(cfg, tx, sh, info) {
+                log!("capture ended: {e:#}");
                 if e.is::<pipeline::ExactCaptureUnavailable>() {
                     conn.close(crate::proto::CLOSE_DISPLAY_UNAVAILABLE.into(), POPOUT_CAPTURE_UNAVAILABLE);
-                } else {
-                    close_detached(&conn);
+                    return;
                 }
+                #[cfg(windows)]
+                if !e.is::<crate::monitors::DisplayUnavailable>() && let Some(failure) = e.downcast_ref::<pipeline::CaptureFailed>() {
+                    conn.close(crate::proto::CLOSE_CAPTURE_FAILED.into(), failure.0.as_bytes());
+                    return;
+                }
+                close_detached(&conn);
             }
         })?
     };
@@ -953,7 +962,7 @@ async fn stream(
             }
             let (conn_cancel, sh_cancel) = (conn.clone(), sh.clone());
             match tokio::task::spawn_blocking(move || {
-                during_private_display_change(&sh_cancel, &p, Some(&vd), || p.restore_remembered_displays(&vd, &cid, &pname, &req, ||
+                during_private_display_change(&conn_cancel, &sh_cancel, &p, Some(&vd), || p.restore_remembered_displays(&vd, &cid, &pname, &req, ||
                     conn_cancel.close_reason().is_some() || sh_cancel.stop.load(Ordering::Relaxed)))
             }).await {
                 Ok(out) => {
@@ -1055,7 +1064,7 @@ async fn stream(
         &peer_name,
         preferred_spec,
         eligible_parent,
-        conn.stable_id(),
+        conn,
         allow_privacy,
         read_only,
         lock_keys,
@@ -1379,7 +1388,7 @@ async fn control_loop(
     peer_name: &str,
     preferred_spec: Option<VdisplaySpec>,
     eligible_parent: Option<&Connection>,
-    session_id: usize,
+    conn: &Connection,
     allow_privacy: bool,
     read_only: bool,
     lock_keys: bool,
@@ -1387,6 +1396,7 @@ async fn control_loop(
     supports_vdisplay_memory: bool,
     restore_task: &mut Option<tokio::task::JoinHandle<()>>,
 ) -> Result<()> {
+    let session_id = conn.stable_id();
     let init_display = *sh.display.lock().unwrap();
     let (inj_tx, inj_rx) = std::sync::mpsc::channel::<InjectCmd>();
     let wtx_gamepad = wtx.clone();
@@ -1688,9 +1698,9 @@ async fn control_loop(
                 let Some(m) = crate::monitors::snapshot(&sh.monitors).into_iter().find(|m| m.id == monitor_id)
                     else { continue; };
                 if !shared_services && sh.monitors.active_id().as_deref() != Some(monitor_id.as_str()) { continue; }
-                let (p, peer, sh, vd) = (privacy.clone(), peer_id.to_owned(), sh.clone(), vdisplay.cloned());
+                let (conn, p, peer, sh, vd) = (conn.clone(), privacy.clone(), peer_id.to_owned(), sh.clone(), vdisplay.cloned());
                 let (result, roster) = tokio::task::spawn_blocking(move || {
-                    let result = during_private_display_change(&sh, &p, vd.as_ref(), || p.set_display_dpi(&m, dpi_percent, &peer, session_id));
+                    let result = during_private_display_change(&conn, &sh, &p, vd.as_ref(), || p.set_display_dpi(&m, dpi_percent, &peer, session_id));
                     (result, crate::monitors::refresh_after_change(&sh.monitors))
                 }).await?;
                 if let Err(e) = result { let _ = wtx.send(Msg::VirtualDisplayError { message: format!("{e:#}") }); }
@@ -1712,8 +1722,8 @@ async fn control_loop(
                 };
                 let cid = peer_id.to_string();
                 let pname = peer_name.to_string();
-                let (p, state) = (privacy.clone(), sh.clone());
-                let res = tokio::task::spawn_blocking(move || during_private_display_change(&state, &p, Some(&vd), ||
+                let (conn, p, state) = (conn.clone(), privacy.clone(), sh.clone());
+                let res = tokio::task::spawn_blocking(move || during_private_display_change(&conn, &state, &p, Some(&vd), ||
                     p.create_display(&vd, &cid, &pname, d_kind, width, height, hz, dpi_percent)))
                 .await;
                 match res {
@@ -1759,10 +1769,10 @@ async fn control_loop(
                     && sh.monitors.active_id().as_deref() == Some(&id);
                 if closing_primary { let _ = inj_tx.send(InjectCmd::CancelTouch); }
                 let closed_id = id.clone();
-                let (p, peer, state) = (privacy.clone(), peer_id.to_owned(), sh.clone());
+                let (conn, p, peer, state) = (conn.clone(), privacy.clone(), peer_id.to_owned(), sh.clone());
                 let res = tokio::task::spawn_blocking(move || {
                     if closing_primary { handoff_before_close(&state, &p, &peer, session_id, &id)?; }
-                    during_private_display_change(&state, &p, Some(&vd), ||
+                    during_private_display_change(&conn, &state, &p, Some(&vd), ||
                         p.close_display_if_present(&vd, &id, || close_detached_for_display(&id)))
                 }).await;
                 if closing_primary && let Some(c) = eligible_parent && let Some(grant) = privacy.popout_grant(peer_id, c) {
@@ -1945,7 +1955,6 @@ async fn control_loop(
                         }
                     }
                 }
-                #[cfg(target_os = "macos")]
                 if sh.output.generation() & 1 != 0 {
                     break Err(crate::monitors::DisplayUnavailable.into());
                 }

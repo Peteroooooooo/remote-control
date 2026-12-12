@@ -23,7 +23,7 @@ use rc_net::select::same_relay;
 use rc_proto::{
     proto::{
         ALPN, AudioCfg, CAN_HEVC, CLOSE_BUSY, CLOSE_DENIED, CLOSE_DISCONNECTED, CLOSE_HANDOFF,
-        CLOSE_LOCKED, CLOSE_NO_ANSWER, CLOSE_NO_DIRECT, CLOSE_NOT_MET, CLOSE_SHUTDOWN,
+        CLOSE_CAPTURE_FAILED, CLOSE_DISPLAY_UNAVAILABLE, CLOSE_LOCKED, CLOSE_NO_ANSWER, CLOSE_NO_DIRECT, CLOSE_NOT_MET, CLOSE_SHUTDOWN,
         CLOSE_STOPPED, CursorImage, HINT_LOCKED, HINT_MAC_PERMISSION, HINT_NO_DISPLAY,
         HINT_NONE, HINT_RDP, HINT_UAC, Msg, Quality, STREAM_AUDIO, STREAM_AUX, STREAM_CLIPBOARD,
         THROTTLE_AWAY, VdisplayHello, WIN_WATCH_FULL,
@@ -452,6 +452,14 @@ impl ActiveSession {
     }
 }
 
+// A peer-supplied reason must not be able to inject a second desktop @status line.
+pub fn capture_failure_text(label: &str, reason: &[u8]) -> String {
+    match std::str::from_utf8(reason).map(str::trim) {
+        Ok(s) if !s.is_empty() && !s.contains(char::is_control) => format!("{label}: {s}"),
+        _ => label.to_owned(),
+    }
+}
+
 fn close_reason_text(err: &ConnectionError) -> String {
     if let ConnectionError::ApplicationClosed(ac) = err {
         let code: u64 = ac.error_code.into_inner();
@@ -466,6 +474,8 @@ fn close_reason_text(err: &ConnectionError) -> String {
             CLOSE_LOCKED => "对方电脑已锁屏（仅设为「我的电脑」可锁屏直连）".into(),
             CLOSE_NO_DIRECT => "未能建立直连或自建中转通道".into(),
             CLOSE_DISCONNECTED => "对方已主动断开连接".into(),
+            CLOSE_DISPLAY_UNAVAILABLE => "目标显示器不可用".into(),
+            CLOSE_CAPTURE_FAILED => capture_failure_text("对方无法采集画面", &ac.reason),
             CLOSE_HANDOFF => "对方服务正在切换，请重试".into(),
             other => format!("连接已关闭 (code {other})"),
         };
@@ -543,6 +553,7 @@ impl Line {
     }
 }
 
+#[derive(Debug)]
 enum DialErr {
     Retry(String),
     Fatal(String),
@@ -577,8 +588,8 @@ impl Peer {
 
     /// A new 线路 and the host dialed over it. The endpoint is closed (not
     /// just dropped) on failure: the next one has the same key.
-    async fn connect(&self, relay_only: bool, display_override: Option<&str>) -> Result<(Line, Connection, SendStream, RecvStream), String> {
-        let line = self.open(relay_only).await?;
+    async fn connect(&self, relay_only: bool, display_override: Option<&str>) -> Result<(Line, Connection, SendStream, RecvStream), DialErr> {
+        let line = self.open(relay_only).await.map_err(DialErr::Retry)?;
         let limit = if relay_only {
             Duration::from_secs(10)
         } else {
@@ -588,7 +599,7 @@ impl Peer {
             Ok((conn, send, recv)) => Ok((line, conn, send, recv)),
             Err(e) => {
                 line.close().await;
-                Err(e.into_message())
+                Err(e)
             }
         }
     }
@@ -764,6 +775,24 @@ const REJOIN_INFO_WAIT: Duration = Duration::from_secs(10);
 /// How long to wait once the host sent `Waiting` (asking its user to accept).
 const WAITING_INFO_WAIT: Duration = Duration::from_secs(40);
 
+/// Per transport, not per window: old queued pixels and control traffic cannot prove video.
+#[derive(Default)]
+pub struct FirstVideo {
+    pub received: Arc<AtomicBool>,
+    due: Option<tokio::time::Instant>,
+}
+
+impl FirstVideo {
+    pub fn deadline(&mut self, paused: bool, hint: u8, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
+        if self.received.load(Ordering::Relaxed) { return None; }
+        if paused || matches!(hint, HINT_NO_DISPLAY | HINT_LOCKED | HINT_UAC | HINT_MAC_PERMISSION) {
+            self.due = None;
+            return None;
+        }
+        Some(*self.due.get_or_insert_with(|| now + REJOIN_INFO_WAIT))
+    }
+}
+
 fn silence_limit(live: bool, consent: bool) -> Duration {
     if live {
         HOST_SILENT
@@ -847,6 +876,7 @@ async fn rejoin(
 }
 
 struct ConnTasks {
+    first_video: FirstVideo,
     out_tx: mpsc::UnboundedSender<Msg>,
     inbound_rx: mpsc::UnboundedReceiver<Msg>,
     clip: Arc<crate::clipboard::ClipSession>,
@@ -1074,10 +1104,18 @@ fn spawn_conn_tasks(
 
     let frames = frame_q.clone();
     let audio = audio_tx.clone();
+    let first_video = FirstVideo::default();
+    let mut first = Some(first_video.received.clone());
     let video = tokio::spawn(video_rx::run(
         conn.clone(),
         ctrl_tx.clone(),
-        move |f| frames.push(f),
+        move |f| {
+            let result = frames.push(f);
+            if matches!(result, FramePush::Queued) && let Some(flag) = first.take() {
+                flag.store(true, Ordering::Relaxed);
+            }
+            result
+        },
         move |d| {
             if let Some(frames) = rc_audio::decode_audio_datagram(&d) {
                 for f in frames {
@@ -1104,6 +1142,7 @@ fn spawn_conn_tasks(
     ));
 
     ConnTasks {
+        first_video,
         out_tx,
         inbound_rx,
         clip,
@@ -1148,7 +1187,7 @@ async fn run_session(
 
     let (mut line, mut conn, send, recv) = match first {
         Ok(parts) => parts,
-        Err(_err) if cur_relay_only && !testing_relay() => {
+        Err(DialErr::Retry(_)) if cur_relay_only && !testing_relay() => {
             // Just like Windows viewer (`RELAY_TRY`): if saved relay-only fails at initial connect,
             // fall back automatically to Auto route so the user is never locked out.
             cb.on_route_changed(token, false);
@@ -1157,7 +1196,7 @@ async fn run_session(
                 Ok(parts) => parts,
                 Err(err2) => {
                     if !cancel.load(Ordering::Relaxed) {
-                        cb.on_session_state(token, "error", &err2);
+                        cb.on_session_state(token, "error", &err2.into_message());
                     }
                     return;
                 }
@@ -1165,7 +1204,7 @@ async fn run_session(
         }
         Err(err) => {
             if !cancel.load(Ordering::Relaxed) {
-                cb.on_session_state(token, "error", &err);
+                cb.on_session_state(token, "error", &err.into_message());
             }
             return;
         }
@@ -1254,6 +1293,8 @@ async fn run_session(
     let mut last_heard = tokio::time::Instant::now();
     let mut live = false;
     let mut consent = false;
+    let mut paused = false;
+    let mut hint = HINT_NONE;
     let mut rejoin_since: Option<Instant> = None;
     let silence = tokio::time::sleep_until(last_heard + silence_limit(live, consent));
     tokio::pin!(silence);
@@ -1267,12 +1308,23 @@ async fn run_session(
             Watch,
         }
 
+        let picture_due = tasks.first_video.deadline(
+            consent || paused || peer.throttle.load(Ordering::Relaxed) == THROTTLE_AWAY,
+            hint, tokio::time::Instant::now(),
+        );
+        if let Some(due) = picture_due && due < silence.deadline() {
+            silence.as_mut().reset(due);
+        }
         let ev = tokio::select! {
             m = tasks.inbound_rx.recv() => LoopEvent::Inbound(m),
             m = ctrl_rx.recv() => LoopEvent::Outbound(m),
             c = clip_rx.recv() => LoopEvent::Clipboard(c),
             r = route_rx.recv() => LoopEvent::SwitchRoute(r),
             _ = &mut silence => LoopEvent::Watch,
+        };
+        let ev = match ev {
+            LoopEvent::Watch | LoopEvent::SwitchRoute(Some(_)) if conn.close_reason().is_some() => LoopEvent::Inbound(None),
+            ev => ev,
         };
         let was_inbound = matches!(&ev, LoopEvent::Inbound(Some(_)));
         if was_inbound {
@@ -1312,6 +1364,11 @@ async fn run_session(
                     );
                     conn.close(0u32.into(), b"host silent");
                     lost = Some(Rejoin::Lost);
+                } else if picture_due.is_some_and(|due| now >= due) && !tasks.first_video.received.load(Ordering::Relaxed) {
+                    conn.close(0u32.into(), b"no first video frame");
+                    cb.on_session_state(token, "disconnected", "已连接，但 10 秒内未收到完整视频帧");
+                    line.close().await;
+                    return;
                 } else {
                     silence.as_mut().reset(deadline);
                 }
@@ -1360,6 +1417,7 @@ async fn run_session(
                         });
                         Ok(parts)
                     }
+                    Err(err @ DialErr::Fatal(_)) => Err(err),
                     Err(err1) if want && testing_relay() => {
                         // Primary relay + 只走中转 is an explicit test of that relay:
                         // never fall back to direct/auto (matching Windows `view.rs`).
@@ -1386,7 +1444,7 @@ async fn run_session(
                     }
                     Err(err2) => {
                         if !cancel.load(Ordering::Relaxed) {
-                            cb.on_session_state(token, "disconnected", &err2);
+                            cb.on_session_state(token, "disconnected", &err2.into_message());
                         }
                         return;
                     }
@@ -1414,7 +1472,9 @@ async fn run_session(
                 lost = if cancel.load(Ordering::Relaxed) {
                     None
                 } else {
-                    rejoin_for(reason.as_ref()).or(rebuilt.then_some(Rejoin::Lost))
+                    rejoin_for(reason.as_ref()).or_else(|| {
+                        (rebuilt && matches!(reason.as_ref(), Some(ConnectionError::LocallyClosed))).then_some(Rejoin::Lost)
+                    })
                 };
                 if lost.is_none() {
                     tasks.abort_all();
@@ -1437,6 +1497,7 @@ async fn run_session(
                     cb.on_session_state(token, "waiting_consent", "等待对方在电脑上点击「允许」…");
                 }
                 Msg::Paused { on } => {
+                    paused = on;
                     if on {
                         cb.on_session_state(token, "paused", "正在尝试建立直连，画面已暂停…");
                     } else if connected_notified {
@@ -1564,6 +1625,10 @@ async fn run_session(
                     cb.on_stats(token, last_fps, last_kbps, rtt, &last_path_kind);
                 }
                 Msg::Hint { what } => {
+                    if what != rc_proto::proto::HINT_NO_SAS {
+                        hint = what;
+                        consent = false;
+                    }
                     cb.on_hint(token, what as i32, hint_text(what));
                 }
                 Msg::CursorShape { id, image } => {
@@ -1703,6 +1768,8 @@ async fn run_session(
         last_heard = tokio::time::Instant::now();
         live = false;
         consent = false;
+        paused = false;
+        hint = HINT_NONE;
         silence.as_mut().reset(last_heard + silence_limit(live, consent));
         // `Info` on the new connection says "connected" again (the host may
         // ask its user first).
@@ -2177,6 +2244,27 @@ mod tests {
         assert_eq!(px(&out, 2)[3], 185);
         assert_eq!(px(&out, 4)[3], 185);
         assert_eq!(px(&out, 6), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn issue11_first_video_is_per_connection_not_control_activity() {
+        let t = tokio::time::Instant::now();
+        let mut video = FirstVideo::default();
+        assert_eq!(video.deadline(true, HINT_NONE, t), None);
+        let due = t + REJOIN_INFO_WAIT;
+        assert_eq!(video.deadline(false, HINT_NONE, t), Some(due));
+        assert_eq!(video.deadline(false, HINT_RDP, due), Some(due));
+        assert_eq!(video.deadline(true, HINT_NONE, due), None);
+        assert_eq!(video.deadline(false, HINT_NONE, due), Some(due + REJOIN_INFO_WAIT));
+        video.received.store(true, Ordering::Relaxed);
+        assert_eq!(video.deadline(false, HINT_NONE, due), None);
+        assert!(FirstVideo::default().deadline(false, HINT_NONE, due).is_some());
+        for code in [CLOSE_DISPLAY_UNAVAILABLE, CLOSE_CAPTURE_FAILED] {
+            let reason = app_close(code);
+            assert_eq!(rejoin_for(Some(&reason)), None);
+            assert!(!close_reason_text(&reason).contains("code"));
+        }
+        assert_eq!(capture_failure_text("capture", b"invalid\n@status connected"), "capture");
     }
 
     #[test]

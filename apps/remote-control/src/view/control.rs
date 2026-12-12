@@ -233,16 +233,32 @@ pub(super) fn spawn_ctrl_read(
     (task, lock_keys, dpi)
 }
 
-pub(super) fn spawn_watchdog(rt: &tokio::runtime::Handle, sh: Arc<Shared>, conn: Connection) -> AbortHandle {
+pub(super) fn spawn_watchdog(
+    rt: &tokio::runtime::Handle, sh: Arc<Shared>, conn: Connection, mut first: rc_viewer::session::FirstVideo,
+) -> AbortHandle {
     rt.spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(250));
-        while conn.close_reason().is_none() {
+        loop {
             tick.tick().await;
+            if conn.close_reason().is_some() || sh.quit.load(Ordering::Relaxed) { break; }
             let quiet = sh.last_heard.lock().unwrap().elapsed();
             if quiet >= HOST_SILENT {
                 log!("nothing from the host for {:.1} s: closing", quiet.as_secs_f64());
                 sh.silent.store(true, Ordering::SeqCst);
                 conn.close(0u32.into(), b"host silent");
+                break;
+            }
+            let now = tokio::time::Instant::now();
+            // This watchdog starts only after admission; Waiting can precede a late Info.
+            let paused = sh.paused.load(Ordering::SeqCst) || POPOUT_PICTURE_EPOCH.load(Ordering::Acquire) & 1 != 0;
+            if first.deadline(paused, sh.hint.load(Ordering::SeqCst), now).is_some_and(|due| now >= due) {
+                let why = tr("已连接，但 10 秒内未收到完整视频帧", "Connected, but no complete video frame arrived in 10s");
+                conn.close(0u32.into(), b"no first video frame");
+                status(&format!("closed\t{why}"));
+                crate::toolbar::closed(why);
+                tokio::time::sleep(CLOSED_NOTICE).await;
+                window::close();
+                break;
             }
         }
     })

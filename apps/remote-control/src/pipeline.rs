@@ -32,7 +32,7 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use tokio::sync::mpsc::UnboundedSender;
 use windows::Win32::{
-    Foundation::{E_ACCESSDENIED, LUID, RECT},
+    Foundation::{E_ACCESSDENIED, E_NOINTERFACE, E_NOTIMPL, REGDB_E_CLASSNOTREG, LUID, RECT},
     Graphics::{
         Direct3D11::{
             D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_FLAG, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE,
@@ -41,7 +41,8 @@ use windows::Win32::{
         },
         Dxgi::{
             Common::{DXGI_FORMAT_AYUV, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
-            DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_UNSUPPORTED, IDXGIOutput1,
+            DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+            DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED,
         },
     },
     System::{
@@ -559,15 +560,74 @@ impl std::fmt::Display for ExactCaptureUnavailable {
     }
 }
 
-/// Runs until `sh.stop` is set. Rebuilds everything after a desktop switch,
-/// mode change or error.
+#[derive(Debug)]
+pub(crate) struct CaptureFailed(pub(crate) &'static str);
+impl std::fmt::Display for CaptureFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.0) }
+}
+impl std::error::Error for CaptureFailed {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backend { Wgc, Dxgi, Gdi, Window }
+
+impl std::fmt::Display for Backend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{self:?} capture") }
+}
+
+// One deadline across opens, device rebuilds and quality changes. Only an encoded
+// picture for the current output (not Info or a mouse-only update) ends recovery.
+#[derive(Default)]
+struct Recovery {
+    deadline: Option<Instant>,
+    retry: Option<Backend>,
+    restricted: bool,
+}
+
+impl Recovery {
+    fn begin(&mut self, now: Instant) -> Instant {
+        *self.deadline.get_or_insert(now + Duration::from_secs(8))
+    }
+
+    fn check(&self, now: Instant) -> Result<()> {
+        if self.deadline.is_some_and(|d| now >= d) {
+            return Err(CaptureFailed(if self.restricted { "Desktop access unavailable" }
+                else { "No video frame before capture deadline" }).into());
+        }
+        Ok(())
+    }
+
+    fn restrict(&mut self, now: Instant) {
+        self.restricted = true;
+        self.deadline = Some(self.begin(now).min(now + Duration::from_secs(3)));
+    }
+
+    fn recheck(&mut self, now: Instant, backend: Option<Backend>, hr: Option<windows::core::HRESULT>) -> bool {
+        if !hr.is_some_and(crate::capture::needs_recheck) { return false; }
+        if matches!(hr, Some(E_ACCESSDENIED | DXGI_ERROR_ACCESS_DENIED | DXGI_ERROR_SESSION_DISCONNECTED)) {
+            self.restrict(now);
+        }
+        self.retry = backend.or(self.retry);
+        true
+    }
+
+    fn fallback(&self, from: Backend, exact: bool, e: &anyhow::Error) -> Option<Backend> {
+        if self.restricted { return None; }
+        let hr = e.downcast_ref::<windows::core::Error>().map(|e| e.code());
+        let stalled = e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut);
+        match from {
+            Backend::Wgc if stalled || matches!(hr, Some(DXGI_ERROR_UNSUPPORTED | E_NOINTERFACE | E_NOTIMPL | REGDB_E_CLASSNOTREG)) =>
+                Some(Backend::Dxgi),
+            Backend::Dxgi if !exact && (stalled || hr == Some(DXGI_ERROR_UNSUPPORTED)) => Some(Backend::Gdi),
+            _ => None,
+        }
+    }
+}
+
+/// Runs until stopped or the authorized output cannot produce a picture.
 pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: UnboundedSender<Msg>)
     -> Result<()>
 {
-    if let Err(e) = mf::init_thread() {
-        log!("media foundation: {e:#}");
-        return Ok(());
-    }
+    mf::init_thread().context(CaptureFailed("Media Foundation initialization failed"))?;
     let _boost = StreamingBoost::enter();
     let _wlan = crate::wlan::LowLatency::enter();
     let _display_awake = crate::power::DisplayAwakeGuard::enter();
@@ -575,7 +635,7 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
     unsafe {
         SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
     }
-    let mut last_err = String::new();
+    let mut recovery = Recovery::default();
     // What this machine's encoder does on a bitrate change; kept when the
     // encoder is rebuilt after a desktop switch.
     let mut quirks = RateQuirks::default();
@@ -586,42 +646,50 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
     // starting a new one (another display: about 0.2 s sooner).
     let mut parked: Option<crate::wgc::Agent> = None;
     let mut result = Ok(());
-    let mut primary_unavail_retries: u8 = 0;
     let mut previous = sh.output.generation();
     while !sh.stop.load(Ordering::Relaxed) {
         let generation = sh.output.generation();
-        if generation != previous { parked = None; previous = generation; }
-        match run_once(cfg, &tx, &sh, &info, &mut quirks, &mut auto, &mut cached_gpu, &mut previous_desktop, &mut parked, generation) {
-            _ if !sh.output.permits(generation) => { primary_unavail_retries = 0; }
-            Ok(()) => {
-                last_err.clear();
-                primary_unavail_retries = 0;
+        if generation != previous {
+            parked = None;
+            recovery = Recovery::default();
+            previous = generation;
+        }
+        let Err(e) = run_once(cfg, &tx, &sh, &info, &mut quirks, &mut auto, &mut cached_gpu,
+            &mut previous_desktop, &mut parked, generation, &mut recovery) else { continue };
+        if !sh.output.permits(generation) || sh.stop.load(Ordering::Relaxed) { continue; }
+        parked = None;
+        let now = Instant::now();
+        let exact = sh.monitors.requires_exact_output() || sh.monitors.needs_output_bound_capture();
+        let backend = e.downcast_ref::<Backend>().copied();
+        let code = e.downcast_ref::<windows::core::Error>().map(|e| e.code());
+        let missing = e.is::<crate::monitors::DisplayUnavailable>() || e.to_string() == crate::monitors::NO_DISPLAY
+            || (e.is::<CaptureFailed>() && sh.no_display.load(Ordering::Relaxed));
+        if missing {
+            sh.no_display.store(true, Ordering::Relaxed);
+            if sh.monitors.is_detached() { result = Err(e); break; }
+        }
+        recovery.begin(now);
+        if recovery.check(now).is_ok() {
+            let lost = matches!(code, Some(DXGI_ERROR_DEVICE_HUNG | DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET))
+                || cached_gpu.as_ref().is_some_and(|g| g.device_removed_reason().is_some());
+            if recovery.recheck(now, backend, code) || lost || missing {
+                if lost { cached_gpu = None; }
+                log!("capture: {e:#}; rechecking desktop and output");
+                std::thread::sleep(Duration::from_millis(180));
+                continue;
             }
-            Err(e) if e.is::<crate::monitors::DisplayUnavailable>() => {
-                if !sh.monitors.is_detached() && primary_unavail_retries < 6 {
-                    primary_unavail_retries += 1;
-                    cached_gpu = None;
-                    parked = None;
-                    log!("capture: transient DisplayUnavailable on primary ({primary_unavail_retries}/6), retrying");
-                    std::thread::sleep(Duration::from_millis(300));
-                    continue;
-                }
-                result = Err(e);
-                break;
-            }
-            Err(e) => {
-                cached_gpu = None;
-                parked = None;
-                let s = format!("{e:#}");
-                let no_disp = s.contains(crate::monitors::NO_DISPLAY) || crate::monitors::probe(&sh.monitors).is_empty();
-                sh.no_display.store(no_disp, Ordering::Relaxed);
-                if s != last_err {
-                    log!("capture: {s} (retrying)");
-                    last_err = s;
-                }
-                std::thread::sleep(Duration::from_millis(500));
+            if let Some(next) = backend.and_then(|b| recovery.fallback(b, exact, &e)) {
+                log!("capture: {e:#}; trying {next}");
+                recovery.retry = Some(next);
+                continue;
             }
         }
+        log!("capture stopped: {e:#}");
+        result = Err(if missing { e.context(crate::monitors::DisplayUnavailable) }
+            else if exact { e.context(ExactCaptureUnavailable).context(crate::monitors::DisplayUnavailable) }
+            else if e.is::<CaptureFailed>() { e }
+            else { e.context(CaptureFailed("Video capture failed")) });
+        break;
     }
     unsafe {
         SetThreadExecutionState(ES_CONTINUOUS);
@@ -643,17 +711,12 @@ struct RateQuirks {
     hevc_failures: u32,
     /// 4:4:4 failed: 4:2:0 for the rest of the session.
     no_444: bool,
-    /// WGC failed: DXGI duplication until then (see `open_capture`).
-    wgc_after: Option<Instant>,
     /// Suppress DXGI FP16 capture for this `(desktop_name, display_device_name)`
     /// after `AcquireNextFrame` delivered SDR frames on an HDR output.
     dxgi_no_fp16_for: Option<(Option<String>, String)>,
     /// A hardware encoder that failed before its first output is skipped until capture reopens.
     failed_encoders: Vec<LUID>,
 }
-
-/// After WGC fails, how long to capture with DXGI before trying it again.
-const WGC_RETRY: Duration = Duration::from_secs(30);
 
 /// Whether DXGI duplication may request FP16 HDR surfaces on this `(desktop, display)`.
 fn allow_dxgi_fp16(
@@ -664,44 +727,11 @@ fn allow_dxgi_fp16(
     users_desktop && suppressed != Some(current_key)
 }
 
-/// WGC where it can be used, so the pointer stays out of the image; DXGI
-/// duplication on the Winlogon desktop and for a while after WGC failed.
-/// `desktop` is the input desktop the service's helper follows: there WGC
-/// runs in an agent as the console user (see `wgc`).
-fn open_capture(
-    gpu: &Gpu,
-    output: &IDXGIOutput1,
-    desktop: Option<&str>,
-    quirks: &mut RateQuirks,
-    prev: Option<crate::wgc::Agent>,
-    exact: bool,
-) -> Result<Capture> {
-    let users_desktop = desktop.is_none_or(|d| d.eq_ignore_ascii_case("Default"));
-    let display_name = crate::capture::device_name(output).unwrap_or_default();
-    let key = (desktop.map(str::to_owned), display_name);
-    if quirks.dxgi_no_fp16_for.as_ref() != Some(&key) {
-        quirks.dxgi_no_fp16_for = None;
-    }
-    if allow_gdi(exact, gpu.is_warp, None) { return Capture::gdi(output); }
-    if users_desktop && quirks.wgc_after.is_none_or(|t| Instant::now() >= t) {
-        let r = if desktop.is_some() { Capture::agent(gpu, output, prev) } else { Capture::wgc(gpu, output) };
-        match r {
-            Ok(c) => return Ok(c),
-            Err(e) if protected_error(&e) => return Err(capture_error(exact, e)),
-            Err(e) => {
-                log!("WGC: {e:#}; DXGI duplication for at least {} s", WGC_RETRY.as_secs());
-                quirks.wgc_after = Some(Instant::now() + WGC_RETRY);
-            }
-        }
-    }
-    match Capture::dxgi_with_hdr(gpu, output, allow_dxgi_fp16(users_desktop, &key, quirks.dxgi_no_fp16_for.as_ref())) {
-        Ok(cap) => Ok(cap),
-        Err(e) if e.downcast_ref::<windows::core::Error>().is_some_and(|e| allow_gdi(exact, false, Some(e.code()))) => {
-            log!("desktop duplication unsupported: {e:#}; using GDI");
-            Capture::gdi(output)
-        }
-        Err(e) => Err(capture_error(exact, e)),
-    }
+fn capture_backend(retry: Option<Backend>, users_desktop: bool, warp: bool, exact: bool) -> Backend {
+    if let Some(b) = retry { return b; }
+    if warp && !exact { Backend::Gdi }
+    else if users_desktop { Backend::Wgc }
+    else { Backend::Dxgi }
 }
 
 /// Whether this graphics card encodes HEVC 4:4:4 from AYUV and can make the
@@ -1155,6 +1185,7 @@ fn run_once(
     previous_desktop: &mut Option<String>,
     parked: &mut Option<crate::wgc::Agent>,
     generation: u64,
+    recovery: &mut Recovery,
 ) -> Result<()> {
     if !sh.output.permits(generation) {
         let (lock, cv) = &sh.pause_wake;
@@ -1163,67 +1194,73 @@ fn run_once(
         });
         return Ok(());
     }
-    // Service mode: capture the desktop that is shown now (see desktop.rs).
-    let desktop = crate::desktop::follow()?;
+    let deadline = recovery.begin(Instant::now());
+    recovery.check(Instant::now())?;
+    // A failed desktop query must never be interpreted as the user desktop.
+    let desktop = match crate::desktop::follow() {
+        Ok(d) => d,
+        Err(e) => {
+            recovery.restrict(Instant::now());
+            log!("input desktop unavailable: {e:#}; rechecking");
+            std::thread::sleep(Duration::from_millis(180));
+            return Ok(());
+        }
+    };
     if *previous_desktop != desktop {
         if cached_gpu.as_ref().is_some_and(|g| g.is_warp) { *cached_gpu = None; }
         previous_desktop.clone_from(&desktop);
+        recovery.retry = None;
+        *parked = None;
     }
+    let retry_target = recovery.retry.and_then(|_| sh.monitors.active_id());
     let (output, rect, bind_receipt) = crate::monitors::open_with_gpu(&sh.monitors, cached_gpu)?;
+    if recovery.retry.is_some() && retry_target != sh.monitors.active_id() {
+        recovery.retry = None;
+    }
     let gpu = cached_gpu.as_ref().expect("gpu initialized by open_with_gpu");
-    let display_name = crate::capture::device_name(&output).unwrap_or_default();
+    let display_name = crate::capture::device_name(&output)?;
     sh.no_display.store(false, Ordering::Relaxed);
     *sh.display.lock().unwrap() = rect;
     let _ = info.send(crate::monitors::message(&sh.monitors));
-    sh.target_window_changed.store(false, Ordering::Release);
+    if sh.target_window_changed.swap(false, Ordering::AcqRel) {
+        recovery.retry = None;
+    }
     let target_hwnd = sh.target_window.load(Ordering::Acquire);
-    let exact = sh.monitors.requires_exact_output() || sh.monitors.needs_output_bound_capture();
-    let mut cap = if sh.monitors.needs_output_bound_capture() {
-        // A service's WGC helper resolves a GDI name in another process. For a
-        // newly eligible private sibling use only the already checked output
-        // object (DXGI), or its exact HMONITOR in the interactive process.
-        // An unsupported backend is a closed window, never another desktop.
-        let users_desktop = desktop.as_deref().is_none_or(|d| d.eq_ignore_ascii_case("Default"));
-        let key = (desktop.clone(), display_name.clone());
-        let dxgi = || Capture::dxgi_with_hdr(gpu, &output,
-            allow_dxgi_fp16(users_desktop, &key, quirks.dxgi_no_fp16_for.as_ref()));
-        let opened = if users_desktop && quirks.wgc_after.is_none_or(|t| Instant::now() >= t) {
-            Capture::wgc(gpu, &output).or_else(|e| if protected_error(&e) { Err(e) } else { dxgi() })
-        } else { dxgi() };
-        opened.map_err(|e| {
-            log!("private pop-out: output-bound capture unavailable for {display_name}: {e:#}");
-            capture_error(true, e)
-        })?
-    } else if target_hwnd != 0 && desktop.as_deref().is_none_or(|d| d.eq_ignore_ascii_case("Default")) {
-        if crate::winlist::is_window_capturable(target_hwnd) {
-            let win_cap = if desktop.is_some() {
-                Capture::agent_window(gpu, &output, target_hwnd, parked.take())
-            } else {
-                Capture::wgc_window(gpu, target_hwnd)
-            };
-            match win_cap {
-                Ok(c) => {
-                    if let Some(wr) = crate::winlist::window_rect_matching_size(target_hwnd, c.width, c.height) {
-                        *sh.display.lock().unwrap() = wr;
-                    }
-                    log!("streaming single window 0x{target_hwnd:x} ({}x{})", c.width, c.height);
-                    c
-                }
-                Err(e) if protected_error(&e) => return Err(capture_error(exact, e)),
-                Err(e) => {
-                    log!("single-window WGC 0x{target_hwnd:x} failed: {e:#}; falling back to full display");
-                    sh.target_window.store(0, Ordering::Release);
-                    open_capture(gpu, &output, desktop.as_deref(), quirks, parked.take(), exact)?
-                }
-            }
-        } else {
-            log!("target window 0x{target_hwnd:x} is no longer capturable; falling back to full display");
+    let bound = sh.monitors.needs_output_bound_capture();
+    let exact = sh.monitors.requires_exact_output() || bound;
+    let users_desktop = desktop.as_deref().is_none_or(|d| d.eq_ignore_ascii_case("Default"));
+    let backend = if !bound && target_hwnd != 0 && users_desktop {
+        if !crate::winlist::is_window_capturable(target_hwnd) {
+            if recovery.restricted { return Err(CaptureFailed("Window no longer accessible").into()); }
             sh.target_window.store(0, Ordering::Release);
-            open_capture(gpu, &output, desktop.as_deref(), quirks, parked.take(), exact)?
+            recovery.retry = None;
+            return Ok(());
         }
+        Backend::Window
     } else {
-        open_capture(gpu, &output, desktop.as_deref(), quirks, parked.take(), exact)?
+        capture_backend(recovery.retry, users_desktop, gpu.is_warp, exact || recovery.restricted)
     };
+    let mut cap = match backend {
+        Backend::Window => {
+            if desktop.is_some() { Capture::agent_window(gpu, &output, target_hwnd, parked.take(), deadline) }
+            else { Capture::wgc_window(gpu, target_hwnd) }
+        }
+        // Bound siblings cannot resolve a GDI name in another process.
+        Backend::Wgc if !bound && desktop.is_some() => Capture::agent(gpu, &output, parked.take(), deadline),
+        Backend::Wgc => Capture::wgc(gpu, &output),
+        Backend::Dxgi => {
+            let key = (desktop.clone(), display_name.clone());
+            if quirks.dxgi_no_fp16_for.as_ref() != Some(&key) { quirks.dxgi_no_fp16_for = None; }
+            Capture::dxgi_with_hdr(gpu, &output, allow_dxgi_fp16(users_desktop, &key, quirks.dxgi_no_fp16_for.as_ref()))
+        }
+        Backend::Gdi if exact || recovery.restricted || (desktop.is_none() && !crate::desktop::user_desktop_shown()) =>
+            return Err(CaptureFailed("Desktop capture not permitted").into()),
+        Backend::Gdi => Capture::gdi(&output),
+    }.context(backend)?;
+    if backend == Backend::Window
+        && let Some(wr) = crate::winlist::window_rect_matching_size(target_hwnd, cap.width, cap.height) {
+        *sh.display.lock().unwrap() = wr;
+    }
     // GDI captures a rectangle on the combined desktop, not a display-bound
     // surface. A layout change could put another monitor in that rectangle.
     if cap.is_gdi() && (sh.monitors.requires_exact_output() || sh.monitors.needs_output_bound_capture()) {
@@ -1234,11 +1271,16 @@ fn run_once(
         return Ok(());
     }
     quirks.failed_encoders.clear();
+    let mut opened = Instant::now();
     while !sh.stop.load(Ordering::Relaxed) && sh.output.permits(generation) {
-        if let Next::Capture = stream(cfg, tx, sh, info, quirks, auto, gpu, &mut cap, desktop.as_deref(), &display_name, generation)? {
+        recovery.begin(Instant::now());
+        recovery.check(Instant::now())?;
+        if let Next::Capture = stream(cfg, tx, sh, info, quirks, auto, gpu, &mut cap, desktop.as_deref(),
+            &display_name, generation, backend, recovery, &mut opened)? {
             break;
         }
     }
+    if !recovery.restricted { recovery.retry = None; }
     *parked = if sh.output.permits(generation) { cap.into_agent() } else { None };
     Ok(())
 }
@@ -1269,6 +1311,9 @@ fn stream(
     desktop: Option<&str>,
     display_name: &str,
     generation: u64,
+    backend: Backend,
+    recovery: &mut Recovery,
+    opened: &mut Instant,
 ) -> Result<Next> {
     let (cw, ch) = cap.upright_size();
     let mut quality = {
@@ -1443,7 +1488,6 @@ fn stream(
     let mut no_output_since: Option<Instant> = None;
     let mut inflight: Option<InFlightFrame> = None;
     let mut frames = 0u64;
-    let stream_start = Instant::now();
     let mut nudge_count = 0u8;
     let mut desktop_checked = Instant::now();
     let mut verify_on_resume = true;
@@ -1457,6 +1501,7 @@ fn stream(
             log!("switching capture target (single-window / full-display)");
             return Ok(Next::Capture);
         }
+        if recovery.deadline.is_some() { recovery.check(Instant::now())?; }
         if sh.quality_changed.load(Ordering::Acquire) {
             log!("the viewer chose another picture");
             return Ok(Next::Picture);
@@ -1506,9 +1551,13 @@ fn stream(
             // Nothing to capture until the picture goes on (`notify_wake`).
             let (lock, cv) = &sh.pause_wake;
             let g = lock.lock().unwrap();
+            let pause_start = Instant::now();
             let _ = cv.wait_timeout_while(g, Duration::from_secs(1), |_| {
                 tx.is_paused() && !sh.stop.load(Ordering::Relaxed)
             });
+            let paused = pause_start.elapsed();
+            *opened += paused;
+            if let Some(d) = &mut recovery.deadline { *d += paused; }
             continue;
         }
         if std::mem::take(&mut verify_on_resume) && let Err(e) = sh.monitors.verify_private_sibling_output(display_name) {
@@ -1547,20 +1596,11 @@ fn stream(
             _ => cap.grab(gpu, wait_ms),
         };
         let grab = match grab_res {
-            Ok(g) => g,
-            // Leaving Winlogon ends its duplication with DXGI_ERROR_INVALID_CALL
-            // (test laptop 2026-11-08): rebuild now rather than after the error pause.
-            Err(_) if crate::desktop::switched() => return Ok(Next::Capture),
-            Err(e) if cap.is_wgc() => {
-                if sh.target_window.swap(0, Ordering::AcqRel) != 0 {
-                    log!("single-window WGC ended: {e:#}; returning to full display");
-                } else {
-                    log!("WGC: {e:#}; DXGI duplication for at least {} s", WGC_RETRY.as_secs());
-                    quirks.wgc_after = Some(Instant::now() + WGC_RETRY);
-                }
-                return Ok(Next::Capture);
-            }
-            Err(e) => return Err(e),
+            // A desktop transition can invalidate the duplication before the 200 ms poll.
+            Err(e) if e.downcast_ref::<windows::core::Error>().is_some_and(|e|
+                e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_INVALID_CALL)
+                && crate::desktop::switched() => return Ok(Next::Capture),
+            r => r.context(backend)?,
         };
         match grab {
             Grab::New { present_qpc } => {
@@ -1572,7 +1612,7 @@ fn stream(
             }
             Grab::Timeout => {
                 if frames == 0 && !have_image {
-                    let elapsed = stream_start.elapsed();
+                    let elapsed = opened.elapsed();
                     if nudge_count == 0 && elapsed >= Duration::from_millis(500) {
                         nudge_count = 1;
                         let diag_note = cap.dxgi_diag().map_or_else(String::new, |d| {
@@ -1593,10 +1633,8 @@ fn stream(
                         if s1 == 0 || s2 == 0 {
                             log!("nudge SendInput retry partial/failed: sent=({s1}, {s2}), last_err={err}");
                         }
-
-                    } else if !cap.is_gdi() && elapsed >= Duration::from_secs(4) {
-                        log!("no initial frame after 4 s; reopening capture");
-                        return Ok(Next::Capture);
+                    } else if elapsed >= Duration::from_millis(2300) {
+                        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "no initial frame")).context(backend);
                     }
                 }
             }
@@ -1937,6 +1975,9 @@ fn stream(
         let hevc = enc.format == Codec::Hevc;
         let hdr = FrameHeader { key: e.key, hevc, yuv444: enc.yuv444, width: w as u16, height: h as u16, host_us };
         let f = tx.submit(generation, hdr, &e.data, frame_meta.normal, budget, host_us, encode_us);
+        if recovery.deadline.is_some() && sh.output.permits(generation) && !tx.is_paused() {
+            *recovery = Recovery::default();
+        }
         if crate::trace::on() {
             // The encoder hands frames out in order, one in flight, so the
             // start time belongs to this frame unless it came late (rare).
@@ -1966,21 +2007,6 @@ fn should_change(current: u32, wanted: u32, since_last: Duration, expensive: boo
         return (ratio - 1.0).abs() > 0.03;
     }
     (ratio < 0.8 && since_last >= Duration::from_secs(1)) || (ratio > 1.25 && since_last >= Duration::from_secs(3))
-}
-
-fn allow_gdi(exact: bool, warp: bool, error: Option<windows::core::HRESULT>) -> bool {
-    !exact && (error == Some(DXGI_ERROR_UNSUPPORTED) || (warp && error.is_none()))
-}
-
-fn capture_error(exact: bool, e: anyhow::Error) -> anyhow::Error {
-    if exact && !matches!(e.downcast_ref::<windows::core::Error>().map(|e| e.code()), Some(DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET)) {
-        e.context(ExactCaptureUnavailable).context(crate::monitors::DisplayUnavailable)
-    } else { e }
-}
-
-fn protected_error(e: &anyhow::Error) -> bool {
-    matches!(e.downcast_ref::<windows::core::Error>().map(|e| e.code()),
-        Some(E_ACCESSDENIED | DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET))
 }
 
 #[cfg(test)]
@@ -2436,16 +2462,45 @@ mod tests {
     }
 
     #[test]
-    fn gdi_is_only_allowed_for_unrestricted_warp_or_unsupported_duplication() {
-        use super::*;
-        for warp in [false, true] {
-            assert!(allow_gdi(false, warp, Some(DXGI_ERROR_UNSUPPORTED)));
-            for code in [E_ACCESSDENIED, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET] {
-                assert!(!allow_gdi(false, warp, Some(code)));
-            }
-            for code in [None, Some(DXGI_ERROR_UNSUPPORTED)] { assert!(!allow_gdi(true, warp, code)); }
+    fn issue11_stalled_capture_advances_only_on_authorized_outputs() {
+        use Backend::*;
+        let recovery = Recovery::default();
+        let timeout = std::io::Error::from(std::io::ErrorKind::TimedOut).into();
+        let unsupported = windows::core::Error::from_hresult(DXGI_ERROR_UNSUPPORTED).into();
+        for e in [&timeout, &unsupported] {
+            assert_eq!(recovery.fallback(Wgc, true, e), Some(Dxgi));
+            assert_eq!(recovery.fallback(Dxgi, true, e), None);
+            assert_eq!(recovery.fallback(Dxgi, false, e), Some(Gdi));
+            assert_eq!(recovery.fallback(Window, false, e), None);
+            assert_eq!(recovery.fallback(Gdi, false, e), None);
         }
-        assert!(allow_gdi(false, true, None));
-        assert!(!allow_gdi(false, false, None));
+        assert_eq!(capture_backend(None, true, true, false), Gdi);
+        assert_ne!(capture_backend(None, true, true, true), Gdi);
+        assert_eq!(recovery.fallback(Dxgi, false, &anyhow!("unknown")), None);
+    }
+
+    #[test]
+    fn issue11_transient_desktop_errors_keep_the_backend_and_deadline() {
+        use Backend::*;
+        let now = Instant::now();
+        for code in [E_ACCESSDENIED, DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_SESSION_DISCONNECTED] {
+            let mut r = Recovery::default();
+            r.begin(now);
+            let err = windows::core::Error::from_hresult(code).into();
+            assert_eq!(r.fallback(Dxgi, false, &err), None);
+            assert!(r.recheck(now, Some(Dxgi), Some(code)));
+            assert!(r.recheck(now + Duration::from_secs(1), Some(Dxgi), Some(code)));
+            assert_eq!(capture_backend(r.retry, true, true, r.restricted), Dxgi);
+            assert_eq!(r.fallback(Dxgi, false, &windows::core::Error::from_hresult(DXGI_ERROR_UNSUPPORTED).into()), None);
+            assert!(r.check(now + Duration::from_secs(2)).is_ok());
+            assert!(r.check(now + Duration::from_secs(3)).is_err());
+        }
+        let mut r = Recovery::default();
+        let deadline = r.begin(now);
+        for code in [DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET] {
+            assert!(r.recheck(now, Some(Wgc), Some(code)));
+            assert_eq!(r.begin(now + Duration::from_secs(2)), deadline);
+        }
+        assert!(r.check(deadline).is_err());
     }
 }

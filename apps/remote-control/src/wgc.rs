@@ -131,6 +131,7 @@ impl Wgc {
                 size,
             ) {
                 Ok(p) => (p, true),
+                Err(e) if crate::capture::needs_recheck(e.code()) => return Err(e.into()),
                 Err(_) => (
                     Direct3D11CaptureFramePool::CreateFreeThreaded(
                         &d3d,
@@ -195,14 +196,16 @@ impl Wgc {
     }
 
     /// The newest waiting frame; older ones go back.
-    fn newest(&self) -> Option<Direct3D11CaptureFrame> {
+    fn newest(&self) -> Result<Option<Direct3D11CaptureFrame>> {
         let mut last: Option<Direct3D11CaptureFrame> = None;
-        while let Ok(f) = self.pool.TryGetNextFrame() {
-            if let Some(old) = last.replace(f) {
-                let _ = old.Close();
+        loop {
+            match self.pool.TryGetNextFrame() {
+                Ok(f) => if let Some(old) = last.replace(f) { let _ = old.Close(); },
+                // windows-rs represents a successful null frame as Error::empty().
+                Err(e) if e.code() == S_OK => return Ok(last),
+                Err(e) => return Err(e.into()),
             }
         }
-        last
     }
 
     /// Waits up to `timeout_ms` for a new frame and passes its texture to `on_frame`.
@@ -210,7 +213,7 @@ impl Wgc {
         if self.closed.load(Ordering::SeqCst) {
             return Ok(Grab::Lost);
         }
-        let mut f = self.newest();
+        let mut f = self.newest()?;
         if f.is_none() {
             if unsafe { WaitForSingleObject(self.arrived.0, timeout_ms) } != WAIT_OBJECT_0 {
                 return Ok(if self.closed.load(Ordering::SeqCst) { Grab::Lost } else { Grab::Timeout });
@@ -218,7 +221,7 @@ impl Wgc {
             if self.closed.load(Ordering::SeqCst) {
                 return Ok(Grab::Lost);
             }
-            f = self.newest();
+            f = self.newest()?;
         }
         let Some(frame) = f else { return Ok(Grab::Timeout) };
         let at = qpc();
@@ -265,7 +268,7 @@ const START_WAIT: Duration = Duration::from_secs(5);
 const TEXTURE: u32 = 1; // a: the shared handle in the agent, b: width | height << 32
 const FRAME: u32 = 2; // a: when it was captured (QPC)
 const RESIZED: u32 = 3; // the display changed size; the agent ends
-const FAILED: u32 = 4; // the new target could not be captured; the agent ends
+const FAILED: u32 = 4; // a: HRESULT bits, or zero for a non-Windows error
 
 /// How long the agent waits for a frame before looking for a new target.
 const COMMAND_POLL_MS: u32 = 30;
@@ -279,6 +282,16 @@ struct Msg {
 }
 
 impl Msg {
+    fn failed(e: &anyhow::Error) -> Self {
+        let a = e.downcast_ref::<windows::core::Error>().map_or(0, |e| e.code().0 as u32 as u64);
+        Self { kind: FAILED, slot: 0, a, b: 0 }
+    }
+
+    fn failure(self) -> anyhow::Error {
+        if self.a == 0 { return anyhow!("the capture agent could not capture the target"); }
+        windows::core::Error::from_hresult(windows::core::HRESULT(self.a as i32)).into()
+    }
+
     fn write(&self, out: &mut impl Write) -> std::io::Result<()> {
         let mut v = [0u8; 24];
         v[0..4].copy_from_slice(&self.kind.to_le_bytes());
@@ -413,16 +426,15 @@ pub fn serve(first: &str) -> Result<()> {
     let mut gpu: Option<Gpu> = None;
     let mut target = first.to_string();
     loop {
-        let wgc = match open_target(&target, &mut gpu) {
-            Ok(w) => w,
+        match open_target(&target, &mut gpu)
+            .and_then(|w| serve_target(&target, &mut gpu, w, &mut out, &cmd_rx))
+        {
+            Ok(Some(next)) => target = next,
+            Ok(None) => return Ok(()),
             Err(e) => {
-                let _ = Msg { kind: FAILED, slot: 0, a: 0, b: 0 }.write(&mut out);
+                let _ = Msg::failed(&e).write(&mut out);
                 return Err(e);
             }
-        };
-        match serve_target(&target, &mut gpu, wgc, &mut out, &cmd_rx)? {
-            Some(next) => target = next,
-            None => return Ok(()),
         }
     }
 }
@@ -489,13 +501,7 @@ fn serve_target(
                     Ok(AgentCmd::Pause) => {}
                     Ok(AgentCmd::Open(next)) => return Ok(Some(next)),
                     Ok(AgentCmd::Resume) => {
-                        let new_wgc = match open_target(target, gpu) {
-                            Ok(nw) => nw,
-                            Err(e) => {
-                                let _ = Msg { kind: FAILED, slot: 0, a: 0, b: 0 }.write(out);
-                                return Err(e);
-                            }
-                        };
+                        let new_wgc = open_target(target, gpu)?;
                         let cur_luid = gpu.as_ref().expect("set by open_target").luid;
                         let same_adapter =
                             cur_luid.LowPart == orig_luid.LowPart && cur_luid.HighPart == orig_luid.HighPart;
@@ -575,14 +581,16 @@ pub struct Agent {
 impl Agent {
     /// The agent on `target` (see `serve`): `prev` moved there when given and
     /// still running, else a new one.
-    pub fn open(gpu: &Gpu, target: &str, prev: Option<Agent>) -> Result<Agent> {
+    pub fn open(gpu: &Gpu, target: &str, prev: Option<Agent>, deadline: Instant) -> Result<Agent> {
+        let deadline = deadline.min(Instant::now() + START_WAIT);
         if let Some(p) = prev {
-            match p.retarget(gpu, target) {
-                Ok(a) => return Ok(a),
-                Err(e) => log!("capture agent: {e:#}; starting a new one"),
+            match p.retarget(gpu, target, deadline) {
+                Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe) =>
+                    log!("capture agent: {e:#}; starting a new one"),
+                result => return result,
             }
         }
-        Self::start(gpu, target)
+        Self::start(gpu, target, deadline)
     }
 
     /// Pauses or resumes WGC capture in the agent process while keeping the
@@ -598,7 +606,7 @@ impl Agent {
 
     /// Moves the running agent to `target`: no new process, and its graphics
     /// device stays when the display is on the same adapter.
-    fn retarget(mut self, gpu: &Gpu, target: &str) -> Result<Agent> {
+    fn retarget(mut self, gpu: &Gpu, target: &str, deadline: Instant) -> Result<Agent> {
         let t0 = Instant::now();
         (&self.exec.stdin)
             .write_all(format!("open {target}\n").as_bytes())
@@ -607,7 +615,7 @@ impl Agent {
         self.ring.clear();
         self.last.set(None);
         self.paused = false;
-        self.receive_ring(gpu, true)?;
+        self.receive_ring(gpu, true, deadline)?;
         log!(
             "capture agent moved to {target} in {} ms{}",
             t0.elapsed().as_millis(),
@@ -618,7 +626,7 @@ impl Agent {
 
     /// Starts the agent as the console user on `target` and opens its
     /// textures on `gpu` (the adapter that drives that display).
-    pub fn start(gpu: &Gpu, target: &str) -> Result<Agent> {
+    fn start(gpu: &Gpu, target: &str, deadline: Instant) -> Result<Agent> {
         let t0 = Instant::now();
         let exec = term_proc::self_piped(&format!("capture-agent \"{target}\""))?;
         let err = exec.stderr.try_clone()?;
@@ -646,26 +654,27 @@ impl Agent {
             height: 0,
             fp16: false,
         };
-        a.receive_ring(gpu, false)?;
+        a.receive_ring(gpu, false, deadline)?;
         log!("capture agent ready in {} ms{}", t0.elapsed().as_millis(), if a.fp16 { " (HDR FP16)" } else { "" });
         Ok(a)
     }
 
     /// Opens the agent's new ring textures. `skip_old`: frames and the end of
     /// the last target may come first.
-    fn receive_ring(&mut self, gpu: &Gpu, skip_old: bool) -> Result<()> {
+    fn receive_ring(&mut self, gpu: &Gpu, skip_old: bool, deadline: Instant) -> Result<()> {
         let dev1: ID3D11Device1 = gpu.device.cast()?;
         let mut ring = Vec::new();
         let (mut width, mut height) = (0, 0);
         while ring.len() < RING {
-            let m = match self.rx.recv_timeout(START_WAIT) {
-                Ok(m) => m,
-                Err(RecvTimeoutError::Timeout) => bail!("the capture agent did not start within {} s", START_WAIT.as_secs()),
-                Err(RecvTimeoutError::Disconnected) => bail!("the capture agent ended"),
+            let Some(wait) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut)).context("WGC agent startup");
             };
-            if m.kind == FAILED {
-                bail!("the capture agent could not capture the target");
-            }
+            let m = match self.rx.recv_timeout(wait) {
+                Ok(m) => m,
+                Err(RecvTimeoutError::Timeout) => return Err(std::io::Error::from(std::io::ErrorKind::TimedOut)).context("WGC agent startup"),
+                Err(RecvTimeoutError::Disconnected) => return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)).context("WGC agent ended"),
+            };
+            if m.kind == FAILED { return Err(m.failure()); }
             if m.kind != TEXTURE {
                 if skip_old && ring.is_empty() {
                     continue;
@@ -714,11 +723,9 @@ impl Agent {
             Err(RecvTimeoutError::Disconnected) => return Err(anyhow!("the capture agent ended")),
         };
         let msgs: Vec<Msg> = std::iter::once(first).chain(self.rx.try_iter()).collect();
+        if let Some(m) = msgs.iter().find(|m| m.kind == FAILED) { return Err(m.failure()); }
         if msgs.iter().any(|m| m.kind == RESIZED) {
             return Ok(Grab::Lost);
-        }
-        if msgs.iter().any(|m| m.kind == FAILED) {
-            return Err(anyhow!("the capture agent could not capture the target"));
         }
         let frames: Vec<&Msg> = msgs.iter().filter(|m| m.kind == FRAME).collect();
         let mut got = Grab::Timeout;
@@ -769,7 +776,19 @@ impl Agent {
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentCmd, drain_agent_cmds, parse_agent_cmd};
+    use super::{AgentCmd, Msg, drain_agent_cmds, parse_agent_cmd};
+
+    #[test]
+    fn issue11_wgc_failure_preserves_hresult() {
+        use windows::Win32::{Foundation::E_ACCESSDENIED, Graphics::Dxgi::DXGI_ERROR_SESSION_DISCONNECTED};
+        for code in [E_ACCESSDENIED, DXGI_ERROR_SESSION_DISCONNECTED] {
+            let mut bytes = Vec::new();
+            let e = anyhow::Error::new(windows::core::Error::from_hresult(code)).context("WGC");
+            Msg::failed(&e).write(&mut bytes).unwrap();
+            let err = Msg::read(&mut bytes.as_slice()).unwrap().failure();
+            assert_eq!(err.downcast_ref::<windows::core::Error>().unwrap().code(), code);
+        }
+    }
 
     #[test]
     fn parses_agent_stdin_commands() {

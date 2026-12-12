@@ -69,6 +69,8 @@ pub const CLOSE_DISCONNECTED: u32 = 9;
 pub const CLOSE_HANDOFF: u32 = 10;
 /// A pinned display disappeared or cannot be shown (including privacy mode).
 pub const CLOSE_DISPLAY_UNAVAILABLE: u32 = 11;
+/// The authorized session could not produce video; reconnecting is not a recovery strategy.
+pub const CLOSE_CAPTURE_FAILED: u32 = 12;
 
 
 /// Largest control message accepted. Bulk data (clipboard) goes on its own streams.

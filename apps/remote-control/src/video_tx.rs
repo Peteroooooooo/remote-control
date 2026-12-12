@@ -59,6 +59,11 @@ impl OutputFence {
     pub fn permits(&self, generation: u64) -> bool { generation & 1 == 0 && self.generation() == generation }
     pub fn block(&self) -> bool { self.0.fetch_or(1, Ordering::AcqRel) & 1 == 0 }
     pub fn resume(&self) { self.0.fetch_add(1, Ordering::Release); }
+    pub fn resume_verified(&self, blocked: u64, verified: bool) -> bool {
+        verified && blocked & 1 != 0 && self.0.compare_exchange(
+            blocked, blocked.wrapping_add(1), Ordering::Release, Ordering::Relaxed,
+        ).is_ok()
+    }
 }
 
 pub enum Plan {
@@ -865,14 +870,19 @@ mod tests {
     use rc_stream::rate::MIN_PARITY;
 
     #[test]
-    fn privacy_switch_never_revalidates_queued_output() {
+    fn issue11_privacy_switch_never_revalidates_queued_output() {
         let fence = OutputFence::default();
         let old = fence.generation();
         fence.block();
         let blocked = fence.generation();
         assert!(!fence.permits(old) && !fence.permits(blocked));
-        fence.resume();
+        assert!(!fence.resume_verified(blocked, false));
+        assert_eq!(fence.generation(), blocked);
+        assert!(fence.resume_verified(blocked, true));
         assert!(!fence.permits(old) && !fence.permits(blocked) && fence.permits(fence.generation()));
+        fence.block();
+        assert!(!fence.resume_verified(blocked, true));
+        assert!(!fence.permits(fence.generation()));
     }
 
     #[test]
