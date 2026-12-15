@@ -8,6 +8,7 @@
   </p>
   <p><strong>Open-source, account-free cross-platform remote desktop, terminal &amp; AI Agent control tool</strong></p>
   <p>Rust &amp; iroh · Windows / macOS / Linux Cross-Control · 144 fps / 4:4:4 · Two-Way File Transfer · Virtual &amp; Privacy Display · Xbox Gamepad · Self-hosted relay</p>
+  <p><sub>Free open-source remote desktop · RustDesk / ToDesk / TeamViewer alternative · Control your PC from Android / iOS · Windows Remote Desktop · LAN control · End-to-end encryption, see <a href="SECURITY.md">Security &amp; Privacy</a></sub></p>
   <p>
     <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><strong>Download (GitHub)</strong></a> ·
     <a href="https://cnb.cool/peteroooooooo/remote-control/-/releases"><strong>CNB Mirror</strong></a>

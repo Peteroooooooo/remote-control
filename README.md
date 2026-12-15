@@ -8,6 +8,7 @@
   </p>
   <p><strong>开源、免账号的跨平台远程桌面、终端与 AI Agent 控制工具</strong></p>
   <p>基于 Rust & iroh · Windows / macOS / Linux 三端互控 · 144 fps / 4:4:4 · 双向文件传输 · 虚拟屏 / 隐私屏 / Xbox 手柄 · 支持自建中转</p>
+  <p><sub>免费开源远程桌面 · 替代 RustDesk / ToDesk / 向日葵 · 手机远控电脑（Android / iOS）· Windows 远程桌面 · 局域网互控 · 端到端加密，见 <a href="SECURITY.md">安全与隐私</a> / <a href="SECURITY.md#漏洞报告">漏洞报告</a></sub></p>
   <p>
     <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><strong>下载最新版 (GitHub)</strong></a> ·
     <a href="https://cnb.cool/peteroooooooo/remote-control/-/releases"><strong>国内镜像 (CNB)</strong></a>
