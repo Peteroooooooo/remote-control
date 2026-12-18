@@ -6,6 +6,12 @@
 //! Text stays in words ("Command", not "⌘"): Microsoft YaHei UI has no Mac
 //! key symbols.
 
+use windows::Win32::{
+    Foundation::{HWND, RECT},
+    Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow},
+    UI::WindowsAndMessaging::{SPI_GETWORKAREA, SystemParametersInfoW},
+};
+
 use super::*;
 use crate::mac_keys::{self, SHORTCUTS};
 
@@ -51,8 +57,23 @@ pub(super) fn tip(part: Part, look: &Look) -> Option<String> {
 
 /// A red line with a ×, on top of a menu.
 fn error_banner(elems: &mut Vec<MonElem>, px: &dyn Fn(i32) -> i32, pal: &Pal, pad: i32, w: i32, y: &mut i32, err: &str) {
-    let bh = px(26);
+    error_banner_sized(elems, px, pal, pad, w, y, err, px(26), px(6));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn error_banner_sized(
+    elems: &mut Vec<MonElem>,
+    px: &dyn Fn(i32) -> i32,
+    pal: &Pal,
+    pad: i32,
+    w: i32,
+    y: &mut i32,
+    err: &str,
+    bh: i32,
+    gap: i32,
+) {
     let dismiss_w = px(22);
+    let inset = px(2).min((bh / 6).max(1));
     elems.push(MonElem::Fill {
         r: rect(pad + px(4), *y, w - pad - px(4), *y + bh),
         radius: px(8),
@@ -67,7 +88,7 @@ fn error_banner(elems: &mut Vec<MonElem>, px: &dyn Fn(i32) -> i32, pal: &Pal, pa
         font: MonFont::Small,
     });
     elems.push(MonElem::Button {
-        r: rect(w - pad - dismiss_w - px(4), *y + px(2), w - pad - px(6), *y + bh - px(2)),
+        r: rect(w - pad - dismiss_w - px(4), *y + inset, w - pad - px(6), *y + bh - inset),
         radius: px(6),
         text: "×".into(),
         action: MonAction::DismissErr,
@@ -76,16 +97,53 @@ fn error_banner(elems: &mut Vec<MonElem>, px: &dyn Fn(i32) -> i32, pal: &Pal, pa
         disabled: false,
         font: MonFont::Small,
     });
-    *y += bh + px(6);
+    *y += bh + gap;
+}
+
+fn work_area_max_height(owner: HWND, px: &dyn Fn(i32) -> i32) -> Option<i32> {
+    if owner.0.is_null() {
+        return None;
+    }
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let ok = unsafe { GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &mut mi) }.as_bool();
+    let work = if ok {
+        mi.rcWork
+    } else {
+        let mut r = RECT::default();
+        let got = unsafe {
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut r as *mut RECT as *mut _), Default::default())
+        };
+        if got.is_err() {
+            return None;
+        }
+        r
+    };
+    let avail = (work.bottom - work.top) - px(12);
+    (avail > 0).then_some(avail)
 }
 
 /// `‹  title` at the top of a sub-view, then a line.
-fn sub_header(elems: &mut Vec<MonElem>, px: &dyn Fn(i32) -> i32, pal: &Pal, pad: i32, w: i32, y: &mut i32, title: &str, back: MonAction) {
-    let mh_h = px(26);
+#[allow(clippy::too_many_arguments)]
+fn sub_header(
+    elems: &mut Vec<MonElem>,
+    px: &dyn Fn(i32) -> i32,
+    pal: &Pal,
+    pad: i32,
+    w: i32,
+    y: &mut i32,
+    title: &str,
+    back: MonAction,
+    mh_h: i32,
+    gap_before: i32,
+    gap_after: i32,
+) {
     let back_w = px(24);
+    let btn_inset = px(2).min((mh_h / 8).max(1));
+    let glyph_top_inset = px(1).min(btn_inset);
+    let glyph_bot_inset = px(3).min((mh_h - glyph_top_inset - 1).max(0));
     elems.push(MonElem::Button {
-        r: rect(pad + px(4), *y + px(2), pad + px(4) + back_w, *y + mh_h - px(2)),
-        radius: px(6),
+        r: rect(pad + px(4), *y + btn_inset, pad + px(4) + back_w, *y + mh_h - btn_inset),
+        radius: px(6).min((mh_h - btn_inset * 2) / 2),
         text: String::new(),
         action: back,
         style: BtnStyle::Row,
@@ -94,7 +152,7 @@ fn sub_header(elems: &mut Vec<MonElem>, px: &dyn Fn(i32) -> i32, pal: &Pal, pad:
         font: MonFont::Bold,
     });
     elems.push(MonElem::Text {
-        r: rect(pad + px(4), *y + px(1), pad + px(4) + back_w, *y + mh_h - px(3)),
+        r: rect(pad + px(4), *y + glyph_top_inset, pad + px(4) + back_w, *y + mh_h - glyph_bot_inset),
         text: "‹".into(),
         color: pal.text,
         center: true,
@@ -107,27 +165,30 @@ fn sub_header(elems: &mut Vec<MonElem>, px: &dyn Fn(i32) -> i32, pal: &Pal, pad:
         center: false,
         font: MonFont::Bold,
     });
-    *y += mh_h + px(4);
+    *y += mh_h + gap_before;
     elems.push(MonElem::Line { l: pad + px(6), r: w - pad - px(6), y: *y });
-    *y += px(8);
+    *y += gap_after;
 }
 
 /// A small grey heading inside a sub-view.
-fn section(elems: &mut Vec<MonElem>, px: &dyn Fn(i32) -> i32, pal: &Pal, pad: i32, w: i32, y: &mut i32, title: &str) {
+#[allow(clippy::too_many_arguments)]
+fn section(elems: &mut Vec<MonElem>, px: &dyn Fn(i32) -> i32, pal: &Pal, pad: i32, w: i32, y: &mut i32, title: &str, sec_h: i32) {
+    let text_h = px(16).min((sec_h * 4 / 5).max(1)).min(sec_h);
     elems.push(MonElem::Text {
-        r: rect(pad + px(10), *y, w - pad - px(10), *y + px(16)),
+        r: rect(pad + px(10), *y, w - pad - px(10), *y + text_h),
         text: title.into(),
         color: pal.text3,
         center: false,
         font: MonFont::Tiny,
     });
-    *y += px(20);
+    *y += sec_h;
 }
 
 /// `label ……… [keys]`, the keys in a grey pill at the right.
 #[allow(clippy::too_many_arguments)]
 fn key_row(c: &Canvas, f_xs: HFONT, elems: &mut Vec<MonElem>, px: &dyn Fn(i32) -> i32, pal: &Pal, pad: i32, w: i32, y: i32, rh: i32, label: &str, keys: &str) {
-    let pill_h = px(20);
+    let pill_margin = px(2).min(rh / 6);
+    let pill_h = px(20).min((rh - pill_margin).max(1));
     let kw = c.text_width(keys, f_xs) + px(12);
     let kl = w - pad - px(8) - kw;
     let kt = y + (rh - pill_h) / 2;
@@ -138,7 +199,12 @@ fn key_row(c: &Canvas, f_xs: HFONT, elems: &mut Vec<MonElem>, px: &dyn Fn(i32) -
         center: false,
         font: MonFont::Small,
     });
-    elems.push(MonElem::Fill { r: rect(kl, kt, kl + kw, kt + pill_h), radius: px(6), fill: Some(pal.hover), outline: None });
+    elems.push(MonElem::Fill {
+        r: rect(kl, kt, kl + kw, kt + pill_h),
+        radius: px(6).min(pill_h / 2),
+        fill: Some(pal.hover),
+        outline: None,
+    });
     elems.push(MonElem::Text {
         r: rect(kl, kt, kl + kw, kt + pill_h),
         text: keys.into(),
@@ -337,16 +403,28 @@ pub(super) fn monitor_menu_layout(px: &dyn Fn(i32) -> i32, _st: &State, look: &L
 
 /// ···: privacy screen, game mouse, Mac shortcuts, Force Quit, terminal, guide.
 pub(super) fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look, pal: &Pal) -> MonLayout {
+    let max_h = work_area_max_height(st.owner, px);
+    more_menu_layout_with_max_h(px, st, look, pal, max_h)
+}
+
+/// Inner layout for the Mac host ··· menu with an optional maximum height constraint
+/// (used to keep the full menu inside short high-DPI work areas, e.g. 192 DPI / 672 px).
+pub(super) fn more_menu_layout_with_max_h(
+    px: &dyn Fn(i32) -> i32,
+    st: &State,
+    look: &Look,
+    pal: &Pal,
+    max_h: Option<i32>,
+) -> MonLayout {
     if st.more_guide {
-        return guide_layout(px, pal);
+        return guide_layout(px, pal, max_h);
     }
     if st.more_mac_keys {
-        return keys_layout(px, pal);
+        return keys_layout(px, pal, max_h);
     }
     let mut c = Canvas::offscreen(1, 1, rgb(pal.pop_bg));
     let f = c.font(px(13), false);
     let f_xs = c.font(px(11), false);
-    let pad = px(6);
     let game_mouse = window::viewer_hotkeys().get(crate::hotkeys::Action::GameMouse).map(|h| h.to_string());
     let mut items: Vec<(ActionIconKind, &str, Option<&str>, MonAction)> = Vec::new();
     if look.input {
@@ -363,24 +441,132 @@ pub(super) fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look,
     items.push((ActionIconKind::Guide, tr("使用指南", "User guide"), Some(tr("按键对应 ›", "Key map ›")), MonAction::MoreOpenGuide));
 
     let is_detached = window::detached();
+    let show_unlock = look.host_mac && look.privacy_allowed && look.vault_supported;
+    let show_err = !is_detached && look.privacy_error.is_some();
+    let show_pv = look.input && !is_detached;
+    let extra_rows = if show_pv && look.privacy_allowed {
+        2 + if show_unlock {
+            if look.has_unlock_password { 3 } else { 2 }
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
+    // Natural vertical dimensions; tightened proportionally when exceeding `max_h`.
+    let mut pad = px(6);
+    let mut err_bh = px(26);
+    let mut err_gap = px(6);
+    let mut pv_top_h = px(44);
+    let mut sw_row_h = px(28);
+    let mut pv_gap_before = px(6);
+    let mut pv_gap_after = px(4);
+    let mut rh = px(34);
+
+    let calc_total = |pad: i32,
+                      err_bh: i32,
+                      err_gap: i32,
+                      pv_top_h: i32,
+                      sw_row_h: i32,
+                      pv_gap_before: i32,
+                      pv_gap_after: i32,
+                      rh: i32| {
+        let mut total = pad * 2;
+        if show_err {
+            total += err_bh + err_gap;
+        }
+        if show_pv {
+            total += pv_top_h + sw_row_h * extra_rows + pv_gap_before + pv_gap_after;
+        }
+        total += rh * (items.len() as i32);
+        total
+    };
+
+    let natural_h = calc_total(pad, err_bh, err_gap, pv_top_h, sw_row_h, pv_gap_before, pv_gap_after, rh);
+    if let Some(limit) = max_h
+        && limit > 0
+        && natural_h > limit
+    {
+        let scale = (limit as f32 / natural_h as f32).clamp(0.45, 1.0);
+        let shrink = |v: i32, min_v: i32| ((v as f32) * scale).floor().max(min_v as f32) as i32;
+        pad = shrink(pad, 2);
+        err_bh = shrink(err_bh, 18);
+        err_gap = shrink(err_gap, 2);
+        pv_top_h = shrink(pv_top_h, 30);
+        sw_row_h = shrink(sw_row_h, 18);
+        pv_gap_before = shrink(pv_gap_before, 2);
+        pv_gap_after = shrink(pv_gap_after, 2);
+        rh = shrink(rh, 20);
+
+        while calc_total(pad, err_bh, err_gap, pv_top_h, sw_row_h, pv_gap_before, pv_gap_after, rh) > limit {
+            let mut shrunk = false;
+            if rh > 16 {
+                rh -= 1;
+                shrunk = true;
+            }
+            if show_pv && extra_rows > 0 && sw_row_h > 16
+                && calc_total(pad, err_bh, err_gap, pv_top_h, sw_row_h, pv_gap_before, pv_gap_after, rh) > limit
+            {
+                sw_row_h -= 1;
+                shrunk = true;
+            }
+            if show_pv && pv_top_h > 26
+                && calc_total(pad, err_bh, err_gap, pv_top_h, sw_row_h, pv_gap_before, pv_gap_after, rh) > limit
+            {
+                pv_top_h -= 1;
+                shrunk = true;
+            }
+            if show_err && err_bh > 16
+                && calc_total(pad, err_bh, err_gap, pv_top_h, sw_row_h, pv_gap_before, pv_gap_after, rh) > limit
+            {
+                err_bh -= 1;
+                shrunk = true;
+            }
+            if pad > 1
+                && calc_total(pad, err_bh, err_gap, pv_top_h, sw_row_h, pv_gap_before, pv_gap_after, rh) > limit
+            {
+                pad -= 1;
+                shrunk = true;
+            }
+            if !shrunk {
+                break;
+            }
+        }
+    }
+
+    let f_sm = c.font(px(12), false);
     let mut need_w = if look.input && !is_detached { px(286) } else { px(236) };
     for (_, title, hint, _) in &items {
         let hint_w = hint.map_or(0, |h| px(16) + c.text_width(h, f_xs));
         need_w = need_w.max(pad * 2 + px(36) + c.text_width(title, f) + hint_w + px(14));
+    }
+    let pw_label = if look.has_unlock_password {
+        tr("修改已保存密码", "Change saved password")
+    } else {
+        tr("设置 Mac 锁屏密码", "Set Mac lock-screen password")
+    };
+    let pw_hint = if look.has_unlock_password {
+        tr("已保存 ›", "Saved ›")
+    } else {
+        tr("未设置 ›", "Not set ›")
+    };
+    if look.input && !is_detached && show_unlock {
+        need_w = need_w.max(
+            pad * 2 + px(24) + c.text_width(pw_label, f_sm) + px(16) + c.text_width(pw_hint, f_xs) + px(12),
+        );
     }
     let w = need_w.min(px(340));
     let mut elems = Vec::new();
     let mut y = pad;
 
     if !is_detached && let Some(err) = &look.privacy_error {
-        error_banner(&mut elems, px, pal, pad, w, &mut y, err);
+        error_banner_sized(&mut elems, px, pal, pad, w, &mut y, err, err_bh, err_gap);
     }
 
     // The privacy screen: as on Windows, but the Mac covers its own displays.
-    if look.input && !is_detached {
-        let pv_top_h = px(44);
-        let sw_row_h = px(30);
-        let pv_h = pv_top_h + if look.privacy_allowed { sw_row_h * 2 } else { 0 };
+    if show_pv {
+        let pv_h = pv_top_h + sw_row_h * extra_rows;
         let btn_txt = match look.privacy_pending {
             Some(true) => tr("正在开启…", "Turning on…"),
             Some(false) => tr("正在关闭…", "Turning off…"),
@@ -388,9 +574,13 @@ pub(super) fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look,
             None => tr("开启", "Turn on"),
         };
         let btn_w = c.text_width(btn_txt, f_xs) + px(22);
-        let btn_h = px(24);
+        let btn_h = px(24).min((pv_top_h - px(6)).max(16));
         let btn_l = w - pad - px(8) - btn_w;
         let btn_t = y + (pv_top_h - btn_h) / 2;
+        let title_top = y + (pv_top_h / 10).max(2);
+        let title_bot = y + (pv_top_h * 52 / 100);
+        let sub_bot = y + pv_top_h - (pv_top_h / 10).max(2);
+        let sw_pad_y = px(4).min((sw_row_h / 8).max(1));
         elems.push(MonElem::Fill {
             r: rect(pad + px(4), y, w - pad - px(4), y + pv_h),
             radius: px(8),
@@ -398,7 +588,7 @@ pub(super) fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look,
             outline: look.privacy_screen.then_some((pal.green, 1)),
         });
         elems.push(MonElem::Text {
-            r: rect(pad + px(12), y + px(5), btn_l - px(8), y + px(23)),
+            r: rect(pad + px(12), title_top, btn_l - px(8), title_bot),
             text: if look.privacy_screen { tr("隐私屏已开启", "Privacy screen on") } else { tr("隐私屏", "Privacy screen") }.into(),
             color: if look.privacy_screen { pal.green_fg } else if look.privacy_allowed { pal.text } else { pal.text2 },
             center: false,
@@ -412,7 +602,7 @@ pub(super) fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look,
             tr("开启后，Mac 屏幕被遮挡且本机键鼠失效", "Covers the Mac's screens and blocks its input")
         };
         elems.push(MonElem::Text {
-            r: rect(pad + px(12), y + px(23), btn_l - px(8), y + px(39)),
+            r: rect(pad + px(12), title_bot, btn_l - px(8), sub_bot),
             text: pv_sub.into(),
             color: if look.privacy_screen { pal.green_fg } else { pal.text3 },
             center: false,
@@ -458,7 +648,7 @@ pub(super) fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look,
                     font: MonFont::Tiny,
                 });
                 elems.push(MonElem::Text {
-                    r: rect(pad + px(12), ry + px(4), sw_l - px(8), ry + sw_row_h - px(4)),
+                    r: rect(pad + px(12), ry + sw_pad_y, sw_l - px(8), ry + sw_row_h - sw_pad_y),
                     text: label.into(),
                     color: if disabled { pal.text3 } else { pal.text2 },
                     center: false,
@@ -467,13 +657,83 @@ pub(super) fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look,
                 switch(&mut elems, px, pal, sw_r, ry, sw_row_h, on);
                 ry += sw_row_h;
             }
+            if show_unlock {
+                elems.push(MonElem::Line { l: pad + px(12), r: w - pad - px(12), y: ry });
+                elems.push(MonElem::Button {
+                    r: rect(pad + px(4), ry, w - pad - px(4), ry + sw_row_h),
+                    radius: px(6),
+                    text: String::new(),
+                    action: MonAction::ToggleAutoUnlock,
+                    style: BtnStyle::Row,
+                    active: false,
+                    disabled: false,
+                    font: MonFont::Tiny,
+                });
+                elems.push(MonElem::Text {
+                    r: rect(pad + px(12), ry + sw_pad_y, sw_l - px(8), ry + sw_row_h - sw_pad_y),
+                    text: tr("连接时自动解锁", "Auto-unlock on connect").into(),
+                    color: pal.text2,
+                    center: false,
+                    font: MonFont::Small,
+                });
+                switch(&mut elems, px, pal, sw_r, ry, sw_row_h, look.auto_unlock && look.has_unlock_password);
+                ry += sw_row_h;
+
+                elems.push(MonElem::Line { l: pad + px(12), r: w - pad - px(12), y: ry });
+                elems.push(MonElem::Button {
+                    r: rect(pad + px(4), ry, w - pad - px(4), ry + sw_row_h),
+                    radius: px(6),
+                    text: String::new(),
+                    action: MonAction::SetUnlockPassword,
+                    style: BtnStyle::Row,
+                    active: false,
+                    disabled: false,
+                    font: MonFont::Tiny,
+                });
+                let hw = c.text_width(pw_hint, f_xs);
+                elems.push(MonElem::Text {
+                    r: rect(w - pad - px(12) - hw - 2, ry + sw_pad_y, w - pad - px(12), ry + sw_row_h - sw_pad_y),
+                    text: pw_hint.into(),
+                    color: pal.text3,
+                    center: false,
+                    font: MonFont::Tiny,
+                });
+                elems.push(MonElem::Text {
+                    r: rect(pad + px(12), ry + sw_pad_y, w - pad - px(12) - hw - px(10), ry + sw_row_h - sw_pad_y),
+                    text: pw_label.into(),
+                    color: pal.text2,
+                    center: false,
+                    font: MonFont::Small,
+                });
+                ry += sw_row_h;
+
+                if look.has_unlock_password {
+                    elems.push(MonElem::Line { l: pad + px(12), r: w - pad - px(12), y: ry });
+                    elems.push(MonElem::Button {
+                        r: rect(pad + px(4), ry, w - pad - px(4), ry + sw_row_h),
+                        radius: px(6),
+                        text: String::new(),
+                        action: MonAction::ClearUnlockPassword,
+                        style: BtnStyle::Row,
+                        active: false,
+                        disabled: false,
+                        font: MonFont::Tiny,
+                    });
+                    elems.push(MonElem::Text {
+                        r: rect(pad + px(12), ry + sw_pad_y, w - pad - px(12), ry + sw_row_h - sw_pad_y),
+                        text: tr("清除已保存密码", "Clear saved password").into(),
+                        color: pal.red_fg,
+                        center: false,
+                        font: MonFont::Small,
+                    });
+                }
+            }
         }
-        y += pv_h + px(6);
+        y += pv_h + pv_gap_before;
         elems.push(MonElem::Line { l: pad + px(6), r: w - pad - px(6), y });
-        y += px(4);
+        y += pv_gap_after;
     }
 
-    let rh = px(34);
     for (icon_kind, title, hint, action) in items {
         elems.push(MonElem::Button {
             r: rect(pad, y, w - pad, y + rh),
@@ -512,11 +772,70 @@ pub(super) fn more_menu_layout(px: &dyn Fn(i32) -> i32, st: &State, look: &Look,
 }
 
 /// ··· › Mac 快捷键: click one to send it; the keys to type it here beside it.
-fn keys_layout(px: &dyn Fn(i32) -> i32, pal: &Pal) -> MonLayout {
+fn keys_layout(px: &dyn Fn(i32) -> i32, pal: &Pal, max_h: Option<i32>) -> MonLayout {
     let mut c = Canvas::offscreen(1, 1, rgb(pal.pop_bg));
     let f_sm = c.font(px(12), false);
     let f_xs = c.font(px(11), false);
-    let pad = px(6);
+    let n_rows = SHORTCUTS.len() as i32;
+
+    // Natural vertical dimensions; tightened proportionally when exceeding `max_h`.
+    let mut pad = px(6);
+    let mut hdr_h = px(26);
+    let mut hdr_gap1 = px(4);
+    let mut hdr_gap2 = px(8);
+    let mut sec_h = px(20);
+    let mut rh = px(30);
+
+    let calc_total = |pad: i32, hdr_h: i32, hdr_gap1: i32, hdr_gap2: i32, sec_h: i32, rh: i32| {
+        pad * 2 + hdr_h + hdr_gap1 + hdr_gap2 + sec_h + rh * n_rows
+    };
+
+    let natural_h = calc_total(pad, hdr_h, hdr_gap1, hdr_gap2, sec_h, rh);
+    if let Some(limit) = max_h
+        && limit > 0
+        && natural_h > limit
+    {
+        let scale = (limit as f32 / natural_h as f32).clamp(0.45, 1.0);
+        let shrink = |v: i32, min_v: i32| ((v as f32) * scale).floor().max(min_v as f32) as i32;
+        pad = shrink(pad, 2);
+        hdr_h = shrink(hdr_h, 18);
+        hdr_gap1 = shrink(hdr_gap1, 2);
+        hdr_gap2 = shrink(hdr_gap2, 2);
+        sec_h = shrink(sec_h, 14);
+        rh = shrink(rh, 18);
+
+        while calc_total(pad, hdr_h, hdr_gap1, hdr_gap2, sec_h, rh) > limit {
+            let mut shrunk = false;
+            if rh > 16 {
+                rh -= 1;
+                shrunk = true;
+            }
+            if hdr_h > 16 && calc_total(pad, hdr_h, hdr_gap1, hdr_gap2, sec_h, rh) > limit {
+                hdr_h -= 1;
+                shrunk = true;
+            }
+            if sec_h > 12 && calc_total(pad, hdr_h, hdr_gap1, hdr_gap2, sec_h, rh) > limit {
+                sec_h -= 1;
+                shrunk = true;
+            }
+            if hdr_gap2 > 2 && calc_total(pad, hdr_h, hdr_gap1, hdr_gap2, sec_h, rh) > limit {
+                hdr_gap2 -= 1;
+                shrunk = true;
+            }
+            if hdr_gap1 > 1 && calc_total(pad, hdr_h, hdr_gap1, hdr_gap2, sec_h, rh) > limit {
+                hdr_gap1 -= 1;
+                shrunk = true;
+            }
+            if pad > 1 && calc_total(pad, hdr_h, hdr_gap1, hdr_gap2, sec_h, rh) > limit {
+                pad -= 1;
+                shrunk = true;
+            }
+            if !shrunk {
+                break;
+            }
+        }
+    }
+
     let note = tr("点按发送到 Mac；右侧是本机键盘的按法", "Click to send; right: the same keys here");
     let mut need_w = px(300).max(pad * 2 + px(24) + c.text_width(note, f_xs));
     for k in SHORTCUTS {
@@ -525,13 +844,24 @@ fn keys_layout(px: &dyn Fn(i32) -> i32, pal: &Pal) -> MonLayout {
     let w = need_w.min(px(380));
     let mut elems = Vec::new();
     let mut y = pad;
-    sub_header(&mut elems, px, pal, pad, w, &mut y, tr("Mac 快捷键", "Mac shortcuts"), MonAction::MoreBackFromMacKeys);
-    section(&mut elems, px, pal, pad, w, &mut y, note);
-    let rh = px(30);
+    sub_header(
+        &mut elems,
+        px,
+        pal,
+        pad,
+        w,
+        &mut y,
+        tr("Mac 快捷键", "Mac shortcuts"),
+        MonAction::MoreBackFromMacKeys,
+        hdr_h,
+        hdr_gap1,
+        hdr_gap2,
+    );
+    section(&mut elems, px, pal, pad, w, &mut y, note, sec_h);
     for (i, k) in SHORTCUTS.iter().enumerate() {
         elems.push(MonElem::Button {
             r: rect(pad, y, w - pad, y + rh),
-            radius: px(8),
+            radius: px(8).min(rh / 2),
             text: String::new(),
             action: MonAction::SendMacShortcut(i),
             style: BtnStyle::Row,
@@ -546,11 +876,10 @@ fn keys_layout(px: &dyn Fn(i32) -> i32, pal: &Pal) -> MonLayout {
 }
 
 /// ··· › 使用指南: which key is which on the Mac, this window's shortcuts, tips.
-fn guide_layout(px: &dyn Fn(i32) -> i32, pal: &Pal) -> MonLayout {
+fn guide_layout(px: &dyn Fn(i32) -> i32, pal: &Pal, max_h: Option<i32>) -> MonLayout {
     let mut c = Canvas::offscreen(1, 1, rgb(pal.pop_bg));
     let f_sm = c.font(px(12), false);
     let f_xs = c.font(px(11), false);
-    let pad = px(6);
     let map = mac_keys::key_map();
     use crate::hotkeys::Action;
     let keys = crate::window::viewer_hotkeys();
@@ -570,6 +899,127 @@ fn guide_layout(px: &dyn Fn(i32) -> i32, pal: &Pal) -> MonLayout {
         tr("全屏：点击顶部白条展开工具栏，可左右拖动", "Fullscreen: click top pill to expand, drag to move"),
         tr("切回本机：窗口模式点窗外；释放后点画面恢复", "Switch back: click outside; click canvas to resume"),
     ];
+
+    let n_key_rows = (map.len() + shortcuts.len()) as i32;
+    let n_tips = tips.len() as i32;
+
+    // Natural vertical dimensions; tightened proportionally when exceeding `max_h`.
+    let mut pad = px(6);
+    let mut hdr_h = px(26);
+    let mut hdr_gap1 = px(4);
+    let mut hdr_gap2 = px(8);
+    let mut sec_h = px(20);
+    let mut rh = px(28);
+    let mut div_before = px(4);
+    let mut div_after = px(8);
+    let mut tip_hdr_h = px(18);
+    let mut tip_h = px(20);
+
+    let calc_total = |pad: i32,
+                      hdr_h: i32,
+                      hdr_gap1: i32,
+                      hdr_gap2: i32,
+                      sec_h: i32,
+                      rh: i32,
+                      div_before: i32,
+                      div_after: i32,
+                      tip_hdr_h: i32,
+                      tip_h: i32| {
+        pad * 2
+            + hdr_h
+            + hdr_gap1
+            + hdr_gap2
+            + sec_h * 2
+            + rh * n_key_rows
+            + (div_before + div_after) * 2
+            + tip_hdr_h
+            + tip_h * n_tips
+    };
+
+    let natural_h = calc_total(pad, hdr_h, hdr_gap1, hdr_gap2, sec_h, rh, div_before, div_after, tip_hdr_h, tip_h);
+    if let Some(limit) = max_h
+        && limit > 0
+        && natural_h > limit
+    {
+        let scale = (limit as f32 / natural_h as f32).clamp(0.45, 1.0);
+        let shrink = |v: i32, min_v: i32| ((v as f32) * scale).floor().max(min_v as f32) as i32;
+        pad = shrink(pad, 2);
+        hdr_h = shrink(hdr_h, 18);
+        hdr_gap1 = shrink(hdr_gap1, 2);
+        hdr_gap2 = shrink(hdr_gap2, 2);
+        sec_h = shrink(sec_h, 14);
+        rh = shrink(rh, 18);
+        div_before = shrink(div_before, 2);
+        div_after = shrink(div_after, 2);
+        tip_hdr_h = shrink(tip_hdr_h, 14);
+        tip_h = shrink(tip_h, 14);
+
+        while calc_total(pad, hdr_h, hdr_gap1, hdr_gap2, sec_h, rh, div_before, div_after, tip_hdr_h, tip_h) > limit {
+            let mut shrunk = false;
+            if rh > 16 {
+                rh -= 1;
+                shrunk = true;
+            }
+            if tip_h > 12
+                && calc_total(pad, hdr_h, hdr_gap1, hdr_gap2, sec_h, rh, div_before, div_after, tip_hdr_h, tip_h) > limit
+            {
+                tip_h -= 1;
+                shrunk = true;
+            }
+            if hdr_h > 16
+                && calc_total(pad, hdr_h, hdr_gap1, hdr_gap2, sec_h, rh, div_before, div_after, tip_hdr_h, tip_h) > limit
+            {
+                hdr_h -= 1;
+                shrunk = true;
+            }
+            if sec_h > 12
+                && calc_total(pad, hdr_h, hdr_gap1, hdr_gap2, sec_h, rh, div_before, div_after, tip_hdr_h, tip_h) > limit
+            {
+                sec_h -= 1;
+                shrunk = true;
+            }
+            if tip_hdr_h > 12
+                && calc_total(pad, hdr_h, hdr_gap1, hdr_gap2, sec_h, rh, div_before, div_after, tip_hdr_h, tip_h) > limit
+            {
+                tip_hdr_h -= 1;
+                shrunk = true;
+            }
+            if div_after > 2
+                && calc_total(pad, hdr_h, hdr_gap1, hdr_gap2, sec_h, rh, div_before, div_after, tip_hdr_h, tip_h) > limit
+            {
+                div_after -= 1;
+                shrunk = true;
+            }
+            if hdr_gap2 > 2
+                && calc_total(pad, hdr_h, hdr_gap1, hdr_gap2, sec_h, rh, div_before, div_after, tip_hdr_h, tip_h) > limit
+            {
+                hdr_gap2 -= 1;
+                shrunk = true;
+            }
+            if div_before > 1
+                && calc_total(pad, hdr_h, hdr_gap1, hdr_gap2, sec_h, rh, div_before, div_after, tip_hdr_h, tip_h) > limit
+            {
+                div_before -= 1;
+                shrunk = true;
+            }
+            if hdr_gap1 > 1
+                && calc_total(pad, hdr_h, hdr_gap1, hdr_gap2, sec_h, rh, div_before, div_after, tip_hdr_h, tip_h) > limit
+            {
+                hdr_gap1 -= 1;
+                shrunk = true;
+            }
+            if pad > 1
+                && calc_total(pad, hdr_h, hdr_gap1, hdr_gap2, sec_h, rh, div_before, div_after, tip_hdr_h, tip_h) > limit
+            {
+                pad -= 1;
+                shrunk = true;
+            }
+            if !shrunk {
+                break;
+            }
+        }
+    }
+
     let mut need_w = px(324);
     for (label, key) in map.iter() {
         need_w = need_w.max(pad * 2 + px(16) + c.text_width(label, f_sm) + px(16) + c.text_width(key, f_xs) + px(22));
@@ -583,51 +1033,63 @@ fn guide_layout(px: &dyn Fn(i32) -> i32, pal: &Pal) -> MonLayout {
     let w = need_w.min(px(380));
     let mut elems = Vec::new();
     let mut y = pad;
-    sub_header(&mut elems, px, pal, pad, w, &mut y, tr("使用指南", "User guide"), MonAction::MoreBackFromGuide);
+    sub_header(
+        &mut elems,
+        px,
+        pal,
+        pad,
+        w,
+        &mut y,
+        tr("使用指南", "User guide"),
+        MonAction::MoreBackFromGuide,
+        hdr_h,
+        hdr_gap1,
+        hdr_gap2,
+    );
 
-    let rh = px(28);
-    section(&mut elems, px, pal, pad, w, &mut y, tr("按键对应（本机 → Mac）", "Keys (here → Mac)"));
+    section(&mut elems, px, pal, pad, w, &mut y, tr("按键对应（本机 → Mac）", "Keys (here → Mac)"), sec_h);
     for (pc, mac) in map {
         key_row(&c, f_xs, &mut elems, px, pal, pad, w, y, rh, pc, mac);
         y += rh;
     }
-    y += px(4);
+    y += div_before;
     elems.push(MonElem::Line { l: pad + px(6), r: w - pad - px(6), y });
-    y += px(8);
+    y += div_after;
 
-    section(&mut elems, px, pal, pad, w, &mut y, tr("常用快捷键", "Shortcuts"));
+    section(&mut elems, px, pal, pad, w, &mut y, tr("常用快捷键", "Shortcuts"), sec_h);
     for (label, key) in shortcuts {
         key_row(&c, f_xs, &mut elems, px, pal, pad, w, y, rh, label, &key);
         y += rh;
     }
-    y += px(4);
+    y += div_before;
     elems.push(MonElem::Line { l: pad + px(6), r: w - pad - px(6), y });
-    y += px(8);
+    y += div_after;
 
+    let tip_hdr_text_h = px(16).min((tip_hdr_h - (tip_hdr_h / 9).max(1)).max(1));
     elems.push(MonElem::Text {
-        r: rect(pad + px(10), y, w - pad - px(10), y + px(16)),
+        r: rect(pad + px(10), y, w - pad - px(10), y + tip_hdr_text_h),
         text: tr("操作提示", "Tips").into(),
         color: pal.text3,
         center: false,
         font: MonFont::Tiny,
     });
-    y += px(18);
+    y += tip_hdr_h;
     for tip in tips {
         elems.push(MonElem::Text {
-            r: rect(pad + px(10), y, w - pad - px(10), y + px(20)),
+            r: rect(pad + px(10), y, w - pad - px(10), y + tip_h),
             text: format!("· {tip}"),
             color: pal.text2,
             center: false,
             font: MonFont::Tiny,
         });
-        y += px(20);
+        y += tip_h;
     }
     MonLayout { size: (w, y + pad), radius: px(12), elems }
 }
 
 /// The card over the picture when the Mac shows no display (lid closed,
-/// asleep): nothing to create, so just what to do.
-pub(super) fn no_display_card_layout(px: &dyn Fn(i32) -> i32, _look: &Look, pal: &Pal) -> MonLayout {
+/// asleep): offers a wake button when the host supports remote wake.
+pub(super) fn no_display_card_layout(px: &dyn Fn(i32) -> i32, look: &Look, pal: &Pal) -> MonLayout {
     let w = px(352);
     let pad = px(22);
     let mut elems = Vec::new();
@@ -648,5 +1110,25 @@ pub(super) fn no_display_card_layout(px: &dyn Fn(i32) -> i32, _look: &Look, pal:
         font: MonFont::Small,
     });
     y += px(22);
+    if look.host_mac && look.can_unlock && look.input && look.privacy_allowed {
+        let mut c = Canvas::offscreen(1, 1, rgb(pal.pop_bg));
+        let f = c.font(px(13), false);
+        let btxt = tr("唤醒屏幕", "Wake display");
+        y += px(10);
+        let bh = px(32);
+        let bw = (c.text_width(btxt, f) + px(34)).min(w - pad * 2);
+        let bl = (w - bw) / 2;
+        elems.push(MonElem::Button {
+            r: rect(bl, y, bl + bw, y + bh),
+            radius: bh / 2,
+            text: btxt.into(),
+            action: MonAction::WakeMacDisplay,
+            style: BtnStyle::Primary,
+            active: false,
+            disabled: false,
+            font: MonFont::Regular,
+        });
+        y += bh;
+    }
     MonLayout { size: (w, y + pad), radius: px(14), elems }
 }

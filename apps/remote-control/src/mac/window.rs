@@ -22,7 +22,7 @@ use crate::{
 };
 
 #[allow(unused_imports)]
-pub use crate::macviewer::{Handle, close, create, fullscreen, initial_client_size, picture, refresh_chrome, run_loop, toggle_fullscreen};
+pub use crate::macviewer::{Handle, close, close_requested, create, fullscreen, initial_client_size, picture, refresh_chrome, run_loop, toggle_fullscreen};
 
 pub struct WindowState {
     pub ctrl: CtrlTx,
@@ -218,8 +218,16 @@ pub fn clear_privacy_error() {
     *PRIVACY_ERR.lock().unwrap() = None;
 }
 
-pub fn try_send_ctrl(msg: Msg) -> bool {
-    STATE.get().is_some_and(|s| !s.closed.load(Ordering::Acquire) && s.ctrl.send(msg).is_ok())
+pub fn try_send_ctrl(mut msg: Msg) -> bool {
+    if let Some(s) = STATE.get()
+        && !s.closed.load(Ordering::Acquire)
+    {
+        return s.ctrl.send(msg).is_ok();
+    }
+    if let Msg::UnlockMac { password } = &mut msg {
+        zeroize::Zeroize::zeroize(password);
+    }
+    false
 }
 
 pub fn move_window_to_monitor(hwnd: u64, monitor: usize) {

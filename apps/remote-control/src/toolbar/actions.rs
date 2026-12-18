@@ -320,6 +320,7 @@ fn open(owner: HWND) -> windows::core::Result<()> {
             mon_hover: None,
             mon_hover_since: None,
             mon_pressed: None,
+            mon_pressed_action: None,
             chips: Vec::new(),
             chip_hover: None,
             chip_pressed: None,
@@ -598,8 +599,28 @@ fn submit_mon_create(st: &mut State) {
     }
 }
 
-/// Selecting a display can synchronously re-enter the toolbar. Return its index to the caller.
-pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<usize> {
+/// Follow-up work that must run after releasing the toolbar `STATE` borrow
+/// (either because it synchronously re-enters the toolbar or runs a modal loop).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum MonFollowUp {
+    SelectMonitor(usize),
+    PromptUnlockPassword { enable_auto_unlock: bool },
+    ShowWarning { title: &'static str, message: &'static str },
+}
+
+/// Closes the "More" menu before a follow-up dialog takes over.
+fn close_more_menu(st: &mut State) {
+    st.more_menu = false;
+    st.more_guide = false;
+    st.more_mac_keys = false;
+    st.mon_hover = None;
+    st.mon_pressed = None;
+    st.mon_pressed_action = None;
+}
+
+/// Dispatches a popup menu action. Returns a follow-up when the action must
+/// continue after `STATE` is unborrowed (e.g. monitor selection or modal dialog).
+pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<MonFollowUp> {
     match action {
         MonAction::SetMonitorDpi(id, dpi) => window::set_monitor_dpi(id, dpi),
         MonAction::ToggleRememberMonitorDpi => {
@@ -617,7 +638,8 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<usize>
             st.mon_hover = None;
             st.mon_hover_since = None;
             st.mon_pressed = None;
-            return Some(index);
+            st.mon_pressed_action = None;
+            return Some(MonFollowUp::SelectMonitor(index));
         }
         MonAction::Detach(id, label, private) => {
             crate::view::detach_display(id, label, private);
@@ -627,6 +649,7 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<usize>
             st.mon_hover = None;
             st.mon_hover_since = None;
             st.mon_pressed = None;
+            st.mon_pressed_action = None;
             window::request_remote_windows(false);
         }
         MonAction::CloseVirtual(id) => {
@@ -659,12 +682,14 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<usize>
             st.mon_field = None;
             st.mon_hover = None;
             st.mon_pressed = None;
+            st.mon_pressed_action = None;
         }
         MonAction::BackToList => {
             st.mon_view = MonView::List;
             st.mon_field = None;
             st.mon_hover = None;
             st.mon_pressed = None;
+            st.mon_pressed_action = None;
         }
         MonAction::SetPreset(p) => {
             st.mon_preset = p;
@@ -704,6 +729,7 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<usize>
                 st.mon_view = MonView::Create;
                 st.mon_hover = None;
                 st.mon_pressed = None;
+                st.mon_pressed_action = None;
             } else {
                 window::clear_vdisplay_error();
                 window::request_privacy_screen(!window::privacy_screen());
@@ -719,8 +745,20 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<usize>
             if !window::privacy_allowed() || window::privacy_screen() {
                 return None;
             }
-            let on = quality::toggle_lock_on_disconnect();
-            window::send_ctrl(Msg::SetLockOnDisconnect { on });
+            match quality::toggle_lock_on_disconnect() {
+                quality::PrefToggle::Saved(on) => window::send_ctrl(Msg::SetLockOnDisconnect { on }),
+                quality::PrefToggle::Unchanged => {}
+                quality::PrefToggle::Failed => {
+                    close_more_menu(st);
+                    return Some(MonFollowUp::ShowWarning {
+                        title: tr("保存设置失败", "Failed to Save Setting"),
+                        message: tr(
+                            "断开时锁屏设置未能写入磁盘，请检查配置目录权限后重试。",
+                            "Could not save the lock-on-disconnect setting to disk. Check config permissions and try again.",
+                        ),
+                    });
+                }
+            }
         }
         MonAction::ToggleRememberVdisplays => {
             if !window::input() || window::detached() {
@@ -733,12 +771,14 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<usize>
             st.mon_field = None;
             st.mon_hover = None;
             st.mon_pressed = None;
+            st.mon_pressed_action = None;
         }
         MonAction::CancelNoDisplayCreate => {
             st.no_disp_create_open = false;
             st.mon_field = None;
             st.mon_hover = None;
             st.mon_pressed = None;
+            st.mon_pressed_action = None;
         }
         MonAction::MoreGameMouse => {
             st.more_menu = false;
@@ -759,27 +799,143 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<usize>
             st.more_guide = true;
             st.mon_hover = None;
             st.mon_pressed = None;
+            st.mon_pressed_action = None;
         }
         MonAction::MoreBackFromGuide => {
             st.more_guide = false;
             st.mon_hover = None;
             st.mon_pressed = None;
+            st.mon_pressed_action = None;
         }
         MonAction::MoreOpenMacKeys => {
             st.more_mac_keys = true;
             st.mon_hover = None;
             st.mon_pressed = None;
+            st.mon_pressed_action = None;
         }
         MonAction::MoreBackFromMacKeys => {
             st.more_mac_keys = false;
             st.mon_hover = None;
             st.mon_pressed = None;
+            st.mon_pressed_action = None;
         }
         MonAction::SendMacShortcut(i) => {
             if let Some(k) = crate::mac_keys::SHORTCUTS.get(i) {
                 st.more_menu = false;
                 st.more_mac_keys = false;
                 window::send_chord(k.scans);
+            }
+        }
+        MonAction::ToggleAutoUnlock => {
+            if !window::input()
+                || !quality::host_mac()
+                || !window::privacy_allowed()
+                || !crate::vault::supported()
+            {
+                return None;
+            }
+            invalidate_unlock_cache();
+            let has_pw = quality::current_device_id().as_deref().is_some_and(crate::vault::has_password);
+            if !has_pw {
+                close_more_menu(st);
+                return Some(MonFollowUp::PromptUnlockPassword { enable_auto_unlock: true });
+            }
+            let (enabling, persisted) = quality::toggle_auto_unlock();
+            invalidate_unlock_cache();
+            if persisted {
+                // An earlier unlock or save failure no longer applies.
+                quality::set_unlock_status_text(None);
+            } else {
+                log!("mac unlock: failed to persist auto-unlock preference");
+                quality::set_unlock_status_text(Some(
+                    tr("自动解锁设置未能保存到磁盘", "Failed to save auto-unlock setting").into(),
+                ));
+                close_more_menu(st);
+                return Some(MonFollowUp::ShowWarning {
+                    title: tr("保存设置失败", "Failed to Save Setting"),
+                    // Turning it on unsaved does nothing; turning it off still holds for this session.
+                    message: if enabling {
+                        tr(
+                            "自动解锁设置未能写入磁盘，请检查配置目录权限后重试。",
+                            "Could not save the auto-unlock setting to disk. Check config permissions and try again.",
+                        )
+                    } else {
+                        tr(
+                            "自动解锁设置未能写入磁盘，仅在本次会话中关闭。",
+                            "Could not save the auto-unlock setting to disk. It is turned off for this session only.",
+                        )
+                    },
+                });
+            }
+        }
+        MonAction::SetUnlockPassword => {
+            if !window::input()
+                || !quality::host_mac()
+                || !window::privacy_allowed()
+                || !crate::vault::supported()
+            {
+                return None;
+            }
+            invalidate_unlock_cache();
+            close_more_menu(st);
+            return Some(MonFollowUp::PromptUnlockPassword { enable_auto_unlock: false });
+        }
+        MonAction::ClearUnlockPassword => {
+            if !window::input()
+                || !quality::host_mac()
+                || !window::privacy_allowed()
+                || !crate::vault::supported()
+            {
+                return None;
+            }
+            let peer_id = quality::current_device_id()?;
+            let cleared = match crate::vault::clear_password(&peer_id) {
+                Ok(()) => true,
+                Err(e) => {
+                    log!("mac unlock: failed to clear saved password: {e:#}");
+                    false
+                }
+            };
+            // Auto-unlock goes off even when the password could not be removed.
+            let saved = quality::set_auto_unlock_for(&peer_id, false);
+            if !saved {
+                log!("mac unlock: failed to persist auto-unlock preference");
+                quality::set_unlock_status_text(Some(
+                    tr("自动解锁设置未能保存到磁盘", "Failed to save auto-unlock setting").into(),
+                ));
+            }
+            invalidate_unlock_cache();
+            // A password left behind matters more than an unsaved preference.
+            let warning = if !cleared {
+                MonFollowUp::ShowWarning {
+                    title: tr("清除密码失败", "Failed to Clear Password"),
+                    message: tr(
+                        "无法删除已保存的 Mac 锁屏密码，请检查本机用户凭据存储后重试。",
+                        "Could not remove the saved Mac password. Please check your local user storage and try again.",
+                    ),
+                }
+            } else if !saved {
+                MonFollowUp::ShowWarning {
+                    title: tr("清除设置失败", "Failed to Clear Setting"),
+                    message: tr(
+                        "已保存的密码已清除，但自动解锁偏好未能写入磁盘，仅在当前会话中关闭。",
+                        "The saved password was cleared, but the auto-unlock preference could not be saved to disk. It is turned off for this session only.",
+                    ),
+                }
+            } else {
+                quality::set_unlock_status_text(None);
+                return None;
+            };
+            close_more_menu(st);
+            return Some(warning);
+        }
+        MonAction::WakeMacDisplay => {
+            if window::input()
+                && window::privacy_allowed()
+                && quality::host_mac()
+                && quality::can_unlock()
+            {
+                window::send_ctrl(Msg::WakeDisplay);
             }
         }
     }
@@ -944,6 +1100,17 @@ pub(super) fn mon_hit_at(st: &State, lp: LPARAM) -> Option<usize> {
     st.mon_hits.iter().rposition(|(_, r)| gdi::inside(r, x, y))
 }
 
+/// Resolves a mouse-up over a monitor/more menu item, requiring both the hit index
+/// and the recorded `mon_pressed_action` to match so dynamic row shifts never misfire.
+pub(super) fn resolve_mon_release(st: &mut State, lp: LPARAM) -> Option<MonAction> {
+    let pressed_action = st.mon_pressed_action.take();
+    st.mon_pressed
+        .take()
+        .filter(|i| mon_hit_at(st, lp) == Some(*i))
+        .and_then(|i| st.mon_hits.get(i).map(|(a, _)| a.clone()))
+        .filter(|a| pressed_action.as_ref() == Some(a))
+}
+
 fn toggle_audio_menu() {
     if window::detached() {
         return;
@@ -1026,6 +1193,7 @@ fn act(part: Part) {
                 s.mon_hover = None;
                 s.mon_hover_since = None;
                 s.mon_pressed = None;
+                s.mon_pressed_action = None;
                 s.chip_hover = None;
                 s.sliders.clear();
                 s.slider_hover = None;
@@ -1054,6 +1222,7 @@ fn act(part: Part) {
                 s.mon_hover = None;
                 s.mon_hover_since = None;
                 s.mon_pressed = None;
+                s.mon_pressed_action = None;
                 s.chip_hover = None;
                 s.sliders.clear();
                 s.slider_hover = None;
@@ -1101,6 +1270,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             s.mon_field = None;
                             s.mon_hover = None;
                             s.mon_pressed = None;
+                            s.mon_pressed_action = None;
                         }
                     }
                 });
@@ -1263,7 +1433,13 @@ unsafe extern "system" fn pop_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         s.mon_hover = mon_h;
                         s.mon_hover_since = mon_h.map(|_| Instant::now());
                     }
-                    s.mon_pressed = s.mon_pressed.filter(|i| Some(*i) == mon_h);
+                    s.mon_pressed = s.mon_pressed.filter(|i| {
+                        Some(*i) == mon_h
+                            && s.mon_hits.get(*i).map(|(a, _)| a) == s.mon_pressed_action.as_ref()
+                    });
+                    if s.mon_pressed.is_none() {
+                        s.mon_pressed_action = None;
+                    }
                     s.slider_hover = s_hover;
                     (None, again, mon_changed && s.tip_shown)
                 })
@@ -1293,6 +1469,7 @@ unsafe extern "system" fn pop_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         s.mon_hover = None;
                         s.mon_hover_since = None;
                         s.mon_pressed = None;
+                        s.mon_pressed_action = None;
                         s.slider_hover = None;
                         return (true, s.tip_shown);
                     }
@@ -1317,11 +1494,15 @@ unsafe extern "system" fn pop_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         s.slider_hover = Some(id);
                         s.chip_pressed = None;
                         s.mon_pressed = None;
+                        s.mon_pressed_action = None;
                         let x = (lp.0 & 0xffff) as i16 as i32;
                         return (Some((id, slider_vol(&track, x))), hide_tip);
                     }
                     s.chip_pressed = chip_at(s, lp);
                     s.mon_pressed = mon_hit_at(s, lp);
+                    s.mon_pressed_action = s
+                        .mon_pressed
+                        .and_then(|i| s.mon_hits.get(i).map(|(a, _)| a.clone()));
                     (None, hide_tip)
                 })
                 .unwrap_or((None, false));
@@ -1358,11 +1539,7 @@ unsafe extern "system" fn pop_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }
                 let (chip, mon) = with(|s| {
                     let chip = s.chip_pressed.take().filter(|c| chip_at(s, lp) == Some(*c));
-                    let mon = s
-                        .mon_pressed
-                        .take()
-                        .filter(|i| mon_hit_at(s, lp) == Some(*i))
-                        .and_then(|i| s.mon_hits.get(i).map(|(a, _)| a.clone()));
+                    let mon = resolve_mon_release(s, lp);
                     (chip, mon)
                 })
                 .unwrap_or_default();
@@ -1370,13 +1547,36 @@ unsafe extern "system" fn pop_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     c.choose();
                     changed();
                 } else if let Some(action) = mon {
-                    if let Some(index) = with(|s| run_mon_action(s, action)).flatten() {
-                        window::select_monitor_index(index);
-                        if !window::detached() {
-                            window::request_remote_windows(false);
+                    match with(|s| run_mon_action(s, action)).flatten() {
+                        Some(MonFollowUp::SelectMonitor(index)) => {
+                            window::select_monitor_index(index);
+                            if !window::detached() {
+                                window::request_remote_windows(false);
+                            }
+                            changed();
+                        }
+                        Some(MonFollowUp::PromptUnlockPassword { enable_auto_unlock }) => {
+                            changed();
+                            let owner = with(|s| s.owner).unwrap_or_default();
+                            unlock_dialog::prompt_and_save_unlock_password(owner, enable_auto_unlock);
+                            invalidate_unlock_cache();
+                            changed();
+                        }
+                        Some(MonFollowUp::ShowWarning { title, message }) => {
+                            changed();
+                            let owner = with(|s| s.owner).unwrap_or_default();
+                            if !window::is_closed() && !window::close_requested() {
+                                window::release_remote_keys();
+                                window::release_mouse_capture();
+                                unlock_dialog::show_error_box(owner, title, message);
+                            }
+                            invalidate_unlock_cache();
+                            changed();
+                        }
+                        None => {
+                            changed();
                         }
                     }
-                    changed();
                 } else {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                     let _ = UpdateWindow(hwnd);

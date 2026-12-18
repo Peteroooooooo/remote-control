@@ -185,7 +185,7 @@ pub fn wake_display_for(duration: Duration) {
     enqueue_wake(duration, WakeKind::Automatic);
 }
 
-/// Explicit on-demand display wake.
+/// Explicit on-demand display wake (e.g. manual WakeDisplay or UnlockMac).
 /// Bypasses the automatic `WAKE_ON_CONNECT` toggle and works while locked.
 pub fn wake_display_now(duration: std::time::Duration) {
     enqueue_wake(duration, WakeKind::Explicit);

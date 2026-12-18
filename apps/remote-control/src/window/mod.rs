@@ -189,6 +189,8 @@ static PREVIEW_MODE: AtomicBool = AtomicBool::new(false);
 /// Until then, `picture_proc` paints a clean dark canvas in `WM_PAINT` so the
 /// uninitialized child window never shows solid white or lets background windows bleed through.
 static HAS_FRAME: AtomicBool = AtomicBool::new(false);
+/// True once a window close has been requested (via `close()` or `WM_CLOSE`).
+static CLOSE_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// Callback invoked on `WM_SIZE` to wake the render thread immediately.
 static RESIZE_WAKE: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
 
@@ -340,8 +342,14 @@ pub fn set_resize_wake(cb: Arc<dyn Fn() + Send + Sync>) {
     *RESIZE_WAKE.lock().unwrap() = Some(cb);
 }
 
-pub fn try_send_ctrl(msg: Msg) -> bool {
-    STATE.get().is_some_and(|s| s.ctrl.send(msg).is_ok())
+pub fn try_send_ctrl(mut msg: Msg) -> bool {
+    if let Some(s) = STATE.get() {
+        return s.ctrl.send(msg).is_ok();
+    }
+    if let Msg::UnlockMac { password } = &mut msg {
+        zeroize::Zeroize::zeroize(password);
+    }
+    false
 }
 
 pub fn send_ctrl(msg: Msg) {
@@ -350,6 +358,10 @@ pub fn send_ctrl(msg: Msg) {
 
 pub fn is_closed() -> bool {
     STATE.get().is_some_and(|s| s.closed.load(Ordering::Acquire))
+}
+
+pub fn close_requested() -> bool {
+    CLOSE_REQUESTED.load(Ordering::Acquire)
 }
 
 /// The picture's window (null before and after).
@@ -399,6 +411,7 @@ pub fn input() -> bool {
 
 /// Closes the session window (any thread).
 pub fn close() {
+    CLOSE_REQUESTED.store(true, Ordering::Release);
     unsafe {
         let _ = PostMessageW(Some(hwnd()), WM_CLOSE, WPARAM(0), LPARAM(0));
     }
@@ -427,6 +440,7 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
         bail!("only one session window per process");
     }
     HAS_FRAME.store(false, Ordering::Release);
+    CLOSE_REQUESTED.store(false, Ordering::Release);
     unsafe {
         let inst = GetModuleHandleW(None)?;
         // One copy of the name: `is_session_window` tells this program's windows

@@ -246,6 +246,7 @@ impl Shared {
                     log!("{} ({name}) did not agree to remember each other", from.fmt_short());
                     if listed && st.store.remove(&from) {
                         self.save(st);
+                        self.clear_peer_unlock_state(&from);
                     }
                     let msg = if crate::i18n::is_en() {
                         format!("\"{name}\" declined")
@@ -279,6 +280,7 @@ impl Shared {
                     self.notice(st, msg);
                 }
                 self.revoke_file_offers(st, from);
+                self.clear_peer_unlock_state(&from);
             }
             Remember::Ignore => {}
         }
@@ -539,6 +541,7 @@ impl Shared {
                     p.met = None;
                 }
                 self.revoke_file_offers(st, *id);
+                self.clear_peer_unlock_state(id);
             }
             meet::REFUSE_CODE_EXPIRED | meet::REFUSE_CODE_USED | meet::REFUSE_CODE_UNKNOWN => {
                 let prefix = crate::i18n::tr("连接失败：", "Connection failed: ");
@@ -633,6 +636,7 @@ impl Shared {
             }
             let w = welcome(&st, meet::EVENT_NONE);
             drop(st);
+            self.clear_peer_unlock_state(&from);
             self.changed();
             return w;
         }

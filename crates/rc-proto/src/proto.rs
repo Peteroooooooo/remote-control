@@ -8,6 +8,7 @@
 //! 80-89 audio, 90-99 gamepad.
 
 use anyhow::{Result, bail};
+use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
 /// 3: the hello carries a device proof; the host may ask its user first.
@@ -120,6 +121,8 @@ pub const INFO_PRIVATE_PRIMARY_SWITCH: u8 = 8;
 pub const INFO_MULTI_TOUCH_SUPPORTED: u8 = 16;
 /// The host is a Mac (see `Streaming::host_mac`).
 pub const INFO_HOST_MAC: u8 = 32;
+/// The host supports remote lock-screen wake/unlock (`Msg::WakeDisplay` / `Msg::UnlockMac`).
+pub const INFO_CAN_UNLOCK: u8 = 64;
 
 /// `Msg::WatchWindows` modes: off, window list + icons only, or full (with live thumbnails).
 pub const WIN_WATCH_OFF: u8 = 0;
@@ -241,6 +244,9 @@ pub struct Streaming {
     /// also show the Mac controls (keyboard, shortcuts) instead of the Windows
     /// ones. Older viewers ignore it.
     pub host_mac: bool,
+    /// The host supports remote lock-screen wake/unlock (`INFO_CAN_UNLOCK`).
+    /// Older viewers ignore this bit.
+    pub can_unlock: bool,
 }
 
 pub const MAX_TOUCH_CONTACTS: usize = 10;
@@ -525,7 +531,7 @@ pub struct WindowDesc {
     pub rh: u16,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Msg {
     /// Viewer -> host, first message. caps: CAN_HEVC. `proof`: an `rcd1`
     /// device proof when the viewer connects with a session key of its own
@@ -676,6 +682,198 @@ pub enum Msg {
     GamepadDriverInstall,
     /// Host -> viewer: ViGEmBus driver state (`GDRIVER_*`) and error reason if failed.
     GamepadDriverStatus { status: u8, error: String },
+    /// Viewer -> host: wake a sleeping display (only sent when `Streaming::can_unlock` is negotiated).
+    WakeDisplay,
+    /// Viewer -> host: attempt to unlock the macOS lock screen (only sent when `Streaming::can_unlock` is negotiated).
+    UnlockMac { password: String },
+    /// Host -> viewer: result of `Msg::UnlockMac` (`UNLOCK_*` status and optional retry cooldown in seconds).
+    UnlockMacResult { status: u8, retry_after_secs: u16 },
+}
+
+impl fmt::Debug for Msg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Msg::Hello { caps, proof, quality, vdisplay } => f
+                .debug_struct("Hello")
+                .field("caps", caps)
+                .field("proof", proof)
+                .field("quality", quality)
+                .field("vdisplay", vdisplay)
+                .finish(),
+            Msg::HelloWithVdisplayMemory { caps, proof, quality, vdisplay, restore_vdisplays } => f
+                .debug_struct("HelloWithVdisplayMemory")
+                .field("caps", caps)
+                .field("proof", proof)
+                .field("quality", quality)
+                .field("vdisplay", vdisplay)
+                .field("restore_vdisplays", restore_vdisplays)
+                .finish(),
+            Msg::PrivateHello { caps, proof, quality, vdisplay, grant } => f
+                .debug_struct("PrivateHello")
+                .field("caps", caps)
+                .field("proof", proof)
+                .field("quality", quality)
+                .field("vdisplay", vdisplay)
+                .field("grant", grant)
+                .finish(),
+            Msg::Quality(q) => f.debug_tuple("Quality").field(q).finish(),
+            Msg::Waiting => f.write_str("Waiting"),
+            Msg::Paused { on } => f.debug_struct("Paused").field("on", on).finish(),
+            Msg::MouseMove { x, y } => f.debug_struct("MouseMove").field("x", x).field("y", y).finish(),
+            Msg::MouseButton { button, down } => {
+                f.debug_struct("MouseButton").field("button", button).field("down", down).finish()
+            }
+            Msg::Wheel { delta, horizontal } => {
+                f.debug_struct("Wheel").field("delta", delta).field("horizontal", horizontal).finish()
+            }
+            Msg::Key { scan, down } => f.debug_struct("Key").field("scan", scan).field("down", down).finish(),
+            Msg::LockKeysReady => f.write_str("LockKeysReady"),
+            Msg::LockKeys { mask } => f.debug_struct("LockKeys").field("mask", mask).finish(),
+            Msg::TextInput { text } => f.debug_struct("TextInput").field("text", text).finish(),
+            Msg::Pen { phase, x, y, pressure, tilt_x, tilt_y, flags } => f
+                .debug_struct("Pen")
+                .field("phase", phase)
+                .field("x", x)
+                .field("y", y)
+                .field("pressure", pressure)
+                .field("tilt_x", tilt_x)
+                .field("tilt_y", tilt_y)
+                .field("flags", flags)
+                .finish(),
+            Msg::TouchFrame(frame) => f.debug_tuple("TouchFrame").field(frame).finish(),
+            Msg::MouseDelta { dx, dy } => f.debug_struct("MouseDelta").field("dx", dx).field("dy", dy).finish(),
+            Msg::ReleaseAll => f.write_str("ReleaseAll"),
+            Msg::RequestKeyframe => f.write_str("RequestKeyframe"),
+            Msg::Ping { t_us } => f.debug_struct("Ping").field("t_us", t_us).finish(),
+            Msg::Pong { t_us } => f.debug_struct("Pong").field("t_us", t_us).finish(),
+            Msg::Info { width, height, encoder, streaming } => f
+                .debug_struct("Info")
+                .field("width", width)
+                .field("height", height)
+                .field("encoder", encoder)
+                .field("streaming", streaming)
+                .finish(),
+            Msg::Stats(s) => f.debug_tuple("Stats").field(s).finish(),
+            Msg::Probe { x, y } => f.debug_struct("Probe").field("x", x).field("y", y).finish(),
+            Msg::ProbeReply { x, y } => f.debug_struct("ProbeReply").field("x", x).field("y", y).finish(),
+            Msg::SendSas => f.write_str("SendSas"),
+            Msg::Desktop { name } => f.debug_struct("Desktop").field("name", name).finish(),
+            Msg::CursorShape { id, image } => f.debug_struct("CursorShape").field("id", id).field("image", image).finish(),
+            Msg::CursorUse { id } => f.debug_struct("CursorUse").field("id", id).finish(),
+            Msg::CursorHidden => f.write_str("CursorHidden"),
+            Msg::CursorMeta { kind } => f.debug_struct("CursorMeta").field("kind", kind).finish(),
+            Msg::CursorPos { visible, x, y } => {
+                f.debug_struct("CursorPos").field("visible", visible).field("x", x).field("y", y).finish()
+            }
+            Msg::RelativeMouse { active } => f.debug_struct("RelativeMouse").field("active", active).finish(),
+            Msg::ClipOffer { seq, seen, format, bytes } => f
+                .debug_struct("ClipOffer")
+                .field("seq", seq)
+                .field("seen", seen)
+                .field("format", format)
+                .field("bytes", bytes)
+                .finish(),
+            Msg::MeetHi { name, home, token, event, platform, form, version, direct_wan_candidates } => f
+                .debug_struct("MeetHi")
+                .field("name", name)
+                .field("home", home)
+                .field("token", token)
+                .field("event", event)
+                .field("platform", platform)
+                .field("form", form)
+                .field("version", version)
+                .field("direct_wan_candidates", direct_wan_candidates)
+                .finish(),
+            Msg::MeetWelcome { name, home, event, platform, form, version, direct_wan_candidates } => f
+                .debug_struct("MeetWelcome")
+                .field("name", name)
+                .field("home", home)
+                .field("event", event)
+                .field("platform", platform)
+                .field("form", form)
+                .field("version", version)
+                .field("direct_wan_candidates", direct_wan_candidates)
+                .finish(),
+            Msg::MeetRefuse { reason } => f.debug_struct("MeetRefuse").field("reason", reason).finish(),
+            Msg::AdminReq { kind, payload } => f.debug_struct("AdminReq").field("kind", kind).field("payload", payload).finish(),
+            Msg::AdminResp { ok, payload } => f.debug_struct("AdminResp").field("ok", ok).field("payload", payload).finish(),
+            Msg::BatchEnroll { name, home, token, platform, form, version } => f
+                .debug_struct("BatchEnroll")
+                .field("name", name)
+                .field("home", home)
+                .field("token", token)
+                .field("platform", platform)
+                .field("form", form)
+                .field("version", version)
+                .finish(),
+            Msg::Monitors { list, current } => f.debug_struct("Monitors").field("list", list).field("current", current).finish(),
+            Msg::SelectMonitor { index } => f.debug_struct("SelectMonitor").field("index", index).finish(),
+            Msg::Windows { list } => f.debug_struct("Windows").field("list", list).finish(),
+            Msg::FocusWindow { hwnd } => f.debug_struct("FocusWindow").field("hwnd", hwnd).finish(),
+            Msg::AppIcon { app_key, png } => f.debug_struct("AppIcon").field("app_key", app_key).field("png", png).finish(),
+            Msg::WindowThumb { hwnd, png } => f.debug_struct("WindowThumb").field("hwnd", hwnd).field("png", png).finish(),
+            Msg::VirtualDisplayCreate { width, height, hz, dpi_percent, auto } => f
+                .debug_struct("VirtualDisplayCreate")
+                .field("width", width)
+                .field("height", height)
+                .field("hz", hz)
+                .field("dpi_percent", dpi_percent)
+                .field("auto", auto)
+                .finish(),
+            Msg::VirtualDisplayClose { id } => f.debug_struct("VirtualDisplayClose").field("id", id).finish(),
+            Msg::VirtualDisplayDriverInstall => f.write_str("VirtualDisplayDriverInstall"),
+            Msg::VirtualDisplayDriverStatus { status, error } => {
+                f.debug_struct("VirtualDisplayDriverStatus").field("status", status).field("error", error).finish()
+            }
+            Msg::VirtualDisplayError { message } => f.debug_struct("VirtualDisplayError").field("message", message).finish(),
+            Msg::SetMonitorDpi { monitor_id, dpi_percent } => f
+                .debug_struct("SetMonitorDpi")
+                .field("monitor_id", monitor_id)
+                .field("dpi_percent", dpi_percent)
+                .finish(),
+            Msg::VdisplayMemory(ev) => f.debug_tuple("VdisplayMemory").field(ev).finish(),
+            Msg::Hint { what } => f.debug_struct("Hint").field("what", what).finish(),
+            Msg::Audio(cfg) => f.debug_tuple("Audio").field(cfg).finish(),
+            Msg::InputTick { ms } => f.debug_struct("InputTick").field("ms", ms).finish(),
+            Msg::Throttle { fps } => f.debug_struct("Throttle").field("fps", fps).finish(),
+            Msg::WatchWindows { mode } => f.debug_struct("WatchWindows").field("mode", mode).finish(),
+            Msg::HostAudioState { volume, muted } => {
+                f.debug_struct("HostAudioState").field("volume", volume).field("muted", muted).finish()
+            }
+            Msg::MoveWindowToMonitor { hwnd, monitor } => {
+                f.debug_struct("MoveWindowToMonitor").field("hwnd", hwnd).field("monitor", monitor).finish()
+            }
+            Msg::SetPrivacyScreen { on } => f.debug_struct("SetPrivacyScreen").field("on", on).finish(),
+            Msg::PrivacyScreenState { on, error, allowed } => f
+                .debug_struct("PrivacyScreenState")
+                .field("on", on)
+                .field("error", error)
+                .field("allowed", allowed)
+                .finish(),
+            Msg::PrivatePopout { grant, primary } => {
+                f.debug_struct("PrivatePopout").field("grant", grant).field("primary", primary).finish()
+            }
+            Msg::SetLockOnDisconnect { on } => f.debug_struct("SetLockOnDisconnect").field("on", on).finish(),
+            Msg::GamepadState(g) => f.debug_tuple("GamepadState").field(g).finish(),
+            Msg::GamepadRumble { slot, large_motor, small_motor } => f
+                .debug_struct("GamepadRumble")
+                .field("slot", slot)
+                .field("large_motor", large_motor)
+                .field("small_motor", small_motor)
+                .finish(),
+            Msg::GamepadDriverInstall => f.write_str("GamepadDriverInstall"),
+            Msg::GamepadDriverStatus { status, error } => {
+                f.debug_struct("GamepadDriverStatus").field("status", status).field("error", error).finish()
+            }
+            Msg::WakeDisplay => f.write_str("WakeDisplay"),
+            Msg::UnlockMac { .. } => f.debug_struct("UnlockMac").field("password", &"[REDACTED]").finish(),
+            Msg::UnlockMacResult { status, retry_after_secs } => f
+                .debug_struct("UnlockMacResult")
+                .field("status", status)
+                .field("retry_after_secs", retry_after_secs)
+                .finish(),
+        }
+    }
 }
 
 /// `Msg::Throttle` value: the viewer is in the background (a phone app left
@@ -718,6 +916,18 @@ pub const GDRIVER_NOT_INSTALLED: u8 = 0;
 pub const GDRIVER_INSTALLING: u8 = 1;
 pub const GDRIVER_INSTALLED: u8 = 2;
 pub const GDRIVER_FAILED: u8 = 3;
+
+/// Maximum UTF-8 byte length accepted in `Msg::UnlockMac::password`.
+pub const MAX_UNLOCK_PASSWORD_BYTES: usize = 256;
+
+/// `Msg::UnlockMacResult::status` codes.
+pub const UNLOCK_OK: u8 = 0;
+pub const UNLOCK_ALREADY_UNLOCKED: u8 = 1;
+pub const UNLOCK_FAILED: u8 = 2;
+pub const UNLOCK_NO_PERMISSION: u8 = 3;
+pub const UNLOCK_NOT_ALLOWED: u8 = 4;
+pub const UNLOCK_RATE_LIMITED: u8 = 5;
+pub const UNLOCK_UNSUPPORTED_CHAR: u8 = 6;
 
 /// Standard XInput button bitmask flags (matches Windows XInput & ViGEmBus `XButtons` 1:1).
 pub const GP_DPAD_UP: u16 = 0x0001;
@@ -1031,17 +1241,25 @@ impl Msg {
             Msg::GamepadRumble { .. } => 91,
             Msg::GamepadDriverInstall => 92,
             Msg::GamepadDriverStatus { .. } => 93,
+            Msg::WakeDisplay => 96,
+            Msg::UnlockMac { .. } => 97,
+            Msg::UnlockMacResult { .. } => 98,
         }
     }
 
     /// The full framed message, length prefix included.
     pub fn encode(&self) -> Vec<u8> {
-        let mut frame = Vec::with_capacity(5);
+        let cap = match self {
+            Msg::UnlockMac { password } => 7 + password.len(),
+            _ => 5,
+        };
+        let mut frame = Vec::with_capacity(cap);
         self.encode_at_end(&mut frame);
         frame
     }
 
-    /// Appends one complete frame, avoiding a temporary Vec for high-rate mouse moves and ticks.
+    /// Appends one complete frame, avoiding a temporary Vec for high-rate mouse moves, ticks,
+    /// and sensitive `Msg::UnlockMac` payloads.
     pub fn append_encoded(&self, dst: &mut Vec<u8>) {
         if matches!(self, Msg::MouseMove { .. } | Msg::InputTick { .. }) {
             // Reserve the whole frame at once, just as extending by the encoded slice did.
@@ -1049,6 +1267,10 @@ impl Msg {
             self.encode_at_end(dst);
         } else if let Msg::TouchFrame(frame) = self {
             dst.reserve(6 + frame.0.len() * 6);
+            self.encode_at_end(dst);
+        } else if let Msg::UnlockMac { password } = self {
+            // Encode directly into `dst` so no unzeroized temporary buffer holds the password.
+            dst.reserve(7 + password.len());
             self.encode_at_end(dst);
         } else {
             dst.extend_from_slice(&self.encode());
@@ -1123,7 +1345,8 @@ impl Msg {
             | Msg::SendSas
             | Msg::CursorHidden
             | Msg::VirtualDisplayDriverInstall
-            | Msg::GamepadDriverInstall => {}
+            | Msg::GamepadDriverInstall
+            | Msg::WakeDisplay => {}
             Msg::Ping { t_us } | Msg::Pong { t_us } => {
                 w.u64(*t_us);
             }
@@ -1134,7 +1357,8 @@ impl Msg {
                 let switch = if s.private_primary_switch { INFO_PRIVATE_PRIMARY_SWITCH } else { 0 };
                 let touch = if s.multi_touch_supported { INFO_MULTI_TOUCH_SUPPORTED } else { 0 };
                 let mac = if s.host_mac { INFO_HOST_MAC } else { 0 };
-                w.u8(s.fps).u32(s.max_kbps).u8(format | detached | switch | touch | mac);
+                let unlock = if s.can_unlock { INFO_CAN_UNLOCK } else { 0 };
+                w.u8(s.fps).u32(s.max_kbps).u8(format | detached | switch | touch | mac | unlock);
             }
             Msg::Desktop { name } => {
                 w.str(name);
@@ -1308,6 +1532,12 @@ impl Msg {
             Msg::GamepadDriverStatus { status, error } => {
                 w.u8(*status).long_str(error);
             }
+            Msg::UnlockMac { password } => {
+                w.long_str(password);
+            }
+            Msg::UnlockMacResult { status, retry_after_secs } => {
+                w.u8(*status).u16(*retry_after_secs);
+            }
         }
         let len = (w.0.len() - start - 4) as u32;
         w.0[start..start + 4].copy_from_slice(&len.to_be_bytes());
@@ -1369,6 +1599,7 @@ impl Msg {
                     private_primary_switch: f & INFO_PRIVATE_PRIMARY_SWITCH != 0,
                     multi_touch_supported: f & INFO_MULTI_TOUCH_SUPPORTED != 0,
                     host_mac: f & INFO_HOST_MAC != 0,
+                    can_unlock: f & INFO_CAN_UNLOCK != 0,
                 } }
             }
             11 => Msg::Stats(HostStats {
@@ -1556,6 +1787,15 @@ impl Msg {
             },
             92 => Msg::GamepadDriverInstall,
             93 => Msg::GamepadDriverStatus { status: r.u8()?, error: r.long_str()? },
+            96 => Msg::WakeDisplay,
+            97 => {
+                let n = r.u16()? as usize;
+                if n > MAX_UNLOCK_PASSWORD_BYTES {
+                    bail!("unlock password too long: {n} bytes");
+                }
+                Msg::UnlockMac { password: r.text(n)? }
+            }
+            98 => Msg::UnlockMacResult { status: r.u8()?, retry_after_secs: r.u16()? },
             t => bail!("unknown message type {t}"),
         })
     }
@@ -1647,9 +1887,9 @@ mod tests {
             Msg::RequestKeyframe,
             Msg::Ping { t_us: 1 << 40 },
             Msg::Pong { t_us: 7 },
-            Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false, detached_display_supported: true, private_primary_switch: true, multi_touch_supported: true, host_mac: false } },
-            Msg::Info { width: 1920, height: 1080, encoder: "Intel® H.264".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: false } },
-            Msg::Info { width: 3456, height: 2234, encoder: "Apple HEVC".into(), streaming: Streaming { fps: 120, max_kbps: 80_000, can444: true, yuv444: false, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: true } },
+            Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false, detached_display_supported: true, private_primary_switch: true, multi_touch_supported: true, host_mac: false, can_unlock: false } },
+            Msg::Info { width: 1920, height: 1080, encoder: "Intel® H.264".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: false, can_unlock: false } },
+            Msg::Info { width: 3456, height: 2234, encoder: "Apple HEVC".into(), streaming: Streaming { fps: 120, max_kbps: 80_000, can444: true, yuv444: false, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: true, can_unlock: true } },
             Msg::Stats(HostStats { fps: 60, kbps: 19_000, path: 1, host_p95_us: 9_000, rate_kbps: 20_000, size_max_pct: 340, ..Default::default() }),
             Msg::Probe { x: 100, y: 200 },
             Msg::ProbeReply { x: 101, y: 199 },
@@ -1802,6 +2042,7 @@ mod tests {
                 private_primary_switch: false,
                 multi_touch_supported: false,
                 host_mac,
+                can_unlock: false,
             },
         };
         let (pc, mac) = (info(false).encode(), info(true).encode());
@@ -1844,7 +2085,7 @@ mod tests {
             for yuv444 in [false, true] {
                 let info = |detached_display_supported| Msg::Info {
                     width: 640, height: 480, encoder: "h264".into(),
-                    streaming: Streaming { fps: 30, max_kbps: 1000, can444, yuv444, detached_display_supported, private_primary_switch: false, multi_touch_supported: false, host_mac: false },
+                    streaming: Streaming { fps: 30, max_kbps: 1000, can444, yuv444, detached_display_supported, private_primary_switch: false, multi_touch_supported: false, host_mac: false, can_unlock: false },
                 };
                 let legacy = info(false).encode();
                 let mut upgraded = info(true).encode();
@@ -1967,5 +2208,42 @@ mod tests {
         v.push(9);
         assert_eq!(FrameHeader::parse(&v), Some((h, &[9u8][..])));
         assert!(FrameHeader::parse(&v[..4]).is_none());
+    }
+
+    #[test]
+    fn unlock_messages_round_trip_and_redact_debug() {
+        let info = Msg::Info {
+            width: 1280,
+            height: 720,
+            encoder: String::new(),
+            streaming: Streaming { host_mac: true, can_unlock: true, ..Default::default() },
+        };
+        let encoded_info = info.encode();
+        assert_eq!(*encoded_info.last().unwrap(), INFO_HOST_MAC | INFO_CAN_UNLOCK);
+        assert_eq!(Msg::decode(&encoded_info[4..]).unwrap(), info);
+
+        let msgs = [
+            Msg::WakeDisplay,
+            Msg::UnlockMac { password: "S3cr3t!Pass#2026".into() },
+            Msg::UnlockMac { password: "a".repeat(MAX_UNLOCK_PASSWORD_BYTES) },
+            Msg::UnlockMacResult { status: UNLOCK_OK, retry_after_secs: 0 },
+            Msg::UnlockMacResult { status: UNLOCK_RATE_LIMITED, retry_after_secs: 300 },
+            Msg::UnlockMacResult { status: UNLOCK_NOT_ALLOWED, retry_after_secs: 0 },
+        ];
+        for m in msgs {
+            let f = m.encode();
+            assert_eq!(Msg::decode(&f[4..]).unwrap(), m);
+        }
+
+        let secret = "SuperSecretMacPassword!99";
+        let dbg = format!("{:?}", Msg::UnlockMac { password: secret.into() });
+        assert!(dbg.contains("[REDACTED]"), "expected redacted marker in {dbg}");
+        assert!(!dbg.contains(secret), "debug output leaked plaintext password: {dbg}");
+    }
+
+    #[test]
+    fn unlock_mac_rejects_overlong_password() {
+        let too_long = Msg::UnlockMac { password: "x".repeat(MAX_UNLOCK_PASSWORD_BYTES + 1) }.encode();
+        assert!(Msg::decode(&too_long[4..]).is_err());
     }
 }

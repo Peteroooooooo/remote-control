@@ -111,7 +111,27 @@ impl Shared {
         // Local removal, explicit revocation and relay removal all come here.
         // Even an unsaved temporary peer may still be in its approved session.
         self.disconnect_hosted_device(st, id);
+        self.clear_peer_unlock_state(&id);
         Ok(deleted || cancelled)
+    }
+
+    /// Disables auto-unlock and clears any locally saved lock-screen credential
+    /// for `id` when a device is removed, revoked, or forgotten.
+    pub(super) fn clear_peer_unlock_state(&self, id: &EndpointId) {
+        let peer_str = id.to_string();
+        #[cfg(win_mac_desktop)]
+        if !crate::quality::set_auto_unlock_for(&peer_str, false) {
+            log!(
+                "disable auto-unlock preference for {} failed",
+                id.fmt_short()
+            );
+        }
+        if let Err(e) = crate::vault::clear_password(&peer_str) {
+            log!(
+                "clear saved unlock credential for {} failed: {e:#}",
+                id.fmt_short()
+            );
+        }
     }
 
     /// Replaces this computer's guest list on `relay` (its addresses),

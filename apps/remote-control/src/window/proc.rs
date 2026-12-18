@@ -16,7 +16,7 @@ use windows::Win32::{
 use crate::{proto::Msg, theme};
 
 use super::{
-    HAS_FRAME, PICTURE, RESIZE_WAKE, STATE, WM_APP_CURSOR, WM_APP_FULLSCREEN, WM_APP_GAME_MOUSE,
+    CLOSE_REQUESTED, HAS_FRAME, PICTURE, RESIZE_WAKE, STATE, WM_APP_CURSOR, WM_APP_FULLSCREEN, WM_APP_GAME_MOUSE,
     WM_APP_LOCK_KEYS, WM_APP_POINT, active, bump_gamepad_resync, button, captured,
     caption_px, clear_built_cursors, clear_router, clear_window_props, deactivate, fullscreen, game_mouse,
     hand_pointer_in, handle_app_cursor, install_hook, key, lock_keys_pending, mouse_down_outside_picture,
@@ -505,7 +505,12 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARA
             crate::toolbar::refresh();
             crate::quality::follow_window(hwnd);
         }
+        WM_CLOSE => {
+            CLOSE_REQUESTED.store(true, Ordering::Release);
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
         WM_DESTROY => {
+            CLOSE_REQUESTED.store(true, Ordering::Release);
             game_mouse::reset("window closed");
             set_focused(false);
             save_current_window_pref(hwnd);

@@ -120,6 +120,8 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
     let paired;
     #[cfg(win_mac_desktop)]
     let peer_id = device.to_string();
+    #[cfg(win_mac_desktop)]
+    let lock_control;
     {
         // Approval can race a local downgrade or removal. Either revocation
         // already cut this slot, or it must see our registered connection.
@@ -137,7 +139,10 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
             host::track(&conn);
         }
         #[cfg(win_mac_desktop)]
-        host::register_desktop(&conn, &hello, &peer_id);
+        {
+            lock_control = st.settings.lock_control;
+            host::register_desktop(&conn, &hello, &peer_id);
+        }
     }
     // New and reused slots meet here after the final revocation check.
     // The timed wake is desktop-only and runs outside the node lock.
@@ -173,6 +178,7 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, floor: crat
         sh.vdisplay.clone(),
         sh.privacy.clone(),
         allow_privacy,
+        lock_control,
         floor,
     )
     .await;

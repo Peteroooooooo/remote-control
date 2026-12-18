@@ -5,14 +5,14 @@ use super::session::{privacy_rebind, rejoin_for};
 const NO_SAS_SHOWN: Duration = Duration::from_secs(6);
 
 /// The badge and the lines under it for a hint from the host.
-pub(super) fn hint_text(what: u8) -> Option<(&'static str, Vec<(String, String)>)> {
+pub(super) fn hint_text(what: u8) -> Option<(String, Vec<(String, String)>)> {
     use crate::proto::{
         HINT_ELEVATED, HINT_LOCKED, HINT_MAC_PERMISSION, HINT_NO_DISPLAY, HINT_NO_SAS, HINT_RDP, HINT_UAC,
     };
     let row = |k: &str, v: &str| (k.to_string(), v.to_string());
     Some(match what {
         HINT_RDP => (
-            tr("对方正被 Windows 远程桌面 (RDP) 占用", "Remote PC is in a Windows Remote Desktop (RDP) session"),
+            tr("对方正被 Windows 远程桌面 (RDP) 占用", "Remote PC is in a Windows Remote Desktop (RDP) session").into(),
             vec![
                 row(
                     tr("原因", "Reason"),
@@ -31,7 +31,7 @@ pub(super) fn hint_text(what: u8) -> Option<(&'static str, Vec<(String, String)>
             ],
         ),
         HINT_MAC_PERMISSION => (
-            tr("对方的 Mac 还没允许录制屏幕", "The remote Mac has not allowed screen recording yet"),
+            tr("对方的 Mac 还没允许录制屏幕", "The remote Mac has not allowed screen recording yet").into(),
             vec![
                 row(
                     tr("对方操作", "On the Mac"),
@@ -47,7 +47,7 @@ pub(super) fn hint_text(what: u8) -> Option<(&'static str, Vec<(String, String)>
             ],
         ),
         HINT_NO_DISPLAY => (
-            tr("对方没有可用的屏幕", "No display available on remote PC"),
+            tr("对方没有可用的屏幕", "No display available on remote PC").into(),
             vec![
                 row(
                     tr("原因", "Reason"),
@@ -63,7 +63,8 @@ pub(super) fn hint_text(what: u8) -> Option<(&'static str, Vec<(String, String)>
             tr(
                 "对方屏幕上有管理员确认，请对方在自己电脑上核对并操作",
                 "UAC prompt on remote PC — ask them to review and respond on their screen",
-            ),
+            )
+            .into(),
             vec![
                 row(
                     tr("画面", "Display"),
@@ -78,8 +79,69 @@ pub(super) fn hint_text(what: u8) -> Option<(&'static str, Vec<(String, String)>
                 ),
             ],
         ),
+        HINT_LOCKED if !crate::quality::host_platform_known() => (
+            tr(
+                "对方已锁屏，请在对方设备上解锁",
+                "Remote screen is locked. Unlock it on the remote device.",
+            )
+            .into(),
+            vec![row(
+                tr("画面", "Display"),
+                tr("解锁后画面自动回来", "Display returns automatically once unlocked"),
+            )],
+        ),
+        HINT_LOCKED if crate::quality::host_mac() => {
+            if crate::quality::can_unlock() {
+                #[cfg(target_os = "macos")]
+                let (default_badge, tip) = (
+                    tr(
+                        "Mac 已锁屏，可在「会话」菜单中设置自动解锁，或在 Mac 上直接解锁",
+                        "Mac is locked — configure auto-unlock in the Session menu, or unlock directly on the Mac",
+                    ),
+                    tr(
+                        "可在「会话」菜单中配置连接时自动解锁",
+                        "You can set up auto-unlock on connect in the Session menu",
+                    ),
+                );
+                #[cfg(not(target_os = "macos"))]
+                let (default_badge, tip) = (
+                    tr(
+                        "Mac 已锁屏，可在工具栏「更多」中设置自动解锁，或在 Mac 上直接解锁",
+                        "Mac is locked — configure auto-unlock in the More menu, or unlock directly on the Mac",
+                    ),
+                    tr(
+                        "可在工具栏「更多」中配置连接时自动解锁",
+                        "You can set up auto-unlock on connect in the More menu",
+                    ),
+                );
+                let badge =
+                    crate::quality::unlock_status_text().unwrap_or_else(|| default_badge.into());
+                (
+                    badge,
+                    vec![
+                        row(
+                            tr("画面", "Display"),
+                            tr("解锁后画面自动回来", "Display returns automatically once unlocked"),
+                        ),
+                        row(tr("提示", "Tip"), tip),
+                    ],
+                )
+            } else {
+                let badge = crate::quality::unlock_status_text().unwrap_or_else(|| {
+                    tr("Mac 已锁屏，请在这台 Mac 上解锁", "Mac is locked — unlock it on this Mac")
+                        .into()
+                });
+                (
+                    badge,
+                    vec![row(
+                        tr("画面", "Display"),
+                        tr("解锁后画面自动回来", "Display returns automatically once unlocked"),
+                    )],
+                )
+            }
+        }
         HINT_LOCKED => (
-            tr("对方已锁屏，请对方解锁", "Remote PC is locked — ask them to unlock"),
+            tr("对方已锁屏，请对方解锁", "Remote PC is locked — ask them to unlock").into(),
             vec![
                 row(
                     tr("画面", "Display"),
@@ -95,7 +157,7 @@ pub(super) fn hint_text(what: u8) -> Option<(&'static str, Vec<(String, String)>
             ],
         ),
         HINT_NO_SAS => (
-            tr("Ctrl+Alt+Del 没发过去", "Could not send Ctrl+Alt+Del"),
+            tr("Ctrl+Alt+Del 没发过去", "Could not send Ctrl+Alt+Del").into(),
             vec![row(
                 tr("原因", "Reason"),
                 tr(
@@ -105,7 +167,7 @@ pub(super) fn hint_text(what: u8) -> Option<(&'static str, Vec<(String, String)>
             )],
         ),
         HINT_ELEVATED => (
-            tr("当前焦点为管理员窗口，无法远程操作", "Focused window requires administrator privileges"),
+            tr("当前焦点为管理员窗口，无法远程操作", "Focused window requires administrator privileges").into(),
             vec![
                 row(
                     tr("原因", "Reason"),
@@ -209,6 +271,7 @@ pub(super) async fn stats_loop(
     tick.tick().await;
     for t in 1u64.. {
         tick.tick().await;
+        let epoch = crate::view::session_epoch();
         if sh.quit.load(Ordering::Relaxed) || wstate.closed.load(Ordering::Relaxed) {
             return Ok(());
         }
@@ -294,10 +357,18 @@ pub(super) async fn stats_loop(
         } else {
             hint
         };
-        match shown {
-            Some((text, lines)) => toolbar::update(toolbar::Tone::Bad, text.to_string(), [lines, rows].concat(), true),
-            None => toolbar::update(tone, badge, rows, paused),
-        }
+        crate::view::with_session_epoch(epoch, || {
+            if sh.reconnecting.load(Ordering::Relaxed)
+                || sh.quit.load(Ordering::Relaxed)
+                || wstate.closed.load(Ordering::Relaxed)
+            {
+                return;
+            }
+            match shown {
+                Some((text, lines)) => toolbar::update(toolbar::Tone::Bad, text, [lines, rows].concat(), true),
+                None => toolbar::update(tone, badge, rows, paused),
+            }
+        });
         let my_window = net::path_congestion(&conn).map_or(0, |c| c.0 / 1000);
         println!(
             "{t:>4}s {:>3} fps {mbps:>5.1}/{rate_mbps:>4.1} Mbps {} {path_rtt:>5.1} ms | host {host_ms:>5.1} (enc {:>4.1}) net {net_ms:>5.1} local {local_ms:>5.1} = {total:>5.1} ms | decode {decode_ms:>4.1} ms | input {in50:>5.1}/{in95:>5.1} ms | skip {skipped:>4.1}% | size {:>3}/{:>4}% | lost {} keyreq {} resent {}/{} | fec {} rec {} fail {} gap {:.0} ms | own window {my_window} KB",

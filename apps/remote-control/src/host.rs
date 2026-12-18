@@ -513,6 +513,7 @@ pub async fn session(
     vdisplay: Option<VirtualDisplayManager>,
     privacy: crate::privacy::PrivacyController,
     allow_privacy: bool,
+    lock_control: bool,
     floor: crate::cc::Floor,
 ) -> Result<()> {
     let id = conn.stable_id();
@@ -531,6 +532,7 @@ pub async fn session(
         vdisplay.clone(),
         privacy.clone(),
         allow_privacy,
+        lock_control,
         floor,
         &mut disconnect_grace,
         &mut cancelled_prepare,
@@ -864,6 +866,7 @@ async fn stream(
     vdisplay: Option<VirtualDisplayManager>,
     privacy: crate::privacy::PrivacyController,
     allow_privacy: bool,
+    lock_control: bool,
     floor: crate::cc::Floor,
     disconnect_grace: &mut Duration,
     cancelled_prepare: &mut Option<tokio::task::JoinHandle<Result<bool>>>,
@@ -1212,6 +1215,7 @@ async fn stream(
     let (sampled, mut samples) = mpsc::unbounded_channel::<(u64, Option<u64>, Msg)>();
     // Both cursor watchers emit generation-tagged messages without a roster revision.
     let (cursor_tx, mut cursors) = mpsc::unbounded_channel::<(u64, Msg)>();
+    let can_unlock = cfg!(target_os = "macos") && !read_only && allow_privacy && lock_control;
     let no_display_hints = Arc::new(Mutex::new(NoDisplayHints::default()));
     let _ = send.set_priority(100);
     {
@@ -1252,6 +1256,7 @@ async fn stream(
                 { continue; }
                 if let Msg::Info { streaming, .. } = &mut m {
                     streaming.multi_touch_supported = cfg!(windows) && !read_only;
+                    streaming.can_unlock = can_unlock;
                 }
                 if read_only && let Msg::Monitors { list, .. } = &mut m {
                     for screen in list { screen.dpi_min_percent = 0; screen.dpi_max_percent = 0; }
@@ -1268,7 +1273,7 @@ async fn stream(
                     if matches!(m, Msg::Monitors { .. }) { continue; }
                     if no_display_hint || matches!(m, Msg::Hint { what: crate::proto::HINT_LOCKED }) {
                         tx.notify_ctrl();
-                        if send.write_all(&crate::vdisplay::no_display_info().encode()).await.is_err() { break; }
+                        if send.write_all(&crate::vdisplay::no_display_info(can_unlock).encode()).await.is_err() { break; }
                         mac_announced = true;
                         // The placeholder was sent, but the hint may have gone stale during that write.
                         if no_display_hint && no_display_hints.lock().unwrap().discard_if_recovered(&sh.no_display) { continue; }
@@ -1467,6 +1472,7 @@ async fn stream(
         eligible_parent,
         conn,
         allow_privacy,
+        lock_control,
         read_only,
         lock_keys,
         want_windows,
@@ -1846,7 +1852,8 @@ fn mac_input_ready(sh: &PipeShared, generation: u64, revision: Option<u64>) -> b
 fn host_message_allowed(msg: &Msg, read_only: bool, allow_privacy: bool) -> bool {
     match msg {
         Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. } | Msg::VirtualDisplayDriverInstall
-        | Msg::SetMonitorDpi { .. } | Msg::GamepadDriverInstall | Msg::SetPrivacyScreen { .. } => !read_only && allow_privacy,
+        | Msg::SetMonitorDpi { .. } | Msg::GamepadDriverInstall | Msg::SetPrivacyScreen { .. }
+        | Msg::WakeDisplay | Msg::UnlockMac { .. } => !read_only && allow_privacy,
         Msg::Ping { .. } | Msg::RequestKeyframe | Msg::Quality(_) | Msg::Throttle { .. } | Msg::SelectMonitor { .. } => true,
         _ => !read_only,
     }
@@ -1879,6 +1886,7 @@ async fn control_loop(
     eligible_parent: Option<&Connection>,
     conn: &Connection,
     allow_privacy: bool,
+    lock_control: bool,
     read_only: bool,
     lock_keys: bool,
     want_windows: bool,
@@ -2051,6 +2059,10 @@ async fn control_loop(
     let guard_epoch = Instant::now();
     let mut input_guard = crate::input_guard::InputGuard::new();
     let mut batch_verdict = crate::input_guard::InputVerdict::Accept;
+    #[cfg(target_os = "macos")]
+    let unlock_in_flight = Arc::new(AtomicBool::new(false));
+    #[cfg(not(target_os = "macos"))]
+    let _ = lock_control;
     let result = loop {
         let msg = match read_msg(recv).await {
             Ok(m) => m,
@@ -2078,6 +2090,10 @@ async fn control_loop(
                 Msg::SetPrivacyScreen { .. } => Msg::PrivacyScreenState {
                     on: privacy.is_active(), error: error.into(), allowed: false,
                 },
+                Msg::UnlockMac { password } => {
+                    drop(zeroize::Zeroizing::new(password));
+                    Msg::UnlockMacResult { status: crate::proto::UNLOCK_NOT_ALLOWED, retry_after_secs: 0 }
+                }
                 _ => continue,
             };
             let _ = wtx.send(reply);
@@ -2693,6 +2709,54 @@ async fn control_loop(
             }
             Msg::Audio(cfg) => {
                 if let Some(host) = audio_host { host.configure(cfg); }
+            }
+            Msg::WakeDisplay => {
+                #[cfg(target_os = "macos")]
+                {
+                    crate::power::wake_display_now(Duration::from_secs(10));
+                    sh.notify_wake();
+                }
+            }
+            Msg::UnlockMac { password } => {
+                let password = zeroize::Zeroizing::new(password);
+                #[cfg(target_os = "macos")]
+                {
+                    if unlock_in_flight.swap(true, Ordering::AcqRel) {
+                        drop(password);
+                        let _ = wtx.send(Msg::UnlockMacResult {
+                            status: crate::proto::UNLOCK_RATE_LIMITED,
+                            retry_after_secs: 5,
+                        });
+                    } else {
+                        let peer = peer_id.to_owned();
+                        let allowed = !read_only && allow_privacy && lock_control;
+                        let wtx = wtx.clone();
+                        let sh = sh.clone();
+                        let in_flight = unlock_in_flight.clone();
+                        tokio::spawn(async move {
+                            let (status, retry_after_secs) = tokio::task::spawn_blocking(move || {
+                                crate::mac::unlock::try_unlock(&peer, password, allowed)
+                            })
+                            .await
+                            .unwrap_or((crate::proto::UNLOCK_FAILED, 0));
+                            in_flight.store(false, Ordering::Release);
+                            log!("mac unlock result: status={status}, retry_after_secs={retry_after_secs}");
+                            if status == crate::proto::UNLOCK_OK || status == crate::proto::UNLOCK_ALREADY_UNLOCKED {
+                                sh.want_key.store(true, Ordering::Relaxed);
+                                sh.notify_wake();
+                            }
+                            let _ = wtx.send(Msg::UnlockMacResult { status, retry_after_secs });
+                        });
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    drop(password);
+                    let _ = wtx.send(Msg::UnlockMacResult {
+                        status: crate::proto::UNLOCK_NOT_ALLOWED,
+                        retry_after_secs: 0,
+                    });
+                }
             }
             _ => {}
         }

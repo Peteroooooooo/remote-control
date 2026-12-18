@@ -5152,6 +5152,7 @@ dependencies = [
  "rc-viewer",
  "reqwest",
  "rusty-opus",
+ "security-framework",
  "serde",
  "serde_json",
  "sha2",
@@ -5165,6 +5166,7 @@ dependencies = [
  "winresource",
  "x11rb",
  "zbus 6.6.0",
+ "zeroize",
 ]
 
 [[package]]

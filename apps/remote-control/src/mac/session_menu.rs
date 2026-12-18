@@ -171,6 +171,76 @@ pub(super) fn privacy_status(s: PrivacyState) -> PrivacyStatus {
     PrivacyStatus { title, note, enabled: s.input && s.allowed && s.pending.is_none() && !needs_driver, install }
 }
 
+/// Presentation of the "Lock on Disconnect" item in the macOS session menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LockOnDisconnectStatus {
+    pub title: &'static str,
+    pub checked: bool,
+    pub enabled: bool,
+}
+
+pub(super) fn lock_on_disconnect_status(
+    input: bool,
+    allowed: bool,
+    privacy_on: bool,
+    saved: bool,
+) -> LockOnDisconnectStatus {
+    LockOnDisconnectStatus {
+        title: if privacy_on {
+            tr("断开后自动锁屏（隐私屏已强制开启）", "Lock on Disconnect (forced by privacy)")
+        } else {
+            tr("断开后锁屏", "Lock on Disconnect")
+        },
+        checked: privacy_on || saved,
+        enabled: input && allowed && !privacy_on,
+    }
+}
+
+/// Snapshot of the Mac host auto-unlock and wake menu items.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct MacUnlockMenuStatus {
+    pub show_auto_unlock: bool,
+    pub auto_unlock_checked: bool,
+    pub auto_unlock_enabled: bool,
+    pub show_set_password: bool,
+    pub set_password_title: &'static str,
+    pub set_password_enabled: bool,
+    pub show_clear_password: bool,
+    pub clear_password_enabled: bool,
+    pub show_wake_display: bool,
+    pub wake_display_enabled: bool,
+}
+
+pub(super) fn mac_unlock_menu_status(
+    host_mac: bool,
+    privacy_allowed: bool,
+    input: bool,
+    vault_supported: bool,
+    has_saved_password: bool,
+    auto_unlock_pref: bool,
+    can_unlock: bool,
+) -> MacUnlockMenuStatus {
+    let base_visible = host_mac && privacy_allowed;
+    let vault_visible = base_visible && vault_supported;
+    let has_pw = vault_visible && has_saved_password;
+    MacUnlockMenuStatus {
+        show_auto_unlock: vault_visible,
+        auto_unlock_checked: has_pw && auto_unlock_pref,
+        auto_unlock_enabled: vault_visible && input,
+        show_set_password: vault_visible,
+        set_password_title: if has_pw {
+            tr("修改 Mac 锁屏密码…", "Change Mac Lock-Screen Password…")
+        } else {
+            tr("设置 Mac 锁屏密码…", "Set Mac Lock-Screen Password…")
+        },
+        set_password_enabled: vault_visible && input,
+        show_clear_password: has_pw,
+        clear_password_enabled: has_pw && input,
+        show_wake_display: base_visible,
+        wake_display_enabled: base_visible && input && can_unlock,
+    }
+}
+
 // Cap advertised by the Windows vdisplay provider; the wire protocol has no limit field.
 pub(super) const HOST_VDISPLAY_LIMIT: usize = crate::vdisplay::MAX_VIRTUAL_DISPLAYS;
 
@@ -475,5 +545,47 @@ mod tests {
         let rows = pull(0, &ds, &[w(3, 0, "same"), w(4, 1, ""), w(5, 3, "gone"), w(6, 1, "other")], 42);
         assert_eq!(rows.len(), 1);
         assert!(has(&rows, &|a, _, en| matches!(a, Action::Move(6, to, 42) if to == "here") && en));
+    }
+
+    #[test]
+    fn lock_on_disconnect_checked_and_disabled_when_privacy_is_on() {
+        let forced = lock_on_disconnect_status(true, true, true, false);
+        assert!(forced.checked);
+        assert!(!forced.enabled);
+
+        let saved_off = lock_on_disconnect_status(true, true, false, false);
+        assert!(!saved_off.checked);
+        assert!(saved_off.enabled);
+
+        let saved_on = lock_on_disconnect_status(true, true, false, true);
+        assert!(saved_on.checked);
+        assert!(saved_on.enabled);
+
+        let read_only = lock_on_disconnect_status(false, true, false, true);
+        assert!(read_only.checked);
+        assert!(!read_only.enabled);
+    }
+
+    #[test]
+    fn mac_unlock_menu_visibility_and_enablement() {
+        // Hidden for Windows hosts or disallowed peers.
+        let win = mac_unlock_menu_status(false, true, true, true, true, true, true);
+        assert!(!win.show_auto_unlock && !win.show_set_password && !win.show_clear_password && !win.show_wake_display);
+        let denied = mac_unlock_menu_status(true, false, true, true, true, true, true);
+        assert!(!denied.show_auto_unlock && !denied.show_set_password && !denied.show_clear_password && !denied.show_wake_display);
+
+        // Mac host without saved password: auto-unlock unchecked, clear hidden, wake follows can_unlock.
+        let no_pw = mac_unlock_menu_status(true, true, true, true, false, true, false);
+        assert!(no_pw.show_auto_unlock && !no_pw.auto_unlock_checked && no_pw.auto_unlock_enabled);
+        assert!(no_pw.show_set_password && no_pw.set_password_enabled);
+        assert!(!no_pw.show_clear_password && !no_pw.clear_password_enabled);
+        assert!(no_pw.show_wake_display && !no_pw.wake_display_enabled);
+
+        // Mac host with saved password and can_unlock: all shown and enabled.
+        let ready = mac_unlock_menu_status(true, true, true, true, true, true, true);
+        assert!(ready.auto_unlock_checked && ready.auto_unlock_enabled);
+        assert!(ready.show_clear_password && ready.clear_password_enabled);
+        assert!(ready.wake_display_enabled);
+        assert_ne!(no_pw.set_password_title, ready.set_password_title);
     }
 }

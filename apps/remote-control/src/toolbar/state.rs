@@ -328,6 +328,26 @@ pub(super) struct Info {
 
 pub(super) static INFO: Mutex<Info> = Mutex::new(Info { tone: Tone::Fair, badge: String::new(), rows: Vec::new(), hold: false });
 pub(super) static TOOLBAR: AtomicIsize = AtomicIsize::new(0);
+static UNLOCK_PW_CACHE: Mutex<Option<(String, bool)>> = Mutex::new(None);
+
+/// Invalidates the cached `has_unlock_password` lookup so the next `look()` refreshes from vault.
+pub fn invalidate_unlock_cache() {
+    *UNLOCK_PW_CACHE.lock().unwrap() = None;
+}
+
+fn cached_has_unlock_password(peer_id: &str) -> bool {
+    {
+        let guard = UNLOCK_PW_CACHE.lock().unwrap();
+        if let Some((cached_peer, has_pw)) = guard.as_ref()
+            && cached_peer == peer_id
+        {
+            return *has_pw;
+        }
+    }
+    let has_pw = crate::vault::has_password(peer_id);
+    *UNLOCK_PW_CACHE.lock().unwrap() = Some((peer_id.to_owned(), has_pw));
+    has_pw
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Part {
@@ -415,6 +435,14 @@ pub(super) enum MonAction {
     MoreBackFromMacKeys,
     /// Mac host: send `mac_keys::SHORTCUTS[i]`.
     SendMacShortcut(usize),
+    /// Mac host: toggle auto-unlock on connect (or prompt to set password if none saved).
+    ToggleAutoUnlock,
+    /// Mac host: open native Win32 dialog to set or update the saved lock-screen password.
+    SetUnlockPassword,
+    /// Mac host: clear the saved lock-screen password and disable auto-unlock.
+    ClearUnlockPassword,
+    /// Mac host: send `Msg::WakeDisplay` from the no-display card.
+    WakeMacDisplay,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -492,21 +520,40 @@ pub(super) struct Look {
     pub(super) audio_mute_host: bool,
     /// The host is a Mac: its own menus (`mac_host`).
     pub(super) host_mac: bool,
+    /// The Mac host supports remote wake / lock-screen unlock in this session.
+    pub(super) can_unlock: bool,
+    /// Whether the local platform supports encrypted lock-screen password storage.
+    pub(super) vault_supported: bool,
+    /// Whether auto-unlock on connect is enabled for this Mac peer.
+    pub(super) auto_unlock: bool,
+    /// Whether a lock-screen password is saved in the local encrypted vault for this Mac peer.
+    pub(super) has_unlock_password: bool,
 }
 
 pub(super) fn look() -> Look {
-    let i = INFO.lock().unwrap();
-    let badge = if i.badge.is_empty() { tr("正在连接…", "Connecting…").to_string() } else { i.badge.clone() };
+    let (tone, badge, rows, hold) = {
+        let i = INFO.lock().unwrap();
+        let badge = if i.badge.is_empty() { tr("正在连接…", "Connecting…").to_string() } else { i.badge.clone() };
+        (i.tone, badge, i.rows.clone(), i.hold)
+    };
     let input = window::input();
     let (monitor_idx, monitor_list) = window::monitors_list();
     let (vdriver_status, vdriver_error) = window::vdriver_status();
-    let pref = quality::current_device_id().map(|dev| quality::vdisp_pref(&dev)).unwrap_or_default();
+    let dev = quality::current_device_id();
+    let pref = dev.as_deref().and_then(|d| quality::vdisp_pref_or_last_good(d).ok()).unwrap_or_default();
     let remembered_dpi = monitor_list.get(monitor_idx).map(|m| window::active_monitor_dpi(&m.id, &pref)).unwrap_or(0);
+    let host_mac = quality::host_mac();
+    let privacy_allowed = window::privacy_allowed();
+    let vault_supported = crate::vault::supported();
+    let has_unlock_password = host_mac
+        && privacy_allowed
+        && vault_supported
+        && dev.as_deref().is_some_and(cached_has_unlock_password);
     Look {
-        tone: i.tone,
+        tone,
         badge,
-        rows: i.rows.clone(),
-        hold: i.hold,
+        rows,
+        hold,
         input,
         released: input && !window::captured(),
         full: window::fullscreen(),
@@ -521,7 +568,7 @@ pub(super) fn look() -> Look {
         privacy_screen: window::privacy_screen(),
         private_popout_primary: crate::view::private_popout_primary(),
         private_switch: window::can_switch_private(),
-        privacy_allowed: window::privacy_allowed(),
+        privacy_allowed,
         privacy_auto: pref.auto_privacy,
         lock_on_disconnect: pref.lock_on_disconnect,
         remember_vdisplays: pref.remember_vdisplays,
@@ -532,7 +579,11 @@ pub(super) fn look() -> Look {
         no_display: window::no_display(),
         audio_enabled: audio::config::viewer_enabled(),
         audio_mute_host: audio::config::host_muted(),
-        host_mac: quality::host_mac(),
+        host_mac,
+        can_unlock: quality::can_unlock(),
+        vault_supported,
+        auto_unlock: quality::auto_unlock(),
+        has_unlock_password,
     }
 }
 
@@ -586,6 +637,7 @@ pub(super) struct State {
     pub(super) mon_hover: Option<usize>,
     pub(super) mon_hover_since: Option<Instant>,
     pub(super) mon_pressed: Option<usize>,
+    pub(super) mon_pressed_action: Option<MonAction>,
     pub(super) chips: Vec<(Chip, RECT)>,
     pub(super) chip_hover: Option<Chip>,
     pub(super) chip_pressed: Option<Chip>,
@@ -662,6 +714,7 @@ pub(super) fn dismiss_popup_state(s: &mut State) -> bool {
         s.mon_hover = None;
         s.mon_hover_since = None;
         s.mon_pressed = None;
+        s.mon_pressed_action = None;
         s.mon_closing.clear();
     }
     closed

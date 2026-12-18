@@ -1832,7 +1832,9 @@ pub(super) fn paint_mon_layout(
                 let dr = moved(br, dx, dy);
                 let idx = hits_out.len();
                 let hot = !*disabled && st.mon_hover == Some(idx);
-                let down = hot && st.mon_pressed == Some(idx);
+                let down = hot
+                    && st.mon_pressed == Some(idx)
+                    && st.mon_pressed_action.as_ref() == Some(action);
                 let text_col = if glass {
                     match style {
                         BtnStyle::Row => {

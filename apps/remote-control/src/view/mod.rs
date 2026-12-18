@@ -372,6 +372,41 @@ pub fn detach_display(display: String, label: String, private_intent: bool) {
 static OPENING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static HOST_POPOUTS: AtomicBool = AtomicBool::new(false);
 pub(crate) static HOST_PRIVATE_SWITCH: AtomicBool = AtomicBool::new(false);
+static HOST_LOCKED: AtomicBool = AtomicBool::new(false);
+static SESSION_EPOCH: AtomicU64 = AtomicU64::new(0);
+static SESSION_STATE_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn host_locked() -> bool {
+    HOST_LOCKED.load(Ordering::Acquire)
+}
+
+pub(super) fn set_host_locked(on: bool) {
+    HOST_LOCKED.store(on, Ordering::Release);
+}
+
+pub(super) fn bump_session_epoch_with(f: impl FnOnce(u64)) -> u64 {
+    let _guard = SESSION_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let epoch = SESSION_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+    f(epoch);
+    epoch
+}
+
+pub(crate) fn with_session_epoch<R>(epoch: u64, f: impl FnOnce() -> R) -> Option<R> {
+    let _guard = SESSION_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    (SESSION_EPOCH.load(Ordering::Acquire) == epoch).then(f)
+}
+
+pub(crate) fn session_epoch() -> u64 {
+    SESSION_EPOCH.load(Ordering::Acquire)
+}
+
+pub(super) fn reset_ephemeral_lock_state() {
+    set_host_locked(false);
+    crate::quality::reset_session_streaming();
+    crate::quality::set_can_unlock(false);
+    crate::quality::set_unlock_status_text(None);
+    crate::quality::set_host_platform_known(false);
+}
 static CHILD_GRANT: Mutex<Option<String>> = Mutex::new(None);
 static PARENT_GRANT: Mutex<Option<(String, String)>> = Mutex::new(None);
 // A click made before the grant arrives must not use a different session's grant.
@@ -684,7 +719,7 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
     crate::quality::connect(plain_tx.clone());
     crate::quality::set_streaming(
         (2560, 1440),
-        crate::proto::Streaming { fps: 120, max_kbps: 25_000, can444: true, yuv444: false, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: false },
+        crate::proto::Streaming { fps: 120, max_kbps: 25_000, can444: true, yuv444: false, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: false, can_unlock: false },
     );
     let _ = crate::audio::config::start("preview-device");
     crate::audio::config::connect(plain_tx);
@@ -951,6 +986,18 @@ mod tests {
         assert!(!same_popout_issuer(child, &parent_proof, owner.public()));
         assert!(!same_popout_issuer(child, &crate::ident::issue(&unrelated, child), owner.public()));
         assert!(!same_popout_issuer(child, "", owner.public()));
+    }
+
+    #[test]
+    fn session_epoch_gate_rejects_stale_epochs_atomically() {
+        let mut observed = 0u64;
+        let e1 = bump_session_epoch_with(|e| observed = e);
+        assert_eq!(observed, e1);
+        assert_eq!(with_session_epoch(e1, || 42), Some(42));
+        let e2 = bump_session_epoch_with(|e| observed = e);
+        assert_eq!(observed, e2);
+        assert_eq!(with_session_epoch(e1, || 42), None);
+        assert_eq!(with_session_epoch(e2, || 99), Some(99));
     }
 
     #[test]

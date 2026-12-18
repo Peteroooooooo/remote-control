@@ -35,8 +35,38 @@ use rc_proto::{
 use serde::Serialize;
 use tokio::sync::{mpsc, watch};
 
-use crate::control::{StampedMsg, encode_stamped_batch, is_common_input};
+use crate::control::{
+    StampedMsg, encode_next_chunk, is_common_input, zeroize_and_clear_stamped_batch, zeroize_msg, zeroize_string,
+};
 use crate::video_rx::{self, FramePush};
+
+/// A receiver of raw control messages that, however its task ends (finished,
+/// a write error, `abort_all` or `ActiveSession::close`), closes the channel and
+/// wipes every `Msg::UnlockMac` still queued, which plain `Msg` does not on drop.
+struct ZeroizingRx(mpsc::UnboundedReceiver<Msg>);
+
+impl std::ops::Deref for ZeroizingRx {
+    type Target = mpsc::UnboundedReceiver<Msg>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ZeroizingRx {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for ZeroizingRx {
+    fn drop(&mut self) {
+        // Closed first: a later send fails and hands the message back to its sender.
+        self.0.close();
+        while let Ok(mut msg) = self.0.try_recv() {
+            zeroize_msg(&mut msg);
+        }
+    }
+}
 
 /// Callbacks from Rust engine/session into platform UI (Kotlin/Swift) or tests.
 pub trait Callback: Send + Sync + 'static {
@@ -73,6 +103,10 @@ pub trait Callback: Send + Sync + 'static {
     fn on_touch_capability(&self, _token: u64, _supported: bool) {}
     /// The host is a Mac (`Streaming::host_mac`): the viewer shows its Mac controls.
     fn on_host_mac(&self, _token: u64, _mac: bool) {}
+    /// The host supports remote lock-screen wake/unlock (`Streaming::can_unlock`).
+    fn on_can_unlock(&self, _token: u64, _can_unlock: bool) {}
+    /// Result of a `Msg::UnlockMac` attempt (`UNLOCK_*` status and optional retry cooldown in seconds).
+    fn on_unlock_result(&self, _token: u64, _status: u8, _retry_after_secs: u16) {}
     fn on_vdriver_status(&self, session_token: u64, status: i32, error: &str);
     fn on_vdisplay_error(&self, session_token: u64, message: &str);
     fn on_vdisplay_pref(&self, session_token: u64, pref_json: &str);
@@ -231,6 +265,8 @@ pub struct ActiveSession {
     // Set once before a preliminary focus. Its delayed reports may arrive even after
     // the UI abandons the operation, so only a new session re-enables automatic saves.
     suppress_display_save: AtomicBool,
+    /// Peer advertised `INFO_CAN_UNLOCK` on the current connection (reset on reconnect).
+    can_unlock: Arc<AtomicBool>,
     audio_runtime: Arc<crate::audio::AudioRuntime>,
     start_instant: Instant,
     task: tokio::task::JoinHandle<()>,
@@ -290,6 +326,7 @@ impl ActiveSession {
             reported: false,
             failed: false,
         })));
+        let can_unlock = Arc::new(AtomicBool::new(false));
 
         let run = run_session(
             Peer {
@@ -309,13 +346,14 @@ impl ActiveSession {
             initial_display.clone(),
             relay_only,
             ctrl_tx.clone(),
-            ctrl_rx,
+            ZeroizingRx(ctrl_rx),
             clip_rx,
             route_rx,
             cancel.clone(),
             conn_slot.clone(),
             ep_slot.clone(),
             net_change.clone(),
+            can_unlock.clone(),
             cb,
             token,
         );
@@ -342,6 +380,7 @@ impl ActiveSession {
             throttle,
             away,
             suppress_display_save: AtomicBool::new(false),
+            can_unlock,
             audio_runtime,
             start_instant,
             task,
@@ -395,7 +434,9 @@ impl ActiveSession {
                 _ => {}
             }
         }
-        let _ = self.ctrl_tx.send(msg);
+        if let Err(mpsc::error::SendError(mut msg)) = self.ctrl_tx.send(msg) {
+            zeroize_msg(&mut msg);
+        }
     }
 
     pub fn set_relay_only(&self, relay_only: bool) {
@@ -439,6 +480,30 @@ impl ActiveSession {
         let ms = self.start_instant.elapsed().as_millis() as u32;
         let _ = self.ctrl_tx.send(Msg::InputTick { ms });
         let _ = self.ctrl_tx.send(msg);
+    }
+
+    pub fn send_wake_display(&self) -> bool {
+        if !self.can_unlock.load(Ordering::Acquire) {
+            return false;
+        }
+        self.ctrl_tx.send(Msg::WakeDisplay).is_ok()
+    }
+
+    pub fn send_unlock_mac(&self, mut password: String) -> bool {
+        if !self.can_unlock.load(Ordering::Acquire)
+            || password.is_empty()
+            || password.len() > rc_proto::proto::MAX_UNLOCK_PASSWORD_BYTES
+        {
+            zeroize_string(&mut password);
+            return false;
+        }
+        match self.ctrl_tx.send(Msg::UnlockMac { password }) {
+            Ok(()) => true,
+            Err(mpsc::error::SendError(mut msg)) => {
+                zeroize_msg(&mut msg);
+                false
+            }
+        }
     }
 
     pub fn close(self) {
@@ -1117,9 +1182,17 @@ impl Drop for FrameQueueCloseGuard {
     }
 }
 
+/// Whitelist of low-priority auxiliary messages permitted on `STREAM_AUX`.
+/// Control-plane state messages (`Info`, `Hint`, `UnlockMacResult`, etc.) must
+/// arrive only on the primary control stream.
+fn is_aux_msg(msg: &Msg) -> bool {
+    matches!(msg, Msg::AppIcon { .. } | Msg::WindowThumb { .. })
+}
+
 /// The host's one-way streams, each opened with its kind: clipboard transfers
-/// (`STREAM_CLIPBOARD`), lossless audio (`STREAM_AUDIO`), or messages kept off
-/// the control stream (`STREAM_AUX`). Only the control reader signals liveness.
+/// (`STREAM_CLIPBOARD`), lossless audio (`STREAM_AUDIO`), or low-priority
+/// window icons/thumbnails (`STREAM_AUX`), isolated from control state.
+/// Only the control reader signals liveness.
 async fn accept_uni_loop(
     conn: Connection,
     audio_tx: std::sync::mpsc::Sender<crate::audio::AudioPacket>,
@@ -1145,7 +1218,7 @@ async fn accept_uni_loop(
                 STREAM_AUDIO => crate::audio::recv_lossless_stream(recv, audio_tx).await,
                 STREAM_AUX => {
                     while let Ok(msg) = read_msg(&mut recv).await {
-                        if !matches!(msg, Msg::AppIcon { .. } | Msg::WindowThumb { .. }) {
+                        if !is_aux_msg(&msg) {
                             tracing::warn!("unexpected message on auxiliary stream");
                             break;
                         }
@@ -1174,19 +1247,47 @@ fn spawn_conn_tasks(
     cb: &Arc<dyn Callback>,
     token: u64,
 ) -> ConnTasks {
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Msg>();
+    let (out_tx, out_rx) = mpsc::unbounded_channel::<Msg>();
+    // Wrapped before the task is spawned: aborted even before its first poll, it still wipes.
+    let mut out_rx = ZeroizingRx(out_rx);
     let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<Msg>();
     let (aux_in_tx, aux_rx) = mpsc::unbounded_channel::<Msg>();
     let clip = Arc::new(crate::clipboard::ClipSession::new(conn.clone(), out_tx.clone()));
 
     let writer = tokio::spawn(async move {
-        let mut batch = Vec::with_capacity(16);
+        struct RawBatchGuard(Vec<Msg>);
+        impl Drop for RawBatchGuard {
+            fn drop(&mut self) {
+                self.0.iter_mut().for_each(zeroize_msg);
+                self.0.clear();
+            }
+        }
+        struct StampedBatchGuard(Vec<StampedMsg>);
+        impl Drop for StampedBatchGuard {
+            fn drop(&mut self) {
+                zeroize_and_clear_stamped_batch(&mut self.0);
+            }
+        }
+
+        let mut raw_batch = RawBatchGuard(Vec::with_capacity(16));
+        let mut batch = StampedBatchGuard(Vec::with_capacity(16));
         let mut wire = Vec::with_capacity(256);
         // Mobile already enqueues InputTick; batch only ready messages, without retiming them.
-        while out_rx.recv_many(&mut batch, 16).await > 0 {
-            wire.clear();
-            encode_stamped_batch(&mut wire, batch.drain(..).map(StampedMsg::plain));
-            if send.write_all(&wire).await.is_err() {
+        while out_rx.recv_many(&mut raw_batch.0, 16).await > 0 {
+            batch.0.extend(raw_batch.0.drain(..).map(StampedMsg::plain));
+            let mut cursor = 0usize;
+            let mut last_tick: Option<u32> = None;
+            let mut write_err = false;
+            while let Some(chunk) = encode_next_chunk(&mut wire, &mut batch.0, &mut cursor, &mut last_tick) {
+                let res = send.write_all(chunk.as_slice()).await;
+                drop(chunk);
+                if res.is_err() {
+                    write_err = true;
+                    break;
+                }
+            }
+            zeroize_and_clear_stamped_batch(&mut batch.0);
+            if write_err {
                 break;
             }
         }
@@ -1304,13 +1405,14 @@ async fn run_session(
     initial_display: DisplaySelection,
     initial_relay_only: bool,
     ctrl_tx: mpsc::UnboundedSender<Msg>,
-    mut ctrl_rx: mpsc::UnboundedReceiver<Msg>,
+    mut ctrl_rx: ZeroizingRx,
     mut clip_rx: mpsc::UnboundedReceiver<(u8, Vec<u8>)>,
     mut route_rx: mpsc::UnboundedReceiver<bool>,
     cancel: Arc<AtomicBool>,
     conn_slot: Arc<Mutex<Option<Connection>>>,
     ep_slot: Arc<Mutex<Option<Endpoint>>>,
     net_change: Arc<tokio::sync::Notify>,
+    can_unlock: Arc<AtomicBool>,
     cb: Arc<dyn Callback>,
     token: u64,
 ) {
@@ -1437,13 +1539,14 @@ async fn run_session(
     let mut paused = false;
     let mut hint = HINT_NONE;
     let mut rejoin_since: Option<Instant> = None;
+    let mut aux_open = true;
     let silence = tokio::time::sleep_until(last_heard + silence_limit(live, consent));
     tokio::pin!(silence);
 
     loop {
         enum LoopEvent {
             Inbound(Option<Msg>),
-            Aux(Msg),
+            Aux(Option<Msg>),
             Outbound(Option<Msg>),
             Clipboard(Option<(u8, Vec<u8>)>),
             SwitchRoute(Option<bool>),
@@ -1459,7 +1562,7 @@ async fn run_session(
         }
         let ev = tokio::select! {
             m = tasks.inbound_rx.recv() => LoopEvent::Inbound(m),
-            Some(m) = tasks.aux_rx.recv() => LoopEvent::Aux(m),
+            m = tasks.aux_rx.recv(), if aux_open => LoopEvent::Aux(m),
             m = ctrl_rx.recv() => LoopEvent::Outbound(m),
             c = clip_rx.recv() => LoopEvent::Clipboard(c),
             r = route_rx.recv() => LoopEvent::SwitchRoute(r),
@@ -1482,7 +1585,30 @@ async fn run_session(
         let mut lost: Option<Rejoin> = None;
         let mut fresh = None;
         match ev {
+            LoopEvent::Aux(None) => {
+                aux_open = false;
+            }
+            LoopEvent::Aux(Some(msg)) => match msg {
+                Msg::AppIcon { app_key, png } => {
+                    if !png.is_empty() {
+                        cb.on_app_icon(token, &app_key, &png);
+                    }
+                }
+                Msg::WindowThumb { hwnd, png } => {
+                    if !png.is_empty() {
+                        cb.on_window_thumb(token, hwnd, &png);
+                    }
+                }
+                _ => {}
+            },
             LoopEvent::Outbound(Some(Msg::TouchFrame(_))) if !touch_supported => {}
+            LoopEvent::Outbound(Some(Msg::WakeDisplay))
+                if !can_unlock.load(Ordering::Acquire) => {}
+            LoopEvent::Outbound(Some(Msg::UnlockMac { mut password }))
+                if !can_unlock.load(Ordering::Acquire) =>
+            {
+                zeroize_string(&mut password);
+            }
             LoopEvent::Outbound(Some(Msg::Throttle { .. })) => {
                 sync_viewer_lifecycle(&peer.throttle, &tasks.out_tx);
             }
@@ -1492,7 +1618,9 @@ async fn run_session(
                     if *dpi_percent != 0 && !steps.contains(dpi_percent) { continue; }
                     (peer.vdisplay.save_monitor_dpi)(monitor_id, *dpi_percent);
                 }
-                let _ = tasks.out_tx.send(msg);
+                if let Err(mpsc::error::SendError(mut msg)) = tasks.out_tx.send(msg) {
+                    zeroize_msg(&mut msg);
+                }
             }
             LoopEvent::Outbound(None) => break,
             LoopEvent::Clipboard(Some((format, data))) => {
@@ -1544,8 +1672,14 @@ async fn run_session(
 
                 // Manual route switches don't emit "connecting". Don't keep the previous
                 // host hint during the switch or on a fresh link that never sends one.
+                if hint != HINT_NONE {
+                    hint = HINT_NONE;
+                    cb.on_hint(token, HINT_NONE as i32, hint_text(HINT_NONE));
+                }
                 cb.on_relative_mouse(token, false);
                 cb.on_touch_capability(token, false);
+                can_unlock.store(false, Ordering::Release);
+                cb.on_can_unlock(token, false);
                 tasks.abort_all();
                 reset_takeover_ui(cb.as_ref(), token, &mut hint);
                 conn.close(0u32.into(), b"route");
@@ -1620,7 +1754,7 @@ async fn run_session(
                     conn.close(0u32.into(), b"stream ended");
                 }
             }
-            LoopEvent::Inbound(Some(msg)) | LoopEvent::Aux(msg) => match msg {
+            LoopEvent::Inbound(Some(msg)) => match msg {
                 Msg::Hint { what: HINT_NO_DISPLAY } if fail_pending_display(&initial_display) => {
                     tasks.abort_all();
                     conn.close(0u32.into(), b"display unavailable");
@@ -1644,6 +1778,8 @@ async fn run_session(
                     touch_supported = s.multi_touch_supported;
                     cb.on_touch_capability(token, touch_supported);
                     cb.on_host_mac(token, s.host_mac);
+                    can_unlock.store(s.can_unlock, Ordering::Release);
+                    cb.on_can_unlock(token, s.can_unlock);
                     cb.on_stream_info(token, width as i32, height as i32, &encoder, s.fps as i32, s.max_kbps as i32);
                     live = true;
                     consent = false;
@@ -1814,6 +1950,9 @@ async fn run_session(
                 Msg::PrivacyScreenState { on, error, allowed } => {
                     cb.on_privacy_screen_state(token, on, &error, allowed);
                 }
+                Msg::UnlockMacResult { status, retry_after_secs } => {
+                    cb.on_unlock_result(token, status, retry_after_secs);
+                }
                 Msg::HostAudioState { volume, muted } => {
                     (peer.audio.on_host_audio_state)(volume, muted);
                 }
@@ -1848,6 +1987,8 @@ async fn run_session(
         }
 
         if let Some(why) = lost {
+            can_unlock.store(false, Ordering::Release);
+            cb.on_can_unlock(token, false);
             tasks.abort_all();
             // Do not reuse a token and frame queue while that token is still proving
             // the initial display on the original connection.
@@ -1921,6 +2062,7 @@ async fn run_session(
         peer.audio.runtime.request_reset();
         while clip_rx.try_recv().is_ok() {}
         tasks = spawn_conn_tasks(&conn, new_send, new_recv, &ctrl_tx, &frame_q, &audio_tx, &peer.away, &cb, token);
+        aux_open = true;
         flush_takeover_ctrl(&mut ctrl_rx, &peer, &tasks.out_tx, &cb, token);
         last_heard = tokio::time::Instant::now();
         live = false;
@@ -1931,6 +2073,7 @@ async fn run_session(
         // ask its user first).
         connected_notified = false;
         touch_supported = false;
+        can_unlock.store(false, Ordering::Release);
     }
 
     if !cancel.load(Ordering::Relaxed) {
@@ -2006,7 +2149,10 @@ fn flush_takeover_ctrl(
                 pending_select_monitor = Some(index);
             }
             Msg::RequestKeyframe => resync_keyframe = true,
-            Msg::Throttle { .. } => {}
+            Msg::Throttle { .. } | Msg::WakeDisplay | Msg::SetPrivacyScreen { .. } => {}
+            Msg::UnlockMac { mut password } => {
+                zeroize_string(&mut password);
+            }
             other => {
                 let _ = out_tx.send(other);
             }
@@ -2362,6 +2508,22 @@ mod tests {
     }
 
     #[test]
+    fn zeroizing_rx_passes_messages_through_and_closes_on_drop() {
+        let (tx, rx) = mpsc::unbounded_channel::<Msg>();
+        let mut rx = ZeroizingRx(rx);
+        tx.send(Msg::Ping { t_us: 1 }).unwrap();
+        assert_eq!(rx.try_recv().unwrap(), Msg::Ping { t_us: 1 });
+        tx.send(Msg::UnlockMac { password: "queued".into() }).unwrap();
+        drop(rx);
+        // A send after the drop hands the password back to its sender to wipe.
+        let Err(mpsc::error::SendError(mut late)) = tx.send(Msg::UnlockMac { password: "late".into() }) else {
+            panic!("the channel must be closed");
+        };
+        zeroize_msg(&mut late);
+        assert_eq!(late, Msg::UnlockMac { password: String::new() });
+    }
+
+    #[test]
     fn rejoin_backoff_is_short_and_bounded() {
         let ms: Vec<u128> = (1..=6).map(|t| rejoin_backoff(t).as_millis()).collect();
         assert_eq!(ms, [500, 1000, 2000, 2000, 2000, 2000]);
@@ -2707,6 +2869,9 @@ mod tests {
         ctrl_tx.send(Msg::VirtualDisplayCreate { width: 1920, height: 1080, hz: 60, dpi_percent: 100, auto: false }).unwrap();
         ctrl_tx.send(Msg::VirtualDisplayDriverInstall).unwrap();
         ctrl_tx.send(Msg::SetMonitorDpi { monitor_id: "screen".into(), dpi_percent: 150 }).unwrap();
+        ctrl_tx.send(Msg::WakeDisplay).unwrap();
+        ctrl_tx.send(Msg::SetPrivacyScreen { on: true }).unwrap();
+        ctrl_tx.send(Msg::UnlockMac { password: "secret-password".into() }).unwrap();
         ctrl_tx.send(Msg::Audio(AudioCfg::default())).unwrap();
         ctrl_tx.send(Msg::Quality(quality.clone())).unwrap();
         ctrl_tx.send(Msg::WatchWindows { mode: 1 }).unwrap();
@@ -2734,7 +2899,7 @@ mod tests {
         while let Ok(m) = out_rx.try_recv() {
             sent.push(m);
         }
-        assert!(!sent.iter().any(|m| matches!(m, Msg::MouseDelta { .. } | Msg::MouseButton { .. } | Msg::Key { .. } | Msg::TextInput { .. } | Msg::InputTick { .. } | Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayDriverInstall | Msg::SetMonitorDpi { .. })));
+        assert!(!sent.iter().any(|m| matches!(m, Msg::MouseDelta { .. } | Msg::MouseButton { .. } | Msg::Key { .. } | Msg::TextInput { .. } | Msg::InputTick { .. } | Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayDriverInstall | Msg::SetMonitorDpi { .. } | Msg::WakeDisplay | Msg::SetPrivacyScreen { .. } | Msg::UnlockMac { .. })));
         assert!(!sent.iter().any(|m| matches!(m, Msg::ReleaseAll)));
         assert!(sent.iter().any(|m| matches!(m, Msg::Audio(a) if a.channels == 1 && a.host_volume == 55)));
         assert!(sent.iter().any(|m| matches!(m, Msg::Quality(q) if q.short == 1080)));

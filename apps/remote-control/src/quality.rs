@@ -13,7 +13,14 @@
 //! frame rate is that screen's refresh rate (at most `AUTO_FPS_MAX`); the
 //! host sends no more frames than its own screen shows.
 
-use std::{collections::BTreeMap, path::PathBuf, sync::Mutex};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use tokio::sync::mpsc::UnboundedSender;
 #[cfg(windows)]
@@ -113,6 +120,10 @@ struct State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+static HOST_PLATFORM_KNOWN: AtomicBool = AtomicBool::new(false);
+static CAN_UNLOCK: AtomicBool = AtomicBool::new(false);
+static UNLOCK_STATUS: Mutex<Option<String>> = Mutex::new(None);
+static AUTO_UNLOCK_SESSION_DISABLED: Mutex<Option<String>> = Mutex::new(None);
 
 impl Choice {
     /// The frame rate to ask for on `screen`.
@@ -248,6 +259,11 @@ pub fn start(device: &str, fps: Option<u8>, mbps: Option<f64>) {
     }
     let screen = screen_at_pointer();
     log!("picture: {choice:?} on a {}x{} screen at {} Hz", screen.size.0, screen.size.1, screen.hz);
+    HOST_PLATFORM_KNOWN.store(false, Ordering::Release);
+    CAN_UNLOCK.store(false, Ordering::Release);
+    *UNLOCK_STATUS.lock().unwrap() = None;
+    *AUTO_UNLOCK_SESSION_DISABLED.lock().unwrap() = None;
+    *vdisp_pref_cache().lock().unwrap() = None;
     *STATE.lock().unwrap() =
         Some(State { device: device.to_string(), choice, save, screen, ctrl: None, line: None, streaming: None });
 }
@@ -348,6 +364,7 @@ pub struct VdisplayPref {
     pub remembered_vdisplays: Vec<VdisplaySpec>,
     pub monitor_dpi: BTreeMap<String, u16>,
     pub remember_monitor_dpi: bool,
+    pub auto_unlock: bool,
 }
 
 impl Default for VdisplayPref {
@@ -365,6 +382,7 @@ impl Default for VdisplayPref {
             remembered_vdisplays: Vec::new(),
             monitor_dpi: BTreeMap::new(),
             remember_monitor_dpi: false,
+            auto_unlock: false,
         }
     }
 }
@@ -404,7 +422,7 @@ fn format_vdisp_pref_line(device: &str, p: &VdisplayPref) -> String {
     let remembered = format_remembered_vdisplays(&p.remembered_vdisplays);
     let dpi = serde_json::to_string(&p.monitor_dpi).expect("string keys and integer values");
     format!(
-        "{device}\t{clean_id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{remembered}\t{dpi}\t{}",
+        "{device}\t{clean_id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{remembered}\t{dpi}\t{}\t{}",
         p.has_auto as u8,
         p.auto_mode as u8,
         p.custom_w,
@@ -414,6 +432,7 @@ fn format_vdisp_pref_line(device: &str, p: &VdisplayPref) -> String {
         p.lock_on_disconnect as u8,
         p.remember_vdisplays as u8,
         p.remember_monitor_dpi as u8,
+        p.auto_unlock as u8,
     )
 }
 
@@ -441,41 +460,169 @@ fn parse_vdisp_pref_line(line: &str) -> Option<(&str, VdisplayPref)> {
             remembered_vdisplays: f.get(10).map(|s| parse_remembered_vdisplays(s)).unwrap_or_default(),
             monitor_dpi: f.get(11).and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default(),
             remember_monitor_dpi: f.get(12).is_some_and(|s| *s == "1"),
+            auto_unlock: f.get(13).is_some_and(|s| *s == "1"),
         },
     ))
 }
 
-pub fn vdisp_pref(device: &str) -> VdisplayPref {
-    let Ok(text) = std::fs::read_to_string(vdisp_pref_path()) else {
-        return VdisplayPref::default();
-    };
+const VDISP_PREF_RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+type FileFingerprint = (std::time::SystemTime, u64);
+
+struct VdispPrefCache {
+    path: PathBuf,
+    entries: Result<HashMap<String, VdisplayPref>, ()>,
+    last_good: Option<HashMap<String, VdisplayPref>>,
+    fingerprint: Option<FileFingerprint>,
+    checked_at: std::time::Instant,
+}
+
+static VDISP_PREF_CACHE: OnceLock<Mutex<Option<VdispPrefCache>>> = OnceLock::new();
+
+fn vdisp_pref_cache() -> &'static Mutex<Option<VdispPrefCache>> {
+    VDISP_PREF_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn parse_vdisp_pref_map(text: &str) -> HashMap<String, VdisplayPref> {
     text.lines()
         .filter_map(parse_vdisp_pref_line)
-        .find(|(d, _)| *d == device)
-        .map(|(_, p)| p)
-        .unwrap_or_default()
+        .map(|(d, p)| (d.to_string(), p))
+        .collect()
+}
+
+enum MetadataProbe {
+    Present(FileFingerprint),
+    NotFound,
+    Error,
+}
+
+fn probe_vdisp_pref_metadata(path: &std::path::Path) -> MetadataProbe {
+    match std::fs::metadata(path) {
+        Ok(meta) => match meta.modified() {
+            Ok(mtime) => MetadataProbe::Present((mtime, meta.len())),
+            Err(_) => MetadataProbe::Error,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => MetadataProbe::NotFound,
+        Err(_) => MetadataProbe::Error,
+    }
+}
+
+fn read_vdisp_pref_from_disk(
+    path: &std::path::Path,
+) -> (Result<HashMap<String, VdisplayPref>, ()>, Option<FileFingerprint>) {
+    use std::io::Read;
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Ok(HashMap::new()), None),
+        Err(_) => return (Err(()), None),
+    };
+    let fp = file
+        .metadata()
+        .ok()
+        .and_then(|meta| meta.modified().ok().map(|mtime| (mtime, meta.len())));
+    let mut text = String::new();
+    match file.read_to_string(&mut text) {
+        Ok(_) => (Ok(parse_vdisp_pref_map(&text)), fp),
+        Err(_) => (Err(()), None),
+    }
+}
+
+fn try_vdisp_pref_at(path: PathBuf, device: &str) -> Result<VdisplayPref, ()> {
+    let now = std::time::Instant::now();
+    {
+        let mut guard = vdisp_pref_cache().lock().unwrap();
+        if let Some(cache) = guard.as_mut()
+            && cache.path == path
+        {
+            if now.duration_since(cache.checked_at) < VDISP_PREF_RECHECK_INTERVAL {
+                return cache
+                    .entries
+                    .as_ref()
+                    .map(|m| m.get(device).cloned().unwrap_or_default())
+                    .map_err(|_| ());
+            }
+            if cache.entries.is_ok() {
+                match probe_vdisp_pref_metadata(&path) {
+                    MetadataProbe::Present(fp) if cache.fingerprint == Some(fp) => {
+                        cache.checked_at = now;
+                        return cache
+                            .entries
+                            .as_ref()
+                            .map(|m| m.get(device).cloned().unwrap_or_default())
+                            .map_err(|_| ());
+                    }
+                    MetadataProbe::NotFound if cache.fingerprint.is_none() => {
+                        cache.checked_at = now;
+                        return cache
+                            .entries
+                            .as_ref()
+                            .map(|m| m.get(device).cloned().unwrap_or_default())
+                            .map_err(|_| ());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let (entries, fingerprint) = read_vdisp_pref_from_disk(&path);
+    let result = entries
+        .as_ref()
+        .map(|m| m.get(device).cloned().unwrap_or_default())
+        .map_err(|_| ());
+    let mut guard = vdisp_pref_cache().lock().unwrap();
+    let prev_last_good = guard
+        .as_mut()
+        .filter(|c| c.path == path)
+        .and_then(|c| c.last_good.take());
+    let last_good = match &entries {
+        Ok(map) => Some(map.clone()),
+        Err(()) => prev_last_good,
+    };
+    *guard = Some(VdispPrefCache {
+        path,
+        entries,
+        last_good,
+        fingerprint,
+        checked_at: std::time::Instant::now(),
+    });
+    result
+}
+
+pub(crate) fn try_vdisp_pref(device: &str) -> Result<VdisplayPref, ()> {
+    try_vdisp_pref_at(vdisp_pref_path(), device)
+}
+
+pub fn vdisp_pref(device: &str) -> VdisplayPref {
+    try_vdisp_pref(device).unwrap_or_default()
 }
 
 pub fn current_device_id() -> Option<String> {
     STATE.lock().unwrap().as_ref().map(|s| s.device.clone())
 }
 
-pub fn save_vdisp_pref(device: &str, f: impl FnOnce(&mut VdisplayPref)) {
+fn try_save_vdisp_pref(device: &str, f: impl FnOnce(&mut VdisplayPref)) -> bool {
     if cfg!(feature = "preview") {
-        return;
+        return true;
     }
     let path = vdisp_pref_path();
-    let _ = crate::store::update_locked(&path, |current| {
+    let mut read_failed = false;
+    let mut saved_entries: Option<HashMap<String, VdisplayPref>> = None;
+    let res = crate::store::update_locked(&path, |current| {
+        if current.is_none()
+            && let Err(e) = std::fs::read_to_string(&path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            log!("vdisplay pref read failed ({}): {e}", path.display());
+            read_failed = true;
+            return None;
+        }
         let text = current.unwrap_or_default();
-        let mut p = text
-            .lines()
-            .filter_map(parse_vdisp_pref_line)
-            .find(|(d, _)| *d == device)
-            .map(|(_, p)| p)
-            .unwrap_or_default();
+        let mut entries = parse_vdisp_pref_map(&text);
+        let mut p = entries.get(device).cloned().unwrap_or_default();
         let before = p.clone();
         f(&mut p);
         if p == before {
+            saved_entries = Some(entries);
             return None;
         }
         let mut out: String = text
@@ -484,8 +631,32 @@ pub fn save_vdisp_pref(device: &str, f: impl FnOnce(&mut VdisplayPref)) {
             .map(|l| format!("{l}\n"))
             .collect();
         out += &format!("{}\n", format_vdisp_pref_line(device, &p));
+        entries.insert(device.to_string(), p);
+        saved_entries = Some(entries);
         Some(out.into_bytes())
     });
+    if let Err(e) = &res {
+        log!("vdisplay pref save failed ({}): {e:#}", path.display());
+    }
+    let ok = res.is_ok() && !read_failed;
+    if ok && let Some(entries) = saved_entries {
+        let fingerprint = match probe_vdisp_pref_metadata(&path) {
+            MetadataProbe::Present(fp) => Some(fp),
+            _ => None,
+        };
+        *vdisp_pref_cache().lock().unwrap() = Some(VdispPrefCache {
+            path,
+            last_good: Some(entries.clone()),
+            entries: Ok(entries),
+            fingerprint,
+            checked_at: std::time::Instant::now(),
+        });
+    }
+    ok
+}
+
+pub fn save_vdisp_pref(device: &str, f: impl FnOnce(&mut VdisplayPref)) {
+    let _ = try_save_vdisp_pref(device, f);
 }
 
 fn vdisplay_hello_mode(pref: &VdisplayPref) -> u8 {
@@ -498,8 +669,36 @@ fn vdisplay_hello_mode(pref: &VdisplayPref) -> u8 {
     }
 }
 
+/// `device`'s preference, or, when the file cannot be read now, the last snapshot
+/// read from the same file: a transient read error must not drop a restore or a
+/// sync. `Err` only when the read fails and nothing was ever read from that file.
+/// Silent: menus ask on every refresh.
+fn vdisp_pref_or_last_good_at(path: PathBuf, device: &str) -> Result<VdisplayPref, ()> {
+    try_vdisp_pref_at(path.clone(), device).or_else(|()| {
+        vdisp_pref_cache()
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|c| c.path == path)
+            .and_then(|c| c.last_good.as_ref())
+            .map(|m| m.get(device).cloned().unwrap_or_default())
+            .ok_or(())
+    })
+}
+
+pub(crate) fn vdisp_pref_or_last_good(device: &str) -> Result<VdisplayPref, ()> {
+    vdisp_pref_or_last_good_at(vdisp_pref_path(), device)
+}
+
+fn vdisp_pref_for_hello_at(path: PathBuf, device: &str) -> VdisplayPref {
+    vdisp_pref_or_last_good_at(path, device).unwrap_or_else(|()| {
+        log!("vdisplay pref read failed for {device} with no last_good snapshot; falling back to defaults");
+        VdisplayPref::default()
+    })
+}
+
 pub fn build_vdisp_hello(device: &str, read_only: bool) -> VdisplayHello {
-    let pref = vdisp_pref(device);
+    let pref = vdisp_pref_for_hello_at(vdisp_pref_path(), device);
     let follow = follow_vdisplay_spec();
     let custom = VdisplaySpec {
         width: pref.custom_w,
@@ -518,32 +717,127 @@ pub fn build_vdisp_hello(device: &str, read_only: bool) -> VdisplayHello {
     }
 }
 
+pub fn try_auto_privacy() -> Option<bool> {
+    let dev = current_device_id()?;
+    try_vdisp_pref(&dev).ok().map(|p| p.auto_privacy)
+}
+
 pub fn toggle_auto_privacy() -> bool {
     let Some(dev) = current_device_id() else {
         return false;
     };
-    let mut next = false;
-    save_vdisp_pref(&dev, |p| {
+    let cur = try_auto_privacy().unwrap_or(false);
+    let mut next = cur;
+    if try_save_vdisp_pref(&dev, |p| {
         p.auto_privacy = !p.auto_privacy;
         next = p.auto_privacy;
-    });
-    next
+    }) {
+        next
+    } else {
+        log!("vdisplay pref: failed to persist auto_privacy toggle for {dev}; keeping {cur}");
+        cur
+    }
 }
 
+/// The saved lock-on-disconnect choice for the current device (the last one read
+/// when the file cannot be read now); `None` without a device or any good read.
+pub fn lock_on_disconnect_or_last_good() -> Option<bool> {
+    let dev = current_device_id()?;
+    vdisp_pref_or_last_good(&dev).ok().map(|p| p.lock_on_disconnect)
+}
+
+#[cfg(target_os = "macos")]
 pub fn lock_on_disconnect() -> bool {
-    current_device_id().is_some_and(|dev| vdisp_pref(&dev).lock_on_disconnect)
+    lock_on_disconnect_or_last_good().unwrap_or(false)
 }
 
-pub fn toggle_lock_on_disconnect() -> bool {
+/// What toggling a saved preference did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefToggle {
+    /// Saved; the new value.
+    Saved(bool),
+    /// Nothing to toggle: no current device, or a preview build that saves nothing.
+    Unchanged,
+    /// The preference file could not be written.
+    Failed,
+}
+
+pub fn toggle_lock_on_disconnect() -> PrefToggle {
+    let Some(dev) = current_device_id() else {
+        return PrefToggle::Unchanged;
+    };
+    let mut next = None;
+    let saved = try_save_vdisp_pref(&dev, |p| {
+        p.lock_on_disconnect = !p.lock_on_disconnect;
+        next = Some(p.lock_on_disconnect);
+    });
+    let toggle = pref_toggle(saved, next);
+    if toggle == PrefToggle::Failed {
+        log!("vdisplay pref: failed to persist lock_on_disconnect toggle for {dev}");
+    }
+    toggle
+}
+
+/// `saved` from `try_save_vdisp_pref`; `next` the value its update set, if it ran
+/// (a preview build reports success without running it).
+fn pref_toggle(saved: bool, next: Option<bool>) -> PrefToggle {
+    match (saved, next) {
+        (false, _) => PrefToggle::Failed,
+        (true, Some(on)) => PrefToggle::Saved(on),
+        (true, None) => PrefToggle::Unchanged,
+    }
+}
+
+pub fn auto_unlock() -> bool {
     let Some(dev) = current_device_id() else {
         return false;
     };
-    let mut next = false;
-    save_vdisp_pref(&dev, |p| {
-        p.lock_on_disconnect = !p.lock_on_disconnect;
-        next = p.lock_on_disconnect;
-    });
-    next
+    if AUTO_UNLOCK_SESSION_DISABLED.lock().unwrap().as_deref() == Some(dev.as_str()) {
+        return false;
+    }
+    // A transient read error must not spend a connection's one try (or flip a toggle).
+    vdisp_pref_or_last_good(&dev).is_ok_and(|p| p.auto_unlock)
+}
+
+pub fn is_auto_unlock_session_disabled(device: &str) -> bool {
+    AUTO_UNLOCK_SESSION_DISABLED.lock().unwrap().as_deref() == Some(device)
+}
+
+pub fn disable_auto_unlock_for_session(device: &str) {
+    *AUTO_UNLOCK_SESSION_DISABLED.lock().unwrap() = Some(device.to_string());
+}
+
+fn set_auto_unlock_with(device: &str, on: bool, save: impl FnOnce() -> bool) -> bool {
+    if !on {
+        *AUTO_UNLOCK_SESSION_DISABLED.lock().unwrap() = Some(device.to_string());
+    }
+    let saved = save();
+    if on && saved {
+        let mut g = AUTO_UNLOCK_SESSION_DISABLED.lock().unwrap();
+        if g.as_deref() == Some(device) {
+            *g = None;
+        }
+    }
+    saved
+}
+
+pub fn set_auto_unlock_for(device: &str, on: bool) -> bool {
+    set_auto_unlock_with(device, on, || {
+        try_save_vdisp_pref(device, |p| {
+            p.auto_unlock = on;
+        })
+    })
+}
+
+/// Turns auto-unlock for the current device the other way: the value asked for
+/// and whether it was saved. Unsaved, turning it off still holds for this
+/// session (see `set_auto_unlock_for`); turning it on does not take effect.
+pub fn toggle_auto_unlock() -> (bool, bool) {
+    let Some(dev) = current_device_id() else {
+        return (false, false);
+    };
+    let next = !auto_unlock();
+    (next, set_auto_unlock_for(&dev, next))
 }
 
 pub fn remember_vdisplays() -> bool {
@@ -577,7 +871,9 @@ pub fn restore_vdisplays(device: &str, read_only: bool) -> Vec<VdisplaySpec> {
     if read_only {
         return Vec::new();
     }
-    let pref = vdisp_pref(device);
+    let Ok(pref) = vdisp_pref_or_last_good(device) else {
+        return Vec::new();
+    };
     if !pref.remember_vdisplays {
         return Vec::new();
     }
@@ -728,7 +1024,26 @@ pub fn set_streaming(size: (u32, u32), streaming: Streaming) {
     if let Some(s) = STATE.lock().unwrap().as_mut() {
         s.streaming = Some((size, streaming));
     }
+    HOST_PLATFORM_KNOWN.store(true, Ordering::Release);
+    CAN_UNLOCK.store(streaming.can_unlock, Ordering::Release);
     crate::toolbar::refresh();
+}
+
+/// Resets session-scoped host platform and unlock capabilities on disconnect or reconnect
+/// so stale `Msg::Info` fields from a prior connection cannot leak into the next session.
+pub fn reset_session_streaming() {
+    let mut changed = false;
+    if let Some(s) = STATE.lock().unwrap().as_mut()
+        && s.streaming.take().is_some()
+    {
+        changed = true;
+    }
+    crate::window::set_no_display(false);
+    changed |= HOST_PLATFORM_KNOWN.swap(false, Ordering::AcqRel);
+    changed |= CAN_UNLOCK.swap(false, Ordering::AcqRel);
+    if changed {
+        crate::toolbar::refresh();
+    }
 }
 
 /// For the menu's last line: what the host streams now, if it said.
@@ -736,9 +1051,49 @@ pub fn streaming() -> Option<((u32, u32), Streaming)> {
     STATE.lock().unwrap().as_ref().and_then(|s| s.streaming)
 }
 
+/// Whether `Msg::Info` has identified the host platform in the active connection.
+pub fn host_platform_known() -> bool {
+    HOST_PLATFORM_KNOWN.load(Ordering::Acquire)
+}
+
+/// Resets or updates whether the active connection has identified the host platform.
+pub fn set_host_platform_known(known: bool) {
+    if HOST_PLATFORM_KNOWN.swap(known, Ordering::AcqRel) != known {
+        crate::toolbar::refresh();
+    }
+}
+
 /// The host is a Mac (it said so in `Msg::Info`).
 pub fn host_mac() -> bool {
     streaming().is_some_and(|(_, s)| s.host_mac)
+}
+
+/// The host supports remote lock-screen wake/unlock (`Msg::Info`'s `Streaming::can_unlock`).
+pub fn can_unlock() -> bool {
+    CAN_UNLOCK.load(Ordering::Acquire)
+}
+
+/// Updates whether the host supports remote lock-screen wake/unlock.
+/// Reset to `false` on each new connect/reconnect and updated from `Msg::Info`.
+pub fn set_can_unlock(on: bool) {
+    if CAN_UNLOCK.swap(on, Ordering::AcqRel) != on {
+        crate::toolbar::refresh();
+    }
+}
+
+/// Current user-facing status text for Mac auto-unlock, if any.
+pub fn unlock_status_text() -> Option<String> {
+    UNLOCK_STATUS.lock().unwrap().clone()
+}
+
+/// Updates the current user-facing status text for Mac auto-unlock.
+pub fn set_unlock_status_text(msg: Option<String>) {
+    let mut g = UNLOCK_STATUS.lock().unwrap();
+    if *g != msg {
+        *g = msg;
+        drop(g);
+        crate::toolbar::refresh();
+    }
 }
 
 /// Frames come no faster than the screen the session window is on shows
@@ -808,6 +1163,27 @@ mod tests {
     }
 
     #[test]
+    fn vdisp_pref_auto_unlock_round_trip_and_legacy_compat() {
+        for legacy in [
+            "peer\tdisp1\t1\t0\t1920\t1080",
+            "peer\tdisp1\t1\t0\t1920\t1080\t120\t1\t1",
+            "peer\tdisp1\t1\t0\t1920\t1080\t120\t1\t1\t0\t\t{}\t1",
+        ] {
+            let (dev, p) = parse_vdisp_pref_line(legacy).unwrap();
+            assert_eq!(dev, "peer");
+            assert!(!p.auto_unlock);
+        }
+
+        let on = VdisplayPref { auto_unlock: true, ..Default::default() };
+        let line = format_vdisp_pref_line("peer-mac", &on);
+        assert_eq!(parse_vdisp_pref_line(&line), Some(("peer-mac", on)));
+
+        let off = VdisplayPref { auto_unlock: false, lock_on_disconnect: true, ..Default::default() };
+        let line = format_vdisp_pref_line("peer-mac", &off);
+        assert_eq!(parse_vdisp_pref_line(&line), Some(("peer-mac", off)));
+    }
+
+    #[test]
     fn lines_round_trip() {
         for c in [
             Choice::default(),
@@ -848,6 +1224,87 @@ mod tests {
         assert_eq!((q.fit_w, q.fit_h, q.short, q.fps, q.kbps, q.yuv444, q.auto_fps), (0, 0, 720, 30, 10_000, true, false));
         let q = Choice { res: Res::Native, fps: 120, ..Choice::default() }.quality(screen);
         assert_eq!((q.fit_w, q.fit_h, q.short, q.auto_fps), (0, 0, 0, false));
+    }
+
+    #[test]
+    fn vdisp_pref_disk_read_distinguishes_not_found_from_io_error() {
+        let base = std::env::temp_dir().join(format!("rc-vdisp-pref-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // Missing file -> Ok(empty map), fingerprint None.
+        let missing = base.join("missing.txt");
+        let (res, fp) = read_vdisp_pref_from_disk(&missing);
+        assert!(res.unwrap().is_empty());
+        assert!(fp.is_none());
+
+        // Reading a directory -> real I/O error -> Err(()), fingerprint None.
+        let (res, fp) = read_vdisp_pref_from_disk(&base);
+        assert!(res.is_err());
+        assert!(fp.is_none());
+
+        // Present file -> Ok(parsed map) + Some((mtime, len)) from the same handle.
+        let file = base.join("vdisplay-view.txt");
+        let pref = VdisplayPref { auto_privacy: true, lock_on_disconnect: true, ..Default::default() };
+        let raw = format!("{}\n", format_vdisp_pref_line("peer-1", &pref));
+        std::fs::write(&file, &raw).unwrap();
+        let (res, fp) = read_vdisp_pref_from_disk(&file);
+        let map = res.unwrap();
+        assert_eq!(map.get("peer-1"), Some(&pref));
+        let (mtime, len) = fp.expect("fingerprint should be present");
+        let meta = std::fs::metadata(&file).unwrap();
+        assert_eq!(len, raw.len() as u64);
+        assert_eq!(mtime, meta.modified().unwrap());
+
+        // Cold start read error with no last_good: an error for restores and syncs,
+        // defaults for the hello.
+        let cold_err_dir = base.join("cold-err");
+        std::fs::create_dir_all(&cold_err_dir).unwrap();
+        assert_eq!(vdisp_pref_or_last_good_at(cold_err_dir.clone(), "peer-1"), Err(()));
+        assert_eq!(vdisp_pref_for_hello_at(cold_err_dir, "peer-1"), VdisplayPref::default());
+
+        // Populate cache from valid file, then force a read error on the same path:
+        // the read itself fails, and both helpers fall back to last_good instead of defaults.
+        assert_eq!(vdisp_pref_for_hello_at(file.clone(), "peer-1"), pref);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir_all(&file).unwrap();
+        if let Some(cache) = vdisp_pref_cache().lock().unwrap().as_mut() {
+            cache.checked_at -= VDISP_PREF_RECHECK_INTERVAL + std::time::Duration::from_secs(1);
+        }
+        assert!(try_vdisp_pref_at(file.clone(), "peer-1").is_err());
+        assert_eq!(vdisp_pref_or_last_good_at(file.clone(), "peer-1"), Ok(pref.clone()));
+        assert_eq!(vdisp_pref_or_last_good_at(file.clone(), "peer-2"), Ok(VdisplayPref::default()));
+        assert_eq!(vdisp_pref_for_hello_at(file.clone(), "peer-1"), pref);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pref_toggle_tells_saved_unchanged_and_failed_apart() {
+        assert_eq!(pref_toggle(true, Some(true)), PrefToggle::Saved(true));
+        assert_eq!(pref_toggle(true, Some(false)), PrefToggle::Saved(false));
+        // A preview build reports success without running the update.
+        assert_eq!(pref_toggle(true, None), PrefToggle::Unchanged);
+        assert_eq!(pref_toggle(false, Some(true)), PrefToggle::Failed);
+        assert_eq!(pref_toggle(false, None), PrefToggle::Failed);
+    }
+
+    #[test]
+    fn failed_auto_unlock_reenable_keeps_session_disabled() {
+        let dev = "peer-auto-unlock-session-test";
+        *AUTO_UNLOCK_SESSION_DISABLED.lock().unwrap() = None;
+
+        // Disabling takes effect for this session even if persistence fails.
+        assert!(!set_auto_unlock_with(dev, false, || false));
+        assert!(is_auto_unlock_session_disabled(dev));
+
+        // Failed re-enable must not clear the session-disabled guard.
+        assert!(!set_auto_unlock_with(dev, true, || false));
+        assert!(is_auto_unlock_session_disabled(dev));
+
+        // Successful re-enable clears the guard.
+        assert!(set_auto_unlock_with(dev, true, || true));
+        assert!(!is_auto_unlock_session_disabled(dev));
     }
 
     #[test]

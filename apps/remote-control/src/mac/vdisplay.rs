@@ -286,12 +286,12 @@ pub(crate) fn unsupported_message() -> crate::proto::Msg {
     crate::proto::Msg::VirtualDisplayError { message: Unsupported.to_string() }
 }
 
-/// The Windows viewer opens a 1280×720 placeholder on a no-display hint.
-/// Set the platform before that hint, without advertising any real source.
-pub(crate) fn no_display_info() -> crate::proto::Msg {
+/// The Windows viewer opens a 1280×720 placeholder on a no-display or lock-screen hint.
+/// Set the platform and unlock capability before that hint, without advertising any real source.
+pub(crate) fn no_display_info(can_unlock: bool) -> crate::proto::Msg {
     crate::proto::Msg::Info {
         width: 1280, height: 720, encoder: String::new(),
-        streaming: crate::proto::Streaming { host_mac: true, ..Default::default() },
+        streaming: crate::proto::Streaming { host_mac: true, can_unlock, ..Default::default() },
     }
 }
 
@@ -380,8 +380,10 @@ fn unsupported_is_not_an_empty_snapshot_or_an_installable_driver() {
     let vd = VirtualDisplayManager::new(String::new(), PathBuf::new(), None);
     assert!(matches!(vd.driver_state(true), DriverState::Failed(_)));
     assert!(matches!(unsupported_message(), crate::proto::Msg::VirtualDisplayError { .. }));
-    assert!(matches!(no_display_info(), crate::proto::Msg::Info { streaming, .. }
-        if streaming.host_mac && !streaming.detached_display_supported && streaming.fps == 0));
+    assert!(matches!(no_display_info(false), crate::proto::Msg::Info { streaming, .. }
+        if streaming.host_mac && !streaming.can_unlock && !streaming.detached_display_supported && streaming.fps == 0));
+    assert!(matches!(no_display_info(true), crate::proto::Msg::Info { streaming, .. }
+        if streaming.host_mac && streaming.can_unlock && !streaming.detached_display_supported && streaming.fps == 0));
     assert!(matches!(vd.owned_temporary_snapshot_matched("peer", &[]), Err(Unsupported)));
     assert!(vd.reconcile_displays().unwrap().skipped);
     let outcome = crate::privacy::PrivacyController::default()

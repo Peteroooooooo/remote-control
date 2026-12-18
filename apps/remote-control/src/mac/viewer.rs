@@ -30,14 +30,16 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSControlStateValueOff, NSControlStateValueOn, NSCursor,
-    NSEvent, NSEventMask, NSEventModifierFlags, NSImage, NSMenu, NSMenuItem, NSMenuItemValidation, NSResponder,
-    NSScreen, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSApplicationPresentationOptions,
-    NSAlert, NSMenuDelegate, NSMenuToolbarItem, NSToolbar, NSToolbarDelegate, NSToolbarDisplayMode,
-    NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem, NSToolbarItemIdentifier, NSWindowToolbarStyle,
+    NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy, NSApplicationPresentationOptions,
+    NSBackingStoreType, NSControlStateValueOff, NSControlStateValueOn, NSCursor, NSEvent, NSEventMask,
+    NSEventModifierFlags, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSMenuItemValidation, NSMenuToolbarItem,
+    NSResponder, NSScreen, NSSecureTextField, NSToolbar, NSToolbarDelegate, NSToolbarDisplayMode,
+    NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem, NSToolbarItemIdentifier, NSView, NSWindow, NSWindowDelegate,
+    NSWindowStyleMask, NSWindowToolbarStyle,
 };
 use objc2_foundation::{NSArray, NSDate, NSDefaultRunLoopMode, NSNotification, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::{CALayer, CATransaction, kCAGravityResizeAspect};
+use zeroize::Zeroizing;
 
 use crate::{
     i18n::tr,
@@ -675,6 +677,7 @@ struct TargetState {
     watching: Cell<bool>,
     window_baseline: Cell<Option<u64>>,
     guide: Cell<Option<Retained<NSWindow>>>,
+    mac_unlock_has_pw: Cell<Option<bool>>,
 }
 
 fn privacy_status() -> session_menu::PrivacyStatus {
@@ -688,16 +691,201 @@ fn privacy_status() -> session_menu::PrivacyStatus {
     })
 }
 
+fn lock_on_disconnect_status() -> session_menu::LockOnDisconnectStatus {
+    session_menu::lock_on_disconnect_status(
+        window::input(),
+        window::privacy_allowed(),
+        window::privacy_screen(),
+        crate::quality::lock_on_disconnect(),
+    )
+}
+
+fn has_saved_unlock_password() -> bool {
+    crate::vault::supported()
+        && crate::quality::current_device_id().is_some_and(|dev| crate::vault::has_password(&dev))
+}
+
+fn mac_unlock_status(cached_has_pw: Option<bool>) -> session_menu::MacUnlockMenuStatus {
+    let host_mac = crate::quality::host_mac();
+    let privacy_allowed = window::privacy_allowed();
+    let vault_supported = crate::vault::supported();
+    let has_saved_password = if host_mac && privacy_allowed && vault_supported {
+        cached_has_pw.unwrap_or_else(has_saved_unlock_password)
+    } else {
+        false
+    };
+    session_menu::mac_unlock_menu_status(
+        host_mac,
+        privacy_allowed,
+        window::input(),
+        vault_supported,
+        has_saved_password,
+        crate::quality::auto_unlock(),
+        crate::quality::can_unlock(),
+    )
+}
+
+fn show_notice_alert(mtm: MainThreadMarker, title: &str, body: &str) {
+    if window::is_closed() || window::close_requested() {
+        return;
+    }
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(title));
+    alert.setInformativeText(&NSString::from_str(body));
+    alert.addButtonWithTitle(&NSString::from_str(tr("好", "OK")));
+    alert.runModal();
+}
+
+fn prompt_set_mac_unlock_password(mtm: MainThreadMarker, enable_auto_unlock: bool) {
+    if window::is_closed()
+        || window::close_requested()
+        || !window::input()
+        || !crate::quality::host_mac()
+        || !window::privacy_allowed()
+        || !crate::vault::supported()
+    {
+        return;
+    }
+    let Some(peer_id) = crate::quality::current_device_id() else {
+        return;
+    };
+    let epoch = crate::view::session_epoch();
+    release_all();
+    let has_pw = crate::vault::has_password(&peer_id);
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(if has_pw {
+        tr("修改 Mac 锁屏密码", "Change Mac Lock-Screen Password")
+    } else {
+        tr("设置 Mac 锁屏密码", "Set Mac Lock-Screen Password")
+    }));
+    alert.setInformativeText(&NSString::from_str(tr(
+        "密码将通过 macOS 钥匙串仅加密保存在本机（不随 iCloud 同步），仅支持已登录后锁屏的 ASCII 密码。",
+        "The password is encrypted and stored locally in macOS Keychain (not synced via iCloud). Only printable ASCII passwords for an already logged-in lock screen are supported.",
+    )));
+    alert.addButtonWithTitle(&NSString::from_str(tr("确定", "OK")));
+    alert.addButtonWithTitle(&NSString::from_str(tr("取消", "Cancel")));
+    let field = NSSecureTextField::initWithFrame(
+        NSSecureTextField::alloc(mtm),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(260.0, 24.0)),
+    );
+    field.setPlaceholderString(Some(&NSString::from_str(tr(
+        "输入 Mac 锁屏密码",
+        "Enter Mac lock-screen password",
+    ))));
+    alert.setAccessoryView(Some(&field));
+    alert.window().setInitialFirstResponder(Some(&field));
+
+    let response = alert.runModal();
+    if response != NSAlertFirstButtonReturn {
+        field.setStringValue(&NSString::from_str(""));
+        return;
+    }
+    let mut pw = Zeroizing::new(field.stringValue().to_string());
+    field.setStringValue(&NSString::from_str(""));
+    if crate::view::session_epoch() != epoch
+        || window::is_closed()
+        || window::close_requested()
+        || !window::input()
+        || !crate::quality::host_mac()
+        || !window::privacy_allowed()
+        || crate::quality::current_device_id().as_deref() != Some(peer_id.as_str())
+    {
+        drop(pw);
+        return;
+    }
+    if pw.is_empty() {
+        drop(pw);
+        show_notice_alert(
+            mtm,
+            tr("密码无效", "Invalid Password"),
+            tr("密码不能为空。", "Password cannot be empty."),
+        );
+        return;
+    }
+    if crate::mac::unlock::validate_password(&pw).is_err() {
+        drop(pw);
+        show_notice_alert(
+            mtm,
+            tr("密码无效", "Invalid Password"),
+            tr(
+                "仅支持不超过 256 字节的可打印 ASCII 密码。",
+                "Only printable ASCII passwords up to 256 bytes are supported.",
+            ),
+        );
+        return;
+    }
+    if let Err(e) = crate::vault::set_password(&peer_id, &pw) {
+        drop(pw);
+        log!("mac unlock: failed to save password to vault: {e}");
+        show_notice_alert(
+            mtm,
+            tr("保存密码失败", "Failed to Save Password"),
+            tr(
+                "无法将密码写入 macOS 钥匙串，请检查钥匙串访问权限后重试。",
+                "Could not save the password to macOS Keychain. Check Keychain access and try again.",
+            ),
+        );
+        return;
+    }
+    if enable_auto_unlock {
+        if !crate::quality::set_auto_unlock_for(&peer_id, true) {
+            drop(pw);
+            log!("mac unlock: failed to persist auto-unlock preference");
+            crate::quality::set_unlock_status_text(Some(
+                tr("自动解锁设置未能保存到磁盘", "Failed to save auto-unlock setting").into(),
+            ));
+            show_notice_alert(
+                mtm,
+                tr("保存设置失败", "Failed to Save Setting"),
+                tr(
+                    "密码已保存到钥匙串，但自动解锁偏好未能写入磁盘，请检查配置目录权限后重试。",
+                    "The password was saved to Keychain, but the auto-unlock preference could not be saved to disk. Check config permissions and try again.",
+                ),
+            );
+            crate::toolbar::refresh();
+            return;
+        }
+        if crate::view::session_epoch() != epoch
+            || window::is_closed()
+            || window::close_requested()
+        {
+            drop(pw);
+            return;
+        }
+        if crate::view::host_locked() && crate::quality::host_mac() && crate::quality::can_unlock() {
+            crate::quality::set_unlock_status_text(Some(
+                tr("正在自动解锁 Mac…", "Unlocking Mac automatically…").into(),
+            ));
+            if !window::try_send_ctrl(Msg::UnlockMac {
+                password: std::mem::take(&mut *pw),
+            }) {
+                crate::quality::set_unlock_status_text(None);
+            }
+        } else {
+            crate::quality::set_unlock_status_text(None);
+        }
+    } else {
+        crate::quality::set_unlock_status_text(None);
+    }
+    drop(pw);
+    crate::toolbar::refresh();
+}
+
 /// Tags of the rows under "Privacy Screen" in a session menu (found again by
 /// tag, also in a copy AppKit makes of a toolbar menu).
 const PRIVACY_NOTE_TAG: isize = 0x5243_0100;
 const PRIVACY_INSTALL_TAG: isize = 0x5243_0101;
+const LOCK_ON_DISCONNECT_TAG: isize = 0x5243_0102;
+const MAC_AUTO_UNLOCK_TAG: isize = 0x5243_0103;
+const MAC_SET_PASSWORD_TAG: isize = 0x5243_0104;
+const MAC_CLEAR_PASSWORD_TAG: isize = 0x5243_0105;
+const MAC_WAKE_DISPLAY_TAG: isize = 0x5243_0106;
 /// The "Privacy Screen" item's tag: what clicking it asks for, as shown when the
 /// menu opened (the state may change before the click).
 const PRIVACY_TURN_ON: isize = 1;
 const PRIVACY_TURN_OFF: isize = 2;
 
-fn update_privacy_rows(menu: &NSMenu) {
+fn update_privacy_rows(menu: &NSMenu, cache: Option<&Cell<Option<bool>>>) {
     let status = privacy_status();
     if let Some(note) = menu.itemWithTag(PRIVACY_NOTE_TAG) {
         note.setTitle(&NSString::from_str(status.note));
@@ -707,6 +895,34 @@ fn update_privacy_rows(menu: &NSMenu) {
             install.setTitle(&NSString::from_str(title));
         }
         install.setHidden(status.install.is_none());
+    }
+    let lock = lock_on_disconnect_status();
+    if let Some(it) = menu.itemWithTag(LOCK_ON_DISCONNECT_TAG) {
+        it.setTitle(&NSString::from_str(lock.title));
+        it.setState(if lock.checked { NSControlStateValueOn } else { NSControlStateValueOff });
+    }
+    let has_pw = if crate::quality::host_mac() && window::privacy_allowed() && crate::vault::supported() {
+        has_saved_unlock_password()
+    } else {
+        false
+    };
+    if let Some(slot) = cache {
+        slot.set(Some(has_pw));
+    }
+    let unlock = mac_unlock_status(Some(has_pw));
+    if let Some(it) = menu.itemWithTag(MAC_AUTO_UNLOCK_TAG) {
+        it.setHidden(!unlock.show_auto_unlock);
+        it.setState(if unlock.auto_unlock_checked { NSControlStateValueOn } else { NSControlStateValueOff });
+    }
+    if let Some(it) = menu.itemWithTag(MAC_SET_PASSWORD_TAG) {
+        it.setHidden(!unlock.show_set_password);
+        it.setTitle(&NSString::from_str(unlock.set_password_title));
+    }
+    if let Some(it) = menu.itemWithTag(MAC_CLEAR_PASSWORD_TAG) {
+        it.setHidden(!unlock.show_clear_password);
+    }
+    if let Some(it) = menu.itemWithTag(MAC_WAKE_DISPLAY_TAG) {
+        it.setHidden(!unlock.show_wake_display);
     }
 }
 
@@ -857,7 +1073,9 @@ fn panel_rows(kind: Panel, window_baseline: Option<u64>) -> Vec<Row> {
         }
         Panel::Displays => {
             let (current, list) = window::monitors_list();
-            let pref = quality::current_device_id().map(|d| quality::vdisp_pref(&d)).unwrap_or_default();
+            let pref = quality::current_device_id()
+                .and_then(|d| quality::vdisp_pref_or_last_good(&d).ok())
+                .unwrap_or_default();
             let scale = list.get(current).map_or(0, |m| window::active_monitor_dpi(&m.id, &pref));
             let (driver, driver_error) = window::vdriver_status();
             let mut rows: Vec<Row> = [
@@ -1070,8 +1288,8 @@ define_class!(
                 add_panel_tag(self.mtm(), menu, kind);
                 add_rows(self.mtm(), menu, self, panel_rows(kind, self.ivars().window_baseline.get()));
             } else {
-                // A session menu (menubar or toolbar): its privacy rows.
-                update_privacy_rows(menu);
+                // A session menu (menubar or toolbar): its privacy and Mac unlock rows.
+                update_privacy_rows(menu, Some(&self.ivars().mac_unlock_has_pw));
             }
         }
 
@@ -1091,6 +1309,9 @@ define_class!(
         fn menu_did_close(&self, menu: &NSMenu) {
             if panel_kind(menu) == Some(Panel::Displays) && self.ivars().watching.replace(false) {
                 window::request_remote_windows(false);
+            }
+            if panel_kind(menu).is_none() {
+                self.ivars().mac_unlock_has_pw.set(None);
             }
         }
     }
@@ -1133,12 +1354,26 @@ define_class!(
                 privacy_status().install.is_some()
             } else if action == Some(sel!(toggleAutoPrivacy:)) {
                 let auto = crate::quality::current_device_id()
-                    .is_some_and(|dev| crate::quality::vdisp_pref(&dev).auto_privacy);
+                    .is_some_and(|dev| crate::quality::vdisp_pref_or_last_good(&dev).is_ok_and(|p| p.auto_privacy));
                 item.setState(on(auto));
                 window::input() && window::privacy_allowed()
             } else if action == Some(sel!(toggleLockOnDisconnect:)) {
-                item.setState(on(crate::quality::lock_on_disconnect()));
-                window::input() && window::privacy_allowed() && !window::privacy_screen()
+                let lock = lock_on_disconnect_status();
+                item.setTitle(&NSString::from_str(lock.title));
+                item.setState(on(lock.checked));
+                lock.enabled
+            } else if action == Some(sel!(toggleAutoUnlock:)) {
+                let unlock = mac_unlock_status(self.ivars().mac_unlock_has_pw.get());
+                item.setState(on(unlock.auto_unlock_checked));
+                unlock.auto_unlock_enabled
+            } else if action == Some(sel!(setMacUnlockPassword:)) {
+                let unlock = mac_unlock_status(self.ivars().mac_unlock_has_pw.get());
+                item.setTitle(&NSString::from_str(unlock.set_password_title));
+                unlock.set_password_enabled
+            } else if action == Some(sel!(clearMacUnlockPassword:)) {
+                mac_unlock_status(self.ivars().mac_unlock_has_pw.get()).clear_password_enabled
+            } else if action == Some(sel!(wakeMacDisplay:)) {
+                mac_unlock_status(self.ivars().mac_unlock_has_pw.get()).wake_display_enabled
             } else if action == Some(sel!(sendSas:)) {
                 input_active() && !crate::quality::host_mac()
             } else if action == Some(sel!(sendShortcut:)) {
@@ -1401,8 +1636,134 @@ define_class!(
         #[unsafe(method(toggleLockOnDisconnect:))]
         fn toggle_lock_on_disconnect(&self, _sender: Option<&AnyObject>) {
             if window::input() && window::privacy_allowed() && !window::privacy_screen() {
-                let on = crate::quality::toggle_lock_on_disconnect();
-                window::send_ctrl(Msg::SetLockOnDisconnect { on });
+                match crate::quality::toggle_lock_on_disconnect() {
+                    crate::quality::PrefToggle::Saved(on) => window::send_ctrl(Msg::SetLockOnDisconnect { on }),
+                    crate::quality::PrefToggle::Unchanged => {}
+                    crate::quality::PrefToggle::Failed => show_notice_alert(
+                        self.mtm(),
+                        tr("保存设置失败", "Failed to Save Setting"),
+                        tr(
+                            "断开时锁屏设置未能写入磁盘，请检查配置目录权限后重试。",
+                            "Could not save the lock-on-disconnect setting to disk. Check config permissions and try again.",
+                        ),
+                    ),
+                }
+            }
+        }
+
+        #[unsafe(method(toggleAutoUnlock:))]
+        fn toggle_auto_unlock(&self, _sender: Option<&AnyObject>) {
+            if !window::input()
+                || !crate::quality::host_mac()
+                || !window::privacy_allowed()
+                || !crate::vault::supported()
+            {
+                return;
+            }
+            let Some(peer_id) = crate::quality::current_device_id() else {
+                return;
+            };
+            self.ivars().mac_unlock_has_pw.set(None);
+            if crate::vault::has_password(&peer_id) {
+                let (enabling, persisted) = crate::quality::toggle_auto_unlock();
+                if persisted {
+                    // An earlier unlock or save failure no longer applies.
+                    crate::quality::set_unlock_status_text(None);
+                } else {
+                    log!("mac unlock: failed to persist auto-unlock preference");
+                    crate::quality::set_unlock_status_text(Some(
+                        tr("自动解锁设置未能保存到磁盘", "Failed to save auto-unlock setting").into(),
+                    ));
+                    show_notice_alert(
+                        self.mtm(),
+                        tr("保存设置失败", "Failed to Save Setting"),
+                        // Turning it on unsaved does nothing; turning it off still holds for this session.
+                        if enabling {
+                            tr(
+                                "自动解锁设置未能写入磁盘，请检查配置目录权限后重试。",
+                                "Could not save the auto-unlock setting to disk. Check config permissions and try again.",
+                            )
+                        } else {
+                            tr(
+                                "自动解锁设置未能写入磁盘，仅在本次会话中关闭。",
+                                "Could not save the auto-unlock setting to disk. It is turned off for this session only.",
+                            )
+                        },
+                    );
+                }
+                crate::toolbar::refresh();
+            } else {
+                prompt_set_mac_unlock_password(self.mtm(), true);
+            }
+        }
+
+        #[unsafe(method(setMacUnlockPassword:))]
+        fn set_mac_unlock_password(&self, _sender: Option<&AnyObject>) {
+            self.ivars().mac_unlock_has_pw.set(None);
+            prompt_set_mac_unlock_password(self.mtm(), false);
+        }
+
+        #[unsafe(method(clearMacUnlockPassword:))]
+        fn clear_mac_unlock_password(&self, _sender: Option<&AnyObject>) {
+            if !window::input()
+                || !crate::quality::host_mac()
+                || !window::privacy_allowed()
+                || !crate::vault::supported()
+            {
+                return;
+            }
+            let Some(peer_id) = crate::quality::current_device_id() else {
+                return;
+            };
+            self.ivars().mac_unlock_has_pw.set(None);
+            let cleared = match crate::vault::clear_password(&peer_id) {
+                Ok(()) => true,
+                Err(e) => {
+                    log!("mac unlock: failed to clear saved password: {e:#}");
+                    false
+                }
+            };
+            // Auto-unlock goes off even when the password could not be removed.
+            let saved = crate::quality::set_auto_unlock_for(&peer_id, false);
+            if !saved {
+                log!("mac unlock: failed to persist auto-unlock preference");
+                crate::quality::set_unlock_status_text(Some(
+                    tr("自动解锁设置未能保存到磁盘", "Failed to save auto-unlock setting").into(),
+                ));
+            }
+            crate::toolbar::refresh();
+            // A password left behind matters more than an unsaved preference.
+            if !cleared {
+                show_notice_alert(
+                    self.mtm(),
+                    tr("清除密码失败", "Failed to Clear Password"),
+                    tr(
+                        "无法从 macOS 钥匙串删除已保存的密码，请检查钥匙串访问权限后重试。",
+                        "Could not remove the saved password from macOS Keychain. Check Keychain access and try again.",
+                    ),
+                );
+            } else if !saved {
+                show_notice_alert(
+                    self.mtm(),
+                    tr("清除设置失败", "Failed to Clear Setting"),
+                    tr(
+                        "已保存的密码已清除，但自动解锁偏好未能写入磁盘，仅在当前会话中关闭。",
+                        "The saved password was cleared, but the auto-unlock preference could not be saved to disk. It is turned off for this session only.",
+                    ),
+                );
+            } else {
+                crate::quality::set_unlock_status_text(None);
+            }
+        }
+
+        #[unsafe(method(wakeMacDisplay:))]
+        fn wake_mac_display(&self, _sender: Option<&AnyObject>) {
+            if window::input()
+                && crate::quality::host_mac()
+                && window::privacy_allowed()
+                && crate::quality::can_unlock()
+            {
+                window::send_ctrl(Msg::WakeDisplay);
             }
         }
 
@@ -1524,15 +1885,53 @@ fn session(mtm: MainThreadMarker, target: &Target, shortcuts: bool, keep: bool) 
         "",
         Some(target),
     ));
-    session.addItem(&item(
+    let lock_on_disc = item(
         mtm,
         tr("断开后锁屏", "Lock on Disconnect"),
         Some(sel!(toggleLockOnDisconnect:)),
         "",
         Some(target),
-    ));
+    );
+    lock_on_disc.setTag(LOCK_ON_DISCONNECT_TAG);
+    session.addItem(&lock_on_disc);
+    let auto_unlock = item(
+        mtm,
+        tr("连接时自动解锁", "Auto-Unlock on Connect"),
+        Some(sel!(toggleAutoUnlock:)),
+        "",
+        Some(target),
+    );
+    auto_unlock.setTag(MAC_AUTO_UNLOCK_TAG);
+    session.addItem(&auto_unlock);
+    let set_pw = item(
+        mtm,
+        tr("设置 Mac 锁屏密码…", "Set Mac Lock-Screen Password…"),
+        Some(sel!(setMacUnlockPassword:)),
+        "",
+        Some(target),
+    );
+    set_pw.setTag(MAC_SET_PASSWORD_TAG);
+    session.addItem(&set_pw);
+    let clear_pw = item(
+        mtm,
+        tr("清除已保存密码", "Clear Saved Password"),
+        Some(sel!(clearMacUnlockPassword:)),
+        "",
+        Some(target),
+    );
+    clear_pw.setTag(MAC_CLEAR_PASSWORD_TAG);
+    session.addItem(&clear_pw);
+    let wake = item(
+        mtm,
+        tr("唤醒 Mac 屏幕", "Wake Mac Display"),
+        Some(sel!(wakeMacDisplay:)),
+        "",
+        Some(target),
+    );
+    wake.setTag(MAC_WAKE_DISPLAY_TAG);
+    session.addItem(&wake);
     session.addItem(&NSMenuItem::separatorItem(mtm));
-    update_privacy_rows(&session);
+    update_privacy_rows(&session, None);
     session.setDelegate(Some(ProtocolObject::from_ref(target)));
     let cmd = item(
         mtm,
@@ -1686,6 +2085,11 @@ pub fn toggle_fullscreen() {
 /// Closes the session window (any thread).
 pub fn close() {
     CLOSE_REQ.store(true, Ordering::SeqCst);
+}
+
+/// Whether a window close has been requested (any thread).
+pub fn close_requested() -> bool {
+    CLOSE_REQ.load(Ordering::SeqCst)
 }
 
 /// The title and menus need updating (any thread).

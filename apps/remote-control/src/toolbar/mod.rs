@@ -25,6 +25,7 @@ mod monitor;
 mod state;
 #[cfg(test)]
 mod tests;
+mod unlock_dialog;
 
 use windows::Win32::Graphics::Gdi::HFONT;
 

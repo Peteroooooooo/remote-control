@@ -8,7 +8,7 @@ use windows::Win32::{
     UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER},
 };
 
-use super::actions::{mon_hit_at, run_mon_action, slider_at, slider_vol};
+use super::actions::{mon_hit_at, resolve_mon_release, run_mon_action, slider_at, slider_vol};
 use super::*;
 use crate::{
     gdi::{Canvas, rect, rgb},
@@ -46,6 +46,7 @@ fn test_state() -> State {
         mon_hover: None,
         mon_hover_since: None,
         mon_pressed: None,
+        mon_pressed_action: None,
         chips: Vec::new(),
         chip_hover: None,
         chip_pressed: None,
@@ -379,6 +380,10 @@ fn test_look() -> Look {
         audio_enabled: true,
         audio_mute_host: false,
         host_mac: false,
+        can_unlock: false,
+        vault_supported: true,
+        auto_unlock: false,
+        has_unlock_password: false,
     }
 }
 
@@ -735,4 +740,390 @@ fn plan_window_op_avoids_redundant_zorder_and_repaint() {
         plan_window_op(false, Some(r), r, false),
         WindowOp { pre_bounds: false, show_top: true, reposition: None, paint: true }
     );
+}
+
+#[test]
+fn mac_host_more_menu_includes_auto_unlock_rows_when_privacy_allowed() {
+    let st = test_state();
+    let mut look = test_look();
+    look.host_mac = true;
+    look.privacy_allowed = true;
+    look.has_unlock_password = false;
+    look.auto_unlock = false;
+    let px = |v: i32| v;
+
+    let without_pw = more_menu_layout(&px, &st, &look, &PAL_DARK);
+    let hits_without = paint_hits(&without_pw, &st);
+    assert!(hits_without.iter().any(|(a, _)| *a == MonAction::ToggleAutoUnlock));
+    assert!(hits_without.iter().any(|(a, _)| *a == MonAction::SetUnlockPassword));
+    assert!(!hits_without.iter().any(|(a, _)| *a == MonAction::ClearUnlockPassword));
+    let txt_without = texts(&without_pw);
+    assert!(txt_without.iter().any(|t| t == tr("连接时自动解锁", "Auto-unlock on connect")));
+    assert!(txt_without.iter().any(|t| t == tr("设置 Mac 锁屏密码", "Set Mac lock-screen password")));
+
+    look.has_unlock_password = true;
+    look.auto_unlock = true;
+    let with_pw = more_menu_layout(&px, &st, &look, &PAL_DARK);
+    let hits_with = paint_hits(&with_pw, &st);
+    assert!(hits_with.iter().any(|(a, _)| *a == MonAction::ToggleAutoUnlock));
+    assert!(hits_with.iter().any(|(a, _)| *a == MonAction::SetUnlockPassword));
+    assert!(hits_with.iter().any(|(a, _)| *a == MonAction::ClearUnlockPassword));
+    let txt_with = texts(&with_pw);
+    assert!(txt_with.iter().any(|t| t == tr("修改已保存密码", "Change saved password")));
+    assert!(txt_with.iter().any(|t| t == tr("清除已保存密码", "Clear saved password")));
+
+    look.vault_supported = false;
+    let no_vault = more_menu_layout(&px, &st, &look, &PAL_DARK);
+    let hits_no_vault = paint_hits(&no_vault, &st);
+    assert!(!hits_no_vault.iter().any(|(a, _)| matches!(
+        a,
+        MonAction::ToggleAutoUnlock | MonAction::SetUnlockPassword | MonAction::ClearUnlockPassword
+    )));
+
+    look.vault_supported = true;
+    look.privacy_allowed = false;
+    let denied = more_menu_layout(&px, &st, &look, &PAL_DARK);
+    let hits_denied = paint_hits(&denied, &st);
+    assert!(!hits_denied.iter().any(|(a, _)| matches!(
+        a,
+        MonAction::ToggleAutoUnlock | MonAction::SetUnlockPassword | MonAction::ClearUnlockPassword
+    )));
+
+    look.host_mac = false;
+    look.privacy_allowed = true;
+    let win_more = more_menu_layout(&px, &st, &look, &PAL_DARK);
+    let hits_win = paint_hits(&win_more, &st);
+    assert!(!hits_win.iter().any(|(a, _)| matches!(
+        a,
+        MonAction::ToggleAutoUnlock | MonAction::SetUnlockPassword | MonAction::ClearUnlockPassword
+    )));
+}
+
+#[test]
+fn mac_host_no_display_card_shows_wake_button_only_when_can_unlock() {
+    let st = test_state();
+    let mut look = test_look();
+    look.host_mac = true;
+    look.can_unlock = false;
+    let px = |v: i32| v;
+
+    let card_no_wake = no_display_card_layout(&px, &st, &look, &PAL_DARK);
+    assert!(!paint_hits(&card_no_wake, &st).iter().any(|(a, _)| *a == MonAction::WakeMacDisplay));
+
+    look.can_unlock = true;
+    let card_wake = no_display_card_layout(&px, &st, &look, &PAL_DARK);
+    assert!(paint_hits(&card_wake, &st).iter().any(|(a, _)| *a == MonAction::WakeMacDisplay));
+    assert!(texts(&card_wake).iter().any(|t| t == tr("唤醒屏幕", "Wake display")));
+
+    look.input = false;
+    let card_view_only = no_display_card_layout(&px, &st, &look, &PAL_DARK);
+    assert!(!paint_hits(&card_view_only, &st).iter().any(|(a, _)| *a == MonAction::WakeMacDisplay));
+}
+
+#[test]
+fn unlock_password_validation_enforces_ascii_and_length() {
+    use super::unlock_dialog::{PasswordValidationError, validate_unlock_password};
+
+    assert_eq!(validate_unlock_password(""), Err(PasswordValidationError::Empty));
+    assert_eq!(validate_unlock_password("P@ss w0rd!~"), Ok(()));
+    assert_eq!(
+        validate_unlock_password(&"a".repeat(crate::proto::MAX_UNLOCK_PASSWORD_BYTES)),
+        Ok(())
+    );
+    assert_eq!(
+        validate_unlock_password(&"a".repeat(crate::proto::MAX_UNLOCK_PASSWORD_BYTES + 1)),
+        Err(PasswordValidationError::TooLong)
+    );
+    assert_eq!(validate_unlock_password("密码123"), Err(PasswordValidationError::InvalidChar));
+    assert_eq!(validate_unlock_password("abc\n"), Err(PasswordValidationError::InvalidChar));
+    assert_eq!(validate_unlock_password("abc\x7f"), Err(PasswordValidationError::InvalidChar));
+}
+
+#[test]
+fn mac_host_more_menu_fits_192dpi_short_work_area_with_error_and_password_rows() {
+    let st = test_state();
+    let mut look = test_look();
+    look.host_mac = true;
+    look.privacy_allowed = true;
+    look.vault_supported = true;
+    look.has_unlock_password = true;
+    look.auto_unlock = true;
+    look.privacy_error = Some("权限不足，无法开启隐私屏".into());
+    let px = |v: i32| v * 2; // 192 DPI (200%)
+
+    let work_h = 672;
+    for max_h in [work_h, work_h - px(12)] {
+        let layout = mac_host::more_menu_layout_with_max_h(&px, &st, &look, &PAL_DARK, Some(max_h));
+        assert!(
+            layout.size.1 <= max_h,
+            "192 DPI more menu height {} exceeded max_h {max_h}",
+            layout.size.1
+        );
+        assert!(layout.size.1 <= work_h);
+
+        let guide_rect = layout
+            .elems
+            .iter()
+            .find_map(|e| match e {
+                MonElem::Button { action: MonAction::MoreOpenGuide, r, disabled: false, .. } => Some(*r),
+                _ => None,
+            })
+            .expect("MoreOpenGuide button must exist and be enabled");
+        assert!(guide_rect.top >= 0 && guide_rect.bottom > guide_rect.top);
+        assert!(
+            guide_rect.bottom <= layout.size.1,
+            "guide row bottom {} exceeds menu height {}",
+            guide_rect.bottom,
+            layout.size.1
+        );
+    }
+}
+
+#[test]
+fn mac_host_more_menu_subviews_fit_192dpi_short_work_area_without_overlap() {
+    let mut look = test_look();
+    look.host_mac = true;
+    let px = |v: i32| v * 2; // 192 DPI (200%)
+    let work_h = 672;
+    let max_h = work_h - px(12); // 648 px, matching work_area_max_height(672, 192 DPI)
+
+    let assert_all_within_bounds = |layout: &MonLayout, label: &str| {
+        assert!(
+            layout.size.1 <= max_h,
+            "{label} height {} exceeded max_h {max_h}",
+            layout.size.1
+        );
+        for elem in &layout.elems {
+            match elem {
+                MonElem::Button { r, .. } | MonElem::Text { r, .. } | MonElem::Fill { r, .. } => {
+                    assert!(
+                        r.top >= 0 && r.bottom > r.top && r.bottom <= layout.size.1,
+                        "{label} elem rect [{}, {}] out of [0, {}]",
+                        r.top,
+                        r.bottom,
+                        layout.size.1
+                    );
+                }
+                MonElem::Line { y, .. } => {
+                    assert!(
+                        *y >= 0 && *y <= layout.size.1,
+                        "{label} line y {y} out of [0, {}]",
+                        layout.size.1
+                    );
+                }
+                _ => {}
+            }
+        }
+    };
+
+    // 1. Mac shortcuts subview (`st.more_mac_keys = true`): 9 shortcut rows + back button.
+    let mut st_keys = test_state();
+    st_keys.more_mac_keys = true;
+    let keys_layout = mac_host::more_menu_layout_with_max_h(&px, &st_keys, &look, &PAL_DARK, Some(max_h));
+    assert_all_within_bounds(&keys_layout, "mac_keys 192dpi");
+
+    let mut back_keys_rect = None;
+    let mut shortcut_btns = Vec::new();
+    for elem in &keys_layout.elems {
+        if let MonElem::Button { action, r, disabled, .. } = elem {
+            assert!(!disabled, "mac_keys buttons should remain enabled");
+            match action {
+                MonAction::MoreBackFromMacKeys => back_keys_rect = Some(*r),
+                MonAction::SendMacShortcut(_) => shortcut_btns.push(*r),
+                _ => {}
+            }
+        }
+    }
+    let back_keys_rect = back_keys_rect.expect("MoreBackFromMacKeys button must exist");
+    assert_eq!(shortcut_btns.len(), crate::mac_keys::SHORTCUTS.len());
+
+    let mut all_key_btns = Vec::with_capacity(1 + shortcut_btns.len());
+    all_key_btns.push(back_keys_rect);
+    all_key_btns.extend_from_slice(&shortcut_btns);
+    assert!(
+        all_key_btns.windows(2).all(|w| w[0].bottom <= w[1].top),
+        "mac_keys buttons must not vertically overlap: {all_key_btns:?}"
+    );
+
+    let key_pills: Vec<RECT> = keys_layout
+        .elems
+        .iter()
+        .filter_map(|e| match e {
+            MonElem::Fill { r, .. } => Some(*r),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(key_pills.len(), crate::mac_keys::SHORTCUTS.len());
+    assert!(
+        key_pills.windows(2).all(|w| w[0].bottom <= w[1].top),
+        "mac_keys pills must not vertically overlap: {key_pills:?}"
+    );
+    for (pill, btn) in key_pills.iter().zip(&shortcut_btns) {
+        assert!(
+            pill.top >= btn.top && pill.bottom <= btn.bottom,
+            "mac_keys pill [{}, {}] exceeds row button [{}, {}]",
+            pill.top,
+            pill.bottom,
+            btn.top,
+            btn.bottom
+        );
+    }
+
+    let key_left_texts: Vec<RECT> = keys_layout
+        .elems
+        .iter()
+        .filter_map(|e| match e {
+            MonElem::Text { r, center: false, .. } => Some(*r),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(key_left_texts.len(), 2 + crate::mac_keys::SHORTCUTS.len());
+    assert!(
+        key_left_texts.windows(2).all(|w| w[0].bottom <= w[1].top),
+        "mac_keys text rows must not vertically overlap: {key_left_texts:?}"
+    );
+
+    // 2. User guide subview (`st.more_guide = true`): 5 key-map rows + 7 shortcut rows + 3 tips + back button.
+    let mut st_guide = test_state();
+    st_guide.more_guide = true;
+    let guide_layout = mac_host::more_menu_layout_with_max_h(&px, &st_guide, &look, &PAL_DARK, Some(max_h));
+    assert_all_within_bounds(&guide_layout, "guide 192dpi");
+
+    let back_guide_rect = guide_layout
+        .elems
+        .iter()
+        .find_map(|e| match e {
+            MonElem::Button { action: MonAction::MoreBackFromGuide, r, disabled: false, .. } => Some(*r),
+            _ => None,
+        })
+        .expect("MoreBackFromGuide button must exist and be enabled");
+
+    let expected_key_rows = crate::mac_keys::key_map().len() + 7;
+    let guide_pills: Vec<RECT> = guide_layout
+        .elems
+        .iter()
+        .filter_map(|e| match e {
+            MonElem::Fill { r, .. } => Some(*r),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(guide_pills.len(), expected_key_rows);
+    assert!(
+        guide_pills.windows(2).all(|w| w[0].bottom <= w[1].top),
+        "guide pills must not vertically overlap: {guide_pills:?}"
+    );
+
+    let guide_left_texts: Vec<RECT> = guide_layout
+        .elems
+        .iter()
+        .filter_map(|e| match e {
+            MonElem::Text { r, center: false, .. } => Some(*r),
+            _ => None,
+        })
+        .collect();
+    // 1 header title + 3 section headings + (5 + 7) key rows + 3 tip rows = 19 non-overlapping bands.
+    assert_eq!(guide_left_texts.len(), 1 + 3 + expected_key_rows + 3);
+    assert!(
+        guide_left_texts.windows(2).all(|w| w[0].bottom <= w[1].top),
+        "guide text bands must not vertically overlap: {guide_left_texts:?}"
+    );
+
+    let guide_key_row_labels: Vec<RECT> = guide_layout
+        .elems
+        .iter()
+        .filter_map(|e| match e {
+            MonElem::Text { r, center: false, font: MonFont::Small, .. } => Some(*r),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(guide_key_row_labels.len(), expected_key_rows);
+    for (pill, row_label) in guide_pills.iter().zip(&guide_key_row_labels) {
+        assert!(
+            pill.top >= row_label.top && pill.bottom <= row_label.bottom,
+            "guide pill [{}, {}] exceeds row [{}, {}]",
+            pill.top,
+            pill.bottom,
+            row_label.top,
+            row_label.bottom
+        );
+    }
+
+    let tip_count = guide_layout
+        .elems
+        .iter()
+        .filter(|e| matches!(e, MonElem::Text { text, .. } if text.starts_with("· ")))
+        .count();
+    assert_eq!(tip_count, 3);
+
+    let lines: Vec<i32> = guide_layout
+        .elems
+        .iter()
+        .filter_map(|e| match e {
+            MonElem::Line { y, .. } => Some(*y),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert!(back_guide_rect.bottom <= lines[0]);
+    assert!(lines.windows(2).all(|w| w[0] < w[1]));
+
+    // Normal 96 DPI with ample height keeps natural size unchanged.
+    let px_96 = |v: i32| v;
+    assert_eq!(
+        mac_host::more_menu_layout_with_max_h(&px_96, &st_keys, &look, &PAL_DARK, Some(max_h)).size,
+        mac_host::more_menu_layout_with_max_h(&px_96, &st_keys, &look, &PAL_DARK, None).size
+    );
+    assert_eq!(
+        mac_host::more_menu_layout_with_max_h(&px_96, &st_guide, &look, &PAL_DARK, Some(max_h)).size,
+        mac_host::more_menu_layout_with_max_h(&px_96, &st_guide, &look, &PAL_DARK, None).size
+    );
+}
+
+#[test]
+fn mon_pressed_action_blocks_misfire_when_menu_rows_shift() {
+    let mut st = test_state();
+    let mut look = test_look();
+    look.host_mac = true;
+    look.privacy_allowed = true;
+    look.vault_supported = true;
+    look.has_unlock_password = true;
+    look.auto_unlock = true;
+    let px = |v: i32| v;
+
+    let before = more_menu_layout(&px, &st, &look, &PAL_DARK);
+    let hits_before = paint_hits(&before, &st);
+    let (idx, target_rect) = hits_before
+        .iter()
+        .enumerate()
+        .find_map(|(i, (a, r))| (*a == MonAction::ClearUnlockPassword).then_some((i, *r)))
+        .expect("ClearUnlockPassword row before shift");
+
+    // Happy path: releasing on the same unchanged row triggers ClearUnlockPassword.
+    st.mon_hits = hits_before.clone();
+    st.mon_pressed = Some(idx);
+    st.mon_pressed_action = Some(MonAction::ClearUnlockPassword);
+    let cx = (target_rect.left + target_rect.right) / 2;
+    let cy = (target_rect.top + target_rect.bottom) / 2;
+    let lp_same = LPARAM(((cy & 0xffff) << 16) as isize | (cx & 0xffff) as isize);
+    assert_eq!(resolve_mon_release(&mut st, lp_same), Some(MonAction::ClearUnlockPassword));
+    assert!(st.mon_pressed.is_none());
+    assert!(st.mon_pressed_action.is_none());
+
+    // Shift scenario: ClearUnlockPassword is removed while pressed, so the adjacent row
+    // (MoreGameMouse) shifts into the exact same index `idx`.
+    st.mon_pressed = Some(idx);
+    st.mon_pressed_action = Some(MonAction::ClearUnlockPassword);
+    look.has_unlock_password = false;
+    let after = more_menu_layout(&px, &st, &look, &PAL_DARK);
+    let hits_after = paint_hits(&after, &st);
+    assert_ne!(hits_after[idx].0, MonAction::ClearUnlockPassword);
+    let shifted_rect = hits_after[idx].1;
+    st.mon_hits = hits_after;
+
+    let sx = (shifted_rect.left + shifted_rect.right) / 2;
+    let sy = (shifted_rect.top + shifted_rect.bottom) / 2;
+    let lp_shifted = LPARAM(((sy & 0xffff) << 16) as isize | (sx & 0xffff) as isize);
+    assert_eq!(resolve_mon_release(&mut st, lp_shifted), None);
+    assert!(st.mon_pressed.is_none());
+    assert!(st.mon_pressed_action.is_none());
 }
