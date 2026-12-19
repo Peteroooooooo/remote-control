@@ -7,7 +7,7 @@ use crate::i18n::tr;
 /// The skill that teaches Claude Code and Codex the commands; `{exe}` is this program.
 const SKILL: &str = r#"---
 name: remote-control
-description: Run commands on, inspect, fix, and copy files to or from the user's other Windows computers (the devices in the remote-control lobby, e.g. a laptop or a family member's PC). Use when the user asks to do anything on another computer.
+description: Run commands on, inspect, fix, and copy files to or from the user's other computers (the devices in the remote-control lobby, e.g. a Windows laptop or a Linux server). Use when the user asks to do anything on another computer.
 ---
 
 # Control Another Computer (remote-control)
@@ -95,6 +95,24 @@ fn skill_home() -> Result<PathBuf> {
         .ok_or_else(|| anyhow!("{}", tr("找不到用户文件夹", "User home folder not found")))
 }
 
+#[cfg(all(linux_desktop, not(win_mac_desktop)))]
+fn skill_home() -> Result<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow!("{}", tr("找不到用户文件夹", "User home folder not found")))
+}
+
+#[cfg(win_mac_desktop)]
+fn live_exe() -> Result<PathBuf> {
+    Ok(crate::install::live_exe()?)
+}
+
+#[cfg(all(linux_desktop, not(win_mac_desktop)))]
+fn live_exe() -> Result<PathBuf> {
+    Ok(std::env::current_exe()?)
+}
+
 fn skill_dirs(home: &Path) -> [(&'static str, PathBuf); 2] {
     [".claude", ".agents"].map(|dir| (dir, home.join(dir).join("skills").join("remote-control")))
 }
@@ -109,16 +127,17 @@ pub(super) fn install_skill_in(home: &Path, exe: &Path) -> Result<String> {
     for (dir, d) in skill_dirs(home) {
         std::fs::create_dir_all(&d).map_err(|e| anyhow!("{}{}{e}", d.display(), tr("：", ": ")))?;
         std::fs::write(d.join("SKILL.md"), &text).map_err(|e| anyhow!("{}{}{e}", d.display(), tr("：", ": ")))?;
-        done.push(format!("~\\{dir}\\skills"));
+        let sep = if cfg!(win_mac_desktop) { '\\' } else { '/' };
+        done.push(format!("~{sep}{dir}{sep}skills"));
     }
     Ok(done.join(tr(" 和 ", " and ")))
 }
 
 /// Writes the skill for Claude Code (`~/.claude/skills`) and Codex (`~/.agents/skills`); where it went.
-#[cfg(win_mac_desktop)]
+#[cfg(any(win_mac_desktop, linux_desktop))]
 pub fn install_skill() -> Result<String> {
     let home = skill_home()?;
-    let exe = crate::install::live_exe()?;
+    let exe = live_exe()?;
     install_skill_in(&home, &exe)
 }
 
@@ -157,10 +176,10 @@ pub(super) fn skill_state_in(home: &Path, exe: &Path) -> SkillState {
 
 /// Checks whether the remote-control skill is installed for both Claude Code
 /// and Codex and matches this executable's path and current template.
-#[cfg(win_mac_desktop)]
+#[cfg(any(win_mac_desktop, linux_desktop))]
 pub fn skill_state() -> SkillState {
     let Ok(home) = skill_home() else { return SkillState::NotInstalled };
-    let Ok(exe) = crate::install::live_exe() else { return SkillState::NotInstalled };
+    let Ok(exe) = live_exe() else { return SkillState::NotInstalled };
     skill_state_in(&home, &exe)
 }
 
@@ -176,7 +195,7 @@ pub(super) fn uninstall_skill_in(home: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(win_mac_desktop)]
+#[cfg(any(win_mac_desktop, linux_desktop))]
 /// Removes the installed remote-control skill from Claude Code and Codex.
 pub fn uninstall_skill() -> Result<()> {
     let home = skill_home()?;
