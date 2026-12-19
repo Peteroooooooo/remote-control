@@ -120,6 +120,7 @@ pub fn run(args: LobbyArgs) -> Result<()> {
             name_draft: None,
             relay_draft: String::new(),
             theme_axes_draft: None,
+            skill_state: crate::term::skill_state(),
         }))
     });
     host::lobby_visible(false);
@@ -152,6 +153,7 @@ struct Lobby {
     name_draft: Option<String>,
     relay_draft: String,
     theme_axes_draft: Option<ThemeAxes>,
+    skill_state: crate::term::SkillState,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1089,6 +1091,86 @@ impl Lobby {
             self.request(&format!("set\t{key}\t{}", value as u8));
         }
         ui.add_space(8.0);
+
+        // AI integration: install the CLI skill for Claude Code and Codex.
+        if !info.host_only {
+            enum SkillAct {
+                Install,
+                Uninstall,
+            }
+            let mut skill_act: Option<SkillAct> = None;
+            let state = self.skill_state;
+            let skill_desc = match state {
+                crate::term::SkillState::NotInstalled => tr(
+                    "为 Claude Code、Codex 安装远程控制 Skill，支持通过终端操作设备",
+                    "Install the remote-control Skill for Claude Code & Codex",
+                ),
+                crate::term::SkillState::Installed => tr("已安装 · 支持 Claude Code、Codex", "Installed · Claude Code & Codex"),
+                crate::term::SkillState::Outdated => tr("已安装（当前程序路径或版本已变更）", "Installed (executable path or version changed)"),
+            };
+            kit::card(ui, p, |ui| {
+                kit::section_title(ui, p, tr("AI 集成", "AI Integration"));
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(tr("配置 AI Skills", "Configure AI Skills")).size(13.5).color(p.text));
+                        kit::muted(ui, p, skill_desc);
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| match state {
+                        crate::term::SkillState::NotInstalled => {
+                            if kit::primary_button(ui, p, tr("安装", "Install")).clicked() {
+                                skill_act = Some(SkillAct::Install);
+                            }
+                        }
+                        crate::term::SkillState::Installed => {
+                            if kit::button(ui, p, tr("卸载", "Uninstall")).clicked() {
+                                skill_act = Some(SkillAct::Uninstall);
+                            }
+                        }
+                        crate::term::SkillState::Outdated => {
+                            if kit::button(ui, p, tr("卸载", "Uninstall")).clicked() {
+                                skill_act = Some(SkillAct::Uninstall);
+                            }
+                            if kit::primary_button(ui, p, tr("更新", "Update")).clicked() {
+                                skill_act = Some(SkillAct::Install);
+                            }
+                        }
+                    });
+                });
+            });
+            if let Some(act) = skill_act {
+                match act {
+                    SkillAct::Install => match crate::term::install_skill() {
+                        Ok(where_) => {
+                            self.message = if crate::i18n::is_en() {
+                                format!("Installed to {where_}; takes effect in new AI chats")
+                            } else {
+                                format!("已安装至 {where_}，将在新建 AI 对话中生效")
+                            };
+                        }
+                        Err(e) => {
+                            self.message = if crate::i18n::is_en() {
+                                format!("Install failed: {e:#}")
+                            } else {
+                                format!("安装失败：{e:#}")
+                            };
+                        }
+                    },
+                    SkillAct::Uninstall => match crate::term::uninstall_skill() {
+                        Ok(()) => self.message = tr("已卸载 AI Skills", "Uninstalled AI Skills").into(),
+                        Err(e) => {
+                            self.message = if crate::i18n::is_en() {
+                                format!("Uninstall failed: {e:#}")
+                            } else {
+                                format!("卸载失败：{e:#}")
+                            };
+                        }
+                    },
+                }
+                self.skill_state = crate::term::skill_state();
+                self.refresh = Instant::now();
+            }
+            ui.add_space(8.0);
+        }
 
         // Private relays.
         let relays = parse_relays(body);
