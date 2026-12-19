@@ -5,7 +5,7 @@ use std::{
 
 use anyhow::{Result, anyhow, bail};
 
-#[cfg(win_mac_desktop)]
+#[cfg(any(win_mac_desktop, linux_desktop))]
 use super::protocol::DATA;
 use super::{
     client::{connect_session, find, runtime},
@@ -424,7 +424,7 @@ pub fn cp_with_opts(from: &str, to: &str, opts: CpCliOpts) -> Result<()> {
     Ok(())
 }
 
-#[cfg(win_mac_desktop)]
+#[cfg(any(win_mac_desktop, linux_desktop))]
 /// Executes one `GuiReq` on `device` over the pooled `rc/term/1` connection.
 fn gui_call(device: &str, req: &crate::agent_gui::GuiReq) -> Result<(serde_json::Value, Vec<u8>)> {
     crate::i18n::init_from_key(&net::default_key_path());
@@ -468,7 +468,7 @@ fn gui_call(device: &str, req: &crate::agent_gui::GuiReq) -> Result<(serde_json:
 }
 
 /// `remote-control windows <device>`
-#[cfg(win_mac_desktop)]
+#[cfg(any(win_mac_desktop, linux_desktop))]
 pub fn windows(device: &str, filter: Option<&str>, wait_secs: f64, json: bool) -> Result<()> {
     let wait_ms = (wait_secs.clamp(0.0, 30.0) * 1000.0) as u32;
     let req = crate::agent_gui::GuiReq::Windows { filter: filter.unwrap_or("").to_string(), wait_ms };
@@ -520,7 +520,7 @@ pub fn windows(device: &str, filter: Option<&str>, wait_secs: f64, json: bool) -
 }
 
 /// Parses `x,y,w,h` into `[i32; 4]`.
-#[cfg(win_mac_desktop)]
+#[cfg(any(win_mac_desktop, linux_desktop))]
 pub fn parse_region(s: &str) -> Result<[i32; 4]> {
     let parts: Vec<i32> = s
         .split(',')
@@ -533,7 +533,7 @@ pub fn parse_region(s: &str) -> Result<[i32; 4]> {
     Ok([parts[0], parts[1], parts[2], parts[3]])
 }
 
-#[cfg(win_mac_desktop)]
+#[cfg(any(win_mac_desktop, linux_desktop))]
 /// `remote-control shot <device>`
 #[allow(clippy::too_many_arguments)]
 pub fn shot(
@@ -608,7 +608,7 @@ pub fn shot(
 }
 
 /// `remote-control ui <device> ...`
-#[cfg(win_mac_desktop)]
+#[cfg(any(win_mac_desktop, linux_desktop))]
 pub fn ui(device: &str, req: crate::agent_gui::GuiReq, json: bool) -> Result<()> {
     let is_tree = matches!(req, crate::agent_gui::GuiReq::UiTree { .. });
     let (val, _) = gui_call(device, &req)?;

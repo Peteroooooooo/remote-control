@@ -1,4 +1,5 @@
 // Platform adapters declared at the crate root for the Linux desktop feature.
+mod agent_gui;
 mod codec;
 mod host;
 mod input;
