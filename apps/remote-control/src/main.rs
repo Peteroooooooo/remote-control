@@ -180,6 +180,66 @@ enum Cmd {
     #[cfg(win_mac_desktop)]
     #[command(flatten)]
     Desktop(DesktopCmd),
+    #[cfg(linux_desktop)]
+    #[command(flatten)]
+    LinuxGui(LinuxGuiCmd),
+}
+
+/// Linux client commands for a Windows/macOS host's GUI agent (same JSON
+/// requests as the Windows/macOS desktop build's `windows`, `shot`, `ui`).
+#[cfg(linux_desktop)]
+#[derive(Subcommand)]
+enum LinuxGuiCmd {
+    /// List monitors, desktop environment state, and visible windows on a remote device.
+    Windows {
+        /// Device name (exact or partial match) or device id.
+        device: String,
+        /// Optional substring filter on window title or app name.
+        #[arg(long)]
+        filter: Option<String>,
+        /// Wait up to N seconds for a matching window to appear.
+        #[arg(long, default_value_t = 0.0)]
+        wait: f64,
+        /// Print structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Capture a fast JPEG (default) or PNG screenshot of a remote screen, monitor, region, or window.
+    Shot {
+        /// Device name (exact or partial match) or device id.
+        device: String,
+        /// Output image path (default: a unique `.jpg` in the temp dir).
+        out: Option<std::path::PathBuf>,
+        /// Capture a specific window by HWND (from `windows`).
+        #[arg(long, default_value_t = 0)]
+        hwnd: u64,
+        /// Capture a specific monitor index (from `windows`).
+        #[arg(long)]
+        monitor: Option<u8>,
+        /// Capture a specific desktop rectangle `x,y,w,h`.
+        #[arg(long)]
+        region: Option<String>,
+        /// Max output width in pixels (default: 1280; 0 = original resolution).
+        #[arg(long, default_value_t = 1280)]
+        max_width: u32,
+        /// Use active SudoVDA virtual display (and move `--hwnd` there if specified).
+        #[arg(long)]
+        vdisplay: bool,
+        /// Image format: `jpg` (default, 4-6x smaller) or `png` (lossless).
+        #[arg(long)]
+        format: Option<String>,
+        /// JPEG quality 10..=100 (default: 82).
+        #[arg(long, default_value_t = 82)]
+        quality: u8,
+        /// Print structured JSON metadata.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect UI Automation (UIA) control trees and perform GUI actions on a remote device.
+    Ui {
+        #[command(subcommand)]
+        action: UiCmd,
+    },
 }
 
 #[cfg(win_mac_desktop)]
@@ -337,7 +397,7 @@ enum DesktopCmd {
     },
 }
 
-#[cfg(win_mac_desktop)]
+#[cfg(any(win_mac_desktop, linux_desktop))]
 #[derive(Subcommand)]
 enum UiCmd {
     /// Dump the UI Automation control tree for a remote window.
@@ -664,6 +724,50 @@ fn main() -> Result<()> {
         Cmd::Update => anyhow::bail!("self-update is not supported on Linux ({})", release::MANIFEST),
         #[cfg(win_mac_desktop)]
         Cmd::Desktop(a) => run_desktop(a),
+        #[cfg(linux_desktop)]
+        Cmd::LinuxGui(a) => run_linux_gui(a),
+    }
+}
+
+#[cfg(linux_desktop)]
+fn run_linux_gui(cmd: LinuxGuiCmd) -> Result<()> {
+    match cmd {
+        LinuxGuiCmd::Windows { device, filter, wait, json } => term::windows(&device, filter.as_deref(), wait, json),
+        LinuxGuiCmd::Shot { device, out, hwnd, monitor, region, max_width, vdisplay, format, quality, json } => {
+            term::shot(&device, out, hwnd, monitor, region.as_deref(), max_width, vdisplay, format.as_deref(), quality, json)
+        }
+        LinuxGuiCmd::Ui { action } => match action {
+            UiCmd::Tree { device, hwnd, max_depth, max_nodes, json } => {
+                term::ui(&device, agent_gui::GuiReq::UiTree { hwnd, max_depth, max_nodes }, json)
+            }
+            UiCmd::Invoke { device, hwnd, name, auto_id, control_type, json } => {
+                term::ui(&device, agent_gui::GuiReq::UiInvoke { hwnd, name, auto_id, control_type }, json)
+            }
+            UiCmd::SetValue { device, hwnd, name, auto_id, value, json } => {
+                term::ui(&device, agent_gui::GuiReq::UiSetValue { hwnd, name, auto_id, value }, json)
+            }
+            UiCmd::Click { device, x, y, button, double, hwnd, bg, vdisplay, json } => {
+                let btn = match button.to_ascii_lowercase().as_str() {
+                    "left" | "l" => 0,
+                    "right" | "r" => 1,
+                    "middle" | "m" => 2,
+                    other => anyhow::bail!("unknown button `{other}` (expected left, right, or middle)"),
+                };
+                term::ui(&device, agent_gui::GuiReq::UiClick { x, y, button: btn, double, hwnd, bg, vdisplay }, json)
+            }
+            UiCmd::Type { device, text, hwnd, enter, vdisplay, raw_keys, json } => {
+                term::ui(&device, agent_gui::GuiReq::UiType { text, hwnd, enter, vdisplay, raw_keys }, json)
+            }
+            UiCmd::Key { device, combo, hwnd, vdisplay, json } => {
+                term::ui(&device, agent_gui::GuiReq::UiKey { combo, hwnd, vdisplay }, json)
+            }
+            UiCmd::Scroll { device, x, y, delta, horizontal, json } => {
+                term::ui(&device, agent_gui::GuiReq::UiScroll { x, y, delta, horizontal }, json)
+            }
+            UiCmd::Focus { device, hwnd, vdisplay, json } => {
+                term::ui(&device, agent_gui::GuiReq::UiFocus { hwnd, vdisplay }, json)
+            }
+        },
     }
 }
 

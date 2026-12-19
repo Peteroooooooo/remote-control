@@ -16,7 +16,7 @@ mod shell;
 mod skill;
 
 pub use cli::{CP_HELP, CpCliOpts, EXEC_HELP, ExecCliOpts, cp_with_opts, exec_with_opts};
-#[cfg(win_mac_desktop)]
+#[cfg(any(win_mac_desktop, linux_desktop))]
 pub use cli::{shot, ui, windows};
 #[cfg(win_mac_desktop)]
 pub use skill::{SkillState, install_skill, skill_state, uninstall_skill};
