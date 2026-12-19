@@ -24,7 +24,7 @@ use std::{
     sync::mpsc,
     time::{Duration, Instant},
 };
-use winit::{event_loop::EventLoopProxy, window::Window};
+use winit::{event::WindowEvent, event_loop::EventLoopProxy, window::Window};
 
 #[derive(Default, Args)]
 pub struct LobbyArgs {
@@ -91,6 +91,7 @@ pub fn run(args: LobbyArgs) -> Result<()> {
         // GNOME may not have a StatusNotifier watcher. Never hide the only
         // available control surface on close when the tray is unavailable.
         tray = Tray(proxy.clone()).spawn().ok();
+        let tray_available = tray.is_some();
         host::lobby_visible(true);
         let (tx, file_events) = mpsc::channel();
         let repaint = proxy;
@@ -121,6 +122,7 @@ pub fn run(args: LobbyArgs) -> Result<()> {
             relay_draft: String::new(),
             theme_axes_draft: None,
             skill_state: crate::term::skill_state(),
+            tray_available,
         }))
     });
     host::lobby_visible(false);
@@ -154,6 +156,7 @@ struct Lobby {
     relay_draft: String,
     theme_axes_draft: Option<ThemeAxes>,
     skill_state: crate::term::SkillState,
+    tray_available: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -387,6 +390,16 @@ impl Drop for Lobby {
 impl gui::App for Lobby {
     fn finished(&self) -> bool {
         self.deadline.is_some_and(|d| Instant::now() >= d)
+    }
+    fn event(&mut self, window: &Window, event: &WindowEvent) -> bool {
+        // With a tray icon, closing the window hides it there so the node
+        // stays online; without one, close exits as before (never trap the
+        // user with no way back).
+        if matches!(event, WindowEvent::CloseRequested) && self.tray_available {
+            window.set_visible(false);
+            return true;
+        }
+        false
     }
     fn poll(&mut self, w: &Window) {
         if w.is_visible() == Some(false) {
