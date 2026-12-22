@@ -260,8 +260,91 @@ pub fn set_privacy_screen(on: bool, error: String, allowed: bool, physical: bool
         }
     }
     win.displays.privacy.allowed.store(allowed, Ordering::SeqCst);
+    if on || !allowed {
+        win.displays.exclusive.lock().unwrap().offers.pending = None;
+    }
     *win.displays.privacy.error.lock().unwrap() = (!error.is_empty()).then_some(error);
     crate::toolbar::on_privacy_changed();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum DisplayTrigger { Follow, Fps(u8) }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DisplayOffer {
+    pub trigger: DisplayTrigger,
+    pub monitor: String,
+    pub source_hz: u16,
+    pub spec: crate::proto::VdisplaySpec,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct DisplayOffers {
+    pub pending: Option<DisplayOffer>,
+    dismissed: Vec<DisplayTrigger>,
+}
+
+impl DisplayOffers {
+    pub(crate) fn present(&mut self, offer: Option<DisplayOffer>) -> bool {
+        self.pending = offer.filter(|o| !self.dismissed.contains(&o.trigger));
+        self.pending.is_some()
+    }
+    pub(crate) fn take(&mut self, expected: &DisplayOffer, dismiss: bool) -> bool {
+        if self.pending.as_ref() != Some(expected) { return false; }
+        self.pending = None;
+        if dismiss { self.dismissed.push(expected.trigger); }
+        true
+    }
+}
+
+pub(crate) fn with_display_offers<R>(f: impl FnOnce(&mut DisplayOffers) -> R) -> R {
+    let win = crate::window::current_instance();
+    f(&mut win.displays.exclusive.lock().unwrap().offers)
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct ExclusiveDisplay {
+    pub on: bool,
+    pub display_id: String,
+    pub spec: Option<crate::proto::VdisplaySpec>,
+    pub offers: DisplayOffers,
+    pub privacy_confirmed: bool,
+    pub allowed: Option<bool>,
+    notice: Option<String>,
+}
+
+pub(crate) fn confirm_exclusive_permission(allowed: bool) {
+    crate::window::current_instance().displays.exclusive.lock().unwrap().privacy_confirmed = allowed;
+}
+
+pub(crate) fn exclusive_display() -> ExclusiveDisplay {
+    crate::window::current_instance().displays.exclusive.lock().unwrap().clone()
+}
+
+pub(super) fn take_exclusive_notice() -> Option<String> {
+    crate::window::current_instance().displays.exclusive.lock().unwrap().notice.take()
+}
+
+pub(crate) fn reset_exclusive_display() {
+    *crate::window::current_instance().displays.exclusive.lock().unwrap() = ExclusiveDisplay::default();
+    crate::quality::current().clear_exclusive_display_support();
+    crate::toolbar::refresh();
+}
+
+pub(crate) fn set_exclusive_display(on: bool, display_id: String, spec: crate::proto::VdisplaySpec, allowed: bool, error: String) {
+    {
+        let win = crate::window::current_instance();
+        let mut state = win.displays.exclusive.lock().unwrap();
+        let mut offers = std::mem::take(&mut state.offers);
+        if on || !allowed { offers.pending = None; }
+        *state = ExclusiveDisplay { offers, on, display_id, spec: on.then_some(spec), privacy_confirmed: state.privacy_confirmed,
+            allowed: Some(allowed), notice: (!error.is_empty()).then(|| error.clone()) };
+    }
+    if !error.is_empty() {
+        set_vdisplay_error(error);
+        super::post_exclusive_notice();
+    }
+    crate::toolbar::refresh();
 }
 
 pub fn privacy_screen() -> bool {
@@ -437,6 +520,29 @@ pub fn set_monitors(current: usize, list: &[MonitorDesc]) {
     };
     if changed {
         game_mouse::request_stop();
+    }
+    {
+        let mut excl = win.displays.exclusive.lock().unwrap();
+        if let Some(o) = &excl.offers.pending {
+            let keep = list.get(current).is_some_and(|m| {
+                !m.is_virtual
+                    && m.id == o.monitor
+                    && m.width > 0
+                    && m.height > 0
+                    && m.hz > 0
+                    && match o.trigger {
+                        DisplayTrigger::Follow => {
+                            (m.width, m.height) != (u32::from(o.spec.width), u32::from(o.spec.height))
+                                || m.hz != o.spec.hz
+                                || m.dpi_percent != o.spec.dpi_percent
+                        }
+                        DisplayTrigger::Fps(fps) => m.hz < u16::from(fps),
+                    }
+            });
+            if !keep {
+                excl.offers.pending = None;
+            }
+        }
     }
     let mut pending = win.displays.monitor_dpi.requested.lock().unwrap();
     for m in list {
@@ -927,6 +1033,7 @@ mod tests {
 
 pub(crate) struct DisplaysState {
     roster: DisplayState,
+    exclusive: Mutex<ExclusiveDisplay>,
     privacy: PrivacyState,
     monitor_dpi: MonitorDpiState,
 }
@@ -935,6 +1042,7 @@ impl DisplaysState {
     pub(crate) fn new() -> Self {
         Self {
             roster: DisplayState::new(),
+            exclusive: Mutex::default(),
             privacy: PrivacyState::new(),
             monitor_dpi: MonitorDpiState { session: Mutex::default(), requested: Mutex::default() },
         }

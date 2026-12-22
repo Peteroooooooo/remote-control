@@ -298,6 +298,11 @@ pub fn run(a: LobbyArgs) -> Result<()> {
     if !backend::PREVIEW {
         let (shown, quit) = (b.clone(), b.clone());
         tray::spawn(&key, move || shown.set_visible(true), move || quit.quit());
+        #[cfg(windows)]
+        {
+            let exit_ex = b.clone();
+            tray::set_exclusive_exit_handler(move || exit_ex.exit_exclusive_display());
+        }
     }
     {
         // Closing the window (or Windows ending the session) ends the

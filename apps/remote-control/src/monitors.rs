@@ -747,6 +747,15 @@ pub fn refresh_after_change(sel: &Selection) -> Msg {
     apply_refreshed_list(sel, &paths, found.into_iter().map(|f| f.desc).collect())
 }
 
+pub(crate) fn refresh_after_change_many(vd: Option<&VirtualDisplayManager>, sels: &[&Selection]) -> Vec<Msg> {
+    if sels.is_empty() {
+        return Vec::new();
+    }
+    let (found, paths) = enumerate(vd).unwrap_or_default();
+    let list: Vec<_> = found.into_iter().map(|f| f.desc).collect();
+    sels.iter().map(|sel| apply_refreshed_list(sel, &paths, list.clone())).collect()
+}
+
 fn unique_private_source(name: Option<String>, live: &[vdisplay::VirtualDisplayInfo]) -> Option<String> {
     name.filter(|name| !name.is_empty() && !live.iter().any(|d| d.device_name.eq_ignore_ascii_case(name)))
 }

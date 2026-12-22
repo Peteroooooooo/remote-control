@@ -589,6 +589,7 @@ pub fn build_vdisp_hello(device: &str, read_only: bool) -> VdisplayHello {
         auto_privacy: pref.auto_privacy,
         rejoin: false,
         prefer_physical: !pref.privacy_overlay,
+        exclusive_display: cfg!(windows),
     }
 }
 
@@ -770,7 +771,10 @@ impl QualitySession {
     /// "Follow controller" virtual display spec matching the monitor holding the viewer window
     /// (clamped to 1280..=3840 long side, 720..=2160 short side, 60..=240 Hz, even pixels).
     pub fn follow_vdisplay_spec(&self) -> VdisplaySpec {
-        let s = self.screen();
+        Self::spec_for_screen(self.screen())
+    }
+
+    pub(crate) fn spec_for_screen(s: Screen) -> VdisplaySpec {
         let (mut w, mut h) = if s.size.0 >= 640 && s.size.1 >= 480 { s.size } else { (1920, 1080) };
         if w >= h {
             w = (w.clamp(crate::vdisplay::MIN_LONG_SIDE, crate::vdisplay::MAX_LONG_SIDE)) & !1;
@@ -964,6 +968,16 @@ impl QualitySession {
     /// For the menu's last line: what the host streams now, if it said.
     pub fn streaming(&self) -> Option<((u32, u32), Streaming)> {
         self.state.lock().unwrap().as_ref().and_then(|s| s.streaming)
+    }
+
+    pub fn exclusive_display_supported(&self) -> bool {
+        self.streaming().is_some_and(|(_, s)| s.exclusive_display_supported)
+    }
+
+    pub fn clear_exclusive_display_support(&self) {
+        if let Some((_, info)) = self.state.lock().unwrap().as_mut().and_then(|s| s.streaming.as_mut()) {
+            info.exclusive_display_supported = false;
+        }
     }
 
     /// The host is a Mac (it said so in `Msg::Info`).

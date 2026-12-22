@@ -200,6 +200,7 @@ fn privacy_preferred_spec_and_grace_cancel_invariants() {
         auto_privacy: false,
         rejoin: false,
         prefer_physical: false,
+        exclusive_display: false,
     };
 
     assert_eq!(preferred_spec(&mk_hello(0)), None);

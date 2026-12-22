@@ -127,11 +127,17 @@ impl Node {
     /// One request from the lobby (see the module comment and `lobby`).
     pub fn request(&self, line: &str) -> String {
         let mut f: Vec<&str> = line.split('\t').collect();
+        let mut include_vexclusive = false;
         if f[0] == "wait-snapshot" {
             let Some(last) = f.get(1).and_then(|n| n.parse::<u64>().ok()) else {
                 return "err\tbad snapshot generation".into();
             };
-            let tray = match &f[2..] {
+            let mut wait_args = &f[2..];
+            if wait_args.last() == Some(&"vexclusive") {
+                include_vexclusive = true;
+                wait_args = &wait_args[..wait_args.len() - 1];
+            }
+            let tray = match wait_args {
                 [] | [_] | [_, "file-text"] => false,
                 [_, "file-text", "tray"] => true,
                 _ => return "err\tbad wait-snapshot arguments".into(),
@@ -244,21 +250,26 @@ impl Node {
             _ => {}
         }
         let _rt = self.sh.rt.enter();
+        let snap_has_vexclusive = matches!(f[0], "snapshot" | "peek") && f.last() == Some(&"vexclusive");
+        if snap_has_vexclusive {
+            include_vexclusive = true;
+        }
+        let snap_args = if snap_has_vexclusive { &f[..f.len() - 1] } else { f.as_slice() };
         #[cfg(win_mac_desktop)]
-        if let ["snapshot" | "peek", window, "file-text"] = f.as_slice() {
+        if let ["snapshot" | "peek", window, "file-text"] = snap_args {
             self.text_heartbeat(window);
         }
         let id = |i: usize| f.get(i).and_then(|s| s.trim().parse::<EndpointId>().ok());
         let mut notify = true;
         let r = match f[0] {
             "snapshot" => {
-                let (snap, changed) = self.snapshot(true, f.get(1).copied());
+                let (snap, changed) = self.snapshot(true, snap_args.get(1).copied(), include_vexclusive);
                 notify = changed;
                 Ok(snap)
             }
             "peek" => {
                 notify = false;
-                Ok(self.snapshot(false, None).0)
+                Ok(self.snapshot(false, None, include_vexclusive).0)
             }
             #[cfg(win_mac_desktop)]
             "file-text" => {
@@ -469,6 +480,8 @@ impl Node {
             },
             #[cfg(win_mac_desktop)]
             "vdisplay-close" => self.vdisplay_close(f.get(1).copied().unwrap_or("")),
+            #[cfg(windows)]
+            "vdisplay-exit-exclusive" => self.vdisplay_exit_exclusive(),
             #[cfg(win_mac_desktop)]
             "vdisplay-install" => self.vdisplay_install(),
             #[cfg(win_mac_desktop)]
@@ -540,7 +553,8 @@ impl Node {
     /// open then; `window` names that window (its process and showing,
     /// `pid-n`), so a window closed and opened again within `LOBBY_GONE`
     /// still counts as closed.
-    fn snapshot(&self, seen: bool, window: Option<&str>) -> (String, bool) {
+    fn snapshot(&self, seen: bool, window: Option<&str>, include_vexclusive: bool) -> (String, bool) {
+        let _ = include_vexclusive;
         let sh = &self.sh;
         let mut st = sh.st.lock().unwrap();
         let generation = self.state_generation();
@@ -673,6 +687,10 @@ impl Node {
             let (state, err) = format_driver_state(&vd.driver_state(false));
             let (lw, lh, lhz) = vd.last_local_spec();
             out += &format!("vdriver\t{state}\t{lw}\t{lh}\t{lhz}\t{err}\n");
+            #[cfg(windows)]
+            if include_vexclusive && vd.is_exclusive_display_active() {
+                out += "vexclusive\n";
+            }
             for d in vd.list() {
                 out += &format_vdisp_row(&d);
             }
@@ -754,6 +772,16 @@ impl Node {
             self.sh.privacy.close_local_display(vd, target)?
         };
         Ok(format!("{}\t{}", removed.slot, removed.id))
+    }
+
+    #[cfg(windows)]
+    fn vdisplay_exit_exclusive(&self) -> Result<String> {
+        let vd = self.vdisplay_mgr()?;
+        if self.sh.privacy.exit_exclusive_display_local()? {
+            crate::host::notify_exclusive_display_changed(vd);
+            self.sh.changed();
+        }
+        Ok(String::new())
     }
 
     fn vdisplay_install(&self) -> Result<String> {
@@ -1425,7 +1453,7 @@ pub(crate) fn request_timeout(req: &str, default: Duration) -> Duration {
         "admin-check-update" | "admin-get-config" | "admin-set-config" | "prepare-update" => 30,
         "code" | "batch-code" | "batch-code-reuse" | "batch-revoke" | "revoke" |
         "paste" | "allow-batch" | "relay-claim" | "relay-use" | "vdisplay-install" | "vdisplay-uninstall" |
-        "vdisplay-add" | "vdisplay-close" => 60,
+        "vdisplay-add" | "vdisplay-close" | "vdisplay-exit-exclusive" => 60,
         _ => 0,
     };
     default.max(Duration::from_secs(seconds))

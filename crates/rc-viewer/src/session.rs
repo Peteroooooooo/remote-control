@@ -82,6 +82,8 @@ pub trait Callback: Send + Sync + 'static {
     fn on_cursor_pos(&self, session_token: u64, visible: bool, x: i32, y: i32);
     // Optional on platforms that do not implement game mouse (e.g. the iOS C callback).
     fn on_relative_mouse(&self, _session_token: u64, _active: bool) {}
+    fn on_exclusive_capability(&self, _token: u64, _supported: bool) {}
+    fn on_exclusive_state(&self, _token: u64, _on: bool, _id: &str, _spec: rc_proto::proto::VdisplaySpec, _allowed: bool, _error: &str) {}
     fn on_touch_capability(&self, _token: u64, _supported: bool) {}
     /// The host is a Mac (`Streaming::host_mac`): the viewer shows its Mac controls.
     fn on_host_mac(&self, _token: u64, _mac: bool) {}
@@ -675,6 +677,14 @@ impl DialErr {
     }
 }
 
+fn hello_caps(hevc: bool, os: &str) -> u8 {
+    let video = if hevc { CAN_HEVC } else { 0 };
+    match os {
+        "ios" | "android" => video | rc_proto::proto::CAN_RELATIVE_MOUSE,
+        _ => video,
+    }
+}
+
 impl Peer {
     fn can_relay_only(&self) -> bool {
         let (_, own, extra) = (self.candidates)();
@@ -853,9 +863,9 @@ impl Peer {
         }
         // Mark exactly what this Hello advertises. A fallback racing another dial
         // only restarts it if that dial still advertised HEVC.
-        let hevc = if *self.can_hevc.borrow_and_update() { CAN_HEVC } else { 0 };
+        let caps = hello_caps(*self.can_hevc.borrow_and_update(), std::env::consts::OS);
         let hello = Msg::Hello {
-            caps: hevc | if cfg!(target_os = "android") { rc_proto::proto::CAN_RELATIVE_MOUSE } else { 0 },
+            caps,
             proof: line.proof.clone(),
             quality: vs.quality,
             vdisplay,
@@ -1705,6 +1715,9 @@ async fn run_session(
         token,
     );
 
+    let mut exclusive_supported = false;
+    let mut info_received = false;
+    let mut pending_exclusive_state: Option<(bool, String, _, bool, String)> = None;
     let touch_supported = Arc::new(AtomicBool::new(false));
     let (writer_tx, _writer_guard) = spawn_control_writer(input_rx, touch_supported.clone());
 
@@ -1796,6 +1809,7 @@ async fn run_session(
         let mut lost: Option<Rejoin> = None;
         let mut fresh = None;
         match ev {
+            LoopEvent::Outbound(Some(Msg::SetExclusiveDisplay { .. })) if !exclusive_supported => {}
             LoopEvent::Outbound(Some(Msg::TouchFrame(_))) if !touch_supported.load(Ordering::Relaxed) => {}
             LoopEvent::Outbound(Some(Msg::Throttle { .. })) => {
                 sync_viewer_lifecycle(&peer.throttle, &tasks.out_tx);
@@ -1888,6 +1902,10 @@ async fn run_session(
                 // host hint during the switch or on a fresh link that never sends one.
                 cb.on_relative_mouse(token, false);
                 touch_supported.store(false, Ordering::Relaxed);
+                exclusive_supported = false;
+                info_received = false;
+                pending_exclusive_state = None;
+                cb.on_exclusive_capability(token, false);
                 cb.on_touch_capability(token, false);
                 let _ = writer_tx.send(None);
                 tasks.abort_all();
@@ -1986,6 +2004,16 @@ async fn run_session(
                 }
                 Msg::Info { width, height, encoder, streaming: s } => {
                     touch_supported.store(s.multi_touch_supported, Ordering::Relaxed);
+                    info_received = true;
+                    exclusive_supported = s.exclusive_display_supported;
+                    cb.on_exclusive_capability(token, exclusive_supported);
+                    if exclusive_supported {
+                        if let Some((on, display_id, spec, allowed, error)) = pending_exclusive_state.take() {
+                            cb.on_exclusive_state(token, on, &display_id, spec, allowed, &error);
+                        }
+                    } else {
+                        pending_exclusive_state = None;
+                    }
                     cb.on_touch_capability(token, s.multi_touch_supported);
                     cb.on_host_mac(token, s.host_mac);
                     max_bps = u64::from(s.max_kbps).saturating_mul(1000);
@@ -1998,6 +2026,13 @@ async fn run_session(
                     if !connected_notified {
                         connected_notified = true;
                         cb.on_session_state(token, "connected", "");
+                    }
+                }
+                Msg::ExclusiveDisplayState { on, display_id, spec, allowed, error } => {
+                    if !info_received {
+                        pending_exclusive_state = Some((on, display_id, spec, allowed, error));
+                    } else if exclusive_supported {
+                        cb.on_exclusive_state(token, on, &display_id, spec, allowed, &error);
                     }
                 }
                 Msg::Monitors { list, current } => {
@@ -2297,6 +2332,10 @@ async fn run_session(
         peer.audio.runtime.request_reset();
         while clip_rx.try_recv().is_ok() {}
         touch_supported.store(false, Ordering::Relaxed);
+        exclusive_supported = false;
+        info_received = false;
+        pending_exclusive_state = None;
+        cb.on_exclusive_capability(token, false);
         tasks = spawn_conn_tasks(&conn, new_send, new_recv, &writer_tx, &frame_q, &audio_tx, &peer.audio.runtime, &peer.away, &cb, token);
         *key_decoded_slot.lock().unwrap() = Some(tasks.rx_ev_tx.clone());
         referee = PathReferee::new(initial_path_id(&conn));
@@ -2364,7 +2403,7 @@ fn flush_takeover_ctrl(
         match msg {
             ref input if is_common_input(input) => {}
             Msg::InputTick { .. } | Msg::TouchFrame(_) | Msg::ReleaseAll | Msg::SetMonitorDpi { .. } => {}
-            Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. } => {
+            Msg::SetExclusiveDisplay { .. } | Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. } => {
                 dropped_vdisplay_op = true;
             }
             Msg::VirtualDisplayDriverInstall => {
@@ -2517,6 +2556,21 @@ fn cursor_to_rgba(img: &CursorImage) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mobile_hello_advertises_relative_mouse_even_after_hevc_fallback() {
+        for os in ["ios", "android", "macos"] {
+            for hevc in [true, false] {
+                let wire = Msg::Hello {
+                    caps: hello_caps(hevc, os), proof: String::new(),
+                    quality: Quality::default(), vdisplay: VdisplayHello::default(),
+                }.encode();
+                let Msg::Hello { caps, .. } = Msg::decode(&wire[4..]).unwrap() else { panic!("expected Hello") };
+                assert_eq!(caps & rc_proto::proto::CAN_RELATIVE_MOUSE != 0, os != "macos");
+                assert_eq!(caps & CAN_HEVC != 0, hevc);
+            }
+        }
+    }
 
     fn test_net_hook() -> NetHook {
         NetHook {
@@ -3150,6 +3204,7 @@ mod tests {
                     };
                     let offered = supported && attempt == 0;
                     assert_eq!(caps & CAN_HEVC != 0, offered);
+                    assert_eq!(caps & rc_proto::proto::CAN_RELATIVE_MOUSE != 0, cfg!(any(target_os = "ios", target_os = "android")));
                     assert_eq!(vdisplay.rejoin, attempt != 0);
                     assert_eq!(session.fallback_to_h264(), offered);
                     assert!(!session.fallback_to_h264());
@@ -3250,6 +3305,7 @@ mod tests {
         ctrl_tx.send(Msg::TextInput { text: "stale".into() }).unwrap();
         ctrl_tx.send(Msg::ImeTapUp { seq: 7 }).unwrap();
         ctrl_tx.send(Msg::VirtualDisplayCreate { width: 1920, height: 1080, hz: 60, dpi_percent: 100, auto: false }).unwrap();
+        ctrl_tx.send(Msg::SetExclusiveDisplay { on: true, spec: Default::default() }).unwrap();
         ctrl_tx.send(Msg::VirtualDisplayDriverInstall).unwrap();
         ctrl_tx.send(Msg::SetMonitorDpi { monitor_id: "screen".into(), dpi_percent: 150 }).unwrap();
         ctrl_tx.send(Msg::Audio(AudioCfg::default())).unwrap();
@@ -3273,6 +3329,7 @@ mod tests {
 
         let mut sent = Vec::new();
         while let Ok(m) = out_rx.try_recv() {
+            assert!(!matches!(&m, Msg::SetExclusiveDisplay { .. }), "new transport has not advertised support");
             sent.push(m);
         }
         assert!(!sent.iter().any(|m| matches!(m, Msg::MouseDelta { .. } | Msg::MouseButton { .. } | Msg::Key { .. } | Msg::TextInput { .. } | Msg::InputTick { .. } | Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayDriverInstall | Msg::SetMonitorDpi { .. })));

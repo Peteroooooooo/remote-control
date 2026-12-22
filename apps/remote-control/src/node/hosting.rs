@@ -21,7 +21,7 @@ impl Shared {
         host::close_sessions(net::CLOSE_DISCONNECTED);
         self.files.disconnect(peer);
         #[cfg(all(windows, win_mac_desktop))]
-        let lease_id = self.privacy.active_lease_id();
+        let (lease_id, exclusive_gen) = (self.privacy.active_lease_id(), self.privacy.active_exclusive_gen());
         #[cfg(all(not(windows), win_mac_desktop))]
         let mac_token = if peer.is_none() { self.privacy.prepare_host_disconnect() } else { None };
         drop(st);
@@ -32,10 +32,18 @@ impl Shared {
             let name = if peer.is_some() { "privacy-revoke" } else { "privacy-disconnect" };
             if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(move || {
                 #[cfg(windows)]
-                if let Some(id) = lease_id
-                    && let Err(e) = privacy.disconnect_lease(id, peer.map(|p| p.to_string()).as_deref())
                 {
-                    log!("privacy: disconnect restore failed: {e:#}");
+                    let peer_str = peer.map(|p| p.to_string());
+                    if let Some(id) = lease_id
+                        && let Err(e) = privacy.disconnect_lease(id, peer_str.as_deref())
+                    {
+                        log!("privacy: disconnect restore failed: {e:#}");
+                    }
+                    if let Some(gen_id) = exclusive_gen
+                        && let Err(e) = privacy.disconnect_exclusive_gen(gen_id, peer_str.as_deref())
+                    {
+                        log!("privacy: exclusive disconnect restore failed: {e:#}");
+                    }
                 }
                 #[cfg(not(windows))]
                 if let Some(id) = peer {
@@ -1395,7 +1403,9 @@ async fn admit_inner(
                 let _ = old_id;
             }
             if let Some((old_id, old_cut)) = evicted {
-                #[cfg(win_mac_desktop)]
+                #[cfg(all(win_mac_desktop, windows))]
+                let transferred_exclusive = sh.privacy.transfer_owner(&old_id.to_string(), &device.to_string());
+                #[cfg(all(win_mac_desktop, not(windows)))]
                 sh.privacy.transfer_owner(&old_id.to_string(), &device.to_string());
                 crate::sessions::close_slot(Arc::as_ptr(&old_cut) as usize, net::CLOSE_TAKEN_OVER);
                 log!("desktop takeover: {} → {}", old_id.fmt_short(), device.fmt_short());
@@ -1409,6 +1419,12 @@ async fn admit_inner(
                         && let Err(e) = sh.privacy.disconnect_lease(id, Some(&device.to_string()))
                     {
                         log!("privacy: revoked takeover cleanup failed: {e:#}");
+                    }
+                    #[cfg(all(win_mac_desktop, windows))]
+                    if let Some(gen_id) = transferred_exclusive
+                        && let Err(e) = sh.privacy.disconnect_exclusive_gen(gen_id, Some(&device.to_string()))
+                    {
+                        log!("privacy: revoked takeover exclusive cleanup failed: {e:#}");
                     }
                     #[cfg(all(win_mac_desktop, not(windows)))]
                     if let Err(e) = sh.privacy.disable_from_peer(&device.to_string(), true) {

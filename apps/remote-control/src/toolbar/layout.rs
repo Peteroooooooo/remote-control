@@ -571,6 +571,9 @@ fn mon_cache_key(dpi_px: i32, st: &State, look: &Look, kind: MonPopupKind) -> u6
         MonPopupKind::More => 4u8,
         MonPopupKind::NoDisplay => 5u8,
     };
+    look.display_offer.as_ref().map(|o| (o.trigger, &o.monitor, o.source_hz, o.spec.width, o.spec.height, o.spec.hz, o.spec.dpi_percent)).hash(&mut h);
+    (look.exclusive_display_supported, look.exclusive_display_on, &look.exclusive_display_id,
+        look.exclusive_display_spec.map(|s| (s.width, s.height, s.hz, s.dpi_percent))).hash(&mut h);
     let is_detached = window::detached();
     (tag, dpi_px, look.full, theme::light(), is_en(), is_detached).hash(&mut h);
     (

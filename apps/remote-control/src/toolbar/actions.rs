@@ -706,6 +706,35 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<usize>
             window::clear_vdisplay_error();
             window::clear_privacy_error();
         }
+        MonAction::FollowDisplay => {
+            let offer = (!window::detached()).then(|| look().display_offer_for(window::DisplayTrigger::Follow, quality::follow_vdisplay_spec())).flatten();
+            window::with_display_offers(|s| s.present(offer));
+        }
+        MonAction::DismissOffer(offer) => {
+            window::with_display_offers(|s| s.take(&offer, true));
+        }
+        MonAction::SetExclusive(_) | MonAction::UpdateExclusive | MonAction::AcceptOffer(_) => {
+            let state = window::exclusive_display();
+            if !window::input() || window::detached() || !window::privacy_allowed()
+                || !quality::current().exclusive_display_supported() || !state.privacy_confirmed || state.allowed == Some(false) {
+                return None;
+            }
+            let mut target = None;
+            let on = match action {
+                MonAction::AcceptOffer(o) => {
+                    if !window::with_display_offers(|s| s.take(&o, false)) || look().display_offer_for(o.trigger, quality::follow_vdisplay_spec()).as_ref() != Some(&o) { return None; }
+                    target = Some(o.spec);
+                    true
+                }
+                MonAction::SetExclusive(on) if on != state.on => on,
+                MonAction::UpdateExclusive if state.on => true,
+                _ => return None,
+            };
+            let spec = if on { target.unwrap_or_else(quality::follow_vdisplay_spec) } else { Default::default() };
+            if !window::try_send_ctrl(Msg::SetExclusiveDisplay { on, spec }) {
+                window::set_vdisplay_error(tr("连接已更改，未发送超级屏请求", "Connection changed; Super Display request not sent").into());
+            }
+        }
         MonAction::TogglePrivacy => {
             if !window::privacy_allowed() {
                 return None;
@@ -1442,6 +1471,13 @@ unsafe fn pop_wndproc_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 .unwrap_or_default();
                 if let Some(c) = chip {
                     c.choose();
+                    if let Chip::Fps(fps) = c {
+                        let offer = (!window::detached()).then(|| look().display_offer_for(window::DisplayTrigger::Fps(fps), quality::follow_vdisplay_spec())).flatten();
+                        if window::with_display_offers(|s| s.present(offer)) {
+                            with(|s| { s.menu = false; s.monitor_menu = true; s.mon_view = MonView::List; s.mon_hover = None; s.mon_pressed = None; });
+                            window::request_remote_windows(true);
+                        }
+                    }
                     changed();
                 } else if let Some(action) = mon {
                     if let Some(index) = with(|s| run_mon_action(s, action)).flatten() {

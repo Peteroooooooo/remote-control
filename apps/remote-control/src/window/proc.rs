@@ -517,6 +517,11 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
             crate::toolbar::refresh();
             crate::quality::follow_window(hwnd);
         }
+        super::WM_APP_EXCLUSIVE_NOTICE => {
+            if let Some(error) = super::displays::take_exclusive_notice() {
+                super::notice::show(crate::i18n::tr("超级屏", "Super Display"), &error, std::time::Duration::from_secs(5));
+            }
+        }
         super::WM_APP_REVEAL => super::reveal_on_ui(hwnd),
         WM_DESTROY => {
             if win.state.get().is_some_and(|s| s.focused.load(Ordering::Acquire)) { release_on_focus_loss(); }

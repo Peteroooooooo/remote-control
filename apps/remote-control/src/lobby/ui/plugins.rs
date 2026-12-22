@@ -1044,6 +1044,20 @@ impl App {
                 if busy {
                     Btn::new(tr("处理中…", "Working…")).busy().enabled(false).height(30.0).show(ui);
                 } else if installed {
+                    #[cfg(windows)]
+                    if snap.exclusive_display_active {
+                        let exit_btn = Btn::new(tr("退出超级屏", "Exit Super Display"))
+                            .look(Look::Primary)
+                            .height(30.0)
+                            .show(ui)
+                            .on_hover_text(tr(
+                                "恢复本机物理显示器（全局快捷键：Ctrl+Alt+Shift+E）",
+                                "Restore physical monitors (global hotkey: Ctrl+Alt+Shift+E)",
+                            ));
+                        if exit_btn.clicked() {
+                            self.b.exit_exclusive_display();
+                        }
+                    }
                     if expand_pill_btn(ui, self.vdisp.expanded).clicked() {
                         self.vdisp.expanded = !self.vdisp.expanded;
                     }

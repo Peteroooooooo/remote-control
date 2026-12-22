@@ -935,6 +935,10 @@ async fn handle(
             }
         }
         Msg::KeyReady { epoch, frame } => tx.on_key_ready(epoch, frame),
+        Msg::SetExclusiveDisplay { .. } => ch.response.send(Msg::ExclusiveDisplayState {
+            on: false, display_id: String::new(), spec: Default::default(), allowed: false,
+            error: crate::i18n::tr("Linux 不支持独占显示", "Exclusive display is not supported on Linux").into(),
+        }).await?,
         Msg::PathEpoch { epoch, path_id } => {
             let ok = ep.apply_path_nomination(conn, iroh::endpoint::PathId::from(path_id), None).await;
             if ok {

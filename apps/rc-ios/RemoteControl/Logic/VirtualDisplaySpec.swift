@@ -22,3 +22,38 @@ struct VirtualDisplaySpec: Equatable {
         return Self(width: min(max(long, 1280), 3840), height: min(max(short, 720), 2160), hz: refresh).evenDimensions
     }
 }
+
+struct ExclusiveDisplayPrompt: Equatable {
+    enum Reason: Hashable { case resolution, refresh }
+    let reason: Reason
+    let targetSpec: VirtualDisplaySpec
+    let monitorID: String
+}
+
+struct ExclusiveDisplayTrigger {
+    static func permitsExclusiveDisplay(supported: Bool, privacyAllowed: Bool, stateAllowed: Bool?) -> Bool {
+        supported && privacyAllowed && (stateAllowed ?? true)
+    }
+
+    private(set) var dismissedReasons: Set<ExclusiveDisplayPrompt.Reason> = []
+
+    mutating func dismiss(_ reason: ExclusiveDisplayPrompt.Reason) { dismissedReasons.insert(reason) }
+
+    func prompt(reason: ExclusiveDisplayPrompt.Reason, controller: VirtualDisplaySpec,
+                selectedFps: Int, monitor: MonitorInfo?, supported: Bool, privacyAllowed: Bool,
+                readOnly: Bool, privacyOn: Bool, exclusiveOn: Bool) -> ExclusiveDisplayPrompt? {
+        guard supported, privacyAllowed, !readOnly, !privacyOn, !exclusiveOn,
+              !dismissedReasons.contains(reason), let monitor, !monitor.isVirtual,
+              monitor.width > 0, monitor.height > 0 else { return nil }
+        var target = controller
+        switch reason {
+        case .resolution:
+            guard monitor.width != target.width || monitor.height != target.height else { return nil }
+        case .refresh:
+            guard monitor.hz > 0, selectedFps > monitor.hz else { return nil }
+            target.hz = min(max(selectedFps, 60), 240)
+            guard target.hz > monitor.hz else { return nil }
+        }
+        return ExclusiveDisplayPrompt(reason: reason, targetSpec: target, monitorID: monitor.id)
+    }
+}

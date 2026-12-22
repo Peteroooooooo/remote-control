@@ -1144,6 +1144,28 @@ pub(super) fn monitor_menu_layout_inner_with_dc(
         return MonLayout { size: (w, y + pad), radius: px(12), elems };
     }
 
+    // Keep suggestions at the top, including when arriving from the FPS menu.
+    if !is_detached && let Some(m) = look.trigger_monitor() {
+        if let Some(o) = look.display_offer.as_ref().filter(|o| o.monitor == m.id) {
+            let h = px(25);
+            for line in [format!("{}×{} · {} Hz → {} Hz", o.spec.width, o.spec.height, o.source_hz, o.spec.hz),
+                tr("切换超级屏将关闭主机实体屏", "Switching turns off host monitors").to_string()] {
+                elems.push(MonElem::Text { r: rect(pad, y, w-pad, y+h), text: line, color: pal.text, center: false, font: MonFont::Small });
+                y += h;
+            }
+            for (action, text, l, r) in [(MonAction::AcceptOffer(o.clone()), tr("确认切换", "Switch"), pad, w/2-px(2)),
+                (MonAction::DismissOffer(o.clone()), tr("忽略", "Dismiss"), w/2+px(2), w-pad)] {
+                elems.push(MonElem::Button { r: rect(l,y,r,y+h), radius: px(6), text: text.into(), action,
+                    style: BtnStyle::Chip, active: false, disabled: false, font: MonFont::Small });
+            }
+            y += h + px(3);
+        }
+        let h = px(30);
+        elems.push(MonElem::Button { r: rect(pad,y,w-pad,y+h), radius: px(6), text: tr("跟随当前显示屏", "Follow this display").into(),
+            action: MonAction::FollowDisplay, style: BtnStyle::Chip, active: false, disabled: false, font: MonFont::Small });
+        y += h + px(3);
+    }
+
     // List view
     let mh_h = px(26);
     elems.push(MonElem::Text {
@@ -1459,6 +1481,21 @@ pub(super) fn monitor_menu_layout_inner_with_dc(
             }
             switch(&mut elems, px, pal, sw_r, y, mem_h, look.remember_vdisplays);
             y += mem_h;
+        }
+    }
+
+    if look.exclusive_display_supported && look.privacy_allowed && look.input && !is_detached {
+        let label = if look.exclusive_display_on { tr("退出超级屏", "Exit Super Display") }
+            else { tr("切换使用超级屏", "Switch to Super Display") };
+        for (action, text) in [(MonAction::SetExclusive(!look.exclusive_display_on), label),
+            (MonAction::UpdateExclusive, tr("应用当前显示器分辨率和刷新率", "Apply current monitor resolution and Hz"))] {
+            if action == MonAction::UpdateExclusive && !look.exclusive_display_on { continue; }
+            let h = px(32);
+            elems.push(MonElem::Button {
+                r: rect(pad, y, w - pad, y + h), radius: px(6), text: text.into(), action,
+                style: BtnStyle::Chip, active: false, disabled: false, font: MonFont::Small,
+            });
+            y += h + px(3);
         }
     }
 

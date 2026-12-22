@@ -18,6 +18,8 @@ pub(crate) struct Entry {
     pub desktop: Option<(String, Window)>,
     #[cfg(win_mac_desktop)]
     pub lease: Option<crate::host::DetachedEntry>,
+    #[cfg(all(windows, win_mac_desktop))]
+    pub desktop_notify: Option<crate::host::DesktopNotify>,
 }
 
 pub(crate) struct SessionRegistry {
@@ -34,7 +36,8 @@ impl SessionRegistry {
 
     pub(crate) fn track(&mut self, conn: &Connection, slot: usize) -> &mut Entry {
         self.entries.push(Entry { conn: conn.clone(), slot, tracked: true, desktop: None,
-            #[cfg(win_mac_desktop)] lease: None });
+            #[cfg(win_mac_desktop)] lease: None,
+            #[cfg(all(windows, win_mac_desktop))] desktop_notify: None });
         self.entries.last_mut().unwrap()
     }
 

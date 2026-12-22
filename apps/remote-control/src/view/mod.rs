@@ -232,6 +232,16 @@ impl CtrlTx {
     pub fn elapsed_ms(&self) -> u64 { self.epoch.elapsed().as_millis() as u64 }
 
     pub fn send(&self, msg: Msg) -> std::result::Result<(), mpsc::error::SendError<StampedMsg>> {
+        if matches!(msg, Msg::SetExclusiveDisplay { .. }) {
+            // Serialize enqueue with closing the writer gate before its reconnect drain.
+            let local = local();
+            let writer = local.exclusive_writer.lock().unwrap();
+            let item = StampedMsg::plain(msg);
+            if !writer.as_ref().is_some_and(|cap| cap.load(Ordering::Acquire)) {
+                return Err(mpsc::error::SendError(item));
+            }
+            return self.tx.send(item);
+        }
         let tick_ms = is_input_msg(&msg).then(|| self.epoch.elapsed().as_millis() as u32);
         self.tx.send(StampedMsg { msg, tick_ms })
     }
@@ -605,6 +615,7 @@ pub(crate) struct ViewLocal {
     node: std::sync::OnceLock<crate::lobby::ViewerSource>,
     spec: std::sync::OnceLock<Arc<DetachSpec>>,
     opening: Mutex<Vec<String>>,
+    exclusive_writer: Mutex<Option<Arc<AtomicBool>>>,
     popouts: AtomicBool,
     pub(crate) private_switch: AtomicBool,
     child_grant: Mutex<Option<String>>,
@@ -1047,7 +1058,7 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
     crate::quality::connect(plain_tx.clone());
     crate::quality::set_streaming(
         (2560, 1440),
-        crate::proto::Streaming { fps: 120, max_kbps: 25_000, can444: true, yuv444: false, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: false },
+        crate::proto::Streaming { fps: 120, max_kbps: 25_000, can444: true, yuv444: false, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: false, exclusive_display_supported: false },
     );
     let _ = crate::audio::config::start("preview-device");
     crate::audio::config::connect(plain_tx);

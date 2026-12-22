@@ -397,6 +397,11 @@ pub(super) enum MonAction {
     DismissErr,
     OpenNoDisplayCreate,
     CancelNoDisplayCreate,
+    FollowDisplay,
+    AcceptOffer(window::DisplayOffer),
+    DismissOffer(window::DisplayOffer),
+    SetExclusive(bool),
+    UpdateExclusive,
     TogglePrivacy,
     ToggleAutoPrivacy,
     ToggleLockOnDisconnect,
@@ -479,6 +484,11 @@ pub(super) struct Look {
     pub(super) privacy_screen: bool,
     pub(super) privacy_physical: bool,
     pub(super) private_switch: bool,
+    pub(super) exclusive_display_supported: bool,
+    pub(super) exclusive_display_on: bool,
+    pub(super) exclusive_display_id: String,
+    pub(super) display_offer: Option<window::DisplayOffer>,
+    pub(super) exclusive_display_spec: Option<crate::proto::VdisplaySpec>,
     pub(super) privacy_allowed: bool,
     pub(super) privacy_auto: bool,
     pub(super) lock_on_disconnect: bool,
@@ -493,6 +503,27 @@ pub(super) struct Look {
     pub(super) audio_mute_host: bool,
     /// The host is a Mac: its own menus (`mac_host`).
     pub(super) host_mac: bool,
+}
+
+impl Look {
+    pub(super) fn trigger_monitor(&self) -> Option<&MonitorDesc> {
+        if !self.exclusive_display_supported || !self.privacy_allowed || !self.input
+            || self.privacy_screen || self.exclusive_display_on { return None; }
+        self.monitor_list.get(self.monitor_idx).filter(|m| !m.is_virtual && m.width > 0 && m.height > 0 && m.hz > 0)
+    }
+
+    pub(super) fn display_offer_for(&self, trigger: window::DisplayTrigger, mut spec: crate::proto::VdisplaySpec) -> Option<window::DisplayOffer> {
+        let m = self.trigger_monitor()?;
+        match trigger {
+            window::DisplayTrigger::Follow if (m.width, m.height) != (spec.width.into(), spec.height.into()) => {}
+            window::DisplayTrigger::Fps(fps) if u16::from(fps) > m.hz => {
+                spec.hz = u16::from(fps).clamp(crate::vdisplay::MIN_HZ, crate::vdisplay::MAX_HZ);
+                if spec.hz <= m.hz { return None; }
+            }
+            _ => return None,
+        }
+        Some(window::DisplayOffer { trigger, monitor: m.id.clone(), source_hz: m.hz, spec })
+    }
 }
 
 /// Lightweight snapshot for caption/bar repaints and non-popup ticks:
@@ -525,6 +556,11 @@ pub(super) fn look_bar() -> Look {
         privacy_screen: window::privacy_screen(),
         privacy_physical: window::privacy_physical(),
         private_switch: false,
+        exclusive_display_supported: false,
+        exclusive_display_on: false,
+        exclusive_display_id: String::new(),
+        display_offer: None,
+        exclusive_display_spec: None,
         privacy_allowed: false,
         privacy_auto: false,
         lock_on_disconnect: false,
@@ -550,6 +586,7 @@ pub(super) fn look() -> Look {
     let (vdriver_status, vdriver_error) = window::vdriver_status();
     let quality = quality::current();
     let audio = audio::config::current();
+    let exclusive = window::exclusive_display();
     let pref = quality.display_pref();
     let remembered_dpi = monitor_list.get(monitor_idx).map(|m| window::active_monitor_dpi(&m.id, &pref)).unwrap_or(0);
     Look {
@@ -571,6 +608,11 @@ pub(super) fn look() -> Look {
         privacy_screen: window::privacy_screen(),
         privacy_physical: window::privacy_physical(),
         private_switch: window::can_switch_private(),
+        exclusive_display_supported: quality.exclusive_display_supported() && exclusive.privacy_confirmed && exclusive.allowed != Some(false),
+        exclusive_display_on: exclusive.on,
+        exclusive_display_id: exclusive.display_id,
+        display_offer: exclusive.offers.pending,
+        exclusive_display_spec: exclusive.spec,
         privacy_allowed: window::privacy_allowed(),
         privacy_auto: pref.auto_privacy,
         lock_on_disconnect: pref.lock_on_disconnect,

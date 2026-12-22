@@ -43,6 +43,52 @@ final class SessionParityTests: XCTestCase {
         XCTAssertEqual(WindowWatchMode.full.rawValue, 2)
     }
 
+    func testExclusiveDisplayRequiresAdvertisedCapabilityAndHostPermission() {
+        XCTAssertFalse(ExclusiveDisplayTrigger.permitsExclusiveDisplay(supported: false, privacyAllowed: true, stateAllowed: true))
+        XCTAssertFalse(ExclusiveDisplayTrigger.permitsExclusiveDisplay(supported: true, privacyAllowed: false, stateAllowed: true))
+        XCTAssertFalse(ExclusiveDisplayTrigger.permitsExclusiveDisplay(supported: true, privacyAllowed: true, stateAllowed: false))
+        XCTAssertTrue(ExclusiveDisplayTrigger.permitsExclusiveDisplay(supported: true, privacyAllowed: true, stateAllowed: nil))
+    }
+
+    func testExclusiveDisplaySuggestions() throws {
+        var trigger = ExclusiveDisplayTrigger()
+        var monitor: MonitorInfo = try decode(#"{"id":"screen","width":1920,"height":1080,"hz":60}"#)
+        let spec = VirtualDisplaySpec.followingController(width: 2049, height: 1537, hz: 60)
+        func suggest(_ reason: ExclusiveDisplayPrompt.Reason, fps: Int = 120, supported: Bool = true,
+                     allowed: Bool = true, readOnly: Bool = false, privacy: Bool = false,
+                     on: Bool = false) -> ExclusiveDisplayPrompt? {
+            trigger.prompt(reason: reason, controller: spec, selectedFps: fps, monitor: monitor,
+                           supported: supported, privacyAllowed: allowed, readOnly: readOnly,
+                           privacyOn: privacy, exclusiveOn: on)
+        }
+        XCTAssertEqual(suggest(.resolution)?.targetSpec, spec)
+        XCTAssertEqual(suggest(.refresh)?.targetSpec, VirtualDisplaySpec(width: 2048, height: 1536, hz: 120))
+        XCTAssertEqual(suggest(.refresh, fps: 300)?.targetSpec.hz, 240)
+        XCTAssertNil(suggest(.refresh, fps: 60))
+        XCTAssertNil(suggest(.refresh, fps: 30))
+        monitor.hz = 0
+        XCTAssertNil(suggest(.refresh))
+        monitor.hz = 60
+        for reason in [ExclusiveDisplayPrompt.Reason.resolution, .refresh] {
+            XCTAssertNil(suggest(reason, supported: false))
+            XCTAssertNil(suggest(reason, allowed: false))
+            XCTAssertNil(suggest(reason, readOnly: true))
+            XCTAssertNil(suggest(reason, privacy: true))
+            XCTAssertNil(suggest(reason, on: true))
+            monitor.isVirtual = true
+            XCTAssertNil(suggest(reason))
+            monitor.isVirtual = false
+        }
+        trigger.dismiss(.resolution)
+        XCTAssertNil(suggest(.resolution))
+        XCTAssertNotNil(suggest(.refresh))
+        trigger = ExclusiveDisplayTrigger()
+        XCTAssertNotNil(suggest(.resolution))
+        monitor.width = spec.width
+        monitor.height = spec.height
+        XCTAssertNil(suggest(.resolution))
+    }
+
     func testVirtualDisplaySpecUsesHostLimitsInBothOrientations() {
         for spec in [
             VirtualDisplaySpec(width: 720, height: 1280, hz: 60),

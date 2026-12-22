@@ -679,6 +679,8 @@ impl Callback for DesktopCallback {
         on_ime_target(token: u64, seq: u32, field: u32);
         on_cursor_pos(session_token: u64, visible: bool, x: i32, y: i32);
         on_relative_mouse(session_token: u64, active: bool);
+        on_exclusive_capability(token: u64, supported: bool);
+        on_exclusive_state(token: u64, on: bool, id: &str, spec: VdisplaySpec, allowed: bool, error: &str);
         on_touch_capability(token: u64, supported: bool);
         on_host_mac(token: u64, mac: bool);
         on_vdriver_status(session_token: u64, status: i32, error: &str);
@@ -817,9 +819,9 @@ fn save_confirmed_display(inner: &Inner, device_id: &str, revision: u64) -> Opti
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 const ET_POLL_EVERY: Duration = Duration::from_secs(2);
-#[cfg(any(test, target_os = "android"))]
+#[cfg(any(test, target_os = "android", target_os = "ios"))]
 const ET_FORGET: Duration = Duration::from_secs(10);
 
 fn room_port(desktop: Option<Desktop>, ports: &BTreeMap<EndpointId, u16>, target: EndpointId) -> Option<u16> {
@@ -829,7 +831,7 @@ fn room_port(desktop: Option<Desktop>, ports: &BTreeMap<EndpointId, u16>, target
     ports.get(&target).copied()
 }
 
-#[cfg(any(test, target_os = "android"))]
+#[cfg(any(test, target_os = "android", target_os = "ios"))]
 fn desired_room(inner: &Inner) -> Option<(crate::easytier_plugin::Room, bool)> {
     let desktop = *inner.desktop.borrow();
     if desktop.is_some_and(|d| d.relay_only) {
@@ -843,7 +845,7 @@ fn desired_room(inner: &Inner) -> Option<(crate::easytier_plugin::Room, bool)> {
     Some((room, allow))
 }
 
-#[cfg(any(test, target_os = "android"))]
+#[cfg(any(test, target_os = "android", target_os = "ios"))]
 fn sync_room_peers(inner: &Arc<Inner>, seen: &[(EndpointId, u16)], spawn_loops: bool) {
     let now = Instant::now();
     let prev_ports = {
@@ -934,7 +936,7 @@ fn sync_room_peers(inner: &Arc<Inner>, seen: &[(EndpointId, u16)], spawn_loops: 
 }
 
 // One owner serializes start/stop, never on the UI or the normal RC dialing path.
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 async fn room_worker(inner: Arc<Inner>, path: PathBuf) {
     use crate::easytier_plugin::Api;
     let mut desktops = inner.desktop.subscribe();
@@ -1191,7 +1193,7 @@ impl Engine {
         rt.spawn(async move {
             lan_discovery_loop(lan_inner).await;
         });
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         rt.spawn(room_worker(inner.clone(), files_dir.join("easytier/librc_easytier.so")));
         rt.spawn(keep_loop(inner.clone()));
         rt.spawn(guests_loop(inner.clone()));
@@ -1722,6 +1724,7 @@ impl Engine {
                     auto_privacy: pref.auto_privacy,
                     rejoin: false,
                     prefer_physical: !pref.privacy_overlay,
+                    exclusive_display: true,
                 }
             }),
             on_active_display_id: Arc::new(move |disp_id| {
@@ -2342,6 +2345,32 @@ impl Engine {
         }
     }
 
+    // Resolve the token and enqueue under the same lock. A late release must never
+    // cancel a new session's fingers or unplug its controllers.
+    fn with_input_session(&self, token: u64, f: impl FnOnce(&ActiveSession)) {
+        let session = self.inner.session.lock().unwrap();
+        if let Some(s) = session.as_ref().filter(|s| token != 0 && s.token == token
+            && s.generation == self.inner.session_gen.load(Ordering::SeqCst)) {
+            f(s);
+        }
+    }
+
+    pub fn set_exclusive_display(&self, token: u64, on: bool, spec: VdisplaySpec) {
+        self.with_input_session(token, |s| s.send(Msg::SetExclusiveDisplay { on, spec }));
+    }
+
+    pub fn send_session_touch_frame(&self, token: u64, frame: rc_proto::proto::TouchFrame) {
+        self.with_input_session(token, |s| s.send_input(Msg::TouchFrame(frame)));
+    }
+
+    pub fn send_session_gamepad_state(&self, token: u64, state: GamepadState) {
+        self.with_input_session(token, |s| s.send_input(Msg::GamepadState(state)));
+    }
+
+    pub fn install_session_gamepad_driver(&self, token: u64) {
+        self.with_input_session(token, |s| s.send(Msg::GamepadDriverInstall));
+    }
+
     pub fn send_touch_frame(&self, frame: rc_proto::proto::TouchFrame) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
             s.send_input(Msg::TouchFrame(frame));
@@ -2471,6 +2500,21 @@ impl Engine {
 
     pub fn set_session_auto_privacy(&self, id_hex: &str, token: u64, on: bool) {
         self.save_display_setting(id_hex, token, |p| p.auto_privacy = on);
+    }
+
+    /// Explicit recovery after an auto-privacy connection failed. Never drop privacy or
+    /// apply a preference change to a running session.
+    pub fn retry_privacy_with_overlay(&self, id_hex: &str) -> bool {
+        let Ok(target) = id_hex.trim().parse::<EndpointId>() else { return false };
+        let generation = self.inner.session_gen.load(Ordering::SeqCst);
+        if self.inner.session.lock().unwrap().is_some() { return false; }
+        let mut store = self.inner.store.lock().unwrap();
+        if self.inner.session_gen.load(Ordering::SeqCst) != generation { return false; }
+        let id = target.to_string();
+        let pref = store.vdisplay_pref(&id);
+        if !pref.auto_privacy || pref.privacy_overlay { return false; }
+        store.save_vdisplay_pref(&id, |p| p.privacy_overlay = true);
+        true
     }
 
     pub fn set_privacy_overlay(&self, id_hex: &str, overlay: bool) {
@@ -5171,6 +5215,29 @@ mod keep_tests {
     }
 
     #[test]
+    fn failed_physical_privacy_retry_preserves_auto_privacy_and_other_settings() {
+        let dir = std::env::temp_dir().join(format!("rc-privacy-retry-{}", SecretKey::generate().public()));
+        let engine = Engine {
+            inner: offline_inner(&dir),
+            rt: tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap(),
+        };
+        let id = SecretKey::generate().public().to_string();
+        assert!(!engine.retry_privacy_with_overlay(&id));
+        let mut expected = engine.inner.store.lock().unwrap().save_vdisplay_pref(&id, |p| {
+            p.privacy_overlay = false;
+            p.auto_privacy = true;
+            p.lock_on_disconnect = true;
+            p.last_display_id = "B".to_owned();
+        });
+        assert!(!engine.retry_privacy_with_overlay("invalid"));
+        assert!(engine.retry_privacy_with_overlay(&id));
+        assert!(!engine.retry_privacy_with_overlay(&id));
+        expected.privacy_overlay = true;
+        assert_eq!(engine.inner.store.lock().unwrap().vdisplay_pref(&id), expected);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn delayed_display_settings_cannot_follow_a_reconnect_or_switch_device() {
         let a = SecretKey::generate().public();
         let b = SecretKey::generate().public();
@@ -5344,6 +5411,20 @@ mod keep_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn exclusive_display_events_keep_session_and_mode() {
+        let dir = std::env::temp_dir().join(format!("rc-exclusive-{}", SecretKey::generate().public()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let inner = offline_inner_with_file_events(&dir, Some(tx));
+        let callback = DesktopCallback { ui: inner.cb.clone(), activity: inner.desktop.clone(), generation: 1 };
+        callback.on_exclusive_capability(19, false);
+        callback.on_exclusive_state(20, true, "virt", VdisplaySpec { width: 1920, height: 1080, hz: 120, dpi_percent: 150 }, false, "denied");
+        assert_eq!(rx.try_recv().unwrap(), ("exclusive-cap", "19:false".into()));
+        assert_eq!(rx.try_recv().unwrap(), ("exclusive-state", "20:true:virt:1920x1080@120:150:false:denied".into()));
+        drop(inner);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     pub(super) fn offline_inner(dir: &std::path::Path) -> Arc<Inner> {
         offline_inner_with_file_events(dir, None)
     }
@@ -5354,6 +5435,14 @@ mod keep_tests {
     ) -> Arc<Inner> {
         struct NoopCb(Option<tokio::sync::mpsc::UnboundedSender<(&'static str, String)>>);
         impl Callback for NoopCb {
+            fn on_exclusive_capability(&self, token: u64, supported: bool) {
+                if let Some(tx) = &self.0 { tx.send(("exclusive-cap", format!("{token}:{supported}"))).unwrap(); }
+            }
+            fn on_exclusive_state(&self, token: u64, on: bool, id: &str, spec: VdisplaySpec, allowed: bool, error: &str) {
+                if let Some(tx) = &self.0 {
+                    tx.send(("exclusive-state", format!("{token}:{on}:{id}:{}x{}@{}:{}:{allowed}:{error}", spec.width, spec.height, spec.hz, spec.dpi_percent))).unwrap();
+                }
+            }
             fn on_file_pending(&self, json: &str) {
                 if let Some(tx) = &self.0 { let _ = tx.send(("pending", json.to_owned())); }
             }

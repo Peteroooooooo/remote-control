@@ -744,6 +744,7 @@ fn stream(
             private_primary_switch: false,
             multi_touch_supported: false,
             host_mac: true,
+            exclusive_display_supported: false,
         },
     };
     let mut sent_info = false;

@@ -132,6 +132,8 @@ pub const INFO_PRIVATE_PRIMARY_SWITCH: u8 = 8;
 pub const INFO_MULTI_TOUCH_SUPPORTED: u8 = 16;
 /// The host is a Mac (see `Streaming::host_mac`).
 pub const INFO_HOST_MAC: u8 = 32;
+/// Info.streaming flags byte: this host understands `Msg::SetExclusiveDisplay` (tag 106).
+pub const INFO_EXCLUSIVE_DISPLAY_SUPPORTED: u8 = 64;
 
 /// `Msg::WatchWindows` modes: off, window list + icons only, or full (with live thumbnails).
 pub const WIN_WATCH_OFF: u8 = 0;
@@ -253,6 +255,8 @@ pub struct Streaming {
     /// also show the Mac controls (keyboard, shortcuts) instead of the Windows
     /// ones. Older viewers ignore it.
     pub host_mac: bool,
+    /// False on legacy hosts; do not send `Msg::SetExclusiveDisplay` without this bit.
+    pub exclusive_display_supported: bool,
 }
 
 pub const MAX_TOUCH_CONTACTS: usize = 10;
@@ -494,6 +498,8 @@ pub struct VdisplayHello {
     pub rejoin: bool,
     /// Prefer physical screen-off over the default overlay; not an authorization.
     pub prefer_physical: bool,
+    /// Controller understands ExclusiveDisplayState and exclusive-display requests.
+    pub exclusive_display: bool,
 }
 
 impl VdisplayHello {
@@ -502,7 +508,10 @@ impl VdisplayHello {
         w.u8(self.auto_mode);
         self.saved_spec.write(w);
         w.str(&self.last_display_id).u8(self.read_only as u8);
-        let flags = (self.auto_privacy as u8) | ((self.rejoin as u8) << 1) | ((self.prefer_physical as u8) << 2);
+        let flags = (self.auto_privacy as u8)
+            | ((self.rejoin as u8) << 1)
+            | ((self.prefer_physical as u8) << 2)
+            | ((self.exclusive_display as u8) << 3);
         if flags != 0 || !restore.is_empty() {
             w.u8(flags);
         }
@@ -530,6 +539,7 @@ impl VdisplayHello {
             auto_privacy,
             rejoin,
             prefer_physical: flags & 4 != 0,
+            exclusive_display: flags & 8 != 0,
         })
     }
 }
@@ -639,6 +649,8 @@ pub enum Msg {
     PathEpoch { epoch: u32, path_id: u32 },
     /// Host -> viewer: confirms `PathEpoch { epoch, path_id }` was applied on the host.
     PathEpochAck { epoch: u32, ok: bool },
+    SetExclusiveDisplay { on: bool, spec: VdisplaySpec },
+    ExclusiveDisplayState { on: bool, display_id: String, spec: VdisplaySpec, allowed: bool, error: String },
     Ping { t_us: u64 },
     Pong { t_us: u64 },
     /// Host -> viewer, sent before the first frame and whenever the stream changes.
@@ -1069,6 +1081,8 @@ impl Msg {
             Msg::KeyReady { .. } => 103,
             Msg::PathEpoch { .. } => 104,
             Msg::PathEpochAck { .. } => 105,
+            Msg::SetExclusiveDisplay { .. } => 106,
+            Msg::ExclusiveDisplayState { .. } => 107,
             Msg::Ping { .. } => 8,
             Msg::Pong { .. } => 9,
             Msg::Info { .. } => 10,
@@ -1232,6 +1246,10 @@ impl Msg {
             Msg::KeyReady { epoch, frame } => { w.u32(*epoch).u32(*frame); }
             Msg::PathEpoch { epoch, path_id } => { w.u32(*epoch).u32(*path_id); }
             Msg::PathEpochAck { epoch, ok } => { w.u32(*epoch).u8(*ok as u8); }
+            Msg::SetExclusiveDisplay { on, spec } => { w.u8(*on as u8); spec.write(&mut w); }
+            Msg::ExclusiveDisplayState { on, display_id, spec, allowed, error } => {
+                w.u8(*on as u8).str(display_id); spec.write(&mut w); w.u8(*allowed as u8).str(error);
+            }
             Msg::ReleaseAll
             | Msg::SendSas
             | Msg::CursorHidden
@@ -1247,7 +1265,8 @@ impl Msg {
                 let switch = if s.private_primary_switch { INFO_PRIVATE_PRIMARY_SWITCH } else { 0 };
                 let touch = if s.multi_touch_supported { INFO_MULTI_TOUCH_SUPPORTED } else { 0 };
                 let mac = if s.host_mac { INFO_HOST_MAC } else { 0 };
-                w.u8(s.fps).u32(s.max_kbps).u8(format | detached | switch | touch | mac);
+                let exclusive = if s.exclusive_display_supported { INFO_EXCLUSIVE_DISPLAY_SUPPORTED } else { 0 };
+                w.u8(s.fps).u32(s.max_kbps).u8(format | detached | switch | touch | mac | exclusive);
             }
             Msg::Desktop { name } => {
                 w.str(name);
@@ -1494,6 +1513,14 @@ impl Msg {
                 if !r.0.is_empty() { bail!("trailing key/path epoch bytes"); }
                 msg
             }
+            106 | 107 => {
+                let flag = |v| match v { 0 => Ok(false), 1 => Ok(true), _ => anyhow::bail!("invalid exclusive display flag") };
+                let on = flag(r.u8()?)?;
+                let msg = if tag == 106 { Msg::SetExclusiveDisplay { on, spec: VdisplaySpec::read(&mut r)? } }
+                    else { Msg::ExclusiveDisplayState { on, display_id: r.str()?, spec: VdisplaySpec::read(&mut r)?, allowed: flag(r.u8()?)?, error: r.str()? } };
+                if !r.0.is_empty() { bail!("trailing exclusive display bytes"); }
+                msg
+            }
             8 => Msg::Ping { t_us: r.u64()? },
             9 => Msg::Pong { t_us: r.u64()? },
             10 => {
@@ -1505,6 +1532,7 @@ impl Msg {
                     private_primary_switch: f & INFO_PRIVATE_PRIMARY_SWITCH != 0,
                     multi_touch_supported: f & INFO_MULTI_TOUCH_SUPPORTED != 0,
                     host_mac: f & INFO_HOST_MAC != 0,
+                    exclusive_display_supported: f & INFO_EXCLUSIVE_DISPLAY_SUPPORTED != 0,
                 } }
             }
             11 => Msg::Stats(HostStats {
@@ -1725,6 +1753,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn exclusive_display_wire_contract() {
+        let spec = VdisplaySpec { width: 2560, height: 1440, hz: 120, dpi_percent: 150 };
+        for (tag, msg) in [(106, Msg::SetExclusiveDisplay { on: true, spec: spec.clone() }),
+            (107, Msg::ExclusiveDisplayState { on: false, display_id: String::new(), spec, allowed: false, error: "unsupported".into() })] {
+            let wire = msg.encode(); let body = &wire[4..]; assert_eq!(body[0], tag);
+            assert_eq!(Msg::decode(body).unwrap(), msg);
+            for cut in 0..body.len() { assert!(Msg::decode(&body[..cut]).is_err()); }
+            assert!(Msg::decode(&[body,&[0]].concat()).is_err());
+            let mut invalid = body.to_vec(); invalid[1] = 2; assert!(Msg::decode(&invalid).is_err());
+        }
+    }
+
+    #[test]
     fn key_recovery_wire_contract() {
         let epoch = 0x0102_0304;
         let frame = 0x90ab_cdef;
@@ -1864,6 +1905,7 @@ mod tests {
                     auto_privacy: false,
                     rejoin: true,
                     prefer_physical: true,
+                    exclusive_display: true,
                 },
             },
             Msg::Quality(Quality { fit_w: 0, fit_h: 0, short: 1080, fps: 30, kbps: 5_000, yuv444: false, auto_fps: false }),
@@ -1882,9 +1924,9 @@ mod tests {
             Msg::KeyReady { epoch: 9, frame: 17 },
             Msg::Ping { t_us: 1 << 40 },
             Msg::Pong { t_us: 7 },
-            Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false, detached_display_supported: true, private_primary_switch: true, multi_touch_supported: true, host_mac: false } },
-            Msg::Info { width: 1920, height: 1080, encoder: "Intel® H.264".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: false } },
-            Msg::Info { width: 3456, height: 2234, encoder: "Apple HEVC".into(), streaming: Streaming { fps: 120, max_kbps: 80_000, can444: true, yuv444: false, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: true } },
+            Msg::Info { width: 2560, height: 1440, encoder: "NVIDIA".into(), streaming: Streaming { fps: 120, max_kbps: 50_000, can444: true, yuv444: false, detached_display_supported: true, private_primary_switch: true, multi_touch_supported: true, host_mac: false, exclusive_display_supported: true } },
+            Msg::Info { width: 1920, height: 1080, encoder: "Intel® H.264".into(), streaming: Streaming { fps: 60, max_kbps: 20_000, can444: true, yuv444: true, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: false, exclusive_display_supported: false } },
+            Msg::Info { width: 3456, height: 2234, encoder: "Apple HEVC".into(), streaming: Streaming { fps: 120, max_kbps: 80_000, can444: true, yuv444: false, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: true, exclusive_display_supported: false } },
             Msg::Stats(HostStats { fps: 60, kbps: 19_000, path: 1, host_p95_us: 9_000, rate_kbps: 20_000, size_max_pct: 340, ..Default::default() }),
             Msg::Probe { x: 100, y: 200 },
             Msg::ProbeReply { x: 101, y: 199 },
@@ -2042,6 +2084,7 @@ mod tests {
                 private_primary_switch: false,
                 multi_touch_supported: false,
                 host_mac,
+                exclusive_display_supported: false,
             },
         };
         let (pc, mac) = (info(false).encode(), info(true).encode());
@@ -2084,7 +2127,7 @@ mod tests {
             for yuv444 in [false, true] {
                 let info = |detached_display_supported| Msg::Info {
                     width: 640, height: 480, encoder: "h264".into(),
-                    streaming: Streaming { fps: 30, max_kbps: 1000, can444, yuv444, detached_display_supported, private_primary_switch: false, multi_touch_supported: false, host_mac: false },
+                    streaming: Streaming { fps: 30, max_kbps: 1000, can444, yuv444, detached_display_supported, private_primary_switch: false, multi_touch_supported: false, host_mac: false, exclusive_display_supported: false },
                 };
                 let legacy = info(false).encode();
                 let mut upgraded = info(true).encode();

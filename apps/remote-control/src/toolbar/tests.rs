@@ -399,6 +399,11 @@ fn test_look() -> Look {
         privacy_screen: false,
         privacy_physical: false,
         private_switch: false,
+        exclusive_display_supported: false,
+        exclusive_display_on: false,
+        exclusive_display_id: String::new(),
+        display_offer: None,
+        exclusive_display_spec: None,
         privacy_allowed: true,
         privacy_auto: false,
         lock_on_disconnect: false,
@@ -812,4 +817,97 @@ fn mac_host_monitor_menu_uses_primary_flag_for_labels() {
     assert!(labels.iter().any(|t| t == tr("屏幕 1", "Display 1")), "labels: {labels:?}");
     assert!(labels.iter().any(|t| t == tr("主屏 2", "Primary 2")), "labels: {labels:?}");
     assert!(!labels.iter().any(|t| t == tr("主屏 1", "Primary 1")), "labels: {labels:?}");
+}
+
+#[test]
+fn exclusive_display_requires_host_capability_and_permission() {
+    let mut look = test_look();
+    let st = test_state();
+    let rows = |look: &Look| {
+        monitor_menu_layout_inner(&|v| v, &st, look, &PAL_DARK, false).elems.into_iter().filter_map(|e| match e {
+            MonElem::Button { action: a @ (MonAction::SetExclusive(_) | MonAction::UpdateExclusive), text, disabled: false, .. } => Some((a, text)),
+            _ => None,
+        }).collect::<Vec<_>>()
+    };
+    assert!(rows(&look).is_empty());
+    look.exclusive_display_supported = true;
+    assert_eq!(rows(&look), [(MonAction::SetExclusive(true), tr("切换使用超级屏", "Switch to Super Display").into())]);
+    look.exclusive_display_on = true;
+    let active = rows(&look);
+    assert_eq!(active[0], (MonAction::SetExclusive(false), tr("退出超级屏", "Exit Super Display").into()));
+    assert_eq!(active[1].0, MonAction::UpdateExclusive);
+    look.input = false;
+    assert!(rows(&look).is_empty());
+    look.input = true;
+    look.privacy_allowed = false;
+    assert!(rows(&look).is_empty());
+}
+
+#[test]
+fn physical_display_trigger_gates_and_targets() {
+    use window::DisplayTrigger::{Follow, Fps};
+    let mut l = test_look();
+    let s = crate::proto::VdisplaySpec { width: 2560, height: 1440, hz: 75, dpi_percent: 125 };
+    assert!(l.display_offer_for(Follow, s).is_none());
+    l.exclusive_display_supported = true;
+    assert_eq!(l.display_offer_for(Follow, s).unwrap().spec, s);
+    assert!(l.display_offer_for(Follow, crate::proto::VdisplaySpec { width: 1920, height: 1080, ..s }).is_none());
+    assert!(l.display_offer_for(Fps(30), s).is_none());
+    assert!(l.display_offer_for(Fps(60), s).is_none());
+    assert_eq!(l.display_offer_for(Fps(144), s).unwrap().spec, crate::proto::VdisplaySpec { hz: 144, ..s });
+    for field in 0..7 {
+        let mut l = test_look();
+        l.exclusive_display_supported = true;
+        match field { 0 => l.privacy_allowed = false, 1 => l.input = false, 2 => l.privacy_screen = true,
+            3 => l.exclusive_display_on = true, 4 => l.monitor_idx = 1, 5 => l.monitor_list[0].hz = 0,
+            _ => l.monitor_list[0].width = 0 }
+        for k in [Follow, Fps(144)] { assert!(l.display_offer_for(k, s).is_none()); }
+    }
+}
+
+#[test]
+fn dismiss_display_offer_only_for_same_session_and_target() {
+    use window::DisplayTrigger::Fps;
+    let mut l = test_look();
+    l.exclusive_display_supported = true;
+    let s = crate::proto::VdisplaySpec { width: 1920, height: 1080, hz: 60, dpi_percent: 100 };
+    let o = l.display_offer_for(Fps(120), s).unwrap();
+    let mut session = window::DisplayOffers::default();
+    assert!(session.present(Some(o.clone())));
+    assert!(session.take(&o, true));
+    assert!(!session.present(Some(o.clone())));
+    assert!(session.present(l.display_offer_for(Fps(144), s)));
+    assert!(!session.take(&o, false));
+    assert!(window::DisplayOffers::default().present(Some(o)));
+}
+
+#[test]
+fn exclusive_display_uses_clamped_controller_spec() {
+    for (size, hz, expected) in [((0, 0), 0, (1920, 1080, 60)), ((6000, 4096), 360, (3840, 2160, 240)),
+        ((721, 1000), 30, (720, 1280, 60))] {
+        let s = crate::quality::QualitySession::spec_for_screen(crate::quality::Screen { size, hz, dpi_percent: 100 });
+        assert_eq!((s.width, s.height, s.hz), expected);
+    }
+}
+
+#[test]
+fn stale_display_offer_for_other_monitor_is_not_rendered() {
+    use window::DisplayTrigger::Fps;
+    let mut look = test_look();
+    let st = test_state();
+    look.exclusive_display_supported = true;
+    let s = crate::proto::VdisplaySpec { width: 1920, height: 1080, hz: 60, dpi_percent: 100 };
+    let mut offer = look.display_offer_for(Fps(120), s).unwrap();
+    look.display_offer = Some(offer.clone());
+    let has_accept = |look: &Look| {
+        monitor_menu_layout_inner(&|v| v, &st, look, &PAL_DARK, false)
+            .elems
+            .iter()
+            .any(|e| matches!(e, MonElem::Button { action: MonAction::AcceptOffer(_), .. }))
+    };
+    assert!(has_accept(&look), "matching offer must be rendered");
+    // Simulate a stale offer that belongs to a different monitor ID.
+    offer.monitor = r"\\.\DISPLAY9".into();
+    look.display_offer = Some(offer);
+    assert!(!has_accept(&look), "stale offer targeting another monitor must not be rendered");
 }

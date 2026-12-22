@@ -146,6 +146,42 @@ pub(crate) struct DetachedEntry {
     wtx: mpsc::UnboundedSender<Msg>,
 }
 
+#[cfg(windows)]
+pub(crate) struct DesktopNotify {
+    sh: Arc<PipeShared>,
+    wtx: mpsc::UnboundedSender<Msg>,
+    allow_exclusive: bool,
+    supports_exclusive: bool,
+}
+
+#[cfg(windows)]
+struct DesktopNotifyGuard(usize);
+
+#[cfg(windows)]
+impl DesktopNotifyGuard {
+    fn register(
+        conn: &Connection,
+        sh: Arc<PipeShared>,
+        wtx: mpsc::UnboundedSender<Msg>,
+        allow_exclusive: bool,
+        supports_exclusive: bool,
+    ) -> Self {
+        if let Some(e) = SESSIONS.lock().unwrap().entries.iter_mut().find(|e| e.conn.stable_id() == conn.stable_id()) {
+            e.desktop_notify = Some(DesktopNotify { sh, wtx, allow_exclusive, supports_exclusive });
+        }
+        Self(conn.stable_id())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DesktopNotifyGuard {
+    fn drop(&mut self) {
+        if let Some(e) = SESSIONS.lock().unwrap().entries.iter_mut().find(|e| e.conn.stable_id() == self.0) {
+            e.desktop_notify = None;
+        }
+    }
+}
+
 fn close_detached(conn: &Connection) {
     conn.close(crate::proto::CLOSE_DISPLAY_UNAVAILABLE.into(), b"detached display unavailable");
 }
@@ -325,6 +361,40 @@ fn notify_detached_monitors_changed() {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn notify_exclusive_display_changed(vd: &VirtualDisplayManager) {
+    let entries: Vec<(Arc<PipeShared>, mpsc::UnboundedSender<Msg>, bool, bool)> = SESSIONS
+        .lock()
+        .unwrap()
+        .entries
+        .iter()
+        .filter_map(|e| e.desktop_notify.as_ref())
+        .map(|n| (n.sh.clone(), n.wtx.clone(), n.allow_exclusive, n.supports_exclusive))
+        .collect();
+    if entries.is_empty() {
+        return;
+    }
+    let sels: Vec<&crate::monitors::Selection> = entries.iter().map(|(sh, _, _, _)| &sh.monitors).collect();
+    let rosters = crate::monitors::refresh_after_change_many(Some(vd), &sels);
+    let (on, display_id, spec) = match vd.exclusive_display_state() {
+        Some((id, s)) => (true, id, VdisplaySpec { width: s.width, height: s.height, hz: s.hz, dpi_percent: s.dpi_percent }),
+        None => (false, String::new(), VdisplaySpec::default()),
+    };
+    for ((sh, wtx, allow_exclusive, supports_exclusive), roster) in entries.into_iter().zip(rosters) {
+        let _ = wtx.send(roster);
+        if supports_exclusive {
+            let _ = wtx.send(Msg::ExclusiveDisplayState {
+                on,
+                display_id: display_id.clone(),
+                spec: spec.clone(),
+                allowed: allow_exclusive,
+                error: String::new(),
+            });
+        }
+        sh.notify_wake();
+    }
+}
+
 pub async fn untrack(conn: &Connection, privacy: &crate::privacy::PrivacyController) {
     if crate::sessions::remove(conn) { restore_idle_dpi(privacy.clone()).await; }
 }
@@ -431,8 +501,24 @@ pub async fn session(
         if peer_has_desktop(&peer_id) { return; }
         if privacy.is_active() {
             privacy.on_peer_disconnected(&peer_id, disconnect_grace);
-        } else if allow_privacy && lock_on_disconnect {
-            privacy.lock_on_disconnect(&peer_id, disconnect_grace);
+        } else {
+            #[cfg(windows)]
+            let handled_exclusive = if disconnect_grace.is_zero() {
+                match privacy.disconnect_exclusive(&peer_id, allow_privacy && lock_on_disconnect) {
+                    Ok(handled) => handled,
+                    Err(e) => {
+                        log!("exclusive display: disconnect restore failed: {e:#}");
+                        false
+                    }
+                }
+            } else {
+                privacy.on_peer_disconnected_exclusive(&peer_id, disconnect_grace, allow_privacy && lock_on_disconnect)
+            };
+            #[cfg(not(windows))]
+            let handled_exclusive = false;
+            if !handled_exclusive && allow_privacy && lock_on_disconnect {
+                privacy.lock_on_disconnect(&peer_id, disconnect_grace);
+            }
         }
         if let Some(vd) = &vdisplay {
             let protected: Vec<String> = privacy.protected_display().into_iter().collect();
@@ -638,6 +724,10 @@ async fn stream(
         ..Default::default()
     });
     let (wtx, mut wrx) = mpsc::unbounded_channel::<Msg>();
+    #[cfg(windows)]
+    let _desktop_notify = private_grant.is_none().then(|| {
+        DesktopNotifyGuard::register(conn, sh.clone(), wtx.clone(), allow_privacy, vdisp_hello.exclusive_display)
+    });
     let _lease = if !shared_services {
         // CCD can block inside the display driver. Keep it off Tokio's network workers.
         let (child, p, peer, target, grant, sh, wtx) = (conn.clone(), privacy.clone(), peer_id.clone(),
@@ -728,9 +818,14 @@ async fn stream(
     #[cfg(not(windows))]
     let physical = false;
 
+    #[cfg(windows)]
+    let exclusive_active = vdisplay.as_ref().is_some_and(|vd| vd.is_exclusive_display_active());
+    #[cfg(not(windows))]
+    let exclusive_active = false;
     let supports_vdisplay_memory = cfg!(windows) && allow_privacy && hello.caps & crate::proto::CAN_VDISPLAY_MEMORY != 0;
     let want_vdisplay_restore = supports_vdisplay_memory
         && !rdp_active
+        && !exclusive_active
         && !hello.restore_vdisplays.is_empty()
         && vdisplay.is_some();
 
@@ -1031,6 +1126,10 @@ async fn stream(
         allowed: allow_privacy,
         physical: needs_private_target && privacy.is_physical_active(),
     });
+    #[cfg(windows)]
+    if vdisp_hello.exclusive_display {
+        let _ = wtx.send(exclusive_state(vdisplay.as_ref(), allow_privacy, String::new()));
+    }
     #[cfg(windows)]
     let _host_wlan = tokio::task::spawn_blocking(crate::wlan::LowLatency::enter);
     let mut workers = StreamWorkers::new(sh.clone());
@@ -1348,8 +1447,10 @@ fn watch_windows(out: mpsc::UnboundedSender<(u64, Option<u64>, Msg)>, aux_out: m
             wait_or_wake(&sh, Duration::from_millis(80));
             continue;
         }
+        let refresh = sh.win_watch_refresh.swap(false, Ordering::AcqRel);
         let list = crate::winlist::enumerate(&mons);
-        let list_changed = last.as_ref() != Some(&list);
+        // A returning hub needs a fresh list even if the window handles have not changed.
+        let list_changed = refresh || resumed_full || last.as_ref() != Some(&list);
         if list_changed && out.send((generation, None, Msg::Windows { list: list.clone() })).is_err() {
             return;
         }
@@ -1691,13 +1792,25 @@ fn normalize_ime_up(msg: Msg) -> (Msg, Option<u32>) {
     }
 }
 
+fn exclusive_state(vd: Option<&VirtualDisplayManager>, allowed: bool, error: String) -> Msg {
+    #[cfg(windows)]
+    let state = vd.and_then(VirtualDisplayManager::exclusive_display_state).map(|(id, s)| {
+        (id, VdisplaySpec { width: s.width, height: s.height, hz: s.hz, dpi_percent: s.dpi_percent })
+    });
+    #[cfg(not(windows))]
+    let state: Option<(String,VdisplaySpec)> = { let _ = vd; None };
+    let on = state.is_some();
+    let (display_id,spec) = state.unwrap_or_default();
+    Msg::ExclusiveDisplayState { on, display_id, spec, allowed, error }
+}
+
 // Default-deny new control messages for a view-only session. Host maintenance
 // additionally requires this host's "My devices" grant, never a client claim.
 fn host_message_allowed(msg: &Msg, read_only: bool, allow_privacy: bool) -> bool {
     match msg {
         Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. } | Msg::VirtualDisplayDriverInstall
         | Msg::SetMonitorDpi { .. } | Msg::GamepadDriverInstall | Msg::SetPrivacyScreen { .. }
-        | Msg::Unlock { .. } => !read_only && allow_privacy,
+        | Msg::SetExclusiveDisplay { .. } | Msg::Unlock { .. } => !read_only && allow_privacy,
         Msg::Ping { .. } | Msg::NeedKey { .. } | Msg::KeyReady { .. } | Msg::PathEpoch { .. } | Msg::SetCodec { .. } | Msg::Quality(_) | Msg::Throttle { .. } | Msg::SelectMonitor { .. } => true,
         _ => !read_only,
     }
@@ -1945,6 +2058,26 @@ async fn display_op_worker(
                             }
                         }
                     }
+                }
+            }
+            Msg::SetExclusiveDisplay { on, spec } if shared_services => {
+                #[cfg(windows)]
+                {
+                    let (p, peer, name, state) = (privacy.clone(), peer_id.to_owned(), peer_name.to_owned(), sh.clone());
+                    let (result, roster) = tokio::task::spawn_blocking(move || {
+                        let result = p.set_exclusive_display(on,&peer,&name,crate::vdisplay::DesiredSpec {
+                            width: spec.width, height: spec.height, hz: spec.hz, dpi_percent: spec.dpi_percent
+                        });
+                        let roster = result.as_ref().ok().map(|_| crate::monitors::refresh_after_change(&state.monitors));
+                        (result, roster)
+                    }).await?;
+                    if let Some(roster) = roster { wtx.send(roster)?; sh.notify_wake(); notify_detached_monitors_changed(); }
+                    wtx.send(exclusive_state(vdisplay, true, result.err().map(|e| format!("{e:#}")).unwrap_or_default()))?;
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = (on,spec);
+                    wtx.send(exclusive_state(None, false, crate::i18n::tr("macOS 不支持独占显示", "Exclusive display is not supported on macOS").into()))?;
                 }
             }
             Msg::SetPrivacyScreen { on, prefer_physical } if shared_services => {
@@ -2456,6 +2589,7 @@ async fn control_loop(
                 "Only a writable connection from My Devices can change system settings",
             );
             let reply = match msg {
+                Msg::SetExclusiveDisplay { .. } => exclusive_state(vdisplay, false, error.into()),
                 Msg::GamepadDriverInstall => Msg::GamepadDriverStatus {
                     status: crate::proto::GDRIVER_FAILED, error: error.into(),
                 },
@@ -2480,7 +2614,7 @@ async fn control_loop(
             continue;
         }
         if matches!(msg, Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. }
-            | Msg::VirtualDisplayDriverInstall | Msg::SetPrivacyScreen { .. } | Msg::SetMonitorDpi { .. }
+            | Msg::VirtualDisplayDriverInstall | Msg::SetPrivacyScreen { .. } | Msg::SetExclusiveDisplay { .. } | Msg::SetMonitorDpi { .. }
             | Msg::SelectMonitor { .. })
             || (!cfg!(target_os = "macos") && matches!(msg, Msg::SendSas))
         {
@@ -3019,6 +3153,19 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_window_subscription_requests_another_snapshot() {
+        use super::{Ordering, PipeShared};
+        let sh = PipeShared::default();
+        for mode in [crate::proto::WIN_WATCH_FULL, crate::proto::WIN_WATCH_FULL, crate::proto::WIN_WATCH_LIST] {
+            sh.set_win_watch_mode(mode);
+            assert!(sh.win_watch_refresh.swap(false, Ordering::AcqRel));
+            assert!(!sh.win_watch_refresh.load(Ordering::Acquire));
+        }
+        sh.set_win_watch_mode(crate::proto::WIN_WATCH_OFF);
+        assert!(!sh.win_watch_refresh.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn stream_workers_stop_wake_and_join_after_partial_start_or_normal_shutdown() {
         use super::{Arc, Ordering, PipeShared, StreamWorkers};
         use std::{sync::atomic::AtomicUsize, time::Duration};
@@ -3176,6 +3323,7 @@ mod tests {
             Msg::SetMonitorDpi { monitor_id: "a".into(), dpi_percent: 125 },
             Msg::GamepadDriverInstall,
             Msg::SetPrivacyScreen { on: false, prefer_physical: false },
+            Msg::SetExclusiveDisplay { on: true, spec: Default::default() },
             Msg::Unlock { secret: String::new(), is_pin: true, auto: true },
         ] {
             for (ro, grant) in [(false, false), (true, false), (true, true), (false, true)] {

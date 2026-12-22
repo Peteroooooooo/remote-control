@@ -60,6 +60,7 @@ pub use detached::{
     opening_ids, pinned_display, preparing_display, set_detached, set_parent, show_popout_error,
     starting_child_shown, this_window, track_detached, tracked_child,
 };
+pub(crate) use displays::{DisplayOffer, DisplayOffers, DisplayTrigger, with_display_offers, confirm_exclusive_permission, exclusive_display, reset_exclusive_display, set_exclusive_display};
 pub(crate) use displays::{active_monitor_dpi, can_switch_private, supports_dpi};
 pub use displays::{
     clear_privacy_error, clear_vdisplay_error, monitors, monitors_list, move_window_to_monitor, no_display,
@@ -205,6 +206,13 @@ const WM_APP_GAME_MOUSE: u32 = WM_APP + 5;
 const WM_APP_LOCK_KEYS: u32 = WM_APP + 6;
 const WM_APP_PICK_MONITOR: u32 = WM_APP + 7;
 const WM_APP_SESSION_SHORTCUT: u32 = WM_APP + 8;
+const WM_APP_EXCLUSIVE_NOTICE: u32 = WM_APP + 10;
+fn post_exclusive_notice() {
+    let owner = hwnd();
+    if !owner.is_invalid() {
+        unsafe { let _ = PostMessageW(Some(owner), WM_APP_EXCLUSIVE_NOTICE, WPARAM(0), LPARAM(0)); }
+    }
+}
 const WM_APP_REVEAL: u32 = WM_APP + 9;
 
 // Shared registered-message and profile contract with the lobby tray.
