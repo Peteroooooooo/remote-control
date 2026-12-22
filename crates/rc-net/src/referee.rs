@@ -223,7 +223,6 @@ pub struct PathReferee {
     trial: Option<TrialState>,
     demand: ActiveDemand,
     backoffs: HashMap<u32, BackoffState>,
-    last_candidate_ids: Vec<u32>,
 }
 
 impl PathReferee {
@@ -237,7 +236,6 @@ impl PathReferee {
             trial: None,
             demand: ActiveDemand { demanded_bps: 0, active: false },
             backoffs: HashMap::new(),
-            last_candidate_ids: Vec::new(),
         }
     }
 
@@ -327,16 +325,10 @@ impl PathReferee {
         self.demand = demand;
         let demand_active = self.demand.active && self.demand.demanded_bps > 0;
 
-        let mut verified_ids: Vec<u32> = candidates
-            .iter()
-            .filter(|c| c.alive && c.verified)
-            .map(|c| c.id)
-            .collect();
-        verified_ids.sort_unstable();
-        if verified_ids != self.last_candidate_ids {
-            self.backoffs.retain(|id, _| verified_ids.binary_search(id).is_ok());
-        }
-        self.last_candidate_ids = verified_ids;
+        // 候选快照可能暂时缺少某条线路；同一 ID 再出现时仍须遵守原冷却期限。
+        self.backoffs.retain(|id, state| {
+            now < state.retry_at || candidates.iter().any(|c| c.id == *id && c.alive && c.verified)
+        });
 
         if let Some(pf) = self.pending_failover {
             let target_alive = candidates.iter().any(|c| c.id == pf.path_id && c.alive);
@@ -818,7 +810,7 @@ mod tests {
     }
 
     #[test]
-    fn rollback_records_exponential_backoff_and_resets_on_candidate_change() {
+    fn rollback_preserves_exponential_backoff_across_candidate_churn() {
         let t0 = Instant::now();
         let mut r = PathReferee::new(1);
         let demand = ActiveDemand { demanded_bps: 2_000_000, active: true };
@@ -837,6 +829,8 @@ mod tests {
             r.on_nomination_ack(t0, e1, false),
             RefereeDecision::RollbackTrial { path_id: 1, .. }
         ));
+        // A missing snapshot must not grant the same path an early retry.
+        assert_eq!(r.tick(t0 + Duration::from_secs(1), &cands[..1], demand), RefereeDecision::Keep);
         assert_eq!(r.tick(t0 + Duration::from_secs(4), &cands, demand), RefereeDecision::Keep);
 
         let t1 = t0 + Duration::from_secs(5);
