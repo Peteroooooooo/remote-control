@@ -290,6 +290,8 @@ pub fn run(a: LobbyArgs) -> Result<()> {
     let view_args = a.view_args.map(|s| s.split_whitespace().map(String::from).collect()).unwrap_or_default();
     let b = backend::Backend::start(key.clone(), view_args, !a.no_lan, !hidden, a.own_node)?;
     #[cfg(win_mac_desktop)]
+    if !backend::PREVIEW { crate::rcy::autostart(&key); }
+    #[cfg(win_mac_desktop)]
     if let Some(receipt) = deploy_outcome.and_then(|o| o.after_elevation) {
         b.service_after_deploy(receipt);
     }

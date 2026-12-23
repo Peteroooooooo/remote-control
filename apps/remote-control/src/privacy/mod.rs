@@ -190,6 +190,7 @@ struct PendingOverlay {
 }
 
 struct Inner {
+    watchdog: Mutex<Option<std::process::Child>>,
     key_path: PathBuf,
     service: bool,
     vdisplay: Option<VirtualDisplayManager>,
@@ -231,8 +232,54 @@ pub struct PrivacyController {
     inner: Arc<Inner>,
 }
 
+// Watch only while physical privacy is in use. The parent owns the
+// only write end. Its loss wakes the helper without background polling.
+pub(crate) fn watch(marker: &Path) -> Result<()> {
+    use std::io::Read;
+    use windows::Win32::Devices::Display::{SDC_APPLY, SDC_USE_DATABASE_CURRENT};
+    let mut byte = [0];
+    if std::io::stdin().read(&mut byte)? != 0 { return Ok(()); }
+    if marker.file_name().is_some_and(|n| n == "rcy-physical-active")
+        && std::fs::read(marker).as_deref().ok() == Some(b"physical-active-v1".as_slice()) {
+        let rc = crate::ccd::set_display_config(None,None,SDC_APPLY | SDC_USE_DATABASE_CURRENT);
+        if rc != 0 { bail!("privacy recovery failed: {rc}"); }
+    }
+    Ok(())
+}
+
+fn start_watchdog(path: &Path) -> Result<std::process::Child> {
+    use std::{os::windows::process::CommandExt, process::{Command,Stdio}};
+    Ok(Command::new(std::env::current_exe()?).creation_flags(0x08000000)
+        .arg("privacy-watch").arg(path).stdin(Stdio::piped())
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn()?)
+}
+
+fn sentinel(key: &Path) -> PathBuf {
+    key.with_file_name("rcy-physical-active")
+}
+
+// Privacy uses temporary CCD paths. The last saved topology remains in the
+// Windows database. Never replace a working physical layout on startup.
+fn recover_display(key: &Path, vd: &VirtualDisplayManager) {
+    use windows::Win32::Devices::Display::{SDC_APPLY, SDC_USE_DATABASE_CURRENT};
+    let path = sentinel(key);
+    if std::fs::read(&path).as_deref().ok() != Some(b"physical-active-v1".as_slice())
+        || vd.is_physical_privacy_active() { return; }
+    if !vd.has_active_physical_output() {
+        let rc = crate::ccd::set_display_config(None, None, SDC_APPLY | SDC_USE_DATABASE_CURRENT);
+        if rc != 0 || !vd.has_active_physical_output() {
+            log!("privacy: physical recovery pending (SetDisplayConfig {rc})");
+            return;
+        }
+    }
+    let _ = std::fs::remove_file(path);
+}
+
 impl PrivacyController {
     pub fn new(key_path: PathBuf, service: bool, vdisplay: Option<VirtualDisplayManager>) -> Self {
+        if let Some(vd) = &vdisplay {
+            recover_display(&key_path, vd);
+        }
         let legacy = recovery_path(&key_path);
         if legacy.exists() {
             log!("privacy: removing stale legacy recovery file {}", legacy.display());
@@ -240,6 +287,7 @@ impl PrivacyController {
         }
         Self {
             inner: Arc::new(Inner {
+                watchdog: Mutex::new(None),
                 key_path,
                 service,
                 vdisplay,
@@ -352,6 +400,14 @@ impl PrivacyController {
     fn disable_physical_topology(&self) -> Result<()> {
         if let Some(vd) = &self.inner.vdisplay {
             vd.set_physical_privacy(false, "", "", vdisplay::DesiredSpec::default())?;
+            if vd.has_active_physical_output() {
+                let _ = std::fs::remove_file(sentinel(&self.inner.key_path));
+                if let Some(mut child) = self.inner.watchdog.lock().unwrap().take() {
+                    use std::io::Write;
+                    if let Some(mut input) = child.stdin.take() { let _ = input.write_all(&[1]); }
+                    std::thread::spawn(move || { let _ = child.wait(); });
+                }
+            }
         }
         Ok(())
     }
@@ -451,6 +507,15 @@ impl PrivacyController {
                 let Some(vd) = &self.inner.vdisplay else {
                     bail!("{}", tr("虚拟屏管理器不可用", "Virtual display manager unavailable"));
                 };
+                // Commit the marker before the first destructive topology change.
+                if vd.has_active_physical_output() {
+                    let marker = sentinel(&self.inner.key_path);
+                    let mut worker = self.inner.watchdog.lock().unwrap();
+                    if worker.is_none() || worker.as_mut().unwrap().try_wait()?.is_some() {
+                        *worker = Some(start_watchdog(&marker)?);
+                    }
+                    crate::store::write_atomic(&marker, b"physical-active-v1")?;
+                }
                 vd.set_physical_privacy_with_restore(
                     true,
                     pid,

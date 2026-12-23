@@ -26,6 +26,8 @@ use windows::{
 struct WlanApi {
     open_handle: unsafe extern "system" fn(u32, *const c_void, *mut u32, *mut HANDLE) -> u32,
     enum_interfaces: unsafe extern "system" fn(HANDLE, *const c_void, *mut *mut WLAN_INTERFACE_INFO_LIST) -> u32,
+    query: Option<unsafe extern "system" fn(HANDLE,*const GUID,WLAN_INTF_OPCODE,*const c_void,
+        *mut u32,*mut *mut c_void,*mut u32)->u32>,
     set_interface:
         unsafe extern "system" fn(HANDLE, *const GUID, WLAN_INTF_OPCODE, u32, *const c_void, *const c_void) -> u32,
     free_memory: unsafe extern "system" fn(*mut c_void),
@@ -49,6 +51,7 @@ impl WlanApi {
             let close_handle = GetProcAddress(lib, s!("WlanCloseHandle"));
             match (open_handle, enum_interfaces, set_interface, free_memory, close_handle) {
                 (Some(open), Some(enu), Some(set), Some(free), Some(close)) => Some(Self {
+                    query: GetProcAddress(lib, s!("WlanQueryInterface")).map(|f|std::mem::transmute(f)),
                     open_handle: std::mem::transmute(open),
                     enum_interfaces: std::mem::transmute(enu),
                     set_interface: std::mem::transmute(set),
@@ -188,4 +191,40 @@ mod tests {
         let guard = LowLatency::enter();
         drop(guard);
     }
+}
+
+
+/// Only query SSIDs on explicit opt-in. Failure (including Location denied)
+/// leaves the KVM in Standby.
+pub(crate) fn allowed_ssid(names:&[String]) -> bool {
+    use windows::Win32::NetworkManagement::WiFi::{WLAN_CONNECTION_ATTRIBUTES,wlan_intf_opcode_current_connection};
+    let Some(api) = WlanApi::get() else { return false };
+    let Some(query) = api.query else { return false };
+    let mut handle = HANDLE::default();
+    let mut version = 0;
+    let mut list = std::ptr::null_mut();
+    let mut allowed = false;
+    unsafe {
+        if (api.open_handle)(2,std::ptr::null(),&mut version,&mut handle)!=0 { return false; }
+        if (api.enum_interfaces)(handle,std::ptr::null(),&mut list)==0 && !list.is_null() {
+            for iface in std::slice::from_raw_parts((*list).InterfaceInfo.as_ptr(),(*list).dwNumberOfItems as usize) {
+                if iface.isState != wlan_interface_state_connected { continue; }
+                let mut size = 0;
+                let mut value = std::ptr::null_mut();
+                if query(handle,&iface.InterfaceGuid,wlan_intf_opcode_current_connection,std::ptr::null(),
+                    &mut size,&mut value,std::ptr::null_mut())==0 && !value.is_null() {
+                    if size as usize >= std::mem::size_of::<WLAN_CONNECTION_ATTRIBUTES>() {
+                        let network = &(*value.cast::<WLAN_CONNECTION_ATTRIBUTES>()).wlanAssociationAttributes.dot11Ssid;
+                        if let Some(bytes) = network.ucSSID.get(..network.uSSIDLength as usize) {
+                            allowed |= names.iter().any(|s| !s.is_empty() && s.as_bytes()==bytes);
+                        }
+                    }
+                    (api.free_memory)(value);
+                }
+            }
+        }
+        if !list.is_null() { (api.free_memory)(list.cast()); }
+        let _ = (api.close_handle)(handle,std::ptr::null());
+    }
+    allowed
 }

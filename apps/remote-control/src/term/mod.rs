@@ -8,9 +8,12 @@
 //! then `READY`, or closes the connection with a `net::CLOSE_*` code.
 
 mod cli;
-mod client;
+pub(crate) mod wsl;
+#[cfg(win_mac_desktop)]
+pub(crate) mod kvm;
+pub(crate) mod client;
 mod host;
-mod protocol;
+pub(crate) mod protocol;
 mod shell;
 #[cfg(any(test, win_mac_desktop))]
 mod skill;

@@ -637,6 +637,7 @@ impl ViewerUiCtx {
 type Sessions = (Arc<crate::quality::QualitySession>, Arc<crate::audio::config::AudioSession>);
 
 pub struct WindowInstance {
+    pub(crate) drop_peer: OnceLock<iroh::EndpointId>,
     pub(crate) local: Arc<crate::view::ViewLocal>,
     lifecycle: Mutex<(Option<Result<(), String>>, bool)>,
     lifecycle_changed: std::sync::Condvar,
@@ -668,6 +669,7 @@ pub struct WindowInstance {
 impl WindowInstance {
     fn empty() -> Self {
         Self {
+            drop_peer: OnceLock::new(),
             profile: ViewerProfile::default(),
             local: Default::default(),
             lifecycle: Default::default(),

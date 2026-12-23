@@ -121,6 +121,9 @@ pub enum What {
     Get,
     /// Agent GUI primitives (`windows`, `shot`, `ui tree/invoke/set-value/click/type/key/scroll/focus`).
     Gui,
+    WslSsh,
+    KvmInput,
+    FileSync,
 }
 
 /// The host interprets the wire kind; the client accepts aliases for either platform.
@@ -292,6 +295,9 @@ impl Open {
             What::Put => 3,
             What::Get => 4,
             What::Gui => 5,
+            What::WslSsh => rc_proto::extensions::WSL_KIND,
+            What::KvmInput => rc_proto::extensions::KVM_KIND,
+            What::FileSync => rc_proto::extensions::SYNC_KIND,
         });
         v.extend_from_slice(&self.cols.to_be_bytes());
         v.extend_from_slice(&self.rows.to_be_bytes());
@@ -321,6 +327,9 @@ impl Open {
             3 => What::Put,
             4 => What::Get,
             5 => What::Gui,
+            rc_proto::extensions::WSL_KIND => What::WslSsh,
+            rc_proto::extensions::KVM_KIND => What::KvmInput,
+            rc_proto::extensions::SYNC_KIND => What::FileSync,
             w => bail!("unknown request {w}"),
         };
         let cols = f.u16()?;

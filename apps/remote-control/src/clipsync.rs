@@ -124,6 +124,10 @@ impl ViewerClipboard {
 }
 
 pub struct ClipSync {
+    limit: usize,
+    file_worker: Mutex<AbortOnDrop>,
+    #[cfg(win_mac_desktop)]
+    rich: std::sync::atomic::AtomicBool,
     #[cfg(not(windows))]
     clip: Clipboard,
     #[cfg(windows)]
@@ -166,6 +170,11 @@ impl ClipSync {
         #[cfg(windows)]
         session.sta.bind(Some(changed_tx.clone()))?;
         let sync = Arc::new(ClipSync {
+            file_worker: Mutex::new(AbortOnDrop(None)),
+            #[cfg(win_mac_desktop)]
+            rich: false.into(),
+            limit: crate::rcy::Config::load(&crate::net::default_key_path())
+                .map_or(MAX_TRANSFER, |c| MAX_TRANSFER.min(c.clipboard_mib << 20)),
             #[cfg(windows)]
             clip: session.sta.clone(),
             #[cfg(windows)]
@@ -178,8 +187,12 @@ impl ClipSync {
             served: Mutex::default(),
             service,
         });
+        // Sequence zero is never a local copy. Legacy peers apply max(seq, 0).
+        #[cfg(win_mac_desktop)]
+        let _ = ctrl.send(Msg::ClipOffer { seq:0,seen:0,format:crate::rcy::RTF,bytes:0 });
         tokio::spawn(crate::session_log::task(send_loop(conn.clone(), ctrl, changed_rx, Arc::downgrade(&sync))));
-        tokio::spawn(crate::session_log::task(serve_loop(conn.clone(), Arc::downgrade(&sync))));
+        let worker = tokio::spawn(crate::session_log::task(serve_loop(conn.clone(), Arc::downgrade(&sync))));
+        sync.file_worker.lock().unwrap().0 = Some(worker.abort_handle());
         Ok(sync)
     }
 
@@ -189,6 +202,8 @@ impl ClipSync {
     }
 
     pub fn on_offer(&self, seq: u32) {
+        #[cfg(win_mac_desktop)]
+        if seq == 0 { self.rich.store(true, std::sync::atomic::Ordering::Release); return; }
         self.order.lock().unwrap().heard(seq);
     }
 }
@@ -233,11 +248,17 @@ async fn send_loop(
                 None => break,
             },
         };
+        #[cfg(win_mac_desktop)]
+        let content = match content {
+            Content::Rich(t,r) if !sync.upgrade().is_some_and(|s| s.rich.load(std::sync::atomic::Ordering::Acquire))
+                || sync.upgrade().is_none_or(|s| t.len()+r.len()+4 > s.limit) => Content::Text(t),
+            other => other,
+        };
         let mut what = content.describe();
-        let (seq, seen, service) = {
+        let (seq, seen, service, limit) = {
             let Some(s) = sync.upgrade() else { break };
             let (seq, seen) = s.order.lock().unwrap().local_copy();
-            (seq, seen, s.service)
+            (seq, seen, s.service, s.limit)
         };
         let t0 = Instant::now();
         let encoded = match content {
@@ -259,8 +280,8 @@ async fn send_loop(
             content => tokio::task::spawn_blocking(crate::session_log::worker(move || content.encode().map(|(f, d)| (f, d, None)))).await,
         };
         let encoded = match encoded {
-            Ok(Ok(e)) if e.1.len() > MAX_TRANSFER => {
-                log!("clipboard: {what} not sent: {} MB is over the {} MB limit", e.1.len() >> 20, MAX_TRANSFER >> 20);
+            Ok(Ok(e)) if e.1.len() > limit => {
+                log!("clipboard: {what} not sent: {} MB is over the {} MB limit", e.1.len() >> 20, limit >> 20);
                 None
             }
             Ok(Ok(e)) => Some(e),
@@ -372,7 +393,7 @@ async fn receive_clipboard(mut r: RecvStream, sync: &ClipSync, conn: &Connection
     let mut head = [0u8; 13];
     r.read_exact(&mut head).await?;
     let (seq, seen, format, len) = decode_stream_header(&head);
-    if len > MAX_TRANSFER {
+    if len > sync.limit {
         let _ = r.stop(0u32.into());
         bail!("{len} bytes is over the limit");
     }

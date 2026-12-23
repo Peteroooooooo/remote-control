@@ -147,6 +147,8 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, ep: iroh::Endpoint, conn: Con
             return;
         }
     };
+    #[cfg(win_mac_desktop)]
+    let _video = term::kvm::Video::enter(device);
     let (hello, allow_privacy) = admitted_desktop(hello.0, auto_accept);
     #[cfg(linux_desktop)]
     let _ = (allow_privacy, new_slot);
@@ -1185,7 +1187,7 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
             );
             sh.changed();
             let r = term::serve(
-                open.clone(), conn.clone(), send, recv, sh.opts.service, ai_admin,
+                open.clone(), conn.clone(), send, recv, sh.opts.service, ai_admin, &sh.opts.key,
                 #[cfg(win_mac_desktop)]
                 sh.vdisplay.clone(),
             ).await;
@@ -1202,6 +1204,27 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
             append_agent_audit(&sh.opts.key, device, &name, &open, &r, started.elapsed().as_millis() as u64);
         });
     };
+
+    #[cfg(win_mac_desktop)]
+    if open.what == term::What::KvmInput {
+        active.store(1, std::sync::atomic::Ordering::SeqCst);
+        let guard = HostingUseGuard { sh: sh.clone(), active, token, linger: false };
+        {
+            let st = sh.st.lock().unwrap();
+            if !can_register(&st, device, &guard.token) {
+                conn.close(net::CLOSE_DISCONNECTED.into(), b"permission revoked");
+                return;
+            }
+            host::track(&conn);
+        }
+        sh.changed();
+        let result = term::kvm::serve(device, &conn, send, recv, &sh.opts.key, sh.opts.service).await;
+        conn.close(0u32.into(), b"KVM ended");
+        drop(guard);
+        host::untrack(&conn, &sh.privacy).await;
+        if let Err(e) = result { log!("KVM for {name}: {e:#}"); }
+        return;
+    }
 
     // `admit_inner` already acquired the first hosting use for `open`.
     spawn_stream(sh.clone(), conn.clone(), open, send, recv, name, token, active.clone());
@@ -1224,6 +1247,10 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
                             _ => None,
                         };
                         if let Some(open2) = open2 {
+                            if open2.what == term::What::KvmInput {
+                                conn.close(net::CLOSE_NOT_MET.into(), b"dedicated connection required");
+                                break;
+                            }
                             // A pooled transport is not a grant. Re-read this host's
                             // saved permissions and lock policy for every new stream.
                             let (name, _, token, _) = match admit_inner(
@@ -1264,7 +1291,7 @@ pub(super) enum Access {
 
 impl Access {
     fn terminal(what: term::What) -> Self {
-        if what == term::What::Shell { Self::Shell } else { Self::Command }
+        if matches!(what, term::What::Shell | term::What::WslSsh | term::What::KvmInput) { Self::Shell } else { Self::Command }
     }
 }
 

@@ -146,6 +146,10 @@ pub(super) fn run_connected(
     #[cfg(windows)] precompile: Option<std::thread::JoinHandle<()>>,
 ) -> Result<()> {
     #[cfg(windows)]
+    let _ = crate::window::current_instance().drop_peer.set(a.id);
+    #[cfg(target_os = "macos")]
+    let _ = crate::macviewer::DROP_PEER.set(a.id);
+    #[cfg(windows)]
     let _wlan_lifetime = {
         let (keep, done) = std::sync::mpsc::channel::<()>();
         std::thread::Builder::new().name("viewer-wlan".into()).spawn(crate::session_log::worker(move || {

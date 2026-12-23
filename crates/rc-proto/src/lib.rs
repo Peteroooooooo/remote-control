@@ -3,3 +3,4 @@ pub mod files;
 pub mod i18n;
 pub mod proto;
 pub mod reorder;
+pub mod extensions;

@@ -9,7 +9,7 @@
 #![allow(dead_code)]
 
 use std::{
-    hash::{DefaultHasher, Hash, Hasher},
+    hash::{Hash, Hasher},
     path::PathBuf,
     sync::{Arc, mpsc},
     thread::JoinHandle,
@@ -80,6 +80,7 @@ impl Hash for Remote {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Content {
     Text(String),
+    Rich(String, Vec<u8>),
     Image(Image),
     Files(Vec<PathBuf>),
     Remote(Remote),
@@ -88,6 +89,7 @@ pub enum Content {
 impl Content {
     pub fn describe(&self) -> String {
         match self {
+            Content::Rich(_, r) => format!("RTF ({} bytes)", r.len()),
             Content::Text(t) => format!("text ({} bytes)", t.len()),
             Content::Image(i) => format!("image {}x{}", i.width, i.height),
             Content::Files(p) => format!("{} copied files or folders", p.len()),
@@ -95,14 +97,13 @@ impl Content {
         }
     }
 
-    fn digest(&self) -> u64 {
-        let mut h = DefaultHasher::new();
-        self.hash(&mut h);
-        h.finish()
+    fn digest(&self) -> [u8; 32] {
+        crate::rcy::clipboard_hash(self)
     }
 
     pub fn encode(&self) -> Result<(u8, Vec<u8>)> {
         Ok(match self {
+            Content::Rich(t, r) => crate::rcy::rich(&t, &r),
             Content::Text(t) => (FORMAT_TEXT, t.as_bytes().to_vec()),
             Content::Image(i) => (FORMAT_PNG, png_encode(i)?),
             Content::Files(_) | Content::Remote(_) => bail!("files are not sent as clipboard data"),
@@ -117,6 +118,7 @@ impl Content {
                 }
                 Content::Text(String::from_utf8_lossy(data).into_owned())
             }
+            crate::rcy::RTF => crate::rcy::decode_rich(&data)?,
             FORMAT_PNG => Content::Image(png_decode(data)?),
             f => bail!("unknown clipboard format {f}"),
         })
@@ -188,6 +190,11 @@ fn read(pb: &NSPasteboard) -> Option<Content> {
         if let Some(s) = pb.stringForType(NSPasteboardTypeString) {
             let t = s.to_string();
             if !t.is_empty() && t.len() <= MAX_TEXT {
+                if let Some(data) = pb.dataForType(&NSString::from_str("public.rtf"))
+                    && data.length()<=MAX_TEXT {
+                    let rtf = data.to_vec();
+                    if rtf.starts_with(br"{\rtf") { return Some(Content::Rich(t,rtf)); }
+                }
                 return Some(Content::Text(t));
             }
         }
@@ -229,6 +236,13 @@ pub(crate) fn set_text(text: String) -> Result<()> {
 fn write(pb: &NSPasteboard, c: &Content) -> Result<()> {
     unsafe {
         match c {
+            Content::Rich(t, r) => {
+                pb.clearContents();
+                if !pb.setString_forType(&NSString::from_str(t), NSPasteboardTypeString)
+                    || !pb.setData_forType(Some(&NSData::with_bytes(r)), &NSString::from_str("public.rtf")) {
+                    bail!("NSPasteboard refused rich text");
+                }
+            }
             Content::Text(t) => {
                 pb.clearContents();
                 if !pb.setString_forType(&NSString::from_str(t), NSPasteboardTypeString) {
@@ -405,7 +419,7 @@ impl Clipboard {
             // What both sides have now (sent or written): not sent again when
             // the pasteboard says so once more (our own write, or a clipboard
             // sharer such as a VM's or another remote tool putting it back).
-            let mut synced: Option<u64> = None;
+            let mut synced: Option<[u8; 32]> = None;
             loop {
                 match set_rx.recv_timeout(Duration::from_millis(250)) {
                     Ok(Some(c)) => {

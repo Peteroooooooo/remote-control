@@ -151,12 +151,25 @@ pub async fn serve(
     recv: RecvStream,
     service: bool,
     ai_admin: bool,
+    key: &std::path::Path,
     #[cfg(win_mac_desktop)]
     vdisplay: Option<crate::vdisplay::VirtualDisplayManager>,
 ) -> Result<ServeOutcome> {
+    #[cfg(win_mac_desktop)]
+    if open.what == What::FileSync {
+        crate::files::sync::serve(send, recv, service, key).await?;
+        return Ok(ServeOutcome::default());
+    }
+    if open.what == What::WslSsh {
+        super::wsl::serve(send, recv, service, key).await?;
+        return Ok(ServeOutcome::default());
+    }
     let out = writer(send);
     out.send((READY, READY_V2.to_vec())).await?;
     match open.what {
+        What::WslSsh => unreachable!(),
+        What::FileSync => anyhow::bail!("folder sync unavailable on this platform"),
+        What::KvmInput => anyhow::bail!("KVM requires a dedicated desktop connection"),
         What::Shell => {
             serve_shell(open, conn, out, recv, service).await?;
             Ok(ServeOutcome::default())

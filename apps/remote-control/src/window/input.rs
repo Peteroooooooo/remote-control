@@ -210,6 +210,9 @@ pub(super) fn should_release_mouse_capture(has_capture: bool, buttons_mask: usiz
 }
 
 pub(super) fn install_hook() {
+    static CAPTURE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*CAPTURE.get_or_init(|| crate::rcy::Config::load(&crate::net::default_key_path())
+        .unwrap_or_default().capture_system_keys) { return; }
     let native_ctx = crate::window::ui_ctx();
     #[cfg(feature = "preview")]
     if crate::window::current_instance().preview_mode.load(Ordering::Relaxed) {

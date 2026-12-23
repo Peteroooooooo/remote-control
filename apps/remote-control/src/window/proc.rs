@@ -349,6 +349,31 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARA
     crate::window::dispatch_ui(hwnd, msg, wparam, lparam, wndproc_message)
 }
 
+fn dropped_files(wparam: WPARAM) {
+    use windows::Win32::UI::Shell::{HDROP, DragQueryFileW, DragFinish};
+    use std::os::windows::ffi::OsStringExt;
+    let drop = HDROP(wparam.0 as *mut _);
+    let count = unsafe { DragQueryFileW(drop, u32::MAX, None) };
+    let mut paths = Vec::new();
+    if count <= 128 {
+        for i in 0..count {
+            let len = unsafe { DragQueryFileW(drop,i,None) };
+            if len == 0 || len > 32767 { continue; }
+            let mut buf = vec![0;len as usize+1];
+            if unsafe { DragQueryFileW(drop,i,Some(&mut buf)) } == len {
+                paths.push(std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf[..len as usize])));
+            }
+        }
+    }
+    unsafe { DragFinish(drop); }
+    let win = super::current_instance();
+    let Some(&peer) = win.drop_peer.get() else { return };
+    let message = if crate::rcy::drop_files(peer,paths).is_ok() {
+        "Sending to Downloads"
+    } else { "Cannot start file transfer" };
+    super::notice::show("rcY",message,std::time::Duration::from_secs(3));
+}
+
 unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let win = crate::window::current_instance();
     if let Some(r) = crate::toolbar::caption_mouse(hwnd, msg, wparam, lparam) {
@@ -448,7 +473,9 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
                 super::sync_boss_window(hwnd, wparam.0 != 0);
             }
         }
+        WM_DROPFILES => { dropped_files(wparam); return LRESULT(0); }
         WM_SHOWWINDOW => {
+            unsafe { windows::Win32::UI::Shell::DragAcceptFiles(hwnd,true); }
             super::invalidate_absolute_position();
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }

@@ -14,7 +14,7 @@
 
 use std::{
     cell::RefCell,
-    hash::{DefaultHasher, Hash, Hasher},
+    hash::{Hash, Hasher},
     path::PathBuf,
     sync::{Arc, mpsc},
     thread::JoinHandle,
@@ -98,6 +98,7 @@ impl Hash for Remote {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Content {
     Text(String),
+    Rich(String, Vec<u8>),
     Image(Image),
     /// Files and folders copied here (their paths).
     Files(Vec<PathBuf>),
@@ -107,6 +108,7 @@ pub enum Content {
 impl Content {
     pub fn describe(&self) -> String {
         match self {
+            Content::Rich(_, r) => format!("RTF ({} bytes)", r.len()),
             Content::Text(t) => format!("text ({} bytes)", t.len()),
             Content::Image(i) => format!("image {}x{}", i.width, i.height),
             Content::Files(p) => format!("{} copied files or folders", p.len()),
@@ -114,15 +116,14 @@ impl Content {
         }
     }
 
-    fn digest(&self) -> u64 {
-        let mut h = DefaultHasher::new();
-        self.hash(&mut h);
-        h.finish()
+    fn digest(&self) -> [u8; 32] {
+        crate::rcy::clipboard_hash(self)
     }
 
     /// Format byte and bytes on the wire (files are listed by `clipsync`).
     pub fn encode(&self) -> Result<(u8, Vec<u8>)> {
         Ok(match self {
+            Content::Rich(t, r) => crate::rcy::rich(&t, &r),
             Content::Text(t) => (FORMAT_TEXT, t.as_bytes().to_vec()),
             Content::Image(i) => (FORMAT_PNG, png_encode(i)?),
             Content::Files(_) | Content::Remote(_) => bail!("files are not sent as clipboard data"),
@@ -132,6 +133,7 @@ impl Content {
     /// Owned variant of `encode` that transfers `Content::Text` bytes without copying.
     pub fn into_encoded(self) -> Result<(u8, Vec<u8>)> {
         Ok(match self {
+            Content::Rich(t, r) => crate::rcy::rich(&t, &r),
             Content::Text(t) => (FORMAT_TEXT, t.into_bytes()),
             Content::Image(i) => (FORMAT_PNG, png_encode(&i)?),
             Content::Files(_) | Content::Remote(_) => bail!("files are not sent as clipboard data"),
@@ -146,6 +148,7 @@ impl Content {
                 }
                 Content::Text(String::from_utf8_lossy(data).into_owned())
             }
+            crate::rcy::RTF => crate::rcy::decode_rich(&data)?,
             FORMAT_PNG => Content::Image(png_decode(data)?),
             f => bail!("unknown clipboard format {f}"),
         })
@@ -162,6 +165,7 @@ impl Content {
                     .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
                 Content::Text(text)
             }
+            crate::rcy::RTF => crate::rcy::decode_rich(&data)?,
             FORMAT_PNG => Content::Image(png_decode(&data)?),
             f => bail!("unknown clipboard format {f}"),
         })
@@ -311,7 +315,7 @@ struct ThreadState {
     bind_sequence: u32,
     incoming: mpsc::Receiver<Command>,
     /// What both sides have: last sent or last set. Not sent again.
-    synced: Option<u64>,
+    synced: Option<[u8; 32]>,
     /// The other side's files, as last put on the clipboard here.
     files: Option<IDataObject>,
     /// Reads since the last update that found nothing known.
@@ -464,6 +468,10 @@ fn with_global_bytes<T>(h: HANDLE, read: impl FnOnce(&[u8]) -> T) -> Result<T> {
     }
 }
 
+fn rtf_format() -> u32 {
+    unsafe { windows::Win32::System::DataExchange::RegisterClipboardFormatW(windows::core::w!("Rich Text Format")) }
+}
+
 fn unicode_text() -> Result<Option<String>> {
     if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32) }.is_err() {
         return Ok(None);
@@ -504,6 +512,15 @@ fn read(hwnd: HWND) -> Result<Option<Content>> {
         if let Some(text) = unicode_text()? {
             if text.len() > MAX_TEXT {
                 bail!("text of {} bytes is too long to send", text.len());
+            }
+            let format = rtf_format();
+            if format != 0 && IsClipboardFormatAvailable(format).is_ok()
+                && let Ok(h) = GetClipboardData(format)
+                && let Ok(Some(data)) = with_global_bytes(h, |b| {
+                    let b = b.split(|x| *x==0).next()?;
+                    (b.len()<=MAX_TEXT && b.starts_with(br"{\rtf")).then(|| b.to_vec())
+                }) {
+                return Ok(Some(Content::Rich(text,data)));
             }
             return Ok(Some(Content::Text(text)));
         }
@@ -575,6 +592,12 @@ pub fn copy_image(hwnd: HWND, img: &Image) -> Result<()> {
 
 fn write(hwnd: HWND, c: &Content) -> Result<()> {
     match c {
+        Content::Rich(t, r) => replace_clipboard(hwnd, false, || {
+            write_text(t)?;
+            let f = rtf_format();
+            if f==0 { bail!("cannot register RTF"); }
+            write_global(f,r.len()+1,|out| { out[..r.len()].copy_from_slice(r); out[r.len()] = 0; })
+        }),
         Content::Text(t) => replace_clipboard(hwnd, false, || write_text(t)),
         Content::Image(i) => replace_clipboard(hwnd, false, || write_dib(i)),
         Content::Remote(r) => {

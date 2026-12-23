@@ -166,7 +166,7 @@ thread_local! {
 // ---- keyboard
 
 /// A Mac key code as a PC set-1 scan code (the inverse of `inject::scan_to_mac`).
-fn mac_to_scan(key: u16) -> Option<u16> {
+pub(crate) fn mac_to_scan(key: u16) -> Option<u16> {
     static TABLE: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
     let t = TABLE.get_or_init(|| {
         let mut t = vec![0u16; 128];
@@ -189,7 +189,7 @@ fn mac_to_scan(key: u16) -> Option<u16> {
 }
 
 /// Device-dependent modifier bits (which side), from IOKit's NX_DEVICE*KEYMASK.
-fn modifier_bit(key: u16) -> Option<u64> {
+pub(crate) fn modifier_bit(key: u16) -> Option<u64> {
     Some(match key {
         0x3B => 0x0001,  // left control
         0x38 => 0x0002,  // left shift
@@ -233,11 +233,13 @@ static INPUT_RELEASED: AtomicBool = AtomicBool::new(false);
 static MINIMIZE_LOCAL: AtomicBool = AtomicBool::new(false);
 
 /// `Settings::cmd_as_ctrl`, and the settings file it is kept in.
+static SMART_KEYS: AtomicBool = AtomicBool::new(false);
 static CMD_AS_CTRL: AtomicBool = AtomicBool::new(false);
 static SETTINGS: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 /// Local shortcuts use physical modifiers regardless of the PC command-key preference.
 pub fn init_keys(key: &std::path::Path) {
+    SMART_KEYS.store(crate::rcy::Config::load(key).unwrap_or_default().smart_mac_keys, Ordering::Relaxed);
     let _ = PROFILE.set(profile_id(key));
     let _ = SETTINGS.set(crate::store::settings_path(key));
     reload_hotkeys();
@@ -271,6 +273,15 @@ fn set_cmd_as_ctrl(on: bool) -> Result<()> {
 fn key_scan(key: u16) -> Option<u16> {
     let scan = mac_to_scan(key)?;
     let host_mac = crate::quality::streaming().is_some_and(|(_, s)| s.host_mac);
+    // Use distinct left/right Ctrl slots for Command and Control so a
+    // physical Ctrl+C still interrupts the remote terminal.
+    if !host_mac && SMART_KEYS.load(Ordering::Relaxed) {
+        return Some(match scan {
+            0x1D | 0xE01D => 0xE01D,
+            0xE05B | 0xE05C => 0x1D,
+            other => other,
+        });
+    }
     if host_mac || CMD_AS_CTRL.load(Ordering::Relaxed) {
         return Some(scan);
     }
@@ -407,6 +418,8 @@ fn to_stream(bounds: NSSize, p: NSPoint) -> (u16, u16) {
 
 static SCROLL: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
 
+pub(crate) static DROP_PEER: std::sync::OnceLock<iroh::EndpointId> = std::sync::OnceLock::new();
+
 // ---- the picture view
 
 define_class!(
@@ -419,6 +432,27 @@ define_class!(
     unsafe impl NSObjectProtocol for PictureView {}
 
     impl PictureView {
+        #[unsafe(method(draggingEntered:))]
+        fn dragging_entered(&self, _sender: &AnyObject) -> usize {
+            usize::from(DROP_PEER.get().is_some())
+        }
+
+        #[unsafe(method(performDragOperation:))]
+        fn perform_drop(&self, sender: &AnyObject) -> bool {
+            let Some(&peer) = DROP_PEER.get() else { return false; };
+            let pb: Retained<objc2_app_kit::NSPasteboard> = unsafe { msg_send![sender, draggingPasteboard] };
+            let Some(items) = (unsafe { pb.pasteboardItems() }) else { return false };
+            let mut paths = vec![];
+            for item in items.iter() {
+                if let Some(text) = (unsafe { item.stringForType(&NSString::from_str("public.file-url")) })
+                    && let Some(url) = objc2_foundation::NSURL::URLWithString(&text)
+                    && url.isFileURL() && let Some(path) = url.path() {
+                    paths.push(std::path::PathBuf::from(path.to_string()));
+                }
+            }
+            crate::rcy::drop_files(peer,paths).is_ok()
+        }
+
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool {
             true
@@ -1682,6 +1716,7 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
     win.setDelegate(Some(ProtocolObject::from_ref(&*target)));
     win.setAcceptsMouseMovedEvents(true);
     let view = PictureView::new(mtm, rect);
+    view.registerForDraggedTypes(&NSArray::from_retained_slice(&[NSString::from_str("public.file-url")]));
     view.setWantsLayer(true);
     let layer = view.layer().ok_or_else(|| anyhow::anyhow!("the picture view has no layer"))?;
     layer.setContentsGravity(unsafe { kCAGravityResizeAspect });

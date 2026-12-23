@@ -579,7 +579,21 @@ pub fn build_vdisp_hello(device: &str, read_only: bool) -> VdisplayHello {
         hz: pref.custom_hz,
         dpi_percent: follow.dpi_percent,
     };
-    let auto_mode = vdisplay_hello_mode(&pref);
+    let mut auto_mode = vdisplay_hello_mode(&pref);
+    #[cfg(win_mac_desktop)]
+    if auto_mode == 0 && !read_only && crate::rcy::Config::load(&crate::net::default_key_path())
+        .is_ok_and(|cfg| cfg.match_display) {
+        save_vdisp_pref(device, |p| {
+            p.has_auto = true;
+            p.auto_mode = true;
+            p.remember_monitor_dpi = true;
+            p.remember_vdisplays = true;
+            p.custom_w = follow.width;
+            p.custom_h = follow.height;
+            p.custom_hz = follow.hz;
+        });
+        auto_mode = 1;
+    }
     VdisplayHello {
         auto_spec: follow,
         auto_mode,

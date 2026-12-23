@@ -222,7 +222,7 @@ pub async fn connect_session(id: iroh::EndpointId, open: Open) -> Result<Transpo
 }
 
 /// Ends the connection so the host learns at once, not at the idle timeout.
-pub(super) async fn bye(conn: &Connection, ep: &iroh::Endpoint) {
+pub(crate) async fn bye(conn: &Connection, ep: &iroh::Endpoint) {
     conn.close(0u32.into(), b"bye");
     let _ = tokio::time::timeout(std::time::Duration::from_secs(1), ep.close()).await;
 }
@@ -350,7 +350,9 @@ pub async fn connect(id: iroh::EndpointId, mut open: Open) -> Result<Session> {
             )
         ),
     };
-    bye_on_console_exit(&conn, &ep);
+    if !matches!(open.what, super::What::WslSsh | super::What::FileSync | super::What::KvmInput) {
+        bye_on_console_exit(&conn, &ep);
+    }
     let refused = |conn: &Connection, e: &dyn std::fmt::Display| match conn.close_reason() {
         Some(iroh::endpoint::ConnectionError::ApplicationClosed(c)) => anyhow!("{}", crate::net::close_text(c.error_code.into_inner() as u32)),
         _ => anyhow!("{}{e}", tr("连接断开：", "Connection lost: ")),
@@ -361,6 +363,15 @@ pub async fn connect(id: iroh::EndpointId, mut open: Open) -> Result<Session> {
     loop {
         match read_frame(&mut recv).await {
             Ok(Some((READY, payload))) => {
+                if open.what == super::What::FileSync && payload != rc_proto::extensions::SYNC_READY {
+                    bail!("peer does not support folder sync v1");
+                }
+                if open.what == super::What::KvmInput && payload != rc_proto::extensions::KVM_READY {
+                    bail!("peer does not support Dorm KVM v1");
+                }
+                if open.what == super::What::WslSsh && payload != rc_proto::extensions::WSL_READY {
+                    bail!("peer does not support WSL SSH v1");
+                }
                 let is_v2 = payload.starts_with(READY_V2);
                 return Ok(Session { ep, conn, send, recv, is_v2 });
             }
@@ -379,7 +390,7 @@ pub async fn connect(id: iroh::EndpointId, mut open: Open) -> Result<Session> {
     }
 }
 
-pub(super) fn runtime() -> Result<tokio::runtime::Runtime> {
+pub(crate) fn runtime() -> Result<tokio::runtime::Runtime> {
     crate::stats::QUIET.store(true, Ordering::Relaxed);
     Ok(tokio::runtime::Builder::new_multi_thread().enable_all().build()?)
 }

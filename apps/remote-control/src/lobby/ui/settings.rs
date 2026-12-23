@@ -255,6 +255,8 @@ impl App {
         let spacing = ui.spacing().item_spacing;
         ui.spacing_mut().item_spacing.y = 0.0;
         set_title(ui, tr("设置", "Settings"));
+        #[cfg(win_mac_desktop)]
+        crate::rcy::settings(ui, self.b.profile_key());
         let b = self.b.clone();
 
         set_head(ui, tr("本机", "This Device"), None);

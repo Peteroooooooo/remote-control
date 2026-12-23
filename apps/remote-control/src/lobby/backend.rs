@@ -1632,6 +1632,8 @@ impl Backend {
         self.refresh();
     }
 
+    pub(super) fn profile_key(&self) -> &Path { &self.sh.key }
+
     pub(super) fn hotkeys(&self) -> Result<crate::hotkeys::Hotkeys> {
         let fields = self.sh.request("hotkeys")?;
         crate::hotkeys::Hotkeys::parse_fields(&fields.split('\t').collect::<Vec<_>>())

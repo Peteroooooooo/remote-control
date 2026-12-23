@@ -39,6 +39,7 @@ mod sessions;
 mod stats;
 mod store;
 mod term;
+mod rcy;
 #[cfg_attr(unix, path = "unix/term_proc.rs")]
 mod term_proc;
 #[cfg_attr(not(feature = "desktop"), path = "theme_settings.rs")]
@@ -213,6 +214,27 @@ enum Cmd {
     #[cfg(linux_desktop)]
     #[command(hide = true)]
     SelftestCodec,
+    /// Push changed blocks from one or more folders to a paired host.
+    #[cfg(win_mac_desktop)]
+    Sync(crate::files::sync::Args),
+    /// OpenSSH ProxyCommand for a paired Windows host.
+    WslProxy { device: String },
+    /// Configure Dorm KVM for this profile.
+    Kvm { #[command(subcommand)] action: rcy::Kvm },
+    /// Forward a loopback TCP listener to a paired host's WSL SSH service.
+    WslTunnel {
+        device: String,
+        #[arg(long, default_value = "127.0.0.1:2222")]
+        listen: std::net::SocketAddr,
+    },
+    /// Print SSH configuration without opening a connection.
+    WslSshConfig { device: String },
+    #[cfg(windows)]
+    #[command(hide = true)]
+    WslActivate { distro: String },
+    #[cfg(windows)]
+    #[command(hide = true)]
+    PrivacyWatch { marker: std::path::PathBuf },
     /// Open an interactive shell on a remote device in this terminal.
     Shell {
         /// Device name (exact or partial match from the lobby) or device id.
@@ -562,6 +584,8 @@ fn needs_parent_console() -> bool {
                 | "audio-agent"
                 | "desktop-icons"
                 | "privacy-overlay"
+                | "privacy-watch"
+                | "wsl-activate"
                 | "apply-update"
                 | "fix-net"
                 | "preview-view"
@@ -640,7 +664,9 @@ fn main() -> Result<()> {
     #[cfg(not(win_mac_desktop))]
     let audio_agent = false;
     let tracing = tracing_subscriber::fmt().with_max_level(level);
-    if audio_agent {
+    let proxy = matches!(parsed.cmd, Some(Cmd::WslProxy { .. }));
+    if proxy { stats::LOG_STDERR.store(true, std::sync::atomic::Ordering::Relaxed); }
+    if audio_agent || proxy {
         tracing.with_writer(std::io::stderr).init();
     } else {
         tracing.init();
@@ -704,6 +730,16 @@ fn main() -> Result<()> {
         Cmd::SelftestCodec => codec::selftest(),
         #[cfg(win_mac_desktop)]
         Cmd::Devices(a) => cli::devices(a),
+        #[cfg(win_mac_desktop)]
+        Cmd::Sync(args) => crate::files::sync::run(args),
+        Cmd::Kvm { action } => rcy::kvm(action),
+        Cmd::WslProxy { device } => term::wsl::run(&device, None),
+        Cmd::WslTunnel { device, listen } => term::wsl::run(&device, Some(listen)),
+        Cmd::WslSshConfig { device } => term::wsl::config(&device),
+        #[cfg(windows)]
+        Cmd::WslActivate { distro } => term::wsl::activate(&distro),
+        #[cfg(windows)]
+        Cmd::PrivacyWatch { marker } => privacy::watch(&marker),
         Cmd::Shell { device } => exit_with(term::shell(&device)),
         Cmd::Exec {
             device,
