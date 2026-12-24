@@ -316,6 +316,8 @@ async fn run(
     let mut capture: Option<Stop> = None;
     let mut sink: Option<mpsc::Sender<Msg>> = None;
     let mut clip: Option<Arc<ClipSync>> = None;
+    // Capability belongs to this connection, even across desktop handoffs.
+    let mut peer_rtf = false;
     let (_initial, mut rx) = mpsc::channel::<Msg>(128);
     let (offers, mut outgoing) = mpsc::unbounded_channel();
     let mut last = tokio::time::Instant::now();
@@ -353,6 +355,7 @@ async fn run(
                     [2, payload @ ..] => {
                         let msg = Msg::decode(payload)?;
                         if let Msg::ClipOffer { seq, .. } = msg {
+                            peer_rtf |= seq == 0;
                             if let Some(c) = &clip { c.on_offer(seq); }
                         } else if let Some(out) = &sink && mode(id,conn,&cfg,&network)==Mode::DormKvm {
                             out.try_send(msg).map_err(|_| anyhow::anyhow!("KVM queue full"))?;
@@ -425,6 +428,9 @@ async fn run(
                 });
             }
             clip = ClipSync::start_clip(conn, offers.clone(), host, service).ok();
+            if peer_rtf && let Some(c) = &clip {
+                c.on_offer(0);
+            }
         } else if !active && capture.is_some() {
             capture = None;
             sink = None;
