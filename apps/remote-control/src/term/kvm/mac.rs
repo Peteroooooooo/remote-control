@@ -1,11 +1,7 @@
 use super::*;
+use crate::macsys::{CFRelease, CFStringRef, CGPoint};
 use std::ffi::c_void;
 type Ref = *mut c_void;
-#[repr(C)]
-struct Point {
-    x: f64,
-    y: f64,
-}
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn CGEventTapCreate(
@@ -16,20 +12,19 @@ unsafe extern "C" {
         callback: unsafe extern "C" fn(Ref, u32, Ref, Ref) -> Ref,
         info: Ref,
     ) -> Ref;
-    fn CGEventGetLocation(event: Ref) -> Point;
+    fn CGEventGetLocation(event: Ref) -> CGPoint;
     fn CGEventGetIntegerValueField(event: Ref, field: u32) -> i64;
     fn CGEventGetFlags(event: Ref) -> u64;
     fn CGEventTapEnable(tap: Ref, enable: bool);
 }
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
-    static kCFRunLoopDefaultMode: Ref;
-    fn CFMachPortCreateRunLoopSource(allocator: Ref, port: Ref, order: isize) -> Ref;
+    static kCFRunLoopDefaultMode: CFStringRef;
+    fn CFMachPortCreateRunLoopSource(allocator: *const c_void, port: Ref, order: isize) -> Ref;
     fn CFRunLoopGetCurrent() -> Ref;
-    fn CFRunLoopAddSource(loop_ref: Ref, source: Ref, mode: Ref);
-    fn CFRunLoopRemoveSource(loop_ref: Ref, source: Ref, mode: Ref);
-    fn CFRunLoopRunInMode(mode: Ref, seconds: f64, once: bool) -> i32;
-    fn CFRelease(obj: Ref);
+    fn CFRunLoopAddSource(loop_ref: Ref, source: Ref, mode: CFStringRef);
+    fn CFRunLoopRemoveSource(loop_ref: Ref, source: Ref, mode: CFStringRef);
+    fn CFRunLoopRunInMode(mode: CFStringRef, seconds: f64, once: bool) -> i32;
 }
 fn bounds() -> crate::macsys::Rect {
     crate::macsys::display_bounds(unsafe { crate::macsys::CGMainDisplayID() })
@@ -94,7 +89,7 @@ pub(super) fn capture(c: &mut Capture) -> Result<()> {
     unsafe {
         let tap = CGEventTapCreate(1, 0, 0, mask, event, (c as *mut Capture).cast());
         ensure!(!tap.is_null(), "grant Accessibility and Input Monitoring permissions");
-        let source = CFMachPortCreateRunLoopSource(std::ptr::null_mut(), tap, 0);
+        let source = CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0);
         if source.is_null() {
             CFRelease(tap);
             bail!("cannot attach event tap");
