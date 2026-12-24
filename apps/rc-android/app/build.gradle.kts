@@ -47,13 +47,9 @@ val appVersionCode = appVersionName.substringBefore('+').let { v ->
     (base * 100 + stage).coerceAtLeast(1)
 }
 
-// Where the app looks for the shared release manifest `latest.json` (comma-separated, tried in
-// order; the PC updater reads the same files). RC_UPDATE_URL overrides it for local tests.
+// RC_UPDATE_URL can override the fork manifest with a comma-separated list for local tests.
 val updateManifestUrls = System.getenv("RC_UPDATE_URL")?.trim()?.takeIf { it.isNotEmpty() }
-    ?: listOf(
-        "https://cnb.cool/peteroooooooo/remote-control/-/releases/download/latest/latest.json",
-        "https://github.com/Peteroooooooo/remote-control/releases/latest/download/latest.json",
-    ).joinToString(",")
+    ?: "https://github.com/YChen0317/rcY/releases/latest/download/latest.json"
 
 android {
     namespace = "com.rc.android"
