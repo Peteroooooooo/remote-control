@@ -2,7 +2,9 @@
 
 本分支以 [Peteroooooooo/remote-control](https://github.com/Peteroooooooo/remote-control) 的 AGPL-3.0 程式為基礎。以下為 YChen0317/rcY 在 926b9ca 之後的修改。保留原授權、套件、執行檔、Gradle 目錄與工作流程。
 
-**驗證狀態**　本次僅靜態審閱。早期 Linux 無頭版離線型別檢查通過。最終變更沒有編譯、實機測試、資源量測或 CI 結果。請先在有本機鍵鼠和實體螢幕可用的環境部署。不要把自動復原當作唯一的救援方式。
+**驗證狀態**　Linux 無頭版已通過型別檢查與單元測試。Windows、macOS 和 Android 仍需原生建置與實機驗證。請先在有本機鍵鼠和實體螢幕可用的環境部署。不要把自動復原當作唯一的救援方式。
+
+rcY 預設停用上游自動更新，避免原版覆蓋本分支。桌面端在設定本分支的簽章公鑰前不會請求更新清單。
 
 ## 既有架構和新功能
 
@@ -130,6 +132,8 @@ remote-control sync laptop ./notes --watch
 | Android | 準備 JDK、SDK、NDK、Gradle、cargo-ndk 與 aarch64-linux-android。執行 `cargo ndk -t arm64-v8a -P 29 -o apps/rc-android/app/src/main/jniLibs build --locked -p rc-android`，再執行 `gradle --no-daemon -p apps/rc-android :app:assembleDebug`，APK 在 apps/rc-android/app/build/outputs/apk/debug |
 | Relay | `docker build -f apps/rc-relay/Dockerfile -t rc-relay .`。依 apps/rc-relay/README.md 和 deploy/docker-compose.yml 配置網路及持久儲存 |
 | Linux 無頭版 | `cargo build --locked -p remote-control --no-default-features`，提供 SSH 用戶端 CLI |
+
+GitHub Actions → `rcY CI`（[`rcy-ci.yml`](../.github/workflows/rcy-ci.yml)）→ Run workflow 可按需建置 Windows、macOS 和 Android，無需發行簽章憑證。預設只執行 Linux 檢查。
 
 GitHub Actions → Release → Run workflow 可選 pc、macos、android、linux、ios 或 all。tag 留空只建置。標籤推送會觸發對應發行。rc-relay Docker 可手動觸發，原設定仍指向上游 GHCR 命名空間，fork 發布前需另行確認寫入權限及映像名稱。
 
