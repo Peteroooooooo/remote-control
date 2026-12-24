@@ -133,8 +133,8 @@ fn revoked(reason: Option<ConnectionError>) -> bool {
 pub(super) async fn maintain(id: EndpointId) -> Result<()> {
     let mut runtime = Runtime::new(id);
     let mut backoff = Backoff::default();
-    let key = net::default_key_path();
     loop {
+        let key = net::default_key_path();
         let cfg = Config::load(&key)?;
         if !cfg.kvm_enabled {
             return Ok(());
@@ -159,12 +159,14 @@ pub(super) async fn maintain(id: EndpointId) -> Result<()> {
                     .await;
                     // A stream read or write may notice the close before closed() wins select.
                     let stop = matches!(end, Ok(SessionEnd::Disabled)) || revoked(session.conn.close_reason());
-                    if !stop {
-                        runtime.set(RuntimePhase::Reconnecting);
-                    }
                     client::bye(&session.conn, &session.ep).await;
                     if stop {
                         return Ok(());
+                    }
+                    if let Err(err) = end
+                        && err.is::<super::InputUnavailable>()
+                    {
+                        return Err(err);
                     }
                 }
                 Ok(Err(err)) if refused(&err) => return Ok(()),

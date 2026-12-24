@@ -5,7 +5,7 @@ use crate::{
     proto::Msg,
     rcy::{Config, Edge},
 };
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use iroh::{
     EndpointId, TransportAddr,
     endpoint::{Connection, RecvStream, SendStream},
@@ -15,7 +15,7 @@ use std::{
     path::Path,
     sync::{
         Arc, LazyLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -165,11 +165,138 @@ impl Drop for Output {
     }
 }
 
-// A hook must never wait on the network. A full queue releases capture.
+// Both the hook -> wire and wire -> injector queues have a single producer.
+// A burst of motion uses one slot and never consumes reliable FIFO capacity.
+#[derive(Default)]
+struct Motion {
+    position: AtomicU64,
+    ready: tokio::sync::Notify,
+}
+
+impl Motion {
+    fn update(&self, sequence: u32, x: u16, y: u16) {
+        // The high word identifies the next reliable event, starting at 1.
+        let position = (u64::from(sequence) << 32) | (u64::from(x) << 16) | u64::from(y);
+        if self.position.swap(position, Ordering::AcqRel) == 0 {
+            self.ready.notify_one();
+        }
+    }
+
+    fn take(&self, sequence: u32) -> Option<(u16, u16)> {
+        let mut position = self.position.load(Ordering::Acquire);
+        while position != 0 {
+            // A key and another move may arrive between polling the FIFO and
+            // consuming the notification. Leave that position for after the key.
+            if position >> 32 != u64::from(sequence) {
+                self.ready.notify_one();
+                return None;
+            }
+            match self
+                .position
+                .compare_exchange(position, 0, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return Some(((position >> 16) as u16, position as u16)),
+                Err(new) => position = new,
+            }
+        }
+        None
+    }
+}
+
+struct Control {
+    before: Option<(u16, u16)>,
+    msg: Msg,
+}
+
+struct InputSender {
+    motion: Arc<Motion>,
+    tx: mpsc::Sender<Control>,
+    sequence: u32,
+}
+
+struct InputReceiver {
+    motion: Arc<Motion>,
+    rx: mpsc::Receiver<Control>,
+    pending: Option<Msg>,
+    sequence: u32,
+}
+
+fn input_channel() -> (InputSender, InputReceiver) {
+    let (tx, rx) = mpsc::channel(128);
+    let motion = Arc::<Motion>::default();
+    (
+        InputSender {
+            tx,
+            sequence: 1,
+            motion: motion.clone(),
+        },
+        InputReceiver {
+            rx,
+            motion,
+            pending: None,
+            sequence: 1,
+        },
+    )
+}
+
+impl InputSender {
+    fn try_send(&mut self, msg: Msg) -> Result<(), ()> {
+        if let Msg::MouseMove { x, y } = msg {
+            self.motion.update(self.sequence, x, y);
+            return Ok(());
+        }
+        // Seal the last position before a click, key or release. Motion after
+        // that event must not replace the position the user clicked on.
+        self.tx
+            .try_send(Control {
+                before: self.motion.take(self.sequence),
+                msg,
+            })
+            .map_err(|_| ())?;
+        self.sequence = self.sequence.wrapping_add(1).max(1);
+        Ok(())
+    }
+}
+
+impl InputReceiver {
+    async fn recv(&mut self) -> Option<Msg> {
+        if let Some(msg) = self.pending.take() {
+            return Some(msg);
+        }
+        loop {
+            tokio::select! {
+                biased;
+                event = self.rx.recv() => {
+                    let Some(event) = event else {
+                        return self.motion.take(self.sequence).map(|(x,y)| Msg::MouseMove { x, y });
+                    };
+                    self.sequence = self.sequence.wrapping_add(1).max(1);
+                    if let Some((x, y)) = event.before {
+                        self.pending = Some(event.msg);
+                        return Some(Msg::MouseMove { x, y });
+                    }
+                    return Some(event.msg);
+                }
+                _ = self.motion.ready.notified() => {
+                    if let Some((x, y)) = self.motion.take(self.sequence) {
+                        return Some(Msg::MouseMove { x, y });
+                    }
+                }
+            }
+        }
+    }
+}
+
+const EDGE_INSET: i32 = 6;
+const REENTRY_DELAY: Duration = Duration::from_millis(200);
+
+// A hook must never wait on the network or inject input into its own callback.
 struct Capture {
-    tx: mpsc::Sender<Msg>,
+    tx: InputSender,
+    handoff: mpsc::Sender<Option<(i32, i32)>>,
     enabled: Arc<AtomicBool>,
     remote: bool,
+    returned_at: Option<Instant>,
     edge: Edge,
     x: i32,
     y: i32,
@@ -177,6 +304,32 @@ struct Capture {
     height: i32,
 }
 impl Capture {
+    fn new(tx: InputSender, handoff: mpsc::Sender<Option<(i32, i32)>>, enabled: Arc<AtomicBool>, edge: Edge) -> Self {
+        Self {
+            tx,
+            handoff,
+            enabled,
+            edge,
+            remote: false,
+            returned_at: None,
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+        }
+    }
+
+    fn handoff(&mut self, cursor: Option<(i32, i32)>) -> bool {
+        let local = self.handoff.try_send(cursor);
+        let remote = self.tx.try_send(Msg::ReleaseAll);
+        if local.is_err() || remote.is_err() {
+            // Closing the session flushes even a saturated remote injector.
+            self.enabled.store(false, Ordering::Release);
+            return false;
+        }
+        true
+    }
+
     fn event(&mut self, msg: Msg) -> bool {
         if !self.remote || !self.enabled.load(Ordering::Acquire) {
             return false;
@@ -189,10 +342,16 @@ impl Capture {
     fn leave(&mut self) {
         if self.remote {
             self.remote = false;
-            native::release();
-            if self.tx.try_send(Msg::ReleaseAll).is_err() {
-                self.enabled.store(false, Ordering::Release);
-            }
+            self.returned_at = Some(Instant::now());
+            // Preserve the coordinate along the seam, including on an F12 exit.
+            let (w, h) = (self.width - 1, self.height - 1);
+            let (x, y) = match self.edge {
+                Edge::Left => (EDGE_INSET, self.y),
+                Edge::Right => (w - EDGE_INSET, self.y),
+                Edge::Top => (self.x, EDGE_INSET),
+                Edge::Bottom => (self.x, h - EDGE_INSET),
+            };
+            self.handoff(Some((x.clamp(0, w), y.clamp(0, h))));
         }
     }
     fn motion(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> bool {
@@ -208,21 +367,19 @@ impl Capture {
                 Edge::Top => y <= 0 && dy < 0,
                 Edge::Bottom => y >= h && dy > 0,
             };
-            if !at_edge {
+            if !at_edge || self.returned_at.is_some_and(|t| t.elapsed() < REENTRY_DELAY) || !self.handoff(None) {
                 return false;
             }
             self.remote = true;
-            native::release();
-            self.event(Msg::ReleaseAll);
             (self.x, self.y) = match self.edge {
-                Edge::Left => (w - 1, y),
-                Edge::Right => (1, y),
-                Edge::Top => (x, h - 1),
-                Edge::Bottom => (x, 1),
+                Edge::Left => (w - EDGE_INSET, y),
+                Edge::Right => (EDGE_INSET, y),
+                Edge::Top => (x, h - EDGE_INSET),
+                Edge::Bottom => (x, EDGE_INSET),
             };
         } else {
-            self.x += dx;
-            self.y += dy;
+            self.x = self.x.saturating_add(dx);
+            self.y = self.y.saturating_add(dy);
             if match self.edge {
                 Edge::Left => self.x > w,
                 Edge::Right => self.x < 0,
@@ -245,6 +402,26 @@ impl Drop for Capture {
     fn drop(&mut self) {
         self.leave();
     }
+}
+
+fn capture(tx: InputSender, enabled: Arc<AtomicBool>, edge: Edge) -> Result<()> {
+    // One sleeping worker per active hook. Drop Capture (and its sender)
+    // before joining so the last handoff is processed even on a disconnect.
+    std::thread::scope(|scope| {
+        let (handoff, mut requests) = mpsc::channel(4);
+        std::thread::Builder::new()
+            .name("kvm-handoff".into())
+            .spawn_scoped(scope, move || {
+                while let Some(cursor) = requests.blocking_recv() {
+                    if let Some((x, y)) = cursor {
+                        native::warp(x, y);
+                    }
+                    drop(Output(native::injector()));
+                }
+            })?;
+        let mut state = Capture::new(tx, handoff, enabled, edge);
+        native::capture(&mut state)
+    })
 }
 
 pub fn connect(device: &str, cfg: Config) -> Result<()> {
@@ -283,13 +460,23 @@ impl Drop for Stop {
     }
 }
 
+// Re-dialing cannot fix a failed native hook installation (e.g. missing
+// Accessibility permission). Preserve the OS error for the CLI or startup log.
+#[derive(Debug)]
+struct InputUnavailable;
+impl std::fmt::Display for InputUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KVM input unavailable")
+    }
+}
+
 // Each activation owns its channels. A delayed event from before a desktop
 // handoff cannot be delivered to the next hook, injector or clipboard.
 struct Active {
     stop: Stop,
     worker: std::thread::JoinHandle<Result<()>>,
-    sink: Option<mpsc::Sender<Msg>>,
-    input: Option<mpsc::Receiver<Msg>>,
+    sink: Option<InputSender>,
+    input: Option<InputReceiver>,
     clip: Option<Arc<ClipSync>>,
     outgoing: mpsc::UnboundedReceiver<Msg>,
     transfers: tokio::task::JoinSet<()>,
@@ -299,34 +486,28 @@ impl Active {
     fn start(conn: &Connection, edge: Edge, host: bool, service: bool, peer_rtf: bool) -> Result<Self> {
         let enabled = Arc::new(AtomicBool::new(true));
         let stop = Stop(enabled.clone());
-        let (tx, mut rx) = mpsc::channel(128);
+        let (tx, mut rx) = input_channel();
         let (worker, sink, input) = if host {
             // Keep the injector on one native thread (Win32 handles are thread local).
+            let rt = tokio::runtime::Handle::current();
             let worker = std::thread::Builder::new().name("kvm-output".into()).spawn(move || {
                 let mut out = Output(native::injector());
                 out.flush();
-                while let Some(msg) = rx.blocking_recv() {
-                    if !enabled.load(Ordering::Acquire) {
-                        break;
+                rt.block_on(async {
+                    while let Some(msg) = rx.recv().await {
+                        if !enabled.load(Ordering::Acquire) {
+                            break;
+                        }
+                        out.apply(msg);
                     }
-                    out.apply(msg);
-                }
+                });
                 Ok(())
             })?;
             (worker, Some(tx), None)
         } else {
-            let worker = std::thread::Builder::new().name("kvm-hook".into()).spawn(move || {
-                native::capture(&mut Capture {
-                    tx,
-                    enabled,
-                    remote: false,
-                    edge,
-                    x: 0,
-                    y: 0,
-                    width: 2,
-                    height: 2,
-                })
-            })?;
+            let worker = std::thread::Builder::new()
+                .name("kvm-hook".into())
+                .spawn(move || capture(tx, enabled, edge))?;
             (worker, None, Some(rx))
         };
         let (offers, outgoing) = mpsc::unbounded_channel();
@@ -368,13 +549,17 @@ impl Active {
 
     async fn shutdown(mut self) -> Result<()> {
         drop(self.stop);
-        drop(self.sink); // wake blocking_recv
+        drop(self.sink); // wake the injector
         drop(self.input);
+        drop(self.outgoing);
         self.transfers.shutdown().await;
-        drop(self.clip);
-        tokio::task::spawn_blocking(move || self.worker.join())
-            .await?
-            .map_err(|_| anyhow::anyhow!("KVM worker panicked"))?
+        tokio::task::spawn_blocking(move || {
+            // On macOS the clipboard destructor also joins its native thread.
+            drop(self.clip);
+            self.worker.join()
+        })
+        .await?
+        .map_err(|_| anyhow::anyhow!("KVM worker panicked"))?
     }
 }
 
@@ -416,7 +601,7 @@ struct Session<'a> {
 impl Session<'_> {
     async fn deactivate(&mut self) -> Result<()> {
         if let Some(active) = self.active.take() {
-            active.shutdown().await?;
+            active.shutdown().await.context(InputUnavailable)?;
         }
         Ok(())
     }
@@ -486,7 +671,9 @@ impl Session<'_> {
                                     c.on_offer(seq);
                                 }
                             }
-                            msg => incoming = Some(msg),
+                            msg @ (Msg::Key { .. } | Msg::MouseMove { .. } | Msg::MouseButton { .. }
+                                | Msg::Wheel { .. } | Msg::ReleaseAll) if self.host => incoming = Some(msg),
+                            _ => {}
                         },
                         _ => bail!("unknown KVM frame"),
                     }
@@ -521,16 +708,18 @@ impl Session<'_> {
             };
             if phase != RuntimePhase::DormKvm {
                 self.deactivate().await?;
-            } else if let Some(active) = &self.active {
+            } else if let Some(active) = &mut self.active {
                 ensure!(
                     active.stop.0.load(Ordering::Acquire) && !active.worker.is_finished(),
                     "KVM capture ended"
                 );
-                if let (Some(out), Some(msg)) = (&active.sink, incoming) {
+                if let (Some(out), Some(msg)) = (&mut active.sink, incoming) {
                     out.try_send(msg).map_err(|_| anyhow::anyhow!("KVM queue full"))?;
                 }
             } else {
-                self.active = Some(Active::start(conn, cfg.kvm_edge, self.host, self.service, peer_rtf)?);
+                self.active = Some(
+                    Active::start(conn, cfg.kvm_edge, self.host, self.service, peer_rtf).context(InputUnavailable)?,
+                );
             }
             self.runtime.set(phase);
 
@@ -633,5 +822,137 @@ mod tests {
             assert_eq!(decode_control(&msg.encode()).unwrap(), msg);
         }
         assert!(decode_control(&[0, 0, 0, 2, 6]).is_err());
+    }
+
+    #[tokio::test]
+    async fn mouse_coalescer_keeps_latest_position_without_dropping_keys() {
+        let (mut tx, mut rx) = input_channel();
+        let down = Msg::Key { scan: 0x1d, down: true };
+        let up = Msg::Key {
+            scan: 0x1d,
+            down: false,
+        };
+        let click = Msg::MouseButton { button: 0, down: true };
+        let wheel = Msg::Wheel {
+            delta: -120,
+            horizontal: false,
+        };
+        tx.try_send(down.clone()).unwrap();
+        for x in 0..=10_000 {
+            tx.try_send(Msg::MouseMove { x, y: 1 }).unwrap();
+        }
+        tx.try_send(click.clone()).unwrap();
+        tx.try_send(Msg::MouseMove { x: 0, y: 0 }).unwrap();
+        for msg in [wheel.clone(), up.clone(), Msg::ReleaseAll] {
+            tx.try_send(msg).unwrap();
+        }
+        let last = Msg::MouseMove {
+            x: u16::MAX,
+            y: u16::MAX,
+        };
+        tx.try_send(last.clone()).unwrap();
+        assert_eq!(rx.rx.len(), 5);
+        for expected in [
+            down,
+            Msg::MouseMove { x: 10_000, y: 1 },
+            click,
+            Msg::MouseMove { x: 0, y: 0 },
+            wheel,
+            up,
+            Msg::ReleaseAll,
+            last,
+        ] {
+            assert_eq!(rx.recv().await, Some(expected));
+        }
+        drop(tx);
+        assert_eq!(rx.recv().await, None);
+    }
+
+    #[test]
+    fn motion_does_not_consume_the_last_reliable_slot() {
+        let (mut tx, _rx) = input_channel();
+        for _ in 1..tx.tx.max_capacity() {
+            tx.try_send(Msg::Key { scan: 1, down: true }).unwrap();
+        }
+        tx.try_send(Msg::MouseMove { x: 3, y: 7 }).unwrap();
+        tx.try_send(Msg::ReleaseAll).unwrap();
+        tx.try_send(Msg::MouseMove { x: 4, y: 8 }).unwrap();
+        assert!(tx.try_send(Msg::ReleaseAll).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_late_motion_notification_cannot_overtake_a_click() {
+        let (mut tx, mut rx) = input_channel();
+        let before = Msg::MouseMove { x: 1, y: 2 };
+        let click = Msg::MouseButton { button: 0, down: true };
+        let after = Msg::MouseMove { x: 3, y: 4 };
+        tx.try_send(before.clone()).unwrap();
+        rx.motion.ready.notified().await;
+        // The sender runs between the consumer's wakeup and slot read.
+        tx.try_send(click.clone()).unwrap();
+        tx.try_send(after.clone()).unwrap();
+        assert_eq!(rx.motion.take(rx.sequence), None);
+        for expected in [before, click, after] {
+            assert_eq!(rx.recv().await, Some(expected));
+        }
+    }
+
+    #[test]
+    fn a_full_reliable_queue_returns_control_to_the_local_device() {
+        let (tx, _rx) = input_channel();
+        let (handoff, mut requests) = mpsc::channel(2);
+        let mut capture = Capture::new(tx, handoff, Arc::new(AtomicBool::new(true)), Edge::Right);
+        assert!(capture.motion(1, 1, 1, 0));
+        let key = Msg::Key { scan: 1, down: true };
+        for _ in 0..capture.tx.tx.capacity() {
+            assert!(capture.event(key.clone()));
+        }
+        assert!(capture.remote);
+        assert!(capture.event(key.clone()));
+        assert!(!capture.remote);
+        assert!(!capture.enabled.load(Ordering::Acquire));
+        assert!(!capture.event(key));
+        assert_eq!(requests.try_recv(), Ok(None));
+        assert!(requests.try_recv().unwrap().is_some());
+    }
+
+    #[test]
+    fn crossing_back_preserves_position_and_prevents_immediate_reentry() {
+        for (edge, (x, y), (dx, dy), (back_x, back_y), cursor) in [
+            (Edge::Left, (0, 40), (-1, 0), (12, 5), (6, 45)),
+            (Edge::Right, (100, 40), (1, 0), (-12, 5), (94, 45)),
+            (Edge::Top, (50, 0), (0, -1), (5, 12), (55, 6)),
+            (Edge::Bottom, (50, 80), (0, 1), (5, -12), (55, 74)),
+        ] {
+            let (tx, _rx) = input_channel();
+            let (handoff, mut requests) = mpsc::channel(2);
+            let mut capture = Capture::new(tx, handoff, Arc::new(AtomicBool::new(true)), edge);
+            (capture.width, capture.height) = (101, 81);
+            assert!(!capture.motion(x, y, -dx, -dy));
+            assert!(capture.motion(x, y, dx, dy));
+            assert_eq!(requests.try_recv(), Ok(None));
+            assert!(!capture.motion(x, y, back_x, back_y));
+            assert_eq!(requests.try_recv(), Ok(Some(cursor)));
+            assert!(!capture.motion(x, y, dx, dy));
+            assert!(!capture.remote);
+        }
+    }
+
+    #[tokio::test]
+    async fn f12_releases_both_sides_and_never_reaches_the_peer() {
+        let (tx, mut rx) = input_channel();
+        let (handoff, mut requests) = mpsc::channel(2);
+        let mut capture = Capture::new(tx, handoff, Arc::new(AtomicBool::new(true)), Edge::Right);
+        (capture.width, capture.height) = (101, 81);
+        assert!(capture.motion(100, 25, 1, 0));
+        assert!(capture.event(Msg::Key { scan: 0x58, down: true }));
+        assert!(!capture.remote);
+        drop(capture);
+        assert_eq!(requests.try_recv(), Ok(None));
+        assert_eq!(requests.try_recv(), Ok(Some((94, 25))));
+        assert_eq!(rx.recv().await, Some(Msg::ReleaseAll));
+        assert!(matches!(rx.recv().await, Some(Msg::MouseMove { .. })));
+        assert_eq!(rx.recv().await, Some(Msg::ReleaseAll));
+        assert_eq!(rx.recv().await, None);
     }
 }
