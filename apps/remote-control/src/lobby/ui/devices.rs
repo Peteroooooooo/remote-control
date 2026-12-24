@@ -2260,6 +2260,8 @@ impl App {
             }
         }
         if can_term && d.listed {
+            #[cfg(win_mac_desktop)]
+            self.rcy_actions(ui, d, online);
             let upd_sub = if d.version.is_empty() {
                 None
             } else if crate::update::is_newer(crate::update::APP_VERSION, &d.version) {

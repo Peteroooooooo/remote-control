@@ -148,78 +148,6 @@ fn show(c: &Config) -> Result<()> {
     Ok(())
 }
 
-#[cfg(win_mac_desktop)]
-pub fn settings(ui: &mut egui::Ui, key: &Path) {
-    ui.collapsing("rcY", |ui| {
-        let id = ui.id().with(key);
-        let mut state = ui.data_mut(|d| d.get_temp::<(Config, String)>(id));
-        if state.is_none() {
-            match Config::load(key) {
-                Ok(c) => state = Some((c, String::new())),
-                Err(e) => {
-                    ui.label(e.to_string());
-                    return;
-                }
-            }
-        }
-        let (mut c, mut status) = state.unwrap();
-        #[cfg(windows)]
-        {
-            ui.checkbox(&mut c.wsl_ssh_enabled, "WSL SSH");
-            ui.horizontal(|ui| {
-                ui.label("WSL");
-                ui.text_edit_singleline(&mut c.wsl_distro);
-                ui.add(egui::DragValue::new(&mut c.wsl_ssh_port).range(1..=65535));
-            });
-            ui.checkbox(
-                &mut c.wsl_dedicated,
-                "Dedicated WSL distro: allow termination after idle (stops all processes)",
-            );
-            if c.wsl_dedicated {
-                ui.add(egui::DragValue::new(&mut c.wsl_idle_shutdown_secs).suffix(" s idle (0 = never)"));
-            }
-            ui.checkbox(&mut c.capture_system_keys, "Capture Windows shortcuts");
-        }
-        #[cfg(target_os = "macos")]
-        ui.checkbox(&mut c.smart_mac_keys, "Map Command shortcuts to Ctrl on Windows");
-        ui.checkbox(
-            &mut c.match_display,
-            "Use local display size, DPI and refresh rate on first connection",
-        );
-        ui.checkbox(&mut c.sync_receive, "Allow sync into Downloads/RemoteControl/Sync");
-        crate::files::sync::panel(ui);
-        ui.checkbox(&mut c.kvm_enabled, "Allow Dorm KVM");
-        ui.label("Start with the lobby (full paired device ID, blank disables)");
-        ui.horizontal(|ui| {
-            ui.label("KVM");
-            ui.text_edit_singleline(&mut c.kvm_auto_peer);
-        });
-        ui.horizontal(|ui| {
-            ui.label("WSL tunnel");
-            ui.text_edit_singleline(&mut c.wsl_tunnel_peer);
-        });
-        ui.horizontal(|ui| {
-            for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
-                ui.selectable_value(&mut c.kvm_edge, edge, format!("{edge:?}"));
-            }
-        });
-        ui.add(egui::Slider::new(&mut c.kvm_rtt_ms, 0.5..=30.).text("RTT (ms)"));
-        ui.add(egui::Slider::new(&mut c.clipboard_mib, 1..=256).text("Clipboard (MiB)"));
-        if ui.button("Save rcY").clicked() {
-            status = match c.save(key) {
-                Ok(()) => "Saved".into(),
-                Err(e) => e.to_string(),
-            };
-        }
-        if ui.button("Reload").clicked() {
-            ui.data_mut(|d| d.remove::<(Config, String)>(id));
-            return;
-        }
-        ui.label(&status);
-        ui.data_mut(|d| d.insert_temp(id, (c, status)));
-    });
-}
-
 #[test]
 fn drop_config_is_backward_compatible_and_restricted() -> Result<()> {
     let mut cfg: Config = serde_json::from_str(r#"{"smart_mac_keys":true}"#)?;
@@ -339,6 +267,7 @@ pub fn autostart(key: &Path) {
             // never an authorization decision or a failed remote connection.
             for _ in 0..20 {
                 if crate::term::client::devices().is_ok_and(|peers| peers.iter().any(|p| p.0.to_string() == device)) {
+                    let _session = SceneGuard::enter(if kvm { Scene::DormKvm } else { Scene::WslSsh });
                     let result = if kvm {
                         crate::term::kvm::connect(&device, cfg)
                     } else {
@@ -587,4 +516,121 @@ mod smart_mac_tests {
         assert_eq!(events(&[(CMD, true), (D, true)]), [(CMD, true), (D, true), (CMD, false)]);
         assert_eq!(events(&[(CMD, true), (C, true), (CMD, false)]), [(CTRL, true), (C, true), (CTRL, false)]);
     }
+}
+
+/// Process-local signals, reported at lifecycle edges only. A scene may have
+/// several concurrent sessions as well as a long-running policy owner.
+#[cfg(any(win_mac_desktop, test))]
+#[derive(Clone, Copy)]
+pub(crate) enum Scene {
+    DormKvm,
+    RemoteDesktop,
+    WslSsh,
+    FileSync,
+}
+
+#[cfg(any(win_mac_desktop, test))]
+#[derive(Default)]
+struct RuntimeStatus {
+    reported: u8,
+    sessions: [usize; 4],
+}
+
+#[cfg(any(win_mac_desktop, test))]
+impl RuntimeStatus {
+    fn active(&self, scene: Scene) -> bool {
+        self.reported & (1 << scene as u8) != 0 || self.sessions[scene as usize] != 0
+    }
+
+    fn summary(&self) -> String {
+        use crate::i18n::tr;
+        let mut labels = Vec::new();
+        for (scene, label) in [
+            (Scene::DormKvm, tr("宿舍双机 KVM", "Dorm KVM")),
+            (Scene::RemoteDesktop, tr("远程桌面", "Remote desktop")),
+            (Scene::WslSsh, tr("WSL SSH 隧道", "WSL SSH tunnel")),
+            (Scene::FileSync, tr("目录同步", "Folder sync")),
+        ] {
+            if self.active(scene) {
+                labels.push(label);
+            }
+        }
+        // Standby is derived: it can never coexist with another scene.
+        if labels.is_empty() {
+            labels.push(tr("在线待机", "Online · Idle"));
+        }
+        format!("rcY · {}", labels.join(" · "))
+    }
+}
+
+#[cfg(win_mac_desktop)]
+static STATUS: std::sync::Mutex<RuntimeStatus> = std::sync::Mutex::new(RuntimeStatus { reported: 0, sessions: [0; 4] });
+#[cfg(win_mac_desktop)]
+static ON_CHANGE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+#[cfg(win_mac_desktop)]
+pub(crate) fn on_scene_change(notify: fn()) {
+    let _ = ON_CHANGE.set(notify);
+}
+
+#[cfg(win_mac_desktop)]
+pub(crate) fn scene_summary() -> String {
+    STATUS.lock().unwrap().summary()
+}
+
+#[cfg(win_mac_desktop)]
+fn update_scene(scene: Scene, change: impl FnOnce(&mut RuntimeStatus)) {
+    let mut state = STATUS.lock().unwrap();
+    let before = state.active(scene);
+    change(&mut state);
+    let changed = before != state.active(scene);
+    drop(state);
+    if changed && let Some(notify) = ON_CHANGE.get() {
+        notify();
+    }
+}
+
+#[cfg(win_mac_desktop)]
+pub(crate) fn set_scene(scene: Scene, active: bool) {
+    update_scene(scene, |state| {
+        let bit = 1 << scene as u8;
+        if active {
+            state.reported |= bit;
+        } else {
+            state.reported &= !bit;
+        }
+    });
+}
+
+#[cfg(win_mac_desktop)]
+pub(crate) struct SceneGuard(Scene);
+
+#[cfg(win_mac_desktop)]
+impl SceneGuard {
+    pub(crate) fn enter(scene: Scene) -> Self {
+        update_scene(scene, |state| state.sessions[scene as usize] += 1);
+        Self(scene)
+    }
+}
+
+#[cfg(win_mac_desktop)]
+impl Drop for SceneGuard {
+    fn drop(&mut self) {
+        update_scene(self.0, |state| state.sessions[self.0 as usize] -= 1);
+    }
+}
+
+#[test]
+fn concurrent_scenes_return_to_standby_only_when_all_end() {
+    let mut status = RuntimeStatus::default();
+    let idle = status.summary();
+    status.reported = 1 << Scene::RemoteDesktop as u8;
+    let desktop = status.summary();
+    status.sessions[Scene::WslSsh as usize] = 2;
+    assert_ne!(status.summary(), desktop);
+    status.sessions[Scene::WslSsh as usize] -= 1;
+    status.reported = 0;
+    assert_ne!(status.summary(), idle);
+    status.sessions[Scene::WslSsh as usize] -= 1;
+    assert_eq!(status.summary(), idle);
 }
