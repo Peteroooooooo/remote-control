@@ -173,3 +173,49 @@ pub(super) fn save(path: &Path, tasks: &[Task]) -> Result<()> {
     validate_tasks(tasks)?;
     crate::store::write_atomic(path, &serde_json::to_vec_pretty(tasks)?)
 }
+
+#[cfg(all(test, win_mac_desktop))]
+mod tests {
+    use super::super::tests::TestDir;
+    use super::*;
+
+    #[test]
+    fn folder_tasks_default_to_disabled_and_round_trip() -> Result<()> {
+        let dir = TestDir::new()?;
+        let path = dir.0.join("rcy-sync.json");
+        let mut task: Task = serde_json::from_value(serde_json::json!({
+            "id":"test", "device":"peer", "local_dir":dir.0
+        }))?;
+        assert!(!task.enabled);
+        assert!(task.args(false).is_err());
+        assert!(!task.args(true)?.watch);
+        assert_eq!(
+            (task.concurrency, task.kib_per_sec, task.scan_interval_secs),
+            (2, 8192, 0)
+        );
+        save(&path, &[task.clone()])?;
+        assert!(!load(&path)?[0].enabled);
+        task.enabled = true;
+        assert!(task.args(false)?.watch);
+        assert!(save(&path, &[task.clone(), task.clone()]).is_err());
+        task.concurrency = 9;
+        assert!(task.validate().is_err());
+        task.concurrency = 1;
+        task.kib_per_sec = 63;
+        assert!(task.validate().is_err());
+        task.kib_per_sec = 64;
+        task.local_dir = dir.0.join("missing");
+        assert!(task.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn source_rejects_receive_directory_and_descendants() -> Result<()> {
+        let dir = TestDir::new()?;
+        let inbox = dir.0.join("Downloads/RemoteControl/Sync");
+        fs::create_dir_all(inbox.join("subfolder"))?;
+        assert!(source(&inbox).is_err());
+        assert!(source(&inbox.join("subfolder")).is_err());
+        Ok(())
+    }
+}

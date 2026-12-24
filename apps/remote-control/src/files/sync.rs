@@ -1450,3 +1450,235 @@ pub fn panel(ui: &mut egui::Ui) {
     });
     remote_panel(ui);
 }
+
+#[cfg(all(test, win_mac_desktop))]
+mod tests {
+    use super::*;
+
+    pub(super) struct TestDir(pub PathBuf);
+
+    impl TestDir {
+        pub fn new() -> Result<Self> {
+            let temp = std::env::temp_dir();
+            #[cfg(unix)]
+            let temp = temp.canonicalize()?;
+            let path = temp.join(format!("rc-sync-{:032x}", super::super::nonce()?));
+            fs::create_dir(&path)?;
+            Ok(Self(path))
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn streaming_sync_handles_multi_block_file_without_full_read() -> Result<()> {
+        struct Blocks {
+            remaining: usize,
+        }
+        impl Read for Blocks {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                assert!(out.len() <= BLOCK);
+                let n = out.len().min(self.remaining);
+                out[..n].fill(7);
+                self.remaining -= n;
+                Ok(n)
+            }
+        }
+        let dir = TestDir::new()?;
+        let path = dir.0.join("big.bin");
+        let len = 3 * BLOCK + 17;
+        let mut hashes = hash_blocks(&mut Blocks { remaining: len }, len as u64)?;
+        receive_file(
+            &path,
+            len as u64,
+            &hashes,
+            |needed| {
+                assert_eq!(needed, [1, 1, 1, 1]);
+                Ok(())
+            },
+            {
+                let mut left = len;
+                move || {
+                    let size = left.min(BLOCK);
+                    left -= size;
+                    Ok(vec![7; size])
+                }
+            },
+        )?;
+        hashes[1] = digest(&vec![8; BLOCK]);
+        let mut sent = 0;
+        receive_file(
+            &path,
+            len as u64,
+            &hashes,
+            |needed| {
+                assert_eq!(needed, [0, 1, 0, 0]);
+                Ok(())
+            },
+            || {
+                sent += 1;
+                Ok(vec![8; BLOCK])
+            },
+        )?;
+        assert_eq!(sent, 1);
+        assert_eq!(hash_blocks(&mut File::open(&path)?, len as u64)?, hashes);
+        receive_file(
+            &path,
+            len as u64,
+            &hashes,
+            |needed| {
+                assert_eq!(needed, [0, 0, 0, 0]);
+                Ok(())
+            },
+            || panic!("unchanged content must not be transmitted"),
+        )?;
+        assert_eq!(fs::read_dir(&dir.0)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_block_keeps_original_and_cleans_up_partial_file() -> Result<()> {
+        let dir = TestDir::new()?;
+        let path = dir.0.join("file");
+        fs::write(&path, b"old")?;
+        assert!(receive_file(&path, 3, &[digest(b"new")], |_| Ok(()), || Ok(b"bad".to_vec())).is_err());
+        assert_eq!(fs::read(&path)?, b"old");
+        assert_eq!(fs::read_dir(&dir.0)?.count(), 1);
+        receive_file(&path, 0, &[], |_| Ok(()), || unreachable!())?;
+        assert_eq!(path.metadata()?.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_cli_defaults_and_concurrency_limits() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Command {
+            #[command(flatten)]
+            args: Args,
+        }
+        let args = Command::try_parse_from(["sync", "peer", "notes", "--watch", "--exclude", "*.tmp"])
+            .unwrap()
+            .args;
+        assert_eq!(
+            (args.concurrency, args.scan_interval_secs, args.max_file_mib),
+            (2, 0, 1024)
+        );
+        assert_eq!(args.exclude, ["*.tmp"]);
+        for value in ["0", "9"] {
+            assert!(Command::try_parse_from(["sync", "peer", "notes", "--concurrency", value]).is_err());
+        }
+    }
+
+    #[test]
+    fn streaming_scan_accepts_files_over_thirty_two_mib() -> Result<()> {
+        let dir = TestDir::new()?;
+        let path = dir.0.join("large");
+        File::create(&path)?.set_len(32 * MIB + 1)?;
+        let meta = prepare(&path, MAX_BYTES)?;
+        assert_eq!(meta.block_hashes.len(), 129);
+        assert_eq!(meta.block_hashes[128], digest(&[0]));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn receive_refuses_symlinks_without_touching_the_target() -> Result<()> {
+        let dir = TestDir::new()?;
+        let real = dir.0.join("real");
+        let link = dir.0.join("link");
+        fs::write(&real, b"safe")?;
+        std::os::unix::fs::symlink(&real, &link)?;
+        assert!(receive_file(&link, 0, &[], |_| Ok(()), || unreachable!()).is_err());
+        assert_eq!(fs::read(&real)?, b"safe");
+        Ok(())
+    }
+
+    #[test]
+    fn largest_manifest_fits_existing_frame_limit() -> Result<()> {
+        let manifest = Request::Put {
+            path: format!("folder/{}", "x".repeat(4000)),
+            len: MAX_BYTES,
+            hashes: vec![[255; 32]; (MAX_BYTES / BLOCK as u64) as usize],
+        };
+        assert!(serde_json::to_vec(&manifest)?.len() <= MAX_FRAME);
+        Ok(())
+    }
+
+    fn test_folder(dir: &Path) -> Result<(Folder, Args)> {
+        let task = config::Task {
+            id: "test".into(),
+            device: "peer".into(),
+            local_dir: dir.to_owned(),
+            excludes: vec!["*.tmp".into()],
+            ..config::Task::default()
+        };
+        let args = task.args(true)?;
+        let folder = Folder {
+            root: dir.into(),
+            name: "test".into(),
+            filters: config::filters(dir, &args.exclude)?,
+            index: SyncIndex::default(),
+            cache: dir.join("rcy-sync-index-test.json"),
+        };
+        Ok((folder, args))
+    }
+
+    #[test]
+    fn oversized_file_does_not_interrupt_batch() -> Result<()> {
+        let dir = TestDir::new()?;
+        let (mut folder, mut args) = test_folder(&dir.0)?;
+        args.max_file_mib = 1;
+        File::create(dir.0.join("a"))?.set_len(MIB + 1)?;
+        fs::write(dir.0.join("b"), b"ok")?;
+        let mut batch = Batch::default();
+        folder.collect(0, &args, None, false, &mut batch);
+        assert_eq!((batch.errors, batch.jobs.len()), (1, 1));
+        assert_eq!(batch.jobs[0].rel, "test/b");
+        Ok(())
+    }
+
+    #[test]
+    fn watch_only_schedules_changed_non_ignored_paths() -> Result<()> {
+        use notify::{
+            Event, EventKind,
+            event::{AccessKind, ModifyKind},
+        };
+        let dir = TestDir::new()?;
+        let (mut folder, args) = test_folder(&dir.0)?;
+        let sub = dir.0.join("sub");
+        fs::create_dir(&sub)?;
+        fs::write(dir.0.join(".gitignore"), b"*.log\n")?;
+        fs::write(sub.join(".gitignore"), b"skip\n")?;
+        let events = Events::default();
+        for name in ["change", "skip", "x.log", "x.tmp", ".hidden", "other"] {
+            let path = sub.join(name);
+            fs::write(&path, b"test")?;
+            let kind = if name == "other" {
+                EventKind::Access(AccessKind::Any)
+            } else {
+                EventKind::Modify(ModifyKind::Any)
+            };
+            events.record(Event::new(kind).add_path(path.clone()).add_path(path));
+        }
+        events.record(Event::new(EventKind::Modify(ModifyKind::Any)).add_path(sub.clone()));
+        let paths = events.take();
+        let mut batch = Batch::default();
+        folder.collect(0, &args, Some(&paths), false, &mut batch);
+        assert_eq!((batch.errors, batch.jobs.len()), (0, 1));
+        let job = batch.jobs.pop().unwrap();
+        assert_eq!(job.src, sub.join("change"));
+        let meta = prepare(&job.src, MAX_BYTES)?;
+        folder.index.record(job.rel.clone(), meta.clone(), true);
+        folder.collect(0, &args, Some(&paths), false, &mut batch);
+        assert!(batch.jobs.is_empty());
+        folder.index.record(job.rel, meta.clone(), false);
+        folder.collect(0, &args, Some(&paths), false, &mut batch);
+        assert_eq!(batch.jobs[0].cached.as_ref(), Some(&meta));
+        Ok(())
+    }
+}

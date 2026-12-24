@@ -109,3 +109,33 @@ impl SyncIndex {
         self.dirty |= self.files.len() != before;
     }
 }
+
+#[cfg(all(test, win_mac_desktop))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_index_skips_unchanged_mtime_and_size() -> Result<()> {
+        let dir = super::super::tests::TestDir::new()?;
+        let path = dir.0.join("index.json");
+        let mut index = SyncIndex::load(&path)?;
+        let meta = FileMeta {
+            len: 7,
+            mtime_ms: 123,
+            block_hashes: vec![[1; 32]],
+        };
+        index.record("a/b".into(), meta.clone(), false);
+        index.save(&path)?;
+        let mut index = SyncIndex::load(&path)?;
+        assert_eq!(index.lookup("a/b", 7, 123), Some((&meta, false)));
+        assert!(index.lookup("a/b", 8, 123).is_none());
+        assert!(index.lookup("a/b", 7, 124).is_none());
+        index.record("a/b".into(), meta.clone(), true);
+        index.save(&path)?;
+        let mut index = SyncIndex::load(&path)?;
+        assert_eq!(index.lookup("a/b", 7, 123), Some((&meta, true)));
+        index.forget("a");
+        assert!(index.lookup("a/b", 7, 123).is_none());
+        Ok(())
+    }
+}
