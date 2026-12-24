@@ -355,3 +355,236 @@ pub fn autostart(key: &Path) {
         });
     }
 }
+
+/// PC set-1 input, after mapping the physical Command keys to Win and Control
+/// keys to Ctrl. AppKit's KeyRouter owns ordinary key-ups (including missing
+/// ones at the end of a Command chord). This mapper owns the two modifiers.
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Default)]
+pub(crate) struct SmartMacMapper {
+    command: u8,
+    control: u8,
+    other_modifiers: u8,
+    used: bool,
+    win_sent: bool,
+    ctrl_sent: bool,
+    shortcuts: Vec<u16>,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+impl SmartMacMapper {
+    const WIN: u16 = 0xe05b;
+    const CTRL: u16 = 0x1d;
+
+    fn shortcut(scan: u16) -> bool {
+        // C V X Z A F S W T R L N P Y
+        matches!(scan, 0x2e | 0x2f | 0x2d | 0x2c | 0x1e | 0x21 | 0x1f | 0x11 | 0x14 | 0x13 | 0x26 | 0x31 | 0x19 | 0x15)
+    }
+
+    fn ctrl(&mut self, send: &mut impl FnMut(u16, bool)) {
+        let down = self.control != 0 || !self.shortcuts.is_empty();
+        if down != self.ctrl_sent {
+            send(Self::CTRL, down);
+            self.ctrl_sent = down;
+        }
+    }
+
+    /// A local AppKit or viewer shortcut must not turn into a bare Win tap.
+    pub(crate) fn local_shortcut(&mut self) {
+        if self.command != 0 {
+            self.used = true;
+        }
+    }
+
+    pub(crate) fn reset(&mut self, mut send: impl FnMut(u16, bool)) {
+        if self.win_sent {
+            send(Self::WIN, false);
+        }
+        if self.ctrl_sent {
+            send(Self::CTRL, false);
+        }
+        *self = Self::default();
+    }
+
+    pub(crate) fn key(&mut self, scan: u16, down: bool, mut send: impl FnMut(u16, bool)) {
+        let update = |mask: &mut u8, bit| {
+            if down { *mask |= bit } else { *mask &= !bit }
+        };
+        match scan {
+            Self::WIN | 0xe05c => {
+                let held = self.command != 0;
+                update(&mut self.command, if scan == Self::WIN { 1 } else { 2 });
+                // Delay Win-down until the chord is known. A bare Win-up on
+                // an unused Win would otherwise open the Start menu on ⌘C.
+                if held && self.command == 0 {
+                    self.shortcuts.clear();
+                    self.ctrl(&mut send);
+                    if !self.used {
+                        send(Self::WIN, true);
+                    }
+                    if self.win_sent || !self.used {
+                        send(Self::WIN, false);
+                    }
+                    self.win_sent = false;
+                    self.used = false;
+                }
+                return;
+            }
+            Self::CTRL | 0xe01d => {
+                update(&mut self.control, if scan == Self::CTRL { 1 } else { 2 });
+                self.ctrl(&mut send);
+                return;
+            }
+            0x2a => update(&mut self.other_modifiers, 1),
+            0x36 => update(&mut self.other_modifiers, 2),
+            0x38 => update(&mut self.other_modifiers, 4),
+            0xe038 => update(&mut self.other_modifiers, 8),
+            _ => {}
+        }
+        if !down {
+            send(scan, false);
+            self.shortcuts.retain(|&k| k != scan);
+            self.ctrl(&mut send);
+            return;
+        }
+        if self.command != 0 {
+            self.used = true;
+            if self.control == 0 && self.other_modifiers == 0 && Self::shortcut(scan) {
+                if self.win_sent {
+                    send(Self::WIN, false);
+                    self.win_sent = false;
+                }
+                if !self.shortcuts.contains(&scan) {
+                    self.shortcuts.push(scan);
+                }
+                self.ctrl(&mut send);
+            } else {
+                self.shortcuts.clear();
+                self.ctrl(&mut send);
+                if !self.win_sent {
+                    send(Self::WIN, true);
+                    self.win_sent = true;
+                }
+            }
+        }
+        send(scan, true);
+    }
+}
+
+#[cfg(test)]
+mod smart_mac_tests {
+    use super::SmartMacMapper;
+    const CMD: u16 = 0xe05b;
+    const CTRL: u16 = 0x1d;
+    const C: u16 = 0x2e;
+    const D: u16 = 0x20;
+
+    fn events(keys: &[(u16, bool)]) -> Vec<(u16, bool)> {
+        let mut mapper = SmartMacMapper::default();
+        let mut out = Vec::new();
+        for &(key, down) in keys {
+            mapper.key(key, down, |k, d| out.push((k, d)));
+        }
+        mapper.reset(|k, d| out.push((k, d)));
+        out
+    }
+
+    #[test]
+    fn command_c_and_all_listed_chords_borrow_left_control() {
+        for k in [C, 0x2f, 0x2d, 0x2c, 0x1e, 0x21, 0x1f, 0x11, 0x14, 0x13, 0x26, 0x31, 0x19, 0x15] {
+            assert_eq!(
+                events(&[(CMD, true), (k, true), (k, false), (CMD, false)]),
+                [(CTRL, true), (k, true), (k, false), (CTRL, false)]
+            );
+        }
+    }
+
+    #[test]
+    fn physical_control_is_native_and_survives_borrowed_control() {
+        let keys = [(CTRL, true), (C, true), (C, false), (CTRL, false)];
+        assert_eq!(events(&keys), keys);
+        assert_eq!(
+            events(&[
+                (CMD, true),
+                (C, true),
+                (0xe01d, true),
+                (C, false),
+                (CMD, false),
+                (D, true),
+                (D, false),
+                (0xe01d, false)
+            ]),
+            [(CTRL, true), (C, true), (C, false), (D, true), (D, false), (CTRL, false)]
+        );
+    }
+
+    #[test]
+    fn command_tap_and_unlisted_chords_keep_win() {
+        let tap = [(CMD, true), (CMD, false)];
+        assert_eq!(events(&tap), tap);
+        for k in [D, 0x12, 0x0f] {
+            let chord = [(CMD, true), (k, true), (k, false), (CMD, false)];
+            assert_eq!(events(&chord), chord);
+        }
+        let shifted = [(CMD, true), (0x2a, true), (0x1f, true), (0x1f, false), (0x2a, false), (CMD, false)];
+        assert_eq!(events(&shifted), shifted);
+    }
+
+    #[test]
+    fn alternating_and_repeated_chords_balance_modifiers() {
+        assert_eq!(
+            events(&[
+                (CMD, true),
+                (C, true),
+                (C, true),
+                (C, false),
+                (D, true),
+                (D, false),
+                (C, true),
+                (C, false),
+                (CMD, false)
+            ]),
+            [
+                (CTRL, true),
+                (C, true),
+                (C, true),
+                (C, false),
+                (CTRL, false),
+                (CMD, true),
+                (D, true),
+                (D, false),
+                (CMD, false),
+                (CTRL, true),
+                (C, true),
+                (C, false),
+                (CTRL, false)
+            ]
+        );
+    }
+
+    #[test]
+    fn swallowed_shortcuts_and_two_command_keys_do_not_leak_win() {
+        let mut mapper = SmartMacMapper::default();
+        let mut out = vec![];
+        let mut send = |scan, down| out.push((scan, down));
+        mapper.key(CMD, true, &mut send);
+        mapper.local_shortcut();
+        mapper.key(CMD, false, &mut send);
+        mapper.key(CMD, true, &mut send);
+        mapper.key(0xe05c, true, &mut send);
+        mapper.key(CMD, false, &mut send);
+        mapper.key(C, true, &mut send);
+        mapper.key(C, false, &mut send);
+        mapper.key(0xe05c, false, &mut send);
+        mapper.reset(&mut send);
+        assert_eq!(out, [(CTRL, true), (C, true), (C, false), (CTRL, false)]);
+    }
+
+    #[test]
+    fn focus_reset_releases_modifiers_without_tapping_pending_win() {
+        assert!(events(&[(CMD, true)]).is_empty());
+        assert_eq!(events(&[(CMD, true), (C, true)]), [(CTRL, true), (C, true), (CTRL, false)]);
+        assert_eq!(events(&[(CMD, true), (D, true)]), [(CMD, true), (D, true), (CMD, false)]);
+        assert_eq!(events(&[(CMD, true), (C, true), (CMD, false)]), [(CTRL, true), (C, true), (CTRL, false)]);
+    }
+}

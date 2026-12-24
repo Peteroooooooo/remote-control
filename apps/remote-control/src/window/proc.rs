@@ -8,7 +8,7 @@ use windows::Win32::{
     },
     UI::{
         HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
-        Input::KeyboardAndMouse::{GetCapture, SetFocus, VK_ESCAPE},
+        Input::KeyboardAndMouse::{GetCapture, GetFocus, SetFocus, VK_ESCAPE, VK_PROCESSKEY},
         WindowsAndMessaging::*,
     },
 };
@@ -88,6 +88,45 @@ fn paint_preview_desktop(hwnd: HWND) {
 
 pub(super) unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     crate::window::dispatch_ui(hwnd, msg, wparam, lparam, picture_proc_message)
+}
+
+// The windows crate's IME feature is optional. Keep this small IMM32
+// boundary local to the viewer and always release the borrowed input context.
+const GCS_RESULTSTR: u32 = 0x800;
+#[link(name = "imm32")]
+unsafe extern "system" {
+    fn ImmGetContext(hwnd: HWND) -> isize;
+    fn ImmReleaseContext(hwnd: HWND, context: isize) -> i32;
+    fn ImmGetCompositionStringW(context: isize, index: u32, buf: *mut u16, bytes: u32) -> i32;
+    fn ImmNotifyIME(context: isize, action: u32, index: u32, value: u32) -> i32;
+}
+
+fn with_ime<T>(hwnd: HWND, f: impl FnOnce(isize) -> T) -> Option<T> {
+    if hwnd.is_invalid() { return None; }
+    let context = unsafe { ImmGetContext(hwnd) };
+    if context == 0 { return None; }
+    let result = f(context);
+    unsafe { ImmReleaseContext(hwnd, context); }
+    Some(result)
+}
+
+pub(super) fn cancel_ime(hwnd: HWND) {
+    const NI_COMPOSITIONSTR: u32 = 0x15;
+    const CPS_CANCEL: u32 = 4;
+    with_ime(hwnd, |context| unsafe {
+        ImmNotifyIME(context, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+    });
+}
+
+fn ime_commit(hwnd: HWND) -> Option<String> {
+    with_ime(hwnd, |context| unsafe {
+        let n = ImmGetCompositionStringW(context, GCS_RESULTSTR, std::ptr::null_mut(), 0);
+        if !(2..=65536).contains(&n) || n % 2 != 0 { return None; }
+        let mut utf16 = vec![0; n as usize / 2];
+        let read = ImmGetCompositionStringW(context, GCS_RESULTSTR, utf16.as_mut_ptr(), n as u32);
+        if read != n { return None; }
+        String::from_utf16(&utf16).ok()
+    })?
 }
 
 unsafe fn picture_proc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -176,6 +215,14 @@ unsafe fn picture_proc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 send(Msg::Wheel { delta, horizontal: msg == WM_MOUSEHWHEEL });
             }
         }
+        WM_IME_COMPOSITION if lparam.0 as u32 & GCS_RESULTSTR != 0
+            && !super::input::hook_on() && active() && unsafe { GetFocus() } == hwnd
+            && !crate::toolbar::wants_keyboard() && !crate::toolbar::has_popup()
+            && !crate::toolbar::has_modal_popup() =>
+        {
+            if let Some(text) = ime_commit(hwnd) { send(Msg::TextInput { text }); }
+            return LRESULT(0);
+        }
         WM_CHAR => {
             if crate::toolbar::wants_keyboard() {
                 if let Some(ch) = char::from_u32(wparam.0 as u32) {
@@ -202,6 +249,12 @@ unsafe fn picture_proc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
             }
             if !key(wparam, lparam, matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN)) {
+                // The viewer loop translates only toolbar input. IMM needs
+                // TranslateMessage for keys consumed by the local IME.
+                if wparam.0 == VK_PROCESSKEY.0 as usize && active() {
+                    let event = MSG { hwnd, message: msg, wParam: wparam, lParam: lparam, ..Default::default() };
+                    unsafe { let _ = TranslateMessage(&event); }
+                }
                 return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
             }
         }
@@ -488,6 +541,7 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
         m if m != 0 && m == super::hotkey_win::wm_reload_hotkeys() => {
             if win.profile.identity.get().map(|p| p.0) == Some(lparam.0 as usize) {
                 super::reload_hotkeys();
+                if unsafe { GetFocus() } == picture() { install_hook(); }
             }
         }
         m if m != 0 && m == super::hotkey_win::wm_boss_set() => {

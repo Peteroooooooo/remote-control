@@ -223,6 +223,7 @@ fn game_mouse_chord_is_forwarded_on_mac() {
 }
 
 thread_local! {
+    static SMART_MAPPER: RefCell<crate::rcy::SmartMacMapper> = RefCell::default();
     static ROUTER: RefCell<KeyRouter> = RefCell::new(KeyRouter::default());
     static HOTKEYS: Cell<Hotkeys> = Cell::new(Hotkeys::default());
     static RESUME_CLICK: Cell<Option<u8>> = const { Cell::new(None) };
@@ -239,7 +240,6 @@ static SETTINGS: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::
 
 /// Local shortcuts use physical modifiers regardless of the PC command-key preference.
 pub fn init_keys(key: &std::path::Path) {
-    SMART_KEYS.store(crate::rcy::Config::load(key).unwrap_or_default().smart_mac_keys, Ordering::Relaxed);
     let _ = PROFILE.set(profile_id(key));
     let _ = SETTINGS.set(crate::store::settings_path(key));
     reload_hotkeys();
@@ -247,6 +247,10 @@ pub fn init_keys(key: &std::path::Path) {
 
 fn reload_hotkeys() {
     let Some(path) = SETTINGS.get() else { return };
+    match crate::rcy::Config::load(path) {
+        Ok(cfg) => SMART_KEYS.store(cfg.smart_mac_keys, Ordering::Release),
+        Err(e) => log!("rcY shortcuts: {e:#}"),
+    }
     match crate::store::Settings::try_load(path) {
         Ok(Some(settings)) => {
             CMD_AS_CTRL.store(settings.cmd_as_ctrl, Ordering::Relaxed);
@@ -273,16 +277,7 @@ fn set_cmd_as_ctrl(on: bool) -> Result<()> {
 fn key_scan(key: u16) -> Option<u16> {
     let scan = mac_to_scan(key)?;
     let host_mac = crate::quality::streaming().is_some_and(|(_, s)| s.host_mac);
-    // Use distinct left/right Ctrl slots for Command and Control so a
-    // physical Ctrl+C still interrupts the remote terminal.
-    if !host_mac && SMART_KEYS.load(Ordering::Relaxed) {
-        return Some(match scan {
-            0x1D | 0xE01D => 0xE01D,
-            0xE05B | 0xE05C => 0x1D,
-            other => other,
-        });
-    }
-    if host_mac || CMD_AS_CTRL.load(Ordering::Relaxed) {
+    if host_mac || (!SMART_KEYS.load(Ordering::Acquire) && CMD_AS_CTRL.load(Ordering::Relaxed)) {
         return Some(scan);
     }
     Some(match scan {
@@ -294,7 +289,19 @@ fn key_scan(key: u16) -> Option<u16> {
     })
 }
 
+fn send_scan(scan: u16, down: bool) {
+    let send = |scan, down| window::send_input(Msg::Key { scan, down });
+    if SMART_KEYS.load(Ordering::Acquire) && !crate::quality::host_mac() {
+        SMART_MAPPER.with_borrow_mut(|mapper| mapper.key(scan, down, send));
+    } else {
+        send(scan, down);
+    }
+}
+
 fn reset_keys() {
+    SMART_MAPPER.with_borrow_mut(|mapper| mapper.reset(|scan, down| {
+        window::send_input(Msg::Key { scan, down });
+    }));
     ROUTER.with_borrow_mut(|router| {
         router.clear();
         router.reset_shortcuts();
@@ -512,6 +519,7 @@ define_class!(
         fn perform_key_equivalent(&self, ev: &NSEvent) -> bool {
             let mods = local_mods(ev);
             if (mods.ctrl && mods.win || INPUT_RELEASED.load(Ordering::Acquire)) && custom_shortcut(ev).is_none() {
+                SMART_MAPPER.with_borrow_mut(crate::rcy::SmartMacMapper::local_shortcut);
                 false // Leave AppKit menu equivalents available.
             } else {
                 // ⌘ shortcuts go to the host, not to the menus.
@@ -533,10 +541,10 @@ define_class!(
             let Some(scan) = key_scan(key) else { return };
             if key == 0x39 {
                 // Caps Lock: one event per toggle.
-                window::send_input(Msg::Key { scan, down: true });
-                window::send_input(Msg::Key { scan, down: false });
+                send_scan(scan, true);
+                send_scan(scan, false);
             } else if let Some(down) = down {
-                window::send_input(Msg::Key { scan, down });
+                send_scan(scan, down);
             }
         }
 
@@ -659,16 +667,19 @@ impl PictureView {
             }
         });
         if let Some(scan) = release && !INPUT_RELEASED.load(Ordering::Acquire) {
-            window::send_input(Msg::Key { scan, down: false });
+            send_scan(scan, false);
         }
         match route {
-            Route::Shortcut(action) => run_shortcut(action),
+            Route::Shortcut(action) => {
+                SMART_MAPPER.with_borrow_mut(crate::rcy::SmartMacMapper::local_shortcut);
+                run_shortcut(action);
+            }
             Route::Monitor(m) if !window::is_closed() => {
                 release_all();
                 window::pick_monitor(m);
             }
             Route::Remote { scan, down } if !INPUT_RELEASED.load(Ordering::Acquire) => {
-                window::send_input(Msg::Key { scan, down });
+                send_scan(scan, down);
             }
             _ => {}
         }
@@ -1241,8 +1252,9 @@ define_class!(
                 item.setState(on(crate::quality::choice().sharp));
                 crate::quality::streaming().is_some_and(|(_, s)| s.can444)
             } else if action == Some(sel!(toggleCmdAsCtrl:)) {
-                item.setState(on(CMD_AS_CTRL.load(Ordering::Relaxed)));
-                true
+                let smart = SMART_KEYS.load(Ordering::Acquire);
+                item.setState(on(!smart && CMD_AS_CTRL.load(Ordering::Relaxed)));
+                !smart
             } else {
                 true
             }
@@ -1406,6 +1418,11 @@ define_class!(
             ));
             let keys = if crate::quality::host_mac() {
                 tr("⌘、⌃、⌥ 原样发送到另一台 Mac。", "⌘, ⌃ and ⌥ retain their meanings on the remote Mac.")
+            } else if SMART_KEYS.load(Ordering::Acquire) {
+                tr(
+                    "⌘ 搭配 C V X Z A F S W T R L N P Y 发送 Ctrl 快捷键。其余组合和单按 ⌘ 发送 Win。⌃ 保留 Ctrl。",
+                    "⌘ with C V X Z A F S W T R L N P Y sends Ctrl shortcuts. Other chords and a single ⌘ send Win. ⌃ stays Ctrl.",
+                )
             } else if CMD_AS_CTRL.load(Ordering::Relaxed) {
                 tr(
                     "⌃⌘⌫ 发送 Ctrl+Alt+Del；⌘ → Ctrl，⌃ → Win，⌥ → Alt。",
