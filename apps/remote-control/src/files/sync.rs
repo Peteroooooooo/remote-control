@@ -1,22 +1,39 @@
 //! Opt-in, one-way replication into a dedicated subtree. Never mirror deletions.
-use super::platform::{Dir, default_dir, resolve, validate};
+#[path = "sync_config.rs"]
+mod config;
+#[path = "sync_index.rs"]
+mod index;
+
+use super::platform::{Dir, default_dir, identity, modified, resolve, validate};
 use crate::term::{
     client,
-    protocol::{self, DATA, DONE, END, OPEN, Open, READY, What},
+    protocol::{self, DATA, DONE, END, ERROR, OPEN, Open, READY, WAITING, What},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use futures_util::{StreamExt, stream};
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use index::{FileMeta, SyncIndex};
 use iroh::endpoint::{RecvStream, SendStream};
 use notify::Watcher;
 use sha2::{Digest, Sha256};
 use std::{
-    io::Read,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fs::{self, File, OpenOptions},
+    io::{ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::Duration,
 };
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 const BLOCK: usize = 256 * 1024;
-const LIMIT: usize = 32 * 1024 * 1024;
-const MAX_FILES: usize = 10_000;
+const MIB: u64 = 1 << 20;
+// Even 6144 all-255 JSON hashes fit within term::protocol's 1 MiB frame.
+const MAX_BYTES: u64 = 1536 * MIB;
+const MAX_FRAME: usize = 1 << 20;
+const IO_WAIT: Duration = Duration::from_secs(60);
+const IDLE: Duration = Duration::from_secs(300);
+const DEBOUNCE: Duration = Duration::from_millis(400);
 type Listing = Vec<(String, bool, u64)>;
 
 #[derive(clap::Args)]
@@ -26,12 +43,19 @@ pub struct Args {
     folders: Vec<PathBuf>,
     #[arg(long)]
     watch: bool,
-    #[arg(long,default_value_t=10000,value_parser=clap::value_parser!(u32).range(1..=10000))]
+    #[arg(long, default_value_t = 10000, value_parser = clap::value_parser!(u32).range(1..=10000))]
     max_files: u32,
-    #[arg(long,default_value_t=8192,value_parser=clap::value_parser!(u32).range(64..=1048576))]
+    #[arg(long, default_value_t = 8192, value_parser = clap::value_parser!(u32).range(64..=1048576))]
     kib_per_sec: u32,
     #[arg(long)]
     exclude: Vec<String>,
+    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=8))]
+    concurrency: u8,
+    /// Reconcile local metadata periodically. Zero uses only filesystem events.
+    #[arg(long, default_value_t = 0)]
+    scan_interval_secs: u32,
+    #[arg(long, default_value_t = 1024, value_parser = clap::value_parser!(u32).range(1..=1536))]
+    max_file_mib: u32,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -39,221 +63,1057 @@ enum Request {
     List(String),
     Put {
         path: String,
-        len: usize,
+        len: u64,
         hashes: Vec<[u8; 32]>,
     },
 }
 
-fn read_file(path: &Path) -> Result<Vec<u8>> {
-    let (file, _) = Dir::source(path)?;
-    let mut buf = Vec::new();
-    file.take(LIMIT as u64 + 1).read_to_end(&mut buf)?;
-    ensure!(buf.len() <= LIMIT, "file exceeds 32 MiB: {}", path.display());
-    Ok(buf)
-}
 fn digest(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
 }
 
+fn block_len(len: u64, i: usize) -> usize {
+    (len - i as u64 * BLOCK as u64).min(BLOCK as u64) as usize
+}
+
+fn hash_blocks(reader: &mut impl Read, len: u64) -> Result<Vec<[u8; 32]>> {
+    let mut buf = vec![0; BLOCK];
+    (0..len.div_ceil(BLOCK as u64) as usize)
+        .map(|i| {
+            let chunk = &mut buf[..block_len(len, i)];
+            reader.read_exact(chunk)?;
+            Ok(digest(chunk))
+        })
+        .collect()
+}
+
 async fn read(stream: &mut RecvStream, kind: u8) -> Result<Vec<u8>> {
-    let (tag, bytes) = tokio::time::timeout(Duration::from_secs(60), protocol::read_frame(stream))
+    let (tag, bytes) = timeout(IO_WAIT, protocol::read_frame(stream))
         .await??
         .context("sync stream ended")?;
+    if tag == ERROR {
+        return Err(anyhow::anyhow!("sync rejected: {}", String::from_utf8_lossy(&bytes)).context(FileFailure));
+    }
     ensure!(tag == kind, "unexpected sync frame");
     Ok(bytes)
 }
+
 async fn send(stream: &mut SendStream, kind: u8, data: &[u8]) -> Result<()> {
-    ensure!(data.len() <= 1 << 20, "sync frame too large");
-    tokio::time::timeout(Duration::from_secs(60), protocol::write_frame(stream, kind, data)).await??;
+    ensure!(data.len() <= MAX_FRAME, "sync frame too large");
+    timeout(IO_WAIT, protocol::write_frame(stream, kind, data)).await??;
     Ok(())
 }
 
+// platform::Part intentionally creates numbered copies. Sync must replace precisely
+// the requested name. Keep the parent pinned, and clean up only our own staging file.
+struct Replacement {
+    file: File,
+    #[cfg(unix)]
+    parent: File,
+    #[cfg(unix)]
+    name: std::ffi::CString,
+    committed: bool,
+}
+
+impl Replacement {
+    fn create(dir: &Dir, len: u64) -> Result<Self> {
+        ensure!(dir.free()? >= len, "not enough disk space");
+        let name = format!(".{:032x}.rcpart", super::nonce()?);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_OPEN_REPARSE_POINT};
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .access_mode(0xc000_0000 | DELETE.0)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+                .open(dir.path.join(name))?;
+            Ok(Self { file, committed: false })
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::{
+                fs::OpenOptionsExt,
+                io::{AsRawFd, FromRawFd},
+            };
+            let mut flags = libc::O_DIRECTORY | libc::O_NOFOLLOW;
+            #[cfg(target_os = "macos")]
+            {
+                flags |= libc::O_NOFOLLOW_ANY;
+            }
+            let parent = OpenOptions::new().read(true).custom_flags(flags).open(&dir.path)?;
+            let name = std::ffi::CString::new(name)?;
+            // SAFETY: live parent descriptor, NUL-terminated name, exclusive new file.
+            let fd = unsafe {
+                libc::openat(
+                    parent.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    0o600i32,
+                )
+            };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            // SAFETY: openat returned a new descriptor owned by this File.
+            Ok(Self {
+                file: unsafe { File::from_raw_fd(fd) },
+                parent,
+                name,
+                committed: false,
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    fn check_temp(&self) -> Result<()> {
+        use std::os::unix::{fs::MetadataExt, io::AsRawFd};
+        let meta = self.file.metadata()?;
+        let mut stat = std::mem::MaybeUninit::uninit();
+        // SAFETY: fstatat initializes stat on success. Never dereference a replaced link.
+        let now = unsafe {
+            if libc::fstatat(
+                self.parent.as_raw_fd(),
+                self.name.as_ptr(),
+                stat.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            ) != 0
+            {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            stat.assume_init()
+        };
+        ensure!(
+            meta.nlink() == 1 && meta.dev() == now.st_dev as u64 && meta.ino() == now.st_ino as u64,
+            "sync temporary file replaced"
+        );
+        Ok(())
+    }
+
+    fn publish(mut self, dest: &Path, len: u64) -> Result<()> {
+        ensure!(identity(&self.file)?.len == len, "incomplete sync file");
+        self.file.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::{ffi::OsStrExt, io::AsRawFd};
+            let target = std::ffi::CString::new(dest.file_name().unwrap().as_bytes())?;
+            let fd = self.parent.as_raw_fd();
+            self.check_temp()?;
+            // SAFETY: both names are single components in the same open directory.
+            if unsafe { libc::renameat(fd, self.name.as_ptr(), fd, target.as_ptr()) } != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::{ffi::OsStrExt, io::AsRawHandle};
+            use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::*};
+            let wide: Vec<_> = dest.as_os_str().encode_wide().collect();
+            let size = size_of::<FILE_RENAME_INFO>() + wide.len() * 2;
+            let mut buf = vec![0u64; size.div_ceil(8)];
+            // SAFETY: aligned zeroed storage includes the variable length UTF-16 tail.
+            // Rename the open handle, with the destination ancestors pinned by Dir.
+            unsafe {
+                let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+                (*info).Anonymous.ReplaceIfExists = true;
+                (*info).FileNameLength = (wide.len() * 2) as u32;
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), (*info).FileName.as_mut_ptr(), wide.len());
+                SetFileInformationByHandle(
+                    HANDLE(self.file.as_raw_handle()),
+                    FileRenameInfo,
+                    info.cast(),
+                    size as u32,
+                )?;
+            }
+        }
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for Replacement {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        #[cfg(unix)]
+        if self.check_temp().is_ok() {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: name and parent are still alive.
+            unsafe {
+                libc::unlinkat(self.parent.as_raw_fd(), self.name.as_ptr(), 0);
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::*};
+            let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+            // SAFETY: the disposition applies only to the owned temporary handle.
+            unsafe {
+                let _ = SetFileInformationByHandle(
+                    HANDLE(self.file.as_raw_handle()),
+                    FileDispositionInfo,
+                    (&info as *const FILE_DISPOSITION_INFO).cast(),
+                    size_of::<FILE_DISPOSITION_INFO>() as u32,
+                );
+            }
+        }
+    }
+}
+
+fn receive_file(
+    dest: &Path,
+    len: u64,
+    hashes: &[[u8; 32]],
+    announce: impl FnOnce(&[u8]) -> Result<()>,
+    mut receive: impl FnMut() -> Result<Vec<u8>>,
+) -> Result<()> {
+    ensure!(
+        len <= MAX_BYTES && hashes.len() as u64 == len.div_ceil(BLOCK as u64),
+        "invalid file length"
+    );
+    let (dir, _) = Dir::parent(dest)?;
+    let mut old = match Dir::source(dest) {
+        Ok(pair) => Some(pair),
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == ErrorKind::NotFound) =>
+        {
+            None
+        }
+        Err(e) => return Err(e),
+    };
+    let mut needed = vec![1; hashes.len()];
+    if let Some((file, stamp)) = &mut old {
+        let mut buf = vec![0; BLOCK];
+        for (i, hash) in hashes.iter().enumerate() {
+            let chunk = &mut buf[..block_len(len, i)];
+            if i as u64 * BLOCK as u64 + chunk.len() as u64 > stamp.len {
+                break;
+            }
+            file.read_exact(chunk)?;
+            needed[i] = u8::from(digest(chunk) != *hash);
+        }
+        ensure!(identity(file)? == *stamp, "destination changed");
+        if stamp.len == len && !needed.contains(&1) {
+            return announce(&needed);
+        }
+    }
+    let mut temp = Replacement::create(&dir, len)?;
+    announce(&needed)?;
+    let mut buf = vec![0; BLOCK];
+    for (i, hash) in hashes.iter().enumerate() {
+        let size = block_len(len, i);
+        let incoming;
+        let chunk = if needed[i] == 1 {
+            incoming = receive()?;
+            incoming.as_slice()
+        } else {
+            let (file, _) = old.as_mut().context("missing old block")?;
+            file.seek(SeekFrom::Start(i as u64 * BLOCK as u64))?;
+            file.read_exact(&mut buf[..size])?;
+            &buf[..size]
+        };
+        ensure!(chunk.len() == size && digest(chunk) == *hash, "sync block mismatch");
+        temp.file.write_all(chunk)?;
+    }
+    if let Some((file, stamp)) = old {
+        ensure!(identity(&file)? == stamp, "destination changed");
+    }
+    temp.publish(dest, len)
+}
+
 pub async fn serve(mut tx: SendStream, mut rx: RecvStream, service: bool, key: &Path) -> Result<()> {
-    static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-    let _permit = SLOT.try_acquire()?;
+    // Bound concurrent live streams, not the number of files in their lifetime.
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+    let _permit = SLOTS.try_acquire()?;
     ensure!(crate::rcy::Config::load(key)?.sync_receive, "sync is disabled");
     send(&mut tx, READY, rc_proto::extensions::SYNC_READY).await?;
-    let rt = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || {
-        crate::term_proc::as_file_user(service, |home| {
-            let root = default_dir(home, None, true)?.join("Sync");
-            let _root = Dir::open(&root, true)?;
-            for _ in 0..=MAX_FILES {
-                let (kind, data) = rt.block_on(async {
-                    tokio::time::timeout(Duration::from_secs(60), protocol::read_frame(&mut rx))
-                        .await??
-                        .context("sync interrupted")
-                })?;
-                if kind == END {
-                    return rt.block_on(send(&mut tx, DONE, &[]));
-                }
-                ensure!(kind == OPEN && data.len() <= 32768, "invalid sync manifest");
-                match serde_json::from_slice(&data)? {
+    let mut checked_at = Instant::now();
+    loop {
+        let (kind, data) = match timeout(IDLE, protocol::read_frame(&mut rx)).await {
+            Err(_) | Ok(Ok(None)) => return Ok(()),
+            Ok(Ok(Some(frame))) => frame,
+            Ok(Err(e)) => return Err(e),
+        };
+        if kind == END {
+            return send(&mut tx, DONE, &[]).await;
+        }
+        ensure!(kind == OPEN && data.len() <= MAX_FRAME, "invalid sync manifest");
+        // Long-lived sessions must notice a revoked receive setting, without
+        // a background timer or opening the settings file for every small file.
+        if checked_at.elapsed() >= Duration::from_secs(1) {
+            ensure!(crate::rcy::Config::load(key)?.sync_receive, "sync is disabled");
+            checked_at = Instant::now();
+        }
+        let request: Request = serde_json::from_slice(&data)?;
+        if let Request::Put { len, hashes, .. } = &request {
+            ensure!(
+                *len <= MAX_BYTES && hashes.len() as u64 == len.div_ceil(BLOCK as u64),
+                "invalid file length"
+            );
+        }
+        let rt = tokio::runtime::Handle::current();
+        let (out, input, result) = tokio::task::spawn_blocking(move || {
+            let result = crate::term_proc::as_file_user(service, |home| {
+                let root = default_dir(home, None, true)?.join("Sync");
+                let _root = Dir::open(&root, true)?;
+                match request {
                     Request::List(rel) => {
                         let dir = Dir::open(&resolve(&root, &rel)?, false)?;
                         let (mut entries, _) = dir.entries()?;
                         entries.sort();
                         entries.truncate(512);
-                        rt.block_on(send(&mut tx, DONE, &serde_json::to_vec(&entries)?))?;
+                        Ok(serde_json::to_vec(&entries)?)
                     }
                     Request::Put { path, len, hashes } => {
-                        ensure!(
-                            len <= LIMIT && hashes.len() == len.div_ceil(BLOCK),
-                            "invalid file length"
-                        );
-                        ensure!(path.contains('/'), "folder required");
+                        let (parents, _) = path.rsplit_once('/').context("folder required")?;
+                        ensure!(parents.split('/').count() <= 64, "folder too deep");
                         let dest = resolve(&root, &path)?;
-                        let mut folder = root.clone();
-                        for part in path.rsplit_once('/').unwrap().0.split('/') {
+                        let mut folder = root;
+                        for part in parents.split('/') {
                             folder.push(part);
                             Dir::open(&folder, true)?;
                         }
-                        let _parent = Dir::open(dest.parent().context("missing parent")?, true)?;
-                        let exists = dest.try_exists()?;
-                        let mut data = if exists { read_file(&dest)? } else { Vec::new() };
-                        let mut changed = !exists || data.len() != len;
-                        data.resize(len, 0);
-                        let needed: Vec<u8> = data
-                            .chunks(BLOCK)
-                            .zip(&hashes)
-                            .map(|(b, h)| u8::from(digest(b) != *h))
-                            .collect();
-                        rt.block_on(send(&mut tx, DATA, &needed))?;
-                        for ((block, hash), need) in data.chunks_mut(BLOCK).zip(hashes).zip(needed) {
-                            if need == 0 {
-                                continue;
+                        receive_file(
+                            &dest,
+                            len,
+                            &hashes,
+                            |needed| rt.block_on(send(&mut tx, DATA, needed)),
+                            || rt.block_on(read(&mut rx, DATA)),
+                        )?;
+                        Ok(Vec::new())
+                    }
+                }
+            });
+            (tx, rx, result)
+        })
+        .await?;
+        (tx, rx) = (out, input);
+        match result {
+            Ok(reply) => send(&mut tx, DONE, &reply).await?,
+            Err(e) => {
+                // Unread DATA may remain after a failed write. Retire just this stream.
+                send(&mut tx, ERROR, e.to_string().as_bytes()).await?;
+                return Ok(());
+            }
+        }
+    }
+}
+
+type Changes = BTreeMap<PathBuf, bool>;
+
+#[derive(Default)]
+struct Events {
+    paths: Mutex<Changes>,
+    ready: tokio::sync::Notify,
+}
+
+impl Events {
+    fn record(&self, event: notify::Event) {
+        use notify::{EventKind, event::ModifyKind};
+        if event.kind.is_access() || event.paths.is_empty() {
+            return;
+        }
+        // A directory metadata update is not a request to enumerate its children.
+        let subtree = matches!(
+            event.kind,
+            EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_))
+        );
+        let mut paths = self.paths.lock().unwrap();
+        let wake = paths.is_empty();
+        for path in event.paths {
+            *paths.entry(path).or_default() |= subtree;
+        }
+        if wake {
+            self.ready.notify_one();
+        }
+    }
+
+    fn take(&self) -> Changes {
+        std::mem::take(&mut *self.paths.lock().unwrap())
+    }
+}
+
+struct Folder {
+    root: PathBuf,
+    name: String,
+    filters: Gitignore,
+    index: SyncIndex,
+    cache: PathBuf,
+}
+
+struct Job {
+    folder: usize,
+    src: PathBuf,
+    rel: String,
+    cached: Option<FileMeta>,
+}
+
+#[derive(Default)]
+struct Batch {
+    jobs: Vec<Job>,
+    scanned: usize,
+    errors: usize,
+    last_error: String,
+    pushed: usize,
+}
+
+impl Batch {
+    fn error(&mut self, error: impl std::fmt::Display) {
+        self.errors += 1;
+        self.last_error = error.to_string().chars().take(512).collect();
+        eprintln!("sync: {error}");
+    }
+}
+
+// WalkBuilder applies directory rules during a walk. For an individual notification
+// match just its ancestry, sharing parsed rules across the debounce window.
+#[derive(Default)]
+struct Rules {
+    local: HashMap<PathBuf, Gitignore>,
+    global: Option<Gitignore>,
+}
+
+impl Rules {
+    fn load(&mut self, dir: &Path) -> Result<()> {
+        if self.local.contains_key(dir) {
+            return Ok(());
+        }
+        let mut rules = GitignoreBuilder::new(dir);
+        for name in [".git/info/exclude", ".gitignore", ".ignore"] {
+            let file = dir.join(name);
+            if file.is_file()
+                && let Some(err) = rules.add(file)
+            {
+                return Err(err.into());
+            }
+        }
+        self.local.insert(dir.into(), rules.build()?);
+        Ok(())
+    }
+
+    fn ignored(&mut self, root: &Path, path: &Path, is_dir: bool) -> Result<bool> {
+        let mut parent = root.to_owned();
+        let mut layers: Vec<_> = root.ancestors().skip(1).map(Path::to_owned).collect();
+        layers.reverse();
+        for ancestor in &layers {
+            self.load(ancestor)?;
+        }
+        for part in path.strip_prefix(root)? {
+            if part.to_string_lossy().starts_with('.') {
+                return Ok(true);
+            }
+            self.load(&parent)?;
+            layers.push(parent.clone());
+            parent.push(part);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+                if fs::symlink_metadata(&parent)?.file_attributes() & FILE_ATTRIBUTE_HIDDEN.0 != 0 {
+                    return Ok(true);
+                }
+            }
+            let directory = parent != path || is_dir;
+            let global = self.global.get_or_insert_with(|| Gitignore::global().0);
+            let mut decisions = layers
+                .iter()
+                .rev()
+                .map(|dir| self.local[dir].matched(&parent, directory));
+            let decision = decisions
+                .find(|m| !m.is_none())
+                .unwrap_or_else(|| global.matched(&parent, directory));
+            if decision.is_ignore() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+impl Folder {
+    fn new(root: PathBuf, args: &Args, peer: &iroh::EndpointId, task: &str) -> Result<Self> {
+        let name = config::source(&root)?;
+        let filters = config::filters(&root, &args.exclude)?;
+        let cache = SyncIndex::path(peer, &root, task);
+        let index = SyncIndex::load(&cache).unwrap_or_else(|e| {
+            eprintln!("sync: rebuilding {}: {e}", cache.display());
+            SyncIndex::default()
+        });
+        Ok(Self {
+            root,
+            name,
+            filters,
+            index,
+            cache,
+        })
+    }
+
+    fn relative(&self, path: &Path) -> Result<String> {
+        let rel = path.strip_prefix(&self.root)?.to_str().context("non UTF-8 path")?;
+        let rel = rel.replace(std::path::MAIN_SEPARATOR, "/");
+        let rel = format!("{}/{rel}", self.name);
+        resolve(&self.root, &rel)?;
+        Ok(rel)
+    }
+
+    fn collect(&mut self, folder: usize, args: &Args, changes: Option<&Changes>, force: bool, batch: &mut Batch) {
+        let mut paths = BTreeSet::new();
+        let mut rules = Rules::default();
+        let mut walk: Vec<(PathBuf, usize)> = Vec::new();
+        if let Some(changes) = changes {
+            for (path, subtree) in changes {
+                if path == &self.root
+                    || !path.starts_with(&self.root)
+                    || walk.last().is_some_and(|(dir, _)| path.starts_with(dir))
+                {
+                    continue;
+                }
+                let depth = path.strip_prefix(&self.root).unwrap().components().count();
+                if depth > 64 {
+                    continue;
+                }
+                let result = (|| -> Result<()> {
+                    let metadata = match fs::symlink_metadata(path) {
+                        Err(e) if e.kind() == ErrorKind::NotFound => {
+                            if let Ok(rel) = self.relative(path) {
+                                self.index.forget(&rel);
                             }
-                            let bytes = rt.block_on(read(&mut rx, DATA))?;
-                            ensure!(
-                                bytes.len() == block.len() && digest(&bytes) == hash,
-                                "sync block mismatch"
-                            );
-                            block.copy_from_slice(&bytes);
-                            changed = true;
+                            return Ok(());
                         }
-                        if changed {
-                            crate::store::write_atomic_with(
-                                &dest,
-                                &data,
-                                std::fs::OpenOptions::new().write(true).create_new(true),
-                            )?;
+                        other => other?,
+                    };
+                    if !(metadata.is_file() || metadata.is_dir() && *subtree) {
+                        return Ok(());
+                    }
+                    Dir::open(path.parent().context("missing parent")?, false)?;
+                    if self
+                        .filters
+                        .matched_path_or_any_parents(path, metadata.is_dir())
+                        .is_ignore()
+                        || rules.ignored(&self.root, path, metadata.is_dir())?
+                    {
+                        return Ok(());
+                    }
+                    if metadata.is_dir() {
+                        Dir::open(path, false)?;
+                        walk.push((path.clone(), depth));
+                    } else {
+                        paths.insert(path.clone());
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = result {
+                    batch.error(format!("{}: {e:#}", path.display()));
+                }
+            }
+        } else {
+            walk.push((self.root.clone(), 0));
+        }
+        let limit = (args.max_files as usize).saturating_sub(batch.scanned);
+        'roots: for (root, depth) in walk {
+            for item in ignore::WalkBuilder::new(root)
+                .require_git(false)
+                .follow_links(false)
+                .max_depth(Some(64 - depth))
+                .build()
+            {
+                match item {
+                    Err(e) => batch.error(e),
+                    Ok(item)
+                        if item.file_type().is_some_and(|t| t.is_file())
+                            && !self.filters.matched_path_or_any_parents(item.path(), false).is_ignore() =>
+                    {
+                        paths.insert(item.into_path());
+                        if paths.len() > limit {
+                            break 'roots;
                         }
-                        rt.block_on(send(&mut tx, DONE, &[]))?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if paths.len() > limit {
+            batch.error("scan limit exceeded");
+        }
+        batch.scanned += paths.len().min(limit);
+        let mut seen = HashSet::new();
+        for src in paths.into_iter().take(limit) {
+            // Do not watch our own state writes if the configuration folder is under a source.
+            if src
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("rcy-sync"))
+                && src.parent().and_then(|dir| dir.canonicalize().ok()).as_deref() == self.cache.parent()
+            {
+                continue;
+            }
+            let result = (|| -> Result<()> {
+                let rel = self.relative(&src)?;
+                let stamp = fs::symlink_metadata(&src)?;
+                ensure!(stamp.is_file(), "not a regular file");
+                ensure!(
+                    stamp.len() <= u64::from(args.max_file_mib) * MIB,
+                    "file exceeds size limit"
+                );
+                if changes.is_none() {
+                    seen.insert(rel.clone());
+                }
+                let cached = match self.index.lookup(&rel, stamp.len(), modified(&stamp)?) {
+                    Some((_, true)) if !force => return Ok(()),
+                    Some((meta, _)) => Some(meta.clone()),
+                    None => None,
+                };
+                batch.jobs.push(Job {
+                    folder,
+                    src: src.clone(),
+                    rel,
+                    cached,
+                });
+                Ok(())
+            })();
+            if let Err(e) = result {
+                batch.error(format!("{}: {e:#}", src.display()));
+            }
+        }
+        if changes.is_none() && batch.errors == 0 {
+            self.index.retain(&seen);
+        }
+    }
+}
+
+fn prepare(src: &Path, max_bytes: u64) -> Result<FileMeta> {
+    let (mut file, stamp) = Dir::source(src)?;
+    ensure!(stamp.len <= max_bytes, "file exceeds size limit");
+    let mtime_ms = modified(&file.metadata()?)?;
+    let block_hashes = hash_blocks(&mut file, stamp.len)?;
+    ensure!(identity(&file)? == stamp, "source changed while hashing");
+    Ok(FileMeta {
+        len: stamp.len,
+        mtime_ms,
+        block_hashes,
+    })
+}
+
+// A single clock for all concurrent streams. Reserve small slices of a DATA
+// frame so even the minimum rate does not burst a whole 256 KiB at a time.
+struct Pacer {
+    bytes_per_sec: u64,
+    next: tokio::sync::Mutex<Instant>,
+}
+
+impl Pacer {
+    fn new(kib_per_sec: u32) -> Self {
+        Self {
+            bytes_per_sec: u64::from(kib_per_sec) * 1024,
+            next: tokio::sync::Mutex::new(Instant::now()),
+        }
+    }
+
+    async fn data(&self, tx: &mut SendStream, bytes: &[u8]) -> Result<()> {
+        let mut header = [DATA; 5];
+        header[1..].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
+        timeout(IO_WAIT, tx.write_all(&header)).await??;
+        let quantum = (self.bytes_per_sec / 16).min(64 * 1024) as usize;
+        for slice in bytes.chunks(quantum) {
+            let at = {
+                let mut next = self.next.lock().await;
+                let at = (*next).max(Instant::now());
+                *next = at + Duration::from_secs_f64(slice.len() as f64 / self.bytes_per_sec as f64);
+                at
+            };
+            if at > Instant::now() {
+                sleep_until(at).await;
+            }
+            timeout(IO_WAIT, tx.write_all(slice)).await??;
+        }
+        Ok(())
+    }
+}
+
+struct Wire {
+    tx: SendStream,
+    rx: RecvStream,
+    used: Instant,
+}
+
+struct Peer {
+    ep: iroh::Endpoint,
+    conn: iroh::endpoint::Connection,
+    idle: Mutex<Vec<Wire>>,
+}
+
+fn sync_open() -> Open {
+    Open::basic(What::FileSync, String::new(), String::new())
+}
+
+impl Peer {
+    async fn connect(id: iroh::EndpointId) -> Result<Self> {
+        let client::Session {
+            ep, conn, send, recv, ..
+        } = timeout(IO_WAIT, client::connect(id, sync_open())).await??;
+        Ok(Self {
+            ep,
+            conn,
+            idle: Mutex::new(vec![Wire {
+                tx: send,
+                rx: recv,
+                used: Instant::now(),
+            }]),
+        })
+    }
+
+    async fn stream(&self) -> Result<Wire> {
+        while let Some(wire) = self.idle.lock().unwrap().pop() {
+            if wire.used.elapsed() < IDLE - IO_WAIT {
+                return Ok(wire);
+            }
+        }
+        // serve_term authenticates the connection and rechecks host permissions
+        // on each additional bi-stream. Require the exact v1 capability every time.
+        timeout(IO_WAIT, async {
+            let (mut tx, mut rx) = self.conn.open_bi().await?;
+            send(&mut tx, OPEN, &sync_open().encode()).await?;
+            loop {
+                match protocol::read_frame(&mut rx).await? {
+                    Some((WAITING, _)) => continue,
+                    Some((READY, payload)) if payload == rc_proto::extensions::SYNC_READY => break,
+                    _ => bail!("peer did not admit the sync stream"),
+                }
+            }
+            Ok(Wire {
+                tx,
+                rx,
+                used: Instant::now(),
+            })
+        })
+        .await?
+    }
+
+    async fn push(&self, job: &Job, meta: &FileMeta, pacer: &Pacer) -> Result<()> {
+        let mut wire = self.stream().await?;
+        let manifest = serde_json::to_vec(&Request::Put {
+            path: job.rel.clone(),
+            len: meta.len,
+            hashes: meta.block_hashes.clone(),
+        })?;
+        send(&mut wire.tx, OPEN, &manifest).await?;
+        let needed = read(&mut wire.rx, DATA).await?;
+        ensure!(
+            needed.len() == meta.block_hashes.len() && needed.iter().all(|b| *b <= 1),
+            "invalid block request"
+        );
+        if needed.contains(&1) {
+            let (mut src, stamp) = Dir::source(&job.src).context(FileFailure)?;
+            let mut buf = vec![0; BLOCK];
+            for (i, need) in needed.into_iter().enumerate() {
+                if need == 0 {
+                    continue;
+                }
+                let chunk = &mut buf[..block_len(meta.len, i)];
+                src.seek(SeekFrom::Start(i as u64 * BLOCK as u64))
+                    .context(FileFailure)?;
+                src.read_exact(chunk).context(FileFailure)?;
+                if digest(chunk) != meta.block_hashes[i] {
+                    return Err(anyhow::anyhow!("source changed during transfer").context(FileFailure));
+                }
+                pacer.data(&mut wire.tx, chunk).await?;
+            }
+            if identity(&src).context(FileFailure)? != stamp {
+                return Err(anyhow::anyhow!("source changed during transfer").context(FileFailure));
+            }
+        }
+        read(&mut wire.rx, DONE).await?;
+        wire.used = Instant::now();
+        self.idle.lock().unwrap().push(wire);
+        Ok(())
+    }
+
+    async fn close(self) {
+        let streams = self.idle.into_inner().unwrap();
+        let _ = timeout(
+            Duration::from_secs(2),
+            stream::iter(streams).for_each_concurrent(None, |mut wire| async move {
+                if send(&mut wire.tx, END, &[]).await.is_ok() {
+                    let _ = read(&mut wire.rx, DONE).await;
+                }
+            }),
+        )
+        .await;
+        client::bye(&self.conn, &self.ep).await;
+    }
+}
+
+#[derive(Debug)]
+struct FileFailure;
+impl std::fmt::Display for FileFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("file unavailable")
+    }
+}
+
+async fn push_batch(folders: &mut [Folder], batch: &mut Batch, args: &Args, peer: &Peer, pacer: &Pacer) -> Changes {
+    let mut retry = Changes::new();
+    let limit = u64::from(args.max_file_mib) * MIB;
+    let jobs = std::mem::take(&mut batch.jobs);
+    let mut jobs = jobs.into_iter();
+    let pending = std::iter::from_fn(|| {
+        if peer.conn.close_reason().is_some() {
+            None
+        } else {
+            jobs.next()
+        }
+    });
+    let mut work = stream::iter(pending)
+        .map(|mut job| async move {
+            let meta = match job.cached.take() {
+                Some(meta) => Ok(meta),
+                None => {
+                    let src = job.src.clone();
+                    tokio::task::spawn_blocking(move || prepare(&src, limit))
+                        .await
+                        .map_err(anyhow::Error::from)
+                        .and_then(|result| result)
+                }
+            };
+            let result = match &meta {
+                Ok(meta) => peer.push(&job, meta, pacer).await,
+                Err(_) => return (job, None, meta.map(|_| ())),
+            };
+            (job, meta.ok(), result)
+        })
+        .buffer_unordered(usize::from(args.concurrency));
+    while let Some((job, meta, result)) = work.next().await {
+        if let Err(e) = &result {
+            batch.error(format!("{}: {e:#}", job.src.display()));
+            if meta.is_some() && !e.is::<FileFailure>() {
+                retry.insert(job.src, false);
+            }
+        } else {
+            batch.pushed += 1;
+        }
+        if let Some(meta) = meta {
+            folders[job.folder].index.record(job.rel, meta, result.is_ok());
+        }
+    }
+    drop(work);
+    // A disconnected stream must not trigger hashing the rest of a large tree.
+    if !jobs.as_slice().is_empty() {
+        batch.error("connection closed, remaining files queued for retry");
+        retry.extend(jobs.map(|job| (job.src, false)));
+    }
+    retry
+}
+
+#[derive(Default)]
+struct Control {
+    stop: tokio::sync::Notify,
+    now: tokio::sync::Notify,
+    status: Mutex<Status>,
+}
+
+#[derive(Default, Clone)]
+struct Status {
+    last_sync: Option<std::time::SystemTime>,
+    pushed: usize,
+    error: String,
+}
+
+impl Control {
+    fn report(&self, batch: &Batch, ui: Option<&egui::Context>) {
+        let mut status = self.status.lock().unwrap();
+        if batch.pushed > 0 || (batch.scanned > 0 && batch.errors == 0) {
+            status.last_sync = Some(std::time::SystemTime::now());
+        }
+        status.pushed += batch.pushed;
+        if batch.errors > 0 {
+            status.error = format!("{} failed · {}", batch.errors, batch.last_error);
+        }
+        drop(status);
+        if let Some(ui) = ui {
+            ui.request_repaint();
+        }
+    }
+}
+
+fn start_watcher(
+    args: &Args,
+    events: Arc<Events>,
+    control: Arc<Control>,
+    ui: Option<egui::Context>,
+) -> Result<notify::RecommendedWatcher> {
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
+        Ok(event) => {
+            if event.need_rescan() {
+                let mut batch = Batch::default();
+                batch.error("watcher missed events, run Sync now to reconcile");
+                control.report(&batch, ui.as_ref());
+            }
+            events.record(event);
+        }
+        Err(e) => {
+            let mut batch = Batch::default();
+            batch.error(e);
+            control.report(&batch, ui.as_ref());
+        }
+    })?;
+    for root in &args.folders {
+        watcher.watch(root, notify::RecursiveMode::Recursive)?;
+    }
+    Ok(watcher)
+}
+
+async fn drive(
+    mut args: Args,
+    task: &str,
+    control: &Arc<Control>,
+    ui: Option<&egui::Context>,
+    peer: &mut Option<Peer>,
+) -> Result<()> {
+    ensure!(!args.device.trim().is_empty(), "device required");
+    let mut names = HashSet::new();
+    for path in &mut args.folders {
+        *path = std::path::absolute(&*path)?;
+        ensure!(
+            names.insert(config::source(path)?.to_lowercase()),
+            "duplicate destination folder"
+        );
+    }
+    let mut backoff = Duration::from_secs(1);
+    let id = loop {
+        match client::find(&args.device) {
+            Ok((id, _)) => break id,
+            Err(e) if args.watch => {
+                let mut batch = Batch::default();
+                batch.error(e);
+                control.report(&batch, ui);
+                sleep(backoff).await;
+                backoff = (backoff * 2).min(IO_WAIT);
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    backoff = Duration::from_secs(1);
+    let mut folders = args
+        .folders
+        .iter()
+        .map(|dir| Folder::new(dir.clone(), &args, &id, task))
+        .collect::<Result<Vec<_>>>()?;
+    let events = Arc::new(Events::default());
+    // Arm before the initial walk so an edit during startup cannot be lost.
+    let _watcher = args
+        .watch
+        .then(|| start_watcher(&args, events.clone(), control.clone(), ui.cloned()))
+        .transpose()?;
+    let pacer = Pacer::new(args.kib_per_sec);
+    let interval = Duration::from_secs(args.scan_interval_secs.into());
+    let mut deadline = Instant::now() + interval;
+    let mut changes = None;
+    let mut force = !args.watch && !task.is_empty();
+    loop {
+        let mut batch = Batch::default();
+        for (i, folder) in folders.iter_mut().enumerate() {
+            folder.collect(i, &args, changes.as_ref(), force, &mut batch);
+        }
+        let mut retry = Changes::new();
+        if !batch.jobs.is_empty() {
+            if peer.as_ref().is_some_and(|p| p.conn.close_reason().is_some()) {
+                *peer = None;
+            }
+            if peer.is_none() {
+                match Peer::connect(id).await {
+                    Ok(session) => *peer = Some(session),
+                    Err(e) => {
+                        batch.error(format!("connect: {e:#}"));
+                        retry.extend(batch.jobs.drain(..).map(|job| (job.src, false)));
                     }
                 }
             }
-            anyhow::bail!("sync operation limit exceeded")
-        })
-    })
-    .await?
+            if let Some(session) = peer.as_ref() {
+                retry = push_batch(&mut folders, &mut batch, &args, session, &pacer).await;
+            }
+        }
+        for folder in &mut folders {
+            if let Err(e) = folder.index.save(&folder.cache) {
+                batch.error(e);
+            }
+        }
+        control.report(&batch, ui);
+        if !args.watch {
+            ensure!(batch.errors == 0, "{} sync errors: {}", batch.errors, batch.last_error);
+            return Ok(());
+        }
+        if changes.is_none() {
+            deadline = Instant::now() + interval;
+        }
+        if !retry.is_empty() {
+            // Keep accepting notifications during backoff. Only failed and newly
+            // touched paths are reconsidered, including files edited while offline.
+            if batch.pushed == 0 {
+                *peer = None;
+            }
+            tokio::select! {
+                _ = control.now.notified() => {
+                    changes = None;
+                    force = true;
+                }
+                _ = sleep(backoff) => {
+                    backoff = (backoff * 2).min(IO_WAIT);
+                    // Keep new events queued if the retry already fills the batch.
+                    if retry.len() + events.paths.lock().unwrap().len() <= args.max_files as usize {
+                        retry.extend(events.take());
+                    }
+                    changes = Some(retry);
+                }
+            }
+            continue;
+        }
+        backoff = Duration::from_secs(1);
+        force = false;
+        tokio::select! {
+            _ = control.now.notified() => {
+                changes = None;
+                force = true;
+            }
+            _ = sleep_until(deadline), if !interval.is_zero() => changes = None,
+            _ = events.ready.notified() => {
+                sleep(DEBOUNCE).await;
+                changes = Some(events.take());
+            }
+        }
+    }
 }
 
-fn session(device: &str) -> Result<client::Session> {
-    let (id, _) = client::find(device)?;
-    tokio::runtime::Handle::current().block_on(client::connect(
-        id,
-        Open::basic(What::FileSync, String::new(), String::new()),
-    ))
-}
-fn scan(args: &Args) -> Result<()> {
-    let mut paths = Vec::new();
-    let mut names = std::collections::HashSet::new();
-    for folder in &args.folders {
-        let root = std::path::absolute(folder)?;
-        let _dir = Dir::open(&root, false)?;
-        let name = root
-            .file_name()
-            .and_then(|s| s.to_str())
-            .context("folder must have a UTF-8 name")?;
-        validate(name)?;
-        ensure!(names.insert(name.to_lowercase()), "duplicate destination folder");
-        let mut filters = ignore::gitignore::GitignoreBuilder::new(&root);
-        for pattern in &args.exclude {
-            filters.add_line(None, pattern)?;
+fn execute(args: Args, task: &str, control: &Arc<Control>, ui: Option<&egui::Context>) -> Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        let mut peer = None;
+        let outcome = tokio::select! {
+            biased;
+            _ = control.stop.notified() => Ok(()),
+            result = drive(args, task, control, ui, &mut peer) => result,
+        };
+        if let Some(session) = peer {
+            session.close().await;
         }
-        let filters = filters.build()?;
-        for item in ignore::WalkBuilder::new(&root)
-            .require_git(false)
-            .follow_links(false)
-            .max_depth(Some(64))
-            .build()
-        {
-            let item = item?;
-            if !item.file_type().is_some_and(|t| t.is_file()) {
-                continue;
-            }
-            let path = item.path();
-            if filters.matched_path_or_any_parents(path, false).is_ignore() {
-                continue;
-            }
-            let rel = path
-                .strip_prefix(&root)?
-                .to_str()
-                .context("non UTF-8 path")?
-                .replace('\\', "/");
-            ensure!(paths.len() < args.max_files as usize, "scan limit exceeded");
-            paths.push((path.to_owned(), format!("{name}/{rel}")));
-        }
-    }
-    let rt = tokio::runtime::Handle::current();
-    let mut s = session(&args.device)?;
-    for (src, path) in paths {
-        let data = read_file(&src)?;
-        let hashes = data.chunks(BLOCK).map(digest).collect();
-        let manifest = serde_json::to_vec(&Request::Put {
-            path,
-            len: data.len(),
-            hashes,
-        })?;
-        rt.block_on(send(&mut s.send, OPEN, &manifest))?;
-        let need = rt.block_on(read(&mut s.recv, DATA))?;
-        ensure!(need.len() == data.len().div_ceil(BLOCK), "invalid block request");
-        for (chunk, needed) in data.chunks(BLOCK).zip(need) {
-            if needed == 0 {
-                continue;
-            }
-            rt.block_on(send(&mut s.send, DATA, chunk))?;
-            std::thread::sleep(Duration::from_secs_f64(
-                chunk.len() as f64 / (1024. * args.kib_per_sec as f64),
-            ));
-        }
-        rt.block_on(read(&mut s.recv, DONE))?;
-    }
-    rt.block_on(send(&mut s.send, END, &[]))?;
-    rt.block_on(read(&mut s.recv, DONE))?;
-    rt.block_on(client::bye(&s.conn, &s.ep));
-    Ok(())
+        outcome
+    })
 }
 
 pub fn run(args: Args) -> Result<()> {
-    let rt = crate::runtime()?;
-    let _entered = rt.enter();
-    if !args.watch {
-        return scan(&args);
-    }
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
-        Ok(e) if !e.kind.is_access() => {
-            let _ = tx.try_send(());
-        }
-        Err(e) => eprintln!("watch: {e}"),
-        _ => {}
-    })?;
-    for folder in &args.folders {
-        watcher.watch(folder, notify::RecursiveMode::Recursive)?;
-    }
-    loop {
-        scan(&args)?;
-        rx.recv()?;
-        std::thread::sleep(Duration::from_millis(350));
-        while rx.try_recv().is_ok() {}
-    }
+    execute(args, "", &Arc::new(Control::default()), None)
 }
 
 fn list(device: &str, path: String) -> Result<Listing> {
     let rt = crate::runtime()?;
     let _entered = rt.enter();
-    let mut s = session(device)?;
+    let mut s = rt.block_on(client::connect(client::find(device)?.0, sync_open()))?;
     rt.block_on(send(&mut s.send, OPEN, &serde_json::to_vec(&Request::List(path))?))?;
     let entries = rt.block_on(read(&mut s.recv, DONE))?;
     rt.block_on(send(&mut s.send, END, &[]))?;
