@@ -478,7 +478,7 @@ impl Session<'_> {
                             self.runtime.heartbeat();
                             last = Instant::now();
                         }
-                        [2, payload @ ..] => match Msg::decode(payload)? {
+                        [2, payload @ ..] => match decode_control(payload)? {
                             Msg::Paused { on } => peer_paused = on,
                             Msg::ClipOffer { seq, .. } => {
                                 peer_rtf |= seq == 0;
@@ -580,9 +580,20 @@ async fn write_packet(send: &mut SendStream, data: &[u8]) -> Result<()> {
 }
 
 fn control(msg: Msg) -> Vec<u8> {
+    // KVM already frames the packet. The v1 reader expects the message tag
+    // immediately after the control byte, without Msg::encode's u32 length.
     let mut data = vec![2];
-    data.extend(msg.encode());
+    data.extend_from_slice(&msg.encode()[4..]);
     data
+}
+
+fn decode_control(payload: &[u8]) -> Result<Msg> {
+    // Older v1 writers included the inner length. Zero is not a message tag.
+    if let [0, 0, 0, length, body @ ..] = payload {
+        ensure!(usize::from(*length) == body.len(), "invalid KVM control length");
+        return Msg::decode(body);
+    }
+    Msg::decode(payload)
 }
 
 async fn packet(recv: &mut RecvStream) -> Result<Vec<u8>> {
@@ -592,4 +603,35 @@ async fn packet(recv: &mut RecvStream) -> Result<Vec<u8>> {
     let mut buf = vec![0; n[0] as usize];
     recv.read_exact(&mut buf).await?;
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kvm_controls_round_trip_with_both_v1_frame_layouts() {
+        for msg in [
+            Msg::ClipOffer {
+                seq: 0,
+                seen: 0,
+                format: 4,
+                bytes: 0,
+            },
+            Msg::Paused { on: true },
+            Msg::ReleaseAll,
+            Msg::Key {
+                scan: 0xe01d,
+                down: false,
+            },
+            Msg::MouseMove { x: 0, y: u16::MAX },
+        ] {
+            let packet = control(msg.clone());
+            assert_eq!(packet[0], 2);
+            assert_eq!(Msg::decode(&packet[1..]).unwrap(), msg);
+            assert_eq!(decode_control(&packet[1..]).unwrap(), msg);
+            assert_eq!(decode_control(&msg.encode()).unwrap(), msg);
+        }
+        assert!(decode_control(&[0, 0, 0, 2, 6]).is_err());
+    }
 }
