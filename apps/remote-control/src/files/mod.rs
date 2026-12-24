@@ -3,6 +3,7 @@
 pub mod api;
 #[cfg(any(feature = "desktop", test))]
 pub(crate) mod client;
+pub(crate) mod browser;
 mod host;
 mod platform;
 #[cfg(win_mac_desktop)]

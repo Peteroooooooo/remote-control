@@ -44,8 +44,13 @@ pub const FLAG_SCRIPT_STDIN: u16 = 1 << 0;
 pub const FLAG_DETACH: u16 = 1 << 1;
 pub const FLAG_ELEVATED: u16 = 1 << 2;
 
+/// Opt-in no-clobber cp. The sender must see COPY_READY before sending
+/// data, since old Put receivers overwrite the target.
+pub(crate) const FLAG_SAFE_FILE: u16 = 1 << 3;
+pub(crate) const COPY_READY: &[u8] = b"v2/rcy/safe-file/1";
+
 const MAX_FRAME: usize = 1 << 20;
-pub(super) const CHUNK: usize = 64 * 1024;
+pub(crate) const CHUNK: usize = 64 * 1024;
 pub(super) const MAX_SCRIPT_BYTES: usize = 4 * 1024 * 1024;
 
 pub type Frame = (u8, Vec<u8>);
@@ -124,6 +129,7 @@ pub enum What {
     WslSsh,
     KvmInput,
     FileSync,
+    FileBrowse,
 }
 
 /// The host interprets the wire kind; the client accepts aliases for either platform.
@@ -237,7 +243,8 @@ impl Open {
 
     /// True if the request cannot be faithfully executed by a v1 host.
     pub fn requires_v2(&self) -> bool {
-        self.what == What::Gui
+        matches!(self.what, What::Gui | What::FileBrowse)
+            || self.flags & FLAG_SAFE_FILE != 0
             || self.is_script_stdin()
             || self.is_detach()
             || self.shell != ShellKind::Pwsh
@@ -245,7 +252,7 @@ impl Open {
     }
 }
 
-fn put_str(v: &mut Vec<u8>, s: &str) {
+pub(crate) fn put_str(v: &mut Vec<u8>, s: &str) {
     v.extend_from_slice(&(s.len() as u32).to_be_bytes());
     v.extend_from_slice(s.as_bytes());
 }
@@ -298,6 +305,7 @@ impl Open {
             What::WslSsh => rc_proto::extensions::WSL_KIND,
             What::KvmInput => rc_proto::extensions::KVM_KIND,
             What::FileSync => rc_proto::extensions::SYNC_KIND,
+            What::FileBrowse => rc_proto::extensions::BROWSE_KIND,
         });
         v.extend_from_slice(&self.cols.to_be_bytes());
         v.extend_from_slice(&self.rows.to_be_bytes());
@@ -330,6 +338,7 @@ impl Open {
             rc_proto::extensions::WSL_KIND => What::WslSsh,
             rc_proto::extensions::KVM_KIND => What::KvmInput,
             rc_proto::extensions::SYNC_KIND => What::FileSync,
+            rc_proto::extensions::BROWSE_KIND => What::FileBrowse,
             w => bail!("unknown request {w}"),
         };
         let cols = f.u16()?;
@@ -609,11 +618,29 @@ pub fn recv_tree_limited(target: &Path, inp: &mut Receiver<Frame>, max_bytes: u6
     }
 }
 
-pub(super) fn size_text(b: u64) -> String {
+pub(crate) fn size_text(b: u64) -> String {
     match b {
         b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
         b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
         b if b >= 1 << 10 => format!("{:.1} KB", b as f64 / 1024.0),
         b => format!("{b} {}", tr("字节", "bytes")),
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn file_browse_open_and_ready_round_trip() -> Result<()> {
+    use rc_proto::extensions::{BROWSE_KIND, BROWSE_READY};
+    let request = Open::basic(What::FileBrowse, "~/Documents/项目".into(), String::new());
+    let mut bytes = request.encode();
+    assert_eq!(BROWSE_KIND, 11);
+    assert_eq!(bytes[4], BROWSE_KIND);
+    assert_eq!(Open::decode(&bytes)?, request);
+    assert!(Open::decode(&bytes[..bytes.len() - 1]).is_err());
+    bytes[4] = 0xff;
+    assert!(Open::decode(&bytes).is_err());
+    let ready = frame(READY, BROWSE_READY);
+    assert_eq!(read_frame_io(&mut ready.as_slice()).await?, Some((READY, b"v2/rcy/file-browse/1".to_vec())));
+    assert!(read_frame_io(&mut &ready[..ready.len() - 1]).await.is_err());
+    Ok(())
 }

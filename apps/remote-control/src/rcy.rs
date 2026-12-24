@@ -26,6 +26,10 @@ pub struct Config {
     pub clipboard_mib: usize,
     pub smart_mac_keys: bool,
     pub capture_system_keys: bool,
+    #[serde(default = "default_drop_dir")]
+    pub drop_target_dir: String,
+    #[serde(default)]
+    pub drop_copy_remote_path: bool,
     pub sync_receive: bool,
     pub dorm_ssids: Vec<String>,
     pub dorm_gateway_macs: Vec<String>,
@@ -34,6 +38,10 @@ pub struct Config {
     pub kvm_edge: Edge,
     pub kvm_rtt_ms: f64,
 }
+fn default_drop_dir() -> String {
+    "Downloads".into()
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -51,6 +59,8 @@ impl Default for Config {
             match_display: false,
             dorm_ssids: vec![],
             dorm_gateway_macs: vec![],
+            drop_target_dir: default_drop_dir(),
+            drop_copy_remote_path: false,
             sync_receive: false,
             kvm_enabled: false,
             kvm_edge: Edge::Right,
@@ -72,14 +82,12 @@ impl Config {
     fn validate(&self) -> Result<()> {
         validate_distro(&self.wsl_distro)?;
         ensure!(
-            self.wsl_listen.ip().is_loopback(),
-            "local SSH forwarding requires loopback"
+            matches!(self.drop_target_dir.as_str(), "Downloads" | "Desktop"),
+            "drop target must be Downloads or Desktop"
         );
+        ensure!(self.wsl_listen.ip().is_loopback(), "local SSH forwarding requires loopback");
         for id in [&self.kvm_auto_peer, &self.wsl_tunnel_peer] {
-            ensure!(
-                id.is_empty() || id.parse::<iroh::EndpointId>().is_ok(),
-                "use the full paired device ID"
-            );
+            ensure!(id.is_empty() || id.parse::<iroh::EndpointId>().is_ok(), "use the full paired device ID");
         }
         ensure!(
             self.wsl_ssh_port != 0
@@ -100,7 +108,7 @@ impl Config {
         cfg.validate()?;
         Ok(cfg)
     }
-    fn save(&self, key: &Path) -> Result<()> {
+    pub(crate) fn save(&self, key: &Path) -> Result<()> {
         self.validate()?;
         let path = crate::store::settings_path(key).with_file_name("rcy.json");
         std::fs::create_dir_all(path.parent().unwrap())?;
@@ -136,10 +144,7 @@ pub fn kvm(action: Kvm) -> Result<()> {
     show(&cfg)
 }
 fn show(c: &Config) -> Result<()> {
-    println!(
-        "KVM policy: enabled={}, edge={:?}, direct RTT < {} ms",
-        c.kvm_enabled, c.kvm_edge, c.kvm_rtt_ms
-    );
+    println!("KVM policy: enabled={}, edge={:?}, direct RTT < {} ms", c.kvm_enabled, c.kvm_edge, c.kvm_rtt_ms);
     Ok(())
 }
 
@@ -215,6 +220,25 @@ pub fn settings(ui: &mut egui::Ui, key: &Path) {
     });
 }
 
+#[test]
+fn drop_config_is_backward_compatible_and_restricted() -> Result<()> {
+    let mut cfg: Config = serde_json::from_str(r#"{"smart_mac_keys":true}"#)?;
+    cfg.validate()?;
+    assert_eq!(cfg.drop_target_dir, "Downloads");
+    assert!(!cfg.drop_copy_remote_path);
+    cfg.drop_target_dir = "Desktop".into();
+    cfg.drop_copy_remote_path = true;
+    cfg.validate()?;
+    let saved: Config = serde_json::from_slice(&serde_json::to_vec(&cfg)?)?;
+    assert!(saved.drop_copy_remote_path);
+    assert_eq!(saved.drop_target_dir, "Desktop");
+    for invalid in ["", "desktop", "Documents", "../Desktop", "Downloads/foo", "/tmp"] {
+        cfg.drop_target_dir = invalid.into();
+        assert!(cfg.validate().is_err());
+    }
+    Ok(())
+}
+
 #[cfg(win_mac_desktop)]
 pub fn clipboard_hash(content: &impl std::hash::Hash) -> [u8; 32] {
     use sha2::{Digest, Sha256};
@@ -246,57 +270,56 @@ pub fn rich(text: &str, rtf: &[u8]) -> (u8, Vec<u8>) {
 pub fn decode_rich(bytes: &[u8]) -> Result<crate::clipboard::Content> {
     ensure!(bytes.len() >= 4, "short rich clipboard");
     let n = u32::from_be_bytes(bytes[..4].try_into()?) as usize;
-    ensure!(
-        n <= crate::clipboard::MAX_TEXT && n <= bytes.len() - 4,
-        "bad text length"
-    );
+    ensure!(n <= crate::clipboard::MAX_TEXT && n <= bytes.len() - 4, "bad text length");
     let (text, rtf) = bytes[4..].split_at(n);
-    ensure!(
-        rtf.len() <= crate::clipboard::MAX_TEXT && rtf.starts_with(br"{\rtf"),
-        "invalid RTF"
-    );
-    Ok(crate::clipboard::Content::Rich(
-        String::from_utf8(text.to_vec())?,
-        rtf.to_vec(),
-    ))
+    ensure!(rtf.len() <= crate::clipboard::MAX_TEXT && rtf.starts_with(br"{\rtf"), "invalid RTF");
+    Ok(crate::clipboard::Content::Rich(String::from_utf8(text.to_vec())?, rtf.to_vec()))
 }
 
-/// The cp CLI uses its own process-wide signal and console handlers. Keep
-/// them out of the viewer and use a unique destination per dropped item.
 #[cfg(win_mac_desktop)]
-pub fn drop_files(peer: iroh::EndpointId, paths: Vec<std::path::PathBuf>) -> Result<()> {
-    use std::process::{Command, Stdio};
+pub(crate) struct DropReport {
+    pub message: String,
+    pub copy: Option<String>,
+}
+
+#[cfg(win_mac_desktop)]
+pub(crate) fn drop_files(
+    peer: iroh::EndpointId,
+    paths: Vec<std::path::PathBuf>,
+    key: &Path,
+    complete: impl FnOnce(DropReport) + Send + 'static,
+) -> Result<()> {
+    use crate::i18n::tr;
     ensure!(!paths.is_empty() && paths.len() <= 128, "invalid drop count");
-    let exe = std::env::current_exe()?;
-    std::thread::Builder::new().name("rcy-drop".into()).spawn(move || {
-        for path in paths {
-            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let mut nonce = [0u8; 8];
-            if getrandom::fill(&mut nonce).is_err() {
-                return;
+    let config = Config::load(key)?;
+    let dir = format!("~/{}", config.drop_target_dir);
+    std::thread::Builder::new().name("rcy-drop".into()).spawn(crate::session_log::log_worker(move || {
+        let mut saved = Vec::new();
+        let total = paths.len();
+        let run = || -> Result<()> {
+            let reply = crate::node::call("term-proxy")?;
+            let proxy = reply.strip_prefix("ok\t").ok_or_else(|| anyhow::anyhow!("terminal proxy unavailable"))?;
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+            for path in paths {
+                match rt.block_on(crate::files::browser::upload(proxy, peer, &dir, &path)) {
+                    Ok(remote) => saved.push(remote),
+                    Err(e) => crate::log!("rcY: upload {} failed: {e:#}", path.display()),
+                }
             }
-            let target = format!("{peer}:~/Downloads/rcY-{:016x}-{name}", u64::from_le_bytes(nonce));
-            let mut cmd = Command::new(&exe);
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x08000000);
-            }
-            let result = cmd
-                .arg("cp")
-                .arg("--")
-                .arg(&path)
-                .arg(&target)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .status();
-            if !result.is_ok_and(|s| s.success()) {
-                crate::log!("viewer: drop failed for {name}");
-            }
+            Ok(())
+        };
+        if let Err(e) = run() {
+            crate::log!("rcY: upload failed: {e:#}");
         }
-    })?;
+        let message = if saved.len() == total {
+            let target = if total == 1 { &saved[0] } else { &dir };
+            format!("{} {total} · {target}", tr("上传完成", "Uploaded"))
+        } else {
+            format!("{} {}/{total} · {dir}", tr("上传失败", "Failed uploads"), total - saved.len())
+        };
+        let copy = (config.drop_copy_remote_path && !saved.is_empty()).then(|| saved.join("\n"));
+        complete(DropReport { message, copy });
+    }))?;
     Ok(())
 }
 

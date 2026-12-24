@@ -418,7 +418,48 @@ fn to_stream(bounds: NSSize, p: NSPoint) -> (u16, u16) {
 
 static SCROLL: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
 
-pub(crate) static DROP_PEER: std::sync::OnceLock<iroh::EndpointId> = std::sync::OnceLock::new();
+// Preserve view/session.rs's .set(id) call while allowing every reconnect
+// to replace the destination. Never hold the lock across AppKit calls.
+pub(crate) struct DropPeer(std::sync::RwLock<Option<iroh::EndpointId>>);
+pub(crate) static DROP_PEER: DropPeer = DropPeer(std::sync::RwLock::new(None));
+
+impl DropPeer {
+    pub(crate) fn set(&self, peer: iroh::EndpointId) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = Some(peer);
+    }
+
+    fn get(&self) -> Option<iroh::EndpointId> {
+        *self.0.read().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+fn accept_drop(sender: &AnyObject) -> bool {
+    let Some(peer) = DROP_PEER.get() else { return false };
+    let pb: Retained<objc2_app_kit::NSPasteboard> = unsafe { msg_send![sender, draggingPasteboard] };
+    let Some(items) = pb.pasteboardItems() else { return false };
+    let mut paths = vec![];
+    for item in items.iter() {
+        if let Some(text) = item.stringForType(&NSString::from_str("public.file-url"))
+            && let Some(url) = objc2_foundation::NSURL::URLWithString(&text)
+            && url.isFileURL() && let Some(path) = url.path() {
+            paths.push(std::path::PathBuf::from(path.to_string()));
+        }
+    }
+    let Some(key) = SETTINGS.get() else { return false };
+    match crate::rcy::drop_files(peer, paths, key, |report| {
+        log!("rcY: {}", report.message);
+        if let Some(text) = report.copy {
+            dispatch2::DispatchQueue::main().exec_async(move || {
+                if let Err(e) = crate::clipboard::set_text(text) {
+                    log!("rcY: copy upload path failed: {e:#}");
+                }
+            });
+        }
+    }) {
+        Ok(()) => true,
+        Err(e) => { log!("rcY: cannot start upload: {e:#}"); false }
+    }
+}
 
 // ---- the picture view
 
@@ -439,18 +480,7 @@ define_class!(
 
         #[unsafe(method(performDragOperation:))]
         fn perform_drop(&self, sender: &AnyObject) -> bool {
-            let Some(&peer) = DROP_PEER.get() else { return false; };
-            let pb: Retained<objc2_app_kit::NSPasteboard> = unsafe { msg_send![sender, draggingPasteboard] };
-            let Some(items) = (unsafe { pb.pasteboardItems() }) else { return false };
-            let mut paths = vec![];
-            for item in items.iter() {
-                if let Some(text) = (unsafe { item.stringForType(&NSString::from_str("public.file-url")) })
-                    && let Some(url) = objc2_foundation::NSURL::URLWithString(&text)
-                    && url.isFileURL() && let Some(path) = url.path() {
-                    paths.push(std::path::PathBuf::from(path.to_string()));
-                }
-            }
-            crate::rcy::drop_files(peer,paths).is_ok()
+            accept_drop(sender)
         }
 
         #[unsafe(method(isFlipped))]
@@ -1242,6 +1272,7 @@ define_class!(
             }
             release_all();
             reset_local_cursor();
+            *DROP_PEER.0.write().unwrap_or_else(|e| e.into_inner()) = None;
             CLOSED.store(true, Ordering::SeqCst);
             if let Some(s) = window::STATE.get() {
                 s.closed.store(true, Ordering::SeqCst);

@@ -164,10 +164,18 @@ pub async fn serve(
         super::wsl::serve(send, recv, service, key).await?;
         return Ok(ServeOutcome::default());
     }
+    if open.what == What::FileBrowse {
+        crate::files::browser::serve(send, service, open.text).await?;
+        return Ok(ServeOutcome::default());
+    }
+    if matches!(open.what, What::Put | What::Get) && open.flags == super::protocol::FLAG_SAFE_FILE {
+        crate::files::browser::serve_copy(send, recv, service, open).await?;
+        return Ok(ServeOutcome::default());
+    }
     let out = writer(send);
     out.send((READY, READY_V2.to_vec())).await?;
     match open.what {
-        What::WslSsh => unreachable!(),
+        What::WslSsh | What::FileBrowse => unreachable!(),
         What::FileSync => anyhow::bail!("folder sync unavailable on this platform"),
         What::KvmInput => anyhow::bail!("KVM requires a dedicated desktop connection"),
         What::Shell => {
