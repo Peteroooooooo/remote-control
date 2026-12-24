@@ -1,10 +1,56 @@
-//! Shared source and exclusion validation for folder sync.
-use super::{Dir, Gitignore, GitignoreBuilder, default_dir, validate};
+//! Local opt-in tasks. Loading the file never starts a worker.
+use super::{Args, Dir, Gitignore, GitignoreBuilder, default_dir, validate};
 use anyhow::{Context, Result, ensure};
-use std::path::{Path, PathBuf};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashSet,
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 pub(super) fn path() -> PathBuf {
     crate::store::settings_path(&crate::net::default_key_path()).with_file_name("rcy-sync.json")
+}
+
+fn default_rate() -> u32 {
+    8192
+}
+fn default_concurrency() -> u8 {
+    2
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Task {
+    pub id: String,
+    #[serde(default)]
+    pub enabled: bool,
+    pub device: String,
+    pub local_dir: PathBuf,
+    #[serde(default)]
+    pub excludes: Vec<String>,
+    #[serde(default = "default_rate")]
+    pub kib_per_sec: u32,
+    #[serde(default = "default_concurrency")]
+    pub concurrency: u8,
+    #[serde(default)]
+    pub scan_interval_secs: u32,
+}
+
+impl Default for Task {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            enabled: false,
+            device: String::new(),
+            local_dir: PathBuf::new(),
+            excludes: Vec::new(),
+            kib_per_sec: default_rate(),
+            concurrency: default_concurrency(),
+            scan_interval_secs: 0,
+        }
+    }
 }
 
 pub(super) fn filters(root: &Path, excludes: &[String]) -> Result<Gitignore> {
@@ -46,4 +92,84 @@ fn source_name(root: &Path) -> Result<String> {
         "source overlaps the sync receive directory"
     );
     Ok(name.to_owned())
+}
+
+impl Task {
+    fn validate_fields(&self) -> Result<()> {
+        ensure!(
+            !self.id.is_empty()
+                && self.id.len() <= 128
+                && self
+                    .id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'),
+            "invalid task id"
+        );
+        ensure!(
+            !self.device.trim().is_empty() && !self.device.chars().any(char::is_control),
+            "invalid device"
+        );
+        ensure!((1..=8).contains(&self.concurrency), "concurrency must be 1–8");
+        ensure!(
+            (64..=1048576).contains(&self.kib_per_sec),
+            "rate must be 64–1048576 KiB/s"
+        );
+        source_name(&self.local_dir)?;
+        filters(&self.local_dir, &self.excludes)?;
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.validate_fields()?;
+        Dir::open(&self.local_dir, false).with_context(|| format!("open source {}", self.local_dir.display()))?;
+        Ok(())
+    }
+
+    pub fn args(&self, once: bool) -> Result<Args> {
+        self.validate()?;
+        ensure!(once || self.enabled, "enable the task before watching");
+        Ok(Args {
+            device: self.device.clone(),
+            folders: vec![self.local_dir.clone()],
+            watch: !once,
+            max_files: 10000,
+            kib_per_sec: self.kib_per_sec,
+            exclude: self.excludes.clone(),
+            concurrency: self.concurrency,
+            scan_interval_secs: self.scan_interval_secs,
+            max_file_mib: 1024,
+        })
+    }
+}
+
+fn validate_tasks(tasks: &[Task]) -> Result<()> {
+    let mut ids = HashSet::new();
+    let mut targets = HashSet::new();
+    for task in tasks {
+        // A temporarily offline drive must not prevent removing its task or
+        // stopping a different folder. Check existence per row and at launch.
+        task.validate_fields()?;
+        ensure!(ids.insert(&task.id), "duplicate task id");
+        let name = task.local_dir.file_name().unwrap().to_string_lossy().to_lowercase();
+        ensure!(
+            targets.insert((task.device.trim().to_lowercase(), name)),
+            "duplicate destination folder"
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn load(path: &Path) -> Result<Vec<Task>> {
+    let bytes = match fs::read(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        result => result?,
+    };
+    let tasks: Vec<Task> = serde_json::from_slice(&bytes)?;
+    validate_tasks(&tasks)?;
+    Ok(tasks)
+}
+
+pub(super) fn save(path: &Path, tasks: &[Task]) -> Result<()> {
+    validate_tasks(tasks)?;
+    crate::store::write_atomic(path, &serde_json::to_vec_pretty(tasks)?)
 }

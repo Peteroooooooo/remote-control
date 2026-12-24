@@ -917,6 +917,8 @@ struct Control {
 
 #[derive(Default, Clone)]
 struct Status {
+    running: bool,
+    watching: bool,
     last_sync: Option<std::time::SystemTime>,
     pushed: usize,
     error: String,
@@ -1110,6 +1112,69 @@ pub fn run(args: Args) -> Result<()> {
     execute(args, "", &Arc::new(Control::default()), None)
 }
 
+// No supervisor thread. Only an explicit Start or Sync now owns a runtime.
+static TASKS: Mutex<Vec<(String, Arc<Control>)>> = Mutex::new(Vec::new());
+
+#[allow(dead_code)] // Read by the scene status panel after integration.
+pub(crate) fn active_sync_count() -> usize {
+    TASKS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, c)| c.status.lock().unwrap().running)
+        .count()
+}
+
+fn task_control(id: &str) -> Arc<Control> {
+    let mut tasks = TASKS.lock().unwrap();
+    if let Some((_, control)) = tasks.iter().find(|(key, _)| key == id) {
+        return control.clone();
+    }
+    let control = Arc::new(Control::default());
+    tasks.push((id.into(), control.clone()));
+    control
+}
+
+fn start_task(task: &config::Task, once: bool, ctx: egui::Context) -> Result<()> {
+    let args = task.args(once)?;
+    let id = task.id.clone();
+    let control = {
+        let mut tasks = TASKS.lock().unwrap();
+        let control = Arc::new(Control::default());
+        if let Some((_, old)) = tasks.iter_mut().find(|(key, _)| key == &id) {
+            let previous = old.status.lock().unwrap().clone();
+            ensure!(!previous.running, "already running");
+            *control.status.lock().unwrap() = previous;
+            *old = control.clone();
+        } else {
+            tasks.push((id.clone(), control.clone()));
+        }
+        {
+            let mut status = control.status.lock().unwrap();
+            status.running = true;
+            status.watching = args.watch;
+            status.error.clear();
+        }
+        control
+    };
+    let worker = control.clone();
+    let spawn = std::thread::Builder::new().name("folder-sync".into()).spawn(move || {
+        let result = execute(args, &id, &worker, Some(&ctx));
+        let mut status = worker.status.lock().unwrap();
+        status.running = false;
+        if let Err(e) = result {
+            status.error = format!("{e:#}");
+        }
+        drop(status);
+        ctx.request_repaint();
+    });
+    if let Err(e) = spawn {
+        control.status.lock().unwrap().running = false;
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 fn list(device: &str, path: String) -> Result<Listing> {
     let rt = crate::runtime()?;
     let _entered = rt.enter();
@@ -1130,7 +1195,7 @@ struct Panel {
     error: String,
     pending: Option<std::sync::Arc<std::sync::Mutex<Option<Result<Listing, String>>>>>,
 }
-pub fn panel(ui: &mut egui::Ui) {
+fn remote_panel(ui: &mut egui::Ui) {
     ui.collapsing("Remote sync folders", |ui| {
         let id = ui.id().with("sync");
         let mut p = ui.data_mut(|d| d.get_temp::<Panel>(id)).unwrap_or_default();
@@ -1187,4 +1252,201 @@ pub fn panel(ui: &mut egui::Ui) {
         });
         ui.data_mut(|d| d.insert_temp(id, p));
     });
+}
+
+#[derive(Default, Clone)]
+struct TaskPanel {
+    tasks: Vec<config::Task>,
+    draft: config::Task,
+    directory: String,
+    excludes: String,
+    error: String,
+    load_failed: bool,
+}
+
+enum Action {
+    Add,
+    Remove(usize),
+    Watch(usize),
+    Stop(usize),
+    Once(usize),
+}
+
+impl TaskPanel {
+    fn load() -> Self {
+        match config::load(&config::path()) {
+            Ok(tasks) => {
+                for task in &tasks {
+                    if let Err(e) = task.validate() {
+                        task_control(&task.id).status.lock().unwrap().error = format!("{e:#}");
+                    }
+                }
+                Self {
+                    tasks,
+                    ..Self::default()
+                }
+            }
+            Err(e) => Self {
+                load_failed: true,
+                error: format!("{e:#}"),
+                ..Self::default()
+            },
+        }
+    }
+
+    fn apply(&mut self, action: Action, ctx: egui::Context) -> Result<()> {
+        let mut tasks = self.tasks.clone();
+        match action {
+            Action::Add => {
+                let mut task = self.draft.clone();
+                task.id = format!("{:032x}", super::nonce()?);
+                task.local_dir = self.directory.trim().into();
+                task.excludes = self
+                    .excludes
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .map(String::from)
+                    .collect();
+                task.validate()?;
+                tasks.push(task);
+                config::save(&config::path(), &tasks)?;
+                self.directory.clear();
+                self.excludes.clear();
+                self.draft = config::Task::default();
+            }
+            Action::Remove(i) => {
+                let removed = tasks.remove(i);
+                config::save(&config::path(), &tasks)?;
+                TASKS.lock().unwrap().retain(|(id, _)| id != &removed.id);
+            }
+            Action::Watch(i) => {
+                tasks[i].validate()?;
+                tasks[i].enabled = true;
+                config::save(&config::path(), &tasks)?;
+                if let Err(e) = start_task(&tasks[i], false, ctx) {
+                    config::save(&config::path(), &self.tasks)?;
+                    return Err(e);
+                }
+            }
+            Action::Stop(i) => {
+                task_control(&tasks[i].id).stop.notify_one();
+                tasks[i].enabled = false;
+                config::save(&config::path(), &tasks)?;
+            }
+            Action::Once(i) => {
+                let control = task_control(&tasks[i].id);
+                if control.status.lock().unwrap().running {
+                    control.now.notify_one();
+                } else {
+                    start_task(&tasks[i], true, ctx)?;
+                }
+            }
+        }
+        self.tasks = tasks;
+        Ok(())
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui) {
+        if !self.error.is_empty() {
+            ui.colored_label(ui.visuals().error_fg_color, &self.error);
+        }
+        if self.load_failed {
+            if ui.button("Reload rcy-sync.json").clicked() {
+                *self = Self::load();
+            }
+            return;
+        }
+        ui.label("One-way push · Start watches until stopped or the app exits. No automatic startup.");
+        let mut action = None;
+        for (i, task) in self.tasks.iter().enumerate() {
+            let status = task_control(&task.id).status.lock().unwrap().clone();
+            ui.push_id(&task.id, |ui| {
+                ui.group(|ui| {
+                    ui.strong(format!("{} → {}", task.local_dir.display(), task.device));
+                    ui.small(format!(
+                        "{} KiB/s · {} streams · scan {} s · exclude {}",
+                        task.kib_per_sec,
+                        task.concurrency,
+                        task.scan_interval_secs,
+                        task.excludes.join(", ")
+                    ));
+                    ui.horizontal_wrapped(|ui| {
+                        if status.running {
+                            if ui.button("Stop").clicked() {
+                                action = Some(Action::Stop(i));
+                            }
+                            ui.label(if status.watching { "Watching" } else { "Syncing" });
+                        } else if ui.button("Start").clicked() {
+                            action = Some(Action::Watch(i));
+                        }
+                        if ui
+                            .add_enabled(!status.running || status.watching, egui::Button::new("Sync now"))
+                            .clicked()
+                        {
+                            action = Some(Action::Once(i));
+                        }
+                        if ui.add_enabled(!status.running, egui::Button::new("Remove")).clicked() {
+                            action = Some(Action::Remove(i));
+                        }
+                    });
+                    let last = status
+                        .last_sync
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|time| {
+                            let secs = time.as_secs();
+                            format!("{:02}:{:02}:{:02} UTC", secs / 3600 % 24, secs / 60 % 60, secs % 60)
+                        })
+                        .unwrap_or_else(|| "—".to_owned());
+                    ui.small(format!("Last sync {last} · {} files pushed", status.pushed));
+                    if !status.error.is_empty() {
+                        ui.colored_label(ui.visuals().error_fg_color, status.error);
+                    }
+                });
+            });
+        }
+        ui.collapsing("Add folder", |ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.draft.device).hint_text("Device name or ID"));
+            ui.add(egui::TextEdit::singleline(&mut self.directory).hint_text("Absolute local folder path"));
+            ui.add(
+                egui::TextEdit::multiline(&mut self.excludes)
+                    .desired_rows(2)
+                    .hint_text("Exclude patterns, one per line"),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::DragValue::new(&mut self.draft.kib_per_sec)
+                        .range(64..=1048576)
+                        .suffix(" KiB/s"),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut self.draft.concurrency)
+                        .range(1..=8)
+                        .suffix(" streams"),
+                );
+                ui.add(egui::DragValue::new(&mut self.draft.scan_interval_secs).suffix(" s scan (0 = events only)"));
+            });
+            if ui.button("Add disabled task").clicked() {
+                action = Some(Action::Add);
+            }
+        });
+        if let Some(action) = action {
+            self.error = self
+                .apply(action, ui.ctx().clone())
+                .err()
+                .map(|e| format!("{e:#}"))
+                .unwrap_or_default();
+        }
+    }
+}
+
+pub fn panel(ui: &mut egui::Ui) {
+    ui.collapsing("Folder sync tasks", |ui| {
+        let id = ui.id().with("folder_sync_tasks");
+        let mut state = ui
+            .data_mut(|d| d.get_temp::<TaskPanel>(id))
+            .unwrap_or_else(TaskPanel::load);
+        state.show(ui);
+        ui.data_mut(|d| d.insert_temp(id, state));
+    });
+    remote_panel(ui);
 }
