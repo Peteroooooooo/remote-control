@@ -283,3 +283,40 @@ impl Drop for IdleLease {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::config;
+
+    #[test]
+    fn ssh_config_accepts_simple_device_aliases() {
+        for alias in ["laptop", "PC01", "dev_box-2.local"] {
+            assert!(config(alias).is_ok(), "{alias:?}");
+        }
+    }
+
+    #[test]
+    fn ssh_config_rejects_options_whitespace_and_shell_or_ssh_metacharacters() {
+        for alias in [
+            "",
+            "-oProxyCommand",
+            "a b",
+            "a\tb",
+            "a\nHost *",
+            "a;b",
+            "a|b",
+            "$(id)",
+            "a&b",
+            "a/b",
+            "a\"b",
+            "a'b",
+            "%h",
+            "a#b",
+            "*",
+            "a?b",
+            "a\\b",
+        ] {
+            assert!(config(alias).is_err(), "{alias:?}");
+        }
+    }
+}

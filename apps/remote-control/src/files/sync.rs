@@ -35,6 +35,7 @@ pub struct Args {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 enum Request {
     List(String),
     Put {
@@ -53,6 +54,11 @@ fn read_file(path: &Path) -> Result<Vec<u8>> {
 }
 fn digest(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
+}
+
+fn validate_block_count(len: usize, count: usize) -> Result<()> {
+    ensure!(len <= LIMIT && count == len.div_ceil(BLOCK), "invalid file length");
+    Ok(())
 }
 
 async fn read(stream: &mut RecvStream, kind: u8) -> Result<Vec<u8>> {
@@ -97,10 +103,7 @@ pub async fn serve(mut tx: SendStream, mut rx: RecvStream, service: bool, key: &
                         rt.block_on(send(&mut tx, DONE, &serde_json::to_vec(&entries)?))?;
                     }
                     Request::Put { path, len, hashes } => {
-                        ensure!(
-                            len <= LIMIT && hashes.len() == len.div_ceil(BLOCK),
-                            "invalid file length"
-                        );
+                        validate_block_count(len, hashes.len())?;
                         ensure!(path.contains('/'), "folder required");
                         let dest = resolve(&root, &path)?;
                         let mut folder = root.clone();
@@ -327,4 +330,46 @@ pub fn panel(ui: &mut egui::Ui) {
         });
         ui.data_mut(|d| d.insert_temp(id, p));
     });
+}
+
+#[cfg(all(test, win_mac_desktop))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_requests_round_trip_list_and_put_manifests() {
+        for request in [
+            Request::List("项目".into()),
+            Request::Put {
+                path: "项目/data.bin".into(),
+                len: BLOCK + 1,
+                hashes: vec![digest(&vec![0; BLOCK]), digest(&[1])],
+            },
+        ] {
+            let bytes = serde_json::to_vec(&request).unwrap();
+            assert_eq!(serde_json::from_slice::<Request>(&bytes).unwrap(), request);
+        }
+    }
+
+    #[test]
+    fn digest_is_stable_and_distinguishes_changed_blocks() {
+        assert_eq!(digest(b"abc"), digest(&[97, 98, 99]));
+        assert_eq!(
+            crate::term::encode_hex_32(&digest(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_ne!(digest(b"abc"), digest(b"abd"));
+    }
+
+    #[test]
+    fn sync_requires_one_hash_per_block_including_a_partial_tail() {
+        for (len, count) in [(0, 0), (1, 1), (BLOCK, 1), (BLOCK + 1, 2), (LIMIT, 128)] {
+            assert!(validate_block_count(len, count).is_ok(), "{len}");
+            assert!(validate_block_count(len, count + 1).is_err(), "{len}");
+            if count > 0 {
+                assert!(validate_block_count(len, count - 1).is_err(), "{len}");
+            }
+        }
+        assert!(validate_block_count(LIMIT + 1, 129).is_err());
+    }
 }

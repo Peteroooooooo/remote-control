@@ -155,6 +155,12 @@ impl Drop for Output {
     }
 }
 
+// State-machine tests must never synthesize keyboard events on the test host.
+#[cfg(not(test))]
+use native::release as release_local_input;
+#[cfg(test)]
+fn release_local_input() {}
+
 // A hook must never wait on the network. A full queue releases capture.
 struct Capture {
     tx: mpsc::Sender<Msg>,
@@ -179,7 +185,7 @@ impl Capture {
     fn leave(&mut self) {
         if self.remote {
             self.remote = false;
-            native::release();
+            release_local_input();
             if self.tx.try_send(Msg::ReleaseAll).is_err() {
                 self.enabled.store(false, Ordering::Release);
             }
@@ -202,7 +208,7 @@ impl Capture {
                 return false;
             }
             self.remote = true;
-            native::release();
+            release_local_input();
             self.event(Msg::ReleaseAll);
             (self.x, self.y) = match self.edge {
                 Edge::Left => (w - 1, y),
@@ -457,4 +463,80 @@ async fn packet(recv: &mut RecvStream) -> Result<Vec<u8>> {
     let mut buf = vec![0; n[0] as usize];
     recv.read_exact(&mut buf).await?;
     Ok(buf)
+}
+
+#[cfg(all(test, win_mac_desktop))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kvm_network_local_matches_private_v4_and_same_v6_prefix() {
+        let addr = "2001:db8:1:2::1".parse::<std::net::Ipv6Addr>().unwrap();
+        let mut network = Network {
+            allowed: true,
+            prefixes: vec![(u128::from(addr), 64)],
+        };
+        let cases = [
+            ("10.0.0.1", true),
+            ("172.16.42.1", true),
+            ("192.168.1.1", true),
+            ("169.254.1.2", true),
+            ("8.8.8.8", false),
+            ("fe80::1", true),
+            ("2001:db8:1:2:ffff::2", true),
+            ("2001:db8:1:3::1", false),
+        ];
+        for (ip, expected) in cases {
+            assert_eq!(network.local(ip.parse().unwrap()), expected, "{ip}");
+        }
+        network.allowed = false;
+        for (ip, _) in cases {
+            assert!(!network.local(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn capture_crosses_each_edge_and_returns_through_the_opposite_edge() {
+        for (edge, (x, y), (dx, dy), entry) in [
+            (Edge::Left, (0, 40), (-1, 0), (99, 40)),
+            (Edge::Right, (100, 40), (1, 0), (1, 40)),
+            (Edge::Top, (50, 0), (0, -1), (50, 79)),
+            (Edge::Bottom, (50, 80), (0, 1), (50, 1)),
+        ] {
+            let (tx, mut rx) = mpsc::channel(8);
+            let mut capture = Capture {
+                tx,
+                enabled: Arc::new(AtomicBool::new(true)),
+                remote: false,
+                edge,
+                x: 0,
+                y: 0,
+                width: 101,
+                height: 81,
+            };
+            assert!(!capture.motion(50, 40, dx, dy), "{edge:?}");
+            assert!(!capture.motion(x, y, -dx, -dy), "{edge:?}");
+            assert!(rx.is_empty());
+
+            assert!(capture.motion(x, y, dx, dy), "{edge:?}");
+            assert!(capture.remote);
+            assert_eq!((capture.x, capture.y), entry);
+            assert_eq!(rx.try_recv().unwrap(), Msg::ReleaseAll);
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                Msg::MouseMove {
+                    x: (entry.0 * 65535 / 100) as u16,
+                    y: (entry.1 * 65535 / 80) as u16,
+                }
+            );
+
+            // Reaching the remote boundary is still remote. Crossing it hands input back.
+            assert!(capture.motion(x, y, -dx, -dy));
+            assert!(matches!(rx.try_recv(), Ok(Msg::MouseMove { .. })));
+            assert!(!capture.motion(x, y, -dx, -dy), "{edge:?}");
+            assert!(!capture.remote);
+            assert_eq!(rx.try_recv().unwrap(), Msg::ReleaseAll);
+            assert!(rx.is_empty());
+        }
+    }
 }
