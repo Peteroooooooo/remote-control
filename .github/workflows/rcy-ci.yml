@@ -58,7 +58,7 @@ jobs:
       - name: Test desktop and display regressions
         run: |
           cargo test --locked -p remote-control --bin remote-control -- \
-            update::tests rcy::tests term::protocol term::wsl term::kvm files::sync privacy::tests vdisplay::tests \
+            update::tests rcy:: term::protocol term::wsl term::kvm files::sync files::browser privacy::tests vdisplay::tests \
             privacy::watchdog_tests term::client::tests term_proc::tests::win32_command_line \
             term_proc::tests::checked_output clipsync::tests
       - name: Build unsigned executable
@@ -94,7 +94,7 @@ jobs:
       - name: Test desktop regressions
         run: |
           cargo test --locked -p remote-control --bin remote-control -- \
-            update::tests rcy::tests term::protocol term::wsl term::kvm files::sync \
+            update::tests rcy:: term::protocol term::wsl term::kvm files::sync files::browser \
             term::client::tests clipsync::tests
       - name: Build arm64 executable
         run: cargo build --locked -p remote-control ${{ inputs.profile == 'release' && '--release' || '' }}
@@ -107,6 +107,7 @@ jobs:
           app="target/macos/Remote Control.app"
           bin="$app/Contents/MacOS/remote-control"
           "$bin" --version
+          "$bin" sync --help
           "$bin" kvm --help
           "$bin" wsl-ssh-config laptop
           ditto -c -k --keepParent "$app" "target/rcy-macos-arm64-$PROFILE-unsigned.zip"
