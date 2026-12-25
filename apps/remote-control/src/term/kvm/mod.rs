@@ -955,4 +955,74 @@ mod tests {
         assert_eq!(rx.recv().await, Some(Msg::ReleaseAll));
         assert_eq!(rx.recv().await, None);
     }
+
+    #[test]
+    fn kvm_network_local_matches_private_v4_and_same_v6_prefix() {
+        let addr = "2001:db8:1:2::1".parse::<std::net::Ipv6Addr>().unwrap();
+        let mut network = Network {
+            allowed: true,
+            prefixes: vec![(u128::from(addr), 64)],
+        };
+        let cases = [
+            ("10.0.0.1", true),
+            ("172.16.42.1", true),
+            ("192.168.1.1", true),
+            ("169.254.1.2", true),
+            ("8.8.8.8", false),
+            ("fe80::1", true),
+            ("2001:db8:1:2:ffff::2", true),
+            ("2001:db8:1:3::1", false),
+        ];
+        for (ip, expected) in cases {
+            assert_eq!(network.local(ip.parse().unwrap()), expected, "{ip}");
+        }
+        network.allowed = false;
+        for (ip, _) in cases {
+            assert!(!network.local(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[tokio::test]
+    async fn capture_crosses_each_edge_and_returns_through_the_opposite_edge() {
+        let position = |x: i32, y: i32| Msg::MouseMove {
+            x: (x * 65535 / 100) as u16,
+            y: (y * 65535 / 80) as u16,
+        };
+        for (edge, (x, y), (dx, dy), (entry_x, entry_y)) in [
+            (Edge::Left, (0, 40), (-1, 0), (100 - EDGE_INSET, 40)),
+            (Edge::Right, (100, 40), (1, 0), (EDGE_INSET, 40)),
+            (Edge::Top, (50, 0), (0, -1), (50, 80 - EDGE_INSET)),
+            (Edge::Bottom, (50, 80), (0, 1), (50, EDGE_INSET)),
+        ] {
+            let (tx, mut rx) = input_channel();
+            let (handoff, mut requests) = mpsc::channel(2);
+            let mut capture = Capture::new(tx, handoff, Arc::new(AtomicBool::new(true)), edge);
+            (capture.width, capture.height) = (101, 81);
+            assert!(!capture.motion(50, 40, dx, dy), "{edge:?}");
+            assert!(!capture.motion(x, y, -dx, -dy), "{edge:?}");
+            assert!(!capture.remote);
+            assert!(requests.is_empty());
+
+            assert!(capture.motion(x, y, dx, dy), "{edge:?}");
+            assert!(capture.remote);
+            assert_eq!((capture.x, capture.y), (entry_x, entry_y));
+            assert_eq!(requests.try_recv(), Ok(None));
+            assert_eq!(rx.recv().await, Some(Msg::ReleaseAll));
+            assert_eq!(rx.recv().await, Some(position(entry_x, entry_y)));
+
+            // Reaching the remote boundary is still remote. Only the next pixel crosses it.
+            for step in 1..=EDGE_INSET {
+                assert!(capture.motion(x, y, -dx, -dy), "{edge:?} step {step}");
+                assert!(capture.remote);
+                assert_eq!(rx.recv().await, Some(position(entry_x - dx * step, entry_y - dy * step)));
+            }
+            assert!(requests.is_empty());
+            assert!(!capture.motion(x, y, -dx, -dy), "{edge:?}");
+            assert!(!capture.remote);
+            assert_eq!(requests.try_recv(), Ok(Some((x - dx * EDGE_INSET, y - dy * EDGE_INSET))));
+            drop(capture);
+            assert_eq!(rx.recv().await, Some(Msg::ReleaseAll));
+            assert_eq!(rx.recv().await, None);
+        }
+    }
 }

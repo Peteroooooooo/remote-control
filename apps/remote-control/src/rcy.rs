@@ -13,6 +13,7 @@ pub enum Edge {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(test, derive(PartialEq))]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub kvm_auto_peer: String,
@@ -330,5 +331,137 @@ pub fn autostart(key: &Path) {
             }
             crate::log!("rcY startup: paired device unavailable");
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_loads_defaults_round_trips_settings_and_rejects_unknown_fields() {
+        let dir = std::env::temp_dir().join(format!("rcy-config-{:x}", getrandom::u64().unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        let key = dir.join("device.key");
+        assert_eq!(Config::load(&key).unwrap(), Config::default());
+
+        let saved = Config {
+            kvm_auto_peer: iroh::SecretKey::generate().public().to_string(),
+            kvm_edge: Edge::Left,
+            wsl_listen: "[::1]:2200".parse().unwrap(),
+            wsl_distro: "Ubuntu_24.04-LTS".into(),
+            dorm_ssids: vec!["宿舍".into()],
+            clipboard_mib: 256,
+            kvm_rtt_ms: 30.0,
+            ..Config::default()
+        };
+        saved.save(&key).unwrap();
+        assert_eq!(Config::load(&key).unwrap(), saved);
+
+        let path = dir.join("rcy.json");
+        std::fs::write(&path, br#"{"kvm_enable":true}"#).unwrap();
+        let error = Config::load(&key).unwrap_err();
+        assert!(error.to_string().contains("unknown field"), "{error}");
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn config_accepts_only_valid_wsl_distro_names_up_to_eighty_bytes() {
+        for name in ["A", "Ubuntu_24.04-LTS", &"x".repeat(80)] {
+            let cfg = Config {
+                wsl_distro: name.into(),
+                ..Config::default()
+            };
+            assert!(cfg.validate().is_ok(), "{name:?}");
+        }
+        for name in ["", &"x".repeat(81), "-Ubuntu", "a b", "a;b", "a/b"] {
+            let cfg = Config {
+                wsl_distro: name.into(),
+                ..Config::default()
+            };
+            assert!(cfg.validate().is_err(), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn config_rejects_non_loopback_listeners_and_invalid_peer_ids() {
+        for addr in ["0.0.0.0:2222", "[::]:2222", "192.168.1.1:2222"] {
+            let cfg = Config {
+                wsl_listen: addr.parse().unwrap(),
+                ..Config::default()
+            };
+            assert!(cfg.validate().is_err(), "{addr}");
+        }
+        let mut cfg = Config {
+            kvm_auto_peer: "laptop".into(),
+            ..Config::default()
+        };
+        assert!(cfg.validate().is_err());
+        cfg.kvm_auto_peer.clear();
+        cfg.wsl_tunnel_peer = "invalid-id".into();
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn config_enforces_ssh_port_clipboard_size_and_rtt_limits() {
+        let mut cfg = Config {
+            clipboard_mib: 1,
+            kvm_rtt_ms: 0.1,
+            ..Config::default()
+        };
+        assert!(cfg.validate().is_ok());
+        cfg.wsl_ssh_port = 0;
+        assert!(cfg.validate().is_err());
+        for clipboard_mib in [0, 257] {
+            let cfg = Config {
+                clipboard_mib,
+                ..Config::default()
+            };
+            assert!(cfg.validate().is_err(), "{clipboard_mib}");
+        }
+        for kvm_rtt_ms in [0.0, -1.0, 30.1, f64::NAN] {
+            let cfg = Config {
+                kvm_rtt_ms,
+                ..Config::default()
+            };
+            assert!(cfg.validate().is_err(), "{kvm_rtt_ms}");
+        }
+    }
+
+    #[cfg(win_mac_desktop)]
+    #[test]
+    fn rich_clipboard_round_trips_utf8_and_hashes_both_representations() {
+        use crate::clipboard::Content;
+
+        let text = "hello 世界";
+        let rtf = br"{\rtf1 hello}";
+        let (kind, bytes) = rich(text, rtf);
+        assert_eq!(kind, RTF);
+        let decoded = decode_rich(&bytes).unwrap();
+        let original = Content::Rich(text.into(), rtf.to_vec());
+        assert_eq!(decoded, original);
+        assert_eq!(clipboard_hash(&decoded), clipboard_hash(&original));
+        assert_ne!(
+            clipboard_hash(&decoded),
+            clipboard_hash(&Content::Rich(text.into(), br"{\rtf1 hi}".to_vec()))
+        );
+        assert_ne!(
+            clipboard_hash(&decoded),
+            clipboard_hash(&Content::Rich("hi".into(), rtf.to_vec()))
+        );
+    }
+
+    #[cfg(win_mac_desktop)]
+    #[test]
+    fn rich_clipboard_rejects_bad_lengths_missing_rtf_and_invalid_utf8() {
+        assert!(decode_rich(&[0; 3]).is_err());
+        assert!(decode_rich(&[0, 0, 0, 2, b'a']).is_err());
+        assert!(decode_rich(&rich("hello", b"plain").1).is_err());
+        assert!(decode_rich(b"\0\0\0\x01\xff{\\rtf1}").is_err());
+
+        let (_, mut oversized) = rich("", br"{\rtf1}");
+        oversized.resize(4 + crate::clipboard::MAX_TEXT + 1, 0);
+        assert!(decode_rich(&oversized).is_err());
     }
 }

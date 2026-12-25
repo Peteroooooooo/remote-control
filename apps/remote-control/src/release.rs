@@ -1,7 +1,7 @@
 pub const APP_VERSION: &str = env!("RC_APP_VERSION");
 
 #[cfg(any(test, feature = "desktop"))]
-pub const GITHUB_URL: &str = "https://github.com/Peteroooooooo/remote-control";
+pub const GITHUB_URL: &str = "https://github.com/YChen0317/rcY";
 
 #[cfg(windows)]
 pub const MANIFEST: &str = "latest.json";
@@ -17,13 +17,22 @@ pub fn manifest_urls() -> Vec<String> {
 
 #[cfg(any(test, feature = "desktop"))]
 pub fn manifest_urls_for(manifest: &str) -> Vec<String> {
-    const CNB_REPO: &str = "peteroooooooo/remote-control";
-    let mut urls = Vec::with_capacity(2);
-    if !CNB_REPO.is_empty() {
-        urls.push(format!("https://cnb.cool/{CNB_REPO}/-/releases/download/latest/{manifest}"));
+    const CNB_REPO: &str = "";
+    const { assert!(CNB_REPO.is_empty(), "rcY must not inherit an upstream mirror") };
+    vec![format!("{GITHUB_URL}/releases/latest/download/{manifest}")]
+}
+
+#[cfg(test)]
+#[test]
+fn manifest_urls_point_only_to_rcy_fork() {
+    for manifest in ["latest.json", "latest-macos.json", "latest-linux.json"] {
+        let urls = manifest_urls_for(manifest);
+        assert_eq!(urls, [format!("https://github.com/YChen0317/rcY/releases/latest/download/{manifest}")]);
+        for url in urls {
+            assert!(!url.to_ascii_lowercase().contains("peteroooooooo"));
+            assert!(!url.contains("cnb.cool"));
+        }
     }
-    urls.push(format!("{GITHUB_URL}/releases/latest/download/{manifest}"));
-    urls
 }
 
 #[cfg(all(test, target_os = "linux"))]

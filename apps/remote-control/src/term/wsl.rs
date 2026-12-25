@@ -614,4 +614,36 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn ssh_config_accepts_simple_device_aliases() {
+        for alias in ["laptop", "PC01", "dev_box-2.local"] {
+            assert!(ssh_config(alias, None).is_ok(), "{alias:?}");
+        }
+    }
+
+    #[test]
+    fn ssh_config_rejects_options_whitespace_and_shell_or_ssh_metacharacters() {
+        for alias in [
+            "",
+            "-oProxyCommand",
+            "a b",
+            "a\tb",
+            "a\nHost *",
+            "a;b",
+            "a|b",
+            "$(id)",
+            "a&b",
+            "a/b",
+            "a\"b",
+            "a'b",
+            "%h",
+            "a#b",
+            "*",
+            "a?b",
+            "a\\b",
+        ] {
+            assert!(ssh_config(alias, None).is_err(), "{alias:?}");
+        }
+    }
 }

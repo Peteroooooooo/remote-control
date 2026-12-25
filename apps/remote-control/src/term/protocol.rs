@@ -617,3 +617,30 @@ pub(super) fn size_text(b: u64) -> String {
         b => format!("{b} {}", tr("字节", "bytes")),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_frame_round_trips_rcy_extension_kinds() {
+        for (what, kind) in [(What::WslSsh, 6), (What::KvmInput, 7), (What::FileSync, 8)] {
+            let mut open = Open::basic(what, String::new(), String::new());
+            open.proof = "rcd1x".into();
+            let bytes = open.encode();
+            // A big-endian u32 length and the proof precede the request kind.
+            assert_eq!(bytes[4 + open.proof.len()], kind);
+            assert_eq!(Open::decode(&bytes).unwrap(), open);
+        }
+    }
+
+    #[test]
+    fn open_frame_rejects_unknown_and_reserved_kinds() {
+        let open = Open::basic(What::WslSsh, String::new(), String::new());
+        let mut bytes = open.encode();
+        for kind in [0, 9, 10, 255] {
+            bytes[4 + open.proof.len()] = kind;
+            assert!(Open::decode(&bytes).is_err(), "accepted kind {kind}");
+        }
+    }
+}

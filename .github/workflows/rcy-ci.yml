@@ -1,0 +1,157 @@
+name: rcY CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Checks or builds to run
+        type: choice
+        default: check
+        options: [check, pc, macos, android, all]
+      profile:
+        description: Rust build profile (the APK is always debug)
+        type: choice
+        default: debug
+        options: [debug, release]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  PROFILE: ${{ inputs.profile || 'debug' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  linux-check:
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'check' || inputs.target == 'all'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p rc-ident -p rc-proto -p rc-stream
+      - run: cargo check --locked -p remote-control --no-default-features
+      - run: cargo test --locked -p remote-control --no-default-features
+
+  windows:
+    if: github.event_name == 'workflow_dispatch' && (inputs.target == 'pc' || inputs.target == 'all')
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p rc-ident -p rc-proto -p rc-stream
+      - name: Test desktop and display regressions
+        run: |
+          cargo test --locked -p remote-control --bin remote-control -- \
+            update::tests rcy::tests term::protocol term::wsl term::kvm files::sync privacy::tests vdisplay::tests \
+            privacy::watchdog_tests term::client::tests term_proc::tests::win32_command_line \
+            term_proc::tests::checked_output clipsync::tests
+      - name: Build unsigned executable
+        run: cargo build --locked -p remote-control ${{ inputs.profile == 'release' && '--release' || '' }}
+      - name: Smoke test Windows CLI
+        run: |
+          bin="target/$PROFILE/remote-control.exe"
+          "$bin" --version
+          "$bin" sync --help
+          "$bin" kvm --help
+          "$bin" wsl-ssh-config laptop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rcy-windows-x86_64-${{ env.PROFILE }}-unsigned
+          path: target/${{ env.PROFILE }}/remote-control.exe
+          if-no-files-found: error
+
+  macos:
+    if: github.event_name == 'workflow_dispatch' && (inputs.target == 'macos' || inputs.target == 'all')
+    runs-on: macos-15
+    env:
+      CARGO_BUILD_TARGET: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p rc-ident -p rc-proto -p rc-stream
+      - name: Test desktop regressions
+        run: |
+          cargo test --locked -p remote-control --bin remote-control -- \
+            update::tests rcy::tests term::protocol term::wsl term::kvm files::sync \
+            term::client::tests clipsync::tests
+      - name: Build arm64 executable
+        run: cargo build --locked -p remote-control ${{ inputs.profile == 'release' && '--release' || '' }}
+      - name: Bundle with ad hoc signing and smoke test macOS CLI
+        env:
+          RC_SIGN_MODE: debug
+          RC_SIGN_IDENTITY: "-"
+        run: |
+          bash apps/remote-control/macos/make-app.sh "target/$CARGO_BUILD_TARGET/$PROFILE/remote-control" target/macos
+          app="target/macos/Remote Control.app"
+          bin="$app/Contents/MacOS/remote-control"
+          "$bin" --version
+          "$bin" kvm --help
+          "$bin" wsl-ssh-config laptop
+          ditto -c -k --keepParent "$app" "target/rcy-macos-arm64-$PROFILE-unsigned.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rcy-macos-arm64-${{ env.PROFILE }}-unsigned
+          path: target/rcy-macos-arm64-${{ env.PROFILE }}-unsigned.zip
+          if-no-files-found: error
+
+  android:
+    if: github.event_name == 'workflow_dispatch' && (inputs.target == 'android' || inputs.target == 'all')
+    runs-on: ubuntu-latest
+    env:
+      NDK_VERSION: 27.2.12479018
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Android NDK and cargo-ndk
+        run: |
+          (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "ndk;$NDK_VERSION" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          cargo install cargo-ndk --locked --version 4.1.2
+      - name: Build arm64 JNI library
+        run: |
+          jni=apps/rc-android/app/src/main/jniLibs
+          cargo ndk -t arm64-v8a -P 29 -o "$jni" build --locked -p rc-android \
+            ${{ inputs.profile == 'release' && '--profile android-dist' || '' }}
+          test -s "$jni/arm64-v8a/librc_android.so"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+      - run: gradle --no-daemon -p apps/rc-android :app:testDebugUnitTest
+      - run: gradle --no-daemon -p apps/rc-android :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rcy-android-arm64-debug
+          path: apps/rc-android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error

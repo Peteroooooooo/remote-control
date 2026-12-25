@@ -439,18 +439,21 @@ define_class!(
 
         #[unsafe(method(performDragOperation:))]
         fn perform_drop(&self, sender: &AnyObject) -> bool {
-            let Some(&peer) = DROP_PEER.get() else { return false; };
+            // Early returns bypass define_class!'s conversion to Objective-C BOOL.
+            let Some(&peer) = DROP_PEER.get() else { return false.into() };
             let pb: Retained<objc2_app_kit::NSPasteboard> = unsafe { msg_send![sender, draggingPasteboard] };
-            let Some(items) = (unsafe { pb.pasteboardItems() }) else { return false };
+            let Some(items) = pb.pasteboardItems() else { return false.into() };
             let mut paths = vec![];
             for item in items.iter() {
-                if let Some(text) = (unsafe { item.stringForType(&NSString::from_str("public.file-url")) })
+                if let Some(text) = item.stringForType(&NSString::from_str("public.file-url"))
                     && let Some(url) = objc2_foundation::NSURL::URLWithString(&text)
-                    && url.isFileURL() && let Some(path) = url.path() {
+                    && url.isFileURL()
+                    && let Some(path) = url.path()
+                {
                     paths.push(std::path::PathBuf::from(path.to_string()));
                 }
             }
-            crate::rcy::drop_files(peer,paths).is_ok()
+            crate::rcy::drop_files(peer, paths).is_ok()
         }
 
         #[unsafe(method(isFlipped))]

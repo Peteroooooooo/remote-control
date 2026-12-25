@@ -16,7 +16,18 @@ use sha2::{Digest, Sha256};
 
 pub use crate::release::{APP_VERSION, GITHUB_URL, manifest_urls};
 
-const UPDATE_PUBLIC_KEY_HEX: &str = "9690e91c5328bd0ab4199ade23d4db93a66d37c9fc83a8baeb5efee017841686";
+// Only a signing key controlled by the fork may enable self-update.
+const UPDATE_PUBLIC_KEY_HEX: &str = "";
+
+fn require_update_key() -> Result<()> {
+    if UPDATE_PUBLIC_KEY_HEX.is_empty() {
+        bail!(crate::i18n::tr(
+            "rcY 尚未配置更新签名公钥，已禁用自动更新以防止覆盖本分支",
+            "rcY update signing key is not configured; self-update is disabled",
+        ));
+    }
+    Ok(())
+}
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 // Keep total mirror download budget strictly under the controller's 190 s reply wait.
@@ -208,6 +219,7 @@ pub fn is_newer(remote: &str, current: &str) -> bool {
 }
 
 pub fn verify_manifest(manifest: &Manifest) -> Result<()> {
+    require_update_key()?;
     verify_manifest_with_key(manifest, UPDATE_PUBLIC_KEY_HEX)
 }
 
@@ -262,6 +274,7 @@ fn select_newest_manifest(manifests: Vec<Manifest>) -> Option<Manifest> {
 }
 
 pub async fn check() -> Result<CheckResult> {
+    require_update_key()?;
     let manifest = latest_manifest(manifest_urls()).await?;
     if is_newer(&manifest.version, APP_VERSION) {
         Ok(CheckResult::Available(manifest))
@@ -271,6 +284,7 @@ pub async fn check() -> Result<CheckResult> {
 }
 
 pub async fn ensure_controller_current() -> Result<()> {
+    require_update_key()?;
     let latest = latest_manifest(crate::release::manifest_urls_for("latest.json"))
         .await
         .context(crate::i18n::tr(
@@ -1485,24 +1499,51 @@ mod tests {
         assert!(check_controller_version("1.3.7-rc.2", "1.3.7-rc.1").is_ok());
     }
 
-    #[test]
-    fn verifies_node_ed25519_signature() {
-        let m = Manifest {
+    const TEST_UPDATE_PUBLIC_KEY_HEX: &str = "9690e91c5328bd0ab4199ade23d4db93a66d37c9fc83a8baeb5efee017841686";
+
+    fn upstream_signed_manifest() -> Manifest {
+        Manifest {
             version: "0.3.1".into(),
             sha256: "0".repeat(64),
             notes: "test".into(),
-            urls: vec!["https://github.com/Peteroooooooo/remote-control/releases/download/v0.3.1/remote-control.exe".into()],
+            urls: vec!["https://example.com/remote-control.exe".into()],
             sig: "fc107aa84f23e17d30fa3bdf4088801a508d40269e7465e2eb3ce6aa70f24c5319a42156cd07255f733fe97c20832466d13a9c8feb9381510362f2076f27ae0c".into(),
-        };
-        verify_manifest_with_key(&m, UPDATE_PUBLIC_KEY_HEX).expect("valid signature");
+        }
+    }
+
+    #[test]
+    fn verifies_node_ed25519_signature() {
+        let m = upstream_signed_manifest();
+        verify_manifest_with_key(&m, TEST_UPDATE_PUBLIC_KEY_HEX).expect("valid signature");
 
         let mut bad = m.clone();
         bad.version = "0.3.2".into();
-        assert!(verify_manifest_with_key(&bad, UPDATE_PUBLIC_KEY_HEX).is_err());
+        assert!(verify_manifest_with_key(&bad, TEST_UPDATE_PUBLIC_KEY_HEX).is_err());
 
         let mut http_only = m.clone();
         http_only.urls = vec!["http://example.com/rc.exe".into()];
-        assert!(verify_manifest_with_key(&http_only, UPDATE_PUBLIC_KEY_HEX).is_err());
+        assert!(verify_manifest_with_key(&http_only, TEST_UPDATE_PUBLIC_KEY_HEX).is_err());
+    }
+
+    fn assert_update_disabled(error: anyhow::Error) {
+        assert_eq!(error.to_string(), crate::i18n::tr(
+            "rcY 尚未配置更新签名公钥，已禁用自动更新以防止覆盖本分支",
+            "rcY update signing key is not configured; self-update is disabled",
+        ));
+    }
+
+    #[test]
+    fn verify_manifest_fails_closed_without_fork_key() {
+        assert_update_disabled(verify_manifest(&upstream_signed_manifest()).unwrap_err());
+    }
+
+    #[test]
+    fn update_checks_fail_before_network_access_without_fork_key() {
+        use futures_util::FutureExt;
+
+        // Poll once without a Tokio runtime. Neither check may spawn a fetch or wait for I/O.
+        assert_update_disabled(check().now_or_never().unwrap().unwrap_err());
+        assert_update_disabled(ensure_controller_current().now_or_never().unwrap().unwrap_err());
     }
 
     #[test]
