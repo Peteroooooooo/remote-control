@@ -15,7 +15,7 @@ use windows::{
         Devices::Display::{
             DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS,
             QDC_VIRTUAL_MODE_AWARE, SDC_ALLOW_CHANGES, SDC_APPLY,
-            SDC_USE_SUPPLIED_DISPLAY_CONFIG,
+            SDC_USE_DATABASE_CURRENT, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
         },
         Foundation::{ERROR_SUCCESS, LUID},
         Graphics::Gdi::{DISPLAYCONFIG_PATH_ACTIVE, DISPLAYCONFIG_PATH_MODE_IDX_INVALID},
@@ -435,6 +435,10 @@ impl VirtualDisplayManager {
     }
 
     pub fn has_active_physical_output(&self) -> bool {
+        self.query_physical_output().unwrap_or(false)
+    }
+
+    pub(crate) fn query_physical_output(&self) -> Result<bool> {
         let keys: Vec<TargetKey> = {
             let st = self.inner.state.lock().unwrap();
             st.desired
@@ -444,10 +448,28 @@ impl VirtualDisplayManager {
                 .map(|l| TargetKey::from_parts(l.adapter_luid, l.target_id))
                 .collect()
         };
-        match self.inner.hw.query_config(QDC_ONLY_ACTIVE_PATHS) {
-            Ok((paths, _)) => has_physical_active_output_keys(&paths, &keys),
-            Err(_) => true,
+        let (paths, _) = self.inner.hw.query_config(QDC_ONLY_ACTIVE_PATHS)?;
+        Ok(has_physical_active_output_keys(&paths, &keys))
+    }
+
+    /// Last resort when a failed driver operation prevents normal reconciliation.
+    /// Only a verified physical scanout may release the recovery marker.
+    pub(crate) fn restore_database_output(&self) -> Result<()> {
+        let _op = self.inner.op_lock.lock().unwrap();
+        let rc = self.inner.hw.set_display_config(None, None, SDC_APPLY | SDC_USE_DATABASE_CURRENT);
+        if rc != 0 || !self.query_physical_output()? {
+            bail!("could not restore physical output from Windows (SetDisplayConfig {rc})");
         }
+        let mut st = self.inner.state.lock().unwrap();
+        st.desired.physical_privacy = false;
+        st.desired.physical_snapshot = None;
+        st.desired.virtuals.retain(|v| v.slot != 0);
+        let known: HashSet<_> = st.desired.virtuals.iter().map(|v| v.id.clone()).collect();
+        st.live.retain(|id, _| known.contains(id));
+        drop(st);
+        self.inner.wake.notify_all();
+        self.notify();
+        Ok(())
     }
 
     pub(crate) fn privacy_target_display_id(&self) -> Option<String> {

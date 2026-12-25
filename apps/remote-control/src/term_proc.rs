@@ -873,6 +873,24 @@ fn win32_command_line(exe: &Path, args: &[&str]) -> Result<String> {
     Ok(cmd)
 }
 
+/// This fixed recovery command must inherit the host token, including on
+/// Winlogon when no user token exists. Never use this path for terminal input.
+pub(crate) fn privacy_watch(marker: &str) -> Result<Exec> {
+    let exe = crate::install::live_exe()?;
+    let cmd = win32_command_line(&exe, &["privacy-watch", marker])?;
+    let host = Who {
+        token: None,
+        env: std::ptr::null_mut(),
+        home: exe.parent().context("missing host directory")?.to_owned(),
+        temp: std::env::temp_dir(),
+        path: String::new(),
+    };
+    // piped uses CreateProcessW + CREATE_NO_WINDOW and restricts inherited handles.
+    let child = piped(&host, &cmd)?;
+    child.proc.survive_parent_exit()?;
+    Ok(child)
+}
+
 /// Unlike the legacy terminal helpers, never fall back to SYSTEM.
 pub fn self_piped_args(args: &[&str]) -> Result<Exec> {
     let (logon, token) = signed_in_console()?;

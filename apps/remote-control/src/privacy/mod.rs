@@ -245,13 +245,25 @@ fn valid_marker(path: &Path) -> bool {
         && std::fs::read(path).as_deref().ok() == Some(MARKER_CONTENT)
 }
 
-fn restore_marker(marker: &Path, restore: impl FnOnce() -> i32) -> Result<()> {
-    if valid_marker(marker) {
-        let rc = restore();
-        if rc != 0 { bail!("privacy recovery failed: {rc}"); }
-        std::fs::remove_file(marker).context("remove restored privacy marker")?;
+// Give SudoVDA's three-second keepalive time to expire. Desktop transitions
+// can race the restore, so re-open the input desktop on each attempt.
+fn retry_restore(
+    marker: &Path,
+    mut sleep: impl FnMut(Duration),
+    mut restore: impl FnMut() -> i32,
+    mut visible: impl FnMut() -> bool,
+) -> Result<()> {
+    let mut last = 0;
+    for ms in [3000, 200, 400, 800, 1200, 1400, 1600] {
+        if !valid_marker(marker) { return Ok(()); }
+        sleep(Duration::from_millis(ms));
+        if !valid_marker(marker) { return Ok(()); }
+        last = restore();
+        if last == 0 && visible() {
+            return std::fs::remove_file(marker).context("remove restored privacy marker");
+        }
     }
-    Ok(())
+    bail!("could not verify an active physical display after recovery (SetDisplayConfig {last})")
 }
 
 // The parent owns the only write end. Its loss wakes the helper without polling.
@@ -259,56 +271,57 @@ pub(crate) fn watch(marker: &Path) -> Result<()> {
     use std::io::Read;
     use windows::Win32::Devices::Display::{SDC_APPLY, SDC_USE_DATABASE_CURRENT};
     if std::io::stdin().read(&mut [0])? != 0 { return Ok(()); }
-    restore_marker(marker, || crate::ccd::set_display_config(None, None, SDC_APPLY | SDC_USE_DATABASE_CURRENT))
+    crate::desktop::enable();
+    retry_restore(marker, thread::sleep, || {
+        let _ = crate::desktop::follow();
+        crate::ccd::set_display_config(None, None, SDC_APPLY | SDC_USE_DATABASE_CURRENT)
+    }, || crate::ccd::query_active_config().is_ok_and(|(paths, _)| {
+        vdisplay::has_physical_active_output(&paths, &[])
+    }))
 }
 
-enum Watchdog {
-    Service { proc: crate::term_proc::Proc, stdin: std::fs::File },
-    User(std::process::Child),
+struct Watchdog {
+    proc: crate::term_proc::Proc,
+    stdin: std::fs::File,
 }
 
 impl Watchdog {
-    fn exited(&mut self) -> Result<bool> {
-        match self {
-            Self::Service { proc, .. } => proc.exited(),
-            Self::User(child) => Ok(child.try_wait()?.is_some()),
-        }
+    fn start(marker: &Path) -> Result<Self> {
+        let path = marker.to_str().context("non-Unicode privacy marker path")?;
+        let crate::term_proc::Exec { proc, stdin, .. } = crate::term_proc::privacy_watch(path)?;
+        Ok(Self { proc, stdin })
     }
 
-    fn stop(self) {
+    fn finish(mut self, restored: bool) {
         use std::io::Write;
-        match self {
-            Self::Service { proc, mut stdin } => {
-                let _ = stdin.write_all(&[1]);
-                drop(stdin);
-                thread::spawn(move || proc.wait());
-            }
-            Self::User(mut child) => {
-                if let Some(mut input) = child.stdin.take() { let _ = input.write_all(&[1]); }
-                thread::spawn(move || child.wait());
-            }
+        if restored {
+            let _ = self.stdin.write_all(&[1]);
         }
+        drop(self.stdin); // EOF requests recovery when the parent could not restore.
+        let _ = thread::Builder::new().name("privacy-watch-reap".into()).spawn(move || self.proc.wait());
     }
-}
-
-fn start_watchdog(path: &Path, service: bool) -> Result<Watchdog> {
-    use std::{os::windows::process::CommandExt, process::{Command, Stdio}};
-    if service {
-        let path_str = path.to_str().context("non-Unicode privacy marker path")?;
-        let crate::term_proc::Exec { proc, stdin, .. } =
-            crate::term_proc::self_piped_args(&["privacy-watch", path_str])
-                .context("start privacy-watch in console session")?;
-        proc.survive_parent_exit()?;
-        return Ok(Watchdog::Service { proc, stdin });
-    }
-    Ok(Watchdog::User(Command::new(std::env::current_exe()?).creation_flags(0x08000000)
-        .arg("privacy-watch").arg(path).stdin(Stdio::piped())
-        .stdout(Stdio::null()).stderr(Stdio::null()).spawn()?))
 }
 
 #[cfg(test)]
 mod watchdog_tests {
     use super::*;
+
+    #[test]
+    fn recovery_retries_access_denied_and_waits_for_a_real_display() {
+        let dir = std::env::temp_dir().join(format!("rcy-retry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join(MARKER_NAME);
+        std::fs::write(&marker, MARKER_CONTENT).unwrap();
+        let mut elapsed = Duration::ZERO;
+        assert!(retry_restore(&marker, |d| elapsed += d, || 0, || false).is_err());
+        assert!(valid_marker(&marker));
+        assert!((Duration::from_secs(8)..=Duration::from_secs(10)).contains(&elapsed));
+        let mut codes = [5, 5, 0, 0].into_iter();
+        let mut outputs = [false, true].into_iter();
+        retry_restore(&marker, |_| {}, || codes.next().unwrap(), || outputs.next().unwrap()).unwrap();
+        assert!(!marker.exists());
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn sentinel_is_next_to_key_and_only_restored_on_success() {
@@ -318,15 +331,15 @@ mod watchdog_tests {
         assert_eq!(marker, dir.join("rcy-physical-active"));
         let other = dir.join("rcy-physical-active.bak");
         std::fs::write(&other, MARKER_CONTENT).unwrap();
-        restore_marker(&other, || panic!("unexpected file name")).unwrap();
+        retry_restore(&other, |_| unreachable!(), || unreachable!(), || false).unwrap();
         assert!(other.exists());
         std::fs::write(&marker, b"invalid").unwrap();
-        restore_marker(&marker, || panic!("unexpected marker content")).unwrap();
+        retry_restore(&marker, |_| unreachable!(), || unreachable!(), || false).unwrap();
         assert!(marker.exists());
         std::fs::write(&marker, MARKER_CONTENT).unwrap();
-        assert!(restore_marker(&marker, || 5).is_err());
+        assert!(retry_restore(&marker, |_| {}, || 5, || true).is_err());
         assert!(valid_marker(&marker));
-        restore_marker(&marker, || 0).unwrap();
+        retry_restore(&marker, |_| {}, || 0, || true).unwrap();
         assert!(!marker.exists());
         std::fs::remove_file(other).unwrap();
         std::fs::remove_dir(dir).unwrap();
@@ -471,15 +484,28 @@ impl PrivacyController {
         self.inner.vdisplay.as_ref().is_some_and(|vd| vd.is_physical_privacy_healthy())
     }
 
-    fn disable_physical_topology(&self) -> Result<()> {
-        if let Some(vd) = &self.inner.vdisplay {
-            vd.set_physical_privacy(false, "", "", vdisplay::DesiredSpec::default())?;
-            if vd.has_active_physical_output() {
-                let _ = std::fs::remove_file(sentinel(&self.inner.key_path));
-                if let Some(child) = self.inner.watchdog.lock().unwrap().take() {
-                    child.stop();
-                }
+    fn finish_watchdog(&self, restored: bool) {
+        if restored {
+            let marker = sentinel(&self.inner.key_path);
+            if valid_marker(&marker) {
+                let _ = std::fs::remove_file(marker);
             }
+        }
+        if let Some(child) = self.inner.watchdog.lock().unwrap().take() {
+            child.finish(restored);
+        }
+    }
+
+    fn disable_physical_topology(&self) -> Result<()> {
+        let Some(vd) = &self.inner.vdisplay else { return Ok(()) };
+        let result = vd.set_physical_privacy(false, "", "", vdisplay::DesiredSpec::default());
+        if valid_marker(&sentinel(&self.inner.key_path)) {
+            if result.is_err() || !vd.has_active_physical_output() {
+                vd.restore_database_output()?;
+            }
+            self.finish_watchdog(true);
+        } else {
+            result?;
         }
         Ok(())
     }
@@ -580,15 +606,19 @@ impl PrivacyController {
                     bail!("{}", tr("虚拟屏管理器不可用", "Virtual display manager unavailable"));
                 };
                 // Commit the marker before the first destructive topology change.
-                if vd.has_active_physical_output() {
+                if vd.query_physical_output()? {
                     let marker = sentinel(&self.inner.key_path);
                     let mut worker = self.inner.watchdog.lock().unwrap();
-                    if worker.as_mut().map(Watchdog::exited).transpose()?.unwrap_or(true) {
-                        *worker = Some(start_watchdog(&marker, self.inner.service)?);
+                    if worker.as_ref().map(|w| w.proc.exited()).transpose()?.unwrap_or(true) {
+                        let child = Watchdog::start(&marker)?;
+                        if let Err(e) = crate::store::write_atomic(&marker, MARKER_CONTENT) {
+                            child.finish(true);
+                            return Err(e);
+                        }
+                        *worker = Some(child);
                     }
-                    crate::store::write_atomic(&marker, MARKER_CONTENT)?;
                 }
-                vd.set_physical_privacy_with_restore(
+                let attached = vd.set_physical_privacy_with_restore(
                     true,
                     pid,
                     pname,
@@ -599,7 +629,12 @@ impl PrivacyController {
                         dpi_percent: s.dpi_percent,
                     },
                     restore_vdisplays,
-                )
+                );
+                if attached.is_err() && let Err(e) = self.disable_physical_topology() {
+                    log!("privacy: attach rollback failed, requesting watchdog recovery: {e:#}");
+                    self.finish_watchdog(false);
+                }
+                attached
             }),
             remove_physical: Box::new(|| self.disable_physical_topology()),
             start_overlay: Box::new(|svc| overlay::OverlayGuard::start(svc).map(OverlayHandle::Real)),
@@ -1162,7 +1197,12 @@ impl PrivacyController {
                 }
             }
         }
-        let Some(active) = self.inner.lease.lock().unwrap().take() else { return Ok(()) };
+        let active = self.inner.lease.lock().unwrap().take();
+        if !active.as_ref().is_some_and(|a| matches!(a.backend, PrivacyBackend::Physical)) {
+            let restored = self.inner.vdisplay.as_ref().is_some_and(|vd| vd.has_active_physical_output());
+            self.finish_watchdog(restored);
+        }
+        let Some(active) = active else { return Ok(()) };
         drop(active.input_blocker);
         match active.backend {
             PrivacyBackend::Overlay { mut guard } => guard.stop(),
@@ -1171,6 +1211,7 @@ impl PrivacyController {
                 // otherwise the replacement helper starts without the in-memory snapshot.
                 if let Err(e) = remove_physical() {
                     log!("privacy: shutdown cleanup for physical privacy failed: {e:#}");
+                    self.finish_watchdog(false);
                 }
             }
         }
