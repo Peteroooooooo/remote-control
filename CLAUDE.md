@@ -32,6 +32,21 @@
 - **Android 前台保活服务**：`apps/rc-android/app/src/main/java/com/rc/android/state/SessionService.kt`
 - **移动端引擎与桥接入口**：`crates/rc-mobile/src/engine.rs`、`crates/rc-android/src/lib.rs`、`crates/rc-ios/src/lib.rs`
 
+## rcY 扩展
+
+具体用法与分平台测试见 [rcY 开发指南](docs/RCY_MOD_GUIDE.md)。下表中桌面路径均相对 `apps/remote-control/src/`。
+
+| 功能 | 入口 |
+| --- | --- |
+| 配置、场景和托盘 | `rcy.rs`、`rcy/manager.rs`、`rcy/scenes.rs`、`node/request.rs`、`lobby/ui/rcy_panel.rs`、`lobby/tray.rs`、`mac/lobby_tray.rs` |
+| KVM 和 WSL | `node/hosting.rs`、`term/kvm/{mod,daemon,network,windows,mac}.rs`、`term/wsl.rs`、`term/client.rs`、`term_proc.rs` |
+| 文件与剪贴板 | `files/{browser,sync,sync_config,sync_index}.rs`、`clipsync.rs`、`clipboard.rs`、`mac/clipboard.rs` |
+| 隐私与显示 | `privacy/mod.rs`、`vdisplay/manager.rs`、`quality.rs`、`view/control.rs`，共用状态在 `crates/rc-viewer/src/display_memory.rs` |
+| 扩展协议 | `term/protocol.rs` 和 `crates/rc-proto/src/extensions.rs` 定义通道与 READY。旧端需要兼容处理 |
+| 更新与发布 | `release.rs`、`update.rs`、`.github/workflows/{rcy-ci,release,rc-relay-docker}.yml` |
+
+日常排查用 `remote-control kvm detect`、`remote-control kvm status`、`remote-control rcy-config --help`、`remote-control wsl-tunnel --help` 和 `remote-control sync --help`。`remote-control wsl-ssh-config laptop` 生成 SSH 配置。`rcy.json`、`rcy-sync.json` 和同步索引跟随当前设备密钥目录。调试时让测试配置使用单独的目录。
+
 ## 构建与测试命令
 
 **默认原则**：日常开发、改代码验证与本地真机调试**一律走最轻快的调试构建**（`cargo check` / `debug` / `assembleDebug`）。`release` 与 `android-dist` 开启了 `lto = "fat"` + `codegen-units = 1`，编译极慢，**仅在用户明确要求打包发布、发版或测试最终包体/极限性能时使用**。
@@ -39,13 +54,17 @@
 ### 日常调试（默认）
 
 ```bash
-# Windows：快速类型检查 / 单元测试 / 调试构建（在 tools/remote-control 目录下）
-cargo check -p remote-control
-cargo test -p rc-ident -p rc-proto -p rc-stream -p remote-control
-cargo build -p remote-control
+# 在仓库根目录运行
+cargo test --locked -p rc-ident -p rc-proto -p rc-stream
+cargo test --locked -p rc-mobile -p rc-viewer --lib
+cargo test --locked -p remote-control --no-default-features
+
+# Windows 或 macOS 的桌面调试构建
+cargo check --locked -p remote-control --tests
+cargo build --locked -p remote-control
 
 # Android：Rust 调试动态库（不加 --release / --profile）+ 调试 APK（跳过 R8 混淆）
-cargo ndk -t arm64-v8a -P 29 -o apps/rc-android/app/src/main/jniLibs build -p rc-android
+cargo ndk -t arm64-v8a -P 29 -o apps/rc-android/app/src/main/jniLibs build --locked -p rc-android
 gradle --no-daemon -p apps/rc-android :app:testDebugUnitTest
 gradle --no-daemon -p apps/rc-android :app:assembleDebug
 ```
@@ -58,5 +77,6 @@ cargo build --release -p remote-control
 
 # Android 发布动态库与 APK（发布时务必设置 RC_BUILD_VERSION）
 cargo ndk -t arm64-v8a -P 29 -o apps/rc-android/app/src/main/jniLibs build --profile android-dist -p rc-android
-RC_BUILD_VERSION=0.5.5 gradle --no-daemon -p apps/rc-android :app:assembleRelease
+RC_BUILD_VERSION=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "rc-android") | .version') \
+  gradle --no-daemon -p apps/rc-android :app:assembleRelease
 ```
