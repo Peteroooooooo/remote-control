@@ -114,7 +114,7 @@ impl PendingClip {
 }
 
 impl ViewerClipboard {
-    pub(crate) fn start(rt: tokio::runtime::Handle) -> Result<Self> {
+    pub(crate) fn start(rt: tokio::runtime::Handle, key: std::path::PathBuf) -> Result<Self> {
         let (tx, rx) = std::sync::mpsc::channel::<Option<(Connection, mpsc::UnboundedSender<Msg>, Arc<PendingClip>)>>();
         std::thread::Builder::new().name("viewer-clipboard".into()).spawn(crate::session_log::worker(move || {
             let _runtime = rt.enter();
@@ -126,7 +126,7 @@ impl ViewerClipboard {
                 match command {
                     Some((conn, tx, pending)) => {
                         let binding = sta.as_ref().filter(|_| conn.close_reason().is_none()).and_then(|sta|
-                            ClipSync::attach(&conn, tx, false, sta).map_err(|e| log!("clipboard sharing off: {e:#}")).ok());
+                            ClipSync::attach(&conn, tx, false, sta, &key).map_err(|e| log!("clipboard sharing off: {e:#}")).ok());
                         pending.complete(binding);
                     }
                     None => { if let Some(sta) = &sta { sta.disconnect(); } }
@@ -172,8 +172,9 @@ impl ClipSync {
         ctrl: mpsc::UnboundedSender<Msg>,
         host: bool,
         service: bool,
+        key: &std::path::Path,
     ) -> Result<Arc<ClipSync>> {
-        Self::attach(conn, ctrl, host, &SessionClipboard::new(service)?)
+        Self::attach(conn, ctrl, host, &SessionClipboard::new(service)?, key)
     }
 
     pub fn attach(
@@ -181,8 +182,10 @@ impl ClipSync {
         ctrl: mpsc::UnboundedSender<Msg>,
         host: bool,
         session: &SessionClipboard,
+        key: &std::path::Path,
     ) -> Result<Arc<ClipSync>> {
         let service = session.service;
+        let limit = (crate::rcy::Config::load(key)?.clipboard_mib << 20).min(MAX_TRANSFER);
         #[cfg(target_os = "linux")]
         let (changed_tx, changed_rx) = tokio::sync::watch::channel(Mutex::new(None));
         #[cfg(not(target_os = "linux"))]
@@ -193,8 +196,7 @@ impl ClipSync {
             file_worker: Mutex::new(AbortOnDrop(None)),
             #[cfg(win_mac_desktop)]
             rich: false.into(),
-            limit: crate::rcy::Config::load(&crate::net::default_key_path())
-                .map_or(MAX_TRANSFER, |c| MAX_TRANSFER.min(c.clipboard_mib << 20)),
+            limit,
             #[cfg(windows)]
             clip: session.sta.clone(),
             #[cfg(windows)]

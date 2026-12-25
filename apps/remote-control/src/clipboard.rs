@@ -52,7 +52,7 @@ pub const MAX_TEXT: usize = 16 << 20;
 /// Largest image sent: 40 megapixels (an 8K screenshot is 33).
 pub const MAX_PIXELS: u64 = 40_000_000;
 /// Largest transfer accepted, after PNG compression.
-pub const MAX_TRANSFER: usize = 64 << 20;
+pub const MAX_TRANSFER: usize = 256 << 20;
 
 pub const FORMAT_TEXT: u8 = 1;
 pub const FORMAT_PNG: u8 = 2;
@@ -599,7 +599,7 @@ fn write(hwnd: HWND, c: &Content) -> Result<()> {
             write_global(f,r.len()+1,|out| { out[..r.len()].copy_from_slice(r); out[r.len()] = 0; })
         }),
         Content::Text(t) => replace_clipboard(hwnd, false, || write_text(t)),
-        Content::Image(i) => replace_clipboard(hwnd, false, || write_dib(i)),
+        Content::Image(i) => copy_image(hwnd, i),
         Content::Remote(r) => {
             let obj = clipfiles::data_object(r.src.clone(), r.entries.clone());
             let mut tries = 0;

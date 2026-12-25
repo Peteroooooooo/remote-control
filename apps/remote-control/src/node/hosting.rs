@@ -210,6 +210,7 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, ep: iroh::Endpoint, conn: Con
         hello,
         sh.opts.pipe,
         sh.opts.service,
+        &sh.opts.key,
         peer_id,
         name.clone(),
         sh.vdisplay.clone(),

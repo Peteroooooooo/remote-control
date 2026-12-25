@@ -627,7 +627,7 @@ impl Active {
             #[cfg(target_os = "macos")]
             let cmd_as_ctrl = crate::store::Settings::load(&crate::store::settings_path(key)).cmd_as_ctrl;
             #[cfg(windows)]
-            let cmd_as_ctrl = { let _ = key; false };
+            let cmd_as_ctrl = false;
             let keys = key_mode(host_mac, cfg.smart_mac_keys, cmd_as_ctrl);
             let worker = std::thread::Builder::new()
                 .name("kvm-hook".into())
@@ -635,7 +635,9 @@ impl Active {
             (worker, None, Some(rx))
         };
         let (offers, outgoing) = mpsc::unbounded_channel();
-        let clip = ClipSync::start_clip(conn, offers, host, service).ok();
+        let clip = ClipSync::start_clip(conn, offers, host, service, key)
+            .inspect_err(|e| crate::log!("KVM clipboard sharing off: {e:#}"))
+            .ok();
         if peer_rtf && let Some(c) = &clip {
             c.on_offer(0);
         }

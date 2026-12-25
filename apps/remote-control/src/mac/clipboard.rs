@@ -36,7 +36,7 @@ use crate::{
 
 pub const MAX_TEXT: usize = 16 << 20;
 pub const MAX_PIXELS: u64 = 40_000_000;
-pub const MAX_TRANSFER: usize = 64 << 20;
+pub const MAX_TRANSFER: usize = 256 << 20;
 
 pub const FORMAT_TEXT: u8 = 1;
 pub const FORMAT_PNG: u8 = 2;
@@ -143,7 +143,7 @@ pub fn png_encode(img: &Image) -> Result<Vec<u8>> {
 }
 
 pub fn png_decode(data: &[u8]) -> Result<Image> {
-    let mut dec = png::Decoder::new(std::io::Cursor::new(data));
+    let mut dec = png::Decoder::new_with_limits(data, png::Limits { bytes: (MAX_PIXELS * 4) as usize });
     dec.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = dec.read_info()?;
     let info = reader.info();

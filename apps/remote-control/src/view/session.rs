@@ -417,7 +417,9 @@ pub(super) fn run_connected(
                 let playing = signal.clone();
                 audio = Some((signal, rt.spawn_blocking(crate::session_log::worker(move ||
                     crate::audio::wasapi::Player::run_with_reset(rx, playing)))));
-                clipboard = crate::clipsync::ViewerClipboard::start(rt.handle().clone())
+                clipboard = crate::clipsync::ViewerClipboard::start(
+                    rt.handle().clone(), a.key.clone().unwrap_or_else(crate::net::default_key_path),
+                )
                     .map_err(|e| log!("clipboard sharing off: {e:#}")).ok();
             }
             sh.hint.store(crate::proto::HINT_NONE, Ordering::SeqCst);

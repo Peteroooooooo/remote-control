@@ -384,6 +384,7 @@ pub async fn session(
     hello: Hello,
     cfg: PipeConfig,
     service: bool,
+    key: &std::path::Path,
     peer_id: String,
     peer_name: String,
     vdisplay: Option<VirtualDisplayManager>,
@@ -403,6 +404,7 @@ pub async fn session(
         hello,
         cfg,
         service,
+        key,
         peer_id.clone(),
         peer_name,
         vdisplay.clone(),
@@ -603,6 +605,7 @@ async fn stream(
     hello: Hello,
     cfg: PipeConfig,
     service: bool,
+    key: &std::path::Path,
     peer_id: String,
     peer_name: String,
     vdisplay: Option<VirtualDisplayManager>,
@@ -1199,7 +1202,7 @@ async fn stream(
         sh.win_watch_mode.store(crate::proto::WIN_WATCH_OFF, Ordering::Relaxed);
     }
     let clip = if shared_services && !read_only {
-        ClipSync::start_clip(conn, wtx.clone(), true, service)
+        ClipSync::start_clip(conn, wtx.clone(), true, service, key)
             .inspect_err(|e| log!("clipboard sharing off: {e:#}"))
             .ok()
     } else {
