@@ -20,7 +20,7 @@ use windows::{
             WindowsAndMessaging::{
                 AllowSetForegroundWindow, AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
                 DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, HICON,
-                IMAGE_ICON, IsIconic, IsWindowVisible, LR_DEFAULTCOLOR, LR_SHARED, LoadImageW, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW,
+                IMAGE_ICON, IsIconic, IsWindowVisible, LR_DEFAULTCOLOR, LR_SHARED, LoadImageW, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW,
                 PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON,
                 SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageTimeoutW, SetForegroundWindow,
                 ShowWindow, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE,
@@ -42,6 +42,7 @@ const CMD_RESTORE: usize = 3;
 const WM_BIND_BOSS: u32 = WM_APP + 3;
 const WM_TRAY_HINT: u32 = WM_APP + 4;
 const WM_TRAY_TEXT: u32 = WM_APP + 5;
+const WM_SCENE_CHANGED: u32 = WM_APP + 6;
 // Read by viewers spawned while the group is hidden.
 const BOSS_HIDDEN_PROP: PCWSTR = w!("remote-control.boss-hidden");
 use crate::hotkeys::{Action, Hotkey, Hotkeys, win};
@@ -188,7 +189,7 @@ pub fn hide() {
         }
     }
     if !TOLD.load(Ordering::SeqCst) {
-        post_balloon(WM_TRAY_HINT);
+        post_tray_message(WM_TRAY_HINT);
     }
 }
 
@@ -196,7 +197,7 @@ pub fn notify_text() {
     if window().is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() }) {
         return;
     }
-    post_balloon(WM_TRAY_TEXT);
+    post_tray_message(WM_TRAY_TEXT);
 }
 
 fn tray_visible() -> bool {
@@ -204,7 +205,7 @@ fn tray_visible() -> bool {
 }
 
 // Serialize balloon delivery with icon removal on the tray thread.
-fn post_balloon(msg: u32) {
+fn post_tray_message(msg: u32) {
     let icon = ICON.load(Ordering::SeqCst);
     if icon == 0 || !tray_visible() { return; }
     if let Err(e) = unsafe { PostMessageW(Some(HWND(icon as *mut _)), msg, WPARAM(0), LPARAM(0)) } {
@@ -282,7 +283,7 @@ fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
             nid.hIcon = HICON(icon.0);
         }
     }
-    let tip: Vec<u16> = "Remote Control".encode_utf16().collect();
+    let tip: Vec<u16> = crate::rcy::scene_summary().encode_utf16().take(nid.szTip.len() - 1).collect();
     nid.szTip[..tip.len()].copy_from_slice(&tip);
     nid
 }
@@ -307,6 +308,9 @@ fn update_icon(hwnd: HWND, present: bool) {
 fn menu(hwnd: HWND) {
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
+        let status = HSTRING::from(crate::rcy::scene_summary());
+        let _ = AppendMenuW(m, MF_STRING | MF_GRAYED, 0, &status);
+        let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         let open_label = HSTRING::from(crate::i18n::tr("打开", "Open"));
         let quit_label = HSTRING::from(crate::i18n::tr("退出", "Quit"));
         let _ = AppendMenuW(m, MF_STRING, CMD_OPEN, &open_label);
@@ -328,6 +332,11 @@ fn menu(hwnd: HWND) {
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_SCENE_CHANGED if tray_visible() => {
+            let mut data = icon_data(hwnd);
+            data.uFlags = NIF_TIP;
+            unsafe { let _ = Shell_NotifyIconW(NIM_MODIFY, &data); }
+        }
         WM_TRAY_HINT if tray_visible() && !TOLD.swap(true, Ordering::SeqCst) => notify(
             hwnd,
             crate::i18n::tr("Remote Control 还在运行", "Remote Control is still running"),
@@ -434,8 +443,9 @@ pub fn spawn(key: &Path, shown: impl Fn() + Send + Sync + 'static, quit: impl Fn
             if let Err(e) = register_boss(hwnd, boss_key) {
                 crate::log!("tray: register startup boss key: {e}");
             }
-            update_icon(hwnd, false);
             ICON.store(hwnd.0 as isize, Ordering::SeqCst);
+            crate::rcy::on_scene_change(|| post_tray_message(WM_SCENE_CHANGED));
+            update_icon(hwnd, false);
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                 let _ = TranslateMessage(&msg);

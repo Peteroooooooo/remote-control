@@ -73,9 +73,17 @@ Host rcy-{device}
 
 static ACTIVE_TUNNELS: AtomicUsize = AtomicUsize::new(0);
 
-#[allow(dead_code)] // Read by the status panel once integrated.
+#[cfg(any(test, win_mac_desktop))]
 pub(crate) fn active_tunnel_count() -> usize {
     ACTIVE_TUNNELS.load(Ordering::Relaxed)
+}
+
+#[cfg(win_mac_desktop)]
+fn report_scene() {
+    // A concurrent disconnect must not publish an older count after a new tunnel opens.
+    static REPORT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _report = REPORT.lock().unwrap();
+    crate::rcy::set_scene(crate::rcy::Scene::WslSsh, active_tunnel_count() > 0);
 }
 
 struct ActiveTunnel;
@@ -83,6 +91,8 @@ struct ActiveTunnel;
 impl ActiveTunnel {
     fn enter() -> Self {
         ACTIVE_TUNNELS.fetch_add(1, Ordering::Relaxed);
+        #[cfg(win_mac_desktop)]
+        report_scene();
         Self
     }
 }
@@ -90,6 +100,8 @@ impl ActiveTunnel {
 impl Drop for ActiveTunnel {
     fn drop(&mut self) {
         ACTIVE_TUNNELS.fetch_sub(1, Ordering::Relaxed);
+        #[cfg(win_mac_desktop)]
+        report_scene();
     }
 }
 
@@ -201,9 +213,10 @@ async fn proxy(
     result
 }
 
-// Advertised before READY so a client can fall back to raw direct SSH on
-// older hosts. Both ends strip DATA headers before passing bytes to SSH.
-pub(super) const FRAMED_SSH: &[u8] = b"rcy/wsl-frames/1";
+// Pooled OPEN requests this format. Echo the capability before READY so
+// clients can retry a raw direct connection to hosts without frame support.
+pub(super) const FRAMED_SSH_TEXT: &str = "rcy/wsl-frames/1";
+pub(super) const FRAMED_SSH: &[u8] = FRAMED_SSH_TEXT.as_bytes();
 
 async fn to_peer(mut read: impl AsyncRead + Unpin, mut send: impl AsyncWrite + Unpin, framed: bool) -> Result<()> {
     if framed {
@@ -253,7 +266,7 @@ async fn bridge(
 }
 
 #[cfg(not(windows))]
-pub async fn serve(_: SendStream, _: RecvStream, _: bool, _: &std::path::Path) -> Result<()> {
+pub async fn serve(_: SendStream, _: RecvStream, _: bool, _: &std::path::Path, _: bool) -> Result<()> {
     anyhow::bail!("WSL SSH requires a Windows host")
 }
 
@@ -341,10 +354,18 @@ async fn connect_sshd(cfg: &crate::rcy::Config, service: bool) -> Result<tokio::
 }
 
 #[cfg(windows)]
-pub async fn serve(mut send: SendStream, recv: RecvStream, service: bool, key: &std::path::Path) -> Result<()> {
+pub async fn serve(
+    mut send: SendStream,
+    mut recv: RecvStream,
+    service: bool,
+    key: &std::path::Path,
+    framed: bool,
+) -> Result<()> {
     use super::protocol::{ERROR, READY, write_frame};
     static LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
-    write_frame(&mut send, DATA, FRAMED_SSH).await?;
+    if framed {
+        write_frame(&mut send, DATA, FRAMED_SSH).await?;
+    }
     let _slot = LIMIT.try_acquire()?;
     let start = async {
         let cfg = crate::rcy::Config::load(key)?;
@@ -367,9 +388,9 @@ pub async fn serve(mut send: SendStream, recv: RecvStream, service: bool, key: &
         }
     };
     write_frame(&mut send, READY, rc_proto::extensions::WSL_READY).await?;
+    confirm_ssh_framing(&mut recv, framed, Duration::from_secs(30)).await?;
     let _active = ActiveTunnel::enter();
-    let mut recv = io::BufReader::new(recv);
-    if framed_ssh_requested(&mut recv).await? {
+    if framed {
         let (read, write) = socket.into_split();
         tokio::try_join!(to_peer(read, send, true), from_peer(recv, write, true))?;
     } else {
@@ -379,21 +400,18 @@ pub async fn serve(mut send: SendStream, recv: RecvStream, service: bool, key: &
     Ok(())
 }
 
-// A pooled client opts in with an empty DATA frame, even if the local TCP
-// client is waiting for the server banner. A raw SSH identification starts
-// with "SSH-", never DATA. Leave all raw bytes buffered for the SSH server.
+// OPEN fixes the wire format. Never read ahead on direct SSH, where the
+// client may be waiting for the server banner. A missing pooled confirmation
+// ends the stream instead of passing a frame header to sshd.
 #[cfg(any(windows, test))]
-async fn framed_ssh_requested(reader: &mut (impl io::AsyncBufRead + Unpin)) -> Result<bool> {
-    use tokio::io::AsyncBufReadExt;
-    if let Ok(result) = timeout(Duration::from_secs(3), reader.fill_buf()).await
-        && result?.first() == Some(&DATA)
-    {
-        let request = timeout(Duration::from_secs(3), read_frame_io(reader)).await??;
+async fn confirm_ssh_framing(reader: &mut (impl AsyncRead + Unpin), framed: bool, wait: Duration) -> Result<()> {
+    if framed {
+        let request = timeout(wait, read_frame_io(reader))
+            .await
+            .context("WSL SSH framing confirmation timed out")??;
         ensure!(request == Some((DATA, Vec::new())), "invalid WSL SSH framing request");
-        Ok(true)
-    } else {
-        Ok(false) // Legacy banner-first or direct client.
     }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -522,7 +540,7 @@ impl Reclaim {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::term::protocol::frame;
+    use crate::term::protocol::{READY, frame};
 
     fn utf16le(text: &str) -> Vec<u8> {
         text.encode_utf16().flat_map(u16::to_le_bytes).collect()
@@ -570,20 +588,50 @@ mod tests {
 
     #[tokio::test]
     async fn ssh_framing_preserves_raw_banner_and_requires_empty_opt_in() -> Result<()> {
+        let wait = Duration::from_secs(1);
         let banner = b"SSH-2.0-OpenSSH_9.9\r\n";
         let mut raw = &banner[..];
-        assert!(!framed_ssh_requested(&mut raw).await?);
+        confirm_ssh_framing(&mut raw, false, wait).await?;
         assert_eq!(raw, banner);
         let opt_in = [frame(DATA, &[]), frame(DATA, banner)].concat();
         let mut framed = opt_in.as_slice();
-        assert!(framed_ssh_requested(&mut framed).await?);
+        confirm_ssh_framing(&mut framed, true, wait).await?;
         assert_eq!(read_frame_io(&mut framed).await?, Some((DATA, banner.to_vec())));
-        assert!(framed_ssh_requested(&mut frame(DATA, b"bad").as_slice()).await.is_err());
+        for invalid in [vec![], vec![DATA, 0], frame(DATA, b"bad"), frame(READY, &[])] {
+            assert!(confirm_ssh_framing(&mut invalid.as_slice(), true, wait).await.is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ssh_framing_waits_for_late_confirmation_and_never_switches_to_raw() -> Result<()> {
+        let (mut recv, mut send) = io::duplex(64);
+        let wait = Duration::from_secs(10);
+        // A silent direct client must be able to receive the SSH server's banner immediately.
+        timeout(Duration::from_secs(1), confirm_ssh_framing(&mut recv, false, wait)).await??;
+        let err = confirm_ssh_framing(&mut recv, true, Duration::from_millis(10))
+            .await
+            .unwrap_err();
+        assert!(err.is::<tokio::time::error::Elapsed>());
+
+        // The old three-second probe would switch to raw before this DATA arrived.
+        let delayed = async {
+            tokio::time::sleep(Duration::from_millis(3100)).await;
+            write_frame_io(&mut send, DATA, &[]).await?;
+            write_frame_io(&mut send, DATA, b"SSH-2.0-test\r\n").await
+        };
+        tokio::try_join!(confirm_ssh_framing(&mut recv, true, wait), delayed)?;
+        assert_eq!(
+            read_frame_io(&mut recv).await?,
+            Some((DATA, b"SSH-2.0-test\r\n".to_vec()))
+        );
         Ok(())
     }
 
     #[tokio::test]
     async fn bridge_preserves_binary_data_half_close_and_remote_eof() -> Result<()> {
+        #[cfg(win_mac_desktop)]
+        use crate::rcy::{Scene, scene_active};
         for framed in [false, true] {
             let bytes = (0..CHUNK + 5).map(|i| i as u8).collect::<Vec<_>>();
             let (client, host) = io::duplex(1024);
@@ -595,6 +643,11 @@ mod tests {
                 from_peer(input, &mut request, framed).await?;
                 assert_eq!(request, bytes);
                 assert_eq!(active_tunnel_count(), 1);
+                let other = ActiveTunnel::enter();
+                assert_eq!(active_tunnel_count(), 2);
+                drop(other);
+                #[cfg(win_mac_desktop)]
+                assert!(scene_active(Scene::WslSsh));
                 to_peer(request.as_slice(), output, framed).await
             };
             timeout(Duration::from_secs(5), async {
@@ -603,6 +656,8 @@ mod tests {
             .await??;
             assert_eq!(reply, bytes);
             assert_eq!(active_tunnel_count(), 0);
+            #[cfg(win_mac_desktop)]
+            assert!(!scene_active(Scene::WslSsh));
 
             let (blocked, _open) = io::duplex(1);
             timeout(
@@ -611,6 +666,8 @@ mod tests {
             )
             .await??;
             assert_eq!(active_tunnel_count(), 0);
+            #[cfg(win_mac_desktop)]
+            assert!(!scene_active(Scene::WslSsh));
         }
         Ok(())
     }

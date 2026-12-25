@@ -223,6 +223,7 @@ fn game_mouse_chord_is_forwarded_on_mac() {
 }
 
 thread_local! {
+    static SMART_MAPPER: RefCell<crate::rcy::SmartMacMapper> = RefCell::default();
     static ROUTER: RefCell<KeyRouter> = RefCell::new(KeyRouter::default());
     static HOTKEYS: Cell<Hotkeys> = Cell::new(Hotkeys::default());
     static RESUME_CLICK: Cell<Option<u8>> = const { Cell::new(None) };
@@ -239,7 +240,6 @@ static SETTINGS: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::
 
 /// Local shortcuts use physical modifiers regardless of the PC command-key preference.
 pub fn init_keys(key: &std::path::Path) {
-    SMART_KEYS.store(crate::rcy::Config::load(key).unwrap_or_default().smart_mac_keys, Ordering::Relaxed);
     let _ = PROFILE.set(profile_id(key));
     let _ = SETTINGS.set(crate::store::settings_path(key));
     reload_hotkeys();
@@ -247,6 +247,10 @@ pub fn init_keys(key: &std::path::Path) {
 
 fn reload_hotkeys() {
     let Some(path) = SETTINGS.get() else { return };
+    match crate::rcy::Config::load(path) {
+        Ok(cfg) => SMART_KEYS.store(cfg.smart_mac_keys, Ordering::Release),
+        Err(e) => log!("rcY shortcuts: {e:#}"),
+    }
     match crate::store::Settings::try_load(path) {
         Ok(Some(settings)) => {
             CMD_AS_CTRL.store(settings.cmd_as_ctrl, Ordering::Relaxed);
@@ -273,16 +277,7 @@ fn set_cmd_as_ctrl(on: bool) -> Result<()> {
 fn key_scan(key: u16) -> Option<u16> {
     let scan = mac_to_scan(key)?;
     let host_mac = crate::quality::streaming().is_some_and(|(_, s)| s.host_mac);
-    // Use distinct left/right Ctrl slots for Command and Control so a
-    // physical Ctrl+C still interrupts the remote terminal.
-    if !host_mac && SMART_KEYS.load(Ordering::Relaxed) {
-        return Some(match scan {
-            0x1D | 0xE01D => 0xE01D,
-            0xE05B | 0xE05C => 0x1D,
-            other => other,
-        });
-    }
-    if host_mac || CMD_AS_CTRL.load(Ordering::Relaxed) {
+    if host_mac || (!SMART_KEYS.load(Ordering::Acquire) && CMD_AS_CTRL.load(Ordering::Relaxed)) {
         return Some(scan);
     }
     Some(match scan {
@@ -294,7 +289,26 @@ fn key_scan(key: u16) -> Option<u16> {
     })
 }
 
+fn emit_scan(scan: u16, down: bool) {
+    window::send_input(Msg::Key { scan, down });
+}
+
+fn send_scan(scan: u16, down: bool) {
+    if SMART_KEYS.load(Ordering::Acquire) && !crate::quality::host_mac() {
+        SMART_MAPPER.with_borrow_mut(|mapper| mapper.key(scan, down, emit_scan));
+    } else {
+        emit_scan(scan, down);
+    }
+}
+
+fn pointer_chord() {
+    // Only smart non-Mac sessions can have a deferred Command. Plain mouse
+    // movement must leave it pending for a possible keyboard shortcut.
+    SMART_MAPPER.with_borrow_mut(|mapper| mapper.command_as_win(emit_scan));
+}
+
 fn reset_keys() {
+    SMART_MAPPER.with_borrow_mut(|mapper| mapper.reset(emit_scan));
     ROUTER.with_borrow_mut(|router| {
         router.clear();
         router.reset_shortcuts();
@@ -418,7 +432,50 @@ fn to_stream(bounds: NSSize, p: NSPoint) -> (u16, u16) {
 
 static SCROLL: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
 
-pub(crate) static DROP_PEER: std::sync::OnceLock<iroh::EndpointId> = std::sync::OnceLock::new();
+// Preserve view/session.rs's .set(id) call while allowing every reconnect
+// to replace the destination. Never hold the lock across AppKit calls.
+pub(crate) struct DropPeer(std::sync::RwLock<Option<iroh::EndpointId>>);
+pub(crate) static DROP_PEER: DropPeer = DropPeer(std::sync::RwLock::new(None));
+
+impl DropPeer {
+    pub(crate) fn set(&self, peer: iroh::EndpointId) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = Some(peer);
+    }
+
+    fn get(&self) -> Option<iroh::EndpointId> {
+        *self.0.read().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+fn accept_drop(sender: &AnyObject) -> bool {
+    let Some(peer) = DROP_PEER.get() else { return false };
+    let pb: Retained<objc2_app_kit::NSPasteboard> = unsafe { msg_send![sender, draggingPasteboard] };
+    let Some(items) = pb.pasteboardItems() else { return false };
+    let mut paths = vec![];
+    for item in items.iter() {
+        if let Some(text) = item.stringForType(&NSString::from_str("public.file-url"))
+            && let Some(url) = objc2_foundation::NSURL::URLWithString(&text)
+            && url.isFileURL()
+            && let Some(path) = url.path()
+        {
+            paths.push(std::path::PathBuf::from(path.to_string()));
+        }
+    }
+    let Some(key) = SETTINGS.get() else { return false };
+    match crate::rcy::drop_files(peer, paths, key, |report| {
+        log!("rcY: {}", report.message);
+        if let Some(text) = report.copy {
+            dispatch2::DispatchQueue::main().exec_async(move || {
+                if let Err(e) = crate::clipboard::set_text(text) {
+                    log!("rcY: copy upload path failed: {e:#}");
+                }
+            });
+        }
+    }) {
+        Ok(()) => true,
+        Err(e) => { log!("rcY: cannot start upload: {e:#}"); false }
+    }
+}
 
 // ---- the picture view
 
@@ -439,21 +496,7 @@ define_class!(
 
         #[unsafe(method(performDragOperation:))]
         fn perform_drop(&self, sender: &AnyObject) -> bool {
-            // Early returns bypass define_class!'s conversion to Objective-C BOOL.
-            let Some(&peer) = DROP_PEER.get() else { return false.into() };
-            let pb: Retained<objc2_app_kit::NSPasteboard> = unsafe { msg_send![sender, draggingPasteboard] };
-            let Some(items) = pb.pasteboardItems() else { return false.into() };
-            let mut paths = vec![];
-            for item in items.iter() {
-                if let Some(text) = item.stringForType(&NSString::from_str("public.file-url"))
-                    && let Some(url) = objc2_foundation::NSURL::URLWithString(&text)
-                    && url.isFileURL()
-                    && let Some(path) = url.path()
-                {
-                    paths.push(std::path::PathBuf::from(path.to_string()));
-                }
-            }
-            crate::rcy::drop_files(peer, paths).is_ok()
+            accept_drop(sender)
         }
 
         #[unsafe(method(isFlipped))]
@@ -485,6 +528,7 @@ define_class!(
         fn perform_key_equivalent(&self, ev: &NSEvent) -> bool {
             let mods = local_mods(ev);
             if (mods.ctrl && mods.win || INPUT_RELEASED.load(Ordering::Acquire)) && custom_shortcut(ev).is_none() {
+                SMART_MAPPER.with_borrow_mut(crate::rcy::SmartMacMapper::local_shortcut);
                 false // Leave AppKit menu equivalents available.
             } else {
                 // ⌘ shortcuts go to the host, not to the menus.
@@ -506,31 +550,31 @@ define_class!(
             let Some(scan) = key_scan(key) else { return };
             if key == 0x39 {
                 // Caps Lock: one event per toggle.
-                window::send_input(Msg::Key { scan, down: true });
-                window::send_input(Msg::Key { scan, down: false });
+                send_scan(scan, true);
+                send_scan(scan, false);
             } else if let Some(down) = down {
-                window::send_input(Msg::Key { scan, down });
+                send_scan(scan, down);
             }
         }
 
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, ev: &NSEvent) {
-            self.pointer(ev);
+            self.pointer(ev, false);
         }
 
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, ev: &NSEvent) {
-            self.pointer(ev);
+            self.pointer(ev, true);
         }
 
         #[unsafe(method(rightMouseDragged:))]
         fn right_mouse_dragged(&self, ev: &NSEvent) {
-            self.pointer(ev);
+            self.pointer(ev, true);
         }
 
         #[unsafe(method(otherMouseDragged:))]
         fn other_mouse_dragged(&self, ev: &NSEvent) {
-            self.pointer(ev);
+            self.pointer(ev, true);
         }
 
         #[unsafe(method(mouseDown:))]
@@ -588,6 +632,9 @@ define_class!(
             acc.0 -= v;
             acc.1 -= h;
             drop(acc);
+            if v != 0.0 || h != 0.0 {
+                pointer_chord();
+            }
             if v != 0.0 {
                 window::send_input(Msg::Wheel { delta: v.clamp(-32000.0, 32000.0) as i16, horizontal: false });
             }
@@ -632,23 +679,27 @@ impl PictureView {
             }
         });
         if let Some(scan) = release && !INPUT_RELEASED.load(Ordering::Acquire) {
-            window::send_input(Msg::Key { scan, down: false });
+            send_scan(scan, false);
         }
         match route {
-            Route::Shortcut(action) => run_shortcut(action),
+            Route::Shortcut(action) => {
+                SMART_MAPPER.with_borrow_mut(crate::rcy::SmartMacMapper::local_shortcut);
+                run_shortcut(action);
+            }
             Route::Monitor(m) if !window::is_closed() => {
                 release_all();
                 window::pick_monitor(m);
             }
             Route::Remote { scan, down } if !INPUT_RELEASED.load(Ordering::Acquire) => {
-                window::send_input(Msg::Key { scan, down });
+                send_scan(scan, down);
             }
             _ => {}
         }
     }
 
-    fn pointer(&self, ev: &NSEvent) {
+    fn pointer(&self, ev: &NSEvent, with_button: bool) {
         if INPUT_RELEASED.load(Ordering::Acquire) { return; }
+        if with_button { pointer_chord(); }
         let p = self.convertPoint_fromView(ev.locationInWindow(), None);
         let (x, y) = to_stream(self.bounds().size, p);
         window::send_input(Msg::MouseMove { x, y });
@@ -669,7 +720,7 @@ impl PictureView {
             RESUME_CLICK.set(None);
             if !down { return; }
         }
-        self.pointer(ev);
+        self.pointer(ev, true);
         window::send_input(Msg::MouseButton { button, down });
     }
 }
@@ -1214,8 +1265,9 @@ define_class!(
                 item.setState(on(crate::quality::choice().sharp));
                 crate::quality::streaming().is_some_and(|(_, s)| s.can444)
             } else if action == Some(sel!(toggleCmdAsCtrl:)) {
-                item.setState(on(CMD_AS_CTRL.load(Ordering::Relaxed)));
-                true
+                let smart = SMART_KEYS.load(Ordering::Acquire);
+                item.setState(on(!smart && CMD_AS_CTRL.load(Ordering::Relaxed)));
+                !smart
             } else {
                 true
             }
@@ -1245,6 +1297,7 @@ define_class!(
             }
             release_all();
             reset_local_cursor();
+            *DROP_PEER.0.write().unwrap_or_else(|e| e.into_inner()) = None;
             CLOSED.store(true, Ordering::SeqCst);
             if let Some(s) = window::STATE.get() {
                 s.closed.store(true, Ordering::SeqCst);
@@ -1378,6 +1431,11 @@ define_class!(
             ));
             let keys = if crate::quality::host_mac() {
                 tr("⌘、⌃、⌥ 原样发送到另一台 Mac。", "⌘, ⌃ and ⌥ retain their meanings on the remote Mac.")
+            } else if SMART_KEYS.load(Ordering::Acquire) {
+                tr(
+                    "⌘ 搭配 C V X Z A F S W T R L N P Y 发送 Ctrl 快捷键。其余组合和单按 ⌘ 发送 Win。⌃ 保留 Ctrl。",
+                    "⌘ with C V X Z A F S W T R L N P Y sends Ctrl shortcuts. Other chords and a single ⌘ send Win. ⌃ stays Ctrl.",
+                )
             } else if CMD_AS_CTRL.load(Ordering::Relaxed) {
                 tr(
                     "⌃⌘⌫ 发送 Ctrl+Alt+Del；⌘ → Ctrl，⌃ → Win，⌥ → Alt。",

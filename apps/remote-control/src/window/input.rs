@@ -12,7 +12,7 @@ use windows::Win32::{
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, GetCapture, GetFocus, GetKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, ReleaseCapture,
             SetCapture, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON,
-            VK_LWIN, VK_MENU, VK_NUMLOCK, VK_PACKET, VK_RBUTTON, VK_RWIN, VK_SCROLL, VK_SHIFT,
+            VK_LWIN, VK_MENU, VK_NUMLOCK, VK_PACKET, VK_PROCESSKEY, VK_RBUTTON, VK_RWIN, VK_SCROLL, VK_SHIFT,
         },
         WindowsAndMessaging::*,
     },
@@ -49,6 +49,7 @@ struct UiInputState {
     hook: Option<HHOOK>,
     router: KeyRouter,
     pending_surrogate: Option<u16>,
+    ordinary_down: HashSet<u16>,
     ordinary_shortcuts: HashSet<u32>,
     /// Suppresses WM_CAPTURECHANGED when we call ReleaseCapture ourselves.
     releasing_capture: bool,
@@ -123,8 +124,10 @@ pub(super) fn clear_router() {
     {
         let mut ui = native_ctx.input.events.borrow_mut();
         ui.router.clear();
+        ui.ordinary_down.clear();
         ui.pending_surrogate = None;
-    };
+    }
+    if !hook_on() { super::proc::cancel_ime(picture()); }
 }
 
 static REMOTE_CAN_UNLOCK: AtomicBool = AtomicBool::new(false);
@@ -193,7 +196,7 @@ pub(super) fn active() -> bool {
     captured() && unsafe { GetForegroundWindow() } == hwnd()
 }
 
-fn hook_on() -> bool {
+pub(super) fn hook_on() -> bool {
     let native_ctx = crate::window::ui_ctx();
     native_ctx.input.events.borrow().hook.is_some()
 }
@@ -210,9 +213,23 @@ pub(super) fn should_release_mouse_capture(has_capture: bool, buttons_mask: usiz
 }
 
 pub(super) fn install_hook() {
-    static CAPTURE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*CAPTURE.get_or_init(|| crate::rcy::Config::load(&crate::net::default_key_path())
-        .unwrap_or_default().capture_system_keys) { return; }
+    let win = crate::window::current_instance();
+    let key = win.profile.identity.get().map(|(_, path)| path.clone())
+        .unwrap_or_else(crate::net::default_key_path);
+    let enabled = match crate::rcy::Config::load(&key) {
+        Ok(cfg) => cfg.capture_system_keys,
+        Err(e) => {
+            log!("rcY shortcuts: {e:#}");
+            return;
+        }
+    };
+    if !enabled {
+        if hook_on() {
+            release_remote_keys();
+            remove_hook();
+        }
+        return;
+    }
     let native_ctx = crate::window::ui_ctx();
     #[cfg(feature = "preview")]
     if crate::window::current_instance().preview_mode.load(Ordering::Relaxed) {
@@ -221,6 +238,10 @@ pub(super) fn install_hook() {
     if hook_on() || !active() || unsafe { GetFocus() } != picture() || !should_install_hook(captured(), fullscreen()) {
         return;
     }
+    if !native_ctx.input.events.borrow().ordinary_down.is_empty() {
+        release_remote_keys();
+    }
+    super::proc::cancel_ime(picture());
     let r = unsafe {
         GetModuleHandleW(None)
             .and_then(|m| SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), Some(m.into()), 0))
@@ -344,7 +365,13 @@ pub(super) fn release_on_focus_loss() {
     let native_ctx = crate::window::ui_ctx();
     game_mouse::stop("focus lost");
     if sibling_foreground_state(true).0 {
-        let held = native_ctx.input.events.borrow_mut().router.drain_remote();
+        let held = {
+            let mut events = native_ctx.input.events.borrow_mut();
+            let mut held = events.router.drain_remote();
+            held.extend(events.ordinary_down.drain());
+            held
+        };
+        if !hook_on() { super::proc::cancel_ime(picture()); }
         for scan in held {
             send(Msg::Key { scan, down: false });
         }
@@ -674,7 +701,7 @@ pub(super) fn key(wparam: WPARAM, lparam: LPARAM, pressed: bool) -> bool {
     if hook_on() {
         return true;
     }
-    if vk == u32::from(VK_PACKET.0) {
+    if vk == u32::from(VK_PROCESSKEY.0) || vk == u32::from(VK_PACKET.0) {
         return false;
     }
     let extra = unsafe { GetMessageExtraInfo().0 as usize };
@@ -703,6 +730,13 @@ pub(super) fn key(wparam: WPARAM, lparam: LPARAM, pressed: bool) -> bool {
     if scan == 0 {
         return true;
     }
+    let mut events = native_ctx.input.events.borrow_mut();
+    if pressed {
+        events.ordinary_down.insert(scan);
+    } else if !events.ordinary_down.remove(&scan) {
+        return false; // IME consumed the down, or focus changed.
+    }
+    drop(events);
     send(Msg::Key { scan, down: pressed });
     true
 }

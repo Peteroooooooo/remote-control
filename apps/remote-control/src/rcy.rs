@@ -27,6 +27,10 @@ pub struct Config {
     pub clipboard_mib: usize,
     pub smart_mac_keys: bool,
     pub capture_system_keys: bool,
+    #[serde(default = "default_drop_dir")]
+    pub drop_target_dir: String,
+    #[serde(default)]
+    pub drop_copy_remote_path: bool,
     pub sync_receive: bool,
     pub dorm_ssids: Vec<String>,
     pub dorm_gateway_macs: Vec<String>,
@@ -35,6 +39,10 @@ pub struct Config {
     pub kvm_edge: Edge,
     pub kvm_rtt_ms: f64,
 }
+fn default_drop_dir() -> String {
+    "Downloads".into()
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -52,6 +60,8 @@ impl Default for Config {
             match_display: false,
             dorm_ssids: vec![],
             dorm_gateway_macs: vec![],
+            drop_target_dir: default_drop_dir(),
+            drop_copy_remote_path: false,
             sync_receive: false,
             kvm_enabled: false,
             kvm_edge: Edge::Right,
@@ -73,14 +83,12 @@ impl Config {
     fn validate(&self) -> Result<()> {
         validate_distro(&self.wsl_distro)?;
         ensure!(
-            self.wsl_listen.ip().is_loopback(),
-            "local SSH forwarding requires loopback"
+            matches!(self.drop_target_dir.as_str(), "Downloads" | "Desktop"),
+            "drop target must be Downloads or Desktop"
         );
+        ensure!(self.wsl_listen.ip().is_loopback(), "local SSH forwarding requires loopback");
         for id in [&self.kvm_auto_peer, &self.wsl_tunnel_peer] {
-            ensure!(
-                id.is_empty() || id.parse::<iroh::EndpointId>().is_ok(),
-                "use the full paired device ID"
-            );
+            ensure!(id.is_empty() || id.parse::<iroh::EndpointId>().is_ok(), "use the full paired device ID");
         }
         ensure!(
             self.wsl_ssh_port != 0
@@ -101,7 +109,7 @@ impl Config {
         cfg.validate()?;
         Ok(cfg)
     }
-    fn save(&self, key: &Path) -> Result<()> {
+    pub(crate) fn save(&self, key: &Path) -> Result<()> {
         self.validate()?;
         let path = crate::store::settings_path(key).with_file_name("rcy.json");
         std::fs::create_dir_all(path.parent().unwrap())?;
@@ -137,83 +145,27 @@ pub fn kvm(action: Kvm) -> Result<()> {
     show(&cfg)
 }
 fn show(c: &Config) -> Result<()> {
-    println!(
-        "KVM policy: enabled={}, edge={:?}, direct RTT < {} ms",
-        c.kvm_enabled, c.kvm_edge, c.kvm_rtt_ms
-    );
+    println!("KVM policy: enabled={}, edge={:?}, direct RTT < {} ms", c.kvm_enabled, c.kvm_edge, c.kvm_rtt_ms);
     Ok(())
 }
 
-#[cfg(win_mac_desktop)]
-pub fn settings(ui: &mut egui::Ui, key: &Path) {
-    ui.collapsing("rcY", |ui| {
-        let id = ui.id().with(key);
-        let mut state = ui.data_mut(|d| d.get_temp::<(Config, String)>(id));
-        if state.is_none() {
-            match Config::load(key) {
-                Ok(c) => state = Some((c, String::new())),
-                Err(e) => {
-                    ui.label(e.to_string());
-                    return;
-                }
-            }
-        }
-        let (mut c, mut status) = state.unwrap();
-        #[cfg(windows)]
-        {
-            ui.checkbox(&mut c.wsl_ssh_enabled, "WSL SSH");
-            ui.horizontal(|ui| {
-                ui.label("WSL");
-                ui.text_edit_singleline(&mut c.wsl_distro);
-                ui.add(egui::DragValue::new(&mut c.wsl_ssh_port).range(1..=65535));
-            });
-            ui.checkbox(
-                &mut c.wsl_dedicated,
-                "Dedicated WSL distro: allow termination after idle (stops all processes)",
-            );
-            if c.wsl_dedicated {
-                ui.add(egui::DragValue::new(&mut c.wsl_idle_shutdown_secs).suffix(" s idle (0 = never)"));
-            }
-            ui.checkbox(&mut c.capture_system_keys, "Capture Windows shortcuts");
-        }
-        #[cfg(target_os = "macos")]
-        ui.checkbox(&mut c.smart_mac_keys, "Map Command shortcuts to Ctrl on Windows");
-        ui.checkbox(
-            &mut c.match_display,
-            "Use local display size, DPI and refresh rate on first connection",
-        );
-        ui.checkbox(&mut c.sync_receive, "Allow sync into Downloads/RemoteControl/Sync");
-        crate::files::sync::panel(ui);
-        ui.checkbox(&mut c.kvm_enabled, "Allow Dorm KVM");
-        ui.label("Start with the lobby (full paired device ID, blank disables)");
-        ui.horizontal(|ui| {
-            ui.label("KVM");
-            ui.text_edit_singleline(&mut c.kvm_auto_peer);
-        });
-        ui.horizontal(|ui| {
-            ui.label("WSL tunnel");
-            ui.text_edit_singleline(&mut c.wsl_tunnel_peer);
-        });
-        ui.horizontal(|ui| {
-            for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
-                ui.selectable_value(&mut c.kvm_edge, edge, format!("{edge:?}"));
-            }
-        });
-        ui.add(egui::Slider::new(&mut c.kvm_rtt_ms, 0.5..=30.).text("RTT (ms)"));
-        ui.add(egui::Slider::new(&mut c.clipboard_mib, 1..=256).text("Clipboard (MiB)"));
-        if ui.button("Save rcY").clicked() {
-            status = match c.save(key) {
-                Ok(()) => "Saved".into(),
-                Err(e) => e.to_string(),
-            };
-        }
-        if ui.button("Reload").clicked() {
-            ui.data_mut(|d| d.remove::<(Config, String)>(id));
-            return;
-        }
-        ui.label(&status);
-        ui.data_mut(|d| d.insert_temp(id, (c, status)));
-    });
+#[test]
+fn drop_config_is_backward_compatible_and_restricted() -> Result<()> {
+    let mut cfg: Config = serde_json::from_str(r#"{"smart_mac_keys":true}"#)?;
+    cfg.validate()?;
+    assert_eq!(cfg.drop_target_dir, "Downloads");
+    assert!(!cfg.drop_copy_remote_path);
+    cfg.drop_target_dir = "Desktop".into();
+    cfg.drop_copy_remote_path = true;
+    cfg.validate()?;
+    let saved: Config = serde_json::from_slice(&serde_json::to_vec(&cfg)?)?;
+    assert!(saved.drop_copy_remote_path);
+    assert_eq!(saved.drop_target_dir, "Desktop");
+    for invalid in ["", "desktop", "Documents", "../Desktop", "Downloads/foo", "/tmp"] {
+        cfg.drop_target_dir = invalid.into();
+        assert!(cfg.validate().is_err());
+    }
+    Ok(())
 }
 
 #[cfg(win_mac_desktop)]
@@ -247,57 +199,56 @@ pub fn rich(text: &str, rtf: &[u8]) -> (u8, Vec<u8>) {
 pub fn decode_rich(bytes: &[u8]) -> Result<crate::clipboard::Content> {
     ensure!(bytes.len() >= 4, "short rich clipboard");
     let n = u32::from_be_bytes(bytes[..4].try_into()?) as usize;
-    ensure!(
-        n <= crate::clipboard::MAX_TEXT && n <= bytes.len() - 4,
-        "bad text length"
-    );
+    ensure!(n <= crate::clipboard::MAX_TEXT && n <= bytes.len() - 4, "bad text length");
     let (text, rtf) = bytes[4..].split_at(n);
-    ensure!(
-        rtf.len() <= crate::clipboard::MAX_TEXT && rtf.starts_with(br"{\rtf"),
-        "invalid RTF"
-    );
-    Ok(crate::clipboard::Content::Rich(
-        String::from_utf8(text.to_vec())?,
-        rtf.to_vec(),
-    ))
+    ensure!(rtf.len() <= crate::clipboard::MAX_TEXT && rtf.starts_with(br"{\rtf"), "invalid RTF");
+    Ok(crate::clipboard::Content::Rich(String::from_utf8(text.to_vec())?, rtf.to_vec()))
 }
 
-/// The cp CLI uses its own process-wide signal and console handlers. Keep
-/// them out of the viewer and use a unique destination per dropped item.
 #[cfg(win_mac_desktop)]
-pub fn drop_files(peer: iroh::EndpointId, paths: Vec<std::path::PathBuf>) -> Result<()> {
-    use std::process::{Command, Stdio};
+pub(crate) struct DropReport {
+    pub message: String,
+    pub copy: Option<String>,
+}
+
+#[cfg(win_mac_desktop)]
+pub(crate) fn drop_files(
+    peer: iroh::EndpointId,
+    paths: Vec<std::path::PathBuf>,
+    key: &Path,
+    complete: impl FnOnce(DropReport) + Send + 'static,
+) -> Result<()> {
+    use crate::i18n::tr;
     ensure!(!paths.is_empty() && paths.len() <= 128, "invalid drop count");
-    let exe = std::env::current_exe()?;
-    std::thread::Builder::new().name("rcy-drop".into()).spawn(move || {
-        for path in paths {
-            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let mut nonce = [0u8; 8];
-            if getrandom::fill(&mut nonce).is_err() {
-                return;
+    let config = Config::load(key)?;
+    let dir = format!("~/{}", config.drop_target_dir);
+    std::thread::Builder::new().name("rcy-drop".into()).spawn(crate::session_log::log_worker(move || {
+        let mut saved = Vec::new();
+        let total = paths.len();
+        let run = || -> Result<()> {
+            let reply = crate::node::call("term-proxy")?;
+            let proxy = reply.strip_prefix("ok\t").ok_or_else(|| anyhow::anyhow!("terminal proxy unavailable"))?;
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+            for path in paths {
+                match rt.block_on(crate::files::browser::upload(proxy, peer, &dir, &path)) {
+                    Ok(remote) => saved.push(remote),
+                    Err(e) => crate::log!("rcY: upload {} failed: {e:#}", path.display()),
+                }
             }
-            let target = format!("{peer}:~/Downloads/rcY-{:016x}-{name}", u64::from_le_bytes(nonce));
-            let mut cmd = Command::new(&exe);
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x08000000);
-            }
-            let result = cmd
-                .arg("cp")
-                .arg("--")
-                .arg(&path)
-                .arg(&target)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .status();
-            if !result.is_ok_and(|s| s.success()) {
-                crate::log!("viewer: drop failed for {name}");
-            }
+            Ok(())
+        };
+        if let Err(e) = run() {
+            crate::log!("rcY: upload failed: {e:#}");
         }
-    })?;
+        let message = if saved.len() == total {
+            let target = if total == 1 { &saved[0] } else { &dir };
+            format!("{} {total} · {target}", tr("上传完成", "Uploaded"))
+        } else {
+            format!("{} {}/{total} · {dir}", tr("上传失败", "Failed uploads"), total - saved.len())
+        };
+        let copy = (config.drop_copy_remote_path && !saved.is_empty()).then(|| saved.join("\n"));
+        complete(DropReport { message, copy });
+    }))?;
     Ok(())
 }
 
@@ -317,6 +268,7 @@ pub fn autostart(key: &Path) {
             // never an authorization decision or a failed remote connection.
             for _ in 0..20 {
                 if crate::term::client::devices().is_ok_and(|peers| peers.iter().any(|p| p.0.to_string() == device)) {
+                    // Listeners and reconnect loops are idle until a session becomes active.
                     let result = if kvm {
                         crate::term::kvm::connect(&device, cfg)
                     } else {
@@ -332,6 +284,407 @@ pub fn autostart(key: &Path) {
             crate::log!("rcY startup: paired device unavailable");
         });
     }
+}
+
+/// PC set-1 input, after mapping the physical Command keys to Win and Control
+/// keys to Ctrl. AppKit's KeyRouter owns ordinary key-ups (including missing
+/// ones at the end of a Command chord). This mapper owns the two modifiers.
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Default)]
+pub(crate) struct SmartMacMapper {
+    command: u8,
+    control: u8,
+    other_modifiers: u8,
+    used: bool,
+    win_sent: bool,
+    ctrl_sent: bool,
+    shortcuts: Vec<u16>,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+impl SmartMacMapper {
+    const WIN: u16 = 0xe05b;
+    const CTRL: u16 = 0x1d;
+
+    fn shortcut(scan: u16) -> bool {
+        // C V X Z A F S W T R L N P Y
+        matches!(scan, 0x2e | 0x2f | 0x2d | 0x2c | 0x1e | 0x21 | 0x1f | 0x11 | 0x14 | 0x13 | 0x26 | 0x31 | 0x19 | 0x15)
+    }
+
+    fn ctrl(&mut self, send: &mut impl FnMut(u16, bool)) {
+        let down = self.control != 0 || !self.shortcuts.is_empty();
+        if down != self.ctrl_sent {
+            send(Self::CTRL, down);
+            self.ctrl_sent = down;
+        }
+    }
+
+    /// A local AppKit or viewer shortcut must not turn into a bare Win tap.
+    pub(crate) fn local_shortcut(&mut self) {
+        if self.command != 0 {
+            self.used = true;
+        }
+    }
+
+    // A click, drag or unlisted key resolves a deferred Command as Win.
+    // Keep physical Control held when ending a borrowed shortcut modifier.
+    pub(crate) fn command_as_win(&mut self, mut send: impl FnMut(u16, bool)) {
+        if self.command == 0 || self.win_sent {
+            return;
+        }
+        self.used = true;
+        self.shortcuts.clear();
+        self.ctrl(&mut send);
+        send(Self::WIN, true);
+        self.win_sent = true;
+    }
+
+    pub(crate) fn reset(&mut self, mut send: impl FnMut(u16, bool)) {
+        if self.win_sent {
+            send(Self::WIN, false);
+        }
+        if self.ctrl_sent {
+            send(Self::CTRL, false);
+        }
+        *self = Self::default();
+    }
+
+    pub(crate) fn key(&mut self, scan: u16, down: bool, mut send: impl FnMut(u16, bool)) {
+        let update = |mask: &mut u8, bit: u8| {
+            if down { *mask |= bit } else { *mask &= !bit }
+        };
+        match scan {
+            Self::WIN | 0xe05c => {
+                let held = self.command != 0;
+                update(&mut self.command, if scan == Self::WIN { 1 } else { 2 });
+                // Delay Win-down until the chord is known. A bare Win-up on
+                // an unused Win would otherwise open the Start menu on ⌘C.
+                if held && self.command == 0 {
+                    self.shortcuts.clear();
+                    self.ctrl(&mut send);
+                    if !self.used {
+                        send(Self::WIN, true);
+                    }
+                    if self.win_sent || !self.used {
+                        send(Self::WIN, false);
+                    }
+                    self.win_sent = false;
+                    self.used = false;
+                }
+                return;
+            }
+            Self::CTRL | 0xe01d => {
+                update(&mut self.control, if scan == Self::CTRL { 1 } else { 2 });
+                self.ctrl(&mut send);
+                return;
+            }
+            0x2a => update(&mut self.other_modifiers, 1),
+            0x36 => update(&mut self.other_modifiers, 2),
+            0x38 => update(&mut self.other_modifiers, 4),
+            0xe038 => update(&mut self.other_modifiers, 8),
+            _ => {}
+        }
+        if !down {
+            send(scan, false);
+            self.shortcuts.retain(|&k| k != scan);
+            self.ctrl(&mut send);
+            return;
+        }
+        if self.command != 0 && self.control == 0 && self.other_modifiers == 0 && Self::shortcut(scan) {
+            self.used = true;
+            if self.win_sent {
+                send(Self::WIN, false);
+                self.win_sent = false;
+            }
+            if !self.shortcuts.contains(&scan) {
+                self.shortcuts.push(scan);
+            }
+            self.ctrl(&mut send);
+        } else {
+            self.command_as_win(&mut send);
+        }
+        send(scan, true);
+    }
+}
+
+#[cfg(test)]
+mod smart_mac_tests {
+    use super::SmartMacMapper;
+    const CMD: u16 = 0xe05b;
+    const CTRL: u16 = 0x1d;
+    const C: u16 = 0x2e;
+    const D: u16 = 0x20;
+
+    fn events(keys: &[(u16, bool)]) -> Vec<(u16, bool)> {
+        let mut mapper = SmartMacMapper::default();
+        let mut out = Vec::new();
+        for &(key, down) in keys {
+            mapper.key(key, down, |k, d| out.push((k, d)));
+        }
+        mapper.reset(|k, d| out.push((k, d)));
+        out
+    }
+
+    #[test]
+    fn command_c_and_all_listed_chords_borrow_left_control() {
+        for k in [C, 0x2f, 0x2d, 0x2c, 0x1e, 0x21, 0x1f, 0x11, 0x14, 0x13, 0x26, 0x31, 0x19, 0x15] {
+            assert_eq!(
+                events(&[(CMD, true), (k, true), (k, false), (CMD, false)]),
+                [(CTRL, true), (k, true), (k, false), (CTRL, false)]
+            );
+        }
+    }
+
+    #[test]
+    fn physical_control_is_native_and_survives_borrowed_control() {
+        let keys = [(CTRL, true), (C, true), (C, false), (CTRL, false)];
+        assert_eq!(events(&keys), keys);
+        assert_eq!(
+            events(&[
+                (CMD, true),
+                (C, true),
+                (0xe01d, true),
+                (C, false),
+                (CMD, false),
+                (D, true),
+                (D, false),
+                (0xe01d, false)
+            ]),
+            [(CTRL, true), (C, true), (C, false), (D, true), (D, false), (CTRL, false)]
+        );
+    }
+
+    #[test]
+    fn command_tap_and_unlisted_chords_keep_win() {
+        let tap = [(CMD, true), (CMD, false)];
+        assert_eq!(events(&tap), tap);
+        for k in [D, 0x12, 0x0f] {
+            let chord = [(CMD, true), (k, true), (k, false), (CMD, false)];
+            assert_eq!(events(&chord), chord);
+        }
+        let shifted = [(CMD, true), (0x2a, true), (0x1f, true), (0x1f, false), (0x2a, false), (CMD, false)];
+        assert_eq!(events(&shifted), shifted);
+    }
+
+    #[test]
+    fn command_click_resolves_before_the_button_and_does_not_tap_on_release() {
+        let mut mapper = SmartMacMapper::default();
+        let mut out = vec![];
+        mapper.key(CMD, true, |k, d| out.push((k, d)));
+        assert!(out.is_empty());
+        mapper.command_as_win(|k, d| out.push((k, d)));
+        assert_eq!(out, [(CMD, true)]);
+        // A drag and its button-up must not synthesize extra Win presses.
+        mapper.command_as_win(|k, d| out.push((k, d)));
+        mapper.command_as_win(|k, d| out.push((k, d)));
+        mapper.key(CMD, false, |k, d| out.push((k, d)));
+        mapper.command_as_win(|k, d| out.push((k, d)));
+        assert_eq!(out, [(CMD, true), (CMD, false)]);
+    }
+
+    #[test]
+    fn command_pointer_chord_preserves_physical_control_and_resets_on_focus_loss() {
+        let mut mapper = SmartMacMapper::default();
+        let mut out = vec![];
+        let mut send = |k, d| out.push((k, d));
+        mapper.key(CMD, true, &mut send);
+        mapper.key(C, true, &mut send);
+        mapper.key(CTRL, true, &mut send);
+        mapper.command_as_win(&mut send);
+        mapper.key(C, false, &mut send);
+        mapper.reset(&mut send);
+        mapper.key(CMD, false, &mut send);
+        assert_eq!(
+            out,
+            [(CTRL, true), (C, true), (CMD, true), (C, false), (CMD, false), (CTRL, false)]
+        );
+    }
+
+    #[test]
+    fn alternating_and_repeated_chords_balance_modifiers() {
+        assert_eq!(
+            events(&[
+                (CMD, true),
+                (C, true),
+                (C, true),
+                (C, false),
+                (D, true),
+                (D, false),
+                (C, true),
+                (C, false),
+                (CMD, false)
+            ]),
+            [
+                (CTRL, true),
+                (C, true),
+                (C, true),
+                (C, false),
+                (CTRL, false),
+                (CMD, true),
+                (D, true),
+                (D, false),
+                (CMD, false),
+                (CTRL, true),
+                (C, true),
+                (C, false),
+                (CTRL, false)
+            ]
+        );
+    }
+
+    #[test]
+    fn swallowed_shortcuts_and_two_command_keys_do_not_leak_win() {
+        let mut mapper = SmartMacMapper::default();
+        let mut out = vec![];
+        let mut send = |scan, down| out.push((scan, down));
+        mapper.key(CMD, true, &mut send);
+        mapper.local_shortcut();
+        mapper.key(CMD, false, &mut send);
+        mapper.key(CMD, true, &mut send);
+        mapper.key(0xe05c, true, &mut send);
+        mapper.key(CMD, false, &mut send);
+        mapper.key(C, true, &mut send);
+        mapper.key(C, false, &mut send);
+        mapper.key(0xe05c, false, &mut send);
+        mapper.reset(&mut send);
+        assert_eq!(out, [(CTRL, true), (C, true), (C, false), (CTRL, false)]);
+    }
+
+    #[test]
+    fn focus_reset_releases_modifiers_without_tapping_pending_win() {
+        assert!(events(&[(CMD, true)]).is_empty());
+        assert_eq!(events(&[(CMD, true), (C, true)]), [(CTRL, true), (C, true), (CTRL, false)]);
+        assert_eq!(events(&[(CMD, true), (D, true)]), [(CMD, true), (D, true), (CMD, false)]);
+        assert_eq!(events(&[(CMD, true), (C, true), (CMD, false)]), [(CTRL, true), (C, true), (CTRL, false)]);
+    }
+}
+
+/// Process-local signals, reported at lifecycle edges only. A scene may have
+/// several concurrent sessions as well as a long-running policy owner.
+#[cfg(any(win_mac_desktop, test))]
+#[derive(Clone, Copy)]
+pub(crate) enum Scene {
+    DormKvm,
+    RemoteDesktop,
+    WslSsh,
+    FileSync,
+}
+
+#[cfg(any(win_mac_desktop, test))]
+#[derive(Default)]
+struct RuntimeStatus {
+    reported: u8,
+    sessions: [usize; 4],
+}
+
+#[cfg(any(win_mac_desktop, test))]
+impl RuntimeStatus {
+    fn active(&self, scene: Scene) -> bool {
+        self.reported & (1 << scene as u8) != 0 || self.sessions[scene as usize] != 0
+    }
+
+    fn summary(&self) -> String {
+        use crate::i18n::tr;
+        let mut labels = Vec::new();
+        for (scene, label) in [
+            (Scene::DormKvm, tr("宿舍双机 KVM", "Dorm KVM")),
+            (Scene::RemoteDesktop, tr("远程桌面", "Remote desktop")),
+            (Scene::WslSsh, tr("WSL SSH 隧道", "WSL SSH tunnel")),
+            (Scene::FileSync, tr("目录同步", "Folder sync")),
+        ] {
+            if self.active(scene) {
+                labels.push(label);
+            }
+        }
+        // Standby is derived: it can never coexist with another scene.
+        if labels.is_empty() {
+            labels.push(tr("在线待机", "Online · Idle"));
+        }
+        format!("rcY · {}", labels.join(" · "))
+    }
+}
+
+#[cfg(win_mac_desktop)]
+static STATUS: std::sync::Mutex<RuntimeStatus> = std::sync::Mutex::new(RuntimeStatus { reported: 0, sessions: [0; 4] });
+#[cfg(win_mac_desktop)]
+static ON_CHANGE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+#[cfg(win_mac_desktop)]
+pub(crate) fn on_scene_change(notify: fn()) {
+    let _ = ON_CHANGE.set(notify);
+}
+
+#[cfg(win_mac_desktop)]
+pub(crate) fn scene_summary() -> String {
+    STATUS.lock().unwrap().summary()
+}
+
+#[cfg(all(test, win_mac_desktop))]
+pub(crate) fn scene_active(scene: Scene) -> bool {
+    STATUS.lock().unwrap().active(scene)
+}
+
+#[cfg(win_mac_desktop)]
+fn update_scene(scene: Scene, change: impl FnOnce(&mut RuntimeStatus)) {
+    let mut state = STATUS.lock().unwrap();
+    let before = state.active(scene);
+    change(&mut state);
+    let changed = before != state.active(scene);
+    drop(state);
+    if changed && let Some(notify) = ON_CHANGE.get() {
+        notify();
+    }
+}
+
+#[cfg(win_mac_desktop)]
+pub(crate) fn set_scene(scene: Scene, active: bool) {
+    update_scene(scene, |state| {
+        let bit = 1 << scene as u8;
+        if active {
+            state.reported |= bit;
+        } else {
+            state.reported &= !bit;
+        }
+    });
+}
+
+#[cfg(win_mac_desktop)]
+pub(crate) struct SceneGuard(Scene);
+
+#[cfg(win_mac_desktop)]
+impl SceneGuard {
+    pub(crate) fn enter(scene: Scene) -> Self {
+        update_scene(scene, |state| state.sessions[scene as usize] += 1);
+        Self(scene)
+    }
+}
+
+#[cfg(win_mac_desktop)]
+impl Drop for SceneGuard {
+    fn drop(&mut self) {
+        update_scene(self.0, |state| state.sessions[self.0 as usize] -= 1);
+    }
+}
+
+#[test]
+fn concurrent_scenes_return_to_standby_only_when_all_end() {
+    let mut status = RuntimeStatus::default();
+    let idle = status.summary();
+    assert!(matches!(idle.as_str(), "rcY · 在线待机" | "rcY · Online · Idle"));
+    status.reported = 1 << Scene::RemoteDesktop as u8;
+    let desktop = status.summary();
+    assert_ne!(desktop, idle);
+    status.sessions[Scene::WslSsh as usize] = 2;
+    assert_ne!(status.summary(), desktop);
+    status.sessions[Scene::WslSsh as usize] -= 1;
+    status.reported = 0;
+    assert_ne!(status.summary(), idle);
+    status.reported = 1 << Scene::WslSsh as u8;
+    let tunnel = status.summary();
+    status.sessions[Scene::WslSsh as usize] -= 1;
+    assert_eq!(status.summary(), tunnel);
+    status.reported = 0;
+    assert_eq!(status.summary(), idle);
 }
 
 #[cfg(test)]
@@ -352,6 +705,8 @@ mod tests {
             wsl_distro: "Ubuntu_24.04-LTS".into(),
             dorm_ssids: vec!["宿舍".into()],
             clipboard_mib: 256,
+            drop_target_dir: "Desktop".into(),
+            drop_copy_remote_path: true,
             kvm_rtt_ms: 30.0,
             ..Config::default()
         };

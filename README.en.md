@@ -22,6 +22,8 @@
   </picture>
 </div>
 
+See the [rcY guide (Chinese)](docs/RCY_MOD_GUIDE.md) for Dorm KVM, WSL SSH, drag and drop, and one-way folder sync. The download links above point to upstream builds.
+
 > [!IMPORTANT]
 > **Updating & Compatibility**: Major releases are **not guaranteed to stay backward-compatible**. When upgrading across major versions, please **update all Windows / macOS / Linux desktops, Android / iOS devices, and self-hosted `rc-relay` servers together** — mixing old and new versions may cause connection failures or mid-session disconnects.
 

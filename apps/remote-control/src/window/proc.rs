@@ -8,7 +8,7 @@ use windows::Win32::{
     },
     UI::{
         HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
-        Input::KeyboardAndMouse::{GetCapture, SetFocus, VK_ESCAPE},
+        Input::KeyboardAndMouse::{GetCapture, GetFocus, SetFocus, VK_ESCAPE, VK_PROCESSKEY},
         WindowsAndMessaging::*,
     },
 };
@@ -88,6 +88,45 @@ fn paint_preview_desktop(hwnd: HWND) {
 
 pub(super) unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     crate::window::dispatch_ui(hwnd, msg, wparam, lparam, picture_proc_message)
+}
+
+// The windows crate's IME feature is optional. Keep this small IMM32
+// boundary local to the viewer and always release the borrowed input context.
+const GCS_RESULTSTR: u32 = 0x800;
+#[link(name = "imm32")]
+unsafe extern "system" {
+    fn ImmGetContext(hwnd: HWND) -> isize;
+    fn ImmReleaseContext(hwnd: HWND, context: isize) -> i32;
+    fn ImmGetCompositionStringW(context: isize, index: u32, buf: *mut u16, bytes: u32) -> i32;
+    fn ImmNotifyIME(context: isize, action: u32, index: u32, value: u32) -> i32;
+}
+
+fn with_ime<T>(hwnd: HWND, f: impl FnOnce(isize) -> T) -> Option<T> {
+    if hwnd.is_invalid() { return None; }
+    let context = unsafe { ImmGetContext(hwnd) };
+    if context == 0 { return None; }
+    let result = f(context);
+    unsafe { ImmReleaseContext(hwnd, context); }
+    Some(result)
+}
+
+pub(super) fn cancel_ime(hwnd: HWND) {
+    const NI_COMPOSITIONSTR: u32 = 0x15;
+    const CPS_CANCEL: u32 = 4;
+    with_ime(hwnd, |context| unsafe {
+        ImmNotifyIME(context, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+    });
+}
+
+fn ime_commit(hwnd: HWND) -> Option<String> {
+    with_ime(hwnd, |context| unsafe {
+        let n = ImmGetCompositionStringW(context, GCS_RESULTSTR, std::ptr::null_mut(), 0);
+        if !(2..=65536).contains(&n) || n % 2 != 0 { return None; }
+        let mut utf16 = vec![0; n as usize / 2];
+        let read = ImmGetCompositionStringW(context, GCS_RESULTSTR, utf16.as_mut_ptr(), n as u32);
+        if read != n { return None; }
+        String::from_utf16(&utf16).ok()
+    })?
 }
 
 unsafe fn picture_proc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -176,6 +215,14 @@ unsafe fn picture_proc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 send(Msg::Wheel { delta, horizontal: msg == WM_MOUSEHWHEEL });
             }
         }
+        WM_IME_COMPOSITION if lparam.0 as u32 & GCS_RESULTSTR != 0
+            && !super::input::hook_on() && active() && unsafe { GetFocus() } == hwnd
+            && !crate::toolbar::wants_keyboard() && !crate::toolbar::has_popup()
+            && !crate::toolbar::has_modal_popup() =>
+        {
+            if let Some(text) = ime_commit(hwnd) { send(Msg::TextInput { text }); }
+            return LRESULT(0);
+        }
         WM_CHAR => {
             if crate::toolbar::wants_keyboard() {
                 if let Some(ch) = char::from_u32(wparam.0 as u32) {
@@ -202,6 +249,12 @@ unsafe fn picture_proc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
             }
             if !key(wparam, lparam, matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN)) {
+                // The viewer loop translates only toolbar input. IMM needs
+                // TranslateMessage for keys consumed by the local IME.
+                if wparam.0 == VK_PROCESSKEY.0 as usize && active() {
+                    let event = MSG { hwnd, message: msg, wParam: wparam, lParam: lparam, ..Default::default() };
+                    unsafe { let _ = TranslateMessage(&event); }
+                }
                 return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
             }
         }
@@ -349,7 +402,16 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARA
     crate::window::dispatch_ui(hwnd, msg, wparam, lparam, wndproc_message)
 }
 
-fn dropped_files(wparam: WPARAM) {
+const WM_DROP_COMPLETE: u32 = WM_APP + 10;
+
+// A posted message is just a wake-up. No raw pointers in window messages,
+// and the worker never touches thread-local notice/clipboard state.
+thread_local! {
+    static DROPS: (std::sync::mpsc::Sender<crate::rcy::DropReport>,
+        std::sync::mpsc::Receiver<crate::rcy::DropReport>) = std::sync::mpsc::channel();
+}
+
+fn dropped_files(hwnd: HWND, wparam: WPARAM) {
     use windows::Win32::UI::Shell::{HDROP, DragQueryFileW, DragFinish};
     use std::os::windows::ffi::OsStringExt;
     let drop = HDROP(wparam.0 as *mut _);
@@ -368,10 +430,24 @@ fn dropped_files(wparam: WPARAM) {
     unsafe { DragFinish(drop); }
     let win = super::current_instance();
     let Some(&peer) = win.drop_peer.get() else { return };
-    let message = if crate::rcy::drop_files(peer,paths).is_ok() {
-        "Sending to Downloads"
-    } else { "Cannot start file transfer" };
-    super::notice::show("rcY",message,std::time::Duration::from_secs(3));
+    let sender = DROPS.with(|(tx, _)| tx.clone());
+    let raw = hwnd.0 as isize;
+    let key = win.profile.identity.get().map(|(_, path)| path.clone())
+        .unwrap_or_else(crate::net::default_key_path);
+    let result = crate::rcy::drop_files(peer, paths, &key, move |report| {
+        crate::log!("rcY: {}", report.message);
+        if sender.send(report).is_ok() {
+            unsafe { let _ = PostMessageW(Some(HWND(raw as _)), WM_DROP_COMPLETE, WPARAM(0), LPARAM(0)); }
+        }
+    });
+    let message = match result {
+        Ok(_) => crate::i18n::tr("正在上传…", "Uploading…"),
+        Err(e) => {
+            crate::log!("rcY: cannot start upload: {e:#}");
+            crate::i18n::tr("无法开始上传", "Cannot start upload")
+        }
+    };
+    super::notice::show("rcY", message, std::time::Duration::from_secs(3));
 }
 
 unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -465,6 +541,7 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
         m if m != 0 && m == super::hotkey_win::wm_reload_hotkeys() => {
             if win.profile.identity.get().map(|p| p.0) == Some(lparam.0 as usize) {
                 super::reload_hotkeys();
+                if unsafe { GetFocus() } == picture() { install_hook(); }
             }
         }
         m if m != 0 && m == super::hotkey_win::wm_boss_set() => {
@@ -473,9 +550,29 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
                 super::sync_boss_window(hwnd, wparam.0 != 0);
             }
         }
-        WM_DROPFILES => { dropped_files(wparam); return LRESULT(0); }
+        WM_DROPFILES => { dropped_files(hwnd, wparam); return LRESULT(0); }
+        WM_DROP_COMPLETE => {
+            DROPS.with(|(_, rx)| {
+                for mut report in rx.try_iter() {
+                    if let Some(text) = report.copy && let Err(e) = crate::clipboard::set_text(hwnd, text) {
+                        crate::log!("rcY: copy upload path failed: {e:#}");
+                        report.message.push_str(crate::i18n::tr(" · 未复制路径", " · Path not copied"));
+                    }
+                    super::notice::show("rcY", &report.message, std::time::Duration::from_secs(5));
+                }
+            });
+            return LRESULT(0);
+        }
         WM_SHOWWINDOW => {
-            unsafe { windows::Win32::UI::Shell::DragAcceptFiles(hwnd,true); }
+            const WM_COPYGLOBALDATA: u32 = 0x0049;
+            unsafe {
+                windows::Win32::UI::Shell::DragAcceptFiles(hwnd, true);
+                for id in [WM_DROPFILES, WM_COPYDATA, WM_COPYGLOBALDATA] {
+                    if let Err(e) = ChangeWindowMessageFilterEx(hwnd, id, MSGFLT_ALLOW, None) {
+                        crate::log!("rcY: drop filter {id:#x}: {e}");
+                    }
+                }
+            }
             super::invalidate_absolute_position();
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
