@@ -1216,6 +1216,7 @@ async fn kvm_requires_a_saved_grant_and_never_takes_the_desktop_slot() -> Result
     let mut opts = test_options();
     opts.key = dir.join("device.key");
     opts.lan = false;
+    opts.manage_vdisplays = false;
     let node = Node::start(opts).await?;
     let endpoint = || Endpoint::builder(Minimal).relay_mode(RelayMode::Disabled)
         .clear_ip_transports().bind_addr("127.0.0.1:0").unwrap();
