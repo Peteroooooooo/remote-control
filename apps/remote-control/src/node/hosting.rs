@@ -8,6 +8,10 @@ type HostingToken = Arc<std::sync::atomic::AtomicBool>;
 
 impl Shared {
     pub(super) fn disconnect_hosted_device(&self, st: std::sync::MutexGuard<'_, St>, id: EndpointId) {
+        #[cfg(win_mac_desktop)]
+        if let Some((peer, conn)) = &st.kvm && *peer == id {
+            conn.close(net::CLOSE_DISCONNECTED.into(), b"permission revoked");
+        }
         if !st.hosting.as_ref().is_some_and(|h| h.id == id) { return; }
         self.disconnect_hosting(st, Some(id));
     }
@@ -15,6 +19,10 @@ impl Shared {
     // Admission and file registration also hold st. Cut only the current slot
     // and file transfers before reopening admission; never wait for privacy here.
     pub(super) fn disconnect_hosting(&self, mut st: std::sync::MutexGuard<'_, St>, peer: Option<EndpointId>) {
+        #[cfg(win_mac_desktop)]
+        if peer.is_none() && let Some((_, conn)) = &st.kvm {
+            conn.close(net::CLOSE_DISCONNECTED.into(), b"disconnected locally");
+        }
         if let Some(h) = st.hosting.take() {
             h.cut.store(true, std::sync::atomic::Ordering::SeqCst);
         }
@@ -1164,6 +1172,114 @@ async fn admit_terminal(
     admit_inner(sh, device, conn, send, &term::frame(term::WAITING, &[]), Access::terminal(open.what), false).await
 }
 
+#[cfg(win_mac_desktop)]
+struct KvmUse<'a>(&'a Shared, usize);
+
+#[cfg(win_mac_desktop)]
+impl Drop for KvmUse<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.st.lock().unwrap();
+        if st.kvm.as_ref().is_some_and(|(_, conn)| conn.stable_id() == self.1) {
+            st.kvm = None;
+        }
+        drop(st);
+        self.0.changed();
+    }
+}
+
+#[cfg(win_mac_desktop)]
+fn admit_kvm<'a>(sh: &'a Shared, device: EndpointId, conn: &Connection) -> Result<KvmUse<'a>, u32> {
+    // The proof was checked by serve_term. Recheck the saved grant under
+    // the same lock as revoke, without acquiring a desktop/terminal use.
+    let mut st = sh.st.lock().unwrap();
+    #[cfg(windows)]
+    check_update_handoff(&sh.pending_update)?;
+    check_access(&st, &device, Access::Shell, desktop_unlocked)?;
+    if sh.is_stopped() || conn.close_reason().is_some() { return Err(net::CLOSE_STOPPED); }
+    if st.kvm.is_some() { return Err(net::CLOSE_BUSY); }
+    st.kvm = Some((device, conn.clone()));
+    drop(st);
+    sh.changed();
+    Ok(KvmUse(sh, conn.stable_id()))
+}
+
+#[cfg(all(test, win_mac_desktop))]
+#[tokio::test]
+async fn kvm_requires_a_saved_grant_and_never_takes_the_desktop_slot() -> Result<()> {
+    use iroh::{EndpointAddr, RelayMode, endpoint::presets::Minimal};
+    let dir = super::handoff_tests::temp_dir("kvm-admission");
+    std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n")?;
+    let mut opts = test_options();
+    opts.key = dir.join("device.key");
+    opts.lan = false;
+    let node = Node::start(opts).await?;
+    let endpoint = || Endpoint::builder(Minimal).relay_mode(RelayMode::Disabled)
+        .clear_ip_transports().bind_addr("127.0.0.1:0").unwrap();
+    let server = endpoint().alpns(vec![term::ALPN.to_vec()]).bind().await?;
+    let client = endpoint().bind().await?;
+    let addr = EndpointAddr::new(server.id()).with_ip_addr(server.bound_sockets()[0]);
+    let (out, incoming) = tokio::join!(client.connect(addr, term::ALPN), async {
+        server.accept().await.unwrap().await
+    });
+    let (_out, incoming) = (out?, incoming?);
+    let id = client.id();
+    assert!(matches!(admit_kvm(&node.sh, id, &incoming), Err(net::CLOSE_NOT_MET)));
+    {
+        let mut st = node.sh.st.lock().unwrap();
+        st.settings.lock_control = true;
+        st.store.add(id).auto_accept = false;
+    }
+    assert!(matches!(admit_kvm(&node.sh, id, &incoming), Err(net::CLOSE_LOCKED)));
+    node.sh.st.lock().unwrap().store.get_mut(&id).unwrap().auto_accept = true;
+    let guard = admit_kvm(&node.sh, id, &incoming).unwrap();
+    assert!(matches!(admit_kvm(&node.sh, id, &incoming), Err(net::CLOSE_BUSY)));
+    {
+        let st = node.sh.st.lock().unwrap();
+        assert!(st.hosting.is_none());
+        assert_eq!(st.active_terms, 0);
+        node.sh.disconnect_hosted_device(st, id);
+    }
+    assert!(incoming.close_reason().is_some());
+    drop(guard);
+    assert!(node.sh.st.lock().unwrap().kvm.is_none());
+    client.close().await;
+    server.close().await;
+    node.stop().await;
+    drop(node);
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+#[cfg(win_mac_desktop)]
+async fn serve_kvm(
+    sh: &Shared, device: EndpointId, conn: &Connection,
+    send: iroh::endpoint::SendStream, recv: iroh::endpoint::RecvStream, os: &str,
+) {
+    let _guard = match admit_kvm(sh, device, conn) {
+        Ok(guard) => guard,
+        Err(code) => return conn.close(code.into(), b"KVM refused"),
+    };
+    log!("KVM admitted for {}", device.fmt_short());
+    let serving = term::kvm::serve(device, conn, send, recv, &sh.opts.key, sh.opts.service, os);
+    tokio::pin!(serving);
+    // Settings changes and screen locks can occur without a disconnect.
+    // Close the connection, then let the session release input and join its workers.
+    let result = loop {
+        tokio::select! {
+            result = &mut serving => break result,
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                let check = check_access(&sh.st.lock().unwrap(), &device, Access::Shell, desktop_unlocked);
+                if sh.is_stopped() || check.is_err() {
+                    conn.close(check.err().unwrap_or(net::CLOSE_STOPPED).into(), b"KVM access ended");
+                    break serving.await;
+                }
+            }
+        }
+    };
+    conn.close(0u32.into(), b"KVM ended");
+    if let Err(e) = result { log!("KVM for {}: {e:#}", device.fmt_short()); }
+}
+
 /// A shell, command or copy (`term`): supports both single-stream v1 clients and
 /// pooled multi-stream v2 clients reusing one QUIC connection.
 pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
@@ -1185,6 +1301,10 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
             return conn.close(net::CLOSE_NOT_MET.into(), b"bad proof");
         }
     };
+    #[cfg(win_mac_desktop)]
+    if open.what == term::What::KvmInput {
+        return serve_kvm(&sh, device, &conn, send, recv, &open.text).await;
+    }
     let (name, _, token, _) =
         match admit_terminal(&sh, device, &conn, &mut send, &open).await {
             Ok(a) => a,
@@ -1263,27 +1383,6 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
             append_agent_audit(&sh.opts.key, device, &name, &open, &r, started.elapsed().as_millis() as u64);
         });
     };
-
-    #[cfg(win_mac_desktop)]
-    if open.what == term::What::KvmInput {
-        active.store(1, std::sync::atomic::Ordering::SeqCst);
-        let guard = HostingUseGuard { sh: sh.clone(), active, token, linger: false };
-        {
-            let st = sh.st.lock().unwrap();
-            if !can_register(&st, device, &guard.token) {
-                conn.close(net::CLOSE_DISCONNECTED.into(), b"permission revoked");
-                return;
-            }
-            host::track(&conn);
-        }
-        sh.changed();
-        let result = term::kvm::serve(device, &conn, send, recv, &sh.opts.key, sh.opts.service, &open.text).await;
-        conn.close(0u32.into(), b"KVM ended");
-        drop(guard);
-        host::untrack(&conn, &sh.privacy).await;
-        if let Err(e) = result { log!("KVM for {name}: {e:#}"); }
-        return;
-    }
 
     // `admit_inner` already acquired the first hosting use for `open`.
     spawn_stream(sh.clone(), conn.clone(), open, send, recv, name, token, active.clone());

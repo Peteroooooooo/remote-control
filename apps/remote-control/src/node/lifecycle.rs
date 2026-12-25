@@ -286,6 +286,8 @@ impl Node {
             pending_enrolls,
             asking: None,
             hosting: None,
+            #[cfg(win_mac_desktop)]
+            kvm: None,
             active_terms: 0,
             lobby_seen,
             lobby_window: None,

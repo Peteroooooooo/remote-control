@@ -387,6 +387,33 @@ pub(super) struct DirectConnection {
     proof: String,
 }
 
+#[cfg(win_mac_desktop)]
+pub(super) async fn kvm_candidates(id: iroh::EndpointId) -> Result<Vec<std::net::SocketAddr>> {
+    tokio::task::spawn_blocking(move || {
+        let mut addrs = Vec::new();
+        if let Ok(hint) = ask(&format!("dial-live-lan\t{id}")) && let Ok(addr) = hint.parse() {
+            addrs.push(addr);
+        }
+        let plan = ask(&format!("dial\t{id}"))?;
+        for addr in plan.split('\t').next().unwrap_or_default().split(',').filter_map(|s| s.parse().ok()) {
+            if !addrs.contains(&addr) { addrs.push(addr); }
+        }
+        Ok(addrs)
+    }).await?
+}
+
+#[cfg(win_mac_desktop)]
+pub(super) async fn kvm_direct(id: iroh::EndpointId, open: Open, addrs: &[std::net::SocketAddr]) -> Result<Session> {
+    anyhow::ensure!(!addrs.is_empty(), "no direct KVM route");
+    let key = iroh::SecretKey::generate();
+    let public = key.public();
+    let proof = tokio::task::spawn_blocking(move || ask(&format!("proof\t{public}"))).await??;
+    // No public, device or private relay fallback for a LAN-only session.
+    let ips = addrs.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
+    let connection = dial_plan(id, key, proof, format!("{ips}\t\t\t0")).await?;
+    open_direct(connection, open).await
+}
+
 pub(super) async fn dial(id: iroh::EndpointId) -> Result<DirectConnection> {
     let key = iroh::SecretKey::generate();
     let dial = ask(&format!("dial\t{id}"))?;

@@ -236,6 +236,9 @@ struct St {
     /// The confirmation popup is up, for this device.
     asking: Option<String>,
     hosting: Option<Hosting>,
+    /// Separate, single incoming KVM connection. It grants no other stream.
+    #[cfg(win_mac_desktop)]
+    kvm: Option<(EndpointId, Connection)>,
     /// Admitted terminal streams, excluding pooled connections and idle LINGER.
     active_terms: usize,
     /// Service mode: when the lobby last asked for a snapshot.

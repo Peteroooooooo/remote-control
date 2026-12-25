@@ -555,8 +555,6 @@ pub async fn serve(
     service: bool,
     client_os: &str,
 ) -> Result<()> {
-    static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-    let _slot = SLOT.try_acquire()?;
     if !Config::load(key)?.kvm_enabled {
         conn.close(crate::net::CLOSE_DENIED.into(), b"KVM disabled");
         return Ok(());
