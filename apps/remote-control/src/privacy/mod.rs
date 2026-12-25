@@ -372,7 +372,7 @@ impl PrivacyController {
             log!("privacy: removing stale legacy recovery file {}", legacy.display());
             let _ = std::fs::remove_file(&legacy);
         }
-        Self {
+        let controller = Self {
             inner: Arc::new(Inner {
                 watchdog: Mutex::new(None),
                 key_path,
@@ -386,7 +386,22 @@ impl PrivacyController {
                 scheduler: Mutex::new(SchedulerState::default()),
                 scheduler_cv: Condvar::new(),
             }),
+        };
+        if let Some(vd) = &controller.inner.vdisplay {
+            let weak = Arc::downgrade(&controller.inner);
+            vd.on_driver_loss(Arc::new(move || {
+                let Some(inner) = weak.upgrade() else { return };
+                let ctrl = PrivacyController { inner };
+                let Ok(_op) = ctrl.inner.op_lock.try_lock() else { return };
+                if !ctrl.is_physical_active() { return; }
+                log!("privacy: driver keepalive lost, restoring physical desktop");
+                if let Err(e) = ctrl.disable_locked_with(true, || ctrl.disable_physical_topology(), lock_workstation_and_wait) {
+                    log!("privacy: driver loss recovery failed: {e:#}");
+                    ctrl.emergency_release_locked();
+                }
+            }));
         }
+        controller
     }
 
     pub fn capabilities(&self) -> PrivacyCapabilities {
@@ -1341,6 +1356,16 @@ impl PrivacyController {
         }
     }
 
+    /// A dead driver or an exhausted disconnect deadline must never strand
+    /// the local user behind an input hook, even if Windows cannot confirm a lock.
+    fn emergency_release_locked(&self) {
+        if let Err(e) = self.disable_locked_with(false, || self.disable_physical_topology(), |_, _| false) {
+            log!("privacy: topology still unavailable, handing off to recovery watchdog: {e:#}");
+            drop(self.inner.lease.lock().unwrap().take());
+            self.finish_watchdog(false);
+        }
+    }
+
     fn execute_scheduled(&self, action: ScheduledAction) {
         match action {
             ScheduledAction::PrivacyDisconnect { lease_id, owner_peer_id, retries_left } => {
@@ -1351,6 +1376,10 @@ impl PrivacyController {
                         && !crate::host::peer_has_primary(&owner_peer_id);
                     if still_matches && let Err(e) = self.disable_locked_with(true, || self.disable_physical_topology(), lock_workstation_and_wait) {
                         log!("privacy: disconnect lock/unmask failed (lease={lease_id}, retries_left={retries_left}): {e:#}");
+                        if retries_left == 0 {
+                            log!("privacy: WARNING: disconnect recovery exhausted for lease {lease_id}; releasing local input and restoring displays");
+                            self.emergency_release_locked();
+                        }
                         retries_left > 0
                     } else {
                         false
