@@ -1118,7 +1118,6 @@ pub fn run(args: Args) -> Result<()> {
 // No supervisor thread. Only an explicit Start or Sync now owns a runtime.
 static TASKS: Mutex<Vec<(String, Arc<Control>)>> = Mutex::new(Vec::new());
 
-#[allow(dead_code)] // Read by the scene status panel after integration.
 pub(crate) fn active_sync_count() -> usize {
     TASKS
         .lock()
@@ -1126,6 +1125,13 @@ pub(crate) fn active_sync_count() -> usize {
         .iter()
         .filter(|(_, c)| c.status.lock().unwrap().running)
         .count()
+}
+
+fn report_scene() {
+    // Publish concurrent worker starts and exits in snapshot order, outside TASKS/status locks.
+    static REPORT: Mutex<()> = Mutex::new(());
+    let _report = REPORT.lock().unwrap();
+    crate::rcy::set_scene(crate::rcy::Scene::FileSync, active_sync_count() > 0);
 }
 
 fn task_control(id: &str) -> Arc<Control> {
@@ -1138,43 +1144,53 @@ fn task_control(id: &str) -> Arc<Control> {
     control
 }
 
-fn start_task(task: &config::Task, once: bool, ctx: egui::Context) -> Result<()> {
-    let args = task.args(once)?;
-    let id = task.id.clone();
-    let control = {
+// The worker closure owns this guard even if the OS fails to spawn its thread.
+struct RunningTask {
+    control: Arc<Control>,
+    ctx: egui::Context,
+}
+
+impl RunningTask {
+    fn begin(id: &str, watch: bool, ctx: egui::Context) -> Result<Self> {
         let mut tasks = TASKS.lock().unwrap();
         let control = Arc::new(Control::default());
-        if let Some((_, old)) = tasks.iter_mut().find(|(key, _)| key == &id) {
+        if let Some((_, old)) = tasks.iter_mut().find(|(key, _)| key == id) {
             let previous = old.status.lock().unwrap().clone();
             ensure!(!previous.running, "already running");
             *control.status.lock().unwrap() = previous;
             *old = control.clone();
         } else {
-            tasks.push((id.clone(), control.clone()));
+            tasks.push((id.into(), control.clone()));
         }
         {
             let mut status = control.status.lock().unwrap();
             status.running = true;
-            status.watching = args.watch;
+            status.watching = watch;
             status.error.clear();
         }
-        control
-    };
-    let worker = control.clone();
-    let spawn = std::thread::Builder::new().name("folder-sync".into()).spawn(move || {
-        let result = execute(args, &id, &worker, Some(&ctx));
-        let mut status = worker.status.lock().unwrap();
-        status.running = false;
-        if let Err(e) = result {
-            status.error = format!("{e:#}");
-        }
-        drop(status);
-        ctx.request_repaint();
-    });
-    if let Err(e) = spawn {
-        control.status.lock().unwrap().running = false;
-        return Err(e.into());
+        drop(tasks);
+        report_scene();
+        Ok(Self { control, ctx })
     }
+}
+
+impl Drop for RunningTask {
+    fn drop(&mut self) {
+        self.control.status.lock().unwrap().running = false;
+        report_scene();
+        self.ctx.request_repaint();
+    }
+}
+
+fn start_task(task: &config::Task, once: bool, ctx: egui::Context) -> Result<()> {
+    let args = task.args(once)?;
+    let id = task.id.clone();
+    let worker = RunningTask::begin(&id, args.watch, ctx)?;
+    std::thread::Builder::new().name("folder-sync".into()).spawn(move || {
+        if let Err(e) = execute(args, &id, &worker.control, Some(&worker.ctx)) {
+            worker.control.status.lock().unwrap().error = format!("{e:#}");
+        }
+    })?;
     Ok(())
 }
 
@@ -1457,6 +1473,28 @@ pub fn panel(ui: &mut egui::Ui) {
 #[cfg(all(test, win_mac_desktop))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_scene_tracks_workers_and_independent_host_sessions() -> Result<()> {
+        use crate::rcy::{Scene, SceneGuard, scene_active};
+        let ctx = egui::Context::default();
+        let first = RunningTask::begin("watch", true, ctx.clone())?;
+        assert!(scene_active(Scene::FileSync));
+        assert!(RunningTask::begin("watch", false, ctx.clone()).is_err());
+        let second = RunningTask::begin("once", false, ctx)?;
+        assert_eq!(active_sync_count(), 2);
+        drop(first);
+        assert_eq!(active_sync_count(), 1);
+        assert!(scene_active(Scene::FileSync));
+        let host = SceneGuard::enter(Scene::FileSync);
+        drop(second);
+        assert_eq!(active_sync_count(), 0);
+        assert!(scene_active(Scene::FileSync));
+        drop(host);
+        assert!(!scene_active(Scene::FileSync));
+        TASKS.lock().unwrap().retain(|(id, _)| id != "watch" && id != "once");
+        Ok(())
+    }
 
     pub(super) struct TestDir(pub PathBuf);
 

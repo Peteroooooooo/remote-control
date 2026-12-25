@@ -73,9 +73,17 @@ Host rcy-{device}
 
 static ACTIVE_TUNNELS: AtomicUsize = AtomicUsize::new(0);
 
-#[allow(dead_code)] // Read by the status panel once integrated.
+#[cfg(any(test, win_mac_desktop))]
 pub(crate) fn active_tunnel_count() -> usize {
     ACTIVE_TUNNELS.load(Ordering::Relaxed)
+}
+
+#[cfg(win_mac_desktop)]
+fn report_scene() {
+    // A concurrent disconnect must not publish an older count after a new tunnel opens.
+    static REPORT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _report = REPORT.lock().unwrap();
+    crate::rcy::set_scene(crate::rcy::Scene::WslSsh, active_tunnel_count() > 0);
 }
 
 struct ActiveTunnel;
@@ -83,6 +91,8 @@ struct ActiveTunnel;
 impl ActiveTunnel {
     fn enter() -> Self {
         ACTIVE_TUNNELS.fetch_add(1, Ordering::Relaxed);
+        #[cfg(win_mac_desktop)]
+        report_scene();
         Self
     }
 }
@@ -90,6 +100,8 @@ impl ActiveTunnel {
 impl Drop for ActiveTunnel {
     fn drop(&mut self) {
         ACTIVE_TUNNELS.fetch_sub(1, Ordering::Relaxed);
+        #[cfg(win_mac_desktop)]
+        report_scene();
     }
 }
 
@@ -584,6 +596,8 @@ mod tests {
 
     #[tokio::test]
     async fn bridge_preserves_binary_data_half_close_and_remote_eof() -> Result<()> {
+        #[cfg(win_mac_desktop)]
+        use crate::rcy::{Scene, scene_active};
         for framed in [false, true] {
             let bytes = (0..CHUNK + 5).map(|i| i as u8).collect::<Vec<_>>();
             let (client, host) = io::duplex(1024);
@@ -595,6 +609,11 @@ mod tests {
                 from_peer(input, &mut request, framed).await?;
                 assert_eq!(request, bytes);
                 assert_eq!(active_tunnel_count(), 1);
+                let other = ActiveTunnel::enter();
+                assert_eq!(active_tunnel_count(), 2);
+                drop(other);
+                #[cfg(win_mac_desktop)]
+                assert!(scene_active(Scene::WslSsh));
                 to_peer(request.as_slice(), output, framed).await
             };
             timeout(Duration::from_secs(5), async {
@@ -603,6 +622,8 @@ mod tests {
             .await??;
             assert_eq!(reply, bytes);
             assert_eq!(active_tunnel_count(), 0);
+            #[cfg(win_mac_desktop)]
+            assert!(!scene_active(Scene::WslSsh));
 
             let (blocked, _open) = io::duplex(1);
             timeout(
@@ -611,6 +632,8 @@ mod tests {
             )
             .await??;
             assert_eq!(active_tunnel_count(), 0);
+            #[cfg(win_mac_desktop)]
+            assert!(!scene_active(Scene::WslSsh));
         }
         Ok(())
     }

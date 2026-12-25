@@ -26,6 +26,7 @@ pub(crate) enum RuntimePhase {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RuntimeSnapshot {
     pub phase: RuntimePhase,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub peer: Option<String>,
 }
 
@@ -33,7 +34,6 @@ pub(crate) struct RuntimeSnapshot {
 // Each registration owns a distinct Arc, even for the same paired device.
 static RUNTIMES: Mutex<Vec<(Arc<str>, RuntimePhase)>> = Mutex::new(Vec::new());
 
-#[allow(dead_code)] // Read by the tray/lobby once integrated.
 pub(crate) fn status_snapshot() -> RuntimeSnapshot {
     let runtimes = RUNTIMES.lock().unwrap();
     let current = runtimes.iter().max_by_key(|(_, phase)| match phase {
@@ -49,6 +49,16 @@ pub(crate) fn status_snapshot() -> RuntimeSnapshot {
     })
 }
 
+fn report_scene() {
+    // Serialize snapshot + publication so a slower caller can't restore a stale phase.
+    static REPORT: Mutex<()> = Mutex::new(());
+    let _report = REPORT.lock().unwrap();
+    crate::rcy::set_scene(
+        crate::rcy::Scene::DormKvm,
+        status_snapshot().phase == RuntimePhase::DormKvm,
+    );
+}
+
 pub(super) struct Runtime {
     pub(super) id: EndpointId,
     peer: Arc<str>,
@@ -62,6 +72,7 @@ impl Runtime {
         let peer: Arc<str> = id.to_string().into();
         let phase = RuntimePhase::Standby;
         RUNTIMES.lock().unwrap().push((peer.clone(), phase));
+        report_scene();
         Self {
             id,
             peer,
@@ -85,6 +96,8 @@ impl Runtime {
         if let Some(entry) = runtimes.iter_mut().find(|(peer, _)| Arc::ptr_eq(peer, &self.peer)) {
             entry.1 = phase;
         }
+        drop(runtimes);
+        report_scene();
     }
 }
 
@@ -94,6 +107,7 @@ impl Drop for Runtime {
             .lock()
             .unwrap()
             .retain(|(peer, _)| !Arc::ptr_eq(peer, &self.peer));
+        report_scene();
     }
 }
 
@@ -227,20 +241,32 @@ mod tests {
 
     #[test]
     fn kvm_snapshot_keeps_the_other_session_when_one_stops() {
+        use crate::rcy::{Scene, scene_active};
         let id = iroh::SecretKey::generate().public();
         let mut controller = Runtime::new(id);
         controller.set(RuntimePhase::Reconnecting);
         {
             let mut host = Runtime::new(id);
             assert_eq!(status_snapshot().phase, RuntimePhase::Standby);
+            assert!(!scene_active(Scene::DormKvm));
             host.set(RuntimePhase::DormKvm);
             assert_eq!(status_snapshot().peer, Some(id.to_string()));
             assert_eq!(status_snapshot().phase, RuntimePhase::DormKvm);
+            assert!(scene_active(Scene::DormKvm));
             host.set(RuntimePhase::PausedByDesktop);
             assert_eq!(status_snapshot().phase, RuntimePhase::PausedByDesktop);
+            assert!(!scene_active(Scene::DormKvm));
         }
         assert_eq!(status_snapshot().phase, RuntimePhase::Reconnecting);
+        assert!(!scene_active(Scene::DormKvm));
+        controller.set(RuntimePhase::DormKvm);
+        {
+            let mut host = Runtime::new(id);
+            host.set(RuntimePhase::DormKvm);
+        }
+        assert!(scene_active(Scene::DormKvm));
         drop(controller);
+        assert!(!scene_active(Scene::DormKvm));
         assert_eq!(status_snapshot().phase, RuntimePhase::Stopped);
         assert_eq!(status_snapshot().peer, None);
     }

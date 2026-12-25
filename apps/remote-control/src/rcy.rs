@@ -268,7 +268,7 @@ pub fn autostart(key: &Path) {
             // never an authorization decision or a failed remote connection.
             for _ in 0..20 {
                 if crate::term::client::devices().is_ok_and(|peers| peers.iter().any(|p| p.0.to_string() == device)) {
-                    let _session = SceneGuard::enter(if kvm { Scene::DormKvm } else { Scene::WslSsh });
+                    // Listeners and reconnect loops are idle until a session becomes active.
                     let result = if kvm {
                         crate::term::kvm::connect(&device, cfg)
                     } else {
@@ -579,6 +579,11 @@ pub(crate) fn scene_summary() -> String {
     STATUS.lock().unwrap().summary()
 }
 
+#[cfg(all(test, win_mac_desktop))]
+pub(crate) fn scene_active(scene: Scene) -> bool {
+    STATUS.lock().unwrap().active(scene)
+}
+
 #[cfg(win_mac_desktop)]
 fn update_scene(scene: Scene, change: impl FnOnce(&mut RuntimeStatus)) {
     let mut state = STATUS.lock().unwrap();
@@ -625,14 +630,20 @@ impl Drop for SceneGuard {
 fn concurrent_scenes_return_to_standby_only_when_all_end() {
     let mut status = RuntimeStatus::default();
     let idle = status.summary();
+    assert!(matches!(idle.as_str(), "rcY · 在线待机" | "rcY · Online · Idle"));
     status.reported = 1 << Scene::RemoteDesktop as u8;
     let desktop = status.summary();
+    assert_ne!(desktop, idle);
     status.sessions[Scene::WslSsh as usize] = 2;
     assert_ne!(status.summary(), desktop);
     status.sessions[Scene::WslSsh as usize] -= 1;
     status.reported = 0;
     assert_ne!(status.summary(), idle);
+    status.reported = 1 << Scene::WslSsh as u8;
+    let tunnel = status.summary();
     status.sessions[Scene::WslSsh as usize] -= 1;
+    assert_eq!(status.summary(), tunnel);
+    status.reported = 0;
     assert_eq!(status.summary(), idle);
 }
 
