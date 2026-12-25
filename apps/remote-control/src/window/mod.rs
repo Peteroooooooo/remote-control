@@ -215,6 +215,8 @@ struct ViewerProfile {
     identity: OnceLock<(usize, std::path::PathBuf)>,
     hotkeys: RwLock<crate::hotkeys::Hotkeys>,
     boss_available: AtomicBool,
+    // Default false means capture is on, even before the first profile read.
+    local_ime: AtomicBool,
 }
 pub(crate) struct WindowUi {
     pub(crate) boss_show: Cell<Option<(SHOW_WINDOW_CMD, bool)>>,
@@ -249,10 +251,22 @@ pub(crate) fn boss_available() -> bool {
     current_instance().profile.boss_available.load(Ordering::Relaxed)
 }
 
+pub(crate) fn capture_system_keys() -> bool {
+    !current_instance().profile.local_ime.load(Ordering::Acquire)
+}
+
 fn reload_hotkeys() {
     refresh_boss_available();
     let win = current_instance();
     if let Some((_, path)) = win.profile.identity.get() {
+        let local = match crate::rcy::Config::load(path) {
+            Ok(cfg) => !cfg.capture_system_keys,
+            Err(e) => {
+                crate::log!("rcY shortcuts: {e:#}, restoring system key capture");
+                false
+            }
+        };
+        win.profile.local_ime.store(local, Ordering::Release);
         let next = match crate::store::Settings::load_read_only(path) {
             Ok(settings) => settings.hotkeys,
             Err(e) => { crate::log!("viewer hotkeys: {e:#}"); return; }

@@ -8,7 +8,7 @@ use windows::Win32::{
     },
     UI::{
         HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
-        Input::KeyboardAndMouse::{GetCapture, GetFocus, SetFocus, VK_ESCAPE, VK_PROCESSKEY},
+        Input::KeyboardAndMouse::{GetCapture, GetFocus, SetFocus, VK_ESCAPE, VK_PACKET, VK_PROCESSKEY},
         WindowsAndMessaging::*,
     },
 };
@@ -118,6 +118,16 @@ pub(super) fn cancel_ime(hwnd: HWND) {
     });
 }
 
+fn after_ime_result(flags: LPARAM) -> LPARAM {
+    LPARAM(flags.0 & !(GCS_RESULTSTR as isize))
+}
+
+#[test]
+fn ime_result_keeps_composition_and_candidate_flags() {
+    assert_eq!(after_ime_result(LPARAM(GCS_RESULTSTR as isize)).0, 0);
+    assert_eq!(after_ime_result(LPARAM(0x9808)).0, 0x9008);
+}
+
 fn ime_commit(hwnd: HWND) -> Option<String> {
     with_ime(hwnd, |context| unsafe {
         let n = ImmGetCompositionStringW(context, GCS_RESULTSTR, std::ptr::null_mut(), 0);
@@ -216,11 +226,19 @@ unsafe fn picture_proc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             }
         }
         WM_IME_COMPOSITION if lparam.0 as u32 & GCS_RESULTSTR != 0
-            && !super::input::hook_on() && active() && unsafe { GetFocus() } == hwnd
-            && !crate::toolbar::wants_keyboard() && !crate::toolbar::has_popup()
-            && !crate::toolbar::has_modal_popup() =>
+            && super::input::accept_local_text(hwnd) =>
         {
-            if let Some(text) = ime_commit(hwnd) { send(Msg::TextInput { text }); }
+            if let Some(text) = ime_commit(hwnd) {
+                send(Msg::TextInput { text });
+                let rest = after_ime_result(lparam);
+                if rest.0 == 0 { return LRESULT(0); }
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, rest) };
+            }
+            // Preserve IMM's normal fallback if reading the result failed.
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        WM_CHAR if super::input::accept_local_text(hwnd) => {
+            super::input::commit_char(wparam.0 as u32);
             return LRESULT(0);
         }
         WM_CHAR => {
@@ -249,9 +267,12 @@ unsafe fn picture_proc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
             }
             if !key(wparam, lparam, matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN)) {
-                // The viewer loop translates only toolbar input. IMM needs
-                // TranslateMessage for keys consumed by the local IME.
-                if wparam.0 == VK_PROCESSKEY.0 as usize && active() {
+                // Translate each IME/Unicode packet exactly once. Ordinary
+                // scan codes were already sent by key() and never come here.
+                if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN)
+                    && [VK_PROCESSKEY, VK_PACKET].iter().any(|vk| wparam.0 == vk.0 as usize)
+                    && super::input::accept_local_text(hwnd)
+                {
                     let event = MSG { hwnd, message: msg, wParam: wparam, lParam: lparam, ..Default::default() };
                     unsafe { let _ = TranslateMessage(&event); }
                 }
