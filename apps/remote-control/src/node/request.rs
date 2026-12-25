@@ -76,6 +76,24 @@ fn generation_snapshot_and_combined_proof_use_the_live_node() -> Result<()> {
     assert!(snapshot.lines().any(|s| s == format!("gen\t{}", node.state_generation())));
     assert!(node.sh.st.lock().unwrap().lobby_seen.is_none());
     assert!(node.request("wait-snapshot\tbad").starts_with("err\t"));
+    #[cfg(win_mac_desktop)]
+    {
+        let pid = std::process::id();
+        assert!(!node.request("peek").contains("rcy-scenes\t"));
+        let peer = SecretKey::generate().public();
+        let report = crate::rcy::scenes::Report {
+            mask: 2, desktops: [peer].into_iter().collect(), ..Default::default()
+        };
+        let body = serde_json::to_string(&report)?;
+        let external = pid.wrapping_add(60);
+        assert!(node.request(&format!("rcy-scenes\t{external}\t{body}")).starts_with("ok\t"));
+        let snap = node.request(&format!("peek\t{pid}-1-rcy\tfile-text"));
+        let data = snap.lines().find_map(|s| s.strip_prefix("rcy-scenes\t")).unwrap();
+        let parsed = serde_json::from_str::<crate::rcy::scenes::Report>(data)?;
+        assert!(parsed.desktops.contains(&peer));
+        assert!(node.request(&format!("rcy-scenes\t{external}\t-")).starts_with("ok\t"));
+        assert!(!node.request("rcy-status").contains(&peer.to_string()));
+    }
     let session = SecretKey::generate().public();
     let before_dial = node.state_generation();
     let reply = node.request(&format!("dial-proof\t{}\t{session}", node.sh.me));
@@ -127,6 +145,14 @@ impl Node {
     /// One request from the lobby (see the module comment and `lobby`).
     pub fn request(&self, line: &str) -> String {
         let mut f: Vec<&str> = line.split('\t').collect();
+        // Old lobbies reject unknown records. Only add rcY rows for a
+        // window that advertises support, including long polls in the tray.
+        #[cfg(win_mac_desktop)]
+        let scene_reader = match f[0] {
+            "wait-snapshot" => f.get(2),
+            "snapshot" | "peek" => f.get(1),
+            _ => None,
+        }.filter(|w| w.ends_with("-rcy")).and_then(|w| w.split('-').next()?.parse::<u32>().ok());
         if f[0] == "wait-snapshot" {
             let Some(last) = f.get(1).and_then(|n| n.parse::<u64>().ok()) else {
                 return "err\tbad snapshot generation".into();
@@ -368,6 +394,41 @@ impl Node {
                 (None, _) => Err(anyhow!("bad id")),
                 (_, None) => Err(anyhow!("bad addr")),
             },
+            #[cfg(win_mac_desktop)]
+            "rcy-status" => {
+                notify = false;
+                serde_json::to_string(&self.sh.st.lock().unwrap().scenes.snapshot(None)).map_err(Into::into)
+            }
+            #[cfg(win_mac_desktop)]
+            "rcy-scenes" => {
+                notify = false;
+                match f.as_slice() {
+                    [_, pid, data] => pid.parse::<u32>().map_err(anyhow::Error::from).and_then(|pid| {
+                        let (answer, changed) = self.sh.st.lock().unwrap().scenes.exchange(pid, data)?;
+                        notify = changed;
+                        Ok(answer)
+                    }),
+                    _ => Err(anyhow!("bad scene update")),
+                }
+            }
+            #[cfg(win_mac_desktop)]
+            "rcy-open-browser" => {
+                let mut st = self.sh.st.lock().unwrap();
+                if let Some(peer) = id(1).filter(|p| st.store.get(p).is_some_and(|d| !d.phone && !d.tell))
+                    && text_lobby_active(&self.sh)
+                {
+                    st.browser = Some((Instant::now(), peer));
+                    Ok(String::new())
+                } else {
+                    Err(anyhow!("open the lobby and choose a paired computer"))
+                }
+            }
+            #[cfg(win_mac_desktop)]
+            "rcy-take-browser" => {
+                let request = self.sh.st.lock().unwrap().browser.take();
+                Ok(request.filter(|(t, _)| t.elapsed() < Duration::from_secs(10))
+                    .map(|(_, peer)| peer.to_string()).unwrap_or_default())
+            }
             "term-proxy" => self.ensure_term_proxy(),
             "clear-addrs" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.clear_addrs(i)),
             "set" => {
@@ -479,6 +540,18 @@ impl Node {
             "gamepad-uninstall" => self.gamepad_uninstall(),
             other => Err(anyhow!("unknown request {other}")),
         };
+        #[cfg(win_mac_desktop)]
+        let r = r.and_then(|mut text| {
+            if let Some(pid) = scene_reader {
+                let mut st = self.sh.st.lock().unwrap();
+                let report = st.scenes.snapshot(Some(pid));
+                text.push_str(&format!("rcy-scenes\t{}\n", serde_json::to_string(&report)?));
+                if st.browser.is_some_and(|(t, _)| t.elapsed() < Duration::from_secs(10)) {
+                    text.push_str("rcy-browser\n");
+                }
+            }
+            Ok(text)
+        });
         if notify {
             self.sh.changed();
         }

@@ -35,10 +35,25 @@ mod native;
 mod native;
 
 static VIDEO: LazyLock<watch::Sender<HashMap<EndpointId, usize>>> = LazyLock::new(|| watch::channel(HashMap::new()).0);
+static OTHER_DESKTOP: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::channel(false).0);
+
+pub(crate) fn remote_desktop(active: bool) {
+    OTHER_DESKTOP.send_if_modified(|old| {
+        let changed = *old != active;
+        *old = active;
+        changed
+    });
+}
+
+pub(crate) fn desktop_peers() -> std::collections::BTreeSet<EndpointId> {
+    VIDEO.borrow().keys().copied().collect()
+}
+
 pub struct Video(EndpointId);
 impl Video {
     pub fn enter(id: EndpointId) -> Self {
         VIDEO.send_modify(|active| *active.entry(id).or_default() += 1);
+        crate::rcy::scenes::wake();
         Self(id)
     }
 }
@@ -52,6 +67,7 @@ impl Drop for Video {
                 }
             }
         });
+        crate::rcy::scenes::wake();
     }
 }
 
@@ -559,6 +575,7 @@ pub async fn serve(
         conn.close(crate::net::CLOSE_DENIED.into(), b"KVM disabled");
         return Ok(());
     }
+    let _link = crate::rcy::scenes::Link::start(key);
     let mut runtime = Runtime::new(id);
     protocol::write_frame(&mut send, protocol::READY, rc_proto::extensions::kvm_ready(client_os)).await?;
     run(&mut runtime, conn, send, recv, key, cfg!(target_os = "macos"), true, service).await?;
@@ -736,7 +753,6 @@ impl Session<'_> {
     }
 
     async fn exchange(&mut self, mut send: SendStream, mut recv: RecvStream, key: &Path) -> Result<SessionEnd> {
-        let id = self.runtime.id;
         let conn = self.conn;
         let mut cache = crate::rcy::ConfigCache::default();
         let mut cfg = cache.changed(key)?.unwrap_or_default();
@@ -749,7 +765,9 @@ impl Session<'_> {
         let mut probe_failed = false;
         let mut route = None;
         let mut latency = Latency::default();
+        let mut rtt = None;
         let mut video = VIDEO.subscribe();
+        let mut other_desktop = OTHER_DESKTOP.subscribe();
         let mut timer = tokio::time::interval(Duration::from_millis(250));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut tick = 0u32;
@@ -771,6 +789,7 @@ impl Session<'_> {
             tokio::select! {
                 _ = conn.closed() => return Ok(SessionEnd::Disconnected),
                 _ = video.changed() => heartbeat = true,
+                _ = other_desktop.changed() => heartbeat = true,
                 Some(probe) = probes.join_next() => {
                     match probe {
                         Ok(Some(result)) => {
@@ -865,10 +884,12 @@ impl Session<'_> {
             let direct = crate::net::direct_addr(conn);
             let lan = direct.is_some_and(|a| Some(a) == route && network.local(a.ip().to_canonical()));
             if sample {
-                let rtt = conn.paths().iter().find(|p| p.is_selected()).map(|p| p.rtt().as_secs_f64() * 1000.);
+                rtt = conn.paths().iter().find(|p| p.is_selected()).map(|p| p.rtt().as_secs_f64() * 1000.);
                 latency.sample(rtt.filter(|_| lan), cfg.kvm_rtt_ms);
             }
-            let current = mode(VIDEO.borrow().contains_key(&id), lan, latency.active);
+            // A phone or another PC can control this host without sharing
+            // the KVM peer's ID. Never inject from both at the same time.
+            let current = mode(!video.borrow().is_empty() || *other_desktop.borrow(), lan, latency.active);
             let paused = current == Mode::RemoteDesktop;
             let phase = session_phase(current, peer, peer_paused);
             if phase != RuntimePhase::DormKvm {
@@ -884,6 +905,17 @@ impl Session<'_> {
             } else {
                 self.active =
                     Some(Active::start(conn, &cfg, self.host, self.service, peer_rtf, key, self.host_mac).context(InputUnavailable)?);
+            }
+            if sample || current != local {
+                use daemon::Reason;
+                let reason = if paused { Reason::LocalDesktop }
+                    else if peer_paused { Reason::PeerDesktop }
+                    else if direct.is_none() { Reason::Route }
+                    else if !lan { Reason::Network }
+                    else if !latency.active { Reason::Latency }
+                    else if !peer { Reason::Peer }
+                    else { Reason::None };
+                self.runtime.sample(direct, rtt, &network, reason);
             }
             self.runtime.set(phase);
 

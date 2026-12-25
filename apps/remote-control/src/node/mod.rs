@@ -239,6 +239,10 @@ struct St {
     /// Separate, single incoming KVM connection. It grants no other stream.
     #[cfg(win_mac_desktop)]
     kvm: Option<(EndpointId, Connection)>,
+    #[cfg(win_mac_desktop)]
+    scenes: crate::rcy::scenes::Hub,
+    #[cfg(win_mac_desktop)]
+    browser: Option<(Instant, EndpointId)>,
     /// Admitted terminal streams, excluding pooled connections and idle LINGER.
     active_terms: usize,
     /// Service mode: when the lobby last asked for a snapshot.

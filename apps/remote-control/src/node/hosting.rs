@@ -157,6 +157,8 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, ep: iroh::Endpoint, conn: Con
     };
     #[cfg(win_mac_desktop)]
     let _video = term::kvm::Video::enter(device);
+    #[cfg(win_mac_desktop)]
+    let _scene = crate::rcy::SceneGuard::enter(crate::rcy::Scene::RemoteDesktop);
     let (hello, allow_privacy) = admitted_desktop(hello.0, auto_accept);
     #[cfg(linux_desktop)]
     let _ = (allow_privacy, new_slot);
@@ -201,10 +203,10 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, ep: iroh::Endpoint, conn: Con
         crate::power::wake_screen();
     }
     log!("desktop request from {name} ({})", device.fmt_short());
-    sh.changed();
     if hello.caps & proto::CAN_DETACHED_DISPLAY == 0 {
         sh.files.desktops.lock().unwrap().insert(conn.stable_id(), (device, hello.vdisplay.read_only));
     }
+    sh.changed();
     #[cfg(linux_desktop)]
     let r = host::session(
         ep, conn.clone(), send, recv, hello, format!("{name} ({device})"), device, paired, auto_accept,
@@ -230,6 +232,8 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, ep: iroh::Endpoint, conn: Con
     #[cfg(linux_desktop)]
     crate::sessions::take_taken_over(&conn);
     sh.files.desktops.lock().unwrap().remove(&conn.stable_id());
+    #[cfg(win_mac_desktop)]
+    drop((_scene, _video));
     match r {
         Ok(()) => log!("{name} left"),
         Err(e) => log!("session with {name} ended: {e:#}"),

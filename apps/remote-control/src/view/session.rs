@@ -553,6 +553,12 @@ pub(super) fn run_connected(
     };
 
     log!("stream {sw}x{sh_}, host encoder {encoder}");
+    #[cfg(win_mac_desktop)]
+    let _scene_link = crate::rcy::scenes::Link::start(&a.key.clone().unwrap_or_else(net::default_key_path));
+    #[cfg(win_mac_desktop)]
+    let _video = crate::term::kvm::Video::enter(a.id);
+    #[cfg(win_mac_desktop)]
+    let _scene = crate::rcy::SceneGuard::enter(crate::rcy::Scene::RemoteDesktop);
     sh.paused.report_connected(status);
     let title = a.name.clone().unwrap_or_else(|| a.id.fmt_short().to_string());
     #[cfg(windows)]

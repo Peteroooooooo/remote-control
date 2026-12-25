@@ -261,6 +261,11 @@ impl App {
     }
 
     pub(super) fn rcy_panel(&mut self, ctx: &egui::Context, snap: &Snap) {
+        if let Some(peer) = self.b.take_browser()
+            && let Some(d) = snap.devs.iter().find(|d| d.listed && !d.phone && d.id == peer)
+        {
+            self.browser = Some(browser::Browser::new(peer, &d.name, self.b.profile_key()));
+        }
         if self.host_only
             || self.browser.as_ref().is_some_and(|b| !snap.devs.iter().any(|d| d.id == b.peer && d.listed && !d.phone))
         {

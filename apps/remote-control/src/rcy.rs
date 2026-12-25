@@ -3,6 +3,9 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+#[cfg(win_mac_desktop)]
+pub(crate) mod scenes;
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, clap::ValueEnum)]
 pub enum Edge {
     Left,
@@ -697,6 +700,11 @@ impl RuntimeStatus {
         self.reported & (1 << scene as u8) != 0 || self.sessions[scene as usize] != 0
     }
 
+    #[cfg(win_mac_desktop)]
+    fn mask(&self) -> u8 {
+        self.sessions.iter().enumerate().fold(self.reported, |bits, (i, &n)| bits | (u8::from(n != 0) << i))
+    }
+
     fn summary(&self) -> String {
         use crate::i18n::tr;
         let mut labels = Vec::new();
@@ -730,7 +738,8 @@ pub(crate) fn on_scene_change(notify: fn()) {
 
 #[cfg(win_mac_desktop)]
 pub(crate) fn scene_summary() -> String {
-    STATUS.lock().unwrap().summary()
+    let reported = STATUS.lock().unwrap().mask() | scenes::remote_mask();
+    RuntimeStatus { reported, ..Default::default() }.summary()
 }
 
 #[cfg(all(test, win_mac_desktop))]
@@ -745,9 +754,15 @@ fn update_scene(scene: Scene, change: impl FnOnce(&mut RuntimeStatus)) {
     change(&mut state);
     let changed = before != state.active(scene);
     drop(state);
-    if changed && let Some(notify) = ON_CHANGE.get() {
+    if changed {
+        scenes::wake();
         notify();
     }
+}
+
+#[cfg(win_mac_desktop)]
+pub(crate) fn notify() {
+    if let Some(notify) = ON_CHANGE.get() { notify(); }
 }
 
 #[cfg(win_mac_desktop)]

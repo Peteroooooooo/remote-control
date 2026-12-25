@@ -26,6 +26,8 @@ use crate::{files::api::{FileTransferHandle, FileUiEvent, TransferState}, instal
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snap {
+    #[cfg(win_mac_desktop)]
+    pub scenes: crate::rcy::scenes::Report,
     #[cfg(any(windows, target_os = "linux"))]
     pub easytier: String,
     #[cfg(any(windows, target_os = "linux"))]
@@ -273,6 +275,10 @@ fn parse_snap(text: &str) -> Result<(Snap, bool, bool, bool)> {
         let width = match f[0] {
             "me" | "code" => 4, "settings" => 17, "dev" => 16, "batch" | "relay" => 5,
             "hosting" | "notice" | "easytier" | "gdriver" => 3, "asking" | "suggest" | "gen" | "group" => 2,
+            #[cfg(win_mac_desktop)]
+            "rcy-scenes" => 2,
+            #[cfg(win_mac_desktop)]
+            "rcy-browser" => 1,
             "files-supported" | "files-active" | "file-text" => 1,
             "vdriver" => 6, "vdisp" => 12,
             tag => anyhow::bail!("unknown snapshot record: {tag}"),
@@ -280,6 +286,8 @@ fn parse_snap(text: &str) -> Result<(Snap, bool, bool, bool)> {
         anyhow::ensure!(f.len() == width && !line.contains('\r'), "invalid {} snapshot row", f[0]);
         let g = |i: usize| f[i].to_owned();
         match f[0] {
+            #[cfg(win_mac_desktop)]
+            "rcy-scenes" => s.scenes = serde_json::from_str(f[1])?,
             "me" => {
                 s.me = g(1);
                 s.service = f[2] == "1";
@@ -687,6 +695,8 @@ struct Sh {
     mode: Mutex<Mode>,
     warm: tokio::sync::Mutex<Option<WarmClientEndpoint>>,
     warm_prewarmed: AtomicBool,
+    #[cfg(win_mac_desktop)]
+    open_browser: Mutex<Option<EndpointId>>,
     file_events: Mutex<Vec<FileUiEvent>>,
     file_task_peers: Mutex<BTreeSet<EndpointId>>,
     snap: Mutex<Arc<Snap>>,
@@ -1132,7 +1142,8 @@ impl Sh {
     /// What the node knows this window by (`snapshot`, `lobby-closed`): the
     /// process and the showing.
     fn window_id(&self) -> String {
-        format!("{}-{}", std::process::id(), self.shown.load(Ordering::SeqCst))
+        let suffix = if cfg!(win_mac_desktop) { "-rcy" } else { "" };
+        format!("{}-{}{suffix}", std::process::id(), self.shown.load(Ordering::SeqCst))
     }
 
     fn snapshot_query(&self) -> String {
@@ -1267,6 +1278,16 @@ impl Sh {
                     generation = Some(n);
                     remote_failing = None;
                     *self.trouble.lock().unwrap() = None;
+                    #[cfg(win_mac_desktop)]
+                    if text.lines().any(|line| line == "rcy-browser")
+                        && let Ok(id) = self.request("rcy-take-browser")
+                        && let Ok(id) = id.parse::<EndpointId>()
+                        && !s.host_only && s.devs.iter().any(|d| d.listed && !d.phone && d.id == id)
+                    {
+                        *self.open_browser.lock().unwrap() = Some(id);
+                        super::tray::show();
+                        self.changed();
+                    }
                     if text.lines().any(|line| line == "file-text")
                         && !self.file_events.lock().unwrap().iter().any(|e| matches!(e, FileUiEvent::Text { .. }))
                     {
@@ -1298,7 +1319,11 @@ impl Sh {
                     if self.snap_gen.load(Ordering::SeqCst) == seq {
                         if has_lang {
                             crate::i18n::set_pref(s.language);
+                            #[cfg(win_mac_desktop)]
+                            if cur.language != s.language { crate::rcy::notify(); }
                         }
+                        #[cfg(win_mac_desktop)]
+                        crate::rcy::scenes::update(s.scenes.clone());
                         if has_theme && crate::theme::set_pref(s.theme) {
                             super::host::refresh_frame();
                         }
@@ -1323,6 +1348,8 @@ impl Sh {
                 Err(e) => {
                     generation = None;
                     let first = remote_failing.is_none();
+                    #[cfg(win_mac_desktop)]
+                    if first { crate::rcy::scenes::update(Default::default()); }
                     remote_failing.get_or_insert_with(Instant::now);
                     if first {
                         log!("lobby: snapshot: {e:#}");
@@ -1356,6 +1383,8 @@ impl Backend {
             mode: Mutex::new(Mode::Off),
             warm: Default::default(),
             warm_prewarmed: AtomicBool::new(false),
+            #[cfg(win_mac_desktop)]
+            open_browser: Mutex::default(),
             file_events: Mutex::default(),
             file_task_peers: Mutex::default(),
             snap: Mutex::default(),
@@ -1634,6 +1663,11 @@ impl Backend {
 
     pub(super) fn profile_key(&self) -> &Path { &self.sh.key }
 
+    #[cfg(win_mac_desktop)]
+    pub(super) fn take_browser(&self) -> Option<EndpointId> {
+        self.sh.open_browser.lock().unwrap().take()
+    }
+
     pub(super) fn hotkeys(&self) -> Result<crate::hotkeys::Hotkeys> {
         let fields = self.sh.request("hotkeys")?;
         crate::hotkeys::Hotkeys::parse_fields(&fields.split('\t').collect::<Vec<_>>())
@@ -1771,6 +1805,8 @@ impl Backend {
 
     pub fn set_language(&self, lang: crate::i18n::LangPref) {
         crate::i18n::set_pref(lang);
+        #[cfg(win_mac_desktop)]
+        crate::rcy::notify();
         if PREVIEW {
             Arc::make_mut(&mut *self.sh.snap.lock().unwrap()).language = lang;
             self.sh.changed();
