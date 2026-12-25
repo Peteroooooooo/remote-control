@@ -57,11 +57,6 @@ pub(super) fn select_gpu(limit: Option<u8>, cache: Option<&ViewerGpuCache>, excl
     Ok(SelectedGpu { gpu: Gpu::warp()?, caps: 0 })
 }
 
-pub(crate) fn warm_gpu_cache(cache: &ViewerGpuCache) -> Result<()> {
-    mf::init_thread()?;
-    select_gpu(None, Some(cache), &[]).map(drop)
-}
-
 fn tighten_caps(caps: &watch::Sender<u8>, available: u8) {
     caps.send_if_modified(|bits| {
         let next = (*bits & !ALL_HEVC) | normalize_hevc_caps(*bits & available);

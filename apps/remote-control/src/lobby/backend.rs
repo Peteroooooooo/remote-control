@@ -1432,10 +1432,6 @@ impl Backend {
             log!("lobby: preview: made-up devices, no node, no service");
             return Ok(Backend { sh });
         }
-        #[cfg(windows)]
-        if cached_hevc_hint(Some(&()), &sh.view_args).is_some() {
-            start_hevc_probe(sh.hevc_caps.clone());
-        }
         if !own_node && service_up() {
             log!("lobby: the service runs: talking to it");
             sh.start_remote();
@@ -2317,18 +2313,6 @@ fn format_startup_ledger(name: &str, text: &str, click_to_frame_ms: u64) -> Opti
 }
 
 #[cfg(windows)]
-fn start_hevc_probe(cache: crate::view::ViewerGpuCache) {
-    let worker = std::thread::Builder::new().name("lobby-hevc-probe".into()).spawn(move || {
-        if let Err(e) = crate::view::warm_gpu_cache(&cache) {
-            log!("lobby: HEVC probe unavailable ({e:#}); viewers will probe");
-        }
-    });
-    if let Err(e) = worker {
-        log!("lobby: couldn't start HEVC probe ({e}); viewers will probe");
-    }
-}
-
-#[cfg(windows)]
 fn cached_hevc_hint<T: Clone>(caps: Option<&T>, extra: &[String]) -> Option<T> {
     if extra.iter().any(|a| a == "--hevc-caps" || a.starts_with("--hevc-caps=")) {
         None
@@ -2404,6 +2388,8 @@ fn session_in_process(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instan
         window.close();
         false
     });
+    // select_gpu populates the shared hint on first use. Idle lobbies
+    // and non-video sessions never need to enumerate display adapters.
     let gpu_cache = cached_hevc_hint(Some(&sh.hevc_caps), &sh.view_args);
     let launch = crate::view::LobbyLaunch { source, plan, click_at, report, register, gpu_cache };
     let result = crate::view::run_lobby(view, launch);

@@ -55,7 +55,7 @@ mod control;
 #[cfg(windows)]
 mod decode;
 #[cfg(windows)]
-pub(crate) use decode::{ViewerGpuCache, warm_gpu_cache};
+pub(crate) use decode::ViewerGpuCache;
 mod session;
 mod stats;
 
