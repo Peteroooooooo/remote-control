@@ -22,6 +22,8 @@
   </picture>
 </div>
 
+本分支的宿舍 KVM、WSL SSH、文件拖放与单向同步见 [rcY 使用指南](docs/RCY_MOD_GUIDE.md)。上方下载链接指向上游版本。
+
 > [!IMPORTANT]
 > **更新须知**：大版本迭代**不保证向后兼容**。升级时请将**所有 Windows / macOS / Linux 电脑端、Android / iOS 端及自建中转（`rc-relay`）同时更新到最新版本**，新旧混用可能导致连不上或中途断连。
 
