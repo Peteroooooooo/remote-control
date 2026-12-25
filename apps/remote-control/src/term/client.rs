@@ -4,7 +4,7 @@ use anyhow::{Result, anyhow, bail};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 
 use super::protocol::{
-    ALPN, ERROR, Frame, OPEN, Open, READY, READY_V2, WAITING, decode_hex_32, read_frame,
+    ALPN, DATA, ERROR, Frame, OPEN, Open, READY, READY_V2, WAITING, What, decode_hex_32, read_frame,
     read_frame_io, write_frame, write_frame_io,
 };
 use crate::{
@@ -163,12 +163,22 @@ impl Transport {
     }
 }
 
+fn validate_ready(what: What, payload: &[u8]) -> Result<bool> {
+    use rc_proto::extensions::{KVM_READY, SYNC_READY, WSL_READY};
+    match what {
+        What::WslSsh if payload != WSL_READY => bail!("peer does not support WSL SSH v1"),
+        What::FileSync if payload != SYNC_READY => bail!("peer does not support folder sync v1"),
+        What::KvmInput if payload != KVM_READY => bail!("peer does not support Dorm KVM v1"),
+        _ => Ok(payload.starts_with(READY_V2)),
+    }
+}
+
 /// Attempts to open a pooled stream through the local running node's loopback proxy.
 /// Returns `Ok(None)` when the local node is an older version without proxy support
 /// or pooling is disabled via `RC_NO_POOL=1`.
-async fn try_connect_pooled(id: iroh::EndpointId, open: &Open) -> Result<Option<Transport>> {
-    use tokio::io::AsyncWriteExt;
-    if std::env::var("RC_NO_POOL").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+pub(super) async fn try_connect_pooled(id: iroh::EndpointId, open: &Open) -> Result<Option<Transport>> {
+    if open.what == What::KvmInput
+        || std::env::var("RC_NO_POOL").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         || std::env::var_os("RC_TEST_ADDR").is_some()
     {
         return Ok(None);
@@ -186,15 +196,45 @@ async fn try_connect_pooled(id: iroh::EndpointId, open: &Open) -> Result<Option<
         Ok(s) => s,
         Err(_) => return Ok(None),
     };
+    open_pooled(stream, &token, id, open).await
+}
+
+async fn open_pooled(
+    stream: tokio::net::TcpStream,
+    token: &[u8; 32],
+    id: iroh::EndpointId,
+    open: &Open,
+) -> Result<Option<Transport>> {
+    use tokio::io::AsyncWriteExt;
     let _ = stream.set_nodelay(true);
     let (mut recv, mut send) = stream.into_split();
-    send.write_all(&token).await?;
-    send.write_all(id.as_bytes()).await?;
-    write_frame_io(&mut send, OPEN, &open.encode()).await?;
+    let start = async {
+        send.write_all(token).await?;
+        send.write_all(id.as_bytes()).await?;
+        write_frame_io(&mut send, OPEN, &open.encode()).await
+    }
+    .await;
+    if let Err(e) = start {
+        if open.what == What::WslSsh {
+            return Ok(None);
+        }
+        return Err(e);
+    }
+    let mut framed_ssh = false;
     loop {
         match read_frame_io(&mut recv).await {
+            Ok(Some((DATA, b))) if open.what == What::WslSsh && b == super::wsl::FRAMED_SSH => {
+                framed_ssh = true;
+            }
             Ok(Some((READY, payload))) => {
-                let is_v2 = payload.starts_with(READY_V2);
+                let is_v2 = validate_ready(open.what, &payload)?;
+                if open.what == What::WslSsh {
+                    // Older hosts speak raw SSH, which the node's frame pump
+                    // cannot forward. Redial directly before reading any stdin.
+                    if !framed_ssh || write_frame_io(&mut send, DATA, &[]).await.is_err() {
+                        return Ok(None);
+                    }
+                }
                 return Ok(Some(Transport::Pooled(PooledSession { send, recv, is_v2 })));
             }
             // `\r`: the shell's console is raw (no carriage return at a line end).
@@ -205,8 +245,13 @@ async fn try_connect_pooled(id: iroh::EndpointId, open: &Open) -> Result<Option<
                     "Waiting for the remote user to click \"Allow Control\" in the popup...",
                 )
             ),
+            // The lobby reports a failed dial with ERROR before any host
+            // response. An activation failure from a capable host is final.
+            Ok(Some((ERROR, _))) if open.what == What::WslSsh && !framed_ssh => return Ok(None),
             Ok(Some((ERROR, b))) => bail!("{}", String::from_utf8_lossy(&b)),
             Ok(Some(_)) => {}
+            Ok(None) if open.what == What::WslSsh && !framed_ssh => return Ok(None),
+            Err(e) if open.what == What::WslSsh && e.is::<std::io::Error>() => return Ok(None),
             Ok(None) => bail!("{}", tr("对方结束了连接", "remote peer closed the connection")),
             Err(e) => return Err(e),
         }
@@ -298,8 +343,15 @@ fn bye_on_console_exit(conn: &Connection, ep: &iroh::Endpoint) {
     });
 }
 
-/// Connects to `id` with a session key of its own (and the node's proof for it), as a session window does, and opens `open`.
-pub async fn connect(id: iroh::EndpointId, mut open: Open) -> Result<Session> {
+/// Keep the endpoint and the device proof alive across independent OPENs.
+#[derive(Clone)]
+pub(super) struct DirectConnection {
+    ep: iroh::Endpoint,
+    pub(super) conn: Connection,
+    proof: String,
+}
+
+pub(super) async fn dial(id: iroh::EndpointId) -> Result<DirectConnection> {
     use std::time::Duration;
     let dial = ask(&format!("dial\t{id}"))?;
     let f: Vec<&str> = dial.split('\t').collect();
@@ -350,7 +402,16 @@ pub async fn connect(id: iroh::EndpointId, mut open: Open) -> Result<Session> {
             )
         ),
     };
-    if !matches!(open.what, super::What::WslSsh | super::What::FileSync | super::What::KvmInput) {
+    Ok(DirectConnection { ep, conn, proof })
+}
+
+pub async fn connect(id: iroh::EndpointId, open: Open) -> Result<Session> {
+    open_direct(dial(id).await?, open).await
+}
+
+pub(super) async fn open_direct(connection: DirectConnection, mut open: Open) -> Result<Session> {
+    let DirectConnection { ep, conn, proof } = connection;
+    if !matches!(open.what, What::WslSsh | What::FileSync | What::KvmInput) {
         bye_on_console_exit(&conn, &ep);
     }
     let refused = |conn: &Connection, e: &dyn std::fmt::Display| match conn.close_reason() {
@@ -363,18 +424,10 @@ pub async fn connect(id: iroh::EndpointId, mut open: Open) -> Result<Session> {
     loop {
         match read_frame(&mut recv).await {
             Ok(Some((READY, payload))) => {
-                if open.what == super::What::FileSync && payload != rc_proto::extensions::SYNC_READY {
-                    bail!("peer does not support folder sync v1");
-                }
-                if open.what == super::What::KvmInput && payload != rc_proto::extensions::KVM_READY {
-                    bail!("peer does not support Dorm KVM v1");
-                }
-                if open.what == super::What::WslSsh && payload != rc_proto::extensions::WSL_READY {
-                    bail!("peer does not support WSL SSH v1");
-                }
-                let is_v2 = payload.starts_with(READY_V2);
+                let is_v2 = validate_ready(open.what, &payload)?;
                 return Ok(Session { ep, conn, send, recv, is_v2 });
             }
+            Ok(Some((ERROR, b))) => bail!("{}", String::from_utf8_lossy(&b)),
             // `\r`: the shell's console is raw (no carriage return at a line end).
             Ok(Some((WAITING, _))) => eprintln!(
                 "{}\r",
@@ -393,4 +446,107 @@ pub async fn connect(id: iroh::EndpointId, mut open: Open) -> Result<Session> {
 pub(crate) fn runtime() -> Result<tokio::runtime::Runtime> {
     crate::stats::QUIET.store(true, Ordering::Relaxed);
     Ok(tokio::runtime::Builder::new_multi_thread().enable_all().build()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rc_proto::extensions::{KVM_READY, SYNC_READY, WSL_READY};
+
+    #[test]
+    fn extension_ready_requires_exact_version() {
+        for (what, ready) in [(What::WslSsh, WSL_READY), (What::FileSync, SYNC_READY), (What::KvmInput, KVM_READY)] {
+            assert!(validate_ready(what, ready).unwrap());
+            assert!(validate_ready(what, READY_V2).is_err());
+            assert!(validate_ready(what, &[ready, b"0"].concat()).is_err());
+            assert!(validate_ready(what, &[]).is_err());
+        }
+        assert!(validate_ready(What::WslSsh, SYNC_READY).is_err());
+        assert!(!validate_ready(What::Shell, &[]).unwrap());
+    }
+
+    #[tokio::test]
+    async fn kvm_never_uses_the_pool() {
+        let id = iroh::SecretKey::generate().public();
+        let open = Open::basic(What::KvmInput, String::new(), String::new());
+        assert!(try_connect_pooled(id, &open).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn pooled_ssh_negotiates_framing_and_rejects_wrong_ready() -> Result<()> {
+        use tokio::{io::AsyncReadExt, net::{TcpListener, TcpStream}};
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let id = iroh::SecretKey::generate().public();
+        let open = Open::basic(What::WslSsh, String::new(), String::new());
+        for (framed, ready) in [(true, WSL_READY), (true, SYNC_READY), (false, WSL_READY)] {
+            let stream = TcpStream::connect(listener.local_addr()?).await?;
+            let (mut peer, _) = listener.accept().await?;
+            let lobby = async {
+                let mut header = [0; 64];
+                peer.read_exact(&mut header).await?;
+                assert_eq!(&header[..32], &[1; 32]);
+                assert_eq!(&header[32..], id.as_bytes());
+                assert_eq!(read_frame_io(&mut peer).await?, Some((OPEN, open.encode())));
+                if framed {
+                    write_frame_io(&mut peer, DATA, super::super::wsl::FRAMED_SSH).await?;
+                }
+                write_frame_io(&mut peer, READY, ready).await?;
+                if framed && ready == WSL_READY {
+                    assert_eq!(read_frame_io(&mut peer).await?, Some((DATA, vec![])));
+                }
+                anyhow::Ok(())
+            };
+            let (result, served) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(open_pooled(stream, &[1; 32], id, &open), lobby)
+            }).await?;
+            served?;
+            if ready != WSL_READY {
+                assert!(result.is_err());
+            } else if framed {
+                assert!(matches!(result?, Some(Transport::Pooled(_))));
+            } else {
+                assert!(result?.is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_ssh_streams_share_one_connection_and_validate_each_open() -> Result<()> {
+        use iroh::{Endpoint, RelayMode, endpoint::presets::Minimal};
+        let bind = || Endpoint::builder(Minimal).relay_mode(RelayMode::Disabled)
+            .clear_ip_transports().bind_addr("127.0.0.1:0").unwrap().alpns(vec![ALPN.to_vec()]).bind();
+        let (ep, host) = tokio::try_join!(bind(), bind())?;
+        let addr = iroh::EndpointAddr::new(host.id()).with_ip_addr(host.bound_sockets()[0]);
+        let (conn, incoming) = tokio::join!(ep.connect(addr, ALPN), async { host.accept().await.unwrap().await });
+        let incoming = incoming?;
+        let connection = DirectConnection { ep, conn: conn?, proof: "device proof".into() };
+        let serve = async {
+            for ready in [WSL_READY, WSL_READY, SYNC_READY] {
+                let (mut send, mut recv) = incoming.accept_bi().await?;
+                let (kind, payload) = read_frame(&mut recv).await?.unwrap();
+                assert_eq!(kind, OPEN);
+                let open = Open::decode(&payload)?;
+                assert_eq!(open.what, What::WslSsh);
+                assert_eq!(open.proof, "device proof");
+                write_frame(&mut send, READY, ready).await?;
+                send.write_all(b"SSH-2.0-test\r\n").await?;
+                send.finish()?;
+            }
+            anyhow::Ok(())
+        };
+        let connect = || open_direct(connection.clone(), Open::basic(What::WslSsh, String::new(), String::new()));
+        let client = async {
+            let (a, mut b) = tokio::try_join!(connect(), connect())?;
+            assert_eq!(a.conn.stable_id(), b.conn.stable_id());
+            drop(a);
+            assert!(connect().await.is_err());
+            assert_eq!(b.recv.read_to_end(32).await?, b"SSH-2.0-test\r\n");
+            anyhow::Ok(())
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::try_join!(serve, client)
+        }).await??;
+        Ok(())
+    }
 }

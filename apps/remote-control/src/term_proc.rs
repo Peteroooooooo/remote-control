@@ -27,12 +27,12 @@ use windows::{
     Win32::{
         Foundation::{
             CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation,
-            WAIT_OBJECT_0,
+            WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         Security::{
             DuplicateTokenEx, GetTokenInformation, ImpersonateLoggedOnUser, RevertToSelf, SecurityImpersonation,
             TOKEN_ALL_ACCESS, TOKEN_ELEVATION_TYPE, TOKEN_LINKED_TOKEN, TokenElevationType, TokenElevationTypeLimited,
-            TokenLinkedToken, TokenPrimary,
+            TokenLinkedToken, TokenPrimary, TOKEN_STATISTICS, TokenStatistics,
         },
         System::{
             Console::{COORD, HPCON},
@@ -125,6 +125,36 @@ fn console_token(elevated: bool) -> Result<Owned> {
     }
 }
 
+/// A terminal session number can be reused after logoff. The authentication
+/// LUID identifies this particular logon, even for the same account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ConsoleLogon {
+    session: u32,
+    authentication_id: (i32, u32),
+}
+
+fn signed_in_console() -> Result<(ConsoleLogon, Owned)> {
+    let session = unsafe { WTSGetActiveConsoleSessionId() };
+    anyhow::ensure!(session != u32::MAX && session != 0, "no active console session");
+    let mut handle = HANDLE::default();
+    unsafe { WTSQueryUserToken(session, &mut handle) }.context("no signed-in console user")?;
+    let token = Owned(handle);
+    let mut stats = TOKEN_STATISTICS::default();
+    let mut len = 0;
+    unsafe {
+        GetTokenInformation(
+            token.0, TokenStatistics, Some(std::ptr::from_mut(&mut stats).cast()),
+            size_of::<TOKEN_STATISTICS>() as u32, &mut len,
+        )
+    }.context("query console logon")?;
+    let id = stats.AuthenticationId;
+    Ok((ConsoleLogon { session, authentication_id: (id.HighPart, id.LowPart) }, token))
+}
+
+pub(crate) fn console_logon() -> Result<ConsoleLogon> {
+    Ok(signed_in_console()?.0)
+}
+
 /// Who a process runs as: a token (service mode) with its environment.
 struct Who {
     token: Option<Owned>,
@@ -154,11 +184,14 @@ fn who(service: bool, elevated: bool) -> Result<Who> {
             path: std::env::var("PATH").unwrap_or_default(),
         });
     }
-    let token = console_token(elevated)?;
+    who_with_token(console_token(elevated)?)
+}
+
+fn who_with_token(token: Owned) -> Result<Who> {
+    let home = profile_dir(&token)?;
     let mut env: *mut c_void = std::ptr::null_mut();
     unsafe { CreateEnvironmentBlock(&mut env, Some(token.0), false) }.context("CreateEnvironmentBlock")?;
     let path = env_var(env, "PATH").unwrap_or_default();
-    let home = profile_dir(&token)?;
     let temp = env_var(env, "TEMP")
         .or_else(|| env_var(env, "TMP"))
         .map(PathBuf::from)
@@ -304,6 +337,25 @@ impl Proc {
     /// The process handle, for calls on it; it stays ours.
     pub fn handle(&self) -> HANDLE {
         self.process.0
+    }
+
+    pub(crate) fn exited(&self) -> Result<bool> {
+        match unsafe { WaitForSingleObject(self.process.0, 0) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(std::io::Error::last_os_error().into()),
+        }
+    }
+
+    /// A recovery watchdog must outlive the parent to act on stdin EOF.
+    pub(crate) fn survive_parent_exit(&self) -> Result<()> {
+        let info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        unsafe {
+            SetInformationJobObject(
+                self.job.0, JobObjectExtendedLimitInformation, std::ptr::from_ref(&info).cast(),
+                size_of_val(&info) as u32,
+            )
+        }.context("clear kill-on-close for recovery watchdog")
     }
 
     /// Ends the whole tree.
@@ -792,6 +844,49 @@ pub fn exec_detached(service: bool, command: &str, opts: &ExecOptions) -> Result
 pub fn self_piped(args: &str) -> Result<Exec> {
     let who = who(true, true)?;
     let cmd = format!("\"{}\" {args}", crate::install::live_exe()?.display());
+    piped(&who, &cmd)
+}
+
+// CreateProcess receives a single string. Before a quote (including the
+// closing delimiter), double all backslashes and escape any literal quote.
+fn win32_command_line(exe: &Path, args: &[&str]) -> Result<String> {
+    let exe = exe.to_str().context("non-Unicode executable path")?;
+    anyhow::ensure!(!exe.contains(['\0', '"']), "invalid executable path");
+    let mut cmd = format!("\"{exe}\"");
+    for arg in args {
+        anyhow::ensure!(!arg.contains('\0'), "NUL in process argument");
+        cmd.push_str(" \"");
+        let mut slashes = 0;
+        for ch in arg.chars() {
+            if ch == '\\' {
+                slashes += 1;
+                continue;
+            }
+            let count = if ch == '"' { 2 * slashes + 1 } else { slashes };
+            cmd.extend(std::iter::repeat_n('\\', count));
+            slashes = 0;
+            cmd.push(ch);
+        }
+        cmd.extend(std::iter::repeat_n('\\', 2 * slashes));
+        cmd.push('"');
+    }
+    Ok(cmd)
+}
+
+/// Unlike the legacy terminal helpers, never fall back to SYSTEM.
+pub fn self_piped_args(args: &[&str]) -> Result<Exec> {
+    let (logon, token) = signed_in_console()?;
+    let cmd = win32_command_line(&crate::install::live_exe()?, args)?;
+    console_piped(logon, token, &cmd)
+}
+
+fn console_piped(logon: ConsoleLogon, token: Owned, cmd: &str) -> Result<Exec> {
+    let who = who_with_token(token)?;
+    anyhow::ensure!(console_logon()? == logon, "console user changed");
+    piped(&who, cmd)
+}
+
+fn piped(who: &Who, cmd: &str) -> Result<Exec> {
     let (in_r, in_w) = pipe()?;
     let (out_r, out_w) = pipe()?;
     let (err_r, err_w) = pipe()?;
@@ -799,9 +894,62 @@ pub fn self_piped(args: &str) -> Result<Exec> {
     for h in theirs {
         unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }.context("SetHandleInformation")?;
     }
-    let proc = spawn(&who, &cmd, &Stdio::Pipes(theirs))?;
+    let proc = spawn(who, cmd, &Stdio::Pipes(theirs))?;
     drop((in_r, out_w, err_w));
     Ok(Exec { proc, stdin: file(in_w), stdout: file(out_r), stderr: file(err_r), _temp_script: None })
+}
+
+pub fn self_as_user_checked(args: &[&str], timeout: std::time::Duration) -> Result<Vec<u8>> {
+    checked_output(self_piped_args(args)?, args.first().copied().unwrap_or("remote-control"), timeout)
+}
+
+/// Use the token we checked, never a freshly selected user or an impersonated
+/// thread (CreateProcessW would still use the service process token).
+pub(crate) fn wsl_as_user_checked(logon: ConsoleLogon, args: &[&str]) -> Result<Vec<u8>> {
+    let (current, token) = signed_in_console()?;
+    anyhow::ensure!(current == logon, "console user changed");
+    let cmd = win32_command_line(&wsl_exe(), args)?;
+    checked_output(console_piped(logon, token, &cmd)?, "wsl.exe", std::time::Duration::from_secs(5))
+}
+
+fn checked_output(exec: Exec, name: &str, timeout: std::time::Duration) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let Exec { proc, stdin, mut stdout, mut stderr, .. } = exec;
+    drop(stdin);
+    // Drain both pipes concurrently, even after the diagnostic limit. EOF
+    // alone doesn't mean the process has exited, and descendants can hold pipes.
+    let start = std::time::Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let out_tx = tx.clone();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = stdout.read_to_end(&mut bytes).map(|_| bytes);
+        let _ = out_tx.send((true, result));
+    });
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = stderr.by_ref().take(4096).read_to_end(&mut bytes).map(|_| bytes);
+        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+        let _ = tx.send((false, result));
+    });
+    let timed_out = || anyhow!("{name} timed out after {} ms", timeout.as_millis());
+    let remaining = || timeout.saturating_sub(start.elapsed());
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    for _ in 0..2 {
+        let (is_stdout, bytes) = rx.recv_timeout(remaining()).map_err(|_| timed_out())?;
+        if is_stdout { out = bytes?; } else { err = bytes?; }
+    }
+    let millis = remaining().as_millis().min((INFINITE - 1) as u128) as u32;
+    match unsafe { WaitForSingleObject(proc.handle(), millis) } {
+        WAIT_OBJECT_0 => {}
+        WAIT_TIMEOUT => return Err(timed_out()),
+        _ => return Err(std::io::Error::last_os_error().into()),
+    }
+    let mut code = 0;
+    unsafe { GetExitCodeProcess(proc.handle(), &mut code) }.context("GetExitCodeProcess")?;
+    anyhow::ensure!(code == 0, "{name} exited with code {code}: {}", String::from_utf8_lossy(&err).trim());
+    Ok(out)
 }
 
 /// Runs this exe with `args` as the console user and returns what it wrote
@@ -841,6 +989,23 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn win32_command_line_preserves_empty_and_quoted_arguments() {
+        let exe = Path::new(r"C:\Program Files\rc.exe");
+        assert_eq!(
+            win32_command_line(exe, &["", "a b", "用户", r#"a"b"#, r#"c\"d"#, r"C:\dir\", "&|<>"]).unwrap(),
+            r#""C:\Program Files\rc.exe" "" "a b" "用户" "a\"b" "c\\\"d" "C:\dir\\" "&|<>""#
+        );
+        assert!(win32_command_line(exe, &["x\0y"]).is_err());
+    }
+
+    #[test]
+    fn checked_output_reports_stderr_and_nonzero_exit() {
+        let child = exec(false, "[Console]::Error.WriteLine('start failed'); exit 7", None).unwrap();
+        let error = checked_output(child, "helper", Duration::from_secs(15)).unwrap_err().to_string();
+        assert!(error.contains("code 7") && error.contains("start failed"), "{error}");
+    }
 
     fn run(cmd: &str) -> (String, String, u32) {
         let e = exec(false, cmd, None).unwrap();

@@ -1,43 +1,96 @@
-//! The OPEN frame uses the existing terminal admission and device proof. Only
-//! after both peers agree on the version is the stream an opaque SSH transport.
+//! Each SSH stream goes through terminal admission and exact WSL version
+//! negotiation. Direct streams carry raw SSH. The lobby forwards frames only.
 use super::{
-    client,
-    protocol::{Open, What},
+    client::{self, Transport},
+    protocol::{CHUNK, DATA, Open, What, read_frame_io, write_frame_io},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use iroh::endpoint::{RecvStream, SendStream};
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
-    io::{self, AsyncRead, AsyncWrite, AsyncWriteExt},
+    io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpListener,
     time::timeout,
 };
 
 pub fn config(device: &str) -> Result<()> {
+    let exe = std::env::current_exe().ok().filter(|p| p.is_absolute());
+    let path = exe.as_deref().and_then(|p| p.to_str());
+    println!("{}", ssh_config(device, path)?);
+    Ok(())
+}
+
+fn ssh_config(device: &str, exe: Option<&str>) -> Result<String> {
     ensure!(
         !device.is_empty()
             && device.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
             && !device.starts_with('-'),
         "use a device ID or a simple alias"
     );
-    println!(
+    // OpenSSH expands percent tokens before passing ProxyCommand to the
+    // platform shell. Keep the executable a single double-quoted argument.
+    let path = exe
+        .filter(|p| !p.contains(['\r', '\n', '\0']))
+        .unwrap_or("remote-control");
+    let mut quoted = String::new();
+    for ch in path.chars() {
+        if ch == '%' {
+            quoted.push('%');
+        } else if ch == '"' || (cfg!(unix) && matches!(ch, '$' | '`' | '\\')) {
+            quoted.push('\\');
+        }
+        quoted.push(ch);
+    }
+    Ok(format!(
         r#"# Client: ~/.ssh/config
 Host rcy-{device}
     HostName rcy-{device}
-    ProxyCommand remote-control wsl-proxy {device}
+    ProxyCommand "{quoted}" wsl-proxy {device}
     StrictHostKeyChecking ask
 
 # Windows: %UserProfile%\.wslconfig
 # [wsl2]
 # localhostForwarding=true
+# vmIdleTimeout=60000
 
 # WSL: /etc/ssh/sshd_config
 # Port 2223
 # ListenAddress 127.0.0.1
 # PasswordAuthentication no
-# PermitRootLogin no"#
-    );
-    Ok(())
+# PermitRootLogin no
+# Ubuntu 24.04: prevent ssh.socket from overriding the configured port:
+# sudo systemctl disable --now ssh.socket
+# sudo systemctl enable --now ssh.service && sudo systemctl restart ssh.service"#
+    ))
+}
+
+static ACTIVE_TUNNELS: AtomicUsize = AtomicUsize::new(0);
+
+#[allow(dead_code)] // Read by the status panel once integrated.
+pub(crate) fn active_tunnel_count() -> usize {
+    ACTIVE_TUNNELS.load(Ordering::Relaxed)
+}
+
+struct ActiveTunnel;
+
+impl ActiveTunnel {
+    fn enter() -> Self {
+        ACTIVE_TUNNELS.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for ActiveTunnel {
+    fn drop(&mut self) {
+        ACTIVE_TUNNELS.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 pub fn run(device: &str, listen: Option<SocketAddr>) -> Result<()> {
@@ -49,20 +102,22 @@ pub fn run(device: &str, listen: Option<SocketAddr>) -> Result<()> {
     };
     let result = rt.block_on(async {
         let Some(addr) = listen else {
-            return proxy(id, io::stdin(), io::stdout()).await;
+            return proxy(id, None, io::stdin(), io::stdout()).await;
         };
         ensure!(addr.ip().is_loopback(), "only loopback listeners are allowed");
         let listener = TcpListener::bind(addr).await?;
         eprintln!("WSL SSH listening on {}", listener.local_addr()?);
-        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(16));
+        let slots = Arc::new(tokio::sync::Semaphore::new(16));
+        let tunnel = Arc::new(Tunnel::default());
         loop {
             let slot = slots.clone().acquire_owned().await?;
             let (socket, _) = listener.accept().await?;
             socket.set_nodelay(true)?;
+            let tunnel = tunnel.clone();
             tokio::spawn(async move {
                 let _slot = slot;
                 let (read, write) = socket.into_split();
-                if let Err(e) = proxy(id, read, write).await {
+                if let Err(e) = proxy(id, Some(&tunnel), read, write).await {
                     eprintln!("WSL SSH: {e:#}");
                 }
             });
@@ -73,34 +128,126 @@ pub fn run(device: &str, listen: Option<SocketAddr>) -> Result<()> {
     result
 }
 
-async fn proxy(id: iroh::EndpointId, read: impl AsyncRead + Unpin, write: impl AsyncWrite + Unpin) -> Result<()> {
+#[derive(Default)]
+struct Tunnel {
+    direct: tokio::sync::Mutex<Option<client::DirectConnection>>,
+}
+
+impl Tunnel {
+    async fn connection(&self, id: iroh::EndpointId) -> Result<client::DirectConnection> {
+        // Serialize only dialing, never admission or forwarding.
+        let mut cached = self.direct.lock().await;
+        if let Some(connection) = cached.as_ref().filter(|c| c.conn.close_reason().is_none()) {
+            return Ok(connection.clone());
+        }
+        let connection = client::dial(id).await?;
+        *cached = Some(connection.clone());
+        Ok(connection)
+    }
+
+    async fn connect(&self, id: iroh::EndpointId, open: Open) -> Result<Transport> {
+        use iroh::endpoint::ConnectionError;
+        let cached = self
+            .direct
+            .lock()
+            .await
+            .clone()
+            .filter(|c| c.conn.close_reason().is_none());
+        if let Some(connection) = cached {
+            let conn = connection.conn.clone();
+            let result = client::open_direct(connection, open.clone()).await;
+            // A cached transport can expire between the check and OPEN.
+            // Never replay an admission denial or a version mismatch.
+            let stale = match conn.close_reason() {
+                Some(ConnectionError::TimedOut | ConnectionError::Reset) => true,
+                Some(ConnectionError::ApplicationClosed(c)) => c.error_code.into_inner() == 0,
+                _ => false,
+            };
+            if result.is_ok() || !stale {
+                return result.map(Transport::Direct);
+            }
+        } else if let Some(session) = client::try_connect_pooled(id, &open).await? {
+            return Ok(session);
+        }
+        client::open_direct(self.connection(id).await?, open)
+            .await
+            .map(Transport::Direct)
+    }
+}
+
+async fn proxy(
+    id: iroh::EndpointId,
+    tunnel: Option<&Tunnel>,
+    read: impl AsyncRead + Unpin,
+    write: impl AsyncWrite + Unpin,
+) -> Result<()> {
     let open = Open::basic(What::WslSsh, String::new(), String::new());
-    let session = timeout(Duration::from_secs(60), client::connect(id, open)).await??;
-    let result = bridge(read, write, session.send, session.recv).await;
-    client::bye(&session.conn, &session.ep).await;
+    let mut session = timeout(Duration::from_secs(60), async {
+        match tunnel {
+            Some(tunnel) => tunnel.connect(id, open).await,
+            None => client::connect_session(id, open).await,
+        }
+    })
+    .await
+    .context("WSL SSH connection timed out")??;
+    let result = match &mut session {
+        Transport::Direct(s) => bridge(read, write, &mut s.send, &mut s.recv, false).await,
+        Transport::Pooled(s) => bridge(read, write, &mut s.send, &mut s.recv, true).await,
+    };
+    // Closing a shared connection here would tear down every sibling stream.
+    if tunnel.is_none() {
+        session.close().await;
+    }
     result
 }
 
-async fn bridge(
-    mut read: impl AsyncRead + Unpin,
-    mut write: impl AsyncWrite + Unpin,
-    mut send: SendStream,
-    mut recv: RecvStream,
-) -> Result<()> {
-    // Preserve half-close on upload EOF, but never wait for stdin after server EOF.
-    let upload = async {
+// Advertised before READY so a client can fall back to raw direct SSH on
+// older hosts. Both ends strip DATA headers before passing bytes to SSH.
+pub(super) const FRAMED_SSH: &[u8] = b"rcy/wsl-frames/1";
+
+async fn to_peer(mut read: impl AsyncRead + Unpin, mut send: impl AsyncWrite + Unpin, framed: bool) -> Result<()> {
+    if framed {
+        let mut buf = vec![0; CHUNK];
+        loop {
+            let n = read.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            write_frame_io(&mut send, DATA, &buf[..n]).await?;
+        }
+    } else {
         io::copy(&mut read, &mut send).await?;
-        send.finish()?;
-        anyhow::Ok(())
-    };
-    let download = async {
+    }
+    send.shutdown().await?;
+    Ok(())
+}
+
+async fn from_peer(mut recv: impl AsyncRead + Unpin, mut write: impl AsyncWrite + Unpin, framed: bool) -> Result<()> {
+    if framed {
+        while let Some((kind, payload)) = read_frame_io(&mut recv).await? {
+            ensure!(kind == DATA, "unexpected WSL SSH frame {kind}");
+            write.write_all(&payload).await?;
+        }
+    } else {
         io::copy(&mut recv, &mut write).await?;
-        write.shutdown().await?;
-        anyhow::Ok(())
-    };
+    }
+    write.shutdown().await?;
+    Ok(())
+}
+
+async fn bridge(
+    read: impl AsyncRead + Unpin,
+    write: impl AsyncWrite + Unpin,
+    send: impl AsyncWrite + Unpin,
+    recv: impl AsyncRead + Unpin,
+    framed: bool,
+) -> Result<()> {
+    let _active = ActiveTunnel::enter();
+    // Preserve half-close on upload EOF, but never wait for stdin after server EOF.
+    let download = from_peer(recv, write, framed);
     tokio::pin!(download);
     tokio::select! {
-        r = upload => { r?; download.await }
+        r = to_peer(read, send, framed) => { r?; download.await }
         r = &mut download => r,
     }
 }
@@ -110,82 +257,143 @@ pub async fn serve(_: SendStream, _: RecvStream, _: bool, _: &std::path::Path) -
     anyhow::bail!("WSL SSH requires a Windows host")
 }
 
+#[cfg(any(windows, test))]
+fn parse_wsl_running_list(bytes: &[u8]) -> Vec<String> {
+    let units: Vec<_> = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    String::from_utf16_lossy(&units)
+        .trim_start_matches('\u{feff}')
+        .replace('\0', "")
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+#[cfg(windows)]
+fn wsl_command() -> Result<std::process::Command> {
+    use std::os::windows::process::CommandExt;
+    use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+    let exe = std::path::PathBuf::from(std::env::var_os("SystemRoot").context("SystemRoot missing")?)
+        .join(r"System32\wsl.exe");
+    let mut cmd = std::process::Command::new(exe);
+    cmd.creation_flags(CREATE_NO_WINDOW.0)
+        .stdin(std::process::Stdio::null());
+    Ok(cmd)
+}
+
 #[cfg(windows)]
 pub fn activate(distro: &str) -> Result<()> {
-    use std::os::windows::process::CommandExt;
     crate::rcy::validate_distro(distro)?;
-    let exe = std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or_else(|| anyhow::anyhow!("SystemRoot"))?)
-        .join(r"System32\wsl.exe");
-    for args in [&["/usr/sbin/service", "ssh", "start"][..], &["/usr/sbin/sshd"][..]] {
-        let status = std::process::Command::new(&exe)
-            .creation_flags(0x08000000)
-            .args(["-d", distro, "-u", "root", "--exec"])
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .status()?;
-        if status.success() {
-            return Ok(());
-        }
+    const START_SSH: &str = "mkdir -p /run/sshd && \
+        (systemctl start ssh 2>/dev/null || systemctl start sshd 2>/dev/null || \
+         service ssh start 2>/dev/null || service sshd start 2>/dev/null || /usr/sbin/sshd)";
+    let result = wsl_command()?
+        .args(["-d", distro, "-u", "root", "--exec", "/bin/sh", "-c", START_SSH])
+        .output()
+        .context("launch wsl.exe")?;
+    ensure!(
+        result.status.success(),
+        "unable to start sshd in {distro} ({}): {}",
+        result.status,
+        String::from_utf8_lossy(&result.stderr).trim()
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn connect_sshd(cfg: &crate::rcy::Config, service: bool) -> Result<tokio::net::TcpStream> {
+    use tokio::net::TcpStream;
+    let addr = (std::net::Ipv4Addr::LOCALHOST, cfg.wsl_ssh_port);
+    let _guard = START.lock().await;
+    match TcpStream::connect(addr).await {
+        Ok(s) => return Ok(s),
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => (),
+        Err(e) => return Err(e.into()),
     }
-    anyhow::bail!("unable to start WSL sshd")
+    let distro = cfg.wsl_distro.clone();
+    let launch = tokio::task::spawn_blocking(move || {
+        if service {
+            crate::term_proc::self_as_user_checked(&["wsl-activate", &distro], Duration::from_secs(30))
+                .context("start WSL SSH as the signed-in console user")?;
+            Ok(())
+        } else {
+            activate(&distro)
+        }
+    });
+    let poll = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if let Ok(socket) = TcpStream::connect(addr).await {
+                return Ok(socket);
+            }
+        }
+    };
+    tokio::pin!(poll);
+    tokio::select! {
+        biased;
+        result = launch => { result??; poll.await }
+        socket = &mut poll => socket,
+    }
 }
 
 #[cfg(windows)]
 pub async fn serve(mut send: SendStream, recv: RecvStream, service: bool, key: &std::path::Path) -> Result<()> {
-    use super::protocol::{READY, write_frame};
-    use std::net::Ipv4Addr;
-    use tokio::net::TcpStream;
-
+    use super::protocol::{ERROR, READY, write_frame};
     static LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+    write_frame(&mut send, DATA, FRAMED_SSH).await?;
     let _slot = LIMIT.try_acquire()?;
-    let cfg = crate::rcy::Config::load(key)?;
-    ensure!(cfg.wsl_ssh_enabled, "WSL SSH disabled");
-    crate::rcy::validate_distro(&cfg.wsl_distro)?;
-    let addr = (Ipv4Addr::LOCALHOST, cfg.wsl_ssh_port);
-    let _lease = IdleLease::acquire(key, &cfg, service).await;
-    let socket = timeout(Duration::from_secs(12), async {
-        let _guard = START.lock().await;
-        match TcpStream::connect(addr).await {
-            Ok(s) => return Ok(s),
-            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => (),
-            Err(e) => return Err(e.into()),
+    let start = async {
+        let cfg = crate::rcy::Config::load(key)?;
+        ensure!(cfg.wsl_ssh_enabled, "WSL SSH disabled");
+        crate::rcy::validate_distro(&cfg.wsl_distro)?;
+        let lease = IdleLease::acquire(key, &cfg, service).await;
+        let socket = connect_sshd(&cfg, service).await?;
+        socket.set_nodelay(true)?;
+        anyhow::Ok((lease, socket))
+    };
+    let (_lease, mut socket) = match timeout(Duration::from_secs(35), start)
+        .await
+        .context("WSL SSH not listening after 35 seconds")
+        .and_then(|r| r)
+    {
+        Ok(pair) => pair,
+        Err(e) => {
+            let _ = write_frame(&mut send, ERROR, format!("{e:#}").as_bytes()).await;
+            return Err(e);
         }
-        if service {
-            ensure!(
-                crate::term_proc::env_state() != "headless",
-                "sign in to the WSL owner account"
-            );
-        }
-        let distro = cfg.wsl_distro;
-        let launch = tokio::task::spawn_blocking(move || {
-            if service {
-                crate::term_proc::self_as_user(&format!("wsl-activate {distro}"), Duration::from_secs(12))?;
-                Ok(())
-            } else {
-                activate(&distro)
-            }
-        });
-        let mut launch = Some(launch);
-        loop {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            if let Ok(s) = TcpStream::connect(addr).await {
-                return anyhow::Ok(s);
-            }
-            if let Some(task) = launch.as_ref()
-                && task.is_finished()
-            {
-                launch.take().unwrap().await??;
-            }
-        }
-    })
-    .await??;
-    socket.set_nodelay(true)?;
+    };
     write_frame(&mut send, READY, rc_proto::extensions::WSL_READY).await?;
-    let (read, write) = socket.into_split();
-    let mut tcp = io::join(read, write);
-    let mut quic = io::join(recv, send);
-    io::copy_bidirectional(&mut tcp, &mut quic).await?;
+    let _active = ActiveTunnel::enter();
+    let mut recv = io::BufReader::new(recv);
+    if framed_ssh_requested(&mut recv).await? {
+        let (read, write) = socket.into_split();
+        tokio::try_join!(to_peer(read, send, true), from_peer(recv, write, true))?;
+    } else {
+        let mut quic = io::join(recv, send);
+        io::copy_bidirectional(&mut socket, &mut quic).await?;
+    }
     Ok(())
+}
+
+// A pooled client opts in with an empty DATA frame, even if the local TCP
+// client is waiting for the server banner. A raw SSH identification starts
+// with "SSH-", never DATA. Leave all raw bytes buffered for the SSH server.
+#[cfg(any(windows, test))]
+async fn framed_ssh_requested(reader: &mut (impl io::AsyncBufRead + Unpin)) -> Result<bool> {
+    use tokio::io::AsyncBufReadExt;
+    if let Ok(result) = timeout(Duration::from_secs(3), reader.fill_buf()).await
+        && result?.first() == Some(&DATA)
+    {
+        let request = timeout(Duration::from_secs(3), read_frame_io(reader)).await??;
+        ensure!(request == Some((DATA, Vec::new())), "invalid WSL SSH framing request");
+        Ok(true)
+    } else {
+        Ok(false) // Legacy banner-first or direct client.
+    }
 }
 
 #[cfg(windows)]
@@ -194,11 +402,15 @@ static START: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static ACTIVE: std::sync::Mutex<(usize, u64)> = std::sync::Mutex::new((0, 0));
 
 #[cfg(windows)]
-struct IdleLease {
+struct IdleLease(Option<Reclaim>);
+
+#[cfg(windows)]
+struct Reclaim {
     key: std::path::PathBuf,
-    distro: String,
-    delay: u32,
+    cfg: crate::rcy::Config,
+    logon: Option<crate::term_proc::ConsoleLogon>,
 }
+
 #[cfg(windows)]
 impl IdleLease {
     async fn acquire(key: &std::path::Path, cfg: &crate::rcy::Config, service: bool) -> Self {
@@ -206,80 +418,200 @@ impl IdleLease {
         let mut state = ACTIVE.lock().unwrap();
         state.0 += 1;
         state.1 = state.1.wrapping_add(1);
-        // A Session 0 service may be serving a different console user at expiry.
-        let delay = if !service && cfg.wsl_dedicated {
-            cfg.wsl_idle_shutdown_secs
-        } else {
-            0
-        };
-        Self {
-            key: key.to_owned(),
-            distro: cfg.wsl_distro.clone(),
-            delay,
+        drop(state);
+        if !cfg.wsl_dedicated || cfg.wsl_idle_shutdown_secs == 0 {
+            return Self(None);
         }
+        let logon = if service {
+            let Ok(logon) = crate::term_proc::console_logon() else {
+                return Self(None);
+            };
+            Some(logon)
+        } else {
+            None
+        };
+        Self(Some(Reclaim {
+            key: key.to_owned(),
+            cfg: cfg.clone(),
+            logon,
+        }))
     }
 }
+
 #[cfg(windows)]
 impl Drop for IdleLease {
     fn drop(&mut self) {
         let epoch = {
             let mut state = ACTIVE.lock().unwrap();
             state.0 -= 1;
-            if state.0 != 0 || self.delay == 0 {
+            if state.0 != 0 {
                 return;
             }
             state.1
         };
-        let (key, distro, delay) = (self.key.clone(), self.distro.clone(), self.delay);
+        let Some(reclaim) = self.0.take() else { return };
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(delay.into())).await;
-            tokio::task::spawn_blocking(move || {
-                use std::os::windows::process::CommandExt;
-                let _guard = START.blocking_lock();
-                if *ACTIVE.lock().unwrap() != (0, epoch) {
-                    return;
+            tokio::time::sleep(Duration::from_secs(reclaim.cfg.wsl_idle_shutdown_secs.into())).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(e) = reclaim.run(epoch) {
+                    crate::log!("WSL idle shutdown skipped: {e:#}");
                 }
-                let Ok(c) = crate::rcy::Config::load(&key) else { return };
-                if !c.wsl_ssh_enabled || !c.wsl_dedicated || c.wsl_distro != distro || c.wsl_idle_shutdown_secs != delay
-                {
-                    return;
-                }
-                let Some(root) = std::env::var_os("SystemRoot") else {
-                    return;
-                };
-                let exe = std::path::PathBuf::from(root).join(r"System32\wsl.exe");
-                let Ok(running) = std::process::Command::new(&exe)
-                    .creation_flags(0x08000000)
-                    .args(["--list", "--running", "--quiet"])
-                    .output()
-                else {
-                    return;
-                };
-                let units: Vec<_> = running
-                    .stdout
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                    .collect();
-                if !running.status.success() || !String::from_utf16_lossy(&units).lines().any(|s| s.trim() == distro) {
-                    return;
-                }
-                let Ok(check) = std::process::Command::new(&exe)
-                    .creation_flags(0x08000000)
-                    .args(["-d", &distro, "--exec", "/usr/bin/ps", "-eo", "tty="])
-                    .output()
-                else {
-                    return;
-                };
-                if !check.status.success() || !String::from_utf8_lossy(&check.stdout).lines().all(|s| s.trim() == "?") {
-                    return;
-                }
-                let _ = std::process::Command::new(exe)
-                    .creation_flags(0x08000000)
-                    .args(["--terminate", &distro])
-                    .output();
             })
-            .await
-            .ok();
+            .await;
         });
+    }
+}
+
+#[cfg(any(windows, test))]
+fn no_interactive_ttys(output: &[u8]) -> bool {
+    let mut lines = output
+        .split(|&b| b == b'\n')
+        .map(<[u8]>::trim_ascii)
+        .filter(|s| !s.is_empty());
+    lines.next() == Some(b"?".as_slice()) && lines.all(|s| s == b"?")
+}
+
+#[cfg(windows)]
+impl Reclaim {
+    fn wsl(&self, args: &[&str]) -> Result<Vec<u8>> {
+        if let Some(logon) = self.logon {
+            return crate::term_proc::wsl_as_user_checked(logon, args);
+        }
+        let result = wsl_command()?.args(args).output()?;
+        ensure!(result.status.success(), "wsl.exe failed: {}", result.status);
+        Ok(result.stdout)
+    }
+
+    fn still_idle(&self, epoch: u64) -> Result<bool> {
+        if *ACTIVE.lock().unwrap() != (0, epoch) {
+            return Ok(false);
+        }
+        if let Some(logon) = self.logon
+            && crate::term_proc::console_logon()? != logon
+        {
+            return Ok(false);
+        }
+        let current = crate::rcy::Config::load(&self.key)?;
+        Ok(serde_json::to_vec(&current)? == serde_json::to_vec(&self.cfg)?)
+    }
+
+    fn run(self, epoch: u64) -> Result<()> {
+        if !self.still_idle(epoch)? {
+            return Ok(());
+        }
+        let distro = &self.cfg.wsl_distro;
+        let running = self.wsl(&["--list", "--running", "--quiet"])?;
+        if !parse_wsl_running_list(&running).contains(distro) {
+            return Ok(());
+        }
+        let ps = |path: &str| self.wsl(&["-d", distro, "--exec", path, "-eo", "tty="]);
+        let ttys = ps("/usr/bin/ps").or_else(|_| ps("/bin/ps"))?;
+        if !no_interactive_ttys(&ttys) {
+            return Ok(());
+        }
+        // Let a new lease invalidate slow read-only probes. Only serialize
+        // the final recheck and termination against acquire/activation.
+        let _guard = START.blocking_lock();
+        if self.still_idle(epoch)? {
+            self.wsl(&["--terminate", distro])?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::term::protocol::frame;
+
+    fn utf16le(text: &str) -> Vec<u8> {
+        text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn parse_running_distros_strips_utf16_bom() {
+        assert_eq!(
+            parse_wsl_running_list(&utf16le("\u{feff} Ubuntu \0\r\n\r\n Debian\r\n\0")),
+            ["Ubuntu", "Debian"]
+        );
+    }
+
+    #[test]
+    fn parse_running_distros_without_bom_preserves_first_name() {
+        assert_eq!(
+            parse_wsl_running_list(&utf16le("Ubuntu-24.04\n测试\n")),
+            ["Ubuntu-24.04", "测试"]
+        );
+        assert!(parse_wsl_running_list(&utf16le("\u{feff}\0\r\n")).is_empty());
+        assert!(parse_wsl_running_list(&[]).is_empty());
+    }
+
+    #[test]
+    fn idle_shutdown_requires_positive_evidence_of_no_tty() {
+        assert!(no_interactive_ttys(b"?  \n  ?\r\n"));
+        for output in [b"".as_slice(), b"\n", b"?\npts/0\n", b"tty1\n", b"\xff"] {
+            assert!(!no_interactive_ttys(output));
+        }
+    }
+
+    #[test]
+    fn wsl_config_uses_quoted_exe_path() {
+        let config = ssh_config("pc-1", Some("/Applications/Remote Control/100%/rc")).unwrap();
+        assert!(config.contains(r#"ProxyCommand "/Applications/Remote Control/100%%/rc" wsl-proxy pc-1"#));
+        assert!(config.contains("vmIdleTimeout=60000") && config.contains("disable --now ssh.socket"));
+        assert!(
+            ssh_config("pc", None)
+                .unwrap()
+                .contains(r#"ProxyCommand "remote-control" wsl-proxy pc"#)
+        );
+        assert!(ssh_config("pc\nHost *", None).is_err());
+        assert!(ssh_config("-oProxyCommand", None).is_err());
+    }
+
+    #[tokio::test]
+    async fn ssh_framing_preserves_raw_banner_and_requires_empty_opt_in() -> Result<()> {
+        let banner = b"SSH-2.0-OpenSSH_9.9\r\n";
+        let mut raw = &banner[..];
+        assert!(!framed_ssh_requested(&mut raw).await?);
+        assert_eq!(raw, banner);
+        let opt_in = [frame(DATA, &[]), frame(DATA, banner)].concat();
+        let mut framed = opt_in.as_slice();
+        assert!(framed_ssh_requested(&mut framed).await?);
+        assert_eq!(read_frame_io(&mut framed).await?, Some((DATA, banner.to_vec())));
+        assert!(framed_ssh_requested(&mut frame(DATA, b"bad").as_slice()).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bridge_preserves_binary_data_half_close_and_remote_eof() -> Result<()> {
+        for framed in [false, true] {
+            let bytes = (0..CHUNK + 5).map(|i| i as u8).collect::<Vec<_>>();
+            let (client, host) = io::duplex(1024);
+            let (recv, send) = io::split(client);
+            let (input, output) = io::split(host);
+            let mut reply = Vec::new();
+            let server = async {
+                let mut request = Vec::new();
+                from_peer(input, &mut request, framed).await?;
+                assert_eq!(request, bytes);
+                assert_eq!(active_tunnel_count(), 1);
+                to_peer(request.as_slice(), output, framed).await
+            };
+            timeout(Duration::from_secs(5), async {
+                tokio::try_join!(bridge(bytes.as_slice(), &mut reply, send, recv, framed), server)
+            })
+            .await??;
+            assert_eq!(reply, bytes);
+            assert_eq!(active_tunnel_count(), 0);
+
+            let (blocked, _open) = io::duplex(1);
+            timeout(
+                Duration::from_secs(1),
+                bridge(blocked, io::sink(), io::sink(), io::empty(), framed),
+            )
+            .await??;
+            assert_eq!(active_tunnel_count(), 0);
+        }
+        Ok(())
     }
 }
