@@ -732,7 +732,13 @@ fn main() -> Result<()> {
         Cmd::Devices(a) => cli::devices(a),
         #[cfg(win_mac_desktop)]
         Cmd::Sync(args) => crate::files::sync::run(args),
-        Cmd::Kvm { action } => rcy::kvm(action),
+        Cmd::Kvm { action } => {
+            #[cfg(all(win_mac_desktop, target_os = "macos"))]
+            if matches!(action, rcy::Kvm::Connect { .. }) {
+                return macsys::with_main_run_loop(move || rcy::kvm(action));
+            }
+            rcy::kvm(action)
+        }
         Cmd::WslProxy { device } => term::wsl::run(&device, None),
         Cmd::WslTunnel { device, listen } => term::wsl::run(&device, Some(listen)),
         Cmd::WslSshConfig { device } => term::wsl::config(&device),

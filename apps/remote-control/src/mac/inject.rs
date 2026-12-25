@@ -136,6 +136,10 @@ fn skylight_cursor() -> Option<&'static SkyLightCursor> {
     .as_ref()
 }
 
+pub(crate) fn allow_background_cursor() {
+    let _ = skylight_cursor();
+}
+
 fn reveal_cursor_if_hidden() {
     if unsafe { CGCursorIsVisible() } != 0 {
         return;

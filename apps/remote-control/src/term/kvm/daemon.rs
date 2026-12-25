@@ -157,7 +157,7 @@ pub(super) async fn maintain(id: EndpointId) -> Result<()> {
         if (cfg.dorm_ssids.is_empty() && cfg.dorm_gateway_macs.is_empty())
             || Network::refresh(&cfg).await.is_ok_and(|network| network.allowed)
         {
-            let open = Open::basic(What::KvmInput, String::new(), String::new());
+            let open = Open::basic(What::KvmInput, std::env::consts::OS.into(), String::new());
             match timeout(Duration::from_secs(30), client::connect(id, open)).await {
                 Ok(Ok(session)) => {
                     runtime.set(RuntimePhase::Standby);
@@ -167,6 +167,7 @@ pub(super) async fn maintain(id: EndpointId) -> Result<()> {
                         session.send,
                         session.recv,
                         &key,
+                        session.kvm_host_mac,
                         false,
                         false,
                     )

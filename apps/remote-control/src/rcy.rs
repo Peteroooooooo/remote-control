@@ -307,8 +307,8 @@ impl SmartMacMapper {
     const CTRL: u16 = 0x1d;
 
     fn shortcut(scan: u16) -> bool {
-        // C V X Z A F S W T R L N P Y
-        matches!(scan, 0x2e | 0x2f | 0x2d | 0x2c | 0x1e | 0x21 | 0x1f | 0x11 | 0x14 | 0x13 | 0x26 | 0x31 | 0x19 | 0x15)
+        // C V X Z A F S W T R L N O P Y
+        matches!(scan, 0x2e | 0x2f | 0x2d | 0x2c | 0x1e | 0x21 | 0x1f | 0x11 | 0x14 | 0x13 | 0x26 | 0x31 | 0x18 | 0x19 | 0x15)
     }
 
     fn ctrl(&mut self, send: &mut impl FnMut(u16, bool)) {
@@ -390,7 +390,12 @@ impl SmartMacMapper {
             self.ctrl(&mut send);
             return;
         }
-        if self.command != 0 && self.control == 0 && self.other_modifiers == 0 && Self::shortcut(scan) {
+        // Shift is part of e.g. ⌘⇧Z. Keep Command deferred until the actual key.
+        if matches!(scan, 0x2a | 0x36) {
+            send(scan, true);
+            return;
+        }
+        if self.command != 0 && self.control == 0 && self.other_modifiers & 12 == 0 && Self::shortcut(scan) {
             self.used = true;
             if self.win_sent {
                 send(Self::WIN, false);
@@ -427,7 +432,7 @@ mod smart_mac_tests {
 
     #[test]
     fn command_c_and_all_listed_chords_borrow_left_control() {
-        for k in [C, 0x2f, 0x2d, 0x2c, 0x1e, 0x21, 0x1f, 0x11, 0x14, 0x13, 0x26, 0x31, 0x19, 0x15] {
+        for k in [C, 0x2f, 0x2d, 0x2c, 0x1e, 0x21, 0x1f, 0x11, 0x14, 0x13, 0x26, 0x31, 0x18, 0x19, 0x15] {
             assert_eq!(
                 events(&[(CMD, true), (k, true), (k, false), (CMD, false)]),
                 [(CTRL, true), (k, true), (k, false), (CTRL, false)]
@@ -462,8 +467,18 @@ mod smart_mac_tests {
             let chord = [(CMD, true), (k, true), (k, false), (CMD, false)];
             assert_eq!(events(&chord), chord);
         }
-        let shifted = [(CMD, true), (0x2a, true), (0x1f, true), (0x1f, false), (0x2a, false), (CMD, false)];
-        assert_eq!(events(&shifted), shifted);
+    }
+
+    #[test]
+    fn command_shift_shortcuts_keep_shift_and_borrow_ctrl() {
+        for shift in [0x2a, 0x36] {
+            for k in [0x2c, 0x21, 0x14, 0x1f, 0x31, 0x19] {
+                assert_eq!(
+                    events(&[(CMD, true), (shift, true), (k, true), (k, false), (shift, false), (CMD, false)]),
+                    [(shift, true), (CTRL, true), (k, true), (k, false), (CTRL, false), (shift, false)]
+                );
+            }
+        }
     }
 
     #[test]

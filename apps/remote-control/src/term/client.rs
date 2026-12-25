@@ -105,6 +105,8 @@ pub struct Session {
     pub send: SendStream,
     pub recv: RecvStream,
     pub is_v2: bool,
+    #[cfg(win_mac_desktop)]
+    pub kvm_host_mac: bool,
 }
 
 /// A request routed through the local running node's pooled QUIC connection.
@@ -168,7 +170,7 @@ fn validate_ready(what: What, payload: &[u8]) -> Result<bool> {
     match what {
         What::WslSsh if payload != WSL_READY => bail!("peer does not support WSL SSH v1"),
         What::FileSync if payload != SYNC_READY => bail!("peer does not support folder sync v1"),
-        What::KvmInput if payload != KVM_READY => bail!("peer does not support Dorm KVM v1"),
+        What::KvmInput if !matches!(payload, KVM_READY | rc_proto::extensions::KVM_READY_MAC | rc_proto::extensions::KVM_READY_PC) => bail!("peer does not support Dorm KVM v1"),
         _ => Ok(payload.starts_with(READY_V2)),
     }
 }
@@ -434,7 +436,11 @@ pub(super) async fn open_direct(connection: DirectConnection, mut open: Open) ->
         match read_frame(&mut recv).await {
             Ok(Some((READY, payload))) => {
                 let is_v2 = validate_ready(open.what, &payload)?;
-                return Ok(Session { ep, conn, send, recv, is_v2 });
+                return Ok(Session {
+                    ep, conn, send, recv, is_v2,
+                    #[cfg(win_mac_desktop)]
+                    kvm_host_mac: open.what == What::KvmInput && payload == rc_proto::extensions::KVM_READY_MAC,
+                });
             }
             Ok(Some((ERROR, b))) => bail!("{}", String::from_utf8_lossy(&b)),
             // `\r`: the shell's console is raw (no carriage return at a line end).

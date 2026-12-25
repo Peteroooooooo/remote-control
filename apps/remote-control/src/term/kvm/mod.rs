@@ -347,6 +347,12 @@ impl Capture {
 
     fn handoff(&mut self, request: Handoff) -> bool {
         self.hotkeys.released = self.hotkeys.held;
+        #[cfg(windows)]
+        if let Err(e) = native::post_cursor(&request) {
+            crate::log!("KVM cursor handoff: {e:#}");
+            self.enabled.store(false, Ordering::Release);
+            return false;
+        }
         let local = self.handoff.try_send(request);
         let remote = self.tx.try_send(Msg::ReleaseAll);
         if local.is_err() || remote.is_err() {
@@ -509,7 +515,32 @@ impl Drop for Capture {
     }
 }
 
-fn capture(tx: InputSender, enabled: Arc<AtomicBool>, edge: Edge, smart_mac_keys: bool) -> Result<()> {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum KeyMode {
+    Native,
+    Physical,
+    Smart,
+}
+
+fn key_mode(host_mac: bool, smart: bool, cmd_as_ctrl: bool) -> KeyMode {
+    if host_mac || (!smart && cmd_as_ctrl) {
+        KeyMode::Native
+    } else if smart {
+        KeyMode::Smart
+    } else {
+        KeyMode::Physical
+    }
+}
+
+#[test]
+fn mac_key_mode_preserves_native_chords_between_macs() {
+    assert_eq!(key_mode(true, true, false), KeyMode::Native);
+    assert_eq!(key_mode(false, true, true), KeyMode::Smart);
+    assert_eq!(key_mode(false, false, true), KeyMode::Native);
+    assert_eq!(key_mode(false, false, false), KeyMode::Physical);
+}
+
+fn capture(tx: InputSender, enabled: Arc<AtomicBool>, wake: Arc<native::Wake>, edge: Edge, keys: KeyMode) -> Result<()> {
     // One sleeping worker per active hook. Drop Capture (and its sender)
     // before joining so the last handoff is processed even on a disconnect.
     std::thread::scope(|scope| {
@@ -517,8 +548,12 @@ fn capture(tx: InputSender, enabled: Arc<AtomicBool>, edge: Edge, smart_mac_keys
         std::thread::Builder::new()
             .name("kvm-handoff".into())
             .spawn_scoped(scope, move || {
+                #[cfg(target_os = "macos")]
                 let mut cursor = None;
                 while let Some(request) = requests.blocking_recv() {
+                    #[cfg(windows)]
+                    let _ = request;
+                    #[cfg(target_os = "macos")]
                     match request {
                         Handoff::Enter => cursor = Some(native::CursorGuard::enter()),
                         Handoff::Leave(position) => {
@@ -531,7 +566,7 @@ fn capture(tx: InputSender, enabled: Arc<AtomicBool>, edge: Edge, smart_mac_keys
                 }
             })?;
         let mut state = Capture::new(tx, handoff, enabled, edge);
-        native::capture(&mut state, smart_mac_keys)
+        native::capture(&mut state, &wake, keys)
     })
 }
 
@@ -551,6 +586,7 @@ pub async fn serve(
     recv: RecvStream,
     key: &Path,
     service: bool,
+    client_os: &str,
 ) -> Result<()> {
     static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     let _slot = SLOT.try_acquire()?;
@@ -559,15 +595,16 @@ pub async fn serve(
         return Ok(());
     }
     let mut runtime = Runtime::new(id);
-    protocol::write_frame(&mut send, protocol::READY, rc_proto::extensions::KVM_READY).await?;
-    run(&mut runtime, conn, send, recv, key, true, service).await?;
+    protocol::write_frame(&mut send, protocol::READY, rc_proto::extensions::kvm_ready(client_os)).await?;
+    run(&mut runtime, conn, send, recv, key, cfg!(target_os = "macos"), true, service).await?;
     Ok(())
 }
 
-struct Stop(Arc<AtomicBool>);
+struct Stop(Arc<AtomicBool>, Arc<native::Wake>);
 impl Drop for Stop {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
+        self.1.stop();
     }
 }
 
@@ -594,9 +631,10 @@ struct Active {
 }
 
 impl Active {
-    fn start(conn: &Connection, cfg: &Config, host: bool, service: bool, peer_rtf: bool) -> Result<Self> {
+    fn start(conn: &Connection, cfg: &Config, host: bool, service: bool, peer_rtf: bool, key: &Path, host_mac: bool) -> Result<Self> {
         let enabled = Arc::new(AtomicBool::new(true));
-        let stop = Stop(enabled.clone());
+        let wake = Arc::new(native::Wake::default());
+        let stop = Stop(enabled.clone(), wake.clone());
         let (tx, mut rx) = input_channel();
         let (worker, sink, input) = if host {
             // Keep the injector on one native thread (Win32 handles are thread local).
@@ -616,10 +654,15 @@ impl Active {
             })?;
             (worker, Some(tx), None)
         } else {
-            let (edge, smart_mac_keys) = (cfg.kvm_edge, cfg.smart_mac_keys);
+            let edge = cfg.kvm_edge;
+            #[cfg(target_os = "macos")]
+            let cmd_as_ctrl = crate::store::Settings::load(&crate::store::settings_path(key)).cmd_as_ctrl;
+            #[cfg(windows)]
+            let cmd_as_ctrl = { let _ = key; false };
+            let keys = key_mode(host_mac, cfg.smart_mac_keys, cmd_as_ctrl);
             let worker = std::thread::Builder::new()
                 .name("kvm-hook".into())
-                .spawn(move || capture(tx, enabled, edge, smart_mac_keys))?;
+                .spawn(move || capture(tx, enabled, wake, edge, keys))?;
             (worker, None, Some(rx))
         };
         let (offers, outgoing) = mpsc::unbounded_channel();
@@ -686,12 +729,14 @@ async fn run(
     send: SendStream,
     recv: RecvStream,
     key: &Path,
+    host_mac: bool,
     host: bool,
     service: bool,
 ) -> Result<SessionEnd> {
     let mut session = Session {
         runtime,
         conn,
+        host_mac,
         host,
         service,
         active: None,
@@ -705,6 +750,7 @@ async fn run(
 struct Session<'a> {
     runtime: &'a mut Runtime,
     conn: &'a Connection,
+    host_mac: bool,
     host: bool,
     service: bool,
     active: Option<Active>,
@@ -830,7 +876,7 @@ impl Session<'_> {
                 }
             } else {
                 self.active =
-                    Some(Active::start(conn, &cfg, self.host, self.service, peer_rtf).context(InputUnavailable)?);
+                    Some(Active::start(conn, &cfg, self.host, self.service, peer_rtf, key, self.host_mac).context(InputUnavailable)?);
             }
             self.runtime.set(phase);
 

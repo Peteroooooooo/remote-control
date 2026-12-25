@@ -1218,7 +1218,7 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
             host::track(&conn);
         }
         sh.changed();
-        let result = term::kvm::serve(device, &conn, send, recv, &sh.opts.key, sh.opts.service).await;
+        let result = term::kvm::serve(device, &conn, send, recv, &sh.opts.key, sh.opts.service, &open.text).await;
         conn.close(0u32.into(), b"KVM ended");
         drop(guard);
         host::untrack(&conn, &sh.privacy).await;
