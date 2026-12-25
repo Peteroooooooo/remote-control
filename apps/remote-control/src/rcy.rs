@@ -12,8 +12,7 @@ pub enum Edge {
     Bottom,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[cfg_attr(test, derive(PartialEq))]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub kvm_auto_peer: String,
@@ -112,6 +111,36 @@ impl Config {
         cfg.validate()?;
         Ok(cfg)
     }
+    /// Serialize the read-modify-write with CLI, tray and viewer writers.
+    pub(crate) fn update(key: &Path, edit: impl FnOnce(&mut Self)) -> Result<Self> {
+        crate::store::with_file_lock(&Self::path(key), || {
+            let mut latest = Self::load(key)?;
+            edit(&mut latest);
+            latest.save(key)?;
+            Ok(latest)
+        })
+    }
+
+    #[cfg(any(test, win_mac_desktop))]
+    pub(crate) fn merge(&self, original: &Self, latest: &Self) -> Result<Self> {
+        let base = serde_json::to_value(original)?;
+        let changes = serde_json::to_value(self)?;
+        let mut merged = serde_json::to_value(latest)?;
+        for (key, value) in changes.as_object().expect("rcY config is an object") {
+            if value != &base[key] { merged[key] = value.clone(); }
+        }
+        Ok(serde_json::from_value(merged)?)
+    }
+
+    #[cfg(win_mac_desktop)]
+    pub(crate) fn save_changes(&self, key: &Path, original: &Self) -> Result<Self> {
+        crate::store::with_file_lock(&Self::path(key), || {
+            let merged = self.merge(original, &Self::load(key)?)?;
+            merged.save(key)?;
+            Ok(merged)
+        })
+    }
+
     pub(crate) fn save(&self, key: &Path) -> Result<()> {
         self.validate()?;
         let path = Self::path(key);
@@ -122,7 +151,7 @@ impl Config {
 
 /// Cache only successfully parsed snapshots. A deletion restores defaults.
 #[cfg(win_mac_desktop)]
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct ConfigCache {
     stamp: Option<Option<(std::time::SystemTime, u64)>>,
 }
@@ -173,6 +202,17 @@ pub fn kvm(action: Kvm) -> Result<()> {
 }
 fn show(c: &Config) -> Result<()> {
     println!("KVM policy: enabled={}, edge={:?}, direct RTT < {} ms", c.kvm_enabled, c.kvm_edge, c.kvm_rtt_ms);
+    Ok(())
+}
+
+#[test]
+fn editor_keeps_unrelated_cli_changes() -> Result<()> {
+    let base = Config::default();
+    let cli = Config { kvm_enabled: true, ..base.clone() };
+    let editor = Config { clipboard_mib: 120, ..base.clone() };
+    let merged = editor.merge(&base, &cli)?;
+    assert!(merged.kvm_enabled);
+    assert_eq!(merged.clipboard_mib, 120);
     Ok(())
 }
 

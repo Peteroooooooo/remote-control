@@ -5,6 +5,7 @@ mod config;
 mod index;
 
 use super::platform::{Dir, default_dir, identity, modified, resolve, validate};
+use crate::i18n::tr;
 use crate::term::{
     client,
     protocol::{self, DATA, DONE, END, ERROR, OPEN, Open, READY, WAITING, What},
@@ -994,6 +995,7 @@ async fn push_batch(folders: &mut [Folder], batch: &mut Batch, args: &Args, peer
 struct Control {
     stop: tokio::sync::Notify,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    index_path: Mutex<Option<PathBuf>>,
     now: tokio::sync::Notify,
     status: Mutex<Status>,
 }
@@ -1105,6 +1107,9 @@ async fn drive(
         let folders = args.folders.iter()
             .map(|dir| Folder::new(dir.clone(), &args, &id, &task, &key))
             .collect::<Result<Vec<_>>>()?;
+        if !task.is_empty() {
+            *control.index_path.lock().unwrap() = folders.first().map(|f| f.cache.clone());
+        }
         // Arm before the initial walk so an edit during startup cannot be lost.
         let watcher = args.watch.then(|| start_watcher(&args, events, control, ui)).transpose()?;
         Ok((folders, watcher))
@@ -1327,6 +1332,32 @@ pub(crate) fn shutdown() {
     }
 }
 
+type Picker = std::sync::mpsc::Receiver<Result<Vec<PathBuf>>>;
+
+fn remove_index(key: &Path, task: &config::Task) -> Result<()> {
+    let control = task_control(&task.id);
+    ensure!(!control.status.lock().unwrap().running, "stop the task before removing it");
+    let mut paths = BTreeSet::new();
+    if let Some(path) = control.index_path.lock().unwrap().take() { paths.insert(path); }
+    if let Ok(peer) = task.device.parse() {
+        paths.insert(SyncIndex::path(key, &peer, &task.local_dir, &task.id));
+    } else {
+        // Legacy tasks allowed aliases. Resolve locally even if the node is offline.
+        let store = crate::store::Store::load(&crate::store::devices_path(key))?;
+        for device in store.devices {
+            paths.insert(SyncIndex::path(key, &device.id, &task.local_dir, &task.id));
+        }
+    }
+    for path in paths {
+        match fs::remove_file(path) {
+            Ok(()) => (),
+            Err(e) if e.kind() == ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
 #[derive(Default, Clone)]
 struct TaskPanel {
     key: PathBuf,
@@ -1336,10 +1367,13 @@ struct TaskPanel {
     excludes: String,
     error: String,
     load_failed: bool,
+    picker: Option<Arc<Mutex<Picker>>>,
+    editing: Option<String>,
 }
 
 enum Action {
-    Add,
+    Save,
+    Edit(usize),
     Remove(usize),
     Watch(usize),
     Stop(usize),
@@ -1373,9 +1407,16 @@ impl TaskPanel {
     fn apply(&mut self, action: Action, ctx: egui::Context) -> Result<()> {
         let mut tasks = self.tasks.clone();
         match action {
-            Action::Add => {
+            Action::Edit(i) => {
+                self.draft = tasks[i].clone();
+                self.directory = self.draft.local_dir.to_string_lossy().into_owned();
+                self.excludes = self.draft.excludes.join("\n");
+                self.editing = Some(self.draft.id.clone());
+            }
+            Action::Save => {
                 let mut task = self.draft.clone();
-                task.id = format!("{:032x}", super::nonce()?);
+                if self.editing.is_none() { task.id = format!("{:032x}", super::nonce()?); }
+                ensure!(!task.device.is_empty(), "{}", tr("请选择配对设备", "Choose a paired device"));
                 task.local_dir = self.directory.trim().into();
                 task.excludes = self
                     .excludes
@@ -1384,14 +1425,23 @@ impl TaskPanel {
                     .map(String::from)
                     .collect();
                 task.validate()?;
-                tasks.push(task);
+                if let Some(id) = &self.editing {
+                    let previous = tasks.iter_mut().find(|t| &t.id == id).context("task removed")?;
+                    ensure!(!task_control(id).status.lock().unwrap().running, "{}", tr("请先停止任务", "Stop the task first"));
+                    if previous.local_dir != task.local_dir || previous.device != task.device {
+                        remove_index(&self.key, previous)?;
+                    }
+                    *previous = task;
+                } else {
+                    tasks.push(task);
+                }
                 config::save(&config::path(&self.key), &tasks)?;
-                self.directory.clear();
-                self.excludes.clear();
-                self.draft = config::Task::default();
+                self.reset();
             }
             Action::Remove(i) => {
                 let removed = tasks.remove(i);
+                remove_index(&self.key, &removed)?;
+                if self.editing.as_ref() == Some(&removed.id) { self.reset(); }
                 config::save(&config::path(&self.key), &tasks)?;
                 TASKS.lock().unwrap().retain(|(id, _)| id != &removed.id);
             }
@@ -1405,9 +1455,9 @@ impl TaskPanel {
                 }
             }
             Action::Stop(i) => {
-                task_control(&tasks[i].id).stop.notify_one();
                 tasks[i].enabled = false;
                 config::save(&config::path(&self.key), &tasks)?;
+                task_control(&tasks[i].id).stop.notify_one();
             }
             Action::Once(i) => {
                 let control = task_control(&tasks[i].id);
@@ -1422,106 +1472,128 @@ impl TaskPanel {
         Ok(())
     }
 
-    fn show(&mut self, ui: &mut egui::Ui) {
+    fn reset(&mut self) {
+        self.directory.clear();
+        self.excludes.clear();
+        self.draft = config::Task::default();
+        self.picker = None;
+        self.editing = None;
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui, select: impl FnOnce(&mut egui::Ui, &mut String),
+            pick: impl FnOnce(&egui::Ui) -> Picker) {
+        if let Some(picker) = self.picker.clone() {
+            match picker.lock().unwrap().try_recv() {
+                Ok(paths) => {
+                    self.picker = None;
+                    match paths {
+                        Ok(paths) => if let Some(path) = paths.first() {
+                            self.directory = path.to_string_lossy().into_owned();
+                        },
+                        Err(e) => self.error = format!("{e:#}"),
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.picker = None,
+                Err(_) => {}
+            }
+        }
         if !self.error.is_empty() {
             ui.colored_label(ui.visuals().error_fg_color, &self.error);
         }
         if self.load_failed {
-            if ui.button("Reload rcy-sync.json").clicked() {
+            if ui.button(tr("重新加载 rcy-sync.json", "Reload rcy-sync.json")).clicked() {
                 *self = Self::load(&self.key);
             }
             return;
         }
-        ui.label("One-way push · Start watches until stopped or the app exits. No automatic startup.");
+        ui.weak(tr(
+            "单向推送到远端的 Sync 目录。设置立即保存，监听在退出大厅后停止，删除不会同步。",
+            "One-way push to the remote Sync folder. Changes save immediately. Watching ends on exit. Deletions stay local.",
+        ));
         let mut action = None;
         for (i, task) in self.tasks.iter().enumerate() {
             let status = task_control(&task.id).status.lock().unwrap().clone();
             ui.push_id(&task.id, |ui| {
                 ui.group(|ui| {
-                    ui.strong(format!("{} → {}", task.local_dir.display(), task.device));
+                    let peer = task.device.parse::<iroh::EndpointId>().map(|id| id.fmt_short().to_string())
+                        .unwrap_or_else(|_| task.device.clone());
+                    ui.strong(format!("{} → {peer}", task.local_dir.display())).on_hover_text(&task.device);
                     ui.small(format!(
-                        "{} KiB/s · {} streams · scan {} s · exclude {}",
-                        task.kib_per_sec,
-                        task.concurrency,
-                        task.scan_interval_secs,
-                        task.excludes.join(", ")
+                        "{} KiB/s · {} {} · {} {} s · {} {}",
+                        task.kib_per_sec, task.concurrency, tr("并发", "streams"),
+                        tr("扫描间隔", "Scan interval"), task.scan_interval_secs,
+                        tr("排除", "Exclude"), task.excludes.join(", ")
                     ));
                     ui.horizontal_wrapped(|ui| {
                         if status.running {
-                            if ui.button("Stop").clicked() {
-                                action = Some(Action::Stop(i));
-                            }
-                            ui.label(if status.watching { "Watching" } else { "Syncing" });
-                        } else if ui.button("Start").clicked() {
+                            if ui.button(tr("停止", "Stop")).clicked() { action = Some(Action::Stop(i)); }
+                            ui.label(if status.watching { tr("监听中", "Watching") } else { tr("同步中", "Syncing") });
+                            ui.ctx().request_repaint_after(Duration::from_millis(400));
+                        } else if ui.button(tr("启动监听", "Start watching")).clicked() {
                             action = Some(Action::Watch(i));
                         }
-                        if ui
-                            .add_enabled(!status.running || status.watching, egui::Button::new("Sync now"))
-                            .clicked()
-                        {
+                        if ui.add_enabled(!status.running || status.watching, egui::Button::new(tr("立即同步", "Sync now"))).clicked() {
                             action = Some(Action::Once(i));
                         }
-                        if ui.add_enabled(!status.running, egui::Button::new("Remove")).clicked() {
-                            action = Some(Action::Remove(i));
-                        }
+                        ui.add_enabled_ui(!status.running, |ui| {
+                            if ui.button(tr("编辑", "Edit")).clicked() { action = Some(Action::Edit(i)); }
+                            if ui.button(tr("移除", "Remove")).clicked() { action = Some(Action::Remove(i)); }
+                        });
                     });
-                    let last = status
-                        .last_sync
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    if !status.current.is_empty() {
+                        ui.label(format!("{} · {:.1} KiB/s", status.current, status.speed));
+                    }
+                    let last = status.last_sync.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                         .map(|time| {
                             let secs = time.as_secs();
                             format!("{:02}:{:02}:{:02} UTC", secs / 3600 % 24, secs / 60 % 60, secs % 60)
-                        })
-                        .unwrap_or_else(|| "—".to_owned());
-                    ui.small(format!("Last sync {last} · {} files pushed", status.pushed));
-                    if !status.error.is_empty() {
-                        ui.colored_label(ui.visuals().error_fg_color, status.error);
-                    }
+                        }).unwrap_or_else(|| "—".to_owned());
+                    ui.small(format!("{} {last} · {} {}", tr("上次同步", "Last sync"), status.pushed,
+                        tr("个文件已推送", "files pushed")));
+                    if !status.error.is_empty() { ui.colored_label(ui.visuals().error_fg_color, status.error); }
                 });
             });
         }
-        ui.collapsing("Add folder", |ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.draft.device).hint_text("Device name or ID"));
-            ui.add(egui::TextEdit::singleline(&mut self.directory).hint_text("Absolute local folder path"));
-            ui.add(
-                egui::TextEdit::multiline(&mut self.excludes)
-                    .desired_rows(2)
-                    .hint_text("Exclude patterns, one per line"),
-            );
-            ui.horizontal_wrapped(|ui| {
-                ui.add(
-                    egui::DragValue::new(&mut self.draft.kib_per_sec)
-                        .range(64..=1048576)
-                        .suffix(" KiB/s"),
-                );
-                ui.add(
-                    egui::DragValue::new(&mut self.draft.concurrency)
-                        .range(1..=8)
-                        .suffix(" streams"),
-                );
-                ui.add(egui::DragValue::new(&mut self.draft.scan_interval_secs).suffix(" s scan (0 = events only)"));
+        let editing = self.editing.is_some();
+        egui::CollapsingHeader::new(if editing { tr("编辑任务", "Edit task") } else { tr("添加目录", "Add folder") })
+            .id_salt(("sync-editor", &self.editing))
+            .default_open(editing || self.tasks.is_empty())
+            .show(ui, |ui| {
+                select(ui, &mut self.draft.device);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(self.picker.is_none(), egui::Button::new(tr("选择目录…", "Choose folder…"))).clicked() {
+                        self.picker = Some(Arc::new(Mutex::new(pick(ui))));
+                    }
+                    ui.add(egui::TextEdit::singleline(&mut self.directory).desired_width(f32::INFINITY)
+                        .hint_text(tr("本地绝对路径", "Absolute folder path")));
+                });
+                ui.add(egui::TextEdit::multiline(&mut self.excludes).desired_rows(2)
+                    .hint_text(tr("排除规则，每行一条", "Exclude patterns, one per line")));
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(egui::DragValue::new(&mut self.draft.kib_per_sec).range(64..=1048576).suffix(" KiB/s"));
+                    ui.add(egui::DragValue::new(&mut self.draft.concurrency).range(1..=8).suffix(tr(" 并发", " streams")));
+                    ui.add(egui::DragValue::new(&mut self.draft.scan_interval_secs)
+                        .suffix(tr(" 秒扫描一次（0 仅监听）", " s per scan (0 = events only)")));
+                });
+                ui.horizontal(|ui| {
+                    if ui.button(if editing { tr("保存修改", "Save changes") } else { tr("添加任务", "Add task") }).clicked() {
+                        action = Some(Action::Save);
+                    }
+                    if editing && ui.button(tr("取消", "Cancel")).clicked() { self.reset(); }
+                });
             });
-            if ui.button("Add disabled task").clicked() {
-                action = Some(Action::Add);
-            }
-        });
         if let Some(action) = action {
-            self.error = self
-                .apply(action, ui.ctx().clone())
-                .err()
-                .map(|e| format!("{e:#}"))
-                .unwrap_or_default();
+            self.error = self.apply(action, ui.ctx().clone()).err().map(|e| format!("{e:#}")).unwrap_or_default();
         }
     }
 }
 
-pub fn panel(ui: &mut egui::Ui, key: &Path) {
-    ui.collapsing("Folder sync tasks", |ui| {
+pub fn panel(ui: &mut egui::Ui, key: &Path, select: impl FnOnce(&mut egui::Ui, &mut String),
+             pick: impl FnOnce(&egui::Ui) -> Picker) {
+    ui.collapsing(tr("目录同步任务", "Folder sync tasks"), |ui| {
         let id = ui.id().with(("folder_sync_tasks", key));
-        let mut state = ui
-            .data_mut(|d| d.get_temp::<TaskPanel>(id))
-            .unwrap_or_else(|| TaskPanel::load(key));
-        state.show(ui);
+        let mut state = ui.data_mut(|d| d.get_temp::<TaskPanel>(id)).unwrap_or_else(|| TaskPanel::load(key));
+        state.show(ui, select, pick);
         ui.data_mut(|d| d.insert_temp(id, state));
     });
 }
@@ -1820,6 +1892,25 @@ mod tests {
         let mut rules = Rules::default();
         assert!(rules.ignored(&dir.0, &dir.0.join("foo.ignoreme"), false)?);
         assert!(!rules.ignored(&dir.0, &dir.0.join("foo.txt"), false)?);
+        Ok(())
+    }
+
+    #[test]
+    fn removed_task_cleans_only_the_active_profile_index() -> Result<()> {
+        let a = TestDir::new()?;
+        let b = TestDir::new()?;
+        let peer = iroh::SecretKey::generate().public();
+        let task = config::Task {
+            id: "removed_task".into(), local_dir: a.0.clone(), device: peer.to_string(), ..Default::default()
+        };
+        let key = a.0.join("device.key");
+        let other = b.0.join("device.key");
+        let first = SyncIndex::path(&key, &peer, &task.local_dir, &task.id);
+        let second = SyncIndex::path(&other, &peer, &task.local_dir, &task.id);
+        fs::write(&first, b"test")?;
+        fs::write(&second, b"test")?;
+        remove_index(&key, &task)?;
+        assert!(!first.exists() && second.exists());
         Ok(())
     }
 

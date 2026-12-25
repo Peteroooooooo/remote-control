@@ -55,22 +55,54 @@ fn notify_viewers(_key: &Path) {
     }
 }
 
+#[derive(Clone)]
+struct Editor {
+    original: Config,
+    draft: Config,
+    cache: rcy::ConfigCache,
+    next_check: std::time::Instant,
+    status: String,
+}
+
+impl Editor {
+    fn load(key: &Path) -> anyhow::Result<Self> {
+        let mut cache = rcy::ConfigCache::default();
+        let original = cache.changed(key)?.unwrap_or_default();
+        Ok(Self {
+            draft: original.clone(), original, cache, status: String::new(),
+            next_check: std::time::Instant::now() + std::time::Duration::from_secs(1),
+        })
+    }
+
+    fn reload(&mut self, key: &Path) -> anyhow::Result<()> {
+        if std::time::Instant::now() >= self.next_check {
+            self.next_check = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            if let Some(latest) = self.cache.changed(key)? {
+                self.draft = self.draft.merge(&self.original, &latest)?;
+                self.original = latest;
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn settings(ui: &mut egui::Ui, key: &Path, snap: &Snap) {
     ui.add_space(8.);
     egui::CollapsingHeader::new(rcy::scene_summary()).id_salt("rcy-settings").show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 6.;
         let id = ui.id().with(key);
-        let (mut c, mut status) = match ui.data_mut(|d| d.get_temp::<(Config, String)>(id)) {
+        let mut editor = match ui.data_mut(|d| d.get_temp::<Editor>(id)) {
             Some(state) => state,
-            None => match Config::load(key) {
-                Ok(c) => (c, String::new()),
+            None => match Editor::load(key) {
+                Ok(state) => state,
                 Err(e) => {
-                    ui.label(e.to_string());
+                    ui.colored_label(ui.visuals().error_fg_color, e.to_string());
                     return;
                 }
             },
         };
-        ui.strong(tr("随大厅启动", "Start with the lobby"));
+        if let Err(e) = editor.reload(key) { editor.status = e.to_string(); }
+        let c = &mut editor.draft;
         peer_selector(ui, snap, tr("宿舍双机 KVM", "Dorm KVM"), &mut c.kvm_auto_peer);
         peer_selector(ui, snap, tr("WSL SSH 隧道", "WSL SSH tunnel"), &mut c.wsl_tunnel_peer);
         ui.checkbox(&mut c.kvm_enabled, tr("允许宿舍双机 KVM", "Allow Dorm KVM"));
@@ -141,17 +173,30 @@ pub(super) fn settings(ui: &mut egui::Ui, key: &Path, snap: &Snap) {
             ui.selectable_value(&mut c.drop_target_dir, "Desktop".into(), tr("桌面", "Desktop"));
         });
         ui.checkbox(&mut c.drop_copy_remote_path, tr("上传成功后复制远端路径", "Copy remote path after upload"));
-        ui.checkbox(
+        if ui.checkbox(
             &mut c.sync_receive,
-            tr("允许同步至 Downloads/RemoteControl/Sync", "Allow sync into Downloads/RemoteControl/Sync"),
+            tr("允许接收目录同步（立即生效）", "Receive folder sync (applies immediately)"),
+        ).changed() {
+            match Config::update(key, |cfg| cfg.sync_receive = c.sync_receive) {
+                Ok(_) => editor.original.sync_receive = c.sync_receive,
+                Err(e) => {
+                    c.sync_receive = editor.original.sync_receive;
+                    editor.status = e.to_string();
+                }
+            }
+        }
+        crate::files::sync::panel(ui, key,
+            |ui, peer| peer_selector(ui, snap, tr("目标设备", "Destination"), peer),
+            |ui| card_files::start_picker(ui, true),
         );
-        crate::files::sync::panel(ui, key);
         ui.separator();
         let mut reload = false;
         ui.horizontal_wrapped(|ui| {
             if ui.button(tr("保存 rcY 设置", "Save rcY")).clicked() {
-                status = match c.save(key) {
-                    Ok(()) => {
+                editor.status = match c.save_changes(key, &editor.original) {
+                    Ok(saved) => {
+                        *c = saved.clone();
+                        editor.original = saved;
                         notify_viewers(key);
                         tr("已保存", "Saved").into()
                     }
@@ -159,13 +204,13 @@ pub(super) fn settings(ui: &mut egui::Ui, key: &Path, snap: &Snap) {
                 };
             }
             reload = ui.button(tr("重新读取", "Reload")).clicked();
-            ui.label(&status);
+            ui.label(&editor.status);
         });
         ui.data_mut(|d| {
             if reload {
-                d.remove::<(Config, String)>(id);
+                d.remove::<Editor>(id);
             } else {
-                d.insert_temp(id, (c, status));
+                d.insert_temp(id, editor);
             }
         });
     });
