@@ -279,6 +279,30 @@ pub(crate) struct DropReport {
 }
 
 #[cfg(win_mac_desktop)]
+type Upload = Box<dyn FnOnce() + Send>;
+
+/// One bounded FIFO per viewer. Dropping the viewer closes its queue.
+#[cfg(win_mac_desktop)]
+#[derive(Default)]
+pub(crate) struct DropQueue(std::sync::Mutex<Option<std::sync::mpsc::SyncSender<Upload>>>);
+
+#[cfg(win_mac_desktop)]
+impl DropQueue {
+    fn submit(&self, job: Upload) -> Result<()> {
+        let mut queue = self.0.lock().unwrap();
+        if queue.is_none() {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Upload>(8);
+            std::thread::Builder::new().name("rcy-drop".into()).spawn(move || {
+                while let Ok(job) = rx.recv() { job(); }
+            })?;
+            *queue = Some(tx);
+        }
+        queue.as_ref().unwrap().try_send(job)
+            .map_err(|_| anyhow::anyhow!("{}", crate::i18n::tr("上传队列已满", "Upload queue full")))
+    }
+}
+
+#[cfg(win_mac_desktop)]
 pub(crate) fn drop_files(
     peer: iroh::EndpointId,
     paths: Vec<std::path::PathBuf>,
@@ -289,34 +313,42 @@ pub(crate) fn drop_files(
     ensure!(!paths.is_empty() && paths.len() <= 128, "invalid drop count");
     let config = Config::load(key)?;
     let dir = format!("~/{}", config.drop_target_dir);
-    std::thread::Builder::new().name("rcy-drop".into()).spawn(crate::session_log::log_worker(move || {
+    let proxy = crate::view::viewer_proxy();
+    crate::view::local().drops.submit(Box::new(crate::session_log::log_worker(move || {
         let mut saved = Vec::new();
+        let mut failure = None;
         let total = paths.len();
         let run = || -> Result<()> {
-            let reply = crate::node::call("term-proxy")?;
+            let reply = proxy()?;
             let proxy = reply.strip_prefix("ok\t").ok_or_else(|| anyhow::anyhow!("terminal proxy unavailable"))?;
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
             for path in paths {
                 match rt.block_on(crate::files::browser::upload(proxy, peer, &dir, &path)) {
                     Ok(remote) => saved.push(remote),
-                    Err(e) => crate::log!("rcY: upload {} failed: {e:#}", path.display()),
+                    Err(e) => {
+                        let reason = format!("{} · {e:#}", path.display());
+                        crate::log!("rcY: upload failed: {reason}");
+                        failure.get_or_insert(reason);
+                    }
                 }
             }
             Ok(())
         };
         if let Err(e) = run() {
             crate::log!("rcY: upload failed: {e:#}");
+            failure = Some(format!("{e:#}"));
         }
         let message = if saved.len() == total {
             let target = if total == 1 { &saved[0] } else { &dir };
             format!("{} {total} · {target}", tr("上传完成", "Uploaded"))
         } else {
-            format!("{} {}/{total} · {dir}", tr("上传失败", "Failed uploads"), total - saved.len())
+            let reason = failure.unwrap_or_default().chars().take(256).collect::<String>();
+            format!("{} {}/{total} · {reason}", tr("上传失败", "Failed uploads"), total - saved.len())
         };
-        let copy = (config.drop_copy_remote_path && !saved.is_empty()).then(|| saved.join("\n"));
+        let copy = (config.drop_copy_remote_path && !saved.is_empty()
+            && saved.iter().all(|path| crate::files::browser::native_path(path))).then(|| saved.join("\n"));
         complete(DropReport { message, copy });
-    }))?;
-    Ok(())
+    })))
 }
 
 #[cfg(win_mac_desktop)]

@@ -498,9 +498,23 @@ pub(crate) fn set_text(hwnd: HWND, text: String) -> Result<()> {
     replace_clipboard(hwnd, true, || write_text(&text))
 }
 
+fn local_path_format() -> u32 {
+    unsafe { RegisterClipboardFormatW(w!("rcY.LocalUploadPath")) }
+}
+
+pub(crate) fn copy_upload_path(hwnd: HWND, text: String) -> Result<()> {
+    let marker = local_path_format();
+    if marker == 0 { bail!("cannot register local path clipboard marker"); }
+    replace_clipboard(hwnd, true, || {
+        write_global(marker, 1, |out| out[0] = 1)?;
+        write_text(&text)
+    })
+}
+
 fn read(hwnd: HWND) -> Result<Option<Content>> {
     open(hwnd)?;
     let r = (|| unsafe {
+        if IsClipboardFormatAvailable(local_path_format()).is_ok() { return Ok(None); }
         if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() {
             let h = GetClipboardData(CF_HDROP.0 as u32).context("no file list")?;
             let (paths, len) = with_global_bytes(h, |b| (clipfiles::dropfiles_paths(b), b.len()))?;

@@ -170,7 +170,8 @@ fn read(pb: &NSPasteboard) -> Option<Content> {
             let mut files = Vec::new();
             for item in items.iter() {
                 // Never materialize another rcY session's lazy file URLs while polling.
-                if item.types().containsObject(&NSString::from_str(ENTRY_TYPE)) { return None; }
+                if item.types().containsObject(&NSString::from_str(ENTRY_TYPE))
+                    || item.types().containsObject(&NSString::from_str(LOCAL_UPLOAD)) { return None; }
                 if let Some(s) = item.stringForType(&NSString::from_str("public.file-url")) {
                     if let Some(url) = NSURL::URLWithString(&s)
                         && let Some(p) = url.path()
@@ -229,6 +230,21 @@ pub(crate) fn get_text() -> Option<String> {
             .find_map(|item| item.stringForType(NSPasteboardTypeString))
             .map(|text| text.to_string())
     }
+}
+
+const LOCAL_UPLOAD: &str = "com.rcy.local-upload-path";
+
+pub(crate) fn copy_upload_path(text: String) -> Result<()> {
+    let item = NSPasteboardItem::new();
+    if !item.setString_forType(&NSString::from_str("1"), &NSString::from_str(LOCAL_UPLOAD))
+        || !item.setString_forType(&NSString::from_str(&text), unsafe { NSPasteboardTypeString }) {
+        bail!("cannot mark upload path as local");
+    }
+    let obj: Retained<ProtocolObject<dyn objc2_app_kit::NSPasteboardWriting>> = ProtocolObject::from_retained(item);
+    let pb = NSPasteboard::generalPasteboard();
+    pb.clearContents();
+    anyhow::ensure!(pb.writeObjects(&NSArray::from_retained_slice(&[obj])), "cannot copy upload path");
+    Ok(())
 }
 
 pub(crate) fn set_text(text: String) -> Result<()> {

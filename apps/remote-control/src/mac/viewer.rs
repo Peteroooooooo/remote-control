@@ -447,6 +447,14 @@ impl DropPeer {
     }
 }
 
+static DROP_NOTICE: Mutex<Option<(String, Option<std::time::Instant>)>> = Mutex::new(None);
+
+fn drop_notice(message: String, done: bool) {
+    let until = done.then(|| std::time::Instant::now() + std::time::Duration::from_secs(6));
+    *DROP_NOTICE.lock().unwrap() = Some((message, until));
+    refresh_chrome();
+}
+
 fn accept_drop(sender: &AnyObject) -> bool {
     let Some(peer) = DROP_PEER.get() else { return false };
     let pb: Retained<objc2_app_kit::NSPasteboard> = unsafe { msg_send![sender, draggingPasteboard] };
@@ -462,18 +470,21 @@ fn accept_drop(sender: &AnyObject) -> bool {
         }
     }
     let Some(key) = SETTINGS.get() else { return false };
-    match crate::rcy::drop_files(peer, paths, key, |report| {
-        log!("rcY: {}", report.message);
-        if let Some(text) = report.copy {
-            dispatch2::DispatchQueue::main().exec_async(move || {
-                if let Err(e) = crate::clipboard::set_text(text) {
-                    log!("rcY: copy upload path failed: {e:#}");
-                }
-            });
-        }
+    drop_notice(tr("正在上传…", "Uploading…").into(), false);
+    match crate::rcy::drop_files(peer, paths, key, move |mut report| {
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            if DROP_PEER.get() != Some(peer) { return; }
+            if let Some(text) = report.copy && let Err(e) = crate::clipboard::copy_upload_path(text) {
+                report.message.push_str(&format!(" · {e:#}"));
+            }
+            drop_notice(report.message, true);
+        });
     }) {
         Ok(()) => true,
-        Err(e) => { log!("rcY: cannot start upload: {e:#}"); false }
+        Err(e) => {
+            drop_notice(format!("{} · {e:#}", tr("无法开始上传", "Cannot start upload")), true);
+            false
+        }
     }
 }
 
@@ -1869,6 +1880,8 @@ fn update_chrome(win: &NSWindow, target: &Target) {
     let mut title = window::name();
     if let Some(why) = &info.closed {
         title = format!("{title} — {why}");
+    } else if let Some((message, _)) = &*DROP_NOTICE.lock().unwrap() {
+        title = format!("{title} — {message}");
     } else if INPUT_RELEASED.load(Ordering::Acquire) {
         title = format!("{title} — {}", tr("键鼠已释放，点击画面恢复", "Input released; click the picture to resume"));
     } else if !info.badge.is_empty() {
@@ -2070,6 +2083,13 @@ pub fn run_loop() {
                 && !win.isMiniaturized() && !group.requested
             {
                 win.toggleFullScreen(None);
+            }
+            {
+                let mut notice = DROP_NOTICE.lock().unwrap();
+                if notice.as_ref().is_some_and(|(_, end)| end.is_some_and(|t| std::time::Instant::now() >= t)) {
+                    *notice = None;
+                    refresh_chrome();
+                }
             }
             if CHROME_DIRTY.swap(false, Ordering::Relaxed) {
                 update_chrome(&win, &target);

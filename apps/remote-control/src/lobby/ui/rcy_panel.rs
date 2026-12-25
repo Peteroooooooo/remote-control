@@ -241,7 +241,7 @@ impl App {
             if backend::PREVIEW {
                 self.b.preview_only();
             } else {
-                self.browser = Some(browser::Browser::new(d.id, &d.name));
+                self.browser = Some(browser::Browser::new(d.id, &d.name, self.b.profile_key()));
             }
         }
         if d.platform == rc_proto::proto::PLATFORM_WINDOWS
@@ -268,7 +268,7 @@ impl App {
         }
         let Some(panel) = &mut self.browser else { return };
         let backend = self.b.clone();
-        if !browser::panel(ctx, panel, move || backend.request("term-proxy"), card_files::start_picker) {
+        if !browser::panel(ctx, panel, move || backend.request("term-proxy"), card_files::start_picker, card_files::take_drop) {
             self.browser = None;
         }
     }

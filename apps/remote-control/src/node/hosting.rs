@@ -1132,6 +1132,38 @@ impl Drop for HostingUseGuard {
     }
 }
 
+#[cfg(win_mac_desktop)]
+fn active_drop_session(sh: &Shared, st: &St, device: EndpointId) -> bool {
+    !sh.is_stopped() && !st.store.is_forgotten(&device)
+        && st.hosting.as_ref().is_some_and(|h| h.id == device && h.uses > 0
+            && !h.cut.load(std::sync::atomic::Ordering::SeqCst))
+        && sh.files.desktops.lock().unwrap().values().any(|&(id, read_only)| id == device && !read_only)
+}
+
+async fn admit_terminal(
+    sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &mut iroh::endpoint::SendStream,
+    open: &term::Open,
+) -> Result<(String, bool, HostingToken, bool), u32> {
+    #[cfg(win_mac_desktop)]
+    if crate::files::browser::is_desktop_drop(open) {
+        let mut st = sh.st.lock().unwrap();
+        #[cfg(windows)]
+        check_update_handoff(&sh.pending_update)?;
+        if !active_drop_session(sh, &st, device) || conn.close_reason().is_some() {
+            return Err(net::CLOSE_DENIED);
+        }
+        let own = st.store.get(&device).is_some_and(|d| d.auto_accept);
+        if !(own && st.settings.lock_control) && !desktop_unlocked() {
+            return Err(net::CLOSE_LOCKED);
+        }
+        let name = sh.shown_name(&st, &device);
+        // The existing live desktop is the sole source of this grant.
+        let token = start_hosting(sh, &mut st, device, &name, Access::Command);
+        return Ok((name, own, token, false));
+    }
+    admit_inner(sh, device, conn, send, &term::frame(term::WAITING, &[]), Access::terminal(open.what), false).await
+}
+
 /// A shell, command or copy (`term`): supports both single-stream v1 clients and
 /// pooled multi-stream v2 clients reusing one QUIC connection.
 pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
@@ -1153,9 +1185,8 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
             return conn.close(net::CLOSE_NOT_MET.into(), b"bad proof");
         }
     };
-    let access = Access::terminal(open.what);
     let (name, _, token, _) =
-        match admit_inner(&sh, device, &conn, &mut send, &term::frame(term::WAITING, &[]), access, false).await {
+        match admit_terminal(&sh, device, &conn, &mut send, &open).await {
             Ok(a) => a,
             Err(code) => {
                 log!("refused a terminal request from {} (close code {code})", device.fmt_short());
@@ -1173,7 +1204,8 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
                         token: HostingToken,
                         active: Arc<std::sync::atomic::AtomicUsize>| {
         active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let guard = HostingUseGuard { sh: sh.clone(), active, token, linger: open.what != term::What::Shell };
+        let desktop_drop = crate::files::browser::is_desktop_drop(&open);
+        let guard = HostingUseGuard { sh: sh.clone(), active, token, linger: open.what != term::What::Shell && !desktop_drop };
         tokio::spawn(async move {
             let started = Instant::now();
             let what = open.what;
@@ -1194,11 +1226,30 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
                 if what == term::What::Exec { format!(" {:?}", open.text) } else { String::new() }
             );
             sh.changed();
-            let r = term::serve(
+            let serving = term::serve(
                 open.clone(), conn.clone(), send, recv, sh.opts.service, ai_admin, &sh.opts.key,
                 #[cfg(win_mac_desktop)]
                 sh.vdisplay.clone(),
-            ).await;
+            );
+            #[cfg(win_mac_desktop)]
+            let r = if desktop_drop {
+                let ended = async {
+                    let mut generation = sh.generation.subscribe();
+                    while active_drop_session(&sh, &sh.st.lock().unwrap(), device) {
+                        if generation.changed().await.is_err() { break; }
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = ended => {
+                        conn.close(net::CLOSE_DISCONNECTED.into(), b"desktop ended");
+                        Err(anyhow::anyhow!("desktop ended during upload"))
+                    }
+                    result = serving => result,
+                }
+            } else { serving.await };
+            #[cfg(not(win_mac_desktop))]
+            let r = serving.await;
             // The stream is finished. Neither DPI restoration nor audit I/O
             // should keep a hosting use alive or postpone its LINGER timer.
             drop(guard);
@@ -1261,10 +1312,7 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
                             }
                             // A pooled transport is not a grant. Re-read this host's
                             // saved permissions and lock policy for every new stream.
-                            let (name, _, token, _) = match admit_inner(
-                                &sh, device, &conn, &mut s2, &term::frame(term::WAITING, &[]),
-                                Access::terminal(open2.what), false,
-                            ).await {
+                            let (name, _, token, _) = match admit_terminal(&sh, device, &conn, &mut s2, &open2).await {
                                 Ok(a) => a,
                                 Err(code) => {
                                     conn.close(code.into(), b"terminal access refused");

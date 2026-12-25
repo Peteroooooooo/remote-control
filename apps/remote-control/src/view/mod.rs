@@ -601,6 +601,8 @@ struct DetachSpec {
 
 #[derive(Default)]
 pub(crate) struct ViewLocal {
+    #[cfg(win_mac_desktop)]
+    pub(crate) drops: crate::rcy::DropQueue,
     #[cfg(windows)]
     node: std::sync::OnceLock<crate::lobby::ViewerSource>,
     spec: std::sync::OnceLock<Arc<DetachSpec>>,
@@ -616,6 +618,18 @@ pub(crate) struct ViewLocal {
     pub(crate) terminal: std::sync::OnceLock<(EndpointId, String)>,
     #[cfg(windows)]
     pub(crate) report: std::sync::OnceLock<Arc<dyn Fn(ViewEvent) + Send + Sync>>,
+}
+
+#[cfg(win_mac_desktop)]
+pub(crate) fn viewer_proxy() -> impl FnOnce() -> Result<String> + Send + 'static {
+    // Capture the instance on its UI thread, before hopping to the upload worker.
+    #[cfg(windows)]
+    let source = local().node.get().cloned();
+    move || {
+        #[cfg(windows)]
+        if let Some(source) = source { return source.local_reply("term-proxy"); }
+        crate::node::call("term-proxy")
+    }
 }
 
 pub(crate) fn local() -> Arc<ViewLocal> {

@@ -441,13 +441,10 @@ fn dropped_files(hwnd: HWND, wparam: WPARAM) {
         }
     });
     let message = match result {
-        Ok(_) => crate::i18n::tr("正在上传…", "Uploading…"),
-        Err(e) => {
-            crate::log!("rcY: cannot start upload: {e:#}");
-            crate::i18n::tr("无法开始上传", "Cannot start upload")
-        }
+        Ok(_) => crate::i18n::tr("正在上传…", "Uploading…").to_string(),
+        Err(e) => format!("{} · {e:#}", crate::i18n::tr("无法开始上传", "Cannot start upload")),
     };
-    super::notice::show("rcY", message, std::time::Duration::from_secs(3));
+    super::notice::show("rcY", &message, std::time::Duration::from_secs(4));
 }
 
 unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -554,7 +551,7 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
         WM_DROP_COMPLETE => {
             DROPS.with(|(_, rx)| {
                 for mut report in rx.try_iter() {
-                    if let Some(text) = report.copy && let Err(e) = crate::clipboard::set_text(hwnd, text) {
+                    if let Some(text) = report.copy && let Err(e) = crate::clipboard::copy_upload_path(hwnd, text) {
                         crate::log!("rcY: copy upload path failed: {e:#}");
                         report.message.push_str(crate::i18n::tr(" · 未复制路径", " · Path not copied"));
                     }
@@ -565,9 +562,10 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
         }
         WM_SHOWWINDOW => {
             const WM_COPYGLOBALDATA: u32 = 0x0049;
+            let accepts = win.state.get().is_some_and(|state| state.input);
             unsafe {
-                windows::Win32::UI::Shell::DragAcceptFiles(hwnd, true);
-                for id in [WM_DROPFILES, WM_COPYDATA, WM_COPYGLOBALDATA] {
+                windows::Win32::UI::Shell::DragAcceptFiles(hwnd, accepts);
+                for id in [WM_DROPFILES, WM_COPYDATA, WM_COPYGLOBALDATA].into_iter().filter(|_| accepts) {
                     if let Err(e) = ChangeWindowMessageFilterEx(hwnd, id, MSGFLT_ALLOW, None) {
                         crate::log!("rcY: drop filter {id:#x}: {e}");
                     }
