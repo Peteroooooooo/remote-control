@@ -155,7 +155,7 @@ pub(super) async fn maintain(id: EndpointId) -> Result<()> {
         }
         // Do not dial over a relay while outside a configured dorm network.
         if (cfg.dorm_ssids.is_empty() && cfg.dorm_gateway_macs.is_empty())
-            || Network::refresh(&cfg).await.is_ok_and(|network| network.allowed)
+            || Network::refresh(&cfg, None).await.is_some_and(|network| network.allowed())
         {
             let open = Open::basic(What::KvmInput, std::env::consts::OS.into(), String::new());
             match timeout(Duration::from_secs(30), client::connect(id, open)).await {

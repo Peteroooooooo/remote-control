@@ -217,15 +217,16 @@ unsafe fn from_wide_string(ptr: *const u16) -> String {
 // Get network interfaces using the IP Helper API
 // Reference: https://docs.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-getadaptersaddresses
 pub fn interfaces() -> Vec<Interface> {
-    collect_interfaces(true)
+    collect_interfaces(true, false, None)
 }
 
-pub(crate) fn collect_interfaces(details: bool) -> Vec<Interface> {
+pub(crate) fn collect_interfaces(
+    details: bool,
+    neighbors: bool,
+    _source: Option<IpAddr>,
+) -> Vec<Interface> {
     #[cfg(feature = "gateway")]
-    let local_ip: IpAddr = match get_local_ipaddr() {
-        Some(local_ip) => local_ip,
-        None => IpAddr::V4(Ipv4Addr::LOCALHOST),
-    };
+    let local_ip = details.then(get_local_ipaddr).flatten();
     // "The recommended method of calling the GetAdaptersAddresses function is to pre-allocate a 15KB working buffer pointed to by the AdapterAddresses parameter."
     // (c) https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-getadaptersaddresses
     let mut mem = Vec::<u8>::with_capacity(15000);
@@ -235,7 +236,7 @@ pub(crate) fn collect_interfaces(details: bool) -> Vec<Interface> {
         let ret_val = unsafe {
             GetAdaptersAddresses(
                 AF_UNSPEC as u32,
-                if details { GAA_FLAG_INCLUDE_GATEWAYS } else { 0 },
+                if details || neighbors { GAA_FLAG_INCLUDE_GATEWAYS } else { 0 },
                 std::ptr::null_mut(),
                 mem.as_mut_ptr().cast(),
                 &mut dwsize,
@@ -358,12 +359,21 @@ pub(crate) fn collect_interfaces(details: bool) -> Vec<Interface> {
             #[cfg(feature = "gateway")]
             let mut gateway_candidates = GatewayCandidates::default();
             #[cfg(feature = "gateway")]
-            if details && flags & flags::IFF_UP != 0 {
+            if (details || neighbors)
+                && flags & flags::IFF_UP != 0
+                && _source.is_none_or(|ip| match ip {
+                    IpAddr::V4(addr) => ipv4_vec.iter().any(|net| net.addr() == addr),
+                    IpAddr::V6(addr) => ipv6_vec.iter().any(|net| net.addr() == addr),
+                })
+            {
                 for gateway in gateway_addresses {
                     let neighbor_mac = get_neighbor_mac(gateway.sockaddr, cur.Luid);
                     match gateway.ip_addr {
                         IpAddr::V4(ipv4) => {
                             let mac = neighbor_mac.or_else(|| {
+                                if !details {
+                                    return None;
+                                }
                                 ipv4_vec
                                     .first()
                                     .and_then(|source| get_mac_through_arp(source.addr(), ipv4))
@@ -385,8 +395,9 @@ pub(crate) fn collect_interfaces(details: bool) -> Vec<Interface> {
                 .collect();
             #[cfg(feature = "gateway")]
             let default: bool = match local_ip {
-                IpAddr::V4(local_ipv4) => ipv4_vec.iter().any(|x| x.addr() == local_ipv4),
-                IpAddr::V6(local_ipv6) => ipv6_vec.iter().any(|x| x.addr() == local_ipv6),
+                Some(IpAddr::V4(local_ipv4)) => ipv4_vec.iter().any(|x| x.addr() == local_ipv4),
+                Some(IpAddr::V6(local_ipv6)) => ipv6_vec.iter().any(|x| x.addr() == local_ipv6),
+                None => false,
             };
             let stats: Option<InterfaceStats> = details.then(|| super::stats::get_stats_from_index(index)).flatten();
             let interface: Interface = Interface {

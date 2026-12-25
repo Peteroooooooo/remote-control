@@ -99,8 +99,11 @@ impl Config {
         );
         Ok(())
     }
+    pub(crate) fn path(key: &Path) -> std::path::PathBuf {
+        crate::store::settings_path(key).with_file_name("rcy.json")
+    }
     pub fn load(key: &Path) -> Result<Self> {
-        let path = crate::store::settings_path(key).with_file_name("rcy.json");
+        let path = Self::path(key);
         let cfg: Self = match std::fs::read(path) {
             Ok(data) => serde_json::from_slice(&data)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
@@ -111,9 +114,33 @@ impl Config {
     }
     pub(crate) fn save(&self, key: &Path) -> Result<()> {
         self.validate()?;
-        let path = crate::store::settings_path(key).with_file_name("rcy.json");
+        let path = Self::path(key);
         std::fs::create_dir_all(path.parent().unwrap())?;
         crate::store::write_atomic(&path, &serde_json::to_vec_pretty(self)?)
+    }
+}
+
+/// Cache only successfully parsed snapshots. A deletion restores defaults.
+#[cfg(win_mac_desktop)]
+#[derive(Default)]
+pub(crate) struct ConfigCache {
+    stamp: Option<Option<(std::time::SystemTime, u64)>>,
+}
+
+#[cfg(win_mac_desktop)]
+impl ConfigCache {
+    pub(crate) fn changed(&mut self, key: &Path) -> Result<Option<Config>> {
+        let stamp = match std::fs::metadata(Config::path(key)) {
+            Ok(m) => Some((m.modified()?, m.len())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        if self.stamp == Some(stamp) {
+            return Ok(None);
+        }
+        let config = Config::load(key)?;
+        self.stamp = Some(stamp);
+        Ok(Some(config))
     }
 }
 

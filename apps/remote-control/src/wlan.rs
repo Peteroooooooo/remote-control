@@ -196,16 +196,16 @@ mod tests {
 
 /// Only query SSIDs on explicit opt-in. Failure (including Location denied)
 /// leaves the KVM in Standby.
-pub(crate) fn allowed_ssid(names:&[String]) -> bool {
+pub(crate) fn ssids() -> Vec<(String, String)> {
     use windows::Win32::NetworkManagement::WiFi::{WLAN_CONNECTION_ATTRIBUTES,wlan_intf_opcode_current_connection};
-    let Some(api) = WlanApi::get() else { return false };
-    let Some(query) = api.query else { return false };
+    let Some(api) = WlanApi::get() else { return Vec::new() };
+    let Some(query) = api.query else { return Vec::new() };
     let mut handle = HANDLE::default();
     let mut version = 0;
     let mut list = std::ptr::null_mut();
-    let mut allowed = false;
+    let mut names = Vec::new();
     unsafe {
-        if (api.open_handle)(2,std::ptr::null(),&mut version,&mut handle)!=0 { return false; }
+        if (api.open_handle)(2,std::ptr::null(),&mut version,&mut handle)!=0 { return Vec::new(); }
         if (api.enum_interfaces)(handle,std::ptr::null(),&mut list)==0 && !list.is_null() {
             for iface in std::slice::from_raw_parts((*list).InterfaceInfo.as_ptr(),(*list).dwNumberOfItems as usize) {
                 if iface.isState != wlan_interface_state_connected { continue; }
@@ -216,7 +216,9 @@ pub(crate) fn allowed_ssid(names:&[String]) -> bool {
                     if size as usize >= std::mem::size_of::<WLAN_CONNECTION_ATTRIBUTES>() {
                         let network = &(*value.cast::<WLAN_CONNECTION_ATTRIBUTES>()).wlanAssociationAttributes.dot11Ssid;
                         if let Some(bytes) = network.ucSSID.get(..network.uSSIDLength as usize) {
-                            allowed |= names.iter().any(|s| !s.is_empty() && s.as_bytes()==bytes);
+                            if let Ok(name) = std::str::from_utf8(bytes) && !name.is_empty() {
+                                names.push((format!("{:?}", iface.InterfaceGuid), name.to_owned()));
+                            }
                         }
                     }
                     (api.free_memory)(value);
@@ -226,5 +228,5 @@ pub(crate) fn allowed_ssid(names:&[String]) -> bool {
         if !list.is_null() { (api.free_memory)(list.cast()); }
         let _ = (api.close_handle)(handle,std::ptr::null());
     }
-    allowed
+    names
 }

@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use iroh::{
-    EndpointId, TransportAddr,
+    EndpointId,
     endpoint::{Connection, RecvStream, SendStream},
 };
 use std::{
@@ -21,6 +21,9 @@ use std::{
 };
 use tokio::sync::{mpsc, watch};
 mod daemon;
+mod network;
+use network::Network;
+pub(crate) use network::detect;
 use daemon::Runtime;
 #[allow(unused_imports)]
 pub(crate) use daemon::{RuntimePhase, RuntimeSnapshot, status_snapshot};
@@ -59,81 +62,45 @@ enum Mode {
     RemoteDesktop,
 }
 #[derive(Default)]
-struct Network {
-    allowed: bool,
-    prefixes: Vec<(u128, u32)>,
+struct Latency {
+    active: bool,
+    slow_ticks: u8,
 }
-impl Network {
-    async fn refresh(cfg: &Config) -> Result<Self> {
-        let cfg = cfg.clone();
-        Ok(tokio::time::timeout(
-            Duration::from_millis(900),
-            tokio::task::spawn_blocking(move || Self::snapshot(&cfg)),
-        )
-        .await??)
-    }
 
-    fn snapshot(cfg: &Config) -> Self {
-        if !cfg.dorm_ssids.is_empty() && !crate::wlan::allowed_ssid(&cfg.dorm_ssids) {
-            return Self::default();
+impl Latency {
+    fn sample(&mut self, rtt_ms: Option<f64>, limit: f64) -> bool {
+        match rtt_ms {
+            Some(ms) if ms > 0.0 && ms < limit => {
+                self.active = true;
+                self.slow_ticks = 0;
+            }
+            Some(ms) if self.active && ms > 0.0 && ms <= 2.0 * limit => {
+                self.slow_ticks += 1;
+                self.active = self.slow_ticks < 4;
+            }
+            _ => *self = Self::default(),
         }
-        let mut network = Self {
-            allowed: cfg.dorm_gateway_macs.is_empty(),
-            prefixes: vec![],
-        };
-        for iface in netdev::get_interfaces()
-            .into_iter()
-            .filter(|i| i.is_up() && !i.is_loopback())
-        {
-            if iface.default
-                && let Some(gateway) = iface.gateway
-                && gateway.mac_addr.octets() != [0; 6]
-            {
-                network.allowed |= cfg
-                    .dorm_gateway_macs
-                    .iter()
-                    .any(|m| m.replace('-', ":").eq_ignore_ascii_case(&gateway.mac_addr.to_string()));
-            }
-            for prefix in iface.ipv6 {
-                if prefix.prefix_len() >= 64 {
-                    network
-                        .prefixes
-                        .push((u128::from(prefix.addr()), 128 - u32::from(prefix.prefix_len())));
-                }
-            }
-        }
-        network
-    }
-    fn local(&self, ip: std::net::IpAddr) -> bool {
-        self.allowed
-            && match ip {
-                std::net::IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
-                std::net::IpAddr::V6(ip) => {
-                    ip.is_unicast_link_local()
-                        || self
-                            .prefixes
-                            .iter()
-                            .any(|&(addr, shift)| (addr >> shift) == (u128::from(ip) >> shift))
-                }
-            }
+        self.active
     }
 }
-fn mode(id: EndpointId, conn: &Connection, cfg: &Config, network: &Network) -> Mode {
-    if VIDEO.borrow().contains_key(&id) {
-        return Mode::RemoteDesktop;
-    }
-    if cfg.kvm_enabled
-        && conn.paths().iter().any(|p| {
-            p.is_selected()
-                && matches!(p.remote_addr(), TransportAddr::Ip(a)
-            if network.local(a.ip().to_canonical()))
-                && !p.rtt().is_zero()
-                && p.rtt().as_secs_f64() * 1000. < cfg.kvm_rtt_ms
-        })
-    {
+
+fn mode(desktop: bool, local: bool, latency_ok: bool) -> Mode {
+    if desktop {
+        Mode::RemoteDesktop
+    } else if local && latency_ok {
         Mode::DormKvm
     } else {
         Mode::Standby
+    }
+}
+
+fn session_phase(current: Mode, peer: bool, peer_paused: bool) -> RuntimePhase {
+    if current == Mode::RemoteDesktop || peer_paused {
+        RuntimePhase::PausedByDesktop
+    } else if current == Mode::DormKvm && peer {
+        RuntimePhase::DormKvm
+    } else {
+        RuntimePhase::Standby
     }
 }
 
@@ -621,6 +588,8 @@ impl std::fmt::Display for InputUnavailable {
 // Each activation owns its channels. A delayed event from before a desktop
 // handoff cannot be delivered to the next hook, injector or clipboard.
 struct Active {
+    #[cfg(windows)]
+    _latency: Option<crate::wlan::LowLatency>,
     stop: Stop,
     worker: std::thread::JoinHandle<Result<()>>,
     sink: Option<InputSender>,
@@ -671,6 +640,8 @@ impl Active {
             c.on_offer(0);
         }
         Ok(Self {
+            #[cfg(windows)]
+            _latency: crate::wlan::LowLatency::enter(),
             stop,
             worker,
             sink,
@@ -767,12 +738,17 @@ impl Session<'_> {
     async fn exchange(&mut self, mut send: SendStream, mut recv: RecvStream, key: &Path) -> Result<SessionEnd> {
         let id = self.runtime.id;
         let conn = self.conn;
-        let mut cfg = Config::load(key)?;
+        let mut cache = crate::rcy::ConfigCache::default();
+        let mut cfg = cache.changed(key)?.unwrap_or_default();
         if !cfg.kvm_enabled {
             conn.close(crate::net::CLOSE_DENIED.into(), b"KVM disabled");
             return Ok(SessionEnd::Disabled);
         }
-        let mut network = Network::refresh(&cfg).await?;
+        let mut network = Network::default();
+        let mut probes = tokio::task::JoinSet::new();
+        let mut probe_failed = false;
+        let mut route = None;
+        let mut latency = Latency::default();
         let mut video = VIDEO.subscribe();
         let mut timer = tokio::time::interval(Duration::from_millis(250));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -784,29 +760,60 @@ impl Session<'_> {
         let mut peer_rtf = false;
         let mut last = Instant::now();
         let mut off_lan = None;
-        let mut serial = 0u32;
         let mut received = 0u32;
         // Keep partial reads across select iterations.
         let mut read = Box::pin(packet(&mut recv));
         loop {
             let mut heartbeat = false;
+            let mut sample = false;
             let mut outgoing = None;
             let mut incoming = None;
             tokio::select! {
                 _ = conn.closed() => return Ok(SessionEnd::Disconnected),
                 _ = video.changed() => heartbeat = true,
+                Some(probe) = probes.join_next() => {
+                    match probe {
+                        Ok(Some(result)) => {
+                            network = result;
+                            probe_failed = false;
+                        }
+                        _ => {
+                            // Stay connected and retry. Never admit input on an unknown network.
+                            network = Network::default();
+                            probe_failed = true;
+                        }
+                    }
+                }
                 _ = timer.tick() => {
+                    sample = true;
                     tick = tick.wrapping_add(1);
-                    if tick % 4 == 0 {
-                        cfg = Config::load(key)?;
-                        if !cfg.kvm_enabled {
+                    if tick % 4 == 0 && let Some(next) = cache.changed(key)? {
+                        if !next.kvm_enabled {
                             conn.close(crate::net::CLOSE_DENIED.into(), b"KVM disabled");
                             return Ok(SessionEnd::Disabled);
                         }
-                        if !cfg.dorm_gateway_macs.is_empty() || !cfg.dorm_ssids.is_empty()
-                            || crate::net::direct_addr(conn).is_some_and(|addr| addr.is_ipv6()) {
-                            network = Network::refresh(&cfg).await?;
-                        } else { network.allowed = true; }
+                        if cfg.kvm_edge != next.kvm_edge || cfg.smart_mac_keys != next.smart_mac_keys
+                            || cfg.clipboard_mib != next.clipboard_mib {
+                            self.deactivate().await?;
+                        }
+                        if cfg.dorm_gateway_macs != next.dorm_gateway_macs || cfg.dorm_ssids != next.dorm_ssids {
+                            route = None;
+                            network = Network::default();
+                        }
+                        cfg = next;
+                    }
+                    let direct = crate::net::direct_addr(conn);
+                    let changed = direct != route;
+                    if changed {
+                        route = direct;
+                        network = Network::default();
+                        probes = tokio::task::JoinSet::new();
+                        probe_failed = false;
+                        latency = Latency::default();
+                    }
+                    if let Some(addr) = direct && probes.is_empty() && (changed || tick % 4 == 0) {
+                        let config = cfg.clone();
+                        probes.spawn(async move { Network::refresh(&config, Some(addr)).await });
                     }
                     ensure!(last.elapsed() < Duration::from_secs(2), "KVM heartbeat timeout");
                     heartbeat = true;
@@ -855,15 +862,15 @@ impl Session<'_> {
                 }
                 Some(msg) = async { self.active.as_mut()?.next().await } => outgoing = Some(msg),
             }
-            let current = mode(id, conn, &cfg, &network);
+            let direct = crate::net::direct_addr(conn);
+            let lan = direct.is_some_and(|a| Some(a) == route && network.local(a.ip().to_canonical()));
+            if sample {
+                let rtt = conn.paths().iter().find(|p| p.is_selected()).map(|p| p.rtt().as_secs_f64() * 1000.);
+                latency.sample(rtt.filter(|_| lan), cfg.kvm_rtt_ms);
+            }
+            let current = mode(VIDEO.borrow().contains_key(&id), lan, latency.active);
             let paused = current == Mode::RemoteDesktop;
-            let phase = if paused || peer_paused {
-                RuntimePhase::PausedByDesktop
-            } else if current == Mode::DormKvm && peer {
-                RuntimePhase::DormKvm
-            } else {
-                RuntimePhase::Standby
-            };
+            let phase = session_phase(current, peer, peer_paused);
             if phase != RuntimePhase::DormKvm {
                 self.deactivate().await?;
             } else if let Some(active) = &mut self.active {
@@ -882,9 +889,7 @@ impl Session<'_> {
 
             // A QUIC connection may survive a Wi-Fi change on a relay. Allow
             // time for direct path selection, but never keep polling it there.
-            if current == Mode::Standby
-                && !crate::net::direct_addr(conn).is_some_and(|a| network.local(a.ip().to_canonical()))
-            {
+            if current == Mode::Standby && !lan && !probe_failed && (direct.is_none() || network.peer.is_some()) {
                 if off_lan.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(2) {
                     return Ok(SessionEnd::Disconnected);
                 }
@@ -903,15 +908,9 @@ impl Session<'_> {
             if let Some(msg) = outgoing
                 && self.active.is_some()
             {
-                if let Msg::MouseMove { x, y } = msg {
-                    serial = serial.wrapping_add(1);
-                    let mut bytes = serial.to_be_bytes().to_vec();
-                    bytes.extend(x.to_be_bytes());
-                    bytes.extend(y.to_be_bytes());
-                    if conn.send_datagram(bytes.into()).is_ok() {
-                        continue;
-                    }
-                }
+                // Motion is already coalesced. Use one ordered stream for the last
+                // position and its click, including a move dequeued just before
+                // the click. Keep the datagram reader for legacy controllers.
                 write_packet(&mut send, &control(msg)).await?;
             }
         }
@@ -1200,29 +1199,24 @@ mod tests {
     }
 
     #[test]
-    fn kvm_network_local_matches_private_v4_and_same_v6_prefix() {
-        let addr = "2001:db8:1:2::1".parse::<std::net::Ipv6Addr>().unwrap();
-        let mut network = Network {
-            allowed: true,
-            prefixes: vec![(u128::from(addr), 64)],
-        };
-        let cases = [
-            ("10.0.0.1", true),
-            ("172.16.42.1", true),
-            ("192.168.1.1", true),
-            ("169.254.1.2", true),
-            ("8.8.8.8", false),
-            ("fe80::1", true),
-            ("2001:db8:1:2:ffff::2", true),
-            ("2001:db8:1:3::1", false),
-        ];
-        for (ip, expected) in cases {
-            assert_eq!(network.local(ip.parse().unwrap()), expected, "{ip}");
-        }
-        network.allowed = false;
-        for (ip, _) in cases {
-            assert!(!network.local(ip.parse().unwrap()), "{ip}");
-        }
+    fn exchange_requires_both_peers_and_pauses_immediately_for_video_or_route_loss() {
+        let mut latency = Latency::default();
+        assert!(!latency.sample(Some(4.), 3.));
+        assert!(latency.sample(Some(2.), 3.));
+        let ready = mode(false, true, latency.active);
+        assert_eq!(session_phase(ready, false, false), RuntimePhase::Standby);
+        assert_eq!(session_phase(ready, true, false), RuntimePhase::DormKvm);
+        assert_eq!(session_phase(ready, true, true), RuntimePhase::PausedByDesktop);
+        assert_eq!(session_phase(mode(true, true, true), true, false), RuntimePhase::PausedByDesktop);
+        assert_eq!(session_phase(mode(false, false, true), true, false), RuntimePhase::Standby);
+        for _ in 0..3 { assert!(latency.sample(Some(4.), 3.)); }
+        assert!(latency.sample(Some(2.), 3.));
+        for _ in 0..3 { assert!(latency.sample(Some(4.), 3.)); }
+        assert!(!latency.sample(Some(4.), 3.));
+        assert!(latency.sample(Some(2.), 3.));
+        assert!(!latency.sample(Some(6.1), 3.));
+        assert!(latency.sample(Some(2.), 3.));
+        assert!(!latency.sample(None, 3.));
     }
 
     #[tokio::test]
