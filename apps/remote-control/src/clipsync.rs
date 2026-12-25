@@ -443,6 +443,13 @@ async fn receive_clipboard(mut r: RecvStream, sync: &ClipSync, conn: &Connection
     #[cfg(target_os = "linux")]
     let _decode_slot;
     let content = if format == FORMAT_FILES {
+        #[cfg(target_os = "macos")]
+        let entries = {
+            let (entries, bytes) = clipfiles::decode_list_strict(&data)?;
+            anyhow::ensure!(bytes <= crate::clipboard::MAX_STAGING_BYTES, "clipboard file copy exceeds 1 GiB");
+            Arc::new(entries)
+        };
+        #[cfg(not(target_os = "macos"))]
         let entries = Arc::new(clipfiles::decode_list(&data)?);
         let src = Arc::new(Source { conn: conn.clone(), rt: tokio::runtime::Handle::current(), seq });
         Content::Remote(Remote { src, entries })

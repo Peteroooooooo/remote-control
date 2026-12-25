@@ -34,6 +34,7 @@ desktop = [
     "dep:ksni",
     "dep:arboard",
     "tokio/process",
+    "tokio/fs",
     "dep:libpulse-binding",
     "rc-node/doctor",
 ]

@@ -265,7 +265,7 @@ pub(crate) fn scan_linux(
     Ok(scan.out)
 }
 
-#[cfg(linux_desktop)]
+#[cfg(any(linux_desktop, target_os = "macos"))]
 pub(crate) fn decode_list_strict(b: &[u8]) -> Result<(Vec<Entry>, u64)> {
     use std::collections::HashMap;
     let mut data = b;
@@ -570,33 +570,30 @@ where
     result
 }
 
-/// macOS paste: the whole file `index` of the other side's copy into `dest`
-/// (made anew), with its last write time. Blocks until it is all there.
+/// Fetch into a private, per-copy directory. The caller can drop the future
+/// to cancel a pending stream when this pasteboard owner goes away.
 #[cfg(target_os = "macos")]
-pub fn fetch_file(src: &Source, index: u32, entry: &Entry, dest: &Path) -> Result<()> {
-    use std::io::Write as _;
-    let mut f = std::fs::File::create(dest).with_context(|| dest.display().to_string())?;
-    src.rt.block_on(async {
-        let (mut recv, mut left) = tokio::time::timeout(READ_TIMEOUT, open(&src.conn, src.seq, index, 0)).await??;
-        let mut buf = vec![0u8; CHUNK];
-        while left > 0 {
-            let want = buf.len().min(left as usize);
-            match tokio::time::timeout(READ_TIMEOUT, recv.read(&mut buf[..want])).await? {
-                Ok(Some(k)) => {
-                    f.write_all(&buf[..k])?;
-                    left -= k as u64;
-                }
-                Ok(None) => bail!("the transfer ended {left} bytes early"),
-                Err(e) => return Err(anyhow!(e)),
-            }
-        }
-        anyhow::Ok(())
-    })?;
-    // FILETIME (100 ns since 1601) to Unix time.
+pub async fn fetch_file(src: &Source, index: u32, entry: &Entry, dest: &Path) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let (mut recv, mut left) = open(&src.conn, src.seq, index, 0).await?;
+    anyhow::ensure!(left == entry.size, "source size changed since copy");
+    let mut file = tokio::fs::OpenOptions::new().write(true).create_new(true).open(dest).await?;
+    let mut buf = vec![0u8; CHUNK];
+    while left > 0 {
+        let want = buf.len().min(left as usize);
+        let n = recv.read(&mut buf[..want]).await?.context("incomplete clipboard file")?;
+        anyhow::ensure!(n != 0, "empty clipboard chunk");
+        file.write_all(&buf[..n]).await?;
+        left -= n as u64;
+    }
+    file.flush().await?;
     const UNIX_1601: u64 = 116_444_736_000_000_000;
-    if entry.mtime > UNIX_1601 {
-        let t = UNIX_EPOCH + Duration::from_nanos((entry.mtime - UNIX_1601) * 100);
-        let _ = f.set_modified(t);
+    if let Some(ticks) = entry.mtime.checked_sub(UNIX_1601) {
+        let delta = Duration::new(ticks / 10_000_000, ((ticks % 10_000_000) * 100) as u32);
+        if let Some(t) = UNIX_EPOCH.checked_add(delta) {
+            let f = file.into_std().await;
+            tokio::task::spawn_blocking(move || f.set_modified(t)).await??;
+        }
     }
     Ok(())
 }
