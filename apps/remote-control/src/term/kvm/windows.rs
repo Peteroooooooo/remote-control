@@ -19,19 +19,21 @@ pub(super) fn injector() -> crate::inject::Injector {
     };
     crate::inject::Injector::new(display)
 }
-pub(super) fn release() {
-    drop(Output(injector()));
+pub(super) fn warp(x: i32, y: i32) {
+    unsafe {
+        let _ = SetCursorPos(x, y);
+    }
 }
 
 unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     let state = STATE.get();
     if code >= 0 && !state.is_null() {
         let k = unsafe { &*(l.0 as *const KBDLLHOOKSTRUCT) };
-        if k.flags.0 & 0x10 == 0 {
-            let scan = k.scanCode as u16 | if k.flags.0 & 1 != 0 { 0xe000 } else { 0 };
+        if !k.flags.contains(LLKHF_INJECTED) {
+            let scan = k.scanCode as u16 | if k.flags.contains(LLKHF_EXTENDED) { 0xe000 } else { 0 };
             if unsafe { &mut *state }.event(Msg::Key {
                 scan,
-                down: k.flags.0 & 0x80 == 0,
+                down: !k.flags.contains(LLKHF_UP),
             }) {
                 return LRESULT(1);
             }
@@ -44,12 +46,13 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     let state = STATE.get();
     if code >= 0 && !state.is_null() {
         let m = unsafe { &*(l.0 as *const MSLLHOOKSTRUCT) };
-        if m.flags & 1 == 0 {
+        if m.flags & LLMHF_INJECTED == 0 {
             let c = unsafe { &mut *state };
             let handled = match w.0 as u32 {
                 WM_MOUSEMOVE => {
                     let mut p = POINT::default();
-                    unsafe { GetCursorPos(&mut p) }.is_ok() && c.motion(m.pt.x, m.pt.y, m.pt.x - p.x, m.pt.y - p.y)
+                    unsafe { GetCursorPos(&mut p) }.is_ok()
+                        && c.motion(m.pt.x, m.pt.y, m.pt.x.saturating_sub(p.x), m.pt.y.saturating_sub(p.y))
                 }
                 WM_LBUTTONDOWN | WM_LBUTTONUP => c.event(Msg::MouseButton {
                     button: 0,

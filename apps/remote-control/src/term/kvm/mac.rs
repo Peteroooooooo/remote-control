@@ -17,6 +17,7 @@ unsafe extern "C" {
         info: Ref,
     ) -> Ref;
     fn CGEventGetLocation(event: Ref) -> Point;
+    fn CGWarpMouseCursorPosition(point: Point) -> i32;
     fn CGEventGetIntegerValueField(event: Ref, field: u32) -> i64;
     fn CGEventGetFlags(event: Ref) -> u64;
     fn CGEventTapEnable(tap: Ref, enable: bool);
@@ -37,8 +38,13 @@ fn bounds() -> crate::macsys::Rect {
 pub(super) fn injector() -> crate::inject::Injector {
     crate::inject::Injector::new(bounds())
 }
-pub(super) fn release() {
-    drop(Output(injector()));
+pub(super) fn warp(x: i32, y: i32) {
+    unsafe {
+        CGWarpMouseCursorPosition(Point {
+            x: x.into(),
+            y: y.into(),
+        });
+    }
 }
 
 unsafe extern "C" fn event(_: Ref, kind: u32, ev: Ref, info: Ref) -> Ref {
@@ -48,7 +54,7 @@ unsafe extern "C" fn event(_: Ref, kind: u32, ev: Ref, info: Ref) -> Ref {
         return ev;
     }
     let field = |n| unsafe { CGEventGetIntegerValueField(ev, n) };
-    if field(41) == i64::from(std::process::id()) {
+    if !c.enabled.load(Ordering::Acquire) || field(41) == i64::from(std::process::id()) {
         return ev;
     }
     let handled = match kind {
@@ -85,8 +91,11 @@ unsafe extern "C" fn event(_: Ref, kind: u32, ev: Ref, info: Ref) -> Ref {
 }
 
 pub(super) fn capture(c: &mut Capture) -> Result<()> {
-    c.width = bounds().width().max(2);
-    c.height = bounds().height().max(2);
+    // Initialize the key lookup table before the event tap can call us.
+    let _ = crate::macviewer::mac_to_scan(0);
+    let display = bounds();
+    c.width = display.width().max(2);
+    c.height = display.height().max(2);
     let enabled = c.enabled.clone();
     let mask = [1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 22, 25, 26, 27]
         .into_iter()
