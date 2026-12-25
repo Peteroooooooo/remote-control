@@ -211,7 +211,16 @@ async fn open_pooled(
     let start = async {
         send.write_all(token).await?;
         send.write_all(id.as_bytes()).await?;
-        write_frame_io(&mut send, OPEN, &open.encode()).await
+        // Only the lobby's frame pump needs framing. Keep the original OPEN
+        // untouched for a raw direct retry if this host lacks the capability.
+        let payload = if open.what == What::WslSsh {
+            let mut pooled = open.clone();
+            pooled.text = super::wsl::FRAMED_SSH_TEXT.into();
+            pooled.encode()
+        } else {
+            open.encode()
+        };
+        write_frame_io(&mut send, OPEN, &payload).await
     }
     .await;
     if let Err(e) = start {
@@ -486,7 +495,9 @@ mod tests {
                 peer.read_exact(&mut header).await?;
                 assert_eq!(&header[..32], &[1; 32]);
                 assert_eq!(&header[32..], id.as_bytes());
-                assert_eq!(read_frame_io(&mut peer).await?, Some((OPEN, open.encode())));
+                let mut pooled = open.clone();
+                pooled.text = super::super::wsl::FRAMED_SSH_TEXT.into();
+                assert_eq!(read_frame_io(&mut peer).await?, Some((OPEN, pooled.encode())));
                 if framed {
                     write_frame_io(&mut peer, DATA, super::super::wsl::FRAMED_SSH).await?;
                 }
@@ -500,6 +511,7 @@ mod tests {
                 tokio::join!(open_pooled(stream, &[1; 32], id, &open), lobby)
             }).await?;
             served?;
+            assert!(open.text.is_empty(), "a direct retry must remain raw");
             if ready != WSL_READY {
                 assert!(result.is_err());
             } else if framed {
@@ -528,6 +540,7 @@ mod tests {
                 assert_eq!(kind, OPEN);
                 let open = Open::decode(&payload)?;
                 assert_eq!(open.what, What::WslSsh);
+                assert!(open.text.is_empty());
                 assert_eq!(open.proof, "device proof");
                 write_frame(&mut send, READY, ready).await?;
                 send.write_all(b"SSH-2.0-test\r\n").await?;

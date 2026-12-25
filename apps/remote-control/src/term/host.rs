@@ -164,7 +164,8 @@ pub async fn serve(
     if open.what == What::WslSsh {
         #[cfg(win_mac_desktop)]
         let _scene = crate::rcy::SceneGuard::enter(crate::rcy::Scene::WslSsh);
-        super::wsl::serve(send, recv, service, key).await?;
+        let framed = open.text == super::wsl::FRAMED_SSH_TEXT;
+        super::wsl::serve(send, recv, service, key, framed).await?;
         return Ok(ServeOutcome::default());
     }
     if open.what == What::FileBrowse {
