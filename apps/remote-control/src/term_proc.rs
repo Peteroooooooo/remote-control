@@ -875,9 +875,9 @@ fn win32_command_line(exe: &Path, args: &[&str]) -> Result<String> {
 
 /// This fixed recovery command must inherit the host token, including on
 /// Winlogon when no user token exists. Never use this path for terminal input.
-pub(crate) fn privacy_watch(marker: &str) -> Result<Exec> {
+pub(crate) fn privacy_watch(marker: &str, generation: u64) -> Result<Exec> {
     let exe = crate::install::live_exe()?;
-    let cmd = win32_command_line(&exe, &["privacy-watch", marker])?;
+    let cmd = win32_command_line(&exe, &["privacy-watch", marker, &generation.to_string()])?;
     let host = Who {
         token: None,
         env: std::ptr::null_mut(),

@@ -239,40 +239,62 @@ fn sentinel(key: &Path) -> PathBuf {
     key.with_file_name(MARKER_NAME)
 }
 
+// Zero denotes the legacy marker. New helpers must not unmask a fresh
+// session if the service restarts while a previous helper is backing off.
+fn marker_generation(path: &Path) -> Option<u64> {
+    if path.file_name()? != MARKER_NAME { return None; }
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > (MARKER_CONTENT.len() + 8) as u64 { return None; }
+    let contents = std::fs::read(path).ok()?;
+    match contents.strip_prefix(MARKER_CONTENT)? {
+        [] => Some(0),
+        bytes => Some(u64::from_le_bytes(bytes.try_into().ok()?)).filter(|&n| n != 0),
+    }
+}
+
 fn valid_marker(path: &Path) -> bool {
-    path.file_name().is_some_and(|name| name == MARKER_NAME)
-        && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == MARKER_CONTENT.len() as u64)
-        && std::fs::read(path).as_deref().ok() == Some(MARKER_CONTENT)
+    marker_generation(path).is_some()
+}
+
+fn mark_physical(path: &Path, generation: u64) -> Result<()> {
+    crate::store::with_file_lock(path, || {
+        crate::store::write_atomic(path, &[MARKER_CONTENT, &generation.to_le_bytes()].concat())
+    })
 }
 
 // Give SudoVDA's three-second keepalive time to expire. Desktop transitions
 // can race the restore, so re-open the input desktop on each attempt.
 fn retry_restore(
     marker: &Path,
+    generation: u64,
     mut sleep: impl FnMut(Duration),
     mut restore: impl FnMut() -> i32,
     mut visible: impl FnMut() -> bool,
 ) -> Result<()> {
     let mut last = 0;
     for ms in [3000, 200, 400, 800, 1200, 1400, 1600] {
-        if !valid_marker(marker) { return Ok(()); }
+        if marker_generation(marker) != Some(generation) { return Ok(()); }
         sleep(Duration::from_millis(ms));
-        if !valid_marker(marker) { return Ok(()); }
-        last = restore();
-        if last == 0 && visible() {
-            return std::fs::remove_file(marker).context("remove restored privacy marker");
-        }
+        // Serialize the final ownership check and display write against a
+        // replacement host, without holding the file lock during backoff.
+        if crate::store::with_file_lock(marker, || {
+            if marker_generation(marker) != Some(generation) { return Ok(true); }
+            last = restore();
+            if last != 0 || !visible() { return Ok(false); }
+            std::fs::remove_file(marker).context("remove restored privacy marker")?;
+            Ok(true)
+        })? { return Ok(()); }
     }
     bail!("could not verify an active physical display after recovery (SetDisplayConfig {last})")
 }
 
 // The parent owns the only write end. Its loss wakes the helper without polling.
-pub(crate) fn watch(marker: &Path) -> Result<()> {
+pub(crate) fn watch(marker: &Path, generation: u64) -> Result<()> {
     use std::io::Read;
     use windows::Win32::Devices::Display::{SDC_APPLY, SDC_USE_DATABASE_CURRENT};
     if std::io::stdin().read(&mut [0])? != 0 { return Ok(()); }
     crate::desktop::enable();
-    retry_restore(marker, thread::sleep, || {
+    retry_restore(marker, generation, thread::sleep, || {
         let _ = crate::desktop::follow();
         crate::ccd::set_display_config(None, None, SDC_APPLY | SDC_USE_DATABASE_CURRENT)
     }, || crate::ccd::query_active_config().is_ok_and(|(paths, _)| {
@@ -281,6 +303,7 @@ pub(crate) fn watch(marker: &Path) -> Result<()> {
 }
 
 struct Watchdog {
+    generation: u64,
     proc: crate::term_proc::Proc,
     stdin: std::fs::File,
 }
@@ -288,8 +311,9 @@ struct Watchdog {
 impl Watchdog {
     fn start(marker: &Path) -> Result<Self> {
         let path = marker.to_str().context("non-Unicode privacy marker path")?;
-        let crate::term_proc::Exec { proc, stdin, .. } = crate::term_proc::privacy_watch(path)?;
-        Ok(Self { proc, stdin })
+        let generation = getrandom::u64().map_err(|e| anyhow::anyhow!("privacy marker: {e}"))?.max(1);
+        let crate::term_proc::Exec { proc, stdin, .. } = crate::term_proc::privacy_watch(path, generation)?;
+        Ok(Self { generation, proc, stdin })
     }
 
     fn finish(mut self, restored: bool) {
@@ -313,14 +337,28 @@ mod watchdog_tests {
         let marker = dir.join(MARKER_NAME);
         std::fs::write(&marker, MARKER_CONTENT).unwrap();
         let mut elapsed = Duration::ZERO;
-        assert!(retry_restore(&marker, |d| elapsed += d, || 0, || false).is_err());
+        assert!(retry_restore(&marker, 0, |d| elapsed += d, || 0, || false).is_err());
         assert!(valid_marker(&marker));
         assert!((Duration::from_secs(8)..=Duration::from_secs(10)).contains(&elapsed));
         let mut codes = [5, 5, 0, 0].into_iter();
         let mut outputs = [false, true].into_iter();
-        retry_restore(&marker, |_| {}, || codes.next().unwrap(), || outputs.next().unwrap()).unwrap();
+        retry_restore(&marker, 0, |_| {}, || codes.next().unwrap(), || outputs.next().unwrap()).unwrap();
         assert!(!marker.exists());
-        std::fs::remove_dir(dir).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn replacement_session_cancels_old_recovery_during_backoff() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("rcy-generation-{}", std::process::id()));
+        let marker = dir.join(MARKER_NAME);
+        mark_physical(&marker, 11)?;
+        retry_restore(&marker, 11, |_| mark_physical(&marker, 12).unwrap(), || unreachable!(), || false)?;
+        assert_eq!(marker_generation(&marker), Some(12));
+        retry_restore(&marker, 0, |_| unreachable!(), || unreachable!(), || false)?;
+        retry_restore(&marker, 12, |_| {}, || 0, || true)?;
+        assert!(!marker.exists());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]
@@ -331,18 +369,18 @@ mod watchdog_tests {
         assert_eq!(marker, dir.join("rcy-physical-active"));
         let other = dir.join("rcy-physical-active.bak");
         std::fs::write(&other, MARKER_CONTENT).unwrap();
-        retry_restore(&other, |_| unreachable!(), || unreachable!(), || false).unwrap();
+        retry_restore(&other, 0, |_| unreachable!(), || unreachable!(), || false).unwrap();
         assert!(other.exists());
         std::fs::write(&marker, b"invalid").unwrap();
-        retry_restore(&marker, |_| unreachable!(), || unreachable!(), || false).unwrap();
+        retry_restore(&marker, 0, |_| unreachable!(), || unreachable!(), || false).unwrap();
         assert!(marker.exists());
         std::fs::write(&marker, MARKER_CONTENT).unwrap();
-        assert!(retry_restore(&marker, |_| {}, || 5, || true).is_err());
+        assert!(retry_restore(&marker, 0, |_| {}, || 5, || true).is_err());
         assert!(valid_marker(&marker));
-        retry_restore(&marker, |_| {}, || 0, || true).unwrap();
+        retry_restore(&marker, 0, |_| {}, || 0, || true).unwrap();
         assert!(!marker.exists());
         std::fs::remove_file(other).unwrap();
-        std::fs::remove_dir(dir).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 
@@ -351,15 +389,20 @@ mod watchdog_tests {
 fn recover_display(key: &Path, vd: &VirtualDisplayManager) {
     use windows::Win32::Devices::Display::{SDC_APPLY, SDC_USE_DATABASE_CURRENT};
     let path = sentinel(key);
-    if !valid_marker(&path) || vd.is_physical_privacy_active() { return; }
-    if !vd.has_active_physical_output() {
-        let rc = crate::ccd::set_display_config(None, None, SDC_APPLY | SDC_USE_DATABASE_CURRENT);
-        if rc != 0 || !vd.has_active_physical_output() {
-            log!("privacy: physical recovery pending (SetDisplayConfig {rc})");
-            return;
+    let Some(generation) = marker_generation(&path) else { return };
+    if vd.is_physical_privacy_active() { return; }
+    if let Err(e) = crate::store::with_file_lock(&path, || {
+        if marker_generation(&path) != Some(generation) { return Ok(()); }
+        if !vd.has_active_physical_output() {
+            let rc = crate::ccd::set_display_config(None, None, SDC_APPLY | SDC_USE_DATABASE_CURRENT);
+            if rc != 0 || !vd.has_active_physical_output() {
+                bail!("physical recovery pending (SetDisplayConfig {rc})");
+            }
         }
+        Ok(std::fs::remove_file(&path)?)
+    }) {
+        log!("privacy: startup recovery: {e:#}");
     }
-    let _ = std::fs::remove_file(path);
 }
 
 impl PrivacyController {
@@ -500,15 +543,19 @@ impl PrivacyController {
     }
 
     fn finish_watchdog(&self, restored: bool) {
+        let Some(child) = self.inner.watchdog.lock().unwrap().take() else { return };
         if restored {
             let marker = sentinel(&self.inner.key_path);
-            if valid_marker(&marker) {
-                let _ = std::fs::remove_file(marker);
+            if let Err(e) = crate::store::with_file_lock(&marker, || {
+                if marker_generation(&marker) == Some(child.generation) {
+                    std::fs::remove_file(&marker)?;
+                }
+                Ok(())
+            }) {
+                log!("privacy: could not clear restored marker: {e:#}");
             }
         }
-        if let Some(child) = self.inner.watchdog.lock().unwrap().take() {
-            child.finish(restored);
-        }
+        child.finish(restored);
     }
 
     fn disable_physical_topology(&self) -> Result<()> {
@@ -626,7 +673,7 @@ impl PrivacyController {
                     let mut worker = self.inner.watchdog.lock().unwrap();
                     if worker.as_ref().map(|w| w.proc.exited()).transpose()?.unwrap_or(true) {
                         let child = Watchdog::start(&marker)?;
-                        if let Err(e) = crate::store::write_atomic(&marker, MARKER_CONTENT) {
+                        if let Err(e) = mark_physical(&marker, child.generation) {
                             child.finish(true);
                             return Err(e);
                         }

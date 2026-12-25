@@ -236,7 +236,7 @@ enum Cmd {
     WslActivate { distro: String },
     #[cfg(windows)]
     #[command(hide = true)]
-    PrivacyWatch { marker: std::path::PathBuf },
+    PrivacyWatch { marker: std::path::PathBuf, #[arg(default_value_t = 0)] generation: u64 },
     /// Open an interactive shell on a remote device in this terminal.
     Shell {
         /// Device name (exact or partial match from the lobby) or device id.
@@ -754,7 +754,7 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Cmd::WslActivate { distro } => term::wsl::activate(&distro),
         #[cfg(windows)]
-        Cmd::PrivacyWatch { marker } => privacy::watch(&marker),
+        Cmd::PrivacyWatch { marker, generation } => privacy::watch(&marker, generation),
         Cmd::Shell { device } => exit_with(term::shell(&device)),
         Cmd::Exec {
             device,
