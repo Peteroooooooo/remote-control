@@ -147,11 +147,11 @@ impl Replacement {
                 fs::OpenOptionsExt,
                 io::{AsRawFd, FromRawFd},
             };
-            let mut flags = libc::O_DIRECTORY | libc::O_NOFOLLOW;
+            #[cfg(not(target_os = "macos"))]
+            let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW;
+            // macOS rejects combining O_NOFOLLOW with O_NOFOLLOW_ANY, which covers every component.
             #[cfg(target_os = "macos")]
-            {
-                flags |= libc::O_NOFOLLOW_ANY;
-            }
+            let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY;
             let parent = OpenOptions::new().read(true).custom_flags(flags).open(&dir.path)?;
             let name = std::ffi::CString::new(name)?;
             // SAFETY: live parent descriptor, NUL-terminated name, exclusive new file.
