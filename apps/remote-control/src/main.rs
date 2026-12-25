@@ -224,7 +224,7 @@ enum Cmd {
     /// Forward a loopback TCP listener to a paired host's WSL SSH service.
     WslTunnel {
         device: String,
-        #[arg(long, default_value = "127.0.0.1:2222")]
+        #[arg(short = 'L', long, default_value = "127.0.0.1:2222")]
         listen: std::net::SocketAddr,
     },
     /// Print SSH configuration without opening a connection.

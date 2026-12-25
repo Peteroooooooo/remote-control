@@ -36,6 +36,10 @@ fn ask(req: &str) -> Result<String> {
             )
         )
     })?;
+    answer(&a)
+}
+
+fn answer(a: &str) -> Result<String> {
     match a.split_once('\t') {
         Some(("ok", rest)) => Ok(rest.to_string()),
         Some((_, e)) => bail!("{e}"),
@@ -45,20 +49,41 @@ fn ask(req: &str) -> Result<String> {
 
 /// A device the lobby shows: (id, name, status).
 pub fn devices() -> Result<Vec<(iroh::EndpointId, String, String)>> {
-    let snap = ask("peek")?;
-    Ok(snap
+    Ok(parse_devices(&ask("peek")?))
+}
+
+fn parse_devices(snap: &str) -> Vec<(iroh::EndpointId, String, String)> {
+    snap
         .lines()
         .filter_map(|l| {
             let f: Vec<&str> = l.split('\t').collect();
             (f.first() == Some(&"dev") && f.len() >= 10).then(|| (f[1].parse().ok(), f[9].to_string(), f[5].to_string()))
         })
         .filter_map(|(id, name, status)| Some((id?, name, status)))
-        .collect())
+        .collect()
 }
 
 /// The device `query` names: its id or the start of it, or its name (whole, else a unique part).
 pub fn find(query: &str) -> Result<(iroh::EndpointId, String)> {
-    let all = devices()?;
+    find_in(query, devices()?)
+}
+
+pub(super) fn find_wsl(query: &str) -> Result<(iroh::EndpointId, String)> {
+    match node::call("peek") {
+        Ok(s) => find_in(query, parse_devices(&answer(&s)?)),
+        Err(_) => {
+            let path = crate::store::devices_path(&net::default_key_path());
+            let devices = crate::store::Store::load(&path)?;
+            let list = devices.listed().filter(|d| !d.tell && !d.phone)
+                .map(|d| (d.id, d.name.clone(), String::new())).collect();
+            let peer = find_in(query, list)?;
+            anyhow::ensure!(devices.get(&peer.0).is_some_and(|d| !d.tell && !d.phone), "WSL requires a paired computer");
+            Ok(peer)
+        }
+    }
+}
+
+fn find_in(query: &str, all: Vec<(iroh::EndpointId, String, String)>) -> Result<(iroh::EndpointId, String)> {
     let q = query.trim().to_lowercase();
     if let Ok(id) = q.parse::<iroh::EndpointId>()
         && !all.iter().any(|d| d.0 == id)
@@ -363,8 +388,42 @@ pub(super) struct DirectConnection {
 }
 
 pub(super) async fn dial(id: iroh::EndpointId) -> Result<DirectConnection> {
-    use std::time::Duration;
+    let key = iroh::SecretKey::generate();
     let dial = ask(&format!("dial\t{id}"))?;
+    let proof = ask(&format!("proof\t{}", key.public()))?;
+    dial_plan(id, key, proof, dial).await
+}
+
+// WSL ProxyCommand may start before the lobby. Only fall back when IPC is
+// unavailable, never on an explicit node response, refusal or failed OPEN.
+pub(super) async fn dial_wsl(id: iroh::EndpointId) -> Result<DirectConnection> {
+    let key = iroh::SecretKey::generate();
+    let (proof, dial) = match node::call(&format!("dial\t{id}")) {
+        Ok(response) => {
+            let plan = answer(&response)?;
+            (ask(&format!("proof\t{}", key.public()))?, plan)
+        }
+        Err(_) => offline_wsl_plan(&net::default_key_path(), id, key.public())?,
+    };
+    dial_plan(id, key, proof, dial).await
+}
+
+fn offline_wsl_plan(path: &std::path::Path, id: iroh::EndpointId, session: iroh::EndpointId) -> Result<(String, String)> {
+    use crate::store::{self, Settings, Store};
+    let devices = Store::load(&store::devices_path(path))?;
+    let peer = devices.get(&id).filter(|d| !d.tell && !d.phone).ok_or_else(|| anyhow!("WSL requires a paired computer"))?;
+    let settings = Settings::load_read_only(&store::settings_path(path))?;
+    // Read only. A missing or unreadable identity must never be regenerated.
+    let bytes = std::fs::read(path)?;
+    let secret = iroh::SecretKey::from_bytes(bytes.as_slice().try_into().map_err(|_| anyhow!("invalid device key"))?);
+    let addrs = peer.addrs.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
+    let via = peer.relays.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
+    let own = settings.relays.iter().flatten().map(ToString::to_string).collect::<Vec<_>>().join(",");
+    Ok((crate::ident::issue(&secret, session), format!("{addrs}\t{via}\t{own}\t{}", u8::from(settings.public_relays))))
+}
+
+async fn dial_plan(id: iroh::EndpointId, key: iroh::SecretKey, proof: String, dial: String) -> Result<DirectConnection> {
+    use std::time::Duration;
     let f: Vec<&str> = dial.split('\t').collect();
     let list = |i: usize| -> Vec<&str> { f.get(i).map_or(Vec::new(), |s| s.split(',').filter(|x| !x.is_empty()).collect()) };
     let mut addrs: Vec<std::net::SocketAddr> = list(0).iter().filter_map(|a| a.parse().ok()).collect();
@@ -377,8 +436,6 @@ pub(super) async fn dial(id: iroh::EndpointId) -> Result<DirectConnection> {
     let via: Vec<iroh::RelayUrl> = list(1).iter().filter_map(|a| a.parse().ok()).collect();
     let own: Vec<iroh::RelayUrl> = list(2).iter().filter_map(|a| a.parse().ok()).collect();
     let public = f.get(3) != Some(&"0");
-    let key = iroh::SecretKey::generate();
-    let proof = ask(&format!("proof\t{}", key.public()))?;
     let relays = net::Relays { own: own.clone(), public, theirs: via.clone(), token: Some(proof.clone()), keep: false };
     let ep = net::viewer_endpoint(key, &relays, true, None).await?;
     let mut via = via;
@@ -417,7 +474,8 @@ pub(super) async fn dial(id: iroh::EndpointId) -> Result<DirectConnection> {
 }
 
 pub async fn connect(id: iroh::EndpointId, open: Open) -> Result<Session> {
-    open_direct(dial(id).await?, open).await
+    let connection = if open.what == What::WslSsh { dial_wsl(id).await? } else { dial(id).await? };
+    open_direct(connection, open).await
 }
 
 pub(super) async fn open_direct(connection: DirectConnection, mut open: Open) -> Result<Session> {
@@ -466,6 +524,32 @@ pub(crate) fn runtime() -> Result<tokio::runtime::Runtime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wsl_offline_requires_a_paired_peer_and_an_existing_identity() -> Result<()> {
+        use crate::store::{Device, Store, devices_path};
+        let secret = iroh::SecretKey::generate();
+        let peer = iroh::SecretKey::generate().public();
+        let session = iroh::SecretKey::generate().public();
+        let dir = std::env::temp_dir().join(format!("rcy-wsl-{}", session.fmt_short()));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("device.key");
+        let mut store = Store::empty(&devices_path(&path));
+        store.devices.push(Device::new(peer));
+        store.save()?;
+        assert!(offline_wsl_plan(&path, peer, session).is_err());
+        assert!(!path.exists());
+        std::fs::write(&path, secret.to_bytes())?;
+        let (proof, _) = offline_wsl_plan(&path, peer, session)?;
+        assert_eq!(crate::ident::identify(session, &proof)?, secret.public());
+        assert!(offline_wsl_plan(&path, session, session).is_err());
+        store.devices[0].forgotten = true;
+        store.save()?;
+        assert!(offline_wsl_plan(&path, peer, session).is_err());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
     use rc_proto::extensions::{KVM_READY, SYNC_READY, WSL_READY};
 
     #[test]

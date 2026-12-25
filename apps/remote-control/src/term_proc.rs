@@ -927,7 +927,8 @@ pub(crate) fn wsl_as_user_checked(logon: ConsoleLogon, args: &[&str]) -> Result<
     let (current, token) = signed_in_console()?;
     anyhow::ensure!(current == logon, "console user changed");
     let cmd = win32_command_line(&wsl_exe(), args)?;
-    checked_output(console_piped(logon, token, &cmd)?, "wsl.exe", std::time::Duration::from_secs(5))
+    let seconds = if args.first() == Some(&"--terminate") { 15 } else { 5 };
+    checked_output(console_piped(logon, token, &cmd)?, "wsl.exe", std::time::Duration::from_secs(seconds))
 }
 
 fn checked_output(exec: Exec, name: &str, timeout: std::time::Duration) -> Result<Vec<u8>> {

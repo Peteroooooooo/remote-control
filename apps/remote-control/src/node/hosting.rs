@@ -1054,11 +1054,18 @@ async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, 
                 break;
             }
         }
+        let _ = tokio::io::AsyncWriteExt::shutdown(&mut tcp_w).await;
     };
-    tokio::pin!(down);
+    tokio::pin!(up, down);
     tokio::select! {
-        () = up => down.await,
-        () = &mut down => {}
+        () = &mut up => down.await,
+        () = &mut down => {
+            // On pooled SSH, let the client see FIN and acknowledge it before
+            // dropping its read half. Other terminal clients may keep stdin open.
+            if open.what == term::What::WslSsh {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), up).await;
+            }
+        }
     }
     Ok(())
 }

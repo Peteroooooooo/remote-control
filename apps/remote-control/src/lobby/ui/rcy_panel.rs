@@ -205,9 +205,13 @@ impl App {
         {
             ui.close();
             // Never interpolate an untrusted device name into an SSH command.
-            let id = d.id;
-            ui.ctx().copy_text(format!("Host rcy-{id}\n    HostName rcy-{id}\n    ProxyCommand remote-control wsl-proxy {id}\n    StrictHostKeyChecking ask\n"));
-            self.toast(Tone::Ok, tr("已复制 WSL SSH 配置", "WSL SSH config copied"));
+            match crate::term::wsl::ssh_config(&d.id.to_string()) {
+                Ok(config) => {
+                    ui.ctx().copy_text(config);
+                    self.toast(Tone::Ok, tr("已复制 WSL SSH 配置", "WSL SSH config copied"));
+                }
+                Err(e) => self.toast(Tone::Err, format!("{e:#}")),
+            }
         }
     }
 
