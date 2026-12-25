@@ -326,6 +326,19 @@ impl SmartMacMapper {
         }
     }
 
+    // A click, drag or unlisted key resolves a deferred Command as Win.
+    // Keep physical Control held when ending a borrowed shortcut modifier.
+    pub(crate) fn command_as_win(&mut self, mut send: impl FnMut(u16, bool)) {
+        if self.command == 0 || self.win_sent {
+            return;
+        }
+        self.used = true;
+        self.shortcuts.clear();
+        self.ctrl(&mut send);
+        send(Self::WIN, true);
+        self.win_sent = true;
+    }
+
     pub(crate) fn reset(&mut self, mut send: impl FnMut(u16, bool)) {
         if self.win_sent {
             send(Self::WIN, false);
@@ -377,25 +390,18 @@ impl SmartMacMapper {
             self.ctrl(&mut send);
             return;
         }
-        if self.command != 0 {
+        if self.command != 0 && self.control == 0 && self.other_modifiers == 0 && Self::shortcut(scan) {
             self.used = true;
-            if self.control == 0 && self.other_modifiers == 0 && Self::shortcut(scan) {
-                if self.win_sent {
-                    send(Self::WIN, false);
-                    self.win_sent = false;
-                }
-                if !self.shortcuts.contains(&scan) {
-                    self.shortcuts.push(scan);
-                }
-                self.ctrl(&mut send);
-            } else {
-                self.shortcuts.clear();
-                self.ctrl(&mut send);
-                if !self.win_sent {
-                    send(Self::WIN, true);
-                    self.win_sent = true;
-                }
+            if self.win_sent {
+                send(Self::WIN, false);
+                self.win_sent = false;
             }
+            if !self.shortcuts.contains(&scan) {
+                self.shortcuts.push(scan);
+            }
+            self.ctrl(&mut send);
+        } else {
+            self.command_as_win(&mut send);
         }
         send(scan, true);
     }
@@ -458,6 +464,40 @@ mod smart_mac_tests {
         }
         let shifted = [(CMD, true), (0x2a, true), (0x1f, true), (0x1f, false), (0x2a, false), (CMD, false)];
         assert_eq!(events(&shifted), shifted);
+    }
+
+    #[test]
+    fn command_click_resolves_before_the_button_and_does_not_tap_on_release() {
+        let mut mapper = SmartMacMapper::default();
+        let mut out = vec![];
+        mapper.key(CMD, true, |k, d| out.push((k, d)));
+        assert!(out.is_empty());
+        mapper.command_as_win(|k, d| out.push((k, d)));
+        assert_eq!(out, [(CMD, true)]);
+        // A drag and its button-up must not synthesize extra Win presses.
+        mapper.command_as_win(|k, d| out.push((k, d)));
+        mapper.command_as_win(|k, d| out.push((k, d)));
+        mapper.key(CMD, false, |k, d| out.push((k, d)));
+        mapper.command_as_win(|k, d| out.push((k, d)));
+        assert_eq!(out, [(CMD, true), (CMD, false)]);
+    }
+
+    #[test]
+    fn command_pointer_chord_preserves_physical_control_and_resets_on_focus_loss() {
+        let mut mapper = SmartMacMapper::default();
+        let mut out = vec![];
+        let mut send = |k, d| out.push((k, d));
+        mapper.key(CMD, true, &mut send);
+        mapper.key(C, true, &mut send);
+        mapper.key(CTRL, true, &mut send);
+        mapper.command_as_win(&mut send);
+        mapper.key(C, false, &mut send);
+        mapper.reset(&mut send);
+        mapper.key(CMD, false, &mut send);
+        assert_eq!(
+            out,
+            [(CTRL, true), (C, true), (CMD, true), (C, false), (CMD, false), (CTRL, false)]
+        );
     }
 
     #[test]

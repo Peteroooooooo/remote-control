@@ -146,7 +146,7 @@ ssh -p 2222 your_linux_user@127.0.0.1
 
 ### 桌面輸入、剪貼簿與顯示
 
-- **macOS 檢視器**開啟 `smart_mac_keys` 後，連入非 Mac 主機時，單獨使用 ⌘ 搭配 A/C/F/L/N/P/R/S/T/V/W/X/Y/Z 會送出左 Ctrl 快捷鍵。單按 ⌘ 或搭配其他按鍵仍保留 Win 語意。本機攔截的快捷鍵不會補送 Win。注意 ⌘C 在遠端終端可能中斷程式。
+- **macOS 檢視器**開啟 `smart_mac_keys` 後，連入非 Mac 主機時，單獨使用 ⌘ 搭配 A/C/F/L/N/P/R/S/T/V/W/X/Y/Z 會送出左 Ctrl 快捷鍵。單按 ⌘ 或搭配其他按鍵仍保留 Win 語意。按住 ⌘ 點擊、拖曳或捲動時會先送出 Win，單純移動游標不會打斷快捷鍵判斷。本機攔截的快捷鍵不會補送 Win。注意 ⌘C 在遠端終端可能中斷程式。
 - **macOS KVM** 啟用 `smart_mac_keys` 後，⌘ 搭配 A/C/F/L/N/O/P/R/S/T/V/W/X/Y/Z 會送出右 Ctrl，可加 Shift。實體 Control 使用左 Ctrl。切換 KVM 需按實體 Control。
 - **Windows 檢視器**可在設定中開關 `capture_system_keys`，儲存後通知現有視窗。關閉擷取可使用本機輸入法，組字完成後才傳送文字。失焦時清理按鍵和輸入法狀態。
 - **剪貼簿**在桌面或 KVM 工作階段支援文字、RTF、PNG 與檔案清單。`ClipOffer` 序號 0 宣告 RTF 能力，早到的宣告會保留，實際複製從 1 開始。舊端收到純文字。上限取設定值與原生限制的較小者，不限制後續貼上檔案的總大小。

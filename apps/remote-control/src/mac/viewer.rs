@@ -289,19 +289,26 @@ fn key_scan(key: u16) -> Option<u16> {
     })
 }
 
+fn emit_scan(scan: u16, down: bool) {
+    window::send_input(Msg::Key { scan, down });
+}
+
 fn send_scan(scan: u16, down: bool) {
-    let send = |scan, down| window::send_input(Msg::Key { scan, down });
     if SMART_KEYS.load(Ordering::Acquire) && !crate::quality::host_mac() {
-        SMART_MAPPER.with_borrow_mut(|mapper| mapper.key(scan, down, send));
+        SMART_MAPPER.with_borrow_mut(|mapper| mapper.key(scan, down, emit_scan));
     } else {
-        send(scan, down);
+        emit_scan(scan, down);
     }
 }
 
+fn pointer_chord() {
+    // Only smart non-Mac sessions can have a deferred Command. Plain mouse
+    // movement must leave it pending for a possible keyboard shortcut.
+    SMART_MAPPER.with_borrow_mut(|mapper| mapper.command_as_win(emit_scan));
+}
+
 fn reset_keys() {
-    SMART_MAPPER.with_borrow_mut(|mapper| mapper.reset(|scan, down| {
-        window::send_input(Msg::Key { scan, down });
-    }));
+    SMART_MAPPER.with_borrow_mut(|mapper| mapper.reset(emit_scan));
     ROUTER.with_borrow_mut(|router| {
         router.clear();
         router.reset_shortcuts();
@@ -552,22 +559,22 @@ define_class!(
 
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, ev: &NSEvent) {
-            self.pointer(ev);
+            self.pointer(ev, false);
         }
 
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, ev: &NSEvent) {
-            self.pointer(ev);
+            self.pointer(ev, true);
         }
 
         #[unsafe(method(rightMouseDragged:))]
         fn right_mouse_dragged(&self, ev: &NSEvent) {
-            self.pointer(ev);
+            self.pointer(ev, true);
         }
 
         #[unsafe(method(otherMouseDragged:))]
         fn other_mouse_dragged(&self, ev: &NSEvent) {
-            self.pointer(ev);
+            self.pointer(ev, true);
         }
 
         #[unsafe(method(mouseDown:))]
@@ -625,6 +632,9 @@ define_class!(
             acc.0 -= v;
             acc.1 -= h;
             drop(acc);
+            if v != 0.0 || h != 0.0 {
+                pointer_chord();
+            }
             if v != 0.0 {
                 window::send_input(Msg::Wheel { delta: v.clamp(-32000.0, 32000.0) as i16, horizontal: false });
             }
@@ -687,8 +697,9 @@ impl PictureView {
         }
     }
 
-    fn pointer(&self, ev: &NSEvent) {
+    fn pointer(&self, ev: &NSEvent, with_button: bool) {
         if INPUT_RELEASED.load(Ordering::Acquire) { return; }
+        if with_button { pointer_chord(); }
         let p = self.convertPoint_fromView(ev.locationInWindow(), None);
         let (x, y) = to_stream(self.bounds().size, p);
         window::send_input(Msg::MouseMove { x, y });
@@ -709,7 +720,7 @@ impl PictureView {
             RESUME_CLICK.set(None);
             if !down { return; }
         }
-        self.pointer(ev);
+        self.pointer(ev, true);
         window::send_input(Msg::MouseButton { button, down });
     }
 }
