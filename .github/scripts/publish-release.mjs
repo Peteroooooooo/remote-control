@@ -125,7 +125,8 @@ async function buildManifest() {
     };
     console.log(`Inherited PC manifest from ${url}: version=${manifest.version}`);
   } else {
-    throw new Error('Missing EXE_PATH (set INHERIT_PC=1 for Android-only releases)');
+    // A new fork may publish a signed APK before enabling signed desktop updates.
+    manifest = {};
   }
 
   // Phone section. Android checks the APK's own signing certificate, so it needs no manifest
@@ -172,7 +173,7 @@ async function buildManifest() {
   }
   fs.writeFileSync(manifestOut, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
   console.log(
-    `Generated ${manifestOut}: pc=${manifest.version}, android=${manifest.android ? `${manifest.android.version} (${manifest.android.code})` : 'none'}`,
+    `Generated ${manifestOut}: pc=${manifest.version || 'none'}, android=${manifest.android ? `${manifest.android.version} (${manifest.android.code})` : 'none'}`,
   );
 }
 
