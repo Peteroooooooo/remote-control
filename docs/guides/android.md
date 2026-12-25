@@ -4,7 +4,7 @@
 
 用 Android 手机或平板控制 Windows、macOS 或 Linux 电脑（连接 Mac 时自动切换 Mac 键位与快捷键）。手机只做主控，不能被控。
 
-- 安装：从 [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) 或 [CNB](https://cnb.cool/peteroooooooo/remote-control/-/releases) 下载最新 `remote-control.apk`（约 7.4 MB）。要求 Android 10 及以上、64 位（arm64）。
+- 安装：从 [GitHub Releases](https://github.com/YChen0317/rcY/releases) 下载最新 `remote-control.apk`（约 7.4 MB）。要求 Android 10 及以上、64 位（arm64）。
 - 更新：右上角齿轮 →「检查更新」。只在你点的时候检查，不会自己弹提示。部分系统（如 ColorOS）安装时会弹风险提示并要求输入锁屏密码，这是系统行为。
 - 外观与语言：右上角齿轮 →「外观与语言」，支持切换 **跟随系统 / 浅色 / 深色** 与 **跟随系统 / 中文 / English**。
 

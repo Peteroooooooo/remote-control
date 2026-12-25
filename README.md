@@ -1,6 +1,6 @@
 <div align="center">
   <img src="apps/remote-control/assets/icon.svg" width="84" alt="Remote Control" />
-  <h1>Remote Control</h1>
+  <h1>rcY · Remote Control</h1>
   <p><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
   <p>
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS%2013%2B%20(Beta)%20%7C%20Linux%20(Beta)%20%7C%20Android%2010%2B%20%7C%20iOS%2016%2B%20(Beta)-475569?style=flat-square" alt="Platform" />
@@ -9,11 +9,8 @@
   <p><strong>开源、免账号的跨平台远程桌面、终端与 AI Agent 控制工具</strong></p>
   <p>基于 Rust & iroh · Windows / macOS / Linux 三端互控 · 4K / 144 fps / 4:4:4 · 双向文件传输<br />虚拟屏 / 隐私屏 / Xbox 手柄 / 虚拟键鼠 · 支持自建中转</p>
   <p>
-    <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><strong>下载最新版 (GitHub)</strong></a> ·
-    <a href="https://cnb.cool/peteroooooooo/remote-control/-/releases"><strong>国内镜像 (CNB)</strong></a>
-  </p>
-  <p>
-    <a href="https://peteroooooooo.github.io/remote-control/?lang=zh"><strong>在线预览 →</strong></a>
+    <a href="https://github.com/YChen0317/rcY/releases"><strong>rcY 下载与版本记录</strong></a> ·
+    <a href="docs/RCY_MOD_GUIDE.md">rcY 使用指南</a>
   </p>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/lobby-devices-dark.png" />
@@ -102,9 +99,9 @@
 
 ### 1. 远程桌面（Windows / macOS / Linux）
 
-- **Windows**：从 [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases/latest) 或 [CNB 国内镜像](https://cnb.cool/peteroooooooo/remote-control/-/releases) 下载 `remote-control.exe` 直接运行。双击以普通用户权限运行；如需点击控制管理员窗口（任务管理器、安装程序等）、查看 UAC 弹窗、发送 `Ctrl+Alt+Del` 或锁屏解锁，请安装后台服务（见[第 3 节](#3-后台服务与常驻)）。
-- **macOS（测试版，macOS 13+）**：从 [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases) 下载 `arm64` 或 `x86_64` 压缩包，拖入「应用程序」运行；未公证放行、系统权限与键位说明见 [macOS 使用指南](docs/guides/macos.md)。
-- **Linux（测试版，amd64 / arm64）**：从 [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases) 下载 `desktop`（`.deb`，Ubuntu 24.04，X11 + Wayland Portal）、`desktop-legacy`（`.deb`，glibc 2.28+，Debian 11/12 & Ubuntu 20.04+，X11）或 `headless`（`.tar.gz`，glibc 2.28+，AlmaLinux 8 / Debian 11-12 / Ubuntu 20.04+，纯终端 / `exec` / `cp` 无头服务），详见 [Linux 打包与选型说明](apps/remote-control/src/linux/PACKAGING.md)。
+- **Windows**：从 [GitHub Releases](https://github.com/YChen0317/rcY/releases) 下载 `remote-control.exe` 直接运行。双击以普通用户权限运行；如需点击控制管理员窗口（任务管理器、安装程序等）、查看 UAC 弹窗、发送 `Ctrl+Alt+Del` 或锁屏解锁，请安装后台服务（见[第 3 节](#3-后台服务与常驻)）。
+- **macOS（测试版，macOS 13+）**：从 [GitHub Releases](https://github.com/YChen0317/rcY/releases) 下载 `arm64` 或 `x86_64` 压缩包，拖入「应用程序」运行；未公证放行、系统权限与键位说明见 [macOS 使用指南](docs/guides/macos.md)。
+- **Linux（测试版，amd64 / arm64）**：从 [GitHub Releases](https://github.com/YChen0317/rcY/releases) 下载 `desktop`（`.deb`，Ubuntu 24.04，X11 + Wayland Portal）、`desktop-legacy`（`.deb`，glibc 2.28+，Debian 11/12 & Ubuntu 20.04+，X11）或 `headless`（`.tar.gz`，glibc 2.28+，AlmaLinux 8 / Debian 11-12 / Ubuntu 20.04+，纯终端 / `exec` / `cp` 无头服务），详见 [Linux 打包与选型说明](apps/remote-control/src/linux/PACKAGING.md)。
 
 局域网内自动发现对方，点「控制」即连；跨网络复制连接码（或扫码），主控端直接 `Ctrl+V` / `⌘V` 粘贴。常用电脑点「记住」并设为「我的设备」后可免确认直连；虚拟屏（支持 60–240Hz 刷新率）、按屏缩放、独立副窗（仅 Windows 被控）、跨屏拉窗与隐私屏均在工具栏菜单一键开启，Windows / macOS 被控端静音时主控仍可正常听声音，并可在设置中自定义快捷键与一键隐藏（老板键）。
 
@@ -191,7 +188,7 @@ remote-control cp .\src laptop:Desktop --exclude target # 传文件或文件夹�
 ```yaml
 services:
   rc-relay:
-    image: ghcr.io/peteroooooooo/rc-relay:latest
+    image: ghcr.io/ychen0317/rc-relay:latest
     container_name: rc-relay
     restart: unless-stopped
     network_mode: host
@@ -257,14 +254,7 @@ pause
 
 ## 更新与许可
 
-- **Windows 与 Android**：在 **「设置 → 检查更新」** 或运行 `remote-control update` 手动升级（GitHub + CNB 双源）。
-- **macOS、Linux 与 iOS（测试版）**：macOS 与 Linux 暂未支持自动更新与 CNB 同步，需从 [GitHub Releases](https://github.com/Peteroooooooo/remote-control/releases) 手动下载升级（Linux `.deb` 可通过包管理器覆盖安装）；iOS 需重新自签安装。
-- AGPL-3.0 许可证，见 [LICENSE](LICENSE)。社区交流：[GitHub Discussions](https://github.com/Peteroooooooo/remote-control/discussions) · [QQ 群](https://qm.qq.com/q/lFZXQWzKuW) · [Telegram 群](https://t.me/+ajbWIp_ct8kwNzc0) · [LINUX DO 讨论帖](https://linux.do/t/topic/3382510)。
-
-## 代码签名政策（Code signing policy）
-
-Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
-
-- **Committers and reviewers**: [Peteroooooooo](https://github.com/Peteroooooooo)
-- **Approvers**: [Peteroooooooo](https://github.com/Peteroooooooo)
-- **Privacy policy**: This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. (本程序不会向任何其他网络系统传输信息，除非由用户或安装/操作者明确发起连接、中转或检查更新。)
+- 桌面版请从 [rcY Releases](https://github.com/YChen0317/rcY/releases) 手动下载。Windows 程序未做 Authenticode 签名，macOS 包采用临时签名且未经公证。rcY 尚未启用桌面自更新。
+- Android 从 rcY 检查更新，安装时必须匹配原签名。发布包保留 `com.rc.android`，无法覆盖安装由其他证书签名的同名应用。调试包使用 `com.rc.android.debug`。
+- EasyTier 是可选的外部插件。Windows 和 Android 继续使用[上游插件仓库](https://github.com/Peteroooooooo/rc-easytier-plugin)及其 CNB 镜像。这两个来源仅用于插件。
+- rcY 派生自 [Remote Control](https://github.com/Peteroooooooo/remote-control)，遵循 [AGPL-3.0](LICENSE) 许可。

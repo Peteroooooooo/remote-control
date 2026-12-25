@@ -27,7 +27,7 @@ Residential IPs/prefixes change on reconnect. Pair a domain with DDNS and set `R
 ```yaml
 services:
   rc-relay:
-    image: ghcr.io/peteroooooooo/rc-relay:latest
+    image: ghcr.io/ychen0317/rc-relay:latest
     container_name: rc-relay
     restart: unless-stopped
     network_mode: host

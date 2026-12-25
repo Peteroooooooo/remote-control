@@ -16,7 +16,7 @@ Using [deploy/docker-compose.yml](deploy/docker-compose.yml):
 ```yaml
 services:
   rc-relay:
-    image: ghcr.io/peteroooooooo/rc-relay:latest
+    image: ghcr.io/ychen0317/rc-relay:latest
     container_name: rc-relay
     restart: unless-stopped
     network_mode: host
@@ -54,7 +54,7 @@ Persistent state (relay codes, members, self-signed certificate) is stored in `/
   ```yaml
   services:
     rc-relay:
-      image: ghcr.io/peteroooooooo/rc-relay:latest
+      image: ghcr.io/ychen0317/rc-relay:latest
       container_name: rc-relay
       restart: unless-stopped
       network_mode: host
