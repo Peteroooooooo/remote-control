@@ -245,6 +245,8 @@ jobs:
         if: steps.signing.outputs.signed == 'true'
         shell: bash
         env:
+          # Keep the same signing identity for upgrades of com.rc.android.
+          RELEASE_CERT_SHA256: "8e7c4f33a8fb5c668164bdf5eac30fbf1d0a8b17a80f89c3c71de301e337826c"
           ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -256,14 +258,18 @@ jobs:
           trap 'rm -f -- "$store"' EXIT
           printf '%s' "$ANDROID_KEYSTORE_B64" | base64 --decode > "$store"
           unset ANDROID_KEYSTORE_B64
+          expected=$(keytool -exportcert -keystore "$store" -alias "$ANDROID_KEY_ALIAS" \
+            -storepass:env ANDROID_KEYSTORE_PASSWORD | sha256sum | cut -d' ' -f1)
+          if [[ "$expected" != "$RELEASE_CERT_SHA256" ]]; then
+            echo "::error::The keystore does not contain the rcY Android release certificate."
+            exit 1
+          fi
           signer="$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION/apksigner"
           "$signer" sign --ks "$store" --ks-key-alias "$ANDROID_KEY_ALIAS" \
             --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD \
             --out dist/remote-control.apk dist/remote-control-unsigned.apk
-          expected=$(keytool -exportcert -keystore "$store" -alias "$ANDROID_KEY_ALIAS" \
-            -storepass:env ANDROID_KEYSTORE_PASSWORD | sha256sum | cut -d' ' -f1)
           actual=$("$signer" verify --print-certs dist/remote-control.apk | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
-          [[ -n "$actual" && "$expected" == "$actual" ]]
+          [[ "$actual" == "$RELEASE_CERT_SHA256" ]]
           echo "Verified APK certificate SHA-256 $actual"
 
       - uses: actions/upload-artifact@v4
