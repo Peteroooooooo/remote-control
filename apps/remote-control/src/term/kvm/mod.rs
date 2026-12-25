@@ -138,6 +138,11 @@ fn mode(id: EndpointId, conn: &Connection, cfg: &Config, network: &Network) -> M
 }
 
 const MODIFIERS: [u16; 8] = [0x1d, 0xe01d, 0x38, 0xe038, 0x2a, 0x36, 0xe05b, 0xe05c];
+const CTRL: u8 = 0b0000_0011;
+const ALT: u8 = 0b0000_1100;
+const SHIFT: u8 = 0b0011_0000;
+const META: u8 = 0b1100_0000;
+
 struct Output(crate::inject::Injector);
 impl Output {
     fn flush(&mut self) {
@@ -290,28 +295,49 @@ impl InputReceiver {
 const EDGE_INSET: i32 = 6;
 const REENTRY_DELAY: Duration = Duration::from_millis(200);
 
+#[derive(Debug, PartialEq, Eq)]
+enum Handoff {
+    Enter,
+    // Keyboard toggles and teardown restore the pre-entry cursor position.
+    Leave(Option<(i32, i32)>),
+}
+
+#[derive(Default)]
+struct Hotkeys {
+    // One bit per physical key in MODIFIERS, independent of wire mappings.
+    held: u8,
+    released: u8,
+    k_down: bool,
+    swallow_k: bool,
+    swallow_f12: bool,
+}
+
 // A hook must never wait on the network or inject input into its own callback.
 struct Capture {
     tx: InputSender,
-    handoff: mpsc::Sender<Option<(i32, i32)>>,
+    handoff: mpsc::Sender<Handoff>,
     enabled: Arc<AtomicBool>,
     remote: bool,
+    hotkeys: Hotkeys,
     returned_at: Option<Instant>,
     edge: Edge,
+    origin: (i32, i32),
     x: i32,
     y: i32,
     width: i32,
     height: i32,
 }
 impl Capture {
-    fn new(tx: InputSender, handoff: mpsc::Sender<Option<(i32, i32)>>, enabled: Arc<AtomicBool>, edge: Edge) -> Self {
+    fn new(tx: InputSender, handoff: mpsc::Sender<Handoff>, enabled: Arc<AtomicBool>, edge: Edge) -> Self {
         Self {
             tx,
             handoff,
             enabled,
             edge,
             remote: false,
+            hotkeys: Hotkeys::default(),
             returned_at: None,
+            origin: (0, 0),
             x: 0,
             y: 0,
             width: 2,
@@ -319,8 +345,9 @@ impl Capture {
         }
     }
 
-    fn handoff(&mut self, cursor: Option<(i32, i32)>) -> bool {
-        let local = self.handoff.try_send(cursor);
+    fn handoff(&mut self, request: Handoff) -> bool {
+        self.hotkeys.released = self.hotkeys.held;
+        let local = self.handoff.try_send(request);
         let remote = self.tx.try_send(Msg::ReleaseAll);
         if local.is_err() || remote.is_err() {
             // Closing the session flushes even a saturated remote injector.
@@ -330,69 +357,147 @@ impl Capture {
         true
     }
 
+    // Handle physical Ctrl+Alt+Shift+K before local pass-through or remapping.
+    // Swallow repeats and the matching key-up even if focus has changed.
+    fn shortcut(&mut self, scan: u16, down: bool) -> bool {
+        let keys = &mut self.hotkeys;
+        if let Some(index) = MODIFIERS.iter().position(|&m| m == scan) {
+            let bit = 1 << index;
+            let released = keys.released & bit != 0;
+            if down {
+                keys.held |= bit;
+            } else {
+                keys.held &= !bit;
+                keys.released &= !bit;
+            }
+            return released;
+        }
+        match scan {
+            0x25 => {
+                let repeat = std::mem::replace(&mut keys.k_down, down);
+                if !down {
+                    return std::mem::take(&mut keys.swallow_k);
+                }
+                if repeat {
+                    return keys.swallow_k;
+                }
+                let held = keys.held;
+                if held & CTRL == 0 || held & ALT == 0 || held & SHIFT == 0 || held & META != 0 {
+                    return false;
+                }
+                keys.swallow_k = true;
+                if self.remote {
+                    self.leave(None);
+                } else {
+                    self.enter(self.width / 2, self.height / 2);
+                }
+                true
+            }
+            0x58 if down && (self.remote || keys.swallow_f12) => {
+                keys.swallow_f12 = true;
+                self.leave(Some(self.seam_position()));
+                true
+            }
+            0x58 if !down => std::mem::take(&mut keys.swallow_f12),
+            _ => false,
+        }
+    }
+
     fn event(&mut self, msg: Msg) -> bool {
+        if let Msg::Key { scan, down } = msg
+            && self.enabled.load(Ordering::Acquire)
+            && self.shortcut(scan, down)
+        {
+            return true;
+        }
+        self.forward(msg)
+    }
+
+    fn forward(&mut self, msg: Msg) -> bool {
         if !self.remote || !self.enabled.load(Ordering::Acquire) {
             return false;
         }
-        if matches!(msg, Msg::Key { scan: 0x58, down: true }) || self.tx.try_send(msg).is_err() {
-            self.leave();
+        if self.tx.try_send(msg).is_err() {
+            self.leave(None);
         }
         true
     }
-    fn leave(&mut self) {
+
+    fn enter(&mut self, x: i32, y: i32) -> bool {
+        if !self.handoff(Handoff::Enter) {
+            return false;
+        }
+        self.remote = true;
+        self.move_to(x, y)
+    }
+
+    fn leave(&mut self, position: Option<(i32, i32)>) {
         if self.remote {
             self.remote = false;
             self.returned_at = Some(Instant::now());
-            // Preserve the coordinate along the seam, including on an F12 exit.
-            let (w, h) = (self.width - 1, self.height - 1);
-            let (x, y) = match self.edge {
-                Edge::Left => (EDGE_INSET, self.y),
-                Edge::Right => (w - EDGE_INSET, self.y),
-                Edge::Top => (self.x, EDGE_INSET),
-                Edge::Bottom => (self.x, h - EDGE_INSET),
-            };
-            self.handoff(Some((x.clamp(0, w), y.clamp(0, h))));
+            self.handoff(Handoff::Leave(position));
         }
     }
+
+    fn seam_position(&self) -> (i32, i32) {
+        let (w, h) = (self.width - 1, self.height - 1);
+        let (x, y) = match self.edge {
+            Edge::Left => (EDGE_INSET, self.y),
+            Edge::Right => (w - EDGE_INSET, self.y),
+            Edge::Top => (self.x, EDGE_INSET),
+            Edge::Bottom => (self.x, h - EDGE_INSET),
+        };
+        (
+            self.origin.0.saturating_add(x.clamp(0, w)),
+            self.origin.1.saturating_add(y.clamp(0, h)),
+        )
+    }
+
     fn motion(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> bool {
         if !self.enabled.load(Ordering::Acquire) {
-            self.leave();
+            self.leave(None);
             return false;
         }
         let (w, h) = (self.width - 1, self.height - 1);
         if !self.remote {
+            let (x, y) = (x.saturating_sub(self.origin.0), y.saturating_sub(self.origin.1));
             let at_edge = match self.edge {
                 Edge::Left => x <= 0 && dx < 0,
                 Edge::Right => x >= w && dx > 0,
                 Edge::Top => y <= 0 && dy < 0,
                 Edge::Bottom => y >= h && dy > 0,
             };
-            if !at_edge || self.returned_at.is_some_and(|t| t.elapsed() < REENTRY_DELAY) || !self.handoff(None) {
+            if !at_edge || self.returned_at.is_some_and(|t| t.elapsed() < REENTRY_DELAY) {
                 return false;
             }
-            self.remote = true;
-            (self.x, self.y) = match self.edge {
+            let (x, y) = match self.edge {
                 Edge::Left => (w - EDGE_INSET, y),
                 Edge::Right => (EDGE_INSET, y),
                 Edge::Top => (x, h - EDGE_INSET),
                 Edge::Bottom => (x, EDGE_INSET),
             };
-        } else {
-            self.x = self.x.saturating_add(dx);
-            self.y = self.y.saturating_add(dy);
-            if match self.edge {
-                Edge::Left => self.x > w,
-                Edge::Right => self.x < 0,
-                Edge::Top => self.y > h,
-                Edge::Bottom => self.y < 0,
-            } {
-                self.leave();
-                return false;
-            }
+            return self.enter(x, y);
         }
-        self.x = self.x.clamp(0, w);
-        self.y = self.y.clamp(0, h);
-        self.event(Msg::MouseMove {
+        let (x, y) = (self.x.saturating_add(dx), self.y.saturating_add(dy));
+        if match self.edge {
+            Edge::Left => x > w,
+            Edge::Right => x < 0,
+            Edge::Top => y > h,
+            Edge::Bottom => y < 0,
+        } {
+            // Apply the final delta along the seam before returning.
+            (self.x, self.y) = (x, y);
+            self.leave(Some(self.seam_position()));
+            return false;
+        }
+        self.move_to(x, y)
+    }
+
+    fn move_to(&mut self, x: i32, y: i32) -> bool {
+        let (w, h) = (self.width - 1, self.height - 1);
+        self.x = x.clamp(0, w);
+        self.y = y.clamp(0, h);
+        self.forward(Msg::MouseMove {
             x: (self.x as i64 * 65535 / w as i64) as u16,
             y: (self.y as i64 * 65535 / h as i64) as u16,
         })
@@ -400,11 +505,11 @@ impl Capture {
 }
 impl Drop for Capture {
     fn drop(&mut self) {
-        self.leave();
+        self.leave(None);
     }
 }
 
-fn capture(tx: InputSender, enabled: Arc<AtomicBool>, edge: Edge) -> Result<()> {
+fn capture(tx: InputSender, enabled: Arc<AtomicBool>, edge: Edge, smart_mac_keys: bool) -> Result<()> {
     // One sleeping worker per active hook. Drop Capture (and its sender)
     // before joining so the last handoff is processed even on a disconnect.
     std::thread::scope(|scope| {
@@ -412,15 +517,21 @@ fn capture(tx: InputSender, enabled: Arc<AtomicBool>, edge: Edge) -> Result<()> 
         std::thread::Builder::new()
             .name("kvm-handoff".into())
             .spawn_scoped(scope, move || {
-                while let Some(cursor) = requests.blocking_recv() {
-                    if let Some((x, y)) = cursor {
-                        native::warp(x, y);
+                let mut cursor = None;
+                while let Some(request) = requests.blocking_recv() {
+                    match request {
+                        Handoff::Enter => cursor = Some(native::CursorGuard::enter()),
+                        Handoff::Leave(position) => {
+                            if let Some(guard) = cursor.take() {
+                                guard.restore(position);
+                            }
+                        }
                     }
                     drop(Output(native::injector()));
                 }
             })?;
         let mut state = Capture::new(tx, handoff, enabled, edge);
-        native::capture(&mut state)
+        native::capture(&mut state, smart_mac_keys)
     })
 }
 
@@ -483,7 +594,7 @@ struct Active {
 }
 
 impl Active {
-    fn start(conn: &Connection, edge: Edge, host: bool, service: bool, peer_rtf: bool) -> Result<Self> {
+    fn start(conn: &Connection, cfg: &Config, host: bool, service: bool, peer_rtf: bool) -> Result<Self> {
         let enabled = Arc::new(AtomicBool::new(true));
         let stop = Stop(enabled.clone());
         let (tx, mut rx) = input_channel();
@@ -505,9 +616,10 @@ impl Active {
             })?;
             (worker, Some(tx), None)
         } else {
+            let (edge, smart_mac_keys) = (cfg.kvm_edge, cfg.smart_mac_keys);
             let worker = std::thread::Builder::new()
                 .name("kvm-hook".into())
-                .spawn(move || capture(tx, enabled, edge))?;
+                .spawn(move || capture(tx, enabled, edge, smart_mac_keys))?;
             (worker, None, Some(rx))
         };
         let (offers, outgoing) = mpsc::unbounded_channel();
@@ -717,9 +829,8 @@ impl Session<'_> {
                     out.try_send(msg).map_err(|_| anyhow::anyhow!("KVM queue full"))?;
                 }
             } else {
-                self.active = Some(
-                    Active::start(conn, cfg.kvm_edge, self.host, self.service, peer_rtf).context(InputUnavailable)?,
-                );
+                self.active =
+                    Some(Active::start(conn, &cfg, self.host, self.service, peer_rtf).context(InputUnavailable)?);
             }
             self.runtime.set(phase);
 
@@ -912,8 +1023,8 @@ mod tests {
         assert!(!capture.remote);
         assert!(!capture.enabled.load(Ordering::Acquire));
         assert!(!capture.event(key));
-        assert_eq!(requests.try_recv(), Ok(None));
-        assert!(requests.try_recv().unwrap().is_some());
+        assert_eq!(requests.try_recv(), Ok(Handoff::Enter));
+        assert_eq!(requests.try_recv(), Ok(Handoff::Leave(None)));
     }
 
     #[test]
@@ -930,12 +1041,94 @@ mod tests {
             (capture.width, capture.height) = (101, 81);
             assert!(!capture.motion(x, y, -dx, -dy));
             assert!(capture.motion(x, y, dx, dy));
-            assert_eq!(requests.try_recv(), Ok(None));
+            assert_eq!(requests.try_recv(), Ok(Handoff::Enter));
             assert!(!capture.motion(x, y, back_x, back_y));
-            assert_eq!(requests.try_recv(), Ok(Some(cursor)));
+            assert_eq!(requests.try_recv(), Ok(Handoff::Leave(Some(cursor))));
             assert!(!capture.motion(x, y, dx, dy));
             assert!(!capture.remote);
         }
+    }
+
+    #[test]
+    fn virtual_desktop_crossing_uses_the_outer_edge_and_restores_negative_coordinates() {
+        let (tx, _rx) = input_channel();
+        let (handoff, mut requests) = mpsc::channel(2);
+        let mut capture = Capture::new(tx, handoff, Arc::new(AtomicBool::new(true)), Edge::Left);
+        capture.origin = (-100, -60);
+        (capture.width, capture.height) = (201, 121);
+        assert!(!capture.motion(0, 0, -1, 0));
+        assert!(capture.motion(-100, -20, -1, 0));
+        assert_eq!((capture.x, capture.y), (194, 40));
+        assert!(!capture.motion(0, 0, 7, 5));
+        assert_eq!(requests.try_recv(), Ok(Handoff::Enter));
+        assert_eq!(requests.try_recv(), Ok(Handoff::Leave(Some((-94, -15)))));
+    }
+
+    #[tokio::test]
+    async fn ctrl_alt_shift_k_toggles_once_per_press_and_releases_both_sides() {
+        let (tx, mut rx) = input_channel();
+        let (handoff, mut requests) = mpsc::channel(2);
+        let mut capture = Capture::new(tx, handoff, Arc::new(AtomicBool::new(true)), Edge::Left);
+        (capture.width, capture.height) = (101, 81);
+        let k = |down| Msg::Key { scan: 0x25, down };
+        let modifiers = [0xe01d, 0x38, 0x36];
+        for scan in modifiers {
+            assert!(!capture.event(Msg::Key { scan, down: true }));
+        }
+        assert!(capture.event(k(true)));
+        assert!(capture.event(k(true)));
+        assert!(capture.remote);
+        assert_eq!((capture.x, capture.y), (50, 40));
+        assert_eq!(requests.try_recv(), Ok(Handoff::Enter));
+        for scan in modifiers {
+            assert!(capture.event(Msg::Key { scan, down: false }));
+        }
+        assert!(capture.event(k(false)));
+        let modifiers = [0x1d, 0xe038, 0x2a];
+        for scan in modifiers {
+            assert!(capture.event(Msg::Key { scan, down: true }));
+        }
+        assert!(capture.event(k(true)));
+        assert!(capture.event(k(true)));
+        assert!(capture.event(k(false)));
+        assert!(!capture.remote);
+        assert_eq!(requests.try_recv(), Ok(Handoff::Leave(None)));
+        drop(capture);
+        assert_eq!(rx.recv().await, Some(Msg::ReleaseAll));
+        assert_eq!(rx.recv().await, Some(Msg::MouseMove { x: 32767, y: 32767 }));
+        for scan in modifiers {
+            assert_eq!(rx.recv().await, Some(Msg::Key { scan, down: true }));
+        }
+        assert_eq!(rx.recv().await, Some(Msg::ReleaseAll));
+        assert_eq!(rx.recv().await, None);
+    }
+
+    #[test]
+    fn incomplete_chords_and_k_repeats_do_not_steal_local_input() {
+        let (tx, _rx) = input_channel();
+        let (handoff, mut requests) = mpsc::channel(2);
+        let mut capture = Capture::new(tx, handoff, Arc::new(AtomicBool::new(true)), Edge::Left);
+        for scan in [0x1d, 0x38, 0x25, 0x2a, 0x25] {
+            assert!(!capture.event(Msg::Key { scan, down: true }));
+        }
+        assert!(!capture.event(Msg::Key {
+            scan: 0x25,
+            down: false
+        }));
+        assert!(!capture.event(Msg::Key { scan: 0x58, down: true }));
+        assert!(!capture.remote);
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn dropping_an_active_capture_requests_cursor_restoration() {
+        let (tx, _rx) = input_channel();
+        let (handoff, mut requests) = mpsc::channel(2);
+        let mut capture = Capture::new(tx, handoff, Arc::new(AtomicBool::new(true)), Edge::Right);
+        assert!(capture.motion(1, 1, 1, 0));
+        drop(capture);
+        assert_eq!(requests.try_recv(), Ok(Handoff::Enter));
+        assert_eq!(requests.try_recv(), Ok(Handoff::Leave(None)));
     }
 
     #[tokio::test]
@@ -947,9 +1140,13 @@ mod tests {
         assert!(capture.motion(100, 25, 1, 0));
         assert!(capture.event(Msg::Key { scan: 0x58, down: true }));
         assert!(!capture.remote);
+        assert!(capture.event(Msg::Key {
+            scan: 0x58,
+            down: false
+        }));
         drop(capture);
-        assert_eq!(requests.try_recv(), Ok(None));
-        assert_eq!(requests.try_recv(), Ok(Some((94, 25))));
+        assert_eq!(requests.try_recv(), Ok(Handoff::Enter));
+        assert_eq!(requests.try_recv(), Ok(Handoff::Leave(Some((94, 25)))));
         assert_eq!(rx.recv().await, Some(Msg::ReleaseAll));
         assert!(matches!(rx.recv().await, Some(Msg::MouseMove { .. })));
         assert_eq!(rx.recv().await, Some(Msg::ReleaseAll));
