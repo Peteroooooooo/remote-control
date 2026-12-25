@@ -58,7 +58,7 @@ jobs:
       - name: Test desktop and display regressions
         run: |
           cargo test --locked -p remote-control --bin remote-control -- \
-            update::tests rcy:: term::protocol term::wsl term::kvm files::sync files::browser privacy::tests vdisplay::tests \
+            release:: update::tests rcy:: term::protocol term::wsl term::kvm files::sync files::browser privacy::tests vdisplay::tests \
             privacy::watchdog_tests term::client::tests term_proc::tests::win32_command_line \
             term_proc::tests::checked_output clipsync::tests keys::tests clipboard::tests \
             window::input::tests::decode_vk_packet window::proc::ime_result window::displays::tests::vdisplay_memory \
@@ -99,7 +99,7 @@ jobs:
       - name: Test desktop regressions
         run: |
           cargo test --locked -p remote-control --bin remote-control -- \
-            update::tests rcy:: term::protocol term::wsl term::kvm files::sync files::browser \
+            release:: update::tests rcy:: term::protocol term::wsl term::kvm files::sync files::browser \
             term::client::tests clipsync::tests keys::tests clipboard::tests window::dpi_tests inject::tests::terminal_interrupt \
             sessions::desktop_drop node::hosting::kvm_requires node::request::generation_snapshot quality::tests view::control::tests::monitor_dpi
       - name: Build arm64 executable
