@@ -1005,6 +1005,14 @@ fn panel_rows(kind: Panel, window_baseline: Option<u64>) -> Vec<Row> {
                 driver,
                 follow: quality::follow_vdisplay_spec(),
             }));
+            if !quality::host_mac() && (pref.remember_vdisplays || window::vdisplay_memory_supported()) {
+                rows.push(Row::Option {
+                    title: tr("记住虚拟显示器", "Remember virtual displays").into(),
+                    action: Action::RememberVdisplays,
+                    checked: pref.remember_vdisplays,
+                    enabled: window::input(),
+                });
+            }
             rows
         }
     }
@@ -1046,6 +1054,9 @@ fn choose_session(action: &Action, window_baseline: Option<u64>) {
             }
         }
         Dpi(id, d) if !quality::host_mac() && window::input() => window::set_monitor_dpi(id.clone(), *d),
+        RememberVdisplays if !quality::host_mac() && window::input() => {
+            window::toggle_remember_vdisplays();
+        }
         RememberDpi if !quality::host_mac() && window::input() => {
             window::toggle_remember_monitor_dpi();
         }

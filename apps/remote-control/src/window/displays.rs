@@ -120,85 +120,7 @@ pub fn vdisplay_memory_supported() -> bool {
     win.displays.roster.vdisp_memory.lock().unwrap().supported
 }
 
-fn apply_vdisplay_memory_event(
-    owned: &mut Vec<crate::proto::VdisplayMemoryEntry>,
-    remembered: &mut Vec<crate::proto::VdisplaySpec>,
-    remember_on: bool,
-    event: crate::proto::VdisplayMemoryEvent,
-) -> bool {
-    match event {
-        crate::proto::VdisplayMemoryEvent::Snapshot(entries) => {
-            for entry in entries {
-                if let Some(existing) = owned.iter_mut().find(|e| e.id.eq_ignore_ascii_case(&entry.id)) {
-                    *existing = entry;
-                } else {
-                    owned.push(entry);
-                }
-            }
-            false
-        }
-        crate::proto::VdisplayMemoryEvent::Created { id, spec } => {
-            if let Some(existing) = owned.iter_mut().find(|e| e.id.eq_ignore_ascii_case(&id)) {
-                existing.spec = spec;
-                return false;
-            }
-            // A manual retry may fill a missing remembered slot, even at the four-slot limit.
-            let before = remembered.len();
-            let mut saved_index = None;
-            if remember_on {
-                saved_index = remembered
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, s)| {
-                        (s.width, s.height, s.hz) == (spec.width, spec.height, spec.hz)
-                            && !owned.iter().any(|e| e.saved_index == Some(*i as u8))
-                    })
-                    .min_by_key(|(_, s)| s.dpi_percent != spec.dpi_percent)
-                    .map(|(i, _)| i as u8);
-                if saved_index.is_none() && before < crate::proto::MAX_REMEMBERED_VDISPLAYS {
-                    saved_index = Some(before as u8);
-                    remembered.push(spec);
-                }
-            }
-            owned.push(crate::proto::VdisplayMemoryEntry { id, spec, saved_index });
-            remembered.len() != before
-        }
-        crate::proto::VdisplayMemoryEvent::Closed { id } => {
-            let Some(pos) = owned.iter().position(|e| e.id.eq_ignore_ascii_case(&id)) else {
-                return false;
-            };
-            let removed = owned.remove(pos);
-            if !remember_on {
-                return false;
-            }
-            let Some(rm_idx) = removed.saved_index.map(usize::from).filter(|&i| i < remembered.len()) else {
-                return false;
-            };
-            remembered.remove(rm_idx);
-            for e in owned.iter_mut() {
-                if let Some(si) = &mut e.saved_index
-                    && usize::from(*si) > rm_idx
-                {
-                    *si -= 1;
-                }
-            }
-            true
-        }
-    }
-}
-
-fn apply_toggle_remember_vdisplays(
-    owned: &mut [crate::proto::VdisplayMemoryEntry],
-    remembered: &mut Vec<crate::proto::VdisplaySpec>,
-    next_on: bool,
-) {
-    if next_on {
-        *remembered = owned.iter().take(crate::proto::MAX_REMEMBERED_VDISPLAYS).map(|e| e.spec).collect();
-        for (i, e) in owned.iter_mut().enumerate() {
-            e.saved_index = (i < crate::proto::MAX_REMEMBERED_VDISPLAYS).then_some(i as u8);
-        }
-    }
-}
+use rc_viewer::display_memory::{apply_toggle_remember_vdisplays, apply_vdisplay_memory_event};
 
 pub fn on_vdisplay_memory(event: crate::proto::VdisplayMemoryEvent) {
     let win = crate::window::current_instance();
@@ -508,6 +430,8 @@ fn apply_toggle_remember_monitor_dpi(
     next_on: bool,
 ) {
     pref.remember_monitor_dpi = next_on;
+    if !next_on { pref.pending_match_dpi = 0; }
+    if !next_on { pref.pending_match_dpi = 0; }
     if next_on {
         for (id, &dpi) in sess.iter() {
             if dpi != 0 {
@@ -573,7 +497,14 @@ fn remember_confirmed_dpi(id: &str, dpi: u16) {
         return;
     };
     let mut sess = win.displays.monitor_dpi.session.lock().unwrap();
-    crate::quality::save_vdisp_pref(&dev, |p| apply_set_monitor_dpi(&mut sess, p, id, dpi));
+    let mut memory = win.displays.roster.vdisp_memory.lock().unwrap();
+    crate::quality::save_vdisp_pref(&dev, |p| {
+        p.pending_match_dpi = 0;
+        apply_set_monitor_dpi(&mut sess, p, id, dpi);
+        if p.remember_vdisplays && p.remember_monitor_dpi {
+            rc_viewer::display_memory::apply_confirmed_dpi(&mut memory.owned, &mut p.remembered_vdisplays, id, dpi);
+        }
+    });
 }
 
 pub(crate) fn supports_dpi(m: &MonitorDesc, dpi: u16) -> bool {

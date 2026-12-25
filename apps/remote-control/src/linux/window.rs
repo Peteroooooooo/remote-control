@@ -47,8 +47,8 @@ use crate::{
     linux_keys, log,
     popout_link::Pipe,
     proto::{
-        MAX_REMEMBERED_VDISPLAYS, MonitorDesc, Msg, VdisplayMemoryEntry, VdisplayMemoryEvent,
-        VdisplaySpec, WIN_WATCH_LIST, WIN_WATCH_OFF, WindowDesc,
+        MonitorDesc, Msg, VdisplayMemoryEntry, VdisplayMemoryEvent,
+        WIN_WATCH_LIST, WIN_WATCH_OFF, WindowDesc,
     },
     theme,
     toolbar::{self, ToolbarUi},
@@ -670,84 +670,7 @@ pub fn vdisplay_memory_supported() -> bool {
     VDISP_MEMORY.lock().unwrap().supported
 }
 
-fn apply_vdisplay_memory_event(
-    owned: &mut Vec<VdisplayMemoryEntry>,
-    remembered: &mut Vec<VdisplaySpec>,
-    remember_on: bool,
-    event: VdisplayMemoryEvent,
-) -> bool {
-    match event {
-        VdisplayMemoryEvent::Snapshot(entries) => {
-            for entry in entries {
-                if let Some(existing) = owned.iter_mut().find(|e| e.id.eq_ignore_ascii_case(&entry.id)) {
-                    *existing = entry;
-                } else {
-                    owned.push(entry);
-                }
-            }
-            false
-        }
-        VdisplayMemoryEvent::Created { id, spec } => {
-            if let Some(existing) = owned.iter_mut().find(|e| e.id.eq_ignore_ascii_case(&id)) {
-                existing.spec = spec;
-                return false;
-            }
-            let before = remembered.len();
-            let mut saved_index = None;
-            if remember_on {
-                saved_index = remembered
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, s)| {
-                        (s.width, s.height, s.hz) == (spec.width, spec.height, spec.hz)
-                            && !owned.iter().any(|e| e.saved_index == Some(*i as u8))
-                    })
-                    .min_by_key(|(_, s)| s.dpi_percent != spec.dpi_percent)
-                    .map(|(i, _)| i as u8);
-                if saved_index.is_none() && before < MAX_REMEMBERED_VDISPLAYS {
-                    saved_index = Some(before as u8);
-                    remembered.push(spec);
-                }
-            }
-            owned.push(VdisplayMemoryEntry { id, spec, saved_index });
-            remembered.len() != before
-        }
-        VdisplayMemoryEvent::Closed { id } => {
-            let Some(pos) = owned.iter().position(|e| e.id.eq_ignore_ascii_case(&id)) else {
-                return false;
-            };
-            let removed = owned.remove(pos);
-            if !remember_on {
-                return false;
-            }
-            let Some(rm_idx) = removed.saved_index.map(usize::from).filter(|&i| i < remembered.len()) else {
-                return false;
-            };
-            remembered.remove(rm_idx);
-            for e in owned.iter_mut() {
-                if let Some(si) = &mut e.saved_index
-                    && usize::from(*si) > rm_idx
-                {
-                    *si -= 1;
-                }
-            }
-            true
-        }
-    }
-}
-
-fn apply_toggle_remember_vdisplays(
-    owned: &mut [VdisplayMemoryEntry],
-    remembered: &mut Vec<VdisplaySpec>,
-    next_on: bool,
-) {
-    if next_on {
-        *remembered = owned.iter().take(MAX_REMEMBERED_VDISPLAYS).map(|e| e.spec).collect();
-        for (i, e) in owned.iter_mut().enumerate() {
-            e.saved_index = (i < MAX_REMEMBERED_VDISPLAYS).then_some(i as u8);
-        }
-    }
-}
+use rc_viewer::display_memory::{apply_toggle_remember_vdisplays, apply_vdisplay_memory_event};
 
 pub fn on_vdisplay_memory(event: VdisplayMemoryEvent) {
     let mut g = VDISP_MEMORY.lock().unwrap();
@@ -3150,6 +3073,7 @@ mod tests {
 
     #[test]
     fn vdisplay_memory_and_monitor_dpi_state_transitions() {
+        use crate::proto::VdisplaySpec;
         let spec_a = VdisplaySpec { width: 1920, height: 1080, hz: 60, dpi_percent: 100 };
         let spec_b = VdisplaySpec { width: 2560, height: 1440, hz: 120, dpi_percent: 150 };
         let mut owned = Vec::new();

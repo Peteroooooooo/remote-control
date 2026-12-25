@@ -1077,7 +1077,7 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
         }
     }))?;
     let state = window::WindowState::new(ctrl_tx, (1920, 1080), true, false);
-    crate::quality::start("preview-device", None, None);
+    crate::quality::start(&net::default_key_path(), "preview-device", None, None);
     crate::quality::connect(plain_tx.clone());
     crate::quality::set_streaming(
         (2560, 1440),

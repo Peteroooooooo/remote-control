@@ -23,6 +23,7 @@ pub(super) enum Action {
     Display(usize, String),
     Dpi(String, u16),
     RememberDpi,
+    RememberVdisplays,
     Move(u64, String, u64),
     Create(VdisplaySpec, bool),
     Close(String),
