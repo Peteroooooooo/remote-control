@@ -26,6 +26,18 @@ pub(crate) struct Controls {
     pub errors: [String; 2],
 }
 
+impl Controls {
+    pub(crate) fn kvm_action(&self) -> &'static str {
+        if self.kvm { tr("停用宿舍 KVM", "Disable Dorm KVM") } else { tr("启用宿舍 KVM", "Enable Dorm KVM") }
+    }
+
+    pub(crate) fn ssh_action(&self) -> &'static str {
+        if !self.has_wsl_peer { tr("请先选择 WSL 设备", "Select a WSL peer first") }
+        else if self.wsl { tr("停止 WSL 隧道", "Stop WSL tunnel") }
+        else { tr("启动 WSL 隧道", "Start WSL tunnel") }
+    }
+}
+
 static CONTROLS: Mutex<Option<Controls>> = Mutex::new(None);
 static COMMANDS: Mutex<Option<mpsc::UnboundedSender<Command>>> = Mutex::new(None);
 

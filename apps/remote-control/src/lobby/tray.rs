@@ -39,6 +39,8 @@ const WM_OPEN: u32 = WM_APP + 2;
 const CMD_OPEN: usize = 1;
 const CMD_QUIT: usize = 2;
 const CMD_RESTORE: usize = 3;
+const CMD_KVM: usize = 4;
+const CMD_SSH: usize = 5;
 const WM_BIND_BOSS: u32 = WM_APP + 3;
 const WM_TRAY_HINT: u32 = WM_APP + 4;
 const WM_TRAY_TEXT: u32 = WM_APP + 5;
@@ -310,6 +312,10 @@ fn menu(hwnd: HWND) {
         let Ok(m) = CreatePopupMenu() else { return };
         let status = HSTRING::from(crate::rcy::scene_summary());
         let _ = AppendMenuW(m, MF_STRING | MF_GRAYED, 0, &status);
+        let controls = crate::rcy::manager::controls();
+        let _ = AppendMenuW(m, MF_STRING, CMD_KVM, &HSTRING::from(controls.kvm_action()));
+        let flags = if controls.has_wsl_peer { MF_STRING } else { MF_STRING | MF_GRAYED };
+        let _ = AppendMenuW(m, flags, CMD_SSH, &HSTRING::from(controls.ssh_action()));
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         let open_label = HSTRING::from(crate::i18n::tr("打开", "Open"));
         let quit_label = HSTRING::from(crate::i18n::tr("退出", "Quit"));
@@ -377,6 +383,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
         }
         WM_COMMAND if wp.0 & 0xffff == CMD_OPEN => show(),
+        WM_COMMAND if wp.0 & 0xffff == CMD_KVM => crate::rcy::manager::toggle(crate::rcy::Scene::DormKvm),
+        WM_COMMAND if wp.0 & 0xffff == CMD_SSH => crate::rcy::manager::toggle(crate::rcy::Scene::WslSsh),
         WM_COMMAND if wp.0 & 0xffff == CMD_RESTORE => set_boss_hidden(false),
         WM_COMMAND if wp.0 & 0xffff == CMD_QUIT => {
             if !QUITTING.swap(true, Ordering::SeqCst) {

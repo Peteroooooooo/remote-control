@@ -797,6 +797,8 @@ impl RuntimeStatus {
 static STATUS: std::sync::Mutex<RuntimeStatus> = std::sync::Mutex::new(RuntimeStatus { reported: 0, sessions: [0; 4] });
 #[cfg(win_mac_desktop)]
 static ON_CHANGE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+#[cfg(win_mac_desktop)]
+pub(crate) static LOBBY: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
 
 #[cfg(win_mac_desktop)]
 pub(crate) fn on_scene_change(notify: fn()) {
@@ -829,6 +831,7 @@ fn update_scene(scene: Scene, change: impl FnOnce(&mut RuntimeStatus)) {
 
 #[cfg(win_mac_desktop)]
 pub(crate) fn notify() {
+    if let Some(ctx) = LOBBY.get() { ctx.request_repaint(); }
     if let Some(notify) = ON_CHANGE.get() { notify(); }
 }
 

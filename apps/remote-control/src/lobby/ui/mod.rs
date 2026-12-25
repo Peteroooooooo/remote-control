@@ -356,6 +356,8 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
         },
         move |ctx, hwnd| {
             setup(ctx);
+            #[cfg(win_mac_desktop)]
+            let _ = crate::rcy::LOBBY.set(ctx.clone());
             let repaint_ctx = ctx.clone();
             b.on_change(move || {
                 #[cfg(win_mac_desktop)]

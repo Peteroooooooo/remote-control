@@ -55,6 +55,30 @@ fn notify_viewers(_key: &Path) {
     }
 }
 
+pub(super) fn scene_menu(ui: &mut egui::Ui) {
+    let summary = rcy::scene_summary();
+    let controls = rcy::manager::controls();
+    let title = one_line(ui, &summary, font(12.), pal().text2, (ui.available_width() - 30.).max(60.));
+    ui.menu_button(title, |ui| {
+        ui.label(&summary);
+        ui.label(rcy::scenes::status().describe());
+        for message in controls.errors.iter().filter(|s| !s.is_empty()) {
+            ui.colored_label(ui.visuals().error_fg_color, message);
+        }
+        ui.separator();
+        if ui.add_enabled(!backend::PREVIEW, egui::Button::new(controls.kvm_action())).clicked() {
+            rcy::manager::toggle(Scene::DormKvm);
+            ui.close();
+        }
+        if ui.add_enabled(!backend::PREVIEW && controls.has_wsl_peer, egui::Button::new(controls.ssh_action())).clicked() {
+            rcy::manager::toggle(Scene::WslSsh);
+            ui.close();
+        }
+    }).response.on_hover_text(summary);
+}
+
+type Detection = std::sync::Arc<std::sync::Mutex<Option<(Vec<String>, Vec<String>)>>>;
+
 #[derive(Clone)]
 struct Editor {
     original: Config,
@@ -62,6 +86,8 @@ struct Editor {
     cache: rcy::ConfigCache,
     next_check: std::time::Instant,
     status: String,
+    listen: String,
+    probe: Option<Detection>,
 }
 
 impl Editor {
@@ -69,6 +95,7 @@ impl Editor {
         let mut cache = rcy::ConfigCache::default();
         let original = cache.changed(key)?.unwrap_or_default();
         Ok(Self {
+            listen: original.wsl_listen.to_string(), probe: None,
             draft: original.clone(), original, cache, status: String::new(),
             next_check: std::time::Instant::now() + std::time::Duration::from_secs(1),
         })
@@ -78,11 +105,64 @@ impl Editor {
         if std::time::Instant::now() >= self.next_check {
             self.next_check = std::time::Instant::now() + std::time::Duration::from_secs(1);
             if let Some(latest) = self.cache.changed(key)? {
+                if self.listen == self.original.wsl_listen.to_string() { self.listen = latest.wsl_listen.to_string(); }
                 self.draft = self.draft.merge(&self.original, &latest)?;
                 self.original = latest;
             }
         }
         Ok(())
+    }
+}
+
+fn network_list(ui: &mut egui::Ui, label: &str, entries: &mut Vec<String>) {
+    ui.horizontal(|ui| {
+        ui.add_sized([118., 22.], egui::Label::new(label));
+        let mut lines = entries.join("\n");
+        if ui.add(egui::TextEdit::multiline(&mut lines)
+            .hint_text(tr("每行一项，留空不限", "One per line, blank for any")).desired_rows(2).desired_width(310.)).changed() {
+            *entries = if lines.is_empty() { Vec::new() } else { lines.split('\n').map(str::to_owned).collect() };
+        }
+    });
+}
+
+fn network_editor(ui: &mut egui::Ui, c: &mut Config, probe: &mut Option<Detection>, status: &mut String) {
+    ui.label(rcy::scenes::status().describe());
+    for message in rcy::manager::controls().errors.iter().filter(|s| !s.is_empty()) {
+        ui.colored_label(ui.visuals().error_fg_color, message);
+    }
+    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+    network_list(ui, tr("宿舍 SSID", "Dorm SSIDs"), &mut c.dorm_ssids);
+    network_list(ui, tr("网关 MAC", "Gateway MACs"), &mut c.dorm_gateway_macs);
+    let waiting = probe.as_ref().is_some_and(|p| p.lock().unwrap().is_none());
+    if ui.add_enabled(!waiting, egui::Button::new(tr("探测当前网络", "Detect network"))).clicked() {
+        let data = Detection::default();
+        let to_worker = data.clone();
+        let ctx = ui.ctx().clone();
+        match std::thread::Builder::new().name("rcy-network".into()).spawn(move || {
+            let detected = crate::term::kvm::detect();
+            *to_worker.lock().unwrap() = Some(detected);
+            ctx.request_repaint();
+        }) {
+            Ok(_) => *probe = Some(data),
+            Err(e) => *status = e.to_string(),
+        }
+    }
+    if waiting { ui.spinner(); }
+    if let Some(probe) = probe && let Some((ssids, macs)) = probe.lock().unwrap().as_ref() {
+        #[cfg(target_os = "macos")]
+        if ssids.is_empty() {
+            ui.weak(tr("未读取到 Wi-Fi 名称，请检查系统定位服务权限", "No SSID available. Check Location Services permission."));
+        }
+        if macs.is_empty() { ui.weak(tr("邻居表中没有物理网关 MAC", "No cached physical gateway MAC")); }
+        ui.horizontal_wrapped(|ui| {
+            for (label, detected, list) in [("SSID", ssids, &mut c.dorm_ssids), ("MAC", macs, &mut c.dorm_gateway_macs)] {
+                for value in detected {
+                    if ui.add_enabled(!list.contains(value), egui::Button::new(format!("+ {label} {value}"))).clicked() {
+                        list.push(value.clone());
+                    }
+                }
+            }
+        });
     }
 }
 
@@ -118,6 +198,19 @@ pub(super) fn settings(ui: &mut egui::Ui, key: &Path, snap: &Snap) {
             }
         });
         ui.add(egui::Slider::new(&mut c.kvm_rtt_ms, 0.5..=30.).text("RTT (ms)"));
+        network_editor(ui, c, &mut editor.probe, &mut editor.status);
+        ui.checkbox(&mut c.wsl_tunnel_enabled, tr("选择设备后启动 WSL 隧道", "Start WSL tunnel for selected peer"));
+        ui.horizontal(|ui| {
+            ui.label(tr("本机监听地址", "Local listener"));
+            ui.add(egui::TextEdit::singleline(&mut editor.listen).desired_width(190.));
+        });
+        let listen = editor.listen.parse::<std::net::SocketAddr>().ok()
+            .filter(|a| a.ip().is_loopback() && a.port() > 0);
+        if let Some(addr) = listen {
+            c.wsl_listen = addr;
+        } else {
+            ui.colored_label(ui.visuals().error_fg_color, tr("请输入回环地址和非零端口", "Enter a loopback address and nonzero port"));
+        }
         #[cfg(windows)]
         {
             ui.checkbox(&mut c.wsl_ssh_enabled, tr("允许 WSL SSH 连接", "Allow WSL SSH"));
@@ -192,11 +285,16 @@ pub(super) fn settings(ui: &mut egui::Ui, key: &Path, snap: &Snap) {
         ui.separator();
         let mut reload = false;
         ui.horizontal_wrapped(|ui| {
-            if ui.button(tr("保存 rcY 设置", "Save rcY")).clicked() {
+            if ui.add_enabled(listen.is_some(), egui::Button::new(tr("保存 rcY 设置", "Save rcY"))).clicked() {
+                c.dorm_ssids.retain(|s| !s.is_empty());
+                c.dorm_gateway_macs = c.dorm_gateway_macs.iter().map(|s| s.trim().to_ascii_lowercase().replace('-', ":"))
+                    .filter(|s| !s.is_empty()).collect();
                 editor.status = match c.save_changes(key, &editor.original) {
                     Ok(saved) => {
                         *c = saved.clone();
+                        editor.listen = saved.wsl_listen.to_string();
                         editor.original = saved;
+                        rcy::manager::reload();
                         notify_viewers(key);
                         tr("已保存", "Saved").into()
                     }
