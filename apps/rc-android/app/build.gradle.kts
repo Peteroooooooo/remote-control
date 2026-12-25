@@ -32,7 +32,13 @@ val appVersionName = System.getenv("RC_BUILD_VERSION")
     ?.trim()
     ?.removePrefix("v")
     ?.takeIf { it.isNotEmpty() }
-    ?: "0.1.0"
+    ?: providers.fileContents(rootProject.layout.projectDirectory.file("../../Cargo.toml"))
+        .asText.get().lineSequence()
+        .map { it.substringBefore('#').trim() }
+        .dropWhile { it != "[workspace.package]" }.drop(1)
+        .takeWhile { !it.startsWith("[") }
+        .first { it.substringBefore('=').trim() == "version" }
+        .substringAfter('=').trim().removeSurrounding("\"")
 
 // 1.3.7-rc.1 -> 100300701, 1.3.7-rc.2 -> 100300702, 1.3.7 -> 100300799 (matches publish-release.mjs).
 val appVersionCode = appVersionName.substringBefore('+').let { v ->

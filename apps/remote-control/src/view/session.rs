@@ -145,10 +145,12 @@ pub(super) fn run_connected(
     #[cfg(windows)] initial_gpu: super::connection::InitialGpu,
     #[cfg(windows)] precompile: Option<std::thread::JoinHandle<()>>,
 ) -> Result<()> {
-    #[cfg(windows)]
-    let _ = crate::window::current_instance().drop_peer.set(a.id);
-    #[cfg(target_os = "macos")]
-    let _ = crate::macviewer::DROP_PEER.set(a.id);
+    if !a.view_only {
+        #[cfg(windows)]
+        let _ = crate::window::current_instance().drop_peer.set(a.id);
+        #[cfg(target_os = "macos")]
+        crate::macviewer::DROP_PEER.set(a.id);
+    }
     #[cfg(windows)]
     let _wlan_lifetime = {
         let (keep, done) = std::sync::mpsc::channel::<()>();
@@ -417,7 +419,9 @@ pub(super) fn run_connected(
                 let playing = signal.clone();
                 audio = Some((signal, rt.spawn_blocking(crate::session_log::worker(move ||
                     crate::audio::wasapi::Player::run_with_reset(rx, playing)))));
-                clipboard = crate::clipsync::ViewerClipboard::start(rt.handle().clone())
+                clipboard = crate::clipsync::ViewerClipboard::start(
+                    rt.handle().clone(), a.key.clone().unwrap_or_else(crate::net::default_key_path),
+                )
                     .map_err(|e| log!("clipboard sharing off: {e:#}")).ok();
             }
             sh.hint.store(crate::proto::HINT_NONE, Ordering::SeqCst);
@@ -549,6 +553,12 @@ pub(super) fn run_connected(
     };
 
     log!("stream {sw}x{sh_}, host encoder {encoder}");
+    #[cfg(win_mac_desktop)]
+    let _scene_link = crate::rcy::scenes::Link::start(&a.key.clone().unwrap_or_else(net::default_key_path));
+    #[cfg(win_mac_desktop)]
+    let _video = crate::term::kvm::Video::enter(a.id);
+    #[cfg(win_mac_desktop)]
+    let _scene = crate::rcy::SceneGuard::enter(crate::rcy::Scene::RemoteDesktop);
     sh.paused.report_connected(status);
     let title = a.name.clone().unwrap_or_else(|| a.id.fmt_short().to_string());
     #[cfg(windows)]

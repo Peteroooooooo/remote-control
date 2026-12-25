@@ -1153,7 +1153,7 @@ html[data-layer="fullscreen"] .ios-toast { bottom: 144px; }
     clipSync: true, clipAutoSend: true, relayOnly: false,
     relays: [{ id: 'r1', host: 'sg-relay.peteroooooooo.com', primary: true, rtt: 18 }, { id: 'r2', host: 'sgnew-relay.peteroooooooo.com', primary: false, rtt: 26 }],
     netStatus: 'idle', netExpanded: true, updateStatus: 'idle',
-    inboxTexts: [{ id: 't1', from: 'PETER-WORKSTATION', text: 'https://github.com/Peteroooooooo/remote-control/releases/tag/v0.6.0' }],
+    inboxTexts: [{ id: 't1', from: 'PETER-WORKSTATION', text: 'https://github.com/YChen0317/rcY/releases' }],
     inboxOffers: [], inboxReceived: [], pendingConsent: false,
     remoteWindows: makeWindowsForOS('win'), activeRemoteWinId: 'notes',
     notepadText: 'Remote Control iOS v0.6.0\n- Liquid Glass UI + Hub + PiP\n- Type here with KeyBar or PC Keyboard!\n',
@@ -1767,7 +1767,7 @@ html[data-layer="fullscreen"] .ios-toast { bottom: 144px; }
     if ($('slVolLocal')) $('slVolLocal').addEventListener('input', e => { state.volLocal = Number(e.target.value); if ($('lblVolLocalVal')) $('lblVolLocalVal').textContent = `${state.volLocal}%`; });
     if ($('slVolHost')) $('slVolHost').addEventListener('input', e => { state.volHost = Number(e.target.value); if ($('lblVolHostVal')) $('lblVolHostVal').textContent = `${state.volHost}%`; });
     if ($('btnLockMouse')) $('btnLockMouse').addEventListener('click', () => { closeSheet(); state.mouseLocked = true; $('mouseLockOverlay').classList.add('open'); $('panWheel').classList.remove('show'); $('scrollWheel').style.display = 'none'; });
-    if ($('btnMoreSendClip')) $('btnMoreSendClip').addEventListener('click', () => { typeIntoRemote('[clipboard] https://github.com/Peteroooooooo/remote-control\n'); showToast(t('toastSentText')); });
+    if ($('btnMoreSendClip')) $('btnMoreSendClip').addEventListener('click', () => { typeIntoRemote('[clipboard] https://github.com/YChen0317/rcY\n'); showToast(t('toastSentText')); });
     if ($('btnMoreRotate')) $('btnMoreRotate').addEventListener('click', toggleOrient);
     if ($('btnMoreDisconnect')) $('btnMoreDisconnect').addEventListener('click', () => { closeSheet(); disconnectSession(); });
   }
@@ -2342,7 +2342,7 @@ html[data-layer="fullscreen"] .ios-toast { bottom: 144px; }
       const a = scBtn.dataset.sc;
       if (a === 'bksp' || a === 'del') typeIntoRemote('\b');
       else if (a === 'enter') typeIntoRemote('\n');
-      else if (a === 'paste') typeIntoRemote('https://github.com/Peteroooooooo/remote-control');
+      else if (a === 'paste') typeIntoRemote('https://github.com/YChen0317/rcY');
       else if (a === 'copy') showToast(t('toastCopied'));
       else showToast(scBtn.textContent);
       releaseArmedMods();

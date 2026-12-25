@@ -447,6 +447,14 @@ impl DropPeer {
     }
 }
 
+static DROP_NOTICE: Mutex<Option<(String, Option<std::time::Instant>)>> = Mutex::new(None);
+
+fn drop_notice(message: String, done: bool) {
+    let until = done.then(|| std::time::Instant::now() + std::time::Duration::from_secs(6));
+    *DROP_NOTICE.lock().unwrap() = Some((message, until));
+    refresh_chrome();
+}
+
 fn accept_drop(sender: &AnyObject) -> bool {
     let Some(peer) = DROP_PEER.get() else { return false };
     let pb: Retained<objc2_app_kit::NSPasteboard> = unsafe { msg_send![sender, draggingPasteboard] };
@@ -462,18 +470,21 @@ fn accept_drop(sender: &AnyObject) -> bool {
         }
     }
     let Some(key) = SETTINGS.get() else { return false };
-    match crate::rcy::drop_files(peer, paths, key, |report| {
-        log!("rcY: {}", report.message);
-        if let Some(text) = report.copy {
-            dispatch2::DispatchQueue::main().exec_async(move || {
-                if let Err(e) = crate::clipboard::set_text(text) {
-                    log!("rcY: copy upload path failed: {e:#}");
-                }
-            });
-        }
+    drop_notice(tr("正在上传…", "Uploading…").into(), false);
+    match crate::rcy::drop_files(peer, paths, key, move |mut report| {
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            if DROP_PEER.get() != Some(peer) { return; }
+            if let Some(text) = report.copy && let Err(e) = crate::clipboard::copy_upload_path(text) {
+                report.message.push_str(&format!(" · {e:#}"));
+            }
+            drop_notice(report.message, true);
+        });
     }) {
         Ok(()) => true,
-        Err(e) => { log!("rcY: cannot start upload: {e:#}"); false }
+        Err(e) => {
+            drop_notice(format!("{} · {e:#}", tr("无法开始上传", "Cannot start upload")), true);
+            false
+        }
     }
 }
 
@@ -994,6 +1005,14 @@ fn panel_rows(kind: Panel, window_baseline: Option<u64>) -> Vec<Row> {
                 driver,
                 follow: quality::follow_vdisplay_spec(),
             }));
+            if !quality::host_mac() && (pref.remember_vdisplays || window::vdisplay_memory_supported()) {
+                rows.push(Row::Option {
+                    title: tr("记住虚拟显示器", "Remember virtual displays").into(),
+                    action: Action::RememberVdisplays,
+                    checked: pref.remember_vdisplays,
+                    enabled: window::input(),
+                });
+            }
             rows
         }
     }
@@ -1035,6 +1054,9 @@ fn choose_session(action: &Action, window_baseline: Option<u64>) {
             }
         }
         Dpi(id, d) if !quality::host_mac() && window::input() => window::set_monitor_dpi(id.clone(), *d),
+        RememberVdisplays if !quality::host_mac() && window::input() => {
+            window::toggle_remember_vdisplays();
+        }
         RememberDpi if !quality::host_mac() && window::input() => {
             window::toggle_remember_monitor_dpi();
         }
@@ -1264,6 +1286,11 @@ define_class!(
             } else if action == Some(sel!(toggleSharp:)) {
                 item.setState(on(crate::quality::choice().sharp));
                 crate::quality::streaming().is_some_and(|(_, s)| s.can444)
+            } else if action == Some(sel!(toggleSmartKeys:)) {
+                item.setState(on(SMART_KEYS.load(Ordering::Acquire)));
+                window::input() && !crate::quality::host_mac()
+            } else if action == Some(sel!(browseFiles:)) {
+                DROP_PEER.get().is_some()
             } else if action == Some(sel!(toggleCmdAsCtrl:)) {
                 let smart = SMART_KEYS.load(Ordering::Acquire);
                 item.setState(on(!smart && CMD_AS_CTRL.load(Ordering::Relaxed)));
@@ -1544,6 +1571,33 @@ define_class!(
             crate::quality::current().set_privacy_overlay(overlay);
         }
 
+        #[unsafe(method(browseFiles:))]
+        fn browse_files(&self, _sender: Option<&NSMenuItem>) {
+            let Some(peer) = DROP_PEER.get() else { return };
+            if let Err(e) = crate::view::open_browser(peer, move |message| {
+                dispatch2::DispatchQueue::main().exec_async(move || {
+                    if DROP_PEER.get() == Some(peer) { drop_notice(message, true); }
+                });
+            }) {
+                drop_notice(format!("{e:#}"), true);
+            }
+        }
+
+        #[unsafe(method(toggleSmartKeys:))]
+        fn toggle_smart_keys(&self, sender: Option<&NSMenuItem>) {
+            let Some(path) = SETTINGS.get() else { return };
+            match crate::rcy::Config::update(path, |cfg| cfg.smart_mac_keys = !cfg.smart_mac_keys) {
+                Ok(cfg) => {
+                    release_all();
+                    SMART_KEYS.store(cfg.smart_mac_keys, Ordering::Release);
+                    if let Some(item) = sender {
+                        item.setState(if cfg.smart_mac_keys { NSControlStateValueOn } else { NSControlStateValueOff });
+                    }
+                }
+                Err(e) => drop_notice(format!("{e:#}"), true),
+            }
+        }
+
         #[unsafe(method(toggleCmdAsCtrl:))]
         fn toggle_cmd_as_ctrl(&self, sender: Option<&NSMenuItem>) {
             let on = !CMD_AS_CTRL.load(Ordering::Relaxed);
@@ -1706,9 +1760,12 @@ fn session(mtm: MainThreadMarker, target: &Target, shortcuts: bool, keep: bool) 
         "",
         Some(target),
     );
+    let smart = item(mtm, tr("智能 ⌘ 快捷键", "Smart ⌘ shortcuts"), Some(sel!(toggleSmartKeys:)), "", Some(target));
+    session.addItem(&smart);
     session.addItem(&cmd);
     let cmd_sep = NSMenuItem::separatorItem(mtm);
     session.addItem(&cmd_sep);
+    session.addItem(&item(mtm, tr("浏览远端文件", "Browse remote files"), Some(sel!(browseFiles:)), "", Some(target)));
     let status_item = item(mtm, Panel::Status.title(), None, "", None);
     status_item.setSubmenu(Some(&dynamic_menu(mtm, target, Panel::Status)));
     session.addItem(&status_item);
@@ -1729,7 +1786,7 @@ fn session(mtm: MainThreadMarker, target: &Target, shortcuts: bool, keep: bool) 
     close.setKeyEquivalentModifierMask(ctl_cmd);
     session.addItem(&close);
 
-    let items = HostMenus { pc_only: vec![sas, cmd, cmd_sep], mac_only: vec![keys_item] };
+    let items = HostMenus { pc_only: vec![sas, smart, cmd, cmd_sep], mac_only: vec![keys_item] };
     items.show(crate::quality::host_mac());
     if keep {
         target.ivars().sessions.borrow_mut().push(items);
@@ -1869,6 +1926,8 @@ fn update_chrome(win: &NSWindow, target: &Target) {
     let mut title = window::name();
     if let Some(why) = &info.closed {
         title = format!("{title} — {why}");
+    } else if let Some((message, _)) = &*DROP_NOTICE.lock().unwrap() {
+        title = format!("{title} — {message}");
     } else if INPUT_RELEASED.load(Ordering::Acquire) {
         title = format!("{title} — {}", tr("键鼠已释放，点击画面恢复", "Input released; click the picture to resume"));
     } else if !info.badge.is_empty() {
@@ -2070,6 +2129,13 @@ pub fn run_loop() {
                 && !win.isMiniaturized() && !group.requested
             {
                 win.toggleFullScreen(None);
+            }
+            {
+                let mut notice = DROP_NOTICE.lock().unwrap();
+                if notice.as_ref().is_some_and(|(_, end)| end.is_some_and(|t| std::time::Instant::now() >= t)) {
+                    *notice = None;
+                    refresh_chrome();
+                }
             }
             if CHROME_DIRTY.swap(false, Ordering::Relaxed) {
                 update_chrome(&win, &target);

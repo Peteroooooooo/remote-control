@@ -6363,7 +6363,7 @@ function settingsHtml() {
     const upd = ui.upd;
     const updRight = upd === 'checking' ? `<button disabled>${t('checkingShort')}</button>`
       : `<button onclick="checkUpdate()">${t(upd === 'latest' ? 'recheck' : 'checkUpd')}</button>`;
-    h += `<div class="sec" id="sec-about"><div class="sh"><b>${t('secAbout')}</b><a class="sh-gh" href="https://github.com/Peteroooooooo/remote-control" target="_blank" rel="noopener" title="https://github.com/Peteroooooooo/remote-control">GitHub<svg viewBox="0 0 24 24"><path d="M14 3h7v7M10 14L21 3M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"/></svg></a></div><div class="group">
+    h += `<div class="sec" id="sec-about"><div class="sh"><b>${t('secAbout')}</b><a class="sh-gh" href="https://github.com/YChen0317/rcY" target="_blank" rel="noopener" title="https://github.com/YChen0317/rcY">GitHub<svg viewBox="0 0 24 24"><path d="M14 3h7v7M10 14L21 3M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"/></svg></a></div><div class="group">
       ${item('info', 'Remote Control v1.3.4', t(upd === 'checking' ? 'updChecking' : upd === 'latest' ? 'updLatest' : 'updIdle'), updRight)}
     </div></div>`;
   } else if (tab === 'network') {
@@ -7700,7 +7700,7 @@ const ftState = {
   ],
   texts: [
     { id: 'tx1', text: 'cargo check -p remote-control && cargo test -p rc-proto', dir: 'send', at: '15:42' },
-    { id: 'tx2', text: 'https://github.com/Peteroooooooo/remote-control/releases/tag/v1.3.4', dir: 'recv', at: '15:48' },
+    { id: 'tx2', text: 'https://github.com/YChen0317/rcY/releases', dir: 'recv', at: '15:48' },
   ],
 };
 function openFileTransfer(devId) {

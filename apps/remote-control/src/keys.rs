@@ -509,6 +509,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn lock_wire_code_does_not_consume_pause_or_navigation() {
+        assert_eq!(event_scan_code(0xa1, 0x36, true), 0x36);
+        assert_eq!(event_scan_code(0xa0, 0x2a, true), 0x2a);
+        assert_eq!(event_scan_code(0xa2, 0x21d, false), 0);
         assert_eq!(event_scan_code(VK_NUMLOCK.0.into(), 0x45, true), 0xE045);
         assert_eq!(event_scan_code(VK_NUMLOCK.0.into(), 0x45, false), 0xE045);
         assert_eq!(event_scan_code(VK_PAUSE.0.into(), 0x45, true), 0x0045);

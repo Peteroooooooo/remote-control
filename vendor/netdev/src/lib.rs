@@ -22,7 +22,13 @@ pub use interface::get_interfaces;
 /// Address-only Windows snapshot: no gateway discovery or traffic counters.
 #[cfg(target_os = "windows")]
 pub fn address_snapshot() -> Vec<Interface> {
-    os::windows::interface::collect_interfaces(false)
+    os::windows::interface::collect_interfaces(false, false, None)
+}
+/// Read cached gateway neighbors on the adapter owning the given source
+/// address (all adapters for diagnostics). Does not send ARP or probe routes.
+#[cfg(all(target_os = "windows", feature = "gateway"))]
+pub fn neighbor_snapshot(source: Option<std::net::IpAddr>) -> Vec<Interface> {
+    os::windows::interface::collect_interfaces(false, true, source)
 }
 pub use interface::interface::Interface;
 pub use net::device::NetworkDevice;

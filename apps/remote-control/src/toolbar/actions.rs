@@ -768,6 +768,13 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> Option<usize>
             st.more_guide = false;
             let _ = window::request_manual_unlock();
         }
+        MonAction::MoreBrowse | MonAction::MoreSystemCapture => {
+            st.more_menu = false;
+            st.more_privacy = false;
+            st.more_guide = false;
+            if action == MonAction::MoreBrowse { window::browse_files(); }
+            else { window::toggle_system_capture(); }
+        }
         MonAction::MoreTerminal => {
             st.more_menu = false;
             st.more_privacy = false;

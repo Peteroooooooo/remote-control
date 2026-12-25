@@ -52,7 +52,7 @@ pub const MAX_TEXT: usize = 16 << 20;
 /// Largest image sent: 40 megapixels (an 8K screenshot is 33).
 pub const MAX_PIXELS: u64 = 40_000_000;
 /// Largest transfer accepted, after PNG compression.
-pub const MAX_TRANSFER: usize = 64 << 20;
+pub const MAX_TRANSFER: usize = 256 << 20;
 
 pub const FORMAT_TEXT: u8 = 1;
 pub const FORMAT_PNG: u8 = 2;
@@ -498,9 +498,23 @@ pub(crate) fn set_text(hwnd: HWND, text: String) -> Result<()> {
     replace_clipboard(hwnd, true, || write_text(&text))
 }
 
+fn local_path_format() -> u32 {
+    unsafe { RegisterClipboardFormatW(w!("rcY.LocalUploadPath")) }
+}
+
+pub(crate) fn copy_upload_path(hwnd: HWND, text: String) -> Result<()> {
+    let marker = local_path_format();
+    if marker == 0 { bail!("cannot register local path clipboard marker"); }
+    replace_clipboard(hwnd, true, || {
+        write_global(marker, 1, |out| out[0] = 1)?;
+        write_text(&text)
+    })
+}
+
 fn read(hwnd: HWND) -> Result<Option<Content>> {
     open(hwnd)?;
     let r = (|| unsafe {
+        if IsClipboardFormatAvailable(local_path_format()).is_ok() { return Ok(None); }
         if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() {
             let h = GetClipboardData(CF_HDROP.0 as u32).context("no file list")?;
             let (paths, len) = with_global_bytes(h, |b| (clipfiles::dropfiles_paths(b), b.len()))?;
@@ -599,7 +613,7 @@ fn write(hwnd: HWND, c: &Content) -> Result<()> {
             write_global(f,r.len()+1,|out| { out[..r.len()].copy_from_slice(r); out[r.len()] = 0; })
         }),
         Content::Text(t) => replace_clipboard(hwnd, false, || write_text(t)),
-        Content::Image(i) => replace_clipboard(hwnd, false, || write_dib(i)),
+        Content::Image(i) => copy_image(hwnd, i),
         Content::Remote(r) => {
             let obj = clipfiles::data_object(r.src.clone(), r.entries.clone());
             let mut tries = 0;

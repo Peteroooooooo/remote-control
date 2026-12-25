@@ -8,6 +8,10 @@ type HostingToken = Arc<std::sync::atomic::AtomicBool>;
 
 impl Shared {
     pub(super) fn disconnect_hosted_device(&self, st: std::sync::MutexGuard<'_, St>, id: EndpointId) {
+        #[cfg(win_mac_desktop)]
+        if let Some((peer, conn)) = &st.kvm && *peer == id {
+            conn.close(net::CLOSE_DISCONNECTED.into(), b"permission revoked");
+        }
         if !st.hosting.as_ref().is_some_and(|h| h.id == id) { return; }
         self.disconnect_hosting(st, Some(id));
     }
@@ -15,6 +19,10 @@ impl Shared {
     // Admission and file registration also hold st. Cut only the current slot
     // and file transfers before reopening admission; never wait for privacy here.
     pub(super) fn disconnect_hosting(&self, mut st: std::sync::MutexGuard<'_, St>, peer: Option<EndpointId>) {
+        #[cfg(win_mac_desktop)]
+        if peer.is_none() && let Some((_, conn)) = &st.kvm {
+            conn.close(net::CLOSE_DISCONNECTED.into(), b"disconnected locally");
+        }
         if let Some(h) = st.hosting.take() {
             h.cut.store(true, std::sync::atomic::Ordering::SeqCst);
         }
@@ -149,11 +157,15 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, ep: iroh::Endpoint, conn: Con
     };
     #[cfg(win_mac_desktop)]
     let _video = term::kvm::Video::enter(device);
+    #[cfg(win_mac_desktop)]
+    let _scene = crate::rcy::SceneGuard::enter(crate::rcy::Scene::RemoteDesktop);
     let (hello, allow_privacy) = admitted_desktop(hello.0, auto_accept);
     #[cfg(linux_desktop)]
     let _ = (allow_privacy, new_slot);
     #[cfg(linux_desktop)]
     let paired;
+    #[cfg(target_os = "macos")]
+    let windows_peer;
     #[cfg(win_mac_desktop)]
     let peer_id = device.to_string();
     {
@@ -175,6 +187,10 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, ep: iroh::Endpoint, conn: Con
             paired = st.store.get(&device).is_some();
             crate::sessions::track_slot(&conn, slot);
         }
+        #[cfg(target_os = "macos")]
+        {
+            windows_peer = st.store.get(&device).is_some_and(|d| d.platform == proto::PLATFORM_WINDOWS);
+        }
         #[cfg(win_mac_desktop)]
         host::register_desktop(&conn, &hello, &peer_id, slot);
     }
@@ -193,10 +209,10 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, ep: iroh::Endpoint, conn: Con
         crate::power::wake_screen();
     }
     log!("desktop request from {name} ({})", device.fmt_short());
-    sh.changed();
     if hello.caps & proto::CAN_DETACHED_DISPLAY == 0 {
         sh.files.desktops.lock().unwrap().insert(conn.stable_id(), (device, hello.vdisplay.read_only));
     }
+    sh.changed();
     #[cfg(linux_desktop)]
     let r = host::session(
         ep, conn.clone(), send, recv, hello, format!("{name} ({device})"), device, paired, auto_accept,
@@ -210,17 +226,21 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, ep: iroh::Endpoint, conn: Con
         hello,
         sh.opts.pipe,
         sh.opts.service,
+        &sh.opts.key,
         peer_id,
         name.clone(),
         sh.vdisplay.clone(),
         sh.privacy.clone(),
         allow_privacy,
+        #[cfg(target_os = "macos")] windows_peer,
         #[cfg(windows)] startup,
     )
     .await;
     #[cfg(linux_desktop)]
     crate::sessions::take_taken_over(&conn);
     sh.files.desktops.lock().unwrap().remove(&conn.stable_id());
+    #[cfg(win_mac_desktop)]
+    drop((_scene, _video));
     match r {
         Ok(()) => log!("{name} left"),
         Err(e) => log!("session with {name} ended: {e:#}"),
@@ -1054,11 +1074,18 @@ async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, 
                 break;
             }
         }
+        let _ = tokio::io::AsyncWriteExt::shutdown(&mut tcp_w).await;
     };
-    tokio::pin!(down);
+    tokio::pin!(up, down);
     tokio::select! {
-        () = up => down.await,
-        () = &mut down => {}
+        () = &mut up => down.await,
+        () = &mut down => {
+            // On pooled SSH, let the client see FIN and acknowledge it before
+            // dropping its read half. Other terminal clients may keep stdin open.
+            if open.what == term::What::WslSsh {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), up).await;
+            }
+        }
     }
     Ok(())
 }
@@ -1124,6 +1151,150 @@ impl Drop for HostingUseGuard {
     }
 }
 
+#[cfg(win_mac_desktop)]
+fn active_drop_session(sh: &Shared, st: &St, device: EndpointId) -> Option<Connection> {
+    if sh.is_stopped() || st.store.is_forgotten(&device) { return None; }
+    let h = st.hosting.as_ref()?;
+    if !can_register(st, device, &h.cut) { return None; }
+    let files = sh.files.desktops.lock().unwrap();
+    crate::sessions::SESSIONS.lock().unwrap().drop_source(
+        Arc::as_ptr(&h.cut) as usize, &device.to_string(), |sid| files.get(&sid) == Some(&(device, false)),
+    )
+}
+
+async fn admit_terminal(
+    sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &mut iroh::endpoint::SendStream,
+    open: &term::Open,
+) -> Result<(String, HostingToken, Option<Connection>), u32> {
+    #[cfg(win_mac_desktop)]
+    if crate::files::browser::is_desktop_drop(open) {
+        let mut st = sh.st.lock().unwrap();
+        #[cfg(windows)]
+        check_update_handoff(&sh.pending_update)?;
+        let source = active_drop_session(sh, &st, device).ok_or(net::CLOSE_DENIED)?;
+        if conn.close_reason().is_some() { return Err(net::CLOSE_DISCONNECTED); }
+        let own = st.store.get(&device).is_some_and(|d| d.auto_accept);
+        if !(own && st.settings.lock_control) && !desktop_unlocked() {
+            return Err(net::CLOSE_LOCKED);
+        }
+        let name = sh.shown_name(&st, &device);
+        // The existing live desktop is the sole source of this grant.
+        let token = start_hosting(sh, &mut st, device, &name, Access::Command);
+        return Ok((name, token, Some(source)));
+    }
+    admit_inner(sh, device, conn, send, &term::frame(term::WAITING, &[]), Access::terminal(open.what), false)
+        .await.map(|(name, _, token, _)| (name, token, None))
+}
+
+#[cfg(win_mac_desktop)]
+struct KvmUse<'a>(&'a Shared, usize);
+
+#[cfg(win_mac_desktop)]
+impl Drop for KvmUse<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.st.lock().unwrap();
+        if st.kvm.as_ref().is_some_and(|(_, conn)| conn.stable_id() == self.1) {
+            st.kvm = None;
+        }
+        drop(st);
+        self.0.changed();
+    }
+}
+
+#[cfg(win_mac_desktop)]
+fn admit_kvm<'a>(sh: &'a Shared, device: EndpointId, conn: &Connection) -> Result<KvmUse<'a>, u32> {
+    // The proof was checked by serve_term. Recheck the saved grant under
+    // the same lock as revoke, without acquiring a desktop/terminal use.
+    let mut st = sh.st.lock().unwrap();
+    #[cfg(windows)]
+    check_update_handoff(&sh.pending_update)?;
+    check_access(&st, &device, Access::Shell, desktop_unlocked)?;
+    if sh.is_stopped() || conn.close_reason().is_some() { return Err(net::CLOSE_STOPPED); }
+    if st.kvm.is_some() { return Err(net::CLOSE_BUSY); }
+    st.kvm = Some((device, conn.clone()));
+    drop(st);
+    sh.changed();
+    Ok(KvmUse(sh, conn.stable_id()))
+}
+
+#[cfg(all(test, win_mac_desktop))]
+#[tokio::test]
+async fn kvm_requires_a_saved_grant_and_never_takes_the_desktop_slot() -> Result<()> {
+    use iroh::{EndpointAddr, RelayMode, endpoint::presets::Minimal};
+    let dir = super::handoff_tests::temp_dir("kvm-admission");
+    std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n")?;
+    let mut opts = test_options();
+    opts.key = dir.join("device.key");
+    opts.lan = false;
+    opts.manage_vdisplays = false;
+    let node = Node::start(opts).await?;
+    let endpoint = || Endpoint::builder(Minimal).relay_mode(RelayMode::Disabled)
+        .clear_ip_transports().bind_addr("127.0.0.1:0").unwrap();
+    let server = endpoint().alpns(vec![term::ALPN.to_vec()]).bind().await?;
+    let client = endpoint().bind().await?;
+    let addr = EndpointAddr::new(server.id()).with_ip_addr(server.bound_sockets()[0]);
+    let (out, incoming) = tokio::join!(client.connect(addr, term::ALPN), async {
+        server.accept().await.unwrap().await
+    });
+    let (_out, incoming) = (out?, incoming?);
+    let id = client.id();
+    assert!(matches!(admit_kvm(&node.sh, id, &incoming), Err(net::CLOSE_NOT_MET)));
+    {
+        let mut st = node.sh.st.lock().unwrap();
+        st.settings.lock_control = true;
+        st.store.add(id).auto_accept = false;
+    }
+    assert!(matches!(admit_kvm(&node.sh, id, &incoming), Err(net::CLOSE_LOCKED)));
+    node.sh.st.lock().unwrap().store.get_mut(&id).unwrap().auto_accept = true;
+    let guard = admit_kvm(&node.sh, id, &incoming).unwrap();
+    assert!(matches!(admit_kvm(&node.sh, id, &incoming), Err(net::CLOSE_BUSY)));
+    {
+        let st = node.sh.st.lock().unwrap();
+        assert!(st.hosting.is_none());
+        assert_eq!(st.active_terms, 0);
+        node.sh.disconnect_hosted_device(st, id);
+    }
+    assert!(incoming.close_reason().is_some());
+    drop(guard);
+    assert!(node.sh.st.lock().unwrap().kvm.is_none());
+    client.close().await;
+    server.close().await;
+    node.stop().await;
+    drop(node);
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+#[cfg(win_mac_desktop)]
+async fn serve_kvm(
+    sh: &Shared, device: EndpointId, conn: &Connection,
+    send: iroh::endpoint::SendStream, recv: iroh::endpoint::RecvStream, os: &str,
+) {
+    let _guard = match admit_kvm(sh, device, conn) {
+        Ok(guard) => guard,
+        Err(code) => return conn.close(code.into(), b"KVM refused"),
+    };
+    log!("KVM admitted for {}", device.fmt_short());
+    let serving = term::kvm::serve(device, conn, send, recv, &sh.opts.key, sh.opts.service, os);
+    tokio::pin!(serving);
+    // Settings changes and screen locks can occur without a disconnect.
+    // Close the connection, then let the session release input and join its workers.
+    let result = loop {
+        tokio::select! {
+            result = &mut serving => break result,
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                let check = check_access(&sh.st.lock().unwrap(), &device, Access::Shell, desktop_unlocked);
+                if sh.is_stopped() || check.is_err() {
+                    conn.close(check.err().unwrap_or(net::CLOSE_STOPPED).into(), b"KVM access ended");
+                    break serving.await;
+                }
+            }
+        }
+    };
+    conn.close(0u32.into(), b"KVM ended");
+    if let Err(e) = result { log!("KVM for {}: {e:#}", device.fmt_short()); }
+}
+
 /// A shell, command or copy (`term`): supports both single-stream v1 clients and
 /// pooled multi-stream v2 clients reusing one QUIC connection.
 pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
@@ -1145,9 +1316,12 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
             return conn.close(net::CLOSE_NOT_MET.into(), b"bad proof");
         }
     };
-    let access = Access::terminal(open.what);
-    let (name, _, token, _) =
-        match admit_inner(&sh, device, &conn, &mut send, &term::frame(term::WAITING, &[]), access, false).await {
+    #[cfg(win_mac_desktop)]
+    if open.what == term::What::KvmInput {
+        return serve_kvm(&sh, device, &conn, send, recv, &open.text).await;
+    }
+    let (name, token, source) =
+        match admit_terminal(&sh, device, &conn, &mut send, &open).await {
             Ok(a) => a,
             Err(code) => {
                 log!("refused a terminal request from {} (close code {code})", device.fmt_short());
@@ -1163,9 +1337,10 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
                         recv: iroh::endpoint::RecvStream,
                         name: String,
                         token: HostingToken,
+                        source: Option<Connection>,
                         active: Arc<std::sync::atomic::AtomicUsize>| {
         active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let guard = HostingUseGuard { sh: sh.clone(), active, token, linger: open.what != term::What::Shell };
+        let guard = HostingUseGuard { sh: sh.clone(), active, token, linger: open.what != term::What::Shell && source.is_none() };
         tokio::spawn(async move {
             let started = Instant::now();
             let what = open.what;
@@ -1186,11 +1361,35 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
                 if what == term::What::Exec { format!(" {:?}", open.text) } else { String::new() }
             );
             sh.changed();
-            let r = term::serve(
+            let serving = term::serve(
                 open.clone(), conn.clone(), send, recv, sh.opts.service, ai_admin, &sh.opts.key,
                 #[cfg(win_mac_desktop)]
                 sh.vdisplay.clone(),
-            ).await;
+            );
+            #[cfg(win_mac_desktop)]
+            let r = if let Some(source) = source {
+                let ended = async {
+                    let mut generation = sh.generation.subscribe();
+                    while active_drop_session(&sh, &sh.st.lock().unwrap(), device)
+                        .is_some_and(|current| current.stable_id() == source.stable_id())
+                    {
+                        tokio::select! {
+                            _ = source.closed() => break,
+                            change = generation.changed() => if change.is_err() { break; },
+                        }
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = ended => {
+                        conn.close(net::CLOSE_DISCONNECTED.into(), b"desktop ended");
+                        Err(anyhow::anyhow!("desktop ended during upload"))
+                    }
+                    result = serving => result,
+                }
+            } else { serving.await };
+            #[cfg(not(win_mac_desktop))]
+            let r = serving.await;
             // The stream is finished. Neither DPI restoration nor audit I/O
             // should keep a hosting use alive or postpone its LINGER timer.
             drop(guard);
@@ -1205,29 +1404,8 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
         });
     };
 
-    #[cfg(win_mac_desktop)]
-    if open.what == term::What::KvmInput {
-        active.store(1, std::sync::atomic::Ordering::SeqCst);
-        let guard = HostingUseGuard { sh: sh.clone(), active, token, linger: false };
-        {
-            let st = sh.st.lock().unwrap();
-            if !can_register(&st, device, &guard.token) {
-                conn.close(net::CLOSE_DISCONNECTED.into(), b"permission revoked");
-                return;
-            }
-            host::track(&conn);
-        }
-        sh.changed();
-        let result = term::kvm::serve(device, &conn, send, recv, &sh.opts.key, sh.opts.service).await;
-        conn.close(0u32.into(), b"KVM ended");
-        drop(guard);
-        host::untrack(&conn, &sh.privacy).await;
-        if let Err(e) = result { log!("KVM for {name}: {e:#}"); }
-        return;
-    }
-
     // `admit_inner` already acquired the first hosting use for `open`.
-    spawn_stream(sh.clone(), conn.clone(), open, send, recv, name, token, active.clone());
+    spawn_stream(sh.clone(), conn.clone(), open, send, recv, name, token, source, active.clone());
 
     // Keep accepting additional bi-streams on this admitted connection (pooled CLI reuse).
     // Old v1 clients close `conn` immediately after 1 stream, which terminates this loop at once.
@@ -1253,17 +1431,14 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
                             }
                             // A pooled transport is not a grant. Re-read this host's
                             // saved permissions and lock policy for every new stream.
-                            let (name, _, token, _) = match admit_inner(
-                                &sh, device, &conn, &mut s2, &term::frame(term::WAITING, &[]),
-                                Access::terminal(open2.what), false,
-                            ).await {
+                            let (name, token, source) = match admit_terminal(&sh, device, &conn, &mut s2, &open2).await {
                                 Ok(a) => a,
                                 Err(code) => {
                                     conn.close(code.into(), b"terminal access refused");
                                     break;
                                 }
                             };
-                            spawn_stream(sh.clone(), conn.clone(), open2, s2, r2, name, token, active.clone());
+                            spawn_stream(sh.clone(), conn.clone(), open2, s2, r2, name, token, source, active.clone());
                         }
                     }
                     Ok(Err(_)) => break,

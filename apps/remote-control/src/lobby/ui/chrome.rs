@@ -756,6 +756,8 @@ impl App {
         {
             self.jump_settings(SettingsTarget::SelfName);
         }
+        #[cfg(win_mac_desktop)]
+        rcy_panel::scene_menu(ui);
         ui.add_space(14.0);
 
         self.ensure_valid_active_group(snap);

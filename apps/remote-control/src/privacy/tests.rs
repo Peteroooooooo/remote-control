@@ -417,6 +417,22 @@ fn enable_reattaches_when_existing_physical_lease_is_unhealthy() {
 }
 
 #[test]
+fn exhausted_disconnect_releases_input_even_when_lock_is_unavailable() {
+    let key = temp_key_path("exhausted-disconnect");
+    let ctrl = PrivacyController::new(key.clone(), false, None);
+    ctrl.enable_inner_with(
+        None, "owner", "Owner", None, true, PrivacyRequest::Manual, || {},
+        physical_deps("priv-slot-0", true, Arc::new(AtomicBool::new(false))),
+    ).unwrap();
+    let _op = ctrl.inner.op_lock.lock().unwrap();
+    assert!(ctrl.disable_locked_with(true, || Ok(()), |_, _| false).is_err());
+    assert!(ctrl.is_active());
+    ctrl.emergency_release_locked();
+    assert!(!ctrl.is_active());
+    let _ = std::fs::remove_dir_all(key.parent().unwrap());
+}
+
+#[test]
 fn lock_first_disable_releases_input_blocker_even_when_topology_restore_fails() {
     let key = temp_key_path("lock-first-blocker-drop");
     let ctrl = PrivacyController::new(key.clone(), false, None);

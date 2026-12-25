@@ -213,17 +213,7 @@ pub(super) fn should_release_mouse_capture(has_capture: bool, buttons_mask: usiz
 }
 
 pub(super) fn install_hook() {
-    let win = crate::window::current_instance();
-    let key = win.profile.identity.get().map(|(_, path)| path.clone())
-        .unwrap_or_else(crate::net::default_key_path);
-    let enabled = match crate::rcy::Config::load(&key) {
-        Ok(cfg) => cfg.capture_system_keys,
-        Err(e) => {
-            log!("rcY shortcuts: {e:#}");
-            return;
-        }
-    };
-    if !enabled {
+    if !super::capture_system_keys() {
         if hook_on() {
             release_remote_keys();
             remove_hook();
@@ -492,6 +482,23 @@ fn decode_vk_packet(pending_surrogate: &mut Option<u16>, scan_code: u32, down: b
             *pending_surrogate = None;
             char::from_u32(u32::from(unit)).map(|c| c.to_string())
         }
+    }
+}
+
+/// WM_CHAR and translated VK_PACKET carry UTF-16 units. The message
+/// loop never translates ordinary forwarded keys, so they cannot echo here.
+pub(super) fn accept_local_text(hwnd: HWND) -> bool {
+    let win = crate::window::current_instance();
+    !hook_on() && active() && unsafe { GetFocus() } == hwnd
+        && !crate::toolbar::wants_keyboard() && !crate::toolbar::has_popup() && !crate::toolbar::has_modal_popup()
+        && !keys::is_self_loop_inject(unsafe { GetMessageExtraInfo().0 as usize },
+            win.input.inject_loop_guard.load(Ordering::Relaxed))
+}
+
+pub(super) fn commit_char(unit: u32) {
+    let text = decode_vk_packet(&mut crate::window::ui_ctx().input.events.borrow_mut().pending_surrogate, unit, true);
+    if let Some(text) = text && !text.chars().any(char::is_control) {
+        send(Msg::TextInput { text });
     }
 }
 

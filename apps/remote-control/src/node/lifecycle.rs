@@ -286,6 +286,12 @@ impl Node {
             pending_enrolls,
             asking: None,
             hosting: None,
+            #[cfg(win_mac_desktop)]
+            kvm: None,
+            #[cfg(win_mac_desktop)]
+            scenes: Default::default(),
+            #[cfg(win_mac_desktop)]
+            browser: None,
             active_terms: 0,
             lobby_seen,
             lobby_window: None,

@@ -74,8 +74,17 @@ pub(super) struct DpiRestore {
     device: Option<String>,
     seen: HashSet<String>,
     early: Option<Vec<MonitorDesc>>,
+    current: usize,
+    matching: Option<(String, u16)>,
     #[cfg(windows)]
     unlock: AutoUnlock,
+}
+
+fn match_target(m: &MonitorDesc, dpi: u16) -> Option<u16> {
+    if m.is_virtual || dpi == 0 || m.dpi_percent == 0 || m.id.is_empty() { return None; }
+    crate::proto::DPI_SCALE_STEPS.iter().copied()
+        .filter(|&step| window::supports_dpi(m, step))
+        .min_by_key(|&step| step.abs_diff(dpi))
 }
 
 impl DpiRestore {
@@ -90,18 +99,44 @@ impl DpiRestore {
     }
 
     fn observe(&mut self, list: &[MonitorDesc], ctrl: &CtrlTx) {
+        let Some(device) = self.device.clone() else { return };
+        if let Some((id, dpi)) = &self.matching
+            && list.iter().any(|m| m.id == *id && m.dpi_percent == *dpi)
+        {
+            Self::confirm(&device, id, *dpi);
+            self.matching = None;
+        }
         let new = self.first_reports(list);
         if new.is_empty() { return; }
         // Another window can change or clear a preference before this screen appears.
-        let pref = crate::quality::vdisp_pref(self.device.as_deref().unwrap());
+        let pref = crate::quality::vdisp_pref(&device);
         if !pref.remember_monitor_dpi { return; }
         for m in new {
-            if let Some(&dpi) = pref.monitor_dpi.get(&m.id)
-                && dpi != m.dpi_percent && window::supports_dpi(m, dpi)
+            if let Some(&dpi) = pref.monitor_dpi.get(&m.id) {
+                if dpi != m.dpi_percent && window::supports_dpi(m, dpi) {
+                    let _ = ctrl.send(Msg::SetMonitorDpi { monitor_id: m.id.clone(), dpi_percent: dpi });
+                }
+            } else if self.matching.is_none() && list.get(self.current).is_some_and(|active| active.id == m.id)
+                && let Some(dpi) = match_target(m, pref.pending_match_dpi)
+                && crate::rcy::Config::load(&crate::quality::current().prefs).is_ok_and(|c| c.match_display)
             {
-                let _ = ctrl.send(Msg::SetMonitorDpi { monitor_id: m.id.clone(), dpi_percent: dpi });
+                // Never change physical timing/topology. The host owns the
+                // session DPI override and its disconnect restoration.
+                if m.dpi_percent == dpi { Self::confirm(&device, &m.id, dpi); }
+                else if ctrl.send(Msg::SetMonitorDpi { monitor_id: m.id.clone(), dpi_percent: dpi }).is_ok() {
+                    self.matching = Some((m.id.clone(), dpi));
+                }
             }
         }
+    }
+
+    fn confirm(device: &str, id: &str, dpi: u16) {
+        crate::quality::save_vdisp_pref(device, |pref| {
+            if pref.pending_match_dpi != 0 && pref.remember_monitor_dpi {
+                pref.monitor_dpi.entry(id.into()).or_insert(dpi);
+                pref.pending_match_dpi = 0;
+            }
+        });
     }
 
     pub(super) fn connected(&mut self, ctrl: &CtrlTx) {
@@ -127,6 +162,8 @@ pub(super) fn spawn_ctrl_read(
         device,
         seen: HashSet::new(),
         early: Some(Vec::new()),
+        current: 0,
+        matching: None,
     }));
     let reader_dpi = dpi.clone();
     // The ack must belong to this exact reader, never a failed/replaced attempt.
@@ -249,7 +286,11 @@ pub(super) fn spawn_ctrl_read(
                                 window::invalidate_absolute_position();
                                 popout_picture_wait(false);
                             }
-                            reader_dpi.lock().unwrap().observe(&list, &sh.ctrl);
+                            {
+                                let mut dpi = reader_dpi.lock().unwrap();
+                                dpi.current = current as usize;
+                                dpi.observe(&list, &sh.ctrl);
+                            }
                             window::set_monitors(current as usize, &list);
                         }
                     }
@@ -436,11 +477,28 @@ mod tests {
     }
 
     #[test]
+    fn monitor_dpi_first_match_is_physical_only_and_uses_supported_steps() {
+        let mut m = MonitorDesc { id: "active".into(), dpi_min_percent: 125, dpi_max_percent: 200,
+            dpi_percent: 150, ..Default::default() };
+        assert_eq!(match_target(&m, 0), None);
+        assert_eq!(match_target(&m, 100), Some(125));
+        assert_eq!(match_target(&m, 168), Some(175));
+        assert_eq!(match_target(&m, 300), Some(200));
+        m.is_virtual = true;
+        assert_eq!(match_target(&m, 150), None);
+        m.is_virtual = false;
+        m.dpi_min_percent = 0;
+        assert_eq!(match_target(&m, 150), None);
+    }
+
+    #[test]
     fn monitor_dpi_applies_once_after_writer_selection_and_on_hotplug() {
         let mut restore = DpiRestore {
             device: Some("host".into()),
             seen: HashSet::new(),
             early: Some(Vec::new()),
+            current: 0,
+            matching: None,
             #[cfg(windows)]
             unlock: AutoUnlock::new(Some("host".into())),
         };

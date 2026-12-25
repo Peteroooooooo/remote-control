@@ -91,12 +91,14 @@ object RcNative {
         screenW: Int,
         screenH: Int,
         screenHz: Int,
+        densityDpi: Int,
         sessionToken: Long,
     ): String
     external fun nativeSetRelayOnly(relayOnly: Boolean)
     external fun nativeDisconnect()
     external fun nativeSelectMonitor(index: Int)
     external fun nativeSetMonitorDpi(monitorId: String, dpiPercent: Int)
+    external fun nativeSetRememberVdisplays(idHex: String, sessionToken: Long, enabled: Boolean)
     external fun nativeSetRememberMonitorDpi(idHex: String, sessionToken: Long, enabled: Boolean)
     external fun nativeFocusWindow(hwnd: Long)
     external fun nativeMoveWindowToMonitor(hwnd: Long, monitor: Int)

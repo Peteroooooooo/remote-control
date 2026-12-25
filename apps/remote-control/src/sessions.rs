@@ -61,6 +61,16 @@ impl SessionRegistry {
             .is_some_and(|(p, w)| p == peer && *w == Window::Primary))
     }
 
+    // The file table outlives a replaced connection until its worker exits.
+    // Only the currently registered primary for this slot may authorize a drop.
+    #[cfg(any(win_mac_desktop, test))]
+    pub(crate) fn drop_source(&self, slot: usize, peer: &str, writable: impl Fn(usize) -> bool) -> Option<Connection> {
+        self.entries.iter().find(|e| e.tracked && e.slot == slot
+            && e.desktop.as_ref().is_some_and(|(p, w)| p == peer && *w == Window::Primary)
+            && e.conn.close_reason().is_none() && writable(e.conn.stable_id()))
+            .map(|e| e.conn.clone())
+    }
+
     #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn set_lock_on_disconnect(&mut self, peer: &str, on: bool) {
         if on { self.lock_on_disconnect.insert(peer.to_owned()); } else { self.lock_on_disconnect.remove(peer); }
@@ -140,7 +150,7 @@ pub fn remove(conn: &Connection) -> bool {
     registry.count() == 0
 }
 
-#[cfg(all(test, win_mac_desktop))]
+#[cfg(test)]
 pub(crate) async fn window_links(n: usize) -> (iroh::Endpoint, iroh::Endpoint, Vec<(Connection, Connection)>) {
     use iroh::{Endpoint, EndpointAddr, RelayMode, endpoint::presets::Minimal};
     let alpn = b"test/windows";
@@ -155,6 +165,28 @@ pub(crate) async fn window_links(n: usize) -> (iroh::Endpoint, iroh::Endpoint, V
         links.push((client.unwrap(), server.unwrap()));
     }
     (host, viewer, links)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn desktop_drop_requires_the_current_writable_primary_and_stops_on_replacement() {
+    let (_host, _viewer, pairs) = window_links(4).await;
+    let mut registry = SessionRegistry::new();
+    registry.register(&pairs[0].1, 7, "peer", Window::Detached);
+    registry.register(&pairs[1].1, 7, "peer", Window::Scoped);
+    assert!(registry.drop_source(7, "peer", |_| true).is_none());
+    let old = pairs[2].1.stable_id();
+    registry.register(&pairs[2].1, 7, "peer", Window::Primary);
+    assert!(registry.drop_source(7, "peer", |_| false).is_none());
+    assert!(registry.drop_source(8, "peer", |_| true).is_none());
+    assert!(registry.drop_source(7, "other", |_| true).is_none());
+    let grant = registry.drop_source(7, "peer", |sid| sid == old).unwrap();
+    registry.register(&pairs[3].1, 7, "peer", Window::Primary);
+    assert!(grant.close_reason().is_some());
+    assert!(registry.drop_source(7, "peer", |sid| sid == old).is_none());
+    assert_eq!(registry.drop_source(7, "peer", |_| true).unwrap().stable_id(), pairs[3].1.stable_id());
+    registry.close_slot(7, net::CLOSE_DISCONNECTED);
+    assert!(registry.drop_source(7, "peer", |_| true).is_none());
 }
 
 #[cfg(test)]

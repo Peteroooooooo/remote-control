@@ -519,9 +519,16 @@ pub(super) enum ActionIconKind {
     GameMouse,
     SendSas,
     Terminal,
+    Folder,
     Guide,
     /// Mac host: Force Quit.
     ForceQuit,
+}
+
+pub(super) fn rcy_rows(items: &mut Vec<(ActionIconKind, &str, Option<&str>, MonAction)>) {
+    let hint = if window::capture_system_keys() { tr("开", "On") } else { tr("本机输入法", "Local IME") };
+    items.push((ActionIconKind::SendSas, tr("捕获系统快捷键", "Capture system keys"), Some(hint), MonAction::MoreSystemCapture));
+    items.push((ActionIconKind::Folder, tr("浏览远端文件", "Browse remote files"), None, MonAction::MoreBrowse));
 }
 
 pub(super) enum MonElem {
@@ -1755,6 +1762,7 @@ pub(super) fn more_menu_layout_with_dc(
         ));
     }
     if look.input {
+        rcy_rows(&mut items);
         items.push((
             ActionIconKind::GameMouse,
             tr("游戏鼠标", "Game mouse"),
@@ -2032,6 +2040,10 @@ fn paint_action_icon(c: &Canvas, px: &dyn Fn(i32) -> i32, cx: i32, cy: i32, kind
             ln(&[(3.8, 7.0), (3.9, 7.0)]);
             ln(&[(6.0, 7.0), (6.1, 7.0)]);
             ln(&[(8.2, 7.0), (10.5, 7.0)]);
+        }
+        ActionIconKind::Folder => {
+            ln(&[(1.4, 11.4), (1.4, 2.3), (5.5, 2.3), (7.0, 4.0), (12.6, 4.0), (12.6, 11.4), (1.4, 11.4)]);
+            ln(&[(1.4, 6.0), (12.6, 6.0)]);
         }
         ActionIconKind::Terminal => {
             // Terminal >_ glyph.

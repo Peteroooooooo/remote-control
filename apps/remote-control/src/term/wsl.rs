@@ -21,13 +21,17 @@ use tokio::{
 };
 
 pub fn config(device: &str) -> Result<()> {
-    let exe = std::env::current_exe().ok().filter(|p| p.is_absolute());
-    let path = exe.as_deref().and_then(|p| p.to_str());
-    println!("{}", ssh_config(device, path)?);
+    println!("{}", ssh_config(device)?);
     Ok(())
 }
 
-fn ssh_config(device: &str, exe: Option<&str>) -> Result<String> {
+pub(crate) fn ssh_config(device: &str) -> Result<String> {
+    let exe = std::env::current_exe()?;
+    ensure!(exe.is_absolute(), "the SSH proxy executable path must be absolute");
+    format_ssh_config(device, exe.to_str().context("SSH proxy path is not Unicode")?)
+}
+
+fn format_ssh_config(device: &str, path: &str) -> Result<String> {
     ensure!(
         !device.is_empty()
             && device.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
@@ -36,9 +40,7 @@ fn ssh_config(device: &str, exe: Option<&str>) -> Result<String> {
     );
     // OpenSSH expands percent tokens before passing ProxyCommand to the
     // platform shell. Keep the executable a single double-quoted argument.
-    let path = exe
-        .filter(|p| !p.contains(['\r', '\n', '\0']))
-        .unwrap_or("remote-control");
+    ensure!(!path.contains(['\r', '\n', '\0']), "invalid SSH proxy path");
     let mut quoted = String::new();
     for ch in path.chars() {
         if ch == '%' {
@@ -106,33 +108,18 @@ impl Drop for ActiveTunnel {
 }
 
 pub fn run(device: &str, listen: Option<SocketAddr>) -> Result<()> {
-    let (id, _) = client::find(device)?;
+    let (id, _) = client::find_wsl(device)?;
+    #[cfg(win_mac_desktop)]
+    let _link = crate::rcy::scenes::Link::start(&crate::net::default_key_path());
     let rt = if listen.is_some() {
         crate::runtime()?
     } else {
         client::runtime()?
     };
     let result = rt.block_on(async {
-        let Some(addr) = listen else {
-            return proxy(id, None, io::stdin(), io::stdout()).await;
-        };
-        ensure!(addr.ip().is_loopback(), "only loopback listeners are allowed");
-        let listener = TcpListener::bind(addr).await?;
-        eprintln!("WSL SSH listening on {}", listener.local_addr()?);
-        let slots = Arc::new(tokio::sync::Semaphore::new(16));
-        let tunnel = Arc::new(Tunnel::default());
-        loop {
-            let slot = slots.clone().acquire_owned().await?;
-            let (socket, _) = listener.accept().await?;
-            socket.set_nodelay(true)?;
-            let tunnel = tunnel.clone();
-            tokio::spawn(async move {
-                let _slot = slot;
-                let (read, write) = socket.into_split();
-                if let Err(e) = proxy(id, Some(&tunnel), read, write).await {
-                    eprintln!("WSL SSH: {e:#}");
-                }
-            });
+        match listen {
+            Some(addr) => listener(id, addr, None).await,
+            None => proxy(id, None, io::stdin(), io::stdout()).await,
         }
     });
     // A blocked stdin read cannot be cancelled by dropping the copy future.
@@ -140,8 +127,37 @@ pub fn run(device: &str, listen: Option<SocketAddr>) -> Result<()> {
     result
 }
 
+pub(crate) async fn listener(id: iroh::EndpointId, addr: SocketAddr, source: Option<client::NodeQuery>) -> Result<()> {
+    ensure!(addr.ip().is_loopback() && addr.port() != 0, "expected loopback and a nonzero port");
+    let listener = TcpListener::bind(addr).await?;
+    eprintln!("WSL SSH listening on {}", listener.local_addr()?);
+    #[cfg(win_mac_desktop)]
+    let _listening = crate::rcy::SceneGuard::enter(crate::rcy::Scene::WslSsh);
+    let tunnel = Arc::new(Tunnel { source, ..Default::default() });
+    // The JoinSet owns all bridges. A stop or reconfiguration drops the
+    // listener, every accepted socket, and the old transport pool together.
+    let mut bridges = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            Some(_) = bridges.join_next() => {}
+            incoming = listener.accept(), if bridges.len() < 16 => {
+                let (socket, _) = incoming?;
+                socket.set_nodelay(true)?;
+                let tunnel = tunnel.clone();
+                bridges.spawn(async move {
+                    let (read, write) = socket.into_split();
+                    if let Err(e) = proxy(id, Some(&tunnel), read, write).await {
+                        eprintln!("WSL SSH: {e:#}");
+                    }
+                });
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Tunnel {
+    source: Option<client::NodeQuery>,
     direct: tokio::sync::Mutex<Option<client::DirectConnection>>,
 }
 
@@ -152,7 +168,10 @@ impl Tunnel {
         if let Some(connection) = cached.as_ref().filter(|c| c.conn.close_reason().is_none()) {
             return Ok(connection.clone());
         }
-        let connection = client::dial(id).await?;
+        let connection = match &self.source {
+            Some(query) => client::managed_direct(query.clone(), id).await?,
+            None => client::dial_wsl(id).await?,
+        };
         *cached = Some(connection.clone());
         Ok(connection)
     }
@@ -171,14 +190,19 @@ impl Tunnel {
             // A cached transport can expire between the check and OPEN.
             // Never replay an admission denial or a version mismatch.
             let stale = match conn.close_reason() {
-                Some(ConnectionError::TimedOut | ConnectionError::Reset) => true,
+                Some(ConnectionError::TimedOut | ConnectionError::Reset | ConnectionError::LocallyClosed
+                    | ConnectionError::ConnectionClosed(_) | ConnectionError::TransportError(_)) => true,
                 Some(ConnectionError::ApplicationClosed(c)) => c.error_code.into_inner() == 0,
                 _ => false,
             };
             if result.is_ok() || !stale {
                 return result.map(Transport::Direct);
             }
-        } else if let Some(session) = client::try_connect_pooled(id, &open).await? {
+            let mut cached = self.direct.lock().await;
+            if cached.as_ref().is_some_and(|c| c.conn.stable_id() == conn.stable_id()) {
+                *cached = None;
+            }
+        } else if self.source.is_none() && let Some(session) = client::try_connect_pooled(id, &open).await? {
             return Ok(session);
         }
         client::open_direct(self.connection(id).await?, open)
@@ -218,6 +242,16 @@ async fn proxy(
 pub(super) const FRAMED_SSH_TEXT: &str = "rcy/wsl-frames/1";
 pub(super) const FRAMED_SSH: &[u8] = FRAMED_SSH_TEXT.as_bytes();
 
+// A peer can finish its own half just before the final shutdown syscall.
+// Only tolerate this after a successful copy, never on an actual data write.
+async fn finish_half(write: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
+    match write.shutdown().await {
+        Ok(()) => Ok(()),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotConnected | std::io::ErrorKind::BrokenPipe) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 async fn to_peer(mut read: impl AsyncRead + Unpin, mut send: impl AsyncWrite + Unpin, framed: bool) -> Result<()> {
     if framed {
         let mut buf = vec![0; CHUNK];
@@ -231,8 +265,7 @@ async fn to_peer(mut read: impl AsyncRead + Unpin, mut send: impl AsyncWrite + U
     } else {
         io::copy(&mut read, &mut send).await?;
     }
-    send.shutdown().await?;
-    Ok(())
+    finish_half(&mut send).await
 }
 
 async fn from_peer(mut recv: impl AsyncRead + Unpin, mut write: impl AsyncWrite + Unpin, framed: bool) -> Result<()> {
@@ -244,8 +277,7 @@ async fn from_peer(mut recv: impl AsyncRead + Unpin, mut write: impl AsyncWrite 
     } else {
         io::copy(&mut recv, &mut write).await?;
     }
-    write.shutdown().await?;
-    Ok(())
+    finish_half(&mut write).await
 }
 
 async fn bridge(
@@ -303,7 +335,7 @@ pub fn activate(distro: &str) -> Result<()> {
     crate::rcy::validate_distro(distro)?;
     const START_SSH: &str = "mkdir -p /run/sshd && \
         (systemctl start ssh 2>/dev/null || systemctl start sshd 2>/dev/null || \
-         service ssh start 2>/dev/null || service sshd start 2>/dev/null || /usr/sbin/sshd)";
+         service ssh start 2>/dev/null || service sshd start 2>/dev/null || /usr/sbin/sshd) >/dev/null 2>&1";
     let result = wsl_command()?
         .args(["-d", distro, "-u", "root", "--exec", "/bin/sh", "-c", START_SSH])
         .output()
@@ -321,7 +353,6 @@ pub fn activate(distro: &str) -> Result<()> {
 async fn connect_sshd(cfg: &crate::rcy::Config, service: bool) -> Result<tokio::net::TcpStream> {
     use tokio::net::TcpStream;
     let addr = (std::net::Ipv4Addr::LOCALHOST, cfg.wsl_ssh_port);
-    let _guard = START.lock().await;
     match TcpStream::connect(addr).await {
         Ok(s) => return Ok(s),
         Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => (),
@@ -371,9 +402,12 @@ pub async fn serve(
         let cfg = crate::rcy::Config::load(key)?;
         ensure!(cfg.wsl_ssh_enabled, "WSL SSH disabled");
         crate::rcy::validate_distro(&cfg.wsl_distro)?;
-        let lease = IdleLease::acquire(key, &cfg, service).await;
+        // Serialize connect + arming against Reclaim's final check. A failed
+        // connection never schedules shutdown or invalidates a previous lease.
+        let _guard = START.lock().await;
         let socket = connect_sshd(&cfg, service).await?;
         socket.set_nodelay(true)?;
+        let lease = IdleLease::acquire(key, &cfg, service);
         anyhow::Ok((lease, socket))
     };
     let (_lease, mut socket) = match timeout(Duration::from_secs(35), start)
@@ -431,8 +465,7 @@ struct Reclaim {
 
 #[cfg(windows)]
 impl IdleLease {
-    async fn acquire(key: &std::path::Path, cfg: &crate::rcy::Config, service: bool) -> Self {
-        let _guard = START.lock().await;
+    fn acquire(key: &std::path::Path, cfg: &crate::rcy::Config, service: bool) -> Self {
         let mut state = ACTIVE.lock().unwrap();
         state.0 += 1;
         state.1 = state.1.wrapping_add(1);
@@ -489,6 +522,14 @@ fn no_interactive_ttys(output: &[u8]) -> bool {
     lines.next() == Some(b"?".as_slice()) && lines.all(|s| s == b"?")
 }
 
+#[cfg(any(windows, test))]
+fn same_reclaim_policy(a: &crate::rcy::Config, b: &crate::rcy::Config) -> bool {
+    a.wsl_ssh_enabled == b.wsl_ssh_enabled
+        && a.wsl_distro == b.wsl_distro
+        && a.wsl_dedicated == b.wsl_dedicated
+        && a.wsl_idle_shutdown_secs == b.wsl_idle_shutdown_secs
+}
+
 #[cfg(windows)]
 impl Reclaim {
     fn wsl(&self, args: &[&str]) -> Result<Vec<u8>> {
@@ -510,7 +551,7 @@ impl Reclaim {
             return Ok(false);
         }
         let current = crate::rcy::Config::load(&self.key)?;
-        Ok(serde_json::to_vec(&current)? == serde_json::to_vec(&self.cfg)?)
+        Ok(same_reclaim_policy(&current, &self.cfg))
     }
 
     fn run(self, epoch: u64) -> Result<()> {
@@ -565,6 +606,34 @@ mod tests {
     }
 
     #[test]
+    fn reclaim_ignores_unrelated_settings_and_honors_all_policy_fields() {
+        let original = crate::rcy::Config::default();
+        let mut next = original.clone();
+        next.clipboard_mib = 128;
+        next.kvm_enabled = true;
+        next.wsl_ssh_port = 2224;
+        assert!(same_reclaim_policy(&original, &next));
+        for change in [
+            |c: &mut crate::rcy::Config| c.wsl_dedicated = true,
+            |c: &mut crate::rcy::Config| c.wsl_distro = "Debian".into(),
+            |c: &mut crate::rcy::Config| c.wsl_ssh_enabled = true,
+            |c: &mut crate::rcy::Config| c.wsl_idle_shutdown_secs += 1,
+        ] {
+            let mut changed = next.clone();
+            change(&mut changed);
+            assert!(!same_reclaim_policy(&original, &changed));
+        }
+    }
+
+    #[test]
+    fn ssh_config_uses_one_quoted_executable_and_includes_host_templates() {
+        let cfg = format_ssh_config("pc", "/Apps/rc 100%/client").unwrap();
+        assert!(cfg.contains(r#"ProxyCommand "/Apps/rc 100%%/client" wsl-proxy pc"#));
+        assert!(cfg.contains(".wslconfig") && cfg.contains("sshd_config"));
+        assert!(format_ssh_config("pc", "/client\nHost *").is_err());
+    }
+
+    #[test]
     fn idle_shutdown_requires_positive_evidence_of_no_tty() {
         assert!(no_interactive_ttys(b"?  \n  ?\r\n"));
         for output in [b"".as_slice(), b"\n", b"?\npts/0\n", b"tty1\n", b"\xff"] {
@@ -574,16 +643,16 @@ mod tests {
 
     #[test]
     fn wsl_config_uses_quoted_exe_path() {
-        let config = ssh_config("pc-1", Some("/Applications/Remote Control/100%/rc")).unwrap();
+        let config = format_ssh_config("pc-1", "/Applications/Remote Control/100%/rc").unwrap();
         assert!(config.contains(r#"ProxyCommand "/Applications/Remote Control/100%%/rc" wsl-proxy pc-1"#));
         assert!(config.contains("vmIdleTimeout=60000") && config.contains("disable --now ssh.socket"));
         assert!(
-            ssh_config("pc", None)
+            format_ssh_config("pc", "remote-control")
                 .unwrap()
                 .contains(r#"ProxyCommand "remote-control" wsl-proxy pc"#)
         );
-        assert!(ssh_config("pc\nHost *", None).is_err());
-        assert!(ssh_config("-oProxyCommand", None).is_err());
+        assert!(ssh_config("pc\nHost *").is_err());
+        assert!(ssh_config("-oProxyCommand").is_err());
     }
 
     #[tokio::test]
@@ -675,7 +744,7 @@ mod tests {
     #[test]
     fn ssh_config_accepts_simple_device_aliases() {
         for alias in ["laptop", "PC01", "dev_box-2.local"] {
-            assert!(ssh_config(alias, None).is_ok(), "{alias:?}");
+            assert!(ssh_config(alias).is_ok(), "{alias:?}");
         }
     }
 
@@ -700,7 +769,7 @@ mod tests {
             "a?b",
             "a\\b",
         ] {
-            assert!(ssh_config(alias, None).is_err(), "{alias:?}");
+            assert!(ssh_config(alias).is_err(), "{alias:?}");
         }
     }
 }

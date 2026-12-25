@@ -34,6 +34,7 @@ desktop = [
     "dep:ksni",
     "dep:arboard",
     "tokio/process",
+    "tokio/fs",
     "dep:libpulse-binding",
     "rc-node/doctor",
 ]
@@ -105,8 +106,10 @@ vigem-client = { version = "0.1", features = ["unstable_xtarget_notification"] }
 windows-service = "0.8"
 # `#[implement]` (the clipboard's file data object) names this crate.
 windows-core = "0.62"
-# The same patched netdev used by netwatch; this path only reads addresses.
-netdev_snapshot = { package = "netdev", version = "0.46.3", default-features = false }
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+# Passive gateway neighbor snapshots for Dorm KVM, with no active ARP fallback.
+netdev_snapshot = { package = "netdev", version = "0.46.3", default-features = false, features = ["gateway"] }
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.62"

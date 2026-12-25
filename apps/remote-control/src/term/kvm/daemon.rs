@@ -13,7 +13,7 @@ use std::{
 };
 use tokio::time::{Instant, sleep, timeout};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum RuntimePhase {
     #[default]
     Stopped,
@@ -23,30 +23,95 @@ pub(crate) enum RuntimePhase {
     PausedByDesktop,
 }
 
-#[derive(Clone, Debug, Default)]
-pub(crate) struct RuntimeSnapshot {
-    pub phase: RuntimePhase,
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub peer: Option<String>,
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) enum Reason {
+    #[default]
+    None,
+    Route,
+    Network,
+    Latency,
+    LocalDesktop,
+    PeerDesktop,
+    Peer,
 }
 
-// A lobby can serve an incoming session while its own controller is asleep.
-// Each registration owns a distinct Arc, even for the same paired device.
-static RUNTIMES: Mutex<Vec<(Arc<str>, RuntimePhase)>> = Mutex::new(Vec::new());
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct RuntimeSnapshot {
+    pub phase: RuntimePhase,
+    pub peer: Option<String>,
+    pub rtt_us: Option<u64>,
+    pub direct_ip: Option<std::net::IpAddr>,
+    pub ssids: Vec<String>,
+    pub gateways: Vec<String>,
+    reason: Reason,
+}
+
+impl RuntimeSnapshot {
+    pub(crate) fn rank(&self) -> u8 {
+        match self.phase {
+            RuntimePhase::DormKvm => 4,
+            RuntimePhase::PausedByDesktop => 3,
+            RuntimePhase::Standby => 2,
+            RuntimePhase::Reconnecting => 1,
+            RuntimePhase::Stopped => 0,
+        }
+    }
+
+    pub(crate) fn describe(&self) -> String {
+        use crate::i18n::tr;
+        let phase = match self.phase {
+            RuntimePhase::DormKvm => tr("正在运行", "Active"),
+            RuntimePhase::PausedByDesktop => tr("已暂停", "Paused"),
+            RuntimePhase::Standby => tr("待机", "Standby"),
+            RuntimePhase::Reconnecting => tr("等待直连", "Reconnecting"),
+            RuntimePhase::Stopped => tr("已停止", "Stopped"),
+        };
+        let mut fields = vec![format!("KVM · {phase}")];
+        if let Some(id) = &self.peer {
+            fields.push(id.chars().take(10).collect());
+        }
+        if let Some(ip) = self.direct_ip {
+            fields.push(ip.to_string());
+        }
+        if let Some(us) = self.rtt_us {
+            fields.push(format!("RTT {:.2} ms", us as f64 / 1000.0));
+        }
+        if !self.ssids.is_empty() {
+            fields.push(format!("SSID {}", self.ssids.join(", ")));
+        }
+        if !self.gateways.is_empty() {
+            fields.push(format!("MAC {}", self.gateways.join(", ")));
+        }
+        if self.reason != Reason::None {
+            fields.push(
+                match self.reason {
+                    Reason::LocalDesktop => tr("本机有远控会话", "Desktop session here"),
+                    Reason::PeerDesktop => tr("对端有远控会话", "Desktop session on peer"),
+                    Reason::Route => tr("未发现物理局域网直连地址", "No on-link address"),
+                    Reason::Network => tr("网络探测失败或白名单未命中", "Network probe or allowlist mismatch"),
+                    Reason::Latency => tr("延迟超过阈值", "RTT above threshold"),
+                    Reason::Peer => tr("等待对端就绪", "Waiting for peer"),
+                    Reason::None => unreachable!(),
+                }
+                .to_owned(),
+            );
+        }
+        fields.join(" · ")
+    }
+}
+
+// Each registration owns a distinct Arc even for the same paired device.
+static RUNTIMES: Mutex<Vec<(Arc<str>, RuntimeSnapshot)>> = Mutex::new(Vec::new());
 
 pub(crate) fn status_snapshot() -> RuntimeSnapshot {
-    let runtimes = RUNTIMES.lock().unwrap();
-    let current = runtimes.iter().max_by_key(|(_, phase)| match phase {
-        RuntimePhase::DormKvm => 4,
-        RuntimePhase::PausedByDesktop => 3,
-        RuntimePhase::Standby => 2,
-        RuntimePhase::Reconnecting => 1,
-        RuntimePhase::Stopped => 0,
-    });
-    current.map_or_else(RuntimeSnapshot::default, |(peer, phase)| RuntimeSnapshot {
-        phase: *phase,
-        peer: Some(peer.to_string()),
-    })
+    RUNTIMES
+        .lock()
+        .unwrap()
+        .iter()
+        .max_by_key(|(_, info)| info.rank())
+        .map(|(_, info)| info.clone())
+        .unwrap_or_default()
 }
 
 fn report_scene() {
@@ -60,7 +125,6 @@ fn report_scene() {
 }
 
 pub(super) struct Runtime {
-    pub(super) id: EndpointId,
     peer: Arc<str>,
     phase: RuntimePhase,
     first_heartbeat: Option<Instant>,
@@ -71,10 +135,16 @@ impl Runtime {
     pub(super) fn new(id: EndpointId) -> Self {
         let peer: Arc<str> = id.to_string().into();
         let phase = RuntimePhase::Standby;
-        RUNTIMES.lock().unwrap().push((peer.clone(), phase));
+        RUNTIMES.lock().unwrap().push((
+            peer.clone(),
+            RuntimeSnapshot {
+                phase,
+                peer: Some(id.to_string()),
+                ..Default::default()
+            },
+        ));
         report_scene();
         Self {
-            id,
             peer,
             phase,
             first_heartbeat: None,
@@ -87,6 +157,23 @@ impl Runtime {
         self.online = self.first_heartbeat.get_or_insert_with(Instant::now).elapsed();
     }
 
+    pub(super) fn sample(
+        &self,
+        direct: Option<std::net::SocketAddr>,
+        rtt: Option<f64>,
+        network: &Network,
+        reason: Reason,
+    ) {
+        let mut runtimes = RUNTIMES.lock().unwrap();
+        if let Some((_, info)) = runtimes.iter_mut().find(|(peer, _)| Arc::ptr_eq(peer, &self.peer)) {
+            info.direct_ip = direct.map(|a| a.ip().to_canonical());
+            info.rtt_us = rtt.map(|ms| (ms * 1000.).round() as u64);
+            info.ssids.clone_from(&network.ssids);
+            info.gateways.clone_from(&network.gateways);
+            info.reason = reason;
+        }
+    }
+
     pub(super) fn set(&mut self, phase: RuntimePhase) {
         if self.phase == phase {
             return;
@@ -94,7 +181,14 @@ impl Runtime {
         self.phase = phase;
         let mut runtimes = RUNTIMES.lock().unwrap();
         if let Some(entry) = runtimes.iter_mut().find(|(peer, _)| Arc::ptr_eq(peer, &self.peer)) {
-            entry.1 = phase;
+            entry.1.phase = phase;
+            if phase == RuntimePhase::Reconnecting {
+                entry.1.rtt_us = None;
+                entry.1.direct_ip = None;
+                entry.1.ssids.clear();
+                entry.1.gateways.clear();
+                entry.1.reason = Reason::Route;
+            }
         }
         drop(runtimes);
         report_scene();
@@ -144,53 +238,93 @@ fn revoked(reason: Option<ConnectionError>) -> bool {
             || close.reason.as_ref() == b"permission revoked")
 }
 
-pub(super) async fn maintain(id: EndpointId) -> Result<()> {
+pub(crate) async fn maintain(
+    id: EndpointId,
+    key: &std::path::Path,
+    query: client::NodeQuery,
+    cancel: impl std::future::Future<Output = ()>,
+) -> Result<()> {
+    let _link = crate::rcy::scenes::Link::start(key);
     let mut runtime = Runtime::new(id);
     let mut backoff = Backoff::default();
+    let mut cache = crate::rcy::ConfigCache::default();
+    let mut cfg = Config::default();
+    tokio::pin!(cancel);
     loop {
-        let key = net::default_key_path();
-        let cfg = Config::load(&key)?;
+        if let Some(latest) = cache.changed(key)? {
+            cfg = latest;
+        }
         if !cfg.kvm_enabled {
             return Ok(());
         }
-        // Do not dial over a relay while outside a configured dorm network.
-        if (cfg.dorm_ssids.is_empty() && cfg.dorm_gateway_macs.is_empty())
-            || Network::refresh(&cfg).await.is_ok_and(|network| network.allowed)
-        {
-            let open = Open::basic(What::KvmInput, String::new(), String::new());
-            match timeout(Duration::from_secs(30), client::connect(id, open)).await {
-                Ok(Ok(session)) => {
-                    runtime.set(RuntimePhase::Standby);
-                    let end = super::run(
-                        &mut runtime,
-                        &session.conn,
-                        session.send,
-                        session.recv,
-                        &key,
-                        false,
-                        false,
-                    )
-                    .await;
-                    // A stream read or write may notice the close before closed() wins select.
-                    let stop = matches!(end, Ok(SessionEnd::Disabled)) || revoked(session.conn.close_reason());
-                    client::bye(&session.conn, &session.ep).await;
-                    if stop {
+        let dial = async {
+            let mut candidates = client::kvm_candidates(query.clone(), id).await?;
+            if candidates.is_empty() {
+                return Ok(None);
+            }
+            let Some(network) = Network::refresh(&cfg, None).await else {
+                return Ok(None);
+            };
+            candidates.retain(|addr| network.local(addr.ip()));
+            if candidates.is_empty() {
+                return Ok(None);
+            }
+            let open = Open::basic(What::KvmInput, std::env::consts::OS.into(), String::new());
+            client::kvm_direct(query.clone(), id, open, &candidates).await.map(Some)
+        };
+        let result = tokio::select! {
+            biased;
+            _ = &mut cancel => return Ok(()),
+            result = timeout(Duration::from_secs(30), dial) => result,
+        };
+        match result {
+            Ok(Ok(Some(session))) => {
+                runtime.set(RuntimePhase::Standby);
+                let running = super::run(
+                    &mut runtime,
+                    &session.conn,
+                    session.send,
+                    session.recv,
+                    key,
+                    if session.kvm_host_mac { crate::proto::PLATFORM_MACOS } else { crate::proto::PLATFORM_PC },
+                    false,
+                    false,
+                );
+                tokio::pin!(running);
+                let end = tokio::select! {
+                    biased;
+                    _ = &mut cancel => {
+                        session.conn.close(0u32.into(), b"KVM stopped");
+                        let _ = running.await;
+                        client::bye(&session.conn, &session.ep).await;
                         return Ok(());
                     }
-                    if let Err(err) = end
-                        && err.is::<super::InputUnavailable>()
-                    {
-                        return Err(err);
-                    }
+                    end = &mut running => end,
+                };
+                // A stream read or write may notice the close before closed() wins select.
+                let denied = revoked(session.conn.close_reason());
+                client::bye(&session.conn, &session.ep).await;
+                if denied {
+                    anyhow::bail!("KVM permission revoked");
                 }
-                Ok(Err(err)) if refused(&err) => return Ok(()),
-                Ok(Err(err)) if err.to_string() == "peer does not support Dorm KVM v1" => return Err(err),
-                _ => {}
+                if matches!(end, Ok(SessionEnd::Disabled)) {
+                    return Ok(());
+                }
+                if let Err(err) = end
+                    && err.is::<super::InputUnavailable>()
+                {
+                    return Err(err);
+                }
             }
+            Ok(Err(err)) if refused(&err) || err.to_string() == "peer does not support Dorm KVM v1" => return Err(err),
+            _ => {}
         }
         runtime.set(RuntimePhase::Reconnecting);
         runtime.first_heartbeat = None;
-        sleep(backoff.next_delay(std::mem::take(&mut runtime.online))).await;
+        tokio::select! {
+            _ = &mut cancel => return Ok(()),
+            _ = sleep(backoff.next_delay(std::mem::take(&mut runtime.online))) => {}
+        }
     }
 }
 
@@ -239,8 +373,9 @@ mod tests {
         assert!(!revoked(Some(ConnectionError::TimedOut)));
     }
 
-    #[test]
-    fn kvm_snapshot_keeps_the_other_session_when_one_stops() {
+    #[tokio::test]
+    async fn kvm_snapshot_keeps_the_other_session_when_one_stops() {
+        let _serial = super::super::TEST_SESSIONS.lock().await;
         use crate::rcy::{Scene, scene_active};
         let id = iroh::SecretKey::generate().public();
         let mut controller = Runtime::new(id);

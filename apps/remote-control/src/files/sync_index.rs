@@ -25,10 +25,10 @@ pub(super) struct SyncIndex {
 }
 
 impl SyncIndex {
-    pub fn path(peer: &iroh::EndpointId, root: &Path, task: &str) -> PathBuf {
+    pub fn path(profile: &Path, peer: &iroh::EndpointId, root: &Path, task: &str) -> PathBuf {
         let key = format!("{peer}\0{}\0{task}", root.display());
         let hash = u128::from_be_bytes(digest(key.as_bytes())[..16].try_into().unwrap());
-        config::path().with_file_name(format!("rcy-sync-index-{hash:032x}.json"))
+        config::path(profile).with_file_name(format!("rcy-sync-index-{hash:032x}.json"))
     }
 
     pub fn load(path: &Path) -> Result<Self> {

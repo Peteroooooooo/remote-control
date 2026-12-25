@@ -219,13 +219,15 @@ enum Cmd {
     Sync(crate::files::sync::Args),
     /// OpenSSH ProxyCommand for a paired Windows host.
     WslProxy { device: String },
+    /// Update Dorm network allowlists and managed KVM/WSL settings for this profile.
+    RcyConfig(rcy::Configure),
     /// Configure Dorm KVM for this profile.
     Kvm { #[command(subcommand)] action: rcy::Kvm },
     /// Forward a loopback TCP listener to a paired host's WSL SSH service.
     WslTunnel {
         device: String,
-        #[arg(long, default_value = "127.0.0.1:2222")]
-        listen: std::net::SocketAddr,
+        #[arg(short = 'L', long)]
+        listen: Option<std::net::SocketAddr>,
     },
     /// Print SSH configuration without opening a connection.
     WslSshConfig { device: String },
@@ -234,7 +236,7 @@ enum Cmd {
     WslActivate { distro: String },
     #[cfg(windows)]
     #[command(hide = true)]
-    PrivacyWatch { marker: std::path::PathBuf },
+    PrivacyWatch { marker: std::path::PathBuf, #[arg(default_value_t = 0)] generation: u64 },
     /// Open an interactive shell on a remote device in this terminal.
     Shell {
         /// Device name (exact or partial match from the lobby) or device id.
@@ -732,14 +734,27 @@ fn main() -> Result<()> {
         Cmd::Devices(a) => cli::devices(a),
         #[cfg(win_mac_desktop)]
         Cmd::Sync(args) => crate::files::sync::run(args),
-        Cmd::Kvm { action } => rcy::kvm(action),
+        Cmd::RcyConfig(args) => args.run(),
+        Cmd::Kvm { action } => {
+            #[cfg(all(win_mac_desktop, target_os = "macos"))]
+            if matches!(action, rcy::Kvm::Connect { .. }) {
+                return macsys::with_main_run_loop(move || rcy::kvm(action));
+            }
+            rcy::kvm(action)
+        }
         Cmd::WslProxy { device } => term::wsl::run(&device, None),
-        Cmd::WslTunnel { device, listen } => term::wsl::run(&device, Some(listen)),
+        Cmd::WslTunnel { device, listen } => {
+            let addr = match listen {
+                Some(addr) => addr,
+                None => rcy::Config::load(&net::default_key_path())?.wsl_listen,
+            };
+            term::wsl::run(&device, Some(addr))
+        }
         Cmd::WslSshConfig { device } => term::wsl::config(&device),
         #[cfg(windows)]
         Cmd::WslActivate { distro } => term::wsl::activate(&distro),
         #[cfg(windows)]
-        Cmd::PrivacyWatch { marker } => privacy::watch(&marker),
+        Cmd::PrivacyWatch { marker, generation } => privacy::watch(&marker, generation),
         Cmd::Shell { device } => exit_with(term::shell(&device)),
         Cmd::Exec {
             device,
@@ -785,7 +800,7 @@ fn main() -> Result<()> {
         #[cfg(not(win_mac_desktop))]
         Cmd::Devices => headless::devices(),
         #[cfg(not(win_mac_desktop))]
-        Cmd::Update => anyhow::bail!("self-update is not supported on Linux ({})", release::MANIFEST),
+        Cmd::Update => anyhow::bail!("self-update is not supported on Linux. Download rcY packages from GitHub Releases"),
         #[cfg(win_mac_desktop)]
         Cmd::Desktop(a) => run_desktop(a),
     }

@@ -34,9 +34,10 @@ use crate::{
     log,
 };
 
+pub const MAX_STAGING_BYTES: u64 = 1 << 30;
 pub const MAX_TEXT: usize = 16 << 20;
 pub const MAX_PIXELS: u64 = 40_000_000;
-pub const MAX_TRANSFER: usize = 64 << 20;
+pub const MAX_TRANSFER: usize = 256 << 20;
 
 pub const FORMAT_TEXT: u8 = 1;
 pub const FORMAT_PNG: u8 = 2;
@@ -143,7 +144,7 @@ pub fn png_encode(img: &Image) -> Result<Vec<u8>> {
 }
 
 pub fn png_decode(data: &[u8]) -> Result<Image> {
-    let mut dec = png::Decoder::new(std::io::Cursor::new(data));
+    let mut dec = png::Decoder::new_with_limits(data, png::Limits { bytes: (MAX_PIXELS * 4) as usize });
     dec.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = dec.read_info()?;
     let info = reader.info();
@@ -162,12 +163,15 @@ pub fn png_decode(data: &[u8]) -> Result<Image> {
 }
 
 /// What the pasteboard holds now: copied files first (Finder also puts their
-/// names as text), then an image, then text.
+/// names as text), then text/RTF, then a possible image preview.
 fn read(pb: &NSPasteboard) -> Option<Content> {
     unsafe {
         if let Some(items) = pb.pasteboardItems() {
             let mut files = Vec::new();
             for item in items.iter() {
+                // Never materialize another rcY session's lazy file URLs while polling.
+                if item.types().containsObject(&NSString::from_str(ENTRY_TYPE))
+                    || item.types().containsObject(&NSString::from_str(LOCAL_UPLOAD)) { return None; }
                 if let Some(s) = item.stringForType(&NSString::from_str("public.file-url")) {
                     if let Some(url) = NSURL::URLWithString(&s)
                         && let Some(p) = url.path()
@@ -180,13 +184,6 @@ fn read(pb: &NSPasteboard) -> Option<Content> {
                 return Some(Content::Files(files));
             }
         }
-        for ty in [NSPasteboardTypePNG, NSPasteboardTypeTIFF] {
-            if let Some(data) = pb.dataForType(ty) {
-                if let Some(img) = image_from_data(&data, ty == NSPasteboardTypePNG) {
-                    return Some(Content::Image(img));
-                }
-            }
-        }
         if let Some(s) = pb.stringForType(NSPasteboardTypeString) {
             let t = s.to_string();
             if !t.is_empty() && t.len() <= MAX_TEXT {
@@ -196,6 +193,13 @@ fn read(pb: &NSPasteboard) -> Option<Content> {
                     if rtf.starts_with(br"{\rtf") { return Some(Content::Rich(t,rtf)); }
                 }
                 return Some(Content::Text(t));
+            }
+        }
+        for ty in [NSPasteboardTypePNG, NSPasteboardTypeTIFF] {
+            if let Some(data) = pb.dataForType(ty) {
+                if let Some(img) = image_from_data(&data, ty == NSPasteboardTypePNG) {
+                    return Some(Content::Image(img));
+                }
             }
         }
     }
@@ -228,18 +232,39 @@ pub(crate) fn get_text() -> Option<String> {
     }
 }
 
-pub(crate) fn set_text(text: String) -> Result<()> {
+const LOCAL_UPLOAD: &str = "com.rcy.local-upload-path";
+
+pub(crate) fn copy_upload_path(text: String) -> Result<()> {
+    let item = NSPasteboardItem::new();
+    if !item.setString_forType(&NSString::from_str("1"), &NSString::from_str(LOCAL_UPLOAD))
+        || !item.setString_forType(&NSString::from_str(&text), unsafe { NSPasteboardTypeString }) {
+        bail!("cannot mark upload path as local");
+    }
+    let obj: Retained<ProtocolObject<dyn objc2_app_kit::NSPasteboardWriting>> = ProtocolObject::from_retained(item);
     let pb = NSPasteboard::generalPasteboard();
-    write(&pb, &Content::Text(text))
+    pb.clearContents();
+    anyhow::ensure!(pb.writeObjects(&NSArray::from_retained_slice(&[obj])), "cannot copy upload path");
+    Ok(())
 }
 
-fn write(pb: &NSPasteboard, c: &Content) -> Result<()> {
+pub(crate) fn set_text(text: String) -> Result<()> {
+    let pb = NSPasteboard::generalPasteboard();
+    write(&pb, &Content::Text(text)).map(drop)
+}
+
+fn write(pb: &NSPasteboard, c: &Content) -> Result<Option<Held>> {
     unsafe {
         match c {
             Content::Rich(t, r) => {
+                let item = NSPasteboardItem::new();
+                if !item.setString_forType(&NSString::from_str(t), NSPasteboardTypeString)
+                    || !item.setData_forType(&NSData::with_bytes(r), &NSString::from_str("public.rtf")) {
+                    bail!("NSPasteboardItem refused rich text");
+                }
+                let obj: Retained<ProtocolObject<dyn objc2_app_kit::NSPasteboardWriting>> =
+                    ProtocolObject::from_retained(item);
                 pb.clearContents();
-                if !pb.setString_forType(&NSString::from_str(t), NSPasteboardTypeString)
-                    || !pb.setData_forType(Some(&NSData::with_bytes(r)), &NSString::from_str("public.rtf")) {
+                if !pb.writeObjects(&NSArray::from_retained_slice(&[obj])) {
                     bail!("NSPasteboard refused rich text");
                 }
             }
@@ -267,25 +292,29 @@ fn write(pb: &NSPasteboard, c: &Content) -> Result<()> {
                 pb.writeObjects(&arr);
             }
             Content::Remote(r) => {
-                let items = paste_items(r)?;
+                let (items, provider) = paste_items(r)?;
                 pb.clearContents();
                 let objs: Vec<Retained<ProtocolObject<dyn objc2_app_kit::NSPasteboardWriting>>> =
                     items.into_iter().map(ProtocolObject::from_retained).collect();
                 if !pb.writeObjects(&NSArray::from_retained_slice(&objs)) {
                     bail!("NSPasteboard refused the files");
                 }
+                return Ok(Some(Held { provider, revision: pb.changeCount() }));
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 // ---- The other side's files, fetched when pasted
 
-/// Where pasted files of the other side land before Finder copies them on
-/// (one folder per copy; older ones go when a newer copy arrives).
-fn paste_root() -> PathBuf {
-    std::env::temp_dir().join("remote-control-paste")
+/// Never remove a sibling session's staging area or reuse a predictable file.
+fn paste_dir(seq: u32) -> Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+    let path = std::env::temp_dir().join(format!("rcy-paste-{}-{seq}-{unique}", std::process::id()));
+    std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+    Ok(path)
 }
 
 /// A private type on each pasteboard item: which top-level entry it is.
@@ -297,40 +326,83 @@ struct PasteJob {
     src: Arc<Source>,
     entries: Arc<Vec<Entry>>,
     dir: PathBuf,
-    /// Top-level entries already fetched (Finder may ask more than once).
     done: std::sync::Mutex<Vec<usize>>,
+    cancel: tokio::sync::watch::Sender<bool>,
+    busy: std::sync::Mutex<()>,
 }
 
 impl PasteJob {
-    /// Fetches top-level entry `top` (a file, or a folder with all in it)
-    /// into `dir`, and says where it is.
-    fn fetch(&self, top: usize) -> Result<PathBuf> {
-        let root = self.entries.get(top).context("no such entry")?;
-        let path = self.dir.join(&root.rel);
-        if self.done.lock().unwrap().contains(&top) {
-            return Ok(path);
+    // Finder requires a synchronous URL. Keep all disk and network work off
+    // AppKit, and service main-loop events until completion or cancellation.
+    fn fetch(self: &Arc<Self>, top: usize) -> Result<PathBuf> {
+        use crate::macsys::CFStringRef;
+        unsafe extern "C" {
+            static kCFRunLoopDefaultMode: CFStringRef;
+            fn CFRunLoopRunInMode(mode: CFStringRef, seconds: f64, once: bool) -> i32;
         }
-        let t0 = std::time::Instant::now();
-        let prefix = format!("{}/", root.rel);
-        let mut bytes = 0u64;
-        for (i, e) in self.entries.iter().enumerate() {
-            if i != top && !e.rel.starts_with(&prefix) {
-                continue;
+        let _busy = self.busy.try_lock().map_err(|_| anyhow::anyhow!("paste already active"))?;
+        let root = self.entries.get(top).context("no such entry")?;
+        anyhow::ensure!(!root.rel.contains('/') && !*self.cancel.borrow(), "paste unavailable");
+        let path = self.dir.join(&root.rel);
+        if self.done.lock().unwrap().contains(&top) { return Ok(path); }
+        let job = self.clone();
+        let mut cancel = self.cancel.subscribe();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let work = self.src.rt.spawn(async move {
+            let result = tokio::select! {
+                biased;
+                _ = cancel.wait_for(|stop| *stop) => Err(anyhow::anyhow!("clipboard session ended")),
+                _ = job.src.conn.closed() => Err(anyhow::anyhow!("clipboard peer disconnected")),
+                result = job.stage(top) => result,
+            };
+            let _ = tx.send(result);
+        });
+        let start = std::time::Instant::now();
+        loop {
+            match rx.recv_timeout(Duration::from_millis(10)) {
+                Ok(Ok(())) if !*self.cancel.borrow() => {
+                    self.done.lock().unwrap().push(top);
+                    return Ok(path);
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(mpsc::RecvTimeoutError::Timeout) if start.elapsed() < Duration::from_secs(60)
+                    && !*self.cancel.borrow() => {
+                    unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.005, true); }
+                }
+                _ => {
+                    work.abort();
+                    bail!("clipboard paste cancelled or timed out");
+                }
             }
-            let dest = self.dir.join(&e.rel);
-            if e.dir {
-                std::fs::create_dir_all(&dest)?;
+        }
+    }
+
+    async fn stage(&self, top: usize) -> Result<()> {
+        let prefix = format!("{}/", self.entries[top].rel);
+        let mut remaining = MAX_STAGING_BYTES;
+        for (i, entry) in self.entries.iter().enumerate() {
+            if i != top && !entry.rel.starts_with(&prefix) { continue; }
+            remaining = remaining.checked_sub(entry.size).context("clipboard files exceed 1 GiB")?;
+            let dest = self.dir.join(&entry.rel);
+            if entry.dir {
+                tokio::fs::create_dir_all(&dest).await?;
             } else {
                 if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent)?;
+                    tokio::fs::create_dir_all(parent).await?;
                 }
-                clipfiles::fetch_file(&self.src, i as u32, e, &dest)?;
-                bytes += e.size;
+                clipfiles::fetch_file(&self.src, i as u32, entry, &dest).await?;
             }
         }
-        self.done.lock().unwrap().push(top);
-        log!("clipboard: pasted {} ({:.1} MB in {} ms)", root.rel, bytes as f64 / 1e6, t0.elapsed().as_millis());
-        Ok(path)
+        Ok(())
+    }
+}
+
+impl Drop for PasteJob {
+    fn drop(&mut self) {
+        let dir = self.dir.clone();
+        let _ = std::thread::Builder::new().name("paste-cleanup".into()).spawn(move || {
+            let _ = std::fs::remove_dir_all(dir);
+        });
     }
 }
 
@@ -338,7 +410,7 @@ define_class!(
     // SAFETY: NSObject has no subclassing requirements; the ivars are Rust's own.
     #[unsafe(super(NSObject))]
     #[name = "RcPasteProvider"]
-    #[ivars = PasteJob]
+    #[ivars = Arc<PasteJob>]
     struct PasteProvider;
 
     unsafe impl NSObjectProtocol for PasteProvider {}
@@ -365,26 +437,35 @@ define_class!(
 
 impl PasteProvider {
     fn new(job: PasteJob) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(job);
+        let this = Self::alloc().set_ivars(Arc::new(job));
         unsafe { msg_send![super(this), init] }
     }
 }
 
-/// The provider of the files on the pasteboard now (it holds the session's
-/// connection: let go when the pasteboard gets something else).
-struct Held(#[allow(dead_code)] Retained<PasteProvider>);
-// SAFETY: only kept here and dropped; AppKit calls it on the main thread.
-unsafe impl Send for Held {}
-static HELD: std::sync::Mutex<Option<Held>> = std::sync::Mutex::new(None);
+/// The clipboard thread owns just its own provider. A stale session must
+/// never clear a newer copy or another session's lazy file list.
+struct Held {
+    provider: Retained<PasteProvider>,
+    revision: isize,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.provider.ivars().cancel.send_replace(true);
+    }
+}
 
 /// One pasteboard item per top-level file or folder of the other side's
 /// copy, each a file URL that is fetched when pasted.
-fn paste_items(r: &Remote) -> Result<Vec<Retained<NSPasteboardItem>>> {
-    let root = paste_root();
-    let _ = std::fs::remove_dir_all(&root);
-    let dir = root.join(format!("{}-{}", std::process::id(), r.src.seq));
-    std::fs::create_dir_all(&dir).with_context(|| dir.display().to_string())?;
-    let job = PasteJob { src: r.src.clone(), entries: r.entries.clone(), dir, done: std::sync::Mutex::new(Vec::new()) };
+fn paste_items(r: &Remote) -> Result<(Vec<Retained<NSPasteboardItem>>, Retained<PasteProvider>)> {
+    let job = PasteJob {
+        src: r.src.clone(),
+        entries: r.entries.clone(),
+        dir: paste_dir(r.src.seq)?,
+        done: Default::default(),
+        cancel: tokio::sync::watch::channel(false).0,
+        busy: Default::default(),
+    };
     let provider = PasteProvider::new(job);
     let types = NSArray::from_retained_slice(&[NSString::from_str(FILE_URL)]);
     let mut items = Vec::new();
@@ -399,8 +480,7 @@ fn paste_items(r: &Remote) -> Result<Vec<Retained<NSPasteboardItem>>> {
         }
         items.push(item);
     }
-    *HELD.lock().unwrap() = Some(Held(provider));
-    Ok(items)
+    Ok((items, provider))
 }
 
 /// The clipboard thread. Dropping it stops the thread.
@@ -416,6 +496,7 @@ impl Clipboard {
         let thread = std::thread::Builder::new().name("clipboard".into()).spawn(move || {
             let pb = NSPasteboard::generalPasteboard();
             let mut seen = pb.changeCount();
+            let mut held: Option<Held> = None;
             // What both sides have now (sent or written): not sent again when
             // the pasteboard says so once more (our own write, or a clipboard
             // sharer such as a VM's or another remote tool putting it back).
@@ -424,7 +505,8 @@ impl Clipboard {
                 match set_rx.recv_timeout(Duration::from_millis(250)) {
                     Ok(Some(c)) => {
                         match write(&pb, &c) {
-                            Ok(()) => {
+                            Ok(provider) => {
+                                held = provider;
                                 synced = Some(c.digest());
                                 log!("clipboard: set {}", c.describe());
                             }
@@ -432,11 +514,12 @@ impl Clipboard {
                         }
                         seen = pb.changeCount();
                     }
-                    Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
                 let now = pb.changeCount();
                 if now != seen {
+                    held = None;
                     seen = now;
                     if let Some(c) = read(&pb) {
                         let digest = c.digest();
@@ -446,9 +529,18 @@ impl Clipboard {
                         }
                         synced = Some(digest);
                         if changed.send(c).is_err() {
-                            return;
+                            break;
                         }
                     }
+                }
+            }
+            if let Some(previous) = held {
+                let revision = previous.revision;
+                drop(previous);
+                if pb.changeCount() == revision
+                    && pb.types().is_some_and(|types| types.containsObject(&NSString::from_str(ENTRY_TYPE)))
+                    && pb.changeCount() == revision {
+                    pb.clearContents();
                 }
             }
         })?;
@@ -483,5 +575,31 @@ pub fn print_copied_files() -> Result<()> {
 /// Copies an RGBA image to the clipboard (the lobby's QR code "copy").
 pub fn copy_image<W>(_window: W, img: &Image) -> Result<()> {
     let pb = NSPasteboard::generalPasteboard();
-    write(&pb, &Content::Image(img.clone()))
+    write(&pb, &Content::Image(img.clone())).map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rtf_round_trip_and_text_take_priority_over_image_previews() -> Result<()> {
+        let pb = NSPasteboard::pasteboardWithUniqueName();
+        let rich = Content::Rich("hello".into(), br"{\rtf1 hello}".to_vec());
+        write(&pb, &rich)?;
+        assert_eq!(read(&pb), Some(rich.clone()));
+        let item = NSPasteboardItem::new();
+        let png = png_encode(&Image { width: 1, height: 1, rgba: vec![0, 1, 2, 255] })?;
+        unsafe {
+            assert!(item.setString_forType(&NSString::from_str("hello"), NSPasteboardTypeString));
+            assert!(item.setData_forType(&NSData::with_bytes(&png), NSPasteboardTypePNG));
+        }
+        assert!(item.setData_forType(&NSData::with_bytes(br"{\rtf1 hello}"), &NSString::from_str("public.rtf")));
+        let obj: Retained<ProtocolObject<dyn objc2_app_kit::NSPasteboardWriting>> = ProtocolObject::from_retained(item);
+        pb.clearContents();
+        assert!(pb.writeObjects(&NSArray::from_retained_slice(&[obj])));
+        assert_eq!(read(&pb), Some(rich));
+        pb.clearContents();
+        Ok(())
+    }
 }

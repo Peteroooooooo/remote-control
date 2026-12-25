@@ -357,6 +357,14 @@ fn remember_reported_monitor(pref: &mut crate::quality::VdisplayPref, m: &Monito
 /// The host sent its display list (any thread, also before the window exists).
 pub fn set_monitors(current: usize, list: &[MonitorDesc]) {
     *MONITORS.lock().unwrap() = (current, list.to_vec());
+    let mut pending = REQUESTED_DPI.lock().unwrap();
+    for m in list {
+        if pending.get(&m.id) == Some(&m.dpi_percent) {
+            pending.remove(&m.id);
+            remember_confirmed_dpi(&m.id, m.dpi_percent);
+        }
+    }
+    drop(pending);
     crate::macviewer::cursor_changed();
     CLOSING_DISPLAYS.lock().unwrap().retain(|id| list.iter().any(|m| m.is_virtual && &m.id == id));
     if !list.is_empty() {
@@ -480,7 +488,10 @@ pub(crate) fn supports_dpi(m: &MonitorDesc, dpi: u16) -> bool {
         && crate::proto::DPI_SCALE_STEPS.contains(&dpi)
 }
 
+static REQUESTED_DPI: LazyLock<Mutex<HashMap<String, u16>>> = LazyLock::new(Mutex::default);
+
 pub fn reset_session_monitor_dpi() {
+    REQUESTED_DPI.lock().unwrap().clear();
     SESSION_MONITOR_DPI.lock().unwrap().clear();
 }
 
@@ -518,6 +529,8 @@ fn apply_toggle_remember_monitor_dpi(
     next_on: bool,
 ) {
     pref.remember_monitor_dpi = next_on;
+    if !next_on { pref.pending_match_dpi = 0; }
+    if !next_on { pref.pending_match_dpi = 0; }
     if next_on {
         for (id, &dpi) in sess.iter() {
             if dpi != 0 {
@@ -551,21 +564,35 @@ pub fn toggle_remember_monitor_dpi() -> bool {
 
 pub fn set_monitor_dpi(monitor_id: String, dpi_percent: u16) {
     if !input() { return; }
-    let mirrored = {
+    let (current, mirrored) = {
         let (idx, list) = &*MONITORS.lock().unwrap();
         let Some(m) = list.get(*idx).filter(|m| m.id == monitor_id) else { return };
         if dpi_percent != 0 && !supports_dpi(m, dpi_percent) { return; }
-        m.dpi_min_percent == 0
+        (m.dpi_percent, m.dpi_min_percent == 0)
     };
+    let mut pending = REQUESTED_DPI.lock().unwrap();
+    pending.remove(&monitor_id);
+    if dpi_percent == 0 || dpi_percent == current {
+        remember_confirmed_dpi(&monitor_id, dpi_percent);
+    } else {
+        pending.insert(monitor_id.clone(), dpi_percent);
+    }
+    if !mirrored && !try_send_ctrl(Msg::SetMonitorDpi { monitor_id: monitor_id.clone(), dpi_percent }) {
+        pending.remove(&monitor_id);
+    }
+}
+
+fn remember_confirmed_dpi(id: &str, dpi: u16) {
     let Some(dev) = crate::quality::current_device_id() else { return };
     let mut sess = SESSION_MONITOR_DPI.lock().unwrap();
+    let mut memory = VDISP_MEMORY.lock().unwrap();
     crate::quality::save_vdisp_pref(&dev, |p| {
-        apply_set_monitor_dpi(&mut sess, p, &monitor_id, dpi_percent);
+        p.pending_match_dpi = 0;
+        apply_set_monitor_dpi(&mut sess, p, id, dpi);
+        if p.remember_vdisplays && p.remember_monitor_dpi {
+            rc_viewer::display_memory::apply_confirmed_dpi(&mut memory.owned, &mut p.remembered_vdisplays, id, dpi);
+        }
     });
-    drop(sess);
-    if dpi_percent != 0 || !mirrored {
-        send_ctrl(Msg::SetMonitorDpi { monitor_id, dpi_percent });
-    }
 }
 
 #[cfg(test)]
@@ -639,12 +666,55 @@ mod dpi_tests {
     }
 }
 
-// Things the Mac viewer does not do, so it never asks for them in its hello
-// (`view.rs`): virtual display memory, lock-key sync, pop-out windows.
+use crate::proto::{VdisplayMemoryEvent, VdisplayMemoryEntry};
 
-pub fn on_vdisplay_memory(_event: crate::proto::VdisplayMemoryEvent) {}
+#[derive(Default)]
+struct VdisplayMemoryState {
+    supported: bool,
+    owned: Vec<VdisplayMemoryEntry>,
+}
 
-pub fn reset_vdisplay_memory() {}
+static VDISP_MEMORY: LazyLock<Mutex<VdisplayMemoryState>> = LazyLock::new(Mutex::default);
+
+pub fn vdisplay_memory_supported() -> bool {
+    VDISP_MEMORY.lock().unwrap().supported
+}
+
+use rc_viewer::display_memory::{apply_toggle_remember_vdisplays, apply_vdisplay_memory_event};
+
+pub fn on_vdisplay_memory(event: VdisplayMemoryEvent) {
+    let mut g = VDISP_MEMORY.lock().unwrap();
+    if matches!(event, VdisplayMemoryEvent::Snapshot(_)) {
+        g.supported = true;
+    }
+    let remember_on = crate::quality::remember_vdisplays();
+    let mut remembered = crate::quality::remembered_vdisplays();
+    if apply_vdisplay_memory_event(&mut g.owned, &mut remembered, remember_on, event) {
+        crate::quality::set_remembered_vdisplays(remembered);
+    }
+    drop(g);
+    crate::toolbar::refresh();
+}
+
+pub fn reset_vdisplay_memory() {
+    let mut g = VDISP_MEMORY.lock().unwrap();
+    g.supported = false;
+    g.owned.clear();
+}
+
+pub fn toggle_remember_vdisplays() -> bool {
+    let mut g = VDISP_MEMORY.lock().unwrap();
+    let next_on = !crate::quality::remember_vdisplays();
+    if next_on && !g.supported {
+        return false;
+    }
+    let mut remembered = Vec::new();
+    apply_toggle_remember_vdisplays(&mut g.owned, &mut remembered, next_on);
+    crate::quality::set_remember_vdisplays(next_on, next_on.then_some(remembered));
+    drop(g);
+    crate::toolbar::refresh();
+    next_on
+}
 
 pub fn lock_keys_enabled() -> bool {
     false

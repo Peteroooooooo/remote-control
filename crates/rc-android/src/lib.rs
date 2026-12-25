@@ -931,22 +931,26 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeConnect(
     screen_w: jint,
     screen_h: jint,
     screen_hz: jint,
+    density_dpi: jint,
     session_token: jlong,
 ) -> jstring {
     let id = jstr(&mut env, id_hex);
     let res = match get_engine() {
-        Some(eng) => eng.connect_with_watch_windows_token(
-            &id,
-            fit_w.clamp(0, u16::MAX as i32) as u16,
-            fit_h.clamp(0, u16::MAX as i32) as u16,
-            fps.clamp(0, 120) as u8,
-            relay_only != 0,
-            screen_w.clamp(0, u16::MAX as i32) as u16,
-            screen_h.clamp(0, u16::MAX as i32) as u16,
-            screen_hz.clamp(0, u16::MAX as i32) as u16,
-            rc_proto::proto::WIN_WATCH_FULL,
-            session_token as u64,
-        ),
+        Some(eng) => {
+            eng.set_android_density(density_dpi.clamp(0, u16::MAX as i32) as u16);
+            eng.connect_with_watch_windows_token(
+                &id,
+                fit_w.clamp(0, u16::MAX as i32) as u16,
+                fit_h.clamp(0, u16::MAX as i32) as u16,
+                fps.clamp(0, 120) as u8,
+                relay_only != 0,
+                screen_w.clamp(0, u16::MAX as i32) as u16,
+                screen_h.clamp(0, u16::MAX as i32) as u16,
+                screen_hz.clamp(0, u16::MAX as i32) as u16,
+                rc_proto::proto::WIN_WATCH_FULL,
+                session_token as u64,
+            )
+        }
         None => Err(anyhow::anyhow!("{}", rc_proto::i18n::tr("引擎尚未初始化", "Engine not initialized"))),
     };
     match res {
@@ -1072,6 +1076,20 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetMonito
 ) {
     if let (Some(eng), Ok(dpi)) = (get_engine(), u16::try_from(dpi)) {
         eng.set_monitor_dpi(jstr(&mut env, id), dpi);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeSetRememberVdisplays(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    id_hex: JString<'_>,
+    session_token: jlong,
+    enabled: jboolean,
+) {
+    let id = jstr(&mut env, id_hex);
+    if let Some(eng) = get_engine() {
+        eng.set_remember_vdisplays(&id, session_token as u64, enabled != 0);
     }
 }
 

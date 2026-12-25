@@ -55,7 +55,7 @@ mod control;
 #[cfg(windows)]
 mod decode;
 #[cfg(windows)]
-pub(crate) use decode::{ViewerGpuCache, warm_gpu_cache};
+pub(crate) use decode::ViewerGpuCache;
 mod session;
 mod stats;
 
@@ -601,6 +601,8 @@ struct DetachSpec {
 
 #[derive(Default)]
 pub(crate) struct ViewLocal {
+    #[cfg(win_mac_desktop)]
+    pub(crate) drops: crate::rcy::DropQueue,
     #[cfg(windows)]
     node: std::sync::OnceLock<crate::lobby::ViewerSource>,
     spec: std::sync::OnceLock<Arc<DetachSpec>>,
@@ -616,6 +618,38 @@ pub(crate) struct ViewLocal {
     pub(crate) terminal: std::sync::OnceLock<(EndpointId, String)>,
     #[cfg(windows)]
     pub(crate) report: std::sync::OnceLock<Arc<dyn Fn(ViewEvent) + Send + Sync>>,
+}
+
+#[cfg(win_mac_desktop)]
+pub(crate) fn viewer_proxy() -> impl FnOnce() -> Result<String> + Send + 'static {
+    viewer_request("term-proxy".into())
+}
+
+#[cfg(win_mac_desktop)]
+pub(crate) fn open_browser(peer: EndpointId, on_error: impl FnOnce(String) + Send + 'static) -> Result<()> {
+    let ask = viewer_request(format!("rcy-open-browser\t{peer}"));
+    std::thread::Builder::new().name("rcy-open-browser".into()).spawn(move || {
+        let result = ask();
+        if result.as_ref().is_ok_and(|r| r.starts_with("ok\t")) { return; }
+        let why = match result {
+            Ok(r) => r.trim_start_matches("err\t").to_string(),
+            Err(e) => format!("{e:#}"),
+        };
+        on_error(format!("{} · {why}", tr("请在大厅中选择已配对电脑", "Open a paired computer in the lobby")));
+    })?;
+    Ok(())
+}
+
+#[cfg(win_mac_desktop)]
+fn viewer_request(request: String) -> impl FnOnce() -> Result<String> + Send + 'static {
+    // Capture the instance on its UI thread, before hopping to the worker.
+    #[cfg(windows)]
+    let source = local().node.get().cloned();
+    move || {
+        #[cfg(windows)]
+        if let Some(source) = source { return source.local_reply(&request); }
+        crate::node::call_here(&request)
+    }
 }
 
 pub(crate) fn local() -> Arc<ViewLocal> {
@@ -1043,7 +1077,7 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
         }
     }))?;
     let state = window::WindowState::new(ctrl_tx, (1920, 1080), true, false);
-    crate::quality::start("preview-device", None, None);
+    crate::quality::start(&net::default_key_path(), "preview-device", None, None);
     crate::quality::connect(plain_tx.clone());
     crate::quality::set_streaming(
         (2560, 1440),

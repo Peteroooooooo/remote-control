@@ -211,6 +211,16 @@ define_class!(
             show();
         }
 
+        #[unsafe(method(toggleKvm:))]
+        fn toggle_kvm(&self, _sender: Option<&AnyObject>) {
+            crate::rcy::manager::toggle(crate::rcy::Scene::DormKvm);
+        }
+
+        #[unsafe(method(toggleSsh:))]
+        fn toggle_ssh(&self, _sender: Option<&AnyObject>) {
+            crate::rcy::manager::toggle(crate::rcy::Scene::WslSsh);
+        }
+
         #[unsafe(method(restoreWindows:))]
         fn restore_windows(&self, _sender: Option<&AnyObject>) {
             tell_host(Cmd::Restore);
@@ -232,12 +242,32 @@ impl Target {
 
 struct Item {
     status: Retained<NSMenuItem>,
-    _item: Retained<NSStatusItem>,
+    item: Retained<NSStatusItem>,
+    open: Retained<NSMenuItem>,
+    restore: Retained<NSMenuItem>,
+    quit: Retained<NSMenuItem>,
+    kvm: Retained<NSMenuItem>,
+    ssh: Retained<NSMenuItem>,
     _target: Retained<Target>,
 }
 
 thread_local! {
     static ITEM: RefCell<Option<Item>> = const { RefCell::new(None) };
+}
+
+impl Item {
+    fn refresh(&self, mtm: MainThreadMarker) {
+        let controls = crate::rcy::manager::controls();
+        let summary = NSString::from_str(&crate::rcy::scene_summary());
+        self.status.setTitle(&summary);
+        if let Some(button) = self.item.button(mtm) { button.setToolTip(Some(&summary)); }
+        self.open.setTitle(&NSString::from_str(tr("打开 Remote Control", "Open Remote Control")));
+        self.restore.setTitle(&NSString::from_str(tr("恢复最小化窗口", "Restore minimized windows")));
+        self.quit.setTitle(&NSString::from_str(tr("退出", "Quit")));
+        self.kvm.setTitle(&NSString::from_str(controls.kvm_action()));
+        self.ssh.setTitle(&NSString::from_str(controls.ssh_action()));
+        self.ssh.setEnabled(controls.has_wsl_peer);
+    }
 }
 
 /// Puts the item in the menu bar (main thread; once). Not in the preview.
@@ -262,12 +292,11 @@ pub(crate) fn install(mtm: MainThreadMarker) {
         button.setToolTip(Some(&NSString::from_str("Remote Control")));
     }
     let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Remote Control"));
+    menu.setAutoenablesItems(false);
     crate::rcy::on_scene_change(|| {
         dispatch2::DispatchQueue::main().exec_async(|| {
             ITEM.with_borrow(|item| {
-                if let Some(item) = item {
-                    item.status.setTitle(&NSString::from_str(&crate::rcy::scene_summary()));
-                }
+                if let Some(item) = item && let Some(mtm) = MainThreadMarker::new() { item.refresh(mtm); }
             });
         });
     });
@@ -285,12 +314,22 @@ pub(crate) fn install(mtm: MainThreadMarker) {
         unsafe { it.setTarget(Some(&target)) };
         it
     };
-    menu.addItem(&entry(tr("打开 Remote Control", "Open Remote Control"), sel!(openLobby:), ""));
-    menu.addItem(&entry(tr("恢复最小化窗口", "Restore minimized windows"), sel!(restoreWindows:), ""));
+    let open = entry("", sel!(openLobby:), "");
+    let restore = entry("", sel!(restoreWindows:), "");
+    let quit = entry("", sel!(quitLobby:), "");
+    let kvm = entry("", sel!(toggleKvm:), "");
+    let ssh = entry("", sel!(toggleSsh:), "");
+    menu.addItem(&kvm);
+    menu.addItem(&ssh);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
-    menu.addItem(&entry(tr("退出", "Quit"), sel!(quitLobby:), ""));
+    menu.addItem(&open);
+    menu.addItem(&restore);
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    menu.addItem(&quit);
     item.setMenu(Some(&menu));
-    ITEM.with(|i| *i.borrow_mut() = Some(Item { status, _item: item, _target: target }));
+    let tray = Item { status, item, open, restore, quit, kvm, ssh, _target: target };
+    tray.refresh(mtm);
+    ITEM.with(|i| *i.borrow_mut() = Some(tray));
     if let Err(e) = set_boss_key(START_KEY.get().copied().flatten()) {
         crate::log!("lobby: global shortcut unavailable: {e:#}");
     }

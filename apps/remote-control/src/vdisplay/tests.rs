@@ -103,6 +103,7 @@ fn test_manager(displays: Vec<VirtualDisplayInfo>) -> VirtualDisplayManager {
                 persistent_replug_attempted: std::collections::HashSet::new(),
             }),
             on_change: Mutex::new(None),
+            on_driver_loss: Mutex::new(None),
             restore_cancelled: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             wake: Condvar::new(),
@@ -1076,6 +1077,29 @@ mod property_tests {
     }
 
     #[test]
+    fn consecutive_ping_failures_notify_without_holding_manager_locks() {
+        let hw = FakeHw::new_with_physicals(true);
+        let (mgr, dir) = make_fake_manager(hw, "driver-loss");
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = calls.clone();
+        let weak = Arc::downgrade(&mgr.inner);
+        mgr.on_driver_loss(Arc::new(move || {
+            let inner = weak.upgrade().unwrap();
+            assert!(inner.state.try_lock().is_ok());
+            assert!(inner.on_driver_loss.try_lock().is_ok());
+            count.fetch_add(1, Ordering::Relaxed);
+        }));
+        let mut n = 0;
+        for _ in 0..3 { mgr.observe_ping(&mut n, false); }
+        mgr.set_physical_privacy(true, "p1", "P1", DesiredSpec::default()).unwrap();
+        for ok in [false, false, true, false, false] { mgr.observe_ping(&mut n, ok); }
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        mgr.observe_ping(&mut n, false);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn r01_01_and_04_exit_privacy_failures_keep_snapshot_and_restore_uses_modes() {
         let hw = FakeHw::new_with_physicals(true);
         let (mgr, dir) = make_fake_manager(hw.clone(), "r01_01_04");
@@ -1084,11 +1108,14 @@ mod property_tests {
         assert!(mgr.is_physical_privacy_active());
         assert!(mgr.inner.state.lock().unwrap().desired.physical_snapshot.is_some());
 
-        // sudo_remove failure must NOT commit physical_privacy=false or drop physical_snapshot.
+        // Unplugging may fail after a driver crash. Still restore the physical snapshot.
         hw.st.lock().unwrap().fail_sudo_remove = true;
-        assert!(mgr.set_physical_privacy(false, "p1", "P1", DesiredSpec::default()).is_err());
-        assert!(mgr.is_physical_privacy_active());
-        assert!(mgr.inner.state.lock().unwrap().desired.physical_snapshot.is_some());
+        mgr.set_physical_privacy(false, "p1", "P1", DesiredSpec::default()).unwrap();
+        assert!(!mgr.is_physical_privacy_active());
+        assert!(mgr.has_active_physical_output());
+        assert!(!mgr.list().iter().any(|v| v.slot == 0));
+        hw.st.lock().unwrap().fail_sudo_remove = false;
+        mgr.set_physical_privacy(true, "p1", "P1", DesiredSpec::default()).unwrap();
 
         // CCD restore failure (locked desktop) after sudo_remove must also retain privacy+snapshot.
         {

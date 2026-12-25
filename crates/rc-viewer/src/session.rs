@@ -39,6 +39,7 @@ use rc_proto::{
         HINT_NO_DISPLAY, HINT_NONE, HINT_RDP, HINT_UAC, Msg, Quality, STREAM_AUDIO, STREAM_AUX,
         STREAM_CLIPBOARD, STREAM_KEYFRAME,
         THROTTLE_AWAY, VdisplayHello, WIN_WATCH_FULL,
+        CAN_VDISPLAY_MEMORY, MAX_REMEMBERED_VDISPLAYS, VdisplayMemoryEvent, VdisplaySpec,
     },
     reorder::Delivered,
 };
@@ -111,12 +112,34 @@ pub trait Callback: Send + Sync + 'static {
     );
 }
 
+pub struct VdisplayMemoryHook {
+    pub restore: Arc<dyn Fn() -> Vec<VdisplaySpec> + Send + Sync>,
+    /// None starts a new connection. Never clear the saved preferences here.
+    pub on_event: Arc<dyn Fn(Option<VdisplayMemoryEvent>) + Send + Sync>,
+}
+
 pub struct VdisplayHook {
+    pub memory: Option<VdisplayMemoryHook>,
     pub build_hello: Arc<dyn Fn() -> VdisplayHello + Send + Sync>,
     pub on_active_display_id: Arc<dyn Fn(&str) + Send + Sync>,
     pub on_monitors: Arc<dyn Fn(&[rc_proto::proto::MonitorDesc]) -> BTreeMap<String, u16> + Send + Sync>,
     pub on_vdisplay_error: Arc<dyn Fn() + Send + Sync>,
     pub save_monitor_dpi: Arc<dyn Fn(&str, u16) + Send + Sync>,
+}
+
+fn mobile_hello(
+    caps: u8, proof: String, quality: Quality, vdisplay: VdisplayHello,
+    memory: Option<&VdisplayMemoryHook>,
+) -> Msg {
+    if let Some(memory) = memory.filter(|_| !vdisplay.read_only) {
+        let mut restore_vdisplays = (memory.restore)();
+        restore_vdisplays.truncate(MAX_REMEMBERED_VDISPLAYS);
+        Msg::HelloWithVdisplayMemory {
+            caps: caps | CAN_VDISPLAY_MEMORY, proof, quality, vdisplay, restore_vdisplays,
+        }
+    } else {
+        Msg::Hello { caps, proof, quality, vdisplay }
+    }
 }
 
 pub struct AudioHook {
@@ -854,12 +877,11 @@ impl Peer {
         // Mark exactly what this Hello advertises. A fallback racing another dial
         // only restarts it if that dial still advertised HEVC.
         let hevc = if *self.can_hevc.borrow_and_update() { CAN_HEVC } else { 0 };
-        let hello = Msg::Hello {
-            caps: hevc | if cfg!(target_os = "android") { rc_proto::proto::CAN_RELATIVE_MOUSE } else { 0 },
-            proof: line.proof.clone(),
-            quality: vs.quality,
-            vdisplay,
-        };
+        let hello = mobile_hello(
+            hevc | if cfg!(target_os = "android") { rc_proto::proto::CAN_RELATIVE_MOUSE } else { 0 },
+            line.proof.clone(), vs.quality, vdisplay,
+            self.vdisplay.memory.as_ref().filter(|_| display_override.is_none()),
+        );
         if let Err(e) = send.write_all(&hello.encode()).await {
             let reason = conn.close_reason();
             conn.close(0u32.into(), b"");
@@ -1724,6 +1746,9 @@ async fn run_session(
     sync_viewer_lifecycle(&peer.throttle, &tasks.out_tx);
     let mut connected_notified = false;
     let mut seen_dpi = HashSet::new();
+    let memory = peer.vdisplay.memory.as_ref().filter(|_| display_override.is_none()).map(|h| h.on_event.clone());
+    if let Some(on_event) = &memory { on_event(None); }
+    let mut pending_dpi = BTreeMap::new();
     let mut dpi_ranges: BTreeMap<String, &'static [u16]> = BTreeMap::new();
     let mut fast_rtt = FastRtt::default();
     let mut last_fps: i32 = 0;
@@ -1807,7 +1832,13 @@ async fn run_session(
                 if let Msg::SetMonitorDpi { monitor_id, dpi_percent } = &msg {
                     let Some(steps) = dpi_ranges.get(monitor_id).copied() else { continue };
                     if *dpi_percent != 0 && !steps.contains(dpi_percent) { continue; }
-                    (peer.vdisplay.save_monitor_dpi)(monitor_id, *dpi_percent);
+                    if memory.is_some() && *dpi_percent != 0 {
+                        // A request can be rejected. Persist only the host's confirmation.
+                        pending_dpi.insert(monitor_id.clone(), *dpi_percent);
+                    } else {
+                        pending_dpi.remove(monitor_id);
+                        (peer.vdisplay.save_monitor_dpi)(monitor_id, *dpi_percent);
+                    }
                 }
                 let _ = tasks.out_tx.send(msg);
             }
@@ -2000,6 +2031,9 @@ async fn run_session(
                         cb.on_session_state(token, "connected", "");
                     }
                 }
+                Msg::VdisplayMemory(event) => {
+                    if let Some(on_event) = &memory { on_event(Some(event)); }
+                }
                 Msg::Monitors { list, current } => {
                     let active = list.get(current as usize).map(|m| m.id.as_str()).filter(|id| !id.is_empty());
                     let (awaiting_display, display_failed) = {
@@ -2024,6 +2058,10 @@ async fn run_session(
                         let steps = dpi_steps(m);
                         if m.id.is_empty() || steps.is_empty() { continue; }
                         dpi_ranges.insert(m.id.clone(), steps);
+                        if pending_dpi.get(&m.id) == Some(&m.dpi_percent) {
+                            pending_dpi.remove(&m.id);
+                            (peer.vdisplay.save_monitor_dpi)(&m.id, m.dpi_percent);
+                        }
                         if seen_dpi.insert(m.id.clone())
                             && let Some(&dpi) = remembered_dpi.get(&m.id)
                             && dpi != m.dpi_percent && steps.contains(&dpi)
@@ -2287,6 +2325,8 @@ async fn run_session(
         *ep_slot.lock().unwrap() = line.own_ep();
         seen_dpi.clear();
         dpi_ranges.clear();
+        pending_dpi.clear();
+        if let Some(on_event) = &memory { on_event(None); }
         fast_rtt.reset();
         last_emitted_rtt = 0;
         last_fps = 0;
@@ -2518,6 +2558,24 @@ fn cursor_to_rgba(img: &CursorImage) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn mobile_memory_requires_a_writable_supported_viewer_and_bounds_the_hello() {
+        let spec = VdisplaySpec { width: 2160, height: 1080, hz: 90, dpi_percent: 225 };
+        let memory = VdisplayMemoryHook {
+            restore: Arc::new(move || vec![spec; MAX_REMEMBERED_VDISPLAYS + 1]),
+            on_event: Arc::new(|_| {}),
+        };
+        let make = |read_only, hook| {
+            let frame = mobile_hello(CAN_HEVC, "proof".into(), Quality::default(),
+                VdisplayHello { read_only, ..Default::default() }, hook).encode();
+            Msg::decode(&frame[4..]).unwrap()
+        };
+        assert!(matches!(make(false, Some(&memory)), Msg::HelloWithVdisplayMemory { caps, restore_vdisplays, .. }
+            if caps == CAN_HEVC | CAN_VDISPLAY_MEMORY && restore_vdisplays == vec![spec; MAX_REMEMBERED_VDISPLAYS]));
+        assert!(matches!(make(true, Some(&memory)), Msg::Hello { .. }));
+        assert!(matches!(make(false, None), Msg::Hello { .. }));
+    }
+
     fn test_net_hook() -> NetHook {
         NetHook {
             create_session_endpoint: Arc::new(|secret, _own, _extra, relay_only, _proof| {
@@ -2602,6 +2660,7 @@ mod tests {
             })),
             lobby,
             vdisplay: VdisplayHook {
+                memory: None,
                 build_hello: Arc::new(VdisplayHello::default),
                 on_active_display_id: Arc::new(|_| {}),
                 on_monitors: Arc::new(|_| BTreeMap::new()),
@@ -2662,6 +2721,7 @@ mod tests {
             target: host.id(),
             candidates: Arc::new(move || (vec![host_addr], Vec::new(), Vec::new())),
             vdisplay: VdisplayHook {
+                memory: None,
                 build_hello: Arc::new(move || vdisplay_hello.clone()),
                 on_active_display_id: Arc::new(|_| {}),
                 on_monitors: Arc::new(|_| BTreeMap::new()),
@@ -3223,6 +3283,7 @@ mod tests {
             })),
             lobby,
             vdisplay: VdisplayHook {
+                memory: None,
                 build_hello: Arc::new(VdisplayHello::default),
                 on_active_display_id: Arc::new(|_| {}),
                 on_monitors: Arc::new(|_| BTreeMap::new()),

@@ -270,15 +270,16 @@ fn screen_of(m: HMONITOR) -> Screen {
 }
 
 /// The saved choice for `device` (before connecting: its 线路).
-pub fn saved(device: &str) -> Choice {
-    load(&path(), device).unwrap_or_default()
+#[cfg(windows)]
+pub fn saved(key: &std::path::Path, device: &str) -> Choice {
+    load(&crate::store::data_dir(key).join("quality.txt"), device).unwrap_or_default()
 }
 
 /// The session with `device` starts: its saved choice, or the command
 /// line's frame rate and bitrate (not saved). Before the window exists the
 /// screen is the one under the pointer.
-pub fn start(device: &str, fps: Option<u8>, mbps: Option<f64>) {
-    let session = QualitySession::new(device, fps, mbps);
+pub fn start(key: &std::path::Path, device: &str, fps: Option<u8>, mbps: Option<f64>) {
+    let session = QualitySession::for_profile(key, device, fps, mbps);
     *PRIMARY.write().unwrap() = session;
 }
 
@@ -345,7 +346,7 @@ pub fn follow_vdisplay_spec() -> VdisplaySpec {
     current().follow_vdisplay_spec()
 }
 
-/// Per-host virtual display preferences saved on the Windows controller.
+/// Per-host virtual display preferences in the active controller profile.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VdisplayPref {
     pub last_display_id: String,
@@ -361,6 +362,8 @@ pub struct VdisplayPref {
     pub remembered_vdisplays: Vec<VdisplaySpec>,
     pub monitor_dpi: BTreeMap<String, u16>,
     pub remember_monitor_dpi: bool,
+    /// Seed only the first active physical output, after a writable Hello.
+    pub pending_match_dpi: u16,
 }
 
 impl Default for VdisplayPref {
@@ -379,6 +382,7 @@ impl Default for VdisplayPref {
             remembered_vdisplays: Vec::new(),
             monitor_dpi: BTreeMap::new(),
             remember_monitor_dpi: false,
+            pending_match_dpi: 0,
         }
     }
 }
@@ -450,7 +454,7 @@ fn format_vdisp_pref_line(device: &str, p: &VdisplayPref) -> String {
     let remembered = format_remembered_vdisplays(&p.remembered_vdisplays);
     let dpi = serde_json::to_string(&p.monitor_dpi).expect("string keys and integer values");
     format!(
-        "{device}\t{clean_id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{remembered}\t{dpi}\t{}\t{}",
+        "{device}\t{clean_id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{remembered}\t{dpi}\t{}\t{}\t{}",
         p.has_auto as u8,
         p.auto_mode as u8,
         p.custom_w,
@@ -461,6 +465,7 @@ fn format_vdisp_pref_line(device: &str, p: &VdisplayPref) -> String {
         p.remember_vdisplays as u8,
         p.remember_monitor_dpi as u8,
         p.privacy_overlay as u8,
+        p.pending_match_dpi,
     )
 }
 
@@ -489,6 +494,7 @@ fn parse_vdisp_pref_line(line: &str) -> Option<(&str, VdisplayPref)> {
             monitor_dpi: f.get(11).and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default(),
             remember_monitor_dpi: f.get(12).is_some_and(|s| *s == "1"),
             privacy_overlay: f.get(13).is_none_or(|s| *s != "0"),
+            pending_match_dpi: f.get(14).and_then(|s| s.parse().ok()).unwrap_or(0),
         },
     ))
 }
@@ -572,28 +578,34 @@ fn vdisplay_hello_mode(pref: &VdisplayPref) -> u8 {
 
 pub fn build_vdisp_hello(device: &str, read_only: bool) -> VdisplayHello {
     let pref = vdisp_pref(device);
+    #[cfg(win_mac_desktop)]
+    let mut pref = pref;
     let follow = follow_vdisplay_spec();
+    #[cfg(win_mac_desktop)]
+    if !read_only && vdisplay_hello_mode(&pref) == 0
+        && crate::rcy::Config::load(&current().prefs).is_ok_and(|cfg| cfg.match_display)
+    {
+        save_vdisp_pref(device, |p| {
+            if vdisplay_hello_mode(p) == 0 {
+                p.has_auto = true;
+                p.auto_mode = true;
+                p.remember_monitor_dpi = true;
+                p.remember_vdisplays = true;
+                p.custom_w = follow.width;
+                p.custom_h = follow.height;
+                p.custom_hz = follow.hz;
+                if p.monitor_dpi.is_empty() { p.pending_match_dpi = follow.dpi_percent; }
+            }
+            pref = p.clone();
+        });
+    }
     let custom = VdisplaySpec {
         width: pref.custom_w,
         height: pref.custom_h,
         hz: pref.custom_hz,
         dpi_percent: follow.dpi_percent,
     };
-    let mut auto_mode = vdisplay_hello_mode(&pref);
-    #[cfg(win_mac_desktop)]
-    if auto_mode == 0 && !read_only && crate::rcy::Config::load(&crate::net::default_key_path())
-        .is_ok_and(|cfg| cfg.match_display) {
-        save_vdisp_pref(device, |p| {
-            p.has_auto = true;
-            p.auto_mode = true;
-            p.remember_monitor_dpi = true;
-            p.remember_vdisplays = true;
-            p.custom_w = follow.width;
-            p.custom_h = follow.height;
-            p.custom_hz = follow.hz;
-        });
-        auto_mode = 1;
-    }
+    let auto_mode = vdisplay_hello_mode(&pref);
     VdisplayHello {
         auto_spec: follow,
         auto_mode,
@@ -733,8 +745,8 @@ pub fn host_mac() -> bool {
 }
 
 impl QualitySession {
-    pub fn new(device: &str, fps: Option<u8>, mbps: Option<f64>) -> std::sync::Arc<Self> {
-        Self::at(path(), device, fps, mbps)
+    pub(crate) fn for_profile(key: &std::path::Path, device: &str, fps: Option<u8>, mbps: Option<f64>) -> std::sync::Arc<Self> {
+        Self::at(crate::store::data_dir(key).join("quality.txt"), device, fps, mbps)
     }
 
     pub(crate) fn at(prefs: PathBuf, device: &str, fps: Option<u8>, mbps: Option<f64>) -> std::sync::Arc<Self> {
@@ -1011,6 +1023,21 @@ mod tests {
         assert_eq!(vdisplay_hello_mode(&VdisplayPref { has_auto: true, ..p }), 2);
     }
 
+    #[cfg(not(feature = "preview"))]
+    #[test]
+    fn display_preferences_do_not_cross_profiles_or_devices() {
+        let dir = std::env::temp_dir().join(format!("rc-display-{}", iroh::SecretKey::generate().public()));
+        std::fs::create_dir_all(dir.join("second")).unwrap();
+        let key = dir.join("device.key");
+        let first = QualitySession::for_profile(&key, "a", None, None);
+        first.update_display_pref(|p| p.pending_match_dpi = 175);
+        assert_eq!(QualitySession::for_profile(&key, "a", None, None).display_pref().pending_match_dpi, 175);
+        assert_eq!(QualitySession::for_profile(&key, "b", None, None).display_pref().pending_match_dpi, 0);
+        let second = QualitySession::for_profile(&dir.join("second/device.key"), "a", None, None);
+        assert_eq!(second.display_pref().pending_match_dpi, 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn vdisp_pref_remember_round_trip_and_legacy_compat() {
         for legacy in [
@@ -1037,6 +1064,7 @@ mod tests {
             remembered_vdisplays: specs.clone(),
             monitor_dpi: BTreeMap::from([("panel\\with\ttab".into(), 225)]),
             remember_monitor_dpi: true,
+            pending_match_dpi: 175,
             ..Default::default()
         };
         let line = format_vdisp_pref_line("peer", &pref);

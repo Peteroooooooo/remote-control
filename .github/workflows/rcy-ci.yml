@@ -4,7 +4,6 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
   workflow_dispatch:
     inputs:
       target:
@@ -41,11 +40,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked -p rc-ident -p rc-proto -p rc-stream
+      - run: cargo test --locked -p rc-mobile -p rc-viewer --lib
       - run: cargo check --locked -p remote-control --no-default-features
       - run: cargo test --locked -p remote-control --no-default-features
 
   windows:
-    if: github.event_name == 'workflow_dispatch' && (inputs.target == 'pc' || inputs.target == 'all')
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'pc' || inputs.target == 'all'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -58,9 +58,11 @@ jobs:
       - name: Test desktop and display regressions
         run: |
           cargo test --locked -p remote-control --bin remote-control -- \
-            update::tests rcy:: term::protocol term::wsl term::kvm files::sync files::browser privacy::tests vdisplay::tests \
+            release:: update::tests rcy:: term::protocol term::wsl term::kvm files::sync files::browser privacy::tests vdisplay::tests \
             privacy::watchdog_tests term::client::tests term_proc::tests::win32_command_line \
-            term_proc::tests::checked_output clipsync::tests
+            term_proc::tests::checked_output clipsync::tests keys::tests clipboard::tests \
+            window::input::tests::decode_vk_packet window::proc::ime_result window::displays::tests::vdisplay_memory \
+            sessions::desktop_drop node::hosting::kvm_requires node::request::generation_snapshot quality::tests view::control::tests::monitor_dpi
       - name: Build unsigned executable
         run: cargo build --locked -p remote-control ${{ inputs.profile == 'release' && '--release' || '' }}
       - name: Smoke test Windows CLI
@@ -69,15 +71,18 @@ jobs:
           "$bin" --version
           "$bin" sync --help
           "$bin" kvm --help
+          "$bin" rcy-config --help
+          "$bin" wsl-tunnel --help
           "$bin" wsl-ssh-config laptop
       - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
         with:
           name: rcy-windows-x86_64-${{ env.PROFILE }}-unsigned
           path: target/${{ env.PROFILE }}/remote-control.exe
           if-no-files-found: error
 
   macos:
-    if: github.event_name == 'workflow_dispatch' && (inputs.target == 'macos' || inputs.target == 'all')
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'macos' || inputs.target == 'all'
     runs-on: macos-15
     env:
       CARGO_BUILD_TARGET: aarch64-apple-darwin
@@ -94,8 +99,9 @@ jobs:
       - name: Test desktop regressions
         run: |
           cargo test --locked -p remote-control --bin remote-control -- \
-            update::tests rcy:: term::protocol term::wsl term::kvm files::sync files::browser \
-            term::client::tests clipsync::tests
+            release:: update::tests rcy:: term::protocol term::wsl term::kvm files::sync files::browser \
+            term::client::tests clipsync::tests keys::tests clipboard::tests window::dpi_tests inject::tests::terminal_interrupt \
+            sessions::desktop_drop node::hosting::kvm_requires node::request::generation_snapshot quality::tests view::control::tests::monitor_dpi
       - name: Build arm64 executable
         run: cargo build --locked -p remote-control ${{ inputs.profile == 'release' && '--release' || '' }}
       - name: Bundle with ad hoc signing and smoke test macOS CLI
@@ -109,9 +115,12 @@ jobs:
           "$bin" --version
           "$bin" sync --help
           "$bin" kvm --help
+          "$bin" rcy-config --help
+          "$bin" wsl-tunnel --help
           "$bin" wsl-ssh-config laptop
           ditto -c -k --keepParent "$app" "target/rcy-macos-arm64-$PROFILE-unsigned.zip"
       - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
         with:
           name: rcy-macos-arm64-${{ env.PROFILE }}-unsigned
           path: target/rcy-macos-arm64-${{ env.PROFILE }}-unsigned.zip
@@ -140,6 +149,10 @@ jobs:
           (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "ndk;$NDK_VERSION" > /dev/null
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
           cargo install cargo-ndk --locked --version 4.1.2
+      - name: Use workspace version for Android builds
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "rc-android") | .version')
+          echo "RC_BUILD_VERSION=$version" >> "$GITHUB_ENV"
       - name: Build arm64 JNI library
         run: |
           jni=apps/rc-android/app/src/main/jniLibs
@@ -149,7 +162,25 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.11.1"
-      - run: gradle --no-daemon -p apps/rc-android :app:testDebugUnitTest
+      - name: Test Android and report JUnit counts
+        run: |
+          gradle --no-daemon -p apps/rc-android :app:testDebugUnitTest
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          reports = Path("apps/rc-android/app/build/test-results/testDebugUnitTest")
+          suites = [ET.parse(path).getroot() for path in reports.glob("TEST-*.xml")]
+          def total(attr):
+              return sum(int(suite.get(attr, "0")) for suite in suites)
+
+          skipped = total("skipped")
+          failed = total("failures") + total("errors")
+          passed = total("tests") - failed - skipped
+          print(f"Android JUnit: {passed} passed, {failed} failed, {skipped} skipped")
+          if passed <= 0 or failed:
+              raise SystemExit("Expected passing Android unit tests in the Gradle XML reports")
+          PY
       - run: gradle --no-daemon -p apps/rc-android :app:assembleDebug
       - uses: actions/upload-artifact@v4
         with:

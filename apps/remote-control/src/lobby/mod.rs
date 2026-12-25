@@ -290,7 +290,10 @@ pub fn run(a: LobbyArgs) -> Result<()> {
     let view_args = a.view_args.map(|s| s.split_whitespace().map(String::from).collect()).unwrap_or_default();
     let b = backend::Backend::start(key.clone(), view_args, !a.no_lan, !hidden, a.own_node)?;
     #[cfg(win_mac_desktop)]
-    if !backend::PREVIEW { crate::rcy::autostart(&key); }
+    let scenes = if backend::PREVIEW { None } else {
+        crate::rcy::manager::SceneManager::start(key.clone(), b.scene_query())
+            .inspect_err(|e| crate::log!("rcY scene manager: {e:#}")).ok()
+    };
     #[cfg(win_mac_desktop)]
     if let Some(receipt) = deploy_outcome.and_then(|o| o.after_elevation) {
         b.service_after_deploy(receipt);
@@ -305,9 +308,15 @@ pub fn run(a: LobbyArgs) -> Result<()> {
         // Closing the window (or Windows ending the session) ends the
         // sessions this computer hosts, with a reason.
         let b = b.clone();
+        #[cfg(win_mac_desktop)]
+        let scenes = scenes.clone();
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
             let code = rt.block_on(crate::goaway::wait());
+            #[cfg(win_mac_desktop)]
+            if let Some(scenes) = scenes { scenes.stop(); }
+            #[cfg(win_mac_desktop)]
+            crate::files::sync::shutdown();
             b.flush_undoables();
             b.goodbye(code);
             crate::goaway::done();
@@ -315,6 +324,10 @@ pub fn run(a: LobbyArgs) -> Result<()> {
         });
     }
     let r = ui::run(b.clone(), hidden);
+    #[cfg(win_mac_desktop)]
+    if let Some(scenes) = scenes { scenes.stop(); }
+    #[cfg(win_mac_desktop)]
+    crate::files::sync::shutdown();
     b.flush_undoables();
     b.goodbye(net::CLOSE_STOPPED);
     r

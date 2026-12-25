@@ -48,6 +48,7 @@ mod input;
 mod notice;
 mod placement;
 mod proc;
+pub(crate) use proc::browse_files;
 
 #[allow(unused_imports)]
 pub use cursor_state::{
@@ -215,6 +216,8 @@ struct ViewerProfile {
     identity: OnceLock<(usize, std::path::PathBuf)>,
     hotkeys: RwLock<crate::hotkeys::Hotkeys>,
     boss_available: AtomicBool,
+    // Default false means capture is on, even before the first profile read.
+    local_ime: AtomicBool,
 }
 pub(crate) struct WindowUi {
     pub(crate) boss_show: Cell<Option<(SHOW_WINDOW_CMD, bool)>>,
@@ -249,10 +252,45 @@ pub(crate) fn boss_available() -> bool {
     current_instance().profile.boss_available.load(Ordering::Relaxed)
 }
 
+pub(crate) fn capture_system_keys() -> bool {
+    !current_instance().profile.local_ime.load(Ordering::Acquire)
+}
+
+pub(crate) fn toggle_system_capture() {
+    let win = current_instance();
+    let Some((hash, path)) = win.profile.identity.get() else { return };
+    match crate::rcy::Config::update(path, |cfg| cfg.capture_system_keys = !cfg.capture_system_keys) {
+        Ok(cfg) => {
+            // Reinstall the hook after the no-activate menu releases its borrow.
+            let msg = hotkey_win::wm_reload_hotkeys();
+            if msg != 0 {
+                for h in hotkey_win::enum_session_windows(*hash) {
+                    unsafe { let _ = PostMessageW(Some(h), msg, WPARAM(0), LPARAM(*hash as isize)); }
+                }
+            }
+            let label = if cfg.capture_system_keys {
+                crate::i18n::tr("捕获系统快捷键", "Capturing system shortcuts")
+            } else {
+                crate::i18n::tr("已切换到本机输入法", "Using local IME")
+            };
+            notice::show("rcY", label, Duration::from_secs(3));
+        }
+        Err(e) => notice::show("rcY", &format!("{e:#}"), Duration::from_secs(5)),
+    }
+}
+
 fn reload_hotkeys() {
     refresh_boss_available();
     let win = current_instance();
     if let Some((_, path)) = win.profile.identity.get() {
+        let local = match crate::rcy::Config::load(path) {
+            Ok(cfg) => !cfg.capture_system_keys,
+            Err(e) => {
+                crate::log!("rcY shortcuts: {e:#}, restoring system key capture");
+                false
+            }
+        };
+        win.profile.local_ime.store(local, Ordering::Release);
         let next = match crate::store::Settings::load_read_only(path) {
             Ok(settings) => settings.hotkeys,
             Err(e) => { crate::log!("viewer hotkeys: {e:#}"); return; }

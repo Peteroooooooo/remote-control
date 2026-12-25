@@ -3,6 +3,11 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+#[cfg(win_mac_desktop)]
+pub(crate) mod scenes;
+#[cfg(win_mac_desktop)]
+pub(crate) mod manager;
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, clap::ValueEnum)]
 pub enum Edge {
     Left,
@@ -12,12 +17,12 @@ pub enum Edge {
     Bottom,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[cfg_attr(test, derive(PartialEq))]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub kvm_auto_peer: String,
     pub wsl_tunnel_peer: String,
+    pub wsl_tunnel_enabled: bool,
     pub wsl_listen: std::net::SocketAddr,
     pub wsl_ssh_enabled: bool,
     pub wsl_distro: String,
@@ -26,6 +31,7 @@ pub struct Config {
     pub wsl_dedicated: bool,
     pub clipboard_mib: usize,
     pub smart_mac_keys: bool,
+    pub smart_windows_keys: bool,
     pub capture_system_keys: bool,
     #[serde(default = "default_drop_dir")]
     pub drop_target_dir: String,
@@ -48,6 +54,8 @@ impl Default for Config {
         Self {
             kvm_auto_peer: String::new(),
             wsl_tunnel_peer: String::new(),
+            // Preserve auto-start for old profiles that already selected a peer.
+            wsl_tunnel_enabled: true,
             wsl_listen: ([127, 0, 0, 1], 2222).into(),
             wsl_ssh_enabled: false,
             wsl_distro: "Ubuntu".into(),
@@ -56,6 +64,7 @@ impl Default for Config {
             wsl_dedicated: false,
             clipboard_mib: 64,
             smart_mac_keys: false,
+            smart_windows_keys: false,
             capture_system_keys: true,
             match_display: false,
             dorm_ssids: vec![],
@@ -86,7 +95,15 @@ impl Config {
             matches!(self.drop_target_dir.as_str(), "Downloads" | "Desktop"),
             "drop target must be Downloads or Desktop"
         );
-        ensure!(self.wsl_listen.ip().is_loopback(), "local SSH forwarding requires loopback");
+        ensure!(self.wsl_listen.ip().is_loopback() && self.wsl_listen.port() != 0,
+            "local SSH forwarding requires loopback and a nonzero port");
+        ensure!(self.dorm_ssids.len() <= 32 && self.dorm_ssids.iter().all(|s| !s.is_empty()
+            && s.len() <= 32 && !s.chars().any(char::is_control)), "invalid SSID (expected 1–32 UTF-8 bytes)");
+        ensure!(self.dorm_gateway_macs.len() <= 32 && self.dorm_gateway_macs.iter().all(|mac| {
+            let mac = mac.replace('-', ":");
+            mac.len() == 17 && mac != "00:00:00:00:00:00"
+                && mac.split(':').all(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        }), "invalid gateway MAC (expected 01:23:45:67:89:ab)");
         for id in [&self.kvm_auto_peer, &self.wsl_tunnel_peer] {
             ensure!(id.is_empty() || id.parse::<iroh::EndpointId>().is_ok(), "use the full paired device ID");
         }
@@ -99,8 +116,11 @@ impl Config {
         );
         Ok(())
     }
+    pub(crate) fn path(key: &Path) -> std::path::PathBuf {
+        crate::store::settings_path(key).with_file_name("rcy.json")
+    }
     pub fn load(key: &Path) -> Result<Self> {
-        let path = crate::store::settings_path(key).with_file_name("rcy.json");
+        let path = Self::path(key);
         let cfg: Self = match std::fs::read(path) {
             Ok(data) => serde_json::from_slice(&data)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
@@ -109,11 +129,69 @@ impl Config {
         cfg.validate()?;
         Ok(cfg)
     }
+    /// Serialize the read-modify-write with CLI, tray and viewer writers.
+    pub(crate) fn update(key: &Path, edit: impl FnOnce(&mut Self)) -> Result<Self> {
+        crate::store::with_file_lock(&Self::path(key), || {
+            let mut latest = Self::load(key)?;
+            edit(&mut latest);
+            latest.save(key)?;
+            Ok(latest)
+        })
+    }
+
+    #[cfg(any(test, win_mac_desktop))]
+    pub(crate) fn merge(&self, original: &Self, latest: &Self) -> Result<Self> {
+        let base = serde_json::to_value(original)?;
+        let changes = serde_json::to_value(self)?;
+        let mut merged = serde_json::to_value(latest)?;
+        for (key, value) in changes.as_object().expect("rcY config is an object") {
+            if value != &base[key] { merged[key] = value.clone(); }
+        }
+        Ok(serde_json::from_value(merged)?)
+    }
+
+    #[cfg(win_mac_desktop)]
+    pub(crate) fn save_changes(&self, key: &Path, original: &Self) -> Result<Self> {
+        crate::store::with_file_lock(&Self::path(key), || {
+            let merged = self.merge(original, &Self::load(key)?)?;
+            merged.save(key)?;
+            Ok(merged)
+        })
+    }
+
     pub(crate) fn save(&self, key: &Path) -> Result<()> {
         self.validate()?;
-        let path = crate::store::settings_path(key).with_file_name("rcy.json");
+        let path = Self::path(key);
         std::fs::create_dir_all(path.parent().unwrap())?;
         crate::store::write_atomic(&path, &serde_json::to_vec_pretty(self)?)
+    }
+}
+
+/// Cache only successfully parsed snapshots. A deletion restores defaults.
+#[cfg(win_mac_desktop)]
+#[derive(Default, Clone)]
+pub(crate) struct ConfigCache {
+    stamp: Option<Option<(std::time::SystemTime, u64)>>,
+}
+
+#[cfg(win_mac_desktop)]
+impl ConfigCache {
+    pub(crate) fn changed(&mut self, key: &Path) -> Result<Option<Config>> {
+        // A malformed or inaccessible file may stop the managed jobs. Even
+        // restoring the previous timestamp (or deleting the file) must recover.
+        let previous = self.stamp.take();
+        let stamp = match std::fs::metadata(Config::path(key)) {
+            Ok(m) => Some((m.modified()?, m.len())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        if previous == Some(stamp) {
+            self.stamp = previous;
+            return Ok(None);
+        }
+        let config = Config::load(key)?;
+        self.stamp = Some(stamp);
+        Ok(Some(config))
     }
 }
 
@@ -124,6 +202,9 @@ pub enum Kvm {
         device: String,
     },
     Status,
+    #[cfg(win_mac_desktop)]
+    /// Show visible SSIDs and cached physical gateway addresses without editing the allowlist.
+    Detect,
     Enable,
     Disable,
     Layout {
@@ -132,20 +213,116 @@ pub enum Kvm {
 }
 pub fn kvm(action: Kvm) -> Result<()> {
     let key = crate::net::default_key_path();
-    let mut cfg = Config::load(&key)?;
     match action {
         #[cfg(win_mac_desktop)]
-        Kvm::Connect { device } => return crate::term::kvm::connect(&device, cfg),
+        Kvm::Connect { device } => return crate::term::kvm::connect(&device, Config::load(&key)?),
+        #[cfg(win_mac_desktop)]
+        Kvm::Detect => {
+            let (ssids, gateways) = crate::term::kvm::detect();
+            println!("SSID: {}\nGateway MAC: {}", ssids.join(", "), gateways.join(", "));
+            #[cfg(target_os = "macos")]
+            if ssids.is_empty() { eprintln!("No Wi-Fi name available. Check Location Services for Remote Control or Terminal."); }
+            return Ok(());
+        }
+        Kvm::Status => return show(&Config::load(&key)?),
+        _ => {}
+    }
+    let cfg = Config::update(&key, |cfg| match action {
         Kvm::Enable => cfg.kvm_enabled = true,
         Kvm::Disable => cfg.kvm_enabled = false,
         Kvm::Layout { edge } => cfg.kvm_edge = edge,
-        Kvm::Status => return show(&cfg),
-    }
-    cfg.save(&key)?;
+        _ => unreachable!(),
+    })?;
     show(&cfg)
 }
+
+#[derive(clap::Args, Default)]
+pub struct Configure {
+    /// Replace the SSID allowlist. Repeat for multiple networks.
+    #[arg(long = "dorm-ssid", alias = "ssid", conflicts_with = "clear_ssids")]
+    ssids: Vec<String>,
+    #[arg(long)]
+    clear_ssids: bool,
+    /// Replace the physical gateway MAC allowlist. Repeat for multiple gateways.
+    #[arg(long = "dorm-gateway-mac", alias = "gateway-mac", conflicts_with = "clear_gateways")]
+    gateways: Vec<String>,
+    #[arg(long)]
+    clear_gateways: bool,
+    #[arg(long)]
+    kvm_rtt_ms: Option<f64>,
+    /// Full paired device ID. Use an empty string to clear the target.
+    #[arg(long)]
+    kvm_auto_peer: Option<String>,
+    #[arg(long)]
+    wsl_tunnel_peer: Option<String>,
+    #[arg(long)]
+    wsl_listen: Option<std::net::SocketAddr>,
+    #[arg(long, action = clap::ArgAction::Set)]
+    wsl_tunnel_enabled: Option<bool>,
+}
+
+impl Configure {
+    fn apply(self, cfg: &mut Config) {
+        if self.clear_ssids || !self.ssids.is_empty() { cfg.dorm_ssids = self.ssids; }
+        if self.clear_gateways || !self.gateways.is_empty() { cfg.dorm_gateway_macs = self.gateways; }
+        if let Some(v) = self.kvm_rtt_ms { cfg.kvm_rtt_ms = v; }
+        if let Some(v) = self.kvm_auto_peer { cfg.kvm_auto_peer = v; }
+        if let Some(v) = self.wsl_tunnel_peer { cfg.wsl_tunnel_peer = v; }
+        if let Some(v) = self.wsl_listen { cfg.wsl_listen = v; }
+        if let Some(v) = self.wsl_tunnel_enabled { cfg.wsl_tunnel_enabled = v; }
+    }
+
+    pub fn run(self) -> Result<()> {
+        let key = crate::net::default_key_path();
+        let cfg = Config::update(&key, |cfg| self.apply(cfg))?;
+        show(&cfg)
+    }
+}
+
 fn show(c: &Config) -> Result<()> {
     println!("KVM policy: enabled={}, edge={:?}, direct RTT < {} ms", c.kvm_enabled, c.kvm_edge, c.kvm_rtt_ms);
+    println!("SSID: {}\nGateway MAC: {}", c.dorm_ssids.join(", "), c.dorm_gateway_macs.join(", "));
+    println!("KVM peer: {}\nWSL listener: {} (enabled={}, peer={})", c.kvm_auto_peer,
+        c.wsl_listen, c.wsl_tunnel_enabled && !c.wsl_tunnel_peer.is_empty(), c.wsl_tunnel_peer);
+    #[cfg(win_mac_desktop)]
+    match scenes::query() {
+        Ok(report) => {
+            println!("{}", report.kvm.describe());
+            for peer in report.desktops { println!("Desktop: {peer}"); }
+        }
+        Err(_) => println!("KVM runtime unavailable (no compatible local node)"),
+    }
+    Ok(())
+}
+
+#[test]
+fn scene_options_validate_loopback_addresses_and_network_names() -> Result<()> {
+    let mut c = Config::default();
+    Configure {
+        ssids: vec!["校园 Wi-Fi".into()], gateways: vec!["12-34-56-78-9a-BC".into()],
+        wsl_listen: Some("[::1]:2200".parse()?), ..Default::default()
+    }.apply(&mut c);
+    c.validate()?;
+    for invalid in ["0.0.0.0:22", "127.0.0.1:0", "[::]:1"] {
+        assert!(Config { wsl_listen: invalid.parse()?, ..c.clone() }.validate().is_err());
+    }
+    for invalid in ["", "00:00:00:00:00:00", "11:22:33:44:55:gg", "ab-cd"] {
+        assert!(Config { dorm_gateway_macs: vec![invalid.into()], ..c.clone() }.validate().is_err());
+    }
+    for invalid in ["", "new\nline", &"a".repeat(33)] {
+        assert!(Config { dorm_ssids: vec![invalid.into()], ..c.clone() }.validate().is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn editor_keeps_unrelated_cli_changes() -> Result<()> {
+    let base = Config::default();
+    let cli = Config { kvm_enabled: true, ..base.clone() };
+    let editor = Config { clipboard_mib: 120, ..base.clone() };
+    let merged = editor.merge(&base, &cli)?;
+    assert!(merged.kvm_enabled);
+    assert_eq!(merged.clipboard_mib, 120);
     Ok(())
 }
 
@@ -212,6 +389,30 @@ pub(crate) struct DropReport {
 }
 
 #[cfg(win_mac_desktop)]
+type Upload = Box<dyn FnOnce() + Send>;
+
+/// One bounded FIFO per viewer. Dropping the viewer closes its queue.
+#[cfg(win_mac_desktop)]
+#[derive(Default)]
+pub(crate) struct DropQueue(std::sync::Mutex<Option<std::sync::mpsc::SyncSender<Upload>>>);
+
+#[cfg(win_mac_desktop)]
+impl DropQueue {
+    fn submit(&self, job: Upload) -> Result<()> {
+        let mut queue = self.0.lock().unwrap();
+        if queue.is_none() {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Upload>(8);
+            std::thread::Builder::new().name("rcy-drop".into()).spawn(move || {
+                while let Ok(job) = rx.recv() { job(); }
+            })?;
+            *queue = Some(tx);
+        }
+        queue.as_ref().unwrap().try_send(job)
+            .map_err(|_| anyhow::anyhow!("{}", crate::i18n::tr("上传队列已满", "Upload queue full")))
+    }
+}
+
+#[cfg(win_mac_desktop)]
 pub(crate) fn drop_files(
     peer: iroh::EndpointId,
     paths: Vec<std::path::PathBuf>,
@@ -222,68 +423,42 @@ pub(crate) fn drop_files(
     ensure!(!paths.is_empty() && paths.len() <= 128, "invalid drop count");
     let config = Config::load(key)?;
     let dir = format!("~/{}", config.drop_target_dir);
-    std::thread::Builder::new().name("rcy-drop".into()).spawn(crate::session_log::log_worker(move || {
+    let proxy = crate::view::viewer_proxy();
+    crate::view::local().drops.submit(Box::new(crate::session_log::log_worker(move || {
         let mut saved = Vec::new();
+        let mut failure = None;
         let total = paths.len();
         let run = || -> Result<()> {
-            let reply = crate::node::call("term-proxy")?;
+            let reply = proxy()?;
             let proxy = reply.strip_prefix("ok\t").ok_or_else(|| anyhow::anyhow!("terminal proxy unavailable"))?;
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
             for path in paths {
                 match rt.block_on(crate::files::browser::upload(proxy, peer, &dir, &path)) {
                     Ok(remote) => saved.push(remote),
-                    Err(e) => crate::log!("rcY: upload {} failed: {e:#}", path.display()),
+                    Err(e) => {
+                        let reason = format!("{} · {e:#}", path.display());
+                        crate::log!("rcY: upload failed: {reason}");
+                        failure.get_or_insert(reason);
+                    }
                 }
             }
             Ok(())
         };
         if let Err(e) = run() {
             crate::log!("rcY: upload failed: {e:#}");
+            failure = Some(format!("{e:#}"));
         }
         let message = if saved.len() == total {
             let target = if total == 1 { &saved[0] } else { &dir };
             format!("{} {total} · {target}", tr("上传完成", "Uploaded"))
         } else {
-            format!("{} {}/{total} · {dir}", tr("上传失败", "Failed uploads"), total - saved.len())
+            let reason = failure.unwrap_or_default().chars().take(256).collect::<String>();
+            format!("{} {}/{total} · {reason}", tr("上传失败", "Failed uploads"), total - saved.len())
         };
-        let copy = (config.drop_copy_remote_path && !saved.is_empty()).then(|| saved.join("\n"));
+        let copy = (config.drop_copy_remote_path && !saved.is_empty()
+            && saved.iter().all(|path| crate::files::browser::native_path(path))).then(|| saved.join("\n"));
         complete(DropReport { message, copy });
-    }))?;
-    Ok(())
-}
-
-#[cfg(win_mac_desktop)]
-pub fn autostart(key: &Path) {
-    if key != crate::net::default_key_path() {
-        return;
-    }
-    let Ok(c) = Config::load(key) else { return };
-    for (kvm, device) in [(true, c.kvm_auto_peer.clone()), (false, c.wsl_tunnel_peer.clone())] {
-        if device.is_empty() || (kvm && !c.kvm_enabled) {
-            continue;
-        }
-        let cfg = c.clone();
-        std::thread::spawn(move || {
-            // The lobby starts the node asynchronously. Retry only discovery,
-            // never an authorization decision or a failed remote connection.
-            for _ in 0..20 {
-                if crate::term::client::devices().is_ok_and(|peers| peers.iter().any(|p| p.0.to_string() == device)) {
-                    // Listeners and reconnect loops are idle until a session becomes active.
-                    let result = if kvm {
-                        crate::term::kvm::connect(&device, cfg)
-                    } else {
-                        crate::term::wsl::run(&device, Some(cfg.wsl_listen))
-                    };
-                    if let Err(e) = result {
-                        crate::log!("rcY startup: {e:#}");
-                    }
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(500));
-            }
-            crate::log!("rcY startup: paired device unavailable");
-        });
-    }
+    })))
 }
 
 /// PC set-1 input, after mapping the physical Command keys to Win and Control
@@ -307,8 +482,8 @@ impl SmartMacMapper {
     const CTRL: u16 = 0x1d;
 
     fn shortcut(scan: u16) -> bool {
-        // C V X Z A F S W T R L N P Y
-        matches!(scan, 0x2e | 0x2f | 0x2d | 0x2c | 0x1e | 0x21 | 0x1f | 0x11 | 0x14 | 0x13 | 0x26 | 0x31 | 0x19 | 0x15)
+        // C V X Z A F S W T R L N O P Y
+        matches!(scan, 0x2e | 0x2f | 0x2d | 0x2c | 0x1e | 0x21 | 0x1f | 0x11 | 0x14 | 0x13 | 0x26 | 0x31 | 0x18 | 0x19 | 0x15)
     }
 
     fn ctrl(&mut self, send: &mut impl FnMut(u16, bool)) {
@@ -390,7 +565,12 @@ impl SmartMacMapper {
             self.ctrl(&mut send);
             return;
         }
-        if self.command != 0 && self.control == 0 && self.other_modifiers == 0 && Self::shortcut(scan) {
+        // Shift is part of e.g. ⌘⇧Z. Keep Command deferred until the actual key.
+        if matches!(scan, 0x2a | 0x36) {
+            send(scan, true);
+            return;
+        }
+        if self.command != 0 && self.control == 0 && self.other_modifiers & 12 == 0 && Self::shortcut(scan) {
             self.used = true;
             if self.win_sent {
                 send(Self::WIN, false);
@@ -427,7 +607,7 @@ mod smart_mac_tests {
 
     #[test]
     fn command_c_and_all_listed_chords_borrow_left_control() {
-        for k in [C, 0x2f, 0x2d, 0x2c, 0x1e, 0x21, 0x1f, 0x11, 0x14, 0x13, 0x26, 0x31, 0x19, 0x15] {
+        for k in [C, 0x2f, 0x2d, 0x2c, 0x1e, 0x21, 0x1f, 0x11, 0x14, 0x13, 0x26, 0x31, 0x18, 0x19, 0x15] {
             assert_eq!(
                 events(&[(CMD, true), (k, true), (k, false), (CMD, false)]),
                 [(CTRL, true), (k, true), (k, false), (CTRL, false)]
@@ -462,8 +642,18 @@ mod smart_mac_tests {
             let chord = [(CMD, true), (k, true), (k, false), (CMD, false)];
             assert_eq!(events(&chord), chord);
         }
-        let shifted = [(CMD, true), (0x2a, true), (0x1f, true), (0x1f, false), (0x2a, false), (CMD, false)];
-        assert_eq!(events(&shifted), shifted);
+    }
+
+    #[test]
+    fn command_shift_shortcuts_keep_shift_and_borrow_ctrl() {
+        for shift in [0x2a, 0x36] {
+            for k in [0x2c, 0x21, 0x14, 0x1f, 0x31, 0x19] {
+                assert_eq!(
+                    events(&[(CMD, true), (shift, true), (k, true), (k, false), (shift, false), (CMD, false)]),
+                    [(shift, true), (CTRL, true), (k, true), (k, false), (CTRL, false), (shift, false)]
+                );
+            }
+        }
     }
 
     #[test]
@@ -583,6 +773,11 @@ impl RuntimeStatus {
         self.reported & (1 << scene as u8) != 0 || self.sessions[scene as usize] != 0
     }
 
+    #[cfg(win_mac_desktop)]
+    fn mask(&self) -> u8 {
+        self.sessions.iter().enumerate().fold(self.reported, |bits, (i, &n)| bits | (u8::from(n != 0) << i))
+    }
+
     fn summary(&self) -> String {
         use crate::i18n::tr;
         let mut labels = Vec::new();
@@ -608,6 +803,8 @@ impl RuntimeStatus {
 static STATUS: std::sync::Mutex<RuntimeStatus> = std::sync::Mutex::new(RuntimeStatus { reported: 0, sessions: [0; 4] });
 #[cfg(win_mac_desktop)]
 static ON_CHANGE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+#[cfg(win_mac_desktop)]
+pub(crate) static LOBBY: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
 
 #[cfg(win_mac_desktop)]
 pub(crate) fn on_scene_change(notify: fn()) {
@@ -616,7 +813,8 @@ pub(crate) fn on_scene_change(notify: fn()) {
 
 #[cfg(win_mac_desktop)]
 pub(crate) fn scene_summary() -> String {
-    STATUS.lock().unwrap().summary()
+    let reported = STATUS.lock().unwrap().mask() | scenes::remote_mask();
+    RuntimeStatus { reported, ..Default::default() }.summary()
 }
 
 #[cfg(all(test, win_mac_desktop))]
@@ -631,9 +829,16 @@ fn update_scene(scene: Scene, change: impl FnOnce(&mut RuntimeStatus)) {
     change(&mut state);
     let changed = before != state.active(scene);
     drop(state);
-    if changed && let Some(notify) = ON_CHANGE.get() {
+    if changed {
+        scenes::wake();
         notify();
     }
+}
+
+#[cfg(win_mac_desktop)]
+pub(crate) fn notify() {
+    if let Some(ctx) = LOBBY.get() { ctx.request_repaint(); }
+    if let Some(notify) = ON_CHANGE.get() { notify(); }
 }
 
 #[cfg(win_mac_desktop)]
@@ -690,6 +895,24 @@ fn concurrent_scenes_return_to_standby_only_when_all_end() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(win_mac_desktop)]
+    #[test]
+    fn deleting_a_broken_config_recovers_even_if_the_previous_snapshot_was_default() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("rcy-reload-{:x}", getrandom::u64().unwrap()));
+        let key = dir.join("device.key");
+        std::fs::create_dir(&dir)?;
+        let mut cache = ConfigCache::default();
+        assert_eq!(cache.changed(&key)?, Some(Config::default()));
+        assert_eq!(cache.changed(&key)?, None);
+        std::fs::write(Config::path(&key), "{")?;
+        assert!(cache.changed(&key).is_err());
+        std::fs::remove_file(Config::path(&key))?;
+        assert_eq!(cache.changed(&key)?, Some(Config::default()));
+        assert_eq!(cache.changed(&key)?, None);
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn config_loads_defaults_round_trips_settings_and_rejects_unknown_fields() {

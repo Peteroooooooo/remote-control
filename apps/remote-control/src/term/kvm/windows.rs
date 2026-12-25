@@ -1,9 +1,9 @@
 use super::*;
 use std::cell::Cell;
 use windows::Win32::{
-    Foundation::{LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
-    System::LibraryLoader::GetModuleHandleW,
+    System::{LibraryLoader::GetModuleHandleW, SystemInformation::GetTickCount, Threading::GetCurrentThreadId},
     UI::WindowsAndMessaging::*,
 };
 
@@ -26,49 +26,103 @@ pub(super) fn injector() -> crate::inject::Injector {
     crate::inject::Injector::new(virtual_bounds())
 }
 
-// Owned by the handoff thread, which balances its own ShowCursor count.
-pub(super) struct CursorGuard {
-    restore: Option<POINT>,
+#[derive(Default)]
+pub(super) struct Wake(std::sync::Mutex<Option<u32>>);
+
+impl Wake {
+    pub(super) fn stop(&self) {
+        if let Some(id) = *self.0.lock().unwrap() {
+            let _ = unsafe { PostThreadMessageW(id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        }
+    }
+}
+
+// PARKED and the warp both live on the hook's thread. A motion captured
+// before SetCursorPos completed must not be measured against the new origin.
+#[derive(Clone, Copy)]
+struct Parked { at: POINT, since: u32 }
+
+impl Parked {
+    fn motion(self, pt: POINT, time: u32) -> Option<(i32, i32)> {
+        if (time.wrapping_sub(self.since) as i32) <= 0 { return None; }
+        Some((pt.x.saturating_sub(self.at.x), pt.y.saturating_sub(self.at.y)))
+    }
+}
+
+thread_local! { static PARKED: Cell<Option<Parked>> = const { Cell::new(None) }; }
+const ENTER: u32 = WM_APP + 1;
+const LEAVE: u32 = WM_APP + 2;
+const RETURN_AT: u32 = WM_APP + 3;
+
+pub(super) fn post_cursor(request: &Handoff) -> Result<()> {
+    if STATE.get().is_null() { return Ok(()); }
+    let (msg, x, y) = match *request {
+        Handoff::Enter => (ENTER, 0, 0),
+        Handoff::Leave(None) => (LEAVE, 0, 0),
+        Handoff::Leave(Some((x, y))) => (RETURN_AT, x, y),
+    };
+    PARKED.set(None);
+    unsafe { PostThreadMessageW(GetCurrentThreadId(), msg, WPARAM(x as usize), LPARAM(y as isize))?; }
+    Ok(())
+}
+
+unsafe extern "system" fn park_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == WM_SETCURSOR {
+        unsafe { SetCursor(None); }
+        return LRESULT(1);
+    }
+    unsafe { DefWindowProcW(hwnd, msg, w, l) }
+}
+
+// A one-pixel non-activating window owns the cursor while input is remote.
+// Alpha 1 keeps it hit-testable. No system cursor or clip rectangle is changed.
+struct CursorGuard {
+    hwnd: HWND,
+    restore: POINT,
 }
 
 impl CursorGuard {
-    pub(super) fn enter() -> Self {
+    fn enter() -> Result<Self> {
+        use windows::core::{PCWSTR, w};
         unsafe {
-            let mut point = POINT::default();
-            let restore = GetCursorPos(&mut point).ok().map(|_| point);
-            let guard = Self { restore };
-            ShowCursor(false);
-            if let Some(point) = restore {
-                // Keep room for relative motion in every direction. The center
-                // of the virtual rectangle can fall in a gap between monitors.
-                let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
-                let mut info = MONITORINFO {
-                    cbSize: size_of::<MONITORINFO>() as u32,
-                    ..Default::default()
-                };
-                if GetMonitorInfoW(monitor, &mut info).as_bool() {
-                    let r = info.rcMonitor;
-                    let _ = SetCursorPos(r.left.midpoint(r.right), r.top.midpoint(r.bottom));
-                }
-            }
-            guard
-        }
-    }
-
-    pub(super) fn restore(mut self, position: Option<(i32, i32)>) {
-        if let Some((x, y)) = position {
-            self.restore = Some(POINT { x, y });
+            let mut restore = POINT::default();
+            GetCursorPos(&mut restore)?;
+            let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            GetMonitorInfoW(MonitorFromPoint(restore, MONITOR_DEFAULTTONEAREST), &mut info).ok()?;
+            let r = info.rcMonitor;
+            let at = POINT { x: r.left.midpoint(r.right), y: r.top.midpoint(r.bottom) };
+            let instance = GetModuleHandleW(None)?.into();
+            let class = w!("rcY.Kvm.Cursor");
+            static REGISTER: std::sync::Once = std::sync::Once::new();
+            REGISTER.call_once(|| {
+                RegisterClassW(&WNDCLASSW {
+                    lpfnWndProc: Some(park_proc), hInstance: instance, lpszClassName: class, ..Default::default()
+                });
+            });
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+                class, PCWSTR::null(), WS_POPUP, at.x, at.y, 1, 1, None, None, Some(instance), None,
+            )?;
+            let guard = Self { hwnd, restore };
+            SetLayeredWindowAttributes(hwnd, COLORREF(0), 1, LWA_ALPHA)?;
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            SetCursorPos(at.x, at.y)?;
+            let mut actual = POINT::default();
+            GetCursorPos(&mut actual)?;
+            ensure!(actual == at, "cursor is confined by another application");
+            SetCursor(None);
+            PARKED.set(Some(Parked { at, since: GetTickCount() }));
+            Ok(guard)
         }
     }
 }
 
 impl Drop for CursorGuard {
     fn drop(&mut self) {
+        PARKED.set(None);
         unsafe {
-            if let Some(p) = self.restore {
-                let _ = SetCursorPos(p.x, p.y);
-            }
-            ShowCursor(true);
+            let _ = DestroyWindow(self.hwnd);
+            let _ = SetCursorPos(self.restore.x, self.restore.y);
         }
     }
 }
@@ -78,8 +132,10 @@ unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code >= 0 && !state.is_null() {
         let k = unsafe { &*(l.0 as *const KBDLLHOOKSTRUCT) };
         if !k.flags.contains(LLKHF_INJECTED) {
-            let scan = k.scanCode as u16 | if k.flags.contains(LLKHF_EXTENDED) { 0xe000 } else { 0 };
-            if unsafe { &mut *state }.event(Msg::Key {
+            let scan = crate::keys::event_scan_code(k.vkCode, k.scanCode, k.flags.contains(LLKHF_EXTENDED));
+            let c = unsafe { &mut *state };
+            if scan == 0 && c.remote { return LRESULT(1); }
+            if scan != 0 && c.event(Msg::Key {
                 scan,
                 down: !k.flags.contains(LLKHF_UP),
             }) {
@@ -106,6 +162,13 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         if m.flags & LLMHF_INJECTED == 0 {
             let c = unsafe { &mut *state };
             let handled = match w.0 as u32 {
+                WM_MOUSEMOVE if c.remote => {
+                    if let Some((dx, dy)) = PARKED.get().and_then(|park| park.motion(m.pt, m.time)) {
+                        c.motion(m.pt.x, m.pt.y, dx, dy);
+                    }
+                    // Consume the seam event as well. CursorGuard returns the pointer.
+                    true
+                }
                 WM_MOUSEMOVE => {
                     let mut p = POINT::default();
                     unsafe { GetCursorPos(&mut p) }.is_ok()
@@ -140,7 +203,7 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe { CallNextHookEx(None, code, w, l) }
 }
 
-pub(super) fn capture(c: &mut Capture, _smart_mac_keys: bool) -> Result<()> {
+pub(super) fn capture(c: &mut Capture, wake: &Wake, _keys: KeyMode) -> Result<()> {
     let display = virtual_bounds();
     c.origin = (display.left, display.top);
     c.width = display.right - display.left;
@@ -157,16 +220,34 @@ pub(super) fn capture(c: &mut Capture, _smart_mac_keys: bool) -> Result<()> {
         };
         let enabled = c.enabled.clone();
         STATE.set(c);
-        let timer = SetTimer(None, 0, 50, None);
         let mut msg = MSG::default();
-        while timer != 0 && enabled.load(Ordering::Acquire) && GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+        *wake.0.lock().unwrap() = Some(GetCurrentThreadId());
+        let mut cursor = None;
+        let mut result = Ok(());
+        while enabled.load(Ordering::Acquire) && GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            if msg.hwnd.0.is_null() {
+                match msg.message {
+                    ENTER => match CursorGuard::enter() {
+                        Ok(guard) => cursor = Some(guard),
+                        Err(e) => { result = Err(e); break; }
+                    },
+                    LEAVE | RETURN_AT => {
+                        if let Some(mut guard) = cursor.take() && msg.message == RETURN_AT {
+                            guard.restore = POINT { x: msg.wParam.0 as i32, y: msg.lParam.0 as i32 };
+                        }
+                    }
+                    _ => {}
+                }
+            }
             DispatchMessageW(&msg);
         }
+        *wake.0.lock().unwrap() = None;
         STATE.set(std::ptr::null_mut());
-        let _ = KillTimer(None, timer);
+        drop(cursor);
         let _ = UnhookWindowsHookEx(pointer);
         let _ = UnhookWindowsHookEx(kb);
-        ensure!(timer != 0, "KVM guard timer unavailable");
+        result?;
     }
     Ok(())
 }
@@ -174,6 +255,13 @@ pub(super) fn capture(c: &mut Capture, _smart_mac_keys: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warp_discards_stale_points_even_when_tick_count_wraps() {
+        let park = Parked { at: POINT { x: 900, y: 500 }, since: u32::MAX - 1 };
+        assert_eq!(park.motion(POINT { x: 0, y: 500 }, u32::MAX - 2), None);
+        assert_eq!(park.motion(POINT { x: 899, y: 502 }, 0), Some((-1, 2)));
+    }
 
     #[test]
     fn side_buttons_use_the_high_word_for_both_press_and_release() {

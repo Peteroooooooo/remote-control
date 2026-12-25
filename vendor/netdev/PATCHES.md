@@ -9,4 +9,5 @@
 | 文件 | 改动 | 为什么 |
 |---|---|---|
 | `src/lib.rs`、`src/os/windows/interface.rs` | Windows `address_snapshot()` 只取被动网卡和地址信息，不探测网关 MAC、不取网卡统计；原 `get_interfaces()` 行为不变 | #32：独立会话初始拨号不应等待每个网关的 ARP |
+| `src/lib.rs`、`src/os/windows/interface.rs` | rcY 的 `neighbor_snapshot(source)` 只读取指定源地址所属网卡的网关邻居表，探测按钮传 `None` | 避免 KVM 根据全局默认路由识别宿舍，或触发 `SendARP` 阻塞心跳 |
 | `src/os/darwin/ipv6_addr_flags.rs` | 非 macOS 的苹果平台用本地定义的 `in6_ifreq`（布局同 `<netinet6/in6_var.h>`，288 字节，有编译期断言），macOS 照旧用 `libc::in6_ifreq` | libc 0.2.191 只在 `target_os = "macos"` 下定义 `in6_ifreq`，原版在 iOS 上编不过（`cannot find type in6_ifreq in crate libc`），iOS 控制端因此无法构建 |

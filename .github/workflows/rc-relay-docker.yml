@@ -14,7 +14,7 @@ on:
         type: string
 
 env:
-  IMAGE: ghcr.io/peteroooooooo/rc-relay
+  IMAGE: ghcr.io/ychen0317/rc-relay
 
 jobs:
   build:
@@ -52,7 +52,7 @@ jobs:
           provenance: false
           sbom: false
           labels: |
-            org.opencontainers.image.source=https://github.com/Peteroooooooo/remote-control
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.licenses=AGPL-3.0-only
             org.opencontainers.image.description=Self-hosted relay for remote-control
           outputs: type=image,"name=${{ env.IMAGE }}",push-by-digest=true,name-canonical=true,push=true
@@ -157,5 +157,5 @@ jobs:
               --repo "${{ github.repository }}" \
               --latest=false \
               --title "$TAG" \
-              --notes "Self-hosted relay binary (Linux amd64/arm64) + Docker image (\`ghcr.io/peteroooooooo/rc-relay:latest\`)."
+              --notes "Self-hosted relay binary (Linux amd64/arm64) + Docker image (\`${IMAGE}:latest\`)."
           fi

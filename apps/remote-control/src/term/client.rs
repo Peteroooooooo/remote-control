@@ -12,6 +12,28 @@ use crate::{
     net, node,
 };
 
+/// A lobby-owned route. Never look up another profile's default pipe for a managed scene.
+pub(crate) type NodeQuery = std::sync::Arc<dyn Fn(&str) -> Result<String> + Send + Sync>;
+
+#[cfg(win_mac_desktop)]
+pub(crate) fn default_query() -> NodeQuery { std::sync::Arc::new(ask) }
+
+#[cfg(win_mac_desktop)]
+pub(crate) async fn paired(query: NodeQuery, id: iroh::EndpointId) -> bool {
+    tokio::task::spawn_blocking(move || {
+        let Ok(snapshot) = query("peek") else { return false };
+        if snapshot.lines().any(|line| line.starts_with("settings\t") && line.split('\t').nth(9) == Some("1")) {
+            return false;
+        }
+        let peer = id.to_string();
+        snapshot.lines().any(|line| {
+            let mut row = line.split('\t');
+            row.next() == Some("dev") && row.next() == Some(peer.as_str()) && row.next() == Some("1")
+                && row.nth(8) == Some("0")
+        })
+    }).await.unwrap_or(false)
+}
+
 /// One request to the running node; its answer without the `ok`.
 fn ask(req: &str) -> Result<String> {
     #[cfg(not(win_mac_desktop))]
@@ -36,6 +58,10 @@ fn ask(req: &str) -> Result<String> {
             )
         )
     })?;
+    answer(&a)
+}
+
+fn answer(a: &str) -> Result<String> {
     match a.split_once('\t') {
         Some(("ok", rest)) => Ok(rest.to_string()),
         Some((_, e)) => bail!("{e}"),
@@ -45,20 +71,58 @@ fn ask(req: &str) -> Result<String> {
 
 /// A device the lobby shows: (id, name, status).
 pub fn devices() -> Result<Vec<(iroh::EndpointId, String, String)>> {
-    let snap = ask("peek")?;
-    Ok(snap
+    Ok(parse_devices(&ask("peek")?))
+}
+
+fn parse_devices(snap: &str) -> Vec<(iroh::EndpointId, String, String)> {
+    snap
         .lines()
         .filter_map(|l| {
             let f: Vec<&str> = l.split('\t').collect();
             (f.first() == Some(&"dev") && f.len() >= 10).then(|| (f[1].parse().ok(), f[9].to_string(), f[5].to_string()))
         })
         .filter_map(|(id, name, status)| Some((id?, name, status)))
-        .collect())
+        .collect()
 }
 
 /// The device `query` names: its id or the start of it, or its name (whole, else a unique part).
 pub fn find(query: &str) -> Result<(iroh::EndpointId, String)> {
-    let all = devices()?;
+    find_in(query, devices()?)
+}
+
+#[cfg(win_mac_desktop)]
+pub(crate) fn sync_peer(node: &NodeQuery, device: &str) -> Result<iroh::EndpointId> {
+    // Resolve names and IDs against the same paired computers as the task editor.
+    let snap = node("peek")?;
+    let listed: Vec<_> = snap.lines().filter_map(|line| {
+        let f = line.split('\t').collect::<Vec<_>>();
+        if f.len() <= 11 || f[0] != "dev" || f[2] != "1" || f[11] != "0" { return None; }
+        Some((f[1].parse().ok()?, f[9].to_owned(), f[5].to_owned()))
+    }).collect();
+    if let Ok(id) = device.trim().parse::<iroh::EndpointId>() {
+        anyhow::ensure!(listed.iter().any(|d| d.0 == id), "{}",
+            tr("请选择此配置中的已配对电脑", "Select a computer paired with this profile"));
+        return Ok(id);
+    }
+    find_in(device, listed).map(|(id, _)| id)
+}
+
+pub(super) fn find_wsl(query: &str) -> Result<(iroh::EndpointId, String)> {
+    match node::call("peek") {
+        Ok(s) => find_in(query, parse_devices(&answer(&s)?)),
+        Err(_) => {
+            let path = crate::store::devices_path(&net::default_key_path());
+            let devices = crate::store::Store::load(&path)?;
+            let list = devices.listed().filter(|d| !d.tell && !d.phone)
+                .map(|d| (d.id, d.name.clone(), String::new())).collect();
+            let peer = find_in(query, list)?;
+            anyhow::ensure!(devices.get(&peer.0).is_some_and(|d| !d.tell && !d.phone), "WSL requires a paired computer");
+            Ok(peer)
+        }
+    }
+}
+
+fn find_in(query: &str, all: Vec<(iroh::EndpointId, String, String)>) -> Result<(iroh::EndpointId, String)> {
     let q = query.trim().to_lowercase();
     if let Ok(id) = q.parse::<iroh::EndpointId>()
         && !all.iter().any(|d| d.0 == id)
@@ -105,6 +169,8 @@ pub struct Session {
     pub send: SendStream,
     pub recv: RecvStream,
     pub is_v2: bool,
+    #[cfg(win_mac_desktop)]
+    pub kvm_host_mac: bool,
 }
 
 /// A request routed through the local running node's pooled QUIC connection.
@@ -168,7 +234,7 @@ fn validate_ready(what: What, payload: &[u8]) -> Result<bool> {
     match what {
         What::WslSsh if payload != WSL_READY => bail!("peer does not support WSL SSH v1"),
         What::FileSync if payload != SYNC_READY => bail!("peer does not support folder sync v1"),
-        What::KvmInput if payload != KVM_READY => bail!("peer does not support Dorm KVM v1"),
+        What::KvmInput if !matches!(payload, KVM_READY | rc_proto::extensions::KVM_READY_MAC | rc_proto::extensions::KVM_READY_PC) => bail!("peer does not support Dorm KVM v1"),
         _ => Ok(payload.starts_with(READY_V2)),
     }
 }
@@ -360,9 +426,82 @@ pub(super) struct DirectConnection {
     proof: String,
 }
 
+#[cfg(win_mac_desktop)]
+pub(super) async fn kvm_candidates(query: NodeQuery, id: iroh::EndpointId) -> Result<Vec<std::net::SocketAddr>> {
+    tokio::task::spawn_blocking(move || {
+        let mut addrs = Vec::new();
+        if let Ok(hint) = query(&format!("dial-live-lan\t{id}")) && let Ok(addr) = hint.parse() {
+            addrs.push(addr);
+        }
+        let plan = query(&format!("dial\t{id}"))?;
+        for addr in plan.split('\t').next().unwrap_or_default().split(',').filter_map(|s| s.parse().ok()) {
+            if !addrs.contains(&addr) { addrs.push(addr); }
+        }
+        Ok(addrs)
+    }).await?
+}
+
+#[cfg(win_mac_desktop)]
+pub(super) async fn kvm_direct(query: NodeQuery, id: iroh::EndpointId, open: Open, addrs: &[std::net::SocketAddr]) -> Result<Session> {
+    anyhow::ensure!(!addrs.is_empty(), "no direct KVM route");
+    let key = iroh::SecretKey::generate();
+    let public = key.public();
+    let proof = tokio::task::spawn_blocking(move || query(&format!("proof\t{public}"))).await??;
+    // No public, device or private relay fallback for a LAN-only session.
+    let ips = addrs.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
+    let connection = dial_plan(id, key, proof, format!("{ips}\t\t\t0")).await?;
+    open_direct(connection, open).await
+}
+
 pub(super) async fn dial(id: iroh::EndpointId) -> Result<DirectConnection> {
-    use std::time::Duration;
+    let key = iroh::SecretKey::generate();
     let dial = ask(&format!("dial\t{id}"))?;
+    let proof = ask(&format!("proof\t{}", key.public()))?;
+    dial_plan(id, key, proof, dial).await
+}
+
+pub(super) async fn managed_direct(query: NodeQuery, id: iroh::EndpointId) -> Result<DirectConnection> {
+    #[cfg(win_mac_desktop)]
+    anyhow::ensure!(paired(query.clone(), id).await, "paired device unavailable");
+    let key = iroh::SecretKey::generate();
+    let public = key.public();
+    let (proof, plan) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let plan = query(&format!("dial\t{id}"))?;
+        Ok((query(&format!("proof\t{public}"))?, plan))
+    }).await??;
+    dial_plan(id, key, proof, plan).await
+}
+
+// WSL ProxyCommand may start before the lobby. Only fall back when IPC is
+// unavailable, never on an explicit node response, refusal or failed OPEN.
+pub(super) async fn dial_wsl(id: iroh::EndpointId) -> Result<DirectConnection> {
+    let key = iroh::SecretKey::generate();
+    let (proof, dial) = match node::call(&format!("dial\t{id}")) {
+        Ok(response) => {
+            let plan = answer(&response)?;
+            (ask(&format!("proof\t{}", key.public()))?, plan)
+        }
+        Err(_) => offline_wsl_plan(&net::default_key_path(), id, key.public())?,
+    };
+    dial_plan(id, key, proof, dial).await
+}
+
+fn offline_wsl_plan(path: &std::path::Path, id: iroh::EndpointId, session: iroh::EndpointId) -> Result<(String, String)> {
+    use crate::store::{self, Settings, Store};
+    let devices = Store::load(&store::devices_path(path))?;
+    let peer = devices.get(&id).filter(|d| !d.tell && !d.phone).ok_or_else(|| anyhow!("WSL requires a paired computer"))?;
+    let settings = Settings::load_read_only(&store::settings_path(path))?;
+    // Read only. A missing or unreadable identity must never be regenerated.
+    let bytes = std::fs::read(path)?;
+    let secret = iroh::SecretKey::from_bytes(bytes.as_slice().try_into().map_err(|_| anyhow!("invalid device key"))?);
+    let addrs = peer.addrs.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
+    let via = peer.relays.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
+    let own = settings.relays.iter().flatten().map(ToString::to_string).collect::<Vec<_>>().join(",");
+    Ok((crate::ident::issue(&secret, session), format!("{addrs}\t{via}\t{own}\t{}", u8::from(settings.public_relays))))
+}
+
+async fn dial_plan(id: iroh::EndpointId, key: iroh::SecretKey, proof: String, dial: String) -> Result<DirectConnection> {
+    use std::time::Duration;
     let f: Vec<&str> = dial.split('\t').collect();
     let list = |i: usize| -> Vec<&str> { f.get(i).map_or(Vec::new(), |s| s.split(',').filter(|x| !x.is_empty()).collect()) };
     let mut addrs: Vec<std::net::SocketAddr> = list(0).iter().filter_map(|a| a.parse().ok()).collect();
@@ -375,8 +514,6 @@ pub(super) async fn dial(id: iroh::EndpointId) -> Result<DirectConnection> {
     let via: Vec<iroh::RelayUrl> = list(1).iter().filter_map(|a| a.parse().ok()).collect();
     let own: Vec<iroh::RelayUrl> = list(2).iter().filter_map(|a| a.parse().ok()).collect();
     let public = f.get(3) != Some(&"0");
-    let key = iroh::SecretKey::generate();
-    let proof = ask(&format!("proof\t{}", key.public()))?;
     let relays = net::Relays { own: own.clone(), public, theirs: via.clone(), token: Some(proof.clone()), keep: false };
     let ep = net::viewer_endpoint(key, &relays, true, None).await?;
     let mut via = via;
@@ -414,8 +551,15 @@ pub(super) async fn dial(id: iroh::EndpointId) -> Result<DirectConnection> {
     Ok(DirectConnection { ep, conn, proof })
 }
 
+#[cfg(win_mac_desktop)]
+pub(crate) async fn connect_sync(source: NodeQuery, id: iroh::EndpointId) -> Result<Session> {
+    let conn = managed_direct(source, id).await?;
+    open_direct(conn, Open::basic(What::FileSync, String::new(), String::new())).await
+}
+
 pub async fn connect(id: iroh::EndpointId, open: Open) -> Result<Session> {
-    open_direct(dial(id).await?, open).await
+    let connection = if open.what == What::WslSsh { dial_wsl(id).await? } else { dial(id).await? };
+    open_direct(connection, open).await
 }
 
 pub(super) async fn open_direct(connection: DirectConnection, mut open: Open) -> Result<Session> {
@@ -434,7 +578,11 @@ pub(super) async fn open_direct(connection: DirectConnection, mut open: Open) ->
         match read_frame(&mut recv).await {
             Ok(Some((READY, payload))) => {
                 let is_v2 = validate_ready(open.what, &payload)?;
-                return Ok(Session { ep, conn, send, recv, is_v2 });
+                return Ok(Session {
+                    ep, conn, send, recv, is_v2,
+                    #[cfg(win_mac_desktop)]
+                    kvm_host_mac: open.what == What::KvmInput && payload == rc_proto::extensions::KVM_READY_MAC,
+                });
             }
             Ok(Some((ERROR, b))) => bail!("{}", String::from_utf8_lossy(&b)),
             // `\r`: the shell's console is raw (no carriage return at a line end).
@@ -460,6 +608,32 @@ pub(crate) fn runtime() -> Result<tokio::runtime::Runtime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wsl_offline_requires_a_paired_peer_and_an_existing_identity() -> Result<()> {
+        use crate::store::{Device, Store, devices_path};
+        let secret = iroh::SecretKey::generate();
+        let peer = iroh::SecretKey::generate().public();
+        let session = iroh::SecretKey::generate().public();
+        let dir = std::env::temp_dir().join(format!("rcy-wsl-{}", session.fmt_short()));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("device.key");
+        let mut store = Store::empty(&devices_path(&path));
+        store.devices.push(Device::new(peer));
+        store.save()?;
+        assert!(offline_wsl_plan(&path, peer, session).is_err());
+        assert!(!path.exists());
+        std::fs::write(&path, secret.to_bytes())?;
+        let (proof, _) = offline_wsl_plan(&path, peer, session)?;
+        assert_eq!(crate::ident::identify(session, &proof)?, secret.public());
+        assert!(offline_wsl_plan(&path, session, session).is_err());
+        store.devices[0].forgotten = true;
+        store.save()?;
+        assert!(offline_wsl_plan(&path, peer, session).is_err());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
     use rc_proto::extensions::{KVM_READY, SYNC_READY, WSL_READY};
 
     #[test]

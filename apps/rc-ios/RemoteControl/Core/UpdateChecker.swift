@@ -2,7 +2,7 @@ import Foundation
 
 enum UpdateChecker {
     static func check(currentVersion: String) async -> AppUpdatePhase {
-        var next = URL(string: "https://api.github.com/repos/Peteroooooooo/remote-control/releases?per_page=100")
+        var next = URL(string: "https://api.github.com/repos/YChen0317/rcY/releases?per_page=100")
         var latest: AppReleaseInfo?
         do {
             while let url = next {

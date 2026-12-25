@@ -16,7 +16,7 @@ Remote Control 的私有中转服务，仅转发自有设备的端到端加密�
 ```yaml
 services:
   rc-relay:
-    image: ghcr.io/peteroooooooo/rc-relay:latest
+    image: ghcr.io/ychen0317/rc-relay:latest
     container_name: rc-relay
     restart: unless-stopped
     network_mode: host
@@ -54,7 +54,7 @@ volumes:
   ```yaml
   services:
     rc-relay:
-      image: ghcr.io/peteroooooooo/rc-relay:latest
+      image: ghcr.io/ychen0317/rc-relay:latest
       container_name: rc-relay
       restart: unless-stopped
       network_mode: host

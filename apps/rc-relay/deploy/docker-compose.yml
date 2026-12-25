@@ -2,14 +2,14 @@
 #
 # Pulls the pre-built multi-arch image (`linux/amd64` and `linux/arm64`).
 # To build from source instead, run from the workspace root:
-#   docker build -f apps/rc-relay/Dockerfile -t ghcr.io/peteroooooooo/rc-relay:latest .
+#   docker build -f apps/rc-relay/Dockerfile -t ghcr.io/ychen0317/rc-relay:latest .
 #
 # First start: `docker logs rc-relay` shows the relay code to paste into
 # the app (设置 -> 自建中转). Manage codes & devices: `docker exec -it rc-relay ui`.
 
 services:
   rc-relay:
-    image: ghcr.io/peteroooooooo/rc-relay:latest
+    image: ghcr.io/ychen0317/rc-relay:latest
     container_name: rc-relay
     restart: unless-stopped
     # Host network lets the relay discover the server's public IPv4 and IPv6

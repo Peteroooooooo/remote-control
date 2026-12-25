@@ -8,7 +8,7 @@ use windows::Win32::{
     },
     UI::{
         HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
-        Input::KeyboardAndMouse::{GetCapture, GetFocus, SetFocus, VK_ESCAPE, VK_PROCESSKEY},
+        Input::KeyboardAndMouse::{GetCapture, GetFocus, SetFocus, VK_ESCAPE, VK_PACKET, VK_PROCESSKEY},
         WindowsAndMessaging::*,
     },
 };
@@ -118,6 +118,16 @@ pub(super) fn cancel_ime(hwnd: HWND) {
     });
 }
 
+fn after_ime_result(flags: LPARAM) -> LPARAM {
+    LPARAM(flags.0 & !(GCS_RESULTSTR as isize))
+}
+
+#[test]
+fn ime_result_keeps_composition_and_candidate_flags() {
+    assert_eq!(after_ime_result(LPARAM(GCS_RESULTSTR as isize)).0, 0);
+    assert_eq!(after_ime_result(LPARAM(0x9808)).0, 0x9008);
+}
+
 fn ime_commit(hwnd: HWND) -> Option<String> {
     with_ime(hwnd, |context| unsafe {
         let n = ImmGetCompositionStringW(context, GCS_RESULTSTR, std::ptr::null_mut(), 0);
@@ -216,11 +226,19 @@ unsafe fn picture_proc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             }
         }
         WM_IME_COMPOSITION if lparam.0 as u32 & GCS_RESULTSTR != 0
-            && !super::input::hook_on() && active() && unsafe { GetFocus() } == hwnd
-            && !crate::toolbar::wants_keyboard() && !crate::toolbar::has_popup()
-            && !crate::toolbar::has_modal_popup() =>
+            && super::input::accept_local_text(hwnd) =>
         {
-            if let Some(text) = ime_commit(hwnd) { send(Msg::TextInput { text }); }
+            if let Some(text) = ime_commit(hwnd) {
+                send(Msg::TextInput { text });
+                let rest = after_ime_result(lparam);
+                if rest.0 == 0 { return LRESULT(0); }
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, rest) };
+            }
+            // Preserve IMM's normal fallback if reading the result failed.
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        WM_CHAR if super::input::accept_local_text(hwnd) => {
+            super::input::commit_char(wparam.0 as u32);
             return LRESULT(0);
         }
         WM_CHAR => {
@@ -249,9 +267,12 @@ unsafe fn picture_proc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
             }
             if !key(wparam, lparam, matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN)) {
-                // The viewer loop translates only toolbar input. IMM needs
-                // TranslateMessage for keys consumed by the local IME.
-                if wparam.0 == VK_PROCESSKEY.0 as usize && active() {
+                // Translate each IME/Unicode packet exactly once. Ordinary
+                // scan codes were already sent by key() and never come here.
+                if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN)
+                    && [VK_PROCESSKEY, VK_PACKET].iter().any(|vk| wparam.0 == vk.0 as usize)
+                    && super::input::accept_local_text(hwnd)
+                {
                     let event = MSG { hwnd, message: msg, wParam: wparam, lParam: lparam, ..Default::default() };
                     unsafe { let _ = TranslateMessage(&event); }
                 }
@@ -411,6 +432,20 @@ thread_local! {
         std::sync::mpsc::Receiver<crate::rcy::DropReport>) = std::sync::mpsc::channel();
 }
 
+pub(crate) fn browse_files() {
+    let Some(&peer) = super::current_instance().drop_peer.get() else { return };
+    let sender = DROPS.with(|(tx, _)| tx.clone());
+    let raw = super::hwnd().0 as isize;
+    if let Err(e) = crate::view::open_browser(peer, move |message| {
+        let report = crate::rcy::DropReport { message, copy: None };
+        if sender.send(report).is_ok() {
+            unsafe { let _ = PostMessageW(Some(HWND(raw as _)), WM_DROP_COMPLETE, WPARAM(0), LPARAM(0)); }
+        }
+    }) {
+        super::notice::show("rcY", &format!("{e:#}"), std::time::Duration::from_secs(5));
+    }
+}
+
 fn dropped_files(hwnd: HWND, wparam: WPARAM) {
     use windows::Win32::UI::Shell::{HDROP, DragQueryFileW, DragFinish};
     use std::os::windows::ffi::OsStringExt;
@@ -441,13 +476,10 @@ fn dropped_files(hwnd: HWND, wparam: WPARAM) {
         }
     });
     let message = match result {
-        Ok(_) => crate::i18n::tr("正在上传…", "Uploading…"),
-        Err(e) => {
-            crate::log!("rcY: cannot start upload: {e:#}");
-            crate::i18n::tr("无法开始上传", "Cannot start upload")
-        }
+        Ok(_) => crate::i18n::tr("正在上传…", "Uploading…").to_string(),
+        Err(e) => format!("{} · {e:#}", crate::i18n::tr("无法开始上传", "Cannot start upload")),
     };
-    super::notice::show("rcY", message, std::time::Duration::from_secs(3));
+    super::notice::show("rcY", &message, std::time::Duration::from_secs(4));
 }
 
 unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -554,7 +586,7 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
         WM_DROP_COMPLETE => {
             DROPS.with(|(_, rx)| {
                 for mut report in rx.try_iter() {
-                    if let Some(text) = report.copy && let Err(e) = crate::clipboard::set_text(hwnd, text) {
+                    if let Some(text) = report.copy && let Err(e) = crate::clipboard::copy_upload_path(hwnd, text) {
                         crate::log!("rcY: copy upload path failed: {e:#}");
                         report.message.push_str(crate::i18n::tr(" · 未复制路径", " · Path not copied"));
                     }
@@ -565,9 +597,10 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
         }
         WM_SHOWWINDOW => {
             const WM_COPYGLOBALDATA: u32 = 0x0049;
+            let accepts = win.state.get().is_some_and(|state| state.input);
             unsafe {
-                windows::Win32::UI::Shell::DragAcceptFiles(hwnd, true);
-                for id in [WM_DROPFILES, WM_COPYDATA, WM_COPYGLOBALDATA] {
+                windows::Win32::UI::Shell::DragAcceptFiles(hwnd, accepts);
+                for id in [WM_DROPFILES, WM_COPYDATA, WM_COPYGLOBALDATA].into_iter().filter(|_| accepts) {
                     if let Err(e) = ChangeWindowMessageFilterEx(hwnd, id, MSGFLT_ALLOW, None) {
                         crate::log!("rcY: drop filter {id:#x}: {e}");
                     }

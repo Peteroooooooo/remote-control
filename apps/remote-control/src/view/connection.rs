@@ -381,7 +381,8 @@ pub(super) fn run_windows(a: &ViewArgs, launch: Option<LobbyLaunch>) -> Result<(
         && plan.via == early_link.via
         && plan.public == early_link.relays.public;
     early_link.source = Some(source.clone());
-    let early_relay_only = a.relay_only || (!early_link.own().is_empty() && crate::quality::saved(&id).relay_only);
+    let key = a.key.clone().unwrap_or_else(net::default_key_path);
+    let early_relay_only = a.relay_only || (!early_link.own().is_empty() && crate::quality::saved(&key, &id).relay_only);
     let early_limit = if early_relay_only && !a.relay_only && !early_link.testing_relay() {
         RELAY_TRY
     } else {
@@ -417,8 +418,7 @@ pub(super) fn run_windows(a: &ViewArgs, launch: Option<LobbyLaunch>) -> Result<(
     let (tx, rx) = mpsc::unbounded_channel();
     let state = WindowState::new(CtrlTx::new(tx.clone(), epoch), (0, 0), !a.view_only, a.hook_test);
     let title = a.name.clone().unwrap_or_else(|| a.id.fmt_short().to_string());
-    let key = a.key.clone().unwrap_or_else(net::default_key_path);
-    let window = window::create_instance(state.clone(), crate::quality::QualitySession::new(&id, a.fps, a.mbps),
+    let window = window::create_instance(state.clone(), crate::quality::QualitySession::for_profile(&key, &id, a.fps, a.mbps),
         crate::audio::config::AudioSession::new(&id), &title, (960, 540), false, || {
             window::init_hotkeys(&key);
             window::set_parent(a.parent.unwrap_or_default());
@@ -510,7 +510,8 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
     // choice is the device's line, so each window only watches that file.
     let id = a.id.to_string();
     if !in_process {
-        crate::quality::start(&id, a.fps, a.mbps);
+        let key = a.key.clone().unwrap_or_else(net::default_key_path);
+        crate::quality::start(&key, &id, a.fps, a.mbps);
         if a.display.is_none() { crate::audio::config::start(&id); }
     }
     crate::quality::follow_shared(id.clone());
@@ -548,7 +549,7 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
         (done.link, done.lease, done.relay_only, done.init_addrs, done.dial_start, done.first, done.funnel)
     } else {
         let mut link = Link::new(a, secret, proof, from_lobby, source.as_ref().map(|s| s.primary_relays()))?;
-        let relay_only = a.relay_only || (!link.own().is_empty() && crate::quality::saved(&a.id.to_string()).relay_only);
+        let relay_only = a.relay_only || (!link.own().is_empty() && crate::quality::choice().relay_only);
         let bind_start = Instant::now();
         let lease = rt.block_on(while_open(None, crate::session_log::task(link.open(relay_only))))??;
         let ep = lease.endpoint.clone();
@@ -569,7 +570,7 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
     #[cfg(not(windows))]
     let (mut link, mut lease, mut relay_only, init_addrs, dial_start, mut first, mut funnel) = {
         let mut link = Link::new(a, secret, proof, from_lobby, None)?;
-        let relay_only = a.relay_only || (!link.own().is_empty() && crate::quality::saved(&a.id.to_string()).relay_only);
+        let relay_only = a.relay_only || (!link.own().is_empty() && crate::quality::choice().relay_only);
         let bind_start = Instant::now();
         let lease = rt.block_on(while_open(None, crate::session_log::task(link.open(relay_only))))??;
         let ep = lease.endpoint.clone();
@@ -698,11 +699,11 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
             } else {
                 crate::proto::CAN_PRIVATE_POPOUT | if a.view_only { 0 } else { crate::proto::CAN_VDISPLAY_MEMORY }
             };
-        // The Mac viewer has no game mouse, lock-key sync, pop-out windows or
-        // virtual display menu: it never asks for them.
+        // The Mac viewer supports display memory but not game mouse,
+        // lock-key sync, or pop-out windows.
         #[cfg(target_os = "macos")]
         let caps = caps & !(crate::proto::CAN_RELATIVE_MOUSE | crate::proto::CAN_LOCK_KEYS
-            | crate::proto::CAN_DETACHED_DISPLAY | crate::proto::CAN_PRIVATE_POPOUT | crate::proto::CAN_VDISPLAY_MEMORY);
+            | crate::proto::CAN_DETACHED_DISPLAY | crate::proto::CAN_PRIVATE_POPOUT);
         // The Linux viewer supports game mouse, detached pop-out windows,
         // and virtual-display memory, but does not sync lock-key LEDs yet.
         #[cfg(target_os = "linux")]

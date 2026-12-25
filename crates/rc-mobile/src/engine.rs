@@ -7,7 +7,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -27,6 +27,7 @@ use rc_proto::proto::{
     FORM_TABLET, FORM_UNKNOWN, GamepadState, HOST_VOL_UNCHANGED, MEET_ALPN, Msg,
     PLATFORM_ANDROID, REFUSE_FORGOTTEN, REFUSE_UNKNOWN, THROTTLE_AWAY, VdisplayHello, VdisplaySpec, form_word,
     normalize_form, MonitorDesc, VDISP_KIND_AUTO, WIN_WATCH_FULL,
+    DPI_SCALE_STEPS, VdisplayMemoryEntry, VdisplayMemoryEvent,
 };
 use rc_relay::api::{Guest, Kind as GuestKind};
 use serde::Serialize;
@@ -41,7 +42,8 @@ use crate::{
 };
 use rc_viewer::{
     audio::AudioRuntime,
-    session::{ActiveSession, AudioHook, Callback, LobbyEndpoint, NetHook, PeerCandidates, VdisplayHook},
+    display_memory::{apply_confirmed_dpi, apply_toggle_remember_vdisplays, apply_vdisplay_memory_event},
+    session::{ActiveSession, AudioHook, Callback, LobbyEndpoint, NetHook, PeerCandidates, VdisplayHook, VdisplayMemoryHook},
 };
 
 const LAN_SCAN_INTERVAL: Duration = Duration::from_millis(2500);
@@ -583,6 +585,7 @@ struct PendingAutoVdisplay {
     custom_w: u16,
     custom_h: u16,
     custom_hz: u16,
+    custom_dpi: u16,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -727,6 +730,9 @@ struct Inner {
     known_virtual_ids: Mutex<HashSet<String>>,
     pending_vdisplay: Mutex<Option<PendingAutoVdisplay>>,
     session_monitor_dpi: Mutex<BTreeMap<String, u16>>,
+    owned_displays: Mutex<Vec<VdisplayMemoryEntry>>,
+    // Android passes density at connect time. Other frontends keep their existing defaults.
+    android_scale: AtomicU16,
     audio: Mutex<AudioEngineState>,
     audio_runtime: Arc<AudioRuntime>,
     cb: Arc<dyn Callback>,
@@ -779,6 +785,37 @@ fn current_vdisplay_pref(inner: &Inner, store: &Store, device_id: &str) -> crate
         pref.last_display_id.clone_from(id);
     }
     pref
+}
+
+fn display_memory_hook(inner: &Arc<Inner>, device: &str, generation: u64, token: u64) -> VdisplayMemoryHook {
+    let (read, target) = (inner.clone(), device.to_owned());
+    let (write, id) = (inner.clone(), device.to_owned());
+    VdisplayMemoryHook {
+        restore: Arc::new(move || {
+            let pref = read.store.lock().unwrap().vdisplay_pref(&target);
+            if pref.remember_vdisplays && read.session_gen.load(Ordering::SeqCst) == generation {
+                pref.remembered_vdisplays
+            } else {
+                Vec::new()
+            }
+        }),
+        on_event: Arc::new(move |event: Option<VdisplayMemoryEvent>| {
+            let mut store = write.store.lock().unwrap();
+            let mut owned = write.owned_displays.lock().unwrap();
+            if write.session_gen.load(Ordering::SeqCst) != generation { return; }
+            let Some(event) = event else { owned.clear(); return };
+            let mut pref = store.vdisplay_pref(&id);
+            if !apply_vdisplay_memory_event(&mut owned, &mut pref.remembered_vdisplays, pref.remember_vdisplays, event) {
+                return;
+            }
+            drop(owned);
+            let updated = store.save_vdisplay_pref(&id, |p| p.remembered_vdisplays = pref.remembered_vdisplays);
+            drop(store);
+            if let Ok(json) = serde_json::to_string(&updated) {
+                write.cb.on_vdisplay_pref(token, &json);
+            }
+        }),
+    }
 }
 
 /// A normal monitor report may refresh the preference, but must not race a pending commit.
@@ -1058,6 +1095,7 @@ fn take_session(inner: &Inner, generation: Option<u64>) -> Option<ActiveSession>
     *inner.pending_vdisplay.lock().unwrap() = None;
     inner.known_virtual_ids.lock().unwrap().clear();
     inner.session_monitor_dpi.lock().unwrap().clear();
+    inner.owned_displays.lock().unwrap().clear();
     let mut audio = inner.audio.lock().unwrap();
     audio.session_token = 0;
     audio.device_id = None;
@@ -1166,6 +1204,8 @@ impl Engine {
             known_virtual_ids: Mutex::new(HashSet::new()),
             pending_vdisplay: Mutex::new(None),
             session_monitor_dpi: Mutex::new(BTreeMap::new()),
+            owned_displays: Mutex::default(),
+            android_scale: AtomicU16::new(0),
             audio: Mutex::new(AudioEngineState { allowed: audio_allowed, ..Default::default() }),
             audio_runtime: Arc::new(AudioRuntime::new(audio_allowed, 100)),
             cb,
@@ -1198,6 +1238,10 @@ impl Engine {
         rt.spawn(fallback_loop(inner.clone()));
 
         Ok((Self { rt, inner }, startup_notices))
+    }
+
+    pub fn set_android_density(&self, density_dpi: u16) {
+        self.inner.android_scale.store(android_display_scale(density_dpi), Ordering::Relaxed);
     }
 
     pub fn set_easytier(&self, code: &str) -> Result<()> {
@@ -1650,7 +1694,11 @@ impl Engine {
             }
         }
 
-        let auto_spec = normalize_phone_spec(screen_w, screen_h, screen_hz);
+        let android_scale = self.inner.android_scale.load(Ordering::Relaxed);
+        let auto_spec = normalize_phone_spec(screen_w, screen_h, screen_hz, android_scale);
+        let memory = (android_scale != 0 && display_override.is_none()).then(|| {
+            display_memory_hook(&self.inner, &target_str, generation, session_token)
+        });
         let inner_hello = self.inner.clone();
         let target_hello = target_str.clone();
         let inner_active = self.inner.clone();
@@ -1661,6 +1709,7 @@ impl Engine {
         let inner_mon = self.inner.clone();
         let inner_vd_err = self.inner.clone();
         let vdisplay = VdisplayHook {
+            memory,
             save_monitor_dpi: Arc::new(move |id, dpi| {
                 {
                     let mut sess_dpi = inner_dpi.session_monitor_dpi.lock().unwrap();
@@ -1682,6 +1731,10 @@ impl Engine {
                                 p.monitor_dpi.remove(id);
                             } else {
                                 p.monitor_dpi.insert(id.to_owned(), dpi);
+                                if p.remember_vdisplays {
+                                    apply_confirmed_dpi(&mut inner_dpi.owned_displays.lock().unwrap(),
+                                        &mut p.remembered_vdisplays, id, dpi);
+                                }
                             }
                         });
                         if pref.monitor_dpi.get(id).copied() != before {
@@ -1715,7 +1768,7 @@ impl Engine {
                         width: pref.custom_w,
                         height: pref.custom_h,
                         hz: pref.custom_hz,
-                        dpi_percent: 100,
+                        dpi_percent: if pref.custom_dpi == 0 { auto_spec.dpi_percent } else { pref.custom_dpi },
                     },
                     last_display_id: pref.last_display_id,
                     read_only: false,
@@ -2195,6 +2248,16 @@ impl Engine {
         }
     }
 
+    pub fn set_remember_vdisplays(&self, id_hex: &str, token: u64, enabled: bool) {
+        self.save_display_setting(id_hex, token, |p| {
+            if p.remember_vdisplays != enabled {
+                p.remember_vdisplays = enabled;
+                apply_toggle_remember_vdisplays(&mut self.inner.owned_displays.lock().unwrap(),
+                    &mut p.remembered_vdisplays, enabled);
+            }
+        });
+    }
+
     pub fn set_remember_monitor_dpi(&self, id_hex: &str, token: u64, enabled: bool) {
         let dpi = enabled.then(|| self.inner.session_monitor_dpi.lock().unwrap().clone());
         self.save_display_setting(id_hex, token, |p| {
@@ -2392,9 +2455,10 @@ impl Engine {
         let Some(s) = sess.as_ref() else {
             return;
         };
-        if (mark_has_auto || is_auto_kind)
-            && let Ok(target) = id_hex.trim().parse::<EndpointId>()
-        {
+        let Ok(target) = id_hex.trim().parse::<EndpointId>() else { return };
+        if s.target != target { return; }
+        let dpi_percent = self.inner.android_scale.load(Ordering::Relaxed).max(100);
+        if mark_has_auto || is_auto_kind {
             let known = self.inner.known_virtual_ids.lock().unwrap().clone();
             *self.inner.pending_vdisplay.lock().unwrap() = Some(PendingAutoVdisplay {
                 session_token: s.token,
@@ -2405,13 +2469,14 @@ impl Engine {
                 custom_w: w,
                 custom_h: h,
                 custom_hz: hz,
+                custom_dpi: dpi_percent,
             });
         }
         s.send(Msg::VirtualDisplayCreate {
             width: w,
             height: h,
             hz,
-            dpi_percent: 100,
+            dpi_percent,
             auto: is_auto_kind,
         });
     }
@@ -4554,6 +4619,7 @@ fn apply_vdisplay_monitors(inner: &Inner, session_token: u64, list: &[MonitorDes
                 p.custom_w = pending.custom_w;
                 p.custom_h = pending.custom_h;
                 p.custom_hz = pending.custom_hz;
+                p.custom_dpi = pending.custom_dpi;
             }
         });
     if let Ok(json) = serde_json::to_string(&pref) {
@@ -4561,9 +4627,14 @@ fn apply_vdisplay_monitors(inner: &Inner, session_token: u64, list: &[MonitorDes
     }
 }
 
-/// Plan §3.5: Phone's "Auto" virtual display spec is always landscape (`long × short`),
-/// clamped to 1280..=3840 × 720..=2160 (even), refresh rate 60..=240 Hz, DPI 100%.
-fn normalize_phone_spec(screen_w: u16, screen_h: u16, screen_hz: u16) -> VdisplaySpec {
+fn android_display_scale(density_dpi: u16) -> u16 {
+    // Android's baseline density is 160 dpi. Use the nearest supported desktop step.
+    let percent = (u32::from(density_dpi) * 100 / 160).clamp(100, 300) as u16;
+    DPI_SCALE_STEPS.iter().copied().min_by_key(|step| step.abs_diff(percent)).unwrap_or(100)
+}
+
+/// The phone's automatic display is landscape and uses even dimensions.
+fn normalize_phone_spec(screen_w: u16, screen_h: u16, screen_hz: u16, scale: u16) -> VdisplaySpec {
     let long = screen_w.max(screen_h);
     let short = screen_w.min(screen_h);
     let (w, h) = if long >= 640 && short >= 480 {
@@ -4580,7 +4651,7 @@ fn normalize_phone_spec(screen_w: u16, screen_h: u16, screen_hz: u16) -> Vdispla
         width: w,
         height: h,
         hz,
-        dpi_percent: 100,
+        dpi_percent: scale.max(100),
     }
 }
 
@@ -5246,6 +5317,8 @@ mod keep_tests {
             known_virtual_ids: Mutex::new(HashSet::new()),
             pending_vdisplay: Mutex::new(None),
             session_monitor_dpi: Mutex::new(BTreeMap::new()),
+            owned_displays: Mutex::default(),
+            android_scale: AtomicU16::new(0),
             audio: Mutex::new(AudioEngineState::default()),
             audio_runtime: Arc::new(AudioRuntime::new(false, 100)),
             cb: cb.clone(),
@@ -5289,6 +5362,7 @@ mod keep_tests {
             custom_w: 1080,
             custom_h: 1920,
             custom_hz: 90,
+            custom_dpi: 225,
         });
         // Unrelated monitor list or error leaves saved pref untouched.
         apply_vdisplay_monitors(&inner, 10, &[]);
@@ -5312,7 +5386,7 @@ mod keep_tests {
         apply_vdisplay_monitors(&inner, 10, &[auto_mon]);
         let committed = inner.store.lock().unwrap().vdisplay_pref(&dev_id);
         assert!(committed.has_auto && !committed.auto_mode);
-        assert_eq!((committed.custom_w, committed.custom_h, committed.custom_hz), (1080, 1920, 90));
+        assert_eq!((committed.custom_w, committed.custom_h, committed.custom_hz, committed.custom_dpi), (1080, 1920, 90, 225));
         assert_eq!(cb.0.load(Ordering::Relaxed), 1);
 
         // The next Hello sees a confirmed selection even before the worker runs.
@@ -5341,6 +5415,44 @@ mod keep_tests {
         let (_, reloaded) = Store::load(&dir).unwrap();
         assert_eq!(reloaded.vdisplay_pref(&dev_id).last_display_id, "C");
         assert_eq!(reloaded.vdisplay_pref(&other).last_display_id, "X");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn android_density_and_host_memory_round_trip_across_sessions() {
+        assert_eq!(android_display_scale(160), 100);
+        assert_eq!(android_display_scale(420), 250);
+        assert_eq!(android_display_scale(640), 300);
+        let spec = normalize_phone_spec(1081, 2179, 120, android_display_scale(360));
+        assert_eq!((spec.width, spec.height, spec.hz, spec.dpi_percent), (2178, 1080, 120, 225));
+        let dir = std::env::temp_dir().join(format!("rc-display-memory-{}", SecretKey::generate().public()));
+        let inner = offline_inner(&dir);
+        inner.session_gen.store(7, Ordering::SeqCst);
+        let first = display_memory_hook(&inner, "first", 7, 8);
+        let other = display_memory_hook(&inner, "second", 7, 8);
+        let create = |id: &str| Some(VdisplayMemoryEvent::Created { id: id.to_owned(), spec });
+        (first.on_event)(create("temp"));
+        assert!((first.restore)().is_empty());
+        (first.on_event)(None);
+        inner.store.lock().unwrap().save_vdisplay_pref("first", |p| p.remember_vdisplays = true);
+        (first.on_event)(create("screen"));
+        assert!((other.restore)().is_empty());
+        (first.on_event)(None);
+        assert!(inner.owned_displays.lock().unwrap().is_empty());
+        assert_eq!((first.restore)(), [spec]);
+        let (_, saved) = Store::load(&dir).unwrap();
+        assert_eq!(saved.vdisplay_pref("first").remembered_vdisplays, [spec]);
+        inner.session_gen.store(8, Ordering::SeqCst);
+        (first.on_event)(create("stale"));
+        assert!(inner.owned_displays.lock().unwrap().is_empty());
+        assert!((first.restore)().is_empty());
+        let next = display_memory_hook(&inner, "first", 8, 9);
+        assert_eq!((next.restore)(), [spec]);
+        (next.on_event)(Some(VdisplayMemoryEvent::Snapshot(vec![
+            VdisplayMemoryEntry { id: "screen2".into(), saved_index: Some(0), spec },
+        ])));
+        (next.on_event)(Some(VdisplayMemoryEvent::Closed { id: "screen2".into() }));
+        assert!((next.restore)().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5410,6 +5522,8 @@ mod keep_tests {
             display_save_revision: AtomicU64::new(0),
             confirmed_display_writes: Mutex::new(BTreeMap::new()),
             session_monitor_dpi: Mutex::new(BTreeMap::new()),
+            owned_displays: Mutex::default(),
+            android_scale: AtomicU16::new(0),
             audio: Mutex::new(AudioEngineState::default()),
             audio_runtime: Arc::new(AudioRuntime::new(false, 100)),
             cb: Arc::new(NoopCb(file_events)),

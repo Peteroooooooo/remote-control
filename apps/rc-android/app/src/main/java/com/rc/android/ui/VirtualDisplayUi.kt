@@ -32,6 +32,8 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.DesktopWindows
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -208,6 +210,7 @@ fun CreateVirtualDisplayOverlay(
     virtualCount: Int,
     phoneSpec: PhoneDisplaySpec,
     pref: VdisplayPref,
+    onRememberDisplays: (Boolean) -> Unit,
     onDismiss: () -> Unit,
     onInstallDriver: () -> Unit,
     onCreate: (autoMode: Boolean, width: Int, height: Int, hz: Int) -> Unit,
@@ -534,6 +537,23 @@ fun CreateVirtualDisplayOverlay(
                                 fontSize = 11.sp,
                                 lineHeight = 16.sp,
                                 modifier = Modifier.padding(horizontal = 2.dp),
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth().toggleable(
+                                value = pref.rememberVdisplays,
+                                onValueChange = onRememberDisplays,
+                            ),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(checked = pref.rememberVdisplays, onCheckedChange = null)
+                            Text(
+                                text = if (s.isEn) "Restore virtual displays on reconnect to this host"
+                                    else "下次连接此主机时恢复虚拟屏、刷新率和缩放",
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                modifier = Modifier.padding(start = 8.dp),
                             )
                         }
 

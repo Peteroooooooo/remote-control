@@ -136,6 +136,10 @@ fn skylight_cursor() -> Option<&'static SkyLightCursor> {
     .as_ref()
 }
 
+pub(crate) fn allow_background_cursor() {
+    let _ = skylight_cursor();
+}
+
 fn reveal_cursor_if_hidden() {
     if unsafe { CGCursorIsVisible() } != 0 {
         return;
@@ -384,11 +388,36 @@ impl WheelAxis {
     }
 }
 
+fn is_terminal(bundle: &str) -> bool {
+    matches!(bundle,
+        "com.apple.Terminal" | "com.googlecode.iterm2" | "com.mitchellh.ghostty" |
+        "org.alacritty" | "net.kovidgoyal.kitty" | "com.github.wez.wezterm" | "dev.warp.Warp-Stable")
+}
+
+fn terminal_in_front() -> bool {
+    objc2::rc::autoreleasepool(|_| {
+        objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication()
+            .and_then(|app| app.bundleIdentifier()).is_some_and(|id| is_terminal(&id.to_string()))
+    })
+}
+
+/// Relabel only this C event, including its side-specific flags. Keep the
+/// physical modifier ledger intact for other keys and disconnect cleanup.
+fn terminal_c_flags(flags: u64) -> u64 {
+    if flags & FLAG_COMMAND == 0 { return flags; }
+    let mut out = (flags & !(FLAG_COMMAND | side_flag(0x37) | side_flag(0x36))) | FLAG_CONTROL;
+    if flags & side_flag(0x37) != 0 { out |= side_flag(0x3B); }
+    if flags & side_flag(0x36) != 0 { out |= side_flag(0x3E); }
+    out
+}
+
 pub struct Injector {
     src: CGEventSourceRef,
     display: Rect,
     /// Mac keys held down (to let go of them in `release_all`).
     keys: Vec<u16>,
+    smart_windows_keys: bool,
+    terminal_c: bool,
     /// Buttons held: bit 0 left, 1 right, 2 middle, 3 back, 4 forward.
     buttons: u8,
     pos: (f64, f64),
@@ -420,6 +449,8 @@ impl Injector {
             src,
             display,
             keys: Vec::new(),
+            smart_windows_keys: false,
+            terminal_c: false,
             buttons: 0,
             pos: cursor_location(),
             last_click: None,
@@ -427,6 +458,10 @@ impl Injector {
             mod_changed: None,
             wheel_axes: Default::default(),
         }
+    }
+
+    pub(crate) fn set_smart_windows_keys(&mut self, enabled: bool) {
+        self.smart_windows_keys = enabled;
     }
 
     pub fn set_display(&mut self, display: Rect) {
@@ -634,6 +669,12 @@ impl Injector {
         }
         if down {
             if !self.keys.contains(&mac) {
+                if mac == 0x08 {
+                    // Resolve once per press. Repeats and key-up must agree even if focus changes.
+                    self.terminal_c = self.smart_windows_keys
+                        && self.flags() & (FLAG_SHIFT | FLAG_CONTROL | FLAG_ALTERNATE | FLAG_COMMAND) == FLAG_COMMAND
+                        && terminal_in_front();
+                }
                 self.keys.push(mac);
             }
         } else {
@@ -644,10 +685,12 @@ impl Injector {
         if !e.is_null() {
             unsafe {
                 let other = CGEventGetFlags(e) & !MODIFIER_FLAGS;
-                CGEventSetFlags(e, other | self.flags() | key_flags(mac));
+                let flags = if mac == 0x08 && self.terminal_c { terminal_c_flags(self.flags()) } else { self.flags() };
+                CGEventSetFlags(e, other | flags | key_flags(mac));
             }
         }
         post(e);
+        if mac == 0x08 && !down { self.terminal_c = false; }
         if modifier {
             self.mod_changed = Some(Instant::now());
         }
@@ -678,6 +721,7 @@ impl Injector {
     }
 
     pub fn release_all(&mut self, _reason: &str) {
+        self.terminal_c = false;
         for k in std::mem::take(&mut self.keys).into_iter().rev() {
             let e = unsafe { CGEventCreateKeyboardEvent(self.src, k, false) };
             post(e);
@@ -782,6 +826,20 @@ mod tests {
         assert_eq!(vertical.pixels(1, start + Duration::from_millis(300)), 1);
         assert_eq!(horizontal.pixels(-1, start + Duration::from_millis(301)), 0);
         assert_eq!(horizontal.pixels(-2, start + Duration::from_millis(302)), -1);
+    }
+
+    #[test]
+    fn terminal_interrupt_keeps_control_side_and_does_not_change_copy_elsewhere() {
+        assert!(is_terminal("com.apple.Terminal"));
+        assert!(is_terminal("com.googlecode.iterm2"));
+        assert!(!is_terminal("com.apple.finder"));
+        assert!(!is_terminal("com.apple.Terminal.other"));
+        for (win_ctrl, mac_ctrl) in [(0x1D, 0x3B), (0xE01D, 0x3E)] {
+            let held = [scan_to_mac(win_ctrl).unwrap()];
+            assert_eq!(terminal_c_flags(flags_of(&held)), flags_of(&[mac_ctrl]));
+            assert_ne!(flags_of(&held) & FLAG_COMMAND, 0);
+        }
+        assert_eq!(terminal_c_flags(0), 0);
     }
 
     #[test]

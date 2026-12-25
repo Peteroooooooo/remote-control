@@ -15,7 +15,7 @@ use windows::{
         Devices::Display::{
             DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS,
             QDC_VIRTUAL_MODE_AWARE, SDC_ALLOW_CHANGES, SDC_APPLY,
-            SDC_USE_SUPPLIED_DISPLAY_CONFIG,
+            SDC_USE_DATABASE_CURRENT, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
         },
         Foundation::{ERROR_SUCCESS, LUID},
         Graphics::Gdi::{DISPLAYCONFIG_PATH_ACTIVE, DISPLAYCONFIG_PATH_MODE_IDX_INVALID},
@@ -143,6 +143,7 @@ pub(super) struct ManagerInner {
     pub(super) op_lock: Mutex<()>,
     pub(super) state: Mutex<State>,
     pub(super) on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    pub(super) on_driver_loss: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pub(super) restore_cancelled: AtomicBool,
     pub(super) stop: AtomicBool,
     pub(super) wake: Condvar,
@@ -310,6 +311,7 @@ impl VirtualDisplayManager {
                     persistent_replug_attempted: HashSet::new(),
                 }),
                 on_change: Mutex::new(on_change),
+                on_driver_loss: Mutex::new(None),
                 restore_cancelled: AtomicBool::new(false),
                 stop: AtomicBool::new(false),
                 wake: Condvar::new(),
@@ -335,11 +337,13 @@ impl VirtualDisplayManager {
             .name("vdisplay-keepalive".into())
             .spawn(move || {
                 let mgr = VirtualDisplayManager { inner: inner.clone() };
+                let mut ping_failures = 0;
                 let mut last_maint = Instant::now();
                 let mut last_drift_check = Instant::now();
                 let mut st = inner.state.lock().unwrap();
                 while !inner.stop.load(Ordering::Relaxed) {
                     if !st.has_active_lease() {
+                        ping_failures = 0;
                         st = inner.wake.wait(st).unwrap();
                         continue;
                     }
@@ -352,8 +356,12 @@ impl VirtualDisplayManager {
                         None => false,
                     };
                     drop(st);
-                    if let Err(e) = inner.hw.sudo_ping() {
+                    let ping = inner.hw.sudo_ping();
+                    if let Err(e) = &ping {
                         log!("vdisplay: keepalive ping failed: {e:#}");
+                    }
+                    if !inner.stop.load(Ordering::Relaxed) {
+                        mgr.observe_ping(&mut ping_failures, ping.is_ok());
                     }
                     if !inner.stop.load(Ordering::Relaxed)
                         && last_maint.elapsed() >= Duration::from_secs(5)
@@ -389,6 +397,24 @@ impl VirtualDisplayManager {
         VdisplayCapabilities {
             supported: self.driver_state(false) == DriverState::Installed,
             max_displays: MAX_VIRTUAL_DISPLAYS as u8,
+        }
+    }
+
+    pub(crate) fn on_driver_loss(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        *self.inner.on_driver_loss.lock().unwrap() = Some(cb);
+    }
+
+    pub(super) fn observe_ping(&self, failures: &mut u8, ok: bool) {
+        if ok || !self.is_physical_privacy_active() {
+            *failures = 0;
+            return;
+        }
+        *failures += 1;
+        if *failures >= 3 {
+            *failures = 0;
+            // The recovery callback must be free to enter the manager again.
+            let callback = self.inner.on_driver_loss.lock().unwrap().clone();
+            if let Some(cb) = callback { cb(); }
         }
     }
 
@@ -435,6 +461,10 @@ impl VirtualDisplayManager {
     }
 
     pub fn has_active_physical_output(&self) -> bool {
+        self.query_physical_output().unwrap_or(false)
+    }
+
+    pub(crate) fn query_physical_output(&self) -> Result<bool> {
         let keys: Vec<TargetKey> = {
             let st = self.inner.state.lock().unwrap();
             st.desired
@@ -444,10 +474,28 @@ impl VirtualDisplayManager {
                 .map(|l| TargetKey::from_parts(l.adapter_luid, l.target_id))
                 .collect()
         };
-        match self.inner.hw.query_config(QDC_ONLY_ACTIVE_PATHS) {
-            Ok((paths, _)) => has_physical_active_output_keys(&paths, &keys),
-            Err(_) => true,
+        let (paths, _) = self.inner.hw.query_config(QDC_ONLY_ACTIVE_PATHS)?;
+        Ok(has_physical_active_output_keys(&paths, &keys))
+    }
+
+    /// Last resort when a failed driver operation prevents normal reconciliation.
+    /// Only a verified physical scanout may release the recovery marker.
+    pub(crate) fn restore_database_output(&self) -> Result<()> {
+        let _op = self.inner.op_lock.lock().unwrap();
+        let rc = self.inner.hw.set_display_config(None, None, SDC_APPLY | SDC_USE_DATABASE_CURRENT);
+        if rc != 0 || !self.query_physical_output()? {
+            bail!("could not restore physical output from Windows (SetDisplayConfig {rc})");
         }
+        let mut st = self.inner.state.lock().unwrap();
+        st.desired.physical_privacy = false;
+        st.desired.physical_snapshot = None;
+        st.desired.virtuals.retain(|v| v.slot != 0);
+        let known: HashSet<_> = st.desired.virtuals.iter().map(|v| v.id.clone()).collect();
+        st.live.retain(|id, _| known.contains(id));
+        drop(st);
+        self.inner.wake.notify_all();
+        self.notify();
+        Ok(())
     }
 
     pub(crate) fn privacy_target_display_id(&self) -> Option<String> {
@@ -755,6 +803,7 @@ impl VirtualDisplayManager {
 
         // Step 3 (Irreversible last): sudo_remove removed virtual displays.
         // Judge success directly from sudo_remove's return value (not confirm_target_removed on inactive paths).
+        let exiting_privacy = prev_desired.physical_privacy && !next.physical_privacy;
         let mut remove_err: Option<anyhow::Error> = None;
         for spec in &removed_specs {
             match hw.sudo_remove(spec.guid) {
@@ -778,8 +827,8 @@ impl VirtualDisplayManager {
         // When exiting physical privacy with 0 remaining virtual displays, Windows usually
         // restores its saved database topology automatically on sudo_remove; if not, restore snapshot.
         let mut exit_restore_err: Option<anyhow::Error> = None;
-        if prev_desired.physical_privacy && !next.physical_privacy && remove_err.is_none() {
-            if next.virtuals.is_empty() {
+        if exiting_privacy {
+            if next.virtuals.is_empty() && remove_err.is_none() {
                 let deadline = Instant::now() + Duration::from_millis(1500);
                 let mut physical_back = false;
                 let snap_ref = prev_desired.physical_snapshot.as_ref();
@@ -808,7 +857,7 @@ impl VirtualDisplayManager {
                     exit_restore_err = Some(e);
                 }
             } else {
-                if !removed_keys.is_empty() {
+                if !removed_keys.is_empty() && remove_err.is_none() {
                     let deadline = Instant::now() + Duration::from_millis(1500);
                     while Instant::now() < deadline {
                         let Ok((all, _)) = hw.query_config(QDC_ALL_PATHS) else {
@@ -836,12 +885,19 @@ impl VirtualDisplayManager {
             }
         }
 
-        if prev_desired.physical_privacy
-            && !next.physical_privacy
-            && (remove_err.is_some() || exit_restore_err.is_some())
-        {
+        if exiting_privacy && exit_restore_err.is_some() {
+            // Retain the snapshot for a retry, but don't black out a partially
+            // restored physical desktop during the post-calibration pass.
             next.physical_privacy = true;
             next.physical_snapshot = prev_desired.physical_snapshot;
+        } else if exiting_privacy && remove_err.is_some() && self.has_active_physical_output() {
+            // A failed unplug must not keep privacy (or its keepalive) alive.
+            // Slot zero is disposable; the driver reaps it when pings stop.
+            for spec in &removed_specs {
+                if spec.slot == 0 { working_live.remove(&spec.id); }
+            }
+            next.virtuals.retain(|spec| spec.slot != 0);
+            remove_err = None;
         }
 
         // Step 4: Full-fleet idempotent mode & DPI calibration for all active managed virtual displays.
@@ -850,7 +906,7 @@ impl VirtualDisplayManager {
         // Step 4.5: Under physical privacy, Step 3 (PnP departure) or Step 4 (GDI mode/DPI calibration)
         // can wake physical monitors on some GPUs. Re-isolate them inside op_lock before releasing it
         // (fast no-op when CCD is already clean).
-        if next.physical_privacy {
+        if next.physical_privacy && !exiting_privacy {
             let final_keys: Vec<TargetKey> = next
                 .virtuals
                 .iter()

@@ -26,10 +26,39 @@ unsafe extern "C" {
     fn CFRunLoopGetCurrent() -> Ref;
     fn CFRunLoopAddSource(loop_ref: Ref, source: Ref, mode: CFStringRef);
     fn CFRunLoopRemoveSource(loop_ref: Ref, source: Ref, mode: CFStringRef);
-    fn CFRunLoopRunInMode(mode: CFStringRef, seconds: f64, once: bool) -> i32;
+    fn CFRunLoopRun();
+    fn CFRunLoopStop(run: Ref);
+    fn CFRunLoopWakeUp(run: Ref);
+    fn CFRunLoopPerformBlock(run: Ref, mode: CFStringRef, block: &block2::DynBlock<dyn Fn()>);
 }
+#[derive(Default)]
+pub(super) struct Wake(std::sync::Mutex<Option<usize>>);
+
+impl Wake {
+    pub(super) fn stop(&self) {
+        // The lock keeps the tap thread and its run loop alive. Queue the
+        // stop so a request just before CFRunLoopRun is not lost.
+        let slot = self.0.lock().unwrap();
+        if let Some(run) = *slot {
+            unsafe {
+                let stop = block2::RcBlock::new(|| CFRunLoopStop(CFRunLoopGetCurrent()));
+                CFRunLoopPerformBlock(run as Ref, kCFRunLoopDefaultMode, &stop);
+                CFRunLoopWakeUp(run as Ref);
+            }
+        }
+    }
+}
+
 fn bounds() -> crate::macsys::Rect {
-    crate::macsys::display_bounds(unsafe { crate::macsys::CGMainDisplayID() })
+    let mut rect = crate::macsys::display_bounds(unsafe { crate::macsys::CGMainDisplayID() });
+    for id in crate::macsys::active_displays() {
+        let display = crate::macsys::display_bounds(id);
+        rect.left = rect.left.min(display.left);
+        rect.top = rect.top.min(display.top);
+        rect.right = rect.right.max(display.right);
+        rect.bottom = rect.bottom.max(display.bottom);
+    }
+    rect
 }
 pub(super) fn injector() -> crate::inject::Injector {
     crate::inject::Injector::new(bounds())
@@ -43,6 +72,7 @@ pub(super) struct CursorGuard {
 
 impl CursorGuard {
     pub(super) fn enter() -> Self {
+        crate::inject::allow_background_cursor();
         let display = unsafe { crate::macsys::CGMainDisplayID() };
         Self {
             display,
@@ -104,14 +134,16 @@ fn tap_action(kind: u32, timeouts: &mut u8) -> TapAction {
     }
 }
 
-fn wheel(c: &mut Capture, vertical: i64, horizontal: i64) -> bool {
+fn wheel(c: &mut Capture, vertical: i64, horizontal: i64, pixels: bool) -> bool {
     if !c.remote {
         return false;
     }
     // Quartz axis 2 is positive left. The wire uses positive right.
     for (value, horizontal) in [(vertical, false), (horizontal, true)] {
         if value != 0 {
-            let delta = value.saturating_mul(if horizontal { -120 } else { 120 });
+            // Preserve sub-line trackpad movement (roughly ten points per line).
+            let unit = if pixels { 12 } else { 120 };
+            let delta = value.saturating_mul(if horizontal { -unit } else { unit });
             c.forward(Msg::Wheel {
                 delta: delta.clamp(i16::MIN.into(), i16::MAX.into()) as i16,
                 horizontal,
@@ -134,86 +166,12 @@ fn physical_scan(scan: u16) -> u16 {
     }
 }
 
-fn command_shortcut(scan: u16) -> bool {
-    matches!(
-        scan,
-        0x1e | 0x2e | 0x2f | 0x2d | 0x2c | 0x15 // A C V X Z Y
-        | 0x1f | 0x21 | 0x31 | 0x18 | 0x19     // S F N O P
-        | 0x14 | 0x11 | 0x26 | 0x13 // T W L R
-    )
-}
-
-#[derive(Default)]
-struct SmartKeys {
-    // Delay Command until we know the chord. Never press Win before Ctrl+C.
-    command: Option<u16>,
-    sent_command: Option<u16>,
-}
-
-impl SmartKeys {
-    fn resolve_command(&mut self, c: &mut Capture, shortcut: bool) {
-        let Some(command) = self.command else { return };
-        let held = c.hotkeys.held & !c.hotkeys.released;
-        let scan = if shortcut && held & (CTRL | ALT) == 0 {
-            0xe01d // right Ctrl, distinct from physical Control
-        } else {
-            command
-        };
-        if self.sent_command != Some(scan) {
-            if let Some(previous) = self.sent_command.replace(scan) {
-                c.forward(Msg::Key {
-                    scan: previous,
-                    down: false,
-                });
-            }
-            c.forward(Msg::Key { scan, down: true });
-        }
-    }
-
-    fn key(&mut self, c: &mut Capture, scan: u16, down: bool) {
-        let held = c.hotkeys.held & !c.hotkeys.released;
-        match scan {
-            0xe05b | 0xe05c => {
-                if down {
-                    self.command.get_or_insert(scan);
-                } else if held & META == 0
-                    && let Some(command) = self.command.take()
-                {
-                    let sent = self.sent_command.take().unwrap_or_else(|| {
-                        // A tap of Command alone is a Windows key tap.
-                        c.forward(Msg::Key {
-                            scan: command,
-                            down: true,
-                        });
-                        command
-                    });
-                    c.forward(Msg::Key {
-                        scan: sent,
-                        down: false,
-                    });
-                }
-            }
-            0x1d | 0xe01d => {
-                // Both physical Control keys share the left Ctrl slot.
-                if (down && held & CTRL != CTRL) || (!down && held & CTRL == 0) {
-                    c.forward(Msg::Key { scan: 0x1d, down });
-                }
-            }
-            _ => {
-                if down && !MODIFIERS.contains(&scan) {
-                    self.resolve_command(c, command_shortcut(scan));
-                }
-                c.forward(Msg::Key { scan, down });
-            }
-        }
-    }
-}
-
 struct TapState<'a> {
     capture: &'a mut Capture,
     tap: Ref,
     timeouts: u8,
-    smart: Option<SmartKeys>,
+    smart: Option<crate::rcy::SmartMacMapper>,
+    physical: bool,
 }
 
 impl TapState<'_> {
@@ -227,9 +185,9 @@ impl TapState<'_> {
             return false;
         }
         if let Some(keys) = &mut self.smart {
-            keys.key(c, physical, down);
+            keys.key(physical, down, |scan, down| { c.forward(Msg::Key { scan, down }); });
         } else {
-            c.forward(Msg::Key { scan, down });
+            c.forward(Msg::Key { scan: if self.physical { physical } else { scan }, down });
         }
         true
     }
@@ -249,6 +207,7 @@ unsafe extern "C" fn event(_: Ref, kind: u32, ev: Ref, info: Ref) -> Ref {
         }
         TapAction::Stop => {
             c.enabled.store(false, Ordering::Release);
+            unsafe { CFRunLoopStop(CFRunLoopGetCurrent()) };
             return ev;
         }
         TapAction::Input => {}
@@ -259,9 +218,9 @@ unsafe extern "C" fn event(_: Ref, kind: u32, ev: Ref, info: Ref) -> Ref {
     }
     if let Some(keys) = &mut state.smart {
         if !c.remote {
-            *keys = SmartKeys::default();
+            *keys = Default::default();
         } else if matches!(kind, 1 | 3 | 22 | 25) {
-            keys.resolve_command(c, false);
+            keys.command_as_win(|scan, down| { c.forward(Msg::Key { scan, down }); });
         }
     }
     let handled = match kind {
@@ -273,12 +232,21 @@ unsafe extern "C" fn event(_: Ref, kind: u32, ev: Ref, info: Ref) -> Ref {
             button: field(3) as u8,
             down: kind % 2 == 1,
         }),
-        22 => wheel(c, field(11), field(12)),
+        22 if field(88) != 0 => wheel(c, field(96), field(97), true),
+        22 => wheel(c, field(11), field(12), false),
         10..=12 => {
             let key = field(9) as u16;
             let Some(scan) = crate::macviewer::mac_to_scan(key) else {
                 return ev;
             };
+            if kind == 12 && key == 0x39 {
+                // Caps Lock reports one flags-changed event per toggle.
+                if state.key(scan, true) {
+                    state.key(scan, false);
+                    return std::ptr::null_mut();
+                }
+                return ev;
+            }
             let down = if kind == 12 {
                 let Some(bit) = crate::macviewer::modifier_bit(key) else {
                     return ev;
@@ -294,10 +262,11 @@ unsafe extern "C" fn event(_: Ref, kind: u32, ev: Ref, info: Ref) -> Ref {
     if handled { std::ptr::null_mut() } else { ev }
 }
 
-pub(super) fn capture(c: &mut Capture, smart_mac_keys: bool) -> Result<()> {
+pub(super) fn capture(c: &mut Capture, wake: &Wake, keys: KeyMode) -> Result<()> {
     // Initialize the key lookup table before the event tap can call us.
     let _ = crate::macviewer::mac_to_scan(0);
     let display = bounds();
+    c.origin = (display.left, display.top);
     c.width = display.width().max(2);
     c.height = display.height().max(2);
     let enabled = c.enabled.clone();
@@ -305,7 +274,8 @@ pub(super) fn capture(c: &mut Capture, smart_mac_keys: bool) -> Result<()> {
         capture: c,
         tap: std::ptr::null_mut(),
         timeouts: 0,
-        smart: smart_mac_keys.then(SmartKeys::default),
+        smart: (keys == KeyMode::Smart).then(Default::default),
+        physical: keys == KeyMode::Physical,
     };
     let mask = [1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 22, 25, 26, 27]
         .into_iter()
@@ -323,9 +293,11 @@ pub(super) fn capture(c: &mut Capture, smart_mac_keys: bool) -> Result<()> {
         let run = CFRunLoopGetCurrent();
         CFRunLoopAddSource(run, source, kCFRunLoopDefaultMode);
         CGEventTapEnable(tap, true);
-        while enabled.load(Ordering::Acquire) {
-            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+        *wake.0.lock().unwrap() = Some(run as usize);
+        if enabled.load(Ordering::Acquire) {
+            CFRunLoopRun();
         }
+        *wake.0.lock().unwrap() = None;
         CGEventTapEnable(tap, false);
         CFRunLoopRemoveSource(run, source, kCFRunLoopDefaultMode);
         CFRelease(source);
@@ -362,7 +334,8 @@ mod tests {
             capture: &mut capture,
             tap: std::ptr::null_mut(),
             timeouts: 0,
-            smart: smart.then(SmartKeys::default),
+            smart: smart.then(Default::default),
+            physical: false,
         });
         std::iter::from_fn(|| rx.rx.try_recv().ok().map(|control| control.msg)).collect()
     }
@@ -370,13 +343,15 @@ mod tests {
     #[test]
     fn diagonal_scroll_sends_both_axes_and_reverses_only_horizontal() {
         let messages = remote_input(false, |state| {
-            assert!(wheel(state.capture, 0, 0));
-            assert!(wheel(state.capture, 2, -1));
-            assert!(wheel(state.capture, 0, i64::MAX));
+            assert!(wheel(state.capture, 0, 0, false));
+            assert!(wheel(state.capture, 1, 0, true));
+            assert!(wheel(state.capture, 2, -1, false));
+            assert!(wheel(state.capture, 0, i64::MAX, false));
         });
         assert_eq!(
             messages,
             [
+                Msg::Wheel { delta: 12, horizontal: false },
                 Msg::Wheel {
                     delta: 240,
                     horizontal: false
@@ -398,7 +373,7 @@ mod tests {
     }
 
     #[test]
-    fn smart_command_uses_right_ctrl_only_for_whitelisted_shortcuts() {
+    fn smart_command_matches_the_viewer_for_shortcuts_and_unlisted_keys() {
         let messages = remote_input(true, |state| {
             assert!(state.key(0x1d, true)); // Command
             for scan in [0x2e, 0x2f, 0x10] {
@@ -411,12 +386,14 @@ mod tests {
         assert_eq!(
             messages,
             [
-                key(0xe01d, true),
+                key(0x1d, true),
                 key(0x2e, true),
                 key(0x2e, false),
+                key(0x1d, false),
+                key(0x1d, true),
                 key(0x2f, true),
                 key(0x2f, false),
-                key(0xe01d, false),
+                key(0x1d, false),
                 key(0xe05b, true),
                 key(0x10, true),
                 key(0x10, false),
@@ -427,7 +404,7 @@ mod tests {
 
     #[test]
     fn physical_control_and_unmapped_command_keep_their_own_key_pairs() {
-        for (smart, input, expected) in [(true, 0xe05c, 0x1d), (true, 0xe01d, 0xe05c), (false, 0x1d, 0x1d)] {
+        for (smart, input, expected) in [(true, 0xe05c, 0x1d), (true, 0xe01d, 0xe05b), (false, 0x1d, 0x1d)] {
             let messages = remote_input(smart, |state| {
                 assert!(state.key(input, true));
                 assert!(state.key(input, false));
