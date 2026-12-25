@@ -58,7 +58,9 @@ jobs:
       - name: Test desktop and display regressions
         run: |
           cargo test --locked -p remote-control --bin remote-control -- \
-            update::tests rcy::tests term::protocol term::wsl term::kvm files::sync privacy::tests vdisplay::tests
+            update::tests rcy::tests term::protocol term::wsl term::kvm files::sync privacy::tests vdisplay::tests \
+            privacy::watchdog_tests term::client::tests term_proc::tests::win32_command_line \
+            term_proc::tests::checked_output clipsync::tests
       - name: Build unsigned executable
         run: cargo build --locked -p remote-control ${{ inputs.profile == 'release' && '--release' || '' }}
       - name: Smoke test Windows CLI
@@ -92,7 +94,8 @@ jobs:
       - name: Test desktop regressions
         run: |
           cargo test --locked -p remote-control --bin remote-control -- \
-            update::tests rcy::tests term::protocol term::wsl term::kvm files::sync
+            update::tests rcy::tests term::protocol term::wsl term::kvm files::sync \
+            term::client::tests clipsync::tests
       - name: Build arm64 executable
         run: cargo build --locked -p remote-control ${{ inputs.profile == 'release' && '--release' || '' }}
       - name: Bundle with ad hoc signing and smoke test macOS CLI
@@ -133,7 +136,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install Android NDK and cargo-ndk
         run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "ndk;$NDK_VERSION"
+          (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "ndk;$NDK_VERSION" > /dev/null
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
           cargo install cargo-ndk --locked --version 4.1.2
       - name: Build arm64 JNI library
