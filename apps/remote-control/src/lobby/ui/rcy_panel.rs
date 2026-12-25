@@ -145,7 +145,7 @@ pub(super) fn settings(ui: &mut egui::Ui, key: &Path, snap: &Snap) {
             &mut c.sync_receive,
             tr("允许同步至 Downloads/RemoteControl/Sync", "Allow sync into Downloads/RemoteControl/Sync"),
         );
-        crate::files::sync::panel(ui);
+        crate::files::sync::panel(ui, key);
         ui.separator();
         let mut reload = false;
         ui.horizontal_wrapped(|ui| {

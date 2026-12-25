@@ -9,8 +9,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) fn path() -> PathBuf {
-    crate::store::settings_path(&crate::net::default_key_path()).with_file_name("rcy-sync.json")
+pub(super) fn path(key: &Path) -> PathBuf {
+    crate::store::settings_path(key).with_file_name("rcy-sync.json")
 }
 
 fn default_rate() -> u32 {

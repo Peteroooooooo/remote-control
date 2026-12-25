@@ -308,6 +308,8 @@ pub fn run(a: LobbyArgs) -> Result<()> {
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
             let code = rt.block_on(crate::goaway::wait());
+            #[cfg(win_mac_desktop)]
+            crate::files::sync::shutdown();
             b.flush_undoables();
             b.goodbye(code);
             crate::goaway::done();
@@ -315,6 +317,8 @@ pub fn run(a: LobbyArgs) -> Result<()> {
         });
     }
     let r = ui::run(b.clone(), hidden);
+    #[cfg(win_mac_desktop)]
+    crate::files::sync::shutdown();
     b.flush_undoables();
     b.goodbye(net::CLOSE_STOPPED);
     r

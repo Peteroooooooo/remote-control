@@ -34,9 +34,9 @@ const MAX_FRAME: usize = 1 << 20;
 const IO_WAIT: Duration = Duration::from_secs(60);
 const IDLE: Duration = Duration::from_secs(300);
 const DEBOUNCE: Duration = Duration::from_millis(400);
-type Listing = Vec<(String, bool, u64)>;
 
-#[derive(clap::Args)]
+
+#[derive(Clone, clap::Args)]
 pub struct Args {
     device: String,
     #[arg(required = true)]
@@ -101,7 +101,9 @@ async fn read(stream: &mut RecvStream, kind: u8) -> Result<Vec<u8>> {
         .await??
         .context("sync stream ended")?;
     if tag == ERROR {
-        return Err(anyhow::anyhow!("sync rejected: {}", String::from_utf8_lossy(&bytes)).context(FileFailure));
+        let reason = String::from_utf8_lossy(&bytes);
+        let error = anyhow::anyhow!("sync rejected: {reason}");
+        return Err(if permanent_rejection(&reason) { error.context(FileFailure) } else { error });
     }
     ensure!(tag == kind, "unexpected sync frame");
     Ok(bytes)
@@ -400,7 +402,12 @@ pub async fn serve(mut tx: SendStream, mut rx: RecvStream, service: bool, key: &
             Ok(reply) => send(&mut tx, DONE, &reply).await?,
             Err(e) => {
                 // Unread DATA may remain after a failed write. Retire just this stream.
-                send(&mut tx, ERROR, e.to_string().as_bytes()).await?;
+                let reason = if retryable(&e) {
+                    e.to_string()
+                } else {
+                    format!("permanent: {e}")
+                };
+                send(&mut tx, ERROR, reason.as_bytes()).await?;
                 return Ok(());
             }
         }
@@ -408,6 +415,12 @@ pub async fn serve(mut tx: SendStream, mut rx: RecvStream, service: bool, key: &
 }
 
 type Changes = BTreeMap<PathBuf, bool>;
+
+fn merge_changes(retry: &mut Changes, events: Changes) {
+    for (path, recursive) in events {
+        *retry.entry(path).or_default() |= recursive;
+    }
+}
 
 // A change to an ignore file affects existing siblings and descendants even
 // when none of those files emit an event. Never enqueue the rules as content.
@@ -426,6 +439,16 @@ struct Events {
 }
 
 impl Events {
+    fn notify(&self, event: notify::Event, control: &Control) {
+        if event.need_rescan() {
+            // A rescan is independent of ordinary path batches (including
+            // empty overflow notifications and an in-progress retry delay).
+            control.now.notify_one();
+        } else {
+            self.record(event);
+        }
+    }
+
     fn record(&self, event: notify::Event) {
         use notify::{EventKind, event::ModifyKind};
         if event.kind.is_access() || event.paths.is_empty() {
@@ -504,9 +527,11 @@ impl Rules {
         for name in [".git/info/exclude", ".gitignore", ".ignore"] {
             let file = dir.join(name);
             if file.is_file()
-                && let Some(err) = rules.add(file)
+                && let Some(err) = rules.add(&file)
             {
-                return Err(err.into());
+                // GitignoreBuilder retains the other valid patterns.
+                if err.io_error().is_some() { return Err(err.into()); }
+                eprintln!("sync: ignoring invalid pattern in {}: {err}", file.display());
             }
         }
         self.local.insert(dir.into(), rules.build()?);
@@ -553,10 +578,10 @@ impl Rules {
 }
 
 impl Folder {
-    fn new(root: PathBuf, args: &Args, peer: &iroh::EndpointId, task: &str) -> Result<Self> {
+    fn new(root: PathBuf, args: &Args, peer: &iroh::EndpointId, task: &str, key: &Path) -> Result<Self> {
         let name = config::source(&root)?;
         let filters = config::filters(&root, &args.exclude)?;
-        let cache = SyncIndex::path(peer, &root, task);
+        let cache = SyncIndex::path(key, peer, &root, task);
         let index = SyncIndex::load(&cache).unwrap_or_else(|e| {
             eprintln!("sync: rebuilding {}: {e}", cache.display());
             SyncIndex::default()
@@ -579,6 +604,7 @@ impl Folder {
     }
 
     fn collect(&mut self, folder: usize, args: &Args, changes: Option<&Changes>, force: bool, batch: &mut Batch) {
+        let errors_before = batch.errors;
         let mut paths = BTreeSet::new();
         let mut rules = Rules::default();
         let mut walk: Vec<(PathBuf, usize)> = Vec::new();
@@ -699,7 +725,7 @@ impl Folder {
                 batch.error(format!("{}: {e:#}", src.display()));
             }
         }
-        if changes.is_none() && batch.errors == 0 {
+        if changes.is_none() && batch.errors == errors_before {
             self.index.retain(&seen);
         }
     }
@@ -710,7 +736,7 @@ fn prepare(src: &Path, max_bytes: u64) -> Result<FileMeta> {
     ensure!(stamp.len <= max_bytes, "file exceeds size limit");
     let mtime_ms = modified(&file.metadata()?)?;
     let block_hashes = hash_blocks(&mut file, stamp.len)?;
-    ensure!(identity(&file)? == stamp, "source changed while hashing");
+    ensure!(identity(&file)? == stamp, SourceChanged);
     Ok(FileMeta {
         len: stamp.len,
         mtime_ms,
@@ -721,19 +747,21 @@ fn prepare(src: &Path, max_bytes: u64) -> Result<FileMeta> {
 // A single clock for all concurrent streams. Reserve small slices of a DATA
 // frame so even the minimum rate does not burst a whole 256 KiB at a time.
 struct Pacer {
+    control: Arc<Control>,
     bytes_per_sec: u64,
     next: tokio::sync::Mutex<Instant>,
 }
 
 impl Pacer {
-    fn new(kib_per_sec: u32) -> Self {
+    fn new(kib_per_sec: u32, control: Arc<Control>) -> Self {
         Self {
+            control,
             bytes_per_sec: u64::from(kib_per_sec) * 1024,
             next: tokio::sync::Mutex::new(Instant::now()),
         }
     }
 
-    async fn data(&self, tx: &mut SendStream, bytes: &[u8]) -> Result<()> {
+    async fn data(&self, tx: &mut SendStream, path: &str, bytes: &[u8]) -> Result<()> {
         let mut header = [DATA; 5];
         header[1..].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
         timeout(IO_WAIT, tx.write_all(&header)).await??;
@@ -749,6 +777,7 @@ impl Pacer {
                 sleep_until(at).await;
             }
             timeout(IO_WAIT, tx.write_all(slice)).await??;
+            self.control.progress(path, slice.len());
         }
         Ok(())
     }
@@ -827,24 +856,23 @@ impl Peer {
             "invalid block request"
         );
         if needed.contains(&1) {
-            let (mut src, stamp) = Dir::source(&job.src).context(FileFailure)?;
+            let path = job.src.clone();
+            let (mut src, stamp) = tokio::task::spawn_blocking(move || Dir::source(&path)).await??;
             let mut buf = vec![0; BLOCK];
             for (i, need) in needed.into_iter().enumerate() {
-                if need == 0 {
-                    continue;
-                }
-                let chunk = &mut buf[..block_len(meta.len, i)];
-                src.seek(SeekFrom::Start(i as u64 * BLOCK as u64))
-                    .context(FileFailure)?;
-                src.read_exact(chunk).context(FileFailure)?;
-                if digest(chunk) != meta.block_hashes[i] {
-                    return Err(anyhow::anyhow!("source changed during transfer").context(FileFailure));
-                }
-                pacer.data(&mut wire.tx, chunk).await?;
+                if need == 0 { continue; }
+                let len = block_len(meta.len, i);
+                let expected = meta.block_hashes[i];
+                (src, buf) = tokio::task::spawn_blocking(move || -> Result<_> {
+                    let chunk = &mut buf[..len];
+                    src.seek(SeekFrom::Start(i as u64 * BLOCK as u64))?;
+                    src.read_exact(chunk)?;
+                    ensure!(digest(chunk) == expected, SourceChanged);
+                    Ok((src, buf))
+                }).await??;
+                pacer.data(&mut wire.tx, &job.rel, &buf[..len]).await?;
             }
-            if identity(&src).context(FileFailure)? != stamp {
-                return Err(anyhow::anyhow!("source changed during transfer").context(FileFailure));
-            }
+            ensure!(tokio::task::spawn_blocking(move || identity(&src)).await?? == stamp, SourceChanged);
         }
         read(&mut wire.rx, DONE).await?;
         wire.used = Instant::now();
@@ -865,6 +893,35 @@ impl Peer {
         .await;
         client::bye(&self.conn, &self.ep).await;
     }
+}
+
+#[derive(Debug)]
+struct SourceChanged;
+impl std::fmt::Display for SourceChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("source changed during transfer")
+    }
+}
+impl std::error::Error for SourceChanged {}
+
+// Older peers send only a message. Treat unclassified I/O errors as transient
+// so a locked or temporarily unavailable destination can recover automatically.
+fn permanent_rejection(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    ["permanent:", "permission denied", "access denied", "sync is disabled",
+     "invalid file", "unsafe", "symlink", "hard link", "not a regular file",
+     "folder required", "folder too deep", "exceeds size limit", "invalid path",
+     "invalid block", "invalid sync", "unsupported", "invalid name"]
+        .iter().any(|s| lower.contains(s))
+}
+
+fn retryable(error: &anyhow::Error) -> bool {
+    if error.is::<FileFailure>() { return false; }
+    if let Some(io) = error.downcast_ref::<std::io::Error>() {
+        return !matches!(io.kind(), ErrorKind::PermissionDenied | ErrorKind::InvalidInput
+            | ErrorKind::InvalidData | ErrorKind::Unsupported | ErrorKind::IsADirectory);
+    }
+    !permanent_rejection(&error.to_string())
 }
 
 #[derive(Debug)]
@@ -909,8 +966,13 @@ async fn push_batch(folders: &mut [Folder], batch: &mut Batch, args: &Args, peer
     while let Some((job, meta, result)) = work.next().await {
         if let Err(e) = &result {
             batch.error(format!("{}: {e:#}", job.src.display()));
-            if meta.is_some() && !e.is::<FileFailure>() {
+            if retryable(e) {
                 retry.insert(job.src, false);
+            }
+            if e.is::<SourceChanged>() || e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == ErrorKind::UnexpectedEof) {
+                // Size and mtime may be unchanged at filesystem timestamp precision.
+                folders[job.folder].index.forget(&job.rel);
+                continue;
             }
         } else {
             batch.pushed += 1;
@@ -931,6 +993,7 @@ async fn push_batch(folders: &mut [Folder], batch: &mut Batch, args: &Args, peer
 #[derive(Default)]
 struct Control {
     stop: tokio::sync::Notify,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     now: tokio::sync::Notify,
     status: Mutex<Status>,
 }
@@ -941,19 +1004,38 @@ struct Status {
     watching: bool,
     last_sync: Option<std::time::SystemTime>,
     pushed: usize,
+    current: String,
+    speed: f64,
+    meter: Option<(Instant, usize)>,
     error: String,
 }
 
 impl Control {
+    fn progress(&self, path: &str, size: usize) {
+        let mut status = self.status.lock().unwrap();
+        if status.current != path { status.current = path.to_owned(); }
+        let (start, bytes) = status.meter.get_or_insert_with(|| (Instant::now(), 0));
+        *bytes += size;
+        if start.elapsed() >= Duration::from_millis(250) {
+            status.speed = *bytes as f64 / start.elapsed().as_secs_f64() / 1024.;
+            status.meter = Some((Instant::now(), 0));
+        }
+    }
+
     fn report(&self, batch: &Batch, ui: Option<&egui::Context>) {
         let mut status = self.status.lock().unwrap();
         if batch.pushed > 0 || (batch.scanned > 0 && batch.errors == 0) {
             status.last_sync = Some(std::time::SystemTime::now());
         }
         status.pushed += batch.pushed;
-        if batch.errors > 0 {
-            status.error = format!("{} failed · {}", batch.errors, batch.last_error);
-        }
+        status.current.clear();
+        status.meter = None;
+        status.speed = 0.;
+        status.error = if batch.errors > 0 {
+            format!("{} {} · {}", batch.errors, crate::i18n::tr("项失败", "failed"), batch.last_error)
+        } else {
+            String::new()
+        };
         drop(status);
         if let Some(ui) = ui {
             ui.request_repaint();
@@ -968,18 +1050,12 @@ fn start_watcher(
     ui: Option<egui::Context>,
 ) -> Result<notify::RecommendedWatcher> {
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
-        Ok(event) => {
-            if event.need_rescan() {
-                let mut batch = Batch::default();
-                batch.error("watcher missed events, run Sync now to reconcile");
-                control.report(&batch, ui.as_ref());
-            }
-            events.record(event);
-        }
+        Ok(event) => events.notify(event, &control),
         Err(e) => {
             let mut batch = Batch::default();
             batch.error(e);
             control.report(&batch, ui.as_ref());
+            control.now.notify_one();
         }
     })?;
     for root in &args.folders {
@@ -990,23 +1066,26 @@ fn start_watcher(
 
 async fn drive(
     mut args: Args,
+    key: &Path,
     task: &str,
     control: &Arc<Control>,
     ui: Option<&egui::Context>,
     peer: &mut Option<Peer>,
+    folders: &mut Vec<Folder>,
 ) -> Result<()> {
     ensure!(!args.device.trim().is_empty(), "device required");
-    let mut names = HashSet::new();
-    for path in &mut args.folders {
-        *path = std::path::absolute(&*path)?;
-        ensure!(
-            names.insert(config::source(path)?.to_lowercase()),
-            "duplicate destination folder"
-        );
-    }
+    let args = tokio::task::spawn_blocking(move || -> Result<_> {
+        let mut names = HashSet::new();
+        for path in &mut args.folders {
+            *path = std::path::absolute(&*path)?;
+            ensure!(names.insert(config::source(path)?.to_lowercase()), "duplicate destination folder");
+        }
+        Ok(Arc::new(args))
+    }).await??;
     let mut backoff = Duration::from_secs(1);
     let id = loop {
-        match client::find(&args.device) {
+        let device = args.device.clone();
+        match tokio::task::spawn_blocking(move || client::find(&device)).await? {
             Ok((id, _)) => break id,
             Err(e) if args.watch => {
                 let mut batch = Batch::default();
@@ -1019,27 +1098,35 @@ async fn drive(
         }
     };
     backoff = Duration::from_secs(1);
-    let mut folders = args
-        .folders
-        .iter()
-        .map(|dir| Folder::new(dir.clone(), &args, &id, task))
-        .collect::<Result<Vec<_>>>()?;
     let events = Arc::new(Events::default());
-    // Arm before the initial walk so an edit during startup cannot be lost.
-    let _watcher = args
-        .watch
-        .then(|| start_watcher(&args, events.clone(), control.clone(), ui.cloned()))
-        .transpose()?;
-    let pacer = Pacer::new(args.kib_per_sec);
+    let setup = (args.clone(), events.clone(), control.clone(), ui.cloned(), key.to_owned(), task.to_owned());
+    let (initial, _watcher) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let (args, events, control, ui, key, task) = setup;
+        let folders = args.folders.iter()
+            .map(|dir| Folder::new(dir.clone(), &args, &id, &task, &key))
+            .collect::<Result<Vec<_>>>()?;
+        // Arm before the initial walk so an edit during startup cannot be lost.
+        let watcher = args.watch.then(|| start_watcher(&args, events, control, ui)).transpose()?;
+        Ok((folders, watcher))
+    }).await??;
+    *folders = initial;
+    let pacer = Pacer::new(args.kib_per_sec, control.clone());
     let interval = Duration::from_secs(args.scan_interval_secs.into());
     let mut deadline = Instant::now() + interval;
     let mut changes = None;
     let mut force = !args.watch && !task.is_empty();
     loop {
-        let mut batch = Batch::default();
-        for (i, folder) in folders.iter_mut().enumerate() {
-            folder.collect(i, &args, changes.as_ref(), force, &mut batch);
-        }
+        let full = changes.is_none();
+        let mut scan = std::mem::take(folders);
+        let scan_args = args.clone();
+        let (scanned, mut batch) = tokio::task::spawn_blocking(move || {
+            let mut batch = Batch::default();
+            for (i, folder) in scan.iter_mut().enumerate() {
+                folder.collect(i, &scan_args, changes.as_ref(), force, &mut batch);
+            }
+            (scan, batch)
+        }).await?;
+        *folders = scanned;
         let mut retry = Changes::new();
         if !batch.jobs.is_empty() {
             if peer.as_ref().is_some_and(|p| p.conn.close_reason().is_some()) {
@@ -1055,20 +1142,22 @@ async fn drive(
                 }
             }
             if let Some(session) = peer.as_ref() {
-                retry = push_batch(&mut folders, &mut batch, &args, session, &pacer).await;
+                retry = push_batch(folders, &mut batch, &args, session, &pacer).await;
             }
         }
-        for folder in &mut folders {
-            if let Err(e) = folder.index.save(&folder.cache) {
-                batch.error(e);
+        let mut save = std::mem::take(folders);
+        (*folders, batch) = tokio::task::spawn_blocking(move || {
+            for folder in &mut save {
+                if let Err(e) = folder.index.save(&folder.cache) { batch.error(e); }
             }
-        }
+            (save, batch)
+        }).await?;
         control.report(&batch, ui);
         if !args.watch {
             ensure!(batch.errors == 0, "{} sync errors: {}", batch.errors, batch.last_error);
             return Ok(());
         }
-        if changes.is_none() {
+        if full {
             deadline = Instant::now() + interval;
         }
         if !retry.is_empty() {
@@ -1086,7 +1175,7 @@ async fn drive(
                     backoff = (backoff * 2).min(IO_WAIT);
                     // Keep new events queued if the retry already fills the batch.
                     if retry.len() + events.paths.lock().unwrap().len() <= args.max_files as usize {
-                        retry.extend(events.take());
+                        merge_changes(&mut retry, events.take());
                     }
                     changes = Some(retry);
                 }
@@ -1109,27 +1198,33 @@ async fn drive(
     }
 }
 
-fn execute(args: Args, task: &str, control: &Arc<Control>, ui: Option<&egui::Context>) -> Result<()> {
+fn execute(args: Args, key: &Path, task: &str, control: &Arc<Control>, ui: Option<&egui::Context>) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
+        .worker_threads(2)
         .enable_all()
         .build()?;
     rt.block_on(async {
         let mut peer = None;
+        let mut folders = Vec::new();
         let outcome = tokio::select! {
             biased;
             _ = control.stop.notified() => Ok(()),
-            result = drive(args, task, control, ui, &mut peer) => result,
+            result = drive(args, key, task, control, ui, &mut peer, &mut folders) => result,
         };
         if let Some(session) = peer {
             session.close().await;
         }
+        // Completed files in a cancelled batch are still valid checkpoints.
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            for mut folder in folders { folder.index.save(&folder.cache)?; }
+            Ok(())
+        }).await??;
         outcome
     })
 }
 
 pub fn run(args: Args) -> Result<()> {
-    execute(args, "", &Arc::new(Control::default()), None)
+    execute(args, &crate::net::default_key_path(), "", &Arc::new(Control::default()), None)
 }
 
 // No supervisor thread. Only an explicit Start or Sync now owns a runtime.
@@ -1184,6 +1279,9 @@ impl RunningTask {
             status.running = true;
             status.watching = watch;
             status.error.clear();
+            status.current.clear();
+            status.speed = 0.;
+            status.meter = None;
         }
         drop(tasks);
         report_scene();
@@ -1193,105 +1291,45 @@ impl RunningTask {
 
 impl Drop for RunningTask {
     fn drop(&mut self) {
-        self.control.status.lock().unwrap().running = false;
+        {
+            let mut status = self.control.status.lock().unwrap();
+            status.running = false;
+            status.current.clear();
+            status.speed = 0.;
+        }
         report_scene();
         self.ctx.request_repaint();
     }
 }
 
-fn start_task(task: &config::Task, once: bool, ctx: egui::Context) -> Result<()> {
+fn start_task(key: &Path, task: &config::Task, once: bool, ctx: egui::Context) -> Result<()> {
     let args = task.args(once)?;
     let id = task.id.clone();
     let worker = RunningTask::begin(&id, args.watch, ctx)?;
-    std::thread::Builder::new().name("folder-sync".into()).spawn(move || {
-        if let Err(e) = execute(args, &id, &worker.control, Some(&worker.ctx)) {
+    let key = key.to_owned();
+    let control = worker.control.clone();
+    let thread = std::thread::Builder::new().name("folder-sync".into()).spawn(move || {
+        if let Err(e) = execute(args, &key, &id, &worker.control, Some(&worker.ctx)) {
             worker.control.status.lock().unwrap().error = format!("{e:#}");
         }
     })?;
+    *control.worker.lock().unwrap() = Some(thread);
     Ok(())
 }
 
-fn list(device: &str, path: String) -> Result<Listing> {
-    let rt = crate::runtime()?;
-    let _entered = rt.enter();
-    let mut s = rt.block_on(client::connect(client::find(device)?.0, sync_open()))?;
-    rt.block_on(send(&mut s.send, OPEN, &serde_json::to_vec(&Request::List(path))?))?;
-    let entries = rt.block_on(read(&mut s.recv, DONE))?;
-    rt.block_on(send(&mut s.send, END, &[]))?;
-    rt.block_on(read(&mut s.recv, DONE))?;
-    rt.block_on(client::bye(&s.conn, &s.ep));
-    Ok(serde_json::from_slice(&entries)?)
-}
-
-#[derive(Clone, Default)]
-struct Panel {
-    device: String,
-    path: String,
-    entries: Listing,
-    error: String,
-    pending: Option<std::sync::Arc<std::sync::Mutex<Option<Result<Listing, String>>>>>,
-}
-fn remote_panel(ui: &mut egui::Ui) {
-    ui.collapsing("Remote sync folders", |ui| {
-        let id = ui.id().with("sync");
-        let mut p = ui.data_mut(|d| d.get_temp::<Panel>(id)).unwrap_or_default();
-        if let Some(job) = p.pending.clone()
-            && let Some(result) = job.lock().unwrap().take()
-        {
-            p.pending = None;
-            match result {
-                Ok(entries) => p.entries = entries,
-                Err(e) => p.error = e,
-            }
+pub(crate) fn shutdown() {
+    let tasks = TASKS.lock().unwrap().clone();
+    for (_, control) in &tasks { control.stop.notify_one(); }
+    for (_, control) in tasks {
+        if let Some(thread) = control.worker.lock().unwrap().take() {
+            let _ = thread.join();
         }
-        ui.add_enabled_ui(p.pending.is_none(), |ui| {
-            if ui.text_edit_singleline(&mut p.device).changed() {
-                p.entries.clear();
-                p.path.clear();
-            }
-            ui.label(format!("/{}", p.path));
-            let mut refresh = ui.button("List").clicked();
-            if ui.button("Parent").clicked() {
-                p.path = p
-                    .path
-                    .rsplit_once('/')
-                    .map_or(String::new(), |(parent, _)| parent.into());
-                refresh = true;
-            }
-            ui.label(&p.error);
-            egui::ScrollArea::vertical().max_height(180.).show(ui, |ui| {
-                for (name, dir, size) in &p.entries {
-                    if *dir {
-                        if ui.button(format!("{name}/")).clicked() {
-                            if !p.path.is_empty() {
-                                p.path.push('/');
-                            }
-                            p.path.push_str(name);
-                            refresh = true;
-                        }
-                    } else {
-                        ui.label(format!("{name}   {size} B"));
-                    }
-                }
-            });
-            if refresh {
-                let (device, path, ctx) = (p.device.clone(), p.path.clone(), ui.ctx().clone());
-                p.error.clear();
-                p.entries.clear();
-                let job = std::sync::Arc::new(std::sync::Mutex::new(None));
-                p.pending = Some(job.clone());
-                std::thread::spawn(move || {
-                    *job.lock().unwrap() = Some(list(&device, path).map_err(|e| format!("{e:#}")));
-                    ctx.request_repaint();
-                });
-            }
-        });
-        ui.data_mut(|d| d.insert_temp(id, p));
-    });
+    }
 }
 
 #[derive(Default, Clone)]
 struct TaskPanel {
+    key: PathBuf,
     tasks: Vec<config::Task>,
     draft: config::Task,
     directory: String,
@@ -1309,8 +1347,8 @@ enum Action {
 }
 
 impl TaskPanel {
-    fn load() -> Self {
-        match config::load(&config::path()) {
+    fn load(key: &Path) -> Self {
+        match config::load(&config::path(key)) {
             Ok(tasks) => {
                 for task in &tasks {
                     if let Err(e) = task.validate() {
@@ -1318,11 +1356,13 @@ impl TaskPanel {
                     }
                 }
                 Self {
+                    key: key.into(),
                     tasks,
                     ..Self::default()
                 }
             }
             Err(e) => Self {
+                key: key.into(),
                 load_failed: true,
                 error: format!("{e:#}"),
                 ..Self::default()
@@ -1345,36 +1385,36 @@ impl TaskPanel {
                     .collect();
                 task.validate()?;
                 tasks.push(task);
-                config::save(&config::path(), &tasks)?;
+                config::save(&config::path(&self.key), &tasks)?;
                 self.directory.clear();
                 self.excludes.clear();
                 self.draft = config::Task::default();
             }
             Action::Remove(i) => {
                 let removed = tasks.remove(i);
-                config::save(&config::path(), &tasks)?;
+                config::save(&config::path(&self.key), &tasks)?;
                 TASKS.lock().unwrap().retain(|(id, _)| id != &removed.id);
             }
             Action::Watch(i) => {
                 tasks[i].validate()?;
                 tasks[i].enabled = true;
-                config::save(&config::path(), &tasks)?;
-                if let Err(e) = start_task(&tasks[i], false, ctx) {
-                    config::save(&config::path(), &self.tasks)?;
+                config::save(&config::path(&self.key), &tasks)?;
+                if let Err(e) = start_task(&self.key, &tasks[i], false, ctx) {
+                    config::save(&config::path(&self.key), &self.tasks)?;
                     return Err(e);
                 }
             }
             Action::Stop(i) => {
                 task_control(&tasks[i].id).stop.notify_one();
                 tasks[i].enabled = false;
-                config::save(&config::path(), &tasks)?;
+                config::save(&config::path(&self.key), &tasks)?;
             }
             Action::Once(i) => {
                 let control = task_control(&tasks[i].id);
                 if control.status.lock().unwrap().running {
                     control.now.notify_one();
                 } else {
-                    start_task(&tasks[i], true, ctx)?;
+                    start_task(&self.key, &tasks[i], true, ctx)?;
                 }
             }
         }
@@ -1388,7 +1428,7 @@ impl TaskPanel {
         }
         if self.load_failed {
             if ui.button("Reload rcy-sync.json").clicked() {
-                *self = Self::load();
+                *self = Self::load(&self.key);
             }
             return;
         }
@@ -1475,16 +1515,15 @@ impl TaskPanel {
     }
 }
 
-pub fn panel(ui: &mut egui::Ui) {
+pub fn panel(ui: &mut egui::Ui, key: &Path) {
     ui.collapsing("Folder sync tasks", |ui| {
-        let id = ui.id().with("folder_sync_tasks");
+        let id = ui.id().with(("folder_sync_tasks", key));
         let mut state = ui
             .data_mut(|d| d.get_temp::<TaskPanel>(id))
-            .unwrap_or_else(TaskPanel::load);
+            .unwrap_or_else(|| TaskPanel::load(key));
         state.show(ui);
         ui.data_mut(|d| d.insert_temp(id, state));
     });
-    remote_panel(ui);
 }
 
 #[cfg(all(test, win_mac_desktop))]
@@ -1732,6 +1771,56 @@ mod tests {
             cache: dir.join("rcy-sync-index-test.json"),
         };
         Ok((folder, args))
+    }
+
+    #[tokio::test]
+    async fn watcher_overflow_requests_reconciliation_without_paths() {
+        let events = Events::default();
+        let control = Control::default();
+        let event = notify::Event::new(notify::EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        events.notify(event, &control);
+        timeout(Duration::from_millis(100), control.now.notified()).await.unwrap();
+        assert!(events.take().is_empty());
+    }
+
+    #[test]
+    fn retries_keep_subtrees_and_success_clears_previous_error() {
+        let mut retry = Changes::from([("tree".into(), true), ("new".into(), false)]);
+        merge_changes(&mut retry, Changes::from([("tree".into(), false), ("new".into(), true)]));
+        assert!(retry.values().all(|v| *v));
+        assert!(retryable(&anyhow::Error::new(SourceChanged)));
+        assert!(retryable(&anyhow::anyhow!("sync rejected: resource busy")));
+        assert!(!retryable(&anyhow::anyhow!("sync rejected: invalid path")));
+        assert!(!retryable(&anyhow::anyhow!("rejected").context(FileFailure)));
+        let control = Control::default();
+        let mut batch = Batch::default();
+        batch.error("temporary");
+        control.report(&batch, None);
+        assert!(!control.status.lock().unwrap().error.is_empty());
+        control.report(&Batch::default(), None);
+        assert!(control.status.lock().unwrap().error.is_empty());
+    }
+
+    #[test]
+    fn clean_folder_retains_independently_of_previous_errors() -> Result<()> {
+        let dir = TestDir::new()?;
+        let (mut folder, args) = test_folder(&dir.0)?;
+        folder.index.record("test/removed".into(), FileMeta { len: 0, mtime_ms: 1, block_hashes: vec![] }, true);
+        let mut batch = Batch::default();
+        batch.error("other folder failed");
+        folder.collect(1, &args, None, false, &mut batch);
+        assert!(folder.index.lookup("test/removed", 0, 1).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_ignore_rule_does_not_discard_valid_patterns() -> Result<()> {
+        let dir = TestDir::new()?;
+        fs::write(dir.0.join(".gitignore"), "foo{a,b\n*.ignoreme\n")?;
+        let mut rules = Rules::default();
+        assert!(rules.ignored(&dir.0, &dir.0.join("foo.ignoreme"), false)?);
+        assert!(!rules.ignored(&dir.0, &dir.0.join("foo.txt"), false)?);
+        Ok(())
     }
 
     #[test]
