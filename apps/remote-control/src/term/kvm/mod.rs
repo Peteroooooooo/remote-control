@@ -993,6 +993,10 @@ async fn packet(recv: &mut RecvStream) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+// These two tests exercise the process-wide session registry and desktop signal.
+#[cfg(test)]
+static TEST_SESSIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1239,6 +1243,55 @@ mod tests {
         assert!(matches!(rx.recv().await, Some(Msg::MouseMove { .. })));
         assert_eq!(rx.recv().await, Some(Msg::ReleaseAll));
         assert_eq!(rx.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn session_exchange_pauses_on_ipc_resume_and_stops_on_config_change() -> Result<()> {
+        use iroh::{Endpoint, EndpointAddr, RelayMode, endpoint::presets::Minimal};
+        let _serial = TEST_SESSIONS.lock().await;
+        let dir = std::env::temp_dir().join(format!("rc-kvm-{}", iroh::SecretKey::generate().public()));
+        let key = dir.join("device.key");
+        Config { kvm_enabled: true, ..Default::default() }.save(&key)?;
+        // Never enter a native input hook in CI. A loopback transport is not a LAN adapter.
+        let endpoint = || Endpoint::builder(Minimal).relay_mode(RelayMode::Disabled)
+            .clear_ip_transports().bind_addr("127.0.0.1:0").unwrap();
+        let server = endpoint().alpns(vec![crate::term::ALPN.to_vec()]).bind().await?;
+        let client = endpoint().bind().await?;
+        let addr = EndpointAddr::new(server.id()).with_ip_addr(server.bound_sockets()[0]);
+        let (out, incoming) = tokio::join!(client.connect(addr, crate::term::ALPN),
+            async { server.accept().await.unwrap().await });
+        let (out, incoming) = (out?, incoming?);
+        let (mut tx, mut rx) = out.open_bi().await?;
+        write_packet(&mut tx, &[1]).await?;
+        let (send, recv) = incoming.accept_bi().await?;
+        let mut state = Runtime::new(client.id());
+        let session = run(&mut state, &incoming, send, recv, &key, crate::proto::PLATFORM_WINDOWS, true, false);
+        let controller = async {
+            assert_eq!(packet(&mut rx).await?, [0]);
+            for on in [true, false] {
+                remote_desktop(on);
+                loop {
+                    let data = packet(&mut rx).await?;
+                    if data == [0] { continue; }
+                    assert_eq!(data, control(Msg::Paused { on }));
+                    break;
+                }
+                let expected = if on { RuntimePhase::PausedByDesktop } else { RuntimePhase::Standby };
+                assert_eq!(status_snapshot().phase, expected);
+                write_packet(&mut tx, &[1]).await?;
+            }
+            Config::update(&key, |cfg| cfg.kvm_enabled = false)?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let result = tokio::time::timeout(Duration::from_secs(6), async {
+            tokio::try_join!(session, controller)
+        }).await;
+        remote_desktop(false);
+        client.close().await;
+        server.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(matches!(result??, (SessionEnd::Disabled, ())));
+        Ok(())
     }
 
     #[test]

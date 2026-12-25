@@ -158,6 +158,14 @@ pub(crate) fn detect() -> (Vec<String>, Vec<String>) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn snapshot_never_treats_loopback_as_an_on_link_physical_peer() {
+        let peer: SocketAddr = "127.0.0.1:2222".parse().unwrap();
+        let network = Network::snapshot(&Config::default(), Some(peer), false);
+        assert!(!network.local(peer.ip()));
+        assert!(!network.allowed());
+    }
+
     fn adapter(name: &str, ip: &str) -> Interface {
         let mut iface = Interface::dummy();
         iface.flags = netdev_snapshot::interface::flags::IFF_UP as u32;

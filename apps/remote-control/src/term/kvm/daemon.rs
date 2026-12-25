@@ -373,8 +373,9 @@ mod tests {
         assert!(!revoked(Some(ConnectionError::TimedOut)));
     }
 
-    #[test]
-    fn kvm_snapshot_keeps_the_other_session_when_one_stops() {
+    #[tokio::test]
+    async fn kvm_snapshot_keeps_the_other_session_when_one_stops() {
+        let _serial = super::super::TEST_SESSIONS.lock().await;
         use crate::rcy::{Scene, scene_active};
         let id = iroh::SecretKey::generate().public();
         let mut controller = Runtime::new(id);
