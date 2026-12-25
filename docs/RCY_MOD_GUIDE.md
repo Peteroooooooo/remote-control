@@ -172,7 +172,7 @@ ssh -p 2222 your_linux_user@127.0.0.1
 
 將檔案或資料夾拖進可控制的檢視器，每批最多 128 項，依序上傳並顯示結果。`drop_target_dir` 只接受 `Downloads`（預設）或 `Desktop`。同名項目自動編號。啟用 `drop_copy_remote_path` 會將主機回報的原生絕對路徑逐行複製到本機剪貼簿，這次寫入不會同步回主機。
 
-已人工批准的桌面連線只放行同一裝置在會話期間向上述目錄進行防覆寫拖放。唯讀連線不能拖放。列目錄、任意路徑上傳、下載和終端仍須各自通過准入。傳輸沿用 `Get`／`Put` 與 `FLAG_SAFE_FILE`，需對端確認 `COPY_READY`。一般 CLI `cp` 行為維持原樣。
+人工批准只允許同一裝置透過目前可控制的主桌面向上述目錄進行防覆寫拖放。主桌面斷線或被替換時會中止舊傳輸。唯讀、獨立視窗與受限工作階段本身均不授予拖放權限。列目錄、任意路徑上傳、下載和終端仍須各自通過准入。傳輸沿用 `Get`／`Put` 與 `FLAG_SAFE_FILE`，需對端確認 `COPY_READY`。一般 CLI `cp` 行為維持原樣。
 
 在大廳裝置選單、Windows 工具列或 macOS 會話選單選「瀏覽遠端檔案」。會話入口會喚起所屬大廳。可從主目錄、Desktop、Downloads、Documents 開始，用麵包屑或路徑欄切換目錄。每次只列出一層，目錄優先排序後取前 512 項。可依名稱、大小或修改時間排序、建立資料夾、上傳或下載檔案和資料夾，亦可拖入面板上傳。上傳後自動刷新。下載使用 `file_save_dir`，取消時已完成的檔案會保留。傳送時略過連結及特殊檔案。
 
@@ -240,13 +240,13 @@ cargo test --locked -p remote-control --bin remote-control -- \
   privacy::watchdog_tests term::client::tests term_proc::tests::win32_command_line \
   term_proc::tests::checked_output clipsync::tests keys::tests clipboard::tests \
   window::input::tests::decode_vk_packet window::proc::ime_result window::displays::tests::vdisplay_memory \
-  node::hosting::kvm_requires node::request::generation_snapshot quality::tests view::control::tests::monitor_dpi
+  sessions::desktop_drop node::hosting::kvm_requires node::request::generation_snapshot quality::tests view::control::tests::monitor_dpi
 
 # macOS ARM64
 cargo test --locked -p remote-control --bin remote-control -- \
   update::tests rcy:: term::protocol term::wsl term::kvm files::sync files::browser \
   term::client::tests clipsync::tests keys::tests clipboard::tests window::dpi_tests inject::tests::terminal_interrupt \
-  node::hosting::kvm_requires node::request::generation_snapshot quality::tests view::control::tests::monitor_dpi
+  sessions::desktop_drop node::hosting::kvm_requires node::request::generation_snapshot quality::tests view::control::tests::monitor_dpi
 ```
 
 | 平台 | 指令與產物 |

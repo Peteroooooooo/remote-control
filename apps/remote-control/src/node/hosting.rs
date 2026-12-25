@@ -1152,25 +1152,27 @@ impl Drop for HostingUseGuard {
 }
 
 #[cfg(win_mac_desktop)]
-fn active_drop_session(sh: &Shared, st: &St, device: EndpointId) -> bool {
-    !sh.is_stopped() && !st.store.is_forgotten(&device)
-        && st.hosting.as_ref().is_some_and(|h| h.id == device && h.uses > 0
-            && !h.cut.load(std::sync::atomic::Ordering::SeqCst))
-        && sh.files.desktops.lock().unwrap().values().any(|&(id, read_only)| id == device && !read_only)
+fn active_drop_session(sh: &Shared, st: &St, device: EndpointId) -> Option<Connection> {
+    if sh.is_stopped() || st.store.is_forgotten(&device) { return None; }
+    let h = st.hosting.as_ref()?;
+    if !can_register(st, device, &h.cut) { return None; }
+    let files = sh.files.desktops.lock().unwrap();
+    crate::sessions::SESSIONS.lock().unwrap().drop_source(
+        Arc::as_ptr(&h.cut) as usize, &device.to_string(), |sid| files.get(&sid) == Some(&(device, false)),
+    )
 }
 
 async fn admit_terminal(
     sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &mut iroh::endpoint::SendStream,
     open: &term::Open,
-) -> Result<(String, bool, HostingToken, bool), u32> {
+) -> Result<(String, HostingToken, Option<Connection>), u32> {
     #[cfg(win_mac_desktop)]
     if crate::files::browser::is_desktop_drop(open) {
         let mut st = sh.st.lock().unwrap();
         #[cfg(windows)]
         check_update_handoff(&sh.pending_update)?;
-        if !active_drop_session(sh, &st, device) || conn.close_reason().is_some() {
-            return Err(net::CLOSE_DENIED);
-        }
+        let source = active_drop_session(sh, &st, device).ok_or(net::CLOSE_DENIED)?;
+        if conn.close_reason().is_some() { return Err(net::CLOSE_DISCONNECTED); }
         let own = st.store.get(&device).is_some_and(|d| d.auto_accept);
         if !(own && st.settings.lock_control) && !desktop_unlocked() {
             return Err(net::CLOSE_LOCKED);
@@ -1178,9 +1180,10 @@ async fn admit_terminal(
         let name = sh.shown_name(&st, &device);
         // The existing live desktop is the sole source of this grant.
         let token = start_hosting(sh, &mut st, device, &name, Access::Command);
-        return Ok((name, own, token, false));
+        return Ok((name, token, Some(source)));
     }
-    admit_inner(sh, device, conn, send, &term::frame(term::WAITING, &[]), Access::terminal(open.what), false).await
+    admit_inner(sh, device, conn, send, &term::frame(term::WAITING, &[]), Access::terminal(open.what), false)
+        .await.map(|(name, _, token, _)| (name, token, None))
 }
 
 #[cfg(win_mac_desktop)]
@@ -1317,7 +1320,7 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
     if open.what == term::What::KvmInput {
         return serve_kvm(&sh, device, &conn, send, recv, &open.text).await;
     }
-    let (name, _, token, _) =
+    let (name, token, source) =
         match admit_terminal(&sh, device, &conn, &mut send, &open).await {
             Ok(a) => a,
             Err(code) => {
@@ -1334,10 +1337,10 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
                         recv: iroh::endpoint::RecvStream,
                         name: String,
                         token: HostingToken,
+                        source: Option<Connection>,
                         active: Arc<std::sync::atomic::AtomicUsize>| {
         active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let desktop_drop = crate::files::browser::is_desktop_drop(&open);
-        let guard = HostingUseGuard { sh: sh.clone(), active, token, linger: open.what != term::What::Shell && !desktop_drop };
+        let guard = HostingUseGuard { sh: sh.clone(), active, token, linger: open.what != term::What::Shell && source.is_none() };
         tokio::spawn(async move {
             let started = Instant::now();
             let what = open.what;
@@ -1364,11 +1367,16 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
                 sh.vdisplay.clone(),
             );
             #[cfg(win_mac_desktop)]
-            let r = if desktop_drop {
+            let r = if let Some(source) = source {
                 let ended = async {
                     let mut generation = sh.generation.subscribe();
-                    while active_drop_session(&sh, &sh.st.lock().unwrap(), device) {
-                        if generation.changed().await.is_err() { break; }
+                    while active_drop_session(&sh, &sh.st.lock().unwrap(), device)
+                        .is_some_and(|current| current.stable_id() == source.stable_id())
+                    {
+                        tokio::select! {
+                            _ = source.closed() => break,
+                            change = generation.changed() => if change.is_err() { break; },
+                        }
                     }
                 };
                 tokio::select! {
@@ -1397,7 +1405,7 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
     };
 
     // `admit_inner` already acquired the first hosting use for `open`.
-    spawn_stream(sh.clone(), conn.clone(), open, send, recv, name, token, active.clone());
+    spawn_stream(sh.clone(), conn.clone(), open, send, recv, name, token, source, active.clone());
 
     // Keep accepting additional bi-streams on this admitted connection (pooled CLI reuse).
     // Old v1 clients close `conn` immediately after 1 stream, which terminates this loop at once.
@@ -1423,14 +1431,14 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
                             }
                             // A pooled transport is not a grant. Re-read this host's
                             // saved permissions and lock policy for every new stream.
-                            let (name, _, token, _) = match admit_terminal(&sh, device, &conn, &mut s2, &open2).await {
+                            let (name, token, source) = match admit_terminal(&sh, device, &conn, &mut s2, &open2).await {
                                 Ok(a) => a,
                                 Err(code) => {
                                     conn.close(code.into(), b"terminal access refused");
                                     break;
                                 }
                             };
-                            spawn_stream(sh.clone(), conn.clone(), open2, s2, r2, name, token, active.clone());
+                            spawn_stream(sh.clone(), conn.clone(), open2, s2, r2, name, token, source, active.clone());
                         }
                     }
                     Ok(Err(_)) => break,

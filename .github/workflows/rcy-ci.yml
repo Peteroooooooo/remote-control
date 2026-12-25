@@ -62,7 +62,7 @@ jobs:
             privacy::watchdog_tests term::client::tests term_proc::tests::win32_command_line \
             term_proc::tests::checked_output clipsync::tests keys::tests clipboard::tests \
             window::input::tests::decode_vk_packet window::proc::ime_result window::displays::tests::vdisplay_memory \
-            node::hosting::kvm_requires node::request::generation_snapshot quality::tests view::control::tests::monitor_dpi
+            sessions::desktop_drop node::hosting::kvm_requires node::request::generation_snapshot quality::tests view::control::tests::monitor_dpi
       - name: Build unsigned executable
         run: cargo build --locked -p remote-control ${{ inputs.profile == 'release' && '--release' || '' }}
       - name: Smoke test Windows CLI
@@ -101,7 +101,7 @@ jobs:
           cargo test --locked -p remote-control --bin remote-control -- \
             update::tests rcy:: term::protocol term::wsl term::kvm files::sync files::browser \
             term::client::tests clipsync::tests keys::tests clipboard::tests window::dpi_tests inject::tests::terminal_interrupt \
-            node::hosting::kvm_requires node::request::generation_snapshot quality::tests view::control::tests::monitor_dpi
+            sessions::desktop_drop node::hosting::kvm_requires node::request::generation_snapshot quality::tests view::control::tests::monitor_dpi
       - name: Build arm64 executable
         run: cargo build --locked -p remote-control ${{ inputs.profile == 'release' && '--release' || '' }}
       - name: Bundle with ad hoc signing and smoke test macOS CLI
