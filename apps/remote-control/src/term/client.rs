@@ -90,6 +90,23 @@ pub fn find(query: &str) -> Result<(iroh::EndpointId, String)> {
     find_in(query, devices()?)
 }
 
+#[cfg(win_mac_desktop)]
+pub(crate) fn sync_peer(node: &NodeQuery, device: &str) -> Result<iroh::EndpointId> {
+    // Resolve names and IDs against the same paired computers as the task editor.
+    let snap = node("peek")?;
+    let listed: Vec<_> = snap.lines().filter_map(|line| {
+        let f = line.split('\t').collect::<Vec<_>>();
+        if f.len() <= 11 || f[0] != "dev" || f[2] != "1" || f[11] != "0" { return None; }
+        Some((f[1].parse().ok()?, f[9].to_owned(), f[5].to_owned()))
+    }).collect();
+    if let Ok(id) = device.trim().parse::<iroh::EndpointId>() {
+        anyhow::ensure!(listed.iter().any(|d| d.0 == id), "{}",
+            tr("请选择此配置中的已配对电脑", "Select a computer paired with this profile"));
+        return Ok(id);
+    }
+    find_in(device, listed).map(|(id, _)| id)
+}
+
 pub(super) fn find_wsl(query: &str) -> Result<(iroh::EndpointId, String)> {
     match node::call("peek") {
         Ok(s) => find_in(query, parse_devices(&answer(&s)?)),
@@ -532,6 +549,12 @@ async fn dial_plan(id: iroh::EndpointId, key: iroh::SecretKey, proof: String, di
         ),
     };
     Ok(DirectConnection { ep, conn, proof })
+}
+
+#[cfg(win_mac_desktop)]
+pub(crate) async fn connect_sync(source: NodeQuery, id: iroh::EndpointId) -> Result<Session> {
+    let conn = managed_direct(source, id).await?;
+    open_direct(conn, Open::basic(What::FileSync, String::new(), String::new())).await
 }
 
 pub async fn connect(id: iroh::EndpointId, open: Open) -> Result<Session> {

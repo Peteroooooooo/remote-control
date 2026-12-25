@@ -801,10 +801,10 @@ fn sync_open() -> Open {
 }
 
 impl Peer {
-    async fn connect(id: iroh::EndpointId) -> Result<Self> {
+    async fn connect(source: client::NodeQuery, id: iroh::EndpointId) -> Result<Self> {
         let client::Session {
             ep, conn, send, recv, ..
-        } = timeout(IO_WAIT, client::connect(id, sync_open())).await??;
+        } = timeout(IO_WAIT, client::connect_sync(source, id)).await??;
         Ok(Self {
             ep,
             conn,
@@ -1066,9 +1066,14 @@ fn start_watcher(
     Ok(watcher)
 }
 
+struct Source<'a> {
+    key: &'a Path,
+    node: client::NodeQuery,
+}
+
 async fn drive(
     mut args: Args,
-    key: &Path,
+    source: Source<'_>,
     task: &str,
     control: &Arc<Control>,
     ui: Option<&egui::Context>,
@@ -1087,8 +1092,9 @@ async fn drive(
     let mut backoff = Duration::from_secs(1);
     let id = loop {
         let device = args.device.clone();
-        match tokio::task::spawn_blocking(move || client::find(&device)).await? {
-            Ok((id, _)) => break id,
+        let node = source.node.clone();
+        match tokio::task::spawn_blocking(move || client::sync_peer(&node, &device)).await? {
+            Ok(id) => break id,
             Err(e) if args.watch => {
                 let mut batch = Batch::default();
                 batch.error(e);
@@ -1101,7 +1107,7 @@ async fn drive(
     };
     backoff = Duration::from_secs(1);
     let events = Arc::new(Events::default());
-    let setup = (args.clone(), events.clone(), control.clone(), ui.cloned(), key.to_owned(), task.to_owned());
+    let setup = (args.clone(), events.clone(), control.clone(), ui.cloned(), source.key.to_owned(), task.to_owned());
     let (initial, _watcher) = tokio::task::spawn_blocking(move || -> Result<_> {
         let (args, events, control, ui, key, task) = setup;
         let folders = args.folders.iter()
@@ -1138,7 +1144,7 @@ async fn drive(
                 *peer = None;
             }
             if peer.is_none() {
-                match Peer::connect(id).await {
+                match Peer::connect(source.node.clone(), id).await {
                     Ok(session) => *peer = Some(session),
                     Err(e) => {
                         batch.error(format!("connect: {e:#}"));
@@ -1203,7 +1209,7 @@ async fn drive(
     }
 }
 
-fn execute(args: Args, key: &Path, task: &str, control: &Arc<Control>, ui: Option<&egui::Context>) -> Result<()> {
+fn execute(args: Args, source: Source<'_>, task: &str, control: &Arc<Control>, ui: Option<&egui::Context>) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -1214,7 +1220,7 @@ fn execute(args: Args, key: &Path, task: &str, control: &Arc<Control>, ui: Optio
         let outcome = tokio::select! {
             biased;
             _ = control.stop.notified() => Ok(()),
-            result = drive(args, key, task, control, ui, &mut peer, &mut folders) => result,
+            result = drive(args, source, task, control, ui, &mut peer, &mut folders) => result,
         };
         if let Some(session) = peer {
             session.close().await;
@@ -1229,7 +1235,10 @@ fn execute(args: Args, key: &Path, task: &str, control: &Arc<Control>, ui: Optio
 }
 
 pub fn run(args: Args) -> Result<()> {
-    execute(args, &crate::net::default_key_path(), "", &Arc::new(Control::default()), None)
+    let key = crate::net::default_key_path();
+    let _link = crate::rcy::scenes::Link::start(&key);
+    let _scene = crate::rcy::SceneGuard::enter(crate::rcy::Scene::FileSync);
+    execute(args, Source { key: &key, node: client::default_query() }, "", &Arc::new(Control::default()), None)
 }
 
 // No supervisor thread. Only an explicit Start or Sync now owns a runtime.
@@ -1307,14 +1316,15 @@ impl Drop for RunningTask {
     }
 }
 
-fn start_task(key: &Path, task: &config::Task, once: bool, ctx: egui::Context) -> Result<()> {
+fn start_task(key: &Path, node: client::NodeQuery, task: &config::Task, once: bool, ctx: egui::Context) -> Result<()> {
     let args = task.args(once)?;
     let id = task.id.clone();
     let worker = RunningTask::begin(&id, args.watch, ctx)?;
     let key = key.to_owned();
     let control = worker.control.clone();
     let thread = std::thread::Builder::new().name("folder-sync".into()).spawn(move || {
-        if let Err(e) = execute(args, &key, &id, &worker.control, Some(&worker.ctx)) {
+        let _link = crate::rcy::scenes::Link::start(&key);
+        if let Err(e) = execute(args, Source { key: &key, node }, &id, &worker.control, Some(&worker.ctx)) {
             worker.control.status.lock().unwrap().error = format!("{e:#}");
         }
     })?;
@@ -1404,7 +1414,7 @@ impl TaskPanel {
         }
     }
 
-    fn apply(&mut self, action: Action, ctx: egui::Context) -> Result<()> {
+    fn apply(&mut self, action: Action, ctx: egui::Context, node: client::NodeQuery) -> Result<()> {
         let mut tasks = self.tasks.clone();
         match action {
             Action::Edit(i) => {
@@ -1449,7 +1459,7 @@ impl TaskPanel {
                 tasks[i].validate()?;
                 tasks[i].enabled = true;
                 config::save(&config::path(&self.key), &tasks)?;
-                if let Err(e) = start_task(&self.key, &tasks[i], false, ctx) {
+                if let Err(e) = start_task(&self.key, node, &tasks[i], false, ctx) {
                     config::save(&config::path(&self.key), &self.tasks)?;
                     return Err(e);
                 }
@@ -1464,7 +1474,7 @@ impl TaskPanel {
                 if control.status.lock().unwrap().running {
                     control.now.notify_one();
                 } else {
-                    start_task(&self.key, &tasks[i], true, ctx)?;
+                    start_task(&self.key, node, &tasks[i], true, ctx)?;
                 }
             }
         }
@@ -1480,7 +1490,8 @@ impl TaskPanel {
         self.editing = None;
     }
 
-    fn show(&mut self, ui: &mut egui::Ui, select: impl FnOnce(&mut egui::Ui, &mut String),
+    fn show(&mut self, ui: &mut egui::Ui, query: impl FnOnce() -> client::NodeQuery,
+            select: impl FnOnce(&mut egui::Ui, &mut String),
             pick: impl FnOnce(&egui::Ui) -> Picker) {
         if let Some(picker) = self.picker.clone() {
             match picker.lock().unwrap().try_recv() {
@@ -1583,17 +1594,18 @@ impl TaskPanel {
                 });
             });
         if let Some(action) = action {
-            self.error = self.apply(action, ui.ctx().clone()).err().map(|e| format!("{e:#}")).unwrap_or_default();
+            self.error = self.apply(action, ui.ctx().clone(), query()).err().map(|e| format!("{e:#}")).unwrap_or_default();
         }
     }
 }
 
-pub fn panel(ui: &mut egui::Ui, key: &Path, select: impl FnOnce(&mut egui::Ui, &mut String),
+pub fn panel(ui: &mut egui::Ui, key: &Path, query: impl FnOnce() -> client::NodeQuery,
+             select: impl FnOnce(&mut egui::Ui, &mut String),
              pick: impl FnOnce(&egui::Ui) -> Picker) {
     ui.collapsing(tr("目录同步任务", "Folder sync tasks"), |ui| {
         let id = ui.id().with(("folder_sync_tasks", key));
         let mut state = ui.data_mut(|d| d.get_temp::<TaskPanel>(id)).unwrap_or_else(|| TaskPanel::load(key));
-        state.show(ui, select, pick);
+        state.show(ui, query, select, pick);
         ui.data_mut(|d| d.insert_temp(id, state));
     });
 }
@@ -1601,6 +1613,23 @@ pub fn panel(ui: &mut egui::Ui, key: &Path, select: impl FnOnce(&mut egui::Ui, &
 #[cfg(all(test, win_mac_desktop))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_dials_only_computers_in_the_owning_node_snapshot() -> Result<()> {
+        let saved = iroh::SecretKey::generate().public();
+        let phone = iroh::SecretKey::generate().public();
+        let other = iroh::SecretKey::generate().public();
+        let node: client::NodeQuery = Arc::new(move |command| {
+            assert_eq!(command, "peek");
+            Ok(format!("dev\t{saved}\t1\t1\t-\tonline\t1\tlan\t1\tlaptop\t-\t0\n\
+                        dev\t{phone}\t1\t1\t-\tonline\t1\tlan\t1\tlaptop\t-\t1\n"))
+        });
+        assert_eq!(client::sync_peer(&node, "laptop")?, saved);
+        assert_eq!(client::sync_peer(&node, &saved.to_string())?, saved);
+        assert!(client::sync_peer(&node, &other.to_string()).is_err());
+        assert!(client::sync_peer(&node, &phone.to_string()).is_err());
+        Ok(())
+    }
 
     #[test]
     fn sync_scene_tracks_workers_and_independent_host_sessions() -> Result<()> {

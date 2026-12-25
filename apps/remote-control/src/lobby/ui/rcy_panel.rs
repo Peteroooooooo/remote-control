@@ -166,7 +166,8 @@ fn network_editor(ui: &mut egui::Ui, c: &mut Config, probe: &mut Option<Detectio
     }
 }
 
-pub(super) fn settings(ui: &mut egui::Ui, key: &Path, snap: &Snap) {
+pub(super) fn settings(ui: &mut egui::Ui, backend: &super::super::backend::Backend, snap: &Snap) {
+    let key = backend.profile_key();
     ui.add_space(8.);
     egui::CollapsingHeader::new(rcy::scene_summary()).id_salt("rcy-settings").show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 6.;
@@ -283,7 +284,7 @@ pub(super) fn settings(ui: &mut egui::Ui, key: &Path, snap: &Snap) {
                 }
             }
         }
-        crate::files::sync::panel(ui, key,
+        crate::files::sync::panel(ui, key, || backend.scene_query(),
             |ui, peer| peer_selector(ui, snap, tr("目标设备", "Destination"), peer),
             |ui| card_files::start_picker(ui, true),
         );
