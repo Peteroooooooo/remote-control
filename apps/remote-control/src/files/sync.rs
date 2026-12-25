@@ -1889,6 +1889,9 @@ mod tests {
     fn invalid_ignore_rule_does_not_discard_valid_patterns() -> Result<()> {
         let dir = TestDir::new()?;
         fs::write(dir.0.join(".gitignore"), "foo{a,b\n*.ignoreme\n")?;
+        // The Windows walker checks each component's hidden attribute.
+        fs::write(dir.0.join("foo.ignoreme"), b"excluded")?;
+        fs::write(dir.0.join("foo.txt"), b"included")?;
         let mut rules = Rules::default();
         assert!(rules.ignored(&dir.0, &dir.0.join("foo.ignoreme"), false)?);
         assert!(!rules.ignored(&dir.0, &dir.0.join("foo.txt"), false)?);
