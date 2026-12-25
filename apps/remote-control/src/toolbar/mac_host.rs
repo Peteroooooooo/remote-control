@@ -174,6 +174,7 @@ pub(super) fn more_menu_layout_with_dc(
     let game_mouse = window::viewer_hotkeys().get(crate::hotkeys::Action::GameMouse).map(|h| h.to_string());
     let mut items: Vec<(ActionIconKind, &str, Option<&str>, MonAction)> = Vec::new();
     if look.input {
+        rcy_rows(&mut items);
         items.push((
             ActionIconKind::GameMouse,
             tr("游戏鼠标", "Game mouse"),

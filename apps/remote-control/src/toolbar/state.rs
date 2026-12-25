@@ -406,6 +406,8 @@ pub(super) enum MonAction {
     MoreSendSas,
     MoreUnlock,
     MoreTerminal,
+    MoreBrowse,
+    MoreSystemCapture,
     MoreOpenPrivacy,
     MoreBackFromPrivacy,
     MoreOpenGuide,

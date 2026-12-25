@@ -432,6 +432,20 @@ thread_local! {
         std::sync::mpsc::Receiver<crate::rcy::DropReport>) = std::sync::mpsc::channel();
 }
 
+pub(crate) fn browse_files() {
+    let Some(&peer) = super::current_instance().drop_peer.get() else { return };
+    let sender = DROPS.with(|(tx, _)| tx.clone());
+    let raw = super::hwnd().0 as isize;
+    if let Err(e) = crate::view::open_browser(peer, move |message| {
+        let report = crate::rcy::DropReport { message, copy: None };
+        if sender.send(report).is_ok() {
+            unsafe { let _ = PostMessageW(Some(HWND(raw as _)), WM_DROP_COMPLETE, WPARAM(0), LPARAM(0)); }
+        }
+    }) {
+        super::notice::show("rcY", &format!("{e:#}"), std::time::Duration::from_secs(5));
+    }
+}
+
 fn dropped_files(hwnd: HWND, wparam: WPARAM) {
     use windows::Win32::UI::Shell::{HDROP, DragQueryFileW, DragFinish};
     use std::os::windows::ffi::OsStringExt;

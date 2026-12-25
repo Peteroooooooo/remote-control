@@ -1275,6 +1275,11 @@ define_class!(
             } else if action == Some(sel!(toggleSharp:)) {
                 item.setState(on(crate::quality::choice().sharp));
                 crate::quality::streaming().is_some_and(|(_, s)| s.can444)
+            } else if action == Some(sel!(toggleSmartKeys:)) {
+                item.setState(on(SMART_KEYS.load(Ordering::Acquire)));
+                window::input() && !crate::quality::host_mac()
+            } else if action == Some(sel!(browseFiles:)) {
+                DROP_PEER.get().is_some()
             } else if action == Some(sel!(toggleCmdAsCtrl:)) {
                 let smart = SMART_KEYS.load(Ordering::Acquire);
                 item.setState(on(!smart && CMD_AS_CTRL.load(Ordering::Relaxed)));
@@ -1555,6 +1560,33 @@ define_class!(
             crate::quality::current().set_privacy_overlay(overlay);
         }
 
+        #[unsafe(method(browseFiles:))]
+        fn browse_files(&self, _sender: Option<&NSMenuItem>) {
+            let Some(peer) = DROP_PEER.get() else { return };
+            if let Err(e) = crate::view::open_browser(peer, move |message| {
+                dispatch2::DispatchQueue::main().exec_async(move || {
+                    if DROP_PEER.get() == Some(peer) { drop_notice(message, true); }
+                });
+            }) {
+                drop_notice(format!("{e:#}"), true);
+            }
+        }
+
+        #[unsafe(method(toggleSmartKeys:))]
+        fn toggle_smart_keys(&self, sender: Option<&NSMenuItem>) {
+            let Some(path) = SETTINGS.get() else { return };
+            match crate::rcy::Config::update(path, |cfg| cfg.smart_mac_keys = !cfg.smart_mac_keys) {
+                Ok(cfg) => {
+                    release_all();
+                    SMART_KEYS.store(cfg.smart_mac_keys, Ordering::Release);
+                    if let Some(item) = sender {
+                        item.setState(if cfg.smart_mac_keys { NSControlStateValueOn } else { NSControlStateValueOff });
+                    }
+                }
+                Err(e) => drop_notice(format!("{e:#}"), true),
+            }
+        }
+
         #[unsafe(method(toggleCmdAsCtrl:))]
         fn toggle_cmd_as_ctrl(&self, sender: Option<&NSMenuItem>) {
             let on = !CMD_AS_CTRL.load(Ordering::Relaxed);
@@ -1717,9 +1749,12 @@ fn session(mtm: MainThreadMarker, target: &Target, shortcuts: bool, keep: bool) 
         "",
         Some(target),
     );
+    let smart = item(mtm, tr("智能 ⌘ 快捷键", "Smart ⌘ shortcuts"), Some(sel!(toggleSmartKeys:)), "", Some(target));
+    session.addItem(&smart);
     session.addItem(&cmd);
     let cmd_sep = NSMenuItem::separatorItem(mtm);
     session.addItem(&cmd_sep);
+    session.addItem(&item(mtm, tr("浏览远端文件", "Browse remote files"), Some(sel!(browseFiles:)), "", Some(target)));
     let status_item = item(mtm, Panel::Status.title(), None, "", None);
     status_item.setSubmenu(Some(&dynamic_menu(mtm, target, Panel::Status)));
     session.addItem(&status_item);
@@ -1740,7 +1775,7 @@ fn session(mtm: MainThreadMarker, target: &Target, shortcuts: bool, keep: bool) 
     close.setKeyEquivalentModifierMask(ctl_cmd);
     session.addItem(&close);
 
-    let items = HostMenus { pc_only: vec![sas, cmd, cmd_sep], mac_only: vec![keys_item] };
+    let items = HostMenus { pc_only: vec![sas, smart, cmd, cmd_sep], mac_only: vec![keys_item] };
     items.show(crate::quality::host_mac());
     if keep {
         target.ivars().sessions.borrow_mut().push(items);

@@ -622,13 +622,33 @@ pub(crate) struct ViewLocal {
 
 #[cfg(win_mac_desktop)]
 pub(crate) fn viewer_proxy() -> impl FnOnce() -> Result<String> + Send + 'static {
-    // Capture the instance on its UI thread, before hopping to the upload worker.
+    viewer_request("term-proxy".into())
+}
+
+#[cfg(win_mac_desktop)]
+pub(crate) fn open_browser(peer: EndpointId, on_error: impl FnOnce(String) + Send + 'static) -> Result<()> {
+    let ask = viewer_request(format!("rcy-open-browser\t{peer}"));
+    std::thread::Builder::new().name("rcy-open-browser".into()).spawn(move || {
+        let result = ask();
+        if result.as_ref().is_ok_and(|r| r.starts_with("ok\t")) { return; }
+        let why = match result {
+            Ok(r) => r.trim_start_matches("err\t").to_string(),
+            Err(e) => format!("{e:#}"),
+        };
+        on_error(format!("{} · {why}", tr("请在大厅中选择已配对电脑", "Open a paired computer in the lobby")));
+    })?;
+    Ok(())
+}
+
+#[cfg(win_mac_desktop)]
+fn viewer_request(request: String) -> impl FnOnce() -> Result<String> + Send + 'static {
+    // Capture the instance on its UI thread, before hopping to the worker.
     #[cfg(windows)]
     let source = local().node.get().cloned();
     move || {
         #[cfg(windows)]
-        if let Some(source) = source { return source.local_reply("term-proxy"); }
-        crate::node::call("term-proxy")
+        if let Some(source) = source { return source.local_reply(&request); }
+        crate::node::call_here(&request)
     }
 }
 
