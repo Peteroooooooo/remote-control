@@ -409,6 +409,16 @@ pub async fn serve(mut tx: SendStream, mut rx: RecvStream, service: bool, key: &
 
 type Changes = BTreeMap<PathBuf, bool>;
 
+// A change to an ignore file affects existing siblings and descendants even
+// when none of those files emit an event. Never enqueue the rules as content.
+fn ignore_scope(path: &Path) -> Option<&Path> {
+    match path.file_name()?.to_str()? {
+        ".gitignore" | ".ignore" => path.parent(),
+        "exclude" if path.ends_with(".git/info/exclude") => path.ancestors().nth(3),
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 struct Events {
     paths: Mutex<Changes>,
@@ -429,7 +439,11 @@ impl Events {
         let mut paths = self.paths.lock().unwrap();
         let wake = paths.is_empty();
         for path in event.paths {
-            *paths.entry(path).or_default() |= subtree;
+            if let Some(dir) = ignore_scope(&path) {
+                paths.insert(dir.to_owned(), true);
+            } else {
+                *paths.entry(path).or_default() |= subtree;
+            }
         }
         if wake {
             self.ready.notify_one();
@@ -568,6 +582,8 @@ impl Folder {
         let mut paths = BTreeSet::new();
         let mut rules = Rules::default();
         let mut walk: Vec<(PathBuf, usize)> = Vec::new();
+        // A rule at the source root needs the normal full walk for this folder only.
+        let changes = changes.filter(|paths| paths.get(&self.root) != Some(&true));
         if let Some(changes) = changes {
             for (path, subtree) in changes {
                 if path == &self.root
@@ -629,6 +645,7 @@ impl Folder {
                     Err(e) => batch.error(e),
                     Ok(item)
                         if item.file_type().is_some_and(|t| t.is_file())
+                            && ignore_scope(item.path()).is_none()
                             && !self.filters.matched_path_or_any_parents(item.path(), false).is_ignore() =>
                     {
                         paths.insert(item.into_path());
@@ -1728,6 +1745,46 @@ mod tests {
         folder.collect(0, &args, None, false, &mut batch);
         assert_eq!((batch.errors, batch.jobs.len()), (1, 1));
         assert_eq!(batch.jobs[0].rel, "test/b");
+        Ok(())
+    }
+
+    #[test]
+    fn watch_reconciles_only_the_directory_affected_by_an_ignore_change() -> Result<()> {
+        use notify::{
+            Event, EventKind,
+            event::{ModifyKind, RemoveKind},
+        };
+        for (scope, rule) in [("", ".gitignore"), ("sub", ".ignore"), ("", ".git/info/exclude")] {
+            let dir = TestDir::new()?;
+            let (mut folder, args) = test_folder(&dir.0)?;
+            let root = dir.0.join(scope);
+            let file = root.join(rule);
+            fs::create_dir_all(file.parent().unwrap())?;
+            let included = root.join("included");
+            fs::write(&file, b"included\n")?;
+            fs::write(&included, b"existing")?;
+            fs::write(root.join("excluded.tmp"), b"ignored by task")?;
+            let mut before = Batch::default();
+            folder.collect(0, &args, None, false, &mut before);
+            assert_eq!((before.errors, before.jobs.len()), (0, 0), "{rule}");
+            if !scope.is_empty() {
+                // No notification for this sibling. A whole-tree scan would incorrectly queue it.
+                fs::write(dir.0.join("outside"), b"unrelated")?;
+            }
+            let kind = if rule == ".ignore" {
+                fs::remove_file(&file)?;
+                EventKind::Remove(RemoveKind::File)
+            } else {
+                fs::write(&file, b"# rule removed\n")?;
+                EventKind::Modify(ModifyKind::Any)
+            };
+            let events = Events::default();
+            events.record(Event::new(kind).add_path(file));
+            let mut after = Batch::default();
+            folder.collect(0, &args, Some(&events.take()), false, &mut after);
+            assert_eq!((after.errors, after.jobs.len()), (0, 1), "{rule}");
+            assert_eq!(after.jobs[0].src, included);
+        }
         Ok(())
     }
 

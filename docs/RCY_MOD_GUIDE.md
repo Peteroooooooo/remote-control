@@ -172,7 +172,7 @@ remote-control sync laptop ./notes --watch --concurrency 2 --scan-interval-secs 
 
 | 選項 | 預設與行為 |
 | --- | --- |
-| `--watch` | 預設只推送一次。啟用後由檔案系統事件觸發，以 400 毫秒合併變更路徑。遵守 `.gitignore` 和 `--exclude`，略過隱藏檔。 |
+| `--watch` | 預設只推送一次。啟用後由檔案系統事件觸發，以 400 毫秒合併變更路徑。遵守 `.gitignore`、`.ignore` 和 `--exclude`，略過隱藏檔。變更忽略規則時，重新檢查受影響的子目錄。 |
 | `--scan-interval-secs` | 預設 0，停用週期掃描。監看時可指定正整數秒數重新核對本機中繼資料。 |
 | `--max-file-mib`、`--max-files` | 單檔預設 1024 MiB，可設 1–1536 MiB。檔案數預設上限 10000，目錄深度上限 64。 |
 | `--concurrency`、`--kib-per-sec` | 重用 QUIC 連線，預設 2 條串流，可設 1–8 條。每項工作共用預設 8192 KiB/s 的傳輸額度。 |
