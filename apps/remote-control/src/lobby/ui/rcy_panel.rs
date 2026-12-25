@@ -243,6 +243,11 @@ pub(super) fn settings(ui: &mut egui::Ui, key: &Path, snap: &Snap) {
                 &mut c.smart_mac_keys,
                 tr("向非 Mac 设备发送智能 ⌘ 快捷键", "Smart ⌘ shortcuts for non-Mac hosts"),
             );
+            ui.checkbox(
+                &mut c.smart_windows_keys,
+                tr("Windows 控制本机时，终端中的 Ctrl+C 发送中断",
+                    "Keep Ctrl+C as interrupt in terminals when controlled from Windows"),
+            );
             if c.smart_mac_keys {
                 ui.weak(tr(
                     "⌘C 发送 Ctrl+C，在终端可能中断程序。单按 ⌘ 发送 Win 键。",
@@ -253,8 +258,8 @@ pub(super) fn settings(ui: &mut egui::Ui, key: &Path, snap: &Snap) {
         ui.checkbox(
             &mut c.match_display,
             tr(
-                "首次连接时匹配本机分辨率、DPI 和刷新率",
-                "Match local display size, DPI and refresh rate on first connection",
+                "首次连接匹配本机缩放，虚拟屏同时匹配分辨率和刷新率",
+                "Match scale on first connection, plus resolution and refresh rate on virtual displays",
             ),
         );
         ui.add(egui::Slider::new(&mut c.clipboard_mib, 1..=256).text(tr("剪贴板 (MiB)", "Clipboard (MiB)")));

@@ -31,6 +31,7 @@ pub struct Config {
     pub wsl_dedicated: bool,
     pub clipboard_mib: usize,
     pub smart_mac_keys: bool,
+    pub smart_windows_keys: bool,
     pub capture_system_keys: bool,
     #[serde(default = "default_drop_dir")]
     pub drop_target_dir: String,
@@ -63,6 +64,7 @@ impl Default for Config {
             wsl_dedicated: false,
             clipboard_mib: 64,
             smart_mac_keys: false,
+            smart_windows_keys: false,
             capture_system_keys: true,
             match_display: false,
             dorm_ssids: vec![],

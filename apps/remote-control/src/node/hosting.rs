@@ -164,6 +164,8 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, ep: iroh::Endpoint, conn: Con
     let _ = (allow_privacy, new_slot);
     #[cfg(linux_desktop)]
     let paired;
+    #[cfg(target_os = "macos")]
+    let windows_peer;
     #[cfg(win_mac_desktop)]
     let peer_id = device.to_string();
     {
@@ -184,6 +186,10 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, ep: iroh::Endpoint, conn: Con
         {
             paired = st.store.get(&device).is_some();
             crate::sessions::track_slot(&conn, slot);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            windows_peer = st.store.get(&device).is_some_and(|d| d.platform == proto::PLATFORM_WINDOWS);
         }
         #[cfg(win_mac_desktop)]
         host::register_desktop(&conn, &hello, &peer_id, slot);
@@ -226,6 +232,7 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, ep: iroh::Endpoint, conn: Con
         sh.vdisplay.clone(),
         sh.privacy.clone(),
         allow_privacy,
+        #[cfg(target_os = "macos")] windows_peer,
         #[cfg(windows)] startup,
     )
     .await;

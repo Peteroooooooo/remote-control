@@ -100,7 +100,7 @@ jobs:
         run: |
           cargo test --locked -p remote-control --bin remote-control -- \
             update::tests rcy:: term::protocol term::wsl term::kvm files::sync files::browser \
-            term::client::tests clipsync::tests keys::tests clipboard::tests window::dpi_tests \
+            term::client::tests clipsync::tests keys::tests clipboard::tests window::dpi_tests inject::tests::terminal_interrupt \
             node::hosting::kvm_requires node::request::generation_snapshot quality::tests view::control::tests::monitor_dpi
       - name: Build arm64 executable
         run: cargo build --locked -p remote-control ${{ inputs.profile == 'release' && '--release' || '' }}

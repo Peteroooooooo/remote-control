@@ -286,7 +286,7 @@ pub(crate) async fn maintain(
                     session.send,
                     session.recv,
                     key,
-                    session.kvm_host_mac,
+                    if session.kvm_host_mac { crate::proto::PLATFORM_MACOS } else { crate::proto::PLATFORM_PC },
                     false,
                     false,
                 );

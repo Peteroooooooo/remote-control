@@ -390,6 +390,7 @@ pub async fn session(
     vdisplay: Option<VirtualDisplayManager>,
     privacy: crate::privacy::PrivacyController,
     allow_privacy: bool,
+    #[cfg(target_os = "macos")] windows_peer: bool,
     #[cfg(windows)] startup: pipeline::StartupTiming,
 ) -> Result<()> {
     let id = conn.stable_id();
@@ -412,6 +413,7 @@ pub async fn session(
         allow_privacy,
         &mut disconnect_grace,
         &mut cancelled_prepare,
+        #[cfg(target_os = "macos")] windows_peer,
         #[cfg(windows)] startup,
     )
     .await;
@@ -613,6 +615,7 @@ async fn stream(
     allow_privacy: bool,
     disconnect_grace: &mut Duration,
     cancelled_prepare: &mut Option<tokio::task::JoinHandle<Result<bool>>>,
+    #[cfg(target_os = "macos")] windows_peer: bool,
     #[cfg(windows)] mut startup: pipeline::StartupTiming,
 ) -> Result<()> {
     if conn.close_reason().is_some() { anyhow::bail!("desktop session closed before setup"); }
@@ -1234,6 +1237,8 @@ async fn stream(
     ));
     tokio::spawn(watch_path(conn.clone(), tx.clone(), audio_paused, sh.clone(), wtx.clone()));
     tokio::spawn(watch_hint(conn.clone(), sh.clone(), wtx.clone(), rdp_active, read_only, can_unlock, no_display_hints));
+    #[cfg(target_os = "macos")]
+    let smart_windows_keys = windows_peer && !read_only && crate::rcy::Config::load(key).is_ok_and(|cfg| cfg.smart_windows_keys);
     let result = control_loop(
         ep,
         &tx,
@@ -1257,6 +1262,7 @@ async fn stream(
         want_windows,
         supports_vdisplay_memory,
         &gamepad_install_seen,
+        #[cfg(target_os = "macos")] smart_windows_keys,
     )
     .await;
     // Inspect the peer's close reason BEFORE calling `conn.close()` locally,
@@ -2186,6 +2192,7 @@ async fn control_loop(
     want_windows: bool,
     supports_vdisplay_memory: bool,
     gamepad_install_seen: &Arc<AtomicBool>,
+    #[cfg(target_os = "macos")] smart_windows_keys: bool,
 ) -> Result<()> {
     let _session_id = conn.stable_id();
     let init_display = *sh.display.lock().unwrap();
@@ -2206,6 +2213,8 @@ async fn control_loop(
         let mut inj = Injector::new(init_display).with_extra_info(inject_tag);
         #[cfg(not(windows))]
         let mut inj = Injector::new(init_display);
+        #[cfg(target_os = "macos")]
+        inj.set_smart_windows_keys(smart_windows_keys);
         let mut gamepad_host = (shared_services && !read_only).then(|| crate::gamepad::GamepadHost::new(wtx_gamepad));
         let mut last_move_pos: Option<(u16, u16)> = None;
         let mut last_move_at = Instant::now() - Duration::from_secs(1);

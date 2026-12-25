@@ -580,7 +580,12 @@ pub async fn serve(
     let _link = crate::rcy::scenes::Link::start(key);
     let mut runtime = Runtime::new(id);
     protocol::write_frame(&mut send, protocol::READY, rc_proto::extensions::kvm_ready(client_os)).await?;
-    run(&mut runtime, conn, send, recv, key, cfg!(target_os = "macos"), true, service).await?;
+    let platform = match client_os {
+        "windows" => crate::proto::PLATFORM_WINDOWS,
+        "macos" => crate::proto::PLATFORM_MACOS,
+        _ => crate::proto::PLATFORM_PC,
+    };
+    run(&mut runtime, conn, send, recv, key, platform, true, service).await?;
     Ok(())
 }
 
@@ -617,7 +622,7 @@ struct Active {
 }
 
 impl Active {
-    fn start(conn: &Connection, cfg: &Config, host: bool, service: bool, peer_rtf: bool, key: &Path, host_mac: bool) -> Result<Self> {
+    fn start(conn: &Connection, cfg: &Config, host: bool, service: bool, peer_rtf: bool, key: &Path, peer_platform: u8) -> Result<Self> {
         let enabled = Arc::new(AtomicBool::new(true));
         let wake = Arc::new(native::Wake::default());
         let stop = Stop(enabled.clone(), wake.clone());
@@ -625,8 +630,12 @@ impl Active {
         let (worker, sink, input) = if host {
             // Keep the injector on one native thread (Win32 handles are thread local).
             let rt = tokio::runtime::Handle::current();
+            #[cfg(target_os = "macos")]
+            let smart_windows = peer_platform == crate::proto::PLATFORM_WINDOWS && cfg.smart_windows_keys;
             let worker = std::thread::Builder::new().name("kvm-output".into()).spawn(move || {
                 let mut out = Output(native::injector());
+                #[cfg(target_os = "macos")]
+                out.0.set_smart_windows_keys(smart_windows);
                 out.flush();
                 rt.block_on(async {
                     while let Some(msg) = rx.recv().await {
@@ -645,7 +654,7 @@ impl Active {
             let cmd_as_ctrl = crate::store::Settings::load(&crate::store::settings_path(key)).cmd_as_ctrl;
             #[cfg(windows)]
             let cmd_as_ctrl = false;
-            let keys = key_mode(host_mac, cfg.smart_mac_keys, cmd_as_ctrl);
+            let keys = key_mode(peer_platform == crate::proto::PLATFORM_MACOS, cfg.smart_mac_keys, cmd_as_ctrl);
             let worker = std::thread::Builder::new()
                 .name("kvm-hook".into())
                 .spawn(move || capture(tx, enabled, wake, edge, keys))?;
@@ -719,14 +728,14 @@ async fn run(
     send: SendStream,
     recv: RecvStream,
     key: &Path,
-    host_mac: bool,
+    peer_platform: u8,
     host: bool,
     service: bool,
 ) -> Result<SessionEnd> {
     let mut session = Session {
         runtime,
         conn,
-        host_mac,
+        peer_platform,
         host,
         service,
         active: None,
@@ -740,7 +749,7 @@ async fn run(
 struct Session<'a> {
     runtime: &'a mut Runtime,
     conn: &'a Connection,
-    host_mac: bool,
+    peer_platform: u8,
     host: bool,
     service: bool,
     active: Option<Active>,
@@ -814,7 +823,7 @@ impl Session<'_> {
                             return Ok(SessionEnd::Disabled);
                         }
                         if cfg.kvm_edge != next.kvm_edge || cfg.smart_mac_keys != next.smart_mac_keys
-                            || cfg.clipboard_mib != next.clipboard_mib {
+                            || cfg.smart_windows_keys != next.smart_windows_keys || cfg.clipboard_mib != next.clipboard_mib {
                             self.deactivate().await?;
                         }
                         if cfg.dorm_gateway_macs != next.dorm_gateway_macs || cfg.dorm_ssids != next.dorm_ssids {
@@ -906,7 +915,7 @@ impl Session<'_> {
                 }
             } else {
                 self.active =
-                    Some(Active::start(conn, &cfg, self.host, self.service, peer_rtf, key, self.host_mac).context(InputUnavailable)?);
+                    Some(Active::start(conn, &cfg, self.host, self.service, peer_rtf, key, self.peer_platform).context(InputUnavailable)?);
             }
             if sample || current != local {
                 use daemon::Reason;
