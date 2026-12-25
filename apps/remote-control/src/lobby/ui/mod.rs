@@ -53,6 +53,8 @@ mod mac_permissions;
 mod palette;
 mod plugins;
 mod remote_admin;
+#[cfg(win_mac_desktop)]
+mod rcy_panel;
 mod settings;
 mod widgets;
 
@@ -324,6 +326,8 @@ pub struct App {
     pub(super) theme_diy_open: bool,
     pub(super) theme_save_due: Option<(theme::ThemeAxes, Instant)>,
     pub(super) hosting_active: bool,
+    #[cfg(win_mac_desktop)]
+    browser: Option<crate::files::browser::Browser>,
     file_picker: Option<(Option<EndpointId>, card_files::PickResult)>,
     file_jobs: std::collections::HashMap<EndpointId, Vec<TransferSnapshot>>,
     remote_cfg: Option<RemoteConfigModal>,
@@ -335,6 +339,12 @@ pub struct App {
 
 /// `hidden`: started at sign-in, with only the icon in the tray.
 pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
+    // The backend keeps this callback. Hold the strong reference only for
+    // the lifetime of the lobby, including when hidden in the tray.
+    #[cfg(win_mac_desktop)]
+    let source = Arc::new(b.clone());
+    #[cfg(win_mac_desktop)]
+    let scenes = Arc::downgrade(&source);
     host::run(
         host::Config {
             // The preview's own title: nothing that looks for the real lobby's window finds it.
@@ -347,7 +357,13 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
         move |ctx, hwnd| {
             setup(ctx);
             let repaint_ctx = ctx.clone();
-            b.on_change(move || repaint_ctx.request_repaint());
+            b.on_change(move || {
+                #[cfg(win_mac_desktop)]
+                if let Some(b) = scenes.upgrade() { rcy_panel::report_desktop(&b); }
+                repaint_ctx.request_repaint();
+            });
+            #[cfg(win_mac_desktop)]
+            rcy_panel::report_desktop(&b);
             App {
                 hwnd,
                 b,
@@ -413,6 +429,8 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 theme_diy_open: false,
                 theme_save_due: None,
                 hosting_active: false,
+                #[cfg(win_mac_desktop)]
+                browser: None,
                 file_picker: None,
                 file_jobs: Default::default(),
                 remote_cfg: None,
@@ -790,6 +808,8 @@ impl host::LobbyApp for App {
         self.confirm_dialog(&ctx);
         self.text_send_dialog(&ctx);
         self.remote_config_dialog(&ctx, &snap);
+        #[cfg(win_mac_desktop)]
+        self.rcy_panel(&ctx, &snap);
         if let Some((_, drag_name)) = self.dragging_dev.as_ref() {
             if let Some(pos) = ctx.pointer_latest_pos() {
                 let painter = ctx.layer_painter(egui::LayerId::new(Order::Tooltip, Id::new("dev-drag-pill")));

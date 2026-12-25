@@ -231,6 +231,7 @@ impl Target {
 }
 
 struct Item {
+    status: Retained<NSMenuItem>,
     _item: Retained<NSStatusItem>,
     _target: Retained<Target>,
 }
@@ -261,6 +262,22 @@ pub(crate) fn install(mtm: MainThreadMarker) {
         button.setToolTip(Some(&NSString::from_str("Remote Control")));
     }
     let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Remote Control"));
+    crate::rcy::on_scene_change(|| {
+        dispatch2::DispatchQueue::main().exec_async(|| {
+            ITEM.with_borrow(|item| {
+                if let Some(item) = item {
+                    item.status.setTitle(&NSString::from_str(&crate::rcy::scene_summary()));
+                }
+            });
+        });
+    });
+    let status = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm),
+            &NSString::from_str(&crate::rcy::scene_summary()), None, &NSString::from_str(""))
+    };
+    status.setEnabled(false);
+    menu.addItem(&status);
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
     let entry = |title: &str, action, key: &str| {
         let it = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm), &NSString::from_str(title), Some(action), &NSString::from_str(key))
@@ -273,7 +290,7 @@ pub(crate) fn install(mtm: MainThreadMarker) {
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     menu.addItem(&entry(tr("退出", "Quit"), sel!(quitLobby:), ""));
     item.setMenu(Some(&menu));
-    ITEM.with(|i| *i.borrow_mut() = Some(Item { _item: item, _target: target }));
+    ITEM.with(|i| *i.borrow_mut() = Some(Item { status, _item: item, _target: target }));
     if let Err(e) = set_boss_key(START_KEY.get().copied().flatten()) {
         crate::log!("lobby: global shortcut unavailable: {e:#}");
     }
