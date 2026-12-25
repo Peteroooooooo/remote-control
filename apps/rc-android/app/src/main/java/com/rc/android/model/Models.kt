@@ -5,8 +5,29 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.ImageBitmap
 import com.rc.android.input.KBM_DEFAULT_PROFILE_ID
 import java.util.Locale
+import kotlin.math.roundToLong
 
 const val DEFAULT_GLASS_TRANSLUCENCY = 50
+const val TRACKPAD_SENSITIVITY_MIN = 0.01f
+const val TRACKPAD_SENSITIVITY_MAX = 2.5f
+const val TRACKPAD_SENSITIVITY_DEFAULT = 1.0f
+const val DIRECT_LONG_PRESS_MIN_MS = 50L
+const val DIRECT_LONG_PRESS_MAX_MS = 600L
+const val DIRECT_LONG_PRESS_STEP_MS = 50L
+const val DIRECT_LONG_PRESS_DEFAULT_MS = 300L
+
+fun clampTrackpadSensitivity(value: Float): Float =
+    if (value.isFinite()) value.coerceIn(TRACKPAD_SENSITIVITY_MIN, TRACKPAD_SENSITIVITY_MAX)
+    else TRACKPAD_SENSITIVITY_DEFAULT
+
+fun clampDirectLongPressMs(value: Long): Long =
+    value.coerceIn(DIRECT_LONG_PRESS_MIN_MS, DIRECT_LONG_PRESS_MAX_MS)
+
+fun roundDirectLongPressMs(value: Long): Long {
+    val clamped = clampDirectLongPressMs(value)
+    val step = DIRECT_LONG_PRESS_STEP_MS
+    return (((clamped + step / 2) / step) * step).coerceIn(DIRECT_LONG_PRESS_MIN_MS, DIRECT_LONG_PRESS_MAX_MS)
+}
 
 enum class AppLayer {
     Devices,
@@ -101,9 +122,12 @@ data class FeedbackPrefs(
     val trackpadRipple: Boolean = true,
     val trackpadHoldRing: Boolean = true,
     val trackpadHaptic: HapticLevel = HapticLevel.MEDIUM,
+    val trackpadSensitivity: Float = TRACKPAD_SENSITIVITY_DEFAULT,
+    val trackpadFixedSensitivity: Boolean = true,
     val directRipple: Boolean = true,
     val directHoldRing: Boolean = true,
     val directHaptic: HapticLevel = HapticLevel.MEDIUM,
+    val directLongPressMs: Long = DIRECT_LONG_PRESS_DEFAULT_MS,
     val nativeTouchHaptic: HapticLevel = HapticLevel.MEDIUM,
     val keyboardWheelHaptic: HapticLevel = HapticLevel.MEDIUM,
     val uiHaptic: HapticLevel = HapticLevel.MEDIUM,
@@ -120,9 +144,12 @@ data class FeedbackPrefs(
         KEY_TRACKPAD_RIPPLE to trackpadRipple.toString(),
         KEY_TRACKPAD_HOLD_RING to trackpadHoldRing.toString(),
         KEY_TRACKPAD_HAPTIC to trackpadHaptic.prefValue,
+        KEY_TRACKPAD_SENSITIVITY to trackpadSensitivity.toString(),
+        KEY_TRACKPAD_FIXED_SENSITIVITY to trackpadFixedSensitivity.toString(),
         KEY_DIRECT_RIPPLE to directRipple.toString(),
         KEY_DIRECT_HOLD_RING to directHoldRing.toString(),
         KEY_DIRECT_HAPTIC to directHaptic.prefValue,
+        KEY_DIRECT_LONG_PRESS_MS to directLongPressMs.toString(),
         KEY_NATIVE_TOUCH_HAPTIC to nativeTouchHaptic.prefValue,
         KEY_KEYBOARD_WHEEL_HAPTIC to keyboardWheelHaptic.prefValue,
         KEY_UI_HAPTIC to uiHaptic.prefValue,
@@ -137,9 +164,12 @@ data class FeedbackPrefs(
         const val KEY_TRACKPAD_RIPPLE = "trackpad_ripple"
         const val KEY_TRACKPAD_HOLD_RING = "trackpad_hold_ring"
         const val KEY_TRACKPAD_HAPTIC = "trackpad_haptic"
+        const val KEY_TRACKPAD_SENSITIVITY = "trackpad_sensitivity"
+        const val KEY_TRACKPAD_FIXED_SENSITIVITY = "trackpad_fixed_sensitivity"
         const val KEY_DIRECT_RIPPLE = "direct_ripple"
         const val KEY_DIRECT_HOLD_RING = "direct_hold_ring"
         const val KEY_DIRECT_HAPTIC = "direct_haptic"
+        const val KEY_DIRECT_LONG_PRESS_MS = "direct_long_press_ms"
         const val KEY_NATIVE_TOUCH_HAPTIC = "native_touch_haptic"
         const val KEY_KEYBOARD_WHEEL_HAPTIC = "keyboard_wheel_haptic"
         const val KEY_UI_HAPTIC = "ui_haptic"
@@ -155,9 +185,18 @@ data class FeedbackPrefs(
             trackpadRipple = readBool(KEY_TRACKPAD_RIPPLE, true),
             trackpadHoldRing = readBool(KEY_TRACKPAD_HOLD_RING, true),
             trackpadHaptic = HapticLevel.fromPref(readString(KEY_TRACKPAD_HAPTIC)),
+            trackpadSensitivity = readString(KEY_TRACKPAD_SENSITIVITY)
+                ?.toFloatOrNull()
+                ?.let(::clampTrackpadSensitivity)
+                ?: TRACKPAD_SENSITIVITY_DEFAULT,
+            trackpadFixedSensitivity = readBool(KEY_TRACKPAD_FIXED_SENSITIVITY, true),
             directRipple = readBool(KEY_DIRECT_RIPPLE, true),
             directHoldRing = readBool(KEY_DIRECT_HOLD_RING, true),
             directHaptic = HapticLevel.fromPref(readString(KEY_DIRECT_HAPTIC)),
+            directLongPressMs = readString(KEY_DIRECT_LONG_PRESS_MS)
+                ?.toLongOrNull()
+                ?.let(::clampDirectLongPressMs)
+                ?: DIRECT_LONG_PRESS_DEFAULT_MS,
             nativeTouchHaptic = HapticLevel.fromPref(readString(KEY_NATIVE_TOUCH_HAPTIC)),
             keyboardWheelHaptic = HapticLevel.fromPref(readString(KEY_KEYBOARD_WHEEL_HAPTIC)),
             uiHaptic = HapticLevel.fromPref(readString(KEY_UI_HAPTIC)),

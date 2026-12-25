@@ -307,7 +307,7 @@ data class RcStrings(
     val fbNativeNote get() = if (isEn) "Native multi-touch circles are drawn by Windows and are not controlled here." else "原生多点触控的画面圆圈由 Windows 系统绘制，不受此处控制"
     val fbHoldCueWarning get() = if (isEn) "Long-press right-click currently has no visual or haptic cue." else "长按右键当前无视觉和震动提示"
     val fbResetDefault get() = if (isEn) "Reset" else "恢复默认"
-    val fbNavSubtitle get() = if (isEn) "Ripple · hold ring · haptic strength" else "波纹 · 长按圈 · 震动强度"
+    val fbNavSubtitle get() = if (isEn) "Sensitivity · right-click hold · haptics" else "灵敏度 · 右键长按 · 震动反馈"
     val fbScrollWheelTitle get() = if (isEn) "Floating Scroll Wheel" else "悬浮滚轮"
     val fbScrollWheelSubtitle get() = if (isEn) "Bottom-right one-handed scroll wheel" else "右下角单手滚动轮盘"
     val fbPanWheelTitle get() = if (isEn) "Zoom Pan Wheel" else "缩放平移轮盘"
@@ -316,6 +316,13 @@ data class RcStrings(
     val fbThreeFingerAutoImeSubtitle get() = if (isEn) "Also open system keyboard in Direct & Trackpad modes (4-finger avoids system screenshot; off: toolbar only)" else "直触与触控板模式下同步弹出系统键盘，支持四指避开系统截屏（关闭仅展开工具栏）"
     val fbTapTextAutoImeTitle get() = if (isEn) "Auto-Open Keyboard on Text Tap" else "点击输入框自动弹出系统键盘"
     val fbTapTextAutoImeSubtitle get() = if (isEn) "Open the system keyboard automatically when tapping a remote text field (off by default)" else "点击远程文本输入区域时自动弹出系统键盘（默认关闭）"
+    val fbInputTuningTitle get() = if (isEn) "Touch Feel" else "触控手感"
+    val fbTrackpadSensitivityTitle get() = if (isEn) "Trackpad Cursor Sensitivity" else "触控板光标灵敏度"
+    val fbTrackpadSensitivitySubtitle get() = if (isEn) "Continuously scales cursor travel in Trackpad mode" else "无级调节触控板模式下移动光标的速度"
+    val fbTrackpadFixedSensitivityTitle get() = if (isEn) "Fixed Trackpad Sensitivity" else "固定触控板灵敏度"
+    val fbTrackpadFixedSensitivitySubtitle get() = if (isEn) "On: constant gain at any swipe speed; Off: speed-based acceleration and hover damping" else "开启后快滑慢滑倍率一致；关闭后按滑动速度加速并启用悬停减速"
+    val fbDirectLongPressTitle get() = if (isEn) "Direct Touch Long-Press Time Setting" else "直触模式触发长按时间设置"
+    val fbDirectLongPressSubtitle get() = if (isEn) "Hold duration before release triggers right-click; moving cancels it without affecting double-tap drag" else "按住多久后松手会触发右键；移动会取消，不影响双击拖拽"
 
     // File transfer
     fun fileSendTo(count: Int) = if (isEn) "Send to a computer ($count)" else "发送 $count 项到电脑"

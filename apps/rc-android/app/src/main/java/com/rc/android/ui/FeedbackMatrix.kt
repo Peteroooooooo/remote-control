@@ -23,6 +23,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -31,10 +35,20 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.rc.android.model.DIRECT_LONG_PRESS_MAX_MS
+import com.rc.android.model.DIRECT_LONG_PRESS_MIN_MS
 import com.rc.android.model.FeedbackPrefs
 import com.rc.android.model.HapticLevel
+import com.rc.android.model.TRACKPAD_SENSITIVITY_MAX
+import com.rc.android.model.TRACKPAD_SENSITIVITY_MIN
+import com.rc.android.model.clampDirectLongPressMs
+import com.rc.android.model.clampTrackpadSensitivity
+import com.rc.android.model.roundDirectLongPressMs
+import java.util.Locale
+import kotlin.math.roundToLong
 
 private val COL_RIPPLE_W = 48.dp
 private val COL_HOLD_W = 58.dp
@@ -58,6 +72,13 @@ internal fun FeedbackMatrix(
             darkOverlay = darkOverlay,
         )
         MatrixDivider(sepColor, hPad)
+        FeedbackInputTuning(
+            prefs = prefs,
+            onUpdate = onUpdate,
+            darkOverlay = darkOverlay,
+            horizontalPadding = hPad,
+        )
+        MatrixDivider(sepColor, hPad)
         FeedbackWheelToggles(
             prefs = prefs,
             onUpdate = onUpdate,
@@ -68,6 +89,166 @@ internal fun FeedbackMatrix(
             prefs = prefs,
             onReset = onReset,
             darkOverlay = darkOverlay,
+        )
+    }
+}
+
+@Composable
+private fun FeedbackInputTuning(
+    prefs: FeedbackPrefs,
+    onUpdate: ((FeedbackPrefs) -> FeedbackPrefs) -> Unit,
+    darkOverlay: Boolean,
+    horizontalPadding: Dp,
+) {
+    val s = RcL10n.current
+    val c = RcThemeColors.current
+    val titleColor = if (darkOverlay) Color(0xF0F5F5F7) else c.label
+    val subtitleColor = if (darkOverlay) Color(0x80EBEBF5) else c.label3
+    val valueColor = if (darkOverlay) Color(0xFFF5F5F7) else c.label
+    val accentColor = if (darkOverlay) Color(0xFFF5F5F7) else c.accent
+    val trackColor = if (darkOverlay) Color(0x1EFFFFFF) else c.bgField
+
+    val sensitivityEdit = rememberSliderEdit(prefs.trackpadSensitivity) { value ->
+        onUpdate { it.copy(trackpadSensitivity = clampTrackpadSensitivity(value)) }
+    }
+    val longPressEdit = rememberSliderEdit(prefs.directLongPressMs) { value ->
+        onUpdate { it.copy(directLongPressMs = roundDirectLongPressMs(value.roundToLong())) }
+    }
+
+    val sensitivity = clampTrackpadSensitivity(sensitivityEdit.pending ?: prefs.trackpadSensitivity)
+    val longPressMs = clampDirectLongPressMs(
+        longPressEdit.pending?.roundToLong() ?: prefs.directLongPressMs,
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = horizontalPadding, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        P2SectionLabel(s.fbInputTuningTitle)
+        FeedbackTuningSliderRow(
+            label = s.fbTrackpadSensitivityTitle,
+            subtitle = s.fbTrackpadSensitivitySubtitle,
+            valueText = String.format(Locale.ROOT, "%.2f×", sensitivity),
+            fraction = ((sensitivity - TRACKPAD_SENSITIVITY_MIN) /
+                (TRACKPAD_SENSITIVITY_MAX - TRACKPAD_SENSITIVITY_MIN)).coerceIn(0f, 1f),
+            titleColor = titleColor,
+            subtitleColor = subtitleColor,
+            valueColor = valueColor,
+            accentColor = accentColor,
+            trackColor = trackColor,
+            onFractionChange = { fraction ->
+                val raw = TRACKPAD_SENSITIVITY_MIN +
+                    fraction * (TRACKPAD_SENSITIVITY_MAX - TRACKPAD_SENSITIVITY_MIN)
+                sensitivityEdit.preview(clampTrackpadSensitivity(raw))
+            },
+            onValueChangeFinished = sensitivityEdit::finish,
+        )
+        FeedbackWheelToggleRow(
+            title = s.fbTrackpadFixedSensitivityTitle,
+            subtitle = s.fbTrackpadFixedSensitivitySubtitle,
+            enabled = prefs.trackpadFixedSensitivity,
+            onToggle = {
+                onUpdate { it.copy(trackpadFixedSensitivity = !it.trackpadFixedSensitivity) }
+            },
+            darkOverlay = darkOverlay,
+            horizontalPadding = 0.dp,
+        )
+        FeedbackTuningSliderRow(
+            label = s.fbDirectLongPressTitle,
+            subtitle = s.fbDirectLongPressSubtitle,
+            valueText = String.format(Locale.ROOT, "%.2f s", longPressMs / 1000f),
+            fraction = ((longPressMs - DIRECT_LONG_PRESS_MIN_MS).toFloat() /
+                (DIRECT_LONG_PRESS_MAX_MS - DIRECT_LONG_PRESS_MIN_MS)).coerceIn(0f, 1f),
+            titleColor = titleColor,
+            subtitleColor = subtitleColor,
+            valueColor = valueColor,
+            accentColor = accentColor,
+            trackColor = trackColor,
+            onFractionChange = { fraction ->
+                val raw = DIRECT_LONG_PRESS_MIN_MS +
+                    fraction * (DIRECT_LONG_PRESS_MAX_MS - DIRECT_LONG_PRESS_MIN_MS)
+                longPressEdit.preview(roundDirectLongPressMs(raw.roundToLong()).toFloat())
+            },
+            onValueChangeFinished = longPressEdit::finish,
+        )
+    }
+}
+
+@Composable
+private fun FeedbackTuningSliderRow(
+    label: String,
+    subtitle: String,
+    valueText: String,
+    fraction: Float,
+    titleColor: Color,
+    subtitleColor: Color,
+    valueColor: Color,
+    accentColor: Color,
+    trackColor: Color,
+    onFractionChange: (Float) -> Unit,
+    onValueChangeFinished: () -> Unit,
+) {
+    val currentOnChange by rememberUpdatedState(onFractionChange)
+    val currentOnFinish by rememberUpdatedState(onValueChangeFinished)
+    var dragging by remember { mutableStateOf(false) }
+
+    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(1.dp),
+            ) {
+                Text(
+                    text = label,
+                    color = titleColor,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = subtitle,
+                    color = subtitleColor,
+                    fontSize = 11.sp,
+                    lineHeight = 14.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Text(
+                text = valueText,
+                color = valueColor,
+                fontSize = 12.sp,
+                style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum"),
+                textAlign = TextAlign.End,
+                maxLines = 1,
+                modifier = Modifier.width(58.dp),
+            )
+        }
+        P2Slider(
+            fraction = fraction,
+            dragging = dragging,
+            accentColor = accentColor,
+            trackColor = trackColor,
+            onDragStart = { value ->
+                dragging = true
+                currentOnChange(value)
+            },
+            onDragMove = { value, _ ->
+                currentOnChange(value)
+            },
+            onDragEnd = { value ->
+                dragging = false
+                currentOnChange(value)
+                currentOnFinish()
+            },
+            modifier = Modifier.fillMaxWidth(),
         )
     }
 }

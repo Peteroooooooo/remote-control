@@ -12,9 +12,12 @@ class FeedbackPrefsTest {
         assertTrue(prefs.trackpadRipple)
         assertTrue(prefs.trackpadHoldRing)
         assertEquals(HapticLevel.MEDIUM, prefs.trackpadHaptic)
+        assertEquals(TRACKPAD_SENSITIVITY_DEFAULT, prefs.trackpadSensitivity, 0f)
+        assertTrue(prefs.trackpadFixedSensitivity)
         assertTrue(prefs.directRipple)
         assertTrue(prefs.directHoldRing)
         assertEquals(HapticLevel.MEDIUM, prefs.directHaptic)
+        assertEquals(DIRECT_LONG_PRESS_DEFAULT_MS, prefs.directLongPressMs)
         assertEquals(HapticLevel.MEDIUM, prefs.nativeTouchHaptic)
         assertEquals(HapticLevel.MEDIUM, prefs.keyboardWheelHaptic)
         assertEquals(HapticLevel.MEDIUM, prefs.uiHaptic)
@@ -49,9 +52,12 @@ class FeedbackPrefsTest {
             trackpadRipple = false,
             trackpadHoldRing = false,
             trackpadHaptic = HapticLevel.OFF,
+            trackpadSensitivity = 0.37f,
+            trackpadFixedSensitivity = false,
             directRipple = false,
             directHoldRing = true,
             directHaptic = HapticLevel.LIGHT,
+            directLongPressMs = 100L,
             nativeTouchHaptic = HapticLevel.STRONG,
             keyboardWheelHaptic = HapticLevel.OFF,
             uiHaptic = HapticLevel.LIGHT,
@@ -62,6 +68,42 @@ class FeedbackPrefsTest {
         )
         val restored = FeedbackPrefs.fromPrefMap(custom.toPrefMap())
         assertEquals(custom, restored)
+    }
+
+    @Test
+    fun inputTuningValuesClampAndRoundToSliderSteps() {
+        assertEquals(0.01f, TRACKPAD_SENSITIVITY_MIN, 0f)
+        assertEquals(50L, DIRECT_LONG_PRESS_MIN_MS)
+        assertEquals(50L, DIRECT_LONG_PRESS_STEP_MS)
+        assertEquals(TRACKPAD_SENSITIVITY_MIN, clampTrackpadSensitivity(-5f), 0f)
+        assertEquals(TRACKPAD_SENSITIVITY_MAX, clampTrackpadSensitivity(99f), 0f)
+        assertEquals(TRACKPAD_SENSITIVITY_DEFAULT, clampTrackpadSensitivity(Float.NaN), 0f)
+        assertEquals(0.37f, clampTrackpadSensitivity(0.37f), 0f)
+
+        assertEquals(DIRECT_LONG_PRESS_MIN_MS, clampDirectLongPressMs(-20L))
+        assertEquals(DIRECT_LONG_PRESS_MAX_MS, clampDirectLongPressMs(999L))
+        assertEquals(50L, roundDirectLongPressMs(60L))
+        assertEquals(100L, roundDirectLongPressMs(80L))
+    }
+
+    @Test
+    fun malformedInputTuningPrefsFallBackToDefaults() {
+        val invalid = mapOf(
+            FeedbackPrefs.KEY_TRACKPAD_SENSITIVITY to "NaN",
+            FeedbackPrefs.KEY_DIRECT_LONG_PRESS_MS to "fast",
+        )
+        val defaults = FeedbackPrefs.fromPrefMap(invalid)
+        assertEquals(TRACKPAD_SENSITIVITY_DEFAULT, defaults.trackpadSensitivity, 0f)
+        assertEquals(DIRECT_LONG_PRESS_DEFAULT_MS, defaults.directLongPressMs)
+
+        val clamped = FeedbackPrefs.fromPrefMap(
+            mapOf(
+                FeedbackPrefs.KEY_TRACKPAD_SENSITIVITY to "99",
+                FeedbackPrefs.KEY_DIRECT_LONG_PRESS_MS to "-5",
+            ),
+        )
+        assertEquals(TRACKPAD_SENSITIVITY_MAX, clamped.trackpadSensitivity, 0f)
+        assertEquals(DIRECT_LONG_PRESS_MIN_MS, clamped.directLongPressMs)
     }
 
     @Test

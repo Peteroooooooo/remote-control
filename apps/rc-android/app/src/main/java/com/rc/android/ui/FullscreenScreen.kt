@@ -1001,11 +1001,12 @@ fun FullscreenScreen(
         longPressAnchor.value = pos
         longPressRingJob = scope.launch {
             longPressProgress.snapTo(0f)
-            delay(GESTURE_LONG_PRESS_RING_DELAY_MS)
+            val ringDelayMs = minOf(GESTURE_LONG_PRESS_RING_DELAY_MS, (totalMs / 3).coerceAtLeast(0L))
+            delay(ringDelayMs)
             longPressProgress.animateTo(
                 targetValue = 1f,
                 animationSpec = tween(
-                    durationMillis = (totalMs - GESTURE_LONG_PRESS_RING_DELAY_MS).toInt().coerceAtLeast(1),
+                    durationMillis = (totalMs - ringDelayMs).toInt().coerceAtLeast(1),
                     easing = LinearEasing,
                 ),
             )
@@ -1494,18 +1495,15 @@ fun FullscreenScreen(
 
         val distPx = hypot(dx, dy)
         val speedDpPerMs = (distPx / density.density) / dtMs.coerceAtLeast(1f)
-        // Vento-inspired nonlinear micro-precision curve:
-        // slow precision (0.45x) -> comfortable mid (1.15x) -> fast flick (2.45x)
-        var curveGain = when {
-            speedDpPerMs < 0.16f -> 0.45f + (speedDpPerMs / 0.16f) * 0.35f
-            speedDpPerMs < 0.55f -> 0.80f + ((speedDpPerMs - 0.16f) / 0.39f) * 0.65f
-            else -> (1.45f + (speedDpPerMs - 0.55f) * 1.15f).coerceAtMost(2.45f)
-        }
         // Hover Assist: gentle magnetic damping over interactive links, resize handles & text fields
         val curVisual = vm.cursorVisual.value
-        if ((curVisual.cursorMetaKind == 1 || curVisual.cursorMetaKind == 2) && speedDpPerMs < 0.28f) {
-            curveGain *= 0.78f
-        }
+        val hoverAssist = curVisual.cursorMetaKind == 1 || curVisual.cursorMetaKind == 2
+        val curveGain = trackpadMoveGain(
+            speedDpPerMs = speedDpPerMs,
+            sensitivity = st.feedbackPrefs.trackpadSensitivity,
+            hoverAssist = hoverAssist,
+            fixedSensitivity = st.feedbackPrefs.trackpadFixedSensitivity,
+        )
 
         // Isotropic physical scaling: identical thumb travel moves identical Windows pixels on X & Y
         val winPxPerScreenPx = minOf(sw / effW, sh / effH)

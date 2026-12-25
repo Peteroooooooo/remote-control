@@ -117,9 +117,10 @@ internal object GuideCatalog {
             badge = if (activeMode == TouchMode.Direct) activeBadge else null,
             items = if (isEn) {
                 listOf(
-                    GuideRowItem("Single tap", "Instant left-click; tap twice to double-click"),
-                    GuideRowItem("One-finger swipe", "After zooming in, drag to pan without moving files"),
-                    GuideRowItem("Hold 0.3s", "Release in place for right-click, or drag out for left-drag & text selection"),
+                    GuideRowItem("Single tap", "Left-click at the press position; tap twice to double-click"),
+                    GuideRowItem("Double-tap & hold", "Quickly tap twice, keep the second finger down, then move to drag or select"),
+                    GuideRowItem("One-finger swipe", "Pans the local canvas when zoomed in without moving files"),
+                    GuideRowItem("Hold (0.3s default, adjustable)", "Release in place for right-click; moving cancels the right-click"),
                     GuideRowItem("Two-finger tap", "Right-click"),
                     scroll,
                     zoom,
@@ -127,9 +128,10 @@ internal object GuideCatalog {
                 )
             } else {
                 listOf(
-                    GuideRowItem("单指轻点", "即时左键单击，连点即原生双击"),
-                    GuideRowItem("单指滑动", "放大后可拖动画布，不会误拖文件"),
-                    GuideRowItem("按住 0.3 秒", "震动后原地松手右键，拖走切蓝环左键划选或拖拽"),
+                    GuideRowItem("单指轻点", "在按下位置左键单击，连点双击"),
+                    GuideRowItem("双击并按住", "快速点击两下，第二下不松手并移动即可拖拽、放置或划选"),
+                    GuideRowItem("单指滑动", "放大后平移本地画布，不误拖文件"),
+                    GuideRowItem("按住（默认 0.3 秒，可调）", "原地松手触发右键；移动会取消右键"),
                     GuideRowItem("双指轻点", "点击右键"),
                     scroll,
                     zoom,
@@ -538,15 +540,15 @@ internal fun FullscreenGestureTutorialOverlay(
             if (isEn) {
                 listOf(
                     GestureDemoTile("Tap", "Tap to click, double-tap to double-click. Two-finger tap: right-click.", GestureAnimKind.Tap),
-                    GestureDemoTile("1-Finger Swipe", "Zoom in, then drag to pan the view", GestureAnimKind.Pan),
-                    GestureDemoTile("Hold 0.3s", "Release for right-click; drag out for left-drag", GestureAnimKind.HoldRightOrSelect),
+                    GestureDemoTile("Double-Tap & Hold", "Quickly tap twice, keep the second finger down, then move to drag", GestureAnimKind.DoubleTapDrag),
+                    GestureDemoTile("Hold (0.3s default)", "Release in place for right-click; moving cancels it", GestureAnimKind.HoldRightOrSelect),
                     twoFinger,
                 )
             } else {
                 listOf(
                     GestureDemoTile("轻点", "单指轻点左键，连点双击；双指轻点右键", GestureAnimKind.Tap),
-                    GestureDemoTile("单指滑动", "放大后可拖动画布", GestureAnimKind.Pan),
-                    GestureDemoTile("按住 0.3 秒", "松手右键；拖走切蓝环划选或拖拽", GestureAnimKind.HoldRightOrSelect),
+                    GestureDemoTile("双击并按住", "快速点击两下，第二下不松手并移动即可拖拽", GestureAnimKind.DoubleTapDrag),
+                    GestureDemoTile("按住（默认 0.3 秒）", "原地松手右键；移动取消右键", GestureAnimKind.HoldRightOrSelect),
                     twoFinger,
                 )
             }
