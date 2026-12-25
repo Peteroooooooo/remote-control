@@ -23,7 +23,8 @@ pub(crate) struct Controls {
     pub kvm: bool,
     pub wsl: bool,
     pub has_wsl_peer: bool,
-    pub errors: [String; 2],
+    // One per job, plus settings errors independent of their lifetimes.
+    pub errors: [String; 3],
 }
 
 impl Controls {
@@ -229,7 +230,10 @@ async fn supervise(key: &Path, query: NodeQuery, mut commands: mpsc::UnboundedRe
         let (cfg, failure) = match next {
             Ok(None) => continue,
             Ok(Some(cfg)) => (cfg, None),
-            Err(e) => (Config::default(), Some(format!("{e:#}"))),
+            Err(e) => {
+                cache = ConfigCache::default();
+                (Config::default(), Some(format!("{e:#}")))
+            }
         };
         for (i, plan) in Launch::plans(&cfg).into_iter().enumerate() {
             // A permission refusal is terminal. Never re-arm a finished job
@@ -251,9 +255,7 @@ async fn supervise(key: &Path, query: NodeQuery, mut commands: mpsc::UnboundedRe
         ctrl.has_wsl_peer = !cfg.wsl_tunnel_peer.is_empty();
         ctrl.wsl = ctrl.has_wsl_peer && cfg.wsl_tunnel_enabled;
         drop(state);
-        if let Some(e) = failure {
-            error(0, e);
-        }
+        error(2, failure.unwrap_or_default());
         super::notify();
     }
     for job in jobs.into_iter().flatten() {

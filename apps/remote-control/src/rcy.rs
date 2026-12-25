@@ -177,12 +177,16 @@ pub(crate) struct ConfigCache {
 #[cfg(win_mac_desktop)]
 impl ConfigCache {
     pub(crate) fn changed(&mut self, key: &Path) -> Result<Option<Config>> {
+        // A malformed or inaccessible file may stop the managed jobs. Even
+        // restoring the previous timestamp (or deleting the file) must recover.
+        let previous = self.stamp.take();
         let stamp = match std::fs::metadata(Config::path(key)) {
             Ok(m) => Some((m.modified()?, m.len())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
-        if self.stamp == Some(stamp) {
+        if previous == Some(stamp) {
+            self.stamp = previous;
             return Ok(None);
         }
         let config = Config::load(key)?;
@@ -891,6 +895,24 @@ fn concurrent_scenes_return_to_standby_only_when_all_end() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(win_mac_desktop)]
+    #[test]
+    fn deleting_a_broken_config_recovers_even_if_the_previous_snapshot_was_default() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("rcy-reload-{:x}", getrandom::u64().unwrap()));
+        let key = dir.join("device.key");
+        std::fs::create_dir(&dir)?;
+        let mut cache = ConfigCache::default();
+        assert_eq!(cache.changed(&key)?, Some(Config::default()));
+        assert_eq!(cache.changed(&key)?, None);
+        std::fs::write(Config::path(&key), "{")?;
+        assert!(cache.changed(&key).is_err());
+        std::fs::remove_file(Config::path(&key))?;
+        assert_eq!(cache.changed(&key)?, Some(Config::default()));
+        assert_eq!(cache.changed(&key)?, None);
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn config_loads_defaults_round_trips_settings_and_rejects_unknown_fields() {
