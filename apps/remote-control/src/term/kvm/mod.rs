@@ -1,14 +1,11 @@
 //! Dedicated, explicitly admitted terminal connection. No desktop pipeline.
-use super::{
-    client,
-    protocol::{self, Open, What},
-};
+use super::{client, protocol};
 use crate::{
     clipsync::ClipSync,
     proto::Msg,
     rcy::{Config, Edge},
 };
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use iroh::{
     EndpointId, TransportAddr,
     endpoint::{Connection, RecvStream, SendStream},
@@ -18,11 +15,15 @@ use std::{
     path::Path,
     sync::{
         Arc, LazyLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, watch};
+mod daemon;
+use daemon::Runtime;
+#[allow(unused_imports)]
+pub(crate) use daemon::{RuntimePhase, RuntimeSnapshot, status_snapshot};
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod native;
@@ -63,6 +64,15 @@ struct Network {
     prefixes: Vec<(u128, u32)>,
 }
 impl Network {
+    async fn refresh(cfg: &Config) -> Result<Self> {
+        let cfg = cfg.clone();
+        Ok(tokio::time::timeout(
+            Duration::from_millis(900),
+            tokio::task::spawn_blocking(move || Self::snapshot(&cfg)),
+        )
+        .await??)
+    }
+
     fn snapshot(cfg: &Config) -> Self {
         if !cfg.dorm_ssids.is_empty() && !crate::wlan::allowed_ssid(&cfg.dorm_ssids) {
             return Self::default();
@@ -155,17 +165,138 @@ impl Drop for Output {
     }
 }
 
-// State-machine tests must never synthesize keyboard events on the test host.
-#[cfg(not(test))]
-use native::release as release_local_input;
-#[cfg(test)]
-fn release_local_input() {}
+// Both the hook -> wire and wire -> injector queues have a single producer.
+// A burst of motion uses one slot and never consumes reliable FIFO capacity.
+#[derive(Default)]
+struct Motion {
+    position: AtomicU64,
+    ready: tokio::sync::Notify,
+}
 
-// A hook must never wait on the network. A full queue releases capture.
+impl Motion {
+    fn update(&self, sequence: u32, x: u16, y: u16) {
+        // The high word identifies the next reliable event, starting at 1.
+        let position = (u64::from(sequence) << 32) | (u64::from(x) << 16) | u64::from(y);
+        if self.position.swap(position, Ordering::AcqRel) == 0 {
+            self.ready.notify_one();
+        }
+    }
+
+    fn take(&self, sequence: u32) -> Option<(u16, u16)> {
+        let mut position = self.position.load(Ordering::Acquire);
+        while position != 0 {
+            // A key and another move may arrive between polling the FIFO and
+            // consuming the notification. Leave that position for after the key.
+            if position >> 32 != u64::from(sequence) {
+                self.ready.notify_one();
+                return None;
+            }
+            match self
+                .position
+                .compare_exchange(position, 0, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return Some(((position >> 16) as u16, position as u16)),
+                Err(new) => position = new,
+            }
+        }
+        None
+    }
+}
+
+struct Control {
+    before: Option<(u16, u16)>,
+    msg: Msg,
+}
+
+struct InputSender {
+    motion: Arc<Motion>,
+    tx: mpsc::Sender<Control>,
+    sequence: u32,
+}
+
+struct InputReceiver {
+    motion: Arc<Motion>,
+    rx: mpsc::Receiver<Control>,
+    pending: Option<Msg>,
+    sequence: u32,
+}
+
+fn input_channel() -> (InputSender, InputReceiver) {
+    let (tx, rx) = mpsc::channel(128);
+    let motion = Arc::<Motion>::default();
+    (
+        InputSender {
+            tx,
+            sequence: 1,
+            motion: motion.clone(),
+        },
+        InputReceiver {
+            rx,
+            motion,
+            pending: None,
+            sequence: 1,
+        },
+    )
+}
+
+impl InputSender {
+    fn try_send(&mut self, msg: Msg) -> Result<(), ()> {
+        if let Msg::MouseMove { x, y } = msg {
+            self.motion.update(self.sequence, x, y);
+            return Ok(());
+        }
+        // Seal the last position before a click, key or release. Motion after
+        // that event must not replace the position the user clicked on.
+        self.tx
+            .try_send(Control {
+                before: self.motion.take(self.sequence),
+                msg,
+            })
+            .map_err(|_| ())?;
+        self.sequence = self.sequence.wrapping_add(1).max(1);
+        Ok(())
+    }
+}
+
+impl InputReceiver {
+    async fn recv(&mut self) -> Option<Msg> {
+        if let Some(msg) = self.pending.take() {
+            return Some(msg);
+        }
+        loop {
+            tokio::select! {
+                biased;
+                event = self.rx.recv() => {
+                    let Some(event) = event else {
+                        return self.motion.take(self.sequence).map(|(x,y)| Msg::MouseMove { x, y });
+                    };
+                    self.sequence = self.sequence.wrapping_add(1).max(1);
+                    if let Some((x, y)) = event.before {
+                        self.pending = Some(event.msg);
+                        return Some(Msg::MouseMove { x, y });
+                    }
+                    return Some(event.msg);
+                }
+                _ = self.motion.ready.notified() => {
+                    if let Some((x, y)) = self.motion.take(self.sequence) {
+                        return Some(Msg::MouseMove { x, y });
+                    }
+                }
+            }
+        }
+    }
+}
+
+const EDGE_INSET: i32 = 6;
+const REENTRY_DELAY: Duration = Duration::from_millis(200);
+
+// A hook must never wait on the network or inject input into its own callback.
 struct Capture {
-    tx: mpsc::Sender<Msg>,
+    tx: InputSender,
+    handoff: mpsc::Sender<Option<(i32, i32)>>,
     enabled: Arc<AtomicBool>,
     remote: bool,
+    returned_at: Option<Instant>,
     edge: Edge,
     x: i32,
     y: i32,
@@ -173,6 +304,32 @@ struct Capture {
     height: i32,
 }
 impl Capture {
+    fn new(tx: InputSender, handoff: mpsc::Sender<Option<(i32, i32)>>, enabled: Arc<AtomicBool>, edge: Edge) -> Self {
+        Self {
+            tx,
+            handoff,
+            enabled,
+            edge,
+            remote: false,
+            returned_at: None,
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+        }
+    }
+
+    fn handoff(&mut self, cursor: Option<(i32, i32)>) -> bool {
+        let local = self.handoff.try_send(cursor);
+        let remote = self.tx.try_send(Msg::ReleaseAll);
+        if local.is_err() || remote.is_err() {
+            // Closing the session flushes even a saturated remote injector.
+            self.enabled.store(false, Ordering::Release);
+            return false;
+        }
+        true
+    }
+
     fn event(&mut self, msg: Msg) -> bool {
         if !self.remote || !self.enabled.load(Ordering::Acquire) {
             return false;
@@ -185,10 +342,16 @@ impl Capture {
     fn leave(&mut self) {
         if self.remote {
             self.remote = false;
-            release_local_input();
-            if self.tx.try_send(Msg::ReleaseAll).is_err() {
-                self.enabled.store(false, Ordering::Release);
-            }
+            self.returned_at = Some(Instant::now());
+            // Preserve the coordinate along the seam, including on an F12 exit.
+            let (w, h) = (self.width - 1, self.height - 1);
+            let (x, y) = match self.edge {
+                Edge::Left => (EDGE_INSET, self.y),
+                Edge::Right => (w - EDGE_INSET, self.y),
+                Edge::Top => (self.x, EDGE_INSET),
+                Edge::Bottom => (self.x, h - EDGE_INSET),
+            };
+            self.handoff(Some((x.clamp(0, w), y.clamp(0, h))));
         }
     }
     fn motion(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> bool {
@@ -204,21 +367,19 @@ impl Capture {
                 Edge::Top => y <= 0 && dy < 0,
                 Edge::Bottom => y >= h && dy > 0,
             };
-            if !at_edge {
+            if !at_edge || self.returned_at.is_some_and(|t| t.elapsed() < REENTRY_DELAY) || !self.handoff(None) {
                 return false;
             }
             self.remote = true;
-            release_local_input();
-            self.event(Msg::ReleaseAll);
             (self.x, self.y) = match self.edge {
-                Edge::Left => (w - 1, y),
-                Edge::Right => (1, y),
-                Edge::Top => (x, h - 1),
-                Edge::Bottom => (x, 1),
+                Edge::Left => (w - EDGE_INSET, y),
+                Edge::Right => (EDGE_INSET, y),
+                Edge::Top => (x, h - EDGE_INSET),
+                Edge::Bottom => (x, EDGE_INSET),
             };
         } else {
-            self.x += dx;
-            self.y += dy;
+            self.x = self.x.saturating_add(dx);
+            self.y = self.y.saturating_add(dy);
             if match self.edge {
                 Edge::Left => self.x > w,
                 Edge::Right => self.x < 0,
@@ -243,24 +404,33 @@ impl Drop for Capture {
     }
 }
 
-pub fn connect(device: &str, cfg: Config) -> Result<()> {
-    ensure!(cfg.kvm_enabled, "first enable Dorm KVM on both devices");
-    let (id, _) = client::find(device)?;
-    crate::runtime()?.block_on(async {
-        let session = client::connect(id, Open::basic(What::KvmInput, String::new(), String::new())).await?;
-        let r = run(
-            id,
-            &session.conn,
-            session.send,
-            session.recv,
-            &crate::net::default_key_path(),
-            false,
-            false,
-        )
-        .await;
-        client::bye(&session.conn, &session.ep).await;
-        r
+fn capture(tx: InputSender, enabled: Arc<AtomicBool>, edge: Edge) -> Result<()> {
+    // One sleeping worker per active hook. Drop Capture (and its sender)
+    // before joining so the last handoff is processed even on a disconnect.
+    std::thread::scope(|scope| {
+        let (handoff, mut requests) = mpsc::channel(4);
+        std::thread::Builder::new()
+            .name("kvm-handoff".into())
+            .spawn_scoped(scope, move || {
+                while let Some(cursor) = requests.blocking_recv() {
+                    if let Some((x, y)) = cursor {
+                        native::warp(x, y);
+                    }
+                    drop(Output(native::injector()));
+                }
+            })?;
+        let mut state = Capture::new(tx, handoff, enabled, edge);
+        native::capture(&mut state)
     })
+}
+
+pub fn connect(device: &str, cfg: Config) -> Result<()> {
+    if !cfg.kvm_enabled {
+        return Ok(());
+    }
+    // Resolve a name only once. A retry must never switch to a different peer.
+    let (id, _) = client::find(device)?;
+    crate::runtime()?.block_on(daemon::maintain(id))
 }
 
 pub async fn serve(
@@ -273,9 +443,14 @@ pub async fn serve(
 ) -> Result<()> {
     static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     let _slot = SLOT.try_acquire()?;
-    ensure!(Config::load(key)?.kvm_enabled, "KVM disabled");
+    if !Config::load(key)?.kvm_enabled {
+        conn.close(crate::net::CLOSE_DENIED.into(), b"KVM disabled");
+        return Ok(());
+    }
+    let mut runtime = Runtime::new(id);
     protocol::write_frame(&mut send, protocol::READY, rc_proto::extensions::KVM_READY).await?;
-    run(id, conn, send, recv, key, true, service).await
+    run(&mut runtime, conn, send, recv, key, true, service).await?;
+    Ok(())
 }
 
 struct Stop(Arc<AtomicBool>);
@@ -285,175 +460,329 @@ impl Drop for Stop {
     }
 }
 
-// Keep the injector on a single native thread (Win32 handles are thread local).
-fn output(enabled: Arc<AtomicBool>) -> mpsc::Sender<Msg> {
-    let (tx, mut rx) = mpsc::channel(128);
-    std::thread::spawn(move || {
-        let mut out = Output(native::injector());
-        out.flush();
-        while let Some(m) = rx.blocking_recv() {
-            if !enabled.load(Ordering::Acquire) {
-                break;
-            }
-            out.apply(m);
+// Re-dialing cannot fix a failed native hook installation (e.g. missing
+// Accessibility permission). Preserve the OS error for the CLI or startup log.
+#[derive(Debug)]
+struct InputUnavailable;
+impl std::fmt::Display for InputUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KVM input unavailable")
+    }
+}
+
+// Each activation owns its channels. A delayed event from before a desktop
+// handoff cannot be delivered to the next hook, injector or clipboard.
+struct Active {
+    stop: Stop,
+    worker: std::thread::JoinHandle<Result<()>>,
+    sink: Option<InputSender>,
+    input: Option<InputReceiver>,
+    clip: Option<Arc<ClipSync>>,
+    outgoing: mpsc::UnboundedReceiver<Msg>,
+    transfers: tokio::task::JoinSet<()>,
+}
+
+impl Active {
+    fn start(conn: &Connection, edge: Edge, host: bool, service: bool, peer_rtf: bool) -> Result<Self> {
+        let enabled = Arc::new(AtomicBool::new(true));
+        let stop = Stop(enabled.clone());
+        let (tx, mut rx) = input_channel();
+        let (worker, sink, input) = if host {
+            // Keep the injector on one native thread (Win32 handles are thread local).
+            let rt = tokio::runtime::Handle::current();
+            let worker = std::thread::Builder::new().name("kvm-output".into()).spawn(move || {
+                let mut out = Output(native::injector());
+                out.flush();
+                rt.block_on(async {
+                    while let Some(msg) = rx.recv().await {
+                        if !enabled.load(Ordering::Acquire) {
+                            break;
+                        }
+                        out.apply(msg);
+                    }
+                });
+                Ok(())
+            })?;
+            (worker, Some(tx), None)
+        } else {
+            let worker = std::thread::Builder::new()
+                .name("kvm-hook".into())
+                .spawn(move || capture(tx, enabled, edge))?;
+            (worker, None, Some(rx))
+        };
+        let (offers, outgoing) = mpsc::unbounded_channel();
+        let clip = ClipSync::start_clip(conn, offers, host, service).ok();
+        if peer_rtf && let Some(c) = &clip {
+            c.on_offer(0);
         }
-    });
-    tx
+        Ok(Self {
+            stop,
+            worker,
+            sink,
+            input,
+            clip,
+            outgoing,
+            transfers: Default::default(),
+        })
+    }
+
+    async fn next(&mut self) -> Option<Msg> {
+        tokio::select! {
+            Some(msg) = self.outgoing.recv() => Some(msg),
+            Some(msg) = async { self.input.as_mut()?.recv().await } => Some(msg),
+            else => None,
+        }
+    }
+
+    fn receive_clipboard(&mut self, conn: &Connection, mut stream: RecvStream) {
+        let Some(clip) = &self.clip else { return };
+        let weak = Arc::downgrade(clip);
+        let conn = conn.clone();
+        while self.transfers.try_join_next().is_some() {}
+        self.transfers.spawn(async move {
+            let mut tag = [0];
+            if stream.read_exact(&mut tag).await.is_ok() && tag[0] == crate::proto::STREAM_CLIPBOARD {
+                crate::clipsync::handle_incoming_stream(stream, Some(weak), conn).await;
+            }
+        });
+    }
+
+    async fn shutdown(mut self) -> Result<()> {
+        drop(self.stop);
+        drop(self.sink); // wake the injector
+        drop(self.input);
+        drop(self.outgoing);
+        self.transfers.shutdown().await;
+        tokio::task::spawn_blocking(move || {
+            // On macOS the clipboard destructor also joins its native thread.
+            drop(self.clip);
+            self.worker.join()
+        })
+        .await?
+        .map_err(|_| anyhow::anyhow!("KVM worker panicked"))?
+    }
+}
+
+enum SessionEnd {
+    Disabled,
+    Disconnected,
 }
 
 async fn run(
-    id: EndpointId,
+    runtime: &mut Runtime,
     conn: &Connection,
-    mut send: SendStream,
-    mut recv: RecvStream,
+    send: SendStream,
+    recv: RecvStream,
     key: &Path,
     host: bool,
     service: bool,
-) -> Result<()> {
-    let mut cfg = Config::load(key)?;
-    let initial = cfg.clone();
-    let mut network = tokio::task::spawn_blocking(move || Network::snapshot(&initial)).await?;
-    let mut video = VIDEO.subscribe();
-    let mut timer = tokio::time::interval(Duration::from_millis(250));
-    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut tick = 0u32;
-    let mut local = Mode::Standby;
-    let mut peer = false;
-    let mut capture: Option<Stop> = None;
-    let mut sink: Option<mpsc::Sender<Msg>> = None;
-    let mut clip: Option<Arc<ClipSync>> = None;
-    let (_initial, mut rx) = mpsc::channel::<Msg>(128);
-    let (offers, mut outgoing) = mpsc::unbounded_channel();
-    let mut last = tokio::time::Instant::now();
-    let mut serial = 0u32;
-    let mut received = 0u32;
-    // Keep partial reads across select iterations.
-    let mut read = Box::pin(packet(&mut recv));
-    loop {
-        let mut wire = None;
-        tokio::select! {
-            _ = conn.closed() => break,
-            _ = video.changed() => { local = mode(id,conn,&cfg,&network); wire = Some(vec![u8::from(local == Mode::DormKvm)]); }
-            _ = timer.tick() => {
-                tick = tick.wrapping_add(1);
-                if tick % 4 == 0 {
-                    cfg = Config::load(key)?;
-                    let fresh = cfg.clone();
-                    if !fresh.dorm_gateway_macs.is_empty() || !fresh.dorm_ssids.is_empty()
-                        || crate::net::direct_addr(conn).is_some_and(|addr| addr.is_ipv6()) {
-                        network = tokio::time::timeout(Duration::from_millis(900),
-                            tokio::task::spawn_blocking(move ||Network::snapshot(&fresh))).await??;
-                    } else { network.allowed = true; }
-                    ensure!(cfg.kvm_enabled, "KVM disabled");
+) -> Result<SessionEnd> {
+    let mut session = Session {
+        runtime,
+        conn,
+        host,
+        service,
+        active: None,
+    };
+    let result = session.exchange(send, recv, key).await;
+    // This also covers read/write errors, heartbeat timeouts and a failed reload.
+    session.deactivate().await?;
+    result
+}
+
+struct Session<'a> {
+    runtime: &'a mut Runtime,
+    conn: &'a Connection,
+    host: bool,
+    service: bool,
+    active: Option<Active>,
+}
+
+impl Session<'_> {
+    async fn deactivate(&mut self) -> Result<()> {
+        if let Some(active) = self.active.take() {
+            active.shutdown().await.context(InputUnavailable)?;
+        }
+        Ok(())
+    }
+
+    async fn exchange(&mut self, mut send: SendStream, mut recv: RecvStream, key: &Path) -> Result<SessionEnd> {
+        let id = self.runtime.id;
+        let conn = self.conn;
+        let mut cfg = Config::load(key)?;
+        if !cfg.kvm_enabled {
+            conn.close(crate::net::CLOSE_DENIED.into(), b"KVM disabled");
+            return Ok(SessionEnd::Disabled);
+        }
+        let mut network = Network::refresh(&cfg).await?;
+        let mut video = VIDEO.subscribe();
+        let mut timer = tokio::time::interval(Duration::from_millis(250));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut tick = 0u32;
+        let mut local = Mode::Standby;
+        let mut peer = false;
+        let mut peer_paused = false;
+        // Capability belongs to this connection, even across desktop handoffs.
+        let mut peer_rtf = false;
+        let mut last = Instant::now();
+        let mut off_lan = None;
+        let mut serial = 0u32;
+        let mut received = 0u32;
+        // Keep partial reads across select iterations.
+        let mut read = Box::pin(packet(&mut recv));
+        loop {
+            let mut heartbeat = false;
+            let mut outgoing = None;
+            let mut incoming = None;
+            tokio::select! {
+                _ = conn.closed() => return Ok(SessionEnd::Disconnected),
+                _ = video.changed() => heartbeat = true,
+                _ = timer.tick() => {
+                    tick = tick.wrapping_add(1);
+                    if tick % 4 == 0 {
+                        cfg = Config::load(key)?;
+                        if !cfg.kvm_enabled {
+                            conn.close(crate::net::CLOSE_DENIED.into(), b"KVM disabled");
+                            return Ok(SessionEnd::Disabled);
+                        }
+                        if !cfg.dorm_gateway_macs.is_empty() || !cfg.dorm_ssids.is_empty()
+                            || crate::net::direct_addr(conn).is_some_and(|addr| addr.is_ipv6()) {
+                            network = Network::refresh(&cfg).await?;
+                        } else { network.allowed = true; }
+                    }
+                    ensure!(last.elapsed() < Duration::from_secs(2), "KVM heartbeat timeout");
+                    heartbeat = true;
                 }
-                ensure!(last.elapsed() < Duration::from_secs(2), "KVM heartbeat timeout");
-                local = mode(id,conn,&cfg,&network);
-                wire = Some(vec![u8::from(local == Mode::DormKvm)]);
-            }
-            result = &mut read => {
-                let data = result?;
-                drop(read);
-                read = Box::pin(packet(&mut recv));
-                match data.as_slice() {
-                    [state @ 0..=1] => { peer = *state == 1; last = tokio::time::Instant::now(); }
-                    [2, payload @ ..] => {
-                        let msg = Msg::decode(payload)?;
-                        if let Msg::ClipOffer { seq, .. } = msg {
-                            if let Some(c) = &clip { c.on_offer(seq); }
-                        } else if let Some(out) = &sink && mode(id,conn,&cfg,&network)==Mode::DormKvm {
-                            out.try_send(msg).map_err(|_| anyhow::anyhow!("KVM queue full"))?;
+                result = &mut read => {
+                    let data = result?;
+                    drop(read);
+                    read = Box::pin(packet(&mut recv));
+                    match data.as_slice() {
+                        [state @ 0..=1] => {
+                            peer = *state == 1;
+                            self.runtime.heartbeat();
+                            last = Instant::now();
+                        }
+                        [2, payload @ ..] => match decode_control(payload)? {
+                            Msg::Paused { on } => peer_paused = on,
+                            Msg::ClipOffer { seq, .. } => {
+                                peer_rtf |= seq == 0;
+                                if let Some(c) = self.active.as_ref().and_then(|a| a.clip.as_ref()) {
+                                    c.on_offer(seq);
+                                }
+                            }
+                            msg @ (Msg::Key { .. } | Msg::MouseMove { .. } | Msg::MouseButton { .. }
+                                | Msg::Wheel { .. } | Msg::ReleaseAll) if self.host => incoming = Some(msg),
+                            _ => {}
+                        },
+                        _ => bail!("unknown KVM frame"),
+                    }
+                }
+                data = conn.read_datagram(), if self.host => {
+                    let data = data?;
+                    if data.len() == 8 {
+                        let seq = u32::from_be_bytes(data[..4].try_into()?);
+                        if seq.wrapping_sub(received) as i32 > 0 {
+                            received = seq;
+                            incoming = Some(Msg::MouseMove { x: u16::from_be_bytes(data[4..6].try_into()?),
+                                y: u16::from_be_bytes(data[6..].try_into()?) });
                         }
                     }
-                    _ => bail!("unknown KVM frame"),
                 }
-            }
-            data = conn.read_datagram(), if host => {
-                let data = data?;
-                if data.len() == 8 && let Some(out) = &sink && mode(id,conn,&cfg,&network)==Mode::DormKvm {
-                    let seq = u32::from_be_bytes(data[..4].try_into()?);
-                    if seq.wrapping_sub(received) as i32 > 0 {
-                        received = seq;
-                        out.try_send(Msg::MouseMove { x: u16::from_be_bytes(data[4..6].try_into()?),
-                            y: u16::from_be_bytes(data[6..].try_into()?) }).map_err(|_| anyhow::anyhow!("KVM queue full"))?;
+                stream = conn.accept_uni() => {
+                    let stream = stream?;
+                    if let Some(active) = &mut self.active {
+                        active.receive_clipboard(conn, stream);
                     }
                 }
+                Some(msg) = async { self.active.as_mut()?.next().await } => outgoing = Some(msg),
             }
-            stream = conn.accept_uni() => {
-                let mut stream = stream?;
-                if let Some(c) = &clip {
-                    let weak = Arc::downgrade(c);
-                    let conn = conn.clone();
-                    tokio::spawn(async move {
-                        let mut tag = [0];
-                        if stream.read_exact(&mut tag).await.is_ok() && tag[0] == crate::proto::STREAM_CLIPBOARD {
-                            crate::clipsync::handle_incoming_stream(stream,Some(weak),conn).await;
-                        }
-                    });
+            let current = mode(id, conn, &cfg, &network);
+            let paused = current == Mode::RemoteDesktop;
+            let phase = if paused || peer_paused {
+                RuntimePhase::PausedByDesktop
+            } else if current == Mode::DormKvm && peer {
+                RuntimePhase::DormKvm
+            } else {
+                RuntimePhase::Standby
+            };
+            if phase != RuntimePhase::DormKvm {
+                self.deactivate().await?;
+            } else if let Some(active) = &mut self.active {
+                ensure!(
+                    active.stop.0.load(Ordering::Acquire) && !active.worker.is_finished(),
+                    "KVM capture ended"
+                );
+                if let (Some(out), Some(msg)) = (&mut active.sink, incoming) {
+                    out.try_send(msg).map_err(|_| anyhow::anyhow!("KVM queue full"))?;
                 }
+            } else {
+                self.active = Some(
+                    Active::start(conn, cfg.kvm_edge, self.host, self.service, peer_rtf).context(InputUnavailable)?,
+                );
             }
-            Some(msg) = outgoing.recv() => { wire = Some(control(msg)); }
-            Some(msg) = rx.recv(), if !host => {
-                if let Msg::MouseMove { x,y } = msg {
+            self.runtime.set(phase);
+
+            // A QUIC connection may survive a Wi-Fi change on a relay. Allow
+            // time for direct path selection, but never keep polling it there.
+            if current == Mode::Standby
+                && !crate::net::direct_addr(conn).is_some_and(|a| network.local(a.ip().to_canonical()))
+            {
+                if off_lan.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(2) {
+                    return Ok(SessionEnd::Disconnected);
+                }
+            } else {
+                off_lan = None;
+            }
+
+            if heartbeat || current != local {
+                write_packet(&mut send, &[u8::from(current == Mode::DormKvm)]).await?;
+                // v1 peers still see a normal zero heartbeat during desktop use.
+                if paused != (local == Mode::RemoteDesktop) {
+                    write_packet(&mut send, &control(Msg::Paused { on: paused })).await?;
+                }
+                local = current;
+            }
+            if let Some(msg) = outgoing
+                && self.active.is_some()
+            {
+                if let Msg::MouseMove { x, y } = msg {
                     serial = serial.wrapping_add(1);
                     let mut bytes = serial.to_be_bytes().to_vec();
                     bytes.extend(x.to_be_bytes());
                     bytes.extend(y.to_be_bytes());
-                    if conn.send_datagram(bytes.into()).is_err() { wire = Some(control(msg)); }
-                } else { wire = Some(control(msg)); }
-            }
-        }
-        let active = peer && local == Mode::DormKvm && mode(id, conn, &cfg, &network) == Mode::DormKvm;
-        if active && capture.is_none() {
-            let enabled = Arc::new(AtomicBool::new(true));
-            capture = Some(Stop(enabled.clone()));
-            if host {
-                sink = Some(output(enabled));
-            } else {
-                let (tx, new_rx) = mpsc::channel(128);
-                rx = new_rx;
-                let edge = cfg.kvm_edge;
-                let sender = tx;
-                std::thread::spawn(move || {
-                    let mut state = Capture {
-                        tx: sender,
-                        enabled: enabled.clone(),
-                        remote: false,
-                        edge,
-                        x: 0,
-                        y: 0,
-                        width: 2,
-                        height: 2,
-                    };
-                    if let Err(e) = native::capture(&mut state) {
-                        eprintln!("KVM capture: {e:#}");
+                    if conn.send_datagram(bytes.into()).is_ok() {
+                        continue;
                     }
-                    enabled.store(false, Ordering::Release);
-                });
+                }
+                write_packet(&mut send, &control(msg)).await?;
             }
-            clip = ClipSync::start_clip(conn, offers.clone(), host, service).ok();
-        } else if !active && capture.is_some() {
-            capture = None;
-            sink = None;
-            clip = None;
-            let (_tx, new_rx) = mpsc::channel(128);
-            rx = new_rx;
-        }
-        if let Some(stop) = &capture {
-            ensure!(stop.0.load(Ordering::Acquire), "KVM capture ended");
-        }
-        if let Some(data) = wire {
-            let mut buf = vec![data.len() as u8];
-            buf.extend(data);
-            tokio::time::timeout(Duration::from_millis(500), send.write_all(&buf)).await??;
         }
     }
+}
+
+async fn write_packet(send: &mut SendStream, data: &[u8]) -> Result<()> {
+    let mut buf = vec![data.len() as u8];
+    buf.extend(data);
+    tokio::time::timeout(Duration::from_millis(500), send.write_all(&buf)).await??;
     Ok(())
 }
 
 fn control(msg: Msg) -> Vec<u8> {
+    // KVM already frames the packet. The v1 reader expects the message tag
+    // immediately after the control byte, without Msg::encode's u32 length.
     let mut data = vec![2];
-    data.extend(msg.encode());
+    data.extend_from_slice(&msg.encode()[4..]);
     data
+}
+
+fn decode_control(payload: &[u8]) -> Result<Msg> {
+    // Older v1 writers included the inner length. Zero is not a message tag.
+    if let [0, 0, 0, length, body @ ..] = payload {
+        ensure!(usize::from(*length) == body.len(), "invalid KVM control length");
+        return Msg::decode(body);
+    }
+    Msg::decode(payload)
 }
 
 async fn packet(recv: &mut RecvStream) -> Result<Vec<u8>> {
@@ -465,9 +794,167 @@ async fn packet(recv: &mut RecvStream) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-#[cfg(all(test, win_mac_desktop))]
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kvm_controls_round_trip_with_both_v1_frame_layouts() {
+        for msg in [
+            Msg::ClipOffer {
+                seq: 0,
+                seen: 0,
+                format: 4,
+                bytes: 0,
+            },
+            Msg::Paused { on: true },
+            Msg::ReleaseAll,
+            Msg::Key {
+                scan: 0xe01d,
+                down: false,
+            },
+            Msg::MouseMove { x: 0, y: u16::MAX },
+        ] {
+            let packet = control(msg.clone());
+            assert_eq!(packet[0], 2);
+            assert_eq!(Msg::decode(&packet[1..]).unwrap(), msg);
+            assert_eq!(decode_control(&packet[1..]).unwrap(), msg);
+            assert_eq!(decode_control(&msg.encode()).unwrap(), msg);
+        }
+        assert!(decode_control(&[0, 0, 0, 2, 6]).is_err());
+    }
+
+    #[tokio::test]
+    async fn mouse_coalescer_keeps_latest_position_without_dropping_keys() {
+        let (mut tx, mut rx) = input_channel();
+        let down = Msg::Key { scan: 0x1d, down: true };
+        let up = Msg::Key {
+            scan: 0x1d,
+            down: false,
+        };
+        let click = Msg::MouseButton { button: 0, down: true };
+        let wheel = Msg::Wheel {
+            delta: -120,
+            horizontal: false,
+        };
+        tx.try_send(down.clone()).unwrap();
+        for x in 0..=10_000 {
+            tx.try_send(Msg::MouseMove { x, y: 1 }).unwrap();
+        }
+        tx.try_send(click.clone()).unwrap();
+        tx.try_send(Msg::MouseMove { x: 0, y: 0 }).unwrap();
+        for msg in [wheel.clone(), up.clone(), Msg::ReleaseAll] {
+            tx.try_send(msg).unwrap();
+        }
+        let last = Msg::MouseMove {
+            x: u16::MAX,
+            y: u16::MAX,
+        };
+        tx.try_send(last.clone()).unwrap();
+        assert_eq!(rx.rx.len(), 5);
+        for expected in [
+            down,
+            Msg::MouseMove { x: 10_000, y: 1 },
+            click,
+            Msg::MouseMove { x: 0, y: 0 },
+            wheel,
+            up,
+            Msg::ReleaseAll,
+            last,
+        ] {
+            assert_eq!(rx.recv().await, Some(expected));
+        }
+        drop(tx);
+        assert_eq!(rx.recv().await, None);
+    }
+
+    #[test]
+    fn motion_does_not_consume_the_last_reliable_slot() {
+        let (mut tx, _rx) = input_channel();
+        for _ in 1..tx.tx.max_capacity() {
+            tx.try_send(Msg::Key { scan: 1, down: true }).unwrap();
+        }
+        tx.try_send(Msg::MouseMove { x: 3, y: 7 }).unwrap();
+        tx.try_send(Msg::ReleaseAll).unwrap();
+        tx.try_send(Msg::MouseMove { x: 4, y: 8 }).unwrap();
+        assert!(tx.try_send(Msg::ReleaseAll).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_late_motion_notification_cannot_overtake_a_click() {
+        let (mut tx, mut rx) = input_channel();
+        let before = Msg::MouseMove { x: 1, y: 2 };
+        let click = Msg::MouseButton { button: 0, down: true };
+        let after = Msg::MouseMove { x: 3, y: 4 };
+        tx.try_send(before.clone()).unwrap();
+        rx.motion.ready.notified().await;
+        // The sender runs between the consumer's wakeup and slot read.
+        tx.try_send(click.clone()).unwrap();
+        tx.try_send(after.clone()).unwrap();
+        assert_eq!(rx.motion.take(rx.sequence), None);
+        for expected in [before, click, after] {
+            assert_eq!(rx.recv().await, Some(expected));
+        }
+    }
+
+    #[test]
+    fn a_full_reliable_queue_returns_control_to_the_local_device() {
+        let (tx, _rx) = input_channel();
+        let (handoff, mut requests) = mpsc::channel(2);
+        let mut capture = Capture::new(tx, handoff, Arc::new(AtomicBool::new(true)), Edge::Right);
+        assert!(capture.motion(1, 1, 1, 0));
+        let key = Msg::Key { scan: 1, down: true };
+        for _ in 0..capture.tx.tx.capacity() {
+            assert!(capture.event(key.clone()));
+        }
+        assert!(capture.remote);
+        assert!(capture.event(key.clone()));
+        assert!(!capture.remote);
+        assert!(!capture.enabled.load(Ordering::Acquire));
+        assert!(!capture.event(key));
+        assert_eq!(requests.try_recv(), Ok(None));
+        assert!(requests.try_recv().unwrap().is_some());
+    }
+
+    #[test]
+    fn crossing_back_preserves_position_and_prevents_immediate_reentry() {
+        for (edge, (x, y), (dx, dy), (back_x, back_y), cursor) in [
+            (Edge::Left, (0, 40), (-1, 0), (12, 5), (6, 45)),
+            (Edge::Right, (100, 40), (1, 0), (-12, 5), (94, 45)),
+            (Edge::Top, (50, 0), (0, -1), (5, 12), (55, 6)),
+            (Edge::Bottom, (50, 80), (0, 1), (5, -12), (55, 74)),
+        ] {
+            let (tx, _rx) = input_channel();
+            let (handoff, mut requests) = mpsc::channel(2);
+            let mut capture = Capture::new(tx, handoff, Arc::new(AtomicBool::new(true)), edge);
+            (capture.width, capture.height) = (101, 81);
+            assert!(!capture.motion(x, y, -dx, -dy));
+            assert!(capture.motion(x, y, dx, dy));
+            assert_eq!(requests.try_recv(), Ok(None));
+            assert!(!capture.motion(x, y, back_x, back_y));
+            assert_eq!(requests.try_recv(), Ok(Some(cursor)));
+            assert!(!capture.motion(x, y, dx, dy));
+            assert!(!capture.remote);
+        }
+    }
+
+    #[tokio::test]
+    async fn f12_releases_both_sides_and_never_reaches_the_peer() {
+        let (tx, mut rx) = input_channel();
+        let (handoff, mut requests) = mpsc::channel(2);
+        let mut capture = Capture::new(tx, handoff, Arc::new(AtomicBool::new(true)), Edge::Right);
+        (capture.width, capture.height) = (101, 81);
+        assert!(capture.motion(100, 25, 1, 0));
+        assert!(capture.event(Msg::Key { scan: 0x58, down: true }));
+        assert!(!capture.remote);
+        drop(capture);
+        assert_eq!(requests.try_recv(), Ok(None));
+        assert_eq!(requests.try_recv(), Ok(Some((94, 25))));
+        assert_eq!(rx.recv().await, Some(Msg::ReleaseAll));
+        assert!(matches!(rx.recv().await, Some(Msg::MouseMove { .. })));
+        assert_eq!(rx.recv().await, Some(Msg::ReleaseAll));
+        assert_eq!(rx.recv().await, None);
+    }
 
     #[test]
     fn kvm_network_local_matches_private_v4_and_same_v6_prefix() {
@@ -495,48 +982,47 @@ mod tests {
         }
     }
 
-    #[test]
-    fn capture_crosses_each_edge_and_returns_through_the_opposite_edge() {
-        for (edge, (x, y), (dx, dy), entry) in [
-            (Edge::Left, (0, 40), (-1, 0), (99, 40)),
-            (Edge::Right, (100, 40), (1, 0), (1, 40)),
-            (Edge::Top, (50, 0), (0, -1), (50, 79)),
-            (Edge::Bottom, (50, 80), (0, 1), (50, 1)),
+    #[tokio::test]
+    async fn capture_crosses_each_edge_and_returns_through_the_opposite_edge() {
+        let position = |x: i32, y: i32| Msg::MouseMove {
+            x: (x * 65535 / 100) as u16,
+            y: (y * 65535 / 80) as u16,
+        };
+        for (edge, (x, y), (dx, dy), (entry_x, entry_y)) in [
+            (Edge::Left, (0, 40), (-1, 0), (100 - EDGE_INSET, 40)),
+            (Edge::Right, (100, 40), (1, 0), (EDGE_INSET, 40)),
+            (Edge::Top, (50, 0), (0, -1), (50, 80 - EDGE_INSET)),
+            (Edge::Bottom, (50, 80), (0, 1), (50, EDGE_INSET)),
         ] {
-            let (tx, mut rx) = mpsc::channel(8);
-            let mut capture = Capture {
-                tx,
-                enabled: Arc::new(AtomicBool::new(true)),
-                remote: false,
-                edge,
-                x: 0,
-                y: 0,
-                width: 101,
-                height: 81,
-            };
+            let (tx, mut rx) = input_channel();
+            let (handoff, mut requests) = mpsc::channel(2);
+            let mut capture = Capture::new(tx, handoff, Arc::new(AtomicBool::new(true)), edge);
+            (capture.width, capture.height) = (101, 81);
             assert!(!capture.motion(50, 40, dx, dy), "{edge:?}");
             assert!(!capture.motion(x, y, -dx, -dy), "{edge:?}");
-            assert!(rx.is_empty());
+            assert!(!capture.remote);
+            assert!(requests.is_empty());
 
             assert!(capture.motion(x, y, dx, dy), "{edge:?}");
             assert!(capture.remote);
-            assert_eq!((capture.x, capture.y), entry);
-            assert_eq!(rx.try_recv().unwrap(), Msg::ReleaseAll);
-            assert_eq!(
-                rx.try_recv().unwrap(),
-                Msg::MouseMove {
-                    x: (entry.0 * 65535 / 100) as u16,
-                    y: (entry.1 * 65535 / 80) as u16,
-                }
-            );
+            assert_eq!((capture.x, capture.y), (entry_x, entry_y));
+            assert_eq!(requests.try_recv(), Ok(None));
+            assert_eq!(rx.recv().await, Some(Msg::ReleaseAll));
+            assert_eq!(rx.recv().await, Some(position(entry_x, entry_y)));
 
-            // Reaching the remote boundary is still remote. Crossing it hands input back.
-            assert!(capture.motion(x, y, -dx, -dy));
-            assert!(matches!(rx.try_recv(), Ok(Msg::MouseMove { .. })));
+            // Reaching the remote boundary is still remote. Only the next pixel crosses it.
+            for step in 1..=EDGE_INSET {
+                assert!(capture.motion(x, y, -dx, -dy), "{edge:?} step {step}");
+                assert!(capture.remote);
+                assert_eq!(rx.recv().await, Some(position(entry_x - dx * step, entry_y - dy * step)));
+            }
+            assert!(requests.is_empty());
             assert!(!capture.motion(x, y, -dx, -dy), "{edge:?}");
             assert!(!capture.remote);
-            assert_eq!(rx.try_recv().unwrap(), Msg::ReleaseAll);
-            assert!(rx.is_empty());
+            assert_eq!(requests.try_recv(), Ok(Some((x - dx * EDGE_INSET, y - dy * EDGE_INSET))));
+            drop(capture);
+            assert_eq!(rx.recv().await, Some(Msg::ReleaseAll));
+            assert_eq!(rx.recv().await, None);
         }
     }
 }

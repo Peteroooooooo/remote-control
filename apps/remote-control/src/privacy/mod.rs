@@ -190,7 +190,7 @@ struct PendingOverlay {
 }
 
 struct Inner {
-    watchdog: Mutex<Option<std::process::Child>>,
+    watchdog: Mutex<Option<Watchdog>>,
     key_path: PathBuf,
     service: bool,
     vdisplay: Option<VirtualDisplayManager>,
@@ -232,30 +232,105 @@ pub struct PrivacyController {
     inner: Arc<Inner>,
 }
 
-// Watch only while physical privacy is in use. The parent owns the
-// only write end. Its loss wakes the helper without background polling.
-pub(crate) fn watch(marker: &Path) -> Result<()> {
-    use std::io::Read;
-    use windows::Win32::Devices::Display::{SDC_APPLY, SDC_USE_DATABASE_CURRENT};
-    let mut byte = [0];
-    if std::io::stdin().read(&mut byte)? != 0 { return Ok(()); }
-    if marker.file_name().is_some_and(|n| n == "rcy-physical-active")
-        && std::fs::read(marker).as_deref().ok() == Some(b"physical-active-v1".as_slice()) {
-        let rc = crate::ccd::set_display_config(None,None,SDC_APPLY | SDC_USE_DATABASE_CURRENT);
+const MARKER_NAME: &str = "rcy-physical-active";
+const MARKER_CONTENT: &[u8] = b"physical-active-v1";
+
+fn sentinel(key: &Path) -> PathBuf {
+    key.with_file_name(MARKER_NAME)
+}
+
+fn valid_marker(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == MARKER_NAME)
+        && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == MARKER_CONTENT.len() as u64)
+        && std::fs::read(path).as_deref().ok() == Some(MARKER_CONTENT)
+}
+
+fn restore_marker(marker: &Path, restore: impl FnOnce() -> i32) -> Result<()> {
+    if valid_marker(marker) {
+        let rc = restore();
         if rc != 0 { bail!("privacy recovery failed: {rc}"); }
+        std::fs::remove_file(marker).context("remove restored privacy marker")?;
     }
     Ok(())
 }
 
-fn start_watchdog(path: &Path) -> Result<std::process::Child> {
-    use std::{os::windows::process::CommandExt, process::{Command,Stdio}};
-    Ok(Command::new(std::env::current_exe()?).creation_flags(0x08000000)
-        .arg("privacy-watch").arg(path).stdin(Stdio::piped())
-        .stdout(Stdio::null()).stderr(Stdio::null()).spawn()?)
+// The parent owns the only write end. Its loss wakes the helper without polling.
+pub(crate) fn watch(marker: &Path) -> Result<()> {
+    use std::io::Read;
+    use windows::Win32::Devices::Display::{SDC_APPLY, SDC_USE_DATABASE_CURRENT};
+    if std::io::stdin().read(&mut [0])? != 0 { return Ok(()); }
+    restore_marker(marker, || crate::ccd::set_display_config(None, None, SDC_APPLY | SDC_USE_DATABASE_CURRENT))
 }
 
-fn sentinel(key: &Path) -> PathBuf {
-    key.with_file_name("rcy-physical-active")
+enum Watchdog {
+    Service { proc: crate::term_proc::Proc, stdin: std::fs::File },
+    User(std::process::Child),
+}
+
+impl Watchdog {
+    fn exited(&mut self) -> Result<bool> {
+        match self {
+            Self::Service { proc, .. } => proc.exited(),
+            Self::User(child) => Ok(child.try_wait()?.is_some()),
+        }
+    }
+
+    fn stop(self) {
+        use std::io::Write;
+        match self {
+            Self::Service { proc, mut stdin } => {
+                let _ = stdin.write_all(&[1]);
+                drop(stdin);
+                thread::spawn(move || proc.wait());
+            }
+            Self::User(mut child) => {
+                if let Some(mut input) = child.stdin.take() { let _ = input.write_all(&[1]); }
+                thread::spawn(move || child.wait());
+            }
+        }
+    }
+}
+
+fn start_watchdog(path: &Path, service: bool) -> Result<Watchdog> {
+    use std::{os::windows::process::CommandExt, process::{Command, Stdio}};
+    if service {
+        let path_str = path.to_str().context("non-Unicode privacy marker path")?;
+        let crate::term_proc::Exec { proc, stdin, .. } =
+            crate::term_proc::self_piped_args(&["privacy-watch", path_str])
+                .context("start privacy-watch in console session")?;
+        proc.survive_parent_exit()?;
+        return Ok(Watchdog::Service { proc, stdin });
+    }
+    Ok(Watchdog::User(Command::new(std::env::current_exe()?).creation_flags(0x08000000)
+        .arg("privacy-watch").arg(path).stdin(Stdio::piped())
+        .stdout(Stdio::null()).stderr(Stdio::null()).spawn()?))
+}
+
+#[cfg(test)]
+mod watchdog_tests {
+    use super::*;
+
+    #[test]
+    fn sentinel_is_next_to_key_and_only_restored_on_success() {
+        let dir = std::env::temp_dir().join(format!("rcy watchdog {}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let marker = sentinel(&dir.join("device.key"));
+        assert_eq!(marker, dir.join("rcy-physical-active"));
+        let other = dir.join("rcy-physical-active.bak");
+        std::fs::write(&other, MARKER_CONTENT).unwrap();
+        restore_marker(&other, || panic!("unexpected file name")).unwrap();
+        assert!(other.exists());
+        std::fs::write(&marker, b"invalid").unwrap();
+        restore_marker(&marker, || panic!("unexpected marker content")).unwrap();
+        assert!(marker.exists());
+        std::fs::write(&marker, MARKER_CONTENT).unwrap();
+        assert!(restore_marker(&marker, || 5).is_err());
+        assert!(valid_marker(&marker));
+        restore_marker(&marker, || 0).unwrap();
+        assert!(!marker.exists());
+        std::fs::remove_file(other).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 }
 
 // Privacy uses temporary CCD paths. The last saved topology remains in the
@@ -263,8 +338,7 @@ fn sentinel(key: &Path) -> PathBuf {
 fn recover_display(key: &Path, vd: &VirtualDisplayManager) {
     use windows::Win32::Devices::Display::{SDC_APPLY, SDC_USE_DATABASE_CURRENT};
     let path = sentinel(key);
-    if std::fs::read(&path).as_deref().ok() != Some(b"physical-active-v1".as_slice())
-        || vd.is_physical_privacy_active() { return; }
+    if !valid_marker(&path) || vd.is_physical_privacy_active() { return; }
     if !vd.has_active_physical_output() {
         let rc = crate::ccd::set_display_config(None, None, SDC_APPLY | SDC_USE_DATABASE_CURRENT);
         if rc != 0 || !vd.has_active_physical_output() {
@@ -402,10 +476,8 @@ impl PrivacyController {
             vd.set_physical_privacy(false, "", "", vdisplay::DesiredSpec::default())?;
             if vd.has_active_physical_output() {
                 let _ = std::fs::remove_file(sentinel(&self.inner.key_path));
-                if let Some(mut child) = self.inner.watchdog.lock().unwrap().take() {
-                    use std::io::Write;
-                    if let Some(mut input) = child.stdin.take() { let _ = input.write_all(&[1]); }
-                    std::thread::spawn(move || { let _ = child.wait(); });
+                if let Some(child) = self.inner.watchdog.lock().unwrap().take() {
+                    child.stop();
                 }
             }
         }
@@ -511,10 +583,10 @@ impl PrivacyController {
                 if vd.has_active_physical_output() {
                     let marker = sentinel(&self.inner.key_path);
                     let mut worker = self.inner.watchdog.lock().unwrap();
-                    if worker.is_none() || worker.as_mut().unwrap().try_wait()?.is_some() {
-                        *worker = Some(start_watchdog(&marker)?);
+                    if worker.as_mut().map(Watchdog::exited).transpose()?.unwrap_or(true) {
+                        *worker = Some(start_watchdog(&marker, self.inner.service)?);
                     }
-                    crate::store::write_atomic(&marker, b"physical-active-v1")?;
+                    crate::store::write_atomic(&marker, MARKER_CONTENT)?;
                 }
                 vd.set_physical_privacy_with_restore(
                     true,

@@ -70,19 +70,39 @@ pub(crate) struct ViewerClipboard(std::sync::mpsc::Sender<Option<(Connection, mp
 
 #[derive(Default)]
 pub(crate) struct PendingClip {
-    state: Mutex<(Option<Arc<ClipSync>>, Option<u32>)>,
+    state: Mutex<(Option<Arc<ClipSync>>, PendingOffers)>,
     ready: tokio::sync::watch::Sender<bool>,
+}
+
+// Capability and copy announcements can arrive in either order before binding.
+#[derive(Default)]
+struct PendingOffers {
+    rtf: bool,
+    latest: u32,
+}
+
+impl PendingOffers {
+    fn record(&mut self, seq: u32) {
+        self.rtf |= seq == 0;
+        self.latest = self.latest.max(seq);
+    }
+
+    fn replay(self, mut offer: impl FnMut(u32)) {
+        if self.rtf { offer(0); }
+        if self.latest != 0 { offer(self.latest); }
+    }
 }
 
 impl PendingClip {
     pub(crate) fn offer(&self, seq: u32) {
         let mut state = self.state.lock().unwrap();
-        if let Some(sync) = &state.0 { sync.on_offer(seq); } else { state.1 = Some(seq); }
+        if let Some(sync) = &state.0 { sync.on_offer(seq); } else { state.1.record(seq); }
     }
 
     fn complete(&self, sync: Option<Arc<ClipSync>>) {
         let mut state = self.state.lock().unwrap();
-        if let (Some(sync), Some(seq)) = (&sync, state.1.take()) { sync.on_offer(seq); }
+        let offers = std::mem::take(&mut state.1);
+        if let Some(sync) = &sync { offers.replay(|seq| sync.on_offer(seq)); }
         state.0 = sync;
         self.ready.send_replace(true);
     }
@@ -471,6 +491,17 @@ async fn receive_clipboard(mut r: RecvStream, sync: &ClipSync, conn: &Connection
 #[cfg(test)]
 mod tests {
     use super::ClipOrder as Order;
+
+    #[test]
+    fn early_rtf_offer_survives_a_pending_copy_in_either_order() {
+        for seqs in [[0, 1, 2], [1, 2, 0], [2, 0, 0]] {
+            let pending = super::PendingClip::default();
+            for seq in seqs { pending.offer(seq); }
+            let mut replayed = Vec::new();
+            pending.state.into_inner().unwrap().1.replay(|seq| replayed.push(seq));
+            assert_eq!(replayed, [0, 2]);
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
