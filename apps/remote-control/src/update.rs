@@ -19,6 +19,10 @@ pub use crate::release::{APP_VERSION, GITHUB_URL, manifest_urls};
 // Only a signing key controlled by the fork may enable self-update.
 const UPDATE_PUBLIC_KEY_HEX: &str = "";
 
+pub(crate) fn self_update_enabled() -> bool {
+    cfg!(windows) && !UPDATE_PUBLIC_KEY_HEX.is_empty()
+}
+
 fn require_update_key() -> Result<()> {
     if UPDATE_PUBLIC_KEY_HEX.is_empty() {
         bail!(crate::i18n::tr(
@@ -242,10 +246,6 @@ fn verify_manifest_with_key(manifest: &Manifest, pubkey_hex: &str) -> Result<()>
         .map_err(|_| anyhow!("manifest signature verification failed"))
 }
 
-fn is_direct_mirror(url: &str) -> bool {
-    url.starts_with("https://cnb.cool/")
-}
-
 fn http_client(timeout: Duration, no_proxy: bool) -> Result<reqwest::Client> {
     let tls = rc_relay::tls::ca()
         .client_config(iroh_relay::tls::default_provider())
@@ -275,6 +275,9 @@ fn select_newest_manifest(manifests: Vec<Manifest>) -> Option<Manifest> {
 
 pub async fn check() -> Result<CheckResult> {
     require_update_key()?;
+    if !self_update_enabled() {
+        bail!("This platform uses manual downloads from {GITHUB_URL}/releases");
+    }
     let manifest = latest_manifest(manifest_urls()).await?;
     if is_newer(&manifest.version, APP_VERSION) {
         Ok(CheckResult::Available(manifest))
@@ -314,13 +317,9 @@ async fn latest_manifest(urls: Vec<String>) -> Result<Manifest> {
         let d = direct.clone();
         let p = proxied.clone();
         set.spawn(async move {
-            let res = if is_direct_mirror(&url) {
-                fetch_manifest(&d, &url).await
-            } else {
-                match fetch_manifest(&p, &url).await {
-                    Ok(m) => Ok(m),
-                    Err(_) => fetch_manifest(&d, &url).await,
-                }
+            let res = match fetch_manifest(&p, &url).await {
+                Ok(m) => Ok(m),
+                Err(_) => fetch_manifest(&d, &url).await,
             };
             (url, res)
         });
@@ -470,11 +469,10 @@ pub async fn download_and_stage(
             errors.push("download time budget exceeded".into());
             break;
         }
-        let direct_only = is_direct_mirror(url);
-        let client = http_client(remaining, direct_only)?;
+        let client = http_client(remaining, false)?;
         let res = match download_one(&client, url, &part, &manifest.sha256, &mut on_progress).await {
             Ok(()) => Ok(()),
-            Err(e) if !direct_only => {
+            Err(e) => {
                 let _ = std::fs::remove_file(&part);
                 let retry_remaining = deadline.saturating_duration_since(Instant::now());
                 if retry_remaining >= Duration::from_secs(5) {
@@ -484,7 +482,6 @@ pub async fn download_and_stage(
                     Err(e)
                 }
             }
-            Err(e) => Err(e),
         };
         match res {
             Ok(()) => {

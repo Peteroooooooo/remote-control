@@ -140,6 +140,10 @@ jobs:
           (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "ndk;$NDK_VERSION" > /dev/null
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
           cargo install cargo-ndk --locked --version 4.1.2
+      - name: Use workspace version for Android builds
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "rc-android") | .version')
+          echo "RC_BUILD_VERSION=$version" >> "$GITHUB_ENV"
       - name: Build arm64 JNI library
         run: |
           jni=apps/rc-android/app/src/main/jniLibs

@@ -785,7 +785,7 @@ fn main() -> Result<()> {
         #[cfg(not(win_mac_desktop))]
         Cmd::Devices => headless::devices(),
         #[cfg(not(win_mac_desktop))]
-        Cmd::Update => anyhow::bail!("self-update is not supported on Linux ({})", release::MANIFEST),
+        Cmd::Update => anyhow::bail!("self-update is not supported on Linux. Download rcY packages from GitHub Releases"),
         #[cfg(win_mac_desktop)]
         Cmd::Desktop(a) => run_desktop(a),
     }

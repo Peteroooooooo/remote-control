@@ -886,6 +886,24 @@ impl App {
         }
         #[cfg(not(target_os = "linux"))]
         {
+        if !crate::update::self_update_enabled() {
+            let releases = format!("{}/releases", crate::update::GITHUB_URL);
+            set_head_with(ui, tr("关于", "About"), None, 0.0, |_| {});
+            group(ui, |ui| {
+                Item::new(Lead::Icon(ic::INFO), &title)
+                    .desc(tr("未启用自动更新，请从 rcY 发布页手动下载", "Self-update is disabled. Download rcY releases manually."))
+                    .first(true)
+                    .show(ui, |ui| {
+                        if Btn::new(tr("查看发布页", "View releases")).show(ui).clicked()
+                            && let Err(e) = crate::doctor::open_shell_target(&releases)
+                        {
+                            self.toast(Tone::Warn, format!("{e:#}"));
+                        }
+                    });
+            });
+            ui.spacing_mut().item_spacing = spacing;
+            return;
+        }
         let phase = self.self_update.snapshot();
         let controlling_others = !self.b.sessions().is_empty();
         let being_controlled = snap.hosting.is_some();
