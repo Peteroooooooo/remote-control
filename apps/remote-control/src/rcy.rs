@@ -20,6 +20,7 @@ pub enum Edge {
 pub struct Config {
     pub kvm_auto_peer: String,
     pub wsl_tunnel_peer: String,
+    pub wsl_tunnel_enabled: bool,
     pub wsl_listen: std::net::SocketAddr,
     pub wsl_ssh_enabled: bool,
     pub wsl_distro: String,
@@ -50,6 +51,8 @@ impl Default for Config {
         Self {
             kvm_auto_peer: String::new(),
             wsl_tunnel_peer: String::new(),
+            // Preserve auto-start for old profiles that already selected a peer.
+            wsl_tunnel_enabled: true,
             wsl_listen: ([127, 0, 0, 1], 2222).into(),
             wsl_ssh_enabled: false,
             wsl_distro: "Ubuntu".into(),
@@ -88,7 +91,15 @@ impl Config {
             matches!(self.drop_target_dir.as_str(), "Downloads" | "Desktop"),
             "drop target must be Downloads or Desktop"
         );
-        ensure!(self.wsl_listen.ip().is_loopback(), "local SSH forwarding requires loopback");
+        ensure!(self.wsl_listen.ip().is_loopback() && self.wsl_listen.port() != 0,
+            "local SSH forwarding requires loopback and a nonzero port");
+        ensure!(self.dorm_ssids.len() <= 32 && self.dorm_ssids.iter().all(|s| !s.is_empty()
+            && s.len() <= 32 && !s.chars().any(char::is_control)), "invalid SSID (expected 1–32 UTF-8 bytes)");
+        ensure!(self.dorm_gateway_macs.len() <= 32 && self.dorm_gateway_macs.iter().all(|mac| {
+            let mac = mac.replace('-', ":");
+            mac.len() == 17 && mac != "00:00:00:00:00:00"
+                && mac.split(':').all(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        }), "invalid gateway MAC (expected 01:23:45:67:89:ab)");
         for id in [&self.kvm_auto_peer, &self.wsl_tunnel_peer] {
             ensure!(id.is_empty() || id.parse::<iroh::EndpointId>().is_ok(), "use the full paired device ID");
         }
@@ -183,6 +194,9 @@ pub enum Kvm {
         device: String,
     },
     Status,
+    #[cfg(win_mac_desktop)]
+    /// Show visible SSIDs and cached physical gateway addresses without editing the allowlist.
+    Detect,
     Enable,
     Disable,
     Layout {
@@ -191,20 +205,105 @@ pub enum Kvm {
 }
 pub fn kvm(action: Kvm) -> Result<()> {
     let key = crate::net::default_key_path();
-    let mut cfg = Config::load(&key)?;
     match action {
         #[cfg(win_mac_desktop)]
-        Kvm::Connect { device } => return crate::term::kvm::connect(&device, cfg),
+        Kvm::Connect { device } => return crate::term::kvm::connect(&device, Config::load(&key)?),
+        #[cfg(win_mac_desktop)]
+        Kvm::Detect => {
+            let (ssids, gateways) = crate::term::kvm::detect();
+            println!("SSID: {}\nGateway MAC: {}", ssids.join(", "), gateways.join(", "));
+            #[cfg(target_os = "macos")]
+            if ssids.is_empty() { eprintln!("No Wi-Fi name available. Check Location Services for Remote Control or Terminal."); }
+            return Ok(());
+        }
+        Kvm::Status => return show(&Config::load(&key)?),
+        _ => {}
+    }
+    let cfg = Config::update(&key, |cfg| match action {
         Kvm::Enable => cfg.kvm_enabled = true,
         Kvm::Disable => cfg.kvm_enabled = false,
         Kvm::Layout { edge } => cfg.kvm_edge = edge,
-        Kvm::Status => return show(&cfg),
-    }
-    cfg.save(&key)?;
+        _ => unreachable!(),
+    })?;
     show(&cfg)
 }
+
+#[derive(clap::Args, Default)]
+pub struct Configure {
+    /// Replace the SSID allowlist. Repeat for multiple networks.
+    #[arg(long = "dorm-ssid", alias = "ssid", conflicts_with = "clear_ssids")]
+    ssids: Vec<String>,
+    #[arg(long)]
+    clear_ssids: bool,
+    /// Replace the physical gateway MAC allowlist. Repeat for multiple gateways.
+    #[arg(long = "dorm-gateway-mac", alias = "gateway-mac", conflicts_with = "clear_gateways")]
+    gateways: Vec<String>,
+    #[arg(long)]
+    clear_gateways: bool,
+    #[arg(long)]
+    kvm_rtt_ms: Option<f64>,
+    /// Full paired device ID. Use an empty string to clear the target.
+    #[arg(long)]
+    kvm_auto_peer: Option<String>,
+    #[arg(long)]
+    wsl_tunnel_peer: Option<String>,
+    #[arg(long)]
+    wsl_listen: Option<std::net::SocketAddr>,
+    #[arg(long, action = clap::ArgAction::Set)]
+    wsl_tunnel_enabled: Option<bool>,
+}
+
+impl Configure {
+    fn apply(self, cfg: &mut Config) {
+        if self.clear_ssids || !self.ssids.is_empty() { cfg.dorm_ssids = self.ssids; }
+        if self.clear_gateways || !self.gateways.is_empty() { cfg.dorm_gateway_macs = self.gateways; }
+        if let Some(v) = self.kvm_rtt_ms { cfg.kvm_rtt_ms = v; }
+        if let Some(v) = self.kvm_auto_peer { cfg.kvm_auto_peer = v; }
+        if let Some(v) = self.wsl_tunnel_peer { cfg.wsl_tunnel_peer = v; }
+        if let Some(v) = self.wsl_listen { cfg.wsl_listen = v; }
+        if let Some(v) = self.wsl_tunnel_enabled { cfg.wsl_tunnel_enabled = v; }
+    }
+
+    pub fn run(self) -> Result<()> {
+        let key = crate::net::default_key_path();
+        let cfg = Config::update(&key, |cfg| self.apply(cfg))?;
+        show(&cfg)
+    }
+}
+
 fn show(c: &Config) -> Result<()> {
     println!("KVM policy: enabled={}, edge={:?}, direct RTT < {} ms", c.kvm_enabled, c.kvm_edge, c.kvm_rtt_ms);
+    println!("SSID: {}\nGateway MAC: {}", c.dorm_ssids.join(", "), c.dorm_gateway_macs.join(", "));
+    println!("KVM peer: {}\nWSL listener: {} (enabled={}, peer={})", c.kvm_auto_peer,
+        c.wsl_listen, c.wsl_tunnel_enabled && !c.wsl_tunnel_peer.is_empty(), c.wsl_tunnel_peer);
+    #[cfg(win_mac_desktop)]
+    match scenes::query() {
+        Ok(report) => {
+            println!("{}", report.kvm.describe());
+            for peer in report.desktops { println!("Desktop: {peer}"); }
+        }
+        Err(_) => println!("KVM runtime unavailable (no compatible local node)"),
+    }
+    Ok(())
+}
+
+#[test]
+fn scene_options_validate_loopback_addresses_and_network_names() -> Result<()> {
+    let mut c = Config::default();
+    Configure {
+        ssids: vec!["校园 Wi-Fi".into()], gateways: vec!["12-34-56-78-9a-BC".into()],
+        wsl_listen: Some("[::1]:2200".parse()?), ..Default::default()
+    }.apply(&mut c);
+    c.validate()?;
+    for invalid in ["0.0.0.0:22", "127.0.0.1:0", "[::]:1"] {
+        assert!(Config { wsl_listen: invalid.parse()?, ..c.clone() }.validate().is_err());
+    }
+    for invalid in ["", "00:00:00:00:00:00", "11:22:33:44:55:gg", "ab-cd"] {
+        assert!(Config { dorm_gateway_macs: vec![invalid.into()], ..c.clone() }.validate().is_err());
+    }
+    for invalid in ["", "new\nline", &"a".repeat(33)] {
+        assert!(Config { dorm_ssids: vec![invalid.into()], ..c.clone() }.validate().is_err());
+    }
     Ok(())
 }
 
