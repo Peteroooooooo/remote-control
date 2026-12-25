@@ -238,60 +238,93 @@ fn revoked(reason: Option<ConnectionError>) -> bool {
             || close.reason.as_ref() == b"permission revoked")
 }
 
-pub(super) async fn maintain(id: EndpointId) -> Result<()> {
-    let _link = crate::rcy::scenes::Link::start(&net::default_key_path());
+pub(crate) async fn maintain(
+    id: EndpointId,
+    key: &std::path::Path,
+    query: client::NodeQuery,
+    cancel: impl std::future::Future<Output = ()>,
+) -> Result<()> {
+    let _link = crate::rcy::scenes::Link::start(key);
     let mut runtime = Runtime::new(id);
     let mut backoff = Backoff::default();
+    let mut cache = crate::rcy::ConfigCache::default();
+    let mut cfg = Config::default();
+    tokio::pin!(cancel);
     loop {
-        let key = net::default_key_path();
-        let cfg = Config::load(&key)?;
+        if let Some(latest) = cache.changed(key)? {
+            cfg = latest;
+        }
         if !cfg.kvm_enabled {
             return Ok(());
         }
-        let mut candidates = client::kvm_candidates(id).await.unwrap_or_default();
-        if !candidates.is_empty()
-            && let Some(network) = Network::refresh(&cfg, None).await
-        {
+        let dial = async {
+            let mut candidates = client::kvm_candidates(query.clone(), id).await?;
+            if candidates.is_empty() {
+                return Ok(None);
+            }
+            let Some(network) = Network::refresh(&cfg, None).await else {
+                return Ok(None);
+            };
             candidates.retain(|addr| network.local(addr.ip()));
-        } else {
-            candidates.clear();
-        }
-        if !candidates.is_empty() {
+            if candidates.is_empty() {
+                return Ok(None);
+            }
             let open = Open::basic(What::KvmInput, std::env::consts::OS.into(), String::new());
-            match timeout(Duration::from_secs(30), client::kvm_direct(id, open, &candidates)).await {
-                Ok(Ok(session)) => {
-                    runtime.set(RuntimePhase::Standby);
-                    let end = super::run(
-                        &mut runtime,
-                        &session.conn,
-                        session.send,
-                        session.recv,
-                        &key,
-                        session.kvm_host_mac,
-                        false,
-                        false,
-                    )
-                    .await;
-                    // A stream read or write may notice the close before closed() wins select.
-                    let stop = matches!(end, Ok(SessionEnd::Disabled)) || revoked(session.conn.close_reason());
-                    client::bye(&session.conn, &session.ep).await;
-                    if stop {
+            client::kvm_direct(query.clone(), id, open, &candidates).await.map(Some)
+        };
+        let result = tokio::select! {
+            biased;
+            _ = &mut cancel => return Ok(()),
+            result = timeout(Duration::from_secs(30), dial) => result,
+        };
+        match result {
+            Ok(Ok(Some(session))) => {
+                runtime.set(RuntimePhase::Standby);
+                let running = super::run(
+                    &mut runtime,
+                    &session.conn,
+                    session.send,
+                    session.recv,
+                    key,
+                    session.kvm_host_mac,
+                    false,
+                    false,
+                );
+                tokio::pin!(running);
+                let end = tokio::select! {
+                    biased;
+                    _ = &mut cancel => {
+                        session.conn.close(0u32.into(), b"KVM stopped");
+                        let _ = running.await;
+                        client::bye(&session.conn, &session.ep).await;
                         return Ok(());
                     }
-                    if let Err(err) = end
-                        && err.is::<super::InputUnavailable>()
-                    {
-                        return Err(err);
-                    }
+                    end = &mut running => end,
+                };
+                // A stream read or write may notice the close before closed() wins select.
+                let denied = revoked(session.conn.close_reason());
+                client::bye(&session.conn, &session.ep).await;
+                if denied {
+                    anyhow::bail!("KVM permission revoked");
                 }
-                Ok(Err(err)) if refused(&err) => return Ok(()),
-                Ok(Err(err)) if err.to_string() == "peer does not support Dorm KVM v1" => return Err(err),
-                _ => {}
+                if matches!(end, Ok(SessionEnd::Disabled)) {
+                    return Ok(());
+                }
+                if let Err(err) = end
+                    && err.is::<super::InputUnavailable>()
+                {
+                    return Err(err);
+                }
             }
+            Ok(Err(err)) if refused(&err) || err.to_string() == "peer does not support Dorm KVM v1" => return Err(err),
+            _ => {}
         }
         runtime.set(RuntimePhase::Reconnecting);
         runtime.first_heartbeat = None;
-        sleep(backoff.next_delay(std::mem::take(&mut runtime.online))).await;
+        tokio::select! {
+            _ = &mut cancel => return Ok(()),
+            _ = sleep(backoff.next_delay(std::mem::take(&mut runtime.online))) => {}
+        }
     }
 }
 

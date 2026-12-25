@@ -109,32 +109,17 @@ impl Drop for ActiveTunnel {
 
 pub fn run(device: &str, listen: Option<SocketAddr>) -> Result<()> {
     let (id, _) = client::find_wsl(device)?;
+    #[cfg(win_mac_desktop)]
+    let _link = crate::rcy::scenes::Link::start(&crate::net::default_key_path());
     let rt = if listen.is_some() {
         crate::runtime()?
     } else {
         client::runtime()?
     };
     let result = rt.block_on(async {
-        let Some(addr) = listen else {
-            return proxy(id, None, io::stdin(), io::stdout()).await;
-        };
-        ensure!(addr.ip().is_loopback(), "only loopback listeners are allowed");
-        let listener = TcpListener::bind(addr).await?;
-        eprintln!("WSL SSH listening on {}", listener.local_addr()?);
-        let slots = Arc::new(tokio::sync::Semaphore::new(16));
-        let tunnel = Arc::new(Tunnel::default());
-        loop {
-            let slot = slots.clone().acquire_owned().await?;
-            let (socket, _) = listener.accept().await?;
-            socket.set_nodelay(true)?;
-            let tunnel = tunnel.clone();
-            tokio::spawn(async move {
-                let _slot = slot;
-                let (read, write) = socket.into_split();
-                if let Err(e) = proxy(id, Some(&tunnel), read, write).await {
-                    eprintln!("WSL SSH: {e:#}");
-                }
-            });
+        match listen {
+            Some(addr) => listener(id, addr, None).await,
+            None => proxy(id, None, io::stdin(), io::stdout()).await,
         }
     });
     // A blocked stdin read cannot be cancelled by dropping the copy future.
@@ -142,8 +127,37 @@ pub fn run(device: &str, listen: Option<SocketAddr>) -> Result<()> {
     result
 }
 
+pub(crate) async fn listener(id: iroh::EndpointId, addr: SocketAddr, source: Option<client::NodeQuery>) -> Result<()> {
+    ensure!(addr.ip().is_loopback() && addr.port() != 0, "expected loopback and a nonzero port");
+    let listener = TcpListener::bind(addr).await?;
+    eprintln!("WSL SSH listening on {}", listener.local_addr()?);
+    #[cfg(win_mac_desktop)]
+    let _listening = crate::rcy::SceneGuard::enter(crate::rcy::Scene::WslSsh);
+    let tunnel = Arc::new(Tunnel { source, ..Default::default() });
+    // The JoinSet owns all bridges. A stop or reconfiguration drops the
+    // listener, every accepted socket, and the old transport pool together.
+    let mut bridges = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            Some(_) = bridges.join_next() => {}
+            incoming = listener.accept(), if bridges.len() < 16 => {
+                let (socket, _) = incoming?;
+                socket.set_nodelay(true)?;
+                let tunnel = tunnel.clone();
+                bridges.spawn(async move {
+                    let (read, write) = socket.into_split();
+                    if let Err(e) = proxy(id, Some(&tunnel), read, write).await {
+                        eprintln!("WSL SSH: {e:#}");
+                    }
+                });
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Tunnel {
+    source: Option<client::NodeQuery>,
     direct: tokio::sync::Mutex<Option<client::DirectConnection>>,
 }
 
@@ -154,7 +168,10 @@ impl Tunnel {
         if let Some(connection) = cached.as_ref().filter(|c| c.conn.close_reason().is_none()) {
             return Ok(connection.clone());
         }
-        let connection = client::dial_wsl(id).await?;
+        let connection = match &self.source {
+            Some(query) => client::managed_direct(query.clone(), id).await?,
+            None => client::dial_wsl(id).await?,
+        };
         *cached = Some(connection.clone());
         Ok(connection)
     }
@@ -185,7 +202,7 @@ impl Tunnel {
             if cached.as_ref().is_some_and(|c| c.conn.stable_id() == conn.stable_id()) {
                 *cached = None;
             }
-        } else if let Some(session) = client::try_connect_pooled(id, &open).await? {
+        } else if self.source.is_none() && let Some(session) = client::try_connect_pooled(id, &open).await? {
             return Ok(session);
         }
         client::open_direct(self.connection(id).await?, open)

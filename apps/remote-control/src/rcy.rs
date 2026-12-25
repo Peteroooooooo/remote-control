@@ -5,6 +5,8 @@ use std::path::Path;
 
 #[cfg(win_mac_desktop)]
 pub(crate) mod scenes;
+#[cfg(win_mac_desktop)]
+pub(crate) mod manager;
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, clap::ValueEnum)]
 pub enum Edge {
@@ -451,40 +453,6 @@ pub(crate) fn drop_files(
             && saved.iter().all(|path| crate::files::browser::native_path(path))).then(|| saved.join("\n"));
         complete(DropReport { message, copy });
     })))
-}
-
-#[cfg(win_mac_desktop)]
-pub fn autostart(key: &Path) {
-    if key != crate::net::default_key_path() {
-        return;
-    }
-    let Ok(c) = Config::load(key) else { return };
-    for (kvm, device) in [(true, c.kvm_auto_peer.clone()), (false, c.wsl_tunnel_peer.clone())] {
-        if device.is_empty() || (kvm && !c.kvm_enabled) {
-            continue;
-        }
-        let cfg = c.clone();
-        std::thread::spawn(move || {
-            // The lobby starts the node asynchronously. Retry only discovery,
-            // never an authorization decision or a failed remote connection.
-            for _ in 0..20 {
-                if crate::term::client::devices().is_ok_and(|peers| peers.iter().any(|p| p.0.to_string() == device)) {
-                    // Listeners and reconnect loops are idle until a session becomes active.
-                    let result = if kvm {
-                        crate::term::kvm::connect(&device, cfg)
-                    } else {
-                        crate::term::wsl::run(&device, Some(cfg.wsl_listen))
-                    };
-                    if let Err(e) = result {
-                        crate::log!("rcY startup: {e:#}");
-                    }
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(500));
-            }
-            crate::log!("rcY startup: paired device unavailable");
-        });
-    }
 }
 
 /// PC set-1 input, after mapping the physical Command keys to Win and Control

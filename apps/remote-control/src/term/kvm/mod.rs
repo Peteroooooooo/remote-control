@@ -26,7 +26,7 @@ use network::Network;
 pub(crate) use network::detect;
 use daemon::Runtime;
 #[allow(unused_imports)]
-pub(crate) use daemon::{RuntimePhase, RuntimeSnapshot, status_snapshot};
+pub(crate) use daemon::{RuntimePhase, RuntimeSnapshot, maintain, status_snapshot};
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod native;
@@ -559,7 +559,9 @@ pub fn connect(device: &str, cfg: Config) -> Result<()> {
     }
     // Resolve a name only once. A retry must never switch to a different peer.
     let (id, _) = client::find(device)?;
-    crate::runtime()?.block_on(daemon::maintain(id))
+    crate::runtime()?.block_on(daemon::maintain(
+        id, &crate::net::default_key_path(), client::default_query(), std::future::pending(),
+    ))
 }
 
 pub async fn serve(

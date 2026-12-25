@@ -12,6 +12,28 @@ use crate::{
     net, node,
 };
 
+/// A lobby-owned route. Never look up another profile's default pipe for a managed scene.
+pub(crate) type NodeQuery = std::sync::Arc<dyn Fn(&str) -> Result<String> + Send + Sync>;
+
+#[cfg(win_mac_desktop)]
+pub(crate) fn default_query() -> NodeQuery { std::sync::Arc::new(ask) }
+
+#[cfg(win_mac_desktop)]
+pub(crate) async fn paired(query: NodeQuery, id: iroh::EndpointId) -> bool {
+    tokio::task::spawn_blocking(move || {
+        let Ok(snapshot) = query("peek") else { return false };
+        if snapshot.lines().any(|line| line.starts_with("settings\t") && line.split('\t').nth(9) == Some("1")) {
+            return false;
+        }
+        let peer = id.to_string();
+        snapshot.lines().any(|line| {
+            let mut row = line.split('\t');
+            row.next() == Some("dev") && row.next() == Some(peer.as_str()) && row.next() == Some("1")
+                && row.nth(8) == Some("0")
+        })
+    }).await.unwrap_or(false)
+}
+
 /// One request to the running node; its answer without the `ok`.
 fn ask(req: &str) -> Result<String> {
     #[cfg(not(win_mac_desktop))]
@@ -388,13 +410,13 @@ pub(super) struct DirectConnection {
 }
 
 #[cfg(win_mac_desktop)]
-pub(super) async fn kvm_candidates(id: iroh::EndpointId) -> Result<Vec<std::net::SocketAddr>> {
+pub(super) async fn kvm_candidates(query: NodeQuery, id: iroh::EndpointId) -> Result<Vec<std::net::SocketAddr>> {
     tokio::task::spawn_blocking(move || {
         let mut addrs = Vec::new();
-        if let Ok(hint) = ask(&format!("dial-live-lan\t{id}")) && let Ok(addr) = hint.parse() {
+        if let Ok(hint) = query(&format!("dial-live-lan\t{id}")) && let Ok(addr) = hint.parse() {
             addrs.push(addr);
         }
-        let plan = ask(&format!("dial\t{id}"))?;
+        let plan = query(&format!("dial\t{id}"))?;
         for addr in plan.split('\t').next().unwrap_or_default().split(',').filter_map(|s| s.parse().ok()) {
             if !addrs.contains(&addr) { addrs.push(addr); }
         }
@@ -403,11 +425,11 @@ pub(super) async fn kvm_candidates(id: iroh::EndpointId) -> Result<Vec<std::net:
 }
 
 #[cfg(win_mac_desktop)]
-pub(super) async fn kvm_direct(id: iroh::EndpointId, open: Open, addrs: &[std::net::SocketAddr]) -> Result<Session> {
+pub(super) async fn kvm_direct(query: NodeQuery, id: iroh::EndpointId, open: Open, addrs: &[std::net::SocketAddr]) -> Result<Session> {
     anyhow::ensure!(!addrs.is_empty(), "no direct KVM route");
     let key = iroh::SecretKey::generate();
     let public = key.public();
-    let proof = tokio::task::spawn_blocking(move || ask(&format!("proof\t{public}"))).await??;
+    let proof = tokio::task::spawn_blocking(move || query(&format!("proof\t{public}"))).await??;
     // No public, device or private relay fallback for a LAN-only session.
     let ips = addrs.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
     let connection = dial_plan(id, key, proof, format!("{ips}\t\t\t0")).await?;
@@ -419,6 +441,18 @@ pub(super) async fn dial(id: iroh::EndpointId) -> Result<DirectConnection> {
     let dial = ask(&format!("dial\t{id}"))?;
     let proof = ask(&format!("proof\t{}", key.public()))?;
     dial_plan(id, key, proof, dial).await
+}
+
+pub(super) async fn managed_direct(query: NodeQuery, id: iroh::EndpointId) -> Result<DirectConnection> {
+    #[cfg(win_mac_desktop)]
+    anyhow::ensure!(paired(query.clone(), id).await, "paired device unavailable");
+    let key = iroh::SecretKey::generate();
+    let public = key.public();
+    let (proof, plan) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let plan = query(&format!("dial\t{id}"))?;
+        Ok((query(&format!("proof\t{public}"))?, plan))
+    }).await??;
+    dial_plan(id, key, proof, plan).await
 }
 
 // WSL ProxyCommand may start before the lobby. Only fall back when IPC is

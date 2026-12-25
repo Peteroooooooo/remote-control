@@ -1660,6 +1660,12 @@ impl Backend {
     pub(super) fn profile_key(&self) -> &Path { &self.sh.key }
 
     #[cfg(win_mac_desktop)]
+    pub(super) fn scene_query(&self) -> crate::term::client::NodeQuery {
+        let sh = self.sh.clone();
+        Arc::new(move |line| sh.request(line))
+    }
+
+    #[cfg(win_mac_desktop)]
     pub(super) fn take_browser(&self) -> Option<EndpointId> {
         self.sh.open_browser.lock().unwrap().take()
     }
