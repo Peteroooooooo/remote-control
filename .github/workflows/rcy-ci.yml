@@ -162,7 +162,25 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.11.1"
-      - run: gradle --no-daemon -p apps/rc-android :app:testDebugUnitTest
+      - name: Test Android and report JUnit counts
+        run: |
+          gradle --no-daemon -p apps/rc-android :app:testDebugUnitTest
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          reports = Path("apps/rc-android/app/build/test-results/testDebugUnitTest")
+          suites = [ET.parse(path).getroot() for path in reports.glob("TEST-*.xml")]
+          def total(attr):
+              return sum(int(suite.get(attr, "0")) for suite in suites)
+
+          skipped = total("skipped")
+          failed = total("failures") + total("errors")
+          passed = total("tests") - failed - skipped
+          print(f"Android JUnit: {passed} passed, {failed} failed, {skipped} skipped")
+          if passed <= 0 or failed:
+              raise SystemExit("Expected passing Android unit tests in the Gradle XML reports")
+          PY
       - run: gradle --no-daemon -p apps/rc-android :app:assembleDebug
       - uses: actions/upload-artifact@v4
         with:
