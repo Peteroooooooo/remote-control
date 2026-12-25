@@ -28,6 +28,23 @@ fn default_vdisp_hz() -> u16 {
     60
 }
 
+// Keep the wire type free of a serde dependency. A slot is [width, height, Hz, scale %].
+mod display_slots {
+    use rc_proto::proto::{MAX_REMEMBERED_VDISPLAYS, VdisplaySpec};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(specs: &[VdisplaySpec], s: S) -> Result<S::Ok, S::Error> {
+        specs.iter().take(MAX_REMEMBERED_VDISPLAYS)
+            .map(|v| [v.width, v.height, v.hz, v.dpi_percent]).collect::<Vec<_>>().serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<VdisplaySpec>, D::Error> {
+        Ok(Vec::<[u16; 4]>::deserialize(d)?.into_iter().take(MAX_REMEMBERED_VDISPLAYS)
+            .map(|[width, height, hz, dpi_percent]| VdisplaySpec { width, height, hz, dpi_percent })
+            .collect())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VdisplayPref {
     #[serde(default)]
@@ -42,6 +59,12 @@ pub struct VdisplayPref {
     pub custom_h: u16,
     #[serde(default = "default_vdisp_hz")]
     pub custom_hz: u16,
+    #[serde(default)]
+    pub custom_dpi: u16,
+    #[serde(default)]
+    pub remember_vdisplays: bool,
+    #[serde(default, with = "display_slots", skip_serializing_if = "Vec::is_empty")]
+    pub remembered_vdisplays: Vec<rc_proto::proto::VdisplaySpec>,
     #[serde(default)]
     pub auto_privacy: bool,
     #[serde(default = "default_true")]
@@ -63,6 +86,9 @@ impl Default for VdisplayPref {
             custom_w: 1920,
             custom_h: 1080,
             custom_hz: 60,
+            custom_dpi: 0,
+            remember_vdisplays: false,
+            remembered_vdisplays: Vec::new(),
             auto_privacy: false,
             privacy_overlay: true,
             lock_on_disconnect: false,

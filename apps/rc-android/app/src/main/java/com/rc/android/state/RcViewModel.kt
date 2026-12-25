@@ -1472,6 +1472,7 @@ class RcViewModel : ViewModel(), NativeCallback {
                 screenWidthPx,
                 screenHeightPx,
                 screenHz,
+                appContext?.resources?.displayMetrics?.densityDpi ?: 160,
                 gen,
             )
             if (err.isEmpty()) {
@@ -1602,7 +1603,9 @@ class RcViewModel : ViewModel(), NativeCallback {
                 noDisplayDismissed = false,
             )
         }
-        ioExecutor.execute {
+        val token = sessionGen.get()
+        sessionCtrlExecutor.execute {
+            if (sessionGen.get() != token) return@execute
             RcNative.nativeCreateVirtualDisplay(
                 devId,
                 followController,
@@ -1683,6 +1686,14 @@ class RcViewModel : ViewModel(), NativeCallback {
         val generation = sessionGen.get()
         sessionCtrlExecutor.execute {
             if (sessionGen.get() == generation) RcNative.nativeSetMonitorDpi(id, dpi)
+        }
+    }
+
+    fun rememberVirtualDisplays(enabled: Boolean) {
+        val token = sessionGen.get()
+        val devId = _ui.value.activeDevice?.id ?: return
+        sessionCtrlExecutor.execute {
+            if (sessionGen.get() == token) RcNative.nativeSetRememberVdisplays(devId, token, enabled)
         }
     }
 
@@ -2984,6 +2995,7 @@ class RcViewModel : ViewModel(), NativeCallback {
             autoPrivacy = o.optBoolean("auto_privacy", false),
             privacyOverlay = o.optBoolean("privacy_overlay", true),
             lockOnDisconnect = o.optBoolean("lock_on_disconnect", false),
+            rememberVdisplays = o.optBoolean("remember_vdisplays", false),
             rememberMonitorDpi = o.optBoolean("remember_monitor_dpi", false),
             monitorDpi = o.optJSONObject("monitor_dpi")?.let { values ->
                 values.keys().asSequence().associateWith { values.getInt(it) }

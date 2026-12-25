@@ -686,6 +686,7 @@ class MainActivity : ComponentActivity() {
                         virtualCount = state.monitors.count { it.isVirtual },
                         phoneSpec = state.phoneSpec,
                         pref = state.vdisplayPref,
+                        onRememberDisplays = vm::rememberVirtualDisplays,
                         onDismiss = { vm.dismissCreateVirtualDisplay() },
                         onInstallDriver = { vm.installVirtualDisplayDriver() },
                         onCreate = { autoMode, w, h, hz ->

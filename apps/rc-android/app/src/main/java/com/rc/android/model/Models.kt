@@ -443,6 +443,7 @@ data class VdisplayPref(
     val autoPrivacy: Boolean = false,
     val privacyOverlay: Boolean = true,
     val lockOnDisconnect: Boolean = false,
+    val rememberVdisplays: Boolean = false,
     val rememberMonitorDpi: Boolean = false,
     val monitorDpi: Map<String, Int> = emptyMap(),
 )
