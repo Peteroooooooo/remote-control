@@ -73,6 +73,8 @@ jobs:
             release:: update::tests rcy:: term::protocol term::wsl term::kvm term::client::tests \
             files::sync files::browser files::platform clipsync::tests clipfiles::tests keys::tests clipboard::tests \
             sessions::desktop_drop node::hosting::kvm_requires node::hosting::background_ node::request::generation_snapshot \
+            lobby::backend::service_prompt lobby::backend::queued_actions lobby::browser_bridge lobby::ui::browser node::peer:: \
+            video_tx:: video_rx:: pipeline_core:: wgc:: \
             lobby::backend::rcy_offline quality::tests view::control::tests::monitor_dpi \
             privacy::tests vdisplay::tests privacy::watchdog_tests term_proc::tests::win32_command_line \
             term_proc::tests::checked_output term_proc::tests::sync_logon_probe window::input::tests window::proc::ime_ window::notice::notice_lines \
@@ -117,6 +119,8 @@ jobs:
             release:: update::tests rcy:: term::protocol term::wsl term::kvm term::client::tests \
             files::sync files::browser files::platform clipsync::tests clipfiles::tests keys::tests clipboard::tests \
             sessions::desktop_drop node::hosting::kvm_requires node::hosting::background_ node::request::generation_snapshot \
+            lobby::backend::service_prompt lobby::backend::queued_actions lobby::browser_bridge lobby::ui::browser node::peer:: \
+            video_tx:: video_rx:: pipeline_core:: wgc:: \
             lobby::backend::rcy_offline quality::tests view::control::tests::monitor_dpi \
             window::dpi_tests inject::tests::terminal_interrupt host::smart_windows_keys macviewer:: \
             lobby::ui::mac_permissions macsys::permission_links

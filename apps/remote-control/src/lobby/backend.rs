@@ -2923,6 +2923,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn queued_actions_preserve_order_while_the_window_can_read_state() -> Result<()> {
+        let backend = Backend { sh: Backend::init(PathBuf::new(), Vec::new(), false, true, true)? };
+        let (release, wait) = mpsc::channel();
+        let (tx, events) = mpsc::channel();
+        let first = tx.clone();
+        let limit = Duration::from_secs(3);
+        assert!(backend.enqueue(move |_| {
+            first.send(1).unwrap();
+            wait.recv_timeout(limit).unwrap();
+        }));
+        assert_eq!(events.recv_timeout(limit)?, 1);
+        assert!(backend.enqueue(move |_| tx.send(2).unwrap()));
+        assert!(backend.sh.snap.try_lock().is_ok());
+        assert!(backend.sh.mode.try_lock().is_ok());
+        assert!(events.try_recv().is_err());
+        release.send(())?;
+        assert_eq!(events.recv_timeout(limit)?, 2);
+        Ok(())
+    }
+
+    #[test]
     fn service_prompt_checks_live_version_independently_of_configured_path() {
         let current = "1.4.1";
         let running = crate::update::parse_pipe_version("ok\nv1.4.0\n").unwrap();

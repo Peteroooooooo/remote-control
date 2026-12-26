@@ -31,11 +31,12 @@ const RELAY_UPGRADE_COOLDOWN: Duration = Duration::from_secs(20);
 
 // Both sides can have a welcomed Meet at the same time. A newer hello on
 // the public rendezvous connection must not displace a usable desktop path.
-fn route_priority(path: PathKind) -> u8 {
+fn route_priority(path: PathKind, client: bool) -> u8 {
     match path {
-        PathKind::Direct => 3,
-        PathKind::Relay => 2,
-        PathKind::Public => 1,
+        PathKind::Direct => 4,
+        PathKind::Relay => 3,
+        // Only the dialing side can open an additional IP path.
+        PathKind::Public => 1 + u8::from(client),
         PathKind::None => 0,
     }
 }
@@ -47,9 +48,9 @@ fn direct_retry_due(since: Instant, last: Option<Instant>, now: Instant) -> bool
 
 #[test]
 fn public_meet_yields_to_desktop_routes_and_limits_retries() {
-    assert!(route_priority(PathKind::Direct) > route_priority(PathKind::Relay));
-    assert!(route_priority(PathKind::Relay) > route_priority(PathKind::Public));
-    assert!(route_priority(PathKind::Public) > route_priority(PathKind::None));
+    assert!(route_priority(PathKind::Direct, false) > route_priority(PathKind::Relay, true));
+    assert!(route_priority(PathKind::Relay, false) > route_priority(PathKind::Public, true));
+    assert!(route_priority(PathKind::Public, true) > route_priority(PathKind::Public, false));
     let start = Instant::now();
     let retry = start + Duration::from_secs(3);
     assert!(!direct_retry_due(start, None, start));
@@ -76,6 +77,7 @@ impl Peer {
             since: None,
             public_since: None,
             last_direct_retry: None,
+            alternate: None,
             conn: None,
             wake: Arc::new(Notify::new()),
             running: false,
@@ -99,20 +101,40 @@ impl Peer {
     /// alternating inbound and outbound hellos don't restart the RTT filter.
     pub(super) fn consider_meet(&mut self, candidate: &Connection) -> bool {
         if candidate.close_reason().is_some() { return false; }
+        let mut public_since = None;
         if let Some(current) = &self.conn {
             if current.stable_id() == candidate.stable_id() { return false; }
-            if current.close_reason().is_none()
-                && route_priority(net::selected_path_kind_rtt(current).0)
-                    >= route_priority(net::selected_path_kind_rtt(candidate).0)
-            {
-                return false;
+            if current.close_reason().is_none() {
+                let old = net::selected_path_kind_rtt(current).0;
+                let new = net::selected_path_kind_rtt(candidate).0;
+                if route_priority(old, current.side().is_client()) >= route_priority(new, candidate.side().is_client()) {
+                    self.alternate = Some((self.redial, candidate.weak_handle()));
+                    return false;
+                }
+                if old == PathKind::Public && new == PathKind::Public {
+                    public_since = self.public_since;
+                }
+                self.alternate = Some((self.redial, current.weak_handle()));
             }
         }
         self.conn = Some(candidate.clone());
         self.rtt_filter.reset();
-        self.public_since = None;
+        self.public_since = public_since;
         self.since = Some(Instant::now());
         true
+    }
+
+    fn lost_meet(&mut self, use_alternate: bool) {
+        self.conn = None;
+        self.since = None;
+        self.rtt_filter.reset();
+        self.status = Status::Offline;
+        if let Some((generation, alt)) = self.alternate.take()
+            && use_alternate && self.redial == generation
+            && let Some(candidate) = alt.upgrade()
+        {
+            self.consider_meet(&candidate);
+        }
     }
 
     pub(super) fn on_lan(&self) -> bool {
@@ -513,16 +535,19 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
             let listed = st.store.get(&id).is_some();
             if let Some(p) = st.peers.get_mut(&id) {
                 if p.conn.as_ref().is_some_and(|c| c.stable_id() == conn.stable_id()) {
-                    p.conn = None;
-                    p.since = None;
-                    if !refused {
-                        p.status = Status::Offline;
+                    if refused {
+                        p.conn = None;
+                        p.since = None;
+                        p.alternate = None;
+                    } else {
+                        p.lost_meet(!gone && !forgotten && p.redial == redial);
                     }
                 }
                 if gone && !listed && p.redial == redial {
                     p.lan = None;
                     p.met = None;
                 }
+                if !refused { sh.path_status(&mut st, &id); }
             }
         }
         sh.changed();
@@ -704,21 +729,9 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &mut Connection, wake: &No
                     // It ended meanwhile: not a hello without an answer.
                     return false;
                 }
-                let mut st = sh.st.lock().unwrap();
-                if st.peers.get(&id).is_none_or(|p| p.redial != redial) { return false; }
-                let rival = sh.rival(&id, conn);
-                match (rival, st.peers.get_mut(&id)) {
-                    (Some(r), Some(p)) => {
-                        log!("hello to {}: {e:#}; its newer connection shows it", id.fmt_short());
-                        if p.conn.as_ref().is_none_or(|c| c.stable_id() == conn.stable_id()) {
-                            p.conn = Some(r);
-                            p.rtt_filter.reset();
-                            p.public_since = None;
-                            p.since = Some(Instant::now());
-                        }
-                    }
-                    _ => log!("hello to {}: {e:#}", id.fmt_short()),
-                }
+                // Only fall back to an acknowledged Meet. The endpoint also
+                // tracks relay keepers and incomplete handshakes.
+                log!("hello to {}: {e:#}", id.fmt_short());
                 return false;
             }
         }
@@ -746,24 +759,28 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &mut Connection, wake: &No
                         if !sh.wanted(&st, &id) { return false; }
                         let Some(p) = st.peers.get_mut(&id).filter(|p| p.redial == redial) else { return false };
                         p.consider_meet(conn);
-                        sh.path_status(&mut st, &id);
+                        let selected = p.conn.as_ref().is_some_and(|c| c.stable_id() == conn.stable_id());
+                        if selected { sh.path_status(&mut st, &id); }
                         // LAN discovery can be off. Re-offer only the current
                         // dial plan to iroh's live client, without interrupting
                         // the public Meet or touching any active session.
                         let now = Instant::now();
-                        let p = st.peers.get_mut(&id).unwrap();
-                        if p.conn.as_ref().is_some_and(|c| c.stable_id() == conn.stable_id())
-                            && p.public_since.is_some_and(|t| direct_retry_due(t, p.last_direct_retry, now))
+                        let p = &st.peers[&id];
+                        if selected && p.public_since.is_some_and(|t| direct_retry_due(t, p.last_direct_retry, now))
                         {
-                            p.last_direct_retry = Some(now);
                             let (addresses, _) = sh.dial_plan(&st, &id, 0);
-                            let ep = sh.ep();
-                            for addr in addresses.into_iter().take(8) {
-                                ep.try_direct_addr(id, addr);
+                            let hints = super::pairing::fresh_wan_hints(&st, &id);
+                            if !hints.is_empty() || !addresses.is_empty() {
+                                st.peers.get_mut(&id).unwrap().last_direct_retry = Some(now);
+                                let ep = sh.ep();
+                                let mut seen = BTreeSet::new();
+                                for addr in hints.into_iter().chain(addresses).filter(|a| seen.insert(*a)).take(8) {
+                                    ep.try_direct_addr(id, addr);
+                                }
                             }
                         }
                         let relays = st.peers.get(&id).and_then(|p| their_relay(p, st.store.get(&id)));
-                        let upgrade = relays.filter(|_| st.peers.get_mut(&id).is_some_and(|p| {
+                        let upgrade = relays.filter(|_| selected && st.peers.get_mut(&id).is_some_and(|p| {
                             let elapsed = p.public_since.map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
                             let cooldown_ok = p.last_relay_upgrade.is_none_or(|t| t.elapsed() >= RELAY_UPGRADE_COOLDOWN);
                             if should_upgrade_public_relay(kind, net::has_direct_path(conn), elapsed, true, cooldown_ok) {
@@ -1048,14 +1065,43 @@ async fn watch_incoming(sh: Arc<Shared>, conn: Connection) {
         p.met = None;
     }
     if st.peers.get(&from).is_some_and(mine) {
+        let fallback = !departed(&conn) && sh.wanted(&st, &from);
         if let Some(p) = st.peers.get_mut(&from) {
-            p.conn = None;
-            p.rtt_filter.reset();
-            p.since = None;
-            p.status = Status::Offline;
+            p.lost_meet(fallback);
         }
+        sh.path_status(&mut st, &from);
         sh.ensure(&mut st, from);
         drop(st);
         sh.changed();
     }
+}
+
+#[tokio::test]
+async fn welcomed_meets_keep_stable_rtt_and_only_fail_over_in_the_same_generation() -> Result<()> {
+    use iroh::{RelayMode, endpoint::presets::Minimal};
+    let bind = || Endpoint::builder(Minimal).relay_mode(RelayMode::Disabled)
+        .clear_ip_transports().bind_addr("127.0.0.1:0").unwrap().alpns(vec![meet::ALPN.to_vec()]).bind();
+    let (client, host) = tokio::try_join!(bind(), bind())?;
+    let connect = || async {
+        let addr = net::dial_addr(host.id(), &host.bound_sockets(), &[]);
+        let (out, incoming) = tokio::join!(client.connect(addr, meet::ALPN), async { host.accept().await.unwrap().await });
+        anyhow::Ok((out?, incoming?))
+    };
+    let (first, _a) = connect().await?;
+    let (second, _b) = connect().await?;
+    let mut p = Peer::new();
+    assert!(p.consider_meet(&first));
+    let since = p.since;
+    assert!(!p.consider_meet(&second));
+    assert_eq!(p.since, since);
+    p.lost_meet(true);
+    assert_eq!(p.conn.as_ref().unwrap().stable_id(), second.stable_id());
+    assert!(!p.consider_meet(&first));
+    p.redial += 1;
+    p.lost_meet(true);
+    assert!(p.conn.is_none());
+    assert!(matches!(p.status, Status::Offline));
+    client.close().await;
+    host.close().await;
+    Ok(())
 }

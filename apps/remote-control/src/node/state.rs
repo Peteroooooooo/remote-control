@@ -121,16 +121,6 @@ impl Shared {
         m.push(conn.clone());
     }
 
-    /// A live meet connection to `id` other than `conn`, the newest (the
-    /// device called again, so it may have given `conn` up).
-    pub(super) fn rival(&self, id: &EndpointId, conn: &Connection) -> Option<Connection> {
-        let m = self.meets.lock().unwrap();
-        m.iter()
-            .rev()
-            .find(|c| c.remote_id() == *id && c.stable_id() != conn.stable_id() && c.close_reason().is_none())
-            .cloned()
-    }
-
     /// Closes every meet connection (keepers too) with `code`, so the other
     /// sides know at once and the endpoint's close does not wait for them.
     pub(super) fn close_meets(&self, code: u32, reason: &[u8]) {
