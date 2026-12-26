@@ -147,10 +147,13 @@ impl Transport {
             Transport::Direct(s) => {
                 let _ = s.send.finish();
             }
-            Transport::Pooled(s) => {
-                use tokio::io::AsyncWriteExt;
-                let _ = s.send.shutdown().await;
-            }
+            // Do not half-close the TCP write side here. On Windows, data the node sends
+            // after our `shutdown(SD_SEND)` is not delivered: the next `read` returns 0,
+            // so OUTPUT/EXIT frames that the host sends later are lost and `exec` reports
+            // "Connection lost". INPUT_END already tells the host there is no more input,
+            // and the QUIC stream's send side is finished by the node's proxy when this
+            // connection is dropped in `close`.
+            Transport::Pooled(_) => {}
         }
     }
 

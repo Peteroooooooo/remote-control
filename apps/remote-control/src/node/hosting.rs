@@ -989,7 +989,7 @@ pub(super) async fn open_pooled_term_stream(
 }
 
 async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, expected_token: [u8; 32]) -> Result<()> {
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let _ = stream.set_nodelay(true);
     let (mut tcp_r, mut tcp_w) = stream.into_split();
     let mut tok = [0u8; 32];
@@ -1049,6 +1049,10 @@ async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, 
             }
         }
         let _ = q_send.finish();
+        // The client's write side is closed, but it is still reading the reply. Read
+        // until it closes the connection (EOF); `tcp_r` keeps the socket alive meanwhile.
+        let mut leftover = [0u8; 4096];
+        while matches!(tcp_r.read(&mut leftover).await, Ok(n) if n > 0) {}
     };
     let down = async move {
         while let Ok(Some((k, p))) = term::read_frame(&mut q_recv).await {
@@ -1056,12 +1060,18 @@ async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, 
                 break;
             }
         }
+        // The host's last frame is written, but the CLI process may not have read it
+        // yet. Dropping the socket now can make Windows reset the connection and
+        // discard that unread frame, and the CLI reports a lost connection. Half-close
+        // so the client sees the end of the reply after that frame.
+        let _ = tcp_w.shutdown().await;
     };
-    tokio::pin!(down);
-    tokio::select! {
-        () = up => down.await,
-        () = &mut down => {}
-    }
+    // Both directions run to the end: `up` returns when the client has read the reply
+    // and closed. A `select!` returned as soon as either side finished.
+    let _ = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(up, down);
+    })
+    .await;
     Ok(())
 }
 
