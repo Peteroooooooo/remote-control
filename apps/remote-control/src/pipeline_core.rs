@@ -484,6 +484,18 @@ pub(crate) fn effective_pace_fps(fps: u32, throttle_fps: u8) -> u32 {
     }
 }
 
+/// A capture API with a minimum interval can only return whole display
+/// refreshes. For example, streaming 120 fps from 144 Hz needs some frames
+/// just one VSync apart. A strict 1/120 s capture limit can cap it at 72 fps.
+/// Allow the shortest required gap here. Pace still governs encoder starts.
+pub(crate) fn capture_fps(fps: u32, refresh_hz: u32) -> u32 {
+    let fps = fps.max(1);
+    if refresh_hz == 0 {
+        return fps;
+    }
+    refresh_hz.div_ceil((refresh_hz / fps).max(1))
+}
+
 /// Minimum spacing between encoded frames. When streaming at the display's
 /// full refresh rate, capture already paces to VSync, so a looser guard avoids
 /// slipping a frame whenever the previous encode finishes slightly late. When
@@ -878,14 +890,15 @@ mod tests {
         assert!(g60 > Duration::from_millis(12) && g60 < Duration::from_millis(16));
     }
 
-    /// Frames sent in 10 s from a display showing a new image at every
-    /// refresh: an image waits for its slot unless the next image comes first.
+    /// Simulate the capture API rounding its minimum interval up to a
+    /// multiple of VSync, then the encoder waiting for its scheduled slot.
     fn sent_per_second(fps: u32, hz: u32) -> f64 {
         let pace = Pace::new(fps, hz);
         let t0 = Instant::now();
-        let refresh = Duration::from_secs_f64(1.0 / hz as f64);
+        let step = hz.div_ceil(capture_fps(fps, hz));
+        let refresh = Duration::from_secs_f64(step as f64 / hz as f64);
         let (mut due, mut sent) = (None, 0);
-        for k in 0..hz * 10 {
+        for k in 0..(hz * 10).div_ceil(step) {
             let image = t0 + refresh * k;
             let at = due.map_or(image, |d: Instant| d.max(image));
             if at < image + refresh {
@@ -897,8 +910,27 @@ mod tests {
     }
 
     #[test]
+    fn capture_allows_the_shortest_vsync_gap_without_unthrottling_slow_streams() {
+        for (fps, hz, capture) in [
+            (120, 144, 144), (120, 165, 165), (60, 144, 72), (60, 165, 83),
+            (60, 120, 60), (60, 60, 60), (5, 240, 5), (60, 0, 60),
+        ] {
+            assert_eq!(capture_fps(fps, hz), capture);
+        }
+        for hz in [60, 90, 120, 144, 165, 180, 240, 360] {
+            for fps in 1..=hz {
+                let capture = capture_fps(fps, hz);
+                let vsyncs = hz.div_ceil(capture);
+                assert!(vsyncs * fps <= hz, "{fps} fps from {hz} Hz requires shorter gaps");
+                assert!(capture <= hz && capture < 2 * fps);
+            }
+        }
+    }
+
+    #[test]
     fn pacing_keeps_to_the_frame_rate() {
-        for (fps, hz) in [(120, 180), (60, 120), (30, 60), (90, 144), (120, 120), (144, 120)] {
+        for (fps, hz) in [(120, 180), (60, 120), (30, 60), (90, 144), (120, 120), (144, 120),
+                          (120, 144), (60, 144), (60, 165), (144, 240)] {
             let want = fps.min(hz) as f64;
             let got = sent_per_second(fps, hz);
             assert!((got - want).abs() <= 1.0, "{fps} fps from a {hz} Hz display: {got} a second");

@@ -440,7 +440,7 @@ pub(super) async fn stats_loop(
         }
         let my_window = net::path_congestion(&conn).map_or(0, |c| c.0 / 1000);
         let stats_line = format!(
-            "{t:>4}s {:>3} fps {mbps:>5.1}/{rate_mbps:>4.1} Mbps {} {path_rtt:>5.1} ms | host {host_ms:>5.1} (enc {:>4.1}) net {net_ms:>5.1} local {local_ms:>5.1} = {total:>5.1} ms | decode {decode_ms:>4.1} ms | input {in50:>5.1}/{in95:>5.1} ms | skip {skipped:>4.1}% | size {:>3}/{:>4}% | lost {} keyreq {} resent {}/{} | fec {} rec {} fail {} gap {:.0} ms | own window {my_window} KB",
+            "{t:>4}s {:>3} fps {mbps:>5.1}/{rate_mbps:>4.1} Mbps {} {path_rtt:>5.1} ms | host {host_ms:>5.1} (enc {:>4.1}) net {net_ms:>5.1} local {local_ms:>5.1} = {total:>5.1} ms | decode {decode_ms:>4.1} ms | input {in50:>5.1}/{in95:>5.1} ms | skip {skipped:>4.1}% | size {:>3}/{:>4}% | lost {} keyreq {} resent {}/{} | fec {} rec {} fail {} gap {:.0} ms | own window {my_window} KB | frames tx/ready/decoded/shown {}/{}/{}/{} queue_overflows {}",
             r.presented,
             net::path_label(path),
             ms(host.encode_p50_us),
@@ -454,6 +454,11 @@ pub(super) async fn stats_loop(
             k.recovered,
             k.failed,
             r.max_gap_ms,
+            if has_host { host.fps.to_string() } else { "-".into() },
+            k.ready_frames,
+            r.decoded,
+            r.presented,
+            k.queue_overflows,
         );
         if !crate::session_log::write(&stats_line) {
             if cfg!(target_os = "macos") && from_lobby {

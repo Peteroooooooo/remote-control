@@ -211,6 +211,9 @@ struct State {
     path_epoch: u64,
     pending_grant: Option<VideoGrant>,
     in_flight: HashMap<u32, (Instant, u64)>,
+    /// Only the most recently submitted datagram frame can demonstrate
+    /// that a burst finished before the next capture slot.
+    latest_clean_rtt: Option<Duration>,
     frame: u32,
     sent_shard_bytes: u64,
     offered_frames: u64,
@@ -285,9 +288,35 @@ impl State {
         self.ledger.set_path(epoch, capped, now);
     }
 
-    fn grant_window(&self, now: Instant, interval: Duration) -> Duration {
-        self.last_tx_at
-            .map_or(interval, |t| now.saturating_duration_since(t).clamp(interval, PLAYOUT_BUDGET.max(interval)))
+    fn on_ack(&mut self, ack: Ack, now: Instant) {
+        if let Some((sent_at, _)) = self.in_flight.remove(&ack.frame) && !ack.resent {
+            let rtt = now.saturating_duration_since(sent_at);
+            self.sec.frame_rtt.push(rtt.as_secs_f64() * 1000.0);
+            if ack.frame == self.frame.wrapping_sub(1) && !ack.recovered {
+                self.latest_clean_rtt = Some(rtt);
+            }
+        }
+        let mut mask = ack.prev_mask;
+        while mask != 0 {
+            let bit = mask.trailing_zeros();
+            mask &= mask - 1;
+            self.in_flight.remove(&ack.frame.wrapping_sub(bit + 1));
+        }
+    }
+
+    fn grant_window(&self, now: Instant, interval: Duration, queued: usize) -> Duration {
+        // Planning precedes encoding, but debt starts at submission. A large
+        // delta followed by a small one can cost a whole slot even when the
+        // receiver has already assembled the previous frame. Allow up to one
+        // extra interval of debt only on a clean, fully drained path. The
+        // ledger still charges every byte at the same rate and playout cap.
+        let drained = queued == 0 && self.in_flight.is_empty()
+            && self.latest_clean_rtt.is_some_and(|rtt| rtt <= interval)
+            && self.pressure_until.is_none_or(|until| now > until)
+            && self.ledger.signal(now) == PathSignal::NoEvidence;
+        let window = if drained { interval * 2 } else { interval };
+        let elapsed = self.last_tx_at.map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+        elapsed.max(window).min(PLAYOUT_BUDGET.max(interval))
     }
 }
 
@@ -334,6 +363,7 @@ impl VideoTx {
                 path_epoch: 0,
                 pending_grant: None,
                 in_flight: HashMap::new(),
+                latest_clean_rtt: None,
                 frame: 0,
                 sent_shard_bytes: 0,
                 offered_frames: 0,
@@ -425,6 +455,8 @@ impl VideoTx {
         let bps = s.last_bw_bps.min(s.max_bps.saturating_mul(5) / 4);
         s.path_epoch = epoch;
         s.pending_grant = None;
+        s.in_flight.clear();
+        s.latest_clean_rtt = None;
         s.sent_shard_bytes = 0;
         s.offered_frames = 0;
         s.tick_queued_max = 0;
@@ -484,7 +516,7 @@ impl VideoTx {
         }
 
         let interval = Duration::from_secs_f64(1.0 / fps as f64);
-        let window = s.grant_window(now, interval);
+        let window = s.grant_window(now, interval, queued);
         if let Some(grant) = s.ledger.frame_grant(now, window, 0, 0, MIN_PAYLOAD_BYTES) {
             // Gate frames against real QUIC datagram backlog BEFORE encoding:
             // skipping before encode preserves the encoder reference chain with zero keyframes,
@@ -540,6 +572,7 @@ impl VideoTx {
             if is_key && s.recovery_epoch > s.recovery_acked_epoch && s.recovery_sent.is_none() {
                 let f = s.frame;
                 s.frame = s.frame.wrapping_add(1);
+                s.latest_clean_rtt = None;
                 let epoch = s.recovery_epoch;
                 let path_epoch = s.path_epoch;
                 s.recovery_sent = Some((epoch, f));
@@ -640,6 +673,7 @@ impl VideoTx {
             };
             let f = s.frame;
             s.frame = s.frame.wrapping_add(1);
+            s.latest_clean_rtt = None;
             let path_epoch = s.path_epoch;
             s.last_tx_at = Some(now);
             (f, path_epoch, committed)
@@ -767,15 +801,7 @@ impl VideoTx {
                 Some(&T_ACK) => {
                     let Some(ack) = Ack::parse(&d) else { continue };
                     let mut s = self.st.lock().unwrap();
-                    if let Some((sent_at, _)) = s.in_flight.remove(&ack.frame) && !ack.resent {
-                        s.sec.frame_rtt.push(sent_at.elapsed().as_secs_f64() * 1000.0);
-                    }
-                    let mut mask = ack.prev_mask;
-                    while mask != 0 {
-                        let bit = mask.trailing_zeros();
-                        mask &= mask - 1;
-                        s.in_flight.remove(&ack.frame.wrapping_sub(bit + 1));
-                    }
+                    s.on_ack(ack, Instant::now());
                 }
                 Some(&T_REPORT) => {
                     let Some(r) = Report::parse(&d) else { continue };
@@ -961,16 +987,15 @@ mod tests {
         assert_eq!(transport_queued(SEND_BUFFER), 0);
     }
 
-    #[test]
-    fn idle_bbr_decay_does_not_collapse_rate_or_deadlock_low_bps_cadence() {
-        let t0 = Instant::now();
-        let mut s = State {
-            ledger: ByteLedger::new(0, 20_000_000, t0, PLAYOUT_BUDGET),
-            max_bps: 20_000_000,
-            last_bw_bps: 20_000_000,
+    fn active_state(t0: Instant, bps: u64) -> State {
+        State {
+            ledger: ByteLedger::new(0, bps, t0, PLAYOUT_BUDGET),
+            max_bps: bps,
+            last_bw_bps: bps,
             path_epoch: 0,
             pending_grant: None,
             in_flight: HashMap::new(),
+            latest_clean_rtt: None,
             frame: 0,
             sent_shard_bytes: 0,
             offered_frames: 0,
@@ -987,13 +1012,84 @@ mod tests {
             last_bw_tick: t0,
             pressure_until: None,
             overshoot: 1.0,
+        }
+    }
+
+    #[test]
+    fn clean_delivery_absorbs_variable_frames_but_still_repays_every_byte() {
+        // At 8 Mbps a 10 ms slot carries 10 kB. The transport empties in
+        // 2 ms, and the next encoder starts only 5 ms after submission.
+        let start = Instant::now();
+        let slot = Duration::from_millis(10);
+        let run = |queued, small| {
+            let mut s = active_state(start, 8_000_000);
+            let mut bytes = 0;
+            for i in 0..100 {
+                let plan = start + slot * i;
+                let window = s.grant_window(plan, slot, queued);
+                if s.ledger.frame_grant(plan, window, 0, 0, MIN_PAYLOAD_BYTES).is_none() {
+                    continue;
+                }
+                let sent = plan + Duration::from_millis(5);
+                let size = if i % 2 == 0 { 17_000 } else { small };
+                s.ledger.charge_sent(0, sent, size);
+                s.last_tx_at = Some(sent);
+                s.latest_clean_rtt = None;
+                let frame = s.frame;
+                s.in_flight.insert(frame, (sent, size as u64));
+                s.frame += 1;
+                let ack = Ack { frame, recovered: false, resent: false, prev_mask: 0 };
+                s.on_ack(ack, sent + Duration::from_millis(2));
+                bytes += size;
+            }
+            (s.frame, bytes)
         };
+        assert_eq!(run(0, 3_000), (100, 1_000_000));
+        assert!(run(1, 3_000).0 < 100, "never extend the window with a real queue");
+        let (frames, bytes) = run(0, 17_000);
+        assert!(frames < 100);
+        assert!(bytes <= 1_000_000 + 20_000 + 17_000, "bounded by rate + window + final encode");
+    }
+
+    #[test]
+    fn cadence_headroom_requires_a_clean_ack_of_the_latest_frame_on_a_quiet_path() {
+        let start = Instant::now();
+        let slot = Duration::from_millis(10);
+        let now = start + Duration::from_millis(5);
+        let clean = Ack { frame: 2, recovered: false, resent: false, prev_mask: 0 };
+        for ack in [
+            Ack { recovered: true, ..clean },
+            Ack { resent: true, ..clean },
+            Ack { frame: 1, ..clean },
+        ] {
+            let mut s = active_state(start, 8_000_000);
+            s.frame = 3;
+            s.in_flight.insert(ack.frame, (start, 100));
+            s.on_ack(ack, now);
+            assert_eq!(s.grant_window(now, slot, 0), slot);
+        }
+        let mut s = active_state(start, 8_000_000);
+        s.frame = 3;
+        s.in_flight.insert(2, (start, 100));
+        s.on_ack(clean, now);
+        assert_eq!(s.grant_window(now, slot, 0), slot * 2);
+        s.in_flight.insert(1, (start, 100));
+        assert_eq!(s.grant_window(now, slot, 0), slot);
+        s.in_flight.clear();
+        s.pressure_until = Some(now);
+        assert_eq!(s.grant_window(now, slot, 0), slot);
+    }
+
+    #[test]
+    fn idle_bbr_decay_does_not_collapse_rate_or_deadlock_low_bps_cadence() {
+        let t0 = Instant::now();
+        let mut s = active_state(t0, 20_000_000);
         // Static desktop sending 20 fps tiny P-frames (~200 kbps) with empty queue must not crush rate.
         let t1 = t0 + Duration::from_millis(50);
         s.last_tx_at = Some(t1);
         s.on_native_bw(100_000, 0, 200_000, t1 + Duration::from_millis(50));
         assert!(s.last_bw_bps >= 20_000_000);
-        assert!(s.ledger.frame_grant(t1, s.grant_window(t1, Duration::from_millis(33)), 0, 0, MIN_PAYLOAD_BYTES).is_some());
+        assert!(s.ledger.frame_grant(t1, s.grant_window(t1, Duration::from_millis(33), 0), 0, 0, MIN_PAYLOAD_BYTES).is_some());
 
         // Under active backlog (>= 40 ms / 32 KB) after startup grace, BBR drop damps -25%/tick and PRESSURE_HOLD sustains downward tracking.
         let t2 = t0 + STARTUP_GRACE + Duration::from_millis(100);
@@ -1020,9 +1116,9 @@ mod tests {
         assert_eq!(s.last_bw_bps, MIN_ENCODER_BPS);
         let interval_120 = Duration::from_secs_f64(1.0 / 120.0);
         let t_one = t4 + Duration::from_millis(8);
-        assert!(s.ledger.frame_grant(t_one, s.grant_window(t_one, interval_120), 0, 0, MIN_PAYLOAD_BYTES).is_none());
+        assert!(s.ledger.frame_grant(t_one, s.grant_window(t_one, interval_120, 0), 0, 0, MIN_PAYLOAD_BYTES).is_none());
         let t_two = t4 + Duration::from_millis(20);
-        assert!(s.ledger.frame_grant(t_two, s.grant_window(t_two, interval_120), 0, 0, MIN_PAYLOAD_BYTES).is_some());
+        assert!(s.ledger.frame_grant(t_two, s.grant_window(t_two, interval_120, 0), 0, 0, MIN_PAYLOAD_BYTES).is_some());
 
         // PathSignal::Undersupplied also allows downward BBR latching even with queued_peak == 0 and low tx_bps.
         let t5 = t4 + Duration::from_secs(2);
@@ -1162,30 +1258,7 @@ mod tests {
     #[test]
     fn zero_loss_active_scene_does_not_ratchet_bitrate_down_and_startup_is_protected() {
         let t0 = Instant::now();
-        let mut s = State {
-            ledger: ByteLedger::new(0, 20_000_000, t0, PLAYOUT_BUDGET),
-            max_bps: 20_000_000,
-            last_bw_bps: 20_000_000,
-            path_epoch: 0,
-            pending_grant: None,
-            in_flight: HashMap::new(),
-            frame: 0,
-            sent_shard_bytes: 0,
-            offered_frames: 0,
-            sec: Second::default(),
-            recovery_epoch: 0,
-            recovery_acked_epoch: 0,
-            recovery_sent: None,
-            recovery_abort: None,
-            red_ctrl: crate::audio::red::RedLevelCtrl::new(),
-            started_at: t0,
-            last_tx_at: Some(t0),
-            tick_queued_max: 0,
-            tick_tx_bytes: 0,
-            last_bw_tick: t0,
-            pressure_until: None,
-            overshoot: 1.0,
-        };
+        let mut s = active_state(t0, 20_000_000);
         // Startup grace: tiny initial BBRv3 handshake cwnd estimate during first second must not crush first IDR bitrate.
         s.on_native_bw(300_000, 16_000, 12_000_000, t0 + Duration::from_millis(200));
         assert!(s.last_bw_bps >= 10_000_000, "startup BBRv3 estimate crushed bitrate to {}", s.last_bw_bps);
@@ -1208,32 +1281,9 @@ mod tests {
     #[test]
     fn low_fps_grant_window_does_not_panic() {
         let t0 = Instant::now();
-        let s = State {
-            ledger: ByteLedger::new(0, 8_000_000, t0, PLAYOUT_BUDGET),
-            max_bps: 8_000_000,
-            last_bw_bps: 8_000_000,
-            path_epoch: 0,
-            pending_grant: None,
-            in_flight: HashMap::new(),
-            frame: 0,
-            sent_shard_bytes: 0,
-            offered_frames: 0,
-            sec: Second::default(),
-            recovery_epoch: 0,
-            recovery_acked_epoch: 0,
-            recovery_sent: None,
-            recovery_abort: None,
-            red_ctrl: crate::audio::red::RedLevelCtrl::new(),
-            started_at: t0,
-            last_tx_at: Some(t0),
-            tick_queued_max: 0,
-            tick_tx_bytes: 0,
-            last_bw_tick: t0,
-            pressure_until: None,
-            overshoot: 1.0,
-        };
+        let s = active_state(t0, 8_000_000);
         // 10 fps => interval = 100ms > PLAYOUT_BUDGET (80ms); must not panic on clamp(min > max).
-        let w = s.grant_window(t0 + Duration::from_millis(100), Duration::from_millis(100));
+        let w = s.grant_window(t0 + Duration::from_millis(100), Duration::from_millis(100), 0);
         assert_eq!(w, Duration::from_millis(100));
     }
 }

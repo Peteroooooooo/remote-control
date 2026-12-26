@@ -140,7 +140,6 @@ impl Video {
         let mut max_bps = 0;
         let mut bitrate = 0;
         let mut rates = RateChanges::new(Instant::now());
-        let mut last = Instant::now() - Duration::from_secs(1);
         // Keep the latest raw frame for the current generation so static-desktop
         // RequestKeyframe can immediately re-encode an IDR without waiting for a new repaint.
         let mut cached: Option<(u64, Frame)> = None;
@@ -214,17 +213,12 @@ impl Video {
                 format.fps
             };
             self.target_fps.store(pace_fps, Ordering::Relaxed);
+            // Both X11 and PipeWire pace raw capture using target_fps.
+            // A second minimum gap here discards correctly scheduled frames
+            // whenever a capture copy or the previous encode finishes late.
             // Only a usable key of this format and generation can cover a
             // duplicate request. Keep self.key set until tx.plan() grants the
             // encode slot, because recovery keyframes check want_key inside plan().
-            let want_key = self.key.load(Ordering::Acquire);
-            let force_key = keyed_generation != Some(generation)
-                || (want_key && !self.tx.key_frame_queued());
-            if !force_key
-                && started.duration_since(last).as_micros() + 750 < 1_000_000 / u128::from(pace_fps)
-            {
-                continue;
-            }
             let Plan::Encode { chosen } = self.tx.plan() else { continue };
             if self.key.swap(false, Ordering::AcqRel)
                 && keyed_generation == Some(generation) && !self.tx.key_frame_queued()
@@ -274,7 +268,6 @@ impl Video {
             if let SubmitOutcome::Accepted(_frame) = outcome && self.output.permits(generation) {
                 keyed_generation = Some(generation);
                 self.ready.store(true, Ordering::Release);
-                last = started;
             } else {
                 // The encoder has advanced past a reference the peer won't see.
                 keyed_generation = None;

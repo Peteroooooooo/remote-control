@@ -20,6 +20,8 @@ pub struct RxCounters {
     pub rx_shard_bytes: u64,
     /// Non-empty reordered pictures handed to the decode queue.
     pub ready_frames: u64,
+    /// Local decoder backpressure caused recovery, independent of packet loss.
+    pub queue_overflows: u64,
     pub recovered: u64,
     pub key_requests: u64,
     pub lost: u64,
@@ -184,6 +186,8 @@ async fn run_reader(
                 if let Some(flag) = first.take() {
                     flag.store(true, Ordering::Relaxed);
                 }
+            } else if matches!(result, FramePush::DroppedPFrame) {
+                counters.lock().unwrap().queue_overflows += 1;
             }
             result
         },

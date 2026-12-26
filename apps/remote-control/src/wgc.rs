@@ -112,14 +112,15 @@ pub struct Wgc {
 
 /// `MinUpdateInterval` in 100 ns ticks for WGC. At or above the display's
 /// native refresh rate, leave throttling off (`0`) so DWM VSync jitter never
-/// halves the frame rate; when down-sampling or throttling below refresh,
-/// use 85% of the frame interval to match `pipeline_core::frame_min_gap`.
+/// halves the frame rate. Keep jitter headroom on the shortest capture
+/// interval needed by the software pacer when down-sampling.
 fn wgc_min_update_interval_ticks(fps: u32, refresh_hz: u32) -> i64 {
     let fps = fps.max(1);
     if refresh_hz > 0 && fps >= refresh_hz {
         0
     } else {
-        (8_500_000u64 / u64::from(fps)) as i64
+        let capture = crate::pipeline_core::capture_fps(fps, refresh_hz);
+        (8_500_000u64 / u64::from(capture)) as i64
     }
 }
 
@@ -964,6 +965,11 @@ mod tests {
         // Down-sampling / throttled below refresh: 85% of frame interval.
         assert_eq!(wgc_min_update_interval_ticks(60, 120), 8_500_000 / 60);
         assert_eq!(wgc_min_update_interval_ticks(5, 60), 8_500_000 / 5);
+        // Verify the actual WGC interval on non-integral refresh ratios.
+        for (fps, hz, step) in [(120, 144, 1), (60, 144, 2), (60, 165, 2), (90, 120, 1)] {
+            let ticks = wgc_min_update_interval_ticks(fps, hz);
+            assert!(ticks > 0 && ticks * i64::from(hz) <= 10_000_000 * step);
+        }
     }
 
     #[test]

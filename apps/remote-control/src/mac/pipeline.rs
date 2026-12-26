@@ -707,7 +707,8 @@ fn stream(
         tx.configure(fps, max_bps as f64);
     }
     let can444 = can444 && !quirks.no_444;
-    let want = Config { width: w, height: h, fps, bgra: enc.yuv444 };
+    let capture_fps = crate::pipeline_core::capture_fps(fps, refresh);
+    let want = Config { width: w, height: h, fps: capture_fps, bgra: enc.yuv444 };
     let mut checked_444 = !enc.yuv444;
     let setup_t0 = Instant::now();
     match cap_slot {

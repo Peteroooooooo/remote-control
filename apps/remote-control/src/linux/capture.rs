@@ -7,7 +7,7 @@ use std::{
     os::fd::OwnedFd,
     rc::Rc,
     sync::{Arc, atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering}},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
@@ -445,6 +445,31 @@ fn cursor_image(bmp: &MetaBitmap, hot_x: i32, hot_y: i32) -> Option<CursorImage>
     img.valid().then_some(img)
 }
 
+/// Schedule from the previous slot, not the callback's arrival time. For
+/// 144 Hz -> 60 fps we need a mix of two- and three-refresh gaps. Restart
+/// after idle, rate changes or a forced picture instead of banking slots.
+#[derive(Default)]
+struct CaptureClock {
+    next: Option<(u32, Instant)>,
+}
+
+impl CaptureClock {
+    fn take(&mut self, now: Instant, fps: u32, force: bool) -> bool {
+        let interval = Duration::from_nanos(1_000_000_000 / u64::from(fps.max(1)));
+        let mut slot = now;
+        if !force && let Some((rate, due)) = self.next && rate == fps {
+            if now + Duration::from_micros(750) < due {
+                return false;
+            }
+            if now < due + interval {
+                slot = due;
+            }
+        }
+        self.next = Some((fps, slot + interval));
+        true
+    }
+}
+
 struct Capture {
     format: Option<VideoInfoRaw>,
     geometry: Geometry,
@@ -452,7 +477,7 @@ struct Capture {
     cursor: CursorTracker,
     target_fps: Arc<AtomicU32>,
     key: Arc<AtomicBool>,
-    last_frame: Instant,
+    clock: CaptureClock,
     failure: Rc<Cell<Option<anyhow::Error>>>,
 }
 
@@ -503,14 +528,12 @@ impl Capture {
         let data_type = plane.type_();
         let chunk = plane.chunk();
         let fps = self.target_fps.load(Ordering::Relaxed).max(1);
-        let now = Instant::now();
-        if self.geometry.get() == Some(area) && !self.key.load(Ordering::Acquire)
-            && now.duration_since(self.last_frame).as_micros() + 750 < 1_000_000 / u128::from(fps)
-        {
-            return Ok(());
-        }
         // Drop only raw frames when the encoder is behind, never encoded references.
         let Ok(slot) = self.frames.frames.try_reserve() else { return Ok(()) };
+        let force = self.geometry.get() != Some(area) || self.key.load(Ordering::Acquire);
+        if !self.clock.take(Instant::now(), fps, force) {
+            return Ok(());
+        }
         let (offset, size, stride) = (chunk.offset() as usize, chunk.size() as usize, chunk.stride());
         let frame = if data_type == DataType::DmaBuf {
             let raw = plane.as_raw();
@@ -524,7 +547,6 @@ impl Capture {
             let src = data[offset % data.len()..].get(..size).context("truncated PipeWire chunk")?;
             copy_pixels(self.frames.pool.try_recv().unwrap_or_default(), src, stride, format.format(), area)?
         };
-        self.last_frame = now;
         self.geometry.set(Some(area));
         slot.send(frame);
         Ok(())
@@ -554,7 +576,7 @@ pub(super) async fn run(
         cursor: CursorTracker::new(cursor),
         target_fps,
         key,
-        last_frame: Instant::now() - std::time::Duration::from_secs(1),
+        clock: CaptureClock::default(),
         failure: failure.clone(),
     };
     let _listener = stream.add_local_listener_with_user_data(state)
@@ -597,6 +619,34 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_uses_fractional_refresh_ratios_despite_dispatch_jitter() {
+        let start = Instant::now();
+        for (hz, fps) in [(144, 120), (144, 60), (120, 90), (120, 60), (60, 60), (60, 5)] {
+            let mut clock = CaptureClock::default();
+            let mut count: u32 = 0;
+            for k in 0..hz * 10 {
+                let frame = start + Duration::from_secs_f64(k as f64 / hz as f64);
+                let jitter = if k % 2 == 0 { Duration::ZERO } else { Duration::from_millis(1) };
+                count += u32::from(clock.take(frame + jitter, fps, false));
+            }
+            assert!(count.abs_diff(fps * 10) <= 1, "{hz} Hz -> {fps} fps: {count} in 10s");
+        }
+    }
+
+    #[test]
+    fn capture_resumes_without_waiting_or_replaying_missed_slots() {
+        let mut clock = CaptureClock::default();
+        let start = Instant::now();
+        assert!(clock.take(start, 5, false));
+        assert!(!clock.take(start + Duration::from_millis(10), 5, false));
+        assert!(clock.take(start + Duration::from_millis(11), 60, false));
+        assert!(clock.take(start + Duration::from_millis(12), 60, true));
+        let later = start + Duration::from_secs(5);
+        assert!(clock.take(later, 60, false));
+        assert!(!clock.take(later + Duration::from_millis(1), 60, false));
+    }
 
     #[test]
     fn stride_crop_geometry_and_format_changes() -> Result<()> {
