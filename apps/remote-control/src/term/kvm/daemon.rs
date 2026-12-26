@@ -285,7 +285,7 @@ impl Backoff {
 }
 
 // CLOSE_DISCONNECTED is also used for a host-side revoke of a live session.
-const REFUSALS: [u32; 3] = [net::CLOSE_DENIED, net::CLOSE_NOT_MET, net::CLOSE_DISCONNECTED];
+const REFUSALS: [u32; 4] = [net::CLOSE_AUTO_ACCEPT_REQUIRED, net::CLOSE_DENIED, net::CLOSE_NOT_MET, net::CLOSE_DISCONNECTED];
 
 fn refused(err: &anyhow::Error) -> bool {
     // Before READY, term::client maps QUIC close codes to localized text.

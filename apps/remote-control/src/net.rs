@@ -23,7 +23,7 @@ use crate::proto::ALPN;
 pub use rc_net::net::*;
 
 pub use rc_proto::proto::{
-    CLOSE_BUSY, CLOSE_DENIED, CLOSE_DISCONNECTED, CLOSE_HANDOFF, CLOSE_LOCKED,
+    CLOSE_AUTO_ACCEPT_REQUIRED, CLOSE_BUSY, CLOSE_DENIED, CLOSE_DISCONNECTED, CLOSE_HANDOFF, CLOSE_LOCKED,
     CLOSE_NO_ANSWER, CLOSE_NO_DIRECT, CLOSE_NOT_MET, CLOSE_REPLACED,
     CLOSE_SHUTDOWN, CLOSE_STOPPED, CLOSE_TAKEN_OVER,
 };
@@ -44,7 +44,11 @@ pub fn close_text(code: u32) -> &'static str {
         CLOSE_STOPPED => tr("对方关闭了软件", "Remote PC closed the app"),
         CLOSE_DENIED => tr("对方拒绝了", "Connection was denied"),
         CLOSE_NO_ANSWER => tr("对方没有确认", "No response on remote PC"),
-        CLOSE_LOCKED => tr("对方锁屏了", "Remote PC is locked"),
+        CLOSE_AUTO_ACCEPT_REQUIRED => tr(
+            "对方尚未授权本机。请在被控端的设备菜单中为本机开启「连入免确认」，仅向信任的设备授权",
+            "On the remote PC, enable Auto-accept for this computer in its device menu. Only grant access to trusted devices.",
+        ),
+        CLOSE_LOCKED => tr("对方已锁屏或无法确认桌面已解锁", "Remote desktop is locked or its unlock state is unavailable"),
         CLOSE_NO_DIRECT => tr(
             "无法直连，且公共节点不中转桌面音视频（可配置自建中转）",
             "No direct path available; public nodes don't relay desktop video or audio (add a private relay)",

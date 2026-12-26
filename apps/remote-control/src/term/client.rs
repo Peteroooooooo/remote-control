@@ -320,6 +320,10 @@ async fn open_pooled(
                     "Waiting for the remote user to click \"Allow Control\" in the popup...",
                 )
             ),
+            Ok(Some((super::protocol::PROXY_REJECTED, bytes))) => {
+                let code = u32::from_be_bytes(bytes.try_into().map_err(|_| anyhow!("invalid node close code"))?);
+                bail!("{}", net::close_text(code));
+            }
             // The lobby reports a failed dial with ERROR before any host
             // response. An activation failure from a capable host is final.
             Ok(Some((ERROR, _))) if open.what == What::WslSsh && !framed_ssh => return Ok(None),
@@ -653,6 +657,28 @@ mod tests {
         let id = iroh::SecretKey::generate().public();
         let open = Open::basic(What::KvmInput, String::new(), String::new());
         assert!(try_connect_pooled(id, &open).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn pooled_ssh_refusal_preserves_grant_reason_without_redial() -> Result<()> {
+        use tokio::{io::AsyncReadExt, net::{TcpListener, TcpStream}};
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let id = iroh::SecretKey::generate().public();
+        let open = Open::basic(What::WslSsh, String::new(), String::new());
+        assert_ne!(net::close_text(net::CLOSE_AUTO_ACCEPT_REQUIRED), net::close_text(net::CLOSE_LOCKED));
+        for code in [net::CLOSE_AUTO_ACCEPT_REQUIRED, net::CLOSE_LOCKED, net::CLOSE_NOT_MET] {
+            let stream = TcpStream::connect(listener.local_addr()?).await?;
+            let (mut peer, _) = listener.accept().await?;
+            let lobby = async {
+                peer.read_exact(&mut [0; 64]).await?;
+                assert!(matches!(read_frame_io(&mut peer).await?, Some((OPEN, _))));
+                write_frame_io(&mut peer, super::super::protocol::PROXY_REJECTED, &code.to_be_bytes()).await
+            };
+            let (result, served) = tokio::join!(open_pooled(stream, &[1; 32], id, &open), lobby);
+            served?;
+            assert_eq!(result.err().unwrap().to_string(), net::close_text(code));
+        }
+        Ok(())
     }
 
     #[tokio::test]

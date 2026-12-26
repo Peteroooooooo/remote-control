@@ -1053,7 +1053,7 @@ async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, 
     open.proof.clear();
 
     let lease = term_lease(&sh, target, &open);
-    let (conn, mut q_send, mut q_recv) = match open_pooled_term_stream(&sh, target, &lease).await {
+    let (mut conn, mut q_send, mut q_recv) = match open_pooled_term_stream(&sh, target, &lease).await {
         Ok(x) => x,
         Err(e) => {
             let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e:#}").as_bytes()).await;
@@ -1070,6 +1070,7 @@ async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, 
                     let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e2:#}").as_bytes()).await;
                     return Ok(());
                 }
+                conn = c2;
                 q_send = s2;
                 q_recv = r2;
             }
@@ -1090,10 +1091,19 @@ async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, 
         let _ = q_send.finish();
     };
     let down = async move {
+        let mut admitting = true;
         while let Ok(Some((k, p))) = term::read_frame(&mut q_recv).await {
+            admitting &= !matches!(k, term::protocol::READY | term::ERROR);
             if term::write_frame_io(&mut tcp_w, k, &p).await.is_err() {
-                break;
+                return;
             }
+        }
+        if admitting
+            && let Some(iroh::endpoint::ConnectionError::ApplicationClosed(close)) = conn.close_reason()
+            && let Ok(code) = u32::try_from(close.error_code.into_inner())
+            && code != 0
+        {
+            let _ = term::write_frame_io(&mut tcp_w, term::protocol::PROXY_REJECTED, &code.to_be_bytes()).await;
         }
         let _ = tokio::io::AsyncWriteExt::shutdown(&mut tcp_w).await;
     };
@@ -1375,7 +1385,7 @@ async fn background_streams_share_transport_without_blocking_desktop_and_revoke_
         st.settings.lock_control = true;
         st.store.add(id).auto_accept = false;
     }
-    assert!(matches!(admit_background(&node.sh, id, &incoming).await, Err(net::CLOSE_LOCKED)));
+    assert!(matches!(admit_background(&node.sh, id, &incoming).await, Err(net::CLOSE_AUTO_ACCEPT_REQUIRED)));
     node.sh.st.lock().unwrap().store.get_mut(&id).unwrap().auto_accept = true;
     let active = Arc::new(std::sync::atomic::AtomicUsize::new(2));
     let mut guards = Vec::new();
@@ -1447,7 +1457,7 @@ async fn kvm_requires_a_saved_grant_and_never_takes_the_desktop_slot() -> Result
         st.settings.lock_control = true;
         st.store.add(id).auto_accept = false;
     }
-    assert!(matches!(admit_kvm(&node.sh, id, &incoming), Err(net::CLOSE_LOCKED)));
+    assert!(matches!(admit_kvm(&node.sh, id, &incoming), Err(net::CLOSE_AUTO_ACCEPT_REQUIRED)));
     node.sh.st.lock().unwrap().store.get_mut(&id).unwrap().auto_accept = true;
     let guard = admit_kvm(&node.sh, id, &incoming).unwrap();
     assert!(matches!(admit_kvm(&node.sh, id, &incoming), Err(net::CLOSE_BUSY)));
@@ -1719,7 +1729,7 @@ pub(super) fn check_access(
     match access {
         Access::Shell | Access::Command | Access::AdminWrite => {
             let saved = st.store.get(device).ok_or(net::CLOSE_NOT_MET)?;
-            if !saved.auto_accept { return Err(net::CLOSE_LOCKED); }
+            if !saved.auto_accept { return Err(net::CLOSE_AUTO_ACCEPT_REQUIRED); }
         }
         #[cfg(linux_desktop)]
         Access::Desktop => return st.store.get(device).map(|_| ()).ok_or(net::CLOSE_NOT_MET),

@@ -1837,7 +1837,7 @@ fn terminal_and_admin_writes_require_current_owner_and_lock_policy() -> Result<(
                 assert_eq!(check_access(&st, &id(96), Access::Desktop, || false), Err(net::CLOSE_NOT_MET));
             }
             for access in [Access::Shell, Access::Command, Access::AdminWrite] {
-                assert_eq!(check_access(&st, &paired, access, || true), Err(net::CLOSE_LOCKED));
+                assert_eq!(check_access(&st, &paired, access, || true), Err(net::CLOSE_AUTO_ACCEPT_REQUIRED));
                 assert_eq!(check_access(&st, &removed, access, || true), Err(net::CLOSE_NOT_MET));
                 assert_eq!(check_access(&st, &id(96), access, || true), Err(net::CLOSE_NOT_MET));
                 assert_eq!(check_access(&st, &allowed, access, || false).is_ok(), lock_control);
@@ -1848,7 +1848,7 @@ fn terminal_and_admin_writes_require_current_owner_and_lock_policy() -> Result<(
                     assert_eq!(check_access(&st, &allowed, access, headless), Ok(()));
                 }
                 st.store.get_mut(&allowed).unwrap().auto_accept = false;
-                assert_eq!(check_access(&st, &allowed, access, || true), Err(net::CLOSE_LOCKED));
+                assert_eq!(check_access(&st, &allowed, access, || true), Err(net::CLOSE_AUTO_ACCEPT_REQUIRED));
                 st.store.get_mut(&allowed).unwrap().auto_accept = true;
             }
         }

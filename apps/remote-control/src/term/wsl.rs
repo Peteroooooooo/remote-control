@@ -138,10 +138,19 @@ pub(crate) async fn listener(
     let tunnel = Arc::new(Tunnel { source, ..Default::default() });
     // The JoinSet owns all bridges. A stop or reconfiguration drops the
     // listener, every accepted socket, and the old transport pool together.
-    let mut bridges = tokio::task::JoinSet::new();
+    let mut bridges = tokio::task::JoinSet::<Result<()>>::new();
     loop {
         tokio::select! {
-            Some(_) = bridges.join_next() => {}
+            Some(done) = bridges.join_next() => {
+                let result = done.unwrap_or_else(|e| Err(e.into()));
+                if let Err(e) = &result {
+                    eprintln!("WSL SSH: {e:#}");
+                }
+                #[cfg(win_mac_desktop)]
+                if let Some(listening) = &_listening {
+                    listening.report(&result);
+                }
+            }
             incoming = listener.accept(), if bridges.len() < 16 => {
                 let (socket, _) = incoming?;
                 socket.set_nodelay(true)?;
@@ -149,9 +158,7 @@ pub(crate) async fn listener(
                 let key = key.to_owned();
                 bridges.spawn(async move {
                     let (read, write) = socket.into_split();
-                    if let Err(e) = proxy(id, Some(&tunnel), read, write, &key).await {
-                        eprintln!("WSL SSH: {e:#}");
-                    }
+                    proxy(id, Some(&tunnel), read, write, &key).await
                 });
             }
         }
@@ -372,7 +379,10 @@ struct Host {
 impl Host {
     fn new(key: &std::path::Path, service: bool) -> Result<Self> {
         let cfg = crate::rcy::Config::load(key)?;
-        ensure!(cfg.wsl_ssh_enabled, "WSL SSH disabled");
+        ensure!(cfg.wsl_ssh_enabled, crate::i18n::tr(
+            "被控端未启用 WSL SSH，请在被控端允许 WSL SSH 连接",
+            "WSL SSH is disabled. Enable incoming WSL SSH connections on the remote PC.",
+        ));
         let logon = service.then(crate::term_proc::console_logon).transpose()?;
         Ok(Self { key: key.to_owned(), cfg, logon })
     }

@@ -33,6 +33,9 @@ pub const DIR: u8 = 32;
 pub const END: u8 = 33;
 pub const ERROR: u8 = 34;
 pub const DONE: u8 = 35;
+/// Local node -> CLI only. A remote QUIC close during admission, as a BE u32.
+/// Distinct from an ERROR dialing a stale route, which may allow a direct retry.
+pub(crate) const PROXY_REJECTED: u8 = 36;
 
 /// `READY` payload sent by v2 hosts (v1 hosts send an empty payload).
 pub const READY_V2: &[u8] = b"v2";

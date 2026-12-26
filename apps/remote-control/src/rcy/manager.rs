@@ -59,6 +59,11 @@ pub(crate) fn retry_ssh() { RETRY_SSH.notify_one(); }
 pub(crate) struct Listening;
 
 impl Listening {
+    // Only the listener that owns these tasks may publish their result.
+    pub(crate) fn report(&self, result: &Result<()>) {
+        error(1, result.as_ref().err().map(|e| format!("WSL SSH: {e:#}")).unwrap_or_default());
+    }
+
     pub(crate) fn enter(addr: SocketAddr) -> Self {
         CONTROLS.lock().unwrap().get_or_insert_with(Default::default).listening = Some(addr);
         error(1, String::new());

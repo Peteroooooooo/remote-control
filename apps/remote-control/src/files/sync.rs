@@ -1260,7 +1260,7 @@ fn retryable(error: &anyhow::Error) -> bool {
     }
     let reason = error.to_string();
     !permanent_rejection(&reason)
-        && ![crate::net::CLOSE_NOT_MET, crate::net::CLOSE_DENIED]
+        && ![crate::net::CLOSE_AUTO_ACCEPT_REQUIRED, crate::net::CLOSE_NOT_MET, crate::net::CLOSE_DENIED]
             .into_iter()
             .any(|code| reason == crate::net::close_text(code))
 }

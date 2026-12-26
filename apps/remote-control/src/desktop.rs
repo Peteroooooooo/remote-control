@@ -40,9 +40,13 @@ thread_local! {
 
 /// Opens the input desktop; the caller closes the handle.
 fn open_input(require_name: bool) -> windows::core::Result<(HDESK, String)> {
+    // GENERIC_ALL: capture and SendInput both need full access.
+    open_input_with_access(require_name, DESKTOP_ACCESS_FLAGS(0x1000_0000))
+}
+
+fn open_input_with_access(require_name: bool, access: DESKTOP_ACCESS_FLAGS) -> windows::core::Result<(HDESK, String)> {
     unsafe {
-        // GENERIC_ALL: capture and SendInput both need full access.
-        let d = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_ACCESS_FLAGS(0x1000_0000))?;
+        let d = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, access)?;
         let mut buf = [0u16; 64];
         let mut need = 0u32;
         if let Err(e) = GetUserObjectInformationW(
@@ -139,7 +143,10 @@ pub fn user_desktop_shown() -> bool {
     if locked == Some(true) {
         return false;
     }
-    let name = match open_input(false) {
+    // Reading UOI_NAME does not require capture, hook or injection rights.
+    // A restricted desktop ACL can deny GENERIC_ALL even while unlocked.
+    use windows::Win32::System::StationsAndDesktops::DESKTOP_READOBJECTS;
+    let name = match open_input_with_access(true, DESKTOP_READOBJECTS) {
         Ok((d, name)) => {
             unsafe {
                 let _ = CloseDesktop(d);
