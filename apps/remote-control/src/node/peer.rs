@@ -29,6 +29,35 @@ const PATH_LOG_WAIT: Duration = Duration::from_secs(1);
 /// self-hosted relay.
 const RELAY_UPGRADE_COOLDOWN: Duration = Duration::from_secs(20);
 
+// Both sides can have a welcomed Meet at the same time. A newer hello on
+// the public rendezvous connection must not displace a usable desktop path.
+fn route_priority(path: PathKind) -> u8 {
+    match path {
+        PathKind::Direct => 3,
+        PathKind::Relay => 2,
+        PathKind::Public => 1,
+        PathKind::None => 0,
+    }
+}
+
+fn direct_retry_due(since: Instant, last: Option<Instant>, now: Instant) -> bool {
+    now.saturating_duration_since(since) >= Duration::from_secs(3)
+        && last.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(30))
+}
+
+#[test]
+fn public_meet_yields_to_desktop_routes_and_limits_retries() {
+    assert!(route_priority(PathKind::Direct) > route_priority(PathKind::Relay));
+    assert!(route_priority(PathKind::Relay) > route_priority(PathKind::Public));
+    assert!(route_priority(PathKind::Public) > route_priority(PathKind::None));
+    let start = Instant::now();
+    let retry = start + Duration::from_secs(3);
+    assert!(!direct_retry_due(start, None, start));
+    assert!(direct_retry_due(start, None, retry));
+    assert!(!direct_retry_due(start, Some(retry), retry + Duration::from_secs(5)));
+    assert!(direct_retry_due(start, Some(retry), retry + Duration::from_secs(30)));
+}
+
 impl Peer {
     pub(super) fn new() -> Peer {
         Peer {
@@ -46,6 +75,7 @@ impl Peer {
             rtt_filter: MeetRtt::default(),
             since: None,
             public_since: None,
+            last_direct_retry: None,
             conn: None,
             wake: Arc::new(Notify::new()),
             running: false,
@@ -63,6 +93,26 @@ impl Peer {
             last_relay_upgrade: None,
             last_lan_upgrade: None,
         }
+    }
+
+    /// Called only after a successful Meet exchange. Keep ties stable so
+    /// alternating inbound and outbound hellos don't restart the RTT filter.
+    pub(super) fn consider_meet(&mut self, candidate: &Connection) -> bool {
+        if candidate.close_reason().is_some() { return false; }
+        if let Some(current) = &self.conn {
+            if current.stable_id() == candidate.stable_id() { return false; }
+            if current.close_reason().is_none()
+                && route_priority(net::selected_path_kind_rtt(current).0)
+                    >= route_priority(net::selected_path_kind_rtt(candidate).0)
+            {
+                return false;
+            }
+        }
+        self.conn = Some(candidate.clone());
+        self.rtt_filter.reset();
+        self.public_since = None;
+        self.since = Some(Instant::now());
+        true
     }
 
     pub(super) fn on_lan(&self) -> bool {
@@ -694,7 +744,24 @@ async fn talk(sh: &Arc<Shared>, id: EndpointId, conn: &mut Connection, wake: &No
                     let (every, upgrade) = {
                         let mut st = sh.st.lock().unwrap();
                         if !sh.wanted(&st, &id) { return false; }
+                        let Some(p) = st.peers.get_mut(&id).filter(|p| p.redial == redial) else { return false };
+                        p.consider_meet(conn);
                         sh.path_status(&mut st, &id);
+                        // LAN discovery can be off. Re-offer only the current
+                        // dial plan to iroh's live client, without interrupting
+                        // the public Meet or touching any active session.
+                        let now = Instant::now();
+                        let p = st.peers.get_mut(&id).unwrap();
+                        if p.conn.as_ref().is_some_and(|c| c.stable_id() == conn.stable_id())
+                            && p.public_since.is_some_and(|t| direct_retry_due(t, p.last_direct_retry, now))
+                        {
+                            p.last_direct_retry = Some(now);
+                            let (addresses, _) = sh.dial_plan(&st, &id, 0);
+                            let ep = sh.ep();
+                            for addr in addresses.into_iter().take(8) {
+                                ep.try_direct_addr(id, addr);
+                            }
+                        }
                         let relays = st.peers.get(&id).and_then(|p| their_relay(p, st.store.get(&id)));
                         let upgrade = relays.filter(|_| st.peers.get_mut(&id).is_some_and(|p| {
                             let elapsed = p.public_since.map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
@@ -918,11 +985,7 @@ async fn watch_incoming(sh: Arc<Shared>, conn: Connection) {
                 break;
             }
             if let Some(p) = st.peers.get_mut(&from) {
-                if conn.close_reason().is_none() && p.conn.as_ref().is_none_or(|c| c.close_reason().is_some()) {
-                    p.conn = Some(conn.clone());
-                    p.rtt_filter.reset();
-                    p.public_since = None;
-                    p.since = Some(Instant::now());
+                if p.consider_meet(&conn) {
                     path_logged = false;
                 }
                 if mine(p) && !path_logged {

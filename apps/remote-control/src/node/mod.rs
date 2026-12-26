@@ -146,6 +146,8 @@ struct Peer {
     since: Option<Instant>,
     /// The current uninterrupted public-only stretch, not the connection's age.
     public_since: Option<Instant>,
+    /// Last direct retry on a public-only Meet. Periodic hellos must not reset this.
+    last_direct_retry: Option<Instant>,
     conn: Option<Connection>,
     wake: Arc<Notify>,
     running: bool,

@@ -99,7 +99,10 @@ pub(super) fn sub_line(d: &Dev, session: Option<SessionInfo>) -> (String, Color3
             // A missing selected path or zero sample means no RTT is available yet.
             let online = tr("在线", "Online");
             let link = tr("设备连接", "Device link");
-            let label = if matches!(path, PathKind::None) {
+            let label = if path == PathKind::Public {
+                // Public rendezvous RTT is not a desktop latency sample.
+                format!("{online}{way}{ver}")
+            } else if matches!(path, PathKind::None) {
                 format!("{online} · {}{ver}", tr("设备连接路径待确认", "Device link: path pending"))
             } else if !rtt_ms.is_finite() || rtt_ms <= 0.0 {
                 format!("{online} · {}{way}{ver}", tr("设备连接延迟待测", "Device link: latency pending"))
@@ -112,7 +115,7 @@ pub(super) fn sub_line(d: &Dev, session: Option<SessionInfo>) -> (String, Color3
         }
         Status::Checking => (tr("正在连接…", "Connecting…").into(), pal().text3, true),
         Status::Offline => (tr("离线", "Offline").into(), pal().text3, false),
-        Status::Unreachable => (tr("无法连接", "Unable to connect").into(), pal().amber_text, false),
+        Status::Unreachable => (tr("在线 · 暂无桌面通路", "Online · No desktop route yet").into(), pal().amber_text, false),
         Status::Refused(r) => (meet::refusal_text(r).into(), pal().amber_text, false),
     };
     (format!("{s}{via}"), color, busy)

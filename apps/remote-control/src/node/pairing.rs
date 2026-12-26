@@ -500,12 +500,7 @@ impl Shared {
             if !version.is_empty() {
                 p.version = version;
             }
-            if p.conn.as_ref().is_none_or(|c| c.stable_id() != conn.stable_id()) {
-                p.conn = Some(conn.clone());
-                p.rtt_filter.reset();
-                p.public_since = None;
-                p.since = Some(Instant::now());
-            }
+            p.consider_meet(conn);
         }
         match sent {
             meet::EVENT_REMEMBER => {
