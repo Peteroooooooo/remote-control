@@ -32,8 +32,10 @@ def update(name, source, ref, pins):
     # Refuse a wrong repository, an incomplete history, and local modifications.
     pin = pins[name]
     prefix = f"plugins/{name}"
-    git("diff", "--quiet", "HEAD", "--", prefix, "plugins/lock.json")
-    check(name, pin)
+    git("diff", "--quiet", "HEAD", "--", prefix)
+    git("diff", "--quiet", "--", "plugins/lock.json")
+    for sibling in NAMES:
+        check(sibling, pins[sibling])
     if rev(source, pin["commit"], "tree") != pin["tree"]:
         raise SystemExit("Previous plugin tree does not match lock.json")
     new = rev(source, ref, "commit")
