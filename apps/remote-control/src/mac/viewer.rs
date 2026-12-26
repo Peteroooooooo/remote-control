@@ -18,6 +18,8 @@ use std::{
     },
 };
 
+#[path = "viewer_system_keys.rs"]
+mod system_keys;
 #[path = "session_menu.rs"]
 mod session_menu;
 use session_menu::{Action, Row};
@@ -32,10 +34,11 @@ use objc2::{
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSControlStateValueOff, NSControlStateValueOn, NSCursor,
     NSEvent, NSEventMask, NSEventModifierFlags, NSImage, NSMenu, NSMenuItem, NSMenuItemValidation, NSResponder,
-    NSScreen, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSApplicationPresentationOptions,
-    NSAlert, NSMenuDelegate, NSMenuToolbarItem, NSToolbar, NSToolbarDelegate, NSToolbarDisplayMode,
+    NSScreen, NSTextInputClient, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSApplicationPresentationOptions,
+    NSAlert, NSColor, NSFont, NSTextAlignment, NSTextField, NSMenuDelegate, NSMenuToolbarItem, NSToolbar, NSToolbarDelegate, NSToolbarDisplayMode,
     NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem, NSToolbarItemIdentifier, NSWindowToolbarStyle,
 };
+use objc2_foundation::{NSAttributedString, NSNotFound, NSRange};
 use objc2_foundation::{NSArray, NSDate, NSDefaultRunLoopMode, NSNotification, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::{CALayer, CATransaction, kCAGravityResizeAspect};
 
@@ -233,8 +236,11 @@ static PROFILE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 static INPUT_RELEASED: AtomicBool = AtomicBool::new(false);
 static MINIMIZE_LOCAL: AtomicBool = AtomicBool::new(false);
 
-/// `Settings::cmd_as_ctrl`, and the settings file it is kept in.
+// Viewer-local overrides are reset when the lobby reloads the saved defaults.
+static LOCAL_IME: AtomicBool = AtomicBool::new(false);
+static CAPTURE_SYSTEM_KEYS: AtomicBool = AtomicBool::new(false);
 static SMART_KEYS: AtomicBool = AtomicBool::new(false);
+/// `Settings::cmd_as_ctrl`, and the settings file it is kept in.
 static CMD_AS_CTRL: AtomicBool = AtomicBool::new(false);
 static SETTINGS: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
@@ -248,7 +254,11 @@ pub fn init_keys(key: &std::path::Path) {
 fn reload_hotkeys() {
     let Some(path) = SETTINGS.get() else { return };
     match crate::rcy::Config::load(path) {
-        Ok(cfg) => SMART_KEYS.store(cfg.smart_mac_keys, Ordering::Release),
+        Ok(cfg) => {
+            SMART_KEYS.store(cfg.smart_mac_keys, Ordering::Release);
+            LOCAL_IME.store(cfg.mac_local_ime, Ordering::Release);
+            CAPTURE_SYSTEM_KEYS.store(cfg.capture_system_keys, Ordering::Release);
+        }
         Err(e) => log!("rcY shortcuts: {e:#}"),
     }
     match crate::store::Settings::try_load(path) {
@@ -308,6 +318,7 @@ fn pointer_chord() {
 }
 
 fn reset_keys() {
+    system_keys::reset();
     SMART_MAPPER.with_borrow_mut(|mapper| mapper.reset(emit_scan));
     ROUTER.with_borrow_mut(|router| {
         router.clear();
@@ -316,6 +327,8 @@ fn reset_keys() {
 }
 
 fn release_all() {
+    let view = UI.with(|slot| slot.try_borrow().ok().and_then(|ui| ui.as_ref().map(|u| u.view.clone())));
+    if let Some(view) = view { view.cancel_marked(); }
     reset_keys();
     window::send_input(Msg::ReleaseAll);
 }
@@ -455,6 +468,76 @@ fn drop_notice(message: String, done: bool) {
     refresh_chrome();
 }
 
+fn status_notice(message: String) {
+    // Refocusing a full-screen viewer can trigger a permission reminder.
+    // Do not let its expiry erase a transfer that is still running.
+    if DROP_NOTICE.lock().unwrap().as_ref().is_some_and(|(_, end)| end.is_none()) {
+        log!("rcY: {message}");
+    } else {
+        drop_notice(message, true);
+    }
+}
+
+define_class!(
+    // Keep the HUD in the picture's view hierarchy in native full screen.
+    // The whole subtree is transparent to pointer and drag targeting.
+    #[unsafe(super(NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "RcViewerNotice"]
+    struct NoticeView;
+
+    unsafe impl NSObjectProtocol for NoticeView {}
+
+    impl NoticeView {
+        #[unsafe(method_id(hitTest:))]
+        fn hit_test(&self, _point: NSPoint) -> Option<Retained<NSView>> {
+            None
+        }
+    }
+);
+
+struct Notice {
+    view: Retained<NoticeView>,
+    label: Retained<NSTextField>,
+}
+
+impl Notice {
+    fn new(mtm: MainThreadMarker, parent: &PictureView) -> Self {
+        let this = NoticeView::alloc(mtm).set_ivars(());
+        let view: Retained<NoticeView> = unsafe { msg_send![super(this), initWithFrame: NSRect::default()] };
+        view.setHidden(true);
+        view.setWantsLayer(true);
+        if let Some(layer) = view.layer() {
+            let color = objc2_core_graphics::CGColor::new_generic_gray(0.09, 0.9);
+            layer.setBackgroundColor(Some(&color));
+            layer.setCornerRadius(10.0);
+        }
+        let label = NSTextField::wrappingLabelWithString(&NSString::from_str(""), mtm);
+        label.setAlignment(NSTextAlignment::Center);
+        label.setTextColor(Some(&NSColor::whiteColor()));
+        label.setFont(Some(&NSFont::systemFontOfSize(15.0)));
+        label.setMaximumNumberOfLines(3);
+        label.setSelectable(false);
+        view.addSubview(&label);
+        parent.addSubview(&view);
+        Self { view, label }
+    }
+
+    fn update(&self, size: NSSize, text: &str, top: f64) {
+        if text.is_empty() { self.view.setHidden(true); return; }
+        self.label.setStringValue(&NSString::from_str(text));
+        let width = (size.width - 64.0).clamp(1.0, 640.0);
+        self.label.setPreferredMaxLayoutWidth(width);
+        let fitted = self.label.sizeThatFits(NSSize::new(width, 72.0));
+        let w = fitted.width.ceil().min(width);
+        let h = fitted.height.ceil().clamp(20.0, 72.0);
+        self.label.setFrame(NSRect::new(NSPoint::new(16.0, 10.0), NSSize::new(w, h)));
+        let origin = NSPoint::new((size.width - w - 32.0) * 0.5, top);
+        self.view.setFrame(NSRect::new(origin, NSSize::new(w + 32.0, h + 20.0)));
+        self.view.setHidden(false);
+    }
+}
+
 fn accept_drop(sender: &AnyObject) -> bool {
     let Some(peer) = DROP_PEER.get() else { return false };
     let pb: Retained<objc2_app_kit::NSPasteboard> = unsafe { msg_send![sender, draggingPasteboard] };
@@ -464,7 +547,8 @@ fn accept_drop(sender: &AnyObject) -> bool {
         if let Some(text) = item.stringForType(&NSString::from_str("public.file-url"))
             && let Some(url) = objc2_foundation::NSURL::URLWithString(&text)
             && url.isFileURL()
-            && let Some(path) = url.path()
+            && let Some(resolved) = url.filePathURL()
+            && let Some(path) = resolved.path()
         {
             paths.push(std::path::PathBuf::from(path.to_string()));
         }
@@ -477,7 +561,7 @@ fn accept_drop(sender: &AnyObject) -> bool {
             if let Some(text) = report.copy && let Err(e) = crate::clipboard::copy_upload_path(text) {
                 report.message.push_str(&format!(" · {e:#}"));
             }
-            drop_notice(report.message, true);
+            drop_notice(report.message, report.done);
         });
     }) {
         Ok(()) => true,
@@ -488,6 +572,129 @@ fn accept_drop(sender: &AnyObject) -> bool {
     }
 }
 
+// AppKit offsets are UTF-16 units. The only local document is the current
+// composition. Committed text belongs to the host, never to this buffer.
+#[derive(Default)]
+struct Composition {
+    marked: RefCell<String>,
+    selection: Cell<NSRange>,
+    command: Cell<bool>,
+    handled: Cell<bool>,
+    discarding: Cell<bool>,
+}
+
+impl Composition {
+    // NSNotFound replaces the entire preedit. An explicit range can only
+    // address our local buffer. Reject edits that split a surrogate pair.
+    fn replacing(&self, text: String, range: NSRange) -> Option<(String, usize)> {
+        if range.location == NSNotFound as usize {
+            return Some((text, 0));
+        }
+        let end = range.location.checked_add(range.length)?;
+        let units = self.marked.borrow().encode_utf16().collect::<Vec<_>>();
+        let mut result = String::from_utf16(units.get(..range.location)?).ok()?;
+        result.push_str(&text);
+        result.push_str(&String::from_utf16(units.get(end..)?).ok()?);
+        Some((result, range.location))
+    }
+
+    fn update_marked(&self, text: String, selected: NSRange, replacement: NSRange) {
+        let len = text.encode_utf16().count();
+        let Some((merged, offset)) = self.replacing(text, replacement) else { return };
+        // AppKit reports the selection relative to the supplied string.
+        let start = selected.location.min(len);
+        self.set(merged, NSRange::new(offset + start, selected.length.min(len - start)));
+    }
+
+    fn set(&self, text: String, selection: NSRange) {
+        let len = text.encode_utf16().count();
+        let start = selection.location.min(len);
+        self.selection.set(NSRange::new(start, selection.length.min(len - start)));
+        self.marked.replace(text);
+        refresh_chrome();
+    }
+
+    fn range(&self) -> NSRange {
+        let len = self.marked.borrow().encode_utf16().count();
+        NSRange::new(if len == 0 { NSNotFound as usize } else { 0 }, len)
+    }
+}
+
+fn marked_substring(text: &str, range: NSRange) -> Option<(String, NSRange)> {
+    let units = text.encode_utf16().collect::<Vec<_>>();
+    let end = range.location.saturating_add(range.length).min(units.len());
+    if range.location >= end { return None; }
+    let value = String::from_utf16(&units[range.location..end]).ok()?;
+    Some((value, NSRange::new(range.location, end - range.location)))
+}
+
+fn ime_text(value: &AnyObject) -> Option<String> {
+    if let Some(string) = value.downcast_ref::<NSString>() { return Some(string.to_string()); }
+    value.downcast_ref::<NSAttributedString>().map(|s| s.string().to_string())
+}
+
+fn ime_top(size: NSSize) -> f64 {
+    (size.height * 0.65).min((size.height - 100.0).max(0.0))
+}
+
+fn compose_key(key: u16, mods: Mods, marked: bool) -> bool {
+    if mods.ctrl || mods.win || mods.alt { return false; }
+    // Candidate navigation, Return, Escape, Tab and Delete stay physical
+    // outside composition. The keypad and JIS punctuation are printable.
+    marked || matches!(key, 0x00..=0x23 | 0x25..=0x2f | 0x31 | 0x32 |
+        0x41 | 0x43 | 0x45 | 0x4b | 0x4e | 0x51..=0x59 | 0x5b..=0x5f)
+}
+
+fn release_chord(key: u16, mods: Mods) -> bool {
+    key == 0x35 && mods.ctrl && mods.win && !mods.alt && !mods.shift
+}
+
+#[test]
+fn ime_keeps_navigation_local_only_during_composition() {
+    let plain = Mods::default();
+    assert!(compose_key(0, plain, false));
+    for key in [0x24, 0x30, 0x33, 0x35, 0x7b, 0x7e] {
+        assert!(!compose_key(key, plain, false));
+        assert!(compose_key(key, plain, true));
+    }
+    for mods in [Mods { ctrl: true, ..plain }, Mods { win: true, ..plain }, Mods { alt: true, ..plain }] {
+        assert!(!compose_key(0x08, mods, true));
+    }
+    assert!(release_chord(0x35, Mods { win: true, ctrl: true, ..plain }));
+    assert!(!release_chord(0x35, plain));
+}
+
+#[test]
+fn ime_ranges_use_utf16_and_clamp_the_selection() {
+    let ime = Composition::default();
+    assert_eq!(ime.range().location, NSNotFound as usize);
+    ime.set("中🙂".into(), NSRange::new(1, usize::MAX));
+    assert_eq!(ime.range(), NSRange::new(0, 3));
+    assert_eq!(ime.selection.get(), NSRange::new(1, 2));
+    assert_eq!(marked_substring(&ime.marked.borrow(), NSRange::new(1, 9)), Some(("🙂".into(), NSRange::new(1, 2))));
+    assert!(marked_substring(&ime.marked.borrow(), NSRange::new(1, 1)).is_none());
+    ime.set(String::new(), NSRange::default());
+    assert!(ime.range().is_empty());
+}
+
+#[test]
+fn ime_partial_replacements_preserve_utf16_prefix_and_suffix() {
+    let ime = Composition::default();
+    let whole = NSRange::new(NSNotFound as usize, 0);
+    ime.set("甲🙂乙".into(), NSRange::default());
+    for invalid in [NSRange::new(2, 0), NSRange::new(1, 1), NSRange::new(4, 1), NSRange::new(1, usize::MAX)] {
+        ime.update_marked("X".into(), NSRange::default(), invalid);
+        assert_eq!(&*ime.marked.borrow(), "甲🙂乙");
+        assert!(ime.replacing("X".into(), invalid).is_none());
+    }
+    ime.update_marked("中文".into(), NSRange::new(1, 1), NSRange::new(1, 2));
+    assert_eq!(&*ime.marked.borrow(), "甲中文乙");
+    assert_eq!(ime.selection.get(), NSRange::new(2, 1));
+    assert_eq!(ime.replacing("字".into(), NSRange::new(2, 1)).unwrap().0, "甲中字乙");
+    assert_eq!(ime.replacing("!".into(), NSRange::new(4, 0)).unwrap().0, "甲中文乙!");
+    assert_eq!(ime.replacing("替换".into(), whole).unwrap().0, "替换");
+}
+
 // ---- the picture view
 
 define_class!(
@@ -495,9 +702,89 @@ define_class!(
     #[unsafe(super(NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "RcPictureView"]
+    #[ivars = Composition]
     struct PictureView;
 
     unsafe impl NSObjectProtocol for PictureView {}
+
+    unsafe impl NSTextInputClient for PictureView {
+        #[unsafe(method(insertText:replacementRange:))]
+        fn insert_text(&self, value: &AnyObject, replacement: NSRange) {
+            if !self.ime_active() { return; }
+            let Some(text) = ime_text(value) else { return };
+            self.ivars().handled.set(true);
+            let Some((text, _)) = self.ivars().replacing(text, replacement) else { return };
+            self.clear_marked();
+            // TextInput uses a u16 byte length. Split long dictation without
+            // truncating an emoji or other multi-byte character at the cut.
+            let mut rest = text.as_str();
+            while !rest.is_empty() {
+                let n = rest.floor_char_boundary(u16::MAX as usize);
+                window::send_input(Msg::TextInput { text: rest[..n].to_owned() });
+                rest = &rest[n..];
+            }
+        }
+
+        #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
+        fn set_marked_text(&self, value: &AnyObject, selected: NSRange, replacement: NSRange) {
+            if self.ime_active() && let Some(text) = ime_text(value) {
+                self.ivars().handled.set(true);
+                self.ivars().update_marked(text, selected, replacement);
+            }
+        }
+
+        #[unsafe(method(unmarkText))]
+        fn unmark_text(&self) {
+            self.clear_marked();
+        }
+
+        #[unsafe(method(hasMarkedText))]
+        fn has_marked_text(&self) -> bool {
+            !self.ivars().marked.borrow().is_empty()
+        }
+
+        #[unsafe(method(markedRange))]
+        fn marked_range(&self) -> NSRange {
+            self.ivars().range()
+        }
+
+        #[unsafe(method(selectedRange))]
+        fn selected_range(&self) -> NSRange {
+            self.ivars().selection.get()
+        }
+
+        #[unsafe(method_id(validAttributesForMarkedText))]
+        fn valid_attributes(&self) -> Retained<NSArray<NSString>> {
+            NSArray::new()
+        }
+
+        #[unsafe(method_id(attributedSubstringForProposedRange:actualRange:))]
+        fn attributed_substring(&self, range: NSRange, actual: *mut NSRange) -> Option<Retained<NSAttributedString>> {
+            let substring = marked_substring(&self.ivars().marked.borrow(), range);
+            substring.map(|(text, used)| {
+                if !actual.is_null() { unsafe { *actual = used; } }
+                NSAttributedString::initWithString(NSAttributedString::alloc(), &NSString::from_str(&text))
+            })
+        }
+
+        #[unsafe(method(firstRectForCharacterRange:actualRange:))]
+        fn first_rect(&self, _range: NSRange, actual: *mut NSRange) -> NSRect {
+            let size = self.bounds().size;
+            let anchor = NSRect::new(NSPoint::new(size.width / 2.0, ime_top(size)), NSSize::new(1.0, 42.0));
+            if !actual.is_null() { unsafe { *actual = self.ivars().selection.get(); } }
+            self.window().map(|w| w.convertRectToScreen(self.convertRect_toView(anchor, None))).unwrap_or_default()
+        }
+
+        #[unsafe(method(characterIndexForPoint:))]
+        fn character_index(&self, _point: NSPoint) -> usize {
+            self.ivars().selection.get().location
+        }
+
+        #[unsafe(method(doCommandBySelector:))]
+        fn ime_command(&self, _selector: Sel) {
+            self.ivars().command.set(true);
+        }
+    }
 
     impl PictureView {
         #[unsafe(method(draggingEntered:))]
@@ -538,7 +825,10 @@ define_class!(
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, ev: &NSEvent) -> bool {
             let mods = local_mods(ev);
-            if (mods.ctrl && mods.win || INPUT_RELEASED.load(Ordering::Acquire)) && custom_shortcut(ev).is_none() {
+            if input_active() && release_chord(ev.keyCode(), mods) {
+                set_released(true);
+                true
+            } else if (mods.ctrl && mods.win || INPUT_RELEASED.load(Ordering::Acquire)) && custom_shortcut(ev).is_none() {
                 SMART_MAPPER.with_borrow_mut(crate::rcy::SmartMacMapper::local_shortcut);
                 false // Leave AppKit menu equivalents available.
             } else {
@@ -553,13 +843,16 @@ define_class!(
             // AppKit may suppress a Command chord's keyUp. End the chord even if
             // this shortcut released input; late repeats must stay local.
             let key = ev.keyCode();
-            let down = modifier_bit(key).map(|bit| (ev.modifierFlags().0 as u64) & bit != 0);
+            let flags = ev.modifierFlags().0 as u64;
+            let down = modifier_bit(key).map(|bit| flags & bit != 0);
             if down == Some(false) {
                 ROUTER.with_borrow_mut(KeyRouter::reset_shortcuts);
             }
             if INPUT_RELEASED.load(Ordering::Acquire) { return; }
             let Some(scan) = key_scan(key) else { return };
-            if key == 0x39 {
+            if matches!(key, 0x36 | 0x37) {
+                system_keys::sync_command(flags, Some(key));
+            } else if key == 0x39 {
                 // Caps Lock: one event per toggle.
                 send_scan(scan, true);
                 send_scan(scan, false);
@@ -672,12 +965,48 @@ define_class!(
 
 impl PictureView {
     fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(());
+        let this = Self::alloc(mtm).set_ivars(Composition::default());
         unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+
+    fn ime_active(&self) -> bool {
+        LOCAL_IME.load(Ordering::Acquire) && !self.ivars().discarding.get()
+            && input_active() && !window::is_closed()
+            && self.window().is_some_and(|win| system_keys::focused(&win, self))
+    }
+
+    fn clear_marked(&self) {
+        if !self.ivars().marked.borrow().is_empty() {
+            self.ivars().set(String::new(), NSRange::default());
+        }
+    }
+
+    fn cancel_marked(&self) {
+        if self.ivars().marked.borrow().is_empty() { return; }
+        self.ivars().discarding.set(true);
+        self.clear_marked();
+        if let Some(context) = self.inputContext() { context.discardMarkedText(); }
+        self.ivars().discarding.set(false);
+    }
+
+    fn compose(&self, ev: &NSEvent) -> bool {
+        if !self.ime_active() || custom_shortcut(ev).is_some() { return false; }
+        let marked = !self.ivars().marked.borrow().is_empty();
+        if !compose_key(ev.keyCode(), local_mods(ev), marked) { return false; }
+        let Some(context) = self.inputContext() else { return false };
+        self.ivars().command.set(false);
+        self.ivars().handled.set(false);
+        let handled = context.handleEvent(ev);
+        marked || self.ivars().handled.get() || (handled && !self.ivars().command.get())
     }
 
     fn key(&self, ev: &NSEvent, down: bool) {
         let key = ev.keyCode();
+        if down && input_active() && release_chord(key, local_mods(ev)) {
+            set_released(true);
+            return;
+        }
+        if down && self.compose(ev) { return; }
         let Some(scan) = key_scan(key) else { return };
         let vk = u32::from(crate::hotkeys::mac::vk(key).unwrap_or(0));
         let mods = local_mods(ev);
@@ -731,6 +1060,7 @@ impl PictureView {
             RESUME_CLICK.set(None);
             if !down { return; }
         }
+        if down { self.cancel_marked(); }
         self.pointer(ev, true);
         window::send_input(Msg::MouseButton { button, down });
     }
@@ -1286,6 +1616,12 @@ define_class!(
             } else if action == Some(sel!(toggleSharp:)) {
                 item.setState(on(crate::quality::choice().sharp));
                 crate::quality::streaming().is_some_and(|(_, s)| s.can444)
+            } else if action == Some(sel!(toggleLocalIme:)) {
+                item.setState(on(LOCAL_IME.load(Ordering::Acquire)));
+                window::input()
+            } else if action == Some(sel!(toggleSystemKeys:)) {
+                item.setState(on(CAPTURE_SYSTEM_KEYS.load(Ordering::Acquire)));
+                window::input()
             } else if action == Some(sel!(toggleSmartKeys:)) {
                 item.setState(on(SMART_KEYS.load(Ordering::Acquire)));
                 window::input() && !crate::quality::host_mac()
@@ -1409,8 +1745,17 @@ define_class!(
             reset_local_cursor();
         }
 
+        #[unsafe(method(windowDidChangeScreen:))]
+        fn window_did_change_screen(&self, _n: &NSNotification) {
+            if let Some(win) = UI.with_borrow(|ui| ui.as_ref().map(|u| u.window.clone())) {
+                crate::quality::follow_window(&win);
+                cursor_changed();
+            }
+        }
+
         #[unsafe(method(windowDidResize:))]
         fn window_did_resize(&self, _n: &NSNotification) {
+            refresh_chrome();
             CURSOR_DIRTY.store(true, Ordering::Relaxed);
         }
     }
@@ -1453,15 +1798,15 @@ define_class!(
                 shortcuts.push_str(&format!("{title}   {key}\n"));
             }
             shortcuts.push_str(tr(
-                "切换显示器   Ctrl+Option+Shift+← / → / 1–9\n菜单：⌃⌘F 全屏，⌃⌘W / ⌃⌘Q 断开",
-                "Switch display   Ctrl+Option+Shift+← / → / 1–9\nMenu: ⌃⌘F full screen, ⌃⌘W / ⌃⌘Q disconnect",
+                "系统键捕获   ⌘Tab、⌘空格，按 ⌃⌘Esc 释放\n切换显示器   Ctrl+Option+Shift+← / → / 1–9\n菜单：⌃⌘F 全屏，⌃⌘W / ⌃⌘Q 断开",
+                "System key capture   ⌘Tab, ⌘Space. Release with ⌃⌘Esc.\nSwitch display   Ctrl+Option+Shift+← / → / 1–9\nMenu: ⌃⌘F full screen, ⌃⌘W / ⌃⌘Q disconnect",
             ));
             let keys = if crate::quality::host_mac() {
                 tr("⌘、⌃、⌥ 原样发送到另一台 Mac。", "⌘, ⌃ and ⌥ retain their meanings on the remote Mac.")
             } else if SMART_KEYS.load(Ordering::Acquire) {
                 tr(
-                    "⌘ 搭配 C V X Z A F S W T R L N P Y 发送 Ctrl 快捷键。其余组合和单按 ⌘ 发送 Win。⌃ 保留 Ctrl。",
-                    "⌘ with C V X Z A F S W T R L N P Y sends Ctrl shortcuts. Other chords and a single ⌘ send Win. ⌃ stays Ctrl.",
+                    "⌘ 搭配 C V X Z A F S W T R L N O P Y 发送 Ctrl 快捷键。其余组合和单按 ⌘ 发送 Win。⌃ 保留 Ctrl。",
+                    "⌘ with C V X Z A F S W T R L N O P Y sends Ctrl shortcuts. Other chords and a single ⌘ send Win. ⌃ stays Ctrl.",
                 )
             } else if CMD_AS_CTRL.load(Ordering::Relaxed) {
                 tr(
@@ -1576,11 +1921,23 @@ define_class!(
             let Some(peer) = DROP_PEER.get() else { return };
             if let Err(e) = crate::view::open_browser(peer, move |message| {
                 dispatch2::DispatchQueue::main().exec_async(move || {
-                    if DROP_PEER.get() == Some(peer) { drop_notice(message, true); }
+                    if DROP_PEER.get() == Some(peer) { status_notice(message); }
                 });
             }) {
-                drop_notice(format!("{e:#}"), true);
+                status_notice(format!("{e:#}"));
             }
+        }
+
+        #[unsafe(method(toggleLocalIme:))]
+        fn toggle_local_ime(&self, _sender: Option<&NSMenuItem>) {
+            release_all();
+            LOCAL_IME.fetch_xor(true, Ordering::AcqRel);
+        }
+
+        #[unsafe(method(toggleSystemKeys:))]
+        fn toggle_system_keys(&self, _sender: Option<&NSMenuItem>) {
+            release_all();
+            CAPTURE_SYSTEM_KEYS.fetch_xor(true, Ordering::AcqRel);
         }
 
         #[unsafe(method(toggleSmartKeys:))]
@@ -1594,7 +1951,7 @@ define_class!(
                         item.setState(if cfg.smart_mac_keys { NSControlStateValueOn } else { NSControlStateValueOff });
                     }
                 }
-                Err(e) => drop_notice(format!("{e:#}"), true),
+                Err(e) => status_notice(format!("{e:#}")),
             }
         }
 
@@ -1680,6 +2037,10 @@ fn session(mtm: MainThreadMarker, target: &Target, shortcuts: bool, keep: bool) 
     );
     sas.setKeyEquivalentModifierMask(ctl_cmd);
     session.addItem(&sas);
+    session.addItem(&item(mtm, tr("本机输入法", "Local Input Method"), Some(sel!(toggleLocalIme:)), "", Some(target)));
+    session.addItem(&item(mtm,
+        tr("捕获系统快捷键（⌃⌘Esc 释放）", "Capture System Shortcuts (⌃⌘Esc to release)"),
+        Some(sel!(toggleSystemKeys:)), "", Some(target)));
     let keys = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(tr("发送快捷键", "Send Shortcut")));
     for (i, k) in crate::mac_keys::SHORTCUTS.iter().enumerate() {
         let it = item(mtm, &format!("{}（{}）", k.label(), k.mac), Some(sel!(sendShortcut:)), "", Some(target));
@@ -1851,6 +2212,7 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
     win.setToolbar(Some(&toolbar));
     win.setContentSize(rect.size);
     win.center();
+    crate::quality::follow_window(&win);
     if let Some(socket) = &viewer {
         let (reload, latest) = socket.poll();
         if reload {
@@ -2078,10 +2440,13 @@ impl GroupWindows {
 /// Runs the window's events until it is closed.
 pub fn run_loop() {
     let Some(mtm) = MainThreadMarker::new() else { return };
-    let (viewer, started_minimized) = UI.with_borrow_mut(|slot| {
+    let (viewer, started_minimized, picture) = UI.with_borrow_mut(|slot| {
         let ui = slot.as_mut().expect("run_loop after create");
-        (ui.viewer.take(), ui.started_minimized)
+        (ui.viewer.take(), ui.started_minimized, ui.view.clone())
     });
+    let hud = Notice::new(mtm, &picture);
+    let marked = Notice::new(mtm, &picture);
+    let mut system_keys = system_keys::Capture::default();
     reload_hotkeys();
     let mut group = GroupWindows {
         requested: started_minimized,
@@ -2125,6 +2490,7 @@ pub fn run_loop() {
                 minimize = Some(true);
             }
             group.update(&win, &target, minimize);
+            system_keys.update(&win, &view);
             if !TRANSITION.load(Ordering::Acquire) && FULLSCREEN_REQ.swap(false, Ordering::SeqCst)
                 && !win.isMiniaturized() && !group.requested
             {
@@ -2139,6 +2505,11 @@ pub fn run_loop() {
             }
             if CHROME_DIRTY.swap(false, Ordering::Relaxed) {
                 update_chrome(&win, &target);
+                let size = view.bounds().size;
+                let message = DROP_NOTICE.lock().unwrap().as_ref().map(|(s, _)| s.clone()).unwrap_or_default();
+                hud.update(size, &message, (size.height * 0.12).min(96.0));
+                let text = view.ivars().marked.borrow().clone();
+                marked.update(size, &text, ime_top(size));
             }
             if menus_changed {
                 let menus = target.ivars().sessions.borrow().clone();
@@ -2161,6 +2532,7 @@ pub fn run_loop() {
             break;
         }
     }
+    drop(system_keys);
     let released = UI.with_borrow_mut(Option::take);
     drop(released);
     let layer = {

@@ -570,23 +570,39 @@ where
     result
 }
 
-/// Fetch into a private, per-copy directory. The caller can drop the future
-/// to cancel a pending stream when this pasteboard owner goes away.
-#[cfg(target_os = "macos")]
-pub async fn fetch_file(src: &Source, index: u32, entry: &Entry, dest: &Path) -> Result<()> {
-    use tokio::io::AsyncWriteExt;
-    let (mut recv, mut left) = open(&src.conn, src.seq, index, 0).await?;
-    anyhow::ensure!(left == entry.size, "source size changed since copy");
-    let mut file = tokio::fs::OpenOptions::new().write(true).create_new(true).open(dest).await?;
+// An active copy may take much longer than the idle budget. Reset the
+// deadline at every successful read and reject premature EOF.
+#[cfg(any(target_os = "macos", test))]
+async fn paste_stream(
+    recv: &mut (impl tokio::io::AsyncRead + Unpin),
+    file: &mut (impl tokio::io::AsyncWrite + Unpin),
+    mut left: u64,
+    idle: Duration,
+) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut buf = vec![0u8; CHUNK];
     while left > 0 {
-        let want = buf.len().min(left as usize);
-        let n = recv.read(&mut buf[..want]).await?.context("incomplete clipboard file")?;
-        anyhow::ensure!(n != 0, "empty clipboard chunk");
+        let want = left.min(buf.len() as u64) as usize;
+        let n = tokio::time::timeout(idle, recv.read(&mut buf[..want])).await
+            .context(crate::i18n::tr("剪贴板文件传输空闲超时", "Clipboard file transfer idle timeout"))??;
+        anyhow::ensure!(n != 0, crate::i18n::tr("剪贴板文件传输不完整", "Incomplete clipboard file transfer"));
         file.write_all(&buf[..n]).await?;
         left -= n as u64;
     }
     file.flush().await?;
+    Ok(())
+}
+
+/// Fetch into a private, per-copy directory. The caller can drop the future
+/// to cancel a pending stream when this pasteboard owner goes away.
+#[cfg(target_os = "macos")]
+pub async fn fetch_file(src: &Source, index: u32, entry: &Entry, dest: &Path) -> Result<()> {
+    const IDLE: Duration = Duration::from_secs(60);
+    let idle = crate::i18n::tr("剪贴板文件传输已空闲 60 秒", "Clipboard file transfer idle for 60 seconds");
+    let (mut recv, left) = tokio::time::timeout(IDLE, open(&src.conn, src.seq, index, 0)).await.context(idle)??;
+    anyhow::ensure!(left == entry.size, crate::i18n::tr("复制后源文件大小已变化", "Source size changed since copy"));
+    let mut file = tokio::fs::OpenOptions::new().write(true).create_new(true).open(dest).await?;
+    paste_stream(&mut recv, &mut file, left, IDLE).await?;
     const UNIX_1601: u64 = 116_444_736_000_000_000;
     if let Some(ticks) = entry.mtime.checked_sub(UNIX_1601) {
         let delta = Duration::new(ticks / 10_000_000, ((ticks % 10_000_000) * 100) as u32);
@@ -970,6 +986,28 @@ impl IDataObject_Impl for FilesData_Impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn paste_stream_resets_idle_budget_and_rejects_stalls_and_eof() -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let (mut tx, mut rx) = tokio::io::duplex(1);
+        let mut output = Vec::new();
+        let sender = async {
+            for byte in 0..12 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                tx.write_u8(byte).await.unwrap();
+            }
+        };
+        let transfer = paste_stream(&mut rx, &mut output, 12, Duration::from_millis(250));
+        tokio::try_join!(async { sender.await; Ok::<(), anyhow::Error>(()) }, transfer)?;
+        assert_eq!(output, (0..12).collect::<Vec<u8>>());
+        let stalled = paste_stream(&mut rx, &mut output, 1, Duration::from_millis(10)).await.unwrap_err();
+        assert!(stalled.is::<tokio::time::error::Elapsed>());
+        drop(tx);
+        let early = paste_stream(&mut rx, &mut output, 1, Duration::from_secs(1)).await.unwrap_err();
+        assert!(!early.is::<tokio::time::error::Elapsed>());
+        Ok(())
+    }
 
     #[test]
     fn list_round_trip_and_refusals() {

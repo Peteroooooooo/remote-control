@@ -82,6 +82,7 @@ impl Hash for Remote {
 pub enum Content {
     Text(String),
     Rich(String, Vec<u8>),
+    Html(String, String),
     Image(Image),
     Files(Vec<PathBuf>),
     Remote(Remote),
@@ -90,6 +91,7 @@ pub enum Content {
 impl Content {
     pub fn describe(&self) -> String {
         match self {
+            Content::Html(_, h) => format!("HTML ({} bytes)", h.len()),
             Content::Rich(_, r) => format!("RTF ({} bytes)", r.len()),
             Content::Text(t) => format!("text ({} bytes)", t.len()),
             Content::Image(i) => format!("image {}x{}", i.width, i.height),
@@ -105,6 +107,7 @@ impl Content {
     pub fn encode(&self) -> Result<(u8, Vec<u8>)> {
         Ok(match self {
             Content::Rich(t, r) => crate::rcy::rich(&t, &r),
+            Content::Html(t, h) => (crate::rcy::HTML, crate::rcy::markup::encode(&t, &h, MAX_TEXT)?),
             Content::Text(t) => (FORMAT_TEXT, t.as_bytes().to_vec()),
             Content::Image(i) => (FORMAT_PNG, png_encode(i)?),
             Content::Files(_) | Content::Remote(_) => bail!("files are not sent as clipboard data"),
@@ -120,6 +123,7 @@ impl Content {
                 Content::Text(String::from_utf8_lossy(data).into_owned())
             }
             crate::rcy::RTF => crate::rcy::decode_rich(&data)?,
+            crate::rcy::HTML => crate::rcy::decode_html(&data)?,
             FORMAT_PNG => Content::Image(png_decode(data)?),
             f => bail!("unknown clipboard format {f}"),
         })
@@ -174,7 +178,9 @@ fn read(pb: &NSPasteboard) -> Option<Content> {
                     || item.types().containsObject(&NSString::from_str(LOCAL_UPLOAD)) { return None; }
                 if let Some(s) = item.stringForType(&NSString::from_str("public.file-url")) {
                     if let Some(url) = NSURL::URLWithString(&s)
-                        && let Some(p) = url.path()
+                        && url.isFileURL()
+                        && let Some(resolved) = url.filePathURL()
+                        && let Some(p) = resolved.path()
                     {
                         files.push(PathBuf::from(p.to_string()));
                     }
@@ -187,6 +193,13 @@ fn read(pb: &NSPasteboard) -> Option<Content> {
         if let Some(s) = pb.stringForType(NSPasteboardTypeString) {
             let t = s.to_string();
             if !t.is_empty() && t.len() <= MAX_TEXT {
+                if let Some(data) = pb.dataForType(&NSString::from_str("public.html"))
+                    && data.length() + t.len() + 4 <= MAX_TEXT
+                    && let Ok(html) = String::from_utf8(data.to_vec())
+                    && !html.is_empty() && !html.contains('\0')
+                {
+                    return Some(Content::Html(t, html));
+                }
                 if let Some(data) = pb.dataForType(&NSString::from_str("public.rtf"))
                     && data.length()<=MAX_TEXT {
                     let rtf = data.to_vec();
@@ -255,10 +268,15 @@ pub(crate) fn set_text(text: String) -> Result<()> {
 fn write(pb: &NSPasteboard, c: &Content) -> Result<Option<Held>> {
     unsafe {
         match c {
-            Content::Rich(t, r) => {
+            Content::Rich(t, _) | Content::Html(t, _) => {
+                let (ty, r) = match c {
+                    Content::Rich(_, r) => ("public.rtf", r.as_slice()),
+                    Content::Html(_, h) => ("public.html", h.as_bytes()),
+                    _ => unreachable!(),
+                };
                 let item = NSPasteboardItem::new();
                 if !item.setString_forType(&NSString::from_str(t), NSPasteboardTypeString)
-                    || !item.setData_forType(&NSData::with_bytes(r), &NSString::from_str("public.rtf")) {
+                    || !item.setData_forType(&NSData::with_bytes(r), &NSString::from_str(ty)) {
                     bail!("NSPasteboardItem refused rich text");
                 }
                 let obj: Retained<ProtocolObject<dyn objc2_app_kit::NSPasteboardWriting>> =
@@ -357,7 +375,6 @@ impl PasteJob {
             };
             let _ = tx.send(result);
         });
-        let start = std::time::Instant::now();
         loop {
             match rx.recv_timeout(Duration::from_millis(10)) {
                 Ok(Ok(())) if !*self.cancel.borrow() => {
@@ -365,8 +382,7 @@ impl PasteJob {
                     return Ok(path);
                 }
                 Ok(Err(e)) => return Err(e),
-                Err(mpsc::RecvTimeoutError::Timeout) if start.elapsed() < Duration::from_secs(60)
-                    && !*self.cancel.borrow() => {
+                Err(mpsc::RecvTimeoutError::Timeout) if !*self.cancel.borrow() => {
                     unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.005, true); }
                 }
                 _ => {
@@ -397,12 +413,36 @@ impl PasteJob {
     }
 }
 
+// The session runtime may already be shutting down. Use one lazy cleanup
+// thread per process, independent of both AppKit and the owning connection.
+fn retire_paste(dir: PathBuf) {
+    use std::{sync::OnceLock, time::Instant};
+    static CLEANUP: OnceLock<mpsc::Sender<(Instant, PathBuf)>> = OnceLock::new();
+    let cleanup = CLEANUP.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<(Instant, PathBuf)>();
+        if let Err(e) = std::thread::Builder::new().name("paste-cleanup".into()).spawn(move || {
+            for (when, dir) in rx {
+                std::thread::sleep(when.saturating_duration_since(Instant::now()));
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }) {
+            log!("{}: {e}", crate::i18n::tr("无法启动粘贴缓存清理", "Cannot start paste cache cleanup"));
+        }
+        tx
+    });
+    let _ = cleanup.send((Instant::now() + Duration::from_secs(300), dir));
+}
+
 impl Drop for PasteJob {
     fn drop(&mut self) {
         let dir = self.dir.clone();
-        let _ = std::thread::Builder::new().name("paste-cleanup".into()).spawn(move || {
-            let _ = std::fs::remove_dir_all(dir);
-        });
+        // Finder may not yet have opened all child URLs after updating
+        // the pasteboard. Unpublished partial transfers need no grace period.
+        if self.done.lock().unwrap().is_empty() {
+            self.src.rt.spawn_blocking(move || { let _ = std::fs::remove_dir_all(dir); });
+        } else {
+            retire_paste(dir);
+        }
     }
 }
 
@@ -581,6 +621,17 @@ pub fn copy_image<W>(_window: W, img: &Image) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn html_pasteboard_round_trip_keeps_unicode_fallback() -> Result<()> {
+        let pb = NSPasteboard::pasteboardWithUniqueName();
+        let html = Content::Html("你好 🦀".into(), "<em>你好 🦀</em>".into());
+        write(&pb, &html)?;
+        assert_eq!(read(&pb), Some(html));
+        assert_eq!(unsafe { pb.stringForType(NSPasteboardTypeString) }.unwrap().to_string(), "你好 🦀");
+        pb.clearContents();
+        Ok(())
+    }
 
     #[test]
     fn rtf_round_trip_and_text_take_priority_over_image_previews() -> Result<()> {

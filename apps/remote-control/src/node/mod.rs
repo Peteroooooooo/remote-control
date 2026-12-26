@@ -236,6 +236,8 @@ struct St {
     /// The confirmation popup is up, for this device.
     asking: Option<String>,
     hosting: Option<Hosting>,
+    /// Active background streams by QUIC connection, including pooled siblings.
+    background: BTreeMap<usize, (EndpointId, Connection, usize)>,
     /// Separate, single incoming KVM connection. It grants no other stream.
     #[cfg(win_mac_desktop)]
     kvm: Option<(EndpointId, Connection)>,

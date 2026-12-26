@@ -107,9 +107,13 @@ jobs:
         shell: bash
         run: |
           cargo test --locked -p remote-control --bin remote-control -- \
-            update::tests rcy:: term::protocol term::wsl term::kvm files::sync files::browser \
-            privacy::watchdog_tests term::client::tests term_proc::tests::win32_command_line \
-            term_proc::tests::checked_output clipsync::tests
+            release:: update::tests rcy:: term::protocol term::wsl term::kvm term::client::tests \
+            files::sync files::browser files::platform clipsync::tests clipfiles::tests::paste_stream keys::tests clipboard::tests \
+            sessions::desktop_drop node::hosting::kvm_requires node::hosting::background_ node::request::generation_snapshot \
+            lobby::backend::rcy_offline quality::tests view::control::tests::monitor_dpi \
+            privacy::tests vdisplay::tests privacy::watchdog_tests term_proc::tests::win32_command_line \
+            term_proc::tests::checked_output window::input::tests window::proc::ime_ window::notice::notice_lines \
+            window::displays::tests::vdisplay_memory
 
       - name: Test display fallback without hardware
         shell: pwsh
@@ -191,6 +195,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: android
+
+      - name: Test mobile display memory and viewer compatibility
+        run: cargo test --locked -p rc-mobile -p rc-viewer --lib
 
       - name: Install Android NDK and cargo-ndk
         run: |
@@ -302,9 +309,14 @@ jobs:
       - name: Test macOS desktop regressions
         if: matrix.arch == 'arm64'
         run: |
+          cargo test --locked --target aarch64-apple-darwin -p rc-ident -p rc-proto -p rc-stream
           cargo test --locked --target aarch64-apple-darwin -p remote-control --bin remote-control -- \
-            update::tests rcy:: term::protocol term::wsl term::kvm files::sync files::browser \
-            term::client::tests clipsync::tests
+            release:: update::tests rcy:: term::protocol term::wsl term::kvm term::client::tests \
+            files::sync files::browser files::platform clipsync::tests clipfiles::tests::paste_stream keys::tests clipboard::tests \
+            sessions::desktop_drop node::hosting::kvm_requires node::hosting::background_ node::request::generation_snapshot \
+            lobby::backend::rcy_offline quality::tests view::control::tests::monitor_dpi \
+            window::dpi_tests inject::tests::terminal_interrupt host::smart_windows_keys macviewer:: \
+            lobby::ui::mac_permissions macsys::permission_links
 
       - name: Build remote-control (macOS ${{ matrix.arch }})
         env:

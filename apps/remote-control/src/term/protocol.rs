@@ -48,6 +48,10 @@ pub const FLAG_ELEVATED: u16 = 1 << 2;
 /// data, since old Put receivers overwrite the target.
 pub(crate) const FLAG_SAFE_FILE: u16 = 1 << 3;
 pub(crate) const COPY_READY: &[u8] = b"v2/rcy/safe-file/1";
+/// Only clients that saw the optional v1 listing capability send this cwd.
+/// A mutation is a separate DATA frame after the exact v2 acknowledgement.
+pub(crate) const BROWSE_V2: &str = "rcy/file-browse/2";
+pub(crate) const BROWSE_READY_V2: &[u8] = b"v2/rcy/file-browse/2";
 
 const MAX_FRAME: usize = 1 << 20;
 pub(crate) const CHUNK: usize = 64 * 1024;

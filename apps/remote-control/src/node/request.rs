@@ -544,7 +544,8 @@ impl Node {
         let r = r.and_then(|mut text| {
             if let Some(pid) = scene_reader {
                 let mut st = self.sh.st.lock().unwrap();
-                let report = st.scenes.snapshot(Some(pid));
+                let mut report = st.scenes.snapshot(Some(pid));
+                report.relay_connected = Some(!self.sh.is_stopped() && net::home_relay(&self.sh.ep()).is_some());
                 text.push_str(&format!("rcy-scenes\t{}\n", serde_json::to_string(&report)?));
                 if st.browser.is_some_and(|(t, _)| t.elapsed() < Duration::from_secs(10)) {
                     text.push_str("rcy-browser\n");
@@ -1149,7 +1150,7 @@ impl Shared {
         ensure_admin_write(st, from, hosting::desktop_unlocked)?;
         let controller = st.hosting.as_ref().filter(|h| h.uses != 0).map(|h| h.id);
         let owner = controller.filter(|id| *id == from).map(|id| id.to_string());
-        let files = self.files.connections.lock().unwrap().len();
+        let files = self.files.connections.lock().unwrap().len() + st.background.len();
         check_update_idle(st.active_terms, files, controller, from, self.privacy.blocks_remote_update(owner.as_deref()))
     }
 

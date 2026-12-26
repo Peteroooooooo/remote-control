@@ -50,6 +50,7 @@ struct UiInputState {
     router: KeyRouter,
     pending_surrogate: Option<u16>,
     ordinary_down: HashSet<u16>,
+    pending_shift: Option<u16>,
     ordinary_shortcuts: HashSet<u32>,
     /// Suppresses WM_CAPTURECHANGED when we call ReleaseCapture ourselves.
     releasing_capture: bool,
@@ -125,6 +126,7 @@ pub(super) fn clear_router() {
         let mut ui = native_ctx.input.events.borrow_mut();
         ui.router.clear();
         ui.ordinary_down.clear();
+        ui.pending_shift = None;
         ui.pending_surrogate = None;
     }
     if !hook_on() { super::proc::cancel_ime(picture()); }
@@ -231,6 +233,7 @@ pub(super) fn install_hook() {
     if !native_ctx.input.events.borrow().ordinary_down.is_empty() {
         release_remote_keys();
     }
+    native_ctx.input.events.borrow_mut().pending_shift = None;
     super::proc::cancel_ime(picture());
     let r = unsafe {
         GetModuleHandleW(None)
@@ -248,6 +251,7 @@ pub(super) fn remove_hook() {
         let mut ui = native_ctx.input.events.borrow_mut();
         ui.router.reset_shortcuts();
         ui.pending_surrogate = None;
+        ui.pending_shift = None;
         ui.hook.take()
     } {
         unsafe {
@@ -359,6 +363,7 @@ pub(super) fn release_on_focus_loss() {
             let mut events = native_ctx.input.events.borrow_mut();
             let mut held = events.router.drain_remote();
             held.extend(events.ordinary_down.drain());
+            events.pending_shift = None;
             held
         };
         if !hook_on() { super::proc::cancel_ime(picture()); }
@@ -638,6 +643,7 @@ pub(super) fn button(pic: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
     if unsafe { GetForegroundWindow() } != hwnd() {
         return;
     }
+    if captured() && pressed { flush_shift(); }
     if game_mouse::active() {
         if captured() {
             game_mouse::button(b, pressed);
@@ -686,6 +692,49 @@ fn event_scan(vk: u32, raw: u32, extended: bool) -> u16 {
     keys::event_scan_code(vk, raw, extended)
 }
 
+// An unchorded Shift tap toggles many local Chinese IMEs. Only announce
+// Shift to the host when another forwarded key or mouse gesture needs it.
+impl UiInputState {
+    fn defer_shift(&mut self, scan: u16, pressed: bool, standalone: bool) -> bool {
+        if self.pending_shift == Some(scan) {
+            if !pressed { self.pending_shift = None; }
+            return true;
+        }
+        if pressed && standalone && matches!(scan, 0x2a | 0x36)
+            && self.pending_shift.is_none() && self.ordinary_down.is_empty()
+        {
+            self.pending_shift = Some(scan);
+            return true;
+        }
+        false
+    }
+
+    // IMM can replace either edge of a Shift press with VK_PROCESSKEY.
+    // Preserve the side for a subsequent shortcut and always release a
+    // Shift already sent as part of a chord, even on a translated key-up.
+    fn ime_shift(&mut self, scan: u16, pressed: bool) -> bool {
+        if !matches!(scan, 0x2a | 0x36) { return false; }
+        if pressed {
+            if !self.ordinary_down.contains(&scan) { self.pending_shift.get_or_insert(scan); }
+            return false;
+        }
+        if self.pending_shift == Some(scan) { self.pending_shift = None; }
+        self.ordinary_down.remove(&scan)
+    }
+
+    fn take_shift(&mut self, held: bool) -> Option<u16> {
+        let scan = self.pending_shift.take().filter(|_| held)?;
+        self.ordinary_down.insert(scan);
+        Some(scan)
+    }
+}
+
+pub(super) fn flush_shift() {
+    let held = down(VK_SHIFT);
+    let shift = crate::window::ui_ctx().input.events.borrow_mut().take_shift(held);
+    if let Some(scan) = shift { send(Msg::Key { scan, down: true }); }
+}
+
 /// Keys that reach the window: all of them when the hook is not installed,
 /// none while it is (it swallows what it sends). False to let Windows handle the key.
 pub(super) fn key(wparam: WPARAM, lparam: LPARAM, pressed: bool) -> bool {
@@ -708,11 +757,18 @@ pub(super) fn key(wparam: WPARAM, lparam: LPARAM, pressed: bool) -> bool {
     if hook_on() {
         return true;
     }
-    if vk == u32::from(VK_PROCESSKEY.0) || vk == u32::from(VK_PACKET.0) {
-        return false;
-    }
     let extra = unsafe { GetMessageExtraInfo().0 as usize };
     if keys::is_self_loop_inject(extra, win.input.inject_loop_guard.load(Ordering::Relaxed)) {
+        return false;
+    }
+    if vk == u32::from(VK_PACKET.0) { return false; }
+    if vk == u32::from(VK_PROCESSKEY.0) {
+        let scan = ((lparam.0 >> 16) & 0xff) as u16;
+        if !super::capture_system_keys() && active()
+            && native_ctx.input.events.borrow_mut().ime_shift(scan, pressed)
+        {
+            send(Msg::Key { scan, down: false });
+        }
         return false;
     }
     let mods = Mods {
@@ -737,6 +793,12 @@ pub(super) fn key(wparam: WPARAM, lparam: LPARAM, pressed: bool) -> bool {
     if scan == 0 {
         return true;
     }
+    let standalone = !super::capture_system_keys() && !mods.ctrl && !mods.alt && !mods.win
+        && unsafe { GetCapture() }.is_invalid() && !game_mouse::active();
+    if native_ctx.input.events.borrow_mut().defer_shift(scan, pressed, standalone) {
+        return false; // Continue through the local input context.
+    }
+    if pressed { flush_shift(); }
     let mut events = native_ctx.input.events.borrow_mut();
     if pressed {
         events.ordinary_down.insert(scan);
@@ -795,6 +857,45 @@ mod tests {
             assert!(should_skip_hook_event(flags, inject_tag("B", &[2; 32]), guard, false));
             assert!(should_skip_hook_event(flags, guard, guard, true));
             assert!(!should_skip_hook_event(flags, guard, 0, false));
+        }
+    }
+
+    #[test]
+    fn local_ime_shift_tap_is_local_but_chords_keep_the_correct_side() {
+        let mut ui = super::UiInputState::default();
+        for scan in [0x2a, 0x36] {
+            assert!(ui.defer_shift(scan, true, true));
+            assert!(ui.defer_shift(scan, false, true));
+            assert_eq!(ui.take_shift(true), None);
+            assert!(ui.defer_shift(scan, true, true));
+            assert!(!ui.defer_shift(0x1e, true, true));
+            assert_eq!(ui.take_shift(true), Some(scan));
+            assert_eq!(ui.take_shift(true), None);
+            assert!(!ui.defer_shift(scan, false, true));
+            assert!(ui.ordinary_down.remove(&scan));
+            assert!(!ui.defer_shift(scan, true, false));
+            assert!(ui.defer_shift(scan, true, true));
+            assert_eq!(ui.take_shift(false), None);
+        }
+    }
+
+    #[test]
+    fn local_ime_shift_preserves_ctrl_shift_chords_and_translated_releases() {
+        let mut ui = super::UiInputState::default();
+        for shift in [0x2a, 0x36] {
+            assert!(!ui.ime_shift(shift, true));
+            assert!(!ui.defer_shift(0x1d, true, false));
+            assert_eq!(ui.take_shift(true), Some(shift));
+            ui.ordinary_down.insert(0x1d);
+            assert!(!ui.defer_shift(0x2e, true, false));
+            assert_eq!(ui.take_shift(true), None);
+            assert!(ui.ordinary_down.contains(&shift));
+            assert!(ui.ime_shift(shift, false));
+            assert!(!ui.ime_shift(shift, false));
+            assert!(ui.ordinary_down.remove(&0x1d));
+            assert!(ui.defer_shift(shift, true, true));
+            assert!(!ui.ime_shift(shift, false));
+            assert_eq!(ui.pending_shift, None);
         }
     }
 

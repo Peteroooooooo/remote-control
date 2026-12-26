@@ -1238,7 +1238,7 @@ async fn stream(
     tokio::spawn(watch_path(conn.clone(), tx.clone(), audio_paused, sh.clone(), wtx.clone()));
     tokio::spawn(watch_hint(conn.clone(), sh.clone(), wtx.clone(), rdp_active, read_only, can_unlock, no_display_hints));
     #[cfg(target_os = "macos")]
-    let smart_windows_keys = windows_peer && !read_only && crate::rcy::Config::load(key).is_ok_and(|cfg| cfg.smart_windows_keys);
+    let smart_windows_keys = (windows_peer && !read_only).then(|| WindowsKeys::new(key.to_owned()));
     let result = control_loop(
         ep,
         &tx,
@@ -2164,6 +2164,47 @@ async fn display_op_worker(
     Ok(())
 }
 
+// Only C can change meaning. Refresh at the point of use on the input
+// thread, without polling while idle or touching disk on pointer events.
+#[cfg(target_os = "macos")]
+struct WindowsKeys {
+    key: PathBuf,
+    cache: crate::rcy::ConfigCache,
+    enabled: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl WindowsKeys {
+    fn new(key: PathBuf) -> Self {
+        Self { key, cache: Default::default(), enabled: false }
+    }
+
+    fn enabled(&mut self) -> bool {
+        match self.cache.changed(&self.key) {
+            Ok(Some(config)) => self.enabled = config.smart_windows_keys,
+            Ok(None) => {}
+            Err(e) => log!("{} {e:#}", crate::i18n::tr("无法刷新终端快捷键设置", "Cannot reload terminal shortcuts")),
+        }
+        self.enabled
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn smart_windows_keys_reloads_without_reconnecting() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("rcy-smart-{}", getrandom::u64().unwrap()));
+    std::fs::create_dir(&dir)?;
+    let key = dir.join("device.key");
+    let mut keys = WindowsKeys::new(key.clone());
+    assert!(!keys.enabled());
+    crate::rcy::Config::update(&key, |c| c.smart_windows_keys = true)?;
+    assert!(keys.enabled() && keys.enabled());
+    crate::rcy::Config::update(&key, |c| c.smart_windows_keys = false)?;
+    assert!(!keys.enabled());
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
 /// Applies the viewer's input until the control stream ends.
 /// All `SetThreadDesktop` / `SendInput` / `GetCursorPos` calls are isolated to
 /// a dedicated OS thread so Tokio worker threads never have their desktop
@@ -2192,7 +2233,7 @@ async fn control_loop(
     want_windows: bool,
     supports_vdisplay_memory: bool,
     gamepad_install_seen: &Arc<AtomicBool>,
-    #[cfg(target_os = "macos")] smart_windows_keys: bool,
+    #[cfg(target_os = "macos")] mut smart_windows_keys: Option<WindowsKeys>,
 ) -> Result<()> {
     let _session_id = conn.stable_id();
     let init_display = *sh.display.lock().unwrap();
@@ -2213,8 +2254,6 @@ async fn control_loop(
         let mut inj = Injector::new(init_display).with_extra_info(inject_tag);
         #[cfg(not(windows))]
         let mut inj = Injector::new(init_display);
-        #[cfg(target_os = "macos")]
-        inj.set_smart_windows_keys(smart_windows_keys);
         let mut gamepad_host = (shared_services && !read_only).then(|| crate::gamepad::GamepadHost::new(wtx_gamepad));
         let mut last_move_pos: Option<(u16, u16)> = None;
         let mut last_move_at = Instant::now() - Duration::from_secs(1);
@@ -2358,6 +2397,10 @@ async fn control_loop(
                 }
                 InjectCmd::LockKeys(mask) => inj.sync_lock_keys(mask),
                 InjectCmd::Key { display, scan, down } => {
+                    #[cfg(target_os = "macos")]
+                    if down && scan == 0x2e && let Some(keys) = &mut smart_windows_keys {
+                        inj.set_smart_windows_keys(keys.enabled());
+                    }
                     inj.set_display(display);
                     inj.key(scan, down);
                 }
@@ -2968,9 +3011,9 @@ async fn control_loop(
                     }
                 });
             }
-            Msg::ClipOffer { seq, .. } => {
+            Msg::ClipOffer { seq, format, .. } => {
                 if let Some(c) = clip {
-                    c.on_offer(seq);
+                    c.on_offer(seq, format);
                 }
             }
             Msg::Audio(cfg) => {

@@ -9,7 +9,7 @@ use windows::Win32::{
 
 thread_local! { static STATE: Cell<*mut Capture> = const { Cell::new(std::ptr::null_mut()) }; }
 
-fn virtual_bounds() -> RECT {
+pub(super) fn bounds() -> RECT {
     unsafe {
         let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -23,7 +23,7 @@ fn virtual_bounds() -> RECT {
 }
 
 pub(super) fn injector() -> crate::inject::Injector {
-    crate::inject::Injector::new(virtual_bounds())
+    crate::inject::Injector::new(bounds())
 }
 
 #[derive(Default)]
@@ -53,6 +53,10 @@ thread_local! { static PARKED: Cell<Option<Parked>> = const { Cell::new(None) };
 const ENTER: u32 = WM_APP + 1;
 const LEAVE: u32 = WM_APP + 2;
 const RETURN_AT: u32 = WM_APP + 3;
+
+pub(super) fn on_hook_thread() -> bool {
+    !STATE.get().is_null()
+}
 
 pub(super) fn post_cursor(request: &Handoff) -> Result<()> {
     if STATE.get().is_null() { return Ok(()); }
@@ -85,6 +89,14 @@ impl CursorGuard {
     fn enter() -> Result<Self> {
         use windows::core::{PCWSTR, w};
         unsafe {
+            let mut clip = RECT::default();
+            GetClipCursor(&mut clip)?;
+            let desktop = bounds();
+            ensure!(
+                clip.left <= desktop.left && clip.top <= desktop.top
+                    && clip.right >= desktop.right && clip.bottom >= desktop.bottom,
+                "{}", crate::i18n::tr("其他应用正在限制光标", "Another application is confining the cursor")
+            );
             let mut restore = POINT::default();
             GetCursorPos(&mut restore)?;
             let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -109,10 +121,29 @@ impl CursorGuard {
             SetCursorPos(at.x, at.y)?;
             let mut actual = POINT::default();
             GetCursorPos(&mut actual)?;
-            ensure!(actual == at, "cursor is confined by another application");
+            ensure!(actual == at, "{}", crate::i18n::tr(
+                "光标暂时无法移动到屏幕中央", "Cursor cannot currently move to the display center",
+            ));
             SetCursor(None);
             PARKED.set(Some(Parked { at, since: GetTickCount() }));
             Ok(guard)
+        }
+    }
+}
+
+// Games, VMs and RDP may take ClipCursor at any time, including during
+// SetCursorPos. Refuse only this crossing and keep the installed hooks.
+fn finish_entry(c: &mut Capture, result: Result<CursorGuard>) -> Option<CursorGuard> {
+    let (x, y) = c.pending_entry.take()?;
+    match result {
+        Ok(guard) if c.enabled.load(Ordering::Acquire) && c.commit_entry(x, y) => Some(guard),
+        Ok(_) => None,
+        Err(e) => {
+            c.returned_at = Some(Instant::now());
+            crate::log!("KVM: {} ({e:#})", crate::i18n::tr(
+                "光标暂时被占用，已跳过本次跨屏", "Cursor temporarily unavailable, skipping this crossing",
+            ));
+            None
         }
     }
 }
@@ -204,7 +235,7 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 }
 
 pub(super) fn capture(c: &mut Capture, wake: &Wake, _keys: KeyMode) -> Result<()> {
-    let display = virtual_bounds();
+    let display = bounds();
     c.origin = (display.left, display.top);
     c.width = display.right - display.left;
     c.height = display.bottom - display.top;
@@ -224,14 +255,13 @@ pub(super) fn capture(c: &mut Capture, wake: &Wake, _keys: KeyMode) -> Result<()
         let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
         *wake.0.lock().unwrap() = Some(GetCurrentThreadId());
         let mut cursor = None;
-        let mut result = Ok(());
         while enabled.load(Ordering::Acquire) && GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             if msg.hwnd.0.is_null() {
                 match msg.message {
-                    ENTER => match CursorGuard::enter() {
-                        Ok(guard) => cursor = Some(guard),
-                        Err(e) => { result = Err(e); break; }
-                    },
+                    ENTER => {
+                        let result = CursorGuard::enter();
+                        cursor = finish_entry(&mut *STATE.get(), result);
+                    }
                     LEAVE | RETURN_AT => {
                         if let Some(mut guard) = cursor.take() && msg.message == RETURN_AT {
                             guard.restore = POINT { x: msg.wParam.0 as i32, y: msg.lParam.0 as i32 };
@@ -247,7 +277,6 @@ pub(super) fn capture(c: &mut Capture, wake: &Wake, _keys: KeyMode) -> Result<()
         drop(cursor);
         let _ = UnhookWindowsHookEx(pointer);
         let _ = UnhookWindowsHookEx(kb);
-        result?;
     }
     Ok(())
 }
@@ -255,6 +284,21 @@ pub(super) fn capture(c: &mut Capture, wake: &Wake, _keys: KeyMode) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_confinement_refuses_only_one_crossing_without_disabling_capture() {
+        let (tx, rx) = input_channel();
+        let (handoff, requests) = mpsc::channel(2);
+        let mut c = Capture::new(tx, handoff, Arc::new(AtomicBool::new(true)), Edge::Right);
+        c.pending_entry = Some((1, 1));
+        assert!(finish_entry(&mut c, Err(anyhow::anyhow!("ClipCursor"))).is_none());
+        assert!(c.enabled.load(Ordering::Acquire));
+        assert!(!c.remote && c.pending_entry.is_none());
+        assert!(rx.rx.is_empty() && requests.is_empty());
+        assert!(!c.motion(1, 1, 1, 0));
+        c.returned_at = None;
+        assert!(c.motion(1, 1, 1, 0));
+    }
 
     #[test]
     fn warp_discards_stale_points_even_when_tick_count_wraps() {

@@ -3,6 +3,8 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+#[cfg(any(test, win_mac_desktop))]
+pub(crate) mod markup;
 #[cfg(win_mac_desktop)]
 pub(crate) mod scenes;
 #[cfg(win_mac_desktop)]
@@ -33,11 +35,15 @@ pub struct Config {
     pub smart_mac_keys: bool,
     pub smart_windows_keys: bool,
     pub capture_system_keys: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mac_local_ime: bool,
     #[serde(default = "default_drop_dir")]
     pub drop_target_dir: String,
     #[serde(default)]
     pub drop_copy_remote_path: bool,
     pub sync_receive: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sync_root_dir: String,
     pub dorm_ssids: Vec<String>,
     pub dorm_gateway_macs: Vec<String>,
     pub match_display: bool,
@@ -45,6 +51,8 @@ pub struct Config {
     pub kvm_edge: Edge,
     pub kvm_rtt_ms: f64,
 }
+fn is_false(value: &bool) -> bool { !*value }
+
 fn default_drop_dir() -> String {
     "Downloads".into()
 }
@@ -66,12 +74,14 @@ impl Default for Config {
             smart_mac_keys: false,
             smart_windows_keys: false,
             capture_system_keys: true,
+            mac_local_ime: false,
             match_display: false,
             dorm_ssids: vec![],
             dorm_gateway_macs: vec![],
             drop_target_dir: default_drop_dir(),
             drop_copy_remote_path: false,
             sync_receive: false,
+            sync_root_dir: String::new(),
             kvm_enabled: false,
             kvm_edge: Edge::Right,
             kvm_rtt_ms: 3.0,
@@ -91,6 +101,8 @@ pub fn validate_distro(name: &str) -> Result<()> {
 impl Config {
     fn validate(&self) -> Result<()> {
         validate_distro(&self.wsl_distro)?;
+        ensure!(self.sync_root_dir.is_empty() || Path::new(&self.sync_root_dir).is_absolute(),
+            crate::i18n::tr("同步接收目录必须为绝对路径", "Sync destination must be an absolute path"));
         ensure!(
             matches!(self.drop_target_dir.as_str(), "Downloads" | "Desktop"),
             "drop target must be Downloads or Desktop"
@@ -146,6 +158,10 @@ impl Config {
         let mut merged = serde_json::to_value(latest)?;
         for (key, value) in changes.as_object().expect("rcY config is an object") {
             if value != &base[key] { merged[key] = value.clone(); }
+        }
+        // Defaults omitted for 1.4 readers must still be clearable in the editor.
+        for key in base.as_object().unwrap().keys().filter(|k| changes.get(*k).is_none()) {
+            merged.as_object_mut().unwrap().remove(key);
         }
         Ok(serde_json::from_value(merged)?)
     }
@@ -259,6 +275,16 @@ pub struct Configure {
     wsl_listen: Option<std::net::SocketAddr>,
     #[arg(long, action = clap::ArgAction::Set)]
     wsl_tunnel_enabled: Option<bool>,
+    #[arg(long, action = clap::ArgAction::Set)]
+    wsl_ssh_enabled: Option<bool>,
+    #[arg(long)]
+    wsl_distro: Option<String>,
+    #[arg(long)]
+    wsl_ssh_port: Option<u16>,
+    #[arg(long, action = clap::ArgAction::Set)]
+    wsl_dedicated: Option<bool>,
+    #[arg(long)]
+    wsl_idle_shutdown_secs: Option<u32>,
 }
 
 impl Configure {
@@ -270,6 +296,11 @@ impl Configure {
         if let Some(v) = self.wsl_tunnel_peer { cfg.wsl_tunnel_peer = v; }
         if let Some(v) = self.wsl_listen { cfg.wsl_listen = v; }
         if let Some(v) = self.wsl_tunnel_enabled { cfg.wsl_tunnel_enabled = v; }
+        if let Some(v) = self.wsl_ssh_enabled { cfg.wsl_ssh_enabled = v; }
+        if let Some(v) = self.wsl_distro { cfg.wsl_distro = v; }
+        if let Some(v) = self.wsl_ssh_port { cfg.wsl_ssh_port = v; }
+        if let Some(v) = self.wsl_dedicated { cfg.wsl_dedicated = v; }
+        if let Some(v) = self.wsl_idle_shutdown_secs { cfg.wsl_idle_shutdown_secs = v; }
     }
 
     pub fn run(self) -> Result<()> {
@@ -284,6 +315,8 @@ fn show(c: &Config) -> Result<()> {
     println!("SSID: {}\nGateway MAC: {}", c.dorm_ssids.join(", "), c.dorm_gateway_macs.join(", "));
     println!("KVM peer: {}\nWSL listener: {} (enabled={}, peer={})", c.kvm_auto_peer,
         c.wsl_listen, c.wsl_tunnel_enabled && !c.wsl_tunnel_peer.is_empty(), c.wsl_tunnel_peer);
+    println!("{} {} · {} · {} · dedicated={} · {} s", crate::i18n::tr("WSL SSH 主机", "WSL SSH host"),
+        c.wsl_ssh_enabled, c.wsl_distro, c.wsl_ssh_port, c.wsl_dedicated, c.wsl_idle_shutdown_secs);
     #[cfg(win_mac_desktop)]
     match scenes::query() {
         Ok(report) => {
@@ -292,6 +325,26 @@ fn show(c: &Config) -> Result<()> {
         }
         Err(_) => println!("KVM runtime unavailable (no compatible local node)"),
     }
+    Ok(())
+}
+
+#[test]
+fn wsl_host_options_and_legacy_defaults() -> Result<()> {
+    let mut cfg: Config = serde_json::from_str("{}")?;
+    Configure {
+        wsl_ssh_enabled: Some(true), wsl_distro: Some("Alpine".into()), wsl_ssh_port: Some(2224),
+        wsl_dedicated: Some(true), wsl_idle_shutdown_secs: Some(123), ..Default::default()
+    }.apply(&mut cfg);
+    cfg.validate()?;
+    assert!(cfg.wsl_ssh_enabled && cfg.wsl_dedicated);
+    assert_eq!((&*cfg.wsl_distro, cfg.wsl_ssh_port, cfg.wsl_idle_shutdown_secs), ("Alpine", 2224, 123));
+    let json = serde_json::to_value(&cfg)?;
+    assert!(json.get("sync_root_dir").is_none() && json.get("mac_local_ime").is_none());
+    let mut original = cfg.clone();
+    original.mac_local_ime = true;
+    original.sync_root_dir = "relative".into();
+    assert!(original.validate().is_err());
+    assert_eq!(cfg.merge(&original, &original)?, cfg);
     Ok(())
 }
 
@@ -366,6 +419,14 @@ pub fn clipboard_hash(content: &impl std::hash::Hash) -> [u8; 32] {
 #[cfg(win_mac_desktop)]
 pub const RTF: u8 = 4;
 #[cfg(win_mac_desktop)]
+pub const HTML: u8 = 5;
+
+#[cfg(win_mac_desktop)]
+pub fn decode_html(bytes: &[u8]) -> Result<crate::clipboard::Content> {
+    let (text, html) = markup::decode(bytes, crate::clipboard::MAX_TEXT)?;
+    Ok(crate::clipboard::Content::Html(text, html))
+}
+#[cfg(win_mac_desktop)]
 pub fn rich(text: &str, rtf: &[u8]) -> (u8, Vec<u8>) {
     let mut data = (text.len() as u32).to_be_bytes().to_vec();
     data.extend_from_slice(text.as_bytes());
@@ -386,6 +447,25 @@ pub fn decode_rich(bytes: &[u8]) -> Result<crate::clipboard::Content> {
 pub(crate) struct DropReport {
     pub message: String,
     pub copy: Option<String>,
+    pub done: bool,
+}
+
+#[cfg(win_mac_desktop)]
+impl DropReport {
+    fn progress(path: &Path, current: usize, total: usize) -> Self {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let name = name.replace(['\r', '\n'], " ");
+        let message = format!("{} {current}/{total} · {name}", crate::i18n::tr("正在上传", "Uploading"));
+        Self { message, copy: None, done: false }
+    }
+}
+
+#[cfg(win_mac_desktop)]
+#[test]
+fn drop_progress_does_not_publish_unconfirmed_paths() {
+    let report = DropReport::progress(Path::new("private/photos/image.jpg"), 2, 3);
+    assert!(report.message.ends_with("2/3 · image.jpg"));
+    assert!(!report.done && report.copy.is_none());
 }
 
 #[cfg(win_mac_desktop)]
@@ -417,10 +497,10 @@ pub(crate) fn drop_files(
     peer: iroh::EndpointId,
     paths: Vec<std::path::PathBuf>,
     key: &Path,
-    complete: impl FnOnce(DropReport) + Send + 'static,
+    report: impl Fn(DropReport) + Send + 'static,
 ) -> Result<()> {
     use crate::i18n::tr;
-    ensure!(!paths.is_empty() && paths.len() <= 128, "invalid drop count");
+    ensure!(!paths.is_empty() && paths.len() <= 128, "{}", tr("请拖入 1–128 项", "Drop 1–128 items"));
     let config = Config::load(key)?;
     let dir = format!("~/{}", config.drop_target_dir);
     let proxy = crate::view::viewer_proxy();
@@ -430,9 +510,10 @@ pub(crate) fn drop_files(
         let total = paths.len();
         let run = || -> Result<()> {
             let reply = proxy()?;
-            let proxy = reply.strip_prefix("ok\t").ok_or_else(|| anyhow::anyhow!("terminal proxy unavailable"))?;
+            let proxy = reply.strip_prefix("ok\t").ok_or_else(|| anyhow::anyhow!("{}", tr("终端代理不可用", "Terminal proxy unavailable")))?;
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-            for path in paths {
+            for (i, path) in paths.into_iter().enumerate() {
+                report(DropReport::progress(&path, i + 1, total));
                 match rt.block_on(crate::files::browser::upload(proxy, peer, &dir, &path)) {
                     Ok(remote) => saved.push(remote),
                     Err(e) => {
@@ -457,7 +538,7 @@ pub(crate) fn drop_files(
         };
         let copy = (config.drop_copy_remote_path && !saved.is_empty()
             && saved.iter().all(|path| crate::files::browser::native_path(path))).then(|| saved.join("\n"));
-        complete(DropReport { message, copy });
+        report(DropReport { message, copy, done: true });
     })))
 }
 
@@ -778,7 +859,7 @@ impl RuntimeStatus {
         self.sessions.iter().enumerate().fold(self.reported, |bits, (i, &n)| bits | (u8::from(n != 0) << i))
     }
 
-    fn summary(&self) -> String {
+    fn summary(&self, online: bool) -> String {
         use crate::i18n::tr;
         let mut labels = Vec::new();
         for (scene, label) in [
@@ -793,7 +874,11 @@ impl RuntimeStatus {
         }
         // Standby is derived: it can never coexist with another scene.
         if labels.is_empty() {
-            labels.push(tr("在线待机", "Online · Idle"));
+            labels.push(if online {
+                tr("在线待机", "Online · Idle")
+            } else {
+                tr("离线 · 节点或中继不可用", "Offline · node or relay unavailable")
+            });
         }
         format!("rcY · {}", labels.join(" · "))
     }
@@ -812,9 +897,17 @@ pub(crate) fn on_scene_change(notify: fn()) {
 }
 
 #[cfg(win_mac_desktop)]
+static ONLINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(win_mac_desktop)]
+pub(crate) fn set_online(online: bool) {
+    if ONLINE.swap(online, std::sync::atomic::Ordering::AcqRel) != online { notify(); }
+}
+
+#[cfg(win_mac_desktop)]
 pub(crate) fn scene_summary() -> String {
     let reported = STATUS.lock().unwrap().mask() | scenes::remote_mask();
-    RuntimeStatus { reported, ..Default::default() }.summary()
+    RuntimeStatus { reported, ..Default::default() }.summary(ONLINE.load(std::sync::atomic::Ordering::Acquire))
 }
 
 #[cfg(all(test, win_mac_desktop))]
@@ -874,22 +967,24 @@ impl Drop for SceneGuard {
 #[test]
 fn concurrent_scenes_return_to_standby_only_when_all_end() {
     let mut status = RuntimeStatus::default();
-    let idle = status.summary();
+    let idle = status.summary(true);
+    assert_ne!(idle, status.summary(false));
+    assert!(status.summary(false).contains("离线") || status.summary(false).contains("Offline"));
     assert!(matches!(idle.as_str(), "rcY · 在线待机" | "rcY · Online · Idle"));
     status.reported = 1 << Scene::RemoteDesktop as u8;
-    let desktop = status.summary();
+    let desktop = status.summary(true);
     assert_ne!(desktop, idle);
     status.sessions[Scene::WslSsh as usize] = 2;
-    assert_ne!(status.summary(), desktop);
+    assert_ne!(status.summary(true), desktop);
     status.sessions[Scene::WslSsh as usize] -= 1;
     status.reported = 0;
-    assert_ne!(status.summary(), idle);
+    assert_ne!(status.summary(true), idle);
     status.reported = 1 << Scene::WslSsh as u8;
-    let tunnel = status.summary();
+    let tunnel = status.summary(true);
     status.sessions[Scene::WslSsh as usize] -= 1;
-    assert_eq!(status.summary(), tunnel);
+    assert_eq!(status.summary(true), tunnel);
     status.reported = 0;
-    assert_eq!(status.summary(), idle);
+    assert_eq!(status.summary(true), idle);
 }
 
 #[cfg(test)]
@@ -1028,6 +1123,21 @@ mod tests {
             clipboard_hash(&decoded),
             clipboard_hash(&Content::Rich("hi".into(), rtf.to_vec()))
         );
+    }
+
+    #[cfg(win_mac_desktop)]
+    #[test]
+    fn html_hash_includes_markup_and_fallback_text() -> Result<()> {
+        use crate::clipboard::Content;
+        let content = Content::Html("你好".into(), "<b>你好</b>".into());
+        let (format, bytes) = content.encode()?;
+        assert_eq!(format, HTML);
+        assert_eq!(clipboard_hash(&content), clipboard_hash(&decode_html(&bytes)?));
+        for changed in [Content::Html("hi".into(), "<b>你好</b>".into()),
+                        Content::Html("你好".into(), "<i>你好</i>".into())] {
+            assert_ne!(clipboard_hash(&content), clipboard_hash(&changed));
+        }
+        Ok(())
     }
 
     #[cfg(win_mac_desktop)]

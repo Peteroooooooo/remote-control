@@ -76,16 +76,72 @@ pub(super) struct Identity {
 #[cfg(windows)]
 fn handle(file: &File) -> HANDLE { HANDLE(file.as_raw_handle()) }
 
+// IO_REPARSE_TAG_CLOUD through IO_REPARSE_TAG_CLOUD_F. Neither junctions,
+// symlinks nor any unknown tag may opt into the cloud-file exception.
+#[cfg(any(windows, test))]
+fn cloud_tag(tag: u32) -> bool {
+    tag & !0x0000_f000 == 0x9000_001a
+}
+
+#[cfg(windows)]
+pub(super) fn safe_entry(path: &Path, meta: &Metadata) -> bool {
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
+        return true;
+    }
+    let mut data = WIN32_FIND_DATAW::default();
+    // Enumeration is advisory. Every opened handle is checked again below.
+    unsafe {
+        let Ok(search) = FindFirstFileW(&windows::core::HSTRING::from(path.as_os_str()), &mut data) else {
+            return false;
+        };
+        let _ = FindClose(search);
+    }
+    cloud_tag(data.dwReserved0)
+}
+
+#[cfg(windows)]
+pub(super) fn safe_handle(file: &File, attrs: u32) -> Result<bool> {
+    if attrs & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
+        return Ok(true);
+    }
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    unsafe {
+        GetFileInformationByHandleEx(
+            handle(file),
+            FileAttributeTagInfo,
+            (&mut info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+            size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )?;
+    }
+    Ok(cloud_tag(info.ReparseTag))
+}
+
+#[cfg(windows)]
+fn file_info(file: &File) -> Result<BY_HANDLE_FILE_INFORMATION> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(handle(file), &mut info) }?;
+    Ok(info)
+}
+
+#[cfg(windows)]
+fn file_key(info: &BY_HANDLE_FILE_INFORMATION) -> (u64, u64) {
+    (
+        info.dwVolumeSerialNumber as u64,
+        (info.nFileIndexHigh as u64) << 32 | info.nFileIndexLow as u64,
+    )
+}
+
 pub(super) fn identity(file: &File) -> Result<Identity> {
     let m = file.metadata()?;
     ensure!(m.is_file(), "not a regular file");
     #[cfg(windows)]
     let key = {
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        unsafe { GetFileInformationByHandle(handle(file), &mut info) }?;
-        ensure!(info.nNumberOfLinks == 1 && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
-            "linked files cannot be transferred");
-        (info.dwVolumeSerialNumber as u64, (info.nFileIndexHigh as u64) << 32 | info.nFileIndexLow as u64)
+        let info = file_info(file)?;
+        ensure!(
+            info.nNumberOfLinks == 1 && safe_handle(file, info.dwFileAttributes)?,
+            "linked files cannot be transferred"
+        );
+        file_key(&info)
     };
     #[cfg(unix)]
     let key = {
@@ -167,7 +223,10 @@ impl Dir {
                     other => other?,
                 };
                 let meta = f.metadata()?;
-                ensure!(meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0, "unsafe directory");
+                ensure!(
+                    meta.is_dir() && safe_handle(&f, meta.file_attributes())?,
+                    "unsafe directory"
+                );
                 out._guard.push(f);
             }
             #[cfg(unix)]
@@ -190,6 +249,75 @@ impl Dir {
         let name = path.file_name().and_then(|n| n.to_str()).context("invalid file name")?;
         validate(name)?;
         Ok((Self::open(path.parent().context("no parent")?, false)?, name))
+    }
+
+    // Compare open handles to cover alternate casing and 8.3 path aliases.
+    // All identity errors fail closed. The drive root cannot be a child.
+    #[cfg(windows)]
+    fn contains_handle(&self, target: &File) -> Result<bool> {
+        let key = file_key(&file_info(target)?);
+        for ancestor in &self._guard {
+            if file_key(&file_info(ancestor)?) == key {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Browser changes are confined to a single validated child. Rename never
+    /// overwrites. Delete never descends into a directory, even if it changes.
+    pub(super) fn change(&self, name: &str, rename_to: Option<&str>, home: &Path) -> Result<()> {
+        validate(name)?;
+        if let Some(to) = rename_to {
+            validate(to)?;
+        }
+        let protected = crate::i18n::tr(
+            "不能修改主目录或其上级目录",
+            "Cannot change the home folder or an ancestor",
+        );
+        ensure!(!home.starts_with(self.path.join(name)), "{protected}");
+        #[cfg(windows)]
+        let home = Self::open(home, false)?;
+        #[cfg(windows)]
+        let file = {
+            let file = OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES.0 | DELETE.0)
+                .share_mode(FILE_SHARE_READ.0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0)
+                .open(self.path.join(name))?;
+            ensure!(
+                safe_handle(&file, file.metadata()?.file_attributes())?,
+                "{}",
+                crate::i18n::tr(
+                    "不能操作链接或未知重解析点",
+                    "Cannot change a link or unknown reparse point"
+                )
+            );
+            ensure!(!home.contains_handle(&file)?, "{protected}");
+            file
+        };
+        #[cfg(unix)]
+        let file = open_at(&self.fd, &CString::new(name)?, libc::O_RDONLY)?;
+        let meta = file.metadata()?;
+        if !meta.is_dir() {
+            identity(&file)?;
+        }
+        if let Some(to) = rename_to {
+            return self.publish(name, &file, to).map_err(Into::into);
+        }
+        #[cfg(unix)]
+        if meta.is_dir() {
+            let leaf = CString::new(name)?;
+            let check = open_at(&self.fd, &leaf, libc::O_DIRECTORY | libc::O_RDONLY)?.metadata()?;
+            ensure!(
+                (meta.dev(), meta.ino()) == (check.dev(), check.ino()),
+                "{}",
+                crate::i18n::tr("目录在操作时发生变化", "Directory changed during operation")
+            );
+            checked(unsafe { libc::unlinkat(self.fd.as_raw_fd(), leaf.as_ptr(), libc::AT_REMOVEDIR) })?;
+            return Ok(());
+        }
+        self.discard_temp(name, &file)
     }
 
     pub fn free(&self) -> Result<u64> {
@@ -228,6 +356,18 @@ impl Dir {
         let (dir, name) = Self::parent(path)?;
         let file = dir.open_file(name, false, false)?;
         let stamp = identity(&file)?;
+        #[cfg(windows)]
+        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            // The no-follow guard denies write/delete sharing. Re-open this
+            // verified cloud file normally so the provider can hydrate its data.
+            let data = File::open(path)?;
+            ensure!(
+                identity(&data)? == stamp,
+                "{}",
+                crate::i18n::tr("云文件在打开时发生变化", "Cloud file changed while opening")
+            );
+            return Ok((data, stamp));
+        }
         Ok((file, stamp))
     }
 
@@ -238,7 +378,9 @@ impl Dir {
         let mut add = |name: String, meta: Metadata| {
             if validate(&name).is_err() || !(meta.is_file() || meta.is_dir()) { return; }
             #[cfg(windows)]
-            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 { return; }
+            if !safe_entry(&self.path.join(&name), &meta) {
+                return;
+            }
             entries.push((name, meta.is_dir(), if meta.is_dir() { 0 } else { meta.len() }));
         };
         #[cfg(windows)]
@@ -438,6 +580,43 @@ fn competing_name_cannot_be_overwritten_by_publish_or_rollback() -> Result<()> {
     assert_eq!(fs::read(base.join("original"))?, b"third");
     assert_eq!(fs::read(base.join(".backup.rcpart"))?, b"old");
     assert_eq!(fs::read(base.join("copy"))?, b"new");
+    fs::remove_dir_all(base)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn onedrive_tags_are_not_name_surrogates() {
+    for variant in 0..16 {
+        assert!(cloud_tag(0x9000_001a | variant << 12));
+    }
+    for tag in [0, 0xa000_0003, 0xa000_000c, 0x9000_001b, 0x9001_001a, 0xb000_001a] {
+        assert!(!cloud_tag(tag));
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn home_protection_matches_independent_handles_and_ancestors() -> Result<()> {
+    let base = std::env::temp_dir().join(format!("rc-home-{:032x}", nonce()?));
+    let users = base.join("Users");
+    let profile = users.join("Profile");
+    let sibling = users.join("Other");
+    fs::create_dir_all(&profile)?;
+    fs::create_dir(&sibling)?;
+    let home = Dir::open(&profile, false)?;
+    for (path, protected) in [(&base, true), (&users, true), (&profile, true), (&sibling, false)] {
+        let target = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(path)?;
+        assert_eq!(home.contains_handle(&target)?, protected);
+    }
+    let parent = Dir::open(&users, false)?;
+    assert!(parent.change("PROFILE", None, &profile).is_err());
+    assert!(parent.change("profile", Some("moved"), &profile).is_err());
+    assert!(profile.is_dir());
+    drop((parent, home));
     fs::remove_dir_all(base)?;
     Ok(())
 }

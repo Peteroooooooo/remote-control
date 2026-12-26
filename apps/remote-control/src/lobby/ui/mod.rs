@@ -864,7 +864,11 @@ impl host::LobbyApp for App {
                 }
             }
         }
-        ctx.request_repaint_after(Duration::from_secs(1));
+        // Snapshot and scene changes wake egui. Only running countdowns
+        // require a clock while the diagnostics panel is collapsed.
+        if !snap.codes.is_empty() || snap.batch.is_some() || snap.files_active || !self.b.sessions().is_empty() {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
     }
 }
 

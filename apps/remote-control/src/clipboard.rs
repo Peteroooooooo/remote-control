@@ -4,10 +4,10 @@
 //! because a host running as SYSTEM in the user's session (P1-4) has to run
 //! this thread on the user's desktop.
 //!
-//! Text is CF_UNICODETEXT, sent as UTF-8. Images are read from CF_DIBV5 /
+//! Text is CF_UNICODETEXT, sent as UTF-8. Images are read from PNG, CF_DIBV5 /
 //! CF_DIB (24 or 32 bits per pixel), sent as PNG, and set as a 32-bit CF_DIB
 //! (Windows makes CF_DIBV5 and CF_BITMAP from it). When both are on the
-//! clipboard only the text is sent: apps such as Word put a picture of the
+//! clipboard, prefer formatted prose to previews. Word puts a picture of the
 //! copied text next to it. Copied files and folders (CF_HDROP, what Explorer
 //! puts there) come before both; the other side's are set as an OLE data
 //! object of virtual files (`clipfiles`).
@@ -99,6 +99,7 @@ impl Hash for Remote {
 pub enum Content {
     Text(String),
     Rich(String, Vec<u8>),
+    Html(String, String),
     Image(Image),
     /// Files and folders copied here (their paths).
     Files(Vec<PathBuf>),
@@ -108,6 +109,7 @@ pub enum Content {
 impl Content {
     pub fn describe(&self) -> String {
         match self {
+            Content::Html(_, h) => format!("HTML ({} bytes)", h.len()),
             Content::Rich(_, r) => format!("RTF ({} bytes)", r.len()),
             Content::Text(t) => format!("text ({} bytes)", t.len()),
             Content::Image(i) => format!("image {}x{}", i.width, i.height),
@@ -124,6 +126,7 @@ impl Content {
     pub fn encode(&self) -> Result<(u8, Vec<u8>)> {
         Ok(match self {
             Content::Rich(t, r) => crate::rcy::rich(&t, &r),
+            Content::Html(t, h) => (crate::rcy::HTML, crate::rcy::markup::encode(&t, &h, MAX_TEXT)?),
             Content::Text(t) => (FORMAT_TEXT, t.as_bytes().to_vec()),
             Content::Image(i) => (FORMAT_PNG, png_encode(i)?),
             Content::Files(_) | Content::Remote(_) => bail!("files are not sent as clipboard data"),
@@ -134,6 +137,7 @@ impl Content {
     pub fn into_encoded(self) -> Result<(u8, Vec<u8>)> {
         Ok(match self {
             Content::Rich(t, r) => crate::rcy::rich(&t, &r),
+            Content::Html(t, h) => (crate::rcy::HTML, crate::rcy::markup::encode(&t, &h, MAX_TEXT)?),
             Content::Text(t) => (FORMAT_TEXT, t.into_bytes()),
             Content::Image(i) => (FORMAT_PNG, png_encode(&i)?),
             Content::Files(_) | Content::Remote(_) => bail!("files are not sent as clipboard data"),
@@ -149,6 +153,7 @@ impl Content {
                 Content::Text(String::from_utf8_lossy(data).into_owned())
             }
             crate::rcy::RTF => crate::rcy::decode_rich(&data)?,
+            crate::rcy::HTML => crate::rcy::decode_html(&data)?,
             FORMAT_PNG => Content::Image(png_decode(data)?),
             f => bail!("unknown clipboard format {f}"),
         })
@@ -166,6 +171,7 @@ impl Content {
                 Content::Text(text)
             }
             crate::rcy::RTF => crate::rcy::decode_rich(&data)?,
+            crate::rcy::HTML => crate::rcy::decode_html(&data)?,
             FORMAT_PNG => Content::Image(png_decode(&data)?),
             f => bail!("unknown clipboard format {f}"),
         })
@@ -468,6 +474,10 @@ fn with_global_bytes<T>(h: HANDLE, read: impl FnOnce(&[u8]) -> T) -> Result<T> {
     }
 }
 
+fn html_format() -> u32 {
+    unsafe { RegisterClipboardFormatW(w!("HTML Format")) }
+}
+
 fn rtf_format() -> u32 {
     unsafe { windows::Win32::System::DataExchange::RegisterClipboardFormatW(windows::core::w!("Rich Text Format")) }
 }
@@ -523,9 +533,17 @@ fn read(hwnd: HWND) -> Result<Option<Content>> {
             }
             log!("clipboard: an empty or unreadable list of copied files ({len} bytes)");
         }
-        if let Some(text) = unicode_text()? {
-            if text.len() > MAX_TEXT {
-                bail!("text of {} bytes is too long to send", text.len());
+        let text = unicode_text()?.filter(|t| t.len() <= MAX_TEXT).map(|text| {
+            let html = html_format();
+            if html != 0 && IsClipboardFormatAvailable(html).is_ok()
+                && let Ok(h) = GetClipboardData(html)
+                && let Ok(Some(fragment)) = with_global_bytes(h, |b| {
+                    if b.len() > MAX_TEXT { return None; }
+                    crate::rcy::markup::fragment(b)
+                })
+                && text.len() + fragment.len() + 4 <= MAX_TEXT
+            {
+                return Content::Html(text, fragment);
             }
             let format = rtf_format();
             if format != 0 && IsClipboardFormatAvailable(format).is_ok()
@@ -534,21 +552,36 @@ fn read(hwnd: HWND) -> Result<Option<Content>> {
                     let b = b.split(|x| *x==0).next()?;
                     (b.len()<=MAX_TEXT && b.starts_with(br"{\rtf")).then(|| b.to_vec())
                 }) {
-                return Ok(Some(Content::Rich(text,data)));
+                return Content::Rich(text, data);
             }
-            return Ok(Some(Content::Text(text)));
+            Content::Text(text)
+        });
+        if let Some(Content::Rich(t, _) | Content::Html(t, _)) = &text
+            && !crate::rcy::markup::prefer_image(t, true)
+        {
+            return Ok(text);
+        }
+        let png = RegisterClipboardFormatW(w!("PNG"));
+        if png != 0 && IsClipboardFormatAvailable(png).is_ok()
+            && let Ok(handle) = GetClipboardData(png)
+            && let Ok(Some(image)) = with_global_bytes(handle, |b| {
+                if b.len() > MAX_TRANSFER { return None; }
+                png_decode(b).ok()
+            })
+        {
+            return Ok(Some(Content::Image(image)));
         }
         for f in [CF_DIBV5, CF_DIB] {
             if IsClipboardFormatAvailable(f.0 as u32).is_ok()
                 && let Ok(h) = GetClipboardData(f.0 as u32)
             {
-                match with_global_bytes(h, dib_to_image) {
-                    Ok(image) => return Ok(Some(Content::Image(image?))),
+                match with_global_bytes(h, dib_to_image).and_then(|r| r) {
+                    Ok(image) => return Ok(Some(Content::Image(image))),
                     Err(e) => log!("clipboard: could not lock bitmap format {}: {e:#}", f.0),
                 }
             }
         }
-        Ok(None)
+        Ok(text)
     })();
     unsafe {
         let _ = CloseClipboard();
@@ -606,6 +639,13 @@ pub fn copy_image(hwnd: HWND, img: &Image) -> Result<()> {
 
 fn write(hwnd: HWND, c: &Content) -> Result<()> {
     match c {
+        Content::Html(t, html) => replace_clipboard(hwnd, false, || {
+            write_text(t)?;
+            let format = html_format();
+            anyhow::ensure!(format != 0, crate::i18n::tr("无法注册 HTML 剪贴板格式", "Cannot register HTML clipboard format"));
+            let data = crate::rcy::markup::cf_html(html);
+            write_global(format, data.len(), |out| out[..data.len()].copy_from_slice(&data))
+        }),
         Content::Rich(t, r) => replace_clipboard(hwnd, false, || {
             write_text(t)?;
             let f = rtf_format();

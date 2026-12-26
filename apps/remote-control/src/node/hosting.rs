@@ -6,12 +6,23 @@ pub(super) const LINGER: Duration = Duration::from_secs(60);
 // may finish after a replacement, even one with the same device ID.
 type HostingToken = Arc<std::sync::atomic::AtomicBool>;
 
+impl St {
+    pub(super) fn close_background(&self, peer: Option<EndpointId>, code: u32) {
+        for (id, conn, _) in self.background.values() {
+            if peer.is_none_or(|p| p == *id) {
+                conn.close(code.into(), b"background access ended");
+            }
+        }
+    }
+}
+
 impl Shared {
     pub(super) fn disconnect_hosted_device(&self, st: std::sync::MutexGuard<'_, St>, id: EndpointId) {
         #[cfg(win_mac_desktop)]
         if let Some((peer, conn)) = &st.kvm && *peer == id {
             conn.close(net::CLOSE_DISCONNECTED.into(), b"permission revoked");
         }
+        st.close_background(Some(id), net::CLOSE_DISCONNECTED);
         if !st.hosting.as_ref().is_some_and(|h| h.id == id) { return; }
         self.disconnect_hosting(st, Some(id));
     }
@@ -22,6 +33,9 @@ impl Shared {
         #[cfg(win_mac_desktop)]
         if peer.is_none() && let Some((_, conn)) = &st.kvm {
             conn.close(net::CLOSE_DISCONNECTED.into(), b"disconnected locally");
+        }
+        if peer.is_none() {
+            st.close_background(None, net::CLOSE_DISCONNECTED);
         }
         if let Some(h) = st.hosting.take() {
             h.cut.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -156,7 +170,7 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, ep: iroh::Endpoint, conn: Con
         }
     };
     #[cfg(win_mac_desktop)]
-    let _video = term::kvm::Video::enter(device);
+    let _video = term::kvm::Video::hosted(device);
     #[cfg(win_mac_desktop)]
     let _scene = crate::rcy::SceneGuard::enter(crate::rcy::Scene::RemoteDesktop);
     let (hello, allow_privacy) = admitted_desktop(hello.0, auto_accept);
@@ -1130,21 +1144,74 @@ fn append_agent_audit(
     }
 }
 
+#[derive(Clone)]
+enum Permit {
+    Exclusive(HostingToken),
+    Background(usize),
+}
+
+fn background_request(open: &term::Open) -> bool {
+    use term::What::*;
+    matches!(open.what, WslSsh | FileSync | FileBrowse)
+        || (matches!(open.what, Get | Put) && open.flags == term::protocol::FLAG_SAFE_FILE
+            && !crate::files::browser::is_desktop_drop(open))
+}
+
+// Register under the revocation lock. Each stream obtains a fresh grant, even
+// on the same connection. No session registry, control bar or LINGER use.
+async fn admit_background(sh: &Shared, device: EndpointId, conn: &Connection) -> Result<(String, Permit), u32> {
+    let unlocked = unlock_check(sh, Access::Command).await;
+    let mut st = sh.st.lock().unwrap();
+    #[cfg(windows)]
+    check_update_handoff(&sh.pending_update)?;
+    if device == sh.me || st.store.is_forgotten(&device) { return Err(net::CLOSE_NOT_MET); }
+    check_access(&st, &device, Access::Command, unlocked)?;
+    if sh.is_stopped() || conn.close_reason().is_some() { return Err(net::CLOSE_STOPPED); }
+    let id = conn.stable_id();
+    st.background.entry(id).or_insert_with(|| (device, conn.clone(), 0)).2 += 1;
+    Ok((sh.shown_name(&st, &device), Permit::Background(id)))
+}
+
+async fn background_ended(sh: &Shared, device: EndpointId, conn: &Connection) {
+    loop {
+        tokio::select! {
+            _ = conn.closed() => return,
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+        let unlocked = unlock_check(sh, Access::Command).await;
+        let check = check_access(&sh.st.lock().unwrap(), &device, Access::Command, unlocked);
+        if sh.is_stopped() || check.is_err() {
+            conn.close(check.err().unwrap_or(net::CLOSE_STOPPED).into(), b"background access ended");
+            return;
+        }
+    }
+}
+
 // Release the hosting slot back to LINGER once each stream finishes so an
 // idle pooled CLI connection (up to 180 s) does not lock out other
 // auto-accept devices with CLOSE_BUSY.
 struct HostingUseGuard {
     sh: Arc<Shared>,
     active: Arc<std::sync::atomic::AtomicUsize>,
-    token: HostingToken,
+    permit: Permit,
     linger: bool,
 }
 impl Drop for HostingUseGuard {
     fn drop(&mut self) {
         {
             let mut st = self.sh.st.lock().unwrap();
-            st.active_terms -= 1;
-            end_use(&mut st, &self.token, self.linger);
+            match &self.permit {
+                Permit::Exclusive(token) => {
+                    st.active_terms -= 1;
+                    end_use(&mut st, token, self.linger);
+                }
+                Permit::Background(id) => {
+                    if let Some((_, _, count)) = st.background.get_mut(id) {
+                        *count -= 1;
+                        if *count == 0 { st.background.remove(id); }
+                    }
+                }
+            }
         }
         self.active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         self.sh.changed();
@@ -1165,7 +1232,11 @@ fn active_drop_session(sh: &Shared, st: &St, device: EndpointId) -> Option<Conne
 async fn admit_terminal(
     sh: &Arc<Shared>, device: EndpointId, conn: &Connection, send: &mut iroh::endpoint::SendStream,
     open: &term::Open,
-) -> Result<(String, HostingToken, Option<Connection>), u32> {
+) -> Result<(String, Permit, Option<Connection>), u32> {
+    if background_request(open) {
+        let (name, permit) = admit_background(sh, device, conn).await?;
+        return Ok((name, permit, None));
+    }
     #[cfg(win_mac_desktop)]
     if crate::files::browser::is_desktop_drop(open) {
         let mut st = sh.st.lock().unwrap();
@@ -1180,10 +1251,10 @@ async fn admit_terminal(
         let name = sh.shown_name(&st, &device);
         // The existing live desktop is the sole source of this grant.
         let token = start_hosting(sh, &mut st, device, &name, Access::Command);
-        return Ok((name, token, Some(source)));
+        return Ok((name, Permit::Exclusive(token), Some(source)));
     }
     admit_inner(sh, device, conn, send, &term::frame(term::WAITING, &[]), Access::terminal(open.what), false)
-        .await.map(|(name, _, token, _)| (name, token, None))
+        .await.map(|(name, _, token, _)| (name, Permit::Exclusive(token), None))
 }
 
 #[cfg(win_mac_desktop)]
@@ -1215,6 +1286,79 @@ fn admit_kvm<'a>(sh: &'a Shared, device: EndpointId, conn: &Connection) -> Resul
     drop(st);
     sh.changed();
     Ok(KvmUse(sh, conn.stable_id()))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn background_streams_share_transport_without_blocking_desktop_and_revoke_together() -> Result<()> {
+    use iroh::{EndpointAddr, RelayMode, endpoint::presets::Minimal};
+    let dir = super::handoff_tests::temp_dir("background-admission");
+    std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n")?;
+    let mut opts = test_options();
+    opts.key = dir.join("device.key");
+    opts.lan = false;
+    #[cfg(win_mac_desktop)]
+    { opts.manage_vdisplays = false; }
+    let node = Node::start(opts).await?;
+    let endpoint = || Endpoint::builder(Minimal).relay_mode(RelayMode::Disabled)
+        .clear_ip_transports().bind_addr("127.0.0.1:0").unwrap();
+    let server = endpoint().alpns(vec![term::ALPN.to_vec()]).bind().await?;
+    let client = endpoint().bind().await?;
+    let addr = EndpointAddr::new(server.id()).with_ip_addr(server.bound_sockets()[0]);
+    let (out, incoming) = tokio::join!(client.connect(addr, term::ALPN), async {
+        server.accept().await.unwrap().await
+    });
+    let (_out, incoming) = (out?, incoming?);
+    let id = client.id();
+    assert!(matches!(admit_background(&node.sh, id, &incoming).await, Err(net::CLOSE_NOT_MET)));
+    {
+        let mut st = node.sh.st.lock().unwrap();
+        st.settings.lock_control = true;
+        st.store.add(id).auto_accept = false;
+    }
+    assert!(matches!(admit_background(&node.sh, id, &incoming).await, Err(net::CLOSE_LOCKED)));
+    node.sh.st.lock().unwrap().store.get_mut(&id).unwrap().auto_accept = true;
+    let active = Arc::new(std::sync::atomic::AtomicUsize::new(2));
+    let mut guards = Vec::new();
+    for _ in 0..2 {
+        let (_, permit) = admit_background(&node.sh, id, &incoming).await.unwrap();
+        guards.push(HostingUseGuard { sh: node.sh.clone(), active: active.clone(), permit, linger: false });
+    }
+    drop(guards.pop());
+    {
+        let mut st = node.sh.st.lock().unwrap();
+        assert!(st.hosting.is_none() && st.active_terms == 0);
+        assert_eq!(st.background[&incoming.stable_id()].2, 1);
+        assert!(incoming.close_reason().is_none());
+        st.settings.lock_control = false;
+        assert_eq!(check_access(&st, &id, Access::Command, || false), Err(net::CLOSE_LOCKED));
+        st.store.get_mut(&id).unwrap().auto_accept = false;
+        node.sh.disconnect_hosted_device(st, id);
+    }
+    assert!(incoming.close_reason().is_some());
+    drop(guards);
+    assert!(node.sh.st.lock().unwrap().background.is_empty());
+    client.close().await;
+    server.close().await;
+    node.stop().await;
+    drop(node);
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+#[test]
+fn background_channel_boundaries_keep_manual_drops_tied_to_desktop() {
+    use term::What::*;
+    for what in [WslSsh, FileBrowse, FileSync, Exec, Shell, KvmInput, Get, Put] {
+        let mut open = term::Open::basic(what, "~/Desktop/file".into(), String::new());
+        assert_eq!(background_request(&open), matches!(what, WslSsh | FileBrowse | FileSync));
+        if matches!(what, Get | Put) {
+            open.flags = term::protocol::FLAG_SAFE_FILE;
+            assert!(background_request(&open));
+            open.cwd = "rcy/desktop-drop/1".into();
+            assert_eq!(background_request(&open), what == Get);
+        }
+    }
 }
 
 #[cfg(all(test, win_mac_desktop))]
@@ -1268,14 +1412,14 @@ async fn kvm_requires_a_saved_grant_and_never_takes_the_desktop_slot() -> Result
 #[cfg(win_mac_desktop)]
 async fn serve_kvm(
     sh: &Shared, device: EndpointId, conn: &Connection,
-    send: iroh::endpoint::SendStream, recv: iroh::endpoint::RecvStream, os: &str,
+    send: iroh::endpoint::SendStream, recv: iroh::endpoint::RecvStream, open: &term::Open,
 ) {
     let _guard = match admit_kvm(sh, device, conn) {
         Ok(guard) => guard,
         Err(code) => return conn.close(code.into(), b"KVM refused"),
     };
     log!("KVM admitted for {}", device.fmt_short());
-    let serving = term::kvm::serve(device, conn, send, recv, &sh.opts.key, sh.opts.service, os);
+    let serving = term::kvm::serve(device, conn, send, recv, &sh.opts.key, sh.opts.service, sh.me, open);
     tokio::pin!(serving);
     // Settings changes and screen locks can occur without a disconnect.
     // Close the connection, then let the session release input and join its workers.
@@ -1318,7 +1462,7 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
     };
     #[cfg(win_mac_desktop)]
     if open.what == term::What::KvmInput {
-        return serve_kvm(&sh, device, &conn, send, recv, &open.text).await;
+        return serve_kvm(&sh, device, &conn, send, recv, &open).await;
     }
     let (name, token, source) =
         match admit_terminal(&sh, device, &conn, &mut send, &open).await {
@@ -1336,11 +1480,11 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
                         send: iroh::endpoint::SendStream,
                         recv: iroh::endpoint::RecvStream,
                         name: String,
-                        token: HostingToken,
+                        token: Permit,
                         source: Option<Connection>,
                         active: Arc<std::sync::atomic::AtomicUsize>| {
         active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let guard = HostingUseGuard { sh: sh.clone(), active, token, linger: open.what != term::What::Shell && source.is_none() };
+        let guard = HostingUseGuard { sh: sh.clone(), active, permit: token, linger: open.what != term::What::Shell && source.is_none() };
         tokio::spawn(async move {
             let started = Instant::now();
             let what = open.what;
@@ -1348,11 +1492,15 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
                 let st = sh.st.lock().unwrap();
                 // A local downgrade may have cut this use after admission but
                 // before the worker ran. Register under the same lock as revoke.
-                if !can_register(&st, device, &guard.token) {
-                    conn.close(net::CLOSE_DISCONNECTED.into(), b"permission revoked");
+                if let Permit::Exclusive(token) = &guard.permit {
+                    if !can_register(&st, device, token) {
+                        conn.close(net::CLOSE_DISCONNECTED.into(), b"permission revoked");
+                        return;
+                    }
+                    host::track(&conn);
+                } else if sh.is_stopped() || conn.close_reason().is_some() {
                     return;
                 }
-                host::track(&conn);
                 st.settings.ai_admin
             };
             log!(
@@ -1366,6 +1514,16 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
                 #[cfg(win_mac_desktop)]
                 sh.vdisplay.clone(),
             );
+            let background = matches!(guard.permit, Permit::Background(_));
+            let serving = async {
+                if !background { return serving.await; }
+                tokio::select! {
+                    biased;
+                    _ = background_ended(&sh, device, &conn) => Err(anyhow::anyhow!(
+                        crate::i18n::tr("后台连接已关闭", "Background connection closed"))),
+                    result = serving => result,
+                }
+            };
             #[cfg(win_mac_desktop)]
             let r = if let Some(source) = source {
                 let ended = async {
@@ -1393,10 +1551,12 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
             // The stream is finished. Neither DPI restoration nor audit I/O
             // should keep a hosting use alive or postpone its LINGER timer.
             drop(guard);
-            #[cfg(win_mac_desktop)]
-            host::untrack(&conn, &sh.privacy).await;
-            #[cfg(not(win_mac_desktop))]
-            host::remove(&conn);
+            if !background {
+                #[cfg(win_mac_desktop)]
+                host::untrack(&conn, &sh.privacy).await;
+                #[cfg(not(win_mac_desktop))]
+                host::remove(&conn);
+            }
             if let Err(e) = &r {
                 log!("{what:?} for {name}: {e:#}");
             }
@@ -1404,7 +1564,7 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
         });
     };
 
-    // `admit_inner` already acquired the first hosting use for `open`.
+    // Admission already registered the first stream.
     spawn_stream(sh.clone(), conn.clone(), open, send, recv, name, token, source, active.clone());
 
     // Keep accepting additional bi-streams on this admitted connection (pooled CLI reuse).
@@ -1846,12 +2006,12 @@ async fn stuck_disconnect_is_generation_safe_and_pooled_streams_expire_after_lin
         let mut st = node.sh.st.lock().unwrap();
         let token = start_hosting(&node.sh, &mut st, peer, "peer", Access::Command);
         active.fetch_add(1, Ordering::SeqCst);
-        HostingUseGuard { sh: node.sh.clone(), active: active.clone(), token, linger: true }
+        HostingUseGuard { sh: node.sh.clone(), active: active.clone(), permit: Permit::Exclusive(token), linger: true }
     };
     for lobby in [false, true] {
         node.sh.st.lock().unwrap().hosting = Some(slot());
         let old = stream();
-        let token = old.token.clone();
+        let Permit::Exclusive(token) = old.permit.clone() else { unreachable!() };
         if lobby {
             assert!(node.request("disconnect").starts_with("ok\t"));
         } else {
@@ -1877,7 +2037,8 @@ async fn stuck_disconnect_is_generation_safe_and_pooled_streams_expire_after_lin
     let mut guards: Vec<_> = (0..8).map(|_| stream()).collect();
     {
         let mut st = node.sh.st.lock().unwrap();
-        end_use(&mut st, &guards[0].token, false);
+        let Permit::Exclusive(token) = &guards[0].permit else { unreachable!() };
+        end_use(&mut st, token, false);
     }
     while let Some(guard) = guards.pop() {
         drop(guard);

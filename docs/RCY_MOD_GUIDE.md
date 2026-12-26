@@ -2,7 +2,7 @@
 
 本分支以 [Peteroooooooo/remote-control](https://github.com/Peteroooooooo/remote-control) 的 AGPL-3.0 程式為基礎。以下為 YChen0317/rcY 在 926b9ca 之後的修改。保留原授權、套件、執行檔及 Gradle 目錄。發行流程與下載來源以本倉庫為準。
 
-**先在兩端使用相同版本的 rcY 並完成配對。** 上游發行包不含本分支的擴充功能。rcY 預設停用上游自動更新，桌面端在設定本分支的簽章公鑰前不會請求更新清單。首次測試 KVM 或隱私屏時，請保留可操作的本機鍵鼠與實體螢幕。
+**先完成配對。建議兩端都使用新版 rcY 以啟用全部功能。** 上游發行包不含本分支的擴充功能。rcY 預設停用上游自動更新，桌面端在設定本分支的簽章公鑰前不會請求更新清單。首次測試 KVM 或隱私屏時，請保留可操作的本機鍵鼠與實體螢幕。
 
 | 想做的事 | 從哪裡開始 |
 | --- | --- |
@@ -28,23 +28,30 @@
 | 6 · WslSsh | Windows 主機的 WSL SSH | `v2/rcy/wsl-ssh/1` |
 | 7 · KvmInput | 宿舍 KVM | `v2/rcy/kvm/1/windows` 或 `v2/rcy/kvm/1/macos`。未宣告平台的舊用戶端仍收到 `v2/rcy/kvm/1` |
 | 8 · FileSync | 單向同步及收件目錄查詢 | `v2/rcy/file-sync/1` |
-| 11 · FileBrowse | 查詢主目錄下的一層目錄 | `v2/rcy/file-browse/1` |
+| 11 · FileBrowse | 按需查詢一層目錄與檔案操作 | `v2/rcy/file-browse/1`，明確協商後可用 `v2/rcy/file-browse/2` |
+
+### 與 rcY 1.4.0 及手機互通
+
+- WSL SSH、KVM、同步、檔案瀏覽和一般 `FLAG_SAFE_FILE` 串流逐條檢查配對、免確認和鎖屏策略。它們不佔桌面或一般終端名額，不啟動視訊管線，也不顯示控屏浮條。撤權、降級或節點停止會關閉相關連線。人工批准拖放的限制見下文。若主機仍是 1.4.0，主機側的舊准入與保留時間仍然生效。
+- 新 KVM 控制端在 `OPEN.cwd` 傳送 `rcy/kvm-bounds/1` 或自動連線的 `rcy/kvm-bounds/1/auto`。保留原來的 `OPEN.text` 和 `READY`。主機只向明確宣告的控制端傳送桌面尺寸。任一端未支援時仍用原有的歸一化位移。
+- 檔案瀏覽先用 v1 的可選 `extended`、`drives`、`next` 欄位探測。進階操作使用 `OPEN.cwd = "rcy/file-browse/2"`，必須收到完整 v2 READY 才回傳 DATA 內的 JSON 請求。舊主機仍能列目錄、上下載，無法使用的新操作會提示版本限制。
+- Android 套件和桌面握手不變。舊版 `rcy.json`、`rcy-sync.json`、`vdisplay-view.txt` 均可沿用。新增的可選設定在預設值時不寫入。若要降版，請先移除舊版不認識的非預設欄位，並備份設定與索引。
 
 ## 設定
 
-在大廳主畫面、Windows 托盤和 macOS 選單列可查看遠端桌面、宿舍 KVM、WSL SSH 監聽或傳輸、資料夾同步等同時進行的活動。只有最後一項結束後才會恢復待機。KVM 等候網路、重連或因桌面連線而暫停時，可在設定頁檢查原因。
+在大廳主畫面、Windows 托盤和 macOS 選單列可查看遠端桌面、宿舍 KVM、WSL SSH 傳輸、資料夾同步等同時進行的活動。僅開啟 WSL 監聽時，位址在選單詳情中顯示，開始轉送才算活動。最後一項結束後，節點連上中繼才會顯示線上待機，節點或中繼不可用時顯示離線。舊版節點未報告中繼狀態時，也可由活躍對端判斷連線。KVM 等候網路、重連或因桌面連線而暫停時，可在設定頁檢查原因。
 
 在 **設定 → rcY** 選擇已配對的控制目標，按 **儲存 rcY 設定**。大廳和托盤可即時啟停 KVM 或 WSL 監聽。更換目標或監聽位址會結束舊的工作及其 SSH 連線。只對信任的裝置開啟免確認控制。以下範例使用配對名稱 `laptop`，設定中的自動啟動目標則需完整 ID。
 
-`rcy.json` 與目前金鑰的 `settings.txt` 同目錄。預設路徑為 Windows 的 `%APPDATA%\remote-control` 或 macOS 的 `~/Library/Application Support/remote-control`。服務模式需核對服務使用的目錄。大廳會依檔案修改時間和大小重新載入，儲存時只更新已編輯的欄位。設定檔會拒絕未知欄位。
+`rcy.json` 與目前金鑰的 `settings.txt` 同目錄。預設路徑為 Windows 的 `%APPDATA%\remote-control` 或 macOS 的 `~/Library/Application Support/remote-control`。服務模式需核對服務使用的目錄。場景管理器監看設定目錄，以 200 毫秒合併 `rcy.json`、`rcy-sync.json` 的變更，也接受顯式重新載入。監看初始化失敗時每 30 秒檢查一次。大廳編輯器會檢查檔案修改時間和大小，儲存時只更新已編輯的欄位。設定檔會拒絕未知欄位。
 
 服務、大廳與獨立 CLI 透過本機節點交換活動及桌面對端。預設設定檔每秒更新執行中的跨程序工作，程序異常結束後記錄約 6 秒到期。自訂金鑰使用所屬節點和程序內狀態，避免資料混入預設設定檔。狀態報告不授予控制或檔案存取權。
 
-以下為可合併至設定檔的範例，請只開啟需要的權限。空白的自動啟動欄位表示停用。
+以下為預設設定。請只開啟需要的權限。空白的自動啟動欄位表示停用。
 
 ```json
 {
-  "kvm_enabled": true,
+  "kvm_enabled": false,
   "kvm_edge": "Right",
   "kvm_rtt_ms": 3.0,
   "dorm_ssids": [],
@@ -56,15 +63,17 @@
   "wsl_idle_shutdown_secs": 900,
   "wsl_dedicated": false,
   "wsl_tunnel_peer": "",
-  "wsl_tunnel_enabled": false,
+  "wsl_tunnel_enabled": true,
   "wsl_listen": "127.0.0.1:2222",
   "clipboard_mib": 64,
-  "smart_mac_keys": true,
+  "smart_mac_keys": false,
   "smart_windows_keys": false,
   "capture_system_keys": true,
   "drop_target_dir": "Downloads",
   "drop_copy_remote_path": false,
-  "match_display": true,
+  "match_display": false,
+  "mac_local_ime": false,
+  "sync_root_dir": "",
   "sync_receive": false
 }
 ```
@@ -96,11 +105,13 @@ remote-control rcy-config --dorm-ssid "Dorm Wi-Fi" --dorm-gateway-mac 02:11:22:3
 remote-control rcy-config --wsl-listen 127.0.0.1:2222 --wsl-tunnel-enabled true
 ```
 
-KVM 只向可直連的 LAN 位址撥號。兩端會檢查對端路由所屬的實體網卡和子網路，排除 VPN、EasyTier 和 TUN。IPv4 支援私有位址、鏈路本地位址與校園網常用的 `100.64.0.0/10`。IPv6 需同一網段且前綴長度至少 64。每個非空白名單都必須在同一張網卡上符合。閘道 MAC 來自系統鄰居快取。macOS 如無法讀取 SSID，請檢查定位服務及啟動程式的權限。
+KVM 只向可直連的 LAN 位址撥號。兩端會檢查對端路由所屬的實體網卡和子網路，排除 VPN、EasyTier 和 TUN。IPv4 支援私有位址、鏈路本地位址與校園網常用的 `100.64.0.0/10`。IPv6 需同一網段且前綴長度至少 64。Wi-Fi 必須在同一張網卡上符合所有已填白名單。若同時填寫 SSID 和閘道 MAC，沒有 SSID 的實體有線網卡可憑符合的閘道 MAC 通過。只有 SSID 時不能用有線網路繞過；無法讀取名稱的 Wi-Fi 也不能視為有線。閘道 MAC 來自系統鄰居快取。macOS 如無法讀取 SSID，請檢查定位服務及啟動程式的權限。
 
 預設進入門檻為 3 ms。啟用後連續 4 次採樣達到門檻，或單次超過兩倍門檻，會退回待機。網路探測逾時暫停輸入並重試。移動事件先合併，再與按鍵及點擊循序走可靠串流。
 
-KVM 使用獨立准入，不占用主機的桌面或終端名額。任一端出現遠端桌面（包括手機連線）都會暫停 KVM 並釋放按鍵。桌面結束後重新判斷條件。暫時斷線後退避重連，最長間隔 30 秒。明確拒絕或撤銷權限後停止重試。
+新版雙方互設自動連線時由配對 EndpointId 較小的一方控制，診斷會列出仲裁原因。若 1.4.0 主動連入，新版會優先接受該連線，暫停向同一裝置的自動撥號，斷開後恢復。A、B 任一方正被其他裝置控制，或 A、B 正在彼此遠端桌面時，KVM 會暫停並釋放按鍵。A 主控無關的 C 時仍保留 A、B 間的鍵鼠與剪貼簿。舊版跨程序狀態沒有方向時會保守暫停。桌面結束後重新判斷條件。暫時斷線後退避重連，最長間隔 30 秒。明確拒絕或撤銷權限後停止重試。
+
+主機和控制端會重新取得變更後的多螢幕範圍。使用新版尺寸資訊時，位移依目標桌面寬高換算。Windows 若有遊戲、RDP 或 VM 暫時限制游標，本次穿越會略過；解除限制後可再試。macOS 請在「隱私權與安全性」授予輔助使用及輸入監控權。在打包的 app 中探測 Wi-Fi 可觸發定位授權。開啟「安全鍵盤輸入」時請依診斷提示解除後再試。
 
 ### Windows 主機和 WSL SSH
 
@@ -130,6 +141,12 @@ sudo systemctl restart ssh.service
 ss -ltn
 ```
 
+可從主機 CLI 設定發行版、連接埠與回收策略。以下指令保留專用模式關閉。
+
+```sh
+remote-control rcy-config --wsl-ssh-enabled true --wsl-distro Ubuntu --wsl-ssh-port 2223 --wsl-dedicated false --wsl-idle-shutdown-secs 900
+```
+
 在 Windows 主機開啟 `wsl_ssh_enabled`，確認發行版名稱和連接埠一致。Windows 的 2223 埠需留給該 WSL 服務。主機先連回環位址，只有收到拒絕才用 `wsl.exe` 啟動 sshd，每 200 毫秒重試，整個啟動流程上限 35 秒。服務模式需由 WSL 擁有者登入主控台。SSH 仍會驗證主機指紋與金鑰。
 
 在 Windows 裝置選單按 **Copy WSL SSH config**，或執行 `remote-control wsl-ssh-config laptop` 產生帶有執行檔路徑的設定。將設定放入用戶端的 `~/.ssh/config`，供 OpenSSH 或 VS Code Remote-SSH 使用。若執行檔已在 PATH 中，也可以使用下列範例。
@@ -149,58 +166,67 @@ remote-control wsl-tunnel laptop -L 127.0.0.1:2222
 ssh -p 2222 your_linux_user@127.0.0.1
 ```
 
-`-L` 與 `--listen` 等效。省略時使用 `wsl_listen`，只允許回環位址與非零連接埠。大廳可用 `wsl_tunnel_enabled` 啟停已選目標。若沒有本機節點，WSL 命令可用預設設定檔既有的 `devices.txt` 和 `device.key` 連至已配對的電腦。明確拒絕時不會繞過節點。每個 SSH 用戶端各自開啟串流並驗證版本。同一監聽器可重用連線，關閉單一串流不會中斷其他工作階段。
+`-L` 與 `--listen` 等效。省略時使用 `wsl_listen`，只允許回環位址與非零連接埠。大廳可用 `wsl_tunnel_enabled` 啟停已選目標。若沒有本機節點，WSL 命令可用預設設定檔既有的 `devices.txt` 和 `device.key` 連至已配對的電腦。明確拒絕時不會繞過節點。每個 SSH 用戶端各自開啟串流並驗證版本。大廳綁定失敗時會顯示原因並以 1–30 秒退避重試，可按「立即重試」。主機最多允許 16 條並發 SSH 串流，超限回傳 ERROR。同一監聽器可重用連線，關閉單一串流不會中斷其他工作階段。
 
 - **直連**的 `OPEN.text` 為空。`READY` 後立即雙向轉送原始 SSH 位元組，允許伺服器先送出識別字串。
 - **透過大廳連線池**時，請求帶有 `OPEN.text = "rcy/wsl-frames/1"`。主機只在收到這個標記時，才於 `READY` 前回報分幀能力，用戶端確認版本後送出空的 `DATA`。主機等待確認最多 30 秒。逾時、提早結束或格式錯誤會關閉該串流，絕不在同一串流切換成原始 SSH。
 
 舊主機若回覆相容的 `READY` 卻沒有宣告能力，用戶端會在讀取標準輸入前改用新的直連。為避免舊版主機仍用三秒探測，請同步升級兩端。
 
-**閒置終止會停止發行版內所有工作。** 僅適合沒有其他背景工作的專用發行版。預設 `wsl_dedicated` 為 `false`。啟用後，成功連到 sshd 後，最後一條主機連線結束才開始計時，`wsl_idle_shutdown_secs` 預設 900 秒，設 0 可停用。到期會確認 SSH 開關、發行版、專用模式和閒置秒數未變、期間未新增連線、發行版仍在執行且沒有互動式 TTY。服務模式還要核對同一次主控台登入。無法確認時會跳過終止。無 TTY 的背景程序仍可能被中斷。其他 WSL 發行版及 Docker 仍可能占用記憶體。
+**閒置終止會停止發行版內所有工作。** 僅適合沒有其他背景工作的專用發行版。預設 `wsl_dedicated` 為 `false`。啟用後，成功連到 sshd 後，最後一條主機連線結束才開始計時，`wsl_idle_shutdown_secs` 預設 900 秒，設 0 可停用。到期會確認 SSH 開關、發行版、專用模式和閒置秒數未變、期間未新增連線、發行版仍在執行且沒有互動式 TTY。服務模式還要核對同一次主控台登入。能讀取 UTF-16LE 和 `WSL_UTF8=1` 的 UTF-8 清單，會嘗試 BusyBox 的 ps 語法，區分 tty1 登入提示與使用中的 shell。一般模式與服務模式的探測限時 5 秒，終止限時 15 秒。無法確認時會跳過終止。無 TTY 的背景程序仍可能被中斷。其他 WSL 發行版及 Docker 仍可能占用記憶體。
 
 ### 桌面輸入、剪貼簿與顯示
 
 - **macOS 檢視器與 KVM** 共用 `smart_mac_keys`。向非 Mac 主機傳送 ⌘ 與 A/C/F/L/N/O/P/R/S/T/V/W/X/Y/Z 的組合鍵時改用 Ctrl，可加 Shift。單按 ⌘ 仍代表 Win。可在會話選單切換。⌘C 在遠端終端可能中斷程式。
-- **Windows 控制 Mac** 時，一般 Ctrl 快捷鍵沿用 Command。Mac 主機可在設定開啟 `smart_windows_keys`。識別到 Windows 控制端且前景為 Terminal、iTerm2、Ghostty、Alacritty、kitty、WezTerm 或 Warp 時，Ctrl+C 會保留 Control+C。未識別的終端及編輯器內嵌終端仍用既有映射。
+- **Windows 控制 Mac** 時，一般 Ctrl 快捷鍵沿用 Command。Mac 主機可在設定開啟 `smart_windows_keys`。識別到 Windows 控制端且前景為 Terminal、iTerm2、Ghostty、Alacritty、kitty、WezTerm、Warp、Warp Preview、Hyper、Tabby、Termius 或 Rio 時，Ctrl+C 會保留 Control+C。主機端修改設定後不必重連。未識別的終端及編輯器內嵌終端仍用既有映射。
+- **macOS 本機輸入法** 預設關閉。設定或會話選單中啟用 `mac_local_ime` 後，本機組字、選字，提交的文字才以既有 `TextInput` 傳送。關閉則用實體按鍵。獲授權並聚焦時可透過 `capture_system_keys` 擷取 ⌘Tab、⌘Space。失焦會釋放鍵盤，⌃⌘Esc 在本機解除擷取。
 - **Windows 檢視器** 預設擷取系統快捷鍵。在工具列關閉 `capture_system_keys` 後，本機輸入法、表情面板和語音輸入可提交文字。失焦時清理按鍵和輸入法狀態。
-- **剪貼簿** 支援文字、RTF、PNG 與檔案清單。`ClipOffer` 序號 0 宣告 RTF 能力，舊端收到純文字。複製富文字時優先處理文字，避免誤傳預覽圖。Windows 同時提供 PNG 和 DIB。`clipboard_mib` 可設 1–256，文字上限仍為 16 MiB。Finder 延遲貼上每批最多暫存 1 GiB，逾時或連線結束時取消。
+- **剪貼簿** 支援文字、RTF、HTML、PNG 與檔案清單。桌面與 KVM 共用 `ClipOffer` 序號 0 宣告能力，格式 4 表示 RTF，5 表示 RTF 與 HTML。新版傳送 UTF-8 純文字長度、純文字和 HTML 片段，兩種表示一起計入 SHA-256 和大小限制。1.4.0 和手機未宣告格式 5，僅收到 HTML 的純文字版本。Windows 讀圖先試 PNG 再試 DIBV5、DIB。富文字優先於預覽圖，只有網址、圖片檔名或沒有富文字時有圖就先用圖。`clipboard_mib` 可設 1–256，文字上限仍為 16 MiB。Finder 延遲貼上每批最多暫存 1 GiB，連續 60 秒沒有收到檔案資料或連線結束時取消，已交給 Finder 的檔案延後清理。
 - **顯示記憶** 依設定檔和對端裝置儲存。Windows 或 Mac 啟用 `match_display` 後，首次可寫連線會為虛擬螢幕填入本機解析度、刷新率和縮放。實體螢幕保留原解析度和刷新率，只會要求主機支援的最接近縮放，收到主機確認後才保存。沿用主機的閒置還原流程。既有設定優先，唯讀連線不發出還原要求。
-- **Android** 建立虛擬螢幕時依裝置密度選擇縮放。可勾選下次連至此主機時還原虛擬螢幕，最多四個。手動縮放另由「記住縮放」控制。若 Windows 主機僅還原部分螢幕，未成功的規格仍留在裝置偏好中。
-- **Windows 實體隱私模式** 在金鑰旁建立 `rcy-physical-active`。看門狗繼承主機權杖，服務模式使用 SYSTEM。父程序異常退出後會跟隨目前桌面、等待虛擬驅動逾時，並在約 8.6 秒內退避重試。每次啟用會寫入新的識別碼，舊看門狗不會覆蓋重啟後的新會話。確認實體輸出恢復才刪除標記。連續三次驅動保活失敗時主動退出隱私模式。斷線鎖定重試耗盡後會記錄警告並解除輸入攔截、嘗試復原顯示。**若 Windows 未能鎖定，本機可能顯示未鎖定的桌面。** 首次使用前請在有人值守的環境驗證。
+- **Android** 建立虛擬螢幕時依裝置密度選擇縮放。可勾選下次連至此主機時還原虛擬螢幕，最多四個。桌面和 Android 記住虛擬螢幕後，主機確認的手動 DPI 會一併更新對應槽位，無須另開「記住縮放」。macOS 視窗移至其他螢幕時刷新本機螢幕參數，超過 3840×2160 時等比縮放並取偶數。若 Windows 主機僅還原部分螢幕，未成功的規格仍留在裝置偏好中。
+- **Windows 實體隱私模式** 在金鑰旁建立 `rcy-physical-active`。看門狗繼承主機權杖，服務模式使用 SYSTEM。父程序異常退出後會跟隨目前桌面、等待虛擬驅動逾時，並在約 8.6 秒內退避重試。每次啟用會寫入新的識別碼，舊看門狗不會覆蓋重啟後的新會話。啟動期遇到 Winlogon 桌面切換等暫時錯誤也會短暫退避重試。確認實體輸出恢復才刪除標記。連續三次驅動保活失敗時主動退出隱私模式。斷線鎖定重試耗盡後會記錄警告並解除輸入攔截、嘗試復原顯示。**若 Windows 未能鎖定，本機可能顯示未鎖定的桌面。** 首次使用前請在有人值守的環境驗證。
 
 ### 拖放與按需瀏覽
 
-將檔案或資料夾拖進可控制的檢視器，每批最多 128 項，依序上傳並顯示結果。`drop_target_dir` 只接受 `Downloads`（預設）或 `Desktop`。同名項目自動編號。啟用 `drop_copy_remote_path` 會將主機回報的原生絕對路徑逐行複製到本機剪貼簿，這次寫入不會同步回主機。
+將檔案或資料夾拖進可控制的檢視器，每批最多 128 項，依序上傳並顯示項目進度和結果。Windows 的上傳提示會持續到任務結束，macOS 在全螢幕中也會顯示視窗內提示。`drop_target_dir` 只接受 `Downloads`（預設）或 `Desktop`。同名項目自動編號。啟用 `drop_copy_remote_path` 會將主機回報的原生絕對路徑逐行複製到本機剪貼簿，這次寫入不會同步回主機。
 
 人工批准只允許同一裝置透過目前可控制的主桌面向上述目錄進行防覆寫拖放。主桌面斷線或被替換時會中止舊傳輸。唯讀、獨立視窗與受限工作階段本身均不授予拖放權限。列目錄、任意路徑上傳、下載和終端仍須各自通過准入。傳輸沿用 `Get`／`Put` 與 `FLAG_SAFE_FILE`，需對端確認 `COPY_READY`。一般 CLI `cp` 行為維持原樣。
 
-在大廳裝置選單、Windows 工具列或 macOS 會話選單選「瀏覽遠端檔案」。會話入口會喚起所屬大廳。可從主目錄、Desktop、Downloads、Documents 開始，用麵包屑或路徑欄切換目錄。每次只列出一層，目錄優先排序後取前 512 項。可依名稱、大小或修改時間排序、建立資料夾、上傳或下載檔案和資料夾，亦可拖入面板上傳。上傳後自動刷新。下載使用 `file_save_dir`，取消時已完成的檔案會保留。傳送時略過連結及特殊檔案。
+在大廳裝置選單、Windows 工具列或 macOS 會話選單選「瀏覽遠端檔案」。會話入口會喚起所屬大廳。可從主目錄、Desktop、Downloads、Documents 開始，用麵包屑或路徑欄切換目錄。Windows 主機可切換本機邏輯磁碟機，路徑欄接受 `D:\Work`。檔名即時過濾，可搜尋整個目前目錄並繼續載入，每頁最多 512 項，目錄優先且檔名不分大小寫自然排序。Windows 支援 OneDrive 雲端檔案標籤和位於使用者目錄內的 Desktop、Documents 重新導向；拒絕符號連結、目錄聯接及未知重解析點。讀取雲端檔案可能觸發下載。
+
+**重新命名與刪除都需再次確認**。刪除直接移除單一檔案或空資料夾，不進回收筒，不遞迴，不允許刪除磁碟根目錄或主目錄。請先用可丟棄的測試資料驗證。新建資料夾可按 Enter，重名會報錯。批次傳輸會先統計大小，舊主機不支援資料夾大小查詢時保留原有下載能力。可依名稱、大小或修改時間排序、建立資料夾、上傳或下載檔案和資料夾，亦可拖入面板上傳。上傳後自動刷新。下載使用 `file_save_dir`，取消時已完成的檔案會保留。傳送時略過連結及特殊檔案。
 
 ### 單向資料夾同步
 
-**同步會取代目的端同路徑檔案。** 先在接收端開啟 `sync_receive`。所有獲授權的同步端共用 `Downloads/RemoteControl/Sync`，子目錄取來源資料夾的最後一段名稱。各來源應使用不同名稱。同步不傳播刪除、不合併衝突，也不傳送空目錄或符號連結。來源不得與收件目錄重疊。可用檔案瀏覽器查看收件目錄。
+**同步會取代目的端同路徑檔案。** 先在接收端開啟 `sync_receive`。所有獲授權的同步端預設共用 `Downloads/RemoteControl/Sync`。接收端可在 `rcy.json` 以 `sync_root_dir` 指定絕對路徑，留空沿用原位置。子目錄預設取來源資料夾的最後一段名稱，也可用 `remote_subdir` 指定以斜線分隔的相對路徑。同一裝置的各項工作不可使用相同的目的地或互為上下層的子目錄。例如 `work` 和 `work/notes` 會衝突，`work` 和 `work-old` 則可並用。啟動傳輸前，程式還會以配對裝置 ID 核對同一程序中正在執行的工作，避免裝置別名造成重複寫入。同步不傳播刪除、不合併衝突，也不傳送空目錄或符號連結。來源不得與收件目錄重疊。可用檔案瀏覽器查看收件目錄。
 
 ```sh
 remote-control sync laptop ./notes ./papers --exclude '*.tmp' --max-files 5000 --kib-per-sec 4096
 remote-control sync laptop ./notes --watch --concurrency 2 --scan-interval-secs 0 --max-file-mib 1024
+remote-control sync laptop ./work/notes --remote-subdir projects/notes --include-hidden --exclude .env
 ```
 
 | 選項 | 預設與行為 |
 | --- | --- |
-| `--watch` | 預設只推送一次。啟用後由檔案系統事件觸發，以 400 毫秒合併變更路徑。遵守 `.gitignore`、`.ignore` 和 `--exclude`，略過隱藏檔。變更忽略規則時，重新檢查受影響的子目錄。 |
+| `--remote-subdir`、`--include-hidden` | 自訂子目錄只適用單一來源。隱藏檔預設關閉。開啟後仍遵守忽略規則，請檢查 .env 等敏感資料。 |
+| `--watch` | 預設只推送一次。啟用後由檔案系統事件觸發，以 400 毫秒合併變更路徑。遵守 `.gitignore`、`.ignore` 和 `--exclude`，掃描前剪除被排除的子樹。變更忽略規則時，重新檢查受影響的子目錄。 |
 | `--scan-interval-secs` | 預設 0，停用週期掃描。監看時可指定正整數秒數重新核對本機中繼資料。 |
 | `--max-file-mib`、`--max-files` | 單檔預設 1024 MiB，可設 1–1536 MiB。檔案數預設上限 10000，目錄深度上限 64。 |
 | `--concurrency`、`--kib-per-sec` | 重用 QUIC 連線，預設 2 條串流，可設 1–8 條。每項工作共用預設 8192 KiB/s 的傳輸額度。 |
 
 傳輸時以 256 KiB 分塊計算 SHA-256，只傳接收端需要的區塊。接收端在同目錄組裝暫存檔，驗證並執行 `sync_all` 後原子取代。單檔失敗會記錄錯誤，其他檔案可繼續。監看模式遇到斷線、暫時性 I/O 錯誤或來源在傳輸中變更，會退避重試，最長間隔 60 秒。收到監看器溢出通知時會自動全量核對。
 
-`SyncIndex` 依裝置、來源目錄和工作分別儲存在 `rcy-sync-index-*.json`。長度和毫秒修改時間相同時重用區塊雜湊，已確認的檔案通常會略過傳送清單。若遠端檔案被單獨刪除，可在工作面板按 **Sync now** 重新比對清單。若本機工具修改內容卻保留長度和修改時間，請先更新檔案修改時間再同步。
+`SyncIndex` 依裝置、來源目錄和工作分別儲存在 `rcy-sync-index-*.json`。長度和毫秒修改時間相同時重用區塊雜湊，已確認的檔案通常會略過傳送清單。若遠端檔案被單獨刪除，可在傳送端工作面板按 **Sync now** 重新比對清單。若本機工具修改內容卻保留長度和修改時間，請先更新檔案修改時間再同步。
+
+兩端均升級後，傳送端會在使用索引前確認接收目錄。已啟用的監看工作即使沒有本機變更，也會每 60 秒核對一次目錄識別碼。識別碼未變時不會因此掃描本機目錄。若接收端改了 `sync_root_dir`，傳送端會自動重新核對所有檔案，重用本機區塊雜湊，只傳送新目錄缺少的區塊。舊目錄內容會保留。
+
+同步沿用 v1 `READY`。傳送端以 `END` 的 `rcy/file-sync/root/1` 標記查詢能力，接收端以 `DONE` 回傳實際接收路徑的 SHA-256 摘要，不傳送絕對路徑。之後的 `Put` 帶有可選的 `receive_root`，若目錄已變更則拒絕該次寫入並重新核對。1.4.0 主機回傳空 `DONE`，傳送端繼續使用原有清單格式。舊傳送端無法自動辨識新目錄，切換目錄後須手動重新比對。
 
 #### 由大廳管理工作
 
-在 **設定 → rcY → 資料夾同步工作** 選擇已配對的電腦和本機來源，填入排除規則（每行一條）。新工作預設停止。可手動同步、開始監看、停止、編輯或移除。面板顯示當前檔案、速率、最近同步時間、推送數與錯誤。啟用接收和修改工作都會立即保存。
+在 **設定 → rcY → 資料夾同步工作** 選擇已配對的電腦和本機來源，填入排除規則（每行一條）。新工作預設停止。可手動同步、開始監看、停止、編輯或移除。面板顯示配對名稱、目前檔案、總進度、速率、本地時間與最近錯誤。CLI 也會回報進度。Windows 暫時共用或鎖定衝突會重試，明確策略拒絕不重試。啟用接收和修改工作都會立即保存。
 
-工作清單和索引位於目前設定檔旁的 `rcy-sync.json` 和 `rcy-sync-index-*.json`。移除工作時清理對應索引。結束大廳時會停止監看並保存索引。即使記錄了 `enabled: true`，重新啟動大廳也不會自動監看。以下範例需將來源路徑換成本機已有的資料夾。
+工作清單和索引位於目前設定檔旁的 `rcy-sync.json` 和 `rcy-sync-index-*.json`。移除工作時清理對應索引。結束大廳時會停止監看並保存索引。**已保存 `enabled: true` 的工作將在大廳啟動時自動恢復監看。** 啟動時來源磁碟尚未連接，會在 1 秒後重試，逐步延長至最多 60 秒。按「立即同步」可立即重試啟動監看。停止或移除工作會取消重試。升級前請核對舊工作；停止將寫回 `false`，新增工作仍預設停止。以下範例需將來源路徑換成本機已有的資料夾。
 
 ```json
 [
@@ -209,6 +235,8 @@ remote-control sync laptop ./notes --watch --concurrency 2 --scan-interval-secs 
     "enabled": false,
     "device": "laptop",
     "local_dir": "/Users/me/notes",
+    "remote_subdir": "laptop/notes",
+    "include_hidden": false,
     "excludes": ["*.tmp"],
     "kib_per_sec": 8192,
     "concurrency": 2,
@@ -236,17 +264,22 @@ cargo check --locked -p remote-control --tests --target aarch64-apple-darwin
 ```sh
 # Windows
 cargo test --locked -p remote-control --bin remote-control -- \
-  release:: update::tests rcy:: term::protocol term::wsl term::kvm files::sync files::browser privacy::tests vdisplay::tests \
-  privacy::watchdog_tests term::client::tests term_proc::tests::win32_command_line \
-  term_proc::tests::checked_output clipsync::tests keys::tests clipboard::tests \
-  window::input::tests::decode_vk_packet window::proc::ime_result window::displays::tests::vdisplay_memory \
-  sessions::desktop_drop node::hosting::kvm_requires node::request::generation_snapshot quality::tests view::control::tests::monitor_dpi
+  release:: update::tests rcy:: term::protocol term::wsl term::kvm term::client::tests \
+  files::sync files::browser files::platform clipsync::tests clipfiles::tests::paste_stream keys::tests clipboard::tests \
+  sessions::desktop_drop node::hosting::kvm_requires node::hosting::background_ node::request::generation_snapshot \
+  lobby::backend::rcy_offline quality::tests view::control::tests::monitor_dpi \
+  privacy::tests vdisplay::tests privacy::watchdog_tests term_proc::tests::win32_command_line \
+  term_proc::tests::checked_output window::input::tests window::proc::ime_ window::notice::notice_lines \
+  window::displays::tests::vdisplay_memory
 
 # macOS ARM64
 cargo test --locked -p remote-control --bin remote-control -- \
-  release:: update::tests rcy:: term::protocol term::wsl term::kvm files::sync files::browser \
-  term::client::tests clipsync::tests keys::tests clipboard::tests window::dpi_tests inject::tests::terminal_interrupt \
-  sessions::desktop_drop node::hosting::kvm_requires node::request::generation_snapshot quality::tests view::control::tests::monitor_dpi
+  release:: update::tests rcy:: term::protocol term::wsl term::kvm term::client::tests \
+  files::sync files::browser files::platform clipsync::tests clipfiles::tests::paste_stream keys::tests clipboard::tests \
+  sessions::desktop_drop node::hosting::kvm_requires node::hosting::background_ node::request::generation_snapshot \
+  lobby::backend::rcy_offline quality::tests view::control::tests::monitor_dpi \
+  window::dpi_tests inject::tests::terminal_interrupt host::smart_windows_keys macviewer:: \
+  lobby::ui::mac_permissions macsys::permission_links
 ```
 
 | 平台 | 指令與產物 |
@@ -257,7 +290,7 @@ cargo test --locked -p remote-control --bin remote-control -- \
 | Relay | `docker build -f apps/rc-relay/Dockerfile -t rc-relay .`。依 apps/rc-relay/README.md 和 apps/rc-relay/deploy/docker-compose.yml 配置網路及持久儲存 |
 | Linux 無頭版 | `cargo build --locked -p remote-control --no-default-features`，提供 SSH 用戶端 CLI |
 
-[rcY CI](../.github/workflows/rcy-ci.yml) 在 PR 和推送到 `main` 時自動執行 Linux、Windows 及 macOS 回歸。手動執行預設只檢查 Linux。選 `target=all`、`profile=debug` 可同時測試 Android，並上傳三個調試產物。桌面 CLI 均執行 `--version`、`sync --help`、`kvm --help`、`rcy-config --help`、`wsl-tunnel --help` 和 `wsl-ssh-config laptop`。
+[rcY CI](../.github/workflows/rcy-ci.yml) 在 PR 和推送到 `main` 時自動執行 Linux、Windows 及 macOS 回歸。改動 `crates/rc-mobile/`、`crates/rc-android/` 或 `apps/rc-android/` 的 PR 和推送也會執行 Android。其他情況下 Android 僅依手動選項執行。手動執行預設只檢查 Linux。選 `target=all`、`profile=debug` 可同時測試 Android，並上傳三個調試產物。桌面 CLI 均執行 `--version`、`sync --help`、`kvm --help`、`rcy-config --help`、`wsl-tunnel --help` 和 `wsl-ssh-config laptop`。
 
 ### 發行與更新來源
 
@@ -278,15 +311,15 @@ cargo test --locked -p remote-control --bin remote-control -- \
 | macOS | 6 | `mac/{clipboard,inject,lobby_tray,session_menu,viewer,window}.rs`。整合跨螢幕按鍵狀態、選單與延遲貼上 |
 | 檢視器與剪貼簿 | 8 | `clipfiles.rs`、`clipsync.rs`、`quality.rs`、`view/{connection,control,mod}.rs`、`window/input.rs`、`crates/rc-viewer/src/session.rs`。檢查移動端握手和顯示記憶 |
 
-1. 先以兩台實機驗證這一版。Windows 需覆蓋服務模式未登入、鎖定與 UAC 桌面、驅動失聯、程序異常退出及本機輸入恢復。以備用機測試鎖定失敗。連入手機桌面時確認獨立 KVM 暫停，離線後再恢復。
-2. 驗證跨螢幕游標、右 Shift、Caps Lock、Shift 組合鍵、表情與語音輸入、RTF 優先級和中斷 Finder 貼上。確認物理螢幕縮放還原、Android 重連與虛擬螢幕部分還原。
-3. 用測試資料檢查拖放權限、同名檔案、傳輸取消、監看溢出和斷線重試。驗證 WSL SSH 半關閉、停用和空閒回收，確認未建立成功的連線不會啟動回收。
-4. 另開整合分支，固定上游提交。先核對工作區依賴和 `vendor/` 修改，再整合傳輸、桌面生命週期及平台介面，最後套回 fork 發行設定。即使 `term/client.rs`、`term/host.rs`、`privacy/` 與 `rc-proto` 沒有文字衝突，也要對照舊版 READY 和權限語意。逐批執行回歸，完整 CI 與上述實機驗收通過後再考慮合入。
+請用測試設定檔、可刪除的樣本及有人值守的實機驗收。以下清單不代表已完成實機驗證。
 
-### 後續選配項目
+1. **Windows** 分別在服務與一般模式啟動。讓 B 監看同步目錄、開 SSH、瀏覽和傳輸檔案，由手機連入 A 桌面，確認不互斥、不顯示背景控屏條。鎖屏、降級、忘記裝置、停止節點應依策略結束背景串流。人工批准的拖放須隨主桌面中止。測試 Winlogon、UAC、虛擬驅動失聯、異常結束後物理螢幕還原與輸入恢復。
+2. **Windows** 以 `WSL_UTF8=1`、BusyBox、互動式 tty1、連接埠衝突和第 17 條連線測試；確認 SSH 半關閉、重連與專用發行版回收。測試遊戲限制游標、單按 Shift、輸入法候選框、多磁碟、OneDrive KFM、超過 512 項的目錄、鎖檔重試、重名和非空目錄刪除拒絕。
+3. **macOS** 驗證輔助使用、輸入監控、定位服務與安全鍵盤輸入提示。用左上負座標副螢幕與雙 4K 主機測試往返、變更 DPI、熱插拔與 F12 釋放。測試中文組字、快捷鍵、失焦與 ⌃⌘Esc、視窗換屏、全螢幕拖放和超過 60 秒的 Finder 貼上。
+4. **雙桌面** 驗證有線/無線混用、互設自動 KVM、只控制第三台時繼續共享剪貼簿、斷網恢復與撤權。互傳 HTML、RTF、截圖和圖片網址。驗證重啟自動恢復、停止持久化、同名來源不同子目錄、隱藏檔、剪枝與監看溢出。確認同一裝置的上下層目的地會被拒絕。同步完成後將接收目錄改至空目錄，保持來源不變，核對監看工作會自動補齊所有檔案。待機時觀察 CPU、重繪、網卡列舉與視訊管線。
+5. **Android 與 1.4.0** 確認舊版握手、HTML 降級純文字及瀏覽 v1。僅開啟虛擬螢幕記憶，修改 DPI 並重連；確認部分還原不遺失其他槽位，唯讀連線不修改偏好。手機接管後 KVM 應暫停，斷線後恢復。
 
-- macOS 本機中文輸入法需要接入 `NSTextInputClient`，區分組字、候選位置、提交與快捷鍵。系統鍵擷取還需要處理輔助使用權限、焦點和可靠的本機退出手勢。本版保留現有輸入路徑。
-- 同步 v1 保留 1.5 GiB 上限。若需要更大的檔案，另行協商 v2 二進位區塊雜湊幀及數量上限。刪除同步需先設計回收站、保留期限與復原操作。重新命名、空目錄、自訂目的地、雙向衝突處理和 Linux 端另行測試。瀏覽器目前不提供遠端刪除或重新命名。
+同步 v1 仍保留單檔 1.5 GiB 上限。同步不傳播刪除、不提供雙向衝突合併；瀏覽器的明確刪除操作與同步互相獨立。
 
 ## 檔案清單
 
@@ -298,7 +331,7 @@ cargo test --locked -p remote-control --bin remote-control -- \
 | crates/rc-proto/src/lib.rs、crates/rc-proto/src/extensions.rs | 匯出擴充通道編號和版本確認值 |
 | main.rs、rcy.rs | CLI、標準輸出隔離、設定、啟動、拖放和剪貼簿輔助 |
 | rcy/manager.rs、rcy/scenes.rs | 工作啟停、熱載入、本機 IPC 與跨程序狀態 |
-| node/hosting.rs、node/request.rs | KVM 專屬准入、桌面優先權、狀態快照及檔案瀏覽請求 |
+| node/hosting.rs、node/request.rs | KVM 與背景通道獨立准入、桌面優先權、狀態快照及檔案瀏覽請求 |
 | crates/rc-viewer/src/display_memory.rs、crates/rc-viewer/src/session.rs | 跨平台顯示規格及行動端握手 |
 | crates/rc-mobile/src/engine.rs、crates/rc-mobile/src/store.rs、crates/rc-android/src/lib.rs | Android 顯示記憶和密度 |
 | term/mod.rs、term/protocol.rs | 新模組與 OPEN 編解碼 |
@@ -306,12 +339,12 @@ cargo test --locked -p remote-control --bin remote-control -- \
 | term/wsl.rs | SSH 轉送、啟動和閒置回收 |
 | term/kvm/mod.rs、term/kvm/daemon.rs、term/kvm/network.rs、term/kvm/windows.rs、term/kvm/mac.rs | 選路、退避重連、游標守衛、輸入交接、Win32 掛鉤與 CGEventTap |
 | wlan.rs、mac/wlan.rs | 系統 SSID 查詢 |
-| clipboard.rs、mac/clipboard.rs、clipsync.rs | 平台 RTF、摘要、傳輸上限與工作清理 |
+| clipboard.rs、mac/clipboard.rs、clipsync.rs、clipfiles.rs、rcy/markup.rs | 平台 HTML、RTF、摘要、傳輸上限與工作清理 |
 | files/sync.rs、files/sync_config.rs、files/sync_index.rs | 分塊同步、工作面板與本機索引 |
 | files/mod.rs、files/browser.rs | 按需列出目錄和防覆寫傳輸 |
 | lobby/mod.rs、lobby/backend.rs、lobby/ui/settings.rs、lobby/ui/rcy_panel.rs | 大廳自動啟動、裝置選擇和設定 |
 | lobby/tray.rs、mac/lobby_tray.rs | Windows 托盤與 macOS 選單列活動狀態 |
 | privacy/mod.rs、vdisplay/manager.rs、quality.rs、view/control.rs | 顯示復原和裝置偏好 |
 | view/session.rs、window/mod.rs | 拖放目的裝置 |
-| window/input.rs、window/proc.rs、mac/viewer.rs | 系統鍵、快捷鍵映射與原生拖放 |
+| window/input.rs、window/proc.rs、mac/viewer.rs、mac/viewer_system_keys.rs | 系統鍵、快捷鍵映射與原生拖放 |
 | docs/RCY_MOD_GUIDE.md | 本指南 |

@@ -5,7 +5,7 @@ use std::process::Command;
 fn workspace_crate_dag_invariants_hold() {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let out = Command::new(cargo)
-        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .args(["metadata", "--locked", "--no-deps", "--format-version", "1"])
         .output()
         .expect("run cargo metadata");
     assert!(

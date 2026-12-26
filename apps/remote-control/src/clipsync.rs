@@ -77,32 +77,32 @@ pub(crate) struct PendingClip {
 // Capability and copy announcements can arrive in either order before binding.
 #[derive(Default)]
 struct PendingOffers {
-    rtf: bool,
+    rich: u8,
     latest: u32,
 }
 
 impl PendingOffers {
-    fn record(&mut self, seq: u32) {
-        self.rtf |= seq == 0;
+    fn record(&mut self, seq: u32, format: u8) {
+        if seq == 0 { self.rich = format; }
         self.latest = self.latest.max(seq);
     }
 
-    fn replay(self, mut offer: impl FnMut(u32)) {
-        if self.rtf { offer(0); }
-        if self.latest != 0 { offer(self.latest); }
+    fn replay(self, mut offer: impl FnMut(u32, u8)) {
+        if self.rich != 0 { offer(0, self.rich); }
+        if self.latest != 0 { offer(self.latest, 0); }
     }
 }
 
 impl PendingClip {
-    pub(crate) fn offer(&self, seq: u32) {
+    pub(crate) fn offer(&self, seq: u32, format: u8) {
         let mut state = self.state.lock().unwrap();
-        if let Some(sync) = &state.0 { sync.on_offer(seq); } else { state.1.record(seq); }
+        if let Some(sync) = &state.0 { sync.on_offer(seq, format); } else { state.1.record(seq, format); }
     }
 
     fn complete(&self, sync: Option<Arc<ClipSync>>) {
         let mut state = self.state.lock().unwrap();
         let offers = std::mem::take(&mut state.1);
-        if let Some(sync) = &sync { offers.replay(|seq| sync.on_offer(seq)); }
+        if let Some(sync) = &sync { offers.replay(|seq, format| sync.on_offer(seq, format)); }
         state.0 = sync;
         self.ready.send_replace(true);
     }
@@ -147,7 +147,7 @@ pub struct ClipSync {
     limit: usize,
     file_worker: Mutex<AbortOnDrop>,
     #[cfg(win_mac_desktop)]
-    rich: std::sync::atomic::AtomicBool,
+    rich: std::sync::atomic::AtomicU8,
     #[cfg(not(windows))]
     clip: Clipboard,
     #[cfg(windows)]
@@ -195,7 +195,7 @@ impl ClipSync {
         let sync = Arc::new(ClipSync {
             file_worker: Mutex::new(AbortOnDrop(None)),
             #[cfg(win_mac_desktop)]
-            rich: false.into(),
+            rich: 0.into(),
             limit,
             #[cfg(windows)]
             clip: session.sta.clone(),
@@ -211,7 +211,7 @@ impl ClipSync {
         });
         // Sequence zero is never a local copy. Legacy peers apply max(seq, 0).
         #[cfg(win_mac_desktop)]
-        let _ = ctrl.send(Msg::ClipOffer { seq:0,seen:0,format:crate::rcy::RTF,bytes:0 });
+        let _ = ctrl.send(Msg::ClipOffer { seq: 0, seen: 0, format: crate::rcy::HTML, bytes: 0 });
         tokio::spawn(crate::session_log::task(send_loop(conn.clone(), ctrl, changed_rx, Arc::downgrade(&sync))));
         let worker = tokio::spawn(crate::session_log::task(serve_loop(conn.clone(), Arc::downgrade(&sync))));
         sync.file_worker.lock().unwrap().0 = Some(worker.abort_handle());
@@ -223,9 +223,16 @@ impl ClipSync {
         s.iter().find(|(q, _)| *q == seq).and_then(|(_, p)| p.get(index as usize).cloned())
     }
 
-    pub fn on_offer(&self, seq: u32) {
-        #[cfg(win_mac_desktop)]
-        if seq == 0 { self.rich.store(true, std::sync::atomic::Ordering::Release); return; }
+    pub fn on_offer(&self, seq: u32, _format: u8) {
+        if seq == 0 {
+            // Format 4 is the 1.4 RTF-only announcement. Format 5 includes
+            // both RTF and HTML. Real copies never advertise capabilities.
+            #[cfg(win_mac_desktop)]
+            if matches!(_format, crate::rcy::RTF | crate::rcy::HTML) {
+                self.rich.store(_format, std::sync::atomic::Ordering::Release);
+            }
+            return;
+        }
         self.order.lock().unwrap().heard(seq);
     }
 }
@@ -251,6 +258,17 @@ async fn next_change(changed: &mut Changes) -> Option<Content> {
     changed.borrow_and_update().lock().unwrap().take()
 }
 
+#[cfg(win_mac_desktop)]
+fn peer_content(content: Content, rich: u8, limit: usize) -> Content {
+    match content {
+        Content::Html(t, h) if rich != crate::rcy::HTML
+            || t.len() + h.len() + 4 > limit.min(crate::clipboard::MAX_TEXT) => Content::Text(t),
+        Content::Rich(t, r) if !matches!(rich, crate::rcy::RTF | crate::rcy::HTML)
+            || t.len() + r.len() + 4 > limit => Content::Text(t),
+        other => other,
+    }
+}
+
 async fn send_loop(
     conn: Connection,
     ctrl: mpsc::UnboundedSender<Msg>,
@@ -271,10 +289,9 @@ async fn send_loop(
             },
         };
         #[cfg(win_mac_desktop)]
-        let content = match content {
-            Content::Rich(t,r) if !sync.upgrade().is_some_and(|s| s.rich.load(std::sync::atomic::Ordering::Acquire))
-                || sync.upgrade().is_none_or(|s| t.len()+r.len()+4 > s.limit) => Content::Text(t),
-            other => other,
+        let content = {
+            let Some(sync) = sync.upgrade() else { break };
+            peer_content(content, sync.rich.load(std::sync::atomic::Ordering::Acquire), sync.limit)
         };
         let mut what = content.describe();
         let (seq, seen, service, limit) = {
@@ -415,6 +432,11 @@ async fn receive_clipboard(mut r: RecvStream, sync: &ClipSync, conn: &Connection
     let mut head = [0u8; 13];
     r.read_exact(&mut head).await?;
     let (seq, seen, format, len) = decode_stream_header(&head);
+    #[cfg(win_mac_desktop)]
+    if format == crate::rcy::HTML && len > crate::clipboard::MAX_TEXT {
+        let _ = r.stop(0u32.into());
+        bail!(crate::i18n::tr("HTML 超过剪贴板大小上限", "HTML exceeds the clipboard size limit"));
+    }
     if len > sync.limit {
         let _ = r.stop(0u32.into());
         bail!("{len} bytes is over the limit");
@@ -505,11 +527,22 @@ mod tests {
     fn early_rtf_offer_survives_a_pending_copy_in_either_order() {
         for seqs in [[0, 1, 2], [1, 2, 0], [2, 0, 0]] {
             let pending = super::PendingClip::default();
-            for seq in seqs { pending.offer(seq); }
+            for seq in seqs { pending.offer(seq, if seq == 0 { 4 } else { 1 }); }
             let mut replayed = Vec::new();
-            pending.state.into_inner().unwrap().1.replay(|seq| replayed.push(seq));
-            assert_eq!(replayed, [0, 2]);
+            pending.state.into_inner().unwrap().1.replay(|seq, format| replayed.push((seq, format)));
+            assert_eq!(replayed, [(0, 4), (2, 0)]);
         }
+    }
+
+    #[cfg(win_mac_desktop)]
+    #[test]
+    fn html_needs_explicit_peer_capability_and_respects_budget() {
+        use super::{Content, peer_content};
+        let html = Content::Html("t".into(), "<b>t</b>".into());
+        for (peer, limit) in [(0, 64), (4, 64), (5, 8)] {
+            assert_eq!(peer_content(html.clone(), peer, limit), Content::Text("t".into()));
+        }
+        assert_eq!(peer_content(html.clone(), 5, 64), html);
     }
 
     #[cfg(target_os = "linux")]

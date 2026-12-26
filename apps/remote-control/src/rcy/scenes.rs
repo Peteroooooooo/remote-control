@@ -19,12 +19,18 @@ const VIDEO: u8 = 1 << Scene::RemoteDesktop as u8;
 pub(crate) struct Report {
     pub mask: u8,
     pub desktops: BTreeSet<EndpointId>,
+    // Older reporters did not distinguish inbound from outbound desktops.
+    pub hosting: Option<bool>,
+    /// Only the node can supply connectivity on a lobby snapshot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_connected: Option<bool>,
     pub kvm: RuntimeSnapshot,
+    pub kvm_links: kvm::arbitration::Links,
 }
 
 impl Report {
     fn local() -> Self {
-        let desktops = kvm::desktop_peers();
+        let (desktops, hosting) = kvm::desktop_peers();
         let mut mask = STATUS.lock().unwrap().mask();
         if !desktops.is_empty() {
             mask |= VIDEO;
@@ -32,13 +38,23 @@ impl Report {
         Self {
             mask,
             desktops,
+            hosting: Some(hosting),
+            relay_connected: None,
             kvm: kvm::status_snapshot(),
+            kvm_links: kvm::arbitration::local(),
         }
     }
 
+    fn is_hosting(&self) -> bool {
+        // Retain v1's conservative pause only for legacy IPC snapshots.
+        self.hosting.unwrap_or(self.mask & VIDEO != 0 || !self.desktops.is_empty())
+    }
+
     fn add(&mut self, other: &Self) {
+        self.hosting = Some(self.is_hosting() || other.is_hosting());
         self.mask |= other.mask;
         self.desktops.extend(&other.desktops);
+        self.kvm_links.add(&other.kvm_links);
         if other.kvm.rank() > self.kvm.rank() {
             self.kvm.clone_from(&other.kvm);
         }
@@ -47,8 +63,13 @@ impl Report {
     fn activity_changed(&self, other: &Self) -> bool {
         self.mask != other.mask
             || self.desktops != other.desktops
+            || self.hosting != other.hosting
             || self.kvm.phase != other.kvm.phase
             || self.kvm.peer != other.kvm.peer
+            || self.kvm.reciprocal != other.kvm.reciprocal
+            || self.kvm.secure_input != other.kvm.secure_input
+            || self.kvm.legacy_inbound != other.kvm.legacy_inbound
+            || self.kvm_links != other.kvm_links
     }
 }
 
@@ -72,7 +93,7 @@ impl Hub {
     }
 
     pub(crate) fn exchange(&mut self, pid: u32, data: &str) -> Result<(String, bool)> {
-        ensure!(pid > 0 && data.len() <= 16384, "invalid scene report");
+        ensure!(pid > 0 && data.len() <= 16384, crate::i18n::tr("场景报告无效", "Invalid scene report"));
         let mut changed = false;
         self.0.retain(|_, (seen, _)| seen.elapsed() < EXPIRE);
         if pid != std::process::id() {
@@ -84,7 +105,7 @@ impl Hub {
                     "too many scene reporters"
                 );
                 let report = serde_json::from_str::<Report>(data)?;
-                ensure!(report.desktops.len() <= 64 && report.mask <= 15, "invalid scene report");
+                ensure!(report.desktops.len() <= 64 && report.kvm_links.valid() && report.mask <= 15, crate::i18n::tr("场景报告无效", "Invalid scene report"));
                 changed = self.0.get(&pid).is_none_or(|(_, old)| old.activity_changed(&report));
                 self.0.insert(pid, (Instant::now(), report));
             }
@@ -197,13 +218,16 @@ fn run(rx: mpsc::Receiver<()>) {
             && let Some(data) = reply.strip_prefix("ok\t")
             && let Ok(report) = serde_json::from_str::<Report>(data)
         {
-            kvm::remote_desktop(report.mask & VIDEO != 0 || !report.desktops.is_empty());
+            let hosting = report.is_hosting();
+            kvm::remote_desktop((report.desktops, hosting));
+            kvm::arbitration::remote(report.kvm_links);
         }
         if stopping {
             let mut worker = WORKER.lock().unwrap();
             if worker.users == 0 {
                 worker.wake = None;
-                kvm::remote_desktop(false);
+                kvm::remote_desktop(Default::default());
+                kvm::arbitration::remote(Default::default());
                 return;
             }
             continue;
@@ -215,6 +239,19 @@ fn run(rx: mpsc::Receiver<()>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_reports_preserve_host_direction_without_breaking_legacy_json() {
+        let legacy = serde_json::from_str::<Report>(&format!(r#"{{"mask":{VIDEO},"desktops":[]}}"#)).unwrap();
+        assert!(legacy.is_hosting());
+        let viewer = Report { mask: VIDEO, hosting: Some(false), ..Default::default() };
+        let mut merged = Report::default();
+        merged.add(&viewer);
+        assert!(!merged.is_hosting());
+        merged.add(&Report { hosting: Some(true), ..Default::default() });
+        assert!(merged.is_hosting() && merged.activity_changed(&viewer));
+        assert!(serde_json::from_str::<Report>(&serde_json::to_string(&merged).unwrap()).unwrap().is_hosting());
+    }
 
     #[test]
     fn reports_are_local_only_deduplicated_and_expire_after_a_crash() {

@@ -61,6 +61,7 @@ pub(super) fn scene_menu(ui: &mut egui::Ui) {
     let title = one_line(ui, &summary, font(12.), pal().text2, (ui.available_width() - 30.).max(60.));
     ui.menu_button(title, |ui| {
         ui.label(&summary);
+        if controls.listening.is_some() { ui.label(controls.ssh_detail()); }
         ui.label(rcy::scenes::status().describe());
         for message in controls.errors.iter().filter(|s| !s.is_empty()) {
             ui.colored_label(ui.visuals().error_fg_color, message);
@@ -127,7 +128,15 @@ fn network_list(ui: &mut egui::Ui, label: &str, entries: &mut Vec<String>) {
 
 fn network_editor(ui: &mut egui::Ui, c: &mut Config, probe: &mut Option<Detection>, status: &mut String) {
     ui.label(rcy::scenes::status().describe());
-    for message in rcy::manager::controls().errors.iter().filter(|s| !s.is_empty()) {
+    let controls = rcy::manager::controls();
+    if controls.listening.is_some() {
+        ui.label(controls.ssh_detail());
+    } else if controls.wsl && !controls.errors[1].is_empty()
+        && ui.button(tr("立即重试 WSL SSH 监听", "Retry WSL SSH listener now")).clicked()
+    {
+        rcy::manager::retry_ssh();
+    }
+    for message in controls.errors.iter().filter(|s| !s.is_empty()) {
         ui.colored_label(ui.visuals().error_fg_color, message);
     }
     ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
@@ -241,6 +250,14 @@ pub(super) fn settings(ui: &mut egui::Ui, backend: &super::super::backend::Backe
         #[cfg(target_os = "macos")]
         {
             ui.checkbox(
+                &mut c.mac_local_ime,
+                tr("用本机输入法组字并发送文字", "Compose and send text with the local input method"),
+            );
+            ui.checkbox(
+                &mut c.capture_system_keys,
+                tr("聚焦时捕获 ⌘Tab 和 ⌘空格（⌃⌘Esc 释放）", "Capture ⌘Tab and ⌘Space while focused (⌃⌘Esc releases input)"),
+            );
+            ui.checkbox(
                 &mut c.smart_mac_keys,
                 tr("向非 Mac 设备发送智能 ⌘ 快捷键", "Smart ⌘ shortcuts for non-Mac hosts"),
             );
@@ -284,8 +301,12 @@ pub(super) fn settings(ui: &mut egui::Ui, backend: &super::super::backend::Backe
                 }
             }
         }
+        ui.add(egui::TextEdit::singleline(&mut c.sync_root_dir).desired_width(f32::INFINITY)
+            .hint_text(tr("自定义同步接收目录（绝对路径，留空使用默认值）", "Sync receive folder (absolute path, blank for default)")));
         crate::files::sync::panel(ui, key, || backend.scene_query(),
             |ui, peer| peer_selector(ui, snap, tr("目标设备", "Destination"), peer),
+            |peer| snap.devs.iter().find(|d| d.listed && !d.phone && d.id.to_string() == peer)
+                .map(|d| d.name.clone()).filter(|name| !name.is_empty()),
             |ui| card_files::start_picker(ui, true),
         );
         ui.separator();

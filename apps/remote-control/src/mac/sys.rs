@@ -92,6 +92,8 @@ unsafe extern "C" {
     pub fn CGPreflightScreenCaptureAccess() -> bool;
     pub fn CGRequestScreenCaptureAccess() -> bool;
     pub fn CGPreflightPostEventAccess() -> bool;
+    pub fn CGPreflightListenEventAccess() -> bool;
+    fn CGRequestListenEventAccess() -> bool;
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -304,27 +306,28 @@ pub fn request_post_events() -> bool {
     }
 }
 
-/// Lobby: (Screen Recording, Accessibility). Never use this cache to authorize input.
-pub fn host_permissions() -> (bool, bool) {
+/// Lobby: (Screen Recording, Accessibility, Input Monitoring).
+/// Never use this cache to authorize input.
+pub fn host_permissions() -> (bool, bool, bool) {
     read_host_permissions(false)
 }
 
 /// A manual recheck or a return from Settings must not see the last cached value.
-pub fn refresh_host_permissions() -> (bool, bool) {
+pub fn refresh_host_permissions() -> (bool, bool, bool) {
     read_host_permissions(true)
 }
 
-fn read_host_permissions(force: bool) -> (bool, bool) {
+fn read_host_permissions(force: bool) -> (bool, bool, bool) {
     use std::{
         sync::Mutex,
         time::{Duration, Instant},
     };
-    static LAST: Mutex<Option<(Instant, (bool, bool))>> = Mutex::new(None);
+    static LAST: Mutex<Option<(Instant, (bool, bool, bool))>> = Mutex::new(None);
     let mut g = LAST.lock().unwrap();
     if !force && let Some((at, v)) = *g && at.elapsed() < Duration::from_secs(2) {
         return v;
     }
-    let v = (can_capture_screen(), can_post_events());
+    let v = (can_capture_screen(), can_post_events(), unsafe { CGPreflightListenEventAccess() });
     *g = Some((Instant::now(), v));
     v
 }
@@ -333,6 +336,7 @@ fn read_host_permissions(force: bool) -> (bool, bool) {
 pub enum HostPermission {
     Screen,
     Input,
+    Listen,
 }
 
 impl HostPermission {
@@ -340,6 +344,7 @@ impl HostPermission {
         match self {
             Self::Screen => "ScreenCapture",
             Self::Input => "Accessibility",
+            Self::Listen => "ListenEvent",
         }
     }
 
@@ -347,6 +352,7 @@ impl HostPermission {
         match self {
             Self::Screen => can_capture_screen() || request_capture_screen(),
             Self::Input => can_post_events() || request_post_events(),
+            Self::Listen => unsafe { CGPreflightListenEventAccess() || CGRequestListenEventAccess() },
         }
     }
 
@@ -400,7 +406,11 @@ pub fn reveal_running_app() -> anyhow::Result<()> {
 #[cfg(test)]
 #[test]
 fn permission_links_only_retry_failed_handoffs_and_keep_the_selected_permission() {
-    for (item, name) in [(HostPermission::Screen, "ScreenCapture"), (HostPermission::Input, "Accessibility")] {
+    for (item, name) in [
+        (HostPermission::Screen, "ScreenCapture"),
+        (HostPermission::Input, "Accessibility"),
+        (HostPermission::Listen, "ListenEvent"),
+    ] {
         let modern = format!("x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_{name}");
         let legacy = format!("x-apple.systempreferences:com.apple.preference.security?Privacy_{name}");
         for (use_modern, first_ok, expected) in [
@@ -419,9 +429,15 @@ fn permission_links_only_retry_failed_handoffs_and_keep_the_selected_permission(
     }
 }
 
-/// Logs which of the two permissions are missing (the lobby shows the way to them).
+/// Logs which permissions are missing (the lobby shows the way to them).
 pub fn log_host_permissions() {
-    let (screen, input) = host_permissions();
+    let (screen, input, listen) = host_permissions();
+    if !listen {
+        crate::log!("{}", crate::i18n::tr(
+            "macOS 未授予输入监控权限，请到系统设置 → 隐私与安全性 → 输入监控开启",
+            "macOS Input Monitoring is missing. Enable it in System Settings → Privacy & Security → Input Monitoring",
+        ));
+    }
     crate::log!(
         "macOS permissions: screen recording {}, accessibility {}",
         if screen { "granted" } else { "missing" },

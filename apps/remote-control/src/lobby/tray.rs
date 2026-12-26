@@ -315,7 +315,7 @@ fn menu(hwnd: HWND) {
         let controls = crate::rcy::manager::controls();
         let _ = AppendMenuW(m, MF_STRING, CMD_KVM, &HSTRING::from(controls.kvm_action()));
         let flags = if controls.has_wsl_peer { MF_STRING } else { MF_STRING | MF_GRAYED };
-        let _ = AppendMenuW(m, flags, CMD_SSH, &HSTRING::from(controls.ssh_action()));
+        let _ = AppendMenuW(m, flags, CMD_SSH, &HSTRING::from(controls.ssh_menu()));
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         let open_label = HSTRING::from(crate::i18n::tr("打开", "Open"));
         let quit_label = HSTRING::from(crate::i18n::tr("退出", "Quit"));

@@ -657,7 +657,11 @@ fn remember_confirmed_dpi(id: &str, dpi: u16) {
         return;
     };
     let mut sess = SESSION_MONITOR_DPI.lock().unwrap();
-    crate::quality::save_vdisp_pref(&dev, |p| apply_set_monitor_dpi(&mut sess, p, id, dpi));
+    let mut memory = VDISP_MEMORY.lock().unwrap();
+    crate::quality::save_vdisp_pref(&dev, |p| {
+        apply_set_monitor_dpi(&mut sess, p, id, dpi);
+        p.confirm_virtual_dpi(&mut memory.owned, id, dpi);
+    });
 }
 
 pub(crate) fn supports_dpi(m: &MonitorDesc, dpi: u16) -> bool {

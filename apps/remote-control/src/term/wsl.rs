@@ -109,8 +109,7 @@ impl Drop for ActiveTunnel {
 
 pub fn run(device: &str, listen: Option<SocketAddr>) -> Result<()> {
     let (id, _) = client::find_wsl(device)?;
-    #[cfg(win_mac_desktop)]
-    let _link = crate::rcy::scenes::Link::start(&crate::net::default_key_path());
+    let key = crate::net::default_key_path();
     let rt = if listen.is_some() {
         crate::runtime()?
     } else {
@@ -118,8 +117,8 @@ pub fn run(device: &str, listen: Option<SocketAddr>) -> Result<()> {
     };
     let result = rt.block_on(async {
         match listen {
-            Some(addr) => listener(id, addr, None).await,
-            None => proxy(id, None, io::stdin(), io::stdout()).await,
+            Some(addr) => listener(id, addr, None, &key).await,
+            None => proxy(id, None, io::stdin(), io::stdout(), &key).await,
         }
     });
     // A blocked stdin read cannot be cancelled by dropping the copy future.
@@ -127,12 +126,15 @@ pub fn run(device: &str, listen: Option<SocketAddr>) -> Result<()> {
     result
 }
 
-pub(crate) async fn listener(id: iroh::EndpointId, addr: SocketAddr, source: Option<client::NodeQuery>) -> Result<()> {
+pub(crate) async fn listener(
+    id: iroh::EndpointId, addr: SocketAddr, source: Option<client::NodeQuery>, key: &std::path::Path,
+) -> Result<()> {
     ensure!(addr.ip().is_loopback() && addr.port() != 0, "expected loopback and a nonzero port");
-    let listener = TcpListener::bind(addr).await?;
-    eprintln!("WSL SSH listening on {}", listener.local_addr()?);
+    let listener = TcpListener::bind(addr).await.with_context(|| format!("{} {addr}",
+        crate::i18n::tr("WSL SSH 无法监听", "WSL SSH cannot listen on")))?;
+    eprintln!("{} {}", crate::i18n::tr("WSL SSH 正在监听", "WSL SSH listening on"), listener.local_addr()?);
     #[cfg(win_mac_desktop)]
-    let _listening = crate::rcy::SceneGuard::enter(crate::rcy::Scene::WslSsh);
+    let _listening = source.as_ref().map(|_| crate::rcy::manager::Listening::enter(addr));
     let tunnel = Arc::new(Tunnel { source, ..Default::default() });
     // The JoinSet owns all bridges. A stop or reconfiguration drops the
     // listener, every accepted socket, and the old transport pool together.
@@ -144,9 +146,10 @@ pub(crate) async fn listener(id: iroh::EndpointId, addr: SocketAddr, source: Opt
                 let (socket, _) = incoming?;
                 socket.set_nodelay(true)?;
                 let tunnel = tunnel.clone();
+                let key = key.to_owned();
                 bridges.spawn(async move {
                     let (read, write) = socket.into_split();
-                    if let Err(e) = proxy(id, Some(&tunnel), read, write).await {
+                    if let Err(e) = proxy(id, Some(&tunnel), read, write, &key).await {
                         eprintln!("WSL SSH: {e:#}");
                     }
                 });
@@ -216,6 +219,7 @@ async fn proxy(
     tunnel: Option<&Tunnel>,
     read: impl AsyncRead + Unpin,
     write: impl AsyncWrite + Unpin,
+    _key: &std::path::Path,
 ) -> Result<()> {
     let open = Open::basic(What::WslSsh, String::new(), String::new());
     let mut session = timeout(Duration::from_secs(60), async {
@@ -226,6 +230,9 @@ async fn proxy(
     })
     .await
     .context("WSL SSH connection timed out")??;
+    // Publish an IPC heartbeat only while bytes can actually be forwarded.
+    #[cfg(win_mac_desktop)]
+    let _link = crate::rcy::scenes::Link::start(_key);
     let result = match &mut session {
         Transport::Direct(s) => bridge(read, write, &mut s.send, &mut s.recv, false).await,
         Transport::Pooled(s) => bridge(read, write, &mut s.send, &mut s.recv, true).await,
@@ -304,11 +311,15 @@ pub async fn serve(_: SendStream, _: RecvStream, _: bool, _: &std::path::Path, _
 
 #[cfg(any(windows, test))]
 fn parse_wsl_running_list(bytes: &[u8]) -> Vec<String> {
-    let units: Vec<_> = bytes
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-        .collect();
-    String::from_utf16_lossy(&units)
+    // WSL_UTF8=1 is inherited from either the user or the service logon.
+    let text = if bytes.starts_with(&[0xff, 0xfe]) || bytes.contains(&0) {
+        let units: Vec<_> = bytes.chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    };
+    text
         .trim_start_matches('\u{feff}')
         .replace('\0', "")
         .lines()
@@ -384,6 +395,17 @@ async fn connect_sshd(cfg: &crate::rcy::Config, service: bool) -> Result<tokio::
     }
 }
 
+#[cfg(any(windows, test))]
+async fn reserve_stream<'a>(
+    slots: &'a tokio::sync::Semaphore, send: &mut (impl AsyncWrite + Unpin),
+) -> Result<tokio::sync::SemaphorePermit<'a>> {
+    if let Ok(slot) = slots.try_acquire() { return Ok(slot); }
+    let message = crate::i18n::tr("WSL SSH 已达到 16 个并发连接上限，请稍后重试",
+        "WSL SSH has reached its 16-connection limit. Try again later.");
+    write_frame_io(send, super::protocol::ERROR, message.as_bytes()).await?;
+    anyhow::bail!(message)
+}
+
 #[cfg(windows)]
 pub async fn serve(
     mut send: SendStream,
@@ -397,7 +419,7 @@ pub async fn serve(
     if framed {
         write_frame(&mut send, DATA, FRAMED_SSH).await?;
     }
-    let _slot = LIMIT.try_acquire()?;
+    let _slot = reserve_stream(&LIMIT, &mut send).await?;
     let start = async {
         let cfg = crate::rcy::Config::load(key)?;
         ensure!(cfg.wsl_ssh_enabled, "WSL SSH disabled");
@@ -405,6 +427,8 @@ pub async fn serve(
         // Serialize connect + arming against Reclaim's final check. A failed
         // connection never schedules shutdown or invalidates a previous lease.
         let _guard = START.lock().await;
+        ensure!(!TERMINATING.load(Ordering::Acquire),
+            crate::i18n::tr("WSL 正在回收，请稍后重试", "WSL is shutting down. Try again shortly."));
         let socket = connect_sshd(&cfg, service).await?;
         socket.set_nodelay(true)?;
         let lease = IdleLease::acquire(key, &cfg, service);
@@ -450,6 +474,8 @@ async fn confirm_ssh_framing(reader: &mut (impl AsyncRead + Unpin), framed: bool
 
 #[cfg(windows)]
 static START: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+#[cfg(windows)]
+static TERMINATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(windows)]
 static ACTIVE: std::sync::Mutex<(usize, u64)> = std::sync::Mutex::new((0, 0));
 
@@ -515,11 +541,19 @@ impl Drop for IdleLease {
 
 #[cfg(any(windows, test))]
 fn no_interactive_ttys(output: &[u8]) -> bool {
-    let mut lines = output
-        .split(|&b| b == b'\n')
-        .map(<[u8]>::trim_ascii)
-        .filter(|s| !s.is_empty());
-    lines.next() == Some(b"?".as_slice()) && lines.all(|s| s == b"?")
+    let Ok(output) = std::str::from_utf8(output) else { return false };
+    let mut evidence = false;
+    for row in output.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        let mut fields = row.split_ascii_whitespace();
+        match (fields.next(), fields.next()) {
+            (Some("TTY"), Some("COMMAND" | "COMM")) => continue, // BusyBox header
+            (Some("?"), _) => evidence = true,
+            // Ignore the console login prompt, never a user shell on tty1.
+            (Some("tty1"), Some("agetty" | "getty" | "systemd")) => {}
+            _ => return false,
+        }
+    }
+    evidence
 }
 
 #[cfg(any(windows, test))]
@@ -533,12 +567,7 @@ fn same_reclaim_policy(a: &crate::rcy::Config, b: &crate::rcy::Config) -> bool {
 #[cfg(windows)]
 impl Reclaim {
     fn wsl(&self, args: &[&str]) -> Result<Vec<u8>> {
-        if let Some(logon) = self.logon {
-            return crate::term_proc::wsl_as_user_checked(logon, args);
-        }
-        let result = wsl_command()?.args(args).output()?;
-        ensure!(result.status.success(), "wsl.exe failed: {}", result.status);
-        Ok(result.stdout)
+        crate::term_proc::wsl_checked(self.logon, args)
     }
 
     fn still_idle(&self, epoch: u64) -> Result<bool> {
@@ -556,24 +585,36 @@ impl Reclaim {
 
     fn run(self, epoch: u64) -> Result<()> {
         if !self.still_idle(epoch)? {
+            crate::log!("WSL: {}", crate::i18n::tr("会话或回收策略已变更，跳过回收", "Session or policy changed, skipping shutdown"));
             return Ok(());
         }
         let distro = &self.cfg.wsl_distro;
         let running = self.wsl(&["--list", "--running", "--quiet"])?;
         if !parse_wsl_running_list(&running).contains(distro) {
+            crate::log!("WSL: {distro} {}", crate::i18n::tr("未在运行，跳过回收", "is not running, skipping shutdown"));
             return Ok(());
         }
-        let ps = |path: &str| self.wsl(&["-d", distro, "--exec", path, "-eo", "tty="]);
-        let ttys = ps("/usr/bin/ps").or_else(|_| ps("/bin/ps"))?;
+        let ps = |path: &str, opt: &str, columns: &str| self.wsl(&["-d", distro, "--exec", path, opt, columns]);
+        let ttys = ps("/usr/bin/ps", "-eo", "tty=,comm=")
+            .or_else(|_| ps("/bin/ps", "-eo", "tty=,comm="))
+            .or_else(|_| ps("/bin/ps", "-o", "tty,comm"))
+            .context(crate::i18n::tr("无法核实 WSL 终端状态", "Cannot verify WSL terminal state"))?;
         if !no_interactive_ttys(&ttys) {
+            crate::log!("WSL: {}", crate::i18n::tr("检测到活动终端或无法确认空闲，跳过回收",
+                "Active terminal or inconclusive ps output, skipping shutdown"));
             return Ok(());
         }
-        // Let a new lease invalidate slow read-only probes. Only serialize
-        // the final recheck and termination against acquire/activation.
-        let _guard = START.blocking_lock();
-        if self.still_idle(epoch)? {
-            self.wsl(&["--terminate", distro])?;
+        // Reserve the transition atomically with the final lease check. A new
+        // opener can fail fast while the bounded process runs outside START.
+        {
+            let _guard = START.blocking_lock();
+            if !self.still_idle(epoch)? || TERMINATING.swap(true, Ordering::AcqRel) {
+                return Ok(());
+            }
         }
+        let result = self.wsl(&["--terminate", distro]);
+        TERMINATING.store(false, Ordering::Release);
+        result?;
         Ok(())
     }
 }
@@ -585,6 +626,47 @@ mod tests {
 
     fn utf16le(text: &str) -> Vec<u8> {
         text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    }
+
+    #[tokio::test]
+    async fn ssh_over_capacity_returns_an_error_frame_and_releases_slots() -> Result<()> {
+        let slots = tokio::sync::Semaphore::new(16);
+        let permits = slots.try_acquire_many(16)?;
+        let mut out = Vec::new();
+        assert!(reserve_stream(&slots, &mut out).await.is_err());
+        let (kind, reason) = read_frame_io(&mut out.as_slice()).await?.unwrap();
+        assert_eq!(kind, crate::term::protocol::ERROR);
+        assert!(std::str::from_utf8(&reason)?.contains("16"));
+        drop(permits);
+        let permit = reserve_stream(&slots, &mut out).await?;
+        assert_eq!(slots.available_permits(), 15);
+        drop(permit);
+        assert_eq!(slots.available_permits(), 16);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ssh_bind_failure_reports_address_and_can_retry() -> Result<()> {
+        let busy = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = busy.local_addr()?;
+        let id = iroh::SecretKey::generate().public();
+        let key = std::path::Path::new("custom/device.key");
+        let error = listener(id, addr, None, key).await.unwrap_err();
+        assert!(error.to_string().contains(&addr.to_string()));
+        drop(busy);
+        assert!(timeout(Duration::from_millis(30), listener(id, addr, None, key)).await.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn wsl_utf8_list_and_busybox_terminals() {
+        for names in ["Ubuntu\r\nDebian\n", "\u{feff}Ubuntu\nDebian\n"] {
+            assert_eq!(parse_wsl_running_list(names.as_bytes()), ["Ubuntu", "Debian"]);
+        }
+        assert!(no_interactive_ttys(b"TTY COMMAND\n? init\ntty1 agetty\n"));
+        assert!(!no_interactive_ttys(b"? init\ntty1 bash\n"));
+        assert!(!no_interactive_ttys(b"TTY COMM\n"));
+        assert!(!no_interactive_ttys(b"? init\npts/0 ssh\n"));
     }
 
     #[test]

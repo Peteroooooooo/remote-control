@@ -265,6 +265,33 @@ fn preview_make_code(token: [u8; 8]) -> (String, String) {
     (tok_hex, code.encode())
 }
 
+#[cfg(win_mac_desktop)]
+impl Snap {
+    fn rcy_online(&self) -> bool {
+        // Peer presence can outlive the relay connection. Only use legacy
+        // snapshot evidence when the node does not report connectivity.
+        !self.me.is_empty() && self.scenes.relay_connected.unwrap_or_else(||
+            self.relays.iter().any(|r| matches!(r.state.as_str(), "home" | "on"))
+                || self.devs.iter().any(|d| matches!(d.status, Status::Online { .. })))
+    }
+}
+
+#[cfg(all(test, win_mac_desktop))]
+#[test]
+fn rcy_offline_requires_real_connectivity() {
+    let mut snap = Snap::default();
+    assert!(!snap.rcy_online());
+    snap.me = "local".into();
+    snap.public = true;
+    assert!(!snap.rcy_online());
+    snap.scenes.relay_connected = Some(false);
+    assert!(!snap.rcy_online());
+    snap.scenes.relay_connected = Some(true);
+    assert!(snap.rcy_online());
+    snap.me.clear();
+    assert!(!snap.rcy_online());
+}
+
 fn parse_snap(text: &str) -> Result<(Snap, bool, bool, bool)> {
     let mut s = Snap { wake_display_on_connect: true, ..Snap::default() };
     let mut has_lang = false;
@@ -1323,7 +1350,10 @@ impl Sh {
                             if cur.language != s.language { crate::rcy::notify(); }
                         }
                         #[cfg(win_mac_desktop)]
-                        crate::rcy::scenes::update(s.scenes.clone());
+                        {
+                            crate::rcy::set_online(s.rcy_online());
+                            crate::rcy::scenes::update(s.scenes.clone());
+                        }
                         if has_theme && crate::theme::set_pref(s.theme) {
                             super::host::refresh_frame();
                         }
@@ -1349,13 +1379,16 @@ impl Sh {
                     generation = None;
                     let first = remote_failing.is_none();
                     #[cfg(win_mac_desktop)]
-                    if first { crate::rcy::scenes::update(Default::default()); }
+                    if first {
+                        crate::rcy::set_online(false);
+                        crate::rcy::scenes::update(Default::default());
+                    }
                     remote_failing.get_or_insert_with(Instant::now);
                     if first {
                         log!("lobby: snapshot: {e:#}");
                     }
                     let is_remote = matches!(*self.mode.lock().unwrap(), Mode::Remote(_));
-                    if is_remote {
+                    if first && is_remote {
                         *self.trouble.lock().unwrap() = Some(
                             crate::i18n::tr("正在连接后台服务…", "Connecting to background service…").into(),
                         );
@@ -1855,6 +1888,8 @@ impl Backend {
                 if has_axes {
                     crate::theme::set_axes(s.theme_axes);
                 }
+                #[cfg(win_mac_desktop)]
+                crate::rcy::set_online(s.rcy_online());
                 *cur = Arc::new(s);
             }
         }

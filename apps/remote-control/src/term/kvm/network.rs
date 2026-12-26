@@ -11,6 +11,7 @@ use std::{
 #[derive(Default, Debug)]
 pub(super) struct Network {
     prefixes: Vec<IpNet>,
+    source: Option<IpAddr>,
     pub(super) ssids: Vec<String>,
     pub(super) gateways: Vec<String>,
     pub(super) peer: Option<IpAddr>,
@@ -83,7 +84,7 @@ impl Network {
         interfaces: Vec<Interface>,
         names: &[(String, String)],
     ) -> Self {
-        let mut result = Self::default();
+        let mut result = Self { source, ..Default::default() };
         for iface in interfaces.into_iter().filter(physical) {
             if source.is_some_and(|ip| !iface.ip_addrs().contains(&ip)) {
                 continue;
@@ -99,7 +100,11 @@ impl Network {
                 .gateway
                 .filter(|g| g.mac_addr.octets() != [0; 6])
                 .map(|g| g.mac_addr.to_string().to_ascii_lowercase());
-            if !cfg.dorm_ssids.is_empty() && !ssid.is_some_and(|name| cfg.dorm_ssids.contains(name)) {
+            // A hidden/permission-denied Wi-Fi SSID is not a wired link.
+            // Ethernet can substitute a *configured and matched* gateway only.
+            let wired = iface.if_type == InterfaceType::Ethernet && ssid.is_none()
+                && !cfg.dorm_gateway_macs.is_empty();
+            if !wired && !cfg.dorm_ssids.is_empty() && !ssid.is_some_and(|name| cfg.dorm_ssids.contains(name)) {
                 continue;
             }
             if !cfg.dorm_gateway_macs.is_empty()
@@ -129,6 +134,23 @@ impl Network {
                 .extend(iface.ipv6.into_iter().filter(|p| p.prefix_len() >= 64).map(IpNet::V6));
         }
         result
+    }
+
+    pub(super) fn same_source(&self, addr: SocketAddr) -> bool {
+        self.source.is_some() && self.source == route_source(addr)
+    }
+
+    pub(super) fn refresh_due(&self, cfg: &Config, tick: u32) -> bool {
+        // Four heartbeats/second. Bound stale SSID or neighbor data even
+        // when roaming to a second network with the same private addresses.
+        let seconds = if !self.allowed() {
+            1
+        } else if !cfg.dorm_ssids.is_empty() || !cfg.dorm_gateway_macs.is_empty() {
+            2
+        } else {
+            10
+        };
+        tick % (seconds * 4) == 0
     }
 
     pub(super) fn allowed(&self) -> bool {
@@ -198,6 +220,40 @@ mod tests {
         assert!(!snapshot("192.168.0.2").allowed());
         assert!(!snapshot("10.0.0.1").allowed());
         assert!(!Network::from_interfaces(&cfg, None, adapters, &[]).allowed());
+    }
+
+    #[test]
+    fn wired_requires_a_matched_gateway_when_wifi_names_are_configured() {
+        let mut lan = adapter("eth0", "192.168.0.2/24");
+        lan.if_type = InterfaceType::Ethernet;
+        let mut gateway = netdev_snapshot::NetworkDevice::new();
+        gateway.mac_addr = netdev_snapshot::MacAddr::from_octets([1, 2, 3, 4, 5, 6]);
+        lan.gateway = Some(gateway);
+        let mut cfg = Config { dorm_ssids: vec!["dorm".into()], ..Default::default() };
+        let allowed = |cfg: &Config, iface: &Interface, names: &[(String, String)]| {
+            Network::from_interfaces(cfg, None, vec![iface.clone()], names).allowed()
+        };
+        assert!(!allowed(&cfg, &lan, &[]));
+        cfg.dorm_gateway_macs.push("01:02:03:04:05:07".into());
+        assert!(!allowed(&cfg, &lan, &[]));
+        cfg.dorm_gateway_macs.push("01:02:03:04:05:06".into());
+        assert!(allowed(&cfg, &lan, &[]));
+        lan.if_type = InterfaceType::Wireless80211;
+        assert!(!allowed(&cfg, &lan, &[]));
+        assert!(!allowed(&cfg, &lan, &[("eth0".into(), "guest".into())]));
+        assert!(allowed(&cfg, &lan, &[("eth0".into(), "dorm".into())]));
+    }
+
+    #[test]
+    fn stable_routes_reduce_full_probes_and_unknown_routes_retry_promptly() {
+        let mut cfg = Config::default();
+        let network = Network::from_interfaces(&cfg, None, vec![adapter("en0", "192.168.1.2/24")], &[]);
+        assert!(Network::default().refresh_due(&cfg, 4));
+        assert!(!network.refresh_due(&cfg, 4));
+        assert!(network.refresh_due(&cfg, 40));
+        cfg.dorm_ssids.push("dorm".into());
+        assert!(!network.refresh_due(&cfg, 4));
+        assert!(network.refresh_due(&cfg, 8));
     }
 
     #[test]

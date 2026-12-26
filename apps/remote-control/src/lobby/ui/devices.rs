@@ -2269,7 +2269,7 @@ impl App {
             } else {
                 None
             };
-            if d.can_remote_update() {
+            if crate::update::self_update_enabled() && d.can_remote_update() {
                 let job = self.remote_update.upgrade();
                 let updating = job.as_ref().is_some_and(|j| j.targets.contains(&d.id));
                 let title = if updating { tr("升级中…", "Updating…") } else { tr("远程升级", "Remote Update") };

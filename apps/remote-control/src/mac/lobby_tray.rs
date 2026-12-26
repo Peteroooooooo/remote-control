@@ -265,7 +265,7 @@ impl Item {
         self.restore.setTitle(&NSString::from_str(tr("恢复最小化窗口", "Restore minimized windows")));
         self.quit.setTitle(&NSString::from_str(tr("退出", "Quit")));
         self.kvm.setTitle(&NSString::from_str(controls.kvm_action()));
-        self.ssh.setTitle(&NSString::from_str(controls.ssh_action()));
+        self.ssh.setTitle(&NSString::from_str(&controls.ssh_menu()));
         self.ssh.setEnabled(controls.has_wsl_peer);
     }
 }

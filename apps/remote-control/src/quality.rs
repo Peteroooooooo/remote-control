@@ -295,18 +295,24 @@ fn screen_at_pointer() -> Screen {
 #[cfg(target_os = "macos")]
 fn screen_at_pointer() -> Screen {
     let (x, y) = crate::inject::cursor_location();
+    let (x, y) = (x.floor() as i32, y.floor() as i32);
     let displays = crate::macsys::active_displays();
     let d = displays
         .iter()
         .copied()
         .find(|&d| {
             let b = crate::macsys::display_bounds(d);
-            (x as i32) >= b.left && (x as i32) < b.right && (y as i32) >= b.top && (y as i32) < b.bottom
+            x >= b.left && x < b.right && y >= b.top && y < b.bottom
         })
         .or(displays.first().copied());
     let Some(d) = d else {
         return Screen { size: (0, 0), hz: 0, dpi_percent: 100 };
     };
+    mac_screen(d)
+}
+
+#[cfg(target_os = "macos")]
+fn mac_screen(d: u32) -> Screen {
     let (pw, ph) = crate::macsys::display_pixels(d);
     let b = crate::macsys::display_bounds(d);
     let scale = if b.width() > 0 { pw as f64 / b.width() as f64 } else { 1.0 };
@@ -342,6 +348,21 @@ pub fn screen() -> Screen {
     current().screen()
 }
 
+fn follow_size(size: (u16, u16)) -> (u16, u16) {
+    use crate::vdisplay::{MIN_LONG_SIDE, MIN_SHORT_SIDE, MAX_LONG_SIDE, MAX_SHORT_SIDE};
+    let (w, h) = if size.0 >= 640 && size.1 >= 480 { size } else { (1920, 1080) };
+    let (long, short) = (w.max(h), w.min(h));
+    // Use one scale on both axes. Extreme aspect ratios may still need
+    // clipping on the short side to satisfy the driver's minimum.
+    let fit = (MAX_LONG_SIDE as f64 / long as f64).min(MAX_SHORT_SIDE as f64 / short as f64);
+    let fill = (MIN_LONG_SIDE as f64 / long as f64).max(MIN_SHORT_SIDE as f64 / short as f64);
+    let scale = 1.0_f64.max(fill).min(fit);
+    let even = |v: u16| ((v as f64 * scale / 2.0).round() as u16) * 2;
+    let long = even(long).clamp(MIN_LONG_SIDE, MAX_LONG_SIDE);
+    let short = even(short).clamp(MIN_SHORT_SIDE, MAX_SHORT_SIDE);
+    if w >= h { (long, short) } else { (short, long) }
+}
+
 pub fn follow_vdisplay_spec() -> VdisplaySpec {
     current().follow_vdisplay_spec()
 }
@@ -364,6 +385,14 @@ pub struct VdisplayPref {
     pub remember_monitor_dpi: bool,
     /// Seed only the first active physical output, after a writable Hello.
     pub pending_match_dpi: u16,
+}
+
+impl VdisplayPref {
+    pub(crate) fn confirm_virtual_dpi(&mut self, owned: &mut [crate::proto::VdisplayMemoryEntry], id: &str, dpi: u16) {
+        if self.remember_vdisplays {
+            rc_viewer::display_memory::apply_confirmed_dpi(owned, &mut self.remembered_vdisplays, id, dpi);
+        }
+    }
 }
 
 impl Default for VdisplayPref {
@@ -678,9 +707,17 @@ pub fn follow_window(hwnd: HWND) {
     current().follow_window(hwnd)
 }
 
-#[cfg(not(windows))]
-pub fn follow_window() {
-    current().follow_window()
+#[cfg(target_os = "macos")]
+pub fn follow_window(window: &objc2_app_kit::NSWindow) {
+    // The pointer may already have left the display (e.g. Spaces or a
+    // keyboard-driven move). Prefer the window's actual CoreGraphics ID.
+    use objc2_foundation::{NSNumber, NSString};
+    if let Some(screen) = window.screen() {
+        let screen = screen.deviceDescription().objectForKey(&NSString::from_str("NSScreenNumber"))
+            .and_then(|obj| obj.downcast_ref::<NSNumber>().map(|n| mac_screen(n.unsignedIntValue())))
+            .unwrap_or_else(screen_at_pointer);
+        current().follow_screen(screen);
+    }
 }
 
 /// Every window of a device takes the picture its siblings chose: the choice
@@ -797,14 +834,7 @@ impl QualitySession {
     /// (clamped to 1280..=3840 long side, 720..=2160 short side, 60..=240 Hz, even pixels).
     pub fn follow_vdisplay_spec(&self) -> VdisplaySpec {
         let s = self.screen();
-        let (mut w, mut h) = if s.size.0 >= 640 && s.size.1 >= 480 { s.size } else { (1920, 1080) };
-        if w >= h {
-            w = (w.clamp(crate::vdisplay::MIN_LONG_SIDE, crate::vdisplay::MAX_LONG_SIDE)) & !1;
-            h = (h.clamp(crate::vdisplay::MIN_SHORT_SIDE, crate::vdisplay::MAX_SHORT_SIDE)) & !1;
-        } else {
-            w = (w.clamp(crate::vdisplay::MIN_SHORT_SIDE, crate::vdisplay::MAX_SHORT_SIDE)) & !1;
-            h = (h.clamp(crate::vdisplay::MIN_LONG_SIDE, crate::vdisplay::MAX_LONG_SIDE)) & !1;
-        }
+        let (w, h) = follow_size(s.size);
         let hz = if s.hz >= crate::vdisplay::MIN_HZ {
             s.hz.clamp(crate::vdisplay::MIN_HZ, crate::vdisplay::MAX_HZ)
         } else {
@@ -932,13 +962,6 @@ impl QualitySession {
         self.follow_screen(screen_of(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }));
     }
 
-    /// The session window is on another screen now (the Mac viewer: the screen
-    /// under the pointer when the window moved).
-    #[cfg(not(windows))]
-    pub fn follow_window(&self) {
-        self.follow_screen(screen_at_pointer());
-    }
-
     fn follow_screen(&self, screen: Screen) {
         if screen.size.0 == 0 {
             return;
@@ -1013,6 +1036,34 @@ impl QualitySession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn follow_vdisplay_spec_preserves_high_dpi_aspect_and_orientation() {
+        assert_eq!(follow_size((5120, 3200)), (3456, 2160));
+        assert_eq!(follow_size((4500, 3000)), (3240, 2160));
+        assert_eq!(follow_size((3000, 4500)), (2160, 3240));
+        assert_eq!(follow_size((5120, 2160)), (3840, 1620));
+        assert_eq!(follow_size((0, 0)), (1920, 1080));
+        let (w, h) = follow_size((4097, 2567));
+        assert_eq!(w % 2 + h % 2, 0);
+        assert!((w as f64 - h as f64 * 4097.0 / 2567.0).abs() <= 1.0);
+    }
+
+    #[test]
+    fn virtual_dpi_follows_confirmed_slot_without_monitor_id_memory() {
+        let spec = VdisplaySpec { width: 1920, height: 1080, hz: 60, dpi_percent: 125 };
+        let mut p = VdisplayPref { remember_vdisplays: true, remembered_vdisplays: vec![spec, spec], ..Default::default() };
+        let mut owned = [crate::proto::VdisplayMemoryEntry { id: "screen".into(), spec, saved_index: Some(1) }];
+        p.confirm_virtual_dpi(&mut owned, "physical", 200);
+        p.confirm_virtual_dpi(&mut owned, "SCREEN", 150);
+        assert!(!p.remember_monitor_dpi && p.monitor_dpi.is_empty());
+        assert_eq!(p.remembered_vdisplays, [spec, VdisplaySpec { dpi_percent: 150, ..spec }]);
+        let saved = format_vdisp_pref_line("peer", &p);
+        assert_eq!(parse_vdisp_pref_line(&saved), Some(("peer", p.clone())));
+        p.remember_vdisplays = false;
+        p.confirm_virtual_dpi(&mut owned, "screen", 175);
+        assert_eq!(p.remembered_vdisplays[1].dpi_percent, 150);
+    }
 
     #[test]
     fn issue33_manual_custom_does_not_enable_headless_auto() {

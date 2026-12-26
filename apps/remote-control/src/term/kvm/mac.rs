@@ -49,7 +49,7 @@ impl Wake {
     }
 }
 
-fn bounds() -> crate::macsys::Rect {
+pub(super) fn bounds() -> crate::macsys::Rect {
     let mut rect = crate::macsys::display_bounds(unsafe { crate::macsys::CGMainDisplayID() });
     for id in crate::macsys::active_displays() {
         let display = crate::macsys::display_bounds(id);
@@ -103,6 +103,15 @@ impl Drop for CursorGuard {
             CGDisplayShowCursor(self.display);
         }
     }
+}
+
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    fn IsSecureEventInputEnabled() -> u8;
+}
+
+pub(super) fn secure_input() -> bool {
+    unsafe { IsSecureEventInputEnabled() != 0 }
 }
 
 const TAP_DISABLED_BY_TIMEOUT: u32 = 0xffff_fffe;
@@ -193,6 +202,35 @@ impl TapState<'_> {
     }
 }
 
+// Some virtual keyboards publish only the device-independent flags.
+// Prefer side-specific flags whenever either key of this pair supplies one.
+fn modifier_down(key: u16, flags: u64, held: u8) -> Option<bool> {
+    let bit = crate::macviewer::modifier_bit(key)?;
+    let (pair, generic, mask) = match key {
+        0x3b | 0x3e => (0x2001, 1 << 18, CTRL),
+        0x38 | 0x3c => (0x0006, 1 << 17, SHIFT),
+        0x37 | 0x36 => (0x0018, 1 << 20, META),
+        0x3a | 0x3d => (0x0060, 1 << 19, ALT),
+        _ => return None,
+    };
+    if flags & pair != 0 {
+        return Some(flags & bit != 0);
+    }
+    if flags & generic == 0 {
+        return Some(false);
+    }
+    // Both sides down, generic flag still set: this side is being released.
+    Some(held & mask != mask)
+}
+
+fn global_position(p: CGPoint) -> (i32, i32) {
+    (p.x.floor() as i32, p.y.floor() as i32)
+}
+
+fn unmapped(remote: bool, ev: Ref) -> Ref {
+    if remote { std::ptr::null_mut() } else { ev }
+}
+
 unsafe extern "C" fn event(_: Ref, kind: u32, ev: Ref, info: Ref) -> Ref {
     let state = unsafe { &mut *info.cast::<TapState<'_>>() };
     let c = &mut state.capture;
@@ -225,8 +263,8 @@ unsafe extern "C" fn event(_: Ref, kind: u32, ev: Ref, info: Ref) -> Ref {
     }
     let handled = match kind {
         5..=7 | 27 => {
-            let p = unsafe { CGEventGetLocation(ev) };
-            c.motion(p.x as i32, p.y as i32, field(4) as i32, field(5) as i32)
+            let (x, y) = global_position(unsafe { CGEventGetLocation(ev) });
+            c.motion(x, y, field(4) as i32, field(5) as i32)
         }
         1..=4 | 25 | 26 => c.event(Msg::MouseButton {
             button: field(3) as u8,
@@ -237,7 +275,7 @@ unsafe extern "C" fn event(_: Ref, kind: u32, ev: Ref, info: Ref) -> Ref {
         10..=12 => {
             let key = field(9) as u16;
             let Some(scan) = crate::macviewer::mac_to_scan(key) else {
-                return ev;
+                return unmapped(c.remote, ev);
             };
             if kind == 12 && key == 0x39 {
                 // Caps Lock reports one flags-changed event per toggle.
@@ -248,10 +286,10 @@ unsafe extern "C" fn event(_: Ref, kind: u32, ev: Ref, info: Ref) -> Ref {
                 return ev;
             }
             let down = if kind == 12 {
-                let Some(bit) = crate::macviewer::modifier_bit(key) else {
-                    return ev;
+                let Some(down) = modifier_down(key, unsafe { CGEventGetFlags(ev) }, c.hotkeys.held) else {
+                    return unmapped(c.remote, ev);
                 };
-                unsafe { CGEventGetFlags(ev) & bit != 0 }
+                down
             } else {
                 kind == 10
             };
@@ -283,7 +321,9 @@ pub(super) fn capture(c: &mut Capture, wake: &Wake, keys: KeyMode) -> Result<()>
     unsafe {
         // Only this thread runs the source, and it is removed before state drops.
         let tap = CGEventTapCreate(1, 0, 0, mask, event, (&raw mut state).cast());
-        ensure!(!tap.is_null(), "grant Accessibility and Input Monitoring permissions");
+        ensure!(!tap.is_null(), "{}", crate::i18n::tr(
+            "请授予辅助功能和输入监控权限", "Grant Accessibility and Input Monitoring permissions",
+        ));
         state.tap = tap;
         let source = CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0);
         if source.is_null() {
@@ -310,6 +350,25 @@ pub(super) fn capture(c: &mut Capture, wake: &Wake, keys: KeyMode) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fractional_negative_coordinates_can_reach_left_and_top_edges() {
+        assert_eq!(global_position(CGPoint { x: -1919.9, y: -1079.1 }), (-1920, -1080));
+        assert_eq!(global_position(CGPoint { x: -0.2, y: 10.8 }), (-1, 10));
+    }
+
+    #[test]
+    fn generic_keyboard_flags_and_unmapped_keys_respect_handoff() {
+        for (key, flag) in [(0x3b, 18), (0x3c, 17), (0x36, 20), (0x3d, 19)] {
+            assert_eq!(modifier_down(key, 1 << flag, 0), Some(true));
+            assert_eq!(modifier_down(key, 0, 0), Some(false));
+        }
+        assert_eq!(modifier_down(0x38, 0x0004 | (1 << 17), SHIFT), Some(false));
+        assert_eq!(modifier_down(0x3c, 1 << 17, SHIFT), Some(false));
+        let ev = std::ptr::dangling_mut::<c_void>();
+        assert!(unmapped(true, ev).is_null());
+        assert_eq!(unmapped(false, ev), ev);
+    }
 
     #[test]
     fn event_tap_only_stops_after_six_consecutive_timeouts() {

@@ -818,6 +818,37 @@ fn display_memory_hook(inner: &Arc<Inner>, device: &str, generation: u64, token:
     }
 }
 
+// The per-ID preference covers physical displays too. Virtual displays keep
+// their confirmed scale in their restore slot even when the ID will change.
+fn save_confirmed_dpi(
+    inner: &Inner, device: &str, generation: u64, id: &str, dpi: u16,
+) -> Option<crate::store::VdisplayPref> {
+    {
+        let mut session = inner.session_monitor_dpi.lock().unwrap();
+        if inner.session_gen.load(Ordering::SeqCst) != generation { return None; }
+        if dpi == 0 {
+            session.remove(id);
+        } else {
+            session.insert(id.to_owned(), dpi);
+        }
+    }
+    let mut store = inner.store.lock().unwrap();
+    let mut owned = inner.owned_displays.lock().unwrap();
+    if inner.session_gen.load(Ordering::SeqCst) != generation { return None; }
+    let before = store.vdisplay_pref(device);
+    let after = store.save_vdisplay_pref(device, |p| {
+        if dpi == 0 {
+            p.monitor_dpi.remove(id);
+        } else if p.remember_monitor_dpi {
+            p.monitor_dpi.insert(id.to_owned(), dpi);
+        }
+        if p.remember_vdisplays {
+            apply_confirmed_dpi(&mut owned, &mut p.remembered_vdisplays, id, dpi);
+        }
+    });
+    (before != after).then_some(after)
+}
+
 /// A normal monitor report may refresh the preference, but must not race a pending commit.
 fn save_active_display(inner: &Inner, device_id: &str, generation: u64, disp_id: &str, still_current: impl FnOnce() -> bool) -> Option<crate::store::VdisplayPref> {
     let mut store = inner.store.lock().unwrap();
@@ -1711,42 +1742,7 @@ impl Engine {
         let vdisplay = VdisplayHook {
             memory,
             save_monitor_dpi: Arc::new(move |id, dpi| {
-                {
-                    let mut sess_dpi = inner_dpi.session_monitor_dpi.lock().unwrap();
-                    if inner_dpi.session_gen.load(Ordering::SeqCst) != generation { return; }
-                    if dpi == 0 {
-                        sess_dpi.remove(id);
-                    } else {
-                        sess_dpi.insert(id.to_owned(), dpi);
-                    }
-                }
-                let updated = {
-                    let mut st = inner_dpi.store.lock().unwrap();
-                    if inner_dpi.session_gen.load(Ordering::SeqCst) != generation { return; }
-                    let cur = st.vdisplay_pref(&target_dpi);
-                    if cur.remember_monitor_dpi || dpi == 0 {
-                        let before = cur.monitor_dpi.get(id).copied();
-                        let pref = st.save_vdisplay_pref(&target_dpi, |p| {
-                            if dpi == 0 {
-                                p.monitor_dpi.remove(id);
-                            } else {
-                                p.monitor_dpi.insert(id.to_owned(), dpi);
-                                if p.remember_vdisplays {
-                                    apply_confirmed_dpi(&mut inner_dpi.owned_displays.lock().unwrap(),
-                                        &mut p.remembered_vdisplays, id, dpi);
-                                }
-                            }
-                        });
-                        if pref.monitor_dpi.get(id).copied() != before {
-                            Some(pref)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                };
-                if let Some(pref) = updated
+                if let Some(pref) = save_confirmed_dpi(&inner_dpi, &target_dpi, generation, id, dpi)
                     && let Ok(json) = serde_json::to_string(&pref)
                 {
                     inner_dpi.cb.on_vdisplay_pref(session_token, &json);
@@ -5415,6 +5411,24 @@ mod keep_tests {
         let (_, reloaded) = Store::load(&dir).unwrap();
         assert_eq!(reloaded.vdisplay_pref(&dev_id).last_display_id, "C");
         assert_eq!(reloaded.vdisplay_pref(&other).last_display_id, "X");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn android_virtual_dpi_persists_without_monitor_id_memory() {
+        let dir = std::env::temp_dir().join(format!("rc-dpi-{}", SecretKey::generate().public()));
+        let inner = offline_inner(&dir);
+        let hook = display_memory_hook(&inner, "device", 0, 1);
+        inner.store.lock().unwrap().save_vdisplay_pref("device", |p| p.remember_vdisplays = true);
+        let spec = normalize_phone_spec(1920, 1080, 60, 125);
+        (hook.on_event)(Some(VdisplayMemoryEvent::Created { id: "virtual".into(), spec }));
+        assert!(save_confirmed_dpi(&inner, "device", 1, "virtual", 200).is_none());
+        assert!(save_confirmed_dpi(&inner, "device", 0, "physical", 175).is_none());
+        let confirmed = save_confirmed_dpi(&inner, "device", 0, "virtual", 150).unwrap();
+        assert!(!confirmed.remember_monitor_dpi && confirmed.monitor_dpi.is_empty());
+        assert_eq!(confirmed.remembered_vdisplays, [VdisplaySpec { dpi_percent: 150, ..spec }]);
+        assert_eq!(Store::load(&dir).unwrap().1.vdisplay_pref("device"), confirmed);
+        assert!(save_confirmed_dpi(&inner, "device", 0, "virtual", 150).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

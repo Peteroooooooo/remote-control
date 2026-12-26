@@ -923,12 +923,17 @@ pub fn self_as_user_checked(args: &[&str], timeout: std::time::Duration) -> Resu
 
 /// Use the token we checked, never a freshly selected user or an impersonated
 /// thread (CreateProcessW would still use the service process token).
-pub(crate) fn wsl_as_user_checked(logon: ConsoleLogon, args: &[&str]) -> Result<Vec<u8>> {
-    let (current, token) = signed_in_console()?;
-    anyhow::ensure!(current == logon, "console user changed");
+pub(crate) fn wsl_checked(logon: Option<ConsoleLogon>, args: &[&str]) -> Result<Vec<u8>> {
     let cmd = win32_command_line(&wsl_exe(), args)?;
+    let child = if let Some(logon) = logon {
+        let (current, token) = signed_in_console()?;
+        anyhow::ensure!(current == logon, crate::i18n::tr("控制台用户已切换", "Console user changed"));
+        console_piped(logon, token, &cmd)?
+    } else {
+        piped(&who(false, false)?, &cmd)?
+    };
     let seconds = if args.first() == Some(&"--terminate") { 15 } else { 5 };
-    checked_output(console_piped(logon, token, &cmd)?, "wsl.exe", std::time::Duration::from_secs(seconds))
+    checked_output(child, "wsl.exe", std::time::Duration::from_secs(seconds))
 }
 
 fn checked_output(exec: Exec, name: &str, timeout: std::time::Duration) -> Result<Vec<u8>> {

@@ -391,14 +391,28 @@ impl WheelAxis {
 fn is_terminal(bundle: &str) -> bool {
     matches!(bundle,
         "com.apple.Terminal" | "com.googlecode.iterm2" | "com.mitchellh.ghostty" |
-        "org.alacritty" | "net.kovidgoyal.kitty" | "com.github.wez.wezterm" | "dev.warp.Warp-Stable")
+        "org.alacritty" | "net.kovidgoyal.kitty" | "com.github.wez.wezterm" | "dev.warp.Warp-Stable" |
+        "dev.warp.Warp-Preview" | "com.googlecode.iterm2-nightly" | "co.zeit.hyper" |
+        "org.tabby" | "com.termius-dmg.mac" | "com.termius.mac" | "com.raphaelamorim.rio")
 }
 
 fn terminal_in_front() -> bool {
-    objc2::rc::autoreleasepool(|_| {
-        objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication()
-            .and_then(|app| app.bundleIdentifier()).is_some_and(|id| is_terminal(&id.to_string()))
-    })
+    // Keep AppKit access on the main thread. A modal or stalled run loop
+    // must never deadlock the injector or leave a modifier held indefinitely.
+    fn query(_mtm: objc2::MainThreadMarker) -> bool {
+        objc2::rc::autoreleasepool(|_| {
+            objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication()
+                .and_then(|app| app.bundleIdentifier()).is_some_and(|id| is_terminal(&id.to_string()))
+        })
+    }
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        return query(mtm);
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    dispatch2::DispatchQueue::main().exec_async(move || {
+        let _ = tx.send(objc2::MainThreadMarker::new().is_some_and(query));
+    });
+    rx.recv_timeout(Duration::from_millis(50)).unwrap_or(false)
 }
 
 /// Relabel only this C event, including its side-specific flags. Keep the
@@ -832,6 +846,9 @@ mod tests {
     fn terminal_interrupt_keeps_control_side_and_does_not_change_copy_elsewhere() {
         assert!(is_terminal("com.apple.Terminal"));
         assert!(is_terminal("com.googlecode.iterm2"));
+        assert!(is_terminal("co.zeit.hyper"));
+        assert!(is_terminal("dev.warp.Warp-Preview"));
+        assert!(!is_terminal("com.microsoft.VSCode"));
         assert!(!is_terminal("com.apple.finder"));
         assert!(!is_terminal("com.apple.Terminal.other"));
         for (win_ctrl, mac_ctrl) in [(0x1D, 0x3B), (0xE01D, 0x3E)] {

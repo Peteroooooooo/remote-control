@@ -501,9 +501,7 @@ fn remember_confirmed_dpi(id: &str, dpi: u16) {
     crate::quality::save_vdisp_pref(&dev, |p| {
         p.pending_match_dpi = 0;
         apply_set_monitor_dpi(&mut sess, p, id, dpi);
-        if p.remember_vdisplays && p.remember_monitor_dpi {
-            rc_viewer::display_memory::apply_confirmed_dpi(&mut memory.owned, &mut p.remembered_vdisplays, id, dpi);
-        }
+        p.confirm_virtual_dpi(&mut memory.owned, id, dpi);
     });
 }
 

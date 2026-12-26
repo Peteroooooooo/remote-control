@@ -22,6 +22,7 @@ use tokio::sync::{mpsc, oneshot};
 pub(crate) struct Controls {
     pub kvm: bool,
     pub wsl: bool,
+    pub listening: Option<SocketAddr>,
     pub has_wsl_peer: bool,
     // One per job, plus settings errors independent of their lifetimes.
     pub errors: [String; 3],
@@ -32,10 +33,44 @@ impl Controls {
         if self.kvm { tr("停用宿舍 KVM", "Disable Dorm KVM") } else { tr("启用宿舍 KVM", "Enable Dorm KVM") }
     }
 
+    pub(crate) fn ssh_detail(&self) -> String {
+        match self.listening {
+            Some(addr) => format!("{} {addr}", tr("WSL SSH 正在监听", "WSL SSH listening on")),
+            None => self.errors[1].clone(),
+        }
+    }
+
+    pub(crate) fn ssh_menu(&self) -> String {
+        let detail = self.ssh_detail();
+        if detail.is_empty() { self.ssh_action().into() } else { format!("{} · {detail}", self.ssh_action()) }
+    }
+
     pub(crate) fn ssh_action(&self) -> &'static str {
         if !self.has_wsl_peer { tr("请先选择 WSL 设备", "Select a WSL peer first") }
         else if self.wsl { tr("停止 WSL 隧道", "Stop WSL tunnel") }
         else { tr("启动 WSL 隧道", "Start WSL tunnel") }
+    }
+}
+
+static RETRY_SSH: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+pub(crate) fn retry_ssh() { RETRY_SSH.notify_one(); }
+
+pub(crate) struct Listening;
+
+impl Listening {
+    pub(crate) fn enter(addr: SocketAddr) -> Self {
+        CONTROLS.lock().unwrap().get_or_insert_with(Default::default).listening = Some(addr);
+        error(1, String::new());
+        super::notify();
+        Self
+    }
+}
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        if let Some(ctrl) = CONTROLS.lock().unwrap().as_mut() { ctrl.listening = None; }
+        super::notify();
     }
 }
 
@@ -133,10 +168,19 @@ impl Launch {
                 .await
             }
             Self::Ssh(_, addr) => {
-                let _link = super::scenes::Link::start(&key);
-                tokio::select! {
-                    _ = &mut cancel => Ok(()),
-                    result = wsl::listener(id, addr, Some(query)) => result,
+                let mut delay = 1;
+                loop {
+                    let result = tokio::select! {
+                        _ = &mut cancel => return Ok(()),
+                        result = wsl::listener(id, addr, Some(query.clone()), &key) => result,
+                    };
+                    let Err(e) = result else { return Ok(()) };
+                    error(index, format!("{e:#} · {} {delay}s", tr("将在以下时间后重试", "Retry in")));
+                    tokio::select! {
+                        _ = &mut cancel => return Ok(()),
+                        _ = RETRY_SSH.notified() => delay = 1,
+                        _ = tokio::time::sleep(Duration::from_secs(delay)) => delay = (delay * 2).min(30),
+                    }
                 }
             }
         }
@@ -207,15 +251,55 @@ impl Drop for SceneManager {
     }
 }
 
+fn config_event(event: &notify::Event) -> bool {
+    event.need_rescan() || (!matches!(event.kind, notify::EventKind::Access(_)) &&
+        event.paths.iter().any(|p| p.file_name().and_then(|v| v.to_str()).is_some_and(|name|
+            ["rcy.json", "rcy-sync.json"].iter().any(|f| name.eq_ignore_ascii_case(f)))))
+}
+
+fn watch_config(key: &Path, tx: mpsc::Sender<()>) -> Result<notify::RecommendedWatcher> {
+    use notify::Watcher;
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        if event.as_ref().map_or(true, config_event) {
+            let _ = tx.try_send(());
+        }
+    })?;
+    // The store publishes a temporary file by rename. A watch on the file
+    // itself would be detached by the first successful atomic replacement.
+    let path = Config::path(key);
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    watcher.watch(dir, notify::RecursiveMode::NonRecursive)?;
+    Ok(watcher)
+}
+
 async fn supervise(key: &Path, query: NodeQuery, mut commands: mpsc::UnboundedReceiver<Command>) {
+    let mut sync = crate::files::sync::Supervisor::default();
     let mut jobs: [Option<Job>; 2] = [None, None];
     let mut cache = ConfigCache::default();
-    let mut timer = tokio::time::interval(Duration::from_secs(1));
-    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let (tx, mut events) = mpsc::channel(1);
+    let watcher = watch_config(key, tx).inspect_err(|e| {
+        crate::log!("rcY: {}: {e}", tr("配置监听失败，将每 30 秒检查", "Config watch failed, checking every 30 seconds"));
+    }).ok();
+    let mut first = true;
+    let mut debounce = None;
     loop {
-        let command = tokio::select! {
-            command = commands.recv() => command.unwrap_or(Command::Stop),
-            _ = timer.tick() => Command::Reload,
+        let command = if std::mem::take(&mut first) {
+            Command::Reload
+        } else {
+            let retry = sync.retry_at();
+            tokio::select! {
+                command = commands.recv() => command.unwrap_or(Command::Stop),
+                Some(()) = events.recv(), if watcher.is_some() => {
+                    debounce = Some(tokio::time::Instant::now() + Duration::from_millis(200));
+                    continue;
+                }
+                _ = tokio::time::sleep_until(debounce.unwrap_or_else(tokio::time::Instant::now)), if debounce.is_some() => {
+                    debounce = None;
+                    Command::Reload
+                }
+                _ = tokio::time::sleep_until(retry.unwrap_or_else(tokio::time::Instant::now)), if retry.is_some() => Command::Reload,
+                _ = tokio::time::sleep(Duration::from_secs(30)), if watcher.is_none() => Command::Reload,
+            }
         };
         let next = match command {
             Command::Stop => break,
@@ -225,7 +309,10 @@ async fn supervise(key: &Path, query: NodeQuery, mut commands: mpsc::UnboundedRe
                 _ => {}
             })
             .map(Some),
-            Command::Reload => cache.changed(key),
+            Command::Reload => {
+                sync.reload(key, query.clone());
+                cache.changed(key)
+            }
         };
         let (cfg, failure) = match next {
             Ok(None) => continue,
@@ -267,6 +354,17 @@ async fn supervise(key: &Path, query: NodeQuery, mut commands: mpsc::UnboundedRe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_watcher_tracks_atomic_replacements_and_ignores_index_writes() {
+        use notify::{Event, EventKind, event::RenameMode, event::ModifyKind};
+        let replaced = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+            .add_path("profile/tmp".into());
+        for file in ["rcy.json", "rcy-sync.json"] {
+            assert!(config_event(&replaced.clone().add_path(file.into())));
+        }
+        assert!(!config_event(&replaced.add_path("rcy-sync-index-001.json".into())));
+    }
 
     #[tokio::test]
     async fn cancellation_interrupts_discovery_and_a_phone_is_not_a_target() {

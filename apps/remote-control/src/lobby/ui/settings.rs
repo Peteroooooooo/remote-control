@@ -721,7 +721,7 @@ impl App {
             );
             group(ui, |ui| {
                 let updating = self.remote_update.upgrade().is_some();
-                if !windows.is_empty() || updating {
+                if crate::update::self_update_enabled() && (!windows.is_empty() || updating) {
                     let targets: Vec<_> = windows.iter()
                         .filter(|d| d.version.is_empty() || crate::update::is_newer(crate::update::APP_VERSION, &d.version))
                         .map(|d| d.id)

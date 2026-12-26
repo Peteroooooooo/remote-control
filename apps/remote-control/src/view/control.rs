@@ -353,9 +353,9 @@ pub(super) fn spawn_ctrl_read(
                         });
                     }
                 }
-                Msg::ClipOffer { seq, .. } => {
+                Msg::ClipOffer { seq, format, .. } => {
                     if let Some(c) = &clip {
-                        c.offer(seq);
+                        c.offer(seq, format);
                     }
                 }
                 Msg::HostAudioState { volume, muted } if !window::detached() => {

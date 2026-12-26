@@ -267,12 +267,27 @@ fn mark_physical(path: &Path, generation: u64) -> Result<()> {
 fn retry_restore(
     marker: &Path,
     generation: u64,
+    sleep: impl FnMut(Duration),
+    restore: impl FnMut() -> i32,
+    visible: impl FnMut() -> bool,
+) -> Result<()> {
+    restore_with_delays(marker, generation, &[3000, 200, 400, 800, 1200, 1400, 1600], sleep, restore, visible)
+}
+
+// The service can start during a Winlogon desktop transition. Try
+// immediately and allow a short switch without delaying normal startups.
+const STARTUP_DELAYS_MS: &[u64] = &[0, 100, 200, 400, 800];
+
+fn restore_with_delays(
+    marker: &Path,
+    generation: u64,
+    delays_ms: &[u64],
     mut sleep: impl FnMut(Duration),
     mut restore: impl FnMut() -> i32,
     mut visible: impl FnMut() -> bool,
 ) -> Result<()> {
     let mut last = 0;
-    for ms in [3000, 200, 400, 800, 1200, 1400, 1600] {
+    for &ms in delays_ms {
         if marker_generation(marker) != Some(generation) { return Ok(()); }
         sleep(Duration::from_millis(ms));
         // Serialize the final ownership check and display write against a
@@ -329,6 +344,21 @@ impl Watchdog {
 #[cfg(test)]
 mod watchdog_tests {
     use super::*;
+
+    #[test]
+    fn startup_restore_is_immediate_and_survives_desktop_transition() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("rcy-startup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let marker = dir.join(MARKER_NAME);
+        mark_physical(&marker, 17)?;
+        let mut elapsed = Duration::ZERO;
+        let mut codes = [5, 5, 0].into_iter();
+        restore_with_delays(&marker, 17, STARTUP_DELAYS_MS, |d| elapsed += d, || codes.next().unwrap(), || true)?;
+        assert_eq!(elapsed, Duration::from_millis(300));
+        assert!(!marker.exists());
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
 
     #[test]
     fn recovery_retries_access_denied_and_waits_for_a_real_display() {
@@ -391,16 +421,13 @@ fn recover_display(key: &Path, vd: &VirtualDisplayManager) {
     let path = sentinel(key);
     let Some(generation) = marker_generation(&path) else { return };
     if vd.is_physical_privacy_active() { return; }
-    if let Err(e) = crate::store::with_file_lock(&path, || {
-        if marker_generation(&path) != Some(generation) { return Ok(()); }
-        if !vd.has_active_physical_output() {
-            let rc = crate::ccd::set_display_config(None, None, SDC_APPLY | SDC_USE_DATABASE_CURRENT);
-            if rc != 0 || !vd.has_active_physical_output() {
-                bail!("physical recovery pending (SetDisplayConfig {rc})");
-            }
+    if let Err(e) = restore_with_delays(&path, generation, STARTUP_DELAYS_MS, thread::sleep, || {
+        let _ = crate::desktop::follow();
+        if vd.has_active_physical_output() {
+            return 0;
         }
-        Ok(std::fs::remove_file(&path)?)
-    }) {
+        crate::ccd::set_display_config(None, None, SDC_APPLY | SDC_USE_DATABASE_CURRENT)
+    }, || vd.has_active_physical_output()) {
         log!("privacy: startup recovery: {e:#}");
     }
 }

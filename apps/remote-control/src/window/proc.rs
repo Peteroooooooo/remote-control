@@ -93,12 +93,30 @@ pub(super) unsafe extern "system" fn picture_proc(hwnd: HWND, msg: u32, wparam: 
 // The windows crate's IME feature is optional. Keep this small IMM32
 // boundary local to the viewer and always release the borrowed input context.
 const GCS_RESULTSTR: u32 = 0x800;
+
+#[repr(C)]
+struct CompositionForm {
+    style: u32,
+    point: POINT,
+    area: RECT,
+}
+
+#[repr(C)]
+struct CandidateForm {
+    index: u32,
+    style: u32,
+    point: POINT,
+    area: RECT,
+}
+
 #[link(name = "imm32")]
 unsafe extern "system" {
     fn ImmGetContext(hwnd: HWND) -> isize;
     fn ImmReleaseContext(hwnd: HWND, context: isize) -> i32;
     fn ImmGetCompositionStringW(context: isize, index: u32, buf: *mut u16, bytes: u32) -> i32;
     fn ImmNotifyIME(context: isize, action: u32, index: u32, value: u32) -> i32;
+    fn ImmSetCompositionWindow(context: isize, form: *const CompositionForm) -> i32;
+    fn ImmSetCandidateWindow(context: isize, form: *const CandidateForm) -> i32;
 }
 
 fn with_ime<T>(hwnd: HWND, f: impl FnOnce(isize) -> T) -> Option<T> {
@@ -108,6 +126,40 @@ fn with_ime<T>(hwnd: HWND, f: impl FnOnce(isize) -> T) -> Option<T> {
     let result = f(context);
     unsafe { ImmReleaseContext(hwnd, context); }
     Some(result)
+}
+
+fn ime_anchor(client: RECT, cursor: Option<POINT>, margin: i32) -> POINT {
+    let (w, h) = (client.right.max(1), client.bottom.max(1));
+    let p = cursor.filter(|p| (0..w).contains(&p.x) && (0..h).contains(&p.y))
+        .unwrap_or(POINT { x: w / 2, y: h * 2 / 3 });
+    POINT { x: p.x.min((w - margin).max(0)), y: p.y.min((h - margin * 2).max(0)) }
+}
+
+#[test]
+fn ime_anchor_keeps_candidate_in_picture() {
+    let client = RECT { right: 900, bottom: 600, ..Default::default() };
+    let edge = ime_anchor(client, Some(POINT { x: 899, y: 599 }), 24);
+    assert_eq!((edge.x, edge.y), (876, 552));
+    let other = ime_anchor(client, Some(POINT { x: -800, y: 40 }), 24);
+    assert_eq!((other.x, other.y), (450, 400));
+}
+
+fn position_ime(hwnd: HWND) {
+    const CFS_POINT: u32 = 0x2;
+    const CFS_CANDIDATEPOS: u32 = 0x40;
+    let mut client = RECT::default();
+    let mut cursor = POINT::default();
+    unsafe {
+        if GetClientRect(hwnd, &mut client).is_err() { return; }
+        let cursor = (GetCursorPos(&mut cursor).is_ok() && ScreenToClient(hwnd, &mut cursor).as_bool()).then_some(cursor);
+        let margin = crate::gdi::scale(hwnd)(24);
+        let point = ime_anchor(client, cursor, margin);
+        with_ime(hwnd, |context| {
+            ImmSetCompositionWindow(context, &CompositionForm { style: CFS_POINT, point, area: client });
+            let point = POINT { y: (point.y + margin).min((client.bottom - 1).max(0)), ..point };
+            ImmSetCandidateWindow(context, &CandidateForm { index: 0, style: CFS_CANDIDATEPOS, point, area: client });
+        });
+    }
 }
 
 pub(super) fn cancel_ime(hwnd: HWND) {
@@ -222,8 +274,13 @@ unsafe fn picture_proc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
             if active() && !crate::toolbar::has_modal_popup() && !crate::toolbar::has_popup() {
                 let delta = ((wparam.0 >> 16) & 0xffff) as u16 as i16;
+                super::input::flush_shift();
                 send(Msg::Wheel { delta, horizontal: msg == WM_MOUSEHWHEEL });
             }
+        }
+        WM_IME_STARTCOMPOSITION if super::input::accept_local_text(hwnd) => {
+            position_ime(hwnd);
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         WM_IME_COMPOSITION if lparam.0 as u32 & GCS_RESULTSTR != 0
             && super::input::accept_local_text(hwnd) =>
@@ -425,11 +482,16 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARA
 
 const WM_DROP_COMPLETE: u32 = WM_APP + 10;
 
+enum FileEvent {
+    Upload(crate::rcy::DropReport),
+    Browse(String),
+}
+
 // A posted message is just a wake-up. No raw pointers in window messages,
 // and the worker never touches thread-local notice/clipboard state.
 thread_local! {
-    static DROPS: (std::sync::mpsc::Sender<crate::rcy::DropReport>,
-        std::sync::mpsc::Receiver<crate::rcy::DropReport>) = std::sync::mpsc::channel();
+    static DROPS: (std::sync::mpsc::Sender<FileEvent>,
+        std::sync::mpsc::Receiver<FileEvent>) = std::sync::mpsc::channel();
 }
 
 pub(crate) fn browse_files() {
@@ -437,8 +499,7 @@ pub(crate) fn browse_files() {
     let sender = DROPS.with(|(tx, _)| tx.clone());
     let raw = super::hwnd().0 as isize;
     if let Err(e) = crate::view::open_browser(peer, move |message| {
-        let report = crate::rcy::DropReport { message, copy: None };
-        if sender.send(report).is_ok() {
+        if sender.send(FileEvent::Browse(message)).is_ok() {
             unsafe { let _ = PostMessageW(Some(HWND(raw as _)), WM_DROP_COMPLETE, WPARAM(0), LPARAM(0)); }
         }
     }) {
@@ -470,16 +531,19 @@ fn dropped_files(hwnd: HWND, wparam: WPARAM) {
     let key = win.profile.identity.get().map(|(_, path)| path.clone())
         .unwrap_or_else(crate::net::default_key_path);
     let result = crate::rcy::drop_files(peer, paths, &key, move |report| {
-        crate::log!("rcY: {}", report.message);
-        if sender.send(report).is_ok() {
+        if report.done { crate::log!("rcY: {}", report.message); }
+        if sender.send(FileEvent::Upload(report)).is_ok() {
             unsafe { let _ = PostMessageW(Some(HWND(raw as _)), WM_DROP_COMPLETE, WPARAM(0), LPARAM(0)); }
         }
     });
-    let message = match result {
-        Ok(_) => crate::i18n::tr("正在上传…", "Uploading…").to_string(),
-        Err(e) => format!("{} · {e:#}", crate::i18n::tr("无法开始上传", "Cannot start upload")),
-    };
-    super::notice::show("rcY", &message, std::time::Duration::from_secs(4));
+    match result {
+        Ok(_) => super::notice::upload(crate::i18n::tr("正在上传…", "Uploading…"), false),
+        Err(e) => super::notice::show(
+            "rcY",
+            &format!("{} · {e:#}", crate::i18n::tr("无法开始上传", "Cannot start upload")),
+            std::time::Duration::from_secs(5),
+        ),
+    }
 }
 
 unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -585,12 +649,19 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
         WM_DROPFILES => { dropped_files(hwnd, wparam); return LRESULT(0); }
         WM_DROP_COMPLETE => {
             DROPS.with(|(_, rx)| {
-                for mut report in rx.try_iter() {
+                for event in rx.try_iter() {
+                    let mut report = match event {
+                        FileEvent::Upload(report) => report,
+                        FileEvent::Browse(message) => {
+                            super::notice::show("rcY", &message, std::time::Duration::from_secs(5));
+                            continue;
+                        }
+                    };
                     if let Some(text) = report.copy && let Err(e) = crate::clipboard::copy_upload_path(hwnd, text) {
                         crate::log!("rcY: copy upload path failed: {e:#}");
                         report.message.push_str(crate::i18n::tr(" · 未复制路径", " · Path not copied"));
                     }
-                    super::notice::show("rcY", &report.message, std::time::Duration::from_secs(5));
+                    super::notice::upload(&report.message, report.done);
                 }
             });
             return LRESULT(0);
@@ -607,6 +678,7 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
                 }
             }
             super::invalidate_absolute_position();
+            if wparam.0 != 0 { super::notice::follow_upload(); }
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         WM_WINDOWPOSCHANGING if super::boss_hidden() => unsafe {
@@ -624,6 +696,7 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
             invalidate_caption(hwnd);
             crate::toolbar::follow();
             crate::quality::follow_window(hwnd);
+            super::notice::follow_upload();
             game_mouse::sync_lock_notice();
             let cb = win.resize_wake.lock().unwrap().clone();
             if let Some(f) = cb {
@@ -635,12 +708,14 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
             game_mouse::stop("window move");
             crate::toolbar::follow();
             crate::quality::follow_window(hwnd);
+            super::notice::follow_upload();
             game_mouse::sync_lock_notice();
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         WM_DISPLAYCHANGE => {
             game_mouse::stop("display change");
             crate::quality::follow_window(hwnd);
+            super::notice::follow_upload();
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         WM_SETTINGCHANGE => {
@@ -673,6 +748,7 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
             invalidate_caption(hwnd);
             crate::toolbar::refresh();
             crate::quality::follow_window(hwnd);
+            super::notice::follow_upload();
         }
         super::WM_APP_REVEAL => super::reveal_on_ui(hwnd),
         WM_DESTROY => {

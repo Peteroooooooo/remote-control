@@ -14,6 +14,7 @@ enum Details {
 pub(super) struct PermissionGuide {
     step: Option<HostPermission>,
     collapsed: bool,
+    listen_first: bool,
     asked: bool,
     details: Details,
     // Briefly poll after an explicit action, not for the lifetime of the lobby.
@@ -21,9 +22,11 @@ pub(super) struct PermissionGuide {
 }
 
 impl PermissionGuide {
-    fn sync(&mut self, (screen, input): (bool, bool)) {
+    fn sync(&mut self, (screen, input, listen): (bool, bool, bool)) {
         let step = if !input {
             Some(HostPermission::Input)
+        } else if !listen && (screen || self.listen_first) {
+            Some(HostPermission::Listen)
         } else if !screen {
             Some(HostPermission::Screen)
         } else {
@@ -31,7 +34,12 @@ impl PermissionGuide {
         };
         if step != self.step {
             // A stale confirmation must never transfer to the next permission.
-            *self = Self { step, collapsed: self.collapsed && step.is_some(), ..Self::default() };
+            *self = Self {
+                step,
+                collapsed: self.collapsed && step.is_some(),
+                listen_first: self.listen_first && !listen,
+                ..Self::default()
+            };
         }
     }
 
@@ -55,7 +63,7 @@ impl PermissionGuide {
 
     fn card(&mut self, ui: &mut egui::Ui, step: HostPermission) -> anyhow::Result<()> {
         if self.collapsed {
-            let show = Btn::new(tr("设置这台 Mac 的被控权限", "Set Up Access to This Mac")).look(Look::Link);
+            let show = Btn::new(tr("设置这台 Mac 的远控和输入权限", "Set Up Remote Access and Input on This Mac")).look(Look::Link);
             if show.show(ui).clicked() {
                 self.collapsed = false;
                 self.sync(macsys::refresh_host_permissions());
@@ -64,14 +72,19 @@ impl PermissionGuide {
         }
         let (title, name, hint) = match step {
             HostPermission::Input => (
-                tr("1/2  允许远程操作键盘和鼠标", "1/2  Allow remote keyboard and mouse control"),
+                tr("1/3  允许远程操作键盘和鼠标", "1/3  Allow remote keyboard and mouse control"),
                 tr("辅助功能", "Accessibility"),
-                tr("仅控制其他设备？可以跳过。", "Only controlling other devices? You can skip setup."),
+                tr("远程控制这台 Mac 或使用宿舍 KVM 时需要。", "Required to control this Mac or use Dorm KVM."),
             ),
             HostPermission::Screen => (
-                tr("2/2  允许共享这台 Mac 的画面", "2/2  Allow screen sharing on this Mac"),
+                tr("2/3  允许共享这台 Mac 的画面", "2/3  Allow screen sharing on this Mac"),
                 tr("录屏与系统录音", "Screen & System Audio Recording"),
                 tr("如系统提示，请选「退出并重新打开」。", "If prompted, choose Quit & Reopen."),
+            ),
+            HostPermission::Listen => (
+                tr("3/3  允许监听本机键盘和鼠标", "3/3  Allow local keyboard and mouse monitoring"),
+                tr("输入监控", "Input Monitoring"),
+                tr("用于宿舍 KVM 与系统快捷键捕获。不使用时可跳过。", "For Dorm KVM and system key capture. Skip if unused."),
             ),
         };
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
@@ -115,6 +128,14 @@ impl PermissionGuide {
                 }
                 let now = Instant::now();
                 self.polling = Some((now, now + Duration::from_secs(30)));
+                ui.ctx().request_repaint();
+            }
+            if step == HostPermission::Screen && !macsys::host_permissions().2
+                && Btn::new(tr("仅使用 KVM？先设置输入监控", "KVM only? Set up Input Monitoring first"))
+                    .look(Look::Link).show(ui).clicked()
+            {
+                self.listen_first = true;
+                self.sync(macsys::refresh_host_permissions());
                 ui.ctx().request_repaint();
             }
             if Btn::new(tr("遇到问题？", "Troubleshoot")).look(Look::Ghost).show(ui).clicked() {
@@ -168,18 +189,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn kvm_can_request_monitoring_without_first_granting_screen_recording() {
+        let mut guide = PermissionGuide { listen_first: true, ..Default::default() };
+        guide.sync((false, true, false));
+        assert_eq!(guide.step, Some(HostPermission::Listen));
+        guide.sync((false, true, true));
+        assert_eq!(guide.step, Some(HostPermission::Screen));
+        assert!(!guide.listen_first);
+    }
+
+    #[test]
     fn access_is_first_and_a_pending_reset_never_follows_a_step_change() {
         let mut guide = PermissionGuide::default();
-        guide.sync((false, false));
+        guide.sync((false, false, false));
         assert_eq!(guide.step, Some(HostPermission::Input));
         guide.details = Details::ConfirmReset;
         guide.asked = true;
-        guide.sync((false, true));
+        guide.sync((false, true, false));
         assert_eq!(guide.step, Some(HostPermission::Screen));
         assert!(guide.details == Details::Closed && !guide.asked);
-        guide.sync((true, true));
+        guide.sync((true, true, false));
+        assert_eq!(guide.step, Some(HostPermission::Listen));
+        guide.sync((true, true, true));
         assert!(guide.step.is_none());
-        guide.sync((true, false));
+        guide.sync((true, false, true));
         assert_eq!(guide.step, Some(HostPermission::Input));
     }
 }
