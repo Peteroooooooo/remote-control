@@ -8,8 +8,10 @@
 //! then `READY`, or closes the connection with a `net::CLOSE_*` code.
 
 mod cli;
+#[path = "../../../../plugins/ssh/host/wsl.rs"]
 pub(crate) mod wsl;
 #[cfg(win_mac_desktop)]
+#[path = "../../../../plugins/kvm/host/mod.rs"]
 pub(crate) mod kvm;
 pub(crate) mod client;
 mod host;

@@ -383,7 +383,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
         }
         WM_COMMAND if wp.0 & 0xffff == CMD_OPEN => show(),
-        WM_COMMAND if wp.0 & 0xffff == CMD_KVM => crate::rcy::manager::toggle(crate::rcy::Scene::DormKvm),
+        WM_COMMAND if wp.0 & 0xffff == CMD_KVM => crate::rcy::manager::toggle(crate::rcy::Scene::Kvm),
         WM_COMMAND if wp.0 & 0xffff == CMD_SSH => crate::rcy::manager::toggle(crate::rcy::Scene::WslSsh),
         WM_COMMAND if wp.0 & 0xffff == CMD_RESTORE => set_boss_hidden(false),
         WM_COMMAND if wp.0 & 0xffff == CMD_QUIT => {

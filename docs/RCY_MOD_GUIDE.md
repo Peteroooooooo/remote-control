@@ -6,7 +6,7 @@
 
 | 想做的事 | 從哪裡開始 |
 | --- | --- |
-| 兩台電腦共用鍵鼠 | 兩端啟用 [宿舍 KVM](#宿舍-kvm)，在控制端設定穿越邊緣 |
+| 兩台電腦共用鍵鼠 | 兩端啟用 [鍵鼠共享 KVM](#鍵鼠共享-kvm)，在控制端設定穿越邊緣 |
 | 透過 SSH 連入 WSL | 在 [Windows 主機](#windows-主機和-wsl-ssh) 啟用 SSH，再由用戶端複製連線設定 |
 | 在桌面傳送檔案 | [拖放或瀏覽遠端目錄](#拖放與按需瀏覽)會保留同名檔案 |
 | 持續推送資料夾 | 先閱讀[單向同步](#單向資料夾同步)的覆寫規則，再啟動工作 |
@@ -26,7 +26,7 @@
 | OPEN 種類 | 用途 | READY |
 | --- | --- | --- |
 | 6 · WslSsh | Windows 主機的 WSL SSH | `v2/rcy/wsl-ssh/1` |
-| 7 · KvmInput | 宿舍 KVM | `v2/rcy/kvm/1/windows` 或 `v2/rcy/kvm/1/macos`。未宣告平台的舊用戶端仍收到 `v2/rcy/kvm/1` |
+| 7 · KvmInput | 鍵鼠共享 KVM | `v2/rcy/kvm/1/windows` 或 `v2/rcy/kvm/1/macos`。未宣告平台的舊用戶端仍收到 `v2/rcy/kvm/1` |
 | 8 · FileSync | 單向同步及收件目錄查詢 | `v2/rcy/file-sync/1` |
 | 11 · FileBrowse | 按需查詢一層目錄與檔案操作 | `v2/rcy/file-browse/1`，明確協商後可用 `v2/rcy/file-browse/2` |
 
@@ -41,16 +41,16 @@
 
 1. 本次候選版為 `1.4.0-rc.1`。從 [rcY Releases](https://github.com/YChen0317/rcY/releases) 找到相應的 Pre-release 及其 `SHA256SUMS`。Windows 可執行 `Get-FileHash .\remote-control.exe -Algorithm SHA256`，macOS 可執行 `shasum -a 256 remote-control-macos-arm64.zip`，逐一核對摘要。保留前一版安裝包，安排可在主機旁操作的時段，避免遠端操作時中斷唯一的連線。
 2. 先停止監看、關閉接收和隱私屏，確認本機畫面及鍵鼠已復原。離開大廳，停止相關 CLI 和服務，再備份目前使用的設定檔、同步索引和收件目錄。保留 `settings.txt`、`rcy.json`、`rcy-sync.json`、`rcy-sync-index-*.json` 和 `vdisplay-view.txt`。裝置身分及配對資料（`device.key`、`devices.txt`）須妥善保管，切勿公開或複製到其他電腦。
-3. 兩端都換成相同版本的 rcY，服務模式也要核對執行檔與金鑰路徑。先以測試資料確認配對與收件目錄，再開啟接收並逐項選擇「啟動監聽」。舊工作只有 `enabled: true` 時會暫停。
-4. 需要回退時再次停止相關程式及服務，使用舊版安裝包與升級前的對應設定、索引。舊版可能拒絕 `resume_on_startup`、`sync_receive_revision`、`wsl_host_revision`、`wsl_target_revision` 等未知欄位。另從備份還原被覆寫的檔案。恢復配對記錄前，先核對其間有沒有已撤銷的裝置，避免恢復舊權限。Android 的簽章與版本限制見[發行與更新來源](#發行與更新來源)。
+3. 兩端都換成相同版本的 rcY，請先從托盤退出舊版大廳，再啟動新版。服務模式下若顯示版本落後，點選「更新背景服務」並完成系統授權，無須先解除安裝。更新會中斷現有連線。若路徑有變，請核對執行檔與金鑰路徑。先以測試資料確認配對與收件目錄，再開啟接收並逐項選擇「啟動監聽」。舊工作只有 `enabled: true` 時會暫停。
+4. 需要回退時再次停止相關程式及服務，使用舊版安裝包與升級前的對應設定、索引。新版能讀取舊版的網路規則。舊版可能拒絕 `trusted_ssids`、`trusted_gateway_macs`、`resume_on_startup`、`sync_receive_revision`、`wsl_host_revision`、`wsl_target_revision` 等未知欄位。另從備份還原被覆寫的檔案。恢復配對記錄前，先核對其間有沒有已撤銷的裝置，避免恢復舊權限。Android 的簽章與版本限制見[發行與更新來源](#發行與更新來源)。
 
 ## 設定
 
-在大廳主畫面、Windows 托盤和 macOS 選單列可查看遠端桌面、宿舍 KVM、WSL SSH 傳輸、資料夾同步等同時進行的活動。僅開啟 WSL 監聽時，位址在選單詳情中顯示，開始轉送才算活動。最後一項結束後，節點連上中繼才會顯示線上待機，節點或中繼不可用時顯示離線。舊版節點未報告中繼狀態時，也可由活躍對端判斷連線。KVM 等候網路、重連或因桌面連線而暫停時，可在設定頁檢查原因。
+在大廳主畫面、Windows 托盤和 macOS 選單列可查看遠端桌面、鍵鼠共享 KVM、WSL SSH 傳輸、資料夾同步等同時進行的活動。僅開啟 WSL 監聽時，位址在選單詳情中顯示，開始轉送才算活動。最後一項結束後，節點連上中繼才會顯示線上待機，節點或中繼不可用時顯示離線。舊版節點未報告中繼狀態時，也可由活躍對端判斷連線。KVM 等候網路、重連或因桌面連線而暫停時，可在 KVM 外掛中檢查原因。
 
-在 **設定 → rcY** 選擇已配對的控制目標，按 **儲存 rcY 設定**。大廳和托盤可即時啟停 KVM 或 WSL 監聽。更換目標或監聽位址會結束舊的工作及其 SSH 連線。只對信任的裝置開啟免確認控制。以下範例使用配對名稱 `laptop`，設定中的自動啟動目標則需完整 ID。
+在大廳的 **外掛（Plugins）** 頁展開「鍵鼠共享 KVM」、「遠端 SSH」或「遠端檔案與同步」，選擇已配對的目標，按 **儲存設定**。每個外掛分開儲存。桌面快捷鍵與剪貼簿選項仍在「設定」。[外掛原始碼與維護方式](../plugins/README.md)。大廳和托盤可即時啟停 KVM 或 WSL 監聽。更換目標或監聽位址會結束舊的工作及其 SSH 連線。只對信任的裝置開啟免確認控制。以下範例使用配對名稱 `laptop`，設定中的自動啟動目標則需完整 ID。
 
-`rcy.json` 與目前金鑰的 `settings.txt` 同目錄。預設路徑為 Windows 的 `%APPDATA%\remote-control` 或 macOS 的 `~/Library/Application Support/remote-control`。服務模式需核對服務使用的目錄。場景管理器監看設定目錄，以 200 毫秒合併 `rcy.json`、`rcy-sync.json` 的變更，也接受顯式重新載入。監看初始化失敗時每 30 秒檢查一次。大廳編輯器會檢查檔案修改時間和大小，儲存時只更新已編輯的欄位。設定檔會拒絕未知欄位。
+`rcy.json` 與目前金鑰的 `settings.txt` 同目錄。預設路徑為 Windows 的 `%APPDATA%\remote-control` 或 macOS 的 `~/Library/Application Support/remote-control`。服務模式需核對服務使用的目錄。場景管理器監看設定目錄，以 200 毫秒合併 `rcy.json`、`rcy-sync.json` 的變更，也接受顯式重新載入。監看初始化失敗時每 30 秒檢查一次。大廳編輯器會在背景檢查檔案修改時間和大小，儲存時只更新已編輯的欄位。設定檔會拒絕未知欄位。
 
 `sync_receive_revision`、`wsl_host_revision` 和 `wsl_target_revision` 是程式維護的修訂號。請在大廳變更同步接收及 WSL 設定，避免直接覆蓋修訂號。WSL 設定也可使用 `rcy-config`。
 
@@ -63,8 +63,8 @@
   "kvm_enabled": false,
   "kvm_edge": "Right",
   "kvm_rtt_ms": 3.0,
-  "dorm_ssids": [],
-  "dorm_gateway_macs": [],
+  "trusted_ssids": [],
+  "trusted_gateway_macs": [],
   "kvm_auto_peer": "",
   "wsl_ssh_enabled": false,
   "wsl_distro": "Ubuntu",
@@ -87,7 +87,7 @@
 }
 ```
 
-### 宿舍 KVM
+### 鍵鼠共享 KVM
 
 兩端都執行 `kvm enable`。其餘指令在鍵鼠所在端執行。
 
@@ -111,11 +111,11 @@ remote-control kvm connect laptop
 `rcy-config` 可修改單一欄位。請把範例網路名稱和 MAC 換成探測值。重複指定同一選項可建立清單，`--clear-ssids`、`--clear-gateways` 可清空。自動啟動另用 `--kvm-auto-peer` 或 `--wsl-tunnel-peer` 指定完整裝置 ID。
 
 ```sh
-remote-control rcy-config --dorm-ssid "Dorm Wi-Fi" --dorm-gateway-mac 02:11:22:33:44:55 --kvm-rtt-ms 3
+remote-control rcy-config --ssid "Office Wi-Fi" --gateway-mac 02:11:22:33:44:55 --kvm-rtt-ms 3
 remote-control rcy-config --wsl-listen 127.0.0.1:2222 --wsl-tunnel-enabled true
 ```
 
-KVM 只向可直連的 LAN 位址撥號。兩端會檢查對端路由所屬的實體網卡和子網路，排除 VPN、EasyTier 和 TUN。IPv4 支援私有位址、鏈路本地位址與校園網常用的 `100.64.0.0/10`。IPv6 需同一網段且前綴長度至少 64。Wi-Fi 必須在同一張網卡上符合所有已填白名單。若同時填寫 SSID 和閘道 MAC，沒有 SSID 的實體有線網卡可憑符合的閘道 MAC 通過。只有 SSID 時不能用有線網路繞過；無法讀取名稱的 Wi-Fi 也不能視為有線。閘道 MAC 來自系統鄰居快取。macOS 如無法讀取 SSID，請檢查定位服務及啟動程式的權限。
+KVM 只向可直連的 LAN 位址撥號。兩端會檢查對端路由所屬的實體網卡和子網路，排除 VPN、EasyTier 和 TUN。IPv4 支援私有位址、鏈路本地位址與共用位址空間 `100.64.0.0/10`。IPv6 需同一網段且前綴長度至少 64。Wi-Fi 必須在同一張網卡上符合所有已填白名單。若同時填寫 SSID 和閘道 MAC，沒有 SSID 的實體有線網卡可憑符合的閘道 MAC 通過。只有 SSID 時不能用有線網路繞過；無法讀取名稱的 Wi-Fi 也不能視為有線。閘道 MAC 來自系統鄰居快取。macOS 如無法讀取 SSID，請檢查定位服務及啟動程式的權限。
 
 預設進入門檻為 3 ms。啟用後連續 4 次採樣達到門檻，或單次超過兩倍門檻，會退回待機。網路探測逾時暫停輸入並重試。移動事件先合併，再與按鍵及點擊循序走可靠串流。
 
@@ -124,6 +124,8 @@ KVM 只向可直連的 LAN 位址撥號。兩端會檢查對端路由所屬的�
 主機和控制端會重新取得變更後的多螢幕範圍。使用新版尺寸資訊時，位移依目標桌面寬高換算。Windows 若有遊戲、RDP 或 VM 暫時限制游標，本次穿越會略過；解除限制後可再試。macOS 請在「隱私權與安全性」授予輔助使用及輸入監控權。在打包的 app 中探測 Wi-Fi 可觸發定位授權。開啟「安全鍵盤輸入」時請依診斷提示解除後再試。
 
 ### Windows 主機和 WSL SSH
+
+在 Windows 被控端上，只對信任的已配對控制端開啟「連入免確認」，並在「遠端 SSH」允許 WSL SSH 連線。免確認未開啟、桌面鎖定與 WSL SSH 未啟用有不同的錯誤提示。若舊版被控端只回傳鎖屏錯誤，請一併升級其背景服務。
 
 在 WSL 安裝 `openssh-server`，將用戶端公鑰放入 Linux 使用者的 `~/.ssh/authorized_keys`。Windows 使用者可在 `%UserProfile%\.wslconfig` 設定回環轉送和虛擬機閒置時間（毫秒）。
 
@@ -162,8 +164,8 @@ remote-control rcy-config --wsl-ssh-enabled true --wsl-distro Ubuntu --wsl-ssh-p
 在 Windows 裝置選單按 **Copy WSL SSH config**，或執行 `remote-control wsl-ssh-config laptop` 產生帶有執行檔路徑的設定。將設定放入用戶端的 `~/.ssh/config`，供 OpenSSH 或 VS Code Remote-SSH 使用。若執行檔已在 PATH 中，也可以使用下列範例。
 
 ```sshconfig
-Host dorm-wsl
-    HostName dorm-wsl
+Host rcy-wsl
+    HostName rcy-wsl
     User your_linux_user
     ProxyCommand remote-control wsl-proxy laptop
     StrictHostKeyChecking ask
@@ -212,13 +214,13 @@ ssh -p 2222 your_linux_user@127.0.0.1
 
 人工批准只允許同一裝置透過目前可控制的主桌面向上述目錄進行防覆寫拖放。主桌面斷線或被替換時會中止受該桌面授權的傳輸。新版大廳按裝置和用途分開建立拖放、背景工作（含 WSL SSH）與一般終端連線，避免結束拖放時連帶關閉 SSH。建議兩端同時升級。若撤銷裝置權限，該裝置的背景工作也會結束。唯讀、獨立視窗與受限工作階段本身均不授予拖放權限。列目錄、任意路徑上傳、下載和終端仍須各自通過准入。傳輸沿用 `Get`／`Put` 與 `FLAG_SAFE_FILE`，需對端確認 `COPY_READY`。一般 CLI `cp` 行為維持原樣。
 
-在大廳裝置選單、Windows 工具列或 macOS 會話選單選「瀏覽遠端檔案」。會話入口會喚起所屬大廳。可從主目錄、Desktop、Downloads、Documents 開始，用麵包屑或路徑欄切換目錄。Windows 主機可切換本機邏輯磁碟機，路徑欄接受 `D:\Work`。檔名即時過濾，可搜尋整個目前目錄並繼續載入，每頁最多 512 項，目錄優先且檔名不分大小寫自然排序。Windows 支援 OneDrive 雲端檔案標籤和位於使用者目錄內的 Desktop、Documents 重新導向；拒絕符號連結、目錄聯接及未知重解析點。讀取雲端檔案可能觸發下載。
+在大廳裝置選單、Windows 工具列或 macOS 會話選單選「瀏覽遠端檔案」。大廳會為目標裝置開啟獨立的檔案視窗。連線中可直接關閉，逾時後可重試。可從主目錄、Desktop、Downloads、Documents 開始，用麵包屑或路徑欄切換目錄。Windows 主機可切換本機邏輯磁碟機，路徑欄接受 `D:\Work`。檔名即時過濾，可搜尋整個目前目錄並繼續載入，每頁最多 512 項，目錄優先且檔名不分大小寫自然排序。Windows 支援 OneDrive 雲端檔案標籤和位於使用者目錄內的 Desktop、Documents 重新導向；拒絕符號連結、目錄聯接及未知重解析點。讀取雲端檔案可能觸發下載。
 
 **重新命名與刪除都需再次確認**。刪除直接移除單一檔案或空資料夾，不進回收筒，不遞迴，不允許刪除磁碟根目錄或主目錄。請先用可丟棄的測試資料驗證。新建資料夾可按 Enter，重名會報錯。批次傳輸會先統計大小，舊主機不支援資料夾大小查詢時保留原有下載能力。可依名稱、大小或修改時間排序、建立資料夾、上傳或下載檔案和資料夾，亦可拖入面板上傳。上傳後自動刷新。下載使用 `file_save_dir`，取消時已完成的檔案會保留。傳送時略過連結及特殊檔案。
 
 ### 單向資料夾同步
 
-**同步會取代目的端同路徑檔案。** 先在接收端開啟 `sync_receive`。所有獲授權的同步端預設共用 `Downloads/RemoteControl/Sync`。接收端可在 **設定 → rcY → 檔案與目錄** 指定絕對路徑（`sync_root_dir`）並儲存，留空沿用原位置。子目錄預設取來源資料夾的最後一段名稱，也可用 `remote_subdir` 指定以斜線分隔的相對路徑。同一裝置的各項工作不可使用相同的目的地或互為上下層的子目錄。例如 `work` 和 `work/notes` 會衝突，`work` 和 `work-old` 則可並用。啟動傳輸前，程式還會以配對裝置 ID 核對同一程序中正在執行的工作，避免裝置別名造成重複寫入。同步不傳播刪除、不合併衝突，也不傳送空目錄或符號連結。來源不得與收件目錄重疊。可用檔案瀏覽器查看收件目錄。
+**同步會取代目的端同路徑檔案。** 先在接收端開啟 `sync_receive`。所有獲授權的同步端預設共用 `Downloads/RemoteControl/Sync`。接收端可在 **外掛 → 遠端檔案與同步** 指定絕對路徑（`sync_root_dir`）並儲存，留空沿用原位置。子目錄預設取來源資料夾的最後一段名稱，也可用 `remote_subdir` 指定以斜線分隔的相對路徑。同一裝置的各項工作不可使用相同的目的地或互為上下層的子目錄。例如 `work` 和 `work/notes` 會衝突，`work` 和 `work-old` 則可並用。啟動傳輸前，程式還會以配對裝置 ID 核對同一程序中正在執行的工作，避免裝置別名造成重複寫入。同步不傳播刪除、不合併衝突，也不傳送空目錄或符號連結。來源不得與收件目錄重疊。可用檔案瀏覽器查看收件目錄。
 
 **多台傳送端請分配不同的子目錄。** 同一接收程序會拒絕同時寫入相同檔案，但先後傳送仍會覆蓋。如果兩台電腦都同步 `notes`，可分別指定 `laptop/notes` 和 `desktop/notes`。
 
@@ -250,7 +252,7 @@ remote-control sync laptop ./work/notes --remote-subdir projects/notes --include
 
 #### 由大廳管理工作
 
-在 **設定 → rcY → 資料夾同步工作** 選擇已配對的電腦和本機來源，填入排除規則（每行一條）。新工作預設停止。可手動同步、開始監看、停止、編輯或移除。面板顯示配對名稱、目前檔案、總進度、速率、本地時間與最近錯誤。CLI 也會回報進度。Windows 暫時共用或鎖定衝突會重試，明確策略拒絕不重試。啟用接收和修改工作都會立即保存。
+在 **外掛 → 遠端檔案與同步 → 資料夾同步工作** 選擇已配對的電腦和本機來源，填入排除規則（每行一條）。新工作預設停止。可手動同步、開始監看、停止、編輯或移除。面板顯示配對名稱、目前檔案、總進度、速率、本地時間與最近錯誤。CLI 也會回報進度。Windows 暫時共用或鎖定衝突會重試，明確策略拒絕不重試。啟用接收和修改工作都會立即保存。
 
 工作清單和索引位於目前設定檔旁的 `rcy-sync.json` 和 `rcy-sync-index-*.json`。移除工作時清理對應索引。結束大廳時會停止監看並保存索引。
 
@@ -295,6 +297,8 @@ cargo test --locked -p remote-control --bin remote-control -- \
   release:: update::tests rcy:: term::protocol term::wsl term::kvm term::client::tests \
   files::sync files::browser files::platform clipsync::tests clipfiles::tests keys::tests clipboard::tests \
   sessions::desktop_drop node::hosting::kvm_requires node::hosting::background_ node::request::generation_snapshot \
+  lobby::backend::tests::service_prompt lobby::backend::tests::queued_actions lobby::ui::settings::hotkey_save \
+  lobby::ui::rcy_panel lobby::browser_bridge lobby::ui::browser node::peer:: video_tx:: video_rx:: pipeline_core:: wgc:: \
   lobby::backend::rcy_offline quality::tests view::control::tests::monitor_dpi \
   privacy::tests vdisplay::tests privacy::watchdog_tests term_proc::tests::win32_command_line \
   term_proc::tests::checked_output window::input::tests window::proc::ime_ window::notice::notice_lines \
@@ -305,6 +309,8 @@ cargo test --locked -p remote-control --bin remote-control -- \
   release:: update::tests rcy:: term::protocol term::wsl term::kvm term::client::tests \
   files::sync files::browser files::platform clipsync::tests clipfiles::tests keys::tests clipboard::tests \
   sessions::desktop_drop node::hosting::kvm_requires node::hosting::background_ node::request::generation_snapshot \
+  lobby::backend::tests::service_prompt lobby::backend::tests::queued_actions lobby::ui::settings::hotkey_save \
+  lobby::ui::rcy_panel lobby::browser_bridge lobby::ui::browser node::peer:: video_tx:: video_rx:: pipeline_core:: wgc:: \
   lobby::backend::rcy_offline quality::tests view::control::tests::monitor_dpi \
   window::dpi_tests inject::tests::terminal_interrupt host::smart_windows_keys macviewer:: \
   lobby::ui::mac_permissions macsys::permission_links

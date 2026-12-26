@@ -40,6 +40,8 @@ desktop = [
 ]
 
 [dependencies]
+rcy-ssh-plugin = { path = "../../plugins/ssh" }
+rcy-files-plugin = { path = "../../plugins/files" }
 anyhow = "1.0.104"
 bytes = "1.12.1"
 clap = { version = "4.6.7", features = ["derive"] }
@@ -108,7 +110,8 @@ windows-service = "0.8"
 windows-core = "0.62"
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
-# Passive gateway neighbor snapshots for Dorm KVM, with no active ARP fallback.
+rcy-kvm-plugin = { path = "../../plugins/kvm" }
+# Passive gateway neighbor snapshots for KVM, with no active ARP fallback.
 netdev_snapshot = { package = "netdev", version = "0.46.3", default-features = false, features = ["gateway"] }
 
 [target.'cfg(windows)'.dependencies.windows]

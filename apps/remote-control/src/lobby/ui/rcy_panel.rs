@@ -2,10 +2,14 @@
 //! settings page never dials a peer.
 use super::*;
 use crate::rcy::{self, Config, Edge, Scene};
-use std::path::Path;
+use std::{path::Path, sync::mpsc::{self, TryRecvError}};
 
 fn peer_selector(ui: &mut egui::Ui, snap: &Snap, label: &str, current: &mut String) {
-    let devices = snap.devs.iter().filter(|d| d.listed && !d.phone);
+    select_peer(ui, snap, |_| true, label, current);
+}
+
+fn select_peer(ui: &mut egui::Ui, snap: &Snap, accepts: impl Fn(&Dev) -> bool + Clone, label: &str, current: &mut String) {
+    let devices = snap.devs.iter().filter(|d| d.listed && !d.phone && accepts(d));
     let display = |d: &Dev| format!("{} · {}", d.name, d.id.fmt_short());
     let off = tr("停用", "Off");
     let selected = devices.clone().find(|d| d.id.to_string() == *current).map(display).unwrap_or_else(|| {
@@ -92,7 +96,7 @@ pub(super) fn scene_menu(ui: &mut egui::Ui) {
         }
         ui.separator();
         if ui.add_enabled(!backend::PREVIEW, egui::Button::new(controls.kvm_action())).clicked() {
-            rcy::manager::toggle(Scene::DormKvm);
+            rcy::manager::toggle(Scene::Kvm);
             ui.close();
         }
         if ui.add_enabled(!backend::PREVIEW && controls.has_wsl_peer, egui::Button::new(controls.ssh_action())).clicked() {
@@ -104,264 +108,251 @@ pub(super) fn scene_menu(ui: &mut egui::Ui) {
 
 type Detection = std::sync::Arc<std::sync::Mutex<Option<(Vec<String>, Vec<String>)>>>;
 
-#[derive(Clone)]
+type Reply<T> = Arc<Mutex<mpsc::Receiver<anyhow::Result<T>>>>;
+
+#[derive(Clone, Default)]
 struct Editor {
     original: Config,
     draft: Config,
+    loaded: bool,
     cache: rcy::ConfigCache,
-    next_check: std::time::Instant,
+    next_check: Option<Instant>,
+    reading: Option<Reply<(rcy::ConfigCache, Option<Config>)>>,
+    pending: Option<Reply<Config>>,
     status: String,
     listen: String,
     probe: Option<Detection>,
 }
 
 impl Editor {
-    fn load(key: &Path) -> anyhow::Result<Self> {
-        let mut cache = rcy::ConfigCache::default();
-        let original = cache.changed(key)?.unwrap_or_default();
-        Ok(Self {
-            listen: original.wsl_listen.to_string(), probe: None,
-            draft: original.clone(), original, cache, status: String::new(),
-            next_check: std::time::Instant::now() + std::time::Duration::from_secs(1),
-        })
-    }
-
-    fn reload(&mut self, key: &Path) -> anyhow::Result<()> {
-        if std::time::Instant::now() >= self.next_check {
-            self.next_check = std::time::Instant::now() + std::time::Duration::from_secs(1);
-            if let Some(latest) = self.cache.changed(key)? {
-                if self.listen == self.original.wsl_listen.to_string() { self.listen = latest.wsl_listen.to_string(); }
-                self.draft = self.draft.merge(&self.original, &latest)?;
-                self.original = latest;
-            }
+    fn merge(&mut self, latest: Config) -> anyhow::Result<()> {
+        if !self.loaded || self.listen == self.original.wsl_listen.to_string() {
+            self.listen = latest.wsl_listen.to_string();
         }
+        self.draft = self.draft.merge(&self.original, &latest)?;
+        self.original = latest;
+        self.loaded = true;
         Ok(())
     }
-}
 
-fn network_list(ui: &mut egui::Ui, label: &str, entries: &mut Vec<String>) {
-    ui.horizontal(|ui| {
-        ui.add_sized([118., 22.], egui::Label::new(label));
-        let mut lines = entries.join("\n");
-        if ui.add(egui::TextEdit::multiline(&mut lines)
-            .hint_text(tr("每行一项，留空不限", "One per line, blank for any")).desired_rows(2).desired_width(310.)).changed() {
-            *entries = if lines.is_empty() { Vec::new() } else { lines.split('\n').map(str::to_owned).collect() };
+    // A profile can live on a network volume. Even metadata and initial
+    // reads belong on the backend queue. Keep unsaved fields during refresh.
+    fn refresh(&mut self, backend: &Backend, ctx: &egui::Context) -> anyhow::Result<()> {
+        if let Some(rx) = &self.reading {
+            let result = rx.lock().unwrap().try_recv();
+            if matches!(result, Err(TryRecvError::Empty)) {
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return Ok(());
+            }
+            self.reading = None;
+            let (cache, latest) = result??;
+            if let Some(latest) = latest {
+                self.merge(latest)?;
+            }
+            self.cache = cache;
         }
-    });
-}
+        let now = Instant::now();
+        if self.next_check.is_none_or(|next| now >= next) {
+            self.next_check = Some(now + Duration::from_secs(1));
+            let (tx, rx) = mpsc::channel();
+            let mut cache = self.cache.clone();
+            let repaint = ctx.clone();
+            if backend.enqueue(move |b| {
+                let result = cache.changed(b.profile_key()).map(|cfg| (cache, cfg));
+                let _ = tx.send(result);
+                repaint.request_repaint();
+            }) {
+                self.reading = Some(Arc::new(Mutex::new(rx)));
+            }
+        }
+        ctx.request_repaint_after(Duration::from_secs(1));
+        Ok(())
+    }
 
-fn network_editor(ui: &mut egui::Ui, c: &mut Config, probe: &mut Option<Detection>, status: &mut String) {
-    ui.label(rcy::scenes::status().describe());
-    let controls = rcy::manager::controls();
-    if controls.listening.is_some() {
-        ui.label(controls.ssh_detail());
-    } else if controls.wsl && !controls.errors[1].is_empty()
-        && ui.button(tr("立即重试 WSL SSH 监听", "Retry WSL SSH listener now")).clicked()
-    {
-        rcy::manager::retry_ssh();
-    }
-    for message in controls.errors.iter().filter(|s| !s.is_empty()) {
-        ui.colored_label(ui.visuals().error_fg_color, message);
-    }
-    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
-    network_list(ui, tr("宿舍 SSID", "Dorm SSIDs"), &mut c.dorm_ssids);
-    network_list(ui, tr("网关 MAC", "Gateway MACs"), &mut c.dorm_gateway_macs);
-    let waiting = probe.as_ref().is_some_and(|p| p.lock().unwrap().is_none());
-    if ui.add_enabled(!waiting, egui::Button::new(tr("探测当前网络", "Detect network"))).clicked() {
-        let data = Detection::default();
-        let to_worker = data.clone();
-        let ctx = ui.ctx().clone();
-        match std::thread::Builder::new().name("rcy-network".into()).spawn(move || {
-            let detected = crate::term::kvm::detect();
-            *to_worker.lock().unwrap() = Some(detected);
+    fn save(&mut self, backend: &Backend, ctx: &egui::Context, panel: &str) {
+        let mut draft = self.draft.clone();
+        if panel == "kvm" {
+            draft.trusted_ssids.retain(|s| !s.is_empty());
+            draft.trusted_gateway_macs = draft.trusted_gateway_macs.iter()
+                .map(|s| s.trim().to_ascii_lowercase().replace('-', ":")).filter(|s| !s.is_empty()).collect();
+        }
+        let (tx, rx) = mpsc::channel();
+        let original = self.original.clone();
+        let ctx = ctx.clone();
+        if backend.enqueue(move |b| {
+            let key = b.profile_key();
+            let result = draft.save_changes(key, &original);
+            if result.is_ok() {
+                rcy::manager::reload();
+                notify_viewers(key);
+            }
+            let _ = tx.send(result);
             ctx.request_repaint();
         }) {
-            Ok(_) => *probe = Some(data),
-            Err(e) => *status = e.to_string(),
+            self.reading = None; // A queued read predates this write.
+            self.pending = Some(Arc::new(Mutex::new(rx)));
+            self.status = tr("正在保存…", "Saving…").into();
         }
     }
-    if waiting { ui.spinner(); }
-    if let Some(probe) = probe && let Some((ssids, macs)) = probe.lock().unwrap().as_ref() {
-        #[cfg(target_os = "macos")]
-        if ssids.is_empty() {
-            ui.weak(tr("未读取到 Wi-Fi 名称，请检查系统定位服务权限", "No SSID available. Check Location Services permission."));
-        }
-        if macs.is_empty() { ui.weak(tr("邻居表中没有物理网关 MAC", "No cached physical gateway MAC")); }
-        ui.horizontal_wrapped(|ui| {
-            for (label, detected, list) in [("SSID", ssids, &mut c.dorm_ssids), ("MAC", macs, &mut c.dorm_gateway_macs)] {
-                for value in detected {
-                    if ui.add_enabled(!list.contains(value), egui::Button::new(format!("+ {label} {value}"))).clicked() {
-                        list.push(value.clone());
-                    }
+}
+
+// Plugins keep their own draft. Each save merges only changed fields into
+// the latest profile, including updates made by another plugin or the tray.
+#[path = "../../../../../plugins/kvm/host/settings.rs"]
+mod kvm;
+#[path = "../../../../../plugins/ssh/host/settings.rs"]
+mod ssh;
+#[path = "../../../../../plugins/files/host/settings.rs"]
+mod files;
+
+struct Card {
+    id: &'static str,
+    version: &'static str,
+    icon: char,
+    title: &'static str,
+    description: &'static str,
+    active: bool,
+    edit: fn(&mut egui::Ui, &mut Editor, &Backend, &Snap) -> bool,
+}
+
+pub(super) fn extensions(ui: &mut egui::Ui, backend: &Backend, snap: &Snap) {
+    for card in [kvm::card(), ssh::card(), files::card()] {
+        ui.add_space(12.);
+        let id = Id::new(("rcy-plugin", backend.profile_key(), card.id));
+        let mut expanded = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or_default();
+        group(ui, |ui| {
+            let c = pal();
+            let item = Item::new(Lead::Icon(card.icon), card.title)
+                .first(true).desc(card.description).right_width(104.);
+            let item = if card.active {
+                item.title_badge(tr("已启用", "Enabled"), c.green_tint, c.green)
+            } else {
+                item.title_badge(tr("已内置", "Built in"), c.fill, c.text2)
+            };
+            item.show(ui, |ui| {
+                if super::plugins::expand_pill_btn(ui, expanded).clicked() {
+                    expanded = !expanded;
+                    ui.data_mut(|d| d.insert_temp(id, expanded));
                 }
-            }
+            });
+            reveal(ui, id.with("drawer"), expanded, 0., |ui| {
+                super::plugins::drawer_section(ui, Margin { left: 48, right: 16, top: 10, bottom: 14 }, |ui| {
+                    ui.push_id(card.id, |ui| {
+                        ui.weak(format!("{} v{}", card.title, card.version));
+                        editor(ui, backend, snap, card.id, card.edit);
+                    });
+                });
+            });
         });
     }
 }
 
-pub(super) fn settings(ui: &mut egui::Ui, backend: &super::super::backend::Backend, snap: &Snap) {
-    let key = backend.profile_key();
+pub(super) fn settings(ui: &mut egui::Ui, backend: &Backend, snap: &Snap) {
     ui.add_space(8.);
-    egui::CollapsingHeader::new(rcy::scene_summary()).id_salt("rcy-settings").show(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 6.;
-        let id = ui.id().with(key);
-        let mut editor = match ui.data_mut(|d| d.get_temp::<Editor>(id)) {
-            Some(state) => state,
-            None => match Editor::load(key) {
-                Ok(state) => state,
-                Err(e) => {
-                    ui.colored_label(ui.visuals().error_fg_color, e.to_string());
-                    return;
-                }
-            },
-        };
-        if let Err(e) = editor.reload(key) { editor.status = e.to_string(); }
-        let c = &mut editor.draft;
-        peer_selector(ui, snap, tr("宿舍双机 KVM", "Dorm KVM"), &mut c.kvm_auto_peer);
-        peer_selector(ui, snap, tr("WSL SSH 隧道", "WSL SSH tunnel"), &mut c.wsl_tunnel_peer);
-        ui.checkbox(&mut c.kvm_enabled, tr("允许宿舍双机 KVM", "Allow Dorm KVM"));
-        ui.horizontal(|ui| {
-            ui.label(tr("穿越边缘", "Screen edge"));
-            for (edge, text) in [
-                (Edge::Left, tr("左", "Left")),
-                (Edge::Right, tr("右", "Right")),
-                (Edge::Top, tr("上", "Top")),
-                (Edge::Bottom, tr("下", "Bottom")),
-            ] {
-                ui.selectable_value(&mut c.kvm_edge, edge, text);
-            }
-        });
-        ui.add(egui::Slider::new(&mut c.kvm_rtt_ms, 0.5..=30.).text("RTT (ms)"));
-        network_editor(ui, c, &mut editor.probe, &mut editor.status);
-        ui.checkbox(&mut c.wsl_tunnel_enabled, tr("选择设备后启动 WSL 隧道", "Start WSL tunnel for selected peer"));
-        ui.horizontal(|ui| {
-            ui.label(tr("本机监听地址", "Local listener"));
-            ui.add(egui::TextEdit::singleline(&mut editor.listen).desired_width(190.));
-        });
-        let listen = editor.listen.parse::<std::net::SocketAddr>().ok()
-            .filter(|a| a.ip().is_loopback() && a.port() > 0);
-        if let Some(addr) = listen {
-            c.wsl_listen = addr;
-        } else {
-            ui.colored_label(ui.visuals().error_fg_color, tr("请输入回环地址和非零端口", "Enter a loopback address and nonzero port"));
-        }
-        #[cfg(windows)]
-        {
-            ui.checkbox(&mut c.wsl_ssh_enabled, tr("允许 WSL SSH 连接", "Allow WSL SSH"));
-            ui.horizontal(|ui| {
-                ui.label(tr("发行版与端口", "Distro and port"));
-                ui.add(egui::TextEdit::singleline(&mut c.wsl_distro).desired_width(150.));
-                ui.add(egui::DragValue::new(&mut c.wsl_ssh_port).range(1..=65535));
-            });
-            ui.checkbox(
-                &mut c.wsl_dedicated,
-                tr("专用发行版空闲时关停（结束所有进程）", "Stop dedicated distro when idle (ends all processes)"),
-            );
-            if c.wsl_dedicated {
-                ui.add(
-                    egui::DragValue::new(&mut c.wsl_idle_shutdown_secs)
-                        .suffix(tr(" 秒（0 为永不）", " s idle (0 = never)")),
-                );
-            }
-        }
-        ui.separator();
-        ui.strong(tr("远程桌面", "Remote desktop"));
-        #[cfg(windows)]
+    egui::CollapsingHeader::new(tr("远程桌面与剪贴板", "Remote desktop & clipboard"))
+        .id_salt("rcy-settings").show(ui, |ui| editor(ui, backend, snap, "desktop", desktop));
+}
+
+fn desktop(ui: &mut egui::Ui, editor: &mut Editor, _: &Backend, _: &Snap) -> bool {
+    let c = &mut editor.draft;
+    #[cfg(windows)]
+    ui.checkbox(
+        &mut c.capture_system_keys,
+        tr("捕获系统快捷键（关闭后使用本机输入法）", "Capture system shortcuts (turn off for local IME)"),
+    );
+    #[cfg(target_os = "macos")]
+    {
+        ui.checkbox(
+            &mut c.mac_local_ime,
+            tr("用本机输入法组字并发送文字", "Compose and send text with the local input method"),
+        );
         ui.checkbox(
             &mut c.capture_system_keys,
-            tr("捕获系统快捷键（关闭后使用本机输入法）", "Capture system shortcuts (turn off for local IME)"),
+            tr("聚焦时捕获 ⌘Tab 和 ⌘空格（⌃⌘Esc 释放）", "Capture ⌘Tab and ⌘Space while focused (⌃⌘Esc releases input)"),
         );
-        #[cfg(target_os = "macos")]
-        {
-            ui.checkbox(
-                &mut c.mac_local_ime,
-                tr("用本机输入法组字并发送文字", "Compose and send text with the local input method"),
-            );
-            ui.checkbox(
-                &mut c.capture_system_keys,
-                tr("聚焦时捕获 ⌘Tab 和 ⌘空格（⌃⌘Esc 释放）", "Capture ⌘Tab and ⌘Space while focused (⌃⌘Esc releases input)"),
-            );
-            ui.checkbox(
-                &mut c.smart_mac_keys,
-                tr("向非 Mac 设备发送智能 ⌘ 快捷键", "Smart ⌘ shortcuts for non-Mac hosts"),
-            );
-            ui.checkbox(
-                &mut c.smart_windows_keys,
-                tr("Windows 控制本机时，终端中的 Ctrl+C 发送中断",
-                    "Keep Ctrl+C as interrupt in terminals when controlled from Windows"),
-            );
-            if c.smart_mac_keys {
-                ui.weak(tr(
-                    "⌘C 发送 Ctrl+C，在终端可能中断程序。单按 ⌘ 发送 Win 键。",
-                    "⌘C sends Ctrl+C and may interrupt a terminal. Tap ⌘ for Win.",
-                ));
-            }
-        }
         ui.checkbox(
-            &mut c.match_display,
-            tr(
-                "首次连接匹配本机缩放，虚拟屏同时匹配分辨率和刷新率",
-                "Match scale on first connection, plus resolution and refresh rate on virtual displays",
-            ),
+            &mut c.smart_mac_keys,
+            tr("向非 Mac 设备发送智能 ⌘ 快捷键", "Smart ⌘ shortcuts for non-Mac hosts"),
         );
-        ui.add(egui::Slider::new(&mut c.clipboard_mib, 1..=256).text(tr("剪贴板 (MiB)", "Clipboard (MiB)")));
-        ui.separator();
-        ui.strong(tr("文件与目录", "Files and folders"));
-        ui.horizontal(|ui| {
-            ui.label(tr("拖拽上传至", "Drop destination"));
-            ui.selectable_value(&mut c.drop_target_dir, "Downloads".into(), tr("下载", "Downloads"));
-            ui.selectable_value(&mut c.drop_target_dir, "Desktop".into(), tr("桌面", "Desktop"));
-        });
-        ui.checkbox(&mut c.drop_copy_remote_path, tr("上传成功后复制远端路径", "Copy remote path after upload"));
-        if ui.checkbox(
-            &mut c.sync_receive,
-            tr("允许接收目录同步（立即生效）", "Receive folder sync (applies immediately)"),
-        ).changed() {
-            match Config::update(key, |cfg| cfg.sync_receive = c.sync_receive) {
-                Ok(_) => editor.original.sync_receive = c.sync_receive,
-                Err(e) => {
-                    c.sync_receive = editor.original.sync_receive;
-                    editor.status = e.to_string();
-                }
-            }
+        ui.checkbox(
+            &mut c.smart_windows_keys,
+            tr("Windows 控制本机时，终端中的 Ctrl+C 发送中断",
+                "Keep Ctrl+C as interrupt in terminals when controlled from Windows"),
+        );
+        if c.smart_mac_keys {
+            ui.weak(tr(
+                "⌘C 发送 Ctrl+C，在终端可能中断程序。单按 ⌘ 发送 Win 键。",
+                "⌘C sends Ctrl+C and may interrupt a terminal. Tap ⌘ for Win.",
+            ));
         }
-        ui.add(egui::TextEdit::singleline(&mut c.sync_root_dir).desired_width(f32::INFINITY)
-            .hint_text(tr("自定义同步接收目录（绝对路径，留空使用默认值）", "Sync receive folder (absolute path, blank for default)")));
-        crate::files::sync::panel(ui, key, || backend.scene_query(),
-            |ui, peer| peer_selector(ui, snap, tr("目标设备", "Destination"), peer),
-            |peer| snap.devs.iter().find(|d| d.listed && !d.phone && d.id.to_string() == peer)
-                .map(|d| d.name.clone()).filter(|name| !name.is_empty()),
-            |ui| card_files::start_picker(ui, true),
-        );
-        ui.separator();
-        let mut reload = false;
-        ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(listen.is_some(), egui::Button::new(tr("保存 rcY 设置", "Save rcY"))).clicked() {
-                c.dorm_ssids.retain(|s| !s.is_empty());
-                c.dorm_gateway_macs = c.dorm_gateway_macs.iter().map(|s| s.trim().to_ascii_lowercase().replace('-', ":"))
-                    .filter(|s| !s.is_empty()).collect();
-                editor.status = match c.save_changes(key, &editor.original) {
-                    Ok(saved) => {
-                        *c = saved.clone();
+    }
+    ui.checkbox(
+        &mut c.match_display,
+        tr(
+            "首次连接匹配本机缩放，虚拟屏同时匹配分辨率和刷新率",
+            "Match scale on first connection, plus resolution and refresh rate on virtual displays",
+        ),
+    );
+    ui.add(egui::Slider::new(&mut c.clipboard_mib, 1..=256).text(tr("剪贴板 (MiB)", "Clipboard (MiB)")));
+    true
+}
+
+fn editor(
+    ui: &mut egui::Ui, backend: &Backend, snap: &Snap, panel: &str,
+    render: fn(&mut egui::Ui, &mut Editor, &Backend, &Snap) -> bool,
+) {
+    let key = backend.profile_key();
+    let id = Id::new(("rcy-editor", key, panel));
+    ui.spacing_mut().item_spacing.y = 6.;
+    if backend::PREVIEW {
+        ui.weak(tr("预览模式下无法修改配置", "Settings are read-only in preview."));
+        return;
+    }
+    let mut editor = ui.data(|d| d.get_temp::<Editor>(id)).unwrap_or_default();
+    if let Some(pending) = &editor.pending {
+        let result = pending.lock().unwrap().try_recv();
+        match result {
+            Err(TryRecvError::Empty) => ui.ctx().request_repaint_after(Duration::from_millis(100)),
+            result => {
+                editor.pending = None;
+                editor.status = match result {
+                    Ok(Ok(saved)) => {
                         editor.listen = saved.wsl_listen.to_string();
+                        editor.draft = saved.clone();
                         editor.original = saved;
-                        rcy::manager::reload();
-                        notify_viewers(key);
                         tr("已保存", "Saved").into()
                     }
-                    Err(e) => e.to_string(),
+                    Ok(Err(e)) => e.to_string(),
+                    Err(_) => tr("保存任务已停止", "Save worker stopped").into(),
                 };
             }
-            reload = ui.button(tr("重新读取", "Reload")).clicked();
+        }
+    } else if let Err(e) = editor.refresh(backend, ui.ctx()) {
+        editor.status = e.to_string();
+    }
+    if !editor.loaded {
+        if editor.reading.is_some() {
+            ui.spinner();
+        } else {
+            ui.colored_label(ui.visuals().error_fg_color, &editor.status);
+        }
+        ui.data_mut(|d| d.insert_temp(id, editor));
+        return;
+    }
+    let mut reload = false;
+    ui.add_enabled_ui(editor.pending.is_none(), |ui| {
+        let valid = render(ui, &mut editor, backend, snap);
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            if Btn::new(tr("保存设置", "Save settings")).look(Look::Primary).enabled(valid).show(ui).clicked() {
+                editor.save(backend, ui.ctx(), panel);
+            }
+            reload = Btn::new(tr("重新读取", "Reload")).show(ui).clicked();
             ui.label(&editor.status);
         });
-        ui.data_mut(|d| {
-            if reload {
-                d.remove::<Editor>(id);
-            } else {
-                d.insert_temp(id, editor);
-            }
-        });
+    });
+    ui.data_mut(|d| {
+        if reload { d.remove::<Editor>(id); } else { d.insert_temp(id, editor); }
     });
 }
 
@@ -404,4 +395,23 @@ impl App {
             }
         }
     }
+}
+
+#[test]
+fn plugin_refresh_preserves_only_unsaved_edits() -> anyhow::Result<()> {
+    let mut editor = Editor::default();
+    let mut updated = Config::default();
+    updated.wsl_listen = "127.0.0.1:2201".parse()?;
+    editor.merge(updated.clone())?;
+    assert_eq!(editor.listen, "127.0.0.1:2201");
+    editor.listen = "127.0.0.".into();
+    editor.draft.wsl_tunnel_enabled = !updated.wsl_tunnel_enabled;
+    updated.kvm_enabled = true;
+    updated.wsl_listen = "127.0.0.1:2202".parse()?;
+    editor.merge(updated.clone())?;
+    assert_eq!(editor.listen, "127.0.0.");
+    assert_eq!(editor.original, updated);
+    assert!(editor.draft.kvm_enabled);
+    assert_ne!(editor.draft.wsl_tunnel_enabled, updated.wsl_tunnel_enabled);
+    Ok(())
 }

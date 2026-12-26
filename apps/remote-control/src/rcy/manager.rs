@@ -22,6 +22,8 @@ use tokio::sync::{mpsc, oneshot};
 pub(crate) struct Controls {
     pub kvm: bool,
     pub wsl: bool,
+    pub ssh_host: bool,
+    pub sync_receive: bool,
     pub listening: Option<SocketAddr>,
     pub has_wsl_peer: bool,
     // One per job, plus settings errors independent of their lifetimes.
@@ -30,7 +32,7 @@ pub(crate) struct Controls {
 
 impl Controls {
     pub(crate) fn kvm_action(&self) -> &'static str {
-        if self.kvm { tr("停用宿舍 KVM", "Disable Dorm KVM") } else { tr("启用宿舍 KVM", "Enable Dorm KVM") }
+        if self.kvm { tr("停用键鼠共享 KVM", "Disable KVM") } else { tr("启用键鼠共享 KVM", "Enable KVM") }
     }
 
     pub(crate) fn ssh_detail(&self) -> String {
@@ -309,7 +311,7 @@ async fn supervise(key: &Path, query: NodeQuery, mut commands: mpsc::UnboundedRe
         let next = match command {
             Command::Stop => break,
             Command::Toggle(scene) => Config::update(key, |cfg| match scene {
-                Scene::DormKvm => cfg.kvm_enabled = !cfg.kvm_enabled,
+                Scene::Kvm => cfg.kvm_enabled = !cfg.kvm_enabled,
                 Scene::WslSsh => cfg.wsl_tunnel_enabled = !cfg.wsl_tunnel_enabled,
                 _ => {}
             })
@@ -344,6 +346,8 @@ async fn supervise(key: &Path, query: NodeQuery, mut commands: mpsc::UnboundedRe
         let mut state = CONTROLS.lock().unwrap();
         let ctrl = state.get_or_insert_with(Default::default);
         ctrl.kvm = cfg.kvm_enabled;
+        ctrl.ssh_host = cfg!(windows) && cfg.wsl_ssh_enabled;
+        ctrl.sync_receive = cfg.sync_receive;
         ctrl.has_wsl_peer = !cfg.wsl_tunnel_peer.is_empty();
         ctrl.wsl = ctrl.has_wsl_peer && cfg.wsl_tunnel_enabled;
         drop(state);

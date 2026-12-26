@@ -246,7 +246,7 @@ fn validate_tasks(tasks: &[Task]) -> Result<()> {
     let mut targets = Vec::with_capacity(tasks.len());
     for task in tasks {
         // A temporarily offline drive must not prevent removing its task or
-        // stopping a different folder. Check existence per row and at launch.
+        // stopping a different folder. Check existence on save and at launch.
         let target = task.validate_fields()?;
         ensure!(ids.insert(&task.id), "duplicate task id");
         targets.push((task.device.trim().to_lowercase(), target_key(&target)));

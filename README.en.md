@@ -21,7 +21,7 @@
 
 **rcY 1.4.0-rc.1** targets Windows x64 hosts with Windows x64, macOS ARM64 and Android ARM64 controllers. Look for the matching pre-release on [rcY Releases](https://github.com/YChen0317/rcY/releases). Check the assets listed for that version. Upstream builds lack the rcY extensions.
 
-On Windows and Mac, open **Settings → rcY** for Dorm KVM, WSL SSH and one-way folder sync. Upgrade both ends together to keep SSH sessions independent of desktop drag and drop. Android can remember virtual displays and scaling. See the [rcY guide](docs/RCY_MOD_GUIDE.md) and [release checklist](docs/RELEASE_CHECKLIST.md), both in Chinese.
+On Windows and Mac, open **Plugins** for [KVM, Remote SSH and Remote Files & Sync](plugins/README.md). Upgrade both ends together to keep SSH sessions independent of desktop drag and drop. Android can remember virtual displays and scaling. See the [rcY guide](docs/RCY_MOD_GUIDE.md) and [release checklist](docs/RELEASE_CHECKLIST.md), both in Chinese.
 
 > [!IMPORTANT]
 > **Before upgrading**, back up settings, indexes and destination files. One-way sync overwrites matching paths and leaves deletions local. Legacy watches stay paused even with `enabled: true`. Review the destination and choose **Start watching** to resume them on startup. Cross-version connections can fail, so check any self-hosted relay too.

@@ -65,8 +65,8 @@ pub(crate) fn ssids() -> Vec<(String, String)> {
                 ONCE.call_once(|| {
                     request_location();
                     crate::log!("{}", crate::i18n::tr(
-                        "宿舍 KVM 无法读取 Wi-Fi 名称。请检查 Wi-Fi 并在系统设置 → 隐私与安全性 → 定位服务中允许 rcY。",
-                        "Dorm KVM cannot read the Wi-Fi name. Check Wi-Fi and allow rcY in System Settings → Privacy & Security → Location Services.",
+                        "键鼠共享 KVM 无法读取 Wi-Fi 名称。请检查 Wi-Fi 并在系统设置 → 隐私与安全性 → 定位服务中允许 rcY。",
+                        "KVM cannot read the Wi-Fi name. Check Wi-Fi and allow rcY in System Settings → Privacy & Security → Location Services.",
                     ));
                 });
                 Vec::new()

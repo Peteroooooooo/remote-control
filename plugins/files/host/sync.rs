@@ -1396,6 +1396,7 @@ impl Control {
         if let Some(job) = batch.jobs.first() {
             status.current.clone_from(&job.rel);
         }
+        drop(status);
         if let Some(ctx) = crate::rcy::LOBBY.get() {
             ctx.request_repaint();
         }
@@ -1738,7 +1739,12 @@ pub(crate) struct Supervisor {
     planned: Vec<config::Task>,
     retries: HashMap<String, LaunchRetry>,
     receiver: Option<String>,
+    task_stamp: Option<(std::time::SystemTime, u64)>,
 }
+
+// The existing scene watcher (including its polling fallback) sees external
+// config changes. Never stat the profile on every egui frame.
+static TASK_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl Supervisor {
     pub(crate) fn retry_at(&self) -> Option<Instant> {
@@ -1749,6 +1755,11 @@ impl Supervisor {
         let receiver = crate::rcy::Config::load(key).ok().map(|cfg| cfg.sync_root_dir);
         let restart = receiver != self.receiver;
         self.receiver = receiver;
+        let stamp = TaskPanel::stamp(key);
+        if stamp != self.task_stamp {
+            self.task_stamp = stamp;
+            TASK_REVISION.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
         let tasks = config::load(&config::path(key)).unwrap_or_else(|e| {
             crate::log!("rcy-sync.json: {e:#}");
             Vec::new()
@@ -1902,8 +1913,14 @@ impl Drop for RunningTask {
     }
 }
 
+// A slow source check may complete after the lobby has begun shutdown.
+// Serialize only registration and publication of the join handle with shutdown.
+static STOPPING: Mutex<bool> = Mutex::new(false);
+
 fn start_task(key: &Path, node: client::NodeQuery, task: &config::Task, once: bool, ctx: egui::Context) -> Result<()> {
     let args = task.args(once)?;
+    let stopping = STOPPING.lock().unwrap();
+    ensure!(!*stopping, "folder sync is shutting down");
     let id = task.id.clone();
     let worker = RunningTask::begin(&id, args.watch, ctx)?;
     let key = key.to_owned();
@@ -1919,6 +1936,7 @@ fn start_task(key: &Path, node: client::NodeQuery, task: &config::Task, once: bo
 }
 
 pub(crate) fn shutdown() {
+    *STOPPING.lock().unwrap() = true;
     let tasks = TASKS.lock().unwrap().clone();
     for (_, control) in &tasks { control.stop.notify_one(); }
     for (_, control) in tasks {
@@ -1969,6 +1987,7 @@ struct TaskPanel {
 }
 
 enum Action {
+    Reload,
     Save,
     Edit(usize),
     Remove(usize),
@@ -1987,11 +2006,8 @@ impl TaskPanel {
         let stamp = Self::stamp(key);
         match config::load(&config::path(key)) {
             Ok(tasks) => {
-                for task in &tasks {
-                    if let Err(e) = task.validate() {
-                        task_control(&task.id).status.lock().unwrap().error = format!("{e:#}");
-                    }
-                }
+                // Validate source availability at save/start, so unplugging a
+                // drive cannot prevent stopping or removing its saved task.
                 Self {
                     key: key.into(),
                     stamp,
@@ -2010,10 +2026,16 @@ impl TaskPanel {
     }
 
     fn apply(&mut self, action: Action, ctx: egui::Context, node: client::NodeQuery) -> Result<()> {
-        ensure!(self.stamp == Self::stamp(&self.key), "{}",
-            tr("配置已变化，请刷新后重试", "Task configuration changed. Refresh and try again"));
+        if !matches!(action, Action::Reload) && self.stamp != Self::stamp(&self.key) {
+            *self = Self::load(&self.key);
+            bail!("{}", tr("配置已变化，已重新加载，请重试", "Task configuration changed and was reloaded. Try again."));
+        }
         let mut tasks = self.tasks.clone();
         match action {
+            Action::Reload => {
+                *self = Self::load(&self.key);
+                return Ok(());
+            }
             Action::Edit(i) => {
                 self.draft = tasks[i].clone();
                 self.directory = self.draft.local_dir.to_string_lossy().into_owned();
@@ -2107,14 +2129,10 @@ impl TaskPanel {
     fn show(
         &mut self,
         ui: &mut egui::Ui,
-        query: impl FnOnce() -> client::NodeQuery,
         select: impl FnOnce(&mut egui::Ui, &mut String),
         name: impl Fn(&str) -> Option<String>,
         pick: impl FnOnce(&egui::Ui) -> Picker,
-    ) {
-        if self.stamp != Self::stamp(&self.key) {
-            *self = Self::load(&self.key);
-        }
+    ) -> Option<Action> {
         if let Some(picker) = self.picker.clone() {
             match picker.lock().unwrap().try_recv() {
                 Ok(paths) => {
@@ -2134,10 +2152,7 @@ impl TaskPanel {
             ui.colored_label(ui.visuals().error_fg_color, &self.error);
         }
         if self.load_failed {
-            if ui.button(tr("重新加载 rcy-sync.json", "Reload rcy-sync.json")).clicked() {
-                *self = Self::load(&self.key);
-            }
-            return;
+            return ui.button(tr("重新加载 rcy-sync.json", "Reload rcy-sync.json")).clicked().then_some(Action::Reload);
         }
         ui.weak(tr(
             "单向推送会覆盖同路径文件，删除不会同步。不同设备请使用不同的远端子目录。启动监听后会随大厅自动恢复。",
@@ -2252,9 +2267,46 @@ impl TaskPanel {
                     if editing && ui.button(tr("取消", "Cancel")).clicked() { self.reset(); }
                 });
             });
-        if let Some(action) = action {
-            self.error = self.apply(action, ui.ctx().clone(), query()).err().map(|e| format!("{e:#}")).unwrap_or_default();
+        action
+    }
+}
+
+#[derive(Clone, Default)]
+struct TaskDrawer {
+    panel: TaskPanel,
+    pending: Option<Arc<Mutex<std::sync::mpsc::Receiver<TaskPanel>>>>,
+    revision: Option<u64>,
+}
+
+impl TaskDrawer {
+    fn submit(&mut self, ctx: egui::Context, work: impl FnOnce(TaskPanel) -> TaskPanel + Send + 'static) {
+        if self.pending.is_some() { return; }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let state = self.panel.clone();
+        match std::thread::Builder::new().name("sync-settings".into()).spawn(move || {
+            let _ = tx.send(work(state));
+            ctx.request_repaint();
+        }) {
+            Ok(_) => self.pending = Some(Arc::new(Mutex::new(rx))),
+            Err(e) => {
+                self.panel.error = e.to_string();
+                self.panel.load_failed = true;
+            }
         }
+    }
+
+    fn poll(&mut self) {
+        let Some(pending) = &self.pending else { return };
+        let result = pending.lock().unwrap().try_recv();
+        match result {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Ok(panel) => self.panel = panel,
+            Err(_) => {
+                self.panel.error = tr("同步任务设置加载失败", "Sync settings worker stopped").into();
+                self.panel.load_failed = true;
+            }
+        }
+        self.pending = None;
     }
 }
 
@@ -2267,9 +2319,36 @@ pub fn panel(
     pick: impl FnOnce(&egui::Ui) -> Picker,
 ) {
     ui.collapsing(tr("目录同步任务", "Folder sync tasks"), |ui| {
-        let id = ui.id().with(("folder_sync_tasks", key));
-        let mut state = ui.data_mut(|d| d.get_temp::<TaskPanel>(id)).unwrap_or_else(|| TaskPanel::load(key));
-        state.show(ui, query, select, name, pick);
+        let id = egui::Id::new(("folder_sync_tasks", key));
+        let mut state = ui.data(|d| d.get_temp::<TaskDrawer>(id)).unwrap_or_default();
+        state.poll();
+        let revision = TASK_REVISION.load(std::sync::atomic::Ordering::Acquire);
+        if state.pending.is_none() && state.revision != Some(revision) {
+            let initial = state.revision.is_none();
+            state.revision = Some(revision);
+            state.panel.key = key.to_owned();
+            state.submit(ui.ctx().clone(), move |panel| {
+                if initial || panel.stamp != TaskPanel::stamp(&panel.key) {
+                    TaskPanel::load(&panel.key)
+                } else {
+                    panel
+                }
+            });
+        }
+        if state.pending.is_some() {
+            ui.spinner();
+            ui.ctx().request_repaint_after(Duration::from_millis(150));
+        } else if let Some(action) = state.panel.show(ui, select, name, pick) {
+            let node = query();
+            let ctx = ui.ctx().clone();
+            state.submit(ctx.clone(), move |mut panel| {
+                panel.error.clear();
+                if let Err(e) = panel.apply(action, ctx, node) {
+                    panel.error = format!("{e:#}");
+                }
+                panel
+            });
+        }
         ui.data_mut(|d| d.insert_temp(id, state));
     });
 }
@@ -2277,6 +2356,51 @@ pub fn panel(
 #[cfg(all(test, win_mac_desktop))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_settings_do_not_block_the_drawer_or_run_twice() -> Result<()> {
+        let mut drawer = TaskDrawer::default();
+        let ctx = egui::Context::default();
+        let (release, wait) = std::sync::mpsc::channel();
+        drawer.submit(ctx.clone(), move |mut panel| {
+            wait.recv_timeout(Duration::from_secs(2)).unwrap();
+            panel.directory = "first".into();
+            panel
+        });
+        drawer.poll();
+        assert!(drawer.pending.is_some());
+        drawer.submit(ctx, |mut panel| {
+            panel.directory = "duplicate".into();
+            panel
+        });
+        release.send(())?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while drawer.pending.is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            drawer.poll();
+        }
+        assert!(drawer.pending.is_none());
+        assert_eq!(drawer.panel.directory, "first");
+        Ok(())
+    }
+
+    #[test]
+    fn stale_command_reloads_the_saved_plan_without_applying_an_old_index() -> Result<()> {
+        let profile = TestDir::new()?;
+        let key = profile.0.join("device.key");
+        let mut panel = TaskPanel::load(&key);
+        let task = config::Task {
+            id: "different".into(),
+            device: "peer".into(),
+            local_dir: profile.0.join("unplugged"),
+            ..Default::default()
+        };
+        config::save(&config::path(&key), std::slice::from_ref(&task))?;
+        let query: client::NodeQuery = Arc::new(|_| panic!("stale action must not dial"));
+        assert!(panel.apply(Action::Once(0), egui::Context::default(), query).is_err());
+        assert!(panel.tasks == vec![task]);
+        Ok(())
+    }
 
     #[test]
     fn sync_dials_only_computers_in_the_owning_node_snapshot() -> Result<()> {

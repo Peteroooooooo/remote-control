@@ -234,7 +234,7 @@ fn validate_ready(what: What, payload: &[u8]) -> Result<bool> {
     match what {
         What::WslSsh if payload != WSL_READY => bail!("peer does not support WSL SSH v1"),
         What::FileSync if payload != SYNC_READY => bail!("peer does not support folder sync v1"),
-        What::KvmInput if !matches!(payload, KVM_READY | rc_proto::extensions::KVM_READY_MAC | rc_proto::extensions::KVM_READY_PC) => bail!("peer does not support Dorm KVM v1"),
+        What::KvmInput if !matches!(payload, KVM_READY | rc_proto::extensions::KVM_READY_MAC | rc_proto::extensions::KVM_READY_PC) => bail!("peer does not support KVM v1"),
         _ => Ok(payload.starts_with(READY_V2)),
     }
 }

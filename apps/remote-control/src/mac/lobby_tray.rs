@@ -213,7 +213,7 @@ define_class!(
 
         #[unsafe(method(toggleKvm:))]
         fn toggle_kvm(&self, _sender: Option<&AnyObject>) {
-            crate::rcy::manager::toggle(crate::rcy::Scene::DormKvm);
+            crate::rcy::manager::toggle(crate::rcy::Scene::Kvm);
         }
 
         #[unsafe(method(toggleSsh:))]

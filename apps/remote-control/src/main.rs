@@ -228,9 +228,9 @@ enum Cmd {
     Sync(crate::files::sync::Args),
     /// OpenSSH ProxyCommand for a paired Windows host.
     WslProxy { device: String },
-    /// Update Dorm network allowlists and managed KVM/WSL settings for this profile.
+    /// Update trusted network allowlists and managed KVM/WSL settings for this profile.
     RcyConfig(rcy::Configure),
-    /// Configure Dorm KVM for this profile.
+    /// Configure KVM for this profile.
     Kvm { #[command(subcommand)] action: rcy::Kvm },
     /// Forward a loopback TCP listener to a paired host's WSL SSH service.
     WslTunnel {

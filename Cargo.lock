@@ -5117,6 +5117,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rcy-files-plugin"
+version = "1.0.0"
+
+[[package]]
+name = "rcy-kvm-plugin"
+version = "1.0.0"
+
+[[package]]
+name = "rcy-ssh-plugin"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+]
+
+[[package]]
 name = "read-fonts"
 version = "0.39.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5282,6 +5297,9 @@ dependencies = [
  "rc-relay",
  "rc-stream",
  "rc-viewer",
+ "rcy-files-plugin",
+ "rcy-kvm-plugin",
+ "rcy-ssh-plugin",
  "reis",
  "reqwest",
  "rusty-opus",

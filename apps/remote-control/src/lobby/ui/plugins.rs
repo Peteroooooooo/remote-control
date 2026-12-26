@@ -422,7 +422,7 @@ impl BlurMyShellUi {
 }
 
 /// 统一的「展开 / 收起」胶囊按钮，宽度锁定为两者较大值，切换时不抖动。
-fn expand_pill_btn(ui: &mut egui::Ui, open: bool) -> egui::Response {
+pub(super) fn expand_pill_btn(ui: &mut egui::Ui, open: bool) -> egui::Response {
     let open_lbl = tr("展开", "Expand");
     let close_lbl = tr("收起", "Hide");
     let min_w = {
@@ -439,7 +439,7 @@ fn expand_pill_btn(ui: &mut egui::Ui, open: bool) -> egui::Response {
 }
 
 /// 插件抽屉内统一的顶部分隔线 + 缩进容器。
-fn drawer_section(ui: &mut egui::Ui, margin: Margin, add: impl FnOnce(&mut egui::Ui)) {
+pub(super) fn drawer_section(ui: &mut egui::Ui, margin: Margin, add: impl FnOnce(&mut egui::Ui)) {
     let top = ui.cursor().top();
     ui.painter().hline(ui.max_rect().x_range(), top, Stroke::new(1.0, pal().sep));
     Frame::NONE.inner_margin(margin).show(ui, |ui| {
@@ -525,6 +525,8 @@ impl App {
                     .show(ui, |_| {});
             });
         }
+        #[cfg(win_mac_desktop)]
+        rcy_panel::extensions(ui, &self.b, snap);
         ui.add_space(12.0);
         #[cfg(windows)]
         self.vdisplay_plugin_card(ui, snap);

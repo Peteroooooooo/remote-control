@@ -31,47 +31,7 @@ pub(crate) fn ssh_config(device: &str) -> Result<String> {
     format_ssh_config(device, exe.to_str().context("SSH proxy path is not Unicode")?)
 }
 
-fn format_ssh_config(device: &str, path: &str) -> Result<String> {
-    ensure!(
-        !device.is_empty()
-            && device.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
-            && !device.starts_with('-'),
-        "use a device ID or a simple alias"
-    );
-    // OpenSSH expands percent tokens before passing ProxyCommand to the
-    // platform shell. Keep the executable a single double-quoted argument.
-    ensure!(!path.contains(['\r', '\n', '\0']), "invalid SSH proxy path");
-    let mut quoted = String::new();
-    for ch in path.chars() {
-        if ch == '%' {
-            quoted.push('%');
-        } else if ch == '"' || (cfg!(unix) && matches!(ch, '$' | '`' | '\\')) {
-            quoted.push('\\');
-        }
-        quoted.push(ch);
-    }
-    Ok(format!(
-        r#"# Client: ~/.ssh/config
-Host rcy-{device}
-    HostName rcy-{device}
-    ProxyCommand "{quoted}" wsl-proxy {device}
-    StrictHostKeyChecking ask
-
-# Windows: %UserProfile%\.wslconfig
-# [wsl2]
-# localhostForwarding=true
-# vmIdleTimeout=60000
-
-# WSL: /etc/ssh/sshd_config
-# Port 2223
-# ListenAddress 127.0.0.1
-# PasswordAuthentication no
-# PermitRootLogin no
-# Ubuntu 24.04: prevent ssh.socket from overriding the configured port:
-# sudo systemctl disable --now ssh.socket
-# sudo systemctl enable --now ssh.service && sudo systemctl restart ssh.service"#
-    ))
-}
+use rcy_ssh_plugin::format_ssh_config;
 
 static ACTIVE_TUNNELS: AtomicUsize = AtomicUsize::new(0);
 

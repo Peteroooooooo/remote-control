@@ -3,10 +3,12 @@
 pub mod api;
 #[cfg(any(feature = "desktop", test))]
 pub(crate) mod client;
+#[path = "../../../../plugins/files/host/browser.rs"]
 pub(crate) mod browser;
 mod host;
 mod platform;
 #[cfg(win_mac_desktop)]
+#[path = "../../../../plugins/files/host/sync.rs"]
 pub(crate) mod sync;
 #[cfg(linux_desktop)]
 pub(crate) use platform::{clip_child, clip_fd_path, clip_parent};

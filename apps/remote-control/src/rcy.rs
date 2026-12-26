@@ -52,8 +52,10 @@ pub struct Config {
     pub sync_receive_revision: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sync_root_dir: String,
-    pub dorm_ssids: Vec<String>,
-    pub dorm_gateway_macs: Vec<String>,
+    #[serde(alias = "dorm_ssids")]
+    pub trusted_ssids: Vec<String>,
+    #[serde(alias = "dorm_gateway_macs")]
+    pub trusted_gateway_macs: Vec<String>,
     pub match_display: bool,
     pub kvm_enabled: bool,
     pub kvm_edge: Edge,
@@ -87,8 +89,8 @@ impl Default for Config {
             capture_system_keys: true,
             mac_local_ime: false,
             match_display: false,
-            dorm_ssids: vec![],
-            dorm_gateway_macs: vec![],
+            trusted_ssids: vec![],
+            trusted_gateway_macs: vec![],
             drop_target_dir: default_drop_dir(),
             drop_copy_remote_path: false,
             sync_receive: false,
@@ -121,9 +123,9 @@ impl Config {
         );
         ensure!(self.wsl_listen.ip().is_loopback() && self.wsl_listen.port() != 0,
             "local SSH forwarding requires loopback and a nonzero port");
-        ensure!(self.dorm_ssids.len() <= 32 && self.dorm_ssids.iter().all(|s| !s.is_empty()
+        ensure!(self.trusted_ssids.len() <= 32 && self.trusted_ssids.iter().all(|s| !s.is_empty()
             && s.len() <= 32 && !s.chars().any(char::is_control)), "invalid SSID (expected 1–32 UTF-8 bytes)");
-        ensure!(self.dorm_gateway_macs.len() <= 32 && self.dorm_gateway_macs.iter().all(|mac| {
+        ensure!(self.trusted_gateway_macs.len() <= 32 && self.trusted_gateway_macs.iter().all(|mac| {
             let mac = mac.replace('-', ":");
             mac.len() == 17 && mac != "00:00:00:00:00:00"
                 && mac.split(':').all(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -283,12 +285,12 @@ pub fn kvm(action: Kvm) -> Result<()> {
 #[derive(clap::Args, Default)]
 pub struct Configure {
     /// Replace the SSID allowlist. Repeat for multiple networks.
-    #[arg(long = "dorm-ssid", alias = "ssid", conflicts_with = "clear_ssids")]
+    #[arg(long = "ssid", alias = "dorm-ssid", conflicts_with = "clear_ssids")]
     ssids: Vec<String>,
     #[arg(long)]
     clear_ssids: bool,
     /// Replace the physical gateway MAC allowlist. Repeat for multiple gateways.
-    #[arg(long = "dorm-gateway-mac", alias = "gateway-mac", conflicts_with = "clear_gateways")]
+    #[arg(long = "gateway-mac", alias = "dorm-gateway-mac", conflicts_with = "clear_gateways")]
     gateways: Vec<String>,
     #[arg(long)]
     clear_gateways: bool,
@@ -317,8 +319,8 @@ pub struct Configure {
 
 impl Configure {
     fn apply(self, cfg: &mut Config) {
-        if self.clear_ssids || !self.ssids.is_empty() { cfg.dorm_ssids = self.ssids; }
-        if self.clear_gateways || !self.gateways.is_empty() { cfg.dorm_gateway_macs = self.gateways; }
+        if self.clear_ssids || !self.ssids.is_empty() { cfg.trusted_ssids = self.ssids; }
+        if self.clear_gateways || !self.gateways.is_empty() { cfg.trusted_gateway_macs = self.gateways; }
         if let Some(v) = self.kvm_rtt_ms { cfg.kvm_rtt_ms = v; }
         if let Some(v) = self.kvm_auto_peer { cfg.kvm_auto_peer = v; }
         if let Some(v) = self.wsl_tunnel_peer { cfg.wsl_tunnel_peer = v; }
@@ -340,7 +342,7 @@ impl Configure {
 
 fn show(c: &Config) -> Result<()> {
     println!("KVM policy: enabled={}, edge={:?}, direct RTT < {} ms", c.kvm_enabled, c.kvm_edge, c.kvm_rtt_ms);
-    println!("SSID: {}\nGateway MAC: {}", c.dorm_ssids.join(", "), c.dorm_gateway_macs.join(", "));
+    println!("SSID: {}\nGateway MAC: {}", c.trusted_ssids.join(", "), c.trusted_gateway_macs.join(", "));
     println!("KVM peer: {}\nWSL listener: {} (enabled={}, peer={})", c.kvm_auto_peer,
         c.wsl_listen, c.wsl_tunnel_enabled && !c.wsl_tunnel_peer.is_empty(), c.wsl_tunnel_peer);
     println!("{} {} · {} · {} · dedicated={} · {} s", crate::i18n::tr("WSL SSH 主机", "WSL SSH host"),
@@ -380,7 +382,7 @@ fn wsl_host_options_and_legacy_defaults() -> Result<()> {
 fn scene_options_validate_loopback_addresses_and_network_names() -> Result<()> {
     let mut c = Config::default();
     Configure {
-        ssids: vec!["校园 Wi-Fi".into()], gateways: vec!["12-34-56-78-9a-BC".into()],
+        ssids: vec!["Office Wi-Fi".into()], gateways: vec!["12-34-56-78-9a-BC".into()],
         wsl_listen: Some("[::1]:2200".parse()?), ..Default::default()
     }.apply(&mut c);
     c.validate()?;
@@ -388,10 +390,10 @@ fn scene_options_validate_loopback_addresses_and_network_names() -> Result<()> {
         assert!(Config { wsl_listen: invalid.parse()?, ..c.clone() }.validate().is_err());
     }
     for invalid in ["", "00:00:00:00:00:00", "11:22:33:44:55:gg", "ab-cd"] {
-        assert!(Config { dorm_gateway_macs: vec![invalid.into()], ..c.clone() }.validate().is_err());
+        assert!(Config { trusted_gateway_macs: vec![invalid.into()], ..c.clone() }.validate().is_err());
     }
     for invalid in ["", "new\nline", &"a".repeat(33)] {
-        assert!(Config { dorm_ssids: vec![invalid.into()], ..c.clone() }.validate().is_err());
+        assert!(Config { trusted_ssids: vec![invalid.into()], ..c.clone() }.validate().is_err());
     }
     Ok(())
 }
@@ -908,7 +910,7 @@ mod smart_mac_tests {
 #[cfg(any(win_mac_desktop, test))]
 #[derive(Clone, Copy)]
 pub(crate) enum Scene {
-    DormKvm,
+    Kvm,
     RemoteDesktop,
     WslSsh,
     FileSync,
@@ -936,7 +938,7 @@ impl RuntimeStatus {
         use crate::i18n::tr;
         let mut labels = Vec::new();
         for (scene, label) in [
-            (Scene::DormKvm, tr("宿舍双机 KVM", "Dorm KVM")),
+            (Scene::Kvm, tr("键鼠共享 KVM", "KVM")),
             (Scene::RemoteDesktop, tr("远程桌面", "Remote desktop")),
             (Scene::WslSsh, tr("WSL SSH 隧道", "WSL SSH tunnel")),
             (Scene::FileSync, tr("目录同步", "Folder sync")),
@@ -1094,7 +1096,7 @@ mod tests {
             kvm_edge: Edge::Left,
             wsl_listen: "[::1]:2200".parse().unwrap(),
             wsl_distro: "Ubuntu_24.04-LTS".into(),
-            dorm_ssids: vec!["宿舍".into()],
+            trusted_ssids: vec!["Office".into()],
             clipboard_mib: 256,
             drop_target_dir: "Desktop".into(),
             drop_copy_remote_path: true,
@@ -1225,4 +1227,16 @@ mod tests {
         oversized.resize(4 + crate::clipboard::MAX_TEXT + 1, 0);
         assert!(decode_rich(&oversized).is_err());
     }
+}
+
+#[test]
+fn kvm_legacy_network_rules_migrate_without_changing_access() {
+    let cfg: Config = serde_json::from_str(r#"{"dorm_ssids":["Office"],"dorm_gateway_macs":["02:01:02:03:04:05"]}"#).unwrap();
+    cfg.validate().unwrap();
+    assert!(!cfg.kvm_enabled);
+    let saved = serde_json::to_value(&cfg).unwrap();
+    assert_eq!(saved["trusted_ssids"][0], "Office");
+    assert_eq!(saved["trusted_gateway_macs"][0], "02:01:02:03:04:05");
+    assert!(saved.get("dorm_ssids").is_none());
+    assert_eq!(serde_json::from_value::<Config>(saved).unwrap(), cfg);
 }

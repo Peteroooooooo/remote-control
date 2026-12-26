@@ -4,6 +4,7 @@
 
 mod backend;
 #[cfg(any(win_mac_desktop, test))]
+#[path = "../../../../plugins/files/host/browser_bridge.rs"]
 mod browser_bridge;
 #[cfg(win_mac_desktop)]
 pub(crate) use ui::run_browser;

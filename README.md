@@ -21,7 +21,7 @@
 
 **rcY 1.4.0-rc.1 候选版**面向 Windows x64 被控端和 Windows x64、macOS ARM64、Android ARM64 主控端。请在 [rcY Releases](https://github.com/YChen0317/rcY/releases) 查找标为 Pre-release 的对应版本，以该版本实际附件为准。上游安装包不含 rcY 扩展。
 
-Windows 和 Mac 可在「设置 → rcY」配置宿舍 KVM、WSL SSH 和单向目录同步。两端建议同时升级，避免结束桌面拖放时连带中断同一主机的 SSH。Android 支持虚拟屏与缩放记忆。详见 [rcY 使用指南](docs/RCY_MOD_GUIDE.md) 和[发布验收清单](docs/RELEASE_CHECKLIST.md)。
+Windows 和 Mac 可在「插件」页配置[键鼠共享 KVM、远程 SSH 和远程文件与同步](plugins/README.md)。两端建议同时升级，避免结束桌面拖放时连带中断同一主机的 SSH。Android 支持虚拟屏与缩放记忆。详见 [rcY 使用指南](docs/RCY_MOD_GUIDE.md) 和[发布验收清单](docs/RELEASE_CHECKLIST.md)。
 
 > [!IMPORTANT]
 > **升级前**请备份配置、索引和目标目录。单向同步会覆盖同路径文件，不传播删除。旧任务即使设置了 `enabled: true` 也会暂停，核对目标后点「启动监听」才能恢复自动启动。大版本混用可能导致连接失败，请同时检查自建中转的兼容性。

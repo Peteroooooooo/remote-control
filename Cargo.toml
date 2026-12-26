@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["apps/remote-control", "apps/rc-relay", "crates/rc-ident", "crates/rc-stream", "crates/rc-proto", "crates/rc-audio", "crates/rc-net", "crates/rc-node", "crates/rc-viewer", "crates/rc-mobile", "crates/rc-android", "crates/rc-ios", "spikes/nettest", "spikes/netshape"]
+members = ["plugins/kvm", "plugins/ssh", "plugins/files", "apps/remote-control", "apps/rc-relay", "crates/rc-ident", "crates/rc-stream", "crates/rc-proto", "crates/rc-audio", "crates/rc-net", "crates/rc-node", "crates/rc-viewer", "crates/rc-mobile", "crates/rc-android", "crates/rc-ios", "spikes/nettest", "spikes/netshape"]
 exclude = ["vendor/iroh-relay", "vendor/iroh", "vendor/netdev", "vendor/netwatch", "vendor/winit"]
 
 [workspace.package]

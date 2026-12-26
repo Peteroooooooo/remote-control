@@ -19,7 +19,8 @@ pub(crate) enum RuntimePhase {
     Stopped,
     Standby,
     Reconnecting,
-    DormKvm,
+    #[serde(alias = "DormKvm")]
+    Kvm,
     PausedByDesktop,
 }
 
@@ -61,13 +62,13 @@ pub(super) fn reciprocal_reason() -> &'static str {
 
 impl RuntimeSnapshot {
     fn has_reciprocal_session(&self, id: EndpointId) -> bool {
-        self.reciprocal && matches!(self.phase, RuntimePhase::DormKvm | RuntimePhase::PausedByDesktop)
+        self.reciprocal && matches!(self.phase, RuntimePhase::Kvm | RuntimePhase::PausedByDesktop)
             && self.peer.as_deref().and_then(|s| s.parse::<EndpointId>().ok()) == Some(id)
     }
 
     pub(crate) fn rank(&self) -> u8 {
         match self.phase {
-            RuntimePhase::DormKvm => 4,
+            RuntimePhase::Kvm => 4,
             RuntimePhase::PausedByDesktop => 3,
             RuntimePhase::Standby => 2,
             RuntimePhase::Reconnecting => 1,
@@ -78,7 +79,7 @@ impl RuntimeSnapshot {
     pub(crate) fn describe(&self) -> String {
         use crate::i18n::tr;
         let phase = match self.phase {
-            RuntimePhase::DormKvm => tr("正在运行", "Active"),
+            RuntimePhase::Kvm => tr("正在运行", "Active"),
             RuntimePhase::PausedByDesktop => tr("已暂停", "Paused"),
             RuntimePhase::Standby => tr("待机", "Standby"),
             RuntimePhase::Reconnecting if self.reciprocal => tr("等待对端发起连接", "Waiting for peer to connect"),
@@ -151,8 +152,8 @@ fn report_scene() {
     static REPORT: Mutex<()> = Mutex::new(());
     let _report = REPORT.lock().unwrap();
     crate::rcy::set_scene(
-        crate::rcy::Scene::DormKvm,
-        status_snapshot().phase == RuntimePhase::DormKvm,
+        crate::rcy::Scene::Kvm,
+        status_snapshot().phase == RuntimePhase::Kvm,
     );
 }
 
@@ -426,7 +427,7 @@ pub(super) async fn maintain_mode(
                 }
             }
             Ok(Err(err)) if err.to_string().starts_with(REVERSE) => runtime.diagnostics(true, false),
-            Ok(Err(err)) if refused(&err) || err.to_string() == "peer does not support Dorm KVM v1" => return Err(err),
+            Ok(Err(err)) if refused(&err) || err.to_string() == "peer does not support KVM v1" => return Err(err),
             _ => {}
         }
         runtime.set(RuntimePhase::Reconnecting);
@@ -480,7 +481,7 @@ mod tests {
     fn reciprocal_session_suppresses_only_same_peer_auto_dials() {
         let id = iroh::SecretKey::generate().public();
         let mut state = RuntimeSnapshot {
-            phase: RuntimePhase::DormKvm,
+            phase: RuntimePhase::Kvm,
             peer: Some(id.to_string()),
             ..Default::default()
         };
@@ -546,25 +547,25 @@ mod tests {
         {
             let mut host = Runtime::new(id);
             assert_eq!(status_snapshot().phase, RuntimePhase::Standby);
-            assert!(!scene_active(Scene::DormKvm));
-            host.set(RuntimePhase::DormKvm);
+            assert!(!scene_active(Scene::Kvm));
+            host.set(RuntimePhase::Kvm);
             assert_eq!(status_snapshot().peer, Some(id.to_string()));
-            assert_eq!(status_snapshot().phase, RuntimePhase::DormKvm);
-            assert!(scene_active(Scene::DormKvm));
+            assert_eq!(status_snapshot().phase, RuntimePhase::Kvm);
+            assert!(scene_active(Scene::Kvm));
             host.set(RuntimePhase::PausedByDesktop);
             assert_eq!(status_snapshot().phase, RuntimePhase::PausedByDesktop);
-            assert!(!scene_active(Scene::DormKvm));
+            assert!(!scene_active(Scene::Kvm));
         }
         assert_eq!(status_snapshot().phase, RuntimePhase::Reconnecting);
-        assert!(!scene_active(Scene::DormKvm));
-        controller.set(RuntimePhase::DormKvm);
+        assert!(!scene_active(Scene::Kvm));
+        controller.set(RuntimePhase::Kvm);
         {
             let mut host = Runtime::new(id);
-            host.set(RuntimePhase::DormKvm);
+            host.set(RuntimePhase::Kvm);
         }
-        assert!(scene_active(Scene::DormKvm));
+        assert!(scene_active(Scene::Kvm));
         drop(controller);
-        assert!(!scene_active(Scene::DormKvm));
+        assert!(!scene_active(Scene::Kvm));
         assert_eq!(status_snapshot().phase, RuntimePhase::Stopped);
         assert_eq!(status_snapshot().peer, None);
     }

@@ -51,6 +51,8 @@ jobs:
           fi
           /usr/bin/python3 -I .github/scripts/test-release.py
       - run: cargo test --locked -p rc-ident -p rc-proto -p rc-stream
+      - run: python3 tools/plugins.py check
+      - run: cargo test --locked -p rcy-kvm-plugin -p rcy-ssh-plugin -p rcy-files-plugin
       - run: cargo test --locked -p rc-proto --test crate_dag
       - run: cargo test --locked -p rc-mobile -p rc-viewer --lib
       - run: cargo check --locked -p remote-control --no-default-features
@@ -73,7 +75,7 @@ jobs:
             release:: update::tests rcy:: term::protocol term::wsl term::kvm term::client::tests \
             files::sync files::browser files::platform clipsync::tests clipfiles::tests keys::tests clipboard::tests \
             sessions::desktop_drop node::hosting::kvm_requires node::hosting::background_ node::request::generation_snapshot \
-            lobby::backend::service_prompt lobby::backend::queued_actions lobby::browser_bridge lobby::ui::browser node::peer:: \
+            lobby::backend::tests::service_prompt lobby::backend::tests::queued_actions lobby::ui::settings::hotkey_save lobby::ui::rcy_panel lobby::browser_bridge lobby::ui::browser node::peer:: \
             video_tx:: video_rx:: pipeline_core:: wgc:: \
             lobby::backend::rcy_offline quality::tests view::control::tests::monitor_dpi \
             privacy::tests vdisplay::tests privacy::watchdog_tests term_proc::tests::win32_command_line \
@@ -119,7 +121,7 @@ jobs:
             release:: update::tests rcy:: term::protocol term::wsl term::kvm term::client::tests \
             files::sync files::browser files::platform clipsync::tests clipfiles::tests keys::tests clipboard::tests \
             sessions::desktop_drop node::hosting::kvm_requires node::hosting::background_ node::request::generation_snapshot \
-            lobby::backend::service_prompt lobby::backend::queued_actions lobby::browser_bridge lobby::ui::browser node::peer:: \
+            lobby::backend::tests::service_prompt lobby::backend::tests::queued_actions lobby::ui::settings::hotkey_save lobby::ui::rcy_panel lobby::browser_bridge lobby::ui::browser node::peer:: \
             video_tx:: video_rx:: pipeline_core:: wgc:: \
             lobby::backend::rcy_offline quality::tests view::control::tests::monitor_dpi \
             window::dpi_tests inject::tests::terminal_interrupt host::smart_windows_keys macviewer:: \

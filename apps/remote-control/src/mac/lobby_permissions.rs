@@ -74,7 +74,7 @@ impl PermissionGuide {
             HostPermission::Input => (
                 tr("1/3  允许远程操作键盘和鼠标", "1/3  Allow remote keyboard and mouse control"),
                 tr("辅助功能", "Accessibility"),
-                tr("远程控制这台 Mac 或使用宿舍 KVM 时需要。", "Required to control this Mac or use Dorm KVM."),
+                tr("远程控制这台 Mac 或使用键鼠共享 KVM 时需要。", "Required to control this Mac or use KVM."),
             ),
             HostPermission::Screen => (
                 tr("2/3  允许共享这台 Mac 的画面", "2/3  Allow screen sharing on this Mac"),
@@ -84,7 +84,7 @@ impl PermissionGuide {
             HostPermission::Listen => (
                 tr("3/3  允许监听本机键盘和鼠标", "3/3  Allow local keyboard and mouse monitoring"),
                 tr("输入监控", "Input Monitoring"),
-                tr("用于宿舍 KVM 与系统快捷键捕获。不使用时可跳过。", "For Dorm KVM and system key capture. Skip if unused."),
+                tr("用于键鼠共享 KVM 与系统快捷键捕获。不使用时可跳过。", "For KVM and system key capture. Skip if unused."),
             ),
         };
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);

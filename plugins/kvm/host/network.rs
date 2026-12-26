@@ -60,13 +60,13 @@ impl Network {
         if peer.is_some() && source.is_none() {
             return Self::default();
         }
-        let names = if detect || !cfg.dorm_ssids.is_empty() {
+        let names = if detect || !cfg.trusted_ssids.is_empty() {
             crate::wlan::ssids()
         } else {
             Vec::new()
         };
         #[cfg(windows)]
-        let interfaces = if detect || !cfg.dorm_gateway_macs.is_empty() {
+        let interfaces = if detect || !cfg.trusted_gateway_macs.is_empty() {
             netdev_snapshot::neighbor_snapshot(source)
         } else {
             netdev_snapshot::address_snapshot()
@@ -103,13 +103,13 @@ impl Network {
             // A hidden/permission-denied Wi-Fi SSID is not a wired link.
             // Ethernet can substitute a *configured and matched* gateway only.
             let wired = iface.if_type == InterfaceType::Ethernet && ssid.is_none()
-                && !cfg.dorm_gateway_macs.is_empty();
-            if !wired && !cfg.dorm_ssids.is_empty() && !ssid.is_some_and(|name| cfg.dorm_ssids.contains(name)) {
+                && !cfg.trusted_gateway_macs.is_empty();
+            if !wired && !cfg.trusted_ssids.is_empty() && !ssid.is_some_and(|name| cfg.trusted_ssids.contains(name)) {
                 continue;
             }
-            if !cfg.dorm_gateway_macs.is_empty()
+            if !cfg.trusted_gateway_macs.is_empty()
                 && !gateway.as_ref().is_some_and(|mac| {
-                    cfg.dorm_gateway_macs
+                    cfg.trusted_gateway_macs
                         .iter()
                         .any(|entry| entry.replace('-', ":").eq_ignore_ascii_case(mac))
                 })
@@ -145,7 +145,7 @@ impl Network {
         // when roaming to a second network with the same private addresses.
         let seconds = if !self.allowed() {
             1
-        } else if !cfg.dorm_ssids.is_empty() || !cfg.dorm_gateway_macs.is_empty() {
+        } else if !cfg.trusted_ssids.is_empty() || !cfg.trusted_gateway_macs.is_empty() {
             2
         } else {
             10
@@ -207,11 +207,11 @@ mod tests {
         vpn.default = true;
         let adapters = vec![wifi, vpn, adapter("en1", "192.168.0.2/24")];
         let cfg = Config {
-            dorm_gateway_macs: vec!["10-22-33-AA-BB-CC".into()],
-            dorm_ssids: vec!["campus".into()],
+            trusted_gateway_macs: vec!["10-22-33-AA-BB-CC".into()],
+            trusted_ssids: vec!["Office".into()],
             ..Config::default()
         };
-        let names = [("en0".into(), "campus".into())];
+        let names = [("en0".into(), "Office".into())];
         let snapshot =
             |source: &str| Network::from_interfaces(&cfg, Some(source.parse().unwrap()), adapters.clone(), &names);
         let lan = snapshot("100.65.1.4");
@@ -229,19 +229,19 @@ mod tests {
         let mut gateway = netdev_snapshot::NetworkDevice::new();
         gateway.mac_addr = netdev_snapshot::MacAddr::from_octets([1, 2, 3, 4, 5, 6]);
         lan.gateway = Some(gateway);
-        let mut cfg = Config { dorm_ssids: vec!["dorm".into()], ..Default::default() };
+        let mut cfg = Config { trusted_ssids: vec!["Office".into()], ..Default::default() };
         let allowed = |cfg: &Config, iface: &Interface, names: &[(String, String)]| {
             Network::from_interfaces(cfg, None, vec![iface.clone()], names).allowed()
         };
         assert!(!allowed(&cfg, &lan, &[]));
-        cfg.dorm_gateway_macs.push("01:02:03:04:05:07".into());
+        cfg.trusted_gateway_macs.push("01:02:03:04:05:07".into());
         assert!(!allowed(&cfg, &lan, &[]));
-        cfg.dorm_gateway_macs.push("01:02:03:04:05:06".into());
+        cfg.trusted_gateway_macs.push("01:02:03:04:05:06".into());
         assert!(allowed(&cfg, &lan, &[]));
         lan.if_type = InterfaceType::Wireless80211;
         assert!(!allowed(&cfg, &lan, &[]));
         assert!(!allowed(&cfg, &lan, &[("eth0".into(), "guest".into())]));
-        assert!(allowed(&cfg, &lan, &[("eth0".into(), "dorm".into())]));
+        assert!(allowed(&cfg, &lan, &[("eth0".into(), "Office".into())]));
     }
 
     #[test]
@@ -251,7 +251,7 @@ mod tests {
         assert!(Network::default().refresh_due(&cfg, 4));
         assert!(!network.refresh_due(&cfg, 4));
         assert!(network.refresh_due(&cfg, 40));
-        cfg.dorm_ssids.push("dorm".into());
+        cfg.trusted_ssids.push("Office".into());
         assert!(!network.refresh_due(&cfg, 4));
         assert!(network.refresh_due(&cfg, 8));
     }

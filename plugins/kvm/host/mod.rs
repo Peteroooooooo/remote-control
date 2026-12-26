@@ -105,37 +105,16 @@ impl Drop for Video {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Standby,
-    DormKvm,
+    Kvm,
     RemoteDesktop,
 }
-#[derive(Default)]
-struct Latency {
-    active: bool,
-    slow_ticks: u8,
-}
-
-impl Latency {
-    fn sample(&mut self, rtt_ms: Option<f64>, limit: f64) -> bool {
-        match rtt_ms {
-            Some(ms) if ms > 0.0 && ms < limit => {
-                self.active = true;
-                self.slow_ticks = 0;
-            }
-            Some(ms) if self.active && ms > 0.0 && ms <= 2.0 * limit => {
-                self.slow_ticks += 1;
-                self.active = self.slow_ticks < 4;
-            }
-            _ => *self = Self::default(),
-        }
-        self.active
-    }
-}
+use rcy_kvm_plugin::Latency;
 
 fn mode(desktop: bool, local: bool, latency_ok: bool) -> Mode {
     if desktop {
         Mode::RemoteDesktop
     } else if local && latency_ok {
-        Mode::DormKvm
+        Mode::Kvm
     } else {
         Mode::Standby
     }
@@ -144,8 +123,8 @@ fn mode(desktop: bool, local: bool, latency_ok: bool) -> Mode {
 fn session_phase(current: Mode, peer: bool, peer_paused: bool) -> RuntimePhase {
     if current == Mode::RemoteDesktop || peer_paused {
         RuntimePhase::PausedByDesktop
-    } else if current == Mode::DormKvm && peer {
-        RuntimePhase::DormKvm
+    } else if current == Mode::Kvm && peer {
+        RuntimePhase::Kvm
     } else {
         RuntimePhase::Standby
     }
@@ -1006,7 +985,7 @@ impl Session<'_> {
                             || cfg.smart_windows_keys != next.smart_windows_keys {
                             self.stop_input(send).await?;
                         }
-                        if cfg.dorm_gateway_macs != next.dorm_gateway_macs || cfg.dorm_ssids != next.dorm_ssids {
+                        if cfg.trusted_gateway_macs != next.trusted_gateway_macs || cfg.trusted_ssids != next.trusted_ssids {
                             route = None;
                             network = Network::default();
                         }
@@ -1144,7 +1123,7 @@ impl Session<'_> {
             let current = mode(blocked, lan && !secure_input, latency.active);
             let paused = current == Mode::RemoteDesktop;
             let phase = session_phase(current, peer, peer_paused);
-            if phase != RuntimePhase::DormKvm {
+            if phase != RuntimePhase::Kvm {
                 self.deactivate(send).await?;
             } else if let Some(active) = &mut self.active {
                 ensure!(
@@ -1187,7 +1166,7 @@ impl Session<'_> {
             }
 
             if heartbeat || current != local {
-                write_packet(send, &[u8::from(current == Mode::DormKvm)]).await?;
+                write_packet(send, &[u8::from(current == Mode::Kvm)]).await?;
                 // v1 peers still see a normal zero heartbeat during desktop use.
                 if paused != (local == Mode::RemoteDesktop) {
                     write_packet(send, &control(Msg::Paused { on: paused })).await?;
@@ -1701,7 +1680,7 @@ mod tests {
         assert!(latency.sample(Some(2.), 3.));
         let ready = mode(false, true, latency.active);
         assert_eq!(session_phase(ready, false, false), RuntimePhase::Standby);
-        assert_eq!(session_phase(ready, true, false), RuntimePhase::DormKvm);
+        assert_eq!(session_phase(ready, true, false), RuntimePhase::Kvm);
         assert_eq!(session_phase(ready, true, true), RuntimePhase::PausedByDesktop);
         assert_eq!(session_phase(mode(true, true, true), true, false), RuntimePhase::PausedByDesktop);
         assert_eq!(session_phase(mode(false, false, true), true, false), RuntimePhase::Standby);

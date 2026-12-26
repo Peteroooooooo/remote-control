@@ -48,6 +48,7 @@ mod devices;
 mod doctor;
 mod card_files;
 #[cfg(win_mac_desktop)]
+#[path = "../../../../../plugins/files/host/window.rs"]
 mod browser;
 #[cfg(win_mac_desktop)]
 pub(crate) use browser::run_browser;

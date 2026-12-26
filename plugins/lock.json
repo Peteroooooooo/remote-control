@@ -1,0 +1,17 @@
+{
+  "kvm": {
+    "repository": "rcy-kvm-plugin",
+    "commit": "2b3bc660afea99190021815e9d98db4beb6fe089",
+    "tree": "73a47d161cac5b3fb453142d019dbd48e8ac3c01"
+  },
+  "ssh": {
+    "repository": "rcy-ssh-plugin",
+    "commit": "abbfde7e157347457a10245028f7406e4dbb0c8d",
+    "tree": "d8e5661f22413db43673eca7f16e7e5ade71a652"
+  },
+  "files": {
+    "repository": "rcy-files-plugin",
+    "commit": "6f301c2aa2ab66948950210cd7d78826cd02fcda",
+    "tree": "fb49117ef77b7a2399aeaabeb8eccbf1956f3369"
+  }
+}

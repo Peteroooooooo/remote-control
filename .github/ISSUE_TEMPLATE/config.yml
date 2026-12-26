@@ -2,4 +2,4 @@ blank_issues_enabled: true
 contact_links:
   - name: rcY 使用指南
     url: https://github.com/YChen0317/rcY/blob/main/docs/RCY_MOD_GUIDE.md
-    about: 宿舍 KVM、WSL SSH、文件传输与同步的用法和排查说明
+    about: 键鼠共享 KVM、WSL SSH、文件传输与同步的用法和排查说明
