@@ -131,6 +131,13 @@ fn file_key(info: &BY_HANDLE_FILE_INFORMATION) -> (u64, u64) {
     )
 }
 
+// Clipboard copies also support ordinary hard links. Query the open
+// handle's identity without applying the download directory's link policy.
+#[cfg(all(windows, feature = "desktop"))]
+pub(crate) fn clip_file_key(file: &File) -> Result<(u64, u64)> {
+    Ok(file_key(&file_info(file)?))
+}
+
 pub(super) fn identity(file: &File) -> Result<Identity> {
     let m = file.metadata()?;
     ensure!(m.is_file(), "not a regular file");

@@ -67,6 +67,53 @@ pub struct Entry {
     pub mtime: u64,
 }
 
+/// Files are fetched lazily. Bound the bytes represented by a copy as well
+/// as the serialized list size, on both sides, including older senders.
+pub(crate) fn check_budget(entries: &[Entry], limit: usize) -> Result<()> {
+    let mut remaining = limit as u64;
+    for entry in entries {
+        anyhow::ensure!(!entry.dir || entry.size == 0, "invalid clipboard directory size");
+        remaining = remaining.checked_sub(entry.size).context(
+            crate::i18n::tr("复制的文件总量超过剪贴板限制", "Copied files exceed the clipboard size limit")
+        )?;
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+pub(crate) struct ServedFile {
+    path: PathBuf,
+    // Local only. A path can be replaced while retaining its size and mtime.
+    key: (u64, u64),
+    size: u64,
+    mtime: u64,
+}
+
+#[cfg(unix)]
+fn clip_file_key(meta: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+impl ServedFile {
+    fn reopen(&self, offset: u64) -> Result<(std::fs::File, u64)> {
+        let left = self.size.checked_sub(offset).context("offset exceeds copied file size")?;
+        let mut file = std::fs::File::open(&self.path).with_context(|| self.path.display().to_string())?;
+        let meta = file.metadata()?;
+        #[cfg(windows)]
+        let key = crate::files::clip_file_key(&file)?;
+        #[cfg(unix)]
+        let key = clip_file_key(&meta);
+        anyhow::ensure!(
+            key == self.key && meta.is_file() && meta.len() == self.size
+                && meta.modified().map_or(0, filetime) == self.mtime,
+            "{}", crate::i18n::tr("复制后源文件已变化，请重新复制", "Source changed since copy. Copy it again.")
+        );
+        file.seek(SeekFrom::Start(offset))?;
+        Ok((file, left))
+    }
+}
+
 pub fn describe(entries: &[Entry]) -> String {
     let files = entries.iter().filter(|e| !e.dir).count();
     let bytes: u64 = entries.iter().map(|e| e.size).sum();
@@ -84,10 +131,13 @@ fn name_ok(rel: &str) -> bool {
 
 /// The copied files and folders, with everything in the folders: the list
 /// sent, and where each entry is here. Blocking (the host's runs as its user).
-pub fn scan(roots: &[PathBuf]) -> Result<(Vec<Entry>, Vec<PathBuf>)> {
+pub(crate) fn scan_for_copy(roots: &[PathBuf], limit: usize) -> Result<(Vec<Entry>, Vec<Option<ServedFile>>)> {
     const MAX_DEPTH: usize = 64;
-    let (mut entries, mut paths) = (Vec::new(), Vec::new());
-    fn walk(path: &Path, rel: String, depth: usize, entries: &mut Vec<Entry>, paths: &mut Vec<PathBuf>) -> Result<()> {
+    let (mut entries, mut files) = (Vec::new(), Vec::new());
+    fn walk(
+        path: &Path, rel: String, depth: usize,
+        entries: &mut Vec<Entry>, files: &mut Vec<Option<ServedFile>>,
+    ) -> Result<()> {
         if depth > MAX_DEPTH {
             bail!("{} has a path nested more than {MAX_DEPTH} folders deep", path.display());
         }
@@ -106,10 +156,30 @@ pub fn scan(roots: &[PathBuf]) -> Result<(Vec<Entry>, Vec<PathBuf>)> {
         if depth > 0 && meta.file_type().is_symlink() {
             return Ok(());
         }
-        let mtime = meta.modified().map_or(0, filetime);
         let dir = meta.is_dir();
-        entries.push(Entry { rel: rel.clone(), dir, size: if dir { 0 } else { meta.len() }, mtime });
-        paths.push(path.to_path_buf());
+        #[cfg(unix)]
+        let key = (!dir).then(|| clip_file_key(&meta));
+        #[cfg(windows)]
+        let (meta, key) = if dir {
+            (meta, None)
+        } else {
+            // Query attributes only. Use the same handle for identity, length
+            // and mtime, and release it before scanning the next entry.
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES};
+            let mut options = std::fs::OpenOptions::new();
+            options.access_mode(FILE_READ_ATTRIBUTES.0);
+            if depth > 0 {
+                options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+            }
+            let file = options.open(path).with_context(|| path.display().to_string())?;
+            (file.metadata()?, Some(crate::files::clip_file_key(&file)?))
+        };
+        let mtime = meta.modified().map_or(0, filetime);
+        let size = if dir { 0 } else { meta.len() };
+        entries.push(Entry { rel: rel.clone(), dir, size, mtime });
+        // Preserve advertised indices without serving directories as files.
+        files.push(key.map(|key| ServedFile { path: path.to_path_buf(), key, size, mtime }));
         if dir {
             let mut list: Vec<_> = std::fs::read_dir(path)
                 .with_context(|| path.display().to_string())?
@@ -117,16 +187,17 @@ pub fn scan(roots: &[PathBuf]) -> Result<(Vec<Entry>, Vec<PathBuf>)> {
                 .collect();
             list.sort_by_key(|e| e.file_name());
             for e in list {
-                walk(&e.path(), format!("{rel}/{}", e.file_name().to_string_lossy()), depth + 1, entries, paths)?;
+                walk(&e.path(), format!("{rel}/{}", e.file_name().to_string_lossy()), depth + 1, entries, files)?;
             }
         }
         Ok(())
     }
     for r in roots {
         let name = r.file_name().ok_or_else(|| anyhow!("{} is a whole drive", r.display()))?;
-        walk(r, name.to_string_lossy().into_owned(), 0, &mut entries, &mut paths)?;
+        walk(r, name.to_string_lossy().into_owned(), 0, &mut entries, &mut files)?;
     }
-    Ok((entries, paths))
+    check_budget(&entries, limit)?;
+    Ok((entries, files))
 }
 
 pub fn encode_list(entries: &[Entry]) -> Vec<u8> {
@@ -325,25 +396,23 @@ pub fn dropfiles_paths(b: &[u8]) -> Vec<PathBuf> {
 
 /// Answers one file request whose kind byte was read; `path` finds the file.
 /// The number of bytes sent.
-pub async fn serve(mut send: SendStream, mut recv: RecvStream, path: impl FnOnce(u32, u32) -> Option<PathBuf>, service: bool) -> Result<u64> {
+pub(crate) async fn serve(
+    mut send: SendStream, mut recv: RecvStream,
+    lookup: impl FnOnce(u32, u32) -> Option<ServedFile>, service: bool,
+) -> Result<u64> {
     let mut head = [0u8; 16];
     recv.read_exact(&mut head).await?;
     let seq = u32::from_be_bytes(head[0..4].try_into()?);
     let index = u32::from_be_bytes(head[4..8].try_into()?);
     let offset = u64::from_be_bytes(head[8..16].try_into()?);
-    let opened = match path(seq, index) {
+    let opened = match lookup(seq, index) {
         None => Err(anyhow!("{}", crate::i18n::tr(
             "这份复制的文件已经不在了，请重新复制",
             "The copied files are no longer available; please copy them again",
         ))),
-        Some(p) => tokio::task::spawn_blocking(move || -> Result<(std::fs::File, u64)> {
-            let mut f = crate::term_proc::as_user(service, || std::fs::File::open(&p))?
-                .map_err(|e| anyhow!("{}{}{e}", p.display(), crate::i18n::tr("：", ": ")))?;
-            let len = f.metadata()?.len();
-            f.seek(SeekFrom::Start(offset.min(len)))?;
-            Ok((f, len.saturating_sub(offset)))
-        })
-        .await?,
+        Some(file) => tokio::task::spawn_blocking(move || {
+            crate::term_proc::as_user(service, || file.reopen(offset))?
+        }).await?,
     };
     let (mut file, mut left) = match opened {
         Ok(o) => o,
@@ -642,7 +711,9 @@ impl FileStream {
         let pos = st.pos;
         let n = src.rt.block_on(async {
             if st.open.is_none() {
-                st.open = Some(tokio::time::timeout(READ_TIMEOUT, open(&src.conn, src.seq, self.index, pos)).await??);
+                let (stream, left) = tokio::time::timeout(READ_TIMEOUT, open(&src.conn, src.seq, self.index, pos)).await??;
+                anyhow::ensure!(left == self.entry.size - pos, "clipboard file size changed since copy");
+                st.open = Some((stream, left));
             }
             let (recv, left) = st.open.as_mut().expect("opened");
             let want = buf.len().min(*left as usize);
@@ -845,18 +916,21 @@ pub struct FilesData {
     cf_desc: u16,
     cf_contents: u16,
     cf_effect: u16,
+    cf_no_sync: u16,
 }
 
 #[cfg(windows)]
-pub fn data_object(src: Arc<Source>, entries: Arc<Vec<Entry>>) -> IDataObject {
-    FilesData {
+pub fn data_object(src: Arc<Source>, entries: Arc<Vec<Entry>>) -> Result<IDataObject> {
+    let cf_no_sync = crate::clipboard::no_sync_format() as u16;
+    anyhow::ensure!(cf_no_sync != 0, "cannot register clipboard origin marker");
+    Ok(FilesData {
         src,
         entries,
         cf_desc: format(CFSTR_FILEDESCRIPTORW),
         cf_contents: format(CFSTR_FILECONTENTS),
         cf_effect: format(CFSTR_PREFERREDDROPEFFECT),
-    }
-    .into()
+        cf_no_sync,
+    }.into())
 }
 
 #[cfg(windows)]
@@ -889,7 +963,7 @@ impl FilesData {
         }
         let (tymed, ok_index) = if f.cfFormat == self.cf_contents {
             (TYMED_ISTREAM, usize::try_from(f.lindex).is_ok_and(|i| self.entries.get(i).is_some_and(|e| !e.dir)))
-        } else if f.cfFormat == self.cf_desc || f.cfFormat == self.cf_effect {
+        } else if f.cfFormat == self.cf_desc || f.cfFormat == self.cf_effect || f.cfFormat == self.cf_no_sync {
             (TYMED_HGLOBAL, true)
         } else {
             return Err(DV_E_FORMATETC);
@@ -924,7 +998,13 @@ impl IDataObject_Impl for FilesData_Impl {
                 pUnkForRelease: std::mem::ManuallyDrop::new(None),
             });
         }
-        let bytes = if f.cfFormat == self.cf_desc { self.descriptors() } else { DROPEFFECT_COPY.0.to_le_bytes().to_vec() };
+        let bytes = if f.cfFormat == self.cf_desc {
+            self.descriptors()
+        } else if f.cfFormat == self.cf_no_sync {
+            vec![1]
+        } else {
+            DROPEFFECT_COPY.0.to_le_bytes().to_vec()
+        };
         Ok(STGMEDIUM {
             tymed: TYMED_HGLOBAL.0 as u32,
             u: STGMEDIUM_0 { hGlobal: global(&bytes)? },
@@ -966,6 +1046,7 @@ impl IDataObject_Impl for FilesData_Impl {
             formatetc(self.cf_desc, -1, TYMED_HGLOBAL),
             formatetc(self.cf_contents, -1, TYMED_ISTREAM),
             formatetc(self.cf_effect, -1, TYMED_HGLOBAL),
+            formatetc(self.cf_no_sync, -1, TYMED_HGLOBAL),
         ];
         unsafe { SHCreateStdEnumFmtEtc(&list) }
     }
@@ -986,6 +1067,67 @@ impl IDataObject_Impl for FilesData_Impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copied_files_budget_counts_the_batch_even_with_a_tiny_legacy_list() -> Result<()> {
+        let file = |name: &str, size| Entry { rel: name.into(), dir: false, size, mtime: 0 };
+        let entries = [file("a", 750_000), file("b", 298_576)];
+        let list = encode_list(&entries);
+        assert!(list.len() < 1024);
+        let decoded = decode_list(&list)?;
+        check_budget(&decoded, 1 << 20)?;
+        assert!(check_budget(&decoded, (1 << 20) - 1).is_err());
+        assert!(check_budget(&[file("a", 1), file("b", u64::MAX)], usize::MAX).is_err());
+        assert!(check_budget(&[Entry { dir: true, ..file("a", 1) }], 1024).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_reads_reject_replacement_even_with_matching_size_and_mtime() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("rc-clip-id-{:x}", getrandom::u64().unwrap()));
+        std::fs::create_dir(&root)?;
+        let source = root.join("example");
+        let original = root.join("original");
+        std::fs::write(&source, b"old")?;
+        let modified = source.metadata()?.modified()?;
+        let (_, files) = scan_for_copy(std::slice::from_ref(&source), 3)?;
+        let copy = files[0].as_ref().unwrap();
+        assert_eq!(copy.reopen(0)?.1, 3);
+        // Keep the original alive so its filesystem identifier cannot be reused.
+        std::fs::rename(&source, &original)?;
+        std::fs::write(&source, b"new")?;
+        std::fs::File::options().write(true).open(&source)?.set_modified(modified)?;
+        let replacement = source.metadata()?;
+        assert_eq!((replacement.len(), filetime(replacement.modified()?)), (copy.size, copy.mtime));
+        assert!(copy.reopen(0).is_err());
+        assert!(copy.reopen(1).is_err());
+        std::fs::remove_file(&source)?;
+        std::fs::rename(&original, &source)?;
+        assert_eq!(copy.reopen(1)?.1, 2);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_file_reads_recheck_size_and_preserve_indices() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("rc-clip-budget-{:x}", getrandom::u64().unwrap()));
+        std::fs::create_dir(&root)?;
+        let source = root.join("example");
+        std::fs::write(&source, b"1234")?;
+        let roots = std::slice::from_ref(&root);
+        assert!(scan_for_copy(roots, 3).is_err());
+        let (_, files) = scan_for_copy(roots, 4)?;
+        assert!(files[0].is_none());
+        let copy = files[1].as_ref().unwrap();
+        assert_eq!(copy.reopen(1)?.1, 3);
+        assert_eq!(copy.reopen(4)?.1, 0);
+        assert!(copy.reopen(5).is_err());
+        std::fs::write(&source, b"12345")?;
+        assert!(copy.reopen(0).is_err());
+        std::fs::remove_file(source)?;
+        std::fs::remove_dir(root)?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn paste_stream_resets_idle_budget_and_rejects_stalls_and_eof() -> Result<()> {
@@ -1034,10 +1176,10 @@ mod tests {
         std::fs::write(root.join("top/b.txt"), b"hello").unwrap();
         std::fs::write(root.join("top/sub/c.bin"), [0u8; 3]).unwrap();
         std::fs::write(root.join("one.txt"), b"1").unwrap();
-        let (entries, paths) = scan(&[root.join("top"), root.join("one.txt")]).unwrap();
+        let (entries, files) = scan_for_copy(&[root.join("top"), root.join("one.txt")], 9).unwrap();
         let rels: Vec<_> = entries.iter().map(|e| (e.rel.as_str(), e.dir, e.size)).collect();
         assert_eq!(rels, vec![("top", true, 0), ("top/b.txt", false, 5), ("top/sub", true, 0), ("top/sub/c.bin", false, 3), ("one.txt", false, 1)]);
-        assert_eq!(paths[3], root.join("top").join("sub").join("c.bin"));
+        assert_eq!(files[3].as_ref().unwrap().path, root.join("top").join("sub").join("c.bin"));
         assert!(entries.iter().all(|e| e.mtime > 116_444_736_000_000_000));
         std::fs::remove_dir_all(&root).unwrap();
     }

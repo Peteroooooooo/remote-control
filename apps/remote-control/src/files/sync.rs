@@ -4,7 +4,7 @@ mod config;
 #[path = "sync_index.rs"]
 mod index;
 
-use super::platform::{Dir, default_dir, identity, modified, resolve, validate};
+use super::platform::{Dir, Identity, default_dir, identity, modified, resolve, validate};
 use crate::i18n::tr;
 use crate::term::{
     client,
@@ -48,6 +48,10 @@ pub struct Args {
     folders: Vec<PathBuf>,
     #[arg(long)]
     watch: bool,
+    #[arg(long, help = tr(
+        "完整扫描时重新计算文件内容哈希，并与接收端逐个核对",
+        "Rehash and compare every file with the receiver on full scans."))]
+    verify: bool,
     #[arg(long, default_value = "", help = tr(
         "单个源目录的远端相对子目录，默认沿用目录名",
         "Remote relative directory for a single source. Defaults to its folder name."))]
@@ -140,6 +144,17 @@ struct Replacement {
 }
 
 impl Replacement {
+    #[cfg(unix)]
+    fn open_parent(path: &Path) -> std::io::Result<File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(not(target_os = "macos"))]
+        let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW;
+        // macOS rejects combining O_NOFOLLOW with O_NOFOLLOW_ANY, which covers every component.
+        #[cfg(target_os = "macos")]
+        let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY;
+        OpenOptions::new().read(true).custom_flags(flags).open(path)
+    }
+
     fn create(dir: &Dir, len: u64) -> Result<Self> {
         ensure!(dir.free()? >= len, "not enough disk space");
         let name = format!(".{:032x}.rcpart", super::nonce()?);
@@ -158,16 +173,8 @@ impl Replacement {
         }
         #[cfg(unix)]
         {
-            use std::os::unix::{
-                fs::OpenOptionsExt,
-                io::{AsRawFd, FromRawFd},
-            };
-            #[cfg(not(target_os = "macos"))]
-            let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW;
-            // macOS rejects combining O_NOFOLLOW with O_NOFOLLOW_ANY, which covers every component.
-            #[cfg(target_os = "macos")]
-            let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY;
-            let parent = OpenOptions::new().read(true).custom_flags(flags).open(&dir.path)?;
+            use std::os::unix::io::{AsRawFd, FromRawFd};
+            let parent = Self::open_parent(&dir.path)?;
             let name = std::ffi::CString::new(name)?;
             // SAFETY: live parent descriptor, NUL-terminated name, exclusive new file.
             let fd = unsafe {
@@ -216,17 +223,31 @@ impl Replacement {
         Ok(())
     }
 
-    fn publish(mut self, dest: &Path, len: u64) -> Result<()> {
-        ensure!(identity(&self.file)?.len == len, "incomplete sync file");
-        self.file.sync_all()?;
+    fn publish(mut self, dest: &Path, replace: bool) -> Result<()> {
         #[cfg(unix)]
         {
-            use std::os::unix::{ffi::OsStrExt, io::AsRawFd};
+            use std::os::unix::{ffi::OsStrExt, fs::MetadataExt, io::AsRawFd};
             let target = std::ffi::CString::new(dest.file_name().unwrap().as_bytes())?;
             let fd = self.parent.as_raw_fd();
             self.check_temp()?;
+            // A pinned directory can itself be moved out of the inbox. For
+            // a new file, a missing or replaced parent also looks like ENOENT.
+            let pinned = self.parent.metadata()?;
+            let current = Self::open_parent(dest.parent().context("missing destination parent")?)
+                .and_then(|parent| parent.metadata());
+            ensure!(current.is_ok_and(|m| m.dev() == pinned.dev() && m.ino() == pinned.ino()),
+                "permanent: {}", tr(
+                    "传输期间目标目录已更改，请确认后再同步",
+                    "Destination directory changed during transfer. Check it before syncing again."
+                ));
             // SAFETY: both names are single components in the same open directory.
-            if unsafe { libc::renameat(fd, self.name.as_ptr(), fd, target.as_ptr()) } != 0 {
+            #[cfg(target_os = "macos")]
+            let result = unsafe {
+                libc::renameatx_np(fd, self.name.as_ptr(), fd, target.as_ptr(), if replace { 0 } else { libc::RENAME_EXCL })
+            };
+            #[cfg(not(target_os = "macos"))]
+            let result = unsafe { libc::renameat(fd, self.name.as_ptr(), fd, target.as_ptr()) };
+            if result != 0 {
                 return Err(std::io::Error::last_os_error().into());
             }
         }
@@ -241,7 +262,7 @@ impl Replacement {
             // Rename the open handle, with the destination ancestors pinned by Dir.
             unsafe {
                 let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-                (*info).Anonymous.ReplaceIfExists = true;
+                (*info).Anonymous.ReplaceIfExists = replace;
                 (*info).FileNameLength = (wide.len() * 2) as u32;
                 std::ptr::copy_nonoverlapping(wide.as_ptr(), (*info).FileName.as_mut_ptr(), wide.len());
                 SetFileInformationByHandle(
@@ -289,7 +310,130 @@ impl Drop for Replacement {
     }
 }
 
+// The async stream owner may disappear while a blocking write is still
+// running. Never let the detached worker publish a revoked transfer.
+struct ReceivePolicy {
+    key: PathBuf,
+    root: String,
+    revision: u64,
+    owner: std::sync::Weak<()>,
+    connection: Option<iroh::endpoint::Connection>,
+    #[cfg(windows)]
+    logon: Option<crate::term_proc::ConsoleLogon>,
+}
+
+impl ReceivePolicy {
+    fn new(key: &Path, cfg: &crate::rcy::Config, owner: &Arc<()>, _service: bool) -> Result<Self> {
+        Ok(Self {
+            key: key.into(),
+            root: cfg.sync_root_dir.clone(),
+            revision: cfg.sync_receive_revision,
+            owner: Arc::downgrade(owner),
+            connection: None,
+            #[cfg(windows)]
+            logon: _service.then(crate::term_proc::console_logon).transpose()?,
+        })
+    }
+
+    fn check_owner(&self) -> Result<()> {
+        ensure!(self.owner.upgrade().is_some(), "sync stream ended");
+        // The node closes the connection synchronously on peer revocation.
+        // Do not wait for the async stream owner to be scheduled and dropped.
+        ensure!(self.connection.as_ref().is_none_or(|c| c.close_reason().is_none()), "sync connection closed");
+        #[cfg(windows)]
+        if let Some(logon) = self.logon {
+            ensure!(logon.active_session(), "console changed during sync");
+        }
+        Ok(())
+    }
+
+    fn as_user<T>(&self, _service: bool, f: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+        #[cfg(windows)]
+        return crate::term_proc::as_sync_user(self.logon, f);
+        #[cfg(not(windows))]
+        crate::term_proc::as_file_user(_service, f)
+    }
+
+    fn check(&self) -> Result<()> {
+        self.check_owner()?;
+        let cfg = crate::rcy::Config::load(&self.key)?;
+        ensure!(cfg.sync_receive, "permanent: {}", tr("目录同步接收已停用", "Folder sync is disabled"));
+        ensure!(
+            cfg.sync_root_dir == self.root && cfg.sync_receive_revision == self.revision,
+            "{}",
+            tr("同步接收设置已更改，请重新核对目录", "Receive settings changed, recheck the folder")
+        );
+        Ok(())
+    }
+
+    async fn read_block(&self, rx: &mut RecvStream) -> Result<Vec<u8>> {
+        // Keep the same frame reader (including its timeout and any partially
+        // consumed header) alive when rechecking a stalled transfer.
+        let frame = read(rx, DATA);
+        tokio::pin!(frame);
+        loop {
+            tokio::select! {
+                data = &mut frame => return data,
+                _ = sleep(Duration::from_secs(1)) => self.check()?,
+            }
+        }
+    }
+
+    fn commit(&self, temp: Replacement, dest: &Path, previous: Option<Identity>) -> Result<()> {
+        // Config::update and save_changes take this same cross-process lock.
+        // Never hold it during transfer, hashing, or the potentially slow fsync.
+        crate::store::with_file_lock(&crate::rcy::Config::path(&self.key), || {
+            self.check()?;
+            // Check the path, not just the old handle. A rename can replace a
+            // file without modifying that handle. Drop read handles before the
+            // Windows rename, which needs exclusive delete access.
+            let current = open_existing(dest)?.map(|(_, stamp)| stamp);
+            ensure!(current == previous, "permanent: {}", tr(
+                "传输期间目标文件已更改，请确认后再同步",
+                "Destination changed during transfer. Check it before syncing again."
+            ));
+            #[cfg(windows)]
+            if let Some(logon) = self.logon { logon.verify_before_publish()?; }
+            self.check_owner()?;
+            temp.publish(dest, previous.is_some())
+        })
+    }
+}
+
+// Refuse simultaneous writes from different connections instead of retrying
+// a collision as a later, apparently legitimate overwrite.
+static WRITING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+struct WriteReservation(String);
+
+impl WriteReservation {
+    fn acquire(dest: &Path) -> Result<Self> {
+        let path = dest.to_string_lossy().to_lowercase();
+        let mut active = WRITING.lock().unwrap();
+        ensure!(!active.contains(&path), "permanent: {}", tr(
+            "其他同步任务正在写入该文件，请使用独立子目录",
+            "Another sync is writing this file. Select a separate subfolder."
+        ));
+        active.push(path.clone());
+        Ok(Self(path))
+    }
+}
+
+impl Drop for WriteReservation {
+    fn drop(&mut self) {
+        WRITING.lock().unwrap().retain(|path| path != &self.0);
+    }
+}
+
+fn open_existing(dest: &Path) -> Result<Option<(File, Identity)>> {
+    match Dir::source(dest) {
+        Ok(pair) => Ok(Some(pair)),
+        Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == ErrorKind::NotFound) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn receive_file(
+    policy: &ReceivePolicy,
     dest: &Path,
     len: u64,
     hashes: &[[u8; 32]],
@@ -297,21 +441,22 @@ fn receive_file(
     mut receive: impl FnMut() -> Result<Vec<u8>>,
 ) -> Result<()> {
     validate_block_count(len, hashes.len())?;
+    let _write = WriteReservation::acquire(dest)?;
     let (dir, _) = Dir::parent(dest)?;
-    let mut old = match Dir::source(dest) {
-        Ok(pair) => Some(pair),
-        Err(e)
-            if e.downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == ErrorKind::NotFound) =>
-        {
-            None
+    let mut old = open_existing(dest)?;
+    let mut checked = Instant::now();
+    let mut checkpoint = || -> Result<()> {
+        if checked.elapsed() >= Duration::from_secs(1) {
+            policy.check()?;
+            checked = Instant::now();
         }
-        Err(e) => return Err(e),
+        Ok(())
     };
     let mut needed = vec![1; hashes.len()];
     if let Some((file, stamp)) = &mut old {
         let mut buf = vec![0; BLOCK];
         for (i, hash) in hashes.iter().enumerate() {
+            checkpoint()?;
             let chunk = &mut buf[..block_len(len, i)];
             if i as u64 * BLOCK as u64 + chunk.len() as u64 > stamp.len {
                 break;
@@ -321,6 +466,7 @@ fn receive_file(
         }
         ensure!(identity(file)? == *stamp, "destination changed");
         if stamp.len == len && !needed.contains(&1) {
+            policy.check()?;
             return announce(&needed);
         }
     }
@@ -328,6 +474,7 @@ fn receive_file(
     announce(&needed)?;
     let mut buf = vec![0; BLOCK];
     for (i, hash) in hashes.iter().enumerate() {
+        checkpoint()?;
         let size = block_len(len, i);
         let incoming;
         let chunk = if needed[i] == 1 {
@@ -342,10 +489,10 @@ fn receive_file(
         ensure!(chunk.len() == size && digest(chunk) == *hash, "sync block mismatch");
         temp.file.write_all(chunk)?;
     }
-    if let Some((file, stamp)) = old {
-        ensure!(identity(&file)? == stamp, "destination changed");
-    }
-    temp.publish(dest, len)
+    ensure!(identity(&temp.file)?.len == len, "incomplete sync file");
+    policy.check()?;
+    temp.file.sync_all()?;
+    policy.commit(temp, dest, old.map(|(_, stamp)| stamp))
 }
 
 // Hash the effective user-specific path, including the default inbox. The
@@ -395,7 +542,9 @@ async fn denied(tx: &mut SendStream) -> Result<()> {
     send(tx, ERROR, reason.as_bytes()).await
 }
 
-pub async fn serve(mut tx: SendStream, mut rx: RecvStream, service: bool, key: &Path) -> Result<()> {
+pub async fn serve(
+    conn: iroh::endpoint::Connection, mut tx: SendStream, mut rx: RecvStream, service: bool, key: &Path,
+) -> Result<()> {
     // Bound concurrent live streams, not the number of files in their lifetime.
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
     let Ok(_permit) = SLOTS.try_acquire() else {
@@ -405,12 +554,16 @@ pub async fn serve(mut tx: SendStream, mut rx: RecvStream, service: bool, key: &
         );
         return send(&mut tx, ERROR, reason.as_bytes()).await;
     };
-    let mut cfg = crate::rcy::Config::load(key)?;
+    let cfg = crate::rcy::Config::load(key)?;
     if !cfg.sync_receive {
         return denied(&mut tx).await;
     }
+    let owner = Arc::new(());
+    let policy = Arc::new(ReceivePolicy {
+        connection: Some(conn),
+        ..ReceivePolicy::new(key, &cfg, &owner, service)?
+    });
     send(&mut tx, READY, rc_proto::extensions::SYNC_READY).await?;
-    let mut checked_at = Instant::now();
     loop {
         let (kind, data) = match timeout(IDLE, protocol::read_frame(&mut rx)).await {
             Err(_) | Ok(Ok(None)) => return Ok(()),
@@ -424,28 +577,20 @@ pub async fn serve(mut tx: SendStream, mut rx: RecvStream, service: bool, key: &
             return send(&mut tx, DONE, &[]).await;
         }
         ensure!(kind == OPEN && data.len() <= MAX_FRAME, "invalid sync manifest");
-        // Long-lived sessions must notice a revoked receive setting, without
-        // a background timer or opening the settings file for every small file.
-        if checked_at.elapsed() >= Duration::from_secs(1) {
-            cfg = crate::rcy::Config::load(key)?;
-            if !cfg.sync_receive {
-                return denied(&mut tx).await;
-            }
-            checked_at = Instant::now();
-        }
         let request: Request = serde_json::from_slice(&data)?;
         if let Request::Put { len, hashes, .. } = &request {
             validate_block_count(*len, hashes.len())?;
         }
         let rt = tokio::runtime::Handle::current();
-        let receiver = cfg.sync_root_dir.clone();
+        let policy = policy.clone();
         let (out, input, result) = tokio::task::spawn_blocking(move || {
-            let result = crate::term_proc::as_file_user(service, |home| {
+            let result = policy.as_user(service, |home| {
+                policy.check()?;
                 let expected = match &request {
                     Request::Put { receive_root, .. } => *receive_root,
                     Request::List(_) => None,
                 };
-                let root = checked_inbox(home, &receiver, expected)?;
+                let root = checked_inbox(home, &policy.root, expected)?;
                 let _root = Dir::open(&root, true)?;
                 match request {
                     Request::List(rel) => {
@@ -465,11 +610,12 @@ pub async fn serve(mut tx: SendStream, mut rx: RecvStream, service: bool, key: &
                             Dir::open(&folder, true)?;
                         }
                         receive_file(
+                            &policy,
                             &dest,
                             len,
                             &hashes,
                             |needed| rt.block_on(send(&mut tx, DATA, needed)),
-                            || rt.block_on(read(&mut rx, DATA)),
+                            || rt.block_on(policy.read_block(&mut rx)),
                         )?;
                         Ok(Vec::new())
                     }
@@ -485,6 +631,8 @@ pub async fn serve(mut tx: SendStream, mut rx: RecvStream, service: bool, key: &
                 // Unread DATA may remain after a failed write. Retire just this stream.
                 let reason = if retryable(&e) {
                     format!("retry: {e}")
+                } else if e.to_string().starts_with("permanent: ") {
+                    e.to_string()
                 } else {
                     format!("permanent: {e}")
                 };
@@ -708,6 +856,7 @@ impl Folder {
         };
         let mut walk: Vec<(PathBuf, usize)> = Vec::new();
         // A rule at the source root needs the normal full walk for this folder only.
+        let notified = changes.is_some();
         let changes = changes.filter(|paths| paths.get(&self.root) != Some(&true));
         if let Some(changes) = changes {
             for (path, subtree) in changes {
@@ -821,10 +970,24 @@ impl Folder {
                 if changes.is_none() {
                     seen.insert(rel.clone());
                 }
-                let cached = match self.index.lookup(&rel, stamp.len(), modified(&stamp)?) {
-                    Some((_, true)) if !force => return Ok(()),
-                    Some((meta, _)) => Some(meta.clone()),
-                    None => None,
+                // A notification is stronger evidence than a timestamp. Editors
+                // can preserve mtime or issue two same-sized writes in one tick.
+                // Manual verification always rehashes, even with a warm index.
+                let cached = if force {
+                    None
+                } else {
+                    match self.index.lookup(&rel, stamp.len(), modified(&stamp)?) {
+                        Some((meta, confirmed)) if notified => {
+                            let fresh = prepare(&src, u64::from(args.max_file_mib) * MIB)?;
+                            if confirmed && meta == &fresh {
+                                return Ok(());
+                            }
+                            Some(fresh)
+                        }
+                        Some((_, true)) => return Ok(()),
+                        Some((meta, false)) => Some(meta.clone()),
+                        None => None,
+                    }
                 };
                 batch.jobs.push(Job {
                     folder,
@@ -835,7 +998,7 @@ impl Folder {
                 Ok(())
             })();
             if let Err(e) = result {
-                if e.is::<std::io::Error>() && retryable(&e) {
+                if e.is::<SourceChanged>() || (e.is::<std::io::Error>() && retryable(&e)) {
                     batch.retry.insert(src.clone(), false);
                 }
                 batch.error(format!("{}: {e:#}", src.display()));
@@ -1296,12 +1459,31 @@ struct Source<'a> {
     node: client::NodeQuery,
 }
 
-fn bind_receive_root(folders: &mut [Folder], root: Option<[u8; 32]>, changes: &mut Option<Changes>) {
+fn resume_scan(changes: &mut Option<Changes>, force: &mut bool, extra: Changes, limit: usize) {
+    // A failed connection has not scanned the dequeued paths yet. Preserve
+    // them across retries so an unchanged timestamp cannot mask an edit.
+    if let Some(pending) = changes {
+        merge_changes(pending, extra);
+        if pending.len() > limit {
+            *changes = None;
+            *force = true;
+        }
+    } else if !extra.is_empty() {
+        // A full scan was already pending when a new edit woke the watch.
+        *force = true;
+    }
+}
+
+fn bind_receive_root(
+    folders: &mut [Folder], root: Option<[u8; 32]>, changes: &mut Option<Changes>, force: &mut bool,
+) {
     for folder in folders {
         // An edit in one file, or a probe with no local changes, must reconcile
         // the entire tree when previous confirmations refer to another inbox.
         if folder.index.bind_root(root) {
-            *changes = None;
+            // An inbox switch invalidates confirmations but retains cached
+            // hashes. Never discard a stronger, explicit edit notification.
+            *force |= changes.take().is_some_and(|paths| !paths.is_empty());
         }
     }
 }
@@ -1375,7 +1557,7 @@ async fn drive(
     let interval = Duration::from_secs(args.scan_interval_secs.into());
     let mut deadline = Instant::now() + interval;
     let mut changes = None;
-    let mut force = !args.watch && !task.is_empty();
+    let mut force = args.verify;
     loop {
         // Check *before* collect: a warm index can otherwise suppress every
         // job, leaving no transport on which to discover a changed root.
@@ -1390,20 +1572,27 @@ async fn drive(
                     return Err(e);
                 }
                 let transient = retryable(&e);
-                tokio::select! {
-                    _ = control.now.notified() => force = true,
+                let extra = tokio::select! {
+                    _ = control.now.notified() => {
+                        changes = None;
+                        force = true;
+                        continue;
+                    }
                     _ = events.ready.notified(), if !transient => {
                         sleep(DEBOUNCE).await;
-                        events.take();
+                        events.take()
                     }
-                    _ = sleep(backoff), if transient => backoff = (backoff * 2).min(IO_WAIT),
-                }
-                changes = None;
+                    _ = sleep(backoff), if transient => {
+                        backoff = (backoff * 2).min(IO_WAIT);
+                        Changes::new()
+                    }
+                };
+                resume_scan(&mut changes, &mut force, extra, args.max_files as usize);
                 continue;
             }
         };
         let root = session.receive_root;
-        bind_receive_root(folders, root, &mut changes);
+        bind_receive_root(folders, root, &mut changes, &mut force);
         let full = changes.is_none();
         let mut scan = std::mem::take(folders);
         let scan_args = args.clone();
@@ -1489,7 +1678,10 @@ async fn drive(
                 changes = None;
                 force = true;
             }
-            _ = sleep_until(deadline), if !interval.is_zero() => changes = None,
+            _ = sleep_until(deadline), if !interval.is_zero() => {
+                changes = None;
+                force = args.verify;
+            }
             // Enabled watches only. An empty delta checks the receiver without
             // walking local directories or rehashing unchanged files.
             _ = sleep(ROOT_CHECK), if root.is_some() => changes = Some(Changes::new()),
@@ -1561,7 +1753,7 @@ impl Supervisor {
             crate::log!("rcy-sync.json: {e:#}");
             Vec::new()
         });
-        let next: Vec<_> = tasks.into_iter().filter(|task| task.enabled).collect();
+        let next: Vec<_> = tasks.into_iter().filter(config::Task::autostart).collect();
         // Re-read the saved plan on every retry. Stop, removal and edits must
         // cancel stale deadlines, even if no worker ever started.
         self.retries.retain(|_, retry| !restart && next.contains(&retry.task));
@@ -1870,13 +2062,15 @@ impl TaskPanel {
             Action::Watch(i) => {
                 tasks[i].validate()?;
                 tasks[i].enabled = true;
+                tasks[i].resume_on_startup = true;
                 config::save(&config::path(&self.key), &tasks)?;
                 crate::rcy::manager::reload();
             }
             Action::Stop(i) => {
                 tasks[i].enabled = false;
+                tasks[i].resume_on_startup = false;
                 config::save(&config::path(&self.key), &tasks)?;
-                if !self.tasks[i].enabled {
+                if !self.tasks[i].autostart() {
                     task_control(&tasks[i].id).stop.notify_one();
                 }
                 crate::rcy::manager::reload();
@@ -1886,7 +2080,7 @@ impl TaskPanel {
                 let mut status = control.status.lock().unwrap();
                 if status.running {
                     control.now.notify_one();
-                } else if tasks[i].enabled {
+                } else if tasks[i].autostart() {
                     // Retry the enabled watch, not a one-shot job that exits.
                     status.retry_now = true;
                     drop(status);
@@ -1946,8 +2140,8 @@ impl TaskPanel {
             return;
         }
         ui.weak(tr(
-            "单向推送到远端的 Sync 目录。启用的监听在大厅启动时自动恢复，删除不会同步。",
-            "One-way push to the remote Sync folder. Enabled tasks resume on lobby startup. Deletions stay local.",
+            "单向推送会覆盖同路径文件，删除不会同步。不同设备请使用不同的远端子目录。启动监听后会随大厅自动恢复。",
+            "One-way sync replaces matching files. Deletions stay local. Use distinct remote subfolders per device. Watches resume on startup.",
         ));
         let mut action = None;
         for (i, task) in self.tasks.iter().enumerate() {
@@ -1973,8 +2167,14 @@ impl TaskPanel {
                         tr("扫描间隔", "Scan interval"), task.scan_interval_secs,
                         tr("排除", "Exclude"), task.excludes.join(", ")
                     ));
+                    if task.enabled && !task.resume_on_startup {
+                        ui.colored_label(ui.visuals().warn_fg_color, tr(
+                            "旧版监听已暂停。请核对目标目录，点击「启动监听」后才会自动恢复。",
+                            "Legacy watch paused. Check the destination and choose Start watching to allow automatic resume.",
+                        ));
+                    }
                     ui.horizontal_wrapped(|ui| {
-                        if status.running || task.enabled {
+                        if status.running || task.autostart() {
                             if ui.button(tr("停止", "Stop")).clicked() { action = Some(Action::Stop(i)); }
                             if status.running {
                                 ui.label(if status.watching {
@@ -1994,7 +2194,7 @@ impl TaskPanel {
                         if ui.add_enabled(!status.running || status.watching, egui::Button::new(tr("立即同步", "Sync now"))).clicked() {
                             action = Some(Action::Once(i));
                         }
-                        ui.add_enabled_ui(!status.running && !task.enabled, |ui| {
+                        ui.add_enabled_ui(!status.running && !task.autostart(), |ui| {
                             if ui.button(tr("编辑", "Edit")).clicked() { action = Some(Action::Edit(i)); }
                             if ui.button(tr("移除", "Remove")).clicked() { action = Some(Action::Remove(i)); }
                         });
@@ -2139,6 +2339,40 @@ mod tests {
         }
     }
 
+    fn receive_policy(profile: &TestDir, dest: &Path, owner: &Arc<()>) -> Result<ReceivePolicy> {
+        let key = profile.0.join("device.key");
+        let cfg = crate::rcy::Config::update(&key, |cfg| {
+            cfg.sync_receive = true;
+            cfg.sync_root_dir = dest.to_str().unwrap().into();
+        })?;
+        ReceivePolicy::new(&key, &cfg, owner, false)
+    }
+
+    #[test]
+    fn legacy_enabled_task_requires_explicit_resume_before_startup() -> Result<()> {
+        let _test = SCENE_TEST.lock().unwrap();
+        let profile = TestDir::new()?;
+        let source = TestDir::new()?;
+        let key = profile.0.join("device.key");
+        let path = config::path(&key);
+        let legacy = serde_json::json!([{
+            "id": "legacy", "device": "peer", "enabled": true, "local_dir": source.0,
+        }]);
+        fs::write(&path, serde_json::to_vec(&legacy)?)?;
+        let mut supervisor = Supervisor::default();
+        let node: client::NodeQuery = Arc::new(|_| Ok(String::new()));
+        supervisor.reload(&key, node.clone());
+        assert!(supervisor.planned.is_empty() && supervisor.retries.is_empty());
+        let mut panel = TaskPanel::load(&key);
+        assert!(panel.tasks[0].enabled && !panel.tasks[0].autostart());
+        panel.apply(Action::Watch(0), egui::Context::default(), node.clone())?;
+        assert!(config::load(&path)?[0].autostart());
+        panel.apply(Action::Stop(0), egui::Context::default(), node)?;
+        assert!(!config::load(&path)?[0].autostart());
+        TASKS.lock().unwrap().retain(|(id, _)| id != "legacy");
+        Ok(())
+    }
+
     #[test]
     fn supervisor_restores_only_enabled_tasks_and_stop_persists() -> Result<()> {
         let _test = SCENE_TEST.lock().unwrap();
@@ -2158,6 +2392,7 @@ mod tests {
         assert!(supervisor.planned.is_empty());
         let stamp = TaskPanel::stamp(&key);
         task.enabled = true;
+        task.resume_on_startup = true;
         config::save(&config::path(&key), &[task])?;
         assert_ne!(stamp, TaskPanel::stamp(&key));
         supervisor.reload(&key, node.clone());
@@ -2185,6 +2420,7 @@ mod tests {
         let mut task = config::Task {
             id: "offline-drive".into(),
             enabled: true,
+            resume_on_startup: true,
             device: "peer".into(),
             local_dir: profile.0.join("removable"),
             ..Default::default()
@@ -2315,8 +2551,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn changed_inbox_replays_an_unchanged_file_without_a_local_event() -> Result<()> {
+    async fn loopback() -> Result<(Peer, iroh::Endpoint, iroh::endpoint::Connection)> {
         use crate::term::protocol::ALPN;
         use iroh::{Endpoint, RelayMode, endpoint::presets::Minimal};
         let bind = || {
@@ -2331,7 +2566,81 @@ mod tests {
         let (ep, host) = tokio::try_join!(bind(), bind())?;
         let addr = iroh::EndpointAddr::new(host.id()).with_ip_addr(host.bound_sockets()[0]);
         let (conn, incoming) = tokio::join!(ep.connect(addr, ALPN), async { host.accept().await.unwrap().await });
-        let incoming = incoming?;
+        let peer = Peer {
+            ep,
+            conn: conn?,
+            idle: Mutex::new(Vec::new()),
+            receive_root: None,
+        };
+        Ok((peer, host, incoming?))
+    }
+
+    #[tokio::test]
+    async fn peer_revocation_prevents_publish_even_before_owner_is_dropped() -> Result<()> {
+        let (_peer, _host, incoming) = loopback().await?;
+        let dir = TestDir::new()?;
+        let profile = TestDir::new()?;
+        let owner = Arc::new(());
+        let mut policy = receive_policy(&profile, &dir.0, &owner)?;
+        policy.connection = Some(incoming.clone());
+        let path = dir.0.join("file");
+        fs::write(&path, b"old")?;
+        let result = receive_file(&policy, &path, 3, &[digest(b"new")], |_| Ok(()), || {
+            incoming.close(crate::net::CLOSE_DENIED.into(), b"revoked");
+            Ok(b"new".to_vec())
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path)?, b"old");
+        assert_eq!(fs::read_dir(&dir.0)?.count(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disabled_receiver_aborts_a_stalled_block_before_timeout() -> Result<()> {
+        let (peer, _host, incoming) = loopback().await?;
+        let profile = TestDir::new()?;
+        let key = profile.0.join("device.key");
+        let root = TestDir::new()?;
+        let dir = root.0.join("test");
+        fs::create_dir(&dir)?;
+        let path = dir.join("report.txt");
+        fs::write(&path, b"old")?;
+        crate::rcy::Config::update(&key, |cfg| {
+            cfg.sync_receive = true;
+            cfg.sync_root_dir = root.0.to_str().unwrap().into();
+        })?;
+        let server = async {
+            let (tx, mut rx) = incoming.accept_bi().await?;
+            assert_eq!(Open::decode(&read(&mut rx, OPEN).await?)?.what, What::FileSync);
+            serve(incoming.clone(), tx, rx, false, &key).await
+        };
+        let sender = async {
+            let mut wire = peer.stream().await?;
+            let request = Request::Put {
+                path: "test/report.txt".into(),
+                len: 3,
+                hashes: vec![digest(b"new")],
+                receive_root: None, // Legacy sender without the root extension.
+            };
+            send(&mut wire.tx, OPEN, &serde_json::to_vec(&request)?).await?;
+            assert_eq!(read(&mut wire.rx, DATA).await?, [1]);
+            // Leave a partial frame on the wire. Revocation must not wait for
+            // the remaining data or the much longer stream I/O timeout.
+            wire.tx.write_all(&[DATA, 0, 0, 0, 3, b'n']).await?;
+            crate::rcy::Config::update(&key, |cfg| cfg.sync_receive = false)?;
+            let error = read(&mut wire.rx, DONE).await.unwrap_err();
+            assert!(!retryable(&error));
+            anyhow::Ok(())
+        };
+        timeout(Duration::from_secs(10), async { tokio::try_join!(server, sender) }).await??;
+        assert_eq!(fs::read(&path)?, b"old");
+        assert_eq!(fs::read_dir(&dir)?.count(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn changed_inbox_replays_an_unchanged_file_without_a_local_event() -> Result<()> {
+        let (mut peer, _host, incoming) = loopback().await?;
         let profile = TestDir::new()?;
         let key = profile.0.join("device.key");
         let source = TestDir::new()?;
@@ -2340,18 +2649,12 @@ mod tests {
         let mut folders = [folder];
         let first = TestDir::new()?;
         let second = TestDir::new()?;
-        let mut peer = Peer {
-            ep,
-            conn: conn?,
-            idle: Mutex::new(Vec::new()),
-            receive_root: None,
-        };
         let server = async {
             // Probe, first put (reused for the second probe), second put.
             for _ in 0..3 {
                 let (tx, mut rx) = incoming.accept_bi().await?;
                 assert_eq!(Open::decode(&read(&mut rx, OPEN).await?)?.what, What::FileSync);
-                serve(tx, rx, false, &key).await?;
+                serve(incoming.clone(), tx, rx, false, &key).await?;
             }
             anyhow::Ok(())
         };
@@ -2367,8 +2670,10 @@ mod tests {
                 peer.probe_root().await?;
                 assert_eq!(peer.receive_root, Some(root_id(target)));
                 let mut changes = Some(Changes::new());
-                bind_receive_root(&mut folders, peer.receive_root, &mut changes);
+                let mut force = false;
+                bind_receive_root(&mut folders, peer.receive_root, &mut changes, &mut force);
                 assert!(changes.is_none());
+                assert!(!force);
                 let mut batch = Batch::default();
                 folders[0].collect(0, &args, changes.as_ref(), false, &mut batch);
                 assert_eq!(batch.jobs.len(), 1);
@@ -2458,10 +2763,14 @@ mod tests {
             }
         }
         let dir = TestDir::new()?;
+        let profile = TestDir::new()?;
+        let owner = Arc::new(());
+        let policy = receive_policy(&profile, &dir.0, &owner)?;
         let path = dir.0.join("big.bin");
         let len = 3 * BLOCK + 17;
         let mut hashes = hash_blocks(&mut Blocks { remaining: len }, len as u64)?;
         receive_file(
+            &policy,
             &path,
             len as u64,
             &hashes,
@@ -2481,6 +2790,7 @@ mod tests {
         hashes[1] = digest(&vec![8; BLOCK]);
         let mut sent = 0;
         receive_file(
+            &policy,
             &path,
             len as u64,
             &hashes,
@@ -2496,6 +2806,7 @@ mod tests {
         assert_eq!(sent, 1);
         assert_eq!(hash_blocks(&mut File::open(&path)?, len as u64)?, hashes);
         receive_file(
+            &policy,
             &path,
             len as u64,
             &hashes,
@@ -2510,14 +2821,188 @@ mod tests {
     }
 
     #[test]
+    fn receiver_revocation_directory_switch_and_cancel_preserve_original() -> Result<()> {
+        for change in ["off", "off-on", "move", "move-back", "cancel", "other"] {
+            let dir = TestDir::new()?;
+            let profile = TestDir::new()?;
+            let mut owner = Some(Arc::new(()));
+            let policy = receive_policy(&profile, &dir.0, owner.as_ref().unwrap())?;
+            let path = dir.0.join("file");
+            fs::write(&path, b"old")?;
+            let result = receive_file(&policy, &path, 3, &[digest(b"new")], |_| Ok(()), || {
+                match change {
+                    "off" | "off-on" => {
+                        crate::rcy::Config::update(&policy.key, |cfg| cfg.sync_receive = false)?;
+                        if change == "off-on" {
+                            crate::rcy::Config::update(&policy.key, |cfg| cfg.sync_receive = true)?;
+                        }
+                    }
+                    "move" | "move-back" => {
+                        crate::rcy::Config::update(&policy.key, |cfg| cfg.sync_root_dir.clear())?;
+                        if change == "move-back" {
+                            crate::rcy::Config::update(&policy.key, |cfg| cfg.sync_root_dir = policy.root.clone())?;
+                        }
+                    }
+                    "cancel" => { owner.take(); }
+                    _ => { crate::rcy::Config::update(&policy.key, |cfg| cfg.clipboard_mib = 10)?; }
+                }
+                Ok(b"new".to_vec())
+            });
+            assert_eq!(result.is_ok(), change == "other", "{change}: {result:?}");
+            assert_eq!(fs::read(&path)?, if change == "other" { b"new" } else { b"old" });
+            assert_eq!(fs::read_dir(&dir.0)?.count(), 1, "{change}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn commit_rechecks_policy_and_destination_after_flush() -> Result<()> {
+        let dir = TestDir::new()?;
+        let profile = TestDir::new()?;
+        let owner = Arc::new(());
+        let path = dir.0.join("file");
+        let parent = Dir::open(&dir.0, false)?;
+        let policy = receive_policy(&profile, &dir.0, &owner)?;
+        let staged = Replacement::create(&parent, 0)?;
+        staged.file.sync_all()?;
+        crate::rcy::Config::update(&policy.key, |cfg| cfg.sync_receive = false)?;
+        assert!(policy.commit(staged, &path, None).is_err());
+        assert!(!path.exists());
+        let policy = receive_policy(&profile, &dir.0, &owner)?;
+        for exists in [false, true] {
+            let previous = open_existing(&path)?.map(|(_, stamp)| stamp);
+            assert_eq!(previous.is_some(), exists);
+            let staged = Replacement::create(&parent, 0)?;
+            staged.file.sync_all()?;
+            let local: &[u8] = if exists { b"replaced" } else { b"new" };
+            fs::write(&path, local)?;
+            let error = policy.commit(staged, &path, previous).unwrap_err();
+            assert!(!retryable(&error));
+            assert_eq!(fs::read(&path)?, local);
+            assert_eq!(fs::read_dir(&dir.0)?.count(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn moved_destination_parent_never_receives_staged_file() -> Result<()> {
+        for recreate in [false, true] {
+            let dir = TestDir::new()?;
+            let profile = TestDir::new()?;
+            let owner = Arc::new(());
+            let inbox = dir.0.join("inbox");
+            let parent = inbox.join("sub");
+            let moved = dir.0.join("outside");
+            fs::create_dir_all(&parent)?;
+            let policy = receive_policy(&profile, &inbox, &owner)?;
+            let path = parent.join("new.txt");
+            let error = receive_file(&policy, &path, 3, &[digest(b"new")], |_| Ok(()), || {
+                fs::rename(&parent, &moved)?;
+                if recreate { fs::create_dir(&parent)?; }
+                Ok(b"new".to_vec())
+            }).unwrap_err();
+            assert!(!retryable(&error), "{error}");
+            assert!(!path.exists());
+            // Even after a rename, cleanup must use the original directory.
+            assert_eq!(fs::read_dir(&moved)?.count(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn competing_receivers_cannot_publish_to_the_same_path() -> Result<()> {
+        let dir = TestDir::new()?;
+        let profile = TestDir::new()?;
+        let owner = Arc::new(());
+        let policy = receive_policy(&profile, &dir.0, &owner)?;
+        let path = dir.0.join("file");
+        receive_file(&policy, &path, 3, &[digest(b"one")], |_| Ok(()), || {
+            let conflict = receive_file(&policy, &path, 0, &[], |_| Ok(()), || unreachable!()).unwrap_err();
+            assert!(!retryable(&conflict));
+            assert!(WriteReservation::acquire(&dir.0.join("FILE")).is_err());
+            assert!(WriteReservation::acquire(&dir.0.join("other")).is_ok());
+            Ok(b"one".to_vec())
+        })?;
+        assert_eq!(fs::read(&path)?, b"one");
+        assert!(WriteReservation::acquire(&path).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn verification_and_notifications_detect_preserved_size_and_mtime() -> Result<()> {
+        let dir = TestDir::new()?;
+        let (mut folder, args) = test_folder(&dir.0)?;
+        let src = dir.0.join("file");
+        fs::write(&src, b"old")?;
+        let modified = src.metadata()?.modified()?;
+        let before = prepare(&src, MAX_BYTES)?;
+        folder.index.record(folder.relative(&src)?, before.clone(), true);
+        fs::write(&src, b"new")?;
+        File::options().write(true).open(&src)?.set_modified(modified)?;
+        let after = prepare(&src, MAX_BYTES)?;
+        assert_eq!((before.len, before.mtime_ms), (after.len, after.mtime_ms));
+        assert_ne!(before.block_hashes, after.block_hashes);
+        let mut manual = Batch::default();
+        folder.collect(0, &args, None, true, &mut manual);
+        assert!(args.verify);
+        assert_eq!(manual.jobs.len(), 1);
+        assert!(manual.jobs[0].cached.is_none());
+        let mut events = Batch::default();
+        folder.collect(0, &args, Some(&Changes::from([(src, false)])), false, &mut events);
+        assert_eq!(events.jobs.len(), 1);
+        assert_eq!(events.jobs[0].cached.as_ref(), Some(&after));
+        Ok(())
+    }
+
+    #[test]
+    fn reconnect_preserves_notifications_for_same_size_same_time_edits() -> Result<()> {
+        let dir = TestDir::new()?;
+        let (mut folder, mut args) = test_folder(&dir.0)?;
+        args.watch = true;
+        args.verify = false;
+        let first = dir.0.join("first");
+        let second = dir.0.join("second");
+        for path in [&first, &second] {
+            fs::write(path, b"old")?;
+            let time = path.metadata()?.modified()?;
+            folder.index.record(folder.relative(path)?, prepare(path, MAX_BYTES)?, true);
+            fs::write(path, b"new")?;
+            File::options().write(true).open(path)?.set_modified(time)?;
+        }
+        let mut force = args.verify;
+        let mut pending = Some(Changes::from([(first, false)]));
+        let limit = args.max_files as usize;
+        // A transient failure, then a new edit waking a rejected session.
+        resume_scan(&mut pending, &mut force, Changes::new(), limit);
+        resume_scan(&mut pending, &mut force, Changes::from([(second, false)]), limit);
+        let mut batch = Batch::default();
+        folder.collect(0, &args, pending.as_ref(), force, &mut batch);
+        assert_eq!((batch.errors, batch.jobs.len()), (0, 2));
+        for job in batch.jobs {
+            assert_eq!(job.cached.unwrap().block_hashes, [digest(b"new")]);
+        }
+        // A full scan must also rehash if it supersedes unprocessed edits.
+        bind_receive_root(&mut [folder], Some([7; 32]), &mut pending, &mut force);
+        assert!(pending.is_none() && force);
+        force = false;
+        resume_scan(&mut pending, &mut force, Changes::from([(dir.0.clone(), true)]), limit);
+        assert!(pending.is_none() && force);
+        Ok(())
+    }
+
+    #[test]
     fn corrupt_block_keeps_original_and_cleans_up_partial_file() -> Result<()> {
         let dir = TestDir::new()?;
+        let profile = TestDir::new()?;
+        let owner = Arc::new(());
+        let policy = receive_policy(&profile, &dir.0, &owner)?;
         let path = dir.0.join("file");
         fs::write(&path, b"old")?;
-        assert!(receive_file(&path, 3, &[digest(b"new")], |_| Ok(()), || Ok(b"bad".to_vec())).is_err());
+        assert!(receive_file(&policy, &path, 3, &[digest(b"new")], |_| Ok(()), || Ok(b"bad".to_vec())).is_err());
         assert_eq!(fs::read(&path)?, b"old");
         assert_eq!(fs::read_dir(&dir.0)?.count(), 1);
-        receive_file(&path, 0, &[], |_| Ok(()), || unreachable!())?;
+        receive_file(&policy, &path, 0, &[], |_| Ok(()), || unreachable!())?;
         assert_eq!(path.metadata()?.len(), 0);
         Ok(())
     }
@@ -2538,6 +3023,8 @@ mod tests {
             (2, 0, 1024)
         );
         assert_eq!(args.exclude, ["*.tmp"]);
+        assert!(!args.verify);
+        assert!(Command::try_parse_from(["sync", "peer", "notes", "--verify"]).unwrap().args.verify);
         for value in ["0", "9"] {
             assert!(Command::try_parse_from(["sync", "peer", "notes", "--concurrency", value]).is_err());
         }
@@ -2558,11 +3045,14 @@ mod tests {
     #[test]
     fn receive_refuses_symlinks_without_touching_the_target() -> Result<()> {
         let dir = TestDir::new()?;
+        let profile = TestDir::new()?;
+        let owner = Arc::new(());
+        let policy = receive_policy(&profile, &dir.0, &owner)?;
         let real = dir.0.join("real");
         let link = dir.0.join("link");
         fs::write(&real, b"safe")?;
         std::os::unix::fs::symlink(&real, &link)?;
-        assert!(receive_file(&link, 0, &[], |_| Ok(()), || unreachable!()).is_err());
+        assert!(receive_file(&policy, &link, 0, &[], |_| Ok(()), || unreachable!()).is_err());
         assert_eq!(fs::read(&real)?, b"safe");
         Ok(())
     }

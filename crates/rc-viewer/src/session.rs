@@ -2559,6 +2559,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn android_v1_hello_matches_upstream_wire() {
+        // Upstream 926b9ca6, rc-viewer::session and rc-proto::proto. Android
+        // used desktop/3, without a display-memory capability or restore list.
+        const WIRE: &[u8] = &[
+            0, 0, 0, 48, 1, 0x21, 0, 9, b'r', b'c', b'd', b'1', b'.', b't', b'e', b's', b't',
+            9, 96, 4, 56, 2, 208, 60, 0, 0, 46, 224, 0, 1, // quality
+            9, 96, 4, 56, 0, 90, 0, 150, 1, // auto spec and mode
+            7, 128, 4, 56, 0, 60, 0, 100, 2, b'd', b'1', 0, 5, // saved spec, ID, read-only, flags
+        ];
+        assert_eq!(ALPN, b"rc/desktop/3");
+        let caps = CAN_HEVC | rc_proto::proto::CAN_RELATIVE_MOUSE;
+        let quality = Quality {
+            fit_w: 2400, fit_h: 1080, short: 720, fps: 60, kbps: 12000, yuv444: false, auto_fps: true,
+        };
+        let vdisplay = VdisplayHello {
+            auto_spec: VdisplaySpec { width: 2400, height: 1080, hz: 90, dpi_percent: 150 },
+            auto_mode: 1,
+            saved_spec: VdisplaySpec { width: 1920, height: 1080, hz: 60, dpi_percent: 100 },
+            last_display_id: "d1".into(),
+            auto_privacy: true, prefer_physical: true, ..Default::default()
+        };
+        let hello = mobile_hello(caps, "rcd1.test".into(), quality, vdisplay.clone(), None);
+        assert_eq!(hello.encode(), WIRE);
+        assert_eq!(Msg::decode(&WIRE[4..]).unwrap(), Msg::Hello {
+            caps, proof: "rcd1.test".into(), quality, vdisplay,
+        });
+    }
+
+    #[test]
+    fn android_v1_read_only_h264_hello_ends_before_optional_flags() {
+        // The 926b9ca6 layout omits zero flags. An attached memory hook
+        // must not extend a read-only connection's hello.
+        const WIRE: &[u8] = &[
+            0, 0, 0, 36, 1, 0x20, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        ];
+        let memory = VdisplayMemoryHook {
+            restore: Arc::new(|| panic!("read-only viewer requested saved displays")),
+            on_event: Arc::new(|_| {}),
+        };
+        let caps = rc_proto::proto::CAN_RELATIVE_MOUSE;
+        let quality = Quality::default();
+        let vdisplay = VdisplayHello { read_only: true, ..Default::default() };
+        let hello = mobile_hello(caps, String::new(), quality, vdisplay.clone(), Some(&memory));
+        assert_eq!(hello.encode(), WIRE);
+        assert_eq!(Msg::decode(&WIRE[4..]).unwrap(), Msg::Hello {
+            caps, proof: String::new(), quality, vdisplay,
+        });
+    }
+
+    #[test]
     fn mobile_memory_requires_a_writable_supported_viewer_and_bounds_the_hello() {
         let spec = VdisplaySpec { width: 2160, height: 1080, hz: 90, dpi_percent: 225 };
         let memory = VdisplayMemoryHook {

@@ -275,6 +275,15 @@ struct St {
     handoff_host: Option<(EndpointId, String, Instant)>,
 }
 
+// A host can close an entire connection on desktop loss or permission changes.
+// Reuse streams only within the same lifetime, including on older hosts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum TermScope {
+    Terminal,
+    Background,
+    DesktopDrop,
+}
+
 struct TermEntry {
     conn: tokio::sync::Mutex<Option<Connection>>,
     usage: Mutex<TermUsage>,
@@ -346,8 +355,8 @@ struct Shared {
     privacy: crate::privacy::PrivacyController,
     /// Local loopback proxy for pooled `rc/term/1` CLI connections (`(addr, token)`).
     term_proxy: Mutex<Option<(SocketAddr, [u8; 32])>>,
-    /// Only membership is globally locked; cold dials serialize per target.
-    term_pool: Mutex<HashMap<EndpointId, Arc<TermEntry>>>,
+    /// Only membership is globally locked. Cold dials serialize per target and scope.
+    term_pool: Mutex<HashMap<(EndpointId, TermScope), Arc<TermEntry>>>,
     /// One additional reference per outbound file dial, held until its connection closes.
     outbound_files: Arc<()>,
 }

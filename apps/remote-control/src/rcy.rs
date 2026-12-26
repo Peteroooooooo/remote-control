@@ -31,6 +31,11 @@ pub struct Config {
     pub wsl_ssh_port: u16,
     pub wsl_idle_shutdown_secs: u32,
     pub wsl_dedicated: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub wsl_host_revision: u64,
+    // Existing tunnels survive idle-policy edits, but not a quick disable/enable.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub wsl_target_revision: u64,
     pub clipboard_mib: usize,
     pub smart_mac_keys: bool,
     pub smart_windows_keys: bool,
@@ -42,6 +47,9 @@ pub struct Config {
     #[serde(default)]
     pub drop_copy_remote_path: bool,
     pub sync_receive: bool,
+    // A transfer admitted before disable / re-enable cannot publish afterwards.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub sync_receive_revision: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sync_root_dir: String,
     pub dorm_ssids: Vec<String>,
@@ -52,6 +60,7 @@ pub struct Config {
     pub kvm_rtt_ms: f64,
 }
 fn is_false(value: &bool) -> bool { !*value }
+fn is_zero(value: &u64) -> bool { *value == 0 }
 
 fn default_drop_dir() -> String {
     "Downloads".into()
@@ -70,6 +79,8 @@ impl Default for Config {
             wsl_ssh_port: 2223,
             wsl_idle_shutdown_secs: 900,
             wsl_dedicated: false,
+            wsl_host_revision: 0,
+            wsl_target_revision: 0,
             clipboard_mib: 64,
             smart_mac_keys: false,
             smart_windows_keys: false,
@@ -81,6 +92,7 @@ impl Default for Config {
             drop_target_dir: default_drop_dir(),
             drop_copy_remote_path: false,
             sync_receive: false,
+            sync_receive_revision: 0,
             sync_root_dir: String::new(),
             kvm_enabled: false,
             kvm_edge: Edge::Right,
@@ -143,11 +155,31 @@ impl Config {
     }
     /// Serialize the read-modify-write with CLI, tray and viewer writers.
     pub(crate) fn update(key: &Path, edit: impl FnOnce(&mut Self)) -> Result<Self> {
+        Self::modify(key, |latest| {
+            let mut next = latest.clone();
+            edit(&mut next);
+            Ok(next)
+        })
+    }
+
+    fn modify(key: &Path, edit: impl FnOnce(&Self) -> Result<Self>) -> Result<Self> {
         crate::store::with_file_lock(&Self::path(key), || {
-            let mut latest = Self::load(key)?;
-            edit(&mut latest);
-            latest.save(key)?;
-            Ok(latest)
+            let latest = Self::load(key)?;
+            let mut next = edit(&latest)?;
+            // Never trust the revision from a stale settings editor. Receivers
+            // take this same cross-process lock for the final atomic rename.
+            let changed = next.sync_receive != latest.sync_receive || next.sync_root_dir != latest.sync_root_dir;
+            next.sync_receive_revision = latest.sync_receive_revision.wrapping_add(u64::from(changed));
+            let target_changed = next.wsl_ssh_enabled != latest.wsl_ssh_enabled
+                || next.wsl_ssh_port != latest.wsl_ssh_port
+                || next.wsl_distro != latest.wsl_distro;
+            next.wsl_target_revision = latest.wsl_target_revision.wrapping_add(u64::from(target_changed));
+            let wsl_changed = target_changed
+                || next.wsl_dedicated != latest.wsl_dedicated
+                || next.wsl_idle_shutdown_secs != latest.wsl_idle_shutdown_secs;
+            next.wsl_host_revision = latest.wsl_host_revision.wrapping_add(u64::from(wsl_changed));
+            next.save(key)?;
+            Ok(next)
         })
     }
 
@@ -166,13 +198,9 @@ impl Config {
         Ok(serde_json::from_value(merged)?)
     }
 
-    #[cfg(win_mac_desktop)]
+    #[cfg(any(test, win_mac_desktop))]
     pub(crate) fn save_changes(&self, key: &Path, original: &Self) -> Result<Self> {
-        crate::store::with_file_lock(&Self::path(key), || {
-            let merged = self.merge(original, &Self::load(key)?)?;
-            merged.save(key)?;
-            Ok(merged)
-        })
+        Self::modify(key, |latest| self.merge(original, latest))
     }
 
     pub(crate) fn save(&self, key: &Path) -> Result<()> {
@@ -365,6 +393,51 @@ fn scene_options_validate_loopback_addresses_and_network_names() -> Result<()> {
     for invalid in ["", "new\nline", &"a".repeat(33)] {
         assert!(Config { dorm_ssids: vec![invalid.into()], ..c.clone() }.validate().is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn wsl_revision_detects_reverted_policy_but_ignores_client_and_sync_changes() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("rcy-wsl-policy-{}", getrandom::u64().unwrap()));
+    let key = dir.join("device.key");
+    let base = Config::load(&key)?;
+    assert!(serde_json::to_value(&base)?.get("wsl_host_revision").is_none());
+    Config::update(&key, |c| c.wsl_ssh_enabled = true)?;
+    Config::update(&key, |c| c.wsl_ssh_enabled = false)?;
+    Config::update(&key, |c| c.wsl_distro = "Debian".into())?;
+    Config::update(&key, |c| c.wsl_ssh_port += 1)?;
+    Config::update(&key, |c| c.wsl_dedicated = true)?;
+    Config::update(&key, |c| c.wsl_idle_shutdown_secs += 10)?;
+    let mut editor = base.clone();
+    editor.wsl_tunnel_enabled = false;
+    editor.sync_receive = true;
+    let saved = editor.save_changes(&key, &base)?;
+    assert_eq!(saved.wsl_host_revision, 6);
+    assert_eq!(saved.wsl_target_revision, 4);
+    assert_eq!(saved.sync_receive_revision, 1);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn sync_receive_revision_survives_reenable_and_stale_editor() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("rcy-policy-{}", getrandom::u64().unwrap()));
+    let key = dir.join("device.key");
+    let base = Config::load(&key)?;
+    assert!(serde_json::to_value(&base)?.get("sync_receive_revision").is_none());
+    let active = Config::update(&key, |c| c.sync_receive = true)?;
+    Config::update(&key, |c| c.sync_receive = false)?;
+    let resumed = Config::update(&key, |c| c.sync_receive = true)?;
+    assert_eq!(resumed.sync_receive_revision, active.sync_receive_revision + 2);
+    let mut editor = active.clone();
+    editor.clipboard_mib += 1;
+    let saved = editor.save_changes(&key, &active)?;
+    assert_eq!(saved.sync_receive_revision, resumed.sync_receive_revision);
+    editor.sync_root_dir = dir.to_string_lossy().into_owned();
+    let moved = editor.save_changes(&key, &active)?;
+    assert_eq!(moved.sync_receive_revision, resumed.sync_receive_revision + 1);
+    assert_eq!(Config::load(&key)?, moved);
+    std::fs::remove_dir_all(dir)?;
     Ok(())
 }
 

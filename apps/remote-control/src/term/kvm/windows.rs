@@ -53,9 +53,35 @@ thread_local! { static PARKED: Cell<Option<Parked>> = const { Cell::new(None) };
 const ENTER: u32 = WM_APP + 1;
 const LEAVE: u32 = WM_APP + 2;
 const RETURN_AT: u32 = WM_APP + 3;
+const RECHECK_DRAG: u32 = WM_APP + 4;
+thread_local! { static RECHECK_POSTED: Cell<bool> = const { Cell::new(false) }; }
+
+// A button-up on a different desktop (e.g. UAC) can bypass the hook.
+// Reconcile on the message thread. Never turn a blocked drag into a warp.
+pub(super) fn recheck_after_drag() {
+    if on_hook_thread() && !RECHECK_POSTED.get() {
+        let posted = unsafe { PostThreadMessageW(GetCurrentThreadId(), RECHECK_DRAG, WPARAM(0), LPARAM(0)) };
+        RECHECK_POSTED.set(posted.is_ok());
+    }
+}
+
+fn reconcile_drag(c: &mut Capture, held: bool) {
+    if !c.remote && !held { c.local_buttons = 0; }
+}
 
 pub(super) fn on_hook_thread() -> bool {
     !STATE.get().is_null()
+}
+
+// The hook may have been installed in the middle of a drag. Check the
+// actual buttons on the message thread, outside the low-level callback.
+fn button_held() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
+    };
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+        .iter()
+        .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) < 0 })
 }
 
 pub(super) fn post_cursor(request: &Handoff) -> Result<()> {
@@ -258,7 +284,16 @@ pub(super) fn capture(c: &mut Capture, wake: &Wake, _keys: KeyMode) -> Result<()
         while enabled.load(Ordering::Acquire) && GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             if msg.hwnd.0.is_null() {
                 match msg.message {
+                    RECHECK_DRAG => {
+                        RECHECK_POSTED.set(false);
+                        let held = button_held();
+                        reconcile_drag(&mut *STATE.get(), held);
+                    }
                     ENTER => {
+                        if button_held() || (*STATE.get()).pending_entry.is_none() {
+                            (*STATE.get()).pending_entry = None;
+                            continue;
+                        }
                         let result = CursorGuard::enter();
                         cursor = finish_entry(&mut *STATE.get(), result);
                     }
@@ -274,6 +309,7 @@ pub(super) fn capture(c: &mut Capture, wake: &Wake, _keys: KeyMode) -> Result<()
         }
         *wake.0.lock().unwrap() = None;
         STATE.set(std::ptr::null_mut());
+        RECHECK_POSTED.set(false);
         drop(cursor);
         let _ = UnhookWindowsHookEx(pointer);
         let _ = UnhookWindowsHookEx(kb);
@@ -284,6 +320,31 @@ pub(super) fn capture(c: &mut Capture, wake: &Wake, _keys: KeyMode) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missed_local_release_only_allows_the_next_crossing() {
+        let (tx, rx) = input_channel();
+        let (handoff, requests) = mpsc::channel(2);
+        let mut c = Capture::new(tx, handoff, Arc::new(AtomicBool::new(true)), Edge::Right);
+        assert!(!c.event(Msg::MouseButton { button: 0, down: true }));
+        reconcile_drag(&mut c, true);
+        assert!(!c.motion(1, 0, 1, 0));
+        reconcile_drag(&mut c, false);
+        assert!(!c.remote && c.pending_entry.is_none() && requests.is_empty() && rx.rx.is_empty());
+        assert!(c.motion(1, 0, 1, 0));
+    }
+
+    #[test]
+    fn local_press_cancels_a_queued_cursor_warp() {
+        let (tx, rx) = input_channel();
+        let (handoff, requests) = mpsc::channel(2);
+        let mut c = Capture::new(tx, handoff, Arc::new(AtomicBool::new(true)), Edge::Right);
+        c.pending_entry = Some((1, 1));
+        assert!(!c.event(Msg::MouseButton { button: 0, down: true }));
+        assert!(c.pending_entry.is_none());
+        assert!(!c.event(Msg::MouseButton { button: 0, down: false }));
+        assert!(!c.remote && requests.is_empty() && rx.rx.is_empty());
+    }
 
     #[test]
     fn cursor_confinement_refuses_only_one_crossing_without_disabling_capture() {

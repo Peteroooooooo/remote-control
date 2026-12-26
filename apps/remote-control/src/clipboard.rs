@@ -508,23 +508,41 @@ pub(crate) fn set_text(hwnd: HWND, text: String) -> Result<()> {
     replace_clipboard(hwnd, true, || write_text(&text))
 }
 
-fn local_path_format() -> u32 {
+// The viewer and the KVM listener can run in separate processes. Preserve
+// the existing local-upload marker name so older listeners also skip data
+// received from a peer. RegisterClipboardFormatW is shared across processes.
+pub(crate) fn no_sync_format() -> u32 {
     unsafe { RegisterClipboardFormatW(w!("rcY.LocalUploadPath")) }
 }
 
-pub(crate) fn copy_upload_path(hwnd: HWND, text: String) -> Result<()> {
-    let marker = local_path_format();
-    if marker == 0 { bail!("cannot register local path clipboard marker"); }
-    replace_clipboard(hwnd, true, || {
-        write_global(marker, 1, |out| out[0] = 1)?;
-        write_text(&text)
+fn no_sync() -> bool {
+    let marker = no_sync_format();
+    marker == 0 || unsafe { IsClipboardFormatAvailable(marker) }.is_ok()
+}
+
+// Publish the marker first, under the same clipboard lock. A partial
+// write must not leave unmarked remote text or an unmarked bitmap.
+fn write_marked(marker: u32, mark: impl FnOnce(u32) -> Result<()>, write: impl FnOnce() -> Result<()>) -> Result<()> {
+    mark(marker)?;
+    write()
+}
+
+fn replace_without_sync(hwnd: HWND, ui_budget: bool, write: impl FnOnce() -> Result<()>) -> Result<()> {
+    let marker = no_sync_format();
+    if marker == 0 { bail!("cannot register clipboard origin marker"); }
+    replace_clipboard(hwnd, ui_budget, || {
+        write_marked(marker, |format| write_global(format, 1, |out| out[0] = 1), write)
     })
+}
+
+pub(crate) fn copy_upload_path(hwnd: HWND, text: String) -> Result<()> {
+    replace_without_sync(hwnd, true, || write_text(&text))
 }
 
 fn read(hwnd: HWND) -> Result<Option<Content>> {
     open(hwnd)?;
     let r = (|| unsafe {
-        if IsClipboardFormatAvailable(local_path_format()).is_ok() { return Ok(None); }
+        if no_sync() { return Ok(None); }
         if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() {
             let h = GetClipboardData(CF_HDROP.0 as u32).context("no file list")?;
             let (paths, len) = with_global_bytes(h, |b| (clipfiles::dropfiles_paths(b), b.len()))?;
@@ -595,7 +613,7 @@ fn read(hwnd: HWND) -> Result<Option<Content>> {
 pub fn print_copied_files() -> Result<()> {
     open(HWND::default())?;
     let paths = unsafe {
-        let files = if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() {
+        let files = if !no_sync() && IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() {
             GetClipboardData(CF_HDROP.0 as u32).map_err(anyhow::Error::from)
                 .and_then(|h| with_global_bytes(h, clipfiles::dropfiles_paths))
         } else { Ok(Vec::new()) };
@@ -626,36 +644,41 @@ fn user_files() -> Option<Vec<PathBuf>> {
 /// `"PNG"` formats so chat apps (WeChat, QQ, Telegram, etc.) and image editors
 /// paste it cleanly.
 pub fn copy_image(hwnd: HWND, img: &Image) -> Result<()> {
+    publish_image(hwnd, img, false)
+}
+
+fn publish_image(hwnd: HWND, img: &Image, remote: bool) -> Result<()> {
     let png = png_encode(img)?;
     let cf_png = unsafe { RegisterClipboardFormatW(w!("PNG")) };
-    replace_clipboard(hwnd, false, || {
+    let write = || {
         write_dib(img)?;
         if cf_png != 0 && let Err(e) = write_global(cf_png, png.len(), |out| out.copy_from_slice(&png)) {
             log!("clipboard: copied DIB, but could not publish optional PNG: {e:#}");
         }
         Ok(())
-    })
+    };
+    if remote { replace_without_sync(hwnd, false, write) } else { replace_clipboard(hwnd, false, write) }
 }
 
 fn write(hwnd: HWND, c: &Content) -> Result<()> {
     match c {
-        Content::Html(t, html) => replace_clipboard(hwnd, false, || {
+        Content::Html(t, html) => replace_without_sync(hwnd, false, || {
             write_text(t)?;
             let format = html_format();
             anyhow::ensure!(format != 0, crate::i18n::tr("无法注册 HTML 剪贴板格式", "Cannot register HTML clipboard format"));
             let data = crate::rcy::markup::cf_html(html);
             write_global(format, data.len(), |out| out[..data.len()].copy_from_slice(&data))
         }),
-        Content::Rich(t, r) => replace_clipboard(hwnd, false, || {
+        Content::Rich(t, r) => replace_without_sync(hwnd, false, || {
             write_text(t)?;
             let f = rtf_format();
             if f==0 { bail!("cannot register RTF"); }
             write_global(f,r.len()+1,|out| { out[..r.len()].copy_from_slice(r); out[r.len()] = 0; })
         }),
-        Content::Text(t) => replace_clipboard(hwnd, false, || write_text(t)),
-        Content::Image(i) => copy_image(hwnd, i),
+        Content::Text(t) => replace_without_sync(hwnd, false, || write_text(t)),
+        Content::Image(i) => publish_image(hwnd, i, true),
         Content::Remote(r) => {
-            let obj = clipfiles::data_object(r.src.clone(), r.entries.clone());
+            let obj = clipfiles::data_object(r.src.clone(), r.entries.clone())?;
             let mut tries = 0;
             while let Err(e) = unsafe { OleSetClipboard(&obj) } {
                 tries += 1;
@@ -720,7 +743,7 @@ fn on_settled(hwnd: HWND) {
         ts.changed.is_some() && ts.bind_sequence != unsafe { GetClipboardSequenceNumber() }
     )) { return; }
     // Our own write: the other side has it already.
-    if unsafe { GetClipboardOwner() }.is_ok_and(|o| o == hwnd) || holds_ours() {
+    if unsafe { GetClipboardOwner() }.is_ok_and(|o| o == hwnd) || holds_ours() || no_sync() {
         return;
     }
     let content = match read(hwnd).map(|content| {
@@ -848,6 +871,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_origin_is_published_before_payload_and_fails_closed() -> Result<()> {
+        // Register the format independently, as another rcY listener would.
+        // Exercise ordering and failure without replacing the user's clipboard.
+        let listener = unsafe { RegisterClipboardFormatW(w!("rcY.LocalUploadPath")) };
+        assert_ne!(listener, 0);
+        let published = std::cell::Cell::new(0);
+        write_marked(no_sync_format(), |format| {
+            published.set(format);
+            Ok(())
+        }, || {
+            assert_eq!(published.get(), listener);
+            Ok(())
+        })?;
+        assert!(write_marked(no_sync_format(), |_| bail!("busy"), || panic!("unmarked payload")).is_err());
+        Ok(())
+    }
 
     #[test]
     fn rebind_discards_queued_and_late_old_writes_before_touching_clipboard() {

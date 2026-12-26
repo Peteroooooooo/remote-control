@@ -64,6 +64,7 @@ pub(super) struct WtsLockSample {
     pub len: u32,
     pub level: Option<u32>,
     pub flags: Option<i32>,
+    pub logon_time: Option<i64>,
 }
 
 impl WtsLockSample {
@@ -99,6 +100,12 @@ impl LockProbe {
         (id != u32::MAX).then_some(id)
     }
 
+    // A WTS session number can be reused after logoff (including a reboot).
+    pub(super) fn console_logon_time(session: u32) -> Option<i64> {
+        let (_, sample) = Self { expected_session: Some(session) }.sample();
+        sample.logon_time.filter(|t| *t > 0)
+    }
+
     fn sample(&self) -> (Option<u32>, WtsLockSample) {
         let Some(expected) = self.expected_session else {
             return (None, WtsLockSample::default());
@@ -124,8 +131,9 @@ impl LockProbe {
                 if s.len as usize >= size_of::<WTSINFOEXW>() {
                     let info = &*buf.0.cast::<WTSINFOEXW>();
                     s.level = Some(info.Level);
-                    if info.Level == 1 {
+                    if info.Level == 1 && info.Data.WTSInfoExLevel1.SessionId == expected {
                         s.flags = Some(info.Data.WTSInfoExLevel1.SessionFlags);
+                        s.logon_time = Some(info.Data.WTSInfoExLevel1.LogonTime);
                     }
                 }
                 WTSFreeMemory(buf.0.cast());

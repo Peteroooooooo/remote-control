@@ -62,7 +62,8 @@ trap 'exit 1' HUP INT TERM
 app="$tmp/Remote Control.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin" "$app/Contents/MacOS/remote-control"
-sed "s/@VERSION@/$version/g" "$here/Info.plist" > "$app/Contents/Info.plist"
+bash "$here/bundle-info.sh" "$version" > "$app/Contents/Info.plist"
+plutil -lint "$app/Contents/Info.plist"
 printf 'APPL????' > "$app/Contents/PkgInfo"
 
 # The icon: the Windows .ico's largest picture, at every size an .icns has.

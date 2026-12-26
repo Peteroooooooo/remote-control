@@ -310,88 +310,158 @@ pub async fn serve(_: SendStream, _: RecvStream, _: bool, _: &std::path::Path, _
 }
 
 #[cfg(any(windows, test))]
-fn parse_wsl_running_list(bytes: &[u8]) -> Vec<String> {
+fn parse_wsl_running_list(bytes: &[u8]) -> Option<Vec<String>> {
     // WSL_UTF8=1 is inherited from either the user or the service logon.
     let text = if bytes.starts_with(&[0xff, 0xfe]) || bytes.contains(&0) {
+        if bytes.len() % 2 != 0 { return None; }
         let units: Vec<_> = bytes.chunks_exact(2)
             .map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
-        String::from_utf16_lossy(&units)
+        String::from_utf16(&units).ok()?
     } else {
-        String::from_utf8_lossy(bytes).into_owned()
+        std::str::from_utf8(bytes).ok()?.to_owned()
     };
     text
         .trim_start_matches('\u{feff}')
-        .replace('\0', "")
         .lines()
-        .map(str::trim)
+        .map(|line| line.trim_matches(|c: char| c == '\0' || c.is_whitespace()))
         .filter(|line| !line.is_empty())
-        .map(str::to_owned)
+        .map(|line| (!line.chars().any(char::is_control)).then(|| line.to_owned()))
         .collect()
 }
 
-#[cfg(windows)]
-fn wsl_command() -> Result<std::process::Command> {
-    use std::os::windows::process::CommandExt;
-    use windows::Win32::System::Threading::CREATE_NO_WINDOW;
-    let exe = std::path::PathBuf::from(std::env::var_os("SystemRoot").context("SystemRoot missing")?)
-        .join(r"System32\wsl.exe");
-    let mut cmd = std::process::Command::new(exe);
-    cmd.creation_flags(CREATE_NO_WINDOW.0)
-        .stdin(std::process::Stdio::null());
-    Ok(cmd)
+#[cfg(any(windows, test))]
+fn was_stopped(distro: &str, registered: &[u8], running: &[u8]) -> bool {
+    let (Some(all), Some(running)) = (parse_wsl_running_list(registered), parse_wsl_running_list(running))
+        else { return false };
+    all.iter().any(|name| name == distro)
+        && running.iter().all(|name| all.contains(name) && !name.eq_ignore_ascii_case(distro))
+}
+
+// A WSL VM can outlive a single distribution. Match both the kernel boot
+// and PID 1's start time (/proc/1/stat field 22) before retiring a lease.
+#[cfg(any(windows, test))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Instance {
+    boot: String,
+    init_ticks: u64,
+}
+
+#[cfg(any(windows, test))]
+fn instance(output: &[u8]) -> Option<Instance> {
+    let mut lines = std::str::from_utf8(output).ok()?.lines();
+    let boot = lines.next()?;
+    if boot.len() != 36 || !boot.bytes().enumerate().all(|(i, c)| match i {
+        8 | 13 | 18 | 23 => c == b'-',
+        _ => c.is_ascii_hexdigit(),
+    }) { return None; }
+    let (_, fields) = lines.next()?.strip_prefix("1 (")?.rsplit_once(") ")?;
+    let init_ticks = fields.split_ascii_whitespace().nth(19)?.parse().ok()?;
+    if lines.next().is_some() { return None; }
+    Some(Instance { boot: boot.to_owned(), init_ticks })
 }
 
 #[cfg(windows)]
-pub fn activate(distro: &str) -> Result<()> {
-    crate::rcy::validate_distro(distro)?;
-    const START_SSH: &str = "mkdir -p /run/sshd && \
-        (systemctl start ssh 2>/dev/null || systemctl start sshd 2>/dev/null || \
-         service ssh start 2>/dev/null || service sshd start 2>/dev/null || /usr/sbin/sshd) >/dev/null 2>&1";
-    let result = wsl_command()?
-        .args(["-d", distro, "-u", "root", "--exec", "/bin/sh", "-c", START_SSH])
-        .output()
-        .context("launch wsl.exe")?;
-    ensure!(
-        result.status.success(),
-        "unable to start sshd in {distro} ({}): {}",
-        result.status,
-        String::from_utf8_lossy(&result.stderr).trim()
-    );
-    Ok(())
+#[derive(Clone)]
+struct Host {
+    key: std::path::PathBuf,
+    cfg: crate::rcy::Config,
+    logon: Option<crate::term_proc::ConsoleLogon>,
 }
 
 #[cfg(windows)]
-async fn connect_sshd(cfg: &crate::rcy::Config, service: bool) -> Result<tokio::net::TcpStream> {
-    use tokio::net::TcpStream;
-    let addr = (std::net::Ipv4Addr::LOCALHOST, cfg.wsl_ssh_port);
-    match TcpStream::connect(addr).await {
-        Ok(s) => return Ok(s),
-        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => (),
-        Err(e) => return Err(e.into()),
+impl Host {
+    fn new(key: &std::path::Path, service: bool) -> Result<Self> {
+        let cfg = crate::rcy::Config::load(key)?;
+        ensure!(cfg.wsl_ssh_enabled, "WSL SSH disabled");
+        let logon = service.then(crate::term_proc::console_logon).transpose()?;
+        Ok(Self { key: key.to_owned(), cfg, logon })
     }
-    let distro = cfg.wsl_distro.clone();
-    let launch = tokio::task::spawn_blocking(move || {
-        if service {
-            crate::term_proc::self_as_user_checked(&["wsl-activate", &distro], Duration::from_secs(30))
-                .context("start WSL SSH as the signed-in console user")?;
-            Ok(())
-        } else {
-            activate(&distro)
+
+    fn check(&self) -> Result<()> {
+        if let Some(logon) = self.logon {
+            ensure!(crate::term_proc::console_logon()? == logon, "WSL console user changed");
         }
-    });
-    let poll = async {
+        let current = crate::rcy::Config::load(&self.key)?;
+        ensure!(same_reclaim_policy(&self.cfg, &current), "WSL SSH settings changed");
+        Ok(())
+    }
+
+    async fn watch(self) -> Result<()> {
+        // Share a short-lived snapshot across multiplexed SSH streams. Read
+        // the actual settings even on filesystems with coarse timestamps.
+        static RECENT: std::sync::Mutex<Option<(std::time::Instant, Host)>> = std::sync::Mutex::new(None);
+        let host = Arc::new(self);
         loop {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            if let Ok(socket) = TcpStream::connect(addr).await {
-                return Ok(socket);
-            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let host = host.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut recent = RECENT.lock().unwrap();
+                if !recent.as_ref().is_some_and(|(time, h)| {
+                    time.elapsed() < Duration::from_millis(500)
+                        && h.key == host.key && h.logon.is_some() == host.logon.is_some()
+                }) {
+                    *recent = Some((std::time::Instant::now(), Host::new(&host.key, host.logon.is_some())?));
+                }
+                let current = &recent.as_ref().unwrap().1;
+                ensure!(host.logon == current.logon && same_ssh_target(&host.cfg, &current.cfg),
+                    "WSL SSH authorization or endpoint changed");
+                anyhow::Ok(())
+            }).await??;
         }
-    };
-    tokio::pin!(poll);
-    tokio::select! {
-        biased;
-        result = launch => { result??; poll.await }
-        socket = &mut poll => socket,
+    }
+
+    fn wsl(&self, args: &[&str]) -> Result<Vec<u8>> {
+        crate::term_proc::wsl_checked(self.logon, args)
+    }
+
+    fn activate(&self) -> Result<Option<Instance>> {
+        let distro = &self.cfg.wsl_distro;
+        // A refused TCP connection says nothing about the distribution's
+        // previous state. Inconclusive probes allow SSH, never termination.
+        let cold = self.cfg.wsl_dedicated && self.cfg.wsl_idle_shutdown_secs != 0
+            && self.wsl(&["--list", "--quiet"]).is_ok_and(|all| {
+                self.wsl(&["--list", "--running", "--quiet"])
+                    .is_ok_and(|running| was_stopped(distro, &all, &running))
+            });
+        self.check()?;
+        const START_SSH: &str = "mkdir -p /run/sshd && \
+            (systemctl start ssh 2>/dev/null || systemctl start sshd 2>/dev/null || \
+             service ssh start 2>/dev/null || service sshd start 2>/dev/null || /usr/sbin/sshd) >/dev/null 2>&1 && \
+            (cat /proc/sys/kernel/random/boot_id /proc/1/stat || true)";
+        let output = crate::term_proc::wsl_start_checked(self.logon,
+            &["-d", distro, "-u", "root", "--exec", "/bin/sh", "-c", START_SSH])
+            .with_context(|| format!("unable to start sshd in {distro}"))?;
+        Ok(if cold { instance(&output) } else { None })
+    }
+
+    async fn connect(&self) -> Result<(IdleLease, tokio::net::TcpStream)> {
+        use tokio::net::TcpStream;
+        let guard = START.lock().await;
+        ensure!(!TERMINATING.load(Ordering::Acquire),
+            crate::i18n::tr("WSL 正在回收，请稍后重试", "WSL is shutting down. Try again shortly."));
+        self.check()?;
+        let addr = (std::net::Ipv4Addr::LOCALHOST, self.cfg.wsl_ssh_port);
+        let (_guard, socket, cold) = match TcpStream::connect(addr).await {
+            Ok(s) => (guard, s, None),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                let host = self.clone();
+                // If this stream is cancelled while wsl.exe is still running,
+                // keep START until the bounded launch actually completes.
+                let (guard, cold) = tokio::task::spawn_blocking(move || {
+                    host.activate().map(|cold| (guard, cold))
+                }).await??;
+                let socket = loop {
+                    self.check()?;
+                    if let Ok(s) = TcpStream::connect(addr).await { break s; }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                };
+                (guard, socket, cold)
+            }
+            Err(e) => return Err(e.into()),
+        };
+        socket.set_nodelay(true)?;
+        self.check()?;
+        Ok((IdleLease::acquire(self, cold), socket))
     }
 }
 
@@ -421,20 +491,11 @@ pub async fn serve(
     }
     let _slot = reserve_stream(&LIMIT, &mut send).await?;
     let start = async {
-        let cfg = crate::rcy::Config::load(key)?;
-        ensure!(cfg.wsl_ssh_enabled, "WSL SSH disabled");
-        crate::rcy::validate_distro(&cfg.wsl_distro)?;
-        // Serialize connect + arming against Reclaim's final check. A failed
-        // connection never schedules shutdown or invalidates a previous lease.
-        let _guard = START.lock().await;
-        ensure!(!TERMINATING.load(Ordering::Acquire),
-            crate::i18n::tr("WSL 正在回收，请稍后重试", "WSL is shutting down. Try again shortly."));
-        let socket = connect_sshd(&cfg, service).await?;
-        socket.set_nodelay(true)?;
-        let lease = IdleLease::acquire(key, &cfg, service);
-        anyhow::Ok((lease, socket))
+        let host = Host::new(key, service)?;
+        let (lease, socket) = host.connect().await?;
+        anyhow::Ok((host, lease, socket))
     };
-    let (_lease, mut socket) = match timeout(Duration::from_secs(35), start)
+    let (host, lease, mut socket) = match timeout(Duration::from_secs(35), start)
         .await
         .context("WSL SSH not listening after 35 seconds")
         .and_then(|r| r)
@@ -447,15 +508,23 @@ pub async fn serve(
     };
     write_frame(&mut send, READY, rc_proto::extensions::WSL_READY).await?;
     confirm_ssh_framing(&mut recv, framed, Duration::from_secs(30)).await?;
+    host.check()?;
+    lease.confirm();
     let _active = ActiveTunnel::enter();
-    if framed {
-        let (read, write) = socket.into_split();
-        tokio::try_join!(to_peer(read, send, true), from_peer(recv, write, true))?;
-    } else {
-        let mut quic = io::join(recv, send);
-        io::copy_bidirectional(&mut socket, &mut quic).await?;
+    let forward = async move {
+        if framed {
+            let (read, write) = socket.into_split();
+            tokio::try_join!(to_peer(read, send, true), from_peer(recv, write, true))?;
+        } else {
+            let mut quic = io::join(recv, send);
+            io::copy_bidirectional(&mut socket, &mut quic).await?;
+        }
+        anyhow::Ok(())
+    };
+    tokio::select! {
+        result = forward => result,
+        revoked = host.watch() => revoked,
     }
-    Ok(())
 }
 
 // OPEN fixes the wire format. Never read ahead on direct SSH, where the
@@ -477,60 +546,83 @@ static START: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 #[cfg(windows)]
 static TERMINATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(windows)]
-static ACTIVE: std::sync::Mutex<(usize, u64)> = std::sync::Mutex::new((0, 0));
+static ACTIVE: std::sync::Mutex<Sessions<Reclaim>> = std::sync::Mutex::new(Sessions::new());
+
+// Ownership belongs to the cold-started instance, not whichever SSH stream
+// happens to disconnect last. Only an admitted stream can arm the timer.
+#[cfg(any(windows, test))]
+struct Sessions<T> {
+    active: usize,
+    epoch: u64,
+    owner: Option<T>,
+    confirmed: bool,
+}
+
+#[cfg(any(windows, test))]
+impl<T> Sessions<T> {
+    const fn new() -> Self {
+        Self { active: 0, epoch: 0, owner: None, confirmed: false }
+    }
+
+    fn acquire(&mut self, cold: Option<T>, matches: impl FnOnce(&T) -> bool) {
+        if cold.is_some() || self.owner.as_ref().is_some_and(|owner| !matches(owner)) {
+            // Conflicting sessions leave the distribution under user control.
+            self.owner = if self.active == 0 { cold } else { None };
+            self.confirmed = false;
+        }
+        self.active += 1;
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    fn release(&mut self) -> Option<(u64, &T)> {
+        self.active -= 1;
+        if self.active != 0 { return None; }
+        if !self.confirmed { self.owner = None; }
+        Some((self.epoch, self.owner.as_ref()?))
+    }
+
+    fn take_idle(&mut self, epoch: u64) -> Option<T> {
+        if self.active != 0 || self.epoch != epoch { return None; }
+        self.owner.take()
+    }
+}
 
 #[cfg(windows)]
-struct IdleLease(Option<Reclaim>);
+struct IdleLease;
 
 #[cfg(windows)]
 struct Reclaim {
-    key: std::path::PathBuf,
-    cfg: crate::rcy::Config,
-    logon: Option<crate::term_proc::ConsoleLogon>,
+    host: Host,
+    instance: Instance,
 }
 
 #[cfg(windows)]
 impl IdleLease {
-    fn acquire(key: &std::path::Path, cfg: &crate::rcy::Config, service: bool) -> Self {
-        let mut state = ACTIVE.lock().unwrap();
-        state.0 += 1;
-        state.1 = state.1.wrapping_add(1);
-        drop(state);
-        if !cfg.wsl_dedicated || cfg.wsl_idle_shutdown_secs == 0 {
-            return Self(None);
-        }
-        let logon = if service {
-            let Ok(logon) = crate::term_proc::console_logon() else {
-                return Self(None);
-            };
-            Some(logon)
-        } else {
-            None
-        };
-        Self(Some(Reclaim {
-            key: key.to_owned(),
-            cfg: cfg.clone(),
-            logon,
-        }))
+    fn acquire(host: &Host, cold: Option<Instance>) -> Self {
+        let owner = cold.map(|instance| Reclaim { host: host.clone(), instance });
+        ACTIVE.lock().unwrap().acquire(owner, |r| {
+            r.host.key == host.key && r.host.logon == host.logon && same_reclaim_policy(&r.host.cfg, &host.cfg)
+        });
+        Self
+    }
+
+    fn confirm(&self) {
+        ACTIVE.lock().unwrap().confirmed = true;
     }
 }
 
 #[cfg(windows)]
 impl Drop for IdleLease {
     fn drop(&mut self) {
-        let epoch = {
+        let (epoch, delay) = {
             let mut state = ACTIVE.lock().unwrap();
-            state.0 -= 1;
-            if state.0 != 0 {
-                return;
-            }
-            state.1
+            let Some((epoch, reclaim)) = state.release() else { return };
+            (epoch, reclaim.host.cfg.wsl_idle_shutdown_secs)
         };
-        let Some(reclaim) = self.0.take() else { return };
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(reclaim.cfg.wsl_idle_shutdown_secs.into())).await;
+            tokio::time::sleep(Duration::from_secs(delay.into())).await;
             let _ = tokio::task::spawn_blocking(move || {
-                if let Err(e) = reclaim.run(epoch) {
+                if let Err(e) = Reclaim::run(epoch) {
                     crate::log!("WSL idle shutdown skipped: {e:#}");
                 }
             })
@@ -540,79 +632,94 @@ impl Drop for IdleLease {
 }
 
 #[cfg(any(windows, test))]
-fn no_interactive_ttys(output: &[u8]) -> bool {
+fn idle_processes(output: &[u8]) -> bool {
     let Ok(output) = std::str::from_utf8(output) else { return false };
-    let mut evidence = false;
-    for row in output.lines().map(str::trim).filter(|s| !s.is_empty()) {
+    let mut init = false;
+    let mut probe = false;
+    for (index, row) in output.lines().map(str::trim).filter(|s| !s.is_empty()).enumerate() {
         let mut fields = row.split_ascii_whitespace();
-        match (fields.next(), fields.next()) {
-            (Some("TTY"), Some("COMMAND" | "COMM")) => continue, // BusyBox header
-            (Some("?"), _) => evidence = true,
-            // Ignore the console login prompt, never a user shell on tty1.
-            (Some("tty1"), Some("agetty" | "getty" | "systemd")) => {}
-            _ => return false,
+        let (Some(pid), Some(uid), Some(tty), Some(comm), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next(), fields.next()) else { return false };
+        if index == 0 && pid == "PID" && uid == "UID" && tty == "TTY" && matches!(comm, "COMMAND" | "COMM") {
+            continue; // BusyBox header
+        }
+        let (Ok(pid), Ok(uid)) = (pid.parse::<u32>(), uid.parse::<u32>()) else { return false };
+        if pid == 0 || uid >= 1000 { return false; }
+        if tty == "tty1" && uid == 0 && matches!(comm, "agetty" | "getty" | "systemd") {
+            continue;
+        }
+        if tty != "?" { return false; }
+        // A detached shell, build or editor can have no TTY. Only accept
+        // known system daemons and WSL's helpers, including truncated comm.
+        if pid == 1 {
+            if init || uid != 0 || !matches!(comm, "init" | "systemd") { return false; }
+            init = true;
+        } else if uid == 0 && comm == "ps" {
+            probe = true;
+        } else if !matches!(comm, "systemd-journal" | "systemd-udevd" | "systemd-resolve"
+            | "systemd-network" | "systemd-timesyn" | "systemd-logind" | "systemd-oomd"
+            | "dbus-daemon" | "dbus-broker" | "rsyslogd" | "cron" | "crond" | "sshd" | "snapd"
+            | "wsl-pro-service" | "unattended-upgr" | "init" | "init-systemd" | "plan9" | "SessionLeader")
+            && !(uid == 0 && (comm.starts_with("init(") || comm.starts_with("Relay("))) {
+            return false;
         }
     }
-    evidence
+    init && probe
+}
+
+#[cfg(any(windows, test))]
+fn same_idle_instance(expected: &Instance, output: &[u8]) -> bool {
+    let Some((end, _)) = output.iter().enumerate().filter(|(_, c)| **c == b'\n').nth(1)
+        else { return false };
+    instance(&output[..=end]).as_ref() == Some(expected) && idle_processes(&output[end + 1..])
+}
+
+#[cfg(any(windows, test))]
+fn same_ssh_target(a: &crate::rcy::Config, b: &crate::rcy::Config) -> bool {
+    a.wsl_ssh_enabled == b.wsl_ssh_enabled
+        && a.wsl_target_revision == b.wsl_target_revision
+        && a.wsl_distro == b.wsl_distro
+        && a.wsl_ssh_port == b.wsl_ssh_port
 }
 
 #[cfg(any(windows, test))]
 fn same_reclaim_policy(a: &crate::rcy::Config, b: &crate::rcy::Config) -> bool {
-    a.wsl_ssh_enabled == b.wsl_ssh_enabled
-        && a.wsl_distro == b.wsl_distro
+    same_ssh_target(a, b)
         && a.wsl_dedicated == b.wsl_dedicated
         && a.wsl_idle_shutdown_secs == b.wsl_idle_shutdown_secs
+        && a.wsl_host_revision == b.wsl_host_revision
 }
 
 #[cfg(windows)]
 impl Reclaim {
-    fn wsl(&self, args: &[&str]) -> Result<Vec<u8>> {
-        crate::term_proc::wsl_checked(self.logon, args)
-    }
-
-    fn still_idle(&self, epoch: u64) -> Result<bool> {
-        if *ACTIVE.lock().unwrap() != (0, epoch) {
-            return Ok(false);
-        }
-        if let Some(logon) = self.logon
-            && crate::term_proc::console_logon()? != logon
-        {
-            return Ok(false);
-        }
-        let current = crate::rcy::Config::load(&self.key)?;
-        Ok(same_reclaim_policy(&current, &self.cfg))
-    }
-
-    fn run(self, epoch: u64) -> Result<()> {
-        if !self.still_idle(epoch)? {
-            crate::log!("WSL: {}", crate::i18n::tr("会话或回收策略已变更，跳过回收", "Session or policy changed, skipping shutdown"));
-            return Ok(());
-        }
-        let distro = &self.cfg.wsl_distro;
-        let running = self.wsl(&["--list", "--running", "--quiet"])?;
-        if !parse_wsl_running_list(&running).contains(distro) {
+    fn run(epoch: u64) -> Result<()> {
+        // Never allow a new activation to race a probe. A stale timer cannot
+        // claim a later session. Failed probes permanently relinquish ownership.
+        let guard = START.blocking_lock();
+        let Some(Self { host, instance }) = ACTIVE.lock().unwrap().take_idle(epoch) else { return Ok(()) };
+        host.check()?;
+        let distro = &host.cfg.wsl_distro;
+        let running = host.wsl(&["--list", "--running", "--quiet"])?;
+        if !parse_wsl_running_list(&running).is_some_and(|names| names.contains(distro)) {
             crate::log!("WSL: {distro} {}", crate::i18n::tr("未在运行，跳过回收", "is not running, skipping shutdown"));
             return Ok(());
         }
-        let ps = |path: &str, opt: &str, columns: &str| self.wsl(&["-d", distro, "--exec", path, opt, columns]);
-        let ttys = ps("/usr/bin/ps", "-eo", "tty=,comm=")
-            .or_else(|_| ps("/bin/ps", "-eo", "tty=,comm="))
-            .or_else(|_| ps("/bin/ps", "-o", "tty,comm"))
-            .context(crate::i18n::tr("无法核实 WSL 终端状态", "Cannot verify WSL terminal state"))?;
-        if !no_interactive_ttys(&ttys) {
-            crate::log!("WSL: {}", crate::i18n::tr("检测到活动终端或无法确认空闲，跳过回收",
-                "Active terminal or inconclusive ps output, skipping shutdown"));
+        // Probe as root so ps sees all users. exec removes our shell from
+        // the process list. BusyBox may only provide the header-based form.
+        const INSPECT: &str = "cat /proc/sys/kernel/random/boot_id /proc/1/stat || exit 1; \
+            if ps -eo pid=,uid=,tty=,comm= >/dev/null 2>&1; then \
+                exec ps -eo pid=,uid=,tty=,comm=; else exec ps -o pid,uid,tty,comm; fi";
+        host.check()?;
+        let output = host.wsl(&["-d", distro, "-u", "root", "--exec", "/bin/sh", "-c", INSPECT])?;
+        if !same_idle_instance(&instance, &output) {
+            crate::log!("WSL: {}", crate::i18n::tr("检测到其他工作或无法确认实例空闲，跳过回收",
+                "Other work or inconclusive WSL instance check, skipping shutdown"));
             return Ok(());
         }
-        // Reserve the transition atomically with the final lease check. A new
-        // opener can fail fast while the bounded process runs outside START.
-        {
-            let _guard = START.blocking_lock();
-            if !self.still_idle(epoch)? || TERMINATING.swap(true, Ordering::AcqRel) {
-                return Ok(());
-            }
-        }
-        let result = self.wsl(&["--terminate", distro]);
+        host.check()?;
+        if TERMINATING.swap(true, Ordering::AcqRel) { return Ok(()); }
+        drop(guard);
+        let result = host.wsl(&["--terminate", distro]);
         TERMINATING.store(false, Ordering::Release);
         result?;
         Ok(())
@@ -661,18 +768,18 @@ mod tests {
     #[test]
     fn wsl_utf8_list_and_busybox_terminals() {
         for names in ["Ubuntu\r\nDebian\n", "\u{feff}Ubuntu\nDebian\n"] {
-            assert_eq!(parse_wsl_running_list(names.as_bytes()), ["Ubuntu", "Debian"]);
+            assert_eq!(parse_wsl_running_list(names.as_bytes()).unwrap(), ["Ubuntu", "Debian"]);
         }
-        assert!(no_interactive_ttys(b"TTY COMMAND\n? init\ntty1 agetty\n"));
-        assert!(!no_interactive_ttys(b"? init\ntty1 bash\n"));
-        assert!(!no_interactive_ttys(b"TTY COMM\n"));
-        assert!(!no_interactive_ttys(b"? init\npts/0 ssh\n"));
+        assert!(idle_processes(b"PID UID TTY COMMAND\n1 0 ? init\n3 0 tty1 agetty\n4 0 ? ps\n"));
+        assert!(!idle_processes(b"1 0 ? init\n3 0 tty1 bash\n4 0 ? ps\n"));
+        assert!(!idle_processes(b"PID UID TTY COMM\n"));
+        assert!(!idle_processes(b"1 0 ? init\n3 0 pts/0 ssh\n4 0 ? ps\n"));
     }
 
     #[test]
     fn parse_running_distros_strips_utf16_bom() {
         assert_eq!(
-            parse_wsl_running_list(&utf16le("\u{feff} Ubuntu \0\r\n\r\n Debian\r\n\0")),
+            parse_wsl_running_list(&utf16le("\u{feff} Ubuntu \0\r\n\r\n Debian\r\n\0")).unwrap(),
             ["Ubuntu", "Debian"]
         );
     }
@@ -680,11 +787,81 @@ mod tests {
     #[test]
     fn parse_running_distros_without_bom_preserves_first_name() {
         assert_eq!(
-            parse_wsl_running_list(&utf16le("Ubuntu-24.04\n测试\n")),
+            parse_wsl_running_list(&utf16le("Ubuntu-24.04\n测试\n")).unwrap(),
             ["Ubuntu-24.04", "测试"]
         );
-        assert!(parse_wsl_running_list(&utf16le("\u{feff}\0\r\n")).is_empty());
-        assert!(parse_wsl_running_list(&[]).is_empty());
+        assert!(parse_wsl_running_list(&utf16le("\u{feff}\0\r\n")).unwrap().is_empty());
+        assert!(parse_wsl_running_list(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn cold_start_requires_registered_and_previously_stopped_distro() {
+        let all = utf16le("Ubuntu\r\nDebian\r\n");
+        assert!(was_stopped("Ubuntu", &all, b""));
+        assert!(was_stopped("Ubuntu", &all, b"Debian\n"));
+        for running in [b"Debian\nUbuntu\n".as_slice(), b"ubuntu\n", b"unknown\n",
+            b"Ubuntu\xff", b"\xff\xfe\x55", b"\xff\xfe\x00\xd8"] {
+            assert!(!was_stopped("Ubuntu", &all, running));
+        }
+        assert!(!was_stopped("Ubuntu", &all, &utf16le("Ubuntu\r\n")));
+        assert!(!was_stopped("Ubuntu", b"", b""));
+        assert!(!was_stopped("Ubuntu", b"Debian\n", b""));
+        assert!(!crate::rcy::Config::default().wsl_dedicated);
+    }
+
+    #[test]
+    fn only_confirmed_cold_launch_arms_shutdown_after_last_stream() {
+        let mut sessions = Sessions::<u32>::new();
+        sessions.acquire(None, |_| true); // Already running.
+        sessions.confirmed = true;
+        assert!(sessions.release().is_none());
+        sessions.acquire(Some(1), |_| true); // Framing failed.
+        assert!(sessions.release().is_none());
+        sessions.acquire(Some(2), |_| true);
+        sessions.confirmed = true;
+        sessions.acquire(None, |owner| *owner == 2);
+        assert!(sessions.release().is_none());
+        let stale = sessions.release().unwrap().0;
+        sessions.acquire(None, |owner| *owner == 2);
+        assert!(sessions.take_idle(stale).is_none());
+        let current = sessions.release().unwrap().0;
+        assert!(sessions.take_idle(stale).is_none());
+        assert_eq!(sessions.take_idle(current), Some(2));
+        assert!(sessions.take_idle(current).is_none());
+    }
+
+    #[test]
+    fn conflicting_host_or_overlapping_restart_discards_ownership() {
+        for cold in [None, Some(2)] {
+            let mut sessions = Sessions::new();
+            sessions.acquire(Some(1), |_| true);
+            sessions.confirmed = true;
+            sessions.acquire(cold, |_| false);
+            assert!(sessions.release().is_none());
+            assert!(sessions.release().is_none());
+        }
+    }
+
+    #[test]
+    fn active_stream_rechecks_authorization_and_target_but_not_idle_options() {
+        let original = crate::rcy::Config { wsl_ssh_enabled: true, ..Default::default() };
+        let mut next = original.clone();
+        next.wsl_dedicated = true;
+        next.wsl_idle_shutdown_secs += 60;
+        next.wsl_host_revision += 1;
+        assert!(same_ssh_target(&original, &next));
+        assert!(!same_reclaim_policy(&original, &next));
+        next.wsl_target_revision += 2;
+        assert!(!same_ssh_target(&original, &next));
+        for change in [
+            |c: &mut crate::rcy::Config| c.wsl_ssh_enabled = false,
+            |c: &mut crate::rcy::Config| c.wsl_distro = "Debian".into(),
+            |c: &mut crate::rcy::Config| c.wsl_ssh_port += 1,
+        ] {
+            let mut changed = original.clone();
+            change(&mut changed);
+            assert!(!same_ssh_target(&original, &changed));
+        }
     }
 
     #[test]
@@ -693,12 +870,13 @@ mod tests {
         let mut next = original.clone();
         next.clipboard_mib = 128;
         next.kvm_enabled = true;
-        next.wsl_ssh_port = 2224;
         assert!(same_reclaim_policy(&original, &next));
         for change in [
             |c: &mut crate::rcy::Config| c.wsl_dedicated = true,
             |c: &mut crate::rcy::Config| c.wsl_distro = "Debian".into(),
             |c: &mut crate::rcy::Config| c.wsl_ssh_enabled = true,
+            |c: &mut crate::rcy::Config| c.wsl_ssh_port += 1,
+            |c: &mut crate::rcy::Config| c.wsl_host_revision += 1,
             |c: &mut crate::rcy::Config| c.wsl_idle_shutdown_secs += 1,
         ] {
             let mut changed = next.clone();
@@ -716,10 +894,29 @@ mod tests {
     }
 
     #[test]
-    fn idle_shutdown_requires_positive_evidence_of_no_tty() {
-        assert!(no_interactive_ttys(b"?  \n  ?\r\n"));
-        for output in [b"".as_slice(), b"\n", b"?\npts/0\n", b"tty1\n", b"\xff"] {
-            assert!(!no_interactive_ttys(output));
+    fn idle_shutdown_rejects_detached_jobs_and_incomplete_ps() {
+        let idle = "1 0 ? systemd\n15 0 ? init\n18 101 ? dbus-daemon\n20 0 ? sshd\n30 0 ? ps\n";
+        assert!(idle_processes(idle.as_bytes()));
+        for job in ["42 1000 ? python", "42 1000 ? sshd", "42 0 ? cargo", "42 501 ? bash",
+            "42 0 pts/0 sshd", "42 0 ? unknown", "42 bob ? ps", "42 0 ?", "42 0 ? sshd extra"] {
+            assert!(!idle_processes(format!("{idle}{job}\n").as_bytes()), "{job}");
+        }
+        for output in [b"".as_slice(), b"\n", b"1 0 ? init\n", b"3 0 ? ps\n", b"?\n", b"\xff"] {
+            assert!(!idle_processes(output));
+        }
+    }
+
+    #[test]
+    fn idle_shutdown_requires_same_boot_and_distro_init() {
+        let stamp = "64318f6d-eab0-4c0c-a01a-5935c435fc98\n\
+            1 (init) S 0 1 1 0 -1 4194560 1859 0 0 0 5 8 0 0 20 0 1 0 26 3129344\n";
+        let expected = instance(stamp.as_bytes()).unwrap();
+        assert_eq!(expected.init_ticks, 26);
+        let probe = format!("{stamp}1 0 ? init\n3 0 ? ps\n");
+        assert!(same_idle_instance(&expected, probe.as_bytes()));
+        for changed in [probe.replace("64318f6d", "64318f6e"), probe.replace(" 26 ", " 27 "),
+            probe.replace("1 (init)", "2 (init)"), "broken\n".into(), format!("{probe}9 1000 ? vim\n")] {
+            assert!(!same_idle_instance(&expected, changed.as_bytes()));
         }
     }
 

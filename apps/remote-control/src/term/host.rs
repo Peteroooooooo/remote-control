@@ -158,7 +158,7 @@ pub async fn serve(
     #[cfg(win_mac_desktop)]
     if open.what == What::FileSync {
         let _scene = crate::rcy::SceneGuard::enter(crate::rcy::Scene::FileSync);
-        crate::files::sync::serve(send, recv, service, key).await?;
+        crate::files::sync::serve(conn, send, recv, service, key).await?;
         return Ok(ServeOutcome::default());
     }
     if open.what == What::WslSsh {

@@ -6,6 +6,11 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      macos_runner:
+        description: Hosted Apple Silicon runner
+        type: choice
+        default: macos-15
+        options: [macos-15, macos-26]
       target:
         description: Checks or builds to run
         type: choice
@@ -39,6 +44,12 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Test release workflows without credentials
+        run: |
+          if ! /usr/bin/python3 -c 'import yaml' 2>/dev/null; then
+            sudo apt-get update && sudo apt-get install -y python3-yaml
+          fi
+          /usr/bin/python3 -I .github/scripts/test-release.py
       - run: cargo test --locked -p rc-ident -p rc-proto -p rc-stream
       - run: cargo test --locked -p rc-proto --test crate_dag
       - run: cargo test --locked -p rc-mobile -p rc-viewer --lib
@@ -60,11 +71,11 @@ jobs:
         run: |
           cargo test --locked -p remote-control --bin remote-control -- \
             release:: update::tests rcy:: term::protocol term::wsl term::kvm term::client::tests \
-            files::sync files::browser files::platform clipsync::tests clipfiles::tests::paste_stream keys::tests clipboard::tests \
+            files::sync files::browser files::platform clipsync::tests clipfiles::tests keys::tests clipboard::tests \
             sessions::desktop_drop node::hosting::kvm_requires node::hosting::background_ node::request::generation_snapshot \
             lobby::backend::rcy_offline quality::tests view::control::tests::monitor_dpi \
             privacy::tests vdisplay::tests privacy::watchdog_tests term_proc::tests::win32_command_line \
-            term_proc::tests::checked_output window::input::tests window::proc::ime_ window::notice::notice_lines \
+            term_proc::tests::checked_output term_proc::tests::sync_logon_probe window::input::tests window::proc::ime_ window::notice::notice_lines \
             window::displays::tests::vdisplay_memory
       - name: Build unsigned executable
         run: cargo build --locked -p remote-control ${{ inputs.profile == 'release' && '--release' || '' }}
@@ -86,7 +97,7 @@ jobs:
 
   macos:
     if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || inputs.target == 'macos' || inputs.target == 'all'
-    runs-on: macos-15
+    runs-on: ${{ inputs.macos_runner == 'macos-26' && 'macos-26' || 'macos-15' }}
     env:
       CARGO_BUILD_TARGET: aarch64-apple-darwin
     steps:
@@ -101,9 +112,10 @@ jobs:
       - run: cargo test --locked -p rc-ident -p rc-proto -p rc-stream
       - name: Test desktop regressions
         run: |
+          test "$(uname -m)" = arm64
           cargo test --locked -p remote-control --bin remote-control -- \
             release:: update::tests rcy:: term::protocol term::wsl term::kvm term::client::tests \
-            files::sync files::browser files::platform clipsync::tests clipfiles::tests::paste_stream keys::tests clipboard::tests \
+            files::sync files::browser files::platform clipsync::tests clipfiles::tests keys::tests clipboard::tests \
             sessions::desktop_drop node::hosting::kvm_requires node::hosting::background_ node::request::generation_snapshot \
             lobby::backend::rcy_offline quality::tests view::control::tests::monitor_dpi \
             window::dpi_tests inject::tests::terminal_interrupt host::smart_windows_keys macviewer:: \
@@ -164,7 +176,10 @@ jobs:
             if ! git cat-file -e "$BASE^{tree}" 2>/dev/null; then
               # A force push may remove the old commit. Verify Android conservatively.
               android=true
-            elif git diff --quiet --no-renames "$BASE" "$HEAD" -- crates/rc-mobile/ crates/rc-android/ apps/rc-android/; then
+            # rc-mobile links the relay library, shared Rust crates and workspace patches.
+            elif git diff --quiet --no-renames "$BASE" "$HEAD" -- \
+              apps/rc-android/ apps/rc-relay/ crates/ vendor/ .cargo/ Cargo.toml Cargo.lock \
+              .github/workflows/rcy-ci.yml .github/workflows/release.yml .github/scripts/verify-android-elf.py; then
               android=false
             else
               status=$?
@@ -232,6 +247,8 @@ jobs:
               raise SystemExit("Expected passing Android unit tests in the Gradle XML reports")
           PY
       - run: gradle --no-daemon -p apps/rc-android :app:assembleDebug
+      - name: Verify packaged ARM64 native library
+        run: python3 -I .github/scripts/verify-android-elf.py apps/rc-android/app/build/outputs/apk/debug/*.apk
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'workflow_dispatch'
         with:

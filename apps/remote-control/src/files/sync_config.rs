@@ -28,6 +28,10 @@ pub(super) struct Task {
     pub id: String,
     #[serde(default)]
     pub enabled: bool,
+    // Older builds persisted enabled even when a watch was only for that
+    // lobby session. Resuming at startup needs a new, explicit user action.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resume_on_startup: bool,
     pub device: String,
     pub local_dir: PathBuf,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -49,6 +53,7 @@ impl Default for Task {
         Self {
             id: String::new(),
             enabled: false,
+            resume_on_startup: false,
             device: String::new(),
             local_dir: PathBuf::new(),
             remote_subdir: String::new(),
@@ -164,6 +169,10 @@ fn source_name(root: &Path) -> Result<String> {
 }
 
 impl Task {
+    pub fn autostart(&self) -> bool {
+        self.enabled && self.resume_on_startup
+    }
+
     fn validate_fields(&self) -> Result<String> {
         ensure!(
             !self.id.is_empty()
@@ -196,13 +205,14 @@ impl Task {
 
     pub fn args(&self, once: bool) -> Result<Args> {
         self.validate()?;
-        ensure!(once || self.enabled, "enable the task before watching");
+        ensure!(once || self.autostart(), "enable the task before watching");
         Ok(Args {
             device: self.device.clone(),
             folders: vec![self.local_dir.clone()],
             remote_subdir: self.remote_subdir.clone(),
             include_hidden: self.include_hidden,
             watch: !once,
+            verify: once,
             max_files: 10000,
             kib_per_sec: self.kib_per_sec,
             exclude: self.excludes.clone(),
@@ -331,6 +341,8 @@ mod tests {
         save(&path, &[task.clone()])?;
         assert!(!load(&path)?[0].enabled);
         task.enabled = true;
+        assert!(task.args(false).is_err());
+        task.resume_on_startup = true;
         assert!(task.args(false)?.watch);
         assert!(save(&path, &[task.clone(), task.clone()]).is_err());
         task.concurrency = 9;

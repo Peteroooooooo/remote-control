@@ -19,8 +19,10 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>@VERSION@</string>
+	<string>@SHORT_VERSION@</string>
 	<key>CFBundleVersion</key>
+	<string>@BUNDLE_VERSION@</string>
+	<key>RCYFullVersion</key>
 	<string>@VERSION@</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.utilities</string>

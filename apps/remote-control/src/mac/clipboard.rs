@@ -169,8 +169,17 @@ pub fn png_decode(data: &[u8]) -> Result<Image> {
 /// What the pasteboard holds now: copied files first (Finder also puts their
 /// names as text), then text/RTF, then a possible image preview.
 fn read(pb: &NSPasteboard) -> Option<Content> {
+    // A different process can replace the pasteboard between the marker
+    // check and the data read. Let the poller retry the new revision.
+    let revision = pb.changeCount();
+    let content = read_current(pb)?;
+    (revision == pb.changeCount()).then_some(content)
+}
+
+fn read_current(pb: &NSPasteboard) -> Option<Content> {
     unsafe {
-        if let Some(items) = pb.pasteboardItems() {
+        {
+            let items = pb.pasteboardItems()?;
             let mut files = Vec::new();
             for item in items.iter() {
                 // Never materialize another rcY session's lazy file URLs while polling.
@@ -245,27 +254,32 @@ pub(crate) fn get_text() -> Option<String> {
     }
 }
 
+// Keep the existing marker name for older rcY listeners. A marker is local
+// to the OS pasteboard, so it also works between the viewer and the lobby.
 const LOCAL_UPLOAD: &str = "com.rcy.local-upload-path";
 
-pub(crate) fn copy_upload_path(text: String) -> Result<()> {
-    let item = NSPasteboardItem::new();
-    if !item.setString_forType(&NSString::from_str("1"), &NSString::from_str(LOCAL_UPLOAD))
-        || !item.setString_forType(&NSString::from_str(&text), unsafe { NSPasteboardTypeString }) {
-        bail!("cannot mark upload path as local");
+fn publish_item(pb: &NSPasteboard, item: Retained<NSPasteboardItem>, no_sync: bool) -> Result<()> {
+    if no_sync && !item.setString_forType(&NSString::from_str("1"), &NSString::from_str(LOCAL_UPLOAD)) {
+        bail!("cannot mark pasteboard data as local");
     }
+    // Write all representations together. A second write would expose the
+    // unmarked text or image to another session for one changeCount.
     let obj: Retained<ProtocolObject<dyn objc2_app_kit::NSPasteboardWriting>> = ProtocolObject::from_retained(item);
-    let pb = NSPasteboard::generalPasteboard();
     pb.clearContents();
-    anyhow::ensure!(pb.writeObjects(&NSArray::from_retained_slice(&[obj])), "cannot copy upload path");
+    anyhow::ensure!(pb.writeObjects(&NSArray::from_retained_slice(&[obj])), "NSPasteboard refused clipboard data");
     Ok(())
+}
+
+pub(crate) fn copy_upload_path(text: String) -> Result<()> {
+    write(&NSPasteboard::generalPasteboard(), &Content::Text(text), true).map(drop)
 }
 
 pub(crate) fn set_text(text: String) -> Result<()> {
     let pb = NSPasteboard::generalPasteboard();
-    write(&pb, &Content::Text(text)).map(drop)
+    write(&pb, &Content::Text(text), false).map(drop)
 }
 
-fn write(pb: &NSPasteboard, c: &Content) -> Result<Option<Held>> {
+fn write(pb: &NSPasteboard, c: &Content, no_sync: bool) -> Result<Option<Held>> {
     unsafe {
         match c {
             Content::Rich(t, _) | Content::Html(t, _) => {
@@ -279,28 +293,26 @@ fn write(pb: &NSPasteboard, c: &Content) -> Result<Option<Held>> {
                     || !item.setData_forType(&NSData::with_bytes(r), &NSString::from_str(ty)) {
                     bail!("NSPasteboardItem refused rich text");
                 }
-                let obj: Retained<ProtocolObject<dyn objc2_app_kit::NSPasteboardWriting>> =
-                    ProtocolObject::from_retained(item);
-                pb.clearContents();
-                if !pb.writeObjects(&NSArray::from_retained_slice(&[obj])) {
-                    bail!("NSPasteboard refused rich text");
-                }
+                publish_item(pb, item, no_sync)?;
             }
             Content::Text(t) => {
-                pb.clearContents();
-                if !pb.setString_forType(&NSString::from_str(t), NSPasteboardTypeString) {
+                let item = NSPasteboardItem::new();
+                if !item.setString_forType(&NSString::from_str(t), NSPasteboardTypeString) {
                     bail!("NSPasteboard refused the text");
                 }
+                publish_item(pb, item, no_sync)?;
             }
             Content::Image(i) => {
                 let png = png_encode(i)?;
-                pb.clearContents();
+                let item = NSPasteboardItem::new();
                 let data = NSData::with_bytes(&png);
-                if !pb.setData_forType(Some(&data), NSPasteboardTypePNG) {
+                if !item.setData_forType(&data, NSPasteboardTypePNG) {
                     bail!("NSPasteboard refused the image");
                 }
+                publish_item(pb, item, no_sync)?;
             }
             Content::Files(paths) => {
+                anyhow::ensure!(!no_sync, "remote file copies require a paste provider");
                 pb.clearContents();
                 let urls: Vec<Retained<NSURL>> =
                     paths.iter().map(|p| NSURL::fileURLWithPath(&NSString::from_str(&p.to_string_lossy()))).collect();
@@ -495,6 +507,17 @@ impl Drop for Held {
     }
 }
 
+// The provider uses this index to resolve a paste. Other rcY sessions
+// must see it before they consider requesting the item's lazy file URL.
+fn marked_file_item(index: usize) -> Result<Retained<NSPasteboardItem>> {
+    let item = NSPasteboardItem::new();
+    anyhow::ensure!(
+        item.setString_forType(&NSString::from_str(&index.to_string()), &NSString::from_str(ENTRY_TYPE)),
+        "NSPasteboardItem refused the remote file marker"
+    );
+    Ok(item)
+}
+
 /// One pasteboard item per top-level file or folder of the other side's
 /// copy, each a file URL that is fetched when pasted.
 fn paste_items(r: &Remote) -> Result<(Vec<Retained<NSPasteboardItem>>, Retained<PasteProvider>)> {
@@ -513,8 +536,7 @@ fn paste_items(r: &Remote) -> Result<(Vec<Retained<NSPasteboardItem>>, Retained<
         if e.rel.contains('/') {
             continue;
         }
-        let item = NSPasteboardItem::new();
-        item.setString_forType(&NSString::from_str(&i.to_string()), &NSString::from_str(ENTRY_TYPE));
+        let item = marked_file_item(i)?;
         if !item.setDataProvider_forTypes(ProtocolObject::from_ref(&*provider), &types) {
             bail!("NSPasteboardItem refused the data provider");
         }
@@ -544,7 +566,7 @@ impl Clipboard {
             loop {
                 match set_rx.recv_timeout(Duration::from_millis(250)) {
                     Ok(Some(c)) => {
-                        match write(&pb, &c) {
+                        match write(&pb, &c, true) {
                             Ok(provider) => {
                                 held = provider;
                                 synced = Some(c.digest());
@@ -615,7 +637,7 @@ pub fn print_copied_files() -> Result<()> {
 /// Copies an RGBA image to the clipboard (the lobby's QR code "copy").
 pub fn copy_image<W>(_window: W, img: &Image) -> Result<()> {
     let pb = NSPasteboard::generalPasteboard();
-    write(&pb, &Content::Image(img.clone())).map(drop)
+    write(&pb, &Content::Image(img.clone()), false).map(drop)
 }
 
 #[cfg(test)]
@@ -623,10 +645,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn remote_file_marker_keeps_provider_index_and_suppresses_resync() -> Result<()> {
+        let pb = NSPasteboard::pasteboardWithUniqueName();
+        let item = marked_file_item(17)?;
+        let url = NSString::from_str("file:///tmp/example");
+        assert!(item.setString_forType(&url, &NSString::from_str(FILE_URL)));
+        // Only the file marker identifies this copy, even after Finder has
+        // materialized a normal file URL.
+        publish_item(&pb, item, false)?;
+        let items = pb.pasteboardItems().unwrap();
+        let posted = items.iter().next().unwrap();
+        assert_eq!(posted.stringForType(&NSString::from_str(ENTRY_TYPE)).unwrap().to_string(), "17");
+        assert_eq!(posted.stringForType(&NSString::from_str(FILE_URL)).unwrap().to_string(), "file:///tmp/example");
+        assert!(read(&pb).is_none());
+        pb.clearContents();
+        Ok(())
+    }
+
+    #[test]
+    fn remote_pasteboard_is_readable_by_apps_but_not_other_sessions() -> Result<()> {
+        let pb = NSPasteboard::pasteboardWithUniqueName();
+        for content in [
+            Content::Text("你好".into()),
+            Content::Rich("hello".into(), br"{\rtf1 hello}".to_vec()),
+            Content::Html("hello".into(), "<em>hello</em>".into()),
+            Content::Image(Image { width: 1, height: 1, rgba: vec![1, 2, 3, 255] }),
+        ] {
+            write(&pb, &content, true)?;
+            assert!(read(&pb).is_none());
+            match &content {
+                Content::Text(t) | Content::Rich(t, _) | Content::Html(t, _) => {
+                    let value = unsafe { pb.stringForType(NSPasteboardTypeString) }.unwrap();
+                    assert_eq!(value.to_string(), t.as_str());
+                }
+                Content::Image(i) => {
+                    let png = unsafe { pb.dataForType(NSPasteboardTypePNG) }.unwrap();
+                    assert_eq!(&png_decode(&png.to_vec())?, i);
+                }
+                _ => unreachable!(),
+            }
+            write(&pb, &content, false)?;
+            assert_eq!(read(&pb), Some(content));
+        }
+        pb.clearContents();
+        Ok(())
+    }
+
+    #[test]
     fn html_pasteboard_round_trip_keeps_unicode_fallback() -> Result<()> {
         let pb = NSPasteboard::pasteboardWithUniqueName();
         let html = Content::Html("你好 🦀".into(), "<em>你好 🦀</em>".into());
-        write(&pb, &html)?;
+        write(&pb, &html, false)?;
         assert_eq!(read(&pb), Some(html));
         assert_eq!(unsafe { pb.stringForType(NSPasteboardTypeString) }.unwrap().to_string(), "你好 🦀");
         pb.clearContents();
@@ -637,7 +706,7 @@ mod tests {
     fn rtf_round_trip_and_text_take_priority_over_image_previews() -> Result<()> {
         let pb = NSPasteboard::pasteboardWithUniqueName();
         let rich = Content::Rich("hello".into(), br"{\rtf1 hello}".to_vec());
-        write(&pb, &rich)?;
+        write(&pb, &rich, false)?;
         assert_eq!(read(&pb), Some(rich.clone()));
         let item = NSPasteboardItem::new();
         let png = png_encode(&Image { width: 1, height: 1, rgba: vec![0, 1, 2, 255] })?;

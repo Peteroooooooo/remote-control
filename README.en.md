@@ -19,10 +19,12 @@
   </picture>
 </div>
 
-See the [rcY guide (Chinese)](docs/RCY_MOD_GUIDE.md) for Dorm KVM, WSL SSH, drag and drop, and one-way folder sync. The download links above point to upstream builds.
+**rcY 1.4.0-rc.1** targets Windows x64 hosts with Windows x64, macOS ARM64 and Android ARM64 controllers. Look for the matching pre-release on [rcY Releases](https://github.com/YChen0317/rcY/releases). Check the assets listed for that version. Upstream builds lack the rcY extensions.
+
+On Windows and Mac, open **Settings → rcY** for Dorm KVM, WSL SSH and one-way folder sync. Upgrade both ends together to keep SSH sessions independent of desktop drag and drop. Android can remember virtual displays and scaling. See the [rcY guide](docs/RCY_MOD_GUIDE.md) and [release checklist](docs/RELEASE_CHECKLIST.md), both in Chinese.
 
 > [!IMPORTANT]
-> **Updating & Compatibility**: Major releases are **not guaranteed to stay backward-compatible**. When upgrading across major versions, please **update all Windows / macOS / Linux desktops, Android / iOS devices, and self-hosted `rc-relay` servers together** — mixing old and new versions may cause connection failures or mid-session disconnects.
+> **Before upgrading**, back up settings, indexes and destination files. One-way sync overwrites matching paths and leaves deletions local. Legacy watches stay paused even with `enabled: true`. Review the destination and choose **Start watching** to resume them on startup. Cross-version connections can fail, so check any self-hosted relay too.
 
 ---
 
@@ -30,7 +32,7 @@ See the [rcY guide (Chinese)](docs/RCY_MOD_GUIDE.md) for Dorm KVM, WSL SSH, drag
 
 - **High-FPS Cross-Platform Desktop**: Windows, macOS (Beta), and Linux (Beta, X11 / Wayland & headless) can all host and control—up to 144 fps, 4:4:4 crisp text, lossless audio (including muted-host capture on Windows/macOS), two-way file clipboard, custom hotkeys & boss key (quick hide), and cross-monitor window pulling. Windows hosts also support virtual displays (60–240Hz), per-monitor scaling, pop-out windows, game mouse, and lock-screen control.
 - **Two-Way File & Text Transfer**: Send files, folders, and text across Windows, macOS, Linux, Android, and iOS with resumable transfers, offline queued delivery, accept/decline prompts, custom save folders, and live lock-screen/permission revocation.
-- **Privacy Screen**: One click hides the remote screen and locks local input against onlookers, with optional auto-enable on connect and auto-lock on disconnect (Windows and macOS hosts).
+- **Privacy Screen** hides the Windows or macOS host display, blocks local input and can attempt to lock on disconnect. Windows recovery may reveal an unlocked desktop if locking fails. Test with someone present at the host.
 - **Mobile & Tablet PC Hub**: Both Android and iOS (Beta) control Windows, macOS, and Linux with a live desktop & window hub, Trackpad / Direct-Touch modes, floating keyboard, and external mouse/keyboard. Android adds two-way clipboard sync, virtual display refresh-rate selection, native multitouch, virtual gamepads, and Virtual KBM with FPS/MMO presets, custom layout editor, radial shortcuts, turbo, gyro aiming, and share codes ([Android Guide](docs/guides/android.en.md)); iOS adds Picture-in-Picture and Apple Pencil ([iOS Guide](docs/guides/ios.en.md)).
 - **Xbox Gamepad**: Windows hosts support physical controller passthrough and Android on-screen virtual gamepads (up to 4 slots with rumble).
 - **Native AI Agent & CLI**: One-click Skill install lets Claude Code and Codex do two things across your machines—**directly click and drive desktop apps like a human** (screenshots, UI element recognition, clicking & typing without needing a CLI) and **run remote shell commands & file transfers**.
@@ -99,9 +101,9 @@ Desktop nodes prefer UDP port `47820` so paired devices can reconnect at a stabl
 
 ### 1. Remote Desktop (Windows / macOS / Linux)
 
-- **Windows**: Download `remote-control.exe` from [GitHub Releases](https://github.com/YChen0317/rcY/releases) and run it directly. Double-clicking runs as a standard user; to control elevated/admin windows (Task Manager, installers, etc.), see UAC prompts, send `Ctrl+Alt+Del`, or unlock the lock screen, install the background service ([Section 3](#3-background-service--auto-start)).
-- **macOS (Beta, macOS 13+)**: Download the `arm64` or `x86_64` `.zip` from [GitHub Releases](https://github.com/YChen0317/rcY/releases) and move `Remote Control.app` to `/Applications`; for Gatekeeper bypass, permissions, and keymaps, see the [macOS Guide (Chinese)](docs/guides/macos.md).
-- **Linux (Beta, amd64 / arm64)**: Download packages from [GitHub Releases](https://github.com/YChen0317/rcY/releases) in three variants: `desktop` (`.deb`, Ubuntu 24.04, X11 + Wayland Portal), `desktop-legacy` (`.deb`, glibc 2.28+, Debian 11/12 & Ubuntu 20.04+, X11), or `headless` (`.tar.gz`, glibc 2.28+, AlmaLinux 8 / Debian 11–12 / Ubuntu 20.04+, terminal / `exec` / `cp` only)—see [Linux Packaging Guide](apps/remote-control/src/linux/PACKAGING.md).
+- **Windows x64** — Download `remote-control.exe` from [rcY Releases](https://github.com/YChen0317/rcY/releases) and run it directly. Double-clicking runs as a standard user. To control elevated/admin windows (Task Manager, installers, etc.), see UAC prompts, send `Ctrl+Alt+Del`, or unlock the lock screen, install the background service ([Section 3](#3-background-service--auto-start)).
+- **macOS 13+ (Beta)** — Extract `remote-control-macos-arm64.zip` and move `Remote Control.app` to `/Applications`. Intel Macs need a separate build or a release with an `x86_64` asset. See the [macOS Guide](docs/guides/macos.md) for permissions and keymaps.
+- **Linux (Beta, amd64 / arm64)** — Choose a separate `linux` or `all` build. Use `desktop` for X11 and Wayland Portal, `desktop-legacy` for X11 on older systems, or `headless` for a command-line host. See [Linux Packaging](apps/remote-control/src/linux/PACKAGING.md).
 
 Computers on the same LAN appear automatically—click **Control** to connect. Across networks, copy the host's connection code (or QR code) and press `Ctrl+V` / `⌘V` on the controller. Click **Remember** and mark frequent devices as **My Devices** for prompt-free access; virtual displays (60–240Hz), per-monitor scaling, pop-out windows (Windows hosts only), window pulling, muted-host audio capture (Windows/macOS), Privacy Screen, and custom hotkeys / boss key (quick hide) are available in the toolbar menus and Settings.
 
@@ -109,8 +111,8 @@ Computers on the same LAN appear automatically—click **Control** to connect. A
 
 Both mobile apps control **Windows, macOS, and Linux** hosts (automatically switching to Mac keymaps and shortcuts on Mac hosts) and exchange files, photos, and text both ways:
 
-- **Android**: Install `remote-control.apk` (~7.4 MB, Android 10+, arm64) for LAN discovery, offline QR scan, PC Hub, two-way clipboard sync, Trackpad / Direct-Touch modes, virtual display refresh-rate selector, external keyboard & game mouse, virtual gamepads, and Virtual KBM (built-in FPS/MMO presets, custom layout editor, radial shortcuts, turbo, gyro aiming, share-code import/export)—see the [Android Guide](docs/guides/android.en.md).
-- **iOS / iPadOS (Beta, iOS 16+)**: Sideload the unsigned IPA from GitHub Actions for PC Hub, live Picture-in-Picture (PiP), Apple Pencil, and iPad external keyboard & mouse—see the [iOS Guide](docs/guides/ios.en.md).
+- **Android 10+ ARM64** — Install the signed `remote-control.apk` from the matching release for LAN discovery, offline QR scan, PC Hub, two-way clipboard sync, Trackpad / Direct-Touch modes, virtual display refresh-rate selector, external keyboard & game mouse, virtual gamepads, and Virtual KBM (built-in FPS/MMO presets, custom layout editor, radial shortcuts, turbo, gyro aiming, share-code import/export)—see the [Android Guide](docs/guides/android.en.md).
+- **iOS / iPadOS (Beta, iOS 16+)** — Choose a separate `ios` or `all` build and sign the IPA before sideloading for PC Hub, live Picture-in-Picture (PiP), Apple Pencil, and iPad external keyboard & mouse—see the [iOS Guide](docs/guides/ios.en.md).
 
 > [!TIP]
 > **Android External Keyboard & Game Mouse**: Plug in or pair a Bluetooth/USB keyboard and mouse to control your PC directly. 3D camera lock and in-game menus **switch automatically** by default; if a game won't turn the camera, toggle **Game Mouse** in Control Center or press `Ctrl+Alt+Shift+G` to take over manually. Tap `Esc` to send it to the PC (open menus / cancel), or **hold `Esc` for 1 second** to force-release the pointer.
@@ -178,12 +180,17 @@ remote-control cp .\src laptop:Desktop --exclude target # Copy files/folders (re
 | `install-service` / `uninstall-service` | Install / remove background service (Windows only, admin) |
 | `service-status` | Show background service status (Windows only) |
 | `doctor` | Diagnose IPv6, firewall, TUN, and relays |
-| `update` | Check for and install updates (`--check` / `-y`; automatic self-replace on Windows only) |
+| `kvm` / `rcy-config` | Configure KVM, allowed networks and session settings. Press `F12` to return locally |
+| `wsl-ssh-config` / `wsl-proxy` / `wsl-tunnel` | Generate settings and reach WSL on a Windows host through OpenSSH or a local port |
+| `sync <device> <folder>` | Push changes one way. `--watch` monitors changes and `--verify` recomputes hashes before sending differences |
+| `update` | Desktop self-update is disabled in rcY. Download builds manually |
 | `id` / `host` | Print device ID / stay online headless |
 
 </details>
 
 ### 5. Deploy a Private Relay (Required When P2P Fails)
+
+The relay uses separate `relay-v*` tags. The example uses `latest` for stable images. If only a release candidate is available, check that its relay image has been published and use the matching image tag, such as `1.4.0-rc.1`.
 
 ```yaml
 services:
@@ -207,7 +214,7 @@ volumes:
 
 ### 6. Command-Line Setup & Batch Deployment (Windows Hosts Only)
 
-Supports zero-prompt batch enrollment, remote config / relay updates, and one-click fleet upgrades for Windows hosts—see the [Batch Deployment & Fleet Ops Guide (Chinese)](docs/guides/remote-deploy.md).
+Windows supports batch enrollment and remote changes to settings and relays. Remote upgrades are disabled in rcY. See the [Batch Deployment & Fleet Ops Guide (Chinese)](docs/guides/remote-deploy.md).
 
 - **GUI (share to run on target PCs)**: Enable the Fleet panel on your controller with `remote-control set fleet on`, then export `deploy.toml` (or copy the PowerShell command) and run it on target PCs to install the service and auto-enroll with zero prompts on either side.
 - **CLI deployment**:
@@ -221,7 +228,7 @@ remote-control set relay rcr1… public off host-only on allow <batch-code>
 remote-control install-service
 ```
 
-> Batch enrollment is **one-way** (the controller can connect, change config, and upgrade without prompts; hosts cannot control the controller). Exclude `%APPDATA%\remote-control\device.key` when capturing golden OS images.
+> Batch enrollment is **one-way** (only the controller can connect and change settings without prompts). Exclude `%APPDATA%\remote-control\device.key` when capturing golden OS images.
 
 <details>
 <summary>All <code>set</code> options &amp; batch <code>deploy.bat</code> template</summary>
@@ -255,6 +262,7 @@ pause
 ## Updating & License
 
 - Get desktop builds from [rcY Releases](https://github.com/YChen0317/rcY/releases). Windows builds have no Authenticode signature. macOS bundles use ad hoc signing and are not notarized. Desktop self-update is disabled until rcY ships signed updates.
-- Android checks rcY releases and requires the same signing certificate to install an update. The release package keeps `com.rc.android`. An upstream app signed by another key cannot be upgraded in place. The debug package uses `com.rc.android.debug`.
+- Verify the download against `SHA256SUMS`. Before switching builds, stop sync, exit the app and stop any related background services. Keep the old build and a matching configuration backup. To roll back, restore both and recover overwritten files separately. See [Upgrade and rollback (Chinese)](docs/RCY_MOD_GUIDE.md#升級與回退).
+- The Android release uses `com.rc.android`. In-app updates check stable releases and require the same certificate and a higher version code. `1.4.0-rc.1` uses `100400001`, below `100400099` for `1.4.0`. A package signed by a different key cannot replace the installed app. Uninstalling clears app data. Use `com.rc.android.debug` for side-by-side testing.
 - EasyTier is an optional external plugin. Windows and Android still use the [upstream plugin](https://github.com/Peteroooooooo/rc-easytier-plugin) and its CNB mirror. These sources distribute only the plugin.
-- rcY is a fork of [Remote Control](https://github.com/Peteroooooooo/remote-control) under [AGPL-3.0](LICENSE).
+- rcY is a fork of [Remote Control](https://github.com/Peteroooooooo/remote-control) under [AGPL-3.0](LICENSE). Find the corresponding source under [rcY tags](https://github.com/YChen0317/rcY/tags).

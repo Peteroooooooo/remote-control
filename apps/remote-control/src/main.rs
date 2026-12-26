@@ -233,9 +233,6 @@ enum Cmd {
     WslSshConfig { device: String },
     #[cfg(windows)]
     #[command(hide = true)]
-    WslActivate { distro: String },
-    #[cfg(windows)]
-    #[command(hide = true)]
     PrivacyWatch { marker: std::path::PathBuf, #[arg(default_value_t = 0)] generation: u64 },
     /// Open an interactive shell on a remote device in this terminal.
     Shell {
@@ -587,7 +584,6 @@ fn needs_parent_console() -> bool {
                 | "desktop-icons"
                 | "privacy-overlay"
                 | "privacy-watch"
-                | "wsl-activate"
                 | "apply-update"
                 | "fix-net"
                 | "preview-view"
@@ -751,8 +747,6 @@ fn main() -> Result<()> {
             term::wsl::run(&device, Some(addr))
         }
         Cmd::WslSshConfig { device } => term::wsl::config(&device),
-        #[cfg(windows)]
-        Cmd::WslActivate { distro } => term::wsl::activate(&distro),
         #[cfg(windows)]
         Cmd::PrivacyWatch { marker, generation } => privacy::watch(&marker, generation),
         Cmd::Shell { device } => exit_with(term::shell(&device)),

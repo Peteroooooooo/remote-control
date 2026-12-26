@@ -231,6 +231,17 @@ fn unmapped(remote: bool, ev: Ref) -> Ref {
     if remote { std::ptr::null_mut() } else { ev }
 }
 
+fn local_buttons() -> u32 {
+    use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGMouseButton};
+    let mut buttons = 0;
+    for button in 0..5 {
+        if CGEventSource::button_state(CGEventSourceStateID::CombinedSessionState, CGMouseButton(button)) {
+            buttons |= 1 << button;
+        }
+    }
+    buttons
+}
+
 unsafe extern "C" fn event(_: Ref, kind: u32, ev: Ref, info: Ref) -> Ref {
     let state = unsafe { &mut *info.cast::<TapState<'_>>() };
     let c = &mut state.capture;
@@ -241,6 +252,7 @@ unsafe extern "C" fn event(_: Ref, kind: u32, ev: Ref, info: Ref) -> Ref {
     match tap_action(kind, &mut state.timeouts) {
         TapAction::Reenable => {
             unsafe { CGEventTapEnable(state.tap, true) };
+            if !c.remote { c.local_buttons = local_buttons(); }
             return ev;
         }
         TapAction::Stop => {
@@ -262,6 +274,9 @@ unsafe extern "C" fn event(_: Ref, kind: u32, ev: Ref, info: Ref) -> Ref {
         }
     }
     let handled = match kind {
+        // The tap may have started after the button-down, or missed it
+        // during a timeout. Never divert an in-progress local drag.
+        6 | 7 | 27 if !c.remote => false,
         5..=7 | 27 => {
             let (x, y) = global_position(unsafe { CGEventGetLocation(ev) });
             c.motion(x, y, field(4) as i32, field(5) as i32)
@@ -333,6 +348,7 @@ pub(super) fn capture(c: &mut Capture, wake: &Wake, keys: KeyMode) -> Result<()>
         let run = CFRunLoopGetCurrent();
         CFRunLoopAddSource(run, source, kCFRunLoopDefaultMode);
         CGEventTapEnable(tap, true);
+        state.capture.local_buttons = local_buttons();
         *wake.0.lock().unwrap() = Some(run as usize);
         if enabled.load(Ordering::Acquire) {
             CFRunLoopRun();

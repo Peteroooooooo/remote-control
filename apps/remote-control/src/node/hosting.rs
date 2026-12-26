@@ -986,10 +986,17 @@ impl Shared {
     }
 }
 
-pub(super) fn term_lease(sh: &Shared, target: EndpointId) -> TermLease {
+pub(super) fn term_lease(sh: &Shared, target: EndpointId, open: &term::Open) -> TermLease {
+    let scope = if crate::files::browser::is_desktop_drop(open) {
+        TermScope::DesktopDrop
+    } else if background_request(open) {
+        TermScope::Background
+    } else {
+        TermScope::Terminal
+    };
     let _admission = sh.st.lock().unwrap();
     let mut pool = sh.term_pool.lock().unwrap();
-    let entry = pool.entry(target).or_insert_with(|| Arc::new(TermEntry {
+    let entry = pool.entry((target, scope)).or_insert_with(|| Arc::new(TermEntry {
         conn: Default::default(),
         usage: Mutex::new(TermUsage { active_streams: 0, last_idle: Instant::now() }),
     }));
@@ -1045,7 +1052,7 @@ async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, 
     // Connected from this node's own device key: empty proof authenticates directly as `sh.me`.
     open.proof.clear();
 
-    let lease = term_lease(&sh, target);
+    let lease = term_lease(&sh, target, &open);
     let (conn, mut q_send, mut q_recv) = match open_pooled_term_stream(&sh, target, &lease).await {
         Ok(x) => x,
         Err(e) => {
@@ -1286,6 +1293,58 @@ fn admit_kvm<'a>(sh: &'a Shared, device: EndpointId, conn: &Connection) -> Resul
     drop(st);
     sh.changed();
     Ok(KvmUse(sh, conn.stable_id()))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn background_ssh_survives_desktop_drop_connection_close() -> Result<()> {
+    use iroh::{RelayMode, endpoint::presets::Minimal};
+    let dir = super::handoff_tests::temp_dir("drop-ssh-isolation");
+    std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n")?;
+    let mut opts = test_options();
+    opts.key = dir.join("device.key");
+    opts.lan = false;
+    #[cfg(win_mac_desktop)]
+    { opts.manage_vdisplays = false; }
+    let node = Node::start(opts).await?;
+    let sh = &node.sh;
+    let sink = Endpoint::builder(Minimal).relay_mode(RelayMode::Disabled)
+        .clear_ip_transports().bind_addr("127.0.0.1:0")?
+        .alpns(vec![term::ALPN.to_vec()]).bind().await?;
+    let id = sink.id();
+    sh.st.lock().unwrap().store.add(id).addrs = sink.bound_sockets();
+    let ssh = term::Open::basic(term::What::WslSsh, String::new(), String::new());
+    let mut upload = term::Open::basic(term::What::Put, "~/Downloads/test".into(), "rcy/desktop-drop/1".into());
+    upload.flags = term::protocol::FLAG_SAFE_FILE;
+    let ssh_lease = term_lease(sh, id, &ssh);
+    let upload_lease = term_lease(sh, id, &upload);
+    assert!(!Arc::ptr_eq(&ssh_lease.0, &upload_lease.0));
+    assert!(Arc::ptr_eq(&ssh_lease.0, &term_lease(sh, id, &ssh).0));
+
+    // A loopback peer exercises the actual iroh transport without launching WSL.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let accept = || async { sink.accept().await.context("sink stopped")?.await.map_err(anyhow::Error::from) };
+        let ((ssh_conn, mut ssh_tx, _), ssh_host) =
+            tokio::try_join!(open_pooled_term_stream(sh, id, &ssh_lease), accept())?;
+        let ((drop_conn, _drop_tx, _), drop_host) =
+            tokio::try_join!(open_pooled_term_stream(sh, id, &upload_lease), accept())?;
+        assert_ne!(ssh_conn.stable_id(), drop_conn.stable_id());
+        drop_host.close(net::CLOSE_DISCONNECTED.into(), b"desktop ended");
+        drop_conn.closed().await;
+        assert!(ssh_conn.close_reason().is_none());
+        ssh_tx.write_all(b"still connected").await?;
+        ssh_tx.finish()?;
+        assert_eq!(ssh_host.accept_bi().await?.1.read_to_end(32).await?, b"still connected");
+        anyhow::Ok(())
+    }).await??;
+    drop((ssh_lease, upload_lease));
+    sh.reap_idle_terms(Instant::now() + Duration::from_secs(181));
+    assert!(sh.term_pool.lock().unwrap().is_empty());
+    sink.close().await;
+    node.stop().await;
+    drop(node);
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
 }
 
 #[cfg(test)]

@@ -371,6 +371,84 @@ impl Offer {
 mod tests {
     use super::*;
 
+    // rc/files/1 as used by Android at upstream 926b9ca6. Decode the fixed
+    // bytes independently of encode so a coordinated codec change still fails.
+    const ANDROID_ID: u128 = 0x0001_0203_0405_0607_0809_0a0b_0c0d_0e0f;
+
+    fn v1_frame(wire: &[u8]) -> Result<Frame> {
+        let mut input = BytesMut::from(wire);
+        let frame = Frame::decode(&mut input)?.expect("incomplete v1 frame");
+        assert!(input.is_empty());
+        Ok(frame)
+    }
+
+    fn check_v1_request(request: Request, wire: &[u8]) -> Result<()> {
+        assert_eq!(Request::decode(v1_frame(wire)?)?, request);
+        assert_eq!(request.encode()?.encode()?.as_ref(), wire);
+        Ok(())
+    }
+
+    fn check_v1_reply(reply: Reply, wire: &[u8]) -> Result<()> {
+        assert_eq!(Reply::decode(v1_frame(wire)?)?, reply);
+        assert_eq!(reply.encode()?.encode()?.as_ref(), wire);
+        Ok(())
+    }
+
+    #[test]
+    fn android_v1_file_transfer_and_resume_match_upstream_wire() -> Result<()> {
+        assert_eq!(FILES_ALPN, b"rc/files/1");
+        assert_eq!(MAX_CHUNK, 65_536);
+        let id = ANDROID_ID;
+        let file = FilePath { relative: "文/a".into() };
+        let len = 0x1_0000_0002;
+        let offset = 0x1_0000_0000;
+        check_v1_request(Request::PutInit {
+            id, file: file.clone(), len, modified_ms: -2, kind: EntryKind::File,
+        }, &[
+            0, 0, 0, 41, 4, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+            0, 5, 0xe6, 0x96, 0x87, b'/', b'a', 0, 0, 0, 1, 0, 0, 0, 2,
+            255, 255, 255, 255, 255, 255, 255, 254, 0,
+        ])?;
+        check_v1_request(Request::GetInit { id, offset }, &[
+            0, 0, 0, 25, 5, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+            0, 0, 0, 1, 0, 0, 0, 0,
+        ])?;
+        check_v1_reply(Reply::Ready { len, modified_ms: -2, resume_offset: offset }, &[
+            0, 0, 0, 26, 9, 3, 0, 0, 0, 1, 0, 0, 0, 2,
+            255, 255, 255, 255, 255, 255, 255, 254, 0, 0, 0, 1, 0, 0, 0, 0,
+        ])?;
+        let data = Frame { kind: Kind::Data, payload: Bytes::from_static(b"hi") };
+        let finish = Frame { kind: Kind::Finish, payload: Bytes::new() };
+        let data_wire = b"\0\0\0\x03\x07hi";
+        let finish_wire = b"\0\0\0\x01\x08";
+        assert_eq!(v1_frame(data_wire)?, data);
+        assert_eq!(v1_frame(finish_wire)?, finish);
+        assert_eq!(data.encode()?.as_ref(), data_wire);
+        assert_eq!(finish.encode()?.as_ref(), finish_wire);
+        check_v1_reply(Reply::Stored { file }, &[0, 0, 0, 9, 9, 4, 0, 5, 0xe6, 0x96, 0x87, b'/', b'a'])
+    }
+
+    #[test]
+    fn android_v1_offers_receipts_and_text_match_upstream_wire() -> Result<()> {
+        let id = ANDROID_ID;
+        check_v1_request(Request::Pending, &[0, 0, 0, 1, 1])?;
+        check_v1_reply(Reply::Pending(vec![]), &[0, 0, 0, 4, 9, 1, 0, 0])?;
+        check_v1_reply(Reply::Incoming(vec![Offer {
+            id, name: "a".into(), len: 2, modified_ms: 42, kind: EntryKind::File,
+        }]), &[
+            0, 0, 0, 40, 9, 2, 0, 1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+            0, 1, b'a', 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 42, 0,
+        ])?;
+        check_v1_request(Request::Ack { id }, &[
+            0, 0, 0, 17, 2, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        ])?;
+        check_v1_reply(Reply::Done, &[0, 0, 0, 2, 9, 5])?;
+        check_v1_request(Request::PutText { id, text: "文".into() }, &[
+            0, 0, 0, 20, 11, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0xe6, 0x96, 0x87,
+        ])?;
+        check_v1_reply(Reply::Text("文".into()), &[0, 0, 0, 5, 9, 6, 0xe6, 0x96, 0x87])
+    }
+
     #[test]
     fn split_input_and_consecutive_frames() {
         let mut input = BytesMut::new();

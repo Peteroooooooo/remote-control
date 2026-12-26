@@ -2,6 +2,8 @@ target/
 /rc-relay-state/
 /measurements-raw
 /docs/*
+!/docs/RCY_MOD_GUIDE.md
+!/docs/RELEASE_CHECKLIST.md
 !/docs/index.html
 !/docs/desktop.html
 !/docs/android.html

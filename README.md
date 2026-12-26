@@ -19,10 +19,12 @@
   </picture>
 </div>
 
-本分支的宿舍 KVM、WSL SSH、文件拖放与单向同步见 [rcY 使用指南](docs/RCY_MOD_GUIDE.md)。上方下载链接指向上游版本。
+**rcY 1.4.0-rc.1 候选版**面向 Windows x64 被控端和 Windows x64、macOS ARM64、Android ARM64 主控端。请在 [rcY Releases](https://github.com/YChen0317/rcY/releases) 查找标为 Pre-release 的对应版本，以该版本实际附件为准。上游安装包不含 rcY 扩展。
+
+Windows 和 Mac 可在「设置 → rcY」配置宿舍 KVM、WSL SSH 和单向目录同步。两端建议同时升级，避免结束桌面拖放时连带中断同一主机的 SSH。Android 支持虚拟屏与缩放记忆。详见 [rcY 使用指南](docs/RCY_MOD_GUIDE.md) 和[发布验收清单](docs/RELEASE_CHECKLIST.md)。
 
 > [!IMPORTANT]
-> **更新须知**：大版本迭代**不保证向后兼容**。升级时请将**所有 Windows / macOS / Linux 电脑端、Android / iOS 端及自建中转（`rc-relay`）同时更新到最新版本**，新旧混用可能导致连不上或中途断连。
+> **升级前**请备份配置、索引和目标目录。单向同步会覆盖同路径文件，不传播删除。旧任务即使设置了 `enabled: true` 也会暂停，核对目标后点「启动监听」才能恢复自动启动。大版本混用可能导致连接失败，请同时检查自建中转的兼容性。
 
 ---
 
@@ -30,7 +32,7 @@
 
 - **高刷高清、跨平台互控**：Windows、macOS（测试版）与 Linux（测试版，支持 X11 / Wayland 及无头服务端）均可互控，最高 144 fps、4:4:4 清晰文字和无损音质（Windows / macOS 被控静音也能听声音），支持双向文件剪贴板、跨屏拉窗、自定义快捷键与一键隐藏（老板键）；Windows 被控另支持无屏建虚拟屏（60–240Hz 刷新率）、按屏独立缩放、多屏独立副窗、游戏鼠标与锁屏控制。
 - **双向文件与文本传输**：Windows / macOS / Linux / Android / iOS 全端支持直传文件、文件夹与文本，支持断点续传、离线队列投递、接收确认/拒收与自定义保存目录；锁屏或撤权时实时中断保护。
-- **隐私屏**：远控时一键遮住对方屏幕并锁住本地键鼠，防旁人偷看，支持连上自动开、断开自动锁屏（支持 Windows 与 macOS 被控）。
+- **隐私屏**支持在 Windows 和 macOS 被控端遮挡屏幕、拦截本地输入，并在断开时尝试锁屏。Windows 故障恢复时可能在锁屏失败后重新显示桌面，首次使用请在有人值守的环境验证。
 - **手机 / 平板导播台**：Android 与 iOS（测试版）都能控 Windows、macOS 与 Linux，连上就能实时预览桌面与所有窗口；支持触控板 / 直触双模式、悬浮键盘和外接键鼠；Android 另有双向剪贴板同步、虚拟屏刷新率选择、原生多点触控、虚拟手柄与虚拟键鼠（内置 FPS / MMO 预设、自定义布局编辑器、轮盘快捷键、连发、陀螺仪瞄准与分享码导入导出，见 [Android 指南](docs/guides/android.md)），iOS 另有画中画与 Apple Pencil（[iOS 指南](docs/guides/ios.md)）。
 - **Xbox 手柄**：Windows 被控支持实体手柄直通与 Android 屏幕虚拟手柄（最多 4 个、带震动）。
 - **原生 AI Agent 与命令行**：一键装好 Skill，Claude Code / Codex 就能跨电脑干两件事——**像人一样直接看屏幕点桌面软件**（截屏、识别按钮、点击输入，无需命令行），以及**远程跑命令、传文件**。
@@ -99,9 +101,9 @@
 
 ### 1. 远程桌面（Windows / macOS / Linux）
 
-- **Windows**：从 [GitHub Releases](https://github.com/YChen0317/rcY/releases) 下载 `remote-control.exe` 直接运行。双击以普通用户权限运行；如需点击控制管理员窗口（任务管理器、安装程序等）、查看 UAC 弹窗、发送 `Ctrl+Alt+Del` 或锁屏解锁，请安装后台服务（见[第 3 节](#3-后台服务与常驻)）。
-- **macOS（测试版，macOS 13+）**：从 [GitHub Releases](https://github.com/YChen0317/rcY/releases) 下载 `arm64` 或 `x86_64` 压缩包，拖入「应用程序」运行；未公证放行、系统权限与键位说明见 [macOS 使用指南](docs/guides/macos.md)。
-- **Linux（测试版，amd64 / arm64）**：从 [GitHub Releases](https://github.com/YChen0317/rcY/releases) 下载 `desktop`（`.deb`，Ubuntu 24.04，X11 + Wayland Portal）、`desktop-legacy`（`.deb`，glibc 2.28+，Debian 11/12 & Ubuntu 20.04+，X11）或 `headless`（`.tar.gz`，glibc 2.28+，AlmaLinux 8 / Debian 11-12 / Ubuntu 20.04+，纯终端 / `exec` / `cp` 无头服务），详见 [Linux 打包与选型说明](apps/remote-control/src/linux/PACKAGING.md)。
+- **Windows x64** 从 [rcY Releases](https://github.com/YChen0317/rcY/releases) 下载 `remote-control.exe` 直接运行。双击以普通用户权限运行。如需点击控制管理员窗口（任务管理器、安装程序等）、查看 UAC 弹窗、发送 `Ctrl+Alt+Del` 或锁屏解锁，请安装后台服务（见[第 3 节](#3-后台服务与常驻)）。
+- **macOS 13+（测试版）** 的默认包是 `remote-control-macos-arm64.zip`。解压后将应用拖入「应用程序」。Intel Mac 需单独构建或选择包含 `x86_64` 的版本。权限与键位说明见 [macOS 使用指南](docs/guides/macos.md)。
+- **Linux（测试版，amd64 / arm64）** 需另选 `linux` 或 `all` 构建。`desktop` 支持 X11 和 Wayland Portal，`desktop-legacy` 适用于旧系统的 X11，`headless` 是无头服务。详见 [Linux 打包与选型说明](apps/remote-control/src/linux/PACKAGING.md)。
 
 局域网内自动发现对方，点「控制」即连；跨网络复制连接码（或扫码），主控端直接 `Ctrl+V` / `⌘V` 粘贴。常用电脑点「记住」并设为「我的设备」后可免确认直连；虚拟屏（支持 60–240Hz 刷新率）、按屏缩放、独立副窗（仅 Windows 被控）、跨屏拉窗与隐私屏均在工具栏菜单一键开启，Windows / macOS 被控端静音时主控仍可正常听声音，并可在设置中自定义快捷键与一键隐藏（老板键）。
 
@@ -109,8 +111,8 @@
 
 双端均支持控制 **Windows、macOS 与 Linux**（连接 Mac 自动切换 Mac 键位与快捷键），并支持与电脑双向互传文件、相册图片与文本：
 
-- **Android**：下载 `remote-control.apk`（约 7.4 MB，Android 10+，arm64），支持局域网发现、离线扫码、电脑导播台、双向剪贴板同步、虚拟屏刷新率选择、触控板 / 直触双模式、外接键鼠与游戏鼠标、虚拟手柄与虚拟键鼠（内置 FPS / MMO 预设、自定义布局编辑器、轮盘快捷键、连发、陀螺仪瞄准、分享码导入导出），详见 [Android 使用指南](docs/guides/android.md)。
-- **iOS / iPadOS（测试版，iOS 16+）**：从 GitHub Actions 获取未签名 IPA 自签安装，支持导播台、画中画（PiP）、Apple Pencil 与 iPad 外接键鼠，详见 [iOS 使用指南](docs/guides/ios.md)。
+- **Android 10+ ARM64** 安装同一版本的签名包 `remote-control.apk`，支持局域网发现、离线扫码、电脑导播台、双向剪贴板同步、虚拟屏刷新率选择、触控板 / 直触双模式、外接键鼠与游戏鼠标、虚拟手柄与虚拟键鼠（内置 FPS / MMO 预设、自定义布局编辑器、轮盘快捷键、连发、陀螺仪瞄准、分享码导入导出），详见 [Android 使用指南](docs/guides/android.md)。
+- **iOS / iPadOS（测试版，iOS 16+）** 需另选 `ios` 或 `all` 构建，取得未签名 IPA 后自行签名安装，支持导播台、画中画（PiP）、Apple Pencil 与 iPad 外接键鼠，详见 [iOS 使用指南](docs/guides/ios.md)。
 
 > [!TIP]
 > **Android 外接键鼠 & 游戏鼠标**：插上或蓝牙配对键鼠即可像电脑一样直接操作。3D 游戏视角与游戏内菜单默认**自动切换**；若个别游戏视角转不动，在控制中心点 **「游戏鼠标」** 或按 `Ctrl+Alt+Shift+G` 手动接管；短按 `Esc` 正常传给电脑（开菜单 / 取消），**长按 `Esc` 1 秒**强制释放鼠标指针。
@@ -178,12 +180,17 @@ remote-control cp .\src laptop:Desktop --exclude target # 传文件或文件夹�
 | `install-service` / `uninstall-service` | 安装 / 卸载后台服务（仅 Windows，需管理员）                                                                                        |
 | `service-status`                          | 查看后台服务状态（仅 Windows）                                                                                                     |
 | `doctor`                                  | 网络诊断（IPv6 / 防火墙 / 中转）                                                                                                   |
-| `update`                                  | 检查并安装更新（`--check` / `-y`，仅 Windows 自动替换）                                                                        |
+| `kvm` / `rcy-config` | 配置 KVM、网络白名单及场景开关。`F12` 返回本机 |
+| `wsl-ssh-config` / `wsl-proxy` / `wsl-tunnel` | 生成配置，通过 OpenSSH 或本机端口连接 Windows 上的 WSL |
+| `sync <设备> <目录>` | 单向同步。`--watch` 持续监听，`--verify` 重新计算内容摘要并推送差异 |
+| `update` | rcY 桌面自更新已停用，请从本仓库手动下载 |
 | `id` / `host`                           | 显示本机 64 位设备 ID / 无窗口后台在线                                                                                             |
 
 </details>
 
 ### 5. 部署自建中转（无法直连时必需）
+
+中转镜像由单独的 `relay-v*` 标签发布。下例的 `latest` 指向已发布的稳定镜像。若仅有候选版，请先确认镜像已发布并改用对应版本号，例如 `1.4.0-rc.1`。
 
 ```yaml
 services:
@@ -207,7 +214,7 @@ volumes:
 
 ### 6. 命令行配置与批量部署（仅 Windows 被控端）
 
-面向多台 Windows 被控电脑的**零确认批量装机、远程改配置/换中转与一键批量升级**，完整指南见 [批量部署与远程运维](docs/guides/remote-deploy.md)。
+Windows 支持批量装机、远程修改配置和切换中转。rcY 未启用远程升级。部署说明见 [批量部署与远程运维](docs/guides/remote-deploy.md)。
 
 - **图形界面（发给他人双击安装）**：主控端运行 `remote-control set fleet on` 开启设置页「远程运维与批量部署」，点击 **导出 `deploy.toml`**（或 **复制 PowerShell 命令**），发给目标电脑执行即可自动装服务并加入主控列表，双端免确认。
 - **命令行部署**：
@@ -221,7 +228,7 @@ remote-control set relay rcr1… public off host-only on allow <主控批量码>
 remote-control install-service
 ```
 
-> 批量加入为**单向授权**（主控可免确认控制、改配置和升级，被控不能反控主控）；制作系统克隆母盘时请勿打包 `%APPDATA%\remote-control\device.key`。
+> 批量加入为**单向授权**（主控可免确认控制和改配置，被控不能反控主控）。制作系统克隆母盘时请勿打包 `%APPDATA%\remote-control\device.key`。
 
 <details>
 <summary>查看 <code>set</code> 参数速查与 <code>.bat</code> 模板</summary>
@@ -255,6 +262,7 @@ pause
 ## 更新与许可
 
 - 桌面版请从 [rcY Releases](https://github.com/YChen0317/rcY/releases) 手动下载。Windows 程序未做 Authenticode 签名，macOS 包采用临时签名且未经公证。rcY 尚未启用桌面自更新。
-- Android 从 rcY 检查更新，安装时必须匹配原签名。发布包保留 `com.rc.android`，无法覆盖安装由其他证书签名的同名应用。调试包使用 `com.rc.android.debug`。
+- 从相应版本的 `SHA256SUMS` 核对文件摘要。换版前先停止同步、退出程序并停止相关后台服务，保留原安装包及对应配置备份。回退时恢复匹配的程序和配置，另行还原已被覆盖的文件。详见[升级与回退](docs/RCY_MOD_GUIDE.md#升級與回退)。
+- Android 发布包为 `com.rc.android`。应用内更新检查稳定版，要求同签名且版本码更高。`1.4.0-rc.1` 的版本码为 `100400001`，低于 `1.4.0` 的 `100400099`。不同证书的同名应用无法直接覆盖，卸载会清除应用数据。并行测试可用 `com.rc.android.debug`。
 - EasyTier 是可选的外部插件。Windows 和 Android 继续使用[上游插件仓库](https://github.com/Peteroooooooo/rc-easytier-plugin)及其 CNB 镜像。这两个来源仅用于插件。
-- rcY 派生自 [Remote Control](https://github.com/Peteroooooooo/remote-control)，遵循 [AGPL-3.0](LICENSE) 许可。
+- rcY 派生自 [Remote Control](https://github.com/Peteroooooooo/remote-control)，遵循 [AGPL-3.0](LICENSE) 许可。对应源码见 [rcY 版本标签](https://github.com/YChen0317/rcY/tags)。

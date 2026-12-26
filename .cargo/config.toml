@@ -2,5 +2,5 @@
 rustflags = ["-C", "target-feature=+crt-static"]
 
 [target.aarch64-linux-android]
-# API 29 needs the Android-specific RELR tags.
-rustflags = ["-C", "link-arg=-Wl,--pack-dyn-relocs=relr,--use-android-relr-tags", "-C", "link-arg=-Wl,--icf=safe"]
+# API 29 needs Android RELR tags. NDK r27 needs explicit ELF alignment for 16 KiB devices.
+rustflags = ["-C", "link-arg=-Wl,--pack-dyn-relocs=relr,--use-android-relr-tags", "-C", "link-arg=-Wl,--icf=safe", "-C", "link-arg=-Wl,-z,max-page-size=16384"]

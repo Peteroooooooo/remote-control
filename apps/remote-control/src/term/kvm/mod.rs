@@ -332,6 +332,9 @@ struct Capture {
     handoff: mpsc::Sender<Handoff>,
     enabled: Arc<AtomicBool>,
     remote: bool,
+    // A press delivered locally must also be released locally. Track all
+    // mouse buttons, including mouse-side buttons and simultaneous drags.
+    local_buttons: u32,
     #[cfg(windows)]
     pending_entry: Option<(i32, i32)>,
     hotkeys: Hotkeys,
@@ -353,6 +356,7 @@ impl Capture {
             enabled,
             edge,
             remote: false,
+            local_buttons: 0,
             #[cfg(windows)]
             pending_entry: None,
             hotkeys: Hotkeys::default(),
@@ -432,6 +436,21 @@ impl Capture {
     }
 
     fn event(&mut self, msg: Msg) -> bool {
+        if let Msg::MouseButton { button, down } = msg
+            && !self.remote
+        {
+            if let Some(bit) = 1u32.checked_shl(u32::from(button)) {
+                if down {
+                    self.local_buttons |= bit;
+                    // A click can arrive between posting ENTER and parking.
+                    #[cfg(windows)]
+                    { self.pending_entry = None; }
+                } else {
+                    self.local_buttons &= !bit;
+                }
+            }
+            return false;
+        }
         if let Msg::Key { scan, down } = msg
             && self.enabled.load(Ordering::Acquire)
             && self.shortcut(scan, down)
@@ -456,6 +475,11 @@ impl Capture {
     }
 
     fn enter(&mut self, x: i32, y: i32) -> bool {
+        if self.local_buttons != 0 {
+            #[cfg(windows)]
+            native::recheck_after_drag();
+            return false;
+        }
         #[cfg(windows)]
         if native::on_hook_thread() {
             // Never relay a click, key or move before parking really succeeded.
@@ -1298,6 +1322,30 @@ mod tests {
         server.close().await;
         let _ = std::fs::remove_dir_all(dir);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_drag_keeps_all_button_ups_local_across_edges_and_hotkeys() {
+        let (tx, mut rx) = input_channel();
+        let (handoff, mut requests) = mpsc::channel(2);
+        let mut c = Capture::new(tx, handoff, Arc::new(AtomicBool::new(true)), Edge::Right);
+        for button in [0, 4] {
+            assert!(!c.event(Msg::MouseButton { button, down: true }));
+        }
+        assert!(!c.motion(1, 0, 1, 0));
+        assert!(!c.event(Msg::MouseButton { button: 0, down: false }));
+        assert!(!c.motion(1, 0, 1, 0));
+        c.hotkeys.held = CTRL | SHIFT | ALT;
+        assert!(c.shortcut(0x25, true));
+        assert!(c.shortcut(0x25, false));
+        assert!(!c.remote && requests.is_empty() && rx.rx.is_empty());
+        assert!(!c.event(Msg::MouseButton { button: 4, down: false }));
+        assert!(c.motion(1, 0, 1, 0));
+        assert_eq!(requests.try_recv(), Ok(Handoff::Enter));
+        assert_eq!(rx.recv().await, Some(Msg::ReleaseAll));
+        assert!(c.event(Msg::MouseButton { button: 0, down: true }));
+        assert!(c.event(Msg::MouseButton { button: 0, down: false }));
+        assert_eq!(c.local_buttons, 0);
     }
 
     #[tokio::test]

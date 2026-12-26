@@ -15,7 +15,7 @@ pub(crate) use host::Host;
 #[cfg(feature = "desktop")]
 pub(crate) use platform::default_dir as default_download_dir;
 #[cfg(all(windows, feature = "desktop"))]
-pub(crate) use platform::public_download_dir;
+pub(crate) use platform::{clip_file_key, public_download_dir};
 
 use std::{
     io::{Read, Seek, SeekFrom, Write},

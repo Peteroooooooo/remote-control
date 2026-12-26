@@ -35,7 +35,7 @@ fn overlay_deps(handle: OverlayHandle, console_sid: Option<u32>) -> EnableDeps<'
     EnableDeps {
         driver_state: Box::new(|| DriverState::NotInstalled),
         physical_healthy: Box::new(|| true),
-        attach_physical: Box::new(|_, _, _| unreachable!("attach_physical must not run")),
+        attach_physical: Box::new(|_, _, _, _| unreachable!("attach_physical must not run")),
         remove_physical: Box::new(|| Ok(())),
         start_overlay: Box::new(move |_| Ok(handle)),
         start_staged_overlay: Box::new(|_| unreachable!("start_staged_overlay must not run")),
@@ -138,6 +138,7 @@ fn session_id_change_or_missing_never_confirms_workstation_lock() {
         len: size_of::<WTSINFOEXW>() as u32,
         level: Some(1),
         flags: Some(WTS_SESSIONSTATE_LOCK as i32),
+        logon_time: Some(1234),
     };
     assert!(LockProbe::evaluate(Some(1), Some(1), locked));
     assert!(!LockProbe::evaluate(Some(1), Some(2), locked));
@@ -179,7 +180,7 @@ fn prefer_physical_falls_back_before_topology_write_and_does_not_fallback_after_
             EnableDeps {
                 driver_state: Box::new(|| DriverState::Installed),
                 physical_healthy: Box::new(|| true),
-                attach_physical: Box::new(|_, _, _| bail!("CCD write state unknown")),
+                attach_physical: Box::new(|_, _, _, _| bail!("CCD write state unknown")),
                 remove_physical: Box::new(|| Ok(())),
                 start_overlay: Box::new(|_| panic!("must not fall back after attach error")),
                 start_staged_overlay: Box::new(|_| unreachable!("start_staged_overlay must not run")),
@@ -232,7 +233,7 @@ fn active_privacy_rejects_live_mode_switch_and_keeps_existing_protection() {
             EnableDeps {
                 driver_state: Box::new(|| DriverState::Installed),
                 physical_healthy: Box::new(|| true),
-                attach_physical: Box::new(|_, _, _| Ok(Some("priv-slot-0".into()))),
+                attach_physical: Box::new(|_, _, _, _| Ok(Some("priv-slot-0".into()))),
                 remove_physical: Box::new(|| Ok(())),
                 start_overlay: Box::new(|_| unreachable!()),
                 start_staged_overlay: Box::new(|_| unreachable!()),
@@ -253,7 +254,7 @@ fn active_privacy_rejects_live_mode_switch_and_keeps_existing_protection() {
             EnableDeps {
                 driver_state: Box::new(|| DriverState::Installed),
                 physical_healthy: Box::new(|| true),
-                attach_physical: Box::new(|_, _, _| unreachable!()),
+                attach_physical: Box::new(|_, _, _, _| unreachable!()),
                 remove_physical: Box::new(|| panic!("must not remove physical")),
                 start_overlay: Box::new(|_| panic!("must not start overlay")),
                 start_staged_overlay: Box::new(|_| panic!("must not stage overlay")),
@@ -304,7 +305,7 @@ fn physical_deps(
     EnableDeps {
         driver_state: Box::new(|| DriverState::Installed),
         physical_healthy: Box::new(move || healthy),
-        attach_physical: Box::new(move |_, _, _| Ok(Some(display_id.into()))),
+        attach_physical: Box::new(move |_, _, _, _| Ok(Some(display_id.into()))),
         remove_physical: Box::new(move || {
             removed.store(true, Ordering::SeqCst);
             Ok(())
@@ -429,6 +430,9 @@ fn exhausted_disconnect_releases_input_even_when_lock_is_unavailable() {
     assert!(ctrl.is_active());
     ctrl.emergency_release_locked();
     assert!(!ctrl.is_active());
+    assert!(lock_warning_path(&key).is_file());
+    let status = std::fs::read_to_string(key.with_file_name("rcy-privacy-recovery.txt")).unwrap();
+    assert_eq!(status, "lock=unconfirmed\ndisplay=restored\n");
     let _ = std::fs::remove_dir_all(key.parent().unwrap());
 }
 
@@ -458,6 +462,7 @@ fn lock_first_disable_releases_input_blocker_even_when_topology_restore_fails() 
     }
     assert!(ctrl.is_physical_active());
     assert!(ctrl.inner.lease.lock().unwrap().as_ref().unwrap().input_blocker.is_none());
+    assert!(!ctrl.inner.lease.lock().unwrap().as_ref().unwrap().lock_failed);
 
     // Retry succeeds and clears the lease.
     {

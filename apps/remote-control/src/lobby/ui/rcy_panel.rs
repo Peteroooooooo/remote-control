@@ -55,6 +55,33 @@ fn notify_viewers(_key: &Path) {
     }
 }
 
+#[cfg(windows)]
+fn show_lock_warning(ctx: &egui::Context, key: &Path) {
+    if backend::PREVIEW { return; }
+    let path = crate::privacy::lock_warning_path(key);
+    let id = egui::Id::new(("privacy-lock-warning", &path));
+    let now = std::time::Instant::now();
+    let (next, mut show) = ctx.data_mut(|d| d.get_temp::<(std::time::Instant, bool)>(id)).unwrap_or((now, false));
+    if now >= next {
+        show = path.is_file();
+        ctx.data_mut(|d| d.insert_temp(id, (now + std::time::Duration::from_secs(3), show)));
+    }
+    if !show { return; }
+    egui::Window::new(tr("隐私屏安全警告", "Privacy screen warning"))
+        .collapsible(false).resizable(false).default_width(360.).show(ctx, |ui| {
+            ui.colored_label(ui.visuals().error_fg_color, tr(
+                "隐私屏异常恢复时未能确认 Windows 已锁定。现场人员可能看到了桌面，请立即检查本机。",
+                "Windows lock was not confirmed during privacy screen recovery. Your desktop may have been visible. Check this computer now.",
+            ));
+            if ui.button(tr("我已知晓", "Acknowledge")).clicked() {
+                if let Err(e) = std::fs::remove_file(&path) {
+                    crate::log!("privacy: cannot acknowledge warning: {e}");
+                }
+                ctx.data_mut(|d| d.remove::<(std::time::Instant, bool)>(id));
+            }
+        });
+}
+
 pub(super) fn scene_menu(ui: &mut egui::Ui) {
     let summary = rcy::scene_summary();
     let controls = rcy::manager::controls();
@@ -386,6 +413,8 @@ impl App {
     }
 
     pub(super) fn rcy_panel(&mut self, ctx: &egui::Context, snap: &Snap) {
+        #[cfg(windows)]
+        show_lock_warning(ctx, self.b.profile_key());
         if let Some(peer) = self.b.take_browser()
             && let Some(d) = snap.devs.iter().find(|d| d.listed && !d.phone && d.id == peer)
         {

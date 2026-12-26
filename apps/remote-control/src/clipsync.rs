@@ -18,7 +18,6 @@
 
 use std::{
     collections::VecDeque,
-    path::PathBuf,
     sync::{Arc, Mutex, Weak},
     time::Instant,
 };
@@ -158,7 +157,7 @@ pub struct ClipSync {
     decode: Arc<tokio::sync::Semaphore>,
     order: Mutex<ClipOrder>,
     /// Files copied here, by copy seq: where each entry of the list sent is.
-    served: Mutex<VecDeque<(u32, Arc<Vec<PathBuf>>)>>,
+    served: Mutex<VecDeque<(u32, Vec<Option<clipfiles::ServedFile>>)>>,
     /// Files are read as the console user (a host running as the service).
     service: bool,
 }
@@ -218,9 +217,10 @@ impl ClipSync {
         Ok(sync)
     }
 
-    fn served_path(&self, seq: u32, index: u32) -> Option<PathBuf> {
+    fn served_file(&self, seq: u32, index: u32) -> Option<clipfiles::ServedFile> {
         let s = self.served.lock().unwrap();
-        s.iter().find(|(q, _)| *q == seq).and_then(|(_, p)| p.get(index as usize).cloned())
+        let (_, files) = s.iter().find(|(q, _)| *q == seq)?;
+        files.get(index as usize)?.clone()
     }
 
     pub fn on_offer(&self, seq: u32, _format: u8) {
@@ -303,7 +303,9 @@ async fn send_loop(
         let encoded = match content {
             Content::Text(text) => Ok(Ok((FORMAT_TEXT, text.into_bytes(), None))),
             Content::Files(roots) => {
-                let listed = tokio::task::spawn_blocking(crate::session_log::worker(move || crate::term_proc::as_user(service, || clipfiles::scan(&roots))?)).await;
+                let listed = tokio::task::spawn_blocking(crate::session_log::worker(move || {
+                    crate::term_proc::as_user(service, || clipfiles::scan_for_copy(&roots, limit))?
+                })).await;
                 match listed {
                     Ok(Ok((entries, paths))) => {
                         what = clipfiles::describe(&entries);
@@ -338,7 +340,7 @@ async fn send_loop(
             };
             if let Some(paths) = paths {
                 let mut served = s.served.lock().unwrap();
-                served.push_back((seq, Arc::new(paths)));
+                served.push_back((seq, paths));
                 if served.len() > SERVED {
                     served.pop_front();
                 }
@@ -399,6 +401,9 @@ pub(crate) async fn handle_incoming_stream(
 
 /// The other side pasting files copied here asks for them one by one.
 async fn serve_loop(conn: Connection, sync: Weak<ClipSync>) {
+    // A desktop takeover may pause KVM without closing its connection.
+    // Keep deferred file reads inside this binding's cancellation scope.
+    let mut transfers = tokio::task::JoinSet::new();
     loop {
         let (send, mut recv) = tokio::select! {
             _ = conn.closed() => break,
@@ -407,20 +412,21 @@ async fn serve_loop(conn: Connection, sync: Weak<ClipSync>) {
                 Err(_) => break,
             },
         };
+        while transfers.try_join_next().is_some() {}
         let sync = sync.clone();
-        tokio::spawn(crate::session_log::task(async move {
+        transfers.spawn(crate::session_log::task(async move {
             let mut kind = [0u8; 1];
             if recv.read_exact(&mut kind).await.is_err() || kind[0] != STREAM_FILE {
                 let _ = recv.stop(0u32.into());
                 return;
             }
-            let Some(sync) = sync.upgrade() else {
+            let Some(service) = sync.upgrade().map(|s| s.service) else {
                 let _ = recv.stop(0u32.into());
                 return;
             };
             let t0 = Instant::now();
-            let lookup = |seq, index| sync.served_path(seq, index);
-            match clipfiles::serve(send, recv, lookup, sync.service).await {
+            let lookup = |seq, index| sync.upgrade()?.served_file(seq, index);
+            match clipfiles::serve(send, recv, lookup, service).await {
                 Ok(n) => log!("clipboard: sent a pasted file ({} KB in {} ms)", n.div_ceil(1024), t0.elapsed().as_millis()),
                 Err(e) => log!("clipboard: sending a pasted file failed: {e:#}"),
             }
@@ -473,6 +479,7 @@ async fn receive_clipboard(mut r: RecvStream, sync: &ClipSync, conn: &Connection
         };
         #[cfg(not(target_os = "macos"))]
         let entries = Arc::new(clipfiles::decode_list(&data)?);
+        clipfiles::check_budget(&entries, sync.limit)?;
         let src = Arc::new(Source { conn: conn.clone(), rt: tokio::runtime::Handle::current(), seq });
         Content::Remote(Remote { src, entries })
     } else if format == FORMAT_TEXT {

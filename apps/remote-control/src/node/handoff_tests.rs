@@ -1530,8 +1530,9 @@ fn agent_cli_v2_pooled_multistream_e2e() {
             .clear_ip_transports().bind_addr("127.0.0.1:0").unwrap().alpns(vec![term::ALPN.to_vec()]).bind().await.unwrap();
         let id = sink.id();
         sh.st.lock().unwrap().store.add(id).addrs = sink.bound_sockets();
-        let a = term_lease(sh, id);
-        let b = term_lease(sh, id);
+        let open = term::Open::basic(term::What::Exec, String::new(), String::new());
+        let a = term_lease(sh, id, &open);
+        let b = term_lease(sh, id, &open);
         let (s1, s2, incoming) = tokio::join!(open_pooled_term_stream(sh, id, &a), open_pooled_term_stream(sh, id, &b),
             async { sink.accept().await.unwrap().await.unwrap() });
         let (mut s1, mut s2) = (s1.unwrap(), s2.unwrap());
@@ -1548,9 +1549,9 @@ fn agent_cli_v2_pooled_multistream_e2e() {
         assert_eq!(incoming.accept_bi().await.unwrap().1.read_to_end(4).await.unwrap(), b"live");
         drop((s2, b));
         sh.reap_idle_terms(Instant::now());
-        assert!(sh.term_pool.lock().unwrap().contains_key(&id));
+        assert!(sh.term_pool.lock().unwrap().contains_key(&(id, TermScope::Terminal)));
         sh.reap_idle_terms(Instant::now() + Duration::from_secs(181));
-        assert!(!sh.term_pool.lock().unwrap().contains_key(&id));
+        assert!(!sh.term_pool.lock().unwrap().contains_key(&(id, TermScope::Terminal)));
         sink.close().await;
         let file = dial_fresh(sh, host_id, rc_proto::files::FILES_ALPN).await.unwrap();
         super::lifecycle::renew(sh, false).await.unwrap();
@@ -1570,7 +1571,7 @@ fn agent_cli_v2_pooled_multistream_e2e() {
     assert!(out1.contains("pooled-1-你好"), "out1={out1:?}");
 
     let pooled_id_1 = rt.block_on(async {
-        let entry = ctrl_node.sh.term_pool.lock().unwrap().get(&host_id).cloned()?;
+        let entry = ctrl_node.sh.term_pool.lock().unwrap().get(&(host_id, TermScope::Terminal)).cloned()?;
         entry.conn.lock().await.as_ref().map(|c| {
             assert!(c.paths().iter().any(|p| p.is_selected() && matches!(p.remote_addr(), iroh::TransportAddr::Ip(a) if a.ip().is_loopback())),
                 "expected loopback CLI path: {}", net::describe_paths(c));
@@ -1644,7 +1645,7 @@ fn agent_cli_v2_pooled_multistream_e2e() {
 
     // 6. Verify ALL 5 commands (Exec + Gui) reused the EXACT same pooled QUIC connection!
     let pooled_id_2 = rt.block_on(async {
-        let entry = ctrl_node.sh.term_pool.lock().unwrap().get(&host_id).cloned()?;
+        let entry = ctrl_node.sh.term_pool.lock().unwrap().get(&(host_id, TermScope::Terminal)).cloned()?;
         entry.conn.lock().await.as_ref().map(|c| c.stable_id())
     }).expect("connection must still be pooled");
     assert_eq!(pooled_id_1, pooled_id_2, "all streams must reuse the same QUIC connection");

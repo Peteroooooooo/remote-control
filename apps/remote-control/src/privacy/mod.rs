@@ -216,7 +216,7 @@ impl Drop for Inner {
 struct EnableDeps<'a> {
     driver_state: Box<dyn FnOnce() -> DriverState + 'a>,
     physical_healthy: Box<dyn Fn() -> bool + 'a>,
-    attach_physical: Box<dyn FnOnce(&str, &str, VdisplaySpec) -> Result<Option<String>> + 'a>,
+    attach_physical: Box<dyn FnOnce(&str, &str, VdisplaySpec, Option<u32>) -> Result<Option<String>> + 'a>,
     remove_physical: Box<dyn Fn() -> Result<()> + 'a>,
     start_overlay: Box<dyn FnOnce(bool) -> Result<OverlayHandle> + 'a>,
     start_staged_overlay: Box<dyn FnOnce(bool) -> Result<OverlayHandle> + 'a>,
@@ -239,27 +239,103 @@ fn sentinel(key: &Path) -> PathBuf {
     key.with_file_name(MARKER_NAME)
 }
 
-// Zero denotes the legacy marker. New helpers must not unmask a fresh
-// session if the service restarts while a previous helper is backing off.
-fn marker_generation(path: &Path) -> Option<u64> {
+// Older markers identify only the generation (zero for the oldest format).
+// Restore those displays, but never guess which user should be locked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RecoveryTarget {
+    service: bool,
+    session: u32,
+    logon: i64,
+}
+
+fn read_marker(path: &Path) -> Option<(u64, Option<RecoveryTarget>)> {
     if path.file_name()? != MARKER_NAME { return None; }
     let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > (MARKER_CONTENT.len() + 8) as u64 { return None; }
+    if !meta.is_file() || meta.len() > (MARKER_CONTENT.len() + 21) as u64 { return None; }
     let contents = std::fs::read(path).ok()?;
-    match contents.strip_prefix(MARKER_CONTENT)? {
-        [] => Some(0),
-        bytes => Some(u64::from_le_bytes(bytes.try_into().ok()?)).filter(|&n| n != 0),
-    }
+    let data = contents.strip_prefix(MARKER_CONTENT)?;
+    if data.is_empty() { return Some((0, None)); }
+    let generation = u64::from_le_bytes(data.get(..8)?.try_into().ok()?);
+    if generation == 0 { return None; }
+    let target = match &data[8..] {
+        [] => None,
+        bytes if bytes.len() == 13 && bytes[0] <= 1 => Some(RecoveryTarget {
+            service: bytes[0] != 0,
+            session: u32::from_le_bytes(bytes[1..5].try_into().ok()?),
+            logon: i64::from_le_bytes(bytes[5..].try_into().ok()?),
+        }),
+        _ => return None,
+    };
+    Some((generation, target))
+}
+
+fn marker_generation(path: &Path) -> Option<u64> {
+    read_marker(path).map(|(generation, _)| generation)
 }
 
 fn valid_marker(path: &Path) -> bool {
     marker_generation(path).is_some()
 }
 
-fn mark_physical(path: &Path, generation: u64) -> Result<()> {
-    crate::store::with_file_lock(path, || {
-        crate::store::write_atomic(path, &[MARKER_CONTENT, &generation.to_le_bytes()].concat())
-    })
+fn mark_physical(path: &Path, generation: u64, target: Option<RecoveryTarget>) -> Result<()> {
+    let mut data = [MARKER_CONTENT, &generation.to_le_bytes()].concat();
+    if let Some(t) = target {
+        data.push(u8::from(t.service));
+        data.extend(t.session.to_le_bytes());
+        data.extend(t.logon.to_le_bytes());
+    }
+    crate::store::with_file_lock(path, || crate::store::write_atomic(path, &data))
+}
+
+pub(crate) fn lock_warning_path(key: &Path) -> PathBuf {
+    key.with_file_name("rcy-privacy-lock-warning")
+}
+
+fn warn_unconfirmed_lock(key: &Path) {
+    log!("privacy: WARNING: lock unconfirmed, desktop may be exposed during recovery");
+    // A subsequent successful display recovery must not erase the warning.
+    if let Err(e) = crate::store::write_atomic(&lock_warning_path(key), b"lock unconfirmed\n") {
+        log!("privacy: could not persist lock warning: {e:#}");
+    }
+}
+
+// The watchdog loses stdout along with its parent. Keep the two results on
+// disk, and never let a diagnostic write prevent a physical screen restore.
+fn recovery_status(marker: &Path, locked: bool, display: &str) {
+    let lock = if locked { "confirmed" } else { "unconfirmed" };
+    let status = format!("lock={lock}\ndisplay={display}\n");
+    let _ = crate::store::write_atomic(&marker.with_file_name("rcy-privacy-recovery.txt"), status.as_bytes());
+    log!("privacy: recovery lock={lock} display={display}");
+}
+
+fn recover_with_lock(
+    marker: &Path, generation: u64,
+    logon: impl FnOnce(u32) -> Option<i64>,
+    lock: impl FnOnce(bool, Option<u32>) -> bool,
+    restore: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if marker_generation(marker) != Some(generation) { return Ok(()); }
+    let locked = crate::store::with_file_lock(marker, || {
+        let Some((current, target)) = read_marker(marker) else { return Ok(None) };
+        if current != generation { return Ok(None); }
+        let confirmed = target.is_some_and(|t| {
+            t.logon > 0 && logon(t.session) == Some(t.logon) && lock(t.service, Some(t.session))
+        });
+        if !confirmed { warn_unconfirmed_lock(marker); }
+        recovery_status(marker, confirmed, "pending");
+        Ok(Some(confirmed))
+    })?;
+    let Some(locked) = locked else { return Ok(()) };
+    // The retry loop rechecks ownership under the same file lock before
+    // each display mutation, without holding it during backoff.
+    let result = restore();
+    let _ = crate::store::with_file_lock(marker, || {
+        if marker_generation(marker).is_none_or(|g| g == generation) {
+            recovery_status(marker, locked, if result.is_ok() { "restored" } else { "unconfirmed" });
+        }
+        Ok(())
+    });
+    result
 }
 
 // Give SudoVDA's three-second keepalive time to expire. Desktop transitions
@@ -308,13 +384,16 @@ pub(crate) fn watch(marker: &Path, generation: u64) -> Result<()> {
     use std::io::Read;
     use windows::Win32::Devices::Display::{SDC_APPLY, SDC_USE_DATABASE_CURRENT};
     if std::io::stdin().read(&mut [0])? != 0 { return Ok(()); }
+    crate::stats::QUIET.store(true, Ordering::Relaxed);
     crate::desktop::enable();
-    retry_restore(marker, generation, thread::sleep, || {
-        let _ = crate::desktop::follow();
-        crate::ccd::set_display_config(None, None, SDC_APPLY | SDC_USE_DATABASE_CURRENT)
-    }, || crate::ccd::query_active_config().is_ok_and(|(paths, _)| {
-        vdisplay::has_physical_active_output(&paths, &[])
-    }))
+    recover_with_lock(marker, generation, input::LockProbe::console_logon_time, lock_workstation_and_wait, || {
+        retry_restore(marker, generation, thread::sleep, || {
+            let _ = crate::desktop::follow();
+            crate::ccd::set_display_config(None, None, SDC_APPLY | SDC_USE_DATABASE_CURRENT)
+        }, || crate::ccd::query_active_config().is_ok_and(|(paths, _)| {
+            vdisplay::has_physical_active_output(&paths, &[])
+        }))
+    })
 }
 
 struct Watchdog {
@@ -346,11 +425,62 @@ mod watchdog_tests {
     use super::*;
 
     #[test]
+    fn recovery_locks_only_the_original_logon_and_records_display_failure_separately() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("rcy-watch-lock-{}", getrandom::u64().unwrap()));
+        let marker = dir.join(MARKER_NAME);
+        let status = dir.join("rcy-privacy-recovery.txt");
+        let target = RecoveryTarget { service: true, session: 7, logon: 9001 };
+        mark_physical(&marker, 31, Some(target))?;
+        assert_eq!(read_marker(&marker), Some((31, Some(target))));
+        recover_with_lock(&marker, 30, |_| unreachable!(), |_, _| unreachable!(), || unreachable!())?;
+        assert!(!status.exists());
+        assert!(recover_with_lock(&marker, 31, |session| {
+            assert_eq!(session, 7);
+            Some(9001)
+        }, |service, session| service && session == Some(7), || {
+            assert_eq!(std::fs::read_to_string(&status)?, "lock=confirmed\ndisplay=pending\n");
+            bail!("display unavailable")
+        }).is_err());
+        assert_eq!(std::fs::read_to_string(&status)?, "lock=confirmed\ndisplay=unconfirmed\n");
+        assert!(!lock_warning_path(&marker).exists());
+        // Reused session number, different logon. Never lock the new user.
+        recover_with_lock(&marker, 31, |_| Some(9002), |_, _| unreachable!(), || {
+            assert!(lock_warning_path(&marker).is_file());
+            retry_restore(&marker, 31, |_| {}, || 0, || true)
+        })?;
+        assert_eq!(std::fs::read_to_string(&status)?, "lock=unconfirmed\ndisplay=restored\n");
+        assert!(lock_warning_path(&marker).is_file());
+        assert!(!marker.exists());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_warns_before_restoring_on_failed_lock_or_legacy_marker() -> Result<()> {
+        for target in [None, Some(RecoveryTarget { service: false, session: 2, logon: 8 })] {
+            let dir = std::env::temp_dir().join(format!("rcy-watch-warn-{}", getrandom::u64().unwrap()));
+            let marker = dir.join(MARKER_NAME);
+            mark_physical(&marker, 32, target)?;
+            let mut attempted = false;
+            recover_with_lock(&marker, 32, |_| Some(8), |_, _| {
+                attempted = true;
+                false
+            }, || {
+                assert!(lock_warning_path(&marker).is_file());
+                retry_restore(&marker, 32, |_| {}, || 0, || true)
+            })?;
+            assert_eq!(attempted, target.is_some());
+            std::fs::remove_dir_all(dir)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn startup_restore_is_immediate_and_survives_desktop_transition() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("rcy-startup-{}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
         let marker = dir.join(MARKER_NAME);
-        mark_physical(&marker, 17)?;
+        mark_physical(&marker, 17, None)?;
         let mut elapsed = Duration::ZERO;
         let mut codes = [5, 5, 0].into_iter();
         restore_with_delays(&marker, 17, STARTUP_DELAYS_MS, |d| elapsed += d, || codes.next().unwrap(), || true)?;
@@ -381,8 +511,8 @@ mod watchdog_tests {
     fn replacement_session_cancels_old_recovery_during_backoff() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("rcy-generation-{}", std::process::id()));
         let marker = dir.join(MARKER_NAME);
-        mark_physical(&marker, 11)?;
-        retry_restore(&marker, 11, |_| mark_physical(&marker, 12).unwrap(), || unreachable!(), || false)?;
+        mark_physical(&marker, 11, None)?;
+        retry_restore(&marker, 11, |_| mark_physical(&marker, 12, None).unwrap(), || unreachable!(), || false)?;
         assert_eq!(marker_generation(&marker), Some(12));
         retry_restore(&marker, 0, |_| unreachable!(), || unreachable!(), || false)?;
         retry_restore(&marker, 12, |_| {}, || 0, || true)?;
@@ -421,13 +551,13 @@ fn recover_display(key: &Path, vd: &VirtualDisplayManager) {
     let path = sentinel(key);
     let Some(generation) = marker_generation(&path) else { return };
     if vd.is_physical_privacy_active() { return; }
-    if let Err(e) = restore_with_delays(&path, generation, STARTUP_DELAYS_MS, thread::sleep, || {
-        let _ = crate::desktop::follow();
-        if vd.has_active_physical_output() {
-            return 0;
-        }
-        crate::ccd::set_display_config(None, None, SDC_APPLY | SDC_USE_DATABASE_CURRENT)
-    }, || vd.has_active_physical_output()) {
+    if let Err(e) = recover_with_lock(&path, generation, input::LockProbe::console_logon_time, lock_workstation_and_wait, || {
+        restore_with_delays(&path, generation, STARTUP_DELAYS_MS, thread::sleep, || {
+            let _ = crate::desktop::follow();
+            if vd.has_active_physical_output() { return 0; }
+            crate::ccd::set_display_config(None, None, SDC_APPLY | SDC_USE_DATABASE_CURRENT)
+        }, || vd.has_active_physical_output())
+    }) {
         log!("privacy: startup recovery: {e:#}");
     }
 }
@@ -690,7 +820,7 @@ impl PrivacyController {
         let deps = EnableDeps {
             driver_state: Box::new(|| self.driver_state()),
             physical_healthy: Box::new(|| self.physical_display_healthy()),
-            attach_physical: Box::new(|pid, pname, s| {
+            attach_physical: Box::new(|pid, pname, s, session_id| {
                 let Some(vd) = &self.inner.vdisplay else {
                     bail!("{}", tr("虚拟屏管理器不可用", "Virtual display manager unavailable"));
                 };
@@ -700,7 +830,10 @@ impl PrivacyController {
                     let mut worker = self.inner.watchdog.lock().unwrap();
                     if worker.as_ref().map(|w| w.proc.exited()).transpose()?.unwrap_or(true) {
                         let child = Watchdog::start(&marker)?;
-                        if let Err(e) = mark_physical(&marker, child.generation) {
+                        let target = session_id.and_then(|session| Some(RecoveryTarget {
+                            service: self.inner.service, session, logon: input::LockProbe::console_logon_time(session)?,
+                        }));
+                        if let Err(e) = mark_physical(&marker, child.generation, target) {
                             child.finish(true);
                             return Err(e);
                         }
@@ -835,7 +968,7 @@ impl PrivacyController {
                     close_detached();
                     let console_session_id = (deps.probe_console)();
                     // Once topology mutation starts, never silently fall back to overlay on error.
-                    let display_id = (deps.attach_physical)(peer_id, peer_name, spec)
+                    let display_id = (deps.attach_physical)(peer_id, peer_name, spec, console_session_id)
                         .context(PhysicalTopologyUncertain)?;
                     let Some(input_blocker) = (deps.start_blocker)() else {
                         if let Err(e) = (deps.remove_physical)() {
@@ -1094,6 +1227,7 @@ impl PrivacyController {
                 && let Some(a) = self.inner.lease.lock().unwrap().as_mut()
                 && a.lease_id == lease_id
             {
+                a.lock_failed = false;
                 a.input_blocker.take();
             }
             return Err(e);
@@ -1124,6 +1258,7 @@ impl PrivacyController {
         };
         log!("privacy: overlay broken (lease={lease_id}, reason={reason}); locking before teardown");
         if !lock_fn(self.inner.service, console_session_id) {
+            warn_unconfirmed_lock(&self.inner.key_path);
             log!("privacy: workstation lock not confirmed on overlay break (lease={lease_id}, reason={reason})");
         }
         self.cancel_deadline(|a| matches!(a, ScheduledAction::PrivacyDisconnect { lease_id: id, .. } if *id == lease_id));
@@ -1433,10 +1568,19 @@ impl PrivacyController {
     /// A dead driver or an exhausted disconnect deadline must never strand
     /// the local user behind an input hook, even if Windows cannot confirm a lock.
     fn emergency_release_locked(&self) {
+        // Called only after a lock-first teardown failed. A topology failure
+        // after a confirmed lock is distinct from an unconfirmed lock.
+        let Some((locked, physical)) = self.inner.lease.lock().unwrap().as_ref()
+            .map(|l| (!l.lock_failed, matches!(l.backend, PrivacyBackend::Physical))) else { return };
+        let key = &self.inner.key_path;
+        if !locked { warn_unconfirmed_lock(key); }
         if let Err(e) = self.disable_locked_with(false, || self.disable_physical_topology(), |_, _| false) {
             log!("privacy: topology still unavailable, handing off to recovery watchdog: {e:#}");
+            recovery_status(key, locked, "unconfirmed");
             drop(self.inner.lease.lock().unwrap().take());
             self.finish_watchdog(false);
+        } else {
+            recovery_status(key, locked, if physical { "restored" } else { "overlay-removed" });
         }
     }
 
@@ -1515,7 +1659,7 @@ mod pending_overlay_tests {
         EnableDeps {
             driver_state: Box::new(|| DriverState::NotInstalled),
             physical_healthy: Box::new(|| true),
-            attach_physical: Box::new(|_, _, _| unreachable!("attach_physical must not run")),
+            attach_physical: Box::new(|_, _, _, _| unreachable!("attach_physical must not run")),
             remove_physical: Box::new(|| Ok(())),
             start_overlay: Box::new(move |_| {
                 if start_should_not_run {
@@ -1536,7 +1680,7 @@ mod pending_overlay_tests {
         EnableDeps {
             driver_state: Box::new(|| DriverState::NotInstalled),
             physical_healthy: Box::new(|| true),
-            attach_physical: Box::new(|_, _, _| unreachable!("attach_physical must not run")),
+            attach_physical: Box::new(|_, _, _, _| unreachable!("attach_physical must not run")),
             remove_physical: Box::new(|| Ok(())),
             start_overlay: Box::new(|_| panic!("start_overlay must not run while locked")),
             start_staged_overlay: Box::new(move |_| Ok(staged)),
@@ -1678,7 +1822,7 @@ mod pending_overlay_tests {
                 EnableDeps {
                     driver_state: Box::new(|| DriverState::Installed),
                     physical_healthy: Box::new(|| true),
-                    attach_physical: Box::new(|_, _, _| Ok(Some("priv-slot-0".into()))),
+                    attach_physical: Box::new(|_, _, _, _| Ok(Some("priv-slot-0".into()))),
                     remove_physical: Box::new(|| Ok(())),
                     start_overlay: Box::new(|_| panic!("must not use overlay for physical mode")),
                     start_staged_overlay: Box::new(|_| panic!("must not stage overlay for physical mode")),
@@ -1725,7 +1869,7 @@ mod pending_overlay_tests {
                 EnableDeps {
                     driver_state: Box::new(|| DriverState::NotInstalled),
                     physical_healthy: Box::new(|| true),
-                    attach_physical: Box::new(|_, _, _| unreachable!()),
+                    attach_physical: Box::new(|_, _, _, _| unreachable!()),
                     remove_physical: Box::new(|| Ok(())),
                     start_overlay: Box::new(|_| panic!("must not cold-start while locked")),
                     start_staged_overlay: Box::new(|_| panic!("must reuse existing live staged handle")),
@@ -1772,7 +1916,7 @@ mod pending_overlay_tests {
                 EnableDeps {
                     driver_state: Box::new(|| DriverState::NotInstalled),
                     physical_healthy: Box::new(|| true),
-                    attach_physical: Box::new(|_, _, _| unreachable!()),
+                    attach_physical: Box::new(|_, _, _, _| unreachable!()),
                     remove_physical: Box::new(|| Ok(())),
                     start_overlay: Box::new(|_| panic!("must not cold-start while locked")),
                     start_staged_overlay: Box::new(|_| bail!("stage boom")),

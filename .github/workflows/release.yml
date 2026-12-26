@@ -11,8 +11,13 @@ on:
       - "ios-v*"
   workflow_dispatch:
     inputs:
+      macos_runner:
+        description: Hosted Apple Silicon runner
+        type: choice
+        default: macos-15
+        options: [macos-15, macos-26]
       tag:
-        description: "Leave empty to build only. To publish, use v<workspace version> or a matching platform tag."
+        description: "Leave empty for a full rehearsal (Android signing required). To publish, use v<workspace version> or a matching platform tag."
         required: false
         default: ""
       target:
@@ -35,9 +40,11 @@ permissions:
 
 jobs:
   plan:
+    if: github.event_name != 'push' || !github.event.deleted
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.detect.outputs.tag }}
+      manifest_tag: ${{ steps.detect.outputs.manifest_tag }}
       version: ${{ steps.detect.outputs.version }}
       build_windows: ${{ steps.detect.outputs.build_windows }}
       build_android: ${{ steps.detect.outputs.build_android }}
@@ -75,17 +82,24 @@ jobs:
               target = tags.get(tag, "rcy")
           if target not in (*platforms, "rcy", "all") or (tag in tags and target != tags[tag]):
               raise SystemExit("Invalid release target or platform tag mismatch")
+          if tag == f"v{version}" and target in platforms:
+              raise SystemExit(f"A single-platform release must use {target}-v{version}")
 
           builds = {"rcy": ("pc", "android", "macos"), "all": platforms}.get(target, (target,))
+          # A rehearsal needs real-looking asset URLs, never a publication tag.
+          manifest_tag = tag or (f"{target}-v{version}" if target in platforms else f"v{version}")
+          if "android" in builds and "-rc." in version and not 1 <= int(version.split("-rc.")[1]) <= 98:
+              raise SystemExit("Android reserves versionCode suffixes 1-98 for release candidates")
           macs = [{"arch": "arm64", "target": "aarch64-apple-darwin"}]
           if target != "rcy":
               macs.append({"arch": "x86_64", "target": "x86_64-apple-darwin"})
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               print(f"tag={tag}", f"version={version}", f"macos_targets={json.dumps(macs)}", sep="\n", file=out)
+              print(f"manifest_tag={manifest_tag}", file=out)
               for platform in platforms:
                   job = "windows" if platform == "pc" else platform
                   print(f"build_{job}={str(platform in builds).lower()}", file=out)
-          print(f"rcY {version} | {tag or 'build only'} | {target} | {', '.join(builds)}")
+          print(f"rcY {version} | {tag or 'rehearsal'} | {target} | {', '.join(builds)}")
 
   windows:
     needs: [plan]
@@ -108,11 +122,11 @@ jobs:
         run: |
           cargo test --locked -p remote-control --bin remote-control -- \
             release:: update::tests rcy:: term::protocol term::wsl term::kvm term::client::tests \
-            files::sync files::browser files::platform clipsync::tests clipfiles::tests::paste_stream keys::tests clipboard::tests \
+            files::sync files::browser files::platform clipsync::tests clipfiles::tests keys::tests clipboard::tests \
             sessions::desktop_drop node::hosting::kvm_requires node::hosting::background_ node::request::generation_snapshot \
             lobby::backend::rcy_offline quality::tests view::control::tests::monitor_dpi \
             privacy::tests vdisplay::tests privacy::watchdog_tests term_proc::tests::win32_command_line \
-            term_proc::tests::checked_output window::input::tests window::proc::ime_ window::notice::notice_lines \
+            term_proc::tests::checked_output term_proc::tests::sync_logon_probe window::input::tests window::proc::ime_ window::notice::notice_lines \
             window::displays::tests::vdisplay_memory
 
       - name: Test display fallback without hardware
@@ -157,6 +171,9 @@ jobs:
     needs: [plan]
     if: needs.plan.outputs.build_android == 'true'
     runs-on: ubuntu-latest
+    outputs:
+      apk_sha256: ${{ steps.sign.outputs.apk_sha256 }}
+      apk_code: ${{ steps.sign.outputs.apk_code }}
     env:
       NDK_VERSION: 27.2.12479018
       BUILD_TOOLS_VERSION: "35.0.0"
@@ -165,23 +182,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-
-      - name: Check Android signing configuration
-        id: signing
-        env:
-          TAG: ${{ needs.plan.outputs.tag }}
-          READY: ${{ secrets.ANDROID_KEYSTORE_B64 != '' && secrets.ANDROID_KEYSTORE_PASSWORD != '' && secrets.ANDROID_KEY_ALIAS != '' && secrets.ANDROID_KEY_PASSWORD != '' }}
-          EMPTY: ${{ secrets.ANDROID_KEYSTORE_B64 == '' && secrets.ANDROID_KEYSTORE_PASSWORD == '' && secrets.ANDROID_KEY_ALIAS == '' && secrets.ANDROID_KEY_PASSWORD == '' }}
-        run: |
-          if [[ "$READY" == true ]]; then
-            echo "signed=true" >> "$GITHUB_OUTPUT"
-          elif [[ -n "$TAG" || "$EMPTY" != true ]]; then
-            echo "::error::Configure ANDROID_KEYSTORE_B64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD before signing."
-            exit 1
-          else
-            echo "::warning::No Android signing secrets configured. This build-only APK will be unsigned."
-            echo "signed=false" >> "$GITHUB_OUTPUT"
-          fi
 
       - uses: actions/setup-java@v5
         with:
@@ -240,16 +240,24 @@ jobs:
           gradle --no-daemon -p apps/rc-android :app:assembleRelease
           apk=apps/rc-android/app/build/outputs/apk/release/remote-control-release-unsigned.apk
           unzip -tq "$apk"
-          unzip -p "$apk" lib/arm64-v8a/librc_android.so > "$RUNNER_TEMP/librc_android.so"
-          readelf -h "$RUNNER_TEMP/librc_android.so" | grep -F AArch64
+          python3 -I .github/scripts/verify-android-elf.py "$apk"
           tools="$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION"
           "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
           grep -F "package: name='com.rc.android'" "$RUNNER_TEMP/badging.txt" | grep -F "versionName='$RC_BUILD_VERSION'"
           mkdir -p dist
           "$tools/zipalign" -f -P 16 4 "$apk" dist/remote-control-unsigned.apk
 
+      - name: Check Android signing configuration
+        env:
+          READY: ${{ secrets.ANDROID_KEYSTORE_B64 != '' && secrets.ANDROID_KEYSTORE_PASSWORD != '' && secrets.ANDROID_KEY_ALIAS != '' && secrets.ANDROID_KEY_PASSWORD != '' }}
+        run: |
+          if [[ "$READY" != true ]]; then
+            echo "::error::Release and rehearsal require ANDROID_KEYSTORE_B64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD. For debug APKs use rcY CI."
+            exit 1
+          fi
+
       - name: Sign APK and verify the certificate
-        if: steps.signing.outputs.signed == 'true'
+        id: sign
         shell: bash
         env:
           # Keep the same signing identity for upgrades of com.rc.android.
@@ -275,20 +283,27 @@ jobs:
           "$signer" sign --ks "$store" --ks-key-alias "$ANDROID_KEY_ALIAS" \
             --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD \
             --out dist/remote-control.apk dist/remote-control-unsigned.apk
-          actual=$("$signer" verify --print-certs dist/remote-control.apk | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
+          apk=dist/remote-control.apk
+          actual=$("$signer" verify --print-certs "$apk" | sed -n 's/^Signer #[0-9]* certificate SHA-256 digest: //p')
           [[ "$actual" == "$RELEASE_CERT_SHA256" ]]
           echo "Verified APK certificate SHA-256 $actual"
+          code=$("$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION/aapt" dump badging "$apk" |
+            sed -n "s/^package: name='com[.]rc[.]android' versionCode='\([0-9]*\)'.*/\1/p")
+          [[ "$code" =~ ^[1-9][0-9]*$ ]]
+          digest=$(sha256sum "$apk" | cut -d' ' -f1)
+          echo "apk_sha256=$digest" >> "$GITHUB_OUTPUT"
+          echo "apk_code=$code" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.signing.outputs.signed == 'true' && 'remote-control-android-arm64' || 'remote-control-android-arm64-unsigned' }}
-          path: ${{ steps.signing.outputs.signed == 'true' && 'dist/remote-control.apk' || 'dist/remote-control-unsigned.apk' }}
+          name: remote-control-android-arm64
+          path: dist/remote-control.apk
           if-no-files-found: error
 
   macos:
     needs: [plan]
     if: needs.plan.outputs.build_macos == 'true'
-    runs-on: macos-15
+    runs-on: ${{ inputs.macos_runner == 'macos-26' && 'macos-26' || 'macos-15' }}
     strategy:
       fail-fast: false
       matrix:
@@ -309,10 +324,11 @@ jobs:
       - name: Test macOS desktop regressions
         if: matrix.arch == 'arm64'
         run: |
+          test "$(uname -m)" = arm64
           cargo test --locked --target aarch64-apple-darwin -p rc-ident -p rc-proto -p rc-stream
           cargo test --locked --target aarch64-apple-darwin -p remote-control --bin remote-control -- \
             release:: update::tests rcy:: term::protocol term::wsl term::kvm term::client::tests \
-            files::sync files::browser files::platform clipsync::tests clipfiles::tests::paste_stream keys::tests clipboard::tests \
+            files::sync files::browser files::platform clipsync::tests clipfiles::tests keys::tests clipboard::tests \
             sessions::desktop_drop node::hosting::kvm_requires node::hosting::background_ node::request::generation_snapshot \
             lobby::backend::rcy_offline quality::tests view::control::tests::monitor_dpi \
             window::dpi_tests inject::tests::terminal_interrupt host::smart_windows_keys macviewer:: \
@@ -569,39 +585,21 @@ jobs:
           path: apps/rc-ios/build/remote-control-ios-unsigned.ipa
           if-no-files-found: error
 
-  publish:
+  prepare:
     needs: [plan, windows, android, macos, linux, linux-smoke, ios]
     if: >-
       !cancelled()
       && needs.plan.result == 'success'
-      && needs.plan.outputs.tag != ''
       && (needs.plan.outputs.build_windows != 'true' || needs.windows.result == 'success')
       && (needs.plan.outputs.build_android != 'true' || needs.android.result == 'success')
       && (needs.plan.outputs.build_macos != 'true' || needs.macos.result == 'success')
       && (needs.plan.outputs.build_linux != 'true' || (needs.linux.result == 'success' && needs.linux-smoke.result == 'success'))
       && (needs.plan.outputs.build_ios != 'true' || needs.ios.result == 'success')
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-
-      - name: Check existing tag before manual publication
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.plan.outputs.tag }}
-        run: |
-          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq '.[].ref')
-          if grep -Fxq "refs/tags/$TAG" <<< "$refs"; then
-            commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
-            if [[ "$commit" != "$GITHUB_SHA" ]]; then
-              echo "::error::Tag $TAG already points to a different commit."
-              exit 1
-            fi
-          fi
 
       - uses: actions/download-artifact@v4
         with:
@@ -612,7 +610,7 @@ jobs:
       - name: Generate GitHub update manifest
         if: needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true'
         env:
-          TAG: ${{ needs.plan.outputs.tag }}
+          TAG: ${{ needs.plan.outputs.manifest_tag }}
           EXE_PATH: ${{ needs.plan.outputs.build_windows == 'true' && 'release-dist/remote-control.exe' || '' }}
           APK_PATH: ${{ needs.plan.outputs.build_android == 'true' && 'release-dist/remote-control.apk' || '' }}
           OUT_MANIFEST: release-dist/latest.json
@@ -637,11 +635,22 @@ jobs:
           IOS: ${{ needs.plan.outputs.build_ios }}
           LINUX: ${{ needs.plan.outputs.build_linux }}
           VERSION: ${{ needs.plan.outputs.version }}
+          TAG: ${{ needs.plan.outputs.manifest_tag }}
+          APK_SHA256: ${{ needs.android.outputs.apk_sha256 }}
+          APK_CODE: ${{ needs.android.outputs.apk_code }}
         run: |
           if [[ "$WINDOWS" == true ]]; then test -s remote-control.exe; fi
           if [[ "$ANDROID" == true ]]; then
             test -s remote-control.apk
             test -s latest.json
+            # Bind the exact signed bytes and installed versionCode to the update manifest.
+            [[ "$APK_SHA256" =~ ^[a-f0-9]{64}$ && "$APK_CODE" =~ ^[1-9][0-9]*$ ]]
+            printf '%s  remote-control.apk\n' "$APK_SHA256" | sha256sum --check -
+            jq -e --arg version "$VERSION" --argjson code "$APK_CODE" --arg sha "$APK_SHA256" \
+              --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/remote-control.apk" \
+              --argjson size "$(stat -c %s remote-control.apk)" \
+              '.android | .version == $version and .code == $code and .sha256 == $sha and
+               .size == $size and .urls == [$url] and (.notes | length > 0)' latest.json
           fi
           test ! -e remote-control-unsigned.apk
           if [[ "$MACOS" == true ]]; then
@@ -656,7 +665,9 @@ jobs:
               test -s "remote-control-desktop_${VERSION}_$arch-legacy.deb"
             done
           fi
+          test ! -e SHA256SUMS
           sha256sum -- * > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
 
       - name: Prepare release notes
         shell: python
@@ -668,6 +679,8 @@ jobs:
           dist = Path("release-dist")
           header = "## v" + os.environ["VERSION"] + "\n"
           notes = Path("CHANGELOG.md").read_text().split(header, 1)[1].split("\n## ", 1)[0].strip()
+          if not notes:
+              raise SystemExit("Empty release notes")
           if (dist / "remote-control.exe").is_file():
               notes += "\n\nWindows 可执行文件未使用 Authenticode 签名。"
           if (dist / "remote-control-macos-arm64.zip").is_file():
@@ -675,6 +688,51 @@ jobs:
           if (dist / "remote-control-ios-unsigned.ipa").is_file():
               notes += "\n\niOS 安装包需要自行签名。"
           Path("release-notes.md").write_text(notes + "\n")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rcy-release-bundle
+          path: |
+            release-dist/
+            release-notes.md
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    needs: [plan, prepare]
+    if: >-
+      !cancelled()
+      && needs.plan.result == 'success'
+      && needs.prepare.result == 'success'
+      && needs.plan.outputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rcy-release-bundle
+
+      - name: Verify prepared release
+        run: |
+          test -s release-notes.md
+          cd release-dist
+          sha256sum --check --strict SHA256SUMS
+
+      - name: Check existing tag before manual publication
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq '.[].ref')
+          if grep -Fxq "refs/tags/$TAG" <<< "$refs"; then
+            commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
+            if [[ "$commit" != "$GITHUB_SHA" ]]; then
+              echo "::error::Tag $TAG already points to a different commit."
+              exit 1
+            fi
+          fi
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
