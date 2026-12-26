@@ -1859,21 +1859,8 @@ impl Backend {
             .map_err(|e| anyhow!(e))
     }
 
-    pub(super) fn set_hotkeys(&self, old: crate::hotkeys::Hotkeys, next: crate::hotkeys::Hotkeys) -> Result<()> {
-        use crate::hotkeys::Action;
-        if let Err(e) = super::tray::set_boss_key(next.get(Action::Boss)) {
-            // A startup registration conflict must not block unrelated session settings.
-            if cfg!(windows) || old.get(Action::Boss) != next.get(Action::Boss) {
-                return Err(e);
-            }
-            log!("lobby: global shortcut still unavailable: {e:#}");
-        }
-        if let Err(e) = self.sh.request(&format!("set-hotkeys\t{}", next.ipc_fields())) {
-            if let Err(rollback) = super::tray::set_boss_key(old.get(Action::Boss)) {
-                return Err(e.context(format!("could not restore previous global shortcut: {rollback}")));
-            }
-            return Err(e);
-        }
+    pub(super) fn save_hotkeys(&self, next: crate::hotkeys::Hotkeys) -> Result<()> {
+        self.sh.request(&format!("set-hotkeys\t{}", next.ipc_fields()))?;
         #[cfg(unix)]
         super::tray::reload_hotkeys();
         #[cfg(windows)]

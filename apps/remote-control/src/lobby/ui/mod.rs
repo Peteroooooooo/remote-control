@@ -279,6 +279,7 @@ pub struct App {
     pub(super) dragging_group: Option<String>,
     pub(super) spring_expand_at: Option<Instant>,
     hotkeys: Option<crate::hotkeys::Hotkeys>,
+    hotkey_save: Option<settings::HotkeySave>,
     hotkeys_load_failed: bool,
     #[cfg(any(windows, target_os = "linux"))]
     easytier: Option<plugins::RoomEditor>,
@@ -390,6 +391,7 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 dragging_group: None,
                 spring_expand_at: None,
                 hotkeys: None,
+                hotkey_save: None,
                 hotkeys_load_failed: false,
                 #[cfg(any(windows, target_os = "linux"))]
                 easytier: None,
@@ -546,6 +548,7 @@ impl host::LobbyApp for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui) {
+        self.poll_hotkey_save();
         if self.page != Page::Settings {
             self.cancel_hotkey_recording();
             self.hotkeys = None;

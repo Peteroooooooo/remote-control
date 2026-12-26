@@ -1,5 +1,41 @@
 use super::*;
-use crate::hotkeys::Action;
+use super::super::tray;
+use crate::hotkeys::{Action, Hotkey, Hotkeys};
+use std::sync::mpsc::{self, TryRecvError};
+
+// Unlike a read in App::background, a save must survive hiding the window.
+pub(super) struct HotkeySave {
+    old: Hotkeys,
+    next: Hotkeys,
+    result: mpsc::Receiver<anyhow::Result<()>>,
+}
+
+impl HotkeySave {
+    fn poll(
+        &self,
+        rollback: impl FnOnce(Hotkeys, anyhow::Error) -> anyhow::Error,
+    ) -> Option<(Hotkeys, Option<anyhow::Error>)> {
+        let error = match self.result.try_recv() {
+            Err(TryRecvError::Empty) => return None,
+            Ok(Ok(())) => return Some((self.next, None)),
+            Err(TryRecvError::Disconnected) => rollback(self.old,
+                anyhow::anyhow!("{}", tr("快捷键保存中断", "Shortcut save interrupted"))),
+            #[cfg(not(windows))]
+            Ok(Err(e)) => rollback(self.old, e),
+            #[cfg(windows)]
+            Ok(Err(e)) => e, // The worker already restored the tray binding.
+        };
+        Some((self.old, Some(error)))
+    }
+}
+
+fn rollback_shortcut(old: Hotkeys, err: anyhow::Error) -> anyhow::Error {
+    match tray::set_boss_key(old.get(Action::Boss)) {
+        Ok(()) => err,
+        Err(rollback) => err.context(format!("{}: {rollback}",
+            tr("无法恢复原全局快捷键", "Could not restore previous global shortcut"))),
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct HotkeyRecording {
@@ -14,12 +50,57 @@ impl HotkeyRecording {
 }
 
 impl App {
+    fn save_hotkeys(&mut self, old: Hotkeys, next: Hotkeys) {
+        let recording = self.recording.take();
+        if recording.is_some() { host::record_hotkey(false); }
+        // macOS owns the global binding on the application thread.
+        #[cfg(not(windows))]
+        if let Err(e) = tray::set_boss_key(next.get(Action::Boss)) {
+            if old.get(Action::Boss) != next.get(Action::Boss) {
+                let e = if recording.is_some_and(HotkeyRecording::restore_boss) {
+                    rollback_shortcut(old, e)
+                } else { e };
+                self.toast(Tone::Err, format!("{e:#}"));
+                return;
+            }
+            // A startup conflict must not block unrelated session settings.
+            crate::log!("lobby: global shortcut still unavailable: {e:#}");
+        }
+        let (tx, result) = mpsc::channel();
+        if self.b.enqueue(move |b| {
+            // Windows communicates with the tray thread synchronously. Keep
+            // both the registration and any rollback off the window thread.
+            #[cfg(windows)]
+            let saved = tray::set_boss_key(next.get(Action::Boss))
+                .and_then(|()| b.save_hotkeys(next))
+                .map_err(|e| rollback_shortcut(old, e));
+            #[cfg(not(windows))]
+            let saved = b.save_hotkeys(next);
+            let _ = tx.send(saved);
+        }) {
+            self.hotkey_save = Some(HotkeySave { old, next, result });
+        } else if let Err(e) = tray::set_boss_key(old.get(Action::Boss)) {
+            // enqueue already reported the queue error.
+            self.toast(Tone::Err, format!("{e:#}"));
+        }
+    }
+
+    pub(super) fn poll_hotkey_save(&mut self) {
+        let Some(save) = &self.hotkey_save else { return };
+        let Some((keys, error)) = save.poll(rollback_shortcut) else { return };
+        self.hotkeys = Some(keys);
+        self.hotkey_save = None;
+        if let Some(e) = error {
+            self.toast(Tone::Err, format!("{e:#}"));
+        }
+    }
+
     pub(super) fn cancel_hotkey_recording(&mut self) {
         if let Some(recording) = self.recording.take() {
             host::record_hotkey(false);
             if recording.restore_boss()
                 && let Some(keys) = self.hotkeys
-                && let Err(e) = super::super::tray::set_boss_key(keys.get(Action::Boss))
+                && let Err(e) = tray::set_boss_key(keys.get(Action::Boss))
             {
                 self.toast(Tone::Err, format!("{e:#}"));
             }
@@ -27,10 +108,10 @@ impl App {
     }
 
     fn hotkey_settings(&mut self, ui: &mut egui::Ui) {
-        use crate::hotkeys::{Hotkey, Hotkeys};
         ui.add_space(22.0);
         set_head(ui, tr("快捷键", "Keyboard shortcuts"), None);
-        if self.hotkeys.is_none()
+        let saving = self.hotkey_save.is_some();
+        if !saving && self.hotkeys.is_none()
             && (!self.hotkeys_load_failed || ui.button(tr("重新读取快捷键", "Retry loading shortcuts")).clicked())
         {
             self.background("hotkeys", |b| b.hotkeys(), |app, _, result| match result {
@@ -41,7 +122,7 @@ impl App {
                 }
             });
         }
-        let Some(keys) = self.hotkeys else { return };
+        let Some(keys) = self.hotkey_save.as_ref().map(|save| save.next).or(self.hotkeys) else { return };
         let mut update = None;
         if let Some(HotkeyRecording { action, .. }) = self.recording
             && let Some((vk, mods)) = host::recorded_hotkey()
@@ -107,7 +188,7 @@ impl App {
                             Action::Boss => tr("老板键（全局）", "Boss mode (global)"),
                             #[cfg(not(windows))]
                             Action::Boss if current_rec.is_none() && keys.get(action).is_some()
-                                && !super::super::tray::boss_registered() =>
+                                && !tray::boss_registered() =>
                                 tr("最小化窗口（全局键不可用）", "Minimize (global unavailable)"),
                             #[cfg(not(windows))]
                             Action::Boss => tr("最小化 / 恢复本机窗口（全局）", "Minimize / restore local windows (global)"),
@@ -152,7 +233,7 @@ impl App {
                                     } else {
                                         Btn::new(&text).look(Look::Ghost)
                                     };
-                                    if btn.height(26.0).show(ui).clicked() {
+                                    if btn.height(26.0).enabled(!saving).show(ui).clicked() {
                                         start_record = Some(action);
                                     }
                                 }
@@ -161,7 +242,9 @@ impl App {
                     }
                     ui.add_space(6.0);
                     let (foot_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
-                    let hint = if current_rec.is_some() {
+                    let hint = if saving {
+                        tr("正在保存快捷键…", "Saving shortcuts…")
+                    } else if current_rec.is_some() {
                         tr("按组合键保存 · Backspace 禁用 · Esc 取消", "Press keys to save · Backspace disables · Esc cancels")
                     } else {
                         tr("点击按键修改 · 录键时按 Backspace 可禁用", "Click a key to change · Backspace disables while recording")
@@ -174,7 +257,7 @@ impl App {
                                 if Btn::new(tr("恢复默认", "Reset defaults"))
                                     .look(Look::Ghost)
                                     .height(26.0)
-                                    .enabled(current_rec.is_none())
+                                    .enabled(!saving && current_rec.is_none())
                                     .show(ui)
                                     .clicked()
                                 {
@@ -199,18 +282,18 @@ impl App {
                 recording.action = action;
             } else {
                 #[cfg(not(windows))]
-                let boss_was_registered = super::super::tray::boss_registered();
+                let boss_was_registered = tray::boss_registered();
                 // The Windows binding lives on the tray thread. Reapplying the
                 // current key is idempotent and detects a startup conflict.
                 #[cfg(windows)]
                 let boss_was_registered = keys.get(Action::Boss).is_some_and(|key| {
-                    if let Err(e) = super::super::tray::set_boss_key(Some(key)) {
+                    if let Err(e) = tray::set_boss_key(Some(key)) {
                         crate::log!("lobby: global shortcut unavailable before recording: {e:#}");
                         return false;
                     }
                     true
                 });
-                match super::super::tray::set_boss_key(None) {
+                match tray::set_boss_key(None) {
                     Ok(()) => {
                         self.recording = Some(HotkeyRecording { action, boss_was_registered });
                         host::record_hotkey(true);
@@ -220,21 +303,46 @@ impl App {
             }
         }
         if let Some(next) = update {
-            let recording = self.recording.take();
-            if recording.is_some() { host::record_hotkey(false); }
-            match self.b.set_hotkeys(keys, next) {
-                Ok(()) => self.hotkeys = Some(next),
-                Err(e) => {
-                    self.toast(Tone::Err, format!("{e:#}"));
-                    if recording.is_some_and(HotkeyRecording::restore_boss)
-                        && let Err(e) = super::super::tray::set_boss_key(keys.get(Action::Boss))
-                    {
-                        self.toast(Tone::Err, format!("{e:#}"));
-                    }
-                }
-            }
+            self.save_hotkeys(keys, next);
         }
     }
+}
+
+#[test]
+fn hotkey_save_waits_for_confirmation_and_restores_on_error() {
+    let old = Hotkeys::default();
+    let next = old.with(Action::Boss, None).unwrap();
+    let (tx, result) = mpsc::channel();
+    let save = HotkeySave { old, next, result };
+    let no_rollback = |_, _| -> anyhow::Error { panic!("pending or successful save must not roll back") };
+    assert!(save.poll(no_rollback).is_none());
+    tx.send(Ok(())).unwrap();
+    let (keys, error) = save.poll(no_rollback).unwrap();
+    assert_eq!(keys, next);
+    assert!(error.is_none());
+
+    let (tx, result) = mpsc::channel();
+    let save = HotkeySave { old, next, result };
+    tx.send(Err(anyhow::anyhow!("disk full"))).unwrap();
+    let mut restored = false;
+    let (keys, error) = save.poll(|previous, e| {
+        restored = true;
+        assert_eq!(previous, old);
+        e
+    }).unwrap();
+    assert_eq!(keys, old);
+    assert_eq!(error.unwrap().to_string(), "disk full");
+    assert_eq!(restored, cfg!(not(windows)));
+
+    let (tx, result) = mpsc::channel();
+    let save = HotkeySave { old, next, result };
+    drop(tx);
+    let (keys, error) = save.poll(|previous, _| {
+        assert_eq!(previous, old);
+        anyhow::anyhow!("rolled back")
+    }).unwrap();
+    assert_eq!(keys, old);
+    assert_eq!(error.unwrap().to_string(), "rolled back");
 }
 
 #[test]
