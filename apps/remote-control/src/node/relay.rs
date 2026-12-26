@@ -38,6 +38,72 @@ async fn issue111_idle_relay_consumes_pending_wake() {
     tokio::time::timeout(Duration::from_secs(1), wait_relay(&wake, IDLE_RECHECK)).await.unwrap();
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn relay_send_lock_isolates_real_guest_and_invite_requests() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::timeout;
+
+    async fn request(listener: &TcpListener, path: &str) -> TcpStream {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert_eq!(line, format!("POST {path} HTTP/1.1\r\n"));
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" { break; }
+        }
+        reader.into_inner()
+    }
+    const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+
+    let dir = super::handoff_tests::temp_dir("relay-send-lock");
+    std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
+    let mut opts = test_options();
+    opts.key = dir.join("device.key");
+    opts.lan = false;
+    let node = Node::start(opts).await.unwrap();
+    let sh = &node.sh;
+
+    let slow = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fast = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = |l: &TcpListener| -> RelayUrl { format!("http://{}/", l.local_addr().unwrap()).parse().unwrap() };
+    let (a, b) = (url(&slow), url(&fast));
+    {
+        let key = sh.relay_send_lock(&[a.clone(), b.clone()]);
+        assert!(Arc::ptr_eq(&key, &sh.relay_send_lock(&[b.clone(), a.clone()])));
+        let pinned = |u| rc_relay::tls::pinned_url(u, b"same certificate");
+        let pin_key = sh.relay_send_lock(&[a.clone(), pinned(&b)]);
+        assert!(Arc::ptr_eq(&pin_key, &sh.relay_send_lock(&[pinned(&a)])));
+        assert!(!Arc::ptr_eq(&key, &pin_key));
+    }
+    let single = sh.relay_send_lock(std::slice::from_ref(&a));
+    assert_eq!(sh.sending_guests.lock().unwrap().len(), 1, "dead group keys were not pruned");
+    drop(single);
+
+    let slow_task = tokio::spawn({
+        let sh = sh.clone();
+        async move { sh.send_guests(&[a], &[]).await }
+    });
+    let mut held = timeout(Duration::from_secs(5), request(&slow, rc_relay::api::GUESTS_PATH)).await.unwrap();
+    // With a global send lock the invite cannot even reach the second listener.
+    timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            async { sh.send_invites(&[b], &[]).await.unwrap() },
+            async { request(&fast, rc_relay::api::INVITES_PATH).await.write_all(OK).await.unwrap() },
+        );
+    }).await.expect("invite was blocked by a different relay's outstanding guest request");
+    assert!(!slow_task.is_finished());
+    held.write_all(OK).await.unwrap();
+    assert!(slow_task.await.unwrap().unwrap().is_empty());
+    node.stop().await;
+    drop(node);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Every own relay gets the guest list (`guests_loop`), and the endpoint is
 /// at all of them.
 pub(super) fn relays_of(s: &Settings, active: &BTreeMap<String, RelayUrl>) -> net::Relays {
@@ -90,9 +156,24 @@ impl Shared {
         st.codes.iter().filter(|c| c.by.is_none() && !c.expired()).map(|c| Invite { token: c.token, expires: c.expires }).collect()
     }
 
+    fn relay_send_lock(&self, relay: &[RelayUrl]) -> Arc<tokio::sync::Mutex<()>> {
+        // A relay may advertise its addresses in a different order after a claim.
+        let key = relay.iter().find_map(rc_relay::tls::pin_of).map(RelaySendKey::Pin)
+            .unwrap_or_else(|| RelaySendKey::Url(relay.iter().min().map(ToString::to_string).unwrap_or_default()));
+        let mut locks = self.sending_guests.lock().unwrap();
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(lock) = locks.get(&key).and_then(std::sync::Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(key, Arc::downgrade(&lock));
+        lock
+    }
+
     /// Replaces this computer's invites on `relay` (its addresses).
     pub(super) async fn send_invites(&self, relay: &[RelayUrl], invites: &[Invite]) -> Result<()> {
-        let _one = self.sending_guests.lock().await;
+        let lock = self.relay_send_lock(relay);
+        let _one = lock.lock().await;
         rc_relay::client::set_invites(relay, &self.secret, &rc_relay::tls::ca(), invites).await.map_err(relay_error)?;
         log!("connection codes on {}: {} not used yet", relay[0], invites.len());
         Ok(())
@@ -146,7 +227,8 @@ impl Shared {
     /// returning any guest IDs the relay kicked and asked this computer to drop.
     /// The error is the relay's own (a `Refusal`, see `relay_error`).
     pub(super) async fn send_guests(&self, relay: &[RelayUrl], guests: &[Guest]) -> Result<Vec<EndpointId>> {
-        let _one = self.sending_guests.lock().await;
+        let lock = self.relay_send_lock(relay);
+        let _one = lock.lock().await;
         let dropped = rc_relay::client::set_guests(relay, &self.secret, &rc_relay::tls::ca(), guests).await?;
         log!("guest list on {}: {} device(s)", relay[0], guests.len());
         Ok(dropped)

@@ -294,6 +294,12 @@ impl Drop for TermLease {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+enum RelaySendKey {
+    Pin([u8; 32]),
+    Url(String),
+}
+
 struct Shared {
     opts: Options,
     #[cfg(feature = "desktop")]
@@ -322,8 +328,8 @@ struct Shared {
     stopped: std::sync::atomic::AtomicBool,
     /// Going away: temporary devices are off the relay's guest list.
     leaving: std::sync::atomic::AtomicBool,
-    /// One guest list on its way to the relay at a time, in order.
-    sending_guests: tokio::sync::Mutex<()>,
+    /// Serialize guest and invite updates to the same relay, not across relays.
+    sending_guests: Mutex<HashMap<RelaySendKey, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     /// Something changed: `guests_loop` looks at once.
     guests_wake: Notify,
     /// The own relays whose watch asked for the guest list (`guests_loop`

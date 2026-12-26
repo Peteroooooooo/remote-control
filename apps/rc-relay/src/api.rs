@@ -351,7 +351,7 @@ const GUEST_FORM_SHIFT: u8 = 1;
 const GUEST_FORM_MASK: u8 = 0x07 << GUEST_FORM_SHIFT;
 
 impl Guest {
-    fn flags(&self) -> u8 {
+    pub(crate) fn flags(&self) -> u8 {
         let phone_bit = if self.phone || matches!(self.form, FORM_PHONE | FORM_TABLET) { GUEST_PHONE } else { 0 };
         let form_bits = (self.form.min(FORM_TABLET) & 0x07) << GUEST_FORM_SHIFT;
         phone_bit | form_bits
@@ -821,6 +821,12 @@ mod tests {
         assert!(!d.guests[1].phone && d.guests[1].form == FORM_LAPTOP);
         assert!(d.guests[2].phone && d.guests[2].form == FORM_PHONE);
         assert!(d.guests[3].phone && d.guests[3].form == FORM_TABLET);
+
+        for guest in guests {
+            let cleared = guest.with_phone(false).with_form(FORM_UNKNOWN);
+            assert_eq!(cleared.flags(), 0);
+            assert_eq!(GuestsRequest::version_for(&[cleared]), GUESTS_KINDS);
+        }
     }
 
     #[test]

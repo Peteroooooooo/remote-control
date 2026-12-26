@@ -131,9 +131,13 @@ impl MaybeTlsStreamBuilder {
     }
 
     fn tls_servername(&self) -> Option<rustls::pki_types::ServerName<'_>> {
-        let host_str = self.url.host_str()?;
-        let servername = rustls::pki_types::ServerName::try_from(host_str).ok()?;
-        Some(servername)
+        use rustls::pki_types::ServerName;
+
+        match self.url.host()? {
+            url::Host::Domain(name) => ServerName::try_from(name).ok(),
+            url::Host::Ipv4(ip) => Some(ServerName::from(ip)),
+            url::Host::Ipv6(ip) => Some(ServerName::from(ip)),
+        }
     }
 
     async fn dial_url(

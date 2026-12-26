@@ -247,26 +247,43 @@ pub async fn claim(code: &RelayCode, device: &SecretKey, name: &str, ca: &CaTlsC
 /// Tells the relay, as its owner `device`, the whole list of devices that
 /// may use it to reach this owner (replaces the list sent before).
 /// Returns any guest IDs the relay kicked and asks this owner to drop.
-/// An older relay that does not take phone marks gets the list without them;
-/// one that does not take guest names either gets the keys alone.
+/// Older relays get the richest list they accept: flags, kinds, then names
+/// are omitted on bad-request replies, without dropping any guest IDs.
 pub async fn set_guests(relay: &[RelayUrl], device: &SecretKey, ca: &CaTlsConfig, guests: &[Guest]) -> Result<Vec<PublicKey>> {
-    let send = |guests: &[Guest]| {
+    set_guests_with(guests, |guests| {
         let req = GuestsRequest::new(device, unix_now(), guests).encode();
-        async move { race(relay, |u| call(ca.clone(), u, api::GUESTS_PATH, req.clone())).await }
-    };
-    let mut r = send(guests).await?.1;
-    if r == Err(Refusal::BadRequest) && guests.iter().any(|g| g.phone) {
-        let pcs: Vec<Guest> = guests.iter().map(|g| g.clone().with_phone(false)).collect();
-        r = send(&pcs).await?.1;
+        async move { Ok(race(relay, |u| call(ca.clone(), u, api::GUESTS_PATH, req.clone())).await?.1) }
+    }).await
+}
+
+async fn set_guests_with<Fut>(guests: &[Guest], mut send: impl FnMut(&[Guest]) -> Fut) -> Result<Vec<PublicKey>>
+where
+    Fut: Future<Output = Result<Result<String, Refusal>>>,
+{
+    let guests = &guests[..guests.len().min(api::MAX_GUESTS)];
+    match send(guests).await? {
+        Err(Refusal::BadRequest) => {}
+        reply => return Ok(parse_dropped(&reply?)),
     }
-    let body = match r {
-        Err(Refusal::BadRequest) if guests.iter().any(|g| !g.name.is_empty() || g.kind != Kind::Unknown) => {
-            let plain: Vec<Guest> = guests.iter().map(|g| Guest::from(g.id)).collect();
-            send(&plain).await?.1?
+    let mut guests = guests.to_vec();
+    loop {
+        if guests.iter().any(|g| g.flags() != 0) {
+            for g in &mut guests {
+                g.phone = false;
+                g.form = api::FORM_UNKNOWN;
+            }
+        } else if guests.iter().any(|g| g.kind != Kind::Unknown) {
+            for g in &mut guests { g.kind = Kind::Unknown; }
+        } else if guests.iter().any(|g| !g.name.is_empty()) {
+            for g in &mut guests { g.name.clear(); }
+        } else {
+            return Err(Refusal::BadRequest.into());
         }
-        r => r?,
-    };
-    Ok(parse_dropped(&body))
+        match send(&guests).await? {
+            Err(Refusal::BadRequest) => {}
+            reply => return Ok(parse_dropped(&reply?)),
+        }
+    }
 }
 
 fn parse_dropped(body: &str) -> Vec<PublicKey> {
@@ -430,6 +447,59 @@ pub async fn ping_rtt(relay: &[RelayUrl], ca: &CaTlsConfig, timeout: Duration) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn guest_retries_preserve_ids_and_only_drop_unsupported_fields() {
+        let owner = SecretKey::generate();
+        let a = Guest::new(SecretKey::generate().public(), "work", Kind::Mine);
+        let b = Guest::new(SecretKey::generate().public(), "pad", Kind::Trusted);
+        for (guests, versions) in [
+            (vec![a.clone().with_form(api::FORM_DESKTOP), b.clone()], vec![5, 4]),
+            (vec![a.clone().with_form(api::FORM_PHONE), b.clone().with_form(api::FORM_TABLET)], vec![5, 4]),
+            (vec![a.clone(), b.clone().with_form(api::FORM_TABLET)], vec![5, 4, 3, 1]),
+            (vec![Guest::from(a.id).with_form(api::FORM_DESKTOP)], vec![5, 1]),
+        ] {
+            let mut sent = Vec::new();
+            let dropped = set_guests_with(&guests, |attempt| {
+                let wire = GuestsRequest::new(&owner, 1000, attempt).encode();
+                let version = rc_ident::text::decode("rcqg1", &wire).unwrap()[0];
+                sent.push(version);
+                assert_eq!(sent, versions[..sent.len()]);
+                let decoded = GuestsRequest::decode(&wire).unwrap();
+                assert_eq!(decoded.guests.len(), guests.len());
+                for (g, original) in decoded.guests.iter().zip(&guests) {
+                    assert_eq!(g.id, original.id);
+                    assert_eq!(g.name, if version >= 3 { &original.name } else { "" });
+                    assert_eq!(g.kind, if version >= 4 { original.kind } else { Kind::Unknown });
+                    assert_eq!(g.flags(), if version == 5 { original.flags() } else { 0 });
+                }
+                std::future::ready(Ok(if sent.len() == versions.len() {
+                    Ok(format!("drop\t{}", a.id))
+                } else {
+                    Err(Refusal::BadRequest)
+                }))
+            }).await.unwrap();
+            assert_eq!(sent, versions);
+            assert_eq!(dropped, [a.id]);
+        }
+    }
+
+    #[tokio::test]
+    async fn guest_retries_ignore_truncated_tail_and_stop_on_other_errors() {
+        let bare = Guest::from(SecretKey::generate().public());
+        let mut guests = vec![bare.clone(); api::MAX_GUESTS];
+        guests.push(Guest::new(bare.id, "outside the request", Kind::Mine).with_form(api::FORM_PHONE));
+        for refusal in [Refusal::BadRequest, Refusal::NotOwner] {
+            let mut calls = 0;
+            let err = set_guests_with(&guests, |attempt| {
+                calls += 1;
+                assert_eq!(attempt, &guests[..api::MAX_GUESTS]);
+                std::future::ready(Ok(Err(refusal)))
+            }).await.unwrap_err();
+            assert_eq!(calls, 1);
+            assert_eq!(err.downcast_ref::<Refusal>(), Some(&refusal));
+        }
+    }
 
     fn urls(v: &[&str]) -> Vec<RelayUrl> {
         v.iter().map(|u| u.parse().unwrap()).collect()

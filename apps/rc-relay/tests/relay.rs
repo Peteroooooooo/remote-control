@@ -2,7 +2,8 @@
 //! reach each other through it.
 
 use std::{
-    net::{Ipv4Addr, SocketAddr, TcpListener},
+    io::ErrorKind,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener},
     path::PathBuf,
     sync::atomic::{AtomicU32, Ordering},
     time::Duration,
@@ -49,6 +50,12 @@ impl Setup {
         for _ in 0..10 {
             let port = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
             if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err() {
+                continue;
+            }
+            // The middlebox needs the same port on IPv6. Missing IPv6 must not block IPv4-only tests.
+            let front = (Ipv6Addr::LOCALHOST, port);
+            let port_conflict = |e: std::io::Error| matches!(e.kind(), ErrorKind::AddrInUse | ErrorKind::PermissionDenied);
+            if TcpListener::bind(front).is_err_and(port_conflict) || std::net::UdpSocket::bind(front).is_err_and(port_conflict) {
                 continue;
             }
             let cfg = Config {
@@ -688,7 +695,7 @@ async fn udp_data_channel_forwarding_policy_and_cleanup() {
 
 /// A loopback middlebox between one client and the relay, like a phone network.
 ///
-/// It forwards TCP and UDP from 127.0.0.2:<relay port> to the relay on 127.0.0.1, so a
+/// It forwards TCP and UDP from `[::1]:<relay port>` to the relay on 127.0.0.1, so a
 /// client given [`Middlebox::url`] runs its relay UDP fast path through it. UDP can be
 /// black-holed and every TCP connection cut on demand.
 struct Middlebox {
@@ -709,9 +716,9 @@ struct Seen {
 }
 
 impl Middlebox {
-    /// Fronts the relay on 127.0.0.2.
+    /// Fronts the relay on the IPv6 loopback address.
     async fn new(relay: &RelayUrl) -> Middlebox {
-        Self::at(relay, std::net::IpAddr::from([127, 0, 0, 2]), "127.0.0.2").await
+        Self::at(relay, Ipv6Addr::LOCALHOST.into(), "[::1]").await
     }
 
     /// Fronts the relay on `front_ip`; [`Self::url`] names the relay by `host`.
@@ -722,7 +729,9 @@ impl Middlebox {
         let port = relay.port().expect("relay URL has a port");
         let upstream = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let front = SocketAddr::new(front_ip, port);
-        let url: RelayUrl = relay.to_string().replace("127.0.0.1", host).parse().unwrap();
+        let mut front_url: url::Url = (**relay).clone();
+        front_url.set_host(Some(host)).expect("valid middlebox host");
+        let url = RelayUrl::from(front_url);
         rc_relay::tls::learn(&url);
         let mb = Middlebox {
             url,
@@ -732,7 +741,8 @@ impl Middlebox {
             tasks: Arc::new(Mutex::new(Vec::new())),
         };
 
-        let listener = tokio::net::TcpListener::bind(front).await.expect("bind 127.0.0.2 TCP");
+        let listener = tokio::net::TcpListener::bind(front).await.unwrap_or_else(|e| panic!("bind {front} TCP: {e}"));
+        let sock = Arc::new(UdpSocket::bind(front).await.unwrap_or_else(|e| panic!("bind {front} UDP: {e}")));
         let conns = mb.tcp.clone();
         let tcp_task = tokio::spawn(async move {
             while let Ok((mut down, _)) = listener.accept().await {
@@ -744,7 +754,6 @@ impl Middlebox {
             }
         });
 
-        let sock = Arc::new(UdpSocket::bind(front).await.expect("bind 127.0.0.2 UDP"));
         let (blocked, seen, tasks) = (mb.udp_blocked.clone(), mb.seen.clone(), mb.tasks.clone());
         let udp_task = tokio::spawn(async move {
             let mut ups: std::collections::HashMap<SocketAddr, Arc<UdpSocket>> = Default::default();
