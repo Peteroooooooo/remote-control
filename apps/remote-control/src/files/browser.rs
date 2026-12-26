@@ -31,10 +31,10 @@ pub(crate) fn is_desktop_drop(open: &Open) -> bool {
 }
 
 #[derive(Default)]
-struct Progress {
-    bytes: std::sync::atomic::AtomicU64,
+pub(crate) struct Progress {
+    pub(crate) bytes: std::sync::atomic::AtomicU64,
     #[cfg(any(win_mac_desktop, test))]
-    total: std::sync::atomic::AtomicU64,
+    pub(crate) total: std::sync::atomic::AtomicU64,
 }
 
 impl Progress {
@@ -48,24 +48,24 @@ impl Progress {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Entry {
-    name: String,
-    directory: bool,
-    size: u64,
+pub(crate) struct Entry {
+    pub(crate) name: String,
+    pub(crate) directory: bool,
+    pub(crate) size: u64,
     #[serde(default)]
-    modified: i64,
+    pub(crate) modified: i64,
 }
 
 #[derive(Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Listing {
-    entries: Vec<Entry>,
-    truncated: bool,
+pub(crate) struct Listing {
+    pub(crate) entries: Vec<Entry>,
+    pub(crate) truncated: bool,
     #[serde(default)]
-    extended: bool,
+    pub(crate) extended: bool,
     #[serde(default)]
-    drives: Vec<String>,
+    pub(crate) drives: Vec<String>,
     #[serde(default)]
-    next: Option<Cursor>,
+    pub(crate) next: Option<Cursor>,
     #[serde(skip)]
     after: Option<Cursor>,
     #[serde(skip)]
@@ -75,13 +75,13 @@ struct Listing {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Cursor {
+pub(crate) struct Cursor {
     directory: bool,
     name: String,
 }
 
 #[derive(Serialize, Deserialize)]
-enum Request {
+pub(crate) enum Request {
     Page { after: Option<Cursor>, filter: String },
     Size(String),
     Mkdir(String),
@@ -112,7 +112,7 @@ fn drives() -> Vec<String> {
 
 // Compare runs of digits without parsing into a bounded integer. A bytewise
 // tie-breaker makes cursor order unambiguous on case-sensitive filesystems.
-fn natural_cmp(left: &str, right: &str) -> std::cmp::Ordering {
+pub(crate) fn natural_cmp(left: &str, right: &str) -> std::cmp::Ordering {
     let (a, b) = (left.to_lowercase(), right.to_lowercase());
     let (mut x, mut y) = (a.as_str(), b.as_str());
     while !x.is_empty() && !y.is_empty() {
@@ -238,7 +238,7 @@ fn resolve(home: &Path, path: &str) -> Result<PathBuf> {
     platform::resolve(home, rel)
 }
 
-fn child(parent: &str, name: &str) -> Result<String> {
+pub(crate) fn child(parent: &str, name: &str) -> Result<String> {
     platform::validate(name)?;
     validate_path(parent)?;
     let path = format!("{}/{name}", parent.trim_end_matches('/'));
@@ -793,8 +793,6 @@ pub(crate) fn native_path(path: &str) -> bool {
 }
 
 #[cfg(win_mac_desktop)]
-pub(crate) use client::{Browser, panel};
-#[cfg(win_mac_desktop)]
 pub(crate) use remote::upload;
 
 #[cfg(any(win_mac_desktop, test))]
@@ -802,7 +800,52 @@ mod remote {
     use super::*;
     use crate::i18n::tr;
     use iroh::EndpointId;
-    use tokio::{io::AsyncWriteExt, net::TcpStream};
+    use std::time::Duration;
+    use tokio::{
+        io::AsyncWriteExt,
+        net::TcpStream,
+        time::{Instant, timeout_at},
+    };
+
+    // The node allows 15 seconds for a dial and 30 for human approval.
+    // A silent peer never gets the approval allowance; repeated WAITING
+    // frames cannot reset it. Large transfers retain their per-frame bound.
+    const DIAL_WAIT: Duration = Duration::from_secs(18);
+    const APPROVAL_WAIT: Duration = Duration::from_secs(35);
+
+    pub(super) async fn await_ready(
+        stream: &mut (impl AsyncRead + Unpin),
+        expected: &[u8],
+        mut deadline: Instant,
+        approval: Duration,
+    ) -> Result<()> {
+        let mut waiting = false;
+        loop {
+            let frame = timeout_at(deadline, protocol::read_frame_io(stream))
+                .await
+                .context(if waiting {
+                    tr("等待对方确认超时", "Peer approval timed out")
+                } else {
+                    tr("连接对方超时", "Connection to peer timed out")
+                })??;
+            match frame {
+                Some((protocol::WAITING, _)) if !waiting => {
+                    waiting = true;
+                    deadline = Instant::now() + approval;
+                }
+                Some((protocol::WAITING, _)) => continue,
+                Some((READY, data)) if data == expected => return Ok(()),
+                Some((ERROR, data)) => bail!("{}", String::from_utf8_lossy(&data)),
+                _ => bail!(
+                    "{}",
+                    tr(
+                        "对端拒绝请求或不支持此版本",
+                        "Request refused or peer version unsupported"
+                    )
+                ),
+            }
+        }
+    }
 
     // Use the node's existing authenticated loopback proxy. Unlike the CLI
     // fallback this never installs process-wide console/signal handlers, and
@@ -823,40 +866,41 @@ mod remote {
             open.flags = protocol::FLAG_SAFE_FILE;
             protocol::COPY_READY
         };
-        timeout(std::time::Duration::from_secs(90), async {
+        let deadline = Instant::now() + DIAL_WAIT;
+        let mut stream = timeout_at(deadline, async {
             let mut stream = TcpStream::connect(addr).await?;
             stream.set_nodelay(true)?;
             stream.write_all(&token).await?;
             stream.write_all(peer.as_bytes()).await?;
             write(&mut stream, protocol::OPEN, &open.encode()).await?;
-            loop {
-                match protocol::read_frame_io(&mut stream).await? {
-                    Some((protocol::WAITING, _)) => continue,
-                    Some((READY, data)) if data == expected => return Ok(stream),
-                    Some((ERROR, data)) => bail!("{}", String::from_utf8_lossy(&data)),
-                    _ => bail!(
-                        "{}",
-                        tr(
-                            "对端拒绝请求或不支持此版本",
-                            "Request refused or peer version unsupported"
-                        )
-                    ),
-                }
-            }
+            Ok::<_, anyhow::Error>(stream)
         })
-        .await?
+        .await
+        .context(tr("连接本机节点超时", "Local node timed out"))??;
+        await_ready(&mut stream, expected, deadline, APPROVAL_WAIT).await?;
+        Ok(stream)
+    }
+
+    async fn read_listing(stream: &mut TcpStream) -> Result<Vec<u8>> {
+        timeout(Duration::from_secs(30), read(stream, DONE))
+            .await
+            .context(tr("读取远端目录超时", "Remote folder timed out"))?
     }
 
     pub(super) async fn query(proxy: &str, peer: EndpointId, dir: &str) -> Result<Listing> {
         let mut stream = connect(proxy, peer, What::FileBrowse, dir, "").await?;
-        Listing::decode(&read(&mut stream, DONE).await?, dir)
+        Listing::decode(&read_listing(&mut stream).await?, dir)
     }
 
     #[cfg(any(win_mac_desktop, test))]
     pub(super) async fn request(proxy: &str, peer: EndpointId, dir: &str, action: Request) -> Result<Vec<u8>> {
         let mut stream = connect(proxy, peer, What::FileBrowse, dir, protocol::BROWSE_V2).await?;
         write(&mut stream, DATA, &serde_json::to_vec(&action)?).await?;
-        read(&mut stream, DONE).await
+        if matches!(action, Request::Page { .. }) {
+            read_listing(&mut stream).await
+        } else {
+            read(&mut stream, DONE).await
+        }
     }
 
     pub(crate) async fn upload(proxy: &str, peer: EndpointId, dir: &str, path: &Path) -> Result<String> {
@@ -975,698 +1019,122 @@ mod remote {
 }
 
 #[cfg(win_mac_desktop)]
-mod client {
-    use super::*;
-    use crate::i18n::tr;
-    use iroh::EndpointId;
-    use std::sync::{
-        Arc,
-        atomic::Ordering::Relaxed,
-        mpsc::{Receiver, TryRecvError},
-    };
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
-    use tokio::sync::oneshot;
+pub(crate) enum Action {
+    List(String),
+    Page(Option<Cursor>, String),
+    Download(Vec<Entry>),
+    Change(Request),
+    Upload(Vec<PathBuf>),
+}
 
-    enum Action {
-        List(String),
-        Page(Option<Cursor>, String),
-        Download(Vec<Entry>),
-        Change(Request),
-        Upload(Vec<PathBuf>),
-    }
+#[cfg(win_mac_desktop)]
+pub(crate) enum Response {
+    List(String, Listing),
+    Page(Listing, Option<String>),
+    Message(String),
+    Uploaded(String, Result<Listing>),
+}
 
-    enum Response {
-        List(String, Listing),
-        Page(Listing, Option<String>),
-        Message(String),
-        Uploaded(String, Result<Listing>),
-    }
-
-    type Picker = Receiver<Result<Vec<PathBuf>>>;
-    struct Job {
-        result: Receiver<Result<Response>>,
-        progress: Arc<Progress>,
-        // Dropping a closed panel wakes the worker and closes its stream.
-        _cancel: oneshot::Sender<()>,
-    }
-
-    #[derive(Copy, Clone, PartialEq)]
-    enum Column {
-        Name,
-        Size,
-        Modified,
-    }
-
-    fn age(modified: i64) -> String {
-        if modified <= 0 {
-            return "–".into();
-        }
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let secs = now.saturating_sub(modified as u64);
-        match secs {
-            0..60 => tr("刚刚", "Now").into(),
-            60..3600 => format!("{} {}", secs / 60, tr("分钟前", "min ago")),
-            3600..86400 => format!("{} {}", secs / 3600, tr("小时前", "h ago")),
-            _ => format!("{} {}", secs / 86400, tr("天前", "days ago")),
-        }
-    }
-
-    pub(crate) struct Browser {
-        pub(crate) peer: EndpointId,
-        title: String,
-        key: PathBuf,
+#[cfg(win_mac_desktop)]
+impl Action {
+    pub(crate) async fn run(
+        self,
+        proxy: &str,
+        peer: iroh::EndpointId,
         dir: String,
-        address: String,
-        folder: Option<String>,
-        sort: Column,
-        reverse: bool,
-        listing: Option<Listing>,
-        selected: std::collections::BTreeSet<String>,
-        filter: String,
-        search: String,
-        confirm: Option<Request>,
-        message: String,
-        job: Option<Job>,
-        picker: Option<Picker>,
-    }
-
-    impl Browser {
-        pub(crate) fn new(peer: EndpointId, name: &str, key: &Path) -> Self {
-            Self {
-                peer,
-                title: format!("{} · {name} ({})", tr("远端目录", "Remote files"), peer.fmt_short()),
-                key: key.to_owned(),
-                dir: "~".into(),
-                address: "~".into(),
-                folder: None,
-                sort: Column::Name,
-                reverse: false,
-                listing: None,
-                selected: Default::default(),
-                filter: String::new(),
-                search: String::new(),
-                confirm: None,
-                message: String::new(),
-                job: None,
-                picker: None,
+        key: PathBuf,
+        extended: bool,
+        updates: std::sync::Arc<Progress>,
+    ) -> Result<Response> {
+        match self {
+            Action::List(path) => {
+                let path = address(&path)?;
+                ensure!(
+                    !drive_path(&path) || extended,
+                    "{}",
+                    tr("对端版本不支持盘符切换", "Peer version does not support drives")
+                );
+                let list = remote::query(proxy, peer, &path).await?;
+                Ok(Response::List(path, list))
             }
-        }
-
-        fn sort(&mut self) {
-            if let Some(list) = &mut self.listing {
-                list.entries.sort_unstable_by(|a, b| {
-                    let order = match self.sort {
-                        Column::Name => std::cmp::Ordering::Equal,
-                        Column::Size => a.size.cmp(&b.size),
-                        Column::Modified => a.modified.cmp(&b.modified),
-                    }
-                    .then_with(|| natural_cmp(&a.name, &b.name));
-                    b.directory
-                        .cmp(&a.directory)
-                        .then(if self.reverse { order.reverse() } else { order })
-                });
-            }
-        }
-
-        fn start(
-            &mut self,
-            ctx: egui::Context,
-            proxy: impl FnOnce() -> Result<String> + Send + 'static,
-            action: Action,
-        ) {
-            self.confirm = None;
-            self.folder = None;
-            let extended = self.listing.as_ref().is_some_and(|l| l.extended);
-            let (tx, result) = std::sync::mpsc::channel();
-            let (cancel, cancelled) = oneshot::channel();
-            let (peer, dir, key) = (self.peer, self.dir.clone(), self.key.clone());
-            let progress = Arc::new(Progress::default());
-            let updates = progress.clone();
-            let started = std::thread::Builder::new().name("rcy-browser".into()).spawn(move || {
-                let run = || -> Result<Response> {
-                    let proxy = proxy()?;
-                    let work = async {
-                        match action {
-                            Action::List(path) => {
-                                let path = address(&path)?;
-                                ensure!(
-                                    !drive_path(&path) || extended,
-                                    "{}",
-                                    tr("对端版本不支持盘符切换", "Peer version does not support drives")
-                                );
-                                let list = remote::query(&proxy, peer, &path).await?;
-                                Ok(Response::List(path, list))
-                            }
-                            Action::Page(after, filter) => {
-                                let request = Request::Page {
-                                    after: after.clone(),
-                                    filter: filter.clone(),
-                                };
-                                let data = remote::request(&proxy, peer, &dir, request).await?;
-                                let page = Listing::decode(&data, &dir)?;
-                                if let Some(cursor) = after {
-                                    ensure!(
-                                        page.entries.iter().all(|e| before(
-                                            cursor.directory,
-                                            &cursor.name,
-                                            e.directory,
-                                            &e.name
-                                        )),
-                                        "{}",
-                                        tr("远端分页游标无效", "Invalid remote page cursor")
-                                    );
-                                    Ok(Response::Page(page, None))
-                                } else {
-                                    Ok(Response::Page(page, Some(filter)))
-                                }
-                            }
-                            Action::Download(items) => {
-                                let settings =
-                                    crate::store::Settings::load_read_only(&crate::store::settings_path(&key))?;
-                                let local = platform::default_dir(
-                                    &crate::term_proc::home(false)?,
-                                    settings.file_save_dir.as_deref(),
-                                    true,
-                                )?;
-                                if extended || !items.iter().any(|e| e.directory) {
-                                    let mut total = 0u64;
-                                    for entry in &items {
-                                        let size = if entry.directory {
-                                            let data =
-                                                remote::request(&proxy, peer, &dir, Request::Size(entry.name.clone()))
-                                                    .await?;
-                                            u64::from_be_bytes(data.as_slice().try_into()?)
-                                        } else {
-                                            entry.size
-                                        };
-                                        total = total.saturating_add(size);
-                                    }
-                                    updates.plan(total);
-                                }
-                                let mut saved = Vec::new();
-                                for entry in &items {
-                                    let dest = remote::download_progress(
-                                        &proxy,
-                                        peer,
-                                        &dir,
-                                        &entry.name,
-                                        &local,
-                                        entry.directory,
-                                        &updates,
-                                    )
-                                    .await?;
-                                    saved.push(dest.display().to_string());
-                                }
-                                Ok(Response::Message(format!(
-                                    "{} {}",
-                                    tr("已下载至", "Downloaded to"),
-                                    saved.join(", ")
-                                )))
-                            }
-                            Action::Upload(paths) => {
-                                let (message, list) = remote::upload_batch(&proxy, peer, &dir, &paths, &updates).await;
-                                Ok(Response::Uploaded(message, list))
-                            }
-                            Action::Change(change) => {
-                                let message = match &change {
-                                    Request::Mkdir(name) => format!("{} {name}", tr("已创建", "Created")),
-                                    Request::Delete(name) => format!("{} {name}", tr("已删除", "Deleted")),
-                                    Request::Rename { name, to } => {
-                                        format!("{} {name} → {to}", tr("已重命名", "Renamed"))
-                                    }
-                                    _ => unreachable!(),
-                                };
-                                if extended {
-                                    let reply = remote::request(&proxy, peer, &dir, change).await?;
-                                    ensure!(
-                                        reply.is_empty(),
-                                        "{}",
-                                        tr("文件操作响应无效", "Invalid operation response")
-                                    );
-                                } else if let Request::Mkdir(name) = change {
-                                    remote::mkdir(&proxy, peer, &dir, &name).await?;
-                                } else {
-                                    bail!("{}", tr("对端版本不支持", "Peer version unsupported"));
-                                }
-                                Ok(Response::Uploaded(message, remote::query(&proxy, peer, &dir).await))
-                            }
-                        }
-                    };
-                    tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()?
-                        .block_on(async {
-                            tokio::select! {
-                                _ = cancelled => bail!("panel closed"),
-                                response = work => response,
-                            }
-                        })
+            Action::Page(after, filter) => {
+                let request = Request::Page {
+                    after: after.clone(),
+                    filter: filter.clone(),
                 };
-                let _ = tx.send(run());
-                ctx.request_repaint();
-            });
-            match started {
-                Ok(_) => {
-                    self.job = Some(Job {
-                        result,
-                        progress,
-                        _cancel: cancel,
-                    });
-                    self.message.clear();
-                }
-                Err(e) => self.message = e.to_string(),
-            }
-        }
-
-        fn update(&mut self) -> Option<Action> {
-            if let Some(job) = &self.job {
-                match job.result.try_recv() {
-                    Err(TryRecvError::Empty) => return None,
-                    Err(_) => self.message = tr("任务中断", "Task interrupted").into(),
-                    Ok(Err(e)) => self.message = format!("{e:#}"),
-                    Ok(Ok(Response::Message(text))) => self.message = text,
-                    Ok(Ok(Response::List(dir, list))) => {
-                        self.address.clone_from(&dir);
-                        self.filter.clear();
-                        self.search.clear();
-                        self.dir = dir;
-                        self.selected.clear();
-                        self.listing = Some(list);
-                        self.sort();
-                    }
-                    Ok(Ok(Response::Page(page, search))) => {
-                        if let Some(filter) = search {
-                            self.selected.clear();
-                            self.search = filter;
-                            self.listing = Some(page);
-                            self.sort();
-                        } else if let Some(list) = &mut self.listing {
-                            list.entries.extend(page.entries);
-                            list.next = page.next;
-                            list.truncated = page.truncated;
-                            self.sort();
-                        }
-                    }
-                    Ok(Ok(Response::Uploaded(message, list))) => {
-                        self.message = message;
-                        match list {
-                            Ok(list) => {
-                                self.listing = Some(list);
-                                self.search.clear();
-                                self.filter.clear();
-                                self.selected.clear();
-                                self.sort();
-                            }
-                            Err(e) => self
-                                .message
-                                .push_str(&format!(" · {} {e:#}", tr("刷新失败", "Refresh failed"))),
-                        }
-                    }
-                }
-                self.job = None;
-            }
-            if let Some(picker) = &self.picker {
-                let result = picker.try_recv();
-                if matches!(result, Err(TryRecvError::Empty)) {
-                    return None;
-                }
-                self.picker = None;
-                match result {
-                    Ok(Ok(paths)) if !paths.is_empty() => return Some(Action::Upload(paths)),
-                    Ok(Err(e)) => self.message = e.to_string(),
-                    _ => {}
-                }
-            }
-            (self.listing.is_none() && self.message.is_empty()).then(|| Action::List(self.dir.clone()))
-        }
-    }
-
-    pub(crate) fn panel(
-        ctx: &egui::Context,
-        browser: &mut Browser,
-        proxy: impl FnOnce() -> Result<String> + Send + 'static,
-        pick: fn(&egui::Ui, bool) -> Picker,
-        take_drop: fn(&egui::Ui, egui::Rect) -> Vec<PathBuf>,
-    ) -> bool {
-        let b = browser;
-        let mut open = true;
-        let mut action = b.update();
-        let busy = b.job.is_some() || b.picker.is_some();
-        egui::Window::new(b.title.clone())
-            .id(egui::Id::new("rcy-browser"))
-            .open(&mut open)
-            .collapsible(false)
-            .default_width(550.0)
-            .show(ctx, |ui| {
-                ui.add_enabled_ui(!busy, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        for (dir, label) in [
-                            ("~", tr("主目录", "Home")),
-                            ("~/Desktop", tr("桌面", "Desktop")),
-                            ("~/Downloads", tr("下载", "Downloads")),
-                            ("~/Documents", tr("文档", "Documents")),
-                        ] {
-                            if ui.selectable_label(b.dir == dir, label).clicked() {
-                                action = Some(Action::List(dir.into()));
-                            }
-                        }
-                        if let Some(list) = &b.listing {
-                            for root in &list.drives {
-                                if ui.selectable_label(b.dir == *root, root.replace('/', "\\")).clicked() {
-                                    action = Some(Action::List(root.clone()));
-                                }
-                            }
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        let parent = b.dir.trim_end_matches('/').rsplit_once('/').map(|(p, _)| {
-                            if p.ends_with(':') {
-                                format!("{p}/")
-                            } else {
-                                p.to_owned()
-                            }
-                        });
-                        if ui
-                            .add_enabled(parent.is_some(), egui::Button::new(tr("上级", "Up")))
-                            .clicked()
-                            && let Some(path) = parent
-                        {
-                            action = Some(Action::List(path.into()));
-                        }
-                        if ui.button(tr("刷新", "Refresh")).clicked() {
-                            action = Some(Action::List(b.dir.clone()));
-                        }
-                        let address = ui.add(
-                            egui::TextEdit::singleline(&mut b.address)
-                                .desired_width((ui.available_width() - 70.0).max(90.0)),
-                        );
-                        if ui.button(tr("转到", "Go")).clicked()
-                            || address.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                        {
-                            action = Some(Action::List(b.address.clone()));
-                        }
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        let mut path = String::new();
-                        for part in b.dir.trim_end_matches('/').split('/') {
-                            if !path.is_empty() {
-                                ui.weak("/");
-                                path.push('/');
-                            }
-                            path.push_str(part);
-                            if ui.link(part).clicked() {
-                                action = Some(Action::List(if part.ends_with(':') {
-                                    format!("{path}/")
-                                } else {
-                                    path.clone()
-                                }));
-                            }
-                        }
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        let filter = ui.add(
-                            egui::TextEdit::singleline(&mut b.filter)
-                                .hint_text(tr("按名称过滤已加载的项目", "Filter loaded items by name")),
-                        );
-                        if filter.changed() {
-                            b.selected.clear();
-                            b.confirm = None;
-                        }
-                        if b.listing.as_ref().is_some_and(|l| l.extended)
-                            && (ui.button(tr("搜索整个目录", "Search whole folder")).clicked()
-                                || filter.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                        {
-                            action = Some(Action::Page(None, b.filter.clone()));
-                        }
-                        if !b.search.is_empty() && ui.button(format!("× {}", b.search)).clicked() {
-                            action = Some(Action::List(b.dir.clone()));
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        for (col, label) in [
-                            (Column::Name, tr("名称", "Name")),
-                            (Column::Size, tr("大小", "Size")),
-                            (Column::Modified, tr("修改时间", "Modified")),
-                        ] {
-                            let suffix = if col != b.sort {
-                                ""
-                            } else if b.reverse {
-                                " ↓"
-                            } else {
-                                " ↑"
-                            };
-                            if ui.selectable_label(b.sort == col, format!("{label}{suffix}")).clicked() {
-                                b.reverse = if col == b.sort { !b.reverse } else { col != Column::Name };
-                                b.sort = col;
-                                b.sort();
-                            }
-                        }
-                    });
-                    ui.separator();
-                    if let Some(list) = &b.listing {
-                        let filter = b.filter.to_lowercase();
-                        let rows: Vec<_> = list
-                            .entries
+                let data = remote::request(proxy, peer, &dir, request).await?;
+                let page = Listing::decode(&data, &dir)?;
+                if let Some(cursor) = after {
+                    ensure!(
+                        page.entries
                             .iter()
-                            .filter(|e| filter.is_empty() || e.name.to_lowercase().contains(&filter))
-                            .collect();
-                        if rows.is_empty() {
-                            ui.weak(if filter.is_empty() {
-                                tr("空目录", "Empty directory")
-                            } else {
-                                tr("没有匹配项", "No matches")
-                            });
-                        }
-                        egui::ScrollArea::vertical()
-                            .id_salt((&b.peer, &b.dir))
-                            .max_height(290.0)
-                            .auto_shrink([false, false])
-                            .show_rows(ui, 22.0, rows.len(), |ui, range| {
-                                for entry in &rows[range] {
-                                    ui.horizontal(|ui| {
-                                        let label = if entry.directory {
-                                            format!("{}/", entry.name)
-                                        } else {
-                                            entry.name.clone()
-                                        };
-                                        let selected = b.selected.contains(&entry.name);
-                                        let button = egui::Button::selectable(selected, label).truncate();
-                                        let response = ui
-                                            .add_sized([(ui.available_width() - 208.0).max(1.0), 22.0], button)
-                                            .on_hover_text(&entry.name);
-                                        if response.clicked() {
-                                            b.confirm = None;
-                                            let multi = ui.input(|i| i.modifiers.command);
-                                            if !multi {
-                                                b.selected.clear();
-                                            }
-                                            if multi && selected {
-                                                b.selected.remove(&entry.name);
-                                            } else {
-                                                b.selected.insert(entry.name.clone());
-                                            }
-                                        }
-                                        if entry.directory {
-                                            if (ui.link(tr("打开", "Open")).clicked() || response.double_clicked())
-                                                && let Ok(dir) = child(&b.dir, &entry.name)
-                                            {
-                                                action = Some(Action::List(dir));
-                                            }
-                                        } else {
-                                            ui.weak(protocol::size_text(entry.size));
-                                        }
-                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            ui.weak(age(entry.modified));
-                                        });
-                                    });
-                                }
-                            });
-                        if list.truncated {
-                            if let Some(cursor) = &list.next {
-                                if ui.button(tr("加载更多", "Load more")).clicked() {
-                                    action = Some(Action::Page(Some(cursor.clone()), b.search.clone()));
-                                }
-                            } else {
-                                ui.weak(tr(
-                                    "旧版对端仅列出前 512 项",
-                                    "Older peer only lists the first 512 entries",
-                                ));
-                            }
-                        }
-                    }
-                    ui.separator();
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add_enabled(
-                                !b.selected.is_empty(),
-                                egui::Button::new(tr("下载选中项", "Download selected")),
-                            )
-                            .clicked()
-                            && let Some(list) = &b.listing
-                        {
-                            action = Some(Action::Download(
-                                list.entries
-                                    .iter()
-                                    .filter(|e| b.selected.contains(&e.name))
-                                    .cloned()
-                                    .collect(),
-                            ));
-                        }
-                        if b.selected.len() == 1
-                            && let Some(name) = b.selected.first()
-                        {
-                            if b.listing.as_ref().is_some_and(|l| l.extended) {
-                                if ui.button(tr("重命名…", "Rename…")).clicked() {
-                                    b.folder = None;
-                                    b.confirm = Some(Request::Rename {
-                                        name: name.clone(),
-                                        to: name.clone(),
-                                    });
-                                }
-                                if ui.button(tr("删除…", "Delete…")).clicked() {
-                                    b.folder = None;
-                                    b.confirm = Some(Request::Delete(name.clone()));
-                                }
-                            } else {
-                                ui.weak(tr(
-                                    "对端版本不支持删除或重命名",
-                                    "Peer version does not support delete or rename",
-                                ));
-                            }
-                        }
-                        for (folder, title) in [
-                            (false, tr("上传文件…", "Upload files…")),
-                            (true, tr("上传文件夹…", "Upload folder…")),
-                        ] {
-                            if ui.add_enabled(b.listing.is_some(), egui::Button::new(title)).clicked() {
-                                b.picker = Some(pick(ui, folder));
-                            }
-                        }
-                        if ui
-                            .add_enabled(b.listing.is_some(), egui::Button::new(tr("新建文件夹", "New folder")))
-                            .clicked()
-                        {
-                            b.confirm = None;
-                            b.folder = Some(String::new());
-                        }
-                    });
-                    if let Some(request) = &mut b.confirm {
-                        let mut ready = false;
-                        let mut cancel = false;
-                        ui.group(|ui| {
-                            match request {
-                                Request::Rename { name, to } => {
-                                    ui.label(format!("{} {name}", tr("重命名", "Rename")));
-                                    ui.text_edit_singleline(to);
-                                    ready = ui
-                                        .add_enabled(
-                                            name != to && platform::validate(to).is_ok(),
-                                            egui::Button::new(tr("确认重命名", "Confirm rename")),
-                                        )
-                                        .clicked();
-                                }
-                                Request::Delete(name) => {
-                                    ui.label(format!(
-                                        "{} {name}",
-                                        tr(
-                                            "永久删除此文件或空文件夹？此操作无法撤销。",
-                                            "Permanently delete this file or empty folder? This cannot be undone."
-                                        )
-                                    ));
-                                    ready = ui.button(tr("确认永久删除", "Confirm permanent deletion")).clicked();
-                                }
-                                _ => unreachable!(),
-                            }
-                            cancel = ui.button(tr("取消", "Cancel")).clicked();
-                        });
-                        if ready {
-                            action = b.confirm.take().map(Action::Change);
-                        } else if cancel {
-                            b.confirm = None;
-                        }
-                    }
-                    if let Some(name) = &mut b.folder {
-                        let mut close = false;
-                        ui.horizontal(|ui| {
-                            let field = ui.text_edit_singleline(name);
-                            let valid = platform::validate(name).is_ok();
-                            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            if ui.add_enabled(valid, egui::Button::new(tr("创建", "Create"))).clicked()
-                                || (valid && enter)
-                            {
-                                if b.listing
-                                    .as_ref()
-                                    .is_some_and(|list| list.entries.iter().any(|e| &e.name == name))
-                                {
-                                    b.message = tr(
-                                        "同名文件或文件夹已存在",
-                                        "A file or folder with this name already exists",
-                                    )
-                                    .into();
-                                    return;
-                                }
-                                action = Some(Action::Change(Request::Mkdir(name.clone())));
-                                close = true;
-                            }
-                            close |= ui.button(tr("取消", "Cancel")).clicked();
-                        });
-                        if close {
-                            b.folder = None;
-                        }
-                    }
-                    ui.weak(tr(
-                        "拖入文件或文件夹上传，双击打开目录，按住 Ctrl 或 ⌘ 多选",
-                        "Drop files to upload, double-click folders to open, Ctrl/⌘-click to select multiple items.",
-                    ));
-                    if !busy && b.listing.is_some() {
-                        let paths = take_drop(ui, ui.min_rect());
-                        if !paths.is_empty() {
-                            action = Some(Action::Upload(paths));
-                        }
-                    }
-                });
-                if busy {
-                    ctx.request_repaint_after(Duration::from_millis(150));
-                    ui.horizontal(|ui| {
-                        if let Some(job) = &b.job {
-                            let total = job.progress.total.load(Relaxed);
-                            let done = job.progress.bytes.load(Relaxed);
-                            if total > 0 {
-                                ui.add(
-                                    egui::ProgressBar::new((done as f32 / total as f32).min(1.0))
-                                        .desired_width(280.0)
-                                        .text(format!(
-                                            "{} / {}",
-                                            protocol::size_text(done),
-                                            protocol::size_text(total)
-                                        )),
-                                );
-                            } else {
-                                ui.spinner();
-                                if done > 0 {
-                                    ui.label(protocol::size_text(done));
-                                }
-                            }
-                            if ui.button(tr("取消", "Cancel")).clicked() {
-                                b.job = None;
-                                b.message =
-                                    tr("已取消，已完成的文件会保留", "Cancelled. Completed files are kept.").into();
-                            }
-                        } else {
-                            ui.spinner();
-                        }
-                    });
-                } else if !b.message.is_empty() {
-                    ui.add(egui::Label::new(&b.message).wrap());
+                            .all(|e| before(cursor.directory, &cursor.name, e.directory, &e.name)),
+                        "{}",
+                        tr("远端分页游标无效", "Invalid remote page cursor")
+                    );
+                    Ok(Response::Page(page, None))
+                } else {
+                    Ok(Response::Page(page, Some(filter)))
                 }
-            });
-        if open && let Some(action) = action {
-            b.start(ctx.clone(), proxy, action);
+            }
+            Action::Download(items) => {
+                let settings = crate::store::Settings::load_read_only(&crate::store::settings_path(&key))?;
+                let local =
+                    platform::default_dir(&crate::term_proc::home(false)?, settings.file_save_dir.as_deref(), true)?;
+                if extended || !items.iter().any(|e| e.directory) {
+                    let mut total = 0u64;
+                    for entry in &items {
+                        let size = if entry.directory {
+                            let data = remote::request(proxy, peer, &dir, Request::Size(entry.name.clone())).await?;
+                            u64::from_be_bytes(data.as_slice().try_into()?)
+                        } else {
+                            entry.size
+                        };
+                        total = total.saturating_add(size);
+                    }
+                    updates.plan(total);
+                }
+                let mut saved = Vec::new();
+                for entry in &items {
+                    let dest =
+                        remote::download_progress(proxy, peer, &dir, &entry.name, &local, entry.directory, &updates)
+                            .await?;
+                    saved.push(dest.display().to_string());
+                }
+                Ok(Response::Message(format!(
+                    "{} {}",
+                    tr("已下载至", "Downloaded to"),
+                    saved.join(", ")
+                )))
+            }
+            Action::Upload(paths) => {
+                let (message, list) = remote::upload_batch(proxy, peer, &dir, &paths, &updates).await;
+                Ok(Response::Uploaded(message, list))
+            }
+            Action::Change(change) => {
+                let message = match &change {
+                    Request::Mkdir(name) => format!("{} {name}", tr("已创建", "Created")),
+                    Request::Delete(name) => format!("{} {name}", tr("已删除", "Deleted")),
+                    Request::Rename { name, to } => {
+                        format!("{} {name} → {to}", tr("已重命名", "Renamed"))
+                    }
+                    _ => unreachable!(),
+                };
+                if extended {
+                    let reply = remote::request(proxy, peer, &dir, change).await?;
+                    ensure!(
+                        reply.is_empty(),
+                        "{}",
+                        tr("文件操作响应无效", "Invalid operation response")
+                    );
+                } else if let Request::Mkdir(name) = change {
+                    remote::mkdir(proxy, peer, &dir, &name).await?;
+                } else {
+                    bail!("{}", tr("对端版本不支持", "Peer version unsupported"));
+                }
+                Ok(Response::Uploaded(message, remote::query(proxy, peer, &dir).await))
+            }
         }
-        open
     }
 }
 
@@ -1688,6 +1156,61 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[tokio::test]
+    async fn silent_open_times_out_and_waiting_cannot_extend_approval_forever() -> Result<()> {
+        use tokio::time::{Duration, Instant};
+        let (mut server, mut client) = tokio::io::duplex(1024);
+        let result = remote::await_ready(&mut client, BROWSE_READY, Instant::now(), Duration::from_secs(1)).await;
+        assert!(result.unwrap_err().is::<tokio::time::error::Elapsed>());
+        for _ in 0..3 {
+            write(&mut server, protocol::WAITING, &[]).await?;
+        }
+        let result = timeout(
+            Duration::from_millis(500),
+            remote::await_ready(
+                &mut client,
+                BROWSE_READY,
+                Instant::now() + Duration::from_secs(2),
+                Duration::from_millis(10),
+            ),
+        )
+        .await?;
+        assert!(result.unwrap_err().is::<tokio::time::error::Elapsed>());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelled_listing_releases_stream_before_retry() -> Result<()> {
+        use tokio::{io::AsyncReadExt, time::Duration};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let proxy = format!("{}\t{}", listener.local_addr()?, protocol::encode_hex_32(&[12; 32]));
+        let peer = iroh::SecretKey::generate().public();
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        let server = async {
+            let (mut stream, _) = listener.accept().await?;
+            stream.read_exact(&mut [0; 64]).await?;
+            read(&mut stream, protocol::OPEN).await?;
+            let _ = cancel.send(());
+            assert_eq!(stream.read(&mut [0; 1]).await?, 0);
+            let (mut stream, _) = listener.accept().await?;
+            stream.read_exact(&mut [0; 64]).await?;
+            read(&mut stream, protocol::OPEN).await?;
+            write(&mut stream, READY, BROWSE_READY).await?;
+            write(&mut stream, DONE, &serde_json::to_vec(&Listing::default())?).await
+        };
+        let client = async {
+            tokio::select! {
+                _ = cancelled => {},
+                _ = remote::query(&proxy, peer, "~") => panic!("unresponsive peer completed"),
+            }
+            let listing = remote::query(&proxy, peer, "~").await?;
+            assert!(listing.entries.is_empty());
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(2), async { tokio::try_join!(server, client) }).await??;
+        Ok(())
     }
 
     #[tokio::test]

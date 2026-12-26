@@ -181,6 +181,15 @@ enum Cmd {
     #[cfg(feature = "desktop")]
     /// Open the lobby window (what running without a command does).
     Lobby(lobby::LobbyArgs),
+    #[cfg(win_mac_desktop)]
+    #[command(hide = true)]
+    BrowseFiles {
+        peer: iroh::EndpointId,
+        #[arg(long)]
+        key: std::path::PathBuf,
+        #[arg(long, allow_hyphen_values = true)]
+        name: String,
+    },
     #[cfg(feature = "desktop")]
     /// Diagnose P2P hole-punching, IPv6, proxy/TUN, firewall and relay connectivity.
     Doctor(doctor::DoctorArgs),
@@ -576,6 +585,7 @@ fn needs_parent_console() -> bool {
         first.to_str(),
         Some(
             "lobby"
+                | "browse-files"
                 | "service"
                 | "helper"
                 | "capture-agent"
@@ -663,6 +673,9 @@ fn main() -> Result<()> {
     let audio_agent = false;
     let tracing = tracing_subscriber::fmt().with_max_level(level);
     let proxy = matches!(parsed.cmd, Some(Cmd::WslProxy { .. }));
+    // Both child protocols reserve stdout for the parent.
+    #[cfg(win_mac_desktop)]
+    let proxy = proxy || matches!(parsed.cmd, Some(Cmd::BrowseFiles { .. }));
     if proxy { stats::LOG_STDERR.store(true, std::sync::atomic::Ordering::Relaxed); }
     if audio_agent || proxy {
         tracing.with_writer(std::io::stderr).init();
@@ -686,6 +699,8 @@ fn main() -> Result<()> {
         }
         #[cfg(feature = "desktop")]
         Cmd::Doctor(a) => doctor::run_cli(a),
+        #[cfg(win_mac_desktop)]
+        Cmd::BrowseFiles { key, peer, name } => lobby::run_browser(key, peer, name),
         Cmd::Id { key } => {
             let k = net::load_key(&key.unwrap_or_else(net::default_key_path))?;
             println!("{}", k.public());

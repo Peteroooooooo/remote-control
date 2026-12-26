@@ -901,7 +901,53 @@ pub(super) fn mobile_uncontrollable_msg(form: u8) -> &'static str {
 }
 
 
+#[derive(Clone, Copy)]
+enum CodeAction {
+    Copy,
+    Open(Rect),
+    Refresh,
+}
+
 impl App {
+    fn generate_code(&mut self, action: CodeAction) {
+        self.background("code", |b| b.request("code"), move |app, ctx, result| {
+            match result {
+                Ok(code) if app.page == Page::Devices => app.show_code(ctx, action, code),
+                Ok(_) => {}
+                Err(e) => app.toast(Tone::Err, format!("{e:#}")),
+            }
+        });
+    }
+
+    fn show_code(&mut self, ctx: &egui::Context, action: CodeAction, code: String) {
+        if let CodeAction::Copy = action {
+            ctx.copy_text(code.clone());
+            self.copied = Some(Instant::now());
+            if self.qr.is_none() { return; }
+        }
+        let Some(matrix) = qr::QrCode::encode(&code) else {
+            self.toast(Tone::Err, tr("连接码过长，无法生成二维码", "Connection code is too long for a QR code"));
+            return;
+        };
+        let now = Instant::now();
+        if let CodeAction::Open(split_rect) = action {
+            self.qr = Some(QrPop {
+                code, matrix, split_rect, opened_at: now, fresh_at: now,
+                copied_text_at: None, copied_img_at: None, seen_in_snap: false, just_opened: true,
+            });
+        } else if let Some(q) = &mut self.qr {
+            q.code = code;
+            q.matrix = matrix;
+            q.fresh_at = now;
+            q.copied_text_at = None;
+            q.copied_img_at = None;
+            q.seen_in_snap = false;
+            if matches!(action, CodeAction::Refresh) {
+                self.toast(Tone::Info, tr("已刷新为新的一次性二维码", "Generated a fresh single-use QR code"));
+            }
+        }
+    }
+
     pub(super) fn devices(&mut self, ui: &mut egui::Ui, snap: &Snap) {
         ui.scope(|ui| {
             // The demo's own spacing throughout (margins, `.gap18`, gaps of the grid).
@@ -975,14 +1021,17 @@ impl App {
         let title_w = title.size().x;
         ui.painter().galley(pos2(row.left(), row.center().y - title.size().y / 2.0), title, c.text);
 
-        let enabled = !snap.me.is_empty();
+        let generating = self.pending.keys.contains("code");
+        let enabled = !snap.me.is_empty() && !generating;
         let fade = if enabled { 1.0 } else { 0.42 };
         let done = self.copied.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
         if done {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
 
-        let main_label = if done {
+        let main_label = if generating {
+            tr("正在生成连接码…", "Generating code…")
+        } else if done {
             tr("已复制，1 小时内有效", "Copied (valid 1 hr)")
         } else {
             tr("复制本机连接码", "Copy Connection Code")
@@ -1080,55 +1129,15 @@ impl App {
         let r_qr = if enabled { r_qr.on_hover_cursor(egui::CursorIcon::PointingHand) } else { r_qr };
 
         if !done && r_main.clicked() {
-            match self.b.request("code") {
-                Ok(code) => {
-                    ctx.copy_text(code.clone());
-                    self.copied = Some(Instant::now());
-                    if let Some(q) = &mut self.qr
-                        && let Some(matrix) = qr::QrCode::encode(&code)
-                    {
-                        q.code = code;
-                        q.matrix = matrix;
-                        q.fresh_at = Instant::now();
-                        q.copied_text_at = None;
-                        q.copied_img_at = None;
-                        q.seen_in_snap = false;
-                    }
-                }
-                Err(e) => self.toast(Tone::Err, format!("{e:#}")),
-            }
+            self.generate_code(CodeAction::Copy);
         }
         if r_qr.clicked() {
             if self.qr.is_some() {
                 self.qr = None;
+            } else if let Some(code) = snap.codes.iter().rev().find(|c| !c.text.is_empty()) {
+                self.show_code(&ctx, CodeAction::Open(split_rect), code.text.clone());
             } else {
-                let code_res = snap
-                    .codes
-                    .iter()
-                    .rev()
-                    .find(|c| !c.text.is_empty())
-                    .map(|c| Ok(c.text.clone()))
-                    .unwrap_or_else(|| self.b.request("code"));
-                match code_res {
-                    Ok(code) => match qr::QrCode::encode(&code) {
-                        Some(matrix) => {
-                            let now = Instant::now();
-                            self.qr = Some(QrPop {
-                                code,
-                                matrix,
-                                split_rect,
-                                opened_at: now,
-                                fresh_at: now,
-                                copied_text_at: None,
-                                copied_img_at: None,
-                                seen_in_snap: false,
-                                just_opened: true,
-                            });
-                        }
-                        None => self.toast(Tone::Err, tr("连接码过长，无法生成二维码", "Connection code is too long for a QR code")),
-                    },
-                    Err(e) => self.toast(Tone::Err, format!("{e:#}")),
-                }
+                self.generate_code(CodeAction::Open(split_rect));
             }
         }
 
@@ -1423,23 +1432,7 @@ impl App {
             return;
         }
         if act_refresh {
-            match self.b.request("code") {
-                Ok(code) => match qr::QrCode::encode(&code) {
-                    Some(matrix) => {
-                        if let Some(q) = &mut self.qr {
-                            q.code = code;
-                            q.matrix = matrix;
-                            q.fresh_at = Instant::now();
-                            q.copied_text_at = None;
-                            q.copied_img_at = None;
-                            q.seen_in_snap = false;
-                        }
-                        self.toast(Tone::Info, tr("已刷新为新的一次性二维码", "Generated a fresh single-use QR code"));
-                    }
-                    None => self.toast(Tone::Err, tr("连接码过长，无法生成二维码", "Connection code is too long for a QR code")),
-                },
-                Err(e) => self.toast(Tone::Err, format!("{e:#}")),
-            }
+            self.generate_code(CodeAction::Refresh);
         } else if act_copy_text {
             ctx.copy_text(full_code);
             if let Some(q) = &mut self.qr {
@@ -1501,8 +1494,16 @@ impl App {
                 if self.qr.as_ref().is_some_and(|q| !code.text.is_empty() && q.code == code.text) {
                     self.qr = None;
                 }
-                self.b.act(&format!("revoke\t{}", code.token));
-                self.toast(Tone::Info, tr("已撤销，该连接码已失效", "Revoked — this connection code can no longer be used"));
+                if backend::PREVIEW {
+                    self.b.act(&format!("revoke\t{}", code.token));
+                } else {
+                    let token = code.token.clone();
+                    self.background(format!("revoke-{token}"), move |b| b.request(&format!("revoke\t{token}")),
+                        |app, _, result| match result {
+                            Ok(_) => app.toast(Tone::Info, tr("已撤销，该连接码已失效", "Revoked — this connection code can no longer be used")),
+                            Err(e) => app.toast(Tone::Err, format!("{e:#}")),
+                        });
+                }
             }
             x += cw + 6.0;
         }
@@ -2175,26 +2176,25 @@ impl App {
             }
         };
         match act {
-            Some(Act::Agree) => match self.b.request(&format!("agree\t{}", d.id)) {
-                Ok(_) => {
-                    self.scroll_to_dev = Some(d.id);
-                    self.highlight_dev = Some((d.id, Instant::now()));
-                    self.toast(Tone::Ok, remembered(d));
-                }
-                Err(e) => self.toast(Tone::Err, format!("{e:#}")),
-            },
+            Some(action @ (Act::Agree | Act::Remember)) => {
+                let id = d.id;
+                let success = remembered(d);
+                let agree = matches!(action, Act::Agree);
+                let verb = if agree { "agree" } else { "remember" };
+                self.background(format!("remember-{id}"), move |b| b.request(&format!("{verb}\t{id}")),
+                    move |app, _, result| match result {
+                        Ok(both) if agree || both.trim() == "both" => {
+                            app.scroll_to_dev = Some(id);
+                            app.highlight_dev = Some((id, Instant::now()));
+                            app.toast(Tone::Ok, success);
+                        }
+                        Ok(_) => {}
+                        Err(e) => app.toast(Tone::Err, format!("{e:#}")),
+                    });
+            }
             Some(Act::Decline) => self.b.act(&format!("refuse\t{}", d.id)),
             Some(Act::Cancel) => self.b.cancel_control(d.id),
             Some(Act::CancelRemember) => self.b.act(&format!("cancel-remember\t{}", d.id)),
-            Some(Act::Remember) => match self.b.request(&format!("remember\t{}", d.id)) {
-                Ok(both) if both.trim() == "both" => {
-                    self.scroll_to_dev = Some(d.id);
-                    self.highlight_dev = Some((d.id, Instant::now()));
-                    self.toast(Tone::Ok, remembered(d));
-                }
-                Ok(_) => {}
-                Err(e) => self.toast(Tone::Err, format!("{e:#}")),
-            },
             None => {}
         }
         if hide_more {

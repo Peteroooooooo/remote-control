@@ -1,10 +1,7 @@
 //! rcY preferences use the lobby's paired-device snapshot. Opening the
 //! settings page never dials a peer.
 use super::*;
-use crate::{
-    files::browser,
-    rcy::{self, Config, Edge, Scene},
-};
+use crate::rcy::{self, Config, Edge, Scene};
 use std::path::Path;
 
 fn peer_selector(ui: &mut egui::Ui, snap: &Snap, label: &str, current: &mut String) {
@@ -56,7 +53,7 @@ fn notify_viewers(_key: &Path) {
 }
 
 #[cfg(windows)]
-fn show_lock_warning(ctx: &egui::Context, key: &Path) {
+pub(super) fn show_lock_warning(ctx: &egui::Context, key: &Path) {
     if backend::PREVIEW { return; }
     let path = crate::privacy::lock_warning_path(key);
     let id = egui::Id::new(("privacy-lock-warning", &path));
@@ -390,11 +387,7 @@ impl App {
         .clicked()
         {
             ui.close();
-            if backend::PREVIEW {
-                self.b.preview_only();
-            } else {
-                self.browser = Some(browser::Browser::new(d.id, &d.name, self.b.profile_key()));
-            }
+            self.b.open_browser(d);
         }
         if d.platform == rc_proto::proto::PLATFORM_WINDOWS
             && menu_item(ui, Some(ic::COPY), tr("复制 WSL SSH 配置", "Copy WSL SSH config"), None, false, false)
@@ -409,26 +402,6 @@ impl App {
                 }
                 Err(e) => self.toast(Tone::Err, format!("{e:#}")),
             }
-        }
-    }
-
-    pub(super) fn rcy_panel(&mut self, ctx: &egui::Context, snap: &Snap) {
-        #[cfg(windows)]
-        show_lock_warning(ctx, self.b.profile_key());
-        if let Some(peer) = self.b.take_browser()
-            && let Some(d) = snap.devs.iter().find(|d| d.listed && !d.phone && d.id == peer)
-        {
-            self.browser = Some(browser::Browser::new(peer, &d.name, self.b.profile_key()));
-        }
-        if self.host_only
-            || self.browser.as_ref().is_some_and(|b| !snap.devs.iter().any(|d| d.id == b.peer && d.listed && !d.phone))
-        {
-            self.browser = None;
-        }
-        let Some(panel) = &mut self.browser else { return };
-        let backend = self.b.clone();
-        if !browser::panel(ctx, panel, move || backend.request("term-proxy"), card_files::start_picker, card_files::take_drop) {
-            self.browser = None;
         }
     }
 }

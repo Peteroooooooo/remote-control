@@ -907,7 +907,7 @@ fn verify_binary_runnable(exe: &Path, expected_version: Option<&str>) -> Result<
     }
 }
 
-fn parse_pipe_version(reply: &str) -> Option<String> {
+pub(crate) fn parse_pipe_version(reply: &str) -> Option<String> {
     let mut lines = reply.lines();
     if lines.next()?.trim() != "ok" {
         return None;
@@ -916,7 +916,7 @@ fn parse_pipe_version(reply: &str) -> Option<String> {
     (!ver.is_empty()).then(|| ver.to_string())
 }
 
-fn wait_helper_ready(expected_version: Option<&str>, timeout: Duration) -> Result<String> {
+pub(crate) fn wait_helper_ready(expected_version: Option<&str>, timeout: Duration) -> Result<String> {
     let deadline = Instant::now() + timeout;
     let mut last_err = String::from("helper pipe did not respond");
     let exp = expected_version.map(|v| v.trim().trim_start_matches('v')).filter(|v| !v.is_empty());

@@ -46,6 +46,8 @@ pub struct BgAmbient {
 }
 
 pub trait LobbyApp {
+    const IS_LOBBY: bool = true;
+    fn exit_requested(&self) -> bool { false }
     fn clear_color(&self) -> [f32; 4];
     fn bg_ambient(&self) -> BgAmbient;
     fn ui(&mut self, ui: &mut egui::Ui);
@@ -504,10 +506,12 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> Runner<A, F> {
         let init = self.init.take().expect("init called once");
         let app = init(&egui_ctx, 0);
 
-        if let Some(mtm) = objc2::MainThreadMarker::new() {
-            tray::install(mtm);
+        if A::IS_LOBBY {
+            if let Some(mtm) = objc2::MainThreadMarker::new() {
+                tray::install(mtm);
+            }
+            watch_activation(self.proxy.clone());
         }
-        watch_activation(self.proxy.clone());
 
         let mut host = ActiveHost {
             window,
@@ -648,6 +652,11 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<User
         let Some(host) = self.host.as_mut() else {
             return;
         };
+        if host.app.exit_requested() {
+            host.window.set_visible(false);
+            event_loop.exit();
+            return;
+        }
         tray::set_drawable(host.drawable());
         if let Some(when) = host.next_repaint
             && when <= Instant::now()
@@ -666,11 +675,12 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<User
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(host) = self.host.as_mut() {
             host.app.on_exit();
+            if !A::IS_LOBBY { return; }
             host.set_group_minimized(false);
             let _ = tray::set_boss_key(None);
         }
         // ⌘Q (the app menu's Quit): end the sessions with a reason first.
-        tray::quit();
+        if A::IS_LOBBY { tray::quit(); }
     }
 }
 

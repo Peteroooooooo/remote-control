@@ -1312,8 +1312,9 @@ impl App {
         let _ = show;
 
         let retired = self.b.retired();
-        let other = !retired && self.b.service_other() && !self.update_later;
-        let suggest = !retired && !other && snap.suggest.is_some() && snap.hosting.is_none();
+        let action = self.b.service_action();
+        let other = action.is_some() && !self.update_later && busy.is_none();
+        let suggest = !retired && !self.b.service_installed() && snap.suggest.is_some() && snap.hosting.is_none();
         let idle = self.b.busy().is_none();
         dev_reveal(ui, Id::new("card-suggest"), suggest, GAP, |ui| {
             banner(
@@ -1334,8 +1335,27 @@ impl App {
         let missing = self.b.service_missing();
         let mut later = false;
         dev_reveal(ui, Id::new("card-update"), other, GAP, |ui| {
-            if retired { return; }
-            let msg = if missing {
+            let Some(action) = action.as_ref() else { return };
+            let update;
+            let msg = if let backend::ServiceAction::Update(version) = action {
+                let current = crate::update::APP_VERSION;
+                update = if is_en() {
+                    format!("Background service v{version} is older than v{current}. Updating restarts the service and interrupts active sessions.")
+                } else {
+                    format!("后台服务 v{version} 低于主程序 v{current}。更新将重启服务并中断当前连接。")
+                };
+                update.as_str()
+            } else if let backend::ServiceAction::Newer(version) = action {
+                let current = crate::update::APP_VERSION;
+                update = if is_en() {
+                    format!("Background service v{version} is newer than v{current}. Open the newer app or review the service in Settings.")
+                } else {
+                    format!("后台服务 v{version} 高于主程序 v{current}。请打开新版主程序，或在设置中管理后台服务。")
+                };
+                update.as_str()
+            } else if matches!(action, backend::ServiceAction::Repair) {
+                tr("后台服务长时间未响应，修复将重启服务", "Background service is not responding. Repair will restart it.")
+            } else if missing {
                 tr(
                     "后台服务原程序路径无效（可能已被重命名或移动），建议切换至此版本",
                     "The background service cannot find its original executable (renamed or moved) — switch to this one",
@@ -1352,7 +1372,7 @@ impl App {
                 Lead::Icon(ic::SERVICE),
                 msg,
                 |ui| {
-                    if Btn::new(tr("切换至此版本", "Use This Version"))
+                    if !matches!(action, backend::ServiceAction::Newer(_)) && Btn::new(action.label())
                         .icon(ic::SHIELD)
                         .look(Look::Primary)
                         .enabled(idle)

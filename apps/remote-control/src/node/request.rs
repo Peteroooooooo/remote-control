@@ -429,7 +429,11 @@ impl Node {
                 Ok(request.filter(|(t, _)| t.elapsed() < Duration::from_secs(10))
                     .map(|(_, peer)| peer.to_string()).unwrap_or_default())
             }
-            "term-proxy" => self.ensure_term_proxy(),
+            "term-proxy" => {
+                // Reading a local transport handle does not change the device list.
+                notify = false;
+                self.ensure_term_proxy()
+            },
             "clear-addrs" => id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.clear_addrs(i)),
             "set" => {
                 let key = f.get(1).copied().unwrap_or("");

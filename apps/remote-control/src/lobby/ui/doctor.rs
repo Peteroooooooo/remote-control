@@ -50,6 +50,7 @@ impl NetCheck {
                 if sh.gen_id == gen_id {
                     sh.running = false;
                 }
+                drop(sh);
                 thread_ctx.request_repaint();
                 return;
             };
@@ -59,6 +60,7 @@ impl NetCheck {
                 sh.report = Some(report);
                 sh.running = false;
             }
+            drop(sh);
             thread_ctx.request_repaint();
         });
         if spawned.is_err() {
@@ -88,6 +90,7 @@ impl NetCheck {
             let mut sh = shared.lock().unwrap();
             sh.fixing = None;
             sh.fix_done = Some(res);
+            drop(sh);
             thread_ctx.request_repaint();
         });
         if spawned.is_err() {
@@ -115,23 +118,23 @@ impl App {
         self.net_check.start(ctx, input);
     }
 
-    pub(super) fn handle_doctor_action(&mut self, ctx: &egui::Context, snap: &Snap, action: crate::doctor::FixAction) {
+    pub(super) fn handle_doctor_action(&mut self, ctx: &egui::Context, action: crate::doctor::FixAction) {
         use crate::doctor::FixAction;
         match action {
-            FixAction::EnablePublicRelays => match self.b.request("set\tpublic\t1") {
+            FixAction::EnablePublicRelays => self.background("doctor-public", |b| b.request("set\tpublic\t1"), |app, ctx, result| match result {
                 Ok(_) => {
-                    self.toast(Tone::Ok, tr("已开启公网辅助连接，正在重新检测…", "Enabled Public Assist, re-testing…"));
-                    self.start_net_check(ctx, snap, Some(true), None);
+                    app.toast(Tone::Ok, tr("已开启公网辅助连接，正在重新检测…", "Enabled Public Assist, re-testing…"));
+                    app.start_net_check(ctx, &app.b.snap(), Some(true), None);
                 }
-                Err(e) => self.toast(Tone::Err, format!("{e:#}")),
-            },
-            FixAction::EnableLanDiscovery => match self.b.request("set\tlan\t1") {
+                Err(e) => app.toast(Tone::Err, format!("{e:#}")),
+            }),
+            FixAction::EnableLanDiscovery => self.background("doctor-lan", |b| b.request("set\tlan\t1"), |app, ctx, result| match result {
                 Ok(_) => {
-                    self.toast(Tone::Ok, tr("已开启局域网发现，正在重新检测…", "Enabled LAN Discovery, re-testing…"));
-                    self.start_net_check(ctx, snap, None, Some(true));
+                    app.toast(Tone::Ok, tr("已开启局域网发现，正在重新检测…", "Enabled LAN Discovery, re-testing…"));
+                    app.start_net_check(ctx, &app.b.snap(), None, Some(true));
                 }
-                Err(e) => self.toast(Tone::Err, format!("{e:#}")),
-            },
+                Err(e) => app.toast(Tone::Err, format!("{e:#}")),
+            }),
             FixAction::EnableIpv6 { .. } | FixAction::AllowFirewall | FixAction::SetPrivateNetwork { .. } => {
                 let label = action.label().to_string();
                 self.net_check.start_fix(ctx, action, label);

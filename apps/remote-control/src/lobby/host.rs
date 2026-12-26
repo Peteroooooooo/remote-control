@@ -116,6 +116,7 @@ pub struct BgAmbient {
 }
 
 pub trait LobbyApp {
+    fn exit_requested(&self) -> bool { false }
     fn clear_color(&self) -> [f32; 4];
     fn bg_ambient(&self) -> BgAmbient;
     fn ui(&mut self, ui: &mut egui::Ui);
@@ -2047,6 +2048,11 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, HWND) -> A> ApplicationHandler<UserE
         let Some(host) = self.host.as_mut() else {
             return;
         };
+        if host.app.exit_requested() {
+            host.window.set_visible(false);
+            event_loop.exit();
+            return;
+        }
         host.skip_next_redraw = false;
         let now = Instant::now();
         let mut requested_full = false;

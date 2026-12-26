@@ -47,6 +47,10 @@ mod chrome;
 mod devices;
 mod doctor;
 mod card_files;
+#[cfg(win_mac_desktop)]
+mod browser;
+#[cfg(win_mac_desktop)]
+pub(crate) use browser::run_browser;
 #[cfg(target_os = "macos")]
 #[path = "../../mac/lobby_permissions.rs"]
 mod mac_permissions;
@@ -254,9 +258,18 @@ struct QrPop {
     pub(super) just_opened: bool,
 }
 
+type Completion = Box<dyn FnOnce(&mut App, &egui::Context) + Send>;
+
+#[derive(Default)]
+struct Pending {
+    keys: std::collections::BTreeSet<String>,
+    ready: Arc<Mutex<Vec<Completion>>>,
+}
+
 pub struct App {
     pub(super) hwnd: HWND,
     pub(super) b: Backend,
+    pending: Pending,
     page: Page,
     pub(super) active_group: Option<String>,
     pub(super) groups_expanded: bool,
@@ -326,8 +339,6 @@ pub struct App {
     pub(super) theme_diy_open: bool,
     pub(super) theme_save_due: Option<(theme::ThemeAxes, Instant)>,
     pub(super) hosting_active: bool,
-    #[cfg(win_mac_desktop)]
-    browser: Option<crate::files::browser::Browser>,
     file_picker: Option<(Option<EndpointId>, card_files::PickResult)>,
     file_jobs: std::collections::HashMap<EndpointId, Vec<TransferSnapshot>>,
     remote_cfg: Option<RemoteConfigModal>,
@@ -369,6 +380,7 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
             App {
                 hwnd,
                 b,
+                pending: Pending::default(),
                 page: Page::Devices,
                 active_group: None,
                 groups_expanded: false,
@@ -431,8 +443,6 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 theme_diy_open: false,
                 theme_save_due: None,
                 hosting_active: false,
-                #[cfg(win_mac_desktop)]
-                browser: None,
                 file_picker: None,
                 file_jobs: Default::default(),
                 remote_cfg: None,
@@ -447,68 +457,76 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
 }
 
 
+/// Under everything: the window's tint over the backdrop, or its solid
+/// colour where there is none; premultiplied.
+fn window_color() -> [f32; 4] {
+    if glass() { pal().tint } else { pal().solid }.to_normalized_gamma_f32()
+}
+
+fn window_background(idle: impl FnOnce() -> bool) -> host::BgAmbient {
+    let axes = theme::axes().clamped();
+    let light = theme::light();
+    let solid = !glass();
+    let d = theme::derive_theme(axes, light);
+    let to_f32 = |c: [u8; 3]| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0];
+    if !d.tinted {
+        let base = if solid {
+            let s = if light { LIGHT.solid } else { DARK.solid };
+            [s.r() as f32 / 255.0, s.g() as f32 / 255.0, s.b() as f32 / 255.0]
+        } else if light {
+            [0xf8 as f32 / 255.0, 0xf9 as f32 / 255.0, 0xfc as f32 / 255.0]
+        } else {
+            [0x0a as f32 / 255.0, 0x0c as f32 / 255.0, 0x14 as f32 / 255.0]
+        };
+        return host::BgAmbient {
+            c1: base,
+            c2: base,
+            c3: base,
+            base,
+            base_alpha: if solid { 1.0 } else { 0.30 },
+            glow_boost: 0.0,
+            angle_rad: 0.0,
+            vivid: 0.0,
+            style: axes.style.to_u8() as u32,
+            solid,
+            motion_speed: 0.0,
+            animate: false,
+        };
+    }
+    let v = axes.vivid as f32 / 100.0;
+    let base_alpha = if solid {
+        1.0
+    } else if light {
+        0.28 + 0.10 * v
+    } else {
+        0.30 + 0.11 * v
+    };
+    let glow_boost = (if solid { 0.46 } else { 0.36 }) * v.powf(0.9);
+    let motion_speed = if axes.motion == 0 { 0.0 } else { 0.18 + (axes.motion as f32 / 100.0) * 1.15 };
+    let animate = axes.motion > 0 && axes.vivid > 3 && idle();
+    host::BgAmbient {
+        c1: to_f32(d.c1),
+        c2: to_f32(d.c2),
+        c3: to_f32(d.c3),
+        base: to_f32(if solid { d.solid_base } else { d.base_tint }),
+        base_alpha,
+        glow_boost,
+        angle_rad: (axes.angle as f32 - 90.0).to_radians(),
+        vivid: v,
+        style: axes.style.to_u8() as u32,
+        solid,
+        motion_speed,
+        animate,
+    }
+}
+
 impl host::LobbyApp for App {
-    /// Under everything: the window's tint over the backdrop, or its solid
-    /// colour where there is none; premultiplied.
     fn clear_color(&self) -> [f32; 4] {
-        if glass() { pal().tint } else { pal().solid }.to_normalized_gamma_f32()
+        window_color()
     }
 
     fn bg_ambient(&self) -> host::BgAmbient {
-        let axes = theme::axes().clamped();
-        let light = theme::light();
-        let solid = !glass();
-        let d = theme::derive_theme(axes, light);
-        let to_f32 = |c: [u8; 3]| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0];
-        if !d.tinted {
-            let base = if solid {
-                let s = if light { LIGHT.solid } else { DARK.solid };
-                [s.r() as f32 / 255.0, s.g() as f32 / 255.0, s.b() as f32 / 255.0]
-            } else if light {
-                [0xf8 as f32 / 255.0, 0xf9 as f32 / 255.0, 0xfc as f32 / 255.0]
-            } else {
-                [0x0a as f32 / 255.0, 0x0c as f32 / 255.0, 0x14 as f32 / 255.0]
-            };
-            return host::BgAmbient {
-                c1: base,
-                c2: base,
-                c3: base,
-                base,
-                base_alpha: if solid { 1.0 } else { 0.30 },
-                glow_boost: 0.0,
-                angle_rad: 0.0,
-                vivid: 0.0,
-                style: axes.style.to_u8() as u32,
-                solid,
-                motion_speed: 0.0,
-                animate: false,
-            };
-        }
-        let v = axes.vivid as f32 / 100.0;
-        let base_alpha = if solid {
-            1.0
-        } else if light {
-            0.28 + 0.10 * v
-        } else {
-            0.30 + 0.11 * v
-        };
-        let glow_boost = (if solid { 0.46 } else { 0.36 }) * v.powf(0.9);
-        let motion_speed = if axes.motion == 0 { 0.0 } else { 0.18 + (axes.motion as f32 / 100.0) * 1.15 };
-        let animate = axes.motion > 0 && axes.vivid > 3 && self.b.sessions().is_empty() && !self.hosting_active;
-        host::BgAmbient {
-            c1: to_f32(d.c1),
-            c2: to_f32(d.c2),
-            c3: to_f32(d.c3),
-            base: to_f32(if solid { d.solid_base } else { d.base_tint }),
-            base_alpha,
-            glow_boost,
-            angle_rad: (axes.angle as f32 - 90.0).to_radians(),
-            vivid: v,
-            style: axes.style.to_u8() as u32,
-            solid,
-            motion_speed,
-            animate,
-        }
+        window_background(|| !self.hosting_active && self.b.sessions().is_empty())
     }
 
     fn on_close(&mut self, ctx: &egui::Context) {
@@ -534,6 +552,8 @@ impl host::LobbyApp for App {
             self.hotkeys_load_failed = false;
         }
         let ctx = ui.ctx().clone();
+        let ready = std::mem::take(&mut *self.pending.ready.lock().unwrap());
+        for finish in ready { finish(self, &ctx); }
         if let Some((peer, rx)) = &self.file_picker {
             match rx.try_recv() {
                 Ok(result) => {
@@ -810,8 +830,8 @@ impl host::LobbyApp for App {
         self.confirm_dialog(&ctx);
         self.text_send_dialog(&ctx);
         self.remote_config_dialog(&ctx, &snap);
-        #[cfg(win_mac_desktop)]
-        self.rcy_panel(&ctx, &snap);
+        #[cfg(windows)]
+        rcy_panel::show_lock_warning(&ctx, self.b.profile_key());
         if let Some((_, drag_name)) = self.dragging_dev.as_ref() {
             if let Some(pos) = ctx.pointer_latest_pos() {
                 let painter = ctx.layer_painter(egui::LayerId::new(Order::Tooltip, Id::new("dev-drag-pill")));
@@ -873,6 +893,31 @@ impl host::LobbyApp for App {
 }
 
 impl App {
+    /// Run IPC on the worker; only the window thread touches egui/clipboard.
+    /// Hiding the window drops its replies and cancels work still in the queue.
+    fn background<T: Send + 'static>(
+        &mut self, key: impl Into<String>,
+        work: impl FnOnce(Backend) -> T + Send + 'static,
+        finish: impl FnOnce(&mut App, &egui::Context, T) + Send + 'static,
+    ) {
+        let key = key.into();
+        if self.pending.keys.contains(&key) { return; }
+        let pending = Arc::downgrade(&self.pending.ready);
+        let name = key.clone();
+        if self.b.enqueue(move |backend| {
+            if pending.strong_count() == 0 { return; }
+            let result = work(backend);
+            if let Some(done) = pending.upgrade() {
+                done.lock().unwrap().push(Box::new(move |app, ctx| {
+                    app.pending.keys.remove(&name);
+                    finish(app, ctx, result);
+                }));
+            }
+        }) {
+            self.pending.keys.insert(key);
+        }
+    }
+
     fn file_request(&mut self, command: FileCommand) {
         let Some(files) = self.b.file_transfer() else {
             self.toast(Tone::Err, tr("文件传输不可用", "File transfer unavailable"));
@@ -891,6 +936,7 @@ impl App {
 
     /// Closing the window: it goes to the tray, and counts as closed.
     fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        self.pending = Pending::default();
         self.flush_theme_save();
         self.b.flush_undoables();
         self.toasts.clear();
@@ -1119,9 +1165,16 @@ impl App {
             Some((c, _)) => c.encode(),
             None => text.split_whitespace().collect::<Vec<_>>().join(" "),
         };
-        match self.b.request(&format!("paste\t{line}")) {
+        let submitted = self.paste.clone();
+        self.background("paste", move |b| b.request(&format!("paste\t{line}")), move |app, _, result| {
+            app.paste_result(&submitted, result);
+        });
+    }
+
+    fn paste_result(&mut self, submitted: &str, result: anyhow::Result<String>) {
+        match result {
             Ok(id) => {
-                self.paste.clear();
+                if self.paste == submitted { self.paste.clear(); }
                 self.active_group = None;
                 self.set_page(Page::Devices);
                 let trimmed = id.trim();

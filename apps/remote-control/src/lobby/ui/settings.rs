@@ -33,13 +33,13 @@ impl App {
         if self.hotkeys.is_none()
             && (!self.hotkeys_load_failed || ui.button(tr("重新读取快捷键", "Retry loading shortcuts")).clicked())
         {
-            match self.b.hotkeys() {
-                Ok(keys) => self.hotkeys = Some(keys),
+            self.background("hotkeys", |b| b.hotkeys(), |app, _, result| match result {
+                Ok(keys) => app.hotkeys = Some(keys),
                 Err(e) => {
-                    self.hotkeys_load_failed = true;
-                    self.toast(Tone::Err, format!("{e:#}"));
+                    app.hotkeys_load_failed = true;
+                    app.toast(Tone::Err, format!("{e:#}"));
                 }
-            }
+            });
         }
         let Some(keys) = self.hotkeys else { return };
         let mut update = None;
@@ -562,7 +562,7 @@ impl App {
             self.toast(Tone::Ok, tr("诊断报告已复制", "Diagnostic report copied"));
         }
         if let Some(act) = pending_action {
-            self.handle_doctor_action(ui.ctx(), snap, act);
+            self.handle_doctor_action(ui.ctx(), act);
         }
 
         ui.add_space(22.0);
@@ -578,33 +578,47 @@ impl App {
         group(ui, |ui| {
             if windows {
                 let installed = b.service_installed();
+                let action = b.service_action();
                 let busy = b.busy();
-                let (title, desc) = match (installed, snap.service) {
+                let versions;
+                let (title, desc) = match (&action, installed, snap.service) {
                     _ if b.retired() => (
                         tr("旧版大厅", "Previous lobby version"),
                         tr("请重新打开已安装的新版程序，不要从备份切换服务", "Reopen the installed app instead of using this backup"),
                     ),
-                    (true, true) if missing => (
+                    (Some(backend::ServiceAction::Update(v)), true, _) => {
+                        versions = format!("v{v} → v{}", crate::update::APP_VERSION);
+                        (versions.as_str(), tr("更新将重启后台服务并中断当前连接", "Updating restarts the service and interrupts active sessions"))
+                    }
+                    (Some(backend::ServiceAction::Repair), true, _) => (
+                        tr("后台服务未响应", "Background service not responding"),
+                        tr("修复将重启后台服务", "Repair will restart the service"),
+                    ),
+                    (Some(backend::ServiceAction::Newer(v)), true, _) => {
+                        versions = format!("v{v} → v{}", crate::update::APP_VERSION);
+                        (versions.as_str(), tr("服务版本较新。降级会中断连接，建议打开新版主程序", "The service is newer. Downgrading interrupts connections. Open the newer app."))
+                    }
+                    (_, true, true) if missing => (
                         tr("运行中（原程序已被重命名或移动）", "Running (original executable renamed or moved)"),
                         tr("点击「切换至此版本」以更新后台服务路径", "Click \"Use This Version\" to update the background service path"),
                     ),
-                    (true, true) if other => (
+                    (_, true, true) if other => (
                         tr("运行中（程序路径不一致）", "Running (different executable path)"),
                         tr("点击「切换至此版本」以使用当前版本", "Click \"Use This Version\" to switch to this executable"),
                     ),
-                    (true, true) => (
+                    (_, true, true) => (
                         tr("运行中", "Running"),
                         tr("关闭窗口后仍保持在线", "Keeps this PC online after closing the window"),
                     ),
-                    (true, false) if missing => (
+                    (_, true, false) if missing => (
                         tr("已安装（原程序路径无效）", "Installed (original executable not found)"),
                         tr("原程序可能已被重命名或移动，点击「切换至此版本」恢复", "The original executable may have been renamed or moved — click \"Use This Version\" to restore"),
                     ),
-                    (true, false) if other => (
+                    (_, true, false) if other => (
                         tr("已安装（未运行，程序路径不一致）", "Installed (not running, different path)"),
                         tr("点击「切换至此版本」以使用当前版本", "Click \"Use This Version\" to switch to this executable"),
                     ),
-                    (true, false) => (
+                    (_, true, false) => (
                         tr("已安装（未运行）", "Installed (not running)"),
                         tr("安装后支持开机自启并允许锁屏界面控制（需管理员权限）", "Enables online at boot & lock-screen control (requires admin)"),
                     ),
@@ -627,7 +641,11 @@ impl App {
                             b.service(true);
                         }
                     } else {
-                        if installed && other && Btn::new(tr("切换至此版本", "Use This Version")).icon(ic::SHIELD).look(Look::Primary).show(ui).clicked() {
+                        if let Some(action) = &action
+                            && Btn::new(action.label()).icon(ic::SHIELD)
+                                .look(if matches!(action, backend::ServiceAction::Newer(_)) { Look::Danger } else { Look::Primary })
+                                .show(ui).clicked()
+                        {
                             b.service(true);
                         }
                         if Btn::new(tr("卸载", "Uninstall")).icon(ic::SHIELD).show(ui).clicked() {
@@ -818,12 +836,12 @@ impl App {
                                 if super::backend::PREVIEW {
                                     self.b.preview_only();
                                 } else {
-                                    match self.b.request("batch-revoke") {
-                                        Ok(reply) if reply.is_empty() => self.toast(Tone::Ok, tr(
+                                    self.background("batch-revoke", |b| b.request("batch-revoke"), |app, _, result| match result {
+                                        Ok(reply) if reply.is_empty() => app.toast(Tone::Ok, tr(
                                             "已撤销批量注册码（已注册设备不受影响）", "Batch code revoked (enrolled devices kept)",
                                         )),
-                                        _ => self.toast(Tone::Err, tr("撤销失败，请检查后台服务版本和连接", "Revocation failed; check the service version and connection")),
-                                    }
+                                        _ => app.toast(Tone::Err, tr("撤销失败，请检查后台服务版本和连接", "Revocation failed; check the service version and connection")),
+                                    });
                                 }
                             }
                         });
@@ -839,25 +857,29 @@ impl App {
                         let copy = Btn::new(tr("复制 PowerShell 命令", "Copy PowerShell")).look(Look::Primary).show(ui).clicked();
                         if !export && !copy { return; }
                         if super::backend::PREVIEW { self.b.preview_only(); return; }
-                        let Ok(code) = self.b.request("batch-code-reuse") else {
-                            self.toast(Tone::Err, tr("未能生成批量注册码，请检查后台服务是否在线且已更新", "Could not get a batch code; check that the service is online and up to date"));
-                            return;
-                        };
-                        let code = code.trim();
-                        if !rc_ident::batch_code::BatchCode::decode(code).is_ok_and(|c| c.controller.to_string() == snap.me) {
-                            self.toast(Tone::Err, tr("未收到本机的有效批量注册码", "No valid batch code for this controller"));
-                            return;
-                        }
-                        let cfg = self.deploy_opts.build_deploy_config(snap, code.to_owned());
-                        if export {
-                            match crate::deploy::export_config(&cfg) {
-                                Ok(path) => self.toast(Tone::Ok, format!("{} {}", tr("已导出至", "Saved to"), path.display())),
-                                Err(e) => self.toast(Tone::Err, format!("{e:#}")),
+                        let opts = self.deploy_opts;
+                        let snap = snap.clone();
+                        self.background("batch-code", move |b| -> anyhow::Result<String> {
+                            let code = b.request("batch-code-reuse")?;
+                            let code = code.trim();
+                            anyhow::ensure!(
+                                rc_ident::batch_code::BatchCode::decode(code).is_ok_and(|c| c.controller.to_string() == snap.me),
+                                "{}", tr("未收到本机的有效批量注册码", "No valid batch code for this controller")
+                            );
+                            let cfg = opts.build_deploy_config(&snap, code.to_owned());
+                            if export {
+                                Ok(crate::deploy::export_config(&cfg)?.display().to_string())
+                            } else {
+                                Ok(crate::deploy::render_powershell_command(&cfg))
                             }
-                        } else {
-                            ui.ctx().copy_text(crate::deploy::render_powershell_command(&cfg));
-                            self.toast(Tone::Ok, tr("已复制；命令含有效注册码，请仅交给管理员", "Copied; this command contains a live enrollment code. Share only with administrators."));
-                        }
+                        }, move |app, ctx, result| match result {
+                            Ok(path) if export => app.toast(Tone::Ok, format!("{} {path}", tr("已导出至", "Saved to"))),
+                            Ok(command) => {
+                                ctx.copy_text(command);
+                                app.toast(Tone::Ok, tr("已复制；命令含有效注册码，请仅交给管理员", "Copied; this command contains a live enrollment code. Share only with administrators."));
+                            }
+                            Err(e) => app.toast(Tone::Err, format!("{e:#}")),
+                        });
                     });
             });
         }

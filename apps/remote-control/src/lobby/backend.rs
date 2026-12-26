@@ -7,7 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock, mpsc,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -720,10 +720,11 @@ struct Sh {
     hevc_caps: crate::view::ViewerGpuCache,
     rt: Arc<tokio::runtime::Runtime>,
     mode: Mutex<Mode>,
+    /// Only poll/setup workers take this lock. Keep the UI's mode lock
+    /// available while the old node drains and while the OS starts a service.
+    transition: Mutex<()>,
     warm: tokio::sync::Mutex<Option<WarmClientEndpoint>>,
     warm_prewarmed: AtomicBool,
-    #[cfg(win_mac_desktop)]
-    open_browser: Mutex<Option<EndpointId>>,
     file_events: Mutex<Vec<FileUiEvent>>,
     file_task_peers: Mutex<BTreeSet<EndpointId>>,
     snap: Mutex<Arc<Snap>>,
@@ -732,7 +733,9 @@ struct Sh {
     snap_gen: AtomicU64,
     /// Why there is no snapshot now.
     trouble: Mutex<Option<String>>,
-    repaint: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    repaint: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// Ordered mutations. A slow IPC reply must never stall the window thread.
+    actions: mpsc::SyncSender<Action>,
     sessions: Mutex<BTreeMap<EndpointId, SessionEntry>>,
     /// Installing or removing the service.
     busy: Mutex<Option<String>>,
@@ -748,12 +751,72 @@ struct Sh {
     service_installed: AtomicBool,
     service_other: AtomicBool,
     service_missing: AtomicBool,
+    service_version: Mutex<Option<String>>,
+    service_unresponsive: AtomicBool,
     retired: AtomicBool,
     /// Whether the window shows (not only the tray icon).
     visible: AtomicBool,
+    visibility: Mutex<Visibility>,
     /// Counts the window's showings: the node takes a window shown again as
     /// a lobby opened again (`window_id`).
     shown: AtomicU32,
+}
+
+struct Visibility {
+    requested: bool,
+    worker: bool,
+}
+
+type Action = Box<dyn FnOnce(Backend) + Send>;
+
+// The closure is dropped even when spawning the worker fails.
+#[cfg(win_mac_desktop)]
+struct ServiceSetup(Arc<Sh>);
+
+#[cfg(win_mac_desktop)]
+impl Drop for ServiceSetup {
+    fn drop(&mut self) {
+        self.0.snap_gen.fetch_add(1, Ordering::SeqCst);
+        *self.0.busy.lock().unwrap() = None;
+        self.0.changed();
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ServiceAction {
+    Update(String),
+    Newer(String),
+    Switch,
+    Repair,
+}
+
+impl ServiceAction {
+    pub(super) fn label(&self) -> &'static str {
+        use crate::i18n::tr;
+        match self {
+            Self::Update(_) => tr("更新后台服务", "Update Service"),
+            Self::Newer(_) => tr("降级至此版本", "Downgrade"),
+            Self::Switch => tr("切换至此版本", "Use This Version"),
+            Self::Repair => tr("修复后台服务", "Repair Service"),
+        }
+    }
+}
+
+fn service_action(
+    current: &str, helper: Option<&str>, other: bool, missing: bool, unresponsive: bool,
+) -> Option<ServiceAction> {
+    if let Some(version) = helper {
+        if crate::update::is_newer(version, current) {
+            // Launching an old portable copy should not suggest downgrading a newer service.
+            return Some(ServiceAction::Newer(version.to_string()));
+        }
+        if crate::update::is_newer(current, version) {
+            return Some(ServiceAction::Update(version.to_string()));
+        }
+    }
+    if missing || other { Some(ServiceAction::Switch) }
+    else if unresponsive { Some(ServiceAction::Repair) }
+    else { None }
 }
 
 /// A request that waits for the network (the own relay), run on a thread.
@@ -964,7 +1027,9 @@ fn windows_autostart_want(installed_here: &Result<Option<bool>>, boot: Option<bo
 
 impl Sh {
     fn changed(&self) {
-        if let Some(f) = self.repaint.lock().unwrap().as_ref() {
+        // The callback reads session state and calls egui. Never lock the
+        // backend across it, including when the UI itself requests a repaint.
+        if let Some(f) = self.repaint.get() {
             f();
         }
     }
@@ -1152,13 +1217,6 @@ impl Sh {
         Ok(crate::files::client::FileLink::delegated(conn, link.endpoint, link.proof))
     }
 
-    fn stop_local(&self) {
-        let old = std::mem::replace(&mut *self.mode.lock().unwrap(), Mode::Off);
-        if let Mode::Local(n, _) = old {
-            self.rt.block_on(n.stop());
-        }
-    }
-
     fn stop_local_handoff(&self) {
         let old = std::mem::replace(&mut *self.mode.lock().unwrap(), Mode::Off);
         if let Mode::Local(n, _) = old {
@@ -1188,6 +1246,13 @@ impl Sh {
             (Some(me), Some(theirs)) => !install::same_file(me, theirs),
             _ => false,
         };
+        // SCM can still point at our path while the running image was moved
+        // aside during a manual file replacement, even for a same-version build.
+        #[cfg(windows)]
+        let other = other || (running && me.as_ref().is_some_and(|me| {
+            install::service_pid().and_then(install::process_image_path)
+                .is_some_and(|image| image != *me && !install::same_file(me, &image))
+        }));
         let missing = svc_exe.as_ref().is_some_and(|p| !p.exists());
         #[cfg(windows)]
         let retired = me.as_deref().is_some_and(install::retired_image);
@@ -1201,6 +1266,22 @@ impl Sh {
             self.changed();
         }
         running
+    }
+
+    fn probe_service(&self, running: bool, unresponsive: bool) {
+        // Use the actual helper, even when the SCM path hasn't changed or
+        // an older snapshot schema prevents the lobby from parsing a reply.
+        let version = running.then(|| {
+            let reply = crate::pipe::call(node::PIPE, "version", Duration::from_millis(500)).ok()?;
+            crate::update::parse_pipe_version(&reply).filter(|v| v.len() <= 64)
+        }).flatten();
+        let mut cached = self.service_version.lock().unwrap();
+        let changed = (!running || version.is_some()) && *cached != version;
+        if changed { *cached = version; }
+        drop(cached);
+        if self.service_unresponsive.swap(unresponsive, Ordering::SeqCst) != unresponsive || changed {
+            self.changed();
+        }
     }
 
     /// While the service runs this exe, the lobby starts hidden at logon if
@@ -1245,6 +1326,7 @@ impl Sh {
         let mut next_files = Instant::now();
         let mut files_shown = self.shown.load(Ordering::SeqCst);
         let mut last_mode_check = Instant::now() - Duration::from_secs(10);
+        let mut next_probe = Instant::now();
         let mut remote_failing: Option<Instant> = None;
         let (mut last_autostart_check, mut autostart) = (Instant::now() - Duration::from_secs(60), None);
         loop {
@@ -1256,9 +1338,19 @@ impl Sh {
             }
             if last_mode_check.elapsed() >= Duration::from_secs(1) {
                 last_mode_check = Instant::now();
+                let _transition = self.transition.lock().unwrap();
                 let running = self.refresh_service_cache() && !self.own_node;
                 // A renamed lobby must not start a second node while the service restarts.
                 let busy = self.busy.lock().unwrap().is_some() || self.retired.load(Ordering::SeqCst);
+                let failed = remote_failing.is_some_and(|start| start.elapsed() >= Duration::from_secs(8));
+                let unresponsive = !busy && self.service_installed.load(Ordering::SeqCst)
+                    && !self.own_node && (!running || failed);
+                if !running || Instant::now() >= next_probe
+                    || self.service_unresponsive.load(Ordering::SeqCst) != unresponsive
+                {
+                    self.probe_service(running, unresponsive);
+                    next_probe = Instant::now() + Duration::from_secs(if running { 10 } else { 0 });
+                }
                 let mode = match &*self.mode.lock().unwrap() {
                     Mode::Local(..) => 0,
                     Mode::Remote(_) => 1,
@@ -1304,16 +1396,16 @@ impl Sh {
                     }
                     generation = Some(n);
                     remote_failing = None;
-                    *self.trouble.lock().unwrap() = None;
+                    let recovered = self.trouble.lock().unwrap().take().is_some();
                     #[cfg(win_mac_desktop)]
                     if text.lines().any(|line| line == "rcy-browser")
                         && let Ok(id) = self.request("rcy-take-browser")
                         && let Ok(id) = id.parse::<EndpointId>()
-                        && !s.host_only && s.devs.iter().any(|d| d.listed && !d.phone && d.id == id)
+                        && !s.host_only
+                        && let Some(d) = s.devs.iter().find(|d| d.listed && !d.phone && d.id == id)
                     {
-                        *self.open_browser.lock().unwrap() = Some(id);
-                        super::tray::show();
-                        self.changed();
+                        // Viewer requests work while the lobby stays in the tray.
+                        Backend { sh: self.clone() }.open_browser(d);
                     }
                     if text.lines().any(|line| line == "file-text")
                         && !self.file_events.lock().unwrap().iter().any(|e| matches!(e, FileUiEvent::Text { .. }))
@@ -1342,37 +1434,18 @@ impl Sh {
                             }
                         }
                     }
-                    let mut cur = self.snap.lock().unwrap();
-                    if self.snap_gen.load(Ordering::SeqCst) == seq {
-                        if has_lang {
-                            crate::i18n::set_pref(s.language);
-                            #[cfg(win_mac_desktop)]
-                            if cur.language != s.language { crate::rcy::notify(); }
+                    if let Some((prev, next)) = self.publish_snapshot(seq, (s, has_lang, has_theme, has_axes)) {
+                        self.maybe_prewarm_outbound(&next);
+                        // This edge is a transfer session, not proof that a file was saved.
+                        #[cfg(unix)]
+                        if !prev.files_active && next.files_active && !text.lines().any(|line| line == "file-text") {
+                            super::tray::notify_transfer();
                         }
-                        #[cfg(win_mac_desktop)]
-                        {
-                            crate::rcy::set_online(s.rcy_online());
-                            crate::rcy::scenes::update(s.scenes.clone());
-                        }
-                        if has_theme && crate::theme::set_pref(s.theme) {
-                            super::host::refresh_frame();
-                        }
-                        if has_axes {
-                            crate::theme::set_axes(s.theme_axes);
-                        }
-                        if **cur != s {
-                            // This edge is a transfer session, not proof that a file was saved.
-                            #[cfg(unix)]
-                            let transfer_started = !cur.files_active && s.files_active
-                                && !text.lines().any(|line| line == "file-text");
-                            let next = Arc::new(s);
-                            *cur = Arc::clone(&next);
-                            drop(cur);
-                            self.maybe_prewarm_outbound(&next);
-                            #[cfg(unix)]
-                            if transfer_started { super::tray::notify_transfer(); }
-                            self.changed();
-                        }
+                        #[cfg(windows)]
+                        let _ = prev;
+                        self.changed();
+                    } else if recovered {
+                        self.changed();
                     }
                 }
                 Err(e) => {
@@ -1400,11 +1473,36 @@ impl Sh {
             if generation.is_none() { std::thread::sleep(Duration::from_millis(250)); }
         }
     }
+
+    /// Publish under the lock, then perform window operations and emit callbacks
+    /// after releasing it. Window processing may itself need the latest snapshot.
+    fn publish_snapshot(
+        &self, seq: u64, (s, has_lang, has_theme, has_axes): (Snap, bool, bool, bool),
+    ) -> Option<(Arc<Snap>, Arc<Snap>)> {
+        let mut cur = self.snap.lock().unwrap();
+        if self.snap_gen.load(Ordering::SeqCst) != seq { return None; }
+        if has_lang { crate::i18n::set_pref(s.language); }
+        if has_axes { crate::theme::set_axes(s.theme_axes); }
+        let refresh = has_theme && crate::theme::set_pref(s.theme);
+        let changed = **cur != s;
+        let next = if changed { Arc::new(s) } else { cur.clone() };
+        let prev = std::mem::replace(&mut *cur, next.clone());
+        drop(cur);
+        if refresh { super::host::refresh_frame(); }
+        #[cfg(win_mac_desktop)]
+        {
+            if has_lang && prev.language != next.language { crate::rcy::notify(); }
+            crate::rcy::set_online(next.rcy_online());
+            crate::rcy::scenes::update(next.scenes.clone());
+        }
+        changed.then_some((prev, next))
+    }
 }
 
 impl Backend {
-    pub fn start(key: PathBuf, view_args: Vec<String>, lan: bool, visible: bool, own_node: bool) -> Result<Backend> {
+    fn init(key: PathBuf, view_args: Vec<String>, lan: bool, visible: bool, own_node: bool) -> Result<Arc<Sh>> {
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+        let (actions, rx) = mpsc::sync_channel::<Action>(64);
         let sh = Arc::new(Sh {
             key,
             lan,
@@ -1414,16 +1512,16 @@ impl Backend {
             hevc_caps: Arc::default(),
             rt: Arc::new(rt),
             mode: Mutex::new(Mode::Off),
+            transition: Mutex::default(),
             warm: Default::default(),
             warm_prewarmed: AtomicBool::new(false),
-            #[cfg(win_mac_desktop)]
-            open_browser: Mutex::default(),
             file_events: Mutex::default(),
             file_task_peers: Mutex::default(),
             snap: Mutex::default(),
             snap_gen: AtomicU64::new(0),
             trouble: Mutex::new(Some(crate::i18n::tr("正在启动…", "Starting up…").into())),
-            repaint: Mutex::default(),
+            repaint: OnceLock::new(),
+            actions,
             sessions: Mutex::default(),
             busy: Mutex::default(),
             vdisplay_busy: AtomicBool::new(false),
@@ -1434,10 +1532,26 @@ impl Backend {
             service_installed: AtomicBool::new(false),
             service_other: AtomicBool::new(false),
             service_missing: AtomicBool::new(false),
+            service_version: Mutex::default(),
+            service_unresponsive: AtomicBool::new(false),
             retired: AtomicBool::new(false),
             visible: visible.into(),
+            visibility: Mutex::new(Visibility { requested: visible, worker: false }),
             shown: Default::default(),
         });
+        let weak = Arc::downgrade(&sh);
+        std::thread::Builder::new().name("lobby-actions".into()).spawn(move || {
+            for action in rx {
+                let Some(sh) = weak.upgrade() else { break };
+                action(Backend { sh: sh.clone() });
+                sh.changed();
+            }
+        })?;
+        Ok(sh)
+    }
+
+    pub fn start(key: PathBuf, view_args: Vec<String>, lan: bool, visible: bool, own_node: bool) -> Result<Backend> {
+        let sh = Self::init(key, view_args, lan, visible, own_node)?;
         if PREVIEW {
             *sh.trouble.lock().unwrap() = None;
             let mut snap = parse(&preview_snap());
@@ -1500,7 +1614,24 @@ impl Backend {
     }
 
     pub fn on_change(&self, f: impl Fn() + Send + Sync + 'static) {
-        *self.sh.repaint.lock().unwrap() = Some(Box::new(f));
+        let _ = self.sh.repaint.set(Box::new(f));
+    }
+
+    pub(super) fn enqueue(&self, action: impl FnOnce(Backend) + Send + 'static) -> bool {
+        if self.sh.actions.try_send(Box::new(action)).is_err() {
+            self.sh.note(Tone::Err, crate::i18n::tr("后台任务繁忙，请稍后重试", "Background tasks are busy. Try again later."));
+            return false;
+        }
+        true
+    }
+
+    /// At process exit give earlier writes (theme, undoable removals) a
+    /// bounded chance to finish. Hiding to the tray never waits on the queue.
+    fn drain_actions(&self) {
+        let (tx, rx) = mpsc::channel();
+        if self.enqueue(move |_| { let _ = tx.send(()); }) {
+            let _ = rx.recv_timeout(Duration::from_secs(1));
+        }
     }
 
     /// The preview's answer to anything that would act on the computer.
@@ -1683,11 +1814,12 @@ impl Backend {
             }
             drop(snap_guard);
         }
-        self.sh.snap_gen.fetch_add(1, Ordering::SeqCst);
-        if let Err(e) = self.sh.request(line) {
-            self.sh.note(Tone::Err, format!("{e:#}"));
-        }
-        self.refresh();
+        let line = line.to_owned();
+        self.enqueue(move |b| {
+            if let Err(e) = b.request(&line) {
+                b.sh.note(Tone::Err, format!("{e:#}"));
+            }
+        });
     }
 
     pub(super) fn profile_key(&self) -> &Path { &self.sh.key }
@@ -1699,8 +1831,26 @@ impl Backend {
     }
 
     #[cfg(win_mac_desktop)]
-    pub(super) fn take_browser(&self) -> Option<EndpointId> {
-        self.sh.open_browser.lock().unwrap().take()
+    pub(super) fn open_browser(&self, d: &Dev) {
+        if PREVIEW {
+            self.preview_only();
+            return;
+        }
+        let peer = d.id;
+        let name = d.name.clone();
+        let sh = self.sh.clone();
+        let launch = std::thread::Builder::new().name("browser-launch".into()).spawn(move || {
+            let authorized = || {
+                let s = sh.snap.lock().unwrap();
+                !s.host_only && s.devs.iter().any(|d| d.listed && !d.phone && d.id == peer)
+            };
+            if let Err(e) = super::browser_bridge::launch(&sh.key, peer, &name, authorized, || sh.request("term-proxy")) {
+                sh.note(Tone::Err, format!("{} · {e:#}", crate::i18n::tr("无法打开远端目录", "Could not open remote files")));
+            }
+        });
+        if let Err(e) = launch {
+            self.sh.note(Tone::Err, e.to_string());
+        }
     }
 
     pub(super) fn hotkeys(&self) -> Result<crate::hotkeys::Hotkeys> {
@@ -1876,22 +2026,8 @@ impl Backend {
     fn refresh(&self) {
         let seq = self.sh.snap_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let ask = self.sh.snapshot_query();
-        if let Ok((s, has_lang, has_theme, has_axes)) = self.sh.request(&ask).and_then(|t| parse_snap(&t)) {
-            let mut cur = self.sh.snap.lock().unwrap();
-            if self.sh.snap_gen.load(Ordering::SeqCst) == seq {
-                if has_lang {
-                    crate::i18n::set_pref(s.language);
-                }
-                if has_theme && crate::theme::set_pref(s.theme) {
-                    super::host::refresh_frame();
-                }
-                if has_axes {
-                    crate::theme::set_axes(s.theme_axes);
-                }
-                #[cfg(win_mac_desktop)]
-                crate::rcy::set_online(s.rcy_online());
-                *cur = Arc::new(s);
-            }
+        if let Ok(s) = self.sh.request(&ask).and_then(|t| parse_snap(&t)) {
+            self.sh.publish_snapshot(seq, s);
         }
         self.sh.changed();
     }
@@ -1990,7 +2126,9 @@ impl Backend {
         if PREVIEW {
             return self.preview_only();
         }
-        *self.sh.busy.lock().unwrap() = Some(
+        let mut busy = self.sh.busy.lock().unwrap();
+        if busy.is_some() { return; }
+        *busy = Some(
             if install {
                 crate::i18n::tr(
                     "正在安装后台服务，请在系统授权弹窗中点击「是」",
@@ -2004,16 +2142,26 @@ impl Backend {
             }
             .into(),
         );
+        drop(busy);
+        let setup = ServiceSetup(self.sh.clone());
         self.sh.changed();
-        let sh = self.sh.clone();
-        let _ = std::thread::Builder::new().name("service-setup".into()).spawn(move || {
-            if install {
+        if let Err(e) = std::thread::Builder::new().name("service-setup".into()).spawn(move || {
+            let sh = &setup.0;
+            {
+                let _transition = sh.transition.lock().unwrap();
                 // The service goes online with this computer's device key: this
                 // process must be offline first.
-                sh.stop_local_handoff();
+                if install && matches!(*sh.mode.lock().unwrap(), Mode::Local(..)) {
+                    sh.stop_local_handoff();
+                }
+                sh.snap_gen.fetch_add(1, Ordering::SeqCst);
             }
             let update = install && install::service_running().is_some();
             let r = run_elevated(install, &sh.key).and_then(|msg| {
+                #[cfg(windows)]
+                if install {
+                    crate::update::wait_helper_ready(Some(crate::update::APP_VERSION), Duration::from_secs(20))?;
+                }
                 if let Some(receipt) = receipt {
                     crate::deploy::ensure_running().context("deploy.toml retained for retry")?;
                     receipt.finish()?;
@@ -2035,14 +2183,15 @@ impl Backend {
                     sh.note(Tone::Err, msg);
                 }
             }
-            if !install {
-                sh.stop_local();
+            let _transition = sh.transition.lock().unwrap();
+            let running = sh.refresh_service_cache();
+            sh.probe_service(running, false);
+            if !running && matches!(*sh.mode.lock().unwrap(), Mode::Remote(_)) {
                 *sh.mode.lock().unwrap() = Mode::Off;
             }
-            sh.refresh_service_cache();
-            *sh.busy.lock().unwrap() = None;
-            sh.changed();
-        });
+        }) {
+            self.sh.note(Tone::Err, format!("{e}"));
+        }
     }
 
     pub fn service_installed(&self) -> bool {
@@ -2059,6 +2208,17 @@ impl Backend {
 
     pub fn service_missing(&self) -> bool {
         self.sh.service_missing.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn service_action(&self) -> Option<ServiceAction> {
+        if !self.service_installed() || self.retired() || self.sh.own_node { return None; }
+        service_action(
+            crate::update::APP_VERSION,
+            self.sh.service_version.lock().unwrap().as_deref(),
+            self.service_other(),
+            self.service_missing(),
+            self.sh.service_unresponsive.load(Ordering::SeqCst),
+        )
     }
 
     pub fn vdisplay_busy(&self) -> bool {
@@ -2202,16 +2362,33 @@ impl Backend {
     /// count as open: connection codes are void and the temporary devices
     /// forgotten, as when it closed before there was a tray.
     pub fn set_visible(&self, on: bool) {
-        if self.sh.visible.swap(on, Ordering::SeqCst) == on {
-            return;
-        }
-        self.sh.snap_gen.fetch_add(1, Ordering::SeqCst);
-        if on {
-            self.sh.shown.fetch_add(1, Ordering::SeqCst);
-        } else {
-            let _ = self.sh.request(&format!("lobby-closed\t{}", self.sh.window_id()));
-        }
-        self.refresh();
+        let mut state = self.sh.visibility.lock().unwrap();
+        if state.requested == on { return; }
+        state.requested = on;
+        if state.worker { return; }
+        state.worker = true;
+        drop(state);
+        // Closing revokes guest codes. Send it ahead of the next showing,
+        // independently of slow network actions, even after a rapid reopen.
+        let b = self.clone();
+        self.sh.rt.spawn_blocking(move || {
+            let mut target = on;
+            loop {
+                if target { b.sh.shown.fetch_add(1, Ordering::SeqCst); }
+                b.sh.visible.store(target, Ordering::SeqCst);
+                b.sh.snap_gen.fetch_add(1, Ordering::SeqCst);
+                if !target {
+                    let _ = b.sh.request(&format!("lobby-closed\t{}", b.sh.window_id()));
+                }
+                let mut state = b.sh.visibility.lock().unwrap();
+                if state.requested == target {
+                    state.worker = false;
+                    break;
+                }
+                target = state.requested;
+            }
+            b.refresh();
+        });
     }
 
     /// 退出 in the tray: offline until the lobby is opened again. The
@@ -2234,6 +2411,7 @@ impl Backend {
 
     pub fn prepare_for_self_update(&self) {
         self.flush_undoables();
+        self.drain_actions();
         let is_remote = matches!(*self.sh.mode.lock().unwrap(), Mode::Remote(_));
         if is_remote {
             // Ask the background service helper to close hosted sessions with
@@ -2251,16 +2429,16 @@ impl Backend {
     /// service's go on). The service forgets the temporary devices now
     /// instead of when the snapshots stop coming.
     pub fn goodbye(&self, code: u32) {
+        self.drain_actions();
         let node = match &*self.sh.mode.lock().unwrap() {
             Mode::Local(n, _) => Some(n.clone()),
-            Mode::Remote(_) => {
-                let _ = crate::pipe::call(node::PIPE, &format!("lobby-closed\t{}", self.sh.window_id()), Duration::from_secs(1));
-                None
-            }
-            Mode::Off => None,
+            Mode::Remote(_) => None,
+            Mode::Off => return,
         };
         if let Some(n) = node {
             self.sh.rt.block_on(n.goodbye(code));
+        } else {
+            let _ = crate::pipe::call(node::PIPE, &format!("lobby-closed\t{}", self.sh.window_id()), Duration::from_secs(1));
         }
     }
 }
@@ -2639,8 +2817,8 @@ fn run_elevated_vdisplay(install: bool, key: &Path) -> Result<()> {
 fn run_elevated(install: bool, key: &Path) -> Result<String> {
     use windows::{
         Win32::{
-            Foundation::CloseHandle,
-            System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject},
+            Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT},
+            System::Threading::{GetExitCodeProcess, WaitForSingleObject},
             UI::{
                 Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
                 WindowsAndMessaging::SW_HIDE,
@@ -2678,10 +2856,18 @@ fn run_elevated(install: bool, key: &Path) -> Result<String> {
                 anyhow!("{e}")
             }
         })?;
-        WaitForSingleObject(info.hProcess, INFINITE);
+        // Do not kill a privileged installer mid-change. Poll reconciles the
+        // real SCM state even if the process completes after this deadline.
+        let wait = WaitForSingleObject(info.hProcess, 90_000);
         let mut code = 1u32;
-        let _ = GetExitCodeProcess(info.hProcess, &mut code);
+        let result = GetExitCodeProcess(info.hProcess, &mut code);
         let _ = CloseHandle(info.hProcess);
+        anyhow::ensure!(wait != WAIT_TIMEOUT, "{}", crate::i18n::tr(
+            "等待服务配置超时，操作可能仍在执行，请检查 service-setup.log",
+            "Service setup timed out and may still be running. Check service-setup.log.",
+        ));
+        anyhow::ensure!(wait == WAIT_OBJECT_0, "could not wait for service setup");
+        result?;
         code
     };
     let out = std::fs::read_to_string(&report).unwrap_or_default();
@@ -2735,6 +2921,42 @@ fn run_elevated(install: bool, key: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_prompt_checks_live_version_independently_of_configured_path() {
+        let current = "1.4.1";
+        let running = crate::update::parse_pipe_version("ok\nv1.4.0\n").unwrap();
+        for other in [true, false] {
+            assert_eq!(
+                service_action(current, Some(&running), other, false, false),
+                Some(ServiceAction::Update("1.4.0".into())),
+            );
+            assert_eq!(service_action(current, Some("1.5.0"), other, false, false), Some(ServiceAction::Newer("1.5.0".into())));
+        }
+        assert_eq!(service_action(current, Some("1.4.1"), false, false, false), None);
+        assert_eq!(service_action(current, Some("1.4.1"), true, false, false), Some(ServiceAction::Switch));
+        assert_eq!(service_action(current, None, false, true, false), Some(ServiceAction::Switch));
+        assert_eq!(service_action(current, None, false, false, false), None);
+        assert_eq!(service_action(current, None, false, false, true), Some(ServiceAction::Repair));
+        assert_eq!(crate::update::parse_pipe_version("err\tunknown version"), None);
+    }
+
+    #[test]
+    fn service_prompt_orders_release_candidates_numerically() {
+        let versions = ["1.3.9", "1.4.0-rc.1", "1.4.0-rc.2", "1.4.0-rc.10", "1.4.0"];
+        for (i, &app) in versions.iter().enumerate() {
+            for (j, &service) in versions.iter().enumerate() {
+                let reply = format!("ok\r\nv{service}\r\n");
+                let helper = crate::update::parse_pipe_version(&reply);
+                let want = match i.cmp(&j) {
+                    std::cmp::Ordering::Less => Some(ServiceAction::Newer(service.into())),
+                    std::cmp::Ordering::Greater => Some(ServiceAction::Update(service.into())),
+                    std::cmp::Ordering::Equal => None,
+                };
+                assert_eq!(service_action(app, helper.as_deref(), false, false, false), want, "{app} vs {service}");
+            }
+        }
+    }
 
     #[cfg(windows)]
     #[test]
