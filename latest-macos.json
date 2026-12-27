@@ -1,24 +1,24 @@
 {
-  "version": "1.5.6",
-  "notes": "- 移动端统一核心重构与跨端同步：Android / iOS / HarmonyOS 全面迁移至纯 Rust 共享核心（`rc-mobile`）与单一 14 入口 C ABI（`rc-mobile-ffi`），统一三端 UI 规范与文案生成，大幅精简原生壳与安装包体积，支持 EasyTier 插件 gzip 下载与鸿蒙 HAP 内置校验；iOS 26+ 会话控制中心、详情子页、音量/倍率滑块与提示条升级为原生 Liquid Glass 视觉；收紧移动端设备私钥文件权限并校验 iOS 更新链接来源\n- 触控板精密手势与缩放修复：移动端触控板默认改为纯线性光标追踪（移除速度加速与悬停减速并修复 Android 触控时间戳混用），三端统一新增触控板光标灵敏度与双指滚动速度进度条（`0.5×–5.0×`），补齐拖拽锁定（Drag Lock）、Windows 三/四指快捷键与双轴平滑滚动，并统一触控板与直触模式的双指捏合本地视口缩放及缩放后平移体验\n- 全端预览版更新通道：统一 CI 发布流程与 Windows / macOS / Android / HarmonyOS 检查更新通道（`release-manifests` + CNB `latest` 双源），全平台应用内检查更新均可自动发现并无缝升级正式版与预发布预览版\n- 跨平台文件传输 v2 与网络/中转增强：重写双向文件与文本传输协议（`rc/files/2`）并补齐 Linux 桌面文本收件箱（#154）；新增单中转独立启用开关与移动端单行紧凑中转 UI，支持会话中热升级至 EasyTier、联机房间对端断线重连与待确认信任请求保留及直连路径恢复（#146），优化 BBRv3 冷启动爬坡、60fps 队列上限与缓冲膨胀排空，加密保存 EasyTier 房间密钥（#138），并修复 IPv6/NAT64 中继 TLS、Apple netwatch 接口过滤、中继保活与 EasyTier/LAN 隔离（#156）\n- 桌面端交互与视听升级：Windows / macOS / Linux 查看器新增窗口置顶开关，统一深色查看器主题与 2M/5M 码率上限预设；Windows 新增 GPU Liquid Glass 工具栏、DirectWrite 文本渲染与混合显示面板，大厅升级 DirectComposition 与 Liquid Glass 设备分组；屏幕键盘按物理键盘语义重构；Android 与跨平台音频修复蓝牙启播缓冲、采样率刷新与路由切换问题（感谢 Leonhart999，[#175](https://github.com/Peteroooooooo/remote-control/pull/175)）\n- macOS 与 Linux 平台修复与能力补齐：macOS 被控端关闭正在采集的虚拟屏后普通会话自动切回物理屏继续推流（感谢 Leonhart999，[#158](https://github.com/Peteroooooooo/remote-control/pull/158)），修复 ScreenCaptureKit sRGB 色彩空间、跨屏拖拽按键共享与弹窗/锁屏/屏保问题（#137、#142、#143、#144）；Linux 补齐熄屏唤醒、免 root 解锁、背光隐私模式及 Wayland/X11/AT-SPI2 桌面 GUI Agent 能力（#147、#150）；macOS 大厅关闭到菜单栏时隐藏 Dock 图标，加固跨平台授权弹窗生命周期并修复 Linux 文本审批",
+  "version": "1.5.7-rc.1",
+  "notes": "",
   "platforms": {
     "arm64": {
-      "sha256": "a34062f3e28ea0846e1f0f04d8d95af961728028a806e09ab9f6be22f3ca60d0",
-      "size": 9105446,
+      "sha256": "fa1e39a497e4bf63d08e4c13ce54dc1cc21f2230f07b621fbda320dc64a0a228",
+      "size": 9105049,
       "urls": [
-        "https://cnb.cool/peteroooooooo/remote-control/-/releases/download/v1.5.6/remote-control-macos-arm64.zip",
-        "https://github.com/Peteroooooooo/remote-control/releases/download/v1.5.6/remote-control-macos-arm64.zip"
+        "https://cnb.cool/peteroooooooo/remote-control/-/releases/download/v1.5.7-rc.1/remote-control-macos-arm64.zip",
+        "https://github.com/Peteroooooooo/remote-control/releases/download/v1.5.7-rc.1/remote-control-macos-arm64.zip"
       ],
-      "sig": "0a0e84d072178f846ca96fd5afcea465e0e55780529662c7e687739084d73ddb2c86fe150e032cb2003ab6c810e788dfa222efed01aa0f8106aee75c95b55002"
+      "sig": "307c50bb11d44264448a688cd2f4289a44898361b5d024d45dd75c38996f6fddd52c895ac8412119cf36b14c06158013bd2c8c578a0eaac669b345ae26b4f80c"
     },
     "x86_64": {
-      "sha256": "8ea5ccf61e6bfc43a31942e0d2b6a6e02aa779708c98363d821c941baf93d655",
-      "size": 10281292,
+      "sha256": "1886c50f97fd029084fd5f0d2e2390a4f31651101638bdd280f340d589dd3b7e",
+      "size": 10281341,
       "urls": [
-        "https://cnb.cool/peteroooooooo/remote-control/-/releases/download/v1.5.6/remote-control-macos-x86_64.zip",
-        "https://github.com/Peteroooooooo/remote-control/releases/download/v1.5.6/remote-control-macos-x86_64.zip"
+        "https://cnb.cool/peteroooooooo/remote-control/-/releases/download/v1.5.7-rc.1/remote-control-macos-x86_64.zip",
+        "https://github.com/Peteroooooooo/remote-control/releases/download/v1.5.7-rc.1/remote-control-macos-x86_64.zip"
       ],
-      "sig": "5d9970db69c65cb2db31220c94df853449714ab89f73708cbeb06d04aaaf3f0b09104590c2f7f7f14564275030cc1a343b62ea11074f4d9d5d6f418c0e45aa0c"
+      "sig": "23f2621610efd6b88e23ce9d0448c431b071f6125b62f3478e3cf46946a8473aaf106c8e913ae4ff1d7f6c0b65d787528733a9a96125179b1e6b67ffe521bc09"
     }
   }
 }
