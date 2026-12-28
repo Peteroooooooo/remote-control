@@ -1,21 +1,21 @@
 {
-  "version": "1.5.7-rc.4",
-  "sha256": "2b2da25cba983b32b56aec3693091fea955dc6eaddabf95aa1066fa332f79822",
+  "version": "1.5.7-rc.5",
+  "sha256": "1e7a092997c2a8f49a5e55606277c455c46d19fade39efca3374e23c16e723d3",
   "notes": "",
   "urls": [
-    "https://cnb.cool/peteroooooooo/remote-control/-/releases/download/v1.5.7-rc.4/remote-control.exe",
-    "https://github.com/Peteroooooooo/remote-control/releases/download/v1.5.7-rc.4/remote-control.exe"
+    "https://cnb.cool/peteroooooooo/remote-control/-/releases/download/v1.5.7-rc.5/remote-control.exe",
+    "https://github.com/Peteroooooooo/remote-control/releases/download/v1.5.7-rc.5/remote-control.exe"
   ],
-  "sig": "a99e37f4f41d40bb4fc2569b70cd29b461c3cc5a7dd17d5b5b3269a40c2c0f1ef98310c2688a3a41869144cb04ccb170d3de651571ce2da88be428b34859ce0c",
+  "sig": "d05ce719a36e9b080f2c02439286913f5449595876219803f492fd01870df704e59cd85a13accb3552739b3eb4dbf9ae94fce3225ad7829c2a1b5be6b61c260b",
   "android": {
-    "version": "1.5.7-rc.4",
+    "version": "1.5.7-rc.5",
     "notes": "",
-    "code": 100500704,
-    "sha256": "1c3db41be13b506364b451eafc54234e45ddf112fea4d119c01f5e7bfb92b22b",
+    "code": 100500705,
+    "sha256": "cd7440c918ef1a3e009c7e7c4b921c69f52e0ae47b54505fef4999904e7057ef",
     "size": 7600407,
     "urls": [
-      "https://cnb.cool/peteroooooooo/remote-control/-/releases/download/v1.5.7-rc.4/remote-control.apk",
-      "https://github.com/Peteroooooooo/remote-control/releases/download/v1.5.7-rc.4/remote-control.apk"
+      "https://cnb.cool/peteroooooooo/remote-control/-/releases/download/v1.5.7-rc.5/remote-control.apk",
+      "https://github.com/Peteroooooooo/remote-control/releases/download/v1.5.7-rc.5/remote-control.apk"
     ]
   }
 }
