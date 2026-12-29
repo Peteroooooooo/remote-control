@@ -1,24 +1,24 @@
 {
-  "version": "1.5.7-rc.5",
+  "version": "1.5.7-rc.6",
   "notes": "",
   "platforms": {
     "arm64": {
-      "sha256": "470cd807160721c25ca128da7956aa81af13de24a37ab5fe211c287e4a0f4507",
-      "size": 9294566,
+      "sha256": "8a78ac6d101d0215d58d1f624f53812e166e781771df3c3eea23a0845ba9a31f",
+      "size": 9295769,
       "urls": [
-        "https://cnb.cool/peteroooooooo/remote-control/-/releases/download/v1.5.7-rc.5/remote-control-macos-arm64.zip",
-        "https://github.com/Peteroooooooo/remote-control/releases/download/v1.5.7-rc.5/remote-control-macos-arm64.zip"
+        "https://cnb.cool/peteroooooooo/remote-control/-/releases/download/v1.5.7-rc.6/remote-control-macos-arm64.zip",
+        "https://github.com/Peteroooooooo/remote-control/releases/download/v1.5.7-rc.6/remote-control-macos-arm64.zip"
       ],
-      "sig": "1e678639e8e6db62de978faa118c8454ef7a092f9c072ecc6891e73f4f1ee659ab6a9613aa437ee8cf4bb0ff570193a65248188ab7a6ae7cda1024b35c1d4607"
+      "sig": "4ac33ccc7adb6092ac29fc4d6c053ecd57f5731bd3753062ffbae427743a7345429d7a434c779bffa6acbd7b78d7b7685ad25677eb8fe8bd5f015b5deedb8b0d"
     },
     "x86_64": {
-      "sha256": "0b2771b70868b5cdfbf53259600874f64fee14053e99b2edad9542608d896a9e",
-      "size": 10486148,
+      "sha256": "115893bd3d39db4005bd9da96e34bc28a2a31c6671eb556a00bf9aab5b1e0d79",
+      "size": 10486230,
       "urls": [
-        "https://cnb.cool/peteroooooooo/remote-control/-/releases/download/v1.5.7-rc.5/remote-control-macos-x86_64.zip",
-        "https://github.com/Peteroooooooo/remote-control/releases/download/v1.5.7-rc.5/remote-control-macos-x86_64.zip"
+        "https://cnb.cool/peteroooooooo/remote-control/-/releases/download/v1.5.7-rc.6/remote-control-macos-x86_64.zip",
+        "https://github.com/Peteroooooooo/remote-control/releases/download/v1.5.7-rc.6/remote-control-macos-x86_64.zip"
       ],
-      "sig": "8561b0e9c5435cd67d98953d9c899c135f8ff6e73fdb3a449dd1b5dbe645218b478b7701b281c70e2b3aaa9ea8c2fd63529f51ea520135da16a54b1552b59c01"
+      "sig": "8ee9b09cd4427a88c64b42eb3ed02282bcc41c652cf4b4f5b90a0578400bfadfe3cb0c692381b62bfd3da11715c255d373612dda7979f8dec23c5c218b24bc02"
     }
   }
 }
