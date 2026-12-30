@@ -4833,7 +4833,7 @@ dependencies = [
 
 [[package]]
 name = "rc-android"
-version = "1.5.6"
+version = "1.5.7"
 dependencies = [
  "android_logger",
  "iroh",
@@ -4849,7 +4849,7 @@ dependencies = [
 
 [[package]]
 name = "rc-audio"
-version = "1.5.6"
+version = "1.5.7"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4859,7 +4859,7 @@ dependencies = [
 
 [[package]]
 name = "rc-files"
-version = "1.5.6"
+version = "1.5.7"
 dependencies = [
  "anyhow",
  "iroh",
@@ -4873,7 +4873,7 @@ dependencies = [
 
 [[package]]
 name = "rc-ident"
-version = "1.5.6"
+version = "1.5.7"
 dependencies = [
  "blake3",
  "bs58",
@@ -4882,7 +4882,7 @@ dependencies = [
 
 [[package]]
 name = "rc-ios"
-version = "1.5.6"
+version = "1.5.7"
 dependencies = [
  "libc",
  "rc-mobile-ffi",
@@ -4891,7 +4891,7 @@ dependencies = [
 
 [[package]]
 name = "rc-mobile"
-version = "1.5.6"
+version = "1.5.7"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4917,7 +4917,7 @@ dependencies = [
 
 [[package]]
 name = "rc-mobile-ffi"
-version = "1.5.6"
+version = "1.5.7"
 dependencies = [
  "rc-mobile",
  "rc-proto",
@@ -4928,7 +4928,7 @@ dependencies = [
 
 [[package]]
 name = "rc-net"
-version = "1.5.6"
+version = "1.5.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4950,7 +4950,7 @@ dependencies = [
 
 [[package]]
 name = "rc-node"
-version = "1.5.6"
+version = "1.5.7"
 dependencies = [
  "anyhow",
  "iroh",
@@ -4964,7 +4964,7 @@ dependencies = [
 
 [[package]]
 name = "rc-ohos"
-version = "1.5.6"
+version = "1.5.7"
 dependencies = [
  "rc-mobile-ffi",
  "tracing",
@@ -4972,7 +4972,7 @@ dependencies = [
 
 [[package]]
 name = "rc-proto"
-version = "1.5.6"
+version = "1.5.7"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4983,7 +4983,7 @@ dependencies = [
 
 [[package]]
 name = "rc-relay"
-version = "1.5.6"
+version = "1.5.7"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -5014,14 +5014,14 @@ dependencies = [
 
 [[package]]
 name = "rc-stream"
-version = "1.5.6"
+version = "1.5.7"
 dependencies = [
  "reed-solomon-simd",
 ]
 
 [[package]]
 name = "rc-viewer"
-version = "1.5.6"
+version = "1.5.7"
 dependencies = [
  "anyhow",
  "bytes",
@@ -5168,7 +5168,7 @@ dependencies = [
 
 [[package]]
 name = "remote-control"
-version = "1.5.6"
+version = "1.5.7"
 dependencies = [
  "anyhow",
  "arboard",

@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "com.rc.remotecontrol",
     "vendor": "Remote Control",
-    "versionCode": 100500699,
-    "versionName": "1.5.6",
+    "versionCode": 100500799,
+    "versionName": "1.5.7",
     "icon": "$media:app_icon",
     "label": "$string:app_name"
   }
