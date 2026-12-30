@@ -133,6 +133,7 @@ struct MfEncoder {
     fps: u32,
     vbv_frames: f64,
     is_intel: bool,
+    preferred_input: Option<(u32, u32)>,
     index: i64,
     key_next: KeyRequest,
     rate_changed: bool,
@@ -490,6 +491,7 @@ impl Encoder {
             let ev = CreateEventW(None, false, false, PCWSTR::null()).context("CreateEventW")?;
             let event_slot = Arc::new(EventSlot { ev: EventHandle(ev), result: Mutex::new(None) });
             let event_cb: IMFAsyncCallback = EventCallback { slot: event_slot.clone() }.into();
+            let is_intel = name.contains("Intel");
             let mf_enc = MfEncoder {
                 mft,
                 events,
@@ -502,7 +504,8 @@ impl Encoder {
                 ready: Default::default(),
                 fps,
                 vbv_frames,
-                is_intel: name.contains("Intel"),
+                is_intel,
+                preferred_input: intel_mf_preferred_input_size(is_intel, yuv444, width, height),
                 index: 0,
                 key_next: KeyRequest::Pending,
                 rate_changed: false,
@@ -700,11 +703,13 @@ impl Encoder {
         }
     }
 
-    /// Preferred input texture dimensions (16-aligned for QSV zero-copy, `None` for MF).
+    /// Preferred input texture dimensions (16-aligned for QSV zero-copy,
+    /// 16-aligned width for Intel hardware NV12 MFT when `width % 16 != 0`, `None` otherwise).
     pub fn preferred_input_size(&self) -> Option<(u32, u32)> {
         match &self.backend {
             Backend::Qsv(q) => Some(q.aligned_size()),
-            Backend::Nvenc(_) | Backend::Mf(_) | Backend::SwMf(_) | Backend::OpenH264(_) => None,
+            Backend::Mf(m) => m.preferred_input,
+            Backend::Nvenc(_) | Backend::SwMf(_) | Backend::OpenH264(_) => None,
         }
     }
 
@@ -1190,6 +1195,17 @@ fn mft_normalizer(mft: &IMFTransform, codec: Codec) -> BitstreamNormalizer {
     BitstreamNormalizer::new(codec, &header.unwrap_or_default())
 }
 
+/// Intel hardware NV12 MFT on some drivers (e.g. UHD 620) misreads unaligned
+/// widths such as 1366x768 as all-zero; pad width only to a 16-pixel multiple
+/// while leaving 16-aligned widths (1280x720, 1920x1080, 2560x1440, ...) as None.
+fn intel_mf_preferred_input_size(is_intel: bool, yuv444: bool, width: u32, height: u32) -> Option<(u32, u32)> {
+    if is_intel && !yuv444 && width % 16 != 0 {
+        Some((width.next_multiple_of(16), height))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{INTEL_MF_MIN_VBV_BITS, default_speed, default_vbv_frames, vbv_bits};
@@ -1433,5 +1449,21 @@ mod tests {
             enc.poll_output(std::time::Duration::from_millis(10)).expect("poll_output").is_none(),
             "software H.264 MFT poll_output should return Ok(None)"
         );
+    }
+
+    #[test]
+    fn intel_mf_preferred_input_size_pads_only_unaligned_nv12_width() {
+        use super::intel_mf_preferred_input_size as pref;
+        // Intel hardware NV12 MFT with width % 16 != 0 -> pad width only.
+        assert_eq!(pref(true, false, 1366, 768), Some((1376, 768)));
+        assert_eq!(pref(true, false, 1366, 766), Some((1376, 766)));
+        // 16-aligned widths (including 1920x1080 whose height is not 16-aligned) stay None.
+        assert_eq!(pref(true, false, 1280, 720), None);
+        assert_eq!(pref(true, false, 1920, 1080), None);
+        assert_eq!(pref(true, false, 2560, 1440), None);
+        assert_eq!(pref(true, false, 3840, 2160), None);
+        // AYUV (4:4:4) and non-Intel MFTs are never touched.
+        assert_eq!(pref(true, true, 1366, 768), None);
+        assert_eq!(pref(false, false, 1366, 768), None);
     }
 }
