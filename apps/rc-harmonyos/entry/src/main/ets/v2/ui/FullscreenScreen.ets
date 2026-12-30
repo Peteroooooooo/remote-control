@@ -375,6 +375,9 @@ export struct FullscreenScreen {
   @Local private wheelOffsetX: number = 0;
   @Local private wheelOffsetY: number = 0;
   @Local private wheelDragging: boolean = false;
+  @Local private panOffsetX: number = 0;
+  @Local private panOffsetY: number = 0;
+  @Local private panDragging: boolean = false;
   @Local private capsuleRect: GestureBlockedRect | null = null;
   @Local private inputBarOpen: boolean = false;
   @Local private pcKeyboardOpen: boolean = false;
@@ -472,6 +475,15 @@ export struct FullscreenScreen {
   private wheelDragStartWinY: number = 0;
   private wheelDragStartOffX: number = 0;
   private wheelDragStartOffY: number = 0;
+  private panDragStartWinX: number = 0;
+  private panDragStartWinY: number = 0;
+  private panDragStartOffX: number = 0;
+  private panDragStartOffY: number = 0;
+  private wheelNormOffX: number = 0;
+  private wheelNormOffY: number = 0;
+  private panNormOffX: number = 0;
+  private panNormOffY: number = 0;
+  private lastWheelPosLandscape: boolean | null = null;
   private nextRippleId: number = 1;
   private imeSwitchSuppressUntilMs: number = 0;
   private lastMorphHostMac: boolean = false;
@@ -701,6 +713,68 @@ export struct FullscreenScreen {
     const maxY = Math.max(0, bottomPad - edgePad);
     this.wheelOffsetX = Math.max(minX, Math.min(maxX, rawX));
     this.wheelOffsetY = Math.max(minY, Math.min(maxY, rawY));
+  }
+
+  private clampPanOffsetVp(rawX: number, rawY: number): void {
+    const cw = this.containerWidth > 0 ? this.containerWidth : this.env.windowWidthVp;
+    const ch = this.containerHeight > 0 ? this.containerHeight : this.env.windowHeightVp;
+    const size = this.joyOuterSizeVp;
+    const sidePad = this.wheelSidePadVp + this.env.safeLeft;
+    const bottomPad = this.wheelBottomPadVp + this.env.safeBottom;
+    const edgePad = 8;
+    const minX = -Math.max(0, sidePad - edgePad);
+    const maxX = Math.max(0, cw - size - sidePad - edgePad);
+    const minY = -Math.max(0, ch - size - bottomPad - edgePad);
+    const maxY = Math.max(0, bottomPad - edgePad);
+    this.panOffsetX = Math.max(minX, Math.min(maxX, rawX));
+    this.panOffsetY = Math.max(minY, Math.min(maxY, rawY));
+  }
+
+  private loadWheelPositions(isLandscape: boolean): void {
+    const orientChanged = this.lastWheelPosLandscape !== isLandscape;
+    if (orientChanged) {
+      this.lastWheelPosLandscape = isLandscape;
+      const orient = isLandscape ? 'land' : 'port';
+      if (this.morphPrefsStore !== null) {
+        this.wheelNormOffX = this.morphPrefsStore.getNumber(`wheel_scroll_${orient}_x`, 0);
+        this.wheelNormOffY = this.morphPrefsStore.getNumber(`wheel_scroll_${orient}_y`, 0);
+        this.panNormOffX = this.morphPrefsStore.getNumber(`wheel_pan_${orient}_x`, 0);
+        this.panNormOffY = this.morphPrefsStore.getNumber(`wheel_pan_${orient}_y`, 0);
+      } else {
+        this.wheelNormOffX = 0;
+        this.wheelNormOffY = 0;
+        this.panNormOffX = 0;
+        this.panNormOffY = 0;
+      }
+    }
+    const cw = this.containerWidth > 0 ? this.containerWidth : this.env.windowWidthVp;
+    const ch = this.containerHeight > 0 ? this.containerHeight : this.env.windowHeightVp;
+    if (!this.wheelDragging) {
+      this.clampWheelOffset(this.wheelNormOffX * cw, this.wheelNormOffY * ch);
+    }
+    if (!this.panDragging) {
+      this.clampPanOffsetVp(this.panNormOffX * cw, this.panNormOffY * ch);
+    }
+  }
+
+  private saveWheelPosition(isPan: boolean, isLandscape: boolean, offX: number, offY: number): void {
+    const cw = Math.max(1, this.containerWidth > 0 ? this.containerWidth : this.env.windowWidthVp);
+    const ch = Math.max(1, this.containerHeight > 0 ? this.containerHeight : this.env.windowHeightVp);
+    const nx = offX / cw;
+    const ny = offY / ch;
+    if (isPan) {
+      this.panNormOffX = nx;
+      this.panNormOffY = ny;
+    } else {
+      this.wheelNormOffX = nx;
+      this.wheelNormOffY = ny;
+    }
+    if (this.morphPrefsStore !== null) {
+      const prefix = isPan ? 'wheel_pan' : 'wheel_scroll';
+      const orient = isLandscape ? 'land' : 'port';
+      this.morphPrefsStore.putNumber(`${prefix}_${orient}_x`, nx);
+      this.morphPrefsStore.putNumber(`${prefix}_${orient}_y`, ny);
+    }
   }
 
   @Computed
@@ -956,6 +1030,7 @@ export struct FullscreenScreen {
     this.lastMorphHostMac = this.store.hostMac;
     this.loadMorphPrefs();
     this.loadMorphPos(!this.isPortrait);
+    this.loadWheelPositions(!this.isPortrait);
     this.loadGamepadLayout(this.isPortrait);
     if (this.store.hostMac && this.store.virtualGamepadOpen) {
       this.requestToggleVirtualGamepad(false);
@@ -2979,7 +3054,7 @@ export struct FullscreenScreen {
         onContainerSizeChange: (size: IntSize): void => {
           this.containerWidth = size.width;
           this.containerHeight = size.height;
-          this.clampWheelOffset(this.wheelOffsetX, this.wheelOffsetY);
+          this.loadWheelPositions(size.width > size.height);
           this.loadMorphPos(size.width > size.height);
           this.loadGamepadLayout(size.height >= size.width);
           this.updateViewport(this.zoomScale, this.panX, this.panY);
@@ -3096,6 +3171,7 @@ export struct FullscreenScreen {
           VirtualPanJoystick({
             visible: true,
             outerSizeVp: this.joyOuterSizeVp,
+            dragging: this.panDragging,
             backdrop: this.activeBackdrop,
             onPanVelocity: (nx: number, ny: number, dtSec: number): void => {
               const cw = Math.max(1, this.containerWidth > 0 ? this.containerWidth : this.env.windowWidthVp);
@@ -3143,7 +3219,25 @@ export struct FullscreenScreen {
               }
             },
             onHaptic: (): void => this.playKeyWheelHaptic(),
+            onCenterDragStart: (windowX: number, windowY: number): void => {
+              this.panDragging = true;
+              this.panDragStartWinX = windowX;
+              this.panDragStartWinY = windowY;
+              this.panDragStartOffX = this.panOffsetX;
+              this.panDragStartOffY = this.panOffsetY;
+            },
+            onCenterDrag: (windowX: number, windowY: number): void => {
+              this.clampPanOffsetVp(
+                this.panDragStartOffX + (windowX - this.panDragStartWinX),
+                this.panDragStartOffY + (windowY - this.panDragStartWinY),
+              );
+            },
+            onCenterDragEnd: (): void => {
+              this.panDragging = false;
+              this.saveWheelPosition(true, !this.isPortrait, this.panOffsetX, this.panOffsetY);
+            },
           })
+            .offset({ x: this.panOffsetX, y: this.panOffsetY })
         }
         .width('100%')
         .height('100%')
@@ -3194,6 +3288,7 @@ export struct FullscreenScreen {
             },
             onCenterDragEnd: (): void => {
               this.wheelDragging = false;
+              this.saveWheelPosition(false, !this.isPortrait, this.wheelOffsetX, this.wheelOffsetY);
             },
           })
             .offset({ x: this.wheelOffsetX, y: this.wheelOffsetY })

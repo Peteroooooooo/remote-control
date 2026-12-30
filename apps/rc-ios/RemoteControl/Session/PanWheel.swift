@@ -1,68 +1,147 @@
 import QuartzCore
 import SwiftUI
+import UIKit
 
 /// Bottom-left stick shown while the picture is zoomed in: push it to slide the picture
 /// (Android's VirtualPanJoystick). In trackpad mode the cursor keeps its place on this screen
 /// while the desktop slides under it; in direct mode only the view moves.
 struct PanWheel: View {
     var hapticLevel: HapticLevel = .medium
+    var isDragging: Bool = false
     let onPan: (_ nx: CGFloat, _ ny: CGFloat, _ dt: CGFloat) -> Void
     let onEnd: () -> Void
+    var onCenterDragStart: ((CGPoint) -> Void)? = nil
+    var onCenterDrag: ((CGPoint) -> Void)? = nil
+    var onCenterDragEnd: (() -> Void)? = nil
+
+    private enum GestureMode {
+        case idle
+        case panning
+        case hubPending(startGlobal: CGPoint)
+        case hubDragging
+    }
 
     @State private var knob = CGSize.zero
     @State private var driver = PanDriver()
+    @State private var gestureMode: GestureMode = .idle
+    @State private var hubHoldWork: DispatchWorkItem?
+    @State private var lastHubGlobalPos: CGPoint = .zero
     /// Resets when the drag ends or the system cancels it.
     @GestureState private var dragging = false
 
     /// Knob diameter as a fraction of the wheel.
     private static let knobRatio: CGFloat = 0.42
+    /// Long-press threshold on the center knob before drag-to-reposition activates (1s).
+    private static let hubHoldDuration: TimeInterval = 1.0
+    /// Movement slop during center-knob long-press wait (matches Android 10dp).
+    private static let hubDragSlop: CGFloat = 10
 
     var body: some View {
         GeometryReader { geo in
             let size = min(geo.size.width, geo.size.height)
+            let globalFrame = geo.frame(in: .global)
             let travel = (size - size * Self.knobRatio) / 2
             ZStack {
-                WheelGlassDisc(dragging: dragging)
+                WheelGlassDisc(dragging: dragging || isDragging)
                 Circle()
                     .fill(Color.white.opacity(0.85))
                     .frame(width: size * Self.knobRatio, height: size * Self.knobRatio)
                     .offset(knob)
             }
             .frame(width: size, height: size)
+            .scaleEffect(isDragging ? 1.06 : 1.0)
+            .animation(Theme.Motion.quick, value: isDragging)
             .contentShape(Circle())
             .gesture(
-                DragGesture(minimumDistance: 0)
+                DragGesture(minimumDistance: 0, coordinateSpace: .global)
                     .updating($dragging) { _, state, _ in state = true }
                     .onChanged { v in
-                        if !driver.isRunning {
-                            playFeedbackHaptic(level: hapticLevel, style: .light)
+                        let local = CGPoint(x: v.location.x - globalFrame.minX, y: v.location.y - globalFrame.minY)
+                        switch gestureMode {
+                        case .idle:
+                            let dx = local.x - size / 2
+                            let dy = local.y - size / 2
+                            let dist = hypot(dx, dy)
+                            let hitR = (size / 2) * Self.knobRatio
+                            if dist <= hitR, onCenterDrag != nil {
+                                gestureMode = .hubPending(startGlobal: v.location)
+                                lastHubGlobalPos = v.location
+                                scheduleHubHold()
+                            } else {
+                                gestureMode = .panning
+                                updatePan(local: local, size: size, travel: travel)
+                            }
+                        case .panning:
+                            updatePan(local: local, size: size, travel: travel)
+                        case .hubPending(let startGlobal):
+                            lastHubGlobalPos = v.location
+                            if hypot(v.location.x - startGlobal.x, v.location.y - startGlobal.y) > Self.hubDragSlop {
+                                hubHoldWork?.cancel()
+                                hubHoldWork = nil
+                                gestureMode = .panning
+                                updatePan(local: local, size: size, travel: travel)
+                            }
+                        case .hubDragging:
+                            onCenterDrag?(v.location)
                         }
-                        let dx = v.location.x - size / 2
-                        let dy = v.location.y - size / 2
-                        let len = hypot(dx, dy)
-                        let k = len > travel ? travel / max(len, 0.01) : 1
-                        knob = CGSize(width: dx * k, height: dy * k)
-                        let nx = travel > 0 ? knob.width / travel : 0
-                        let ny = travel > 0 ? knob.height / travel : 0
-                        driver.update(nx: nx, ny: ny, step: onPan)
                     }
                     .onEnded { _ in
-                        release()
+                        endGesture()
                     }
             )
         }
         .onChange(of: dragging) { active in
-            if !active { release() }
+            if !active { endGesture() }
         }
-        .onDisappear { driver.stop() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            endGesture()
+        }
+        .onDisappear { endGesture() }
         .accessibilityElement(children: .ignore)
         .environment(\.colorScheme, .dark)
         .accessibilityLabel("移动轮盘")
-        .accessibilityHint("拖动平移放大后的画面；使用旁白时可在操作菜单中选择方向")
+        .accessibilityHint("拖动平移放大后的画面，按住中心1秒可拖动位置；使用旁白时可在操作菜单中选择方向")
         .accessibilityAction(named: "视野上移") { nudge(0, -1) }
         .accessibilityAction(named: "视野下移") { nudge(0, 1) }
         .accessibilityAction(named: "视野左移") { nudge(-1, 0) }
         .accessibilityAction(named: "视野右移") { nudge(1, 0) }
+    }
+
+    private func updatePan(local: CGPoint, size: CGFloat, travel: CGFloat) {
+        if !driver.isRunning {
+            playFeedbackHaptic(level: hapticLevel, style: .light)
+        }
+        let dx = local.x - size / 2
+        let dy = local.y - size / 2
+        let len = hypot(dx, dy)
+        let k = len > travel ? travel / max(len, 0.01) : 1
+        knob = CGSize(width: dx * k, height: dy * k)
+        let nx = travel > 0 ? knob.width / travel : 0
+        let ny = travel > 0 ? knob.height / travel : 0
+        driver.update(nx: nx, ny: ny, step: onPan)
+    }
+
+    private func scheduleHubHold() {
+        hubHoldWork?.cancel()
+        let work = DispatchWorkItem {
+            guard case .hubPending = gestureMode else { return }
+            hubHoldWork = nil
+            gestureMode = .hubDragging
+            playFeedbackHaptic(level: hapticLevel, style: .medium)
+            onCenterDragStart?(lastHubGlobalPos)
+        }
+        hubHoldWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.hubHoldDuration, execute: work)
+    }
+
+    private func endGesture() {
+        hubHoldWork?.cancel()
+        hubHoldWork = nil
+        if case .hubDragging = gestureMode {
+            onCenterDragEnd?()
+        }
+        gestureMode = .idle
+        release()
     }
 
     private func release() {

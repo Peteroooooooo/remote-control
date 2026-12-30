@@ -2682,11 +2682,44 @@ fun FullscreenScreen(
         )
 
         // Left-Thumb Pan Joystick (Trackpad mode only when zoomed in; Direct mode pans directly with 1 finger)
+        // Hold center motionless for 1s to drag anywhere.
         val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
         val joySizeDp = if (isLandscape) 100f else 98f
         val wheelSizeDp = if (isLandscape) 102f else 100f
         val wheelSidePad = if (isLandscape) 22.dp else 18.dp
         val wheelBottomPad = if (isLandscape) 26.dp else 32.dp
+        val wheelPosPrefs = remember(context) {
+            context.getSharedPreferences("rc_wheel_pos", Context.MODE_PRIVATE)
+        }
+        val orientKey = if (isLandscape) "land" else "port"
+
+        val joySizePx = with(density) { joySizeDp.dp.toPx() }
+        val joyBaseX = with(density) { wheelSidePad.toPx() }.coerceAtLeast(edgePadPx)
+        val joyBaseY = (screenH - joySizePx - with(density) { wheelBottomPad.toPx() }).coerceAtLeast(topSafePx)
+        val joyMinOffX = (edgePadPx - joyBaseX).coerceAtMost(0f)
+        val joyMaxOffX = (screenW - joySizePx - edgePadPx - joyBaseX).coerceAtLeast(0f)
+        val joyMinOffY = (topSafePx - joyBaseY).coerceAtMost(0f)
+        val joyMaxOffY = (screenH - joySizePx - bottomSafePx - joyBaseY).coerceAtLeast(0f)
+        var panNormOff by remember(isLandscape) {
+            mutableStateOf(
+                Offset(
+                    wheelPosPrefs.getFloat("pan_${orientKey}_x", 0f),
+                    wheelPosPrefs.getFloat("pan_${orientKey}_y", 0f),
+                ),
+            )
+        }
+        var panDragging by remember { mutableStateOf(false) }
+        var panLiveOffPx by remember(isLandscape) { mutableStateOf(Offset.Zero) }
+        var panDragStartFingerRoot by remember { mutableStateOf(Offset.Zero) }
+        var panDragStartOffset by remember { mutableStateOf(Offset.Zero) }
+        val panEffectiveOffPx = if (panDragging) {
+            panLiveOffPx
+        } else {
+            Offset(
+                (panNormOff.x * screenW).coerceIn(joyMinOffX, joyMaxOffX),
+                (panNormOff.y * screenH).coerceIn(joyMinOffY, joyMaxOffY),
+            )
+        }
         AnimatedVisibility(
             visible = state.feedbackPrefs.showPanWheel && viewport.isZoomed && state.touchMode == TouchMode.Trackpad && !menuExpanded && !state.virtualGamepadOpen && !state.virtualKbmOpen,
             enter = fadeIn(tween(150)) + scaleIn(
@@ -2699,6 +2732,7 @@ fun FullscreenScreen(
             exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.84f),
             modifier = Modifier
                 .align(Alignment.BottomStart)
+                .offset { IntOffset(panEffectiveOffPx.x.roundToInt(), panEffectiveOffPx.y.roundToInt()) }
                 .displayCutoutPadding()
                 .padding(start = wheelSidePad, bottom = wheelBottomPad),
         ) {
@@ -2706,6 +2740,7 @@ fun FullscreenScreen(
             VirtualPanJoystick(
                 modifier = Modifier.systemGestureExclusion(),
                 outerSizeDp = joySizeDp,
+                dragging = panDragging,
                 onPanVelocity = { nx, ny, dtSec ->
                     stopMotion()
                     val cw = videoContainerSize.width.toFloat().coerceAtLeast(1f)
@@ -2755,14 +2790,46 @@ fun FullscreenScreen(
                         currentOnMouseMove(cursorNormX, cursorNormY)
                     }
                 },
+                onCenterDragStart = { fingerRoot ->
+                    stopMotion()
+                    panDragStartFingerRoot = fingerRoot
+                    panDragStartOffset = panEffectiveOffPx
+                    panLiveOffPx = panEffectiveOffPx
+                    panDragging = true
+                },
+                onCenterDrag = { fingerRoot ->
+                    val nextX = (panDragStartOffset.x + (fingerRoot.x - panDragStartFingerRoot.x))
+                        .coerceIn(joyMinOffX, joyMaxOffX)
+                    val nextY = (panDragStartOffset.y + (fingerRoot.y - panDragStartFingerRoot.y))
+                        .coerceIn(joyMinOffY, joyMaxOffY)
+                    panLiveOffPx = Offset(nextX, nextY)
+                },
+                onCenterDragEnd = {
+                    val nx = if (screenW > 1f) panLiveOffPx.x / screenW else 0f
+                    val ny = if (screenH > 1f) panLiveOffPx.y / screenH else 0f
+                    panNormOff = Offset(nx, ny)
+                    wheelPosPrefs.edit()
+                        .putFloat("pan_${orientKey}_x", nx)
+                        .putFloat("pan_${orientKey}_y", ny)
+                        .apply()
+                    panDragging = false
+                },
             )
         }
 
         // Hollow Concentric Scroll Wheel (Click-Wheel style) anchored at Bottom-Right in both modes:
         // Tap = 1 scroll step, hold = steady constant-speed continuous scroll (up/down/left/right);
-        // long-press the center hub to drag the wheel smoothly anywhere on screen (root coordinates).
-        var wheelOffsetPx by remember(isLandscape) { mutableStateOf(Offset.Zero) }
+        // hold center motionless for 1s to drag anywhere.
+        var wheelNormOff by remember(isLandscape) {
+            mutableStateOf(
+                Offset(
+                    wheelPosPrefs.getFloat("scroll_${orientKey}_x", 0f),
+                    wheelPosPrefs.getFloat("scroll_${orientKey}_y", 0f),
+                ),
+            )
+        }
         var wheelDragging by remember { mutableStateOf(false) }
+        var wheelLiveOffPx by remember(isLandscape) { mutableStateOf(Offset.Zero) }
         var wheelDragStartFingerRoot by remember { mutableStateOf(Offset.Zero) }
         var wheelDragStartOffset by remember { mutableStateOf(Offset.Zero) }
         val wheelSizePx = with(density) { wheelSizeDp.dp.toPx() }
@@ -2772,6 +2839,14 @@ fun FullscreenScreen(
         val wheelMaxOffX = (screenW - wheelSizePx - edgePadPx - wheelBaseX).coerceAtLeast(0f)
         val wheelMinOffY = (topSafePx - wheelBaseY).coerceAtMost(0f)
         val wheelMaxOffY = (screenH - wheelSizePx - bottomSafePx - wheelBaseY).coerceAtLeast(0f)
+        val wheelEffectiveOffPx = if (wheelDragging) {
+            wheelLiveOffPx
+        } else {
+            Offset(
+                (wheelNormOff.x * screenW).coerceIn(wheelMinOffX, wheelMaxOffX),
+                (wheelNormOff.y * screenH).coerceIn(wheelMinOffY, wheelMaxOffY),
+            )
+        }
         AnimatedVisibility(
             visible = state.feedbackPrefs.showScrollWheel && !menuExpanded && !state.virtualGamepadOpen && !state.virtualKbmOpen && !nativeMode,
             enter = fadeIn(tween(150)) + scaleIn(
@@ -2784,7 +2859,7 @@ fun FullscreenScreen(
             exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.86f),
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .offset { IntOffset(wheelOffsetPx.x.roundToInt(), wheelOffsetPx.y.roundToInt()) }
+                .offset { IntOffset(wheelEffectiveOffPx.x.roundToInt(), wheelEffectiveOffPx.y.roundToInt()) }
                 .displayCutoutPadding()
                 .padding(end = wheelSidePad, bottom = wheelBottomPad),
         ) {
@@ -2812,7 +2887,8 @@ fun FullscreenScreen(
                 onCenterDragStart = { fingerRoot ->
                     stopMotion()
                     wheelDragStartFingerRoot = fingerRoot
-                    wheelDragStartOffset = wheelOffsetPx
+                    wheelDragStartOffset = wheelEffectiveOffPx
+                    wheelLiveOffPx = wheelEffectiveOffPx
                     wheelDragging = true
                 },
                 onCenterDrag = { fingerRoot ->
@@ -2820,9 +2896,16 @@ fun FullscreenScreen(
                         .coerceIn(wheelMinOffX, wheelMaxOffX)
                     val nextY = (wheelDragStartOffset.y + (fingerRoot.y - wheelDragStartFingerRoot.y))
                         .coerceIn(wheelMinOffY, wheelMaxOffY)
-                    wheelOffsetPx = Offset(nextX, nextY)
+                    wheelLiveOffPx = Offset(nextX, nextY)
                 },
                 onCenterDragEnd = {
+                    val nx = if (screenW > 1f) wheelLiveOffPx.x / screenW else 0f
+                    val ny = if (screenH > 1f) wheelLiveOffPx.y / screenH else 0f
+                    wheelNormOff = Offset(nx, ny)
+                    wheelPosPrefs.edit()
+                        .putFloat("scroll_${orientKey}_x", nx)
+                        .putFloat("scroll_${orientKey}_y", ny)
+                        .apply()
                     wheelDragging = false
                 },
             )

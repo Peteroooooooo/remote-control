@@ -108,8 +108,8 @@ struct ScrollWheel: View {
     private static let arcSpan: CGFloat = 0.22
     /// Width of the solid accent arc on the rim of the active direction.
     private static let rimWidth: CGFloat = 3
-    /// Long-press threshold on the center hub before drag-to-reposition activates (matches Android 260ms).
-    private static let hubHoldDuration: TimeInterval = 0.26
+    /// Long-press threshold on the center hub before drag-to-reposition activates (1s).
+    private static let hubHoldDuration: TimeInterval = 1.0
     /// Movement slop during center-hub long-press wait (matches Android 10dp).
     private static let hubDragSlop: CGFloat = 10
 
@@ -136,7 +136,7 @@ struct ScrollWheel: View {
         .accessibilityElement(children: .ignore)
         .environment(\.colorScheme, .dark)
         .accessibilityLabel("滚轮")
-        .accessibilityHint("按住方向键滚动，长按中心可拖动位置；使用旁白时上下轻扫，或在操作菜单中选择方向")
+        .accessibilityHint("按住方向键滚动，按住中心1秒可拖动位置；使用旁白时上下轻扫，或在操作菜单中选择方向")
         .accessibilityAdjustableAction { direction in
             switch direction {
             case .increment: stepOnce(120, horizontal: false)   // swipe up = scroll up

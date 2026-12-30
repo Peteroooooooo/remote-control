@@ -408,12 +408,20 @@ internal fun VirtualPanJoystick(
     onPanVelocity: (nx: Float, ny: Float, dtSec: Float) -> Unit,
     onRelease: () -> Unit = {},
     modifier: Modifier = Modifier,
+    dragging: Boolean = false,
+    onCenterDragStart: (Offset) -> Unit = {},
+    onCenterDrag: (Offset) -> Unit = {},
+    onCenterDragEnd: () -> Unit = {},
 ) {
     val currentOnPan by rememberUpdatedState(onPanVelocity)
     val currentOnRelease by rememberUpdatedState(onRelease)
+    val currentOnCenterDragStart by rememberUpdatedState(onCenterDragStart)
+    val currentOnCenterDrag by rememberUpdatedState(onCenterDrag)
+    val currentOnCenterDragEnd by rememberUpdatedState(onCenterDragEnd)
     val hapticContext = LocalContext.current
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
+    val hubDragSlopPx = with(density) { 10.dp.toPx() }
 
     val knobSizeDp = outerSizeDp * 0.39f
     val maxTravelPx = with(density) { ((outerSizeDp - knobSizeDp) * 0.48f).dp.toPx() }.coerceAtLeast(1f)
@@ -422,10 +430,11 @@ internal fun VirtualPanJoystick(
     var knobX by remember { mutableFloatStateOf(0f) }
     var knobY by remember { mutableFloatStateOf(0f) }
     var active by remember { mutableStateOf(false) }
+    var joyCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
     val springHolder = remember { object { var job: Job? = null } }
 
     val baseAlphaState = animateFloatAsState(
-        targetValue = if (active) 0.88f else 0.36f,
+        targetValue = if (dragging) 0.95f else if (active) 0.88f else 0.36f,
         animationSpec = tween(160),
         label = "joyAlpha",
     )
@@ -480,8 +489,12 @@ internal fun VirtualPanJoystick(
     Box(
         modifier = modifier
             .size(outerSizeDp.dp)
+            .onGloballyPositioned { joyCoords = it }
             .graphicsLayer {
                 alpha = baseAlphaState.value
+                val sc = if (dragging) 1.06f else 1f
+                scaleX = sc
+                scaleY = sc
                 compositingStrategy = CompositingStrategy.ModulateAlpha
             }
             .clip(CircleShape)
@@ -490,11 +503,74 @@ internal fun VirtualPanJoystick(
                 drawContent()
                 drawCircle(brush = panSheen)
             }
-            .border(width = 0.85.dp, brush = panGlassRim, shape = CircleShape)
+            .then(
+                if (dragging) {
+                    Modifier.border(
+                        width = 1.dp,
+                        brush = Brush.verticalGradient(
+                            listOf(Color(0xA6FFFFFF), Color(0x40FFFFFF)),
+                        ),
+                        shape = CircleShape,
+                    )
+                } else {
+                    Modifier.border(width = 0.85.dp, brush = panGlassRim, shape = CircleShape)
+                },
+            )
             .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     down.consume()
+                    val cx = size.width * 0.5f
+                    val cy = size.height * 0.5f
+                    val outerR = minOf(cx, cy)
+                    val downDist = hypot((down.position.x - cx).toDouble(), (down.position.y - cy).toDouble()).toFloat()
+                    val pointerId = down.id
+                    val startCoords = joyCoords?.takeIf { it.isAttached }
+
+                    var initialPanPos: Offset? = down.position
+                    if (downDist <= outerR * 0.42f && startCoords != null) {
+                        val downRoot = startCoords.localToRoot(down.position)
+                        var lastRoot = downRoot
+                        var movedToPanPos: Offset? = null
+                        val abortedEarly = withTimeoutOrNull(1000L) {
+                            while (true) {
+                                val ev = awaitPointerEvent()
+                                val ch = ev.changes.firstOrNull { it.id == pointerId } ?: return@withTimeoutOrNull true
+                                ch.consume()
+                                if (!ch.pressed) return@withTimeoutOrNull true
+                                val curCoords = joyCoords?.takeIf { it.isAttached } ?: return@withTimeoutOrNull true
+                                lastRoot = curCoords.localToRoot(ch.position)
+                                if ((lastRoot - downRoot).getDistance() > hubDragSlopPx) {
+                                    movedToPanPos = ch.position
+                                    return@withTimeoutOrNull true
+                                }
+                            }
+                            @Suppress("UNREACHABLE_CODE")
+                            true
+                        } ?: false
+
+                        if (!abortedEarly) {
+                            playTouchHaptic(hapticContext, currentFeedbackPrefs.keyboardWheelHaptic)
+                            currentOnCenterDragStart(lastRoot)
+                            try {
+                                while (true) {
+                                    val ev = awaitPointerEvent()
+                                    val ch = ev.changes.firstOrNull { it.id == pointerId } ?: break
+                                    ch.consume()
+                                    if (!ch.pressed) break
+                                    val curCoords = joyCoords?.takeIf { it.isAttached } ?: continue
+                                    currentOnCenterDrag(curCoords.localToRoot(ch.position))
+                                }
+                            } finally {
+                                currentOnCenterDragEnd()
+                            }
+                            return@awaitEachGesture
+                        }
+
+                        initialPanPos = movedToPanPos
+                    }
+
+                    val startPanPos = initialPanPos ?: return@awaitEachGesture
                     springHolder.job?.cancel()
                     springHolder.job = null
                     active = true
@@ -515,9 +591,8 @@ internal fun VirtualPanJoystick(
                         knobY = dy
                     }
 
-                    val pointerId = down.id
                     try {
-                        updateStick(down.position)
+                        updateStick(startPanPos)
                         while (true) {
                             val event = awaitPointerEvent()
                             val change = event.changes.firstOrNull { it.id == pointerId } ?: break
@@ -662,7 +737,7 @@ internal fun VirtualScrollWheel(
                             val pointerId = down.id
                             val downRoot = startCoords.localToRoot(down.position)
                             var lastRoot = downRoot
-                            val abortedEarly = withTimeoutOrNull(260L) {
+                            val abortedEarly = withTimeoutOrNull(1000L) {
                                 while (true) {
                                     val ev = awaitPointerEvent()
                                     val ch = ev.changes.firstOrNull { it.id == pointerId } ?: return@withTimeoutOrNull true

@@ -30,12 +30,15 @@ struct SessionView: View {
     @State private var topControlsBottom: CGFloat = 0
     @State private var hooksOwner = UUID()
 
-    // ScrollWheel center-hub drag-to-reposition state.
+    // ScrollWheel & PanWheel center-hub drag-to-reposition state (persisted per orientation).
     @State private var scrollWheelOffset: CGSize = .zero
     @State private var scrollWheelDragging = false
     @State private var scrollWheelDragStartFinger: CGPoint = .zero
     @State private var scrollWheelDragStartOffset: CGSize = .zero
-    @State private var lastWheelLandscape: Bool?
+    @State private var panWheelOffset: CGSize = .zero
+    @State private var panWheelDragging = false
+    @State private var panWheelDragStartFinger: CGPoint = .zero
+    @State private var panWheelDragStartOffset: CGSize = .zero
 
     // Inline password unlock overlay state (FS-08).
     @State private var unlockDialogOpen = false
@@ -621,19 +624,41 @@ struct SessionView: View {
             let maxOffX = max(0, screenW - wheelSize - 4 - baseX)
             let minOffY = min(0, 6 - baseY)
             let maxOffY = max(0, screenH - wheelSize - 6 - baseY)
+            let panBaseX = max(4, sidePad)
+            let panMinOffX = min(0, 4 - panBaseX)
+            let panMaxOffX = max(0, screenW - wheelSize - 4 - panBaseX)
 
             HStack(alignment: .bottom) {
                 if screen.zoomed && model.touchMode == .trackpad && model.feedbackPrefs.showPanWheel {
                     PanWheel(
                         hapticLevel: model.feedbackPrefs.keyboardWheelHaptic,
+                        isDragging: panWheelDragging,
                         onPan: { nx, ny, dt in
                             guard isStreaming else { return }
                             dimToolbar()
                             screen.panStep(nx: nx, ny: ny, dt: dt)
                         },
-                        onEnd: { screen.panEnded() }
+                        onEnd: { screen.panEnded() },
+                        onCenterDragStart: { fingerGlobal in
+                            panWheelDragStartFinger = fingerGlobal
+                            panWheelDragStartOffset = panWheelOffset
+                            panWheelDragging = true
+                        },
+                        onCenterDrag: { fingerGlobal in
+                            let rawX = panWheelDragStartOffset.width + (fingerGlobal.x - panWheelDragStartFinger.x)
+                            let rawY = panWheelDragStartOffset.height + (fingerGlobal.y - panWheelDragStartFinger.y)
+                            panWheelOffset = CGSize(
+                                width: min(max(rawX, panMinOffX), panMaxOffX),
+                                height: min(max(rawY, minOffY), maxOffY)
+                            )
+                        },
+                        onCenterDragEnd: {
+                            panWheelDragging = false
+                            saveWheelOffset("pan", landscape: isLandscape, offset: panWheelOffset, screenW: screenW, screenH: screenH)
+                        }
                     )
                     .frame(width: wheelSize, height: wheelSize)
+                    .offset(panWheelOffset)
                     .transition(panWheelTransition)
                 }
                 Spacer(minLength: 0)
@@ -666,6 +691,7 @@ struct SessionView: View {
                         },
                         onCenterDragEnd: {
                             scrollWheelDragging = false
+                            saveWheelOffset("scroll", landscape: isLandscape, offset: scrollWheelOffset, screenW: screenW, screenH: screenH)
                         }
                     )
                     .frame(width: wheelSize, height: wheelSize)
@@ -680,15 +706,57 @@ struct SessionView: View {
             .animation(reduceMotion ? Theme.Motion.fade : Theme.Motion.wheelEnter, value: model.touchMode)
             .animation(reduceMotion ? Theme.Motion.fade : Theme.Motion.wheelEnter, value: model.feedbackPrefs.showPanWheel)
             .animation(reduceMotion ? Theme.Motion.fade : Theme.Motion.wheelEnter, value: model.feedbackPrefs.showScrollWheel)
-            .onChange(of: isLandscape) { next in
-                if lastWheelLandscape != nil && lastWheelLandscape != next {
-                    scrollWheelOffset = .zero
-                }
-                lastWheelLandscape = next
+            .onChange(of: geo.size) { _ in
+                syncWheelOffsets(
+                    landscape: isLandscape, screenW: screenW, screenH: screenH,
+                    scrollMinX: minOffX, scrollMaxX: maxOffX,
+                    panMinX: panMinOffX, panMaxX: panMaxOffX,
+                    minY: minOffY, maxY: maxOffY
+                )
             }
             .onAppear {
-                lastWheelLandscape = isLandscape
+                syncWheelOffsets(
+                    landscape: isLandscape, screenW: screenW, screenH: screenH,
+                    scrollMinX: minOffX, scrollMaxX: maxOffX,
+                    panMinX: panMinOffX, panMaxX: panMaxOffX,
+                    minY: minOffY, maxY: maxOffY
+                )
             }
+        }
+    }
+
+    private func wheelDefaultsKey(_ prefix: String, landscape: Bool, axis: String) -> String {
+        "rc_wheel_\(prefix)_\(landscape ? "land" : "port")_\(axis)"
+    }
+
+    private func saveWheelOffset(_ prefix: String, landscape: Bool, offset: CGSize, screenW: CGFloat, screenH: CGFloat) {
+        let defaults = UserDefaults.standard
+        defaults.set(Double(offset.width / max(screenW, 1)), forKey: wheelDefaultsKey(prefix, landscape: landscape, axis: "x"))
+        defaults.set(Double(offset.height / max(screenH, 1)), forKey: wheelDefaultsKey(prefix, landscape: landscape, axis: "y"))
+    }
+
+    private func syncWheelOffsets(
+        landscape: Bool, screenW: CGFloat, screenH: CGFloat,
+        scrollMinX: CGFloat, scrollMaxX: CGFloat,
+        panMinX: CGFloat, panMaxX: CGFloat,
+        minY: CGFloat, maxY: CGFloat
+    ) {
+        let defaults = UserDefaults.standard
+        if !scrollWheelDragging {
+            let nx = CGFloat(defaults.double(forKey: wheelDefaultsKey("scroll", landscape: landscape, axis: "x")))
+            let ny = CGFloat(defaults.double(forKey: wheelDefaultsKey("scroll", landscape: landscape, axis: "y")))
+            scrollWheelOffset = CGSize(
+                width: min(max(nx * screenW, scrollMinX), scrollMaxX),
+                height: min(max(ny * screenH, minY), maxY)
+            )
+        }
+        if !panWheelDragging {
+            let nx = CGFloat(defaults.double(forKey: wheelDefaultsKey("pan", landscape: landscape, axis: "x")))
+            let ny = CGFloat(defaults.double(forKey: wheelDefaultsKey("pan", landscape: landscape, axis: "y")))
+            panWheelOffset = CGSize(
+                width: min(max(nx * screenW, panMinX), panMaxX),
+                height: min(max(ny * screenH, minY), maxY)
+            )
         }
     }
 

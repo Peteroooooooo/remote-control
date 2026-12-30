@@ -579,8 +579,20 @@ const PAN_DEADZONE: number = 0.06;
 const PAN_CURVE_EXP: number = 1.4;
 const PAN_ALPHA_IDLE: number = 0.36;
 const PAN_ALPHA_ACTIVE: number = 0.88;
+const PAN_ALPHA_DRAGGING: number = 0.95;
+const PAN_DRAG_SCALE: number = 1.06;
 const PAN_KNOB_ACTIVE_SCALE: number = 1.07;
 const PAN_TICK_MS: number = 16;
+const PAN_HUB_HIT_RATIO: number = 0.42;
+const PAN_HUB_LONG_PRESS_MS: number = 1000;
+const PAN_HUB_DRAG_SLOP_VP: number = 10;
+
+enum PanTouchMode {
+  None = 0,
+  Panning = 1,
+  HubPending = 2,
+  HubDragging = 3,
+}
 
 function drawLiquidGlassDisc(
   ctx: CanvasRenderingContext2D,
@@ -633,24 +645,40 @@ function drawLiquidGlassDisc(
 export struct VirtualPanJoystick {
   @Param visible: boolean = false;
   @Param outerSizeVp: number = PAN_DEFAULT_SIZE_VP;
+  @Param dragging: boolean = false;
   @Param backdrop: GlassBackdrop | undefined = undefined;
   @Event onPanVelocity: (nx: number, ny: number, dtSec: number) => void = () => {};
   @Event onRelease: () => void = () => {};
   @Event onHaptic: () => void = () => {};
+  @Event onCenterDragStart: (windowX: number, windowY: number) => void = () => {};
+  @Event onCenterDrag: (windowX: number, windowY: number) => void = () => {};
+  @Event onCenterDragEnd: () => void = () => {};
 
   @Local private thumbX: number = 0;
   @Local private thumbY: number = 0;
   @Local private active: boolean = false;
+  @Local private localDragging: boolean = false;
 
   private activePointerId: number = -1;
+  private touchMode: PanTouchMode = PanTouchMode.None;
   private centerWindowX: number = 0;
   private centerWindowY: number = 0;
+  private hubDownWindowX: number = 0;
+  private hubDownWindowY: number = 0;
+  private hubLastWindowX: number = 0;
+  private hubLastWindowY: number = 0;
+  private hubLongPressTimerId: number = -1;
   private tickTimerId: number = -1;
   private lastTickMs: number = 0;
   private bodySettings: RenderingContextSettings = new RenderingContextSettings(true);
   private bodyCtx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.bodySettings);
   private knobSettings: RenderingContextSettings = new RenderingContextSettings(true);
   private knobCtx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.knobSettings);
+
+  @Computed
+  get isDragging(): boolean {
+    return this.dragging || this.localDragging;
+  }
 
   @Computed
   get knobSizeVp(): number {
@@ -662,28 +690,49 @@ export struct VirtualPanJoystick {
     return Math.max(1, (this.outerSizeVp - this.knobSizeVp) * PAN_TRAVEL_RATIO);
   }
 
-  private resetGestureState(notifyRelease: boolean): void {
+  private cancelHubTimer(): void {
+    if (this.hubLongPressTimerId >= 0) {
+      clearTimeout(this.hubLongPressTimerId);
+      this.hubLongPressTimerId = -1;
+    }
+  }
+
+  private resetGestureState(notifyRelease: boolean, notifyDragEnd: boolean = false): void {
+    this.cancelHubTimer();
     this.stopTick();
     this.activePointerId = -1;
+    this.touchMode = PanTouchMode.None;
     this.active = false;
+    this.localDragging = false;
     this.thumbX = 0;
     this.thumbY = 0;
+    if (notifyDragEnd) {
+      this.onCenterDragEnd();
+    }
     if (notifyRelease) {
       this.onRelease();
     }
+    this.drawBody();
   }
 
   @Monitor('visible')
   onVisibleChanged(): void {
     if (!this.visible) {
-      const wasActive: boolean = this.active || this.activePointerId !== -1;
-      this.resetGestureState(wasActive);
+      const wasPanning: boolean = this.active || this.touchMode === PanTouchMode.Panning;
+      const wasDragging: boolean = this.touchMode === PanTouchMode.HubDragging;
+      this.resetGestureState(wasPanning, wasDragging);
     }
   }
 
+  @Monitor('dragging', 'outerSizeVp')
+  onAppearanceChanged(): void {
+    this.drawBody();
+  }
+
   aboutToDisappear(): void {
-    const wasActive: boolean = this.active || this.activePointerId !== -1;
-    this.resetGestureState(wasActive);
+    const wasPanning: boolean = this.active || this.touchMode === PanTouchMode.Panning;
+    const wasDragging: boolean = this.touchMode === PanTouchMode.HubDragging;
+    this.resetGestureState(wasPanning, wasDragging);
   }
 
   private drawBody(): void {
@@ -693,7 +742,20 @@ export struct VirtualPanJoystick {
       return;
     }
     this.bodyCtx.clearRect(0, 0, w, h);
-    drawLiquidGlassDisc(this.bodyCtx, w, h, true);
+    drawLiquidGlassDisc(this.bodyCtx, w, h, !this.isDragging);
+    if (this.isDragging) {
+      const cx: number = w * 0.5;
+      const cy: number = h * 0.5;
+      const r: number = Math.min(cx, cy);
+      const dragRim: CanvasGradient = this.bodyCtx.createLinearGradient(0, 0, 0, h);
+      dragRim.addColorStop(0.0, 'rgba(255, 255, 255, 0.651)');
+      dragRim.addColorStop(1.0, 'rgba(255, 255, 255, 0.251)');
+      this.bodyCtx.beginPath();
+      this.bodyCtx.arc(cx, cy, Math.max(r - 0.5, 1), 0, Math.PI * 2);
+      this.bodyCtx.strokeStyle = dragRim;
+      this.bodyCtx.lineWidth = 1.0;
+      this.bodyCtx.stroke();
+    }
   }
 
   private drawKnobRim(): void {
@@ -788,8 +850,34 @@ export struct VirtualPanJoystick {
         return;
       }
       this.activePointerId = first.id;
-      this.centerWindowX = first.windowX - (first.x - this.outerSizeVp * 0.5);
-      this.centerWindowY = first.windowY - (first.y - this.outerSizeVp * 0.5);
+      const half: number = this.outerSizeVp * 0.5;
+      this.centerWindowX = first.windowX - (first.x - half);
+      this.centerWindowY = first.windowY - (first.y - half);
+      const downDist: number = Math.hypot(first.x - half, first.y - half);
+      if (downDist <= half * PAN_HUB_HIT_RATIO) {
+        this.touchMode = PanTouchMode.HubPending;
+        this.hubDownWindowX = first.windowX;
+        this.hubDownWindowY = first.windowY;
+        this.hubLastWindowX = first.windowX;
+        this.hubLastWindowY = first.windowY;
+        this.cancelHubTimer();
+        this.hubLongPressTimerId = setTimeout(() => {
+          this.hubLongPressTimerId = -1;
+          if (
+            this.touchMode !== PanTouchMode.HubPending ||
+            this.activePointerId === -1
+          ) {
+            return;
+          }
+          this.touchMode = PanTouchMode.HubDragging;
+          this.localDragging = true;
+          this.onHaptic();
+          this.onCenterDragStart(this.hubLastWindowX, this.hubLastWindowY);
+          this.drawBody();
+        }, PAN_HUB_LONG_PRESS_MS);
+        return;
+      }
+      this.touchMode = PanTouchMode.Panning;
       this.active = true;
       this.updateThumb(first.windowX - this.centerWindowX, first.windowY - this.centerWindowY);
       this.onHaptic();
@@ -802,7 +890,33 @@ export struct VirtualPanJoystick {
     }
     const pt: TouchObject | null = this.findTouch(event, this.activePointerId);
     if (event.type === TouchType.Move) {
-      if (pt !== null) {
+      if (pt === null) {
+        return;
+      }
+      if (this.touchMode === PanTouchMode.HubPending) {
+        this.hubLastWindowX = pt.windowX;
+        this.hubLastWindowY = pt.windowY;
+        const moved: number = Math.hypot(
+          pt.windowX - this.hubDownWindowX,
+          pt.windowY - this.hubDownWindowY,
+        );
+        if (moved > PAN_HUB_DRAG_SLOP_VP) {
+          this.cancelHubTimer();
+          this.touchMode = PanTouchMode.Panning;
+          this.active = true;
+          this.updateThumb(pt.windowX - this.centerWindowX, pt.windowY - this.centerWindowY);
+          this.onHaptic();
+          this.startTick();
+        }
+        return;
+      }
+      if (this.touchMode === PanTouchMode.HubDragging) {
+        this.hubLastWindowX = pt.windowX;
+        this.hubLastWindowY = pt.windowY;
+        this.onCenterDrag(pt.windowX, pt.windowY);
+        return;
+      }
+      if (this.touchMode === PanTouchMode.Panning) {
         this.updateThumb(pt.windowX - this.centerWindowX, pt.windowY - this.centerWindowY);
       }
       return;
@@ -812,7 +926,18 @@ export struct VirtualPanJoystick {
       if (event.type === TouchType.Up && !this.hasChangedTouch(event, this.activePointerId)) {
         return;
       }
+      if (this.touchMode === PanTouchMode.HubPending) {
+        this.cancelHubTimer();
+        this.activePointerId = -1;
+        this.touchMode = PanTouchMode.None;
+        return;
+      }
+      if (this.touchMode === PanTouchMode.HubDragging) {
+        this.resetGestureState(false, true);
+        return;
+      }
       this.activePointerId = -1;
+      this.touchMode = PanTouchMode.None;
       this.active = false;
       this.stopTick();
       this.onRelease();
@@ -886,7 +1011,11 @@ export struct VirtualPanJoystick {
       .height(this.outerSizeVp)
       .borderRadius(RcRadii.pill)
       .clip(true)
-      .opacity(this.active ? PAN_ALPHA_ACTIVE : PAN_ALPHA_IDLE)
+      .scale({
+        x: this.isDragging ? PAN_DRAG_SCALE : 1.0,
+        y: this.isDragging ? PAN_DRAG_SCALE : 1.0,
+      })
+      .opacity(this.isDragging ? PAN_ALPHA_DRAGGING : (this.active ? PAN_ALPHA_ACTIVE : PAN_ALPHA_IDLE))
       .animation({ duration: 160, curve: Curve.EaseOut })
       .hitTestBehavior(HitTestMode.Block)
       .onTouch((event: TouchEvent) => {
@@ -919,7 +1048,7 @@ const WHEEL_RING_MAX_RATIO: number = 1.18;
 const WHEEL_HUB_HIT_RATIO: number = 0.92;
 const WHEEL_REPEAT_DELAY_MS: number = 260;
 const WHEEL_REPEAT_INTERVAL_MS: number = 75;
-const WHEEL_HUB_LONG_PRESS_MS: number = 260;
+const WHEEL_HUB_LONG_PRESS_MS: number = 1000;
 const WHEEL_HUB_DRAG_SLOP_VP: number = 10;
 const WHEEL_STEP_DELTA: number = 120;
 const WHEEL_ALPHA_IDLE: number = 0.36;
