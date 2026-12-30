@@ -163,7 +163,6 @@ pub fn close_sessions(code: u32) {
 
 pub fn session_count() -> usize { SESSIONS.lock().unwrap().count() }
 
-pub fn track(conn: &Connection) { track_slot(conn, 0); }
 pub(crate) fn track_slot(conn: &Connection, slot: usize) { SESSIONS.lock().unwrap().track(conn, slot); }
 
 #[cfg(win_mac_desktop)]
@@ -199,6 +198,7 @@ pub(crate) fn take_taken_over(conn: &Connection) -> bool {
     SESSIONS.lock().unwrap().taken_over.remove(&conn.stable_id())
 }
 
+#[cfg(feature = "desktop")]
 pub fn remove(conn: &Connection) -> bool {
     let mut registry = SESSIONS.lock().unwrap();
     // A pooled connection may serve multiple streams. Only this use ended.

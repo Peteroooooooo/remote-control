@@ -10,11 +10,11 @@ pub const MANIFEST: &str = "latest-macos.json";
 #[cfg(target_os = "linux")]
 pub const MANIFEST: &str = "latest-linux.json";
 
-#[cfg(windows)]
+#[cfg(all(windows, any(test, feature = "desktop")))]
 pub const PRERELEASE_MANIFEST: &str = "prerelease.json";
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", any(test, feature = "desktop")))]
 pub const PRERELEASE_MANIFEST: &str = "prerelease-macos.json";
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", any(test, feature = "desktop")))]
 pub const PRERELEASE_MANIFEST: &str = "prerelease-linux.json";
 
 #[cfg(any(test, feature = "desktop"))]

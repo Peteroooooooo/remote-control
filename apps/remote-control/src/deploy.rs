@@ -187,6 +187,7 @@ fn parse_string_list(raw: &str) -> Result<Vec<String>> {
 }
 
 /// Parses a `deploy.toml` document (subset of TOML: strings, booleans, string arrays, `#` comments).
+#[cfg(any(test, windows))]
 pub fn parse_deploy_toml(text: &str) -> Result<DeployConfig> {
     parse_config(text, DeployConfig::default())
 }
@@ -236,6 +237,7 @@ fn parse_config(text: &str, mut cfg: DeployConfig) -> Result<DeployConfig> {
     Ok(cfg)
 }
 
+#[cfg(any(test, feature = "desktop"))]
 fn quote(s: &str) -> String {
     let escaped = s.replace('\\', "\\\\").replace('"', "\\\"")
         .replace('\n', "\\n").replace('\r', "\\r").replace('\t', "\\t");
@@ -243,6 +245,7 @@ fn quote(s: &str) -> String {
 }
 
 /// Renders a clean, human-readable `deploy.toml` file for batch provisioning.
+#[cfg(any(test, feature = "desktop"))]
 pub fn render_deploy_toml(cfg: &DeployConfig) -> String {
     let mut out = String::new();
     out.push_str("# Remote Control batch deployment config (manual-only updates)\n");
@@ -304,9 +307,11 @@ pub fn export_config(cfg: &DeployConfig) -> Result<PathBuf> {
     Ok(path)
 }
 
+#[cfg(any(test, feature = "desktop"))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum DeployTarget { Windows, MacOs, LinuxDesktop, LinuxHeadless }
 
+#[cfg(any(test, feature = "desktop"))]
 impl DeployTarget {
     #[cfg(feature = "desktop")]
     pub fn current_host() -> Self {
@@ -318,6 +323,7 @@ impl DeployTarget {
 }
 
 // The payload is TOML data, never PowerShell source.
+#[cfg(any(test, feature = "desktop"))]
 fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -332,12 +338,14 @@ fn base64(bytes: &[u8]) -> String {
 }
 
 /// Render an explicit local CLI invocation; an export must never bootstrap the controller.
+#[cfg(any(test, feature = "desktop"))]
 pub fn render_powershell_command(cfg: &DeployConfig) -> String {
     let payload = base64(render_deploy_toml(cfg).as_bytes());
     // Piping the GUI-subsystem executable makes even an interactive PowerShell wait.
     format!(r#"& {{ $ErrorActionPreference = 'Stop'; $p = New-TemporaryFile; try {{ $acl = [Security.AccessControl.FileSecurity]::new(); $acl.SetAccessRuleProtection($true, $false); $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.WindowsIdentity]::GetCurrent().User, 'FullControl', 'Allow')); Set-Acl -LiteralPath $p.FullName -AclObject $acl; [IO.File]::WriteAllBytes($p.FullName, [Convert]::FromBase64String('{payload}')); & '.\remote-control.exe' deploy --config $p.FullName | Out-Host; if ($LASTEXITCODE -ne 0) {{ throw "Deployment failed ($LASTEXITCODE)" }} }} finally {{ Remove-Item -LiteralPath $p.FullName -Force }} }}"#)
 }
 
+#[cfg(any(test, feature = "desktop"))]
 pub fn render_posix_command(cfg: &DeployConfig, target: DeployTarget) -> String {
     let bin = if target == DeployTarget::MacOs { r#""/Applications/Remote Control.app/Contents/MacOS/remote-control""# } else { "remote-control" };
     let lines = render_deploy_toml(cfg).lines()
@@ -347,6 +355,7 @@ pub fn render_posix_command(cfg: &DeployConfig, target: DeployTarget) -> String 
     format!(r#"(f=$(mktemp "${{TMPDIR:-/tmp}}/rc.XXXXXX") && trap 'rm -f "$f"' EXIT && chmod 600 "$f" && printf '%s\n' {lines} > "$f" && {bin} deploy --config "$f")"#)
 }
 
+#[cfg(any(test, feature = "desktop"))]
 pub fn render_command(cfg: &DeployConfig, target: DeployTarget) -> String {
     match target {
         DeployTarget::Windows => render_powershell_command(cfg),

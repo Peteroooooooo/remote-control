@@ -125,7 +125,7 @@ impl HostArgs {
 }
 
 use crate::sessions::{SESSIONS, Window};
-pub use crate::sessions::{close_sessions, session_count, track};
+pub use crate::sessions::{close_sessions, session_count};
 
 pub(crate) fn peer_has_desktop(peer: &str) -> bool { SESSIONS.lock().unwrap().contains_window(peer, false) }
 pub(crate) fn any_desktop_active() -> bool {
