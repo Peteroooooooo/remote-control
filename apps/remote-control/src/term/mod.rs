@@ -29,12 +29,12 @@ pub use skill::{
 };
 pub use client::devices;
 pub use host::{ServeOutcome, serve};
-pub use protocol::{ALPN, DONE, END, ERROR, EXIT, OPEN, Open, ShellKind, WAITING, What, encode_hex_32, frame, read_frame, read_frame_io, write_frame, write_frame_io};
+pub use protocol::{ALPN, DONE, END, ERROR, EXIT, OPEN, Open, READY, ShellKind, WAITING, What, encode_hex_32, frame, read_frame, read_frame_io, write_frame, write_frame_io};
 #[cfg(test)]
 pub use cli::truncate_output;
 #[cfg(test)]
 pub use protocol::{
-    FLAG_DETACH, FLAG_ELEVATED, FLAG_SCRIPT_STDIN, Frame, INPUT_END, OUTPUT, READY, decode_hex_32, glob_match,
+    FLAG_DETACH, FLAG_ELEVATED, FLAG_SCRIPT_STDIN, Frame, INPUT_END, OUTPUT, decode_hex_32, glob_match,
     matches_exclude, recv_tree_limited, send_tree_filtered,
 };
 #[cfg(all(test, windows))]
@@ -62,14 +62,15 @@ mod tests {
 
     #[test]
     fn shell_kind_aliases() {
-        for (kind, wire, names) in [
-            (ShellKind::Pwsh, 0, &["pwsh", "powershell", "ps", "default", "zsh"][..]),
-            (ShellKind::Cmd, 1, &["cmd", "sh", " SH "][..]),
-            (ShellKind::Wsl, 2, &["wsl", "bash"][..]),
+        for (kind, wire, win_str, unix_str, names) in [
+            (ShellKind::Pwsh, 0, "pwsh", "default", &["pwsh", "powershell", "ps", "default", "zsh"][..]),
+            (ShellKind::Cmd, 1, "cmd", "sh", &["cmd", "sh", " SH "][..]),
+            (ShellKind::Wsl, 2, "wsl", "bash", &["wsl", "bash"][..]),
         ] {
             assert_eq!(kind.to_u8(), wire);
             assert_eq!(ShellKind::from_u8(wire).unwrap(), kind);
-            assert_eq!(kind.as_str(), names[0]);
+            let expected = if cfg!(windows) { win_str } else { unix_str };
+            assert_eq!(kind.as_str(), expected);
             for name in names {
                 assert_eq!(ShellKind::parse(name).unwrap(), kind, "{name}");
             }

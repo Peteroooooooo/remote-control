@@ -322,6 +322,10 @@ pub(super) fn spawn_ctrl_read(
                     log!("virtual display error: {message}");
                     window::set_vdisplay_error(message);
                 }
+                Msg::HostNotice { message } => {
+                    log!("host notice: {message}");
+                    window::show_host_notice(message);
+                }
                 Msg::VdisplayMemory(event) if !window::detached() => {
                     window::on_vdisplay_memory(event);
                 }

@@ -170,6 +170,7 @@ pub(super) struct ManagerInner {
     pub(super) config_path: PathBuf,
     pub(super) hw: Arc<dyn VdisplayHw>,
     pub(super) op_lock: Mutex<()>,
+    pub(super) driver_op_lock: Mutex<()>,
     pub(super) state: Mutex<State>,
     pub(super) on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pub(super) restore_cancelled: AtomicBool,
@@ -437,6 +438,7 @@ impl VirtualDisplayManager {
                 config_path,
                 hw,
                 op_lock: Mutex::new(()),
+                driver_op_lock: Mutex::new(()),
                 state: Mutex::new(State {
                     desired: DesiredTopology::default(),
                     live: HashMap::new(),
@@ -2399,7 +2401,15 @@ impl VirtualDisplayManager {
     }
 
     pub fn install_driver(&self) -> Result<()> {
-        let _op = self.inner.op_lock.lock().unwrap();
+        let _drv = self.inner.driver_op_lock.lock().unwrap();
+        if self.inner.hw.driver_probe() == DriverState::Installed {
+            let mut st = self.inner.state.lock().unwrap();
+            st.driver_override = None;
+            st.driver_probe_cache = Some((Instant::now(), DriverState::Installed));
+            drop(st);
+            self.notify();
+            return Ok(());
+        }
         self.inner.state.lock().unwrap().driver_override = Some(DriverState::Installing);
         self.notify();
         self.inner.hw.before_driver_write();
@@ -2421,6 +2431,7 @@ impl VirtualDisplayManager {
     }
 
     pub fn uninstall_driver(&self) -> Result<()> {
+        let _drv = self.inner.driver_op_lock.lock().unwrap();
         let _op = self.inner.op_lock.lock().unwrap();
         // Check administrator elevation BEFORE tearing down any virtual displays (R01-07).
         if !self.inner.hw.is_elevated() {

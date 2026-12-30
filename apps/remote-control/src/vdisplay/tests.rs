@@ -88,6 +88,7 @@ fn test_manager(displays: Vec<VirtualDisplayInfo>) -> VirtualDisplayManager {
             config_path: PathBuf::new(),
             hw: Arc::new(RealHw),
             op_lock: Mutex::new(()),
+            driver_op_lock: Mutex::new(()),
             state: Mutex::new(State {
                 desired: DesiredTopology {
                     physical_privacy: false,

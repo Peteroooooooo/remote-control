@@ -293,6 +293,8 @@ impl Node {
             remember_asking: None,
             hosting: None,
             active_terms: 0,
+            active_headless_terms: 0,
+            headless_terms: BTreeMap::new(),
             lobby_seen,
             lobby_window: None,
             closed_window: None,

@@ -328,6 +328,10 @@ pub async fn untrack(conn: &Connection, privacy: &crate::privacy::PrivacyControl
     if crate::sessions::remove(conn) { restore_idle_dpi(privacy.clone()).await; }
 }
 
+pub(crate) async fn untrack_slot(conn: &Connection, slot: usize, privacy: &crate::privacy::PrivacyController) {
+    if crate::sessions::remove_slot(conn, slot) { restore_idle_dpi(privacy.clone()).await; }
+}
+
 async fn restore_idle_dpi(privacy: crate::privacy::PrivacyController) {
     if let Err(e) = tokio::task::spawn_blocking(move || privacy.restore_dpi_if_idle()).await {
         log!("dpi: restore task failed: {e}");
@@ -2026,53 +2030,6 @@ async fn display_op_worker(
                     }
                 }
             }
-            Msg::VirtualDisplayDriverInstall if shared_services => {
-                let Some(vd) = vdisplay.cloned() else {
-                    let _ = wtx.send(Msg::VirtualDisplayDriverStatus {
-                        status: VDRIVER_FAILED,
-                        error: crate::i18n::tr("当前主机未启用虚拟屏管理", "Virtual display manager is unavailable on this host").into(),
-                    });
-                    continue;
-                };
-                let status = vd.clone();
-                let cur_state = tokio::task::spawn_blocking(move || status.driver_state(true)).await?;
-                match cur_state {
-                    DriverState::Installed => {
-                        let _ = wtx.send(driver_status_msg(DriverState::Installed));
-                    }
-                    DriverState::Installing => {
-                        let _ = wtx.send(driver_status_msg(DriverState::Installing));
-                    }
-                    DriverState::NotInstalled | DriverState::Failed(_) => {
-                        let _ = wtx.send(driver_status_msg(DriverState::Installing));
-                        let wtx_clone = wtx.clone();
-                        {
-                            let res = tokio::task::spawn_blocking(move || {
-                                let r = vd.install_driver();
-                                (r, vd.driver_state(true))
-                            })
-                            .await;
-                            match res {
-                                Ok((Ok(()), st)) => {
-                                    let _ = wtx_clone.send(driver_status_msg(st));
-                                }
-                                Ok((Err(e), _)) => {
-                                    let _ = wtx_clone.send(Msg::VirtualDisplayDriverStatus {
-                                        status: VDRIVER_FAILED,
-                                        error: format!("{e:#}"),
-                                    });
-                                }
-                                Err(e) => {
-                                    let _ = wtx_clone.send(Msg::VirtualDisplayDriverStatus {
-                                        status: VDRIVER_FAILED,
-                                        error: format!("install task failed: {e}"),
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-            }
             Msg::SetPrivacyScreen { on, prefer_physical } if shared_services => {
                 #[cfg(target_os = "macos")]
                 if on && !sh.monitors.pin_for_privacy(generation) {
@@ -2391,7 +2348,9 @@ async fn control_loop(
                     if let Some(gp) = &mut gamepad_host { gp.release_all(); }
                     input_generation = current;
                 }
-                if !matches!(cmd, InjectCmd::Unlock { .. }) && !touch_output.output.permits(generation) {
+                if touch_output.output.is_closed()
+                    || (!matches!(cmd, InjectCmd::Unlock { .. }) && !touch_output.output.permits(generation))
+                {
                     continue;
                 }
             }
@@ -2610,7 +2569,7 @@ async fn control_loop(
             continue;
         }
         if matches!(msg, Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. }
-            | Msg::VirtualDisplayDriverInstall | Msg::SetPrivacyScreen { .. } | Msg::SetMonitorDpi { .. }
+            | Msg::SetPrivacyScreen { .. } | Msg::SetMonitorDpi { .. }
             | Msg::SelectMonitor { .. })
             || (!cfg!(target_os = "macos") && matches!(msg, Msg::SendSas))
         {
@@ -2731,6 +2690,64 @@ async fn control_loop(
                 if shared_services && !read_only && matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
                     let _ = send_input(InjectCmd::Gamepad(g));
                 }
+            }
+            Msg::VirtualDisplayDriverInstall if shared_services => {
+                let Some(vd) = vdisplay.cloned() else {
+                    let _ = wtx.send(Msg::VirtualDisplayDriverStatus {
+                        status: VDRIVER_FAILED,
+                        error: crate::i18n::tr("当前主机未启用虚拟屏管理", "Virtual display manager is unavailable on this host").into(),
+                    });
+                    continue;
+                };
+                // Driver installation is host-wide and may outlive this session;
+                // never block display_op_worker or session teardown waiting on it.
+                let wtx_clone = wtx.clone();
+                tokio::spawn(async move {
+                    let status = vd.clone();
+                    let cur_state = match tokio::task::spawn_blocking(move || status.driver_state(true)).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = wtx_clone.send(Msg::VirtualDisplayDriverStatus {
+                                status: VDRIVER_FAILED,
+                                error: format!("driver probe failed: {e}"),
+                            });
+                            return;
+                        }
+                    };
+                    match cur_state {
+                        DriverState::Installed => {
+                            let _ = wtx_clone.send(driver_status_msg(DriverState::Installed));
+                        }
+                        DriverState::Installing => {
+                            let _ = wtx_clone.send(driver_status_msg(DriverState::Installing));
+                        }
+                        DriverState::NotInstalled | DriverState::Failed(_) => {
+                            let _ = wtx_clone.send(driver_status_msg(DriverState::Installing));
+                            let res = tokio::task::spawn_blocking(move || {
+                                let r = vd.install_driver();
+                                (r, vd.driver_state(true))
+                            })
+                            .await;
+                            match res {
+                                Ok((Ok(()), st)) => {
+                                    let _ = wtx_clone.send(driver_status_msg(st));
+                                }
+                                Ok((Err(e), _)) => {
+                                    let _ = wtx_clone.send(Msg::VirtualDisplayDriverStatus {
+                                        status: VDRIVER_FAILED,
+                                        error: format!("{e:#}"),
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = wtx_clone.send(Msg::VirtualDisplayDriverStatus {
+                                        status: VDRIVER_FAILED,
+                                        error: format!("install task failed: {e}"),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                });
             }
             Msg::GamepadDriverInstall if shared_services => {
                 gamepad_install_seen.store(true, Ordering::Release);
@@ -2959,7 +2976,8 @@ async fn control_loop(
                         rate.last_manual_at = Some(Instant::now());
                     }
                 }
-                let inj_tx = inj_tx.clone();
+                // Must not keep inj_thread alive across session teardown.
+                let inj_tx_weak = Arc::downgrade(&inj_tx);
                 let wtx = wtx.clone();
                 let sh = sh.clone();
                 tokio::spawn(async move {
@@ -2970,6 +2988,9 @@ async fn control_loop(
                         }
                     }
                     let _guard = InFlightGuard;
+                    if sh.output.is_closed() {
+                        return;
+                    }
                     let locked = tokio::task::spawn_blocking(crate::desktop::lock_screen_shown)
                         .await
                         .unwrap_or(false);
@@ -2978,14 +2999,23 @@ async fn control_loop(
                         let _ = wtx.send(Msg::UnlockResult { ok: true, reason: crate::proto::UNLOCK_NOT_LOCKED });
                         return;
                     }
+                    if sh.output.is_closed() {
+                        return;
+                    }
                     let _ = tokio::task::spawn_blocking(crate::power::wake_screen).await;
                     for attempt in 0..2 {
+                        if sh.output.is_closed() {
+                            return;
+                        }
                         // Always send SAS to dismiss the Windows 10/11 lock screen curtain and focus
                         // the PIN/password box even if the active desktop is already Winlogon.
                         let _ = tokio::task::spawn_blocking(crate::service::request_sas).await;
                         let deadline = Instant::now() + Duration::from_millis(2500);
                         let mut ready = false;
                         while Instant::now() < deadline {
+                            if sh.output.is_closed() {
+                                return;
+                            }
                             let (still_locked, winlogon) = tokio::task::spawn_blocking(|| {
                                 (crate::desktop::lock_screen_shown(), crate::desktop::is_winlogon_desktop())
                             })
@@ -3002,6 +3032,9 @@ async fn control_loop(
                             }
                             tokio::time::sleep(Duration::from_millis(100)).await;
                         }
+                        if sh.output.is_closed() {
+                            return;
+                        }
                         if !ready {
                             log!("remote unlock: Winlogon desktop did not appear within 2.5 s");
                             let _ = wtx.send(Msg::UnlockResult { ok: false, reason: crate::proto::UNLOCK_CURTAIN_TIMEOUT });
@@ -3011,11 +3044,17 @@ async fn control_loop(
                         // requested PIN/password box is shown and focused (switching away from
                         // Fingerprint / Face / mismatched tiles via Winlogon UIA if needed).
                         tokio::time::sleep(Duration::from_millis(600)).await;
+                        if sh.output.is_closed() {
+                            return;
+                        }
                         let prep = tokio::task::spawn_blocking(move || {
                             crate::winlogon_ui::prepare_credential_input(is_pin)
                         })
                         .await
                         .unwrap_or(crate::winlogon_ui::PrepareOutcome::Fallback);
+                        if sh.output.is_closed() {
+                            return;
+                        }
                         if prep == crate::winlogon_ui::PrepareOutcome::NotWinlogon {
                             if !tokio::task::spawn_blocking(crate::desktop::lock_screen_shown)
                                 .await
@@ -3032,9 +3071,15 @@ async fn control_loop(
                         }
                         break;
                     }
+                    if sh.output.is_closed() {
+                        return;
+                    }
                     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
                     let cur_gen = sh.output.generation();
-                    if inj_tx.send((cur_gen, None, InjectCmd::Unlock { secret, is_pin, reply: reply_tx })).is_err() {
+                    let sent = inj_tx_weak.upgrade().is_some_and(|tx| {
+                        tx.send((cur_gen, None, InjectCmd::Unlock { secret, is_pin, reply: reply_tx })).is_ok()
+                    });
+                    if !sent {
                         let _ = wtx.send(Msg::UnlockResult { ok: false, reason: crate::proto::UNLOCK_DISABLED });
                         return;
                     }
@@ -3059,7 +3104,13 @@ async fn control_loop(
                     let verify_deadline = Instant::now() + Duration::from_millis(3500);
                     let mut unlocked = false;
                     while Instant::now() < verify_deadline {
+                        if sh.output.is_closed() {
+                            return;
+                        }
                         tokio::time::sleep(Duration::from_millis(150)).await;
+                        if sh.output.is_closed() {
+                            return;
+                        }
                         if !tokio::task::spawn_blocking(crate::desktop::lock_screen_shown)
                             .await
                             .unwrap_or(true)

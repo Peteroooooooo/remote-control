@@ -345,7 +345,7 @@ fn run_input(
                 if let Some(message) = apply(&mut controls, &msg, size.0, size.1, &mut guard)?
                     && Instant::now() >= next_notice
                 {
-                    let _ = response.try_send(Msg::VirtualDisplayError { message });
+                    let _ = response.try_send(Msg::HostNotice { message });
                     next_notice = Instant::now() + Duration::from_secs(1);
                 }
             }

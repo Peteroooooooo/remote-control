@@ -50,7 +50,7 @@ impl Peer {
     }
 
     async fn rejection(&mut self, expected: &str) -> Result<()> {
-        let Msg::VirtualDisplayError { message } = self.next().await? else { panic!("missing rejection") };
+        let Msg::HostNotice { message } = self.next().await? else { panic!("missing rejection") };
         assert_eq!(message, expected);
         assert!(self.writes.is_empty(), "rejected copy reached the clipboard");
         Ok(())
@@ -69,7 +69,7 @@ impl Peer {
 }
 
 async fn session_test(display: Display, scenario: impl AsyncFnOnce(&mut Peer) -> Result<()>) -> Result<()> {
-    let (host, _peer, local, remote) = test_pair(Default::default(), Default::default()).await?;
+    let (_host, _peer, local, remote) = test_pair(Default::default(), Default::default()).await?;
     tokio::time::timeout(Duration::from_secs(20), async {
         let (mut send, recv) = remote.open_bi().await?;
         // QUIC makes a stream visible to its receiver only after the first write.

@@ -208,6 +208,18 @@ pub fn remove(conn: &Connection) -> bool {
     registry.count() == 0
 }
 
+pub(crate) fn remove_slot(conn: &Connection, slot: usize) -> bool {
+    let mut registry = SESSIONS.lock().unwrap();
+    if let Some(i) = registry
+        .entries
+        .iter()
+        .position(|e| e.conn.stable_id() == conn.stable_id() && e.desktop.is_none() && e.slot == slot)
+    {
+        registry.entries.swap_remove(i);
+    }
+    registry.count() == 0
+}
+
 #[cfg(all(test, win_mac_desktop))]
 pub(crate) async fn window_links(n: usize) -> (iroh::Endpoint, iroh::Endpoint, Vec<(Connection, Connection)>) {
     use iroh::{Endpoint, EndpointAddr, RelayMode, endpoint::presets::Minimal};

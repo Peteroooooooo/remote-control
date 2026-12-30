@@ -12,6 +12,18 @@ use crate::{
     net, node,
 };
 
+/// One request to the running node, returning `Ok(None)` when no local node is reachable.
+fn try_ask(req: &str) -> Result<Option<String>> {
+    let Ok(a) = node::call(req) else {
+        return Ok(None);
+    };
+    match a.split_once('\t') {
+        Some(("ok", rest)) => Ok(Some(rest.to_string())),
+        Some((_, e)) => bail!("{e}"),
+        None => bail!("unexpected answer {a:?}"),
+    }
+}
+
 /// One request to the running node; its answer without the `ok`.
 fn ask(req: &str) -> Result<String> {
     #[cfg(not(win_mac_desktop))]
@@ -43,22 +55,35 @@ fn ask(req: &str) -> Result<String> {
     }
 }
 
-/// A device the lobby shows: (id, name, status).
-pub fn devices() -> Result<Vec<(iroh::EndpointId, String, String)>> {
-    let snap = ask("peek")?;
-    Ok(snap
-        .lines()
+fn parse_devices_snap(snap: &str) -> Vec<(iroh::EndpointId, String, String)> {
+    snap.lines()
         .filter_map(|l| {
             let f: Vec<&str> = l.split('\t').collect();
             (f.first() == Some(&"dev") && f.len() >= 10).then(|| (f[1].parse().ok(), f[9].to_string(), f[5].to_string()))
         })
         .filter_map(|(id, name, status)| Some((id?, name, status)))
-        .collect())
+        .collect()
+}
+
+/// A device the lobby shows: (id, name, status).
+pub fn devices() -> Result<Vec<(iroh::EndpointId, String, String)>> {
+    let snap = ask("peek")?;
+    Ok(parse_devices_snap(&snap))
 }
 
 /// The device `query` names: its id or the start of it, or its name (whole, else a unique part).
+/// Falls back to the local on-disk device book when no lobby/service node is running.
 pub fn find(query: &str) -> Result<(iroh::EndpointId, String)> {
-    let all = devices()?;
+    let all = match try_ask("peek")? {
+        Some(snap) => parse_devices_snap(&snap),
+        None => {
+            let key = net::default_key_path();
+            crate::store::Store::load(&crate::store::devices_path(&key))?
+                .listed()
+                .map(|d| (d.id, d.name.clone(), "offline".to_string()))
+                .collect()
+        }
+    };
     let q = query.trim().to_lowercase();
     if let Ok(id) = q.parse::<iroh::EndpointId>()
         && !all.iter().any(|d| d.0 == id)
@@ -291,23 +316,49 @@ fn bye_on_console_exit(conn: &Connection, ep: &iroh::Endpoint) {
 }
 
 /// Connects to `id` with a session key of its own (and the node's proof for it), as a session window does, and opens `open`.
+/// When no local lobby/service node is running, loads `device.key`, `devices.txt` and `settings.txt`
+/// directly from disk for a standalone outbound cold dial.
 pub async fn connect(id: iroh::EndpointId, mut open: Open) -> Result<Session> {
     use std::time::Duration;
-    let dial = ask(&format!("dial\t{id}"))?;
-    let f: Vec<&str> = dial.split('\t').collect();
-    let list = |i: usize| -> Vec<&str> { f.get(i).map_or(Vec::new(), |s| s.split(',').filter(|x| !x.is_empty()).collect()) };
-    let mut addrs: Vec<std::net::SocketAddr> = list(0).iter().filter_map(|a| a.parse().ok()).collect();
+    let key = iroh::SecretKey::generate();
+    let (mut addrs, via, own, public, proof) = if let Some(dial) = try_ask(&format!("dial\t{id}"))? {
+        let f: Vec<&str> = dial.split('\t').collect();
+        let list = |i: usize| -> Vec<&str> { f.get(i).map_or(Vec::new(), |s| s.split(',').filter(|x| !x.is_empty()).collect()) };
+        let addrs: Vec<std::net::SocketAddr> = list(0).iter().filter_map(|a| a.parse().ok()).collect();
+        let via: Vec<iroh::RelayUrl> = list(1).iter().filter_map(|a| a.parse().ok()).collect();
+        let own: Vec<iroh::RelayUrl> = list(2).iter().filter_map(|a| a.parse().ok()).collect();
+        let public = f.get(3) != Some(&"0");
+        let proof = ask(&format!("proof\t{}", key.public()))?;
+        (addrs, via, own, public, proof)
+    } else {
+        let key_path = net::default_key_path();
+        anyhow::ensure!(
+            key_path.exists(),
+            "device key not found at {} — launch remote-control once to initialize this device",
+            key_path.display()
+        );
+        let secret = net::load_key(&key_path)?;
+        let store = crate::store::Store::load(&crate::store::devices_path(&key_path))?;
+        let settings = crate::store::Settings::load(&crate::store::settings_path(&key_path));
+        let (addrs, via) = match store.get(&id) {
+            Some(d) => (d.addrs.clone(), d.relays.clone()),
+            None => (Vec::new(), Vec::new()),
+        };
+        let own: Vec<iroh::RelayUrl> = settings
+            .active_relays()
+            .into_iter()
+            .filter_map(|g| g.into_iter().next())
+            .collect();
+        let public = settings.public_relays;
+        let proof = crate::ident::issue(&secret, key.public());
+        (addrs, via, own, public, proof)
+    };
     // For tests: a direct address the node does not know.
     if let Ok(a) = std::env::var("RC_TEST_ADDR")
         && let Ok(a) = a.parse()
     {
         addrs.insert(0, a);
     }
-    let via: Vec<iroh::RelayUrl> = list(1).iter().filter_map(|a| a.parse().ok()).collect();
-    let own: Vec<iroh::RelayUrl> = list(2).iter().filter_map(|a| a.parse().ok()).collect();
-    let public = f.get(3) != Some(&"0");
-    let key = iroh::SecretKey::generate();
-    let proof = ask(&format!("proof\t{}", key.public()))?;
     let relays = net::Relays { own: own.clone(), public, theirs: via.clone(), token: Some(proof.clone()), keep: false };
     let ep = net::viewer_endpoint(key, &relays, net::SessionRoute::default(), None).await?;
     let mut via = via;

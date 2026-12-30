@@ -6,7 +6,7 @@ use std::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, bail, ensure};
@@ -384,7 +384,7 @@ impl InputReceiver {
 static ACTIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 // Host-wide guard: at most one failed auto-unlock attempt per lock cycle across reconnects.
 static AUTO_ATTEMPTED_WHILE_LOCKED: AtomicBool = AtomicBool::new(false);
-pub use sessions::{close_sessions, remove, session_count, track};
+pub use sessions::{close_sessions, session_count};
 
 pub struct Hello {
     pub private_grant: Option<String>,
@@ -432,7 +432,11 @@ struct Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        *FILE_CONTROL.lock().unwrap() = None;
+        let mut fc = FILE_CONTROL.lock().unwrap();
+        if fc.as_ref().is_some_and(|(id, _, _)| *id == self.conn.stable_id()) {
+            *fc = None;
+        }
+        drop(fc);
         self.stopped.store(true, Ordering::Release);
         self.files.lock().unwrap().revoke();
         self.output.block();
@@ -623,7 +627,7 @@ pub async fn session(
     }
     if !hello.vdisplay.read_only && !can_control {
         send.write_all(
-            &Msg::VirtualDisplayError {
+            &Msg::HostNotice {
                 message: "View only: this desktop does not grant keyboard and pointer control."
                     .into(),
             }
@@ -739,7 +743,7 @@ impl InputGate {
     }
 
     pub fn reject(&self, message: String) {
-        let _ = self.response.try_send(Msg::VirtualDisplayError { message });
+        let _ = self.response.try_send(Msg::HostNotice { message });
     }
 }
 
@@ -1053,7 +1057,7 @@ async fn run_media(
 #[allow(clippy::too_many_arguments)]
 async fn stream(
     lease: &Lease,
-    mut send: SendStream,
+    send: SendStream,
     recv: RecvStream,
     quality: Quality,
     caps: u8,
@@ -1371,14 +1375,40 @@ impl Channels {
     }
 }
 
+struct InputAgeState {
+    epoch: Instant,
+    guard: crate::input_guard::InputGuard,
+    verdict: crate::input_guard::InputVerdict,
+}
+
+impl InputAgeState {
+    fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+            guard: crate::input_guard::InputGuard::new(),
+            verdict: crate::input_guard::InputVerdict::Accept,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.guard = crate::input_guard::InputGuard::new();
+        self.verdict = crate::input_guard::InputVerdict::Accept;
+    }
+
+    fn accepted(&self) -> bool {
+        matches!(self.verdict, crate::input_guard::InputVerdict::Accept)
+    }
+}
+
 async fn receive(
     mut recv: RecvStream,
     access: &Access,
     ch: &Channels,
     tx: &VideoTx,
 ) -> Result<()> {
+    let mut age = InputAgeState::new();
     loop {
-        handle(read_msg(&mut recv).await?, access, ch, tx).await?;
+        handle_with_guard(read_msg(&mut recv).await?, access, ch, tx, &mut age).await?;
     }
 }
 
@@ -1389,17 +1419,39 @@ fn normalize_ime_up(msg: Msg) -> Msg {
     }
 }
 
+#[cfg(test)]
 async fn handle(
     msg: Msg,
     access: &Access,
     ch: &Channels,
     tx: &VideoTx,
 ) -> Result<()> {
+    let mut age = InputAgeState::new();
+    handle_with_guard(msg, access, ch, tx, &mut age).await
+}
+
+async fn handle_with_guard(
+    msg: Msg,
+    access: &Access,
+    ch: &Channels,
+    tx: &VideoTx,
+    age: &mut InputAgeState,
+) -> Result<()> {
     let msg = normalize_ime_up(msg);
     let generation = ch.output.generation();
     let active = !tx.is_paused() && ch.permitted(generation);
     match msg {
         Msg::Ping { t_us } => ch.response.send(Msg::Pong { t_us }).await?,
+        Msg::InputTick { ms } => {
+            let recv_ms = age.epoch.elapsed().as_millis() as u64;
+            age.verdict = age.guard.check(ms, recv_ms);
+            if matches!(age.verdict, crate::input_guard::InputVerdict::Drop { release_all: true }) {
+                crate::log!("stale input (>2 s late): dropping buffered events and releasing held keys");
+                if active {
+                    ch.input.push_release_all();
+                }
+            }
+        }
         Msg::NeedKey { epoch } => {
             tx.on_need_key(epoch);
             if ch.key.load(Ordering::Acquire) {
@@ -1422,10 +1474,12 @@ async fn handle(
                 s.throttle_fps = cap;
                 true
             });
-            {
+            let was_away = {
                 let mut epoch = ch.gate.files.lock().unwrap();
-                if ch.away.swap(away, Ordering::AcqRel) != away { epoch.revoke(); }
-            }
+                let prev = ch.away.swap(away, Ordering::AcqRel);
+                if prev != away { epoch.revoke(); }
+                prev
+            };
             tx.paused.store(away || !ch.output.permits(generation), Ordering::Release);
             if away {
                 ch.audio.send_modify(|cfg| cfg.enabled = false);
@@ -1433,6 +1487,9 @@ async fn handle(
                     ch.input.push_release_all();
                 }
             } else {
+                if was_away {
+                    age.reset();
+                }
                 ch.key.store(true, Ordering::Release);
                 ch.key_wake.notify_one();
                 if ch.gate.enabled() && ch.audio_wanted.load(Ordering::Acquire) {
@@ -1543,10 +1600,12 @@ async fn handle(
             }
         }
         Msg::TextInput { ref text } if !printable(text) => {
-            ch.gate.reject(
-                "Linux text input only accepts printable ASCII; the entire text was rejected."
-                    .into(),
-            );
+            if age.accepted() {
+                ch.gate.reject(
+                    "Linux text input only accepts printable ASCII; the entire text was rejected."
+                        .into(),
+                );
+            }
         }
         Msg::Unlock { mut secret, auto, .. } => {
             if !ch.allow_lock_wait || !ch.gate.enabled() {
@@ -1586,7 +1645,7 @@ async fn handle(
                 });
             }
         }
-        Msg::LockKeys { .. } if active && matches!(access.display, Display::X11) => {
+        Msg::LockKeys { .. } if active && age.accepted() && matches!(access.display, Display::X11) => {
             ch.input.send_event(generation, msg, |g| ch.permitted(g)).await?
         }
         Msg::MouseMove { .. }
@@ -1596,9 +1655,11 @@ async fn handle(
         | Msg::Magnify { .. }
         | Msg::Key { .. }
         | Msg::TextInput { .. }
-        | Msg::ReleaseAll
-            if active =>
+            if active && age.accepted() =>
         {
+            ch.input.send_event(generation, msg, |g| ch.permitted(g)).await?
+        }
+        Msg::ReleaseAll if active => {
             ch.input.send_event(generation, msg, |g| ch.permitted(g)).await?
         }
         _ => {}

@@ -1448,7 +1448,7 @@ mod tests {
             assert!(job.input.is_empty() && ack.try_recv().is_ok());
             assert!(clip.is_closed() && out.is_closed());
             assert!(!job.frames.frames.is_closed() && !job.stopped.load(Ordering::Acquire));
-            assert!(matches!(notices.try_recv(), Ok(Msg::VirtualDisplayError { message }) if message.starts_with("View only:")));
+            assert!(matches!(notices.try_recv(), Ok(Msg::HostNotice { message }) if message.starts_with("View only:")));
         }
     }
 
@@ -1458,7 +1458,7 @@ mod tests {
         let (response, mut notices) = tokio::sync::mpsc::channel(1);
         let gate = InputGate::new(true, response);
         assert!(events(&gate, &Msg::MouseButton { button: 9, down: true }, 10, 10).is_empty());
-        assert!(matches!(notices.try_recv(), Ok(Msg::VirtualDisplayError { .. })));
+        assert!(matches!(notices.try_recv(), Ok(Msg::HostNotice { .. })));
         assert_eq!(events(&gate, &Msg::ReleaseAll, 10, 10), [Event::ReleaseAll]);
     }
 }

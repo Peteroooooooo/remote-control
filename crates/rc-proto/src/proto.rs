@@ -899,6 +899,8 @@ pub enum Msg {
     SetCodec { hevc: bool, yuv444: bool, epoch: u32 },
     /// Viewer -> host: open the host's configured or default file-transfer directory in its file manager.
     OpenFileTransferDir,
+    /// Host -> viewer: informational or rejection notice unrelated to virtual display operations.
+    HostNotice { message: String },
 }
 
 pub const UNLOCK_OK: u8 = 0;
@@ -1271,6 +1273,7 @@ impl Msg {
             Msg::ImeTarget { .. } => 101,
             Msg::ImeProbe { .. } => 102,
             Msg::OpenFileTransferDir => 103,
+            Msg::HostNotice { .. } => 104,
         }
     }
 
@@ -1506,7 +1509,7 @@ impl Msg {
             Msg::SetMonitorDpi { monitor_id, dpi_percent } => {
                 w.str(monitor_id).u16(*dpi_percent);
             }
-            Msg::VirtualDisplayError { message } => {
+            Msg::VirtualDisplayError { message } | Msg::HostNotice { message } => {
                 w.long_str(message);
             }
             Msg::VdisplayMemory(event) => match event {
@@ -1877,6 +1880,7 @@ impl Msg {
                 msg
             }
             103 => Msg::OpenFileTransferDir,
+            104 => Msg::HostNotice { message: r.long_str()? },
             t => bail!("unknown message type {t}"),
         })
     }
@@ -2216,6 +2220,7 @@ mod tests {
             Msg::GamepadDriverStatus { status: GDRIVER_INSTALLED, error: String::new() },
             Msg::GamepadDriverStatus { status: GDRIVER_FAILED, error: "ViGEmBus missing".into() },
             Msg::OpenFileTransferDir,
+            Msg::HostNotice { message: "View only: no control".into() },
         ];
         for m in all {
             let e = m.encode();
