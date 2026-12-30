@@ -758,6 +758,8 @@ struct SessionView: View {
             withAnimation(keyBarEnterAnimation) {
                 keyBarOpen = true
             }
+            model.setDirectIme(true)
+            keyBarSystemKeyboard = model.directIme
         }
     }
 
