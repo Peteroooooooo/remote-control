@@ -677,20 +677,23 @@ fn draw_ghost_screen_chip(
     draw_screen_chip_content(c, p, r, is_virtual, short_number, rgb(p.pal.text2), 0.85 * alpha);
 }
 
-fn strip_width(c: &Canvas, px: &dyn Fn(i32) -> i32, f: HFONT, strip: &TabStrip) -> i32 {
-    px(36) + strip.tabs.iter().map(|tab| group_width(c, px, f, tab) + px(4)).sum::<i32>()
+const TAB_Y_INSET: i32 = 4;
+
+fn strip_width(c: &Canvas, px: &dyn Fn(i32) -> i32, f: HFONT, strip: &TabStrip, floating: bool) -> i32 {
+    // The floating reservation includes the gap between the add button and the controls.
+    let ends = if floating { px(TAB_Y_INSET) + px(30) + px(6) } else { px(36) };
+    ends + strip.tabs.iter().map(|tab| group_width(c, px, f, tab) + px(4)).sum::<i32>()
 }
 
 // Both the caption and floating bar use the same device groups. Only the
 // device owns close/drag actions. Screens are targets inside the group.
 fn draw_groups(
-    c: &Canvas, p: &Paint, strip: &TabStrip, right: i32, h: i32,
+    c: &Canvas, p: &Paint, strip: &TabStrip, x0: i32, right: i32, h: i32,
     viewport: &mut TabViewport, drag: Option<&TabDragState>, merge_anim: Option<&MergePreviewAnim>,
 ) -> TabRow {
     let px = p.px;
     let pal = p.pal;
     let gap = px(4);
-    let x0 = px(6);
     let mut row = TabRow::default();
     let space = right - x0;
     if space < px(64) || strip.tabs.is_empty() { return row; }
@@ -722,7 +725,7 @@ fn draw_groups(
         }
     }
     let cy = h / 2;
-    let top = px(4);
+    let top = px(TAB_Y_INSET);
     let bottom = h - top;
     let glass = c.is_glass();
     let light = theme::viewer_light();
@@ -981,7 +984,7 @@ pub(super) fn draw_tabbed_caption(
     let detached_badge = strip.is_none().then(window::detached_caption_badge).flatten();
     let name = (strip.is_none() && detached_badge.is_none()).then(window::name).unwrap_or_default();
     let wanted = if let Some(s) = strip {
-        strip_width(c, px, f, s)
+        strip_width(c, px, f, s, false)
     } else if let Some((base, _, num)) = &detached_badge {
         let prefix = if base.is_empty() { String::new() } else { format!("{base} · ") };
         c.text_width(&prefix, f) + px(13) + px(3) + c.text_width(num, f) + px(24)
@@ -1008,7 +1011,7 @@ pub(super) fn draw_tabbed_caption(
     let tabs_right = (dx - gap).max((dx - px(5)).min(px(200)));
     let mut row = if let Some(strip) = strip {
         let mut viewport = with(|st| std::mem::take(&mut st.tab_viewport)).unwrap_or_default();
-        let mut row = draw_groups(c, &paint, strip, tabs_right, h, &mut viewport, drag.as_ref(), merge_anim.as_ref());
+        let mut row = draw_groups(c, &paint, strip, px(6), tabs_right, h, &mut viewport, drag.as_ref(), merge_anim.as_ref());
         with(|st| {
             st.tab_viewport = viewport;
             st.screen_keys = std::mem::take(&mut row.keys);
@@ -1947,13 +1950,13 @@ fn plan_sync(st: &mut State, release_capture: &mut Option<HWND>) -> Option<SyncP
         let strip = floating_strip();
         let tabs_w = strip.as_ref().map_or(0, |strip| {
             let dc = MeasureDc::ensure(st, &px, IN_BAR.font);
-            strip_width(&dc.canvas, &px, dc.bar, strip) + px(6)
+            strip_width(&dc.canvas, &px, dc.bar, strip, true)
         });
-        let controls = layout(&px, &IN_BAR, ctrl_h, px(5), m.badge_w, m.note_w, &look);
-        let desired = tabs_w + controls.right + px(if controls.note.is_some() { 12 } else { 6 });
+        let controls = layout(&px, &IN_BAR, ctrl_h, 0, m.badge_w, m.note_w, &look);
+        let desired = tabs_w.max(px(5)) + controls.right + px(if controls.note.is_some() { 12 } else { 6 });
         let bar_w = desired.min((client_w - px(24)).max(px(64)));
         let h = ctrl_h;
-        let lay = floating_controls(&px, &m, &look, bar_w, strip.is_some());
+        let lay = floating_controls(&px, &m, &look, bar_w, tabs_w);
         let bar_l = anchored_left(origin.x, client_w, bar_w, st.tab_x_ratio, px(12));
         let e = eased(st.t);
         let off = ((1.0 - e) * (fy + h + px(14)) as f32).round() as i32;
@@ -2655,13 +2658,40 @@ fn sync_file_drop(owner: HWND, pop_hwnd: HWND, files_menu: bool) {
     }
 }
 
-fn floating_controls(px: &dyn Fn(i32) -> i32, m: &Measured, look: &Look, width: i32, tabs: bool) -> Layout {
+fn floating_controls(px: &dyn Fn(i32) -> i32, m: &Measured, look: &Look, width: i32, tabs_w: i32) -> Layout {
     let mut lay = layout(px, &IN_BAR, px(BAR_H), 0, m.badge_w, m.note_w, look);
     let pad = px(if lay.note.is_some() { 12 } else { 6 });
-    let reserve = if tabs { (width / 2).min(px(180)) } else { 0 };
-    lay.fit(px, width - reserve - px(5) - pad);
+    let reserve = tabs_w.min(width / 2).min(px(180));
+    lay.fit(px, width - reserve.max(px(5)) - pad);
     lay.shift((width - lay.right - pad).max(px(5)));
     lay
+}
+
+#[test]
+fn floating_badge_folds_only_when_a_short_single_tab_leaves_too_little_room() {
+    let px = |x| x;
+    let id = crate::tabs::SessionId(1);
+    let strip = TabStrip { active: id, tabs: vec![TabItem { id, title: "A".into(), screens: vec![] }] };
+    let mut c = Canvas::offscreen(1, 1, rgb(PAL_DARK.bar_bg));
+    let font = c.font(px(IN_BAR.font), false);
+    let tabs_w = strip_width(&c, &px, font, &strip, true);
+    assert!(tabs_w < px(180));
+
+    let mut look = super::tests::test_look();
+    look.full = true;
+    let m = Measured { badge_w: stable_badge_width(&c, &look.badge, font), note_w: 0, tip_w: 0, key_w: 0, value_w: 0 };
+    let all = layout(&px, &IN_BAR, px(BAR_H), 0, m.badge_w, m.note_w, &look);
+    let width = tabs_w + all.right + px(6);
+    let exact = floating_controls(&px, &m, &look, width, tabs_w);
+    assert_eq!(exact.parts[0].0, Part::Badge);
+    assert_eq!(exact.parts[0].1.left, tabs_w);
+    assert_eq!(exact.parts.len(), all.parts.len());
+    assert!(exact.seps.is_empty());
+
+    let narrow = floating_controls(&px, &m, &look, width - px(1), tabs_w);
+    assert_eq!(narrow.parts[0].0, Part::Monitor);
+    assert_eq!(narrow.parts.len(), all.parts.len() - 1);
+    assert_eq!(narrow.right, width - px(1) - px(6));
 }
 
 fn paint_bar_contents(c: &Canvas, st: &mut State, look: &Look, pal: &Pal) {
@@ -2669,11 +2699,13 @@ fn paint_bar_contents(c: &Canvas, st: &mut State, look: &Look, pal: &Pal) {
     let pf = |v: f32| v * px(96) as f32 / 96.0;
     let m = measure(st, &px, &IN_BAR, look, None);
     let strip = floating_strip();
-    let lay = floating_controls(&px, &m, look, c.size.right, strip.is_some());
+    let font = MeasureDc::ensure(st, &px, IN_BAR.font).bar;
+    let tabs_w = strip.as_ref().map_or(0, |strip| strip_width(c, &px, font, strip, true));
+    let lay = floating_controls(&px, &m, look, c.size.right, tabs_w);
     let paint = Paint {
         px: &px,
         pf: &pf,
-        font: MeasureDc::ensure(st, &px, IN_BAR.font).bar,
+        font,
         hover: st.hover.map(|h| h.0),
         pressed: st.pressed,
         stats: st.stats,
@@ -2688,7 +2720,7 @@ fn paint_bar_contents(c: &Canvas, st: &mut State, look: &Look, pal: &Pal) {
     let h = px(BAR_H);
     let row = if let Some(strip) = strip {
         let right = lay.parts.first().map_or(0, |(_, r)| r.left) - px(6);
-        draw_groups(c, &paint, &strip, right, h, &mut st.tab_viewport, st.tab_drag.as_ref(), st.merge_anim.as_ref())
+        draw_groups(c, &paint, &strip, px(TAB_Y_INSET), right, h, &mut st.tab_viewport, st.tab_drag.as_ref(), st.merge_anim.as_ref())
     } else { TabRow::default() };
     st.bar_hits = row.hits;
     st.tab_slots = row.slots;
