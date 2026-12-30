@@ -1149,7 +1149,15 @@ impl Canvas {
         outline: Option<(COLORREF, f32, i32)>,
     ) {
         let [x, y, r] = [cx, cy, radius].map(|v| v as f32);
-        self.shape_alpha([x - r, y - r, x + r + 1.0, y + r + 1.0], r + 0.5, fill, outline);
+        self.circle_alpha_at(x + 0.5, y + 0.5, r + 0.5, fill, outline);
+    }
+
+    /// Circle centered on geometric coordinates (including half-pixel centers).
+    pub fn circle_alpha_at(
+        &self, x: f32, y: f32, r: f32,
+        fill: Option<(COLORREF, f32)>, outline: Option<(COLORREF, f32, i32)>,
+    ) {
+        self.shape_alpha([x - r, y - r, x + r, y + r], r, fill, outline);
     }
 
     /// A smooth line `width` pixels wide with round ends, through the points

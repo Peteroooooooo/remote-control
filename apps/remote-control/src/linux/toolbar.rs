@@ -31,16 +31,15 @@ use crate::{
     window,
 };
 
-/// Windowed custom title bar height in logical points (matches Windows `CAPTION = 34`).
-pub(crate) const CAPTION_H: f32 = 34.0;
+/// Windowed custom title bar height in logical points.
+pub(crate) const CAPTION_H: f32 = 36.0;
 pub(crate) const CAP_BTN_W: f32 = 46.0;
 const ICON_W: f32 = 30.0;
-const ICON_H_WIN: f32 = 26.0;
-const ICON_H_FULL: f32 = 28.0;
-const BADGE_H_WIN: f32 = 24.0;
-const BADGE_H_FULL: f32 = 28.0;
+const ICON_H: f32 = 26.0;
+const BADGE_H_WIN: f32 = 26.0;
+const BADGE_H_FULL: f32 = 26.0;
 const CHIP_H: f32 = 26.0;
-const BAR_H: f32 = 38.0;
+const BAR_H: f32 = 36.0;
 const BAR_FLOAT_Y: f32 = 10.0;
 const BAR_TAB_W: f32 = 56.0;
 const BAR_TAB_H: f32 = 4.0;
@@ -437,7 +436,7 @@ struct TabGroup {
 fn tab_groups(p: &egui::Painter) -> Vec<TabGroup> {
     let measure = |s: &str, size| p.layout_no_wrap(s.to_owned(), FontId::proportional(size), Color32::WHITE).size().x.ceil();
     window::session_tabs().into_iter().map(|tab| {
-        let name_w = 18.0 + measure(&tab.title, 13.0).clamp(32.0, 130.0);
+        let name_w = 10.0 + measure(&tab.title, 13.0).clamp(16.0, 130.0) + 4.0;
         let chip_widths: Vec<_> = tab.chips.iter().map(|c| measure(&c.label, 12.0) + 12.0).collect();
         let width = name_w + chip_widths.iter().sum::<f32>() + 26.0;
         TabGroup { tab, name_w, chip_widths, width }
@@ -541,7 +540,7 @@ impl SessionTabs {
                 p.rect_filled(tab, tab_r, pal.hover_for(on_glass));
             }
             let title_fg = if is_active { pal.text } else if tab_hot { pal.text2 } else { pal.text3 };
-            let label = single_line(p, &g.tab.title, FontId::proportional(13.0), title_fg, g.name_w - 15.0);
+            let label = single_line(p, &g.tab.title, FontId::proportional(13.0), title_fg, g.name_w - 14.0);
             p.galley(Pos2::new(hit.left() + 10.0, hit.center().y - label.size().y * 0.5), label, title_fg);
             let mut chip_x = hit.right();
             for (i, (chip, &width)) in g.tab.chips.iter().zip(&g.chip_widths).enumerate() {
@@ -575,12 +574,12 @@ impl SessionTabs {
                     window::select_tab_display(id, chip.index, &chip.display_id);
                 }
             }
+            let close_center = Pos2::new(tab.right() - 13.0, tab.center().y);
             if cross.hovered() {
-                let close_r = CornerRadius::same((close.height().min(close.width()) * 0.5).round() as u8);
-                p.rect_filled(close, close_r, pal.chip_hover_for(on_glass));
+                p.circle_filled(close_center, 9.0, pal.chip_hover_for(on_glass));
             }
             let close_fg = if cross.hovered() { pal.text } else if is_active || tab_hot { pal.text2 } else { pal.text3 };
-            p.text(close.center(), Align2::CENTER_CENTER, "×", FontId::proportional(16.0), close_fg);
+            p.text(close_center, Align2::CENTER_CENTER, "×", FontId::proportional(16.0), close_fg);
             if cross.clicked() || cross.middle_clicked() || body.middle_clicked() {
                 window::tab_action(TabAction::Close(id));
             } else if body.clicked() && id != active {
@@ -1077,8 +1076,8 @@ impl ToolbarUi {
                 }
 
                 let pin_rect = pin.map(|pinned| {
-                    let r = Rect::from_min_size(Pos2::new(left_end + 2.0, bar.center().y - ICON_H_WIN * 0.5),
-                        vec2(ICON_W, ICON_H_WIN));
+                    let r = Rect::from_min_size(Pos2::new(left_end + 2.0, bar.center().y - ICON_H * 0.5),
+                        vec2(ICON_W, ICON_H));
                     (pinned, r)
                 });
                 let drag_start = if groups.is_empty() { bar.left() } else { left_end };
@@ -1451,36 +1450,36 @@ impl ToolbarUi {
             } else {
                 tint
             };
-            (Some(fill), tfg)
+            (fill, tfg)
         } else {
             let fill = if down {
-                Some(pal.down_for(on_glass))
+                pal.down_for(on_glass)
             } else if hot {
-                Some(pal.hover_for(on_glass))
+                pal.hover_for(on_glass)
             } else if active {
-                Some(pal.open_for(on_glass))
+                pal.open_for(on_glass)
+            } else if on_glass {
+                // Windows glass chip: 5.5% black on light, 8% white on dark.
+                if pal.light { Color32::from_black_alpha(14) } else { Color32::from_white_alpha(20) }
             } else {
-                None
+                pal.bar_bg.lerp_to_gamma(pal.chip_bg, 0.5)
             };
             (fill, pal.text)
         };
 
         let p = ui.painter();
-        if let Some(fill) = fill {
-            p.rect_filled(rect, rad, fill);
-        }
-        let dot_pos = Pos2::new(rect.left() + 12.0, rect.center().y);
+        p.rect_filled(rect, rad, fill);
+        let label = p.layout_no_wrap(text.to_owned(), font, fg);
+        const DOT_R: f32 = 4.0;
+        const GAP: f32 = 6.0;
+        let left = rect.center().x - (2.0 * DOT_R + GAP + label.size().x) * 0.5;
+        let dot_pos = Pos2::new(left + DOT_R, rect.center().y);
         if fullscreen && !alert {
             p.circle_filled(dot_pos, 6.0, dot.gamma_multiply(0.24));
         }
-        p.circle_filled(dot_pos, 3.5, dot);
-        p.text(
-            Pos2::new(rect.left() + 22.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            text,
-            font,
-            fg,
-        );
+        p.circle_filled(dot_pos, DOT_R, dot);
+        let label_pos = Pos2::new(left + 2.0 * DOT_R + GAP, rect.center().y - label.size().y * 0.5);
+        p.galley(label_pos, label, fg);
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     }
 
@@ -2460,11 +2459,10 @@ fn icon_btn(
     privacy_screen: bool,
     pal: Palette,
 ) -> egui::Response {
-    let h = if fullscreen { ICON_H_FULL } else { ICON_H_WIN };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ICON_W, h), icon.sense(x11));
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ICON_W, ICON_H), icon.sense(x11));
     let hot = resp.hovered();
     let down = resp.is_pointer_button_down_on();
-    let rad = CornerRadius::same((h * 0.5).round() as u8);
+    let rad = CornerRadius::same((ICON_H * 0.5).round() as u8);
 
     let pin_on = icon == BarIcon::Pin(true);
     let fill = if pin_on {

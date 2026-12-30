@@ -142,13 +142,9 @@ pub(super) fn layout(px: &dyn Fn(i32) -> i32, m: &Metrics, h: i32, x0: i32, badg
     let (t, b) = span(m.badge_h);
     let bw = px(22) + badge_w + px(10);
     parts.push((Part::Badge, rect(x, t, x + bw, b)));
-    if look.full {
-        x += bw + px(6);
-    } else {
-        x += bw + px(6);
-        seps.push(x);
-        x += px(7);
-    }
+    x += bw + px(6);
+    seps.push(x);
+    x += px(7);
     // A new window can freely switch displays on its own, while session-wide
     // audio stays on the main window so audio is never duplicated.
     let detached = window::detached();
@@ -255,6 +251,15 @@ struct Paint<'a> {
     pal: &'a Pal,
 }
 
+// The badge reserves the longest RTT, but centers only the content it paints.
+fn badge_content(r: &RECT, dot_d: i32, gap: i32, text_w: i32) -> (f32, f32, RECT) {
+    let content_w = dot_d + gap + text_w;
+    let left = r.left + (r.right - r.left - content_w) / 2;
+    let text_l = left + dot_d + gap;
+    (left as f32 + dot_d as f32 / 2.0, (r.top + r.bottom) as f32 / 2.0,
+        rect(text_l, r.top, text_l + text_w, r.bottom))
+}
+
 /// The controls, `dy` pixels down from where `lay` has them.
 fn paint_parts(c: &Canvas, lay: &Layout, dy: i32, h: i32, m: &Metrics, look: &Look, p: &Paint) {
     let px = p.px;
@@ -296,46 +301,25 @@ fn paint_parts(c: &Canvas, lay: &Layout, dy: i32, h: i32, m: &Metrics, look: &Lo
                     tfg
                 } else {
                     if glass {
-                        let bg = if down {
-                            Some(pal.glass_down)
-                        } else if hot {
-                            Some(pal.glass_hover)
-                        } else if p.stats {
-                            Some(pal.glass_open)
-                        } else {
-                            None
-                        };
-                        if let Some((col, a)) = bg {
-                            c.round_alpha(&r, pill_r, Some((rgb(col), a)), None);
-                        }
+                        let (col, a) = if down { pal.glass_down } else if hot { pal.glass_hover }
+                            else if p.stats { pal.glass_open } else { pal.glass_chip_bg };
+                        c.round_alpha(&r, pill_r, Some((rgb(col), a)), None);
                     } else {
-                        let fill = if down {
-                            Some(pal.down)
-                        } else if hot {
-                            Some(pal.hover)
-                        } else if p.stats {
-                            Some(pal.open)
-                        } else {
-                            None
-                        };
-                        if let Some(fill) = fill {
-                            c.round(&r, pill_r, Some(rgb(fill)), None);
-                        }
+                        let fill = if down { pal.down } else if hot { pal.hover }
+                            else if p.stats { pal.open } else { mix(pal.bar_bg, pal.chip_bg, 0.5) };
+                        c.round(&r, pill_r, Some(rgb(fill)), None);
                     }
                     pal.text
                 };
-                let cy = (r.top + r.bottom) / 2;
-                let dot_x = r.left + px(12);
+                let dot_r = px(4).min(px(3) + 1);
+                let (cx, cy, text_r) = badge_content(&r, dot_r * 2, px(6), c.text_width(btext, p.font));
+                let dot = tone_color(look.tone, pal);
                 if look.full && !alert {
-                    if glass {
-                        c.circle_alpha(dot_x, cy, px(6), Some((rgb(tone_color(look.tone, pal)), 0.22)), None);
-                    } else {
-                        let halo = mix(pal.bar_bg, tone_color(look.tone, pal), 0.26);
-                        c.circle(dot_x, cy, px(6), Some(rgb(halo)), None);
-                    }
+                    let (halo, a) = if glass { (dot, 0.22) } else { (mix(pal.bar_bg, dot, 0.26), 1.0) };
+                    c.circle_alpha_at(cx, cy, px(6) as f32, Some((rgb(halo), a)), None);
                 }
-                c.circle(dot_x, cy, px(4).min(px(3) + 1), Some(rgb(tone_color(look.tone, pal))), None);
-                c.text(&rect(r.left + px(22), r.top, r.right - px(6), r.bottom), btext, p.font, rgb(fg), false);
+                c.circle_alpha_at(cx, cy, dot_r as f32, Some((rgb(dot), 1.0)), None);
+                c.text(&text_r, btext, p.font, rgb(fg), false);
             }
             _ => {
                 let pin_on = *part == Part::Pin && look.pinned;
@@ -468,7 +452,7 @@ impl Layout {
     // Fold the least important tools into More before taking space from the
     // screen selectors. Keep the same rectangles for painting and hit testing.
     fn fit(&mut self, px: &dyn Fn(i32) -> i32, available: i32) {
-        for part in [Part::Badge, Part::Files, Part::Audio, Part::Quality, Part::Full, Part::Monitor] {
+        for part in [Part::Files, Part::Audio, Part::Quality, Part::Badge, Part::Full, Part::Monitor] {
             if self.right <= available {
                 return;
             }
@@ -517,23 +501,21 @@ pub(super) fn screen_chip_width(
     px(14) + px(13) + px(3) + c.text_width(short_number, f) + px(2)
 }
 
-pub(super) fn group_width(c: &Canvas, px: &dyn Fn(i32) -> i32, f: HFONT, tab: &TabItem) -> i32 {
-    let name = c.text_width(group_title(tab), f).clamp(px(40), px(144));
-    let screens: i32 = tab.screens.iter().map(|s| screen_chip_width(c, px, f, &s.short_number)).sum();
-    px(40) + name + screens
+fn capsule_width(px: &dyn Fn(i32) -> i32, hosted: bool, name: i32, screens: i32) -> i32 {
+    px(if hosted { 36 } else { 20 }) + name.clamp(px(16), px(144)) + screens
+}
+
+pub(super) fn group_width(c: &Canvas, px: &dyn Fn(i32) -> i32, f: HFONT, tab: &TabItem, hosted: bool) -> i32 {
+    let screens = tab.screens.iter().map(|s| screen_chip_width(c, px, f, &s.short_number)).sum();
+    capsule_width(px, hosted, c.text_width(group_title(tab), f), screens)
 }
 
 pub(super) fn ghost_group_width(
-    c: &Canvas,
-    px: &dyn Fn(i32) -> i32,
-    f: HFONT,
-    title: &str,
-    screen_numbers: &[String],
+    c: &Canvas, px: &dyn Fn(i32) -> i32, f: HFONT, title: &str, screen_numbers: &[String], hosted: bool,
 ) -> i32 {
     let display = if title.is_empty() { tr("远程设备", "Remote") } else { title };
-    let name = c.text_width(display, f).clamp(px(40), px(144));
-    let screens: i32 = screen_numbers.iter().map(|s| screen_chip_width(c, px, f, s)).sum();
-    px(40) + name + screens
+    let screens = screen_numbers.iter().map(|s| screen_chip_width(c, px, f, s)).sum();
+    capsule_width(px, hosted, c.text_width(display, f), screens)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -678,11 +660,14 @@ fn draw_ghost_screen_chip(
 }
 
 const TAB_Y_INSET: i32 = 4;
+const TAB_ADD: i32 = 28;
 
 fn strip_width(c: &Canvas, px: &dyn Fn(i32) -> i32, f: HFONT, strip: &TabStrip, floating: bool) -> i32 {
     // The floating reservation includes the gap between the add button and the controls.
-    let ends = if floating { px(TAB_Y_INSET) + px(30) + px(6) } else { px(36) };
-    ends + strip.tabs.iter().map(|tab| group_width(c, px, f, tab) + px(4)).sum::<i32>()
+    let hosted = strip.active.0 != 0;
+    let ends = if floating { px(TAB_Y_INSET) + px(6) } else { px(6) };
+    ends + if hosted { px(TAB_ADD) } else { 0 }
+        + strip.tabs.iter().map(|tab| group_width(c, px, f, tab, hosted) + px(4)).sum::<i32>()
 }
 
 // Both the caption and floating bar use the same device groups. Only the
@@ -696,14 +681,19 @@ fn draw_groups(
     let gap = px(4);
     let mut row = TabRow::default();
     let space = right - x0;
-    if space < px(64) || strip.tabs.is_empty() { return row; }
+    if space < px(24) || strip.tabs.is_empty() { return row; }
     let hosted = strip.active.0 != 0;
     // Budget for numbered screens before resorting to a device viewport.
-    let compact_width = |tab: &TabItem| px(76) + px(22) * tab.screens.len() as i32;
-    let minimum = strip.tabs.iter().map(compact_width).max().unwrap_or(0);
-    let required: i32 = strip.tabs.iter().map(|tab| compact_width(tab) + gap).sum();
-    let add = hosted && space >= minimum + px(30) && (required > space + gap || required + px(30) <= space + gap);
-    let mut available = space - if add { px(30) } else { 0 };
+    let padding = px(if hosted { 36 } else { 20 });
+    let sizes: Vec<_> = strip.tabs.iter().map(|tab| {
+        let full = group_width(c, px, p.font, tab, hosted);
+        (full.min(padding + px(38) + px(22) * tab.screens.len() as i32), full)
+    }).collect();
+    let minimum = sizes.iter().map(|&(min, _)| min).max().unwrap_or(0);
+    let required: i32 = sizes.iter().map(|&(min, _)| min + gap).sum();
+    let add_w = px(TAB_ADD) + gap;
+    let add = hosted && space >= minimum + add_w && (required > space + gap || required + add_w <= space + gap);
+    let mut available = space - if add { add_w } else { 0 };
     let overflow = strip.tabs.len() > 1 && required > available + gap;
     let count = if overflow {
         if available >= minimum + px(32) { available -= px(32); }
@@ -711,16 +701,17 @@ fn draw_groups(
     } else { strip.tabs.len() };
     let start = viewport.start(strip, count);
     let tabs = &strip.tabs[start..start + count];
-    let mut widths: Vec<_> = tabs.iter().map(|tab| group_width(c, px, p.font, tab)).collect();
+    let sizes = &sizes[start..start + count];
+    let mut widths: Vec<_> = sizes.iter().map(|&(_, full)| full).collect();
     let budget = available - (count as i32 - 1) * gap;
     let desired = widths.iter().sum::<i32>();
     if desired > budget {
         // Give each device a readable name, then share spare width in
         // proportion to the space needed by its displays.
-        let base = tabs.iter().map(compact_width).sum::<i32>().min(budget);
+        let base = sizes.iter().map(|&(min, _)| min).sum::<i32>().min(budget);
         let ratio = (budget - base) as f64 / (desired - base) as f64;
-        for (tab, width) in tabs.iter().zip(&mut widths) {
-            let min = compact_width(tab).min(budget);
+        for (&(min, _), width) in sizes.iter().zip(&mut widths) {
+            let min = min.min(budget);
             *width = min + (f64::from(*width - min) * ratio) as i32;
         }
     }
@@ -750,7 +741,7 @@ fn draw_groups(
                 if right - anchor_x < px(8) {
                     return None;
                 }
-                let full_w = ghost_group_width(c, px, p.font, title, screen_numbers);
+                let full_w = ghost_group_width(c, px, p.font, title, screen_numbers, hosted);
                 Some((
                     compute_merge_ghost_layout(
                         &row.slots, bx, top, bottom, gap, right, *insert_idx, full_w, anim.progress,
@@ -840,19 +831,22 @@ fn draw_groups(
         }
 
         let text_l = tx + px(10);
-        let end = if hosted { cr.left - px(3) } else { group.right - px(4) };
+        // Of the fixed capsule padding, 6dp separates the title from the chips.
+        let end = group.right - (padding - px(10) - px(6));
         let screens_end = (end - self_extra).max(text_l);
         let room = screens_end - text_l;
         let screens = &tab.screens;
         let n = screens.len() as i32;
         let label_width: i32 = screens.iter().map(|s| screen_chip_width(c, px, p.font, &s.short_number)).sum();
-        let compact = label_width + px(42) > room;
-        let screen_width = if compact { (room - px(34)).max(0).min(n * px(30)) } else { label_width };
+        let name = group_title(tab);
+        let text_w = c.text_width(name, p.font);
+        let compact = label_width + text_w.clamp(px(16), px(38)) + px(6) > room;
+        let screen_width = if compact { (room - px(6) - text_w.clamp(px(16), px(34))).max(0).min(n * px(30)) } else { label_width };
         let visible = n.min(screen_width / px(22));
         let mut sx = if visible > 0 { screens_end - screen_width } else { screens_end };
-        let title = rect(text_l, top, sx - px(3), bottom);
+        let title = rect(text_l, top, sx - px(6), bottom);
         let title_fg = if active { pal.text } else if hot { pal.text2 } else { pal.text3 };
-        c.text(&title, group_title(tab), p.font, rgb(title_fg), false);
+        c.text(&title, name, p.font, rgb(title_fg), false);
 
         let selected = screens.iter().position(|s| s.active).unwrap_or(0);
         let first = (selected + 1).saturating_sub(visible as usize);
@@ -869,7 +863,10 @@ fn draw_groups(
                 let alpha = if drag.detached_zone { 0.38 } else { 0.18 };
                 c.round_alpha(&r, chip_r, Some((tint, alpha)), Some((tint, 1.0, 1)));
             } else if selected {
-                c.round_alpha(&r, chip_r, Some((rgb(pal.chip_on), 1.0)), None);
+                let fill = if hover != Some(key) { pal.chip_on } else if p.pressed == Some(key) {
+                    pal.chip_on_down
+                } else { pal.chip_on_hover };
+                c.round(&r, chip_r, Some(rgb(fill)), None);
             } else if enabled && hover == Some(key) {
                 let (col, alpha) = if glass {
                     if p.pressed == Some(key) { pal.glass_down } else { pal.glass_chip_hover }
@@ -917,10 +914,13 @@ fn draw_groups(
         let bar_x = (insertion - gap / 2).min(right - 1);
         c.fill(&rect(bar_x - 1, top, bar_x + 1, bottom), rgb(pal.primary));
     }
-    if add && x + px(26) <= right {
-        let r = rect(x, top, x + px(26), bottom);
-        if hover == Some(Hot::TabAdd) {
-            let add_r = (r.right - r.left).min(r.bottom - r.top) / 2;
+    if add && x + px(TAB_ADD) <= right {
+        let d = px(TAB_ADD);
+        let top = (h - d) / 2;
+        let r = rect(x, top, x + d, top + d);
+        let hot = hover == Some(Hot::TabAdd);
+        if hot {
+            let add_r = d / 2;
             if glass {
                 let (col, a) = if p.pressed == hover { pal.glass_down } else { pal.glass_hover };
                 c.round_alpha(&r, add_r, Some((rgb(col), a)), None);
@@ -929,17 +929,77 @@ fn draw_groups(
             }
         }
         let cx = (r.left + r.right) as f32 / 2.0;
-        let y = cy as f32;
+        let y = (r.top + r.bottom) as f32 / 2.0;
         let s = (p.pf)(5.0);
-        c.lines(&[(cx - s, y), (cx + s, y)], sw, rgb(pal.text2));
-        c.lines(&[(cx, y - s), (cx, y + s)], sw, rgb(pal.text2));
+        let fg = rgb(if hot { pal.text } else { pal.text2 });
+        c.lines(&[(cx - s, y), (cx + s, y)], sw, fg);
+        c.lines(&[(cx, y - s), (cx, y + s)], sw, fg);
         row.hits.push((Hot::TabAdd, r));
     }
-    if overflow && x + px(52) <= right {
-        let r = rect(x + px(26), top, right, bottom);
+    if overflow && x + px(TAB_ADD) + px(26) <= right {
+        let r = rect(x + px(TAB_ADD), top, right, bottom);
         c.text(&r, &format!("+{}", strip.tabs.len() - count), p.font, rgb(pal.text3), true);
     }
     row
+}
+
+#[test]
+fn short_cjk_capsule_keeps_its_measured_name_and_full_screen_chips() {
+    let look = super::tests::test_look();
+    let mut c = Canvas::offscreen(1600, CAPTION * 2, rgb(PAL_DARK.bar_bg));
+    for dpi in [96, 120, 144, 192] {
+        let px = |v: i32| (v * dpi + 48) / 96;
+        let pf = |v: f32| v * dpi as f32 / 96.0;
+        let font = c.font(px(IN_CAPTION.font), false);
+        let name_w = c.text_width("客厅", font);
+        assert!((px(16)..px(40)).contains(&name_w));
+        let paint = Paint { px: &px, pf: &pf, font, hover: None, pressed: None, stats: false,
+            menu: false, audio_menu: false, files_menu: false, monitor_menu: false, more_menu: false,
+            live: true, pal: &PAL_DARK };
+        for hosted in [false, true] {
+            let id = crate::tabs::SessionId(if hosted { 1 } else { 0 });
+            let screens = crate::viewer_menu::monitor_tab_labels(&look.monitor_list, 0, false, &Default::default(), |_, _| false);
+            let tab = TabItem { id, title: "客厅".into(), screens };
+            let numbers: Vec<_> = tab.screens.iter().map(|s| s.short_number.clone()).collect();
+            let chips: Vec<_> = numbers.iter().map(|n| screen_chip_width(&c, &px, font, n)).collect();
+            assert!(chips.len() >= 2);
+            let expected = px(if hosted { 36 } else { 20 }) + name_w + chips.iter().sum::<i32>();
+            assert_eq!(group_width(&c, &px, font, &tab, hosted), expected);
+            assert_eq!(ghost_group_width(&c, &px, font, &tab.title, &numbers, hosted), expected);
+            let strip = TabStrip { active: id, tabs: vec![tab] };
+            let right = strip_width(&c, &px, font, &strip, true) - px(6);
+            let h = px(BAR_H);
+            let row = draw_groups(&c, &paint, &strip, px(TAB_Y_INSET), right, h, &mut TabViewport::default(), None, None);
+            let screen_hits: Vec<_> = row.hits.iter().filter_map(|(key, r)| matches!(key, Hot::Screen(..)).then_some(r)).collect();
+            assert_eq!(screen_hits.len(), chips.len());
+            assert!(screen_hits[0].left >= px(TAB_Y_INSET) + px(10) + name_w + px(6));
+            for (r, w) in screen_hits.iter().zip(chips) { assert_eq!(r.right - r.left, w - px(2)); }
+            let add = row.hits.iter().find(|(key, _)| *key == Hot::TabAdd);
+            assert_eq!(add.is_some(), hosted);
+            if let Some((_, r)) = add {
+                assert_eq!((r.right - r.left, r.bottom - r.top, r.right), (px(28), px(28), right));
+            }
+        }
+    }
+}
+
+#[test]
+fn badge_centers_measured_content_inside_stable_latency_width() {
+    let mut c = Canvas::offscreen(300, CAPTION, rgb(PAL_DARK.bar_bg));
+    let font = c.font(IN_BAR.font, false);
+    for h in [26, 33] {
+        let r = rect(11, 3, 11 + 32 + stable_badge_width(&c, "888 ms", font), 3 + h);
+        for s in ["1 ms", "64 ms", "888 ms"] {
+            let text_w = c.text_width(s, font);
+            let (cx, cy, text) = badge_content(&r, 8, 6, text_w);
+            assert_eq!(cy, (r.top + r.bottom) as f32 / 2.0);
+            assert_eq!(text.left as f32 - (cx + 4.0), 6.0);
+            assert_eq!(text.right - text.left, text_w);
+            let left_space = cx - 4.0 - r.left as f32;
+            let right_space = (r.right - text.right) as f32;
+            assert!((left_space - right_space).abs() <= 1.0);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1953,7 +2013,7 @@ fn plan_sync(st: &mut State, release_capture: &mut Option<HWND>) -> Option<SyncP
             strip_width(&dc.canvas, &px, dc.bar, strip, true)
         });
         let controls = layout(&px, &IN_BAR, ctrl_h, 0, m.badge_w, m.note_w, &look);
-        let desired = tabs_w.max(px(5)) + controls.right + px(if controls.note.is_some() { 12 } else { 6 });
+        let desired = tabs_w.max(px(5)) + controls.right + px(if controls.note.is_some() { 12 } else { 5 });
         let bar_w = desired.min((client_w - px(24)).max(px(64)));
         let h = ctrl_h;
         let lay = floating_controls(&px, &m, &look, bar_w, tabs_w);
@@ -2299,32 +2359,19 @@ fn popup_size(
 }
 
 fn draw_drag_card(tab_hwnd: HWND, tab: &TabPlan) {
-    let radius = (tab.h / 2).max(8);
-    let mut c = Canvas::offscreen(tab.w, tab.h, rgb(0x202532));
+    let px = gdi::scale(tab_hwnd);
+    let pal = pal_window();
+    let radius = tab.h / 2;
+    let mut c = Canvas::offscreen(tab.w, tab.h, rgb(pal.pop_bg));
     let card = rect(0, 0, tab.w, tab.h);
-    c.round_alpha(
-        &card,
-        radius,
-        Some((rgb(0x202532), 0.94)),
-        Some((rgb(0xffffff), 0.18, 1)),
-    );
-    let font = c.font(13, false);
-    let dot = rect(12, (tab.h - 8) / 2, 20, (tab.h + 8) / 2);
-    c.round(&dot, 4, Some(rgb(0x69d39a)), None);
-    c.text(
-        &rect(28, 5, tab.w - 78, tab.h - 20),
-        &tab.drag_label,
-        font,
-        rgb(0xf4f6fb),
-        false,
-    );
-    c.text(
-        &rect(28, tab.h - 18, tab.w - 10, tab.h - 4),
-        &tab.drag_badge,
-        font,
-        rgb(0xb8c3d6),
-        false,
-    );
+    c.round_alpha(&card, radius, None, Some((rgb(pal.glass_rim_top.0), pal.glass_rim_top.1, 1)));
+    let font = c.font(px(13), false);
+    let dot = rect(px(12), (tab.h - px(8)) / 2, px(12) + px(8), (tab.h - px(8)) / 2 + px(8));
+    c.round(&dot, px(4), Some(rgb(pal.green)), None);
+    c.text(&rect(px(28), px(5), tab.w - px(78), tab.h - px(20)),
+        &tab.drag_label, font, rgb(pal.text), false);
+    c.text(&rect(px(28), tab.h - px(18), tab.w - px(10), tab.h - px(4)),
+        &tab.drag_badge, font, rgb(pal.text2), false);
     c.present_layered_with(tab_hwnd, tab.pos.x, tab.pos.y, |x, y, color| {
         let alpha = coverage([0.0, 0.0, tab.w as f32, tab.h as f32], radius as f32, x, y) * 0.94;
         (color, alpha)
@@ -2660,7 +2707,7 @@ fn sync_file_drop(owner: HWND, pop_hwnd: HWND, files_menu: bool) {
 
 fn floating_controls(px: &dyn Fn(i32) -> i32, m: &Measured, look: &Look, width: i32, tabs_w: i32) -> Layout {
     let mut lay = layout(px, &IN_BAR, px(BAR_H), 0, m.badge_w, m.note_w, look);
-    let pad = px(if lay.note.is_some() { 12 } else { 6 });
+    let pad = px(if lay.note.is_some() { 12 } else { 5 });
     let reserve = tabs_w.min(width / 2).min(px(180));
     lay.fit(px, width - reserve.max(px(5)) - pad);
     lay.shift((width - lay.right - pad).max(px(5)));
@@ -2668,7 +2715,7 @@ fn floating_controls(px: &dyn Fn(i32) -> i32, m: &Measured, look: &Look, width: 
 }
 
 #[test]
-fn floating_badge_folds_only_when_a_short_single_tab_leaves_too_little_room() {
+fn floating_controls_fold_in_priority_order_after_fitting_a_short_tab() {
     let px = |x| x;
     let id = crate::tabs::SessionId(1);
     let strip = TabStrip { active: id, tabs: vec![TabItem { id, title: "A".into(), screens: vec![] }] };
@@ -2681,17 +2728,27 @@ fn floating_badge_folds_only_when_a_short_single_tab_leaves_too_little_room() {
     look.full = true;
     let m = Measured { badge_w: stable_badge_width(&c, &look.badge, font), note_w: 0, tip_w: 0, key_w: 0, value_w: 0 };
     let all = layout(&px, &IN_BAR, px(BAR_H), 0, m.badge_w, m.note_w, &look);
-    let width = tabs_w + all.right + px(6);
+    let width = tabs_w + all.right + px(5);
     let exact = floating_controls(&px, &m, &look, width, tabs_w);
     assert_eq!(exact.parts[0].0, Part::Badge);
     assert_eq!(exact.parts[0].1.left, tabs_w);
     assert_eq!(exact.parts.len(), all.parts.len());
-    assert!(exact.seps.is_empty());
+    assert_eq!(exact.seps, [exact.parts[0].1.right + px(6)]);
 
-    let narrow = floating_controls(&px, &m, &look, width - px(1), tabs_w);
-    assert_eq!(narrow.parts[0].0, Part::Monitor);
+    let narrow = floating_controls(&px, &m, &look, width - 1, tabs_w);
+    assert!(narrow.parts.iter().any(|&(p, _)| p == Part::Badge));
+    assert!(!narrow.parts.iter().any(|&(p, _)| p == Part::Files));
     assert_eq!(narrow.parts.len(), all.parts.len() - 1);
-    assert_eq!(narrow.right, width - px(1) - px(6));
+    assert_eq!(narrow.right, width - 1 - px(5));
+
+    let mut lay = all;
+    for part in [Part::Files, Part::Audio, Part::Quality, Part::Badge, Part::Full, Part::Monitor] {
+        let expected: Vec<_> = lay.parts.iter().map(|&(p, _)| p).filter(|&p| p != part).collect();
+        lay.fit(&px, lay.right - 1);
+        assert_eq!(lay.parts.iter().map(|&(p, _)| p).collect::<Vec<_>>(), expected);
+        assert_eq!(!lay.seps.is_empty(), expected.contains(&Part::Badge));
+    }
+    assert_eq!(lay.parts[0].0, Part::More);
 }
 
 fn paint_bar_contents(c: &Canvas, st: &mut State, look: &Look, pal: &Pal) {

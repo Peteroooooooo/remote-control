@@ -557,7 +557,7 @@ pub(super) struct Metrics {
 
 pub(super) const FONT_WEIGHT_SEMIBOLD: i32 = 600;
 
-pub(super) const IN_CAPTION: Metrics = Metrics { font: 12, badge_h: 24, icon_w: 30, icon_h: 26, sep_h: 14 };
+pub(super) const IN_CAPTION: Metrics = Metrics { font: 12, badge_h: 26, icon_w: 30, icon_h: 26, sep_h: 14 };
 pub(super) const IN_BAR: Metrics = Metrics { font: 12, badge_h: 26, icon_w: 30, icon_h: 26, sep_h: 14 };
 
 /// What the controls show right now.

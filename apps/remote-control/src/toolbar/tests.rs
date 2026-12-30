@@ -1256,8 +1256,8 @@ fn merge_ghost_layout_matches_committed_slot_at_full_progress() {
     let font = c.font(px(IN_CAPTION.font), false);
 
     let dragged = TabItem { id: SessionId(9), title: "Workstation".into(), screens: Vec::new() };
-    let real_w = group_width(&c, &px, font, &dragged);
-    let ghost_w = ghost_group_width(&c, &px, font, &dragged.title, &[]);
+    let real_w = group_width(&c, &px, font, &dragged, true);
+    let ghost_w = ghost_group_width(&c, &px, font, &dragged.title, &[], true);
     assert_eq!(ghost_w, real_w);
 
     let gap = px(4);

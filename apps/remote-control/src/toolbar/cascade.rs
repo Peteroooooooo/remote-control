@@ -1600,7 +1600,7 @@ pub(super) fn paint_cascade_cached(
             );
             let is_pressed = pressed_depth == Some(depth);
             let base_a = if is_pressed { 0.78 } else { 0.90 };
-            let pill_r = (pr.right - pr.left).min(pr.bottom - pr.top) / 2;
+            let pill_r = (m.card_radius - m.pad_x).max(px(6));
             c.round_alpha(&pr, pill_r, Some((rgb(blue_pill), base_a * pill.alpha)), None);
         }
 
