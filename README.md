@@ -73,19 +73,32 @@
 
 ## 平台能力与目前局限
 
-| 能力 | Windows | macOS | Linux Desktop | Linux Headless | Android | iOS / iPadOS | HarmonyOS NEXT |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| **角色** | 主控 + 被控 | 主控 + 被控 | 主控 + 被控 | 仅被控 / CLI | 仅主控 | 仅主控 | 仅主控 |
-| **最低系统** | Win10+ | macOS 13+（`shot` 14+） | Ubuntu 24.04（X11+Wayland）；legacy glibc 2.28（仅 X11） | glibc 2.28 | Android 10+（API 29，arm64） | iOS 16+（arm64） | HarmonyOS 5.0+（API 12，target 23，arm64） |
-| **编码（被控）** | H.264 / HEVC / 4:4:4（QSV / MF / OpenH264） | H.264 / HEVC / 4:4:4（Apple Silicon） | H.264 / HEVC | — | — | — | — |
-| **多标签 / 拆窗** | 支持 | 支持 | 支持 | — | — | — | — |
-| **虚拟屏（最多 4）** | 支持（SudoVDA） | 支持（原生虚拟屏） | 不支持 | 不支持 | 可请求 | 可请求 | 可请求 |
-| **隐私屏** | 覆盖层 / 物理熄屏 | 独立遮屏覆盖 | 仅背光（`/sys/class/backlight`） | 不支持 | 可切换 | 可切换 | 可切换 |
-| **锁屏解锁** | 支持 | 仅已登录锁屏（带限流） | helper 或进程内 PAM 回退 | — | 可发起 | 可发起 | 可发起 |
-| **手柄** | ViGEm（4 槽）+ 主控转发 | 仅主控转发 | 不支持 | — | 实体 + 虚拟 | 仅实体（最多 4） | 实体 + 虚拟 |
-| **AI 图形操控** | UIA3（`--bg` / `--vdisplay`） | AX（`shot` 14+，无 `--bg`） | AT-SPI2 + Wayland/X11（无 `--bg` / `--vdisplay`） | 不支持 | — | — | — |
-| **EasyTier** | 按需插件 | 按需插件 | 按需插件 | 不包含 | 按需插件（SHA-256 校验） | 内置 | 内置 |
-| **应用内更新** | 支持 | 支持（可写目录） | 禁用（走包管理） | 禁用 | 支持 | 不支持（IPA / AltStore） | 不支持（未签名 HAP） |
+### 桌面端（主控 + 被控）
+
+| 能力 | Windows | macOS | Linux Desktop |
+| --- | --- | --- | --- |
+| **最低系统** | Win10+ | macOS 13+（`shot` 14+） | Ubuntu 24.04（X11+Wayland）；legacy glibc 2.28（仅 X11） |
+| **编码（被控）** | H.264 / HEVC / 4:4:4（QSV / MF / OpenH264） | H.264 / HEVC / 4:4:4（Apple Silicon） | H.264 / HEVC |
+| **多标签 / 拆窗** | 支持 | 支持 | 支持 |
+| **虚拟屏（最多 4）** | 支持（SudoVDA） | 支持（原生虚拟屏） | 不支持 |
+| **隐私屏** | 覆盖层 / 物理熄屏 | 独立遮屏覆盖 | 仅背光（`/sys/class/backlight`） |
+| **锁屏解锁** | 支持 | 仅已登录锁屏（带限流） | helper 或进程内 PAM 回退 |
+| **手柄** | ViGEm（4 槽）+ 主控转发 | 仅主控转发 | 不支持 |
+| **AI 图形操控** | UIA3（`--bg` / `--vdisplay`） | AX（`shot` 14+，无 `--bg`） | AT-SPI2 + Wayland/X11（无 `--bg` / `--vdisplay`） |
+| **EasyTier** | 按需插件 | 按需插件 | 按需插件 |
+| **应用内更新** | 支持 | 支持（可写目录） | 禁用（走包管理） |
+
+> **Linux 无头版（Headless）**：glibc 2.28+，仅被控 / CLI（终端与文件传输），不含图形界面、虚拟屏、隐私屏、AI 图形操控、EasyTier 与应用内更新。
+
+### 移动端（仅主控）
+
+| 能力 | Android | iOS / iPadOS | HarmonyOS NEXT |
+| --- | --- | --- | --- |
+| **最低系统** | Android 10+（API 29，arm64） | iOS 16+（arm64） | HarmonyOS 5.0+（API 12，target 23，arm64） |
+| **虚拟屏 / 隐私屏 / 锁屏解锁** | 均支持（可请求 / 切换 / 发起） | 均支持（可请求 / 切换 / 发起） | 均支持（可请求 / 切换 / 发起） |
+| **手柄** | 实体 + 虚拟 | 仅实体（最多 4） | 实体 + 虚拟 |
+| **EasyTier** | 按需插件（SHA-256 校验） | 内置 | 内置 |
+| **应用内更新** | 支持 | 不支持（IPA / AltStore） | 不支持（未签名 HAP） |
 
 - **通用边界**：暂不支持 Windows ARM64、网页版、AV1 / VP9 编码、真 HDR、麦克风回传、USB / 打印机转发、多人同控与远程开机；采用用户态输入，部分强反作弊网游可能拦截。
 - **macOS 差异**：不支持被控端虚拟手柄、FileVault 开机前与注销界面、物理屏远程 DPI 缩放、触摸注入与批量部署；`shot` 需 macOS 14+，Process Tap 静音采集需 macOS 14.2+（13+ 回退 ScreenCaptureKit）。
