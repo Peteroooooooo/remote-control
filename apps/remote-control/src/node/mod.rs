@@ -216,6 +216,15 @@ struct Keeper {
 const MEET_WAN_HINT_TTL: Duration = Duration::from_secs(30);
 pub(crate) const VIEW_HINT_TTL: Duration = Duration::from_secs(120);
 
+pub(crate) fn usable_direct_hint(addr: SocketAddr) -> bool {
+    let ip = addr.ip().to_canonical();
+    addr.port() != 0 && !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast()
+        && match ip {
+            IpAddr::V4(v4) => !v4.is_link_local() && !v4.is_broadcast(),
+            IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) != 0xfe80,
+        }
+}
+
 struct MeetWanHints {
     source: iroh::endpoint::WeakConnectionHandle,
     received: Instant,

@@ -1,5 +1,9 @@
 use super::*;
 
+pub(super) fn reconnect_addr(input: &str) -> Option<std::net::SocketAddr> {
+    input.trim().parse().ok().filter(|addr| crate::node::usable_direct_hint(*addr))
+}
+
 pub(super) fn ago(s: u64) -> String {
     if is_en() {
         match s {
@@ -1256,6 +1260,9 @@ impl App {
         p.galley(pos2(btn_rect.left() + 26.0, btn_rect.center().y - g.size().y / 2.0), g, fg);
         if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             self.offline_expanded = !self.offline_expanded;
+            if !self.offline_expanded {
+                self.card_edit = None;
+            }
         }
     }
 
@@ -1586,6 +1593,7 @@ impl App {
                         } else {
                             self.active_group = Some(target.clone());
                             self.offline_expanded = false;
+                            self.card_edit = None;
                             let msg = if is_en() {
                                 format!("Created group \"{target}\"")
                             } else {
@@ -1636,6 +1644,7 @@ impl App {
             if self.active_group != next_grp {
                 self.active_group = next_grp;
                 self.offline_expanded = false;
+                self.card_edit = None;
             }
         }
         if let Some(g) = rename_start {
@@ -2517,7 +2526,12 @@ impl App {
         let online = matches!(d.status, Status::Online { .. });
         let unreachable = d.status == Status::Unreachable;
         let asked = d.ask == Ask::In;
-        let renaming = self.renaming.as_ref().is_some_and(|(rid, _)| *rid == d.id);
+        let mut field = self.card_edit.as_ref().filter(|(id, _, _)| *id == d.id).map(|edit| edit.1);
+        if field == Some(CardField::Address) && (online || !d.listed) {
+            self.card_edit = None;
+            field = None;
+        }
+        let editing = field.is_some();
         // A session that was up and connects again is reconnecting (`view.rs`
         // says `connecting` again after a drop or a route switch): the card
         // stays green.
@@ -2526,7 +2540,7 @@ impl App {
         let reconnecting = was_up && state == Some(SessionState::Connecting);
         let ctl = up || reconnecting;
         ctx.data_mut(|m| m.insert_temp(id.with("up"), ctl));
-        let tap = if renaming || asked || d.ask == Ask::Out {
+        let tap = if editing || asked || d.ask == Ask::Out {
             Tap::Nothing
         } else if session.is_some() {
             Tap::Reveal
@@ -2542,7 +2556,7 @@ impl App {
             Tap::Nothing
         };
 
-        let can_drag = !renaming;
+        let can_drag = !editing;
         let card = ui.interact(rect, id, if can_drag { Sense::click_and_drag() } else { Sense::click() });
         card.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &d.name));
         if can_drag && card.dragged_by(egui::PointerButton::Primary) {
@@ -2565,7 +2579,7 @@ impl App {
         let menu_open = egui::Popup::is_id_open(&ctx, more_id.with("popup")) || egui::Popup::is_id_open(&ctx, id.with("popup"));
         // `:hover` (also over the card's buttons); `:focus-within` keeps 「…」.
         let hot = ui.rect_contains_pointer(rect);
-        if !renaming && self.b.file_transfer().is_some() {
+        if !editing && self.b.file_transfer().is_some() {
             let sources = card_files::take_drop(ui, rect);
             if !sources.is_empty() {
                 if let Some(error) = card_files::drop_error(&sources, online, d.phone) {
@@ -2575,7 +2589,7 @@ impl App {
                 }
             }
         }
-        let shown = hot || menu_open || renaming;
+        let shown = hot || menu_open || editing;
         let pointer = if hot { ctx.pointer_latest_pos() } else { None };
         let c = pal();
         let flash = self.dev_highlight(&ctx, d.id);
@@ -2816,7 +2830,7 @@ impl App {
             .iter()
             .filter(|j| j.peer_id == peer_str)
             .collect();
-        if !asked && !renaming && !peer_jobs.is_empty()
+        if !asked && !editing && !peer_jobs.is_empty()
             && let Some(label) = card_files::badge(&peer_jobs)
         {
             let hit = Rect::from_min_size(pos2(tx, rect.top() + 32.0), vec2(tw, 19.0));
@@ -2840,17 +2854,18 @@ impl App {
         }
         let spin_w = if spin { 13.0 + 6.0 } else { 0.0 };
         let sub_g = one_line(ui, &sub, font(12.0), lit(sub_color), tw - spin_w);
-        let sub_cy = rect.top() + if renaming { 45.5 } else { 41.3 };
-        if renaming {
+        let sub_cy = rect.top() + if editing { 45.5 } else { 41.3 };
+        if let Some(kind) = field {
             let field = Rect::from_min_size(pos2(tx, rect.top() + 8.2), vec2(200f32.min(tw), 28.0));
             p.rect_stroke(field.expand(2.0), 12.0, Stroke::new(4.0, dev_tint(false)), StrokeKind::Middle);
             p.rect_filled(field, 10.0, c.field_focus);
             p.rect_stroke(field, 10.0, Stroke::new(1.5, dev_blue()), StrokeKind::Inside);
             let mut child = ui.new_child(UiBuilder::new().max_rect(field.shrink2(vec2(10.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
-            let (_, text) = self.renaming.as_mut().unwrap();
+            let (_, _, text) = self.card_edit.as_mut().unwrap();
             let e = child.add(
                 TextEdit::singleline(text)
-                    .id(id.with("rename"))
+                    .id(id.with(if kind == CardField::Address { "address" } else { "rename" }))
+                    .hint_text(if kind == CardField::Address { "10.0.2.20:47820" } else { "" })
                     .frame(Frame::NONE)
                     .font(font(14.0))
                     .text_color(c.text)
@@ -2861,13 +2876,31 @@ impl App {
                 e.request_focus();
             }
             if child.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.renaming = None;
+                self.card_edit = None;
             } else if e.lost_focus() {
-                let (rid, text) = self.renaming.take().unwrap();
-                let cleaned = text.replace(['\t', '\r', '\n'], " ");
-                let trimmed = cleaned.trim();
-                if !trimmed.is_empty() && trimmed != d.name {
-                    self.b.act(&format!("rename\t{rid}\t{trimmed}"));
+                if kind == CardField::Address && child.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    if let Some(addr) = reconnect_addr(text) {
+                        self.card_edit = None;
+                        match self.b.request(&format!("direct-seen\t{}\t{addr}", d.id)) {
+                            Ok(_) => self.toast(Tone::Info, tr("正在尝试连接…", "Trying to connect…")),
+                            Err(err) => self.toast(Tone::Err, format!("{err:#}")),
+                        }
+                    } else {
+                        e.request_focus();
+                        self.toast(Tone::Err, tr(
+                            "请输入对方设备的 IP 和非零端口，例如 10.0.2.20:47820（不支持回环、链路本地、组播或广播地址）",
+                            "Enter the peer’s IP and a nonzero port, e.g. 10.0.2.20:47820. Loopback, link-local, multicast and broadcast addresses aren’t supported.",
+                        ));
+                    }
+                } else {
+                    if kind == CardField::Name {
+                        let cleaned = text.replace(['\t', '\r', '\n'], " ");
+                        let trimmed = cleaned.trim();
+                        if !trimmed.is_empty() && trimmed != d.name {
+                            self.b.act(&format!("rename\t{}\t{trimmed}", d.id));
+                        }
+                    }
+                    self.card_edit = None;
                 }
             }
         } else {
@@ -2903,10 +2936,15 @@ impl App {
                 Tap::Why => self.why = if self.why == Some(d.id) { None } else { Some(d.id) },
                 Tap::Phone => self.toast(Tone::Info, mobile_uncontrollable_msg(d.form)),
                 Tap::Offline => {
-                    let msg = if is_en() {
-                        format!("\"{}\" is offline. Click it again once it's online.", d.name)
+                    let hint = if d.listed {
+                        tr("可在 ··· 中重试或按地址重连", "Use ··· to retry or connect via IP.")
                     } else {
-                        format!("「{}」离线，上线后再点击连接", d.name)
+                        tr("上线后再点击连接", "Click it again once it's online.")
+                    };
+                    let msg = if is_en() {
+                        format!("\"{}\" is offline. {hint}", d.name)
+                    } else {
+                        format!("「{}」离线，{hint}", d.name)
                     };
                     self.toast(Tone::Info, msg);
                 }
@@ -3038,8 +3076,18 @@ impl App {
             }
         }
         if d.listed {
+            if !online {
+                if menu_item(ui, Some(ic::REFRESH), tr("重试", "Retry"), None, false, false).clicked() {
+                    ui.close();
+                    self.b.act(&format!("retry\t{}", d.id));
+                }
+                if menu_item(ui, Some(ic::LINK), tr("按地址重连…", "Connect via IP…"), None, false, false).clicked() {
+                    ui.close();
+                    self.card_edit = Some((d.id, CardField::Address, String::new()));
+                }
+            }
             if menu_item(ui, Some(ic::RENAME), tr("重命名", "Rename"), None, false, false).clicked() {
-                self.renaming = Some((d.id, d.name.clone()));
+                self.card_edit = Some((d.id, CardField::Name, d.name.clone()));
                 ui.close();
             }
             let groups = self.all_groups(snap);

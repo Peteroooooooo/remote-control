@@ -74,6 +74,12 @@ enum Page {
     Settings,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CardField {
+    Name,
+    Address,
+}
+
 pub(super) enum GroupEdit {
     Create { text: String, assign_dev: Option<EndpointId> },
     Rename { old: String, text: String },
@@ -335,7 +341,7 @@ pub struct App {
     pub(super) trans_tip_dismissed: bool,
     #[cfg(target_os = "macos")]
     permissions: mac_permissions::PermissionGuide,
-    pub(super) renaming: Option<(EndpointId, String)>,
+    card_edit: Option<(EndpointId, CardField, String)>,
     /// The unreachable device whose explanation is open.
     pub(super) why: Option<EndpointId>,
     confirm: Option<Confirm>,
@@ -423,7 +429,7 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 next_id: 1,
                 seen_notice: None,
                 cards: Cards::default(),
-                renaming: None,
+                card_edit: None,
                 why: None,
                 confirm: None,
                 text_send: None,
@@ -828,7 +834,7 @@ impl LobbyApp for App {
             self.set_page(Page::Devices);
         }
         if self.page != Page::Devices {
-            self.renaming = None;
+            self.card_edit = None;
             self.qr = None;
         }
 
@@ -961,7 +967,7 @@ impl App {
         self.flush_theme_save();
         self.b.flush_undoables();
         self.toasts.clear();
-        self.renaming = None;
+        self.card_edit = None;
         self.group_edit = None;
         self.dragging_dev = None;
         self.dragging_group = None;
@@ -1012,8 +1018,8 @@ impl App {
     /// Deleting a device takes effect at once, on both sides: waiting for an
     /// undo would leave the other side showing it for as long.
     fn delete(&mut self, c: Confirm) {
-        if self.renaming.as_ref().is_some_and(|(id, _)| *id == c.id) {
-            self.renaming = None;
+        if self.card_edit.as_ref().is_some_and(|(id, _, _)| *id == c.id) {
+            self.card_edit = None;
         }
         self.b.act(&format!("remove\t{}", c.id));
         let msg = if is_en() {
@@ -1037,7 +1043,7 @@ impl App {
     fn set_page(&mut self, page: Page) {
         if self.page != page {
             if page != Page::Devices {
-                self.renaming = None;
+                self.card_edit = None;
                 self.group_edit = None;
             }
             if page != Page::Plugins
@@ -1155,16 +1161,21 @@ impl App {
         match self.b.request(&format!("paste\t{line}")) {
             Ok(id) => {
                 self.paste.clear();
-                self.active_group = None;
                 self.set_page(Page::Devices);
-                let trimmed = id.trim();
-                if let Ok(eid) = trimmed.parse::<EndpointId>() {
+                let eid = id.trim().parse::<EndpointId>().ok();
+                if let Some(eid) = eid {
                     self.scroll_to_dev = Some(eid);
                     self.highlight_dev = Some((eid, Instant::now()));
                 }
-                // The card may have been there already (found on the LAN): say it went in.
                 let snap = self.b.snap();
-                let dev = snap.devs.iter().find(|d| d.id.to_string() == trimmed);
+                let dev = eid.and_then(|id| snap.devs.iter().find(|d| d.id == id));
+                if let Some((group, offline, message)) = listed_reconnect_feedback(dev) {
+                    self.active_group = group;
+                    self.offline_expanded |= offline;
+                    self.toast(Tone::Ok, message);
+                    return;
+                }
+                self.active_group = None;
                 let text = match dev {
                     Some(d) if matches!(d.status, Status::Online { .. }) => {
                         if is_en() {
@@ -1330,6 +1341,18 @@ impl App {
     }
 }
 
+/// LAN discovery alone does not make a pasted code a reconnect.
+fn listed_reconnect_feedback(dev: Option<&Dev>) -> Option<(Option<String>, bool, String)> {
+    let d = dev.filter(|d| d.listed)?;
+    let group = (!d.group.is_empty()).then(|| d.group.clone());
+    let msg = if is_en() {
+        format!("Connection code updated for \"{}\", reconnecting…", d.name)
+    } else {
+        format!("已更新「{}」的连接码，正在重连…", d.name)
+    };
+    Some((group, d.status == Status::Offline, msg))
+}
+
 /// Leave paste events for the focused editor or active dialog.
 fn global_paste(ctx: &egui::Context, confirm: bool, text_send: bool, remote_cfg: bool) -> Option<String> {
     if confirm || text_send || remote_cfg || ctx.memory(|m| m.focused().is_some()) {
@@ -1346,6 +1369,40 @@ fn global_paste(ctx: &egui::Context, confirm: bool, text_send: bool, remote_cfg:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repasted_code_reveals_only_the_listed_devices_group() {
+        let mut d = test_device(false, Status::Offline);
+        d.name = "Peer A".into();
+        d.group = "Lab".into();
+        let (group, offline, msg) = listed_reconnect_feedback(Some(&d)).unwrap();
+        assert_eq!(group.as_deref(), Some("Lab"));
+        assert!(offline && msg.contains("Peer A") && (msg.contains("重连") || msg.contains("reconnecting")));
+        d.group.clear();
+        d.status = Status::Checking;
+        let (group, offline, _) = listed_reconnect_feedback(Some(&d)).unwrap();
+        assert_eq!((group, offline), (None, false));
+        d.listed = false;
+        assert!(listed_reconnect_feedback(Some(&d)).is_none());
+        assert!(listed_reconnect_feedback(None).is_none());
+    }
+
+    #[test]
+    fn offline_reconnect_accepts_a_literal_unicast_socket_only() {
+        for (input, expected) in [
+            (" 10.0.2.20:47820 ", "10.0.2.20:47820"),
+            ("[fd00::20]:443", "[fd00::20]:443"),
+        ] {
+            assert_eq!(reconnect_addr(input), Some(expected.parse().unwrap()));
+        }
+        for bad in [
+            "", "host:443", "10.0.2.20", "10.0.2.20:0", "127.42.0.1:1", "0.0.0.0:1",
+            "224.0.0.1:1", "169.254.0.1:1", "255.255.255.255:1", "[::1]:1", "[::]:1",
+            "[ff02::1]:1", "[febf::1]:1", "[::ffff:127.0.0.1]:1", "10.0.2.20:1\tretry",
+        ] {
+            assert_eq!(reconnect_addr(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn remote_config_blocks_global_paste() {

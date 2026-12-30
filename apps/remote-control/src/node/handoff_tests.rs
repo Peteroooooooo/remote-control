@@ -469,6 +469,46 @@ fn view_direct_seen_hint_does_not_override_verified_route() {
 }
 
 #[test]
+fn offline_direct_seen_wakes_meet_without_promoting_or_purging_saved_routes() {
+    let dir = temp_dir("offline-view-hint");
+    std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let node = rt.block_on(Node::start(Options::ephemeral(dir.join("device.key")))).unwrap();
+    let id = id(83);
+    let [saved, hint] = ["192.0.2.19:5001", "192.0.2.19:5002"].map(|s| s.parse::<SocketAddr>().unwrap());
+    let wake = {
+        let mut st = node.sh.st.lock().unwrap();
+        st.store.add(id).addrs = vec![saved];
+        let p = st.peers.entry(id).or_insert_with(Peer::new);
+        p.status = Status::Offline;
+        p.wake.clone()
+    };
+    let seen = |addr| assert_eq!(node.request(&format!("direct-seen\t{id}\t{addr}")), "ok\t");
+    seen(saved);
+    seen(hint);
+    seen(hint);
+    {
+        let mut st = node.sh.st.lock().unwrap();
+        let p = &st.peers[&id];
+        assert!(p.running);
+        assert_eq!((p.status, p.redial), (Status::Checking, 2));
+        let (addrs, _, hint_start) = node.sh.meet_plan(&st, &id, 0);
+        assert_eq!(addrs, [saved, hint]);
+        assert_eq!(hint_start, 1);
+        assert_eq!(node.sh.session_base_plan(&st, &id).0, [saved]);
+        st.peers.get_mut(&id).unwrap().view_hints[0].1 -= VIEW_HINT_TTL;
+        assert_eq!(node.sh.meet_plan(&st, &id, 0).0, [saved]);
+        assert!(node.sh.purge_failed_meet(&mut st, &id, &addrs, hint_start));
+        assert_eq!(st.store.get(&id).unwrap().addrs, [saved]);
+    }
+    // The current-thread runtime hasn't polled peer_loop. The second distinct hint
+    // must already have posted a wake to interrupt an in-flight dial or backoff.
+    rt.block_on(async { tokio::time::timeout(Duration::ZERO, wake.notified()).await.unwrap() });
+    rt.block_on(node.stop());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn issue28_existing_meet_hands_only_same_saved_wan_ip_to_local_viewer() {
     let dir = temp_dir("issue28-meet");
     std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
@@ -510,6 +550,17 @@ fn issue28_existing_meet_hands_only_same_saved_wan_ip_to_local_viewer() {
             node.sh.receive_meet_wan(&mut st, &conn, vec![new]);
             assert!(fresh_wan_hints(&st, &id).is_empty(), "unlisted peer");
             st.store.add(id).addrs = vec![old];
+        }
+        let online = Status::Online { rtt_ms: 1.0, path: PathKind::Direct };
+        node.sh.st.lock().unwrap().peers.get_mut(&id).unwrap().status = online;
+        assert_eq!(node.request(&format!("direct-seen\t{id}\t{unrelated}")), "ok\t");
+        {
+            let st = node.sh.st.lock().unwrap();
+            let p = &st.peers[&id];
+            assert_eq!((p.status, p.redial, p.running), (online, 0, false));
+            assert_eq!(p.conn.as_ref().unwrap().stable_id(), conn.stable_id());
+            assert!(conn.close_reason().is_none());
+            assert!(!node.sh.meet_plan(&st, &id, 0).0.contains(&unrelated));
         }
         let ordinary_before = node.request(&format!("dial\t{id}"));
         {

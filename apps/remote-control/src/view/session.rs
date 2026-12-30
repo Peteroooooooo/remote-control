@@ -363,6 +363,7 @@ pub(super) fn run_connected(
         throttle: ThrottleArbiter::new(ctrl_tx.clone()),
         caps,
         active_conn: Mutex::new(conn.clone()),
+        direct_report: Mutex::new(stats::DirectReport::for_view(a, route.link.from_lobby)),
         file_dial: Mutex::new({
             let (addrs, via) = route.link.dial_parts(route.mode.relay_only);
             (route.lease.clone(), addrs, via, route.mode.relay_only)
@@ -505,7 +506,7 @@ pub(super) fn run_connected(
                     Some(rx_ev_tx),
                 )))
                 .abort_handle();
-            let (r_handle, mut lock_keys, dpi) = spawn_ctrl_read(rt.handle(), sh.clone(), frames.clone(), recv, clip.clone(), info_tx, route.public_pause_route(&conn), !a.view_only);
+            let (r_handle, mut lock_keys, dpi) = spawn_ctrl_read(rt.handle(), sh.clone(), frames.clone(), conn.clone(), recv, clip.clone(), info_tx, route.public_pause_route(&conn), !a.view_only);
             if let Some((lan_ep, lan_conn)) = route.lan_upgrade_route(&conn) {
                 rt.spawn(crate::session_log::task(connection::watch_lan_upgrade(lan_ep, lan_conn)));
             }
@@ -1013,7 +1014,7 @@ pub(super) fn run_connected(
                         Some(rx_ev_tx),
                     )))
                     .abort_handle();
-                    let (new_read, mut lock_keys, dpi) = spawn_ctrl_read(&rt_handle, sh.clone(), frames.clone(), new_recv, new_clip.clone(), info_tx, route.public_pause_route(&new_conn), !view_only);
+                    let (new_read, mut lock_keys, dpi) = spawn_ctrl_read(&rt_handle, sh.clone(), frames.clone(), new_conn.clone(), new_recv, new_clip.clone(), info_tx, route.public_pause_route(&new_conn), !view_only);
                     if let Some((lan_ep, lan_conn)) = route.lan_upgrade_route(&new_conn) {
                         tokio::spawn(crate::session_log::task(connection::watch_lan_upgrade(lan_ep, lan_conn)));
                     }
@@ -1194,6 +1195,8 @@ pub(super) fn run_connected(
         }
         final_ep.close_with_grace(Duration::from_millis(500)).await;
     });
+    let report = sh.direct_report.lock().unwrap().take();
+    if let Some(report) = report { report.finish(); }
     Ok(())
 }
 

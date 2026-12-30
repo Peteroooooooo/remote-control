@@ -630,7 +630,7 @@ impl Node {
         if addrs.is_empty() && st.store.get(&id).is_some_and(|d| !d.tell)
             && let Some(peer) = st.peers.get(&id)
         {
-            addrs.extend(peer.view_hints.iter().filter(|(_, t)| t.elapsed() < VIEW_HINT_TTL).map(|(a, _)| *a));
+            addrs.extend(peer.fresh_view_hints());
         }
         let list = |v: Vec<String>| v.join(",");
         let lan_only = super::peer::is_lan_temp(&st, &id);
@@ -662,16 +662,7 @@ impl Node {
     /// A viewer's selected direct path is a hint for a different local socket.
     /// Only path_status on this node's own connection may promote it to Store.
     pub(super) fn direct_seen(&self, id: EndpointId, addr: SocketAddr) -> Result<String> {
-        let ip = addr.ip().to_canonical();
-        let usable = addr.port() != 0
-            && !ip.is_unspecified()
-            && !ip.is_loopback()
-            && !ip.is_multicast()
-            && match ip {
-                std::net::IpAddr::V4(v4) => !v4.is_link_local() && !v4.is_broadcast(),
-                std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) != 0xfe80,
-            };
-        if !usable {
+        if !usable_direct_hint(addr) {
             return Err(anyhow!("unusable direct addr"));
         }
         let probe = {
@@ -684,10 +675,17 @@ impl Node {
             p.view_hints.retain(|(a, t)| *a != addr && t.elapsed() < VIEW_HINT_TTL);
             p.view_hints.insert(0, (addr, Instant::now()));
             p.view_hints.truncate(2);
-            !recent && p.conn.as_ref().is_some_and(|conn| {
-                conn.close_reason().is_none() && net::selected_path_kind_rtt(conn).0 == PathKind::Public
-                    && !net::has_direct_path(conn)
-            })
+            if recent && p.status != Status::Offline {
+                return Ok(String::new());
+            }
+            if let Some(conn) = p.conn.as_ref().filter(|c| c.close_reason().is_none()) {
+                net::selected_path_kind_rtt(conn).0 == PathKind::Public && !net::has_direct_path(conn)
+            } else {
+                p.status = Status::Checking;
+                p.redial = p.redial.wrapping_add(1);
+                self.sh.ensure(&mut st, id);
+                false
+            }
         };
         if probe {
             self.sh.ep().try_direct_addr(id, addr);

@@ -123,37 +123,53 @@ pub(super) fn hint_text(what: u8) -> Option<(&'static str, Vec<(String, String)>
 
 const CSV_HEADER: &str = "t_s,fps,mbps,rate_mbps,path,path_rtt_ms,frame_rtt_p50_ms,frame_rtt_p95_ms,host_p50_ms,host_p95_ms,encode_p50_ms,decode_p50_ms,local_p50_ms,local_p95_ms,total_est_ms,input_p50_ms,input_p95_ms,skipped_pct,size_p50_pct,size_max_pct,key_requests,lost,decode_errors,recovered,failed,sim_dropped,fec_pct,max_gap_ms,resend_asked,resend_saved,session_epoch,window_ms,state,host_sample_seq,rx_shard_B,assembled_frames,ready_frames,picture_age_ms";
 
-/// One outstanding local write per viewer. A stalled helper cannot block stats,
-/// decoding, or shutdown. Retry failure at most three times per refresh period.
+const DIRECT_REPORT_WAIT: Duration = Duration::from_millis(250);
+
+/// One outstanding local hint per viewer, with bounded retries and exit wait.
 #[derive(Default)]
-struct DirectReport {
+pub(super) struct DirectReport {
+    admitted: Option<usize>,
     observed: Option<SocketAddr>,
     next: Option<Instant>,
     attempts: u8,
-    pending: Option<std::thread::JoinHandle<(SocketAddr, bool)>>,
+    pending: Option<std::sync::mpsc::Receiver<(SocketAddr, bool)>>,
 }
 
 impl DirectReport {
+    pub(super) fn for_view(a: &ViewArgs, from_lobby: bool) -> Option<Self> {
+        // A standalone viewer can share a hint without taking its route from the node.
+        let report_direct = from_lobby || a.key.is_none();
+        report_direct.then(Self::default)
+    }
+
+    pub(super) fn admit(&mut self, conn: &Connection) {
+        self.admitted = Some(conn.stable_id());
+        self.observe(conn);
+    }
+
     fn observe(&mut self, conn: &Connection) {
+        // A paused/blocked viewer can have an active connection before its first Info.
+        if self.admitted != Some(conn.stable_id()) { return; }
         let now = Instant::now();
-        let direct = net::direct_addr(conn);
+        let direct = net::direct_addr(conn).filter(|a| crate::node::usable_direct_hint(*a));
         if self.observed != direct {
             self.observed = direct;
             self.next = None;
             self.attempts = 0;
         }
-        if self.pending.as_ref().is_some_and(|h| h.is_finished()) {
-            let outcome = self.pending.take().unwrap().join().ok();
-            if let Some((addr, accepted)) = outcome
-                && Some(addr) == direct
-                && accepted
-            {
+        if let Some(rx) = &self.pending {
+            let reply = match rx.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                result => result.ok(),
+            };
+            self.pending = None;
+            if let Some((addr, true)) = reply && Some(addr) == direct {
                 self.next = Some(now + crate::node::VIEW_HINT_TTL / 2);
                 self.attempts = 0;
             }
         }
         let Some(addr) = direct else { return };
-        if self.pending.is_some() || self.next.is_some_and(|due| now < due) {
+        if self.next.is_some_and(|due| now < due) {
             return;
         }
         self.attempts += 1;
@@ -167,18 +183,23 @@ impl DirectReport {
         let req = format!("direct-seen\t{}\t{addr}", conn.remote_id());
         #[cfg(windows)]
         let source = local().node.get().cloned();
+        let (tx, rx) = std::sync::mpsc::channel();
         self.pending = std::thread::Builder::new().name("view-direct-seen".into()).spawn(crate::session_log::worker(move || {
             #[cfg(windows)]
             let reply = if let Some(source) = source {
                 source.local_reply(&req)
             } else {
-                crate::node::call_here_with_wait(&req, Duration::from_millis(250))
+                crate::node::call_here_with_wait(&req, DIRECT_REPORT_WAIT)
             };
             #[cfg(not(windows))]
-            let reply = crate::node::call_here_with_wait(&req, Duration::from_millis(250));
+            let reply = crate::node::call_here_with_wait(&req, DIRECT_REPORT_WAIT);
             let accepted = reply.is_ok_and(|reply| reply == "ok\t");
-            (addr, accepted)
-        })).ok();
+            let _ = tx.send((addr, accepted));
+        })).ok().map(|_| rx);
+    }
+
+    pub(super) fn finish(self) {
+        if let Some(rx) = self.pending { let _ = rx.recv_timeout(DIRECT_REPORT_WAIT); }
     }
 }
 
@@ -307,7 +328,6 @@ pub(super) async fn stats_loop(
     let mut probe_done = !probe;
     let mut last_path = String::new();
     let mut last_reported_route: Option<(net::PathKind, Option<u64>)> = None;
-    let mut direct_report = from_lobby.then(DirectReport::default);
     let mut session_epoch = 1u64;
     let mut last_conn_id = sh.active_conn.lock().unwrap().stable_id();
     let mut host_sample_seq = 0u64;
@@ -378,7 +398,7 @@ pub(super) async fn stats_loop(
             last_reported_route = Some(route_key);
             route_status(path, path_rtt);
         }
-        if let Some(report) = &mut direct_report {
+        if let Some(report) = sh.direct_report.lock().unwrap().as_mut() {
             report.observe(&conn);
         }
         let ms = |us: u32| us as f64 / 1000.0;
@@ -689,6 +709,72 @@ async fn script_line(sh: &Shared, frames: &FrameQueue, line: &str) {
 mod tests {
     use super::*;
     use net::PathKind;
+
+    #[test]
+    fn direct_report_cli_uses_only_default_identity_without_changing_lobby_routes() {
+        use clap::Parser;
+        let id = SecretKey::generate().public().to_string();
+        let args = ["rc", "view", &id, "--addr", "192.0.2.3:5000", "--seconds", "1"];
+        let parse = |extra: &[&str]| match crate::Cli::try_parse_from(args.iter().chain(extra)).unwrap().cmd {
+            Some(crate::Cmd::View(a)) => a,
+            _ => unreachable!(),
+        };
+        let manual = parse(&[]);
+        assert!(DirectReport::for_view(&manual, false).is_some());
+        let custom = parse(&["--key", "other.key"]);
+        assert!(DirectReport::for_view(&custom, false).is_none());
+        assert!(DirectReport::for_view(&custom, true).is_some()); // hosted credentials, not a standalone key
+    }
+
+    #[tokio::test]
+    async fn direct_report_admission_is_per_connection_and_skips_loopback() {
+        const ALPN: &[u8] = b"test-view-report";
+        let builder = || Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled).clear_ip_transports()
+            .bind_addr("127.0.0.1:0").unwrap().alpns(vec![ALPN.to_vec()]);
+        let client = builder().bind().await.unwrap();
+        let host = builder().bind().await.unwrap();
+        let target = EndpointAddr::new(host.id()).with_ip_addr(host.bound_sockets()[0]);
+        let (outgoing, other) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(client.connect(target, ALPN), async { host.accept().await.unwrap().await.unwrap() })
+        }).await.unwrap();
+        let conn = outgoing.unwrap();
+        assert_eq!(conn.remote_id(), host.id());
+        assert!(net::direct_addr(&conn).unwrap().ip().is_loopback());
+        let previous = Some("192.0.2.3:5000".parse().unwrap());
+        let mut report = DirectReport { observed: previous, ..Default::default() };
+        report.observe(&conn);
+        assert_eq!(report.observed, previous); // an unadmitted stats tick cannot change the report
+        report.admit(&conn);
+        assert_eq!(report.observed, None); // sampled immediately, but not reportable
+        assert!(report.pending.is_none());
+        report.observed = previous;
+        report.observe(&other);
+        assert_eq!(report.observed, previous); // this connection has no Info of its own
+        report.observe(&conn);
+        assert_eq!(report.observed, None);
+    }
+
+    #[test]
+    fn direct_report_exit_gives_a_pending_reply_time_but_does_not_join_a_stalled_worker() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            tx.send(("192.0.2.3:5000".parse().unwrap(), true)).unwrap();
+        });
+        DirectReport { pending: Some(rx), ..Default::default() }.finish();
+        worker.join().unwrap();
+
+        let (stalled, rx) = std::sync::mpsc::channel();
+        let (finished, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            DirectReport { pending: Some(rx), ..Default::default() }.finish();
+            let _ = finished.send(());
+        });
+        assert!(done.recv_timeout(Duration::from_secs(2)).is_ok());
+        assert!(stalled.send(("192.0.2.3:5000".parse().unwrap(), false)).is_err());
+        assert!(DIRECT_REPORT_WAIT <= Duration::from_millis(250));
+    }
 
     #[test]
     fn easytier_degrade_hint_follows_live_kind_not_loopback_address() {
