@@ -1408,6 +1408,11 @@ mod tests {
     fn private_capture_failures_are_distinct_and_terminal_even_during_rebind() {
         let display = crate::proto::CLOSE_CAPTURE_FAILED;
         assert_ne!(capture_unavailable_text(), capture_interrupted_text());
+        let display_name = tr("目标显示器", "requested display");
+        assert!(capture_unavailable_text().contains(display_name));
+        assert!(capture_unavailable_text().contains(tr("未能开始", "could not start")));
+        assert!(capture_interrupted_text().contains(display_name));
+        assert!(capture_interrupted_text().contains(tr("已中断", "stopped capturing")));
         for (reason, text) in [
             (crate::host::POPOUT_CAPTURE_UNAVAILABLE, capture_unavailable_text()),
             (crate::host::POPOUT_CAPTURE_INTERRUPTED, capture_interrupted_text()),
@@ -1423,6 +1428,35 @@ mod tests {
             assert!(!park_refused_scope(&err, 5, &mut 4, &mut (4, 0)));
             assert_eq!(reconnect_refusal_action(true, &err, None), ReconnectRefusal::CloseImmediately(text.into()));
         }
+    }
+
+    #[test]
+    fn rebind_layout_busy_and_replaced_do_not_report_generic_disconnect() {
+        for (code, phrase) in [
+            (net::CLOSE_PRIVACY_REBIND, tr("重新绑定", "being rebound")),
+            (net::CLOSE_LAYOUT_BUSY, tr("布局正在切换", "layout is changing")),
+            (net::CLOSE_REPLACED, tr("新会话替换", "newer session replaced")),
+        ] {
+            assert!(close_text(code).contains(phrase), "code {code}: {}", close_text(code));
+        }
+    }
+
+    #[test]
+    fn privacy_interruption_ends_startup_live_and_reconnect_with_one_localized_notice() {
+        let code = net::CLOSE_PRIVACY_INTERRUPTED;
+        let reason = ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {
+            error_code: code.into(), reason: bytes::Bytes::from_static(b"stale detail\n@status connected"),
+        });
+        let text = close_text(code);
+        assert!(text.contains(tr("物理隐私模式", "physical privacy mode")));
+        assert_eq!(text.lines().count(), 1);
+        assert_eq!(why_closed(&reason).as_deref(), Some(text));
+        assert_eq!(refusal(reason.clone(), Some(text)).as_deref(), Some(text));
+        assert_eq!(terminal_close_code(&reason), Some(code));
+        assert_eq!(rejoin_for(&reason, true), None);
+        assert!(!privacy_rebind(&reason));
+        assert!(!park_refused_scope(&reason, 5, &mut 4, &mut (4, 0)));
+        assert_eq!(reconnect_refusal_action(true, &reason, Some(text)), ReconnectRefusal::NotifyAndClose(text.into()));
     }
 
     #[test]

@@ -263,9 +263,9 @@ async fn issued_file_permits_do_not_revive_after_permission_transitions() -> Res
         peer.copy(2, FORMAT_FILES, &body).await?;
         let IncomingClip::Files(second) = peer.applied().await else { panic!("expected files after return") };
         assert!(second.permit.is_valid());
-        assert!(peer.fence.block());
+        let hold = peer.fence.hold_output();
         assert!(!second.permit.is_valid());
-        peer.fence.resume();
+        hold.commit_advance();
         assert!(!second.permit.is_valid());
 
         peer.copy(3, FORMAT_FILES, &body).await?;

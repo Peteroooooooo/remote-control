@@ -307,7 +307,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
             if n == 2 { key.store(true, Ordering::Release); }
-            if n == 3 { output.block(); output.resume(); }
+            if n == 3 { output.hold_output().commit_advance(); }
             let stride = width as usize * 4;
             frames.send(Frame { width, height: 64, stride, bgra: vec![0; stride * 64] }).await?;
             let header = tokio::time::timeout(Duration::from_secs(3), async {

@@ -169,16 +169,23 @@ static TEST_COVER_TRANSITION: Mutex<()> = Mutex::new(());
 fn only_a_confirmed_failed_cover_can_reopen_the_same_output_epoch() {
     let _transition = TEST_COVER_TRANSITION.lock().unwrap();
     let privacy = PrivacyController::default();
-    let output = crate::video_tx::OutputFence::default();
     let epoch = cover_gen();
     let failure = anyhow!("startup timeout").context(CoverNotStarted);
-    assert!(output.block());
-    privacy.resume_failed_cover(&anyhow!("unknown child state"), epoch, &output, 1);
-    privacy.resume_failed_cover(&failure, epoch.wrapping_add(1), &output, 1);
-    privacy.resume_failed_cover(&failure, epoch, &output, 3);
-    assert_eq!(output.generation(), 1);
-    privacy.resume_failed_cover(&failure, epoch, &output, 1);
-    assert!(output.permits(2));
+    for (err, cover, change_output, valid) in [
+        (&anyhow!("unknown child state"), epoch, false, false),
+        (&failure, epoch.wrapping_add(1), false, false),
+        (&failure, epoch, true, false),
+        (&failure, epoch, false, true),
+    ] {
+        let output = std::sync::Arc::new(crate::video_tx::OutputFence::default());
+        let generation = output.generation();
+        let hold = output.hold_output();
+        if change_output { output.hold_output().commit_advance(); }
+        privacy.finish_failed_cover(err, cover, generation, hold);
+        assert_eq!(output.permits(output.generation()), valid);
+        assert_eq!(output.is_closed(), !valid);
+        assert!(!output.permits(generation));
+    }
 }
 
 struct Active {
@@ -829,12 +836,14 @@ impl PrivacyController {
 
     pub fn clear_pending_for_session(&self, _peer_id: &str, _session_id: u64) {}
 
-    pub(crate) fn resume_failed_cover(&self, err: &anyhow::Error, epoch: u64,
-        output: &crate::video_tx::OutputFence, blocked: u64) {
+    pub(crate) fn finish_failed_cover(&self, err: &anyhow::Error, epoch: u64, generation: u64,
+        hold: crate::video_tx::OutputHold) {
         if err.is::<CoverNotStarted>() && let Ok(state) = self.op_lock.try_lock()
             && cover_gen() == epoch && matches!(state.cover, Cover::Idle)
         {
-            output.resume_verified(blocked, true);
+            if let Err(stale) = hold.commit_if_current(generation) { stale.fail_close(); }
+        } else {
+            hold.fail_close();
         }
     }
 

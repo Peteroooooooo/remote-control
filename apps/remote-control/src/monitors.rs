@@ -22,9 +22,9 @@ use windows::{
                     DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180,
                     DXGI_MODE_ROTATION_ROTATE270,
                 },
-                CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1,
+                CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, DXGI_OUTPUT_DESC, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1,
             },
-            Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW},
+            Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, HMONITOR},
         },
     },
     core::{HSTRING, Interface},
@@ -502,6 +502,22 @@ fn output_matches(d: windows::Win32::Graphics::Dxgi::DXGI_OUTPUT_DESC, name: &st
         && d.DeviceName.into_iter().take_while(|&c| c != 0).eq(name.encode_utf16())
 }
 
+fn open_output_rect(live: DXGI_OUTPUT_DESC, snapshot: &MonitorDesc, monitor: HMONITOR, pinned: bool) -> Result<RECT> {
+    let rect = RECT {
+        left: snapshot.x,
+        top: snapshot.y,
+        right: snapshot.x + snapshot.width as i32,
+        bottom: snapshot.y + snapshot.height as i32,
+    };
+    let identity_ok = output_matches(live, &snapshot.name, Some(monitor));
+    let layout_drifted = live.DesktopCoordinates != rect || rotation_degrees(live.Rotation) != snapshot.rotation;
+    if !identity_ok && pinned {
+        return Err(anyhow::Error::new(DisplayUnavailable).context("open:output_mismatch"));
+    }
+    if !identity_ok || layout_drifted { bail!(DisplayPending); }
+    Ok(rect)
+}
+
 pub fn rotation_degrees(r: DXGI_MODE_ROTATION) -> u16 {
     match r {
         DXGI_MODE_ROTATION_ROTATE90 => 90,
@@ -875,11 +891,11 @@ fn enumerate_private(vd: Option<&VirtualDisplayManager>, id: &str) -> Result<Vec
         let (paths, _modes) = crate::ccd::query_active_config()
             .context(DisplayUnavailable)
             .context("open:ccd_query")?;
-        let (live, fresh) = private_displays(vd, &paths, id)
-            .map_err(|reason| anyhow::Error::new(DisplayUnavailable).context(reason).context("open:confirm_private"))?;
-        if !fresh {
-            return Err(anyhow::Error::new(DisplayUnavailable).context("open:ccd_not_fresh"));
-        }
+        let live = match private_displays(vd, &paths, id) {
+            Ok((live, true)) => live,
+            Ok((_, false)) => return Err(anyhow::Error::msg(DisplayPending).context("open:ccd_not_fresh")),
+            Err(reason) => return Err(anyhow::Error::new(DisplayUnavailable).context(reason).context("open:confirm_private")),
+        };
         let mut found = enumerate_outputs(&live, &[], &[])?;
         // A fresh mapping has exactly one named entry per path, in CCD order.
         for (display, path) in live.iter().zip(&paths) {
@@ -1000,14 +1016,7 @@ pub(crate) fn open_snapshot(sel: &Selection, cached_gpu: &mut Option<Gpu>, snaps
             );
         }
     }
-    let m = &list[i];
-    let rect = RECT {
-        left: m.x,
-        top: m.y,
-        right: m.x + m.width as i32,
-        bottom: m.y + m.height as i32,
-    };
-    log!("streaming display {}/{} ({})", i + 1, list.len(), m.name);
+    log!("streaming display {}/{} ({})", i + 1, list.len(), list[i].name);
     let reprobe = s.switch || s.list.as_ref() != list.as_slice();
     let previous_factory = s.factory.clone();
     s.list = list.into();
@@ -1020,15 +1029,7 @@ pub(crate) fn open_snapshot(sel: &Selection, cached_gpu: &mut Option<Gpu>, snaps
 
     let f = found.swap_remove(i);
     let live_desc = unsafe { f.output.GetDesc()? };
-    if !output_matches(live_desc, &f.desc.name, Some(windows::Win32::Graphics::Gdi::HMONITOR(f.monitor as _)))
-        || live_desc.DesktopCoordinates != rect || rotation_degrees(live_desc.Rotation) != f.desc.rotation
-    {
-        log!("capture: output detached or its name/monitor handle changed");
-        if sel.is_detached() || private_id.is_some() {
-            return Err(anyhow::Error::new(DisplayUnavailable).context("open:output_mismatch"));
-        }
-        return Err(anyhow::Error::msg(DisplayPending));
-    }
+    let rect = open_output_rect(live_desc, &f.desc, HMONITOR(f.monitor as _), sel.is_detached() || private_id.is_some())?;
     unsafe {
         let reprobe = reprobe || previous_factory.is_some_and(|factory| !factory.IsCurrent().as_bool());
         let target_luid = f.adapter.GetDesc1()?.AdapterLuid;
@@ -1516,6 +1517,35 @@ mod tests {
         d.Monitor = HMONITOR(2usize as *mut _);
         assert!(!output_matches(d, "DISPLAY1", Some(original)));
     }
+
+    #[test]
+    fn issue155_open_retries_layout_only_and_rejects_replaced_pinned_output() {
+        let snapshot = mon("DISPLAY2", -1920, false);
+        let rect = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+        let monitor = HMONITOR(1usize as *mut _);
+        let mut live = DXGI_OUTPUT_DESC {
+            AttachedToDesktop: true.into(), DesktopCoordinates: rect, Monitor: monitor, ..Default::default()
+        };
+        for (c, value) in live.DeviceName.iter_mut().zip(snapshot.name.encode_utf16()) { *c = value; }
+        assert_eq!(open_output_rect(live, &snapshot, monitor, true).unwrap(), rect);
+
+        let resized = DXGI_OUTPUT_DESC { DesktopCoordinates: RECT { bottom: 1200, ..rect }, ..live };
+        let rotated = DXGI_OUTPUT_DESC { Rotation: DXGI_MODE_ROTATION_ROTATE90, ..live };
+        for changed in [resized, rotated] {
+            for pinned in [true, false] {
+                let err = open_output_rect(changed, &snapshot, monitor, pinned).unwrap_err();
+                assert!(err.is::<DisplayPending>() && !err.is::<DisplayUnavailable>());
+            }
+        }
+        let replacement = HMONITOR(2usize as *mut _);
+        for changed in [live, resized, rotated] {
+            let err = open_output_rect(changed, &snapshot, replacement, true).unwrap_err();
+            assert!(err.is::<DisplayUnavailable>() && !err.is::<DisplayPending>());
+            assert_eq!(err.to_string(), "open:output_mismatch");
+            assert!(open_output_rect(changed, &snapshot, replacement, false).unwrap_err().is::<DisplayPending>());
+        }
+    }
+
 
     #[test]
     fn issue68_plain_detached_needs_fresh_id_selection_even_when_dxgi_matches() {

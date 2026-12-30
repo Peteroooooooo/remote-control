@@ -83,6 +83,8 @@ pub const CLOSE_PRIVACY_REBIND: u32 = 15;
 pub const CLOSE_LAYOUT_BUSY: u32 = 16;
 /// A newer generation of the same logical session replaced this connection.
 pub const CLOSE_REPLACED: u32 = 17;
+/// Privacy screen protection was interrupted (e.g. secure desktop / UAC) and the session was closed to protect local privacy.
+pub const CLOSE_PRIVACY_INTERRUPTED: u32 = 18;
 
 
 /// Largest control message accepted. Bulk data (clipboard) goes on its own streams.

@@ -1218,7 +1218,7 @@ mod tests {
         assert_eq!(cause(&resolve(true, Some(-3801)).unwrap_err()), Cause::Permission);
         assert_eq!(cause(&resolve(false, Some(-3815)).unwrap_err()), Cause::Topology);
         assert_eq!(cause(&resolve(false, Some(-3817)).unwrap_err()), Cause::UserStopped);
-        assert!(sh.output.block());
+        let _hold = sh.output.hold_output();
         assert_eq!(cause(&resolve(false, Some(-3817)).unwrap_err()), Cause::UserStopped);
         assert!(resolve(false, Some(-3821)).is_ok());
     }

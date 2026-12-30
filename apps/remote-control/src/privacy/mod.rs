@@ -103,6 +103,7 @@ enum OverlayHandle {
     #[cfg(test)]
     Fake {
         healthy: Arc<std::sync::atomic::AtomicBool>,
+        desktop_shown: Arc<std::sync::atomic::AtomicBool>,
         stopped: Arc<std::sync::atomic::AtomicBool>,
         cursor_hidden: Arc<std::sync::atomic::AtomicBool>,
     },
@@ -120,7 +121,7 @@ impl OverlayHandle {
         match self {
             Self::Real(g) => g.is_healthy(),
             #[cfg(test)]
-            Self::Fake { healthy, .. } => healthy.load(Ordering::SeqCst),
+            Self::Fake { healthy, desktop_shown, .. } => healthy.load(Ordering::SeqCst) && desktop_shown.load(Ordering::SeqCst),
         }
     }
     fn hide_cursor(&mut self) {
@@ -172,11 +173,14 @@ struct PrivacyLease {
 enum ScheduledAction {
     PrivacyDisconnect { lease_id: u64, owner_peer_id: String, retries_left: u8 },
     IdleLock { peer_id: String, console_session_id: Option<u32> },
+    OverlayExitLock { lease_id: u64, console_session_id: Option<u32> },
 }
 
 #[derive(Default)]
 struct SchedulerState {
     deadline: Option<(Instant, ScheduledAction)>,
+    // Immediate session-bound lock, independent of cancelable reconnect grace.
+    exit_lock: Option<ScheduledAction>,
     stopped: bool,
     started: bool,
 }
@@ -223,7 +227,6 @@ struct EnableDeps<'a> {
     desktop_shown: Box<dyn Fn() -> bool + 'a>,
     start_blocker: Box<dyn FnOnce() -> Option<InputBlocker> + 'a>,
     probe_console: Box<dyn FnOnce() -> Option<u32> + 'a>,
-    lock_fn: Box<dyn FnOnce(bool, Option<u32>) -> bool + 'a>,
 }
 
 #[derive(Clone)]
@@ -339,7 +342,11 @@ impl PrivacyController {
         self.cancel_deadline(|a| match a {
             ScheduledAction::PrivacyDisconnect { lease_id, .. } => transferred == Some(*lease_id),
             ScheduledAction::IdleLock { peer_id, .. } => peer_id == from,
+            ScheduledAction::OverlayExitLock { .. } => false,
         });
+        if let Some(id) = transferred && self.was_overlay_lease_broken(id) {
+            self.disable_overlay_on_break_locked(id, "transfer_owner");
+        }
         if let Some(vd) = &self.inner.vdisplay {
             vd.transfer_owner(from, to, to_name);
         }
@@ -359,6 +366,7 @@ impl PrivacyController {
     pub(crate) fn prepare_primary(&self, peer: &str, _trusted: bool) -> Result<bool> {
         self.prepare_primary_with(
             peer,
+            || current_console_session_id(true), // The active console, not this process's session.
             || self.physical_display_healthy(),
             || self.disable_physical_topology(),
             InputBlocker::start,
@@ -369,6 +377,7 @@ impl PrivacyController {
     fn prepare_primary_with(
         &self,
         peer: &str,
+        active_console: impl FnOnce() -> Option<u32>,
         physical_healthy: impl FnOnce() -> bool,
         remove_physical: impl FnOnce() -> Result<()>,
         start_blocker: impl FnOnce() -> Option<InputBlocker>,
@@ -388,7 +397,8 @@ impl PrivacyController {
         }
         let probe = match self.inner.lease.lock().unwrap().as_ref() {
             Some(l) => match &l.backend {
-                PrivacyBackend::Overlay { guard } if !guard.is_healthy() => LeaseProbe::OverlayBroken(l.lease_id),
+                PrivacyBackend::Overlay { guard } if !guard.is_healthy() || l.console_session_id.is_none()
+                    || l.console_session_id != active_console() => LeaseProbe::OverlayBroken(l.lease_id),
                 PrivacyBackend::Physical => LeaseProbe::Physical(l.lease_id),
                 _ => LeaseProbe::Healthy,
             },
@@ -396,9 +406,8 @@ impl PrivacyController {
         };
         match probe {
             LeaseProbe::OverlayBroken(lease_id) => {
-                log!("privacy: overlay unhealthy on reconnect (lease={lease_id}); locking before teardown");
-                self.disable_overlay_on_break_locked(lease_id, "prepare_primary", lock_fn);
-                return Ok(false);
+                self.disable_overlay_on_break_locked(lease_id, "prepare_primary");
+                bail!("{}", tr("黑屏遮罩不可用，已停止连接", "Privacy overlay unavailable; connection stopped"));
             }
             LeaseProbe::Physical(lease_id) => {
                 if !physical_healthy() {
@@ -416,7 +425,13 @@ impl PrivacyController {
                     }
                 }
             }
-            LeaseProbe::Healthy => {}
+            LeaseProbe::Healthy => {
+                // The admitted owner reclaimed the still-healthy mask. Old capture workers and
+                // already-dequeued disconnects must not be able to tear down the new lease.
+                if let Some(l) = self.inner.lease.lock().unwrap().as_mut() {
+                    l.lease_id = self.inner.next_lease_id.fetch_add(1, Ordering::SeqCst);
+                }
+            }
         }
         Ok(true)
     }
@@ -471,7 +486,6 @@ impl PrivacyController {
             desktop_shown: Box::new(crate::desktop::user_desktop_shown),
             start_blocker: Box::new(InputBlocker::start),
             probe_console: Box::new(|| current_console_session_id(self.inner.service)),
-            lock_fn: Box::new(lock_workstation_and_wait),
         };
         self.enable_inner_with(session_id, peer_id, peer_name, preferred, prefer_physical, request, close_detached, deps)
     }
@@ -549,14 +563,14 @@ impl PrivacyController {
                 )?;
             }
             Some(ExistingLease::Overlay { lease_id, healthy }) => {
-                self.cancel_deadline(|a| matches!(a, ScheduledAction::PrivacyDisconnect { lease_id: id, .. } if *id == lease_id));
-                if healthy {
+                if healthy && !self.was_overlay_lease_broken(lease_id) {
+                    self.cancel_deadline(|a| matches!(a, ScheduledAction::PrivacyDisconnect { lease_id: id, .. } if *id == lease_id));
                     return Ok(PrivacyEnableOutcome { lease_id, display_id: None, notice: String::new(), pending: false });
                 }
-                self.disable_overlay_on_break_locked(lease_id, "enable", deps.lock_fn);
+                self.disable_overlay_on_break_locked(lease_id, "enable");
                 bail!("{}", tr(
-                    "黑屏隐私遮罩窗口已失效，已关闭隐私屏，请重试",
-                    "Black-screen privacy overlay is no longer active; privacy screen was turned off. Please retry."
+                    "黑屏隐私保护已中断，请重新连接",
+                    "Black-screen privacy protection was interrupted. Please reconnect."
                 ));
             }
             None => {}
@@ -812,12 +826,16 @@ impl PrivacyController {
     ) -> Result<()> {
         let taken = self.inner.pending_overlay.lock().unwrap().take();
         drop(taken);
-        self.cancel_deadline(|_| true);
         let (lease_id, is_physical, console_session_id) = {
             let st = self.inner.lease.lock().unwrap();
-            let Some(a) = st.as_ref() else { return Ok(()) };
+            let Some(a) = st.as_ref() else {
+                drop(st);
+                self.cancel_deadline(|_| true);
+                return Ok(());
+            };
             (a.lease_id, matches!(a.backend, PrivacyBackend::Physical), a.console_session_id)
         };
+        let lock_first = lock_first || self.was_overlay_lease_broken(lease_id);
         log!("privacy: disabling {} (lease={lease_id}, lock_first={lock_first})", if is_physical { "physical" } else { "overlay" });
         if lock_first && !lock_fn(self.inner.service, console_session_id) {
             log!("privacy: workstation lock not confirmed (lease={lease_id}); keeping protection active");
@@ -837,6 +855,7 @@ impl PrivacyController {
             }
             return Err(e);
         }
+        self.cancel_deadline(|_| true);
         let Some(active) = self.inner.lease.lock().unwrap().take() else { return Ok(()) };
         drop(active.input_blocker);
         if let PrivacyBackend::Overlay { mut guard } = active.backend {
@@ -848,38 +867,35 @@ impl PrivacyController {
         Ok(())
     }
 
-    /// Tears down an active overlay lease ONLY if `lease_id` matches the current lease.
+    /// Fence only the matching lease; never wait for workstation lock on the capture thread.
     pub fn disable_overlay_on_break(&self, lease_id: u64, reason: &str) -> bool {
         let _op = self.inner.op_lock.lock().unwrap();
-        self.disable_overlay_on_break_locked(lease_id, reason, lock_workstation_and_wait)
+        self.disable_overlay_on_break_locked(lease_id, reason)
     }
 
-    fn disable_overlay_on_break_locked(
-        &self, lease_id: u64, reason: &str, lock_fn: impl FnOnce(bool, Option<u32>) -> bool,
-    ) -> bool {
-        let console_session_id = match self.inner.lease.lock().unwrap().as_ref() {
-            Some(l) if l.lease_id == lease_id && matches!(l.backend, PrivacyBackend::Overlay { .. }) => l.console_session_id,
-            _ => return false,
+    fn disable_overlay_on_break_locked(&self, lease_id: u64, reason: &str) -> bool {
+        let lease = self.inner.lease.lock().unwrap();
+        let Some(l) = lease.as_ref().filter(|l| l.lease_id == lease_id) else { return false };
+        let PrivacyBackend::Overlay { guard } = &l.backend else { return false };
+        self.inner.last_broken_overlay_lease.store(lease_id, Ordering::Release);
+        // A desktop switch can race a health probe. Only the guard can attest child death.
+        let alive = guard.is_alive();
+        log!("privacy: interrupted overlay lease={lease_id}, reason={reason}, child_alive={alive}");
+        let action = if alive {
+            ScheduledAction::PrivacyDisconnect { lease_id, owner_peer_id: l.owner_peer_id.clone(), retries_left: 24 }
+        } else {
+            ScheduledAction::OverlayExitLock { lease_id, console_session_id: l.console_session_id }
         };
-        log!("privacy: overlay broken (lease={lease_id}, reason={reason}); locking before teardown");
-        if !lock_fn(self.inner.service, console_session_id) {
-            log!("privacy: workstation lock not confirmed on overlay break (lease={lease_id}, reason={reason})");
-        }
-        self.cancel_deadline(|a| matches!(a, ScheduledAction::PrivacyDisconnect { lease_id: id, .. } if *id == lease_id));
-        let taken = {
-            let mut st = self.inner.lease.lock().unwrap();
-            if st.as_ref().is_some_and(|l| l.lease_id == lease_id) { st.take() } else { None }
-        };
-        if let Some(active) = taken {
-            self.inner.last_broken_overlay_lease.store(lease_id, Ordering::Release);
+        drop(lease);
+        if let Err(e) = self.queue_action(Duration::ZERO, action) {
+            log!("privacy: cannot start overlay cleanup: {e}; retaining lease and local input protection");
+        } else if !alive {
+            // InputBlocker and OverlayGuard both release their OS resources on drop.
+            let active = self.inner.lease.lock().unwrap().take().unwrap();
             drop(active.input_blocker);
-            if let PrivacyBackend::Overlay { mut guard } = active.backend { guard.stop(); }
-            if !crate::host::any_desktop_active() {
-                self.restore_dpi_if_idle_locked();
-            }
-            return true;
+            drop(active.backend);
         }
-        false
+        true
     }
 
     fn disable_physical_on_break_locked(
@@ -924,6 +940,7 @@ impl PrivacyController {
     pub fn on_peer_connected(&self, peer_id: &str) -> bool {
         self.cancel_deadline(|a| match a {
             ScheduledAction::IdleLock { peer_id: p, .. } => should_cancel_grace(p, peer_id),
+            ScheduledAction::OverlayExitLock { .. } => false,
             ScheduledAction::PrivacyDisconnect { owner_peer_id, .. } => should_cancel_grace(owner_peer_id, peer_id),
         });
         let mut st = self.inner.lease.lock().unwrap();
@@ -936,8 +953,8 @@ impl PrivacyController {
     }
 
     pub fn on_peer_disconnected(&self, peer_id: &str, grace: Duration) {
+        let op = self.inner.op_lock.lock().unwrap();
         let action = {
-            let _op = self.inner.op_lock.lock().unwrap();
             if !crate::host::peer_has_primary(peer_id) {
                 let taken = {
                     let mut pending = self.inner.pending_overlay.lock().unwrap();
@@ -952,19 +969,21 @@ impl PrivacyController {
             let st = self.inner.lease.lock().unwrap();
             let Some(a) = st.as_ref() else { return };
             if a.owner_peer_id != peer_id || crate::host::peer_has_primary(peer_id) { return; }
+            if self.was_overlay_lease_broken(a.lease_id) {
+                // Do not replace the break's 24 retries with normal disconnect grace.
+                return;
+            }
             ScheduledAction::PrivacyDisconnect { lease_id: a.lease_id, owner_peer_id: peer_id.to_owned(), retries_left: 6 }
         };
-        self.schedule_action(grace, action);
+        self.schedule_action(op, grace, action);
     }
 
     pub fn lock_on_disconnect(&self, peer_id: &str, grace: Duration) {
-        let console_session_id = {
-            let _op = self.inner.op_lock.lock().unwrap();
-            if self.is_active() || crate::host::any_desktop_active() { return; }
-            current_console_session_id(self.inner.service)
-        };
+        let op = self.inner.op_lock.lock().unwrap();
+        if self.is_active() || crate::host::any_desktop_active() { return; }
+        let console_session_id = current_console_session_id(self.inner.service);
         log!("privacy: lock-on-disconnect scheduled in {} s", grace.as_secs());
-        self.schedule_action(grace, ScheduledAction::IdleLock { peer_id: peer_id.to_owned(), console_session_id });
+        self.schedule_action(op, grace, ScheduledAction::IdleLock { peer_id: peer_id.to_owned(), console_session_id });
     }
 
     pub(crate) fn disconnect_lease(&self, lease_id: u64, peer: Option<&str>) -> Result<()> {
@@ -998,7 +1017,7 @@ impl PrivacyController {
         let pending = {
             let mut st = self.inner.scheduler.lock().unwrap();
             st.stopped = true;
-            st.deadline.take().map(|(_, action)| action)
+            st.exit_lock.take().or_else(|| st.deadline.take().map(|(_, action)| action))
         };
         self.inner.scheduler_cv.notify_all();
         let _op = self.inner.op_lock.lock().unwrap();
@@ -1016,9 +1035,11 @@ impl PrivacyController {
                     }
                     bail!("{}", tr("未能确认 Windows 已锁定，隐私屏保持开启", "Could not confirm Windows lock; keeping privacy screen active"));
                 }
-            } else if let Some(ScheduledAction::IdleLock { console_session_id, .. }) = pending
-                && !crate::host::any_desktop_active()
-            {
+            } else if let Some(console_session_id) = match pending {
+                Some(ScheduledAction::OverlayExitLock { console_session_id, .. }) => Some(console_session_id),
+                Some(ScheduledAction::IdleLock { console_session_id, .. }) if !crate::host::any_desktop_active() => Some(console_session_id),
+                _ => None,
+            } {
                 log!("privacy: shutdown executing pending idle lock");
                 if !lock_fn(self.inner.service, console_session_id) {
                     log!("privacy: shutdown pending idle lock not confirmed");
@@ -1048,7 +1069,7 @@ impl PrivacyController {
     ) -> Result<()> {
         let _op = self.inner.op_lock.lock().unwrap();
         let st = self.inner.lease.lock().unwrap();
-        if let Some(a) = st.as_ref() && (peer.is_empty() || a.owner_peer_id != peer || a.lock_failed) {
+        if let Some(a) = st.as_ref() && (peer.is_empty() || a.owner_peer_id != peer || a.lock_failed || self.was_overlay_lease_broken(a.lease_id)) {
             return Err(crate::monitors::DisplayUnavailable.into());
         }
         register(None);
@@ -1062,7 +1083,7 @@ impl PrivacyController {
         let vd = self.inner.vdisplay.as_ref().context("Display manager unavailable")?;
         let _topology = vd.lock_for_dpi();
         if let Some(l) = self.inner.lease.lock().unwrap().as_ref() {
-            if l.owner_peer_id != peer || l.lock_failed {
+            if l.owner_peer_id != peer || l.lock_failed || self.was_overlay_lease_broken(l.lease_id) {
                 return Err(crate::monitors::DisplayUnavailable.into());
             }
             if matches!(l.backend, PrivacyBackend::Physical) && !m.is_virtual {
@@ -1118,24 +1139,30 @@ impl PrivacyController {
         }
     }
 
-    fn schedule_action(&self, delay: Duration, action: ScheduledAction) {
+    fn schedule_action(&self, op: std::sync::MutexGuard<'_, ()>, delay: Duration, action: ScheduledAction) {
+        if let Err(e) = self.queue_action(delay, action.clone()) {
+            drop(op);
+            if self.inner.scheduler.lock().unwrap().stopped { return; }
+            log!("privacy: scheduler unavailable ({e}); settling disconnect immediately");
+            self.execute_scheduled(action);
+        }
+    }
+
+    fn queue_action(&self, delay: Duration, action: ScheduledAction) -> Result<()> {
         let mut st = self.inner.scheduler.lock().unwrap();
-        if st.stopped { return; }
-        st.deadline = Some((Instant::now() + delay, action.clone()));
+        if st.stopped { bail!("privacy scheduler stopped"); }
         if !st.started {
-            let weak: Weak<Inner> = Arc::downgrade(&self.inner);
-            match thread::Builder::new().name("privacy-scheduler".into()).spawn(move || Self::scheduler_loop(weak)) {
-                Ok(_) => st.started = true,
-                Err(e) => {
-                    st.deadline = None;
-                    drop(st);
-                    log!("privacy: scheduler thread spawn failed ({e}); settling immediately");
-                    self.execute_scheduled(action);
-                    return;
-                }
-            }
+            let weak = Arc::downgrade(&self.inner);
+            thread::Builder::new().name("privacy-scheduler".into()).spawn(move || Self::scheduler_loop(weak))?;
+            st.started = true;
+        }
+        if matches!(action, ScheduledAction::OverlayExitLock { .. }) {
+            st.exit_lock = Some(action);
+        } else {
+            st.deadline = Some((Instant::now() + delay, action));
         }
         self.inner.scheduler_cv.notify_all();
+        Ok(())
     }
 
     fn scheduler_loop(weak: Weak<Inner>) {
@@ -1145,6 +1172,7 @@ impl PrivacyController {
                 let mut st = inner.scheduler.lock().unwrap();
                 loop {
                     if st.stopped { return; }
+                    if let Some(action) = st.exit_lock.take() { break action; }
                     match st.deadline.clone() {
                         None => st = inner.scheduler_cv.wait(st).unwrap(),
                         Some((at, action)) => {
@@ -1164,35 +1192,54 @@ impl PrivacyController {
     }
 
     fn execute_scheduled(&self, action: ScheduledAction) {
+        self.execute_scheduled_with(action, lock_workstation_and_wait)
+    }
+
+    fn execute_scheduled_with(&self, action: ScheduledAction, lock_fn: impl FnOnce(bool, Option<u32>) -> bool) {
         match action {
             ScheduledAction::PrivacyDisconnect { lease_id, owner_peer_id, retries_left } => {
-                let retry = {
-                    let _op = self.inner.op_lock.lock().unwrap();
-                    let still_matches = self.inner.lease.lock().unwrap().as_ref()
-                        .is_some_and(|l| l.lease_id == lease_id && l.owner_peer_id == owner_peer_id)
-                        && !crate::host::peer_has_primary(&owner_peer_id);
-                    if still_matches && let Err(e) = self.disable_locked_with(true, || self.disable_physical_topology(), lock_workstation_and_wait) {
-                        log!("privacy: disconnect lock/unmask failed (lease={lease_id}, retries_left={retries_left}): {e:#}");
-                        retries_left > 0
-                    } else {
-                        false
+                let _op = self.inner.op_lock.lock().unwrap();
+                let interrupted = self.was_overlay_lease_broken(lease_id);
+                let (exited, defer_lock) = {
+                    let st = self.inner.lease.lock().unwrap();
+                    let Some(l) = st.as_ref().filter(|l| l.lease_id == lease_id && l.owner_peer_id == owner_peer_id) else { return };
+                    if !interrupted && crate::host::peer_has_primary(&owner_peer_id) { return; }
+                    match &l.backend {
+                        PrivacyBackend::Overlay { guard } if interrupted => (!guard.is_alive(), !guard.is_healthy()),
+                        _ => (false, false),
                     }
                 };
-                if retry {
-                    self.schedule_action(
-                        Duration::from_secs(5),
-                        ScheduledAction::PrivacyDisconnect {
-                            lease_id,
-                            owner_peer_id,
-                            retries_left: retries_left - 1,
-                        },
-                    );
+                if exited {
+                    self.disable_overlay_on_break_locked(lease_id, "overlay_exited");
+                    return;
                 }
+                if !defer_lock {
+                    match self.disable_locked_with(true, || self.disable_physical_topology(), lock_fn) {
+                        Ok(()) => return,
+                        Err(e) => log!("privacy: disconnect lock/unmask failed (lease={lease_id}, retries_left={retries_left}): {e:#}"),
+                    }
+                }
+                if retries_left > 0
+                    && let Err(e) = self.queue_action(Duration::from_secs(5), ScheduledAction::PrivacyDisconnect {
+                        lease_id, owner_peer_id, retries_left: retries_left - 1,
+                    })
+                {
+                    log!("privacy: cannot requeue disconnect (lease={lease_id}): {e}");
+                }
+            }
+            ScheduledAction::OverlayExitLock { lease_id, console_session_id } => {
+                let _op = self.inner.op_lock.lock().unwrap();
+                if self.is_active() || !self.was_overlay_lease_broken(lease_id) { return; }
+                // The old primary can still be registered while its interrupted connection closes.
+                if !lock_fn(self.inner.service, console_session_id) {
+                    log!("privacy: exited overlay lock not confirmed (lease={lease_id})");
+                }
+                if !crate::host::any_desktop_active() { self.restore_dpi_if_idle_locked(); }
             }
             ScheduledAction::IdleLock { console_session_id, .. } => {
                 let _op = self.inner.op_lock.lock().unwrap();
                 if self.is_active() || crate::host::any_desktop_active() { return; }
-                if !lock_workstation_and_wait(self.inner.service, console_session_id) {
+                if !lock_fn(self.inner.service, console_session_id) {
                     log!("privacy: disconnect lock not confirmed");
                 }
             }
@@ -1221,6 +1268,7 @@ mod pending_overlay_tests {
         (
             OverlayHandle::Fake {
                 healthy: healthy.clone(),
+                desktop_shown: Arc::new(AtomicBool::new(true)),
                 stopped: stopped.clone(),
                 cursor_hidden: cursor_hidden.clone(),
             },
@@ -1247,7 +1295,6 @@ mod pending_overlay_tests {
             desktop_shown: Box::new(|| false),
             start_blocker: Box::new(|| panic!("start_blocker must not run while locked")),
             probe_console: Box::new(|| Some(1)),
-            lock_fn: Box::new(|_, _| true),
         }
     }
 
@@ -1263,7 +1310,6 @@ mod pending_overlay_tests {
             desktop_shown: Box::new(|| false),
             start_blocker: Box::new(|| panic!("start_blocker must not run while locked")),
             probe_console: Box::new(move || console_sid),
-            lock_fn: Box::new(|_, _| true),
         }
     }
 
@@ -1405,7 +1451,6 @@ mod pending_overlay_tests {
                     desktop_shown: Box::new(|| false),
                     start_blocker: Box::new(|| Some(InputBlocker::noop())),
                     probe_console: Box::new(|| Some(1)),
-                    lock_fn: Box::new(|_, _| true),
                 },
             )
             .unwrap();
@@ -1452,7 +1497,6 @@ mod pending_overlay_tests {
                     desktop_shown: Box::new(|| false),
                     start_blocker: Box::new(|| panic!("must not start blocker while locked")),
                     probe_console: Box::new(|| Some(1)),
-                    lock_fn: Box::new(|_, _| true),
                 },
             )
             .unwrap();
@@ -1499,7 +1543,6 @@ mod pending_overlay_tests {
                     desktop_shown: Box::new(|| false),
                     start_blocker: Box::new(|| panic!("must not start blocker while locked")),
                     probe_console: Box::new(|| Some(1)),
-                    lock_fn: Box::new(|_, _| true),
                 },
             )
             .unwrap();

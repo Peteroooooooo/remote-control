@@ -85,10 +85,9 @@ pub use rc_net::net::*;
 pub use rc_proto::proto::{
     CLOSE_BUSY, CLOSE_DENIED, CLOSE_DISCONNECTED, CLOSE_HANDOFF, CLOSE_LOCKED,
     CLOSE_NO_ANSWER, CLOSE_NO_DIRECT, CLOSE_NOT_MET, CLOSE_REPLACED,
-    CLOSE_SHUTDOWN, CLOSE_STOPPED, CLOSE_TAKEN_OVER,
+    CLOSE_SHUTDOWN, CLOSE_STOPPED, CLOSE_TAKEN_OVER, CLOSE_LAYOUT_BUSY, CLOSE_PRIVACY_REBIND,
+    CLOSE_PRIVACY_INTERRUPTED,
 };
-#[cfg(any(test, win_mac_desktop))]
-pub use rc_proto::proto::{CLOSE_LAYOUT_BUSY, CLOSE_PRIVACY_REBIND};
 #[cfg(any(test, feature = "desktop"))]
 pub use rc_proto::proto::CLOSE_USER_EXIT;
 
@@ -129,6 +128,13 @@ pub fn close_text(code: u32) -> &'static str {
             "No direct path available; public nodes don't relay desktop video or audio (add a private relay)",
         ),
         CLOSE_DISCONNECTED => tr("对方已断开连接", "Disconnected by remote PC"),
+        CLOSE_PRIVACY_INTERRUPTED => tr(
+            "黑屏遮罩已停止（进入安全桌面或遮罩意外退出），本次连接已结束。UAC 期间如需遮蔽实体屏幕，请使用物理隐私模式；UAC 仍须在对方电脑上确认。",
+            "Session ended: the black-screen overlay stopped (secure desktop or unexpected exit). Use physical privacy mode to keep the display private during UAC. UAC confirmation stays on the host.",
+        ),
+        CLOSE_PRIVACY_REBIND => tr("隐私显示器正在重新绑定", "The privacy display is being rebound."),
+        CLOSE_LAYOUT_BUSY => tr("显示布局正在切换", "The display layout is changing."),
+        CLOSE_REPLACED => tr("连接已被新会话替换", "A newer session replaced this connection."),
         CLOSE_HANDOFF => tr("对方正在切换后台服务", "Remote PC is switching to background service"),
         CLOSE_TAKEN_OVER => tr("已被另一台设备接管", "Taken over by another device"),
         _ => tr("连接已断开", "Session disconnected"),

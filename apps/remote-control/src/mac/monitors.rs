@@ -520,10 +520,8 @@ impl State {
     // Some selection writers do not receive the output fence. Retire precisely the
     // in-flight generation so the pacer also rejects it, not just the ready state.
     fn cancel_submission(&mut self) {
-        if let Some((epoch, fence)) = self.submitting.take()
-            && let Some(blocked) = fence.block_generation(epoch)
-        {
-            fence.resume_verified(blocked, true);
+        if let Some((epoch, fence)) = self.submitting.take() {
+            let _ = fence.hold_output().commit_if_current(epoch);
         }
     }
 
@@ -670,16 +668,16 @@ pub fn ready_message(sel: &Selection, epoch: u64) -> Option<(u64, Msg)> {
     Some((rev, Msg::Monitors { list: s.list.clone(), current: s.current as u8 }))
 }
 
-pub fn select(sel: &Selection, index: u8, output: &crate::video_tx::OutputFence) -> Result<bool> {
+pub fn select(sel: &Selection, index: u8, output: &Arc<crate::video_tx::OutputFence>) -> Result<bool> {
     let mut s = sel.0.lock().unwrap();
     let i = index as usize;
     let target = s.list.get(i).ok_or(DisplayUnavailable)?.clone();
     if i == s.current && s.ready.is_some() && !s.switch {
         return Ok(false);
     }
-    if !output.block() { return Err(DisplayUnavailable.into()); }
-    let blocked = output.generation();
-    s.submitting = None; // block() already retired it.
+    if output.is_closed() { return Err(DisplayUnavailable.into()); }
+    let hold = output.hold_output();
+    s.submitting = None;
     s.preferred_id = None;
     s.wanted_id = Some(target.id);
     s.wanted_name = Some(target.name);
@@ -687,7 +685,7 @@ pub fn select(sel: &Selection, index: u8, output: &crate::video_tx::OutputFence)
     s.ready = None;
     s.switch = true;
     s.revision = s.revision.wrapping_add(1);
-    if !output.resume_verified(blocked, true) { return Err(DisplayUnavailable.into()); }
+    hold.commit_advance();
     Ok(true)
 }
 

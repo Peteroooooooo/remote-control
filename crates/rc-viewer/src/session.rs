@@ -31,7 +31,7 @@ use rc_proto::{
         ALPN, AudioCfg, CAN_HEVC, CLOSE_BUSY, CLOSE_DENIED, CLOSE_DISCONNECTED, CLOSE_HANDOFF,
         CLOSE_CAPTURE_FAILED, CLOSE_DISPLAY_UNAVAILABLE, CLOSE_LOCKED, CLOSE_NO_ANSWER, CLOSE_NO_DIRECT, CLOSE_NOT_MET, CLOSE_SHUTDOWN,
         CLOSE_STOPPED, CLOSE_TAKEN_OVER, CLOSE_USER_EXIT, CLOSE_PRIVACY_REBIND, CLOSE_LAYOUT_BUSY,
-        CLOSE_REPLACED, CursorImage, HINT_ELEVATED, HINT_LOCKED, HINT_MAC_PERMISSION,
+        CLOSE_REPLACED, CLOSE_PRIVACY_INTERRUPTED, CursorImage, HINT_ELEVATED, HINT_LOCKED, HINT_MAC_PERMISSION,
         HINT_NO_DISPLAY, HINT_NONE, HINT_RDP, HINT_UAC, Msg, Quality, STREAM_AUDIO, STREAM_AUX,
         STREAM_CLIPBOARD, STREAM_KEYFRAME,
         THROTTLE_AWAY, VdisplayHello, WIN_WATCH_FULL,
@@ -549,6 +549,10 @@ fn close_reason_text_for(err: &ConnectionError, en: bool) -> String {
     };
     match code {
         0 | CLOSE_USER_EXIT => tr_for(en, "已断开连接", "Disconnected"),
+        CLOSE_PRIVACY_INTERRUPTED => tr_for(
+            en, "黑屏遮罩已停止（进入安全桌面或遮罩意外退出），本次连接已结束。UAC 期间如需遮蔽实体屏幕，请使用物理隐私模式；UAC 仍须在对方电脑上确认。",
+            "Session ended: the black-screen overlay stopped (secure desktop or unexpected exit). Use physical privacy mode to keep the display private during UAC. UAC confirmation stays on the host.",
+        ),
         CLOSE_PRIVACY_REBIND => tr_for(en, "隐私显示器正在重新绑定", "The privacy display is being rebound."),
         CLOSE_LAYOUT_BUSY => tr_for(en, "显示布局正在切换", "The display layout is changing."),
         CLOSE_REPLACED => tr_for(en, "连接已被新会话替换", "A newer session replaced this connection."),
@@ -2680,6 +2684,7 @@ mod tests {
             (CLOSE_HANDOFF, Retry(Rejoin::Handoff)),
             (CLOSE_PRIVACY_REBIND, PrivacyRebind),
             (CLOSE_LAYOUT_BUSY, LayoutBusy),
+            (CLOSE_PRIVACY_INTERRUPTED, End(Some(CLOSE_PRIVACY_INTERRUPTED.into()))),
             (CLOSE_USER_EXIT, End(Some(CLOSE_USER_EXIT.into()))),
             (CLOSE_REPLACED, End(Some(CLOSE_REPLACED.into()))),
             (CLOSE_DENIED, End(Some(CLOSE_DENIED.into()))),
@@ -2799,6 +2804,14 @@ mod tests {
             error_code: CLOSE_CAPTURE_FAILED.into(),
             reason: b"detail".as_slice().into(),
         });
+        let interrupted = app_close(CLOSE_PRIVACY_INTERRUPTED);
+        for (en, phrases) in [
+            (false, ["安全桌面", "黑屏遮罩", "连接已结束", "物理隐私模式", "在对方电脑上确认"]),
+            (true, ["secure desktop", "black-screen overlay", "Session ended", "physical privacy mode", "on the host"]),
+        ] {
+            let text = close_reason_text_for(&interrupted, en);
+            for phrase in phrases { assert!(text.contains(phrase), "{text}"); }
+        }
         let takeover = app_close(CLOSE_TAKEN_OVER);
         assert_eq!(close_reason_text_for(&takeover, false), "已被另一台设备接管");
         assert_eq!(close_reason_text_for(&takeover, true), "Taken over by another device.");

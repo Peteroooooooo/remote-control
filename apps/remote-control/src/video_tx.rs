@@ -53,7 +53,7 @@ pub(crate) fn should_change(current: u32, wanted: u32, since_last: Duration, exp
     since_last >= Duration::from_secs(2) && diff * 100 > cur * 25
 }
 
-/// Odd generations block output. Work begun before a privacy switch never becomes valid again.
+/// Output is usable only after every independent transition has released its hold.
 #[derive(Default)]
 pub struct OutputFence {
     generation: AtomicU64,
@@ -61,38 +61,41 @@ pub struct OutputFence {
     closed: AtomicBool,
 }
 
-/// While queued, privacy enable owns an independent hold. Resuming an older
-/// topology operation changes the generation, never the queued hold count.
-pub(crate) struct PrivacyHold(Arc<OutputFence>);
+#[must_use]
+pub(crate) struct OutputHold(Arc<OutputFence>);
 
-impl Drop for PrivacyHold {
+impl OutputHold {
+    pub(crate) fn commit_advance(self) {
+        self.0.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    // A validation performed on an obsolete snapshot cannot release this hold.
+    pub(crate) fn commit_if_current(self, epoch: u64) -> Result<u64, Self> {
+        let next = epoch.wrapping_add(1);
+        if self.0.generation.compare_exchange(epoch, next, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            Ok(next)
+        } else {
+            Err(self)
+        }
+    }
+
+    pub(crate) fn fail_close(self) { self.0.close(); }
+}
+
+impl Drop for OutputHold {
     fn drop(&mut self) { self.0.pending.fetch_sub(1, Ordering::Release); }
 }
 
 impl OutputFence {
-    pub(crate) fn hold(self: &Arc<Self>) -> PrivacyHold {
+    pub(crate) fn hold_output(self: &Arc<Self>) -> OutputHold {
         self.pending.fetch_add(1, Ordering::AcqRel);
-        PrivacyHold(self.clone())
+        OutputHold(self.clone())
     }
     pub fn generation(&self) -> u64 { self.generation.load(Ordering::Acquire) }
     pub(crate) fn close(&self) { self.closed.store(true, Ordering::Release); }
     pub fn is_closed(&self) -> bool { self.closed.load(Ordering::Acquire) }
     pub fn permits(&self, generation: u64) -> bool {
-        generation & 1 == 0 && self.pending.load(Ordering::Acquire) == 0
-            && !self.closed.load(Ordering::Acquire) && self.generation() == generation
-    }
-    pub fn block(&self) -> bool { self.generation.fetch_or(1, Ordering::AcqRel) & 1 == 0 }
-    pub fn block_generation(&self, generation: u64) -> Option<u64> {
-        let blocked = generation.wrapping_add(1);
-        (generation & 1 == 0 && self.generation.compare_exchange(
-            generation, blocked, Ordering::AcqRel, Ordering::Acquire,
-        ).is_ok()).then_some(blocked)
-    }
-    pub fn resume(&self) { self.generation.fetch_add(1, Ordering::Release); }
-    pub fn resume_verified(&self, blocked: u64, verified: bool) -> bool {
-        verified && blocked & 1 != 0 && self.generation.compare_exchange(
-            blocked, blocked.wrapping_add(1), Ordering::Release, Ordering::Relaxed,
-        ).is_ok()
+        self.pending.load(Ordering::Acquire) == 0 && !self.is_closed() && self.generation() == generation
     }
 }
 
@@ -277,7 +280,7 @@ impl State {
 
 pub struct VideoTx {
     output: Arc<OutputFence>,
-    conn: Connection,
+    pub(crate) conn: Connection,
     rt: tokio::runtime::Handle,
     st: Arc<Mutex<State>>,
     encoder: Mutex<FrameEncoder>,
@@ -829,14 +832,15 @@ mod tests {
     fn fifo_resume_does_not_release_later_enable_or_revive_old_frames() {
         let out = Arc::new(OutputFence::default());
         let initial = out.generation();
-        assert!(out.block());
-        let one = out.hold();
-        let two = out.hold();
-        assert!(out.resume_verified(out.generation(), true));
+        drop(out.hold_output());
+        assert!(out.permits(initial));
+        let first = out.hold_output();
+        let one = out.hold_output();
+        let two = out.hold_output();
+        assert!(!out.is_closed() && !out.permits(initial));
+        first.commit_advance();
         assert!(!out.permits(out.generation()));
-        assert!(out.block());
-        out.resume();
-        drop(one);
+        one.commit_advance();
         assert!(!out.permits(out.generation()));
         drop(two);
         assert!(!out.permits(initial));
@@ -844,18 +848,28 @@ mod tests {
     }
 
     #[test]
+    fn stale_recheck_keeps_its_hold_until_it_validates_the_current_epoch() {
+        let out = Arc::new(OutputFence::default());
+        let stale = out.generation();
+        let recheck = out.hold_output();
+        out.hold_output().commit_advance();
+        let current = out.generation();
+        let recheck = recheck.commit_if_current(stale).err().expect("stale validation cannot release output");
+        assert!(!out.is_closed() && !out.permits(current));
+        let next = recheck.commit_if_current(current).ok().expect("current validation");
+        assert!(out.permits(next) && !out.permits(current) && !out.permits(stale));
+    }
+
+    #[test]
     fn failed_enable_and_disconnect_stay_closed_after_queue_drops() {
         let out = Arc::new(OutputFence::default());
-        let held = out.hold();
-        assert!(out.block());
-        assert!(!out.resume_verified(out.generation(), false));
-        drop(held);
-        assert!(!out.permits(out.generation()));
-        let queued = out.hold();
-        out.close();
-        out.resume();
+        let held = out.hold_output();
+        let queued = out.hold_output();
+        out.hold_output().fail_close();
+        assert!(out.is_closed() && !out.permits(out.generation()));
+        held.commit_advance();
         drop(queued);
-        assert!(!out.permits(out.generation()));
+        assert!(out.is_closed() && !out.permits(out.generation()));
     }
 
     #[test]
@@ -870,21 +884,6 @@ mod tests {
         assert_eq!(c.allowed(false, true), (false, false));
     }
 
-    #[test]
-    fn issue11_privacy_switch_never_revalidates_queued_output() {
-        let fence = OutputFence::default();
-        let old = fence.generation();
-        fence.block();
-        let blocked = fence.generation();
-        assert!(!fence.permits(old) && !fence.permits(blocked));
-        assert!(!fence.resume_verified(blocked, false));
-        assert_eq!(fence.generation(), blocked);
-        assert!(fence.resume_verified(blocked, true));
-        assert!(!fence.permits(old) && !fence.permits(blocked) && fence.permits(fence.generation()));
-        fence.block();
-        assert!(!fence.resume_verified(blocked, true));
-        assert!(!fence.permits(fence.generation()));
-    }
 
     #[test]
     fn wanted_bytes_matches_materialized_resends() {

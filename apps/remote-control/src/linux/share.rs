@@ -737,7 +737,7 @@ mod tests {
         ch.clips.send_replace(Some(decision));
         let (written, ()) = tokio::join!(write_clip(&ch, &output, copy(), &mut local), async {
             let write = writes.recv().await.unwrap();
-            ch.output.block();
+            ch.output.hold_output().commit_advance();
             write.confirm(&mut tx);
         });
         assert!(written.is_err());

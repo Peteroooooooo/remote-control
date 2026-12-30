@@ -59,7 +59,7 @@ use crate::{
     log,
     mf::{self, Codec},
     proto::{FrameHeader, Msg, Quality, Streaming},
-    video_tx::{Plan, SubmitOutcome, VideoTx},
+    video_tx::{OutputHold, Plan, SubmitOutcome, VideoTx},
     vp::{self, Vp},
 };
 
@@ -231,43 +231,47 @@ fn overlay_active(sh: &PipeShared) -> bool {
     sh.privacy.as_ref().is_some_and(|p| p.is_overlay_active())
 }
 
-fn check_overlay_integrity(
+pub(crate) fn fail_overlay_privacy(
+    sh: &PipeShared, info: &UnboundedSender<Msg>, conn: &iroh::endpoint::Connection,
+    code: &'static str, message: String, broken_lease: Option<(u64, &'static str)>,
+) -> anyhow::Error {
+    sh.output.close();
+    let _ = info.send(Msg::PrivacyScreenState {
+        on: false, error: message, allowed: sh.allow_privacy, physical: false,
+    });
+    // The close code is authoritative even if the control message cannot drain.
+    conn.close(crate::proto::CLOSE_PRIVACY_INTERRUPTED.into(), code.as_bytes());
+    sh.stop.store(true, Ordering::Release);
+    sh.notify_wake();
+    if let Some((id, reason)) = broken_lease && let Some(p) = &sh.privacy {
+        p.disable_overlay_on_break(id, reason);
+    }
+    OverlayPrivacyBroken(code).into()
+}
+
+pub(crate) fn check_overlay_integrity(
     sh: &PipeShared,
     info: &UnboundedSender<Msg>,
+    conn: &iroh::endpoint::Connection,
     users_desktop: bool,
     bound_overlay_lease: &mut Option<u64>,
 ) -> Result<()> {
     let Some(p) = &sh.privacy else { return Ok(()); };
     let current_overlay = p.is_overlay_active().then(|| p.active_lease_id()).flatten();
-    if let Some(prev_id) = *bound_overlay_lease && current_overlay != Some(prev_id) {
-        *bound_overlay_lease = current_overlay;
-        if p.was_overlay_lease_broken(prev_id) {
-            sh.output.block();
-            sh.stop.store(true, Ordering::Release);
-            sh.notify_wake();
-            let _ = info.send(Msg::PrivacyScreenState {
-                on: false,
-                error: crate::i18n::tr(
-                    "黑屏遮罩隐私保护已中断，画面已停止",
-                    "Black-screen overlay privacy protection ended; streaming stopped",
-                )
-                .into(),
-                allowed: sh.allow_privacy,
-                physical: false,
-            });
-            std::thread::sleep(Duration::from_millis(50));
-            return Err(OverlayPrivacyBroken("Overlay privacy lease broken").into());
-        }
+    if let Some(id) = *bound_overlay_lease && p.was_overlay_lease_broken(id) {
+        return Err(fail_overlay_privacy(sh, info, conn, "Overlay privacy lease broken",
+            crate::i18n::tr("黑屏遮罩隐私保护已中断，画面已停止",
+                "Black-screen overlay privacy protection ended; streaming stopped").into(), None));
     }
+    *bound_overlay_lease = current_overlay;
     let Some(lease_id) = current_overlay else { return Ok(()); };
-    *bound_overlay_lease = Some(lease_id);
     let broken = if !users_desktop || !crate::desktop::user_desktop_shown() {
         Some((
             "secure_desktop",
             "Overlay privacy ended on secure desktop",
             crate::i18n::tr(
-                "已切换到锁屏或 UAC 安全桌面，黑屏遮罩兼容模式已自动关闭并停止画面",
-                "Switched to lock screen or UAC secure desktop; black-screen overlay mode was disabled and streaming stopped",
+                "已切换到锁屏或安全桌面，远程画面已停止",
+                "Switched to the lock screen or a secure desktop; streaming stopped",
             ),
         ))
     } else if !p.overlay_healthy() {
@@ -283,18 +287,7 @@ fn check_overlay_integrity(
         None
     };
     if let Some((reason, code, user_msg)) = broken {
-        sh.output.block();
-        sh.stop.store(true, Ordering::Release);
-        sh.notify_wake();
-        p.disable_overlay_on_break(lease_id, reason);
-        let _ = info.send(Msg::PrivacyScreenState {
-            on: false,
-            error: user_msg.into(),
-            allowed: sh.allow_privacy,
-            physical: false,
-        });
-        std::thread::sleep(Duration::from_millis(50));
-        return Err(OverlayPrivacyBroken(code).into());
+        return Err(fail_overlay_privacy(sh, info, conn, code, user_msg.into(), Some((lease_id, reason))));
     }
     Ok(())
 }
@@ -657,41 +650,38 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
     let mut result = Ok(());
     const MAX_DISPLAY_WAKE_ATTEMPTS: u8 = 4;
     let mut previous = sh.output.generation();
-    let mut private_blocked: Option<u64> = None;
+    let mut private_blocked: Option<OutputHold> = None;
     let mut bound_overlay_lease: Option<u64> = sh
         .privacy
         .as_ref()
         .and_then(|p| p.is_overlay_active().then(|| p.active_lease_id()).flatten());
     let mut next_display_wake = Instant::now();
     let mut display_wake_attempts = 0u8;
-    while !sh.stop.load(Ordering::Relaxed) {
+    while !sh.stop.load(Ordering::Relaxed) && !sh.output.is_closed() {
         let mut generation = sh.output.generation();
         if generation != previous {
+            if sh.monitors.private_primary().is_none() {
+                private_blocked = None;
+            }
             parked = None;
             recovery = Recovery::default();
             sh.capture_waiting.store(false, Ordering::Release);
             display_wake_attempts = 0;
-            private_blocked = None;
-            previous = generation;
         }
         let Err(e) = run_once(cfg, &tx, &sh, &info, &mut quirks, &mut auto, &mut cached_gpu,
             &mut previous_desktop, &mut parked, &mut generation, &mut private_blocked,
             &mut bound_overlay_lease, &mut recovery, &mut snapshot, &mut startup) else {
-            if private_blocked.is_none() {
-                previous = generation;
-            }
+            previous = generation;
             display_wake_attempts = 0;
             continue;
         };
-        if private_blocked.is_none() {
-            previous = generation;
-        }
-        if e.is::<OverlayPrivacyBroken>() {
+        previous = generation;
+        if e.is::<OverlayPrivacyBroken>() || sh.output.is_closed() {
             result = Err(e);
             break;
         }
         let still_ours = sh.output.permits(generation)
-            || (private_blocked == Some(generation) && sh.output.generation() == generation);
+            || (private_blocked.is_some() && sh.output.generation() == generation);
         if !still_ours || sh.stop.load(Ordering::Relaxed) { continue; }
         parked = None;
         let now = Instant::now();
@@ -702,15 +692,12 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
         let missing = e.is::<crate::monitors::DisplayUnavailable>();
         if missing && sh.monitors.is_detached() { result = Err(e); break; }
         if missing && sh.monitors.private_primary().is_some() && private_blocked.is_none() {
-            if let Some(blocked) = sh.output.block_generation(generation) {
-                private_blocked = Some(blocked);
-                previous = blocked;
-                sh.wake_win_watch();
-            } else {
-                continue;
-            }
+            let hold = sh.output.hold_output();
+            if sh.output.generation() != generation { continue; }
+            private_blocked = Some(hold);
+            sh.wake_win_watch();
         }
-        if let Err(err) = check_overlay_integrity(&sh, &info, true, &mut bound_overlay_lease) {
+        if let Err(err) = check_overlay_integrity(&sh, &info, &tx.conn, true, &mut bound_overlay_lease) {
             result = Err(err);
             break;
         }
@@ -830,6 +817,7 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
         result = Err(recovery.failure(exact, e));
         break;
     }
+    if let Some(hold) = private_blocked { hold.fail_close(); }
     drop(parked);
     if let Some(gpu) = cached_gpu { gpu.park(); }
     if fallback_exec_state {
@@ -1353,13 +1341,13 @@ fn run_once(
     previous_desktop: &mut Option<String>,
     parked: &mut Option<crate::wgc::Agent>,
     generation: &mut u64,
-    private_blocked: &mut Option<u64>,
+    private_blocked: &mut Option<OutputHold>,
     bound_overlay_lease: &mut Option<u64>,
     recovery: &mut Recovery,
     snapshot: &mut Option<crate::monitors::DisplaySnapshot>,
     startup: &mut StartupTiming,
 ) -> Result<()> {
-    let blocked_for_recheck = *private_blocked == Some(*generation);
+    let blocked_for_recheck = private_blocked.is_some();
     if !blocked_for_recheck && !sh.output.permits(*generation) {
         let (lock, cv) = &sh.pause_wake;
         let _ = cv.wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(1), |_| {
@@ -1383,7 +1371,7 @@ fn run_once(
     let desktop = match crate::desktop::follow() {
         Ok(d) => d,
         Err(e) => {
-            check_overlay_integrity(sh, info, false, bound_overlay_lease)?;
+            check_overlay_integrity(sh, info, &tx.conn, false, bound_overlay_lease)?;
             return Err(e);
         }
     };
@@ -1391,7 +1379,7 @@ fn run_once(
     if users_desktop {
         sh.capture_waiting.store(false, Ordering::Release);
     }
-    check_overlay_integrity(sh, info, users_desktop, bound_overlay_lease)?;
+    check_overlay_integrity(sh, info, &tx.conn, users_desktop, bound_overlay_lease)?;
     let returned_from_non_default = previous_desktop
         .as_deref()
         .is_some_and(|d| !d.eq_ignore_ascii_case("Default"));
@@ -1428,17 +1416,7 @@ fn run_once(
                 });
             }
             Err(e) => {
-                sh.output.block();
-                sh.stop.store(true, Ordering::Release);
-                sh.notify_wake();
-                let _ = info.send(Msg::PrivacyScreenState {
-                    on: false,
-                    error: format!("{e:#}"),
-                    allowed: sh.allow_privacy,
-                    physical: false,
-                });
-                std::thread::sleep(Duration::from_millis(50));
-                return Err(OverlayPrivacyBroken("Pending overlay activation failed").into());
+                return Err(fail_overlay_privacy(sh, info, &tx.conn, "Pending overlay activation failed", format!("{e:#}"), None));
             }
         }
     }
@@ -1446,11 +1424,15 @@ fn run_once(
     let other_retry = recovery.wgc_retry_target.is_none() && recovery.retry.is_some();
     let retry_target = if other_retry { sh.monitors.active_id() } else { None };
     let (output, rect, bind_receipt) = crate::monitors::open_snapshot(&sh.monitors, cached_gpu, snapshot.take())?;
-    if let Some(blocked) = private_blocked.take() {
-        if !sh.output.resume_verified(blocked, true) {
-            return Ok(());
+    if let Some(hold) = private_blocked.take() {
+        if !users_desktop || !crate::desktop::user_desktop_shown() || sh.stop.load(Ordering::Acquire) {
+            hold.fail_close();
+            return Err(crate::monitors::DisplayUnavailable.into());
         }
-        *generation = blocked.wrapping_add(1);
+        match hold.commit_if_current(*generation) {
+            Ok(next) => *generation = next,
+            Err(stale) => { *private_blocked = Some(stale); return Ok(()); }
+        }
         sh.wake_win_watch();
     }
     let generation = *generation;
@@ -1467,7 +1449,7 @@ fn run_once(
     let target_hwnd = sh.target_window.load(Ordering::Acquire);
     let bound = sh.monitors.needs_output_bound_capture();
     let exact = sh.monitors.requires_exact_output() || bound;
-    check_overlay_integrity(sh, info, users_desktop, bound_overlay_lease)?;
+    check_overlay_integrity(sh, info, &tx.conn, users_desktop, bound_overlay_lease)?;
     let overlay_on = overlay_active(sh);
     let wgc_target = recovery.wgc_target(&sh.monitors, &snapshot, exact, target_hwnd,
         users_desktop && (desktop.is_some() || crate::desktop::user_desktop_shown()));
@@ -1911,6 +1893,7 @@ fn stream(
             check_overlay_integrity(
                 sh,
                 info,
+                &tx.conn,
                 desktop.is_none_or(|d| d.eq_ignore_ascii_case("Default")),
                 bound_overlay_lease,
             )?;
@@ -2435,6 +2418,23 @@ fn stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn overlay_interruption_fences_output_and_closes_even_if_status_cannot_be_delivered() {
+        let (_host, _viewer, links) = crate::sessions::window_links(1).await;
+        let (client, server) = &links[0];
+        let sh = PipeShared::default();
+        let concurrent = sh.output.hold_output();
+        let (info, rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(rx);
+        let err = fail_overlay_privacy(&sh, &info, server, "overlay interrupted", "stream stopped".into(), None);
+        assert!(err.is::<OverlayPrivacyBroken>());
+        concurrent.commit_advance();
+        assert!(sh.stop.load(Ordering::Acquire) && sh.output.is_closed() && !sh.output.permits(sh.output.generation()));
+        let reason = tokio::time::timeout(Duration::from_secs(3), client.closed()).await.unwrap();
+        assert!(matches!(reason, iroh::endpoint::ConnectionError::ApplicationClosed(c)
+            if c.error_code.into_inner() == u64::from(crate::proto::CLOSE_PRIVACY_INTERRUPTED)));
+    }
 
     #[test]
     #[ignore = "requires a hardware GPU supporting HEVC 4:4:4"]
@@ -3005,12 +3005,13 @@ mod tests {
             let deadline = r.begin(now);
             assert_eq!(r.retry_wgc_open(now, &error, Some(&target), &sh, 0), Some(WgcStep::Retry));
             let mut current = target.clone();
+            let _hold = (case == "blocked").then(|| sh.output.hold_output());
             match case {
                 "switch" => sh.monitors.request_reopen(),
                 "window" => sh.target_window_changed.store(true, Ordering::Release),
                 "stop" => sh.stop.store(true, Ordering::Relaxed),
-                "blocked" => assert!(sh.output.block()),
-                "resumed" => { assert!(sh.output.block()); sh.output.resume(); }
+                "blocked" => assert!(!sh.output.is_closed()),
+                "resumed" => sh.output.hold_output().commit_advance(),
                 "id" => current = WgcTarget::Normal { id: "b".into(), name: "DISPLAY2".into() },
                 "name" => current = WgcTarget::Normal { id: "a".into(), name: "DISPLAY3".into() },
                 "pin" => current = WgcTarget::Private("a".into()),

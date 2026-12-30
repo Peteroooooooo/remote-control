@@ -18,7 +18,7 @@ use crate::{
     net,
     proto::{self, Msg, Quality, VdisplayHello, VdisplaySpec, read_msg},
     sessions,
-    video_tx::{OutputFence, VideoTx},
+    video_tx::{OutputFence, OutputHold, VideoTx},
 };
 
 #[path = "consent.rs"]
@@ -439,7 +439,7 @@ impl Drop for Lease {
         drop(fc);
         self.stopped.store(true, Ordering::Release);
         self.files.lock().unwrap().revoke();
-        self.output.block();
+        self.output.close();
         if self.conn.close_reason().is_none() {
             self.conn.close(0u32.into(), b"desktop session ended");
         }
@@ -1149,10 +1149,10 @@ async fn stream(
     let observed_gen = local_gen.clone();
     // Fence the first frame before either worker can run on a public path.
     let public_since = if net::selected_path_kind_rtt(conn).0 == net::PathKind::Public {
-        lease.output.block();
+        let hold = lease.output.hold_output();
         tx.paused.store(true, Ordering::Release);
         response.try_send(Msg::Paused { on: true })?;
-        Some(tokio::time::Instant::now())
+        Some((tokio::time::Instant::now(), hold))
     } else { None };
     let send_clip = access.clipboard.then_some(clipboard);
     tokio::select! {
@@ -1220,7 +1220,7 @@ async fn supervise(
     conn: &Connection,
     ch: &Channels,
     tx: &VideoTx,
-    mut since: Option<tokio::time::Instant>,
+    mut since: Option<(tokio::time::Instant, OutputHold)>,
 ) -> Result<()> {
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     let mut notice = None;
@@ -1229,26 +1229,27 @@ async fn supervise(
         let kind = net::selected_path_kind_rtt(conn).0;
         let public = pause_for_path(kind, since.is_some());
         let away = ch.away.load(Ordering::Acquire);
-        match (public, since) {
+        match (public, since.as_mut()) {
             (true, None) => {
-                ch.output.block();
+                let hold = ch.output.hold_output();
                 ch.gate.files.lock().unwrap().revoke();
                 tx.paused.store(true, Ordering::Release);
                 ch.input.push_release_all();
-                since = Some(tokio::time::Instant::now());
+                since = Some((tokio::time::Instant::now(), hold));
                 notice = Some(true);
             }
-            (true, Some(_)) if away => since = Some(tokio::time::Instant::now()),
-            (true, Some(start)) if start.elapsed() >= PAUSE_LIMIT => {
+            (true, Some((start, _))) if away => *start = tokio::time::Instant::now(),
+            (true, Some((start, _))) if start.elapsed() >= PAUSE_LIMIT => {
+                if let Some((_, hold)) = since.take() { hold.fail_close(); }
                 conn.close(net::CLOSE_NO_DIRECT.into(), b"no direct path");
                 bail!("no direct path after 10s");
             }
             (false, Some(_)) => {
-                since = None;
+                let (_, hold) = since.take().unwrap();
                 ch.key.store(true, Ordering::Release);
                 ch.key_wake.notify_one();
                 ch.gate.files.lock().unwrap().revoke();
-                ch.output.resume();
+                hold.commit_advance();
                 tx.paused.store(away, Ordering::Release);
                 notice = Some(false);
             }
@@ -2091,12 +2092,12 @@ mod tests {
             _=&mut queued=>panic!("backpressure did not wait"),
             _=tokio::task::yield_now()=>{}
         }
-        ch.output.block();
+        let hold = ch.output.hold_output();
         assert!(matches!(
             rx.recv().await,
             Some(Input::Event(Msg::ReleaseAll))
         ));
-        ch.output.resume();
+        hold.commit_advance();
         queued.await?;
         assert!(rx.try_recv().is_err());
         ch.gate.view_only();

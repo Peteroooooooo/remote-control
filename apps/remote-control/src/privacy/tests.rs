@@ -23,6 +23,7 @@ fn fake_overlay() -> (OverlayHandle, Arc<AtomicBool>, Arc<AtomicBool>) {
     (
         OverlayHandle::Fake {
             healthy: healthy.clone(),
+            desktop_shown: Arc::new(AtomicBool::new(true)),
             stopped: stopped.clone(),
             cursor_hidden,
         },
@@ -43,7 +44,6 @@ fn overlay_deps(handle: OverlayHandle, console_sid: Option<u32>) -> EnableDeps<'
         desktop_shown: Box::new(|| true),
         start_blocker: Box::new(|| Some(InputBlocker::noop())),
         probe_console: Box::new(move || console_sid),
-        lock_fn: Box::new(|_, _| true),
     }
 }
 
@@ -84,7 +84,7 @@ fn lease_isolation_rejects_non_owner_and_stale_disconnect_lease() {
         || panic!("must not close detached"), overlay_deps(h_unused, Some(1)),
     ).is_err());
     assert!(ctrl.disable_from_peer("owner-b", false).is_err());
-    assert!(ctrl.prepare_primary_with("owner-b", || true, || Ok(()), || Some(InputBlocker::noop()), |_, _| true).is_err());
+    assert!(ctrl.prepare_primary_with("owner-b", || panic!("non-owner must not probe"), || true, || Ok(()), || Some(InputBlocker::noop()), |_, _| true).is_err());
     assert!(ctrl.admit_detached("owner-b", "disp-1", None, |_| unreachable!()).is_err());
     assert!(!stopped1.load(Ordering::SeqCst));
 
@@ -117,32 +117,31 @@ fn stale_break_cannot_disable_newer_overlay_lease() {
     ctrl.disable_from_peer("owner-a", false).unwrap();
     assert!(stopped1.load(Ordering::SeqCst));
 
-    let (h2, _, stopped2) = fake_overlay();
+    let (h2, alive2, stopped2) = fake_overlay();
     let out2 = ctrl
         .enable_inner_with(None, "owner-a", "A", None, false, PrivacyRequest::Manual, || {}, overlay_deps(h2, Some(2)))
         .unwrap();
 
-    let acted = {
-        let _op = ctrl.inner.op_lock.lock().unwrap();
-        ctrl.disable_overlay_on_break_locked(out1.lease_id, "delayed", |_, _| panic!("stale break must not lock"))
-    };
-    assert!(!acted);
+    // Drive queued actions explicitly; these state tests must never lock the workstation.
+    ctrl.inner.scheduler.lock().unwrap().started = true;
+    assert!(!ctrl.disable_overlay_on_break(out1.lease_id, "overlay_exited"));
+    assert!(!ctrl.was_overlay_lease_broken(out1.lease_id));
     assert_eq!(ctrl.active_lease_id(), Some(out2.lease_id));
     assert!(!stopped2.load(Ordering::SeqCst));
+    assert!(ctrl.inner.scheduler.lock().unwrap().deadline.is_none());
+    assert!(ctrl.inner.scheduler.lock().unwrap().exit_lock.is_none());
 
-    let seen_sid = Arc::new(Mutex::new(None));
-    let seen_cb = seen_sid.clone();
-    let acted = {
-        let _op = ctrl.inner.op_lock.lock().unwrap();
-        ctrl.disable_overlay_on_break_locked(out2.lease_id, "display_changed", |_, sid| {
-            *seen_cb.lock().unwrap() = sid;
-            true
-        })
-    };
-    assert!(acted);
-    assert_eq!(*seen_sid.lock().unwrap(), Some(2));
+    alive2.store(false, Ordering::SeqCst);
+    assert!(ctrl.disable_overlay_on_break(out2.lease_id, "overlay_exited"));
     assert!(!ctrl.is_active());
     assert!(stopped2.load(Ordering::SeqCst));
+    assert!(ctrl.was_overlay_lease_broken(out2.lease_id));
+    ctrl.on_peer_connected("owner-a"); // Ordinary grace cancellation must not swallow this lock.
+    let action = ctrl.inner.scheduler.lock().unwrap().exit_lock.take().unwrap();
+    assert_eq!(action, ScheduledAction::OverlayExitLock { lease_id: out2.lease_id, console_session_id: Some(2) });
+    let mut seen_sid = None;
+    ctrl.execute_scheduled_with(action, |_, sid| { seen_sid = sid; true });
+    assert_eq!(seen_sid, Some(2));
     let _ = std::fs::remove_dir_all(key.parent().unwrap());
 }
 
@@ -205,7 +204,6 @@ fn prefer_physical_falls_back_before_topology_write_and_does_not_fallback_after_
                 desktop_shown: Box::new(|| true),
                 start_blocker: Box::new(|| Some(InputBlocker::noop())),
                 probe_console: Box::new(|| Some(1)),
-                lock_fn: Box::new(|_, _| true),
             },
         )
         .unwrap_err();
@@ -258,7 +256,6 @@ fn active_privacy_rejects_live_mode_switch_and_keeps_existing_protection() {
                 desktop_shown: Box::new(|| true),
                 start_blocker: Box::new(|| Some(InputBlocker::noop())),
                 probe_console: Box::new(|| Some(1)),
-                lock_fn: Box::new(|_, _| true),
             },
         )
         .unwrap();
@@ -279,7 +276,6 @@ fn active_privacy_rejects_live_mode_switch_and_keeps_existing_protection() {
                 desktop_shown: Box::new(|| true),
                 start_blocker: Box::new(|| Some(InputBlocker::noop())),
                 probe_console: Box::new(|| Some(1)),
-                lock_fn: Box::new(|_, _| true),
             },
         )
         .unwrap_err();
@@ -333,7 +329,6 @@ fn physical_deps(
         desktop_shown: Box::new(|| true),
         start_blocker: Box::new(|| Some(InputBlocker::noop())),
         probe_console: Box::new(|| Some(3)),
-        lock_fn: Box::new(|_, _| true),
     }
 }
 
@@ -355,6 +350,7 @@ fn prepare_primary_checks_physical_health_and_recovers_dead_lease() {
     let active = ctrl
         .prepare_primary_with(
             "owner-a",
+            || panic!("physical lease must not probe overlay console"),
             || true,
             || panic!("healthy physical display must not be removed"),
             || panic!("healthy physical display with blocker must not reinstall"),
@@ -372,6 +368,7 @@ fn prepare_primary_checks_physical_health_and_recovers_dead_lease() {
     let active = ctrl
         .prepare_primary_with(
             "owner-a",
+            || panic!("physical lease must not probe overlay console"),
             || false,
             move || {
                 rm_cb.store(true, Ordering::SeqCst);
@@ -493,6 +490,7 @@ fn prepare_primary_reinstalls_missing_input_blocker_and_fails_closed_if_install_
     let err = ctrl
         .prepare_primary_with(
             "owner-a",
+            || panic!("physical lease must not probe overlay console"),
             || true,
             || panic!("healthy physical display must not be removed"),
             || None,
@@ -507,6 +505,7 @@ fn prepare_primary_reinstalls_missing_input_blocker_and_fails_closed_if_install_
     let active = ctrl
         .prepare_primary_with(
             "owner-a",
+            || panic!("physical lease must not probe overlay console"),
             || true,
             || panic!("healthy physical display must not be removed"),
             || Some(InputBlocker::noop()),
@@ -535,6 +534,7 @@ fn physical_break_and_handoff_shutdown_require_confirmed_lock_and_restore_topolo
     assert!(
         ctrl.prepare_primary_with(
             "owner-a",
+            || panic!("physical lease must not probe overlay console"),
             || false,
             || panic!("must not remove physical topology without confirmed lock"),
             || Some(InputBlocker::noop()),
@@ -590,17 +590,136 @@ fn overlay_break_records_broken_lease_distinguished_from_manual_disable() {
     assert!(!ctrl.was_overlay_lease_broken(out1.lease_id));
 
     let (h2, _, stopped2) = fake_overlay();
+    let OverlayHandle::Fake { desktop_shown, .. } = &h2 else { unreachable!() };
+    let shown = desktop_shown.clone();
     let out2 = ctrl
         .enable_inner_with(None, "owner-a", "A", None, false, PrivacyRequest::Manual, || {}, overlay_deps(h2, Some(1)))
         .unwrap();
-    let acted = {
-        let _op = ctrl.inner.op_lock.lock().unwrap();
-        ctrl.disable_overlay_on_break_locked(out2.lease_id, "secure_desktop", |_, _| true)
-    };
-    assert!(acted);
-    assert!(stopped2.load(Ordering::SeqCst));
-    assert!(ctrl.active_lease_id().is_none());
+    ctrl.inner.scheduler.lock().unwrap().started = true;
+    shown.store(false, Ordering::SeqCst);
+    assert!(ctrl.disable_overlay_on_break(out2.lease_id, "secure_desktop"));
     assert!(ctrl.was_overlay_lease_broken(out2.lease_id));
     assert!(!ctrl.was_overlay_lease_broken(out1.lease_id));
+    assert_eq!(ctrl.active_lease_id(), Some(out2.lease_id));
+    assert!(!stopped2.load(Ordering::SeqCst));
+    assert!(ctrl.inner.lease.lock().unwrap().as_ref().unwrap().input_blocker.is_some());
+
+    ctrl.on_peer_disconnected("owner-a", Duration::from_secs(10));
+    let pop = |n| {
+        let (at, action) = ctrl.inner.scheduler.lock().unwrap().deadline.take().unwrap();
+        assert_eq!(action, ScheduledAction::PrivacyDisconnect {
+            lease_id: out2.lease_id, owner_peer_id: "owner-a".into(), retries_left: n,
+        });
+        (at, action)
+    };
+    let (at, first) = pop(24);
+    assert!(at <= Instant::now());
+    ctrl.execute_scheduled_with(first, |_, _| panic!("must wait for Default"));
+    shown.store(true, Ordering::SeqCst);
+    let (_, retry) = pop(23);
+    ctrl.execute_scheduled_with(retry, |_, sid| { assert_eq!(sid, Some(1)); false });
+    assert!(!ctrl.lock_error().is_empty());
+    assert!(!stopped2.load(Ordering::SeqCst));
+    assert!(ctrl.inner.lease.lock().unwrap().as_ref().unwrap().input_blocker.is_some());
+    // Even a late no-lock disable from the interrupted connection cannot unmask.
+    assert!(ctrl.disable_locked_with(false, || Ok(()), |_, _| false).is_err());
+    let (_, retry) = pop(22);
+    ctrl.execute_scheduled_with(retry, |_, sid| { assert_eq!(sid, Some(1)); true });
+    assert!(stopped2.load(Ordering::SeqCst));
+    assert!(ctrl.active_lease_id().is_none());
+    let _ = std::fs::remove_dir_all(key.parent().unwrap());
+}
+
+#[test]
+fn interrupted_live_overlay_can_only_be_reclaimed_when_healthy() {
+    let key = temp_key_path("overlay-reclaim");
+    let ctrl = PrivacyController::new(key.clone(), false, None);
+    let (handle, _, stopped) = fake_overlay();
+    let OverlayHandle::Fake { desktop_shown, .. } = &handle else { unreachable!() };
+    let shown = desktop_shown.clone();
+    let old = ctrl.enable_inner_with(None, "owner", "A", None, false, PrivacyRequest::Manual,
+        || {}, overlay_deps(handle, Some(3))).unwrap().lease_id;
+    ctrl.inner.scheduler.lock().unwrap().started = true;
+    shown.store(false, Ordering::SeqCst);
+    // An earlier health sample can mislabel a live overlay as exited.
+    assert!(ctrl.disable_overlay_on_break(old, "overlay_exited"));
+    assert!(ctrl.admit_detached("owner", "disp-1", None, |_| unreachable!()).is_err());
+    let prepare = |peer, sid| ctrl.prepare_primary_with(peer, || sid, || true, || Ok(()), || Some(InputBlocker::noop()), |_, _| panic!("unexpected physical lock"));
+    assert!(prepare("owner", Some(3)).is_err());
+    let (_, in_flight) = ctrl.inner.scheduler.lock().unwrap().deadline.clone().unwrap();
+    shown.store(true, Ordering::SeqCst);
+    assert!(prepare("other", Some(3)).is_err());
+    assert!(prepare("owner", None).is_err());
+    assert!(prepare("owner", Some(4)).is_err());
+    assert!(prepare("owner", Some(3)).unwrap());
+    assert_ne!(ctrl.active_lease_id(), Some(old));
+    assert!(ctrl.inner.scheduler.lock().unwrap().deadline.is_none());
+    assert!(!ctrl.disable_overlay_on_break(old, "secure_desktop"));
+    ctrl.execute_scheduled_with(in_flight, |_, _| panic!("stale retry must not lock"));
+    assert!(!stopped.load(Ordering::SeqCst));
+    ctrl.disable_from_peer("owner", false).unwrap();
+    assert!(stopped.load(Ordering::SeqCst));
+    let _ = std::fs::remove_dir_all(key.parent().unwrap());
+}
+
+#[test]
+fn real_scheduler_defers_live_overlay_without_touching_workstation() {
+    let key = temp_key_path("overlay-async-defer");
+    let ctrl = PrivacyController::new(key.clone(), false, None);
+    let (handle, _, stopped) = fake_overlay();
+    let OverlayHandle::Fake { desktop_shown, .. } = &handle else { unreachable!() };
+    let shown = desktop_shown.clone();
+    let lease = ctrl.enable_inner_with(None, "owner", "A", None, false, PrivacyRequest::Manual,
+        || {}, overlay_deps(handle, Some(7))).unwrap().lease_id;
+    shown.store(false, Ordering::SeqCst);
+    assert!(ctrl.disable_overlay_on_break(lease, "secure_desktop"));
+    let (st, _) = ctrl.inner.scheduler_cv.wait_timeout_while(
+        ctrl.inner.scheduler.lock().unwrap(), Duration::from_secs(5),
+        |s| !matches!(&s.deadline, Some((_, ScheduledAction::PrivacyDisconnect { retries_left: 23, .. }))),
+    ).unwrap();
+    assert!(matches!(&st.deadline, Some((_, ScheduledAction::PrivacyDisconnect { lease_id, retries_left: 23, .. })) if *lease_id == lease));
+    drop(st);
+    assert!(ctrl.is_active());
+    assert!(!stopped.load(Ordering::SeqCst));
+    ctrl.shutdown_with(true, false, || Ok(()), |_, _| panic!("no OS lock in state test")).unwrap();
+    assert!(stopped.load(Ordering::SeqCst));
+    let _ = std::fs::remove_dir_all(key.parent().unwrap());
+}
+
+#[test]
+fn owner_reclaim_before_old_break_arrives_fences_old_id() {
+    let key = temp_key_path("overlay-reclaim-race");
+    let ctrl = PrivacyController::new(key.clone(), false, None);
+    let (h, _, stopped) = fake_overlay();
+    let old = ctrl.enable_inner_with(None, "owner", "A", None, false, PrivacyRequest::Manual,
+        || {}, overlay_deps(h, Some(4))).unwrap().lease_id;
+    assert!(ctrl.prepare_primary_with("owner", || Some(4), || true, || Ok(()), || Some(InputBlocker::noop()),
+        |_, _| panic!("uninterrupted healthy reclaim must not lock")).unwrap());
+    let new = ctrl.active_lease_id().unwrap();
+    assert_ne!(old, new);
+    assert!(!ctrl.disable_overlay_on_break(old, "secure_desktop"));
+    assert!(!ctrl.was_overlay_lease_broken(new));
+    assert!(ctrl.inner.scheduler.lock().unwrap().deadline.is_none());
+    assert!(!stopped.load(Ordering::SeqCst));
+    ctrl.disable_from_peer("owner", false).unwrap();
+    let _ = std::fs::remove_dir_all(key.parent().unwrap());
+}
+
+#[test]
+fn overlay_exit_while_disconnect_is_pending_releases_dead_lease() {
+    let key = temp_key_path("overlay-exit-pending");
+    let ctrl = PrivacyController::new(key.clone(), false, None);
+    let (h, alive, stopped) = fake_overlay();
+    let lease_id = ctrl.enable_inner_with(None, "owner", "A", None, false, PrivacyRequest::Manual,
+        || {}, overlay_deps(h, Some(8))).unwrap().lease_id;
+    ctrl.inner.scheduler.lock().unwrap().started = true;
+    assert!(ctrl.disable_overlay_on_break(lease_id, "secure_desktop"));
+    let (_, pending) = ctrl.inner.scheduler.lock().unwrap().deadline.take().unwrap();
+    alive.store(false, Ordering::SeqCst);
+    ctrl.execute_scheduled_with(pending, |_, _| panic!("release dead lease before locking"));
+    assert!(stopped.load(Ordering::SeqCst));
+    assert!(!ctrl.is_active());
+    assert_eq!(ctrl.inner.scheduler.lock().unwrap().exit_lock.take(),
+        Some(ScheduledAction::OverlayExitLock { lease_id, console_session_id: Some(8) }));
     let _ = std::fs::remove_dir_all(key.parent().unwrap());
 }
