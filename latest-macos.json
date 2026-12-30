@@ -1,24 +1,24 @@
 {
-  "version": "1.5.7-rc.10",
-  "notes": "",
+  "version": "1.5.7",
+  "notes": "- 多标签页会话与独立分屏窗口（#149）：Windows / macOS / Linux 查看器全面支持多标签页与独立窗口切换，支持拖出/吸附合回（含拖拽预览与跨 DPI 尺寸保持）、一屏一窗、标签快捷键与屏幕图标切换芯片，并统一三端胶囊工具栏、延迟徽章与系统托盘快捷菜单\n- 视频编码与帧率流畅度升级：Windows 新增原生直连 NVENC 后端与 GPU-P 围栏同步 WGC 抓屏（#213），修复 Intel 硬件 MFT NV12 16 像素对齐（#220）与 QSV 多 PPS 参数集保留（#148），无硬件编码器时自动回退 OpenH264；优化 60Hz 全屏呈现节奏、消除 1080p60 编码抖动并新增 15 FPS 低带宽预设\n- 跨平台批量部署、更新与中转增强：统一 Windows / macOS / Linux 跨平台批量部署与车队运维视图；新增全平台正交强制 TCP 中转模式与自建 EasyTier 中转支持（含安全模式、公钥固定、IPv6 开关与旧版插件自动升级）；应用内更新拆分为正式版与预览版双通道，并补齐离线节点地址同步与断线重连提示（#222）\n- Windows / macOS / Linux 桌面端深度修复：Windows 修复服务模式 UAC/安全桌面断连与隐私屏覆盖保护（#155）、90°/270° 旋转虚拟屏 CCD 边界与隐私恢复（#221）、虚拟主屏 DPI 校准与 ViGEmBus 驱动卸载/IPC 超时，支持可配置本地快捷键透传（#203）；macOS 支持关闭物理屏以虚拟屏为主屏、保持高分缩放、锁屏后恢复亮屏与 LaunchAgent 自更新（#211）；Linux 解耦 X11 输入采集并修复多端文件拖拽与无桌面编译\n- 移动端（Android / iOS / HarmonyOS）体验完善：三端支持虚拟轮盘中心长按 1 秒拖动与横竖屏独立位置记忆、放大后边缘越界滚动避让软键盘（#129）、单设备剪贴板同步开关与 UAC 安全桌面输入保持；Android 新增全屏胶囊侧边挖孔避让（#206）；iOS 新增胶囊直唤系统输入法、全屏虚拟屏角色切换与关键帧恢复修复（#156、#202）；HarmonyOS 统一原生玻璃质感并迁移包名为 `com.rc.remotecontrol`",
   "platforms": {
     "arm64": {
-      "sha256": "1e7b367c2eea528928c53db1e2bd05bb62e76052d173665ddaee678e1d76229d",
-      "size": 9384924,
+      "sha256": "e438ae235a5b2f869966c97bd0bb87aea9929630f204119d2c5761c50b41ad67",
+      "size": 9430535,
       "urls": [
-        "https://cnb.cool/peteroooooooo/remote-control/-/releases/download/v1.5.7-rc.10/remote-control-macos-arm64.zip",
-        "https://github.com/Peteroooooooo/remote-control/releases/download/v1.5.7-rc.10/remote-control-macos-arm64.zip"
+        "https://cnb.cool/peteroooooooo/remote-control/-/releases/download/v1.5.7/remote-control-macos-arm64.zip",
+        "https://github.com/Peteroooooooo/remote-control/releases/download/v1.5.7/remote-control-macos-arm64.zip"
       ],
-      "sig": "7c9fdc5205d5e3c08aa6e7741fb2b0841238f74ec824d6ebff7060274a4533e9f784cedf718d2e90596de47a9a0c6852c65a1dfb3926262432a4c44198c2870c"
+      "sig": "6d27759b442e9dc7f7aed9424b9b5c4bcc6a2a16cd621558c07829e982623d6299daea1c8136b29d8c91882c31ffbb1b169dc5076a18097b9f48eee326d1c80c"
     },
     "x86_64": {
-      "sha256": "6931d6ba70abd1d751cb632252e5e6d3e622b1aceb32093295e674e0548ab1ca",
-      "size": 10581168,
+      "sha256": "8937f9ff4481cbedc6dd130e6786901147e77f664355e41b2021d9caf96632f3",
+      "size": 10628344,
       "urls": [
-        "https://cnb.cool/peteroooooooo/remote-control/-/releases/download/v1.5.7-rc.10/remote-control-macos-x86_64.zip",
-        "https://github.com/Peteroooooooo/remote-control/releases/download/v1.5.7-rc.10/remote-control-macos-x86_64.zip"
+        "https://cnb.cool/peteroooooooo/remote-control/-/releases/download/v1.5.7/remote-control-macos-x86_64.zip",
+        "https://github.com/Peteroooooooo/remote-control/releases/download/v1.5.7/remote-control-macos-x86_64.zip"
       ],
-      "sig": "9f2b0f9e84456f7563468b4818802bcd2ba34d49c827eab397dd98c251254cb0849b7b411dd6eaa0a3b36b4255179c20196b57341d3b075a8c0b114c5b34bb04"
+      "sig": "f300a4793799dd8027b41953095d0cc5a0b3da0f1c9e28af7376887190b5e5904d3524829fa217bf858f973a3254ae944b13ad23e57dbb0f57c4f73614b8ed02"
     }
   }
 }
